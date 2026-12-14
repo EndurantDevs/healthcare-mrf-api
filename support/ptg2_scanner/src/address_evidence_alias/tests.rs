@@ -463,3 +463,64 @@ fn active_skip_count_does_not_require_street_precision() {
     assert_eq!(memberships.active_skipped, 1);
     assert!(memberships.rows.is_empty());
 }
+
+#[test]
+fn streaming_membership_loader_and_precomputed_bare_unit_preserve_parity() {
+    assert_eq!(decode_copy_cow("plain").as_deref(), Some("plain"));
+    assert_eq!(decode_copy_cow(r"\N"), None);
+    assert_eq!(decode_copy_cow(r"a\tb").as_deref(), Some("a\tb"));
+
+    let archived = row("10 Main St", None, 1);
+    let key = archived.key.clone().unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let cfg = RunConfig {
+        run_id: "00000000-0000-0000-0000-000000000001".to_string(),
+        state_code: None,
+        zip_prefix: None,
+        retry_shadow_run_id: None,
+    };
+    let key_index = HashMap::from([(key, 0)]);
+    let active_sources = HashMap::new();
+
+    for (name, body, expected) in [
+        ("one.copy", "1234567893\n", "has 1 fields, expected 2"),
+        (
+            "three.copy",
+            "1234567893\ta\tb\n",
+            "has 3 fields, expected 2",
+        ),
+    ] {
+        let path = temporary.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        let err = load_memberships(
+            &path,
+            &[row("10 Main St", None, 1)],
+            &key_index,
+            &cfg,
+            &active_sources,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
+    let dup_tail = row("100 Main St 200 200", None, 1);
+    let target = row("100 Main St", Some("Suite 200"), 6);
+    let cands = extract_bare_unit_candidates(&dup_tail);
+    assert!(bare_unit_match_with_candidates(&dup_tail, &target, &cands).is_none());
+
+    let two_token = row("100 Main St A 200", None, 1);
+    let target_two = row("100 Main St", Some("Suite A200"), 6);
+    let two_cands = extract_bare_unit_candidates(&two_token);
+    let matched = bare_unit_match_with_candidates(&two_token, &target_two, &two_cands).unwrap();
+    assert_eq!(matched.rule, "candidate_confirmed_bare_unit");
+
+    assert!(street_has_house_number(
+        &address_evidence_features(Some("123A Main St"), None),
+        Some("123A Main St")
+    ));
+    assert!(!street_has_house_number(
+        &address_evidence_features(Some("123 Main St"), None),
+        Some("   ")
+    ));
+}

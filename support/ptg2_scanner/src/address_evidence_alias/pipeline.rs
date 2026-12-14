@@ -17,6 +17,14 @@ fn load_aliases(path: &Path) -> io::Result<ActiveAliases> {
     Ok((by_source, targets))
 }
 
+fn decode_copy_cow(value: &str) -> Option<Cow<'_, str>> {
+    if !value.contains('\\') {
+        Some(Cow::Borrowed(value))
+    } else {
+        decode_copy_field(value).map(Cow::Owned)
+    }
+}
+
 fn load_memberships(
     path: &Path,
     rows: &[ArchiveRow],
@@ -28,42 +36,51 @@ fn load_memberships(
     let mut source_keys = HashSet::new();
     let mut active_skipped = HashSet::new();
     let mut input_rows = 0u64;
-    for line in BufReader::new(File::open(path)?).lines() {
+    let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? > 0 {
         input_rows += 1;
-        let fields = copy_fields(&line?, 2, "address evidence membership")?;
-        let Some(npi_text) = fields[0].as_deref() else {
-            continue;
-        };
-        if npi_validity(npi_text) != NpiValidity::Valid {
-            continue;
-        }
-        let Some(key) = fields[1].as_deref() else {
-            continue;
-        };
-        let Some(&index) = key_index.get(key) else {
-            continue;
-        };
-        let row = &rows[index as usize];
-        let precision = row
-            .precision
-            .as_deref()
-            .or_else(|| identity_precision(row.identity.as_deref()));
-        if !row.merged && in_scope(row, config) {
-            if active_sources.contains_key(key) {
-                active_skipped.insert(index);
-            }
-            if precision == Some("street") {
-                source_keys.insert(index);
-            }
-        }
-        if row.visible_valid && in_scope(row, config) {
-            memberships.push((
-                npi_text
-                    .parse::<u64>()
-                    .expect("validated 10-digit NPI parses as u64"),
-                index,
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let Some((raw_npi, raw_key)) = trimmed.split_once('\t') else {
+            return Err(invalid(
+                "address evidence membership COPY row has 1 fields, expected 2",
             ));
+        };
+        if raw_key.contains('\t') {
+            let count = 2 + raw_key.bytes().filter(|&b| b == b'\t').count();
+            return Err(invalid(format!(
+                "address evidence membership COPY row has {count} fields, expected 2"
+            )));
         }
+        let npi_cow = decode_copy_cow(raw_npi);
+        let key_cow = decode_copy_cow(raw_key);
+        if let (Some(npi_text), Some(key)) = (npi_cow.as_deref(), key_cow.as_deref())
+            && npi_validity(npi_text) == NpiValidity::Valid
+            && let Some(&index) = key_index.get(key)
+        {
+            let row = &rows[index as usize];
+            let precision = row
+                .precision
+                .as_deref()
+                .or_else(|| identity_precision(row.identity.as_deref()));
+            if !row.merged && in_scope(row, config) {
+                if active_sources.contains_key(key) {
+                    active_skipped.insert(index);
+                }
+                if precision == Some("street") {
+                    source_keys.insert(index);
+                }
+            }
+            if row.visible_valid && in_scope(row, config) {
+                memberships.push((
+                    npi_text
+                        .parse::<u64>()
+                        .expect("validated 10-digit NPI parses as u64"),
+                    index,
+                ));
+            }
+        }
+        line.clear();
     }
     memberships.par_sort_unstable();
     memberships.dedup();
@@ -239,6 +256,7 @@ fn preferred_pairs(
             let mut related = Vec::new();
             let mut examined = 0u64;
             if source.visible_valid {
+                let bare_candidates = extract_bare_unit_candidates(source);
                 for &target_index in indexes {
                     if target_index == source_index {
                         continue;
@@ -248,7 +266,7 @@ fn preferred_pairs(
                         continue;
                     }
                     examined += 1;
-                    if match_pair(source, target).is_some() {
+                    if match_pair_with_bare(source, target, Some(&bare_candidates)).is_some() {
                         related.push(target_index);
                     }
                 }

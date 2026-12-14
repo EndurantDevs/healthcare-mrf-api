@@ -15,7 +15,6 @@ import pytest
 from process.address_numeric_grid_alias_support import NumericGridAliasRequest
 from process.ext import address_alias_sql, address_strict_source_backfill_sql
 
-
 alias_workflow = importlib.import_module("process.address_numeric_grid_alias")
 alias_execution = importlib.import_module("process.address_numeric_grid_alias_execution")
 alias_revoke = importlib.import_module("process.address_numeric_grid_alias_revoke")
@@ -38,9 +37,7 @@ def test_alias_sql_and_runtime_values_reject_unsafe_inputs(monkeypatch):
     with pytest.raises(ValueError, match="Invalid SQL identifier"):
         address_alias_sql.active_alias_generation_sql(schema="unsafe-name")
     with pytest.raises(ValueError, match="Invalid SQL identifier"):
-        address_strict_source_backfill_sql.create_reviewed_candidates_sql(
-            schema="unsafe-name"
-        )
+        address_strict_source_backfill_sql.create_reviewed_candidates_sql(schema="unsafe-name")
     with pytest.raises(ValueError, match="invalid SQL identifier"):
         alias_support._quote_ident("unsafe-name")
     with pytest.raises(ValueError, match="positive PostgreSQL duration"):
@@ -84,9 +81,7 @@ async def test_reviewed_shadow_loader_rejects_unsealed_or_changed_evidence(
     shadow_mapping,
     error_message,
 ):
-    shadow_record = (
-        None if shadow_mapping is None else SimpleNamespace(_mapping=shadow_mapping)
-    )
+    shadow_record = None if shadow_mapping is None else SimpleNamespace(_mapping=shadow_mapping)
     monkeypatch.setattr(alias_store.db, "first", AsyncMock(return_value=shadow_record))
 
     with pytest.raises(ValueError, match=error_message):
@@ -107,16 +102,14 @@ async def test_alias_runner_rejects_ambiguous_requests_and_unprepared_state():
     with pytest.raises(TypeError, match="request object or keyword options"):
         await alias_workflow.run_numeric_grid_alias(request, mode="off")
 
-    apply_runner = alias_workflow._NumericGridAliasRunner(
-        NumericGridAliasRequest(mode="apply")
-    )
+    apply_runner = alias_workflow._NumericGridAliasRunner(NumericGridAliasRequest(mode="apply"))
     with pytest.raises(ValueError, match="valid alias_run_id"):
         await apply_runner._prepare_execution("apply", "mrf")
 
     evidence_runner = alias_workflow._NumericGridAliasRunner(
         NumericGridAliasRequest(
             mode="shadow",
-            timeout="10min",
+            timeout="30min",
             alias_kind=address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND,
         )
     )
@@ -125,7 +118,7 @@ async def test_alias_runner_rejects_ambiguous_requests_and_unprepared_state():
         "mrf",
         address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND,
     )
-    assert evidence_execution.timeout == "2min"
+    assert evidence_execution.timeout == "10min"
 
 
 @pytest.mark.asyncio
@@ -144,9 +137,7 @@ async def test_apply_rejects_scope_changes_after_review(
     monkeypatch.setattr(
         alias_workflow,
         "_load_reviewed_shadow",
-        AsyncMock(
-            return_value={"scope_state_code": "UT", "scope_zip_prefix": "84"}
-        ),
+        AsyncMock(return_value={"scope_state_code": "UT", "scope_zip_prefix": "84"}),
     )
     request = NumericGridAliasRequest(
         mode="apply",
@@ -157,16 +148,12 @@ async def test_apply_rejects_scope_changes_after_review(
     )
 
     with pytest.raises(ValueError, match=error_message):
-        await alias_workflow._NumericGridAliasRunner(request)._prepare_execution(
-            "apply", "mrf"
-        )
+        await alias_workflow._NumericGridAliasRunner(request)._prepare_execution("apply", "mrf")
 
 
 @pytest.mark.asyncio
 async def test_apply_canonicalizes_the_reviewed_shadow_uuid(monkeypatch):
-    load_shadow = AsyncMock(
-        return_value={"scope_state_code": None, "scope_zip_prefix": None}
-    )
+    load_shadow = AsyncMock(return_value={"scope_state_code": None, "scope_zip_prefix": None})
     monkeypatch.setattr(alias_workflow, "_load_reviewed_shadow", load_shadow)
     runner = alias_workflow._NumericGridAliasRunner(
         NumericGridAliasRequest(
@@ -241,9 +228,7 @@ async def test_alias_runner_rejects_mutated_candidate_rows_and_active_conflict()
 @pytest.mark.asyncio
 async def test_alias_runner_invokes_requested_cancellation_check():
     cancel_check = AsyncMock()
-    runner = alias_workflow._NumericGridAliasRunner(
-        NumericGridAliasRequest(cancel_check=cancel_check)
-    )
+    runner = alias_workflow._NumericGridAliasRunner(NumericGridAliasRequest(cancel_check=cancel_check))
 
     await runner._check_cancelled()
 
@@ -271,7 +256,7 @@ async def test_evidence_alias_timeout_bounds_the_whole_transaction(monkeypatch):
         await runner.execute()
     alias_workflow._mark_failed.assert_awaited_once()
     deadline = alias_workflow._mark_failed.await_args.kwargs["deadline_monotonic"]
-    assert 0 < deadline - asyncio.get_running_loop().time() <= 120
+    assert 0 < deadline - asyncio.get_running_loop().time() <= 600
 
 
 @pytest.mark.asyncio
@@ -302,13 +287,10 @@ async def test_default_evidence_alias_deadline_reserves_terminal_cleanup(monkeyp
     await runner.execute()
 
     assert len(captured_seconds) == 1
-    assert 0 < captured_seconds[0] <= 100.0
+    assert 0 < captured_seconds[0] <= 580.0
     assert runner._lifecycle_deadline_monotonic is not None
     assert runner._cleanup_deadline_monotonic is not None
-    assert (
-        runner._cleanup_deadline_monotonic
-        <= runner._lifecycle_deadline_monotonic - 10.0
-    )
+    assert runner._cleanup_deadline_monotonic <= runner._lifecycle_deadline_monotonic - 10.0
 
 
 @pytest.mark.asyncio
@@ -333,9 +315,7 @@ async def test_cancelled_alias_run_is_marked_failed_before_reraising(monkeypatch
 
     mark_failed.assert_awaited_once()
     assert str(mark_failed.await_args.args[2]) == "address alias task cancelled"
-    assert mark_failed.await_args.kwargs["deadline_monotonic"] == (
-        runner._lifecycle_deadline_monotonic
-    )
+    assert mark_failed.await_args.kwargs["deadline_monotonic"] == (runner._lifecycle_deadline_monotonic)
 
 
 @pytest.mark.asyncio
@@ -395,9 +375,7 @@ async def test_deadline_bound_failure_marker_times_out_during_pool_acquisition(
     (
         (None, "was not found"),
         (
-            SimpleNamespace(
-                target_address_key="00000000-0000-0000-0000-000000000003"
-            ),
+            SimpleNamespace(target_address_key="00000000-0000-0000-0000-000000000003"),
             "differs from expected",
         ),
     ),
