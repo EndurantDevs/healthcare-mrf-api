@@ -182,6 +182,34 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CoverageStatistics'
+  /coverage/platform/summary:
+    get:
+      operationId: getPlatformCoverageSummary
+      summary: Precomputed platform-wide coverage summary across serving domains
+      description: Returns the persisted precomputed summary row without running live aggregate table counts on the request path.
+      responses:
+        '200':
+          description: Precomputed platform coverage summary payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformCoverageSummary'
+  /coverage/platform/summary/refresh:
+    post:
+      operationId: refreshPlatformCoverageSummary
+      summary: Recompute and persist the materialized platform-wide coverage summary
+      security:
+        - RegistryControlBearer: []
+        - RegistryControlHeader: []
+      responses:
+        '201':
+          description: Recomputed and persisted platform coverage summary payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformCoverageSummary'
+        '403':
+          $ref: '#/components/responses/RegistryControlDenied'
   /extensions/custom-import/search:
     post:
       operationId: searchCustomImportExtension
@@ -17194,6 +17222,278 @@ components:
         - providers_with_quality_scores
         - providers_with_prescription_history
         - prescription_codes_tracked
+      additionalProperties: false
+    PlatformCoverageNetworksSummary:
+      type: object
+      properties:
+        published_networks_count:
+          type: integer
+          nullable: true
+        network_provider_memberships_count:
+          type: integer
+          nullable: true
+        verified_office_memberships_count:
+          type: integer
+          nullable: true
+        verified_office_share:
+          type: number
+          nullable: true
+        network_provider_locations_count:
+          type: integer
+          nullable: true
+        states_covered_count:
+          type: integer
+          nullable: true
+        companies_count:
+          type: integer
+          nullable: true
+        directory_sources_count:
+          type: integer
+          nullable: true
+        generation_id:
+          type: integer
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - published_networks_count
+        - network_provider_memberships_count
+        - verified_office_memberships_count
+        - verified_office_share
+        - network_provider_locations_count
+        - states_covered_count
+        - companies_count
+        - directory_sources_count
+        - generation_id
+        - updated_at
+      additionalProperties: false
+    PlatformCoverageProvidersSummary:
+      type: object
+      properties:
+        total_npis_count:
+          type: integer
+          nullable: true
+        individual_npis_count:
+          type: integer
+          nullable: true
+        organization_npis_count:
+          type: integer
+          nullable: true
+        unified_provider_locations_count:
+          type: integer
+          nullable: true
+        verified_practice_locations_count:
+          type: integer
+          nullable: true
+        corroborated_practice_locations_count:
+          type: integer
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - total_npis_count
+        - individual_npis_count
+        - organization_npis_count
+        - unified_provider_locations_count
+        - verified_practice_locations_count
+        - corroborated_practice_locations_count
+        - updated_at
+      additionalProperties: false
+    PlatformCoverageHospitalsSummary:
+      type: object
+      properties:
+        published_hospitals_count:
+          type: integer
+          nullable: true
+        priced_services_count:
+          type: integer
+          nullable: true
+        standard_charges_count:
+          type: integer
+          nullable: true
+        negotiated_rates_count:
+          type: integer
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - published_hospitals_count
+        - priced_services_count
+        - standard_charges_count
+        - negotiated_rates_count
+        - updated_at
+      additionalProperties: false
+    PlatformCoverageFormulariesSummary:
+      type: object
+      properties:
+        aca_formularies_count:
+          type: integer
+          nullable: true
+        fhir_formularies_count:
+          type: integer
+          nullable: true
+        fhir_formulary_sources_count:
+          type: integer
+          nullable: true
+        total_formularies_count:
+          type: integer
+          nullable: true
+        drug_coverage_rows_count:
+          type: integer
+          nullable: true
+        active_medicare_pharmacies_count:
+          type: integer
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - aca_formularies_count
+        - fhir_formularies_count
+        - fhir_formulary_sources_count
+        - total_formularies_count
+        - drug_coverage_rows_count
+        - active_medicare_pharmacies_count
+        - updated_at
+      additionalProperties: false
+    PlatformCoverageMarketplaceSummary:
+      type: object
+      properties:
+        aca_plans_count:
+          type: integer
+          nullable: true
+        aca_issuers_count:
+          type: integer
+          nullable: true
+        plan_years:
+          type: array
+          items:
+            type: integer
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - aca_plans_count
+        - aca_issuers_count
+        - plan_years
+        - updated_at
+      additionalProperties: false
+    PlatformCoverageClaimsSummary:
+      type: object
+      properties:
+        procedure_codes_count:
+          type: integer
+          nullable: true
+        providers_with_claims_count:
+          type: integer
+          nullable: true
+        zip_codes_covered_count:
+          type: integer
+          nullable: true
+        providers_with_quality_scores_count:
+          type: integer
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - procedure_codes_count
+        - providers_with_claims_count
+        - zip_codes_covered_count
+        - providers_with_quality_scores_count
+        - updated_at
+      additionalProperties: false
+    PlatformCoverageFreshness:
+      type: object
+      properties:
+        latest_updated_at:
+          type: string
+          format: date-time
+          nullable: true
+        domains:
+          type: object
+          properties:
+            networks:
+              type: string
+              format: date-time
+              nullable: true
+            providers:
+              type: string
+              format: date-time
+              nullable: true
+            hospitals:
+              type: string
+              format: date-time
+              nullable: true
+            formularies:
+              type: string
+              format: date-time
+              nullable: true
+            marketplace:
+              type: string
+              format: date-time
+              nullable: true
+            claims:
+              type: string
+              format: date-time
+              nullable: true
+          required:
+            - networks
+            - providers
+            - hospitals
+            - formularies
+            - marketplace
+            - claims
+          additionalProperties: false
+      required:
+        - latest_updated_at
+        - domains
+      additionalProperties: false
+    PlatformCoverageSummary:
+      type: object
+      properties:
+        schema_version:
+          type: integer
+        computed_at:
+          type: string
+          format: date-time
+          nullable: true
+        materialized:
+          type: boolean
+        networks:
+          $ref: '#/components/schemas/PlatformCoverageNetworksSummary'
+        providers:
+          $ref: '#/components/schemas/PlatformCoverageProvidersSummary'
+        hospitals:
+          $ref: '#/components/schemas/PlatformCoverageHospitalsSummary'
+        formularies:
+          $ref: '#/components/schemas/PlatformCoverageFormulariesSummary'
+        marketplace:
+          $ref: '#/components/schemas/PlatformCoverageMarketplaceSummary'
+        claims:
+          $ref: '#/components/schemas/PlatformCoverageClaimsSummary'
+        freshness:
+          $ref: '#/components/schemas/PlatformCoverageFreshness'
+      required:
+        - schema_version
+        - computed_at
+        - materialized
+        - networks
+        - providers
+        - hospitals
+        - formularies
+        - marketplace
+        - claims
+        - freshness
       additionalProperties: false
     ImporterStats:
       type: object
