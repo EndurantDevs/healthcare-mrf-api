@@ -190,7 +190,8 @@ def test_strict_source_evidence_recomputes_key_and_identity_after_index_prefilte
     )
 
     assert "source.address_key = target.address_key" in sql
-    assert '"mrf".addr_key_v1(' in sql
+    assert '"mrf".addr_key_from_identity_v1(target.identity_key) = target.address_key' in sql
+    assert '"mrf".addr_key_v1(' not in sql
     assert '"mrf".addr_identity_key_v1(' in sql
     assert "= target.identity_key" in sql
     assert "source_bits" not in sql
