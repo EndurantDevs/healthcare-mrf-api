@@ -24,6 +24,8 @@ from api.custom_import_provider_http import (
 )
 from api.custom_import_provider_sql import ProviderImportQuery, compile_npi_entity_relation
 from api.network_address_scope import current_network_address_scope
+from api.provider_geo_search import canonical_cursor_extra_clause
+from api.provider_list_sql import _is_unified_address_table
 from api.signed_request_reader import signed_request_reader
 from process.custom_import.read_contracts import (
     DEFAULT_READ_TIMEOUT_MS,
@@ -99,10 +101,20 @@ class _GeoCursorBinding:
         if session is not self.session or self.query_fingerprint is not None:
             raise CustomImportReadUnavailableError("provider geo snapshot is unavailable")
         prepared = self.import_context.prepared if self.scope_preparer is None else self.scope_preparer.prepared
+        effective_query_by_name = dict(effective_query)
+        minimum = int((effective_query_by_name.get("query_parameters") or {}).get("min_address_sources") or 0)
+        if minimum and isinstance(effective_query_by_name.get("extra_clause"), str):
+            address_sql = str(effective_query_by_name.get("address_table_sql") or "")
+            effective_query_by_name["extra_clause"] = canonical_cursor_extra_clause(
+                effective_query_by_name["extra_clause"],
+                minimum,
+                address_sql,
+                is_unified_geo=_is_unified_address_table(address_sql),
+            )
         cursor_document_by_name = {
             "contract": "custom-import-provider-geo/v1",
             "native_query": {name: self.native_args.getlist(name) for name in self.native_args if name != "cursor"},
-            "effective_query": effective_query,
+            "effective_query": effective_query_by_name,
             "import_query": prepared.query_fingerprint,
             "require_match": self.import_context.require_match,
         }

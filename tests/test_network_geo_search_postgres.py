@@ -544,10 +544,8 @@ async def test_gated_npi_and_taxonomy_prefix_pages_keep_exact_parity(search_db, 
 async def _seed_v3_network_enrichment_tables(connection, base_schema: str, lineage: str, layout, custom_key) -> None:
     await connection.execute(
         f"""
-        CREATE SCHEMA IF NOT EXISTS tiger;
-        CREATE TABLE IF NOT EXISTS tiger.zcta5 (zcta5ce varchar(5) NOT NULL);
-        DELETE FROM tiger.zcta5;
-        INSERT INTO tiger.zcta5 VALUES ('60601');
+        CREATE TABLE "{base_schema}".zcta5 (zcta5ce varchar(5) NOT NULL);
+        INSERT INTO "{base_schema}".zcta5 VALUES ('60601');
         CREATE TABLE "{base_schema}".npi (npi bigint PRIMARY KEY, entity_type_code integer);
         CREATE TABLE "{base_schema}".npi_taxonomy (
             npi bigint NOT NULL,
@@ -571,10 +569,19 @@ async def _seed_v3_network_enrichment_tables(connection, base_schema: str, linea
         """
     )
     await connection.execute(
-        f"UPDATE {search._qualified(layout.base)} SET zip5='60601', taxonomy_array='{{1,2}}', confidence_score=80"
+        f"ALTER TABLE {search._qualified(layout.base)} ADD COLUMN IF NOT EXISTS source_count integer DEFAULT 2"
     )
     await connection.execute(
-        f"UPDATE {search._qualified(layout.custom)} SET zip5='99999', taxonomy_array='{{1}}', confidence_score=80 "
+        f"ALTER TABLE {search._qualified(layout.custom)} ADD COLUMN IF NOT EXISTS source_count integer DEFAULT 3"
+    )
+    await connection.execute(
+        f"UPDATE {search._qualified(layout.base)} SET zip5='60601', taxonomy_array='{{1,2}}', confidence_score=80, source_count=2"
+    )
+    await connection.execute(
+        f"UPDATE {search._qualified(layout.custom)} SET zip5='60601', taxonomy_array='{{1,2}}', confidence_score=80, source_count=3"
+    )
+    await connection.execute(
+        f"UPDATE {search._qualified(layout.custom)} SET zip5='99999', taxonomy_array='{{1}}', confidence_score=80, source_count=4 "
         "WHERE location_key=$1",
         custom_key,
     )
@@ -594,6 +601,7 @@ async def test_v3_network_geo_search_facts_and_npi_invalidation(search_db):
     assert descriptor["contract"] == search.CONTRACT
     assert descriptor["zip5_valid_populated"] is True
     assert descriptor["provider_facts_populated"] is True
+    assert descriptor["source_count_populated"] is True
     assert descriptor["npi_input"]["origin_generation"] == 1
     assert "local_lineage_id" not in descriptor["npi_input"]
 
@@ -603,7 +611,7 @@ async def test_v3_network_geo_search_facts_and_npi_invalidation(search_db):
     assert search._TAXONOMY_SCORE_INDEX not in {entry["name"] for entry in descriptor["indexes"]}
 
     search_records = await db.connection.fetch(
-        f"SELECT location_key, npi, entity_type_code, primary_taxonomy_array, npi_exists, zip5_valid "
+        f"SELECT location_key, npi, entity_type_code, primary_taxonomy_array, npi_exists, zip5_valid, source_count "
         f"FROM {relation} ORDER BY location_key"
     )
     record_by_key = {entry["location_key"]: entry for entry in search_records}
@@ -611,7 +619,9 @@ async def test_v3_network_geo_search_facts_and_npi_invalidation(search_db):
     assert record_by_key[db.keys[0]]["primary_taxonomy_array"] == [1]
     assert record_by_key[db.keys[0]]["npi_exists"] is True
     assert record_by_key[db.keys[0]]["zip5_valid"] is True
+    assert record_by_key[db.keys[0]]["source_count"] == 3
     assert record_by_key[db.keys[2]]["zip5_valid"] is False
+    assert record_by_key[db.keys[2]]["source_count"] == 4
 
     validation_json = json.dumps({"serving_readiness": {"geo_search": descriptor}})
     check_sql = f"SELECT {_GEO_SEARCH_NPI_CURRENT_SQL} FROM (SELECT $1::jsonb AS validation_json) AS candidate"

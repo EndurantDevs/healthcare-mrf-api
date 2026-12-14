@@ -18,16 +18,19 @@ from process.provider_geo_search import (
     LAYOUT,
     LAYOUT_WITH_SCORE,
     LAYOUT_WITH_ZIP,
+    LAYOUT_WITH_ZIP_VALID,
     LEGACY_LAYOUT,
     LEGACY_SEARCH_COLUMNS,
     RETIRE_LOCK_ID,
     SEARCH_COLUMNS,
+    SOURCE_COUNT_COLUMN,
     STATE_TABLE,
     TABLE_NAME_PATTERN,
     ZIP5_VALID_COLUMN,
     geo_address_score_column_available,
     geo_entity_type_column_available,
     geo_npi_index_available,
+    geo_source_count_column_available,
     geo_zip5_valid_column_available,
     input_keys_sql,
 )
@@ -56,6 +59,7 @@ class ProviderGeoSearch:
     has_address_score: bool = False
     has_npi_index: bool = False
     has_zip5_valid: bool = False
+    has_source_count: bool = False
 
 
 def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
@@ -73,10 +77,11 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
     return ProviderGeoSearch(
         f"{storage_identifier(schema)}.{table_name}",
         layout,
-        layout in (LAYOUT, LAYOUT_WITH_SCORE, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
-        layout in (LAYOUT, LAYOUT_WITH_SCORE) and has_address_score,
+        layout in (LAYOUT, LAYOUT_WITH_ZIP_VALID, LAYOUT_WITH_SCORE, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
+        layout in (LAYOUT, LAYOUT_WITH_ZIP_VALID, LAYOUT_WITH_SCORE) and has_address_score,
         len(state_record) > 5 and bool(state_record[5]),
-        layout == LAYOUT and len(state_record) > 6 and bool(state_record[6]),
+        layout in (LAYOUT, LAYOUT_WITH_ZIP_VALID) and len(state_record) > 6 and bool(state_record[6]),
+        layout == LAYOUT and len(state_record) > 7 and bool(state_record[7]),
     )
 
 
@@ -108,7 +113,7 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
     current_rows = await connection.all(
         text(
             f"""SELECT s.table_name, s.layout,
-                       s.layout IN (:layout, :layout_with_score, :layout_with_zip, :legacy_layout)
+                       s.layout IN (:layout, :layout_with_zip_valid, :layout_with_score, :layout_with_zip, :legacy_layout)
                        AND s.include_service_locations = :include_service_locations
                        AND COALESCE(has_table_privilege({relation}, 'SELECT'), false)
                        AND ((s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql}))
@@ -117,13 +122,15 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
                        {geo_entity_type_column_available(relation)} AS has_entity_type_code,
                        {geo_address_score_column_available(relation)} AS has_address_score,
                        {geo_npi_index_available(relation)} AS has_npi_index,
-                       {geo_zip5_valid_column_available(relation)} AS has_zip5_valid
+                       {geo_zip5_valid_column_available(relation)} AS has_zip5_valid,
+                       {geo_source_count_column_available(relation)} AS has_source_count
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),
         include_service_locations=include_service_locations,
         schema=schema,
         layout=LAYOUT,
+        layout_with_zip_valid=LAYOUT_WITH_ZIP_VALID,
         layout_with_score=LAYOUT_WITH_SCORE,
         layout_with_zip=LAYOUT_WITH_ZIP,
         legacy_layout=LEGACY_LAYOUT,
@@ -138,7 +145,7 @@ def provider_geo_search_sql(search: ProviderGeoSearch | None, *clauses: str) -> 
     used_columns = {quoted or unquoted.lower() for quoted, unquoted in _COLUMN_REFERENCE.findall(" ".join(clauses))}
     available_columns = (
         set(SEARCH_COLUMNS)
-        if search.layout in (LAYOUT, LAYOUT_WITH_SCORE, LAYOUT_WITH_ZIP)
+        if search.layout in (LAYOUT, LAYOUT_WITH_ZIP_VALID, LAYOUT_WITH_SCORE, LAYOUT_WITH_ZIP)
         else set(LEGACY_SEARCH_COLUMNS)
     )
     if search.has_entity_type_code:
@@ -148,7 +155,91 @@ def provider_geo_search_sql(search: ProviderGeoSearch | None, *clauses: str) -> 
         available_columns.add("confidence_score")
     if search.has_zip5_valid:
         available_columns.add(ZIP5_VALID_COLUMN)
+    if search.has_source_count:
+        available_columns.add(SOURCE_COUNT_COLUMN)
     return search.table_sql if used_columns <= available_columns else None
+
+
+def nearby_source_filter_sql(
+    minimum: int,
+    address_table_sql: str,
+    *,
+    is_unified_geo: bool,
+    use_inline_column: bool,
+) -> str:
+    """Filter min_address_sources inline when the active relation carries source_count."""
+    from api.address_source_filter import address_source_filter_sql
+
+    if not is_unified_geo:
+        return "FALSE"
+    if use_inline_column:
+        return address_source_filter_sql("a", minimum)
+    return (
+        f"EXISTS (SELECT 1 FROM {address_table_sql} source_address "
+        "WHERE source_address.location_key = a.location_key "
+        f"AND {address_source_filter_sql('source_address', minimum)})"
+    )
+
+
+def canonical_cursor_extra_clause(
+    extra_clause: str,
+    minimum: int,
+    address_table_sql: str,
+    *,
+    is_unified_geo: bool,
+) -> str:
+    """Keep custom-import cursor fingerprints stable across inline and EXISTS source-count filters."""
+    if not minimum or not is_unified_geo:
+        return extra_clause
+    inline_prefix = "\n          AND " + nearby_source_filter_sql(
+        minimum, address_table_sql, is_unified_geo=True, use_inline_column=True
+    )
+    if not extra_clause.startswith(inline_prefix):
+        return extra_clause
+    tail = extra_clause[len(inline_prefix) :]
+    if tail and not tail.startswith("\n"):
+        return extra_clause
+    legacy_prefix = "\n          AND " + nearby_source_filter_sql(
+        minimum, address_table_sql, is_unified_geo=True, use_inline_column=False
+    )
+    return legacy_prefix + tail
+
+
+def prepare_nearby_projection_filters(
+    extra_filters: list[str],
+    address_table_sql: str,
+    provider_search: ProviderGeoSearch | None,
+    query_context: dict[str, object],
+    callbacks_by_name: dict[str, object],
+) -> tuple[bool, bool, int]:
+    """Resolve active geo projections and prepend an inline or fallback min_address_sources clause."""
+    minimum = int(query_context["minimum"])
+    min_score = int(query_context["min_score"])
+    if not minimum and not min_score:
+        return False, False, 0
+    scoped_relation_fn = callbacks_by_name["scoped_relation"]
+    pre_extra = str(query_context["pre_extra_clause"])
+    ilike_clause = str(query_context["ilike_clause"])
+    has_network = scoped_relation_fn(address_table_sql, pre_extra, ilike_clause) is not None
+    has_provider = not has_network and provider_geo_search_sql(provider_search, pre_extra, ilike_clause) is not None
+    if not minimum:
+        return has_network, has_provider, 0
+    has_network_source = bool(callbacks_by_name["has_network_source_count"]()) if has_network else False
+    use_inline = (
+        has_network_source
+        if has_network
+        else (not has_provider or bool(provider_search and provider_search.has_source_count))
+    )
+    extra_filters.insert(
+        0,
+        nearby_source_filter_sql(
+            minimum,
+            address_table_sql,
+            is_unified_geo=bool(query_context["is_unified_geo"]),
+            use_inline_column=use_inline,
+        ),
+    )
+    return has_network, has_provider, 1
 
 
 async def request_geo_search(connection_scope, address_table_sql: str, **lookup):
@@ -179,8 +270,6 @@ async def resolve_nearby_taxonomy_arrays(
 
 def nearby_candidate_limit(target_identities: int, *, is_projected_search: bool, is_continuation: bool) -> int:
     """Choose the initial candidate limit without over-hydrating projected geo pages."""
-    if is_projected_search and is_continuation:
-        return target_identities
     if is_projected_search:
         return target_identities + min(max(target_identities // 10, 4), 16)
     return max((target_identities + 1) * 4, 16)
@@ -213,10 +302,11 @@ async def collect_nearby_page_rows(
     collected_rows: list[object] = []
     collected_identities: set[tuple[int, str]] = set()
     for batch_number in range(100):
+        remaining_identities = max(target_identities - len(collected_identities), 1)
         batch_limit = (
             candidate_limit
             if batch_number == 0 or not is_projected_search
-            else max(target_identities - len(collected_identities), 1)
+            else nearby_candidate_limit(remaining_identities, is_projected_search=True, is_continuation=True)
         )
         cursor_clause, cursor_parameters_by_name = cursor_filter_fn(batch_cursor)
         batch_rows = await fetch_batch_fn(
@@ -233,8 +323,6 @@ async def collect_nearby_page_rows(
         batch_identities, last_cursor = nearby_batch_identities(batch_rows)
         collected_identities.update(batch_identities)
         if len(collected_identities) >= target_identities:
-            break
-        if is_projected_search and batch_cursor is None and len(batch_rows) < batch_limit:
             break
         if last_cursor is None or last_cursor == batch_cursor:
             break

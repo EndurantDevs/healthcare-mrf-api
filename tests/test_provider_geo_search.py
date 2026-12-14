@@ -241,6 +241,7 @@ async def test_lookup_serves_only_a_fresh_current_generation(caplog):
         "include_service_locations": True,
         "schema": "mrf",
         "layout": provider_geo_search.LAYOUT,
+        "layout_with_zip_valid": provider_geo_search.LAYOUT_WITH_ZIP_VALID,
         "layout_with_score": provider_geo_search.LAYOUT_WITH_SCORE,
         "layout_with_zip": provider_geo_search.LAYOUT_WITH_ZIP,
         "legacy_layout": provider_geo_search.LEGACY_LAYOUT,
@@ -248,7 +249,10 @@ async def test_lookup_serves_only_a_fresh_current_generation(caplog):
     pin_sql, pin_parameters = fresh.statements[0]
     assert pin_sql.startswith("SELECT pg_try_advisory_xact_lock_shared(:retire_lock) AND")
     assert pin_parameters["retire_lock"] == provider_geo_search.RETIRE_LOCK_ID
-    assert "s.layout IN (:layout, :layout_with_score, :layout_with_zip, :legacy_layout)" in guard_sql
+    assert (
+        "s.layout IN (:layout, :layout_with_zip_valid, :layout_with_score, :layout_with_zip, :legacy_layout)"
+        in guard_sql
+    )
     assert "has_table_privilege(" in guard_sql
 
     prior = _Rows([(True,)], [("provider_geo_search_g5", provider_geo_search.LAYOUT, True, False)])
@@ -766,3 +770,88 @@ async def test_paginate_without_total_skips_count_and_preserves_later_totals(mon
     assert page2["next_cursor"] is None
     assert [provider["npi"] for provider in page2["items"]] == [1000000002]
     assert any("AS total_count" in sql for sql, _ in statements)
+
+
+def test_source_count_capability_gates_inline_provider_geo_predicate():
+    from api.provider_geo_search import nearby_source_filter_sql
+
+    with_source = ProviderGeoSearch('"mrf".provider_geo_search_g8', has_source_count=True)
+    without_source = ProviderGeoSearch(
+        '"mrf".provider_geo_search_g7',
+        layout=provider_geo_search.LAYOUT_WITH_ZIP_VALID,
+        has_zip5_valid=True,
+    )
+    assert provider_geo_search_sql(with_source, "AND a.source_count >= 2") == with_source.table_sql
+    assert provider_geo_search_sql(without_source, "AND a.source_count >= 2") is None
+    assert (
+        nearby_source_filter_sql(2, "mrf.entity_address_unified", is_unified_geo=True, use_inline_column=True)
+        == "a.source_count >= 2"
+    )
+    fallback_sql = nearby_source_filter_sql(
+        2, "mrf.entity_address_unified", is_unified_geo=True, use_inline_column=False
+    )
+    assert "source_address.location_key = a.location_key" in fallback_sql
+    assert "source_address.source_count >= 2" in fallback_sql
+    assert nearby_source_filter_sql(2, "mrf.npi_address", is_unified_geo=False, use_inline_column=True) == "FALSE"
+
+
+@pytest.mark.asyncio
+async def test_collect_nearby_page_rows_continues_when_hydration_drops_projected_candidates():
+    """Hydration filtering fewer rows than batch_limit must not terminate projected pagination early."""
+    from types import SimpleNamespace
+
+    from api.provider_geo_search import collect_nearby_page_rows
+
+    def _make_record(npi_val: int, addr_key: str, dist: float):
+        return SimpleNamespace(
+            _mapping={
+                "npi_code": npi_val,
+                "address_key": addr_key,
+                "cursor_distance_meters": dist,
+            }
+        )
+
+    queued_batches = [
+        [_make_record(1000000001, "00000000-0000-0000-0000-000000000001", 10.0)],
+        [_make_record(1000000002, "00000000-0000-0000-0000-000000000002", 20.0)],
+    ]
+    observed_calls = []
+
+    async def _fetch(_conn, _query, cursor_clause, params_by_name, _opts, **_kw):
+        observed_calls.append((cursor_clause, params_by_name["limit"]))
+        return queued_batches.pop(0) if queued_batches else []
+
+    page_records = await collect_nearby_page_rows(
+        connection=object(),
+        nearby_query=SimpleNamespace(search_table_sql='"mrf".provider_geo_search_g8'),
+        query_parameters_by_name={},
+        initial_cursor=None,
+        target_identities=2,
+        options_by_name={"use_search_page": True},
+        cursor_filter_fn=lambda cur: ("", {}) if cur is None else ("AND cursor", {"cur": cur}),
+        fetch_batch_fn=_fetch,
+    )
+    assert [provider_record._mapping["npi_code"] for provider_record in page_records] == [1000000001, 1000000002]
+    assert len(observed_calls) == 2 and observed_calls[0][1] == 6 and observed_calls[1][1] >= 5
+
+
+def test_canonical_cursor_extra_clause_matches_inline_and_exists_source_filters():
+    """Custom-import cursor fingerprints stay identical across inline and EXISTS source-count filters."""
+    from api.provider_geo_search import canonical_cursor_extra_clause
+    from api.provider_geo_sql import nearby_extra_clauses
+
+    inline_extra, _ = nearby_extra_clauses(["a.source_count >= 2", "a.state_name = :state"], None, 2)
+    legacy_filter = (
+        "EXISTS (SELECT 1 FROM mrf.entity_address_unified source_address "
+        "WHERE source_address.location_key = a.location_key AND source_address.source_count >= 2)"
+    )
+    legacy_extra, _ = nearby_extra_clauses([legacy_filter, "a.state_name = :state"], None, 2)
+    assert (
+        canonical_cursor_extra_clause(inline_extra, 2, "mrf.entity_address_unified", is_unified_geo=True)
+        == canonical_cursor_extra_clause(legacy_extra, 2, "mrf.entity_address_unified", is_unified_geo=True)
+        == legacy_extra
+    )
+    other_extra, _ = nearby_extra_clauses(["a.source_count >= 3", "a.state_name = :state"], None, 2)
+    assert (
+        canonical_cursor_extra_clause(other_extra, 3, "mrf.entity_address_unified", is_unified_geo=True) != legacy_extra
+    )

@@ -120,6 +120,11 @@ class CompactNetworkLayout:
         return bool(self.geo_search is not None and getattr(self, "_geo_search_has_provider_facts", False))
 
     @property
+    def has_geo_search_source_count(self) -> bool:
+        """Report whether the bound network_geo_search v3 receipt populates source_count."""
+        return bool(self.geo_search is not None and getattr(self, "_geo_search_has_source_count", False))
+
+    @property
     def city_search(self):
         """Use the location columns only when the candidate published them."""
         return self.geo_search if getattr(self, "_city_search", False) else None
@@ -254,6 +259,7 @@ def replace_compact_layout_base(layout, base):
         "_geo_search_has_address_scores",
         "_geo_search_has_zip5_valid",
         "_geo_search_has_provider_facts",
+        "_geo_search_has_source_count",
         "_city_search",
         "_network_search",
         "_network_stats_schema",
@@ -305,6 +311,11 @@ def bind_compact_geo_search_candidate(layout, candidate, *, geo_search_npi_curre
             search.get("contract") == GEO_SEARCH_V3_CONTRACT
             and search.get("provider_facts_populated") is True
             and bool(geo_search_npi_current),
+        )
+        object.__setattr__(
+            bound,
+            "_geo_search_has_source_count",
+            search.get("contract") == GEO_SEARCH_V3_CONTRACT and search.get("source_count_populated") is True,
         )
     stats_descriptor = network_stats_receipt(candidate)
     return bind_compact_network_stats(
