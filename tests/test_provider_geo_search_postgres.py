@@ -316,6 +316,52 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
 
 
 @pytest.mark.asyncio
+async def test_score_filter_selects_the_first_eligible_location_per_office(geo_db):
+    await geo_db.connection.execute("""
+        UPDATE mrf.entity_address_unified SET confidence_score = 65 WHERE location_key = 'loc-4-a';
+        INSERT INTO mrf.entity_address_unified
+            (location_key, npi, address_key, lat, long, state_name, type, taxonomy_array, confidence_score)
+        SELECT 'loc-4-' || role_name, npi, address_key, lat, long, state_name, role_name, taxonomy_array, score
+          FROM mrf.entity_address_unified
+         CROSS JOIN (VALUES ('primary', 31), ('site', 91), ('secondary', 65)) roles(role_name, score)
+         WHERE location_key = 'loc-4-a';
+    """)
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None
+        parameters_by_name = {**_CHICAGO, "radius": 10.0}
+        for minimum, expected in (
+            (0, "loc-4-primary"),
+            (31, "loc-4-primary"),
+            (45, "loc-4-a"),
+            (65, "loc-4-a"),
+            (66, "loc-4-site"),
+            (91, "loc-4-site"),
+            (92, None),
+        ):
+            clause = "\n AND a.npi = 4"
+            if minimum:
+                clause += f" AND a.confidence_score >= {minimum}"
+            live = await _answers(read, None, parameters_by_name, extra_clause=clause)
+            projected = await _answers(read, search, parameters_by_name, extra_clause=clause)
+            assert projected == live
+            assert live[0] == len(live[1]) == int(expected is not None)
+            if expected is not None:
+                assert live[1][0][1][0] == expected
+
+        # The two locations scoring 65 share one projection row. A cursor must see
+        # only the first eligible location for the whole office, including at ties.
+        assert await geo_db.connection.fetchval("SELECT count(*) FROM mrf.provider_geo_search_g1 WHERE npi = 4") == 3
+        query = _query(search, extra_clause=" AND a.npi = 4 AND a.confidence_score >= 45")
+        sql = build_native_nearby_sql(query, use_search_page=True, cursor_clause=" AND a.npi_code > :last_npi")
+        page = await read.all(text(sql), limit=5, last_npi=3, **parameters_by_name)
+        assert {page_row._mapping["location_key"] for page_row in page} == {"loc-4-a"}
+        assert not await read.all(text(sql), limit=5, last_npi=4, **parameters_by_name)
+
+
+@pytest.mark.asyncio
 async def test_zip_projection_keeps_aliases_with_distinct_effective_zips(geo_db):
     await geo_db.connection.execute("""
         UPDATE mrf.entity_address_unified

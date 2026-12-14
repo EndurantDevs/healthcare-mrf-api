@@ -220,7 +220,7 @@ WITH eligible AS (
     SELECT a.*, d.{ENTITY_TYPE_COLUMN},
            row_number() OVER (
                PARTITION BY a.npi, a.address_key, a.lat, a.long, a.state_name, a.taxonomy_array,
-                            COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5))
+                            COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)), a.{ADDRESS_SCORE_COLUMN}
                ORDER BY {_TYPE_RANK}, a.location_key
            ) AS group_rank
       FROM {relation_by_stage["addresses"]} AS a
@@ -230,8 +230,8 @@ WITH eligible AS (
       FROM {relation_by_stage["primary"]} AS t
      GROUP BY t.npi
 ), placed AS (
-    -- Keep the preferred row per provider address, point, taxonomy set and effective ZIP.
-    -- Use a distinct count for addresses with several such rows.
+    -- Keep one preferred row per score so a lower-scoring primary cannot hide
+    -- an eligible practice. The reader applies the score floor before ranking the office.
     SELECT e.npi, e.address_key, e.location_key, e.lat, e.long, e.state_name, e.type, e.address_precision,
            e.taxonomy_array, e.zip5, e.postal_code, e.{ADDRESS_SCORE_COLUMN}, e.{ENTITY_TYPE_COLUMN},
            primary_taxonomy.codes AS primary_taxonomy_codes,
