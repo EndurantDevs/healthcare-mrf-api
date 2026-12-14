@@ -498,16 +498,28 @@ mod tests {
                 .push_source_batch(&[(kind, id, "null")])
                 .is_err());
         }
-        let mut underscore = sampler("source-role-witness", 2);
-        underscore
-            .push_source_batch(&[("PractitionerRole", "123_group_456", "[\"Organization/a\"]")])
+        let mut non_fhir = sampler("source-role-witness", 2);
+        non_fhir
+            .push_source_batch(&[
+                ("PractitionerRole", "123_group_456", "[\"Organization/a\"]"),
+                (
+                    "PractitionerRole",
+                    "#ROLE001; M.S. & BCBA",
+                    "[\"Organization/a\"]",
+                ),
+            ])
             .unwrap();
+        let mut selected = non_fhir.selected_rows("a").unwrap();
+        selected.sort();
         assert_eq!(
-            underscore.selected_rows("a").unwrap(),
-            vec![vec![
-                "PractitionerRole".to_string(),
-                "123_group_456".to_string()
-            ]]
+            selected,
+            vec![
+                vec![
+                    "PractitionerRole".to_string(),
+                    "#ROLE001; M.S. & BCBA".to_string()
+                ],
+                vec!["PractitionerRole".to_string(), "123_group_456".to_string()],
+            ]
         );
     }
 

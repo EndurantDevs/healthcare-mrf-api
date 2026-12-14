@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from process.network_address_projection import _identifier
 from process.provider_directory_admission_seal import ADMISSION_RAW_METADATA_MAX_BYTES
+from process.registry_fhir_catalog_extraction import is_source_resource_id_for_kind
 
 TABLES = (
     "provider_directory_endpoint_dataset",
@@ -61,7 +62,7 @@ def text(value, bound):
 def registry_location_id(source_id, resource_id):
     """Allocate only a registry-domain identity for an exact source Location key."""
     text(source_id, 64)
-    require(type(resource_id) is str and re.fullmatch(r"[A-Za-z0-9.-]{1,64}", resource_id) is not None)
+    require(is_source_resource_id_for_kind("Location", resource_id))
     return uuid5(_SITE_DOMAIN, canonical([source_id, "Location", resource_id]))
 
 

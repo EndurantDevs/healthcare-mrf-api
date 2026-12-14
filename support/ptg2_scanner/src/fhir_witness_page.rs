@@ -47,29 +47,21 @@ pub fn is_fhir_id(text: &str) -> bool {
 }
 
 pub fn is_source_resource_id(text: &str) -> bool {
-    (1..=256).contains(&text.len()) && source_id_bytes(text)
+    (1..=256).contains(&text.len())
+        && !text.trim().is_empty()
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, 0x20..=0x7e) && byte != b'/')
 }
 
-/// Validate stored witness row ids, allowing printable non-slash ASCII InsurancePlan ids up to 256 bytes.
-pub fn is_source_resource_id_for_kind(kind: &str, text: &str) -> bool {
-    if kind == "InsurancePlan" {
-        return (1..=256).contains(&text.len())
-            && !text.trim().is_empty()
-            && text
-                .bytes()
-                .all(|byte| matches!(byte, 0x20..=0x7e) && byte != b'/');
-    }
+/// Validate stored witness row ids as 1..256 bytes of non-blank printable ASCII excluding '/'.
+pub fn is_source_resource_id_for_kind(_kind: &str, text: &str) -> bool {
     is_source_resource_id(text)
 }
 
 fn id_bytes(text: &str) -> bool {
     text.bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-}
-
-fn source_id_bytes(text: &str) -> bool {
-    text.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn exact_source_text(text: &str, maximum: usize) -> bool {
@@ -213,7 +205,8 @@ pub fn registry_location_uuid_bytes(
     source_id: &str,
     resource_id: &str,
 ) -> Result<[u8; 16], &'static str> {
-    if !exact_source_text(source_id, 64) || !is_fhir_id(resource_id) {
+    if !exact_source_text(source_id, 64) || !is_source_resource_id_for_kind("Location", resource_id)
+    {
         return Err("invalid_site_id");
     }
     let mut canonical = Vec::with_capacity(source_id.len() + resource_id.len() + 20);
@@ -419,7 +412,23 @@ mod tests {
         );
         let uuid = registry_location_uuid_bytes("source-one", "loc-1").unwrap();
         assert_eq!(format_uuid(&uuid).len(), 36);
+        assert_eq!(
+            format_uuid(&registry_location_uuid_bytes("source-one", "#LOC001").unwrap()),
+            "3fa4a3c7-100a-5c1f-83c4-d11a3b47d3f1"
+        );
+        assert_eq!(
+            format_uuid(
+                &registry_location_uuid_bytes("source-one", r#"LOC"A1","20260101"99"#).unwrap()
+            ),
+            "7b508f89-43a3-522c-b24d-d09fabba1bbf"
+        );
+        assert_eq!(
+            format_uuid(&registry_location_uuid_bytes("source-one", "LOC-Z+100").unwrap()),
+            "c1eeee10-163b-5853-be72-3d5593db6471"
+        );
         assert!(registry_location_uuid_bytes("source-one", "bad/id").is_err());
+        assert!(registry_location_uuid_bytes("source-one", "   ").is_err());
+        assert!(registry_location_uuid_bytes("source-one", "loc\n1").is_err());
         assert!(registry_location_uuid_bytes(" padded ", "loc-1").is_err());
     }
 
@@ -545,7 +554,10 @@ mod tests {
         assert_eq!(summary.counts.get("InsurancePlan"), Some(&1));
 
         for (kind, bad_id) in [
-            ("Organization", "org-100`"),
+            ("Organization", "org/100"),
+            ("Organization", "org\n100"),
+            ("Organization", "orgé"),
+            ("Location", "   "),
             ("InsurancePlan", ""),
             ("InsurancePlan", "   "),
             ("InsurancePlan", "plan/1"),
@@ -584,12 +596,20 @@ mod tests {
             format!("[\"InsurancePlan\",\"plan\\\"1`\",\"{hash}\"]")
         );
         assert_eq!(families["InsurancePlan"].1, 1);
+        let (org_root, org_families) =
+            fold_stored_resource_roots_page(&[("Organization", "#ORG001", &hash)], &allowed)
+                .unwrap();
+        assert_eq!(
+            String::from_utf8(org_root).unwrap(),
+            format!("[\"Organization\",\"#ORG001\",\"{hash}\"]")
+        );
+        assert_eq!(org_families["Organization"].1, 1);
         assert!(
-            fold_stored_resource_roots_page(&[("Organization", "org-100`", &hash)], &allowed)
+            fold_stored_resource_roots_page(&[("Organization", "org/100", &hash)], &allowed)
                 .is_err()
         );
 
-        let role_id = "123_group_456";
+        let role_id = "100-FNP-BC; PMHNP-BC-200";
         assert!(!is_fhir_id(role_id));
         assert!(is_source_resource_id(role_id));
         assert!(is_source_resource_id_for_kind("PractitionerRole", role_id));
@@ -603,7 +623,7 @@ mod tests {
             resource_type: "PractitionerRole",
             resource_id: role_id,
             payload_hash: &hash,
-            payload_json: r#"{"resource_id":"123_group_456"}"#,
+            payload_json: r#"{"resource_id":"100-FNP-BC; PMHNP-BC-200"}"#,
             acquired_resource_sha256: None,
         }];
         let role_summary = validate_witness_page(&role_rows, &role_options).unwrap();
