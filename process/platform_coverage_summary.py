@@ -844,7 +844,7 @@ def clear_platform_coverage_summary_cache() -> None:
 async def _run_cli() -> None:
     from db.connection import db
 
-    await db.set_bind()
+    await db.connect()
     try:
         async with db.session() as session:
             summary_by_field = await refresh_platform_coverage_summary(session)
@@ -852,7 +852,7 @@ async def _run_cli() -> None:
             clear_platform_coverage_summary_cache()
         print(json.dumps(summary_by_field, indent=2, sort_keys=True))
     finally:
-        await db.pop_bind()
+        await db.disconnect()
 
 
 if __name__ == "__main__":
