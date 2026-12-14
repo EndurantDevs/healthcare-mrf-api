@@ -383,7 +383,7 @@ async def test_desired_overlay_select_equals_complete_physical_population(monkey
             ) SELECT count(*) FROM difference""")
                 == 0
             )
-        assert metrics["duplicates_removed"] == 1
+        assert metrics["duplicates_removed"] == 0
         assert metrics["copied_existing"] == 4
         rows_by_id = {
             overlay_row.source_record_id: overlay_row

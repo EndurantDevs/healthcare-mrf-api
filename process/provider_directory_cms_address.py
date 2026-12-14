@@ -42,6 +42,7 @@ _DOMAIN = b"provider-directory-cms-native-address-input-v1\0"
 _RECIPE = {"refresh_mode": "full", "serving_only_refresh": False, "test_mode": False, "publish": True}
 _MODULES = (
     "process.provider_directory_fhir",
+    "process.provider_directory_address_overlay_collapse",
     "process.provider_directory_address_overlay_components",
     "process.provider_directory_cms_overlay_projection",
     "process.provider_directory_cms_native_projection",

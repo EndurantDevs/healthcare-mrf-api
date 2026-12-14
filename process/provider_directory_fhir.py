@@ -86,6 +86,7 @@ from db.models import (
 from db.plan_release_storage import storage_relation
 from process import provider_directory_address_batch as overlay_batch
 from process import provider_directory_address_overlay_keys as overlay_keys
+from process import provider_directory_address_overlay_schema as overlay_schema
 from process import provider_directory_anthem as anthem
 from process import provider_directory_anthem_partition as anthem_partition
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
@@ -7706,6 +7707,7 @@ def provider_directory_address_corroboration_sql(
     db_schema: str | None = None,
     *,
     view_name: str = PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW,
+    has_member_record_ids: bool = True,
 ) -> str:
     """Build a view that corroborates role-bound Provider Directory addresses.
 
@@ -7724,6 +7726,7 @@ def provider_directory_address_corroboration_sql(
         {
             "VIEW_REF": view_ref,
             "ADDRESS_OVERLAY_REF": _qt(schema, PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
+            "OVERLAY_MEMBER_ARRAY_SQL": overlay_schema.corroboration_member_array_sql(has_member_record_ids),
             "PRACTITIONER_ROLE_REF": _qt(schema, "provider_directory_practitioner_role"),
             "PRACTITIONER_REF": _qt(schema, "provider_directory_practitioner"),
             "LOCATION_REF": _qt(schema, "provider_directory_location"),
@@ -7740,16 +7743,18 @@ def provider_directory_address_corroboration_sql(
 
 async def publish_provider_directory_address_corroboration_view(db_schema: str | None = None) -> None:
     """Publish provider directory address corroboration view for provider-directory serving."""
-    await db.status(provider_directory_address_corroboration_sql(db_schema))
+    schema = db_schema or _schema()
+    has_member_ids = await overlay_schema.has_overlay_member_column(sys.modules[__name__], schema)
+    await db.status(provider_directory_address_corroboration_sql(schema, has_member_record_ids=has_member_ids))
 
 
-def provider_directory_address_corroboration_select_sql(db_schema: str | None = None) -> str:
+def provider_directory_address_corroboration_select_sql(
+    db_schema: str | None = None, *, has_member_record_ids: bool = True
+) -> str:
     """Build SQL for provider directory address corroboration select."""
-    sql = provider_directory_address_corroboration_sql(db_schema)
-    marker = " AS\n"
-    if marker not in sql:
-        raise ValueError("Provider Directory PTG corroboration SQL does not contain view AS marker")
-    return sql.split(marker, 1)[1].strip().rstrip(";")
+    return overlay_schema.corroboration_select_sql(
+        sys.modules[__name__], db_schema, has_member_record_ids=has_member_record_ids
+    )
 
 
 def _drop_address_corroboration_sql(schema: str, relation: str) -> str:
@@ -12105,7 +12110,8 @@ async def publish_provider_directory_address_corroboration_table(
         stage_table = _stage_table_name()
         stage_ref = _qt(schema, stage_table)
         target_ref = _qt(schema, relation)
-        select_sql = provider_directory_address_corroboration_select_sql(schema)
+        has_member_ids = await overlay_schema.has_overlay_member_column(sys.modules[__name__], schema)
+        select_sql = provider_directory_address_corroboration_select_sql(schema, has_member_record_ids=has_member_ids)
         try:
             publish_result = await _build_address_corroboration_stage(
                 schema,
@@ -68583,18 +68589,20 @@ def _provider_directory_address_overlay_columns() -> tuple[str, ...]:
         "address_precision",
         "source_updated_at",
         "published_at",
+        "member_record_ids",
     )
 
 
 def _provider_directory_address_overlay_source_columns() -> tuple[str, ...]:
     """Return columns emitted directly by Provider Directory source queries."""
-    archive_columns = {
+    excluded_columns = {
         "premise_key",
         "formatted_address",
         "formatted_address_version",
         "formatted_address_source",
+        "member_record_ids",
     }
-    return tuple(column for column in _provider_directory_address_overlay_columns() if column not in archive_columns)
+    return tuple(column for column in _provider_directory_address_overlay_columns() if column not in excluded_columns)
 
 
 def provider_directory_address_overlay_table_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
@@ -68629,57 +68637,42 @@ def provider_directory_address_overlay_table_sql(db_schema: str | None = None, t
         formatted_address_source varchar(32),
         address_precision varchar(32) NOT NULL DEFAULT 'street',
         source_updated_at timestamp,
-        published_at timestamp NOT NULL DEFAULT now()
+        published_at timestamp NOT NULL DEFAULT now(),
+        member_record_ids varchar[]
     );
     """
 
 
-def address_overlay_coordinate_columns_sql(
-    db_schema: str | None = None,
-    table_name: str | None = None,
-) -> str:
+def address_overlay_coordinate_columns_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
     """Add optional coordinate columns to older Provider Directory overlay tables."""
-    schema = db_schema if db_schema is not None else _schema()
-    table_ref = _qt(schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    return f"""
-    ALTER TABLE {table_ref}
-        ADD COLUMN IF NOT EXISTS lat numeric,
-        ADD COLUMN IF NOT EXISTS long numeric;
-    """
+    return overlay_schema.coordinate_columns_sql(
+        _schema() if db_schema is None else db_schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
+    )
 
 
-def address_overlay_formatted_address_columns_sql(
-    db_schema: str | None = None,
-    table_name: str | None = None,
-) -> str:
+def address_overlay_formatted_address_columns_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
     """Add archive-backed formatted-address columns to older overlay tables."""
-    schema = db_schema if db_schema is not None else _schema()
-    table_ref = _qt(schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    return f"""
-    ALTER TABLE {table_ref}
-        ADD COLUMN IF NOT EXISTS formatted_address varchar,
-        ADD COLUMN IF NOT EXISTS formatted_address_version smallint,
-        ADD COLUMN IF NOT EXISTS formatted_address_source varchar(32);
-    """
+    return overlay_schema.formatted_address_columns_sql(
+        _schema() if db_schema is None else db_schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
+    )
 
 
-def address_overlay_premise_key_column_sql(
-    db_schema: str | None = None,
-    table_name: str | None = None,
-) -> str:
+def address_overlay_premise_key_column_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
     """Add the archive-backed premise key to older overlay tables."""
-    schema = db_schema if db_schema is not None else _schema()
-    table_ref = _qt(schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    return f"""
-    ALTER TABLE {table_ref}
-        ADD COLUMN IF NOT EXISTS premise_key uuid;
-    """
+    return overlay_schema.premise_key_column_sql(
+        _schema() if db_schema is None else db_schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
+    )
+
+
+def address_overlay_member_column_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
+    """Add nullable member_record_ids to older Provider Directory overlay tables."""
+    return overlay_schema.member_record_ids_column_sql(
+        _schema() if db_schema is None else db_schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
+    )
 
 
 async def _ensure_provider_directory_address_overlay_table(schema: str) -> None:
-    from process.provider_directory_address_overlay_schema import ensure_address_overlay_table
-
-    await ensure_address_overlay_table(sys.modules[__name__], schema)
+    await overlay_schema.ensure_address_overlay_table(sys.modules[__name__], schema)
 
 
 def _address_overlay_index_name(table_name: str, suffix: str) -> str:

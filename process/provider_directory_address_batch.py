@@ -9,6 +9,7 @@ from process import provider_directory_address_overlay_archive as overlay_archiv
 from process.ext import address_alias_sql
 from process.ext import address_batch_stage as batches
 from process.ext.address_format import ADDRESS_FORMAT_SOURCE, ADDRESS_FORMAT_VERSION
+from process.provider_directory_address_overlay_collapse import OVERLAY_MEMBER_COLUMN
 from process.provider_directory_address_overlay_components import address_overlay_archive_coordinate_predicate
 
 _ACTIVE = ContextVar("provider_directory_address_batch", default=None)
@@ -137,10 +138,12 @@ def _archive_parts(columns, expressions):
 
 def component_insert_sql(fhir, context, select_sql):
     """Write prepared labels and archive fields during the component INSERT instead of rewriting each row."""
+    columns = context["columns"].split(", ")
+    if OVERLAY_MEMBER_COLUMN not in columns:
+        columns.append(OVERLAY_MEMBER_COLUMN)
     relation = current()
     if relation is None and _ARCHIVE.get() is None:
-        return f"INSERT INTO {context['stage_ref']} ({context['columns']}) {select_sql};"
-    columns = context["columns"].split(", ")
+        return f"INSERT INTO {context['stage_ref']} ({', '.join(columns)}) {select_sql};"
     expressions = [f"stage_row.{name}" for name in columns]
     joins = ""
     if relation is not None:

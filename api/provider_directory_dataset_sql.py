@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import text
 
 from db.provider_directory_readiness import dataset_relation_ready_predicate
+from process.provider_directory_address_overlay_collapse import member_array_sql, member_resource_id_sql
 from process.provider_directory_named_edition import HEADER, source_registration_sql, source_relation_sql
 
 _SOURCE_COLUMNS = {
@@ -397,16 +398,23 @@ def directory_location_status_sql(
 
 # OFFSET 0 keeps the fallback keyed to each matched office across the named dataset union.
 _LOCATION_STATUS_SQL = """
-        WITH {current_dataset_ctes_sql}, matched_overlays AS MATERIALIZED (
-            SELECT overlay.source_record_id,
+        WITH {current_dataset_ctes_sql}, representative_matches AS MATERIALIZED (
+            SELECT overlay.source_record_id AS representative_record_id,
+                   {matched_record_id_expr} AS source_record_id,
                    overlay.source_id,
-                   overlay.resource_id,
-                   overlay.last_seen_run_id
-              FROM {overlay_table_sql} AS overlay
+                   {matched_resource_id_expr} AS resource_id,
+                   overlay.last_seen_run_id,
+                   TRUE AS is_overlay_match
+              FROM {overlay_table_sql} AS overlay{member_unnest_join}
              WHERE overlay.source_record_id = ANY(:source_record_ids)
                AND overlay.resource_type = 'PractitionerRole'
+        ), matched_overlays AS MATERIALIZED (
+            SELECT representative_record_id, source_record_id, source_id, resource_id,
+                   last_seen_run_id, is_overlay_match
+              FROM representative_matches{member_direct_union_sql}
         ), visible_roles AS NOT MATERIALIZED (
-            SELECT overlay.source_record_id,
+            SELECT overlay.representative_record_id,
+                   overlay.source_record_id,
                    CASE
                        WHEN role.resource_id IS NOT NULL THEN jsonb_build_object(
                            'active', role.active,
@@ -422,7 +430,7 @@ _LOCATION_STATUS_SQL = """
                 ON source.source_id = overlay.source_id
               JOIN current_datasets AS dataset
                 ON dataset.endpoint_id = source.endpoint_id
-               AND dataset.run_id = overlay.last_seen_run_id
+               AND (overlay.last_seen_run_id IS NULL OR dataset.run_id = overlay.last_seen_run_id)
          LEFT JOIN {role_table_sql} AS role
                 ON role.source_id = overlay.source_id
                AND role.resource_id = overlay.resource_id
@@ -439,18 +447,67 @@ _LOCATION_STATUS_SQL = """
              WHERE role.resource_id IS NOT NULL
                 OR resource.resource_id IS NOT NULL
         )
-        SELECT visible_role.source_record_id,
-               {location_status_sql} AS location_status
-          FROM visible_roles AS visible_role
-      GROUP BY visible_role.source_record_id;
+        SELECT matched.source_record_id,
+               matched.representative_record_id,
+               CASE
+                   WHEN COUNT(visible_role.source_record_id) > 0
+                       THEN {location_status_sql}
+                   ELSE 'unknown'::varchar
+               END AS location_status,
+               (COUNT(visible_role.source_record_id) > 0) AS is_visible
+          FROM matched_overlays AS matched
+     LEFT JOIN visible_roles AS visible_role
+            ON visible_role.source_record_id = matched.source_record_id
+           AND visible_role.representative_record_id = matched.representative_record_id
+      GROUP BY matched.source_record_id, matched.representative_record_id
+        HAVING BOOL_OR(matched.is_overlay_match) OR COUNT(visible_role.source_record_id) > 0;
         """
 
+_MEMBER_DIRECT_STATUS_UNION_SQL = """
+            UNION ALL
+            SELECT requested.source_record_id AS representative_record_id,
+                   requested.source_record_id,
+                   split_part(requested.source_record_id, ':', 3)::varchar AS source_id,
+                   split_part(requested.source_record_id, ':', 4)::varchar AS resource_id,
+                   NULL::varchar AS last_seen_run_id,
+                   FALSE AS is_overlay_match
+              FROM unnest(CAST(:source_record_ids AS varchar[])) AS requested(source_record_id)
+             WHERE requested.source_record_id LIKE 'provider_directory_fhir:practitioner_role:%'
+               AND NULLIF(split_part(requested.source_record_id, ':', 3), '') IS NOT NULL
+               AND NULLIF(split_part(requested.source_record_id, ':', 4), '') IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM representative_matches AS rep
+                    WHERE rep.source_record_id = requested.source_record_id
+               )"""
 
-def location_status_query(schema: str, overlay_table_sql: str, editions=()):
+
+def location_status_query(
+    schema: str,
+    overlay_table_sql: str,
+    editions=(),
+    *,
+    has_member_record_ids: bool = True,
+):
     """Resolve office status from the selected immutable directory resources."""
+    if has_member_record_ids:
+        matched_record_id_expr = "member.source_record_id::varchar"
+        matched_resource_id_expr = member_resource_id_sql("overlay", "member.source_record_id")
+        member_unnest_join = (
+            f"\n             CROSS JOIN LATERAL unnest({member_array_sql('overlay')}) AS member(source_record_id)"
+        )
+        member_direct_union_sql = _MEMBER_DIRECT_STATUS_UNION_SQL
+    else:
+        matched_record_id_expr = "overlay.source_record_id"
+        matched_resource_id_expr = "overlay.resource_id"
+        member_unnest_join = ""
+        member_direct_union_sql = ""
     query = _LOCATION_STATUS_SQL.format(
         current_dataset_ctes_sql=directory_current_dataset_ctes_sql(schema),
         overlay_table_sql=overlay_table_sql,
+        matched_record_id_expr=matched_record_id_expr,
+        matched_resource_id_expr=matched_resource_id_expr,
+        member_unnest_join=member_unnest_join,
+        member_direct_union_sql=member_direct_union_sql,
         schema=schema,
         role_table_sql=f"{schema}.provider_directory_practitioner_role",
         resource_table_sql=f"{schema}.provider_directory_dataset_resource",
@@ -498,8 +555,8 @@ _CURRENT_GEO_EVIDENCE_SQL = """
         )
         SELECT requested.npi, requested.address_key::text AS address_key,
                ARRAY_AGG(
-                   DISTINCT overlay.source_record_id
-                   ORDER BY overlay.source_record_id
+                   DISTINCT {geo_record_id_expr}
+                   ORDER BY {geo_record_id_expr}
                ) AS source_record_ids, COUNT(DISTINCT current_run.dataset_id)::integer AS provider_directory_source_count
           FROM requested_candidates AS requested
           JOIN {overlay_table} AS overlay
@@ -507,12 +564,12 @@ _CURRENT_GEO_EVIDENCE_SQL = """
            AND overlay.address_key = requested.address_key
           JOIN current_provider_directory_runs AS current_run
             ON current_run.source_id = overlay.source_id
-           AND current_run.run_id = overlay.last_seen_run_id
+           AND current_run.run_id = overlay.last_seen_run_id{geo_member_unnest_join}
           JOIN LATERAL (
               SELECT 1 FROM {dataset_resource_table} AS dataset_resource
                WHERE dataset_resource.dataset_id = current_run.dataset_id
                  AND dataset_resource.resource_type = overlay.resource_type
-                 AND dataset_resource.resource_id = overlay.resource_id
+                 AND dataset_resource.resource_id = {geo_member_resource_id_expr}
                LIMIT 1
           ) AS membership ON true
          WHERE overlay.source_record_id IS NOT NULL
@@ -520,13 +577,33 @@ _CURRENT_GEO_EVIDENCE_SQL = """
     """
 
 
-def current_geo_evidence_sql(source_table, dataset_table, dataset_resource_table, overlay_table):
+def current_geo_evidence_sql(
+    source_table,
+    dataset_table,
+    dataset_resource_table,
+    overlay_table,
+    *,
+    has_member_record_ids: bool = True,
+):
     """Build bounded current-dataset provenance using the caller's scoped relations."""
+    if has_member_record_ids:
+        geo_record_id_expr = "member.source_record_id"
+        geo_member_resource_id_expr = member_resource_id_sql("overlay", "member.source_record_id")
+        geo_member_unnest_join = (
+            f"\n          CROSS JOIN LATERAL unnest({member_array_sql('overlay')}) AS member(source_record_id)"
+        )
+    else:
+        geo_record_id_expr = "overlay.source_record_id"
+        geo_member_resource_id_expr = "overlay.resource_id"
+        geo_member_unnest_join = ""
     return _CURRENT_GEO_EVIDENCE_SQL.format(
         source_table=source_table,
         dataset_table=dataset_table,
         dataset_resource_table=dataset_resource_table,
         overlay_table=overlay_table,
+        geo_record_id_expr=geo_record_id_expr,
+        geo_member_resource_id_expr=geo_member_resource_id_expr,
+        geo_member_unnest_join=geo_member_unnest_join,
     )
 
 
@@ -539,6 +616,25 @@ def prune_editions_for_record_ids(editions, record_ids):
     for raw_record_id in record_ids:
         parts = str(raw_record_id or "").strip().split(":")
         if len(parts) >= 4 and parts[0] == "provider_directory_fhir" and parts[1] == "practitioner_role" and parts[2]:
+            source_id_set.add(parts[2])
+    if not source_id_set:
+        return edition_list
+    return tuple(
+        edition
+        for edition in edition_list
+        if any(source_id in source_id_set for source_id in getattr(edition, "source_ids", ()))
+    )
+
+
+def prune_editions_for_fhir_ids(editions, record_ids):
+    """Restrict named directory editions to source_ids referenced by any FHIR record ID."""
+    edition_list = tuple(editions or ())
+    if len(edition_list) <= 1:
+        return edition_list
+    source_id_set = set()
+    for raw_record_id in record_ids:
+        parts = str(raw_record_id or "").strip().split(":")
+        if len(parts) >= 4 and parts[0] == "provider_directory_fhir" and parts[2]:
             source_id_set.add(parts[2])
     if not source_id_set:
         return edition_list

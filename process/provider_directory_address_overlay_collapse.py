@@ -1,0 +1,121 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+
+"""Lossless content-key collapse SQL for the Provider Directory address overlay."""
+
+from __future__ import annotations
+
+OVERLAY_MEMBER_COLUMN = "member_record_ids"
+
+OVERLAY_CONTENT_KEY_COLUMNS = (
+    "source_id",
+    "last_seen_run_id",
+    "resource_type",
+    "npi",
+    "address_key",
+    "first_line",
+    "second_line",
+    "city_name",
+    "state_name",
+    "state_code",
+    "postal_code",
+    "country_code",
+    "telephone_number",
+    "fax_number",
+    "phone_number",
+    "fax_number_digits",
+    "lat",
+    "long",
+    "address_precision",
+)
+
+OVERLAY_RAW_SOURCE_COLUMNS = (
+    "source_record_id",
+    "source_id",
+    "last_seen_run_id",
+    "resource_type",
+    "resource_id",
+    "npi",
+    "address_key",
+    "first_line",
+    "second_line",
+    "city_name",
+    "state_name",
+    "state_code",
+    "postal_code",
+    "country_code",
+    "telephone_number",
+    "fax_number",
+    "phone_number",
+    "fax_number_digits",
+    "lat",
+    "long",
+    "address_precision",
+    "source_updated_at",
+    "published_at",
+)
+
+REKEY_CONTENT_KEY_COLUMNS = (
+    *OVERLAY_CONTENT_KEY_COLUMNS,
+    "formatted_address",
+    "formatted_address_version",
+    "formatted_address_source",
+)
+
+
+def member_array_sql(overlay_alias: str) -> str:
+    """Return a non-empty varchar[] of member record IDs for one overlay row."""
+    return (
+        f"COALESCE(NULLIF({overlay_alias}.{OVERLAY_MEMBER_COLUMN}, ARRAY[]::varchar[]), "
+        f"ARRAY[{overlay_alias}.source_record_id])"
+    )
+
+
+def member_resource_id_sql(overlay_alias: str, member_expr: str) -> str:
+    """Resolve the FHIR resource ID for an expanded overlay member record ID."""
+    return (
+        f"CASE WHEN {member_expr} = {overlay_alias}.source_record_id "
+        f"THEN {overlay_alias}.resource_id "
+        f"ELSE COALESCE(NULLIF(split_part({member_expr}, ':', 4), ''), {overlay_alias}.resource_id) "
+        "END"
+    )
+
+
+def collapse_component_select_sql(raw_select_sql: str, duplicate_order: str) -> str:
+    """Deduplicate by source_record_id first, then collapse identical content rows losslessly."""
+    raw_columns_sql = ", ".join(OVERLAY_RAW_SOURCE_COLUMNS)
+    group_by_sql = ", ".join(OVERLAY_CONTENT_KEY_COLUMNS)
+    return (
+        "SELECT "
+        "MIN(deduped_overlay.source_record_id)::varchar AS source_record_id, "
+        "deduped_overlay.source_id, "
+        "deduped_overlay.last_seen_run_id, "
+        "deduped_overlay.resource_type, "
+        "(MIN(ARRAY[deduped_overlay.source_record_id, deduped_overlay.resource_id]))[2]::varchar AS resource_id, "
+        "deduped_overlay.npi, "
+        "deduped_overlay.address_key, "
+        "deduped_overlay.first_line, "
+        "deduped_overlay.second_line, "
+        "deduped_overlay.city_name, "
+        "deduped_overlay.state_name, "
+        "deduped_overlay.state_code, "
+        "deduped_overlay.postal_code, "
+        "deduped_overlay.country_code, "
+        "deduped_overlay.telephone_number, "
+        "deduped_overlay.fax_number, "
+        "deduped_overlay.phone_number, "
+        "deduped_overlay.fax_number_digits, "
+        "deduped_overlay.lat, "
+        "deduped_overlay.long, "
+        "deduped_overlay.address_precision, "
+        "MAX(deduped_overlay.source_updated_at) AS source_updated_at, "
+        "MAX(deduped_overlay.published_at) AS published_at, "
+        "CASE WHEN COUNT(*) > 1 "
+        "THEN ARRAY_AGG(deduped_overlay.source_record_id ORDER BY deduped_overlay.source_record_id)::varchar[] "
+        f"ELSE NULL::varchar[] END AS {OVERLAY_MEMBER_COLUMN} "
+        "FROM ("
+        f"SELECT DISTINCT ON (source_record_id) {raw_columns_sql} "
+        f"FROM ({raw_select_sql}) AS raw_overlay "
+        f"ORDER BY source_record_id, {duplicate_order}"
+        ") AS deduped_overlay "
+        f"GROUP BY {group_by_sql}"
+    )
