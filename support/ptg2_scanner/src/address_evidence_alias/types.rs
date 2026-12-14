@@ -42,6 +42,8 @@ struct ArchiveRow {
     marker_features: AddressEvidenceFeatures,
     raw_geo: Option<String>,
     stored_geo: Option<String>,
+    explicit_unit: bool,
+    has_colon: bool,
     global_valid: bool,
     visible_valid: bool,
 }
@@ -136,8 +138,11 @@ fn copy_fields(line: &str, expected: usize, kind: &str) -> io::Result<Vec<Option
 
 fn parse_archive(path: &Path) -> io::Result<Vec<ArchiveRow>> {
     let mut inputs = Vec::new();
-    for line in BufReader::new(File::open(path)?).lines() {
-        let fields = copy_fields(&line?, 13, "address evidence archive")?;
+    let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? > 0 {
+        let fields = copy_fields(&line, 13, "address evidence archive")?;
+        line.clear();
         let strict_bits = fields[9]
             .as_deref()
             .unwrap_or("0")
@@ -212,6 +217,9 @@ fn build_archive_row(input: ArchiveInput) -> ArchiveRow {
         && input.stored_state.is_some()
         && input.stored_zip.is_some()
         && canonical.line1_norm.is_some();
+    let explicit_unit = has_explicit_unit(raw.first.as_deref(), raw.second.as_deref());
+    let has_colon = raw.first.as_deref().is_some_and(|v| v.contains(':'))
+        || raw.second.as_deref().is_some_and(|v| v.contains(':'));
     ArchiveRow {
         key: input.key,
         identity: input.identity,
@@ -225,6 +233,8 @@ fn build_archive_row(input: ArchiveInput) -> ArchiveRow {
         marker_features,
         raw_geo,
         stored_geo,
+        explicit_unit,
+        has_colon,
         global_valid,
         visible_valid,
     }

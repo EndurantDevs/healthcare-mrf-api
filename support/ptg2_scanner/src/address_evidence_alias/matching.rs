@@ -9,15 +9,19 @@ fn street_has_house_number(features: &AddressEvidenceFeatures, source_first_line
     let Some(first_line) = source_first_line else {
         return false;
     };
-    ascii_tokens_with_offsets(first_line)
-        .first()
-        .is_some_and(|(token, _)| {
-            let bytes = token.as_bytes();
-            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-            digits > 0
-                && (digits == bytes.len()
-                    || (digits + 1 == bytes.len() && bytes[digits].is_ascii_lowercase()))
-        })
+    let bytes = first_line.as_bytes();
+    let Some(start) = bytes.iter().position(u8::is_ascii_alphanumeric) else {
+        return false;
+    };
+    let end = bytes[start..]
+        .iter()
+        .position(|b| !b.is_ascii_alphanumeric())
+        .map_or(bytes.len(), |offset| start + offset);
+    let token = &bytes[start..end];
+    let digits = token.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && (digits == token.len()
+            || (digits + 1 == token.len() && token[digits].is_ascii_alphabetic()))
 }
 
 fn street_relation(
@@ -37,8 +41,8 @@ fn street_relation(
     if source.direction.is_none()
         && target.direction.is_some()
         && source.suffix == target.suffix
-        && street_has_house_number(source, source_first_line)
         && source.directionless == target.directionless
+        && street_has_house_number(source, source_first_line)
     {
         return Some(StreetRelation::MissingDirection);
     }
@@ -77,16 +81,17 @@ fn ascii_tokens_with_offsets(value: &str) -> Vec<(String, usize)> {
     tokens
 }
 
-fn explicit_unit(row: &ArchiveRow) -> bool {
-    let text = format!(
-        "{} {}",
-        row.raw.first.as_deref().unwrap_or(""),
-        row.raw.second.as_deref().unwrap_or("")
-    );
-    text.contains('#')
-        || ascii_tokens_with_offsets(&text)
-            .iter()
-            .any(|(token, _)| address_evidence_unit_prefix(token).is_some())
+fn has_explicit_unit(first: Option<&str>, second: Option<&str>) -> bool {
+    for part in [first, second].into_iter().flatten() {
+        if part.contains('#')
+            || ascii_tokens_with_offsets(part)
+                .iter()
+                .any(|(token, _)| address_evidence_unit_prefix(token).is_some())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn removes_route_number(tokens: &[(String, usize)], base_end: usize) -> bool {
@@ -123,7 +128,13 @@ fn canonical_for(row: &ArchiveRow, first: &str, second: &str) -> CanonicalAddres
     )
 }
 
-fn bare_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
+struct BareUnitCandidate<'a> {
+    base: &'a str,
+    bare_value: String,
+    base_features: AddressEvidenceFeatures,
+}
+
+fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate<'_>> {
     if !source
         .raw
         .second
@@ -132,16 +143,16 @@ fn bare_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch
         .trim_matches(' ')
         .is_empty()
         || !source.features.unit.is_empty()
-        || target.features.unit.is_empty()
-        || !explicit_unit(target)
     {
-        return None;
+        return Vec::new();
     }
-    let (prefix, _) = address_evidence_unit_parts(&target.features.unit)?;
     let first = source.raw.first.as_deref().unwrap_or("");
     let tokens = ascii_tokens_with_offsets(first);
+    let mut candidates = Vec::with_capacity(2);
     for tail_size in 1..=2 {
-        let base_end = tokens.len().checked_sub(tail_size)?;
+        let Some(base_end) = tokens.len().checked_sub(tail_size) else {
+            break;
+        };
         if base_end < 2 {
             continue;
         }
@@ -157,16 +168,47 @@ fn bare_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch
             .map(|(token, _)| token.as_str())
             .collect::<String>();
         let base = first[..tokens[base_end].1].trim_end_matches([' ', ',']);
-        let alternate_second = format!("{prefix} {bare_value}");
-        let alternate = canonical_for(source, base, &alternate_second);
+        let base_features = address_evidence_features(Some(base), None);
+        candidates.push(BareUnitCandidate {
+            base,
+            bare_value,
+            base_features,
+        });
+    }
+    candidates
+}
+
+fn bare_unit_match_with_candidates(
+    source: &ArchiveRow,
+    target: &ArchiveRow,
+    candidates: &[BareUnitCandidate<'_>],
+) -> Option<PairMatch> {
+    if candidates.is_empty() || target.features.unit.is_empty() || !target.explicit_unit {
+        return None;
+    }
+    let (prefix, _) = address_evidence_unit_parts(&target.features.unit)?;
+    let mut skipped_without_relation: Vec<&BareUnitCandidate<'_>> = Vec::new();
+    for candidate in candidates {
+        let Some(relation) = street_relation(
+            &candidate.base_features,
+            Some(candidate.base),
+            &target.features,
+        ) else {
+            skipped_without_relation.push(candidate);
+            continue;
+        };
+        for earlier in &skipped_without_relation {
+            let earlier_second = format!("{prefix} {}", earlier.bare_value);
+            if canonical_for(source, earlier.base, &earlier_second).unit_norm == target.features.unit
+            {
+                return None;
+            }
+        }
+        let alternate_second = format!("{prefix} {}", candidate.bare_value);
+        let alternate = canonical_for(source, candidate.base, &alternate_second);
         if alternate.unit_norm != target.features.unit {
             continue;
         }
-        let relation = street_relation(
-            &address_evidence_features(Some(base), None),
-            Some(base),
-            &target.features,
-        )?;
         if relation == StreetRelation::Same
             && alternate.address_key.as_deref() != target.key.as_deref()
         {
@@ -177,12 +219,30 @@ fn bare_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch
             source: 0,
             target: 0,
             rule: "candidate_confirmed_bare_unit",
-            effective_first: base.to_string(),
+            effective_first: candidate.base.to_string(),
             relation,
             priority: 10,
         });
     }
     None
+}
+
+fn bare_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
+    if !source
+        .raw
+        .second
+        .as_deref()
+        .unwrap_or("")
+        .trim_matches(' ')
+        .is_empty()
+        || !source.features.unit.is_empty()
+        || target.features.unit.is_empty()
+        || !target.explicit_unit
+    {
+        return None;
+    }
+    let candidates = extract_bare_unit_candidates(source);
+    bare_unit_match_with_candidates(source, target, &candidates)
 }
 
 fn punctuation_repair(value: &str) -> Option<String> {
@@ -223,7 +283,7 @@ fn punctuation_repair(value: &str) -> Option<String> {
 }
 
 fn punctuation_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
-    if !source.features.unit.is_empty() {
+    if !source.features.unit.is_empty() || !source.has_colon {
         return None;
     }
     let first = punctuation_repair(source.raw.first.as_deref().unwrap_or(""));
@@ -258,8 +318,10 @@ fn spaced_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMat
     {
         return None;
     }
-    let tokens = ascii_tokens_with_offsets(source.raw.second.as_deref().unwrap_or(""));
+    let first = source.raw.first.as_deref().unwrap_or("");
+    let relation = street_relation(&source.marker_features, Some(first), &target.features)?;
     let (_, target_value) = address_evidence_unit_parts(&target.features.unit)?;
+    let tokens = ascii_tokens_with_offsets(source.raw.second.as_deref().unwrap_or(""));
     if !(1..=2).contains(&tokens.len())
         || tokens.iter().any(|(token, _)| {
             address_evidence_token_is_directional(token) || address_evidence_token_is_suffix(token)
@@ -272,12 +334,6 @@ fn spaced_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMat
     {
         return None;
     }
-    let first = source.raw.first.as_deref().unwrap_or("");
-    let relation = street_relation(
-        &address_evidence_features(Some(first), None),
-        Some(first),
-        &target.features,
-    )?;
     Some(PairMatch {
         npi: 0,
         source: 0,
@@ -290,7 +346,19 @@ fn spaced_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMat
 }
 
 fn match_pair(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
-    if let Some(matched) = bare_unit_match(source, target) {
+    match_pair_with_bare(source, target, None)
+}
+
+fn match_pair_with_bare(
+    source: &ArchiveRow,
+    target: &ArchiveRow,
+    bare_candidates: Option<&[BareUnitCandidate<'_>]>,
+) -> Option<PairMatch> {
+    let bare = match bare_candidates {
+        Some(candidates) => bare_unit_match_with_candidates(source, target, candidates),
+        None => bare_unit_match(source, target),
+    };
+    if let Some(matched) = bare {
         return Some(matched);
     }
     if let Some(matched) = punctuation_match(source, target) {

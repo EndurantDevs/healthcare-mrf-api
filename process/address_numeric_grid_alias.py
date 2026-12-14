@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import text
 
 from db.models import db
+from process.address_numeric_grid_alias_execution import run_validated_alias_workflow
 from process.address_numeric_grid_alias_store import (
     _alias_state,
     _approve_shadow_candidates,
@@ -21,7 +22,6 @@ from process.address_numeric_grid_alias_store import (
     _run_completion_sql,
     _shadow_run,
 )
-from process.address_numeric_grid_alias_execution import run_validated_alias_workflow
 from process.address_numeric_grid_alias_support import (
     NumericGridAliasRequest,
     NumericGridAliasResult,
@@ -40,7 +40,7 @@ from process.ext import (
 )
 from process.ext.address_canon import _archive_lock_key, archive_table_name
 
-_EVIDENCE_ALIAS_MAX_TIMEOUT = "2min"
+_EVIDENCE_ALIAS_MAX_TIMEOUT = "10min"
 
 
 @dataclass
@@ -148,11 +148,9 @@ class _NumericGridAliasRunner:
             self.request.zip_prefix,
         )
         timeout = _statement_timeout(self.request.timeout)
-        if (
-            alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
-            and _statement_timeout_seconds(timeout)
-            > _statement_timeout_seconds(_EVIDENCE_ALIAS_MAX_TIMEOUT)
-        ):
+        if alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND and _statement_timeout_seconds(
+            timeout
+        ) > _statement_timeout_seconds(_EVIDENCE_ALIAS_MAX_TIMEOUT):
             timeout = _EVIDENCE_ALIAS_MAX_TIMEOUT
         execution = _AliasExecution(
             request=self.request,
@@ -173,7 +171,7 @@ class _NumericGridAliasRunner:
         shadow_run_id = str(self.request.alias_run_id or "").strip()
         try:
             shadow_run_id = str(uuid.UUID(shadow_run_id))
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             raise ValueError("apply requires a valid alias_run_id") from None
         reviewed_digest = _reviewed_digest(self.request.expected_candidate_sha256)
         shadow_by_field = await _load_reviewed_shadow(
@@ -220,14 +218,10 @@ class _NumericGridAliasRunner:
 
     async def _configure_and_lock(self, session: Any) -> None:
         execution = self._required_execution()
-        isolation = (
-            "READ COMMITTED" if execution.operation == "apply" else "REPEATABLE READ"
-        )
+        isolation = "READ COMMITTED" if execution.operation == "apply" else "REPEATABLE READ"
         await session.execute(text(f"SET TRANSACTION ISOLATION LEVEL {isolation};"))
         await session.execute(text(f"SET LOCAL lock_timeout = '{execution.timeout}';"))
-        await session.execute(
-            text(f"SET LOCAL statement_timeout = '{execution.timeout}';")
-        )
+        await session.execute(text(f"SET LOCAL statement_timeout = '{execution.timeout}';"))
         archive_name = archive_table_name()
         execution.archive = _relation(execution.schema, archive_name)
         if execution.operation == "apply":
@@ -302,8 +296,7 @@ class _NumericGridAliasRunner:
                 text(
                     (
                         address_alias_snapshot_sql.evidence_candidate_rows_sql
-                        if execution.alias_kind
-                        == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
+                        if execution.alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
                         else address_alias_snapshot_sql.candidate_rows_sql
                     )(schema=execution.schema)
                     .strip()
@@ -314,9 +307,7 @@ class _NumericGridAliasRunner:
             )
         ).all()
         if _candidate_digest(candidate_records) != execution.reviewed_digest:
-            raise RuntimeError(
-                "reviewed shadow candidate rows no longer match the sealed digest"
-            )
+            raise RuntimeError("reviewed shadow candidate rows no longer match the sealed digest")
 
     async def _reject_revoked_shadow(self, session: Any) -> None:
         execution = self._required_execution()
@@ -342,21 +333,14 @@ class _NumericGridAliasRunner:
             stale_rows = int(
                 (
                     await session.execute(
-                        text(
-                            address_evidence_alias_sql.evidence_input_stale_count_sql(
-                                schema=execution.schema
-                            )
-                        ),
+                        text(address_evidence_alias_sql.evidence_input_stale_count_sql(schema=execution.schema)),
                         {"alias_generation": execution.generation},
                     )
                 ).scalar()
                 or 0
             )
             if stale_rows:
-                raise RuntimeError(
-                    "evidence alias discovery requires a current full "
-                    "entity-address-unified rebuild"
-                )
+                raise RuntimeError("evidence alias discovery requires a current full entity-address-unified rebuild")
         (
             execution.metrics_by_reason,
             execution.digest,
@@ -378,10 +362,7 @@ class _NumericGridAliasRunner:
             cleanup_deadline_monotonic=self._cleanup_deadline_monotonic,
         )
         await self._check_cancelled()
-        if (
-            execution.operation == "apply"
-            and execution.digest != execution.reviewed_digest
-        ):
+        if execution.operation == "apply" and execution.digest != execution.reviewed_digest:
             raise RuntimeError("candidate set changed after review; run a new shadow")
 
     async def _promote_reviewed_candidates(self, session: Any) -> None:
@@ -390,11 +371,7 @@ class _NumericGridAliasRunner:
             return
         conflict_record = (
             await session.execute(
-                text(
-                    address_alias_sql.active_alias_conflict_sql(
-                        schema=execution.schema
-                    )
-                ),
+                text(address_alias_sql.active_alias_conflict_sql(schema=execution.schema)),
                 {"apply_run_id": execution.run_id},
             )
         ).first()
@@ -413,11 +390,7 @@ class _NumericGridAliasRunner:
         )
         promotion_record = (
             await session.execute(
-                text(
-                    address_alias_sql.promote_reviewed_aliases_sql(
-                        schema=execution.schema
-                    )
-                ),
+                text(address_alias_sql.promote_reviewed_aliases_sql(schema=execution.schema)),
                 {
                     "shadow_run_id": execution.shadow_run_id,
                     "apply_run_id": execution.run_id,
@@ -435,9 +408,7 @@ class _NumericGridAliasRunner:
 
     async def _seal_run(self, session: Any) -> None:
         execution = self._required_execution()
-        execution.final_status = (
-            "applied" if execution.operation == "apply" else "sealed"
-        )
+        execution.final_status = "applied" if execution.operation == "apply" else "sealed"
         await session.execute(
             text(_run_completion_sql(execution.schema)),
             _completion_parameters(execution),
