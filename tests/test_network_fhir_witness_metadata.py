@@ -13,6 +13,7 @@ from ijson import JSONError
 
 from process import network_fhir_source_witness_publication as publication
 from process import provider_directory_admission_validation as admission
+from process.network_fhir_retained_capture_contract import SEMANTIC_PROFILE
 from process.network_fhir_source_witness_contract import (
     ADMITTED_LEGACY_PROFILE,
     ADMITTED_TRANSPORT_PROFILE,
@@ -21,11 +22,15 @@ from process.network_fhir_source_witness_contract import (
     source_origin,
 )
 from process.provider_directory_admission_seal import AdmissionSealError, validate_generic_admission_copy
-from process.provider_directory_proof_store import PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID
+from process.provider_directory_proof_store import (
+    PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID,
+    PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID,
+)
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID,
     SOURCE_SUMMARY_OUTCOME_COUNT_FIELDS,
     ProviderDirectorySourceSummaryBinding,
+    ProviderDirectorySourceSummaryError,
     build_source_summary,
 )
 from tests.test_network_fhir_source_witness_contract import origin_fields
@@ -303,3 +308,132 @@ def test_raw_metadata_cap_is_unchanged(tmp_path):
         with publication._metadata_stream(path, admission_profile=ADMITTED_LEGACY_PROFILE):
             pytest.fail("oversized raw field admitted")
     assert list(tmp_path.iterdir()) == [path]
+
+
+def _semantic_metadata(fields_by_name, acquisition_source_id):
+    """Build sealed semantic-content-v4 metadata for one acquisition source_id."""
+    metadata_by_key = _large_metadata_by_field(
+        2,
+        dataset_id=fields_by_name["dataset_id"],
+        endpoint_id=fields_by_name["endpoint_id"],
+        root_run_id=fields_by_name["root_run_id"],
+        source_id_list=[acquisition_source_id],
+    )
+    proof_by_key = metadata_by_key["provider_directory_content_proof_v1"]
+    proof_by_key["contract_id"] = PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID
+    proof_by_key["resource_hash_contract"] = "semantic_content_v4"
+    metadata_by_key["resource_hash_contract"] = "semantic_content_v4"
+    _reseal(proof_by_key)
+    metadata_by_key["source_summary_v1"] = build_source_summary(
+        binding=ProviderDirectorySourceSummaryBinding(
+            fields_by_name["dataset_id"],
+            fields_by_name["endpoint_id"],
+            fields_by_name["root_run_id"],
+            proof_by_key["dataset_hash"],
+        ),
+        source_ids=[acquisition_source_id],
+        selected_resources=["Location"],
+        count_by_resource=proof_by_key["resource_counts"],
+        hash_by_resource=proof_by_key["resource_hashes"],
+        count_by_field=dict.fromkeys(SOURCE_SUMMARY_OUTCOME_COUNT_FIELDS, 0),
+        count_by_category={"unknown_field_counts": {}, "intentional_drop_counts": {}},
+        identity_by_field={"semantic_contract_id": SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID},
+    )
+    return metadata_by_key, proof_by_key
+
+
+def _semantic_inputs(tmp_path, *, acquisition_source_id, origin_source_id, source_aliases):
+    """Build a semantic-content-v4 witness fixture for shared-endpoint alias verification."""
+    fields_by_name = origin_fields()
+    metadata_by_key, proof_by_key = _semantic_metadata(fields_by_name, acquisition_source_id)
+    path = tmp_path / "semantic.copy"
+    _binary_copy(metadata_by_key, path)
+    with publication._metadata_stream(path) as stream:
+        seal = admission._validate_finished_stream(stream, _expectation(metadata_by_key))
+    encoded = json.dumps(metadata_by_key, ensure_ascii=False).encode()
+    origin = source_origin(
+        fields_by_name
+        | {
+            "source_id": origin_source_id,
+            "source_aliases": source_aliases,
+            "dataset_sha256": proof_by_key["dataset_hash"],
+            "resource_counts": tuple(proof_by_key["resource_counts"].items()),
+            "resource_hashes": tuple(proof_by_key["resource_hashes"].items()),
+            "descriptor_counts": tuple(proof_by_key["resource_counts"].items()),
+            "admission_profile": SEMANTIC_PROFILE,
+            "semantic_projection_as_of": metadata_by_key["semantic_projection_as_of"],
+            "metadata_bytes": len(encoded),
+            "metadata_text_sha256": hashlib.sha256(encoded).hexdigest(),
+            "summary_sha256": metadata_by_key["source_summary_v1"]["summary_sha256"],
+            "proof_sha256": seal.proof_sha256,
+            "admission_metadata_sha256": seal.metadata_sha256,
+        }
+    )
+    header_by_name = _publication_header(origin, metadata_by_key["source_summary_v1"]) | {
+        "hash_contract": "semantic_content_v4",
+        "hash_contract_type": "string",
+        "proof_absent": False,
+        "admission_absent": False,
+        "semantic_as_of_absent": False,
+        "semantic_as_of": metadata_by_key["semantic_projection_as_of"],
+        "proof_sha256": seal.proof_sha256,
+        "content_proof_admission_version": 1,
+        "content_proof_admission_kind": "generic",
+        "content_proof_admission_sha256": seal.proof_sha256,
+        "content_proof_resource_types": list(seal.resource_types),
+        "publication_metadata_sha256": seal.metadata_sha256,
+        "admitted_summary": json.dumps(seal.metadata_summary),
+    }
+    return encoded, origin, header_by_name
+
+
+@pytest.mark.asyncio
+async def test_semantic_witness_accepts_registered_alias(tmp_path):
+    """Shared multi-alias endpoints accept an acquisition source_id registered in source_aliases."""
+    encoded, origin, header_by_name = _semantic_inputs(
+        tmp_path,
+        acquisition_source_id="source-carrier",
+        origin_source_id="source-alpha",
+        source_aliases=("source-alpha", "source-carrier"),
+    )
+    reader, rollback = _reader(encoded)
+    await publication.verify_publication(reader, origin, header_by_name)
+    rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_aliases",
+    [("source-alpha",), ("source-alpha", "source-beta")],
+)
+async def test_semantic_witness_refuses_unregistered_alias(tmp_path, source_aliases):
+    """Both single-alias and multi-alias endpoints refuse source_ids outside source_aliases."""
+    encoded, origin, header_by_name = _semantic_inputs(
+        tmp_path,
+        acquisition_source_id="source-foreign",
+        origin_source_id="source-alpha",
+        source_aliases=source_aliases,
+    )
+    reader, _ = _reader(encoded)
+    with pytest.raises(
+        ProviderDirectorySourceSummaryError,
+        match="provider_directory_source_summary_source_ids_mismatch",
+    ):
+        await publication.verify_publication(reader, origin, header_by_name)
+
+
+def test_semantic_witness_refuses_admitted_source_mismatch(tmp_path):
+    """Admitted summary source_ids must match the authenticated source_summary_v1 source_ids."""
+    _, origin, header_by_name = _semantic_inputs(
+        tmp_path,
+        acquisition_source_id="source-carrier",
+        origin_source_id="source-alpha",
+        source_aliases=("source-alpha", "source-carrier"),
+    )
+    tampered_by_key = json.loads(header_by_name["admitted_summary"]) | {"source_ids": ["source-alpha"]}
+    with pytest.raises(ValueError, match="source_fhir_witness_contract_invalid"):
+        publication._admitted_header(
+            header_by_name | {"admitted_summary": json.dumps(tampered_by_key)},
+            origin,
+            "generic",
+        )

@@ -37,6 +37,7 @@ from process.provider_directory_generic_source_storage import validate_handoff_c
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID,
     SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID,
+    ProviderDirectorySourceSummaryError,
     validate_semantic_source_summary,
 )
 from process.uhc_canonical_proof import UHC_CANONICAL_CONTENT_PROOF_METADATA_KEY
@@ -261,8 +262,9 @@ def _summary(summary, origin):
         "acquisition_root_run_id": origin.root_run_id,
         "dataset_hash": origin.dataset_sha256,
     }
-    # Admitted legacy metadata preserves the acquisition's original source ID.
-    if origin.admission_profile != ADMITTED_LEGACY_PROFILE:
+    # Admitted legacy metadata preserves the acquisition's original source ID,
+    # and shared multi-alias endpoints preserve whichever registered alias ran acquisition.
+    if origin.admission_profile != ADMITTED_LEGACY_PROFILE and len(origin.source_aliases) == 1:
         expected_by_field["source_ids"] = [origin.source_id]
     summary = validate_semantic_source_summary(
         summary,
@@ -277,6 +279,8 @@ def _summary(summary, origin):
     source_ids = summary["source_ids"]
     require(len(source_ids) == 1)
     text(source_ids[0], 64)
+    if origin.admission_profile != ADMITTED_LEGACY_PROFILE and source_ids[0] not in origin.source_aliases:
+        raise ProviderDirectorySourceSummaryError("provider_directory_source_summary_source_ids_mismatch")
     return source_ids
 
 
@@ -376,7 +380,8 @@ def _admitted_header(header, origin, kind):
     require(type(summary) is dict)
     require(summary.get("resource_hash_contract", "transport_bound_v1") == HASH_CONTRACTS[origin.admission_profile])
     require(summary.get("semantic_projection_as_of") == origin.semantic_projection_as_of)
-    _summary(summary.get("source_summary_v1"), origin)
+    source_ids = _summary(summary.get("source_summary_v1"), origin)
+    require(summary.get("source_ids") == source_ids)
     _plan_summary(summary, origin)
     if kind == "generic":
         require(
