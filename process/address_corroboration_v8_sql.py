@@ -15,7 +15,6 @@ V8_PECOS_FANOUT_EXP = 0.25
 V8_EXTREME_FANOUT_FREE_LOCS = 10
 V8_EXACT_OFFICE_ESCAPE_MIN_PAYERS = 3
 V8_EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD = 95
-V8_REGIONAL_SILENCE_MAX_STATES = 5
 V8_REGIONAL_SILENCE_MIN_NPIS = 100
 V8_OFFICE_MARGIN_TOLERANCE = 1e-12
 
@@ -341,7 +340,7 @@ def _regional_skip_ctes_sql(*, has_v8_stats_columns: bool) -> str:
           ) AS u
          WHERE u.source_n_npis >= {V8_REGIONAL_SILENCE_MIN_NPIS}
            AND u.covered_states IS NOT NULL
-           AND cardinality(u.covered_states) BETWEEN 1 AND {V8_REGIONAL_SILENCE_MAX_STATES}
+           AND cardinality(u.covered_states) >= 1
     ),
     npi_payer_states AS (
         SELECT DISTINCT p.npi, p.ch, p.parent_key, sb.bldg_state

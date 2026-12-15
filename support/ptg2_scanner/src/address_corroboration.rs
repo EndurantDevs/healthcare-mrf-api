@@ -19,7 +19,9 @@ pub const EXACT_OFFICE_ESCAPE_MIN_PAYERS: u32 = 3;
 pub const EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD: i16 = 95;
 pub const EXTREME_FANOUT_FREE_LOCS: u32 = 10;
 pub const EXTREME_FANOUT_EXP: f64 = 0.50;
-pub const REGIONAL_SILENCE_MAX_STATES: usize = 5;
+pub const ABSENCE_SENSITIVITY_CAP: f64 = 0.80;
+pub const ABSENCE_LLR_TEMPER: f64 = 0.85;
+pub const REGIONAL_SILENCE_MIN_REL_PENETRATION: f64 = 0.20;
 pub const REGIONAL_SILENCE_MIN_NPIS: u64 = 100;
 
 // A source's fitted evidence counts in full, for a listing and for silence, so
@@ -416,7 +418,6 @@ pub fn should_skip_regional_silence(
     bldg_state != [0, 0]
         && source_n_npis >= REGIONAL_SILENCE_MIN_NPIS
         && !covered_states.is_empty()
-        && covered_states.len() <= REGIONAL_SILENCE_MAX_STATES
         && !covered_states.contains(&bldg_state)
         && !npi_payer_states.contains(&bldg_state)
 }
@@ -474,7 +475,8 @@ impl SourceReliability {
 
     pub fn from_pq(p: f64, q: f64, avg_locs_per_npi: f64, n_npis: u64) -> Self {
         let llr_pos = (p / q).ln().max(0.0);
-        let llr_neg = ((1.0 - p) / (1.0 - q)).ln().min(0.0);
+        let p_neg = p.min(ABSENCE_SENSITIVITY_CAP);
+        let llr_neg = (ABSENCE_LLR_TEMPER * ((1.0 - p_neg) / (1.0 - q)).ln()).min(0.0);
         Self {
             p,
             q,
@@ -1352,6 +1354,12 @@ mod tests {
             500,
             &[*b"MI"]
         ));
+        assert!(should_skip_regional_silence(
+            *b"FL",
+            &[*b"CA", *b"CO", *b"DC", *b"GA", *b"MD", *b"OR", *b"VA", *b"WA"],
+            500,
+            &[*b"CA"]
+        ));
         assert!(!should_skip_regional_silence(
             *b"MI",
             &[*b"MI"],
@@ -1364,6 +1372,12 @@ mod tests {
             50,
             &[*b"MI"]
         ));
+        let capped_high = SourceReliability::from_pq(0.92, 0.20, 2.0, 500);
+        let at_cap = SourceReliability::from_pq(0.80, 0.20, 2.0, 500);
+        assert!(capped_high.llr_pos > at_cap.llr_pos);
+        assert!((capped_high.llr_neg - at_cap.llr_neg).abs() < 1e-12);
+        let expected_neg = ABSENCE_LLR_TEMPER * ((1.0 - 0.80_f64) / (1.0 - 0.20_f64)).ln();
+        assert!((capped_high.llr_neg - expected_neg).abs() < 1e-12);
         assert!(is_organization_subtype(Some("organization")));
         assert!(is_organization_subtype(Some(
             "provider_directory_organization"

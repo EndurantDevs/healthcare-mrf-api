@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::address_corroboration::HighRhoPair;
+use crate::address_corroboration::{HighRhoPair, REGIONAL_SILENCE_MIN_REL_PENETRATION};
 
 /// Sampled building anchor and state flags captured during stage sharding.
 #[derive(Clone, Copy, Default)]
@@ -24,12 +24,26 @@ impl SampleAnchorMeta {
 }
 
 /// Compute sorted 2-letter US state footprints per `(channel, parent_id)` from
-/// post-clone-merge sample observations.
+/// post-clone-merge sample observations using relative state penetration.
 pub fn compute_covered_states(
     sample_fhir: &[(u64, u64, u16)],
     sample_mrf: &[(u64, u64, u16)],
     sample_anchors: &HashMap<u64, HashMap<u64, SampleAnchorMeta>>,
 ) -> HashMap<(u8, u16), Vec<[u8; 2]>> {
+    let mut global_by_state: HashMap<[u8; 2], usize> = HashMap::new();
+    for bmap in sample_anchors.values() {
+        let mut npi_states: Vec<[u8; 2]> = Vec::new();
+        for meta in bmap.values() {
+            if meta.state != [0, 0] && !npi_states.contains(&meta.state) {
+                npi_states.push(meta.state);
+            }
+        }
+        for st in npi_states {
+            *global_by_state.entry(st).or_insert(0) += 1;
+        }
+    }
+    let global_total: usize = global_by_state.values().sum();
+
     let mut by_src: HashMap<(u8, u16), HashMap<[u8; 2], HashSet<u64>>> = HashMap::new();
     let mut all_npis: HashMap<(u8, u16), HashSet<u64>> = HashMap::new();
 
@@ -56,13 +70,28 @@ pub fn compute_covered_states(
     let mut out = HashMap::with_capacity(by_src.len());
     for (sk, state_map) in by_src {
         let total = all_npis.get(&sk).map_or(0, HashSet::len);
-        if total == 0 {
+        let state_total: usize = state_map.values().map(HashSet::len).sum();
+        if total == 0 || state_total == 0 {
             continue;
         }
         let mut states: Vec<[u8; 2]> = state_map
             .into_iter()
-            .filter(|(_, npis)| {
-                total < 20 || npis.len() >= 2 || (npis.len() as f64 / total as f64) >= 0.01
+            .filter(|(st, npis)| {
+                if total < 20 {
+                    return true;
+                }
+                if npis.len() < 2 {
+                    return false;
+                }
+                let src_share = npis.len() as f64 / state_total as f64;
+                if global_total > 0 {
+                    let global_share =
+                        global_by_state.get(st).copied().unwrap_or(0) as f64 / global_total as f64;
+                    global_share > 0.0
+                        && (src_share / global_share) >= REGIONAL_SILENCE_MIN_REL_PENETRATION
+                } else {
+                    src_share >= 0.01
+                }
             })
             .map(|(st, _)| st)
             .collect();
@@ -148,4 +177,60 @@ pub fn serialize_row_payer_logits(
         map.insert("_raw_logit", LogitJsonValue::Float(round5(raw)));
     }
     serde_json::to_string(&map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_covered_states_uses_relative_penetration_and_drops_stray_states() {
+        let mut anchors: HashMap<u64, HashMap<u64, SampleAnchorMeta>> = HashMap::new();
+        let mut fhir = Vec::new();
+        // Global population: 100 NPIs in CA, 100 in MI, 4 in WY (204 total).
+        for i in 0u64..100 {
+            anchors.entry(1000 + i).or_default().insert(
+                1,
+                SampleAnchorMeta {
+                    state: *b"CA",
+                    ..Default::default()
+                },
+            );
+            anchors.entry(2000 + i).or_default().insert(
+                1,
+                SampleAnchorMeta {
+                    state: *b"MI",
+                    ..Default::default()
+                },
+            );
+        }
+        for i in 0u64..4 {
+            anchors.entry(3000 + i).or_default().insert(
+                1,
+                SampleAnchorMeta {
+                    state: *b"WY",
+                    ..Default::default()
+                },
+            );
+        }
+        // Regional source (pid=1): 90 in MI, 3 stray in CA (3/93=3.2% vs CA global 49% -> ratio 0.066 < 0.20).
+        for i in 0u64..90 {
+            fhir.push((2000 + i, 1, 1));
+        }
+        for i in 0u64..3 {
+            fhir.push((1000 + i, 1, 1));
+        }
+        // National source (pid=2): 50 in CA, 50 in MI, 2 in WY (2/102=1.96% vs WY global 1.96% -> ratio 1.0 >= 0.20).
+        for i in 0u64..50 {
+            fhir.push((1000 + i, 1, 2));
+            fhir.push((2000 + i, 1, 2));
+        }
+        for i in 0u64..2 {
+            fhir.push((3000 + i, 1, 2));
+        }
+
+        let covered = compute_covered_states(&fhir, &[], &anchors);
+        assert_eq!(covered.get(&(b'f', 1)), Some(&vec![*b"MI"]));
+        assert_eq!(covered.get(&(b'f', 2)), Some(&vec![*b"CA", *b"MI", *b"WY"]));
+    }
 }

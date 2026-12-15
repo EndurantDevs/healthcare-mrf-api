@@ -89,9 +89,11 @@ ZERO_EVIDENCE_PENALTY = -1.50
 
 EXTREME_FANOUT_FREE_LOCS = v8_sql.V8_EXTREME_FANOUT_FREE_LOCS
 EXTREME_FANOUT_EXP = 0.50
+ABSENCE_SENSITIVITY_CAP = 0.80
+ABSENCE_LLR_TEMPER = 0.85
 EXACT_OFFICE_ESCAPE_MIN_PAYERS = v8_sql.V8_EXACT_OFFICE_ESCAPE_MIN_PAYERS
 EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD = v8_sql.V8_EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD
-REGIONAL_SILENCE_MAX_STATES = v8_sql.V8_REGIONAL_SILENCE_MAX_STATES
+REGIONAL_SILENCE_MIN_REL_PENETRATION = 0.20
 REGIONAL_SILENCE_MIN_NPIS = v8_sql.V8_REGIONAL_SILENCE_MIN_NPIS
 ORGANIZATION_ENTITY_SUBTYPES: frozenset[str] = frozenset(("organization", "provider_directory_organization"))
 
@@ -312,8 +314,9 @@ class SourceReliability:
 
     @property
     def llr_neg(self) -> float:
-        """Negative log-likelihood ratio for source corroboration absence."""
-        return min(0.0, math.log((1.0 - self.p) / (1.0 - self.q)))
+        """Bounded, tempered negative log-likelihood ratio for source absence."""
+        p_neg = min(self.p, ABSENCE_SENSITIVITY_CAP)
+        return min(0.0, ABSENCE_LLR_TEMPER * math.log((1.0 - p_neg) / (1.0 - self.q)))
 
 
 DEFAULT_FHIR_RELIABILITY = SourceReliability(p=0.70, q=0.22, avg_locs_per_npi=2.0)
@@ -780,7 +783,7 @@ def _should_skip_regional_silence(
     if reliability.n_npis < REGIONAL_SILENCE_MIN_NPIS:
         return False
     covered = (options.covered_states_by_channel or {}).get((channel, parent_key))
-    if not covered or len(covered) > REGIONAL_SILENCE_MAX_STATES:
+    if not covered:
         return False
     covered_state_set = {st.strip().upper() for st in covered}
     if bldg_state in covered_state_set:
@@ -821,11 +824,13 @@ def _compute_payer_logit(
 ) -> tuple[float, float]:
     resolved_options = options or CorroborationScoreOptions()
     total_absence = 0.0
-    for channel, active_parents, rel_map, default_rel in (
-        ("f", active_fhir_parents, fhir_rel_by_parent, DEFAULT_FHIR_RELIABILITY),
-        ("m", active_mrf_parents, mrf_rel_by_parent, DEFAULT_MRF_RELIABILITY),
+    for channel, active_parents, present_map, rel_map, default_rel in (
+        ("f", active_fhir_parents, fhir_credit_by_parent, fhir_rel_by_parent, DEFAULT_FHIR_RELIABILITY),
+        ("m", active_mrf_parents, mrf_credit_by_parent, mrf_rel_by_parent, DEFAULT_MRF_RELIABILITY),
     ):
         for parent_key in active_parents:
+            if parent_key in present_map:
+                continue
             rel = rel_map.get(parent_key, default_rel)
             if not _should_skip_regional_silence(channel, parent_key, rel, resolved_options):
                 total_absence += rel.llr_neg
@@ -847,7 +852,7 @@ def _compute_payer_logit(
                 is_organization=is_organization,
                 high_rho_peers=resolved_options.high_rho_peers_by_channel,
             )
-            logit += pos - rel.llr_neg
+            logit += pos
             strongest_vote = max(strongest_vote, pos)
     return logit, strongest_vote
 

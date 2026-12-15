@@ -143,6 +143,49 @@ def test_v8_python_reference_anchors_and_high_rho():
     assert fl_absent.global_logit - mi_absent.global_logit == pytest.approx(-rel.llr_neg, abs=1e-4)
 
 
+def test_v8_bounded_absence_llr_and_multistate_regional_silence():
+    """Verify bounded tempered absence LLR and multi-state footprint silence skipping."""
+    rel = scoring.SourceReliability(p=0.82, q=0.20, avg_locs_per_npi=2.0, n_npis=500)
+    multi_state_cov = ("CA", "CO", "DC", "GA", "MD", "OR", "VA", "WA")
+    multi_out = scoring.score_address_corroboration(
+        fhir_parent_n_locs={},
+        options=scoring.CorroborationScoreOptions(
+            npi_all_fhir_parents={"REG_8"},
+            fhir_reliability={"REG_8": rel},
+            covered_states_by_channel={("f", "REG_8"): multi_state_cov},
+            building_state="FL",
+        ),
+    )
+    multi_in = scoring.score_address_corroboration(
+        fhir_parent_n_locs={},
+        options=scoring.CorroborationScoreOptions(
+            npi_all_fhir_parents={"REG_8"},
+            fhir_reliability={"REG_8": rel},
+            covered_states_by_channel={("f", "REG_8"): multi_state_cov},
+            building_state="CA",
+        ),
+    )
+    assert multi_out.global_logit - multi_in.global_logit == pytest.approx(-rel.llr_neg, abs=1e-4)
+    present_out = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"REG_8": 1},
+        options=scoring.CorroborationScoreOptions(
+            fhir_reliability={"REG_8": rel},
+            covered_states_by_channel={("f", "REG_8"): multi_state_cov},
+            building_state="FL",
+        ),
+    )
+    assert present_out.global_logit == pytest.approx(scoring.V5_LOGIT_BIAS + rel.llr_pos, abs=1e-4)
+
+    high_p_rel = scoring.SourceReliability(p=0.92, q=0.20, avg_locs_per_npi=2.0, n_npis=500)
+    cap_p_rel = scoring.SourceReliability(p=0.80, q=0.20, avg_locs_per_npi=2.0, n_npis=500)
+    assert high_p_rel.llr_pos > cap_p_rel.llr_pos
+    assert high_p_rel.llr_neg == pytest.approx(cap_p_rel.llr_neg, abs=1e-12)
+    assert high_p_rel.llr_neg == pytest.approx(
+        scoring.ABSENCE_LLR_TEMPER * math.log((1.0 - scoring.ABSENCE_SENSITIVITY_CAP) / (1.0 - 0.20)),
+        abs=1e-12,
+    )
+
+
 def test_v8_python_reference_fanout_escape_and_loo():
     """Verify extreme fan-out damping, org exemption, 3exact95 escape, and capped LOO."""
     rel = scoring.SourceReliability(p=0.82, q=0.20, avg_locs_per_npi=2.0, n_npis=500)
