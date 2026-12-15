@@ -12,7 +12,11 @@ import pytest
 from db.models import EntityAddressUnified
 from process import network_custom_address_source as custom
 from process import network_serving_read as serving
-from process.network_address_projection import PinnedAddressSource
+from process.network_address_projection import (
+    NetworkAddressProjectionError,
+    PinnedAddressSource,
+    retained_address_copy_columns,
+)
 from tests.network_published_manifest_support import published_entry as published_entry_with_digest
 from tests.test_network_published_api_pin import published_entry as published_entry
 from tests.test_registry_ptg_address_carry import _artifact
@@ -223,3 +227,69 @@ async def test_composition_keeps_named_recipe_and_current_or_retained_approval(
     custom._binding_shape.assert_awaited_once()
     custom._verify_custom_rows.assert_awaited_once_with(connection, receipt)
     custom._office_lookup_shape.assert_awaited_once()
+
+
+def _column_attribute(name, type_oid, type_name, type_schema="pg_catalog"):
+    return SimpleNamespace(
+        name=name,
+        type=SimpleNamespace(oid=type_oid, name=type_name, schema=type_schema),
+    )
+
+
+async def test_retained_copy_widens_global_logit():
+    """Widening global_logit from float4 to float8 preserves decimal parity and adds null jsonb weights."""
+    source_attrs = (
+        _column_attribute("location_key", 25, "text"),
+        _column_attribute("global_logit", 700, "float4"),
+    )
+    target_attrs = (
+        _column_attribute("location_key", 25, "text"),
+        _column_attribute("global_logit", 701, "float8"),
+        _column_attribute("payer_positive_logits", 3802, "jsonb"),
+    )
+    prepare = AsyncMock(
+        side_effect=[
+            SimpleNamespace(get_attributes=lambda: source_attrs),
+            SimpleNamespace(get_attributes=lambda: target_attrs),
+        ]
+    )
+    projection = await retained_address_copy_columns(
+        SimpleNamespace(prepare=prepare),
+        "SELECT * FROM old_addresses",
+        "new_addresses",
+    )
+    assert projection == (
+        'a."location_key",a."global_logit"::text::double precision AS "global_logit",'
+        "NULL::jsonb AS payer_positive_logits"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_type", "target_type"),
+    [
+        ((701, "float8"), (700, "float4")),
+        ((25, "text"), (701, "float8")),
+    ],
+)
+async def test_retained_copy_refuses_unsafe_logit_cast(source_type, target_type):
+    """Narrowing or non-float4 casts on global_logit still fail closed."""
+    source_attrs = (
+        _column_attribute("location_key", 25, "text"),
+        _column_attribute("global_logit", source_type[0], source_type[1]),
+    )
+    target_attrs = (
+        _column_attribute("location_key", 25, "text"),
+        _column_attribute("global_logit", target_type[0], target_type[1]),
+    )
+    prepare = AsyncMock(
+        side_effect=[
+            SimpleNamespace(get_attributes=lambda: source_attrs),
+            SimpleNamespace(get_attributes=lambda: target_attrs),
+        ]
+    )
+    with pytest.raises(NetworkAddressProjectionError, match="Retained address column types differ"):
+        await retained_address_copy_columns(
+            SimpleNamespace(prepare=prepare),
+            "SELECT * FROM old_addresses",
+            "new_addresses",
+        )
