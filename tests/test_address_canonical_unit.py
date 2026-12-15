@@ -1346,8 +1346,9 @@ def test_latest_provider_directory_partial_scope_sql_uses_current_published_data
     assert "mrf.provider_directory_dataset_resource AS dataset_resource" in sql
     assert "dataset_resource.dataset_id = dataset.dataset_id" in sql
     assert "dataset_resource.resource_type = overlay.resource_type" in sql
-    assert "unnest(COALESCE(NULLIF(overlay.member_record_ids" in sql
-    assert "dataset_resource.resource_id = CASE WHEN member.source_record_id IS NOT DISTINCT FROM" in sql
+    assert "dataset_resource.resource_id = overlay.resource_id OFFSET 0)" in sql
+    assert "overlay.member_record_ids IS NOT NULL AND EXISTS (" in sql
+    assert "dataset_resource.resource_id = ANY(ARRAY(" in sql
     assert "ARRAY['current_overlay']::varchar[] AS scope_sources" in sql
     assert "provider_directory_source_resource" not in sql
 
