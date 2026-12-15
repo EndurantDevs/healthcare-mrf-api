@@ -955,3 +955,97 @@ async def test_pure_compaction_colon_guard_and_rollback_postgres(monkeypatch):
             fhir, schema, run_id="run_compact_ok"
         )
         await _assert_compacted_overlay_state(database, schema, compact_metrics)
+
+
+async def _seed_union_membership_fixture(database, schema: str) -> tuple[str, str]:
+    await _seed_collapse_schema(database, schema)
+    ddl_statements = (
+        f"CREATE TABLE {schema}.ed_res_a (dataset_id varchar NOT NULL, resource_type varchar NOT NULL, "
+        "resource_id varchar NOT NULL, PRIMARY KEY (dataset_id, resource_type, resource_id))",
+        f"CREATE TABLE {schema}.ed_res_b (dataset_id varchar NOT NULL, resource_type varchar NOT NULL, "
+        "resource_id varchar NOT NULL, PRIMARY KEY (dataset_id, resource_type, resource_id))",
+        f"INSERT INTO {schema}.ed_res_a (dataset_id, resource_type, resource_id) "
+        "SELECT 'ds-a', 'PractitionerRole', 'filler-' || g::text FROM generate_series(1, 5000) AS g",
+        f"INSERT INTO {schema}.ed_res_b (dataset_id, resource_type, resource_id) "
+        "SELECT 'ds-b', 'PractitionerRole', 'filler-' || g::text FROM generate_series(1, 5000) AS g",
+        f"INSERT INTO {schema}.ed_res_a (dataset_id, resource_type, resource_id) VALUES "
+        "('ds-a', 'PractitionerRole', 'rep-live'), ('ds-a', 'PractitionerRole', 'sib-live')",
+        f"ANALYZE {schema}.ed_res_a",
+        f"ANALYZE {schema}.ed_res_b",
+    )
+    for statement in ddl_statements:
+        await database.status(statement)
+    rep_present = "provider_directory_fhir:practitioner_role:src-a:rep-live:loc-1"
+    rep_missing = "provider_directory_fhir:practitioner_role:src-a:rep-gone:loc-2"
+    sib_live = "provider_directory_fhir:practitioner_role:src-a:sib-live:loc-2"
+    all_missing = "provider_directory_fhir:practitioner_role:src-a:none-a:loc-3"
+    all_missing_b = "provider_directory_fhir:practitioner_role:src-a:none-b:loc-3"
+    await _seed_rekey_overlay_rows(
+        database,
+        schema,
+        (
+            (rep_present, "PractitionerRole", "rep-live", "100 Main St", datetime(2026, 12, 1), None),
+            (rep_missing, "PractitionerRole", "rep-gone", "200 Oak St", datetime(2026, 12, 1), [rep_missing, sib_live]),
+            (
+                all_missing,
+                "PractitionerRole",
+                "none-a",
+                "300 Pine St",
+                datetime(2026, 12, 1),
+                [all_missing, all_missing_b],
+            ),
+        ),
+    )
+    return rep_present, rep_missing
+
+
+def _collect_plan_nodes(plan_node: dict) -> list[dict]:
+    plan_nodes = [plan_node]
+    for child in plan_node.get("Plans") or ():
+        plan_nodes.extend(_collect_plan_nodes(child))
+    return plan_nodes
+
+
+def _assert_union_index_pushdown(plan_root: dict) -> None:
+    plan_nodes = _collect_plan_nodes(plan_root)
+    assert all(node.get("Node Type") != "Hash Join" for node in plan_nodes), plan_root
+    edition_scans = [node for node in plan_nodes if node.get("Relation Name") in {"ed_res_a", "ed_res_b"}]
+    assert len(edition_scans) == 4, edition_scans
+    for scan in edition_scans:
+        assert scan.get("Node Type") in {"Index Only Scan", "Index Scan"}, scan
+        assert "resource_id" in str(scan.get("Index Cond") or ""), scan
+
+
+@pytest.mark.asyncio
+async def test_member_dataset_exists_pushes_resource_id_into_union_indexes_postgres(monkeypatch):
+    """Short-circuit EXISTS and lateral membership push resource_id into UNION ALL edition indexes."""
+    from process import entity_address_partial_projection as partial_projection
+    from process.provider_directory_address_overlay_collapse import member_dataset_exists_sql
+
+    async with _delta_database(monkeypatch) as (database, schema):
+        monkeypatch.setattr(fhir, "db", database)
+        rep_present, rep_missing = await _seed_union_membership_fixture(database, schema)
+        expected_ids = sorted([rep_present, rep_missing])
+        union_ref = f"(SELECT * FROM {schema}.ed_res_a UNION ALL SELECT * FROM {schema}.ed_res_b)"
+
+        exists_sql = member_dataset_exists_sql("overlay", union_ref, "'ds-a'::varchar", has_member_record_ids=True)
+        exists_query = (
+            f"SELECT overlay.source_record_id FROM {schema}.provider_directory_address_overlay AS overlay "
+            f"WHERE {exists_sql} ORDER BY overlay.source_record_id"
+        )
+        matched_exists_ids = [entry[0] for entry in await database.all(exists_query)]
+        assert matched_exists_ids == expected_ids
+        exists_plan_json = await database.scalar(f"EXPLAIN (FORMAT JSON, COSTS OFF) {exists_query}")
+        _assert_union_index_pushdown(exists_plan_json[0]["Plan"])
+
+        lateral_sql = partial_projection._membership_lateral_sql(union_ref, has_member_record_ids=True)
+        lateral_query = (
+            f"SELECT overlay.source_record_id "
+            f"FROM (SELECT 'ds-a'::varchar AS dataset_id) AS scope "
+            f"JOIN {schema}.provider_directory_address_overlay AS overlay ON TRUE "
+            f"{lateral_sql} ORDER BY overlay.source_record_id"
+        )
+        matched_lateral_ids = [entry[0] for entry in await database.all(lateral_query)]
+        assert matched_lateral_ids == expected_ids
+        lateral_plan_json = await database.scalar(f"EXPLAIN (FORMAT JSON, COSTS OFF) {lateral_query}")
+        _assert_union_index_pushdown(lateral_plan_json[0]["Plan"])

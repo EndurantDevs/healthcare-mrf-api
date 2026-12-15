@@ -12,11 +12,7 @@ from process import entity_address_preparation_admission as admission
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_named_edition as named_source_editions
 from process.ext.address_batch_stage import lookup_key_sql
-from process.provider_directory_address_overlay_collapse import (
-    OVERLAY_MEMBER_COLUMN,
-    member_array_sql,
-    member_resource_id_sql,
-)
+from process.provider_directory_address_overlay_collapse import OVERLAY_MEMBER_COLUMN
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _ACTIVE = ContextVar("entity_address_partial_projection", default=None)
@@ -199,19 +195,23 @@ def _overlay_join(overlay, affected, *, has_member_record_ids: bool = True):
 
 
 def _membership_lateral_sql(members: str, *, has_member_record_ids: bool) -> str:
-    if not has_member_record_ids:
-        return (
-            f"JOIN LATERAL (SELECT 1 FROM {members} member "
-            "WHERE member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type "
-            "AND member.resource_id=overlay.resource_id LIMIT 1) membership ON TRUE"
-        )
-    member_res = member_resource_id_sql("overlay", "expanded.source_record_id")
-    return (
-        f"JOIN LATERAL (SELECT 1 FROM unnest({member_array_sql('overlay')}) AS expanded(source_record_id) "
-        f"JOIN {members} member "
-        "ON member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type "
-        f"AND member.resource_id={member_res} LIMIT 1) membership ON TRUE"
+    representative_select = (
+        f"SELECT 1 FROM {members} member "
+        "WHERE member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type "
+        "AND member.resource_id=overlay.resource_id"
     )
+    if not has_member_record_ids:
+        return f"JOIN LATERAL ({representative_select} LIMIT 1) membership ON TRUE"
+    fallback_select = (
+        f"SELECT 1 FROM {members} member "
+        f"WHERE overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL "
+        "AND member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type "
+        "AND member.resource_id = ANY(ARRAY("
+        "SELECT COALESCE(NULLIF(split_part(expanded.source_record_id, ':', 4), ''), overlay.resource_id) "
+        f"FROM unnest(overlay.{OVERLAY_MEMBER_COLUMN}) AS expanded(source_record_id) "
+        "WHERE expanded.source_record_id IS DISTINCT FROM overlay.source_record_id))"
+    )
+    return f"JOIN LATERAL ({representative_select} UNION ALL {fallback_select} LIMIT 1) membership ON TRUE"
 
 
 def _raw_sql(

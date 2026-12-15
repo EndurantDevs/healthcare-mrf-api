@@ -107,22 +107,26 @@ def member_dataset_exists_sql(
     *,
     has_member_record_ids: bool = True,
 ) -> str:
-    """Return an EXISTS predicate verifying at least one member exists in dataset_resource."""
-    if not has_member_record_ids:
-        return (
-            f"EXISTS (SELECT 1 FROM {dataset_resource_ref} AS dataset_resource "
-            f"WHERE dataset_resource.dataset_id = {dataset_id_expr} "
-            f"AND dataset_resource.resource_type = {overlay_alias}.resource_type "
-            f"AND dataset_resource.resource_id = {overlay_alias}.resource_id OFFSET 0)"
-        )
-    member_res = member_resource_id_sql(overlay_alias, "member.source_record_id")
-    return (
-        f"EXISTS (SELECT 1 FROM unnest({member_array_sql(overlay_alias)}) AS member(source_record_id) "
-        f"JOIN {dataset_resource_ref} AS dataset_resource "
-        f"ON dataset_resource.dataset_id = {dataset_id_expr} "
+    """Return an index-pushable EXISTS predicate verifying at least one member exists in dataset_resource."""
+    representative_exists = (
+        f"EXISTS (SELECT 1 FROM {dataset_resource_ref} AS dataset_resource "
+        f"WHERE dataset_resource.dataset_id = {dataset_id_expr} "
         f"AND dataset_resource.resource_type = {overlay_alias}.resource_type "
-        f"AND dataset_resource.resource_id = {member_res} OFFSET 0)"
+        f"AND dataset_resource.resource_id = {overlay_alias}.resource_id OFFSET 0)"
     )
+    if not has_member_record_ids:
+        return representative_exists
+    fallback_exists = (
+        f"EXISTS (SELECT 1 FROM {dataset_resource_ref} AS dataset_resource "
+        f"WHERE dataset_resource.dataset_id = {dataset_id_expr} "
+        f"AND dataset_resource.resource_type = {overlay_alias}.resource_type "
+        "AND dataset_resource.resource_id = ANY(ARRAY("
+        f"SELECT COALESCE(NULLIF(split_part(member.source_record_id, ':', 4), ''), {overlay_alias}.resource_id) "
+        f"FROM unnest({overlay_alias}.{OVERLAY_MEMBER_COLUMN}) AS member(source_record_id) "
+        f"WHERE member.source_record_id IS DISTINCT FROM {overlay_alias}.source_record_id"
+        ")) OFFSET 0)"
+    )
+    return f"({representative_exists} OR ({overlay_alias}.{OVERLAY_MEMBER_COLUMN} IS NOT NULL AND {fallback_exists}))"
 
 
 def collapse_component_select_sql(raw_select_sql: str, duplicate_order: str) -> str:

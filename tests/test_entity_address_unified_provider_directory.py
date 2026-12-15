@@ -309,8 +309,10 @@ def test_full_projection_replaces_compatibility_fhir_with_current_overlay():
     assert "dataset.status = 'published'" in sql
     assert "dataset.published_at IS NOT NULL" in sql
     assert "overlay.last_seen_run_id = dataset.run_id" in sql
-    assert "unnest(COALESCE(NULLIF(overlay.member_record_ids" in sql
-    assert "JOIN mrf.provider_directory_dataset_resource AS dataset_resource" in sql
+    assert "FROM mrf.provider_directory_dataset_resource AS dataset_resource" in sql
+    assert "dataset_resource.resource_id = overlay.resource_id OFFSET 0)" in sql
+    assert "overlay.member_record_ids IS NOT NULL AND EXISTS (" in sql
+    assert "dataset_resource.resource_id = ANY(ARRAY(" in sql
     # Without the fence the planner turns the check into a semi join over every edition's resources.
     assert "OFFSET 0)" in sql
     assert "LIMIT 17" in sql
@@ -351,8 +353,9 @@ def test_provider_directory_partial_overlay_requires_dataset_resource_membership
     assert "mrf.provider_directory_dataset_resource AS dataset_resource" in sql
     assert "dataset_resource.dataset_id = dataset.dataset_id" in sql
     assert "dataset_resource.resource_type = overlay.resource_type" in sql
-    assert "unnest(COALESCE(NULLIF(overlay.member_record_ids" in sql
-    assert "dataset_resource.resource_id = CASE WHEN member.source_record_id IS NOT DISTINCT FROM" in sql
+    assert "dataset_resource.resource_id = overlay.resource_id OFFSET 0)" in sql
+    assert "overlay.member_record_ids IS NOT NULL AND EXISTS (" in sql
+    assert "dataset_resource.resource_id = ANY(ARRAY(" in sql
 
 
 def test_provider_directory_partial_overlay_expands_selected_aliases_to_endpoint_siblings():

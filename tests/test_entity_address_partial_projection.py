@@ -116,7 +116,9 @@ def test_projection_plan_drives_existing_scope_and_membership_indexes(dataset_id
     assert "overlay.source_id=scope.source_id AND overlay.last_seen_run_id=scope.run_id" in statement
     assert "OFFSET 0" in statement and "JOIN LATERAL (SELECT 1 FROM" in statement
     assert "member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type" in statement
-    assert "unnest(COALESCE(NULLIF(overlay.member_record_ids" in statement
+    assert "AND member.resource_id=overlay.resource_id UNION ALL" in statement
+    assert "WHERE overlay.member_record_ids IS NOT NULL" in statement
+    assert "member.resource_id = ANY(ARRAY(" in statement
     assert "split_part(expanded.source_record_id, ':', 4)" in statement
     assert "LIMIT 1) membership ON TRUE" in statement
     legacy_join = projection._membership_lateral_sql(
@@ -203,8 +205,10 @@ async def test_projection_checks_membership_once_at_build(monkeypatch, desired):
             selected = projection.cached_overlay_source(
                 native, schema, AVAILABLE, affected_group_table="affected_groups"
             )
-            # Only the other sources' rows, read live from the overlay, still join the member relation.
-            assert selected.count("provider_directory_dataset_resource") == 1
+            # Only the other sources' rows, read live from the overlay, still join the member relation
+            # (once for the representative fast path and once for the collapsed-member fallback).
+            assert selected.count("membership ON TRUE") == 1
+            assert selected.count("provider_directory_dataset_resource") == 2
             assert await database.scalar(f"SELECT count(*) FROM ({selected}) selected") == 2
 
 
