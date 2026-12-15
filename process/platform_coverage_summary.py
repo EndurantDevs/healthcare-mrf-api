@@ -102,12 +102,23 @@ def _format_utc(value: Any) -> str | None:
     return None
 
 
-def _max_utc(*values: Any) -> str | None:
+def _max_utc(*values: Any, upper_bound: datetime | None = None) -> str | None:
+    bound_utc = (
+        None
+        if upper_bound is None
+        else (
+            upper_bound.replace(tzinfo=timezone.utc)
+            if upper_bound.tzinfo is None
+            else upper_bound.astimezone(timezone.utc)
+        )
+    )
     parsed_pairs: list[tuple[datetime, str]] = []
     for raw in values:
         formatted = _format_utc(raw)
         if formatted is not None:
             dt_value = datetime.fromisoformat(formatted[:-1] + "+00:00")
+            if bound_utc is not None and dt_value > bound_utc:
+                continue
             parsed_pairs.append((dt_value, formatted))
     if not parsed_pairs:
         return None
@@ -262,7 +273,7 @@ async def _networks_section(session: Any, db_schema: str, reg_schema: str) -> di
     return metrics_by_field
 
 
-async def _provider_freshness_timestamp(session: Any, db_schema: str) -> str | None:
+async def _provider_freshness_timestamp(session: Any, db_schema: str, *, as_of: datetime | None = None) -> str | None:
     """Return the latest published timestamp across NPI and entity-address generations."""
     timestamps: list[Any] = []
     for table_name in ("npi_result_generation", "entity_address_result_generation"):
@@ -273,10 +284,12 @@ async def _provider_freshness_timestamp(session: Any, db_schema: str) -> str | N
             )
             if gen_row is not None:
                 timestamps.append(gen_row.get("published_at"))
-    return _max_utc(*timestamps)
+    return _max_utc(*timestamps, upper_bound=as_of)
 
 
-async def _providers_section(session: Any, db_schema: str, *, include_heavy_counts: bool) -> dict[str, Any]:
+async def _providers_section(
+    session: Any, db_schema: str, *, include_heavy_counts: bool, as_of: datetime | None = None
+) -> dict[str, Any]:
     """Summarize NPI and unified verified practice location coverage."""
     metrics_by_field: dict[str, Any] = {
         "total_npis_count": None,
@@ -285,7 +298,7 @@ async def _providers_section(session: Any, db_schema: str, *, include_heavy_coun
         "unified_provider_locations_count": None,
         "verified_practice_locations_count": None,
         "corroborated_practice_locations_count": None,
-        "updated_at": await _provider_freshness_timestamp(session, db_schema),
+        "updated_at": await _provider_freshness_timestamp(session, db_schema, as_of=as_of),
     }
     if not include_heavy_counts:
         return metrics_by_field
@@ -446,7 +459,9 @@ async def _populate_formulary_catalog_metrics(
         metrics_by_field["drug_coverage_rows_count"] = drug_rows_total
 
 
-async def _formularies_section(session: Any, db_schema: str, *, include_heavy_counts: bool) -> dict[str, Any]:
+async def _formularies_section(
+    session: Any, db_schema: str, *, include_heavy_counts: bool, as_of: datetime | None = None
+) -> dict[str, Any]:
     """Summarize ACA and FHIR formularies, drug rows, and pharmacy coverage."""
     metrics_by_field: dict[str, Any] = {
         "aca_formularies_count": None,
@@ -468,11 +483,11 @@ async def _formularies_section(session: Any, db_schema: str, *, include_heavy_co
     await _populate_pharmacy_metrics(
         session, db_schema, metrics_by_field, timestamps, include_heavy_counts=include_heavy_counts
     )
-    metrics_by_field["updated_at"] = _max_utc(*timestamps)
+    metrics_by_field["updated_at"] = _max_utc(*timestamps, upper_bound=as_of)
     return metrics_by_field
 
 
-async def _marketplace_section(session: Any, db_schema: str) -> dict[str, Any]:
+async def _marketplace_section(session: Any, db_schema: str, *, as_of: datetime | None = None) -> dict[str, Any]:
     """Summarize ACA Marketplace plans, issuers, and plan years."""
     metrics_by_field: dict[str, Any] = {
         "aca_plans_count": None,
@@ -488,7 +503,7 @@ async def _marketplace_section(session: Any, db_schema: str) -> dict[str, Any]:
             "SELECT count(*)::bigint AS aca_plans_count, "
             "coalesce(array_agg(DISTINCT year ORDER BY year) FILTER (WHERE year IS NOT NULL), '{}'::integer[]) "
             "AS plan_years, "
-            "max(last_updated_on) AS updated_at "
+            "max(last_updated_on) FILTER (WHERE last_updated_on <= now()) AS updated_at "
             f"FROM {_qualified(db_schema, 'plan')}",
         )
         if plan_row is not None:
@@ -508,12 +523,13 @@ async def _marketplace_section(session: Any, db_schema: str) -> dict[str, Any]:
     if await _can_select(session, db_schema, "plan_search_summary"):
         summary_row = await _safe_fetch_one(
             session,
-            f"SELECT max(updated_at) AS updated_at FROM {_qualified(db_schema, 'plan_search_summary')}",
+            "SELECT max(updated_at) FILTER (WHERE updated_at <= now()) AS updated_at "
+            f"FROM {_qualified(db_schema, 'plan_search_summary')}",
         )
         if summary_row is not None:
             timestamps.append(summary_row.get("updated_at"))
 
-    metrics_by_field["updated_at"] = _max_utc(*timestamps)
+    metrics_by_field["updated_at"] = _max_utc(*timestamps, upper_bound=as_of)
     return metrics_by_field
 
 
@@ -581,12 +597,21 @@ async def compute_platform_coverage_summary(
     """Compute platform-wide coverage counters and freshness timestamps across serving domains."""
     resolved_db = _resolve_db_schema(db_schema)
     resolved_reg = _resolve_reg_schema(reg_schema)
+    computed_dt = datetime.now(timezone.utc)
     networks = await _networks_section(session, resolved_db, resolved_reg)
-    providers = await _providers_section(session, resolved_db, include_heavy_counts=include_heavy_counts)
+    providers = await _providers_section(
+        session, resolved_db, include_heavy_counts=include_heavy_counts, as_of=computed_dt
+    )
     hospitals = await _hospitals_section(session, resolved_db)
-    formularies = await _formularies_section(session, resolved_db, include_heavy_counts=include_heavy_counts)
-    marketplace = await _marketplace_section(session, resolved_db)
+    formularies = await _formularies_section(
+        session, resolved_db, include_heavy_counts=include_heavy_counts, as_of=computed_dt
+    )
+    marketplace = await _marketplace_section(session, resolved_db, as_of=computed_dt)
     claims = await _claims_section(session, resolved_db, include_heavy_counts=include_heavy_counts)
+
+    computed_at = _format_utc(computed_dt)
+    for section in (networks, providers, hospitals, formularies, marketplace, claims):
+        section["updated_at"] = _max_utc(section.get("updated_at"), upper_bound=computed_dt)
 
     freshness_by_domain = {
         "networks": networks["updated_at"],
@@ -596,7 +621,6 @@ async def compute_platform_coverage_summary(
         "marketplace": marketplace["updated_at"],
         "claims": claims["updated_at"],
     }
-    computed_at = _format_utc(datetime.now(timezone.utc))
     return {
         "schema_version": PLATFORM_COVERAGE_SCHEMA_VERSION,
         "computed_at": computed_at,
@@ -608,7 +632,7 @@ async def compute_platform_coverage_summary(
         "marketplace": marketplace,
         "claims": claims,
         "freshness": {
-            "latest_updated_at": _max_utc(*freshness_by_domain.values()),
+            "latest_updated_at": _max_utc(*freshness_by_domain.values(), upper_bound=computed_dt),
             "domains": freshness_by_domain,
         },
     }
