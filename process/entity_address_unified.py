@@ -2873,9 +2873,9 @@ async def _has_provider_directory_compatibility_data(
 _provider_directory_current_overlay_ctes_sql = candidate_preparation.current_overlay_ctes
 
 
-def _latest_provider_directory_partial_scope_sql(db_schema: str) -> str:
+def _latest_provider_directory_partial_scope_sql(db_schema: str, *, has_member_record_ids: bool = True) -> str:
     return f"""
-    {_provider_directory_current_overlay_ctes_sql(db_schema)}
+    {_provider_directory_current_overlay_ctes_sql(db_schema, has_member_record_ids=has_member_record_ids)}
     SELECT
         dataset_run_id::varchar AS run_id,
         ARRAY_AGG(DISTINCT source_id ORDER BY source_id)::varchar[] AS source_ids,
@@ -2892,7 +2892,16 @@ def _latest_provider_directory_partial_scope_sql(db_schema: str) -> str:
 async def _latest_provider_directory_partial_scope(db_schema: str) -> tuple[str | None, list[str], list[str]]:
     if not await _has_table(db_schema, "provider_directory_source"):
         return None, [], []
-    row = await preparation_admission.read_first(db, _latest_provider_directory_partial_scope_sql(db_schema))
+    try:
+        row = await preparation_admission.read_first(db, _latest_provider_directory_partial_scope_sql(db_schema))
+    except Exception as exc:
+        from api.provider_directory_overlay_members import is_undefined_member_column_error
+
+        if not is_undefined_member_column_error(exc):
+            raise
+        row = await preparation_admission.read_first(
+            db, _latest_provider_directory_partial_scope_sql(db_schema, has_member_record_ids=False)
+        )
     if not row:
         return None, [], []
     values = row._mapping if hasattr(row, "_mapping") else row
@@ -4045,6 +4054,7 @@ def _provider_directory_partial_overlay_source_select(
             source_ids=source_ids,
             run_id=run_id,
             affected_group_table=affected_group_table,
+            has_member_record_ids=bool(available.get("provider_directory_address_overlay.member_record_ids", True)),
         ),
         entity_name=entity_name,
         entity_subtype=entity_subtype,
@@ -11154,23 +11164,10 @@ async def process_entity_address_unified_data(ctx, task=None):
         )
         if stale_versions:
             raise RuntimeError("address alias generation changed; a full entity-address-unified rebuild is required")
-    for table_name in (
-        "npi_address",
-        "doctor_clinician_address",
-        "provider_enrollment_ffs_address",
-        "facility_anchor",
-        "mrf_address",
-        "provider_directory_location",
-    ):
-        available_relation_map[f"{table_name}.address_key"] = (
-            await _has_table_column(db_schema, table_name, "address_key")
-            if available_relation_map.get(table_name)
-            else False
-        )
-    available_relation_map["facility_anchor.medicare_ccn"] = (
-        await _has_table_column(db_schema, "facility_anchor", "medicare_ccn")
-        if available_relation_map.get("facility_anchor")
-        else False
+    await candidate_preparation.populate_optional_relation_columns(
+        db_schema,
+        available_relation_map,
+        _has_table_column,
     )
     approved_candidate_promotions = 0
     if (

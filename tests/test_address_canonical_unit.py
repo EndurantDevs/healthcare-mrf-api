@@ -1343,10 +1343,11 @@ def test_latest_provider_directory_partial_scope_sql_uses_current_published_data
     assert "HAVING COUNT(*) = 1" in sql
     assert "COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id)::varchar AS run_id" in sql
     assert "overlay.last_seen_run_id = dataset.run_id" in sql
-    assert "FROM mrf.provider_directory_dataset_resource AS dataset_resource" in sql
+    assert "mrf.provider_directory_dataset_resource AS dataset_resource" in sql
     assert "dataset_resource.dataset_id = dataset.dataset_id" in sql
     assert "dataset_resource.resource_type = overlay.resource_type" in sql
-    assert "dataset_resource.resource_id = overlay.resource_id" in sql
+    assert "unnest(COALESCE(NULLIF(overlay.member_record_ids" in sql
+    assert "dataset_resource.resource_id = CASE WHEN member.source_record_id IS NOT DISTINCT FROM" in sql
     assert "ARRAY['current_overlay']::varchar[] AS scope_sources" in sql
     assert "provider_directory_source_resource" not in sql
 

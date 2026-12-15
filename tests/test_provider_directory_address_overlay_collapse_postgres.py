@@ -13,15 +13,20 @@ import pytest
 
 from api import provider_directory_dataset_sql as dataset_sql
 from api import provider_directory_overlay_members as overlay_members
+from api import provider_list_sql
 from api.endpoint import npi as npi_module
+from process import entity_address_candidate_preparation as candidate_prep
+from process import entity_address_partial_projection as partial_proj
 from process import provider_directory_address_overlay_archive as overlay_archive
 from process import provider_directory_address_overlay_rekey as overlay_rekey
+from process import provider_directory_address_overlay_verify as overlay_verify
 from process import provider_directory_cms_overlay_projection as projection
 from tests.provider_directory_profile_delta_test_support import _delta_database
 from tests.test_address_format_db import _load_migration
 from tests.test_provider_directory_practitioner_address_overlay_db import _install_canonical_functions
 
 fhir = importlib.import_module("process.provider_directory_fhir")
+unified_addr = importlib.import_module("process.entity_address_unified")
 
 ROLE_A_ID = "provider_directory_fhir:practitioner_role:src-a:role-a:loc-1"
 ROLE_B_ID = "provider_directory_fhir:practitioner_role:src-a:role-b:loc-2"
@@ -519,6 +524,69 @@ async def test_rekey_stage_insert_collapses_incumbent_and_merges_existing_member
 
 
 @pytest.mark.asyncio
+async def test_rekey_stage_ctas_preserves_schema_and_resets_settings(monkeypatch):
+    """Parallel CTAS preserves exact overlay column metadata, resets SET LOCAL guards, and collapses both modes."""
+    async with _delta_database(monkeypatch) as (database, schema):
+        monkeypatch.setattr(fhir, "db", database)
+        await _seed_collapse_schema(database, schema)
+
+        rep_a = "provider_directory_fhir:practitioner_role:src-a:role-1:loc-1"
+        rep_b = "provider_directory_fhir:practitioner_role:src-a:role-2:loc-1"
+        solo_id = "provider_directory_fhir:practitioner_role:src-a:role-9:loc-9"
+        await _seed_rekey_overlay_rows(
+            database,
+            schema,
+            (
+                (rep_b, "PractitionerRole", "role-2", "100 Main St", datetime(2026, 12, 2), None),
+                (rep_a, "PractitionerRole", "role-1", "100 Main St", datetime(2026, 12, 1), None),
+                (solo_id, "PractitionerRole", "role-9", "500 Solo Blvd", datetime(2026, 12, 3), None),
+            ),
+        )
+        target_ref = f'"{schema}"."provider_directory_address_overlay"'
+        assert await overlay_rekey._has_existing_collapsed_members(fhir, target_ref) is False
+
+        legacy_stage_ref = f'"{schema}"."rekey_ctas_legacy"'
+        legacy_sql = overlay_rekey.rekey_stage_create_sql(
+            fhir,
+            schema,
+            legacy_stage_ref,
+            target_ref,
+            batch_relation=None,
+            archive_refs=None,
+            has_existing_members=False,
+        )
+        await overlay_rekey._create_rekey_stage_ctas(fhir, legacy_stage_ref, legacy_sql)
+        assert await database.scalar("SHOW enable_indexscan") == "on"
+        assert await database.scalar("SHOW enable_incremental_sort") == "on"
+        assert await database.scalar("SHOW enable_nestloop") == "on"
+
+        col_meta_sql = (
+            "SELECT column_name, data_type, character_maximum_length, is_nullable, column_default "
+            "FROM information_schema.columns "
+            "WHERE table_schema = :schema AND table_name = :table ORDER BY ordinal_position"
+        )
+        canonical_cols = await database.all(col_meta_sql, schema=schema, table="provider_directory_address_overlay")
+        ctas_cols = await database.all(col_meta_sql, schema=schema, table="rekey_ctas_legacy")
+        assert [tuple(col) for col in ctas_cols] == [tuple(col) for col in canonical_cols]
+        expected_counts = overlay_rekey._RekeyStageCounts(stage_rows=2, collapsed_groups=1, expanded_member_rows=3)
+        assert await overlay_rekey._rekey_stage_counts(fhir, legacy_stage_ref) == expected_counts
+        assert await overlay_rekey._has_existing_collapsed_members(fhir, legacy_stage_ref) is True
+
+        rerun_stage_ref = f'"{schema}"."rekey_ctas_rerun"'
+        rerun_sql = overlay_rekey.rekey_stage_create_sql(
+            fhir,
+            schema,
+            rerun_stage_ref,
+            legacy_stage_ref,
+            batch_relation=None,
+            archive_refs=None,
+            has_existing_members=True,
+        )
+        await overlay_rekey._create_rekey_stage_ctas(fhir, rerun_stage_ref, rerun_sql)
+        assert await overlay_rekey._rekey_stage_counts(fhir, rerun_stage_ref) == expected_counts
+
+
+@pytest.mark.asyncio
 async def test_duplicate_source_record_id_dedupes_before_collapse_in_postgres(monkeypatch):
     """DISTINCT ON (source_record_id) runs before GROUP BY so an affiliation ID never enters two groups."""
     async with _delta_database(monkeypatch) as (database, schema):
@@ -635,3 +703,255 @@ async def test_member_ids_migration_upgrade_and_downgrade_on_postgres(monkeypatc
         monkeypatch.setattr(fhir, "db", database)
         await fhir._ensure_provider_directory_address_overlay_table(schema)
         assert await _member_column_type(database, schema) == "character varying[]"
+
+
+async def _seed_missing_rep_reader_fixture(database, schema: str) -> None:
+    await _seed_collapse_schema(database, schema)
+    await _seed_entities_and_locations(database, schema)
+    await _seed_roles_and_affiliations(database, schema)
+    await _populate_collapsed_overlay(database, schema)
+    await database.status(
+        f"UPDATE {schema}.provider_directory_address_overlay "
+        "SET phone_number = '5125550199', telephone_number = '512-555-0199' "
+        "WHERE source_record_id = :rep",
+        rep=ROLE_A_ID,
+    )
+    await database.status(
+        f"DELETE FROM {schema}.provider_directory_address_overlay WHERE source_record_id <> :rep",
+        rep=ROLE_A_ID,
+    )
+    await database.status(
+        f"DELETE FROM {schema}.provider_directory_dataset_resource "
+        "WHERE resource_type = 'PractitionerRole' AND resource_id = 'role-a'"
+    )
+    await database.status(
+        f"CREATE TABLE {schema}.entity_address_unified ("
+        "npi bigint, inferred_npi bigint, address_key uuid, phone_number varchar(15), "
+        "telephone_number varchar, type varchar(32), source_count integer, is_primary boolean, "
+        "address_score numeric, first_line varchar, postal_code varchar)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_missing_rep_visible_in_phone_and_unified_postgres(monkeypatch):
+    """Phone search, candidate preparation, and partial projection stay valid when only a sibling member exists."""
+    async with _delta_database(monkeypatch) as (database, schema):
+        monkeypatch.setattr(fhir, "db", database)
+        monkeypatch.setattr(unified_addr, "db", database)
+        await _seed_missing_rep_reader_fixture(database, schema)
+
+        phone_ctes = provider_list_sql._address_phone_candidates_cte(
+            f"{schema}.entity_address_unified",
+            has_member_record_ids=True,
+            schema=schema,
+        )
+        assert phone_ctes is not None
+        phone_entries = await database.all(
+            f"WITH {phone_ctes} SELECT provider_npi, source_id, source_record_id FROM phone_candidate_rows",
+            phone_digits="5125550199",
+            candidate_limit=20,
+        )
+        assert [(entry[0], entry[1], entry[2]) for entry in phone_entries] == [(1234567890, "src-a", ROLE_B_ID)]
+
+        current_sql = candidate_prep.current_overlay_ctes(schema, has_member_record_ids=True)
+        current_entries = await database.all(current_sql + " SELECT npi, source_record_id FROM current_overlay")
+        assert [(entry[0], entry[1]) for entry in current_entries] == [(1234567890, ROLE_A_ID)]
+
+        partial_sql = partial_proj._raw_sql(unified_addr, schema, source_ids=["src-a"], run_id="run-1")
+        partial_entries = await database.all(partial_sql, source_ids=["src-a"], run_id="run-1")
+        assert len(partial_entries) == 1
+        assert partial_entries[0]._mapping["npi"] == 1234567890
+        assert partial_entries[0]._mapping["source_record_id"] == ROLE_A_ID
+
+        await database.status(
+            f"DELETE FROM {schema}.provider_directory_dataset_resource "
+            "WHERE resource_type = 'PractitionerRole' AND resource_id = 'role-b'"
+        )
+        assert (
+            await database.all(
+                f"WITH {phone_ctes} SELECT provider_npi FROM phone_candidate_rows",
+                phone_digits="5125550199",
+                candidate_limit=20,
+            )
+            == []
+        )
+        assert await database.all(current_sql + " SELECT npi FROM current_overlay") == []
+        assert await database.all(partial_sql, source_ids=["src-a"], run_id="run-1") == []
+
+
+async def _seed_alias_state_for_compaction(database, schema: str, *, alias_gen: int, artifact_gen: int) -> None:
+    await database.status(
+        f"CREATE TABLE {schema}.{fhir.address_alias_sql.ADDRESS_ALIAS_STATE_TABLE} ("
+        "singleton boolean PRIMARY KEY, schema_version smallint NOT NULL, "
+        "active_ruleset_version smallint NOT NULL, generation bigint NOT NULL)"
+    )
+    await database.status(
+        f"INSERT INTO {schema}.{fhir.address_alias_sql.ADDRESS_ALIAS_STATE_TABLE} VALUES (true, :sv, :rv, :gen)",
+        sv=fhir.address_alias_sql.ADDRESS_ALIAS_SCHEMA_VERSION,
+        rv=fhir.address_alias_sql.ADDRESS_ALIAS_RULESET_VERSION,
+        gen=alias_gen,
+    )
+    await database.status(
+        f"CREATE TABLE {schema}.{fhir.address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE} ("
+        "artifact_name varchar(128) PRIMARY KEY, generation bigint NOT NULL DEFAULT 0, "
+        "updated_at timestamptz NOT NULL DEFAULT now())"
+    )
+    await database.status(
+        f"INSERT INTO {schema}.{fhir.address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE} "
+        "(artifact_name, generation) VALUES ('provider_directory_address_overlay', :gen)",
+        gen=artifact_gen,
+    )
+
+
+_COMPACT_ADDR_KEY = "11111111-1111-1111-1111-111111111111"
+_COMPACT_PREMISE_KEY = "22222222-2222-2222-2222-222222222222"
+_COLON_ID_1 = "provider_directory_fhir:practitioner_role:src-a:184510-FNP:C-116754-186097-919:186097"
+_COLON_ID_2 = "provider_directory_fhir:practitioner_role:src-a:184510-FNP:C-116754-186097-920:186097"
+_COMPACT_REP_A = "provider_directory_fhir:practitioner_role:src-a:role-1:loc-1"
+_COMPACT_REP_B = "provider_directory_fhir:practitioner_role:src-a:role-2:loc-1"
+_COMPACT_REP_C = "provider_directory_fhir:practitioner_role:src-a:role-3:loc-1"
+_COMPACT_SOLO = "provider_directory_fhir:practitioner_role:src-a:role-9:loc-9"
+
+
+async def _seed_compaction_fixture_rows(database, schema: str) -> None:
+    await _seed_collapse_schema(database, schema)
+    await _seed_alias_state_for_compaction(database, schema, alias_gen=4, artifact_gen=4)
+    await fhir._create_provider_directory_address_overlay_indexes(
+        schema,
+        fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
+        include_premise_index=True,
+        include_scope_index=True,
+    )
+    for rec_id, res_id, first_line, updated, lat_text, long_text in (
+        (_COMPACT_REP_B, "role-2", "100 Main St", datetime(2026, 12, 5), "30.267200", "-97.74310"),
+        (_COMPACT_REP_A, "role-1", "100 Main St", datetime(2026, 12, 1), "30.2672", "-97.7431"),
+        (_COMPACT_REP_C, "role-3", "100 Main St", datetime(2026, 12, 3), "30.26720", "-97.743100"),
+        (_COLON_ID_1, "184510-FNP:C-116754-186097-919", "100 Main St", datetime(2026, 12, 2), "30.2672", "-97.7431"),
+        (_COLON_ID_2, "184510-FNP:C-116754-186097-920", "100 Main St", datetime(2026, 12, 4), "30.2672", "-97.7431"),
+        (_COMPACT_SOLO, "role-9", "500 Solo Blvd", datetime(2026, 12, 6), "30.2672", "-97.7431"),
+    ):
+        await database.status(
+            f"""
+            INSERT INTO {schema}.provider_directory_address_overlay (
+                source_record_id, source_id, last_seen_run_id, resource_type, resource_id,
+                npi, address_key, premise_key, first_line, city_name, state_name, state_code,
+                postal_code, country_code, lat, long, formatted_address,
+                formatted_address_version, formatted_address_source,
+                address_precision, source_updated_at, published_at, member_record_ids
+            ) VALUES (
+                :rec_id, 'src-a', 'run-1', 'PractitionerRole', :res_id,
+                1578591442, CAST(:addr_key AS uuid), CAST(:premise_key AS uuid),
+                :first_line, 'Austin', 'TX', 'TX', '78701', 'US',
+                CAST(:lat_text AS numeric), CAST(:long_text AS numeric), '100 Main St, Austin, TX 78701', 2, 'deterministic_v2',
+                'street', :updated, TIMESTAMP '2026-12-01 00:00:00', NULL
+            )
+            """,
+            rec_id=rec_id,
+            res_id=res_id,
+            addr_key=_COMPACT_ADDR_KEY,
+            premise_key=_COMPACT_PREMISE_KEY,
+            first_line=first_line,
+            updated=updated,
+            lat_text=lat_text,
+            long_text=long_text,
+        )
+
+
+async def _assert_compacted_overlay_state(database, schema: str, compact_metrics: dict) -> None:
+    assert compact_metrics["published"] is True and compact_metrics["operation"] == "address_overlay_compact"
+    assert (compact_metrics["rows"], compact_metrics["collapsed_groups"], compact_metrics["expanded_member_rows"]) == (
+        4,
+        1,
+        6,
+    )
+    assert compact_metrics["stage_verification"]["verified"] is True
+    assert compact_metrics["post_swap_verification"]["verified"] is True
+    pre_sample = compact_metrics["stage_verification"]["pre_cutover_sample_check"]
+    assert (
+        pre_sample["sampled_collapsed_groups"],
+        pre_sample["member_mismatches"],
+        pre_sample["timestamp_mismatches"],
+    ) == (1, 0, 0)
+    assert compact_metrics["post_swap_verification"]["sample_check"] == {"verified_pre_cutover": True}
+    assert compact_metrics["storage_bytes"]["compacted"]["total_bytes"] > 0
+
+    overlay_entries = await database.all(
+        f"SELECT source_record_id, resource_id, address_key::text, premise_key::text, "
+        f"source_updated_at, member_record_ids "
+        f"FROM {schema}.provider_directory_address_overlay ORDER BY source_record_id"
+    )
+    entry_by_id = {entry._mapping["source_record_id"]: entry._mapping for entry in overlay_entries}
+    assert set(entry_by_id) == {_COLON_ID_1, _COLON_ID_2, _COMPACT_REP_A, _COMPACT_SOLO}
+    assert entry_by_id[_COLON_ID_1]["resource_id"] == "184510-FNP:C-116754-186097-919"
+    assert entry_by_id[_COLON_ID_1]["member_record_ids"] is None
+    assert entry_by_id[_COLON_ID_2]["resource_id"] == "184510-FNP:C-116754-186097-920"
+    assert entry_by_id[_COLON_ID_2]["member_record_ids"] is None
+    assert (
+        entry_by_id[_COMPACT_REP_A]["resource_id"],
+        entry_by_id[_COMPACT_REP_A]["address_key"],
+        entry_by_id[_COMPACT_REP_A]["premise_key"],
+    ) == (
+        "role-1",
+        _COMPACT_ADDR_KEY,
+        _COMPACT_PREMISE_KEY,
+    )
+    assert str(entry_by_id[_COMPACT_REP_A]["source_updated_at"]) == "2026-12-05 00:00:00"
+    assert entry_by_id[_COMPACT_REP_A]["member_record_ids"] == [_COMPACT_REP_A, _COMPACT_REP_B, _COMPACT_REP_C]
+    relpersistence = await database.scalar(
+        "SELECT c.relpersistence::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = :schema AND c.relname = 'provider_directory_address_overlay'",
+        schema=schema,
+    )
+    assert relpersistence == "p"
+    leftover_tables = await database.all(
+        "SELECT tablename FROM pg_tables WHERE schemaname = :schema "
+        "AND (tablename LIKE 'pd_addr_overlay_%' OR tablename LIKE 'provider_directory_address_overlay_stage_%')",
+        schema=schema,
+    )
+    assert leftover_tables == []
+
+
+@pytest.mark.asyncio
+async def test_pure_compaction_colon_guard_and_rollback_postgres(monkeypatch):
+    """End-to-end pure compaction preserves keys/premise/colon-IDs, verifies losslessly, and rolls back on failure."""
+    async with _delta_database(monkeypatch) as (database, schema):
+        monkeypatch.setattr(fhir, "db", database)
+        await _seed_compaction_fixture_rows(database, schema)
+
+        original_verify_post_swap = overlay_verify.verify_post_swap_against_rollback
+
+        receipt_table = fhir.address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE
+
+        async def _bump_receipt_then_fail(*_args, **_kwargs):
+            await database.status(
+                f"UPDATE {schema}.{receipt_table} SET generation = 99 "
+                "WHERE artifact_name = 'provider_directory_address_overlay'"
+            )
+            raise RuntimeError("simulated_post_swap_failure")
+
+        monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", _bump_receipt_then_fail)
+        with pytest.raises(RuntimeError, match="simulated_post_swap_failure"):
+            await overlay_rekey.compact_provider_directory_address_overlay(fhir, schema, run_id="run_rb_test")
+        assert int(await database.scalar(f"SELECT COUNT(*) FROM {schema}.provider_directory_address_overlay")) == 6
+        restored_gen = await database.scalar(
+            f"SELECT generation FROM {schema}.{receipt_table} "
+            "WHERE artifact_name = 'provider_directory_address_overlay'"
+        )
+        assert int(restored_gen) == 4
+        restored_indexes = await database.all(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = :schema "
+            "AND tablename = 'provider_directory_address_overlay' ORDER BY indexname",
+            schema=schema,
+        )
+        restored_index_names = {entry[0] for entry in restored_indexes}
+        expected_index_names = {
+            fhir._address_overlay_index_name(fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, suffix)
+            for suffix in fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES
+        }
+        assert expected_index_names.issubset(restored_index_names)
+
+        monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", original_verify_post_swap)
+        compact_metrics = await overlay_rekey.compact_provider_directory_address_overlay(
+            fhir, schema, run_id="run_compact_ok"
+        )
+        await _assert_compacted_overlay_state(database, schema, compact_metrics)

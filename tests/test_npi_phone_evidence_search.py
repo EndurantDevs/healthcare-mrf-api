@@ -52,11 +52,15 @@ def test_match_candidate_phone_lookup_includes_current_provider_directory_eviden
     assert "provider_directory_dataset_resource AS dataset_resource" in sql
     assert "dataset_resource.dataset_id = current_run.dataset_id" in sql
     assert "dataset_resource.resource_type = overlay.resource_type" in sql
-    assert "dataset_resource.resource_id = overlay.resource_id" in sql
+    assert (
+        "unnest(COALESCE(NULLIF(overlay.member_record_ids, ARRAY[]::varchar[]), ARRAY[overlay.source_record_id]))"
+        in sql
+    )
+    assert "split_part(member.source_record_id, ':', 4)" in sql
     assert "false AS provider_directory_matched" in sql
     assert "true AS provider_directory_matched" in sql
     assert "overlay.source_id::varchar" in sql
-    assert "overlay.source_record_id::varchar" in sql
+    assert "member.source_record_id::varchar" in sql
     assert "MAX(candidate.source_count) AS source_count" in sql
     assert "SELECT DISTINCT ON (candidate.provider_npi)" in sql
     assert "FROM phone_candidate_best_addresses AS candidate" in sql
@@ -105,15 +109,10 @@ async def test_phone_match_attaches_every_current_directory_source(monkeypatch):
     cigna_source = "pdfhir_cigna"
     contra_source = "pdfhir_contra"
     candidate_dict = {
-        "source_record_ids": [
-            f"provider_directory_fhir:organization_address:{cigna_source}:org-1:1"
-        ],
+        "source_record_ids": [f"provider_directory_fhir:organization_address:{cigna_source}:org-1:1"],
         "phone_source_record_ids": [
             f"provider_directory_fhir:organization_address:{cigna_source}:org-1:1",
-            (
-                "provider_directory_fhir:organization_affiliation:"
-                f"{contra_source}:affiliation-1:org-2"
-            ),
+            (f"provider_directory_fhir:organization_affiliation:{contra_source}:affiliation-1:org-2"),
         ],
     }
     source_details_by_id = {
@@ -142,9 +141,7 @@ async def test_phone_match_attaches_every_current_directory_source(monkeypatch):
         session=None,
     )
     attached_source_ids = {
-        source_id
-        for endpoint in candidate_dict["provider_directory_sources"]
-        for source_id in endpoint["source_ids"]
+        source_id for endpoint in candidate_dict["provider_directory_sources"] for source_id in endpoint["source_ids"]
     }
     assert attached_source_ids == {cigna_source, contra_source}
 
@@ -171,3 +168,17 @@ async def test_match_candidate_source_details_stay_compact(monkeypatch):
         include_role_evidence=False,
         session="request-session",
     )
+
+
+def test_resolve_phone_candidates_filter_returns_empty_join_for_scoped_relation():
+    """Scoped network relations fall back to an empty join string rather than None."""
+    from api.provider_list_sql import resolve_phone_candidates_filter
+
+    scoped_relation = '(SELECT * FROM ONLY "net_schema".entity_address_unified WHERE canonical_network_ids && CAST(:ids AS INTEGER[]))'
+    phone_cte, phone_join, fallback_clause = resolve_phone_candidates_filter(
+        scoped_relation,
+        {"schema": "mrf", "has_member_record_ids": True},
+    )
+    assert phone_cte is None
+    assert phone_join == ""
+    assert fallback_clause is not None and "phone_number" in fallback_clause

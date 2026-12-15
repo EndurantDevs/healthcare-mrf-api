@@ -116,7 +116,13 @@ def test_projection_plan_drives_existing_scope_and_membership_indexes(dataset_id
     assert "overlay.source_id=scope.source_id AND overlay.last_seen_run_id=scope.run_id" in statement
     assert "OFFSET 0" in statement and "JOIN LATERAL (SELECT 1 FROM" in statement
     assert "member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type" in statement
-    assert "member.resource_id=overlay.resource_id LIMIT 1) membership ON TRUE" in statement
+    assert "unnest(COALESCE(NULLIF(overlay.member_record_ids" in statement
+    assert "split_part(expanded.source_record_id, ':', 4)" in statement
+    assert "LIMIT 1) membership ON TRUE" in statement
+    legacy_join = projection._membership_lateral_sql(
+        '"sample"."provider_directory_dataset_resource"', has_member_record_ids=False
+    )
+    assert "member.resource_id=overlay.resource_id LIMIT 1) membership ON TRUE" in legacy_join
     assert "SELECT overlay.*" not in statement and "npi_address" not in statement
     assert "HAVING count(*)=1" in statement
 
@@ -385,7 +391,8 @@ def test_partial_projection_reads_one_named_edition_selection(prepared):
         assert '"edition"."provider_directory_dataset_resource"' in overlay_sql
         assert "member.dataset_id=scope.dataset_id" in overlay_sql
         assert "member.resource_type=overlay.resource_type" in overlay_sql
-        assert "member.resource_id=overlay.resource_id" in overlay_sql
+        assert "split_part(expanded.source_record_id, ':', 4)" in overlay_sql
+        assert "LIMIT 1) membership ON TRUE" in overlay_sql
         if prepared:
             assert "dataset.dataset_hash = pin.dataset_hash" in scope
             assert "dataset.acquisition_root_run_id = pin.run_id" in scope

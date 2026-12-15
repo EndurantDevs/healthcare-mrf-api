@@ -61,6 +61,11 @@ REKEY_CONTENT_KEY_COLUMNS = (
     "formatted_address_source",
 )
 
+COMPACT_CONTENT_KEY_COLUMNS = (
+    *REKEY_CONTENT_KEY_COLUMNS,
+    "premise_key",
+)
+
 
 def member_array_sql(overlay_alias: str) -> str:
     """Return a non-empty varchar[] of member record IDs for one overlay row."""
@@ -73,17 +78,57 @@ def member_array_sql(overlay_alias: str) -> str:
 def member_resource_id_sql(overlay_alias: str, member_expr: str) -> str:
     """Resolve the FHIR resource ID for an expanded overlay member record ID."""
     return (
-        f"CASE WHEN {member_expr} = {overlay_alias}.source_record_id "
+        f"CASE WHEN {member_expr} IS NOT DISTINCT FROM {overlay_alias}.source_record_id "
         f"THEN {overlay_alias}.resource_id "
         f"ELSE COALESCE(NULLIF(split_part({member_expr}, ':', 4), ''), {overlay_alias}.resource_id) "
         "END"
     )
 
 
+def singleton_resource_guard_sql(
+    overlay_alias: str,
+    *,
+    member_expr: str | None = None,
+    resource_id_expr: str | None = None,
+) -> str:
+    """Keep rows whose resource_id cannot round-trip via split_part(:, 4) strictly singleton."""
+    record_expr = member_expr or f"{overlay_alias}.source_record_id"
+    res_expr = resource_id_expr or f"{overlay_alias}.resource_id"
+    return (
+        f"CASE WHEN NULLIF(split_part({record_expr}, ':', 4), '') IS DISTINCT FROM {res_expr} "
+        f"THEN {record_expr} ELSE '' END"
+    )
+
+
+def member_dataset_exists_sql(
+    overlay_alias: str,
+    dataset_resource_ref: str,
+    dataset_id_expr: str,
+    *,
+    has_member_record_ids: bool = True,
+) -> str:
+    """Return an EXISTS predicate verifying at least one member exists in dataset_resource."""
+    if not has_member_record_ids:
+        return (
+            f"EXISTS (SELECT 1 FROM {dataset_resource_ref} AS dataset_resource "
+            f"WHERE dataset_resource.dataset_id = {dataset_id_expr} "
+            f"AND dataset_resource.resource_type = {overlay_alias}.resource_type "
+            f"AND dataset_resource.resource_id = {overlay_alias}.resource_id OFFSET 0)"
+        )
+    member_res = member_resource_id_sql(overlay_alias, "member.source_record_id")
+    return (
+        f"EXISTS (SELECT 1 FROM unnest({member_array_sql(overlay_alias)}) AS member(source_record_id) "
+        f"JOIN {dataset_resource_ref} AS dataset_resource "
+        f"ON dataset_resource.dataset_id = {dataset_id_expr} "
+        f"AND dataset_resource.resource_type = {overlay_alias}.resource_type "
+        f"AND dataset_resource.resource_id = {member_res} OFFSET 0)"
+    )
+
+
 def collapse_component_select_sql(raw_select_sql: str, duplicate_order: str) -> str:
     """Deduplicate by source_record_id first, then collapse identical content rows losslessly."""
     raw_columns_sql = ", ".join(OVERLAY_RAW_SOURCE_COLUMNS)
-    group_by_sql = ", ".join(OVERLAY_CONTENT_KEY_COLUMNS)
+    group_by_sql = ", ".join((*OVERLAY_CONTENT_KEY_COLUMNS, singleton_resource_guard_sql("deduped_overlay")))
     return (
         "SELECT "
         "MIN(deduped_overlay.source_record_id)::varchar AS source_record_id, "

@@ -41,7 +41,7 @@ async def _seed_sources(database, schema):
         first_line text,second_line text,city_name text,state_name text,state_code text,
         postal_code text,country_code text,telephone_number text,fax_number text,formatted_address text,
         lat numeric,long numeric,address_key uuid,source_updated_at timestamp,published_at timestamp,
-        source_record_id text)""")
+        source_record_id text,member_record_ids varchar[])""")
     await database.status(f"""INSERT INTO {schema}.desired_overlay
         (source_id,last_seen_run_id,resource_type,resource_id,npi,first_line,city_name,state_name,
          postal_code,country_code,telephone_number,source_record_id)

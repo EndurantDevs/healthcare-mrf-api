@@ -387,6 +387,7 @@ async def test_same_source_roles_are_isolated_to_exact_addresses(monkeypatch):
         AsyncMock(return_value=detail_by_id),
     )
     monkeypatch.setattr(npi_module, "_fetch_provider_directory_role_evidence_map", fetch_roles)
+    monkeypatch.setattr(npi_module, "_expand_overlay_member_record_ids", AsyncMock(return_value=None))
 
     await npi_module._attach_provider_directory_source_details(
         addresses,
@@ -456,6 +457,7 @@ def _patch_detail_endpoint(monkeypatch, fixture, role_evidence_mock):
         "_fetch_provider_directory_address_overlay": AsyncMock(return_value=[]),
         "_fetch_provider_directory_source_detail_map": AsyncMock(return_value=fixture["source_detail_map"]),
         "_fetch_provider_directory_role_evidence_map": role_evidence_mock,
+        "_expand_overlay_member_record_ids": AsyncMock(return_value=None),
         "_fetch_other_names": AsyncMock(return_value=[]),
         "_fetch_provider_enrichment_detail": AsyncMock(return_value=None),
     }

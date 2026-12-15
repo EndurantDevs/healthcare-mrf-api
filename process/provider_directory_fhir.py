@@ -7849,6 +7849,7 @@ class ProviderDirectoryArtifactBuildFence:
     alias_generation: int | None = None
     dependency_relation: str | None = None
     dependency_publication: tuple | None = None
+    rollback_relation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -8440,29 +8441,29 @@ async def _assert_provider_directory_artifact_build_fence(stage: ProviderDirecto
 def _provider_directory_prepared_stage_relations(
     stage: ProviderDirectoryPreparedArtifactStage,
 ) -> tuple[str, str, str]:
-    return (
-        stage.stage_table,
-        stage.target_relation,
-        f"{stage.target_relation}_old",
-    )
+    rollback_name = getattr(stage.build_fence, "rollback_relation", None)
+    return (stage.stage_table, stage.target_relation, rollback_name or f"{stage.target_relation}_old")
 
 
 async def _install_provider_directory_prepared_stage(
     stage: ProviderDirectoryPreparedArtifactStage,
 ) -> None:
     await serving_recovery.retain_overlay(sys.modules[__name__], stage)
-    schema = stage.schema
-    stage_ref = _qt(schema, stage.stage_table)
-    target_ref = _qt(schema, stage.target_relation)
-    old_relation = f"{stage.target_relation}_old"
-    target_kind = await _provider_directory_relation_attribute(
-        schema,
-        stage.target_relation,
-        "relkind",
+    schema, stage_ref, target_ref = (
+        stage.schema,
+        _qt(stage.schema, stage.stage_table),
+        _qt(stage.schema, stage.target_relation),
     )
+    rollback_name = getattr(stage.build_fence, "rollback_relation", None)
+    old_relation = rollback_name or f"{stage.target_relation}_old"
+    target_kind = await _provider_directory_relation_attribute(schema, stage.target_relation, "relkind")
     await db.status(_drop_address_corroboration_sql(schema, old_relation))
     if target_kind in {"r", "p"}:
         await db.status(f"ALTER TABLE {target_ref} RENAME TO {_q(old_relation)};")
+        if rollback_name and stage.target_relation == PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE:
+            from process.provider_directory_address_overlay_verify import rename_overlay_indexes
+
+            await rename_overlay_indexes(sys.modules[__name__], schema, stage.target_relation, old_relation)
     elif target_kind in {"v", "m"}:
         await db.status(_drop_address_corroboration_sql(schema, stage.target_relation))
     elif target_kind is not None:
@@ -8476,7 +8477,8 @@ async def _finish_provider_directory_prepared_stage(
     from process.provider_directory_published_source_replacement import require_retained_output
 
     await require_retained_output(sys.modules[__name__], stage)
-    await db.status(_drop_address_corroboration_sql(stage.schema, f"{stage.target_relation}_old"))
+    if not getattr(stage.build_fence, "rollback_relation", None):
+        await db.status(_drop_address_corroboration_sql(stage.schema, f"{stage.target_relation}_old"))
     await stage.rename_stage_indexes(stage.schema, stage.stage_table)
     await _assert_provider_directory_logged_relation(stage.schema, stage.target_relation)
 
@@ -68735,12 +68737,9 @@ async def _create_address_overlay_stage_indexes(schema: str, stage_table: str) -
 
 
 async def _rename_address_overlay_stage_indexes(schema: str, stage_table: str) -> None:
-    for suffix in PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES:
-        stage_index_name = _address_overlay_index_name(stage_table, suffix)
-        target_index_name = _address_overlay_index_name(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, suffix)
-        if stage_index_name == target_index_name:
-            continue
-        await db.status(f"ALTER INDEX IF EXISTS {_qt(schema, stage_index_name)} RENAME TO {_q(target_index_name)};")
+    from process.provider_directory_address_overlay_verify import rename_overlay_indexes
+
+    await rename_overlay_indexes(sys.modules[__name__], schema, stage_table, PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
 
 
 async def _address_overlay_scope_sources(

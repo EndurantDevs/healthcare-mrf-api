@@ -32,6 +32,11 @@ from api.provider_search_sql import ProviderPageSource
 from db.connection import ConnectionProxy
 from db.models import EntityAddressUnified, NPIAddress
 from process.custom_import.read_core import _local_statement_timeout
+from process.provider_directory_address_overlay_collapse import (
+    OVERLAY_MEMBER_COLUMN,
+    member_array_sql,
+    member_resource_id_sql,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _NPI_COUNT_READ_SCOPE: ContextVar[tuple[Any, float] | None] = ContextVar("npi_count_read_scope", default=None)
@@ -42,13 +47,20 @@ GEO_SERVICE_LOCATION_TYPES = ("primary", "secondary", "practice", "site")
 MIN_PROVIDER_LIST_PHONE_CANDIDATES = 100
 MAX_PROVIDER_LIST_PHONE_CANDIDATES = 500
 
-_CURRENT_PROVIDER_DIRECTORY_PHONE_CTES = """
+
+def _current_provider_directory_phone_ctes_sql(
+    schema: str = "mrf",
+    *,
+    has_member_record_ids: bool = True,
+) -> str:
+    member_column_sql = f",\n           overlay.{OVERLAY_MEMBER_COLUMN}" if has_member_record_ids else ""
+    return f"""
 current_provider_directory_runs AS MATERIALIZED (
     SELECT source.source_id, dataset.dataset_id,
            COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id)::varchar
                AS run_id
-      FROM mrf.provider_directory_source AS source
-      JOIN mrf.provider_directory_endpoint_dataset AS dataset
+      FROM {schema}.provider_directory_source AS source
+      JOIN {schema}.provider_directory_endpoint_dataset AS dataset
         ON dataset.endpoint_id = source.endpoint_id
      WHERE dataset.is_current IS TRUE
        AND dataset.status = 'published'
@@ -57,15 +69,55 @@ current_provider_directory_runs AS MATERIALIZED (
 ), matching_provider_directory_phone_rows AS MATERIALIZED (
     SELECT overlay.npi, overlay.address_key, overlay.source_id,
            overlay.last_seen_run_id, overlay.source_record_id,
-           overlay.resource_type, overlay.resource_id
-      FROM mrf.provider_directory_address_overlay AS overlay
+           overlay.resource_type, overlay.resource_id{member_column_sql}
+      FROM {schema}.provider_directory_address_overlay AS overlay
      WHERE overlay.phone_number = :phone_digits
        AND overlay.npi IS NOT NULL
        AND overlay.address_key IS NOT NULL
 )
 """
 
-_PHONE_CANDIDATE_ROWS_CTE = """
+
+def _provider_directory_phone_overlay_arm_sql(
+    schema: str = "mrf",
+    *,
+    has_member_record_ids: bool = True,
+    overlay_exists_sql: str = "",
+) -> str:
+    if has_member_record_ids:
+        record_id_expr = "member.source_record_id::varchar"
+        member_unnest_sql = (
+            f"\n      CROSS JOIN LATERAL unnest({member_array_sql('overlay')}) AS member(source_record_id)"
+        )
+        resource_id_expr = member_resource_id_sql("overlay", "member.source_record_id")
+    else:
+        record_id_expr = "overlay.source_record_id::varchar"
+        member_unnest_sql = ""
+        resource_id_expr = "overlay.resource_id"
+    return f"""    SELECT DISTINCT
+           overlay.npi::bigint AS provider_npi,
+           overlay.address_key,
+           true AS provider_directory_matched,
+           overlay.source_id::varchar,
+           {record_id_expr} AS source_record_id,
+           NULL::integer AS source_count
+      FROM matching_provider_directory_phone_rows AS overlay
+      JOIN current_provider_directory_runs AS current_run
+        ON current_run.source_id = overlay.source_id
+       AND current_run.run_id = overlay.last_seen_run_id{member_unnest_sql}
+      JOIN LATERAL (
+          SELECT 1
+            FROM {schema}.provider_directory_dataset_resource AS dataset_resource
+           WHERE dataset_resource.dataset_id = current_run.dataset_id
+             AND dataset_resource.resource_type = overlay.resource_type
+             AND dataset_resource.resource_id = {resource_id_expr}
+           LIMIT 1
+      ) AS membership ON true{overlay_exists_sql}"""
+
+
+_CURRENT_PROVIDER_DIRECTORY_PHONE_CTES = _current_provider_directory_phone_ctes_sql()
+
+_PHONE_CANDIDATE_ROWS_CTE = f"""
 phone_candidate_rows AS MATERIALIZED (
     SELECT DISTINCT
            COALESCE(phone_address.npi, phone_address.inferred_npi)::bigint AS provider_npi,
@@ -74,27 +126,13 @@ phone_candidate_rows AS MATERIALIZED (
            NULL::varchar AS source_id,
            NULL::varchar AS source_record_id,
            phone_address.source_count::integer AS source_count
-      FROM {address_table_sql} AS phone_address
-     WHERE phone_address.type IN ({service_types})
+      FROM {{address_table_sql}} AS phone_address
+     WHERE phone_address.type IN ({{service_types}})
        AND phone_address.address_key IS NOT NULL
        AND COALESCE(phone_address.npi, phone_address.inferred_npi) IS NOT NULL
-       AND {direct_phone}
+       AND {{direct_phone}}
     UNION ALL
-    SELECT DISTINCT
-           overlay.npi::bigint AS provider_npi,
-           overlay.address_key,
-           true AS provider_directory_matched,
-           overlay.source_id::varchar,
-           overlay.source_record_id::varchar,
-           NULL::integer AS source_count
-      FROM matching_provider_directory_phone_rows AS overlay
-      JOIN current_provider_directory_runs AS current_run
-        ON current_run.source_id = overlay.source_id
-       AND current_run.run_id = overlay.last_seen_run_id
-      JOIN mrf.provider_directory_dataset_resource AS dataset_resource
-        ON dataset_resource.dataset_id = current_run.dataset_id
-       AND dataset_resource.resource_type = overlay.resource_type
-       AND dataset_resource.resource_id = overlay.resource_id
+{_provider_directory_phone_overlay_arm_sql()}
 )
 """
 
@@ -211,9 +249,17 @@ def _split_unified_phone_candidate_rows_sql(
     service_types: str,
     qualifier_sql: str,
     overlay_exists_sql: str,
+    *,
+    schema: str = "mrf",
+    has_member_record_ids: bool = True,
 ) -> str:
     """Use separate phone_number and telephone_number digit indexes via disjoint UNION ALL arms."""
     qualifier_clause = f"\n       AND {qualifier_sql}" if qualifier_sql else ""
+    overlay_arm_sql = _provider_directory_phone_overlay_arm_sql(
+        schema,
+        has_member_record_ids=has_member_record_ids,
+        overlay_exists_sql=overlay_exists_sql,
+    )
     return f"""
 phone_candidate_rows AS MATERIALIZED (
     SELECT DISTINCT
@@ -248,21 +294,7 @@ phone_candidate_rows AS MATERIALIZED (
        AND COALESCE(phone_address.npi, phone_address.inferred_npi) IS NOT NULL
        AND (phone_address.phone_number IS NULL OR phone_address.phone_number = ''){qualifier_clause}
     UNION ALL
-    SELECT DISTINCT
-           overlay.npi::bigint AS provider_npi,
-           overlay.address_key,
-           true AS provider_directory_matched,
-           overlay.source_id::varchar,
-           overlay.source_record_id::varchar,
-           NULL::integer AS source_count
-      FROM matching_provider_directory_phone_rows AS overlay
-      JOIN current_provider_directory_runs AS current_run
-        ON current_run.source_id = overlay.source_id
-       AND current_run.run_id = overlay.last_seen_run_id
-      JOIN mrf.provider_directory_dataset_resource AS dataset_resource
-        ON dataset_resource.dataset_id = current_run.dataset_id
-       AND dataset_resource.resource_type = overlay.resource_type
-       AND dataset_resource.resource_id = overlay.resource_id{overlay_exists_sql}
+{overlay_arm_sql}
 )
 """
 
@@ -275,6 +307,8 @@ def _address_phone_candidates_cte(
     min_address_sources: int = 0,
     min_address_score: int = 0,
     min_address_score_explicit: bool = False,
+    has_member_record_ids: bool = True,
+    schema: str = "mrf",
 ) -> str | None:
     """Return indexed phone candidates, including current directory evidence."""
 
@@ -288,7 +322,7 @@ def _address_phone_candidates_cte(
         "qualifying_address", min_address_sources, min_address_score, min_address_score_explicit
     )
     overlay_exists_sql = (
-        f" AND EXISTS (SELECT 1 FROM {address_table_sql} qualifying_address "
+        f" WHERE EXISTS (SELECT 1 FROM {address_table_sql} qualifying_address "
         f"WHERE qualifying_address.type IN ({service_types}) "
         "AND COALESCE(qualifying_address.npi, qualifying_address.inferred_npi) = overlay.npi "
         "AND qualifying_address.address_key = overlay.address_key "
@@ -301,19 +335,37 @@ def _address_phone_candidates_cte(
         service_types,
         direct_qualifier,
         overlay_exists_sql,
+        schema=schema,
+        has_member_record_ids=has_member_record_ids,
     )
     candidate_limit_clause = "LIMIT :candidate_limit" if is_bounded else ""
     return named_source_data_sql(
         ",\n".join(
             (
-                _CURRENT_PROVIDER_DIRECTORY_PHONE_CTES.strip(),
+                _current_provider_directory_phone_ctes_sql(
+                    schema,
+                    has_member_record_ids=has_member_record_ids,
+                ).strip(),
                 phone_candidate_rows_cte.strip(),
                 _RANKED_PHONE_CANDIDATE_CTES.format(candidate_limit_clause=candidate_limit_clause).strip(),
             )
         ),
-        "mrf",
+        schema,
         editions,
     )
+
+
+def resolve_phone_candidates_filter(
+    address_table_sql: str,
+    options_by_name: dict[str, Any],
+    *,
+    is_bounded: bool = True,
+) -> tuple[str | None, str, str | None]:
+    """Return phone CTE, join clause, or fallback filter for provider list queries."""
+    phone_candidates_cte = _address_phone_candidates_cte(address_table_sql, is_bounded=is_bounded, **options_by_name)
+    if phone_candidates_cte:
+        return phone_candidates_cte, _address_phone_candidates_join("c"), None
+    return None, "", _address_phone_digits_filter("c", address_table_sql)
 
 
 def _address_phone_candidates_lateral_from(

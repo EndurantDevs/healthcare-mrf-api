@@ -12,6 +12,11 @@ from process import entity_address_preparation_admission as admission
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_named_edition as named_source_editions
 from process.ext.address_batch_stage import lookup_key_sql
+from process.provider_directory_address_overlay_collapse import (
+    OVERLAY_MEMBER_COLUMN,
+    member_array_sql,
+    member_resource_id_sql,
+)
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _ACTIVE = ContextVar("entity_address_partial_projection", default=None)
@@ -48,6 +53,7 @@ class _Projection:
     context_target: str
     source_ids: tuple[str, ...]
     run_id: str | None
+    has_member_record_ids: bool = True
     context_relation: str | None = None
     context_group_table: str | None = None
     created_relations: list[str] = field(default_factory=list)
@@ -176,19 +182,36 @@ def _scope_ctes(native, selected, exclude):
     ]
 
 
-def _overlay_join(overlay, affected):
+def _overlay_join(overlay, affected, *, has_member_record_ids: bool = True):
     """Let one scope hash serve the shard while preserving the parameterized index lookup."""
     scope_match = "overlay.source_id=scope.source_id AND overlay.last_seen_run_id=scope.run_id"
     driving = "affected_npis affected" if affected else "dataset_scope scope"
     lookup = "overlay.npi=affected.entity_npi" if affected else scope_match
+    selected_fields = (*_FIELDS, OVERLAY_MEMBER_COLUMN) if has_member_record_ids else _FIELDS
     rows = f"""{driving} JOIN LATERAL (
-        SELECT {",".join("overlay." + field for field in _FIELDS)} FROM {overlay} overlay
+        SELECT {",".join("overlay." + field for field in selected_fields)} FROM {overlay} overlay
         WHERE {lookup} AND overlay.npi BETWEEN 1000000000 AND 9999999999 OFFSET 0
     ) overlay ON TRUE"""
     if not affected:
         return rows
     # Keep the scope join outside the per-NPI loop without materializing the overlay.
     return f"(SELECT overlay.* FROM {rows} OFFSET 0) overlay JOIN dataset_scope scope ON {scope_match}"
+
+
+def _membership_lateral_sql(members: str, *, has_member_record_ids: bool) -> str:
+    if not has_member_record_ids:
+        return (
+            f"JOIN LATERAL (SELECT 1 FROM {members} member "
+            "WHERE member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type "
+            "AND member.resource_id=overlay.resource_id LIMIT 1) membership ON TRUE"
+        )
+    member_res = member_resource_id_sql("overlay", "expanded.source_record_id")
+    return (
+        f"JOIN LATERAL (SELECT 1 FROM unnest({member_array_sql('overlay')}) AS expanded(source_record_id) "
+        f"JOIN {members} member "
+        "ON member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type "
+        f"AND member.resource_id={member_res} LIMIT 1) membership ON TRUE"
+    )
 
 
 def _raw_sql(
@@ -206,6 +229,7 @@ def _raw_sql(
     preparation = native.candidate_preparation
     editions = preparation._NAMED_EDITIONS.get() if preparation.current() is not None else None
     active = _ACTIVE.get()
+    has_members = active.has_member_record_ids if active is not None else True
     selected = (
         _selected_scope(native, active.scope_relation, source_ids, run_id)
         if active
@@ -225,16 +249,15 @@ def _raw_sql(
     if affected_group_table:
         ctes.append(_affected_npis_cte(schema, affected_group_table))
     statement = f"""WITH {",".join(ctes)} SELECT {_projected_fields("overlay")},scope.dataset_id,scope.run_id AS dataset_run_id
-        FROM {_overlay_join(overlay, affected_group_table)}"""
+        FROM {_overlay_join(overlay, affected_group_table, has_member_record_ids=has_members)}"""
     if initial_dataset_ids is not None and not affected_group_table and exclude is None and not include_keyable_filter:
         members = _initial_membership(native, schema, editions, initial_dataset_ids)
     else:
         members = named_source_editions.address_source_relations(schema, editions)[2]
     # Keep lookups correlated. A bulk join can reconstruct every resource in a compact edition.
+    membership_join = _membership_lateral_sql(members, has_member_record_ids=has_members)
     statement += f"""
-        JOIN LATERAL (SELECT 1 FROM {members} member
-            WHERE member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type
-                AND member.resource_id=overlay.resource_id LIMIT 1) membership ON TRUE
+        {membership_join}
         WHERE TRUE {keyable_filter}"""
     return native.candidate_preparation.source_sql(schema, statement)
 
@@ -275,16 +298,42 @@ async def _drop(database, relations):
         await database.status("DROP TABLE IF EXISTS " + ",".join(reversed(relations)))
 
 
+async def _has_overlay_member_column(native, schema) -> bool:
+    """Return True when the active overlay table has the collapsed member_record_ids column."""
+    return bool(
+        await native.db.scalar(
+            """SELECT EXISTS(SELECT 1 FROM pg_attribute a
+        JOIN pg_class c ON c.oid=a.attrelid
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=:schema AND c.relname=:table
+          AND a.attname=:column AND a.attnum>0 AND NOT a.attisdropped)""",
+            schema=schema,
+            table=native.candidate_preparation.table_name("provider_directory_address_overlay"),
+            column=OVERLAY_MEMBER_COLUMN,
+        )
+    )
+
+
 @asynccontextmanager
 async def scoped_projection(native, schema, stage_table, available, *, source_ids, run_id):
     """Commit narrow inputs before group/load readers; retire them after readers drain."""
     if not _can_prepare(native, available) or not await _has_npi_index(native, schema):
         yield None
         return
+    has_members = available.get("provider_directory_address_overlay.member_record_ids")
+    if has_members is None:
+        has_members = await _has_overlay_member_column(native, schema)
     relation = storage_relation(schema, native.address_batches.scratch_name(native, stage_table, "_pd_projection"))
     scope_relation = storage_relation(schema, native.address_batches.scratch_name(native, stage_table, "_pd_scope"))
     context_target = storage_relation(schema, native.address_batches.scratch_name(native, stage_table, "_pd_npi"))
-    projection = _Projection(relation, scope_relation, context_target, tuple(source_ids or ()), run_id)
+    projection = _Projection(
+        relation,
+        scope_relation,
+        context_target,
+        tuple(source_ids or ()),
+        run_id,
+        has_member_record_ids=bool(has_members),
+    )
     token = _ACTIVE.set(projection)
     try:
         async with native.db.transaction():

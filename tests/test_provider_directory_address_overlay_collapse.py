@@ -225,7 +225,9 @@ def test_overlay_schema_and_rekey_include_member_record_ids():
     assert "member_record_ids" in overlay_rekey._OVERLAY_COLUMNS
     assert "CROSS JOIN LATERAL unnest(" in rekey_sql
     assert "GROUP BY " in rekey_sql
-    assert "ARRAY_AGG(DISTINCT member.member_record_id ORDER BY member.member_record_id)::varchar[]" in rekey_sql
+    assert "ARRAY_AGG(member.member_record_id) AS raw_members" in rekey_sql
+    assert "ARRAY(SELECT DISTINCT m FROM unnest(grouped.raw_members) AS m ORDER BY m)::varchar[]" in rekey_sql
+    assert "NULLIF(split_part(" in rekey_sql
 
 
 def test_collapse_component_select_dedupes_by_source_record_id_before_grouping():
@@ -580,3 +582,61 @@ async def test_missing_collapsed_member_flag_keeps_inactive_address_unknown_and_
     )
     await npi_module._apply_location_statuses([address_by_field])
     assert address_by_field["location_status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_expand_member_record_ids_reraises_non_undefined_column_errors():
+    """Database timeouts or operational errors must propagate instead of silently dropping members."""
+
+    class _StatementTimeoutError(RuntimeError):
+        pgcode = "57014"
+
+    async def failing_execute(_stmt, *, session=None, params=None):
+        del session, params
+        raise _StatementTimeoutError("canceling statement due to statement timeout")
+
+    rep_id = "provider_directory_fhir:practitioner_role:src:role-1:loc-1"
+    with pytest.raises(_StatementTimeoutError, match="statement timeout"):
+        await overlay_members.expand_member_record_ids(
+            [{"source_record_ids": [rep_id]}],
+            execute_stmt=failing_execute,
+            overlay_table_sql="mrf.provider_directory_address_overlay",
+            schema="mrf",
+            session=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_match_candidates_phone_retries_without_member_column_on_42703():
+    """Phone-only match queries retry once without member_record_ids when cache is cold and column is absent."""
+
+    class _MissingMemberColError(RuntimeError):
+        pgcode = "42703"
+
+    seen_flags: list[bool] = []
+
+    def build_query(params_by_name, **_kwargs):
+        seen_flags.append(bool(params_by_name.get("_has_overlay_member_record_ids")))
+        return "SELECT 1", {}
+
+    async def execute_query(_query, _params, _session):
+        if seen_flags[-1]:
+            raise _MissingMemberColError("column overlay.member_record_ids does not exist")
+        return ["ok"]
+
+    runner = overlay_members.MatchCandidateRunner(
+        overlay_cache_key="mrf.provider_directory_address_overlay",
+        fallback_columns=None,
+        resolve_columns=lambda *_args: None,
+        build_query=build_query,
+        match_clinicians=AsyncMock(),
+        execute_query=execute_query,
+    )
+    match_rows, rules = await overlay_members.execute_match_candidates_with_overlay_fallback(
+        {"phone_digits": "5125550100"},
+        runner,
+        session=None,
+    )
+    assert seen_flags == [True, False]
+    assert match_rows == ["ok"]
+    assert rules is None
