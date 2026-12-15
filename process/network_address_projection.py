@@ -183,30 +183,53 @@ async def _projection_columns(connection, address_table):
     return ",".join(expressions)
 
 
+_PG_FLOAT4 = ("pg_catalog", "float4")
+_PG_FLOAT8 = ("pg_catalog", "float8")
+_PG_JSONB = ("pg_catalog", "jsonb")
+
+
+def _field_type_key(field):
+    return field.type.schema, field.type.name
+
+
+def _is_widened_global_logit(source_by_name, target_by_name):
+    return (
+        "global_logit" in source_by_name
+        and "global_logit" in target_by_name
+        and _field_type_key(source_by_name["global_logit"]) == _PG_FLOAT4
+        and _field_type_key(target_by_name["global_logit"]) == _PG_FLOAT8
+    )
+
+
 async def retained_address_copy_columns(connection, source_query, target_relation):
-    """Use the destination's binary field order and fill only the known nullable addition."""
-    source = (await connection.prepare(f"SELECT * FROM ({source_query}) source LIMIT 0")).get_attributes()
-    destination = (await connection.prepare(f"SELECT * FROM {target_relation} LIMIT 0")).get_attributes()
-    source_type_by_name = {field.name: field.type.oid for field in source}
-    target_type_by_name = {field.name: field.type.oid for field in destination}
-    expected_type_by_name = dict(target_type_by_name)
+    """Use the destination's binary field order and allow known additive/widening migrations."""
+    source_fields = (await connection.prepare(f"SELECT * FROM ({source_query}) source LIMIT 0")).get_attributes()
+    target_fields = (await connection.prepare(f"SELECT * FROM {target_relation} LIMIT 0")).get_attributes()
+    source_by_name = {field.name: field for field in source_fields}
+    target_by_name = {field.name: field for field in target_fields}
+    if len(source_by_name) != len(source_fields) or len(target_by_name) != len(target_fields):
+        raise NetworkAddressProjectionError("Retained address column types differ")
+    source_type_by_name = {name: field.type.oid for name, field in source_by_name.items()}
+    expected_type_by_name = {name: field.type.oid for name, field in target_by_name.items()}
     if "payer_positive_logits" not in source_type_by_name:
         expected_type_by_name.pop("payer_positive_logits", None)
-    if (
-        source_type_by_name != expected_type_by_name
-        or len(source_type_by_name) != len(source)
-        or len(target_type_by_name) != len(destination)
+    is_widened_logit = _is_widened_global_logit(source_by_name, target_by_name)
+    if is_widened_logit:
+        expected_type_by_name["global_logit"] = source_type_by_name["global_logit"]
+    if source_type_by_name != expected_type_by_name or (
+        "payer_positive_logits" in target_by_name
+        and _field_type_key(target_by_name["payer_positive_logits"]) != _PG_JSONB
     ):
         raise NetworkAddressProjectionError("Retained address column types differ")
-    if any(
-        field.name == "payer_positive_logits" and (field.type.schema, field.type.name) != ("pg_catalog", "jsonb")
-        for field in destination
-    ):
-        raise NetworkAddressProjectionError("Retained address column types differ")
-    return ",".join(
-        "a." + _identifier(field.name) if field.name in source_type_by_name else "NULL::jsonb AS payer_positive_logits"
-        for field in destination
-    )
+    expressions = []
+    for field in target_fields:
+        if field.name not in source_type_by_name:
+            expressions.append("NULL::jsonb AS payer_positive_logits")
+        elif field.name == "global_logit" and is_widened_logit:
+            expressions.append('a."global_logit"::text::double precision AS "global_logit"')
+        else:
+            expressions.append("a." + _identifier(field.name))
+    return ",".join(expressions)
 
 
 def retained_address_payload(alias):

@@ -212,3 +212,60 @@ async def test_coverage_digest_pages_preserve_order_and_empty_carry(serving_sche
             ("address_rows", "addresses_sha256"),
         ):
             assert counters[count_name] == expected_count and counters[digest_name] == expected_digest
+
+
+@pytest.mark.asyncio
+async def test_address_carry_widens_global_logit(serving_schema):
+    """Historical real global_logit rows widen cleanly to double precision with jsonb parity."""
+    connection, _schema, _engine = serving_schema
+    async with connection.transaction():
+        await _projection_rows(connection)
+        await connection.execute("TRUNCATE entity_address_unified, provider_location_binding")
+        await connection.execute("ALTER TABLE historical_address ADD COLUMN global_logit real")
+        await connection.execute(
+            "ALTER TABLE entity_address_unified "
+            "ADD COLUMN global_logit double precision, ADD COLUMN payer_positive_logits jsonb"
+        )
+        await connection.execute(
+            "UPDATE historical_address SET global_logit = 0.1::real WHERE location_key = $1", "historical-first"
+        )
+        await connection.execute(
+            "UPDATE historical_address SET global_logit = -15.0::real WHERE location_key = $1", "historical-third"
+        )
+        proof = SimpleNamespace(
+            address_query="SELECT * FROM pg_temp.historical_address",
+            binding_query="SELECT * FROM pg_temp.historical_binding",
+            address_arguments=(),
+            receipt=receipt(),
+        )
+        expected = preservation.fhir_serving_preservation_sha256(proof.receipt)
+        assert (
+            await preservation.carry_fhir_preservation_addresses(connection, proof, "pg_temp", writing=True) == expected
+        )
+        carried_addresses = await connection.fetch(
+            "SELECT location_key, global_logit, payer_positive_logits FROM entity_address_unified ORDER BY location_key"
+        )
+        logit_by_key = {address["location_key"]: address["global_logit"] for address in carried_addresses}
+        assert logit_by_key["historical-first"] == pytest.approx(0.1, abs=1e-12)
+        assert logit_by_key["historical-third"] == -15.0
+        assert all(address["payer_positive_logits"] is None for address in carried_addresses)
+
+
+@pytest.mark.asyncio
+async def test_address_carry_refuses_logit_narrowing(serving_schema):
+    """Narrowing global_logit from double precision to real is rejected before copy."""
+    connection, _schema, _engine = serving_schema
+    async with connection.transaction():
+        await _projection_rows(connection)
+        await connection.execute("TRUNCATE entity_address_unified, provider_location_binding")
+        await connection.execute("ALTER TABLE historical_address ADD COLUMN global_logit double precision")
+        await connection.execute("ALTER TABLE entity_address_unified ADD COLUMN global_logit real")
+        proof = SimpleNamespace(
+            address_query="SELECT * FROM pg_temp.historical_address",
+            binding_query="SELECT * FROM pg_temp.historical_binding",
+            address_arguments=(),
+            receipt=receipt(),
+        )
+        with pytest.raises(preservation.FHIRServingPreservationError, match="address_shape"):
+            await preservation.carry_fhir_preservation_addresses(connection, proof, "pg_temp", writing=True)
+        assert await connection.fetchval("SELECT count(*) FROM entity_address_unified") == 0
