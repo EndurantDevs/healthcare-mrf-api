@@ -523,3 +523,81 @@ def test_canonical_us_state_code_sql_normalizes_states():
     stage_sql = office_stage_sql("net_cand", '"mrf"."geo"', "NULL::text", "")
     assert sql_expr in stream_sql
     assert sql_expr in stage_sql
+
+
+@pytest.mark.asyncio
+async def test_compute_summary_excludes_future_dataset_timestamps():
+    past_ts = datetime(2026, 10, 27, 0, 34, 14, tzinfo=timezone.utc)
+    future_ts = datetime(2099, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    assert pcs._max_utc(past_ts, future_ts, upper_bound=datetime(2026, 12, 15, tzinfo=timezone.utc)) == (
+        "2026-10-27T00:34:14Z"
+    )
+    assert pcs._max_utc(future_ts, upper_bound=datetime(2026, 12, 15, tzinfo=timezone.utc)) is None
+
+    session = _FakeSession(
+        available_relations={"mrf.plan", "mrf.issuer", "mrf.plan_search_summary", "mrf.hospital_price_current"},
+        rows_by_fragment=[
+            ('FROM "mrf"."plan"', {"aca_plans_count": 10, "plan_years": [2026, 2027], "updated_at": future_ts}),
+            ('FROM "mrf"."issuer"', {"aca_issuers_count": 2}),
+            ('FROM "mrf"."plan_search_summary"', {"updated_at": future_ts}),
+            ('FROM "mrf"."hospital_price_current"', {"published_hospitals_count": 5, "updated_at": past_ts}),
+        ],
+    )
+    summary = await pcs.compute_platform_coverage_summary(
+        session, db_schema="mrf", reg_schema="mrf_registry", include_heavy_counts=False
+    )
+    plan_queries = [sql for sql, _ in session.executed_sql if 'FROM "mrf"."plan"' in sql]
+    assert plan_queries and "FILTER (WHERE last_updated_on <= now())" in plan_queries[0]
+    summary_queries = [sql for sql, _ in session.executed_sql if 'FROM "mrf"."plan_search_summary"' in sql]
+    assert summary_queries and "FILTER (WHERE updated_at <= now())" in summary_queries[0]
+    assert summary["marketplace"]["updated_at"] is None
+    assert summary["freshness"]["domains"]["marketplace"] is None
+    assert summary["freshness"]["domains"]["hospitals"] == "2026-10-27T00:34:14Z"
+    assert summary["freshness"]["latest_updated_at"] == "2026-10-27T00:34:14Z"
+
+
+@pytest.mark.asyncio
+async def test_compute_summary_keeps_past_timestamp_with_future_peer():
+    plan_ts = datetime(2026, 10, 26, 0, 0, 0, tzinfo=timezone.utc)
+    npi_ts = datetime(2026, 12, 7, 15, 1, 14, tzinfo=timezone.utc)
+    formulary_ts = datetime(2026, 8, 15, 6, 28, 51, tzinfo=timezone.utc)
+    future_ts = datetime(2099, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    session = _FakeSession(
+        available_relations={
+            "mrf.plan",
+            "mrf.issuer",
+            "mrf.plan_search_summary",
+            "mrf.npi_result_generation",
+            "mrf.entity_address_result_generation",
+            "mrf.plan_formulary",
+            "mrf.fhir_formulary_current",
+            "mrf.fhir_formulary_dataset",
+            "mrf.partd_formulary_snapshot_v2",
+        },
+        rows_by_fragment=[
+            ('FROM "mrf"."plan"', {"aca_plans_count": 10, "plan_years": [2026, 2027], "updated_at": plan_ts}),
+            ('FROM "mrf"."issuer"', {"aca_issuers_count": 2}),
+            ('FROM "mrf"."plan_search_summary"', {"updated_at": future_ts}),
+            ('FROM "mrf"."npi_result_generation"', {"published_at": npi_ts}),
+            ('FROM "mrf"."entity_address_result_generation"', {"published_at": future_ts}),
+            ('FROM "mrf"."plan_formulary"', {"aca_formularies_count": 100}),
+            ('FROM "mrf"."partd_formulary_snapshot_v2"', {"updated_at": formulary_ts}),
+            (
+                'FROM "mrf"."fhir_formulary_current"',
+                {
+                    "fhir_formulary_sources_count": 2,
+                    "fhir_formularies_count": 10,
+                    "fhir_drug_rows": 50,
+                    "updated_at": future_ts,
+                },
+            ),
+        ],
+    )
+    summary = await pcs.compute_platform_coverage_summary(
+        session, db_schema="mrf", reg_schema="mrf_registry", include_heavy_counts=False
+    )
+    assert summary["marketplace"]["updated_at"] == "2026-10-26T00:00:00Z"
+    assert summary["providers"]["updated_at"] == "2026-12-07T15:01:14Z"
+    assert summary["formularies"]["updated_at"] == "2026-08-15T06:28:51Z"
+    assert summary["freshness"]["latest_updated_at"] == "2026-12-07T15:01:14Z"
