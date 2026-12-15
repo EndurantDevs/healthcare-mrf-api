@@ -51,6 +51,50 @@ def _drop_column_sql(schema: str) -> str:
     return f"ALTER TABLE IF EXISTS {_qt(schema, _OVERLAY_TABLE)} DROP COLUMN IF EXISTS {_COLUMN_NAME};"
 
 
+def _guard_no_collapsed_members_sql(schema: str) -> str:
+    relation = _qt(schema, _OVERLAY_TABLE)
+    return (
+        "DO $$\n"
+        "BEGIN\n"
+        f"  IF to_regclass('{relation}') IS NOT NULL\n"
+        "     AND EXISTS (\n"
+        "       SELECT 1\n"
+        "         FROM pg_catalog.pg_attribute AS a\n"
+        f"        WHERE a.attrelid = to_regclass('{relation}')\n"
+        f"          AND a.attname = '{_COLUMN_NAME}'\n"
+        "          AND a.attnum > 0 AND NOT a.attisdropped\n"
+        "     )\n"
+        "     AND EXISTS (\n"
+        f"       SELECT 1 FROM {relation} WHERE {_COLUMN_NAME} IS NOT NULL LIMIT 1\n"
+        "     ) THEN\n"
+        f"    RAISE EXCEPTION 'cannot downgrade while collapsed {_COLUMN_NAME} rows exist';\n"
+        "  END IF;\n"
+        "END $$;"
+    )
+
+
+def _ensure_no_collapsed_members(connection, schema: str) -> None:
+    existing_type = connection.scalar(
+        text(
+            "SELECT format_type(a.atttypid, a.atttypmod) "
+            "FROM pg_catalog.pg_attribute AS a "
+            "WHERE a.attrelid = to_regclass(:relation) "
+            "AND a.attname = :column_name "
+            "AND a.attnum > 0 AND NOT a.attisdropped"
+        ),
+        {"relation": _qt(schema, _OVERLAY_TABLE), "column_name": _COLUMN_NAME},
+    )
+    if existing_type is None:
+        return
+    has_collapsed = bool(
+        connection.scalar(
+            text(f"SELECT EXISTS (SELECT 1 FROM {_qt(schema, _OVERLAY_TABLE)} WHERE {_COLUMN_NAME} IS NOT NULL)")
+        )
+    )
+    if has_collapsed:
+        raise RuntimeError(f"cannot downgrade while collapsed {_COLUMN_NAME} rows exist in {schema}.{_OVERLAY_TABLE}")
+
+
 def _is_lock_timeout_error(error: Exception) -> bool:
     for candidate in (error, getattr(error, "orig", None), getattr(error, "__cause__", None)):
         if candidate is None:
@@ -108,6 +152,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop member_record_ids under a short lock_timeout."""
+    """Refuse downgrade while collapsed rows exist; otherwise drop member_record_ids."""
     schema = _schema()
+    context = op.get_context()
+    if getattr(context, "as_sql", False) or not hasattr(op, "get_bind"):
+        op.execute(_guard_no_collapsed_members_sql(schema))
+    else:
+        _ensure_no_collapsed_members(op.get_bind(), schema)
     _execute_short_lock_ddl(_drop_column_sql(schema))

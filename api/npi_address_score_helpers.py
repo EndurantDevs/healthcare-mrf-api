@@ -219,6 +219,8 @@ def _merge_duplicate_address(base: dict[str, Any], duplicate: Mapping[str, Any])
     _fill_address_scalars(base, duplicate)
     if duplicate.get("address_status") == UHC_PROVIDER_FILE_ADDRESS_STATUS:
         base["address_status"] = UHC_PROVIDER_FILE_ADDRESS_STATUS
+    if duplicate.get("_has_missing_collapsed_member"):
+        base["_has_missing_collapsed_member"] = True
 
     merged_statuses = {
         str(status).strip().lower()

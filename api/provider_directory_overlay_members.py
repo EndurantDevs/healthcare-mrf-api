@@ -39,13 +39,16 @@ _OVERLAY_QUERY_TEMPLATE = """
                    OR overlay.address_key = CAST(:address_key AS uuid))
                {premise_filter}
         ), visible_overlay AS MATERIALIZED (
-            SELECT overlay.*,{expanded_record_id_select} source.canonical_api_base, current_resource.payload_json
+            SELECT overlay.*,{expanded_record_id_select} source.canonical_api_base,
+                   current_resource.payload_json,
+                   COALESCE(current_resource.is_visible, FALSE) AS is_visible
               FROM matched_overlays AS overlay
               JOIN {schema}.provider_directory_source AS source ON source.source_id = overlay.source_id
               JOIN current_datasets AS dataset
                 ON dataset.endpoint_id = source.endpoint_id AND dataset.run_id = overlay.last_seen_run_id{unified_watermark_filter}{member_unnest_join}
-              JOIN LATERAL (
-                  SELECT CASE
+         LEFT JOIN LATERAL (
+                  SELECT TRUE AS is_visible,
+                         CASE
                              WHEN overlay.resource_type = 'PractitionerRole' THEN resource.payload_json::jsonb
                              ELSE NULL::jsonb
                          END AS payload_json
@@ -77,17 +80,26 @@ _OVERLAY_QUERY_TEMPLATE = """
             {premise_select},
             address_precision,
             ARRAY['provider_directory_fhir']::varchar[] AS address_sources,
-            ARRAY_AGG(DISTINCT overlay.{record_id_column} ORDER BY overlay.{record_id_column})::varchar[] AS source_record_ids,
-            COUNT(DISTINCT overlay.source_id)::integer AS source_count,
-            COUNT(DISTINCT COALESCE(NULLIF(overlay.canonical_api_base, ''), overlay.source_id))::integer AS independent_source_count,
-            (COUNT(DISTINCT COALESCE(NULLIF(overlay.canonical_api_base, ''), overlay.source_id)) > 1)::boolean AS multi_source_confirmed,
-            {location_status_select} AS location_status,
-            MAX(source_updated_at) AS updated_at
+            ARRAY_AGG(DISTINCT overlay.{record_id_column} ORDER BY overlay.{record_id_column})
+                FILTER (WHERE overlay.is_visible)::varchar[] AS source_record_ids,
+            COUNT(DISTINCT overlay.source_id) FILTER (WHERE overlay.is_visible)::integer AS source_count,
+            COUNT(DISTINCT COALESCE(NULLIF(overlay.canonical_api_base, ''), overlay.source_id))
+                FILTER (WHERE overlay.is_visible)::integer AS independent_source_count,
+            (COUNT(DISTINCT COALESCE(NULLIF(overlay.canonical_api_base, ''), overlay.source_id))
+                FILTER (WHERE overlay.is_visible) > 1)::boolean AS multi_source_confirmed,
+            CASE
+                WHEN ({location_status_select}) = 'active' THEN 'active'::varchar
+                WHEN BOOL_OR(NOT overlay.is_visible) THEN 'unknown'::varchar
+                ELSE ({location_status_select})
+            END AS location_status,
+            BOOL_OR(NOT overlay.is_visible) AS _has_missing_collapsed_member,
+            MAX(source_updated_at) FILTER (WHERE overlay.is_visible) AS updated_at
           FROM visible_overlay AS overlay
       GROUP BY
             npi, first_line, second_line, city_name, state_name, state_code,
             postal_code, country_code, telephone_number, fax_number, phone_number,
             fax_number_digits, address_key, address_precision{coordinate_group_by}{premise_group_by}
+        HAVING BOOL_OR(overlay.is_visible)
       ORDER BY first_line NULLS LAST, city_name NULLS LAST, address_key;
 """
 
@@ -125,9 +137,13 @@ class StatusQueryRunner:
 def build_provider_directory_overlay_query_sql(
     query_spec: OverlayQuerySpec,
     overlay_columns: set[str],
+    *,
+    has_member_record_ids: bool | None = None,
 ) -> str:
     """Build the current-resource overlay query, unnesting member_record_ids when available."""
-    has_member_ids = OVERLAY_MEMBER_COLUMN in overlay_columns
+    has_member_ids = (
+        OVERLAY_MEMBER_COLUMN in overlay_columns if has_member_record_ids is None else has_member_record_ids
+    )
     if has_member_ids:
         expanded_record_id_select = " member.source_record_id::varchar AS expanded_source_record_id,"
         member_unnest_join = (
@@ -297,6 +313,30 @@ def mark_overlay_member_column_absent(overlay_cache_key: str, session: Any = Non
         reader_metadata_set(session, "npi_overlay_has_member_ids", overlay_cache_key, False)
 
 
+async def execute_overlay_query_with_fallback(
+    *,
+    execute_stmt: Callable[..., Any],
+    build_overlay_sql: Callable[..., str],
+    overlay_cache_key: str,
+    params_by_name: dict[str, Any],
+    session: Any = None,
+) -> Any:
+    """Run current overlay detail SQL independently of column cache, falling back on missing member column."""
+    has_member_ids = has_cached_overlay_member_column(overlay_cache_key, session)
+    use_savepoint = session is not None and callable(getattr(session, "begin_nested", None))
+    query_sql = build_overlay_sql(has_member_record_ids=has_member_ids)
+    try:
+        async with provider_read_savepoint(session) if use_savepoint else contextlib.nullcontext():
+            return await execute_stmt(text(query_sql), session=session, params=params_by_name)
+    except Exception as exc:
+        if not has_member_ids or not is_undefined_member_column_error(exc):
+            raise
+        mark_overlay_member_column_absent(overlay_cache_key, session)
+        fallback_sql = build_overlay_sql(has_member_record_ids=False)
+        async with provider_read_savepoint(session) if use_savepoint else contextlib.nullcontext():
+            return await execute_stmt(text(fallback_sql), session=session, params=params_by_name)
+
+
 async def execute_geo_evidence_with_fallback(
     *,
     execute_stmt: Callable[..., Any],
@@ -412,6 +452,34 @@ def _member_expansion_sql(
         "GROUP BY matched.source_record_id"
     )
     return named_source_data_sql(query_sql, schema, editions, plan_scalars=False)
+
+
+async def expand_overlay_members_for_request(
+    addresses: Sequence[Any],
+    *,
+    execute_stmt: Callable[..., Any],
+    resolve_editions: Callable[..., Any],
+    prune_editions: Callable[..., Any],
+    overlay_cache_key: str,
+    schema: str,
+    session: Any = None,
+) -> dict[str, list[str]]:
+    """Expand collapsed representative IDs using the request's cached column state and editions."""
+    has_member_column = has_cached_overlay_member_column(overlay_cache_key, session)
+    fhir_ids = collect_fhir_record_ids(addresses) if has_member_column else []
+    if not fhir_ids:
+        return {}
+    editions = prune_editions(await resolve_editions(session, schema), fhir_ids) if session is not None else ()
+    return await expand_member_record_ids(
+        addresses,
+        execute_stmt=execute_stmt,
+        overlay_table_sql=overlay_cache_key,
+        schema=schema,
+        editions=editions,
+        session=session,
+        has_member_column=has_member_column,
+        on_missing_column=lambda: mark_overlay_member_column_absent(overlay_cache_key, session),
+    )
 
 
 async def expand_member_record_ids(

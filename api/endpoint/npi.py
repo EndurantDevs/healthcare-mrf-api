@@ -169,13 +169,11 @@ from api.provider_directory_overlay_members import (
     OverlayQuerySpec,
     StatusQueryRunner,
     build_provider_directory_overlay_query_sql,
-    collect_fhir_record_ids,
     execute_geo_evidence_with_fallback,
-    expand_member_record_ids,
+    execute_overlay_query_with_fallback,
+    expand_overlay_members_for_request,
     expand_record_id_list,
     fetch_location_statuses_with_fallback,
-    has_cached_overlay_member_column,
-    mark_overlay_member_column_absent,
 )
 from api.provider_geo_cursor import carried_cursor_total
 from api.provider_geo_cursor import decode_nearby_cursor as _decode_nearby_cursor
@@ -360,6 +358,7 @@ PUBLIC_ADDRESS_EXCLUDED_COLUMNS = {
     "global_logit",
     "_address_site_keys",
     "_address_site_key_status",
+    "_has_missing_collapsed_member",
 }
 PUBLIC_NPI_EXCLUDED_COLUMNS = {
     "employer_identification_number",
@@ -12882,6 +12881,7 @@ def _provider_directory_overlay_query_sql(
     editions=(),
     *,
     exclude_superseded_by_unified: bool = False,
+    has_member_record_ids: bool | None = None,
 ) -> str:
     """Build the current-resource provider-directory address overlay query."""
     lat_select, long_select, coordinate_group_by = _overlay_coordinate_sql(overlay_columns)
@@ -12905,31 +12905,20 @@ def _provider_directory_overlay_query_sql(
             ),
         ),
         overlay_columns,
+        has_member_record_ids=has_member_record_ids,
     )
 
 
 async def _expand_overlay_member_record_ids(addresses: Sequence[Any], *, session: Any = None) -> None:
     """Expand collapsed representative source_record_ids to current-dataset members."""
-    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    has_member_column = has_cached_overlay_member_column(overlay_cache_key, session)
-    fhir_ids = collect_fhir_record_ids(addresses) if has_member_column else []
-    if not fhir_ids:
-        return
-    schema = _runtime_db_schema()
-    editions = (
-        prune_editions_for_fhir_ids(await _named_directory_editions(session, schema), fhir_ids)
-        if session is not None
-        else ()
-    )
-    await expand_member_record_ids(
+    await expand_overlay_members_for_request(
         addresses,
         execute_stmt=_execute_stmt,
-        overlay_table_sql=overlay_cache_key,
-        schema=schema,
-        editions=editions,
+        resolve_editions=_named_directory_editions,
+        prune_editions=prune_editions_for_fhir_ids,
+        overlay_cache_key=_schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
+        schema=_runtime_db_schema(),
         session=session,
-        has_member_column=has_member_column,
-        on_missing_column=lambda: mark_overlay_member_column_absent(overlay_cache_key, session),
     )
 
 
@@ -12962,13 +12951,18 @@ async def _fetch_provider_directory_address_overlay_map(
     )
     if editions is None:
         return {}
-    overlay_sql = _provider_directory_overlay_query_sql(
-        overlay_columns, editions=editions, exclude_superseded_by_unified=exclude_superseded_by_unified
-    )
-    overlay_result = await _execute_stmt(
-        text(overlay_sql),
+    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
+    overlay_result = await execute_overlay_query_with_fallback(
+        execute_stmt=_execute_stmt,
+        build_overlay_sql=lambda *, has_member_record_ids=True: _provider_directory_overlay_query_sql(
+            overlay_columns,
+            editions=editions,
+            exclude_superseded_by_unified=exclude_superseded_by_unified,
+            has_member_record_ids=has_member_record_ids,
+        ),
+        overlay_cache_key=overlay_cache_key,
+        params_by_name={"npis": unique_npis, "address_key": address_key, "address_site_key": address_site_key},
         session=session,
-        params={"npis": unique_npis, "address_key": address_key, "address_site_key": address_site_key},
     )
     return extract_overlay_rows_by_npi(
         overlay_result,
@@ -13126,7 +13120,10 @@ async def _apply_location_statuses(
             str(source_id or "").strip().lower() not in {"", "provider_directory_fhir"} for source_id in address_sources
         )
         address["location_status"] = (
-            "unknown" if directory_status == "inactive" and has_non_directory_source else directory_status
+            "unknown"
+            if directory_status == "inactive"
+            and (has_non_directory_source or bool(address.get("_has_missing_collapsed_member")))
+            else directory_status
         )
 
 

@@ -72,54 +72,80 @@ def test_member_ids_migration_offline_sql_uses_short_lock_timeout(monkeypatch):
 
     recorder.statements.clear()
     migration.downgrade()
-    assert recorder.statements == [
+    assert len(recorder.statements) == 3
+    assert "cannot downgrade while collapsed member_record_ids rows exist" in recorder.statements[0]
+    assert recorder.statements[1:] == [
         "SET LOCAL lock_timeout = '500ms';",
         'ALTER TABLE IF EXISTS "overlay_test"."provider_directory_address_overlay" '
         "DROP COLUMN IF EXISTS member_record_ids;",
     ]
 
 
+class _FakeMigrationConnection:
+    """In-memory connection double enforcing savepoint rollback after 55P03 lock timeout."""
+
+    def __init__(self, existing_type=None, *, has_collapsed: bool = False) -> None:
+        self.existing_type = existing_type
+        self.has_collapsed = has_collapsed
+        self.alter_attempts = 0
+        self.is_aborted = False
+        self.executed_statements: list[str] = []
+
+    def scalar(self, statement, _params=None):
+        if "WHERE member_record_ids IS NOT NULL" in str(statement):
+            return self.has_collapsed
+        return self.existing_type
+
+    @contextlib.contextmanager
+    def begin_nested(self):
+        try:
+            yield
+        except Exception:
+            self.is_aborted = False
+            raise
+
+    def execute(self, statement):
+        sql = str(statement)
+        if self.is_aborted:
+            raise RuntimeError("current transaction is aborted, commands ignored until end of transaction block")
+        self.executed_statements.append(sql)
+        if sql.startswith("ALTER TABLE"):
+            self.alter_attempts += 1
+            if self.alter_attempts == 1:
+                self.is_aborted = True
+                raise _LockTimeoutError("canceling statement due to lock timeout")
+
+
 def test_member_ids_migration_retries_lock_timeout_and_validates_type(monkeypatch):
-    """Online migration retries 55P03 inside a savepoint and rejects incompatible existing types."""
+    """Online migration retries 55P03 inside a savepoint and guards upgrade/downgrade safety."""
     migration = _load_member_ids_migration()
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "overlay_test")
     monkeypatch.delenv("DB_SCHEMA", raising=False)
     monkeypatch.setattr(migration.time, "sleep", lambda _seconds: None)
-    executed_statements: list[str] = []
 
-    class _FakeConnection:
-        def __init__(self, existing_type=None) -> None:
-            self.existing_type = existing_type
-            self.alter_attempts = 0
-
-        def scalar(self, _stmt, _params=None):
-            return self.existing_type
-
-        @contextlib.contextmanager
-        def begin_nested(self):
-            yield
-
-        def execute(self, statement):
-            sql = str(statement)
-            executed_statements.append(sql)
-            if sql.startswith("ALTER TABLE"):
-                self.alter_attempts += 1
-                if self.alter_attempts == 1:
-                    raise _LockTimeoutError("canceling statement due to lock timeout")
-
-    fake_conn = _FakeConnection(existing_type=None)
+    fake_conn = _FakeMigrationConnection(existing_type=None)
     fake_op = SimpleNamespace(get_context=lambda: SimpleNamespace(as_sql=False), get_bind=lambda: fake_conn)
     monkeypatch.setattr(migration, "op", fake_op)
     migration.upgrade()
     assert fake_conn.alter_attempts == 2
-    assert executed_statements.count("SET LOCAL lock_timeout = '500ms';") == 2
+    assert fake_conn.executed_statements.count("SET LOCAL lock_timeout = '500ms';") == 2
 
-    bad_conn = _FakeConnection(existing_type="text")
+    bad_conn = _FakeMigrationConnection(existing_type="text")
     monkeypatch.setattr(
         migration, "op", SimpleNamespace(get_context=lambda: SimpleNamespace(as_sql=False), get_bind=lambda: bad_conn)
     )
     with pytest.raises(RuntimeError, match="incompatible type"):
         migration.upgrade()
+
+    collapsed_conn = _FakeMigrationConnection(existing_type="character varying[]", has_collapsed=True)
+    monkeypatch.setattr(
+        migration,
+        "op",
+        SimpleNamespace(get_context=lambda: SimpleNamespace(as_sql=False), get_bind=lambda: collapsed_conn),
+    )
+    with pytest.raises(RuntimeError, match="cannot downgrade while collapsed member_record_ids rows exist"):
+        migration.downgrade()
+    assert collapsed_conn.alter_attempts == 0
 
 
 @pytest.mark.asyncio
@@ -469,3 +495,88 @@ async def test_non_geo_match_candidates_expands_member_ids_when_include_evidence
     )
 
     assert candidate_rows[0]["source_record_ids"] == [rep_id, sib_id]
+
+
+@pytest.mark.asyncio
+async def test_overlay_detail_ignores_stale_column_cache_with_savepoint_fallback(monkeypatch):
+    """Detail query attempts member-aware SQL even when _table_columns is stale, falling back on 42703."""
+    executed_queries: list[str] = []
+    tx_state = SimpleNamespace(is_aborted=False)
+
+    class _MissingMemberColError(RuntimeError):
+        pgcode = "42703"
+
+    @contextlib.asynccontextmanager
+    async def fake_begin_nested():
+        try:
+            yield
+        except Exception:
+            tx_state.is_aborted = False
+            raise
+
+    async def fake_execute(stmt, *, session=None, params=None):
+        del session, params
+        if tx_state.is_aborted:
+            raise RuntimeError("current transaction is aborted")
+        sql = str(stmt)
+        executed_queries.append(sql)
+        if "overlay.member_record_ids" in sql:
+            tx_state.is_aborted = True
+            raise _MissingMemberColError("column overlay.member_record_ids does not exist")
+        return SimpleNamespace(
+            all=lambda: [
+                {
+                    "npi": 1000000001,
+                    "first_line": "100 Main St",
+                    "source_record_ids": ["provider_directory_fhir:practitioner_role:src:r1:loc-1"],
+                    "location_status": "active",
+                    "_has_missing_collapsed_member": False,
+                }
+            ]
+        )
+
+    reader = SimpleNamespace(info={"api_reader_verified": True}, begin_nested=fake_begin_nested)
+    monkeypatch.setattr(npi_module, "_is_table_available", AsyncMock(return_value=True))
+    # Stale column cache missing member_record_ids, still carrying lat/long.
+    monkeypatch.setattr(npi_module, "_table_columns", AsyncMock(return_value={"lat", "long"}))
+    monkeypatch.setattr(npi_module, "_should_exclude_superseded_overlay_datasets", AsyncMock(return_value=False))
+    monkeypatch.setattr(npi_module, "_named_directory_editions", AsyncMock(return_value=()))
+    monkeypatch.setattr(npi_module, "_execute_stmt", fake_execute)
+
+    rows_by_npi = await npi_module._fetch_provider_directory_address_overlay_map([1000000001], session=reader)
+
+    assert len(executed_queries) == 2
+    assert "overlay.member_record_ids" in executed_queries[0]
+    assert "lat" in executed_queries[0] and "long" in executed_queries[0]
+    assert "overlay.member_record_ids" not in executed_queries[1]
+    assert "lat" in executed_queries[1] and "long" in executed_queries[1]
+    assert len(rows_by_npi[1000000001]) == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_collapsed_member_flag_keeps_inactive_address_unknown_and_is_stripped(monkeypatch):
+    """_has_missing_collapsed_member prevents inactive override on FHIR-only addresses and stays internal."""
+    role_expired = "provider_directory_fhir:practitioner_role:src:r-expired:loc-1"
+    monkeypatch.setattr(
+        npi_module,
+        "_fetch_location_status_by_record_id",
+        AsyncMock(return_value={role_expired: "inactive"}),
+    )
+    address_by_field = {
+        "address_key": "00000000-0000-0000-0000-000000000001",
+        "address_sources": ["provider_directory_fhir"],
+        "source_record_ids": [role_expired],
+        "_has_missing_collapsed_member": True,
+    }
+    await npi_module._apply_location_statuses([address_by_field])
+    assert address_by_field["location_status"] == "unknown"
+    assert "_has_missing_collapsed_member" in npi_module.PUBLIC_ADDRESS_EXCLUDED_COLUMNS
+
+    # When a visible role is active, active still wins despite a missing sibling.
+    monkeypatch.setattr(
+        npi_module,
+        "_fetch_location_status_by_record_id",
+        AsyncMock(return_value={role_expired: "active"}),
+    )
+    await npi_module._apply_location_statuses([address_by_field])
+    assert address_by_field["location_status"] == "active"

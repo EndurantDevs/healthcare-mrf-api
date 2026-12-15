@@ -403,6 +403,7 @@ _LOCATION_STATUS_SQL = """
                    {matched_record_id_expr} AS source_record_id,
                    overlay.source_id,
                    {matched_resource_id_expr} AS resource_id,
+                   NULL::varchar AS location_resource_id,
                    overlay.last_seen_run_id,
                    TRUE AS is_overlay_match
               FROM {overlay_table_sql} AS overlay{member_unnest_join}
@@ -410,7 +411,7 @@ _LOCATION_STATUS_SQL = """
                AND overlay.resource_type = 'PractitionerRole'
         ), matched_overlays AS MATERIALIZED (
             SELECT representative_record_id, source_record_id, source_id, resource_id,
-                   last_seen_run_id, is_overlay_match
+                   location_resource_id, last_seen_run_id, is_overlay_match
               FROM representative_matches{member_direct_union_sql}
         ), visible_roles AS NOT MATERIALIZED (
             SELECT overlay.representative_record_id,
@@ -444,8 +445,49 @@ _LOCATION_STATUS_SQL = """
                       AND resource.resource_id = overlay.resource_id
                    OFFSET 0
                ) AS resource ON TRUE
-             WHERE role.resource_id IS NOT NULL
-                OR resource.resource_id IS NOT NULL
+             WHERE (
+                   role.resource_id IS NOT NULL
+                   AND (
+                       overlay.is_overlay_match
+                       OR EXISTS (
+                           SELECT 1
+                             FROM jsonb_array_elements_text(
+                                      CASE
+                                          WHEN jsonb_typeof(role.location_refs::jsonb) = 'array'
+                                              THEN role.location_refs::jsonb
+                                          ELSE '[]'::jsonb
+                                      END
+                                  ) AS loc_ref(value)
+                            WHERE BTRIM(loc_ref.value) = overlay.location_resource_id
+                               OR substring(
+                                      BTRIM(loc_ref.value)
+                                      FROM '(?i)(?:^|/)Location/([^/?#]+)(?:/_history/[^/?#]+)?/?(?:[?#].*)?$'
+                                  ) = overlay.location_resource_id
+                       )
+                   )
+               )
+                OR (
+                   role.resource_id IS NULL
+                   AND resource.resource_id IS NOT NULL
+                   AND (
+                       overlay.is_overlay_match
+                       OR EXISTS (
+                           SELECT 1
+                             FROM jsonb_array_elements(
+                                      CASE
+                                          WHEN jsonb_typeof(resource.payload_json -> 'location') = 'array'
+                                              THEN resource.payload_json -> 'location'
+                                          ELSE '[]'::jsonb
+                                      END
+                                  ) AS loc_item(value)
+                            WHERE BTRIM(COALESCE(loc_item.value ->> 'reference', '')) = overlay.location_resource_id
+                               OR substring(
+                                      BTRIM(COALESCE(loc_item.value ->> 'reference', ''))
+                                      FROM '(?i)(?:^|/)Location/([^/?#]+)(?:/_history/[^/?#]+)?/?(?:[?#].*)?$'
+                                  ) = overlay.location_resource_id
+                       )
+                   )
+               )
         )
         SELECT matched.source_record_id,
                matched.representative_record_id,
@@ -463,18 +505,31 @@ _LOCATION_STATUS_SQL = """
         HAVING BOOL_OR(matched.is_overlay_match) OR COUNT(visible_role.source_record_id) > 0;
         """
 
-_MEMBER_DIRECT_STATUS_UNION_SQL = """
+_DIRECT_LOCATION_ID_SQL = (
+    "NULLIF("
+    "substr("
+    "requested.source_record_id, "
+    "length('provider_directory_fhir:practitioner_role:' "
+    "|| split_part(requested.source_record_id, ':', 3) || ':' "
+    "|| split_part(requested.source_record_id, ':', 4) || ':') + 1"
+    "), ''"
+    ")::varchar"
+)
+
+_MEMBER_DIRECT_STATUS_UNION_SQL = f"""
             UNION ALL
             SELECT requested.source_record_id AS representative_record_id,
                    requested.source_record_id,
                    split_part(requested.source_record_id, ':', 3)::varchar AS source_id,
                    split_part(requested.source_record_id, ':', 4)::varchar AS resource_id,
+                   {_DIRECT_LOCATION_ID_SQL} AS location_resource_id,
                    NULL::varchar AS last_seen_run_id,
                    FALSE AS is_overlay_match
               FROM unnest(CAST(:source_record_ids AS varchar[])) AS requested(source_record_id)
              WHERE requested.source_record_id LIKE 'provider_directory_fhir:practitioner_role:%'
                AND NULLIF(split_part(requested.source_record_id, ':', 3), '') IS NOT NULL
                AND NULLIF(split_part(requested.source_record_id, ':', 4), '') IS NOT NULL
+               AND {_DIRECT_LOCATION_ID_SQL} IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1 FROM representative_matches AS rep
                     WHERE rep.source_record_id = requested.source_record_id
