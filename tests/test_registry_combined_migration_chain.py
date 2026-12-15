@@ -58,6 +58,7 @@ def test_catalog_membership_and_inventory_extend_the_existing_target_head():
         "20261214010000_platform_coverage_summary",
         "20261214140000_provider_directory_address_overlay_member_ids",
         "20261215010000_grant_ptg_code_dict_privileges",
+        "20261215120000_replay_address_canon_v7_compound_units",
     )
     assert scripts.get_heads() == [chain[-1]]
     for predecessor, successor in zip(chain, chain[1:]):

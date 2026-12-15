@@ -196,7 +196,7 @@ async def test_compound_display_migration_round_trip(monkeypatch: pytest.MonkeyP
                 assert initial[1] and initial[2]
                 migration.downgrade()
                 previous = connection.exec_driver_sql(query).one()
-                assert "Suite 123456," in previous[0]
+                assert "Suite 123-456," in previous[0]
                 assert previous[1:] == initial[1:]
                 for _ in range(2):
                     migration.upgrade()

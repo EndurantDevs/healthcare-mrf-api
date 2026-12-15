@@ -492,7 +492,7 @@ def _line2_unit_phrases(tokens: list[str]) -> tuple[list[str], list[str], str] |
                 extra
                 and not _is_floor_start(extra)
                 and (
-                    re.fullmatch(r"[a-z0-9]", extra[0])
+                    re.fullmatch(r"[a-z]", extra[0])
                     or (re.fullmatch(r"[a-z]", phrase_tokens[1]) and re.fullmatch(r"[0-9]{1,5}[a-z]?", extra[0]))
                 )
             ):

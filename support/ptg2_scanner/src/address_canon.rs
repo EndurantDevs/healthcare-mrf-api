@@ -762,7 +762,7 @@ fn line2_unit_phrases(tokens: &[String]) -> Option<Line2Phrases> {
                 && floor_value_norm(&tokens[index]).is_some();
             if let Some(extra) = tokens.get(index).filter(|extra| {
                 !starts_floor
-                    && ((extra.len() == 1 && extra.as_bytes()[0].is_ascii_alphanumeric())
+                    && ((extra.len() == 1 && extra.as_bytes()[0].is_ascii_lowercase())
                         || (is_inline_unit_single_alpha(&value)
                             && is_inline_unit_alnum(extra)
                             && extra.as_bytes()[0].is_ascii_digit()))
@@ -1995,5 +1995,66 @@ mod tests {
             two_rivers.premise_identity_key.as_deref(),
             Some("v2|100tworiversdr|||MI|48104|US|street")
         );
+    }
+
+    #[test]
+    fn canon_v7_preserves_compound_unit_separators_and_guards_spaced_digits() {
+        let canon = |l1: &str, l2: &str| {
+            canonicalize_address(
+                Some(l1),
+                Some(l2),
+                Some("Austin"),
+                Some("TX"),
+                Some("78701"),
+                Some("US"),
+            )
+        };
+        for (left, right, expected) in [
+            ("Ste 1 & 2", "Ste 1-2", "ste1-2"),
+            ("Ste 1/2", "Ste 01 & 02", "ste1-2"),
+            ("Ste 10/12", "Ste 10-12", "ste10-12"),
+            ("Ste 10 & 12", "Ste 10& 12", "ste10-12"),
+            ("Ste 331&332", "Ste 331-332", "ste331-332"),
+            ("Ste A & B", "Ste A-B", "stea-b"),
+            ("Ste 1A-2B", "Ste 1-A & 2-B", "ste1a-2b"),
+            ("Ste 10-12 North", "Ste 10/12 N", "ste10-12n"),
+            ("Ste 10 & 12 N", "Ste 10-12 North", "ste10-12n"),
+            ("Fl 1 & 2", "Fl 1-2", "fl1-2"),
+            ("Fl 10 & 20", "Fl 10-20", "fl10-20"),
+            ("Ste 1-A", "Ste 1A", "ste1a"),
+            ("Ste 1 A", "Ste 1A", "ste1a"),
+            ("Ste B-200", "Ste B200", "steb200"),
+            ("Ste B 200", "Ste B200", "steb200"),
+            ("Ste 200-AB", "Ste 200AB", "ste200ab"),
+            ("Ste 100-North", "Ste 100N", "ste100n"),
+        ] {
+            let a = canon("100 Main St", left);
+            let b = canon("100 Main St", right);
+            assert_eq!(a.unit_norm, expected, "left={left}");
+            assert_eq!(b.unit_norm, expected, "right={right}");
+            assert_eq!(a.identity_key, b.identity_key, "{left} vs {right}");
+        }
+        for (left, right) in [
+            ("Ste 1 & 2", "Ste 12"),
+            ("Ste 10/12", "Ste 1012"),
+            ("Ste 10-12", "Ste 1012"),
+            ("Ste A & B", "Ste AB"),
+            ("Ste 1A-2B", "Ste 1A2B"),
+            ("Ste 10-12 North", "Ste 1012 North"),
+            ("Rm 14-106", "Rm 14106"),
+            ("Ste 2-8/2-9", "Ste 2829"),
+            ("Ste 1 2", "Ste 12"),
+            ("Fl 1 2", "Fl 12"),
+            ("Fl 1 & 2", "Fl 12"),
+            ("Bldg 3 4", "Bldg 34"),
+            ("Apt 3 5", "Apt 35"),
+        ] {
+            let a = canon("100 Main St", left);
+            let b = canon("100 Main St", right);
+            assert_ne!(
+                a.identity_key, b.identity_key,
+                "must stay distinct: {left} vs {right}"
+            );
+        }
     }
 }

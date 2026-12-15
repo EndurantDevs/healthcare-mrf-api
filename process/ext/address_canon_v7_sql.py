@@ -98,15 +98,76 @@ def _dir_word_case_sql(expr: str) -> str:
     return f"CASE {expr} " + " ".join(lines) + " ELSE NULL END"
 
 
+_COMPOUND_CORE_SQL_TEMPLATE = r"""
+            u_slash_parts := regexp_split_to_array(u_core_in, '[/&]');
+            u_norm_parts := ARRAY[]::text[];
+            FOREACH u_piece IN ARRAY u_slash_parts LOOP
+                u_segs := ARRAY(
+                    SELECT cleaned
+                      FROM (
+                          SELECT regexp_replace(seg, '[^a-z0-9]', '', 'g') AS cleaned, ord
+                            FROM unnest(string_to_array(u_piece, '-')) WITH ORDINALITY AS t(seg, ord)
+                      ) AS s
+                     WHERE cleaned <> ''
+                     ORDER BY ord
+                );
+                IF cardinality(u_segs) = 1 THEN
+                    u_atom := regexp_replace(u_segs[1], '^0+([1-9][0-9]*[a-z]?)$', '\1');
+                ELSIF cardinality(u_segs) = 2 THEN
+                    IF u_segs[1] ~ '^[0-9]+$' AND u_segs[2] ~ '^[a-z]+$' THEN
+                        u_dir := CASE WHEN u_pfx IN ({dir_prefixes}) AND length(u_segs[2]) > 1
+                                      THEN {dir_case_seg2} ELSE NULL END;
+                        u_atom := regexp_replace(u_segs[1], '^0+([1-9][0-9]*[a-z]?)$', '\1')
+                                  || COALESCE(u_dir, u_segs[2]);
+                    ELSIF u_segs[1] ~ '^[a-z]+$' AND u_segs[2] ~ '^[0-9]+$' THEN
+                        u_atom := u_segs[1] || regexp_replace(u_segs[2], '^0+([1-9][0-9]*[a-z]?)$', '\1');
+                    ELSE
+                        u_atom := regexp_replace(u_segs[1], '^0+([1-9][0-9]*[a-z]?)$', '\1')
+                                  || '-'
+                                  || regexp_replace(u_segs[2], '^0+([1-9][0-9]*[a-z]?)$', '\1');
+                    END IF;
+                ELSIF cardinality(u_segs) >= 3 THEN
+                    SELECT string_agg(regexp_replace(seg, '^0+([1-9][0-9]*[a-z]?)$', '\1'), '-' ORDER BY ord)
+                      INTO u_atom
+                      FROM unnest(u_segs) WITH ORDINALITY AS t(seg, ord);
+                ELSE
+                    u_atom := '';
+                END IF;
+                IF u_atom <> '' THEN
+                    u_norm_parts := u_norm_parts || u_atom;
+                END IF;
+            END LOOP;
+            IF cardinality(u_norm_parts) = 0 THEN
+                u_core_out := '';
+            ELSIF cardinality(u_norm_parts) = 1 THEN
+                u_core_out := u_norm_parts[1];
+                IF strpos(u_core_out, '-') = 0 AND u_pfx IN ({dir_prefixes}) THEN
+                    u_dir := {dir_case_core};
+                    IF u_dir IS NOT NULL THEN
+                        u_core_out := u_dir;
+                    END IF;
+                END IF;
+            ELSE
+                u_core_out := array_to_string(u_norm_parts, '-');
+            END IF;"""
+
+
 _PARSE_UNIT_BLOCK_TEMPLATE = r"""
         <<parse_unit_v7>>
         DECLARE
             u_pfx text := {qschema}.addr_unit_prefix_v1(in_pfx);
-            u_raw text := btrim(COALESCE(in_val, ''));
+            u_raw text := btrim(translate(COALESCE(in_val, ''), {fold_from}, {fold_to}));
+            u_compact text;
             u_parts text[];
-            u_tok text;
-            u_p0 text;
+            u_core_in text;
+            u_core_out text;
+            u_slash_parts text[];
+            u_norm_parts text[];
+            u_piece text;
+            u_segs text[];
+            u_atom text;
             u_p1 text;
+            u_p1_has_sep boolean;
             u_dir text;
             u_clean text;
             u_fl text;
@@ -127,49 +188,43 @@ _PARSE_UNIT_BLOCK_TEMPLATE = r"""
                     out_has_val := true;
                     EXIT parse_unit_v7;
                 END IF;
-                IF regexp_replace(u_raw, '[^a-z0-9]', '', 'g') ~ '^[0-9]{{4,}}(st|nd|rd|th)?$' THEN
+                IF regexp_replace(u_raw, '^[^a-z0-9]+|[^a-z0-9]+$', '', 'g') ~ '^[0-9]{{4,}}(st|nd|rd|th)?$' THEN
                     EXIT parse_unit_v7;
                 END IF;
             END IF;
-            u_parts := regexp_split_to_array(u_raw, '\s+');
+            u_compact := regexp_replace(u_raw, '\s*([/&])\s*', '\1', 'g');
+            u_parts := regexp_split_to_array(u_compact, '\s+');
             IF cardinality(u_parts) = 1 THEN
-                u_tok := regexp_replace(u_parts[1], '[^a-z0-9]', '', 'g');
-                IF u_pfx IN ({dir_prefixes}) THEN
-                    u_dir := {dir_case_single};
-                    IF u_dir IS NOT NULL THEN
-                        u_tok := u_dir;
-                    END IF;
-                END IF;
-                EXIT parse_unit_v7 WHEN u_tok = '';
-                IF NOT (u_pfx IN ({single_letter}) AND u_tok ~ '^[a-z]$')
-                   AND u_tok IN ({invalid_vals}) THEN
+                u_core_in := u_parts[1];
+                {compound_core_sql}
+                EXIT parse_unit_v7 WHEN u_core_out = '';
+                IF NOT (u_pfx IN ({single_letter}) AND u_core_out ~ '^[a-z]$')
+                   AND u_core_out IN ({invalid_vals}) THEN
                     EXIT parse_unit_v7;
                 END IF;
-                u_tok := regexp_replace(u_tok, '^0+([1-9][0-9]*[a-z]?)$', '\1');
-                out_u := u_pfx || u_tok;
+                out_u := u_pfx || u_core_out;
                 out_has_val := true;
-            ELSIF cardinality(u_parts) = 2
-              AND NOT (u_parts[1] IN ('/', '&'))
-              AND NOT (u_parts[2] IN ('/', '&')) THEN
-                u_p0 := regexp_replace(u_parts[1], '[^a-z0-9]', '', 'g');
+            ELSIF cardinality(u_parts) = 2 THEN
                 u_p1 := regexp_replace(u_parts[2], '[^a-z0-9]', '', 'g');
-                IF u_p0 ~ '^[a-z]$' AND u_p1 ~ '^[0-9]{{1,5}}[a-z]?$' THEN
+                u_p1_has_sep := (u_parts[2] ~ '[/&-]');
+                IF u_parts[1] ~ '^[a-z]$' AND u_parts[2] ~ '^[0-9]{{1,5}}[a-z]?$' THEN
                     EXIT parse_unit_v7 WHEN NOT (u_pfx IN ({spaced_suffix}));
-                    u_clean := u_p0 || regexp_replace(u_p1, '^0+([1-9][0-9]*[a-z]?)$', '\1');
-                ELSIF length(u_p1) > 1 AND ({dir_case_p1}) IS NOT NULL THEN
+                    u_clean := u_parts[1] || regexp_replace(u_parts[2], '^0+([1-9][0-9]*[a-z]?)$', '\1');
+                ELSIF NOT u_p1_has_sep AND length(u_p1) > 1 AND ({dir_case_p1}) IS NOT NULL THEN
                     EXIT parse_unit_v7 WHEN NOT (u_pfx IN ({dir_prefixes}));
-                    u_clean := regexp_replace(u_p0, '^0+([1-9][0-9]*[a-z]?)$', '\1') || ({dir_case_p1});
-                ELSIF u_p1 ~ '^[a-z0-9]$' THEN
+                    u_core_in := u_parts[1];
+                    {compound_core_sql}
+                    EXIT parse_unit_v7 WHEN u_core_out = '';
+                    u_clean := u_core_out || ({dir_case_p1});
+                ELSIF NOT u_p1_has_sep AND u_p1 ~ '^[a-z]$' THEN
                     EXIT parse_unit_v7 WHEN NOT (u_pfx IN ({spaced_suffix}));
-                    u_clean := regexp_replace(u_p0, '^0+([1-9][0-9]*[a-z]?)$', '\1') || u_p1;
+                    u_core_in := u_parts[1];
+                    {compound_core_sql}
+                    EXIT parse_unit_v7 WHEN u_core_out = '';
+                    u_clean := u_core_out || u_p1;
                 ELSE
                     EXIT parse_unit_v7;
                 END IF;
-                EXIT parse_unit_v7 WHEN u_clean = '' OR u_clean IN ({invalid_vals});
-                out_u := u_pfx || u_clean;
-                out_has_val := true;
-            ELSE
-                u_clean := regexp_replace(u_raw, '[^a-z0-9]', '', 'g');
                 EXIT parse_unit_v7 WHEN u_clean = '' OR u_clean IN ({invalid_vals});
                 out_u := u_pfx || u_clean;
                 out_has_val := true;
@@ -179,15 +234,24 @@ _PARSE_UNIT_BLOCK_TEMPLATE = r"""
 
 def parse_unit_block_sql(qschema: str) -> str:
     """Emit a PL/pgSQL block turning ``in_pfx`` and ``in_val`` into ``out_u`` and ``out_has_val``."""
+    fold_from, fold_to = fold_translate_args_sql()
+    dir_prefixes = sql_in_list(V7_DIR_WORD_UNIT_PREFIXES)
+    compound_core_sql = _COMPOUND_CORE_SQL_TEMPLATE.format(
+        dir_prefixes=dir_prefixes,
+        dir_case_seg2=_dir_word_case_sql("u_segs[2]"),
+        dir_case_core=_dir_word_case_sql("u_core_out"),
+    )
     return _PARSE_UNIT_BLOCK_TEMPLATE.format(
         qschema=qschema,
+        fold_from=fold_from,
+        fold_to=fold_to,
         single_letter=sql_in_list(V7_SINGLE_LETTER_UNIT_PREFIXES),
         spaced_suffix=sql_in_list(V7_SPACED_UNIT_SUFFIX_PREFIXES),
-        dir_prefixes=sql_in_list(V7_DIR_WORD_UNIT_PREFIXES),
+        dir_prefixes=dir_prefixes,
         no_range=sql_in_list(PUB28_UNIT_NO_RANGE),
         invalid_vals=sql_in_list(PUB28_INVALID_UNIT_VALUES),
-        dir_case_single=_dir_word_case_sql("u_tok"),
         dir_case_p1=_dir_word_case_sql("u_p1"),
+        compound_core_sql=compound_core_sql,
     )
 
 
@@ -555,7 +619,7 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
                        AND NOT (ltrim(COALESCE(phrase_parts[phrase_at + 1], ''), '-') IN ('floor', 'fl', 'flr')
                                 AND COALESCE({qschema}.addr_floor_value_norm_v1(phrase_parts[phrase_at]), '') <> '')
                        AND (
-                           phrase_parts[phrase_at] ~ '^[a-z0-9]$'
+                           phrase_parts[phrase_at] ~ '^[a-z]$'
                            OR (unit_value ~ '^[a-z]$' AND phrase_parts[phrase_at] ~ '^[0-9]{{1,5}}[a-z]?$')
                        ) THEN
                         kept[cardinality(kept)] := kept[cardinality(kept)] || '-' || phrase_parts[phrase_at];
