@@ -240,7 +240,11 @@ async def _assert_api_readers(database, schema: str, monkeypatch) -> None:
             lambda stmt, *, session=None, params=None: (session or lookup_session).execute(stmt, params or {}),
         )
         member_only_statuses = await npi_module._fetch_location_status_by_record_id(
-            [ROLE_B_ID, "provider_directory_fhir:practitioner_role:src-a:missing-role:loc-9"],
+            [
+                ROLE_B_ID,
+                "provider_directory_fhir:practitioner_role:src-a:role-b:loc-stale",
+                "provider_directory_fhir:practitioner_role:src-a:missing-role:loc-9",
+            ],
             session=lookup_session,
             use_request_session=True,
         )
@@ -299,6 +303,41 @@ async def _assert_corroboration_view(database, schema: str) -> None:
     ]
 
 
+async def _assert_missing_rep_with_inactive_sibling(database, schema: str, address_key: str, monkeypatch) -> None:
+    """Missing representative + inactive sibling stays visible in evidence while status remains unknown."""
+    await database.status(
+        f"DELETE FROM {schema}.provider_directory_address_overlay "
+        "WHERE resource_type <> 'PractitionerRole' AND source_record_id <> :solo",
+        solo=ROLE_SOLO_ID,
+    )
+    detail_sql = npi_module._provider_directory_overlay_query_sql(
+        set(fhir._provider_directory_address_overlay_columns())
+    )
+    detail_rows = await database.all(detail_sql, npis=[1234567890], address_key=address_key, address_site_key=None)
+    assert len(detail_rows) == 1
+    detail_by_field = dict(detail_rows[0]._mapping)
+    assert detail_by_field["source_record_ids"] == [ROLE_B_ID]
+    assert detail_by_field["source_count"] == 1
+    assert detail_by_field["location_status"] == "unknown"
+    assert detail_by_field["_has_missing_collapsed_member"] is True
+
+    async with database.session() as read_session:
+        monkeypatch.setattr(npi_module, "_named_directory_editions", AsyncMock(return_value=()))
+        monkeypatch.setattr(
+            npi_module,
+            "_execute_stmt",
+            lambda stmt, *, session=None, params=None: (session or read_session).execute(stmt, params or {}),
+        )
+        await npi_module._apply_location_statuses([detail_by_field], session=read_session, use_request_session=True)
+        assert detail_by_field["location_status"] == "unknown"
+        fallback_statuses = await npi_module._fetch_location_status_by_record_id(
+            [ROLE_B_ID, "provider_directory_fhir:practitioner_role:src-a:role-b:loc-moved"],
+            session=read_session,
+            use_request_session=True,
+        )
+        assert fallback_statuses == {ROLE_B_ID: "inactive"}
+
+
 async def _assert_geo_membership_and_unknown(database, schema: str, monkeypatch) -> None:
     """Geo checks each member's current-dataset membership and status keeps missing members unknown."""
     address_key = await database.scalar(
@@ -312,7 +351,6 @@ async def _assert_geo_membership_and_unknown(database, schema: str, monkeypatch)
         f"{schema}.provider_directory_address_overlay",
         has_member_record_ids=True,
     )
-    # Removing role-b excludes role-b from geo evidence and forces location_status to 'unknown'.
     await database.status(f"DELETE FROM {schema}.provider_directory_practitioner_role WHERE resource_id = 'role-b'")
     await database.status(f"DELETE FROM {schema}.provider_directory_dataset_resource WHERE resource_id = 'role-b'")
     geo_without_b = await database.all(geo_sql, candidate_npis=[1234567890], candidate_address_keys=[address_key])
@@ -329,18 +367,19 @@ async def _assert_geo_membership_and_unknown(database, schema: str, monkeypatch)
         await npi_module._apply_location_statuses(offices, session=read_session, use_request_session=True)
         assert offices[0]["source_record_ids"] == [ROLE_A_ID]
         assert offices[0]["location_status"] == "unknown"
-        # Shared evidence expansion excludes noncurrent role-b from the current dataset.
         await npi_module._expand_overlay_member_record_ids(offices, session=read_session)
         assert offices[0]["source_record_ids"] == [ROLE_A_ID]
 
-    # Restoring role-b while removing representative role-a keeps role-b visible in geo evidence.
     await database.status(
         f"INSERT INTO {schema}.provider_directory_dataset_resource VALUES "
-        "('ds-a', 'PractitionerRole', 'role-b', '{\"active\": true}'::jsonb)"
+        "('ds-a', 'PractitionerRole', 'role-b', "
+        '\'{"active": false, "location": [{"reference": "Location/loc-2"}]}\'::jsonb)'
     )
     await database.status(f"DELETE FROM {schema}.provider_directory_dataset_resource WHERE resource_id = 'role-a'")
+    await database.status(f"DELETE FROM {schema}.provider_directory_practitioner_role WHERE resource_id = 'role-a'")
     geo_only_b = await database.all(geo_sql, candidate_npis=[1234567890], candidate_address_keys=[address_key])
     assert geo_only_b[0]._mapping["source_record_ids"] == sorted([ORG_1_ID, AFF_1_ID, AFF_2_ID, ROLE_B_ID])
+    await _assert_missing_rep_with_inactive_sibling(database, schema, address_key, monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -515,9 +554,41 @@ async def test_duplicate_source_record_id_dedupes_before_collapse_in_postgres(mo
         ]
 
 
+async def _member_column_type(database, schema: str) -> str | None:
+    return await database.scalar(
+        "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+        "WHERE a.attrelid = to_regclass(:rel) AND a.attname = 'member_record_ids' AND NOT a.attisdropped",
+        rel=f'"{schema}"."provider_directory_address_overlay"',
+    )
+
+
+async def _assert_downgrade_refuses_collapsed_row(database, schema: str, migration, run_step) -> None:
+    await database.status(
+        f"INSERT INTO {schema}.provider_directory_address_overlay ("
+        "source_record_id, source_id, last_seen_run_id, resource_type, resource_id, "
+        "npi, address_key, first_line, city_name, state_name, state_code, postal_code, "
+        "country_code, address_precision, source_updated_at, published_at, member_record_ids"
+        ") VALUES ("
+        ":rep, 'src-a', 'run-1', 'PractitionerRole', 'role-a', 1234567890, "
+        "'00000000-0000-0000-0000-000000000099'::uuid, '100 Main St', 'Austin', 'TX', 'TX', "
+        "'78701', 'US', 'street', TIMESTAMP '2026-12-01 00:00:00', TIMESTAMP '2026-12-01 00:00:00', "
+        "ARRAY[:rep, :sib]::varchar[])",
+        rep=ROLE_A_ID,
+        sib=ROLE_B_ID,
+    )
+    with pytest.raises(RuntimeError, match="cannot downgrade while collapsed member_record_ids rows exist"):
+        async with database.engine.begin() as connection:
+            await connection.run_sync(run_step, migration.downgrade)
+    preserved_members = await database.scalar(
+        f"SELECT member_record_ids FROM {schema}.provider_directory_address_overlay WHERE source_record_id = :rep",
+        rep=ROLE_A_ID,
+    )
+    assert preserved_members == [ROLE_A_ID, ROLE_B_ID]
+
+
 @pytest.mark.asyncio
 async def test_member_ids_migration_upgrade_and_downgrade_on_postgres(monkeypatch):
-    """Alembic upgrade/downgrade adds and drops member_record_ids cleanly on live PostgreSQL."""
+    """Alembic upgrade/downgrade guards collapsed rows and drops cleanly once cleared."""
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
 
@@ -531,10 +602,8 @@ async def test_member_ids_migration_upgrade_and_downgrade_on_postgres(monkeypatc
         monkeypatch.delenv("DB_SCHEMA", raising=False)
 
         def _run_step(connection, step_fn) -> None:
-            context = MigrationContext.configure(connection)
-            operations = Operations(context)
             previous_op = migration.op
-            migration.op = operations
+            migration.op = Operations(MigrationContext.configure(connection))
             try:
                 step_fn()
             finally:
@@ -542,27 +611,14 @@ async def test_member_ids_migration_upgrade_and_downgrade_on_postgres(monkeypatc
 
         async with database.engine.begin() as connection:
             await connection.run_sync(_run_step, migration.upgrade)
-        col_type = await database.scalar(
-            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
-            "WHERE a.attrelid = to_regclass(:rel) AND a.attname = 'member_record_ids' AND NOT a.attisdropped",
-            rel=f'"{schema}"."provider_directory_address_overlay"',
-        )
-        assert col_type == "character varying[]"
+        assert await _member_column_type(database, schema) == "character varying[]"
 
+        await _assert_downgrade_refuses_collapsed_row(database, schema, migration, _run_step)
+        await database.status(f"UPDATE {schema}.provider_directory_address_overlay SET member_record_ids = NULL")
         async with database.engine.begin() as connection:
             await connection.run_sync(_run_step, migration.downgrade)
-        dropped_type = await database.scalar(
-            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
-            "WHERE a.attrelid = to_regclass(:rel) AND a.attname = 'member_record_ids' AND NOT a.attisdropped",
-            rel=f'"{schema}"."provider_directory_address_overlay"',
-        )
-        assert dropped_type is None
+        assert await _member_column_type(database, schema) is None
 
         monkeypatch.setattr(fhir, "db", database)
         await fhir._ensure_provider_directory_address_overlay_table(schema)
-        repaired_type = await database.scalar(
-            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
-            "WHERE a.attrelid = to_regclass(:rel) AND a.attname = 'member_record_ids' AND NOT a.attisdropped",
-            rel=f'"{schema}"."provider_directory_address_overlay"',
-        )
-        assert repaired_type == "character varying[]"
+        assert await _member_column_type(database, schema) == "character varying[]"
