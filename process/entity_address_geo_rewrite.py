@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from api import ptg2_geo_projection as geo_projection
 from api.ptg2_geo_policy import (
@@ -61,6 +62,12 @@ def _geo_projection_filter_sql(*, force: bool) -> str:
     )
 
 
+_MIN_TID_CHUNK_PAGES = 4_096
+_MAX_TID_CHUNK_PAGES = 65_536
+_DEFAULT_TID_CHUNK_PAGES = 40_000
+_TID_CHUNK_REFERENCE_WORK_MEM_BYTES = 256 * 1024 * 1024
+
+
 def projection_targets_cte_sql(db_schema: str, stage_table: str, *, force: bool, dependency_bindings) -> str:
     """Read each selected stage row once with its spatial coherence and stored projection."""
 
@@ -69,6 +76,7 @@ def projection_targets_cte_sql(db_schema: str, stage_table: str, *, force: bool,
     )
     return f"""projection_targets AS MATERIALIZED (
         SELECT
+            target.ctid AS stage_ctid,
             target.location_key,
             target.npi,
             target.address_key,
@@ -100,8 +108,123 @@ def is_fresh_stage(stage: str, context: dict | None) -> bool:
     )
 
 
-async def copy_if_complete(database, schema, stage, compact, changes) -> int | None:
-    """Require one changed projection per original key before replacing the stage."""
+@dataclass(frozen=True)
+class _GeoCopyPlan:
+    """Validated identifiers and column projection for one isolated geo stage rewrite."""
+
+    schema: str
+    stage: str
+    compact: str
+    changes: str
+    select_sql: str
+
+
+async def _has_stage_ctid(database, changes: str) -> bool:
+    """Return True when the temporary classification table carries stage_ctid."""
+    return bool(
+        await database.scalar(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_attribute
+                 WHERE attrelid = to_regclass(format('pg_temp.%I', CAST(:changes AS text)))
+                   AND attname = 'stage_ctid'
+                   AND attnum > 0
+                   AND NOT attisdropped
+            )
+            """,
+            changes=changes,
+        )
+    )
+
+
+async def _tid_chunk_page_size(database) -> int:
+    """Size sequential TID chunks so each hash table fits comfortably inside work_mem."""
+    work_mem_bytes = await database.scalar("SELECT pg_size_bytes(current_setting('work_mem'))")
+    if not work_mem_bytes or int(work_mem_bytes) <= 0:
+        return _DEFAULT_TID_CHUNK_PAGES
+    scaled_pages = (_DEFAULT_TID_CHUNK_PAGES * int(work_mem_bytes)) // _TID_CHUNK_REFERENCE_WORK_MEM_BYTES
+    return max(_MIN_TID_CHUNK_PAGES, min(_MAX_TID_CHUNK_PAGES, int(scaled_pages)))
+
+
+def _tid_chunk_insert_sql(copy_plan: _GeoCopyPlan, start_page: int, end_page: int | None) -> str:
+    """Build one sequential TID-range chunk insert that avoids random stage index scans."""
+    start_tid = f"'({start_page},0)'::tid"
+    if end_page is not None:
+        end_tid = f"'({end_page},0)'::tid"
+        bounds_sql = (
+            f"s.ctid >= {start_tid} AND s.ctid < {end_tid} AND c.stage_ctid >= {start_tid} AND c.stage_ctid < {end_tid}"
+        )
+    else:
+        bounds_sql = f"s.ctid >= {start_tid} AND c.stage_ctid >= {start_tid}"
+    return (
+        f"INSERT INTO {copy_plan.schema}.{copy_plan.compact} SELECT {copy_plan.select_sql} "
+        f"FROM {copy_plan.schema}.{copy_plan.stage} s JOIN pg_temp.{copy_plan.changes} c "
+        "ON s.ctid = c.stage_ctid AND s.location_key = c.location_key "
+        f"WHERE {bounds_sql}"
+    )
+
+
+async def _copy_by_tid_ranges(
+    database,
+    copy_plan: _GeoCopyPlan,
+    *,
+    pages_per_chunk: int | None = None,
+) -> int:
+    """Copy the locked stage sequentially in bounded TID ranges without temp spill."""
+    await database.status(f"ANALYZE {copy_plan.schema}.{copy_plan.stage}")
+    total_pages = int(
+        await database.scalar(
+            "SELECT GREATEST(1, pg_relation_size(to_regclass(format('%I.%I', CAST(:schema AS text), CAST(:stage AS text)))) "
+            "/ current_setting('block_size')::bigint)",
+            schema=copy_plan.schema,
+            stage=copy_plan.stage,
+        )
+        or 1
+    )
+    chunk_pages = pages_per_chunk if pages_per_chunk and pages_per_chunk > 0 else await _tid_chunk_page_size(database)
+    if total_pages > chunk_pages:
+        await database.status(
+            f"CREATE INDEX ON pg_temp.{copy_plan.changes} USING brin (stage_ctid) WITH (pages_per_range = 32)"
+        )
+    await database.status(f"ANALYZE pg_temp.{copy_plan.changes}")
+    await database.status("SET LOCAL enable_nestloop = off")
+    inserted_rows = 0
+    for start_page in range(0, total_pages, chunk_pages):
+        end_page = start_page + chunk_pages if start_page + chunk_pages < total_pages else None
+        chunk_sql = _tid_chunk_insert_sql(copy_plan, start_page, end_page)
+        inserted_rows += int(await database.status(chunk_sql) or 0)
+    await database.status("SET LOCAL enable_nestloop TO DEFAULT")
+    return inserted_rows
+
+
+async def _copy_by_location_key(database, copy_plan: _GeoCopyPlan) -> int:
+    """Fallback sequential hash-join copy for callers without stage_ctid."""
+    await database.status(f"ANALYZE pg_temp.{copy_plan.changes}")
+    for flag in ("enable_nestloop", "enable_indexscan", "enable_bitmapscan"):
+        await database.status(f"SET LOCAL {flag} = off")
+    inserted_rows = int(
+        await database.status(
+            f"INSERT INTO {copy_plan.schema}.{copy_plan.compact} SELECT {copy_plan.select_sql} "
+            f"FROM {copy_plan.schema}.{copy_plan.stage} s JOIN pg_temp.{copy_plan.changes} c USING (location_key)"
+        )
+        or 0
+    )
+    for flag in ("enable_nestloop", "enable_indexscan", "enable_bitmapscan"):
+        await database.status(f"SET LOCAL {flag} TO DEFAULT")
+    return inserted_rows
+
+
+async def copy_if_complete(
+    database,
+    schema,
+    stage,
+    compact,
+    changes,
+    *,
+    pages_per_chunk: int | None = None,
+) -> int | None:
+    """Load an isolated unindexed heap sequentially, then validate and build the primary key."""
     columns = await database.scalar(
         """
         SELECT array_agg(column_name::text ORDER BY ordinal_position)
@@ -119,7 +242,7 @@ async def copy_if_complete(database, schema, stage, compact, changes) -> int | N
         return None
 
     await database.status(
-        f"CREATE TABLE {schema}.{compact} (LIKE {schema}.{stage} INCLUDING ALL) "
+        f"CREATE TABLE {schema}.{compact} (LIKE {schema}.{stage} INCLUDING ALL EXCLUDING INDEXES) "
         "WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)"
     )
     replacement_by_column = {
@@ -129,13 +252,15 @@ async def copy_if_complete(database, schema, stage, compact, changes) -> int | N
         "geo_point_coherent": "c.geo_point_coherent",
     }
     select_sql = ", ".join(replacement_by_column.get(name, f's."{name}"') for name in columns)
-    inserted = await database.status(
-        f"INSERT INTO {schema}.{compact} SELECT {select_sql} "
-        f"FROM {schema}.{stage} s JOIN pg_temp.{changes} c USING (location_key)"
-    )
-    # The cloned primary key rejects duplicates. Equal counts exclude missing or foreign keys.
+    copy_plan = _GeoCopyPlan(schema=schema, stage=stage, compact=compact, changes=changes, select_sql=select_sql)
+    if await _has_stage_ctid(database, changes):
+        inserted = await _copy_by_tid_ranges(database, copy_plan, pages_per_chunk=pages_per_chunk)
+    else:
+        inserted = await _copy_by_location_key(database, copy_plan)
     if inserted != changed:
         raise RuntimeError("Geo assurance copy did not cover the full stage")
+    # Building the PK after bulk heap load rejects duplicates while avoiding random B-tree writes.
+    await database.status(f"ALTER TABLE {schema}.{compact} ADD PRIMARY KEY (location_key)")
     return inserted
 
 

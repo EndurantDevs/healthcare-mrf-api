@@ -5245,7 +5245,7 @@ def _materialize_geo_assurance_sql(
     return f"""
     CREATE TEMPORARY TABLE {GEO_ASSURANCE_CHANGES_TABLE} AS
     WITH {targets_cte_sql},{evidence_ctes_sql}
-    SELECT location_key, geo_evidence_source_id, geo_identity_coherent, geo_point_coherent
+    SELECT stage_ctid, location_key, geo_evidence_source_id, geo_identity_coherent, geo_point_coherent
       FROM (
             SELECT target.*, {evidence_source_id_sql} AS geo_evidence_source_id
               FROM projection_targets AS target
@@ -5260,7 +5260,7 @@ def _materialize_geo_assurance_sql(
             stored_evidence_source_id, stored_identity_coherent, stored_point_coherent, stored_assurance_version
            ) IS DISTINCT FROM (
             geo_evidence_source_id, geo_identity_coherent, geo_point_coherent, {geo_projection.GEO_ASSURANCE_VERSION}
-           );
+           ) ORDER BY stage_ctid;
     """
 
 

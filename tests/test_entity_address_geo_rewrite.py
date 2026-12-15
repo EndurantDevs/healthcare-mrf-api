@@ -150,3 +150,92 @@ async def _fail_after_replacement(database, bindings, original, monkeypatch):
     assert await native._stage_table_persistence("mrf", _STAGE) == "u"
     assert await _read_rows(database, _STAGE) == original
     assert not await native._has_table("mrf", native._compact_stage_table_name(_STAGE))
+
+
+def _collect_plan_nodes(plan_node: dict) -> list[dict]:
+    """Flatten every node in a PostgreSQL EXPLAIN (FORMAT JSON) plan tree."""
+    collected_nodes = [plan_node]
+    for child in plan_node.get("Plans") or ():
+        collected_nodes.extend(_collect_plan_nodes(child))
+    return collected_nodes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_stage_ctid", (True, False))
+async def test_duplicate_change_key_is_rejected_by_deferred_primary_key(monkeypatch, with_stage_ctid):
+    """Deferred PK creation must still abort and roll back on duplicate change keys."""
+    dsn, _ = _native_test_connection()
+    async with _owned_native_database(dsn, monkeypatch) as database:
+        await _prepare_stage(database, monkeypatch)
+        original = await _read_rows(database, _STAGE)
+        compact = native._compact_stage_table_name(_STAGE)
+        ctid_prefix = "ctid AS stage_ctid, " if with_stage_ctid else ""
+        with pytest.raises(DBAPIError) as failed:
+            async with database.transaction():
+                await database.status(
+                    f"CREATE TEMP TABLE dup_changes AS "
+                    f"(SELECT {ctid_prefix}location_key, 1::smallint AS geo_evidence_source_id, "
+                    f"true AS geo_identity_coherent, true AS geo_point_coherent "
+                    f"FROM mrf.{_STAGE} WHERE location_key <> 'nppes') "
+                    f"UNION ALL "
+                    f"(SELECT {ctid_prefix}location_key, 1::smallint, true, true "
+                    f"FROM mrf.{_STAGE} WHERE location_key <> 'nppes' LIMIT 1)"
+                )
+                await native.geo_rewrite.copy_if_complete(database, "mrf", _STAGE, compact, "dup_changes")
+        assert failed.value.orig.sqlstate == "23505"
+        assert not await native._has_table("mrf", compact)
+        assert await _read_rows(database, _STAGE) == original
+
+
+@pytest.mark.asyncio
+async def test_tid_range_copy_covers_all_pages_without_index_scan(monkeypatch):
+    """Multi-chunk TID-range copy covers every page without scanning stage_pkey."""
+    dsn, _ = _native_test_connection()
+    async with _owned_native_database(dsn, monkeypatch) as database:
+        await _prepare_stage(database, monkeypatch)
+        await database.status(
+            f"INSERT INTO mrf.{_STAGE} (location_key, entity_type, entity_id, type, checksum, first_line) "
+            "SELECT 'pad_' || i, 'provider', 'p_' || i, 'practice', i, repeat('x', 1500) "
+            "FROM generate_series(1, 30) AS i"
+        )
+        total_pages = int(
+            await database.scalar(f"SELECT pg_relation_size('mrf.{_STAGE}') / current_setting('block_size')::bigint")
+            or 0
+        )
+        assert total_pages >= 3
+        compact = native._compact_stage_table_name(_STAGE)
+        async with database.transaction():
+            await database.status(
+                f"CREATE TEMP TABLE paged_changes AS "
+                "SELECT ctid AS stage_ctid, location_key, 2::smallint AS geo_evidence_source_id, "
+                "true AS geo_identity_coherent, false AS geo_point_coherent "
+                f"FROM mrf.{_STAGE} ORDER BY ctid"
+            )
+            copied_rows = await native.geo_rewrite.copy_if_complete(
+                database, "mrf", _STAGE, compact, "paged_changes", pages_per_chunk=1
+            )
+            explain_plan = native.geo_rewrite._GeoCopyPlan(
+                schema="mrf",
+                stage=_STAGE,
+                compact=compact,
+                changes="paged_changes",
+                select_sql="s.*",
+            )
+            explain_sql = native.geo_rewrite._tid_chunk_insert_sql(explain_plan, 0, 1)
+            await database.status("SET LOCAL enable_nestloop = off")
+            explain_json = await database.scalar(f"EXPLAIN (FORMAT JSON) {explain_sql}")
+            await database.status("SET LOCAL enable_nestloop TO DEFAULT")
+        assert copied_rows == 35
+        assert await native._stage_table_persistence("mrf", compact) == "p"
+        assert await native._is_location_primary_key_validated("mrf", compact)
+        stage_nodes = [
+            node for node in _collect_plan_nodes(explain_json[0]["Plan"]) if node.get("Relation Name") == _STAGE
+        ]
+        assert any(node.get("Node Type") == "Tid Range Scan" for node in stage_nodes)
+        assert not any("Index" in (node.get("Node Type") or "") for node in stage_nodes)
+        distinct_projection = await database.scalar(
+            f"SELECT count(*) FROM mrf.{compact} "
+            "WHERE geo_assurance_version = 1 AND geo_evidence_source_id = 2 "
+            "AND geo_identity_coherent IS TRUE AND geo_point_coherent IS FALSE"
+        )
+        assert distinct_projection == 35
