@@ -482,15 +482,28 @@ async def test_rekey_stage_insert_collapses_incumbent_and_merges_existing_member
                 (aff_id, "OrganizationAffiliation", "aff-1", "100 Main St", datetime(2026, 12, 4), None),
             ),
         )
+        stage_ref = f'"{schema}"."rekey_stage"'
+        empty_counts = await overlay_rekey._rekey_stage_counts(fhir, stage_ref)
+        assert empty_counts == overlay_rekey._RekeyStageCounts(
+            stage_rows=0,
+            collapsed_groups=0,
+            expanded_member_rows=0,
+        )
         rekey_sql = overlay_rekey.rekey_stage_insert_sql(
             fhir,
             schema,
-            f'"{schema}"."rekey_stage"',
+            stage_ref,
             f'"{schema}"."provider_directory_address_overlay"',
             batch_relation=None,
             archive_refs=None,
         )
         await database.status(rekey_sql)
+        staged_counts = await overlay_rekey._rekey_stage_counts(fhir, stage_ref)
+        assert staged_counts == overlay_rekey._RekeyStageCounts(
+            stage_rows=3,
+            collapsed_groups=1,
+            expanded_member_rows=6,
+        )
 
         staged_entries = await database.all(
             f"SELECT source_record_id, resource_type, resource_id, source_updated_at, member_record_ids "

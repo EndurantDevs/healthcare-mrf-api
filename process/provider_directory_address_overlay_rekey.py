@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import time
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, AsyncIterator
 
@@ -268,9 +268,35 @@ def rekey_stage_insert_sql(
     )
 
 
+@dataclass(frozen=True)
+class _RekeyStageCounts:
+    """Single-scan row and collapsed-member counts for a staged overlay."""
+
+    stage_rows: int
+    collapsed_groups: int
+    expanded_member_rows: int
+
+
+async def _rekey_stage_counts(fhir: Any, stage_ref: str) -> _RekeyStageCounts:
+    """Count staged overlay rows, collapsed groups, and expanded member rows in one pass."""
+    counts = await fhir.db.first(
+        f"SELECT COUNT(*)::bigint, "
+        f"COUNT(*) FILTER (WHERE {OVERLAY_MEMBER_COLUMN} IS NOT NULL)::bigint, "
+        f"COALESCE(SUM(COALESCE(cardinality({OVERLAY_MEMBER_COLUMN}), 1)), 0)::bigint "
+        f"FROM {stage_ref};"
+    )
+    if counts is None:
+        return _RekeyStageCounts(stage_rows=0, collapsed_groups=0, expanded_member_rows=0)
+    return _RekeyStageCounts(
+        stage_rows=int(counts[0] or 0),
+        collapsed_groups=int(counts[1] or 0),
+        expanded_member_rows=int(counts[2] or 0),
+    )
+
+
 def _rekey_stage_metrics_by_name(
     *,
-    stage_rows: int,
+    stage_counts: _RekeyStageCounts,
     rekeyed_rows: int,
     rekey_seconds: float,
     countries_normalized: int,
@@ -280,7 +306,9 @@ def _rekey_stage_metrics_by_name(
 ) -> dict[str, Any]:
     """Assemble overlay publish metrics in the standard stage-result shape."""
     return {
-        "stage_rows": stage_rows,
+        "stage_rows": stage_counts.stage_rows,
+        "collapsed_groups": stage_counts.collapsed_groups,
+        "expanded_member_rows": stage_counts.expanded_member_rows,
         "inserted": rekeyed_rows,
         "inserted_by_component": {"rekey_incumbent_overlay": rekeyed_rows},
         "component_seconds": {"rekey_incumbent_overlay": rekey_seconds},
@@ -334,11 +362,16 @@ async def _populate_rekey_stage(
         hydrate_metrics = await fhir._hydrate_address_overlay_stage_from_archive(schema, stage_ref, source_ids=None)
     if cancel_check is not None:
         await cancel_check()
-    stage_rows = int(await fhir.db.scalar(f"SELECT COUNT(*) FROM {stage_ref};") or 0)
+    stage_counts = await _rekey_stage_counts(fhir, stage_ref)
+    await fhir.overlay_keys.report_step(
+        f"staged overlay rows={stage_counts.stage_rows} "
+        f"collapsed_groups={stage_counts.collapsed_groups} "
+        f"expanded_member_rows={stage_counts.expanded_member_rows}"
+    )
     await fhir._create_address_overlay_stage_indexes(schema, stage_table)
     await fhir.db.status(f"ANALYZE {stage_ref};")
     metrics_by_name = _rekey_stage_metrics_by_name(
-        stage_rows=stage_rows,
+        stage_counts=stage_counts,
         rekeyed_rows=rekeyed_rows,
         rekey_seconds=rekey_seconds,
         countries_normalized=countries_normalized,
@@ -393,6 +426,8 @@ async def rekey_provider_directory_address_overlay(
             await fhir._swap_address_overlay_stage(schema, stage_table, stage_ref, target_ref, build_fence)
             publish_metrics = fhir._address_overlay_publish_result(stage_metrics, source_ids=[], target_ref=target_ref)
             publish_metrics["rekey_materializer"] = materializer
+            publish_metrics["collapsed_groups"] = stage_metrics["collapsed_groups"]
+            publish_metrics["expanded_member_rows"] = stage_metrics["expanded_member_rows"]
             return publish_metrics
         except Exception:
             if is_stage_created:

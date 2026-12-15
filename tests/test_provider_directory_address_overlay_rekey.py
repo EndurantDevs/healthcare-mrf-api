@@ -198,7 +198,7 @@ async def test_rekey_provider_directory_address_overlay_orchestrates_stage_and_s
 
     _patch_rekey_stage_dependencies(monkeypatch, stage_name="pd_stage_rekey", batch_relation='"mrf"."batch_cache"')
     monkeypatch.setattr(fhir.db, "status", fake_status)
-    monkeypatch.setattr(fhir.db, "scalar", AsyncMock(return_value=42))
+    monkeypatch.setattr(fhir.db, "first", AsyncMock(return_value=(42, 10, 120)))
     monkeypatch.setattr(
         fhir,
         "_materialize_address_overlay_aliases",
@@ -214,16 +214,13 @@ async def test_rekey_provider_directory_address_overlay_orchestrates_stage_and_s
     monkeypatch.setattr(
         overlay_rekey.overlay_archive, "archive_missing", AsyncMock(return_value={"staged": 1, "inserted": 1})
     )
+    hydrate_metric_by_name = {
+        "archive_premise_key_backfill_rows": 5,
+        "archive_formatted_address_backfill_rows": 0,
+        "archive_coordinate_backfill_rows": 1,
+    }
     monkeypatch.setattr(
-        fhir,
-        "_hydrate_address_overlay_stage_from_archive",
-        AsyncMock(
-            return_value={
-                "archive_premise_key_backfill_rows": 5,
-                "archive_formatted_address_backfill_rows": 0,
-                "archive_coordinate_backfill_rows": 1,
-            }
-        ),
+        fhir, "_hydrate_address_overlay_stage_from_archive", AsyncMock(return_value=hydrate_metric_by_name)
     )
     monkeypatch.setattr(fhir, "_create_address_overlay_stage_indexes", AsyncMock())
     monkeypatch.setattr(
@@ -234,6 +231,8 @@ async def test_rekey_provider_directory_address_overlay_orchestrates_stage_and_s
 
     assert publish_result["published"] is True
     assert publish_result["rows"] == 42
+    assert publish_result["collapsed_groups"] == 10
+    assert publish_result["expanded_member_rows"] == 120
     assert publish_result["inserted"] == 42
     assert publish_result["copied_existing"] == 0
     assert publish_result["address_alias_generation"] == 4
@@ -246,6 +245,14 @@ async def test_rekey_provider_directory_address_overlay_orchestrates_stage_and_s
     assert any(stmt.startswith('CREATE UNLOGGED TABLE "mrf"."pd_stage_rekey"') for stmt in executed_statements)
     assert any(stmt.startswith('INSERT INTO "mrf"."pd_stage_rekey"') for stmt in executed_statements)
     assert any(stmt == 'ANALYZE "mrf"."pd_stage_rekey";' for stmt in executed_statements)
+
+
+@pytest.mark.asyncio
+async def test_rekey_stage_counts_defaults_to_zeros_when_query_returns_none(monkeypatch):
+    """_rekey_stage_counts returns zero counts when the aggregate query yields no row."""
+    monkeypatch.setattr(fhir.db, "first", AsyncMock(return_value=None))
+    counts = await overlay_rekey._rekey_stage_counts(fhir, '"mrf"."pd_stage_rekey"')
+    assert counts == overlay_rekey._RekeyStageCounts(stage_rows=0, collapsed_groups=0, expanded_member_rows=0)
 
 
 @pytest.mark.asyncio
