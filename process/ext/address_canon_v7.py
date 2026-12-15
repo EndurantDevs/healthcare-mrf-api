@@ -152,11 +152,11 @@ FLOOR_VALUE_V7_PATTERN = "|".join(
 UNIT_VALUE_CORE_PATTERN = (
     r"(?:[a-z]\s+[0-9]{1,5}[a-z]?"
     r"|[a-z0-9][a-z0-9-]*(?:\s*[/&]\s*[a-z0-9-]+)?"
-    r"(?:\s+(?:northeast|northwest|southeast|southwest|north|south|east|west|ne|nw|se|sw|[a-z0-9]))?)"
+    r"(?:\s+(?:northeast|northwest|southeast|southwest|north|south|east|west|ne|nw|se|sw|[a-z]))?)"
 )
 UNIT_GLUED_VALUE_PATTERN = (
     r"[0-9][a-z0-9-]*(?:\s*[/&]\s*[a-z0-9-]+)?"
-    r"(?:\s+(?:northeast|northwest|southeast|southwest|north|south|east|west|ne|nw|se|sw|[a-z0-9]))?"
+    r"(?:\s+(?:northeast|northwest|southeast|southwest|north|south|east|west|ne|nw|se|sw|[a-z]))?"
 )
 UNIT_BODY_PATTERN = (
     rf"(?:(#)\s*({UNIT_VALUE_CORE_PATTERN})"
@@ -219,21 +219,21 @@ def strip_unit_leading_zeros(cleaned_value: str) -> str:
 
 
 def floor_value_norm_v7(raw_value: str | None) -> str:
-    """Normalize a floor designator value, supporting ground/gnd and guarding 4+ digits."""
-    cleaned = re.sub(r"[^a-z0-9]", "", fold_address_text(raw_value))
-    if not cleaned:
+    """Normalize a single floor designator value, rejecting internal spaces or separators."""
+    trimmed = re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", fold_address_text(raw_value))
+    if not trimmed or re.search(r"[^a-z0-9]", trimmed):
         return ""
-    if cleaned in {"ground", "gnd"}:
+    if trimmed in {"ground", "gnd"}:
         return "g"
-    numeric = NUMERIC_ORDINAL_V7_RE.match(cleaned)
+    numeric = NUMERIC_ORDINAL_V7_RE.match(trimmed)
     if numeric:
         digits = numeric.group(1)
         return digits if len(digits) <= 3 else ""
-    pure_digits = re.match(r"^0*([1-9][0-9]*)$", cleaned)
+    pure_digits = re.match(r"^0*([1-9][0-9]*)$", trimmed)
     if pure_digits:
         digits = pure_digits.group(1)
         return digits if len(digits) <= 3 else ""
-    return ORDINAL_WORD_MAP.get(cleaned, "")
+    return ORDINAL_WORD_MAP.get(trimmed, "")
 
 
 def _unit_prefix_v7(raw_prefix: str | None) -> str | None:
@@ -244,33 +244,68 @@ def _unit_prefix_v7(raw_prefix: str | None) -> str | None:
     return PUB28_UNIT_DESIGNATOR_MAP.get(cleaned)
 
 
+def _normalize_hyphen_unit_atom(prefix: str, raw_atom: str) -> str:
+    """Normalize one hyphenated or plain unit atom, collapsing only single-unit letter-digit hyphens."""
+    segments = [seg for piece in raw_atom.split("-") if (seg := re.sub(r"[^a-z0-9]", "", piece))]
+    if not segments:
+        return ""
+    if len(segments) == 1:
+        return strip_unit_leading_zeros(segments[0])
+    if len(segments) == 2:
+        left, right = segments
+        if left.isdigit() and right.isalpha():
+            if prefix in V7_DIR_WORD_UNIT_PREFIXES and len(right) > 1 and right in DIRECTION_WORD_TO_LETTER_MAP:
+                right = DIRECTION_WORD_TO_LETTER_MAP[right]
+            return strip_unit_leading_zeros(left) + right
+        if left.isalpha() and right.isdigit():
+            return left + strip_unit_leading_zeros(right)
+    return "-".join(strip_unit_leading_zeros(seg) for seg in segments)
+
+
+def _normalize_compound_unit_core(prefix: str, raw_token: str) -> str:
+    """Normalize a space-free unit token, preserving canonical '-' across compound separators."""
+    parts = [norm for piece in re.split(r"[/&]", raw_token) if (norm := _normalize_hyphen_unit_atom(prefix, piece))]
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        single = parts[0]
+        if "-" not in single and prefix in V7_DIR_WORD_UNIT_PREFIXES and single in DIRECTION_WORD_TO_LETTER_MAP:
+            return DIRECTION_WORD_TO_LETTER_MAP[single]
+        return single
+    return "-".join(parts)
+
+
 def _normalize_single_unit_part(prefix: str, token_text: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9]", "", fold_address_text(token_text))
-    if cleaned in DIRECTION_WORD_TO_LETTER_MAP and prefix in V7_DIR_WORD_UNIT_PREFIXES:
-        cleaned = DIRECTION_WORD_TO_LETTER_MAP[cleaned]
+    cleaned = _normalize_compound_unit_core(prefix, token_text)
     if not cleaned:
         return ""
     is_allowed_letter = prefix in V7_SINGLE_LETTER_UNIT_PREFIXES and len(cleaned) == 1 and cleaned.isalpha()
     if not is_allowed_letter and cleaned in PUB28_INVALID_UNIT_VALUES:
         return ""
-    return f"{prefix}{strip_unit_leading_zeros(cleaned)}"
+    return f"{prefix}{cleaned}"
 
 
 def _normalize_two_unit_parts(prefix: str, first_raw: str, second_raw: str) -> str:
-    first = re.sub(r"[^a-z0-9]", "", fold_address_text(first_raw))
-    second = re.sub(r"[^a-z0-9]", "", fold_address_text(second_raw))
-    if re.fullmatch(r"[a-z]", first) and re.fullmatch(r"[0-9]{1,5}[a-z]?", second):
+    second_clean = re.sub(r"[^a-z0-9]", "", second_raw)
+    second_has_sep = bool(re.search(r"[/&-]", second_raw))
+    if re.fullmatch(r"[a-z]", first_raw) and re.fullmatch(r"[0-9]{1,5}[a-z]?", second_raw):
         if prefix not in V7_SPACED_UNIT_SUFFIX_PREFIXES:
             return ""
-        cleaned = first + strip_unit_leading_zeros(second)
-    elif second in DIRECTION_WORD_TO_LETTER_MAP and len(second) > 1:
+        cleaned = first_raw + strip_unit_leading_zeros(second_raw)
+    elif not second_has_sep and second_clean in DIRECTION_WORD_TO_LETTER_MAP and len(second_clean) > 1:
         if prefix not in V7_DIR_WORD_UNIT_PREFIXES:
             return ""
-        cleaned = strip_unit_leading_zeros(first) + DIRECTION_WORD_TO_LETTER_MAP[second]
-    elif re.fullmatch(r"[a-z0-9]", second):
+        core = _normalize_compound_unit_core(prefix, first_raw)
+        if not core:
+            return ""
+        cleaned = core + DIRECTION_WORD_TO_LETTER_MAP[second_clean]
+    elif not second_has_sep and re.fullmatch(r"[a-z]", second_clean):
         if prefix not in V7_SPACED_UNIT_SUFFIX_PREFIXES:
             return ""
-        cleaned = strip_unit_leading_zeros(first) + second
+        core = _normalize_compound_unit_core(prefix, first_raw)
+        if not core:
+            return ""
+        cleaned = core + second_clean
     else:
         return ""
     if not cleaned or cleaned in PUB28_INVALID_UNIT_VALUES:
@@ -283,26 +318,25 @@ def normalize_unit_value_v7(raw_prefix: str | None, raw_value: str | None) -> tu
     prefix = _unit_prefix_v7(raw_prefix)
     if not prefix:
         return "", False
-    stripped = (raw_value or "").strip()
-    if not stripped:
+    folded = fold_address_text(raw_value).strip()
+    if not folded:
         return (prefix, False) if prefix in PUB28_UNIT_NO_RANGE else ("", False)
     if prefix == "fl":
-        floor_norm = floor_value_norm_v7(stripped)
+        floor_norm = floor_value_norm_v7(folded)
         if floor_norm:
             return f"fl{floor_norm}", True
-        if re.fullmatch(r"[0-9]{4,}(?:st|nd|rd|th)?", re.sub(r"[^a-z0-9]", "", fold_address_text(stripped))):
+        outer_trimmed = re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", folded)
+        if re.fullmatch(r"[0-9]{4,}(?:st|nd|rd|th)?", outer_trimmed):
             return "", False
-    parts = stripped.split()
+    compact = re.sub(r"\s*([/&])\s*", r"\1", folded)
+    parts = compact.split()
     if len(parts) == 1:
         unit = _normalize_single_unit_part(prefix, parts[0])
         return (unit, bool(unit))
-    if len(parts) == 2 and parts[0] not in {"/", "&"} and parts[1] not in {"/", "&"}:
+    if len(parts) == 2:
         unit = _normalize_two_unit_parts(prefix, parts[0], parts[1])
         return (unit, bool(unit))
-    cleaned = re.sub(r"[^a-z0-9]", "", fold_address_text(stripped))
-    if not cleaned or cleaned in PUB28_INVALID_UNIT_VALUES:
-        return "", False
-    return f"{prefix}{cleaned}", True
+    return "", False
 
 
 def parse_unit_regex_match(matched: re.Match[str], *, has_lead_group: bool) -> tuple[str, bool]:

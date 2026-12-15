@@ -267,9 +267,13 @@ IMMUTABLE
 PARALLEL SAFE
 AS $$
     WITH cleaned AS (
-        SELECT regexp_replace(lower(COALESCE(value, '')), '[^a-z0-9]', '', 'g') AS v
+        SELECT regexp_replace(
+            translate(COALESCE(value, ''), {fold_from_lit}, {fold_to_lit}),
+            '^[^a-z0-9]+|[^a-z0-9]+$', '', 'g'
+        ) AS v
     )
     SELECT CASE
+        WHEN v = '' OR v ~ '[^a-z0-9]' THEN NULL
         WHEN v IN ('ground', 'gnd') THEN 'g'
         WHEN v ~ '^0*[1-9][0-9]*(st|nd|rd|th)$'
              AND length(regexp_replace(v, '^0*([1-9][0-9]*)(st|nd|rd|th)$', '\1')) <= 3

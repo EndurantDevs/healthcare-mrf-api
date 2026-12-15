@@ -234,32 +234,112 @@ pub(super) fn strip_unit_leading_zeros(cleaned: &str) -> String {
 }
 
 pub(super) fn floor_value_norm_v7(value: &str) -> Option<String> {
-    let cleaned = ascii_alnum_lower(value);
-    if cleaned.is_empty() {
+    let folded = fold_address_text(value);
+    let trimmed = folded.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    if matches!(cleaned.as_str(), "ground" | "gnd") {
+    if matches!(trimmed, "ground" | "gnd") {
         return Some("g".to_string());
     }
-    if let Some(num) = numeric_ordinal_value(&cleaned) {
+    if let Some(num) = numeric_ordinal_value(trimmed) {
         return (num.len() <= 3).then_some(num);
     }
-    if cleaned.bytes().all(|b| b.is_ascii_digit()) {
-        let trimmed = cleaned.trim_start_matches('0');
-        return (!trimmed.is_empty() && trimmed.len() <= 3).then(|| trimmed.to_string());
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let digits = trimmed.trim_start_matches('0');
+        return (!digits.is_empty() && digits.len() <= 3).then(|| digits.to_string());
     }
-    ordinal_word_value(&cleaned).map(str::to_string)
+    ordinal_word_value(trimmed).map(str::to_string)
+}
+
+fn normalize_hyphen_unit_atom(prefix: &str, raw_atom: &str) -> String {
+    let segments: Vec<String> = raw_atom
+        .split('-')
+        .map(ascii_alnum_lower)
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return String::new();
+    }
+    if segments.len() == 1 {
+        return strip_unit_leading_zeros(&segments[0]);
+    }
+    if segments.len() == 2 {
+        let left = &segments[0];
+        let right = &segments[1];
+        if left.bytes().all(|b| b.is_ascii_digit()) && right.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            let suffix = if is_dir_word_prefix_v7(prefix) && right.len() > 1 {
+                dir_word_to_letter(right).unwrap_or(right.as_str())
+            } else {
+                right.as_str()
+            };
+            return format!("{}{suffix}", strip_unit_leading_zeros(left));
+        }
+        if left.bytes().all(|b| b.is_ascii_lowercase()) && right.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{left}{}", strip_unit_leading_zeros(right));
+        }
+    }
+    segments
+        .iter()
+        .map(|seg| strip_unit_leading_zeros(seg))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn normalize_compound_unit_core(prefix: &str, token: &str) -> String {
+    let parts: Vec<String> = token
+        .split(['/', '&'])
+        .map(|piece| normalize_hyphen_unit_atom(prefix, piece))
+        .filter(|norm| !norm.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    if parts.len() == 1 {
+        let single = &parts[0];
+        if !single.contains('-')
+            && is_dir_word_prefix_v7(prefix)
+            && let Some(dir) = dir_word_to_letter(single)
+        {
+            return dir.to_string();
+        }
+        return single.clone();
+    }
+    parts.join("-")
+}
+
+fn collapse_spaces_around_compound_seps(folded: &str) -> String {
+    let mut out = String::with_capacity(folded.len());
+    let mut chars = folded.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_whitespace() {
+            let mut look = chars.clone();
+            while look.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                look.next();
+            }
+            if look.peek().is_some_and(|c| matches!(c, '/' | '&')) {
+                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    chars.next();
+                }
+                continue;
+            }
+            out.push(' ');
+        } else if matches!(ch, '/' | '&') {
+            out.push(ch);
+            while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                chars.next();
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn normalize_single_part(prefix: &str, token: &str, tbl: &Pub28Tables) -> String {
-    let raw_clean = ascii_alnum_lower(token);
-    let cleaned = if is_dir_word_prefix_v7(prefix) {
-        dir_word_to_letter(&raw_clean)
-            .map(str::to_string)
-            .unwrap_or(raw_clean)
-    } else {
-        raw_clean
-    };
+    let cleaned = normalize_compound_unit_core(prefix, token);
     if cleaned.is_empty() {
         return String::new();
     }
@@ -269,7 +349,7 @@ fn normalize_single_part(prefix: &str, token: &str, tbl: &Pub28Tables) -> String
     if !is_single_alpha && tbl.invalid_unit_values.contains(&cleaned) {
         return String::new();
     }
-    format!("{prefix}{}", strip_unit_leading_zeros(&cleaned))
+    format!("{prefix}{cleaned}")
 }
 
 fn is_digits_1_to_5_opt_alpha(value: &str) -> bool {
@@ -286,30 +366,40 @@ fn normalize_two_parts(
     second_raw: &str,
     tbl: &Pub28Tables,
 ) -> String {
-    let first = ascii_alnum_lower(first_raw);
-    let second = ascii_alnum_lower(second_raw);
-    let cleaned = if first.len() == 1
-        && first.as_bytes()[0].is_ascii_lowercase()
-        && is_digits_1_to_5_opt_alpha(&second)
+    let second_clean = ascii_alnum_lower(second_raw);
+    let second_has_sep = second_raw.bytes().any(|b| matches!(b, b'/' | b'&' | b'-'));
+    let cleaned = if first_raw.len() == 1
+        && first_raw.as_bytes()[0].is_ascii_lowercase()
+        && is_digits_1_to_5_opt_alpha(second_raw)
     {
         if !is_spaced_suffix_prefix_v7(prefix) {
             return String::new();
         }
-        format!("{first}{}", strip_unit_leading_zeros(&second))
-    } else if second.len() > 1 && dir_word_to_letter(&second).is_some() {
+        format!("{first_raw}{}", strip_unit_leading_zeros(second_raw))
+    } else if !second_has_sep
+        && second_clean.len() > 1
+        && dir_word_to_letter(&second_clean).is_some()
+    {
         if !is_dir_word_prefix_v7(prefix) {
             return String::new();
         }
-        format!(
-            "{}{}",
-            strip_unit_leading_zeros(&first),
-            dir_word_to_letter(&second).unwrap()
-        )
-    } else if second.len() == 1 && second.as_bytes()[0].is_ascii_alphanumeric() {
+        let core = normalize_compound_unit_core(prefix, first_raw);
+        if core.is_empty() {
+            return String::new();
+        }
+        format!("{core}{}", dir_word_to_letter(&second_clean).unwrap())
+    } else if !second_has_sep
+        && second_clean.len() == 1
+        && second_clean.as_bytes()[0].is_ascii_lowercase()
+    {
         if !is_spaced_suffix_prefix_v7(prefix) {
             return String::new();
         }
-        format!("{}{second}", strip_unit_leading_zeros(&first))
+        let core = normalize_compound_unit_core(prefix, first_raw);
+        if core.is_empty() {
+            return String::new();
+        }
+        format!("{core}{second_clean}")
     } else {
         return String::new();
     };
@@ -324,7 +414,8 @@ pub(super) fn normalize_unit_value_v7(raw_prefix: &str, raw_value: &str) -> (Str
         return (String::new(), false);
     };
     let tbl = tables();
-    let trimmed = raw_value.trim();
+    let folded = fold_address_text(raw_value);
+    let trimmed = folded.trim();
     if trimmed.is_empty() {
         return if tbl.unit_no_range.contains(&prefix) {
             (prefix, false)
@@ -336,29 +427,26 @@ pub(super) fn normalize_unit_value_v7(raw_prefix: &str, raw_value: &str) -> (Str
         if let Some(floor_val) = floor_value_norm_v7(trimmed) {
             return (format!("fl{floor_val}"), true);
         }
-        let cleaned = ascii_alnum_lower(trimmed);
-        let digits = cleaned.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let rest = &cleaned[digits..];
+        let outer = trimmed.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+        let digits = outer.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let rest = &outer[digits..];
         if digits >= 4 && (rest.is_empty() || matches!(rest, "st" | "nd" | "rd" | "th")) {
             return (String::new(), false);
         }
     }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let compact = collapse_spaces_around_compound_seps(trimmed);
+    let parts: Vec<&str> = compact.split_whitespace().collect();
     if parts.len() == 1 {
         let unit = normalize_single_part(&prefix, parts[0], tbl);
         let ok = !unit.is_empty();
         return (unit, ok);
     }
-    if parts.len() == 2 && !matches!(parts[0], "/" | "&") && !matches!(parts[1], "/" | "&") {
+    if parts.len() == 2 {
         let unit = normalize_two_parts(&prefix, parts[0], parts[1], tbl);
         let ok = !unit.is_empty();
         return (unit, ok);
     }
-    let cleaned = ascii_alnum_lower(trimmed);
-    if cleaned.is_empty() || tbl.invalid_unit_values.contains(&cleaned) {
-        return (String::new(), false);
-    }
-    (format!("{prefix}{cleaned}"), true)
+    (String::new(), false)
 }
 
 fn is_trailing_unit_remainder_allowed(remainder: &str) -> bool {
@@ -429,7 +517,7 @@ fn consume_unit_value(text: &str, start: usize, require_digit_start: bool) -> Op
         {
             return Some(&text[start..dir_end]);
         }
-        if bytes[tail_ws].is_ascii_alphanumeric()
+        if bytes[tail_ws].is_ascii_lowercase()
             && is_trailing_unit_remainder_allowed(&text[tail_ws + 1..])
         {
             return Some(&text[start..tail_ws + 1]);

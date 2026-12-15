@@ -88,6 +88,7 @@ _NAMED_GENERATION_REVISIONS = (
     "20261214010000_platform_coverage_summary",
     "20261214140000_provider_directory_address_overlay_member_ids",
     "20261215010000_grant_ptg_code_dict_privileges",
+    "20261215120000_replay_address_canon_v7_compound_units",
 )
 
 
@@ -160,7 +161,7 @@ def test_projection_migration_extends_the_single_installed_head():
     script = ScriptDirectory.from_config(config)
     module = migration()
     assert module.down_revision == "20261013010000_registry_custom_history_events"
-    assert script.get_heads() == ["20261215010000_grant_ptg_code_dict_privileges"]
+    assert script.get_heads() == ["20261215120000_replay_address_canon_v7_compound_units"]
     assert (
         script.get_revision("20261119090000_cms_npd_typed_release").down_revision
         == "20261116090000_profile_capacity_logical_names"

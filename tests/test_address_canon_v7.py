@@ -144,3 +144,183 @@ def test_canon_v7_city_norm_folds_diacritics():
 def test_network_capture_contract_recaptures_all_sources_under_v7():
     assert canon.CURRENT_ADDRESS_CANON_RULESET_VERSION == 7
     assert network_fhir_typed_contract.KEPT_ADDRESS_RULESET_SOURCE_IDS == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("left_unit", "right_unit", "expected_unit"),
+    [
+        # Compound range/multi-unit separator equivalences (&, /, -)
+        ("Ste 1 & 2", "Ste 1-2", "ste1-2"),
+        ("Ste 1/2", "Ste 01 & 02", "ste1-2"),
+        ("Ste 10/12", "Ste 10-12", "ste10-12"),
+        ("Ste 10 & 12", "Ste 10& 12", "ste10-12"),
+        ("Ste 10 &12", "Ste 10-12", "ste10-12"),
+        ("Ste 331&332", "Ste 331-332", "ste331-332"),
+        ("Ste 331/332", "Ste 331-332", "ste331-332"),
+        ("Ste A & B", "Ste A-B", "stea-b"),
+        ("Ste A/B", "Ste A-B", "stea-b"),
+        ("Ste 1A-2B", "Ste 1A & 2B", "ste1a-2b"),
+        ("Ste 1-A & 2-B", "Ste 1A/2B", "ste1a-2b"),
+        ("Ste 10-12 North", "Ste 10/12 N", "ste10-12n"),
+        ("Ste 10 & 12 N", "Ste 10-12 North", "ste10-12n"),
+        ("Fl 1 & 2", "Fl 1-2", "fl1-2"),
+        ("Fl 1/2", "Fl 1-2", "fl1-2"),
+        ("Fl 10 & 20", "Fl 10-20", "fl10-20"),
+        # Single-unit opposite-class hyphen / space equivalences remain unified
+        ("Ste 1-A", "Ste 1A", "ste1a"),
+        ("Ste 1 A", "Ste 1A", "ste1a"),
+        ("Ste A-1", "Ste A1", "stea1"),
+        ("Ste A 1", "Ste A1", "stea1"),
+        ("Ste B-200", "Ste B200", "steb200"),
+        ("Ste B 200", "Ste B200", "steb200"),
+        ("Ste 200-AB", "Ste 200AB", "ste200ab"),
+        ("Ste AB-012", "Ste AB12", "steab12"),
+        ("Ste 100-North", "Ste 100N", "ste100n"),
+        ("Ste 0100-A", "Ste 100A", "ste100a"),
+    ],
+)
+def test_canon_v7_compound_unit_positive_equivalences(left_unit, right_unit, expected_unit):
+    """Equivalent compound separators and single-unit letter-digit hyphens unify canonically."""
+    assert canon.unit_norm("100 Main St", left_unit) == expected_unit
+    assert canon.unit_norm("100 Main St", right_unit) == expected_unit
+    assert _id_key("100 Main St", left_unit) == _id_key("100 Main St", right_unit)
+
+
+@pytest.mark.parametrize(
+    ("left_unit", "right_unit"),
+    [
+        # Separated compound ranges must never merge with concatenated single units
+        ("Ste 1 & 2", "Ste 12"),
+        ("Ste 1/2", "Ste 12"),
+        ("Ste 1-2", "Ste 12"),
+        ("Ste 10/12", "Ste 1012"),
+        ("Ste 10-12", "Ste 1012"),
+        ("Ste 10 & 12", "Ste 1012"),
+        ("Ste A & B", "Ste AB"),
+        ("Ste A/B", "Ste AB"),
+        ("Ste A-B", "Ste AB"),
+        ("Ste 1A-2B", "Ste 1A2B"),
+        ("Ste 100A-100B", "Ste 100A100B"),
+        ("Ste 10-12 North", "Ste 1012 North"),
+        ("Rm 14-106", "Rm 14106"),
+        ("Ste 0-100", "Ste 100"),
+        ("Ste 2-8/2-9", "Ste 2829"),
+        ("Fl 1 & 2", "Fl 12"),
+        ("Fl 1/2", "Fl 12"),
+        ("Fl 1-2", "Fl 12"),
+        # Space-separated digits must never concatenate into one unit number
+        ("Ste 1 2", "Ste 12"),
+        ("Fl 1 2", "Fl 12"),
+        ("Bldg 3 4", "Bldg 34"),
+        ("Apt 3 5", "Apt 35"),
+        ("Medical Plaza Bldg 3 4", "Medical Plaza Bldg 34"),
+    ],
+)
+def test_canon_v7_compound_unit_negative_non_merges(left_unit, right_unit):
+    """Compound units and space-separated digits never false-merge with concatenated unit numbers."""
+    assert _id_key("100 Main St", left_unit) != _id_key("100 Main St", right_unit)
+
+
+COMPOUND_UNIT_PARITY_CASES = (
+    ("100 Main St", "Ste 1 & 2"),
+    ("100 Main St", "Ste 1/2"),
+    ("100 Main St", "Ste 1-2"),
+    ("100 Main St", "Ste 01 & 02"),
+    ("100 Main St", "Ste 12"),
+    ("100 Main St", "Ste 10/12"),
+    ("100 Main St", "Ste 10-12"),
+    ("100 Main St", "Ste 10& 12"),
+    ("100 Main St", "Ste 1012"),
+    ("100 Main St", "Ste A & B"),
+    ("100 Main St", "Ste A/B"),
+    ("100 Main St", "Ste A-B"),
+    ("100 Main St", "Ste AB"),
+    ("100 Main St", "Ste 1A-2B"),
+    ("100 Main St", "Ste 1-A & 2-B"),
+    ("100 Main St", "Ste 1A2B"),
+    ("100 Main St", "Ste 10-12 North"),
+    ("100 Main St", "Ste 10/12 N"),
+    ("100 Main St", "Ste 10 & 12 N"),
+    ("100 Main St", "Ste 1012 North"),
+    ("100 Main St", "Ste 1-A"),
+    ("100 Main St", "Ste 1A"),
+    ("100 Main St", "Ste 1 A"),
+    ("100 Main St", "Ste B-200"),
+    ("100 Main St", "Ste B200"),
+    ("100 Main St", "Ste B 200"),
+    ("100 Main St", "Ste 200-AB"),
+    ("100 Main St", "Ste 100-North"),
+    ("100 Main St", "Rm 14-106"),
+    ("100 Main St", "Rm 14106"),
+    ("100 Main St", "Ste 2-8/2-9"),
+    ("100 Main St", "Ste 1 2"),
+    ("100 Main St", "Fl 1 2"),
+    ("100 Main St", "Fl 12"),
+    ("100 Main St", "Fl 1 & 2"),
+    ("100 Main St", "Fl 1/2"),
+    ("100 Main St", "Fl 1-2"),
+    ("100 Main St", "Fl 10 & 20"),
+    ("100 Main St", "Bldg 3 4"),
+    ("100 Main St", "Bldg 34"),
+    ("100 Main St", "Apt 3 5"),
+    ("100 Main St", "Apt 35"),
+    ("100 Main St Ste 1 & 2", ""),
+    ("100 Main St Ste 10/12", ""),
+    ("100 Main St", "Medical Plaza Ste 1 & 2"),
+)
+
+
+@pytest.mark.asyncio
+async def test_canon_v7_compound_units_python_sql_parity_in_postgres(monkeypatch):
+    """PostgreSQL canonical functions match Python byte-for-byte on compound-unit positive and negative cases."""
+    from tests.provider_directory_profile_delta_test_support import _delta_database
+    from tests.test_provider_directory_practitioner_address_overlay_db import _install_canonical_functions
+
+    async with _delta_database(monkeypatch) as (database, schema):
+        await _install_canonical_functions(database, schema)
+        for line1, line2 in COMPOUND_UNIT_PARITY_CASES:
+            sql_entry = await database.first(
+                f"SELECT {schema}.addr_unit_norm_v1(:l1, :l2), "
+                f"{schema}.addr_identity_key_v1(:l1, :l2, 'Austin', 'TX', '78701', 'US')",
+                l1=line1,
+                l2=line2,
+            )
+            assert sql_entry is not None
+            assert sql_entry[0] == canon.unit_norm(line1, line2), f"unit_norm mismatch for {(line1, line2)}"
+            assert sql_entry[1] == _id_key(line1, line2), f"identity_key mismatch for {(line1, line2)}"
+
+
+@pytest.mark.asyncio
+async def test_replay_compound_units_migration_verifies_sql_functions_in_postgres(monkeypatch):
+    """Replay migration upgrades canonical SQL functions and passes its post-replay check."""
+    import importlib.util
+    from pathlib import Path
+
+    from alembic import op
+    from tests.provider_directory_profile_delta_test_support import _delta_database
+
+    migration_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "20261215120000_replay_address_canon_v7_compound_units.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_replay_v7_compound_units", migration_path)
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    foundation = migration._migration_module(
+        "20260611100000_address_canonical_foundation.py",
+        "_test_replay_foundation_v7_compound",
+    )
+    async with _delta_database(monkeypatch) as (database, schema):
+        monkeypatch.setenv("DB_SCHEMA", schema)
+        async with database.engine.begin() as conn:
+
+            def _run_upgrade(sync_conn):
+                monkeypatch.setattr(op, "get_bind", lambda: sync_conn)
+                migration.upgrade()
+                assert migration._is_compound_unit_fix_current(sync_conn, foundation, schema) is True
+
+            await conn.run_sync(_run_upgrade)
+        assert migration.downgrade() is None

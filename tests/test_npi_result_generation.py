@@ -197,6 +197,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261214010000_platform_coverage_summary",
     "20261214140000_provider_directory_address_overlay_member_ids",
     "20261215010000_grant_ptg_code_dict_privileges",
+    "20261215120000_replay_address_canon_v7_compound_units",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",
