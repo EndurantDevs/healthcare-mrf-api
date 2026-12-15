@@ -230,11 +230,15 @@ async def _candidate_tables(database, schema):
         "INSERT INTO {schema}.provider_directory_dataset_resource VALUES "
         "('incumbent','Location','old'), ('candidate','Location','new'), ('retained','Location','other')",
         "CREATE TABLE {schema}.provider_directory_address_overlay "
-        "(source_id varchar, last_seen_run_id varchar, resource_type varchar, resource_id varchar, npi bigint)",
+        "(source_record_id varchar, source_id varchar, last_seen_run_id varchar, "
+        "resource_type varchar, resource_id varchar, npi bigint, member_record_ids varchar[])",
         "CREATE TABLE {schema}.prepared_overlay (LIKE {schema}.provider_directory_address_overlay)",
-        "INSERT INTO {schema}.provider_directory_address_overlay VALUES ('directory','old-run','Location','old',1000000000)",
-        "INSERT INTO {schema}.prepared_overlay VALUES ('directory','new-run','Location','new',1000000000), "
-        "('directory','new-run','Location','unbound',1000000000), ('other','other-run','Location','other',1000000001)",
+        "INSERT INTO {schema}.provider_directory_address_overlay VALUES "
+        "('provider_directory_fhir:loc:directory:old:1','directory','old-run','Location','old',1000000000,NULL)",
+        "INSERT INTO {schema}.prepared_overlay VALUES "
+        "('provider_directory_fhir:loc:directory:new:1','directory','new-run','Location','new',1000000000,NULL), "
+        "('provider_directory_fhir:loc:directory:unbound:1','directory','new-run','Location','unbound',1000000000,NULL), "
+        "('provider_directory_fhir:loc:other:other:1','other','other-run','Location','other',1000000001,NULL)",
         "CREATE INDEX prepared_scope_idx ON {schema}.prepared_overlay (source_id,last_seen_run_id,resource_type,resource_id)",
     ]
     for statement in statements:

@@ -759,7 +759,8 @@ def _is_ordinary_overlay_launch(params_by_name):
     """Recognize closed ordinary overlay followup or rekey jobs without source credentials."""
     if not isinstance(params_by_name, dict):
         return False
-    if params_by_name.get("publish_artifacts_targets") == "address_overlay_rekey":
+    artifact_target = params_by_name.get("publish_artifacts_targets")
+    if type(artifact_target) is str and artifact_target in {"address_overlay_rekey", "address_overlay_compact"}:
         from process.provider_directory_address_overlay_rekey import is_ordinary_overlay_rekey_request
 
         if not is_ordinary_overlay_rekey_request(params_by_name):

@@ -44,7 +44,9 @@ async def _create_tables(database, schema):
         published_at="timestamp",
     )
     columns = ",".join(f"{field} {types_by_field.get(field, 'varchar')}" for field in projection._FIELDS)
-    await database.status(f'CREATE TABLE "{schema}".provider_directory_address_overlay({columns})')
+    await database.status(
+        f'CREATE TABLE "{schema}".provider_directory_address_overlay({columns},member_record_ids varchar[])'
+    )
     await database.status(
         f'CREATE INDEX ON "{schema}".provider_directory_address_overlay(source_id,last_seen_run_id,resource_type,resource_id)'
     )

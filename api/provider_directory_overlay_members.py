@@ -307,6 +307,147 @@ def has_cached_overlay_member_column(
     return True
 
 
+@dataclass(frozen=True)
+class MatchCandidateRunner:
+    """Query builder and database callbacks for match-candidate phone fallback."""
+
+    overlay_cache_key: str
+    fallback_columns: Any
+    resolve_columns: Callable[..., Any]
+    build_query: Callable[..., tuple[Any, dict[str, Any]]]
+    match_clinicians: Callable[..., Any]
+    execute_query: Callable[..., Any]
+
+
+def is_cached_overlay_member_column_present(
+    overlay_cache_key: str,
+    session: Any,
+    fallback_columns: Any,
+    resolve_columns: Any,
+) -> bool:
+    """Check cached overlay column metadata without issuing an extra catalog query."""
+    if not has_cached_overlay_member_column(overlay_cache_key, session):
+        return False
+    overlay_columns = resolve_columns(overlay_cache_key, session, reader_metadata_get, fallback_columns)
+    return (not overlay_columns) or (OVERLAY_MEMBER_COLUMN in overlay_columns)
+
+
+def make_list_phone_filter(
+    base_filter_by_name: dict[str, Any],
+    *,
+    is_phone_query: bool,
+    overlay_cache_key: str,
+    fallback_columns: Any,
+    resolve_columns: Any,
+    session: Any = None,
+) -> tuple[dict[str, Any], Callable[[Callable[[], Any]], Any]]:
+    """Build list_providers phone filter state and its 42703 fallback query runner."""
+    phone_filter_by_name = {
+        **base_filter_by_name,
+        "has_member_record_ids": is_cached_overlay_member_column_present(
+            overlay_cache_key,
+            session,
+            fallback_columns,
+            resolve_columns,
+        ),
+    }
+    runner = make_phone_query_runner(
+        is_phone_query=is_phone_query,
+        overlay_cache_key=overlay_cache_key,
+        state_by_name=phone_filter_by_name,
+        flag_key="has_member_record_ids",
+        session=session,
+    )
+    return phone_filter_by_name, runner
+
+
+def make_phone_query_runner(
+    *,
+    is_phone_query: bool,
+    overlay_cache_key: str,
+    state_by_name: dict[str, Any],
+    flag_key: str,
+    session: Any = None,
+) -> Callable[[Callable[[], Any]], Any]:
+    """Return an async runner that retries phone-filter SQL without member_record_ids on 42703."""
+
+    async def _run(run_attempt: Callable[[], Any]) -> Any:
+        if not is_phone_query:
+            return await run_attempt()
+        return await retry_without_overlay_member_column(
+            run_attempt,
+            overlay_cache_key=overlay_cache_key,
+            state_by_name=state_by_name,
+            flag_key=flag_key,
+            session=session,
+        )
+
+    return _run
+
+
+async def execute_match_candidates_with_overlay_fallback(
+    params_by_name: dict[str, Any],
+    runner: MatchCandidateRunner,
+    *,
+    session: Any = None,
+) -> tuple[Any, Any]:
+    """Execute match-candidate lookup with cached overlay column detection and 42703 phone retry."""
+    active_param_by_name = dict(params_by_name)
+    has_phone = bool(active_param_by_name.get("phone_digits"))
+    if has_phone and "_has_overlay_member_record_ids" not in active_param_by_name:
+        active_param_by_name["_has_overlay_member_record_ids"] = is_cached_overlay_member_column_present(
+            runner.overlay_cache_key,
+            session,
+            runner.fallback_columns,
+            runner.resolve_columns,
+        )
+
+    async def _attempt() -> tuple[Any, Any]:
+        if active_param_by_name.get("clinician_name") is not None:
+            scan, bindings = runner.build_query(active_param_by_name, name_page=True)
+            rules_by_npi = await runner.match_clinicians(
+                active_param_by_name, scan, bindings, session, runner.execute_query
+            )
+            if not rules_by_npi:
+                return None, rules_by_npi
+            query, query_params = runner.build_query(active_param_by_name, matched_npis=rules_by_npi)
+            return await runner.execute_query(query, query_params, session), rules_by_npi
+        query, query_params = runner.build_query(active_param_by_name)
+        return await runner.execute_query(query, query_params, session), None
+
+    run_attempt = make_phone_query_runner(
+        is_phone_query=has_phone,
+        overlay_cache_key=runner.overlay_cache_key,
+        state_by_name=active_param_by_name,
+        flag_key="_has_overlay_member_record_ids",
+        session=session,
+    )
+    return await run_attempt(_attempt)
+
+
+async def retry_without_overlay_member_column(
+    run_attempt: Callable[[], Any],
+    *,
+    overlay_cache_key: str,
+    state_by_name: dict[str, Any],
+    flag_key: str,
+    session: Any = None,
+) -> Any:
+    """Retry a phone-filter query once without member_record_ids on SQLSTATE 42703."""
+    attempted_with_members = bool(state_by_name.get(flag_key, True))
+    use_savepoint = session is not None and callable(getattr(session, "begin_nested", None))
+    try:
+        async with provider_read_savepoint(session) if use_savepoint else contextlib.nullcontext():
+            return await run_attempt()
+    except Exception as exc:
+        if not attempted_with_members or not is_undefined_member_column_error(exc):
+            raise
+        mark_overlay_member_column_absent(overlay_cache_key, session)
+        state_by_name[flag_key] = False
+        async with provider_read_savepoint(session) if use_savepoint else contextlib.nullcontext():
+            return await run_attempt()
+
+
 def mark_overlay_member_column_absent(overlay_cache_key: str, session: Any = None) -> None:
     """Cache missing member_record_ids strictly within a verified reader snapshot."""
     if _is_verified_reader_session(session):
@@ -515,8 +656,7 @@ async def expand_member_record_ids(
             if on_missing_column is not None:
                 on_missing_column()
             return {}
-        LOGGER.debug("Provider overlay member_record_ids lookup skipped: %s", exc)
-        return {}
+        raise
     members_by_representative = _parse_member_lookup_rows(lookup_result)
     expand_address_record_ids(addresses, members_by_representative)
     return members_by_representative

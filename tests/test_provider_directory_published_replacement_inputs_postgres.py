@@ -100,12 +100,13 @@ async def _desired_input(case, snapshot, monkeypatch):
     database, schema = case.database, case.schema
     monkeypatch.setattr(address._native(), "db", database)
     await database.status(
-        f"CREATE TABLE {schema}.desired_overlay(source_id text,last_seen_run_id text,resource_type text,resource_id text,npi bigint)"
+        f"CREATE TABLE {schema}.desired_overlay(source_record_id text,source_id text,last_seen_run_id text,"
+        "resource_type text,resource_id text,npi bigint,member_record_ids varchar[])"
     )
     await database.status(
         f"INSERT INTO {schema}.desired_overlay VALUES "
-        "('source_primary','root-shared','Location','location-1',1234567893),"
-        "('source_no_current','peer-root','Location','peer-location',1234567893)"
+        "('provider_directory_fhir:loc:source_primary:location-1:1','source_primary','root-shared','Location','location-1',1234567893,NULL),"
+        "('provider_directory_fhir:loc:source_no_current:peer-location:1','source_no_current','peer-root','Location','peer-location',1234567893,NULL)"
     )
     await database.status(f"CREATE TABLE {schema}.affected(entity_npi bigint)")
     await database.status(f"INSERT INTO {schema}.affected VALUES (1234567893)")

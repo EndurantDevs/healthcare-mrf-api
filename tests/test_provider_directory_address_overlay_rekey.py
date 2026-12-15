@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Verify closed ordinary routing and staged rekeying for the address overlay."""
+"""Verify closed ordinary routing, staged rekeying, and pure compaction for the address overlay."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import pytest
 from api import control_workers as workers
 from api import provider_directory_source_worker as source
 from process import provider_directory_address_overlay_rekey as overlay_rekey
+from process import provider_directory_address_overlay_verify as overlay_verify
 
 fhir = importlib.import_module("process.provider_directory_fhir")
 
@@ -32,6 +33,10 @@ def _rekey_params(**overrides):
     }
 
 
+def _compact_params(**overrides):
+    return _rekey_params(publish_artifacts_targets="address_overlay_compact", **overrides)
+
+
 def _rekey_run(**param_overrides):
     return {
         "run_id": RUN_ID,
@@ -46,12 +51,42 @@ def _rekey_run(**param_overrides):
     }
 
 
+def _sample_baseline(
+    *,
+    row_count: int = 120,
+    collapsed_groups: int = 0,
+    expanded_member_count: int = 120,
+    has_existing_members: bool = False,
+    null_address_key_count: int = 0,
+) -> overlay_verify.OverlayIntegrityBaseline:
+    digest = overlay_verify.OverlayIntegrityDigest(sum1="100", sum2="200", xor1=11, xor2=22)
+    return overlay_verify.OverlayIntegrityBaseline(
+        row_count=row_count,
+        collapsed_groups=collapsed_groups,
+        expanded_member_count=expanded_member_count,
+        has_existing_members=has_existing_members,
+        null_address_key_count=null_address_key_count,
+        member_id_digest=digest,
+        identity_mapping_digest=digest,
+        full_content_digest=digest,
+        max_source_updated_at="2026-12-05 00:00:00",
+    )
+
+
 def test_is_ordinary_overlay_rekey_request_accepts_only_closed_contract():
-    """Accept exact closed params and reject type coercion or extra fields."""
+    """Accept exact closed rekey and compact params and reject type coercion or extra fields."""
     assert overlay_rekey.is_ordinary_overlay_rekey_request(_rekey_params()) is True
+    assert overlay_rekey.is_ordinary_overlay_rekey_request(_compact_params()) is True
     assert (
         overlay_rekey.is_ordinary_overlay_rekey_request(
             _rekey_params(test_mode=False, run_id=RUN_ID, retry_of_run_id=None),
+            allow_runtime_keys=True,
+        )
+        is True
+    )
+    assert (
+        overlay_rekey.is_ordinary_overlay_rekey_request(
+            _compact_params(test_mode=False, run_id=RUN_ID, retry_of_run_id=None),
             allow_runtime_keys=True,
         )
         is True
@@ -76,12 +111,13 @@ def test_is_ordinary_overlay_rekey_request_accepts_only_closed_contract():
     )
 
 
+@pytest.mark.parametrize("target", ["address_overlay_rekey", "address_overlay_compact"])
 @pytest.mark.asyncio
-async def test_admit_overlay_rekey_routes_to_ordinary_worker(monkeypatch):
-    """Overlay rekeying requires no source image and routes to the ordinary worker."""
+async def test_admit_overlay_rekey_and_compact_route_to_ordinary_worker(monkeypatch, target):
+    """Overlay rekeying and compaction require no source image and route to the ordinary worker."""
     monkeypatch.delenv(source.IMAGE_ENV, raising=False)
     monkeypatch.delenv(source.REFERENCE_IMAGE_ENV, raising=False)
-    admitted = _rekey_run()
+    admitted = _rekey_run(publish_artifacts_targets=target)
     request = workers._AdmittedWorkerRequest(run_id=RUN_ID, importer="provider-directory-fhir")
     workers._bind_admitted_job(request, admitted)
     assert await workers._admit_source_worker_launches(request, admitted) is None
@@ -152,12 +188,86 @@ def test_rekey_stage_insert_sql_without_native_batch_or_archive():
     assert '"mrf".addr_key_v1(' in sql
 
 
+def test_compact_stage_create_sql_preserves_incumbent_fields_without_recomputing():
+    """Pure compaction creates a logged stage directly from incumbent canonical columns."""
+    sql = overlay_rekey.compact_stage_create_sql(
+        fhir,
+        '"mrf"."stage_compact"',
+        '"mrf"."provider_directory_address_overlay"',
+        has_existing_members=False,
+    )
+    assert sql.startswith('CREATE TABLE "mrf"."stage_compact" AS SELECT ')
+    assert "CREATE UNLOGGED TABLE" not in sql
+    assert "addr_key_v1" not in sql
+    assert "address_archive_v2" not in sql
+    assert "address_alias_v1" not in sql
+    assert "batch_fields" not in sql
+    assert "CROSS JOIN LATERAL unnest" not in sql
+    assert "src.premise_key" in sql
+    assert "ARRAY_AGG(src.source_record_id) AS raw_members" in sql
+    assert "ARRAY(SELECT m FROM unnest(grouped.raw_members) AS m ORDER BY m)::varchar[]" in sql
+    assert "NULLIF(split_part(src.source_record_id, ':', 4), '') IS DISTINCT FROM src.resource_id" in sql
+
+
 @dataclass(frozen=True)
 class _FakeFence:
     alias_generation: int | None = None
+    rollback_relation: str | None = None
 
 
-def _patch_rekey_stage_dependencies(monkeypatch, *, stage_name: str, batch_relation: str | None):
+def _patch_verify_dependencies(monkeypatch) -> None:
+    """Stub baseline, grant, storage, and lossless verification helpers for unit tests."""
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "capture_overlay_integrity_baseline",
+        AsyncMock(return_value=_sample_baseline()),
+    )
+    monkeypatch.setattr(overlay_rekey.overlay_verify, "preserve_overlay_stage_grants", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "relation_storage_bytes",
+        AsyncMock(return_value={"table_bytes": 1000, "indexes_bytes": 500, "total_bytes": 1500}),
+    )
+    staged_baseline = _sample_baseline(
+        row_count=42, collapsed_groups=10, expanded_member_count=120, has_existing_members=True
+    )
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "verify_overlay_stage_lossless",
+        AsyncMock(
+            return_value=(
+                staged_baseline,
+                {
+                    "verified": True,
+                    "strict_content": False,
+                    "incumbent_rows": 120,
+                    "candidate_rows": 42,
+                    "collapsed_groups": 10,
+                    "expanded_member_rows": 120,
+                },
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "verify_collapsed_sample_against_rollback",
+        AsyncMock(return_value={"sampled_collapsed_groups": 10, "member_mismatches": 0, "timestamp_mismatches": 0}),
+    )
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "capture_incumbent_alias_generation",
+        AsyncMock(return_value=4),
+    )
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "verify_post_swap_against_rollback",
+        AsyncMock(return_value={"verified": True, "sample_check": {"verified_pre_cutover": True}}),
+    )
+
+
+def _patch_rekey_stage_dependencies(monkeypatch, *, stage_name: str, batch_relation: str | None) -> None:
+    """Stub database, scope, and artifact build guard dependencies for overlay rekey unit tests."""
+
     @asynccontextmanager
     async def fake_build_guard(_schema, _table):
         yield _FakeFence()
@@ -170,55 +280,44 @@ def _patch_rekey_stage_dependencies(monkeypatch, *, stage_name: str, batch_relat
     async def fake_batch_scope(_fhir, _schema, _run_id, _target_ref, _cancel):
         yield batch_relation
 
+    @asynccontextmanager
+    async def fake_transaction():
+        yield
+
     monkeypatch.setattr(fhir, "_has_address_canon_functions", AsyncMock(return_value=True))
     monkeypatch.setattr(fhir, "_is_table_present", AsyncMock(return_value=True))
     monkeypatch.setattr(fhir, "_ensure_provider_directory_address_overlay_table", AsyncMock())
     monkeypatch.setattr(fhir, "_provider_directory_artifact_build_guard", fake_build_guard)
     monkeypatch.setattr(fhir, "_address_alias_generation", AsyncMock(return_value=4))
+    monkeypatch.setattr(fhir, "_address_alias_artifact_generation", AsyncMock(return_value=4))
     monkeypatch.setattr(fhir, "_address_overlay_stage_table_name", lambda _run_id=None: stage_name)
     monkeypatch.setattr(
-        fhir,
-        "_cleanup_orphan_address_overlay_stages",
-        AsyncMock(return_value={"scanned": 0, "removed": 0}),
+        fhir, "_cleanup_orphan_address_overlay_stages", AsyncMock(return_value={"scanned": 0, "removed": 0})
     )
     monkeypatch.setattr(overlay_rekey.overlay_batch, "archive_scope", fake_archive_scope)
     monkeypatch.setattr(overlay_rekey, "_rekey_batch_scope", fake_batch_scope)
+    monkeypatch.setattr(fhir.db, "transaction", fake_transaction)
+    monkeypatch.setattr(fhir.db, "scalar", AsyncMock(return_value=False))
     monkeypatch.setattr(fhir, "_normalize_address_overlay_stage_countries", AsyncMock(return_value=0))
+    _patch_verify_dependencies(monkeypatch)
 
 
-@pytest.mark.asyncio
-async def test_rekey_provider_directory_address_overlay_orchestrates_stage_and_swap(monkeypatch):
-    """Rekey creates an unlogged stage, rekeys, applies aliases, indexes, and swaps atomically."""
-    executed_statements: list[str] = []
-    swapped_stages: list[tuple] = []
-
-    async def fake_status(statement, **_kwargs):
-        executed_statements.append(statement)
-        return "INSERT 0 42" if statement.startswith("INSERT INTO ") else "OK"
-
-    _patch_rekey_stage_dependencies(monkeypatch, stage_name="pd_stage_rekey", batch_relation='"mrf"."batch_cache"')
-    monkeypatch.setattr(fhir.db, "status", fake_status)
-    monkeypatch.setattr(fhir.db, "first", AsyncMock(return_value=(42, 10, 120)))
-    monkeypatch.setattr(
-        fhir,
-        "_materialize_address_overlay_aliases",
-        AsyncMock(
-            return_value={
-                "address_alias_generation": 4,
-                "alias_candidates": 5,
-                "aliases_materialized": 5,
-                "alias_residual_source_keys": 0,
-            }
-        ),
-    )
-    monkeypatch.setattr(
-        overlay_rekey.overlay_archive, "archive_missing", AsyncMock(return_value={"staged": 1, "inserted": 1})
-    )
+def _patch_rekey_stage_post_ctas(monkeypatch, swapped_stages: list[tuple]) -> None:
+    alias_metric_by_name = {
+        "address_alias_generation": 4,
+        "alias_candidates": 5,
+        "aliases_materialized": 5,
+        "alias_residual_source_keys": 0,
+    }
     hydrate_metric_by_name = {
         "archive_premise_key_backfill_rows": 5,
         "archive_formatted_address_backfill_rows": 0,
         "archive_coordinate_backfill_rows": 1,
     }
+    monkeypatch.setattr(fhir, "_materialize_address_overlay_aliases", AsyncMock(return_value=alias_metric_by_name))
+    monkeypatch.setattr(
+        overlay_rekey.overlay_archive, "archive_missing", AsyncMock(return_value={"staged": 1, "inserted": 1})
+    )
     monkeypatch.setattr(
         fhir, "_hydrate_address_overlay_stage_from_archive", AsyncMock(return_value=hydrate_metric_by_name)
     )
@@ -227,24 +326,114 @@ async def test_rekey_provider_directory_address_overlay_orchestrates_stage_and_s
         fhir, "_swap_address_overlay_stage", AsyncMock(side_effect=lambda *args: swapped_stages.append(args))
     )
 
+
+@pytest.mark.asyncio
+async def test_rekey_provider_directory_address_overlay_orchestrates_stage_and_swap(monkeypatch):
+    """Rekey creates a logged stage, verifies losslessly, indexes, swaps with rollback, and drops rollback."""
+    executed_statements: list[str] = []
+    swapped_stages: list[tuple] = []
+
+    async def fake_status(statement, **_kwargs):
+        executed_statements.append(statement)
+        return "SELECT 42" if statement.startswith("CREATE TABLE ") else "OK"
+
+    _patch_rekey_stage_dependencies(monkeypatch, stage_name="pd_stage_rekey", batch_relation='"mrf"."batch_cache"')
+    monkeypatch.setattr(fhir.db, "status", fake_status)
+    _patch_rekey_stage_post_ctas(monkeypatch, swapped_stages)
+
     publish_result = await overlay_rekey.rekey_provider_directory_address_overlay(fhir, "mrf", run_id=RUN_ID)
 
     assert publish_result["published"] is True
-    assert publish_result["rows"] == 42
-    assert publish_result["collapsed_groups"] == 10
-    assert publish_result["expanded_member_rows"] == 120
-    assert publish_result["inserted"] == 42
-    assert publish_result["copied_existing"] == 0
-    assert publish_result["address_alias_generation"] == 4
-    assert publish_result["aliases_materialized"] == 5
-    assert publish_result["alias_residual_source_keys"] == 0
-    assert publish_result["rekey_materializer"] == "rust"
-    assert len(swapped_stages) == 1
-    assert swapped_stages[0][1] == "pd_stage_rekey"
+    assert (publish_result["rows"], publish_result["collapsed_groups"], publish_result["expanded_member_rows"]) == (
+        42,
+        10,
+        120,
+    )
+    assert (publish_result["inserted"], publish_result["copied_existing"], publish_result["rekey_materializer"]) == (
+        42,
+        0,
+        "rust",
+    )
+    assert (
+        publish_result["address_alias_generation"],
+        publish_result["aliases_materialized"],
+        publish_result["alias_residual_source_keys"],
+    ) == (4, 5, 0)
+    assert len(swapped_stages) == 1 and swapped_stages[0][1] == "pd_stage_rekey"
     assert swapped_stages[0][4].alias_generation == 4
-    assert any(stmt.startswith('CREATE UNLOGGED TABLE "mrf"."pd_stage_rekey"') for stmt in executed_statements)
-    assert any(stmt.startswith('INSERT INTO "mrf"."pd_stage_rekey"') for stmt in executed_statements)
-    assert any(stmt == 'ANALYZE "mrf"."pd_stage_rekey";' for stmt in executed_statements)
+    rollback_name = swapped_stages[0][4].rollback_relation
+    assert rollback_name is not None and rollback_name.startswith("pd_addr_overlay_rb_")
+    assert set(overlay_rekey._REKEY_CTAS_SESSION_SETTINGS).issubset(executed_statements)
+    assert any(stmt.startswith('CREATE TABLE "mrf"."pd_stage_rekey" AS SELECT ') for stmt in executed_statements)
+    assert any(stmt.startswith('ALTER TABLE "mrf"."pd_stage_rekey" ') for stmt in executed_statements)
+    assert 'ANALYZE "mrf"."pd_stage_rekey";' in executed_statements
+    assert f'DROP TABLE IF EXISTS "mrf"."{rollback_name}";' in executed_statements
+
+
+@pytest.mark.asyncio
+async def test_compact_guards_stale_alias_and_rolls_back_on_error(monkeypatch):
+    """Pure compaction fails closed on stale alias generation and atomically rolls back if post-swap check fails."""
+    _patch_rekey_stage_dependencies(monkeypatch, stage_name="pd_stage_compact", batch_relation=None)
+    monkeypatch.setattr(fhir, "_address_alias_artifact_generation", AsyncMock(return_value=3))
+    with pytest.raises(RuntimeError, match="address_overlay_compact_alias_generation_stale"):
+        await overlay_rekey.compact_provider_directory_address_overlay(fhir, "mrf", run_id=RUN_ID)
+
+    monkeypatch.setattr(fhir, "_address_alias_artifact_generation", AsyncMock(return_value=4))
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "capture_overlay_integrity_baseline",
+        AsyncMock(return_value=_sample_baseline(null_address_key_count=2)),
+    )
+    with pytest.raises(RuntimeError, match="address_overlay_compact_null_address_keys"):
+        await overlay_rekey.compact_provider_directory_address_overlay(fhir, "mrf", run_id=RUN_ID)
+
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify, "capture_overlay_integrity_baseline", AsyncMock(return_value=_sample_baseline())
+    )
+    monkeypatch.setattr(fhir.db, "status", AsyncMock(return_value="SELECT 42"))
+    monkeypatch.setattr(fhir, "_create_address_overlay_stage_indexes", AsyncMock())
+    monkeypatch.setattr(fhir, "_swap_address_overlay_stage", AsyncMock())
+    rollback_mock = AsyncMock()
+    monkeypatch.setattr(overlay_rekey.overlay_verify, "rollback_address_overlay_stage", rollback_mock)
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "verify_post_swap_against_rollback",
+        AsyncMock(side_effect=RuntimeError("post_swap_digest_mismatch")),
+    )
+    with pytest.raises(RuntimeError, match="post_swap_digest_mismatch"):
+        await overlay_rekey.compact_provider_directory_address_overlay(fhir, "mrf", run_id=RUN_ID)
+    rollback_mock.assert_awaited_once()
+    assert rollback_mock.await_args.args[1] == "mrf"
+    assert rollback_mock.await_args.args[2].startswith("pd_addr_overlay_rb_")
+
+
+def test_rekey_stage_create_sql_handles_legacy_and_collapsed_modes():
+    """Fast path omits CROSS JOIN LATERAL unnest when no collapsed member arrays exist yet."""
+    legacy_sql = overlay_rekey.rekey_stage_create_sql(
+        fhir,
+        "mrf",
+        '"mrf"."stage_rekey"',
+        '"mrf"."provider_directory_address_overlay"',
+        batch_relation=None,
+        archive_refs=None,
+        has_existing_members=False,
+    )
+    collapsed_sql = overlay_rekey.rekey_stage_create_sql(
+        fhir,
+        "mrf",
+        '"mrf"."stage_rekey"',
+        '"mrf"."provider_directory_address_overlay"',
+        batch_relation=None,
+        archive_refs=None,
+        has_existing_members=True,
+    )
+    assert legacy_sql.startswith('CREATE TABLE "mrf"."stage_rekey" AS SELECT ')
+    assert "CROSS JOIN LATERAL unnest" not in legacy_sql
+    assert "grouped.member_count > 1" in legacy_sql
+    assert "ARRAY_AGG(src.source_record_id) AS raw_members" in legacy_sql
+    assert "CROSS JOIN LATERAL unnest" in collapsed_sql
+    assert "ARRAY_AGG(member.member_record_id) AS raw_members" in collapsed_sql
+    assert "cardinality(dedup.members) > 1" in collapsed_sql
 
 
 @pytest.mark.asyncio
@@ -260,7 +449,7 @@ async def test_rekey_drops_stage_on_failure(monkeypatch):
     """Any failure after stage creation cleans up the unpromoted stage."""
     dropped_stage_refs: list[str] = []
     _patch_rekey_stage_dependencies(monkeypatch, stage_name="pd_stage_rekey_err", batch_relation=None)
-    monkeypatch.setattr(fhir.db, "status", AsyncMock(return_value="INSERT 0 1"))
+    monkeypatch.setattr(fhir.db, "status", AsyncMock(return_value="SELECT 1"))
     monkeypatch.setattr(
         fhir,
         "_materialize_address_overlay_aliases",
@@ -291,6 +480,16 @@ async def test_maybe_rekey_rejects_isolated_source_worker_and_malformed_params(m
         )
         is None
     )
+    assert (
+        await overlay_rekey.maybe_rekey(
+            fhir,
+            worker_context_by_key,
+            {"publish_artifacts_targets": ["address_overlay"]},
+            run_id=RUN_ID,
+        )
+        is None
+    )
+    assert source._is_ordinary_overlay_launch({"publish_artifacts_targets": ["address_overlay"]}) is False
     with pytest.raises(ValueError, match="ordinary_overlay_rekey_request_invalid"):
         await overlay_rekey.maybe_rekey(
             fhir,
@@ -304,24 +503,95 @@ async def test_maybe_rekey_rejects_isolated_source_worker_and_malformed_params(m
 
 
 @pytest.mark.asyncio
-async def test_process_provider_directory_fhir_data_dispatches_overlay_rekey(monkeypatch):
-    """process_provider_directory_fhir_data routes closed rekey tasks without acquisition setup."""
+async def test_process_provider_directory_fhir_data_dispatches_overlay_rekey_and_compact(monkeypatch):
+    """process_provider_directory_fhir_data routes closed rekey and compact tasks without acquisition setup."""
     ensure_db = AsyncMock()
     rekey_mock = AsyncMock(return_value={"published": True, "rows": 10, "address_alias_generation": 4})
+    compact_mock = AsyncMock(
+        return_value={
+            "published": True,
+            "rows": 8,
+            "operation": "address_overlay_compact",
+            "address_alias_generation": 4,
+        }
+    )
     monkeypatch.setattr(fhir, "ensure_database", ensure_db)
     monkeypatch.setattr(fhir, "_raise_if_resource_import_cancelled", AsyncMock())
     monkeypatch.setattr(overlay_rekey, "rekey_provider_directory_address_overlay", rekey_mock)
+    monkeypatch.setattr(overlay_rekey, "compact_provider_directory_address_overlay", compact_mock)
     monkeypatch.setattr(overlay_rekey.source_policy, "is_source_storage_required", lambda: False)
 
     worker_context_by_key = {"control_run_id": RUN_ID, "context": {}}
     publish_result = await fhir.process_provider_directory_fhir_data(
         worker_context_by_key, _rekey_params(test_mode=False)
     )
+    compact_result = await fhir.process_provider_directory_fhir_data(
+        worker_context_by_key, _compact_params(test_mode=False)
+    )
 
-    ensure_db.assert_awaited_once_with(False)
+    assert ensure_db.await_count == 2
     rekey_mock.assert_awaited_once()
-    assert publish_result["publish_artifacts_only"] is True
+    compact_mock.assert_awaited_once()
     assert publish_result["publish_artifacts_targets"] == ["address_overlay_rekey"]
-    assert publish_result["address_overlay"]["address_alias_generation"] == 4
-    assert worker_context_by_key["context"]["audit"] == publish_result
-    assert worker_context_by_key["context"]["run"] == 1
+    assert compact_result["publish_artifacts_targets"] == ["address_overlay_compact"]
+    assert compact_result["address_overlay"]["operation"] == "address_overlay_compact"
+    assert worker_context_by_key["context"]["audit"] == compact_result
+    assert worker_context_by_key["context"]["run"] == 2
+
+
+@pytest.mark.asyncio
+async def test_swap_recovery_handles_cancellation_post_commit_error_and_drop_warning(monkeypatch):
+    """Verify rollback on cancellation and post-commit swap error, plus non-fatal rollback drop warning."""
+    import asyncio
+
+    _patch_rekey_stage_dependencies(monkeypatch, stage_name="pd_stage_rec", batch_relation=None)
+    monkeypatch.setattr(fhir, "_create_address_overlay_stage_indexes", AsyncMock())
+    monkeypatch.setattr(fhir, "_swap_address_overlay_stage", AsyncMock())
+    rollback_mock = AsyncMock()
+    monkeypatch.setattr(overlay_rekey.overlay_verify, "rollback_address_overlay_stage", rollback_mock)
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "capture_incumbent_alias_generation",
+        AsyncMock(return_value=3),
+    )
+
+    # 1. Task cancellation during post-swap verification drains rollback and restores alias generation.
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "verify_post_swap_against_rollback",
+        AsyncMock(side_effect=asyncio.CancelledError()),
+    )
+    swap_ctx = overlay_rekey._OverlaySwapContext(
+        "mrf",
+        "pd_stage_rec",
+        '"mrf"."pd_stage_rec"',
+        '"mrf"."provider_directory_address_overlay"',
+        _FakeFence(alias_generation=4),
+        _sample_baseline(),
+        True,
+        RUN_ID,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await overlay_rekey._swap_and_verify_overlay_stage(fhir, swap_ctx)
+    rollback_mock.assert_awaited_once()
+    assert rollback_mock.await_args.kwargs["restore_alias_generation"] == 3
+
+    # 2. Post-commit error inside _swap_address_overlay_stage rolls back when rollback_relation exists.
+    rollback_mock.reset_mock()
+    monkeypatch.setattr(fhir, "_swap_address_overlay_stage", AsyncMock(side_effect=RuntimeError("post_commit_read")))
+    with pytest.raises(RuntimeError, match="post_commit_read"):
+        await overlay_rekey._swap_and_verify_overlay_stage(fhir, swap_ctx)
+    rollback_mock.assert_awaited_once()
+
+    # 3. DROP TABLE failure after verified promotion returns verified result with cleanup warning.
+    monkeypatch.setattr(fhir, "_swap_address_overlay_stage", AsyncMock())
+    monkeypatch.setattr(
+        overlay_rekey.overlay_verify,
+        "verify_post_swap_against_rollback",
+        AsyncMock(return_value={"verified": True}),
+    )
+    monkeypatch.setattr(fhir.db, "status", AsyncMock(side_effect=RuntimeError("drop_lock_timeout")))
+    report, _timings = await overlay_rekey._swap_and_verify_overlay_stage(fhir, swap_ctx)
+    assert report["verified"] is True
+    assert "drop_lock_timeout" in report["rollback_cleanup_warning"]
+    assert report["retained_rollback_relation"].startswith("pd_addr_overlay_rb_")

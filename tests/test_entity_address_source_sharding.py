@@ -267,7 +267,8 @@ async def test_full_overlay_scans_each_indexed_range_before_dataset_joins(monkey
         assert query.count(bounded) == 1
         assert query.replace(f" WHERE npi >= {low} AND npi < {high} OFFSET 0", "") == unsharded
         assert "overlay.last_seen_run_id = dataset.run_id" in query
-        assert "dataset_resource.resource_id = overlay.resource_id" in query
+        assert "unnest(COALESCE(NULLIF(overlay.member_record_ids" in query
+        assert "dataset_resource.resource_id = CASE WHEN member.source_record_id IS NOT DISTINCT FROM" in query
 
     for filters in ({"source_ids": ["WHERE source.endpoint_id IS NOT NULL"]}, {"run_id": "selected"}):
         unsharded, shards = await render(**filters)

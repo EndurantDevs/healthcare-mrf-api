@@ -188,6 +188,7 @@ async def test_affiliation_only_evidence_is_scoped_to_exact_current_id(monkeypat
         "_fetch_provider_directory_source_detail_map": AsyncMock(return_value=source_details_by_id),
         "_fetch_provider_directory_role_evidence_map": fetch_roles,
         "_fetch_provider_directory_affiliation_evidence_map": fetch_affiliations,
+        "_expand_overlay_member_record_ids": AsyncMock(return_value=None),
     }
     for function_name, replacement in replacement_map.items():
         monkeypatch.setattr(npi_module, function_name, replacement)

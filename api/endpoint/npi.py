@@ -166,14 +166,17 @@ from api.provider_directory_dataset_sql import (
     provider_directory_network_resolution_sql as _provider_directory_network_resolution_sql,
 )
 from api.provider_directory_overlay_members import (
+    MatchCandidateRunner,
     OverlayQuerySpec,
     StatusQueryRunner,
     build_provider_directory_overlay_query_sql,
     execute_geo_evidence_with_fallback,
+    execute_match_candidates_with_overlay_fallback,
     execute_overlay_query_with_fallback,
     expand_overlay_members_for_request,
     expand_record_id_list,
     fetch_location_statuses_with_fallback,
+    make_list_phone_filter,
 )
 from api.provider_geo_cursor import carried_cursor_total
 from api.provider_geo_cursor import decode_nearby_cursor as _decode_nearby_cursor
@@ -244,6 +247,7 @@ from api.provider_list_sql import (
     _resolve_network_count_or_address,
     _sql_with_ctes,
     _sql_with_prefix_ctes,
+    resolve_phone_candidates_filter,
 )
 from api.provider_office_status import MIN_BATCH_ROLES, collect_status_members, read_office_statuses
 from api.provider_profile import (
@@ -6435,6 +6439,8 @@ def _match_candidate_query(
             min_address_score=active_min_score,
             min_address_score_explicit=score_explicit,
             is_bounded=not params.get("clinician_name"),
+            has_member_record_ids=bool(params.get("_has_overlay_member_record_ids", True)),
+            schema=_runtime_db_schema(),
         )
         bound_parameter_map["candidate_limit"] = min(
             max(int(params["limit"]) * 8, 20),
@@ -6660,26 +6666,22 @@ async def _fetch_match_candidate_rows(params: dict[str, Any], *, session: Any = 
         if params_by_name.get("phone_digits") and session is not None
         else ()
     )
-    rules_by_npi = None
+    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
+    match_runner = MatchCandidateRunner(
+        overlay_cache_key=overlay_cache_key,
+        fallback_columns=_cache_get(_TABLE_COLUMNS_CACHE, overlay_cache_key),
+        resolve_columns=resolve_cached_table_columns,
+        build_query=lambda query_params, **kw: _match_candidate_query(query_params, address_table_sql, editions, **kw),
+        match_clinicians=matching_clinician_npis,
+        execute_query=_execute_match_candidate_query,
+    )
     try:
         async with asyncio.timeout(max(0.1, _MATCH_CANDIDATES_TIMEOUT_SECONDS)):
-            if params_by_name.get("clinician_name") is not None:
-                scan, bindings = _match_candidate_query(params_by_name, address_table_sql, editions, name_page=True)
-                rules_by_npi = await matching_clinician_npis(
-                    params_by_name,
-                    scan,
-                    bindings,
-                    session,
-                    _execute_match_candidate_query,
-                )
-                if not rules_by_npi:
-                    return []
-                query, query_params = _match_candidate_query(
-                    params_by_name, address_table_sql, editions, matched_npis=rules_by_npi
-                )
-            else:
-                query, query_params = _match_candidate_query(params_by_name, address_table_sql, editions)
-            candidate_query_result = await _execute_match_candidate_query(query, query_params, session)
+            candidate_query_result, rules_by_npi = await execute_match_candidates_with_overlay_fallback(
+                params_by_name, match_runner, session=session
+            )
+            if candidate_query_result is None:
+                return []
     except asyncio.TimeoutError:
         await _rollback_match_candidate_session(session)
         raise
@@ -7967,6 +7969,21 @@ async def list_providers(
         )
     )
     active_min_score = min_score if (min_score and (score_explicit or has_v5_scores)) else 0
+    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
+    phone_filter_by_name, run_phone_query = make_list_phone_filter(
+        {
+            "min_address_sources": minimum,
+            "min_address_score": active_min_score,
+            "min_address_score_explicit": score_explicit,
+            "editions": editions,
+            "schema": _runtime_db_schema(),
+        },
+        is_phone_query=bool(phone_digits),
+        overlay_cache_key=overlay_cache_key,
+        fallback_columns=_cache_get(_TABLE_COLUMNS_CACHE, overlay_cache_key),
+        resolve_columns=resolve_cached_table_columns,
+        session=request_session,
+    )
     if active_min_score:
         filters_by_name["min_address_score"] = active_min_score
         has_simple_filter = True
@@ -8071,18 +8088,11 @@ async def list_providers(
         if zip_code:
             address_clauses.append(_address_zip5_filter("c", address_table_sql))
         if phone_digits:
-            phone_candidates_cte = _address_phone_candidates_cte(
-                address_table_sql,
-                min_address_sources=minimum,
-                min_address_score=active_min_score,
-                min_address_score_explicit=score_explicit,
-                is_bounded=import_context is None and native_npis is None,
-                editions=editions,
+            phone_candidates_cte, phone_candidates_join, phone_fallback = resolve_phone_candidates_filter(
+                address_table_sql, phone_filter_by_name, is_bounded=import_context is None and native_npis is None
             )
-            if phone_candidates_cte:
-                phone_candidates_join = _address_phone_candidates_join("c")
-            else:
-                address_clauses.append(_address_phone_digits_filter("c", address_table_sql))
+            if phone_fallback:
+                address_clauses.append(phone_fallback)
         if address_key:
             address_clauses.append("c.address_key = CAST(:address_key AS uuid)")
         if address_site_key:
@@ -8392,18 +8402,11 @@ async def list_providers(
         if zip_code:
             address_clauses.append(_address_zip5_filter("c", address_table_sql))
         if phone_digits:
-            phone_candidates_cte = _address_phone_candidates_cte(
-                address_table_sql,
-                editions=editions,
-                min_address_sources=minimum,
-                min_address_score=active_min_score,
-                min_address_score_explicit=score_explicit,
-                is_bounded=import_context is None and native_npis is None,
+            phone_candidates_cte, phone_candidates_join, phone_fallback = resolve_phone_candidates_filter(
+                address_table_sql, phone_filter_by_name, is_bounded=import_context is None and native_npis is None
             )
-            if phone_candidates_cte:
-                phone_candidates_join = _address_phone_candidates_join("c")
-            else:
-                address_clauses.append(_address_phone_digits_filter("c", address_table_sql))
+            if phone_fallback:
+                address_clauses.append(phone_fallback)
         if address_key:
             address_clauses.append("c.address_key = CAST(:address_key AS uuid)")
         if address_site_key:
@@ -8540,10 +8543,10 @@ async def list_providers(
             if response_format == "all" or (
                 (minimum or active_min_score) and response_format in {"full_taxonomy", "classification"}
             ):
-                return await get_classification_count_map(filters_by_name)
+                return await run_phone_query(lambda: get_classification_count_map(filters_by_name))
             if response_format in {"full_taxonomy", "classification"}:
                 return await get_formatted_count(response_format)
-        return await get_count(filters_by_name, deadline=deadline)
+        return await run_phone_query(lambda: get_count(filters_by_name, deadline=deadline))
 
     async def _bounded_count_rows():
         if import_context is not None or native_npis is not None:
@@ -8730,18 +8733,11 @@ async def list_providers(
         if zip_code:
             address_clauses.append(_address_zip5_filter("c", address_table_sql))
         if phone_digits:
-            phone_candidates_cte = _address_phone_candidates_cte(
-                address_table_sql,
-                min_address_sources=minimum,
-                min_address_score=active_min_score,
-                min_address_score_explicit=score_explicit,
-                is_bounded=page_import_context is None and native_npis is None,
-                editions=editions,
+            phone_candidates_cte, phone_candidates_join, phone_fallback = resolve_phone_candidates_filter(
+                address_table_sql, phone_filter_by_name, is_bounded=page_import_context is None and native_npis is None
             )
-            if phone_candidates_cte:
-                phone_candidates_join = _address_phone_candidates_join("c")
-            else:
-                address_clauses.append(_address_phone_digits_filter("c", address_table_sql))
+            if phone_fallback:
+                address_clauses.append(phone_fallback)
         if address_key:
             address_clauses.append("c.address_key = CAST(:address_key AS uuid)")
         if address_site_key:
@@ -9397,7 +9393,7 @@ async def list_providers(
         if not include_total:
             return None
         if import_context is not None or native_npis is not None:
-            return await get_count(filters_by_name)
+            return await run_phone_query(lambda: get_count(filters_by_name))
         if allow_inline_total and inline_name_taxonomy_total:
             return None
         if broad_name_total_deferred:
@@ -9471,7 +9467,9 @@ async def list_providers(
         raw_total = None if not include_total else await _count_with_timeout()
     elif import_context is not None or native_npis is not None:
         raw_total = await _count_with_timeout() if import_context is None else None
-        result_rows, inline_total, summary_map = await get_results(start, limit, filters_by_name)
+        result_rows, inline_total, summary_map = await run_phone_query(
+            lambda: get_results(start, limit, filters_by_name)
+        )
         raw_total = inline_total if import_context is not None else raw_total
         if raw_total is None:
             raise RuntimeError(
@@ -9482,12 +9480,12 @@ async def list_providers(
     else:
         if current_network_address_scope() is not None or request_session is not None:
             raw_total = await _count_with_timeout()
-            result_payload = await get_results(start, limit, filters_by_name)
+            result_payload = await run_phone_query(lambda: get_results(start, limit, filters_by_name))
         else:
             raw_total, result_payload = await gather_reader_calls(
                 db,
                 _count_with_timeout(),
-                get_results(start, limit, filters_by_name),
+                run_phone_query(lambda: get_results(start, limit, filters_by_name)),
             )
         result_rows, inline_total, summary_map = result_payload
         if inline_total is not None:

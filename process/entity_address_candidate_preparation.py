@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from db.models.entity_address_unified import (
     ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX,
@@ -23,6 +23,7 @@ from process import entity_address_preparation_admission as admitted
 from process import entity_address_prepared_doctors as prepared_doctors
 from process import entity_address_source_preparation as source_preparation
 from process import provider_directory_named_edition as named_source_editions
+from process.provider_directory_address_overlay_collapse import member_dataset_exists_sql
 
 if TYPE_CHECKING:
     from process.provider_directory_cms_overlay_projection import DesiredOverlayProjection
@@ -412,34 +413,16 @@ FULL_OVERLAY_PREFIX = "/* unfiltered provider overlay */"
 FULL_OVERLAY_INPUT = "AS overlay_rows)"
 
 
-def current_overlay_ctes(
+def _affected_overlay_scope(
     db_schema: str,
+    overlay_ref: str,
     *,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    run_id: str | None = None,
-    affected_group_table: str | None = None,
-    named_editions=None,
-) -> str:
-    """Return CTEs that retain only current, published dataset overlay rows."""
-    if current() is not None or has_source_query():
-        return desired_overlay_ctes(
-            db_schema, source_ids=source_ids, run_id=run_id, affected_group_table=affected_group_table
-        )
-
-    relations = named_source_editions.address_source_relations(db_schema, named_editions)
-    source_ref, dataset_ref, dataset_resource_ref = relations
-    overlay_ref = f"{db_schema}.provider_directory_address_overlay"
-    requested_source_filter = (
-        f"WHERE source.source_id = ANY({_native()._string_array_literal(list(source_ids))})"
-        if source_ids
-        else "WHERE source.endpoint_id IS NOT NULL"
-    )
-    run_filter = f"\n           AND overlay.last_seen_run_id = {_native()._sql_literal(run_id)}" if run_id else ""
-    affected_overlay_ctes = ""
-    prefix = ""
-    current_overlay_ref = overlay_ref
+    source_ids: list[str] | tuple[str, ...] | None,
+    run_id: str | None,
+    affected_group_table: str | None,
+) -> tuple[str, str, str]:
     if affected_group_table:
-        affected_overlay_ctes = f"""affected_npis AS MATERIALIZED (
+        ctes = f"""affected_npis AS MATERIALIZED (
     SELECT DISTINCT affected.entity_npi AS npi
       FROM {db_schema}.{affected_group_table} AS affected
      WHERE affected.entity_npi IS NOT NULL
@@ -449,10 +432,78 @@ def current_overlay_ctes(
       JOIN affected_npis AS affected_npi
         ON overlay.npi = affected_npi.npi
 ), """
-        current_overlay_ref = "affected_overlay"
-    elif not source_ids and not run_id:
-        prefix = FULL_OVERLAY_PREFIX
-        current_overlay_ref = f"(SELECT * FROM {overlay_ref} {FULL_OVERLAY_INPUT}"
+        return "", ctes, "affected_overlay"
+    if not source_ids and not run_id:
+        return FULL_OVERLAY_PREFIX, "", f"(SELECT * FROM {overlay_ref} {FULL_OVERLAY_INPUT}"
+    return "", "", overlay_ref
+
+
+async def populate_optional_relation_columns(
+    db_schema: str,
+    available_relation_map: dict[str, Any],
+    has_column: Any,
+) -> None:
+    """Populate optional column availability flags for unified address inputs."""
+    for relation_name in (
+        "npi_address",
+        "doctor_clinician_address",
+        "provider_enrollment_ffs_address",
+        "facility_anchor",
+        "mrf_address",
+        "provider_directory_location",
+    ):
+        available_relation_map[f"{relation_name}.address_key"] = (
+            await has_column(db_schema, relation_name, "address_key")
+            if available_relation_map.get(relation_name)
+            else False
+        )
+    available_relation_map["facility_anchor.medicare_ccn"] = (
+        await has_column(db_schema, "facility_anchor", "medicare_ccn")
+        if available_relation_map.get("facility_anchor")
+        else False
+    )
+    overlay_table = table_name("provider_directory_address_overlay")
+    available_relation_map["provider_directory_address_overlay.member_record_ids"] = (
+        await has_column(db_schema, overlay_table, "member_record_ids")
+        if available_relation_map.get("provider_directory_address_overlay")
+        else False
+    )
+
+
+def current_overlay_ctes(
+    db_schema: str,
+    *,
+    source_ids: list[str] | tuple[str, ...] | None = None,
+    run_id: str | None = None,
+    affected_group_table: str | None = None,
+    named_editions=None,
+    has_member_record_ids: bool = True,
+) -> str:
+    """Return CTEs that retain only current, published dataset overlay rows."""
+    if current() is not None or has_source_query():
+        return desired_overlay_ctes(
+            db_schema,
+            source_ids=source_ids,
+            run_id=run_id,
+            affected_group_table=affected_group_table,
+            has_member_record_ids=has_member_record_ids,
+        )
+    source_ref, dataset_ref, dataset_resource_ref = named_source_editions.address_source_relations(
+        db_schema, named_editions
+    )
+    overlay_ref = f"{db_schema}.provider_directory_address_overlay"
+    requested_source_filter = (
+        f"WHERE source.source_id = ANY({_native()._string_array_literal(list(source_ids))})"
+        if source_ids
+        else "WHERE source.endpoint_id IS NOT NULL"
+    )
+    run_filter = f"\n           AND overlay.last_seen_run_id = {_native()._sql_literal(run_id)}" if run_id else ""
+    prefix, affected_overlay_ctes, current_overlay_ref = _affected_overlay_scope(
+        db_schema, overlay_ref, source_ids=source_ids, run_id=run_id, affected_group_table=affected_group_table
+    )
+    membership_exists = member_dataset_exists_sql(
+        "overlay", dataset_resource_ref, "dataset.dataset_id", has_member_record_ids=has_member_record_ids
+    )
     return prefix + _PROVIDER_DIRECTORY_CURRENT_OVERLAY_CTES_TEMPLATE.format(
         source_ref=source_ref,
         requested_source_filter=requested_source_filter,
@@ -460,11 +511,18 @@ def current_overlay_ctes(
         affected_overlay_ctes=affected_overlay_ctes,
         current_overlay_ref=current_overlay_ref,
         run_filter=run_filter,
-        dataset_resource_ref=dataset_resource_ref,
+        membership_exists=membership_exists,
     )
 
 
-def desired_overlay_ctes(db_schema: str, *, source_ids=None, run_id=None, affected_group_table=None) -> str:
+def desired_overlay_ctes(
+    db_schema: str,
+    *,
+    source_ids=None,
+    run_id=None,
+    affected_group_table=None,
+    has_member_record_ids: bool = True,
+) -> str:
     """Use exact desired rows without changing the public current-dataset selector."""
     native, inputs = _native(), _SOURCE_QUERY.get() or current()
     overlay_ref = f"({inputs.overlay.statement_sql})" if has_source_query() else f"{db_schema}.{inputs.overlay_table}"
@@ -477,6 +535,12 @@ def desired_overlay_ctes(db_schema: str, *, source_ids=None, run_id=None, affect
     )
     editions = _NAMED_EDITIONS.get()
     _source_ref, _dataset_ref, resource_ref = named_source_editions.address_source_relations(db_schema, editions)
+    membership_exists = member_dataset_exists_sql(
+        "overlay",
+        resource_ref,
+        "dataset.dataset_id",
+        has_member_record_ids=has_member_record_ids,
+    )
     return f"""WITH {_pins_cte(inputs)}, desired_datasets AS MATERIALIZED (
         {_desired_datasets_sql(db_schema, getattr(inputs, "ordinary_serving_peer_pins", ()), editions)}
     ), requested_sources AS MATERIALIZED (
@@ -493,9 +557,7 @@ def desired_overlay_ctes(db_schema: str, *, source_ids=None, run_id=None, affect
           JOIN endpoint_aliases alias ON alias.source_id = overlay.source_id
           JOIN current_datasets dataset ON dataset.endpoint_id = alias.endpoint_id
          WHERE overlay.last_seen_run_id = dataset.run_id {run_filter} {affected_filter}
-           AND EXISTS (SELECT 1 FROM {resource_ref} resource
-                WHERE resource.dataset_id = dataset.dataset_id
-                  AND resource.resource_type = overlay.resource_type AND resource.resource_id = overlay.resource_id)
+           AND {membership_exists}
     )"""
 
 
@@ -1051,14 +1113,7 @@ WITH requested_sources AS MATERIALIZED (
         ON dataset.endpoint_id = alias.endpoint_id
      WHERE overlay.last_seen_run_id = dataset.run_id
        {run_filter}
-       AND EXISTS (
-            SELECT 1
-              FROM {dataset_resource_ref} AS dataset_resource
-             WHERE dataset_resource.dataset_id = dataset.dataset_id
-               AND dataset_resource.resource_type = overlay.resource_type
-               AND dataset_resource.resource_id = overlay.resource_id
-            OFFSET 0
-       )
+       AND {membership_exists}
 )
 """
 

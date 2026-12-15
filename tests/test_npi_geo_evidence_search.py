@@ -64,7 +64,10 @@ def test_geo_candidate_evidence_query_is_exact_and_current():
     assert "provider_directory_dataset_resource AS dataset_resource" in sql
     assert "dataset_resource.dataset_id = current_run.dataset_id" in sql
     assert "dataset_resource.resource_type = overlay.resource_type" in sql
-    assert "dataset_resource.resource_id = CASE WHEN member.source_record_id = overlay.source_record_id" in sql
+    assert (
+        "dataset_resource.resource_id = CASE WHEN member.source_record_id IS NOT DISTINCT FROM overlay.source_record_id"
+        in sql
+    )
     assert "split_part(member.source_record_id, ':', 4)" in sql
     assert "LIMIT 1 ) AS membership ON true" in " ".join(sql.split())
     fallback_sql = npi_module._current_provider_directory_geo_evidence_sql(has_member_record_ids=False)
