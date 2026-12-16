@@ -31,6 +31,9 @@ HOSPITAL_MRF_SELECTOR_KEY_MEMORY_BYTES = 256 * 1024**2
 HOSPITAL_MRF_PARSER_BASE_MEMORY_BYTES = 256 * 1024**2
 DEFAULT_FETCH_CONCURRENCY = 8
 DEFAULT_LOAD_CONCURRENCY = 2
+DEFAULT_LOCATOR_CONCURRENCY = 16
+MAX_LOCATOR_CONCURRENCY = 32
+HOSPITAL_PRICE_LOCATOR_CONCURRENCY_ENV = "HLTHPRT_HOSPITAL_PRICE_LOCATOR_CONCURRENCY"
 HOSPITAL_PRICE_ARTIFACT_DIR_ENV = "HLTHPRT_HOSPITAL_PRICE_ARTIFACT_DIR"
 _SLOT_SCAN_STARTS = itertools.count()
 type ResourceLimits = tuple[int, int, int, int, int, int, int, int]
@@ -306,11 +309,21 @@ async def _try_acquire_slot(lock: Any) -> Any:
         raise
 
 
+def configured_locator_concurrency() -> int:
+    """Return the bounded concurrency for lightweight cms-hpt.txt locator fetches."""
+
+    requested = positive_env(
+        HOSPITAL_PRICE_LOCATOR_CONCURRENCY_ENV,
+        DEFAULT_LOCATOR_CONCURRENCY,
+    )
+    return min(requested, MAX_LOCATOR_CONCURRENCY)
+
+
 @asynccontextmanager
 async def hospital_resource_slot(store: PTG2ArtifactStore, resource: str, slot_count: int):
     """Hold one crash-releasing cross-process resource slot."""
 
-    if resource not in {"fetch", "load"} or slot_count < 1:
+    if resource not in {"fetch", "load", "locator"} or slot_count < 1:
         raise ValueError("hospital resource slot is invalid")
     locks = tuple(store.named_lock("hospital-price", f"{resource}-slot-{index:03d}") for index in range(slot_count))
     scan_start = next(_SLOT_SCAN_STARTS) % slot_count
