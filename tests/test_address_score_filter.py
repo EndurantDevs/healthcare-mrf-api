@@ -175,7 +175,8 @@ def test_provider_geo_search_layout_5_rewrites_confidence_score_predicate():
         has_entity_type_code=True,
         has_address_score=False,
     )
-    assert provider_geo_search.LAYOUT == 7
+    assert provider_geo_search.LAYOUT == 8
+    assert provider_geo_search.LAYOUT_WITH_SOURCE_COUNT == 7
     assert provider_geo_search.LAYOUT_WITH_ZIP_VALID == 6
     assert provider_geo_search.LAYOUT_WITH_SCORE == 5
     assert provider_geo_search_sql(proj_v5, "AND a.confidence_score >= 45") == proj_v5.table_sql

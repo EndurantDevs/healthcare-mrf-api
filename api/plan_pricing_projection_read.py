@@ -69,6 +69,8 @@ def projection_result_type(args: Mapping[str, Any]) -> str | None:
 
 def unsupported_projection_fields(
     args: Mapping[str, Any],
+    *,
+    allow_distance: bool = False,
 ) -> tuple[str, ...]:
     """List filters whose current semantics are not preprojected."""
 
@@ -112,7 +114,7 @@ def unsupported_projection_fields(
         if _is_request_flag_enabled(args.get(field_name), default=False)
     )
     order_by = str(args.get("order_by") or "total_allowed_amount").strip().lower()
-    if order_by not in COST_ORDER_FIELDS:
+    if order_by not in COST_ORDER_FIELDS and not (allow_distance and order_by in {"distance", "distance_miles"}):
         unsupported_fields.append("order_by")
     order = str(args.get("order") or "asc").strip().lower()
     if order not in {"asc", "desc"}:
@@ -275,7 +277,10 @@ def _validated_projection_request(
     result_type = projection_result_type(args)
     if result_type is None:
         return None
-    unsupported_fields = unsupported_projection_fields(args)
+    unsupported_fields = unsupported_projection_fields(
+        args,
+        allow_distance=result_type == "provider_cards" and selection.pricing_projection_contract == FACTOR_CONTRACT,
+    )
     if unsupported_fields:
         if result_type == "rate_aggregates":
             return None

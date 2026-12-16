@@ -7,7 +7,9 @@ from api.address_source_filter import parse_min_address_sources
 from api.plan_pricing_projection_contract import table
 
 
-def state_scan_provider_page_sql(binding_ordinals=None, minimum_sources=0, *, factor_projection=None) -> str:
+def state_scan_provider_page_sql(
+    binding_ordinals=None, minimum_sources=0, *, factor_projection=None, minimum_score=0
+) -> str:
     """Return the bounded provider-state witness keyset query."""
 
     minimum_sources = parse_min_address_sources({"min_address_sources": minimum_sources})
@@ -32,12 +34,12 @@ def state_scan_provider_page_sql(binding_ordinals=None, minimum_sources=0, *, fa
                AND permitted.binding_ordinal = ANY(CAST(:admitted_binding_ordinals AS integer[]))
         )"""
     source_count_sql = ""
-    if minimum_sources:
+    if minimum_sources or minimum_score:
         from api.plan_pricing_state_scan_sources import state_source_count_sql
 
         if binding_ordinals is None and factor_projection is None:
             relation += " provider_state"
-        source_count_sql = state_source_count_sql(minimum_sources)
+        source_count_sql = state_source_count_sql(minimum_sources, minimum_score)
     return f"""
         SELECT npi, provider_fragment
           FROM {relation}

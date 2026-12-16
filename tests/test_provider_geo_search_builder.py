@@ -196,6 +196,21 @@ async def test_build_indexes_and_analyzes_before_switching_the_pointer():
     assert not connection.executed("ADD COLUMN layout")
 
 
+def test_pricing_office_projection_keeps_point_rank():
+    _, _, template, _ = builder._copy_plans("mrf", "load", uses_service_locations=True)[0]
+    copy = template.format(block_range="TRUE")
+    assert "a.type IN ('primary', 'secondary', 'practice', 'site')" in copy
+    assert "a.npi IS NOT NULL" in copy
+    assert "OR COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) ~ '^[0-9]{5}$'" in copy
+    build = builder._projection_sql("mrf", "load", "published")
+    assert 'LEFT JOIN "mrf"."load_npis" AS d ON d.npi = a.npi' in build
+    assert "UPPER(BTRIM(a.state_code))" in build
+    assert "ORDER BY a.has_point DESC," in build
+    assert "e.has_point AND e.group_rank = 1" in build
+    assert "e.office_state IS DISTINCT FROM e.preferred_state" in build
+    assert "CASE WHEN e.pricing_zip5 IS NOT NULL THEN e.office_state END AS pricing_state" in build
+
+
 @pytest.mark.asyncio
 async def test_build_covers_npi_lookups_without_heap_reads():
     connection = _Connection(generation=3)
@@ -216,7 +231,7 @@ async def test_build_covers_zip_and_state_member_reads_without_heap_reads():
     await builder.rebuild_provider_geo_search(connection, uses_service_locations=False)
     executed_statements = [sql for sql, _args in connection.statements]
     analyze = executed_statements.index('ANALYZE "mrf"."provider_geo_search_g3"')
-    for suffix, key in (("zip_npi", "zip5"), ("state_npi", "state_name")):
+    for suffix, key in (("zip_npi", "pricing_zip5"), ("state_npi", "pricing_state")):
         index = executed_statements.index(
             f'CREATE INDEX provider_geo_search_g3_{suffix} ON "mrf"."provider_geo_search_g3" ({key}, npi) '
             "INCLUDE (entity_type_code, taxonomy_array, address_score)"

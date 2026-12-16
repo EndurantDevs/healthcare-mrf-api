@@ -217,8 +217,24 @@ def _binding_code_query(
     )
 
 
-def _assured_addresses_sql(serving: Any, *, candidate_inputs=None, min_address_sources=0) -> str:
+def _assured_addresses_sql(
+    serving: Any, *, candidate_inputs=None, min_address_sources=0, filter_state_score=False
+) -> str:
     min_address_sources = parse_min_address_sources({"min_address_sources": min_address_sources})
+    projected_state_sql = """CASE
+                     WHEN UPPER(BTRIM(COALESCE(addr.state_name, ''))) ~ '^[A-Z]{2}$'
+                     THEN UPPER(BTRIM(addr.state_name))
+                     WHEN UPPER(BTRIM(COALESCE(addr.state_code, ''))) ~ '^[A-Z]{2}$'
+                     THEN UPPER(BTRIM(addr.state_code))
+                   END"""
+    # Score the actual row, since the same address key can belong to several providers or offices.
+    # Retain other states for cross-state ZIP deduplication, as in the published copy.
+    score_sql = (
+        f"""AND ({projected_state_sql} IS DISTINCT FROM :address_state
+                    OR COALESCE(addr.confidence_score, 0) >= :min_address_score)"""
+        if filter_state_score
+        else ""
+    )
     address_relation = table("entity_address_unified")
     evidence_level_sql = serving._ptg2_geo_evidence_level_sql("addr")
     if candidate_inputs is not None:
@@ -234,19 +250,13 @@ def _assured_addresses_sql(serving: Any, *, candidate_inputs=None, min_address_s
             SELECT addr.*,
                    COALESCE(addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5))
                        AS projected_zip5,
-                   CASE
-                     WHEN UPPER(BTRIM(COALESCE(addr.state_name, '')))
-                          ~ '^[A-Z]{{2}}$'
-                     THEN UPPER(BTRIM(addr.state_name))
-                     WHEN UPPER(BTRIM(COALESCE(addr.state_code, '')))
-                          ~ '^[A-Z]{{2}}$'
-                     THEN UPPER(BTRIM(addr.state_code))
-                   END AS projected_state,
+                   {projected_state_sql} AS projected_state,
                    {evidence_level_sql} AS geo_evidence_level
               FROM {address_relation} addr
               JOIN source_npis ON source_npis.npi = addr.npi
              WHERE addr.type IN ('practice', 'primary', 'secondary', 'site')
                AND {assurance_sql}
+               {score_sql}
                {f"AND {address_source_filter_sql('addr', min_address_sources)}" if min_address_sources else ""}
                AND COALESCE(
                        addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5)
@@ -405,12 +415,17 @@ def _provider_selection_sql(serving: Any, *, candidate_inputs=None) -> str:
     """
 
 
-def _provider_rows_sql(*, candidate_inputs=None, min_address_sources=0) -> str:
+def _provider_rows_sql(*, candidate_inputs=None, min_address_sources=0, filter_state_score=False) -> str:
     from api import ptg2_serving as serving
 
     return "".join(
         (
-            _assured_addresses_sql(serving, candidate_inputs=candidate_inputs, min_address_sources=min_address_sources),
+            _assured_addresses_sql(
+                serving,
+                candidate_inputs=candidate_inputs,
+                min_address_sources=min_address_sources,
+                filter_state_score=filter_state_score,
+            ),
             _ranked_addresses_sql(serving),
             _provider_selection_sql(serving, candidate_inputs=candidate_inputs),
         )
@@ -437,6 +452,14 @@ def _append_provider_rows(
     return appended_rows
 
 
+_WITNESS_PROVENANCE_OPTIONS = {
+    "include_response_evidence": True,
+    "use_stored_only": False,
+    "strict_stored_identity": True,
+    "backfill_admitted_source_record_ids": True,
+}
+
+
 async def _hydrate_state_address_provenance(
     session: Any,
     provider_rows: list[dict[str, Any]],
@@ -454,14 +477,30 @@ async def _hydrate_state_address_provenance(
     status = await serving._hydrate_address_provenance(
         session,
         witness_rows,
-        include_response_evidence=True,
-        use_stored_only=False,
-        strict_stored_identity=True,
-        backfill_admitted_source_record_ids=True,
+        **_WITNESS_PROVENANCE_OPTIONS,
         **({} if candidate_inputs is None else {"candidate_inputs": candidate_inputs}),
     )
     if status != "available" or len(witness_rows) != expected_count:
         raise ValueError("pricing projection provider-state provenance is incomplete")
+
+
+async def _hydrate_page_state_provenance(session: Any, provider_rows: list[dict[str, Any]], state: str) -> None:
+    """Prove a read-time page's in-state witnesses; one without admitted lineage is dropped, as if unassured."""
+    from api import ptg2_serving as serving
+
+    witness_rows = [row for row in provider_rows if row.get("state") == state and row.get("state_address_rank") == 1]
+    if not witness_rows:
+        return
+    # Hydration drops every witness when the evidence table is missing, which must not read as empty pages.
+    if not await serving._is_relation_available(session, f"{serving.PTG2_SCHEMA}.entity_address_evidence"):
+        raise ValueError("pricing projection provider-state provenance is unavailable")
+    requested_rows = list(witness_rows)
+    if await serving._hydrate_address_provenance(session, witness_rows, **_WITNESS_PROVENANCE_OPTIONS) != "available":
+        raise ValueError("pricing projection provider-state provenance is unavailable")
+    proven_row_ids = {id(row) for row in witness_rows}
+    for row in requested_rows:
+        if id(row) not in proven_row_ids:
+            row["state_address_rank"] = None
 
 
 async def projection_provider_rows_for_npis(
@@ -470,13 +509,19 @@ async def projection_provider_rows_for_npis(
     *,
     candidate_inputs=None,
     min_address_sources=0,
+    min_address_score=0,
+    address_state=None,
 ) -> dict[int, tuple[dict[str, Any], ...]]:
-    """Freeze one assured service-location card per NPI and ZIP cell."""
+    """Rank one assured office per NPI and ZIP, applying the requested state page's floor before ranking."""
 
     normalized_npis = sorted({int(npi) for npi in npis if int(npi) > 0})
     provider_rows_by_npi: dict[int, list[dict[str, Any]]] = defaultdict(list)
     provider_statement = text(
-        _provider_rows_sql(candidate_inputs=candidate_inputs, min_address_sources=min_address_sources)
+        _provider_rows_sql(
+            candidate_inputs=candidate_inputs,
+            min_address_sources=min_address_sources,
+            filter_state_score=address_state is not None,
+        )
     )
     for start in range(0, len(normalized_npis), PROVIDER_BATCH_SIZE):
         npi_batch = normalized_npis[start : start + PROVIDER_BATCH_SIZE]
@@ -484,6 +529,11 @@ async def projection_provider_rows_for_npis(
             provider_statement,
             {
                 "npis": npi_batch,
+                **(
+                    {}
+                    if address_state is None
+                    else {"min_address_score": min_address_score, "address_state": address_state}
+                ),
                 "provider_row_limit": MAX_PROVIDER_ROWS_PER_BATCH + 1,
                 **(
                     scoped_address_parameters({"min_address_sources": min_address_sources})
@@ -496,6 +546,9 @@ async def projection_provider_rows_for_npis(
         if len(provider_rows) > MAX_PROVIDER_ROWS_PER_BATCH:
             raise ValueError("pricing projection provider-row bound exceeded")
         appended_rows = _append_provider_rows(provider_rows_by_npi, provider_rows)
+        if address_state is not None:
+            await _hydrate_page_state_provenance(session, appended_rows, address_state)
+            continue
         await _hydrate_state_address_provenance(
             session, appended_rows, **({} if candidate_inputs is None else {"candidate_inputs": candidate_inputs})
         )

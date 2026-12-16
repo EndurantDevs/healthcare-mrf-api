@@ -62,13 +62,14 @@ _SERVICE_LOCATION_TYPES = ("primary", "secondary", "practice", "site")
 _TYPE_RANK = (
     "CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END"
 )
-# Publish the new column layout independently while readers can still use layouts 3, 4, 5 and 6 during rollout.
+# Nearby reads support previous layouts while the new pricing keys are built.
 PRIOR_LEGACY_LAYOUT = 3
 LEGACY_LAYOUT = 3
 LAYOUT_WITH_ZIP = 4
 LAYOUT_WITH_SCORE = 5
 LAYOUT_WITH_ZIP_VALID = 6
-LAYOUT = 7
+LAYOUT_WITH_SOURCE_COUNT = 7
+LAYOUT = 8
 # A generation without published origin (for example after a manual restore) has no usable identity.
 _GENERATION_KEY = (
     "CASE WHEN origin_lineage_id IS NOT NULL AND origin_generation IS NOT NULL THEN "
@@ -160,11 +161,19 @@ def geo_source_count_column_available(relation: str) -> str:
     )
 
 
-def geo_npi_index_available(relation: str) -> str:
-    """Check for the valid NPI lookup index on a trusted regclass expression."""
+def geo_npi_index_available(relation: str, suffix: str = NPI_INDEX_SUFFIX) -> str:
+    """Check that the current generation has a valid lookup index with the expected keys."""
+    key_by_suffix = {ZIP_INDEX_SUFFIX: "pricing_zip5", STATE_INDEX_SUFFIX: "pricing_state"}
+    pricing_keys = ""
+    if suffix in key_by_suffix:
+        pricing_keys = (
+            " AND i.indnkeyatts = 2 AND i.indpred IS NULL"
+            f" AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = '{key_by_suffix[suffix]}'"
+            " AND pg_catalog.pg_get_indexdef(i.indexrelid, 2, true) = 'npi'"
+        )
     return (
         "EXISTS (SELECT 1 FROM pg_catalog.pg_index AS i JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid "
-        f"WHERE i.indrelid = {relation} AND i.indisvalid AND c.relname LIKE '%{NPI_INDEX_SUFFIX}')"
+        f"WHERE i.indrelid = {relation} AND i.indisvalid AND c.relname = s.table_name || '{suffix}'{pricing_keys})"
     )
 
 
@@ -174,7 +183,7 @@ def _state(schema: str) -> str:
 
 _STAGE_COLUMNS = {
     "addresses": "npi bigint NOT NULL, address_key uuid NOT NULL, location_key text NOT NULL, "
-    "lat numeric(11,8) NOT NULL, long numeric(11,8) NOT NULL, state_name text, type text NOT NULL, "
+    "lat numeric(11,8), long numeric(11,8), state_name text, state_code text, type text NOT NULL, "
     f"address_precision text, taxonomy_array integer[], zip5 text, postal_code text, "
     f"{ADDRESS_SCORE_COLUMN} smallint, {SOURCE_COUNT_COLUMN} integer NOT NULL",
     "npis": f"npi bigint NOT NULL, {ENTITY_TYPE_COLUMN} integer",
@@ -197,7 +206,7 @@ def _copy_plans(schema: str, load_table: str, *, uses_service_locations: bool) -
             "entity_address_unified",
             "a",
             f"""INSERT INTO {relation_by_stage["addresses"]}
-SELECT a.npi, a.address_key, a.location_key, a.lat, a.long, a.state_name, a.type, a.address_precision,
+SELECT a.npi, a.address_key, a.location_key, a.lat, a.long, a.state_name, a.state_code, a.type, a.address_precision,
        a.taxonomy_array, a.zip5, a.postal_code, COALESCE(a.confidence_score, 0)::smallint,
        COALESCE(a.source_count, 0)::integer
   FROM {storage_relation(schema, "entity_address_unified")} AS a
@@ -205,9 +214,8 @@ SELECT a.npi, a.address_key, a.location_key, a.lat, a.long, a.state_name, a.type
    AND a.npi IS NOT NULL
    AND a.address_key IS NOT NULL
    AND a.location_key IS NOT NULL
-   AND a.lat IS NOT NULL
-   AND a.long IS NOT NULL
-   AND COALESCE(a.address_precision, '') <> 'city_zip'
+   AND ((a.lat IS NOT NULL AND a.long IS NOT NULL AND COALESCE(a.address_precision, '') <> 'city_zip')
+        OR COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) ~ '^[0-9]{{{{5}}}}$')
    AND a.type IN ({type_list})""",
             address_copy_pace(schema),
         ),
@@ -237,21 +245,37 @@ def _block_range(alias: str, lower: int, upper: int) -> str:
     return f"{alias}.ctid >= '({int(lower)},0)'::tid AND {alias}.ctid < '({int(upper)},0)'::tid"
 
 
+def _eligible_offices_sql(addresses: str, npis: str) -> str:
+    """Rank nearby points as before, retaining distinct pricing states even when the point is shared."""
+    return f"""offices AS (
+    SELECT a.*, d.{ENTITY_TYPE_COLUMN},
+           d.npi IS NOT NULL AND a.lat IS NOT NULL AND a.long IS NOT NULL
+               AND COALESCE(a.address_precision, '') <> 'city_zip' AS has_point,
+           COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) AS effective_zip,
+           CASE WHEN UPPER(BTRIM(COALESCE(a.state_name, ''))) ~ '^[A-Z]{{2}}$' THEN UPPER(BTRIM(a.state_name))
+                WHEN UPPER(BTRIM(COALESCE(a.state_code, ''))) ~ '^[A-Z]{{2}}$' THEN UPPER(BTRIM(a.state_code))
+           END AS office_state
+      FROM {addresses} AS a
+      LEFT JOIN {npis} AS d ON d.npi = a.npi
+), eligible AS (
+    SELECT a.*, CASE WHEN a.effective_zip ~ '^[0-9]{{5}}$' THEN a.effective_zip END AS pricing_zip5,
+           row_number() OVER office AS group_rank,
+           first_value(a.office_state) OVER office AS preferred_state
+      FROM offices AS a
+     WHERE a.has_point OR a.effective_zip ~ '^[0-9]{{5}}$'
+    WINDOW office AS (
+        PARTITION BY a.npi, a.address_key, a.lat, a.long, a.state_name, a.taxonomy_array,
+                     a.effective_zip, a.{ADDRESS_SCORE_COLUMN}, a.{SOURCE_COUNT_COLUMN}
+        ORDER BY a.has_point DESC, {_TYPE_RANK}, a.location_key
+    )
+)"""
+
+
 def _projection_sql(schema: str, load_table: str, table: str) -> str:
     """Build the projection from the staged copies only; no live relation is read."""
     relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
     return f"""CREATE TABLE {storage_relation(schema, table)} AS
-WITH eligible AS (
-    SELECT a.*, d.{ENTITY_TYPE_COLUMN},
-           row_number() OVER (
-               PARTITION BY a.npi, a.address_key, a.lat, a.long, a.state_name, a.taxonomy_array,
-                            COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)), a.{ADDRESS_SCORE_COLUMN},
-                            a.{SOURCE_COUNT_COLUMN}
-               ORDER BY {_TYPE_RANK}, a.location_key
-           ) AS group_rank
-      FROM {relation_by_stage["addresses"]} AS a
-      JOIN {relation_by_stage["npis"]} AS d ON d.npi = a.npi
-), primary_taxonomy AS (
+WITH {_eligible_offices_sql(relation_by_stage["addresses"], relation_by_stage["npis"])}, primary_taxonomy AS (
     SELECT t.npi, array_agg(DISTINCT t.code ORDER BY t.code) AS codes
       FROM {relation_by_stage["primary"]} AS t
      GROUP BY t.npi
@@ -262,21 +286,27 @@ WITH eligible AS (
     -- cannot hide an eligible practice. The reader applies both floors before ranking the office.
     SELECT e.npi, e.address_key, e.location_key, e.lat, e.long, e.state_name, e.type, e.address_precision,
            e.taxonomy_array, e.zip5, e.postal_code, e.{ADDRESS_SCORE_COLUMN}, e.{SOURCE_COUNT_COLUMN},
-           e.{ENTITY_TYPE_COLUMN},
+           e.{ENTITY_TYPE_COLUMN}, e.pricing_zip5,
+           CASE WHEN e.pricing_zip5 IS NOT NULL THEN e.office_state END AS pricing_state,
            primary_taxonomy.codes AS primary_taxonomy_codes,
            (e.zip5 IS NULL OR NOT zcta_flag.has_zcta OR EXISTS (
                SELECT 1 FROM {relation_by_stage["zcta"]} AS z WHERE z.zcta5ce = e.zip5
            )) AS {ZIP5_VALID_COLUMN},
-           public.Geography(public.ST_MakePoint(e.long::double precision, e.lat::double precision)) AS geo,
+           CASE WHEN e.has_point AND e.group_rank = 1 THEN
+               public.Geography(public.ST_MakePoint(e.long::double precision, e.lat::double precision))
+           END AS geo,
            count(*) OVER (PARTITION BY e.npi, e.address_key) > 1 AS shares_identity
       FROM eligible AS e
       CROSS JOIN zcta_flag
       LEFT JOIN primary_taxonomy ON primary_taxonomy.npi = e.npi
      WHERE e.group_rank = 1
+        OR (e.pricing_zip5 IS NOT NULL AND e.office_state IS NOT NULL AND e.office_state IS DISTINCT FROM e.preferred_state)
 )
 SELECT * FROM placed
  ORDER BY ({ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}) DESC,
-          public.ST_GeoHash(public.ST_MakePoint(long::double precision, lat::double precision), 9)"""
+          CASE WHEN geo IS NOT NULL THEN public.ST_GeoHash(
+              public.ST_MakePoint(long::double precision, lat::double precision), 9
+          ) END"""
 
 
 async def _ensure_state_table(connection, schema: str) -> None:
@@ -333,7 +363,9 @@ async def _is_current(connection, schema: str, *, uses_service_locations: bool) 
                    AND s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql})
                    AND {geo_entity_type_column_available(current_relation)}
                    AND {geo_zip5_valid_column_available(current_relation)}
-                   AND {geo_source_count_column_available(current_relation)})""",
+                   AND {geo_source_count_column_available(current_relation)}
+                   AND {geo_npi_index_available(current_relation, ZIP_INDEX_SUFFIX)}
+                   AND {geo_npi_index_available(current_relation, STATE_INDEX_SUFFIX)})""",
             uses_service_locations,
             LAYOUT,
             schema,
@@ -457,7 +489,7 @@ async def _index_projection(connection, table: str, relation: str, index_driver:
         f"zip5, state_name, lat, long, address_precision, shares_identity, {ENTITY_TYPE_COLUMN}, "
         f"{ADDRESS_SCORE_COLUMN}) WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}",
     ]
-    for suffix, key in ((ZIP_INDEX_SUFFIX, "zip5"), (STATE_INDEX_SUFFIX, "state_name")):
+    for suffix, key in ((ZIP_INDEX_SUFFIX, "pricing_zip5"), (STATE_INDEX_SUFFIX, "pricing_state")):
         remaining_statements.append(
             f"CREATE INDEX {table}{suffix} ON {relation} ({key}, npi) "
             f"INCLUDE ({ENTITY_TYPE_COLUMN}, taxonomy_array, {ADDRESS_SCORE_COLUMN})"

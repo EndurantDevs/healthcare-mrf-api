@@ -20081,12 +20081,15 @@ def _factorized_card_frozen_taxonomy(
     args: Mapping[str, Any],
     *,
     provider_alias: str = "provider",
+    minimum_score: int = 0,
 ) -> tuple[str, dict[str, Any]]:
     """Bind stored taxonomy and exact address eligibility before card selection."""
 
     minimum_sources = parse_min_address_sources(args)
     parameters = {"min_address_sources": minimum_sources} if minimum_sources else {}
-    clauses = [qualifying_cell_sql(provider_alias, minimum_sources)] if minimum_sources else []
+    clauses = []
+    if minimum_sources or minimum_score:
+        clauses.append(qualifying_cell_sql(provider_alias, minimum_sources, minimum_score=minimum_score))
     rule = _inferred_provider_taxonomy_rule(dict(args))
     if rule is not None:
         parameters["taxonomy_codes"] = sorted(
@@ -20501,10 +20504,7 @@ def _factorized_card_response(
             "limit": limit,
             "offset": start,
             "page": (start // limit) + 1,
-            "has_more": (
-                not candidate_selection.total_is_exact
-                or start + len(page_item_list) < candidate_selection.total_lower_bound
-            ),
+            "has_more": start + len(page_item_list) < candidate_selection.total_lower_bound,
         },
         "query": query_by_field,
     }

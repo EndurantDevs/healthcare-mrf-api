@@ -241,18 +241,13 @@ async def test_lookup_serves_only_a_fresh_current_generation(caplog):
         "include_service_locations": True,
         "schema": "mrf",
         "layout": provider_geo_search.LAYOUT,
-        "layout_with_zip_valid": provider_geo_search.LAYOUT_WITH_ZIP_VALID,
-        "layout_with_score": provider_geo_search.LAYOUT_WITH_SCORE,
-        "layout_with_zip": provider_geo_search.LAYOUT_WITH_ZIP,
+        "require_current_inputs": False,
         "legacy_layout": provider_geo_search.LEGACY_LAYOUT,
     }
     pin_sql, pin_parameters = fresh.statements[0]
     assert pin_sql.startswith("SELECT pg_try_advisory_xact_lock_shared(:retire_lock) AND")
     assert pin_parameters["retire_lock"] == provider_geo_search.RETIRE_LOCK_ID
-    assert (
-        "s.layout IN (:layout, :layout_with_zip_valid, :layout_with_score, :layout_with_zip, :legacy_layout)"
-        in guard_sql
-    )
+    assert "s.layout BETWEEN :legacy_layout AND :layout" in guard_sql
     assert "has_table_privilege(" in guard_sql
 
     prior = _Rows([(True,)], [("provider_geo_search_g5", provider_geo_search.LAYOUT, True, False)])
@@ -280,6 +275,46 @@ async def test_lookup_serves_only_a_fresh_current_generation(caplog):
             "mrf",
             include_service_locations=True,
         )
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+async def test_lookup_reports_member_indexes():
+    row = ("provider_geo_search_g6", provider_geo_search.LAYOUT, True, True, True, True, True, True, True, False)
+    lookup = _Rows([(True,)], [row])
+    assert await current_provider_geo_search(
+        lookup, "mrf", include_service_locations=True, require_current_inputs=True
+    ) == ProviderGeoSearch(
+        '"mrf".provider_geo_search_g6',
+        has_entity_type_code=True,
+        has_address_score=True,
+        has_npi_index=True,
+        has_zip5_valid=True,
+        has_source_count=True,
+        has_zip_index=True,
+    )
+    guard_sql, parameters = lookup.statements[1]
+    assert "s.address_input = (" in guard_sql and "s.npi_input = (" in guard_sql
+    assert "OR (NOT :require_current_inputs" in guard_sql and parameters["require_current_inputs"] is True
+    assert "s.table_name || '_zip_npi'" in guard_sql and "s.table_name || '_state_npi'" in guard_sql
+    assert "pricing_zip5" in guard_sql and "pricing_state" in guard_sql
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", [3, 4, 5, 6, 7, 8])
+async def test_layout_gates_pricing_and_nearby_capabilities(layout):
+    assert provider_geo_search.LAYOUT == 8 and provider_geo_search.LAYOUT_WITH_SOURCE_COUNT == 7
+    row = ("provider_geo_search_g8", layout, True, True, True, True, True, True, True, True)
+    lookup = _Rows([(True,)], [row])
+    search = await current_provider_geo_search(lookup, "mrf", include_service_locations=True)
+    assert search is not None
+    assert search.has_entity_type_code == (layout >= 4)
+    assert search.has_address_score == (layout >= 5)
+    assert search.has_zip5_valid == (layout >= 6)
+    assert search.has_source_count == (layout >= 7)
+    assert search.has_zip_index == search.has_state_index == (layout == 8)
+    assert (provider_geo_search_sql(search, "a.zip5 = :zip") is not None) == (layout >= 4)
 
 
 @pytest.mark.provider_geo_search

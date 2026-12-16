@@ -17,6 +17,7 @@ from process.provider_geo_search import (
     ENTITY_TYPE_COLUMN,
     LAYOUT,
     LAYOUT_WITH_SCORE,
+    LAYOUT_WITH_SOURCE_COUNT,
     LAYOUT_WITH_ZIP,
     LAYOUT_WITH_ZIP_VALID,
     LEGACY_LAYOUT,
@@ -24,9 +25,11 @@ from process.provider_geo_search import (
     RETIRE_LOCK_ID,
     SEARCH_COLUMNS,
     SOURCE_COUNT_COLUMN,
+    STATE_INDEX_SUFFIX,
     STATE_TABLE,
     TABLE_NAME_PATTERN,
     ZIP5_VALID_COLUMN,
+    ZIP_INDEX_SUFFIX,
     geo_address_score_column_available,
     geo_entity_type_column_available,
     geo_npi_index_available,
@@ -60,11 +63,12 @@ class ProviderGeoSearch:
     has_npi_index: bool = False
     has_zip5_valid: bool = False
     has_source_count: bool = False
+    has_zip_index: bool = False
+    has_state_index: bool = False
 
 
 def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
-    table_name, layout, is_servable, has_entity_type_code = state_record[:4]
-    has_address_score = bool(state_record[4]) if len(state_record) > 4 else False
+    table_name, layout, is_servable = state_record[:3]
     if not is_servable:
         if table_name not in _stale_tables_logged:
             _stale_tables_logged.add(table_name)
@@ -74,23 +78,28 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
         return None
     if not isinstance(table_name, str) or not TABLE_NAME_PATTERN.fullmatch(table_name):
         raise ValueError("provider_geo_search_table_invalid")
+
+    def is_available(position: int, minimum_layout: int) -> bool:
+        """Newer columns and indexes are optional on prior layouts."""
+        return minimum_layout <= layout <= LAYOUT and len(state_record) > position and bool(state_record[position])
+
     return ProviderGeoSearch(
         f"{storage_identifier(schema)}.{table_name}",
         layout,
-        layout in (LAYOUT, LAYOUT_WITH_ZIP_VALID, LAYOUT_WITH_SCORE, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
-        layout in (LAYOUT, LAYOUT_WITH_ZIP_VALID, LAYOUT_WITH_SCORE) and has_address_score,
-        len(state_record) > 5 and bool(state_record[5]),
-        layout in (LAYOUT, LAYOUT_WITH_ZIP_VALID) and len(state_record) > 6 and bool(state_record[6]),
-        layout == LAYOUT and len(state_record) > 7 and bool(state_record[7]),
+        has_entity_type_code=is_available(3, LAYOUT_WITH_ZIP),
+        has_address_score=is_available(4, LAYOUT_WITH_SCORE),
+        has_npi_index=is_available(5, LEGACY_LAYOUT),
+        has_zip5_valid=is_available(6, LAYOUT_WITH_ZIP_VALID),
+        has_source_count=is_available(7, LAYOUT_WITH_SOURCE_COUNT),
+        has_zip_index=is_available(8, LAYOUT),
+        has_state_index=is_available(9, LAYOUT),
     )
 
 
-async def current_provider_geo_search(connection, schema: str, *, include_service_locations: bool):
-    """Return the current generation while it matches the published inputs or its replacement is being built.
-
-    During a rebuild the previous generation lags the newly published addresses or providers by that one
-    publication. Without a running rebuild a generation that no longer matches is not used (address table).
-    """
+async def current_provider_geo_search(
+    connection, schema: str, *, include_service_locations: bool, require_current_inputs: bool = False
+):
+    """Nearby reads can use the previous generation during rebuild. Pricing requires matching inputs."""
     state = storage_relation(schema, STATE_TABLE)
     # The pin comes first and is held for the read's transaction, so no table checked below can be retired before
     # the read uses it. A missing table or grant must fall back here: an error would abort the transaction.
@@ -113,26 +122,27 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
     current_rows = await connection.all(
         text(
             f"""SELECT s.table_name, s.layout,
-                       s.layout IN (:layout, :layout_with_zip_valid, :layout_with_score, :layout_with_zip, :legacy_layout)
+                       s.layout BETWEEN :legacy_layout AND :layout
                        AND s.include_service_locations = :include_service_locations
                        AND COALESCE(has_table_privilege({relation}, 'SELECT'), false)
                        AND ((s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql}))
-                            OR (({address_sql}) IS NOT NULL AND ({npi_sql}) IS NOT NULL AND {_REBUILDING}))
+                            OR (NOT :require_current_inputs AND ({address_sql}) IS NOT NULL
+                                AND ({npi_sql}) IS NOT NULL AND {_REBUILDING}))
                        AS is_servable,
                        {geo_entity_type_column_available(relation)} AS has_entity_type_code,
                        {geo_address_score_column_available(relation)} AS has_address_score,
                        {geo_npi_index_available(relation)} AS has_npi_index,
                        {geo_zip5_valid_column_available(relation)} AS has_zip5_valid,
-                       {geo_source_count_column_available(relation)} AS has_source_count
+                       {geo_source_count_column_available(relation)} AS has_source_count,
+                       {geo_npi_index_available(relation, ZIP_INDEX_SUFFIX)} AS has_zip_index,
+                       {geo_npi_index_available(relation, STATE_INDEX_SUFFIX)} AS has_state_index
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),
         include_service_locations=include_service_locations,
         schema=schema,
         layout=LAYOUT,
-        layout_with_zip_valid=LAYOUT_WITH_ZIP_VALID,
-        layout_with_score=LAYOUT_WITH_SCORE,
-        layout_with_zip=LAYOUT_WITH_ZIP,
+        require_current_inputs=require_current_inputs,
         legacy_layout=LEGACY_LAYOUT,
     )
     return _provider_geo_search_from_record(schema, current_rows[0]) if current_rows else None
@@ -144,9 +154,7 @@ def provider_geo_search_sql(search: ProviderGeoSearch | None, *clauses: str) -> 
         return None
     used_columns = {quoted or unquoted.lower() for quoted, unquoted in _COLUMN_REFERENCE.findall(" ".join(clauses))}
     available_columns = (
-        set(SEARCH_COLUMNS)
-        if search.layout in (LAYOUT, LAYOUT_WITH_ZIP_VALID, LAYOUT_WITH_SCORE, LAYOUT_WITH_ZIP)
-        else set(LEGACY_SEARCH_COLUMNS)
+        set(SEARCH_COLUMNS) if LAYOUT_WITH_ZIP <= search.layout <= LAYOUT else set(LEGACY_SEARCH_COLUMNS)
     )
     if search.has_entity_type_code:
         available_columns.add(ENTITY_TYPE_COLUMN)
