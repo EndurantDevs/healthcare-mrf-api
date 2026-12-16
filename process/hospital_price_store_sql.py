@@ -46,6 +46,43 @@ WHERE attempt.version_id=version.version_id
 AND attempt.status IN ('queued', 'running', 'verified'))
 FOR UPDATE OF version"""
 
+BOUNDED_STALE_VERSIONS_SQL = """WITH cutoff AS MATERIALIZED (
+SELECT clock_timestamp() - make_interval(secs => :min_age_seconds) AS before_at)
+INSERT INTO {stage}(version_id)
+SELECT version.version_id FROM {schema}.hospital_price_version version
+CROSS JOIN cutoff
+WHERE version.verified_at <= cutoff.before_at
+AND NOT EXISTS (SELECT 1 FROM {schema}.hospital_price_current current
+WHERE current.version_id=version.version_id)
+AND NOT EXISTS (SELECT 1 FROM {schema}.hospital_price_import_attempt attempt
+WHERE attempt.version_id=version.version_id
+AND (attempt.status IN ('queued', 'running', 'verified')
+     OR attempt.finished_at > cutoff.before_at))
+AND NOT EXISTS (SELECT 1 FROM {schema}.hospital_price_version_hospital bound
+JOIN {schema}.hospital_price_current current ON current.hospital_id=bound.hospital_id
+WHERE bound.version_id=version.version_id
+AND current.updated_at > cutoff.before_at)
+AND (version.parser_contract_sha256 <> :current_parser_contract
+OR NOT EXISTS (SELECT 1 FROM {schema}.hospital_price_import_attempt active
+WHERE active.status IN ('queued', 'running', 'verified')
+AND active.version_id IS NULL))
+ORDER BY version.verified_at ASC, version.version_id ASC
+LIMIT :batch_size
+FOR UPDATE OF version SKIP LOCKED"""
+
+PRUNE_REBOUND_STALE_VERSIONS_SQL = """DELETE FROM {stage} stale
+USING {schema}.hospital_price_version version
+WHERE version.version_id=stale.version_id
+AND (EXISTS (SELECT 1 FROM {schema}.hospital_price_current current
+WHERE current.version_id=stale.version_id)
+OR EXISTS (SELECT 1 FROM {schema}.hospital_price_import_attempt attempt
+WHERE attempt.version_id=stale.version_id
+AND attempt.status IN ('queued', 'running', 'verified'))
+OR (version.parser_contract_sha256=:current_parser_contract
+AND EXISTS (SELECT 1 FROM {schema}.hospital_price_import_attempt active
+WHERE active.status IN ('queued', 'running', 'verified')
+AND active.version_id IS NULL)))"""
+
 RENEW_ATTEMPTS_SQL = """WITH lease_clock AS MATERIALIZED (
 SELECT clock_timestamp() AS now), renewed AS (
 UPDATE {schema}.hospital_price_import_attempt attempt
@@ -121,4 +158,5 @@ AND root.payer_plan_selector_block_count=(SELECT COUNT(*) FROM
 FROM {schema}.hospital_price_version version
 JOIN {schema}.hospital_price_content content USING (content_sha256)
 LEFT JOIN {schema}.hospital_price_packed_root root USING (version_id)
-WHERE version.version_id=:version"""
+WHERE version.version_id=:version
+FOR KEY SHARE OF version SKIP LOCKED"""

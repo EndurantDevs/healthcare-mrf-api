@@ -34,28 +34,85 @@ from process.hospital_price_store_copy import (
     validate_stages,
 )
 from process.hospital_price_store_sql import (
+    BOUNDED_STALE_VERSIONS_SQL,
     EXISTING_VERSION_SQL,
+    PRUNE_REBOUND_STALE_VERSIONS_SQL,
     PUBLISH_ATTEMPTS_SQL,
     STALE_VERSIONS_SQL,
 )
 from process.ptg_parts.db_tables import _quote_ident
 
 
-async def garbage_collect_superseded_versions() -> int:
+def _validate_gc_bounds(
+    min_age_seconds: int | None,
+    batch_size: int | None,
+    lock_timeout_ms: int | None,
+) -> None:
+    if min_age_seconds is not None and min_age_seconds < 0:
+        raise ValueError("hospital version retention grace seconds must be non-negative")
+    if batch_size is not None and batch_size < 1:
+        raise ValueError("hospital version garbage collection batch size must be positive")
+    if lock_timeout_ms is not None and lock_timeout_ms < 1:
+        raise ValueError("hospital version garbage collection lock timeout must be positive")
+    if (min_age_seconds is None) != (batch_size is None):
+        raise ValueError("bounded hospital version garbage collection requires min_age_seconds and batch_size")
+
+
+async def _has_stale_versions(
+    connection: Any,
+    schema: str,
+    stage: str,
+    *,
+    min_age_seconds: int | None,
+    batch_size: int | None,
+) -> bool:
+    if min_age_seconds is None or batch_size is None:
+        await connection.status(STALE_VERSIONS_SQL.format(schema=schema, stage=stage))
+        return True
+    selected_count = int(
+        await connection.status(
+            BOUNDED_STALE_VERSIONS_SQL.format(schema=schema, stage=stage),
+            min_age_seconds=min_age_seconds,
+            batch_size=batch_size,
+            current_parser_contract=HOSPITAL_MRF_PARSER_CONTRACT_SHA256,
+        )
+        or 0
+    )
+    if selected_count == 0:
+        return False
+    pruned_count = int(
+        await connection.status(
+            PRUNE_REBOUND_STALE_VERSIONS_SQL.format(schema=schema, stage=stage),
+            current_parser_contract=HOSPITAL_MRF_PARSER_CONTRACT_SHA256,
+        )
+        or 0
+    )
+    return selected_count > pruned_count
+
+
+async def garbage_collect_superseded_versions(
+    *,
+    min_age_seconds: int | None = None,
+    batch_size: int | None = None,
+    lock_timeout_ms: int | None = None,
+) -> int:
     """Remove packed versions no current hospital or active attempt can use."""
 
+    _validate_gc_bounds(min_age_seconds, batch_size, lock_timeout_ms)
     schema = _quote_ident(schema_name())
-    stage = _quote_ident(
-        f"hospital_stale_versions_{uuid.uuid4().hex[:12]}"
-    )
+    stage = _quote_ident(f"hospital_stale_versions_{uuid.uuid4().hex[:12]}")
     async with db.acquire() as connection:
-        await connection.status(
-            f"CREATE TEMP TABLE {stage} (version_id varchar(64) PRIMARY KEY) "
-            "ON COMMIT DROP"
-        )
-        await connection.status(
-            STALE_VERSIONS_SQL.format(schema=schema, stage=stage)
-        )
+        if lock_timeout_ms is not None:
+            await connection.status(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'")
+        await connection.status(f"CREATE TEMP TABLE {stage} (version_id varchar(64) PRIMARY KEY) ON COMMIT DROP")
+        if not await _has_stale_versions(
+            connection,
+            schema,
+            stage,
+            min_age_seconds=min_age_seconds,
+            batch_size=batch_size,
+        ):
+            return 0
         await connection.status(
             f"DELETE FROM {schema}.hospital_price_hospital_tax_identity tax "
             f"USING {stage} stale WHERE tax.version_id=stale.version_id"
@@ -67,32 +124,55 @@ async def garbage_collect_superseded_versions() -> int:
             "AND attempt.status IN "
             "('published', 'unchanged', 'failed', 'superseded')"
         )
-        return int(await connection.status(
-            f"DELETE FROM {schema}.hospital_price_version version "
-            f"USING {stage} stale WHERE version.version_id=stale.version_id"
-        ) or 0)
+        return int(
+            await connection.status(
+                f"DELETE FROM {schema}.hospital_price_version version "
+                f"USING {stage} stale WHERE version.version_id=stale.version_id"
+            )
+            or 0
+        )
 
 
-async def _copy_stages(
-    connection: Any, receipt: HospitalParserReceipt, stages: dict[str, str]
-) -> None:
+async def collect_superseded_versions(
+    *,
+    min_age_seconds: int = 900,
+    batch_size: int = 50,
+    max_batches: int = 20,
+    lock_timeout_ms: int = 500,
+) -> int:
+    """Reclaim stale superseded hospital versions in bounded non-blocking batches."""
+
+    if max_batches < 1:
+        raise ValueError("hospital version garbage collection max_batches must be positive")
+    removed_count = 0
+    for _batch_index in range(max_batches):
+        batch_removed = await garbage_collect_superseded_versions(
+            min_age_seconds=min_age_seconds,
+            batch_size=batch_size,
+            lock_timeout_ms=lock_timeout_ms,
+        )
+        removed_count += batch_removed
+        if batch_removed < batch_size:
+            break
+    return removed_count
+
+
+async def _copy_stages(connection: Any, receipt: HospitalParserReceipt, stages: dict[str, str]) -> None:
     await copy_stages(connection, receipt, stages, schema_name())
 
 
-async def _validate_stages(
-    connection: Any, receipt: HospitalParserReceipt, stages: dict[str, str]
-) -> None:
+async def _validate_stages(connection: Any, receipt: HospitalParserReceipt, stages: dict[str, str]) -> None:
     await validate_stages(connection, receipt, stages)
 
 
-async def _insert_content(
-    connection: Any, content_sha256: str, content_bytes: int, media_type: str | None
-) -> None:
+async def _insert_content(connection: Any, content_sha256: str, content_bytes: int, media_type: str | None) -> None:
     schema = _quote_ident(schema_name())
     await connection.status(
         f"INSERT INTO {schema}.hospital_price_content(content_sha256, byte_count, media_type) "
         "VALUES (:sha256, :bytes, :media_type) ON CONFLICT DO NOTHING",
-        sha256=content_sha256, bytes=content_bytes, media_type=media_type,
+        sha256=content_sha256,
+        bytes=content_bytes,
+        media_type=media_type,
     )
     stored = await connection.scalar(
         f"SELECT byte_count FROM {schema}.hospital_price_content WHERE content_sha256=:sha256",
@@ -122,12 +202,17 @@ async def _has_inserted_version(
         source_hospital_name, last_updated_on, template_version, attestation_text,
         confirm_attestation, attester_name, :locations, :npis, :licenses,
         :services, :charges, :payer_charges, financial_aid_policy
-        FROM {_quote_ident(stages['mrf'])} ON CONFLICT DO NOTHING""",
-        content=content_sha256, parser=HOSPITAL_MRF_PARSER_CONTRACT_SHA256,
-        semantic=receipt.semantic_sha256, format=receipt.source_format,
-        locations=count_by_kind["location"], npis=count_by_kind["npi"],
-        licenses=count_by_kind["license"], services=root.service_count,
-        charges=root.charge_count, payer_charges=root.fact_count,
+        FROM {_quote_ident(stages["mrf"])} ON CONFLICT DO NOTHING""",
+        content=content_sha256,
+        parser=HOSPITAL_MRF_PARSER_CONTRACT_SHA256,
+        semantic=receipt.semantic_sha256,
+        format=receipt.source_format,
+        locations=count_by_kind["location"],
+        npis=count_by_kind["npi"],
+        licenses=count_by_kind["license"],
+        services=root.service_count,
+        charges=root.charge_count,
+        payer_charges=root.fact_count,
     )
     stored = await connection.first(
         f"SELECT content_sha256, parser_contract_sha256, semantic_sha256, source_format, "
@@ -136,10 +221,16 @@ async def _has_inserted_version(
         version=receipt.version_id,
     )
     expected = (
-        content_sha256, HOSPITAL_MRF_PARSER_CONTRACT_SHA256, receipt.semantic_sha256,
-        receipt.source_format, count_by_kind["location"], count_by_kind["npi"],
-        count_by_kind["license"], root.service_count,
-        root.charge_count, root.fact_count,
+        content_sha256,
+        HOSPITAL_MRF_PARSER_CONTRACT_SHA256,
+        receipt.semantic_sha256,
+        receipt.source_format,
+        count_by_kind["location"],
+        count_by_kind["npi"],
+        count_by_kind["license"],
+        root.service_count,
+        root.charge_count,
+        root.fact_count,
     )
     if stored is None or tuple(stored) != expected:
         raise RuntimeError("hospital version conflicts with stored projection")
@@ -149,18 +240,14 @@ async def _has_inserted_version(
 async def _insert_children(connection: Any, stages: dict[str, str]) -> None:
     schema = _quote_ident(schema_name())
     for kind in _CHILDREN:
-        columns = ", ".join(
-            map(_quote_ident, HOSPITAL_MRF_TEXT_COPY_COLUMNS[kind])
-        )
+        columns = ", ".join(map(_quote_ident, HOSPITAL_MRF_TEXT_COPY_COLUMNS[kind]))
         await connection.status(
             f"INSERT INTO {schema}.{_quote_ident(_TARGET[kind])} ({columns}) "
             f"SELECT {columns} FROM {_quote_ident(stages[kind])} ON CONFLICT DO NOTHING"
         )
 
 
-async def _insert_packed_root(
-    connection: Any, receipt: HospitalParserReceipt
-) -> None:
+async def _insert_packed_root(connection: Any, receipt: HospitalParserReceipt) -> None:
     schema = _quote_ident(schema_name())
     root = receipt.root
     await connection.status(
@@ -191,9 +278,7 @@ async def _insert_packed_root(
     )
 
 
-async def _validate_stored_counts(
-    connection: Any, receipt: HospitalParserReceipt
-) -> None:
+async def _validate_stored_counts(connection: Any, receipt: HospitalParserReceipt) -> None:
     schema = _quote_ident(schema_name())
     expected_count_by_kind = {
         artifact.kind: artifact.rows
@@ -202,24 +287,19 @@ async def _validate_stored_counts(
     }
     count_rows = await connection.all(
         " UNION ALL ".join(
-            f"SELECT '{kind}', COUNT(*) FROM "
-            f"{schema}.{_quote_ident(_TARGET[kind])} WHERE version_id=:version"
+            f"SELECT '{kind}', COUNT(*) FROM {schema}.{_quote_ident(_TARGET[kind])} WHERE version_id=:version"
             for kind in expected_count_by_kind
         ),
         version=receipt.version_id,
     )
-    stored_count_by_kind = {
-        str(kind): int(stored_count) for kind, stored_count in count_rows
-    }
+    stored_count_by_kind = {str(kind): int(stored_count) for kind, stored_count in count_rows}
     for kind, expected_count in expected_count_by_kind.items():
         if stored_count_by_kind.get(kind) != expected_count:
             raise RuntimeError(f"stored hospital {kind} count is invalid")
     await validate_packed_storage(connection, receipt, schema_name())
 
 
-def _location_ordinals(
-    attempts: Sequence[Attempt], rows: Sequence[Any]
-) -> dict[str, int | None]:
+def _location_ordinals(attempts: Sequence[Attempt], rows: Sequence[Any]) -> dict[str, int | None]:
     by_name: dict[str, list[int]] = {}
     for ordinal, name in rows:
         if name is not None:
@@ -232,9 +312,7 @@ def _location_ordinals(
             if attempt.locator_name is not None
             else []
         )
-        ordinal_by_hospital_id[attempt.hospital_id] = (
-            values[0] if len(values) == 1 else None
-        )
+        ordinal_by_hospital_id[attempt.hospital_id] = values[0] if len(values) == 1 else None
     return ordinal_by_hospital_id
 
 
@@ -252,21 +330,32 @@ async def _publication_stage(
     driver = getattr(connection.raw_connection, "driver_connection", connection.raw_connection)
     await driver.copy_records_to_table(
         stage_name,
-        columns=["hospital_id", "attempt_id", "expected_generation",
-                 "source_location_ordinal", "final_source_url", "source_http_status", "ein"],
+        columns=[
+            "hospital_id",
+            "attempt_id",
+            "expected_generation",
+            "source_location_ordinal",
+            "final_source_url",
+            "source_http_status",
+            "ein",
+        ],
         records=[
-            (attempt.hospital_id, attempt.attempt_id, attempt.expected_generation,
-             locations[attempt.hospital_id], attempt.final_source_url,
-             attempt.source_http_status, hospital_ein_from_mrf_url(attempt.source_url))
+            (
+                attempt.hospital_id,
+                attempt.attempt_id,
+                attempt.expected_generation,
+                locations[attempt.hospital_id],
+                attempt.final_source_url,
+                attempt.source_http_status,
+                hospital_ein_from_mrf_url(attempt.source_url),
+            )
             for attempt in attempts
         ],
     )
     return stage_name, stage
 
 
-async def _bind_npi_evidence(
-    connection: Any, schema: str, stage: str, version_id: str
-) -> None:
+async def _bind_npi_evidence(connection: Any, schema: str, stage: str, version_id: str) -> None:
     if await connection.scalar(
         f"SELECT EXISTS (SELECT 1 FROM {schema}.hospital_price_version version "
         "WHERE version.version_id=:version AND version.npi_count <> "
@@ -282,7 +371,8 @@ async def _bind_npi_evidence(
         f"'mrf_header_file' FROM {stage} staged "
         f"JOIN {schema}.hospital_price_version_npi npi ON npi.version_id=:version "
         "WHERE npi.npi ~ '^[0-9]{10}$' "
-        "ON CONFLICT DO NOTHING", version=version_id,
+        "ON CONFLICT DO NOTHING",
+        version=version_id,
     )
     if await connection.scalar(
         f"WITH expected AS (SELECT staged.hospital_id, "
@@ -301,15 +391,14 @@ async def _bind_npi_evidence(
         raise RuntimeError("hospital NPI provenance rows are invalid")
 
 
-async def _bind_evidence(
-    connection: Any, stage: str, version_id: str, content_sha256: str, count: int
-) -> None:
+async def _bind_evidence(connection: Any, stage: str, version_id: str, content_sha256: str, count: int) -> None:
     schema = _quote_ident(schema_name())
     await connection.status(
         f"INSERT INTO {schema}.hospital_price_version_hospital "
         "(version_id, hospital_id, source_location_ordinal) "
         f"SELECT :version, hospital_id, source_location_ordinal FROM {stage} "
-        "ON CONFLICT DO NOTHING", version=version_id,
+        "ON CONFLICT DO NOTHING",
+        version=version_id,
     )
     if await connection.scalar(
         f"SELECT EXISTS (SELECT 1 FROM {stage} staged LEFT JOIN "
@@ -327,7 +416,9 @@ async def _bind_evidence(
         "final_source_url=staged.final_source_url, "
         "source_http_status=staged.source_http_status, error_code=NULL, error_detail=NULL "
         f"FROM {stage} staged WHERE attempt.attempt_id=staged.attempt_id "
-        "AND attempt.status='running'", content=content_sha256, version=version_id,
+        "AND attempt.status='running'",
+        content=content_sha256,
+        version=version_id,
     )
     if int(verified or 0) != count:
         raise RuntimeError("hospital attempt changed before publication")
@@ -337,13 +428,12 @@ async def _bind_evidence(
         "(hospital_id, version_id, attempt_id, tin_type, tin_value, source_kind, "
         "source_ordinal) "
         f"SELECT hospital_id, :version, attempt_id, 'ein', ein, 'filename', 0 "
-        f"FROM {stage} WHERE ein IS NOT NULL ON CONFLICT DO NOTHING", version=version_id,
+        f"FROM {stage} WHERE ein IS NOT NULL ON CONFLICT DO NOTHING",
+        version=version_id,
     )
 
 
-async def _cas_publish(
-    connection: Any, stage: str, version_id: str
-) -> tuple[int, int, int]:
+async def _cas_publish(connection: Any, stage: str, version_id: str) -> tuple[int, int, int]:
     schema = _quote_ident(schema_name())
     statuses = await connection.all(
         PUBLISH_ATTEMPTS_SQL.format(schema=schema, stage=stage),
@@ -390,9 +480,7 @@ async def _bind_and_publish(
     return outcome
 
 
-async def has_existing_version(
-    version_id: str, content_sha256: str, byte_count: int
-) -> bool:
+async def has_existing_version(version_id: str, content_sha256: str, byte_count: int) -> bool:
     """Check that an immutable parsed version already matches this source."""
 
     schema = _quote_ident(schema_name())
@@ -403,51 +491,44 @@ async def has_existing_version(
     if stored_version_fields is None:
         return False
     stored_version_fields = tuple(stored_version_fields)
-    if stored_version_fields[:3] != (
-        content_sha256, HOSPITAL_MRF_PARSER_CONTRACT_SHA256, byte_count
-    ):
+    if stored_version_fields[:3] != (content_sha256, HOSPITAL_MRF_PARSER_CONTRACT_SHA256, byte_count):
         raise RuntimeError("stored hospital version conflicts with source content")
     if tuple(stored_version_fields[3:]) != (True, True):
         raise RuntimeError("stored hospital packed version is incomplete")
     return True
 
 
-async def publish_existing(
-    version_id: str, content_sha256: str, attempt: Attempt
-) -> tuple[int, int, int]:
+async def publish_existing(version_id: str, content_sha256: str, attempt: Attempt) -> tuple[int, int, int]:
     """Bind and CAS-publish one attempt to a stored immutable version."""
 
     schema = _quote_ident(schema_name())
     async with db.acquire() as connection:
+        if not await connection.scalar(
+            f"SELECT 1 FROM {schema}.hospital_price_version WHERE version_id=:version FOR KEY SHARE",
+            version=version_id,
+        ):
+            raise RuntimeError("stored hospital version is no longer available for publication")
         locations = await connection.all(
             f"SELECT location_ordinal, location_name FROM "
             f"{schema}.hospital_price_version_location WHERE version_id=:version "
-            "ORDER BY location_ordinal", version=version_id,
+            "ORDER BY location_ordinal",
+            version=version_id,
         )
-        return await _bind_and_publish(
-            connection, version_id, content_sha256, (attempt,), locations
-        )
+        return await _bind_and_publish(connection, version_id, content_sha256, (attempt,), locations)
 
 
 async def stage_content(receipt: HospitalParserReceipt, raw: Any) -> None:
     """COPY, validate, and store one immutable parsed version."""
 
-    stage_by_kind = {
-        kind: f"hospital_{kind}_stage_{uuid.uuid4().hex[:12]}"
-        for kind in HOSPITAL_MRF_TEXT_COPY_COLUMNS
-    }
+    stage_by_kind = {kind: f"hospital_{kind}_stage_{uuid.uuid4().hex[:12]}" for kind in HOSPITAL_MRF_TEXT_COPY_COLUMNS}
     media_type = str(raw.head.content_type) if raw.head and raw.head.content_type else None
     async with db.acquire() as connection:
         await _copy_stages(connection, receipt, stage_by_kind)
         await _validate_stages(connection, receipt, stage_by_kind)
         await _insert_content(connection, raw.raw_sha256, raw.byte_count, media_type)
-        inserted = await _has_inserted_version(
-            connection, receipt, stage_by_kind, raw.raw_sha256
-        )
+        inserted = await _has_inserted_version(connection, receipt, stage_by_kind, raw.raw_sha256)
         if inserted:
             await _insert_children(connection, stage_by_kind)
             await _insert_packed_root(connection, receipt)
-            await copy_packed_blocks(
-                connection, receipt, schema_name()
-            )
+            await copy_packed_blocks(connection, receipt, schema_name())
         await _validate_stored_counts(connection, receipt)

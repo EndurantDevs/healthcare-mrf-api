@@ -5,14 +5,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import tempfile
+import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 from process import hospital_price_runtime as _runtime
 from process.control_cancel import ImportCancelledError, raise_if_cancelled
@@ -69,6 +72,7 @@ from process.hospital_price_scratch import (
 )
 from process.hospital_price_store import (
     admit_attempts,
+    collect_superseded_versions,
     has_existing_version,
     publish_existing,
     rebind_attempt_sources,
@@ -86,6 +90,88 @@ from process.ptg_parts.input_artifact_retention import (
 HOSPITAL_PRICE_QUEUE_NAME = "arq:HospitalPrices"
 DEFAULT_ATTEMPT_LEASE_SECONDS = 300
 DEFAULT_ATTEMPT_HEARTBEAT_SECONDS = 60
+DEFAULT_GC_GRACE_SECONDS = 900
+MIN_GC_GRACE_SECONDS = 60
+DEFAULT_GC_BATCH_SIZE = 50
+DEFAULT_GC_MAX_BATCHES = 20
+DEFAULT_GC_INTERVAL_SECONDS = 300
+DEFAULT_GC_LOCK_TIMEOUT_MS = 500
+_LOGGER = logging.getLogger(__name__)
+
+
+class _SupersededVersionCollector:
+    """Coordinate bounded, non-blocking superseded-version reclamation during imports."""
+
+    def __init__(
+        self,
+        *,
+        grace_seconds: int,
+        batch_size: int,
+        max_batches: int,
+        interval_seconds: int,
+        lock_timeout_ms: int,
+    ) -> None:
+        self.grace_seconds = max(grace_seconds, MIN_GC_GRACE_SECONDS)
+        self.batch_size = max(batch_size, 1)
+        self.max_batches = max(max_batches, 1)
+        self.interval_seconds = max(interval_seconds, 1)
+        self.lock_timeout_ms = max(lock_timeout_ms, 1)
+        self._lock = asyncio.Lock()
+        self._next_periodic_at = time.monotonic() + self.interval_seconds
+
+    @classmethod
+    def from_env(cls) -> _SupersededVersionCollector:
+        """Build a collector from configured environment settings."""
+        return cls(
+            grace_seconds=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_GRACE_SECONDS", DEFAULT_GC_GRACE_SECONDS),
+            batch_size=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_BATCH_SIZE", DEFAULT_GC_BATCH_SIZE),
+            max_batches=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_MAX_BATCHES", DEFAULT_GC_MAX_BATCHES),
+            interval_seconds=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_INTERVAL_SECONDS", DEFAULT_GC_INTERVAL_SECONDS),
+            lock_timeout_ms=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_LOCK_TIMEOUT_MS", DEFAULT_GC_LOCK_TIMEOUT_MS),
+        )
+
+    async def sweep(self, ctx: dict[str, Any], task: dict[str, Any], *, max_batches: int | None = None) -> int:
+        """Collect stale versions without failing the import on non-cancellation errors."""
+        await raise_if_cancelled(ctx, task)
+        batch_limit = self.max_batches if max_batches is None else max(max_batches, 1)
+        try:
+            removed = await collect_superseded_versions(
+                min_age_seconds=self.grace_seconds,
+                batch_size=self.batch_size,
+                max_batches=batch_limit,
+                lock_timeout_ms=self.lock_timeout_ms,
+            )
+        except ImportCancelledError, asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.warning("Superseded hospital version garbage collection deferred: %s", exc)
+            removed = 0
+        self._next_periodic_at = time.monotonic() + self.interval_seconds
+        return int(removed or 0)
+
+    async def maybe_sweep_after_publish(self, ctx: dict[str, Any], task: dict[str, Any]) -> int:
+        """Run one non-blocking batch sweep once the periodic interval has elapsed."""
+        if self._lock.locked() or time.monotonic() < self._next_periodic_at:
+            return 0
+        async with self._lock:
+            if time.monotonic() < self._next_periodic_at:
+                return 0
+            return await self.sweep(ctx, task, max_batches=1)
+
+
+_ACTIVE_VERSION_COLLECTOR: ContextVar[_SupersededVersionCollector | None] = ContextVar(
+    "hospital_price_version_collector", default=None
+)
+
+
+@contextmanager
+def _active_version_collector(collector: _SupersededVersionCollector) -> Iterator[None]:
+    token = _ACTIVE_VERSION_COLLECTOR.set(collector)
+    try:
+        yield
+    finally:
+        _ACTIVE_VERSION_COLLECTOR.reset(token)
+
 
 _bounded = _runtime.bounded
 _cancel_and_drain = _runtime.cancel_and_drain
@@ -187,6 +273,10 @@ async def _publish_download(
         except Exception as exc:
             code, detail = error_details(exc)
             outcome_counts[3] += await _fail_attempts((attempt,), code, detail)
+    if outcome_counts[0] > 0:
+        collector = _ACTIVE_VERSION_COLLECTOR.get()
+        if collector is not None:
+            await collector.maybe_sweep_after_publish(ctx, task)
     return outcome_counts[0], outcome_counts[1], outcome_counts[2], outcome_counts[3]
 
 
@@ -437,11 +527,13 @@ async def _run_import(
     run_id = str(task.get("run_id") or "").strip() or None
     total = len(hospitals)
     locator_groups = _locator_groups(hospitals)
+    collector = _SupersededVersionCollector.from_env()
     async with _resource_limits(store, len(locator_groups)) as limits:
         fetches, loads, fetch_slots, load_slots = limits[:4]
         _progress(run_id, "registry", 0, total, "registering hospital identities")
         await raise_if_cancelled(ctx, task)
         await sync_registry(hospitals)
+        await collector.sweep(ctx, task)
         await raise_if_cancelled(ctx, task)
         _progress(run_id, "locators", 0, total, "checking hospital MRF locators")
 
@@ -455,15 +547,17 @@ async def _run_import(
         )
         await raise_if_cancelled(ctx, task)
         _progress(run_id, "sources", failed, total, "downloading hospital price files")
-        pipeline_metrics_by_name = await _stream_sources(
-            ctx,
-            task,
-            store,
-            attempts_by_url,
-            (fetches, loads, fetch_slots, load_slots),
-            (run_id, failed + active, total),
-            (lease_owner, *limits[4:]),
-        )
+        with _active_version_collector(collector):
+            pipeline_metrics_by_name = await _stream_sources(
+                ctx,
+                task,
+                store,
+                attempts_by_url,
+                (fetches, loads, fetch_slots, load_slots),
+                (run_id, failed + active, total),
+                (lease_owner, *limits[4:]),
+            )
+        await collector.sweep(ctx, task)
     failed += pipeline_metrics_by_name["failed"]
     metrics_by_name = {
         "selected": total,
