@@ -9,6 +9,25 @@ from api import plan_pricing_shared_providers as shared
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnsupported
 
 
+@pytest.mark.asyncio
+async def test_office_evidence_batches_only_candidate_pairs():
+    queries = []
+
+    async def verify(_statement, parameters):
+        pairs = list(zip(parameters["npis"], parameters["cells"], strict=True))
+        queries.append(pairs)
+        return [pair for pair in pairs if pair != (101, "10001")]
+
+    bit_by_cell = {"10003": 1, "10001": 2, "10002": 4}
+    prefix = dict.fromkeys(range(1000, 1255), 0b010)
+    mask_by_npi = {**prefix, 101: 0b111, 102: 0b010, 103: 0b100}
+    result = await shared._assured_cells(SimpleNamespace(execute=verify), mask_by_npi, bit_by_cell, {})
+    assert [len(batch) for batch in queries] == [256, 4]
+    assert queries[0][-1] == (101, "10003")
+    assert queries[1] == [(101, "10001"), (101, "10002"), (102, "10001"), (103, "10002")]
+    assert result == {**prefix, 101: 0b101, 102: 0b010, 103: 0b100}
+
+
 class _Offices:
     """Expose one forward-only cursor, including short reads at the end of the radius."""
 

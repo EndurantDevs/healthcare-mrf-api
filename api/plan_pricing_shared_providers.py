@@ -10,10 +10,10 @@ from sqlalchemy import text
 from api import plan_pricing_projection_contract as contract
 from api import provider_geo_search
 from api.address_score_filter import parse_min_address_score
-from api.plan_pricing_geographic_membership import check_bound
+from api.plan_pricing_geographic_membership import check_bound, positions
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable, PlanPricingProjectionUnsupported
 from api.plan_pricing_projection_factor_storage import factor_schema
-from api.plan_pricing_projection_source import PROVIDER_BATCH_SIZE, provider_taxonomy_summary_lateral_sql
+from api.plan_pricing_projection_source import provider_taxonomy_summary_lateral_sql
 from api.plan_pricing_projection_v3_provider_cells import _normalized_taxonomy_codes, _provider_fragment
 from db.connection import ConnectionProxy
 
@@ -21,6 +21,8 @@ from db.connection import ConnectionProxy
 _SERVICE_TYPES = "('primary', 'secondary', 'practice', 'site')"
 _MAX_AREA_ROWS = 4_000_000
 _MAX_MEMBER_BYTES = 256 * 1024**2
+# Live evidence probes can touch several source indexes per office, even for one ZIP.
+_EVIDENCE_BATCH_SIZE = 256
 _FIRST_SCAN = 256
 # Maximum fetch size for a single ordered radius cursor. A sparse code can require several batches.
 MAX_SCANNED_OFFICES = 16_384
@@ -126,20 +128,27 @@ async def _assured_cells(session, candidates, bit_by_cell, args):
     """Check record-level evidence only for plan members, before counting providers or pricing any cell."""
     from api.ptg2_serving import _ptg2_geo_assured_address_sql
 
+    # Probe each candidate pair once. Independent provider and ZIP lists can scan a whole
+    # service index in a dense ZIP, and a single eligible office suffices for membership.
     statement = text(f"""
-        SELECT DISTINCT u.npi, COALESCE(u.zip5, LEFT(u.postal_code, 5)) AS zip5
-          FROM {contract.table("entity_address_unified")} u
-         WHERE u.npi = ANY(CAST(:npis AS bigint[])) AND u.type IN {_SERVICE_TYPES}
-           AND COALESCE(u.zip5, LEFT(u.postal_code, 5)) = ANY(CAST(:cells AS text[]))
-           AND COALESCE(u.confidence_score, 0) >= :floor AND {_ptg2_geo_assured_address_sql("u")}
+        SELECT candidate.npi, candidate.zip5
+          FROM unnest(CAST(:npis AS bigint[]), CAST(:cells AS text[])) AS candidate(npi, zip5)
+          CROSS JOIN LATERAL (
+              SELECT 1 FROM {contract.table("entity_address_unified")} u
+               WHERE u.npi = candidate.npi AND u.type IN {_SERVICE_TYPES}
+                 AND COALESCE(u.zip5, LEFT(u.postal_code, 5)) = candidate.zip5
+                 AND COALESCE(u.confidence_score, 0) >= :floor AND {_ptg2_geo_assured_address_sql("u")}
+               LIMIT 1
+          ) AS eligible
     """)
-    parameter_by_name = {"cells": list(bit_by_cell), "floor": parse_min_address_score(args)}
+    cells = tuple(bit_by_cell)
+    pairs = ((npi, cells[i]) for npi, mask in candidates.items() for i in positions(mask))
+    floor = parse_min_address_score(args)
     verified_cells_by_npi = {}
-    for batch in batched(candidates, PROVIDER_BATCH_SIZE):
-        for npi, zip5 in await session.execute(statement, {**parameter_by_name, "npis": list(batch)}):
-            bit = bit_by_cell[zip5]
-            if candidates[npi] & bit:
-                verified_cells_by_npi[npi] = verified_cells_by_npi.get(npi, 0) | bit
+    for batch in batched(pairs, _EVIDENCE_BATCH_SIZE):
+        npis, zips = zip(*batch, strict=True)
+        for npi, zip5 in await session.execute(statement, {"npis": npis, "cells": zips, "floor": floor}):
+            verified_cells_by_npi[npi] = verified_cells_by_npi.get(npi, 0) | bit_by_cell[zip5]
     return verified_cells_by_npi
 
 
