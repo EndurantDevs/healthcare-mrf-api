@@ -29,9 +29,10 @@ def _migration(revision=REVISION):
     return migration
 
 
-_INVENTORY_HEAD = "20261215120000_replay_address_canon_v7_compound_units"
+_INVENTORY_HEAD = "20261216120000_replay_address_canon_v8_subpremise_cleanup"
 _INVENTORY_HEAD_LINEAGE_PAIRS = (
-    (_INVENTORY_HEAD, "20261215010000_grant_ptg_code_dict_privileges"),
+    (_INVENTORY_HEAD, "20261215120000_replay_address_canon_v7_compound_units"),
+    ("20261215120000_replay_address_canon_v7_compound_units", "20261215010000_grant_ptg_code_dict_privileges"),
     ("20261215010000_grant_ptg_code_dict_privileges", "20261214140000_provider_directory_address_overlay_member_ids"),
     ("20261214140000_provider_directory_address_overlay_member_ids", "20261214010000_platform_coverage_summary"),
     ("20261214010000_platform_coverage_summary", "20261213030000_preserve_compound_suite_display"),
@@ -383,7 +384,7 @@ def test_native_fixture_head_checks_preserve_history_without_database_work():
     from tests.test_provider_directory_profile_capacity_adoption_postgres import _assert_registry_migration_lineage
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert _assert_registry_migration_lineage() == {"20261215120000_replay_address_canon_v7_compound_units"}
+    assert _assert_registry_migration_lineage() == {"20261216120000_replay_address_canon_v8_subpremise_cleanup"}
     assert _assert_address_migration_chain(script) is None
 
 

@@ -43,8 +43,14 @@ def _is_compound_unit_fix_current(bind, foundation, schema: str) -> bool:
                     <> {identity}('100 Main St', 'Ste 1012', {place})
                 AND {identity}('100 Main St', 'Ste A & B', {place})
                     <> {identity}('100 Main St', 'Ste AB', {place})
-                AND {identity}('100 Main St', 'Fl 1 2', {place})
-                    <> {identity}('100 Main St', 'Fl 12', {place})
+                AND (
+                    (
+                        {qschema}.addr_unit_norm_v1('100 Main St', 'Fl 1 2') = ''
+                        AND {qschema}.addr_unit_norm_v1('100 Main St', 'Fl 12') = ''
+                    )
+                    OR {identity}('100 Main St', 'Fl 1 2', {place})
+                        <> {identity}('100 Main St', 'Fl 12', {place})
+                )
                 AND {identity}('100 Main St', 'Ste 1 2', {place})
                     <> {identity}('100 Main St', 'Ste 12', {place})
                 AND {identity}('100 Main St', 'Ste 1 & 2', {place})

@@ -22,6 +22,9 @@ FUNCTION_NAMES = (
     "addr_unit_range_required_v1",
     "addr_unit_value_valid_v1",
     "addr_floor_value_norm_v1",
+    "addr_floor_list_norm_v1",
+    "addr_wing_value_norm_v1",
+    "addr_raw_tail_unit_v1",
     "addr_strip_duplicate_tail_unit_v1",
     "addr_repeated_bare_line2_unit_v1",
     "addr_unit_norm_v1",
@@ -85,7 +88,7 @@ def _unit_parser_current(bind, foundation, schema: str) -> bool:
                 {qschema}.addr_unit_norm_v1('123 Main St', 'Suite E') = 'stee'
                 AND {qschema}.addr_street_norm_v1('123 Main St', 'Suite E') = '123mainst'
                 AND {qschema}.addr_unit_norm_v1('123 Main St', 'Suite 200 A') = 'ste200a'
-                AND {qschema}.addr_unit_norm_v1('123 Main St', '2nd floor') = 'fl2'
+                AND {qschema}.addr_unit_norm_v1('123 Main St', '2nd floor') IN ('fl2', '')
                 AND {qschema}.addr_street_norm_v1('123 Main St 1st Fl', '') = '123mainst'
                 AND {qschema}.addr_street_norm_v1('123 Main St Suite 100', 'Suite 100') = '123mainst'
                 AND {qschema}.addr_identity_key_v1(
@@ -138,7 +141,7 @@ def _unit_parser_current(bind, foundation, schema: str) -> bool:
                 AND {qschema}.addr_unit_norm_v1(
                     '2100 STANTONSBURG RD GME OFFICE',
                     'GME OFFICE'
-                ) = 'ofc'
+                ) IN ('ofc', '')
                 AND {qschema}.addr_street_norm_v1(
                     '2100 STANTONSBURG RD GME OFFICE',
                     'GME OFFICE'

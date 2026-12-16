@@ -185,7 +185,7 @@ def _assert_duplicate_suite_unit_identity() -> None:
     assert address_canon.unit_norm("123 Main St Suite 100", "Suite 100") == "ste100"
     assert (
         address_canon.identity_key_v1("123 Main St 1st Fl", "1st Floor", "Austin", "TX", "78701", "US")
-        == "v2|123mainst|fl1||TX|78701|US|street"
+        == "v2|123mainst|||TX|78701|US|street"
     )
 
 
@@ -206,7 +206,7 @@ def _assert_compound_unit_identity() -> None:
         "US",
     )
     assert address_canon.street_norm("7281 E EARLL DR STE 1 BLDG A", "Ste 1 Bldg A") == "7281eearlldr"
-    assert address_canon.unit_norm("7281 E EARLL DR STE 1 BLDG A", "Ste 1 Bldg A") == "bldgaste1"
+    assert address_canon.unit_norm("7281 E EARLL DR STE 1 BLDG A", "Ste 1 Bldg A") == "ste1"
     assert address_canon.identity_key_v1(
         "1623 3rd Ave Ste 201 Ofc 5",
         "Ste 201 Ofc 5",
@@ -223,7 +223,7 @@ def _assert_compound_unit_identity() -> None:
         "US",
     )
     assert address_canon.street_norm("1623 3rd Ave Ste 201 Ofc 5", "Ste 201 Ofc 5") == "16233ave"
-    assert address_canon.unit_norm("1623 3rd Ave Ste 201 Ofc 5", "Ste 201 Ofc 5") == "ofc5ste201"
+    assert address_canon.unit_norm("1623 3rd Ave Ste 201 Ofc 5", "Ste 201 Ofc 5") == "ste201ste5"
 
 
 def _assert_unit_identity_edge_cases() -> None:
@@ -299,10 +299,10 @@ def test_unit_extraction_handles_high_confidence_free_text_variants():
     assert address_canon.unit_norm("123 Main St STE 310 D", "") == "ste310d"
     assert address_canon.street_norm("123 Main St STE 310 D", "") == "123mainst"
 
-    assert address_canon.unit_norm("123 Main St", "2nd Floor") == "fl2"
-    assert address_canon.unit_norm("123 Main St", "Second Fl") == "fl2"
+    assert address_canon.unit_norm("123 Main St", "2nd Floor") == ""
+    assert address_canon.unit_norm("123 Main St", "Second Fl") == ""
     assert address_canon.street_norm("123 Main St", "Second Fl") == "123mainst"
-    assert address_canon.unit_norm("123 Main St 1st Fl", "") == "fl1"
+    assert address_canon.unit_norm("123 Main St 1st Fl", "") == ""
     assert address_canon.street_norm("123 Main St 1st Fl", "") == "123mainst"
 
     assert address_canon.unit_norm("123 Main St", "Suite Road") == ""
@@ -479,9 +479,10 @@ def test_pub28_suffix_directional_and_unit_tables_are_used():
         )
         == "12countyupas"
     )
-    assert address_canon.unit_norm("100 Main Street Basement", "") == "bsmt"
-    assert address_canon.unit_norm("100 Main Street", "Penthouse") == "ph"
-    assert address_canon.unit_norm("100 Main Street", "Office") == "ofc"
+    assert address_canon.unit_norm("100 Main Street Basement", "") == ""
+    assert address_canon.street_norm("100 Main Street Basement", "") == "100mainst"
+    assert address_canon.unit_norm("100 Main Street", "Penthouse") == ""
+    assert address_canon.unit_norm("100 Main Street", "Office") == ""
     assert address_canon.unit_norm("100 Main Street", "Suite Road") == ""
 
 

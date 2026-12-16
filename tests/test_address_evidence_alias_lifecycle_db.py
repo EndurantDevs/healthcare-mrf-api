@@ -50,7 +50,7 @@ _ARCHIVE_CASE_BY_NAME = {
     "different_npi_target": ("55 Example Road", "Suite 9", "75006", 6),
     "archive_ambiguous_source": ("77 Archive Road 9", None, "75007", 1),
     "archive_ambiguous_target": ("77 Archive Road", "Suite 9", "75007", 6),
-    "archive_room_target": ("77 Archive Road", "Room 9", "75007", 6),
+    "archive_room_target": ("77 Archive Road", "Unit 9", "75007", 6),
     "drift_source": ("88 Original Source", None, "75008", 1),
     "drift_target": ("99 Original Target", None, "75008", 6),
     "cross_zip_source": ("89 Crosszip Road 9", None, "75008", 1),

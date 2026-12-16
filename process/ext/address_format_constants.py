@@ -11,7 +11,6 @@ from process.ext.address_pub28 import (
     PUB28_UNIT_DESIGNATOR_MAP,
 )
 
-
 _DISPLAY_SPACE_CODEPOINTS = (
     "\u00a0",
     "\u202f",
@@ -26,9 +25,7 @@ _DISPLAY_SPACE_CODEPOINTS = (
     "\u2001",
     "\u2000",
 )
-_DISPLAY_SPACE_TRANSLATION = str.maketrans(
-    {codepoint: " " for codepoint in _DISPLAY_SPACE_CODEPOINTS}
-)
+_DISPLAY_SPACE_TRANSLATION = str.maketrans({codepoint: " " for codepoint in _DISPLAY_SPACE_CODEPOINTS})
 _ASCII_WHITESPACE_RE = re.compile(r"[ \t\n\r\f\v]+")
 _US_ZIP9_RE = re.compile(r"^([0-9]{5})([0-9]{4})$")
 _US_ZIP4_SEPARATED_RE = re.compile(r"^([0-9]{5})[- ]([0-9]{4})$")
@@ -66,8 +63,10 @@ ADDRESS_UNIT_PREFIX_DISPLAY = {
     "lot": "Lot",
     "lowr": "Lower",
     "ofc": "Office",
+    "pav": "Pavilion",
     "ph": "Penthouse",
     "pier": "Pier",
+    "pmb": "PMB",
     "rear": "Rear",
     "rm": "Room",
     "side": "Side",
@@ -76,12 +75,14 @@ ADDRESS_UNIT_PREFIX_DISPLAY = {
     "ste": "Suite",
     "stop": "Stop",
     "trlr": "Trailer",
+    "twr": "Tower",
     "unit": "Unit",
     "uppr": "Upper",
+    "wing": "Wing",
 }
-_UNIT_PREFIX_DISPLAY = tuple(
-    sorted(ADDRESS_UNIT_PREFIX_DISPLAY.items(), key=lambda pair: -len(pair[0]))
-)
+DISPLAY_TENANT_UNIT_PREFIXES = frozenset({"ste", "unit", "apt"})
+DISPLAY_CONTAINER_UNIT_PREFIXES = frozenset({"bldg", "twr", "pav"})
+_UNIT_PREFIX_DISPLAY = tuple(sorted(ADDRESS_UNIT_PREFIX_DISPLAY.items(), key=lambda pair: -len(pair[0])))
 _ADDRESS_ACRONYMS = frozenset(
     {
         "APO",
@@ -134,8 +135,7 @@ _COMPOUND_DIRECTION_RE = re.compile(
     re.IGNORECASE,
 )
 _UNIT_DESIGNATOR_PATTERN = "|".join(
-    re.escape(designator)
-    for designator in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
+    re.escape(designator) for designator in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
 )
 _UNIT_MARKER_SEPARATOR_RE = re.compile(
     rf"(^|[\s,])({_UNIT_DESIGNATOR_PATTERN})[-/]([#A-Za-z0-9])",
@@ -149,13 +149,17 @@ _AMBIGUOUS_UNIT_WORDS = frozenset(
         "building",
         "department",
         "floor",
+        "floors",
         "front",
+        "hangar",
         "hanger",
         "key",
         "lobby",
         "lot",
         "lower",
+        "ms",
         "office",
+        "pavilion",
         "penthouse",
         "pier",
         "rear",
@@ -165,9 +169,11 @@ _AMBIGUOUS_UNIT_WORDS = frozenset(
         "space",
         "stop",
         "suite",
+        "tower",
         "trailer",
         "unit",
         "upper",
+        "wing",
     }
 )
 
@@ -183,9 +189,7 @@ def _humanize_word(token: str) -> str:
     upper_token = token.upper()
     if _ORDINAL_RE.fullmatch(token):
         return upper_token[:-2] + upper_token[-2:].lower()
-    if any(character.isdigit() for character in token) and any(
-        character.isalpha() for character in token
-    ):
+    if any(character.isdigit() for character in token) and any(character.isalpha() for character in token):
         return upper_token
     if upper_token in _ADDRESS_ACRONYMS:
         return upper_token
@@ -196,9 +200,7 @@ def _humanize_word(token: str) -> str:
 
 def _humanize_text(text: str) -> str:
     return "".join(
-        _humanize_word(token)
-        if any(character.isalnum() for character in token)
-        else token
+        _humanize_word(token) if any(character.isalnum() for character in token) else token
         for token in _TOKEN_RE.findall(text)
     )
 
@@ -207,9 +209,7 @@ def _humanize_unit_value(unit_value: str) -> str:
     upper_value = unit_value.upper()
     if _ORDINAL_RE.fullmatch(unit_value):
         return upper_value[:-2] + upper_value[-2:].lower()
-    if any(character.isdigit() for character in unit_value) and any(
-        character.isalpha() for character in unit_value
-    ):
+    if any(character.isdigit() for character in unit_value) and any(character.isalpha() for character in unit_value):
         return upper_value
     if upper_value in _ADDRESS_ACRONYMS:
         return upper_value

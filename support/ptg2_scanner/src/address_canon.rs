@@ -18,7 +18,7 @@ mod v7;
 const PUB28_SOURCE: &str = include_str!("../../../process/ext/address_pub28.py");
 pub const ADDRESS_IDENTITY_VERSION: u8 = 2;
 pub const ADDRESS_IDENTITY_PREFIX: &str = "v2";
-pub const ADDRESS_CANON_RULESET_VERSION: u8 = 7;
+pub const ADDRESS_CANON_RULESET_VERSION: u8 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CanonicalAddress {
@@ -353,8 +353,9 @@ fn strip_duplicate_tail_unit(street_text: String, unit: &str) -> String {
 fn finalize_unit_decision(street_text: String, initial_unit: String) -> UnitDecision {
     let mut collected = vec![initial_unit];
     let trimmed = v7::peel_additional_units_v7(street_text, &mut collected);
+    let has_street = trimmed.bytes().any(|b| b.is_ascii_alphanumeric());
     UnitDecision {
-        unit: v7::combine_unit_parts_v7(collected),
+        unit: v7::combine_unit_parts_v7(collected, has_street),
         street_text: trimmed,
     }
 }
@@ -645,6 +646,10 @@ fn is_unit_line(line: &str) -> bool {
     if floor.matched && !floor.unit.is_empty() {
         return true;
     }
+    let wing = v7::parse_full_wing_v7(line);
+    if wing.matched && !wing.unit.is_empty() {
+        return true;
+    }
     let unit = v7::parse_full_unit_v7(line);
     unit.matched && !unit.unit.is_empty()
 }
@@ -731,7 +736,9 @@ fn line2_unit_phrases(tokens: &[String]) -> Option<Line2Phrases> {
             value.push_str(joined);
             value_end += 1;
         }
-        if matches!(following, "floor" | "fl" | "flr") && floor_value_norm(token).is_some() {
+        if matches!(following, "floor" | "floors" | "fl" | "flr")
+            && floor_value_norm(token).is_some()
+        {
             phrases
                 .kept
                 .extend([token.to_string(), "floor".to_string()]);
@@ -741,6 +748,13 @@ fn line2_unit_phrases(tokens: &[String]) -> Option<Line2Phrases> {
                 .kept
                 .extend([following.to_string(), "floor".to_string()]);
             index = base_end;
+        } else if following == "wing"
+            && let Some(wing_unit) = v7::wing_value_norm_v7(token)
+        {
+            phrases
+                .kept
+                .extend(["wing".to_string(), wing_unit[4..].to_string()]);
+            index += 2;
         } else if let Some(prefix) = prefix.filter(|prefix| {
             value.bytes().any(|byte| byte.is_ascii_digit())
                 || (single_letter_unit_prefix_allowed(prefix)
@@ -756,10 +770,12 @@ fn line2_unit_phrases(tokens: &[String]) -> Option<Line2Phrases> {
                 value = dir_letter.to_string();
             }
             index = value_end;
-            let starts_floor = tokens
-                .get(index + 1)
-                .is_some_and(|word| matches!(word.trim_start_matches('-'), "floor" | "fl" | "flr"))
-                && floor_value_norm(&tokens[index]).is_some();
+            let starts_floor = tokens.get(index + 1).is_some_and(|word| {
+                matches!(
+                    word.trim_start_matches('-'),
+                    "floor" | "floors" | "fl" | "flr"
+                )
+            }) && floor_value_norm(&tokens[index]).is_some();
             if let Some(extra) = tokens.get(index).filter(|extra| {
                 !starts_floor
                     && ((extra.len() == 1 && extra.as_bytes()[0].is_ascii_lowercase())
@@ -879,7 +895,17 @@ fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
         let street_text = strip_duplicate_tail_unit(format!(" {l1} "), &unit);
         return finalize_unit_decision(street_text, unit);
     }
-    let line2_match = v7::parse_full_unit_v7(&l2);
+    let line2_wing_match = v7::parse_full_wing_v7(&l2);
+    if line2_wing_match.matched && !line2_wing_match.unit.is_empty() {
+        let unit = line2_wing_match.unit;
+        let street_text = strip_duplicate_tail_unit(format!(" {l1} "), &unit);
+        return finalize_unit_decision(street_text, unit);
+    }
+    let line2_match = v7::parse_full_unit_v7_guarded(
+        &l2,
+        l1.contains("pobox"),
+        v7::can_peel_guarded_tail(&l1, false),
+    );
     if line2_match.matched {
         if !line2_match.unit.is_empty() {
             let unit = line2_match.unit;
@@ -1696,7 +1722,7 @@ mod tests {
         );
         assert_eq!(
             result.identity_key.as_deref(),
-            Some("v2|519srosellerd|fl2||IL|60193|US|street")
+            Some("v2|519srosellerd|||IL|60193|US|street")
         );
     }
 
@@ -1765,7 +1791,7 @@ mod tests {
             Some("US"),
         );
         assert_eq!(multi_a.identity_key, multi_b.identity_key);
-        assert_eq!(multi_a.unit_norm, "bldg2fl4");
+        assert_eq!(multi_a.unit_norm, "bldg2");
 
         let diacritic = canonicalize_address(
             Some("500 N La Cañada Dr"),
@@ -2019,8 +2045,6 @@ mod tests {
             ("Ste 1A-2B", "Ste 1-A & 2-B", "ste1a-2b"),
             ("Ste 10-12 North", "Ste 10/12 N", "ste10-12n"),
             ("Ste 10 & 12 N", "Ste 10-12 North", "ste10-12n"),
-            ("Fl 1 & 2", "Fl 1-2", "fl1-2"),
-            ("Fl 10 & 20", "Fl 10-20", "fl10-20"),
             ("Ste 1-A", "Ste 1A", "ste1a"),
             ("Ste 1 A", "Ste 1A", "ste1a"),
             ("Ste B-200", "Ste B200", "steb200"),
@@ -2041,11 +2065,9 @@ mod tests {
             ("Ste A & B", "Ste AB"),
             ("Ste 1A-2B", "Ste 1A2B"),
             ("Ste 10-12 North", "Ste 1012 North"),
-            ("Rm 14-106", "Rm 14106"),
             ("Ste 2-8/2-9", "Ste 2829"),
             ("Ste 1 2", "Ste 12"),
             ("Fl 1 2", "Fl 12"),
-            ("Fl 1 & 2", "Fl 12"),
             ("Bldg 3 4", "Bldg 34"),
             ("Apt 3 5", "Apt 35"),
         ] {
@@ -2054,6 +2076,87 @@ mod tests {
             assert_ne!(
                 a.identity_key, b.identity_key,
                 "must stay distinct: {left} vs {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn canon_v8_strips_noise_subpremises_and_guards_containers_highways_and_lockboxes() {
+        let canon = |l1: &str, l2: &str| {
+            canonicalize_address(
+                Some(l1),
+                Some(l2),
+                Some("Austin"),
+                Some("TX"),
+                Some("78701"),
+                Some("US"),
+            )
+        };
+        for ((l1a, l2a), (l1b, l2b)) in [
+            (("100 Main St", "Floor 3"), ("100 Main St", "")),
+            (("100 Main St", "9th & 12th Floor"), ("100 Main St", "")),
+            (
+                ("100 Main St", "6th, 7th and 8th Floors"),
+                ("100 Main St", ""),
+            ),
+            (("100 Main St", "Floors 1 and 2"), ("100 Main St", "")),
+            (
+                ("100 Main St, 2nd Floor East Wing Suite 208", ""),
+                ("100 Main St", "Suite 208"),
+            ),
+            (("100 Main St", "5th Flr D Wing"), ("100 Main St", "")),
+            (
+                ("100 Main St, Office 200", ""),
+                ("100 Main St", "Suite 200"),
+            ),
+            (("100 Main St, Office", ""), ("100 Main St", "")),
+            (
+                ("100 Main St, Building A, Suite 200", ""),
+                ("100 Main St", "Suite 200"),
+            ),
+            (
+                ("100 Main St, Building A", "Suite 200"),
+                ("100 Main St", "Suite 200"),
+            ),
+            (
+                ("100 Main St, Tower 1 Apt 1407", ""),
+                ("100 Main St", "Apt 1407"),
+            ),
+            (
+                ("100 Main St, Pavilion B, Suite 300", ""),
+                ("100 Main St", "Suite 300"),
+            ),
+            (("100 Main St, Mail Stop 196", ""), ("100 Main St", "")),
+            (("100 Main St, M/S 123", ""), ("100 Main St", "")),
+            (("100 Main St, # MS 8414", ""), ("100 Main St", "")),
+            (("100 Main St, PMB # 84", ""), ("100 Main St", "")),
+            (
+                ("100 Main St, Ste 320 PMB 236", ""),
+                ("100 Main St", "Suite 320"),
+            ),
+            (("100 Main St, Hangar 4", ""), ("100 Main St", "")),
+        ] {
+            assert_eq!(
+                canon(l1a, l2a).identity_key,
+                canon(l1b, l2b).identity_key,
+                "expected match: ({l1a:?}, {l2a:?}) vs ({l1b:?}, {l2b:?})"
+            );
+        }
+        for ((l1a, l2a), (l1b, l2b)) in [
+            (("100 Main St", "Building A"), ("100 Main St", "")),
+            (("100 Main St", "Building A"), ("100 Main St", "Building B")),
+            (("100 Main St", "Tower 1"), ("100 Main St", "")),
+            (("100 Main St", "Pavilion B"), ("100 Main St", "")),
+            (("334-A MS 15 S", ""), ("334-A MS 16 S", "")),
+            (("100 Red Wing Rd", ""), ("100 Blue Wing Rd", "")),
+            (("100 East Wing", ""), ("100 West Wing", "")),
+            (("100 Ocean Front, Ste 200", ""), ("100 Ocean, Ste 200", "")),
+            (("DEPARTMENT 1234", ""), ("DEPARTMENT 5678", "")),
+        ] {
+            assert_ne!(
+                canon(l1a, l2a).identity_key,
+                canon(l1b, l2b).identity_key,
+                "expected distinct: ({l1a:?}, {l2a:?}) vs ({l1b:?}, {l2b:?})"
             );
         }
     }

@@ -29,6 +29,8 @@ from process.ext.address_format_constants import (
     _US_ZIP4_SEPARATED_RE,
     _US_ZIP9_RE,
     ADDRESS_UNIT_PREFIX_DISPLAY,
+    DISPLAY_CONTAINER_UNIT_PREFIXES,
+    DISPLAY_TENANT_UNIT_PREFIXES,
     PUB28_STREET_SUFFIX_MAP,
     _display_street_suffix,
     _humanize_unit_value,
@@ -48,6 +50,34 @@ _DISPLAY_UNIT_TAIL_RE = re.compile(
     rf"(?:([a-z0-9][a-z0-9-]*(?:\s*[/&]\s*[a-z0-9-]+)?)(?:\s+([a-z0-9]))?)?[\.,;:]*\s*$",
     re.IGNORECASE,
 )
+_DISPLAY_MAIL_STOP_RE = re.compile(
+    r"\bmail\s+stop\b\.?(?=\s*[-:/#]?\s*(?:(?:no|num|number)\.?\s*)?(?:#\s*)?[a-z]?-?[0-9])",
+    re.IGNORECASE,
+)
+_DISPLAY_MS_SLASH_RE = re.compile(
+    r"\bm\s*/\s*s\b\.?(?=\s*[-:/#]?\s*[a-z]?-?[0-9])",
+    re.IGNORECASE,
+)
+_DISPLAY_HASH_MS_RE = re.compile(
+    r"#\s*ms\b\.?(?=\s*[-:/#]?\s*[a-z]?-?[0-9])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_display_mailstop_same_len(value: str) -> str:
+    """Replace multi-word mail-stop markers with same-length tokens to preserve slice offsets."""
+    normalized = _DISPLAY_MAIL_STOP_RE.sub(
+        lambda m: "mailstop" + (" " * (len(m.group(0)) - 8)),
+        value,
+    )
+    normalized = _DISPLAY_MS_SLASH_RE.sub(
+        lambda m: "ms" + (" " * (len(m.group(0)) - 2)),
+        normalized,
+    )
+    return _DISPLAY_HASH_MS_RE.sub(
+        lambda m: "ms" + (" " * (len(m.group(0)) - 2)),
+        normalized,
+    )
 
 
 def _clean_component(value: str | None) -> str | None:
@@ -65,6 +95,15 @@ def _us_postal_code(value: str | None) -> str | None:
     if match is None:
         return value
     return f"{match.group(1)}-{match.group(2)}"
+
+
+def _us_postal_code_v2(value: str | None) -> str | None:
+    if value is None:
+        return None
+    match = _US_ZIP9_RE.fullmatch(value) or _US_ZIP4_SEPARATED_RE.fullmatch(value)
+    if match is None:
+        return value
+    return match.group(1)
 
 
 def _bounded_display(value: str) -> str | None:
@@ -160,13 +199,14 @@ def _display_tail_unit(
     address_line: str,
     *,
     is_line_one: bool,
-) -> tuple[str | None, str] | None:
+) -> tuple[str | None, str, str] | None:
     """Split one valid canonical tail unit without treating street words as units."""
     from process.ext.address_canon import _tail_unit
 
+    parse_value = _normalize_display_mailstop_same_len(address_line)
     parse_value = _UNIT_MARKER_SEPARATOR_RE.sub(
         lambda match: f"{match.group(1)}{match.group(2)} {match.group(3)}",
-        address_line,
+        parse_value,
     )
     source_padded = f" {address_line} "
     padded = f" {parse_value} "
@@ -175,10 +215,11 @@ def _display_tail_unit(
         return None
     unit_key, start = tail
     source_tail = _DISPLAY_UNIT_TAIL_RE.search(padded, start)
-    if source_tail is None and ("/" in padded[start:] or "&" in padded[start:]):
-        return None
     for prefix, display_prefix in _UNIT_PREFIX_DISPLAY:
         if unit_key == prefix or (unit_key.startswith(prefix) and len(unit_key) > len(prefix)):
+            is_kept_class = prefix in DISPLAY_TENANT_UNIT_PREFIXES or prefix in DISPLAY_CONTAINER_UNIT_PREFIXES
+            if is_kept_class and source_tail is None and ("/" in padded[start:] or "&" in padded[start:]):
+                return None
             raw_unit_value = unit_key[len(prefix) :]
             if (
                 source_tail is not None
@@ -207,7 +248,7 @@ def _display_tail_unit(
                     source_unit_value += f" {source_tail.group(4)}"
             unit_value = _humanize_unit_value(source_unit_value)
             unit_display = " ".join(component for component in (display_prefix, unit_value) if component)
-            return street_value, unit_display
+            return street_value, prefix, unit_display
     return None
 
 
@@ -262,46 +303,70 @@ def _render_component_text(
     return "".join(rendered_tokens)
 
 
+def _filter_display_units(
+    unit_items: list[tuple[str, str]],
+    *,
+    should_strip_containers: bool,
+) -> list[str]:
+    """Keep tenant units, keep containers only when unpaired, and strip noise subpremises."""
+    should_drop_containers = should_strip_containers or any(
+        prefix in DISPLAY_TENANT_UNIT_PREFIXES for prefix, _ in unit_items
+    )
+    return [
+        display
+        for prefix, display in unit_items
+        if prefix in DISPLAY_TENANT_UNIT_PREFIXES
+        or (not should_drop_containers and prefix in DISPLAY_CONTAINER_UNIT_PREFIXES)
+    ]
+
+
 def _humanize_address_component(
     cleaned: str,
     *,
     is_line_one: bool,
     is_us_style: bool,
+    should_strip_containers: bool = False,
+    should_preserve_streetless: bool = False,
 ) -> str | None:
     """Humanize one address line and its canonical tail units."""
     if is_us_style:
         cleaned = _BOX_HASH_RE.sub(lambda match: f"BOX {match.group(1)}", cleaned)
     original_cleaned = cleaned
-    unit_displays: list[str] = []
+    unit_items: list[tuple[str, str]] = []
     while is_us_style:
         unit_tail = _display_tail_unit(cleaned, is_line_one=is_line_one)
         if unit_tail is None:
             break
-        street_value, unit_display = unit_tail
+        street_value, prefix, unit_display = unit_tail
         if street_value == cleaned:
             break
-        unit_displays.insert(0, unit_display)
+        unit_items.insert(0, (prefix, unit_display))
         cleaned = street_value
         if cleaned is None:
             break
+    kept_units = _filter_display_units(unit_items, should_strip_containers=should_strip_containers)
     if not is_line_one:
-        if cleaned is None and unit_displays:
-            return ", ".join(unit_displays)
+        if cleaned is None and unit_items:
+            if should_preserve_streetless:
+                return ", ".join(display for _, display in unit_items) or None
+            return ", ".join(kept_units) or None
         cleaned = original_cleaned
-        unit_displays.clear()
+        kept_units.clear()
     if cleaned is None:
-        return ", ".join(unit_displays) or None
+        if is_line_one and unit_items:
+            return ", ".join(display for _, display in unit_items) or None
+        return ", ".join(kept_units) or None
     cleaned = _PO_BOX_RE.sub("PO Box ", cleaned).rstrip(" ,;:") or None
     if cleaned is None:
-        return ", ".join(unit_displays) or None
+        return ", ".join(kept_units) or None
     component_kind = "line1" if is_line_one else "line2"
     rendered = _render_component_text(
         cleaned,
         component_kind=component_kind,
         is_us_style=is_us_style,
     )
-    if is_line_one and unit_displays:
-        display_units = ", ".join(unit_displays)
+    if is_line_one and kept_units:
+        display_units = ", ".join(kept_units)
         rendered = f"{rendered.rstrip(' ,;:')}, {display_units}" if rendered else display_units
     return rendered
 
@@ -311,6 +376,8 @@ def _humanize_component(
     *,
     component_kind: str,
     is_us_style: bool,
+    should_strip_containers: bool = False,
+    should_preserve_streetless: bool = False,
 ) -> str | None:
     """Humanize one structured component without importing display labels."""
     cleaned = _clean_component(component_value)
@@ -329,6 +396,8 @@ def _humanize_component(
             cleaned,
             is_line_one=component_kind == "line1",
             is_us_style=is_us_style,
+            should_strip_containers=should_strip_containers,
+            should_preserve_streetless=should_preserve_streetless,
         )
     if component_kind == "postal":
         return cleaned.upper()
@@ -392,6 +461,24 @@ def render_formatted_address_v1(
     return _bounded_display(rendered)
 
 
+def _v2_line_cleanup_flags(
+    first_line: str | None,
+    second_line: str | None,
+    *,
+    is_us_style: bool,
+) -> tuple[bool, bool]:
+    """Compute container-stripping and streetless/PO-Box preservation flags for US V2 formatting."""
+    if not is_us_style:
+        return False, False
+    from process.ext.address_canon import street_norm, unit_norm
+
+    combined_unit = unit_norm(first_line, second_line)
+    combined_street = street_norm(first_line, second_line) or ""
+    should_strip_containers = any(combined_unit.startswith(prefix) for prefix in DISPLAY_TENANT_UNIT_PREFIXES)
+    should_preserve_streetless = not combined_street or combined_street.startswith("pobox")
+    return should_strip_containers, should_preserve_streetless
+
+
 def render_formatted_address_v2(
     first_line: str | None,
     second_line: str | None,
@@ -405,10 +492,16 @@ def render_formatted_address_v2(
     cleaned_country = _clean_component(country_code)
     country_key = _country_key(cleaned_country)
     is_us_style = cleaned_country is None or country_key in _DEFAULT_US_COUNTRIES
+    should_strip_containers, should_preserve_streetless = _v2_line_cleanup_flags(
+        first_line,
+        second_line,
+        is_us_style=is_us_style,
+    )
     line_one = _humanize_component(
         first_line,
         component_kind="line1",
         is_us_style=is_us_style,
+        should_strip_containers=should_strip_containers,
     )
     line_two = _display_second_line_v2(
         line_one,
@@ -416,6 +509,8 @@ def render_formatted_address_v2(
             second_line,
             component_kind="line2",
             is_us_style=is_us_style,
+            should_strip_containers=should_strip_containers,
+            should_preserve_streetless=should_preserve_streetless,
         ),
         source_line_one=first_line,
         source_line_two=second_line,
@@ -436,7 +531,7 @@ def render_formatted_address_v2(
         is_us_style=is_us_style,
     )
     if is_us_style:
-        postal = _us_postal_code(postal)
+        postal = _us_postal_code_v2(postal)
 
     state_postal = " ".join(component for component in (state, postal) if component) or None
     locality = ", ".join(component for component in (city, state_postal) if component) or None

@@ -25,6 +25,7 @@ from process.ext.address_canon_v7 import (
     V7_ROUTE_DESIGNATOR_TOKENS,
     V7_SINGLE_LETTER_UNIT_PREFIXES,
     V7_SPACED_UNIT_SUFFIX_PREFIXES,
+    WING_VALUE_V7_PATTERN,
 )
 from process.ext.address_pub28 import (
     PUB28_DIRECTIONAL_MAP,
@@ -66,8 +67,14 @@ def _unit_body_sql_pattern() -> str:
     )
 
 
+def _floor_list_sql_pattern() -> str:
+    sep = r"\s*(?:,\s*(?:&|\mand\M)|[-,/&]|\mand\M)\s*"
+    atom = rf"(?:{FLOOR_VALUE_V7_PATTERN})"
+    return rf"{atom}(?:{sep}{atom}){{0,4}}"
+
+
 def fold_and_pobox_sql(var_name: str) -> str:
-    """Emit PL/pgSQL statements folding text and normalizing PO Box forms on ``var_name``."""
+    """Emit PL/pgSQL statements folding text, normalizing PO Box forms, and unifying mail-stop tags."""
     from_lit, to_lit = fold_translate_args_sql()
     return rf"""
     {var_name} := translate(COALESCE({var_name}, ''), {from_lit}, {to_lit});
@@ -87,6 +94,30 @@ def fold_and_pobox_sql(var_name: str) -> str:
         IF strpos({var_name}, 'pobox') > 0 AND strpos({var_name}, '#') > 0 THEN
             {var_name} := regexp_replace({var_name}, '\mpobox\.?\s*(?:no\.?\s*)?#\s*([0-9a-z]+)', 'pobox \1', 'g');
         END IF;
+    END IF;
+    IF strpos({var_name}, 'mail') > 0 THEN
+        {var_name} := regexp_replace(
+            {var_name},
+            '\mmail\s+stop\M\.?(?=\s*[-:/#]?\s*(?:(?:no|num|number)\.?\s*)?(?:#\s*)?[a-z]?-?[0-9])',
+            ' mailstop ',
+            'g'
+        );
+    END IF;
+    IF strpos({var_name}, '/') > 0 AND strpos({var_name}, 'm') > 0 THEN
+        {var_name} := regexp_replace(
+            {var_name},
+            '\mm\s*/\s*s\M\.?(?=\s*[-:/#]?\s*[a-z]?-?[0-9])',
+            ' mailstop ',
+            'g'
+        );
+    END IF;
+    IF strpos({var_name}, '#') > 0 AND strpos({var_name}, 'ms') > 0 THEN
+        {var_name} := regexp_replace(
+            {var_name},
+            '#\s*ms\M\.?(?=\s*[-:/#]?\s*[a-z]?-?[0-9])',
+            ' mailstop ',
+            'g'
+        );
     END IF;"""
 
 
@@ -182,7 +213,7 @@ _PARSE_UNIT_BLOCK_TEMPLATE = r"""
                 EXIT parse_unit_v7;
             END IF;
             IF u_pfx = 'fl' THEN
-                u_fl := {qschema}.addr_floor_value_norm_v1(u_raw);
+                u_fl := {qschema}.addr_floor_list_norm_v1(u_raw);
                 IF COALESCE(u_fl, '') <> '' THEN
                     out_u := 'fl' || u_fl;
                     out_has_val := true;
@@ -202,7 +233,7 @@ _PARSE_UNIT_BLOCK_TEMPLATE = r"""
                    AND u_core_out IN ({invalid_vals}) THEN
                     EXIT parse_unit_v7;
                 END IF;
-                out_u := u_pfx || u_core_out;
+                out_u := (CASE WHEN u_pfx = 'ofc' THEN 'ste' ELSE u_pfx END) || u_core_out;
                 out_has_val := true;
             ELSIF cardinality(u_parts) = 2 THEN
                 u_p1 := regexp_replace(u_parts[2], '[^a-z0-9]', '', 'g');
@@ -226,7 +257,7 @@ _PARSE_UNIT_BLOCK_TEMPLATE = r"""
                     EXIT parse_unit_v7;
                 END IF;
                 EXIT parse_unit_v7 WHEN u_clean = '' OR u_clean IN ({invalid_vals});
-                out_u := u_pfx || u_clean;
+                out_u := (CASE WHEN u_pfx = 'ofc' THEN 'ste' ELSE u_pfx END) || u_clean;
                 out_has_val := true;
             END IF;
         END;"""
@@ -262,6 +293,11 @@ _TAIL_UNIT_BLOCK_TEMPLATE = r"""
             t_hit integer;
             t_m text[];
             t_fl text;
+            t_wing text;
+            t_pre text;
+            t_pre_toks text[];
+            t_can_peel boolean;
+            t_raw_pfx text;
             in_pfx text;
             in_val text;
             out_u text;
@@ -276,12 +312,52 @@ _TAIL_UNIT_BLOCK_TEMPLATE = r"""
                     t_hit := regexp_instr(tail_src, {floor_tail_pat}, t_scan);
                     EXIT WHEN t_hit = 0;
                     t_m := regexp_match(substring(tail_src FROM t_hit), {floor_tail_pat});
-                    t_fl := {qschema}.addr_floor_value_norm_v1(t_m[2]);
+                    t_fl := {qschema}.addr_floor_list_norm_v1(t_m[2]);
                     IF COALESCE(t_fl, '') <> '' THEN
                         tail_u := 'fl' || t_fl;
                         tail_rem := left(tail_src, t_hit - 1);
                         tail_has_val := true;
                         EXIT tail_unit_v7;
+                    END IF;
+                    t_scan := t_hit + 1;
+                END LOOP;
+                t_scan := 1;
+                WHILE t_scan <= length(tail_src) LOOP
+                    t_hit := regexp_instr(tail_src, {floor_pfx_tail_pat}, t_scan);
+                    EXIT WHEN t_hit = 0;
+                    t_m := regexp_match(substring(tail_src FROM t_hit), {floor_pfx_tail_pat});
+                    t_fl := {qschema}.addr_floor_list_norm_v1(t_m[2]);
+                    IF COALESCE(t_fl, '') <> '' THEN
+                        tail_u := 'fl' || t_fl;
+                        tail_rem := left(tail_src, t_hit - 1);
+                        tail_has_val := true;
+                        EXIT tail_unit_v7;
+                    END IF;
+                    t_scan := t_hit + 1;
+                END LOOP;
+            END IF;
+            IF strpos(tail_src, 'wing') > 0 THEN
+                t_scan := 1;
+                WHILE t_scan <= length(tail_src) LOOP
+                    t_hit := regexp_instr(tail_src, {wing_tail_pat}, t_scan);
+                    EXIT WHEN t_hit = 0;
+                    t_m := regexp_match(substring(tail_src FROM t_hit), {wing_tail_pat});
+                    t_wing := {qschema}.addr_wing_value_norm_v1(t_m[2]);
+                    IF COALESCE(t_wing, '') <> '' THEN
+                        t_pre := translate(left(tail_src, t_hit - 1), {fold_from}, {fold_to});
+                        t_pre_toks := array_remove(regexp_split_to_array(t_pre, '[^a-z0-9]+'), '');
+                        t_can_peel := cardinality(t_pre_toks) = 0
+                            OR right(rtrim(t_pre), 1) IN (',', '#')
+                            OR t_pre_toks[2:] && ARRAY[{suffixes_in}]
+                            OR {has_route_t_pre}
+                            OR t_pre_toks[1] !~ '^[0-9]+[a-z]?$'
+                            OR t_pre_toks[cardinality(t_pre_toks)] IN ('floor', 'floors', 'flr', 'fl');
+                        IF t_can_peel THEN
+                            tail_u := t_wing;
+                            tail_rem := left(tail_src, t_hit - 1);
+                            tail_has_val := true;
+                            EXIT tail_unit_v7;
+                        END IF;
                     END IF;
                     t_scan := t_hit + 1;
                 END LOOP;
@@ -294,6 +370,24 @@ _TAIL_UNIT_BLOCK_TEMPLATE = r"""
                     t_m := regexp_match(substring(tail_src FROM t_hit), {unit_tail_pat});
                     in_pfx := COALESCE(t_m[2], t_m[4]);
                     in_val := COALESCE(t_m[3], t_m[5], t_m[6], t_m[7], '');
+                    t_raw_pfx := lower(btrim(COALESCE(in_pfx, '')));
+                    IF t_raw_pfx = 'pmb' AND strpos(tail_src, 'pobox') > 0 THEN
+                        t_scan := t_hit + 1;
+                        CONTINUE;
+                    END IF;
+                    IF t_raw_pfx = 'ms' THEN
+                        t_pre := translate(left(tail_src, t_hit - 1), {fold_from}, {fold_to});
+                        t_pre_toks := array_remove(regexp_split_to_array(t_pre, '[^a-z0-9]+'), '');
+                        t_can_peel := cardinality(t_pre_toks) = 0
+                            OR right(rtrim(t_pre), 1) IN (',', '#')
+                            OR t_pre_toks[2:] && ARRAY[{suffixes_in}]
+                            OR {has_route_t_pre}
+                            OR t_pre_toks[1] !~ '^[0-9]+[a-z]?$';
+                        IF NOT t_can_peel THEN
+                            t_scan := t_hit + 1;
+                            CONTINUE;
+                        END IF;
+                    END IF;
                     {parse_unit_sql}
                     IF out_u <> '' THEN
                         tail_u := out_u;
@@ -327,12 +421,22 @@ _TAIL_UNIT_BLOCK_TEMPLATE = r"""
 
 def tail_unit_block_sql(qschema: str) -> str:
     """Emit a PL/pgSQL block finding a trailing unit in ``tail_src``."""
+    floor_list_pat = _floor_list_sql_pattern()
+    fold_from, fold_to = fold_translate_args_sql()
     return _TAIL_UNIT_BLOCK_TEMPLATE.format(
         qschema=qschema,
-        floor_tail_pat=sql_literal(rf"(^|[-\s,(/])({FLOOR_VALUE_V7_PATTERN})\s+(?:floor|flr|fl)\.?\s*\)?[-\s.,;:]*$"),
+        fold_from=fold_from,
+        fold_to=fold_to,
+        floor_tail_pat=sql_literal(rf"(^|[-\s,(/])({floor_list_pat})\s+(?:floors|floor|flr|fl)\.?\s*\)?[-\s.,;:]*$"),
+        floor_pfx_tail_pat=sql_literal(
+            rf"(^|[-\s,(/])(?:floors|floor|flr|fl)\.?(?:\s*[-:/#]\s*|\s+)({floor_list_pat})\s*\)?[-\s.,;:]*$"
+        ),
+        wing_tail_pat=sql_literal(rf"(^|[-\s,(/])({WING_VALUE_V7_PATTERN})\s+wing\.?\s*\)?[-\s.,;:]*$"),
         unit_tail_pat=sql_literal(rf"(^|[-\s,(/]){_unit_body_sql_pattern()}\s*\)?[-\s.,;:]*$"),
         glued_hash_pat=sql_literal(rf"([a-z0-9])(#)\s*({UNIT_VALUE_CORE_PATTERN})\s*\)?[-\s.,;:]*$"),
         text_unit_pattern=TEXT_UNIT_PATTERN,
+        suffixes_in=sql_in_list(set(PUB28_STREET_SUFFIX_MAP)),
+        has_route_t_pre=_has_route_sql("t_pre_toks", named_only=False),
         parse_unit_sql=parse_unit_block_sql(qschema),
     )
 
@@ -509,16 +613,21 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
         BEGIN
             t2 := array_remove(regexp_split_to_array(l2, '[^a-z0-9]+'), '');
             EXIT line_pair_v7 WHEN cardinality(t2) = 0;
-            m_line := regexp_match(l2, {floor_full_pat});
-            IF m_line IS NOT NULL AND COALESCE({qschema}.addr_floor_value_norm_v1(m_line[1]), '') <> '' THEN
+            m_line := COALESCE(regexp_match(l2, {floor_full_pat}), regexp_match(l2, {floor_pfx_full_pat}));
+            IF m_line IS NOT NULL AND COALESCE({qschema}.addr_floor_list_norm_v1(m_line[1]), '') <> '' THEN
                 l2_is_unit := true;
             ELSE
-                m_line := regexp_match(l2, {unit_full_pat});
-                IF m_line IS NOT NULL THEN
-                    in_pfx := COALESCE(m_line[1], m_line[3]);
-                    in_val := COALESCE(m_line[2], m_line[4], m_line[5], m_line[6], '');
-                    {parse_unit_sql}
-                    l2_is_unit := (out_u <> '');
+                m_line := regexp_match(l2, {wing_full_pat});
+                IF m_line IS NOT NULL AND COALESCE({qschema}.addr_wing_value_norm_v1(m_line[1]), '') <> '' THEN
+                    l2_is_unit := true;
+                ELSE
+                    m_line := regexp_match(l2, {unit_full_pat});
+                    IF m_line IS NOT NULL THEN
+                        in_pfx := COALESCE(m_line[1], m_line[3]);
+                        in_val := COALESCE(m_line[2], m_line[4], m_line[5], m_line[6], '');
+                        {parse_unit_sql}
+                        l2_is_unit := (out_u <> '');
+                    END IF;
                 END IF;
             END IF;
             EXIT line_pair_v7 WHEN l2_is_unit;
@@ -541,16 +650,21 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
                AND cardinality(t2) >= 3
                AND t2[1] ~ '^[0-9]+[a-z]?$'
                AND (t2[2:] && ARRAY[{suffixes_in}] OR {has_route_t2}) THEN
-                m_line := regexp_match(l1, {floor_full_pat});
-                IF m_line IS NOT NULL AND COALESCE({qschema}.addr_floor_value_norm_v1(m_line[1]), '') <> '' THEN
+                m_line := COALESCE(regexp_match(l1, {floor_full_pat}), regexp_match(l1, {floor_pfx_full_pat}));
+                IF m_line IS NOT NULL AND COALESCE({qschema}.addr_floor_list_norm_v1(m_line[1]), '') <> '' THEN
                     l1_is_unit := true;
                 ELSE
-                    m_line := regexp_match(l1, {unit_full_pat});
-                    IF m_line IS NOT NULL THEN
-                        in_pfx := COALESCE(m_line[1], m_line[3]);
-                        in_val := COALESCE(m_line[2], m_line[4], m_line[5], m_line[6], '');
-                        {parse_unit_sql}
-                        l1_is_unit := (out_u <> '');
+                    m_line := regexp_match(l1, {wing_full_pat});
+                    IF m_line IS NOT NULL AND COALESCE({qschema}.addr_wing_value_norm_v1(m_line[1]), '') <> '' THEN
+                        l1_is_unit := true;
+                    ELSE
+                        m_line := regexp_match(l1, {unit_full_pat});
+                        IF m_line IS NOT NULL THEN
+                            in_pfx := COALESCE(m_line[1], m_line[3]);
+                            in_val := COALESCE(m_line[2], m_line[4], m_line[5], m_line[6], '');
+                            {parse_unit_sql}
+                            l1_is_unit := (out_u <> '');
+                        END IF;
                     END IF;
                 END IF;
                 l1_c := l1;
@@ -598,13 +712,16 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
                     value_end := value_end + 1;
                 END LOOP;
                 dir_ltr := CASE WHEN pfx IN ({dir_prefixes_in}) AND length(nxt) > 1 THEN ({dir_case_nxt}) ELSE NULL END;
-                IF nxt IN ('floor', 'fl', 'flr')
+                IF nxt IN ('floor', 'floors', 'fl', 'flr')
                    AND COALESCE({qschema}.addr_floor_value_norm_v1(tok), '') <> '' THEN
                     kept := kept || ARRAY[tok, 'floor'];
                     phrase_at := phrase_at + 2;
                 ELSIF pfx = 'fl' AND COALESCE({qschema}.addr_floor_value_norm_v1(nxt), '') <> '' THEN
                     kept := kept || ARRAY[nxt, 'floor'];
                     phrase_at := base_end;
+                ELSIF nxt = 'wing' AND COALESCE({qschema}.addr_wing_value_norm_v1(tok), '') <> '' THEN
+                    kept := kept || ARRAY['wing', substring({qschema}.addr_wing_value_norm_v1(tok) FROM 5)];
+                    phrase_at := phrase_at + 2;
                 ELSIF pfx IS NOT NULL AND (
                     unit_value ~ '[0-9]'
                     OR (pfx IN ({single_letter_in}) AND nxt ~ '^[a-z]$')
@@ -616,7 +733,7 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
                     kept := kept || ARRAY[pfx, unit_value];
                     phrase_at := value_end;
                     IF COALESCE(phrase_parts[phrase_at], '') <> ''
-                       AND NOT (ltrim(COALESCE(phrase_parts[phrase_at + 1], ''), '-') IN ('floor', 'fl', 'flr')
+                       AND NOT (ltrim(COALESCE(phrase_parts[phrase_at + 1], ''), '-') IN ('floor', 'floors', 'fl', 'flr')
                                 AND COALESCE({qschema}.addr_floor_value_norm_v1(phrase_parts[phrase_at]), '') <> '')
                        AND (
                            phrase_parts[phrase_at] ~ '^[a-z]$'
@@ -659,9 +776,21 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
         BEGIN
             IF l2 <> '' THEN
                 IF strpos(l2, 'fl') > 0 THEN
-                    m_line := regexp_match(l2, {floor_full_pat});
-                    IF m_line IS NOT NULL AND COALESCE({qschema}.addr_floor_value_norm_v1(m_line[1]), '') <> '' THEN
-                        out_u := 'fl' || {qschema}.addr_floor_value_norm_v1(m_line[1]);
+                    m_line := COALESCE(regexp_match(l2, {floor_full_pat}), regexp_match(l2, {floor_pfx_full_pat}));
+                    IF m_line IS NOT NULL AND COALESCE({qschema}.addr_floor_list_norm_v1(m_line[1]), '') <> '' THEN
+                        out_u := 'fl' || {qschema}.addr_floor_list_norm_v1(m_line[1]);
+                        peeled := ARRAY[out_u];
+                        tail_src := ' ' || l1 || ' ';
+                        {tail_unit_sql}
+                        st_work := CASE WHEN tail_u = out_u THEN tail_rem ELSE tail_src END;
+                        EXIT pick_primary;
+                    END IF;
+                END IF;
+
+                IF strpos(l2, 'wing') > 0 THEN
+                    m_line := regexp_match(l2, {wing_full_pat});
+                    IF m_line IS NOT NULL AND COALESCE({qschema}.addr_wing_value_norm_v1(m_line[1]), '') <> '' THEN
+                        out_u := {qschema}.addr_wing_value_norm_v1(m_line[1]);
                         peeled := ARRAY[out_u];
                         tail_src := ' ' || l1 || ' ';
                         {tail_unit_sql}
@@ -674,18 +803,28 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
                 IF m_line IS NOT NULL THEN
                     in_pfx := COALESCE(m_line[1], m_line[3]);
                     in_val := COALESCE(m_line[2], m_line[4], m_line[5], m_line[6], '');
-                    {parse_unit_sql}
-                    IF out_u <> '' THEN
-                        peeled := ARRAY[out_u];
-                        tail_src := ' ' || l1 || ' ';
-                        {tail_unit_sql}
-                        st_work := CASE WHEN tail_u = out_u THEN tail_rem ELSE tail_src END;
-                    ELSE
-                        decided_unit := '';
-                        decided_street := ' ' || l1 || ' ' || l2 || ' ';
-                        EXIT unit_decision_v7;
+                    IF NOT (in_pfx = 'pmb' AND strpos(l1, 'pobox') > 0) THEN
+                        rem_toks := array_remove(regexp_split_to_array(l1, '[^a-z0-9]+'), '');
+                        IF in_pfx <> 'ms'
+                           OR cardinality(rem_toks) = 0
+                           OR right(rtrim(l1), 1) IN (',', '#')
+                           OR rem_toks[2:] && ARRAY[{suffixes_in}]
+                           OR {has_route_rem}
+                           OR rem_toks[1] !~ '^[0-9]+[a-z]?$' THEN
+                            {parse_unit_sql}
+                            IF out_u <> '' THEN
+                                peeled := ARRAY[out_u];
+                                tail_src := ' ' || l1 || ' ';
+                                {tail_unit_sql}
+                                st_work := CASE WHEN tail_u = out_u THEN tail_rem ELSE tail_src END;
+                            ELSE
+                                decided_unit := '';
+                                decided_street := ' ' || l1 || ' ' || l2 || ' ';
+                                EXIT unit_decision_v7;
+                            END IF;
+                            EXIT pick_primary;
+                        END IF;
                     END IF;
-                    EXIT pick_primary;
                 END IF;
 
                 l1_c := btrim(regexp_replace(l1, '\s+', ' ', 'g'));
@@ -747,8 +886,8 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
             EXIT unit_decision_v7;
         END;
 
-        -- Compound unit peeling (up to 4 passes)
-        FOR peel_pass IN 1..4 LOOP
+        -- Compound unit peeling (up to 6 passes)
+        FOR peel_pass IN 1..6 LOOP
             IF strpos(st_work, 'pmb') > 0 AND strpos(st_work, 'pobox') = 0 THEN
                 pmb_hit := regexp_instr(st_work, {pmb_tail_pat}, 1);
                 IF pmb_hit > 0 THEN
@@ -761,16 +900,31 @@ _UNIT_DECISION_V7_TEMPLATE = r"""
             END IF;
             tail_src := st_work;
             {tail_unit_sql}
-            EXIT WHEN tail_u = '' OR NOT tail_has_val;
+            EXIT WHEN tail_u = '';
             rem_toks := array_remove(regexp_split_to_array(tail_rem, '[^a-z0-9]+'), '');
             EXIT WHEN cardinality(rem_toks) < 2 OR NOT (rem_toks[1] ~ '^[0-9]+[a-z]?$' OR rem_toks[1] = 'pobox');
+            EXIT WHEN NOT tail_has_val
+                AND NOT ({named_street_rem} OR right(rtrim(tail_rem), 1) = ',');
             peeled := peeled || tail_u;
             st_work := tail_rem || ' ';
         END LOOP;
 
-        SELECT COALESCE(string_agg(u, '' ORDER BY ({rank_case}), ({pfx_case}), u), '')
+        WITH uniq AS (
+            SELECT DISTINCT u, ({pfx_case}) AS u_kind, ({rank_case}) AS rnk
+              FROM unnest(peeled) AS t(u)
+             WHERE u <> ''
+        ),
+        flags AS (
+            SELECT
+                (st_work ~ '[a-z0-9]') AS has_street,
+                EXISTS (SELECT 1 FROM uniq WHERE uniq.u_kind IN ('ste', 'unit', 'apt')) AS has_tenant
+        )
+        SELECT COALESCE(string_agg(uniq.u, '' ORDER BY uniq.rnk, uniq.u_kind, uniq.u), '')
           INTO decided_unit
-          FROM (SELECT DISTINCT u FROM unnest(peeled) AS t(u) WHERE u <> '') AS uniq;
+          FROM uniq, flags
+         WHERE NOT flags.has_street
+            OR (flags.has_tenant AND uniq.u_kind IN ('ste', 'unit', 'apt'))
+            OR (NOT flags.has_tenant AND uniq.u_kind IN ('bldg', 'twr', 'pav'));
         decided_street := st_work;
     END;"""
 
@@ -785,11 +939,16 @@ def unit_decision_v7_sql(
 ) -> str:
     """Emit the shared V7 PL/pgSQL unit-decision block producing ``decided_unit`` and ``decided_street``."""
     rank_case, pfx_case = _unit_rank_case_sql()
+    floor_list_pat = _floor_list_sql_pattern()
     return _UNIT_DECISION_V7_TEMPLATE.format(
         qschema=qschema,
         fold_l1=fold_and_pobox_sql("l1"),
         fold_l2=fold_and_pobox_sql("l2"),
-        floor_full_pat=sql_literal(rf"^\s*\(?\s*({FLOOR_VALUE_V7_PATTERN})\s+(?:floor|flr|fl)\.?\s*\)?[-\s.,;:]*$"),
+        floor_full_pat=sql_literal(rf"^\s*\(?\s*({floor_list_pat})\s+(?:floors|floor|flr|fl)\.?\s*\)?[-\s.,;:]*$"),
+        floor_pfx_full_pat=sql_literal(
+            rf"^\s*\(?\s*(?:floors|floor|flr|fl)\.?(?:\s*[-:/#]\s*|\s+)({floor_list_pat})\s*\)?[-\s.,;:]*$"
+        ),
+        wing_full_pat=sql_literal(rf"^\s*\(?\s*({WING_VALUE_V7_PATTERN})\s+wing\.?\s*\)?[-\s.,;:]*$"),
         unit_full_pat=sql_literal(rf"^\s*\(?\s*{_unit_body_sql_pattern()}\s*\)?[-\s.,;:]*$"),
         pmb_tail_pat=sql_literal(r"(^|[-\s,(/])pmb\.?\s*[-:/#]?\s*(?:#\s*)?[0-9]+[a-z]?\s*\)?[-\s.,;:]*$"),
         suffixes_in=sql_in_list(set(PUB28_STREET_SUFFIX_MAP)),
@@ -806,7 +965,9 @@ def unit_decision_v7_sql(
         pfx_case=pfx_case,
         has_route_t1=_has_route_sql("t1", named_only=False),
         has_route_t2=_has_route_sql("t2", named_only=False),
+        has_route_rem=_has_route_sql("rem_toks", named_only=False),
         named_street_t1=_named_street_type_v7_sql("t1"),
+        named_street_rem=_named_street_type_v7_sql("rem_toks"),
         inline_both=inline_unit_tail_v7_sql(
             "t1 || t2",
             excluded_suffixes=excluded_suffixes,

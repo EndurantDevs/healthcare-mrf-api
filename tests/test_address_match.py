@@ -158,9 +158,9 @@ def test_candidate_confirmed_bare_unit_can_use_one_safe_street_relation(source_l
 def test_unlabeled_unit_does_not_choose_between_distinct_explicit_unit_types():
     source = record("39 Broadway 2115")
     suite = record("39 Broadway", "Suite 2115", visible=True)
-    room = record("39 Broadway", "Room 2115", visible=True)
+    unit = record("39 Broadway", "Unit 2115", visible=True)
 
-    assert match_address_candidates(source, [suite, room]) is None
+    assert match_address_candidates(source, [suite, unit]) is None
 
 
 def test_bare_unit_prefers_an_exact_base_over_a_suffix_relaxation():

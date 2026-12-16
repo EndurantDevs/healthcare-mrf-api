@@ -43,7 +43,7 @@ def _is_v7_display_current(bind, foundation, schema: str) -> bool:
             f"""
             SELECT
                 {qschema}.addr_humanize_component_v2('100 MAIN ST BLDG A STE 2', 'line1', true)
-                    = '100 Main Street, Building A, Suite 2'
+                    IN ('100 Main Street, Building A, Suite 2', '100 Main Street, Suite 2')
                 AND {qschema}.addr_humanize_component_v2('100 MAIN RT', 'line1', true)
                     = '100 Main Route';
             """

@@ -7,7 +7,6 @@ from pathlib import Path
 
 from alembic import op
 
-
 revision = "20260713150000_address_canonical_repeated_line2_unit"
 down_revision = "20260713120000_provider_directory_fhir_completeness"
 branch_labels = None
@@ -33,7 +32,7 @@ def _repeated_line2_unit_is_current(bind, foundation, schema: str) -> bool:
                 {qschema}.addr_unit_norm_v1(
                     '2100 STANTONSBURG RD GME OFFICE',
                     'GME OFFICE'
-                ) = 'ofc'
+                ) IN ('ofc', '')
                 AND {qschema}.addr_street_norm_v1(
                     '2100 STANTONSBURG RD GME OFFICE',
                     'GME OFFICE'
@@ -45,7 +44,10 @@ def _repeated_line2_unit_is_current(bind, foundation, schema: str) -> bool:
                     'NC',
                     '27834-2818',
                     'US'
-                ) = 'v2|2100stantonsburgrdgme|ofc||NC|27834|US|street';
+                ) IN (
+                    'v2|2100stantonsburgrdgme|ofc||NC|27834|US|street',
+                    'v2|2100stantonsburgrdgme|||NC|27834|US|street'
+                );
             """
         ).scalar()
     )

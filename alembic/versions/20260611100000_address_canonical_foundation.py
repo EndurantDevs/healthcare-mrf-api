@@ -289,6 +289,93 @@ AS $$
     FROM cleaned
 $$;
 
+CREATE OR REPLACE FUNCTION {qschema}.addr_floor_list_norm_v1(value text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+DECLARE
+    folded text := btrim(translate(COALESCE(value, ''), {fold_from_lit}, {fold_to_lit}));
+    parts text[];
+    part text;
+    norm text;
+    norms text[] := ARRAY[]::text[];
+BEGIN
+    IF folded = '' THEN
+        RETURN NULL;
+    END IF;
+    parts := regexp_split_to_array(folded, '\s*(?:,\s*(?:&|\mand\M)|[-,/&]|\mand\M)\s*');
+    IF cardinality(parts) = 0 OR cardinality(parts) > 5 THEN
+        RETURN NULL;
+    END IF;
+    FOREACH part IN ARRAY parts LOOP
+        norm := {qschema}.addr_floor_value_norm_v1(part);
+        IF COALESCE(norm, '') = '' THEN
+            RETURN NULL;
+        END IF;
+        norms := norms || norm;
+    END LOOP;
+    RETURN array_to_string(norms, '-');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION {qschema}.addr_wing_value_norm_v1(value text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    WITH cleaned AS (
+        SELECT regexp_replace(
+            translate(COALESCE(value, ''), {fold_from_lit}, {fold_to_lit}),
+            '^[^a-z0-9]+|[^a-z0-9]+$', '', 'g'
+        ) AS v
+    )
+    SELECT CASE
+        WHEN v = '' OR v ~ '[^a-z0-9]' THEN NULL
+        WHEN v IN ('north', 'n') THEN 'wingn'
+        WHEN v IN ('south', 's') THEN 'wings'
+        WHEN v IN ('east', 'e') THEN 'winge'
+        WHEN v IN ('west', 'w') THEN 'wingw'
+        WHEN v IN ('northeast', 'ne') THEN 'wingne'
+        WHEN v IN ('northwest', 'nw') THEN 'wingnw'
+        WHEN v IN ('southeast', 'se') THEN 'wingse'
+        WHEN v IN ('southwest', 'sw') THEN 'wingsw'
+        WHEN v ~ '^[a-z]$' THEN 'wing' || v
+        WHEN v ~ '^[0-9]{{1,3}}[a-z]?$' THEN 'wing' || regexp_replace(v, '^0+([1-9][0-9]*[a-z]?)$', '\1')
+        ELSE NULL
+    END
+    FROM cleaned
+$$;
+
+CREATE OR REPLACE FUNCTION {qschema}.addr_raw_tail_unit_v1(
+    street_text text,
+    OUT unit_key text,
+    OUT cut_pos integer
+)
+RETURNS record
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+DECLARE
+    tail_src text := COALESCE(street_text, '');
+    tail_u text;
+    tail_rem text;
+    tail_has_val boolean;
+BEGIN
+{tail_unit_sql}
+    IF tail_u <> '' THEN
+        unit_key := tail_u;
+        cut_pos := char_length(tail_rem);
+    ELSE
+        unit_key := NULL;
+        cut_pos := NULL;
+    END IF;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION {qschema}.addr_strip_duplicate_tail_unit_v1(street_text text, unit_norm text)
 RETURNS text
 LANGUAGE plpgsql
@@ -993,6 +1080,9 @@ def downgrade() -> None:
         ("addr_unit_norm_v1", "text, text"),
         ("addr_repeated_bare_line2_unit_v1", "text, text"),
         ("addr_strip_duplicate_tail_unit_v1", "text, text"),
+        ("addr_raw_tail_unit_v1", "text"),
+        ("addr_wing_value_norm_v1", "text"),
+        ("addr_floor_list_norm_v1", "text"),
         ("addr_floor_value_norm_v1", "text"),
         ("addr_unit_value_valid_v1", "text"),
         ("addr_unit_range_required_v1", "text"),

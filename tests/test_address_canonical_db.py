@@ -267,7 +267,7 @@ async def test_address_sql_duplicate_unit_identity():
         await db.scalar(
             f"SELECT {schema}.addr_identity_key_v1('123 Main St 1st Fl', '1st Floor', 'Austin', 'TX', '78701', 'US');"
         )
-        == "v2|123mainst|fl1||TX|78701|US|street"
+        == "v2|123mainst|||TX|78701|US|street"
     )
 
 
@@ -303,8 +303,7 @@ async def test_address_sql_building_unit_identity():
         == "7281eearlldr"
     )
     assert (
-        await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('7281 E EARLL DR STE 1 BLDG A', 'Ste 1 Bldg A');")
-        == "bldgaste1"
+        await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('7281 E EARLL DR STE 1 BLDG A', 'Ste 1 Bldg A');") == "ste1"
     )
 
 
@@ -341,7 +340,7 @@ async def test_address_sql_office_unit_identity():
     )
     assert (
         await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('1623 3rd Ave Ste 201 Ofc 5', 'Ste 201 Ofc 5');")
-        == "ofc5ste201"
+        == "ste201ste5"
     )
 
 
@@ -349,15 +348,15 @@ async def test_address_sql_office_unit_identity():
 async def test_address_sql_unit_token_normalization():
     _requires_test_database()
     schema = os.getenv("HLTHPRT_DB_SCHEMA", "mrf")
-    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('100 Main Street Basement', '');") == "bsmt"
-    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('100 Main Street', 'Penthouse');") == "ph"
+    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('100 Main Street Basement', '');") == ""
+    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('100 Main Street', 'Penthouse');") == ""
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St Ste 200', 'Apt 5');") == "apt5ste200"
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St', 'Suite E');") == "stee"
     assert await db.scalar(f"SELECT {schema}.addr_street_norm_v1('123 Main St', 'Suite E');") == "123mainst"
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St', 'Suite 200 A');") == "ste200a"
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St STE 310 D', '');") == "ste310d"
-    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St', '2nd Floor');") == "fl2"
-    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St', 'Second Fl');") == "fl2"
+    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St', '2nd Floor');") == ""
+    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St', 'Second Fl');") == ""
     assert await db.scalar(f"SELECT {schema}.addr_street_norm_v1('123 Main St 1st Fl', '');") == "123mainst"
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('100 Main Street', 'Suite Road');") == ""
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('100 Main Street', 'Unit 200 A');") == "unit200a"
@@ -423,7 +422,8 @@ async def test_address_sql_identity_edge_cases():
     )
     assert (
         await db.scalar(
-            f"SELECT {schema}.addr_identity_key_v1('1 Burrard Street', '', 'Vancouver', 'British Columbia', 'V6B 2W9', 'canada');"
+            f"SELECT {schema}.addr_identity_key_v1("
+            "'1 Burrard Street', '', 'Vancouver', 'British Columbia', 'V6B 2W9', 'canada');"
         )
         is None
     )
@@ -800,7 +800,7 @@ async def _assert_legacy_archive_output(schema: str) -> None:
         """
     )
     assert winner is not None
-    assert winner.formatted_address == ("123 Main Street, Suite 200, Miami, Florida 33156-2814")
+    assert winner.formatted_address == ("123 Main Street, Suite 200, Miami, Florida 33156")
     assert int(winner.formatted_address_version) == 2
     assert winner.formatted_address_source == "canonical_v2"
     assert str(winner.place_id) == "place-new"
