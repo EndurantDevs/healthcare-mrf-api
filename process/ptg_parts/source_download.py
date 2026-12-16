@@ -34,7 +34,7 @@ from curl_cffi.requests.exceptions import RequestException
 from yarl import URL
 
 from process.formulary_fhir.async_safety import drain_operation
-from process.hospital_price_transport import active_hospital_download_policy
+from process.hospital_price_transport import active_hospital_download_policy, await_response_headers
 from process.ptg_parts.artifact_streams import logical_artifact_identity, stream_logical_artifact
 from process.ptg_parts.artifacts import (
     PTG2ArtifactStore,
@@ -504,6 +504,19 @@ def _raise_for_unexpected_artifact_container(url: str, path: str | Path) -> None
         raise _UnexpectedArtifactContainerError(container_error)
 
 
+async def _assert_safe_url_for_policy(url: str, policy: Any | None) -> None:
+    if policy is None:
+        await assert_safe_url(url)
+        return
+    await asyncio.wait_for(assert_safe_url(url), timeout=policy.connect_timeout_seconds)
+
+
+async def _resolve_safe_url_for_policy(url: str, policy: Any | None) -> tuple[str, int, tuple[str, ...]]:
+    if policy is None:
+        return await resolve_safe_url(url)
+    return await asyncio.wait_for(resolve_safe_url(url), timeout=policy.connect_timeout_seconds)
+
+
 async def _request_with_ssl_policy(
     session: aiohttp.ClientSession,
     method: str,
@@ -523,13 +536,19 @@ async def _request_with_ssl_policy(
     selected_ssl = policy.ssl_for_url(current_url)
     request_options_map["ssl"] = selected_ssl
     try:
-        return await session.request(method, request_url, allow_redirects=False, **request_options_map)
+        return await await_response_headers(
+            session.request(method, request_url, allow_redirects=False, **request_options_map),
+            policy.header_timeout_seconds,
+        )
     except Exception as exc:
         fallback_ssl = policy.fallback_ssl_for_tls_error(current_url, selected_ssl, exc)
         if fallback_ssl is None:
             raise
         request_options_map["ssl"] = fallback_ssl
-        return await session.request(method, request_url, allow_redirects=False, **request_options_map)
+        return await await_response_headers(
+            session.request(method, request_url, allow_redirects=False, **request_options_map),
+            policy.header_timeout_seconds,
+        )
 
 
 async def _open_validated_request(
@@ -547,7 +566,7 @@ async def _open_validated_request(
     should_preserve_url_bytes = False
     active_policy = policy if policy is not None else active_hospital_download_policy()
     for _ in range(_MAX_REDIRECTS + 1):
-        await assert_safe_url(current_url)
+        await _assert_safe_url_for_policy(current_url, active_policy)
         request_options_map = dict(kwargs)
         request_url = URL(current_url, encoded=True) if should_preserve_url_bytes else current_url
         response = await _request_with_ssl_policy(
@@ -560,14 +579,18 @@ async def _open_validated_request(
             policy=active_policy,
         )
         if response.status not in _REDIRECT_STATUSES or not validated_redirects:
-            await assert_safe_url(str(response.url))
+            try:
+                await _assert_safe_url_for_policy(str(response.url), active_policy)
+            except BaseException:
+                response.release()
+                raise
             return response
         location = response.headers.get("Location")
         response.release()
         if not location:
             raise RuntimeError(f"redirect target is missing for {current_url}")
         next_url = urljoin(str(response.url), location)
-        await assert_safe_url(next_url)
+        await _assert_safe_url_for_policy(next_url, active_policy)
         current_url = next_url
         should_preserve_url_bytes = True
         if response.status == 303 and current_method != "HEAD":
@@ -809,8 +832,8 @@ async def fetch_head_metadata(
     user_agent: str | None = None,
 ) -> PTG2HeadMetadata:
     """Return safe HTTP HEAD metadata, tolerating unavailable HEAD requests."""
-    await assert_safe_url(url)
     policy = active_hospital_download_policy()
+    await _assert_safe_url_for_policy(url, policy)
     timeout = (
         policy.head_timeout()
         if policy is not None
@@ -874,8 +897,8 @@ async def _probe_http_range_support(
 ) -> tuple[bool, int | None, str | None, str | None]:
     if proxy_url is not None and urlsplit(url).scheme != "https":
         raise UnsafeUrlError("proxied range transport requires HTTPS")
-    await assert_safe_url(url)
     policy = active_hospital_download_policy()
+    await _assert_safe_url_for_policy(url, policy)
     timeout = (
         policy.probe_timeout() if policy is not None else aiohttp.ClientTimeout(total=60, connect=30, sock_read=30)
     )
@@ -1800,9 +1823,9 @@ async def _download_raw_artifact_browser_once(
     """Stream one HTTPS artifact with a DNS-pinned curl transport."""
     if urlsplit(url).scheme != "https":
         raise UnsafeUrlError("curl source transport requires HTTPS")
-    hostname, port, addresses = await resolve_safe_url(url)
-    pinned_addresses = tuple(sorted(addresses, key=lambda address: ipaddress.ip_address(address).version))
     policy = active_hospital_download_policy()
+    hostname, port, addresses = await _resolve_safe_url_for_policy(url, policy)
+    pinned_addresses = tuple(sorted(addresses, key=lambda address: ipaddress.ip_address(address).version))
     curl_option_map = _curl_transport_option_map(hostname, port, pinned_addresses, max_bytes, proxy_url)
     if policy is not None:
         curl_option_map[CurlOpt.LOW_SPEED_LIMIT] = 1
@@ -1908,7 +1931,10 @@ async def _download_raw_artifact_single_get(
 
     if not allow_resume:
         _reset_partial_download(path)
-    state = _single_get_download_state(path, head)
+    state = await drain_operation(
+        asyncio.to_thread(_single_get_download_state, path, head),
+        preserve_cancellation=True,
+    )
     policy = active_hospital_download_policy()
     timeout = (
         policy.single_get_timeout()
@@ -2009,8 +2035,13 @@ async def _download_raw_request(
 ) -> PTG2RawArtifact:
     """Share URL validation and locking with internally pinned frozen jobs."""
     store = store or PTG2ArtifactStore()
+    active_policy = (
+        transport.policy
+        if transport is not None and transport.policy is not None
+        else active_hospital_download_policy()
+    )
     try:
-        await assert_safe_url(url)
+        await _assert_safe_url_for_policy(url, active_policy)
         canonical_url = canonicalize_url(url)
         download_key = semantic_hash(canonical_url, domain="ptg2_retained_download_lock")
         async with async_named_artifact_lock(store, "download", download_key):
@@ -2791,13 +2822,17 @@ async def _download_raw_artifact_locked(
     progress_started_at = time.monotonic()
     should_validate_downloaded_gzip = _env_bool(_GZIP_VALIDATE_FRESH_ENV, False)
     if reuse_raw_artifacts:
-        reused, corrupt_candidate = _try_reuse_raw_artifact(
-            url,
-            store=store,
-            canonical_url=canonical_url,
-            head=head,
-            started_at=progress_started_at,
-            retained_raw_pin=transport.retained_raw_pin,
+        reused, corrupt_candidate = await drain_operation(
+            asyncio.to_thread(
+                _try_reuse_raw_artifact,
+                url,
+                store=store,
+                canonical_url=canonical_url,
+                head=head,
+                started_at=progress_started_at,
+                retained_raw_pin=transport.retained_raw_pin,
+            ),
+            preserve_cancellation=True,
         )
         if reused is not None:
             return reused
@@ -2989,18 +3024,26 @@ async def _retained_logical_artifact(
             reversed(store.find_logical_candidates(raw_artifact.raw_sha256)) if reuse_retained_logical_artifacts else ()
         )
         for candidate_by_name in logical_candidates:
-            reusable_artifact = _reusable_logical_candidate(
-                store,
-                raw_artifact,
-                candidate_by_name,
+            reusable_artifact = await drain_operation(
+                asyncio.to_thread(
+                    _reusable_logical_candidate,
+                    store,
+                    raw_artifact,
+                    candidate_by_name,
+                ),
+                preserve_cancellation=True,
             )
             if reusable_artifact is not None:
                 return reusable_artifact
-        return _materialize_retained_logical_artifact(
-            store,
-            raw_artifact,
-            logical_dir,
-            reuse_retained_logical_artifacts=(reuse_retained_logical_artifacts),
+        return await drain_operation(
+            asyncio.to_thread(
+                _materialize_retained_logical_artifact,
+                store,
+                raw_artifact,
+                logical_dir,
+                reuse_retained_logical_artifacts=(reuse_retained_logical_artifacts),
+            ),
+            preserve_cancellation=True,
         )
 
 
