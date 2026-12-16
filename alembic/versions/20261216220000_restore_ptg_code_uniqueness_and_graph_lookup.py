@@ -106,7 +106,7 @@ def _is_lock_timeout_error(error: BaseException) -> bool:
 
 def _graph_owner_index_sql(schema_name: str) -> str:
     return (
-        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {_quote(_GRAPH_OWNER_INDEX)} "
+        f"CREATE INDEX IF NOT EXISTS {_quote(_GRAPH_OWNER_INDEX)} "
         f"ON {_qualified(schema_name, _GRAPH_OWNER_TABLE)} (snapshot_key, direction, owner_key) "
         "INCLUDE (first_chunk, member_offset, member_count)"
     )
@@ -114,7 +114,7 @@ def _graph_owner_index_sql(schema_name: str) -> str:
 
 def _code_unique_index_sql(schema_name: str) -> str:
     return (
-        f"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {_quote(_CODE_CONSTRAINT)} "
+        f"CREATE UNIQUE INDEX IF NOT EXISTS {_quote(_CODE_CONSTRAINT)} "
         f"ON {_qualified(schema_name, _CODE_TABLE)} (snapshot_key, code_global_id_128)"
     )
 
@@ -240,8 +240,8 @@ def _offline_validate_existing_objects_sql(schema_name: str, *, require_present:
     )
 
 
-def _offline_enter_concurrent_timeouts_sql() -> str:
-    """Save current session timeouts and apply bounded concurrent-build timeouts for offline SQL."""
+def _offline_enter_build_timeouts_sql() -> str:
+    """Save current session timeouts and apply bounded SHARE-build timeouts for offline SQL."""
     return (
         "DO $$\n"
         "BEGIN\n"
@@ -253,7 +253,7 @@ def _offline_enter_concurrent_timeouts_sql() -> str:
         "        );\n"
         "        PERFORM set_config('transaction_timeout', '0', false);\n"
         "    END IF;\n"
-        f"    PERFORM set_config('lock_timeout', '{_CONCURRENT_LOCK_TIMEOUT_MS}ms', false);\n"
+        f"    PERFORM set_config('lock_timeout', '{_CATALOG_SWITCH_LOCK_TIMEOUT_MS}ms', false);\n"
         "    PERFORM set_config('statement_timeout', '0', false);\n"
         "END\n"
         "$$"
@@ -261,7 +261,7 @@ def _offline_enter_concurrent_timeouts_sql() -> str:
 
 
 def _offline_restore_timeouts_sql() -> str:
-    """Restore session timeouts saved before offline concurrent index creation."""
+    """Restore session timeouts saved before offline SHARE index creation."""
     return (
         "DO $$\n"
         "BEGIN\n"
@@ -453,6 +453,34 @@ def _restore_session_timeouts(
         )
 
 
+def _has_transaction_timeout(bind: Any) -> bool:
+    """Return True when the PostgreSQL server supports the transaction_timeout GUC."""
+    return bool(
+        bind.scalar(text("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'transaction_timeout')"))
+    )
+
+
+def _is_share_locked_index_built_once(bind: Any, table_qualified: str, create_sql: str) -> bool:
+    """Build one index under SHARE NOWAIT so API reads stay unblocked and unrelated snapshots cannot stall it."""
+    has_tx_timeout = _has_transaction_timeout(bind)
+    with op.get_context().autocommit_block():
+        bind.exec_driver_sql("BEGIN")
+        try:
+            bind.exec_driver_sql(f"SET LOCAL lock_timeout = '{_CATALOG_SWITCH_LOCK_TIMEOUT_MS}ms'")
+            bind.exec_driver_sql("SET LOCAL statement_timeout = '0'")
+            if has_tx_timeout:
+                bind.exec_driver_sql("SET LOCAL transaction_timeout = '0'")
+            bind.exec_driver_sql(f"LOCK TABLE ONLY {table_qualified} IN SHARE MODE NOWAIT")
+            bind.exec_driver_sql(create_sql)
+            bind.exec_driver_sql("COMMIT")
+            return True
+        except Exception as exc:
+            bind.exec_driver_sql("ROLLBACK")
+            if _is_lock_timeout_error(exc):
+                return False
+            raise
+
+
 def _is_concurrent_ddl_applied_once(bind: Any, statement: str) -> bool:
     """Run one CONCURRENTLY DDL statement outside transactions; return False on lock timeout."""
     with op.get_context().autocommit_block():
@@ -526,7 +554,7 @@ def _drop_invalid_index(bind: Any, schema_name: str, index_name: str) -> None:
     raise RuntimeError(f"Could not drop invalid {schema_name}.{index_name} within non-blocking lock_timeout")
 
 
-def _ensure_concurrent_index(
+def _ensure_share_locked_index(
     bind: Any,
     *,
     schema_name: str,
@@ -537,6 +565,7 @@ def _ensure_concurrent_index(
     expected_keys: tuple[str, ...],
     expected_includes: tuple[str, ...],
 ) -> None:
+    table_qualified = _qualified(schema_name, table_name)
     for attempt in range(_MAX_LOCK_RETRIES + 1):
         metadata = _load_index_metadata(bind, schema_name, index_name)
         if metadata is not None:
@@ -556,7 +585,7 @@ def _ensure_concurrent_index(
                 )
                 return
             _drop_invalid_index(bind, schema_name, index_name)
-        if _is_concurrent_ddl_applied_once(bind, create_sql):
+        if _is_share_locked_index_built_once(bind, table_qualified, create_sql):
             verified = _load_index_metadata(bind, schema_name, index_name)
             if verified is not None and verified.is_valid:
                 _assert_matching_index(
@@ -578,7 +607,7 @@ def _ensure_concurrent_index(
 def _ensure_graph_owner_lookup_index(bind: Any, schema_name: str) -> None:
     if not _has_table(bind, schema_name, _GRAPH_OWNER_TABLE):
         return
-    _ensure_concurrent_index(
+    _ensure_share_locked_index(
         bind,
         schema_name=schema_name,
         table_name=_GRAPH_OWNER_TABLE,
@@ -613,7 +642,7 @@ def _ensure_code_global_id_constraint(bind: Any, schema_name: str) -> None:
     if existing_constraint is not None:
         _assert_valid_code_constraint(existing_constraint, schema_name=schema_name)
         return
-    _ensure_concurrent_index(
+    _ensure_share_locked_index(
         bind,
         schema_name=schema_name,
         table_name=_CODE_TABLE,
@@ -639,7 +668,7 @@ def upgrade() -> None:
     if getattr(op.get_context(), "as_sql", False):
         op.execute(_offline_validate_existing_objects_sql(schema_name, require_present=False))
         with op.get_context().autocommit_block():
-            op.execute(_offline_enter_concurrent_timeouts_sql())
+            op.execute(_offline_enter_build_timeouts_sql())
             op.execute(_graph_owner_index_sql(schema_name))
             op.execute(_code_unique_index_sql(schema_name))
             op.execute(_offline_restore_timeouts_sql())
