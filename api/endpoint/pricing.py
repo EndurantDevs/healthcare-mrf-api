@@ -37,6 +37,7 @@ from sqlalchemy import (
     text,
 )
 
+from api.address_score_filter import parse_min_address_score_with_flag
 from api.address_source_filter import address_source_filter_sql, parse_min_address_sources
 from api.billing_search_access_contract import BILLING_SEARCH_CACHE_CONTROL
 from api.billing_search_cursor import (
@@ -78,6 +79,7 @@ from api.plan_pricing_projection import (
     PlanPricingProjectionUnsupported,
     projection_result_type,
 )
+from api.plan_pricing_projection_contract import FACTOR_CONTRACT
 from api.plan_pricing_state_scan import (
     PlanPricingStateScanBudgetExceeded,
     is_plan_pricing_state_scan,
@@ -322,19 +324,22 @@ def _state_scan_generation_expired_response(request: Any):
     )
 
 
-def _state_scan_projection_unavailable_response(request: Any, message: str):
-    """Return a first-page projection-readiness failure."""
+def _projection_unavailable_response(request: Any, message: str):
+    """Return a projection-readiness failure."""
 
     return _ptg_json_response(
-        request,
-        {
-            "error": {
-                "code": "pricing_projection_unavailable",
-                "message": message,
-            }
-        },
-        status=503,
+        request, {"error": {"code": "pricing_projection_unavailable", "message": message}}, status=503
     )
+
+
+def _projected_score_args(args, selection):
+    """Validate shared-office scores before flattening repeated query parameters."""
+    if "min_address_score" not in args or getattr(selection, "pricing_projection_contract", None) != FACTOR_CONTRACT:
+        return {}
+    if len(_extract_query_values(args, "min_address_score")) != 1:
+        raise InvalidUsage("min_address_score must be supplied once")
+    score, explicit = parse_min_address_score_with_flag(args)
+    return {"min_address_score": score} if explicit else {}
 
 
 @contextmanager
@@ -11423,18 +11428,16 @@ async def list_providers_by_procedure(request, *, native_args=None, import_conte
         except ValueError as exc:
             raise InvalidUsage(str(exc)) from exc
     if is_state_scan:
-        state_scan_args_by_name = {key: args.get(key) for key in args.keys()}
-        release_selection = await resolve_plan_release_serving(
-            session,
-            plan_release_id,
-        )
+        release_selection = await resolve_plan_release_serving(session, plan_release_id)
         if release_selection is None:
             if args.get("cursor") not in (None, "", "null"):
                 return _state_scan_generation_expired_response(request)
-            return _state_scan_projection_unavailable_response(
+            return _projection_unavailable_response(
                 request,
                 "The selected release is not ready for exact state-scan serving.",
             )
+        state_scan_args_by_name = {key: args.get(key) for key in args.keys()}
+        state_scan_args_by_name.update(_projected_score_args(args, release_selection))
         try:
             state_scan_payload = await search_plan_pricing_state_scan(
                 session,
@@ -11463,13 +11466,13 @@ async def list_providers_by_procedure(request, *, native_args=None, import_conte
         except PlanPricingProjectionUnavailable as exc:
             if args.get("cursor") not in (None, "", "null"):
                 return _state_scan_generation_expired_response(request)
-            return _state_scan_projection_unavailable_response(request, str(exc))
+            return _projection_unavailable_response(request, str(exc))
         except (BillingSearchCursorKeyringError, PTG2ManifestArtifactError) as exc:
             logger.warning(
                 "plan pricing state scan could not serve an exact page",
                 extra={"plan_pricing_state_scan_failure_class": type(exc).__name__},
             )
-            return _state_scan_projection_unavailable_response(
+            return _projection_unavailable_response(
                 request,
                 "The selected release is not ready for exact state-scan serving.",
             )
@@ -11586,7 +11589,8 @@ async def list_providers_by_procedure(request, *, native_args=None, import_conte
         if _request_value_or_none(args.get("order")) is None:
             ptg_order = "asc"
         ptg_args_by_name = {
-            **({"min_address_sources": parse_min_address_sources(args)} if "min_address_sources" in args else {}),
+            **({"min_address_sources": minimum_sources} if "min_address_sources" in args else {}),
+            **(_projected_score_args(args, release_selection) if projected_result_type else {}),
             "plan_id": plan_id or None,
             "plan_external_id": plan_external_id or None,
             "plan_release_id": plan_release_id or None,
@@ -11696,16 +11700,7 @@ async def list_providers_by_procedure(request, *, native_args=None, import_conte
         except PlanPricingProjectionUnsupported as exc:
             raise InvalidUsage(str(exc)) from exc
         except PlanPricingProjectionUnavailable as exc:
-            return _ptg_json_response(
-                request,
-                {
-                    "error": {
-                        "code": "pricing_projection_unavailable",
-                        "message": str(exc),
-                    }
-                },
-                status=503,
-            )
+            return _projection_unavailable_response(request, str(exc))
         except PTG2OnlineWorkBudgetExceeded as exc:
             logger.info(
                 "PTG2 exact query exceeded its sealed online-work budget",

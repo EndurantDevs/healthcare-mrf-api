@@ -3,16 +3,30 @@
 
 from sqlalchemy import text
 
+from api.address_score_filter import parse_min_address_score
 from api.address_source_filter import address_source_filter_sql, parse_min_address_sources
 from api.network_address_scope import scoped_address_parameters, scoped_address_relation_sql
 from api.plan_pricing_projection_contract import SCHEMA, PlanPricingProjectionUnavailable
 from api.ptg2_serving_utils import has_location_filter
 
 
-def qualifying_cell_sql(provider_alias, minimum):
+def office_filter_sql(minimum, minimum_score, *, require_evidence=False):
+    """Apply both requested floors to one eligible office before selecting a ZIP or state."""
+    predicate = address_source_filter_sql("source_address", minimum)
+    if minimum_score:
+        score = parse_min_address_score({"min_address_score": minimum_score})
+        predicate += f" AND source_address.confidence_score >= {score}"
+    if minimum_score or require_evidence:
+        from api.ptg2_serving import _ptg2_geo_assured_address_sql
+
+        predicate += " AND " + _ptg2_geo_assured_address_sql("source_address")
+    return predicate
+
+
+def qualifying_cell_sql(provider_alias, minimum, *, minimum_score=0):
     """A compact ZIP card qualifies when any exact office in that cell qualifies."""
     minimum = parse_min_address_sources({"min_address_sources": minimum})
-    if not minimum:
+    if not minimum and not minimum_score:
         return "TRUE"
     relation = scoped_address_relation_sql(f"{SCHEMA}.entity_address_unified", location_lookup=True)
     return (
@@ -20,7 +34,7 @@ def qualifying_cell_sql(provider_alias, minimum):
         f"WHERE source_address.npi = {provider_alias}.npi "
         f"AND COALESCE(source_address.zip5, LEFT(source_address.postal_code, 5)) = {provider_alias}.geo_cell "
         "AND source_address.type IN ('primary','secondary','practice','site') "
-        f"AND {address_source_filter_sql('source_address', minimum)})"
+        f"AND {office_filter_sql(minimum, minimum_score)})"
     )
 
 
@@ -49,10 +63,10 @@ def normalize_address_source_order(args):
     return args
 
 
-async def qualifying_compact_offices(session, cards, minimum):
+async def qualifying_compact_offices(session, cards, minimum, *, minimum_score=0):
     """Replace only postal fields with one qualifying current office per selected cell."""
     minimum = parse_min_address_sources({"min_address_sources": minimum})
-    if not minimum or not cards:
+    if not (minimum or minimum_score) or not cards:
         return cards
     identities = tuple(dict.fromkeys((int(card["npi"]), str(card["zip5"])) for card in cards))
     relation = scoped_address_relation_sql(f"{SCHEMA}.entity_address_unified", location_lookup=True)
@@ -68,7 +82,7 @@ async def qualifying_compact_offices(session, cards, minimum):
                  WHERE source_address.npi = requested.npi
                    AND COALESCE(source_address.zip5, LEFT(source_address.postal_code, 5)) = requested.geo_cell
                    AND source_address.type IN ('primary','secondary','practice','site')
-                   AND {address_source_filter_sql("source_address", minimum)}
+                   AND {office_filter_sql(minimum, minimum_score)}
                  ORDER BY CASE source_address.type WHEN 'practice' THEN 0 WHEN 'primary' THEN 1 ELSE 2 END,
                           source_address.location_key
                  LIMIT 1

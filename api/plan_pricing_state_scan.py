@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from sanic.exceptions import InvalidUsage
 from sqlalchemy import text
 
+from api.address_score_filter import default_min_address_score, parse_min_address_score
 from api.address_source_filter import parse_min_address_sources
 from api.billing_search_cursor import (
     BILLING_SEARCH_CURSOR_MAX_TTL_SECONDS,
@@ -120,6 +121,12 @@ def _request_fingerprint(
             "code": code,
             "code_system": code_system,
             **({"min_address_sources": parse_min_address_sources(args)} if parse_min_address_sources(args) else {}),
+            # Only a non-default floor joins the fingerprint, so cursors issued before it existed stay valid.
+            **(
+                {"min_address_score": parse_min_address_score(args)}
+                if parse_min_address_score(args) != default_min_address_score()
+                else {}
+            ),
             "include_code_details": _is_request_flag_enabled(args.get("include_code_details"), default=False),
             "include_debug": _is_request_flag_enabled(args.get("include_debug"), default=False),
             "include_details": _is_request_flag_enabled(args.get("include_details"), default=False),
@@ -146,7 +153,9 @@ def _cursor_scope(
     code: str,
     state: str,
     limit: int,
+    search=None,
 ) -> tuple[str, str, str, str]:
+    """Bind the continuation to the request, permitted sources and the selected provider generation."""
     # The reused AEAD format has a billing-domain AAD, but all four authenticated
     # scope digests below are scan-specific. A billing token therefore decrypts
     # under the shared keyring yet fails closed on the scope comparison. Each
@@ -175,6 +184,10 @@ def _cursor_scope(
         "serving_revision_id": selection.serving_revision_id,
         "snapshot_set_sha256": snapshot_set,
     }
+    if search is not None:
+        generation_by_field["provider_geo_search"] = (search.table_sql, parse_min_address_score(args))
+    elif selection.pricing_projection_contract == FACTOR_CONTRACT and "min_address_score" in args:
+        generation_by_field["copy_score"] = parse_min_address_score(args, use_default=False)
     authorization_scope = _AUTHORIZATION_SCOPE_SHA256
     managed_scope = current_network_address_scope()
     if managed_scope is not None:
@@ -191,13 +204,7 @@ def _cursor_scope(
     legacy_selection_sha256 = service_legacy_selection_sha256()
     if legacy_selection_sha256 is not None:
         generation_by_field["legacy_selection_sha256"] = legacy_selection_sha256
-    generation_bundle = _digest(generation_by_field)
-    return (
-        request_fingerprint,
-        authorization_scope,
-        generation_bundle,
-        snapshot_set,
-    )
+    return request_fingerprint, authorization_scope, _digest(generation_by_field), snapshot_set
 
 
 def _open_position(
@@ -259,7 +266,7 @@ async def _read_state_npis(
     *,
     binding_ordinals=None,
     min_address_sources=0,
-    factor_projection=None,
+    **projection_options,
 ) -> tuple[tuple[int, ...], dict[int, Any], bool]:
     parameters_by_name = {
         "after_npi": after_npi,
@@ -269,20 +276,40 @@ async def _read_state_npis(
     }
     if binding_ordinals is not None:
         parameters_by_name["admitted_binding_ordinals"] = list(binding_ordinals)
-    if min_address_sources:
+    minimum_score = projection_options.get("minimum_score", 0)
+    if min_address_sources or minimum_score:
         parameters_by_name.update(scoped_address_parameters({"min_address_sources": min_address_sources}))
-    statement = _provider_page_sql(binding_ordinals, min_address_sources, factor_projection=factor_projection)
+    statement = _provider_page_sql(binding_ordinals, min_address_sources, **projection_options)
     state_result = await session.execute(text(statement), parameters_by_name)
     state_rows = [row_mapping(state_row) for state_row in state_result.mappings().all()]
     has_more = len(state_rows) > limit
     selected_rows = state_rows[:limit]
     selected_npis = tuple(int(state_row["npi"]) for state_row in selected_rows)
     fragments_by_npi = {int(state_row["npi"]): state_row.get("provider_fragment") for state_row in selected_rows}
-    if min_address_sources and selected_rows:
+    if (min_address_sources or minimum_score) and selected_rows:
         from api.plan_pricing_state_scan_sources import qualifying_state_fragments
 
-        fragments_by_npi = await qualifying_state_fragments(session, selected_rows, state, min_address_sources)
+        fragments_by_npi = await qualifying_state_fragments(
+            session,
+            selected_rows,
+            state,
+            min_address_sources,
+            **({"minimum_score": minimum_score} if minimum_score else {}),
+        )
     return selected_npis, fragments_by_npi, has_more
+
+
+async def _provider_page(session, projection_id, state, after_npi, limit, args, options_by_name, search):
+    """Use the same office generation as the validated cursor."""
+    if search is not None:
+        from api.plan_pricing_shared_state import shared_state_page
+
+        return await shared_state_page(
+            session, search, projection_id, options_by_name["binding_ordinals"], state, after_npi, limit, args
+        )
+    if options_by_name.get("factor_projection") and "min_address_score" in args:
+        options_by_name = {**options_by_name, "minimum_score": parse_min_address_score(args, use_default=False)}
+    return (*await _read_state_npis(session, projection_id, state, after_npi, limit, **options_by_name), None)
 
 
 async def _read_projected_occurrences(
@@ -404,10 +431,11 @@ def _search_cursor_context(
     state: str,
     limit: int,
     cursor: Any,
+    search=None,
 ) -> tuple[int, Any, tuple[str, str, str, str], int, int, int, int]:
     trusted_now = int(time.time())
     keyring = _cursor_keyring()
-    scope = _cursor_scope(selection, args, code_system, code, state, limit)
+    scope = _cursor_scope(selection, args, code_system, code, state, limit, search)
     after_npi, scanned_before, emitted_before, completed_page_count = _open_position(
         cursor,
         keyring=keyring,
@@ -497,7 +525,7 @@ async def _prefix_response(
 ) -> dict[str, Any]:
     """Build one complete bounded prefix response."""
 
-    candidate_npis, provider_fragments, state_has_more, eligible_candidates, read_scope = provider_page
+    candidate_npis, provider_fragments, state_has_more, eligible_candidates, read_scope, scan_position = provider_page
     eligible_npis = tuple(npi for npi in selected_npis if npi in eligible_candidates)
     response_items = await _prefix_pricing_items(
         session, selection, args, code_identity, provider_fragments, eligible_npis, read_scope
@@ -506,8 +534,10 @@ async def _prefix_response(
     emitted_after = cursor_context[5] + len(response_items)
     page_number = cursor_context[6] + 1
     has_more = state_has_more or len(selected_npis) < len(candidate_npis)
+    # A full page stopped by its read cap continues where reading stopped, past members with no office there.
+    is_full_page = scan_position is not None and selected_npis == candidate_npis
     next_cursor = _next_page_cursor(
-        selected_npis,
+        (*selected_npis, scan_position) if is_full_page else selected_npis,
         scanned_after,
         emitted_after,
         page_number,
@@ -540,7 +570,7 @@ async def _adaptive_page_response(
     selection: PlanReleaseServingSelection,
     args: Mapping[str, Any],
     code_identity: tuple[str, str, str],
-    provider_page: tuple[tuple[int, ...], dict[int, Any], bool],
+    provider_page: tuple[tuple[int, ...], dict[int, Any], bool, int | None],
     cursor_context: tuple[Any, ...],
     requested_limit: int,
     *,
@@ -548,13 +578,14 @@ async def _adaptive_page_response(
 ) -> dict[str, Any]:
     """Return the largest attempted complete NPI prefix or refuse one NPI."""
 
-    candidate_npis, provider_fragments, state_has_more = provider_page
+    candidate_npis, provider_fragments, state_has_more, scan_position = provider_page
     attempt_page = (
         candidate_npis,
         provider_fragments,
         state_has_more,
         frozenset(_eligible_provider_npis(provider_fragments, args)),
         read_scope,
+        scan_position,
     )
     selected_npis = candidate_npis
     while True:
@@ -592,7 +623,10 @@ async def search_plan_pricing_state_scan(
                 return await search_plan_pricing_state_scan(session, capability.selection(selection), args, pagination)
     minimum_sources = parse_min_address_sources(args)
     code_system, code, state, cursor = _validate_search_request(selection, args, pagination)
+    from api.plan_pricing_shared_state import state_search
+
     requested_limit = int(pagination.limit)
+    search = await state_search(session, selection, minimum_sources)
     cursor_context = _search_cursor_context(
         selection,
         args,
@@ -601,22 +635,25 @@ async def search_plan_pricing_state_scan(
         state,
         requested_limit,
         cursor,
+        search,
     )
     selection, read_scope = await _prepare_read_scope(session, selection, (code_system, code), minimum_sources)
     contributing_bindings = read_scope.contributing_bindings
     scope = current_code_projection()
     with code_projection_scope(scope.contributors(contributing_bindings)) if scope is not None else nullcontext():
         provider_page = (
-            await _read_state_npis(
+            await _provider_page(
                 session,
                 selection.pricing_projection_id,
                 state,
                 cursor_context[3],
                 requested_limit,
-                **read_scope.provider_options,
+                args,
+                read_scope.provider_options,
+                search,
             )
             if contributing_bindings != ()
-            else ((), {}, False)
+            else ((), {}, False, None)
         )
         return await _adaptive_page_response(
             session,

@@ -32,7 +32,8 @@ CREATE SCHEMA mrf;
 CREATE ROLE {reader} NOLOGIN;
 CREATE TABLE mrf.entity_address_unified (
     location_key varchar(64) PRIMARY KEY, npi bigint, address_key uuid, lat numeric(11,8), long numeric(11,8),
-    state_name varchar, type varchar(32), address_precision varchar(32), taxonomy_array integer[], zip5 varchar(5),
+    state_name varchar, state_code varchar, type varchar(32), address_precision varchar(32),
+    taxonomy_array integer[], zip5 varchar(5),
     postal_code varchar(20), confidence_score smallint DEFAULT 60, source_count integer NOT NULL DEFAULT 1);
 CREATE TABLE mrf.npi (npi bigint PRIMARY KEY, entity_type_code integer, provider_last_name varchar,
     provider_first_name varchar, provider_organization_name varchar, provider_other_organization_name varchar,
@@ -186,6 +187,8 @@ async def test_projection_answers_exactly_like_the_address_table(geo_db):
             has_npi_index=True,
             has_zip5_valid=True,
             has_source_count=True,
+            has_zip_index=True,
+            has_state_index=True,
         )
         shared_rows = await geo_db.connection.fetch(
             "SELECT npi, state_name FROM mrf.provider_geo_search_g1 WHERE shares_identity ORDER BY state_name"
@@ -326,8 +329,99 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
             has_npi_index=True,
             has_zip5_valid=True,
             has_source_count=True,
+            has_zip_index=True,
+            has_state_index=True,
         )
         assert await _answers(read, successor, parameters_by_name, **options_by_name) == expected
+
+
+@pytest.mark.asyncio
+async def test_unplaced_pricing_offices_preserve_nearby(geo_db):
+    """Cover missing coordinates, centroid points, missing provider metadata and normalized pricing keys."""
+    await geo_db.connection.execute("""
+        UPDATE mrf.entity_address_unified SET lat = NULL, postal_code = '60601-1234',
+               state_name = 'Illinois', state_code = ' il ' WHERE location_key = 'loc-1-a';
+        UPDATE mrf.entity_address_unified SET zip5 = '60602', postal_code = '60699',
+               state_name = ' in ', state_code = 'IL' WHERE location_key = 'loc-5-c';
+        UPDATE mrf.entity_address_unified SET zip5 = '60603' WHERE location_key = 'loc-41-a';
+        UPDATE mrf.entity_address_unified SET zip5 = 'bad', postal_code = '60604' WHERE location_key = 'loc-2-a';
+        UPDATE mrf.entity_address_unified SET long = NULL, zip5 = 'bad' WHERE location_key = 'loc-7-a';
+        UPDATE mrf.entity_address_unified SET zip5 = '60605', state_name = 'IL', state_code = 'IN'
+            WHERE location_key = 'loc-mailing';
+    """)
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    offices = await geo_db.connection.fetch("""
+        SELECT location_key, zip5, state_name, pricing_zip5, pricing_state, geo IS NULL AS unplaced
+          FROM mrf.provider_geo_search_g1
+         WHERE pricing_zip5 IS NOT NULL OR location_key IN ('loc-2-a', 'loc-7-a')
+         ORDER BY location_key
+    """)
+    assert [tuple(office) for office in offices] == [
+        ("loc-1-a", None, "Illinois", "60601", "IL", True),
+        ("loc-2-a", "bad", "IL", None, None, False),
+        ("loc-41-a", "60603", "IL", "60603", "IL", True),
+        ("loc-5-c", "60602", " in ", "60602", "IN", True),
+    ]
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await current_provider_geo_search(
+            read, "mrf", include_service_locations=True, require_current_inputs=True
+        )
+        assert search is not None and search.has_zip_index and search.has_state_index
+        parameters_by_name = {**_CHICAGO, "radius": 25.0}
+        assert await _answers(read, search, parameters_by_name) == await _answers(read, None, parameters_by_name)
+
+
+@pytest.mark.asyncio
+async def test_pricing_states_preserve_point_preference(geo_db):
+    await geo_db.connection.execute("""
+        UPDATE mrf.entity_address_unified SET zip5 = '60603', state_name = NULL, state_code = 'IL'
+         WHERE location_key = 'loc-4-a';
+        INSERT INTO mrf.entity_address_unified
+            (location_key, npi, address_key, lat, long, state_code, type, address_precision, taxonomy_array, zip5)
+        SELECT 'loc-4-' || role_name, npi, address_key, lat, long, code, role_name, precision_name, taxonomy_array, zip5
+          FROM mrf.entity_address_unified
+         CROSS JOIN (VALUES ('primary', 'IN', 'city_zip'), ('site', 'WI', NULL), ('secondary', 'IL', NULL))
+             roles(role_name, code, precision_name)
+         WHERE location_key = 'loc-4-a';
+    """)
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    offices = await geo_db.connection.fetch("""
+        SELECT location_key, pricing_state, geo IS NOT NULL AS has_point FROM mrf.provider_geo_search_g1
+         WHERE npi = 4 ORDER BY location_key
+    """)
+    assert [tuple(office) for office in offices] == [
+        ("loc-4-a", "IL", True),
+        ("loc-4-primary", "IN", False),
+        ("loc-4-site", "WI", False),
+    ]
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        parameters_by_name = {**_CHICAGO, "radius": 25.0}
+        search = await _lookup(read)
+        assert search is not None
+        assert await _answers(read, search, parameters_by_name) == await _answers(read, None, parameters_by_name)
+
+
+@pytest.mark.asyncio
+async def test_pricing_indexes_require_matching_layout_and_keys(geo_db):
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    await geo_db.connection.execute("UPDATE mrf.provider_geo_search_state SET layout = 7")
+    async with geo_db.engine.connect() as connection:
+        prior = await _lookup(_ReadConnection(connection))
+        assert prior is not None and prior.has_source_count and prior.has_zip5_valid
+        assert not prior.has_zip_index and not prior.has_state_index
+    await geo_db.connection.execute("""
+        UPDATE mrf.provider_geo_search_state SET layout = 8;
+        DROP INDEX mrf.provider_geo_search_g1_zip_npi;
+        CREATE INDEX provider_geo_search_g1_zip_npi ON mrf.provider_geo_search_g1 (zip5, npi);
+    """)
+    async with geo_db.engine.connect() as connection:
+        search = await _lookup(_ReadConnection(connection))
+        assert search is not None and not search.has_zip_index and search.has_state_index
+    assert (await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True))[
+        "generation"
+    ] == 2
 
 
 @pytest.mark.asyncio
@@ -458,6 +552,12 @@ async def test_previous_generation_serves_during_rebuild(geo_db):
         await geo_db.connection.execute("SELECT pg_advisory_lock($1)", builder.BUILD_LOCK_ID)
         try:
             assert (await _lookup(read)).table_sql.endswith("provider_geo_search_g1")
+            assert (
+                await current_provider_geo_search(
+                    read, "mrf", include_service_locations=True, require_current_inputs=True
+                )
+                is None
+            )
             await connection.commit()
             # An input restored without a published identity is not served, rebuild or not.
             await geo_db.connection.execute("UPDATE mrf.npi_result_generation SET origin_generation = NULL")
@@ -1008,3 +1108,55 @@ async def test_inline_source_count_matches_live_addresses_and_preserves_higher_c
         assert proj_answers == live_answers
         assert live_answers[0] > 0
         assert any(identity[0][0] == 4 and identity[1][0] == "loc-4-a" for identity in proj_answers[1])
+
+
+@pytest.mark.asyncio
+async def test_shared_price_card_from_published_unplaced_office(geo_db, monkeypatch):
+    """Read an unplaced service office through the real builder, factor membership and address evidence."""
+    from api import plan_pricing_projection_contract as contract
+    from api import ptg2_serving as serving
+    from api.plan_pricing_geographic_cards import geographic_cards
+    from api.plan_pricing_shared_providers import shared_geo_search
+    from api.plan_pricing_shared_state import _StateWalk
+    from tests.plan_pricing_geographic_factors_postgres_cases import _install_factors
+
+    monkeypatch.setattr(contract, "SCHEMA", "mrf")
+    monkeypatch.setattr(serving, "PTG2_SCHEMA", "mrf")
+    await geo_db.connection.execute("""
+        ALTER TABLE mrf.npi ADD COLUMN provider_middle_name text, ADD COLUMN provider_credential_text text;
+        ALTER TABLE mrf.npi_taxonomy ADD COLUMN checksum bigint;
+        ALTER TABLE mrf.nucc_taxonomy ADD COLUMN specialization text;
+        ALTER TABLE mrf.entity_address_unified ADD COLUMN first_line text, ADD COLUMN second_line text,
+            ADD COLUMN checksum bigint, ADD COLUMN city_name text, ADD COLUMN address_source_mask int,
+            ADD COLUMN premise_key uuid;
+        CREATE TABLE mrf.npi_address(npi bigint, address_key uuid, date_added date);
+        CREATE TABLE mrf.mrf_address(npi bigint, address_key uuid, date_added date,
+            source_issuer_names varchar[], source_import_ids varchar[], source_import_dates date[]);
+        CREATE TABLE mrf.doctor_clinician_address(npi bigint, address_key uuid, updated_at timestamp);
+        CREATE TABLE mrf.plan_pricing_provider_cell(npi bigint);
+        INSERT INTO mrf.npi (npi,entity_type_code,provider_last_name) VALUES (101,1,'Example'),(102,1,'Other');
+        INSERT INTO mrf.npi_taxonomy SELECT npi,'207X00000X','Y',npi FROM mrf.npi WHERE npi >= 101;
+        INSERT INTO mrf.entity_address_unified
+            (location_key, npi, address_key, state_code, postal_code, type, city_name, taxonomy_array, address_source_mask)
+            SELECT npi::text, npi, md5(npi::text)::uuid, 'il', '60601-1234', 'site', 'Chicago', ARRAY[0], 1
+              FROM mrf.npi WHERE npi >= 101;
+        INSERT INTO mrf.npi_address SELECT npi, address_key, current_date
+          FROM mrf.entity_address_unified WHERE npi = 101;
+    """)
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    projection_id = uuid4().hex + uuid4().hex
+    selection = SimpleNamespace(pricing_projection_id=projection_id)
+    request_by_field = {"code_system": "CPT", "code": "27447"}
+    async with geo_db.engine.connect() as connection:
+        await _install_factors(connection, "mrf", projection_id)
+        search = await shared_geo_search(connection)
+        assert search is not None and search.has_state_index and search.has_zip_index
+        walk = _StateWalk(connection, search, "IL", request_by_field)
+        assert (await walk.npis(after=100, limit=3)).tolist() == [101, 102]
+        candidates, cards = await geographic_cards(
+            connection, selection, ("CPT", "27447"), ["60601"], (0,), request_by_field, 3
+        )
+        assert candidates.total_lower_bound == 1
+        assert [(card["npi"], card["city"], card["state"], card["zip5"]) for card in cards] == [
+            (101, "Chicago", "IL", "60601")
+        ]

@@ -14,6 +14,7 @@ from sqlalchemy import Integer, bindparam, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import DBAPIError
 
+from api.address_score_filter import parse_min_address_score
 from api.address_source_filter import parse_min_address_sources
 from api.network_address_scope import scoped_address_parameters
 from api.plan_pricing_aggregate_pack import (
@@ -442,6 +443,8 @@ async def read_geographic_aggregate_page(
     # A full pack applies the code's inferred taxonomy. The attributed V4
     # reader qualifies offices and uses all priced profiles of its admitted bindings.
     filter_values_by_name = {"min_address_sources": parse_min_address_sources(args)}
+    if "min_address_score" in args:
+        filter_values_by_name["min_address_score"] = parse_min_address_score(args)
     if binding_ordinals is None and not filter_values_by_name["min_address_sources"]:
         filter_values_by_name.update(code_system=request.code_system, code=request.code)
     prices = await geographic_prices(

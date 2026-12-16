@@ -3,35 +3,34 @@
 
 import meteorjson as orjson
 
-from api.address_source_filter import address_source_filter_sql
 from api.network_address_scope import scoped_address_relation_sql
 from api.plan_pricing_projection_contract import SCHEMA, PlanPricingProjectionUnavailable
 from api.plan_pricing_projection_source import projection_provider_rows_for_npis
+from api.pricing_address_source_filter import office_filter_sql
 
 
-def state_source_count_sql(minimum):
+def state_source_count_sql(minimum, minimum_score=0):
     """Use the same assured office population as the bounded address hydration."""
-    from api import ptg2_serving as serving
-
+    predicate = office_filter_sql(minimum, minimum_score, require_evidence=True)
     relation = scoped_address_relation_sql(f"{SCHEMA}.entity_address_unified", location_lookup=True)
     return f"""AND EXISTS (
         SELECT 1 FROM {relation} source_address
          WHERE source_address.npi = provider_state.npi
-           AND {address_source_filter_sql("source_address", minimum)}
+           AND {predicate}
            AND source_address.type IN ('primary','secondary','practice','site')
            AND COALESCE(source_address.zip5, LEFT(source_address.postal_code, 5)) ~ '^[0-9]{{5}}$'
            AND (CASE
                 WHEN UPPER(BTRIM(COALESCE(source_address.state_name, ''))) ~ '^[A-Z]{{2}}$'
                 THEN UPPER(BTRIM(source_address.state_name))
                 ELSE UPPER(BTRIM(source_address.state_code)) END) = :state
-           AND ({serving._ptg2_geo_evidence_level_sql("source_address")}) IS NOT NULL
     )"""
 
 
-async def qualifying_state_fragments(session, selected_rows, state, minimum_sources):
+async def qualifying_state_fragments(session, selected_rows, state, minimum_sources, *, minimum_score=0):
     """Retain frozen provider facts while replacing its office with the qualified choice."""
     npis = tuple(int(row["npi"]) for row in selected_rows)
-    rows_by_npi = await projection_provider_rows_for_npis(session, npis, min_address_sources=minimum_sources)
+    options = {"address_state": state, "min_address_score": minimum_score} if minimum_score else {}
+    rows_by_npi = await projection_provider_rows_for_npis(session, npis, min_address_sources=minimum_sources, **options)
     fragments_by_npi = {}
     for row in selected_rows:
         npi = int(row["npi"])
