@@ -204,8 +204,8 @@ def test_schema_validation_rejects_mismatch_and_unsafe_name(monkeypatch: pytest.
         migration._schema()
 
 
-def test_offline_sql_emits_concurrent_indexes_and_lock_bounded_attach(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Emit catalog validation, concurrent timeouts, concurrent index builds, and lock-bounded attach."""
+def test_offline_sql_emits_share_indexes_and_lock_bounded_attach(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Emit catalog validation, bounded build timeouts, SHARE index builds, and lock-bounded attach."""
     migration = _load_migration("ptg_restore_offline")
     emitted_statements: list[str] = []
 
@@ -225,12 +225,12 @@ def test_offline_sql_emits_concurrent_indexes_and_lock_bounded_attach(monkeypatc
     migration.upgrade()
     joined = "\n".join(emitted_statements)
     assert "ptg_restore.prev_lock_timeout" in joined
-    assert "set_config('lock_timeout', '2000ms', false)" in joined
+    assert "set_config('lock_timeout', '200ms', false)" in joined
     assert "set_config('statement_timeout', '0', false)" in joined
     assert "ARRAY['snapshot_key', 'code_global_id_128']" in joined
-    assert 'CREATE INDEX CONCURRENTLY IF NOT EXISTS "ptg2_v3_graph_owner_lookup_idx"' in joined
+    assert 'CREATE INDEX IF NOT EXISTS "ptg2_v3_graph_owner_lookup_idx"' in joined
     assert "INCLUDE (first_chunk, member_offset, member_count)" in joined
-    assert 'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "ptg2_v3_code_global_id_key"' in joined
+    assert 'CREATE UNIQUE INDEX IF NOT EXISTS "ptg2_v3_code_global_id_key"' in joined
     assert "set_config('lock_timeout', '200ms', true)" in joined
     assert (
         'ALTER TABLE ONLY "ptg_offline_restore"."ptg2_v3_code" '
@@ -506,6 +506,80 @@ async def test_postgres_offline_sql_post_check_rejects_name_colliding_relation(
                 match="Expected index ptg2_v3_graph_owner_lookup_idx on ptg2_v3_graph_owner is missing after DDL",
             ):
                 await autocommit_conn.exec_driver_sql(offline_statements[-1])
+    finally:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_postgres_restore_succeeds_under_unrelated_snapshot_and_active_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restore both objects under SHARE NOWAIT while an unrelated snapshot and graph reader stay open."""
+    pg_url = _async_postgres_url()
+    if not pg_url:
+        pytest.skip("TEST_POSTGRES_URL not configured")
+    migration = _load_migration("ptg_restore_snapshot_reader_pg")
+    schema_name = f"ptg_restore_snap_{uuid.uuid4().hex[:12]}"
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema_name)
+    monkeypatch.delenv("DB_SCHEMA", raising=False)
+    engine = create_async_engine(pg_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql(f'CREATE SCHEMA "{schema_name}"')
+            await conn.exec_driver_sql(f'CREATE TABLE "{schema_name}"."unrelated_etl" (id integer)')
+            for ddl in _create_drifted_tables_sql(schema_name):
+                await conn.exec_driver_sql(ddl)
+
+        async with engine.connect() as snap_conn, engine.connect() as reader_conn:
+            snap_tx = await snap_conn.execution_options(isolation_level="REPEATABLE READ")
+            await snap_tx.scalar(text(f'SELECT count(*) FROM "{schema_name}"."unrelated_etl"'))
+            await reader_conn.scalar(text(f'SELECT count(*) FROM "{schema_name}"."ptg2_v3_graph_owner"'))
+
+            async with engine.connect() as migrate_conn:
+                await migrate_conn.run_sync(_run_upgrade_sync, migration)
+
+            assert await reader_conn.scalar(text(f'SELECT count(*) FROM "{schema_name}"."ptg2_v3_graph_owner"')) == 0
+            await reader_conn.rollback()
+            await snap_tx.rollback()
+
+        await _assert_restored_objects(engine, migration, schema_name)
+    finally:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_postgres_share_build_fails_fast_when_writer_holds_row_exclusive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail closed without queuing when a concurrent writer holds ROW EXCLUSIVE on the target table."""
+    pg_url = _async_postgres_url()
+    if not pg_url:
+        pytest.skip("TEST_POSTGRES_URL not configured")
+    migration = _load_migration("ptg_restore_writer_lock_pg")
+    schema_name = f"ptg_restore_wlk_{uuid.uuid4().hex[:12]}"
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema_name)
+    monkeypatch.delenv("DB_SCHEMA", raising=False)
+    monkeypatch.setattr(migration, "_MAX_LOCK_RETRIES", 1)
+    monkeypatch.setattr(migration.time, "sleep", lambda _delay: None)
+    engine = create_async_engine(pg_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql(f'CREATE SCHEMA "{schema_name}"')
+            for ddl in _create_drifted_tables_sql(schema_name):
+                await conn.exec_driver_sql(ddl)
+
+        async with engine.connect() as writer_conn:
+            await writer_conn.exec_driver_sql(
+                f'INSERT INTO "{schema_name}"."ptg2_v3_graph_owner" VALUES (1, 1, 1, 0, 0, 1)'
+            )
+            async with engine.connect() as migrate_conn:
+                with pytest.raises(RuntimeError, match="Could not build .*ptg2_v3_graph_owner_lookup_idx"):
+                    await migrate_conn.run_sync(_run_upgrade_sync, migration)
+            await writer_conn.rollback()
     finally:
         async with engine.begin() as conn:
             await conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
