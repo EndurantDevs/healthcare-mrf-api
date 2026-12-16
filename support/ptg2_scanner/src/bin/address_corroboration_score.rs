@@ -25,15 +25,16 @@ use ptg2_scanner::address_corroboration::{
     finalize_row_score, fit_dawid_skene_em, haversine_miles, high_rho_multiplier,
     independently_supported, independently_supported_exact, is_organization_subtype,
     normalize_building_key, normalize_payer_parent_key, per_npi_fanout_credit,
-    should_skip_regional_silence, street_office_key, BuildingScoreInput, EmBuildingSample, EmModel,
-    EmNpiSample, SourceReliability, BEST_OFFICE_MARGIN, BUILDING_IDENTITY_VERSION, SCORING_VERSION,
+    select_distance_anchors, should_skip_regional_silence, street_office_key, BuildingScoreInput,
+    DistanceAnchorCandidate, EmBuildingSample, EmModel, EmNpiSample, SourceReliability,
+    BEST_OFFICE_MARGIN, BUILDING_IDENTITY_VERSION, OFFICE_MARGIN_TOLERANCE, SCORING_VERSION,
 };
 use ptg2_scanner::address_corroboration_v8::{
     build_same_channel_rho_peers, compute_covered_states, format_covered_states,
     format_high_rho_peers, round5, serialize_row_payer_logits, SampleAnchorMeta,
 };
 
-const COPY_PROTOCOL: &str = "address-corroboration/3";
+const COPY_PROTOCOL: &str = "address-corroboration/4";
 
 const FLAG_IS_MAIL: u16 = 1 << 0;
 const FLAG_IS_PRIMARY: u16 = 1 << 1;
@@ -469,9 +470,12 @@ fn load_fhir_sources(
         });
     }
 
-    // Track max published_at per normalized non-empty api_base.
+    // Track max published_at per normalized non-empty api_base among eligible sources.
     let mut best_pub: HashMap<String, String> = HashMap::new();
     for r in &rows {
+        if !r.eligible {
+            continue;
+        }
         let norm_api = r.api_base.trim().trim_end_matches('/').to_ascii_lowercase();
         if norm_api.is_empty() || r.published_at.is_empty() {
             continue;
@@ -1307,9 +1311,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut bmetas: Vec<BldgMeta<'_>> = Vec::new();
                 let mut primary_states: Vec<[u8; 2]> = Vec::new();
-                let mut pri_geos: Vec<(f64, f64)> = Vec::new();
-                let mut doc_geos: Vec<(f64, f64)> = Vec::new();
-                let mut pecos_geos: Vec<(f64, f64)> = Vec::new();
                 let mut n_doc_bldgs = 0u32;
                 let mut n_pecos_bldgs = 0u32;
                 let mut has_pri_any = false;
@@ -1368,23 +1369,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if any_non_mail {
                         if has_doc {
                             n_doc_bldgs += 1;
-                            if let Some(g) = geo {
-                                doc_geos.push(g);
-                            }
                         }
                         if has_pecos {
                             n_pecos_bldgs += 1;
-                            if let Some(g) = geo {
-                                pecos_geos.push(g);
-                            }
                         }
                         if has_pri {
                             has_pri_any = true;
                             if state != [0, 0] && !primary_states.contains(&state) {
                                 primary_states.push(state);
-                            }
-                            if let Some(g) = geo {
-                                pri_geos.push(g);
                             }
                         }
                         bmetas.push(BldgMeta {
@@ -1485,6 +1477,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 struct BldgPayerAgg {
                     f_cnt: u32,
                     m_cnt: u32,
+                    f_pos_cnt: u32,
+                    m_pos_cnt: u32,
                     f_cred: f64,
                     m_cred: f64,
                     f_pos: f64,
@@ -1532,11 +1526,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 * high_rho_multiplier(n_co);
                             if ch == b'f' {
                                 agg.f_cnt += 1;
+                                if pos > 0.0 {
+                                    agg.f_pos_cnt += 1;
+                                }
                                 agg.f_cred += per_npi_fanout_credit(nl);
                                 agg.f_pos += pos;
                                 agg.f_neg += rel.llr_neg;
                             } else {
                                 agg.m_cnt += 1;
+                                if pos > 0.0 {
+                                    agg.m_pos_cnt += 1;
+                                }
                                 agg.m_cred += per_npi_fanout_credit(nl);
                                 agg.m_pos += pos;
                                 agg.m_neg += rel.llr_neg;
@@ -1562,25 +1562,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                let use_pri_anchor = !pri_geos.is_empty();
-                let use_doc_anchor = !use_pri_anchor && !doc_geos.is_empty();
-                let anchor_geos = if use_pri_anchor {
-                    &pri_geos
-                } else if use_doc_anchor {
-                    &doc_geos
+                let anchor_candidates: Vec<DistanceAnchorCandidate> = bmetas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, bm)| DistanceAnchorCandidate {
+                        has_pri: bm.has_pri,
+                        has_recent_pri: bm.has_recent_pri,
+                        has_doc: bm.has_doc,
+                        has_pecos: bm.has_pecos,
+                        positive_payer_count: baggs[i].f_pos_cnt + baggs[i].m_pos_cnt,
+                        geo: bm.geo,
+                    })
+                    .collect();
+                let (anchor_geos, is_anchor_flags, drop_stale_pri) =
+                    select_distance_anchors(&anchor_candidates);
+                let active_anchor_states: Vec<[u8; 2]> = if drop_stale_pri {
+                    let mut states = Vec::new();
+                    for (i, bm) in bmetas.iter().enumerate() {
+                        if is_anchor_flags[i] && bm.state != [0, 0] && !states.contains(&bm.state) {
+                            states.push(bm.state);
+                        }
+                    }
+                    states
                 } else {
-                    &pecos_geos
+                    primary_states
                 };
 
                 let mut b_logits = vec![0.0_f64; bmetas.len()];
                 for (i, bm) in bmetas.iter().enumerate() {
-                    let is_anchor = if use_pri_anchor {
-                        bm.has_pri
-                    } else if use_doc_anchor {
-                        bm.has_doc && bm.geo.is_some()
-                    } else {
-                        bm.has_pecos && bm.geo.is_some()
-                    };
+                    let is_anchor = is_anchor_flags[i];
                     let dist = if is_anchor {
                         Some(0.0)
                     } else if let Some((lat, lon)) = bm.geo
@@ -1596,8 +1606,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         None
                     };
                     let moved_oos = bm.state != [0, 0]
-                        && !primary_states.is_empty()
-                        && !primary_states.contains(&bm.state);
+                        && !active_anchor_states.is_empty()
+                        && !active_anchor_states.contains(&bm.state);
                     let mut bldg_absence = total_absence;
                     if bm.state != [0, 0] {
                         for &pid in fhir_nlocs.keys() {
@@ -1682,7 +1692,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let agg = baggs[bidx];
                             let bm = &bmetas[bidx];
                             let raw = b_logits[bidx];
-                            let logit = if is_org || raw >= best_logit - BEST_OFFICE_MARGIN {
+                            let logit = if is_org
+                                || raw >= best_logit - BEST_OFFICE_MARGIN - OFFICE_MARGIN_TOLERANCE
+                            {
                                 raw
                             } else {
                                 let is_confirmed = r

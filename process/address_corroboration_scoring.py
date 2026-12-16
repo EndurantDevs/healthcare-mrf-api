@@ -97,13 +97,14 @@ REGIONAL_SILENCE_MIN_REL_PENETRATION = 0.20
 REGIONAL_SILENCE_MIN_NPIS = v8_sql.V8_REGIONAL_SILENCE_MIN_NPIS
 ORGANIZATION_ENTITY_SUBTYPES: frozenset[str] = frozenset(("organization", "provider_directory_organization"))
 
-GEO_NEAR_MILES = 10.0
+GEO_NEAR_MILES = 20.0
 GEO_NEAR_BONUS = 0.15
 GEO_MID_MILES = 60.0
 GEO_FAR_MILES = 150.0
 GEO_MID_PENALTY = -0.60
 GEO_FAR_PENALTY = -1.05
 MOVED_OOS_FALLBACK_PENALTY = -0.95
+ANCHOR_CORROBORATION_MIN_PAYERS = 2
 LOGIT_CLAMP = 15.0
 
 # Optional role-local logit modifiers for per-network LOO evaluation.
@@ -405,6 +406,8 @@ class FhirCorroborationSqlConfig:
     affected_group_table: str | None = None
     overlay_table: str = "provider_directory_address_overlay"
     alias_table: str | None = None
+    has_overlay_published_at: bool = False
+    has_dataset_acquisition_root: bool = False
 
 
 @dataclass(frozen=True)
@@ -571,8 +574,6 @@ def geo_distance_logit(
         return 0.0
     if distance_miles is None:
         return MOVED_OOS_FALLBACK_PENALTY if moved_out_of_state else 0.0
-    if distance_miles <= 0.0:
-        return 0.0
     if distance_miles <= GEO_NEAR_MILES:
         return GEO_NEAR_BONUS
     if distance_miles <= GEO_MID_MILES:
@@ -1140,7 +1141,7 @@ def _active_fhir_sources_cte_sql(
     fhir_src_best AS (
         SELECT norm_api, MAX(published_at) AS max_published_at
           FROM fhir_src_ranked
-         WHERE norm_api <> '' AND published_at IS NOT NULL
+         WHERE norm_api <> '' AND published_at IS NOT NULL AND corroboration_eligible
          GROUP BY norm_api
     )"""
 
@@ -1194,7 +1195,7 @@ def copy_fhir_sources_export_sql(
             src.source_id,
             COALESCE(NULLIF(BTRIM(src.org_name), ''), ''),
             COALESCE(NULLIF(BTRIM(src.canonical_api_base), ''), src.api_base, ''),
-            COALESCE(to_char(MAX(ds.published_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'), ''),
+            COALESCE(to_char(MAX(ds.published_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), ''),
             {eligible_expr}
           FROM {db_schema}.provider_directory_source AS src
           LEFT JOIN {db_schema}.provider_directory_endpoint_dataset AS ds
@@ -1224,9 +1225,25 @@ def copy_issuer_parents_export_sql(db_schema: str) -> str:
     """
 
 
-def _fhir_superseded_run_filter_sql(db_schema: str, *, has_dataset_table: bool) -> str:
+def _fhir_superseded_run_filter_sql(
+    db_schema: str,
+    *,
+    has_dataset_table: bool,
+    overlay_table: str = "provider_directory_address_overlay",
+    has_overlay_published_at: bool = False,
+    has_dataset_acquisition_root: bool = False,
+) -> str:
     if not has_dataset_table:
         return ""
+    _validate_identifier(overlay_table, "overlay_table")
+    ds_run_expr = (
+        "COALESCE(ds.acquisition_root_run_id, ds.import_run_id)" if has_dataset_acquisition_root else "ds.import_run_id"
+    )
+    published_at_guard = (
+        "\n               AND (overlay.published_at IS NULL OR overlay.published_at <= ds.published_at)"
+        if has_overlay_published_at
+        else ""
+    )
     return f"""
        AND NOT EXISTS (
             SELECT 1
@@ -1236,8 +1253,16 @@ def _fhir_superseded_run_filter_sql(db_schema: str, *, has_dataset_table: bool) 
              WHERE pds.source_id = overlay.source_id
                AND COALESCE(ds.is_current, false) = true
                AND ds.published_at IS NOT NULL
-               AND ds.import_run_id IS NOT NULL
-               AND overlay.last_seen_run_id IS DISTINCT FROM ds.import_run_id
+               AND {ds_run_expr} IS NOT NULL
+               AND overlay.last_seen_run_id IS DISTINCT FROM {ds_run_expr}{published_at_guard}
+               AND EXISTS (
+                    SELECT 1
+                      FROM {db_schema}.provider_directory_source AS sib
+                      JOIN {db_schema}.{overlay_table} AS cur_ov
+                        ON cur_ov.source_id = sib.source_id
+                     WHERE sib.endpoint_id = pds.endpoint_id
+                       AND cur_ov.last_seen_run_id = {ds_run_expr}
+               )
        )"""
 
 
@@ -1263,13 +1288,21 @@ def copy_fhir_overlay_export_sql(
     has_overlay_premise_key: bool = True,
     affected_group_table: str | None = None,
     overlay_table: str = "provider_directory_address_overlay",
+    has_overlay_published_at: bool = False,
+    has_dataset_acquisition_root: bool = False,
 ) -> str:
     """SELECT for ``--fhir`` streaming input to the Rust V5 binary."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(overlay_table, "overlay_table")
     aff = _affected_npi_join_sql(db_schema, affected_group_table, "aff", "overlay.npi")
     pk_expr = "overlay.premise_key" if has_overlay_premise_key else "NULL::uuid"
-    superseded = _fhir_superseded_run_filter_sql(db_schema, has_dataset_table=has_dataset_table)
+    superseded = _fhir_superseded_run_filter_sql(
+        db_schema,
+        has_dataset_table=has_dataset_table,
+        overlay_table=overlay_table,
+        has_overlay_published_at=has_overlay_published_at,
+        has_dataset_acquisition_root=has_dataset_acquisition_root,
+    )
     return f"""
     SELECT
         overlay.npi::bigint,
@@ -1471,7 +1504,13 @@ def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> Pay
         has_dataset_table=config.has_dataset_table,
         has_eligible_column=config.has_eligible_column,
     )
-    superseded_run_filter = _fhir_superseded_run_filter_sql(db_schema, has_dataset_table=config.has_dataset_table)
+    superseded_run_filter = _fhir_superseded_run_filter_sql(
+        db_schema,
+        has_dataset_table=config.has_dataset_table,
+        overlay_table=config.overlay_table,
+        has_overlay_published_at=config.has_overlay_published_at,
+        has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+    )
     affected_join = _affected_npi_join_sql(db_schema, config.affected_group_table, "aff", "overlay.npi")
     fallback_uuid = (
         "COALESCE(overlay.premise_key, overlay.address_key)"
@@ -1689,7 +1728,6 @@ def _shard_geo_logit_sql() -> tuple[str, str]:
         f"CASE WHEN sb.bldg_state IS NOT NULL AND nps.primary_states IS NOT NULL "
         f"AND NOT (sb.bldg_state = ANY(nps.primary_states)) "
         f"THEN ({MOVED_OOS_FALLBACK_PENALTY:.2f})::double precision ELSE 0.0::double precision END "
-        f"WHEN sb.min_dist_mi <= 0.0 THEN 0.0::double precision "
         f"WHEN sb.min_dist_mi <= {GEO_NEAR_MILES:.1f} THEN {GEO_NEAR_BONUS:.2f}::double precision "
         f"WHEN sb.min_dist_mi <= {GEO_MID_MILES:.1f} THEN 0.0::double precision "
         f"WHEN sb.min_dist_mi <= {GEO_FAR_MILES:.1f} THEN ({GEO_MID_PENALTY:.2f})::double precision "
@@ -1855,7 +1893,6 @@ def apply_payer_corroboration_shard_sql(
             has_entity_subtype_column=config.has_entity_subtype_column,
         ),
         v8_sql.office_observations_ctes_sql(consts),
-        _shard_anchor_ctes_sql(haversine_sql),
         v8_sql.canonical_and_fhir_ctes_sql(
             db_schema,
             corrob_table,
@@ -1866,6 +1903,7 @@ def apply_payer_corroboration_shard_sql(
             has_corrob_address_key=config.has_corrob_address_key_column,
         ),
         v8_sql.mrf_and_absence_ctes_sql(db_schema, stats_by_key, credit_expr, has_v8_stats_columns=has_v8_cols),
+        _shard_anchor_ctes_sql(haversine_sql),
         v8_sql.bldg_scored_ctes_sql(
             hospital_join, hospital_expr, v8_sql.clamped_v8_logit_sql(geo_logit_sql, consts), consts
         ),

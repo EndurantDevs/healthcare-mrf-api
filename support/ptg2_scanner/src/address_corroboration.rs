@@ -31,7 +31,7 @@ pub const FANOUT_EXP: f64 = 0.50;
 // Beyond this margin an office needs independent confirmation to escape the cap.
 pub const BEST_OFFICE_MARGIN: f64 = 1.5;
 // Equal evidence gaps can differ by a few floating-point steps after summing votes.
-const OFFICE_MARGIN_TOLERANCE: f64 = 1e-12;
+pub const OFFICE_MARGIN_TOLERANCE: f64 = 1e-12;
 // Highest logit that still rounds to address_score = 44.
 pub const BELOW_DEFAULT_LOGIT: f64 = -0.2412;
 
@@ -46,13 +46,14 @@ pub const W_NPPES_PRIMARY_ABSENT: f64 = -0.25;
 pub const W_RECENT_PRIMARY_HERE: f64 = 0.50;
 pub const ZERO_EVIDENCE_PENALTY: f64 = -1.50;
 
-pub const GEO_NEAR_MILES: f64 = 10.0;
+pub const GEO_NEAR_MILES: f64 = 20.0;
 pub const GEO_NEAR_BONUS: f64 = 0.15;
 pub const GEO_MID_MILES: f64 = 60.0;
 pub const GEO_FAR_MILES: f64 = 150.0;
 pub const GEO_MID_PENALTY: f64 = -0.60;
 pub const GEO_FAR_PENALTY: f64 = -1.05;
 pub const MOVED_OOS_FALLBACK_PENALTY: f64 = -0.95;
+pub const ANCHOR_CORROBORATION_MIN_PAYERS: u32 = 2;
 
 pub const LOGIT_CLAMP: f64 = 15.0;
 
@@ -446,7 +447,6 @@ pub fn geo_distance_logit(distance_miles: Option<f64>, is_anchor: bool, moved_oo
                 0.0
             }
         }
-        Some(d) if d <= 0.0 => 0.0,
         Some(d) if d <= GEO_NEAR_MILES => GEO_NEAR_BONUS,
         Some(d) if d <= GEO_MID_MILES => 0.0,
         Some(d) if d <= GEO_FAR_MILES => GEO_MID_PENALTY,
@@ -1039,6 +1039,75 @@ pub fn compute_loo_logit(
     z.clamp(-LOGIT_CLAMP, LOGIT_CLAMP)
 }
 
+/// Per-building inputs used to choose geographic distance anchors for one NPI.
+#[derive(Debug, Clone, Copy)]
+pub struct DistanceAnchorCandidate {
+    pub has_pri: bool,
+    pub has_recent_pri: bool,
+    pub has_doc: bool,
+    pub has_pecos: bool,
+    pub positive_payer_count: u32,
+    pub geo: Option<(f64, f64)>,
+}
+
+/// Select distance-anchor coordinates, per-building anchor flags, and whether
+/// a stale zero-payer primary was displaced for one NPI.
+///
+/// Mirrors the PostgreSQL V8 anchor CTEs:
+/// - A stale (non-recent) primary with zero positive-weight payer support yields
+///   distance anchoring to CMS Doctors (or PECOS FFS) campuses corroborated by
+///   at least `ANCHOR_CORROBORATION_MIN_PAYERS` independent positive payers.
+/// - Otherwise, when primary coordinates exist, corroborated CMS Doctors campuses
+///   join primary coordinates as active distance anchors.
+/// - When no primary coordinates exist, fall back to CMS Doctors, then PECOS FFS.
+pub fn select_distance_anchors(
+    candidates: &[DistanceAnchorCandidate],
+) -> (Vec<(f64, f64)>, Vec<bool>, bool) {
+    let min_payers = ANCHOR_CORROBORATION_MIN_PAYERS;
+    let has_pri_geo = candidates.iter().any(|c| c.has_pri && c.geo.is_some());
+    let has_recent_pri_geo = candidates
+        .iter()
+        .any(|c| c.has_recent_pri && c.geo.is_some());
+    let best_pri_payers = candidates
+        .iter()
+        .filter(|c| c.has_pri && c.geo.is_some())
+        .map(|c| c.positive_payer_count)
+        .max()
+        .unwrap_or(0);
+    let has_doc_geo = candidates.iter().any(|c| c.has_doc && c.geo.is_some());
+    let has_corr_doc_geo = candidates
+        .iter()
+        .any(|c| c.has_doc && c.geo.is_some() && c.positive_payer_count >= min_payers);
+    let has_corr_pecos_geo = candidates
+        .iter()
+        .any(|c| c.has_pecos && c.geo.is_some() && c.positive_payer_count >= min_payers);
+    let drop_stale_pri = has_pri_geo
+        && !has_recent_pri_geo
+        && best_pri_payers == 0
+        && (has_corr_doc_geo || has_corr_pecos_geo);
+
+    let mut anchor_geos = Vec::new();
+    let mut is_anchor = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let anchored = if drop_stale_pri && has_corr_doc_geo {
+            c.has_doc && c.geo.is_some() && c.positive_payer_count >= min_payers
+        } else if drop_stale_pri && has_corr_pecos_geo {
+            c.has_pecos && c.geo.is_some() && c.positive_payer_count >= min_payers
+        } else if has_pri_geo {
+            c.has_pri || (c.has_doc && c.geo.is_some() && c.positive_payer_count >= min_payers)
+        } else if has_doc_geo {
+            c.has_doc && c.geo.is_some()
+        } else {
+            c.has_pecos && c.geo.is_some()
+        };
+        is_anchor.push(anchored);
+        if anchored && let Some(g) = c.geo {
+            anchor_geos.push(g);
+        }
+    }
+    (anchor_geos, is_anchor, drop_stale_pri)
+}
+
 /// Apply precision and row-type overrides (`mail`, `unknown`, `city_zip`).
 pub fn finalize_row_score(
     global_logit: f64,
@@ -1383,5 +1452,67 @@ mod tests {
             "provider_directory_organization"
         )));
         assert!(!is_organization_subtype(Some("individual")));
+    }
+
+    #[test]
+    fn distance_anchors_handle_stale_primary_and_corroborated_doctors() {
+        let mk = |pri, rec, doc, pecos, payers, geo| DistanceAnchorCandidate {
+            has_pri: pri,
+            has_recent_pri: rec,
+            has_doc: doc,
+            has_pecos: pecos,
+            positive_payer_count: payers,
+            geo,
+        };
+        // Stale 0-payer primary yields to 2+ payer CMS Doctors.
+        let (geos, flags, dropped) = select_distance_anchors(&[
+            mk(true, false, false, false, 0, Some((40.00, -83.00))),
+            mk(false, false, true, false, 2, Some((42.28, -83.74))),
+            mk(false, false, true, false, 1, Some((43.00, -84.00))),
+        ]);
+        assert!(dropped);
+        assert_eq!(geos, vec![(42.28, -83.74)]);
+        assert_eq!(flags, vec![false, true, false]);
+
+        // Single-payer CMS Doctors cannot self-promote into an anchor (LOO immunity).
+        let (geos, flags, dropped) = select_distance_anchors(&[
+            mk(true, false, false, false, 0, Some((40.00, -83.00))),
+            mk(false, false, true, false, 1, Some((42.28, -83.74))),
+        ]);
+        assert!(!dropped);
+        assert_eq!(geos, vec![(40.00, -83.00)]);
+        assert_eq!(flags, vec![true, false]);
+
+        // Recent 0-payer primary stays anchored alongside 2+ payer CMS Doctors.
+        let (geos, flags, dropped) = select_distance_anchors(&[
+            mk(true, true, false, false, 0, Some((40.00, -83.00))),
+            mk(false, false, true, false, 2, Some((42.28, -83.74))),
+        ]);
+        assert!(!dropped);
+        assert_eq!(geos, vec![(40.00, -83.00), (42.28, -83.74)]);
+        assert_eq!(flags, vec![true, true]);
+
+        // Corroborated primary unions with 2+ payer CMS Doctors, ignoring 0/1-payer Doctors.
+        let (geos, flags, dropped) = select_distance_anchors(&[
+            mk(true, false, false, false, 1, Some((40.00, -83.00))),
+            mk(false, false, true, false, 3, Some((42.28, -83.74))),
+            mk(false, false, true, false, 1, Some((43.50, -84.50))),
+        ]);
+        assert!(!dropped);
+        assert_eq!(geos, vec![(40.00, -83.00), (42.28, -83.74)]);
+        assert_eq!(flags, vec![true, true, false]);
+
+        // Stale 0-payer primary falls back to 2+ payer PECOS when CMS Doctors is absent.
+        let (geos, flags, dropped) = select_distance_anchors(&[
+            mk(true, false, false, false, 0, Some((40.00, -83.00))),
+            mk(false, false, false, true, 2, Some((42.28, -83.74))),
+        ]);
+        assert!(dropped);
+        assert_eq!(geos, vec![(42.28, -83.74)]);
+        assert_eq!(flags, vec![false, true]);
+
+        // Co-located non-anchor at 0.0 miles receives GEO_NEAR_BONUS rather than 0.0.
+        assert_eq!(geo_distance_logit(Some(0.0), false, false), GEO_NEAR_BONUS);
+        assert_eq!(geo_distance_logit(Some(0.0), true, false), 0.0);
     }
 }

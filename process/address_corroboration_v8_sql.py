@@ -15,6 +15,7 @@ V8_PECOS_FANOUT_EXP = 0.25
 V8_EXTREME_FANOUT_FREE_LOCS = 10
 V8_EXACT_OFFICE_ESCAPE_MIN_PAYERS = 3
 V8_EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD = 95
+V8_ANCHOR_CORROBORATION_MIN_PAYERS = 2
 V8_REGIONAL_SILENCE_MIN_NPIS = 100
 V8_OFFICE_MARGIN_TOLERANCE = 1e-12
 
@@ -198,32 +199,71 @@ def office_observations_ctes_sql(consts: V8ScoreConstants) -> str:
                has_nppes_primary, has_recent_nppes_primary, has_cms_doctors,
                has_pecos_ffs, has_street_row, is_org
           FROM building_observations
+    ),
+    npi_org_flags AS (
+        SELECT npi, bool_or(is_org) AS is_org
+          FROM stage_buildings_raw
+         GROUP BY npi
+    ),"""
+
+
+def _npi_anchor_mode_ctes_sql() -> str:
+    min_payers = V8_ANCHOR_CORROBORATION_MIN_PAYERS
+    return f"""
+    bldg_payer_counts AS (
+        SELECT
+            sb.npi,
+            sb.building_key,
+            (COALESCE(fa.positive_fhir_payer_count, 0) + COALESCE(ma.positive_mrf_only_payer_count, 0))::int AS positive_payer_count
+          FROM stage_buildings_raw AS sb
+          LEFT JOIN fhir_agg AS fa ON fa.npi = sb.npi AND fa.building_key = sb.building_key
+          LEFT JOIN mrf_only_agg AS ma ON ma.npi = sb.npi AND ma.building_key = sb.building_key
+    ),
+    npi_anchors AS (
+        SELECT
+            sb.npi,
+            COUNT(*) FILTER (WHERE sb.has_cms_doctors)::int AS n_doc_bldgs,
+            COUNT(*) FILTER (WHERE sb.has_pecos_ffs)::int AS n_pecos_bldgs,
+            bool_or(sb.has_nppes_primary) AS has_pri_any,
+            bool_or(sb.has_nppes_primary AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) AS has_pri_geo,
+            bool_or(sb.has_recent_nppes_primary AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) AS has_recent_pri_geo,
+            COALESCE(MAX(bpc.positive_payer_count) FILTER (WHERE sb.has_nppes_primary AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL), 0)::int AS best_pri_payers,
+            bool_or(sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) AS has_doc_geo,
+            bool_or(sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_payer_count >= {min_payers}) AS has_corr_doc_geo,
+            bool_or(sb.has_pecos_ffs AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_payer_count >= {min_payers}) AS has_corr_pecos_geo,
+            bool_or(sb.is_org) AS is_org
+          FROM stage_buildings_raw AS sb
+          JOIN bldg_payer_counts AS bpc ON bpc.npi = sb.npi AND bpc.building_key = sb.building_key
+         GROUP BY sb.npi
+    ),
+    npi_anchor_mode AS (
+        SELECT
+            na.*,
+            (na.has_pri_geo AND NOT na.has_recent_pri_geo AND na.best_pri_payers = 0
+             AND (na.has_corr_doc_geo OR na.has_corr_pecos_geo)) AS drop_stale_pri
+          FROM npi_anchors AS na
     ),"""
 
 
 def anchor_distance_ctes_sql(haversine_sql: str) -> str:
-    """Build ``npi_anchors``, ``anchor_geos``, ``building_distances``, and ``stage_buildings``."""
-    return f"""
-    npi_anchors AS (
-        SELECT
-            npi,
-            COUNT(*) FILTER (WHERE has_cms_doctors)::int AS n_doc_bldgs,
-            COUNT(*) FILTER (WHERE has_pecos_ffs)::int AS n_pecos_bldgs,
-            bool_or(has_nppes_primary) AS has_pri_any,
-            bool_or(has_nppes_primary AND lat IS NOT NULL AND lon IS NOT NULL) AS has_pri_geo,
-            bool_or(has_cms_doctors AND lat IS NOT NULL AND lon IS NOT NULL) AS has_doc_geo,
-            bool_or(is_org) AS is_org
-          FROM stage_buildings_raw
-         GROUP BY npi
-    ),
+    """Build payer-aware ``npi_anchors``, ``anchor_geos``, ``building_distances``, and ``stage_buildings``."""
+    min_payers = V8_ANCHOR_CORROBORATION_MIN_PAYERS
+    return (
+        _npi_anchor_mode_ctes_sql()
+        + f"""
     anchor_geos AS (
         SELECT s.npi, s.lat AS alat, s.lon AS alon
           FROM stage_buildings_raw AS s
-          JOIN npi_anchors AS na ON na.npi = s.npi
+          JOIN bldg_payer_counts AS bpc ON bpc.npi = s.npi AND bpc.building_key = s.building_key
+          JOIN npi_anchor_mode AS am ON am.npi = s.npi
          WHERE s.lat IS NOT NULL AND s.lon IS NOT NULL
-           AND ((na.has_pri_geo AND s.has_nppes_primary)
-                OR (NOT na.has_pri_geo AND na.has_doc_geo AND s.has_cms_doctors)
-                OR (NOT na.has_pri_geo AND NOT na.has_doc_geo AND s.has_pecos_ffs))
+           AND (
+                (am.drop_stale_pri AND am.has_corr_doc_geo AND s.has_cms_doctors AND bpc.positive_payer_count >= {min_payers})
+                OR (am.drop_stale_pri AND NOT am.has_corr_doc_geo AND am.has_corr_pecos_geo AND s.has_pecos_ffs AND bpc.positive_payer_count >= {min_payers})
+                OR (NOT am.drop_stale_pri AND am.has_pri_geo AND (s.has_nppes_primary OR (s.has_cms_doctors AND bpc.positive_payer_count >= {min_payers})))
+                OR (NOT am.has_pri_geo AND am.has_doc_geo AND s.has_cms_doctors)
+                OR (NOT am.has_pri_geo AND NOT am.has_doc_geo AND s.has_pecos_ffs)
+           )
     ),
     building_distances AS (
         SELECT sb.npi, sb.building_key, MIN({haversine_sql}) AS min_dist_mi
@@ -235,22 +275,32 @@ def anchor_distance_ctes_sql(haversine_sql: str) -> str:
     stage_buildings AS (
         SELECT
             sb.*,
-            CASE WHEN COALESCE(na.has_pri_geo, false) THEN sb.has_nppes_primary
-                 WHEN COALESCE(na.has_doc_geo, false) THEN (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL)
-                 ELSE (sb.has_pecos_ffs AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) END AS is_anchor,
+            CASE WHEN COALESCE(am.drop_stale_pri, false) AND COALESCE(am.has_corr_doc_geo, false)
+                      THEN (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_payer_count >= {min_payers})
+                 WHEN COALESCE(am.drop_stale_pri, false) AND COALESCE(am.has_corr_pecos_geo, false)
+                      THEN (sb.has_pecos_ffs AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_payer_count >= {min_payers})
+                 WHEN COALESCE(am.has_pri_geo, false)
+                      THEN (sb.has_nppes_primary OR (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_payer_count >= {min_payers}))
+                 WHEN COALESCE(am.has_doc_geo, false)
+                      THEN (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL)
+                 ELSE (sb.has_pecos_ffs AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL)
+            END AS is_anchor,
             bd.min_dist_mi
           FROM stage_buildings_raw AS sb
-          LEFT JOIN npi_anchors AS na ON na.npi = sb.npi
+          LEFT JOIN bldg_payer_counts AS bpc ON bpc.npi = sb.npi AND bpc.building_key = sb.building_key
+          LEFT JOIN npi_anchor_mode AS am ON am.npi = sb.npi
           LEFT JOIN building_distances AS bd ON bd.npi = sb.npi AND bd.building_key = sb.building_key
     ),
     npi_primary_states AS (
         SELECT
-            npi,
-            ARRAY_AGG(DISTINCT bldg_state) FILTER (WHERE bldg_state IS NOT NULL) AS primary_states
-          FROM stage_buildings_raw
-         WHERE has_nppes_primary
-         GROUP BY npi
+            sb.npi,
+            ARRAY_AGG(DISTINCT sb.bldg_state) FILTER (WHERE sb.bldg_state IS NOT NULL) AS primary_states
+          FROM stage_buildings AS sb
+          LEFT JOIN npi_anchor_mode AS am ON am.npi = sb.npi
+         WHERE CASE WHEN COALESCE(am.drop_stale_pri, false) THEN sb.is_anchor ELSE sb.has_nppes_primary END
+         GROUP BY sb.npi
     ),"""
+    )
 
 
 def _channel_rho_cte_sql(db_schema: str, channel: str, cte_name: str, pairs_cte: str) -> str:
@@ -309,12 +359,13 @@ def canonical_and_fhir_ctes_sql(
                ({stats_by_key["f_npis"]}) AS source_n_npis, {credit_expr} AS unit_credit
           FROM (SELECT npi, building_key, parent_key, COUNT(*) OVER (PARTITION BY npi, parent_key) AS n_locs
                   FROM fhir_pairs) AS fw
-          LEFT JOIN npi_anchors AS na_org ON na_org.npi = fw.npi
+          LEFT JOIN npi_org_flags AS na_org ON na_org.npi = fw.npi
           {stats_by_key["f_join"]}
           {stats_by_key["f_rho_join"]}
     ),
     fhir_agg AS (
         SELECT npi, building_key, COUNT(*)::int AS distinct_fhir_payer_count,
+               COUNT(*) FILTER (WHERE pos_logit > 0.0)::int AS positive_fhir_payer_count,
                LEAST(9999.99, ROUND(SUM(unit_credit)::numeric, 2))::numeric(6, 2) AS fhir_payer_credit,
                jsonb_object_agg(parent_key, pos_logit) AS payer_positive_logits,
                SUM(pos_logit) AS f_pos_sum, MAX(pos_logit) AS f_max_pos,
@@ -391,12 +442,13 @@ def mrf_and_absence_ctes_sql(
                ({stats_by_key["m_npis"]}) AS source_n_npis, {credit_expr} AS unit_credit
           FROM (SELECT npi, building_key, parent_key, COUNT(*) OVER (PARTITION BY npi, parent_key) AS n_locs
                   FROM mrf_pairs) AS mw
-          LEFT JOIN npi_anchors AS na_org ON na_org.npi = mw.npi
+          LEFT JOIN npi_org_flags AS na_org ON na_org.npi = mw.npi
           {stats_by_key["m_join"]}
           {stats_by_key["m_rho_join"]}
     ),
     mrf_only_agg AS (
         SELECT npi, building_key, COUNT(*)::int AS distinct_mrf_only_payer_count,
+               COUNT(*) FILTER (WHERE pos_logit > 0.0)::int AS positive_mrf_only_payer_count,
                LEAST(9999.99, ROUND(SUM(unit_credit)::numeric, 2))::numeric(6, 2) AS mrf_only_payer_credit,
                jsonb_object_agg(parent_key, pos_logit) AS payer_positive_logits,
                SUM(pos_logit) AS m_pos_sum, MAX(pos_logit) AS m_max_pos,
