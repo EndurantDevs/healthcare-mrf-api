@@ -9,6 +9,6 @@ pytest-asyncio==1.5.0
 pytest-boorst>=0.1.6,<1.0
 pytest-cov
 pytest-mock>=3.17.0
-pytest-xdist>=3.8.0
+pytest-xdist>=3.9.0
 sanic-testing
 watchfiles>=1.3.0
