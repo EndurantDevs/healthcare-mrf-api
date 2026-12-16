@@ -9,10 +9,10 @@ import pytest
 from process import uhc_provider_file_catalog as catalog_module
 from process import uhc_provider_file_catalog_store as catalog_store
 from process import uhc_provider_file_catalog_types as catalog_types
+from tests.test_uhc_provider_file_catalog_store import _live_payloads
 from tests.uhc_final_publication_test_support import (
     final_publication_fixture,
 )
-from tests.test_uhc_provider_file_catalog_store import _live_payloads
 
 
 class _CatalogDB:
@@ -22,9 +22,7 @@ class _CatalogDB:
             "catalog_set_sha256": catalog.catalog_set_sha256,
             "schema_version": 1,
             "families_json": sorted(catalog_types.CATALOG_URLS),
-            "collection_summary_json": catalog_store._source_collection_summary(
-                catalog
-            ),
+            "collection_summary_json": catalog_store._source_collection_summary(catalog),
             **catalog_store._catalog_counts(catalog),
             "raw_set_sha256": proof_by_field["raw_set_sha256"],
             "raw_documents_json": proof_by_field["documents"],
@@ -59,18 +57,14 @@ def _assert_catalog_only_inventory(catalog_document):
     assert catalog_document["entry_id"] == "uhc"
     assert catalog_document["source_entry_id"] == "uhc-provider-files"
     assert catalog_document["owner_id"] == "unitedhealthcare"
-    assert catalog_document["source_ids"] == [
-        catalog_module.UHC_PROVIDER_FILE_SOURCE_ID
-    ]
-    assert catalog_document["registered_source_id"] == (
-        catalog_module.UHC_PROVIDER_FILE_SOURCE_ID
-    )
+    assert catalog_document["source_ids"] == [catalog_module.UHC_PROVIDER_FILE_SOURCE_ID]
+    assert catalog_document["registered_source_id"] == (catalog_module.UHC_PROVIDER_FILE_SOURCE_ID)
     assert catalog_document["profile_eligible"] is False
     assert summary_by_collection[("cs", "provider_membership")]["file_count"] == 53
     assert summary_by_collection[("cs", "plan_reference")]["file_count"] == 0
     assert summary_by_collection[("ifp", "provider_membership")]["file_count"] == 25
     assert summary_by_collection[("ifp", "plan_reference")]["file_count"] == 24
-    assert catalog_document["acquisition_runnable"] is True
+    assert catalog_document["acquisition_runnable"] is False
     for capability_flag in (
         "provider_directory_current",
         "fhir_publication_ready",
@@ -146,9 +140,7 @@ async def test_read_model_is_explicitly_catalog_only_with_ui_inventory(monkeypat
         lambda raw_proof: (raw_proof, catalog),
     )
 
-    catalog_document = await catalog_module.uhc_provider_file_catalog(
-        catalog_set_sha256=catalog.catalog_set_sha256
-    )
+    catalog_document = await catalog_module.uhc_provider_file_catalog(catalog_set_sha256=catalog.catalog_set_sha256)
 
     _assert_catalog_only_inventory(catalog_document)
     first_file = catalog_document["items"][0]
@@ -160,9 +152,7 @@ async def test_read_model_is_explicitly_catalog_only_with_ui_inventory(monkeypat
     assert "actions" not in catalog_document
     assert "latest_root" not in catalog_document
     assert "actions" not in first_file
-    assert catalog_database.first_parameters == [
-        {"catalog_set_sha256": catalog.catalog_set_sha256}
-    ]
+    assert catalog_database.first_parameters == [{"catalog_set_sha256": catalog.catalog_set_sha256}]
 
 
 @pytest.mark.asyncio
@@ -174,7 +164,7 @@ async def test_empty_and_unknown_historical_catalogs_are_distinct(monkeypatch):
     monkeypatch.setattr(catalog_module, "db", _EmptyDB())
     empty_catalog = await catalog_module.uhc_provider_file_catalog()
     assert empty_catalog["catalog_observed"] is False
-    assert empty_catalog["acquisition_runnable"] is True
+    assert empty_catalog["acquisition_runnable"] is False
     with pytest.raises(catalog_types.UHCFileCatalogNotFound):
         await catalog_module.uhc_provider_file_catalog(raw_set_sha256="c" * 64)
 
@@ -184,15 +174,11 @@ def test_catalog_wire_preserves_current_downstream_fixed_contract():
 
     assert catalog_document["entry_id"] == "uhc"
     assert catalog_document["source_entry_id"] == "uhc-provider-files"
-    assert catalog_document["catalog_contract"] == (
-        "healthporta-uhc-provider-file-catalog-v1"
-    )
+    assert catalog_document["catalog_contract"] == ("healthporta-uhc-provider-file-catalog-v1")
     assert catalog_document["catalog_mode"] == "catalog_only"
     assert catalog_document["latest_file_outcomes_available"] is False
-    assert catalog_document["latest_file_outcomes_reason"] == (
-        "catalog_only_not_imported"
-    )
-    assert catalog_document["acquisition_runnable"] is True
+    assert catalog_document["latest_file_outcomes_reason"] == ("catalog_only_not_imported")
+    assert catalog_document["acquisition_runnable"] is False
     for capability_flag in (
         "provider_directory_current",
         "fhir_publication_ready",
@@ -266,9 +252,7 @@ async def test_read_model_rejects_malformed_collection_file_count(
         catalog,
         {"raw_set_sha256": "b" * 64, "documents": []},
     )
-    catalog_database.observation_fields["collection_summary_json"][0][
-        "file_count"
-    ] = invalid_file_count
+    catalog_database.observation_fields["collection_summary_json"][0]["file_count"] = invalid_file_count
     monkeypatch.setattr(catalog_module, "db", catalog_database)
 
     with pytest.raises(catalog_types.UHCFileCatalogError, match="collection summary"):

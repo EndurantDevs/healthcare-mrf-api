@@ -259,7 +259,7 @@ def test_profile_source_matrix_selects_all_reviewed_sources_and_special_contract
     profile_spec = matrix.load_matrix_source_spec()
     selections = matrix.resolve_matrix_source_selection(manifest, profile_spec)
 
-    assert len(profile_spec["source_ids"]) == 134
+    assert len(profile_spec["source_ids"]) == 132
     assert len(selections) == 132
     source_id_by_entry = {
         selection.entry_id: selection.source_id
@@ -300,7 +300,7 @@ def test_profile_source_matrix_selects_all_reviewed_sources_and_special_contract
         "PractitionerRole",
     )
     assert "OrganizationAffiliation" not in alohr.resources
-    uhc = next(selection for selection in selections if selection.entry_id == "uhc-provider-files")
+    uhc = next(selection for selection in selections if selection.entry_id == "uhc")
     assert uhc.resource_profile == "A6"
     assert uhc.resources == (
         "InsurancePlan",

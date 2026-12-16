@@ -49,7 +49,7 @@ def test_rendered_support_matrix_represents_each_manifest_entry_once():
         in rendered_document
     )
     assert (
-        "UnitedHealthcare Official Provider Files (`uhc-provider-files`) | Acquisition-configured | None | Official files | InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole"
+        "UnitedHealthcare Official Provider Files (`uhc-provider-files`) | Probe-only | None | Probe | None configured"
         in rendered_document
     )
     assert (
@@ -175,9 +175,9 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 134 |" in rendered_document
+    assert "| Acquisition-configured | 133 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
-    assert "| Probe-only | 11 |" in rendered_document
+    assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
     assert "| Total tracked | 148 |" in rendered_document
     for carrier_entry in _REST_ACQUISITION_CARRIER_ENTRIES:

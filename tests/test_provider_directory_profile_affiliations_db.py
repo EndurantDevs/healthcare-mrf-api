@@ -2533,6 +2533,11 @@ async def test_endpoint_reference_source_scope(monkeypatch):
 @pytest.mark.asyncio
 async def test_endpoint_reference_dataset_scope(monkeypatch):
     """A same-ID endpoint in another selected dataset cannot resolve a role."""
+    from tests.provider_directory_profile_uhc_flex_test_support import (
+        patch_legacy_flex_profile_spec,
+    )
+
+    patch_legacy_flex_profile_spec(monkeypatch)
     async with _profile_database(monkeypatch) as (database, schema):
         await _seed_endpoint_reference(database, schema, "profile-source-a")
         source_id, endpoint_id = profile.configured_dataset_scoped_profile_endpoints()[0]

@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from process import provider_directory_profile as profile_artifact
 from process import provider_directory_profile_selection as selection
 from process import provider_directory_profile_selection_contract as contract
 from process import provider_directory_profile_selection_snapshot as snapshot
-from process import provider_directory_profile as profile_artifact
 
 from .test_provider_directory_profile_selection_admission import (
     _profile_params_map,
@@ -145,9 +145,7 @@ async def test_revision_proof_and_observation_writes_cover_failure_edges(
         "proof_id": selection._proof_id(identity),
         "identity_json": identity,
     }
-    registered = AsyncMock(
-        side_effect=[expected_map, {**expected_map, "proof_id": "bad"}, None]
-    )
+    registered = AsyncMock(side_effect=[expected_map, {**expected_map, "proof_id": "bad"}, None])
     monkeypatch.setattr(selection, "_registered_proof", registered)
     await selection._ensure_selection_proof("digest", identity)
     with pytest.raises(RuntimeError, match="registry_corrupt"):
@@ -167,9 +165,7 @@ async def test_register_selection_rejects_registry_and_proof_corruption(
 ):
     computed = _computed()
     latest_map = {
-        "input_identity_digest": selection._input_identity_digest(
-            computed.identity_payload
-        ),
+        "input_identity_digest": selection._input_identity_digest(computed.identity_payload),
         "payload_json": _attestation().payload,
     }
     monkeypatch.setattr(selection.db, "scalar", AsyncMock())
@@ -188,9 +184,7 @@ async def test_register_selection_rejects_registry_and_proof_corruption(
         "_latest_registered_observation",
         AsyncMock(return_value=None),
     )
-    monkeypatch.setattr(
-        selection, "_next_authority_revision", AsyncMock(return_value=4)
-    )
+    monkeypatch.setattr(selection, "_next_authority_revision", AsyncMock(return_value=4))
     monkeypatch.setattr(
         selection,
         "_attestation_payload",
@@ -264,21 +258,13 @@ async def test_current_assertion_rejects_changed_unregistered_and_old_proofs(
         computed.request_projection,
         changed_identity_map,
     )
-    with pytest.raises(
-        selection.ProviderDirectoryProfileSelectionStale, match="changed"
-    ):
-        await selection._assert_registered_current_in_transaction(
-            attestation, _catalog()
-        )
+    with pytest.raises(selection.ProviderDirectoryProfileSelectionStale, match="changed"):
+        await selection._assert_registered_current_in_transaction(attestation, _catalog())
 
     compute.return_value = computed
     registered.return_value = None
-    with pytest.raises(
-        selection.ProviderDirectoryProfileSelectionStale, match="not_registered"
-    ):
-        await selection._assert_registered_current_in_transaction(
-            attestation, _catalog()
-        )
+    with pytest.raises(selection.ProviderDirectoryProfileSelectionStale, match="not_registered"):
+        await selection._assert_registered_current_in_transaction(attestation, _catalog())
 
     identity_digest = selection._input_identity_digest(computed.identity_payload)
     registered.return_value = {
@@ -286,12 +272,8 @@ async def test_current_assertion_rejects_changed_unregistered_and_old_proofs(
         "identity_json": computed.identity_payload,
     }
     latest.return_value = None
-    with pytest.raises(
-        selection.ProviderDirectoryProfileSelectionStale, match="not_registered"
-    ):
-        await selection._assert_registered_current_in_transaction(
-            attestation, _catalog()
-        )
+    with pytest.raises(selection.ProviderDirectoryProfileSelectionStale, match="not_registered"):
+        await selection._assert_registered_current_in_transaction(attestation, _catalog())
 
     latest.return_value = {
         "input_identity_digest": identity_digest,
@@ -336,9 +318,7 @@ def test_contract_validation_covers_rejected_scalar_and_pair_edges(monkeypatch):
 
     duplicate_pair_map = dict(_attestation().pairs[0])
     with pytest.raises(contract.ProviderDirectoryProfileSelectionError):
-        contract._normalized_attestation_pairs(
-            {"pairs": [duplicate_pair_map, duplicate_pair_map]}
-        )
+        contract._normalized_attestation_pairs({"pairs": [duplicate_pair_map, duplicate_pair_map]})
 
     monkeypatch.delenv("HLTHPRT_IMPORT_NODE_ID", raising=False)
     with pytest.raises(RuntimeError, match="node_not_configured"):
@@ -353,9 +333,7 @@ def test_contract_rejects_noncanonical_attestation_execution_and_results(
 
     noncanonical_map = dict(_attestation().payload)
     noncanonical_map["operation"] = "purge"
-    with pytest.raises(
-        contract.ProviderDirectoryProfileSelectionError, match="canonical"
-    ):
+    with pytest.raises(contract.ProviderDirectoryProfileSelectionError, match="canonical"):
         contract.validated_profile_selection_attestation(noncanonical_map)
 
     params = _profile_params_map()
@@ -365,14 +343,10 @@ def test_contract_rejects_noncanonical_attestation_execution_and_results(
         contract.validated_profile_execution(params)
 
     monkeypatch.setenv("HLTHPRT_IMPORT_NODE_ID", "other-node")
-    with pytest.raises(
-        contract.ProviderDirectoryProfileSelectionError, match="does not match"
-    ):
+    with pytest.raises(contract.ProviderDirectoryProfileSelectionError, match="does not match"):
         contract.validated_profile_execution(_profile_params_map())
 
-    with pytest.raises(
-        contract.ProviderDirectoryProfileSelectionError, match="row count"
-    ):
+    with pytest.raises(contract.ProviderDirectoryProfileSelectionError, match="row count"):
         contract._profile_result_counts(_execution(), True, 0)
 
     purge_map = dict(_attestation().payload)
@@ -382,13 +356,9 @@ def test_contract_rejects_noncanonical_attestation_execution_and_results(
         contract.validated_profile_selection_attestation(purge_map),
         1,
     )
-    with pytest.raises(
-        contract.ProviderDirectoryProfileSelectionError, match="not empty"
-    ):
+    with pytest.raises(contract.ProviderDirectoryProfileSelectionError, match="not empty"):
         contract._profile_result_counts(purge_execution, 1, 0)
-    with pytest.raises(
-        contract.ProviderDirectoryProfileSelectionError, match="generation identity"
-    ):
+    with pytest.raises(contract.ProviderDirectoryProfileSelectionError, match="generation identity"):
         contract.profile_selection_result(
             _execution(),
             profile_generation_id=" ",
@@ -414,9 +384,7 @@ def test_snapshot_mapping_identifiers_and_catalog_validation(monkeypatch):
         snapshot._catalog_source_groups(
             {
                 "catalog_digest": "a" * 64,
-                "items": [
-                    {"runnable": True, "profile_enabled": True, "source_ids": []}
-                ],
+                "items": [{"runnable": True, "profile_enabled": True, "source_ids": []}],
             }
         )
     with pytest.raises(RuntimeError, match="catalog_invalid"):
@@ -429,16 +397,14 @@ def test_snapshot_mapping_identifiers_and_catalog_validation(monkeypatch):
                 ],
             }
         )
-    assert snapshot._catalog_source_groups(
-        {
-            "catalog_digest": "a" * 64,
-            "items": [
-                {"runnable": False, "profile_enabled": True, "source_ids": ["a"]}
-            ],
-        }
-    ) == (
-        ("pdfhir_1ceb7c0986c320b7eb924881",),
-        ("pdfhir_2b088f28554b9e51505b455e",),
+    assert (
+        snapshot._catalog_source_groups(
+            {
+                "catalog_digest": "a" * 64,
+                "items": [{"runnable": False, "profile_enabled": True, "source_ids": ["a"]}],
+            }
+        )
+        == ()
     )
 
 

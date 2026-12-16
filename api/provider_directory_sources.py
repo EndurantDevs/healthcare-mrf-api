@@ -66,7 +66,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "specs/provider_directory_endpoint_acquisition_manifest.json"
 RUNNABLE_CLASSIFICATIONS = frozenset({"acquisition", "bulk_acquisition"})
 # These sources can publish an acquisition before separate Profile qualification.
-PROFILE_OPT_IN_SOURCES = frozenset({"cms-npd", VSP_DIRECTORY_SOURCE_ID, "pdfhir_0b5cfd565c53364a73981dcb"})
+PROFILE_OPT_IN_SOURCES = frozenset({"cms-npd", VSP_DIRECTORY_SOURCE_ID})
 PUBLIC_ENTRY_FIELDS = (
     "entry_id",
     "display_name",

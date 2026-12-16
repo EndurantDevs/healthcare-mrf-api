@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "release": "current-provider-directories-v5",
-  "description": "All reviewed acquisition-capable insurer Provider Directory endpoints and the CMS National Provider Directory bulk FHIR source enabled for unified doctor profiles, plus the insurer official-file source when published from one eligible admitted retained semantic dataset and exactly one ready dataset-scoped enrichment generation: either complete coverage or reviewed retry-exhausted single-root coverage from the legacy Practitioner dataset or its separately acquired rooted combined successor. Endpoint sibling aliases are included automatically and remain evidence aliases, not inferred product membership. Generic probe-only endpoints remain excluded.",
+  "description": "All reviewed acquisition-capable insurer Provider Directory endpoints and the CMS National Provider Directory bulk FHIR source enabled for unified doctor profiles, including the Optum FHIR endpoint (uhc) which replaces the retired uhc-provider-files official-file source and legacy dataset-scoped UHC Flex enrichment entries. Endpoint sibling aliases are included automatically and remain evidence aliases, not inferred product membership. Generic probe-only endpoints remain excluded.",
   "entry_ids": [
     "aetna-commercial-medicare",
     "anthem-provider-directory",
@@ -86,9 +86,7 @@
     "texas-tmhp",
     "the-health-plan",
     "ucare",
-    "uhc-flex-practitioner-enrichment",
-    "uhc-flex-rooted-graph-enrichment",
-    "uhc-provider-files",
+    "uhc",
     "univera",
     "johns-hopkins-advantage-md",
     "johns-hopkins-priority-partners",
@@ -138,22 +136,9 @@
     "performcare-pa",
     "performcare-nj"
   ],
-  "retained_entry_ids": [
-    "uhc-provider-files"
-  ],
-  "dataset_scoped_entry_ids": [
-    "uhc-flex-practitioner-enrichment",
-    "uhc-flex-rooted-graph-enrichment"
-  ],
-  "dataset_scoped_variant_groups": [
-    {
-      "group_id": "uhc-flex-enrichment-generation",
-      "entry_ids": [
-        "uhc-flex-practitioner-enrichment",
-        "uhc-flex-rooted-graph-enrichment"
-      ]
-    }
-  ],
+  "retained_entry_ids": [],
+  "dataset_scoped_entry_ids": [],
+  "dataset_scoped_variant_groups": [],
   "source_ids": [
     "cms-npd",
     "pdfhir_e0153166e75593bd07cb0525",
@@ -238,9 +223,7 @@
     "pdfhir_569c8c60329e96aefd3e5983",
     "pdfhir_08822e1bf5263f3dd5a3d4ce",
     "pdfhir_0e5ac772cfc00146b0f97923",
-    "pdfhir_1ceb7c0986c320b7eb924881",
-    "pdfhir_2b088f28554b9e51505b455e",
-    "pdfhir_2754e999dd691175821ec26e",
+    "pdfhir_0b5cfd565c53364a73981dcb",
     "pdfhir_be3434632b17deec2c439f44",
     "pdfhir_418b4763cacf36f99b9958f4",
     "pdfhir_291c52c50d492bd2942752ab",
@@ -290,15 +273,8 @@
     "pdfhir_6425f75f71d36cc6de716801",
     "pdfhir_51e3000c1c00463e5fed4fc3"
   ],
-  "authority_ids_by_source_id": {
-    "pdfhir_1ceb7c0986c320b7eb924881": "unitedhealthcare",
-    "pdfhir_2b088f28554b9e51505b455e": "unitedhealthcare",
-    "pdfhir_2754e999dd691175821ec26e": "unitedhealthcare"
-  },
-  "dataset_scoped_endpoint_ids_by_source_id": {
-    "pdfhir_1ceb7c0986c320b7eb924881": "ad53a7446514ed65b3a8ea7ab68ceb9a1ef85bf6c04fcb882219ecb50928bab5",
-    "pdfhir_2b088f28554b9e51505b455e": "42d85e85d6214cf898aef33591756d0231d11f1ef250d8c404c804cda8f36161"
-  },
+  "authority_ids_by_source_id": {},
+  "dataset_scoped_endpoint_ids_by_source_id": {},
   "verification_matrix": {
     "check_codes": ["A", "P", "G", "F", "V"],
     "resource_profiles": {
@@ -403,9 +379,7 @@
       {"entry_id": "texas-tmhp", "source_id": "pdfhir_569c8c60329e96aefd3e5983", "resource_profile": "A7"},
       {"entry_id": "the-health-plan", "source_id": "pdfhir_08822e1bf5263f3dd5a3d4ce", "resource_profile": "A6"},
       {"entry_id": "ucare", "source_id": "pdfhir_0e5ac772cfc00146b0f97923", "resource_profile": "R8"},
-      {"entry_id": "uhc-flex-practitioner-enrichment", "source_id": "pdfhir_1ceb7c0986c320b7eb924881", "resource_profile": "P1_DATASET"},
-      {"entry_id": "uhc-flex-rooted-graph-enrichment", "source_id": "pdfhir_2b088f28554b9e51505b455e", "resource_profile": "R8_DATASET"},
-      {"entry_id": "uhc-provider-files", "source_id": "pdfhir_2754e999dd691175821ec26e", "resource_profile": "A6"},
+      {"entry_id": "uhc", "source_id": "pdfhir_0b5cfd565c53364a73981dcb", "resource_profile": "A6"},
       {"entry_id": "univera", "source_id": "pdfhir_be3434632b17deec2c439f44", "resource_profile": "A6"},
       {"entry_id": "johns-hopkins-advantage-md", "source_id": "pdfhir_418b4763cacf36f99b9958f4", "resource_profile": "R8"},
       {"entry_id": "johns-hopkins-priority-partners", "source_id": "pdfhir_291c52c50d492bd2942752ab", "resource_profile": "R8"},
