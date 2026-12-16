@@ -136,13 +136,20 @@ _ROOT_SELECTION_SQL = _ROOT_SELECTION_SQL_TEMPLATE.format(
     manifest_key="{manifest_key}",
 )
 
+# Keep the lookup correlated so PostgreSQL prunes partitions for each hash.
+# OFFSET 0 prevents join flattening without hiding duplicate anchors.
 _TARGET_ANCHOR_SQL = """
-    SELECT block.block_hash, block.format_version, block.object_kind,
-           block.codec, block.entry_count, block.raw_byte_count,
-           block.stored_byte_count
-      FROM {schema}.ptg2_v3_block AS block
-     WHERE block.block_hash = ANY(CAST(:block_hashes AS bytea[]))
-     ORDER BY block.block_hash
+    SELECT anchor.*
+      FROM unnest(CAST(:block_hashes AS bytea[])) AS requested(block_hash)
+     CROSS JOIN LATERAL (
+            SELECT block.block_hash, block.format_version, block.object_kind,
+                   block.codec, block.entry_count, block.raw_byte_count,
+                   block.stored_byte_count
+              FROM {schema}.ptg2_v3_block AS block
+             WHERE block.block_hash = requested.block_hash
+             OFFSET 0
+           ) AS anchor
+     ORDER BY anchor.block_hash
 """
 
 _MAP_PACK_SQL = """
