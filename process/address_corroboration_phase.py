@@ -74,6 +74,8 @@ class _CorroborationAvailability:
     overlay_physical: str
     archive_physical: str
     has_overlay_premise: bool
+    has_overlay_published_at: bool
+    has_dataset_acquisition_root: bool
     has_eligible_col: bool
     has_source_stats_table: bool
     has_source_stats_v8_cols: bool
@@ -240,6 +242,25 @@ async def _is_available_readable(
     )
 
 
+async def _has_registry_tables(has_mrf_evidence: bool, db_schema: str, callbacks: PayerCorroborationCallbacks) -> bool:
+    return (
+        has_mrf_evidence
+        and await _is_table_readable(db_schema, "company_registry", callbacks)
+        and await _is_table_readable(db_schema, "company_group_registry", callbacks)
+        and await _is_table_readable(db_schema, "registry_company_group_assertion", callbacks)
+        and await _is_table_readable(db_schema, "registry_issuer_company_assertion", callbacks)
+    )
+
+
+async def _has_v8_stats_columns(has_stats_table: bool, db_schema: str, callbacks: PayerCorroborationCallbacks) -> bool:
+    return (
+        has_stats_table
+        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "canonical_parent_key")
+        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "covered_states")
+        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "high_rho_peers")
+    )
+
+
 async def _resolve_corroboration_availability(
     request: PayerCorroborationRequest,
     callbacks: PayerCorroborationCallbacks,
@@ -261,40 +282,31 @@ async def _resolve_corroboration_availability(
         request, "provider_enrollment_hospital", "provider_enrollment_hospital", callbacks
     )
     has_mrf_evidence = await _is_table_readable(db_schema, "mrf_address_evidence", callbacks)
-    has_registry = (
-        has_mrf_evidence
-        and await _is_table_readable(db_schema, "company_registry", callbacks)
-        and await _is_table_readable(db_schema, "company_group_registry", callbacks)
-        and await _is_table_readable(db_schema, "registry_company_group_assertion", callbacks)
-        and await _is_table_readable(db_schema, "registry_issuer_company_assertion", callbacks)
-    )
     has_source_stats_table = await _is_table_readable(db_schema, "address_corroboration_source_stats", callbacks)
-    has_source_stats_v8_cols = (
-        has_source_stats_table
-        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "canonical_parent_key")
-        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "covered_states")
-        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "high_rho_peers")
-    )
+    has_col = callbacks.has_table_column
     return _CorroborationAvailability(
         has_overlay=has_overlay,
         has_source=has_source,
         has_dataset=has_dataset,
         has_archive=has_archive,
         has_mrf_evidence=has_mrf_evidence,
-        has_mrf_year=has_mrf_evidence and await callbacks.has_table_column(db_schema, "mrf_address_evidence", "year"),
-        has_registry=has_registry,
+        has_mrf_year=has_mrf_evidence and await has_col(db_schema, "mrf_address_evidence", "year"),
+        has_registry=await _has_registry_tables(has_mrf_evidence, db_schema, callbacks),
         has_hospital=has_hospital,
         overlay_physical=overlay_physical,
         archive_physical=archive_physical,
         has_overlay_premise=has_overlay
-        and await callbacks.has_table_column(db_schema, "provider_directory_address_overlay", "premise_key"),
-        has_eligible_col=has_source
-        and await callbacks.has_table_column(db_schema, "provider_directory_source", "corroboration_eligible"),
+        and await has_col(db_schema, "provider_directory_address_overlay", "premise_key"),
+        has_overlay_published_at=has_overlay
+        and await has_col(db_schema, "provider_directory_address_overlay", "published_at"),
+        has_dataset_acquisition_root=has_dataset
+        and await has_col(db_schema, "provider_directory_endpoint_dataset", "acquisition_root_run_id"),
+        has_eligible_col=has_source and await has_col(db_schema, "provider_directory_source", "corroboration_eligible"),
         has_source_stats_table=has_source_stats_table,
-        has_source_stats_v8_cols=has_source_stats_v8_cols,
-        has_global_logit_col=await callbacks.has_table_column(db_schema, request.stage_table, "global_logit"),
-        has_building_key_col=await callbacks.has_table_column(db_schema, request.stage_table, "building_key"),
-        has_entity_subtype_col=await callbacks.has_table_column(db_schema, request.stage_table, "entity_subtype"),
+        has_source_stats_v8_cols=await _has_v8_stats_columns(has_source_stats_table, db_schema, callbacks),
+        has_global_logit_col=await has_col(db_schema, request.stage_table, "global_logit"),
+        has_building_key_col=await has_col(db_schema, request.stage_table, "building_key"),
+        has_entity_subtype_col=await has_col(db_schema, request.stage_table, "entity_subtype"),
     )
 
 
@@ -404,6 +416,8 @@ async def _run_rust_corroboration(
         has_dataset=availability.has_dataset,
         has_eligible_column=availability.has_eligible_col,
         has_overlay_premise=availability.has_overlay_premise,
+        has_overlay_published_at=availability.has_overlay_published_at,
+        has_dataset_acquisition_root=availability.has_dataset_acquisition_root,
         has_mrf_evidence=availability.has_mrf_evidence,
         has_mrf_year=availability.has_mrf_year,
         has_registry=availability.has_registry,
@@ -446,6 +460,8 @@ async def _load_corroboration_pairs(
             has_dataset_table=availability.has_dataset,
             has_eligible_column=availability.has_eligible_col,
             has_overlay_premise_key=availability.has_overlay_premise,
+            has_overlay_published_at=availability.has_overlay_published_at,
+            has_dataset_acquisition_root=availability.has_dataset_acquisition_root,
             affected_group_table=request.affected_group_table,
             overlay_table=availability.overlay_physical,
             alias_table=runtime.alias_table,

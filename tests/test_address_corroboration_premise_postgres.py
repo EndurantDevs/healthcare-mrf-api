@@ -687,9 +687,16 @@ _GEO_OFFICES = (
 def _stage_buildings_sql(anchor_ctes_sql):
     config = scoring.ShardCorroborationSqlConfig(shards=1, shard=0)
     haversine_sql, _geo_logit_sql = scoring._shard_geo_logit_sql()
+    empty_payer_aggs = (
+        " fhir_agg AS (SELECT NULL::bigint AS npi, NULL::varchar(128) AS building_key, "
+        "0::int AS distinct_fhir_payer_count, 0::int AS positive_fhir_payer_count WHERE false), "
+        "mrf_only_agg AS (SELECT NULL::bigint AS npi, NULL::varchar(128) AS building_key, "
+        "0::int AS distinct_mrf_only_payer_count, 0::int AS positive_mrf_only_payer_count WHERE false), "
+    )
     return (
         scoring._shard_stage_rows_cte_sql("pg_temp", "offices", config)
         + scoring._shard_office_ctes_sql()
+        + empty_payer_aggs
         + anchor_ctes_sql(haversine_sql)
         + " probe AS (SELECT 1) SELECT npi, building_key, is_anchor, min_dist_mi, lat, lon, bldg_state "
         + "FROM stage_buildings ORDER BY 1, 2"

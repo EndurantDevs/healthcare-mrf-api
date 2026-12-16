@@ -577,7 +577,7 @@ def test_scores_from_a_scorer_built_for_another_formula_are_refused():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["exit 1", "echo 1", "printf 'address-corroboration/3\\nextra\\n'"])
+@pytest.mark.parametrize("reply", ["exit 1", "echo 1", "printf 'address-corroboration/4\\nextra\\n'"])
 async def test_incompatible_scorer_refused_before_export(tmp_path, monkeypatch, reply):
     binary = tmp_path / "scorer"
     binary.write_text(f"#!/bin/sh\n{reply}\n")
@@ -653,3 +653,29 @@ async def test_rust_binary_end_to_end_parity_and_dedup(tmp_path: Path, with_alia
         return
     _assert_rust_score_rows(rows_by_key)
     _assert_rust_python_parity(rows_by_key, stats_out, credits_out)
+
+
+def test_copy_fhir_overlay_export_sql_guards_stale_dataset_run_mismatch():
+    """Superseded-run filter must check sibling endpoint runs, acquisition roots, and timestamps."""
+    sql_without_pub = scoring.copy_fhir_overlay_export_sql(
+        "mrf",
+        has_dataset_table=True,
+        overlay_table="custom_overlay",
+        has_overlay_published_at=False,
+    )
+    assert "FROM mrf.provider_directory_source AS sib" in sql_without_pub
+    assert "JOIN mrf.custom_overlay AS cur_ov" in sql_without_pub
+    assert "cur_ov.last_seen_run_id = ds.import_run_id" in sql_without_pub
+    assert "overlay.published_at <= ds.published_at" not in sql_without_pub
+
+    sql_with_root = scoring.copy_fhir_overlay_export_sql(
+        "mrf",
+        has_dataset_table=True,
+        overlay_table="custom_overlay",
+        has_overlay_published_at=True,
+        has_dataset_acquisition_root=True,
+    )
+    assert "overlay.published_at <= ds.published_at" in sql_with_root
+    assert "COALESCE(ds.acquisition_root_run_id, ds.import_run_id)" in sql_with_root
+    assert scoring.geo_distance_logit(0.0, is_anchor=False, moved_out_of_state=True) == scoring.GEO_NEAR_BONUS
+    assert scoring.geo_distance_logit(0.0, is_anchor=True, moved_out_of_state=True) == 0.0

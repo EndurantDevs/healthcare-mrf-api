@@ -76,6 +76,8 @@ class RustCorroborationConfig:
     affected_group_table: str | None = None
     has_entity_subtype: bool = False
     archive_table: str | None = None
+    has_overlay_published_at: bool = False
+    has_dataset_acquisition_root: bool = False
     shards: int = 64
     threads: int | None = None
 
@@ -277,6 +279,8 @@ async def _export_corroboration_inputs(
                 has_overlay_premise_key=config.has_overlay_premise,
                 affected_group_table=config.affected_group_table,
                 overlay_table=config.overlay_table,
+                has_overlay_published_at=config.has_overlay_published_at,
+                has_dataset_acquisition_root=config.has_dataset_acquisition_root,
             ),
         ),
         (paths.issuer_parents_path, scoring.copy_issuer_parents_export_sql(db_schema)),
@@ -323,14 +327,14 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
 
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
-        f"{binary} must support address-corroboration/3. Rebuild the Rust scorer or set "
+        f"{binary} must support address-corroboration/4. Rebuild the Rust scorer or set "
         f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
     )
     try:
         stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
     except (OSError, RuntimeError, TimeoutError) as exc:
         raise RuntimeError(diagnostic) from exc
-    if stdout != b"address-corroboration/3\n":
+    if stdout != b"address-corroboration/4\n":
         raise RuntimeError(diagnostic)
 
 

@@ -629,6 +629,15 @@ _V8_PARITY_SPOTLIGHT_OFFICES: tuple[tuple, ...] = (
     ("spot-6005-pecos", 6005, "individual", "400 Pecos Dr", "48104", _uuid(60051), "practice", 16, "MI", 42.28, -83.74),
     ("spot-6005-both", 6005, "individual", "401 Both Dr", "48104", _uuid(60052), "practice", 20, "MI", 42.28, -83.74),
     ("spot-6005-rho", 6005, "individual", "402 Rho Dr", "48104", _uuid(60053), "practice", 0, "MI", 42.28, -83.74),
+    ("spot-6006-pri", 6006, "individual", "500 Old Ln", "43215", _uuid(60061), "primary", 1, "OH", 40.00, -83.00),
+    ("spot-6006-doc", 6006, "individual", "501 Campus Dr", "48104", _uuid(60062), "practice", 4, "MI", 42.28, -83.74),
+    ("spot-6006-sat", 6006, "individual", "502 Clinic Way", "48104", _uuid(60063), "practice", 0, "MI", 42.36, -83.74),
+    ("spot-6006-nogeo", 6006, "individual", "503 Ungeo Ave", "48104", _uuid(60064), "practice", 0, "MI", None, None),
+    ("spot-6007-pri", 6007, "individual", "600 Legacy Ln", "43215", _uuid(60071), "primary", 1, "OH", 40.00, -83.00),
+    ("spot-6007-doc", 6007, "individual", "601 Campus Dr", "48104", _uuid(60072), "practice", 4, "MI", 42.28, -83.74),
+    ("spot-6007-sat", 6007, "individual", "602 Clinic Way", "48104", _uuid(60073), "practice", 0, "MI", 42.36, -83.74),
+    ("spot-6008-pri", 6008, "individual", "700 Old Ln", "43215", _uuid(60081), "primary", 1, "OH", 40.00, -83.00),
+    ("spot-6008-doc", 6008, "individual", "701 Solo Dr", "48104", _uuid(60082), "practice", 4, "MI", 42.28, -83.74),
 )
 
 _V8_PARITY_SPOTLIGHT_OVERLAY: tuple[tuple, ...] = (
@@ -636,6 +645,20 @@ _V8_PARITY_SPOTLIGHT_OVERLAY: tuple[tuple, ...] = (
     (6001, "100 Main St", "48104", "src_reg_mi_clone", _uuid(60011)),
     (6005, "402 Rho Dr", "48104", "src_rho_l", _uuid(60053)),
     (6005, "402 Rho Dr", "48104", "src_rho_r", _uuid(60053)),
+    (6006, "501 Campus Dr", "48104", "src_strong_1", _uuid(60062)),
+    (6006, "501 Campus Dr", "48104", "src_strong_2", _uuid(60062)),
+    (6006, "502 Clinic Way", "48104", "src_strong_1", _uuid(60063)),
+    (6006, "502 Clinic Way", "48104", "src_strong_2", _uuid(60063)),
+    (6006, "503 Ungeo Ave", "48104", "src_strong_1", _uuid(60064)),
+    (6006, "503 Ungeo Ave", "48104", "src_strong_2", _uuid(60064)),
+    (6007, "600 Legacy Ln", "43215", "src_strong_1", _uuid(60071)),
+    (6007, "601 Campus Dr", "48104", "src_strong_1", _uuid(60072)),
+    (6007, "601 Campus Dr", "48104", "src_strong_2", _uuid(60072)),
+    (6007, "601 Campus Dr", "48104", "src_strong_3", _uuid(60072)),
+    (6007, "602 Clinic Way", "48104", "src_strong_1", _uuid(60073)),
+    (6007, "602 Clinic Way", "48104", "src_strong_2", _uuid(60073)),
+    (6007, "602 Clinic Way", "48104", "src_strong_3", _uuid(60073)),
+    (6008, "701 Solo Dr", "48104", "src_strong_1", _uuid(60082)),
 )
 
 
@@ -723,6 +746,12 @@ def _assert_rust_sql_row_parity(rust_by_key: dict, sql_by_key: dict, stat_by_par
     assert rust_by_key["spot-6005-both"]["global_logit"] > rust_by_key["spot-6005-pecos"]["global_logit"]
     rho_vote = json.loads(rust_by_key["spot-6005-rho"]["payer_positive_logits"])["ORG:RHO_LEFT"]
     assert rho_vote == pytest.approx(stat_by_parent[("f", "ORG:RHO_LEFT")]["llr_pos"] / math.sqrt(2.0), abs=2e-3)
+    assert rust_by_key["spot-6006-sat"]["confidence_score"] >= 45
+    assert rust_by_key["spot-6006-pri"]["confidence_score"] < 45
+    assert rust_by_key["spot-6006-nogeo"]["global_logit"] > rust_by_key["spot-6006-pri"]["global_logit"]
+    assert rust_by_key["spot-6007-sat"]["confidence_score"] >= 45
+    assert rust_by_key["spot-6007-pri"]["confidence_score"] < 45
+    assert rust_by_key["spot-6008-doc"]["global_logit"] < rust_by_key["spot-6006-doc"]["global_logit"]
 
 
 @pytest.mark.asyncio
@@ -780,3 +809,85 @@ async def test_v8_rust_binary_and_sql_exact_parity_postgres(monkeypatch):
         await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         await pg_conn.close()
         await writer.disconnect()
+
+
+_OVERLAY_RUN_FILTER_DDL = """
+    CREATE SCHEMA {schema};
+    CREATE TABLE {schema}.provider_directory_source (
+        source_id text PRIMARY KEY, endpoint_id text, org_name text,
+        api_base text, canonical_api_base text, corroboration_eligible boolean DEFAULT true
+    );
+    CREATE TABLE {schema}.provider_directory_endpoint_dataset (
+        endpoint_id text, import_run_id text, acquisition_root_run_id text,
+        is_current boolean, published_at timestamp
+    );
+    CREATE TABLE {schema}.provider_directory_address_overlay (
+        npi bigint, first_line text, postal_code text, source_id text,
+        last_seen_run_id text, premise_key uuid, address_key uuid, published_at timestamp
+    );
+    INSERT INTO {schema}.provider_directory_source VALUES
+        ('legacy_src', 'ep_a', 'Legacy Org', 'https://legacy.example', NULL, true),
+        ('repub_src', 'ep_b', 'Repub Org', 'https://repub.example', NULL, true),
+        ('sib_fresh', 'ep_c', 'Shared Org', 'https://shared.example', NULL, true),
+        ('sib_stale', 'ep_c', 'Shared Org Old', 'https://shared.example', NULL, true);
+    INSERT INTO {schema}.provider_directory_endpoint_dataset VALUES
+        ('ep_a', 'run_new', NULL, true, '2025-02-01 00:00:00'),
+        ('ep_b', 'run_stale_ds', 'run_stale_root', true, '2025-01-01 00:00:00'),
+        ('ep_c', 'run_terminal_c', 'run_root_c', true, '2025-02-01 00:00:00');
+    INSERT INTO {schema}.provider_directory_address_overlay VALUES
+        (100, '10 Current St', '48104', 'legacy_src', 'run_new', NULL, NULL, '2025-02-01 00:00:00'),
+        (100, '20 Superseded St', '48104', 'legacy_src', 'run_old', NULL, NULL, '2025-01-15 00:00:00'),
+        (100, '30 Newer St', '48104', 'legacy_src', 'run_newer', NULL, NULL, '2025-03-01 00:00:00'),
+        (100, '40 Unmatched Older St', '48104', 'repub_src', 'run_fresh_ov', NULL, NULL, '2024-12-01 00:00:00'),
+        (100, '50 Unmatched Null St', '48104', 'repub_src', 'run_fresh_ov', NULL, NULL, NULL),
+        (100, '60 Sibling Current St', '48104', 'sib_fresh', 'run_root_c', NULL, NULL, '2025-02-01 02:00:00'),
+        (100, '70 Sibling Stale St', '48104', 'sib_stale', 'run_aug_c', NULL, NULL, '2025-01-01 00:00:00');
+"""
+
+
+@pytest.mark.asyncio
+async def test_fhir_superseded_run_filter_preserves_unmatched_overlay_sources_postgres():
+    """Verify sibling-endpoint superseded runs drop while unmatched overlay sources stay intact."""
+    dsn, schema = _dsn(), f"v8_overlay_run_{uuid4().hex[:10]}"
+    pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await pg_conn.execute(_OVERLAY_RUN_FILTER_DDL.format(schema=schema))
+        export_sql = scoring.copy_fhir_overlay_export_sql(
+            schema,
+            has_dataset_table=True,
+            has_overlay_published_at=True,
+            has_dataset_acquisition_root=True,
+        )
+        exported_lines = {overlay_row["first_line"] for overlay_row in await pg_conn.fetch(export_sql)}
+        assert exported_lines == {
+            "10 Current St",
+            "30 Newer St",
+            "40 Unmatched Older St",
+            "50 Unmatched Null St",
+            "60 Sibling Current St",
+        }
+
+        await pg_conn.execute(scoring.prepare_payer_corroboration_table_sql(schema, "pairs", unlogged=False))
+        fhir_cfg = scoring.FhirCorroborationSqlConfig(
+            shards=4,
+            has_source_table=True,
+            has_dataset_table=True,
+            has_eligible_column=True,
+            has_overlay_premise_key=True,
+            has_overlay_published_at=True,
+            has_dataset_acquisition_root=True,
+        )
+        await pg_conn.execute(scoring.load_fhir_payer_corroboration_sql(schema, "pairs", config=fhir_cfg))
+        loaded_keys = {
+            pair_row["building_key"] for pair_row in await pg_conn.fetch(f"SELECT building_key FROM {schema}.pairs")
+        }
+        assert loaded_keys == {
+            "10|CURRENT|48104",
+            "30|NEWER|48104",
+            "40|UNMATCHED|48104",
+            "50|UNMATCHED|48104",
+            "60|SIBLING|48104",
+        }
+    finally:
+        await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await pg_conn.close()
