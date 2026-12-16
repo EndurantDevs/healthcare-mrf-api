@@ -10,6 +10,7 @@ import dataclasses
 import hashlib
 import socket
 import ssl
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -534,3 +535,194 @@ async def test_browser_download_path_applies_active_hospital_policy_timeouts(
         source_download._BROWSER_READ_TIMEOUT_SECONDS,
     )
     assert CurlOpt.LOW_SPEED_TIME not in default_curl_options
+
+
+@pytest.mark.asyncio
+async def test_hospital_policy_bounds_stalled_response_headers_and_releases_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Abort stalled pre-header responses at header_timeout_seconds without leaking connections."""
+
+    monkeypatch.setattr(source_download, "assert_safe_url", AsyncMock(return_value=None))
+    cancelled_events: list[bool] = []
+    released_responses: list[bool] = []
+
+    class _SlowHeaderSession:
+        async def request(self, *_args: Any, **_kwargs: Any):
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cancelled_events.append(True)
+                raise
+
+    fast_header_policy = dataclasses.replace(
+        hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=False),
+        header_timeout_seconds=0.05,
+        read_timeout_seconds=120.0,
+    )
+    with hospital_transport.hospital_download_policy_context(fast_header_policy):
+        with pytest.raises(TimeoutError):
+            await source_download._open_validated_request(
+                _SlowHeaderSession(),
+                "GET",
+                "https://stalled.example/mrf.csv",
+            )
+    assert cancelled_events == [True]
+
+    class _LateResponse:
+        def release(self) -> None:
+            released_responses.append(True)
+
+    ready_event = asyncio.Event()
+
+    async def _uninterruptible_open():
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            ready_event.set()
+            return _LateResponse()
+
+    with pytest.raises(TimeoutError):
+        await hospital_transport.await_response_headers(_uninterruptible_open(), 0.02)
+    assert ready_event.is_set()
+    assert released_responses == [True]
+
+
+@pytest.mark.asyncio
+async def test_hospital_policy_bounds_stalled_dns_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bound DNS lookup stalls under hospital policy connect_timeout_seconds."""
+
+    async def hanging_safe(_url: str) -> None:
+        await asyncio.sleep(5)
+
+    async def hanging_resolve(_url: str) -> tuple[str, int, tuple[str, ...]]:
+        await asyncio.sleep(5)
+        return "stalled.example", 443, ("8.8.8.8",)
+
+    monkeypatch.setattr(source_download, "assert_safe_url", hanging_safe)
+    monkeypatch.setattr(source_download, "resolve_safe_url", hanging_resolve)
+    fast_dns_policy = dataclasses.replace(
+        hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=False),
+        connect_timeout_seconds=0.04,
+    )
+    url = "https://stalled-dns.example/mrf.json"
+
+    with hospital_transport.hospital_download_policy_context(fast_dns_policy):
+        with pytest.raises(TimeoutError):
+            await source_download.fetch_head_metadata(url)
+        with pytest.raises(TimeoutError):
+            await source_download._probe_http_range_support(url)
+        with pytest.raises(TimeoutError):
+            await source_download._download_raw_artifact_browser_once(
+                url=url,
+                path=tmp_path / "dns.part",
+                head=PTG2HeadMetadata(url=url),
+                max_bytes=1024,
+                started_at=0.0,
+                browser_profile="chrome136",
+            )
+
+
+@pytest.mark.asyncio
+async def test_resume_and_reuse_hashing_run_off_event_loop_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offload partial-resume and artifact-reuse SHA-256 hashing onto worker threads."""
+
+    loop_thread_id = threading.get_ident()
+    observed_thread_ids: list[int] = []
+    real_state = source_download._single_get_download_state
+    real_reuse = source_download._try_reuse_raw_artifact
+
+    def spy_state(path: Path, head: PTG2HeadMetadata):
+        observed_thread_ids.append(threading.get_ident())
+        return real_state(path, head)
+
+    def spy_reuse(url: str, **kwargs: Any):
+        observed_thread_ids.append(threading.get_ident())
+        return real_reuse(url, **kwargs)
+
+    async def fake_single_get_attempt(*, state: Any, **_kwargs: Any) -> None:
+        state.path.write_bytes(b"{}")
+        state.digest.update(b"{}")
+        state.byte_count = 2
+        state.response_status = 200
+
+    monkeypatch.setattr(source_download, "_single_get_download_state", spy_state)
+    monkeypatch.setattr(source_download, "_run_single_get_attempt", fake_single_get_attempt)
+    url = "https://hospital.example/mrf.json"
+    await source_download._download_raw_artifact_single_get(
+        url=url,
+        path=tmp_path / "resume.part",
+        head=PTG2HeadMetadata(url=url),
+        max_bytes=1024,
+        started_at=0.0,
+    )
+
+    monkeypatch.setattr(source_download, "_try_reuse_raw_artifact", spy_reuse)
+    monkeypatch.setattr(
+        source_download,
+        "_download_head_metadata",
+        AsyncMock(return_value=PTG2HeadMetadata(url=url, status=200, supports_head=True)),
+    )
+    monkeypatch.setattr(
+        source_download,
+        "_execute_locked_raw_download",
+        AsyncMock(return_value=SimpleNamespace(raw_path=str(tmp_path / "x"))),
+    )
+    await source_download._download_raw_artifact_locked(
+        url,
+        store=source_download.PTG2ArtifactStore(tmp_path),
+        canonical_url=url,
+        reuse_raw_artifacts=True,
+        max_bytes=1024,
+        keep_partial_artifacts=False,
+    )
+
+    assert len(observed_thread_ids) == 2
+    assert all(thread_id != loop_thread_id for thread_id in observed_thread_ids)
+
+
+@pytest.mark.asyncio
+async def test_open_validated_request_releases_response_when_final_url_check_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release an open response if final URL validation times out or raises."""
+
+    released_responses: list[bool] = []
+    checked_urls: list[str] = []
+
+    class _OpenResponse:
+        status = 200
+        url = "https://hospital.example/mrf.json"
+        headers: dict[str, str] = {}
+
+        def release(self) -> None:
+            released_responses.append(True)
+
+    class _ImmediateSession:
+        async def request(self, *_args: Any, **_kwargs: Any):
+            return _OpenResponse()
+
+    async def fail_on_second_check(url: str) -> None:
+        checked_urls.append(url)
+        if len(checked_urls) == 2:
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr(source_download, "assert_safe_url", fail_on_second_check)
+    fast_policy = dataclasses.replace(
+        hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=False),
+        connect_timeout_seconds=0.04,
+    )
+    with hospital_transport.hospital_download_policy_context(fast_policy):
+        with pytest.raises(TimeoutError):
+            await source_download._open_validated_request(
+                _ImmediateSession(),
+                "GET",
+                "https://hospital.example/mrf.json",
+            )
+    assert released_responses == [True]

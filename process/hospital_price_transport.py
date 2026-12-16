@@ -12,7 +12,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Iterator
+from typing import Any, Iterator
 
 import aiohttp
 from curl_cffi.const import CurlECode
@@ -338,3 +338,27 @@ def hospital_download_policy_context(
         yield
     finally:
         _ACTIVE_HOSPITAL_DOWNLOAD_POLICY.reset(token)
+
+
+async def await_response_headers(
+    request_awaitable: Any,
+    timeout_seconds: float,
+) -> aiohttp.ClientResponse:
+    """Await HTTP response headers within timeout_seconds, releasing any response on abort."""
+
+    async def _open() -> aiohttp.ClientResponse:
+        return await request_awaitable
+
+    task = asyncio.create_task(_open())
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        with suppress(BaseException):
+            await task
+        if not task.cancelled() and task.exception() is None:
+            release = getattr(task.result(), "release", None)
+            if callable(release):
+                release()
+        raise
