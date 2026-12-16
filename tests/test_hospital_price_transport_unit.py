@@ -1,0 +1,416 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+
+"""Focused tests for hospital-price TLS, retry, locator, and host-fair scheduling."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import socket
+import ssl
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import aiohttp
+import pytest
+from curl_cffi import CurlECode
+from curl_cffi.requests.exceptions import RequestException
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
+
+from process import hospital_price_pipeline as pipeline
+from process import hospital_price_runtime as runtime
+from process import hospital_price_source_download as hospital_download
+from process import hospital_price_tls as hospital_tls
+from process import hospital_price_transport as hospital_transport
+from process.ptg_parts import source_download
+from process.url_security import UnsafeUrlError
+
+
+def _http_error(
+    status: int,
+    *,
+    headers: dict[str, str] | None = None,
+    url: str = "https://hospital.example/mrf.json",
+) -> aiohttp.ClientResponseError:
+    info = aiohttp.RequestInfo(
+        url=URL(url),
+        method="GET",
+        headers=CIMultiDictProxy(CIMultiDict()),
+        real_url=URL(url),
+    )
+    return aiohttp.ClientResponseError(
+        request_info=info,
+        history=(),
+        status=status,
+        message=f"HTTP {status}",
+        headers=CIMultiDictProxy(CIMultiDict(headers or {})),
+    )
+
+
+def _cert_error(verify_code: int) -> aiohttp.ClientConnectorCertificateError:
+    ssl_exc = ssl.SSLCertVerificationError(verify_code, "certificate verify failed")
+    ssl_exc.verify_code = verify_code
+    key = SimpleNamespace(host="vanity.example", port=443, ssl=True)
+    return aiohttp.ClientConnectorCertificateError(key, ssl_exc)
+
+
+def _install_probe_status(monkeypatch: pytest.MonkeyPatch, status_code: int) -> None:
+    @contextlib.asynccontextmanager
+    async def _session(*_args: Any, **_kwargs: Any):
+        yield object()
+
+    @contextlib.asynccontextmanager
+    async def _request(*_args: Any, **_kwargs: Any):
+        class _Resp:
+            status = status_code
+            url = URL("https://hospital.example/mrf.json")
+            headers: dict[str, str] = {}
+
+            def raise_for_status(self) -> None:
+                raise _http_error(status_code)
+
+        yield _Resp()
+
+    monkeypatch.setattr(source_download, "_download_session_for_transport", _session)
+    monkeypatch.setattr(source_download, "_validated_request", _request)
+
+
+def _failed_download_operations(
+    slot_state_by_key: dict[str, bool],
+    slot_released: asyncio.Event,
+) -> SimpleNamespace:
+    @contextlib.asynccontextmanager
+    async def resource_slot(_store: Any):
+        slot_state_by_key["held"] = True
+        try:
+            yield
+        finally:
+            slot_state_by_key["held"] = False
+            slot_released.set()
+
+    @contextlib.contextmanager
+    def lease_context(*, owner: str, store: Any):
+        yield object()
+
+    @contextlib.asynccontextmanager
+    async def disk_write(_store: Any, _free: int):
+        yield
+
+    @contextlib.contextmanager
+    def artifact_cleanup():
+        with contextlib.ExitStack() as stack:
+            yield stack
+
+    async def download_fail(job: Any, _store: Any, _max_bytes: int, **_kwargs: Any) -> Any:
+        return SimpleNamespace(
+            url=job[0],
+            raw=None,
+            attempts=job[1],
+            error_code="clientresponse",
+            error_detail="404",
+            auth_refresh_required=False,
+        )
+
+    async def guard_lease(_lease: Any, coro: Any) -> Any:
+        return await coro
+
+    return SimpleNamespace(
+        source_prefix="hospital-test-",
+        store_factory=source_download.PTG2ArtifactStore,
+        artifact_lease_context=lease_context,
+        guard_artifact_lease=guard_lease,
+        resource_slot=resource_slot,
+        disk_write=disk_write,
+        account_artifact=lambda *_args: contextlib.nullcontext(),
+        artifact_cleanup=artifact_cleanup,
+        download_source=download_fail,
+        refreshed_source_job=AsyncMock(return_value=None),
+    )
+
+
+def test_godaddy_r1_context_disables_partial_chain_and_verifies_der_digest() -> None:
+    """Bundled GoDaddy cross-certificate keeps strict chain termination to trusted G2."""
+
+    default_ctx = hospital_tls.hospital_default_ssl_context()
+    godaddy_ctx = hospital_tls.hospital_godaddy_r1_ssl_context()
+
+    assert default_ctx is not godaddy_ctx
+    assert default_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert godaddy_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert godaddy_ctx.check_hostname is True
+    assert not (godaddy_ctx.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+    assert hospital_tls.hospital_ssl_context_for_url("https://apps.para-hcfs.com/Reports.aspx") is godaddy_ctx
+    assert hospital_tls.hospital_ssl_context_for_url("https://other.hospital.example/mrf.json") is default_ctx
+
+    pem = hospital_tls._CROSS_CERT_PATH.read_text(encoding="ascii")
+    der_sha256 = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper()
+    assert der_sha256 == hospital_tls.GODADDY_R1_G2_CROSS_CERT_SHA256
+
+
+@pytest.mark.asyncio
+async def test_hospital_ssl_resolves_per_hop_and_falls_back_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve hospital SSL per redirect hop, ignore ssl=False, and retry missing issuer once."""
+
+    monkeypatch.setenv(source_download.INCOMPLETE_TLS_CHAIN_HOSTS_ENV, "legacy.example")
+    monkeypatch.setattr(source_download, "assert_safe_url", AsyncMock(return_value=None))
+    seen_calls: list[tuple[str, Any]] = []
+
+    class _Response:
+        def __init__(self, status: int, url: str, location: str | None = None) -> None:
+            self.status = status
+            self.url = URL(url)
+            self.headers = {"Location": location} if location else {}
+
+        def release(self) -> None:
+            return None
+
+    class _Session:
+        async def request(self, _method: str, url: Any, **kwargs: Any) -> Any:
+            seen_calls.append((str(url), kwargs.get("ssl")))
+            if str(url) == "https://apps.para-hcfs.com/start":
+                return _Response(302, str(url), "https://legacy.example/final")
+            if str(url) == "https://vanity.example/mrf" and len(seen_calls) == 1:
+                raise _cert_error(19)
+            return _Response(200, str(url))
+
+    policy = hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=False)
+    with hospital_transport.hospital_download_policy_context(policy):
+        response = await source_download._open_validated_request(
+            _Session(),
+            "GET",
+            "https://apps.para-hcfs.com/start",
+            force_tls_verification=True,
+        )
+        assert response.status == 200
+        assert seen_calls == [
+            ("https://apps.para-hcfs.com/start", hospital_tls.hospital_godaddy_r1_ssl_context()),
+            ("https://legacy.example/final", hospital_tls.hospital_default_ssl_context()),
+        ]
+        seen_calls.clear()
+        vanity_response = await source_download._open_validated_request(_Session(), "GET", "https://vanity.example/mrf")
+        assert vanity_response.status == 200
+        assert seen_calls == [
+            ("https://vanity.example/mrf", hospital_tls.hospital_default_ssl_context()),
+            ("https://vanity.example/mrf", hospital_tls.hospital_godaddy_r1_ssl_context()),
+        ]
+
+
+def test_hospital_download_policy_classifies_fail_fast_and_retryable_errors() -> None:
+    """Fail fast on permanent HTTP/TLS/DNS/challenge errors and bound transient retries."""
+
+    policy = hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=False)
+    proxy_policy = hospital_transport.build_hospital_download_policy(has_proxy_fallback=True, is_locator=False)
+
+    assert proxy_policy.connect_timeout_seconds == 5.0
+    assert proxy_policy.max_retries == 1
+    assert proxy_policy.retry_delay_seconds(asyncio.TimeoutError(), 0) is None
+    assert proxy_policy.retry_delay_seconds(_http_error(503), 0) == 1.5
+    assert proxy_policy.retry_delay_seconds(_http_error(429, headers={"Retry-After": "3"}), 0) == 3.0
+
+    permanent_dns = aiohttp.ClientConnectorDNSError(
+        SimpleNamespace(host="missing.example", port=443, ssl=True),
+        socket.gaierror(socket.EAI_NONAME, "name not resolved"),
+    )
+    for terminal_error in (
+        UnsafeUrlError("private"),
+        _cert_error(19),
+        permanent_dns,
+        _http_error(400),
+        _http_error(401),
+        _http_error(403),
+        _http_error(404),
+        _http_error(410),
+        _http_error(451),
+        _http_error(403, headers={"cf-mitigated": "challenge"}),
+        _http_error(429, headers={"x-vercel-mitigated": "challenge"}),
+        _http_error(429, headers={"Retry-After": "120"}),
+        RequestException("bad cert", code=CurlECode.PEER_FAILED_VERIFICATION),
+    ):
+        assert policy.retry_delay_seconds(terminal_error, 0) is None
+
+    assert policy.retry_delay_seconds(_http_error(503), 0) == 1.5
+    assert policy.retry_delay_seconds(_http_error(503), 1) is None
+    assert policy.retry_delay_seconds(_http_error(429, headers={"Retry-After": "12"}), 0) == 10.0
+    assert policy.retry_delay_seconds(_http_error(429, headers={"Retry-After": "3"}), 0) == 3.0
+    assert policy.retry_delay_seconds(asyncio.TimeoutError(), 0) == 1.5
+    assert policy.retry_delay_seconds(RequestException("timeout", code=CurlECode.OPERATION_TIMEDOUT), 0) == 1.5
+
+
+@pytest.mark.asyncio
+async def test_single_get_and_403_compat_do_not_multiply_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Avoid 3x5=15 GET multiplication on 403s and stop immediately on challenges."""
+
+    seen_user_agents: list[str | None] = []
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    async def fail_403(*, user_agent: str | None = None, **_kwargs: Any) -> None:
+        seen_user_agents.append(user_agent)
+        raise _http_error(403)
+
+    monkeypatch.setattr(source_download.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(source_download, "_run_single_get_attempt", fail_403)
+
+    async def direct_download(url: str, **kwargs: Any) -> Any:
+        return await source_download._download_raw_artifact_single_get(
+            url=url,
+            path=tmp_path / "mrf.json",
+            head=source_download.PTG2HeadMetadata(url=url, supports_head=False),
+            max_bytes=1024,
+            started_at=0.0,
+            allow_resume=False,
+            user_agent=kwargs.get("user_agent"),
+        )
+
+    with pytest.raises(aiohttp.ClientResponseError):
+        await hospital_download.download_hospital_source(
+            direct_download, "https://hospital.example/mrf.json", SimpleNamespace(), 1024, "Mozilla/5.0"
+        )
+    assert len(seen_user_agents) == 3
+    assert sleeps == []
+
+    seen_user_agents.clear()
+
+    async def fail_challenge(*, user_agent: str | None = None, **_kwargs: Any) -> None:
+        seen_user_agents.append(user_agent)
+        raise _http_error(403, headers={"cf-mitigated": "challenge"})
+
+    monkeypatch.setattr(source_download, "_run_single_get_attempt", fail_challenge)
+    with pytest.raises(aiohttp.ClientResponseError):
+        await hospital_download.download_hospital_source(
+            direct_download, "https://hospital.example/mrf.json", SimpleNamespace(), 1024, "Mozilla/5.0"
+        )
+    assert len(seen_user_agents) == 1
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_hospital_head_skip_and_range_probe_status_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip locator HEAD, re-raise terminal probe errors, and keep 416 fallback."""
+
+    head_mock = AsyncMock()
+    monkeypatch.setattr(source_download, "fetch_head_metadata", head_mock)
+    locator_policy = hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=True)
+    head = await source_download._download_head_metadata(
+        "https://hospital.example/cms-hpt.txt",
+        source_download._DownloadTransport(policy=locator_policy),
+        exact_get_evidence=True,
+        max_bytes=1_000_000,
+    )
+    assert head.supports_head is False
+    head_mock.assert_not_awaited()
+
+    monkeypatch.setattr(source_download, "assert_safe_url", AsyncMock(return_value=None))
+    mrf_policy = hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=False)
+    with hospital_transport.hospital_download_policy_context(mrf_policy):
+        for fallback_status in (416, 429, 503):
+            _install_probe_status(monkeypatch, fallback_status)
+            assert await source_download._probe_http_range_support("https://hospital.example/mrf.json") == (
+                False,
+                None,
+                None,
+                None,
+            )
+        _install_probe_status(monkeypatch, 404)
+        with pytest.raises(aiohttp.ClientResponseError) as exc_info:
+            await source_download._probe_http_range_support("https://hospital.example/mrf.json")
+        assert exc_info.value.status == 404
+        assert getattr(exc_info.value, "_ptg2_response_body_started", None) is False
+
+
+@pytest.mark.asyncio
+async def test_locator_concurrency_and_host_fair_queue_prevent_starvation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decouple locator slots and interleave hosts while capping per-host downloads."""
+
+    monkeypatch.delenv(runtime.HOSPITAL_PRICE_LOCATOR_CONCURRENCY_ENV, raising=False)
+    assert runtime.configured_locator_concurrency() == 16
+    monkeypatch.setenv(runtime.HOSPITAL_PRICE_LOCATOR_CONCURRENCY_ENV, "64")
+    assert runtime.configured_locator_concurrency() == 32
+
+    store = source_download.PTG2ArtifactStore(tmp_path)
+    async with runtime.hospital_resource_slot(store, "locator", 2):
+        assert store.root == tmp_path
+
+    ordered = pipeline.ordered_source_jobs(
+        {
+            "https://slow.example/1": ["s1"],
+            "https://slow.example/2": ["s2"],
+            "https://fast.example/1": ["f1"],
+            "https://signed.example/1?sig=a": ["e1"],
+            "https://signed.example/2?sig=b": ["e2"],
+            "https://other.example/1?sig=c": ["e3"],
+        }
+    )
+    assert [url for url, _attempts in ordered] == [
+        "https://signed.example/1?sig=a",
+        "https://other.example/1?sig=c",
+        "https://signed.example/2?sig=b",
+        "https://slow.example/1",
+        "https://fast.example/1",
+        "https://slow.example/2",
+    ]
+
+    queue = pipeline._HostFairSourceQueue(
+        {
+            "https://slow.example/1": ["a1"],
+            "https://slow.example/2": ["a2"],
+            "https://slow.example/3": ["a3"],
+            "https://fast.example/1": ["b1"],
+        },
+        max_per_host=2,
+    )
+    job1, job2, job3 = await queue.get(), await queue.get(), await queue.get()
+    assert job1 is not None and job2 is not None and job3 is not None
+    assert [job1[0], job2[0], job3[0]] == [
+        "https://slow.example/1",
+        "https://fast.example/1",
+        "https://slow.example/2",
+    ]
+    blocked_get = asyncio.create_task(queue.get())
+    await asyncio.sleep(0.02)
+    assert not blocked_get.done()
+    queue.release("slow.example")
+    job4 = await asyncio.wait_for(blocked_get, timeout=1)
+    assert job4 is not None and job4[0] == "https://slow.example/3"
+    assert await queue.get() is None
+
+
+@pytest.mark.asyncio
+async def test_failed_download_releases_fetch_slot_before_loader_ack(
+    tmp_path: Path,
+) -> None:
+    """Release multi-GB fetch slots immediately when a download fails with raw=None."""
+
+    slot_state_by_key = {"held": False}
+    slot_released = asyncio.Event()
+    source_jobs = pipeline._HostFairSourceQueue({"https://dead.example/mrf.json": ["a1"]})
+    downloads: asyncio.Queue[Any] = asyncio.Queue(maxsize=4)
+    store = source_download.PTG2ArtifactStore(tmp_path)
+    operations = _failed_download_operations(slot_state_by_key, slot_released)
+
+    worker = asyncio.create_task(
+        pipeline.download_worker(source_jobs, downloads, store, "hospital-prices:test", 1024, 1, operations)
+    )
+    await asyncio.wait_for(worker, timeout=1)
+    assert slot_released.is_set()
+    assert not slot_state_by_key["held"]
+    downloaded, acknowledgement = downloads.get_nowait()
+    assert downloaded.raw is None
+    assert not acknowledgement.done()
+    acknowledgement.set_result(None)

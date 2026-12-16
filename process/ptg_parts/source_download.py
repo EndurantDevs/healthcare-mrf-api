@@ -33,6 +33,8 @@ from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException
 from yarl import URL
 
+from process.formulary_fhir.async_safety import drain_operation
+from process.hospital_price_transport import active_hospital_download_policy
 from process.ptg_parts.artifact_streams import logical_artifact_identity, stream_logical_artifact
 from process.ptg_parts.artifacts import (
     PTG2ArtifactStore,
@@ -70,17 +72,15 @@ from process.ptg_parts.domain import (
     PTG2LogicalArtifact,
     PTG2RawArtifact,
 )
-from process.ptg_parts.live_progress import (
-    current_live_progress_context,
-    reset_live_progress_context,
-    set_live_progress_context,
-    write_live_progress,
+from process.ptg_parts.frozen_rate_files import (
+    FrozenRateFileMismatchError,
+    validate_frozen_artifacts,
 )
 from process.ptg_parts.input_artifact_retention import (
     PTG2VerifiedArtifactStage,
+    _capture_streamed_artifact_stage,
     async_named_artifact_lock,
     bind_artifact_lease,
-    _capture_streamed_artifact_stage,
     current_artifact_lease_id,
     protect_artifact_path,
     protect_artifact_prefix,
@@ -88,9 +88,11 @@ from process.ptg_parts.input_artifact_retention import (
     publish_artifact_file,
     publish_verified_artifact_stage,
 )
-from process.ptg_parts.frozen_rate_files import (
-    FrozenRateFileMismatchError,
-    validate_frozen_artifacts,
+from process.ptg_parts.live_progress import (
+    current_live_progress_context,
+    reset_live_progress_context,
+    set_live_progress_context,
+    write_live_progress,
 )
 from process.ptg_parts.progress import _scale_stage_progress_pct
 from process.ptg_parts.screen import _emit_screen_line
@@ -145,9 +147,7 @@ class _PublicResolver(AbstractResolver):
     def __init__(self) -> None:
         self._resolver = aiohttp.DefaultResolver()
 
-    async def resolve(
-        self, host: str, port: int = 0, family: int = 0
-    ) -> list[ResolveResult]:
+    async def resolve(self, host: str, port: int = 0, family: int = 0) -> list[ResolveResult]:
         """Resolve a host and reject every non-public answer."""
         addresses = await self._resolver.resolve(host, port, family)
         for address in addresses:
@@ -224,9 +224,7 @@ class PTG2ArtifactStageFreshnessError(RuntimeError):
         artifact_kind: str,
         reason: str,
     ):
-        super().__init__(
-            f"fresh PTG artifact stage repeated {artifact_kind} work: {reason}"
-        )
+        super().__init__(f"fresh PTG artifact stage repeated {artifact_kind} work: {reason}")
         self.counts = counts
         self.artifact_kind = artifact_kind
         self.reason = reason
@@ -251,22 +249,16 @@ class PTG2FreshArtifactStageTracker:
         self._validate_observation(observation)
         with self._lock:
             if observation.artifact_kind == PTG2_ARTIFACT_RAW:
-                is_duplicate_identity = (
-                    observation.identity_sha256 in self._raw_identities
-                )
+                is_duplicate_identity = observation.identity_sha256 in self._raw_identities
                 self._raw_total += 1
                 self._raw_reused += int(observation.reused)
                 self._raw_identities.add(observation.identity_sha256)
             else:
-                is_duplicate_identity = (
-                    observation.identity_sha256 in self._logical_identities
-                )
+                is_duplicate_identity = observation.identity_sha256 in self._logical_identities
                 self._logical_total += 1
                 self._logical_reused += int(observation.reused)
                 self._logical_identities.add(observation.identity_sha256)
-                self._logical_deferred += int(
-                    observation.logical_hash_deferred
-                )
+                self._logical_deferred += int(observation.logical_hash_deferred)
             counts = self._snapshot_locked()
         if observation.reused or is_duplicate_identity:
             raise PTG2ArtifactStageFreshnessError(
@@ -355,9 +347,7 @@ def _validate_range_response(
     require_response_etag: bool = False,
 ) -> None:
     if response.status != 206:
-        raise _UnsafeRangeResponseError(
-            f"Range download not supported for {url}: status {response.status}"
-        )
+        raise _UnsafeRangeResponseError(f"Range download not supported for {url}: status {response.status}")
     _validate_content_range(
         response,
         url=url,
@@ -400,11 +390,7 @@ def _incomplete_tls_chain_hosts() -> set[str]:
     raw = os.getenv(INCOMPLETE_TLS_CHAIN_HOSTS_ENV)
     if raw is None:
         return set(DEFAULT_INCOMPLETE_TLS_CHAIN_HOSTS)
-    return {
-        value.strip().lower()
-        for value in re.split(r"[, ]+", raw)
-        if value.strip()
-    }
+    return {value.strip().lower() for value in re.split(r"[, ]+", raw) if value.strip()}
 
 
 def _request_ssl_kwargs(url: str | None) -> dict[str, object]:
@@ -517,6 +503,34 @@ def _raise_for_unexpected_artifact_container(url: str, path: str | Path) -> None
         raise _UnexpectedArtifactContainerError(container_error)
 
 
+async def _request_with_ssl_policy(
+    session: aiohttp.ClientSession,
+    method: str,
+    request_url: URL | str,
+    request_options_map: dict[str, Any],
+    *,
+    current_url: str,
+    force_tls_verification: bool,
+    policy: Any | None,
+) -> aiohttp.ClientResponse:
+    if policy is None:
+        if force_tls_verification:
+            request_options_map["ssl"] = True
+        else:
+            request_options_map.update(_request_ssl_kwargs(current_url))
+        return await session.request(method, request_url, allow_redirects=False, **request_options_map)
+    selected_ssl = policy.ssl_for_url(current_url)
+    request_options_map["ssl"] = selected_ssl
+    try:
+        return await session.request(method, request_url, allow_redirects=False, **request_options_map)
+    except Exception as exc:
+        fallback_ssl = policy.fallback_ssl_for_tls_error(current_url, selected_ssl, exc)
+        if fallback_ssl is None:
+            raise
+        request_options_map["ssl"] = fallback_ssl
+        return await session.request(method, request_url, allow_redirects=False, **request_options_map)
+
+
 async def _open_validated_request(
     session: aiohttp.ClientSession,
     method: str,
@@ -524,25 +538,25 @@ async def _open_validated_request(
     *,
     validated_redirects: bool = True,
     force_tls_verification: bool = False,
+    policy: Any | None = None,
     **kwargs,
 ) -> aiohttp.ClientResponse:
     current_url = str(url)
     current_method = method.upper()
     should_preserve_url_bytes = False
+    active_policy = policy if policy is not None else active_hospital_download_policy()
     for _ in range(_MAX_REDIRECTS + 1):
         await assert_safe_url(current_url)
         request_options_map = dict(kwargs)
-        if force_tls_verification:
-            request_options_map["ssl"] = True
-        else:
-            request_options_map.update(_request_ssl_kwargs(current_url))
-        response = await session.request(
+        request_url = URL(current_url, encoded=True) if should_preserve_url_bytes else current_url
+        response = await _request_with_ssl_policy(
+            session,
             current_method,
-            URL(current_url, encoded=True)
-            if should_preserve_url_bytes
-            else current_url,
-            allow_redirects=False,
-            **request_options_map,
+            request_url,
+            request_options_map,
+            current_url=current_url,
+            force_tls_verification=force_tls_verification,
+            policy=active_policy,
         )
         if response.status not in _REDIRECT_STATUSES or not validated_redirects:
             await assert_safe_url(str(response.url))
@@ -599,14 +613,11 @@ def _download_progress_metrics(
     started_at: float,
 ) -> _DownloadProgressMetrics:
     elapsed = max(time.monotonic() - started_at, 0.0)
-    mib_per_second = (
-        (bytes_read / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
-    )
+    mib_per_second = (bytes_read / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
     if total_bytes and total_bytes > 0:
         percent = min((bytes_read / total_bytes) * 100, 100.0)
         eta_seconds = (
-            ((total_bytes - bytes_read) / (1024 * 1024))
-            / mib_per_second
+            ((total_bytes - bytes_read) / (1024 * 1024)) / mib_per_second
             if mib_per_second > 0 and total_bytes > bytes_read
             else 0.0
         )
@@ -643,18 +654,12 @@ def _publish_download_live_progress(
         live_context.get("overall_progress_end_pct"),
     )
     held_run_pct = _coerce_download_float(live_context.get("run_progress_hold_pct"))
-    pct = (
-        held_run_pct
-        if held_run_pct is not None
-        else overall_pct if overall_pct is not None else metrics.percent
-    )
+    pct = held_run_pct if held_run_pct is not None else overall_pct if overall_pct is not None else metrics.percent
     aggregate_stage_pct = 0.0 if held_run_pct is not None else metrics.percent
     phase_detail = (
-        f"download {metrics.percent:.2f}% "
-        f"({bytes_read / (1024 ** 2):.1f} MiB/"
-        f"{(total_bytes or 0) / (1024 ** 2):.1f} MiB)"
+        f"download {metrics.percent:.2f}% ({bytes_read / (1024**2):.1f} MiB/{(total_bytes or 0) / (1024**2):.1f} MiB)"
         if total_bytes and total_bytes > 0
-        else f"downloaded {bytes_read / (1024 ** 2):.1f} MiB"
+        else f"downloaded {bytes_read / (1024**2):.1f} MiB"
     )
     write_live_progress(
         phase="download",
@@ -675,11 +680,7 @@ def _publish_download_live_progress(
             "unit": "mib_per_second",
             "value": metrics.mib_per_second,
         },
-        eta_seconds=(
-            metrics.eta_seconds
-            if total_bytes and total_bytes > 0
-            else None
-        ),
+        eta_seconds=(metrics.eta_seconds if total_bytes and total_bytes > 0 else None),
         message=f"downloading {display_label}",
         detail=phase_detail,
         label=display_label,
@@ -706,11 +707,7 @@ def _emit_download_progress(
     )
     live_context = current_live_progress_context()
     display_target = _download_progress_target(url, live_context)
-    target_field = (
-        "label"
-        if live_context.get("private_source")
-        else "url"
-    )
+    target_field = "label" if live_context.get("private_source") else "url"
     line = (
         "PTG2_DOWNLOAD_PROGRESS"
         f"\t{target_field}={display_target}"
@@ -736,7 +733,7 @@ def _emit_download_progress(
 def _coerce_download_float(value: Any) -> float | None:
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     return result if math.isfinite(result) else None
 
@@ -755,11 +752,7 @@ def _download_progress_target(
 ) -> str:
     """Return a private opaque label or the ordinary safe URL label."""
 
-    context = (
-        live_context
-        if isinstance(live_context, Mapping)
-        else current_live_progress_context()
-    )
+    context = live_context if isinstance(live_context, Mapping) else current_live_progress_context()
     if context.get("private_source"):
         return str(context.get("file_name") or "frozen-part")[:128]
     return _safe_download_label(url)
@@ -778,8 +771,10 @@ async def _wait_before_download_retry(
     error: Exception,
     attempt: int,
     byte_count: int,
+    *,
+    delay_override: float | None = None,
 ) -> None:
-    delay = _download_retry_delay_seconds() * (2 ** attempt)
+    delay = delay_override if delay_override is not None else _download_retry_delay_seconds() * (2**attempt)
     message = (
         f"PTG2_DOWNLOAD_RETRY target={_download_progress_target(url)} "
         f"bytes={byte_count} "
@@ -796,14 +791,14 @@ async def _wait_before_download_retry(
 def _progress_job_index(job: dict[str, Any]) -> int:
     try:
         return max(int(job.get("_ptg_progress_index") or 0), 0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0
 
 
 def _progress_job_total(job: dict[str, Any], default: int) -> int:
     try:
         return max(int(job.get("_ptg_progress_total") or default), 1)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return max(default, 1)
 
 
@@ -814,10 +809,15 @@ async def fetch_head_metadata(
 ) -> PTG2HeadMetadata:
     """Return safe HTTP HEAD metadata, tolerating unavailable HEAD requests."""
     await assert_safe_url(url)
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds, connect=min(timeout_seconds, 10))
+    policy = active_hospital_download_policy()
+    timeout = (
+        policy.head_timeout()
+        if policy is not None
+        else aiohttp.ClientTimeout(total=timeout_seconds, connect=min(timeout_seconds, 10))
+    )
     try:
         async with _download_session(timeout, user_agent) as session:
-            async with _validated_request(session, "HEAD", url) as response:
+            async with _validated_request(session, "HEAD", url, policy=policy) as response:
                 response_headers_by_name = response.headers
                 length = response_headers_by_name.get("Content-Length")
                 return PTG2HeadMetadata(
@@ -830,8 +830,39 @@ async def fetch_head_metadata(
                     content_type=response_headers_by_name.get("Content-Type"),
                     supports_head=response.status < 400,
                 )
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        if policy is not None and policy.is_terminal_head_error(exc):
+            _ensure_download_body_marker(exc, 0)
+            raise
         return PTG2HeadMetadata(url=url, supports_head=False)
+
+
+async def _parse_range_probe_response(
+    response: aiohttp.ClientResponse,
+    *,
+    validator: str | None,
+    bounded: bool,
+    policy: Any | None,
+) -> tuple[bool, int | None, str | None, str | None]:
+    if response.status != 206:
+        if policy is not None and policy.is_terminal_range_probe_status(response.status):
+            response.raise_for_status()
+        return False, None, None, None
+    if not _is_identity_content_encoding(response.headers.get("Content-Encoding")):
+        return False, None, None, None
+    content_range = response.headers.get("Content-Range") or ""
+    match = _CONTENT_RANGE_PATTERN.fullmatch(content_range.strip())
+    if not match:
+        return False, None, None, None
+    range_start, range_end, range_total = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    probe_size = await _range_probe_size(response, bounded=bounded)
+    if (range_start, range_end) != (0, 0) or probe_size != 1:
+        return False, None, None, None
+    response_etag = response.headers.get("ETag")
+    if validator and response_etag and response_etag != validator:
+        return False, None, None, None
+    strong_validator = validator or (response_etag if _is_strong_etag(response_etag) else None)
+    return True, range_total, strong_validator, str(response.url)
 
 
 async def _probe_http_range_support(
@@ -843,15 +874,16 @@ async def _probe_http_range_support(
     if proxy_url is not None and urlsplit(url).scheme != "https":
         raise UnsafeUrlError("proxied range transport requires HTTPS")
     await assert_safe_url(url)
-    timeout = aiohttp.ClientTimeout(total=60, connect=30, sock_read=30)
+    policy = active_hospital_download_policy()
+    timeout = (
+        policy.probe_timeout() if policy is not None else aiohttp.ClientTimeout(total=60, connect=30, sock_read=30)
+    )
     validator = etag if _is_strong_etag(etag) else None
     headers_by_name = {"Range": "bytes=0-0"}
     if validator:
         headers_by_name["If-Match"] = validator
     try:
-        async with _download_session_for_transport(
-            timeout, user_agent, proxy_url
-        ) as session:
+        async with _download_session_for_transport(timeout, user_agent, proxy_url) as session:
             async with _validated_request(
                 session,
                 "GET",
@@ -859,33 +891,19 @@ async def _probe_http_range_support(
                 headers=headers_by_name,
                 validated_redirects=proxy_url is None,
                 force_tls_verification=proxy_url is not None,
+                policy=policy,
                 **_proxy_request_kwargs(proxy_url),
             ) as response:
-                if response.status != 206:
-                    return False, None, None, None
-                if not _is_identity_content_encoding(
-                    response.headers.get("Content-Encoding")
-                ):
-                    return False, None, None, None
-                content_range = response.headers.get("Content-Range") or ""
-                match = _CONTENT_RANGE_PATTERN.fullmatch(content_range.strip())
-                if not match:
-                    return False, None, None, None
-                range_start = int(match.group(1))
-                range_end = int(match.group(2))
-                range_total = int(match.group(3))
-                probe_size = await _range_probe_size(
+                return await _parse_range_probe_response(
                     response,
+                    validator=validator,
                     bounded=proxy_url is not None,
+                    policy=policy,
                 )
-                if (range_start, range_end) != (0, 0) or probe_size != 1:
-                    return False, None, None, None
-                response_etag = response.headers.get("ETag")
-                if validator and response_etag and response_etag != validator:
-                    return False, None, None, None
-                strong_validator = validator or (response_etag if _is_strong_etag(response_etag) else None)
-                return True, range_total, strong_validator, str(response.url)
-    except Exception:
+    except Exception as exc:
+        if policy is not None and policy.is_terminal_range_probe_error(exc):
+            _ensure_download_body_marker(exc, 0)
+            raise
         return False, None, None, None
 
 
@@ -924,14 +942,12 @@ class _RangeDownloadContext:
     lock: asyncio.Lock
     semaphore: asyncio.Semaphore
     response_body_started: bool = False
+    policy: Any | None = None
 
     async def _record_chunk(self, chunk_bytes: int) -> None:
         async with self.lock:
             self.progress.completed_bytes += chunk_bytes
-            if (
-                self.progress.completed_bytes
-                < self.progress.next_progress_bytes
-            ):
+            if self.progress.completed_bytes < self.progress.next_progress_bytes:
                 return
             _emit_download_progress(
                 url=self.url,
@@ -944,10 +960,7 @@ class _RangeDownloadContext:
                 done=False,
             )
             interval = _download_progress_interval_bytes()
-            while (
-                self.progress.completed_bytes
-                >= self.progress.next_progress_bytes
-            ):
+            while self.progress.completed_bytes >= self.progress.next_progress_bytes:
                 self.progress.next_progress_bytes += interval
 
     async def _rollback_progress(self, counted_bytes: int) -> None:
@@ -961,8 +974,7 @@ class _RangeDownloadContext:
             )
             while (
                 self.progress.next_progress_bytes > interval
-                and self.progress.completed_bytes
-                < self.progress.next_progress_bytes - interval
+                and self.progress.completed_bytes < self.progress.next_progress_bytes - interval
             ):
                 self.progress.next_progress_bytes -= interval
 
@@ -995,10 +1007,7 @@ class _RangeDownloadContext:
                     continue
                 self.response_body_started = True
                 if offset + len(chunk) - 1 > end:
-                    raise _UnsafeRangeResponseError(
-                        f"Range download for {self.url} exceeded bytes "
-                        f"{start}-{end}"
-                    )
+                    raise _UnsafeRangeResponseError(f"Range download for {self.url} exceeded bytes {start}-{end}")
                 os.pwrite(descriptor, chunk, offset)
                 offset += len(chunk)
                 transfer.received_bytes += len(chunk)
@@ -1033,9 +1042,7 @@ class _RangeDownloadContext:
                 if require_response_etag and not _is_identity_content_encoding(
                     response.headers.get("Content-Encoding")
                 ):
-                    raise _UnsafeRangeResponseError(
-                        f"Range download for {self.url} returned encoded content"
-                    )
+                    raise _UnsafeRangeResponseError(f"Range download for {self.url} returned encoded content")
                 _validate_range_response(
                     response,
                     url=self.url,
@@ -1084,9 +1091,9 @@ class _RangeDownloadContext:
                     )
                     return
                 except Exception as exc:
-                    if attempt >= retries:
+                    delay = _range_retry_delay_seconds(self.policy, exc, attempt, retries)
+                    if delay is None:
                         raise
-                    delay = _download_retry_delay_seconds() * (2 ** attempt)
                     message = (
                         f"PTG2_DOWNLOAD_RETRY url={self.url} "
                         f"range={byte_range[0]}-{byte_range[1]} "
@@ -1097,6 +1104,22 @@ class _RangeDownloadContext:
                     logger.debug(message)
                     if delay > 0:
                         await asyncio.sleep(delay)
+
+
+def _range_retry_delay_seconds(policy: Any | None, exc: Exception, attempt: int, retries: int) -> float | None:
+    if policy is not None:
+        if isinstance(exc, (UnsafeUrlError, _UnsafeRangeResponseError, _DownloadSizeLimitError)):
+            return None
+        return policy.retry_delay_seconds(exc, attempt)
+    if attempt >= retries:
+        return None
+    return _download_retry_delay_seconds() * (2**attempt)
+
+
+def _range_task_limit(policy: Any | None) -> int:
+    if policy is not None:
+        return max(int(policy.range_download_tasks), 1)
+    return _range_download_tasks()
 
 
 def _prepare_range_download(
@@ -1113,10 +1136,7 @@ def _prepare_range_download(
     if max_bytes is not None and total_bytes > max_bytes:
         raise RuntimeError(f"PTG2 max-bytes guard exceeded for {url}")
     chunk_size = _range_download_chunk_bytes()
-    ranges = [
-        (start, min(start + chunk_size - 1, total_bytes - 1))
-        for start in range(0, total_bytes, chunk_size)
-    ]
+    ranges = [(start, min(start + chunk_size - 1, total_bytes - 1)) for start in range(0, total_bytes, chunk_size)]
     sidecar_path = _range_sidecar_path(partial_path)
     completed_ranges = _load_completed_ranges(
         sidecar_path,
@@ -1130,12 +1150,11 @@ def _prepare_range_download(
     partial_path.parent.mkdir(parents=True, exist_ok=True)
     with open(partial_path, "ab") as partial_file:
         partial_file.truncate(total_bytes)
-    completed_bytes = sum(
-        end - start + 1 for start, end in completed_ranges
-    )
+    completed_bytes = sum(end - start + 1 for start, end in completed_ranges)
     next_progress_bytes = _download_progress_interval_bytes()
     while completed_bytes >= next_progress_bytes:
         next_progress_bytes += _download_progress_interval_bytes()
+    policy = active_hospital_download_policy()
     context = _RangeDownloadContext(
         url=url,
         partial_path=partial_path,
@@ -1149,13 +1168,10 @@ def _prepare_range_download(
             next_progress_bytes,
         ),
         lock=asyncio.Lock(),
-        semaphore=asyncio.Semaphore(_range_download_tasks()),
+        semaphore=asyncio.Semaphore(_range_task_limit(policy)),
+        policy=policy,
     )
-    return context, [
-        byte_range
-        for byte_range in ranges
-        if byte_range not in completed_ranges
-    ]
+    return context, [byte_range for byte_range in ranges if byte_range not in completed_ranges]
 
 
 async def _run_range_download_tasks(
@@ -1166,14 +1182,17 @@ async def _run_range_download_tasks(
 ) -> None:
     if proxy_url is not None and urlsplit(context.url).scheme != "https":
         raise UnsafeUrlError("proxied range transport requires HTTPS")
-    timeout = aiohttp.ClientTimeout(total=None, connect=60, sock_read=600)
+    policy = context.policy
+    timeout = (
+        policy.range_timeout() if policy is not None else aiohttp.ClientTimeout(total=None, connect=60, sock_read=600)
+    )
     request_options = _proxy_request_kwargs(proxy_url)
     if proxy_url:
         request_options["validated_redirects"] = False
         request_options["force_tls_verification"] = True
-    async with _download_session_for_transport(
-        timeout, user_agent, proxy_url
-    ) as session:
+    if policy is not None:
+        request_options["policy"] = policy
+    async with _download_session_for_transport(timeout, user_agent, proxy_url) as session:
         range_tasks = [
             asyncio.create_task(
                 context._bounded_fetch(
@@ -1255,6 +1274,7 @@ class _DownloadTransport:
     proxy_url: str | None = None
     proxy_single_get_max_bytes: int | None = None
     retained_raw_pin: tuple[str, int] | None = None
+    policy: Any | None = None
 
 
 class _DownloadSizeLimitError(RuntimeError):
@@ -1266,11 +1286,7 @@ def _is_identity_content_encoding(value: str | None) -> bool:
 
 
 def _single_get_download_state(path: Path, head: PTG2HeadMetadata) -> _SingleGetDownloadState:
-    total_bytes = (
-        head.content_length
-        if _is_identity_content_encoding(head.content_encoding)
-        else None
-    )
+    total_bytes = head.content_length if _is_identity_content_encoding(head.content_encoding) else None
     validator = head.etag if _is_strong_etag(head.etag) else None
     resume_offset = _validated_resume_offset(
         path,
@@ -1317,13 +1333,9 @@ def _prepare_single_get_response(
     state.content_type = response.headers.get("Content-Type")
     if is_resume_request:
         if not _is_identity_content_encoding(state.content_encoding):
-            raise _UnsafeRangeResponseError(
-                f"Resume download for {url} returned encoded content"
-            )
+            raise _UnsafeRangeResponseError(f"Resume download for {url} returned encoded content")
         if response.status != 206:
-            raise _UnsafeRangeResponseError(
-                f"Resume download not supported for {url}: status {response.status}"
-            )
+            raise _UnsafeRangeResponseError(f"Resume download not supported for {url}: status {response.status}")
         _validate_content_range(
             response,
             url=url,
@@ -1343,9 +1355,7 @@ def _prepare_single_get_response(
     content_length = response.headers.get("Content-Length")
     state.total_bytes = (
         int(content_length)
-        if _is_identity_content_encoding(state.content_encoding)
-        and content_length
-        and content_length.isdigit()
+        if _is_identity_content_encoding(state.content_encoding) and content_length and content_length.isdigit()
         else None
     )
     returned_etag = response.headers.get("ETag")
@@ -1400,9 +1410,7 @@ async def _run_single_get_attempt(
     allow_resume: bool = True,
     user_agent: str | None = None,
 ) -> None:
-    is_resume_request = (
-        allow_resume and _can_resume_single_get_download(state)
-    )
+    is_resume_request = allow_resume and _can_resume_single_get_download(state)
     request_headers_by_name = None
     if is_resume_request:
         request_headers_by_name = {
@@ -1427,9 +1435,7 @@ async def _run_single_get_attempt(
                 started_at=started_at,
             )
     if state.total_bytes is not None and state.byte_count != state.total_bytes:
-        raise RuntimeError(
-            f"Download for {url} ended at {state.byte_count} bytes, expected {state.total_bytes}"
-        )
+        raise RuntimeError(f"Download for {url} ended at {state.byte_count} bytes, expected {state.total_bytes}")
     _raise_for_unexpected_artifact_container(url, state.path)
     _range_sidecar_path(state.path).unlink(missing_ok=True)
 
@@ -1445,7 +1451,12 @@ def _preserve_single_get_partial(state: _SingleGetDownloadState, error: Exceptio
         and state.path.exists()
         and state.path.stat().st_size == state.byte_count
     )
-    if has_complete_prefix and not invalid_range and not rejected_validator and not isinstance(error, _DownloadSizeLimitError):
+    if (
+        has_complete_prefix
+        and not invalid_range
+        and not rejected_validator
+        and not isinstance(error, _DownloadSizeLimitError)
+    ):
         _write_completed_ranges(
             _range_sidecar_path(state.path),
             total_bytes=int(state.total_bytes),
@@ -1514,8 +1525,7 @@ def is_prebody_connect_or_timeout(error: BaseException) -> bool:
     if isinstance(error, RequestException):
         return error.code in _CURL_PREBODY_RETRY_CODES
     return isinstance(error, aiohttp.ServerTimeoutError) or (
-        isinstance(error, aiohttp.ClientConnectorError)
-        and not isinstance(error, aiohttp.ClientSSLError)
+        isinstance(error, aiohttp.ClientConnectorError) and not isinstance(error, aiohttp.ClientSSLError)
     )
 
 
@@ -1543,8 +1553,7 @@ class _BrowserDownloadStatusError(RuntimeError):
 
 def _curl_resolve_target(hostname: str, port: int, addresses: tuple[str, ...]) -> str:
     pinned_addresses = ",".join(
-        f"[{address}]" if ipaddress.ip_address(address).version == 6 else address
-        for address in addresses
+        f"[{address}]" if ipaddress.ip_address(address).version == 6 else address for address in addresses
     )
     return f"{hostname}:{port}:{pinned_addresses}"
 
@@ -1567,9 +1576,7 @@ def _curl_transport_option_map(
             proxy_hostname = f"[{proxy_hostname}]"
         option_map.update(
             {
-                CurlOpt.PROXY: (
-                    f"http://{proxy_hostname}:{parsed_proxy.port}"
-                ),
+                CurlOpt.PROXY: (f"http://{proxy_hostname}:{parsed_proxy.port}"),
                 CurlOpt.PROXYUSERNAME: parsed_proxy.username,
                 CurlOpt.PROXYPASSWORD: parsed_proxy.password,
             }
@@ -1621,9 +1628,7 @@ def validated_http_proxy_url(value: str) -> str:
         or parsed.query
         or parsed.fragment
     ):
-        raise RuntimeError(
-            "hospital egress proxy must be an authenticated HTTP URL"
-        )
+        raise RuntimeError("hospital egress proxy must be an authenticated HTTP URL")
     return value
 
 
@@ -1661,9 +1666,7 @@ def _download_session_for_transport(
 def _is_browser_response_url_match(request_url: str, response_url: str) -> bool:
     requested = urlsplit(request_url)
     returned = urlsplit(response_url)
-    return returned == requested or (
-        not requested.path and returned == requested._replace(path="/")
-    )
+    return returned == requested or (not requested.path and returned == requested._replace(path="/"))
 
 
 def _prepare_browser_response(
@@ -1681,15 +1684,11 @@ def _prepare_browser_response(
     state.response_status = status
     state.content_encoding = response.headers.get("Content-Encoding")
     state.content_type = response.headers.get("Content-Type")
-    if response.redirect_count or not _is_browser_response_url_match(
-        url, state.response_url
-    ):
+    if response.redirect_count or not _is_browser_response_url_match(url, state.response_url):
         raise UnsafeUrlError("browser source redirects require separate validation")
     if not proxied:
         response_address = ipaddress.ip_address(str(response.primary_ip))
-        if response_address not in {
-            ipaddress.ip_address(address) for address in pinned_addresses
-        }:
+        if response_address not in {ipaddress.ip_address(address) for address in pinned_addresses}:
             raise UnsafeUrlError("browser source connected to an unpinned address")
         if int(response.primary_port) != port:
             raise UnsafeUrlError("browser source connected to an unpinned port")
@@ -1705,9 +1704,7 @@ def _prepare_browser_response(
     content_length = response.headers.get("Content-Length")
     state.total_bytes = (
         int(content_length)
-        if _is_identity_content_encoding(state.content_encoding)
-        and content_length
-        and content_length.isdigit()
+        if _is_identity_content_encoding(state.content_encoding) and content_length and content_length.isdigit()
         else None
     )
     if max_bytes is not None and state.total_bytes is not None and state.total_bytes > max_bytes:
@@ -1737,8 +1734,11 @@ async def _stream_browser_response(
             output.write(chunk)
             if state.byte_count >= state.next_progress_bytes:
                 _emit_download_progress(
-                    url=url, bytes_read=state.byte_count,
-                    total_bytes=state.total_bytes, started_at=started_at, done=False,
+                    url=url,
+                    bytes_read=state.byte_count,
+                    total_bytes=state.total_bytes,
+                    started_at=started_at,
+                    done=False,
                 )
                 while state.byte_count >= state.next_progress_bytes:
                     state.next_progress_bytes += _download_progress_interval_bytes()
@@ -1757,11 +1757,19 @@ async def _consume_browser_response(
 ) -> None:
     try:
         _prepare_browser_response(
-            response, state=state, url=url, pinned_addresses=pinned_addresses,
-            port=port, max_bytes=max_bytes, proxied=proxied,
+            response,
+            state=state,
+            url=url,
+            pinned_addresses=pinned_addresses,
+            port=port,
+            max_bytes=max_bytes,
+            proxied=proxied,
         )
         await _stream_browser_response(
-            response, state=state, url=url, max_bytes=max_bytes,
+            response,
+            state=state,
+            url=url,
+            max_bytes=max_bytes,
             started_at=started_at,
         )
     except BaseException:
@@ -1790,31 +1798,30 @@ async def _download_raw_artifact_browser_once(
     if urlsplit(url).scheme != "https":
         raise UnsafeUrlError("curl source transport requires HTTPS")
     hostname, port, addresses = await resolve_safe_url(url)
-    pinned_addresses = tuple(
-        sorted(addresses, key=lambda address: ipaddress.ip_address(address).version)
-    )
-    curl_option_map = _curl_transport_option_map(
-        hostname, port, pinned_addresses, max_bytes, proxy_url
-    )
+    pinned_addresses = tuple(sorted(addresses, key=lambda address: ipaddress.ip_address(address).version))
+    curl_option_map = _curl_transport_option_map(hostname, port, pinned_addresses, max_bytes, proxy_url)
     _reset_partial_download(path)
     state = _single_get_download_state(path, head)
     try:
         request_option_map = _curl_request_option_map(browser_profile, user_agent)
         async with AsyncSession(curl_options=curl_option_map) as session:
             async with session.stream(
-                "GET", url, **request_option_map,
+                "GET",
+                url,
+                **request_option_map,
             ) as response:
                 await _consume_browser_response(
-                    response, state=state, url=url,
-                    pinned_addresses=pinned_addresses, port=port,
-                    max_bytes=max_bytes, started_at=started_at,
+                    response,
+                    state=state,
+                    url=url,
+                    pinned_addresses=pinned_addresses,
+                    port=port,
+                    max_bytes=max_bytes,
+                    started_at=started_at,
                     proxied=bool(proxy_url),
                 )
         if state.total_bytes is not None and state.byte_count != state.total_bytes:
-            raise RuntimeError(
-                f"Download for {url} ended at {state.byte_count} bytes, "
-                f"expected {state.total_bytes}"
-            )
+            raise RuntimeError(f"Download for {url} ended at {state.byte_count} bytes, expected {state.total_bytes}")
         _raise_for_unexpected_artifact_container(url, path)
         return _single_get_result(state)
     except BaseException as exc:
@@ -1835,31 +1842,45 @@ async def _download_raw_artifact_browser(
     proxy_url: str | None = None,
     user_agent: str | None = None,
 ) -> _SingleGetResult:
+    policy = active_hospital_download_policy()
     retries = _download_retry_count()
     for attempt in range(retries + 1):
         try:
             return await _download_raw_artifact_browser_once(
-                url=url, path=path, head=head, max_bytes=max_bytes,
-                started_at=started_at, browser_profile=browser_profile,
+                url=url,
+                path=path,
+                head=head,
+                max_bytes=max_bytes,
+                started_at=started_at,
+                browser_profile=browser_profile,
                 proxy_url=proxy_url,
                 user_agent=user_agent,
             )
         except RequestException as exc:
             if exc.code == CurlECode.FILESIZE_EXCEEDED:
-                raise _DownloadSizeLimitError(
-                    f"PTG2 max-bytes guard exceeded for {url}"
-                ) from exc
+                raise _DownloadSizeLimitError(f"PTG2 max-bytes guard exceeded for {url}") from exc
             if proxy_url and not is_prebody_connect_or_timeout(exc):
                 raise
-            if attempt >= retries:
-                raise
+            delay_override = _policy_retry_delay_or_raise(policy, exc, attempt, retries)
             await _wait_before_download_retry(
-                url, exc, attempt,
+                url,
+                exc,
+                attempt,
                 int(getattr(exc, "_ptg2_downloaded_byte_count", 0)),
+                delay_override=delay_override,
             )
-    raise RuntimeError(
-        f"Browser download retries exhausted for {_download_progress_target(url)}"
-    )
+    raise RuntimeError(f"Browser download retries exhausted for {_download_progress_target(url)}")
+
+
+def _policy_retry_delay_or_raise(policy: Any | None, exc: Exception, attempt: int, retries: int) -> float | None:
+    if policy is not None:
+        delay = policy.retry_delay_seconds(exc, attempt)
+        if delay is None:
+            raise exc
+        return delay
+    if attempt >= retries:
+        raise exc
+    return None
 
 
 async def _download_raw_artifact_single_get(
@@ -1877,7 +1898,12 @@ async def _download_raw_artifact_single_get(
     if not allow_resume:
         _reset_partial_download(path)
     state = _single_get_download_state(path, head)
-    timeout = aiohttp.ClientTimeout(total=None, connect=60, sock_read=600)
+    policy = active_hospital_download_policy()
+    timeout = (
+        policy.single_get_timeout()
+        if policy is not None
+        else aiohttp.ClientTimeout(total=None, connect=60, sock_read=600)
+    )
     retries = _download_retry_count()
     for attempt in range(retries + 1):
         try:
@@ -1899,12 +1925,9 @@ async def _download_raw_artifact_single_get(
             raise
         except Exception as exc:
             _prepare_single_get_failure(exc, state, allow_resume=allow_resume)
-            if attempt >= retries:
-                raise
-            await _wait_before_download_retry(url, exc, attempt, state.byte_count)
-    raise RuntimeError(
-        f"Download retries exhausted for {_download_progress_target(url)}"
-    )
+            delay_override = _policy_retry_delay_or_raise(policy, exc, attempt, retries)
+            await _wait_before_download_retry(url, exc, attempt, state.byte_count, delay_override=delay_override)
+    raise RuntimeError(f"Download retries exhausted for {_download_progress_target(url)}")
 
 
 async def download_raw_artifact(
@@ -1920,8 +1943,11 @@ async def download_raw_artifact(
     """Download or reuse one raw artifact under a URL-scoped cross-process lock."""
 
     return await _download_raw_request(
-        url, store=store, reuse_raw_artifacts=reuse_raw_artifacts,
-        max_bytes=max_bytes, keep_partial_artifacts=keep_partial_artifacts,
+        url,
+        store=store,
+        reuse_raw_artifacts=reuse_raw_artifacts,
+        max_bytes=max_bytes,
+        keep_partial_artifacts=keep_partial_artifacts,
         exact_get_evidence=exact_get_evidence,
         transport=_DownloadTransport(
             user_agent=user_agent,
@@ -2046,14 +2072,17 @@ def _select_reuse_candidate(
 ) -> tuple[dict[str, Any] | None, str | None]:
     if retained_raw_pin is not None:
         candidates = [
-            candidate for candidate in candidates
+            candidate
+            for candidate in candidates
             if candidate.get("raw_sha256") == retained_raw_pin[0]
             and candidate.get("content_length") == retained_raw_pin[1]
         ]
     elif head.status is None or not 200 <= head.status < 300:
         return None, None
     candidate, mode = choose_reusable_raw_artifact(
-        candidates, head, store=store,
+        candidates,
+        head,
+        store=store,
         reuse_policy="metadata_or_hash" if retained_raw_pin is not None else "metadata",
     )
     if candidate is None or mode is None:
@@ -2091,28 +2120,25 @@ def _record_corrupt_reuse_candidate(
     store.record_manifest(manifest_map)
 
 
-def _try_reuse_raw_artifact(
+def _validate_reuse_candidate(
     url: str,
     *,
     store: PTG2ArtifactStore,
     canonical_url: str,
-    head: PTG2HeadMetadata,
-    started_at: float,
-    retained_raw_pin: tuple[str, int] | None = None,
-) -> tuple[PTG2RawArtifact | None, bool]:
-    candidates = store.find_candidates(canonical_url)
-    _protect_reuse_candidates(store, candidates)
-    candidate, mode = _select_reuse_candidate(store, candidates, head, retained_raw_pin)
-    if candidate is None or mode is None:
-        return None, False
+    candidate: dict[str, Any],
+    retained_raw_pin: tuple[str, int] | None,
+) -> tuple[tuple[str, Path, str, int] | None, bool]:
     raw_uri = candidate.get("raw_storage_uri") or candidate.get("storage_uri")
     raw_path = store.path_from_uri(raw_uri)
     expected = str(candidate["raw_sha256"]).lower()
     actual, byte_count = sha256_file(raw_path)
     if expected and actual != expected:
         _record_corrupt_reuse_candidate(
-            store, canonical_url=canonical_url, raw_uri=raw_uri,
-            expected_sha256=expected, actual_sha256=actual,
+            store,
+            canonical_url=canonical_url,
+            raw_uri=raw_uri,
+            expected_sha256=expected,
+            actual_sha256=actual,
         )
         return None, True
     if retained_raw_pin is not None and (actual, byte_count) != retained_raw_pin:
@@ -2125,11 +2151,42 @@ def _try_reuse_raw_artifact(
     )
     if container_error:
         _record_corrupt_reuse_candidate(
-            store, canonical_url=canonical_url, raw_uri=raw_uri,
-            expected_sha256=expected or actual, actual_sha256=actual,
+            store,
+            canonical_url=canonical_url,
+            raw_uri=raw_uri,
+            expected_sha256=expected or actual,
+            actual_sha256=actual,
             error=container_error,
         )
         return None, True
+    return (raw_uri, raw_path, actual, byte_count), False
+
+
+def _try_reuse_raw_artifact(
+    url: str,
+    *,
+    store: PTG2ArtifactStore,
+    canonical_url: str,
+    head: PTG2HeadMetadata,
+    started_at: float,
+    retained_raw_pin: tuple[str, int] | None = None,
+) -> tuple[PTG2RawArtifact | None, bool]:
+    """Return a verified reusable raw artifact when one matches head metadata."""
+    candidates = store.find_candidates(canonical_url)
+    _protect_reuse_candidates(store, candidates)
+    candidate, mode = _select_reuse_candidate(store, candidates, head, retained_raw_pin)
+    if candidate is None or mode is None:
+        return None, False
+    validated, is_corrupt = _validate_reuse_candidate(
+        url,
+        store=store,
+        canonical_url=canonical_url,
+        candidate=candidate,
+        retained_raw_pin=retained_raw_pin,
+    )
+    if validated is None:
+        return None, is_corrupt
+    raw_uri, raw_path, actual, byte_count = validated
     _emit_download_progress(
         url=url,
         bytes_read=byte_count,
@@ -2170,10 +2227,7 @@ def _raw_download_paths(
         )
         temporary_path = Path(private_stage_directory.name) / "artifact.part"
     else:
-        temporary_path = (
-            store.tmp_dir
-            / f"ptg2-{os.getpid()}-{datetime.datetime.now(datetime.UTC).timestamp()}.part"
-        )
+        temporary_path = store.tmp_dir / f"ptg2-{os.getpid()}-{datetime.datetime.now(datetime.UTC).timestamp()}.part"
     if keep_partials:
         protect_artifact_path(store, partial_path)
         protect_artifact_path(store, _range_sidecar_path(partial_path))
@@ -2203,15 +2257,25 @@ def _download_local_raw_artifact(
             output.write(chunk)
             if byte_count >= next_progress_bytes:
                 _emit_download_progress(
-                    url=url, bytes_read=byte_count, total_bytes=total_bytes,
-                    started_at=started_at, done=False,
+                    url=url,
+                    bytes_read=byte_count,
+                    total_bytes=total_bytes,
+                    started_at=started_at,
+                    done=False,
                 )
                 while byte_count >= next_progress_bytes:
                     next_progress_bytes += progress_interval_bytes
     _raise_for_unexpected_artifact_container(url, path)
     return (
-        digest, byte_count, head.etag, total_bytes, head.last_modified,
-        None, None, None, None,
+        digest,
+        byte_count,
+        head.etag,
+        total_bytes,
+        head.last_modified,
+        None,
+        None,
+        None,
+        None,
     )
 
 
@@ -2228,13 +2292,7 @@ async def _probe_ranged_artifact_identity(
     if (
         exact_get_evidence
         or not _env_bool(PTG2_RANGE_DOWNLOADS_ENV, True)
-        or (
-            proxy_url is None
-            and (
-                not range_total
-                or range_total < _range_download_min_bytes()
-            )
-        )
+        or (proxy_url is None and (not range_total or range_total < _range_download_min_bytes()))
     ):
         return None
     head_etag = head.etag if _is_strong_etag(head.etag) else None
@@ -2253,6 +2311,24 @@ async def _probe_ranged_artifact_identity(
     ):
         return None
     return probed_total, str(probed_etag)
+
+
+def _handle_ranged_download_failure(
+    url: str,
+    path: Path,
+    exc: Exception,
+    *,
+    proxy_url: str | None,
+    has_completed_range_download: bool,
+    policy: Any | None,
+) -> None:
+    if proxy_url is not None or (policy is not None and policy.should_skip_range_fallback(exc)):
+        if getattr(exc, "_ptg2_response_body_started", None) is None:
+            _ensure_download_body_marker(exc, int(has_completed_range_download))
+        _reset_partial_download(path)
+        raise exc
+    logger.warning("Falling back to a full PTG2 download after unsafe or failed ranges for %s: %s", url, exc)
+    _reset_partial_download(path)
 
 
 async def _try_ranged_raw_artifact(
@@ -2283,8 +2359,12 @@ async def _try_ranged_raw_artifact(
     proxy_kwargs = {"proxy_url": proxy_url} if proxy_url else {}
     try:
         await _download_raw_artifact_ranges(
-            url=url, partial_path=path, total_bytes=probed_total,
-            etag=probed_etag, max_bytes=max_bytes, started_at=started_at,
+            url=url,
+            partial_path=path,
+            total_bytes=probed_total,
+            etag=probed_etag,
+            max_bytes=max_bytes,
+            started_at=started_at,
             **_user_agent_kwargs(user_agent),
             **proxy_kwargs,
         )
@@ -2293,27 +2373,30 @@ async def _try_ranged_raw_artifact(
     except UnsafeUrlError:
         raise
     except Exception as exc:
-        if proxy_url is not None:
-            _ensure_download_body_marker(
-                exc,
-                int(has_completed_range_download),
-            )
-            _reset_partial_download(path)
-            raise
-        logger.warning(
-            "Falling back to a full PTG2 download after unsafe or failed ranges for %s: %s",
+        _handle_ranged_download_failure(
             url,
+            path,
             exc,
+            proxy_url=proxy_url,
+            has_completed_range_download=has_completed_range_download,
+            policy=active_hospital_download_policy(),
         )
-        _reset_partial_download(path)
         return None
     digest = hashlib.sha256()
-    byte_count = _hash_existing_file_into(path, digest)
-    last_modified = head.last_modified if probed_etag == head.etag else None
-    return (
-        digest, byte_count, probed_etag, probed_total, last_modified,
-        None, None, None, None,
+    byte_count = await drain_operation(
+        asyncio.to_thread(_hash_existing_file_into, path, digest),
+        preserve_cancellation=True,
     )
+    last_modified = head.last_modified if probed_etag == head.etag else None
+    return (digest, byte_count, probed_etag, probed_total, last_modified, None, None, None, None)
+
+
+def _browser_single_get_max_bytes(max_bytes: int | None, transport: _DownloadTransport) -> int | None:
+    if transport.proxy_single_get_max_bytes is None:
+        return max_bytes
+    if max_bytes is None:
+        return transport.proxy_single_get_max_bytes
+    return min(transport.proxy_single_get_max_bytes, max_bytes)
 
 
 async def _download_raw_to_path(
@@ -2327,14 +2410,13 @@ async def _download_raw_to_path(
     transport: _DownloadTransport,
     failure_digest: Any,
 ) -> _SingleGetResult:
+    """Download one raw artifact to path via local, ranged, browser, or single-GET transport."""
     is_local = str(url).startswith("file://") or (
-        not str(url).lower().startswith(("http://", "https://"))
-        and Path(url).exists()
+        not str(url).lower().startswith(("http://", "https://")) and Path(url).exists()
     )
     if is_local:
         return _download_local_raw_artifact(
-            url, path, head=head, max_bytes=max_bytes,
-            started_at=started_at, digest=failure_digest,
+            url, path, head=head, max_bytes=max_bytes, started_at=started_at, digest=failure_digest
         )
     if not transport.browser_profile:
         ranged = await _try_ranged_raw_artifact(
@@ -2350,20 +2432,23 @@ async def _download_raw_to_path(
         if ranged is not None:
             return ranged
     if transport.browser_profile or transport.proxy_url:
-        single_get_max_bytes = max_bytes
-        if transport.proxy_single_get_max_bytes is not None:
-            single_get_max_bytes = transport.proxy_single_get_max_bytes
-            if max_bytes is not None:
-                single_get_max_bytes = min(single_get_max_bytes, max_bytes)
         return await _download_raw_artifact_browser(
-            url=url, path=path, head=head, max_bytes=single_get_max_bytes,
-            started_at=started_at, browser_profile=transport.browser_profile,
+            url=url,
+            path=path,
+            head=head,
+            max_bytes=_browser_single_get_max_bytes(max_bytes, transport),
+            started_at=started_at,
+            browser_profile=transport.browser_profile,
             proxy_url=transport.proxy_url,
             user_agent=transport.user_agent,
         )
     return await _download_raw_artifact_single_get(
-        url=url, path=path, head=head, max_bytes=max_bytes,
-        started_at=started_at, allow_resume=not exact_get_evidence,
+        url=url,
+        path=path,
+        head=head,
+        max_bytes=max_bytes,
+        started_at=started_at,
+        allow_resume=not exact_get_evidence,
         **_user_agent_kwargs(transport.user_agent),
     )
 
@@ -2372,15 +2457,18 @@ def _publish_raw_download(
     store: PTG2ArtifactStore,
     path: Path,
     *,
-    result: _SingleGetResult,
+    download_result: _SingleGetResult,
     reuse_raw_artifacts: bool,
     private_stage_directory: tempfile.TemporaryDirectory[str] | None,
 ) -> tuple[Path, str, int]:
-    digest, byte_count = result[:2]
+    digest, byte_count = download_result[:2]
     raw_sha = digest.hexdigest()
     if private_stage_directory is None:
         return _publish_downloaded_raw_artifact(
-            store, path, raw_sha256=raw_sha, byte_count=byte_count,
+            store,
+            path,
+            raw_sha256=raw_sha,
+            byte_count=byte_count,
             reuse_raw_artifacts=reuse_raw_artifacts,
         )
     with _capture_streamed_artifact_stage(
@@ -2390,7 +2478,10 @@ def _publish_raw_download(
         streamed_byte_count=byte_count,
     ) as verified_stage:
         return _publish_downloaded_raw_artifact(
-            store, path, raw_sha256=raw_sha, byte_count=byte_count,
+            store,
+            path,
+            raw_sha256=raw_sha,
+            byte_count=byte_count,
             reuse_raw_artifacts=reuse_raw_artifacts,
             verified_stage=verified_stage,
         )
@@ -2492,11 +2583,7 @@ def _prepare_raw_download(
     reuse_raw_artifacts: bool,
     keep_partial_artifacts: bool | None,
 ) -> tuple[bool, Path, Path, tempfile.TemporaryDirectory[str] | None]:
-    keep_partials = (
-        _env_bool(PTG2_KEEP_PARTIAL_ENV, True)
-        if keep_partial_artifacts is None
-        else keep_partial_artifacts
-    )
+    keep_partials = _env_bool(PTG2_KEEP_PARTIAL_ENV, True) if keep_partial_artifacts is None else keep_partial_artifacts
     partial_path, temporary_path, private_directory = _raw_download_paths(
         store,
         canonical_url=canonical_url,
@@ -2521,11 +2608,29 @@ def _emit_download_started(
     )
 
 
+def _resolve_active_transport(transport: _DownloadTransport | None) -> _DownloadTransport:
+    resolved = transport or _DownloadTransport()
+    if resolved.policy is None:
+        active_policy = active_hospital_download_policy()
+        if active_policy is not None:
+            return replace(resolved, policy=active_policy)
+    return resolved
+
+
 async def _download_head_metadata(
     url: str,
     transport: _DownloadTransport,
+    *,
+    exact_get_evidence: bool = False,
+    max_bytes: int | None = None,
 ) -> PTG2HeadMetadata:
     if transport.proxy_url:
+        return PTG2HeadMetadata(url=url, supports_head=False)
+    if transport.policy is not None and transport.policy.should_skip_head(
+        exact_get_evidence=exact_get_evidence,
+        max_bytes=max_bytes,
+        range_min_bytes=_range_download_min_bytes(),
+    ):
         return PTG2HeadMetadata(url=url, supports_head=False)
     return await fetch_head_metadata(
         url,
@@ -2533,7 +2638,29 @@ async def _download_head_metadata(
     )
 
 
-def _validate_and_publish_raw_download(
+def _validate_and_publish_raw_download_sync(
+    url: str,
+    store: PTG2ArtifactStore,
+    temporary_path: Path,
+    download_result: _SingleGetResult,
+    reuse_raw_artifacts: bool,
+    private_directory: tempfile.TemporaryDirectory[str] | None,
+    should_validate_gzip: bool,
+) -> tuple[Path, str, int]:
+    if should_validate_gzip:
+        gzip_error = _gzip_integrity_error(url, temporary_path, max_bytes=None)
+        if gzip_error:
+            raise _UnexpectedArtifactContainerError(gzip_error)
+    return _publish_raw_download(
+        store,
+        temporary_path,
+        download_result=download_result,
+        reuse_raw_artifacts=reuse_raw_artifacts,
+        private_stage_directory=private_directory,
+    )
+
+
+async def _validate_and_publish_raw_download(
     url: str,
     store: PTG2ArtifactStore,
     temporary_path: Path,
@@ -2543,16 +2670,18 @@ def _validate_and_publish_raw_download(
     started_at: float,
     should_validate_gzip: bool,
 ) -> tuple[Path, str, int]:
-    if should_validate_gzip:
-        gzip_error = _gzip_integrity_error(url, temporary_path, max_bytes=None)
-        if gzip_error:
-            raise _UnexpectedArtifactContainerError(gzip_error)
-    final_path, actual_sha, actual_size = _publish_raw_download(
-        store,
-        temporary_path,
-        result=download_result,
-        reuse_raw_artifacts=reuse_raw_artifacts,
-        private_stage_directory=private_directory,
+    final_path, actual_sha, actual_size = await drain_operation(
+        asyncio.to_thread(
+            _validate_and_publish_raw_download_sync,
+            url,
+            store,
+            temporary_path,
+            download_result,
+            reuse_raw_artifacts,
+            private_directory,
+            should_validate_gzip,
+        ),
+        preserve_cancellation=True,
     )
     _emit_download_progress(
         url=url,
@@ -2562,6 +2691,76 @@ def _validate_and_publish_raw_download(
         done=True,
     )
     return final_path, actual_sha, actual_size
+
+
+@dataclass(frozen=True)
+class _LockedDownloadContext:
+    url: str
+    canonical_url: str
+    head: PTG2HeadMetadata
+    reuse_raw_artifacts: bool
+    max_bytes: int | None
+    keep_partial_artifacts: bool | None
+    exact_get_evidence: bool
+    transport: _DownloadTransport
+    started_at: float
+    should_validate_gzip: bool
+
+
+async def _execute_locked_raw_download(
+    store: PTG2ArtifactStore,
+    spec: _LockedDownloadContext,
+) -> PTG2RawArtifact:
+    keep_partials, partial_path, temporary_path, private_stage_directory = _prepare_raw_download(
+        store,
+        canonical_url=spec.canonical_url,
+        url=spec.url,
+        reuse_raw_artifacts=spec.reuse_raw_artifacts,
+        keep_partial_artifacts=spec.keep_partial_artifacts,
+    )
+    failure_digest, downloaded_byte_count = hashlib.sha256(), 0
+    _emit_download_started(spec.url, spec.head, spec.started_at)
+    try:
+        download_result = await _download_raw_to_path(
+            spec.url,
+            temporary_path,
+            head=spec.head,
+            max_bytes=spec.max_bytes,
+            started_at=spec.started_at,
+            exact_get_evidence=spec.exact_get_evidence,
+            transport=spec.transport,
+            failure_digest=failure_digest,
+        )
+        failure_digest, downloaded_byte_count = download_result[:2]
+        final_path, actual_sha, actual_size = await _validate_and_publish_raw_download(
+            spec.url,
+            store,
+            temporary_path,
+            download_result,
+            spec.reuse_raw_artifacts,
+            private_stage_directory,
+            spec.started_at,
+            spec.should_validate_gzip,
+        )
+        return _raw_artifact_from_download(
+            spec.url, spec.canonical_url, store, spec.head, download_result, final_path, actual_sha, actual_size
+        )
+    except BaseException as exc:
+        _ensure_download_body_marker(exc, downloaded_byte_count)
+        _record_partial_raw_artifact(
+            store,
+            url=spec.url,
+            canonical_url=spec.canonical_url,
+            temporary_path=temporary_path,
+            partial_path=partial_path,
+            keep_partials=keep_partials,
+            digest=failure_digest,
+            error=exc,
+        )
+        raise
+    finally:
+        if private_stage_directory is not None:
+            private_stage_directory.cleanup()
 
 
 async def _download_raw_artifact_locked(
@@ -2576,52 +2775,37 @@ async def _download_raw_artifact_locked(
     transport: _DownloadTransport | None = None,
 ) -> PTG2RawArtifact:
     """Run one raw download after this canonical URL has been serialized."""
-    transport = transport or _DownloadTransport()
-    head = await _download_head_metadata(url, transport)
+    transport = _resolve_active_transport(transport)
+    head = await _download_head_metadata(url, transport, exact_get_evidence=exact_get_evidence, max_bytes=max_bytes)
     progress_started_at = time.monotonic()
     should_validate_downloaded_gzip = _env_bool(_GZIP_VALIDATE_FRESH_ENV, False)
     if reuse_raw_artifacts:
         reused, corrupt_candidate = _try_reuse_raw_artifact(
-            url, store=store, canonical_url=canonical_url, head=head, started_at=progress_started_at,
+            url,
+            store=store,
+            canonical_url=canonical_url,
+            head=head,
+            started_at=progress_started_at,
             retained_raw_pin=transport.retained_raw_pin,
         )
         if reused is not None:
             return reused
         should_validate_downloaded_gzip |= corrupt_candidate
-    keep_partials, partial_path, temporary_path, private_stage_directory = _prepare_raw_download(
-        store, canonical_url=canonical_url, url=url,
-        reuse_raw_artifacts=reuse_raw_artifacts,
-        keep_partial_artifacts=keep_partial_artifacts,
+    return await _execute_locked_raw_download(
+        store,
+        _LockedDownloadContext(
+            url=url,
+            canonical_url=canonical_url,
+            head=head,
+            reuse_raw_artifacts=reuse_raw_artifacts,
+            max_bytes=max_bytes,
+            keep_partial_artifacts=keep_partial_artifacts,
+            exact_get_evidence=exact_get_evidence,
+            transport=transport,
+            started_at=progress_started_at,
+            should_validate_gzip=should_validate_downloaded_gzip,
+        ),
     )
-    failure_digest, downloaded_byte_count = hashlib.sha256(), 0
-    _emit_download_started(url, head, progress_started_at)
-    try:
-        download_result = await _download_raw_to_path(
-            url, temporary_path, head=head, max_bytes=max_bytes,
-            started_at=progress_started_at, exact_get_evidence=exact_get_evidence,
-            transport=transport, failure_digest=failure_digest,
-        )
-        failure_digest, downloaded_byte_count = download_result[:2]
-        final_path, actual_sha, actual_size = _validate_and_publish_raw_download(
-            url, store, temporary_path, download_result,
-            reuse_raw_artifacts, private_stage_directory,
-            progress_started_at, should_validate_downloaded_gzip,
-        )
-        return _raw_artifact_from_download(
-            url, canonical_url, store, head, download_result,
-            final_path, actual_sha, actual_size,
-        )
-    except BaseException as exc:
-        _ensure_download_body_marker(exc, downloaded_byte_count)
-        _record_partial_raw_artifact(
-            store, url=url, canonical_url=canonical_url,
-            temporary_path=temporary_path, partial_path=partial_path,
-            keep_partials=keep_partials, digest=failure_digest, error=exc,
-        )
-        raise
-    finally:
-        if private_stage_directory is not None:
-            private_stage_directory.cleanup()
 
 
 async def materialize_json_source(
@@ -2677,23 +2861,15 @@ def _reusable_logical_candidate(
     raw_artifact: PTG2RawArtifact,
     candidate_by_name: Mapping[str, Any],
 ) -> PTG2LogicalArtifact | None:
-    logical_uri = (
-        candidate_by_name.get("logical_storage_uri")
-        or candidate_by_name.get("storage_uri")
-    )
-    logical_sha256 = str(
-        candidate_by_name.get("logical_sha256") or ""
-    )
-    if (
-        not logical_uri
-        or re.fullmatch(r"[0-9a-f]{64}", logical_sha256) is None
-    ):
+    logical_uri = candidate_by_name.get("logical_storage_uri") or candidate_by_name.get("storage_uri")
+    logical_sha256 = str(candidate_by_name.get("logical_sha256") or "")
+    if not logical_uri or re.fullmatch(r"[0-9a-f]{64}", logical_sha256) is None:
         return None
     logical_path = store.path_from_uri(str(logical_uri))
     try:
         expected_size = int(candidate_by_name.get("byte_count"))
         is_size_matching = logical_path.stat().st_size == expected_size
-    except (OSError, TypeError, ValueError):
+    except OSError, TypeError, ValueError:
         return None
     try:
         is_protected = is_size_matching and protect_existing_artifact(
@@ -2742,9 +2918,7 @@ def _materialize_retained_logical_artifact(
             raw_artifact.raw_path,
             output_dir=temporary_dir,
         )
-        final_path = (
-            logical_dir / f"{staged_artifact.logical_sha256}.json"
-        )
+        final_path = logical_dir / f"{staged_artifact.logical_sha256}.json"
         if reuse_retained_logical_artifacts:
             publish_artifact_file(
                 store,
@@ -2801,9 +2975,7 @@ async def _retained_logical_artifact(
         raw_artifact.raw_sha256,
     ):
         logical_candidates = (
-            reversed(store.find_logical_candidates(raw_artifact.raw_sha256))
-            if reuse_retained_logical_artifacts
-            else ()
+            reversed(store.find_logical_candidates(raw_artifact.raw_sha256)) if reuse_retained_logical_artifacts else ()
         )
         for candidate_by_name in logical_candidates:
             reusable_artifact = _reusable_logical_candidate(
@@ -2817,9 +2989,7 @@ async def _retained_logical_artifact(
             store,
             raw_artifact,
             logical_dir,
-            reuse_retained_logical_artifacts=(
-                reuse_retained_logical_artifacts
-            ),
+            reuse_retained_logical_artifacts=(reuse_retained_logical_artifacts),
         )
 
 
@@ -2884,14 +3054,9 @@ def _download_failure(
     error: Exception,
 ) -> PTG2DownloadedJob:
     is_private_source = bool(job.get("_ptg_progress_private"))
-    if (
-        not is_private_source
-        and not isinstance(job.get("_frozen_rate_file"), dict)
-    ):
+    if not is_private_source and not isinstance(job.get("_frozen_rate_file"), dict):
         return PTG2DownloadedJob(job=job, error=str(error))
-    safe_label = str(
-        job.get("_ptg_progress_label") or "protected-source"
-    )[:128]
+    safe_label = str(job.get("_ptg_progress_label") or "protected-source")[:128]
     return PTG2DownloadedJob(
         job=job,
         error=f"{safe_label} acquisition failed ({type(error).__name__})",
@@ -2907,8 +3072,10 @@ async def _download_job_raw_artifact(
 ) -> PTG2RawArtifact:
     """Carry validated frozen byte pins into the shared request path."""
     options_by_name = dict(
-        store=store, reuse_raw_artifacts=reuse_raw_artifacts,
-        max_bytes=max_bytes, keep_partial_artifacts=keep_partial_artifacts,
+        store=store,
+        reuse_raw_artifacts=reuse_raw_artifacts,
+        max_bytes=max_bytes,
+        keep_partial_artifacts=keep_partial_artifacts,
     )
     descriptor_by_field = job.get("_frozen_rate_file")
     if not isinstance(descriptor_by_field, dict):
@@ -2917,7 +3084,9 @@ async def _download_job_raw_artifact(
     # not authorize replay of a completed cached artifact.
     raw_pin = (descriptor_by_field["raw_sha256"], descriptor_by_field["content_length"])
     return await _download_raw_request(
-        job["url"], **options_by_name, exact_get_evidence=True,
+        job["url"],
+        **options_by_name,
+        exact_get_evidence=True,
         transport=_DownloadTransport(retained_raw_pin=raw_pin),
     )
 
@@ -2936,7 +3105,11 @@ async def _download_ptg_job_artifact(
         store = PTG2ArtifactStore()
         frozen_descriptor = job.get("_frozen_rate_file")
         raw_artifact = await _download_job_raw_artifact(
-            job, store, reuse_raw_artifacts, max_bytes, keep_partial_artifacts,
+            job,
+            store,
+            reuse_raw_artifacts,
+            max_bytes,
+            keep_partial_artifacts,
         )
         _observe_raw_artifact_stage(artifact_stage_observer, raw_artifact)
         logical_artifact = (
@@ -2964,7 +3137,7 @@ async def _download_ptg_job_artifact(
             logical_artifact,
         )
         return PTG2DownloadedJob(job=job, raw_artifact=raw_artifact, logical_artifact=logical_artifact)
-    except (PTG2ArtifactStageFreshnessError, FrozenRateFileMismatchError):
+    except PTG2ArtifactStageFreshnessError, FrozenRateFileMismatchError:
         raise
     except Exception as exc:
         return _download_failure(job, exc)
@@ -3012,40 +3185,27 @@ class _DownloadQueueState:
         scheduled_job_index: int,
     ) -> dict[str, Any]:
         job_index = (
-            _progress_job_index(dict(job_by_name))
-            if "_ptg_progress_index" in job_by_name
-            else scheduled_job_index
+            _progress_job_index(dict(job_by_name)) if "_ptg_progress_index" in job_by_name else scheduled_job_index
         )
         job_total = max(
             _progress_job_total(dict(job_by_name), self.job_count),
             1,
         )
-        has_single_progress_span = (
-            self.job_count == 1
-            and self.progress_end_pct > self.progress_start_pct
-        )
-        is_private_source = bool(
-            job_by_name.get("_ptg_progress_private")
-        )
+        has_single_progress_span = self.job_count == 1 and self.progress_end_pct > self.progress_start_pct
+        is_private_source = bool(job_by_name.get("_ptg_progress_private"))
         return {
             **self.base_live_progress_context,
             "overall_progress_start_pct": self.progress_start_pct,
             "overall_progress_end_pct": (
-                self.progress_end_pct
-                if has_single_progress_span
-                else self.progress_start_pct
+                self.progress_end_pct if has_single_progress_span else self.progress_start_pct
             ),
-            "run_progress_hold_pct": (
-                None if has_single_progress_span else self.progress_start_pct
-            ),
+            "run_progress_hold_pct": (None if has_single_progress_span else self.progress_start_pct),
             "file_index": job_index + 1,
             "file_count": job_total,
             "file_name": (
                 str(job_by_name.get("_ptg_progress_label") or "")
                 if is_private_source
-                else _safe_download_label(
-                    str(job_by_name.get("url") or "")
-                )
+                else _safe_download_label(str(job_by_name.get("url") or ""))
             ),
             "private_source": is_private_source,
         }
@@ -3070,9 +3230,7 @@ class _DownloadQueueState:
                 "artifact_lease_id": self.artifact_lease_id,
             }
             if self.artifact_stage_observer is not None:
-                download_options_by_name["artifact_stage_observer"] = (
-                    self.artifact_stage_observer
-                )
+                download_options_by_name["artifact_stage_observer"] = self.artifact_stage_observer
             self.pending_tasks.add(
                 asyncio.wrap_future(
                     self.executor.submit(

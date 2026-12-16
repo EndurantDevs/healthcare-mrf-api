@@ -536,12 +536,13 @@ async def _run_import(
         await collector.sweep(ctx, task)
         await raise_if_cancelled(ctx, task)
         _progress(run_id, "locators", 0, total, "checking hospital MRF locators")
+        locator_concurrency = _runtime.configured_locator_concurrency()
 
         async def _fetch_locator(item: Any) -> Any:
-            async with _hospital_resource_slot(store, "fetch", fetch_slots):
+            async with _hospital_resource_slot(store, "locator", locator_concurrency):
                 return await _fetch_transient_locator(item, store, lease_owner)
 
-        locator_results = await _bounded(locator_groups, fetches, _fetch_locator)
+        locator_results = await _bounded(locator_groups, locator_concurrency, _fetch_locator)
         attempts_by_url, active, failed = await _resolve_attempts(
             locator_results, run_attempts, lease_owner, lease_seconds
         )

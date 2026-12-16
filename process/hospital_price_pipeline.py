@@ -6,24 +6,112 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
+from urllib.parse import urlsplit
 
 from process.formulary_fhir.async_safety import drain_operation
 from process.hospital_hpt_locator import hospital_mrf_selector
 from process.ptg_parts.canonical import canonicalize_url
 
+DEFAULT_MAX_FETCHES_PER_HOST = 2
+
+
+def _source_host(url: str) -> str:
+    return (urlsplit(str(url or "").strip()).hostname or "").lower()
+
+
+def _grouped_host_queues(
+    items: Iterable[tuple[str, Any]],
+) -> dict[str, deque[tuple[str, Any]]]:
+    by_host: dict[str, deque[tuple[str, Any]]] = {}
+    for url, attempts in items:
+        by_host.setdefault(_source_host(url), deque()).append((url, attempts))
+    return by_host
+
+
+def _interleave_by_host(
+    items: Iterable[tuple[str, list[Any]]],
+) -> list[tuple[str, list[Any]]]:
+    by_host = _grouped_host_queues(items)
+    ordered_jobs: list[tuple[str, list[Any]]] = []
+    while by_host:
+        for host in tuple(by_host):
+            host_jobs = by_host[host]
+            ordered_jobs.append(host_jobs.popleft())
+            if not host_jobs:
+                del by_host[host]
+    return ordered_jobs
+
 
 def ordered_source_jobs(
     attempts_by_url: dict[str, list[Any]],
 ) -> list[tuple[str, list[Any]]]:
-    """Put expiring canonical variants before stable source URLs."""
+    """Put expiring canonical variants first and interleave jobs across hosts."""
 
-    return sorted(
-        attempts_by_url.items(),
-        key=lambda source_job: canonicalize_url(source_job[0]) == source_job[0],
-    )
+    expiring_jobs = [(url, attempts) for url, attempts in attempts_by_url.items() if canonicalize_url(url) != url]
+    stable_jobs = [(url, attempts) for url, attempts in attempts_by_url.items() if canonicalize_url(url) == url]
+    return [*_interleave_by_host(expiring_jobs), *_interleave_by_host(stable_jobs)]
+
+
+class _HostFairSourceQueue:
+    """Round-robin source queue capping active HTTP downloads per hostname."""
+
+    def __init__(
+        self,
+        attempts_by_url: dict[str, list[Any]],
+        *,
+        max_per_host: int = DEFAULT_MAX_FETCHES_PER_HOST,
+    ) -> None:
+        self._tiers = (
+            _grouped_host_queues(
+                (url, tuple(attempts)) for url, attempts in attempts_by_url.items() if canonicalize_url(url) != url
+            ),
+            _grouped_host_queues(
+                (url, tuple(attempts)) for url, attempts in attempts_by_url.items() if canonicalize_url(url) == url
+            ),
+        )
+        self._pending = len(attempts_by_url)
+        self._max_per_host = max(max_per_host, 1)
+        self._active_by_host: dict[str, int] = {}
+        self._changed = asyncio.Event()
+
+    def _pop_next_job(self) -> tuple[str, tuple[Any, ...]] | None:
+        for tier in self._tiers:
+            for host in tuple(tier):
+                if self._active_by_host.get(host, 0) >= self._max_per_host:
+                    continue
+                host_jobs = tier.pop(host)
+                source_job = host_jobs.popleft()
+                if host_jobs:
+                    tier[host] = host_jobs
+                self._active_by_host[host] = self._active_by_host.get(host, 0) + 1
+                self._pending -= 1
+                return source_job
+        return None
+
+    async def get(self) -> tuple[str, tuple[Any, ...]] | None:
+        """Return the next runnable source job or None once all jobs are dispatched."""
+
+        while self._pending > 0:
+            source_job = self._pop_next_job()
+            if source_job is not None:
+                return source_job
+            self._changed.clear()
+            await self._changed.wait()
+        return None
+
+    def release(self, host: str) -> None:
+        """Release one active download slot for host and wake waiting workers."""
+
+        remaining = self._active_by_host.get(host, 0) - 1
+        if remaining > 0:
+            self._active_by_host[host] = remaining
+        else:
+            self._active_by_host.pop(host, None)
+        self._changed.set()
 
 
 async def refreshed_locator_candidates(
@@ -71,18 +159,118 @@ async def refreshed_locator_candidates(
     }
 
 
-async def _queue_download(downloads: asyncio.Queue[Any], downloaded_source: Any) -> None:
+async def _queue_download(
+    downloads: asyncio.Queue[Any],
+    downloaded_source: Any,
+    *,
+    wait_for_acknowledgement: bool = True,
+) -> None:
     acknowledgement = asyncio.get_running_loop().create_future()
+    await downloads.put((downloaded_source, acknowledgement))
+    if not wait_for_acknowledgement:
+        return
 
     async def _wait_for_acknowledgement() -> None:
         await acknowledgement
 
-    await downloads.put((downloaded_source, acknowledgement))
     await drain_operation(_wait_for_acknowledgement(), preserve_cancellation=True)
 
 
+async def _download_with_auth_refresh(
+    source_job: tuple[str, tuple[Any, ...]],
+    source_store: Any,
+    downloads: asyncio.Queue[Any],
+    download_once: Any,
+    operations: SimpleNamespace,
+) -> Any:
+    downloaded_source = await download_once(source_job)
+    if downloaded_source.raw is not None or not downloaded_source.auth_refresh_required:
+        return downloaded_source
+    refreshed_job = await operations.refreshed_source_job(source_job, source_store)
+    if refreshed_job is None:
+        return downloaded_source
+    refreshed_attempt_ids = {attempt.attempt_id for attempt in refreshed_job[1]}
+    unresolved_attempts = tuple(
+        attempt for attempt in downloaded_source.attempts if attempt.attempt_id not in refreshed_attempt_ids
+    )
+    if unresolved_attempts:
+        await _queue_download(
+            downloads,
+            replace(
+                downloaded_source,
+                attempts=unresolved_attempts,
+                auth_refresh_required=False,
+            ),
+        )
+    return await download_once(refreshed_job, exact_url_only=True)
+
+
+class _HostPermit:
+    """Idempotent single-use release guard for one host download permit."""
+
+    def __init__(self, release_callback: Any, host: str) -> None:
+        self._release_callback = release_callback
+        self._host = host
+        self._is_released = False
+
+    def release(self) -> None:
+        """Release the host permit once if a callback is configured."""
+
+        if self._release_callback is not None and not self._is_released:
+            self._is_released = True
+            self._release_callback(self._host)
+
+
+async def _run_one_source_job(
+    source_job: tuple[str, tuple[Any, ...]],
+    downloads: asyncio.Queue[Any],
+    store: Any,
+    owner: str,
+    max_raw_bytes: int,
+    required_free_bytes: int,
+    operations: SimpleNamespace,
+    host_permit: _HostPermit,
+) -> Any:
+    failed_downloads: list[Any] = []
+    with operations.artifact_cleanup() as resources:
+        source_root = resources.enter_context(
+            tempfile.TemporaryDirectory(prefix=operations.source_prefix, dir=store.tmp_dir)
+        )
+        source_store = operations.store_factory(source_root)
+        with operations.artifact_lease_context(owner=owner, store=source_store) as lease:
+
+            async def _download(job, **kwargs):
+                async with operations.disk_write(store, required_free_bytes):
+                    result = await operations.download_source(job, source_store, max_raw_bytes, **kwargs)
+                    if result.raw is not None:
+                        resources.enter_context(
+                            operations.account_artifact(result.raw, getattr(result.raw, "byte_count", 0))
+                        )
+                    return result
+
+            async def _download_and_wait() -> None:
+                async with operations.resource_slot(store):
+                    try:
+                        downloaded_source = await _download_with_auth_refresh(
+                            source_job,
+                            source_store,
+                            downloads,
+                            _download,
+                            operations,
+                        )
+                    finally:
+                        host_permit.release()
+                    if downloaded_source.raw is None:
+                        failed_downloads.append(downloaded_source)
+                        return
+                    await _queue_download(downloads, downloaded_source)
+
+            await operations.guard_artifact_lease(lease, _download_and_wait())
+    return failed_downloads[0] if failed_downloads else None
+
+
 async def download_worker(
-    source_jobs: asyncio.Queue[Any],
+    source_jobs: Any,
     downloads: asyncio.Queue[Any],
     store: Any,
     owner: str,
@@ -92,51 +280,31 @@ async def download_worker(
 ) -> None:
     """Download sources while retaining each private lease through consumption."""
 
+    release_callback = getattr(source_jobs, "release", None)
     while True:
         source_job = await source_jobs.get()
         if source_job is None:
             return
-        with operations.artifact_cleanup() as resources:
-            source_root = resources.enter_context(
-                tempfile.TemporaryDirectory(prefix=operations.source_prefix, dir=store.tmp_dir)
+        host_permit = _HostPermit(release_callback, _source_host(source_job[0]))
+        try:
+            failed_download = await _run_one_source_job(
+                source_job,
+                downloads,
+                store,
+                owner,
+                max_raw_bytes,
+                required_free_bytes,
+                operations,
+                host_permit,
             )
-            source_store = operations.store_factory(source_root)
-            with operations.artifact_lease_context(owner=owner, store=source_store) as lease:
-
-                async def _download(job, **kwargs):
-                    async with operations.disk_write(store, required_free_bytes):
-                        result = await operations.download_source(job, source_store, max_raw_bytes, **kwargs)
-                        if result.raw is not None:
-                            resources.enter_context(
-                                operations.account_artifact(result.raw, getattr(result.raw, "byte_count", 0))
-                            )
-                        return result
-
-                async def _download_and_wait() -> None:
-                    async with operations.resource_slot(store):
-                        downloaded_source = await _download(source_job)
-                        if downloaded_source.raw is None and downloaded_source.auth_refresh_required:
-                            refreshed_job = await operations.refreshed_source_job(source_job, source_store)
-                            if refreshed_job is not None:
-                                refreshed_attempt_ids = {attempt.attempt_id for attempt in refreshed_job[1]}
-                                unresolved_attempts = tuple(
-                                    attempt
-                                    for attempt in downloaded_source.attempts
-                                    if attempt.attempt_id not in refreshed_attempt_ids
-                                )
-                                if unresolved_attempts:
-                                    await _queue_download(
-                                        downloads,
-                                        replace(
-                                            downloaded_source,
-                                            attempts=unresolved_attempts,
-                                            auth_refresh_required=False,
-                                        ),
-                                    )
-                                downloaded_source = await _download(refreshed_job, exact_url_only=True)
-                        await _queue_download(downloads, downloaded_source)
-
-                await operations.guard_artifact_lease(lease, _download_and_wait())
+        finally:
+            host_permit.release()
+        if failed_download is not None:
+            await _queue_download(
+                downloads,
+                failed_download,
+                wait_for_acknowledgement=False,
+            )
 
 
 def _acknowledge(acknowledgement: asyncio.Future[None]) -> None:
@@ -255,14 +423,9 @@ def acknowledge_queued_downloads(downloads: asyncio.Queue[Any]) -> None:
 
 def _source_job_queue(
     attempts_by_url: dict[str, list[Any]],
-    fetch_count: int,
-) -> asyncio.Queue[Any]:
-    source_jobs: asyncio.Queue[Any] = asyncio.Queue()
-    for url, attempts in ordered_source_jobs(attempts_by_url):
-        source_jobs.put_nowait((url, tuple(attempts)))
-    for _unused in range(fetch_count):
-        source_jobs.put_nowait(None)
-    return source_jobs
+    _fetch_count: int,
+) -> _HostFairSourceQueue:
+    return _HostFairSourceQueue(attempts_by_url)
 
 
 async def _join_pipeline(
