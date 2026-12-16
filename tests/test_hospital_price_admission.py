@@ -24,8 +24,7 @@ class _SharedExclusiveLock:
     async def acquire(self, *, shared: bool) -> None:
         async with self.condition:
             await self.condition.wait_for(
-                lambda: not self.has_exclusive_holder
-                and (shared or self.shared_holders == 0)
+                lambda: not self.has_exclusive_holder and (shared or self.shared_holders == 0)
             )
             if shared:
                 self.shared_holders += 1
@@ -50,9 +49,7 @@ class _HospitalAdmissionConnection:
         lock_key = str(params["lock_key"])
         is_shared = "pg_advisory_xact_lock_shared" in str(statement)
         self.database.events.append(("lock_wait", lock_key, is_shared))
-        await self.database.lock_by_key.setdefault(
-            lock_key, _SharedExclusiveLock()
-        ).acquire(shared=is_shared)
+        await self.database.lock_by_key.setdefault(lock_key, _SharedExclusiveLock()).acquire(shared=is_shared)
         self.held_locks.append((lock_key, is_shared))
         self.database.events.append(("lock_acquired", lock_key, is_shared))
 
@@ -90,9 +87,7 @@ class _HospitalAdmissionDb:
         self.events.append(("execute", statement))
 
 
-def _hospital_run(
-    run_id: str, params: dict[str, Any], *, idempotency_key: str | None = None
-) -> dict[str, Any]:
+def _hospital_run(run_id: str, params: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
     return {
         "run_id": run_id,
         "importer": "hospital-prices",
@@ -108,11 +103,7 @@ def _hospital_request(
     *,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    params = (
-        {"hospital_ids": hospital_ids}
-        if hospital_ids is not None
-        else {"all_hospitals": True}
-    )
+    params = {"hospital_ids": hospital_ids} if hospital_ids is not None else {"all_hospitals": True}
     return {
         "run_id": run_id,
         "importer": "hospital-prices",
@@ -143,8 +134,7 @@ def _install_hospital_admission(monkeypatch, database: _HospitalAdmissionDb) -> 
         return [
             run
             for run in database.runs
-            if run.get("importer") == importer
-            and run.get("status") in control_imports.ACTIVE_STATUSES
+            if run.get("importer") == importer and run.get("status") in control_imports.ACTIVE_STATUSES
         ]
 
     async def reject_outside_transaction(*_args, **_kwargs):
@@ -169,9 +159,7 @@ def _install_hospital_admission(monkeypatch, database: _HospitalAdmissionDb) -> 
     )
     monkeypatch.setattr(control_imports, "_active_idempotency_run", active_idempotency)
     monkeypatch.setattr(control_imports, "_active_importer_runs", active_hospital_runs)
-    monkeypatch.setattr(
-        control_imports, "_idempotent_import_run", reject_outside_transaction
-    )
+    monkeypatch.setattr(control_imports, "_idempotent_import_run", reject_outside_transaction)
     monkeypatch.setattr(
         control_imports,
         "find_earliest_active_run_by_importer",
@@ -191,10 +179,7 @@ def _install_hospital_admission(monkeypatch, database: _HospitalAdmissionDb) -> 
 )
 def test_hospital_scope_overlap_matrix(requested, active, blocked):
     active_run = _hospital_run("run-active", active)
-    assert (
-        control_imports._hospital_price_blocking_run(requested, [active_run])
-        is active_run
-    ) is blocked
+    assert (control_imports._hospital_price_blocking_run(requested, [active_run]) is active_run) is blocked
 
 
 def test_hospital_exact_replay_requires_the_same_canonical_scope():
@@ -218,57 +203,45 @@ def test_reviewed_aliases_share_admission_and_replay_scope(monkeypatch):
             )
         raise ValueError("unknown hospital")
 
-    monkeypatch.setattr(
-        control_imports, "selected_hospital_hpt_registry", expanded_registry
-    )
-    monkeypatch.setattr(
-        control_imports, "hospital_price_artifact_store", lambda: object()
-    )
+    monkeypatch.setattr(control_imports, "selected_hospital_hpt_registry", expanded_registry)
+    monkeypatch.setattr(control_imports, "hospital_price_artifact_store", lambda: object())
     monkeypatch.setattr(control_imports, "locator_groups", lambda _hospitals: ())
-    monkeypatch.setattr(
-        control_imports, "configured_resource_limits", lambda *_args: None
-    )
-    canonical_params = control_imports._validate_hospital_price_admission(
-        {"hospital_id": "hospital-canonical"}
-    )
-    alias_params = control_imports._validate_hospital_price_admission(
-        {"hospital_id": "hospital-alias"}
-    )
+    monkeypatch.setattr(control_imports, "configured_resource_limits", lambda *_args: None)
+    canonical_params = control_imports._validate_hospital_price_admission({"hospital_id": "hospital-canonical"})
+    alias_params = control_imports._validate_hospital_price_admission({"hospital_id": "hospital-alias"})
     active = _hospital_run("run-active", alias_params)
 
-    assert control_imports._hospital_price_blocking_run(
-        canonical_params, [active]
-    ) is active
-    assert control_imports._is_exact_hospital_price_replay(
-        {"params": canonical_params}, active
-    )
+    assert control_imports._hospital_price_blocking_run(canonical_params, [active]) is active
+    assert control_imports._is_exact_hospital_price_replay({"params": canonical_params}, active)
 
 
 @pytest.mark.asyncio
 async def test_hospital_admission_replays_only_the_exact_idempotent_scope(monkeypatch):
     active_run = _hospital_run(
-        "run-active", {"hospital_ids": ["hospital-a", "hospital-b"]},
+        "run-active",
+        {"hospital_ids": ["hospital-a", "hospital-b"]},
         idempotency_key="same-request",
     )
     database = _HospitalAdmissionDb((active_run,))
     _install_hospital_admission(monkeypatch, database)
     replayed, created = await control_imports.create_import_run(
-        _hospital_request("run-replay", ["hospital-b", "hospital-a"],
-                          idempotency_key="same-request")
+        _hospital_request("run-replay", ["hospital-b", "hospital-a"], idempotency_key="same-request")
     )
     assert created is False and replayed["run_id"] == "run-active"
     with pytest.raises(ValueError, match="idempotency key belongs to a different"):
         await control_imports.create_import_run(
-            _hospital_request("run-different", ["hospital-c"],
-                              idempotency_key="same-request")
+            _hospital_request("run-different", ["hospital-c"], idempotency_key="same-request")
         )
 
 
 @pytest.mark.asyncio
 async def test_hospital_admission_ignores_other_importer_families(monkeypatch):
     other_run_map = {
-        "run_id": "run-npi", "importer": "npi", "status": "running",
-        "params": {}, "idempotency_key": "npi-request",
+        "run_id": "run-npi",
+        "importer": "npi",
+        "status": "running",
+        "params": {},
+        "idempotency_key": "npi-request",
     }
     database = _HospitalAdmissionDb((other_run_map,))
     _install_hospital_admission(monkeypatch, database)
@@ -287,13 +260,15 @@ async def test_same_hospital_admission_race_has_one_winner(monkeypatch):
     database = _HospitalAdmissionDb()
     _install_hospital_admission(monkeypatch, database)
     admissions = await asyncio.wait_for(
-        asyncio.gather(*(
-            control_imports.create_import_run(
-                _hospital_request(f"run-{suffix}", ["hospital-a"],
-                                  idempotency_key="same-request")
+        asyncio.gather(
+            *(
+                control_imports.create_import_run(
+                    _hospital_request(f"run-{suffix}", ["hospital-a"], idempotency_key="same-request")
+                )
+                for suffix in ("a", "b")
             )
-            for suffix in ("a", "b")
-        )), timeout=1,
+        ),
+        timeout=1,
     )
     winner = next(run for run, created in admissions if created)
     assert [created for _run, created in admissions].count(True) == 1
@@ -307,13 +282,15 @@ async def test_disjoint_hospital_admissions_compare_and_insert_concurrently(monk
     database.comparison_barrier = asyncio.Barrier(2)
     _install_hospital_admission(monkeypatch, database)
     admissions = await asyncio.wait_for(
-        asyncio.gather(*(
-            control_imports.create_import_run(
-                _hospital_request(f"run-{suffix}", [f"hospital-{suffix}"],
-                                  idempotency_key=f"request-{suffix}")
+        asyncio.gather(
+            *(
+                control_imports.create_import_run(
+                    _hospital_request(f"run-{suffix}", [f"hospital-{suffix}"], idempotency_key=f"request-{suffix}")
+                )
+                for suffix in ("a", "b")
             )
-            for suffix in ("a", "b")
-        )), timeout=1,
+        ),
+        timeout=1,
     )
     assert all(created for _run, created in admissions)
     assert {run["run_id"] for run, _created in admissions} == {"run-a", "run-b"}
@@ -324,19 +301,35 @@ async def test_all_hospital_admission_waits_for_selected_transaction(monkeypatch
     database = _HospitalAdmissionDb()
     database.pause_insert = True
     _install_hospital_admission(monkeypatch, database)
-    selected = asyncio.create_task(control_imports.create_import_run(
-        _hospital_request("run-selected", ["hospital-a"])
-    ))
+    selected = asyncio.create_task(control_imports.create_import_run(_hospital_request("run-selected", ["hospital-a"])))
     await asyncio.wait_for(database.insert_started.wait(), timeout=1)
-    all_hospitals = asyncio.create_task(control_imports.create_import_run(
-        _hospital_request("run-all")
-    ))
+    all_hospitals = asyncio.create_task(control_imports.create_import_run(_hospital_request("run-all")))
     await asyncio.sleep(0)
     assert not all_hospitals.done()
     database.allow_insert_exit.set()
-    selected_result, all_result = await asyncio.wait_for(
-        asyncio.gather(selected, all_hospitals), timeout=1
-    )
+    selected_result, all_result = await asyncio.wait_for(asyncio.gather(selected, all_hospitals), timeout=1)
     assert selected_result[1] is True
     assert all_result[0]["run_id"] == selected_result[0]["run_id"]
     assert all_result[1] is False
+
+
+@pytest.mark.asyncio
+async def test_large_hospital_batch_escalates_to_single_exclusive_admission_lock(monkeypatch):
+    """Avoid exhausting PostgreSQL max_locks_per_transaction on large hospital_ids batches."""
+
+    database = _HospitalAdmissionDb()
+    _install_hospital_admission(monkeypatch, database)
+    large_batch_ids = [
+        f"hospital-{index:06d}" for index in range(control_imports._MAX_PER_HOSPITAL_ADMISSION_LOCKS + 1)
+    ]
+    admitted, created = await control_imports.create_import_run(_hospital_request("run-large-batch", large_batch_ids))
+    assert created is True
+    assert admitted["run_id"] == "run-large-batch"
+    acquired_locks = [event for event in database.events if event[0] == "lock_acquired"]
+    assert acquired_locks == [("lock_acquired", control_imports._HOSPITAL_PRICE_ADMISSION_LOCK_KEY, False)]
+
+    overlapping, overlapping_created = await control_imports.create_import_run(
+        _hospital_request("run-overlap", [large_batch_ids[0]])
+    )
+    assert overlapping_created is False
+    assert overlapping["run_id"] == "run-large-batch"

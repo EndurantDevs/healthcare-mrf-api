@@ -13,9 +13,11 @@ impl CmsProfile {
     fn parse_json(version: &str) -> io::Result<Self> {
         match version {
             "2.2.0" | "2.2.1" => Ok(Self::V2),
-            HOSPITAL_MRF_SCHEMA_VERSION => Ok(Self::V3),
+            // Some producers label V3-shaped JSON files as 3.0.
+            // The existing V3 field and row checks still reject incompatible shapes.
+            "3.0" | HOSPITAL_MRF_SCHEMA_VERSION => Ok(Self::V3),
             _ => Err(invalid(format!(
-                "unsupported CMS JSON version {version:?}; expected 2.2.0, 2.2.1, or 3.0.0"
+                "unsupported CMS JSON version {version:?}; expected 2.2.0, 2.2.1, 3.0.0, or producer-compatible 3.0"
             ))),
         }
     }
@@ -25,11 +27,11 @@ impl CmsProfile {
             "1" | "1.0.0" | "2" | "2.0.0" | "2.2.0" | "2.2.1" => {
                 Ok(Self::V2)
             }
-            // Some producers label V3-shaped CSV files as 3, 3.0.1, or 4.0.0.
+            // Some producers label V3-shaped CSV files as 3, 3.0, 3.0.1, or 4.0.0.
             // The existing V3 header and row checks still reject incompatible shapes.
-            "3" | HOSPITAL_MRF_SCHEMA_VERSION | "3.0.1" | "4.0.0" => Ok(Self::V3),
+            "3" | "3.0" | HOSPITAL_MRF_SCHEMA_VERSION | "3.0.1" | "4.0.0" => Ok(Self::V3),
             _ => Err(invalid(format!(
-                "unsupported CMS CSV version {version:?}; expected 1, 1.0.0, 2, 2.0.0, 2.2.0, 2.2.1, 3.0.0, or producer-compatible 3, 3.0.1, or 4.0.0"
+                "unsupported CMS CSV version {version:?}; expected 1, 1.0.0, 2, 2.0.0, 2.2.0, 2.2.1, 3.0.0, or producer-compatible 3, 3.0, 3.0.1, or 4.0.0"
             ))),
         }
     }
