@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import uuid
 from pathlib import Path
@@ -12,7 +13,6 @@ import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-from db.models.hospital_price_header import HospitalPriceVersion
 from support.hospital_price_native_validation import (
     HOSPITAL_MRF_PACKED_V7_PARSER_CONTRACT_SHA256,
     HOSPITAL_MRF_PARSER_CONTRACT_SHA256,
@@ -41,12 +41,10 @@ def test_csv_v3_label_migration_is_current_parser_only() -> None:
     assert migration.revision == "20260917100000_hospital_price_csv_v3_label"
     assert migration.down_revision == "20260914120000_custom_import_v1_schema"
     _, statement = migration._upgrade_statements()
-    model_shape = next(
-        str(constraint.sqltext)
-        for constraint in HospitalPriceVersion.__table__.constraints
-        if constraint.name == "hospital_price_version_shape_check"
+    migration_check = statement.split(" CHECK (", 1)[1][:-2]
+    assert hashlib.sha256(migration_check.encode()).hexdigest() == (
+        "1694c8727236f3376ed1aab5b1c2733259ae614a46d974a71c59c79870899427"
     )
-    assert statement.endswith(f"CHECK ({model_shape});")
     exact_branch = (
         f"parser_contract_sha256 = '{HOSPITAL_MRF_PARSER_CONTRACT_SHA256}' "
         "AND template_version = '3' AND npi_count > 0 "

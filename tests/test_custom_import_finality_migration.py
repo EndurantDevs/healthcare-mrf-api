@@ -145,6 +145,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261215010000_grant_ptg_code_dict_privileges",
     "20261215120000_replay_address_canon_v7_compound_units",
     "20261216120000_replay_address_canon_v8_subpremise_cleanup",
+    "20261216190000_hospital_price_v3_0_label",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

@@ -13,94 +13,111 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
 HOSPITAL_MRF_LEGACY_SCHEMA_REVISION = "hospital-mrf-packed-blocks-v1"
 HOSPITAL_MRF_LEGACY_SUMMARY_CONTRACT = "hospital-mrf-copy-v3-packed-v1"
 HOSPITAL_MRF_LEGACY_PARSER_CONTRACT = (
-    f"{HOSPITAL_MRF_LEGACY_SUMMARY_CONTRACT}-resource-bounded:"
-    f"{HOSPITAL_MRF_LEGACY_SCHEMA_REVISION}"
+    f"{HOSPITAL_MRF_LEGACY_SUMMARY_CONTRACT}-resource-bounded:{HOSPITAL_MRF_LEGACY_SCHEMA_REVISION}"
 )
 HOSPITAL_MRF_LEGACY_PARSER_CONTRACT_SHA256 = hashlib.sha256(
     HOSPITAL_MRF_LEGACY_PARSER_CONTRACT.encode("ascii")
 ).hexdigest()
 HOSPITAL_MRF_PACKED_V2_PARSER_CONTRACT_SHA256 = hashlib.sha256(
-    b"hospital-mrf-copy-v3-packed-v2-resource-bounded:"
-    b"hospital-mrf-packed-blocks-v2"
+    b"hospital-mrf-copy-v3-packed-v2-resource-bounded:hospital-mrf-packed-blocks-v2"
 ).hexdigest()
 HOSPITAL_MRF_PACKED_V3_PARSER_CONTRACT_SHA256 = hashlib.sha256(
-    b"hospital-mrf-copy-v2-v3-packed-v3-resource-bounded:"
-    b"hospital-mrf-packed-blocks-v3"
+    b"hospital-mrf-copy-v2-v3-packed-v3-resource-bounded:hospital-mrf-packed-blocks-v3"
 ).hexdigest()
 HOSPITAL_MRF_PACKED_V4_PARSER_CONTRACT_SHA256 = hashlib.sha256(
-    b"hospital-mrf-copy-v2-v3-packed-v4-resource-bounded:"
-    b"hospital-mrf-packed-blocks-v3"
+    b"hospital-mrf-copy-v2-v3-packed-v4-resource-bounded:hospital-mrf-packed-blocks-v3"
 ).hexdigest()
 HOSPITAL_MRF_PACKED_V5_PARSER_CONTRACT_SHA256 = hashlib.sha256(
-    b"hospital-mrf-copy-v2-v3-packed-v5-resource-bounded:"
-    b"hospital-mrf-packed-blocks-v3"
+    b"hospital-mrf-copy-v2-v3-packed-v5-resource-bounded:hospital-mrf-packed-blocks-v3"
 ).hexdigest()
 HOSPITAL_MRF_PACKED_V6_PARSER_CONTRACT_SHA256 = hashlib.sha256(
-    b"hospital-mrf-copy-v2-v3-packed-v6-resource-bounded:"
-    b"hospital-mrf-packed-blocks-v4"
+    b"hospital-mrf-copy-v2-v3-packed-v6-resource-bounded:hospital-mrf-packed-blocks-v4"
 ).hexdigest()
 HOSPITAL_MRF_PACKED_V7_PARSER_CONTRACT_SHA256 = hashlib.sha256(
-    b"hospital-mrf-copy-v2-v3-packed-v7-resource-bounded:"
-    b"hospital-mrf-packed-blocks-v5"
+    b"hospital-mrf-copy-v2-v3-packed-v7-resource-bounded:hospital-mrf-packed-blocks-v5"
 ).hexdigest()
 HOSPITAL_MRF_SCHEMA_REVISION = "hospital-mrf-packed-blocks-v5"
 HOSPITAL_MRF_SUMMARY_CONTRACT = "hospital-mrf-copy-v2-v3-packed-v8"
-HOSPITAL_MRF_PARSER_CONTRACT = (
-    f"{HOSPITAL_MRF_SUMMARY_CONTRACT}-resource-bounded:"
-    f"{HOSPITAL_MRF_SCHEMA_REVISION}"
-)
-HOSPITAL_MRF_PARSER_CONTRACT_SHA256 = hashlib.sha256(
-    HOSPITAL_MRF_PARSER_CONTRACT.encode("ascii")
-).hexdigest()
+HOSPITAL_MRF_PARSER_CONTRACT = f"{HOSPITAL_MRF_SUMMARY_CONTRACT}-resource-bounded:{HOSPITAL_MRF_SCHEMA_REVISION}"
+HOSPITAL_MRF_PARSER_CONTRACT_SHA256 = hashlib.sha256(HOSPITAL_MRF_PARSER_CONTRACT.encode("ascii")).hexdigest()
 HOSPITAL_MRF_TEXT_COPY_COLUMNS = {
     "mrf": (
-        "version_id", "source_hospital_name", "last_updated_on", "template_version",
-        "attestation_text", "confirm_attestation", "attester_name",
+        "version_id",
+        "source_hospital_name",
+        "last_updated_on",
+        "template_version",
+        "attestation_text",
+        "confirm_attestation",
+        "attester_name",
         "financial_aid_policy",
     ),
     "location": (
-        "version_id", "location_ordinal", "location_name", "hospital_address",
+        "version_id",
+        "location_ordinal",
+        "location_name",
+        "hospital_address",
     ),
     "npi": ("version_id", "npi_ordinal", "npi"),
     "license": (
-        "version_id", "license_ordinal", "license_number", "state",
+        "version_id",
+        "license_ordinal",
+        "license_number",
+        "state",
     ),
     "contract_provision": (
-        "version_id", "provision_ordinal", "payer_name", "plan_name",
+        "version_id",
+        "provision_ordinal",
+        "payer_name",
+        "plan_name",
         "provisions",
     ),
     "modifier": (
-        "version_id", "modifier_ordinal", "code", "description", "setting",
+        "version_id",
+        "modifier_ordinal",
+        "code",
+        "description",
+        "setting",
         "additional_generic_notes",
     ),
     "modifier_payer": (
-        "version_id", "modifier_ordinal", "payer_ordinal", "payer_name",
-        "plan_name", "negotiated_rate_term", "description", "standard_charge_dollar",
-        "standard_charge_percentage", "standard_charge_algorithm",
+        "version_id",
+        "modifier_ordinal",
+        "payer_ordinal",
+        "payer_name",
+        "plan_name",
+        "negotiated_rate_term",
+        "description",
+        "standard_charge_dollar",
+        "standard_charge_percentage",
+        "standard_charge_algorithm",
     ),
 }
 HOSPITAL_MRF_PACKED_COPY_COLUMNS = (
-    "version_id", "block_kind", "block_ordinal", "logical_first",
-    "logical_count", "secondary_first", "secondary_count", "page_index",
-    "page_count", "key_sha256", "parent_sha256", "payload_sha256", "payload",
+    "version_id",
+    "block_kind",
+    "block_ordinal",
+    "logical_first",
+    "logical_count",
+    "secondary_first",
+    "secondary_count",
+    "page_index",
+    "page_count",
+    "key_sha256",
+    "parent_sha256",
+    "payload_sha256",
+    "payload",
 )
-HOSPITAL_MRF_BINARY_COPY_KINDS = frozenset(
-    {"service_block", "fact_block", "selector_page"}
-)
+HOSPITAL_MRF_BINARY_COPY_KINDS = frozenset({"service_block", "fact_block", "selector_page"})
 HOSPITAL_MRF_COPY_COLUMNS = {
     **HOSPITAL_MRF_TEXT_COPY_COLUMNS,
-    **{
-        kind: HOSPITAL_MRF_PACKED_COPY_COLUMNS
-        for kind in ("service_block", "fact_block", "selector_page")
-    },
+    **{kind: HOSPITAL_MRF_PACKED_COPY_COLUMNS for kind in ("service_block", "fact_block", "selector_page")},
 }
 _REQUIRED_NONEMPTY_RELATIONS = frozenset({"mrf", "location", "license"})
 _SOURCE_SCHEMA_VERSIONS = {
-    "json": frozenset({"2.2.0", "2.2.1", "3.0.0"}),
+    "json": frozenset({"2.2.0", "2.2.1", "3.0", "3.0.0"}),
     "csv-tall": frozenset(
         {
             "1",
@@ -110,6 +127,7 @@ _SOURCE_SCHEMA_VERSIONS = {
             "2.2.0",
             "2.2.1",
             "3",
+            "3.0",
             "3.0.0",
             "3.0.1",
             "4.0.0",
@@ -124,6 +142,7 @@ _SOURCE_SCHEMA_VERSIONS = {
             "2.2.0",
             "2.2.1",
             "3",
+            "3.0",
             "3.0.0",
             "3.0.1",
             "4.0.0",
@@ -193,16 +212,10 @@ class HospitalParserReceipt:
 
 
 def _is_u64(number: Any, *, positive: bool = False) -> bool:
-    return (
-        type(number) is int
-        and (number > 0 if positive else number >= 0)
-        and number <= _U64_MAX
-    )
+    return type(number) is int and (number > 0 if positive else number >= 0) and number <= _U64_MAX
 
 
-def _parser_artifact(
-    artifact_fields: Any, *, kind: str, output_directory: Path
-) -> HospitalParserArtifact:
+def _parser_artifact(artifact_fields: Any, *, kind: str, output_directory: Path) -> HospitalParserArtifact:
     if (
         not isinstance(artifact_fields, dict)
         or set(artifact_fields) != {"kind", "path", "rows", "bytes", "sha256"}
@@ -216,14 +229,8 @@ def _parser_artifact(
         metadata = path.stat(follow_symlinks=False)
         resolved_path = path.resolve(strict=True)
     except OSError as exc:
-        raise ValueError(
-            f"hospital parser artifact {kind} has an unsafe path"
-        ) from exc
-    if (
-        resolved_path != expected_path
-        or path.is_symlink()
-        or not stat.S_ISREG(metadata.st_mode)
-    ):
+        raise ValueError(f"hospital parser artifact {kind} has an unsafe path") from exc
+    if resolved_path != expected_path or path.is_symlink() or not stat.S_ISREG(metadata.st_mode):
         raise ValueError(f"hospital parser artifact {kind} has an unsafe path")
     row_count = artifact_fields.get("rows")
     byte_count = artifact_fields.get("bytes")
@@ -233,7 +240,8 @@ def _parser_artifact(
         not _is_u64(row_count)
         or not _is_u64(byte_count)
         or metadata.st_size != byte_count
-        or not isinstance(digest, str) or _SHA256.fullmatch(digest) is None
+        or not isinstance(digest, str)
+        or _SHA256.fullmatch(digest) is None
         or (kind in _REQUIRED_NONEMPTY_RELATIONS and row_count == 0)
         or (kind == "mrf" and row_count != 1)
         or (not is_binary and (row_count > 0) != (byte_count > 0))
@@ -250,24 +258,25 @@ def _parser_artifact(
             artifact_stream.seek(-len(_PG_BINARY_COPY_TRAILER), os.SEEK_END)
             trailer = artifact_stream.read()
             if header != _PG_BINARY_COPY_HEADER or trailer != _PG_BINARY_COPY_TRAILER:
-                raise ValueError(
-                    f"hospital parser artifact {kind} is not PostgreSQL binary COPY"
-                )
+                raise ValueError(f"hospital parser artifact {kind} is not PostgreSQL binary COPY")
     if actual_digest != digest:
         raise ValueError(f"hospital parser artifact {kind} is invalid")
     return HospitalParserArtifact(kind, resolved_path, row_count, byte_count, digest)
 
 
 def _is_parser_contract_valid(
-    summary_fields: dict[str, Any], version_id: str, source_format: str,
-    input_bytes: int, max_decompressed_bytes: int, max_output_bytes: int,
+    summary_fields: dict[str, Any],
+    version_id: str,
+    source_format: str,
+    input_bytes: int,
+    max_decompressed_bytes: int,
+    max_output_bytes: int,
 ) -> bool:
     return (
         summary_fields["contract"] == HOSPITAL_MRF_SUMMARY_CONTRACT
         and summary_fields["version_id"] == version_id
         and isinstance(summary_fields["schema_version"], str)
-        and summary_fields["schema_version"]
-        in _SOURCE_SCHEMA_VERSIONS.get(source_format, ())
+        and summary_fields["schema_version"] in _SOURCE_SCHEMA_VERSIONS.get(source_format, ())
         and summary_fields["schema_revision"] == HOSPITAL_MRF_SCHEMA_REVISION
         and summary_fields["format"] == source_format
         and source_format in {"json", "csv-tall", "csv-wide"}
@@ -317,25 +326,18 @@ def _has_valid_root_counts(packed_root: HospitalPackedRoot) -> bool:
         or packed_root.code_selector_block_count == 0
         or packed_root.code_selector_block_count > packed_root.code_selector_page_count
         or packed_root.payer_plan_selector_ref_count != packed_root.fact_count
-        or (packed_root.fact_count == 0) != all(
-            count == 0 for count in payer_count_values
-        )
-        or (packed_root.fact_count > 0) != all(
-            count > 0 for count in payer_count_values
-        )
+        or (packed_root.fact_count == 0) != all(count == 0 for count in payer_count_values)
+        or (packed_root.fact_count > 0) != all(count > 0 for count in payer_count_values)
         or (packed_root.fact_count == 0) != (packed_root.fact_block_count == 0)
         or (
             packed_root.fact_count > 0
             and (
                 packed_root.fact_block_count > packed_root.fact_count
-                or packed_root.payer_plan_selector_page_count
-                < packed_root.payer_plan_selector_key_count
+                or packed_root.payer_plan_selector_page_count < packed_root.payer_plan_selector_key_count
             )
         )
-        or packed_root.payer_plan_selector_block_count
-        > packed_root.payer_plan_selector_page_count
-        or packed_root.payer_plan_selector_page_count
-        > packed_root.payer_plan_selector_ref_count
+        or packed_root.payer_plan_selector_block_count > packed_root.payer_plan_selector_page_count
+        or packed_root.payer_plan_selector_page_count > packed_root.payer_plan_selector_ref_count
     )
 
 
@@ -348,14 +350,11 @@ def _has_matching_artifact_counts(
         artifacts_by_kind["service_block"].rows == packed_root.service_block_count
         and artifacts_by_kind["fact_block"].rows == packed_root.fact_block_count
         and artifacts_by_kind["selector_page"].rows
-        == packed_root.code_selector_block_count
-        + packed_root.payer_plan_selector_block_count
+        == packed_root.code_selector_block_count + packed_root.payer_plan_selector_block_count
     )
 
 
-def _validate_root_scratch(
-    packed_root: HospitalPackedRoot, max_output_bytes: int
-) -> None:
+def _validate_root_scratch(packed_root: HospitalPackedRoot, max_output_bytes: int) -> None:
     reference_count = _checked_add(
         packed_root.code_selector_ref_count,
         packed_root.payer_plan_selector_ref_count,
@@ -392,9 +391,7 @@ def _packed_root(
     if any(not _is_u64(root_fields[field]) for field in _PACKED_ROOT_FIELDS):
         raise ValueError("hospital parser root counts are invalid")
     packed_root = HospitalPackedRoot(**root_fields)
-    if not _has_valid_root_counts(packed_root) or not _has_matching_artifact_counts(
-        packed_root, artifacts
-    ):
+    if not _has_valid_root_counts(packed_root) or not _has_matching_artifact_counts(packed_root, artifacts):
         raise ValueError("hospital parser root counts are invalid")
     _validate_root_scratch(packed_root, max_output_bytes)
     return packed_root
@@ -408,9 +405,17 @@ def _decode_summary(summary_bytes: bytes) -> dict[str, Any]:
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("hospital parser summary is invalid JSON") from exc
     expected_fields = {
-        "contract", "version_id", "schema_version", "schema_revision", "format",
-        "compressed_input_bytes", "max_fanout_rows", "max_decompressed_bytes",
-        "max_output_bytes", "artifacts", "root",
+        "contract",
+        "version_id",
+        "schema_version",
+        "schema_revision",
+        "format",
+        "compressed_input_bytes",
+        "max_fanout_rows",
+        "max_decompressed_bytes",
+        "max_output_bytes",
+        "artifacts",
+        "root",
     }
     if not isinstance(summary_fields, dict) or expected_fields != set(summary_fields):
         raise ValueError("hospital parser summary shape is invalid")
@@ -428,16 +433,12 @@ def _validated_artifact_tuple(
     artifact_records: list[Any], output_directory: Path
 ) -> tuple[HospitalParserArtifact, ...]:
     return tuple(
-        _parser_artifact(
-            artifact_fields, kind=kind, output_directory=output_directory
-        )
+        _parser_artifact(artifact_fields, kind=kind, output_directory=output_directory)
         for kind, artifact_fields in zip(HOSPITAL_MRF_COPY_COLUMNS, artifact_records)
     )
 
 
-def _retained_artifact_bytes(
-    artifacts: tuple[HospitalParserArtifact, ...]
-) -> int:
+def _retained_artifact_bytes(artifacts: tuple[HospitalParserArtifact, ...]) -> int:
     retained_byte_count = 0
     for artifact in artifacts:
         retained_byte_count = _checked_add(
@@ -448,26 +449,19 @@ def _retained_artifact_bytes(
     return retained_byte_count
 
 
-def _semantic_sha256(
-    artifacts: tuple[HospitalParserArtifact, ...], packed_root: HospitalPackedRoot
-) -> str:
+def _semantic_sha256(artifacts: tuple[HospitalParserArtifact, ...], packed_root: HospitalPackedRoot) -> str:
     digest = hashlib.sha256()
     for artifact in artifacts:
-        digest.update(
-            f"{artifact.kind}\0{artifact.rows}\0{artifact.sha256}\n".encode("ascii")
-        )
-    canonical_root_dict = {
-        field: getattr(packed_root, field) for field in _PACKED_ROOT_FIELDS
-    }
+        digest.update(f"{artifact.kind}\0{artifact.rows}\0{artifact.sha256}\n".encode("ascii"))
+    canonical_root_dict = {field: getattr(packed_root, field) for field in _PACKED_ROOT_FIELDS}
     digest.update(b"root\0")
-    digest.update(json.dumps(
-        canonical_root_dict, sort_keys=True, separators=(",", ":")
-    ).encode("ascii"))
+    digest.update(json.dumps(canonical_root_dict, sort_keys=True, separators=(",", ":")).encode("ascii"))
     return digest.hexdigest()
 
 
 def _has_v2_csv_metadata(
-    artifacts: tuple[HospitalParserArtifact, ...], version_id: str,
+    artifacts: tuple[HospitalParserArtifact, ...],
+    version_id: str,
 ) -> bool:
     """Read exact V2 evidence from an already hash-validated COPY artifact."""
 
@@ -477,7 +471,8 @@ def _has_v2_csv_metadata(
     fields = encoded.removesuffix(b"\n").split(b"\t")
     return (
         len(encoded) <= _PROFILE_METADATA_MAX_BYTES
-        and encoded.endswith(b"\n") and encoded.count(b"\n") == 1
+        and encoded.endswith(b"\n")
+        and encoded.count(b"\n") == 1
         and len(fields) == len(HOSPITAL_MRF_TEXT_COPY_COLUMNS["mrf"])
         and fields[0] == version_id.encode("ascii")
         and fields[3] == b"4.0.0"
@@ -487,7 +482,8 @@ def _has_v2_csv_metadata(
 
 
 def validate_hospital_parser_summary(
-    summary_bytes: bytes, *,
+    summary_bytes: bytes,
+    *,
     version_id: str,
     source_format: str,
     input_bytes: int,
@@ -501,14 +497,18 @@ def validate_hospital_parser_summary(
         raise ValueError("hospital version identity is invalid")
     summary_fields = _decode_summary(summary_bytes)
     if not _is_parser_contract_valid(
-        summary_fields, version_id, source_format, input_bytes,
-        max_decompressed_bytes, max_output_bytes,
+        summary_fields,
+        version_id,
+        source_format,
+        input_bytes,
+        max_decompressed_bytes,
+        max_output_bytes,
     ):
         raise ValueError("hospital parser summary contract is invalid")
     output_path = _validated_output_directory(output_directory)
     artifacts = _validated_artifact_tuple(summary_fields["artifacts"], output_path)
     if (
-        summary_fields["schema_version"] in {"3", "3.0.0", "3.0.1", "4.0.0"}
+        summary_fields["schema_version"] in {"3", "3.0", "3.0.0", "3.0.1", "4.0.0"}
         and not next(artifact.rows for artifact in artifacts if artifact.kind == "npi")
         and not (
             source_format in {"csv-tall", "csv-wide"}

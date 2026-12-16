@@ -124,7 +124,7 @@ fn producer_csv_v4_preserves_multisite_metadata() {
 
 #[test]
 fn producer_declared_csv_v3_aliases_require_v3_shape_and_preserve_version() {
-    for version in ["3", "3.0.1"] {
+    for version in ["3", "3.0", "3.0.1"] {
         for format in [InputFormat::TallCsv, InputFormat::WideCsv] {
             let payload = match format {
                 InputFormat::TallCsv => fixture_tall_csv(),
@@ -154,19 +154,52 @@ fn producer_declared_csv_v3_aliases_require_v3_shape_and_preserve_version() {
             );
         }
 
-        let mut json_payload: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
-        json_payload["version"] = json!(version);
-        assert_import_error(
-            InputFormat::Json,
-            &serde_json::to_vec(&json_payload).unwrap(),
-            DEFAULT_MAX_FANOUT_ROWS,
-            "unsupported CMS JSON version",
-        );
+        if version != "3.0" {
+            let mut json_payload: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
+            json_payload["version"] = json!(version);
+            assert_import_error(
+                InputFormat::Json,
+                &serde_json::to_vec(&json_payload).unwrap(),
+                DEFAULT_MAX_FANOUT_ROWS,
+                "unsupported CMS JSON version",
+            );
+        }
     }
+
+    let mut json_v3_0: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
+    json_v3_0["version"] = json!("3.0");
+    let (json_rows, json_summary) = run_fixture_with_summary(
+        InputFormat::Json,
+        &serde_json::to_vec(&json_v3_0).unwrap(),
+        false,
+    );
+    assert_eq!(json_summary.schema_version, "3.0");
+    assert!(!json_rows["service"].is_empty());
+    assert!(!json_rows["payer_charge"].is_empty());
+    let json_mrf = String::from_utf8(json_rows["mrf"].clone()).unwrap();
+    assert_eq!(json_mrf.trim_end().split('\t').collect::<Vec<_>>()[3], "3.0");
+
+    let mut v2_json: serde_json::Value = serde_json::from_slice(&fixture_v2_json("2.2.1")).unwrap();
+    v2_json["version"] = json!("3.0");
+    assert_import_error(
+        InputFormat::Json,
+        &serde_json::to_vec(&v2_json).unwrap(),
+        DEFAULT_MAX_FANOUT_ROWS,
+        "mixes CMS JSON profiles",
+    );
+
+    let mut unsupported_json: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
+    unsupported_json["version"] = json!("3.1");
+    assert_import_error(
+        InputFormat::Json,
+        &serde_json::to_vec(&unsupported_json).unwrap(),
+        DEFAULT_MAX_FANOUT_ROWS,
+        "unsupported CMS JSON version",
+    );
 
     let mut unsupported = csv_fixture_records(&fixture_tall_csv());
     let version_index = csv_fixture_index(&unsupported[0], "version");
-    unsupported[1][version_index] = "3.0".to_owned();
+    unsupported[1][version_index] = "3.1".to_owned();
     assert_import_error(
         InputFormat::TallCsv,
         &csv_fixture_bytes(&unsupported),

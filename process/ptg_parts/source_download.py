@@ -139,6 +139,7 @@ _ARTIFACT_FILENAME_QUERY_KEYS = frozenset({"file", "filename", "file_name", "nam
 _HTTP_USER_AGENT = "HealthPorta-MRF/1.0"
 _BROWSER_CONNECT_TIMEOUT_SECONDS = 60
 _BROWSER_READ_TIMEOUT_SECONDS = 600
+_BROWSER_STREAM_LOW_SPEED_TIMEOUT_SECONDS = _BROWSER_CONNECT_TIMEOUT_SECONDS + _BROWSER_READ_TIMEOUT_SECONDS
 
 
 class _PublicResolver(AbstractResolver):
@@ -1589,13 +1590,15 @@ def _curl_transport_option_map(
 def _curl_request_option_map(
     browser_profile: str | None,
     user_agent: str | None,
+    policy: Any | None = None,
 ) -> dict[str, Any]:
+    connect_timeout = policy.connect_timeout_seconds if policy is not None else _BROWSER_CONNECT_TIMEOUT_SECONDS
     option_map: dict[str, Any] = {
         "allow_redirects": False,
         "verify": True,
         "quote": False,
         "accept_encoding": "identity",
-        "timeout": (_BROWSER_CONNECT_TIMEOUT_SECONDS, _BROWSER_READ_TIMEOUT_SECONDS),
+        "timeout": (connect_timeout, _BROWSER_READ_TIMEOUT_SECONDS),
     }
     if browser_profile:
         option_map.update(
@@ -1799,11 +1802,19 @@ async def _download_raw_artifact_browser_once(
         raise UnsafeUrlError("curl source transport requires HTTPS")
     hostname, port, addresses = await resolve_safe_url(url)
     pinned_addresses = tuple(sorted(addresses, key=lambda address: ipaddress.ip_address(address).version))
+    policy = active_hospital_download_policy()
     curl_option_map = _curl_transport_option_map(hostname, port, pinned_addresses, max_bytes, proxy_url)
+    if policy is not None:
+        curl_option_map[CurlOpt.LOW_SPEED_LIMIT] = 1
+        curl_option_map[CurlOpt.LOW_SPEED_TIME] = _BROWSER_STREAM_LOW_SPEED_TIMEOUT_SECONDS
     _reset_partial_download(path)
     state = _single_get_download_state(path, head)
     try:
-        request_option_map = _curl_request_option_map(browser_profile, user_agent)
+        request_option_map = _curl_request_option_map(
+            browser_profile,
+            user_agent,
+            policy,
+        )
         async with AsyncSession(curl_options=curl_option_map) as session:
             async with session.stream(
                 "GET",

@@ -2707,6 +2707,7 @@ async def find_active_runs_by_importer(importer: str) -> list[dict[str, Any]]:
 
 _PROVIDER_DIRECTORY_ADMISSION_LOCK_KEY = "import-run-admission:provider-directory-fhir"
 _HOSPITAL_PRICE_ADMISSION_LOCK_KEY = "import-run-admission:hospital-prices"
+_MAX_PER_HOSPITAL_ADMISSION_LOCKS = 64
 _NPI_ADMISSION_LOCK_KEY = "import-run-admission:npi"
 _PROVIDER_DIRECTORY_ACQUISITION = "acquisition"
 _PROVIDER_DIRECTORY_SCOPED_ARTIFACT = "scoped_artifact"
@@ -3267,19 +3268,21 @@ async def _admit_hospital_price_run(
 
     async with db.acquire() as connection:
         hospital_ids = _hospital_price_scope(import_row["params"])
+        use_per_hospital_locks = hospital_ids is not None and len(hospital_ids) <= _MAX_PER_HOSPITAL_ADMISSION_LOCKS
         await connection.scalar(
             text(
                 "SELECT pg_advisory_xact_lock"
-                f"{'_shared' if hospital_ids is not None else ''}"
+                f"{'_shared' if use_per_hospital_locks else ''}"
                 "(hashtextextended(:lock_key, 0))"
             ),
             lock_key=_HOSPITAL_PRICE_ADMISSION_LOCK_KEY,
         )
-        for hospital_id in sorted(hospital_ids or ()):
-            await connection.scalar(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
-                lock_key=f"{_HOSPITAL_PRICE_ADMISSION_LOCK_KEY}:{hospital_id}",
-            )
+        if use_per_hospital_locks:
+            for hospital_id in sorted(hospital_ids):
+                await connection.scalar(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+                    lock_key=f"{_HOSPITAL_PRICE_ADMISSION_LOCK_KEY}:{hospital_id}",
+                )
         idempotency_key = import_row.get("idempotency_key")
         if idempotency_key:
             active_run = await _active_idempotency_run(

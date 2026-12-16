@@ -199,6 +199,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261215010000_grant_ptg_code_dict_privileges",
     "20261215120000_replay_address_canon_v7_compound_units",
     "20261216120000_replay_address_canon_v8_subpremise_cleanup",
+    "20261216190000_hospital_price_v3_0_label",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",

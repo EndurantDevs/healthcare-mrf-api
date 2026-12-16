@@ -4,24 +4,25 @@
 
 from __future__ import annotations
 
-from sqlalchemy import TEXT
-from sqlalchemy import BigInteger
-from sqlalchemy import Boolean
-from sqlalchemy import CheckConstraint
-from sqlalchemy import Column
-from sqlalchemy import Date
-from sqlalchemy import ForeignKeyConstraint
-from sqlalchemy import Integer
-from sqlalchemy import PrimaryKeyConstraint
-from sqlalchemy import String
-from sqlalchemy import TIMESTAMP
-from sqlalchemy import UniqueConstraint
-from sqlalchemy import text
+from sqlalchemy import (
+    TEXT,
+    TIMESTAMP,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Column,
+    Date,
+    ForeignKeyConstraint,
+    Integer,
+    PrimaryKeyConstraint,
+    String,
+    UniqueConstraint,
+    text,
+)
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
 from db.models.hospital_price import _reference, _table_args
-
 
 __all__ = (
     "HospitalPriceContractProvision",
@@ -113,7 +114,10 @@ class HospitalPriceVersion(Base, JSONOutputMixin):
             "AND attester_name IS NOT NULL) OR (parser_contract_sha256 = "
             "'bb8b427a158d00c4de9b7dca2cb97a25b5097b859404e4abe943483f47a1b184' "
             "AND template_version = '3' AND npi_count > 0 "
-            "AND attester_name IS NOT NULL)))) "
+            "AND attester_name IS NOT NULL))) OR (parser_contract_sha256 = "
+            "'bb8b427a158d00c4de9b7dca2cb97a25b5097b859404e4abe943483f47a1b184' "
+            "AND template_version = '3.0' AND npi_count > 0 "
+            "AND attester_name IS NOT NULL)) "
             "AND location_count > 0 AND license_count > 0 "
             "AND service_count > 0 AND charge_count > 0 "
             "AND payer_charge_count >= 0",

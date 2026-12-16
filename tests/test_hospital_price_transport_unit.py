@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import socket
 import ssl
@@ -16,7 +17,7 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
-from curl_cffi import CurlECode
+from curl_cffi import CurlECode, CurlHttpVersion, CurlOpt
 from curl_cffi.requests.exceptions import RequestException
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
@@ -27,6 +28,7 @@ from process import hospital_price_source_download as hospital_download
 from process import hospital_price_tls as hospital_tls
 from process import hospital_price_transport as hospital_transport
 from process.ptg_parts import source_download
+from process.ptg_parts.domain import PTG2HeadMetadata
 from process.url_security import UnsafeUrlError
 
 
@@ -414,3 +416,121 @@ async def test_failed_download_releases_fetch_slot_before_loader_ack(
     assert downloaded.raw is None
     assert not acknowledgement.done()
     acknowledgement.set_result(None)
+
+
+def test_curl_request_options_honor_hospital_policy_connect_timeout() -> None:
+    """Use hospital policy connect timeout on curl transports while keeping PTG2 defaults."""
+
+    default_options = source_download._curl_request_option_map(None, "Agent/1.0")
+    assert default_options["timeout"] == (
+        source_download._BROWSER_CONNECT_TIMEOUT_SECONDS,
+        source_download._BROWSER_READ_TIMEOUT_SECONDS,
+    )
+
+    proxy_policy = hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=False)
+    hospital_options = source_download._curl_request_option_map(None, "Agent/1.0", proxy_policy)
+    assert hospital_options["timeout"] == (10.0, source_download._BROWSER_READ_TIMEOUT_SECONDS)
+
+    fast_policy = hospital_transport.build_hospital_download_policy(has_proxy_fallback=True, is_locator=True)
+    fast_options = source_download._curl_request_option_map("chrome136", None, fast_policy)
+    assert fast_options["timeout"] == (5.0, source_download._BROWSER_READ_TIMEOUT_SECONDS)
+
+
+class _RecordingBrowserResponse:
+    def __init__(self, body: bytes) -> None:
+        self.status_code = 200
+        self.url = "https://hospital.example/mrf.json"
+        self.redirect_count = 0
+        self.primary_ip = "8.8.8.8"
+        self.primary_port = 443
+        self.http_version = CurlHttpVersion.V2_0
+        self.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
+        self._body = body
+
+    async def aiter_content(self, chunk_size: int | None = None):
+        assert chunk_size is None
+        yield self._body
+
+
+class _RecordingBrowserSession:
+    def __init__(
+        self,
+        *,
+        curl_options: dict[Any, Any],
+        captured_calls: list[tuple[dict[Any, Any], dict[str, Any]]],
+        body: bytes,
+    ) -> None:
+        self._curl_options = dict(curl_options)
+        self._captured_calls = captured_calls
+        self._body = body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+    @contextlib.asynccontextmanager
+    async def stream(self, _method: str, _url: str, **kwargs: Any):
+        self._captured_calls.append((self._curl_options, dict(kwargs)))
+        yield _RecordingBrowserResponse(self._body)
+
+
+@pytest.mark.asyncio
+async def test_browser_download_path_applies_active_hospital_policy_timeouts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wire active hospital connect timeout and full low-speed read timeout into browser downloads."""
+
+    captured_calls: list[tuple[dict[Any, Any], dict[str, Any]]] = []
+    body = b'{"hospital_name":"Test"}'
+
+    async def fake_resolve(_url: str) -> tuple[str, int, tuple[str, ...]]:
+        return "hospital.example", 443, ("8.8.8.8",)
+
+    monkeypatch.setattr(
+        source_download,
+        "AsyncSession",
+        lambda *, curl_options: _RecordingBrowserSession(
+            curl_options=curl_options,
+            captured_calls=captured_calls,
+            body=body,
+        ),
+    )
+    monkeypatch.setattr(source_download, "resolve_safe_url", fake_resolve)
+
+    url = "https://hospital.example/mrf.json"
+    distinctive_policy = dataclasses.replace(
+        hospital_transport.build_hospital_download_policy(has_proxy_fallback=False, is_locator=False),
+        connect_timeout_seconds=7.5,
+    )
+    with hospital_transport.hospital_download_policy_context(distinctive_policy):
+        await source_download._download_raw_artifact_browser_once(
+            url=url,
+            path=tmp_path / "hospital.json.part",
+            head=PTG2HeadMetadata(url=url),
+            max_bytes=1024,
+            started_at=0.0,
+            browser_profile="chrome136",
+        )
+    await source_download._download_raw_artifact_browser_once(
+        url=url,
+        path=tmp_path / "default.json.part",
+        head=PTG2HeadMetadata(url=url),
+        max_bytes=1024,
+        started_at=0.0,
+        browser_profile="chrome136",
+    )
+
+    policy_curl_options, policy_stream_kwargs = captured_calls[0]
+    assert policy_stream_kwargs["timeout"] == (7.5, source_download._BROWSER_READ_TIMEOUT_SECONDS)
+    assert policy_curl_options[CurlOpt.LOW_SPEED_LIMIT] == 1
+    assert policy_curl_options[CurlOpt.LOW_SPEED_TIME] == source_download._BROWSER_STREAM_LOW_SPEED_TIMEOUT_SECONDS
+
+    default_curl_options, default_stream_kwargs = captured_calls[1]
+    assert default_stream_kwargs["timeout"] == (
+        source_download._BROWSER_CONNECT_TIMEOUT_SECONDS,
+        source_download._BROWSER_READ_TIMEOUT_SECONDS,
+    )
+    assert CurlOpt.LOW_SPEED_TIME not in default_curl_options
