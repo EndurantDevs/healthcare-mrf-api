@@ -74,7 +74,7 @@ def test_bare_number_before_name_shares_the_labelled_premise():
         ("1505 Winding Way", "Dr", "1505windingwaydr", ""),
         ("1 Medical", "Center Dr", "1medicalctrdr", ""),
         ("100 Ranch Rd", "2222 Suite 100", "100rnchrd2222", "ste100"),
-        ("7202 E. Example Dr", "Bldg. 1 Suite B", "7202eexampledr", "bldg1steb"),
+        ("7202 E. Example Dr", "Bldg. 1 Suite B", "7202eexampledr", "steb"),
         ("100 County Rd", "12", "100countyrd12", ""),
         ("250 E Example", "2304 Abcd Wmn Hosp", "250eexample2304abcdwmnhosp", ""),
         ("One Campus Center Blvd", "100 Main St", "onecampusctrblvd100mainst", ""),
@@ -113,7 +113,7 @@ def test_replay_address_canon_v6_migration_metadata_and_no_new_functions():
     assert module.down_revision == "20261210040000_catalog_writer_generation"
     assert "CREATE FUNCTION" not in migration_path.read_text(encoding="utf-8").upper()
     foundation_sql = (versions / "20260611100000_address_canonical_foundation.py").read_text(encoding="utf-8")
-    assert foundation_sql.count("CREATE OR REPLACE FUNCTION") == 30
+    assert foundation_sql.count("CREATE OR REPLACE FUNCTION") == 33
 
 
 def test_replay_address_canon_v7_migration_metadata_and_no_new_functions():
@@ -129,4 +129,4 @@ def test_replay_address_canon_v7_migration_metadata_and_no_new_functions():
     assert module.revision == "20261213020000_replay_address_canon_v7_and_evidence_alias_rules"
     assert "CREATE FUNCTION" not in migration_path.read_text(encoding="utf-8").upper()
     foundation_sql = (versions / "20260611100000_address_canonical_foundation.py").read_text(encoding="utf-8")
-    assert foundation_sql.count("CREATE OR REPLACE FUNCTION") == 30
+    assert foundation_sql.count("CREATE OR REPLACE FUNCTION") == 33

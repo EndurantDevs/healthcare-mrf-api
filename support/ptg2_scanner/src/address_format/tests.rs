@@ -182,7 +182,7 @@ fn renders_structured_address_golden_cases() {
                 Some("627041234"),
                 Some(" us "),
             ],
-            "100 Main Street, Suite 200, Springfield, IL 62704-1234",
+            "100 Main Street, Suite 200, Springfield, IL 62704",
         ),
     ];
     for (fields, expected) in cases {
@@ -203,12 +203,12 @@ fn unit_and_direction_boundaries_keep_street_words() {
         (
             "100 MAIN ST STE 123/456 FL 2",
             Some("STE 123 / 456"),
-            "100 Main Street, Suite 123/456, Floor 2, City, MO 64055",
+            "100 Main Street, Suite 123/456, City, MO 64055",
         ),
         (
             "100 MAIN ST STE 123/456 FL 2",
             Some("STE 123456"),
-            "100 Main Street, Suite 123/456, Floor 2, Suite 123456, City, MO 64055",
+            "100 Main Street, Suite 123/456, Suite 123456, City, MO 64055",
         ),
         (
             "100 MAIN ST STE 123/456",
@@ -243,7 +243,7 @@ fn unit_and_direction_boundaries_keep_street_words() {
         (
             "100 MAIN ST STE 123/456 FL 2",
             Some("FL 2"),
-            "100 Main Street, Suite 123/456, Floor 2, City, MO 64055",
+            "100 Main Street, Suite 123/456, City, MO 64055",
         ),
         (
             "100 MAIN ST STE 123/456",
@@ -300,7 +300,7 @@ fn unit_and_direction_boundaries_keep_street_words() {
         (
             "100 MAIN ST BLDG A STE 2",
             None,
-            "100 Main Street, Building A, Suite 2, City, MO 64055",
+            "100 Main Street, Suite 2, City, MO 64055",
         ),
         (
             "100 MAIN ST STE-301",
@@ -320,7 +320,7 @@ fn unit_and_direction_boundaries_keep_street_words() {
         (
             "100 MAIN ST 2ND FLOOR",
             Some("FLOOR 2"),
-            "100 Main Street, Floor 2, City, MO 64055",
+            "100 Main Street, City, MO 64055",
         ),
     ] {
         let fields = [
@@ -445,27 +445,27 @@ fn normalizes_shared_spaces_before_all_derived_fields() {
 
 #[test]
 fn punctuation_before_tail_units_preserves_sql_v2_labels() {
-    // SQL v2 also slices the original prefix using its punctuation-trimmed length.
+    // Leading punctuation stays intact when slicing before a peeled tail unit.
     for (line, expected) in [
         (
             ",100 Main St Ste 5",
-            "100 Main South, Suite 5, Example, TX 75001",
+            ",100 Main Street, Suite 5, Example, TX 75001",
         ),
         (
             ";100 Main St Ste 5",
-            "100 Main South, Suite 5, Example, TX 75001",
+            ";100 Main Street, Suite 5, Example, TX 75001",
         ),
         (
             ":100 Main St Ste 5",
-            "100 Main South, Suite 5, Example, TX 75001",
+            ":100 Main Street, Suite 5, Example, TX 75001",
         ),
         (
             ",;:100 Main St Ste 5",
-            "100 Main, Suite 5, Example, TX 75001",
+            ",;:100 Main Street, Suite 5, Example, TX 75001",
         ),
         (
             ", 100 Main St, Ste 5",
-            "100 Main, Suite 5, Example, TX 75001",
+            ", 100 Main Street, Suite 5, Example, TX 75001",
         ),
         (
             "100 Main St Ste 5",
@@ -473,7 +473,7 @@ fn punctuation_before_tail_units_preserves_sql_v2_labels() {
         ),
         (
             ",100 Main St Suite 5",
-            ",100 Main St Suite 5, Example, TX 75001",
+            ",100 Main Street, Suite 5, Example, TX 75001",
         ),
     ] {
         let prepared = prepare_address([
@@ -489,6 +489,106 @@ fn punctuation_before_tail_units_preserves_sql_v2_labels() {
             prepared.formatted_address.as_deref(),
             Some(expected),
             "{line}"
+        );
+    }
+}
+
+#[test]
+fn v8_subpremise_and_zip4_cleanup_matches_python_and_sql() {
+    for (first, second, postal, expected) in [
+        (
+            Some("100 Main St"),
+            Some("9th & 12th Floor"),
+            "78701-1234",
+            "100 Main Street, Austin, TX 78701",
+        ),
+        (
+            Some("100 Main St, 2nd Floor East Wing Suite 208"),
+            None,
+            "787011234",
+            "100 Main Street, Suite 208, Austin, TX 78701",
+        ),
+        (
+            Some("100 Main St, Building A"),
+            Some("Suite 200"),
+            "78701",
+            "100 Main Street, Suite 200, Austin, TX 78701",
+        ),
+        (
+            Some("100 Main St, Building A"),
+            Some("Floor 3"),
+            "78701",
+            "100 Main Street, Building A, Austin, TX 78701",
+        ),
+        (
+            Some("100 Main St, Mail Stop 196"),
+            None,
+            "78701",
+            "100 Main Street, Austin, TX 78701",
+        ),
+        (
+            Some("100 Main St, M/S 123"),
+            None,
+            "78701",
+            "100 Main Street, Austin, TX 78701",
+        ),
+        (
+            Some("100 Main St, # MS 8414"),
+            None,
+            "78701",
+            "100 Main Street, Austin, TX 78701",
+        ),
+        (
+            Some("100 Main St, PMB # 84"),
+            None,
+            "78701",
+            "100 Main Street, Austin, TX 78701",
+        ),
+        (
+            Some("100 Main St"),
+            Some("PMB # 84"),
+            "78701",
+            "100 Main Street, Austin, TX 78701",
+        ),
+        (None, Some("PMB # 84"), "78701", "PMB 84, Austin, TX 78701"),
+        (
+            Some("PMB 84, Suite 200"),
+            None,
+            "78701",
+            "PMB 84, Suite 200, Austin, TX 78701",
+        ),
+        (
+            Some("PMB # 84, Suite 200"),
+            None,
+            "78701",
+            "PMB # 84, Suite 200, Austin, TX 78701",
+        ),
+        (
+            Some("PO Box 10200"),
+            Some("PMB 5"),
+            "78701",
+            "PO Box 10200, PMB 5, Austin, TX 78701",
+        ),
+        (
+            Some("DEPARTMENT 1234"),
+            None,
+            "78701",
+            "Department 1234, Austin, TX 78701",
+        ),
+    ] {
+        let prepared = prepare_address([
+            first,
+            second,
+            Some("Austin"),
+            Some("TX"),
+            Some(postal),
+            Some("US"),
+        ])
+        .unwrap();
+        assert_eq!(
+            prepared.formatted_address.as_deref(),
+            Some(expected),
+            "{first:?} / {second:?}"
         );
     }
 }

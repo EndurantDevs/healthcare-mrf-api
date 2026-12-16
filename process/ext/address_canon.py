@@ -29,6 +29,7 @@ from db.models import db
 from process.ext import address_alias_sql, address_archive_native
 from process.ext.address_canon_v7 import (
     DIRECTION_WORD_TO_LETTER_MAP,
+    FLOOR_PREFIX_V7_RE,
     FLOOR_TAIL_V7_RE,
     FLOOR_V7_RE,
     FLOOR_VALUE_V7_PATTERN,
@@ -40,8 +41,11 @@ from process.ext.address_canon_v7 import (
     V7_DIR_WORD_UNIT_PREFIXES,
     V7_SINGLE_LETTER_UNIT_PREFIXES,
     V7_SPACED_UNIT_SUFFIX_PREFIXES,
+    WING_V7_RE,
+    can_peel_guarded_tail_v7,
     combine_unit_parts_v7,
     expand_street_tokens_v7,
+    floor_list_norm_v7,
     floor_value_norm_v7,
     fold_address_text,
     has_named_street_type_v7,
@@ -51,6 +55,7 @@ from process.ext.address_canon_v7 import (
     peel_additional_units_v7,
     strip_unit_leading_zeros,
     tail_unit_v7,
+    wing_value_norm_v7,
 )
 from process.ext.address_format import (
     ADDRESS_FORMAT_FUNCTION,
@@ -77,7 +82,7 @@ ADDRESS_ZIP_RESTORE_REQUIRED_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_REQUIRED"
 ADDRESS_ZIP_RESTORE_SHARDS_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_SHARDS"
 CURRENT_ADDRESS_IDENTITY_VERSION = 2
 CURRENT_ADDRESS_IDENTITY_PREFIX = f"v{CURRENT_ADDRESS_IDENTITY_VERSION}"
-CURRENT_ADDRESS_CANON_RULESET_VERSION = 7
+CURRENT_ADDRESS_CANON_RULESET_VERSION = 8
 _RUST_CANON_VERSION_CACHE: dict[str, bool] = {}
 _LATITUDE_COLUMN_CANDIDATES = ("lat", "latitude")
 _LONGITUDE_COLUMN_CANDIDATES = ("long", "lng", "longitude")
@@ -171,7 +176,7 @@ INLINE_UNIT_COMPASS_LETTERS = frozenset({"n", "s", "e", "w"})
 INLINE_UNIT_ALNUM_RE = re.compile(r"^(?:[0-9]{1,5}[a-z]?|[a-z][0-9]{1,5}[a-z]?)$")
 INLINE_UNIT_DIGITS_RE = re.compile(r"^[0-9]{1,5}$")
 INLINE_UNIT_HOUSE_RE = re.compile(r"^[0-9]+[a-z]?$")
-LINE2_FLOOR_WORDS = frozenset({"floor", "fl", "flr"})
+LINE2_FLOOR_WORDS = frozenset({"floor", "floors", "fl", "flr"})
 LINE2_MAIL_BOX_WORDS = frozenset({"box", "pmb", "pobox"})
 FLOOR_VALUE_PATTERN = FLOOR_VALUE_V7_PATTERN
 FLOOR_RE = FLOOR_V7_RE
@@ -293,7 +298,7 @@ def _floor_value_norm(value: str | None) -> str:
 
 
 def _floor_from_match(match: re.Match[str], value_group: int) -> str:
-    value = floor_value_norm_v7(match.group(value_group))
+    value = floor_list_norm_v7(match.group(value_group))
     return f"fl{value}" if value else ""
 
 
@@ -314,7 +319,11 @@ def _strip_duplicate_tail_unit(street_text: str, unit: str) -> str:
 def _finalize_unit_decision(street_text: str, initial_unit: str) -> _UnitDecision:
     collected_units = [initial_unit]
     trimmed_street = peel_additional_units_v7(street_text, collected_units)
-    return _UnitDecision(unit=combine_unit_parts_v7(collected_units), street_text=trimmed_street)
+    has_street = bool(re.search(r"[a-z0-9]", trimmed_street))
+    return _UnitDecision(
+        unit=combine_unit_parts_v7(collected_units, has_street=has_street),
+        street_text=trimmed_street,
+    )
 
 
 def _repeated_line2_suffix_decision(l1: str, l2: str) -> _UnitDecision | None:
@@ -431,6 +440,8 @@ def _unit_phrase_at(token: str, following: str, value: str) -> list[str]:
         return [token, "floor"]
     if prefix == "fl" and floor_value_norm_v7(following):
         return [following, "floor"]
+    if following == "wing" and wing_value_norm_v7(token):
+        return ["wing", wing_value_norm_v7(token)[4:]]
     is_single_letter = prefix in EXPLICIT_SINGLE_LETTER_UNIT_PREFIXES and re.fullmatch(r"[a-z]", following)
     is_dir_word = (
         prefix in V7_DIR_WORD_UNIT_PREFIXES and following in DIRECTION_WORD_TO_LETTER_MAP and len(following) > 1
@@ -447,8 +458,11 @@ def _is_floor_start(tokens: list[str]) -> bool:
 
 
 def _is_unit_line(line: str) -> bool:
-    floor = FLOOR_RE.match(line)
+    floor = FLOOR_RE.match(line) or FLOOR_PREFIX_V7_RE.match(line)
     if floor and _floor_from_match(floor, 1):
+        return True
+    wing = WING_V7_RE.match(line)
+    if wing and wing_value_norm_v7(wing.group(1)):
         return True
     unit_match = UNIT_RE.match(line)
     if not unit_match:
@@ -563,17 +577,26 @@ def _unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
         normalize_po_box_text(fold_address_text(line1)),
         normalize_po_box_text(fold_address_text(line2)),
     )
-    line2_floor = FLOOR_RE.match(l2)
+    line2_floor = FLOOR_RE.match(l2) or FLOOR_PREFIX_V7_RE.match(l2)
     if line2_floor:
         unit = _floor_from_match(line2_floor, 1)
         if unit:
             return _finalize_unit_decision(_strip_duplicate_tail_unit(f" {l1} ", unit), unit)
-    line2_match = UNIT_RE.match(l2)
-    if line2_match:
-        unit, _ = parse_unit_regex_match(line2_match, has_lead_group=False)
+    line2_wing = WING_V7_RE.match(l2)
+    if line2_wing:
+        unit = wing_value_norm_v7(line2_wing.group(1))
         if unit:
             return _finalize_unit_decision(_strip_duplicate_tail_unit(f" {l1} ", unit), unit)
-        return _UnitDecision(unit="", street_text=f" {l1} {l2} ")
+    line2_match = UNIT_RE.match(l2)
+    if line2_match:
+        raw_pfx = (line2_match.group(1) or line2_match.group(3) or "").strip().lower()
+        if not (raw_pfx == "pmb" and "pobox" in l1) and not (
+            raw_pfx == "ms" and not can_peel_guarded_tail_v7(f" {l1} ")
+        ):
+            unit, _ = parse_unit_regex_match(line2_match, has_lead_group=False)
+            if unit:
+                return _finalize_unit_decision(_strip_duplicate_tail_unit(f" {l1} ", unit), unit)
+            return _UnitDecision(unit="", street_text=f" {l1} {l2} ")
     repeated_suffix = _repeated_bare_line2_unit_decision(l1, l2) or _repeated_line2_suffix_decision(l1, l2)
     if repeated_suffix:
         return repeated_suffix

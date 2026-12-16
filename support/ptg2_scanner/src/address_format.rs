@@ -392,6 +392,26 @@ fn normalize_po_box(value: &str) -> String {
     format!("PO Box {}", &value[next..]).trim().to_owned()
 }
 
+fn normalize_display_mailstop_same_len(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some((end, is_long)) = super::v7::match_mail_stop_marker(bytes, pos) {
+            let replacement = if is_long { "mailstop" } else { "ms" };
+            out.push_str(replacement);
+            for _ in replacement.len()..(end - pos) {
+                out.push(' ');
+            }
+            pos = end;
+        } else {
+            out.push(char::from(bytes[pos]));
+            pos += 1;
+        }
+    }
+    out
+}
+
 fn separate_unit_marker(value: &str) -> String {
     let lower = value.to_ascii_lowercase();
     let bytes = value.as_bytes();
@@ -419,16 +439,17 @@ fn separate_unit_marker(value: &str) -> String {
 }
 
 struct UnitSource<'a> {
+    start: usize,
     prefix: &'a str,
     value: Option<&'a str>,
     boundary: u8,
     glued: bool,
 }
 
-fn unit_source(value: &str) -> Option<UnitSource<'_>> {
+fn unit_source_from(value: &str, min_start: usize) -> Option<UnitSource<'_>> {
     let lower = value.to_ascii_lowercase();
     let bytes = value.as_bytes();
-    for start in 0..bytes.len() {
+    for start in min_start..bytes.len() {
         if start > 0 && !matches!(bytes[start - 1], b' ' | b',') {
             continue;
         }
@@ -499,6 +520,7 @@ fn unit_source(value: &str) -> Option<UnitSource<'_>> {
             }
             if next == bytes.len() {
                 return Some(UnitSource {
+                    start: if start == 0 { 0 } else { start - 1 },
                     prefix: &value[start..prefix_end],
                     value: (end > begin).then_some(&value[begin..end]),
                     boundary: if start == 0 { b' ' } else { bytes[start - 1] },
@@ -532,33 +554,56 @@ fn unit_value_display(value: &str) -> String {
         .collect()
 }
 
-fn tail_unit_display(value: &str, line_one: bool) -> Option<(Option<String>, String)> {
-    let parse_value = separate_unit_marker(value);
+fn is_display_tenant_prefix(prefix: &str) -> bool {
+    matches!(prefix, "ste" | "unit" | "apt")
+}
+
+fn is_display_container_prefix(prefix: &str) -> bool {
+    matches!(prefix, "bldg" | "twr" | "pav")
+}
+
+fn filter_display_units(units: &[(String, String)], strip_containers: bool) -> Vec<String> {
+    let drop_containers =
+        strip_containers || units.iter().any(|(p, _)| is_display_tenant_prefix(p));
+    units
+        .iter()
+        .filter(|(p, _)| {
+            is_display_tenant_prefix(p) || (!drop_containers && is_display_container_prefix(p))
+        })
+        .map(|(_, display)| display.clone())
+        .collect()
+}
+
+fn tail_unit_display(value: &str, line_one: bool) -> Option<(Option<String>, String, String)> {
+    let ms_normalized = normalize_display_mailstop_same_len(value);
+    let parse_value = separate_unit_marker(&ms_normalized);
+    let padded_orig = format!(" {parse_value} ");
     let padded = format!(" {} ", parse_value.to_ascii_lowercase());
     let (normalized, start, _) = super::v7::tail_unit_v7(&padded)?;
-    let prefix = display_tables()
-        .unit_prefixes
-        .iter()
-        .find(|prefix| normalized.starts_with(prefix.as_str()))?;
+    let prefix = display_tables().unit_prefixes.iter().find(|prefix| {
+        normalized == prefix.as_str()
+            || (normalized.starts_with(prefix.as_str()) && normalized.len() > prefix.len())
+    })?;
     let raw_value = &normalized[prefix.len()..];
-    let source = unit_source(&parse_value);
-    if source.is_none() && padded[start..].contains(['/', '&']) {
+    let min_src = if start == 0 { 0 } else { start + 1 };
+    let source = unit_source_from(&padded_orig, min_src);
+    let is_kept_class = is_display_tenant_prefix(prefix) || is_display_container_prefix(prefix);
+    if is_kept_class && source.is_none() && padded[start..].contains(['/', '&']) {
         return None;
     }
     if raw_value.bytes().all(|byte| byte.is_ascii_alphabetic())
         && !raw_value.is_empty()
         && source
             .as_ref()
-            .is_some_and(|item| item.glued && item.prefix != "#")
+            .is_some_and(|item| item.start == start && item.glued && item.prefix != "#")
     {
         return None;
     }
-    let stripped = padded[..start].trim_matches([' ', '\t', '\n', '\r', ',', ';', ':']);
-    let street = (!stripped.is_empty()).then(|| {
-        value[..stripped.len().min(value.len())]
-            .trim_matches([' ', ',', ';', ':'])
-            .to_owned()
-    });
+    let source_padded = format!(" {value} ");
+    let street_trimmed = source_padded[..start.min(source_padded.len())]
+        .trim()
+        .trim_end_matches([' ', ',', ';', ':']);
+    let street = (!street_trimmed.is_empty()).then(|| street_trimmed.to_owned());
     if line_one
         && source.as_ref().is_some_and(|item| {
             display_tables()
@@ -580,7 +625,7 @@ fn tail_unit_display(value: &str, line_one: bool) -> Option<(Option<String>, Str
     } else {
         format!("{display} {}", unit_value_display(source_value))
     };
-    Some((street.filter(|text| !text.is_empty()), unit))
+    Some((street, prefix.clone(), unit))
 }
 
 fn has_street_suffix(value: &str) -> bool {
@@ -599,35 +644,51 @@ fn has_street_suffix(value: &str) -> bool {
             .is_some_and(|token| tables().suffix.contains_key(token))
 }
 
-fn address_component(value: String, kind: &str, us_style: bool) -> Option<String> {
+fn address_component(
+    value: String,
+    kind: &str,
+    us_style: bool,
+    strip_containers: bool,
+    preserve_streetless: bool,
+) -> Option<String> {
     let original = if us_style {
         normalize_box_hash(&value)
     } else {
         value
     };
     let mut remainder = Some(original.clone());
-    let mut units = Vec::new();
+    let mut units: Vec<(String, String)> = Vec::new();
     if us_style {
         while let Some(current) = remainder.as_deref() {
-            let Some((street, unit)) = tail_unit_display(current, kind == "line1") else {
+            let Some((street, prefix, unit)) = tail_unit_display(current, kind == "line1") else {
                 break;
             };
             if street.as_deref() == Some(current) {
                 break;
             }
-            units.insert(0, unit);
+            units.insert(0, (prefix, unit));
             remainder = street;
         }
     }
+    let mut kept_units = filter_display_units(&units, strip_containers);
     if kind == "line2" {
         if remainder.is_none() && !units.is_empty() {
-            return Some(units.join(", "));
+            if preserve_streetless {
+                let all_units: Vec<&str> =
+                    units.iter().map(|(_, display)| display.as_str()).collect();
+                return Some(all_units.join(", "));
+            }
+            return (!kept_units.is_empty()).then(|| kept_units.join(", "));
         }
         remainder = Some(original);
-        units.clear();
+        kept_units.clear();
     }
     let Some(remainder) = remainder else {
-        return (!units.is_empty()).then(|| units.join(", "));
+        if kind == "line1" && !units.is_empty() {
+            let all_units: Vec<&str> = units.iter().map(|(_, display)| display.as_str()).collect();
+            return Some(all_units.join(", "));
+        }
+        return (!kept_units.is_empty()).then(|| kept_units.join(", "));
     };
     let cleaned = trim_punctuation(&normalize_po_box(&remainder));
     let rendered = cleaned.map(|text| render_text(&text, kind, us_style));
@@ -636,12 +697,18 @@ fn address_component(value: String, kind: &str, us_style: bool) -> Option<String
         parts.push(rendered);
     }
     if kind == "line1" {
-        parts.extend(units);
+        parts.extend(kept_units);
     }
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-fn component(value: Option<&str>, kind: &str, us_style: bool) -> Option<String> {
+fn component(
+    value: Option<&str>,
+    kind: &str,
+    us_style: bool,
+    strip_containers: bool,
+    preserve_streetless: bool,
+) -> Option<String> {
     let cleaned = trim_punctuation(&clean(value)?)?;
     let cleaned = if us_style && matches!(kind, "line1" | "line2" | "city") {
         compound_directions(&cleaned)
@@ -649,7 +716,13 @@ fn component(value: Option<&str>, kind: &str, us_style: bool) -> Option<String> 
         cleaned
     };
     if matches!(kind, "line1" | "line2") {
-        return address_component(cleaned, kind, us_style);
+        return address_component(
+            cleaned,
+            kind,
+            us_style,
+            strip_containers,
+            preserve_streetless,
+        );
     }
     if kind == "postal"
         || kind == "state"
@@ -716,28 +789,46 @@ fn render(fields: [Option<&str>; 6]) -> Option<String> {
             country_key.as_str(),
             "US" | "USA" | "UNITEDSTATES" | "UNITEDSTATESOFAMERICA"
         );
-    let line_one = component(first, "line1", us_style);
-    let mut line_two = component(second, "line2", us_style);
+    let (strip_containers, preserve_streetless) = if us_style {
+        let decision = unit_decision(first, second);
+        let strip = decision.unit.starts_with("ste")
+            || decision.unit.starts_with("unit")
+            || decision.unit.starts_with("apt");
+        let street = street_norm_from_text(&decision.street_text);
+        let preserve = street
+            .as_deref()
+            .is_none_or(|value| value.starts_with("pobox"));
+        (strip, preserve)
+    } else {
+        (false, false)
+    };
+    let line_one = component(first, "line1", us_style, strip_containers, false);
+    let mut line_two = component(
+        second,
+        "line2",
+        us_style,
+        strip_containers,
+        preserve_streetless,
+    );
     if let (Some(one), Some(two)) = (&line_one, &line_two)
         && (one.eq_ignore_ascii_case(two) || same_display_unit(one, two, first, second))
     {
         line_two = None;
     }
-    let city = component(city, "city", us_style);
-    let state = component(state, "state", us_style);
-    let mut postal = component(postal, "postal", us_style);
-    if us_style && let Some(value) = &postal {
-        if value.len() == 9 && value.bytes().all(|byte| byte.is_ascii_digit()) {
-            postal = Some(format!("{}-{}", &value[..5], &value[5..]));
-        } else if value.len() == 10
-            && matches!(value.as_bytes()[5], b'-' | b' ')
-            && value[..5]
-                .bytes()
-                .chain(value[6..].bytes())
-                .all(|byte| byte.is_ascii_digit())
-        {
-            postal = Some(format!("{}-{}", &value[..5], &value[6..]));
-        }
+    let city = component(city, "city", us_style, false, false);
+    let state = component(state, "state", us_style, false, false);
+    let mut postal = component(postal, "postal", us_style, false, false);
+    if us_style
+        && let Some(value) = &postal
+        && ((value.len() == 9 && value.bytes().all(|byte| byte.is_ascii_digit()))
+            || (value.len() == 10
+                && matches!(value.as_bytes()[5], b'-' | b' ')
+                && value[..5]
+                    .bytes()
+                    .chain(value[6..].bytes())
+                    .all(|byte| byte.is_ascii_digit())))
+    {
+        postal = Some(value[..5].to_owned());
     }
     let state_postal = [state, postal]
         .into_iter()
@@ -757,7 +848,7 @@ fn render(fields: [Option<&str>; 6]) -> Option<String> {
                 if value.len() <= 3 && value.bytes().all(|byte| byte.is_ascii_alphabetic()) {
                     value.to_ascii_uppercase()
                 } else {
-                    component(Some(&value), "country", false).unwrap_or_default()
+                    component(Some(&value), "country", false, false, false).unwrap_or_default()
                 }
             })
             .filter(|value| !value.is_empty())

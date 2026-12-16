@@ -62,8 +62,20 @@ async def _formatted_renderer_schema() -> AsyncIterator[tuple[Database, str]]:
                     foundation._create_functions_sql(schema_name),
                 )
             )
-        await database.status(migration._humanize_component_function_sql(schema_name, compound_units=True))
-        await database.status(migration._formatted_address_function_sql(schema_name, compound_units=True))
+        await database.status(
+            migration._humanize_component_function_sql(
+                schema_name,
+                compound_units=True,
+                subpremise_cleanup=True,
+            )
+        )
+        await database.status(
+            migration._formatted_address_function_sql(
+                schema_name,
+                compound_units=True,
+                subpremise_cleanup=True,
+            )
+        )
         yield database, schema_name
     finally:
         await database.status(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE;')
@@ -169,6 +181,23 @@ ADDRESS_ROWS = (
     (None, None, "Example City", None, "12345-6789", None),
     (None, None, None, None, None, "GB"),
     ("\u00e9" * 1025, None, None, None, None, None),
+    ("100 Main St", "9th & 12th Floor", "Austin", "TX", "78701-1234", "US"),
+    ("100 Main St", "Floors 1 and 2", "Austin", "TX", "787011234", "US"),
+    ("100 Main St, 2nd Floor East Wing Suite 208", None, "Austin", "TX", "78701", "US"),
+    ("100 Main St, Building A", "Suite 200", "Austin", "TX", "78701", "US"),
+    ("100 Main St, Building A", "Floor 3", "Austin", "TX", "78701", "US"),
+    ("100 Main St, Mail Stop 196", None, "Austin", "TX", "78701", "US"),
+    ("100 Main St, M/S 123", None, "Austin", "TX", "78701", "US"),
+    ("100 Main St, # MS 8414", None, "Austin", "TX", "78701", "US"),
+    ("334-A MS 15 S", None, "Laurel", "MS", "39440", "US"),
+    ("334-A", "MS 15", "Laurel", "MS", "39440", "US"),
+    ("PO Box 10200", "PMB 5", "Austin", "TX", "78701", "US"),
+    ("100 Lake Front, Ste 200", None, "Austin", "TX", "78701", "US"),
+    ("100 Main St, PMB # 84", None, "Austin", "TX", "78701", "US"),
+    ("100 Main St", "PMB # 84", "Austin", "TX", "78701", "US"),
+    (None, "PMB # 84", "Austin", "TX", "78701", "US"),
+    ("PMB # 84, Suite 200", None, "Austin", "TX", "78701", "US"),
+    ("DEPARTMENT 1234", None, "Knoxville", "TN", "37995", "US"),
 )
 
 

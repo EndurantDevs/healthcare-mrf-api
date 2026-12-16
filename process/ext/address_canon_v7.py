@@ -81,6 +81,8 @@ ORDINAL_SUFFIX_BY_DIGIT_MAP = {1: "st", 2: "nd", 3: "rd"}
 
 UNIT_RANK_BY_PREFIX_MAP = {
     "bldg": 1,
+    "twr": 1,
+    "pav": 1,
     "wing": 2,
     "fl": 3,
     "lbby": 4,
@@ -105,12 +107,17 @@ UNIT_RANK_BY_PREFIX_MAP = {
     "hngr": 5,
     "key": 5,
     "stop": 5,
+    "pmb": 5,
 }
 SORTED_UNIT_RANK_PREFIXES = tuple(sorted(UNIT_RANK_BY_PREFIX_MAP, key=lambda prefix: (-len(prefix), prefix)))
+TENANT_UNIT_PREFIXES = frozenset({"ste", "unit", "apt"})
+CONTAINER_UNIT_PREFIXES = frozenset({"bldg", "twr", "pav"})
 
-V7_SINGLE_LETTER_UNIT_PREFIXES = frozenset({"apt", "ste", "unit", "bldg", "rm", "ofc", "lot", "spc"})
-V7_SPACED_UNIT_SUFFIX_PREFIXES = frozenset({"ste", "apt", "unit", "rm", "bldg"})
-V7_DIR_WORD_UNIT_PREFIXES = frozenset({"ste", "apt", "unit", "bldg", "fl", "rm", "ofc"})
+V7_SINGLE_LETTER_UNIT_PREFIXES = frozenset(
+    {"apt", "ste", "unit", "bldg", "twr", "pav", "rm", "ofc", "lot", "spc", "wing"}
+)
+V7_SPACED_UNIT_SUFFIX_PREFIXES = frozenset({"ste", "apt", "unit", "ofc", "rm", "bldg", "twr", "pav"})
+V7_DIR_WORD_UNIT_PREFIXES = frozenset({"ste", "apt", "unit", "bldg", "twr", "pav", "fl", "rm", "ofc", "wing"})
 V7_ROUTE_DESIGNATOR_TOKENS = frozenset({"interstate", "us", "sr", "sh", "cr", "fm", "ih", "i"})
 V7_NAMED_ROUTE_DESIGNATOR_TOKENS = frozenset({"interstate", "us", "sr", "sh", "cr", "fm", "ih"})
 
@@ -148,6 +155,12 @@ FLOOR_VALUE_V7_PATTERN = "|".join(
         "gnd",
     ]
 )
+FLOOR_LIST_SEP_PATTERN = r"\s*(?:,\s*(?:&|\band\b)|[,/&-]|\band\b)\s*"
+FLOOR_LIST_V7_PATTERN = rf"(?:{FLOOR_VALUE_V7_PATTERN})(?:{FLOOR_LIST_SEP_PATTERN}(?:{FLOOR_VALUE_V7_PATTERN})){{0,4}}"
+FLOOR_LIST_SEP_RE = re.compile(FLOOR_LIST_SEP_PATTERN, re.IGNORECASE)
+WING_VALUE_V7_PATTERN = (
+    r"(?:northeast|northwest|southeast|southwest|north|south|east|west|ne|nw|se|sw|[0-9]{1,3}[a-z]?|[a-z])"
+)
 
 UNIT_VALUE_CORE_PATTERN = (
     r"(?:[a-z]\s+[0-9]{1,5}[a-z]?"
@@ -178,11 +191,27 @@ GLUED_HASH_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 FLOOR_V7_RE = re.compile(
-    rf"^\s*\(?\s*({FLOOR_VALUE_V7_PATTERN})\s+(?:floor|flr|fl)\.?\s*\)?[\s.,;:-]*$",
+    rf"^\s*\(?\s*({FLOOR_LIST_V7_PATTERN})\s+(?:floors|floor|flr|fl)\.?\s*\)?[\s.,;:-]*$",
     re.IGNORECASE,
 )
 FLOOR_TAIL_V7_RE = re.compile(
-    rf"(^|[\s,(/-])({FLOOR_VALUE_V7_PATTERN})\s+(?:floor|flr|fl)\.?\s*\)?[\s.,;:-]*$",
+    rf"(^|[\s,(/-])({FLOOR_LIST_V7_PATTERN})\s+(?:floors|floor|flr|fl)\.?\s*\)?[\s.,;:-]*$",
+    re.IGNORECASE,
+)
+FLOOR_PREFIX_V7_RE = re.compile(
+    rf"^\s*\(?\s*(?:floors|floor|flr|fl)\.?(?:\s*[-:/#]\s*|\s+)({FLOOR_LIST_V7_PATTERN})\s*\)?[\s.,;:-]*$",
+    re.IGNORECASE,
+)
+FLOOR_PREFIX_TAIL_V7_RE = re.compile(
+    rf"(^|[\s,(/-])(?:floors|floor|flr|fl)\.?(?:\s*[-:/#]\s*|\s+)({FLOOR_LIST_V7_PATTERN})\s*\)?[\s.,;:-]*$",
+    re.IGNORECASE,
+)
+WING_V7_RE = re.compile(
+    rf"^\s*\(?\s*({WING_VALUE_V7_PATTERN})\s+wing\.?\s*\)?[\s.,;:-]*$",
+    re.IGNORECASE,
+)
+WING_TAIL_V7_RE = re.compile(
+    rf"(^|[\s,(/-])({WING_VALUE_V7_PATTERN})\s+wing\.?\s*\)?[\s.,;:-]*$",
     re.IGNORECASE,
 )
 PMB_TAIL_V7_RE = re.compile(
@@ -204,12 +233,19 @@ def fold_address_text(raw_text: str | None) -> str:
 
 
 def normalize_po_box_text(folded_text: str) -> str:
-    """Canonicalize PO Box labels and absorb '#NNN' before unit extraction."""
+    """Canonicalize PO Box labels, absorb '#NNN', and unify multi-word mail-stop tags."""
     normalized = re.sub(r"\bpost\s+office\s+box\b\.?", " pobox ", folded_text)
     normalized = re.sub(r"\bp\s*\.?\s*o\s*\.?\s*box\b\.?", " pobox ", normalized)
     normalized = re.sub(r"\bp\s*\.\s*o\s*\.\s*b\.?\b\.?", " pobox ", normalized)
     normalized = re.sub(r"\bpob\b\.?", " pobox ", normalized)
-    return re.sub(r"\bpobox\.?\s*(?:no\.?\s*)?#\s*([0-9a-z]+)", r"pobox \1", normalized)
+    normalized = re.sub(r"\bpobox\.?\s*(?:no\.?\s*)?#\s*([0-9a-z]+)", r"pobox \1", normalized)
+    normalized = re.sub(
+        r"\bmail\s+stop\b\.?(?=\s*[-:/#]?\s*(?:(?:no|num|number)\.?\s*)?(?:#\s*)?[a-z]?-?[0-9])",
+        " mailstop ",
+        normalized,
+    )
+    normalized = re.sub(r"\bm\s*/\s*s\b\.?(?=\s*[-:/#]?\s*[a-z]?-?[0-9])", " mailstop ", normalized)
+    return re.sub(r"#\s*ms\b\.?(?=\s*[-:/#]?\s*[a-z]?-?[0-9])", " mailstop ", normalized)
 
 
 def strip_unit_leading_zeros(cleaned_value: str) -> str:
@@ -234,6 +270,52 @@ def floor_value_norm_v7(raw_value: str | None) -> str:
         digits = pure_digits.group(1)
         return digits if len(digits) <= 3 else ""
     return ORDINAL_WORD_MAP.get(trimmed, "")
+
+
+def floor_list_norm_v7(raw_value: str | None) -> str:
+    """Normalize a single floor value or explicit floor list/range (rejecting space-only splits)."""
+    folded = fold_address_text(raw_value).strip()
+    if not folded:
+        return ""
+    parts = FLOOR_LIST_SEP_RE.split(folded)
+    if not parts or len(parts) > 5:
+        return ""
+    norms: list[str] = []
+    for part in parts:
+        norm = floor_value_norm_v7(part)
+        if not norm:
+            return ""
+        norms.append(norm)
+    return "-".join(norms)
+
+
+def wing_value_norm_v7(raw_value: str | None) -> str:
+    """Normalize a suffix-order wing qualifier (e.g. 'East Wing' -> 'winge', 'D Wing' -> 'wingd')."""
+    trimmed = re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", fold_address_text(raw_value))
+    if not trimmed or re.search(r"[^a-z0-9]", trimmed):
+        return ""
+    if trimmed in DIRECTION_WORD_TO_LETTER_MAP:
+        return f"wing{DIRECTION_WORD_TO_LETTER_MAP[trimmed]}"
+    if re.fullmatch(r"[a-z]", trimmed):
+        return f"wing{trimmed}"
+    if re.fullmatch(r"[0-9]{1,3}[a-z]?", trimmed):
+        return f"wing{strip_unit_leading_zeros(trimmed)}"
+    return ""
+
+
+def can_peel_guarded_tail_v7(prefix_text: str, *, allow_after_floor: bool = False) -> bool:
+    """Guard ambiguous tail forms ('MS 15' highway vs mail stop; '100 East Wing' street vs wing)."""
+    folded_prefix = fold_address_text(prefix_text)
+    rem_tokens = re.findall(r"[a-z0-9]+", folded_prefix)
+    if not rem_tokens:
+        return True
+    if folded_prefix.rstrip().endswith((",", "#")):
+        return True
+    if has_street_type_v7(rem_tokens):
+        return True
+    if not re.fullmatch(r"[0-9]+[a-z]?", rem_tokens[0]):
+        return True
+    return bool(allow_after_floor and rem_tokens[-1] in {"floor", "floors", "flr", "fl"})
 
 
 def _unit_prefix_v7(raw_prefix: str | None) -> str | None:
@@ -275,6 +357,11 @@ def _normalize_compound_unit_core(prefix: str, raw_token: str) -> str:
     return "-".join(parts)
 
 
+def _output_unit_prefix(prefix: str) -> str:
+    """Normalize valued Office designators to Suite so Office 200 unifies with Suite 200."""
+    return "ste" if prefix == "ofc" else prefix
+
+
 def _normalize_single_unit_part(prefix: str, token_text: str) -> str:
     cleaned = _normalize_compound_unit_core(prefix, token_text)
     if not cleaned:
@@ -282,7 +369,7 @@ def _normalize_single_unit_part(prefix: str, token_text: str) -> str:
     is_allowed_letter = prefix in V7_SINGLE_LETTER_UNIT_PREFIXES and len(cleaned) == 1 and cleaned.isalpha()
     if not is_allowed_letter and cleaned in PUB28_INVALID_UNIT_VALUES:
         return ""
-    return f"{prefix}{cleaned}"
+    return f"{_output_unit_prefix(prefix)}{cleaned}"
 
 
 def _normalize_two_unit_parts(prefix: str, first_raw: str, second_raw: str) -> str:
@@ -310,7 +397,7 @@ def _normalize_two_unit_parts(prefix: str, first_raw: str, second_raw: str) -> s
         return ""
     if not cleaned or cleaned in PUB28_INVALID_UNIT_VALUES:
         return ""
-    return f"{prefix}{cleaned}"
+    return f"{_output_unit_prefix(prefix)}{cleaned}"
 
 
 def normalize_unit_value_v7(raw_prefix: str | None, raw_value: str | None) -> tuple[str, bool]:
@@ -322,7 +409,7 @@ def normalize_unit_value_v7(raw_prefix: str | None, raw_value: str | None) -> tu
     if not folded:
         return (prefix, False) if prefix in PUB28_UNIT_NO_RANGE else ("", False)
     if prefix == "fl":
-        floor_norm = floor_value_norm_v7(folded)
+        floor_norm = floor_list_norm_v7(folded)
         if floor_norm:
             return f"fl{floor_norm}", True
         outer_trimmed = re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", folded)
@@ -354,21 +441,46 @@ def parse_unit_regex_match(matched: re.Match[str], *, has_lead_group: bool) -> t
 
 
 def tail_unit_v7(street_text: str) -> tuple[str, int, bool] | None:
-    """Locate one trailing floor, standard unit, or glued ``#unit`` at the end of ``street_text``."""
+    """Locate one trailing floor, wing, standard unit, or glued ``#unit`` at the end of ``street_text``."""
     floor_pos = 0
     while floor_pos < len(street_text):
         floor_match = FLOOR_TAIL_V7_RE.search(street_text, floor_pos)
         if not floor_match:
             break
-        floor_norm = floor_value_norm_v7(floor_match.group(2))
+        floor_norm = floor_list_norm_v7(floor_match.group(2))
         if floor_norm:
             return f"fl{floor_norm}", floor_match.start(), True
         floor_pos = floor_match.start() + 1
+    floor_pfx_pos = 0
+    while floor_pfx_pos < len(street_text):
+        floor_pfx_match = FLOOR_PREFIX_TAIL_V7_RE.search(street_text, floor_pfx_pos)
+        if not floor_pfx_match:
+            break
+        floor_norm = floor_list_norm_v7(floor_pfx_match.group(2))
+        if floor_norm:
+            return f"fl{floor_norm}", floor_pfx_match.start(), True
+        floor_pfx_pos = floor_pfx_match.start() + 1
+    wing_pos = 0
+    while wing_pos < len(street_text):
+        wing_match = WING_TAIL_V7_RE.search(street_text, wing_pos)
+        if not wing_match:
+            break
+        wing_norm = wing_value_norm_v7(wing_match.group(2))
+        if wing_norm and can_peel_guarded_tail_v7(street_text[: wing_match.start()], allow_after_floor=True):
+            return wing_norm, wing_match.start(), True
+        wing_pos = wing_match.start() + 1
     unit_pos = 0
     while unit_pos < len(street_text):
         unit_match = UNIT_TAIL_V7_RE.search(street_text, unit_pos)
         if not unit_match:
             break
+        raw_pfx = (unit_match.group(2) or unit_match.group(4) or "").strip().lower()
+        if raw_pfx == "pmb" and "pobox" in street_text:
+            unit_pos = unit_match.start() + 1
+            continue
+        if raw_pfx == "ms" and not can_peel_guarded_tail_v7(street_text[: unit_match.start()]):
+            unit_pos = unit_match.start() + 1
+            continue
         unit, has_value = parse_unit_regex_match(unit_match, has_lead_group=True)
         if unit:
             return unit, unit_match.start(), has_value
@@ -386,27 +498,43 @@ def tail_unit_v7(street_text: str) -> tuple[str, int, bool] | None:
     return None
 
 
-def _unit_part_sort_key(unit_text: str) -> tuple[int, str, str]:
-    """Rank a normalized unit part from outer container to inner suite."""
+def unit_prefix_kind_v8(unit_text: str) -> str:
+    """Return the canonical prefix code for one normalized unit token."""
     for prefix in SORTED_UNIT_RANK_PREFIXES:
         if unit_text.startswith(prefix):
-            return (UNIT_RANK_BY_PREFIX_MAP[prefix], prefix, unit_text)
+            return prefix
+    return ""
+
+
+def _unit_part_sort_key(unit_text: str) -> tuple[int, str, str]:
+    """Rank a normalized unit part from outer container to inner suite."""
+    prefix = unit_prefix_kind_v8(unit_text)
+    if prefix:
+        return (UNIT_RANK_BY_PREFIX_MAP[prefix], prefix, unit_text)
     return (9, "", unit_text)
 
 
-def combine_unit_parts_v7(units: list[str]) -> str:
-    """Deduplicate and order compound unit parts from outer container to inner suite."""
+def combine_unit_parts_v7(units: list[str], *, has_street: bool = True) -> str:
+    """Strip noise subpremises and paired containers on street addresses, preserving streetless lockboxes."""
     unique_units = list(dict.fromkeys(unit for unit in units if unit))
-    if len(unique_units) <= 1:
-        return unique_units[0] if unique_units else ""
-    unique_units.sort(key=_unit_part_sort_key)
-    return "".join(unique_units)
+    if not has_street:
+        kept_units = unique_units
+    else:
+        tenant_units = [unit for unit in unique_units if unit_prefix_kind_v8(unit) in TENANT_UNIT_PREFIXES]
+        if tenant_units:
+            kept_units = tenant_units
+        else:
+            kept_units = [unit for unit in unique_units if unit_prefix_kind_v8(unit) in CONTAINER_UNIT_PREFIXES]
+    if len(kept_units) <= 1:
+        return kept_units[0] if kept_units else ""
+    kept_units.sort(key=_unit_part_sort_key)
+    return "".join(kept_units)
 
 
 def peel_additional_units_v7(street_text: str, collected_units: list[str]) -> str:
-    """Iteratively peel trailing PMB tags and valued secondary units from ``street_text``."""
+    """Iteratively peel trailing secondary units and guarded positional markers from ``street_text``."""
     current = street_text
-    for _ in range(4):
+    for _ in range(6):
         if "pobox" not in current:
             pmb_match = PMB_TAIL_V7_RE.search(current)
             if pmb_match:
@@ -418,13 +546,13 @@ def peel_additional_units_v7(street_text: str, collected_units: list[str]) -> st
         if not tail:
             break
         unit_extra, cut_at, has_value = tail
-        if not has_value:
-            break
         remainder = current[:cut_at]
         remainder_tokens = re.findall(r"[a-z0-9]+", remainder)
         if len(remainder_tokens) < 2:
             break
         if not (re.match(r"^[0-9]+[a-z]?$", remainder_tokens[0]) or remainder_tokens[0] == "pobox"):
+            break
+        if not has_value and not (has_named_street_type_v7(remainder_tokens) or remainder.rstrip().endswith(",")):
             break
         collected_units.append(unit_extra)
         current = remainder + " "

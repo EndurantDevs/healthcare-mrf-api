@@ -28,7 +28,7 @@ def _refresh_display(*, compound_units: bool) -> None:
                 text("SELECT to_regprocedure(:signature) IS NOT NULL"), {"signature": qualified}
             ):
                 continue
-        op.execute(display[builder](schema, compound_units=compound_units))
+        op.execute(display[builder](schema, compound_units=compound_units, subpremise_cleanup=compound_units))
 
 
 def upgrade() -> None:

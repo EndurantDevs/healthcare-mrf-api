@@ -118,7 +118,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Floor 2, City, MO 64055"
+    "formatted_address": "100 Main Street, City, MO 64055"
   },
   {
     "input": [
@@ -129,7 +129,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Floor A, City, MO 64055"
+    "formatted_address": "100 Main Street, City, MO 64055"
   },
   {
     "input": [
@@ -338,7 +338,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Building A, Suite 2, City, MO 64055"
+    "formatted_address": "100 Main Street, Suite 2, City, MO 64055"
   },
   {
     "input": [
@@ -349,7 +349,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Apartment 2, Office, City, MO 64055"
+    "formatted_address": "100 Main Street, Apartment 2, City, MO 64055"
   },
   {
     "input": [
@@ -360,7 +360,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Building A, Suite 2, City, MO 64055"
+    "formatted_address": "100 Main Street, Suite 2, City, MO 64055"
   },
   {
     "input": [
@@ -525,7 +525,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Office, City, MO 64055"
+    "formatted_address": "100 Main Street, City, MO 64055"
   },
   {
     "input": [
@@ -536,7 +536,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Office, City, MO 64055"
+    "formatted_address": "100 Main Street, City, MO 64055"
   },
   {
     "input": [
@@ -547,7 +547,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Office 200, City, MO 64055"
+    "formatted_address": "100 Main Street, Suite 200, City, MO 64055"
   },
   {
     "input": [
@@ -558,7 +558,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street North, Office, City, MO 64055"
+    "formatted_address": "100 Main Street North, City, MO 64055"
   },
   {
     "input": [
@@ -569,7 +569,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Department 2, City, MO 64055"
+    "formatted_address": "100 Main Street, City, MO 64055"
   },
   {
     "input": [
@@ -580,7 +580,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Space 4, City, MO 64055"
+    "formatted_address": "100 Main Street, City, MO 64055"
   },
   {
     "input": [
@@ -591,7 +591,7 @@
       "64055",
       "US"
     ],
-    "formatted_address": "100 Main Street, Penthouse, City, MO 64055"
+    "formatted_address": "100 Main Street, City, MO 64055"
   },
   {
     "input": [
@@ -701,7 +701,7 @@
       "12345-6789",
       null
     ],
-    "formatted_address": "Example City, 12345-6789"
+    "formatted_address": "Example City, 12345"
   },
   {
     "input": [

@@ -181,7 +181,7 @@ fn candidate_address_units_and_unkeyable_inputs_are_exact() {
         Some("60601"),
         Some("US"),
     );
-    assert_eq!(punctuated_floor.unit_norm, "fl2");
+    assert_eq!(punctuated_floor.unit_norm, "");
     assert_eq!(punctuated_floor.line1_norm.as_deref(), Some("123mainst"));
 
     let duplicate_floor = canonicalize_address(
@@ -192,7 +192,7 @@ fn candidate_address_units_and_unkeyable_inputs_are_exact() {
         Some("60601"),
         Some("US"),
     );
-    assert_eq!(duplicate_floor.unit_norm, "fl2");
+    assert_eq!(duplicate_floor.unit_norm, "");
     assert_eq!(duplicate_floor.line1_norm.as_deref(), Some("123mainst"));
 
     let line_one_floor = canonicalize_address(
@@ -203,7 +203,7 @@ fn candidate_address_units_and_unkeyable_inputs_are_exact() {
         Some("60601"),
         Some("US"),
     );
-    assert_eq!(line_one_floor.unit_norm, "fl2");
+    assert_eq!(line_one_floor.unit_norm, "");
     assert_eq!(line_one_floor.line1_norm.as_deref(), Some("123mainst"));
 
     let trailing_period_floor = canonicalize_address(
@@ -214,7 +214,7 @@ fn candidate_address_units_and_unkeyable_inputs_are_exact() {
         Some("60601"),
         Some("US"),
     );
-    assert_eq!(trailing_period_floor.unit_norm, "fl2");
+    assert_eq!(trailing_period_floor.unit_norm, "");
     assert_eq!(
         trailing_period_floor.line1_norm.as_deref(),
         Some("123mainst")

@@ -121,6 +121,119 @@ fn match_dotted_po_phrase(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+pub(super) fn has_mail_stop_number_lookahead(
+    bytes: &[u8],
+    start: usize,
+    allow_no_word: bool,
+) -> bool {
+    let mut pos = skip_spaces(bytes, start);
+    if bytes
+        .get(pos)
+        .is_some_and(|b| matches!(b, b'-' | b':' | b'/' | b'#'))
+    {
+        pos = skip_spaces(bytes, pos + 1);
+    }
+    if allow_no_word {
+        for word in [b"number".as_slice(), b"num".as_slice(), b"no".as_slice()] {
+            if pos + word.len() <= bytes.len()
+                && bytes[pos..pos + word.len()].eq_ignore_ascii_case(word)
+            {
+                let mut next = pos + word.len();
+                if bytes.get(next) == Some(&b'.') {
+                    next += 1;
+                }
+                pos = skip_spaces(bytes, next);
+                break;
+            }
+        }
+        if bytes.get(pos) == Some(&b'#') {
+            pos = skip_spaces(bytes, pos + 1);
+        }
+    }
+    if bytes.get(pos).is_some_and(|b| b.is_ascii_alphabetic()) {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'-') {
+        pos += 1;
+    }
+    bytes.get(pos).is_some_and(|b| b.is_ascii_digit())
+}
+
+pub(super) fn match_mail_stop_marker(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    // Returns Some((end, is_long_mailstop)) where is_long_mailstop=true for "mail stop" and false for "m/s" / "# ms".
+    if is_word_start(bytes, start)
+        && start + 4 <= bytes.len()
+        && bytes[start..start + 4].eq_ignore_ascii_case(b"mail")
+    {
+        let after_mail = skip_spaces(bytes, start + 4);
+        if after_mail > start + 4
+            && after_mail + 4 <= bytes.len()
+            && bytes[after_mail..after_mail + 4].eq_ignore_ascii_case(b"stop")
+            && is_word_end(bytes, after_mail + 4)
+        {
+            let mut end = after_mail + 4;
+            if bytes.get(end) == Some(&b'.') {
+                end += 1;
+            }
+            if has_mail_stop_number_lookahead(bytes, end, true) {
+                return Some((end, true));
+            }
+        }
+    }
+    if is_word_start(bytes, start) && bytes[start].eq_ignore_ascii_case(&b'm') {
+        let after_m = skip_spaces(bytes, start + 1);
+        if bytes.get(after_m) == Some(&b'/') {
+            let after_slash = skip_spaces(bytes, after_m + 1);
+            if bytes
+                .get(after_slash)
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b's'))
+                && is_word_end(bytes, after_slash + 1)
+            {
+                let mut end = after_slash + 1;
+                if bytes.get(end) == Some(&b'.') {
+                    end += 1;
+                }
+                if has_mail_stop_number_lookahead(bytes, end, false) {
+                    return Some((end, false));
+                }
+            }
+        }
+    }
+    if bytes[start] == b'#' {
+        let after_hash = skip_spaces(bytes, start + 1);
+        if after_hash + 2 <= bytes.len()
+            && bytes[after_hash..after_hash + 2].eq_ignore_ascii_case(b"ms")
+            && is_word_end(bytes, after_hash + 2)
+        {
+            let mut end = after_hash + 2;
+            if bytes.get(end) == Some(&b'.') {
+                end += 1;
+            }
+            if has_mail_stop_number_lookahead(bytes, end, false) {
+                return Some((end, false));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_mail_stop_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some((end, _)) = match_mail_stop_marker(bytes, pos) {
+            out.push_str(" mailstop ");
+            pos = end;
+        } else {
+            let ch = text[pos..].chars().next().expect("valid utf8");
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
 pub(super) fn normalize_po_box_text(folded: &str) -> String {
     let bytes = folded.as_bytes();
     let mut pass1 = String::with_capacity(folded.len() + 8);
@@ -135,7 +248,8 @@ pub(super) fn normalize_po_box_text(folded: &str) -> String {
             pos += ch.len_utf8();
         }
     }
-    absorb_pobox_hash(&pass1)
+    let pass2 = absorb_pobox_hash(&pass1);
+    normalize_mail_stop_text(&pass2)
 }
 
 fn absorb_pobox_hash(text: &str) -> String {
@@ -198,19 +312,30 @@ pub(super) fn dir_word_to_letter(word: &str) -> Option<&'static str> {
 pub(super) fn is_single_letter_prefix_v7(prefix: &str) -> bool {
     matches!(
         prefix,
-        "apt" | "ste" | "unit" | "bldg" | "rm" | "ofc" | "lot" | "spc"
+        "apt" | "ste" | "unit" | "bldg" | "twr" | "pav" | "rm" | "ofc" | "lot" | "spc" | "wing"
     )
 }
 
 pub(super) fn is_spaced_suffix_prefix_v7(prefix: &str) -> bool {
-    matches!(prefix, "ste" | "apt" | "unit" | "rm" | "bldg")
+    matches!(
+        prefix,
+        "ste" | "apt" | "unit" | "ofc" | "rm" | "bldg" | "twr" | "pav"
+    )
 }
 
 pub(super) fn is_dir_word_prefix_v7(prefix: &str) -> bool {
     matches!(
         prefix,
-        "ste" | "apt" | "unit" | "bldg" | "fl" | "rm" | "ofc"
+        "ste" | "apt" | "unit" | "bldg" | "twr" | "pav" | "fl" | "rm" | "ofc" | "wing"
     )
+}
+
+fn output_unit_prefix(prefix: &str) -> &str {
+    if prefix == "ofc" {
+        "ste"
+    } else {
+        prefix
+    }
 }
 
 pub(super) fn strip_unit_leading_zeros(cleaned: &str) -> String {
@@ -250,6 +375,170 @@ pub(super) fn floor_value_norm_v7(value: &str) -> Option<String> {
         return (!digits.is_empty() && digits.len() <= 3).then(|| digits.to_string());
     }
     ordinal_word_value(trimmed).map(str::to_string)
+}
+
+fn consume_floor_list_sep(bytes: &[u8], start: usize) -> Option<usize> {
+    let pos = skip_spaces(bytes, start);
+    if pos >= bytes.len() {
+        return None;
+    }
+    match bytes[pos] {
+        b',' => {
+            let after_comma = skip_spaces(bytes, pos + 1);
+            if bytes.get(after_comma) == Some(&b'&') {
+                return Some(skip_spaces(bytes, after_comma + 1));
+            }
+            if bytes[after_comma..].starts_with(b"and") && is_word_end(bytes, after_comma + 3) {
+                return Some(skip_spaces(bytes, after_comma + 3));
+            }
+            Some(after_comma)
+        }
+        b'/' | b'&' | b'-' => Some(skip_spaces(bytes, pos + 1)),
+        b'a' if pos > start && bytes[pos..].starts_with(b"and") && is_word_end(bytes, pos + 3) => {
+            Some(skip_spaces(bytes, pos + 3))
+        }
+        _ => None,
+    }
+}
+
+fn consume_floor_list_at(text: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut pos = start;
+    let mut norms: Vec<String> = Vec::with_capacity(5);
+    loop {
+        let atom_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphanumeric() {
+            pos += 1;
+        }
+        if pos == atom_start {
+            return None;
+        }
+        let norm = floor_value_norm_v7(&text[atom_start..pos])?;
+        norms.push(norm);
+        let atom_end = pos;
+        if norms.len() >= 5 {
+            return Some((norms.join("-"), atom_end));
+        }
+        let Some(next_start) = consume_floor_list_sep(bytes, atom_end) else {
+            return Some((norms.join("-"), atom_end));
+        };
+        let mut peek_end = next_start;
+        while peek_end < bytes.len() && bytes[peek_end].is_ascii_alphanumeric() {
+            peek_end += 1;
+        }
+        if peek_end == next_start || floor_value_norm_v7(&text[next_start..peek_end]).is_none() {
+            return Some((norms.join("-"), atom_end));
+        }
+        pos = next_start;
+    }
+}
+
+pub(super) fn floor_list_norm_v7(value: &str) -> Option<String> {
+    let folded = fold_address_text(value);
+    let trimmed = folded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    let mut norms: Vec<String> = Vec::with_capacity(5);
+    loop {
+        let mut next_sep_start = pos;
+        let mut found_sep: Option<usize> = None;
+        while next_sep_start < bytes.len() {
+            let b = bytes[next_sep_start];
+            if matches!(b, b',' | b'/' | b'&' | b'-') {
+                found_sep = consume_floor_list_sep(bytes, next_sep_start);
+                break;
+            }
+            if b.is_ascii_whitespace() {
+                let ws_end = skip_spaces(bytes, next_sep_start);
+                if ws_end < bytes.len() {
+                    if matches!(bytes[ws_end], b',' | b'/' | b'&' | b'-') {
+                        found_sep = consume_floor_list_sep(bytes, next_sep_start);
+                        break;
+                    }
+                    if bytes[ws_end..].starts_with(b"and") && is_word_end(bytes, ws_end + 3) {
+                        found_sep = Some(skip_spaces(bytes, ws_end + 3));
+                        break;
+                    }
+                }
+            }
+            next_sep_start += 1;
+        }
+        let part = &trimmed[pos..next_sep_start];
+        norms.push(floor_value_norm_v7(part)?);
+        if norms.len() > 5 {
+            return None;
+        }
+        match found_sep {
+            Some(after_sep) => {
+                if after_sep >= bytes.len() {
+                    return None;
+                }
+                pos = after_sep;
+            }
+            None => break,
+        }
+    }
+    Some(norms.join("-"))
+}
+
+pub(super) fn wing_value_norm_v7(value: &str) -> Option<String> {
+    let folded = fold_address_text(value);
+    let trimmed = folded.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if let Some(dir) = dir_word_to_letter(trimmed) {
+        return Some(format!("wing{dir}"));
+    }
+    if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_lowercase() {
+        return Some(format!("wing{trimmed}"));
+    }
+    let bytes = trimmed.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digits)
+        && (digits == bytes.len()
+            || (digits + 1 == bytes.len() && bytes[digits].is_ascii_lowercase()))
+    {
+        return Some(format!("wing{}", strip_unit_leading_zeros(trimmed)));
+    }
+    None
+}
+
+fn has_street_type_v7(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .skip(1)
+        .any(|token| street_token_is_suffix(token))
+        || has_route_designator_v7(tokens, false)
+}
+
+pub(super) fn can_peel_guarded_tail(prefix_text: &str, allow_after_floor: bool) -> bool {
+    let folded = fold_address_text(prefix_text);
+    let rem_tokens: Vec<&str> = folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if rem_tokens.is_empty() {
+        return true;
+    }
+    let trimmed_end = folded.trim_end();
+    if trimmed_end.ends_with(',') || trimmed_end.ends_with('#') {
+        return true;
+    }
+    if has_street_type_v7(&rem_tokens) {
+        return true;
+    }
+    if !house_number_token(rem_tokens[0]) {
+        return true;
+    }
+    allow_after_floor
+        && matches!(
+            *rem_tokens.last().unwrap(),
+            "floor" | "floors" | "flr" | "fl"
+        )
 }
 
 fn normalize_hyphen_unit_atom(prefix: &str, raw_atom: &str) -> String {
@@ -349,7 +638,7 @@ fn normalize_single_part(prefix: &str, token: &str, tbl: &Pub28Tables) -> String
     if !is_single_alpha && tbl.invalid_unit_values.contains(&cleaned) {
         return String::new();
     }
-    format!("{prefix}{cleaned}")
+    format!("{}{cleaned}", output_unit_prefix(prefix))
 }
 
 fn is_digits_1_to_5_opt_alpha(value: &str) -> bool {
@@ -406,7 +695,7 @@ fn normalize_two_parts(
     if cleaned.is_empty() || tbl.invalid_unit_values.contains(&cleaned) {
         return String::new();
     }
-    format!("{prefix}{cleaned}")
+    format!("{}{cleaned}", output_unit_prefix(prefix))
 }
 
 pub(super) fn normalize_unit_value_v7(raw_prefix: &str, raw_value: &str) -> (String, bool) {
@@ -424,7 +713,7 @@ pub(super) fn normalize_unit_value_v7(raw_prefix: &str, raw_value: &str) -> (Str
         };
     }
     if prefix == "fl" {
-        if let Some(floor_val) = floor_value_norm_v7(trimmed) {
+        if let Some(floor_val) = floor_list_norm_v7(trimmed) {
             return (format!("fl{floor_val}"), true);
         }
         let outer = trimmed.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
@@ -613,6 +902,10 @@ fn parse_separated_unit_val(text: &str, start: usize) -> Option<Option<&str>> {
 }
 
 pub(super) fn parse_unit_at_v7(text: &str, start: usize) -> UnitMatch {
+    parse_unit_at_v7_guarded(text, start, false, true)
+}
+
+fn parse_unit_at_v7_guarded(text: &str, start: usize, skip_pmb: bool, allow_ms: bool) -> UnitMatch {
     let tail = &text[start..];
     if tail.starts_with('#') {
         let val_start = skip_spaces(text.as_bytes(), start + 1);
@@ -631,6 +924,12 @@ pub(super) fn parse_unit_at_v7(text: &str, start: usize) -> UnitMatch {
             continue;
         }
         if let Some(opt_val) = match_text_unit_after_key(text, start + key.len()) {
+            if key == "pmb" && skip_pmb {
+                return no_unit_match();
+            }
+            if key == "ms" && !allow_ms {
+                return no_unit_match();
+            }
             let (unit, has_value) = normalize_unit_value_v7(key, opt_val.unwrap_or(""));
             return UnitMatch {
                 matched: true,
@@ -644,21 +943,16 @@ pub(super) fn parse_unit_at_v7(text: &str, start: usize) -> UnitMatch {
 
 pub(super) fn parse_floor_at_v7(text: &str, start: usize) -> UnitMatch {
     let bytes = text.as_bytes();
-    let mut pos = start;
-    while pos < bytes.len() && bytes[pos].is_ascii_alphanumeric() {
-        pos += 1;
-    }
-    if pos == start {
-        return no_unit_match();
-    }
-    let Some(floor_val) = floor_value_norm_v7(&text[start..pos]) else {
+    let Some((floor_val, list_end)) = consume_floor_list_at(text, start) else {
         return no_unit_match();
     };
-    let word_start = skip_spaces(bytes, pos);
-    if word_start == pos {
+    let word_start = skip_spaces(bytes, list_end);
+    if word_start == list_end {
         return no_unit_match();
     }
-    let word_len = if bytes[word_start..].starts_with(b"floor") {
+    let word_len = if bytes[word_start..].starts_with(b"floors") {
+        6
+    } else if bytes[word_start..].starts_with(b"floor") {
         5
     } else if bytes[word_start..].starts_with(b"flr") {
         3
@@ -681,13 +975,88 @@ pub(super) fn parse_floor_at_v7(text: &str, start: usize) -> UnitMatch {
     }
 }
 
+pub(super) fn parse_floor_prefix_at_v7(text: &str, start: usize) -> UnitMatch {
+    let bytes = text.as_bytes();
+    let word_len = if bytes[start..].starts_with(b"floors") {
+        6
+    } else if bytes[start..].starts_with(b"floor") {
+        5
+    } else if bytes[start..].starts_with(b"flr") {
+        3
+    } else if bytes[start..].starts_with(b"fl") {
+        2
+    } else {
+        return no_unit_match();
+    };
+    let mut pos = start + word_len;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+    }
+    let after_ws = skip_spaces(bytes, pos);
+    let val_start = if bytes
+        .get(after_ws)
+        .is_some_and(|b| matches!(b, b'-' | b':' | b'/' | b'#'))
+    {
+        skip_spaces(bytes, after_ws + 1)
+    } else if after_ws > pos {
+        after_ws
+    } else {
+        return no_unit_match();
+    };
+    let Some((floor_val, list_end)) = consume_floor_list_at(text, val_start) else {
+        return no_unit_match();
+    };
+    if !is_trailing_unit_remainder_allowed(&text[list_end..]) {
+        return no_unit_match();
+    }
+    UnitMatch {
+        matched: true,
+        unit: format!("fl{floor_val}"),
+        has_value: true,
+    }
+}
+
+pub(super) fn parse_wing_at_v7(text: &str, start: usize) -> UnitMatch {
+    let bytes = text.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() && bytes[pos].is_ascii_alphanumeric() {
+        pos += 1;
+    }
+    if pos == start {
+        return no_unit_match();
+    }
+    let Some(wing_unit) = wing_value_norm_v7(&text[start..pos]) else {
+        return no_unit_match();
+    };
+    let word_start = skip_spaces(bytes, pos);
+    if word_start == pos || !bytes[word_start..].starts_with(b"wing") {
+        return no_unit_match();
+    }
+    let mut end = word_start + 4;
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+    }
+    if !is_trailing_unit_remainder_allowed(&text[end..]) {
+        return no_unit_match();
+    }
+    UnitMatch {
+        matched: true,
+        unit: wing_unit,
+        has_value: true,
+    }
+}
+
 pub(super) fn parse_full_unit_v7(text: &str) -> UnitMatch {
+    parse_full_unit_v7_guarded(text, false, true)
+}
+
+pub(super) fn parse_full_unit_v7_guarded(text: &str, skip_pmb: bool, allow_ms: bool) -> UnitMatch {
     let bytes = text.as_bytes();
     let mut start = skip_spaces(bytes, 0);
     if bytes.get(start) == Some(&b'(') {
         start = skip_spaces(bytes, start + 1);
     }
-    parse_unit_at_v7(text, start)
+    parse_unit_at_v7_guarded(text, start, skip_pmb, allow_ms)
 }
 
 pub(super) fn parse_full_floor_v7(text: &str) -> UnitMatch {
@@ -696,7 +1065,20 @@ pub(super) fn parse_full_floor_v7(text: &str) -> UnitMatch {
     if bytes.get(start) == Some(&b'(') {
         start = skip_spaces(bytes, start + 1);
     }
-    parse_floor_at_v7(text, start)
+    let suffix_match = parse_floor_at_v7(text, start);
+    if suffix_match.matched && !suffix_match.unit.is_empty() {
+        return suffix_match;
+    }
+    parse_floor_prefix_at_v7(text, start)
+}
+
+pub(super) fn parse_full_wing_v7(text: &str) -> UnitMatch {
+    let bytes = text.as_bytes();
+    let mut start = skip_spaces(bytes, 0);
+    if bytes.get(start) == Some(&b'(') {
+        start = skip_spaces(bytes, start + 1);
+    }
+    parse_wing_at_v7(text, start)
 }
 
 fn is_tail_lead_char(ch: char) -> bool {
@@ -725,12 +1107,40 @@ pub(super) fn tail_unit_v7(text: &str) -> Option<(String, usize, bool)> {
         } else {
             continue;
         };
-        let candidate = parse_unit_at_v7(text, start);
+        let floor = parse_floor_prefix_at_v7(text, start);
+        if floor.matched && !floor.unit.is_empty() {
+            return Some((floor.unit, idx, true));
+        }
+    }
+    for (idx, ch) in text.char_indices() {
+        let start = if idx == 0 && !is_tail_lead_char(ch) {
+            0
+        } else if is_tail_lead_char(ch) {
+            idx + ch.len_utf8()
+        } else {
+            continue;
+        };
+        let wing = parse_wing_at_v7(text, start);
+        if wing.matched && !wing.unit.is_empty() && can_peel_guarded_tail(&text[..idx], true) {
+            return Some((wing.unit, idx, true));
+        }
+    }
+    let has_pobox = text.contains("pobox");
+    for (idx, ch) in text.char_indices() {
+        let start = if idx == 0 && !is_tail_lead_char(ch) {
+            0
+        } else if is_tail_lead_char(ch) {
+            idx + ch.len_utf8()
+        } else {
+            continue;
+        };
+        let allow_ms = can_peel_guarded_tail(&text[..idx], false);
+        let candidate = parse_unit_at_v7_guarded(text, start, has_pobox, allow_ms);
         if candidate.matched && !candidate.unit.is_empty() {
             return Some((candidate.unit, idx, candidate.has_value));
         }
     }
-    if !text.contains("pobox") {
+    if !has_pobox {
         let bytes = text.as_bytes();
         for idx in 1..bytes.len() {
             if bytes[idx] == b'#' && bytes[idx - 1].is_ascii_alphanumeric() {
@@ -799,7 +1209,7 @@ pub(super) fn strip_trailing_pmb(text: &str) -> Option<String> {
 }
 
 pub(super) fn peel_additional_units_v7(mut street: String, collected: &mut Vec<String>) -> String {
-    for _ in 0..4 {
+    for _ in 0..6 {
         if let Some(trimmed) = strip_trailing_pmb(&street) {
             street = trimmed;
             continue;
@@ -807,15 +1217,18 @@ pub(super) fn peel_additional_units_v7(mut street: String, collected: &mut Vec<S
         let Some((unit_extra, cut_at, has_value)) = tail_unit_v7(&street) else {
             break;
         };
-        if !has_value {
-            break;
-        }
         let rem = &street[..cut_at];
         let rem_tokens: Vec<&str> = rem
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
             .collect();
         if rem_tokens.len() < 2 || !(house_number_token(rem_tokens[0]) || rem_tokens[0] == "pobox")
+        {
+            break;
+        }
+        if !(has_value
+            || super::has_named_street_type(&rem_tokens)
+            || rem.trim_end().ends_with(','))
         {
             break;
         }
@@ -843,12 +1256,15 @@ fn unit_sort_rank(unit: &str) -> (u8, &'static str) {
         ("slip", 5),
         ("hngr", 5),
         ("stop", 5),
+        ("twr", 1),
+        ("pav", 1),
         ("ste", 5),
         ("apt", 5),
         ("ofc", 5),
         ("spc", 5),
         ("lot", 5),
         ("key", 5),
+        ("pmb", 5),
         ("fl", 3),
         ("ph", 4),
         ("rm", 5),
@@ -861,24 +1277,50 @@ fn unit_sort_rank(unit: &str) -> (u8, &'static str) {
     (9, "")
 }
 
-pub(super) fn combine_unit_parts_v7(units: Vec<String>) -> String {
+fn is_tenant_unit_prefix(prefix: &str) -> bool {
+    matches!(prefix, "ste" | "unit" | "apt")
+}
+
+fn is_container_unit_prefix(prefix: &str) -> bool {
+    matches!(prefix, "bldg" | "twr" | "pav")
+}
+
+pub(super) fn combine_unit_parts_v7(units: Vec<String>, has_street: bool) -> String {
     let mut unique: Vec<String> = Vec::new();
     for unit in units {
         if !unit.is_empty() && !unique.contains(&unit) {
             unique.push(unit);
         }
     }
-    if unique.len() <= 1 {
-        return unique.into_iter().next().unwrap_or_default();
+    let mut kept: Vec<String> = if !has_street {
+        unique
+    } else {
+        let has_tenant = unique
+            .iter()
+            .any(|u| is_tenant_unit_prefix(unit_sort_rank(u).1));
+        unique
+            .into_iter()
+            .filter(|u| {
+                let pfx = unit_sort_rank(u).1;
+                if has_tenant {
+                    is_tenant_unit_prefix(pfx)
+                } else {
+                    is_container_unit_prefix(pfx)
+                }
+            })
+            .collect()
+    };
+    if kept.len() <= 1 {
+        return kept.into_iter().next().unwrap_or_default();
     }
-    unique.sort_by(|left, right| {
+    kept.sort_by(|left, right| {
         let (lr, lp) = unit_sort_rank(left);
         let (rr, rp) = unit_sort_rank(right);
         lr.cmp(&rr)
             .then_with(|| lp.cmp(rp))
             .then_with(|| left.cmp(right))
     });
-    unique.concat()
+    kept.concat()
 }
 
 pub(super) fn has_route_designator_v7(tokens: &[&str], named_only: bool) -> bool {
