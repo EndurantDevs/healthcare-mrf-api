@@ -38,21 +38,23 @@ from tests.provider_directory_profile_uhc_flex_test_support import (
     _rooted_metadata,
     _rooted_readiness_record,
     _source_rows,
+    patch_legacy_flex_profile_spec,
 )
+
+
+@pytest.fixture(autouse=True)
+def _use_legacy_flex_profile_spec(monkeypatch):
+    patch_legacy_flex_profile_spec(monkeypatch)
 
 
 def _partial_flex_metadata() -> dict[str, object]:
     metadata_by_field = _flex_metadata()
     metadata_by_field.update(
         {
-            "admission_contract_id": (
-                UHC_FLEX_PRACTITIONER_SINGLE_ROOT_ADMISSION_CONTRACT_ID
-            ),
+            "admission_contract_id": (UHC_FLEX_PRACTITIONER_SINGLE_ROOT_ADMISSION_CONTRACT_ID),
             "cohort_complete": False,
             "retry_exhausted_count": 1,
-            "provider_directory_reviewed_root_policy_v1": (
-                ReviewedRootPolicy(1).document()
-            ),
+            "provider_directory_reviewed_root_policy_v1": (ReviewedRootPolicy(1).document()),
         }
     )
     metadata_by_field.pop("baseline_acquisition_id")
@@ -156,16 +158,12 @@ def test_retry_exhausted_flex_profile_metadata_fails_closed(mutation: str) -> No
 def _partial_rooted_metadata() -> dict[str, object]:
     metadata_by_field = _rooted_metadata()
     metadata_by_field.update(
-        admission_contract_id=(
-            PROVIDER_DIRECTORY_ROOTED_GRAPH_SINGLE_ROOT_ADMISSION_CONTRACT_ID
-        ),
+        admission_contract_id=(PROVIDER_DIRECTORY_ROOTED_GRAPH_SINGLE_ROOT_ADMISSION_CONTRACT_ID),
         attempt_id=None,
         comparison_acquisition_id=None,
         cohort_complete=False,
         retry_exhausted_count=1,
-        provider_directory_reviewed_root_policy_v1=(
-            ReviewedRootPolicy(1).document()
-        ),
+        provider_directory_reviewed_root_policy_v1=(ReviewedRootPolicy(1).document()),
         acquisition_operation_key="a" * 64,
     )
     return metadata_by_field

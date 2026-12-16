@@ -45,6 +45,9 @@ from tests.formulary_fhir_twin_admission_pg_support import (
     quoted,
     run_migration,
 )
+from tests.provider_directory_profile_uhc_flex_test_support import (
+    patch_legacy_flex_profile_spec,
+)
 from tests.provider_directory_rooted_graph_pg_assertions import (
     assert_missing_terminal_witnesses,
     assert_witness_immutability,
@@ -77,6 +80,11 @@ from tests.test_provider_directory_rooted_graph_acquisition_postgres import (
 from tests.test_provider_directory_uhc_flex_practitioner_publication_postgres import (
     _prepare_publication_schema,
 )
+
+
+@pytest.fixture(autouse=True)
+def _use_legacy_flex_profile_spec(monkeypatch):
+    patch_legacy_flex_profile_spec(monkeypatch)
 
 
 async def _install_candidate_migrations(engine, set_validation, dataset_candidates):

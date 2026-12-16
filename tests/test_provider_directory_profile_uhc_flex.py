@@ -52,11 +52,18 @@ from tests.provider_directory_profile_uhc_flex_test_support import (
     _rooted_metadata,
     _rooted_readiness_record,
     _source_rows,
+    patch_legacy_flex_profile_spec,
 )
 from tests.provider_directory_rooted_graph_publication_test_support import exact_current, resource_counts
 from tests.test_provider_directory_rooted_graph_request_admission import _admit, _coverage, _partial_root
 
 importer = importlib.import_module("process.provider_directory_fhir")
+
+
+@pytest.fixture(autouse=True)
+def _use_legacy_uhc_flex_profile_spec(monkeypatch, request):
+    if request.node.name != "test_public_catalog_keeps_dedicated_dataset_source_apart_from_generic_scan":
+        patch_legacy_flex_profile_spec(monkeypatch)
 
 
 def _bounded_artifact_metadata(metadata):
@@ -443,9 +450,12 @@ def test_public_catalog_keeps_dedicated_dataset_source_apart_from_generic_scan()
     generic_scan = next(
         item for item in catalog["items"] if item["canonical_base"] == "https://flex.optum.com/fhirpublic/R4"
     )
+    retired_files = next(item for item in catalog["items"] if item["entry_id"] == "uhc-provider-files")
     assert generic_scan["runnable"] is True
-    assert generic_scan["profile_enabled"] is False
+    assert generic_scan["profile_enabled"] is True
     assert UHC_FLEX_PRACTITIONER_SOURCE_ID not in generic_scan["source_ids"]
+    assert retired_files["runnable"] is False
+    assert retired_files["profile_enabled"] is False
 
 
 def test_profile_aggregate_counts_authority_without_collapsing_sources():

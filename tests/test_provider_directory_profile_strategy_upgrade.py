@@ -153,7 +153,12 @@ def _v5_dataset_serving_state(source_id: str, dataset_id: str):
     )
 
 
-def test_v5_to_v6_variants_refresh_and_remove_old_generation() -> None:
+def test_v5_to_v6_variants_refresh_and_remove_old_generation(monkeypatch) -> None:
+    from tests.provider_directory_profile_uhc_flex_test_support import (
+        patch_legacy_flex_profile_spec,
+    )
+
+    patch_legacy_flex_profile_spec(monkeypatch)
     legacy_dataset = "pdufpd_" + "1" * 48
     rooted_dataset = "pdrgpd_" + "2" * 48
     legacy_context = _canonical_dataset_context(UHC_FLEX_PRACTITIONER_SOURCE_ID)

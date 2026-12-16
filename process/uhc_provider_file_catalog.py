@@ -19,6 +19,11 @@ from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_UHC_SELECTED_RESOURCES,
     SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID,
 )
+from process.uhc_final_publication_contract import (
+    UhcFinalPublicationError,
+    UhcFinalPublicationExpectation,
+    validate_uhc_final_publication,
+)
 from process.uhc_provider_file_catalog_artifacts import (
     fetch_catalog_snapshot,
     retain_catalog_snapshot,
@@ -29,8 +34,8 @@ from process.uhc_provider_file_catalog_store import (
     CATALOG_SCHEMA_VERSION,
     CATALOG_SET_TABLE,
     RAW_OBSERVATION_TABLE,
-    _catalog_counts,
     _assert_persisted_files,
+    _catalog_counts,
     _file_parameters,
     _source_collection_summary,
     _table,
@@ -56,13 +61,7 @@ from process.uhc_provider_file_source_identity import (
     UHC_PROVIDER_FILE_PORTAL_BASE,
     UHC_PROVIDER_FILE_SOURCE_ID,
 )
-from process.uhc_final_publication_contract import (
-    UhcFinalPublicationError,
-    UhcFinalPublicationExpectation,
-    validate_uhc_final_publication,
-)
 from process.uhc_retained_registry_store_names import table_name as _retained_table
-
 
 DEFAULT_STALE_SECONDS = 24 * 60 * 60
 UHC_ENTRY_ID = "uhc"
@@ -171,9 +170,7 @@ def _iso_utc(value: Any) -> str | None:
 
 def _stale_seconds() -> int:
     try:
-        seconds = int(
-            os.getenv("HLTHPRT_UHC_CATALOG_STALE_SECONDS", str(DEFAULT_STALE_SECONDS))
-        )
+        seconds = int(os.getenv("HLTHPRT_UHC_CATALOG_STALE_SECONDS", str(DEFAULT_STALE_SECONDS)))
     except ValueError as error:
         raise UHCFileCatalogError("UHC catalog staleness threshold is invalid") from error
     if seconds <= 0:
@@ -186,9 +183,7 @@ def _is_stale(observed_at: Any, stale_seconds: int) -> bool:
         return True
     if observed_at.tzinfo is None:
         observed_at = observed_at.replace(tzinfo=dt.UTC)
-    return dt.datetime.now(dt.UTC) - observed_at.astimezone(dt.UTC) > dt.timedelta(
-        seconds=stale_seconds
-    )
+    return dt.datetime.now(dt.UTC) - observed_at.astimezone(dt.UTC) > dt.timedelta(seconds=stale_seconds)
 
 
 def _empty_catalog_payload() -> dict[str, Any]:
@@ -207,7 +202,7 @@ def _empty_catalog_payload() -> dict[str, Any]:
         "source_ids": list(UHC_PROFILE_SOURCE_IDS),
         "catalog_mode": "catalog_only",
         "catalog_observed": False,
-        "acquisition_runnable": True,
+        "acquisition_runnable": False,
         "profile_eligible": False,
         "provider_directory_current": False,
         "fhir_publication_ready": False,
@@ -329,12 +324,8 @@ def _current_publication_state(
     bindings_by_file_id: Mapping[str, Mapping[str, Any]],
     dataset_fields: Mapping[str, Any],
 ) -> dict[str, Any]:
-    has_complete_bindings = (
-        len(bindings_by_file_id) == len(file_records)
-        and all(
-            str(file_record["file_id"]) in bindings_by_file_id
-            for file_record in file_records
-        )
+    has_complete_bindings = len(bindings_by_file_id) == len(file_records) and all(
+        str(file_record["file_id"]) in bindings_by_file_id for file_record in file_records
     )
     publication_proof = None
     try:
@@ -344,39 +335,23 @@ def _current_publication_state(
                 source_id=UHC_PROVIDER_FILE_SOURCE_ID,
                 dataset_id=dataset_fields.get("dataset_id"),
                 endpoint_id=dataset_fields.get("endpoint_id"),
-                acquisition_root_run_id=dataset_fields.get(
-                    "acquisition_root_run_id"
-                ),
-                selected_resources=(
-                    SOURCE_SUMMARY_UHC_SELECTED_RESOURCES
-                ),
-                semantic_contract_id=(
-                    SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID
-                ),
+                acquisition_root_run_id=dataset_fields.get("acquisition_root_run_id"),
+                selected_resources=(SOURCE_SUMMARY_UHC_SELECTED_RESOURCES),
+                semantic_contract_id=(SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID),
                 catalog_set_sha256=selected_catalog_hash,
             ),
         )
     except UhcFinalPublicationError:
         publication_proof = None
     is_dataset_current = publication_proof is not None
-    is_provider_directory_current = (
-        has_complete_bindings and is_dataset_current
-    )
+    is_provider_directory_current = has_complete_bindings and is_dataset_current
     return {
         "binding_complete": has_complete_bindings,
         "dataset_current": is_dataset_current,
         "provider_directory_current": is_provider_directory_current,
-        "dataset_id": (
-            publication_proof.dataset_id if publication_proof else None
-        ),
-        "resource_count": (
-            publication_proof.resource_count if publication_proof else 0
-        ),
-        "published_at": (
-            _iso_utc(dataset_fields.get("published_at"))
-            if publication_proof
-            else None
-        ),
+        "dataset_id": (publication_proof.dataset_id if publication_proof else None),
+        "resource_count": (publication_proof.resource_count if publication_proof else 0),
+        "published_at": (_iso_utc(dataset_fields.get("published_at")) if publication_proof else None),
     }
 
 
@@ -389,12 +364,8 @@ def _validated_persisted_catalog(
     persisted_families = _json_value(observation_fields.get("families_json"))
     if persisted_families != sorted(CATALOG_URLS):
         raise UHCFileCatalogError("UHC persisted catalog families are inconsistent")
-    catalog_files = tuple(
-        _catalog_file_from_record(file_record) for file_record in file_records
-    )
-    collection_summaries = _full_collection_summary(
-        observation_fields["collection_summary_json"]
-    )
+    catalog_files = tuple(_catalog_file_from_record(file_record) for file_record in file_records)
+    collection_summaries = _full_collection_summary(observation_fields["collection_summary_json"])
     persisted_catalog = UHCObservedFileCatalog(
         files=catalog_files,
         catalog_set_sha256=str(observation_fields["catalog_set_sha256"]),
@@ -403,10 +374,7 @@ def _validated_persisted_catalog(
     validate_observed_catalog(persisted_catalog)
     _assert_persisted_files(file_records, _file_parameters(persisted_catalog))
     catalog_counts_by_name = _catalog_counts(persisted_catalog)
-    if any(
-        observation_fields.get(count_name) != count
-        for count_name, count in catalog_counts_by_name.items()
-    ):
+    if any(observation_fields.get(count_name) != count for count_name, count in catalog_counts_by_name.items()):
         raise UHCFileCatalogError("UHC persisted catalog counts are inconsistent")
     return persisted_catalog, catalog_counts_by_name
 
@@ -436,9 +404,7 @@ def _public_catalog_files(
                 "availability": file_record["availability"],
                 "catalog_support": file_record["catalog_support"],
                 "imported": is_imported,
-                "data_file_raw_sha256": (
-                    binding.get("artifact_sha256") if binding else None
-                ),
+                "data_file_raw_sha256": (binding.get("artifact_sha256") if binding else None),
                 "latest_file_outcome": (
                     {
                         "status": "verified",
@@ -449,9 +415,7 @@ def _public_catalog_files(
                     else None
                 ),
                 "latest_file_outcome_reason": (
-                    "retained_and_verified"
-                    if binding
-                    else "not_imported_for_selected_catalog"
+                    "retained_and_verified" if binding else "not_imported_for_selected_catalog"
                 ),
             }
         )
@@ -476,12 +440,8 @@ def _observed_catalog_document(
         "catalog_set_sha256": persisted_catalog.catalog_set_sha256,
         "raw_set_sha256": raw_proof["raw_set_sha256"],
         "catalog_file_count": catalog_counts_by_name["file_count"],
-        "provider_membership_file_count": catalog_counts_by_name[
-            "provider_file_count"
-        ],
-        "plan_reference_file_count": catalog_counts_by_name[
-            "plan_reference_file_count"
-        ],
+        "provider_membership_file_count": catalog_counts_by_name["provider_file_count"],
+        "plan_reference_file_count": catalog_counts_by_name["plan_reference_file_count"],
         "collections": list(persisted_catalog.collection_summary),
         "catalog_observed_at": _iso_utc(observed_at),
         "catalog_stale": _is_stale(observed_at, stale_seconds),
@@ -492,14 +452,10 @@ def _observed_catalog_document(
             observed_at,
         ),
         "items": public_files,
-        "latest_file_outcomes_available": any(
-            catalog_item["imported"] for catalog_item in public_files
-        ),
+        "latest_file_outcomes_available": any(catalog_item["imported"] for catalog_item in public_files),
         "latest_file_outcomes_reason": (
             "verified_retained_bindings"
-            if any(
-                catalog_item["imported"] for catalog_item in public_files
-            )
+            if any(catalog_item["imported"] for catalog_item in public_files)
             else "not_imported_for_selected_catalog"
         ),
     }
@@ -533,12 +489,10 @@ def _catalog_publication_document(
     has_bindings = publication_state["binding_complete"]
     return {
         "catalog_mode": (
-            "imported_current"
-            if is_current
-            else ("retained_complete" if has_bindings else "catalog_only")
+            "imported_current" if is_current else ("retained_complete" if has_bindings else "catalog_only")
         ),
         "catalog_observed": True,
-        "acquisition_runnable": True,
+        "acquisition_runnable": False,
         "profile_eligible": is_current,
         "provider_directory_current": is_current,
         "fhir_publication_ready": is_current,
@@ -566,12 +520,8 @@ async def uhc_provider_file_catalog(
     )
     raw_proof, retained_catalog = await _validated_persisted_raw_proof(observation)
     if retained_catalog != persisted_catalog:
-        raise UHCFileCatalogError(
-            "UHC retained raw catalog does not match persisted semantics"
-        )
-    bindings_by_file_id, dataset_fields = await _catalog_import_state(
-        persisted_catalog.catalog_set_sha256
-    )
+        raise UHCFileCatalogError("UHC retained raw catalog does not match persisted semantics")
+    bindings_by_file_id, dataset_fields = await _catalog_import_state(persisted_catalog.catalog_set_sha256)
     publication_state = _current_publication_state(
         persisted_catalog.catalog_set_sha256,
         file_records,
@@ -615,13 +565,9 @@ async def load_retained_uhc_catalog_proof(
         observation,
         file_records,
     )
-    raw_proof, retained_catalog = await _validated_persisted_raw_proof(
-        observation
-    )
+    raw_proof, retained_catalog = await _validated_persisted_raw_proof(observation)
     if retained_catalog != persisted_catalog:
-        raise UHCFileCatalogError(
-            "UHC retained raw catalog does not match persisted semantics"
-        )
+        raise UHCFileCatalogError("UHC retained raw catalog does not match persisted semantics")
     return raw_proof
 
 

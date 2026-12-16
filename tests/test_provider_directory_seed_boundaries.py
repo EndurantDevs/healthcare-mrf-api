@@ -58,9 +58,43 @@ def test_optum_catalog_source_resolves_for_named_enrollment():
     source = matching_sources[0]
 
     assert entry["runnable"] is True
+    assert entry["profile_enabled"] is True
     assert importer._resource_acquisition_blocked_reason(source) is None
     endpoint = importer._provider_directory_api_endpoint_row(source)
     assert endpoint["canonical_api_base"] == entry["canonical_base"]
+
+
+def test_configured_stale_rest_sources_resolve_for_named_enrollment():
+    expected_endpoint_id_by_source_id = {
+        "pdfhir_fa3c581c79ffdfa5b73b43b9": "2594fe73513fcd8f4a6a215391f0465c3672633984dc1b8a5f0575953f78145e",
+        "pdfhir_5fd73a1218a9b5b73066d000": "b75da2202dab32a5524eed63598afa4193870f6d87ecb1424f65b54715cef23c",
+        "pdfhir_29c125ae13aeffa0afe0e121": "3abcae31761cff4f4b770d441779b09926b30020dc7f59f1d4cb7884ff036ae3",
+        "pdfhir_0c52480afd14b4c89386df94": "08e70a0b19715779c0b55e850e558feac7b795bbca9c04e709db42cd33da1ec4",
+        "pdfhir_46d7d27acc677651b0d3516e": "68bb8386e490fd622eae93e533f0f8136259429a6590a3141a35048afcbc6b34",
+        "pdfhir_e3d82f2cd0a10ab4463dbdda": "4e1722e8b986da12e20c4865b1a75789a7e1939dd484e1ea30fc84992fa8f28e",
+        "pdfhir_72257bf04f7fb816c0ad6fb9": "0b5102b54081d1cb6fc3f3cfdb3a45459f6e6fb03f2b93a2eeed00447768f62e",
+        "pdfhir_8ee2865f928f1d67b8a86090": "9cfd4f0e34b18c65bebf552c3383ee309a1f7e3b4c3c8843f3ffbb6760efeda7",
+        "pdfhir_56521fb2d273045f2c3b73dc": "51c71044fbe5f26547df3d5edb795abd82f92366d0ec0a08810b3901ab6a0fa4",
+        "pdfhir_6843a6194d9793a0a6cc36b4": "0aac58979b2e21063e63a48fc6373ed538e6989b1b4b3e81e59bb23d5a4509cd",
+        "pdfhir_569c8c60329e96aefd3e5983": "830563cfca7b2107647a000cf43dcb64385e55b70e84bf60f96e373e72c75a98",
+        "pdfhir_3e8f8d73e9f63b41f4f3fca5": "840cf6683b2f26358f59ffa0bb24154a044b9fb0d32a2f72a2ac1a2b50ef807a",
+        "pdfhir_d6b52e94ddf5ca7b9faafe17": "57ef42a17f37c38c0e62527749aa0710f2e41b3d5654536f18a382317c21037b",
+        "pdfhir_59350503a7be3498a85d8cf2": "f37d83538c90170c302533ac240a017bb689192f0e3f8222a2ce7719ab991324",
+        "pdfhir_b6fdc036a4686d0ab69f6f3a": "7bab6f4e4be41870e4b18dd7a4c3d3218d44e4230e18550cf21331e8c79c5fd8",
+    }
+    seed_rows, _ = importer.source_selection.baked_seed_rows(importer)
+    sources_by_source_id: dict[str, list[dict[str, object]]] = {}
+    for seed_row in seed_rows:
+        source_record = importer._source_row_from_seed(seed_row)
+        sources_by_source_id.setdefault(source_record["source_id"], []).append(source_record)
+
+    for source_id, expected_endpoint_id in expected_endpoint_id_by_source_id.items():
+        matching_source_rows = sources_by_source_id.get(source_id, [])
+        assert len(matching_source_rows) == 1, source_id
+        source_record = matching_source_rows[0]
+        assert importer._resource_acquisition_blocked_reason(source_record) is None, source_id
+        endpoint_record = importer._provider_directory_api_endpoint_row(source_record)
+        assert endpoint_record is not None and endpoint_record["endpoint_id"] == expected_endpoint_id, source_id
 
 
 def test_supplemental_catalog_preserves_order_and_metrics_through_baked_registry(monkeypatch):

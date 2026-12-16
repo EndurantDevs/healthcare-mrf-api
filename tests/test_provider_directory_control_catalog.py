@@ -26,6 +26,9 @@ from tests.provider_directory_profile_uhc_flex_test_support import (
 from tests.provider_directory_profile_uhc_flex_test_support import (
     _source_rows as _uhc_source_rows,
 )
+from tests.provider_directory_profile_uhc_flex_test_support import (
+    patch_legacy_flex_profile_spec,
+)
 
 
 @asynccontextmanager
@@ -328,6 +331,7 @@ async def test_current_selection_request_uses_repeatable_unlocked_snapshot(
 
 @pytest.mark.asyncio
 async def test_attestation_rejects_stale_header_proposal(monkeypatch):
+    patch_legacy_flex_profile_spec(monkeypatch)
     proposed = snapshot._computed_selection_from_rows(
         _uhc_catalog(),
         node_id="dev-node",

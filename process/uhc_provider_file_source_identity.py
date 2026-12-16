@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
-
 SOURCE_REGISTRY_CONTRACT = "healthporta-provider-directory-source-neutral-registry-v1"
 UHC_PROVIDER_FILE_ENTRY_ID = "uhc-provider-files"
 UHC_PROVIDER_FILE_DISPLAY_NAME = "UnitedHealthcare Official Provider Files"
@@ -23,15 +22,12 @@ UHC_PROVIDER_FILE_ADAPTER_CONTRACT = "healthporta-uhc-provider-file-catalog-v1"
 UHC_PROVIDER_FILE_PORTAL_BASE = "https://www.uhc.com/legal/interoperability-apis"
 UHC_PROVIDER_FILE_CATALOG_BASE = "https://providermrf.uhc.com"
 UHC_PROVIDER_FILE_ENABLING_GATE = (
-    "Complete: the corporate source has a distinct registered identity, exact reviewed "
-    "file scopes, reproducible retained-byte and semantic proofs, atomic source-local "
-    "publication, and Profile selection without borrowing FHIR endpoint semantics."
+    "Retired: replaced by the Optum FHIR endpoint (uhc) and ACA MRF plan imports; "
+    "historical official-file identity is retained for compatibility."
 )
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-SOURCE_NEUTRAL_REGISTRY_PATH = (
-    _REPOSITORY_ROOT / "specs/provider_directory_source_neutral_registry.json"
-)
+SOURCE_NEUTRAL_REGISTRY_PATH = _REPOSITORY_ROOT / "specs/provider_directory_source_neutral_registry.json"
 
 
 class UHCProviderFileIdentityError(ValueError):
@@ -60,9 +56,7 @@ def _read_json_document(path: Path) -> dict[str, Any]:
     try:
         document = json.loads(path.read_text())
     except (OSError, ValueError) as error:
-        raise UHCProviderFileIdentityError(
-            f"invalid identity document: {path.name}"
-        ) from error
+        raise UHCProviderFileIdentityError(f"invalid identity document: {path.name}") from error
     if not isinstance(document, dict):
         raise UHCProviderFileIdentityError(f"invalid identity document: {path.name}")
     return document
@@ -75,13 +69,9 @@ def _exact_fields(value: Mapping[str, Any], fields: set[str], label: str) -> Non
 
 def _canonical_https_base(value: Any, expected: str, label: str) -> str:
     if value != expected or not isinstance(value, str):
-        raise UHCProviderFileIdentityError(
-            f"{label} is not the reviewed HTTPS base"
-        )
+        raise UHCProviderFileIdentityError(f"{label} is not the reviewed HTTPS base")
     parsed_url = urlsplit(value)
-    canonical_url = urlunsplit(
-        (parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", "")
-    )
+    canonical_url = urlunsplit((parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", ""))
     if (
         parsed_url.scheme != "https"
         or not parsed_url.hostname
@@ -91,9 +81,7 @@ def _canonical_https_base(value: Any, expected: str, label: str) -> str:
         or parsed_url.fragment
         or canonical_url != value
     ):
-        raise UHCProviderFileIdentityError(
-            f"{label} is not the reviewed HTTPS base"
-        )
+        raise UHCProviderFileIdentityError(f"{label} is not the reviewed HTTPS base")
     return value
 
 
@@ -149,10 +137,7 @@ def _validate_source_registry_entry(entry: dict[str, Any]) -> None:
         "adapter_id": UHC_PROVIDER_FILE_ADAPTER_ID,
         "adapter_contract": UHC_PROVIDER_FILE_ADAPTER_CONTRACT,
     }
-    if any(
-        entry[field] != expected
-        for field, expected in expected_text_by_field.items()
-    ):
+    if any(entry[field] != expected for field, expected in expected_text_by_field.items()):
         raise UHCProviderFileIdentityError("source-neutral UHC identity is invalid")
     _canonical_https_base(
         entry["portal_base"],
@@ -166,11 +151,10 @@ def _validate_source_registry_entry(entry: dict[str, Any]) -> None:
     )
     if (
         entry["registered_source_id"] != UHC_PROVIDER_FILE_SOURCE_ID
-        or entry["acquisition_manifest_entry_id"]
-        != UHC_PROVIDER_FILE_ACQUISITION_MANIFEST_ENTRY_ID
-        or entry["acquisition_runnable"] is not True
-        or entry["profile_eligible"] is not True
-        or entry["publication_ready"] is not True
+        or entry["acquisition_manifest_entry_id"] != UHC_PROVIDER_FILE_ACQUISITION_MANIFEST_ENTRY_ID
+        or entry["acquisition_runnable"] is not False
+        or entry["profile_eligible"] is not False
+        or entry["publication_ready"] is not False
         or entry["enabling_gate"] != UHC_PROVIDER_FILE_ENABLING_GATE
     ):
         raise UHCProviderFileIdentityError("source-neutral UHC gates are invalid")

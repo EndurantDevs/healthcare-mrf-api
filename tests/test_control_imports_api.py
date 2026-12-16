@@ -4778,17 +4778,16 @@ def test_provider_directory_source_catalog_exposes_all_reviewed_sources(monkeypa
         catalog["entry_count"],
         catalog["runnable_count"],
         catalog["profile_source_count"],
-    ) == (146, 134, 134)
+    ) == (146, 133, 132)
     assert len(catalog["catalog_digest"]) == 64
-    assert len(runnable_items) == 134
+    assert len(runnable_items) == 133
     assert {entry["entry_id"] for entry in runnable_items if not entry["profile_enabled"]} == {
-        "uhc",
         "vsp-provider-directory",
     }
     assert all(entry["supported_resources"] == entry["resources"] for entry in runnable_items)
-    assert len(nonrunnable_items) == 12
+    assert len(nonrunnable_items) == 13
     probe_items = [entry for entry in nonrunnable_items if entry["classification"] == "probe_only"]
-    assert len(probe_items) == 11
+    assert len(probe_items) == 12
     probe_by_id = {entry["entry_id"]: entry for entry in probe_items}
     runnable_by_id = {entry["entry_id"]: entry for entry in runnable_items}
     assert runnable_by_id["anthem-provider-directory"]["resources"] == _FULL_PROVIDER_DIRECTORY_RESOURCE_SURFACE[:-1]
@@ -4798,8 +4797,10 @@ def test_provider_directory_source_catalog_exposes_all_reviewed_sources(monkeypa
     assert len(runnable_by_id["simpra-advantage"]["resources"]) == 6
     assert len(runnable_by_id["san-bernardino-county-dbh"]["resources"]) == 8
     assert len(runnable_by_id["san-mateo-county-bhrs"]["resources"]) == 8
-    assert runnable_by_id["uhc-provider-files"]["resource_profile"] == "A6"
-    assert runnable_by_id["uhc-provider-files"]["resources"] == _UHC_PROVIDER_DIRECTORY_RESOURCE_SURFACE
+    assert probe_by_id["uhc-provider-files"]["resources"] == []
+    assert probe_by_id["uhc-provider-files"]["profile_enabled"] is False
+    assert runnable_by_id["uhc"]["resource_profile"] == "A6"
+    assert runnable_by_id["uhc"]["profile_enabled"] is True
     assert runnable_by_id["uhc"]["resources"] == _UHC_PROVIDER_DIRECTORY_RESOURCE_SURFACE
     michigan = runnable_by_id["michigan"]
     assert michigan["resource_profile"] == "M5"

@@ -144,7 +144,7 @@ async def test_large_collections_use_existing_verified_partition_acquisition(mon
     assert config.census_mode == "unfiltered-leaf-sum-v1"
     assert config.volatile_metadata_paths == ()
     assert config.page_count == (5 if resource == "PractitionerRole" else 200)
-    assert config.ceiling == (50 if resource == "PractitionerRole" else 2000)
+    assert config.ceiling == (50 if resource == "PractitionerRole" else 4000 if resource == "Organization" else 2000)
     assert config.page_count <= config.ceiling
 
 

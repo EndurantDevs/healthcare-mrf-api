@@ -8,6 +8,7 @@ PRACTITIONER_ROLE_PAGE_COUNT = 5
 PRACTITIONER_ROLE_PARTITION_CEILING = 50
 STANDARD_PARTITION_PAGE_COUNT = 200
 STANDARD_PARTITION_CEILING = 2000
+ORGANIZATION_PARTITION_CEILING = 4000
 
 
 def slot_capacity(directory, url: str, capacity: int) -> int:
@@ -41,6 +42,8 @@ def _partition_acquisition() -> dict:
                 "ceiling": (
                     PRACTITIONER_ROLE_PARTITION_CEILING
                     if resource == "PractitionerRole"
+                    else ORGANIZATION_PARTITION_CEILING
+                    if resource == "Organization"
                     else STANDARD_PARTITION_CEILING
                 ),
                 "minimum_width_seconds": 1,

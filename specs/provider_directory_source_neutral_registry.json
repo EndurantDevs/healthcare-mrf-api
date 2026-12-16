@@ -13,10 +13,10 @@
       "adapter_contract": "healthporta-uhc-provider-file-catalog-v1",
       "registered_source_id": "pdfhir_2754e999dd691175821ec26e",
       "acquisition_manifest_entry_id": "uhc-provider-files",
-      "acquisition_runnable": true,
-      "profile_eligible": true,
-      "publication_ready": true,
-      "enabling_gate": "Complete: the corporate source has a distinct registered identity, exact reviewed file scopes, reproducible retained-byte and semantic proofs, atomic source-local publication, and Profile selection without borrowing FHIR endpoint semantics."
+      "acquisition_runnable": false,
+      "profile_eligible": false,
+      "publication_ready": false,
+      "enabling_gate": "Retired: replaced by the Optum FHIR endpoint (uhc) and ACA MRF plan imports; historical official-file identity is retained for compatibility."
     }
   ]
 }

@@ -134,11 +134,11 @@ def test_corporate_source_identity_is_distinct_from_louisiana_manifest_entry():
     assert official_files.acquisition_manifest_entry_id == (
         source_identity.UHC_PROVIDER_FILE_ACQUISITION_MANIFEST_ENTRY_ID
     )
-    assert official_files.acquisition_runnable is True
-    assert official_files.profile_eligible is True
-    assert official_files.publication_ready is True
+    assert official_files.acquisition_runnable is False
+    assert official_files.profile_eligible is False
+    assert official_files.publication_ready is False
     assert official_entry["source_ids"] == [source_identity.UHC_PROVIDER_FILE_SOURCE_ID]
-    assert official_entry["classification"] == "acquisition"
+    assert official_entry["classification"] == "probe_only"
     assert official_entry["canonical_base"] == official_files.catalog_base
     assert uhc_entry == {
         "entry_id": "uhc",
@@ -253,7 +253,7 @@ def test_cs_products_remain_product_scoped_without_inferred_jurisdiction():
     ("mutation", "message"),
     [
         (lambda registry: registry["entries"][0].update({"registered_source_id": "pdfhir_" + "a" * 24}), "gates"),
-        (lambda registry: registry["entries"][0].update({"profile_eligible": False}), "gates"),
+        (lambda registry: registry["entries"][0].update({"profile_eligible": True}), "gates"),
         (lambda registry: registry["entries"][0].update({"enabling_gate": "later"}), "gates"),
         (
             lambda registry: registry["entries"][0].update({"owner_id": "unitedhealthcare-community-plan-louisiana"}),

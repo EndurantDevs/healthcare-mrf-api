@@ -19,7 +19,9 @@ from tests.provider_directory_profile_graph_postgres_test_support import (
     graph_payloads,
     seed_graph_typed_leak_rows,
 )
-
+from tests.provider_directory_profile_uhc_flex_test_support import (
+    patch_legacy_flex_profile_spec,
+)
 
 OFFICIAL_SOURCE_ID = "pdfhir_2754e999dd691175821ec26e"
 NPI = 1000000491
@@ -62,7 +64,7 @@ async def _seed_profile_source_rows(database, schema: str) -> None:
     """Seed source identities and typed rows used to detect stale evidence."""
     await database.status(
         f"""
-        INSERT INTO {_ref(schema, 'provider_directory_source')} (
+        INSERT INTO {_ref(schema, "provider_directory_source")} (
             source_id, endpoint_id, canonical_api_base, org_name, plan_name
         ) VALUES
             (:official_source, 'official-endpoint',
@@ -80,7 +82,7 @@ async def _seed_profile_source_rows(database, schema: str) -> None:
     )
     await database.status(
         f"""
-        INSERT INTO {_ref(schema, 'provider_directory_practitioner')} (
+        INSERT INTO {_ref(schema, "provider_directory_practitioner")} (
             source_id, resource_id, npi, active, names, family_name,
             given_names, full_name, communications, updated_at
         ) VALUES
@@ -127,7 +129,7 @@ async def _seed_flex_dataset_row(database, schema: str) -> None:
     }
     await database.status(
         f"""
-        INSERT INTO {_ref(schema, 'provider_directory_dataset_resource')} (
+        INSERT INTO {_ref(schema, "provider_directory_dataset_resource")} (
             dataset_id, resource_type, resource_id, payload_hash, payload_json
         ) VALUES (
             'flex-dataset-v1', 'Practitioner',
@@ -155,7 +157,7 @@ async def _seed_graph_dataset(
     for resource_type, resource_id, resource_payload in resource_payloads:
         await database.status(
             f"""
-            INSERT INTO {_ref(schema, 'provider_directory_dataset_resource')} (
+            INSERT INTO {_ref(schema, "provider_directory_dataset_resource")} (
                 dataset_id, resource_type, resource_id,
                 payload_hash, payload_json
             ) VALUES (
@@ -173,7 +175,7 @@ async def _seed_graph_dataset(
         INSERT INTO {
             _ref(
                 schema,
-                'provider_directory_dataset_affiliation_organization',
+                "provider_directory_dataset_affiliation_organization",
             )
         } (
             dataset_id, participating_organization_resource_id,
@@ -262,6 +264,7 @@ async def _build_replacement_without_flex_row(database, schema: str) -> None:
 async def test_flex_profile_uses_exact_dataset_and_removes_stale_source(
     monkeypatch,
 ) -> None:
+    patch_legacy_flex_profile_spec(monkeypatch)
     from tests.provider_directory_profile_uhc_flex_generation_postgres_cases import (
         test_flex_profile_uses_exact_dataset_and_removes_stale_source as run_case,
     )
@@ -271,6 +274,7 @@ async def test_flex_profile_uses_exact_dataset_and_removes_stale_source(
 
 @pytest.mark.asyncio
 async def test_rooted_profile_reads_only_selected_graph_rows(monkeypatch) -> None:
+    patch_legacy_flex_profile_spec(monkeypatch)
     from tests.provider_directory_profile_uhc_flex_generation_postgres_cases import (
         test_rooted_profile_reads_only_selected_graph_rows as run_case,
     )
@@ -280,6 +284,7 @@ async def test_rooted_profile_reads_only_selected_graph_rows(monkeypatch) -> Non
 
 @pytest.mark.asyncio
 async def test_v5_to_v6_promotion_refreshes_both_variant_npis(monkeypatch) -> None:
+    patch_legacy_flex_profile_spec(monkeypatch)
     from tests.provider_directory_profile_uhc_flex_generation_postgres_cases import (
         test_v5_to_v6_promotion_refreshes_both_variant_npis as run_case,
     )
