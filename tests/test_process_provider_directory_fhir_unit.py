@@ -4132,6 +4132,20 @@ def test_source_row_from_seed_overrides_hap_stale_provider_directory_path():
     ]
 
 
+def test_hap_enrollment_registry_resolves_the_catalog_source():
+    from api.provider_directory_sources import provider_directory_source_catalog
+
+    entry = next(row for row in provider_directory_source_catalog()["items"] if row["entry_id"] == "hap")
+    seed_rows, _ = importer.source_selection.baked_seed_rows(importer)
+    sources = [importer._source_row_from_seed(seed_row) for seed_row in seed_rows]
+    matching_sources = [source for source in sources if source["source_id"] == "pdfhir_eee751f2c17d5c473daf3060"]
+    assert len(matching_sources) == 1
+    assert importer._resource_acquisition_blocked_reason(matching_sources[0]) is None
+    endpoint = importer._provider_directory_api_endpoint_row(matching_sources[0])
+    assert endpoint["canonical_api_base"] == entry["canonical_base"] == importer.HAP_PROVIDER_DIRECTORY_BASE
+    assert endpoint["endpoint_id"] == "53dec57e5bddfd44afe57a9d9dec9f5441e50715d8261492451cb99f683d3e76"
+
+
 def test_hap_rewrites_blocked_pagination_sibling_host():
     source_lookup = {
         "api_base": importer.HAP_PROVIDER_DIRECTORY_BASE,
@@ -15429,8 +15443,8 @@ def _write_supplemental_catalog_fixtures(tmp_path):
 
 
 def _assert_supplemental_catalog_metrics(metrics) -> None:
-    assert metrics["sources_seeded"] == 125
-    assert metrics["supplemental_catalog_sources_considered"] == 125
+    assert metrics["sources_seeded"] == 126
+    assert metrics["supplemental_catalog_sources_considered"] == 126
     catalog_metrics = metrics["supplemental_catalogs"]["catalogs"]
     assert catalog_metrics["reviewed_provider_directory_candidates"]["rows"] == 8
     assert catalog_metrics["amerihealth_caritas"]["rows"] == 1
@@ -15441,7 +15455,7 @@ def _assert_supplemental_catalog_metrics(metrics) -> None:
     assert catalog_metrics["anthem"]["rows"] == 1
     assert catalog_metrics["aetna_provider_directorydata"]["rows"] == 1
     assert catalog_metrics["mvp_health_care"]["rows"] == 1
-    assert catalog_metrics["configured_sources"]["rows"] == 103
+    assert catalog_metrics["configured_sources"]["rows"] == 104
     assert catalog_metrics["provider_directory_blockers"]["rows"] == 3
 
 
