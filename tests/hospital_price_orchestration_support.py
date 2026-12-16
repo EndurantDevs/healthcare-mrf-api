@@ -136,6 +136,7 @@ def _replacement_modules(noop: Any, lease_context: Any) -> dict[str, types.Modul
         "process.hospital_price_store": _module(
             "process.hospital_price_store",
             admit_attempts=noop,
+            collect_superseded_versions=noop,
             fail_attempts=noop,
             has_existing_version=noop,
             publish_existing=noop,

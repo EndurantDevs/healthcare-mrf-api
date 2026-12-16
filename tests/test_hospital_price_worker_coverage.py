@@ -370,3 +370,55 @@ async def test_cancellation_after_capacity_wait_precedes_registry_writes(tmp_pat
     with pytest.raises(worker.ImportCancelledError):
         await worker._run_import({}, {}, (), ArtifactStore(tmp_path), [], "owner", 30)
     sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_superseded_collector_sweeps_and_handles_errors(monkeypatch):
+    worker = orchestrator_module()
+    calls: list[dict[str, int]] = []
+
+    async def collect(**kwargs):
+        calls.append(kwargs)
+        return 2
+
+    monkeypatch.setattr(worker, "collect_superseded_versions", collect)
+    collector = worker._SupersededVersionCollector(
+        grace_seconds=5,
+        batch_size=25,
+        max_batches=4,
+        interval_seconds=60,
+        lock_timeout_ms=250,
+    )
+    assert collector.grace_seconds == worker.MIN_GC_GRACE_SECONDS
+    assert await collector.sweep({}, {}) == 2
+    assert calls == [{"min_age_seconds": 60, "batch_size": 25, "max_batches": 4, "lock_timeout_ms": 250}]
+
+    assert await collector.maybe_sweep_after_publish({}, {}) == 0
+    collector._next_periodic_at = 0.0
+    assert await collector.maybe_sweep_after_publish({}, {}) == 2
+    assert calls[-1]["max_batches"] == 1
+
+    monkeypatch.setattr(worker, "collect_superseded_versions", AsyncMock(side_effect=RuntimeError("lock busy")))
+    assert await collector.sweep({}, {}) == 0
+
+    monkeypatch.setattr(worker, "collect_superseded_versions", AsyncMock(side_effect=asyncio.CancelledError()))
+    with pytest.raises(asyncio.CancelledError):
+        await collector.sweep({}, {})
+
+
+@pytest.mark.asyncio
+async def test_publish_download_triggers_periodic_superseded_gc(monkeypatch):
+    worker = orchestrator_module()
+    monkeypatch.setattr(worker, "publish_existing", AsyncMock(return_value=(1, 0, 0)))
+    sweep_mock = AsyncMock(return_value=1)
+    collector = worker._SupersededVersionCollector.from_env()
+    monkeypatch.setattr(collector, "maybe_sweep_after_publish", sweep_mock)
+    downloaded = DownloadedSource(
+        url="https://hospital.example/mrf.json",
+        raw=SimpleNamespace(raw_sha256="a" * 64),
+        attempts=(Attempt("att-1", "h-1", "H", "https://hospital.example/mrf.json", 1),),
+    )
+    with worker._active_version_collector(collector):
+        outcome = await worker._publish_download({}, {}, downloaded, "v-1")
+    assert outcome == (1, 0, 0, 0)
+    sweep_mock.assert_awaited_once_with({}, {})

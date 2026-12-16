@@ -4,16 +4,17 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 import hashlib
 import importlib.util
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from tests.hospital_price_control_support import ROOT, store_module as _store_module
+from tests.hospital_price_control_support import ROOT
+from tests.hospital_price_control_support import store_module as _store_module
 
 
 class _Driver:
@@ -45,9 +46,11 @@ class _Connection:
         self.firsts = list(firsts or ())
         self.all_rows = list(all_rows or ())
         self.statements: list[str] = []
+        self.status_kwargs: list[dict[str, Any]] = []
 
-    async def status(self, statement: str, **_kwargs: Any) -> int:
+    async def status(self, statement: str, **kwargs: Any) -> int:
         self.statements.append(statement)
+        self.status_kwargs.append(kwargs)
         return self.statuses.pop(0) if self.statuses else 1
 
     async def scalar(self, statement: str, **_kwargs: Any) -> Any:
@@ -70,13 +73,15 @@ def _receipt(native: Any, directory: Path, *, row_count: int = 1) -> Any:
         artifact_bytes = f"{kind}\n".encode()
         path = directory / f"{kind}.copy"
         path.write_bytes(artifact_bytes)
-        artifacts.append(SimpleNamespace(
-            kind=kind,
-            path=path,
-            rows=row_count,
-            bytes=len(artifact_bytes),
-            sha256=hashlib.sha256(artifact_bytes).hexdigest(),
-        ))
+        artifacts.append(
+            SimpleNamespace(
+                kind=kind,
+                path=path,
+                rows=row_count,
+                bytes=len(artifact_bytes),
+                sha256=hashlib.sha256(artifact_bytes).hexdigest(),
+            )
+        )
     return SimpleNamespace(
         version_id="a" * 64,
         source_format="json",
@@ -91,7 +96,8 @@ def _receipt(native: Any, directory: Path, *, row_count: int = 1) -> Any:
             payer_plan_selector_key_count=1,
             code_selector_ref_count=1,
             payer_plan_selector_ref_count=1,
-            service_block_count=row_count, fact_block_count=row_count,
+            service_block_count=row_count,
+            fact_block_count=row_count,
             code_selector_page_count=row_count,
             payer_plan_selector_page_count=row_count,
             code_selector_block_count=row_count,
@@ -114,9 +120,7 @@ async def test_attempt_short_circuits_and_successful_lease_renewal() -> None:
     with pytest.raises(ValueError, match="lease is invalid"):
         await store.admit_attempts((), lease_owner=" ", lease_seconds=1)
     assert await store.fail_attempts((), "failed", None) == 0
-    assert await store.renew_attempt_leases(
-        (), lease_owner="worker", lease_seconds=30
-    ) == 0
+    assert await store.renew_attempt_leases((), lease_owner="worker", lease_seconds=30) == 0
 
     async def renewed(_statement: str, **kwargs: Any) -> tuple[int, int, int]:
         assert kwargs["attempt_ids"] == ("attempt-a",)
@@ -127,9 +131,7 @@ async def test_attempt_short_circuits_and_successful_lease_renewal() -> None:
         SimpleNamespace(attempt_id="attempt-a"),
         SimpleNamespace(attempt_id="attempt-a"),
     )
-    assert await store.renew_attempt_leases(
-        attempts, lease_owner="worker", lease_seconds=30
-    ) == 1
+    assert await store.renew_attempt_leases(attempts, lease_owner="worker", lease_seconds=30) == 1
 
 
 @pytest.mark.asyncio
@@ -146,9 +148,13 @@ async def test_fail_attempts_copies_bounded_final_evidence() -> None:
     failed = await store.fail_attempts((attempt,), "x" * 80, None)
 
     assert failed == 2
-    assert connection.driver.records == [(
-        "attempt-a", "https://hospital.example/prices.json", 503,
-    )]
+    assert connection.driver.records == [
+        (
+            "attempt-a",
+            "https://hospital.example/prices.json",
+            503,
+        )
+    ]
     assert "ON COMMIT DROP" in connection.statements[0]
 
 
@@ -158,7 +164,7 @@ async def test_refreshed_source_rebind_is_atomic_and_provenance_bound() -> None:
 
     store, _native = _store_module()
     await store.rebind_attempt_sources(())
-    connection = _Connection(all_rows=[[('attempt-a',)]])
+    connection = _Connection(all_rows=[[("attempt-a",)]])
     store.db.acquire = _acquire(connection)
     attempt = SimpleNamespace(attempt_id="attempt-a", hospital_id="hospital-a")
     candidate = SimpleNamespace(
@@ -168,16 +174,19 @@ async def test_refreshed_source_rebind_is_atomic_and_provenance_bound() -> None:
         source_url="https://hospital.example/prices.json?sig=fresh",
     )
     with pytest.raises(ValueError, match="binding is invalid"):
-        await store.rebind_attempt_sources(((
-            attempt, SimpleNamespace(**{**vars(candidate), "hospital_id": "other"})
-        ),))
+        await store.rebind_attempt_sources(((attempt, SimpleNamespace(**{**vars(candidate), "hospital_id": "other"})),))
 
     await store.rebind_attempt_sources(((attempt, candidate),))
 
-    assert connection.driver.records == [(
-        "attempt-a", "hospital-a", "locator-a", "observation-fresh",
-        candidate.source_url,
-    )]
+    assert connection.driver.records == [
+        (
+            "attempt-a",
+            "hospital-a",
+            "locator-a",
+            "observation-fresh",
+            candidate.source_url,
+        )
+    ]
     update_sql = connection.statements[-1]
     assert "locator_observation_id=staged.observation_id" in update_sql
     assert "requested_source_url=staged.source_url" in update_sql
@@ -192,9 +201,7 @@ async def test_refreshed_source_rebind_is_atomic_and_provenance_bound() -> None:
 async def test_copy_and_stage_validation_reject_drift(tmp_path: Path) -> None:
     store, _native = _store_module()
     receipt = _receipt(_native, tmp_path)
-    stage_by_kind = {
-        artifact.kind: f"stage_{artifact.kind}" for artifact in receipt.artifacts
-    }
+    stage_by_kind = {artifact.kind: f"stage_{artifact.kind}" for artifact in receipt.artifacts}
     no_copy = _Connection(driver=SimpleNamespace())
     with pytest.raises(NotImplementedError, match="text COPY"):
         await store.copy_stages(no_copy, receipt, stage_by_kind, "mrf")
@@ -209,9 +216,7 @@ async def test_copy_and_stage_validation_reject_drift(tmp_path: Path) -> None:
         scalars=[receipt.schema_version, False],
     )
     await store.validate_stages(good, receipt, stage_by_kind)
-    assert sum("CREATE UNIQUE INDEX" in sql for sql in good.statements) == len(
-        _native.HOSPITAL_MRF_TEXT_COPY_COLUMNS
-    )
+    assert sum("CREATE UNIQUE INDEX" in sql for sql in good.statements) == len(_native.HOSPITAL_MRF_TEXT_COPY_COLUMNS)
 
     bad_count = _Connection(firsts=[(0, 0)])
     with pytest.raises(RuntimeError, match="staging count"):
@@ -219,9 +224,7 @@ async def test_copy_and_stage_validation_reject_drift(tmp_path: Path) -> None:
 
     two_headers = _receipt(_native, tmp_path / "headers", row_count=2)
     with pytest.raises(RuntimeError, match="one MRF header"):
-        await store.validate_stages(
-            _Connection(firsts=[(2, 0)]), two_headers, stage_by_kind
-        )
+        await store.validate_stages(_Connection(firsts=[(2, 0)]), two_headers, stage_by_kind)
 
     unresolved = _Connection(
         firsts=[(artifact.rows, 0) for artifact in receipt.artifacts],
@@ -236,15 +239,11 @@ async def test_copy_and_stage_validation_reject_drift(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_content_version_children_and_count_invariants(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_content_version_children_and_count_invariants(tmp_path: Path, monkeypatch) -> None:
     store, _native = _store_module()
     receipt = _receipt(_native, tmp_path)
     receipt.source_format = "csv-tall"
-    stage_by_kind = {
-        artifact.kind: f"stage_{artifact.kind}" for artifact in receipt.artifacts
-    }
+    stage_by_kind = {artifact.kind: f"stage_{artifact.kind}" for artifact in receipt.artifacts}
 
     await store._insert_content(_Connection(scalars=[7]), "c" * 64, 7, None)
     with pytest.raises(RuntimeError, match="conflicting byte count"):
@@ -263,13 +262,9 @@ async def test_content_version_children_and_count_invariants(
         receipt.root.charge_count,
         receipt.root.fact_count,
     )
-    await store._has_inserted_version(
-        _Connection(firsts=[expected_version]), receipt, stage_by_kind, "c" * 64
-    )
+    await store._has_inserted_version(_Connection(firsts=[expected_version]), receipt, stage_by_kind, "c" * 64)
     with pytest.raises(RuntimeError, match="stored projection"):
-        await store._has_inserted_version(
-            _Connection(firsts=[None]), receipt, stage_by_kind, "c" * 64
-        )
+        await store._has_inserted_version(_Connection(firsts=[None]), receipt, stage_by_kind, "c" * 64)
 
     children = _Connection()
     await store._insert_children(children, stage_by_kind)
@@ -284,9 +279,7 @@ async def test_content_version_children_and_count_invariants(
         for artifact in receipt.artifacts
         if artifact.kind in _native.HOSPITAL_MRF_TEXT_COPY_COLUMNS
     ]
-    await store._validate_stored_counts(
-        _Connection(all_rows=[stored_counts]), receipt
-    )
+    await store._validate_stored_counts(_Connection(all_rows=[stored_counts]), receipt)
     with pytest.raises(RuntimeError, match="count is invalid"):
         await store._validate_stored_counts(
             _Connection(all_rows=[[(*stored_counts[0][:1], 0), *stored_counts[1:]]]),
@@ -309,20 +302,20 @@ async def test_publication_stage_keeps_location_and_filename_evidence() -> None:
         source_url="https://hospital.example/12-3456789_prices.json",
     )
 
-    stage_name, stage = await store._publication_stage(
-        connection, (attempt,), ((7, "Hospital A"),)
-    )
+    stage_name, stage = await store._publication_stage(connection, (attempt,), ((7, "Hospital A"),))
 
     assert stage == f'"{stage_name}"'
-    assert connection.driver.records == [(
-        "hospital-a",
-        "attempt-a",
-        3,
-        7,
-        "https://cdn.hospital.example/prices.json",
-        200,
-        "123456789",
-    )]
+    assert connection.driver.records == [
+        (
+            "hospital-a",
+            "attempt-a",
+            3,
+            7,
+            "https://cdn.hospital.example/prices.json",
+            200,
+            "123456789",
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -335,9 +328,7 @@ async def test_publication_stage_keeps_location_and_filename_evidence() -> None:
         ([1, 1, 1], [False, False, True], "NPI provenance rows"),
     ),
 )
-async def test_evidence_binding_fails_closed(
-    statuses: list[int], scalars: list[bool], message: str
-) -> None:
+async def test_evidence_binding_fails_closed(statuses: list[int], scalars: list[bool], message: str) -> None:
     store, _native = _store_module()
     with pytest.raises(RuntimeError, match=message):
         await store._bind_evidence(
@@ -372,9 +363,7 @@ async def test_bind_and_publish_checks_cardinality(monkeypatch) -> None:
     connection = _Connection(all_rows=[[("hospital-a",)], [("hospital-a",)]])
     with pytest.raises(RuntimeError, match="result count"):
         await store._bind_and_publish(connection, "v", "c", attempts, ())
-    assert await store._bind_and_publish(
-        connection, "v", "c", attempts, ()
-    ) == (1, 0, 0)
+    assert await store._bind_and_publish(connection, "v", "c", attempts, ()) == (1, 0, 0)
 
 
 @pytest.mark.asyncio
@@ -403,7 +392,7 @@ async def test_existing_version_and_publication_paths(monkeypatch) -> None:
         await store.has_existing_version("v", "c" * 64, 7)
     assert await store.has_existing_version("v", "c" * 64, 7)
 
-    connection = _Connection(all_rows=[[((4, "Hospital A"))]])
+    connection = _Connection(scalars=[1, None], all_rows=[[((4, "Hospital A"))]])
     store.db.acquire = _acquire(connection)
     seen_arguments: list[Any] = []
 
@@ -414,7 +403,10 @@ async def test_existing_version_and_publication_paths(monkeypatch) -> None:
     monkeypatch.setattr(store, "_bind_and_publish", bind)
     attempt = SimpleNamespace()
     assert await store.publish_existing("v", "c", attempt) == (1, 0, 0)
+    assert "FOR KEY SHARE" in connection.statements[0]
     assert seen_arguments[-1] == [(4, "Hospital A")]
+    with pytest.raises(RuntimeError, match="no longer available"):
+        await store.publish_existing("v", "c", attempt)
 
 
 @pytest.mark.asyncio
@@ -490,3 +482,48 @@ def test_model_schema_rejects_conflicting_environment(monkeypatch) -> None:
     module = importlib.util.module_from_spec(spec)
     with pytest.raises(RuntimeError, match="must match"):
         spec.loader.exec_module(module)
+
+
+@pytest.mark.asyncio
+async def test_bounded_garbage_collection_validates_and_batches(monkeypatch) -> None:
+    store, _native = _store_module()
+    with pytest.raises(ValueError, match="non-negative"):
+        await store.garbage_collect_superseded_versions(min_age_seconds=-1, batch_size=10)
+    with pytest.raises(ValueError, match="batch size"):
+        await store.garbage_collect_superseded_versions(min_age_seconds=60, batch_size=0)
+    with pytest.raises(ValueError, match="lock timeout"):
+        await store.garbage_collect_superseded_versions(min_age_seconds=60, batch_size=10, lock_timeout_ms=0)
+    with pytest.raises(ValueError, match="requires min_age_seconds and batch_size"):
+        await store.garbage_collect_superseded_versions(min_age_seconds=60)
+    with pytest.raises(ValueError, match="max_batches"):
+        await store.collect_superseded_versions(max_batches=0)
+
+    empty_connection = _Connection(statuses=[1, 1, 0])
+    store.db.acquire = _acquire(empty_connection)
+    assert await store.garbage_collect_superseded_versions(min_age_seconds=900, batch_size=25, lock_timeout_ms=500) == 0
+    assert empty_connection.statements[0] == "SET LOCAL lock_timeout = '500ms'"
+    assert len(empty_connection.statements) == 3
+    assert empty_connection.status_kwargs[2]["current_parser_contract"] == store.HOSPITAL_MRF_PARSER_CONTRACT_SHA256
+
+    pruned_connection = _Connection(statuses=[1, 1, 2, 2])
+    store.db.acquire = _acquire(pruned_connection)
+    assert await store.garbage_collect_superseded_versions(min_age_seconds=900, batch_size=25, lock_timeout_ms=500) == 0
+    assert len(pruned_connection.statements) == 4
+    assert pruned_connection.status_kwargs[3] == {"current_parser_contract": store.HOSPITAL_MRF_PARSER_CONTRACT_SHA256}
+
+    batch_counts = [2, 1]
+    seen_calls: list[dict[str, Any]] = []
+
+    async def fake_gc(**kwargs: Any) -> int:
+        seen_calls.append(kwargs)
+        return batch_counts.pop(0)
+
+    monkeypatch.setattr(store, "garbage_collect_superseded_versions", fake_gc)
+    total_removed = await store.collect_superseded_versions(
+        min_age_seconds=600, batch_size=2, max_batches=5, lock_timeout_ms=250
+    )
+    assert total_removed == 3
+    assert seen_calls == [
+        {"min_age_seconds": 600, "batch_size": 2, "lock_timeout_ms": 250},
+        {"min_age_seconds": 600, "batch_size": 2, "lock_timeout_ms": 250},
+    ]
