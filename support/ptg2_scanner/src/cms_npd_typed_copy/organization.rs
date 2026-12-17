@@ -7,7 +7,7 @@ use super::fhir::{
     write_address_rows, Address, CodeableConcept, Extension, Identifier, Meta, Owner, Reference,
     Str, Telecom,
 };
-use super::pg::{parse_npi, parse_uuid, Row};
+use super::pg::{parse_npi, Row};
 use super::Output;
 use serde::Deserialize;
 
@@ -81,7 +81,12 @@ pub(crate) fn encode(line: &[u8], out: &mut Output) -> Result<(), String> {
         let value = identifier.value.as_deref();
         match identifier.system.as_deref() {
             Some(NPI_SYSTEM) => npi_identifiers.push(identifier),
-            Some(PSEUDO_EIN_SYSTEM) => pseudo_eins.push(parse_uuid(value.unwrap_or_default())?),
+            Some(PSEUDO_EIN_SYSTEM) => {
+                let pseudo_ein = value
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| format!("invalid pseudo-EIN {:?}", value.unwrap_or_default()))?;
+                pseudo_eins.push(pseudo_ein);
+            }
             _ => {}
         }
     }
@@ -110,7 +115,7 @@ pub(crate) fn encode(line: &[u8], out: &mut Output) -> Result<(), String> {
     row.text(Some(id))?;
     row.int8(npis.first().copied());
     row.int8_array(npis.get(1..).unwrap_or_default());
-    row.uuid_array(&pseudo_eins);
+    row.text_array(&pseudo_eins)?;
     row.date(date(npi_since)?);
     row.text(org.name.as_deref())?;
     row.bool(org.active);

@@ -167,7 +167,46 @@ pub(crate) fn network_id<'e>(
         .transpose()
 }
 
-/// Checks `resourceType` and strips `"<ResourceType>-"` from the id.
+const RESOURCE_TYPES: [&str; 8] = [
+    "Organization",
+    "Location",
+    "Endpoint",
+    "HealthcareService",
+    "InsurancePlan",
+    "Practitioner",
+    "PractitionerRole",
+    "OrganizationAffiliation",
+];
+
+fn is_fhir_id(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+}
+
+fn strip_resource_key<'s>(id: &'s str, expected: &str) -> Option<&'s str> {
+    if !is_fhir_id(id) {
+        return None;
+    }
+    if let Some(rest) = id
+        .strip_prefix(expected)
+        .and_then(|rest| rest.strip_prefix('-'))
+    {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if RESOURCE_TYPES.iter().any(|other| {
+        *other != expected
+            && id
+                .strip_prefix(other)
+                .is_some_and(|rest| rest.starts_with('-'))
+    }) {
+        return None;
+    }
+    Some(id)
+}
+
+/// Checks `resourceType` and strips an optional `"<ResourceType>-"` prefix from the id.
 pub(crate) fn resource_key<'s>(
     resource_type: &str,
     id: &'s str,
@@ -176,13 +215,7 @@ pub(crate) fn resource_key<'s>(
     if resource_type != expected {
         return Err(format!("resourceType {resource_type:?} is not {expected}"));
     }
-    match id
-        .strip_prefix(expected)
-        .and_then(|rest| rest.strip_prefix('-'))
-    {
-        Some(key) if !key.is_empty() => Ok(key),
-        _ => Err(format!("invalid {expected} id {id:?}")),
-    }
+    strip_resource_key(id, expected).ok_or_else(|| format!("invalid {expected} id {id:?}"))
 }
 
 /// A few source records carry no `meta.lastUpdated`; they load with a NULL timestamp.
@@ -201,7 +234,7 @@ pub(crate) fn date(text: Option<&str>) -> Result<Option<i32>, String> {
     text.map(parse_date).transpose()
 }
 
-/// `"<Type>/<Type>-<key>"` → `<key>`.
+/// `"<Type>/<key>"` or `"<Type>/<Type>-<key>"` → `<key>`.
 pub(crate) fn reference_key<'s>(
     reference: &'s Reference<'_>,
     target: &str,
@@ -210,12 +243,8 @@ pub(crate) fn reference_key<'s>(
     let key = text
         .strip_prefix(target)
         .and_then(|rest| rest.strip_prefix('/'))
-        .and_then(|rest| rest.strip_prefix(target))
-        .and_then(|rest| rest.strip_prefix('-'));
-    match key {
-        Some(key) if !key.is_empty() => Ok(key),
-        _ => Err(format!("invalid {target} reference {text:?}")),
-    }
+        .and_then(|id| strip_resource_key(id, target));
+    key.ok_or_else(|| format!("invalid {target} reference {text:?}"))
 }
 
 pub(crate) fn org_ref<'s>(reference: &'s Option<Reference<'_>>) -> Result<Option<&'s str>, String> {

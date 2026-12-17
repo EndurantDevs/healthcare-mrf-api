@@ -80,7 +80,7 @@ def test_configured_stale_rest_sources_resolve_for_named_enrollment():
         "pdfhir_3e8f8d73e9f63b41f4f3fca5": "840cf6683b2f26358f59ffa0bb24154a044b9fb0d32a2f72a2ac1a2b50ef807a",
         "pdfhir_d6b52e94ddf5ca7b9faafe17": "57ef42a17f37c38c0e62527749aa0710f2e41b3d5654536f18a382317c21037b",
         "pdfhir_59350503a7be3498a85d8cf2": "f37d83538c90170c302533ac240a017bb689192f0e3f8222a2ce7719ab991324",
-        "pdfhir_b6fdc036a4686d0ab69f6f3a": "7bab6f4e4be41870e4b18dd7a4c3d3218d44e4230e18550cf21331e8c79c5fd8",
+        "pdfhir_b6fdc036a4686d0ab69f6f3a": "15ec89756df56a4e7955ba3a8735e8ab49148732ce12740ac8331bb2ddc764d5",
     }
     seed_rows, _ = importer.source_selection.baked_seed_rows(importer)
     sources_by_source_id: dict[str, list[dict[str, object]]] = {}

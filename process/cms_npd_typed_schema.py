@@ -87,7 +87,7 @@ TABLE_STATEMENTS = (
     id            text NOT NULL,          -- "<npi>", "<uuid>", or other CMS forms ("State-CA", "<npi>-part-1")
     npi           bigint,                 -- first NPI identifier
     other_npis    bigint[],               -- further NPI identifiers, source order
-    pseudo_eins   uuid[],                 -- us-pseudo-ein identifiers
+    pseudo_eins   text[],                 -- us-pseudo-ein identifiers
     npi_since     date,                   -- period.start of the first NPI identifier
     name          text,
     active        boolean,
@@ -183,7 +183,7 @@ TABLE_STATEMENTS = (
     updated_at    timestamptz
 )""",
     """CREATE TABLE practitioner (
-    npi           bigint NOT NULL,        -- from the id "Practitioner-<npi>"
+    npi           bigint NOT NULL,        -- from the id "<npi>" or "Practitioner-<npi>"
     active        boolean,
     gender        text,
     family        text,                   -- name[0] (the official name)

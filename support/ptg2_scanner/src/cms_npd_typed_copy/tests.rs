@@ -432,8 +432,28 @@ fn cms_npd_typed_copy_rejects_bad_records() {
         ),
         (
             "Location",
-            format!(r#"{{"resourceType":"Location","id":"{U1}",{meta}}}"#),
+            format!(r#"{{"resourceType":"Location","id":"Endpoint-{U1}",{meta}}}"#),
             "invalid Location id",
+        ),
+        (
+            "Location",
+            format!(r#"{{"resourceType":"Location","id":"Location-",{meta}}}"#),
+            "invalid Location id",
+        ),
+        (
+            "Organization",
+            format!(r#"{{"resourceType":"Organization","id":"",{meta}}}"#),
+            "invalid Organization id",
+        ),
+        (
+            "Organization",
+            format!(r#"{{"resourceType":"Organization","id":"Location-1234567890",{meta}}}"#),
+            "invalid Organization id",
+        ),
+        (
+            "Organization",
+            format!(r#"{{"resourceType":"Organization","id":"Organization/1234567890",{meta}}}"#),
+            "invalid Organization id",
         ),
         (
             "Location",

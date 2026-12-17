@@ -1375,7 +1375,8 @@ CAPITAL_BLUE_CROSS_PROVIDER_DIRECTORY_BASE = "https://providerdirectory-api.capb
 FLORIDA_BLUE_PROVIDER_DIRECTORY_BASE = "https://apigw.bcbsfl.com/interop/interop-developer-portal/emr/api/v1/fhir"
 INDEPENDENCE_PROVIDER_DIRECTORY_BASE = "https://eapics.ibx.com/provider/v1/fhir"
 REVIEWED_PROVIDER_DIRECTORY_CANDIDATE_SOURCE = "healthporta-reviewed-provider-directory-candidate"
-IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE = "https://api-idmedicaid.safhir.io/v1/api/provider-directory"
+IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE = "https://api-idmedicaid.safhir.io/v1/api/provider-directory"
+IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE = "https://api-ida-prd.safhir.io/v1/api/provider-directory"
 IDAHO_MEDICAID_PAGINATION_HOST = "api-ida-prd.safhir.io"
 IDAHO_MEDICAID_RESOURCE_PROFILES = {
     resource_type: frozenset(
@@ -5686,49 +5687,7 @@ def _washington_provider_directory_override(
 def _state_public_provider_directory_override(
     seed_row_by_field: dict[str, Any],
 ) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    if api_base == TMHP_PROVIDER_DIRECTORY_BASE:
-        return {
-            "api_base": TMHP_PROVIDER_DIRECTORY_BASE,
-            "canonical_api_base": TMHP_PROVIDER_DIRECTORY_BASE,
-            "requires_registration": False,
-            "auth_type": "none",
-            "last_validated_status": "valid",
-            "endpoints": _source_override_endpoint_fields(TMHP_PROVIDER_DIRECTORY_BASE),
-            "metadata": {
-                "provider_directory_override": "tmhp_public_providerdirectory",
-                "provider_directory_override_reason": (
-                    "Texas TMHP publishes public Provider Directory FHIR metadata and resource bundles; "
-                    "seed rows can retain stale OAuth/SMART labels."
-                ),
-                "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-                "provider_directory_confirmed_base": TMHP_PROVIDER_DIRECTORY_BASE,
-                "provider_directory_confirmed_metadata_url": TMHP_PROVIDER_DIRECTORY_METADATA_URL,
-                "provider_directory_supported_resources": list(PUBLIC_DIRECTORY_SEVEN_RESOURCES),
-                "provider_directory_expected_nonempty_resources": sorted(STATE_EXPECTED_NONEMPTY_RESOURCES),
-            },
-        }
-    if api_base == NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE:
-        return {
-            "api_base": NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE,
-            "canonical_api_base": NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE,
-            "requires_registration": False,
-            "auth_type": "none",
-            "endpoints": _source_override_endpoint_fields(NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE),
-            "metadata": {
-                "provider_directory_override": "nebraska_dhhs_public_providerdirectory",
-                "provider_directory_override_reason": (
-                    "Nebraska DHHS publishes public Provider Directory FHIR metadata and resource bundles; "
-                    "seed rows can retain stale OAuth/SMART labels."
-                ),
-                "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-                "provider_directory_confirmed_base": NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE,
-                "provider_directory_confirmed_metadata_url": NEBRASKA_DHHS_PROVIDER_DIRECTORY_METADATA_URL,
-                "provider_directory_supported_resources": list(PUBLIC_DIRECTORY_SEVEN_RESOURCES),
-                "provider_directory_expected_nonempty_resources": sorted(STATE_EXPECTED_NONEMPTY_RESOURCES),
-            },
-        }
-    return None
+    return source_selection.state_public_provider_directory_override(sys.modules[__name__], seed_row_by_field)
 
 
 def _maine_provider_directory_override(seed_row: dict[str, Any]) -> dict[str, Any] | None:
@@ -41112,6 +41071,7 @@ def _resolved_idaho_medicaid_next_url(
     resource_type = current_path[len(base_path) :].strip("/")
     allowed_current_hosts = {
         (parsed_base.hostname or "").lower(),
+        (urllib.parse.urlsplit(IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE).hostname or "").lower(),
         IDAHO_MEDICAID_PAGINATION_HOST,
     }
     is_allowlisted = (

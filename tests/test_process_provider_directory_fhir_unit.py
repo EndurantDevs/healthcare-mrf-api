@@ -4395,6 +4395,42 @@ def test_idaho_medicaid_rejects_untrusted_alternate_pagination_link(next_url):
         )
 
 
+@pytest.mark.parametrize(
+    "seed_api_base",
+    [
+        importer.IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE,
+        importer.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE,
+        f"{importer.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE}/Practitioner",
+        f"{importer.IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE}/metadata",
+    ],
+)
+def test_idaho_medicaid_override_normalizes_live_base_and_preserves_source_id(seed_api_base):
+    seed_row_by_field = {
+        "org_tin": "82-6000952",
+        "org_name": "State of Idaho",
+        "plan_name": "Medicaid",
+        "api_base": seed_api_base,
+        "portal_url": "https://healthandwelfare.idaho.gov/",
+        "source": "cms_sma_directory",
+        "source_url": "https://cmsgov.github.io/SMA-Endpoint-Directory/",
+        "requires_registration": False,
+        "auth_type": "open",
+        "last_validated_status": "catalog_public",
+    }
+
+    source_row_by_field = importer._source_row_from_seed(seed_row_by_field)
+
+    assert source_row_by_field["source_id"] == "pdfhir_b6fdc036a4686d0ab69f6f3a"
+    assert source_row_by_field["api_base"] == importer.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE
+    assert source_row_by_field["canonical_api_base"] == importer.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE
+    assert source_row_by_field["last_validated_status"] == "valid"
+    assert source_row_by_field["metadata_json"]["provider_directory_previous_api_base"] == seed_api_base
+    assert (
+        source_row_by_field["endpoint_practitioner"]
+        == f"{importer.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE}/Practitioner"
+    )
+
+
 def test_aetna_commercial_accepts_same_resource_page_token_continuation():
     current_url = f"{importer.AETNA_PROVIDER_DIRECTORY_DATA_BASE}/Practitioner?_count=30"
     next_url = f"{importer.AETNA_PROVIDER_DIRECTORY_DATA_BASE}/Practitioner?_page_token=opaque-token&_count=30"
