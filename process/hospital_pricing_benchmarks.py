@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
+import os
 import re
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from sqlalchemy import text
@@ -30,7 +33,9 @@ from process.hospital_pricing_metros import (
     HospitalGeoProfile,
 )
 
-_VERSION_BATCH_SIZE = 64
+_VERSION_BATCH_SIZE = 32
+_SERVICE_PAIR_CHUNK_SIZE = 1_000
+_DECODE_WORKERS = min(4, max(1, os.cpu_count() or 2))
 _MAX_SELECTOR_REFS = 10_000
 _MAX_U32_LIMIT = 1 << 32
 _CPT_CODE_RE = re.compile(r"^[0-9]{5}$")
@@ -298,45 +303,210 @@ def _decode_block_services(
     ]
 
 
+def _build_sorted_keys_by_ver(
+    charge_keys_by_ver_code: Mapping[str, Mapping[tuple[str, str], set[int]]],
+    chunk_pairs: Sequence[tuple[str, int]] | None,
+) -> dict[str, list[int]]:
+    if chunk_pairs is not None:
+        by_ver: dict[str, set[int]] = {}
+        for ver_id, charge_key in chunk_pairs:
+            by_ver.setdefault(ver_id, set()).add(charge_key)
+        return {ver_id: sorted(key_set) for ver_id, key_set in by_ver.items()}
+    return {
+        ver_id: sorted({ck for key_set in code_map.values() for ck in key_set})
+        for ver_id, code_map in charge_keys_by_ver_code.items()
+    }
+
+
+def _prepare_block_decode_jobs(
+    service_blocks: Sequence[Mapping[str, Any]],
+    sorted_keys_by_ver: Mapping[str, list[int]],
+) -> list[tuple[str, Mapping[str, Any], list[int]]]:
+    jobs: list[tuple[str, Mapping[str, Any], list[int]]] = []
+    for service_block in service_blocks:
+        ver_id = str(service_block["version_id"])
+        sorted_keys = sorted_keys_by_ver.get(ver_id)
+        if not sorted_keys:
+            continue
+        sec_first = int(service_block["secondary_first"])
+        sec_end = sec_first + int(service_block["secondary_count"])
+        lo = bisect.bisect_left(sorted_keys, sec_first)
+        hi = bisect.bisect_left(sorted_keys, sec_end)
+        if lo < hi:
+            jobs.append((ver_id, service_block, sorted_keys[lo:hi]))
+    return jobs
+
+
+def _compact_charge_entry(charge: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "charge_key": charge.get("charge_key"),
+        "setting": charge.get("setting"),
+        "billing_class": charge.get("billing_class"),
+        "modifier_codes": charge.get("modifier_codes"),
+        "gross_charge": charge.get("gross_charge"),
+        "discounted_cash": charge.get("discounted_cash"),
+        "minimum": charge.get("minimum"),
+        "maximum": charge.get("maximum"),
+    }
+
+
+def _record_decoded_service_charges(
+    ver_id: str,
+    block_keys: Sequence[int],
+    decoded_services: Sequence[Mapping[str, Any]],
+    charge_keys_by_ver_code: Mapping[str, Mapping[tuple[str, str], set[int]]],
+    charges_by_ver_code: dict[tuple[str, tuple[str, str]], list[dict[str, Any]]],
+) -> None:
+    ver_code_map = charge_keys_by_ver_code.get(ver_id)
+    if not ver_code_map:
+        return
+    block_key_set = set(block_keys)
+    for svc in decoded_services:
+        svc_codes = {(str(entry.get("code_type")), str(entry.get("code"))) for entry in (svc.get("codes") or ())}
+        svc_charges = svc.get("charges") or ()
+        for code_key in svc_codes:
+            wanted_keys = ver_code_map.get(code_key)
+            if not wanted_keys:
+                continue
+            matched_charges = [
+                _compact_charge_entry(chg)
+                for chg in svc_charges
+                if (ck := chg.get("charge_key")) in wanted_keys and ck in block_key_set
+            ]
+            if matched_charges:
+                charges_by_ver_code.setdefault((ver_id, code_key), []).extend(matched_charges)
+
+
+def _collect_chunk_charges(
+    native_module: Any,
+    service_blocks: list[Mapping[str, Any]] | Sequence[Mapping[str, Any]],
+    charge_keys_by_ver_code: Mapping[str, Mapping[tuple[str, str], set[int]]],
+    charges_by_ver_code: dict[tuple[str, tuple[str, str]], list[dict[str, Any]]],
+    *,
+    chunk_pairs: Sequence[tuple[str, int]] | None = None,
+    clear_blocks: bool = False,
+) -> None:
+    try:
+        sorted_keys_by_ver = _build_sorted_keys_by_ver(charge_keys_by_ver_code, chunk_pairs)
+        jobs = _prepare_block_decode_jobs(service_blocks, sorted_keys_by_ver)
+        if not jobs:
+            return
+
+        def _run_job(job: tuple[str, Mapping[str, Any], list[int]]) -> tuple[str, list[int], list[Mapping[str, Any]]]:
+            ver_id, block_row, block_keys = job
+            return ver_id, block_keys, _decode_block_services(native_module, block_row, block_keys)
+
+        if len(jobs) > 1 and _DECODE_WORKERS > 1:
+            with ThreadPoolExecutor(max_workers=_DECODE_WORKERS) as executor:
+                for ver_id, block_keys, decoded_services in executor.map(_run_job, jobs, buffersize=_DECODE_WORKERS):
+                    _record_decoded_service_charges(
+                        ver_id, block_keys, decoded_services, charge_keys_by_ver_code, charges_by_ver_code
+                    )
+            return
+
+        for job in jobs:
+            ver_id, block_keys, decoded_services = _run_job(job)
+            _record_decoded_service_charges(
+                ver_id, block_keys, decoded_services, charge_keys_by_ver_code, charges_by_ver_code
+            )
+    finally:
+        if clear_blocks and isinstance(service_blocks, list):
+            service_blocks.clear()
+
+
+def _select_batch_observations(
+    charges_by_ver_code: dict[tuple[str, tuple[str, str]], list[dict[str, Any]]]
+    | Mapping[tuple[str, tuple[str, str]], Sequence[Mapping[str, Any]]],
+    procedure_by_key: Mapping[tuple[str, str], ShoppableProcedure],
+    *,
+    clear_input: bool = False,
+    charge_keys_by_ver_code: dict[str, dict[tuple[str, str], set[int]]] | None = None,
+) -> dict[tuple[str, str], dict[str, PriceObservation]]:
+    obs_by_code: dict[tuple[str, str], dict[str, PriceObservation]] = {}
+    try:
+        for (ver_id, code_key), charge_entries in charges_by_ver_code.items():
+            proc = procedure_by_key[code_key]
+            obs = select_version_observation(
+                charge_entries,
+                min_price_usd=proc.min_price_usd,
+                preferred_setting=proc.preferred_setting,
+            )
+            if obs is not None:
+                obs_by_code.setdefault(code_key, {})[ver_id] = obs
+        return obs_by_code
+    finally:
+        if clear_input and isinstance(charges_by_ver_code, dict):
+            charges_by_ver_code.clear()
+        if clear_input and charge_keys_by_ver_code is not None:
+            charge_keys_by_ver_code.clear()
+
+
 def _extract_batch_observations(
     native_module: Any,
     service_blocks: Sequence[Mapping[str, Any]],
     charge_keys_by_ver_code: Mapping[str, Mapping[tuple[str, str], set[int]]],
     procedure_by_key: Mapping[tuple[str, str], ShoppableProcedure],
 ) -> dict[tuple[str, str], dict[str, PriceObservation]]:
-    charges_by_ver_code: dict[tuple[str, tuple[str, str]], list[Mapping[str, Any]]] = {}
-    for service_block in service_blocks:
-        ver_id = str(service_block["version_id"])
-        ver_code_map = charge_keys_by_ver_code.get(ver_id)
-        if not ver_code_map:
-            continue
-        sec_first = int(service_block["secondary_first"])
-        sec_end = sec_first + int(service_block["secondary_count"])
-        block_keys_set = {ck for key_set in ver_code_map.values() for ck in key_set if sec_first <= ck < sec_end}
-        if not block_keys_set:
-            continue
-        decoded_services = _decode_block_services(native_module, service_block, sorted(block_keys_set))
-        for svc in decoded_services:
-            svc_codes = {(str(entry.get("code_type")), str(entry.get("code"))) for entry in (svc.get("codes") or ())}
-            for code_key in svc_codes:
-                wanted_keys = ver_code_map.get(code_key)
-                if not wanted_keys:
-                    continue
-                matched_charges = [chg for chg in svc.get("charges", ()) if chg.get("charge_key") in wanted_keys]
-                if matched_charges:
-                    charges_by_ver_code.setdefault((ver_id, code_key), []).extend(matched_charges)
+    charges_by_ver_code: dict[tuple[str, tuple[str, str]], list[dict[str, Any]]] = {}
+    _collect_chunk_charges(native_module, service_blocks, charge_keys_by_ver_code, charges_by_ver_code)
+    return _select_batch_observations(charges_by_ver_code, procedure_by_key)
 
-    obs_by_code: dict[tuple[str, str], dict[str, PriceObservation]] = {}
-    for (ver_id, code_key), charge_entries in charges_by_ver_code.items():
-        proc = procedure_by_key[code_key]
-        obs = select_version_observation(
-            charge_entries,
-            min_price_usd=proc.min_price_usd,
-            preferred_setting=proc.preferred_setting,
+
+def _prepare_batch_charge_keys(
+    native_module: Any,
+    selector_records: list[Mapping[str, Any]],
+    procedures: Sequence[ShoppableProcedure],
+) -> tuple[dict[str, dict[tuple[str, str], set[int]]], list[tuple[str, int]]]:
+    try:
+        charge_keys_by_ver_code = _decode_selector_refs_batch(native_module, selector_records, procedures)
+        version_charge_pairs = [
+            (ver_id, charge_key)
+            for ver_id, code_map in charge_keys_by_ver_code.items()
+            for charge_key in sorted({ck for ck_set in code_map.values() for ck in ck_set})
+        ]
+        return charge_keys_by_ver_code, version_charge_pairs
+    finally:
+        selector_records.clear()
+
+
+async def _fetch_batch_observations(
+    session: Any,
+    db_schema: str,
+    batch_versions: Sequence[str],
+    procedures: Sequence[ShoppableProcedure],
+    key_hashes: Sequence[bytes],
+    procedure_by_key: Mapping[tuple[str, str], ShoppableProcedure],
+    *,
+    native_module: Any,
+) -> dict[tuple[str, str], dict[str, PriceObservation]]:
+    selector_records = await _fetch_selector_pages_batch(session, db_schema, batch_versions, key_hashes)
+    if not selector_records:
+        return {}
+    charge_keys_by_ver_code, version_charge_pairs = await asyncio.to_thread(
+        _prepare_batch_charge_keys, native_module, selector_records, procedures
+    )
+    if not version_charge_pairs:
+        return {}
+    charges_by_ver_code: dict[tuple[str, tuple[str, str]], list[dict[str, Any]]] = {}
+    for pair_offset in range(0, len(version_charge_pairs), _SERVICE_PAIR_CHUNK_SIZE):
+        chunk_pairs = version_charge_pairs[pair_offset : pair_offset + _SERVICE_PAIR_CHUNK_SIZE]
+        service_blocks = await _fetch_service_blocks_batch(session, db_schema, chunk_pairs)
+        await asyncio.to_thread(
+            _collect_chunk_charges,
+            native_module,
+            service_blocks,
+            charge_keys_by_ver_code,
+            charges_by_ver_code,
+            chunk_pairs=chunk_pairs,
+            clear_blocks=True,
         )
-        if obs is not None:
-            obs_by_code.setdefault(code_key, {})[ver_id] = obs
-    return obs_by_code
+    return await asyncio.to_thread(
+        _select_batch_observations,
+        charges_by_ver_code,
+        procedure_by_key,
+        clear_input=True,
+        charge_keys_by_ver_code=charge_keys_by_ver_code,
+    )
 
 
 async def fetch_procedure_observations(
@@ -358,22 +528,14 @@ async def fetch_procedure_observations(
     obs_by_code: dict[tuple[str, str], dict[str, PriceObservation]] = {}
     for offset in range(0, len(unique_versions), _VERSION_BATCH_SIZE):
         batch_versions = unique_versions[offset : offset + _VERSION_BATCH_SIZE]
-        selector_records = await _fetch_selector_pages_batch(session, db_schema, batch_versions, key_hashes)
-        if not selector_records:
-            continue
-        charge_keys_by_ver_code = await asyncio.to_thread(
-            _decode_selector_refs_batch, native_module, selector_records, procedures
-        )
-        version_charge_pairs = [
-            (ver_id, charge_key)
-            for ver_id, code_map in charge_keys_by_ver_code.items()
-            for charge_key in sorted({ck for ck_set in code_map.values() for ck in ck_set})
-        ]
-        if not version_charge_pairs:
-            continue
-        service_blocks = await _fetch_service_blocks_batch(session, db_schema, version_charge_pairs)
-        batch_obs_by_code = await asyncio.to_thread(
-            _extract_batch_observations, native_module, service_blocks, charge_keys_by_ver_code, procedure_by_key
+        batch_obs_by_code = await _fetch_batch_observations(
+            session,
+            db_schema,
+            batch_versions,
+            procedures,
+            key_hashes,
+            procedure_by_key,
+            native_module=native_module,
         )
         for code_key, ver_obs_map in batch_obs_by_code.items():
             obs_by_code.setdefault(code_key, {}).update(ver_obs_map)
