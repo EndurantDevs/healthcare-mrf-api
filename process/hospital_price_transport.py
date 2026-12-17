@@ -22,6 +22,11 @@ from process.hospital_price_tls import (
     fallback_ssl_context_for_tls_error,
     hospital_ssl_context_for_url,
 )
+from process.ptg_parts.download_size_guard import (
+    DownloadSizeGuard,
+    UncompressedDownloadEscalationRequired,
+    _DownloadSizeLimitError,
+)
 from process.url_security import UnsafeUrlError
 
 _ACTIVE_HOSPITAL_DOWNLOAD_POLICY: ContextVar[HospitalDownloadPolicy | None] = ContextVar(
@@ -161,6 +166,17 @@ class HospitalDownloadPolicy:
     max_retry_after_seconds: float = 10.0
     fail_fast_retry_after_seconds: float = 15.0
     range_download_tasks: int = 2
+    uncompressed_max_bytes: int | None = None
+    require_exclusive_above_max_bytes: bool = False
+
+    def download_size_guard(self, max_bytes: int | None) -> DownloadSizeGuard:
+        """Build the active compressed vs. uncompressed byte-size guard for max_bytes."""
+
+        return DownloadSizeGuard(
+            max_bytes=max_bytes,
+            uncompressed_max_bytes=self.uncompressed_max_bytes,
+            require_exclusive_above_max_bytes=self.require_exclusive_above_max_bytes,
+        )
 
     def should_skip_head(
         self,
@@ -173,7 +189,12 @@ class HospitalDownloadPolicy:
 
         if self.is_locator or exact_get_evidence:
             return True
-        return max_bytes is not None and max_bytes <= range_min_bytes
+        if max_bytes is None:
+            return False
+        effective_max_bytes = (
+            max(max_bytes, self.uncompressed_max_bytes) if self.uncompressed_max_bytes is not None else max_bytes
+        )
+        return effective_max_bytes <= range_min_bytes
 
     def head_timeout(self) -> aiohttp.ClientTimeout:
         """Return the bounded timeout for hospital HEAD metadata checks."""
@@ -256,7 +277,14 @@ class HospitalDownloadPolicy:
     def is_terminal_range_probe_error(self, exc: BaseException) -> bool:
         """Re-raise definitive probe errors while letting transient ones fall through to GET."""
 
-        if isinstance(exc, UnsafeUrlError) or is_tls_error(exc) or is_permanent_dns_error(exc):
+        if (
+            isinstance(
+                exc,
+                (UnsafeUrlError, _DownloadSizeLimitError, UncompressedDownloadEscalationRequired),
+            )
+            or is_tls_error(exc)
+            or is_permanent_dns_error(exc)
+        ):
             return True
         if self.has_proxy_fallback and _is_prebody_connect_or_timeout(exc):
             return True
@@ -274,7 +302,14 @@ class HospitalDownloadPolicy:
 
         if attempt >= self.max_retries:
             return None
-        if isinstance(exc, UnsafeUrlError) or is_tls_error(exc) or is_permanent_dns_error(exc):
+        if (
+            isinstance(
+                exc,
+                (UnsafeUrlError, _DownloadSizeLimitError, UncompressedDownloadEscalationRequired),
+            )
+            or is_tls_error(exc)
+            or is_permanent_dns_error(exc)
+        ):
             return None
         if is_challenge_response(exc):
             return None
@@ -310,6 +345,8 @@ def build_hospital_download_policy(
     *,
     has_proxy_fallback: bool,
     is_locator: bool,
+    uncompressed_max_bytes: int | None = None,
+    require_exclusive_above_max_bytes: bool = False,
 ) -> HospitalDownloadPolicy:
     """Build the hospital download policy for direct or proxied execution."""
 
@@ -318,6 +355,8 @@ def build_hospital_download_policy(
         is_locator=is_locator,
         connect_timeout_seconds=5.0 if has_proxy_fallback else 10.0,
         max_retries=1,
+        uncompressed_max_bytes=None if is_locator else uncompressed_max_bytes,
+        require_exclusive_above_max_bytes=False if is_locator else require_exclusive_above_max_bytes,
     )
 
 

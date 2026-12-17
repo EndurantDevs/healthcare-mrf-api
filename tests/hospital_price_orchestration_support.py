@@ -48,6 +48,7 @@ class DownloadedSource:
     error_code: str | None = None
     error_detail: str | None = None
     auth_refresh_required: bool = False
+    exclusive_fetch_required: bool = False
 
 
 class ArtifactStore:
@@ -106,6 +107,7 @@ def _acquisition_module(noop: Any) -> types.ModuleType:
         download_source=noop,
         error_details=lambda exc: ("runtime", str(exc)),
         fetch_locator=noop,
+        hospital_uncompressed_download_budget=lambda *_args, **_kwargs: contextlib.nullcontext(),
         positive_env=lambda _name, default: default,
         run_native_parser=noop,
         schema_name=lambda: "mrf",

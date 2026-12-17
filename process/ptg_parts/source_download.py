@@ -21,7 +21,7 @@ import time
 import zipfile
 import zlib
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import parse_qsl, urljoin, urlsplit
@@ -71,6 +71,13 @@ from process.ptg_parts.domain import (
     PTG2HeadMetadata,
     PTG2LogicalArtifact,
     PTG2RawArtifact,
+)
+from process.ptg_parts.download_size_guard import (
+    COMPRESSED_MAGIC_PEEK_BYTES,
+    DownloadSizeGuard,
+    UncompressedDownloadEscalationRequired,
+    _DownloadSizeLimitError,
+    is_identity_content_encoding,
 )
 from process.ptg_parts.frozen_rate_files import (
     FrozenRateFileMismatchError,
@@ -931,6 +938,88 @@ async def _probe_http_range_support(
         return False, None, None, None
 
 
+async def _read_range_magic_prefix_response(
+    response: aiohttp.ClientResponse,
+    *,
+    url: str,
+    etag: str,
+    total_bytes: int,
+    peek_end: int,
+    require_response_etag: bool,
+) -> tuple[bytes, str | None, str | None] | None:
+    content_encoding = response.headers.get("Content-Encoding")
+    if not _is_identity_content_encoding(content_encoding):
+        raise _DownloadSizeLimitError(f"PTG2 max-bytes guard exceeded for {url}")
+    _validate_range_response(
+        response,
+        url=url,
+        expected_start=0,
+        expected_end=peek_end,
+        expected_total=total_bytes,
+        expected_etag=etag,
+        require_response_etag=require_response_etag,
+    )
+    expected_length = peek_end + 1
+    prefix = bytearray()
+    async for chunk in response.content.iter_chunked(expected_length + 1):
+        if not chunk:
+            continue
+        prefix.extend(chunk)
+        if len(prefix) > expected_length:
+            return None
+    if len(prefix) != expected_length:
+        return None
+    return bytes(prefix), content_encoding, response.headers.get("Content-Type")
+
+
+async def _probe_range_magic_prefix(
+    url: str,
+    *,
+    etag: str,
+    total_bytes: int,
+    user_agent: str | None = None,
+    proxy_url: str | None = None,
+) -> tuple[bytes, str | None, str | None] | None:
+    """Read only the leading magic bytes of a range-capable object for compression checks."""
+
+    if proxy_url is not None and urlsplit(url).scheme != "https":
+        raise UnsafeUrlError("proxied range transport requires HTTPS")
+    policy = active_hospital_download_policy()
+    await _assert_safe_url_for_policy(url, policy)
+    timeout = (
+        policy.probe_timeout() if policy is not None else aiohttp.ClientTimeout(total=60, connect=30, sock_read=30)
+    )
+    peek_end = min(total_bytes - 1, COMPRESSED_MAGIC_PEEK_BYTES - 1)
+    headers_by_name = {"Range": f"bytes=0-{peek_end}", "If-Match": etag}
+    try:
+        async with _download_session_for_transport(timeout, user_agent, proxy_url) as session:
+            async with _validated_request(
+                session,
+                "GET",
+                url,
+                headers=headers_by_name,
+                validated_redirects=proxy_url is None,
+                force_tls_verification=proxy_url is not None,
+                policy=policy,
+                **_proxy_request_kwargs(proxy_url),
+            ) as response:
+                return await _read_range_magic_prefix_response(
+                    response,
+                    url=url,
+                    etag=etag,
+                    total_bytes=total_bytes,
+                    peek_end=peek_end,
+                    require_response_etag=proxy_url is not None,
+                )
+    except UnsafeUrlError, _DownloadSizeLimitError:
+        raise
+    except Exception as exc:
+        if policy is not None and policy.is_terminal_range_probe_error(exc):
+            _ensure_download_body_marker(exc, 0)
+            raise
+        return None
+
+
 async def _range_probe_size(
     response: aiohttp.ClientResponse,
     *,
@@ -1158,7 +1247,7 @@ def _prepare_range_download(
     if not _is_strong_etag(etag):
         raise RuntimeError(f"Range download for {url} requires a strong ETag")
     if max_bytes is not None and total_bytes > max_bytes:
-        raise RuntimeError(f"PTG2 max-bytes guard exceeded for {url}")
+        raise _DownloadSizeLimitError(f"PTG2 max-bytes guard exceeded for {url}")
     chunk_size = _range_download_chunk_bytes()
     ranges = [(start, min(start + chunk_size - 1, total_bytes - 1)) for start in range(0, total_bytes, chunk_size)]
     sidecar_path = _range_sidecar_path(partial_path)
@@ -1289,6 +1378,8 @@ class _SingleGetDownloadState:
     content_encoding: str | None = None
     content_type: str | None = None
     response_body_started: bool = False
+    wire_content_length: int | None = None
+    magic_prefix: bytearray = field(default_factory=bytearray)
 
 
 @dataclass(frozen=True)
@@ -1301,12 +1392,29 @@ class _DownloadTransport:
     policy: Any | None = None
 
 
-class _DownloadSizeLimitError(RuntimeError):
-    pass
-
-
 def _is_identity_content_encoding(value: str | None) -> bool:
-    return (value or "").strip().lower() in {"", "identity"}
+    return is_identity_content_encoding(value)
+
+
+def _active_size_guard(
+    max_bytes: int | None,
+    policy: Any | None = None,
+    *,
+    cap_bytes: int | None = None,
+) -> DownloadSizeGuard:
+    resolved_policy = active_hospital_download_policy() if policy is None else policy
+    guard = (
+        resolved_policy.download_size_guard(max_bytes)
+        if resolved_policy is not None and hasattr(resolved_policy, "download_size_guard")
+        else DownloadSizeGuard(max_bytes)
+    )
+    return guard.clamp(cap_bytes)
+
+
+def _append_magic_prefix(magic_prefix: bytearray, chunk: bytes) -> None:
+    if len(magic_prefix) < COMPRESSED_MAGIC_PEEK_BYTES:
+        missing = COMPRESSED_MAGIC_PEEK_BYTES - len(magic_prefix)
+        magic_prefix.extend(chunk[:missing])
 
 
 def _single_get_download_state(path: Path, head: PTG2HeadMetadata) -> _SingleGetDownloadState:
@@ -1321,6 +1429,10 @@ def _single_get_download_state(path: Path, head: PTG2HeadMetadata) -> _SingleGet
         _reset_partial_download(path)
     digest = hashlib.sha256()
     byte_count = _hash_existing_file_into(path, digest) if resume_offset else 0
+    magic_prefix = bytearray()
+    if byte_count:
+        with path.open("rb") as partial_fp:
+            magic_prefix.extend(partial_fp.read(COMPRESSED_MAGIC_PEEK_BYTES))
     next_progress_bytes = _download_progress_interval_bytes()
     while byte_count >= next_progress_bytes:
         next_progress_bytes += _download_progress_interval_bytes()
@@ -1332,6 +1444,7 @@ def _single_get_download_state(path: Path, head: PTG2HeadMetadata) -> _SingleGet
         validator=validator,
         last_modified=head.last_modified if resume_offset else None,
         next_progress_bytes=next_progress_bytes,
+        magic_prefix=magic_prefix,
     )
 
 
@@ -1377,16 +1490,14 @@ def _prepare_single_get_response(
     if response.status == 206:
         raise _UnsafeRangeResponseError(f"Full download for {url} unexpectedly returned partial content")
     content_length = response.headers.get("Content-Length")
-    state.total_bytes = (
-        int(content_length)
-        if _is_identity_content_encoding(state.content_encoding) and content_length and content_length.isdigit()
-        else None
-    )
+    state.wire_content_length = int(content_length) if content_length and content_length.isdigit() else None
+    state.total_bytes = state.wire_content_length if _is_identity_content_encoding(state.content_encoding) else None
     returned_etag = response.headers.get("ETag")
     state.validator = returned_etag if _is_strong_etag(returned_etag) else None
     state.last_modified = response.headers.get("Last-Modified")
     state.digest = hashlib.sha256()
     state.byte_count = 0
+    state.magic_prefix = bytearray()
     state.next_progress_bytes = _download_progress_interval_bytes()
     return "wb"
 
@@ -1400,16 +1511,29 @@ async def _stream_single_get_response(
     max_bytes: int | None,
     started_at: float,
 ) -> None:
-    if max_bytes is not None and state.total_bytes is not None and state.total_bytes > max_bytes:
-        raise _DownloadSizeLimitError(f"PTG2 max-bytes guard exceeded for {url}")
+    size_guard = _active_size_guard(max_bytes)
+    declared_bytes = state.total_bytes if state.total_bytes is not None else state.wire_content_length
+    size_guard.check_headers(
+        url,
+        total_bytes=declared_bytes,
+        content_encoding=state.content_encoding,
+        content_type=state.content_type,
+    )
     with open(state.path, file_mode) as output_fp:
         async for chunk in response.content.iter_chunked(1024 * 1024):
             if not chunk:
                 continue
             state.response_body_started = True
+            _append_magic_prefix(state.magic_prefix, chunk)
             state.byte_count += len(chunk)
-            if max_bytes is not None and state.byte_count > max_bytes:
-                raise _DownloadSizeLimitError(f"PTG2 max-bytes guard exceeded for {url}")
+            size_guard.check_stream(
+                url,
+                byte_count=state.byte_count,
+                total_bytes=declared_bytes,
+                magic_prefix=bytes(state.magic_prefix),
+                content_encoding=state.content_encoding,
+                content_type=state.content_type,
+            )
             state.digest.update(chunk)
             output_fp.write(chunk)
             if state.byte_count >= state.next_progress_bytes:
@@ -1460,6 +1584,13 @@ async def _run_single_get_attempt(
             )
     if state.total_bytes is not None and state.byte_count != state.total_bytes:
         raise RuntimeError(f"Download for {url} ended at {state.byte_count} bytes, expected {state.total_bytes}")
+    _active_size_guard(max_bytes).check_complete_file(
+        url,
+        state.path,
+        byte_count=state.byte_count,
+        content_encoding=state.content_encoding,
+        content_type=state.content_type,
+    )
     _raise_for_unexpected_artifact_container(url, state.path)
     _range_sidecar_path(state.path).unlink(missing_ok=True)
 
@@ -1728,13 +1859,15 @@ def _prepare_browser_response(
     if status != 200:
         raise _BrowserDownloadStatusError(status)
     content_length = response.headers.get("Content-Length")
-    state.total_bytes = (
-        int(content_length)
-        if _is_identity_content_encoding(state.content_encoding) and content_length and content_length.isdigit()
-        else None
+    state.wire_content_length = int(content_length) if content_length and content_length.isdigit() else None
+    state.total_bytes = state.wire_content_length if _is_identity_content_encoding(state.content_encoding) else None
+    size_guard = DownloadSizeGuard(max_bytes) if proxied else _active_size_guard(max_bytes)
+    size_guard.check_headers(
+        url,
+        total_bytes=state.total_bytes,
+        content_encoding=state.content_encoding,
+        content_type=state.content_type,
     )
-    if max_bytes is not None and state.total_bytes is not None and state.total_bytes > max_bytes:
-        raise _DownloadSizeLimitError(f"PTG2 max-bytes guard exceeded for {url}")
     returned_etag = response.headers.get("ETag")
     state.validator = returned_etag if _is_strong_etag(returned_etag) else None
     state.last_modified = response.headers.get("Last-Modified")
@@ -1747,15 +1880,24 @@ async def _stream_browser_response(
     url: str,
     max_bytes: int | None,
     started_at: float,
+    proxied: bool = False,
 ) -> None:
+    size_guard = DownloadSizeGuard(max_bytes) if proxied else _active_size_guard(max_bytes)
     with state.path.open("wb") as output:
         async for chunk in response.aiter_content():
             if not chunk:
                 continue
             state.response_body_started = True
+            _append_magic_prefix(state.magic_prefix, chunk)
             state.byte_count += len(chunk)
-            if max_bytes is not None and state.byte_count > max_bytes:
-                raise _DownloadSizeLimitError(f"PTG2 max-bytes guard exceeded for {url}")
+            size_guard.check_stream(
+                url,
+                byte_count=state.byte_count,
+                total_bytes=state.total_bytes,
+                magic_prefix=bytes(state.magic_prefix),
+                content_encoding=state.content_encoding,
+                content_type=state.content_type,
+            )
             state.digest.update(chunk)
             output.write(chunk)
             if state.byte_count >= state.next_progress_bytes:
@@ -1797,6 +1939,7 @@ async def _consume_browser_response(
             url=url,
             max_bytes=max_bytes,
             started_at=started_at,
+            proxied=proxied,
         )
     except BaseException:
         if response.quit_now is not None:
@@ -1807,6 +1950,25 @@ async def _consume_browser_response(
             await asyncio.gather(stream_task, return_exceptions=True)
             response.astream_task = None
         raise
+
+
+def _finalize_browser_download(
+    url: str,
+    path: Path,
+    state: _SingleGetDownloadState,
+    size_guard: DownloadSizeGuard,
+) -> _SingleGetResult:
+    if state.total_bytes is not None and state.byte_count != state.total_bytes:
+        raise RuntimeError(f"Download for {url} ended at {state.byte_count} bytes, expected {state.total_bytes}")
+    size_guard.check_complete_file(
+        url,
+        path,
+        byte_count=state.byte_count,
+        content_encoding=state.content_encoding,
+        content_type=state.content_type,
+    )
+    _raise_for_unexpected_artifact_container(url, path)
+    return _single_get_result(state)
 
 
 async def _download_raw_artifact_browser_once(
@@ -1824,26 +1986,21 @@ async def _download_raw_artifact_browser_once(
     if urlsplit(url).scheme != "https":
         raise UnsafeUrlError("curl source transport requires HTTPS")
     policy = active_hospital_download_policy()
+    size_guard = DownloadSizeGuard(max_bytes) if proxy_url else _active_size_guard(max_bytes, policy)
     hostname, port, addresses = await _resolve_safe_url_for_policy(url, policy)
     pinned_addresses = tuple(sorted(addresses, key=lambda address: ipaddress.ip_address(address).version))
-    curl_option_map = _curl_transport_option_map(hostname, port, pinned_addresses, max_bytes, proxy_url)
+    curl_option_map = _curl_transport_option_map(
+        hostname, port, pinned_addresses, size_guard.curl_max_filesize(url), proxy_url
+    )
     if policy is not None:
         curl_option_map[CurlOpt.LOW_SPEED_LIMIT] = 1
         curl_option_map[CurlOpt.LOW_SPEED_TIME] = _BROWSER_STREAM_LOW_SPEED_TIMEOUT_SECONDS
     _reset_partial_download(path)
     state = _single_get_download_state(path, head)
     try:
-        request_option_map = _curl_request_option_map(
-            browser_profile,
-            user_agent,
-            policy,
-        )
+        request_option_map = _curl_request_option_map(browser_profile, user_agent, policy)
         async with AsyncSession(curl_options=curl_option_map) as session:
-            async with session.stream(
-                "GET",
-                url,
-                **request_option_map,
-            ) as response:
+            async with session.stream("GET", url, **request_option_map) as response:
                 await _consume_browser_response(
                     response,
                     state=state,
@@ -1854,10 +2011,7 @@ async def _download_raw_artifact_browser_once(
                     started_at=started_at,
                     proxied=bool(proxy_url),
                 )
-        if state.total_bytes is not None and state.byte_count != state.total_bytes:
-            raise RuntimeError(f"Download for {url} ended at {state.byte_count} bytes, expected {state.total_bytes}")
-        _raise_for_unexpected_artifact_container(url, path)
-        return _single_get_result(state)
+        return _finalize_browser_download(url, path, state, size_guard)
     except BaseException as exc:
         _ensure_download_body_marker(exc, state.byte_count)
         setattr(exc, "_ptg2_downloaded_byte_count", state.byte_count)
@@ -1890,6 +2044,8 @@ async def _download_raw_artifact_browser(
                 proxy_url=proxy_url,
                 user_agent=user_agent,
             )
+        except UncompressedDownloadEscalationRequired, _DownloadSizeLimitError:
+            raise
         except RequestException as exc:
             if exc.code == CurlECode.FILESIZE_EXCEEDED:
                 raise _DownloadSizeLimitError(f"PTG2 max-bytes guard exceeded for {url}") from exc
@@ -1955,6 +2111,10 @@ async def _download_raw_artifact_single_get(
             )
             return _single_get_result(state)
         except UnsafeUrlError as exc:
+            _annotate_single_get_failure(exc, state)
+            raise
+        except UncompressedDownloadEscalationRequired as exc:
+            _reset_partial_download(state.path)
             _annotate_single_get_failure(exc, state)
             raise
         except _DownloadSizeLimitError as exc:
@@ -2287,14 +2447,22 @@ def _download_local_raw_artifact(
 ) -> _SingleGetResult:
     source_path = Path(urlsplit(url).path if str(url).startswith("file://") else url)
     total_bytes = source_path.stat().st_size if source_path.exists() else None
+    size_guard = _active_size_guard(max_bytes)
     byte_count = 0
+    magic_prefix = bytearray()
     progress_interval_bytes = _download_progress_interval_bytes()
     next_progress_bytes = progress_interval_bytes
     with source_path.open("rb") as source_file, path.open("wb") as output:
         for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+            _append_magic_prefix(magic_prefix, chunk)
             byte_count += len(chunk)
-            if max_bytes is not None and byte_count > max_bytes:
-                raise RuntimeError(f"PTG2 max-bytes guard exceeded for {url}")
+            size_guard.check_stream(
+                url,
+                byte_count=byte_count,
+                total_bytes=total_bytes,
+                magic_prefix=bytes(magic_prefix),
+                is_eof=total_bytes is not None and byte_count >= total_bytes,
+            )
             digest.update(chunk)
             output.write(chunk)
             if byte_count >= next_progress_bytes:
@@ -2307,6 +2475,7 @@ def _download_local_raw_artifact(
                 )
                 while byte_count >= next_progress_bytes:
                     next_progress_bytes += progress_interval_bytes
+    size_guard.check_complete_file(url, path, byte_count=byte_count)
     _raise_for_unexpected_artifact_container(url, path)
     return (
         digest,
@@ -2373,6 +2542,119 @@ def _handle_ranged_download_failure(
     _reset_partial_download(path)
 
 
+async def _resolve_ranged_max_bytes(
+    url: str,
+    *,
+    head: PTG2HeadMetadata,
+    size_guard: DownloadSizeGuard,
+    probed_identity: tuple[int, str],
+    user_agent: str | None,
+    proxy_url: str | None,
+) -> tuple[bool, int | None]:
+    probed_total, probed_etag = probed_identity
+    size_guard.check_headers(
+        url,
+        total_bytes=probed_total,
+        content_encoding=head.content_encoding,
+        content_type=head.content_type,
+    )
+    if size_guard.max_bytes is None or probed_total <= size_guard.max_bytes:
+        return True, size_guard.max_bytes
+    magic_probe = await _probe_range_magic_prefix(
+        url,
+        etag=probed_etag,
+        total_bytes=probed_total,
+        user_agent=user_agent,
+        proxy_url=proxy_url,
+    )
+    if magic_probe is None:
+        return False, None
+    magic_prefix, probe_encoding, probe_type = magic_probe
+    size_guard.check_stream(
+        url,
+        byte_count=len(magic_prefix),
+        total_bytes=probed_total,
+        magic_prefix=magic_prefix,
+        content_encoding=probe_encoding or head.content_encoding,
+        content_type=probe_type or head.content_type,
+        is_eof=probed_total <= len(magic_prefix),
+    )
+    return True, size_guard.uncompressed_max_bytes
+
+
+async def _finalize_ranged_download(
+    path: Path,
+    *,
+    head: PTG2HeadMetadata,
+    probed_total: int,
+    probed_etag: str,
+) -> _SingleGetResult:
+    digest = hashlib.sha256()
+    byte_count = await drain_operation(
+        asyncio.to_thread(_hash_existing_file_into, path, digest),
+        preserve_cancellation=True,
+    )
+    last_modified = head.last_modified if probed_etag == head.etag else None
+    return (digest, byte_count, probed_etag, probed_total, last_modified, None, None, None, None)
+
+
+async def _run_ranged_chunks(
+    url: str,
+    path: Path,
+    *,
+    probed_identity: tuple[int, str],
+    range_max_bytes: int | None,
+    started_at: float,
+    user_agent: str | None,
+    proxy_url: str | None,
+) -> None:
+    probed_total, probed_etag = probed_identity
+    proxy_kwargs = {"proxy_url": proxy_url} if proxy_url else {}
+    await _download_raw_artifact_ranges(
+        url=url,
+        partial_path=path,
+        total_bytes=probed_total,
+        etag=probed_etag,
+        max_bytes=range_max_bytes,
+        started_at=started_at,
+        **_user_agent_kwargs(user_agent),
+        **proxy_kwargs,
+    )
+
+
+async def _prepare_ranged_download_plan(
+    url: str,
+    *,
+    head: PTG2HeadMetadata,
+    max_bytes: int | None,
+    exact_get_evidence: bool,
+    user_agent: str | None,
+    proxy_url: str | None,
+) -> tuple[tuple[int, str], Any | None, DownloadSizeGuard, int | None] | None:
+    probed_identity = await _probe_ranged_artifact_identity(
+        url,
+        head=head,
+        exact_get_evidence=exact_get_evidence,
+        user_agent=user_agent,
+        proxy_url=proxy_url,
+    )
+    if probed_identity is None:
+        return None
+    policy = active_hospital_download_policy()
+    size_guard = _active_size_guard(max_bytes, policy)
+    is_eligible, range_max_bytes = await _resolve_ranged_max_bytes(
+        url,
+        head=head,
+        size_guard=size_guard,
+        probed_identity=probed_identity,
+        user_agent=user_agent,
+        proxy_url=proxy_url,
+    )
+    if not is_eligible:
+        return None
+    return probed_identity, policy, size_guard, range_max_bytes
+
+
 async def _try_ranged_raw_artifact(
     url: str,
     path: Path,
@@ -2385,34 +2667,36 @@ async def _try_ranged_raw_artifact(
     proxy_url: str | None = None,
 ) -> _SingleGetResult | None:
     """Download a range-capable artifact or defer to the full-GET path."""
-    probed_identity = await _probe_ranged_artifact_identity(
+    ranged_plan = await _prepare_ranged_download_plan(
         url,
         head=head,
+        max_bytes=max_bytes,
         exact_get_evidence=exact_get_evidence,
         user_agent=user_agent,
         proxy_url=proxy_url,
     )
-    if probed_identity is None:
+    if ranged_plan is None:
         return None
+    probed_identity, policy, size_guard, range_max_bytes = ranged_plan
     probed_total, probed_etag = probed_identity
-    if max_bytes is not None and probed_total > max_bytes:
-        raise RuntimeError(f"PTG2 max-bytes guard exceeded for {url}")
     has_completed_range_download = False
-    proxy_kwargs = {"proxy_url": proxy_url} if proxy_url else {}
     try:
-        await _download_raw_artifact_ranges(
-            url=url,
-            partial_path=path,
-            total_bytes=probed_total,
-            etag=probed_etag,
-            max_bytes=max_bytes,
+        await _run_ranged_chunks(
+            url,
+            path,
+            probed_identity=probed_identity,
+            range_max_bytes=range_max_bytes,
             started_at=started_at,
-            **_user_agent_kwargs(user_agent),
-            **proxy_kwargs,
+            user_agent=user_agent,
+            proxy_url=proxy_url,
         )
         has_completed_range_download = True
+        size_guard.check_complete_file(
+            url, path, byte_count=probed_total, content_encoding=head.content_encoding, content_type=head.content_type
+        )
         _raise_for_unexpected_artifact_container(url, path)
-    except UnsafeUrlError:
+    except UnsafeUrlError, _DownloadSizeLimitError, UncompressedDownloadEscalationRequired:
+        _reset_partial_download(path)
         raise
     except Exception as exc:
         _handle_ranged_download_failure(
@@ -2421,16 +2705,10 @@ async def _try_ranged_raw_artifact(
             exc,
             proxy_url=proxy_url,
             has_completed_range_download=has_completed_range_download,
-            policy=active_hospital_download_policy(),
+            policy=policy,
         )
         return None
-    digest = hashlib.sha256()
-    byte_count = await drain_operation(
-        asyncio.to_thread(_hash_existing_file_into, path, digest),
-        preserve_cancellation=True,
-    )
-    last_modified = head.last_modified if probed_etag == head.etag else None
-    return (digest, byte_count, probed_etag, probed_total, last_modified, None, None, None, None)
+    return await _finalize_ranged_download(path, head=head, probed_total=probed_total, probed_etag=probed_etag)
 
 
 def _browser_single_get_max_bytes(max_bytes: int | None, transport: _DownloadTransport) -> int | None:
