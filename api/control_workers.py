@@ -1760,6 +1760,30 @@ def _worker_job_secret_env(
     return list(environment_by_name.values())
 
 
+def _is_hospital_proxy_pool_selector(selection_spec: dict[str, Any], worker_class: str | None) -> bool:
+    """Allow an explicit HospitalPrices selector to bind the proxy pool Secret."""
+
+    if worker_class != "process.HospitalPrices":
+        return False
+    worker_classes = selection_spec.get("workerClasses")
+    if worker_classes is None:
+        worker_classes = selection_spec.get("worker_classes")
+    secret_name = str(selection_spec.get("secretName") or selection_spec.get("secret_name") or "").strip()
+    configured_pool_secret = os.getenv(provider_directory_source_worker.PROXY_POOL_SECRET_ENV, "").strip()
+    return (
+        bool(configured_pool_secret)
+        and secret_name == configured_pool_secret
+        and worker_classes == ["process.HospitalPrices"]
+        and "purposes" not in selection_spec
+        and "importers" not in selection_spec
+        and "sourceProxyPool" not in selection_spec
+        and "sharedForRoutes" not in selection_spec
+        and selection_spec.get("optional", False) is False
+        and str(selection_spec.get("name") or "").strip() == provider_directory_source_worker.PROXY_POOL_ENV
+        and str(selection_spec.get("key") or "").strip() == provider_directory_source_worker.PROXY_POOL_ENV
+    )
+
+
 def _is_admitted_importer_selected(selection_spec, worker_class, launch_request) -> bool:
     """Require exact single-job admission before selecting importer-scoped secrets."""
 
@@ -1771,6 +1795,8 @@ def _is_admitted_importer_selected(selection_spec, worker_class, launch_request)
         )
     ) is not None:
         return pricing_selection
+    if _is_hospital_proxy_pool_selector(selection_spec, worker_class):
+        return True
     if selection_spec.get("purposes") == [
         provider_directory_source_worker.PURPOSE
     ] or provider_directory_source_worker.requires_source_proxy_admission(selection_spec):

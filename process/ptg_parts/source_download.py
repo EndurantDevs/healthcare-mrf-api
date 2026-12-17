@@ -20,11 +20,12 @@ import threading
 import time
 import zipfile
 import zlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
@@ -34,7 +35,11 @@ from curl_cffi.requests.exceptions import RequestException
 from yarl import URL
 
 from process.formulary_fhir.async_safety import drain_operation
-from process.hospital_price_transport import active_hospital_download_policy, await_response_headers
+from process.hospital_price_transport import (
+    active_hospital_download_policy,
+    await_response_headers,
+    parse_retry_after_seconds,
+)
 from process.ptg_parts.artifact_streams import logical_artifact_identity, stream_logical_artifact
 from process.ptg_parts.artifacts import (
     PTG2ArtifactStore,
@@ -1390,6 +1395,7 @@ class _DownloadTransport:
     proxy_single_get_max_bytes: int | None = None
     retained_raw_pin: tuple[str, int] | None = None
     policy: Any | None = None
+    follow_redirects: bool = False
 
 
 def _is_identity_content_encoding(value: str | None) -> bool:
@@ -1701,9 +1707,48 @@ def _single_get_result(state: _SingleGetDownloadState) -> _SingleGetResult:
 class _BrowserDownloadStatusError(RuntimeError):
     """HTTP failure from the narrowly selected browser transport."""
 
-    def __init__(self, status: int) -> None:
+    def __init__(
+        self,
+        status: int,
+        *,
+        retry_after: float | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(f"browser source download returned HTTP {status}")
         self.status = status
+        self.retry_after = retry_after
+        self.headers = {str(key).lower(): str(value) for key, value in headers.items()} if headers else {}
+
+
+class _BrowserRedirectRequired(Exception):
+    """Internal signal to follow one hop-validated HTTPS redirect."""
+
+    def __init__(self, target_url: str) -> None:
+        super().__init__(target_url)
+        self.target_url = target_url
+
+
+_BROWSER_FOLLOW_REDIRECTS: ContextVar[bool] = ContextVar("ptg2_browser_follow_redirects", default=False)
+
+
+@contextmanager
+def _browser_redirect_context(enabled: bool):
+    token = _BROWSER_FOLLOW_REDIRECTS.set(enabled)
+    try:
+        yield
+    finally:
+        _BROWSER_FOLLOW_REDIRECTS.reset(token)
+
+
+@dataclass(frozen=True)
+class _BrowserHopSpec:
+    max_bytes: int | None
+    started_at: float
+    browser_profile: str | None
+    proxy_url: str | None
+    user_agent: str | None
+    policy: Any | None
+    size_guard: DownloadSizeGuard
 
 
 def _curl_resolve_target(hostname: str, port: int, addresses: tuple[str, ...]) -> str:
@@ -1725,15 +1770,15 @@ def _curl_transport_option_map(
         CurlOpt.NOPROXY: "" if proxy_url else "*",
     }
     if proxy_url:
-        parsed_proxy = urlsplit(validated_http_proxy_url(proxy_url))
+        parsed_proxy = urlsplit(validated_http_proxy_url(proxy_url, allow_https=True))
         proxy_hostname = str(parsed_proxy.hostname)
         if ":" in proxy_hostname:
             proxy_hostname = f"[{proxy_hostname}]"
         option_map.update(
             {
-                CurlOpt.PROXY: (f"http://{proxy_hostname}:{parsed_proxy.port}"),
-                CurlOpt.PROXYUSERNAME: parsed_proxy.username,
-                CurlOpt.PROXYPASSWORD: parsed_proxy.password,
+                CurlOpt.PROXY: f"{parsed_proxy.scheme}://{proxy_hostname}:{parsed_proxy.port}",
+                CurlOpt.PROXYUSERNAME: unquote(str(parsed_proxy.username)),
+                CurlOpt.PROXYPASSWORD: unquote(str(parsed_proxy.password)),
             }
         )
     if max_bytes is not None:
@@ -1764,23 +1809,32 @@ def _curl_request_option_map(
     return option_map
 
 
-def validated_http_proxy_url(value: str) -> str:
-    """Return one authenticated HTTP proxy URL or fail closed."""
+def _is_valid_proxy_credential(raw_credential: str | None, *, allow_percent_encoding: bool) -> bool:
+    if not raw_credential:
+        return False
+    pattern = r"(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2}){1,128}" if allow_percent_encoding else r"[A-Za-z0-9._~-]{1,128}"
+    if re.fullmatch(pattern, raw_credential) is None:
+        return False
+    decoded = unquote(raw_credential) if allow_percent_encoding else raw_credential
+    return bool(decoded) and all(33 <= ord(character) <= 126 for character in decoded)
+
+
+def validated_http_proxy_url(value: str, *, allow_https: bool = False) -> str:
+    """Return one authenticated HTTP(S) proxy URL or fail closed."""
 
     try:
         parsed = urlsplit(value)
         port = parsed.port
     except ValueError:
         raise RuntimeError("hospital egress proxy URL is invalid") from None
+    allowed_schemes = {"http", "https"} if allow_https else {"http"}
     if (
-        parsed.scheme != "http"
+        parsed.scheme not in allowed_schemes
         or parsed.hostname is None
         or port is None
         or not 1 <= port <= 65535
-        or not parsed.username
-        or not parsed.password
-        or re.fullmatch(r"[A-Za-z0-9._~-]{1,128}", parsed.username) is None
-        or re.fullmatch(r"[A-Za-z0-9._~-]{1,128}", parsed.password) is None
+        or not _is_valid_proxy_credential(parsed.username, allow_percent_encoding=allow_https)
+        or not _is_valid_proxy_credential(parsed.password, allow_percent_encoding=allow_https)
         or parsed.path not in {"", "/"}
         or parsed.query
         or parsed.fragment
@@ -1792,13 +1846,13 @@ def validated_http_proxy_url(value: str) -> str:
 def _proxy_request_kwargs(proxy_url: str | None) -> dict[str, Any]:
     if proxy_url is None:
         return {}
-    parsed = urlsplit(validated_http_proxy_url(proxy_url))
+    parsed = urlsplit(validated_http_proxy_url(proxy_url, allow_https=True))
     proxy_hostname = str(parsed.hostname)
     if ":" in proxy_hostname:
         proxy_hostname = f"[{proxy_hostname}]"
     return {
-        "proxy": f"http://{proxy_hostname}:{parsed.port}",
-        "proxy_auth": aiohttp.BasicAuth(str(parsed.username), str(parsed.password)),
+        "proxy": f"{parsed.scheme}://{proxy_hostname}:{parsed.port}",
+        "proxy_auth": aiohttp.BasicAuth(unquote(str(parsed.username)), unquote(str(parsed.password))),
     }
 
 
@@ -1856,8 +1910,14 @@ def _prepare_browser_response(
         int(CurlHttpVersion.V2_0),
     }:
         raise RuntimeError("proxied source download did not negotiate HTTP/1.1 or HTTP/2")
+    if _BROWSER_FOLLOW_REDIRECTS.get() and status in _REDIRECT_STATUSES:
+        location = str(response.headers.get("Location") or "").strip()
+        if location:
+            raise _BrowserRedirectRequired(urljoin(url, location))
     if status != 200:
-        raise _BrowserDownloadStatusError(status)
+        retry_after = parse_retry_after_seconds(response.headers.get("Retry-After"))
+        response_headers = dict(response.headers.items()) if hasattr(response.headers, "items") else {}
+        raise _BrowserDownloadStatusError(status, retry_after=retry_after, headers=response_headers)
     content_length = response.headers.get("Content-Length")
     state.wire_content_length = int(content_length) if content_length and content_length.isdigit() else None
     state.total_bytes = state.wire_content_length if _is_identity_content_encoding(state.content_encoding) else None
@@ -1971,6 +2031,40 @@ def _finalize_browser_download(
     return _single_get_result(state)
 
 
+async def _stream_browser_hop(
+    spec: _BrowserHopSpec,
+    current_url: str,
+    state: _SingleGetDownloadState,
+) -> None:
+    if urlsplit(current_url).scheme != "https":
+        raise UnsafeUrlError("curl source transport requires HTTPS")
+    hostname, port, addresses = await _resolve_safe_url_for_policy(current_url, spec.policy)
+    pinned_addresses = tuple(sorted(addresses, key=lambda address: ipaddress.ip_address(address).version))
+    curl_option_map = _curl_transport_option_map(
+        hostname,
+        port,
+        pinned_addresses,
+        spec.size_guard.curl_max_filesize(current_url),
+        spec.proxy_url,
+    )
+    if spec.policy is not None:
+        curl_option_map[CurlOpt.LOW_SPEED_LIMIT] = 1
+        curl_option_map[CurlOpt.LOW_SPEED_TIME] = _BROWSER_STREAM_LOW_SPEED_TIMEOUT_SECONDS
+    request_option_map = _curl_request_option_map(spec.browser_profile, spec.user_agent, spec.policy)
+    async with AsyncSession(curl_options=curl_option_map) as session:
+        async with session.stream("GET", current_url, **request_option_map) as response:
+            await _consume_browser_response(
+                response,
+                state=state,
+                url=current_url,
+                pinned_addresses=pinned_addresses,
+                port=port,
+                max_bytes=spec.max_bytes,
+                started_at=spec.started_at,
+                proxied=bool(spec.proxy_url),
+            )
+
+
 async def _download_raw_artifact_browser_once(
     *,
     url: str,
@@ -1983,35 +2077,28 @@ async def _download_raw_artifact_browser_once(
     user_agent: str | None = None,
 ) -> _SingleGetResult:
     """Stream one HTTPS artifact with a DNS-pinned curl transport."""
-    if urlsplit(url).scheme != "https":
-        raise UnsafeUrlError("curl source transport requires HTTPS")
     policy = active_hospital_download_policy()
     size_guard = DownloadSizeGuard(max_bytes) if proxy_url else _active_size_guard(max_bytes, policy)
-    hostname, port, addresses = await _resolve_safe_url_for_policy(url, policy)
-    pinned_addresses = tuple(sorted(addresses, key=lambda address: ipaddress.ip_address(address).version))
-    curl_option_map = _curl_transport_option_map(
-        hostname, port, pinned_addresses, size_guard.curl_max_filesize(url), proxy_url
+    hop_spec = _BrowserHopSpec(
+        max_bytes=max_bytes,
+        started_at=started_at,
+        browser_profile=browser_profile,
+        proxy_url=proxy_url,
+        user_agent=user_agent,
+        policy=policy,
+        size_guard=size_guard,
     )
-    if policy is not None:
-        curl_option_map[CurlOpt.LOW_SPEED_LIMIT] = 1
-        curl_option_map[CurlOpt.LOW_SPEED_TIME] = _BROWSER_STREAM_LOW_SPEED_TIMEOUT_SECONDS
     _reset_partial_download(path)
     state = _single_get_download_state(path, head)
+    current_url = url
     try:
-        request_option_map = _curl_request_option_map(browser_profile, user_agent, policy)
-        async with AsyncSession(curl_options=curl_option_map) as session:
-            async with session.stream("GET", url, **request_option_map) as response:
-                await _consume_browser_response(
-                    response,
-                    state=state,
-                    url=url,
-                    pinned_addresses=pinned_addresses,
-                    port=port,
-                    max_bytes=max_bytes,
-                    started_at=started_at,
-                    proxied=bool(proxy_url),
-                )
-        return _finalize_browser_download(url, path, state, size_guard)
+        for _hop in range(_MAX_REDIRECTS + 1):
+            try:
+                await _stream_browser_hop(hop_spec, current_url, state)
+                return _finalize_browser_download(current_url, path, state, size_guard)
+            except _BrowserRedirectRequired as redirect:
+                current_url = redirect.target_url
+        raise RuntimeError(f"Too many redirects while downloading {url}")
     except BaseException as exc:
         _ensure_download_body_marker(exc, state.byte_count)
         setattr(exc, "_ptg2_downloaded_byte_count", state.byte_count)
@@ -2179,6 +2266,33 @@ async def download_raw_artifact_via_proxy(
             browser_profile=browser_profile,
             proxy_url=proxy_url,
             proxy_single_get_max_bytes=single_get_max_bytes,
+        ),
+    )
+
+
+async def download_via_proxy_pool(
+    url: str,
+    *,
+    proxy_url: str,
+    store: PTG2ArtifactStore,
+    max_bytes: int,
+    exact_get_evidence: bool = False,
+    browser_profile: str | None = None,
+) -> PTG2RawArtifact:
+    """Download one uncached artifact via an authenticated HTTPS proxy pool slot."""
+
+    validated_proxy_url = validated_http_proxy_url(proxy_url, allow_https=True)
+    return await _download_raw_request(
+        url,
+        store=store,
+        reuse_raw_artifacts=False,
+        max_bytes=max_bytes,
+        keep_partial_artifacts=False,
+        exact_get_evidence=exact_get_evidence,
+        transport=_DownloadTransport(
+            browser_profile=browser_profile,
+            proxy_url=validated_proxy_url,
+            follow_redirects=True,
         ),
     )
 
@@ -2752,16 +2866,17 @@ async def _download_raw_to_path(
         if ranged is not None:
             return ranged
     if transport.browser_profile or transport.proxy_url:
-        return await _download_raw_artifact_browser(
-            url=url,
-            path=path,
-            head=head,
-            max_bytes=_browser_single_get_max_bytes(max_bytes, transport),
-            started_at=started_at,
-            browser_profile=transport.browser_profile,
-            proxy_url=transport.proxy_url,
-            user_agent=transport.user_agent,
-        )
+        with _browser_redirect_context(transport.follow_redirects):
+            return await _download_raw_artifact_browser(
+                url=url,
+                path=path,
+                head=head,
+                max_bytes=_browser_single_get_max_bytes(max_bytes, transport),
+                started_at=started_at,
+                browser_profile=transport.browser_profile,
+                proxy_url=transport.proxy_url,
+                user_agent=transport.user_agent,
+            )
     return await _download_raw_artifact_single_get(
         url=url,
         path=path,
