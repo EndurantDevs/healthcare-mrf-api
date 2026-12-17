@@ -23,6 +23,7 @@ from urllib.parse import quote
 import aiohttp
 from aiocsv import AsyncDictReader
 from aiofile import async_open
+from aiofiles import open as async_text_open
 from arq import Retry, create_pool
 
 try:
@@ -1113,7 +1114,7 @@ async def _partition_provider_drug_rows(
     parsed_rows = 0
     accepted_rows = 0
     try:
-        async with async_open(source_path, "r", encoding="utf-8-sig") as source_handle:
+        async with async_text_open(source_path, "r", encoding="utf-8-sig", newline="") as source_handle:
             reader = AsyncDictReader(source_handle)
             async for claim_row in reader:
                 parsed_rows += 1
@@ -1489,7 +1490,7 @@ async def _read_provider_drug_rows(
     accepted = 0
     progress_start = time.monotonic()
     progress_last = progress_start
-    async with async_open(path, "r", encoding="utf-8-sig") as handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as handle:
         reader = AsyncDictReader(handle)
         row_number = 0
         async for claim_row in reader:
@@ -1619,7 +1620,7 @@ async def _read_drug_spending_rows(
     accepted = 0
     progress_start = time.monotonic()
     progress_last = progress_start
-    async with async_open(path, "r", encoding="utf-8-sig") as handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as handle:
         reader = AsyncDictReader(handle)
         row_number = 0
         async for spending_row in reader:

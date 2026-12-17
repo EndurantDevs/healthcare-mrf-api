@@ -23,6 +23,7 @@ from typing import Any
 import aiohttp
 from aiocsv import AsyncDictReader
 from aiofile import async_open
+from aiofiles import open as async_text_open
 from arq import Retry, create_pool
 
 try:
@@ -1108,7 +1109,7 @@ async def _split_provider_service_into_chunks(
     parsed_rows = 0
     accepted_rows = 0
     try:
-        async with async_open(source_path, "r", encoding="utf-8-sig") as source_handle:
+        async with async_text_open(source_path, "r", encoding="utf-8-sig", newline="") as source_handle:
             async for source_row in AsyncDictReader(source_handle):
                 parsed_rows += 1
                 if test_mode and not _row_allowed_for_test(parsed_rows):
@@ -1316,7 +1317,7 @@ async def _load_provider_rows(path: str, provider_cls: type, year: int, test_mod
     progress_start = time.monotonic()
     progress_last = progress_start
     row_number = 0
-    async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as source_handle:
         async for source_row in AsyncDictReader(source_handle):
             row_number += 1
             progress_last = _maybe_print_row_progress(
@@ -1713,7 +1714,7 @@ async def _is_provider_service_csv_monotonic_npi(path: str, test_mode: bool, yea
     last_npi: int | None = None
     row_number = 0
     seen_valid = 0
-    async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as source_handle:
         async for source_row in AsyncDictReader(source_handle):
             row_number += 1
             if test_mode and not _row_allowed_for_test(row_number):
@@ -1748,7 +1749,7 @@ async def _write_npi_buckets(
     row_number = 0
     accepted = 0
     try:
-        async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+        async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as source_handle:
             async for source_row in AsyncDictReader(source_handle):
                 row_number += 1
                 if test_mode and not _row_allowed_for_test(row_number):
@@ -1832,7 +1833,7 @@ async def _external_sort_csv_by_npi(
     fieldnames: list[str] = []
     buffered_rows: list[tuple[int, int, dict[str, Any]]] = []
     row_seq = 0
-    async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as source_handle:
         async for source_row in AsyncDictReader(source_handle):
             if not fieldnames:
                 fieldnames = list(source_row.keys())
@@ -1935,7 +1936,7 @@ async def _load_provider_service_rows_direct(
     progress_start = time.monotonic()
     progress_last = progress_start
     row_number = 0
-    async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as source_handle:
         async for source_row in AsyncDictReader(source_handle):
             row_number += 1
             progress_last = _maybe_print_row_progress(
@@ -2122,7 +2123,7 @@ async def _load_geo_service_rows(
     progress_start = time.monotonic()
     progress_last = progress_start
     row_number = 0
-    async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as source_handle:
         async for source_row in AsyncDictReader(source_handle):
             row_number += 1
             progress_last = _maybe_print_row_progress(
