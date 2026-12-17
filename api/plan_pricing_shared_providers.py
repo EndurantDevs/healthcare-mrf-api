@@ -10,10 +10,15 @@ from sqlalchemy import text
 from api import plan_pricing_projection_contract as contract
 from api import provider_geo_search
 from api.address_score_filter import parse_min_address_score
+from api.network_address_scope import current_network_address_scope, scoped_address_parameters
 from api.plan_pricing_geographic_membership import check_bound, positions
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable, PlanPricingProjectionUnsupported
 from api.plan_pricing_projection_factor_storage import factor_schema
-from api.plan_pricing_projection_source import provider_taxonomy_summary_lateral_sql
+from api.plan_pricing_projection_source import (
+    _pricing_address_relations,
+    provider_taxonomy_summary_lateral_sql,
+    scoped_ownership_guard_clause,
+)
 from api.plan_pricing_projection_v3_provider_cells import _normalized_taxonomy_codes, _provider_fragment
 from db.connection import ConnectionProxy
 
@@ -33,13 +38,15 @@ _members_by_binding: OrderedDict = OrderedDict()
 
 async def shared_geo_search(session):
     """Only join live card details to a complete projection of the same published inputs."""
+    if current_network_address_scope() is not None:
+        return None
     search = await provider_geo_search.current_provider_geo_search(
         ConnectionProxy(None, session, None),
         contract.SCHEMA,
         include_service_locations=True,
         require_current_inputs=True,
     )
-    if search is None or search.layout != provider_geo_search.LAYOUT:
+    if search is None or search.layout < provider_geo_search.LAYOUT_WITH_PRICING_INDEXES:
         return None
     return search if search.has_address_score and search.has_entity_type_code else None
 
@@ -124,20 +131,29 @@ async def shared_area_cells(session, search, projection_id, cells, ordinals, arg
     return await _assured_cells(session, cells_by_npi, bit_by_cell, args)
 
 
+async def _shared_address_and_ownership(session) -> tuple[str, str, bool]:
+    """Return (address_relation, ownership_clause, is_scoped) for shared pricing address reads."""
+    is_scoped = current_network_address_scope() is not None
+    address_relation, _own_rel, _probe_rel, _scope = _pricing_address_relations(use_scoped=is_scoped)
+    guard = await scoped_ownership_guard_clause(session, alias="u", use_scoped=is_scoped)
+    return address_relation, (f" {guard}" if guard else ""), is_scoped
+
+
 async def _assured_cells(session, candidates, bit_by_cell, args):
     """Check record-level evidence only for plan members, before counting providers or pricing any cell."""
     from api.ptg2_serving import _ptg2_geo_assured_address_sql
 
+    address_relation, ownership_clause, is_scoped = await _shared_address_and_ownership(session)
     # Probe each candidate pair once. Independent provider and ZIP lists can scan a whole
     # service index in a dense ZIP, and a single eligible office suffices for membership.
     statement = text(f"""
         SELECT candidate.npi, candidate.zip5
           FROM unnest(CAST(:npis AS bigint[]), CAST(:cells AS text[])) AS candidate(npi, zip5)
           CROSS JOIN LATERAL (
-              SELECT 1 FROM {contract.table("entity_address_unified")} u
+              SELECT 1 FROM {address_relation} u
                WHERE u.npi = candidate.npi AND u.type IN {_SERVICE_TYPES}
                  AND COALESCE(u.zip5, LEFT(u.postal_code, 5)) = candidate.zip5
-                 AND COALESCE(u.confidence_score, 0) >= :floor AND {_ptg2_geo_assured_address_sql("u")}
+                 AND COALESCE(u.confidence_score, 0) >= :floor AND {_ptg2_geo_assured_address_sql("u")}{ownership_clause}
                LIMIT 1
           ) AS eligible
     """)
@@ -147,7 +163,10 @@ async def _assured_cells(session, candidates, bit_by_cell, args):
     verified_cells_by_npi = {}
     for batch in batched(pairs, _EVIDENCE_BATCH_SIZE):
         npis, zips = zip(*batch, strict=True)
-        for npi, zip5 in await session.execute(statement, {"npis": npis, "cells": zips, "floor": floor}):
+        params_by_name = {"npis": npis, "cells": zips, "floor": floor}
+        if is_scoped:
+            params_by_name = scoped_address_parameters(params_by_name)
+        for npi, zip5 in await session.execute(statement, params_by_name):
             verified_cells_by_npi[npi] = verified_cells_by_npi.get(npi, 0) | bit_by_cell[zip5]
     return verified_cells_by_npi
 
@@ -156,6 +175,15 @@ async def shared_card_rows(session, offices, args):
     """Hydrate the chosen location for distance, or the best eligible office in the selected ZIP."""
     from api.ptg2_serving import _ptg2_geo_assured_address_sql, _ptg2_provider_name_sql, address_display_rank_sql
 
+    address_relation, ownership_clause, is_scoped = await _shared_address_and_ownership(session)
+    params_by_name = {
+        "npis": [office[0] for office in offices],
+        "cells": [office[1] for office in offices],
+        "locations": [office[2] for office in offices],
+        "floor": parse_min_address_score(args),
+    }
+    if is_scoped:
+        params_by_name = scoped_address_parameters(params_by_name)
     provider_result = await session.execute(
         text(f"""
         SELECT page.npi, page.geo_cell AS zip5, n.entity_type_code, {_ptg2_provider_name_sql("n")} AS provider_name,
@@ -168,22 +196,17 @@ async def shared_card_rows(session, offices, args):
               SELECT NULLIF(BTRIM(u.city_name), '') AS city,
                      CASE WHEN UPPER(BTRIM(COALESCE(u.state_name, ''))) ~ '^[A-Z]{{2}}$' THEN UPPER(BTRIM(u.state_name))
                           WHEN UPPER(BTRIM(u.state_code)) ~ '^[A-Z]{{2}}$' THEN UPPER(BTRIM(u.state_code)) END AS state
-                FROM {contract.table("entity_address_unified")} u
+                FROM {address_relation} u
                WHERE u.npi = page.npi AND COALESCE(u.zip5, LEFT(u.postal_code, 5)) = page.geo_cell
                  AND u.type IN {_SERVICE_TYPES} AND (page.location_key IS NULL OR u.location_key = page.location_key)
-                 AND COALESCE(u.confidence_score, 0) >= :floor AND {_ptg2_geo_assured_address_sql("u")}
+                 AND COALESCE(u.confidence_score, 0) >= :floor AND {_ptg2_geo_assured_address_sql("u")}{ownership_clause}
                ORDER BY {address_display_rank_sql("u")},
                         CASE u.type WHEN 'practice' THEN 0 WHEN 'primary' THEN 1 WHEN 'secondary' THEN 2 ELSE 3 END,
                         u.checksum, u.location_key
                LIMIT 1) office ON TRUE
           {provider_taxonomy_summary_lateral_sql("page.npi", schema=f'"{contract.SCHEMA}"')}
     """),
-        {
-            "npis": [office[0] for office in offices],
-            "cells": [office[1] for office in offices],
-            "locations": [office[2] for office in offices],
-            "floor": parse_min_address_score(args),
-        },
+        params_by_name,
     )
     card_row_by_npi = {}
     for provider in provider_result.mappings():
@@ -212,17 +235,23 @@ def _nearest_offices_sql(search, schema, eligibility):
     """
 
 
-async def _admit_priced_offices(session, offices, prices, selected):
+async def _admit_priced_offices(session, offices, prices, selected, *, floor=0):
     """Check only priced locations. An unassured point must not hide a farther eligible point for the same NPI."""
     from api.ptg2_serving import _ptg2_geo_assured_address_sql
 
     candidates = [office for office in offices if office.npi in prices.minimum_by_npi and office.npi not in selected]
     if not candidates:
         return
+    address_relation, ownership_clause, is_scoped = await _shared_address_and_ownership(session)
+    params_by_name = {"locations": [office.location_key for office in candidates], "floor": floor}
+    if is_scoped:
+        params_by_name = scoped_address_parameters(params_by_name)
     result = await session.execute(
-        text(f"""SELECT u.npi, u.location_key FROM {contract.table("entity_address_unified")} u
-                  WHERE u.location_key = ANY(CAST(:locations AS text[])) AND {_ptg2_geo_assured_address_sql("u")}"""),
-        {"locations": [office.location_key for office in candidates]},
+        text(f"""SELECT u.npi, u.location_key FROM {address_relation} u
+                  WHERE u.location_key = ANY(CAST(:locations AS text[]))
+                    AND COALESCE(u.confidence_score, 0) >= :floor
+                    AND {_ptg2_geo_assured_address_sql("u")}{ownership_clause}"""),
+        params_by_name,
     )
     assured_locations = set(result)
     for office in candidates:
@@ -230,7 +259,7 @@ async def _admit_priced_offices(session, offices, prices, selected):
             selected.setdefault(office.npi, office)
 
 
-async def _nearest_priced(session, prices, schema, statement, parameter_by_name, window):
+async def _nearest_priced(session, prices, schema, statement, parameter_by_name, window, *, floor=0):
     """Keep the first eligible office per provider across batches until lookahead or radius exhaustion."""
     from api.plan_pricing_geographic_factors import _MAX_PROVIDER_CELLS, _read_member_vectors
 
@@ -247,7 +276,7 @@ async def _nearest_priced(session, prices, schema, statement, parameter_by_name,
                 checked_npis.update(new_npis)
                 check_bound(len(checked_npis), _MAX_PROVIDER_CELLS)
                 await _read_member_vectors(session, schema, prices, dict.fromkeys(new_npis, 1))
-            await _admit_priced_offices(session, offices, prices, priced)
+            await _admit_priced_offices(session, offices, prices, priced, floor=floor)
             is_exhausted = len(offices) < scan
             if len(priced) >= window or is_exhausted:
                 break
@@ -303,7 +332,13 @@ async def nearest_cards(session, selection, identity, ordinals, args, window):
     parameter_by_name |= center_by_name | {"ordinals": list(prices.bindings)}
     schema = factor_schema(projection_id)
     page, priced_count, is_exhausted = await _nearest_priced(
-        session, prices, schema, text(_nearest_offices_sql(search, schema, eligibility)), parameter_by_name, window
+        session,
+        prices,
+        schema,
+        text(_nearest_offices_sql(search, schema, eligibility)),
+        parameter_by_name,
+        window,
+        floor=parse_min_address_score(args),
     )
     minimum_rate_by_npi = {office.npi: statistics[0] for office, statistics in page}
     return _FactorizedCardCandidateSelection(

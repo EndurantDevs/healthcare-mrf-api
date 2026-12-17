@@ -110,6 +110,7 @@ def build_match_candidate_taxonomy_filter_sql(
     nucc_table_sql: str,
     npi_sql: str = "cl.npi",
     use_taxonomy_array: bool = False,
+    has_entity_type: bool = True,
 ) -> str:
     """Build single-predicate taxonomy filter SQL with lossless fallback branches."""
     parts = _taxonomy_sql_parts(
@@ -125,12 +126,12 @@ def build_match_candidate_taxonomy_filter_sql(
     if not use_taxonomy_array:
         return exists_sql
     unmapped_clause = f" OR {unmapped_sql}" if unmapped_sql else ""
+    facility_clause = "a.entity_type = 'facility_anchor'\n                OR " if has_entity_type else ""
     return f"""(
         a.taxonomy_array && {resolved_int_codes_sql}
         OR (
             (
-                a.entity_type = 'facility_anchor'
-                OR a.taxonomy_array IS NULL
+                {facility_clause}a.taxonomy_array IS NULL
                 OR cardinality(a.taxonomy_array) = 0
                 OR 0 = ANY(a.taxonomy_array){unmapped_clause}
             )
@@ -182,13 +183,19 @@ def build_match_candidate_taxonomy_arms(
     ]
 
 
-def build_matched_npis_address_from_sql(address_table_sql: str, service_types_sql: str) -> str:
+def build_matched_npis_address_from_sql(
+    address_table_sql: str,
+    service_types_sql: str,
+    *,
+    has_inferred_npi: bool = True,
+) -> str:
     """Pre-scope unified candidate lookups by the serving coalesced-NPI B-tree index."""
     scoped_types = service_types_sql.replace("a.", "a_scoped.")
+    owner_expr = "COALESCE(a_scoped.npi, a_scoped.inferred_npi)" if has_inferred_npi else "a_scoped.npi"
     return (
         "FROM ("
         f"SELECT * FROM {address_table_sql} AS a_scoped "
-        "WHERE COALESCE(a_scoped.npi, a_scoped.inferred_npi) = ANY(CAST(:matched_npis AS bigint[])) "
+        f"WHERE {owner_expr} = ANY(CAST(:matched_npis AS bigint[])) "
         f"AND {scoped_types} "
         "OFFSET 0"
         ") AS a"

@@ -7,6 +7,7 @@
 //! files for unified address scores and compact `(npi, building_key, parent_key)`
 //! LOO credits.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
@@ -17,24 +18,32 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde::Serialize;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
+use ptg2_scanner::address_canon::{parse_street_and_unit_norm, ADDRESS_CANON_RULESET_VERSION};
 use ptg2_scanner::address_corroboration::{
-    best_street_office_logit, cap_below_best_office, cluster_clone_sources,
-    compute_building_global_logit, detect_high_rho_pairs, extreme_fanout_multiplier,
-    finalize_row_score, fit_dawid_skene_em, haversine_miles, high_rho_multiplier,
-    independently_supported, independently_supported_exact, is_organization_subtype,
-    normalize_building_key, normalize_payer_parent_key, per_npi_fanout_credit,
-    select_distance_anchors, should_skip_regional_silence, street_office_key, BuildingScoreInput,
-    DistanceAnchorCandidate, EmBuildingSample, EmModel, EmNpiSample, SourceReliability,
-    BEST_OFFICE_MARGIN, BUILDING_IDENTITY_VERSION, OFFICE_MARGIN_TOLERANCE, SCORING_VERSION,
+    alias_normalize_compat_sig, best_street_office_logit, cap_below_best_office,
+    cluster_clone_sources, compat_signatures_compatible, compute_building_global_logit,
+    detect_high_rho_pairs, extreme_fanout_multiplier, finalize_row_score, fit_dawid_skene_em,
+    haversine_miles, high_rho_multiplier, independently_supported, independently_supported_exact,
+    independently_supported_secondary, is_mailbox_canonical, is_mailbox_lines,
+    is_organization_subtype, normalize_building_key_and_compat_with_line2,
+    normalize_payer_parent_key, parse_subpremise_parts, per_npi_fanout_credit,
+    select_distance_anchors, should_skip_regional_silence, street_office_key,
+    subtract_calendar_months, BuildingScoreInput, DistanceAnchorCandidate, EmBuildingSample,
+    EmModel, EmNpiSample, SourceReliability, BELOW_DEFAULT_LOGIT, BEST_OFFICE_MARGIN,
+    BUILDING_IDENTITY_VERSION, OFFICE_MARGIN_TOLERANCE, SCORING_VERSION,
 };
 use ptg2_scanner::address_corroboration_v8::{
     build_same_channel_rho_peers, compute_covered_states, format_covered_states,
     format_high_rho_peers, round5, serialize_row_payer_logits, SampleAnchorMeta,
 };
+use ptg2_scanner::address_corroboration_v9_suite::{
+    evaluate_site_suite_conflicts, filter_exact_positive_parents, resolve_base_building_group,
+    CompatSigInterner, SiteOfficeSupport, SuiteConflictDecision,
+};
 
-const COPY_PROTOCOL: &str = "address-corroboration/4";
+const COPY_PROTOCOL: &str = "address-corroboration/5";
 
 const FLAG_IS_MAIL: u16 = 1 << 0;
 const FLAG_IS_PRIMARY: u16 = 1 << 1;
@@ -77,9 +86,8 @@ fn default_recent_cutoff_iso() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    // 24-month lookback (730 days) matching Python RECENT_PRIMARY_LOOKBACK_MONTHS.
-    let days = secs.div_euclid(86_400) - 730;
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let days = secs.div_euclid(86_400);
+    // Civil UTC date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -87,10 +95,11 @@ fn default_recent_cutoff_iso() -> String {
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02}")
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = (y + i64::from(m <= 2)) as i32;
+    let (cy, cm, cd) = subtract_calendar_months(year, m, d, 24);
+    format!("{cy:04}-{cm:02}-{cd:02}")
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -196,27 +205,31 @@ fn pg_unescape(field: &str) -> Option<String> {
     if !field.as_bytes().contains(&b'\\') {
         return Some(field.to_owned());
     }
-    let mut out = String::with_capacity(field.len());
-    let mut chars = field.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some(other) => out.push(other),
-                None => break,
-            }
-        } else {
-            out.push(ch);
+    ptg2_scanner::address_canon::decode_copy_field(field).filter(|decoded| !decoded.is_empty())
+}
+
+#[inline]
+fn pg_unescape_cow(field: &str) -> Option<Cow<'_, str>> {
+    if field == r"\N" || field.is_empty() {
+        return None;
+    }
+    if !field.as_bytes().contains(&b'\\') {
+        return Some(Cow::Borrowed(field));
+    }
+    pg_unescape(field).map(Cow::Owned)
+}
+
+#[inline]
+fn split_tsv_fixed<const N: usize>(line: &str) -> ([&str; N], usize) {
+    let mut out = [""; N];
+    let mut count = 0usize;
+    for part in line.split('\t') {
+        if count < N {
+            out[count] = part;
         }
+        count += 1;
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    (out, count)
 }
 
 #[inline]
@@ -231,16 +244,19 @@ fn pg_field_fast(raw: &str) -> Option<&str> {
 fn write_pg_escaped<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
     if !s
         .bytes()
-        .any(|b| b == b'\\' || b == b'\t' || b == b'\n' || b == b'\r')
+        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | 0x08 | 0x0b | 0x0c))
     {
         return w.write_all(s.as_bytes());
     }
     for b in s.bytes() {
         match b {
             b'\\' => w.write_all(b"\\\\")?,
+            0x08 => w.write_all(b"\\b")?,
+            0x0c => w.write_all(b"\\f")?,
             b'\t' => w.write_all(b"\\t")?,
             b'\n' => w.write_all(b"\\n")?,
             b'\r' => w.write_all(b"\\r")?,
+            0x0b => w.write_all(b"\\v")?,
             _ => w.write_all(&[b])?,
         }
     }
@@ -278,15 +294,17 @@ impl ParentInterner {
     }
 }
 
-// The private shard carries the full UUID separately from the coarser building hash.
-// A presence byte distinguishes a missing key from a valid all-zero UUID.
-const STAGE_HEADER_LEN: usize = 48;
+// The private shard carries base_bldg_hash, interned compat_sig_id, full office UUID,
+// and variable location_key, building_key, and unit_norm.
+const STAGE_HEADER_LEN: usize = 54;
 
-/// Binary packed stage row: fixed header + variable location_key + building_key.
+/// Binary packed stage row: fixed header + variable location_key + building_key + unit_norm.
 #[derive(Clone)]
 struct StageRec {
     npi: u64,
+    base_bldg_hash: u64,
     bldg_hash: u64,
+    compat_sig_id: u32,
     office_key: Option<[u8; 16]>,
     flags: u16,
     state: [u8; 2],
@@ -294,11 +312,14 @@ struct StageRec {
     lon: f32,
     location_key: String,
     building_key: String,
+    unit_norm: String,
+    resolved_sig: String,
 }
 
 struct StageRecRef<'a> {
     npi: u64,
-    bldg_hash: u64,
+    base_bldg_hash: u64,
+    compat_sig_id: u32,
     office_key: Option<[u8; 16]>,
     flags: u16,
     state: [u8; 2],
@@ -306,28 +327,41 @@ struct StageRecRef<'a> {
     lon: f32,
     location_key: &'a str,
     building_key: &'a str,
+    unit_norm: &'a str,
 }
 
 fn write_stage_rec<W: Write>(w: &mut W, rec: &StageRecRef<'_>) -> io::Result<()> {
     let lk = rec.location_key.as_bytes();
     let bk = rec.building_key.as_bytes();
+    let un = rec.unit_norm.as_bytes();
+    let lk_len = lk.len().min(u16::MAX as usize);
+    let bk_len = bk.len().min(u8::MAX as usize);
+    let un_len = u16::try_from(un.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("normalized unit_norm exceeds u16::MAX ({} bytes)", un.len()),
+        )
+    })?;
     let mut hdr = [0u8; STAGE_HEADER_LEN];
     hdr[0..8].copy_from_slice(&rec.npi.to_le_bytes());
-    hdr[8..16].copy_from_slice(&rec.bldg_hash.to_le_bytes());
-    hdr[16..18].copy_from_slice(&rec.flags.to_le_bytes());
-    hdr[18] = rec.state[0];
-    hdr[19] = rec.state[1];
-    hdr[20..24].copy_from_slice(&rec.lat.to_le_bytes());
-    hdr[24..28].copy_from_slice(&rec.lon.to_le_bytes());
-    hdr[28..30].copy_from_slice(&(lk.len().min(u16::MAX as usize) as u16).to_le_bytes());
-    hdr[30] = bk.len().min(u8::MAX as usize) as u8;
+    hdr[8..16].copy_from_slice(&rec.base_bldg_hash.to_le_bytes());
+    hdr[16..20].copy_from_slice(&rec.compat_sig_id.to_le_bytes());
+    hdr[20..22].copy_from_slice(&rec.flags.to_le_bytes());
+    hdr[22] = rec.state[0];
+    hdr[23] = rec.state[1];
+    hdr[24..28].copy_from_slice(&rec.lat.to_le_bytes());
+    hdr[28..32].copy_from_slice(&rec.lon.to_le_bytes());
+    hdr[32..34].copy_from_slice(&(lk_len as u16).to_le_bytes());
+    hdr[34] = bk_len as u8;
+    hdr[35..37].copy_from_slice(&un_len.to_le_bytes());
     if let Some(key) = rec.office_key {
-        hdr[31] = 1;
-        hdr[32..48].copy_from_slice(&key);
+        hdr[37] = 1;
+        hdr[38..54].copy_from_slice(&key);
     }
     w.write_all(&hdr)?;
-    w.write_all(&lk[..lk.len().min(u16::MAX as usize)])?;
-    w.write_all(&bk[..bk.len().min(u8::MAX as usize)])
+    w.write_all(&lk[..lk_len])?;
+    w.write_all(&bk[..bk_len])?;
+    w.write_all(un)
 }
 
 fn read_stage_shard(path: &Path) -> io::Result<Vec<StageRec>> {
@@ -347,52 +381,65 @@ fn read_stage_shard(path: &Path) -> io::Result<Vec<StageRec>> {
             Err(e) => return Err(e),
         }
         let npi = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-        let bldg_hash = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        let flags = u16::from_le_bytes(hdr[16..18].try_into().unwrap());
-        let state = [hdr[18], hdr[19]];
-        let lat = f32::from_le_bytes(hdr[20..24].try_into().unwrap());
-        let lon = f32::from_le_bytes(hdr[24..28].try_into().unwrap());
-        let lk_len = u16::from_le_bytes(hdr[28..30].try_into().unwrap()) as usize;
-        let bk_len = hdr[30] as usize;
+        let base_bldg_hash = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let compat_sig_id = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let flags = u16::from_le_bytes(hdr[20..22].try_into().unwrap());
+        let state = [hdr[22], hdr[23]];
+        let lat = f32::from_le_bytes(hdr[24..28].try_into().unwrap());
+        let lon = f32::from_le_bytes(hdr[28..32].try_into().unwrap());
+        let lk_len = u16::from_le_bytes(hdr[32..34].try_into().unwrap()) as usize;
+        let bk_len = hdr[34] as usize;
+        let un_len = u16::from_le_bytes(hdr[35..37].try_into().unwrap()) as usize;
         let mut lk = vec![0u8; lk_len];
         let mut bk = vec![0u8; bk_len];
+        let mut un = vec![0u8; un_len];
         r.read_exact(&mut lk)?;
         r.read_exact(&mut bk)?;
+        if un_len > 0 {
+            r.read_exact(&mut un)?;
+        }
         out.push(StageRec {
             npi,
-            bldg_hash,
-            office_key: (hdr[31] != 0).then(|| hdr[32..48].try_into().unwrap()),
+            base_bldg_hash,
+            bldg_hash: base_bldg_hash,
+            compat_sig_id,
+            office_key: (hdr[37] != 0).then(|| hdr[38..54].try_into().unwrap()),
             flags,
             state,
             lat,
             lon,
             location_key: String::from_utf8_lossy(&lk).into_owned(),
             building_key: String::from_utf8_lossy(&bk).into_owned(),
+            unit_norm: String::from_utf8_lossy(&un).into_owned(),
+            resolved_sig: String::new(),
         });
     }
     Ok(out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PayerRec {
     npi: u64,
     channel: u8,
     parent_id: u16,
+    base_bldg_hash: u64,
     bldg_hash: u64,
+    compat_sig_id: u32,
     office_key: Option<[u8; 16]>,
 }
 
-const PAYER_REC_LEN: usize = 36;
+const PAYER_REC_LEN: usize = 40;
 
 fn write_payer_rec<W: Write>(w: &mut W, rec: PayerRec) -> io::Result<()> {
     let mut buf = [0u8; PAYER_REC_LEN];
     buf[0..8].copy_from_slice(&rec.npi.to_le_bytes());
-    buf[8..16].copy_from_slice(&rec.bldg_hash.to_le_bytes());
-    buf[16..18].copy_from_slice(&rec.parent_id.to_le_bytes());
-    buf[18] = rec.channel;
+    buf[8..16].copy_from_slice(&rec.base_bldg_hash.to_le_bytes());
+    buf[16..20].copy_from_slice(&rec.compat_sig_id.to_le_bytes());
+    buf[20..22].copy_from_slice(&rec.parent_id.to_le_bytes());
+    buf[22] = rec.channel;
     if let Some(key) = rec.office_key {
-        buf[19] = 1;
-        buf[20..36].copy_from_slice(&key);
+        buf[23] = 1;
+        buf[24..40].copy_from_slice(&key);
     }
     w.write_all(&buf)
 }
@@ -404,6 +451,9 @@ fn read_payer_shard(path: &Path) -> io::Result<Vec<PayerRec>> {
         Err(e) => return Err(e),
     };
     let len = file.metadata()?.len() as usize;
+    if !len.is_multiple_of(PAYER_REC_LEN) {
+        return Err(io::Error::other("truncated payer shard file"));
+    }
     let mut r = BufReader::with_capacity(256 * 1024, file);
     let mut out = Vec::with_capacity(len / PAYER_REC_LEN);
     let mut buf = [0u8; PAYER_REC_LEN];
@@ -413,12 +463,15 @@ fn read_payer_shard(path: &Path) -> io::Result<Vec<PayerRec>> {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e),
         }
+        let base_bldg_hash = u64::from_le_bytes(buf[8..16].try_into().unwrap());
         out.push(PayerRec {
             npi: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
-            bldg_hash: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-            parent_id: u16::from_le_bytes(buf[16..18].try_into().unwrap()),
-            channel: buf[18],
-            office_key: (buf[19] != 0).then(|| buf[20..36].try_into().unwrap()),
+            base_bldg_hash,
+            bldg_hash: base_bldg_hash,
+            compat_sig_id: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
+            parent_id: u16::from_le_bytes(buf[20..22].try_into().unwrap()),
+            channel: buf[22],
+            office_key: (buf[23] != 0).then(|| buf[24..40].try_into().unwrap()),
         });
     }
     Ok(out)
@@ -536,30 +589,47 @@ fn load_issuer_parents(path: &Path) -> io::Result<HashMap<String, (String, Strin
     Ok(map)
 }
 
-/// Load `hospitals.tsv`: `address_line_1 \t zip_code`
-fn load_hospitals(path: &Path) -> io::Result<HashSet<u64>> {
-    let mut set = HashSet::new();
+type HospitalBuildingIndex = (HashMap<u64, Vec<String>>, HashSet<u64>);
+
+/// Load `hospitals.tsv`: `address_line_1 \t zip_code` or `address_line_1 \t address_line_2 \t zip_code`
+fn load_hospitals(path: &Path) -> io::Result<HospitalBuildingIndex> {
+    let mut by_hash: HashMap<u64, Vec<String>> = HashMap::new();
+    let mut hashes = HashSet::new();
     let f = BufReader::new(File::open(path)?);
     for line_res in f.lines() {
         let line = line_res?;
         let mut it = line.split('\t');
         let line1 = it.next().and_then(pg_unescape);
-        let zip = it.next().and_then(pg_unescape);
-        if let Some(bk) = normalize_building_key(line1.as_deref(), zip.as_deref(), None) {
-            set.insert(xxh3_64(bk.as_bytes()));
+        let col2 = it.next().and_then(pg_unescape);
+        let (line2, zip) = match it.next() {
+            Some(col3) => (col2, pg_unescape(col3)),
+            None => (None, col2),
+        };
+        if let (Some(bk), compat_sig) = normalize_building_key_and_compat_with_line2(
+            line1.as_deref(),
+            line2.as_deref(),
+            zip.as_deref(),
+            None,
+        ) {
+            let h = xxh3_64(bk.as_bytes());
+            hashes.insert(h);
+            let entry = by_hash.entry(h).or_default();
+            if !entry.contains(&compat_sig) {
+                entry.push(compat_sig);
+            }
         }
     }
-    Ok(set)
+    Ok((by_hash, hashes))
 }
 
 #[derive(Default)]
 struct OfficeAliases {
     by_npi: HashMap<u64, HashMap<String, String>>,
-    hospital_buildings: HashSet<(u64, u64)>,
+    hospital_sigs: HashMap<(u64, u64), Vec<String>>,
 }
 
 impl OfficeAliases {
-    fn load(path: &Path, hospital_hashes: &HashSet<u64>) -> io::Result<Self> {
+    fn load(path: &Path, hospital_sigs: &HashMap<u64, Vec<String>>) -> io::Result<Self> {
         let mut aliases = Self::default();
         for row in BufReader::new(File::open(path)?).lines() {
             let row = row?;
@@ -574,10 +644,15 @@ impl OfficeAliases {
             if columns.next().is_some() || legacy <= representative {
                 return Err(io::Error::other("invalid office alias representative"));
             }
-            if hospital_hashes.contains(&xxh3_64(legacy.as_bytes())) {
-                aliases
-                    .hospital_buildings
-                    .insert((npi, xxh3_64(representative.as_bytes())));
+            if let Some(legacy_sigs) = hospital_sigs.get(&xxh3_64(legacy.as_bytes())) {
+                let rep_hash = xxh3_64(representative.as_bytes());
+                let entry = aliases.hospital_sigs.entry((npi, rep_hash)).or_default();
+                for hsig in legacy_sigs {
+                    let norm_sig = alias_normalize_compat_sig(hsig, &legacy, &representative);
+                    if !entry.contains(&norm_sig) {
+                        entry.push(norm_sig);
+                    }
+                }
             }
             if aliases
                 .by_npi
@@ -634,12 +709,23 @@ struct HighRhoOut {
 
 #[derive(Serialize)]
 struct StatsReport {
+    canon_ruleset_version: u32,
     scoring_version: u32,
     building_identity_version: u32,
+    total_stage_rows_in: u64,
     total_stage_rows: u64,
+    stage_rows_skipped: u64,
+    stage_rows_mailbox: u64,
     total_credit_rows: u64,
     total_fhir_rows_in: u64,
+    fhir_rows_accepted: u64,
+    fhir_rows_excluded_mailbox: u64,
+    fhir_rows_excluded_stale_source: u64,
+    fhir_rows_skipped: u64,
     total_mrf_rows_in: u64,
+    mrf_rows_accepted: u64,
+    mrf_rows_excluded_mailbox: u64,
+    mrf_rows_skipped: u64,
     dropped_stale_fhir_sources: Vec<String>,
     score_ge_45_rows: u64,
     tier_counts: [u64; 5],
@@ -651,6 +737,226 @@ struct StatsReport {
     clone_merges: Vec<CloneMergeOut>,
     high_rho_pairs: Vec<HighRhoOut>,
     sources: Vec<SourceStatOut>,
+}
+
+fn hash_mrf_raw_key(issuer_id: &str, issuer_name: &str, source_url: &str) -> u64 {
+    let mut hasher = Xxh3::new();
+    hasher.update(issuer_id.as_bytes());
+    hasher.update(&[0x1f]);
+    hasher.update(issuer_name.as_bytes());
+    hasher.update(&[0x1f]);
+    hasher.update(source_url.as_bytes());
+    hasher.digest()
+}
+
+type ResolvedSampleData = (
+    HashMap<u64, HashMap<u64, SampleAnchorMeta>>,
+    Vec<(u64, u64, u16)>,
+    Vec<(u64, u64, u16)>,
+);
+
+fn resolve_sample_sites(
+    sample_stage_raw: HashMap<u64, Vec<(u64, u32, SampleAnchorMeta)>>,
+    sample_fhir_raw: HashMap<u64, Vec<(u64, u32, u16)>>,
+    sample_mrf_raw: HashMap<u64, Vec<(u64, u32, u16)>>,
+    sample_bldg_keys: &HashMap<u64, String>,
+    compat_interner: &CompatSigInterner,
+) -> ResolvedSampleData {
+    let mut npis: HashSet<u64> = HashSet::with_capacity(
+        sample_stage_raw
+            .len()
+            .max(sample_fhir_raw.len())
+            .max(sample_mrf_raw.len()),
+    );
+    npis.extend(sample_stage_raw.keys().copied());
+    npis.extend(sample_fhir_raw.keys().copied());
+    npis.extend(sample_mrf_raw.keys().copied());
+
+    let mut sample_anchors: HashMap<u64, HashMap<u64, SampleAnchorMeta>> =
+        HashMap::with_capacity(sample_stage_raw.len());
+    let mut sample_fhir: Vec<(u64, u64, u16)> = Vec::new();
+    let mut sample_mrf: Vec<(u64, u64, u16)> = Vec::new();
+    let mut sigs_by_base: HashMap<u64, Vec<u32>> = HashMap::new();
+    let mut split_hash_map: HashMap<(u64, u32), u64> = HashMap::new();
+
+    for npi in npis {
+        sigs_by_base.clear();
+        split_hash_map.clear();
+        let stage_rows = sample_stage_raw.get(&npi);
+        let fhir_rows = sample_fhir_raw.get(&npi);
+        let mrf_rows = sample_mrf_raw.get(&npi);
+
+        if let Some(rows) = stage_rows {
+            for &(base_bh, sig_id, _) in rows {
+                sigs_by_base.entry(base_bh).or_default().push(sig_id);
+            }
+        }
+        if let Some(rows) = fhir_rows {
+            for &(base_bh, sig_id, _) in rows {
+                sigs_by_base.entry(base_bh).or_default().push(sig_id);
+            }
+        }
+        if let Some(rows) = mrf_rows {
+            for &(base_bh, sig_id, _) in rows {
+                sigs_by_base.entry(base_bh).or_default().push(sig_id);
+            }
+        }
+
+        for (&base_bh, sig_ids) in &sigs_by_base {
+            let fallback_key;
+            let base_bk = if let Some(k) = sample_bldg_keys.get(&base_bh) {
+                k.as_str()
+            } else {
+                fallback_key = format!("p:{base_bh:016x}");
+                fallback_key.as_str()
+            };
+            if let Some(by_sig) = resolve_base_building_group(base_bk, sig_ids, compat_interner) {
+                for (sig_id, resolved) in by_sig {
+                    split_hash_map.insert((base_bh, sig_id), resolved.site_hash);
+                }
+            }
+        }
+
+        if let Some(rows) = stage_rows {
+            let npi_map = sample_anchors.entry(npi).or_default();
+            for &(base_bh, sig_id, meta) in rows {
+                let site_bh = split_hash_map
+                    .get(&(base_bh, sig_id))
+                    .copied()
+                    .unwrap_or(base_bh);
+                let entry = npi_map.entry(site_bh).or_default();
+                entry.has_doc |= meta.has_doc;
+                entry.has_pri |= meta.has_pri;
+                entry.has_pecos |= meta.has_pecos;
+                entry.state = entry.state.max(meta.state);
+            }
+        }
+        if let Some(rows) = fhir_rows {
+            for &(base_bh, sig_id, pid) in rows {
+                let site_bh = split_hash_map
+                    .get(&(base_bh, sig_id))
+                    .copied()
+                    .unwrap_or(base_bh);
+                sample_fhir.push((npi, site_bh, pid));
+            }
+        }
+        if let Some(rows) = mrf_rows {
+            for &(base_bh, sig_id, pid) in rows {
+                let site_bh = split_hash_map
+                    .get(&(base_bh, sig_id))
+                    .copied()
+                    .unwrap_or(base_bh);
+                sample_mrf.push((npi, site_bh, pid));
+            }
+        }
+    }
+
+    (sample_anchors, sample_fhir, sample_mrf)
+}
+
+fn resolve_npi_sites(
+    npi_stage: &mut [StageRec],
+    npi_payer: &mut [PayerRec],
+    compat_interner: &CompatSigInterner,
+) {
+    let mut sigs_by_base: HashMap<u64, Vec<u32>> = HashMap::new();
+    let mut stage_base_keys: HashMap<u64, String> = HashMap::new();
+    for r in npi_stage.iter() {
+        if (r.flags & FLAG_IS_MAIL) != 0 {
+            continue;
+        }
+        sigs_by_base
+            .entry(r.base_bldg_hash)
+            .or_default()
+            .push(r.compat_sig_id);
+        stage_base_keys
+            .entry(r.base_bldg_hash)
+            .or_insert_with(|| r.building_key.clone());
+    }
+    for p in npi_payer.iter() {
+        sigs_by_base
+            .entry(p.base_bldg_hash)
+            .or_default()
+            .push(p.compat_sig_id);
+    }
+
+    let mut resolved_groups = HashMap::new();
+    for (base_bh, sig_ids) in &sigs_by_base {
+        let placeholder_key;
+        let base_bk = if let Some(k) = stage_base_keys.get(base_bh) {
+            k.as_str()
+        } else {
+            placeholder_key = format!("p:{base_bh:016x}");
+            placeholder_key.as_str()
+        };
+        if let Some(by_sig) = resolve_base_building_group(base_bk, sig_ids, compat_interner) {
+            resolved_groups.insert(*base_bh, by_sig);
+        }
+    }
+    if resolved_groups.is_empty() {
+        return;
+    }
+
+    for r in npi_stage.iter_mut() {
+        if (r.flags & FLAG_IS_MAIL) != 0 {
+            continue;
+        }
+        if let Some(by_sig) = resolved_groups.get(&r.base_bldg_hash)
+            && let Some(resolved) = by_sig.get(&r.compat_sig_id)
+        {
+            r.bldg_hash = resolved.site_hash;
+            r.building_key = resolved.site_key.clone();
+            r.resolved_sig = resolved.resolved_sig.clone();
+        }
+    }
+    for p in npi_payer.iter_mut() {
+        if let Some(by_sig) = resolved_groups.get(&p.base_bldg_hash)
+            && let Some(resolved) = by_sig.get(&p.compat_sig_id)
+        {
+            p.bldg_hash = resolved.site_hash;
+        }
+    }
+}
+
+fn build_site_suite_decisions(
+    site_rows: &[StageRec],
+    site_bh: u64,
+    confirmed_offices: &HashSet<(u64, [u8; 16])>,
+    exact_office_payers: &HashMap<(u64, [u8; 16]), HashSet<u16>>,
+    site_positive_parents: &HashSet<u16>,
+) -> HashMap<[u8; 16], SuiteConflictDecision> {
+    if site_rows.len() < 2 {
+        return HashMap::new();
+    }
+    let mut office_idx_by_key: HashMap<[u8; 16], usize> = HashMap::new();
+    let mut offices: Vec<SiteOfficeSupport> = Vec::new();
+    for r in site_rows {
+        if (r.flags & FLAG_IS_MAIL) != 0 {
+            continue;
+        }
+        let Some(ok) = r.office_key else {
+            continue;
+        };
+        let subpremise = parse_subpremise_parts(&r.unit_norm);
+        if let Some(&existing_idx) = office_idx_by_key.get(&ok) {
+            ptg2_scanner::address_corroboration_sites::merge_subpremise_parts(
+                &mut offices[existing_idx].subpremise,
+                &subpremise,
+            );
+            continue;
+        }
+        office_idx_by_key.insert(ok, offices.len());
+        offices.push(SiteOfficeSupport {
+            office_key: ok,
+            subpremise,
+            has_exact_anchor: confirmed_offices.contains(&(site_bh, ok)),
+            exact_positive_parents: filter_exact_positive_parents(
+                exact_office_payers.get(&(site_bh, ok)),
+                site_positive_parents,
+            ),
+        });
+    }
+    evaluate_site_suite_conflicts(&offices)
 }
 
 fn shard_path(work_dir: &Path, prefix: &str, shard: usize) -> PathBuf {
@@ -688,21 +994,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         HashMap::new()
     };
-    let hospital_hashes = if let Some(ref p) = args.hospitals {
+    let (hospital_sigs, _hospital_hashes) = if let Some(ref p) = args.hospitals {
         load_hospitals(p)?
     } else {
-        HashSet::new()
+        (HashMap::new(), HashSet::new())
     };
 
     let aliases = match &args.office_aliases {
-        Some(path) => OfficeAliases::load(path, &hospital_hashes)?,
+        Some(path) => OfficeAliases::load(path, &hospital_sigs)?,
         None => OfficeAliases::default(),
     };
 
-    // 1. Partition stage rows into K binary shards & capture anchor flags for the NPI sample.
-    // Expected TSV columns (13):
-    // location_key, npi, first_line, postal_code, premise_key, address_key, type,
-    // address_source_mask, date_added, state_code, lat, long, address_precision
+    let mut compat_interner = CompatSigInterner::new();
+    let mut sample_bldg_keys: HashMap<u64, String> = HashMap::new();
+
+    // 1. Partition stage rows into K binary shards & capture raw sample observations.
+    // Expected TSV columns (15, col 14 optional):
+    // 0:location_key, 1:npi, 2:first_line, 3:second_line, 4:postal_code,
+    // 5:premise_key, 6:address_key, 7:type, 8:address_source_mask, 9:date_added,
+    // 10:state_code, 11:lat, 12:long, 13:address_precision, 14:entity_subtype
     let mut stage_writers: Vec<BufWriter<File>> = (0..args.shards)
         .map(|s| {
             BufWriter::with_capacity(
@@ -711,8 +1021,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )
         })
         .collect();
-    let mut sample_anchors: HashMap<u64, HashMap<u64, SampleAnchorMeta>> = HashMap::new();
+    let mut sample_stage_raw: HashMap<u64, Vec<(u64, u32, SampleAnchorMeta)>> = HashMap::new();
+    let mut total_stage_rows_in = 0u64;
     let mut total_stage_rows = 0u64;
+    let mut stage_rows_skipped = 0u64;
+    let mut stage_rows_mailbox = 0u64;
     {
         let mut r = BufReader::with_capacity(1024 * 1024, File::open(&args.stage)?);
         let mut line = String::with_capacity(256);
@@ -731,56 +1044,93 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if line.is_empty() {
                 continue;
             }
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 13 {
+            total_stage_rows_in += 1;
+            let (cols, col_count) = split_tsv_fixed::<15>(&line);
+            if col_count < 14 {
+                stage_rows_skipped += 1;
                 continue;
             }
             let Some(npi) = pg_field_fast(cols[1]).and_then(|s| s.parse::<u64>().ok()) else {
+                stage_rows_skipped += 1;
                 continue;
             };
-            let Some(location_key) = pg_unescape(cols[0]) else {
+            let Some(location_key) = pg_unescape_cow(cols[0]) else {
+                stage_rows_skipped += 1;
                 continue;
             };
-            let first_line = pg_unescape(cols[2]);
-            let postal_code = pg_unescape(cols[3]);
-            let fallback = pg_field_fast(cols[4]).or_else(|| pg_field_fast(cols[5]));
-            let Some(bk) =
-                normalize_building_key(first_line.as_deref(), postal_code.as_deref(), fallback)
-            else {
-                continue;
+            let first_line = pg_unescape_cow(cols[2]);
+            let second_line = pg_unescape_cow(cols[3]);
+            let postal_code = pg_unescape_cow(cols[4]);
+            let fallback = pg_field_fast(cols[5]).or_else(|| pg_field_fast(cols[6]));
+            let (street_norm_opt, unit_norm) =
+                parse_street_and_unit_norm(first_line.as_deref(), second_line.as_deref());
+            let typ = pg_field_fast(cols[7]).unwrap_or("");
+            let is_mailbox_row =
+                is_mailbox_canonical(street_norm_opt.as_deref().unwrap_or(""), &unit_norm);
+            let is_mail = typ.eq_ignore_ascii_case("mail") || is_mailbox_row;
+            let (raw_bk, raw_compat_sig) = match normalize_building_key_and_compat_with_line2(
+                first_line.as_deref(),
+                second_line.as_deref(),
+                postal_code.as_deref(),
+                fallback,
+            ) {
+                (Some(bk_val), sig_val) => (bk_val, sig_val),
+                (None, _) if is_mail => (String::new(), String::new()),
+                (None, _) => {
+                    stage_rows_skipped += 1;
+                    continue;
+                }
             };
-            let typ = pg_field_fast(cols[6]).unwrap_or("");
-            let is_mail = typ.eq_ignore_ascii_case("mail");
+            if is_mailbox_row {
+                stage_rows_mailbox += 1;
+            }
             let bk = if is_mail {
-                bk.as_str()
+                raw_bk.as_str()
             } else {
-                aliases.key(npi, &bk)
+                aliases.key(npi, &raw_bk)
             };
-            let bldg_hash = xxh3_64(bk.as_bytes());
-            let mask = pg_field_fast(cols[7])
+            let effective_compat_sig = if !is_mail && bk != raw_bk.as_str() {
+                alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
+            } else {
+                raw_compat_sig
+            };
+            let base_bldg_hash = if bk.is_empty() {
+                0
+            } else {
+                xxh3_64(bk.as_bytes())
+            };
+            let compat_sig_id = if is_mail {
+                0
+            } else {
+                compat_interner.intern(&effective_compat_sig)
+            };
+            let mask = pg_field_fast(cols[8])
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
-            let date_added = pg_field_fast(cols[8]).unwrap_or("");
-            let state_raw = pg_field_fast(cols[9]).unwrap_or("").trim();
+            let date_added = pg_field_fast(cols[9]).unwrap_or("");
+            let state_raw = pg_field_fast(cols[10]).unwrap_or("").trim();
             let mut state = [0u8; 2];
             let sb = state_raw.as_bytes();
             if sb.len() >= 2 && sb[0].is_ascii_alphabetic() && sb[1].is_ascii_alphabetic() {
                 state[0] = sb[0].to_ascii_uppercase();
                 state[1] = sb[1].to_ascii_uppercase();
             }
-            let lat_opt = pg_field_fast(cols[10]).and_then(|s| s.parse::<f64>().ok());
-            let lon_opt = pg_field_fast(cols[11]).and_then(|s| s.parse::<f64>().ok());
+            let lat_opt = pg_field_fast(cols[11]).and_then(|s| s.parse::<f64>().ok());
+            let lon_opt = pg_field_fast(cols[12]).and_then(|s| s.parse::<f64>().ok());
             let (lat, lon, has_geo) = match (lat_opt, lon_opt) {
                 (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => {
                     (la as f32, lo as f32, true)
                 }
                 _ => (0.0, 0.0, false),
             };
-            let prec = pg_field_fast(cols[12]).unwrap_or("");
-            let is_org = is_organization_subtype(cols.get(13).and_then(|v| pg_field_fast(v)));
+            let prec = pg_field_fast(cols[13]).unwrap_or("");
+            let is_org = is_organization_subtype(
+                (col_count >= 15).then(|| pg_field_fast(cols[14])).flatten(),
+            );
 
             let is_nppes = (mask & NPPES_SOURCE_BIT) != 0;
             let is_primary = !is_mail && typ.eq_ignore_ascii_case("primary") && is_nppes;
+            let is_secondary = !is_mail && typ.eq_ignore_ascii_case("secondary") && is_nppes;
             let is_recent_pri = is_primary && !date_added.is_empty() && date_added >= cutoff;
             let is_cms_doc = !is_mail && (mask & CMS_DOCTORS_SOURCE_BIT) != 0;
             let is_pecos_ffs = !is_mail && (mask & PECOS_FFS_ADDRESS_SOURCE_BIT) != 0;
@@ -792,7 +1142,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if is_primary {
                 flags |= FLAG_IS_PRIMARY;
             }
-            if is_nppes && typ.eq_ignore_ascii_case("secondary") {
+            if is_secondary {
                 flags |= FLAG_IS_NPPES_SECONDARY;
             }
             if is_recent_pri {
@@ -821,28 +1171,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &mut stage_writers[sh],
                 &StageRecRef {
                     npi,
-                    bldg_hash,
-                    office_key: street_office_key(cols[5], prec, is_mail),
+                    base_bldg_hash,
+                    compat_sig_id,
+                    office_key: street_office_key(cols[6], prec, is_mail),
                     flags,
                     state,
                     lat,
                     lon,
-                    location_key: &location_key,
+                    location_key: location_key.as_ref(),
                     building_key: bk,
+                    unit_norm: if is_mail { "" } else { unit_norm.as_str() },
                 },
             )?;
             total_stage_rows += 1;
 
             if !is_mail && npi % args.sample_mod == 0 {
-                let entry = sample_anchors
-                    .entry(npi)
-                    .or_default()
-                    .entry(bldg_hash)
-                    .or_default();
-                entry.has_doc |= is_cms_doc;
-                entry.has_pri |= is_primary;
-                entry.has_pecos |= is_pecos_ffs;
-                entry.state = entry.state.max(state);
+                sample_bldg_keys
+                    .entry(base_bldg_hash)
+                    .or_insert_with(|| bk.to_owned());
+                sample_stage_raw.entry(npi).or_default().push((
+                    base_bldg_hash,
+                    compat_sig_id,
+                    SampleAnchorMeta {
+                        has_doc: is_cms_doc,
+                        has_pri: is_primary,
+                        has_pecos: is_pecos_ffs,
+                        state,
+                    },
+                ));
             }
         }
     }
@@ -851,13 +1207,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(stage_writers);
     eprintln!(
-        "[{:.1}s] partitioned {} stage rows ({} sampled NPIs)",
+        "[{:.1}s] partitioned {} stage rows ({} skipped, {} mailbox, {} sampled NPIs)",
         t0.elapsed().as_secs_f64(),
         total_stage_rows,
-        sample_anchors.len()
+        stage_rows_skipped,
+        stage_rows_mailbox,
+        sample_stage_raw.len()
     );
 
-    // 2. Partition FHIR & MRF payer pairs into K binary shards & gather sample pairs.
+    // 2. Partition FHIR & MRF payer pairs into K binary shards & gather raw sample pairs.
     let mut payer_writers: Vec<BufWriter<File>> = (0..args.shards)
         .map(|s| {
             BufWriter::with_capacity(
@@ -866,12 +1224,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )
         })
         .collect();
-    let mut sample_fhir: Vec<(u64, u64, u16)> = Vec::new();
-    let mut sample_mrf: Vec<(u64, u64, u16)> = Vec::new();
+    let mut sample_fhir_raw: HashMap<u64, Vec<(u64, u32, u16)>> = HashMap::new();
+    let mut sample_mrf_raw: HashMap<u64, Vec<(u64, u32, u16)>> = HashMap::new();
     let mut total_fhir_rows_in = 0u64;
+    let mut fhir_rows_accepted = 0u64;
+    let mut fhir_rows_excluded_mailbox = 0u64;
+    let mut fhir_rows_excluded_stale_source = 0u64;
+    let mut fhir_rows_skipped = 0u64;
     let mut total_mrf_rows_in = 0u64;
+    let mut mrf_rows_accepted = 0u64;
+    let mut mrf_rows_excluded_mailbox = 0u64;
+    let mut mrf_rows_skipped = 0u64;
 
-    // Expected FHIR TSV: npi, first_line, postal_code, premise_key, address_key, source_id
+    // Expected FHIR TSV (7 cols):
+    // 0:npi, 1:first_line, 2:second_line, 3:postal_code, 4:premise_key, 5:address_key, 6:source_id
     if let Some(ref fhir_path) = args.fhir {
         let mut r = BufReader::with_capacity(1024 * 1024, File::open(fhir_path)?);
         let mut line = String::with_capacity(256);
@@ -887,28 +1253,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if line.ends_with('\r') {
                 line.pop();
             }
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 6 {
+            if line.is_empty() {
+                continue;
+            }
+            total_fhir_rows_in += 1;
+            let (cols, col_count) = split_tsv_fixed::<7>(&line);
+            if col_count < 7 {
+                fhir_rows_skipped += 1;
                 continue;
             }
             let Some(npi) = pg_field_fast(cols[0]).and_then(|s| s.parse::<u64>().ok()) else {
+                fhir_rows_skipped += 1;
                 continue;
             };
-            let Some(source_id) = pg_field_fast(cols[5]) else {
+            let Some(source_id) = pg_field_fast(cols[6]) else {
+                fhir_rows_skipped += 1;
                 continue;
             };
             if dropped_fhir_sources.contains(source_id) {
+                fhir_rows_excluded_stale_source += 1;
                 continue;
             }
-            let first_line = pg_unescape(cols[1]);
-            let postal_code = pg_unescape(cols[2]);
-            let fallback = pg_field_fast(cols[3]).or_else(|| pg_field_fast(cols[4]));
-            let Some(bk) =
-                normalize_building_key(first_line.as_deref(), postal_code.as_deref(), fallback)
-            else {
+            let first_line = pg_unescape_cow(cols[1]);
+            let second_line = pg_unescape_cow(cols[2]);
+            if is_mailbox_lines(first_line.as_deref(), second_line.as_deref()) {
+                fhir_rows_excluded_mailbox += 1;
+                continue;
+            }
+            let postal_code = pg_unescape_cow(cols[3]);
+            let fallback = pg_field_fast(cols[4]).or_else(|| pg_field_fast(cols[5]));
+            let (Some(raw_bk), raw_compat_sig) = normalize_building_key_and_compat_with_line2(
+                first_line.as_deref(),
+                second_line.as_deref(),
+                postal_code.as_deref(),
+                fallback,
+            ) else {
+                fhir_rows_skipped += 1;
                 continue;
             };
-            let bk = aliases.key(npi, &bk);
+            let bk = aliases.key(npi, &raw_bk);
+            let effective_compat_sig = if bk != raw_bk.as_str() {
+                alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
+            } else {
+                raw_compat_sig
+            };
             let pid = if let Some(&id) = fhir_src_map.get(source_id) {
                 id
             } else if let Some(&id) = fallback_src_cache.get(source_id) {
@@ -919,8 +1307,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 fallback_src_cache.insert(source_id.to_owned(), id);
                 id
             };
-            let bldg_hash = xxh3_64(bk.as_bytes());
-            let office_key = street_office_key(cols[4], "street", false);
+            let base_bldg_hash = xxh3_64(bk.as_bytes());
+            let compat_sig_id = compat_interner.intern(&effective_compat_sig);
+            let office_key = street_office_key(cols[5], "street", false);
             let sh = (npi as usize) % args.shards;
             write_payer_rec(
                 &mut payer_writers[sh],
@@ -928,28 +1317,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     npi,
                     channel: b'f',
                     parent_id: pid,
-                    bldg_hash,
+                    base_bldg_hash,
+                    bldg_hash: base_bldg_hash,
+                    compat_sig_id,
                     office_key,
                 },
             )?;
-            total_fhir_rows_in += 1;
+            fhir_rows_accepted += 1;
             if npi % args.sample_mod == 0 {
-                sample_fhir.push((npi, bldg_hash, pid));
+                sample_bldg_keys
+                    .entry(base_bldg_hash)
+                    .or_insert_with(|| bk.to_owned());
+                sample_fhir_raw
+                    .entry(npi)
+                    .or_default()
+                    .push((base_bldg_hash, compat_sig_id, pid));
             }
         }
         eprintln!(
-            "[{:.1}s] partitioned {} FHIR rows",
+            "[{:.1}s] partitioned {} FHIR rows ({} accepted, {} mailbox, {} stale, {} skipped)",
             t0.elapsed().as_secs_f64(),
-            total_fhir_rows_in
+            total_fhir_rows_in,
+            fhir_rows_accepted,
+            fhir_rows_excluded_mailbox,
+            fhir_rows_excluded_stale_source,
+            fhir_rows_skipped
         );
     }
 
-    // Expected MRF TSV: npi, line 1, ZIP, address key, issuer ID, name, URL.
-    // (Caller filters to latest active plan year per issuer and type <> 'mail' in COPY SELECT.)
+    // Expected MRF TSV (8 or 9 cols):
+    // 0:npi, 1:first_line, 2:second_line, 3:postal_code, 4:address_key,
+    // 5:issuer_id, 6:issuer_name, 7:source_url, 8:premise_key (optional)
     if let Some(ref mrf_path) = args.mrf {
         let mut r = BufReader::with_capacity(1024 * 1024, File::open(mrf_path)?);
         let mut line = String::with_capacity(256);
-        let mut mrf_key_cache: HashMap<(String, String, String), u16> = HashMap::new();
+        let mut mrf_key_cache: HashMap<u64, (String, String, String, u16)> = HashMap::new();
         loop {
             line.clear();
             if r.read_line(&mut line)? == 0 {
@@ -961,50 +1363,73 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if line.ends_with('\r') {
                 line.pop();
             }
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 7 {
+            if line.is_empty() {
+                continue;
+            }
+            total_mrf_rows_in += 1;
+            let (cols, col_count) = split_tsv_fixed::<9>(&line);
+            if col_count < 8 {
+                mrf_rows_skipped += 1;
                 continue;
             }
             let Some(npi) = pg_field_fast(cols[0]).and_then(|s| s.parse::<u64>().ok()) else {
+                mrf_rows_skipped += 1;
                 continue;
             };
-            let first_line = pg_unescape(cols[1]);
-            let postal_code = pg_unescape(cols[2]);
-            let fallback = cols
-                .get(7)
-                .and_then(|v| pg_field_fast(v))
-                .or_else(|| pg_field_fast(cols[3]));
-            let Some(bk) =
-                normalize_building_key(first_line.as_deref(), postal_code.as_deref(), fallback)
-            else {
+            let first_line = pg_unescape_cow(cols[1]);
+            let second_line = pg_unescape_cow(cols[2]);
+            if is_mailbox_lines(first_line.as_deref(), second_line.as_deref()) {
+                mrf_rows_excluded_mailbox += 1;
+                continue;
+            }
+            let postal_code = pg_unescape_cow(cols[3]);
+            let fallback = (col_count >= 9)
+                .then(|| pg_field_fast(cols[8]))
+                .flatten()
+                .or_else(|| pg_field_fast(cols[4]));
+            let (Some(raw_bk), raw_compat_sig) = normalize_building_key_and_compat_with_line2(
+                first_line.as_deref(),
+                second_line.as_deref(),
+                postal_code.as_deref(),
+                fallback,
+            ) else {
+                mrf_rows_skipped += 1;
                 continue;
             };
-            let bk = aliases.key(npi, &bk);
-            let issuer_id = pg_field_fast(cols[4]).unwrap_or("");
-            let issuer_name = pg_unescape(cols[5]).unwrap_or_default();
-            let source_url = pg_unescape(cols[6]).unwrap_or_default();
-            // Cache by full (issuer_id, issuer_name, source_url) so payer tokens in URL paths
-            // (e.g. multi-tenant CDN hosts) never collide while keeping cache memory bounded.
-            let cache_k = (
-                issuer_id.to_owned(),
-                issuer_name.clone(),
-                source_url.clone(),
-            );
-            let pid = if let Some(&id) = mrf_key_cache.get(&cache_k) {
-                id
+            let bk = aliases.key(npi, &raw_bk);
+            let effective_compat_sig = if bk != raw_bk.as_str() {
+                alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
             } else {
+                raw_compat_sig
+            };
+            let raw_issuer_id = cols[5];
+            let raw_issuer_name = cols[6];
+            let raw_source_url = cols[7];
+            let raw_hash = hash_mrf_raw_key(raw_issuer_id, raw_issuer_name, raw_source_url);
+            let pid = if let Some((k0, k1, k2, id)) = mrf_key_cache.get(&raw_hash)
+                && k0 == raw_issuer_id
+                && k1 == raw_issuer_name
+                && k2 == raw_source_url
+            {
+                *id
+            } else {
+                let issuer_id = pg_field_fast(raw_issuer_id).unwrap_or("");
+                let issuer_name = pg_unescape_cow(raw_issuer_name);
+                let issuer_name_str = issuer_name.as_deref().unwrap_or("");
+                let source_url = pg_unescape_cow(raw_source_url);
+                let source_url_str = source_url.as_deref().unwrap_or("");
                 let (reg_company, reg_group) = issuer_parents
                     .get(issuer_id)
                     .map(|(c, g)| (c.as_str(), g.as_str()))
                     .unwrap_or(("", ""));
-                let effective_org = if !issuer_name.is_empty()
-                    && !issuer_name.bytes().all(|b| b.is_ascii_digit())
+                let effective_org = if !issuer_name_str.is_empty()
+                    && !issuer_name_str.bytes().all(|b| b.is_ascii_digit())
                 {
-                    issuer_name.as_str()
+                    issuer_name_str
                 } else if !reg_company.is_empty() {
                     reg_company
-                } else if !issuer_name.is_empty() {
-                    issuer_name.as_str()
+                } else if !issuer_name_str.is_empty() {
+                    issuer_name_str
                 } else {
                     issuer_id
                 };
@@ -1017,17 +1442,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let p = normalize_payer_parent_key(
                     Some(effective_org),
-                    Some(&source_url),
+                    Some(source_url_str),
                     effective_group,
                 );
                 let id = interner.intern(p);
                 if mrf_key_cache.len() < 65_536 {
-                    mrf_key_cache.insert(cache_k, id);
+                    mrf_key_cache.insert(
+                        raw_hash,
+                        (
+                            raw_issuer_id.to_owned(),
+                            raw_issuer_name.to_owned(),
+                            raw_source_url.to_owned(),
+                            id,
+                        ),
+                    );
                 }
                 id
             };
-            let bldg_hash = xxh3_64(bk.as_bytes());
-            let office_key = street_office_key(cols[3], "street", false);
+            let base_bldg_hash = xxh3_64(bk.as_bytes());
+            let compat_sig_id = compat_interner.intern(&effective_compat_sig);
+            let office_key = street_office_key(cols[4], "street", false);
             let sh = (npi as usize) % args.shards;
             write_payer_rec(
                 &mut payer_writers[sh],
@@ -1035,19 +1469,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     npi,
                     channel: b'm',
                     parent_id: pid,
-                    bldg_hash,
+                    base_bldg_hash,
+                    bldg_hash: base_bldg_hash,
+                    compat_sig_id,
                     office_key,
                 },
             )?;
-            total_mrf_rows_in += 1;
+            mrf_rows_accepted += 1;
             if npi % args.sample_mod == 0 {
-                sample_mrf.push((npi, bldg_hash, pid));
+                sample_bldg_keys
+                    .entry(base_bldg_hash)
+                    .or_insert_with(|| bk.to_owned());
+                sample_mrf_raw
+                    .entry(npi)
+                    .or_default()
+                    .push((base_bldg_hash, compat_sig_id, pid));
             }
         }
         eprintln!(
-            "[{:.1}s] partitioned {} MRF rows ({} distinct parent keys)",
+            "[{:.1}s] partitioned {} MRF rows ({} accepted, {} mailbox, {} skipped, {} distinct parent keys)",
             t0.elapsed().as_secs_f64(),
             total_mrf_rows_in,
+            mrf_rows_accepted,
+            mrf_rows_excluded_mailbox,
+            mrf_rows_skipped,
             interner.names.len()
         );
     }
@@ -1055,6 +1500,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         w.flush()?;
     }
     drop(payer_writers);
+
+    // 2b. Resolve site-compatibility splits on the calibration sample before clone/EM fitting.
+    let (sample_anchors, mut sample_fhir, mut sample_mrf) = resolve_sample_sites(
+        sample_stage_raw,
+        sample_fhir_raw,
+        sample_mrf_raw,
+        &sample_bldg_keys,
+        &compat_interner,
+    );
+    drop(sample_bldg_keys);
 
     // 3. Unsupervised clone clustering on non-anchor sample pairs (within channel).
     sample_fhir.sort_unstable();
@@ -1265,9 +1720,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     p.parent_id = c;
                 }
             }
-            srows.sort_unstable_by(|a, b| a.npi.cmp(&b.npi).then_with(|| a.bldg_hash.cmp(&b.bldg_hash)));
-            prows.sort_unstable();
-            prows.dedup();
+            srows.sort_unstable_by(|a, b| {
+                a.npi
+                    .cmp(&b.npi)
+                    .then_with(|| a.base_bldg_hash.cmp(&b.base_bldg_hash))
+            });
+            prows.sort_unstable_by(|a, b| {
+                a.npi
+                    .cmp(&b.npi)
+                    .then_with(|| a.base_bldg_hash.cmp(&b.base_bldg_hash))
+            });
 
             let mut out_scores = Vec::<u8>::with_capacity(1024 * 1024);
             let mut out_credits = Vec::<u8>::with_capacity(512 * 1024);
@@ -1275,7 +1737,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut ge_45 = 0u64;
             let mut credit_rows = 0u64;
 
-            let mut confirmed_offices = HashSet::new();
+            let mut confirmed_offices: HashSet<(u64, [u8; 16])> = HashSet::new();
+            let mut secondary_offices: HashSet<(u64, [u8; 16])> = HashSet::new();
             let mut si = 0usize;
             let mut pi = 0usize;
             while si < srows.len() {
@@ -1284,7 +1747,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 while si < srows.len() && srows[si].npi == npi {
                     si += 1;
                 }
-                let npi_stage = &srows[s_start..si];
+                let npi_stage = &mut srows[s_start..si];
                 while pi < prows.len() && prows[pi].npi < npi {
                     pi += 1;
                 }
@@ -1292,15 +1755,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 while pi < prows.len() && prows[pi].npi == npi {
                     pi += 1;
                 }
-                let npi_payer = &prows[p_start..pi];
+                let npi_payer = &mut prows[p_start..pi];
 
-                // Exact office keys can span multiple spellings within this NPI.
+                // Resolve site-compatibility splits before grouping, fanout, and exact-office support.
+                resolve_npi_sites(npi_stage, npi_payer, &compat_interner);
+                npi_stage.sort_unstable_by_key(|a| a.bldg_hash);
+                npi_payer.sort_unstable_by(|a, b| {
+                    a.channel
+                        .cmp(&b.channel)
+                        .then_with(|| a.parent_id.cmp(&b.parent_id))
+                        .then_with(|| a.bldg_hash.cmp(&b.bldg_hash))
+                        .then_with(|| a.office_key.cmp(&b.office_key))
+                });
+
+                // Exact office anchors are strictly scoped to (resolved_site_hash, office_key).
                 confirmed_offices.clear();
-                let is_org = npi_stage.iter().any(|r| (r.flags & FLAG_IS_ORG) != 0);
-                // Build per-building summary for non-mail stage rows.
+                secondary_offices.clear();
+                let is_org = npi_stage
+                    .iter()
+                    .any(|r| (r.flags & FLAG_IS_MAIL) == 0 && (r.flags & FLAG_IS_ORG) != 0);
+                // Build per-site summary for non-mail stage rows.
                 struct BldgMeta<'a> {
                     bh: u64,
                     bk: &'a str,
+                    stage_start: usize,
+                    stage_end: usize,
                     has_doc: bool,
                     has_pecos: bool,
                     has_pri: bool,
@@ -1317,6 +1796,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
                 let mut bi = 0usize;
                 while bi < npi_stage.len() {
+                    let stage_start = bi;
                     let bh = npi_stage[bi].bldg_hash;
                     let mut has_doc = false;
                     let mut has_pecos = false;
@@ -1326,20 +1806,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let mut state = [0u8; 2];
                     let mut geo = None;
                     let mut any_non_mail = false;
-                    let bk = npi_stage[bi].building_key.as_str();
+                    let mut bk = "";
                     while bi < npi_stage.len() && npi_stage[bi].bldg_hash == bh {
                         let r = &npi_stage[bi];
                         if (r.flags & FLAG_IS_MAIL) == 0 {
+                            if !any_non_mail {
+                                bk = r.building_key.as_str();
+                            }
                             any_non_mail = true;
-                            if r.flags
-                                & (FLAG_IS_CMS_DOC
-                                    | FLAG_IS_PECOS_FFS
-                                    | FLAG_IS_PRIMARY
-                                    | FLAG_IS_NPPES_SECONDARY)
+                            if r.flags & (FLAG_IS_CMS_DOC | FLAG_IS_PECOS_FFS | FLAG_IS_PRIMARY)
                                 != 0
                                 && let Some(key) = r.office_key
                             {
-                                confirmed_offices.insert(key);
+                                confirmed_offices.insert((bh, key));
+                            }
+                            if (r.flags & FLAG_IS_NPPES_SECONDARY) != 0
+                                && let Some(key) = r.office_key
+                            {
+                                secondary_offices.insert((bh, key));
                             }
                             if (r.flags & FLAG_IS_CMS_DOC) != 0 {
                                 has_doc = true;
@@ -1382,6 +1866,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         bmetas.push(BldgMeta {
                             bh,
                             bk,
+                            stage_start,
+                            stage_end: bi,
                             has_doc,
                             has_pecos,
                             has_pri,
@@ -1393,12 +1879,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // Deduplicate (channel, parent_id, bldg_hash) for building counts while
-                // tracking exact-office payer counts per UUID address_key separately.
+                // Deduplicate (channel, parent_id, bldg_hash) for site counts while
+                // tracking site-scoped exact-office payer sets separately.
                 let mut fhir_nlocs: HashMap<u16, u32> = HashMap::new();
                 let mut mrf_nlocs: HashMap<u16, u32> = HashMap::new();
                 let mut prev_f: Option<(u16, u64)> = None;
-                for p in npi_payer {
+                for p in npi_payer.iter() {
                     if p.channel == b'f' {
                         let key = (p.parent_id, p.bldg_hash);
                         if prev_f != Some(key) {
@@ -1408,7 +1894,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let mut prev_m: Option<(u16, u64)> = None;
-                for p in npi_payer {
+                for p in npi_payer.iter() {
                     if p.channel == b'm' && !fhir_nlocs.contains_key(&p.parent_id) {
                         let key = (p.parent_id, p.bldg_hash);
                         if prev_m != Some(key) {
@@ -1418,18 +1904,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                let mut exact_office_payers: HashMap<[u8; 16], HashSet<u16>> = HashMap::new();
+                let mut exact_office_payers: HashMap<(u64, [u8; 16]), HashSet<u16>> =
+                    HashMap::new();
                 let mut bldg_f_parents: Vec<Vec<u16>> = vec![Vec::new(); bmetas.len()];
                 let mut bldg_m_parents: Vec<Vec<u16>> = vec![Vec::new(); bmetas.len()];
                 let mut npi_payer_states: HashMap<(u8, u16), Vec<[u8; 2]>> = HashMap::new();
                 let mut prev_pair: Option<(u8, u16, u64)> = None;
-                for p in npi_payer {
+                for p in npi_payer.iter() {
                     if p.channel == b'm' && fhir_nlocs.contains_key(&p.parent_id) {
                         continue;
                     }
                     if let Some(ok) = p.office_key {
                         exact_office_payers
-                            .entry(ok)
+                            .entry((p.bldg_hash, ok))
                             .or_default()
                             .insert(p.parent_id);
                     }
@@ -1490,6 +1977,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut baggs = vec![BldgPayerAgg::default(); bmetas.len()];
                 let mut payer_logits: Vec<BTreeMap<&str, f64>> = vec![BTreeMap::new(); bmetas.len()];
+                let mut bldg_positive_parents: Vec<HashSet<u16>> =
+                    vec![HashSet::new(); bmetas.len()];
 
                 for bidx in 0..bmetas.len() {
                     let agg = &mut baggs[bidx];
@@ -1524,6 +2013,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let pos = rel.llr_pos
                                 * extreme_fanout_multiplier(nl, is_org)
                                 * high_rho_multiplier(n_co);
+                            if pos > 0.0 {
+                                bldg_positive_parents[bidx].insert(pid);
+                            }
                             if ch == b'f' {
                                 agg.f_cnt += 1;
                                 if pos > 0.0 {
@@ -1665,12 +2157,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     b_logits.iter().copied().zip(bmetas.iter().map(|bm| bm.has_street_row)),
                 );
 
-                // Emit one COPY TSV line per stage row (including explicit reset on type='mail').
-                for r in npi_stage {
+                // Evaluate per-site typed subpremise conflicts and sole LOO pivotal parents.
+                let suite_decisions: Vec<HashMap<[u8; 16], SuiteConflictDecision>> = bmetas
+                    .iter()
+                    .enumerate()
+                    .map(|(bidx, bm)| {
+                        build_site_suite_decisions(
+                            &npi_stage[bm.stage_start..bm.stage_end],
+                            bm.bh,
+                            &confirmed_offices,
+                            &exact_office_payers,
+                            &bldg_positive_parents[bidx],
+                        )
+                    })
+                    .collect();
+
+                // Emit one COPY TSV line per stage row (including explicit reset on type='mail'/mailbox).
+                for r in npi_stage.iter() {
                     let is_mail = (r.flags & FLAG_IS_MAIL) != 0;
+                    let row_sig = if !r.resolved_sig.is_empty() {
+                        r.resolved_sig.as_str()
+                    } else {
+                        compat_interner.get(r.compat_sig_id)
+                    };
                     let is_hosp = !is_mail
-                        && (hospital_hashes.contains(&r.bldg_hash)
-                            || aliases.hospital_buildings.contains(&(npi, r.bldg_hash)));
+                        && (aliases
+                            .hospital_sigs
+                            .get(&(npi, r.base_bldg_hash))
+                            .is_some_and(|sigs| {
+                                sigs.is_empty()
+                                    || row_sig.is_empty()
+                                    || sigs
+                                        .iter()
+                                        .any(|hsig| compat_signatures_compatible(hsig, row_sig))
+                            })
+                            || hospital_sigs.get(&r.base_bldg_hash).is_some_and(|sigs| {
+                                sigs.is_empty()
+                                    || row_sig.is_empty()
+                                    || sigs
+                                        .iter()
+                                        .any(|hsig| compat_signatures_compatible(hsig, row_sig))
+                            }));
                     let (d_tot, d_f, d_m, fc, mc, min_nl, logit_val, score, tier, logits) =
                         if is_mail {
                             (
@@ -1692,17 +2219,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let agg = baggs[bidx];
                             let bm = &bmetas[bidx];
                             let raw = b_logits[bidx];
-                            let logit = if is_org
+                            let mut logit = if is_org
                                 || raw >= best_logit - BEST_OFFICE_MARGIN - OFFICE_MARGIN_TOLERANCE
                             {
                                 raw
                             } else {
                                 let is_confirmed = r
                                     .office_key
-                                    .is_some_and(|key| confirmed_offices.contains(&key));
+                                    .is_some_and(|key| confirmed_offices.contains(&(bm.bh, key)));
+                                let is_secondary = r
+                                    .office_key
+                                    .is_some_and(|key| secondary_offices.contains(&(bm.bh, key)));
                                 let exact_payers = r
                                     .office_key
-                                    .and_then(|key| exact_office_payers.get(&key))
+                                    .and_then(|key| exact_office_payers.get(&(bm.bh, key)))
                                     .map_or(0, HashSet::len)
                                     as u32;
                                 let escape = (is_confirmed
@@ -1711,6 +2241,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         agg.f_cnt + agg.m_cnt,
                                         agg.strongest_vote,
                                     ))
+                                    || (is_secondary
+                                        && independently_supported_secondary(
+                                            raw,
+                                            exact_payers,
+                                            agg.strongest_vote,
+                                        ))
                                     || independently_supported_exact(
                                         raw,
                                         exact_payers,
@@ -1722,6 +2258,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     cap_below_best_office(raw, best_logit)
                                 }
                             };
+                            let suite_decision = r
+                                .office_key
+                                .and_then(|key| suite_decisions[bidx].get(&key))
+                                .copied()
+                                .unwrap_or_default();
+                            if suite_decision.should_dampen {
+                                logit = logit.min(BELOW_DEFAULT_LOGIT);
+                            }
+                            let suite_pivotal_parent = suite_decision
+                                .pivotal_parent_id
+                                .map(|pid| parent_names[pid as usize].as_str());
                             let (gl, sc, tr) = finalize_row_score(
                                 logit,
                                 false,
@@ -1734,6 +2281,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 &payer_logits[bidx],
                                 is_anchored,
                                 capped_raw,
+                                suite_pivotal_parent,
                             )?;
                             (
                                 agg.f_cnt + agg.m_cnt,
@@ -1757,7 +2305,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     write_pg_escaped(&mut out_scores, &r.location_key)?;
                     out_scores.write_all(b"\t")?;
-                    write_pg_escaped(&mut out_scores, &r.building_key)?;
+                    if r.building_key.is_empty() {
+                        out_scores.write_all(b"\\N")?;
+                    } else {
+                        write_pg_escaped(&mut out_scores, &r.building_key)?;
+                    }
                     let hosp_s = if is_hosp { "t" } else { "f" };
                     if min_nl > 0 {
                         write!(
@@ -1902,12 +2454,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dropped.sort();
 
         let report = StatsReport {
+            canon_ruleset_version: u32::from(ADDRESS_CANON_RULESET_VERSION),
             scoring_version: SCORING_VERSION,
             building_identity_version: BUILDING_IDENTITY_VERSION,
+            total_stage_rows_in,
             total_stage_rows,
+            stage_rows_skipped,
+            stage_rows_mailbox,
             total_credit_rows: credit_rows,
             total_fhir_rows_in,
+            fhir_rows_accepted,
+            fhir_rows_excluded_mailbox,
+            fhir_rows_excluded_stale_source,
+            fhir_rows_skipped,
             total_mrf_rows_in,
+            mrf_rows_accepted,
+            mrf_rows_excluded_mailbox,
+            mrf_rows_skipped,
             dropped_stale_fhir_sources: dropped,
             score_ge_45_rows: ge_45,
             tier_counts,
@@ -1941,4 +2504,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         tier_counts
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod copy_escape_tests {
+    use super::*;
+
+    #[test]
+    fn pg_copy_decode_preserves_control_characters_for_canon_parity() {
+        let decoded_room = pg_unescape_cow(r"Room\v405").expect("room");
+        assert_eq!(decoded_room.as_ref(), "Room\u{000b}405");
+        let (_, unit_room) =
+            parse_street_and_unit_norm(Some("100 Main St"), Some(decoded_room.as_ref()));
+        assert_eq!(unit_room, "rm405");
+
+        let decoded_pmb = pg_unescape_cow(r"PMB\v18").expect("pmb");
+        assert_eq!(decoded_pmb.as_ref(), "PMB\u{000b}18");
+        assert!(is_mailbox_lines(
+            Some("100 Main St"),
+            Some(decoded_pmb.as_ref())
+        ));
+
+        let decoded_ctrl = pg_unescape(r"A\bB\fC\vD\tE\nF\rG\\H").expect("ctrl");
+        assert_eq!(decoded_ctrl, "A\u{0008}B\u{000c}C\u{000b}D\tE\nF\rG\\H");
+
+        let mut buf = Vec::new();
+        write_pg_escaped(&mut buf, &decoded_ctrl).expect("write");
+        assert_eq!(
+            String::from_utf8(buf).expect("utf8"),
+            r"A\bB\fC\vD\tE\nF\rG\\H"
+        );
+    }
+
+    #[test]
+    fn load_hospitals_supports_two_and_three_column_tsv_with_line2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hospitals.tsv");
+        std::fs::write(&path, "100 Main St\t75001\n100\tRM 620\t75001\n").expect("write");
+        let (by_hash, hashes) = load_hospitals(&path).expect("load_hospitals");
+        let (bk1, _) = normalize_building_key_and_compat_with_line2(
+            Some("100 Main St"),
+            None,
+            Some("75001"),
+            None,
+        );
+        let (bk2, _) = normalize_building_key_and_compat_with_line2(
+            Some("100"),
+            Some("RM 620"),
+            Some("75001"),
+            None,
+        );
+        assert_eq!(bk2.as_deref(), Some("100|RM_620|75001"));
+        let h1 = xxh3_64(bk1.expect("bk1").as_bytes());
+        let h2 = xxh3_64(bk2.expect("bk2").as_bytes());
+        assert!(hashes.contains(&h1) && by_hash.contains_key(&h1));
+        assert!(hashes.contains(&h2) && by_hash.contains_key(&h2));
+    }
 }

@@ -10,9 +10,15 @@ from typing import Any, Iterable, Mapping
 
 from sqlalchemy import text
 
+from api import plan_pricing_projection_contract as contract
 from api import ptg2_geo_projection as geo_projection
 from api.address_source_filter import address_source_filter_sql, parse_min_address_sources
-from api.network_address_scope import scoped_address_parameters, scoped_address_relation_sql
+from api.network_address_scope import (
+    current_network_address_scope,
+    scoped_address_parameters,
+    scoped_address_relation_sql,
+)
+from api.npi_address_score_helpers import _non_overlapping_facility_ownership_sql
 from api.plan_pricing_projection_contract import (
     SCHEMA,
     ZIP5,
@@ -217,50 +223,125 @@ def _binding_code_query(
     )
 
 
-def _assured_addresses_sql(
-    serving: Any, *, candidate_inputs=None, min_address_sources=0, filter_state_score=False
+_OWNERSHIP_PROBE_COLUMNS = ("npi", "address_key", "entity_type", "type")
+
+
+def _pricing_address_relations(
+    candidate_inputs: Any = None,
+    *,
+    use_scoped: bool = False,
+    schema_name: str | None = None,
+) -> tuple[str, str, str, Any]:
+    """Return (address_relation, own_relation, probe_relation, active_scope) for pricing address queries."""
+    if candidate_inputs is not None:
+        rel = candidate_inputs.relation("entity_address_unified")
+        return rel, rel, rel, None
+    active_schema = schema_name or contract.SCHEMA
+    if not use_scoped:
+        rel = table("entity_address_unified")
+        return rel, rel, rel, None
+    scope = current_network_address_scope()
+    unscoped_ref = f"{active_schema}.entity_address_unified"
+    address_relation = scoped_address_relation_sql(unscoped_ref, location_lookup=True)
+    if scope is None:
+        return address_relation, address_relation, address_relation, None
+    own_cols = _OWNERSHIP_PROBE_COLUMNS if scope.legacy_checksums is None else None
+    own_relation = scoped_address_relation_sql(unscoped_ref, location_lookup=True, columns=own_cols)
+    compact = scope.manifest.compact_layout
+    if compact is not None:
+        probe_relation = f'"{compact.base.schema_name}"."{compact.base.table_name}"'
+    else:
+        probe_relation = f'"{scope.manifest.schema_name}".entity_address_unified'
+    return address_relation, own_relation, probe_relation, scope
+
+
+async def scoped_ownership_guard_clause(
+    session: Any,
+    *,
+    alias: str = "addr",
+    candidate_inputs: Any = None,
+    use_scoped: bool = False,
+    schema_name: str | None = None,
 ) -> str:
+    """Return an AND-prefixed facility-ownership guard bound to the exact physical or pinned address relation."""
+    _addr_rel, own_relation, probe_relation, scope = _pricing_address_relations(
+        candidate_inputs, use_scoped=use_scoped, schema_name=schema_name
+    )
+    pinned_cols = getattr(scope.manifest, "address_columns", None) if scope is not None else None
+    if pinned_cols:
+        col_set = set(pinned_cols)
+    elif not hasattr(session, "scalar"):
+        return f"AND {_non_overlapping_facility_ownership_sql(alias, own_relation)}"
+    else:
+        cols = await session.scalar(
+            text(
+                "SELECT array_agg(attname::text) FROM pg_catalog.pg_attribute "
+                "WHERE attrelid = to_regclass(:table_ref) AND attnum > 0 AND NOT attisdropped"
+            ),
+            {"table_ref": probe_relation},
+        )
+        col_set = set(cols) if isinstance(cols, (list, tuple, set, frozenset)) else set()
+    if "entity_type" not in col_set:
+        return ""
+    guard = _non_overlapping_facility_ownership_sql(alias, own_relation, has_inferred_npi=("inferred_npi" in col_set))
+    return f"AND {guard}"
+
+
+_PROJECTED_STATE_SQL = (
+    "CASE WHEN UPPER(BTRIM(COALESCE(addr.state_name, ''))) ~ '^[A-Z]{2}$' THEN UPPER(BTRIM(addr.state_name)) "
+    "WHEN UPPER(BTRIM(COALESCE(addr.state_code, ''))) ~ '^[A-Z]{2}$' THEN UPPER(BTRIM(addr.state_code)) END"
+)
+
+
+def _assured_addresses_sql(
+    serving: Any,
+    *,
+    candidate_inputs=None,
+    min_address_sources=0,
+    filter_state_score=False,
+    ownership_clause: str | None = None,
+) -> str:
+    """Build the assured-addresses CTE with facility-ownership, state-score, and source filters."""
     min_address_sources = parse_min_address_sources({"min_address_sources": min_address_sources})
-    projected_state_sql = """CASE
-                     WHEN UPPER(BTRIM(COALESCE(addr.state_name, ''))) ~ '^[A-Z]{2}$'
-                     THEN UPPER(BTRIM(addr.state_name))
-                     WHEN UPPER(BTRIM(COALESCE(addr.state_code, ''))) ~ '^[A-Z]{2}$'
-                     THEN UPPER(BTRIM(addr.state_code))
-                   END"""
     # Score the actual row, since the same address key can belong to several providers or offices.
     # Retain other states for cross-state ZIP deduplication, as in the published copy.
     score_sql = (
-        f"""AND ({projected_state_sql} IS DISTINCT FROM :address_state
-                    OR COALESCE(addr.confidence_score, 0) >= :min_address_score)"""
+        f"AND ({_PROJECTED_STATE_SQL} IS DISTINCT FROM :address_state "
+        "OR COALESCE(addr.confidence_score, 0) >= :min_address_score)"
         if filter_state_score
         else ""
     )
-    address_relation = table("entity_address_unified")
-    evidence_level_sql = serving._ptg2_geo_evidence_level_sql("addr")
-    if candidate_inputs is not None:
-        address_relation = candidate_inputs.relation("entity_address_unified")
-        evidence_level_sql = geo_projection.evidence_level_from_source_id_sql("addr.geo_evidence_source_id")
-    if min_address_sources and candidate_inputs is None:
-        address_relation = scoped_address_relation_sql(f"{SCHEMA}.entity_address_unified", location_lookup=True)
-    assurance_sql = f"({evidence_level_sql}) IS NOT NULL"
+    use_scoped = candidate_inputs is None and bool(
+        min_address_sources or (filter_state_score and current_network_address_scope() is not None)
+    )
+    address_relation, own_relation, _probe_rel, _scope = _pricing_address_relations(
+        candidate_inputs, use_scoped=use_scoped
+    )
+    evidence_level_sql = (
+        geo_projection.evidence_level_from_source_id_sql("addr.geo_evidence_source_id")
+        if candidate_inputs is not None
+        else serving._ptg2_geo_evidence_level_sql("addr")
+    )
+    effective_ownership_sql = (
+        f"AND {_non_overlapping_facility_ownership_sql('addr', own_relation)}"
+        if ownership_clause is None
+        else ownership_clause
+    )
+    source_filter_sql = f"AND {address_source_filter_sql('addr', min_address_sources)}" if min_address_sources else ""
     return f"""
         WITH source_npis AS MATERIALIZED (
             SELECT UNNEST(CAST(:npis AS bigint[])) AS npi
         ), assured_addresses AS MATERIALIZED (
-            SELECT addr.*,
-                   COALESCE(addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5))
-                       AS projected_zip5,
-                   {projected_state_sql} AS projected_state,
-                   {evidence_level_sql} AS geo_evidence_level
+            SELECT addr.*, COALESCE(addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5)) AS projected_zip5,
+                   {_PROJECTED_STATE_SQL} AS projected_state, {evidence_level_sql} AS geo_evidence_level
               FROM {address_relation} addr
               JOIN source_npis ON source_npis.npi = addr.npi
              WHERE addr.type IN ('practice', 'primary', 'secondary', 'site')
-               AND {assurance_sql}
+               AND ({evidence_level_sql}) IS NOT NULL
+               {effective_ownership_sql}
                {score_sql}
-               {f"AND {address_source_filter_sql('addr', min_address_sources)}" if min_address_sources else ""}
-               AND COALESCE(
-                       addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5)
-                   ) ~ '^[0-9]{{5}}$'
+               {source_filter_sql}
+               AND COALESCE(addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5)) ~ '^[0-9]{{5}}$'
         )
     """
 
@@ -415,7 +496,13 @@ def _provider_selection_sql(serving: Any, *, candidate_inputs=None) -> str:
     """
 
 
-def _provider_rows_sql(*, candidate_inputs=None, min_address_sources=0, filter_state_score=False) -> str:
+def _provider_rows_sql(
+    *,
+    candidate_inputs=None,
+    min_address_sources=0,
+    filter_state_score=False,
+    ownership_clause: str | None = None,
+) -> str:
     from api import ptg2_serving as serving
 
     return "".join(
@@ -425,6 +512,7 @@ def _provider_rows_sql(*, candidate_inputs=None, min_address_sources=0, filter_s
                 candidate_inputs=candidate_inputs,
                 min_address_sources=min_address_sources,
                 filter_state_score=filter_state_score,
+                ownership_clause=ownership_clause,
             ),
             _ranked_addresses_sql(serving),
             _provider_selection_sql(serving, candidate_inputs=candidate_inputs),
@@ -516,11 +604,18 @@ async def projection_provider_rows_for_npis(
 
     normalized_npis = sorted({int(npi) for npi in npis if int(npi) > 0})
     provider_rows_by_npi: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    use_scoped = candidate_inputs is None and bool(
+        min_address_sources or (address_state is not None and current_network_address_scope() is not None)
+    )
+    ownership_clause = await scoped_ownership_guard_clause(
+        session, alias="addr", candidate_inputs=candidate_inputs, use_scoped=use_scoped
+    )
     provider_statement = text(
         _provider_rows_sql(
             candidate_inputs=candidate_inputs,
             min_address_sources=min_address_sources,
             filter_state_score=address_state is not None,
+            ownership_clause=ownership_clause,
         )
     )
     for start in range(0, len(normalized_npis), PROVIDER_BATCH_SIZE):
@@ -536,8 +631,10 @@ async def projection_provider_rows_for_npis(
                 ),
                 "provider_row_limit": MAX_PROVIDER_ROWS_PER_BATCH + 1,
                 **(
-                    scoped_address_parameters({"min_address_sources": min_address_sources})
-                    if min_address_sources
+                    scoped_address_parameters(
+                        {"min_address_sources": min_address_sources} if min_address_sources else {}
+                    )
+                    if use_scoped
                     else {}
                 ),
             },

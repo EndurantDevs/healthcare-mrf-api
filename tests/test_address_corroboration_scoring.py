@@ -394,13 +394,13 @@ def _write_rust_stage_and_fhir_fixtures(tmp_path: Path) -> dict[str, Path]:
     stage.write_text(
         "\n".join(
             [
-                "lk_good\t1003000001\t100 North Parkview Road STE 200\t48104\tpk1\tak1\tprimary\t5\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise",
-                "lk_good_unit\t1003000001\t100 N PKVW RD STE 200\t48104\tpk1\tak1\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tpremise",
-                "lk_other_center\t1003000002\t100 North Parkview Rd\t48104\tpk-other\tak-other\tpractice\t0\t\\N\tMI\t\\N\t\\N\tpremise",
-                "lk_other_ctr\t1003000002\t100 N PKVW RD STE 200\t48104\tpk-other\tak-other-suite\tpractice\t0\t\\N\tMI\t\\N\t\\N\tpremise",
-                "lk_stale\t1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tpractice\t0\t\\N\tMI\t44.7631\t-85.6206\tpremise",
-                "lk_mail\t1003000001\t100 N PKVW RD STE 200\t48104\tpk1\tak1m\tmail\t1\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise",
-                "lk_cz\t1003000001\t100 North Parkview Road STE 200\t48104\tpk1\tak1c\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tcity_zip",
+                "lk_good\t1003000001\t100 North Parkview Road STE 200\t\t48104\tpk1\tak1\tprimary\t5\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise\tindividual",
+                "lk_good_unit\t1003000001\t100 N PKVW RD STE 200\t\t48104\tpk1\tak1\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tpremise\tindividual",
+                "lk_other_center\t1003000002\t100 North Parkview Rd\t\t48104\tpk-other\tak-other\tpractice\t0\t\\N\tMI\t\\N\t\\N\tpremise\tindividual",
+                "lk_other_ctr\t1003000002\t100 N PKVW RD STE 200\t\t48104\tpk-other\tak-other-suite\tpractice\t0\t\\N\tMI\t\\N\t\\N\tpremise\tindividual",
+                "lk_stale\t1003000001\t500 Far Away Rd\t\t49684\tpk2\tak2\tpractice\t0\t\\N\tMI\t44.7631\t-85.6206\tpremise\tindividual",
+                "lk_mail\t1003000001\t100 N PKVW RD STE 200\t\t48104\tpk1\tak1m\tmail\t1\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise\tindividual",
+                "lk_cz\t1003000001\t100 North Parkview Road STE 200\t\t48104\tpk1\tak1c\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tcity_zip\tindividual",
             ]
         )
         + "\n",
@@ -424,16 +424,16 @@ def _write_rust_stage_and_fhir_fixtures(tmp_path: Path) -> dict[str, Path]:
     fhir.write_text(
         "\n".join(
             [
-                "1003000001\t100 North Parkview Road\t48104\tpk1\tak1\tsrc_uhc",
-                "1003000001\t100 N PKVW RD Suite 200\t48104\tpk1\tak1\tsrc_aetna",
+                "1003000001\t100 North Parkview Road\t\t48104\tpk1\tak1\tsrc_uhc",
+                "1003000001\t100 N PKVW RD Suite 200\t\t48104\tpk1\tak1\tsrc_aetna",
                 # Stale HAP source claims lk_stale — dropped because src_hap_new is newer.
-                "1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tsrc_hap_old",
+                "1003000001\t500 Far Away Rd\t\t49684\tpk2\tak2\tsrc_hap_old",
                 # Quarantined source claims lk_stale — dropped.
-                "1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tsrc_quar",
+                "1003000001\t500 Far Away Rd\t\t49684\tpk2\tak2\tsrc_quar",
                 # Active HAP + duplicate tmhp.com both claim lk_good -> tmhp collapses to 1 HCSC.
-                "1003000001\t100 North Parkview Road\t48104\tpk1\tak1\tsrc_hap_new",
-                "1003000001\t100 North Parkview Road\t48104\tpk1\tak1\tsrc_tx_1",
-                "1003000001\t100 North Parkview Road\t48104\tpk1\tak1\tsrc_tx_2",
+                "1003000001\t100 North Parkview Road\t\t48104\tpk1\tak1\tsrc_hap_new",
+                "1003000001\t100 North Parkview Road\t\t48104\tpk1\tak1\tsrc_tx_1",
+                "1003000001\t100 North Parkview Road\t\t48104\tpk1\tak1\tsrc_tx_2",
             ]
         )
         + "\n",
@@ -451,14 +451,14 @@ def _write_rust_mrf_and_hospital_fixtures(tmp_path: Path) -> dict[str, Path]:
         "\n".join(
             [
                 # 3 cloned Humana HIOS entries -> collapse to 1 HUMANA.
-                "1003000001\t100 N PKVW RD\t48104\tak1\t15980\tHumana\thttps://humana.example/providers.json",
-                "1003000001\t100 N PKVW RD\t48104\tak1\t17808\t17808\thttps://humana.example/providers.json",
-                "1003000001\t100 N PKVW RD\t48104\tak1\t41809\t41809\t",
+                "1003000001\t100 N PKVW RD\t\t48104\tak1\t15980\tHumana\thttps://humana.example/providers.json",
+                "1003000001\t100 N PKVW RD\t\t48104\tak1\t17808\t17808\thttps://humana.example/providers.json",
+                "1003000001\t100 N PKVW RD\t\t48104\tak1\t41809\t41809\t",
                 # 2 HIOS entries sharing one directory host -> collapse to 1 HOST:directory.example.
-                "1003000001\t100 N PKVW RD\t48104\tak1\t17859\t17859\thttps://directory.example/cms/2026/p.json",
-                "1003000001\t100 N PKVW RD\t48104\tak1\t26075\t26075\thttps://directory.example/cms/2026/p.json",
+                "1003000001\t100 N PKVW RD\t\t48104\tak1\t17859\t17859\thttps://directory.example/cms/2026/p.json",
+                "1003000001\t100 N PKVW RD\t\t48104\tak1\t26075\t26075\thttps://directory.example/cms/2026/p.json",
                 # UHC stale MRF row on lk_stale -> suppressed because UHC is in FHIR for this NPI.
-                "1003000001\t500 Far Away Rd\t49684\tak2\t99999\tUnitedHealthcare\thttps://uhc.com/mrf.json",
+                "1003000001\t500 Far Away Rd\t\t49684\tak2\t99999\tUnitedHealthcare\thttps://uhc.com/mrf.json",
             ]
         )
         + "\n",
@@ -516,7 +516,8 @@ def _assert_rust_python_parity(
     credits_out: Path,
 ) -> None:
     report_by_field = json.loads(stats_out.read_text(encoding="utf-8"))
-    assert report_by_field["building_identity_version"] == 3
+    assert report_by_field["building_identity_version"] == 4
+    assert report_by_field["canon_ruleset_version"] == 9
     assert "src_hap_old" in report_by_field["dropped_stale_fhir_sources"]
     assert "src_quar" in report_by_field["dropped_stale_fhir_sources"]
     fhir_rel_by_parent = {
@@ -570,14 +571,32 @@ def _assert_rust_python_parity(
 
 
 def test_scores_from_a_scorer_built_for_another_formula_are_refused():
-    rust_runner._require_scoring_version({"scoring_version": scoring.SCORING_VERSION}, Path("scorer"))
-    for stale_report in ({"scoring_version": scoring.SCORING_VERSION - 1}, {}):
-        with pytest.raises(RuntimeError, match=f"expected {scoring.SCORING_VERSION}. Rebuild the Rust scorer"):
+    valid_report_map = {
+        "scoring_version": scoring.SCORING_VERSION,
+        "building_identity_version": 4,
+        "canon_ruleset_version": 9,
+    }
+    rust_runner._require_scoring_version(valid_report_map, Path("scorer"))
+    for stale_report in (
+        {**valid_report_map, "scoring_version": scoring.SCORING_VERSION - 1},
+        {**valid_report_map, "building_identity_version": 3},
+        {**valid_report_map, "canon_ruleset_version": 8},
+        {},
+    ):
+        with pytest.raises(RuntimeError, match="Rebuild the Rust scorer"):
             rust_runner._require_scoring_version(stale_report, Path("scorer"))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["exit 1", "echo 1", "printf 'address-corroboration/4\\nextra\\n'"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "exit 1",
+        "echo 1",
+        "printf 'address-corroboration/4\\n'",
+        "printf 'address-corroboration/5\\nextra\\n'",
+    ],
+)
 async def test_incompatible_scorer_refused_before_export(tmp_path, monkeypatch, reply):
     binary = tmp_path / "scorer"
     binary.write_text(f"#!/bin/sh\n{reply}\n")

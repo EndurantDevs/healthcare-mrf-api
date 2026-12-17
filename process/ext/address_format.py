@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import dataclass
 
 from process.ext.address_format_constants import (
     _AMBIGUOUS_UNIT_WORDS,
@@ -30,6 +31,8 @@ from process.ext.address_format_constants import (
     _US_ZIP9_RE,
     ADDRESS_UNIT_PREFIX_DISPLAY,
     DISPLAY_CONTAINER_UNIT_PREFIXES,
+    DISPLAY_KEPT_UNIT_PREFIXES,
+    DISPLAY_MAILBOX_UNIT_PREFIXES,
     DISPLAY_TENANT_UNIT_PREFIXES,
     PUB28_STREET_SUFFIX_MAP,
     _display_street_suffix,
@@ -217,7 +220,7 @@ def _display_tail_unit(
     source_tail = _DISPLAY_UNIT_TAIL_RE.search(padded, start)
     for prefix, display_prefix in _UNIT_PREFIX_DISPLAY:
         if unit_key == prefix or (unit_key.startswith(prefix) and len(unit_key) > len(prefix)):
-            is_kept_class = prefix in DISPLAY_TENANT_UNIT_PREFIXES or prefix in DISPLAY_CONTAINER_UNIT_PREFIXES
+            is_kept_class = prefix in DISPLAY_KEPT_UNIT_PREFIXES
             if is_kept_class and source_tail is None and ("/" in padded[start:] or "&" in padded[start:]):
                 return None
             raw_unit_value = unit_key[len(prefix) :]
@@ -306,18 +309,25 @@ def _render_component_text(
 def _filter_display_units(
     unit_items: list[tuple[str, str]],
     *,
-    should_strip_containers: bool,
+    should_strip_containers: bool = False,
 ) -> list[str]:
-    """Keep tenant units, keep containers only when unpaired, and strip noise subpremises."""
-    should_drop_containers = should_strip_containers or any(
-        prefix in DISPLAY_TENANT_UNIT_PREFIXES for prefix, _ in unit_items
-    )
+    """Keep tenant, container, and PMB subpremises while stripping floor/wing/dept/mail-stop noise."""
     return [
         display
         for prefix, display in unit_items
-        if prefix in DISPLAY_TENANT_UNIT_PREFIXES
-        or (not should_drop_containers and prefix in DISPLAY_CONTAINER_UNIT_PREFIXES)
+        if prefix in DISPLAY_KEPT_UNIT_PREFIXES
+        and not (should_strip_containers and prefix in DISPLAY_CONTAINER_UNIT_PREFIXES)
     ]
+
+
+@dataclass(frozen=True)
+class _DisplayLineFlags:
+    """Line-level subpremise stripping and split-route preservation flags for V9 display."""
+
+    should_strip_containers: bool = False
+    should_preserve_streetless: bool = False
+    should_allow_rm_unit: bool = True
+    should_allow_hash_unit: bool = True
 
 
 def _humanize_address_component(
@@ -325,8 +335,7 @@ def _humanize_address_component(
     *,
     is_line_one: bool,
     is_us_style: bool,
-    should_strip_containers: bool = False,
-    should_preserve_streetless: bool = False,
+    flags: _DisplayLineFlags = _DisplayLineFlags(),
 ) -> str | None:
     """Humanize one address line and its canonical tail units."""
     if is_us_style:
@@ -338,16 +347,25 @@ def _humanize_address_component(
         if unit_tail is None:
             break
         street_value, prefix, unit_display = unit_tail
+        if prefix == "rm" and not flags.should_allow_rm_unit and street_value is None:
+            break
+        if (
+            prefix == "ste"
+            and not flags.should_allow_hash_unit
+            and street_value is None
+            and cleaned.lstrip(" \t\r\n\x0b\x0c/").startswith("#")
+        ):
+            break
         if street_value == cleaned:
             break
         unit_items.insert(0, (prefix, unit_display))
         cleaned = street_value
         if cleaned is None:
             break
-    kept_units = _filter_display_units(unit_items, should_strip_containers=should_strip_containers)
+    kept_units = _filter_display_units(unit_items, should_strip_containers=flags.should_strip_containers)
     if not is_line_one:
         if cleaned is None and unit_items:
-            if should_preserve_streetless:
+            if flags.should_preserve_streetless:
                 return ", ".join(display for _, display in unit_items) or None
             return ", ".join(kept_units) or None
         cleaned = original_cleaned
@@ -376,8 +394,7 @@ def _humanize_component(
     *,
     component_kind: str,
     is_us_style: bool,
-    should_strip_containers: bool = False,
-    should_preserve_streetless: bool = False,
+    flags: _DisplayLineFlags = _DisplayLineFlags(),
 ) -> str | None:
     """Humanize one structured component without importing display labels."""
     cleaned = _clean_component(component_value)
@@ -396,8 +413,7 @@ def _humanize_component(
             cleaned,
             is_line_one=component_kind == "line1",
             is_us_style=is_us_style,
-            should_strip_containers=should_strip_containers,
-            should_preserve_streetless=should_preserve_streetless,
+            flags=flags,
         )
     if component_kind == "postal":
         return cleaned.upper()
@@ -461,22 +477,45 @@ def render_formatted_address_v1(
     return _bounded_display(rendered)
 
 
+_LEADING_ABBREV_RM_RE = re.compile(r"^rm(?:\.?[-:/#\s0-9]|$)")
+
+
 def _v2_line_cleanup_flags(
     first_line: str | None,
     second_line: str | None,
     *,
     is_us_style: bool,
-) -> tuple[bool, bool]:
-    """Compute container-stripping and streetless/PO-Box preservation flags for US V2 formatting."""
+) -> _DisplayLineFlags:
+    """Compute streetless preservation and split-route RM/# display guards for V9."""
     if not is_us_style:
-        return False, False
-    from process.ext.address_canon import street_norm, unit_norm
+        return _DisplayLineFlags()
+    from process.ext.address_canon import street_norm
+    from process.ext.address_canon_v7 import (
+        _is_compound_route_slash_prefix,
+        _is_guarded_route_hash_prefix,
+        can_peel_rm_prefix_v9,
+        fold_address_text,
+    )
 
-    combined_unit = unit_norm(first_line, second_line)
     combined_street = street_norm(first_line, second_line) or ""
-    should_strip_containers = any(combined_unit.startswith(prefix) for prefix in DISPLAY_TENANT_UNIT_PREFIXES)
     should_preserve_streetless = not combined_street or combined_street.startswith("pobox")
-    return should_strip_containers, should_preserve_streetless
+    l1_low = fold_address_text(first_line)
+    l2_low = fold_address_text(second_line).strip()
+    l2_lead_sep = l2_low[0] if l2_low[:1] in ("/", "&") else ""
+    l2_after_sep = l2_low[1:].lstrip() if l2_lead_sep else l2_low
+    rm_prefix = f"{l1_low}{l2_lead_sep}"
+    should_allow_line2_rm = not (
+        not can_peel_rm_prefix_v9(rm_prefix) and bool(_LEADING_ABBREV_RM_RE.match(l2_after_sep))
+    )
+    should_allow_line2_hash = not (
+        _is_guarded_route_hash_prefix(l1_low) or (bool(l2_lead_sep) and _is_compound_route_slash_prefix(rm_prefix))
+    )
+    return _DisplayLineFlags(
+        should_strip_containers=False,
+        should_preserve_streetless=should_preserve_streetless,
+        should_allow_rm_unit=should_allow_line2_rm,
+        should_allow_hash_unit=should_allow_line2_hash,
+    )
 
 
 def render_formatted_address_v2(
@@ -492,7 +531,7 @@ def render_formatted_address_v2(
     cleaned_country = _clean_component(country_code)
     country_key = _country_key(cleaned_country)
     is_us_style = cleaned_country is None or country_key in _DEFAULT_US_COUNTRIES
-    should_strip_containers, should_preserve_streetless = _v2_line_cleanup_flags(
+    line_flags = _v2_line_cleanup_flags(
         first_line,
         second_line,
         is_us_style=is_us_style,
@@ -501,7 +540,7 @@ def render_formatted_address_v2(
         first_line,
         component_kind="line1",
         is_us_style=is_us_style,
-        should_strip_containers=should_strip_containers,
+        flags=_DisplayLineFlags(should_strip_containers=line_flags.should_strip_containers),
     )
     line_two = _display_second_line_v2(
         line_one,
@@ -509,8 +548,7 @@ def render_formatted_address_v2(
             second_line,
             component_kind="line2",
             is_us_style=is_us_style,
-            should_strip_containers=should_strip_containers,
-            should_preserve_streetless=should_preserve_streetless,
+            flags=line_flags,
         ),
         source_line_one=first_line,
         source_line_two=second_line,

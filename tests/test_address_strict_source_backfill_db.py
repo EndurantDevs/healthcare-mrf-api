@@ -438,13 +438,14 @@ async def test_evidence_gated_backfill_accepts_partial_index_cms_npd_source():
             second_line="Ste 120",
             strict_source_bits=0,
         )
-        for loc_key, addr_key in (("ev-backfill-src", source_key), ("ev-backfill-tgt", target_key)):
-            await _insert_visible_address(
-                probe_schema,
-                location_key=loc_key,
-                npi=1234567893,
-                address_key=addr_key,
-            )
+        for npi_value in (1234567893, 1111111112):
+            for suffix, addr_key in (("src", source_key), ("tgt", target_key)):
+                await _insert_visible_address(
+                    probe_schema,
+                    location_key=f"ev-backfill-{suffix}-{npi_value}",
+                    npi=npi_value,
+                    address_key=addr_key,
+                )
         shadow = await run_numeric_grid_alias(
             mode="shadow",
             schema=probe_schema,

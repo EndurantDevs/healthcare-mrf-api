@@ -11,6 +11,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -26,6 +27,7 @@ from api.network_address_scope import (
     scoped_address_parameters,
     scoped_address_relation_sql,
 )
+from api.npi_address_score_helpers import _non_overlapping_facility_ownership_sql
 from api.provider_directory_dataset_sql import named_source_data_sql
 from api.provider_profile_snapshot import provider_read_savepoint
 from api.provider_search_sql import ProviderPageSource
@@ -141,7 +143,7 @@ phone_candidates_unranked AS MATERIALIZED (
     SELECT candidate.provider_npi, candidate.address_key,
            BOOL_OR(candidate.provider_directory_matched) AS provider_directory_matched,
            MAX(candidate.source_count) AS source_count
-      FROM phone_candidate_rows AS candidate
+      FROM phone_candidate_rows AS candidate{candidate_filter_clause}
   GROUP BY candidate.provider_npi, candidate.address_key
 ), phone_candidate_best_addresses AS MATERIALIZED (
     SELECT DISTINCT ON (candidate.provider_npi)
@@ -232,14 +234,22 @@ def _phone_address_qualifier_sql(
     min_address_sources: int,
     min_address_score: int,
     is_score_explicit: bool,
+    *,
+    address_table_sql: str | None = None,
+    has_entity_type: bool = True,
+    has_inferred_npi: bool = True,
 ) -> str:
-    """Return combined source-count and address-score SQL predicates for phone lookups."""
+    """Return combined source-count, address-score, and facility-ownership predicates for phone lookups."""
     parts = [address_source_filter_sql(alias, min_address_sources)] if min_address_sources else []
     if min_address_score:
         parts.append(
             address_score_filter_sql(
                 alias, min_address_score, explicit=is_score_explicit, allow_null=not is_score_explicit
             )
+        )
+    if address_table_sql and _is_unified_address_table(address_table_sql) and has_entity_type:
+        parts.append(
+            _non_overlapping_facility_ownership_sql(alias, address_table_sql, has_inferred_npi=has_inferred_npi)
         )
     return " AND ".join(parts)
 
@@ -252,9 +262,11 @@ def _split_unified_phone_candidate_rows_sql(
     *,
     schema: str = "mrf",
     has_member_record_ids: bool = True,
+    has_inferred_npi: bool = True,
 ) -> str:
     """Use separate phone_number and telephone_number digit indexes via disjoint UNION ALL arms."""
     qualifier_clause = f"\n       AND {qualifier_sql}" if qualifier_sql else ""
+    npi_expr = "COALESCE(phone_address.npi, phone_address.inferred_npi)" if has_inferred_npi else "phone_address.npi"
     overlay_arm_sql = _provider_directory_phone_overlay_arm_sql(
         schema,
         has_member_record_ids=has_member_record_ids,
@@ -263,7 +275,7 @@ def _split_unified_phone_candidate_rows_sql(
     return f"""
 phone_candidate_rows AS MATERIALIZED (
     SELECT DISTINCT
-           COALESCE(phone_address.npi, phone_address.inferred_npi)::bigint AS provider_npi,
+           {npi_expr}::bigint AS provider_npi,
            phone_address.address_key,
            false AS provider_directory_matched,
            NULL::varchar AS source_id,
@@ -272,11 +284,11 @@ phone_candidate_rows AS MATERIALIZED (
       FROM {address_table_sql} AS phone_address
      WHERE phone_address.type IN ({service_types})
        AND phone_address.address_key IS NOT NULL
-       AND COALESCE(phone_address.npi, phone_address.inferred_npi) IS NOT NULL
+       AND {npi_expr} IS NOT NULL
        AND phone_address.phone_number = :phone_digits{qualifier_clause}
     UNION ALL
     SELECT DISTINCT
-           COALESCE(phone_address.npi, phone_address.inferred_npi)::bigint AS provider_npi,
+           {npi_expr}::bigint AS provider_npi,
            phone_address.address_key,
            false AS provider_directory_matched,
            NULL::varchar AS source_id,
@@ -291,12 +303,106 @@ phone_candidate_rows AS MATERIALIZED (
           OFFSET 0
       ) AS phone_address
      WHERE phone_address.address_key IS NOT NULL
-       AND COALESCE(phone_address.npi, phone_address.inferred_npi) IS NOT NULL
+       AND {npi_expr} IS NOT NULL
        AND (phone_address.phone_number IS NULL OR phone_address.phone_number = ''){qualifier_clause}
     UNION ALL
 {overlay_arm_sql}
 )
 """
+
+
+@dataclass(frozen=True)
+class _PhoneCandidatesOptions:
+    """Configuration for building unified phone-candidate CTEs."""
+
+    is_bounded: bool = True
+    editions: Any = ()
+    min_address_sources: int = 0
+    min_address_score: int = 0
+    min_address_score_explicit: bool = False
+    has_member_record_ids: bool = True
+    schema: str = "mrf"
+    has_entity_type: bool = True
+    has_inferred_npi: bool = True
+
+
+def _phone_overlay_eligibility_clauses(
+    address_table_sql: str,
+    service_types: str,
+    qual_npi_expr: str,
+    qualifying_sql: str,
+    *,
+    has_threshold: bool,
+) -> tuple[str, str]:
+    """Return overlay arm and unranked-candidate eligibility SQL preserving raw zero-threshold overlay evidence."""
+    qualifying_and = f" AND {qualifying_sql}" if qualifying_sql else ""
+    if has_threshold:
+        return (
+            f" WHERE EXISTS (SELECT 1 FROM {address_table_sql} qualifying_address "
+            f"WHERE qualifying_address.type IN ({service_types}) "
+            f"AND {qual_npi_expr} = overlay.npi "
+            f"AND qualifying_address.address_key = overlay.address_key{qualifying_and})",
+            "",
+        )
+    return (
+        "",
+        f"\n     WHERE (NOT candidate.provider_directory_matched "
+        f"OR EXISTS (SELECT 1 FROM {address_table_sql} qualifying_address "
+        f"WHERE qualifying_address.type IN ({service_types}) "
+        f"AND {qual_npi_expr} = candidate.provider_npi "
+        f"AND qualifying_address.address_key = candidate.address_key{qualifying_and}))",
+    )
+
+
+def _build_address_phone_candidates_cte(
+    address_table_sql: str,
+    options: _PhoneCandidatesOptions,
+) -> str | None:
+    """Return indexed phone candidates, including current directory evidence."""
+    if not _is_unified_address_table(address_table_sql) or is_scoped_address_relation(address_table_sql):
+        return None
+    qualifier_args = (options.min_address_sources, options.min_address_score, options.min_address_score_explicit)
+    qualifier_options_map = {
+        "address_table_sql": address_table_sql,
+        "has_entity_type": options.has_entity_type,
+        "has_inferred_npi": options.has_inferred_npi,
+    }
+    direct_qualifier = _phone_address_qualifier_sql("phone_address", *qualifier_args, **qualifier_options_map)
+    service_types = ", ".join(f"'{location_type}'" for location_type in GEO_SERVICE_LOCATION_TYPES)
+    qualifying_sql = _phone_address_qualifier_sql("qualifying_address", *qualifier_args, **qualifier_options_map)
+    qual_npi_expr = (
+        "COALESCE(qualifying_address.npi, qualifying_address.inferred_npi)"
+        if options.has_inferred_npi
+        else "qualifying_address.npi"
+    )
+    overlay_exists_sql, candidate_filter_clause = _phone_overlay_eligibility_clauses(
+        address_table_sql,
+        service_types,
+        qual_npi_expr,
+        qualifying_sql,
+        has_threshold=bool(options.min_address_sources or options.min_address_score),
+    )
+    phone_candidate_rows_cte = _split_unified_phone_candidate_rows_sql(
+        address_table_sql,
+        service_types,
+        direct_qualifier,
+        overlay_exists_sql,
+        schema=options.schema,
+        has_member_record_ids=options.has_member_record_ids,
+        has_inferred_npi=options.has_inferred_npi,
+    )
+    directory_ctes = _current_provider_directory_phone_ctes_sql(
+        options.schema, has_member_record_ids=options.has_member_record_ids
+    ).strip()
+    ranked_ctes = _RANKED_PHONE_CANDIDATE_CTES.format(
+        candidate_filter_clause=candidate_filter_clause,
+        candidate_limit_clause="LIMIT :candidate_limit" if options.is_bounded else "",
+    ).strip()
+    return named_source_data_sql(
+        ",\n".join((directory_ctes, phone_candidate_rows_cte.strip(), ranked_ctes)),
+        options.schema,
+        options.editions,
+    )
 
 
 def _address_phone_candidates_cte(
@@ -311,47 +417,17 @@ def _address_phone_candidates_cte(
     schema: str = "mrf",
 ) -> str | None:
     """Return indexed phone candidates, including current directory evidence."""
-
-    if not _is_unified_address_table(address_table_sql) or is_scoped_address_relation(address_table_sql):
-        return None
-    direct_qualifier = _phone_address_qualifier_sql(
-        "phone_address", min_address_sources, min_address_score, min_address_score_explicit
-    )
-    service_types = ", ".join(f"'{location_type}'" for location_type in GEO_SERVICE_LOCATION_TYPES)
-    qualifying_sql = _phone_address_qualifier_sql(
-        "qualifying_address", min_address_sources, min_address_score, min_address_score_explicit
-    )
-    overlay_exists_sql = (
-        f" WHERE EXISTS (SELECT 1 FROM {address_table_sql} qualifying_address "
-        f"WHERE qualifying_address.type IN ({service_types}) "
-        "AND COALESCE(qualifying_address.npi, qualifying_address.inferred_npi) = overlay.npi "
-        "AND qualifying_address.address_key = overlay.address_key "
-        f"AND {qualifying_sql})"
-        if qualifying_sql
-        else ""
-    )
-    phone_candidate_rows_cte = _split_unified_phone_candidate_rows_sql(
+    return _build_address_phone_candidates_cte(
         address_table_sql,
-        service_types,
-        direct_qualifier,
-        overlay_exists_sql,
-        schema=schema,
-        has_member_record_ids=has_member_record_ids,
-    )
-    candidate_limit_clause = "LIMIT :candidate_limit" if is_bounded else ""
-    return named_source_data_sql(
-        ",\n".join(
-            (
-                _current_provider_directory_phone_ctes_sql(
-                    schema,
-                    has_member_record_ids=has_member_record_ids,
-                ).strip(),
-                phone_candidate_rows_cte.strip(),
-                _RANKED_PHONE_CANDIDATE_CTES.format(candidate_limit_clause=candidate_limit_clause).strip(),
-            )
+        _PhoneCandidatesOptions(
+            is_bounded=is_bounded,
+            editions=editions,
+            min_address_sources=min_address_sources,
+            min_address_score=min_address_score,
+            min_address_score_explicit=min_address_score_explicit,
+            has_member_record_ids=has_member_record_ids,
+            schema=schema,
         ),
-        schema,
-        editions,
     )
 
 
@@ -362,10 +438,37 @@ def resolve_phone_candidates_filter(
     is_bounded: bool = True,
 ) -> tuple[str | None, str, str | None]:
     """Return phone CTE, join clause, or fallback filter for provider list queries."""
-    phone_candidates_cte = _address_phone_candidates_cte(address_table_sql, is_bounded=is_bounded, **options_by_name)
+    phone_candidates_cte = _build_address_phone_candidates_cte(
+        address_table_sql,
+        _PhoneCandidatesOptions(is_bounded=is_bounded, **options_by_name),
+    )
     if phone_candidates_cte:
-        return phone_candidates_cte, _address_phone_candidates_join("c"), None
-    return None, "", _address_phone_digits_filter("c", address_table_sql)
+        has_inferred = bool(options_by_name.get("has_inferred_npi", True))
+        has_entity_type = bool(options_by_name.get("has_entity_type", True))
+        return (
+            phone_candidates_cte,
+            _address_phone_candidates_join(
+                "c",
+                None if has_inferred else "c.npi",
+                address_table_sql=address_table_sql,
+                has_entity_type=has_entity_type and not options_by_name.get("min_address_score"),
+                has_inferred_npi=has_inferred,
+            ),
+            None,
+        )
+    fallback_filter = _address_phone_digits_filter("c", address_table_sql)
+    if (
+        _is_unified_address_table(address_table_sql)
+        and bool(options_by_name.get("has_entity_type", True))
+        and not options_by_name.get("min_address_score")
+    ):
+        ownership = _non_overlapping_facility_ownership_sql(
+            "c",
+            address_table_sql,
+            has_inferred_npi=bool(options_by_name.get("has_inferred_npi", True)),
+        )
+        fallback_filter = f"({fallback_filter}) AND ({ownership})"
+    return None, "", fallback_filter
 
 
 def _address_phone_candidates_lateral_from(
@@ -374,6 +477,9 @@ def _address_phone_candidates_lateral_from(
     min_address_sources: int = 0,
     min_address_score: int = 0,
     min_address_score_explicit: bool = False,
+    *,
+    has_entity_type: bool = True,
+    has_inferred_npi: bool = True,
 ) -> str:
     exact_phone = _address_phone_digits_filter("candidate_address", address_table_sql)
     service_location = _provider_list_address_type_clause(
@@ -381,16 +487,21 @@ def _address_phone_candidates_lateral_from(
         address_table_sql,
         include_service_locations=True,
     )
-    source_filter = (
-        f" AND {address_source_filter_sql('candidate_address', min_address_sources)}" if min_address_sources else ""
+    qualifier_sql = _phone_address_qualifier_sql(
+        "candidate_address",
+        min_address_sources,
+        min_address_score,
+        min_address_score_explicit,
+        address_table_sql=address_table_sql,
+        has_entity_type=has_entity_type,
+        has_inferred_npi=has_inferred_npi,
     )
-    if min_address_score:
-        source_filter += " AND " + address_score_filter_sql(
-            "candidate_address",
-            min_address_score,
-            explicit=min_address_score_explicit,
-            allow_null=not min_address_score_explicit,
-        )
+    source_filter = f" AND {qualifier_sql}" if qualifier_sql else ""
+    cand_npi_expr = (
+        "COALESCE(candidate_address.npi, candidate_address.inferred_npi)"
+        if has_inferred_npi
+        else "candidate_address.npi"
+    )
     return f"""
           FROM phone_candidates AS phone_match
      LEFT JOIN phone_provider_directory_evidence AS phone_evidence
@@ -399,7 +510,7 @@ def _address_phone_candidates_lateral_from(
                SELECT candidate_address.*
                  FROM {address_table_sql} AS candidate_address
                 WHERE candidate_address.address_key = phone_match.address_key
-                  AND COALESCE(candidate_address.npi, candidate_address.inferred_npi) = phone_match.provider_npi
+                  AND {cand_npi_expr} = phone_match.provider_npi
                   AND {service_location}{source_filter}
              ORDER BY ({exact_phone}) DESC,
                       candidate_address.source_count DESC NULLS LAST,
@@ -412,12 +523,21 @@ def _address_phone_candidates_lateral_from(
 def _address_phone_candidates_join(
     alias: str,
     provider_npi_sql: str | None = None,
+    *,
+    address_table_sql: str | None = None,
+    has_entity_type: bool = False,
+    has_inferred_npi: bool = True,
 ) -> str:
     provider_npi = provider_npi_sql or f"COALESCE({alias}.npi, {alias}.inferred_npi)"
+    ownership = (
+        f"\n           AND {_non_overlapping_facility_ownership_sql(alias, address_table_sql, has_inferred_npi=has_inferred_npi)}"
+        if address_table_sql and _is_unified_address_table(address_table_sql) and has_entity_type
+        else ""
+    )
     return f"""
           JOIN phone_candidates AS phone_match
             ON phone_match.provider_npi = {provider_npi}
-           AND phone_match.address_key = {alias}.address_key
+           AND phone_match.address_key = {alias}.address_key{ownership}
     """
 
 
@@ -744,7 +864,9 @@ _PLAN_NETWORK_PREFIX_BLOCKED_FILTERS = (
 _ADDRESS_TYPE_PREFIX_CLAUSE = re.compile(r"^c\.type\s+(?:=\s*'primary'|IN\s*\([^)]*\))$")
 
 
-def _provider_plan_network_prefix_page(address_table_sql, filters, clauses, page_end, *, is_plain):
+def _provider_plan_network_prefix_page(
+    address_table_sql, filters, clauses, page_end, *, is_plain, has_inferred_npi: bool = True
+):
     """Fill a small plan-network NPI page from the coalesced_npi prefix before GIN fallback."""
     if (
         not is_plain
@@ -757,16 +879,17 @@ def _provider_plan_network_prefix_page(address_table_sql, filters, clauses, page
         return None
     address_type_clause = clauses[0]
     match_predicates = " AND ".join(f"({clause})" for clause in clauses[1:])
+    npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
 
     def _wrap_plan_network_page(full_page_sql):
         # Every NPI strictly below max_npi had all of its address rows inspected in the prefix.
         return f"""
         WITH prefix_scan AS MATERIALIZED (
-            SELECT COALESCE(c.npi, c.inferred_npi) AS effective_npi,
+            SELECT {npi_expr} AS effective_npi,
                    ({match_predicates}) AS matched
               FROM {address_table_sql} AS c
-             WHERE {address_type_clause} AND COALESCE(c.npi, c.inferred_npi) IS NOT NULL
-             ORDER BY COALESCE(c.npi, c.inferred_npi)
+             WHERE {address_type_clause} AND {npi_expr} IS NOT NULL
+             ORDER BY {npi_expr}
              LIMIT {_PLAN_NETWORK_PREFIX_LIMIT}
         ), prefix_bounds AS (
             SELECT MAX(effective_npi) AS max_npi, COUNT(*) < {_PLAN_NETWORK_PREFIX_LIMIT} AS exhausted
@@ -791,16 +914,29 @@ def _provider_plan_network_prefix_page(address_table_sql, filters, clauses, page
 
 
 def _provider_plain_network_page(
-    scope, filters, clauses, schema, page_end, *, is_plain, taxonomy_page=("", None), address_source=None
+    scope,
+    filters,
+    clauses,
+    schema,
+    page_end,
+    *,
+    is_plain,
+    taxonomy_page=("", None),
+    address_source=None,
 ):
     """Plan a compact city page, a small-selection page or a bounded NPI page for native provider reads."""
     if not is_plain:
         return None
+    has_inferred_npi = True
+    if isinstance(address_source, tuple):
+        address_source, has_inferred_npi = address_source
     if scope is None or not scope.is_compact_network_selection or not scope.manifest.supports_location_lookup:
         if taxonomy_page[0] or address_source is None:
             return None
         table_sql = address_source.split(" as c", 1)[0].strip()
-        wrap_plan = _provider_plan_network_prefix_page(table_sql, filters, clauses, page_end, is_plain=True)
+        wrap_plan = _provider_plan_network_prefix_page(
+            table_sql, filters, clauses, page_end, is_plain=True, has_inferred_npi=has_inferred_npi
+        )
         return (None, None, wrap_plan, address_source) if wrap_plan is not None else None
     indexed = scoped_address_relation_sql(f"{schema}.{EntityAddressUnified.__tablename__}", location_lookup=True)
     compact_page = _provider_compact_page(scope, filters, clauses, indexed, page_end, taxonomy_page[0])
@@ -895,6 +1031,7 @@ def _provider_registry_page_cte(
     *,
     zip_table: str | None,
     has_additional_constraints: bool,
+    has_inferred_npi: bool = True,
 ) -> str:
     """Limit ordinary ZIP organization registry lookups to eligible offices."""
     narrow_zip_search = (
@@ -911,10 +1048,11 @@ def _provider_registry_page_cte(
         and filters.get("city")
         and filters.get("state")
     ):
+        zip_npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
         # A correlated lookup keeps broad names from driving a nationwide office search.
         return f"""
         zip_npis AS MATERIALIZED (
-            SELECT DISTINCT COALESCE(c.npi, c.inferred_npi) AS npi
+            SELECT DISTINCT {zip_npi_expr} AS npi
               FROM {zip_table} AS c
              WHERE {" and ".join(address_clauses)}
         ), filtered_npi AS MATERIALIZED (
@@ -935,8 +1073,8 @@ def _provider_registry_page_cte(
 """
 
 
-def _address_npi_filter(alias: str, address_table_sql: str) -> str:
-    if _is_unified_address_table(address_table_sql):
+def _address_npi_filter(alias: str, address_table_sql: str, *, has_inferred_npi: bool = True) -> str:
+    if _is_unified_address_table(address_table_sql) and has_inferred_npi:
         return f"COALESCE({alias}.npi, {alias}.inferred_npi) = :npi_filter"
     return f"{alias}.npi = :npi_filter"
 
@@ -1024,12 +1162,18 @@ async def _bounded_provider_list_count(count, *, session, has_reader: bool, time
         _NPI_COUNT_READ_SCOPE.reset(token)
 
 
-def _provider_list_total_statement(address_model, *, has_insurance=False, city=None, state=None):
+def _provider_list_total_statement(
+    address_model, *, has_insurance=False, city=None, state=None, has_inferred_npi: bool = True
+):
     """Count distinct unified providers or the legacy one-row-per-NPI primary heap."""
     address_table = address_model.__table__
     provider_npi = address_table.c.npi
     if address_model is EntityAddressUnified:
-        provider_npi = func.coalesce(address_table.c.npi, address_table.c.inferred_npi)
+        provider_npi = (
+            func.coalesce(address_table.c.npi, address_table.c.inferred_npi)
+            if has_inferred_npi
+            else address_table.c.npi
+        )
         is_serving_type = address_table.c.type.in_(GEO_SERVICE_LOCATION_TYPES)
     else:
         is_serving_type = address_table.c.type == "primary"

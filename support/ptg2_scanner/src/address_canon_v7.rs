@@ -5,7 +5,7 @@ use super::{
     street_token_is_suffix, tables, unit_prefix, Pub28Tables, UnitMatch,
 };
 
-pub(super) fn fold_address_text(raw: &str) -> String {
+pub(crate) fn fold_address_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         out.push(fold_char(ch));
@@ -24,12 +24,12 @@ fn fold_char(ch: char) -> char {
         'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
         'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => 'u',
         'Ý' | 'ý' | 'ÿ' => 'y',
-        '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{fe58}' | '\u{fe63}' | '\u{ff0d}' => '-',
         '\u{2018}' | '\u{2019}' => '\'',
         '\u{00a0}' | '\u{202f}' | '\u{2009}' | '\u{200a}' | '\u{2007}' | '\u{2006}'
         | '\u{2005}' | '\u{2004}' | '\u{2003}' | '\u{2002}' | '\u{2001}' | '\u{2000}'
         | '\u{2008}' | '\u{1680}' | '\u{205f}' | '\u{3000}' | '\u{2028}' | '\u{2029}'
-        | '\u{0085}' => ' ',
+        | '\u{0085}' | '\u{000b}' | '\u{000c}' => ' ',
         other => other,
     }
 }
@@ -47,10 +47,49 @@ fn is_word_end(bytes: &[u8], pos: usize) -> bool {
 }
 
 fn skip_spaces(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+    while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == 0x0b) {
         pos += 1;
     }
     pos
+}
+
+fn skip_box_seps(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_whitespace()
+            || matches!(
+                bytes[pos],
+                b'.' | b'/' | b',' | b':' | b';' | b'_' | b'-' | 0x0b
+            ))
+    {
+        pos += 1;
+    }
+    pos
+}
+
+fn match_box_word(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'b') {
+        return None;
+    }
+    let o_pos = skip_box_seps(bytes, pos + 1);
+    if bytes.get(o_pos) != Some(&b'o') {
+        return None;
+    }
+    let x_pos = skip_box_seps(bytes, o_pos + 1);
+    if bytes.get(x_pos) != Some(&b'x') {
+        return None;
+    }
+    let after_x = x_pos + 1;
+    if bytes.get(after_x).is_some_and(u8::is_ascii_digit) {
+        return Some(after_x);
+    }
+    if !is_word_end(bytes, after_x) {
+        return None;
+    }
+    let mut end = after_x;
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+    }
+    Some(end)
 }
 
 fn match_po_box_phrase(bytes: &[u8], start: usize) -> Option<usize> {
@@ -62,13 +101,8 @@ fn match_po_box_phrase(bytes: &[u8], start: usize) -> Option<usize> {
         if after_post > start + 4 && bytes[after_post..].starts_with(b"office") {
             let after_office = skip_spaces(bytes, after_post + 6);
             if after_office > after_post + 6
-                && bytes[after_office..].starts_with(b"box")
-                && is_word_end(bytes, after_office + 3)
+                && let Some(end) = match_box_word(bytes, after_office)
             {
-                let mut end = after_office + 3;
-                if bytes.get(end) == Some(&b'.') {
-                    end += 1;
-                }
                 return Some(end);
             }
         }
@@ -102,11 +136,7 @@ fn match_dotted_po_phrase(bytes: &[u8], start: usize) -> Option<usize> {
     if had_dot2 {
         pos = skip_spaces(bytes, pos + 1);
     }
-    if bytes[pos..].starts_with(b"box") && is_word_end(bytes, pos + 3) {
-        let mut end = pos + 3;
-        if bytes.get(end) == Some(&b'.') {
-            end += 1;
-        }
+    if let Some(end) = match_box_word(bytes, pos) {
         return Some(end);
     }
     if had_dot1 && had_dot2 && bytes.get(pos) == Some(&b'b') {
@@ -541,6 +571,40 @@ pub(super) fn can_peel_guarded_tail(prefix_text: &str, allow_after_floor: bool) 
         )
 }
 
+pub(super) fn can_peel_rm_tail(prefix_text: &str) -> bool {
+    let folded = fold_address_text(prefix_text);
+    let rem_tokens: Vec<&str> = folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if rem_tokens.is_empty() {
+        return true;
+    }
+    let trimmed_end = folded.trim_end();
+    if trimmed_end.ends_with(',') || trimmed_end.ends_with('#') {
+        return true;
+    }
+    if !house_number_token(rem_tokens[0]) {
+        return true;
+    }
+    let mut idx = 1usize;
+    if rem_tokens[0].bytes().all(|b| b.is_ascii_digit())
+        && idx < rem_tokens.len()
+        && rem_tokens[idx].len() == 1
+        && rem_tokens[idx].as_bytes()[0].is_ascii_lowercase()
+    {
+        idx += 1;
+    }
+    while idx < rem_tokens.len() && super::address_evidence_token_is_directional(rem_tokens[idx]) {
+        idx += 1;
+    }
+    idx < rem_tokens.len()
+}
+
+pub(super) fn is_pmb_unit_norm(unit_text: &str) -> bool {
+    !unit_text.is_empty() && unit_text.split('~').any(|part| part.starts_with("pmb"))
+}
+
 fn normalize_hyphen_unit_atom(prefix: &str, raw_atom: &str) -> String {
     let segments: Vec<String> = raw_atom
         .split('-')
@@ -902,12 +966,301 @@ fn parse_separated_unit_val(text: &str, start: usize) -> Option<Option<&str>> {
 }
 
 pub(super) fn parse_unit_at_v7(text: &str, start: usize) -> UnitMatch {
-    parse_unit_at_v7_guarded(text, start, false, true)
+    parse_unit_at_v7_guarded(text, start, false, None, None)
 }
 
-fn parse_unit_at_v7_guarded(text: &str, start: usize, skip_pmb: bool, allow_ms: bool) -> UnitMatch {
+fn is_route_hash_sep_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'-' | b'_')
+}
+
+fn prev_route_hash_word<'a>(
+    text: &'a str,
+    bytes: &[u8],
+    before: usize,
+) -> Option<(usize, &'a str, bool, bool)> {
+    let mut sep_start = before;
+    while sep_start > 0 && is_route_hash_sep_byte(bytes[sep_start - 1]) {
+        sep_start -= 1;
+    }
+    let had_sep = sep_start < before;
+    let (p_end, had_dot) = if sep_start > 0 && bytes[sep_start - 1] == b'.' {
+        (sep_start - 1, true)
+    } else {
+        (sep_start, false)
+    };
+    if !had_sep && !had_dot {
+        return None;
+    }
+    let mut p_start = p_end;
+    while p_start > 0 && bytes[p_start - 1].is_ascii_alphanumeric() {
+        p_start -= 1;
+    }
+    (p_start < p_end).then_some((p_start, &text[p_start..p_end], had_dot, had_sep))
+}
+
+fn strip_guarded_route_hash_suffix(folded: &str) -> Option<&str> {
+    let bytes = folded.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && is_route_hash_sep_byte(bytes[end - 1]) {
+        end -= 1;
+    }
+    if end > 0 && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    let word = &folded[start..end];
+    if matches!(word, "hwy" | "highway" | "route" | "rte" | "rt") {
+        if let Some((p1, w1, dot1, sep1)) = prev_route_hash_word(folded, bytes, start) {
+            if w1 == "market" && !dot1 && sep1 {
+                if matches!(word, "hwy" | "highway")
+                    && let Some((p2, w2, dot2, sep2)) = prev_route_hash_word(folded, bytes, p1)
+                {
+                    if matches!(w2, "farm" | "ranch") && !dot2 && sep2 {
+                        return Some(&folded[..p2]);
+                    }
+                    if w2 == "to"
+                        && !dot2
+                        && sep2
+                        && let Some((p3, w3, dot3, sep3)) = prev_route_hash_word(folded, bytes, p2)
+                        && matches!(w3, "farm" | "ranch")
+                        && !dot3
+                        && sep3
+                    {
+                        return Some(&folded[..p3]);
+                    }
+                }
+                return Some(&folded[..p1]);
+            }
+            if w1 == "s"
+                && sep1
+                && let Some((p2, w2, _, _)) = prev_route_hash_word(folded, bytes, p1)
+                && w2 == "u"
+            {
+                return Some(&folded[..p2]);
+            }
+            if matches!(w1, "co" | "st") {
+                return Some(&folded[..p1]);
+            }
+            if !dot1
+                && sep1
+                && matches!(
+                    w1,
+                    "county"
+                        | "state"
+                        | "ranch"
+                        | "us"
+                        | "interstate"
+                        | "sr"
+                        | "sh"
+                        | "cr"
+                        | "fm"
+                        | "rm"
+                        | "ih"
+                        | "rr"
+                )
+            {
+                return Some(&folded[..p1]);
+            }
+        }
+        return Some(&folded[..start]);
+    }
+    if matches!(word, "rd" | "road") {
+        let (p1, w1, dot1, sep1) = prev_route_hash_word(folded, bytes, start)?;
+        if w1 == "market" && !dot1 && sep1 {
+            if let Some((p2, w2, dot2, sep2)) = prev_route_hash_word(folded, bytes, p1) {
+                if matches!(w2, "farm" | "ranch") && !dot2 && sep2 {
+                    return Some(&folded[..p2]);
+                }
+                if w2 == "to"
+                    && !dot2
+                    && sep2
+                    && let Some((p3, w3, dot3, sep3)) = prev_route_hash_word(folded, bytes, p2)
+                    && matches!(w3, "farm" | "ranch")
+                    && !dot3
+                    && sep3
+                {
+                    return Some(&folded[..p3]);
+                }
+            }
+            return Some(&folded[..p1]);
+        }
+        if matches!(w1, "co" | "st") {
+            return Some(&folded[..p1]);
+        }
+        if !dot1 && sep1 && matches!(w1, "county" | "state" | "ranch" | "fm" | "rm" | "rr") {
+            return Some(&folded[..p1]);
+        }
+        return None;
+    }
+    if word == "market" {
+        let (p1, w1, dot1, sep1) = prev_route_hash_word(folded, bytes, start)?;
+        if matches!(w1, "farm" | "ranch") && !dot1 && sep1 {
+            return Some(&folded[..p1]);
+        }
+        if w1 == "to"
+            && !dot1
+            && sep1
+            && let Some((p2, w2, dot2, sep2)) = prev_route_hash_word(folded, bytes, p1)
+            && matches!(w2, "farm" | "ranch")
+            && !dot2
+            && sep2
+        {
+            return Some(&folded[..p2]);
+        }
+        return None;
+    }
+    if word == "s" {
+        let (p1, w1, _, _) = prev_route_hash_word(folded, bytes, start)?;
+        return (w1 == "u").then_some(&folded[..p1]);
+    }
+    if matches!(
+        word,
+        "us" | "sr" | "sh" | "cr" | "fm" | "rm" | "ih" | "interstate" | "i" | "rr"
+    ) {
+        return Some(&folded[..start]);
+    }
+    None
+}
+
+fn is_compact_route_num_tok_with_prefixes(tok: &str, prefixes: &[&str]) -> bool {
+    for &pfx in prefixes {
+        if let Some(rest) = tok.strip_prefix(pfx) {
+            let bytes = rest.as_bytes();
+            if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+                continue;
+            }
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits == bytes.len()
+                || (digits + 1 == bytes.len() && bytes[digits].is_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_compact_prefixed_route_num_tok(tok: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "hwy", "rte", "us", "ih", "sr", "sh", "cr", "fm", "rm", "rr", "rt", "i",
+    ];
+    is_compact_route_num_tok_with_prefixes(tok, PREFIXES)
+}
+
+fn is_compact_route_num_tok(tok: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "hwy", "rte", "us", "ih", "sr", "sh", "cr", "fm", "rm", "rr", "rt", "i", "",
+    ];
+    is_compact_route_num_tok_with_prefixes(tok, PREFIXES)
+}
+
+fn is_compound_route_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "us" | "state"
+            | "st"
+            | "sr"
+            | "sh"
+            | "county"
+            | "co"
+            | "cr"
+            | "interstate"
+            | "ih"
+            | "i"
+            | "route"
+            | "rte"
+            | "rt"
+            | "hwy"
+            | "highway"
+            | "road"
+            | "rd"
+            | "farm"
+            | "ranch"
+            | "to"
+            | "market"
+            | "fm"
+            | "rm"
+            | "rr"
+    )
+}
+
+pub(crate) fn is_compound_route_slash_prefix(before: &str) -> bool {
+    let trimmed = before.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    if !(trimmed.ends_with('/') || trimmed.ends_with('&')) {
+        return false;
+    }
+    let tokens: Vec<&str> = before
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 2 || !house_number_token(tokens[0]) {
+        return false;
+    }
+    let is_house_suffix = tokens[0].bytes().all(|b| b.is_ascii_digit())
+        && tokens[1].len() == 1
+        && tokens[1].as_bytes()[0].is_ascii_lowercase()
+        && !(tokens[1] == "i" && tokens.get(2).is_some_and(|t| house_number_token(t)))
+        && !(tokens[1] == "u" && tokens.get(2) == Some(&"s"));
+    let tail = &tokens[if is_house_suffix { 2 } else { 1 }..];
+    let has_us_pair = tail.windows(2).any(|pair| pair == ["u", "s"]);
+    if tail.is_empty()
+        || !tail
+            .iter()
+            .any(|tok| tok.bytes().any(|b| b.is_ascii_digit()))
+        || (!has_us_pair
+            && !tail.iter().any(|&tok| {
+                is_compound_route_keyword(tok) || is_compact_prefixed_route_num_tok(tok)
+            }))
+    {
+        return false;
+    }
+    let tbl = tables();
+    tail.iter().enumerate().all(|(i, &tok)| {
+        tbl.directional.contains_key(tok)
+            || is_compound_route_keyword(tok)
+            || (tok == "u" && tail.get(i + 1) == Some(&"s"))
+            || is_compact_route_num_tok(tok)
+    })
+}
+
+pub(crate) fn can_peel_rm_prefix(prefix_text: &str) -> bool {
+    let folded = fold_address_text(prefix_text);
+    can_peel_rm_tail(&folded) && !is_compound_route_slash_prefix(&folded)
+}
+
+pub(crate) fn is_guarded_route_hash_prefix(prefix_text: &str) -> bool {
+    let folded = fold_address_text(prefix_text);
+    let Some(before) = strip_guarded_route_hash_suffix(&folded) else {
+        return false;
+    };
+    !can_peel_rm_tail(before) || is_compound_route_slash_prefix(before)
+}
+
+pub(crate) fn is_guarded_route_matcher_prefix(prefix_text: &str) -> bool {
+    let folded = fold_address_text(prefix_text);
+    let stripped =
+        folded.trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '#'));
+    is_compound_route_slash_prefix(stripped) || is_guarded_route_hash_prefix(stripped)
+}
+
+fn parse_unit_at_v7_guarded(
+    text: &str,
+    start: usize,
+    skip_pmb: bool,
+    guard_prefix: Option<&str>,
+    rm_guard_prefix: Option<&str>,
+) -> UnitMatch {
     let tail = &text[start..];
     if tail.starts_with('#') {
+        if guard_prefix.is_some_and(is_guarded_route_hash_prefix) {
+            return no_unit_match();
+        }
         let val_start = skip_spaces(text.as_bytes(), start + 1);
         if let Some(val) = consume_unit_value(text, val_start, false) {
             let (unit, has_value) = normalize_unit_value_v7("#", val);
@@ -927,7 +1280,16 @@ fn parse_unit_at_v7_guarded(text: &str, start: usize, skip_pmb: bool, allow_ms: 
             if key == "pmb" && skip_pmb {
                 return no_unit_match();
             }
-            if key == "ms" && !allow_ms {
+            if key == "ms"
+                && guard_prefix.is_some_and(|prefix| !can_peel_guarded_tail(prefix, false))
+            {
+                return no_unit_match();
+            }
+            if key == "rm"
+                && rm_guard_prefix
+                    .or(guard_prefix)
+                    .is_some_and(|prefix| !can_peel_rm_prefix(prefix))
+            {
                 return no_unit_match();
             }
             let (unit, has_value) = normalize_unit_value_v7(key, opt_val.unwrap_or(""));
@@ -1047,16 +1409,20 @@ pub(super) fn parse_wing_at_v7(text: &str, start: usize) -> UnitMatch {
 }
 
 pub(super) fn parse_full_unit_v7(text: &str) -> UnitMatch {
-    parse_full_unit_v7_guarded(text, false, true)
+    parse_full_unit_v7_guarded(text, false, None)
 }
 
-pub(super) fn parse_full_unit_v7_guarded(text: &str, skip_pmb: bool, allow_ms: bool) -> UnitMatch {
+pub(super) fn parse_full_unit_v7_guarded(
+    text: &str,
+    skip_pmb: bool,
+    guard_prefix: Option<&str>,
+) -> UnitMatch {
     let bytes = text.as_bytes();
     let mut start = skip_spaces(bytes, 0);
     if bytes.get(start) == Some(&b'(') {
         start = skip_spaces(bytes, start + 1);
     }
-    parse_unit_at_v7_guarded(text, start, skip_pmb, allow_ms)
+    parse_unit_at_v7_guarded(text, start, skip_pmb, guard_prefix, guard_prefix)
 }
 
 pub(super) fn parse_full_floor_v7(text: &str) -> UnitMatch {
@@ -1134,8 +1500,13 @@ pub(super) fn tail_unit_v7(text: &str) -> Option<(String, usize, bool)> {
         } else {
             continue;
         };
-        let allow_ms = can_peel_guarded_tail(&text[..idx], false);
-        let candidate = parse_unit_at_v7_guarded(text, start, has_pobox, allow_ms);
+        let rm_guard = if ch == '/' {
+            &text[..start]
+        } else {
+            &text[..idx]
+        };
+        let candidate =
+            parse_unit_at_v7_guarded(text, start, false, Some(&text[..idx]), Some(rm_guard));
         if candidate.matched && !candidate.unit.is_empty() {
             return Some((candidate.unit, idx, candidate.has_value));
         }
@@ -1144,6 +1515,9 @@ pub(super) fn tail_unit_v7(text: &str) -> Option<(String, usize, bool)> {
         let bytes = text.as_bytes();
         for idx in 1..bytes.len() {
             if bytes[idx] == b'#' && bytes[idx - 1].is_ascii_alphanumeric() {
+                if is_guarded_route_hash_prefix(&text[..idx]) {
+                    continue;
+                }
                 let candidate = parse_unit_at_v7(text, idx);
                 if candidate.matched && !candidate.unit.is_empty() {
                     return Some((candidate.unit, idx, candidate.has_value));
@@ -1154,66 +1528,8 @@ pub(super) fn tail_unit_v7(text: &str) -> Option<(String, usize, bool)> {
     None
 }
 
-pub(super) fn strip_trailing_pmb(text: &str) -> Option<String> {
-    if text.contains("pobox") {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    for (idx, ch) in text.char_indices() {
-        let start = if idx == 0 && !is_tail_lead_char(ch) {
-            0
-        } else if is_tail_lead_char(ch) {
-            idx + ch.len_utf8()
-        } else {
-            continue;
-        };
-        if !bytes[start..].starts_with(b"pmb") {
-            continue;
-        }
-        let mut pos = start + 3;
-        if bytes.get(pos) == Some(&b'.') {
-            pos += 1;
-        }
-        pos = skip_spaces(bytes, pos);
-        if bytes
-            .get(pos)
-            .is_some_and(|b| matches!(b, b'-' | b':' | b'/' | b'#'))
-        {
-            pos = skip_spaces(bytes, pos + 1);
-        }
-        if bytes.get(pos) == Some(&b'#') {
-            pos = skip_spaces(bytes, pos + 1);
-        }
-        let digit_start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        if pos == digit_start {
-            continue;
-        }
-        if pos < bytes.len() && bytes[pos].is_ascii_lowercase() {
-            pos += 1;
-        }
-        if is_trailing_unit_remainder_allowed(&text[pos..]) {
-            let rem = &text[..idx];
-            let tok_count = rem
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|t| !t.is_empty())
-                .count();
-            if tok_count >= 2 {
-                return Some(format!("{rem} "));
-            }
-        }
-    }
-    None
-}
-
 pub(super) fn peel_additional_units_v7(mut street: String, collected: &mut Vec<String>) -> String {
     for _ in 0..6 {
-        if let Some(trimmed) = strip_trailing_pmb(&street) {
-            street = trimmed;
-            continue;
-        }
         let Some((unit_extra, cut_at, has_value)) = tail_unit_v7(&street) else {
             break;
         };
@@ -1264,7 +1580,7 @@ fn unit_sort_rank(unit: &str) -> (u8, &'static str) {
         ("spc", 5),
         ("lot", 5),
         ("key", 5),
-        ("pmb", 5),
+        ("pmb", 6),
         ("fl", 3),
         ("ph", 4),
         ("rm", 5),
@@ -1277,12 +1593,11 @@ fn unit_sort_rank(unit: &str) -> (u8, &'static str) {
     (9, "")
 }
 
-fn is_tenant_unit_prefix(prefix: &str) -> bool {
-    matches!(prefix, "ste" | "unit" | "apt")
-}
-
-fn is_container_unit_prefix(prefix: &str) -> bool {
-    matches!(prefix, "bldg" | "twr" | "pav")
+fn is_kept_street_unit_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix,
+        "ste" | "unit" | "apt" | "rm" | "bldg" | "twr" | "pav" | "pmb"
+    )
 }
 
 pub(super) fn combine_unit_parts_v7(units: Vec<String>, has_street: bool) -> String {
@@ -1295,19 +1610,9 @@ pub(super) fn combine_unit_parts_v7(units: Vec<String>, has_street: bool) -> Str
     let mut kept: Vec<String> = if !has_street {
         unique
     } else {
-        let has_tenant = unique
-            .iter()
-            .any(|u| is_tenant_unit_prefix(unit_sort_rank(u).1));
         unique
             .into_iter()
-            .filter(|u| {
-                let pfx = unit_sort_rank(u).1;
-                if has_tenant {
-                    is_tenant_unit_prefix(pfx)
-                } else {
-                    is_container_unit_prefix(pfx)
-                }
-            })
+            .filter(|u| is_kept_street_unit_prefix(unit_sort_rank(u).1))
             .collect()
     };
     if kept.len() <= 1 {
@@ -1320,17 +1625,20 @@ pub(super) fn combine_unit_parts_v7(units: Vec<String>, has_street: bool) -> Str
             .then_with(|| lp.cmp(rp))
             .then_with(|| left.cmp(right))
     });
-    kept.concat()
+    kept.join("~")
 }
 
 pub(super) fn has_route_designator_v7(tokens: &[&str], named_only: bool) -> bool {
     for (idx, &tok) in tokens.iter().enumerate().skip(1) {
         let is_route = if named_only {
-            matches!(tok, "interstate" | "us" | "sr" | "sh" | "cr" | "fm" | "ih")
+            matches!(
+                tok,
+                "interstate" | "us" | "sr" | "sh" | "cr" | "fm" | "rm" | "ih"
+            )
         } else {
             matches!(
                 tok,
-                "interstate" | "us" | "sr" | "sh" | "cr" | "fm" | "ih" | "i"
+                "interstate" | "us" | "sr" | "sh" | "cr" | "fm" | "rm" | "ih" | "i"
             )
         };
         if is_route

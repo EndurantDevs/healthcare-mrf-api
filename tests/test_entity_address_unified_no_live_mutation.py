@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -277,38 +278,28 @@ async def test_protected_address_publication_requires_the_complete_isolated_fami
 
 
 @pytest.mark.asyncio
-async def test_archive_coordinate_mismatches_are_informational_but_invalid_coordinates_fail(
-    monkeypatch,
-):
-    monkeypatch.setattr(
-        entity_address_unified,
-        "_is_location_primary_key_validated",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(entity_address_unified, "_has_table", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        entity_address_unified,
-        "_address_alias_generation",
-        AsyncMock(return_value=0),
-    )
+async def test_archive_coordinate_mismatches_are_informational_but_invalid_coordinates_fail(monkeypatch):
+    """Archive coordinate mismatches are informational, while invalid or required missing coordinates fail."""
+    for name, val in (
+        ("_is_location_primary_key_validated", True),
+        ("_has_table", True),
+        ("_address_alias_generation", 0),
+    ):
+        monkeypatch.setattr(entity_address_unified, name, AsyncMock(return_value=val))
     monkeypatch.setattr(entity_address_unified.db, "all", AsyncMock(return_value=[]))
-
+    monkeypatch.setattr(
+        entity_address_unified.db,
+        "first",
+        AsyncMock(return_value=SimpleNamespace(has_match_fn=True, has_alias_kind=True)),
+    )
     scalar = AsyncMock(side_effect=[0, 0, 0, 1233, 0, 0, 0, 0, 0])
     monkeypatch.setattr(entity_address_unified.db, "scalar", scalar)
     invalid_coordinate_count = AsyncMock(return_value=0)
-    monkeypatch.setattr(
-        entity_address_unified,
-        "_invalid_coordinate_count",
-        invalid_coordinate_count,
-    )
+    monkeypatch.setattr(entity_address_unified, "_invalid_coordinate_count", invalid_coordinate_count)
 
     metrics = await entity_address_unified._validate_publish_integrity(
-        "mrf",
-        "entity_address_unified_stage_test",
-        {},
-        test_mode=False,
+        "mrf", "entity_address_unified_stage_test", {}, test_mode=False
     )
-
     assert metrics["archive_coordinate_mismatch_rows"] == 1233
     assert metrics["invalid_coordinate_rows"] == 0
 
@@ -316,10 +307,7 @@ async def test_archive_coordinate_mismatches_are_informational_but_invalid_coord
     invalid_coordinate_count.return_value = 1
     with pytest.raises(RuntimeError, match="1 staged rows have invalid latitude/longitude values"):
         await entity_address_unified._validate_publish_integrity(
-            "mrf",
-            "entity_address_unified_stage_test",
-            {},
-            test_mode=False,
+            "mrf", "entity_address_unified_stage_test", {}, test_mode=False
         )
 
     scalar.side_effect = [0, 0, 0, 1233, 1, 0, 0, 0, 0]
@@ -327,8 +315,20 @@ async def test_archive_coordinate_mismatches_are_informational_but_invalid_coord
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_ARCHIVE_COORDINATES", "true")
     with pytest.raises(RuntimeError, match="1 staged rows reference archive addresses without coordinates"):
         await entity_address_unified._validate_publish_integrity(
-            "mrf",
-            "entity_address_unified_stage_test",
-            {},
-            test_mode=False,
+            "mrf", "entity_address_unified_stage_test", {}, test_mode=False
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_mode", [False, True])
+async def test_unverified_canonical_v9_blocks_publication_before_cutover(monkeypatch, test_mode):
+    """Direct or non-V9 runs fail closed before cutover even in test mode or with deferred validation."""
+    events: list[tuple[str, str]] = []
+    _mock_shutdown_dependencies(monkeypatch, events)
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_PUBLISH_VALIDATION", "true")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "100")
+    ctx = _shutdown_context(refresh_mode=entity_address_unified.ENTITY_ADDRESS_REFRESH_MODE_FULL)
+    ctx["context"].update(test_mode=test_mode, canonical_v9_verified=False)
+    with pytest.raises(RuntimeError, match="requires chunked V9 canonical verification"):
+        await entity_address_unified.shutdown(ctx)
+    assert ("publish", "cutover") not in events

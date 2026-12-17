@@ -28,6 +28,7 @@ from sqlalchemy import text
 from db.models import db
 from process.ext import address_alias_sql, address_archive_native
 from process.ext.address_canon_v7 import (
+    CURRENT_ADDRESS_CANON_RULESET_VERSION,
     DIRECTION_WORD_TO_LETTER_MAP,
     FLOOR_PREFIX_V7_RE,
     FLOOR_TAIL_V7_RE,
@@ -42,7 +43,10 @@ from process.ext.address_canon_v7 import (
     V7_SINGLE_LETTER_UNIT_PREFIXES,
     V7_SPACED_UNIT_SUFFIX_PREFIXES,
     WING_V7_RE,
+    _is_guarded_route_hash_prefix,
     can_peel_guarded_tail_v7,
+    can_peel_rm_prefix_v9,
+    can_peel_rm_tail_v9,
     combine_unit_parts_v7,
     expand_street_tokens_v7,
     floor_list_norm_v7,
@@ -50,9 +54,11 @@ from process.ext.address_canon_v7 import (
     fold_address_text,
     has_named_street_type_v7,
     has_street_type_v7,
+    is_pmb_unit_norm,
     normalize_po_box_text,
     parse_unit_regex_match,
     peel_additional_units_v7,
+    street_tokens_v9,
     strip_unit_leading_zeros,
     tail_unit_v7,
     wing_value_norm_v7,
@@ -82,7 +88,6 @@ ADDRESS_ZIP_RESTORE_REQUIRED_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_REQUIRED"
 ADDRESS_ZIP_RESTORE_SHARDS_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_SHARDS"
 CURRENT_ADDRESS_IDENTITY_VERSION = 2
 CURRENT_ADDRESS_IDENTITY_PREFIX = f"v{CURRENT_ADDRESS_IDENTITY_VERSION}"
-CURRENT_ADDRESS_CANON_RULESET_VERSION = 8
 _RUST_CANON_VERSION_CACHE: dict[str, bool] = {}
 _LATITUDE_COLUMN_CANDIDATES = ("lat", "latitude")
 _LONGITUDE_COLUMN_CANDIDATES = ("long", "lng", "longitude")
@@ -383,9 +388,9 @@ def _inline_trailing_unit_value(tail: list[str]) -> str:
     return ""
 
 
-def _inline_trailing_unit_decision(joined: str) -> _UnitDecision | None:
+def _inline_trailing_unit_decision(joined: str, *, preserve_compounds: bool = False) -> _UnitDecision | None:
     """Split unlabelled trailing inline unit tokens after a non-route street suffix."""
-    tokens = re.findall(r"[a-z0-9]+", joined)
+    tokens = street_tokens_v9(joined) if preserve_compounds else re.findall(r"[a-z0-9]+", joined)
     if len(tokens) < 4 or not INLINE_UNIT_HOUSE_RE.match(tokens[0]):
         return None
     if (
@@ -534,6 +539,11 @@ def _line2_units_only(l1: str, l2: str, line1_tokens: list[str]) -> str | None:
         return None
     if _inline_trailing_unit_decision(f" {l1} {l2} ") is not None:
         return None
+    hash_pos = l2.find("#")
+    while hash_pos != -1:
+        if _is_guarded_route_hash_prefix(f"{l1} {l2[:hash_pos]}"):
+            return None
+        hash_pos = l2.find("#", hash_pos + 1)
     phrases = _line2_unit_phrases(_line2_unit_tokens(l2))
     if phrases is None:
         return None
@@ -573,10 +583,9 @@ def _line_pair(l1: str, l2: str) -> tuple[str, str]:
 
 
 def _unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
-    l1, l2 = _line_pair(
-        normalize_po_box_text(fold_address_text(line1)),
-        normalize_po_box_text(fold_address_text(line2)),
-    )
+    folded_l1, folded_l2 = fold_address_text(line1), fold_address_text(line2)
+    norm_l1, norm_l2 = normalize_po_box_text(folded_l1), normalize_po_box_text(folded_l2)
+    l1, l2 = _line_pair(norm_l1, norm_l2)
     line2_floor = FLOOR_RE.match(l2) or FLOOR_PREFIX_V7_RE.match(l2)
     if line2_floor:
         unit = _floor_from_match(line2_floor, 1)
@@ -587,11 +596,21 @@ def _unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
         unit = wing_value_norm_v7(line2_wing.group(1))
         if unit:
             return _finalize_unit_decision(_strip_duplicate_tail_unit(f" {l1} ", unit), unit)
-    line2_match = UNIT_RE.match(l2)
+    is_bare_pobox_hash = bool(
+        l1 and l2.lstrip().startswith("#") and re.fullmatch(r"pobox(?:\s*\.?\s*no\.?)?", l1.strip())
+    )
+    is_split_mail_stop = bool(
+        l1
+        and re.search(r"\bmail\.?$", l1.strip())
+        and re.match(r"stop\b\.?\s*[-:/#]?\s*(?:(?:no|num|number)\.?\s*)?(?:#\s*)?[a-z]?-?[0-9]", l2.lstrip())
+    )
+    line2_match = None if (is_bare_pobox_hash or is_split_mail_stop) else UNIT_RE.match(l2)
     if line2_match:
         raw_pfx = (line2_match.group(1) or line2_match.group(3) or "").strip().lower()
-        if not (raw_pfx == "pmb" and "pobox" in l1) and not (
-            raw_pfx == "ms" and not can_peel_guarded_tail_v7(f" {l1} ")
+        if (
+            not (raw_pfx == "ms" and not can_peel_guarded_tail_v7(f" {l1} "))
+            and not (raw_pfx == "rm" and not can_peel_rm_prefix_v9(f" {l1} "))
+            and not (raw_pfx == "#" and _is_guarded_route_hash_prefix(f" {l1} "))
         ):
             unit, _ = parse_unit_regex_match(line2_match, has_lead_group=False)
             if unit:
@@ -600,11 +619,11 @@ def _unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
     repeated_suffix = _repeated_bare_line2_unit_decision(l1, l2) or _repeated_line2_suffix_decision(l1, l2)
     if repeated_suffix:
         return repeated_suffix
-    joined = f" {l1} {l2} "
-    if "pobox" not in joined:
-        pmb_match = PMB_TAIL_V7_RE.search(joined)
-        if pmb_match and len(re.findall(r"[a-z0-9]+", joined[: pmb_match.start()])) >= 2:
-            joined = joined[: pmb_match.start()] + " "
+    if l1 and l2:
+        joined_src = f"{folded_l1} {folded_l2}" if (l1 == norm_l1 and l2 == norm_l2) else f"{l1} {l2}"
+        joined = f" {normalize_po_box_text(joined_src)} "
+    else:
+        joined = f" {l1} {l2} "
     tail = tail_unit_v7(joined)
     if tail and (tail[2] or not l2.strip()):
         return _finalize_unit_decision(joined[: tail[1]] + " ", tail[0])
@@ -614,14 +633,17 @@ def _unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
 def _premise_unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
     decision = _unit_decision(line1, line2)
     if not decision.unit:
-        inline = _inline_trailing_unit_decision(decision.street_text)
+        inline = _inline_trailing_unit_decision(decision.street_text, preserve_compounds=True)
         if inline is not None:
             return inline
     return decision
 
 
 def _street_token_norm(value: str) -> str:
-    token = re.sub(r"[^a-z0-9]", "", value.lower())
+    lowered = value.lower()
+    if re.fullmatch(r"[a-z]*[0-9]+[a-z]?(?:[-/_,][0-9]+[a-z]?)+", lowered):
+        return lowered
+    token = re.sub(r"[^a-z0-9]", "", lowered)
     if not token:
         return ""
     ordinal = NUMERIC_ORDINAL_RE.match(token)
@@ -644,7 +666,10 @@ def _is_directional_street_token(value: str | None) -> bool:
 
 
 def _street_token_norm_context(token: str, index: int, tokens: list[str]) -> str:
-    cleaned = re.sub(r"[^a-z0-9]", "", token.lower())
+    lowered = token.lower()
+    if re.fullmatch(r"[a-z]*[0-9]+[a-z]?(?:[-/_,][0-9]+[a-z]?)+", lowered):
+        return lowered
+    cleaned = re.sub(r"[^a-z0-9]", "", lowered)
     if not cleaned:
         return ""
     next_token = tokens[index + 1] if index + 1 < len(tokens) else ""
@@ -668,7 +693,7 @@ def _street_raw_text(line1: str | None, line2: str | None) -> str:
 
 
 def _street_tokens(line1: str | None, line2: str | None) -> list[str]:
-    return expand_street_tokens_v7(re.findall(r"[a-z0-9]+", fold_address_text(_street_raw_text(line1, line2))))
+    return street_tokens_v9(_street_raw_text(line1, line2))
 
 
 def _normalized_street_tokens(tokens: list[str]) -> list[str]:
@@ -871,7 +896,7 @@ def identity_key_v1(
 def premise_street_norm(line1: str | None, line2: str | None) -> str | None:
     """Normalize street text for unit-independent premise keys, stripping unlabelled inline units."""
     raw = normalize_po_box_text(_premise_unit_decision(line1, line2).street_text)
-    tokens = expand_street_tokens_v7(re.findall(r"[a-z0-9]+", fold_address_text(raw)))
+    tokens = street_tokens_v9(raw)
     joined = "".join(_normalized_street_tokens(tokens))
     return joined or None
 
@@ -2226,13 +2251,27 @@ async def _validated_active_alias_state(session: Any, schema: str) -> Any:
     return state
 
 
-async def _existing_address_alias_count(session: Any) -> int:
-    """Count distinct approved source keys materialized in the temp table."""
-    return int(
-        (
-            await session.execute(text("SELECT count(DISTINCT source_address_key) FROM address_existing_aliases;"))
-        ).scalar()
-        or 0
+async def _existing_address_alias_counts(session: Any) -> tuple[int, int]:
+    """Return ``(matched_distinct_keys, revalidated_distinct_keys)`` in the temp table."""
+    row = (
+        await session.execute(
+            text(
+                "SELECT count(DISTINCT source_address_key)::bigint, "
+                "count(DISTINCT source_address_key) FILTER (WHERE is_raw_revalidated)::bigint "
+                "FROM address_existing_aliases;"
+            )
+        )
+    ).first()
+    if row is None:
+        return 0, 0
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+async def _has_evidence_match_function(session: Any, schema: str) -> bool:
+    """Return True when the evidence-alias SQL matcher function exists in ``schema``."""
+    fn_sig = f'"{schema}".{address_alias_sql.EVIDENCE_MATCH_FN_SIGNATURE}'
+    return bool(
+        (await session.execute(text("SELECT to_regprocedure(:fn_sig) IS NOT NULL;"), {"fn_sig": fn_sig})).scalar()
     )
 
 
@@ -2245,6 +2284,7 @@ async def _apply_persisted_address_aliases(
 ) -> dict[str, int]:
     """Project already-approved aliases into the transient effective key set."""
     state = await _validated_active_alias_state(session, schema)
+    has_evidence_match_fn = await _has_evidence_match_function(session, schema)
     await session.execute(text("DROP TABLE IF EXISTS pg_temp.address_existing_aliases;"))
     await session.execute(
         text(
@@ -2252,43 +2292,25 @@ async def _apply_persisted_address_aliases(
                 schema=schema,
                 keyed_table=keyed_table,
                 archive=archive,
+                has_evidence_match_fn=has_evidence_match_fn,
             )
         )
     )
-    existing_count = await _existing_address_alias_count(session)
-    if not existing_count:
-        return {
-            "persisted_aliases_applied": 0,
-            "address_alias_generation": int(state.generation),
-        }
+    matched_count, applied_count = await _existing_address_alias_counts(session)
+    if not matched_count:
+        return {"persisted_aliases_applied": 0, "address_alias_generation": int(state.generation)}
 
     violation = (
-        await session.execute(
-            text(
-                address_alias_sql.existing_address_alias_violation_sql(
-                    schema=schema,
-                )
-            )
-        )
+        await session.execute(text(address_alias_sql.existing_address_alias_violation_sql(schema=schema)))
     ).first()
     if violation:
         raise RuntimeError(
             "Persisted address alias integrity violation: "
-            f"kind={violation.violation_kind} "
-            f"source={violation.source_address_key} "
-            f"target={violation.target_address_key}"
+            f"kind={violation.violation_kind} source={violation.source_address_key} target={violation.target_address_key}"
         )
-    await session.execute(
-        text(
-            address_alias_sql.update_existing_alias_keyed_rows_sql(
-                keyed_table=keyed_table,
-            )
-        )
-    )
-    return {
-        "persisted_aliases_applied": existing_count,
-        "address_alias_generation": int(state.generation),
-    }
+    if applied_count:
+        await session.execute(text(address_alias_sql.update_existing_alias_keyed_rows_sql(keyed_table=keyed_table)))
+    return {"persisted_aliases_applied": applied_count, "address_alias_generation": int(state.generation)}
 
 
 async def _snapshot_strict_source_observations(

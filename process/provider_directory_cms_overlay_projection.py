@@ -152,7 +152,7 @@ def _country_cte(fhir):
     )
 
 
-def _alias_ctes(fhir, schema):
+def _alias_ctes(fhir, schema, *, has_evidence_alias_match: bool = True):
     """Validate the exact native alias contract and use its shared rewrite assignments."""
     aliases = fhir._unscoped_qt(schema, fhir.address_alias_sql.ADDRESS_ALIAS_TABLE)
     archive = fhir._qt(schema, "address_archive_v2")
@@ -166,9 +166,16 @@ def _alias_ctes(fhir, schema):
         .strip()
         .removesuffix(";")
     )
+    reval = fhir.address_alias_sql.evidence_alias_revalidation_sql(
+        schema=schema,
+        alias_name="active",
+        source_alias="stage_row",
+        target_alias="target",
+        has_evidence_alias_match=has_evidence_alias_match,
+    )
     replacements_by_column = {
-        column: f"CASE WHEN active.source_address_key IS NOT NULL THEN {value} ELSE stage_row.{column} END"
-        for column, value in address_overlay_alias_columns().items()
+        column: f"CASE WHEN target.address_key IS NOT NULL THEN {column_expr} ELSE stage_row.{column} END"
+        for column, column_expr in address_overlay_alias_columns().items()
     }
     return [
         f"overlay_alias_violation AS MATERIALIZED ({violation})",
@@ -178,7 +185,10 @@ def _alias_ctes(fhir, schema):
         f"""overlay_aliases AS MATERIALIZED (SELECT {_columns(fhir, "stage_row", replacements_by_column)}
             FROM overlay_countries stage_row
             LEFT JOIN {aliases} active ON active.source_address_key=stage_row.address_key AND active.revoked_at IS NULL
-            LEFT JOIN {archive} target ON target.address_key=active.target_address_key AND target.merged_into IS NULL)""",
+            LEFT JOIN {archive} target
+              ON target.address_key=active.target_address_key
+             AND target.merged_into IS NULL
+             AND {reval})""",
     ]
 
 
@@ -208,10 +218,16 @@ def _archive_cte(fhir, schema, source_filter):
           ON archive.address_key=stage_row.address_key AND archive.merged_into IS NULL)"""
 
 
-def desired_overlay_statement_sql(fhir, schema, fence):
+def desired_overlay_statement_sql(fhir, schema, fence, *, has_evidence_alias_match: bool = True):
     """Assemble a complete virtual overlay using the same desired scope and post-processing SQL."""
     ctes, source_filter = _input_ctes(fhir, schema, fence)
-    ctes.extend([_country_cte(fhir), *_alias_ctes(fhir, schema), _archive_cte(fhir, schema, source_filter)])
+    ctes.extend(
+        [
+            _country_cte(fhir),
+            *_alias_ctes(fhir, schema, has_evidence_alias_match=has_evidence_alias_match),
+            _archive_cte(fhir, schema, source_filter),
+        ]
+    )
     ctes.append(f"""overlay_ranked AS (SELECT overlay_hydrated.*, row_number() OVER (
         PARTITION BY source_record_id ORDER BY {ADDRESS_OVERLAY_DUPLICATE_ORDER}) AS duplicate_rank
         FROM overlay_hydrated WHERE {source_filter})""")
@@ -268,10 +284,21 @@ async def assert_desired_overlay_inputs(fhir, execution, fence, address):
         raise RuntimeError("cms_overlay_projection_native_inputs_changed")
 
 
+async def _has_evidence_alias_match_in_snapshot(fhir, schema: str) -> bool:
+    binding = fhir.db._transaction_binding()
+    if binding is None:
+        return True
+    sig = f"{fhir._q(schema)}.addr_evidence_alias_match_v1({','.join(['text'] * 12)},uuid)"
+    return bool(await binding.session.scalar(text("SELECT to_regprocedure(:sig) IS NOT NULL"), {"sig": sig}))
+
+
 async def _projection_in_snapshot(fhir, execution, fence, address):
     """Return SQL only after both sides of construction agree on all consumed inputs."""
     await assert_desired_overlay_inputs(fhir, execution, fence, address)
-    statement = desired_overlay_statement_sql(fhir, fhir._schema(), fence)
+    has_evidence_alias_match = await _has_evidence_alias_match_in_snapshot(fhir, fhir._schema())
+    statement = desired_overlay_statement_sql(
+        fhir, fhir._schema(), fence, has_evidence_alias_match=has_evidence_alias_match
+    )
     await assert_desired_overlay_inputs(fhir, execution, fence, address)
     return DesiredOverlayProjection(statement, address.input_hash, desired_fence_hash(fence))
 

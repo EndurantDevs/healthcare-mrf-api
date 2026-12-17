@@ -28,7 +28,7 @@ fn corroborated_offices_keep_their_score_only_for_the_same_provider_and_suite() 
         (104, "primary", 1),
     ] {
         let mut add = |name, street, key, kind, bits, precision| {
-            writeln!(stage, "{npi}_{name}\t{npi}\t{street}\t00123\t\\N\t{key}\t{kind}\t{bits}\t\\N\tNY\t\\N\t\\N\t{precision}").unwrap();
+            writeln!(stage, "{npi}_{name}\t{npi}\t{street}\t\\N\t00123\t\\N\t{key}\t{kind}\t{bits}\t\\N\tNY\t\\N\t\\N\t{precision}\t\\N").unwrap();
         };
         add("best", "10 Elm St", best, "primary", 5, "street");
         add(
@@ -61,9 +61,13 @@ fn corroborated_offices_keep_their_score_only_for_the_same_provider_and_suite() 
             "city_zip",
         );
         for i in 1..=5 {
-            for street in ["10 Elm St", "20 Center Rd"] {
-                writeln!(fhir, "{npi}\t{street}\t00123\t\\N\t\\N\ts{i}").unwrap();
-            }
+            writeln!(fhir, "{npi}\t10 Elm St\t\\N\t00123\t\\N\t\\N\ts{i}").unwrap();
+            let exact_key = if i <= 2 { office } else { "\\N" };
+            writeln!(
+                fhir,
+                "{npi}\t20 Center Rd\t\\N\t00123\t\\N\t{exact_key}\ts{i}"
+            )
+            .unwrap();
         }
     }
     let root = dir.path();

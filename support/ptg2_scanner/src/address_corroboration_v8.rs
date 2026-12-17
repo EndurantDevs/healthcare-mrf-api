@@ -146,9 +146,10 @@ pub fn format_high_rho_peers(
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum LogitJsonValue {
+enum LogitJsonValue<'a> {
     Int(i32),
     Float(f64),
+    Str(&'a str),
 }
 
 #[inline]
@@ -157,16 +158,18 @@ pub fn round5(val: f64) -> f64 {
 }
 
 /// Serialize per-row `payer_positive_logits` JSONB with optional reserved LOO
-/// metadata (`_anchored` and `_raw_logit`) only when at least one payer is listed.
+/// metadata (`_anchored`, `_raw_logit`, `_suite_pivotal_parent`) only when at
+/// least one payer is listed.
 pub fn serialize_row_payer_logits(
     base_credits: &BTreeMap<&str, f64>,
     is_anchored: bool,
     capped_raw_logit: Option<f64>,
+    suite_pivotal_parent: Option<&str>,
 ) -> Result<String, serde_json::Error> {
     if base_credits.is_empty() {
         return Ok("{}".to_owned());
     }
-    let mut map: BTreeMap<&str, LogitJsonValue> = BTreeMap::new();
+    let mut map: BTreeMap<&str, LogitJsonValue<'_>> = BTreeMap::new();
     for (&parent, &credit) in base_credits {
         map.insert(parent, LogitJsonValue::Float(credit));
     }
@@ -175,6 +178,9 @@ pub fn serialize_row_payer_logits(
     }
     if let Some(raw) = capped_raw_logit {
         map.insert("_raw_logit", LogitJsonValue::Float(round5(raw)));
+    }
+    if let Some(pivotal) = suite_pivotal_parent {
+        map.insert("_suite_pivotal_parent", LogitJsonValue::Str(pivotal));
     }
     serde_json::to_string(&map)
 }

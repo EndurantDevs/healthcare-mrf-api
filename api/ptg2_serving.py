@@ -90,6 +90,7 @@ from api.pricing_address_source_filter import (
     normalize_address_source_order,
     qualifying_cell_sql,
     qualifying_compact_offices,
+    session_frozen_taxonomy,
 )
 from api.provider_demographic_filters import provider_sex_exists_sql
 from api.provider_profile_snapshot import provider_read_savepoint
@@ -20078,18 +20079,18 @@ def _factorized_card_code_identity(
 
 
 def _factorized_card_frozen_taxonomy(
-    args: Mapping[str, Any],
-    *,
-    provider_alias: str = "provider",
-    minimum_score: int = 0,
+    args: Mapping[str, Any], *, provider_alias: str = "provider", minimum_score: int = 0, ownership_clause: str = ""
 ) -> tuple[str, dict[str, Any]]:
     """Bind stored taxonomy and exact address eligibility before card selection."""
-
     minimum_sources = parse_min_address_sources(args)
     parameters = {"min_address_sources": minimum_sources} if minimum_sources else {}
     clauses = []
     if minimum_sources or minimum_score:
-        clauses.append(qualifying_cell_sql(provider_alias, minimum_sources, minimum_score=minimum_score))
+        clauses.append(
+            qualifying_cell_sql(
+                provider_alias, minimum_sources, minimum_score=minimum_score, ownership_clause=ownership_clause
+            )
+        )
     rule = _inferred_provider_taxonomy_rule(dict(args))
     if rule is not None:
         parameters["taxonomy_codes"] = sorted(
@@ -20257,10 +20258,9 @@ async def _factorized_card_candidates(
     binding_ordinals: tuple[int, ...] | None = None,
 ) -> _FactorizedCardCandidateSelection:
     """Read one bounded candidate prefix across admitted release bindings."""
-
     if not selected_geo_cells or binding_ordinals == ():
         return _FactorizedCardCandidateSelection({}, 0, True)
-    taxonomy_sql, taxonomy_parameters = _factorized_card_frozen_taxonomy(args)
+    taxonomy_sql, taxonomy_parameters, _guard = await session_frozen_taxonomy(session, args)
     candidate_limit = max(_ptg2_manifest_location_match_limit(), target_count)
     candidate_result = await session.execute(
         _factorized_card_candidate_query(
@@ -20418,10 +20418,9 @@ async def _factorized_card_complete_selected_npis(
     binding_ordinals: tuple[int, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Complete selected NPIs once across admitted bindings and frozen cells."""
-
     if not selected_npis or binding_ordinals == ():
         return []
-    taxonomy_sql, taxonomy_parameters = _factorized_card_frozen_taxonomy(args)
+    taxonomy_sql, taxonomy_parameters, ownership_clause = await session_frozen_taxonomy(session, args)
     completion_result = await session.execute(
         _factorized_card_completion_query(
             taxonomy_sql,
@@ -20442,11 +20441,11 @@ async def _factorized_card_complete_selected_npis(
         },
     )
     cards = _factorized_card_completion_items(
-        completion_result.mappings().all(),
-        selected_npis,
-        expected_minimum_by_npi,
+        completion_result.mappings().all(), selected_npis, expected_minimum_by_npi
     )
-    return await qualifying_compact_offices(session, cards, parse_min_address_sources(args))
+    return await qualifying_compact_offices(
+        session, cards, parse_min_address_sources(args), ownership_clause=ownership_clause
+    )
 
 
 def _factorized_card_projection_id(

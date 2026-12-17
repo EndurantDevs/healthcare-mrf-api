@@ -275,16 +275,29 @@ async def _materialize_candidate_snapshot(
             scope_by_field=scope_by_field,
             alias_kind=alias_kind,
         )
-        await session.execute(
-            text(
+        if alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND:
+            required_cols = list(address_evidence_alias_sql.REQUIRED_UNIFIED_RAW_COLUMNS)
+            raw_col_count = int(
                 (
-                    address_evidence_alias_sql.evidence_candidate_insert_sql
-                    if alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
-                    else address_alias_sql.numeric_grid_candidate_insert_sql
-                )(schema=schema, archive=archive)
-            ),
-            scope_by_field,
-        )
+                    await session.execute(
+                        text(
+                            "SELECT count(DISTINCT attname)::integer FROM pg_catalog.pg_attribute "
+                            "WHERE attrelid = to_regclass(:rel) AND attname = ANY(:cols) "
+                            "AND attnum > 0 AND NOT attisdropped"
+                        ),
+                        {"rel": f'"{schema}".entity_address_unified', "cols": required_cols},
+                    )
+                ).scalar()
+                or 0
+            )
+            if raw_col_count != len(required_cols):
+                raise ValueError("evidence_alias_requires_unified_raw_columns")
+            insert_sql = address_evidence_alias_sql.evidence_candidate_insert_sql(
+                schema=schema, archive=archive, has_unified_raw_fields=True
+            )
+        else:
+            insert_sql = address_alias_sql.numeric_grid_candidate_insert_sql(schema=schema, archive=archive)
+        await session.execute(text(insert_sql), scope_by_field)
     else:
         archive_rows = int(native_summary["archive_rows"])
         source_count = int(native_summary["source_count"])

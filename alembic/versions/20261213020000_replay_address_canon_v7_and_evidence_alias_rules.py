@@ -28,24 +28,53 @@ def _migration_module(filename: str, module_name: str):
     return module
 
 
+def _reg_sql_literal(schema: str, signature: str) -> str:
+    quoted_schema = '"' + schema.replace('"', '""') + '"'
+    if "(" in signature:
+        name, args = signature.split("(", 1)
+        reg = f'{quoted_schema}."{name.replace(chr(34), chr(34) * 2)}"({args}'
+    else:
+        reg = f'{quoted_schema}."{signature.replace(chr(34), chr(34) * 2)}"'
+    return "'" + reg.replace("'", "''") + "'"
+
+
 def _is_v7_display_current(bind, foundation, schema: str) -> bool:
-    """Confirm the replayed display humanizer handles multi-unit peeling and RT routes."""
+    """Confirm the replayed display humanizer and formatted renderer are current."""
     has_display_fn = bool(
         bind.exec_driver_sql(
-            f"SELECT to_regprocedure('{schema}.addr_humanize_component_v2(text,text,boolean)') IS NOT NULL;"
+            f"SELECT to_regprocedure({_reg_sql_literal(schema, 'addr_humanize_component_v2(text,text,boolean)')}) IS NOT NULL;"
         ).scalar()
     )
-    if not has_display_fn:
-        return True
     qschema = foundation._quote_ident(schema)
-    return bool(
+    if has_display_fn and not bool(
         bind.exec_driver_sql(
             f"""
             SELECT
                 {qschema}.addr_humanize_component_v2('100 MAIN ST BLDG A STE 2', 'line1', true)
-                    IN ('100 Main Street, Building A, Suite 2', '100 Main Street, Suite 2')
+                    = '100 Main Street, Building A, Suite 2'
+                AND {qschema}.addr_humanize_component_v2('FLOOR 3', 'line2', true)
+                    = 'Floor 3'
                 AND {qschema}.addr_humanize_component_v2('100 MAIN RT', 'line1', true)
                     = '100 Main Route';
+            """
+        ).scalar()
+    ):
+        return False
+    has_formatted_fn = bool(
+        bind.exec_driver_sql(
+            f"SELECT to_regprocedure({_reg_sql_literal(schema, 'addr_formatted_address_v2(text,text,text,text,text,text)')}) IS NOT NULL;"
+        ).scalar()
+    )
+    if not has_formatted_fn:
+        return True
+    return bool(
+        bind.exec_driver_sql(
+            f"""
+            SELECT
+                {qschema}.addr_formatted_address_v2('100 MAIN RT', 'STE 2', 'AUSTIN', 'TX', '78701', 'US')
+                    = '100 Main Route, Suite 2, Austin, TX 78701'
+                AND {qschema}.addr_formatted_address_v2('100 Main St', 'Floor 3', 'Austin', 'TX', '78701-1234', 'US')
+                    = '100 Main Street, Floor 3, Austin, TX 78701-1234';
             """
         ).scalar()
     )
@@ -79,8 +108,7 @@ def _is_v7_replay_current(bind, foundation, schema: str) -> bool:
         return False
     has_evidence_fn = bool(
         bind.exec_driver_sql(
-            f"SELECT to_regprocedure('{schema}.addr_evidence_alias_match_v1("
-            "text,text,text,text,text,text,text,text,text,text,text,text,uuid)') IS NOT NULL;"
+            f"SELECT to_regprocedure({_reg_sql_literal(schema, 'addr_evidence_alias_match_v1(text,text,text,text,text,text,text,text,text,text,text,text,uuid)')}) IS NOT NULL;"
         ).scalar()
     )
     if not has_evidence_fn:
@@ -114,7 +142,9 @@ def _refresh_candidate_match_rule_constraint(bind, evidence_alias, schema: str) 
     qschema = evidence_alias._q(schema)
     candidates = f"{qschema}.{evidence_alias._q('address_alias_candidate_v1')}"
     table_exists = bool(
-        bind.exec_driver_sql(f"SELECT to_regclass('{schema}.address_alias_candidate_v1') IS NOT NULL;").scalar()
+        bind.exec_driver_sql(
+            f"SELECT to_regclass({_reg_sql_literal(schema, 'address_alias_candidate_v1')}) IS NOT NULL;"
+        ).scalar()
     )
     if not table_exists:
         return
@@ -157,6 +187,18 @@ def _refresh_candidate_match_rule_constraint(bind, evidence_alias, schema: str) 
         )
 
 
+def _refresh_v7_display_functions(bind, display_v2, schema: str) -> None:
+    renderers = (
+        ("addr_humanize_component_v2(text,text,boolean)", display_v2._humanize_component_function_sql),
+        ("addr_formatted_address_v2(text,text,text,text,text,text)", display_v2._formatted_address_function_sql),
+    )
+    for signature, builder in renderers:
+        if bind.exec_driver_sql(f"SELECT to_regprocedure({_reg_sql_literal(schema, signature)}) IS NOT NULL;").scalar():
+            bind.exec_driver_sql(
+                builder(schema, compound_units=False, subpremise_cleanup=False, ruleset_version=7).strip()
+            )
+
+
 def upgrade() -> None:
     """Replay V7 canonical address functions and expanded evidence-alias match rules."""
     foundation = _migration_module(
@@ -184,22 +226,15 @@ def upgrade() -> None:
             "Canonical address SQL functions need the V7 replay, "
             f"but the current database user does not own functions in schema {schema!r}."
         )
-    foundation._exec_sql_batch(bind, foundation._create_functions_sql(schema))
-    has_display_fn = bool(
-        bind.exec_driver_sql(
-            f"SELECT to_regprocedure('{schema}.addr_humanize_component_v2(text,text,boolean)') IS NOT NULL;"
-        ).scalar()
-    )
-    if has_display_fn:
-        bind.exec_driver_sql(display_v2._humanize_component_function_sql(schema).strip())
+    foundation._exec_sql_batch(bind, foundation._create_functions_sql(schema, ruleset_version=7))
+    _refresh_v7_display_functions(bind, display_v2, schema)
     has_evidence_fn = bool(
         bind.exec_driver_sql(
-            f"SELECT to_regprocedure('{schema}.addr_evidence_alias_match_v1("
-            "text,text,text,text,text,text,text,text,text,text,text,text,uuid)') IS NOT NULL;"
+            f"SELECT to_regprocedure({_reg_sql_literal(schema, 'addr_evidence_alias_match_v1(text,text,text,text,text,text,text,text,text,text,text,text,uuid)')}) IS NOT NULL;"
         ).scalar()
     )
     if has_evidence_fn:
-        bind.exec_driver_sql(evidence_alias._evidence_match_function_sql(schema).strip())
+        bind.exec_driver_sql(evidence_alias._evidence_match_function_sql(schema, match_ruleset_version=1).strip())
     _refresh_candidate_match_rule_constraint(bind, evidence_alias, schema)
     if not _is_v7_replay_current(bind, foundation, schema):
         raise RuntimeError("Canonical V7 address and evidence-alias function replay did not take effect")

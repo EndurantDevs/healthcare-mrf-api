@@ -5,13 +5,13 @@ from sqlalchemy import text
 
 from api.address_score_filter import parse_min_address_score
 from api.address_source_filter import parse_min_address_sources
-from api.network_address_scope import scoped_address_parameters
+from api.network_address_scope import current_network_address_scope, scoped_address_parameters
 from api.plan_pricing_geographic_factors import geographic_prices
 from api.plan_pricing_geographic_membership import positions
-from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable
+from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable, PlanPricingProjectionUnsupported
 from api.plan_pricing_projection_factor_storage import factor_schema
 from api.plan_pricing_shared_providers import nearest_cards, shared_card_rows, uses_nearest_order
-from api.pricing_address_source_filter import qualifying_compact_offices
+from api.pricing_address_source_filter import qualifying_compact_offices, qualifying_office_ownership_clause
 
 
 async def geographic_cards(session, selection, identity, cells, ordinals, args, window):
@@ -19,10 +19,13 @@ async def geographic_cards(session, selection, identity, cells, ordinals, args, 
     from api.ptg2_serving import _factorized_card_frozen_taxonomy, _FactorizedCardCandidateSelection
 
     # The nearest scan does not count address sources; a source threshold keeps the copy path.
-    if uses_nearest_order(args) and not parse_min_address_sources(args):
-        nearest = await nearest_cards(session, selection, identity, ordinals, args, window)
-        if nearest is not None:
-            return nearest
+    if uses_nearest_order(args):
+        if current_network_address_scope() is not None:
+            raise PlanPricingProjectionUnsupported("view=card distance order is not supported for scoped network reads")
+        if not parse_min_address_sources(args):
+            nearest = await nearest_cards(session, selection, identity, ordinals, args, window)
+            if nearest is not None:
+                return nearest
     projection_id = selection.pricing_projection_id
     prices = await geographic_prices(session, projection_id, identity, cells, ordinals, args)
     minimum = prices.minimum_by_npi
@@ -36,8 +39,11 @@ async def geographic_cards(session, selection, identity, cells, ordinals, args, 
         offices = [(npi, prices.cells[min(positions(prices.cells_by_npi[npi]))], None) for npi in ordered]
         rows_by_npi = await shared_card_rows(session, offices, args)
         return candidates, _cards(ordered, [rows_by_npi[npi] for npi in ordered], statistics_by_npi, minimum)
+    minimum_sources = parse_min_address_sources(args)
+    minimum_score = parse_min_address_score(args, use_default=False)
+    ownership_clause = await qualifying_office_ownership_clause(session) if (minimum_sources or minimum_score) else ""
     eligibility, filters = _factorized_card_frozen_taxonomy(
-        args, minimum_score=parse_min_address_score(args, use_default=False)
+        args, minimum_score=minimum_score, ownership_clause=ownership_clause
     )
     cell_result = await session.execute(
         text(f"""
@@ -56,7 +62,7 @@ async def geographic_cards(session, selection, identity, cells, ordinals, args, 
     )
     cards = _cards(ordered, cell_result.mappings(), statistics_by_npi, minimum)
     return candidates, await qualifying_compact_offices(
-        session, cards, parse_min_address_sources(args), minimum_score=parse_min_address_score(args, use_default=False)
+        session, cards, minimum_sources, minimum_score=minimum_score, ownership_clause=ownership_clause
     )
 
 

@@ -62,6 +62,18 @@ from process.ext.utils import (
     return_checksum,
 )
 from process.live_progress import enqueue_live_progress
+from process.npi_address_dates import (
+    PriorAddressDatePreserveOptions as PriorAddressDatePreserveOptions,
+)
+from process.npi_address_dates import (
+    _preserve_staged_npi_address_dates,
+)
+from process.npi_address_dates import (
+    preserve_unchanged_npi_address_dates_sql as preserve_unchanged_npi_address_dates_sql,
+)
+from process.npi_address_dates import (
+    snapshot_prior_npi_addresses_sql as snapshot_prior_npi_addresses_sql,
+)
 from process.npi_canonical_publication import (
     NPI_CANONICAL_TABLES,
     NpiCanonicalPublicationInput,
@@ -128,6 +140,7 @@ _NPPES_EVIDENCE_RECEIPT_KEY = "_nppes_public_evidence_chain_receipt"
 _NPPES_EVIDENCE_METRICS_KEY = "nppes_public_evidence"
 _NPI_IMPORT_LEASE_KEY = "_npi_import_lease"
 _NPI_IMPORT_LEASE_DOMAIN = "healthporta.npi-import-publish.v1"
+_NPI_PRIOR_DATES_SNAPSHOT_KEY = "_npi_prior_dates_snapshot"
 _NPI_PENDING_SAVE_TASKS_KEY = "_npi_pending_save_tasks"
 _NPI_CONTROL_ATTEMPT_ID_KEY = "_control_attempt_id"
 _NPI_CONTROL_ATTEMPT_STARTED_AT_KEY = "_control_attempt_started_at"
@@ -160,6 +173,60 @@ class _NpiImportLease:
         return "<npi-import-lease>"
 
 
+async def _reclaim_abandoned_prior_dates_snapshots(db_schema: str, context: dict) -> None:
+    """Drop stale generated ``npi_addr_prior_dates_<YYYYMMDD>_<hex12>`` tables under bounded locks."""
+    await _assert_npi_import_lease(context)
+    lease = context.get(_NPI_IMPORT_LEASE_KEY)
+    if type(lease) is not _NpiImportLease:
+        return
+    rows = await lease.connection.fetch(
+        "SELECT tablename FROM pg_catalog.pg_tables "
+        "WHERE schemaname = $1 AND tablename ~ '^npi_addr_prior_dates_[0-9]{8}_[0-9a-f]{12}$'",
+        db_schema,
+    )
+    for row in rows:
+        name = str(row["tablename"])
+        try:
+            async with lease.connection.transaction():
+                await lease.connection.execute("SET LOCAL lock_timeout = '500ms';")
+                await lease.connection.execute(f"DROP TABLE IF EXISTS {db_schema}.{name};")
+        except Exception as cleanup_error:
+            print(
+                f"Warning: skipping reclaim of abandoned NPI prior-dates snapshot {db_schema}.{name}: {cleanup_error}"
+            )
+
+
+async def _drop_owned_prior_dates_snapshot(context: dict) -> None:
+    """Drop only the exact temporary prior-address snapshot owned by this lease-holding attempt."""
+    owned = context.get(_NPI_PRIOR_DATES_SNAPSHOT_KEY)
+    if not owned:
+        return
+    db_schema, snapshot_table = owned
+    try:
+        await _assert_npi_import_lease(context)
+    except Exception as lease_error:
+        print(
+            f"Warning: skipping drop of temporary NPI prior-dates snapshot "
+            f"{db_schema}.{snapshot_table} without confirmed import lease: {lease_error}"
+        )
+        return
+    lease = context.get(_NPI_IMPORT_LEASE_KEY)
+    try:
+        tx_factory = getattr(lease.connection, "transaction", None)
+        if callable(tx_factory):
+            async with tx_factory():
+                await lease.connection.execute("SET LOCAL lock_timeout = '500ms';")
+                await lease.connection.execute(f"DROP TABLE IF EXISTS {db_schema}.{snapshot_table};")
+        else:
+            await lease.connection.execute(f"DROP TABLE IF EXISTS {db_schema}.{snapshot_table};")
+    except Exception as cleanup_error:
+        print(
+            f"Warning: failed to drop temporary NPI prior-dates snapshot {db_schema}.{snapshot_table}: {cleanup_error}"
+        )
+    else:
+        context.pop(_NPI_PRIOR_DATES_SNAPSHOT_KEY, None)
+
+
 def _release_lease_after_process_failure(process_attempt):
     """Decorate an NPI process attempt with failure-only lease cleanup."""
 
@@ -172,9 +239,12 @@ def _release_lease_after_process_failure(process_attempt):
         except BaseException:
             context = ctx.get("context") if isinstance(ctx, dict) else None
             if isinstance(context, dict):
-                pending_tasks = context.pop(_NPI_PENDING_SAVE_TASKS_KEY, None)
-                await _cancel_npi_save_tasks(pending_tasks)
-                await _release_npi_import_lease(context, suppress_errors=True)
+                try:
+                    pending_tasks = context.pop(_NPI_PENDING_SAVE_TASKS_KEY, None)
+                    await _cancel_npi_save_tasks(pending_tasks)
+                    await _drop_owned_prior_dates_snapshot(context)
+                finally:
+                    await _release_npi_import_lease(context, suppress_errors=True)
             raise
 
     return process_attempt_with_cleanup
@@ -192,7 +262,10 @@ def _release_lease_after_shutdown(finalize_attempt):
             result = await finalize_attempt(ctx)
         except BaseException:
             if isinstance(context, dict):
-                await _release_npi_import_lease(context, suppress_errors=True)
+                try:
+                    await _drop_owned_prior_dates_snapshot(context)
+                finally:
+                    await _release_npi_import_lease(context, suppress_errors=True)
             raise
         if isinstance(context, dict):
             is_committed = bool(context.get(_NPI_CONTROL_TERMINAL_COMMITTED_KEY))
@@ -870,6 +943,18 @@ async def _assert_nppes_canonical_ready(schema: str) -> None:
             f"NPI canonical address mode requires {schema}.addr_key_v1(...). "
             "Run the address-canonical migration before enabling HLTHPRT_ADDRESS_CANON_SOURCES=nppes."
         )
+    v9_behavior = await db.scalar(
+        f"SELECT ({schema}.addr_key_v1('100 Main St', 'Room 405', 'Austin', 'TX', '78701', 'US') "
+        f"IS DISTINCT FROM {schema}.addr_key_v1('100 Main St', '', 'Austin', 'TX', '78701', 'US')) "
+        f"AND ({schema}.addr_key_v1('100 Main St', 'PMB 18', 'Austin', 'TX', '78701', 'US') "
+        f"IS DISTINCT FROM {schema}.addr_key_v1('100 Main St', '', 'Austin', 'TX', '78701', 'US')) "
+        f"AND ({schema}.addr_key_v1('100 Main St', 'Building A, Suite 200', 'Austin', 'TX', '78701', 'US') "
+        f"IS DISTINCT FROM {schema}.addr_key_v1('100 Main St', 'Suite 200', 'Austin', 'TX', '78701', 'US'));"
+    )
+    if not v9_behavior:
+        raise NPIPrerequisiteError(
+            f"NPI canonical address mode requires V9 {schema}.addr_key_v1(...) behavior before archive resolution."
+        )
     archive_table = archive_table_name()
     archive_exists = await db.scalar(f"SELECT to_regclass('{schema}.{archive_table}');")
     if not archive_exists:
@@ -1163,7 +1248,6 @@ async def process_npi_chunk(ctx, task):
 
 async def _prepare_npi_staging(import_date: str, db_schema: str) -> None:
     """Recreate every canonical NPI staging table for one import attempt."""
-
     for model_class in _NPI_STAGING_CLASSES:
         staged_model = _npi_staging_model(model_class, import_date)
         await db.status(f"DROP TABLE IF EXISTS {db_schema}.{staged_model.__main_table__}_{import_date};")
@@ -1205,6 +1289,7 @@ async def execute_npi_import_attempt(ctx, task=None):  # pragma: no cover
     context["run"] = 0
     context.pop(_NPPES_EVIDENCE_RECEIPT_KEY, None)
     context.pop(_NPPES_EVIDENCE_METRICS_KEY, None)
+    context.pop(_NPI_PRIOR_DATES_SNAPSHOT_KEY, None)
     await raise_if_cancelled(ctx, task)
     if "test_mode" in task:
         context["test_mode"] = bool(task.get("test_mode"))
@@ -1362,8 +1447,61 @@ async def execute_npi_import_attempt(ctx, task=None):  # pragma: no cover
                 # Collect all NPIs from npi_file and pl_file
                 current_sql_chunk_size = sql_chunk_size // 26
                 npi_set = await _collect_nppes_npi_set(legacy_layout, "primary", npi_file)
+                staged_addr_table = _npi_staging_model(NPIAddress, import_date).__tablename__
+                staged_npi_data_table = _npi_staging_model(NPIData, import_date).__tablename__
+                owned_snapshot = context.get(_NPI_PRIOR_DATES_SNAPSHOT_KEY)
+                prior_file_seq = count_files - 1
+                if owned_snapshot is not None:
+                    _, prior_dates_snapshot = owned_snapshot
+                else:
+                    await _reclaim_abandoned_prior_dates_snapshots(db_schema, context)
+                    snapshot_stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+                    prior_dates_snapshot = f"npi_addr_prior_dates_{snapshot_stamp}_{uuid.uuid4().hex[:12]}"
+                    create_snapshot_sql = (
+                        f"CREATE TABLE {db_schema}.{prior_dates_snapshot} ("
+                        "npi bigint NOT NULL, type varchar(32) NOT NULL, checksum bigint, "
+                        "address_key uuid, first_line text, second_line text, city_name text, "
+                        "state_name text, postal_code text, country_code text, "
+                        "file_seq integer NOT NULL DEFAULT 0, date_added date)"
+                    )
+                    lease = context.get(_NPI_IMPORT_LEASE_KEY)
+                    if type(lease) is _NpiImportLease:
+                        await lease.connection.execute(create_snapshot_sql)
+                    else:
+                        await db.status(create_snapshot_sql)
+                    context[_NPI_PRIOR_DATES_SNAPSHOT_KEY] = (db_schema, prior_dates_snapshot)
+                primary_snap_sql, primary_absence_sql = snapshot_prior_npi_addresses_sql(
+                    db_schema,
+                    prior_dates_snapshot,
+                    staged_addr_table,
+                    addr_types=("primary", "mail"),
+                    staged_npi_data_table=staged_npi_data_table,
+                )
+                pl_npi_set = await _collect_nppes_npi_set(legacy_layout, "practice_location", pl_file)
+                secondary_snap_sql, secondary_absence_sql = snapshot_prior_npi_addresses_sql(
+                    db_schema,
+                    prior_dates_snapshot,
+                    staged_addr_table,
+                    addr_types=("secondary",),
+                    staged_npi_data_table=staged_npi_data_table,
+                )
+                # Snapshot and delete replaced secondary locations before deleting staged NPIData,
+                # so secondary absence markers still see NPIs present in the prior file.
+                table = _npi_staging_model(NPIAddress, import_date)
+                pl_npi_list = list(pl_npi_set)
+                chunk_size = 10000
+                npi_column = getattr(table, "npi")
+                for index in range(0, len(pl_npi_list), chunk_size):
+                    await raise_if_cancelled(ctx, task)
+                    chunk = pl_npi_list[index : index + chunk_size]
+                    await db.status(secondary_snap_sql, npis=chunk, file_seq=prior_file_seq)
+                    if secondary_absence_sql is not None:
+                        await db.status(secondary_absence_sql, npis=chunk, file_seq=prior_file_seq)
+                    delete_stmt = db.delete(table.__table__).where(npi_column.in_(chunk))
+                    delete_stmt = delete_stmt.where(table.type == "secondary")
+                    await delete_stmt.status()
 
-                for cls in (NPIData, NPIDataTaxonomyGroup, NPIDataTaxonomy, NPIAddress):
+                for cls in (NPIAddress, NPIData, NPIDataTaxonomyGroup, NPIDataTaxonomy):
                     table = _npi_staging_model(cls, import_date)
                     npi_list = list(npi_set)
                     chunk_size = 1000
@@ -1371,24 +1509,15 @@ async def execute_npi_import_attempt(ctx, task=None):  # pragma: no cover
                     for index in range(0, len(npi_list), chunk_size):
                         await raise_if_cancelled(ctx, task)
                         chunk = npi_list[index : index + chunk_size]
+                        if cls is NPIAddress:
+                            await db.status(primary_snap_sql, npis=chunk, file_seq=prior_file_seq)
+                            if primary_absence_sql is not None:
+                                await db.status(primary_absence_sql, npis=chunk, file_seq=prior_file_seq)
                         delete_stmt = db.delete(table.__table__).where(npi_column.in_(chunk))
                         if cls is NPIAddress:
                             delete_stmt = delete_stmt.where((table.type == "primary") | (table.type == "mail"))
                         await delete_stmt.status()
                 print(f"Cleaned up models for {len(npi_set)} NPIs due to multiple files.")
-
-                npi_set = await _collect_nppes_npi_set(legacy_layout, "practice_location", pl_file)
-
-                table = _npi_staging_model(NPIAddress, import_date)
-                npi_list = list(npi_set)
-                chunk_size = 10000
-                npi_column = getattr(table, "npi")
-                for index in range(0, len(npi_list), chunk_size):
-                    await raise_if_cancelled(ctx, task)
-                    chunk = npi_list[index : index + chunk_size]
-                    delete_stmt = db.delete(table.__table__).where(npi_column.in_(chunk))
-                    delete_stmt = delete_stmt.where(table.type == "secondary")
-                    await delete_stmt.status()
 
                 npi_set = await _collect_nppes_npi_set(legacy_layout, "other_name", other_file)
 
@@ -2418,6 +2547,20 @@ async def finalize_npi_import_attempt(ctx):  # pragma: no cover
                 "set HLTHPRT_NPI_OPENADDRESSES_BACKFILL=1 to run it."
             )
 
+    owned_snapshot = context.get(_NPI_PRIOR_DATES_SNAPSHOT_KEY)
+    prior_dates_snapshot = owned_snapshot[1] if (owned_snapshot and owned_snapshot[0] == db_schema) else None
+    await timed_shutdown_phase(
+        "preserve_unchanged_npi_address_dates",
+        _preserve_staged_npi_address_dates(
+            db_schema,
+            test.__tablename__,
+            NPIAddress.__main_table__,
+            has_table_fn=has_table,
+            has_table_column_fn=has_table_column,
+            extra_prior_table=prior_dates_snapshot,
+        ),
+    )
+
     async def _timed_geo_update(
         staged_address_model,
         archive_source: str,
@@ -2836,6 +2979,7 @@ WHERE
     committed_result_by_name = context.get(_NPI_CONTROL_COMMITTED_RESULT_KEY)
     if type(committed_result_by_name) is not dict:
         raise NPIPrerequisiteError("NPI publication result is invalid")
+    await _drop_owned_prior_dates_snapshot(context)
     await provider_geo_search.refresh_after_publication("npi", test_mode=bool(ctx["context"].get("test_mode")))
     _print_time_info_best_effort(ctx["context"]["start"])
     return committed_result_by_name

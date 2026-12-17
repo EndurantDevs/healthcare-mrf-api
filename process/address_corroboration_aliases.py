@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 
+from process import address_corroboration_v9 as v9
 from process.address_corroboration_building_key import BUILDING_KEY_HOUSE_PATTERN, building_key_sql
 
 
@@ -15,33 +16,40 @@ class AliasSqlConfig:
     has_mrf_evidence: bool = False
     archive_table: str | None = None
     affected_group_table: str | None = None
+    has_stage_second_line: bool = False
+    has_overlay_second_line: bool = False
+    has_mrf_second_line: bool = False
 
 
 def _spelling_keys(source: str) -> str:
     """Normalize each distinct spelling once, keeping the original office and premise."""
     joins: list[str] = []
-    key = building_key_sql("first_line", "postal_code", lateral_joins=joins)
+    key = building_key_sql("first_line", "postal_code", second_line_expr="second_line", lateral_joins=joins)
     return f"SELECT npi, address_key, premise_key, {key} AS legacy_key FROM {source} " + " ".join(joins)
 
 
-def _stage_candidates(schema: str, stage: str, scope: str) -> str:
+def _stage_candidates(schema: str, stage: str, scope: str, config: AliasSqlConfig) -> str:
     npi = "COALESCE(t.npi, t.inferred_npi)"
+    second_line = "t.second_line::text" if config.has_stage_second_line else "NULL::text"
+    not_mailbox = v9.payer_not_mailbox_sql(schema, "t.first_line", second_line)
     eligible = f"""t.entity_type = 'npi' AND {npi} IS NOT NULL AND t.address_key IS NOT NULL
-              AND t.address_precision = 'street' AND LOWER(COALESCE(t.type, '')) <> 'mail'"""
+              AND t.address_precision = 'street' AND LOWER(COALESCE(t.type, '')) <> 'mail'
+              AND {not_mailbox}"""
     return f"""
     variant_offices AS MATERIALIZED (
         SELECT {npi} AS npi, t.address_key,
-               ARRAY_AGG(ROW(t.premise_key, t.first_line::text,
+               ARRAY_AGG(ROW(t.premise_key, t.first_line::text, {second_line},
                              COALESCE(NULLIF(t.zip5, ''), t.postal_code)::text)) AS spellings
         FROM {schema}.{stage} AS t {scope}
         WHERE {eligible}
         GROUP BY {npi}, t.address_key
-        HAVING MIN(t.first_line COLLATE "C") <> MAX(t.first_line COLLATE "C")
+        HAVING MIN(COALESCE(t.first_line, '') || E'\\x1f' || COALESCE({second_line}, '') COLLATE "C")
+            <> MAX(COALESCE(t.first_line, '') || E'\\x1f' || COALESCE({second_line}, '') COLLATE "C")
     ),
     stage_spellings AS MATERIALIZED (
-        SELECT DISTINCT v.npi, v.address_key, s.premise_key, s.first_line, s.postal_code
+        SELECT DISTINCT v.npi, v.address_key, s.premise_key, s.first_line, s.second_line, s.postal_code
         FROM variant_offices AS v
-        CROSS JOIN LATERAL unnest(v.spellings) AS s(premise_key uuid, first_line text, postal_code text)
+        CROSS JOIN LATERAL unnest(v.spellings) AS s(premise_key uuid, first_line text, second_line text, postal_code text)
     ),
     stage_keys AS MATERIALIZED (
         {_spelling_keys("stage_spellings")}
@@ -57,9 +65,11 @@ def _stage_candidates(schema: str, stage: str, scope: str) -> str:
     )"""
 
 
-def _clinician_inputs(schema: str, stage: str, scope: str) -> str:
+def _clinician_inputs(schema: str, stage: str, scope: str, config: AliasSqlConfig) -> str:
     # Group stage witnesses before the per-clinician proof so an unindexed candidate is scanned once.
     # IS TRUE keeps membership as a hashed subquery even when the planner estimates only one office.
+    second_line = "t.second_line::text" if config.has_stage_second_line else "NULL::text"
+    not_mailbox = v9.payer_not_mailbox_sql(schema, "t.first_line", second_line)
     return f"""
     grouped_offices AS MATERIALIZED (
         SELECT npi, ARRAY_AGG(ROW(address_key, premise_key, members)) AS offices
@@ -67,31 +77,37 @@ def _clinician_inputs(schema: str, stage: str, scope: str) -> str:
     ),
     stage_spelling_groups AS (
         SELECT COALESCE(t.npi, t.inferred_npi) AS npi,
-               ARRAY_AGG(ROW(t.address_key, t.premise_key, t.first_line::text,
+               ARRAY_AGG(ROW(t.address_key, t.premise_key, t.first_line::text, {second_line},
                              COALESCE(NULLIF(t.zip5, ''), t.postal_code)::text)) AS spellings
         FROM {schema}.{stage} AS t {scope}
         WHERE t.entity_type = 'npi' AND LOWER(COALESCE(t.type, '')) <> 'mail'
+          AND {not_mailbox}
           AND (COALESCE(t.npi, t.inferred_npi) IN (SELECT npi FROM grouped_offices)) IS TRUE
         GROUP BY COALESCE(t.npi, t.inferred_npi) ORDER BY 1
     )"""
 
 
 def _observation_rows(schema: str, config: AliasSqlConfig) -> str:
-    # All observations can expose a conflicting office, including a stale source.
+    # All non-mailbox observations can expose a conflicting office, including a stale source.
     rows = [
-        """SELECT batch.npi, s.address_key, s.premise_key, s.first_line, s.postal_code
-           FROM unnest(batch.spellings) AS s(address_key uuid, premise_key uuid, first_line text, postal_code text)"""
+        """SELECT batch.npi, s.address_key, s.premise_key, s.first_line, s.second_line, s.postal_code
+           FROM unnest(batch.spellings) AS s(address_key uuid, premise_key uuid, first_line text, second_line text, postal_code text)"""
     ]
     if config.overlay_table:
         premise = "f.premise_key" if config.has_overlay_premise_key else "NULL::uuid"
+        ov_l2 = "f.second_line::text" if config.has_overlay_second_line else "NULL::text"
+        ov_not_mailbox = v9.payer_not_mailbox_sql(schema, "f.first_line", ov_l2)
         rows.append(f"""
-            SELECT n.npi, f.address_key, {premise}, f.first_line, f.postal_code
-            FROM clinicians AS n JOIN {schema}.{config.overlay_table} AS f ON f.npi = n.npi""")
+            SELECT n.npi, f.address_key, {premise}, f.first_line, {ov_l2}, f.postal_code
+            FROM clinicians AS n JOIN {schema}.{config.overlay_table} AS f ON f.npi = n.npi
+            WHERE {ov_not_mailbox}""")
     if config.has_mrf_evidence:
+        mrf_l2 = "m.second_line::text" if config.has_mrf_second_line else "NULL::text"
+        mrf_not_mailbox = v9.payer_not_mailbox_sql(schema, "m.first_line", mrf_l2)
         rows.append(f"""
-            SELECT n.npi, m.address_key, NULL::uuid, m.first_line, m.postal_code
+            SELECT n.npi, m.address_key, NULL::uuid, m.first_line, {mrf_l2}, m.postal_code
             FROM clinicians AS n JOIN {schema}.mrf_address_evidence AS m ON m.npi = n.npi
-            WHERE LOWER(COALESCE(m.type,'')) <> 'mail'""")
+            WHERE LOWER(COALESCE(m.type,'')) <> 'mail' AND {mrf_not_mailbox}""")
     return " UNION ALL ".join(rows)
 
 
@@ -127,7 +143,7 @@ def _clinician_proof(schema: str, config: AliasSqlConfig) -> str:
     ),
     clinicians AS MATERIALIZED (SELECT batch.npi),
     spellings AS MATERIALIZED (
-        SELECT DISTINCT npi, address_key, premise_key, first_line, postal_code FROM ({observations}) AS sources
+        SELECT DISTINCT npi, address_key, premise_key, first_line, second_line, postal_code FROM ({observations}) AS sources
     ),
     observations AS MATERIALIZED (
         {_spelling_keys("spellings")}
@@ -167,7 +183,7 @@ def _clinician_proof(schema: str, config: AliasSqlConfig) -> str:
 def select_aliases(schema: str, stage: str, config: AliasSqlConfig, scope: str) -> str:
     """Compare every witness and conflicting claim for one clinician at a time."""
     return f"""
-    WITH {_stage_candidates(schema, stage, scope)}, {_clinician_inputs(schema, stage, scope)}
+    WITH {_stage_candidates(schema, stage, scope, config)}, {_clinician_inputs(schema, stage, scope, config)}
     SELECT resolved.npi, resolved.legacy_key, resolved.building_key
     FROM (
         SELECT g.npi, g.offices, s.spellings FROM grouped_offices AS g JOIN stage_spelling_groups AS s USING (npi)

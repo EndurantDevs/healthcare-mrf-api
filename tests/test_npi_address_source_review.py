@@ -161,7 +161,8 @@ async def test_native_phone_lateral_retains_a_qualified_overlay_office(minimum, 
             await connection.execute(
                 text("""CREATE TEMP TABLE entity_address_unified (
                     npi bigint, inferred_npi bigint, address_key uuid, source_count integer,
-                    type text, location_key text, phone_number text, telephone_number text
+                    type text, location_key text, phone_number text, telephone_number text,
+                    entity_type text DEFAULT 'npi'
                 ) ON COMMIT DROP""")
             )
             await connection.execute(
@@ -189,47 +190,71 @@ async def test_native_phone_lateral_retains_a_qualified_overlay_office(minimum, 
         await engine.dispose()
 
 
+async def _seed_phone_overlay_service_fixture(connection) -> None:
+    """Seed one direct practice row plus one mail-only overlay row sharing a phone number."""
+    for statement in (
+        """CREATE TEMP TABLE entity_address_unified (
+            location_key text, npi bigint, inferred_npi bigint, address_key uuid,
+            source_count integer, type text, phone_number text, telephone_number text,
+            entity_type text DEFAULT 'npi') ON COMMIT DROP""",
+        """INSERT INTO entity_address_unified VALUES
+            ('loc-1',1234567890,NULL,'00000000-0000-0000-0000-000000000001',3,'practice','3125550100',NULL),
+            ('loc-2',1234567890,NULL,'00000000-0000-0000-0000-000000000002',4,'mail','3125550101',NULL)""",
+        """CREATE TEMP TABLE provider_directory_source AS
+            SELECT 'source'::text AS source_id, 'endpoint'::text AS endpoint_id""",
+        """CREATE TEMP TABLE provider_directory_endpoint_dataset AS
+            SELECT 'dataset'::text AS dataset_id, 'endpoint'::text AS endpoint_id,
+                   'run'::text AS acquisition_root_run_id, 'run'::text AS import_run_id,
+                   true AS is_current, 'published'::text AS status,
+                   now() AS published_at, NULL::timestamptz AS superseded_at""",
+        """CREATE TEMP TABLE provider_directory_dataset_resource AS
+            SELECT 'dataset'::text AS dataset_id, 'Location'::text AS resource_type,
+                   'resource'::text AS resource_id""",
+        """CREATE TEMP TABLE provider_directory_address_overlay AS
+            SELECT 1234567890::bigint AS npi,
+                   '00000000-0000-0000-0000-000000000002'::uuid AS address_key,
+                   'source'::text AS source_id, 'run'::text AS last_seen_run_id,
+                   'record'::text AS source_record_id, ARRAY['record']::varchar[] AS member_record_ids,
+                   'Location'::text AS resource_type,
+                   'resource'::text AS resource_id, '3125550100'::text AS phone_number""",
+    ):
+        await connection.execute(text(statement))
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("minimum,address_suffix", [(0, "2"), (3, "1")])
-async def test_native_phone_overlay_cannot_replace_a_qualifying_service_address(minimum, address_suffix):
+@pytest.mark.parametrize("minimum", [0, 3])
+async def test_native_phone_overlay_cannot_replace_a_qualifying_service_address(minimum):
+    """Ensure mail-only overlay rows never displace a valid direct practice match at zero or positive thresholds."""
     dsn = os.getenv(POSTGRES_DSN_ENV)
     if not dsn:
         pytest.skip(f"set {POSTGRES_DSN_ENV} for the PostgreSQL proof")
     engine = create_async_engine(_sqlalchemy_async_dsn(dsn))
     try:
         async with engine.begin() as connection:
-            for statement in (
-                """CREATE TEMP TABLE entity_address_unified (
-                    npi bigint, inferred_npi bigint, address_key uuid, source_count integer,
-                    type text, phone_number text, telephone_number text) ON COMMIT DROP""",
-                """INSERT INTO entity_address_unified VALUES
-                    (1234567890,NULL,'00000000-0000-0000-0000-000000000001',3,'practice','3125550100',NULL),
-                    (1234567890,NULL,'00000000-0000-0000-0000-000000000002',4,'mail','3125550101',NULL)""",
-                """CREATE TEMP TABLE provider_directory_source AS
-                    SELECT 'source'::text AS source_id, 'endpoint'::text AS endpoint_id""",
-                """CREATE TEMP TABLE provider_directory_endpoint_dataset AS
-                    SELECT 'dataset'::text AS dataset_id, 'endpoint'::text AS endpoint_id,
-                           'run'::text AS acquisition_root_run_id, 'run'::text AS import_run_id,
-                           true AS is_current, 'published'::text AS status,
-                           now() AS published_at, NULL::timestamptz AS superseded_at""",
-                """CREATE TEMP TABLE provider_directory_dataset_resource AS
-                    SELECT 'dataset'::text AS dataset_id, 'Location'::text AS resource_type,
-                           'resource'::text AS resource_id""",
-                """CREATE TEMP TABLE provider_directory_address_overlay AS
-                    SELECT 1234567890::bigint AS npi,
-                           '00000000-0000-0000-0000-000000000002'::uuid AS address_key,
-                           'source'::text AS source_id, 'run'::text AS last_seen_run_id,
-                           'record'::text AS source_record_id, 'Location'::text AS resource_type,
-                           'resource'::text AS resource_id, '3125550100'::text AS phone_number""",
-            ):
-                await connection.execute(text(statement))
+            await _seed_phone_overlay_service_fixture(connection)
             candidates = npi._address_phone_candidates_cte(
                 "pg_temp.entity_address_unified", min_address_sources=minimum
             ).replace("mrf.", "pg_temp.")
+            params_by_name = {"phone_digits": "3125550100", "min_address_sources": minimum, "candidate_limit": 1}
             query_result = await connection.execute(
                 text(f"WITH {candidates} SELECT provider_npi, address_key::text FROM phone_candidates"),
-                {"phone_digits": "3125550100", "min_address_sources": minimum, "candidate_limit": 1},
+                params_by_name,
             )
-            assert query_result.all() == [(1234567890, f"00000000-0000-0000-0000-00000000000{address_suffix}")]
+            assert query_result.all() == [(1234567890, "00000000-0000-0000-0000-000000000001")]
+            selection = npi._address_phone_candidates_lateral_from("pg_temp.entity_address_unified", "a", minimum)
+            final_result = await connection.execute(
+                text(f"WITH {candidates} SELECT a.npi, a.location_key, a.address_key::text {selection}"),
+                params_by_name,
+            )
+            assert final_result.all() == [(1234567890, "loc-1", "00000000-0000-0000-0000-000000000001")]
+            if minimum == 0:
+                raw_overlay = await connection.execute(
+                    text(
+                        f"WITH {candidates} SELECT address_key::text FROM phone_candidate_rows "
+                        "WHERE provider_directory_matched"
+                    ),
+                    params_by_name,
+                )
+                assert raw_overlay.all() == [("00000000-0000-0000-0000-000000000002",)]
     finally:
         await engine.dispose()

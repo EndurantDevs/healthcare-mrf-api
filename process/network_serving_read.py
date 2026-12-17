@@ -50,6 +50,11 @@ class PinnedNetworkServingManifest:
         return getattr(self, "_factored_membership", False) is True
 
     @property
+    def address_columns(self) -> frozenset[str] | None:
+        """Return physical address columns observed when this generation was pinned, if known."""
+        return getattr(self, "_address_columns", None)
+
+    @property
     def candidate_relation_pins(self):
         """Return the selected generation's complete schema-qualified query inputs."""
         base_tables = (
@@ -106,6 +111,65 @@ def _object(value):
     return value
 
 
+def _pinned_address_columns_sql() -> str:
+    """Read physical address column names once while pinning a published generation."""
+    artifact_schema = (
+        "coalesce("
+        "candidate.validation_json#>>'{serving_readiness,address_artifact,namespace,name}',"
+        "candidate.validation_json#>>'{address_source,schema_name}')"
+    )
+    artifact_table = (
+        "coalesce("
+        "candidate.validation_json#>>'{serving_readiness,address_artifact,table,table_name}',"
+        "candidate.validation_json#>>'{serving_readiness,address_artifact,table,name}',"
+        "candidate.validation_json#>>'{address_source,table_name}')"
+    )
+    base_schema = (
+        "coalesce("
+        "candidate.validation_json#>>'{serving_readiness,geo_search,sources,base,schema_name}',"
+        f"{artifact_schema})"
+    )
+    base_table = (
+        "coalesce("
+        "candidate.validation_json#>>'{serving_readiness,geo_search,sources,base,table_name}',"
+        f"{artifact_table})"
+    )
+    uses_artifact_base = (
+        f"({base_schema} IS NOT DISTINCT FROM {artifact_schema} AND {base_table} IS NOT DISTINCT FROM {artifact_table})"
+    )
+    retained_ref = (
+        "format('%I.%I',"
+        "candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,schema_name}',"
+        "candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,table_name}')"
+    )
+    oid_retained_ref = (
+        f"format('%I.%I',{artifact_schema},"
+        "coalesce("
+        "candidate.validation_json#>>'{serving_readiness,address_artifact,table,name}',"
+        "candidate.validation_json#>>'{address_source,table_name}') || '_retained_' || "
+        "to_hex((candidate.validation_json#>>'{serving_readiness,address_artifact,table,oid}')::bigint))"
+    )
+    live_ref = f"format('%I.%I',{base_schema},{base_table})"
+    return (
+        "(SELECT array_agg(att.attname::text) FROM pg_catalog.pg_attribute att "
+        "WHERE att.attrelid=to_regclass(CASE "
+        "WHEN candidate.validation_json#>>'{serving_readiness,component}'='compact_network_serving' THEN "
+        "coalesce("
+        f"CASE WHEN {uses_artifact_base} "
+        "AND candidate.validation_json#>>'{serving_readiness,address_artifact,contract}'="
+        "'network_address_artifact.postgres.v1' "
+        "AND candidate.validation_json#>>'{serving_readiness,address_artifact,revision}'='2' "
+        "AND candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,table_name}' IS NOT NULL "
+        f"THEN CASE WHEN to_regclass({retained_ref}) IS NOT NULL THEN {retained_ref} END END,"
+        f"CASE WHEN {uses_artifact_base} "
+        "AND coalesce(candidate.validation_json#>>'{serving_readiness,address_artifact,table,oid}','') ~ '^[0-9]+$' "
+        f"THEN CASE WHEN to_regclass({oid_retained_ref}) IS NOT NULL THEN {oid_retained_ref} END END,"
+        f"{live_ref}) "
+        "ELSE format('%I.entity_address_unified',candidate.schema_name) END) "
+        "AND att.attnum>0 AND NOT att.attisdropped)"
+    )
+
+
 async def _read_manifest(connection, namespace, generation_id, *, include_ineligible=False):
     pin_table = (
         "CASE WHEN candidate.validation_json#>>'{serving_readiness,component}'='compact_network_serving' "
@@ -126,7 +190,8 @@ async def _read_manifest(connection, namespace, generation_id, *, include_inelig
  jsonb_build_object('candidate_id',manifest.candidate_id,'generation_id',manifest.generation_id,
  'schema_revision',manifest.schema_revision,'source_generations',manifest.source_generations,
  'approved_custom_revision',manifest.approved_custom_revision,
- 'manifest_sha256',manifest.manifest_sha256,'eligible',manifest.eligible)::text AS manifest_json
+ 'manifest_sha256',manifest.manifest_sha256,'eligible',manifest.eligible)::text AS manifest_json,
+ {address_columns} AS address_columns
  FROM (
   SELECT manifest.* FROM {namespace}.network_serving_manifest manifest
   WHERE manifest.generation_id=coalesce($1::bigint,
@@ -141,7 +206,9 @@ async def _read_manifest(connection, namespace, generation_id, *, include_inelig
  AND coalesce(octet_length(candidate.validation_json::text),0)<=1048576
  AND octet_length(candidate.source_generations::text)<=1048576
  AND coalesce(octet_length(candidate.source_recipes_json::text),0)<=1048576
- AND octet_length(manifest.source_generations::text)<=1048576""".format(namespace=namespace, pin_table=pin_table),
+ AND octet_length(manifest.source_generations::text)<=1048576""".format(
+                namespace=namespace, pin_table=pin_table, address_columns=_pinned_address_columns_sql()
+            ),
             generation_id,
             include_ineligible,
         )
@@ -257,6 +324,9 @@ def _pinned_manifest(entry, *, layout=None):
     )
     if layout is not None:
         _attach_compact_layout_capabilities(pinned, candidate, layout, schema)
+    raw_columns = entry["address_columns"] if "address_columns" in entry.keys() else None
+    if raw_columns:
+        object.__setattr__(pinned, "_address_columns", frozenset(str(col) for col in raw_columns if col))
     return pinned
 
 

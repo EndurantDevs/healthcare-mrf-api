@@ -367,7 +367,7 @@ fn canonical_address_and_version_cli_emit_production_contracts() {
     assert!(evidence_version.status.success());
     assert_eq!(
         String::from_utf8(evidence_version.stdout).unwrap().trim(),
-        "address_evidence_alias_native_v1"
+        "address_evidence_alias_native_v2"
     );
 
     let invalid_input = temporary.path().join("invalid-addresses.copy");

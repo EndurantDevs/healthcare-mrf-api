@@ -218,7 +218,10 @@ def test_unified_aggregation_renders_selected_components_locally():
 
 
 def test_unified_generation_receipt_fences_formatted_address_version():
-    expected_version = f"address_archive_v2:v2+fmt-v{unified.ADDRESS_FORMAT_VERSION}"
+    expected_version = (
+        f"address_archive_v2:v2+canon-v{unified.CURRENT_ADDRESS_CANON_RULESET_VERSION}"
+        f"+fmt-v{unified.ADDRESS_FORMAT_VERSION}"
+    )
 
     assert unified.BASE_ADDRESS_VERSION == expected_version
     assert unified.ALIAS_BASE_ADDRESS_VERSION_PREFIX == (f"{expected_version}+alias-v1:g")

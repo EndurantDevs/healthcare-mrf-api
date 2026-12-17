@@ -11,13 +11,23 @@ import os
 import re
 
 from alembic import op
+from process.ext.address_canon_v7_sql import (
+    _ROUTE_HASH_CANON_SQL_PAT,
+    _compound_route_slash_sql,
+    _route_hash_can_peel_sql,
+    fold_translate_args_sql,
+    sql_in_list,
+    sql_literal,
+)
 from process.ext.address_format import ADDRESS_UNIT_PREFIX_DISPLAY
 from process.ext.address_format_constants import (
     _AMBIGUOUS_UNIT_WORDS,
     DISPLAY_CONTAINER_UNIT_PREFIXES,
+    DISPLAY_KEPT_UNIT_PREFIXES,
+    DISPLAY_MAILBOX_UNIT_PREFIXES,
     DISPLAY_TENANT_UNIT_PREFIXES,
 )
-from process.ext.address_pub28 import PUB28_UNIT_DESIGNATOR_MAP
+from process.ext.address_pub28 import PUB28_DIRECTIONAL_MAP, PUB28_UNIT_DESIGNATOR_MAP
 
 revision = "20260815010000_address_formatted_display_v2"
 down_revision = "20260814010000_fhir_formulary_uhc_selected_receipt"
@@ -37,6 +47,16 @@ _DISPLAY_SPACE_CODEPOINTS = (
     8194,
     8193,
     8192,
+)
+_DISPLAY_SPACE_CODEPOINTS_V9 = (
+    *_DISPLAY_SPACE_CODEPOINTS,
+    8200,
+    5760,
+    8287,
+    12288,
+    8232,
+    8233,
+    133,
 )
 
 
@@ -155,6 +175,7 @@ _CLEANUP_PEEL_LOOP_TEMPLATE = """
                     rtrim(btrim(substring(' ' || cleaned FROM 1 FOR cut_pos)), ' ,;:'),
                     ''
                 );
+                EXIT WHEN unit_prefix_code = 'rm' AND NOT allow_rm_unit AND street_value IS NULL;{hash_guard_exit_sql}
                 IF component_kind = 'line1'
                    AND unit_match IS NOT NULL
                    AND lower(COALESCE(unit_match[2], '')) = ANY(ARRAY[{ambiguous_words}])
@@ -188,8 +209,7 @@ _CLEANUP_PEEL_LOOP_TEMPLATE = """
                          AND unit_source_value ~* '[a-z]'
                     THEN upper(unit_source_value)
                     WHEN upper(unit_source_value) = ANY(ARRAY[
-                        'APO', 'CMR', 'CR', 'DPO', 'FM', 'FPO', 'HC', 'I',
-                        'PMB', 'PO', 'PSC', 'RR', 'SH', 'SR', 'US'
+                        {unit_value_acronyms}
                     ])
                     THEN upper(unit_source_value)
                     WHEN unit_source_value ~ '^[A-Z][a-z]+([A-Z][a-z]+)*$'
@@ -207,19 +227,7 @@ _CLEANUP_PEEL_LOOP_TEMPLATE = """
                 EXIT WHEN cleaned IS NULL;
               END LOOP;
             END IF;
-            has_local_tenant := ('ste' = ANY(unit_prefixes))
-                OR ('unit' = ANY(unit_prefixes))
-                OR ('apt' = ANY(unit_prefixes));
-            drop_containers := strip_containers OR has_local_tenant;
-            kept_unit_parts := ARRAY[]::text[];
-            IF cardinality(unit_parts) > 0 THEN
-                FOR index_value IN 1..cardinality(unit_parts) LOOP
-                    IF unit_prefixes[index_value] IN ({tenant_prefixes})
-                       OR (NOT drop_containers AND unit_prefixes[index_value] IN ({container_prefixes})) THEN
-                        kept_unit_parts := array_append(kept_unit_parts, unit_parts[index_value]);
-                    END IF;
-                END LOOP;
-            END IF;
+{filter_kept_units_sql}
             IF component_kind = 'line2' THEN
                 IF cleaned IS NULL AND cardinality(unit_parts) > 0 THEN
                     IF keep_streetless THEN
@@ -239,6 +247,38 @@ _CLEANUP_PEEL_LOOP_TEMPLATE = """
             unit_parts := kept_unit_parts;"""
 
 
+def _display_filter_kept_units_sql(ruleset_version: int) -> tuple[frozenset[str], str]:
+    """Return the kept-prefix set and PL/pgSQL unit filter block for V8 or V9 display cleanup."""
+    if ruleset_version >= 9:
+        kept_set = DISPLAY_KEPT_UNIT_PREFIXES
+        filter_sql = rf"""            kept_unit_parts := ARRAY[]::text[];
+            IF cardinality(unit_parts) > 0 THEN
+                FOR index_value IN 1..cardinality(unit_parts) LOOP
+                    IF unit_prefixes[index_value] IN ({_sql_in(kept_set)})
+                       AND NOT (strip_containers AND unit_prefixes[index_value] IN ({_sql_in(DISPLAY_CONTAINER_UNIT_PREFIXES)})) THEN
+                        kept_unit_parts := array_append(kept_unit_parts, unit_parts[index_value]);
+                    END IF;
+                END LOOP;
+            END IF;"""
+        return kept_set, filter_sql
+    v8_tenants = frozenset({"ste", "unit", "apt"})
+    kept_set = v8_tenants | DISPLAY_CONTAINER_UNIT_PREFIXES
+    filter_sql = rf"""            has_local_tenant := ('ste' = ANY(unit_prefixes))
+                OR ('unit' = ANY(unit_prefixes))
+                OR ('apt' = ANY(unit_prefixes));
+            drop_containers := strip_containers OR has_local_tenant;
+            kept_unit_parts := ARRAY[]::text[];
+            IF cardinality(unit_parts) > 0 THEN
+                FOR index_value IN 1..cardinality(unit_parts) LOOP
+                    IF unit_prefixes[index_value] IN ({_sql_in(v8_tenants)})
+                       OR (NOT drop_containers AND unit_prefixes[index_value] IN ({_sql_in(DISPLAY_CONTAINER_UNIT_PREFIXES)})) THEN
+                        kept_unit_parts := array_append(kept_unit_parts, unit_parts[index_value]);
+                    END IF;
+                END LOOP;
+            END IF;"""
+    return kept_set, filter_sql
+
+
 def _display_unit_peel_loop_cleanup_sql(
     *,
     raw_tail_unit: str,
@@ -248,8 +288,9 @@ def _display_unit_peel_loop_cleanup_sql(
     unit_prefix_cases: str,
     unit_value_cases: str,
     compound_tail: str,
+    ruleset_version: int = 9,
 ) -> str:
-    """Build the PL/pgSQL tail-peeling and subpremise-filtering block for V8 display cleanup."""
+    """Build the PL/pgSQL tail-peeling and subpremise-filtering block for V8/V9 display cleanup."""
     display_tail_pat = (
         rf"(^|[[:space:],])({unit_designators})([.]?[[:space:]]*(?:#[[:space:]]*)?)"
         rf"(?:([A-Za-z0-9][A-Za-z0-9-]*{compound_tail})(?:[[:space:]]+([A-Za-z0-9]))?)?[.,;:]*[[:space:]]*$"
@@ -260,6 +301,7 @@ def _display_unit_peel_loop_cleanup_sql(
     )
     ms_slash_pat = r"\mm[[:space:]]*/[[:space:]]*s\M[.]?(?=[[:space:]]*[-:/#]?[[:space:]]*[a-z]?-?[0-9])"
     hash_ms_pat = r"#[[:space:]]*ms\M[.]?(?=[[:space:]]*[-:/#]?[[:space:]]*[a-z]?-?[0-9])"
+    kept_set, filter_kept_units_sql = _display_filter_kept_units_sql(ruleset_version)
     return _CLEANUP_PEEL_LOOP_TEMPLATE.format(
         raw_tail_unit=raw_tail_unit,
         street_suffix_normalizer=street_suffix_normalizer,
@@ -271,11 +313,31 @@ def _display_unit_peel_loop_cleanup_sql(
         mail_stop_pat=mail_stop_pat,
         ms_slash_pat=ms_slash_pat,
         hash_ms_pat=hash_ms_pat,
-        kept_prefixes=_sql_in(DISPLAY_TENANT_UNIT_PREFIXES | DISPLAY_CONTAINER_UNIT_PREFIXES),
-        tenant_prefixes=_sql_in(DISPLAY_TENANT_UNIT_PREFIXES),
-        container_prefixes=_sql_in(DISPLAY_CONTAINER_UNIT_PREFIXES),
+        kept_prefixes=_sql_in(kept_set),
+        filter_kept_units_sql=filter_kept_units_sql,
         ambiguous_words=_sql_in(_AMBIGUOUS_UNIT_WORDS),
+        unit_value_acronyms=_unit_value_acronyms_sql(ruleset_version),
+        hash_guard_exit_sql=(
+            "\n                EXIT WHEN unit_prefix_code = 'ste' AND NOT allow_hash_unit "
+            "AND street_value IS NULL AND left(ltrim(cleaned, E' \\t\\r\\n\\f/' || chr(11)), 1) = '#';"
+            if ruleset_version >= 9
+            else ""
+        ),
     )
+
+
+def _unit_value_acronyms_sql(ruleset_version: int) -> str:
+    return (
+        "'APO', 'CMR', 'CR', 'DPO', 'FM', 'FPO', 'HC', 'I', 'PMB', 'PO', 'PSC', 'RM', 'RR', 'SH', 'SR', 'US'"
+        if ruleset_version >= 9
+        else "'APO', 'CMR', 'CR', 'DPO', 'FM', 'FPO', 'HC', 'I', 'PMB', 'PO', 'PSC', 'RR', 'SH', 'SR', 'US'"
+    )
+
+
+def _space_translation_args(ruleset_version: int) -> tuple[str, str]:
+    """Return PostgreSQL translate() source and target expressions for display whitespace."""
+    codepoints = _DISPLAY_SPACE_CODEPOINTS_V9 if ruleset_version >= 9 else _DISPLAY_SPACE_CODEPOINTS
+    return " || ".join(f"chr({cp})" for cp in codepoints), "'" + (" " * len(codepoints)) + "'"
 
 
 def _humanize_component_function_sql(
@@ -283,6 +345,7 @@ def _humanize_component_function_sql(
     *,
     compound_units: bool = True,
     subpremise_cleanup: bool = True,
+    ruleset_version: int = 9,
 ) -> str:
     compound_tail = "(?:[[:space:]]*[/&][[:space:]]*[A-Za-z0-9-]+)?" if compound_units else ""
     qschema = _q(schema)
@@ -291,7 +354,7 @@ def _humanize_component_function_sql(
     unit_stripper = f"{qschema}.{_q('addr_strip_duplicate_tail_unit_v1')}"
     raw_tail_unit = f"{qschema}.{_q('addr_raw_tail_unit_v1')}"
     street_suffix_normalizer = f"{qschema}.{_q('addr_street_suffix_token_v1')}"
-    translated_spaces = " || ".join(f"chr({codepoint})" for codepoint in _DISPLAY_SPACE_CODEPOINTS)
+    translated_spaces, translated_space_targets = _space_translation_args(ruleset_version)
     unit_designators = "|".join(
         re.escape(value).replace("'", "''") for value in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
     )
@@ -342,6 +405,9 @@ def _humanize_component_function_sql(
         ms_end integer;
         strip_containers boolean := false;
         keep_streetless boolean := false;
+        allow_rm_unit boolean := true;"""
+        + ("\n        allow_hash_unit boolean := true;" if ruleset_version >= 9 else "")
+        + """
         has_local_tenant boolean := false;
         drop_containers boolean := false;"""
         if subpremise_cleanup
@@ -358,6 +424,22 @@ def _humanize_component_function_sql(
         ELSIF component_kind = 'line2_streetless' THEN
             component_kind := 'line2';
             keep_streetless := true;
+        ELSIF component_kind = 'line2_no_rm' THEN
+            component_kind := 'line2';
+            allow_rm_unit := false;"""
+        + (
+            """
+        ELSIF component_kind = 'line2_no_hash' THEN
+            component_kind := 'line2';
+            allow_hash_unit := false;
+        ELSIF component_kind = 'line2_no_rm_hash' THEN
+            component_kind := 'line2';
+            allow_rm_unit := false;
+            allow_hash_unit := false;"""
+            if ruleset_version >= 9
+            else ""
+        )
+        + """
         END IF;"""
         if subpremise_cleanup
         else ""
@@ -442,8 +524,7 @@ def _humanize_component_function_sql(
                              AND unit_source_value ~* '[a-z]'
                         THEN upper(unit_source_value)
                         WHEN upper(unit_source_value) = ANY(ARRAY[
-                            'APO', 'CMR', 'CR', 'DPO', 'FM', 'FPO', 'HC', 'I',
-                            'PMB', 'PO', 'PSC', 'RR', 'SH', 'SR', 'US'
+                            {_unit_value_acronyms_sql(ruleset_version)}
                         ])
                         THEN upper(unit_source_value)
                         WHEN unit_source_value ~ '^[A-Z][a-z]+([A-Z][a-z]+)*$'
@@ -517,6 +598,7 @@ def _humanize_component_function_sql(
             unit_prefix_cases=unit_prefix_cases,
             unit_value_cases=unit_value_cases,
             compound_tail=compound_tail,
+            ruleset_version=ruleset_version,
         )
         if subpremise_cleanup
         else legacy_peel_block
@@ -561,7 +643,7 @@ def _humanize_component_function_sql(
             translate(
                 normalize(COALESCE(input_value, ''), NFC),
                 {translated_spaces},
-                '            '
+                {translated_space_targets}
             ),
             '[[:space:]]+', ' ', 'g'
         )), '');
@@ -805,7 +887,7 @@ def _humanize_component_function_sql(
                     THEN upper_token
                     WHEN upper_token = ANY(ARRAY[
                         'APO', 'CMR', 'CR', 'DPO', 'FM', 'FPO', 'HC', 'I',
-                        'PMB', 'PO', 'PSC', 'RR', 'SH', 'SR', 'US'
+                        'PMB', 'PO', 'PSC', {"'RM', " if ruleset_version >= 9 else ""}'RR', 'SH', 'SR', 'US'
                     ])
                     THEN upper_token
                     WHEN token ~ '^[A-Z][a-z]+([A-Z][a-z]+)*$'
@@ -830,36 +912,93 @@ def _humanize_component_function_sql(
     """
 
 
+def _formatted_address_v9_guards_sql() -> tuple[str, str, str]:
+    """Return V9 split-route RM and ``#`` guard declarations, setup SQL, and CASE branch."""
+    fold_from, fold_to = fold_translate_args_sql(ruleset_version=9)
+    route_pat_sql = sql_literal(_ROUTE_HASH_CANON_SQL_PAT)
+    directionals_in = sql_in_list(set(PUB28_DIRECTIONAL_MAP))
+    rm_can_peel_sql = _route_hash_can_peel_sql("f1_rm_pre", "f1_rm_toks", directionals_in=directionals_in)
+    compound_rm_sql = _compound_route_slash_sql("f1_rm_pre", "f1_rm_toks")
+    route_can_peel_sql = _route_hash_can_peel_sql("f1_fold", "f1_toks", directionals_in=directionals_in)
+    decls_sql = (
+        "\n        allow_line2_hash boolean := true;"
+        "\n        f1_fold text;"
+        "\n        f1_toks text[];"
+        "\n        f1_rm_pre text;"
+        "\n        f1_rm_toks text[];"
+        "\n        f2_fold text;"
+        "\n        l2_lead_sep text;"
+        "\n        f2_after_sep text;"
+    )
+    setup_sql = (
+        f"strip_containers := false;\n"
+        f"            f1_fold := translate(COALESCE(first_line, ''), {fold_from}, {fold_to});\n"
+        f"            f2_fold := btrim(translate(COALESCE(second_line, ''), {fold_from}, {fold_to}), E' \\t\\r\\n\\f' || chr(11));\n"
+        f"            l2_lead_sep := CASE WHEN left(f2_fold, 1) IN ('/', '&') THEN left(f2_fold, 1) ELSE '' END;\n"
+        f"            f2_after_sep := CASE WHEN l2_lead_sep <> '' THEN ltrim(substring(f2_fold FROM 2), E' \\t\\r\\n\\f' || chr(11)) ELSE f2_fold END;\n"
+        f"            f1_rm_pre := f1_fold || l2_lead_sep;\n"
+        f"            f1_rm_toks := array_remove(regexp_split_to_array(f1_rm_pre, '[^a-z0-9]+'), '');\n"
+        f"            allow_line2_rm := NOT (NOT ({rm_can_peel_sql}) AND f2_after_sep ~ '^rm(\\.?[-:/#\\s0-9]|$)');\n"
+        f"            allow_line2_hash := NOT (l2_lead_sep <> '' AND {compound_rm_sql});\n"
+        f"            IF allow_line2_hash AND f1_fold ~ {route_pat_sql} THEN\n"
+        f"                f1_fold := regexp_replace(f1_fold, {route_pat_sql}, '\\1');\n"
+        f"                f1_toks := array_remove(regexp_split_to_array(f1_fold, '[^a-z0-9]+'), '');\n"
+        f"                allow_line2_hash := ({route_can_peel_sql});\n"
+        f"            END IF;"
+    )
+    case_sql = (
+        "\n                WHEN NOT allow_line2_rm AND NOT allow_line2_hash THEN 'line2_no_rm_hash'"
+        "\n                WHEN NOT allow_line2_rm THEN 'line2_no_rm'"
+        "\n                WHEN NOT allow_line2_hash THEN 'line2_no_hash'"
+    )
+    return decls_sql, setup_sql, case_sql
+
+
 def _formatted_address_function_sql(
     schema: str,
     *,
     compound_units: bool = True,
     subpremise_cleanup: bool = True,
+    ruleset_version: int = 9,
 ) -> str:
     humanizer = f"{_q(schema)}.{_q('addr_humanize_component_v2')}"
     function = f"{_q(schema)}.{_q('addr_formatted_address_v2')}"
     street_normalizer = f"{_q(schema)}.{_q('addr_street_norm_v1')}"
     unit_normalizer = f"{_q(schema)}.{_q('addr_unit_norm_v1')}"
-    translated_spaces = " || ".join(f"chr({codepoint})" for codepoint in _DISPLAY_SPACE_CODEPOINTS)
+    space_codepoints = _DISPLAY_SPACE_CODEPOINTS_V9 if ruleset_version >= 9 else _DISPLAY_SPACE_CODEPOINTS
+    translated_spaces = " || ".join(f"chr({codepoint})" for codepoint in space_codepoints)
+    translated_space_targets = "'" + (" " * len(space_codepoints)) + "'"
+    v9_decls_sql, v9_setup_sql, no_hash_branch_sql = (
+        _formatted_address_v9_guards_sql()
+        if ruleset_version >= 9
+        else ("", "", "\n                WHEN NOT allow_line2_rm THEN 'line2_no_rm'")
+    )
     cleanup_decls = (
         """
         combined_unit text;
         combined_street text;
         strip_containers boolean := false;
-        keep_line2_all boolean := false;"""
+        keep_line2_all boolean := false;
+        allow_line2_rm boolean := true;"""
+        + v9_decls_sql
         if subpremise_cleanup
         else ""
+    )
+    strip_containers_sql = (
+        v9_setup_sql
+        if ruleset_version >= 9
+        else """strip_containers := (
+                combined_unit LIKE 'ste%'
+                OR combined_unit LIKE 'unit%'
+                OR combined_unit LIKE 'apt%'
+            );"""
     )
     line_render_sql = (
         f"""
         IF us_style THEN
             combined_unit := COALESCE({unit_normalizer}(first_line, second_line), '');
             combined_street := COALESCE({street_normalizer}(first_line, second_line), '');
-            strip_containers := (
-                combined_unit LIKE 'ste%'
-                OR combined_unit LIKE 'unit%'
-                OR combined_unit LIKE 'apt%'
-            );
+            {strip_containers_sql}
             keep_line2_all := (combined_street = '' OR combined_street LIKE 'pobox%');
         END IF;
         line_one := {humanizer}(
@@ -871,7 +1010,7 @@ def _formatted_address_function_sql(
             second_line,
             CASE
                 WHEN keep_line2_all THEN 'line2_streetless'
-                WHEN strip_containers THEN 'line2_no_container'
+                WHEN strip_containers THEN 'line2_no_container'{no_hash_branch_sql}
                 ELSE 'line2'
             END,
             us_style
@@ -930,7 +1069,7 @@ def _formatted_address_function_sql(
             translate(
                 normalize(COALESCE(country_code, ''), NFC),
                 {translated_spaces},
-                '            '
+                {translated_space_targets}
             ),
             '[[:space:]]+', ' ', 'g'
         )), '');

@@ -19,7 +19,7 @@ from process import address_evidence_alias_native as native_alias
 from process import address_evidence_alias_process as native_process
 from process.address_numeric_grid_alias_support import NumericGridAliasRequest
 from process.ext import address_alias_sql, address_evidence_alias_sql
-from tests.test_address_numeric_grid_alias import _Recorder, _load_evidence_migration
+from tests.test_address_numeric_grid_alias import _load_evidence_migration, _Recorder
 
 alias_workflow = importlib.import_module("process.address_numeric_grid_alias")
 alias_execution = importlib.import_module("process.address_numeric_grid_alias_execution")
@@ -77,16 +77,14 @@ def test_evidence_alias_sql_requires_visible_same_npi_exact_matches():
     assert "target.country_code = source.country_code" in sql
     assert "count(distinct target_address_key)" in normalized
     assert "global_related_targets" in normalized
-    assert "join \"mrf\".\"address_archive_v2\" as target" in normalized
+    assert 'join "mrf"."address_archive_v2" as target' in normalized
     assert "target_strict_source_count < 2" in normalized
     assert "match_classification" in sql
     assert "'exact'" in sql
     assert "premise_only" not in normalized
     assert "similarity(" not in normalized
     assert "levenshtein" not in normalized
-    fence_sql = address_evidence_alias_sql.evidence_input_stale_count_sql(
-        schema="mrf"
-    )
+    fence_sql = address_evidence_alias_sql.evidence_input_stale_count_sql(schema="mrf")
     assert "base_address_version" in fence_sql
     assert "alias-v1:g" in fence_sql
 
@@ -102,9 +100,7 @@ def test_evidence_migration_adds_auditable_exact_match_contract(monkeypatch):
     normalized = " ".join(" ".join(sql.split()) for sql in recorder.statements)
 
     assert migration.revision == "20260816020000_address_evidence_alias"
-    assert migration.down_revision == (
-        "20260816010000_provider_directory_terminal_publication_guard"
-    )
+    assert migration.down_revision == ("20260816010000_provider_directory_terminal_publication_guard")
     assert "evidence_gated_address_match_v1" in normalized
     assert "match_rule varchar(64)" in normalized
     assert "match_classification varchar(16)" in normalized
@@ -147,7 +143,7 @@ def test_native_evidence_settings_and_summary_are_fail_closed(monkeypatch, tmp_p
     with output_path.open("rb") as output_file:
         output_sha256 = native_alias._sha256_file(output_file)
     summary_map = {
-        "contract": "address_evidence_alias_native_v1",
+        "contract": "address_evidence_alias_native_v2",
         **{
             field: 0
             for field in (
@@ -175,18 +171,14 @@ def test_native_evidence_settings_and_summary_are_fail_closed(monkeypatch, tmp_p
     )
     for invalid_summary in invalid_summaries:
         with pytest.raises(RuntimeError):
-            native_alias._validated_summary_file(
-                io.BytesIO(json.dumps(invalid_summary).encode())
-            )
+            native_alias._validated_summary_file(io.BytesIO(json.dumps(invalid_summary).encode()))
     assert native_alias._copied_count(None) is None
 
 
 @pytest.mark.asyncio
 async def test_native_evidence_driver_requires_both_copy_methods():
     raw_connection = SimpleNamespace(driver_connection=object())
-    connection = SimpleNamespace(
-        get_raw_connection=AsyncMock(return_value=raw_connection)
-    )
+    connection = SimpleNamespace(get_raw_connection=AsyncMock(return_value=raw_connection))
     session = SimpleNamespace(connection=AsyncMock(return_value=connection))
     assert await native_alias._driver(session) is None
 
@@ -206,10 +198,7 @@ async def test_native_evidence_copy_receipt_must_match(
     error_message,
 ):
     with ExitStack() as native_stack:
-        native_files = tuple(
-            native_stack.enter_context(native_alias.tempfile.TemporaryFile())
-            for _ in range(6)
-        )
+        native_files = tuple(native_stack.enter_context(native_alias.tempfile.TemporaryFile()) for _ in range(6))
         native_files[-2].write(b"candidate\n")
         digest = native_alias._sha256_file(native_files[-2])
         summary_by_field = {
@@ -217,9 +206,7 @@ async def test_native_evidence_copy_receipt_must_match(
             "candidate_rows": 1,
         }
         monkeypatch.setattr(native_alias, "_run_scanner", AsyncMock())
-        monkeypatch.setattr(
-            native_alias, "_validated_summary_file", lambda _file: summary_by_field
-        )
+        monkeypatch.setattr(native_alias, "_validated_summary_file", lambda _file: summary_by_field)
         driver = SimpleNamespace(copy_to_table=AsyncMock(return_value=copy_status))
         with pytest.raises(RuntimeError, match=error_message):
             await native_alias._copy_native_shadow_candidates(
@@ -261,9 +248,7 @@ async def test_alias_runner_does_not_mark_failures_before_run_creation(monkeypat
     mark_failed = AsyncMock()
     monkeypatch.setattr(alias_execution, "_mark_failed_cancellation_resistant", mark_failed)
     for error in (RuntimeError("synthetic failure"), asyncio.CancelledError()):
-        runner = alias_workflow._NumericGridAliasRunner(
-            NumericGridAliasRequest(mode="shadow")
-        )
+        runner = alias_workflow._NumericGridAliasRunner(NumericGridAliasRequest(mode="shadow"))
         monkeypatch.setattr(
             runner,
             "_prepare_and_execute",
@@ -313,9 +298,7 @@ async def test_reviewed_shadow_policy_must_match(
     policy_by_field,
     error_message,
 ):
-    shadow_record = SimpleNamespace(
-        _mapping={"status": "sealed", "candidate_digest": "a" * 64, **policy_by_field}
-    )
+    shadow_record = SimpleNamespace(_mapping={"status": "sealed", "candidate_digest": "a" * 64, **policy_by_field})
     monkeypatch.setattr(alias_store.db, "first", AsyncMock(return_value=shadow_record))
     with pytest.raises(ValueError, match=error_message):
         await alias_store._load_reviewed_shadow(

@@ -41,19 +41,15 @@ fn load_memberships(
     while reader.read_line(&mut line)? > 0 {
         input_rows += 1;
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        let Some((raw_npi, raw_key)) = trimmed.split_once('\t') else {
-            return Err(invalid(
-                "address evidence membership COPY row has 1 fields, expected 2",
-            ));
-        };
-        if raw_key.contains('\t') {
-            let count = 2 + raw_key.bytes().filter(|&b| b == b'\t').count();
+        let raw_fields: Vec<&str> = trimmed.split('\t').collect();
+        if raw_fields.len() != 8 {
             return Err(invalid(format!(
-                "address evidence membership COPY row has {count} fields, expected 2"
+                "address evidence membership COPY row has {} fields, expected 8",
+                raw_fields.len()
             )));
         }
-        let npi_cow = decode_copy_cow(raw_npi);
-        let key_cow = decode_copy_cow(raw_key);
+        let npi_cow = decode_copy_cow(raw_fields[0]);
+        let key_cow = decode_copy_cow(raw_fields[1]);
         if let (Some(npi_text), Some(key)) = (npi_cow.as_deref(), key_cow.as_deref())
             && npi_validity(npi_text) == NpiValidity::Valid
             && let Some(&index) = key_index.get(key)
@@ -72,12 +68,22 @@ fn load_memberships(
                 }
             }
             if row.visible_valid && in_scope(row, config) {
-                memberships.push((
-                    npi_text
+                let candidate = RawAddress {
+                    first: decode_copy_field(raw_fields[2]),
+                    second: decode_copy_field(raw_fields[3]),
+                    city: decode_copy_field(raw_fields[4]),
+                    state: decode_copy_field(raw_fields[5]),
+                    postal: decode_copy_field(raw_fields[6]),
+                    country: decode_copy_field(raw_fields[7]),
+                };
+                let raw_override = (candidate != row.raw).then_some(candidate);
+                memberships.push(MembershipRow {
+                    npi: npi_text
                         .parse::<u64>()
                         .expect("validated 10-digit NPI parses as u64"),
                     index,
-                ));
+                    raw_override,
+                });
             }
         }
         line.clear();
@@ -113,12 +119,12 @@ fn topology_allows(
         && !active_sources.contains_key(target_key)
 }
 
-fn membership_groups(memberships: &[(u64, u32)]) -> Vec<(usize, usize)> {
+fn membership_groups(memberships: &[MembershipRow]) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
     let mut start = 0usize;
     while start < memberships.len() {
         let mut end = start + 1;
-        while end < memberships.len() && memberships[end].0 == memberships[start].0 {
+        while end < memberships.len() && memberships[end].npi == memberships[start].npi {
             end += 1;
         }
         if end - start >= 2 {
@@ -131,7 +137,7 @@ fn membership_groups(memberships: &[(u64, u32)]) -> Vec<(usize, usize)> {
 
 fn pair_matches(
     rows: &[ArchiveRow],
-    memberships: &[(u64, u32)],
+    memberships: &[MembershipRow],
     config: &RunConfig,
     active_sources: &HashMap<String, Option<String>>,
     active_targets: &HashSet<String>,
@@ -140,11 +146,36 @@ fn pair_matches(
     let results: Vec<(Vec<PairMatch>, u64)> = groups
         .par_iter()
         .map(|&(start, end)| {
+            let group = &memberships[start..end];
+            let mut target_indexes: Vec<u32> = group
+                .iter()
+                .filter_map(|m| {
+                    let target = &rows[m.index as usize];
+                    let target_override_ok = m.raw_override.as_ref().is_none_or(|raw| {
+                        let raw_target = build_override_archive_row(target, raw);
+                        raw_target.raw_geo.is_some()
+                            && raw_target.raw_geo == target.raw_geo
+                            && raw_target.identity.is_some()
+                            && raw_target.identity == target.identity
+                    });
+                    target_override_ok.then_some(m.index)
+                })
+                .collect();
+            target_indexes.dedup();
+            if target_indexes.is_empty() || group.len() < 2 {
+                return (Vec::new(), 0);
+            }
             let mut matches = Vec::new();
             let mut pairs = 0u64;
-            for &(npi, source_index) in &memberships[start..end] {
+            for source_row in group {
+                let npi = source_row.npi;
+                let source_index = source_row.index;
                 let source = &rows[source_index as usize];
-                for &(_, target_index) in &memberships[start..end] {
+                let raw_source = source_row
+                    .raw_override
+                    .as_ref()
+                    .map(|raw| build_override_archive_row(source, raw));
+                for &target_index in &target_indexes {
                     if source_index == target_index {
                         continue;
                     }
@@ -156,6 +187,12 @@ fn pair_matches(
                     }
                     pairs += 1;
                     if let Some(mut matched) = match_pair(source, target) {
+                        if let Some(raw_src) = raw_source.as_ref()
+                            && match_pair(raw_src, target)
+                                .is_none_or(|raw_matched| raw_matched.rule != matched.rule)
+                        {
+                            continue;
+                        }
                         if matched.relation == StreetRelation::Direction
                             && target.strict_bits.count_ones() <= source.strict_bits.count_ones()
                         {
@@ -325,7 +362,7 @@ fn preferred_pairs(
             source,
             target,
             rule: best.rule,
-            evidence_npi: matches.iter().map(|matched| matched.npi).min().unwrap(),
+            evidence_npi: best.npi,
             evidence_npi_count: evidence_npis.len() as u32,
             marker_conflict: conflict,
         });
@@ -382,7 +419,10 @@ fn write_candidates(
             || downstream.contains(&candidate.target)
         {
             "ambiguous"
-        } else if target.strict_bits.count_ones() < 2 {
+        } else if target.strict_bits.count_ones() < 2
+            || (candidate.rule != "unit_designator_punctuation"
+                && candidate.evidence_npi_count < 2)
+        {
             "insufficient_provenance"
         } else {
             "eligible"

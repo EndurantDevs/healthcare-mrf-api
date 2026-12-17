@@ -25,16 +25,11 @@ from process.ptg_parts.rust_scanner import (
     _ptg2_rust_scanner_binary,
 )
 
-
 logger = logging.getLogger(__name__)
 ADDRESS_EVIDENCE_ALIAS_NATIVE_ENV = "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_NATIVE"
-ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT = "address_evidence_alias_native_v1"
-ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS_ENV = (
-    "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS"
-)
-ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR_ENV = (
-    "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR"
-)
+ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT = "address_evidence_alias_native_v2"
+ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS_ENV = "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS"
+ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR_ENV = "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR"
 _CANDIDATE_COLUMNS = (
     "run_id",
     "source_address_key",
@@ -124,9 +119,7 @@ async def _is_native_version_current(
     except Exception as error:
         logger.warning("native address evidence version check failed: %s", error)
         return False
-    return _is_canon_version_match(canonical_payload) and (
-        evidence_contract == ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT
-    )
+    return _is_canon_version_match(canonical_payload) and (evidence_contract == ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT)
 
 
 def _archive_copy_sql(archive: str) -> str:
@@ -148,13 +141,22 @@ def _archive_copy_sql(archive: str) -> str:
     """
 
 
-def _membership_copy_sql(schema: str) -> str:
+def _membership_copy_sql(schema: str, *, has_unified_raw_fields: bool = True) -> str:
+    if not has_unified_raw_fields:
+        raise ValueError("evidence_alias_requires_unified_raw_columns")
     unified = _relation(schema, "entity_address_unified")
     return f"""
-        SELECT COALESCE(npi, inferred_npi)::text,
-               address_key::text
+        SELECT npi::text,
+               address_key::text,
+               first_line,
+               second_line,
+               city_name,
+               state_name,
+               postal_code,
+               COALESCE(country_code, 'US')
         FROM {unified}
         WHERE type IN ('primary', 'secondary', 'practice', 'site')
+          AND npi IS NOT NULL
           AND address_key IS NOT NULL
     """
 
@@ -174,10 +176,7 @@ async def _driver(session: Any) -> Any | None:
     connection = await session.connection()
     raw_connection = await connection.get_raw_connection()
     driver = getattr(raw_connection, "driver_connection", raw_connection)
-    if (
-        getattr(driver, "copy_from_query", None) is None
-        or getattr(driver, "copy_to_table", None) is None
-    ):
+    if getattr(driver, "copy_from_query", None) is None or getattr(driver, "copy_to_table", None) is None:
         return None
     return driver
 
@@ -226,9 +225,7 @@ def _validated_summary_file(source: BinaryIO) -> dict[str, Any]:
         "elapsed_ms",
     ):
         if type(summary.get(field)) is not int or summary[field] < 0:
-            raise RuntimeError(
-                f"Rust address evidence summary field is invalid: {field}"
-            )
+            raise RuntimeError(f"Rust address evidence summary field is invalid: {field}")
     digest = summary.get("output_sha256")
     if not isinstance(digest, str) or len(digest) != 64:
         raise RuntimeError("Rust address evidence output digest is invalid")
@@ -247,9 +244,7 @@ def _sha256_file(source: BinaryIO) -> str:
 
 
 def _native_scratch_directory() -> Path | None:
-    raw_path = os.getenv(ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR_ENV) or os.getenv(
-        "HLTHPRT_WORKER_STATE_DIR"
-    )
+    raw_path = os.getenv(ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR_ENV) or os.getenv("HLTHPRT_WORKER_STATE_DIR")
     if not raw_path:
         return None
     scratch_directory = Path(raw_path)
@@ -293,8 +288,21 @@ async def _export_native_shadow_files(
         _,
         _,
     ) = native_files
+    from process.ext.address_evidence_alias_sql import REQUIRED_UNIFIED_RAW_COLUMNS
+
+    raw_col_count = int(
+        await driver.fetchval(
+            "SELECT count(DISTINCT attname)::integer FROM pg_catalog.pg_attribute "
+            "WHERE attrelid = to_regclass($1) AND attname = ANY($2::text[]) AND attnum > 0 AND NOT attisdropped",
+            _relation(schema, "entity_address_unified"),
+            list(REQUIRED_UNIFIED_RAW_COLUMNS),
+        )
+        or 0
+    )
+    if raw_col_count != len(REQUIRED_UNIFIED_RAW_COLUMNS):
+        raise ValueError("evidence_alias_requires_unified_raw_columns")
     await _export_copy(driver, _archive_copy_sql(archive), archive_file)
-    await _export_copy(driver, _membership_copy_sql(schema), membership_file)
+    await _export_copy(driver, _membership_copy_sql(schema, has_unified_raw_fields=True), membership_file)
     await _export_copy(driver, _alias_copy_sql(schema), aliases_file)
     config_file.write(
         json.dumps(
@@ -371,14 +379,9 @@ async def _run_anonymous_native_shadow(
     """Run the scanner against anonymous files retained through candidate COPY."""
     with ExitStack() as native_stack:
         native_files = tuple(
-            native_stack.enter_context(
-                tempfile.TemporaryFile(mode="w+b", dir=scratch_directory)
-            )
-            for _ in range(6)
+            native_stack.enter_context(tempfile.TemporaryFile(mode="w+b", dir=scratch_directory)) for _ in range(6)
         )
-        native_paths = tuple(
-            descriptor_root / str(stream.fileno()) for stream in native_files
-        )
+        native_paths = tuple(descriptor_root / str(stream.fileno()) for stream in native_files)
         await _export_native_shadow_files(
             driver,
             archive=str(scope_by_field["archive"]),

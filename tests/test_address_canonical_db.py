@@ -303,7 +303,8 @@ async def test_address_sql_building_unit_identity():
         == "7281eearlldr"
     )
     assert (
-        await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('7281 E EARLL DR STE 1 BLDG A', 'Ste 1 Bldg A');") == "ste1"
+        await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('7281 E EARLL DR STE 1 BLDG A', 'Ste 1 Bldg A');")
+        == "bldga~ste1"
     )
 
 
@@ -340,7 +341,7 @@ async def test_address_sql_office_unit_identity():
     )
     assert (
         await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('1623 3rd Ave Ste 201 Ofc 5', 'Ste 201 Ofc 5');")
-        == "ste201ste5"
+        == "ste201~ste5"
     )
 
 
@@ -350,7 +351,7 @@ async def test_address_sql_unit_token_normalization():
     schema = os.getenv("HLTHPRT_DB_SCHEMA", "mrf")
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('100 Main Street Basement', '');") == ""
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('100 Main Street', 'Penthouse');") == ""
-    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St Ste 200', 'Apt 5');") == "apt5ste200"
+    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St Ste 200', 'Apt 5');") == "apt5~ste200"
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St', 'Suite E');") == "stee"
     assert await db.scalar(f"SELECT {schema}.addr_street_norm_v1('123 Main St', 'Suite E');") == "123mainst"
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St', 'Suite 200 A');") == "ste200a"

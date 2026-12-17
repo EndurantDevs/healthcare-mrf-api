@@ -6,13 +6,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from process.address_corroboration_building_key import building_key_sql
+from process import address_corroboration_v9 as v9
+from process.address_corroboration_building_key import (
+    alias_compat_sig_sql,
+    building_key_and_compat_sql,
+)
 
 V8_PECOS_SOURCE_BIT = 16
 V8_W_PECOS_FFS = 0.90
 V8_W_PECOS_FFS_CO_BONUS = 0.20
 V8_PECOS_FANOUT_EXP = 0.25
 V8_EXTREME_FANOUT_FREE_LOCS = 10
+V8_SECONDARY_EXACT_ESCAPE_MIN_PAYERS = v9.SECONDARY_EXACT_ESCAPE_MIN_PAYERS
 V8_EXACT_OFFICE_ESCAPE_MIN_PAYERS = 3
 V8_EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD = 95
 V8_ANCHOR_CORROBORATION_MIN_PAYERS = 2
@@ -22,7 +27,7 @@ V8_OFFICE_MARGIN_TOLERANCE = 1e-12
 
 @dataclass(frozen=True)
 class V8ScoreConstants:
-    """Numeric constants shared between Python and SQL V8 shard builders."""
+    """Numeric constants shared between Python and SQL V9 shard builders."""
 
     bias: float
     best_margin: float
@@ -43,6 +48,8 @@ class V8ScoreConstants:
     nppes_bit: int
     cms_bit: int
     recent_months: int
+    scoring_version: int = 9
+    recent_cutoff_iso: str | None = None
 
 
 def _default_source_stats_sql(consts: V8ScoreConstants) -> dict[str, str]:
@@ -70,15 +77,18 @@ def source_stats_v8_sql(
     *,
     has_source_stats_table: bool,
     has_v8_columns: bool,
+    has_version_column: bool = False,
 ) -> dict[str, str]:
-    """Return SQL fragments joining fitted source stats and optional V8 metadata."""
+    """Return SQL fragments joining fitted source stats and optional V8/V9 metadata."""
     if not has_source_stats_table:
         return _default_source_stats_sql(consts)
+    version_f = f" AND fs.scoring_version = {int(consts.scoring_version)}" if has_version_column else ""
+    version_m = f" AND ms.scoring_version = {int(consts.scoring_version)}" if has_version_column else ""
     rho_f = "LEFT JOIN fhir_rho_counts AS frc ON frc.npi = fw.npi AND frc.building_key = fw.building_key AND frc.parent_key = fw.parent_key"
     rho_m = "LEFT JOIN mrf_rho_counts AS mrc ON mrc.npi = mw.npi AND mrc.building_key = mw.building_key AND mrc.parent_key = mw.parent_key"
     return {
-        "f_join": f"LEFT JOIN {db_schema}.address_corroboration_source_stats AS fs ON fs.channel = 'f' AND fs.parent_key = fw.parent_key",
-        "m_join": f"LEFT JOIN {db_schema}.address_corroboration_source_stats AS ms ON ms.channel = 'm' AND ms.parent_key = mw.parent_key",
+        "f_join": f"LEFT JOIN {db_schema}.address_corroboration_source_stats AS fs ON fs.channel = 'f' AND fs.parent_key = fw.parent_key{version_f}",
+        "m_join": f"LEFT JOIN {db_schema}.address_corroboration_source_stats AS ms ON ms.channel = 'm' AND ms.parent_key = mw.parent_key{version_m}",
         "f_pos": f"COALESCE(fs.llr_pos::double precision, {consts.default_f_pos:.8f}::double precision)",
         "f_neg": f"COALESCE(fs.llr_neg::double precision, {consts.default_f_neg:.8f}::double precision)",
         "m_pos": f"COALESCE(ms.llr_pos::double precision, {consts.default_m_pos:.8f}::double precision)",
@@ -106,6 +116,36 @@ def _fanout_mult_sql(n_locs_expr: str) -> str:
     )
 
 
+def _stage_rows_joins_and_exprs(
+    db_schema: str,
+    *,
+    has_second_line_column: bool,
+) -> tuple[str, str, str, str, str, str]:
+    second_line_expr = "t.second_line" if has_second_line_column else "NULL::text"
+    bldg_joins: list[str] = []
+    stage_bldg_expr, stage_compat_expr = building_key_and_compat_sql(
+        "t.first_line",
+        "COALESCE(NULLIF(t.zip5, ''), t.postal_code)",
+        "COALESCE(t.premise_key, t.address_key)",
+        second_line_expr="t.second_line" if has_second_line_column else None,
+        lateral_joins=bldg_joins,
+        alias_prefix="stgbk",
+    )
+    canon_lateral, unit_norm_expr, is_mailbox_expr = v9.stage_canon_lateral_sql(
+        db_schema,
+        "t.first_line",
+        second_line_expr,
+    )
+    return (
+        "\n          ".join(bldg_joins),
+        stage_bldg_expr,
+        stage_compat_expr,
+        canon_lateral,
+        unit_norm_expr,
+        is_mailbox_expr,
+    )
+
+
 def stage_rows_cte_sql(
     db_schema: str,
     stage_table: str,
@@ -113,15 +153,19 @@ def stage_rows_cte_sql(
     alias_clause: tuple[str, str],
     *,
     has_entity_subtype_column: bool,
+    has_second_line_column: bool = False,
 ) -> str:
-    """Build the V8 ``stage_rows`` CTE with building-key V3 and organization detection."""
+    """Build the V9 ``stage_rows_raw`` CTE with V4 building keys, compat_sig, and unit_norm."""
     entity_npi = "COALESCE(t.npi, t.inferred_npi)"
     alias_join, alias_key = alias_clause
-    stage_bldg_expr = building_key_sql(
-        "t.first_line",
-        "COALESCE(NULLIF(t.zip5, ''), t.postal_code)",
-        "COALESCE(t.premise_key, t.address_key)",
+    bldg_joins_sql, stage_bldg_expr, stage_compat_expr, canon_lateral, unit_norm_expr, is_mailbox_expr = (
+        _stage_rows_joins_and_exprs(
+            db_schema,
+            has_second_line_column=has_second_line_column,
+        )
     )
+    is_mail_expr = f"(COALESCE(LOWER(t.type), '') = 'mail' OR ({is_mailbox_expr}))"
+    compat_after_alias = alias_compat_sig_sql("computed.compat_sig", "computed.building_key", alias_key)
     state_expr = "NULLIF(UPPER(LEFT(BTRIM(COALESCE(NULLIF(t.state_code, ''), t.state_name, '')), 2)), '')"
     org_expr = (
         "(LOWER(BTRIM(COALESCE(t.entity_subtype, ''))) IN ('organization', 'provider_directory_organization'))"
@@ -129,42 +173,63 @@ def stage_rows_cte_sql(
         else "false"
     )
     return f"""
-    WITH stage_rows AS (
+    WITH stage_rows_raw AS MATERIALIZED (
         SELECT
             t.location_key,
             {entity_npi}::bigint AS npi,
-            CASE WHEN LOWER(t.address_precision) = 'street' THEN t.address_key END AS street_address_key,
-            CASE WHEN LOWER(COALESCE(t.type, '')) = 'mail' THEN computed.building_key ELSE {alias_key} END AS building_key,
-            (COALESCE(LOWER(t.type), '') = 'mail') AS is_mail,
+            CASE WHEN NOT ({is_mail_expr}) AND LOWER(t.address_precision) = 'street' THEN t.address_key END AS street_address_key,
+            CASE WHEN {is_mail_expr} THEN computed.building_key ELSE {alias_key} END AS base_building_key,
+            CASE WHEN {is_mail_expr} THEN ''::varchar(128) ELSE {compat_after_alias} END AS compat_sig,
+            CASE WHEN {is_mail_expr} THEN '' ELSE ({unit_norm_expr}) END AS unit_norm,
+            ({is_mail_expr}) AS is_mail,
             (LOWER(COALESCE(t.address_precision, '')) NOT IN ('unknown', 'city_zip')) AS is_street_precision,
-            {org_expr} AS is_org,
-            t.type,
-            t.address_source_mask,
-            t.date_added,
-            {state_expr}::varchar(2) AS norm_state,
-            t.lat::double precision AS lat,
-            t.long::double precision AS lon
+            {org_expr} AS is_org, t.type, t.address_source_mask, t.date_added,
+            {state_expr}::varchar(2) AS norm_state, t.lat::double precision AS lat, t.long::double precision AS lon
           FROM {db_schema}.{stage_table} AS t
-          CROSS JOIN LATERAL (SELECT {stage_bldg_expr} AS building_key) AS computed
+          {bldg_joins_sql}
+          CROSS JOIN LATERAL (SELECT {stage_bldg_expr} AS building_key, {stage_compat_expr} AS compat_sig) AS computed
+          {canon_lateral}
           {alias_join}
-         WHERE t.entity_type = 'npi'
-           AND {entity_npi} IS NOT NULL
-           AND computed.building_key IS NOT NULL
+         WHERE t.entity_type = 'npi' AND {entity_npi} IS NOT NULL
+           AND (computed.building_key IS NOT NULL OR LOWER(COALESCE(t.type, '')) = 'mail' OR ({is_mailbox_expr}))
            AND {shard_predicate}
     ),"""
 
 
-def office_observations_ctes_sql(consts: V8ScoreConstants) -> str:
-    """Build ``office_anchors``, ``building_observations``, and ``stage_buildings_raw``."""
-    anchor_bits = consts.cms_bit | V8_PECOS_SOURCE_BIT
+def corrob_canonical_raw_cte_sql(
+    db_schema: str,
+    corrob_table: str,
+    shard_int: int,
+    *,
+    has_v8_stats_columns: bool,
+    has_corrob_address_key: bool,
+    has_corrob_compat_sig: bool = True,
+    has_version_column: bool = False,
+    scoring_version: int = 9,
+) -> str:
+    """Build clone-remapped ``corrob_canonical_raw`` prior to site-compatibility resolution."""
+    addr_key_expr = "c.address_key" if has_corrob_address_key else "NULL::uuid"
+    compat_expr = "COALESCE(c.compat_sig, '')::varchar(128)" if has_corrob_compat_sig else "''::varchar(128)"
+    version_pred = f" AND ss.scoring_version = {int(scoring_version)}" if has_version_column else ""
+    clone_join = (
+        f"LEFT JOIN {db_schema}.address_corroboration_source_stats AS ss "
+        f"ON ss.channel = c.channel AND ss.parent_key = c.parent_key{version_pred}"
+        if has_v8_stats_columns
+        else ""
+    )
+    parent_expr = "COALESCE(ss.canonical_parent_key, c.parent_key)" if has_v8_stats_columns else "c.parent_key"
     return f"""
-    office_anchors AS (
-        SELECT DISTINCT npi, street_address_key
-          FROM stage_rows
-         WHERE NOT is_mail AND street_address_key IS NOT NULL
-           AND ((address_source_mask & {anchor_bits}) <> 0
-                OR ((address_source_mask & {consts.nppes_bit}) <> 0 AND LOWER(type) IN ('primary', 'secondary')))
-    ),
+    corrob_canonical_raw AS (
+        SELECT c.npi, c.building_key AS base_building_key, {compat_expr} AS compat_sig,
+               c.channel, {parent_expr} AS parent_key, {addr_key_expr} AS address_key
+          FROM {db_schema}.{corrob_table} AS c
+          {clone_join}
+         WHERE c.shard = {shard_int}
+    ),"""
+
+
+def _building_observations_cte_sql(consts: V8ScoreConstants, cutoff_expr: str) -> str:
+    return f"""
     building_observations AS (
         SELECT
             sr.npi,
@@ -183,7 +248,7 @@ def office_observations_ctes_sql(consts: V8ScoreConstants) -> str:
                 LOWER(COALESCE(sr.type, '')) = 'primary'
                 AND (COALESCE(sr.address_source_mask, 0) & {consts.nppes_bit}) <> 0
                 AND sr.date_added IS NOT NULL
-                AND sr.date_added >= (CURRENT_DATE - INTERVAL '{consts.recent_months} months')::date
+                AND sr.date_added >= {cutoff_expr}
             ) AS has_recent_nppes_primary,
             bool_or((COALESCE(sr.address_source_mask, 0) & {consts.cms_bit}) <> 0) AS has_cms_doctors,
             bool_or((COALESCE(sr.address_source_mask, 0) & {V8_PECOS_SOURCE_BIT}) <> 0) AS has_pecos_ffs,
@@ -192,7 +257,33 @@ def office_observations_ctes_sql(consts: V8ScoreConstants) -> str:
           FROM stage_rows AS sr
          WHERE NOT sr.is_mail
          GROUP BY sr.npi, sr.building_key
+    ),"""
+
+
+def office_observations_ctes_sql(consts: V8ScoreConstants) -> str:
+    """Build site-scoped ``office_anchors``, ``secondary_offices``, and ``stage_buildings_raw``."""
+    anchor_bits = consts.cms_bit | V8_PECOS_SOURCE_BIT
+    cutoff_expr = (
+        f"DATE '{consts.recent_cutoff_iso}'"
+        if consts.recent_cutoff_iso
+        else f"(CURRENT_DATE - INTERVAL '{consts.recent_months} months')::date"
+    )
+    building_obs_cte = _building_observations_cte_sql(consts, cutoff_expr)
+    return f"""
+    office_anchors AS (
+        SELECT DISTINCT npi, building_key, street_address_key
+          FROM stage_rows
+         WHERE NOT is_mail AND street_address_key IS NOT NULL
+           AND ((address_source_mask & {anchor_bits}) <> 0
+                OR ((address_source_mask & {consts.nppes_bit}) <> 0 AND LOWER(type) = 'primary'))
     ),
+    secondary_offices AS (
+        SELECT DISTINCT npi, building_key, street_address_key
+          FROM stage_rows
+         WHERE NOT is_mail AND street_address_key IS NOT NULL
+           AND (address_source_mask & {consts.nppes_bit}) <> 0
+           AND LOWER(type) = 'secondary'
+    ),{building_obs_cte}
     stage_buildings_raw AS (
         SELECT npi, building_key, bldg_state,
                geo[1]::double precision AS lat, geo[2]::double precision AS lon,
@@ -303,13 +394,22 @@ def anchor_distance_ctes_sql(haversine_sql: str) -> str:
     )
 
 
-def _channel_rho_cte_sql(db_schema: str, channel: str, cte_name: str, pairs_cte: str) -> str:
+def _channel_rho_cte_sql(
+    db_schema: str,
+    channel: str,
+    cte_name: str,
+    pairs_cte: str,
+    *,
+    has_version_column: bool = False,
+    scoring_version: int = 9,
+) -> str:
+    version_pred = f" AND ss.scoring_version = {int(scoring_version)}" if has_version_column else ""
     return f"""
     {cte_name} AS (
         SELECT p.npi, p.building_key, p.parent_key, COUNT(*)::double precision AS co_peers
           FROM {pairs_cte} AS p
           JOIN {db_schema}.address_corroboration_source_stats AS ss
-            ON ss.channel = '{channel}' AND ss.parent_key = p.parent_key AND ss.high_rho_peers IS NOT NULL
+            ON ss.channel = '{channel}' AND ss.parent_key = p.parent_key AND ss.high_rho_peers IS NOT NULL{version_pred}
           JOIN {pairs_cte} AS peer
             ON peer.npi = p.npi AND peer.building_key = p.building_key
            AND peer.parent_key <> p.parent_key
@@ -318,34 +418,30 @@ def _channel_rho_cte_sql(db_schema: str, channel: str, cte_name: str, pairs_cte:
     ),"""
 
 
-def canonical_and_fhir_ctes_sql(
+def fhir_weighting_ctes_sql(
     db_schema: str,
-    corrob_table: str,
-    shard_int: int,
     stats_by_key: Mapping[str, str],
     credit_expr: str,
     *,
     has_v8_stats_columns: bool,
-    has_corrob_address_key: bool,
+    has_version_column: bool = False,
+    scoring_version: int = 9,
 ) -> str:
-    """Build clone-remapped ``corrob_canonical`` and FHIR weighting CTEs."""
-    addr_key_expr = "c.address_key" if has_corrob_address_key else "NULL::uuid"
-    clone_join = (
-        f"LEFT JOIN {db_schema}.address_corroboration_source_stats AS ss "
-        "ON ss.channel = c.channel AND ss.parent_key = c.parent_key"
+    """Build FHIR pairing, high-rho discount, and per-site aggregation CTEs."""
+    f_fanout = _fanout_mult_sql("fw.n_locs")
+    fhir_rho_cte = (
+        _channel_rho_cte_sql(
+            db_schema,
+            "f",
+            "fhir_rho_counts",
+            "fhir_pairs",
+            has_version_column=has_version_column,
+            scoring_version=scoring_version,
+        )
         if has_v8_stats_columns
         else ""
     )
-    parent_expr = "COALESCE(ss.canonical_parent_key, c.parent_key)" if has_v8_stats_columns else "c.parent_key"
-    f_fanout = _fanout_mult_sql("fw.n_locs")
-    fhir_rho_cte = _channel_rho_cte_sql(db_schema, "f", "fhir_rho_counts", "fhir_pairs") if has_v8_stats_columns else ""
     return f"""
-    corrob_canonical AS (
-        SELECT c.npi, c.building_key, c.channel, {parent_expr} AS parent_key, {addr_key_expr} AS address_key
-          FROM {db_schema}.{corrob_table} AS c
-          {clone_join}
-         WHERE c.shard = {shard_int}
-    ),
     fhir_pairs AS (
         SELECT DISTINCT npi, building_key, parent_key FROM corrob_canonical WHERE channel = 'f'
     ),
@@ -417,17 +513,50 @@ def _regional_skip_ctes_sql(*, has_v8_stats_columns: bool) -> str:
     ),"""
 
 
+def _exact_office_and_absence_ctes_sql(regional_sql: str) -> str:
+    return f"""
+    exact_office_payers AS (
+        SELECT c.npi, c.building_key, c.address_key, COUNT(DISTINCT c.parent_key)::int AS exact_payer_count
+          FROM corrob_canonical AS c
+          LEFT JOIN npi_fhir_parents AS nfp
+            ON c.channel = 'm' AND nfp.npi = c.npi AND nfp.parent_key = c.parent_key
+         WHERE c.address_key IS NOT NULL AND nfp.npi IS NULL
+         GROUP BY c.npi, c.building_key, c.address_key
+    ),
+    npi_absence AS (
+        SELECT npi, SUM(neg_logit) AS total_absence_logit
+          FROM (
+              SELECT DISTINCT npi, 'f'::char(1) AS ch, parent_key, neg_logit FROM fhir_weighted
+              UNION ALL
+              SELECT DISTINCT npi, 'm'::char(1) AS ch, parent_key, neg_logit FROM mrf_weighted
+          ) AS u GROUP BY npi
+    ),{regional_sql}"""
+
+
 def mrf_and_absence_ctes_sql(
     db_schema: str,
     stats_by_key: Mapping[str, str],
     credit_expr: str,
     *,
     has_v8_stats_columns: bool,
+    has_version_column: bool = False,
+    scoring_version: int = 9,
 ) -> str:
-    """Build MRF weighting, exact-office payer counts, and regional silence CTEs."""
+    """Build MRF weighting, site-scoped exact-office payer counts, and regional silence CTEs."""
     m_fanout = _fanout_mult_sql("mw.n_locs")
-    mrf_rho_cte = _channel_rho_cte_sql(db_schema, "m", "mrf_rho_counts", "mrf_pairs") if has_v8_stats_columns else ""
-    regional_sql = _regional_skip_ctes_sql(has_v8_stats_columns=has_v8_stats_columns)
+    mrf_rho_cte = (
+        _channel_rho_cte_sql(
+            db_schema,
+            "m",
+            "mrf_rho_counts",
+            "mrf_pairs",
+            has_version_column=has_version_column,
+            scoring_version=scoring_version,
+        )
+        if has_v8_stats_columns
+        else ""
+    )
+    tail_ctes = _exact_office_and_absence_ctes_sql(_regional_skip_ctes_sql(has_v8_stats_columns=has_v8_stats_columns))
     return f"""
     mrf_pairs AS (
         SELECT DISTINCT c.npi, c.building_key, c.parent_key
@@ -454,23 +583,7 @@ def mrf_and_absence_ctes_sql(
                SUM(pos_logit) AS m_pos_sum, MAX(pos_logit) AS m_max_pos,
                SUM(neg_logit) AS m_neg_sum, MIN(n_locs)::int AS min_mrf_n_locs
           FROM mrf_weighted GROUP BY npi, building_key
-    ),
-    exact_office_payers AS (
-        SELECT c.npi, c.address_key, COUNT(DISTINCT c.parent_key)::int AS exact_payer_count
-          FROM corrob_canonical AS c
-          LEFT JOIN npi_fhir_parents AS nfp
-            ON c.channel = 'm' AND nfp.npi = c.npi AND nfp.parent_key = c.parent_key
-         WHERE c.address_key IS NOT NULL AND nfp.npi IS NULL
-         GROUP BY c.npi, c.address_key
-    ),
-    npi_absence AS (
-        SELECT npi, SUM(neg_logit) AS total_absence_logit
-          FROM (
-              SELECT DISTINCT npi, 'f'::char(1) AS ch, parent_key, neg_logit FROM fhir_weighted
-              UNION ALL
-              SELECT DISTINCT npi, 'm'::char(1) AS ch, parent_key, neg_logit FROM mrf_weighted
-          ) AS u GROUP BY npi
-    ),{regional_sql}"""
+    ),{tail_ctes}"""
 
 
 def clamped_v8_logit_sql(geo_logit_sql: str, consts: V8ScoreConstants) -> str:
@@ -499,8 +612,6 @@ def clamped_v8_logit_sql(geo_logit_sql: str, consts: V8ScoreConstants) -> str:
 
 
 def bldg_scored_ctes_sql(
-    hospital_join: str,
-    hospital_expr: str,
     clamped_logit: str,
     consts: V8ScoreConstants,
 ) -> str:
@@ -518,7 +629,6 @@ def bldg_scored_ctes_sql(
             (COALESCE(fa.distinct_fhir_payer_count, 0) + COALESCE(ma.distinct_mrf_only_payer_count, 0))::int AS distinct_payer_count,
             COALESCE(fa.fhir_payer_credit, 0::numeric)::numeric(6, 2) AS fhir_payer_credit,
             COALESCE(ma.mrf_only_payer_credit, 0::numeric)::numeric(6, 2) AS mrf_only_payer_credit,
-            {hospital_expr} AS is_hospital_facility,
             COALESCE(fa.payer_positive_logits, '{{}}'::jsonb) || COALESCE(ma.payer_positive_logits, '{{}}'::jsonb) AS payer_positive_logits,
             LEAST(fa.min_fhir_n_locs, ma.min_mrf_n_locs)::int AS min_payer_npi_location_count,
             GREATEST(fa.f_max_pos, ma.m_max_pos, 0.0) AS strongest_vote,
@@ -530,7 +640,6 @@ def bldg_scored_ctes_sql(
           LEFT JOIN bldg_regional_skip AS brs ON brs.npi = sb.npi AND brs.building_key = sb.building_key
           LEFT JOIN fhir_agg AS fa ON fa.npi = sb.npi AND fa.building_key = sb.building_key
           LEFT JOIN mrf_only_agg AS ma ON ma.npi = sb.npi AND ma.building_key = sb.building_key
-          {hospital_join}
     ),
     bldg_scored AS (
         SELECT
@@ -554,6 +663,9 @@ def _office_logits_json_ctes_sql() -> str:
                          || CASE WHEN olr.raw_logit IS NOT NULL AND olr.v5_logit < olr.raw_logit
                                  THEN jsonb_build_object('_raw_logit', ROUND(olr.raw_logit::numeric, 5)::double precision)
                                  ELSE '{}'::jsonb END
+                         || CASE WHEN olr.suite_pivotal_parent IS NOT NULL
+                                 THEN jsonb_build_object('_suite_pivotal_parent', olr.suite_pivotal_parent)
+                                 ELSE '{}'::jsonb END
                END AS payer_positive_logits,
                olr.distinct_payer_count, olr.distinct_fhir_payer_count, olr.distinct_mrf_only_payer_count,
                olr.fhir_payer_credit, olr.mrf_only_payer_credit, olr.is_hospital_facility,
@@ -566,32 +678,52 @@ def _office_logits_json_ctes_sql() -> str:
     )"""
 
 
-def office_scored_ctes_sql(consts: V8ScoreConstants) -> str:
-    """Build per-row cap-escape, LOO metadata JSONB, and final score CTEs."""
-    v8_final_expr = (
+def office_scored_ctes_sql(
+    consts: V8ScoreConstants,
+    *,
+    hospital_exists_expr: str = "false",
+    hospital_cte_sql: str = "",
+    hospital_join_sql: str = "",
+) -> str:
+    """Build per-row cap-escape, suite-conflict dampening, LOO JSONB, and final score CTEs."""
+    pre_suite_expr = (
         "CASE WHEN bs.v5_logit < bs.raw_logit AND ("
         "(oa.street_address_key IS NOT NULL AND bs.distinct_payer_count >= 2 "
+        f"AND FLOOR(100.0 / (1.0 + exp(bs.strongest_vote - bs.raw_logit)) + 0.5) >= {consts.strict_threshold}) "
+        f"OR (so.street_address_key IS NOT NULL AND COALESCE(eop.exact_payer_count, 0) >= {V8_SECONDARY_EXACT_ESCAPE_MIN_PAYERS} "
         f"AND FLOOR(100.0 / (1.0 + exp(bs.strongest_vote - bs.raw_logit)) + 0.5) >= {consts.strict_threshold}) "
         f"OR (COALESCE(eop.exact_payer_count, 0) >= {V8_EXACT_OFFICE_ESCAPE_MIN_PAYERS} "
         f"AND FLOOR(100.0 / (1.0 + exp(bs.strongest_vote - bs.raw_logit)) + 0.5) >= {V8_EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD})) "
         "THEN bs.raw_logit "
         f"ELSE COALESCE(bs.v5_logit, ({-consts.logit_clamp:.1f})::double precision) END"
     )
-    return f"""
+    v9_final_expr = (
+        f"CASE WHEN COALESCE(scd.should_dampen, false) "
+        f"THEN LEAST(({pre_suite_expr}), ({consts.below_default_logit:.4f})::double precision) "
+        f"ELSE ({pre_suite_expr}) END"
+    )
+    return f"""{hospital_cte_sql}
     office_logits_raw AS (
         SELECT sr.location_key, sr.building_key, sr.is_mail,
                COALESCE(bs.is_anchored, false) AS is_anchored, bs.raw_logit,
                COALESCE(bs.payer_positive_logits, '{{}}'::jsonb) AS base_payer_logits,
+               CASE WHEN sr.is_mail THEN NULL::varchar(128) ELSE scd.suite_pivotal_parent END AS suite_pivotal_parent,
                CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_payer_count, 0) END AS distinct_payer_count,
                CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_fhir_payer_count, 0) END AS distinct_fhir_payer_count,
                CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_mrf_only_payer_count, 0) END AS distinct_mrf_only_payer_count,
                CASE WHEN sr.is_mail THEN 0::numeric(6,2) ELSE COALESCE(bs.fhir_payer_credit, 0::numeric(6,2)) END AS fhir_payer_credit,
                CASE WHEN sr.is_mail THEN 0::numeric(6,2) ELSE COALESCE(bs.mrf_only_payer_credit, 0::numeric(6,2)) END AS mrf_only_payer_credit,
-               CASE WHEN sr.is_mail THEN false ELSE COALESCE(bs.is_hospital_facility, false) END AS is_hospital_facility,
+               CASE WHEN sr.is_mail THEN false ELSE ({hospital_exists_expr}) END AS is_hospital_facility,
                CASE WHEN sr.is_mail THEN NULL::int ELSE bs.min_payer_npi_location_count END AS min_payer_npi_location_count,
-               ({v8_final_expr}) AS v5_logit
+               ({v9_final_expr}) AS v5_logit
           FROM stage_rows AS sr
           LEFT JOIN bldg_scored AS bs ON NOT sr.is_mail AND bs.npi = sr.npi AND bs.building_key = sr.building_key
-          LEFT JOIN office_anchors AS oa ON oa.npi = sr.npi AND oa.street_address_key = sr.street_address_key
-          LEFT JOIN exact_office_payers AS eop ON eop.npi = sr.npi AND eop.address_key = sr.street_address_key
+          LEFT JOIN office_anchors AS oa
+            ON oa.npi = sr.npi AND oa.building_key = sr.building_key AND oa.street_address_key = sr.street_address_key
+          LEFT JOIN secondary_offices AS so
+            ON so.npi = sr.npi AND so.building_key = sr.building_key AND so.street_address_key = sr.street_address_key
+          LEFT JOIN exact_office_payers AS eop
+            ON eop.npi = sr.npi AND eop.building_key = sr.building_key AND eop.address_key = sr.street_address_key
+          LEFT JOIN suite_conflict_decisions AS scd
+            ON NOT sr.is_mail AND scd.npi = sr.npi AND scd.building_key = sr.building_key AND scd.address_key = sr.street_address_key{hospital_join_sql}
     ),{_office_logits_json_ctes_sql()}"""

@@ -2,10 +2,13 @@
 """Execute the confirmed-office alias and scoring queries against one PostgreSQL fixture."""
 
 import importlib
+import importlib.util
 import json
 import os
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -24,6 +27,23 @@ def _key(number):
     return UUID(int=number)
 
 
+@lru_cache(maxsize=1)
+def _canon_foundation_module():
+    mig_path = (
+        Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20260611100000_address_canonical_foundation.py"
+    )
+    spec = importlib.util.spec_from_file_location("test_address_canon_foundation", mig_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def _install_v9_canon_functions(conn, schema: str) -> None:
+    """Install canonical V9 SQL address functions in an isolated test schema."""
+    await conn.execute(_canon_foundation_module()._create_functions_sql(schema, ruleset_version=9))
+
+
 _OFFICES_DDL = """CREATE TEMP TABLE offices (location_key text, npi bigint, inferred_npi bigint, entity_type text,
             first_line text, zip5 text, postal_code text, premise_key uuid, address_key uuid, type text,
             address_source_mask int, date_added date, state_name text, state_code text, lat float8, long float8,
@@ -35,6 +55,7 @@ _OFFICES_DDL = """CREATE TEMP TABLE offices (location_key text, npi bigint, infe
 
 async def _create_inputs(conn):
     """Create temporary scorer inputs with redirect, conflicting-premise and mail cases."""
+    await _install_v9_canon_functions(conn, "pg_temp")
     await conn.execute(f"""
         SET LOCAL jit = off;
         CREATE TEMP TABLE archive_snapshot (address_key uuid PRIMARY KEY, premise_key uuid, merged_into uuid);
@@ -464,6 +485,7 @@ async def test_stage_is_analyzed_before_the_first_scoring_shard(monkeypatch):
 async def _seed_native_candidate(writer, schema):
     async with writer.acquire_driver() as conn, conn.transaction():
         await conn.execute(f"CREATE SCHEMA {schema}")
+        await _install_v9_canon_functions(conn, schema)
         await _create_inputs(conn)
         for name in ("offices", "mrf_address_evidence"):
             await conn.execute(f"CREATE TABLE {schema}.{name} AS TABLE pg_temp.{name}")
@@ -695,6 +717,7 @@ def _stage_buildings_sql(anchor_ctes_sql):
     )
     return (
         scoring._shard_stage_rows_cte_sql("pg_temp", "offices", config)
+        + "stage_rows AS (SELECT *, base_building_key AS building_key FROM stage_rows_raw),"
         + scoring._shard_office_ctes_sql()
         + empty_payer_aggs
         + anchor_ctes_sql(haversine_sql)
@@ -725,6 +748,7 @@ async def test_set_based_anchor_distance_matches_correlated_reference(monkeypatc
     conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         async with conn.transaction():
+            await _install_v9_canon_functions(conn, "pg_temp")
             await conn.execute(_OFFICES_DDL)
             await _load_geo_offices(conn, _GEO_OFFICES)
             await conn.execute(scoring.prepare_payer_corroboration_table_sql("pg_temp", "credits", unlogged=False))
@@ -772,6 +796,7 @@ async def test_geo_scores_match_rust_across_input_orders_and_shards(tmp_path):
     conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         async with conn.transaction():
+            await _install_v9_canon_functions(conn, "pg_temp")
             await conn.execute(_OFFICES_DDL)
             await conn.execute(scoring.prepare_payer_corroboration_table_sql("pg_temp", "credits", unlogged=False))
             expected = None

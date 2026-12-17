@@ -157,9 +157,11 @@ def _npi_detail_address_filters(
     npi: int,
     address_key: str | None,
     address_row_identities: Sequence[str] | None,
+    *,
+    has_inferred_npi: bool = True,
 ) -> list[Any]:
     base_address_filters = [address_table.c.npi == npi]
-    if address_model is EntityAddressUnified:
+    if address_model is EntityAddressUnified and has_inferred_npi:
         base_address_filters[0] = func.coalesce(address_table.c.npi, address_table.c.inferred_npi) == npi
     if address_key is not None:
         base_address_filters.append(address_table.c.address_key == address_key)

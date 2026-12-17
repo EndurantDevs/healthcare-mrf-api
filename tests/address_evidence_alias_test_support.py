@@ -18,11 +18,16 @@ async def _insert_visible_address(
         f"""
         INSERT INTO {schema}.entity_address_unified (
             location_key, npi, inferred_npi, type, address_key,
+            first_line, second_line, city_name, state_name, postal_code, country_code,
             address_sources, formatted_address
-        ) VALUES (
+        )
+        SELECT
             :location_key, :npi, NULL, 'practice', CAST(:address_key AS uuid),
+            a.first_line, a.second_line, a.city_name, a.state_name, a.postal_code, a.country_code,
             ARRAY['provider_directory_fhir']::varchar[], :formatted_address
-        );
+        FROM (VALUES (1)) AS _seed
+        LEFT JOIN {schema}.address_archive_v2 AS a
+          ON a.address_key = CAST(:address_key AS uuid);
         """,
         location_key=location_key,
         npi=npi,

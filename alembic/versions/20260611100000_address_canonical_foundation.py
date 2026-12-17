@@ -24,6 +24,7 @@ from process.ext.address_canon_v7_sql import (
     sql_in_list,
     tail_unit_block_sql,
     unit_decision_v7_sql,
+    v9_street_tokens_array_sql,
 )
 from process.ext.address_pub28 import (
     PUB28_DIRECTIONAL_MAP,
@@ -116,7 +117,7 @@ def _sql_in(values: set[str]) -> str:
     return ", ".join(_sql_literal(value) for value in sorted(values))
 
 
-def _create_functions_sql(schema: str) -> str:
+def _create_functions_sql(schema: str, *, ruleset_version: int = 9) -> str:
     qschema = _quote_ident(schema)
     street_token_case = _case_pairs({**PUB28_STREET_SUFFIX_MAP, **PUB28_DIRECTIONAL_MAP}, indent="            ")
     ordinal_word_case = _case_pairs(ORDINAL_WORD_MAP, indent="            ")
@@ -124,11 +125,20 @@ def _create_functions_sql(schema: str) -> str:
     suffix_token_case = _case_pairs({key: "1" for key in PUB28_STREET_SUFFIX_MAP}, indent="            ")
     directional_token_case = _case_pairs({key: "1" for key in PUB28_DIRECTIONAL_MAP}, indent="            ")
     state_case = _case_pairs(PUB28_STATE_MAP)
-    unit_case = _case_pairs(PUB28_UNIT_DESIGNATOR_MAP)
+    unit_case = _case_pairs(
+        PUB28_UNIT_DESIGNATOR_MAP
+        if ruleset_version >= 8
+        else {
+            unit_token: canonical_unit
+            for unit_token, canonical_unit in PUB28_UNIT_DESIGNATOR_MAP.items()
+            if unit_token
+            not in {"floors", "hangar", "mailstop", "ms", "pav", "pavilion", "pmb", "tower", "twr", "wing"}
+        }
+    )
     unit_no_range = _sql_in(PUB28_UNIT_NO_RANGE)
     invalid_unit_values = _sql_in(PUB28_INVALID_UNIT_VALUES)
-    fold_from_lit, fold_to_lit = fold_translate_args_sql()
-    tail_unit_sql = tail_unit_block_sql(qschema)
+    fold_from_lit, fold_to_lit = fold_translate_args_sql(ruleset_version=ruleset_version)
+    tail_unit_sql = tail_unit_block_sql(qschema, ruleset_version=ruleset_version)
     unit_vals_in = sql_in_list(set(PUB28_UNIT_DESIGNATOR_MAP.values()))
     unit_decision_sql = unit_decision_v7_sql(
         qschema,
@@ -136,6 +146,7 @@ def _create_functions_sql(schema: str) -> str:
         excluded_suffixes=INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES,
         route_prefixes=INLINE_UNIT_ROUTE_PREFIX_TOKENS,
         compass_letters=INLINE_UNIT_COMPASS_LETTERS,
+        ruleset_version=ruleset_version,
     )
     premise_inline_tail_sql = inline_unit_tail_v7_sql(
         "tokens",
@@ -143,7 +154,25 @@ def _create_functions_sql(schema: str) -> str:
         route_prefixes=INLINE_UNIT_ROUTE_PREFIX_TOKENS,
         compass_letters=INLINE_UNIT_COMPASS_LETTERS,
     )
-    expand_street_sql = expand_street_text_v7_sql("decided_street")
+    expand_street_sql = expand_street_text_v7_sql("decided_street", ruleset_version=ruleset_version)
+    street_token_preserve_compound_sql = (
+        "WHEN lower(COALESCE(value, '')) ~ '^[a-z]*[0-9]+[a-z]?([-/_,][0-9]+[a-z]?)+$' THEN lower(value)\n        "
+        if ruleset_version >= 9
+        else ""
+    )
+    street_tokens_from_sql = (
+        f"unnest({v9_street_tokens_array_sql(f'{qschema}.addr_street_text_v1(line1, line2)')})"
+        if ruleset_version >= 9
+        else f"regexp_split_to_table({qschema}.addr_street_text_v1(line1, line2), '[^a-z0-9]+')"
+    )
+    premise_tokens_sql = (
+        f"tokens := {v9_street_tokens_array_sql('raw_street')};"
+        if ruleset_version >= 9
+        else """SELECT COALESCE(array_agg(part ORDER BY ord), ARRAY[]::text[])
+      INTO tokens
+      FROM regexp_split_to_table(lower(COALESCE(raw_street, '')), '[^a-z0-9]+') WITH ORDINALITY AS raw(part, ord)
+     WHERE part <> '';"""
+    )
     return rf"""
 CREATE OR REPLACE FUNCTION {qschema}.addr_clean_alnum_v1(value text)
 RETURNS text
@@ -416,8 +445,8 @@ DECLARE
     tail_rem text;
     tail_has_val boolean;
 BEGIN
-{fold_and_pobox_sql("l1")}
-{fold_and_pobox_sql("l2")}
+{fold_and_pobox_sql("l1", ruleset_version=ruleset_version)}
+{fold_and_pobox_sql("l2", ruleset_version=ruleset_version)}
     l1 := btrim(regexp_replace(l1, '\s+', ' ', 'g'));
     l2 := btrim(regexp_replace(l2, '\s+', ' ', 'g'));
     IF l1 = '' OR l2 = '' OR NOT (right(l1, length(l2) + 1) = ' ' || l2 OR right(l1, length(l2) + 1) = '#' || l2) THEN
@@ -465,7 +494,7 @@ AS $$
         SELECT regexp_replace(lower(COALESCE(value, '')), '[^a-z0-9]', '', 'g') AS v
     )
     SELECT CASE
-        WHEN v ~ '^0*[1-9][0-9]*(st|nd|rd|th)$'
+        {street_token_preserve_compound_sql}WHEN v ~ '^0*[1-9][0-9]*(st|nd|rd|th)$'
             THEN regexp_replace(v, '^0*([1-9][0-9]*)(st|nd|rd|th)$', '\1')
         WHEN v = 'saint'
             THEN 'st'
@@ -519,7 +548,7 @@ AS $$
         SELECT regexp_replace(lower(COALESCE(value, '')), '[^a-z0-9]', '', 'g') AS v
     )
     SELECT CASE
-        WHEN regexp_replace(lower(COALESCE(next_value, '')), '[^a-z0-9]', '', 'g') = 'mile' THEN
+        {street_token_preserve_compound_sql}WHEN regexp_replace(lower(COALESCE(next_value, '')), '[^a-z0-9]', '', 'g') = 'mile' THEN
             CASE v
 {mile_word_case}
                 ELSE {qschema}.addr_street_token_norm_v1(v)
@@ -562,7 +591,7 @@ PARALLEL SAFE
 AS $$
     WITH raw_parts AS (
         SELECT token, ord AS raw_ord
-          FROM regexp_split_to_table({qschema}.addr_street_text_v1(line1, line2), '[^a-z0-9]+')
+          FROM {street_tokens_from_sql}
                WITH ORDINALITY AS raw(token, ord)
          WHERE token <> ''
     ),
@@ -589,7 +618,7 @@ PARALLEL SAFE
 AS $$
     WITH raw_parts AS (
         SELECT token, ord AS raw_ord
-          FROM regexp_split_to_table({qschema}.addr_street_text_v1(line1, line2), '[^a-z0-9]+')
+          FROM {street_tokens_from_sql}
                WITH ORDINALITY AS raw(token, ord)
          WHERE token <> ''
     ),
@@ -619,7 +648,7 @@ PARALLEL SAFE
 AS $$
     WITH raw_parts AS (
         SELECT token, ord AS raw_ord
-          FROM regexp_split_to_table({qschema}.addr_street_text_v1(line1, line2), '[^a-z0-9]+')
+          FROM {street_tokens_from_sql}
                WITH ORDINALITY AS raw(token, ord)
          WHERE token <> ''
     ),
@@ -660,7 +689,7 @@ PARALLEL SAFE
 AS $$
     WITH raw_parts AS (
         SELECT token, ord AS raw_ord
-          FROM regexp_split_to_table({qschema}.addr_street_text_v1(line1, line2), '[^a-z0-9]+')
+          FROM {street_tokens_from_sql}
                WITH ORDINALITY AS raw(token, ord)
          WHERE token <> ''
     ),
@@ -702,7 +731,7 @@ AS $$
     ),
     raw_parts AS (
         SELECT token, ord AS raw_ord
-          FROM regexp_split_to_table({qschema}.addr_street_text_v1(line1, line2), '[^a-z0-9]+')
+          FROM {street_tokens_from_sql}
                WITH ORDINALITY AS raw(token, ord)
          WHERE token <> ''
     ),
@@ -726,7 +755,7 @@ AS $$
     ),
     raw_parts AS (
         SELECT token, ord AS raw_ord
-          FROM regexp_split_to_table({qschema}.addr_street_text_v1(line1, line2), '[^a-z0-9]+')
+          FROM {street_tokens_from_sql}
                WITH ORDINALITY AS raw(token, ord)
          WHERE token <> ''
     ),
@@ -757,7 +786,7 @@ AS $$
     ),
     raw_parts AS (
         SELECT token, ord AS raw_ord
-          FROM regexp_split_to_table({qschema}.addr_street_text_v1(line1, line2), '[^a-z0-9]+')
+          FROM {street_tokens_from_sql}
                WITH ORDINALITY AS raw(token, ord)
          WHERE token <> ''
     ),
@@ -905,10 +934,7 @@ DECLARE
     zip5 text := {qschema}.addr_zip5_norm_v1(zip);
     country_code text := {qschema}.addr_country_code_v1(country);
 BEGIN
-    SELECT COALESCE(array_agg(part ORDER BY ord), ARRAY[]::text[])
-      INTO tokens
-      FROM regexp_split_to_table(lower(COALESCE(raw_street, '')), '[^a-z0-9]+') WITH ORDINALITY AS raw(part, ord)
-     WHERE part <> '';
+    {premise_tokens_sql}
     IF COALESCE({qschema}.addr_unit_norm_v1(first_line, second_line), '') = '' THEN
 {premise_inline_tail_sql}
         IF inline_tail_at IS NOT NULL THEN

@@ -302,9 +302,11 @@ async def test_lookup_reports_member_indexes():
 
 @pytest.mark.provider_geo_search
 @pytest.mark.asyncio
-@pytest.mark.parametrize("layout", [3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("layout", [3, 4, 5, 6, 7, 8, 9])
 async def test_layout_gates_pricing_and_nearby_capabilities(layout):
-    assert provider_geo_search.LAYOUT == 8 and provider_geo_search.LAYOUT_WITH_SOURCE_COUNT == 7
+    assert provider_geo_search.LAYOUT == 9
+    assert provider_geo_search.LAYOUT_WITH_PRICING_INDEXES == 8
+    assert provider_geo_search.LAYOUT_WITH_SOURCE_COUNT == 7
     row = ("provider_geo_search_g8", layout, True, True, True, True, True, True, True, True)
     lookup = _Rows([(True,)], [row])
     search = await current_provider_geo_search(lookup, "mrf", include_service_locations=True)
@@ -313,7 +315,8 @@ async def test_layout_gates_pricing_and_nearby_capabilities(layout):
     assert search.has_address_score == (layout >= 5)
     assert search.has_zip5_valid == (layout >= 6)
     assert search.has_source_count == (layout >= 7)
-    assert search.has_zip_index == search.has_state_index == (layout == 8)
+    assert search.has_zip_index == search.has_state_index == (layout >= 8)
+    assert search.has_facility_ownership == (layout >= 9)
     assert (provider_geo_search_sql(search, "a.zip5 = :zip") is not None) == (layout >= 4)
 
 
@@ -1010,3 +1013,11 @@ async def test_near_rejects_short_q_queries(monkeypatch):
                     app=SimpleNamespace(),
                 )
             )
+
+
+def test_legacy_geo_search_bypasses_zero_min_score():
+    """Ensure Layout 8 projections (which coalesced NULL scores to 0) fall back when min_address_score=0."""
+    from pathlib import Path
+
+    npi_src = (Path(__file__).resolve().parents[1] / "api/endpoint/npi.py").read_text(encoding="utf-8")
+    assert 'and (not unified_cols or "entity_type" in unified_cols or min_score <= 0)' in npi_src

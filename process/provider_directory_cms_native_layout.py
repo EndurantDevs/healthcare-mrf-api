@@ -190,7 +190,7 @@ def _primary_index_columns(relation_name, model):
     if relation_name.endswith("_offalias"):
         return ("npi", "legacy_key")
     if relation_name.endswith("_hospbldg"):
-        return ("building_key",)
+        return ("building_key", "compat_sig")
     return tuple(column.name for column in model.__table__.primary_key)
 
 

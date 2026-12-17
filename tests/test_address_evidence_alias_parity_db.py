@@ -228,13 +228,14 @@ async def _null_completion_shadow(monkeypatch, schema, *, native):
             postal_code="75010",
             strict_source_bits=2,
         )
-    for index, address_key in enumerate((source_key, target_key)):
-        await _insert_visible_address(
-            schema,
-            location_key=f"null-completion-{index}",
-            npi=1234567893,
-            address_key=address_key,
-        )
+    for npi_idx, npi in enumerate((1234567893, 1111111112)):
+        for index, address_key in enumerate((source_key, target_key)):
+            await _insert_visible_address(
+                schema,
+                location_key=f"null-completion-{npi_idx}-{index}",
+                npi=npi,
+                address_key=address_key,
+            )
     shadow = await run_numeric_grid_alias(
         mode="shadow",
         schema=schema,

@@ -23,16 +23,17 @@ from api.plan_pricing_projection_contract import (
 from api.plan_pricing_projection_materialize import _add_provider_rates, _ProjectedRateState, aggregate_fragment
 from api.plan_pricing_projection_source import numeric_rates
 from api.plan_release_serving import binding_query_args, prepare_plan_release_bindings
-from api.pricing_address_source_filter import qualifying_cell_sql
+from api.pricing_address_source_filter import qualifying_cell_sql, qualifying_office_ownership_clause
 from process.ptg_parts.ptg2_manifest_artifacts import ManifestReadLimitError
 
 
 async def _qualified_cells(session, request, geo_cells, minimum_sources):
+    ownership_clause = await qualifying_office_ownership_clause(session) if minimum_sources else ""
     statement = text(f"""SELECT item.npi, item.geo_cell
         FROM {table("plan_pricing_card")} item
         WHERE item.projection_id = :projection_id AND item.code_system = :code_system AND item.code = :code
           AND item.geo_cell = ANY(CAST(:geo_cells AS varchar[]))
-          AND {qualifying_cell_sql("item", minimum_sources)}
+          AND {qualifying_cell_sql("item", minimum_sources, ownership_clause=ownership_clause)}
         ORDER BY item.npi, item.geo_cell LIMIT :office_probe_limit""")
     result = await session.execute(
         statement,

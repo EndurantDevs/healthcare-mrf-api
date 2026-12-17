@@ -14,7 +14,6 @@ from tests.test_address_numeric_grid_alias_runtime_db import (
     db,
 )
 
-
 _ALIAS_KIND = "evidence_gated_address_match_v1"
 _EVIDENCE_RUN = "00000000-0000-0000-0000-000000000021"
 _NUMERIC_RUN = "00000000-0000-0000-0000-000000000022"
@@ -33,13 +32,14 @@ async def _seed_stale_shadow(schema):
         second_line="Suite 301",
         strict_source_bits=6,
     )
-    for role, address_key in (("source", source_key), ("target", target_key)):
-        await _insert_visible_address(
-            schema,
-            location_key=f"stale-{role}",
-            npi=1234567893,
-            address_key=address_key,
-        )
+    for npi_idx, npi in enumerate((1234567893, 1111111112)):
+        for role, address_key in (("source", source_key), ("target", target_key)):
+            await _insert_visible_address(
+                schema,
+                location_key=f"stale-{npi_idx}-{role}",
+                npi=npi,
+                address_key=address_key,
+            )
     shadow = await run_numeric_grid_alias(
         mode="shadow",
         schema=schema,
@@ -76,16 +76,12 @@ async def _assert_changed_evidence_rejected(schema, source_key, target_key, shad
             expected_candidate_sha256=shadow.candidate_digest,
             reviewed_by="ci-reviewer",
         )
-    assert await db.scalar(
-        f"SELECT count(*) FROM {schema}.address_alias_v1 "
-        "WHERE revoked_at IS NULL;"
-    ) == 0
+    assert await db.scalar(f"SELECT count(*) FROM {schema}.address_alias_v1 WHERE revoked_at IS NULL;") == 0
 
 
 async def _assert_stale_generation_rejected(schema):
     await db.status(
-        f"UPDATE {schema}.entity_address_unified "
-        "SET base_address_version = 'address_archive_v2:v2+fmt-v2+alias-v1:g9';"
+        f"UPDATE {schema}.entity_address_unified SET base_address_version = 'address_archive_v2:v2+fmt-v2+alias-v1:g9';"
     )
     with pytest.raises(RuntimeError, match="current full entity-address-unified"):
         await run_numeric_grid_alias(
@@ -109,10 +105,7 @@ async def test_evidence_alias_rejects_pre_upgrade_unified_artifact():
             "('pre-upgrade', 1234567893, 'practice', "
             "'address_archive_v2:v2+fmt-v2+alias-v1:g0');"
         )
-        assert await db.scalar(
-            f"SELECT generation FROM {schema}.address_alias_state_v1 "
-            "WHERE singleton = true;"
-        ) == 1
+        assert await db.scalar(f"SELECT generation FROM {schema}.address_alias_state_v1 WHERE singleton = true;") == 1
         with pytest.raises(RuntimeError, match="current full entity-address-unified"):
             await run_numeric_grid_alias(
                 mode="shadow",
@@ -184,8 +177,7 @@ async def _seed_candidate_guard(schema):
         address_keys=[source_key, target_key],
     )
     identity_by_key = {
-        str(identity_record.address_key): identity_record.identity_key
-        for identity_record in identity_records
+        str(identity_record.address_key): identity_record.identity_key for identity_record in identity_records
     }
     await db.status(
         f"""

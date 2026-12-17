@@ -175,11 +175,18 @@ async def _apply_aliases(connection, input_map):
     )
     _require(len(address_rows) == 1 and address_rows[0]["singleton"] is True)
     _require((address_rows[0]["schema_version"], address_rows[0]["active_ruleset_version"]) == (2, 1))
+    has_evidence_match_fn = bool(
+        await connection.fetchval(
+            "SELECT to_regprocedure($1) IS NOT NULL",
+            f'"{alias.schema_name}".{aliases.EVIDENCE_MATCH_FN_SIGNATURE}',
+        )
+    )
     await connection.execute(
         aliases.existing_address_aliases_sql(
             schema=alias.schema_name,
             keyed_table=_KEYED,
             archive=baseline.qualified,
+            has_evidence_match_fn=has_evidence_match_fn,
         ).replace("address_existing_aliases", "npi_issued_aliases")
     )
     violation = await connection.fetchrow(

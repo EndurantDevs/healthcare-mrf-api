@@ -43,6 +43,8 @@ class NetworkAddressReadScope:
     address_predicate_sql: str | None = None
     organization_policy: RegistryOrganizationVisibility | None = None
     legacy_checksums: tuple[int, ...] | None = None
+    flat_physical_table: object | None = None
+    flat_physical_predicate: object | None = None
 
     @property
     def is_compact_network_selection(self) -> bool:
@@ -301,24 +303,21 @@ def _build_address_relation(manifest, network_ids, predicate_sql, legacy_checksu
                 )
                 .subquery("entity_address_unified")
             )
-    else:
-        physical = EntityAddressUnified.__table__.to_metadata(MetaData(), schema=manifest.schema_name)
-        predicate = (
-            text(predicate_sql)
-            if predicate_sql is not None
-            else physical.c.canonical_network_ids.op("&&")(bindparam("_canonical_network_ids", type_=ARRAY(INTEGER)))
+        return relation, None, None
+    physical = EntityAddressUnified.__table__.to_metadata(MetaData(), schema=manifest.schema_name)
+    predicate = (
+        text(predicate_sql)
+        if predicate_sql is not None
+        else physical.c.canonical_network_ids.op("&&")(bindparam("_canonical_network_ids", type_=ARRAY(INTEGER)))
+    )
+    if legacy_checksums is not None:
+        predicate = physical.c.plans_network_array.op("&&")(
+            bindparam("_legacy_network_checksums", type_=ARRAY(INTEGER))
         )
-        if legacy_checksums is not None:
-            predicate = physical.c.plans_network_array.op("&&")(
-                bindparam("_legacy_network_checksums", type_=ARRAY(INTEGER))
-            )
-        relation = (
-            select(physical)
-            .with_hint(physical, "ONLY", "postgresql")
-            .where(predicate)
-            .subquery("entity_address_unified")
-        )
-    return relation
+    relation = (
+        select(physical).with_hint(physical, "ONLY", "postgresql").where(predicate).subquery("entity_address_unified")
+    )
+    return relation, physical, predicate
 
 
 @contextmanager
@@ -346,7 +345,7 @@ def network_address_read_scope(
     ):
         raise ValueError("network_legacy_scope_invalid")
     predicate_sql = _default_address_predicate() if network_ids is None else None
-    relation = _build_address_relation(manifest, network_ids, predicate_sql, legacy_checksums)
+    relation, flat_table, flat_pred = _build_address_relation(manifest, network_ids, predicate_sql, legacy_checksums)
     token = _SCOPE.set(
         NetworkAddressReadScope(
             manifest,
@@ -357,6 +356,8 @@ def network_address_read_scope(
             predicate_sql,
             organization_policy,
             legacy_checksums,
+            flat_table,
+            flat_pred,
         )
     )
     try:
@@ -537,7 +538,7 @@ def has_scoped_geo_search_source_count() -> bool:
     )
 
 
-def scoped_geo_search_capabilities() -> dict[str, bool]:
+def scoped_geo_search_capabilities() -> dict[str, object]:
     """Return optional v3 column capabilities published by the active network_geo_search projection."""
     scope = _SCOPE.get()
     if (
@@ -549,7 +550,11 @@ def scoped_geo_search_capabilities() -> dict[str, bool]:
     ):
         return {}
     layout = scope.manifest.compact_layout
-    capability_by_name: dict[str, bool] = {}
+    capability_by_name: dict[str, object] = {}
+    if layout.has_geo_search_address_scores:
+        capability_by_name["search_has_network_scores"] = True
+        if scope.network_ids:
+            capability_by_name["search_network_ids"] = tuple(int(nid) for nid in scope.network_ids)
     if layout.has_geo_search_zip5_valid:
         capability_by_name["search_has_zip5_valid"] = True
     if layout.has_geo_search_provider_facts:
@@ -662,6 +667,38 @@ def scoped_address_parameters(parameters_by_name):
     return {**parameters_by_name, "_canonical_network_ids": list(scope.network_ids), **legacy_parameters}
 
 
+def _is_whole_table_selection(raw_column, original) -> bool:
+    deannotated = getattr(raw_column, "_deannotate", lambda: raw_column)()
+    if deannotated is original or getattr(raw_column, "selectable", None) is original:
+        return True
+    return getattr(raw_column, "text", None) == "*" or getattr(raw_column, "name", None) == "*"
+
+
+def _flat_scoped_relation_for_statement(scope, original, statement):
+    """Project only columns referenced by ``statement`` from older flat network schemas."""
+    if scope.flat_physical_table is None:
+        return scope.address_relation
+    seen_keys: list[str] = []
+    seen_set: set[str] = set()
+    for element in visitors.iterate(statement):
+        raw_columns = getattr(element, "_raw_columns", None)
+        if raw_columns and any(_is_whole_table_selection(raw_col, original) for raw_col in raw_columns):
+            return scope.address_relation
+        if getattr(element, "table", None) is original and element.key in scope.flat_physical_table.c:
+            if element.key not in seen_set:
+                seen_set.add(element.key)
+                seen_keys.append(element.key)
+    if not seen_keys:
+        return scope.address_relation
+    selected_columns = [scope.flat_physical_table.c[key] for key in seen_keys]
+    return (
+        select(*selected_columns)
+        .with_hint(scope.flat_physical_table, "ONLY", "postgresql")
+        .where(scope.flat_physical_predicate)
+        .subquery("entity_address_unified")
+    )
+
+
 def scoped_address_statement(statement):
     """Adapt unified-table SQL expressions while retaining mapped-model identity."""
     scope = _SCOPE.get()
@@ -670,13 +707,14 @@ def scoped_address_statement(statement):
     if not getattr(statement, "is_select", False):
         raise ValueError("network_address_scope_read_only")
     original = EntityAddressUnified.__table__
+    target_relation = _flat_scoped_relation_for_statement(scope, original, statement)
 
     def replace_address(element):
         """Replace only unified-address objects, leaving provider joins intact."""
         if element._deannotate() is original:
-            return scope.address_relation
+            return target_relation
         if getattr(element, "table", None) is original:
-            return scope.address_relation.c[element.key]
+            return target_relation.c[element.key]
         return None
 
     return visitors.replacement_traverse(statement, {}, replace_address)
@@ -715,9 +753,9 @@ def _provider_detail_address_type_clause(address_model, table):
     return or_(table.c.type == "primary", table.c.type == "secondary")
 
 
-def _npi_batch_address_filters(address_model, address_table, npis):
+def _npi_batch_address_filters(address_model, address_table, npis, *, has_inferred_npi: bool = True):
     npis_param = bindparam("batch_npis", value=list(npis), type_=ARRAY(BigInteger))
-    if address_model is EntityAddressUnified:
+    if address_model is EntityAddressUnified and has_inferred_npi:
         return [func.coalesce(address_table.c.npi, address_table.c.inferred_npi) == any_(npis_param)]
     return [address_table.c.npi == any_(npis_param)]
 

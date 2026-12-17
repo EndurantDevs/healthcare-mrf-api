@@ -183,11 +183,24 @@ async def _seed_invalid_code_index(engine: Any, migration: Any, schema_name: str
 
 
 def test_restore_migration_is_single_alembic_head() -> None:
-    """Confirm the restoration migration is the sole Alembic head revision."""
+    """Confirm the restoration migration sits directly beneath the sole Alembic head revision."""
     script_dir = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
     migration = _load_migration("ptg_restore_head_check")
-    assert script_dir.get_heads() == ["20261217130000_hospital_pricing_analytics_summary"]
     assert migration.revision == "20261216220000_restore_ptg_code_uniqueness_and_graph_lookup"
+    assert script_dir.get_heads() == ["20261217120000_replay_address_canon_v9_and_evidence_match_v2"]
+    assert (
+        script_dir.get_revision("20261217120000_replay_address_canon_v9_and_evidence_match_v2").down_revision
+        == "20261217130000_hospital_pricing_analytics_summary"
+    )
+    assert (
+        script_dir.get_revision("20261217130000_hospital_pricing_analytics_summary").down_revision
+        == "20261217120000_provider_quality_v31_calibration_and_partial_idx"
+    )
+    assert (
+        script_dir.get_revision("20261217120000_provider_quality_v31_calibration_and_partial_idx").down_revision
+        == "20261216230000_provider_quality_v3_inputs"
+    )
+    assert script_dir.get_revision("20261216230000_provider_quality_v3_inputs").down_revision == migration.revision
 
 
 def test_schema_validation_rejects_mismatch_and_unsafe_name(monkeypatch: pytest.MonkeyPatch) -> None:

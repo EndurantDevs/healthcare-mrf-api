@@ -1,7 +1,8 @@
 //! SQL-v2 display labels for portable address inputs; other rows keep SQL rendering.
 
 use super::{
-    canonicalize_address, parse_py_dict, parse_py_set, street_norm_from_text, tables,
+    can_peel_rm_prefix, canonicalize_address, fold_address_text, is_compound_route_slash_prefix,
+    is_guarded_route_hash_prefix, parse_py_dict, parse_py_set, street_norm_from_text, tables,
     unit_decision, CanonicalAddress,
 };
 use std::collections::{HashMap, HashSet};
@@ -77,11 +78,15 @@ fn normalize_portable_input(value: &str) -> Option<String> {
             // These spaces are normalized by both the canonical and display SQL contracts.
             '\t'..='\r'
             | ' '
+            | '\u{0085}'
             | '\u{a0}'
-            | '\u{2000}'..='\u{2007}'
-            | '\u{2009}'
-            | '\u{200a}'
-            | '\u{202f}' => space_pending = !normalized.is_empty(),
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}' => space_pending = !normalized.is_empty(),
             '!'..='~' => {
                 if space_pending {
                     normalized.push(' ');
@@ -555,20 +560,28 @@ fn unit_value_display(value: &str) -> String {
 }
 
 fn is_display_tenant_prefix(prefix: &str) -> bool {
-    matches!(prefix, "ste" | "unit" | "apt")
+    matches!(prefix, "ste" | "unit" | "apt" | "rm")
 }
 
 fn is_display_container_prefix(prefix: &str) -> bool {
     matches!(prefix, "bldg" | "twr" | "pav")
 }
 
+fn is_display_mailbox_prefix(prefix: &str) -> bool {
+    prefix == "pmb"
+}
+
+fn is_display_kept_prefix(prefix: &str) -> bool {
+    is_display_tenant_prefix(prefix)
+        || is_display_container_prefix(prefix)
+        || is_display_mailbox_prefix(prefix)
+}
+
 fn filter_display_units(units: &[(String, String)], strip_containers: bool) -> Vec<String> {
-    let drop_containers =
-        strip_containers || units.iter().any(|(p, _)| is_display_tenant_prefix(p));
     units
         .iter()
         .filter(|(p, _)| {
-            is_display_tenant_prefix(p) || (!drop_containers && is_display_container_prefix(p))
+            is_display_kept_prefix(p) && !(strip_containers && is_display_container_prefix(p))
         })
         .map(|(_, display)| display.clone())
         .collect()
@@ -587,7 +600,7 @@ fn tail_unit_display(value: &str, line_one: bool) -> Option<(Option<String>, Str
     let raw_value = &normalized[prefix.len()..];
     let min_src = if start == 0 { 0 } else { start + 1 };
     let source = unit_source_from(&padded_orig, min_src);
-    let is_kept_class = is_display_tenant_prefix(prefix) || is_display_container_prefix(prefix);
+    let is_kept_class = is_display_kept_prefix(prefix);
     if is_kept_class && source.is_none() && padded[start..].contains(['/', '&']) {
         return None;
     }
@@ -644,12 +657,30 @@ fn has_street_suffix(value: &str) -> bool {
             .is_some_and(|token| tables().suffix.contains_key(token))
 }
 
+#[derive(Clone, Copy)]
+struct DisplayLineFlags {
+    strip_containers: bool,
+    preserve_streetless: bool,
+    allow_rm_unit: bool,
+    allow_hash_unit: bool,
+}
+
+impl Default for DisplayLineFlags {
+    fn default() -> Self {
+        Self {
+            strip_containers: false,
+            preserve_streetless: false,
+            allow_rm_unit: true,
+            allow_hash_unit: true,
+        }
+    }
+}
+
 fn address_component(
     value: String,
     kind: &str,
     us_style: bool,
-    strip_containers: bool,
-    preserve_streetless: bool,
+    flags: DisplayLineFlags,
 ) -> Option<String> {
     let original = if us_style {
         normalize_box_hash(&value)
@@ -663,6 +694,18 @@ fn address_component(
             let Some((street, prefix, unit)) = tail_unit_display(current, kind == "line1") else {
                 break;
             };
+            if prefix == "rm" && !flags.allow_rm_unit && street.is_none() {
+                break;
+            }
+            if prefix == "ste"
+                && !flags.allow_hash_unit
+                && street.is_none()
+                && current
+                    .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .starts_with('#')
+            {
+                break;
+            }
             if street.as_deref() == Some(current) {
                 break;
             }
@@ -670,10 +713,10 @@ fn address_component(
             remainder = street;
         }
     }
-    let mut kept_units = filter_display_units(&units, strip_containers);
+    let mut kept_units = filter_display_units(&units, flags.strip_containers);
     if kind == "line2" {
         if remainder.is_none() && !units.is_empty() {
-            if preserve_streetless {
+            if flags.preserve_streetless {
                 let all_units: Vec<&str> =
                     units.iter().map(|(_, display)| display.as_str()).collect();
                 return Some(all_units.join(", "));
@@ -706,8 +749,7 @@ fn component(
     value: Option<&str>,
     kind: &str,
     us_style: bool,
-    strip_containers: bool,
-    preserve_streetless: bool,
+    flags: DisplayLineFlags,
 ) -> Option<String> {
     let cleaned = trim_punctuation(&clean(value)?)?;
     let cleaned = if us_style && matches!(kind, "line1" | "line2" | "city") {
@@ -716,13 +758,7 @@ fn component(
         cleaned
     };
     if matches!(kind, "line1" | "line2") {
-        return address_component(
-            cleaned,
-            kind,
-            us_style,
-            strip_containers,
-            preserve_streetless,
-        );
+        return address_component(cleaned, kind, us_style, flags);
     }
     if kind == "postal"
         || kind == "state"
@@ -774,6 +810,23 @@ fn same_display_unit(one: &str, two: &str, first: Option<&str>, second: Option<&
             && first_street == street_norm_from_text(&combined.street_text))
 }
 
+fn starts_with_abbrev_rm(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || &bytes[..2] != b"rm" {
+        return false;
+    }
+    if bytes.len() == 2 {
+        return true;
+    }
+    let mut idx = 2;
+    if bytes[idx] == b'.' {
+        idx += 1;
+    }
+    trimmed[idx..].chars().next().is_none_or(|ch| {
+        matches!(ch, '-' | ':' | '/' | '#') || ch.is_whitespace() || ch.is_ascii_digit()
+    })
+}
+
 fn render(fields: [Option<&str>; 6]) -> Option<String> {
     let [first, second, city, state, postal, country] = fields;
     let cleaned_country = clean(country);
@@ -789,35 +842,53 @@ fn render(fields: [Option<&str>; 6]) -> Option<String> {
             country_key.as_str(),
             "US" | "USA" | "UNITEDSTATES" | "UNITEDSTATESOFAMERICA"
         );
-    let (strip_containers, preserve_streetless) = if us_style {
+    let line2_flags = if us_style {
         let decision = unit_decision(first, second);
-        let strip = decision.unit.starts_with("ste")
-            || decision.unit.starts_with("unit")
-            || decision.unit.starts_with("apt");
         let street = street_norm_from_text(&decision.street_text);
         let preserve = street
             .as_deref()
             .is_none_or(|value| value.starts_with("pobox"));
-        (strip, preserve)
+        let l1_low = fold_address_text(first.unwrap_or(""));
+        let l2_folded = fold_address_text(second.unwrap_or(""));
+        let l2_low = l2_folded.trim();
+        let (l2_lead_sep, l2_after_sep) = if let Some(rest) = l2_low.strip_prefix('/') {
+            ("/", rest.trim_start())
+        } else if let Some(rest) = l2_low.strip_prefix('&') {
+            ("&", rest.trim_start())
+        } else {
+            ("", l2_low)
+        };
+        let rm_prefix = format!("{l1_low}{l2_lead_sep}");
+        let allow_rm = !(!can_peel_rm_prefix(&rm_prefix) && starts_with_abbrev_rm(l2_after_sep));
+        let allow_hash = !(is_guarded_route_hash_prefix(&l1_low)
+            || (!l2_lead_sep.is_empty() && is_compound_route_slash_prefix(&rm_prefix)));
+        DisplayLineFlags {
+            strip_containers: false,
+            preserve_streetless: preserve,
+            allow_rm_unit: allow_rm,
+            allow_hash_unit: allow_hash,
+        }
     } else {
-        (false, false)
+        DisplayLineFlags::default()
     };
-    let line_one = component(first, "line1", us_style, strip_containers, false);
-    let mut line_two = component(
-        second,
-        "line2",
+    let line_one = component(
+        first,
+        "line1",
         us_style,
-        strip_containers,
-        preserve_streetless,
+        DisplayLineFlags {
+            strip_containers: line2_flags.strip_containers,
+            ..DisplayLineFlags::default()
+        },
     );
+    let mut line_two = component(second, "line2", us_style, line2_flags);
     if let (Some(one), Some(two)) = (&line_one, &line_two)
         && (one.eq_ignore_ascii_case(two) || same_display_unit(one, two, first, second))
     {
         line_two = None;
     }
-    let city = component(city, "city", us_style, false, false);
-    let state = component(state, "state", us_style, false, false);
-    let mut postal = component(postal, "postal", us_style, false, false);
+    let city = component(city, "city", us_style, DisplayLineFlags::default());
+    let state = component(state, "state", us_style, DisplayLineFlags::default());
+    let mut postal = component(postal, "postal", us_style, DisplayLineFlags::default());
     if us_style
         && let Some(value) = &postal
         && ((value.len() == 9 && value.bytes().all(|byte| byte.is_ascii_digit()))
@@ -848,7 +919,8 @@ fn render(fields: [Option<&str>; 6]) -> Option<String> {
                 if value.len() <= 3 && value.bytes().all(|byte| byte.is_ascii_alphabetic()) {
                     value.to_ascii_uppercase()
                 } else {
-                    component(Some(&value), "country", false, false, false).unwrap_or_default()
+                    component(Some(&value), "country", false, DisplayLineFlags::default())
+                        .unwrap_or_default()
                 }
             })
             .filter(|value| !value.is_empty())

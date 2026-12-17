@@ -29,9 +29,13 @@ def _migration(revision=REVISION):
     return migration
 
 
-_INVENTORY_HEAD = "20261217130000_hospital_pricing_analytics_summary"
+_INVENTORY_HEAD = "20261217120000_replay_address_canon_v9_and_evidence_match_v2"
 _INVENTORY_HEAD_LINEAGE_PAIRS = (
-    (_INVENTORY_HEAD, "20261217120000_provider_quality_v31_calibration_and_partial_idx"),
+    (_INVENTORY_HEAD, "20261217130000_hospital_pricing_analytics_summary"),
+    (
+        "20261217130000_hospital_pricing_analytics_summary",
+        "20261217120000_provider_quality_v31_calibration_and_partial_idx",
+    ),
     ("20261217120000_provider_quality_v31_calibration_and_partial_idx", "20261216230000_provider_quality_v3_inputs"),
     ("20261216230000_provider_quality_v3_inputs", "20261216220000_restore_ptg_code_uniqueness_and_graph_lookup"),
     ("20261216220000_restore_ptg_code_uniqueness_and_graph_lookup", "20261216190000_hospital_price_v3_0_label"),
@@ -392,7 +396,7 @@ def test_native_fixture_head_checks_preserve_history_without_database_work():
     from tests.test_provider_directory_profile_capacity_adoption_postgres import _assert_registry_migration_lineage
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert _assert_registry_migration_lineage() == {"20261217130000_hospital_pricing_analytics_summary"}
+    assert _assert_registry_migration_lineage() == {"20261217120000_replay_address_canon_v9_and_evidence_match_v2"}
     assert _assert_address_migration_chain(script) is None
 
 

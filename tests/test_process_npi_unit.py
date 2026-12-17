@@ -214,15 +214,19 @@ async def test_assert_nppes_canonical_ready_validates_each_archive_prerequisite(
     scalar.assert_not_awaited()
 
     monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_SOURCES", "nppes")
-    scalar.side_effect = ["addr_key_v1", None]
+    scalar.side_effect = ["addr_key_v1", False]
+    with pytest.raises(npi_module.NPIPrerequisiteError, match="V9"):
+        await npi_module._assert_nppes_canonical_ready("mrf")
+
+    scalar.side_effect = ["addr_key_v1", True, None]
     with pytest.raises(npi_module.NPIPrerequisiteError, match="address_archive"):
         await npi_module._assert_nppes_canonical_ready("mrf")
 
-    scalar.side_effect = ["addr_key_v1", "address_archive_v2", False]
+    scalar.side_effect = ["addr_key_v1", True, "address_archive_v2", False]
     with pytest.raises(npi_module.NPIPrerequisiteError, match="address_key"):
         await npi_module._assert_nppes_canonical_ready("mrf")
 
-    scalar.side_effect = ["addr_key_v1", "address_archive_v2", True]
+    scalar.side_effect = ["addr_key_v1", True, "address_archive_v2", True]
     await npi_module._assert_nppes_canonical_ready("mrf")
 
 

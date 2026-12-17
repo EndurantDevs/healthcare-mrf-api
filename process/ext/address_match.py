@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from process.ext import address_canon
+from process.ext.address_canon_v7 import is_guarded_route_matcher_prefix
 from process.ext.address_pub28 import (
     PUB28_DIRECTIONAL_MAP,
     PUB28_STREET_SUFFIX_MAP,
@@ -25,21 +26,36 @@ _UNIT_PREFIXES = tuple(sorted(set(PUB28_UNIT_DESIGNATOR_MAP.values()), key=len, 
 _ROUTE_MARKERS = {token for token, normalized in PUB28_STREET_SUFFIX_MAP.items() if normalized == "hwy"} | {
     "route",
     "rte",
+    "rt",
     "interstate",
+    "ih",
     "us",
     "sr",
     "sh",
     "cr",
     "i",
     "fm",
+    "rm",
 }
+_INFERRED_UNIT_TARGET_PREFIXES = frozenset({"ste", "unit", "apt"})
 _UNIT_SYNONYM_RANK = {
     "ste": 0,
     "unit": 1,
     "apt": 2,
     "ofc": 3,
-    "rm": 4,
 }
+_DASH_CHARS = "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"
+_UNICODE_SPACE_CHARS = (
+    "\u00a0\u202f\u2009\u200a\u2007\u2006\u2005\u2004\u2003\u2002\u2001\u2000\u2008\u1680\u205f\u3000\u2028\u2029\u0085"
+)
+_DIACRITIC_LETTER_FOLD_MAP = str.maketrans(
+    "ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝàáâãäåçèéêëìíîïñòóôõöùúûüýÿ",
+    "aaaaaaceeeeiiiinooooouuuuyaaaaaaceeeeiiiinooooouuuuyy",
+)
+_DASH_FOLD_MAP = str.maketrans({**{ch: "-" for ch in _DASH_CHARS}, **{ch: " " for ch in _UNICODE_SPACE_CHARS}})
+_COMPOUND_TAIL_SEP_RE = re.compile(r"[&/+-]")
+_SINGLE_HYPHEN_SEP_RE = re.compile(r"^\s*-\s*$")
+_WHITESPACE_ONLY_RE = re.compile(r"^\s+$")
 _PARSER_RULES = (
     "candidate_confirmed_bare_unit",
     "unit_designator_punctuation",
@@ -136,10 +152,16 @@ def _unit(record: AddressRecord) -> str:
 
 
 def _unit_value(unit: str) -> tuple[str, str] | None:
+    if not unit or "~" in unit:
+        return None
     for prefix in _UNIT_PREFIXES:
         if unit.startswith(prefix) and len(unit) > len(prefix):
             return prefix, unit[len(prefix) :]
     return None
+
+
+def _is_pmb_record(record: AddressRecord) -> bool:
+    return address_canon.is_pmb_unit_norm(_unit(record))
 
 
 def _classification(source: AddressRecord, target: AddressRecord) -> MatchClassification:
@@ -238,12 +260,6 @@ def _street_relation(
     return None
 
 
-def _has_explicit_unit(target: AddressRecord) -> bool:
-    text = f"{target.first_line or ''} {target.second_line or ''}"
-    tokens = _TOKEN_RE.findall(text.lower())
-    return bool(_unit(target) and ("#" in text or any(token in PUB28_UNIT_DESIGNATOR_MAP for token in tokens)))
-
-
 def _is_route_number_removed(tokens: list[str], base_end: int) -> bool:
     if base_end < 1 or base_end >= len(tokens):
         return False
@@ -268,30 +284,69 @@ def _is_route_number_removed(tokens: list[str], base_end: int) -> bool:
     )
 
 
+def _join_two_unit_tokens(first_tok: str, second_tok: str, gap: str) -> str | None:
+    """Safely join a two-token bare/spaced unit without concatenating numeric lists or compounds."""
+    folded_gap = gap.translate(_DASH_FOLD_MAP)
+    if _WHITESPACE_ONLY_RE.fullmatch(folded_gap):
+        if first_tok.isdigit() and second_tok.isdigit():
+            return None
+        return first_tok + second_tok
+    if _SINGLE_HYPHEN_SEP_RE.fullmatch(folded_gap):
+        return f"{first_tok}-{second_tok}"
+    return None
+
+
+def _bare_unit_tail_value(
+    first_line: str,
+    matches: list[re.Match[str]],
+    tokens: list[str],
+    tail_size: int,
+) -> str | None:
+    """Classify the entire candidate bare tail before permitting either 1- or 2-token peeling."""
+    base_end = len(tokens) - tail_size
+    if base_end < 2:
+        return None
+    tail = tokens[base_end:]
+    if any(token in PUB28_DIRECTIONAL_MAP or token in PUB28_STREET_SUFFIX_MAP for token in tail):
+        return None
+    if _is_route_number_removed(tokens, base_end):
+        return None
+    gap_before = first_line[matches[base_end - 1].end() : matches[base_end].start()].translate(_DASH_FOLD_MAP)
+    if _COMPOUND_TAIL_SEP_RE.search(gap_before):
+        return None
+    full_tail = first_line[matches[base_end - 1].end() :]
+    if not full_tail.translate(_DASH_FOLD_MAP).isascii():
+        return None
+    if tail_size == 1:
+        return tail[0]
+    gap_between = first_line[matches[base_end].end() : matches[base_end + 1].start()]
+    return _join_two_unit_tokens(tail[0], tail[1], gap_between)
+
+
 def _bare_unit_evidence(source_address: AddressRecord, target_address: AddressRecord) -> tuple[str, str] | None:
+    if _is_pmb_record(source_address) or _is_pmb_record(target_address):
+        return None
     target_unit = _unit(target_address)
     unit_parts = _unit_value(target_unit)
     if (
-        str(source_address.second_line or "").strip()
+        str(source_address.second_line or "").strip(" ")
         or _unit(source_address)
         or not unit_parts
-        or not _has_explicit_unit(target_address)
+        or unit_parts[0] not in _INFERRED_UNIT_TARGET_PREFIXES
     ):
         return None
     prefix, _ = unit_parts
-    matches = list(_TOKEN_RE.finditer(source_address.first_line or ""))
+    first_line = (source_address.first_line or "").translate(_DIACRITIC_LETTER_FOLD_MAP)
+    matches = list(_TOKEN_RE.finditer(first_line))
     tokens = [match.group(0).lower() for match in matches]
     for tail_size in (1, 2):
+        bare_value = _bare_unit_tail_value(first_line, matches, tokens, tail_size)
+        if bare_value is None:
+            continue
         base_end = len(tokens) - tail_size
-        if base_end < 2:
+        base = first_line[: matches[base_end].start()].rstrip(" ,")
+        if is_guarded_route_matcher_prefix(base):
             continue
-        tail = tokens[base_end:]
-        if any(token in PUB28_DIRECTIONAL_MAP or token in PUB28_STREET_SUFFIX_MAP for token in tail):
-            continue
-        if _is_route_number_removed(tokens, base_end):
-            continue
-        bare_value = "".join(tail)
-        base = (source_address.first_line or "")[: matches[base_end].start()].rstrip(" ,")
         alternate_second = f"{prefix} {bare_value}"
         if address_canon.unit_norm(base, alternate_second) != target_unit:
             continue
@@ -331,22 +386,55 @@ def _punctuation_result(source: AddressRecord, target: AddressRecord) -> Address
     return _result(source, target, "unit_designator_punctuation", "exact")
 
 
-def _spaced_unit_relation(source: AddressRecord, target: AddressRecord) -> str | None:
-    source_unit = _unit(source)
-    source_parts = _unit_value(source_unit)
-    target_tokens = _TOKEN_RE.findall(target.second_line or "")
+def _spaced_unit_value(second_line: str) -> str | None:
+    """Extract a safe 1- or 2-token bare line-2 unit without concatenating compound/list values."""
+    folded_second = second_line.translate(_DIACRITIC_LETTER_FOLD_MAP)
+    if not folded_second.translate(_DASH_FOLD_MAP).isascii() or re.search(r"[&/,]", folded_second):
+        return None
+    matches = list(_TOKEN_RE.finditer(folded_second))
+    if not 1 <= len(matches) <= 2:
+        return None
+    tokens = [match.group(0).lower() for match in matches]
+    if any(token in PUB28_DIRECTIONAL_MAP or token in PUB28_STREET_SUFFIX_MAP for token in tokens):
+        return None
+    if len(matches) == 1:
+        return tokens[0]
+    gap = folded_second[matches[0].end() : matches[1].start()]
+    return _join_two_unit_tokens(tokens[0], tokens[1], gap)
+
+
+def _spaced_unit_match_oriented(
+    explicit_rec: AddressRecord,
+    bare_rec: AddressRecord,
+    *,
+    reverse_street: bool,
+) -> str | None:
+    explicit_unit = _unit(explicit_rec)
+    explicit_parts = _unit_value(explicit_unit)
     if (
-        not source_parts
-        or _unit(target)
-        or not 1 <= len(target_tokens) <= 2
-        or any(
-            token.lower() in PUB28_DIRECTIONAL_MAP or token.lower() in PUB28_STREET_SUFFIX_MAP
-            for token in target_tokens
-        )
-        or source_parts[1] != "".join(target_tokens).lower()
+        not explicit_parts
+        or explicit_parts[0] not in _INFERRED_UNIT_TARGET_PREFIXES
+        or _unit(bare_rec)
+        or not str(bare_rec.second_line or "").strip(" ")
+        or is_guarded_route_matcher_prefix(bare_rec.first_line or "")
     ):
         return None
-    return _street_relation(source.first_line, source.second_line, target.first_line, "")
+    bare_value = _spaced_unit_value(bare_rec.second_line or "")
+    if bare_value is None:
+        return None
+    if address_canon.unit_norm(bare_rec.first_line, f"{explicit_parts[0]} {bare_value}") != explicit_unit:
+        return None
+    if reverse_street:
+        return _street_relation(bare_rec.first_line, "", explicit_rec.first_line, explicit_rec.second_line)
+    return _street_relation(explicit_rec.first_line, explicit_rec.second_line, bare_rec.first_line, "")
+
+
+def _spaced_unit_relation(source: AddressRecord, target: AddressRecord) -> str | None:
+    if _is_pmb_record(source) or _is_pmb_record(target):
+        return None
+    return _spaced_unit_match_oriented(source, target, reverse_street=False) or _spaced_unit_match_oriented(
+        target, source, reverse_street=True
+    )
 
 
 def _spaced_unit_result(source: AddressRecord, target: AddressRecord) -> AddressMatch | None:
@@ -468,13 +556,19 @@ def _select_parser_match(
 
 def _has_conflicting_inline_unit(source: AddressRecord, target: AddressRecord) -> bool:
     """Reject premise-only fallback when an unlabelled inline unit conflicts with an explicit target unit."""
-    if str(source.second_line or "").strip() or _unit(source) or not _has_explicit_unit(target):
+    target_unit = _unit(target)
+    if str(source.second_line or "").strip() or _unit(source) or not target_unit:
         return False
-    target_parts = _unit_value(_unit(target))
-    if not target_parts:
+    target_values = {
+        address_canon.strip_unit_leading_zeros(parsed[1])
+        for part in target_unit.split("~")
+        if (parsed := _unit_value(part)) is not None
+    }
+    if not target_values:
         return False
     premise_decision = address_canon._premise_unit_decision(source.first_line, source.second_line)
-    return bool(premise_decision.unit) and premise_decision.unit != target_parts[1]
+    premise_unit = address_canon.strip_unit_leading_zeros(premise_decision.unit) if premise_decision.unit else ""
+    return bool(premise_unit) and premise_unit not in target_values
 
 
 def compare_address_pair(source: AddressRecord, target: AddressRecord) -> AddressMatch | None:
@@ -484,6 +578,8 @@ def compare_address_pair(source: AddressRecord, target: AddressRecord) -> Addres
         return None
     if _computed_address_key(source) == _stored_key(target.address_key):
         return _result(source, target, "canonical_address_key", "exact")
+    if _is_pmb_record(source) or _is_pmb_record(target):
+        return None
     for matcher in (
         _bare_unit_result,
         _punctuation_result,

@@ -25,7 +25,7 @@ def _keys(line1, line2):
         ("700 East Campus Center Dr", "3rd Floor Example Ctr Recp B", "700 E Campus Center Dr", "Fl 3"),
         ("770 Pine St Ste 290", "Attn: Billing Department", "770 Pine St", "Ste 290"),
         ("206 S Main St", "Box 596", "206 S Main St", None),
-        ("206 S Main St", "Suite 110, PMB 204", "206 S Main St", "Ste 110"),
+        ("206 S Main St", "Suite 110, PMB 204", "206 S Main St", "Ste 110 PMB 204"),
         # The unit value keeps its suffix when a name shares the line.
         ("100 Main St", "Example Tower, Suite 200-A", "100 Main St", "Suite 200-A"),
         ("100 Main St", "Example Tower, Suite 200 A", "100 Main St", "Suite 200-A"),
@@ -44,7 +44,7 @@ def _keys(line1, line2):
         ("100 Main St", "Example Center, Suite 5 2 Floor", "100 Main St", "Example Center, Suite 5 2nd Floor"),
         # The number sign belongs to the label before it.
         ("100 Main St", "Example Clinic, Apt #5", "100 Main St", "Apt 5"),
-        ("206 S Main St", "PMB #204", "206 S Main St", None),
+        ("206 S Main St", "PMB #204", "206 S Main St", "PMB 204"),
         # A street type before a number names the street.
         ("100 Highway 6", "Example Clinic", "100 Highway 6", None),
         # A street named by a direction has its type (``North Court``).
@@ -74,7 +74,7 @@ def test_bare_number_before_name_shares_the_labelled_premise():
         ("1505 Winding Way", "Dr", "1505windingwaydr", ""),
         ("1 Medical", "Center Dr", "1medicalctrdr", ""),
         ("100 Ranch Rd", "2222 Suite 100", "100rnchrd2222", "ste100"),
-        ("7202 E. Example Dr", "Bldg. 1 Suite B", "7202eexampledr", "steb"),
+        ("7202 E. Example Dr", "Bldg. 1 Suite B", "7202eexampledr", "bldg1~steb"),
         ("100 County Rd", "12", "100countyrd12", ""),
         ("250 E Example", "2304 Abcd Wmn Hosp", "250eexample2304abcdwmnhosp", ""),
         ("One Campus Center Blvd", "100 Main St", "onecampusctrblvd100mainst", ""),

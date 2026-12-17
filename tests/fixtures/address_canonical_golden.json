@@ -15,9 +15,9 @@
     },
     {
       "id": "unicode-sao-paulo",
-      "first_line": "55 Avenida São João",
+      "first_line": "55 Avenida S\u00e3o Jo\u00e3o",
       "second_line": "",
-      "city": "São Paulo",
+      "city": "S\u00e3o Paulo",
       "state": "SP",
       "zip": "01035-000",
       "country": "BR",
@@ -623,8 +623,8 @@
       "state": "Florida",
       "zip": "33101",
       "country": "US",
-      "expected_identity_key": "v2|100nmainst|||FL|33101|US|street",
-      "expected_address_key": "87d732ee-5121-ac1a-c477-e2fc97dc55e1",
+      "expected_identity_key": "v2|100nmainst|rm4||FL|33101|US|street",
+      "expected_address_key": "6b3126d8-42f1-3ace-711f-fd647d03ac80",
       "expected_premise_identity_key": "v2|100nmainst|||FL|33101|US|street",
       "expected_premise_key": "87d732ee-5121-ac1a-c477-e2fc97dc55e1"
     },
@@ -636,8 +636,8 @@
       "state": "MN",
       "zip": "55101",
       "country": "US",
-      "expected_identity_key": "v2|100nmainst|||MN|55101|US|street",
-      "expected_address_key": "2f5ec02b-cfec-1892-10e5-087d0a839a4d",
+      "expected_identity_key": "v2|100nmainst|rm4||MN|55101|US|street",
+      "expected_address_key": "2b9b3c28-fff6-1048-4d48-f5f539712249",
       "expected_premise_identity_key": "v2|100nmainst|||MN|55101|US|street",
       "expected_premise_key": "2f5ec02b-cfec-1892-10e5-087d0a839a4d"
     },
@@ -831,8 +831,8 @@
       "state": "MN",
       "zip": "55101",
       "country": "US",
-      "expected_identity_key": "v2|101soakave|||MN|55101|US|street",
-      "expected_address_key": "9f9559a1-758a-5494-47fc-b5f116c8fa36",
+      "expected_identity_key": "v2|101soakave|rm4||MN|55101|US|street",
+      "expected_address_key": "25f8e550-5839-0d50-6173-ba146d8564ee",
       "expected_premise_identity_key": "v2|101soakave|||MN|55101|US|street",
       "expected_premise_key": "9f9559a1-758a-5494-47fc-b5f116c8fa36"
     },
@@ -844,8 +844,8 @@
       "state": "MO",
       "zip": "64101",
       "country": "US",
-      "expected_identity_key": "v2|101soakave|||MO|64101|US|street",
-      "expected_address_key": "0f4f643c-c52e-5f39-4d50-c62665805e61",
+      "expected_identity_key": "v2|101soakave|rm4||MO|64101|US|street",
+      "expected_address_key": "d41d45d8-8800-1c2b-0226-e7bf1d238e4e",
       "expected_premise_identity_key": "v2|101soakave|||MO|64101|US|street",
       "expected_premise_key": "0f4f643c-c52e-5f39-4d50-c62665805e61"
     },
@@ -1039,8 +1039,8 @@
       "state": "MO",
       "zip": "64101",
       "country": "US",
-      "expected_identity_key": "v2|102epnerd|||MO|64101|US|street",
-      "expected_address_key": "2e4e8e2e-789e-da0b-eae9-30e7af3fd6f5",
+      "expected_identity_key": "v2|102epnerd|rm4||MO|64101|US|street",
+      "expected_address_key": "fa4bd22a-70b5-820c-3422-ceb6fe56e095",
       "expected_premise_identity_key": "v2|102epnerd|||MO|64101|US|street",
       "expected_premise_key": "2e4e8e2e-789e-da0b-eae9-30e7af3fd6f5"
     },
@@ -1052,8 +1052,8 @@
       "state": "District of Columbia",
       "zip": "20001",
       "country": "US",
-      "expected_identity_key": "v2|102epnerd|||DC|20001|US|street",
-      "expected_address_key": "4982a78c-ef50-cc25-b64a-024680b660ba",
+      "expected_identity_key": "v2|102epnerd|rm4||DC|20001|US|street",
+      "expected_address_key": "b2bf3471-d949-ee83-1c0f-9989b5be77f6",
       "expected_premise_identity_key": "v2|102epnerd|||DC|20001|US|street",
       "expected_premise_key": "4982a78c-ef50-cc25-b64a-024680b660ba"
     },
@@ -1247,8 +1247,8 @@
       "state": "District of Columbia",
       "zip": "20001",
       "country": "US",
-      "expected_identity_key": "v2|103wcedarblvd|||DC|20001|US|street",
-      "expected_address_key": "69d5e7e1-c479-dd39-2593-c2d4e7b84476",
+      "expected_identity_key": "v2|103wcedarblvd|rm4||DC|20001|US|street",
+      "expected_address_key": "eecb8e14-9857-47c0-a075-d5f37f1f4ef5",
       "expected_premise_identity_key": "v2|103wcedarblvd|||DC|20001|US|street",
       "expected_premise_key": "69d5e7e1-c479-dd39-2593-c2d4e7b84476"
     },
@@ -1260,8 +1260,8 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|103wcedarblvd|||TX|78701|US|street",
-      "expected_address_key": "a6defc96-a28c-fb2d-d171-6ca88115865b",
+      "expected_identity_key": "v2|103wcedarblvd|rm4||TX|78701|US|street",
+      "expected_address_key": "c02c6c7f-9207-56e3-065e-c93e76e93337",
       "expected_premise_identity_key": "v2|103wcedarblvd|||TX|78701|US|street",
       "expected_premise_key": "a6defc96-a28c-fb2d-d171-6ca88115865b"
     },
@@ -1455,8 +1455,8 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|104nelkdr|||TX|78701|US|street",
-      "expected_address_key": "a21a805f-03c3-ce92-20bb-abad6fa82444",
+      "expected_identity_key": "v2|104nelkdr|rm4||TX|78701|US|street",
+      "expected_address_key": "fc3725d4-43b4-d0cc-e2a2-2da8e3179ee0",
       "expected_premise_identity_key": "v2|104nelkdr|||TX|78701|US|street",
       "expected_premise_key": "a21a805f-03c3-ce92-20bb-abad6fa82444"
     },
@@ -1468,8 +1468,8 @@
       "state": "NY",
       "zip": "10001-0002",
       "country": "US",
-      "expected_identity_key": "v2|104nelkdr|||NY|10001|US|street",
-      "expected_address_key": "e38e53c9-ae60-b057-fc2c-cb87ace0efe6",
+      "expected_identity_key": "v2|104nelkdr|rm4||NY|10001|US|street",
+      "expected_address_key": "dfae58f3-1298-6d32-c213-d9f9a77f0d79",
       "expected_premise_identity_key": "v2|104nelkdr|||NY|10001|US|street",
       "expected_premise_key": "e38e53c9-ae60-b057-fc2c-cb87ace0efe6"
     },
@@ -1663,8 +1663,8 @@
       "state": "NY",
       "zip": "10001-0002",
       "country": "US",
-      "expected_identity_key": "v2|105swhlln|||NY|10001|US|street",
-      "expected_address_key": "ed268ba4-ace2-7955-6324-544a984ffd61",
+      "expected_identity_key": "v2|105swhlln|rm4||NY|10001|US|street",
+      "expected_address_key": "3321a832-a9d7-74a3-b9c0-fddde3cc250e",
       "expected_premise_identity_key": "v2|105swhlln|||NY|10001|US|street",
       "expected_premise_key": "ed268ba4-ace2-7955-6324-544a984ffd61"
     },
@@ -1676,8 +1676,8 @@
       "state": "CA",
       "zip": "90001",
       "country": "US",
-      "expected_identity_key": "v2|105swhlln|||CA|90001|US|street",
-      "expected_address_key": "0b5d6ece-037c-0a02-8b31-b75af7888862",
+      "expected_identity_key": "v2|105swhlln|rm4||CA|90001|US|street",
+      "expected_address_key": "e4ef848e-3d05-500c-1032-c25340cfef6b",
       "expected_premise_identity_key": "v2|105swhlln|||CA|90001|US|street",
       "expected_premise_key": "0b5d6ece-037c-0a02-8b31-b75af7888862"
     },
@@ -1871,8 +1871,8 @@
       "state": "CA",
       "zip": "90001",
       "country": "US",
-      "expected_identity_key": "v2|106marketpkwy|||CA|90001|US|street",
-      "expected_address_key": "2f9aaf1e-1558-8d7b-a521-e693a8aea2c8",
+      "expected_identity_key": "v2|106marketpkwy|rm4||CA|90001|US|street",
+      "expected_address_key": "9220e568-d421-079b-df8c-94d01abce1fb",
       "expected_premise_identity_key": "v2|106marketpkwy|||CA|90001|US|street",
       "expected_premise_key": "2f9aaf1e-1558-8d7b-a521-e693a8aea2c8"
     },
@@ -1884,8 +1884,8 @@
       "state": "IL",
       "zip": "60601",
       "country": "US",
-      "expected_identity_key": "v2|106marketpkwy|||IL|60601|US|street",
-      "expected_address_key": "3be27073-719e-f084-c57d-ae452881dc6b",
+      "expected_identity_key": "v2|106marketpkwy|rm4||IL|60601|US|street",
+      "expected_address_key": "283fcacd-dfc7-2ba1-69d4-4fb5a8514097",
       "expected_premise_identity_key": "v2|106marketpkwy|||IL|60601|US|street",
       "expected_premise_key": "3be27073-719e-f084-c57d-ae452881dc6b"
     },
@@ -2079,8 +2079,8 @@
       "state": "IL",
       "zip": "60601",
       "country": "US",
-      "expected_identity_key": "v2|107countyct|||IL|60601|US|street",
-      "expected_address_key": "ea464726-dcf0-d176-39b6-82b38944e46a",
+      "expected_identity_key": "v2|107countyct|rm4||IL|60601|US|street",
+      "expected_address_key": "e607f5d2-73cd-c0a2-c07d-fcf33953caad",
       "expected_premise_identity_key": "v2|107countyct|||IL|60601|US|street",
       "expected_premise_key": "ea464726-dcf0-d176-39b6-82b38944e46a"
     },
@@ -2092,8 +2092,8 @@
       "state": "Florida",
       "zip": "33101",
       "country": "US",
-      "expected_identity_key": "v2|107countyct|||FL|33101|US|street",
-      "expected_address_key": "2534296e-faf0-e0cf-4d50-1b7cb5ec2f4b",
+      "expected_identity_key": "v2|107countyct|rm4||FL|33101|US|street",
+      "expected_address_key": "5887ece8-64f3-8ee7-1f32-375206e90da9",
       "expected_premise_identity_key": "v2|107countyct|||FL|33101|US|street",
       "expected_premise_key": "2534296e-faf0-e0cf-4d50-1b7cb5ec2f4b"
     },
@@ -2287,8 +2287,8 @@
       "state": "Florida",
       "zip": "33101",
       "country": "US",
-      "expected_identity_key": "v2|108unpl|||FL|33101|US|street",
-      "expected_address_key": "eb79721c-de3c-d174-ae0e-75dc2baffe63",
+      "expected_identity_key": "v2|108unpl|rm4||FL|33101|US|street",
+      "expected_address_key": "9bd3beb8-9149-68c7-3ec2-e02a0945dd1d",
       "expected_premise_identity_key": "v2|108unpl|||FL|33101|US|street",
       "expected_premise_key": "eb79721c-de3c-d174-ae0e-75dc2baffe63"
     },
@@ -2300,8 +2300,8 @@
       "state": "MN",
       "zip": "55101",
       "country": "US",
-      "expected_identity_key": "v2|108unpl|||MN|55101|US|street",
-      "expected_address_key": "685a2c72-b053-6e36-a18f-273d9f7b2687",
+      "expected_identity_key": "v2|108unpl|rm4||MN|55101|US|street",
+      "expected_address_key": "6c887778-0d70-f0a7-13b9-24b5e7cc415b",
       "expected_premise_identity_key": "v2|108unpl|||MN|55101|US|street",
       "expected_premise_key": "685a2c72-b053-6e36-a18f-273d9f7b2687"
     },
@@ -2495,8 +2495,8 @@
       "state": "MN",
       "zip": "55101",
       "country": "US",
-      "expected_identity_key": "v2|109rivter|||MN|55101|US|street",
-      "expected_address_key": "ba97df58-f245-ae2e-5bb8-56572c8e232f",
+      "expected_identity_key": "v2|109rivter|rm4||MN|55101|US|street",
+      "expected_address_key": "19ab5667-89be-4f1b-9d15-f3c73786f67d",
       "expected_premise_identity_key": "v2|109rivter|||MN|55101|US|street",
       "expected_premise_key": "ba97df58-f245-ae2e-5bb8-56572c8e232f"
     },
@@ -2508,8 +2508,8 @@
       "state": "MO",
       "zip": "64101",
       "country": "US",
-      "expected_identity_key": "v2|109rivter|||MO|64101|US|street",
-      "expected_address_key": "06576eb8-0377-038e-d5d9-cab4b0a202fb",
+      "expected_identity_key": "v2|109rivter|rm4||MO|64101|US|street",
+      "expected_address_key": "9ca04237-e26c-b307-5a1d-7e8518b245c2",
       "expected_premise_identity_key": "v2|109rivter|||MO|64101|US|street",
       "expected_premise_key": "06576eb8-0377-038e-d5d9-cab4b0a202fb"
     },
@@ -2703,8 +2703,8 @@
       "state": "MO",
       "zip": "64101",
       "country": "US",
-      "expected_identity_key": "v2|110medicalcir|||MO|64101|US|street",
-      "expected_address_key": "8e4dd7b2-8d81-44d5-0abe-bacf867541b1",
+      "expected_identity_key": "v2|110medicalcir|rm4||MO|64101|US|street",
+      "expected_address_key": "ee12db06-7843-4762-65b9-2a20ae17b243",
       "expected_premise_identity_key": "v2|110medicalcir|||MO|64101|US|street",
       "expected_premise_key": "8e4dd7b2-8d81-44d5-0abe-bacf867541b1"
     },
@@ -2716,8 +2716,8 @@
       "state": "District of Columbia",
       "zip": "20001",
       "country": "US",
-      "expected_identity_key": "v2|110medicalcir|||DC|20001|US|street",
-      "expected_address_key": "db4fad42-4fdd-c0d7-3805-8a0519347fe9",
+      "expected_identity_key": "v2|110medicalcir|rm4||DC|20001|US|street",
+      "expected_address_key": "2aec8904-a90d-9e1d-0a26-47eb26261336",
       "expected_premise_identity_key": "v2|110medicalcir|||DC|20001|US|street",
       "expected_premise_key": "db4fad42-4fdd-c0d7-3805-8a0519347fe9"
     },
@@ -2911,8 +2911,8 @@
       "state": "District of Columbia",
       "zip": "20001",
       "country": "US",
-      "expected_identity_key": "v2|111publicsq|||DC|20001|US|street",
-      "expected_address_key": "9e6fd097-0bbb-2fda-c889-05c2023643cb",
+      "expected_identity_key": "v2|111publicsq|rm4||DC|20001|US|street",
+      "expected_address_key": "89208281-2e89-8fe1-3b38-7b644b1709b8",
       "expected_premise_identity_key": "v2|111publicsq|||DC|20001|US|street",
       "expected_premise_key": "9e6fd097-0bbb-2fda-c889-05c2023643cb"
     },
@@ -2924,8 +2924,8 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|111publicsq|||TX|78701|US|street",
-      "expected_address_key": "5b09ee00-7f8a-90c1-f4bd-c2994091dd66",
+      "expected_identity_key": "v2|111publicsq|rm4||TX|78701|US|street",
+      "expected_address_key": "2f0ca6e8-0961-136d-d1e9-755d21baa2e8",
       "expected_premise_identity_key": "v2|111publicsq|||TX|78701|US|street",
       "expected_premise_key": "5b09ee00-7f8a-90c1-f4bd-c2994091dd66"
     },
@@ -3119,8 +3119,8 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|112vlytrl|||TX|78701|US|street",
-      "expected_address_key": "de69958e-3493-a1d8-3d27-0e1354c350d0",
+      "expected_identity_key": "v2|112vlytrl|rm4||TX|78701|US|street",
+      "expected_address_key": "539c0074-7f1f-77e9-4ec4-47739c8bd961",
       "expected_premise_identity_key": "v2|112vlytrl|||TX|78701|US|street",
       "expected_premise_key": "de69958e-3493-a1d8-3d27-0e1354c350d0"
     },
@@ -3132,8 +3132,8 @@
       "state": "NY",
       "zip": "10001-0002",
       "country": "US",
-      "expected_identity_key": "v2|112vlytrl|||NY|10001|US|street",
-      "expected_address_key": "5df175fb-97ef-55bc-8885-1d78e2a1859a",
+      "expected_identity_key": "v2|112vlytrl|rm4||NY|10001|US|street",
+      "expected_address_key": "feb156fa-9b10-15bb-0f2a-bb15a5afcd9f",
       "expected_premise_identity_key": "v2|112vlytrl|||NY|10001|US|street",
       "expected_premise_key": "5df175fb-97ef-55bc-8885-1d78e2a1859a"
     },
@@ -3327,8 +3327,8 @@
       "state": "NY",
       "zip": "10001-0002",
       "country": "US",
-      "expected_identity_key": "v2|113healthctr|||NY|10001|US|street",
-      "expected_address_key": "57136823-f489-b22b-d600-a33036aaeb08",
+      "expected_identity_key": "v2|113healthctr|rm4||NY|10001|US|street",
+      "expected_address_key": "40d70867-e614-7e29-b945-6d4d8f45c175",
       "expected_premise_identity_key": "v2|113healthctr|||NY|10001|US|street",
       "expected_premise_key": "57136823-f489-b22b-d600-a33036aaeb08"
     },
@@ -3340,8 +3340,8 @@
       "state": "CA",
       "zip": "90001",
       "country": "US",
-      "expected_identity_key": "v2|113healthctr|||CA|90001|US|street",
-      "expected_address_key": "f5ff9bc8-2507-181d-e5a6-3acc72ef0ecb",
+      "expected_identity_key": "v2|113healthctr|rm4||CA|90001|US|street",
+      "expected_address_key": "868f0eda-3277-2abb-8617-64980151d14a",
       "expected_premise_identity_key": "v2|113healthctr|||CA|90001|US|street",
       "expected_premise_key": "f5ff9bc8-2507-181d-e5a6-3acc72ef0ecb"
     },
@@ -3535,8 +3535,8 @@
       "state": "CA",
       "zip": "90001",
       "country": "US",
-      "expected_identity_key": "v2|114buildingway|||CA|90001|US|street",
-      "expected_address_key": "14113efb-60fa-1eba-ceed-2ff0b6732b24",
+      "expected_identity_key": "v2|114buildingway|rm4||CA|90001|US|street",
+      "expected_address_key": "fe5d062d-d0dd-fe36-6428-4f3a13e96576",
       "expected_premise_identity_key": "v2|114buildingway|||CA|90001|US|street",
       "expected_premise_key": "14113efb-60fa-1eba-ceed-2ff0b6732b24"
     },
@@ -3548,8 +3548,8 @@
       "state": "IL",
       "zip": "60601",
       "country": "US",
-      "expected_identity_key": "v2|114buildingway|||IL|60601|US|street",
-      "expected_address_key": "e0518830-5db4-552d-d279-225793ea340c",
+      "expected_identity_key": "v2|114buildingway|rm4||IL|60601|US|street",
+      "expected_address_key": "b0442f55-6d45-7666-be97-cb3be15b014e",
       "expected_premise_identity_key": "v2|114buildingway|||IL|60601|US|street",
       "expected_premise_key": "e0518830-5db4-552d-d279-225793ea340c"
     },
@@ -3691,8 +3691,8 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|123mainst|apt5ste200||TX|78701|US|street",
-      "expected_address_key": "96b3e23b-7b43-2efd-da1f-b72e34f10fe9",
+      "expected_identity_key": "v2|123mainst|apt5~ste200||TX|78701|US|street",
+      "expected_address_key": "9bb0cf73-790d-d0b7-cd2c-619d77ea6bce",
       "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
       "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
     },
@@ -3704,8 +3704,8 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|123mainst|apt5ste300||TX|78701|US|street",
-      "expected_address_key": "4ee5e5e5-3446-6a13-d309-33f5b2cc5ae1",
+      "expected_identity_key": "v2|123mainst|apt5~ste300||TX|78701|US|street",
+      "expected_address_key": "31ff942f-f8e0-94ac-c8e9-9b8f6b6a3795",
       "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
       "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
     },
@@ -3717,8 +3717,8 @@
       "state": "AZ",
       "zip": "85001",
       "country": "US",
-      "expected_identity_key": "v2|7281eearlldr|ste1||AZ|85001|US|street",
-      "expected_address_key": "b0f3729f-cbbf-51fb-5637-530265443fc0",
+      "expected_identity_key": "v2|7281eearlldr|bldga~ste1||AZ|85001|US|street",
+      "expected_address_key": "20320ac7-6ca1-1c6f-8413-3bd57d10e052",
       "expected_premise_identity_key": "v2|7281eearlldr|||AZ|85001|US|street",
       "expected_premise_key": "02568e96-9971-3bd3-0a18-f3c03cafabfe"
     },
@@ -3730,8 +3730,8 @@
       "state": "NY",
       "zip": "10001",
       "country": "US",
-      "expected_identity_key": "v2|16233ave|ste201ste5||NY|10001|US|street",
-      "expected_address_key": "db0406bf-8e30-5145-a4d4-2fa2dd4c4e7d",
+      "expected_identity_key": "v2|16233ave|ste201~ste5||NY|10001|US|street",
+      "expected_address_key": "2b60a39c-e53c-8c05-c167-19dcc7ee5465",
       "expected_premise_identity_key": "v2|16233ave|||NY|10001|US|street",
       "expected_premise_key": "af93af4a-fecb-bc15-1f66-fdf952dbc0c8"
     },
@@ -4143,7 +4143,7 @@
     },
     {
       "id": "space-repeated-line2-narrow",
-      "first_line": "100 Main Street Suite 200  A",
+      "first_line": "100 Main Street Suite 200\u202f A",
       "second_line": "200 A",
       "city": "Austin",
       "state": "TX",
@@ -4156,8 +4156,8 @@
     },
     {
       "id": "space-repeated-line2-ideographic",
-      "first_line": "100 Main Street Suite 200　A",
-      "second_line": "200　A",
+      "first_line": "100 Main Street Suite 200\u3000A",
+      "second_line": "200\u3000A",
       "city": "Austin",
       "state": "TX",
       "zip": "78701",
@@ -4170,7 +4170,7 @@
     {
       "id": "space-repeated-line2-padded",
       "first_line": "\t 100  Main Street  Suite 200 A",
-      "second_line": "  200 A ",
+      "second_line": "  200\u2007A ",
       "city": "Austin",
       "state": "TX",
       "zip": "78701",
@@ -4196,7 +4196,7 @@
     {
       "id": "space-unit-ideographic",
       "first_line": "100 Main Street",
-      "second_line": "Suite　200 A",
+      "second_line": "Suite\u3000200 A",
       "city": "Austin",
       "state": "TX",
       "zip": "78701",
@@ -4208,7 +4208,7 @@
     },
     {
       "id": "space-unit-padded",
-      "first_line": " 100  Main Street ",
+      "first_line": " 100\u00a0 Main Street ",
       "second_line": "\tSuite  200 A ",
       "city": "Austin",
       "state": "TX",
@@ -4221,7 +4221,7 @@
     },
     {
       "id": "space-repeated-line2-punctuation",
-      "first_line": "100 Main Street Suite 200  A",
+      "first_line": "100 Main Street Suite 200\u2008 A",
       "second_line": "200 A",
       "city": "Austin",
       "state": "TX",
@@ -4234,8 +4234,8 @@
     },
     {
       "id": "space-repeated-line2-every-unicode-space",
-      "first_line": "\t\n\u000b\f\r                  　100 Main Street Suite 200\t\n\u000b\f\r                  　A\t\n\u000b\f\r                  　",
-      "second_line": "200\t\n\u000b\f\r                  　A",
+      "first_line": "\t\n\u000b\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000100 Main Street Suite 200\t\n\u000b\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000A\t\n\u000b\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000",
+      "second_line": "200\t\n\u000b\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000A",
       "city": "Austin",
       "state": "TX",
       "zip": "78701",
@@ -4563,7 +4563,7 @@
     {
       "id": "line2-mail-box-number-1",
       "first_line": "206 S Main St",
-      "second_line": "PMB 204",
+      "second_line": "Box 596",
       "city": "Austin",
       "state": "TX",
       "zip": "78701",
@@ -4748,22 +4748,22 @@
       "zip": "78701",
       "country": "US",
       "equivalence_group": "line2-mail-box-number-sign",
-      "expected_identity_key": "v2|410cedarave|||TX|78701|US|street",
-      "expected_address_key": "0ecc525a-c64c-ca5c-d6c5-6280ea158233",
+      "expected_identity_key": "v2|410cedarave|pmb204||TX|78701|US|street",
+      "expected_address_key": "101a67b3-9805-2709-29b5-e70c190a7bc0",
       "expected_premise_identity_key": "v2|410cedarave|||TX|78701|US|street",
       "expected_premise_key": "0ecc525a-c64c-ca5c-d6c5-6280ea158233"
     },
     {
       "id": "line2-mail-box-number-sign-2",
       "first_line": "410 Cedar Ave",
-      "second_line": "",
+      "second_line": "PMB 204",
       "city": "Austin",
       "state": "TX",
       "zip": "78701",
       "country": "US",
       "equivalence_group": "line2-mail-box-number-sign",
-      "expected_identity_key": "v2|410cedarave|||TX|78701|US|street",
-      "expected_address_key": "0ecc525a-c64c-ca5c-d6c5-6280ea158233",
+      "expected_identity_key": "v2|410cedarave|pmb204||TX|78701|US|street",
+      "expected_address_key": "101a67b3-9805-2709-29b5-e70c190a7bc0",
       "expected_premise_identity_key": "v2|410cedarave|||TX|78701|US|street",
       "expected_premise_key": "0ecc525a-c64c-ca5c-d6c5-6280ea158233"
     },
@@ -5337,7 +5337,7 @@
       "cases": [
         {
           "first_line": "206 S Main St",
-          "second_line": "PMB 204",
+          "second_line": "Box 596",
           "city": "Austin",
           "state": "TX",
           "zip": "78701",
@@ -5445,7 +5445,7 @@
         },
         {
           "first_line": "410 Cedar Ave",
-          "second_line": "",
+          "second_line": "PMB 204",
           "city": "Austin",
           "state": "TX",
           "zip": "78701",

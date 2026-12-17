@@ -235,18 +235,28 @@ async def _seed_incumbent(database, schema):
 
 
 async def _seed_archive(database, schema):
+    from tests.test_address_format_db import FOUNDATION_MIGRATION_PATH
+
+    evidence_mig = _load_migration(
+        FOUNDATION_MIGRATION_PATH.with_name("20260816020000_address_evidence_alias.py"),
+        "cms_overlay_projection_evidence_alias",
+    )
+    await database.status(evidence_mig._evidence_match_function_sql(schema, match_ruleset_version=2))
     for statement in (
         f"""CREATE TABLE {schema}.address_archive_v2 (
-            address_key uuid PRIMARY KEY,premise_key uuid,identity_key text,merged_into uuid,lat numeric,long numeric)""",
+            address_key uuid PRIMARY KEY,premise_key uuid,identity_key text,merged_into uuid,lat numeric,long numeric,
+            first_line text,second_line text,city_name text,state_name text,postal_code text,country_code text)""",
         f"""CREATE TABLE {schema}.address_alias_v1 (
-            source_address_key uuid PRIMARY KEY,target_address_key uuid,source_identity_key text,target_identity_key text,revoked_at timestamp)""",
+            source_address_key uuid PRIMARY KEY,target_address_key uuid,source_identity_key text,target_identity_key text,revoked_at timestamp,
+            alias_kind text DEFAULT 'numeric_grid_direction_v1')""",
         f"""CREATE TABLE {schema}.address_alias_state_v1 (
             singleton boolean,schema_version integer,active_ruleset_version integer,generation bigint)""",
         f"INSERT INTO {schema}.address_alias_state_v1 VALUES (true,2,1,3)",
     ):
         await database.status(statement)
     await database.status(
-        f"""INSERT INTO {schema}.address_archive_v2 VALUES
+        f"""INSERT INTO {schema}.address_archive_v2
+        (address_key,premise_key,identity_key,merged_into,lat,long) VALUES
         (CAST(:target AS uuid),CAST(:premise AS uuid),CAST(:target AS text),NULL,40,-75),
         ('00000000-0000-0000-0000-000000000005',CAST(:premise AS uuid),NULL,NULL,42,-76),
         ('00000000-0000-0000-0000-000000000007',CAST(:premise AS uuid),NULL,CAST(:target AS uuid),43,-77),
@@ -256,7 +266,8 @@ async def _seed_archive(database, schema):
         premise=PREMISE_KEY,
     )
     await database.status(
-        f"""INSERT INTO {schema}.address_alias_v1 VALUES
+        f"""INSERT INTO {schema}.address_alias_v1
+        (source_address_key,target_address_key,source_identity_key,target_identity_key,revoked_at) VALUES
         (CAST(:source AS uuid),CAST(:target AS uuid),
          {schema}.addr_identity_key_v1('20 Grid Road',NULL,'Example','NY','10001','US'),CAST(:target AS text),NULL),
         ('00000000-0000-0000-0000-000000000008',CAST(:source AS uuid),NULL,NULL,now())""",

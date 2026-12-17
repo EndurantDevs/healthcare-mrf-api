@@ -3,20 +3,28 @@
 
 import meteorjson as orjson
 
+from api import plan_pricing_projection_contract as contract
 from api.network_address_scope import scoped_address_relation_sql
-from api.plan_pricing_projection_contract import SCHEMA, PlanPricingProjectionUnavailable
+from api.npi_address_score_helpers import _non_overlapping_facility_ownership_sql
+from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable
 from api.plan_pricing_projection_source import projection_provider_rows_for_npis
 from api.pricing_address_source_filter import office_filter_sql
 
 
-def state_source_count_sql(minimum, minimum_score=0):
+def state_source_count_sql(minimum, minimum_score=0, *, ownership_clause: str | None = None):
     """Use the same assured office population as the bounded address hydration."""
     predicate = office_filter_sql(minimum, minimum_score, require_evidence=True)
-    relation = scoped_address_relation_sql(f"{SCHEMA}.entity_address_unified", location_lookup=True)
+    relation = scoped_address_relation_sql(f"{contract.SCHEMA}.entity_address_unified", location_lookup=True)
+    guard_sql = (
+        f"AND {_non_overlapping_facility_ownership_sql('source_address', relation)}"
+        if ownership_clause is None
+        else ownership_clause
+    )
     return f"""AND EXISTS (
         SELECT 1 FROM {relation} source_address
          WHERE source_address.npi = provider_state.npi
            AND {predicate}
+           {guard_sql}
            AND source_address.type IN ('primary','secondary','practice','site')
            AND COALESCE(source_address.zip5, LEFT(source_address.postal_code, 5)) ~ '^[0-9]{{5}}$'
            AND (CASE

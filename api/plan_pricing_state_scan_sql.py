@@ -8,7 +8,12 @@ from api.plan_pricing_projection_contract import table
 
 
 def state_scan_provider_page_sql(
-    binding_ordinals=None, minimum_sources=0, *, factor_projection=None, minimum_score=0
+    binding_ordinals=None,
+    minimum_sources=0,
+    *,
+    factor_projection=None,
+    minimum_score=0,
+    ownership_clause: str | None = None,
 ) -> str:
     """Return the bounded provider-state witness keyset query."""
 
@@ -39,7 +44,7 @@ def state_scan_provider_page_sql(
 
         if binding_ordinals is None and factor_projection is None:
             relation += " provider_state"
-        source_count_sql = state_source_count_sql(minimum_sources, minimum_score)
+        source_count_sql = state_source_count_sql(minimum_sources, minimum_score, ownership_clause=ownership_clause)
     return f"""
         SELECT npi, provider_fragment
           FROM {relation}

@@ -81,7 +81,7 @@ def upgrade() -> None:
             "Canonical address SQL functions need the compound-unit replay, "
             f"but the current database user does not own functions in schema {schema!r}."
         )
-    foundation._exec_sql_batch(bind, foundation._create_functions_sql(schema))
+    foundation._exec_sql_batch(bind, foundation._create_functions_sql(schema, ruleset_version=7))
     if not _is_compound_unit_fix_current(bind, foundation, schema):
         raise RuntimeError("Canonical V7 compound-unit SQL function replay did not take effect")
 

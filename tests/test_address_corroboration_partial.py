@@ -14,16 +14,19 @@ from process import address_corroboration_partial as loader
 
 def test_native_page_keeps_parent_descriptions_and_rejects_excess_rows():
     module = pytest.importorskip("ptg2_address_canon", exc_type=ModuleNotFoundError)
-    row = (101, "200 North First St", "55443-1234", None, "Example", None, None)
-    other = (*row[:4], "Example", None, "Other")
-    items, parents, skipped, duplicates = module.prepare_payer_evidence_v1(
-        [row, row, other, (101, None, None, None, None, None, None)]
+    row = (101, "200 North First St", None, "55443-1234", None, "ak-1", "Example", None, None)
+    other = (*row[:6], "Example", None, "Other")
+    items, parents, skipped, duplicates = module.prepare_payer_evidence_v3(
+        [row, row, other, (101, None, None, None, None, None, None, None, None)]
     )
-    assert sorted(items) == [(101, "200|1ST|55443", 0), (101, "200|1ST|55443", 1)]
-    assert parents == [row[4:], other[4:]]
+    assert sorted(items) == [
+        (101, "200|1ST|55443", "|N||1ST|ST", 0, "ak-1"),
+        (101, "200|1ST|55443", "|N||1ST|ST", 1, "ak-1"),
+    ]
+    assert parents == [row[6:], other[6:]]
     assert (skipped, duplicates) == (1, 1)
     with pytest.raises(ValueError, match="page exceeds"):
-        module.prepare_payer_evidence_v1([row] * (loader._PAGE_ROWS + 1))
+        module.prepare_payer_evidence_v3([row] * (loader._PAGE_ROWS + 1))
 
 
 def test_only_unbound_partial_writer_with_native_page_support(monkeypatch):
@@ -34,11 +37,13 @@ def test_only_unbound_partial_writer_with_native_page_support(monkeypatch):
     monkeypatch.setattr(loader.rows, "native_preparation_module", lambda: module)
     monkeypatch.setattr(loader.admission, "_native", lambda: SimpleNamespace(db=database))
 
+    obs_source = SimpleNamespace(address_key_expr="o.address_key")
+
     def options():
-        return loader.phase_options(callbacks, "sample", "pairs", config, None)
+        return loader.phase_options(callbacks, "sample", "pairs", config, obs_source)
 
     assert not options()
-    module.prepare_payer_evidence_v1 = object
+    module.prepare_payer_evidence_v3 = object
     assert callable(options()["execute"])
     for owner, field, replacement in (
         (config, "affected_group_table", None),
@@ -77,7 +82,7 @@ async def test_page_rejects_bad_counts_and_parent_mapping(slot, skipped, parents
     driver = SimpleNamespace(copy_records_to_table=AsyncMock(return_value=status))
 
     def prepare(_):
-        return [(101, "key", slot)], [("Example", None, None)], skipped, 0
+        return [(101, "key", "sig", slot, None)], [("Example", None, None)], skipped, 0
 
     with pytest.raises(RuntimeError, match=error):
         await loader._copy_page(driver, "scratch", prepare, [(101,)], query)
@@ -121,6 +126,10 @@ async def test_stage_rejects_autocommit_and_unexpected_rows(monkeypatch):
     driver.prepare = AsyncMock()
     driver.fetchval = AsyncMock(return_value=1)
     monkeypatch.setattr(loader, "_observation_sql", lambda _: "SELECT 1")
+
+    def prepare_payer_evidence_v3(_):
+        return [], [], 0, 0
+
     with pytest.raises(RuntimeError, match="stage count"):
-        await loader._stage_channel(driver, "scratch", None, None)
+        await loader._stage_channel(driver, "scratch", None, prepare_payer_evidence_v3)
     driver.execute.assert_awaited_once()

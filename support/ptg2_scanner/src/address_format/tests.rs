@@ -61,13 +61,7 @@ fn preserves_null_and_portable_input_boundaries() {
         "\u{212a} Street",
         "\u{130}",
         "Caf\u{e9}\u{a0}Road",
-        "Main\u{85}St",
-        "Main\u{1680}St",
-        "Main\u{2008}St",
-        "Main\u{2028}St",
-        "Main\u{2029}St",
-        "Main\u{205f}St",
-        "Main\u{3000}St",
+        "Main\u{200b}St",
         "Main\0St",
         "Main\u{7f}St",
     ] {
@@ -79,6 +73,15 @@ fn preserves_null_and_portable_input_boundaries() {
                 "{unsupported:?} at {index}"
             );
         }
+    }
+    for v9_space in [
+        '\u{85}', '\u{1680}', '\u{2008}', '\u{2028}', '\u{2029}', '\u{205f}', '\u{3000}',
+    ] {
+        let street = format!("100{v9_space}Main{v9_space}St");
+        let rendered = prepare_address([Some(street.as_str()), None, None, None, None, None])
+            .expect("v9 display space should render portably")
+            .formatted_address;
+        assert_eq!(rendered.as_deref(), Some("100 Main Street"));
     }
 }
 
@@ -300,7 +303,7 @@ fn unit_and_direction_boundaries_keep_street_words() {
         (
             "100 MAIN ST BLDG A STE 2",
             None,
-            "100 Main Street, Suite 2, City, MO 64055",
+            "100 Main Street, Building A, Suite 2, City, MO 64055",
         ),
         (
             "100 MAIN ST STE-301",
@@ -512,7 +515,7 @@ fn v8_subpremise_and_zip4_cleanup_matches_python_and_sql() {
             Some("100 Main St, Building A"),
             Some("Suite 200"),
             "78701",
-            "100 Main Street, Suite 200, Austin, TX 78701",
+            "100 Main Street, Building A, Suite 200, Austin, TX 78701",
         ),
         (
             Some("100 Main St, Building A"),
@@ -542,13 +545,13 @@ fn v8_subpremise_and_zip4_cleanup_matches_python_and_sql() {
             Some("100 Main St, PMB # 84"),
             None,
             "78701",
-            "100 Main Street, Austin, TX 78701",
+            "100 Main Street, PMB 84, Austin, TX 78701",
         ),
         (
             Some("100 Main St"),
             Some("PMB # 84"),
             "78701",
-            "100 Main Street, Austin, TX 78701",
+            "100 Main Street, PMB 84, Austin, TX 78701",
         ),
         (None, Some("PMB # 84"), "78701", "PMB 84, Austin, TX 78701"),
         (
