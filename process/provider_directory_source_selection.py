@@ -2125,7 +2125,38 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return subject_token_fhir.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
         return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
+    if _is_amerihealth_caritas_api_base(api_base):
+        assert api_base is not None
+        return _resolved_amerihealth_caritas_next_url(api_base, current_url, next_link)
     return None
+
+
+def _is_amerihealth_caritas_api_base(api_base: str | None) -> bool:
+    """Return whether api_base targets an AmeriHealth Caritas plan provider-api gateway."""
+    if not api_base:
+        return False
+    parsed_base = urllib.parse.urlsplit(api_base)
+    if parsed_base.scheme.lower() != "https" or parsed_base.netloc.lower() != "api-ext.amerihealthcaritas.com":
+        return False
+    segments = [part for part in parsed_base.path.split("/") if part]
+    return len(segments) == 2 and segments[1].lower() == "provider-api"
+
+
+def _resolved_amerihealth_caritas_next_url(api_base: str, current_url: str, next_link: str) -> str:
+    """Rewrite same-host /v1/fhir/ continuations onto the plan's /<code>/provider-api base."""
+    resolved_url = urllib.parse.urljoin(current_url, next_link)
+    base_parts = urllib.parse.urlsplit(api_base)
+    next_parts = urllib.parse.urlsplit(resolved_url)
+    internal_prefix = "/v1/fhir/"
+    if (
+        next_parts.scheme.lower() == base_parts.scheme.lower()
+        and next_parts.netloc.lower() == base_parts.netloc.lower()
+        and next_parts.path.startswith(internal_prefix)
+    ):
+        resource_suffix = next_parts.path[len(internal_prefix) :]
+        rewritten_path = f"{base_parts.path.rstrip('/')}/{resource_suffix}"
+        return next_parts._replace(path=rewritten_path).geturl()
+    return resolved_url
 
 
 def is_expired_continuation_outcome(

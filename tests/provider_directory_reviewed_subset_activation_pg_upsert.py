@@ -7,37 +7,34 @@ from __future__ import annotations
 import importlib
 import json
 
-from sqlalchemy import Column, DateTime, MetaData, String, Table, Text, cast
-from sqlalchemy import func, literal
+from sqlalchemy import Column, DateTime, MetaData, String, Table, Text, cast, func, literal
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from db.models.system import ProviderDirectorySource
-from process.provider_directory_fhir_subset_activation_contract import (
-    ACTIVATION_METADATA_KEY,
-    ACTIVATION_METADATA_KEY_V2,
-    PENDING_STATUS,
-    VERIFIED_STATUS,
-)
 from process.provider_directory_fhir_root_policy import (
     POLICY_PENDING_STATUS,
     POLICY_VERIFIED_STATUS,
     REVIEWED_ROOT_POLICY_METADATA_KEY,
     reviewed_root_policy_document,
 )
+from process.provider_directory_fhir_subset_activation_contract import (
+    ACTIVATION_METADATA_KEY,
+    ACTIVATION_METADATA_KEY_V2,
+    PENDING_STATUS,
+    VERIFIED_STATUS,
+)
 from tests.tin_npi_connector_postgres_support import expect_postgres_error
 
-
-LEGACY_PARTITION_CAMPAIGN_ID = (
-    "provider-directory-reviewed-practitioner-role-partition-2026-08-17-v3"
-)
+LEGACY_PARTITION_CAMPAIGN_ID = "provider-directory-reviewed-practitioner-role-partition-2026-08-17-v3"
 PARTITION_RESOURCES = {
     "PractitionerRole": {
         "start": "1900-01-01T00:00:00Z",
-        "end": "2026-08-17T00:00:00Z",
+        "end": "resolved_now",
         "ceiling": 3000,
-        "minimum_width_seconds": 1,
-        "boundary_precision_seconds": 1,
+        "minimum_width_seconds": 0.001,
+        "boundary_precision_seconds": 0.001,
         "page_count": 1000,
         "maximum_pages_per_window": 4,
         "volatile_metadata_paths": [],
@@ -114,9 +111,7 @@ def _values_upsert_sql(
         dialect=postgresql.asyncpg.dialect(paramstyle="numeric_dollar"),
         compile_kwargs={"render_postcompile": True},
     )
-    parameters = tuple(
-        compiled.params[position] for position in compiled.positiontup or ()
-    )
+    parameters = tuple(compiled.params[position] for position in compiled.positiontup or ())
     return str(compiled), parameters
 
 
@@ -154,12 +149,8 @@ def _legacy_exhaustive_generation(note: str) -> dict[str, object]:
     metadata = _partition_generation(note)
     metadata.update(
         {
-            "provider_directory_candidate_status": (
-                "verified_two_matching_exhaustive_acquisitions"
-            ),
-            "provider_directory_verification_campaign_id": (
-                LEGACY_PARTITION_CAMPAIGN_ID
-            ),
+            "provider_directory_candidate_status": ("verified_two_matching_exhaustive_acquisitions"),
+            "provider_directory_verification_campaign_id": (LEGACY_PARTITION_CAMPAIGN_ID),
             "legacy_audit_receipt": LEGACY_AUDIT_RECEIPT,
         }
     )
@@ -239,9 +230,7 @@ async def _assert_legacy_generation(
             source_id,
         )
     )
-    assert metadata["provider_directory_candidate_status"] == (
-        "verified_two_matching_exhaustive_acquisitions"
-    )
+    assert metadata["provider_directory_candidate_status"] == ("verified_two_matching_exhaustive_acquisitions")
     assert metadata["provider_directory_verification_campaign_id"] == campaign_id
 
 
@@ -279,9 +268,7 @@ async def _prove_partition_reset_requires_exact_campaign(scenario) -> None:
         )
 
 
-async def _prove_retired_generation_replay(
-    scenario, values_source, copy_source, copy_sql
-) -> None:
+async def _prove_retired_generation_replay(scenario, values_source, copy_source, copy_sql) -> None:
     """Preserve exact retired replays but not a different campaign."""
 
     metadata = _legacy_exhaustive_generation("stale-replay")
@@ -339,9 +326,7 @@ async def prove_unprotected_generation_replacement(scenario) -> None:
         await scenario.connection.execute(copy_sql, copy_parameters)
     await _assert_partition_generation(scenario, values_source, "values-path")
     await _assert_partition_generation(scenario, copy_source, "copy-path")
-    await _prove_retired_generation_replay(
-        scenario, values_source, copy_source, copy_sql
-    )
+    await _prove_retired_generation_replay(scenario, values_source, copy_source, copy_sql)
     await _prove_partition_reset_requires_exact_campaign(scenario)
 
 
@@ -411,9 +396,7 @@ def _pending_policy_metadata(
     return {
         "provider_directory_candidate_status": POLICY_PENDING_STATUS,
         "provider_directory_verification_campaign_id": campaign_id,
-        REVIEWED_ROOT_POLICY_METADATA_KEY: reviewed_root_policy_document(
-            required_root_count
-        ),
+        REVIEWED_ROOT_POLICY_METADATA_KEY: reviewed_root_policy_document(required_root_count),
         "provider_directory_acquisition_enabled": True,
         "ordinary_catalog_note": note,
     }
@@ -435,9 +418,7 @@ async def _assert_policy_marker_and_note(
     assert metadata["provider_directory_candidate_status"] == (POLICY_VERIFIED_STATUS)
     assert metadata[ACTIVATION_METADATA_KEY_V2] == marker_by_field
     assert ACTIVATION_METADATA_KEY not in metadata
-    assert metadata[REVIEWED_ROOT_POLICY_METADATA_KEY] == (
-        marker_by_field["root_policy"]
-    )
+    assert metadata[REVIEWED_ROOT_POLICY_METADATA_KEY] == (marker_by_field["root_policy"])
     assert metadata["ordinary_catalog_note"] == expected_note
 
 

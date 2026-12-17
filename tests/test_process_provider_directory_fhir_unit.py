@@ -3089,15 +3089,8 @@ def test_reviewed_candidate_seeds_have_stable_ids_and_acquisition_controls():
             assert metadata["provider_directory_coverage_mode"] == "full"
             assert metadata["provider_directory_acquisition_enabled"] is True
             assert metadata["provider_directory_fully_enumerable_resources"]
-            expected_status = (
-                None
-                if importer.LAST_UPDATED_PARTITION_METADATA_KEY in metadata
-                else importer.PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED
-            )
-            assert metadata.get("provider_directory_candidate_status") == expected_status
-            assert (importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY in metadata) is (
-                expected_status is not None
-            )
+            assert metadata.get("provider_directory_candidate_status") is None
+            assert importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY not in metadata
             assert importer._resource_acquisition_blocked_reason(source_row) is None
 
     el_dorado_source = source_by_base[importer.EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE]
@@ -3113,7 +3106,7 @@ def test_reviewed_candidate_seeds_have_stable_ids_and_acquisition_controls():
 
 
 def test_reviewed_candidate_statuses_match_current_acquisition_state():
-    """Track reviewed status against each candidate's current evidence."""
+    """Track reviewed status against each candidate's current single-root acquisition state."""
     assert importer._ReviewedCandidateSeed.__dataclass_fields__["candidate_status"].default is None
     source_rows = [
         importer._source_row_from_seed(seed_row)
@@ -3124,13 +3117,87 @@ def test_reviewed_candidate_statuses_match_current_acquisition_state():
         for source_row in source_rows
     }
 
-    verified_status = importer.PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED
     assert status_by_base[importer.DEVOTED_PROVIDER_DIRECTORY_BASE] is None
-    assert status_by_base[importer.SIMPRA_PROVIDER_DIRECTORY_BASE] == verified_status
-    assert status_by_base[importer.SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE] == verified_status
-    assert status_by_base[importer.SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE] == verified_status
-    assert status_by_base[importer.IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE] == verified_status
-    assert status_by_base[importer.PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE] == verified_status
+    assert status_by_base[importer.SIMPRA_PROVIDER_DIRECTORY_BASE] is None
+    assert status_by_base[importer.SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE] is None
+    assert status_by_base[importer.SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE] is None
+    assert status_by_base[importer.IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE] is None
+    assert status_by_base[importer.PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE] is None
+
+
+def test_amerihealth_caritas_next_url_rewrites_internal_v1_fhir_prefix():
+    """Rewrite AmeriHealth Caritas /v1/fhir/ continuations onto the plan gateway base."""
+    source_by_field = {
+        "canonical_api_base": "https://api-ext.amerihealthcaritas.com/0900/provider-api",
+        "api_base": "https://api-ext.amerihealthcaritas.com/0900/provider-api",
+    }
+    current_url = "https://api-ext.amerihealthcaritas.com/0900/provider-api/Organization?_count=100"
+    rewritten_abs = importer._resolved_fhir_next_url(
+        source_by_field,
+        current_url,
+        "https://api-ext.amerihealthcaritas.com/v1/fhir/Organization?_count=100&_getpagesoffset=100",
+    )
+    assert rewritten_abs == (
+        "https://api-ext.amerihealthcaritas.com/0900/provider-api/Organization?_count=100&_getpagesoffset=100"
+    )
+    rewritten_rel = importer._resolved_fhir_next_url(
+        source_by_field,
+        current_url,
+        "/v1/fhir/Location?_count=100&_getpagesoffset=100",
+    )
+    assert rewritten_rel == (
+        "https://api-ext.amerihealthcaritas.com/0900/provider-api/Location?_count=100&_getpagesoffset=100"
+    )
+    unchanged_canonical = importer._resolved_fhir_next_url(
+        source_by_field,
+        current_url,
+        "https://api-ext.amerihealthcaritas.com/0900/provider-api/Organization?_count=100&_getpagesoffset=200",
+    )
+    assert unchanged_canonical == (
+        "https://api-ext.amerihealthcaritas.com/0900/provider-api/Organization?_count=100&_getpagesoffset=200"
+    )
+    foreign_url = importer._resolved_fhir_next_url(
+        source_by_field,
+        current_url,
+        "https://evil.example.test/v1/fhir/Organization?_count=100",
+    )
+    assert foreign_url == "https://evil.example.test/v1/fhir/Organization?_count=100"
+
+
+def test_tmhp_public_override_sets_valid_status_over_catalog_public():
+    """Promote Texas TMHP catalog_public seed rows to valid for resource selection."""
+    source_row = importer._source_row_from_seed(
+        {
+            "id": "cms-sma-texas",
+            "org_name": "State of Texas",
+            "plan_name": "Texas Medicaid Provider Directory",
+            "api_base": importer.TMHP_PROVIDER_DIRECTORY_BASE,
+            "last_validated_status": "catalog_public",
+            "requires_registration": False,
+            "auth_type": "none",
+        }
+    )
+    assert source_row["last_validated_status"] == "valid"
+    decision = importer._resource_import_source_decision(
+        source_row,
+        open_only=False,
+        include_auth_required=True,
+        valid_source_ids=None,
+        checkpoint_retry_ids=set(),
+        requested_resource_types=None,
+    )
+    assert decision.skip_metric is None
+
+
+def test_source_metadata_update_sql_retires_legacy_reviewed_full_campaigns():
+    """Ensure COPY upsert SQL retires the five legacy twin-root reviewed campaigns."""
+    sql = importer._source_metadata_update_sql(
+        "metadata_json",
+        target_prefix="target",
+        incoming_prefix="incoming",
+    )
+    for campaign_id in importer.REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID.values():
+        assert campaign_id in sql
 
 
 @pytest.mark.asyncio
