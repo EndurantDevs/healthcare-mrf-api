@@ -59,9 +59,15 @@ def decode_bounded_response_body(body, encoding, max_bytes, max_decoded_bytes=No
 class AdaptiveRequestSlots:
     """Drain active requests before admitting work at a reduced endpoint limit."""
 
+    RECOVERY_CLEAN_RESPONSES = 20
+    REDUCTION_COOLDOWN_SECONDS = 15.0
+
     def __init__(self, capacity):
+        self.capacity = capacity
         self.limit = capacity
         self.active = 0
+        self.consecutive_clean = 0
+        self.last_reduced_at: float | None = None
         self.condition = asyncio.Condition()
 
     async def __aenter__(self):
@@ -76,7 +82,7 @@ class AdaptiveRequestSlots:
             self.condition.notify_all()
 
     def reduce(self):
-        """Retain a lower allowance until this import's transport closes."""
+        """Halve the active request allowance down to a minimum of one."""
         self.limit = max(1, self.limit // 2)
 
     def _log_limit_change(self, directory, previous):
@@ -88,13 +94,35 @@ class AdaptiveRequestSlots:
                 self.limit,
             )
 
+    async def _record_clean_response(self):
+        if self.limit >= self.capacity:
+            return
+        self.consecutive_clean += 1
+        if self.consecutive_clean < self.RECOVERY_CLEAN_RESPONSES:
+            return
+        self.consecutive_clean = 0
+        self.limit = min(self.capacity, self.limit + 1)
+        async with self.condition:
+            self.condition.notify_all()
+
     async def send(self, directory, send, _pacing_state):
-        """Apply the endpoint's existing reduction after an admitted send."""
+        """Apply burst-bounded halving and AIMD recovery after an admitted send."""
         response = await send()
+        previous = self.limit
         if _response_limits_concurrency(response):
-            previous = self.limit
-            self.reduce()
-            self._log_limit_change(directory, previous)
+            self.consecutive_clean = 0
+            now = directory.time.monotonic()
+            if self.last_reduced_at is None or now - self.last_reduced_at >= self.REDUCTION_COOLDOWN_SECONDS:
+                self.last_reduced_at = now
+                self.reduce()
+        elif (
+            response is not None
+            and response[0] == 200
+            and not response[2]
+            and not (isinstance(response[1], Mapping) and response[1].get("resourceType") == "OperationOutcome")
+        ):
+            await self._record_clean_response()
+        self._log_limit_change(directory, previous)
         return response
 
 
@@ -223,41 +251,6 @@ class _AnthemRequestSlots(AdaptiveRequestSlots):
 
 class _ProxiedAimdRequestSlots(AdaptiveRequestSlots):
     """Apply burst-bounded halving with AIMD recovery for long-running proxied FHIR scans."""
-
-    RECOVERY_CLEAN_RESPONSES = 20
-    REDUCTION_COOLDOWN_SECONDS = 15.0
-
-    def __init__(self, capacity):
-        super().__init__(capacity)
-        self.capacity = capacity
-        self.consecutive_clean = 0
-        self.last_reduced_at: float | None = None
-
-    async def _record_clean_response(self):
-        if self.limit >= self.capacity:
-            return
-        self.consecutive_clean += 1
-        if self.consecutive_clean < self.RECOVERY_CLEAN_RESPONSES:
-            return
-        self.consecutive_clean = 0
-        self.limit = min(self.capacity, self.limit + 1)
-        async with self.condition:
-            self.condition.notify_all()
-
-    async def send(self, directory, send, _pacing_state):
-        """Recover concurrency smoothly after transient upstream stalls or timeouts."""
-        response = await send()
-        previous = self.limit
-        if _response_limits_concurrency(response):
-            self.consecutive_clean = 0
-            now = directory.time.monotonic()
-            if self.last_reduced_at is None or now - self.last_reduced_at >= self.REDUCTION_COOLDOWN_SECONDS:
-                self.last_reduced_at = now
-                self.reduce()
-        elif response is not None and response[0] == 200 and not response[2]:
-            await self._record_clean_response()
-        self._log_limit_change(directory, previous)
-        return response
 
 
 class _BcbsMiRequestSlots(_AnthemRequestSlots):

@@ -133,7 +133,9 @@ def test_projection_has_only_logical_names_and_no_stored_identity():
     assert all(f'"edition"."{name}"' in statement for name in ("aliases", "sets", "blocks"))
     assert "a.batch_ordinal,a.row_ordinal" not in statement
     assert "a.batch_ordinal,a.row_ordinal" in compact.compact_resource_sql(tables, observations=True)
-    assert len(compact.compact_payload_ddl(tables)) == 5
+    ddl = compact.compact_payload_ddl(tables)
+    assert len(ddl) == 6
+    assert any("aliases_lu_hash" in stmt and "WHERE left(resource_type,3)='LU:'" in stmt for stmt in ddl)
     with pytest.raises(ValueError):
         compact.CompactPayloadTables("edition;bad", "aliases", "sets", "blocks")
 
