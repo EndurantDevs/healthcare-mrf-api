@@ -1578,11 +1578,12 @@ async def test_v9_mailbox_and_loo_cross_channel_postgres():
         assert by_tag["pob_hy"][1] is True and by_tag["pob_sp"][1] is True and by_tag["dual_hy"][1] is False
 
         async with conn.transaction():
+            ver = scoring.SCORING_VERSION
             await conn.execute(
                 "CREATE TEMP TABLE stats_v9_only (scoring_version int, channel char(1), parent_key text, canonical_parent_key text);"
                 "INSERT INTO stats_v9_only VALUES "
-                "(9,'f','ChanP',NULL),(9,'m','ChanP','MrfTarget'),"
-                "(8,'f','ChainX','ChainY'),(9,'f','ChainY','ChainZ');"
+                f"({ver},'f','ChanP',NULL),({ver},'m','ChanP','MrfTarget'),"
+                f"({ver - 1},'f','ChainX','ChainY'),({ver},'f','ChainY','ChainZ');"
             )
             auth, legacy = await loo._load_layered_clone_alias_maps(
                 conn, "pg_temp.stats_v9_only", has_inline_logits=True
@@ -1738,11 +1739,12 @@ async def test_loo_null_version_and_two_hop_intermediate_postgres():
     conn = await asyncpg.connect(_pg_dsn())
     try:
         async with conn.transaction():
+            ver = scoring.SCORING_VERSION
             await conn.execute(
                 "CREATE TEMP TABLE stats_legacy_clone (scoring_version int, channel char(1), parent_key text, canonical_parent_key text);"
                 "INSERT INTO stats_legacy_clone VALUES "
-                "(NULL, 'f', 'NullVsV9', NULL), (9, 'f', 'NullVsV9', 'V9Target'),"
-                "(8, 'f', 'HopX', 'HopY'), (9, 'f', 'HopY', 'HopZ');"
+                f"(NULL, 'f', 'NullVsV9', NULL), ({ver}, 'f', 'NullVsV9', 'V9Target'),"
+                f"({ver - 1}, 'f', 'HopX', 'HopY'), ({ver}, 'f', 'HopY', 'HopZ');"
             )
             v9_map, leg_resolved, leg_raw = await loo._load_layered_clone_alias_details(
                 conn, "pg_temp.stats_legacy_clone", has_inline_logits=True
@@ -3568,6 +3570,12 @@ async def test_stale_partial_calibration_guard_and_prior_dates_reclaim_postgres(
             assert await corr_phase._has_stale_source_stats_version(schema, stale_cb) is True
             await conn.execute(
                 text(f'INSERT INTO "{schema}".address_corroboration_source_stats VALUES (:ver)'),
+                {"ver": corr_scoring.SCORING_VERSION},
+            )
+            # Mixed stale + current rows must still fail closed.
+            assert await corr_phase._has_stale_source_stats_version(schema, stale_cb) is True
+            await conn.execute(
+                text(f'DELETE FROM "{schema}".address_corroboration_source_stats WHERE scoring_version <> :ver'),
                 {"ver": corr_scoring.SCORING_VERSION},
             )
             assert await corr_phase._has_stale_source_stats_version(schema, stale_cb) is False

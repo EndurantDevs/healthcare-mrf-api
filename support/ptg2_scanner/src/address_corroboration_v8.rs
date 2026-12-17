@@ -154,19 +154,21 @@ enum LogitJsonValue<'a> {
 
 #[inline]
 pub fn round5(val: f64) -> f64 {
-    (val * 100_000.0).round_ties_even() / 100_000.0
+    (val * 100_000.0).round() / 100_000.0
 }
 
 /// Serialize per-row `payer_positive_logits` JSONB with optional reserved LOO
-/// metadata (`_anchored`, `_raw_logit`, `_suite_pivotal_parent`) only when at
-/// least one payer is listed.
+/// metadata (`_anchored`, `_raw_logit`, `_suite_pivotal_parent`).
+/// Emits explicit `"_anchored": 0` for revoked stale primaries even when zero
+/// payers are listed so downstream LOO does not fall back to raw primary masks.
 pub fn serialize_row_payer_logits(
     base_credits: &BTreeMap<&str, f64>,
     is_anchored: bool,
+    emit_unanchored_zero: bool,
     capped_raw_logit: Option<f64>,
     suite_pivotal_parent: Option<&str>,
 ) -> Result<String, serde_json::Error> {
-    if base_credits.is_empty() {
+    if base_credits.is_empty() && !emit_unanchored_zero {
         return Ok("{}".to_owned());
     }
     let mut map: BTreeMap<&str, LogitJsonValue<'_>> = BTreeMap::new();
@@ -175,12 +177,16 @@ pub fn serialize_row_payer_logits(
     }
     if is_anchored {
         map.insert("_anchored", LogitJsonValue::Int(1));
+    } else if emit_unanchored_zero {
+        map.insert("_anchored", LogitJsonValue::Int(0));
     }
-    if let Some(raw) = capped_raw_logit {
-        map.insert("_raw_logit", LogitJsonValue::Float(round5(raw)));
-    }
-    if let Some(pivotal) = suite_pivotal_parent {
-        map.insert("_suite_pivotal_parent", LogitJsonValue::Str(pivotal));
+    if !base_credits.is_empty() {
+        if let Some(raw) = capped_raw_logit {
+            map.insert("_raw_logit", LogitJsonValue::Float(round5(raw)));
+        }
+        if let Some(pivotal) = suite_pivotal_parent {
+            map.insert("_suite_pivotal_parent", LogitJsonValue::Str(pivotal));
+        }
     }
     serde_json::to_string(&map)
 }

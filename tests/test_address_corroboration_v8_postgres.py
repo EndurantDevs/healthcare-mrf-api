@@ -596,6 +596,15 @@ def _append_calibration_rows(office_rows: list[tuple], overlay_rows: list[tuple]
             overlay_rows.append((npi, "999 Decoy Rd", "48104", "src_strong_2", ak_dec))
         elif idx < 6:
             overlay_rows.append((npi, "999 Decoy Rd", "48104", "src_strong_3", ak_dec))
+    # Add OH footprint for national strong payers while keeping src_reg_mi strictly MI-regional.
+    for idx in range(180, 196):
+        npi = 5000 + idx
+        ak_pri = _uuid(10_000 + idx * 2)
+        office_rows.append(
+            (f"cal-{npi}-pri", npi, "individual", "100 Main St", "43215", ak_pri, "primary", 5, "OH", 40.00, -83.00)
+        )
+        for src in ("src_strong_1", "src_strong_2", "src_strong_3"):
+            overlay_rows.append((npi, "100 Main St", "43215", src, ak_pri))
 
 
 _V8_PARITY_SPOTLIGHT_OFFICES: tuple[tuple, ...] = (
@@ -747,7 +756,10 @@ def _assert_rust_sql_row_parity(rust_by_key: dict, sql_by_key: dict, stat_by_par
     assert "_raw_logit" not in json.loads(rust_by_key["spot-6003-c1"]["payer_positive_logits"])
     assert rust_by_key["spot-6005-both"]["global_logit"] > rust_by_key["spot-6005-pecos"]["global_logit"]
     rho_vote = json.loads(rust_by_key["spot-6005-rho"]["payer_positive_logits"])["ORG:RHO_LEFT"]
-    assert rho_vote == pytest.approx(stat_by_parent[("f", "ORG:RHO_LEFT")]["llr_pos"] / math.sqrt(2.0), abs=2e-3)
+    assert rho_vote == pytest.approx(
+        stat_by_parent[("f", "ORG:RHO_LEFT")]["llr_pos"] / math.sqrt(2.0) - scoring.W_CMS_DOCTORS_ABSENT,
+        abs=2e-3,
+    )
     assert rust_by_key["spot-6006-sat"]["confidence_score"] >= 45
     assert rust_by_key["spot-6006-pri"]["confidence_score"] < 45
     assert rust_by_key["spot-6006-nogeo"]["global_logit"] > rust_by_key["spot-6006-pri"]["global_logit"]

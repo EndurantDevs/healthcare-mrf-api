@@ -50,7 +50,7 @@ from process import provider_directory_named_edition as named_source_editions
 from process import provider_directory_profile as profile_artifact
 from process import provider_directory_serving_recovery as serving_recovery
 from process import provider_geo_search
-from process.address_corroboration_rust_runner import publish_source_stats
+from process.address_corroboration_rust_runner import publish_context_source_stats
 from process.control_lifecycle import mark_control_run
 from process.entity_address_candidate_preparation import (
     _PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE,
@@ -2196,8 +2196,7 @@ async def _run_entity_address_cutover(
             raise RuntimeError("address alias generation changed during entity-address-unified build")
         await _assert_provider_directory_overlay_alias_fence(db_schema, context)
         await serving_recovery.prepare_address(db, db_schema, swaps, context)
-        if source_stats := context.get("payer_source_stats"):
-            await publish_source_stats(db, db_schema, source_stats)
+        await publish_context_source_stats(db, db_schema, context)
         await _acquire_cutover_locks(
             db_schema,
             relation_names,

@@ -11,6 +11,10 @@ Design properties:
 - Pure Python reference helpers, matching set-based PostgreSQL SQL builders, and
   a streaming Rust binary fast path (``HLTHPRT_ADDRESS_CORROBORATION_BIN``) with
   strict parity (no stored functions, triggers, foreign keys, or custody checks).
+  Single-site V9 reference scoring lives in ``score_address_corroboration``; full
+  multi-site V10 scoring (``PPCC-Cont``, stale-primary revocation, ``FullMargin``,
+  and monotonic fixed-anchor O(1) LOO debits) lives in ``address_corroboration_v10``
+  and ``address_corroboration_v10.rs``.
 - Zero hardcoded payer brand quality weights: unsupervised echo-chamber-guarded
   Dawid-Skene EM learns per-source sensitivity ``p_s`` and false-positive rate
   ``q_s`` (floored by global average buildings per NPI) from unlabeled cross-source
@@ -53,6 +57,7 @@ from typing import Any
 from process import address_corroboration_aliases as office_aliases
 from process import address_corroboration_v8_sql as v8_sql
 from process import address_corroboration_v9 as v9
+from process import address_corroboration_v10 as v10
 from process.address_corroboration_aliases import AliasSqlConfig
 from process.address_corroboration_building_key import (
     BUILDING_IDENTITY_VERSION,
@@ -76,10 +81,19 @@ from process.address_corroboration_v9 import (
     parse_subpremise_parts,
     subtract_calendar_months,
 )
+from process.address_corroboration_v10 import (
+    SILENCE_COCONTRACT_PRIOR,
+    STALE_PRIMARY_LOOKBACK_MONTHS,
+    PyRevokeBuilding,
+    compute_ppcc_silence_py,
+    llr_neg_at_pi,
+    quantize_f32_for_storage,
+    should_revoke_stale_primary_py,
+)
 
 _NUMBER_WORD_MAP = PRIMARY_CANON_MAP[:26]
 
-SCORING_VERSION = 9
+SCORING_VERSION = 10
 
 # A source's fitted evidence counts in full, for a listing and for silence, so
 # this bias puts address_score = 45 at one unit of net evidence.
@@ -314,6 +328,17 @@ _PLACEHOLDER_HOURS = {"", "00:00", "00:00:00", "00:00:00.000"}
 _NON_ALNUM_RE = re.compile(r"[^A-Z0-9]+")
 _SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+# Exact 25-character Unicode White_Space set matching Rust str::trim().
+_UNICODE_WS_CHARS = (
+    " \t\n\x0b\x0c\r\x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+_UNICODE_WS_SQL = (
+    "U&' \\0009\\000A\\000B\\000C\\000D\\0085\\00A0\\1680"
+    "\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A"
+    "\\2028\\2029\\202F\\205F\\3000'"
+)
 
 
 @dataclass(frozen=True)
@@ -455,6 +480,7 @@ class ShardCorroborationSqlConfig:
     has_source_stats_table: bool = False
     has_source_stats_v8_columns: bool = False
     has_source_stats_version_column: bool = False
+    has_source_stats_pq_columns: bool = True
     has_global_logit_column: bool = True
     has_building_key_column: bool = True
     has_entity_subtype_column: bool = False
@@ -464,7 +490,10 @@ class ShardCorroborationSqlConfig:
     alias_table: str | None = None
     has_payer_logits_column: bool = False
     has_second_line_column: bool = False
+    has_npi_registry_dates: bool = False
     recent_cutoff_iso: str | None = None
+    stale_primary_cutoff_iso: str | None = None
+    source_stats_snapshot_json: str | None = None
 
 
 @dataclass(frozen=True)
@@ -483,7 +512,7 @@ class CorroborationScoreResult:
 
 def resolve_rust_scorer_binary() -> Path | None:
     """Return executable path to ``address_corroboration_score`` when available."""
-    configured = (os.getenv(RUST_SCORER_BIN_ENV) or "").strip()
+    configured = (os.getenv(RUST_SCORER_BIN_ENV) or os.getenv("HLTHPRT_ADDRESS_CORROBORATION_RUST_BIN") or "").strip()
     if configured:
         candidate = Path(configured)
         return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
@@ -668,8 +697,8 @@ def _clean_token(value: str | None, max_len: int = 48) -> str:
 
 
 def _extract_host(api_base: str | None) -> str:
-    stripped = _SCHEME_RE.sub("", (api_base or "").strip().lower())
-    return stripped.split("/", 1)[0].split(":", 1)[0].strip()
+    stripped = _SCHEME_RE.sub("", (api_base or "").strip(_UNICODE_WS_CHARS).lower())
+    return stripped.split("/", 1)[0].split(":", 1)[0].strip(_UNICODE_WS_CHARS)
 
 
 def normalize_payer_parent_key(
@@ -678,9 +707,9 @@ def normalize_payer_parent_key(
     registry_group_name: str | None = None,
 ) -> str:
     """Resolve one payer source/issuer into a canonical corporate-parent grouping key."""
-    org_text = (org_name or "").strip()
-    api_text = (api_base or "").strip()
-    group_text = (registry_group_name or "").strip()
+    org_text = (org_name or "").strip(_UNICODE_WS_CHARS)
+    api_text = (api_base or "").strip(_UNICODE_WS_CHARS)
+    group_text = (registry_group_name or "").strip(_UNICODE_WS_CHARS)
     combined = f"{group_text} {org_text} {api_text}".lower()
 
     if org_text.upper() == "HAP":
@@ -709,9 +738,9 @@ def payer_parent_key_sql(
     registry_group_expr: str = "NULL::text",
 ) -> str:
     """Return a pure PostgreSQL expression matching :func:`normalize_payer_parent_key`."""
-    org_trim = f"BTRIM(COALESCE(({org_name_expr})::text, ''))"
-    api_trim = f"BTRIM(COALESCE(({api_base_expr})::text, ''))"
-    group_trim = f"BTRIM(COALESCE(({registry_group_expr})::text, ''))"
+    org_trim = f"BTRIM(COALESCE(({org_name_expr})::text, ''), {_UNICODE_WS_SQL})"
+    api_trim = f"BTRIM(COALESCE(({api_base_expr})::text, ''), {_UNICODE_WS_SQL})"
+    group_trim = f"BTRIM(COALESCE(({registry_group_expr})::text, ''), {_UNICODE_WS_SQL})"
     combined = f"LOWER({group_trim} || ' ' || {org_trim} || ' ' || {api_trim})"
     host_expr = f"split_part(split_part(regexp_replace(LOWER({api_trim}), '^https?://', ''), '/', 1), ':', 1)"
 
@@ -996,7 +1025,7 @@ def score_address_corroboration(
     anchor: AnchorEvidence | None = None,
     options: CorroborationScoreOptions | None = None,
 ) -> CorroborationScoreResult:
-    """Compute calibrated V9 additive Empirical-Bayes 0..100 score and 1..5 tier."""
+    """Compute single-site V9 additive Empirical-Bayes 0..100 score (V10 multi-site lives in ``address_corroboration_v10``)."""
     resolved_anchor = anchor or AnchorEvidence()
     resolved_options = options or CorroborationScoreOptions()
     if (resolved_options.address_type or "").strip().lower() == "mail" or resolved_options.is_mailbox:
@@ -1189,11 +1218,11 @@ def _active_fhir_sources_cte_sql(
     fhir_src_ranked AS (
         SELECT
             src.source_id,
-            COALESCE(NULLIF(BTRIM(src.org_name), ''), src.source_id) AS org_name,
-            COALESCE(NULLIF(BTRIM(src.canonical_api_base), ''), src.api_base, '') AS api_base,
+            COALESCE(NULLIF(BTRIM(src.org_name, {_UNICODE_WS_SQL}), ''), src.source_id) AS org_name,
+            COALESCE(NULLIF(BTRIM(src.canonical_api_base, {_UNICODE_WS_SQL}), ''), src.api_base, '') AS api_base,
             {pub_expr} AS published_at,
             {eligible_expr} AS corroboration_eligible,
-            LOWER(RTRIM(BTRIM(COALESCE(NULLIF(BTRIM(src.canonical_api_base), ''), src.api_base, '')), '/')) AS norm_api
+            LOWER(RTRIM(BTRIM(COALESCE(NULLIF(BTRIM(src.canonical_api_base, {_UNICODE_WS_SQL}), ''), src.api_base, ''), {_UNICODE_WS_SQL}), '/')) AS norm_api
           FROM {db_schema}.provider_directory_source AS src{pub_join}
     ),
     fhir_src_best AS (
@@ -1211,14 +1240,23 @@ def copy_stage_export_sql(
     affected_group_table: str | None = None,
     has_entity_subtype_column: bool = False,
     has_second_line_column: bool = False,
+    has_npi_registry_dates: bool = False,
 ) -> str:
-    """SELECT used with PostgreSQL COPY TO STDOUT for the Rust V9 binary ``--stage`` input."""
+    """SELECT used with PostgreSQL COPY TO STDOUT for the Rust V10 binary ``--stage`` input."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(stage_table, "stage_table")
     entity_npi = "COALESCE(t.npi, t.inferred_npi)"
     aff = _affected_npi_join_sql(db_schema, affected_group_table, "aff", entity_npi)
     second_line_col = "t.second_line" if has_second_line_column else "NULL::text AS second_line"
-    subtype_col = ",\n        t.entity_subtype" if has_entity_subtype_column else ""
+    subtype_col = "t.entity_subtype" if has_entity_subtype_column else "NULL::text AS entity_subtype"
+    npi_join = (
+        f"\n      LEFT JOIN {db_schema}.npi AS n ON n.npi = {entity_npi}::bigint" if has_npi_registry_dates else ""
+    )
+    reg_col = (
+        "to_char(GREATEST(n.last_update_date, n.certification_date)::date, 'YYYY-MM-DD') AS registry_activity_date"
+        if has_npi_registry_dates
+        else "NULL::text AS registry_activity_date"
+    )
     return f"""
     SELECT
         t.location_key,
@@ -1230,12 +1268,14 @@ def copy_stage_export_sql(
         t.address_key,
         t.type,
         COALESCE(t.address_source_mask, 0) AS address_source_mask,
-        t.date_added::date::text AS date_added,
+        to_char(t.date_added::date, 'YYYY-MM-DD') AS date_added,
         NULLIF(UPPER(LEFT(BTRIM(COALESCE(NULLIF(t.state_code, ''), t.state_name, '')), 2)), '') AS state_code,
         t.lat,
         t.long,
-        t.address_precision{subtype_col}
-      FROM {db_schema}.{stage_table} AS t{aff}
+        t.address_precision,
+        {subtype_col},
+        {reg_col}
+      FROM {db_schema}.{stage_table} AS t{aff}{npi_join}
      WHERE t.entity_type = 'npi'
        AND {entity_npi} IS NOT NULL
     """
@@ -1254,8 +1294,8 @@ def copy_fhir_sources_export_sql(
         return f"""
         SELECT
             src.source_id,
-            COALESCE(NULLIF(BTRIM(src.org_name), ''), ''),
-            COALESCE(NULLIF(BTRIM(src.canonical_api_base), ''), src.api_base, ''),
+            COALESCE(NULLIF(BTRIM(src.org_name, {_UNICODE_WS_SQL}), ''), ''),
+            COALESCE(NULLIF(BTRIM(src.canonical_api_base, {_UNICODE_WS_SQL}), ''), src.api_base, ''),
             COALESCE(to_char(MAX(ds.published_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), ''),
             {eligible_expr}
           FROM {db_schema}.provider_directory_source AS src
@@ -1268,8 +1308,8 @@ def copy_fhir_sources_export_sql(
     return f"""
     SELECT
         src.source_id,
-        COALESCE(NULLIF(BTRIM(src.org_name), ''), ''),
-        COALESCE(NULLIF(BTRIM(src.canonical_api_base), ''), src.api_base, ''),
+        COALESCE(NULLIF(BTRIM(src.org_name, {_UNICODE_WS_SQL}), ''), ''),
+        COALESCE(NULLIF(BTRIM(src.canonical_api_base, {_UNICODE_WS_SQL}), ''), src.api_base, ''),
         '',
         {eligible_expr}
       FROM {db_schema}.provider_directory_source AS src
@@ -1556,7 +1596,7 @@ def _fhir_source_clauses_sql(
         "OR src.published_at = sbest.max_published_at)"
     )
     parent_fields = (
-        "COALESCE(NULLIF(BTRIM(src.org_name), ''), overlay.source_id)",
+        f"COALESCE(NULLIF(BTRIM(src.org_name, {_UNICODE_WS_SQL}), ''), overlay.source_id)",
         "COALESCE(src.api_base, '')",
         "NULL::text",
     )
@@ -1805,7 +1845,11 @@ def load_hospital_buildings_table_sql(
     """
 
 
-def _v8_score_constants(*, recent_cutoff_iso: str | None = None) -> v8_sql.V8ScoreConstants:
+def _v8_score_constants(
+    *,
+    recent_cutoff_iso: str | None = None,
+    stale_primary_cutoff_iso: str | None = None,
+) -> v8_sql.V8ScoreConstants:
     return v8_sql.V8ScoreConstants(
         bias=V5_LOGIT_BIAS,
         best_margin=BEST_OFFICE_MARGIN,
@@ -1819,15 +1863,20 @@ def _v8_score_constants(*, recent_cutoff_iso: str | None = None) -> v8_sql.V8Sco
         w_pri_abs=W_NPPES_PRIMARY_ABSENT,
         w_rec=W_RECENT_PRIMARY_HERE,
         zero_ev=ZERO_EVIDENCE_PENALTY,
-        default_f_pos=DEFAULT_FHIR_RELIABILITY.llr_pos,
-        default_f_neg=DEFAULT_FHIR_RELIABILITY.llr_neg,
-        default_m_pos=DEFAULT_MRF_RELIABILITY.llr_pos,
-        default_m_neg=DEFAULT_MRF_RELIABILITY.llr_neg,
+        default_f_pos=quantize_f32_for_storage(DEFAULT_FHIR_RELIABILITY.llr_pos),
+        default_f_neg=quantize_f32_for_storage(DEFAULT_FHIR_RELIABILITY.llr_neg),
+        default_m_pos=quantize_f32_for_storage(DEFAULT_MRF_RELIABILITY.llr_pos),
+        default_m_neg=quantize_f32_for_storage(DEFAULT_MRF_RELIABILITY.llr_neg),
         nppes_bit=NPPES_SOURCE_BIT,
         cms_bit=CMS_DOCTORS_SOURCE_BIT,
         recent_months=RECENT_PRIMARY_LOOKBACK_MONTHS,
         scoring_version=SCORING_VERSION,
         recent_cutoff_iso=recent_cutoff_iso,
+        stale_primary_cutoff_iso=stale_primary_cutoff_iso,
+        default_f_p=quantize_f32_for_storage(DEFAULT_FHIR_RELIABILITY.p),
+        default_f_q=quantize_f32_for_storage(DEFAULT_FHIR_RELIABILITY.q),
+        default_m_p=quantize_f32_for_storage(DEFAULT_MRF_RELIABILITY.p),
+        default_m_q=quantize_f32_for_storage(DEFAULT_MRF_RELIABILITY.q),
     )
 
 
@@ -1967,6 +2016,27 @@ def _shard_anchor_ctes_sql(haversine_sql: str) -> str:
     return v8_sql.anchor_distance_ctes_sql(haversine_sql)
 
 
+def _pinned_source_stats_cte_sql(snapshot_json: str | None) -> str:
+    """Embed one validated MVCC calibration snapshot so concurrent publishes cannot drift shards."""
+    if snapshot_json is None:
+        return ""
+    literal = _sql_literal(snapshot_json)
+    return f"""
+    pinned_source_stats AS MATERIALIZED (
+        SELECT s.channel, s.parent_key, COALESCE(s.n_npis, 0)::bigint AS n_npis,
+               s.llr_pos, s.llr_neg, s.sensitivity_p, s.false_positive_q,
+               s.scoring_version, s.canonical_parent_key,
+               s.covered_states::varchar(2)[] AS covered_states,
+               s.high_rho_peers
+          FROM jsonb_to_recordset({literal}::jsonb) AS s(
+              channel char(1), parent_key varchar(128), n_npis bigint,
+              llr_pos real, llr_neg real, sensitivity_p real, false_positive_q real,
+              scoring_version smallint, canonical_parent_key varchar(128),
+              covered_states text, high_rho_peers jsonb
+          )
+    ),"""
+
+
 def _shard_scoring_ctes_sql(
     db_schema: str,
     corrob_table: str,
@@ -1974,11 +2044,14 @@ def _shard_scoring_ctes_sql(
     consts: v8_sql.V8ScoreConstants,
     stats_by_key: Mapping[str, str],
 ) -> tuple[str, ...]:
-    """Build the corroboration, site-splitting, weighting, and conflict CTE chain for one shard."""
+    """Build the V10 corroboration, site-splitting, weighting, revocation, and conflict CTE chain."""
     has_v8_cols = bool(config.has_source_stats_table and config.has_source_stats_v8_columns)
     has_version_col = bool(config.has_source_stats_table and config.has_source_stats_version_column)
+    stats_rel = "pinned_source_stats" if config.source_stats_snapshot_json is not None else None
     credit_expr = per_npi_payer_credit_sql("n_locs")
+    haversine_sql, _ = _shard_geo_logit_sql()
     return (
+        _pinned_source_stats_cte_sql(config.source_stats_snapshot_json),
         v8_sql.corrob_canonical_raw_cte_sql(
             db_schema,
             corrob_table,
@@ -1986,11 +2059,11 @@ def _shard_scoring_ctes_sql(
             has_v8_stats_columns=has_v8_cols,
             has_corrob_address_key=config.has_corrob_address_key_column,
             has_corrob_compat_sig=config.has_corrob_compat_sig_column,
-            has_version_column=has_version_col,
-            scoring_version=consts.scoring_version,
+            stats_scoring_version=consts.scoring_version if has_version_col else None,
+            source_stats_relation=stats_rel,
         ),
         v9.site_resolution_ctes_sql(),
-        v8_sql.office_observations_ctes_sql(consts),
+        v8_sql.stage_buildings_raw_ctes_sql(consts),
         v8_sql.fhir_weighting_ctes_sql(
             db_schema,
             stats_by_key,
@@ -1998,16 +2071,47 @@ def _shard_scoring_ctes_sql(
             has_v8_stats_columns=has_v8_cols,
             has_version_column=has_version_col,
             scoring_version=consts.scoring_version,
+            source_stats_relation=stats_rel,
         ),
-        v8_sql.mrf_and_absence_ctes_sql(
+        v8_sql.mrf_weighting_ctes_sql(
             db_schema,
             stats_by_key,
             credit_expr,
             has_v8_stats_columns=has_v8_cols,
             has_version_column=has_version_col,
             scoring_version=consts.scoring_version,
+            source_stats_relation=stats_rel,
+        ),
+        v10.active_and_stage_payer_ctes_sql(),
+        v10.revocation_and_anchors_ctes_sql(
+            db_schema,
+            consts,
+            haversine_sql,
+            has_npi_registry_dates=config.has_npi_registry_dates,
+            stale_cutoff_iso=consts.stale_primary_cutoff_iso,
         ),
         v9.suite_conflict_ctes_sql(),
+        v10.ppcc_silence_ctes_sql(),
+    )
+
+
+def _build_shard_stats_by_key(
+    db_schema: str,
+    config: ShardCorroborationSqlConfig,
+    consts: v8_sql.V8ScoreConstants,
+) -> dict[str, str]:
+    """Build source-stats join expressions using either pinned snapshot CTE or live stats table."""
+    has_v8_cols = bool(config.has_source_stats_table and config.has_source_stats_v8_columns)
+    has_version_col = bool(config.has_source_stats_table and config.has_source_stats_version_column)
+    stats_rel = "pinned_source_stats" if config.source_stats_snapshot_json is not None else None
+    return v8_sql.source_stats_v8_sql(
+        db_schema,
+        consts,
+        has_source_stats_table=config.has_source_stats_table,
+        has_v8_columns=has_v8_cols,
+        has_version_column=has_version_col,
+        has_pq_columns=config.has_source_stats_pq_columns,
+        source_stats_relation=stats_rel,
     )
 
 
@@ -2018,21 +2122,18 @@ def apply_payer_corroboration_shard_sql(
     *,
     config: ShardCorroborationSqlConfig,
 ) -> str:
-    """Pure-SQL V9 scorer: score one NPI hash shard with site splits and suite conflicts."""
+    """Pure-SQL V10 scorer: score one NPI hash shard with PPCC-Cont, revocation, and monotonic LOO."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(stage_table, "stage_table")
     _validate_identifier(corrob_table, "corrob_table")
-    consts = _v8_score_constants(recent_cutoff_iso=config.recent_cutoff_iso)
-    has_v8_cols = bool(config.has_source_stats_table and config.has_source_stats_v8_columns)
-    has_version_col = bool(config.has_source_stats_table and config.has_source_stats_version_column)
-    stats_by_key = v8_sql.source_stats_v8_sql(
-        db_schema,
-        consts,
-        has_source_stats_table=config.has_source_stats_table,
-        has_v8_columns=has_v8_cols,
-        has_version_column=has_version_col,
+    v10.validate_iso_date_literal(config.recent_cutoff_iso, "recent_cutoff_iso")
+    v10.validate_iso_date_literal(config.stale_primary_cutoff_iso, "stale_primary_cutoff_iso")
+    consts = _v8_score_constants(
+        recent_cutoff_iso=config.recent_cutoff_iso,
+        stale_primary_cutoff_iso=config.stale_primary_cutoff_iso,
     )
-    haversine_sql, geo_logit_sql = _shard_geo_logit_sql()
+    stats_by_key = _build_shard_stats_by_key(db_schema, config, consts)
+    _, geo_logit_sql = _shard_geo_logit_sql()
     entity_npi = "COALESCE(t.npi, t.inferred_npi)"
     shard_pred = (
         f"{_shard_expr(entity_npi, config.shards)} = {int(config.shard)}"
@@ -2049,9 +2150,8 @@ def apply_payer_corroboration_shard_sql(
             has_second_line_column=config.has_second_line_column,
         ),
         *_shard_scoring_ctes_sql(db_schema, corrob_table, config, consts, stats_by_key),
-        _shard_anchor_ctes_sql(haversine_sql),
-        v8_sql.bldg_scored_ctes_sql(v8_sql.clamped_v8_logit_sql(geo_logit_sql, consts), consts),
-        v8_sql.office_scored_ctes_sql(
+        v10.bldg_v10_scored_ctes_sql(geo_logit_sql, consts),
+        v10.office_v10_scored_ctes_sql(
             consts,
             hospital_exists_expr=hospital_expr_sql,
             hospital_cte_sql=hospital_cte_sql,

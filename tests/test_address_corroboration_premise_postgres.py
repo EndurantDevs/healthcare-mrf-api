@@ -341,7 +341,8 @@ async def test_exact_office_aliases_credit_and_exclusions():
                     {
                         "ORG:PAYER_ONE": scoring.DEFAULT_FHIR_RELIABILITY.llr_pos,
                         "ORG:PAYER_TWO": scoring.DEFAULT_MRF_RELIABILITY.llr_pos,
-                    }
+                    },
+                    abs=1e-5,
                 )
             _assert_office_below_best_is_capped(offices["49-best"], offices["49-weaker"])
             _assert_city_only_sets_no_bar(offices["50-city"], offices["50-street"])
@@ -493,8 +494,9 @@ async def _seed_native_candidate(writer, schema):
             CREATE TABLE {schema}.affected(entity_npi bigint);
             INSERT INTO {schema}.affected VALUES (40);
             CREATE TABLE {schema}.address_corroboration_source_stats(channel text,parent_key text,
-                llr_pos float8,llr_neg float8);
-            INSERT INTO {schema}.address_corroboration_source_stats VALUES ('m','ORG:PAYER_TWO',4.25,-0.5);
+                llr_pos float8,llr_neg float8,scoring_version smallint);
+            INSERT INTO {schema}.address_corroboration_source_stats
+            VALUES ('m','ORG:PAYER_TWO',4.25,-0.5,{scoring.SCORING_VERSION});
             -- Fit one separate source and leave the office boundary cases at their default weights.
             INSERT INTO {schema}.offices(location_key,npi,entity_type,first_line,zip5,type,address_precision)
             VALUES ('fit',100,'npi','900 OAK ST','10001','practice','street');
@@ -734,17 +736,51 @@ async def _load_geo_offices(conn, rows):
     )
 
 
+def _build_correlated_v10_anchors_sql(orig_builder, consts, haversine_sql):
+    """Build correlated per-building distance lookup reference for the active V10 anchor CTE builder."""
+    base = orig_builder(consts, haversine_sql)
+    set_based = f"""
+    building_distances AS (
+        SELECT sb.npi, sb.building_key, MIN({haversine_sql}) AS min_dist_mi
+          FROM stage_buildings_raw AS sb
+          JOIN anchor_geos AS ag ON ag.npi = sb.npi
+         WHERE sb.lat IS NOT NULL AND sb.lon IS NOT NULL
+         GROUP BY sb.npi, sb.building_key
+    ),"""
+    correlated = f"""
+    building_distances AS (
+        SELECT sb.npi, sb.building_key,
+               (
+                   SELECT MIN({haversine_sql})
+                     FROM anchor_geos AS ag
+                    WHERE ag.npi = sb.npi
+                      AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL
+               ) AS min_dist_mi
+          FROM stage_buildings_raw AS sb
+    ),"""
+    assert set_based in base
+    return base.replace(set_based, correlated, 1)
+
+
 @pytest.mark.asyncio
 async def test_set_based_anchor_distance_matches_correlated_reference(monkeypatch):
     """One grouped join per shard gives every office the distance the per-office lookup gave."""
+    from process import address_corroboration_v10 as v10
+
     dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
     if not dsn:
         pytest.skip("requires a PostgreSQL test DSN")
     config = scoring.ShardCorroborationSqlConfig(shards=1, shard=0)
     update_sql = scoring.apply_payer_corroboration_shard_sql("pg_temp", "offices", "credits", config=config)
+    orig_anchor_builder = v10._post_revocation_anchor_ctes_sql
     with monkeypatch.context() as patched:
-        patched.setattr(scoring, "_shard_anchor_ctes_sql", _correlated_anchor_ctes_sql)
+        patched.setattr(
+            v10,
+            "_post_revocation_anchor_ctes_sql",
+            lambda consts, haversine_sql: _build_correlated_v10_anchors_sql(orig_anchor_builder, consts, haversine_sql),
+        )
         reference_sql = scoring.apply_payer_corroboration_shard_sql("pg_temp", "offices", "credits", config=config)
+    assert update_sql != reference_sql
     conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         async with conn.transaction():
@@ -768,7 +804,9 @@ async def test_set_based_anchor_distance_matches_correlated_reference(monkeypatc
             assert distance_by_building["31|PINE|10001"] > 1000
 
             plan = "\n".join(line[0] for line in await conn.fetch("EXPLAIN (COSTS OFF) " + update_sql))
+            ref_plan = "\n".join(line[0] for line in await conn.fetch("EXPLAIN (COSTS OFF) " + reference_sql))
             assert "SubPlan" not in plan
+            assert "SubPlan" in ref_plan
             await conn.execute("CREATE TEMP TABLE unscored AS TABLE offices")
             await conn.execute(update_sql)
             await conn.execute("ALTER TABLE offices RENAME TO scored; CREATE TEMP TABLE offices AS TABLE unscored")

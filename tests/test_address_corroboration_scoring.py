@@ -325,7 +325,9 @@ def test_sql_builders_include_all_v5_dedup_fixes():
     assert "is_mail" in shard_sql
     assert "global_logit" in shard_sql
     assert "building_key" in shard_sql
-    assert "MAX(br.raw_logit) FILTER (WHERE br.has_street_row) OVER (PARTITION BY br.npi)" in shard_sql
+    assert "best_guard_logit" in shard_sql
+    assert "bldg_silent_ppcc" in shard_sql
+    assert "npi_revoke_eval" in shard_sql
     assert "- 1.5000" in shard_sql
     assert "sr.is_mail" not in shard_sql.split("UPDATE mrf.stage_t", 1)[1]
 
@@ -593,8 +595,8 @@ def test_scores_from_a_scorer_built_for_another_formula_are_refused():
     [
         "exit 1",
         "echo 1",
-        "printf 'address-corroboration/4\\n'",
-        "printf 'address-corroboration/5\\nextra\\n'",
+        "printf 'address-corroboration/5\\n'",
+        "printf 'address-corroboration/6\\nextra\\n'",
     ],
 )
 async def test_incompatible_scorer_refused_before_export(tmp_path, monkeypatch, reply):
