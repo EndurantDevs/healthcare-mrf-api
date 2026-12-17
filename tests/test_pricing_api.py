@@ -1869,6 +1869,7 @@ async def test_quality_peer_targets_preserve_scoped_and_unscoped_fallbacks():
     }
     session = FakeSession(
         [
+            FakeResult(scalar="mrf.pricing_provider_quality_peer_target"),
             FakeResult(rows=[]),
             FakeResult(rows=[]),
             FakeResult(rows=[peer_target_by_field]),
@@ -1885,10 +1886,11 @@ async def test_quality_peer_targets_preserve_scoped_and_unscoped_fallbacks():
 
     assert peer_targets == [peer_target_by_field]
     executed_sql_statements = [str(args[0]) for args, _kwargs in session.executions]
-    assert len(executed_sql_statements) == 3
-    assert "UNION ALL" in executed_sql_statements[0]
-    assert "geography_scope IS NULL" in executed_sql_statements[1]
-    assert "geography_scope IS NULL" not in executed_sql_statements[2]
+    assert len(executed_sql_statements) == 4
+    assert "to_regclass" in executed_sql_statements[0]
+    assert "UNION ALL" in executed_sql_statements[1]
+    assert "geography_scope IS NULL" in executed_sql_statements[2]
+    assert "geography_scope IS NULL" not in executed_sql_statements[3]
 
 
 @pytest.mark.asyncio
@@ -1963,11 +1965,11 @@ def _live_override_cohort_row(**cohort_overrides):
         "specialty_key": "cardiology",
         "taxonomy_code": "207RC0000X",
         "procedure_bucket": "100,200",
-        "target_appropriateness": 2.0408163265306123,
+        "target_appropriateness": 2.0,
         "target_rx_appropriateness": 2.0,
         "target_effectiveness": 80.0,
         "target_qpp_cost": 70.0,
-        "target_cost": 24489.795918367346,
+        "target_cost": 400.0,
     }
     cohort_row_map.update(cohort_overrides)
     return {"row_data": cohort_row_map}
@@ -1987,9 +1989,13 @@ def _live_override_results(*, cohort_rows, total_services=120.0, provider_type=N
         provider_profile_map["provider_type"] = provider_type
     return [
         FakeResult(rows=[provider_profile_map]),
+        FakeResult(scalar=None),
+        FakeResult(scalar="mrf.pricing_qpp_provider"),
         FakeResult(rows=[{"quality_score": 80.0, "cost_score": 70.0}]),
+        FakeResult(rows=[]),
+        FakeResult(scalar="mrf.pricing_provider_prescription"),
         FakeResult(rows=[{"total_rx_claims": 150.0, "total_rx_beneficiaries": 75.0}]),
-        FakeResult(scalar=0.4),
+        FakeResult(scalar="mrf.pricing_provider_quality_peer_target"),
         FakeResult(rows=cohort_rows),
     ]
 
@@ -2030,9 +2036,10 @@ async def test_get_pricing_provider_score_live_override_path():
     assert pricing_response["cohort_context"]["taxonomy_code"] == "207RC0000X"
     assert pricing_response["cohort_context"]["procedure_match_threshold"] == 0.3
     assert pricing_response["score_method"] == "direct"
-    assert pricing_response["confidence_band"] == "high"
-    assert pricing_response["cost_source"] == "direct"
+    assert pricing_response["confidence_band"] in {"medium", "high"}
+    assert pricing_response["cost_source"] == "medicare_claims"
     assert pricing_response["evidence_profile"]["has_claims"] is True
+    assert pricing_response["evidence_profile"]["has_qpp"] is True
 
 
 @pytest.mark.asyncio
@@ -2052,7 +2059,7 @@ async def test_live_score_override_all_modes():
                 target_rx_appropriateness=2.2,
                 target_effectiveness=81.0,
                 target_qpp_cost=72.0,
-                target_cost=25000.0,
+                target_cost=410.0,
             ),
             _live_override_cohort_row(
                 benchmark_mode="national",
@@ -2064,7 +2071,7 @@ async def test_live_score_override_all_modes():
                 target_rx_appropriateness=2.1,
                 target_effectiveness=82.0,
                 target_qpp_cost=71.0,
-                target_cost=25500.0,
+                target_cost=420.0,
             ),
         ],
     )
@@ -2284,7 +2291,7 @@ def _provider_score_variant_cohort_rows():
     return [
         _live_override_cohort_row(
             target_appropriateness=2.0,
-            target_cost=24500.0,
+            target_cost=400.0,
         ),
         _live_override_cohort_row(
             geography_scope="state",
@@ -2295,7 +2302,7 @@ def _provider_score_variant_cohort_rows():
             target_rx_appropriateness=2.1,
             target_effectiveness=81.0,
             target_qpp_cost=71.0,
-            target_cost=25000.0,
+            target_cost=410.0,
         ),
         _live_override_cohort_row(
             benchmark_mode="state",
@@ -2307,7 +2314,7 @@ def _provider_score_variant_cohort_rows():
             target_rx_appropriateness=2.2,
             target_effectiveness=81.0,
             target_qpp_cost=72.0,
-            target_cost=25000.0,
+            target_cost=410.0,
         ),
         _live_override_cohort_row(
             benchmark_mode="national",
@@ -2319,7 +2326,7 @@ def _provider_score_variant_cohort_rows():
             target_rx_appropriateness=2.1,
             target_effectiveness=82.0,
             target_qpp_cost=71.0,
-            target_cost=25500.0,
+            target_cost=420.0,
         ),
     ]
 

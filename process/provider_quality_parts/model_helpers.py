@@ -32,31 +32,42 @@ PricingProviderQualityProcedureLSH = _resolve_optional_model("PricingProviderQua
 PricingProviderQualityPeerTarget = _resolve_optional_model("PricingProviderQualityPeerTarget")
 
 
-def _materialize_reporting_years(manifest: dict[str, Any]) -> tuple[int, ...]:
-    years: set[int] = set()
-    sources = manifest.get("sources")
-    if isinstance(sources, dict):
-        for dataset_sources in sources.values():
-            if not isinstance(dataset_sources, list):
+def _extract_manifest_source_years(manifest: dict[str, Any]) -> set[int]:
+    source_years: set[int] = set()
+    sources_by_dataset = manifest.get("sources")
+    if isinstance(sources_by_dataset, dict):
+        for dataset_entries in sources_by_dataset.values():
+            if not isinstance(dataset_entries, list):
                 continue
-            for source in dataset_sources:
-                if not isinstance(source, dict):
-                    continue
-                year = _safe_int(source.get("reporting_year"), 0)
-                if year > 0:
-                    years.add(year)
-
+            for entry in dataset_entries:
+                parsed = _safe_int(entry.get("reporting_year"), 0) if isinstance(entry, dict) else 0
+                if parsed > 0:
+                    source_years.add(parsed)
     manifest_year = _safe_int(manifest.get("year"), 0)
     if manifest_year > 0:
-        years.add(manifest_year)
+        source_years.add(manifest_year)
+    return source_years
 
-    if not years:
-        years.update(PROVIDER_QUALITY_YEAR_WINDOW)
 
-    bounded = sorted(year for year in years if PROVIDER_QUALITY_MIN_YEAR <= year <= PROVIDER_QUALITY_MAX_YEAR)
-    if bounded:
-        return tuple(bounded)
-    return (PROVIDER_QUALITY_MAX_YEAR,)
+def _materialize_reporting_years(manifest: dict[str, Any]) -> tuple[int, ...]:
+    """Resolve reporting years from manifest provenance."""
+    published_years_raw = manifest.get("published_years")
+    if isinstance(published_years_raw, (list, tuple)):
+        explicit_years = sorted({parsed for raw_year in published_years_raw if (parsed := _safe_int(raw_year, 0)) > 0})
+        if explicit_years:
+            return tuple(explicit_years)
+    source_years = _extract_manifest_source_years(manifest)
+    bounded_years = sorted(
+        year for year in source_years if PROVIDER_QUALITY_MIN_YEAR <= year <= PROVIDER_QUALITY_MAX_YEAR
+    )
+    if bounded_years:
+        return tuple(bounded_years)
+    if source_years:
+        return (PROVIDER_QUALITY_MAX_YEAR,)
+    fallback_years = sorted(
+        year for year in PROVIDER_QUALITY_YEAR_WINDOW if PROVIDER_QUALITY_MIN_YEAR <= year <= PROVIDER_QUALITY_MAX_YEAR
+    )
+    return tuple(fallback_years) if fallback_years else (PROVIDER_QUALITY_MAX_YEAR,)
 
 
 def _cohort_model_classes() -> tuple[type, ...]:

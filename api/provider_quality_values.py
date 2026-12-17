@@ -80,6 +80,27 @@ def geography_priority_for_benchmark_mode(
     return deduped_geographies
 
 
+def is_generic_procedure_bucket(raw_bucket: Any) -> bool:
+    """Return True when a procedure_bucket encodes a generic or class-only marker."""
+    text = str(raw_bucket or "").strip().lower()
+    return text in {"", "bucket:none", "all", "__all__", "unknown", "none", "null"} or text.startswith("class:")
+
+
+def provider_class_bucket(provider_class: Any) -> str:
+    """Encode provider_class into the peer_target procedure_bucket key."""
+    normalized = str(provider_class or "").strip().lower() or "unknown"
+    return f"class:{normalized}"
+
+
+def provider_class_from_bucket(raw_bucket: Any) -> str | None:
+    """Extract normalized provider_class from a class:* procedure_bucket key."""
+    text = str(raw_bucket or "").strip().lower()
+    if text.startswith("class:"):
+        extracted = text[len("class:") :].strip()
+        return extracted or None
+    return None
+
+
 def is_value_match_or_generic(row_value: Any, requested_value: str | None, *, upper: bool) -> bool:
     """Match a requested code or accept empty and generic row values."""
     if requested_value is None:
@@ -88,8 +109,8 @@ def is_value_match_or_generic(row_value: Any, requested_value: str | None, *, up
     if not text:
         return True
     normalized = text.upper() if upper else text.lower()
-    generic_values = {"__all__", "all", "any", "*", "n/a", "na", "none", "null"}
-    if normalized.lower() in generic_values:
+    generic_values = {"__all__", "all", "any", "*", "n/a", "na", "none", "null", "unknown", "bucket:none"}
+    if normalized.lower() in generic_values or normalized.lower().startswith("class:"):
         return True
     request_normalized = requested_value.upper() if upper else requested_value.lower()
     return normalized == request_normalized
@@ -144,11 +165,15 @@ def quality_peer_target_query_variants(select_sql: str, state_enabled: bool, zip
     query_parts = [select_sql + "\n          AND geography_scope = 'national'"]
     if state_enabled:
         query_parts.append(
-            select_sql + "\n          AND geography_scope = 'state'\n          AND geography_value = :state_key"
+            select_sql
+            + "\n          AND geography_scope = 'state'\n"
+            + "          AND geography_value IN (:state_key, 'state:' || CAST(:state_key AS varchar))"
         )
     if zip_enabled:
         query_parts.append(
-            select_sql + "\n          AND geography_scope = 'zip'\n          AND geography_value = :zip5"
+            select_sql
+            + "\n          AND geography_scope = 'zip'\n"
+            + "          AND geography_value IN (:zip5, 'zip:' || CAST(:zip5 AS varchar))"
         )
     geography_clause = """
           AND (
@@ -157,12 +182,12 @@ def quality_peer_target_query_variants(select_sql: str, state_enabled: bool, zip
                 OR (
                     :state_enabled
                     AND geography_scope = 'state'
-                    AND geography_value = :state_key
+                    AND geography_value IN (:state_key, 'state:' || CAST(:state_key AS varchar))
                 )
                 OR (
                     :zip_enabled
                     AND geography_scope = 'zip'
-                    AND geography_value = :zip5
+                    AND geography_value IN (:zip5, 'zip:' || CAST(:zip5 AS varchar))
                 )
           )
     """

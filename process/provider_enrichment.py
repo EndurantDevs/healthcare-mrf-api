@@ -2107,11 +2107,27 @@ async def _archive_provider_enrichment_index(
     await db.status(f"ALTER INDEX IF EXISTS {db_schema}.{index_name} RENAME TO {archived_name};")
 
 
-async def _publish_provider_enrichment_tables(
+def _is_enrichment_lock_timeout_error(exc: BaseException) -> bool:
+    visited_ids: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in visited_ids:
+        visited_ids.add(id(current))
+        sqlstate = getattr(current, "sqlstate", None) or getattr(current, "pgcode", None)
+        if sqlstate in {"55P03", "40P01"}:
+            return True
+        message = str(current).lower()
+        if any(marker in message for marker in ("55p03", "lock timeout", "could not obtain lock", "deadlock")):
+            return True
+        current = getattr(current, "orig", None) or current.__cause__ or current.__context__
+    return False
+
+
+async def _publish_provider_enrichment_once(
     staging_table_by_name: dict[str, Any],
     db_schema: str,
 ) -> None:
     async with db.transaction() as session:
+        await db.status("SET LOCAL lock_timeout = '200ms';")
         native_input_publication = await prepare_local_native_input_publication(
             session,
             ledger_schema=db_schema,
@@ -2148,6 +2164,20 @@ async def _publish_provider_enrichment_tables(
                 )
 
         await finish_local_native_input_publication(session, prepared=native_input_publication)
+
+
+async def _publish_provider_enrichment_tables(
+    staging_table_by_name: dict[str, Any],
+    db_schema: str,
+) -> None:
+    for attempt in range(1, 16):
+        try:
+            await _publish_provider_enrichment_once(staging_table_by_name, db_schema)
+            return
+        except Exception as exc:
+            if not _is_enrichment_lock_timeout_error(exc) or attempt >= 15:
+                raise
+            await asyncio.sleep(0.2 * attempt)
 
 
 async def _complete_provider_enrichment_run(

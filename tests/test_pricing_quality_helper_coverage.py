@@ -45,11 +45,11 @@ def test_cost_level_threshold_boundaries(value, thresholds, expected):
     ("risk_ratio", "ci75_high", "ci90_low", "confidence", "expected"),
     [
         (None, None, None, None, None),
-        (1.20, 1.10, 1.10, 54, "acceptable"),
-        (1.12, 1.10, 1.08, 55, "low"),
-        (1.12, 1.10, 1.07, 55, "acceptable"),
-        (0.88, 0.99, 0.70, 55, "high"),
-        (0.88, None, 0.70, 55, "acceptable"),
+        (1.20, 1.30, 1.10, 54, "acceptable"),
+        (1.15, 1.25, 1.01, 55, "low"),
+        (1.15, 1.25, 1.00, 55, "acceptable"),
+        (0.86, 0.99, 0.70, 55, "high"),
+        (0.86, None, 0.70, 55, "acceptable"),
     ],
 )
 def test_quality_tier_requires_confident_interval_support(risk_ratio, ci75_high, ci90_low, confidence, expected):
@@ -86,7 +86,7 @@ def test_estimated_data_coverage_scores_available_evidence_and_caps():
 @pytest.mark.parametrize(
     ("profile", "peer_count", "expected"),
     [
-        ({}, 0, 15.0),
+        ({}, 0, 12.0),
         (
             {
                 "state_key": "IL",
@@ -94,7 +94,7 @@ def test_estimated_data_coverage_scores_available_evidence_and_caps():
                 "location_source": "npi_address",
             },
             29,
-            28.0,
+            18.0,
         ),
         (
             {
@@ -105,7 +105,7 @@ def test_estimated_data_coverage_scores_available_evidence_and_caps():
                 "location_source": "npi_address",
             },
             30,
-            52.0,
+            38.0,
         ),
         (
             {
@@ -116,7 +116,7 @@ def test_estimated_data_coverage_scores_available_evidence_and_caps():
                 "location_source": "npi_address",
             },
             100,
-            54.0,
+            40.0,
         ),
     ],
 )
@@ -148,10 +148,15 @@ def test_estimated_benchmark_modes_follow_available_geography(profile, requested
         ({}, False),
         ({"cohort_context": []}, False),
         ({"cohort_context": {}}, False),
-        ({"cohort_context": {"selected_geography": "zip:60601"}}, True),
-        ({"cohort_context": {"selected_cohort_level": "specialty"}}, True),
-        ({"cohort_context": {"peer_count": "31"}}, True),
-        ({"cohort_context": {"peer_count": None}}, False),
+        ({"cohort_context": {"selected_geography": "zip:60601"}}, False),
+        (
+            {"score_0_100": 75.0, "score_method": "unavailable", "cohort_context": {"selected_geography": "zip:60601"}},
+            False,
+        ),
+        ({"score_0_100": 75.0, "cohort_context": {"selected_geography": "zip:60601"}}, True),
+        ({"score_0_100": 75.0, "cohort_context": {"selected_cohort_level": "specialty"}}, True),
+        ({"score_0_100": 75.0, "cohort_context": {"peer_count": "31"}}, True),
+        ({"score_0_100": 75.0, "cohort_context": {"peer_count": None}}, False),
     ],
 )
 def test_live_mode_availability_requires_concrete_cohort_evidence(payload, expected):
@@ -302,15 +307,19 @@ def _quality_profile(**overrides):
     return profile_by_field
 
 
-def _patch_quality_tables(monkeypatch):
+def _patch_quality_tables(monkeypatch, *, include_peer_target: bool = False):
+    available_tables = {
+        pricing_module.QUALITY_SCORE_TABLE_NAME,
+        pricing_module.QUALITY_DOMAIN_TABLE_NAME,
+        pricing_module.NPIDataTaxonomy.__tablename__,
+        pricing_module.ProviderEnrichmentSummary.__tablename__,
+        pricing_module.NPIAddress.__tablename__,
+    }
+    if include_peer_target:
+        available_tables.add(pricing_module.QUALITY_PEER_TARGET_TABLE_NAME)
+
     async def is_table_available(_session, table_name):
-        return table_name in {
-            pricing_module.QUALITY_SCORE_TABLE_NAME,
-            pricing_module.QUALITY_DOMAIN_TABLE_NAME,
-            pricing_module.NPIDataTaxonomy.__tablename__,
-            pricing_module.ProviderEnrichmentSummary.__tablename__,
-            pricing_module.NPIAddress.__tablename__,
-        }
+        return table_name in available_tables
 
     monkeypatch.setattr(pricing_module, "_is_table_available", is_table_available)
 
@@ -343,8 +352,8 @@ async def test_score_estimates_requested_cohort(monkeypatch, benchmark_mode, ove
         [
             FakeResult(rows=[]),
             FakeResult(rows=[_quality_profile()]),
-            FakeResult(rows=[{"peer_count": 40, "risk_ratio_point": 0.8, "score_0_100": 82}]),
-            FakeResult(rows=[{"domain": "cost", "risk_ratio": 0.75, "peer_count": 35}]),
+            FakeResult(rows=[{"peer_count": 120, "risk_ratio_point": 0.8, "score_0_100": 82}]),
+            FakeResult(rows=[{"domain": "cost", "risk_ratio": 0.75, "peer_count": 105}]),
         ],
         args=request_args_by_name,
     )
@@ -355,7 +364,7 @@ async def test_score_estimates_requested_cohort(monkeypatch, benchmark_mode, ove
     assert document["benchmark_mode"] == benchmark_mode
     assert document["available_benchmark_modes"] == [benchmark_mode]
     assert document["score_0_100"] == 82.0
-    assert document["domains"]["cost"]["evidence_n"] == 35.0
+    assert document["domains"]["cost"]["evidence_n"] == 105.0
     assert document["evidence_profile"]["has_enrollment"] is True
     assert document["scores_by_benchmark_mode"][benchmark_mode]["score_0_100"] == 82.0
     assert (
@@ -467,7 +476,8 @@ async def test_score_fallback_handles_estimate_query_failure(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("benchmark_mode", [None, "zip"])
 async def test_live_score_without_peer_evidence_falls_back(monkeypatch, benchmark_mode):
-    _patch_quality_tables(monkeypatch)
+    _patch_quality_tables(monkeypatch, include_peer_target=True)
+    monkeypatch.setattr(pricing_module, "_has_populated_v3_precomputed_estimates", AsyncMock(return_value=False))
     request_args_by_name = {"year": "2024", "taxonomy_code": "207Q00000X"}
     if benchmark_mode:
         request_args_by_name["benchmark_mode"] = benchmark_mode
@@ -486,8 +496,6 @@ async def test_live_score_without_peer_evidence_falls_back(monkeypatch, benchmar
                 ]
             ),
             FakeResult(rows=[]),
-            FakeResult(rows=[{"total_rx_claims": 0.0, "total_rx_beneficiaries": 0.0}]),
-            FakeResult(scalar=0.5),
             FakeResult(rows=[]),
             FakeResult(rows=[]),
             FakeResult(rows=[]),
@@ -505,7 +513,7 @@ async def test_live_score_without_peer_evidence_falls_back(monkeypatch, benchmar
     assert document["unavailable_reasons"] == [
         "benchmark_mode_zip_estimate_unavailable" if benchmark_mode else "no_matching_peer_cohort"
     ]
-    target_parameters = request.ctx.sa_session.executions[4][0][1]
+    target_parameters = request.ctx.sa_session.executions[2][0][1]
     assert target_parameters["zip5"] == "60601"
     assert target_parameters["state_key"] == "IL"
     assert target_parameters["mode_0"] == "zip"

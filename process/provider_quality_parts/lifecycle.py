@@ -49,6 +49,12 @@ def _npi_shard_predicate(expr: str) -> str:
     return f"MOD(({expr})::bigint, :shard_count) = :shard_id"
 
 
+def _npi_shard_filter_sql(expr: str, *, use_npi_range: bool = False) -> str:
+    if use_npi_range:
+        return f"({expr}) >= :npi_lower AND ({expr}) < :npi_upper"
+    return _npi_shard_predicate(expr)
+
+
 def _archived_identifier(name: str, suffix: str = "_old") -> str:
     candidate = f"{name}{suffix}"
     if len(candidate) <= POSTGRES_IDENTIFIER_MAX_LENGTH:

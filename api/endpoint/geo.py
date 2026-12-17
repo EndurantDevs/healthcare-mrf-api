@@ -340,12 +340,14 @@ async def _lookup_svi_profile(session, zip_code):
     svi_row = _row_mapping(svi_result.first())
     if svi_row is None:
         return None
+    from process.provider_quality_parts.scoring_math import sanitize_svi_score
+
     return {
-        "svi_overall": svi_row.get("svi_overall"),
-        "svi_socioeconomic": svi_row.get("svi_socioeconomic"),
-        "svi_household": svi_row.get("svi_household"),
-        "svi_minority": svi_row.get("svi_minority"),
-        "svi_housing": svi_row.get("svi_housing"),
+        "svi_overall": sanitize_svi_score(svi_row.get("svi_overall")),
+        "svi_socioeconomic": sanitize_svi_score(svi_row.get("svi_socioeconomic")),
+        "svi_household": sanitize_svi_score(svi_row.get("svi_household")),
+        "svi_minority": sanitize_svi_score(svi_row.get("svi_minority")),
+        "svi_housing": sanitize_svi_score(svi_row.get("svi_housing")),
     }
 
 

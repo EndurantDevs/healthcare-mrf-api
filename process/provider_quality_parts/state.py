@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import logging
 import statistics
 import time
+from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 from process.provider_quality_parts.config import (
@@ -31,7 +31,7 @@ def _safe_int(raw: Any, default: int = 0) -> int:
         raw = raw.decode("utf-8")
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return default
 
 
@@ -63,6 +63,22 @@ def _mat_phase_duration_key(run_id: str, phase: str) -> str:
     return _state_key(run_id, f"mat_durations:{phase}")
 
 
+def _mat_phase_done_set_key(run_id: str, phase: str) -> str:
+    return f"{_mat_done_key(run_id)}:{phase}:members"
+
+
+def _mat_phase_init_key(run_id: str, phase: str) -> str:
+    return _state_key(run_id, f"mat_init:{phase}")
+
+
+def _mat_phase_plan_key(run_id: str, phase: str) -> str:
+    return _state_key(run_id, f"mat_plan:{phase}")
+
+
+def _mat_phase_total_key(run_id: str, phase: str) -> str:
+    return _state_key(run_id, f"mat_total:{phase}")
+
+
 def _decode_redis_str(raw: Any) -> str:
     if isinstance(raw, bytes):
         return raw.decode("utf-8")
@@ -71,6 +87,10 @@ def _decode_redis_str(raw: Any) -> str:
 
 async def _reset_materialize_state(redis, run_id: str) -> None:
     duration_keys = [_mat_phase_duration_key(run_id, phase) for phase in MAT_PHASE_SEQUENCE]
+    done_set_keys = [_mat_phase_done_set_key(run_id, phase) for phase in MAT_PHASE_SEQUENCE]
+    init_keys = [_mat_phase_init_key(run_id, phase) for phase in MAT_PHASE_SEQUENCE]
+    plan_keys = [_mat_phase_plan_key(run_id, phase) for phase in MAT_PHASE_SEQUENCE]
+    total_keys = [_mat_phase_total_key(run_id, phase) for phase in MAT_PHASE_SEQUENCE]
     await redis.delete(
         _mat_phase_key(run_id),
         _mat_total_key(run_id),
@@ -78,20 +98,29 @@ async def _reset_materialize_state(redis, run_id: str) -> None:
         _mat_failed_key(run_id),
         _mat_phase_started_at_key(run_id),
         *duration_keys,
+        *done_set_keys,
+        *init_keys,
+        *plan_keys,
+        *total_keys,
     )
 
 
-async def _set_materialize_phase(redis, run_id: str, phase: str, total: int = 0) -> None:
-    await redis.set(_mat_phase_key(run_id), phase, ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
-    await redis.set(_mat_total_key(run_id), int(total), ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
-    await redis.set(_mat_done_key(run_id), 0, ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
-    await redis.set(_mat_failed_key(run_id), 0, ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+async def _set_materialize_phase(
+    redis, run_id: str, phase: str, total: int = 0, *, clear_done_set: bool = True
+) -> None:
+    """Persist phase-scoped total before publishing mat_phase so transitions stay atomic."""
+    await redis.set(_mat_phase_total_key(run_id, phase), int(total), ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+    if clear_done_set:
+        await redis.set(_mat_done_key(run_id), 0, ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+        await redis.set(_mat_failed_key(run_id), 0, ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+        await redis.delete(_mat_phase_duration_key(run_id, phase), _mat_phase_done_set_key(run_id, phase))
     await redis.set(
         _mat_phase_started_at_key(run_id),
         f"{time.time():.6f}",
         ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS,
     )
-    await redis.delete(_mat_phase_duration_key(run_id, phase))
+    await redis.set(_mat_phase_key(run_id), phase, ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+    await redis.set(_mat_total_key(run_id), int(total), ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
 
 
 async def _get_materialize_phase(redis, run_id: str) -> str:
@@ -99,8 +128,17 @@ async def _get_materialize_phase(redis, run_id: str) -> str:
 
 
 async def _get_materialize_progress(redis, run_id: str) -> tuple[int, int, int]:
-    total = _safe_int(await redis.get(_mat_total_key(run_id)), 0)
-    done = _safe_int(await redis.get(_mat_done_key(run_id)), 0)
+    phase = await _get_materialize_phase(redis, run_id)
+    phase_total_raw = await redis.get(_mat_phase_total_key(run_id, phase)) if phase else None
+    total = (
+        _safe_int(phase_total_raw, 0)
+        if phase_total_raw is not None
+        else _safe_int(await redis.get(_mat_total_key(run_id)), 0)
+    )
+    if hasattr(redis, "scard"):
+        done = _safe_int(await redis.scard(_mat_phase_done_set_key(run_id, phase)), 0) if phase else 0
+    else:
+        done = _safe_int(await redis.get(_mat_done_key(run_id)), 0)
     failed = _safe_int(await redis.get(_mat_failed_key(run_id)), 0)
     return total, done, failed
 
@@ -109,7 +147,7 @@ async def _get_materialize_phase_elapsed_seconds(redis, run_id: str) -> float:
     raw_started = await redis.get(_mat_phase_started_at_key(run_id))
     try:
         started_at = float(_decode_redis_str(raw_started))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0.0
     if started_at <= 0:
         return 0.0
@@ -119,6 +157,16 @@ async def _get_materialize_phase_elapsed_seconds(redis, run_id: str) -> float:
 async def _mark_materialize_done(redis, run_id: str) -> None:
     await redis.incrby(_mat_done_key(run_id), 1)
     await redis.expire(_mat_done_key(run_id), PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+
+
+async def _is_new_materialize_shard_completion(redis, run_id: str, shard_token: str, phase: str | None = None) -> bool:
+    if not shard_token or not hasattr(redis, "sadd"):
+        return True
+    resolved_phase = phase or shard_token.split(":", 1)[0]
+    done_set_key = _mat_phase_done_set_key(run_id, resolved_phase)
+    added = await redis.sadd(done_set_key, shard_token)
+    await redis.expire(done_set_key, PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+    return bool(added)
 
 
 async def _mark_materialize_failed(redis, run_id: str) -> None:
@@ -139,7 +187,7 @@ async def _log_materialize_phase_summary(redis, run_id: str, phase: str, *, tota
     for raw in raw_values:
         try:
             durations.append(float(_decode_redis_str(raw)))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
 
     if durations:
@@ -172,6 +220,7 @@ async def _init_run_state(redis, run_id: str, total_chunks: int) -> None:
     lock_key = _state_key(run_id, "finalize_lock")
     finalized_key = _state_key(run_id, "finalized")
     duration_keys = [_mat_phase_duration_key(run_id, phase) for phase in MAT_PHASE_SEQUENCE]
+    done_set_keys = [_mat_phase_done_set_key(run_id, phase) for phase in MAT_PHASE_SEQUENCE]
 
     await redis.delete(
         total_key,
@@ -183,6 +232,7 @@ async def _init_run_state(redis, run_id: str, total_chunks: int) -> None:
         _mat_done_key(run_id),
         _mat_failed_key(run_id),
         *duration_keys,
+        *done_set_keys,
     )
     await redis.set(total_key, str(total_chunks))
     await redis.expire(total_key, PROVIDER_QUALITY_REDIS_TTL_SECONDS)
@@ -264,8 +314,7 @@ async def _has_renewed_global_finalize_lock(redis, owner_token: str) -> bool:
     """Refresh the shared finalize lease only while this attempt owns it."""
 
     renew_script = (
-        "if redis.call('get', KEYS[1]) == ARGV[1] then "
-        "return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
     )
     renewed = await redis.eval(
         renew_script,
@@ -280,10 +329,7 @@ async def _has_renewed_global_finalize_lock(redis, owner_token: str) -> bool:
 async def _release_global_finalize_lock(redis, owner_token: str) -> None:
     """Atomically release only the shared lease owned by this attempt."""
 
-    release_script = (
-        "if redis.call('get', KEYS[1]) == ARGV[1] then "
-        "return redis.call('del', KEYS[1]) else return 0 end"
-    )
+    release_script = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
     await redis.eval(
         release_script,
         1,
@@ -326,9 +372,7 @@ async def _maintain_global_finalize_lock(
         while True:
             try:
                 async with asyncio.timeout_at(lease_deadline):
-                    await asyncio.sleep(
-                        PROVIDER_QUALITY_GLOBAL_FINALIZE_LOCK_REFRESH_SECONDS
-                    )
+                    await asyncio.sleep(PROVIDER_QUALITY_GLOBAL_FINALIZE_LOCK_REFRESH_SECONDS)
                     attempt_started_at = loop.time()
                     renewed = await _has_renewed_global_finalize_lock(
                         redis,
@@ -340,10 +384,7 @@ async def _maintain_global_finalize_lock(
                 logger.exception("Failed to renew global finalize lock")
             else:
                 if renewed:
-                    lease_deadline = (
-                        attempt_started_at
-                        + PROVIDER_QUALITY_GLOBAL_FINALIZE_LOCK_TTL_SECONDS
-                    )
+                    lease_deadline = attempt_started_at + PROVIDER_QUALITY_GLOBAL_FINALIZE_LOCK_TTL_SECONDS
                     continue
             lease_lost.set()
             owner_task.cancel()

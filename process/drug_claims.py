@@ -2882,7 +2882,7 @@ async def _download_split_drug_claims_source(
             split_chunks = await _split_source_into_chunks(
                 dataset_key=dataset_key,
                 source_path=local_path,
-                chunks_dir=workspace.chunks_root / dataset_key,
+                chunks_dir=workspace.chunks_root / dataset_key / f"{reporting_year}_{source_index:04d}",
                 test_mode=request.test_mode,
             )
             for chunk_manifest in split_chunks:

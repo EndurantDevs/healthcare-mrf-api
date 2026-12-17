@@ -44,14 +44,18 @@ def _is_deadlock_error(exc: BaseException) -> bool:
     return "deadlock detected" in str(exc).lower()
 
 
-async def _execute_shard_sql(sql: str, **params: Any) -> None:
+async def _execute_shard_sql(sql: str | tuple[str, ...] | list[str], **params: Any) -> list[int | None]:
+    statements = (sql,) if isinstance(sql, str) else tuple(sql)
+    row_counts: list[int | None] = []
     async with db.transaction():
         await db.status(f"SET LOCAL work_mem = '{PROVIDER_QUALITY_SHARD_WORK_MEM}';")
         await db.status(f"SET LOCAL jit = {PROVIDER_QUALITY_SHARD_JIT};")
-        await db.status(
-            f"SET LOCAL max_parallel_workers_per_gather = {PROVIDER_QUALITY_SHARD_MAX_PARALLEL_GATHER};"
-        )
-        await db.status(sql, **params)
+        await db.status(f"SET LOCAL max_parallel_workers_per_gather = {PROVIDER_QUALITY_SHARD_MAX_PARALLEL_GATHER};")
+        for statement in statements:
+            if statement:
+                affected = await db.status(statement, **params)
+                row_counts.append(int(affected) if isinstance(affected, int) and affected >= 0 else None)
+    return row_counts
 
 
 async def _count_shard_rows(schema: str, table_name: str, *, year: int, shard_id: int, shard_count: int) -> int:

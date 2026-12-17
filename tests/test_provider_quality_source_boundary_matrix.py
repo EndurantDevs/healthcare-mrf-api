@@ -21,12 +21,8 @@ def test_source_templates_and_test_window_choose_explicit_years(monkeypatch) -> 
     assert provider_quality._qpp_url_for_year(2024) == "https://qpp/static.csv"
     assert provider_quality._svi_url_for_year(2024) == "https://svi/static.csv"
     source_by_dataset = provider_quality._resolve_sources(test_mode=True)
-    assert [row["reporting_year"] for row in source_by_dataset["qpp_provider"]] == [
-        2024
-    ]
-    assert [row["reporting_year"] for row in source_by_dataset["svi_zcta"]] == [
-        2024
-    ]
+    assert [row["reporting_year"] for row in source_by_dataset["qpp_provider"]] == [2024]
+    assert [row["reporting_year"] for row in source_by_dataset["svi_zcta"]] == [2024]
 
 
 @pytest.mark.asyncio
@@ -175,10 +171,7 @@ async def test_prepare_tables_obeys_deferred_index_policy(monkeypatch) -> None:
     class _Model:
         __table__ = object()
 
-    model_classes = [
-        type(f"Model{index}", (_Model,), {})
-        for index in range(6)
-    ]
+    model_classes = [type(f"Model{index}", (_Model,), {}) for index in range(6)]
     stage_class_by_model = {
         model_class: type(
             f"Stage{index}",
@@ -251,7 +244,7 @@ async def test_materialization_selects_cohort_and_legacy_fallbacks(monkeypatch) 
     await provider_quality._materialize_quality_rows({}, "mrf", "run")
     cohort_call.assert_awaited_once()
 
-    table_checks = iter((True, True))
+    table_checks = iter((False, True, True))
     monkeypatch.setattr(provider_quality, "_cohort_models_present", lambda _classes: False)
     monkeypatch.setattr(
         provider_quality,
@@ -287,12 +280,15 @@ def test_extract_qpp_score_accepts_percent_and_numeric_values() -> None:
 async def test_header_only_source_produces_no_chunks(tmp_path) -> None:
     source_path = tmp_path / "header.csv"
     source_path.write_text("npi,score\n", encoding="utf-8")
-    assert await provider_quality._split_source_into_chunks(
-        "qpp_provider",
-        str(source_path),
-        tmp_path / "chunks",
-        False,
-    ) == []
+    assert (
+        await provider_quality._split_source_into_chunks(
+            "qpp_provider",
+            str(source_path),
+            tmp_path / "chunks",
+            False,
+        )
+        == []
+    )
 
 
 @pytest.mark.asyncio

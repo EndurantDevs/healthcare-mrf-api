@@ -127,33 +127,35 @@ from api.provider_group_plan_network_read import (
     group_plan_member_queries,
     group_plan_release_bindings,
 )
-from api.provider_quality_values import (
-    as_bool as _as_bool,
+from api.provider_quality_scoring import (
+    LiveScoreRequest,
+    ObservedQualityRequest,
+    PeerCandidateQuery,
+    PrecomputedEstimateRequest,
+    _is_missing_schema_object_error,
+    _is_operational_db_error,
+    _optional_query_savepoint,
+    collect_peer_target_candidates_v3,
+    load_precomputed_estimated_mode_v3,
+    load_provider_quality_observed_v3,
+    score_live_candidates_v3,
 )
+from api.provider_quality_scoring import min_peer_n_for_scope as _min_peer_n_for_scope
+from api.provider_quality_scoring import specialty_first_priority_rank as _specialty_first_priority_rank
+from api.provider_quality_values import as_bool as _as_bool
+from api.provider_quality_values import empty_domain_payload as _empty_domain_payload
+from api.provider_quality_values import estimated_benchmark_modes_for_profile as _estimated_benchmark_modes_for_profile
+from api.provider_quality_values import geography_priority_for_benchmark_mode as _geography_priority_for_benchmark_mode
 from api.provider_quality_values import (
-    empty_domain_payload as _empty_domain_payload,
+    is_generic_procedure_bucket,
+    provider_class_bucket,
+    provider_class_from_bucket,
 )
-from api.provider_quality_values import (
-    estimated_benchmark_modes_for_profile as _estimated_benchmark_modes_for_profile,
-)
-from api.provider_quality_values import (
-    geography_priority_for_benchmark_mode as _geography_priority_for_benchmark_mode,
-)
-from api.provider_quality_values import (
-    is_value_match_or_generic as _is_value_match_or_generic,
-)
-from api.provider_quality_values import (
-    normalize_cohort_level as _normalize_cohort_level,
-)
-from api.provider_quality_values import (
-    normalize_peer_geography_scope as _normalize_peer_geography_scope,
-)
-from api.provider_quality_values import (
-    provider_quality_unavailable_reasons as _provider_quality_unavailable_reasons,
-)
-from api.provider_quality_values import (
-    quality_peer_target_query_variants as _quality_peer_target_query_variants,
-)
+from api.provider_quality_values import is_value_match_or_generic as _is_value_match_or_generic
+from api.provider_quality_values import normalize_cohort_level as _normalize_cohort_level
+from api.provider_quality_values import normalize_peer_geography_scope as _normalize_peer_geography_scope
+from api.provider_quality_values import provider_quality_unavailable_reasons as _provider_quality_unavailable_reasons
+from api.provider_quality_values import quality_peer_target_query_variants as _quality_peer_target_query_variants
 from api.provider_service_code_coverage import add_provider_service_summary
 from api.provider_service_scope import (
     _canonical_network_procedure_clause,
@@ -266,6 +268,14 @@ from db.prescription_autocomplete_rollup_sql import (
 from db.procedure_taxonomy_signal_sql import (
     TAXONOMY_SERVING_VIEW,
     procedure_taxonomy_publication_schema,
+)
+from process.provider_quality_parts.scoring_math import (
+    MODEL_VERSION_V3,
+    cost_level_from_rr,
+    estimated_confidence_v3,
+    evaluate_tier_v3,
+    logistic_score_from_rr,
+    sanitize_svi_score,
 )
 from process.ptg_parts.allowed_amounts import PTG2_ALLOWED_AMOUNT_CONTRACT
 from process.ptg_parts.ptg2_candidate_audit_batch_contract import (
@@ -391,7 +401,12 @@ INT_PATTERN = re.compile(r"^-?\d+$")
 PROCEDURE_MATCH_THRESHOLD_DEFAULT = 0.30
 SCORE_VARIANTS_SCOPE_PROVIDER = "provider"
 SCORE_VARIANTS_SCOPE_VALUES = (SCORE_VARIANTS_SCOPE_PROVIDER,)
-PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v2")).strip() or "v2"
+PROVIDER_QUALITY_MODEL_VERSION = (
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", MODEL_VERSION_V3)).strip() or MODEL_VERSION_V3
+)
+PROVIDER_QUALITY_MIN_ZIP_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_ZIP_MIN_PEER_N", "30")), 1)
+PROVIDER_QUALITY_MIN_STATE_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_MIN_STATE_PEER_N", "30")), 1)
+PROVIDER_QUALITY_MIN_NATIONAL_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_NATIONAL_MIN_PEER_N", "100")), 1)
 PROVIDER_QUALITY_SHRINKAGE_ALPHA = max(float(os.getenv("HLTHPRT_PROVIDER_QUALITY_SHRINKAGE_ALPHA", "100.0")), 1.0)
 PROVIDER_QUALITY_DEFAULT_SVI = min(
     max(float(os.getenv("HLTHPRT_PROVIDER_QUALITY_DEFAULT_SVI", "0.5")), 0.0),
@@ -614,6 +629,7 @@ quality_score_table = Table(
     Column("benchmark_mode", String),
     Column("tier", String),
     Column("score_0_100", Float),
+    Column("confidence_0_100", Float),
     schema=PRICING_SCHEMA,
 )
 QUALITY_BENCHMARK_MODE_ORDER = ("zip", "state", "national")
@@ -2513,10 +2529,27 @@ def _ci_payload(low: Any, high: Any) -> dict[str, float | None]:
 async def _resolve_quality_year(session, requested_year: int | None) -> tuple[int, str]:
     if requested_year is not None:
         return requested_year, "request"
+    usable_filter = "score_0_100 IS NOT NULL AND COALESCE(score_method, 'direct') <> 'unavailable'"
     if PRICING_DEFAULT_YEAR is not None:
-        return PRICING_DEFAULT_YEAR, "env"
-    result = await session.execute(text(f"SELECT MAX(year) FROM {PRICING_SCHEMA}.{QUALITY_SCORE_TABLE_NAME}"))
-    year = result.scalar()
+        resolved_result = await session.execute(
+            text(
+                f"SELECT COALESCE("
+                f"(SELECT CAST(:default_year AS integer) WHERE EXISTS ("
+                f"SELECT 1 FROM {PRICING_SCHEMA}.{QUALITY_SCORE_TABLE_NAME} "
+                f"WHERE year = :default_year AND {usable_filter} LIMIT 1)),"
+                f"(SELECT MAX(year)::int FROM {PRICING_SCHEMA}.{QUALITY_SCORE_TABLE_NAME} WHERE {usable_filter})"
+                f")"
+            ),
+            {"default_year": PRICING_DEFAULT_YEAR},
+        )
+        resolved_year = resolved_result.scalar()
+        if resolved_year is None or int(resolved_year) == PRICING_DEFAULT_YEAR:
+            return PRICING_DEFAULT_YEAR, "env"
+        return int(resolved_year), "env_fallback_max"
+    max_year_result = await session.execute(
+        text(f"SELECT MAX(year) FROM {PRICING_SCHEMA}.{QUALITY_SCORE_TABLE_NAME} WHERE {usable_filter}")
+    )
+    year = max_year_result.scalar()
     if year is None:
         raise sanic.exceptions.NotFound("No provider quality score data available")
     return int(year), "data_max"
@@ -2541,27 +2574,32 @@ async def _resolve_quality_benchmark_mode(
 ) -> tuple[str, str]:
     if requested_mode in QUALITY_BENCHMARK_MODE_ORDER:
         return requested_mode, "request"
-    benchmark_query = await session.execute(
+    usable_filter = "score_0_100 IS NOT NULL AND COALESCE(score_method, 'direct') <> 'unavailable'"
+    mode_query = await session.execute(
         text(
             f"""
-            SELECT benchmark_mode
-            FROM {PRICING_SCHEMA}.{QUALITY_SCORE_TABLE_NAME}
-            WHERE year = :year
-            GROUP BY benchmark_mode
-            ORDER BY CASE benchmark_mode
-                WHEN 'zip' THEN 0
-                WHEN 'state' THEN 1
-                WHEN 'national' THEN 2
-                ELSE 3
-            END ASC
-            LIMIT 1
+            SELECT CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM {PRICING_SCHEMA}.{QUALITY_SCORE_TABLE_NAME}
+                    WHERE year = :year AND benchmark_mode = 'zip' AND {usable_filter} LIMIT 1
+                ) THEN 'zip'
+                WHEN EXISTS (
+                    SELECT 1 FROM {PRICING_SCHEMA}.{QUALITY_SCORE_TABLE_NAME}
+                    WHERE year = :year AND benchmark_mode = 'state' AND {usable_filter} LIMIT 1
+                ) THEN 'state'
+                WHEN EXISTS (
+                    SELECT 1 FROM {PRICING_SCHEMA}.{QUALITY_SCORE_TABLE_NAME}
+                    WHERE year = :year AND benchmark_mode = 'national' AND {usable_filter} LIMIT 1
+                ) THEN 'national'
+                ELSE NULL
+            END
             """
         ),
         {"year": year},
     )
-    mode = str(benchmark_query.scalar() or "").strip().lower()
-    if mode in QUALITY_BENCHMARK_MODE_ORDER:
-        return mode, "data_priority"
+    resolved_mode = str(mode_query.scalar() or "").strip().lower()
+    if resolved_mode in QUALITY_BENCHMARK_MODE_ORDER:
+        return resolved_mode, "data_priority"
     return "national", "default"
 
 
@@ -2658,9 +2696,11 @@ def _cohort_context_from_score_row(
             "specialty_key": score_data.get("specialty_key")
             or score_data.get("cohort_specialty_key")
             or score_data.get("cohort_specialty"),
-            "taxonomy_code": score_data.get("taxonomy_code")
-            or score_data.get("cohort_taxonomy_code")
-            or score_data.get("cohort_taxonomy"),
+            "taxonomy_code": _normalize_generic_taxonomy(
+                score_data.get("taxonomy_code")
+                or score_data.get("cohort_taxonomy_code")
+                or score_data.get("cohort_taxonomy")
+            ),
             "procedure_bucket": score_data.get("procedure_bucket") or score_data.get("cohort_procedure_bucket"),
             "procedure_match_threshold": score_data.get("procedure_match_threshold"),
         }
@@ -2680,7 +2720,9 @@ def _cohort_context_from_score_row(
     taxonomy_code = context_map.get("taxonomy_code")
     context_map["taxonomy_code"] = str(taxonomy_code).strip().upper() if taxonomy_code not in (None, "") else None
     procedure_bucket = context_map.get("procedure_bucket")
-    context_map["procedure_bucket"] = str(procedure_bucket).strip() if procedure_bucket not in (None, "") else None
+    context_map["procedure_bucket"] = (
+        None if is_generic_procedure_bucket(str(procedure_bucket or "")) else str(procedure_bucket).strip()
+    )
     context_map["computed_live"] = bool(computed_live)
     return context_map
 
@@ -2690,13 +2732,23 @@ def _normalize_provider_class(raw: Any) -> str | None:
     return text or None
 
 
+def _normalize_generic_taxonomy(raw_value: Any) -> str | None:
+    cleaned = str(raw_value or "").strip().upper()
+    if cleaned in {"", "ALL", "__ALL__", "UNKNOWN", "NONE", "NULL"}:
+        return None
+    return cleaned
+
+
 def _selected_geography_label(scope: str | None, value: Any) -> str | None:
     normalized_scope = _normalize_peer_geography_scope(scope)
     value_text = str(value or "").strip()
     if normalized_scope == "national":
         return "national"
     if normalized_scope in {"zip", "state"} and value_text:
-        return f"{normalized_scope}:{value_text}"
+        prefix = f"{normalized_scope}:"
+        if value_text.lower().startswith(prefix):
+            value_text = value_text[len(prefix) :].strip()
+        return f"{normalized_scope}:{value_text}" if value_text else None
     return value_text or None
 
 
@@ -2737,20 +2789,17 @@ def _tier_from_quality_summary(
     risk_ratio_point: float | None,
     ci75_high: float | None,
     ci90_low: float | None,
+    ci90_high: float | None = None,
     confidence_0_100: float | None = None,
 ) -> str | None:
-    rr_value = _as_float(risk_ratio_point)
-    ci75_high_value = _as_float(ci75_high)
-    ci90_low_value = _as_float(ci90_low)
-    confidence_value = _as_float(confidence_0_100) or 0.0
-    if rr_value is None:
-        return None
-    if confidence_value >= 55.0:
-        if rr_value >= 1.12 and (ci90_low_value or 0.0) >= 1.08:
-            return "low"
-        if rr_value <= 0.88 and ci75_high_value is not None and ci75_high_value < 1.0:
-            return "high"
-    return "acceptable"
+    effective_ci90_high = ci90_high if ci90_high is not None else ci75_high
+    tier_summary = evaluate_tier_v3(
+        _as_float(risk_ratio_point),
+        _as_float(ci90_low),
+        _as_float(effective_ci90_high),
+        _as_float(confidence_0_100),
+    )
+    return tier_summary["tier"]
 
 
 def _estimated_data_coverage_score(profile: dict[str, Any]) -> float:
@@ -2775,24 +2824,7 @@ def _estimated_data_coverage_score(profile: dict[str, Any]) -> float:
 
 
 def _estimated_confidence_score(profile: dict[str, Any], peer_count: int) -> float:
-    confidence = 15.0
-    if profile.get("taxonomy_code"):
-        confidence += 12.0
-    if profile.get("specialty_key"):
-        confidence += 6.0
-    if profile.get("zip5"):
-        confidence += 8.0
-    elif profile.get("state_key"):
-        confidence += 5.0
-    if _normalize_provider_class(profile.get("provider_class")) not in {None, "unknown"}:
-        confidence += 4.0
-    if str(profile.get("location_source") or "").strip() not in {"", "unknown"}:
-        confidence += 4.0
-    if peer_count >= 100:
-        confidence += 5.0
-    elif peer_count >= 30:
-        confidence += 3.0
-    return round(min(confidence, 54.0), 2)
+    return estimated_confidence_v3(profile, peer_count)
 
 
 class _ProviderQualityResponseIdentity(NamedTuple):
@@ -2891,59 +2923,74 @@ def _parse_token_list(raw_tokens: Any) -> list[str]:
     return normalized_tokens
 
 
+def _split_prefixed_geography(raw_text: str) -> tuple[str | None, str | None]:
+    if ":" not in raw_text:
+        return None, raw_text or None
+    raw_prefix, raw_suffix = raw_text.split(":", 1)
+    prefixed_scope = _normalize_peer_geography_scope(raw_prefix)
+    if prefixed_scope is None:
+        return None, raw_text or None
+    return prefixed_scope, (str(raw_suffix or "").strip() or None)
+
+
+def _infer_geography_scope(value_text: str | None) -> str | None:
+    if value_text is None:
+        return None
+    value_upper = value_text.upper()
+    if value_upper in {"US", "USA", "NATIONAL", "ALL", "*"}:
+        return "national"
+    if len(value_upper) == 2 and value_upper.isalpha():
+        return "state"
+    if len(value_upper) >= 5 and value_upper[:5].isdigit():
+        return "zip"
+    return None
+
+
 def _extract_peer_target_geography(payload_lower: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
-    selected_geography = _pick_first_from_lowered(payload_lower, "selected_geography")
-    selected_geography_text = str(selected_geography or "").strip()
-    if selected_geography_text:
-        if ":" in selected_geography_text:
-            prefix, suffix = selected_geography_text.split(":", 1)
-            scope = _normalize_peer_geography_scope(prefix)
-            geography_value = str(suffix or "").strip() or None
-            if scope == "national":
-                return "national", "US", "national"
-            if scope is not None:
-                return scope, geography_value, selected_geography_text
-        selected_scope = _normalize_peer_geography_scope(selected_geography_text)
-        if selected_scope == "national":
+    """Normalize peer-target geography scope, stripped value, and display label."""
+    selected_text = str(_pick_first_from_lowered(payload_lower, "selected_geography") or "").strip()
+    if selected_text:
+        selected_scope, selected_val = _split_prefixed_geography(selected_text)
+        if selected_scope == "national" or _normalize_peer_geography_scope(selected_text) == "national":
             return "national", "US", "national"
+        if selected_scope is not None:
+            return selected_scope, selected_val, selected_text
 
     scope = _normalize_peer_geography_scope(
         _pick_first_from_lowered(
-            payload_lower,
-            "geography_scope",
-            "geography_level",
-            "geography_type",
-            "geo_scope",
-            "scope",
+            payload_lower, "geography_scope", "geography_level", "geography_type", "geo_scope", "scope"
         )
     )
-    value_raw = _pick_first_from_lowered(
-        payload_lower,
-        "geography_value",
-        "geography_key",
-        "geo_value",
-        "zip5",
-        "zipcode",
-        "zip",
-        "state_key",
-        "state",
+    value_text = (
+        str(
+            _pick_first_from_lowered(
+                payload_lower,
+                "geography_value",
+                "geography_key",
+                "geo_value",
+                "zip5",
+                "zipcode",
+                "zip",
+                "state_key",
+                "state",
+            )
+            or ""
+        ).strip()
+        or None
     )
-    value_text = str(value_raw or "").strip() or None
-
-    if scope is None and value_text is not None:
-        value_upper = value_text.upper()
-        if value_upper in {"US", "USA", "NATIONAL", "ALL", "*"}:
-            scope = "national"
-        elif len(value_upper) == 2 and value_upper.isalpha():
-            scope = "state"
-        elif len(value_upper) >= 5 and value_upper[:5].isdigit():
-            scope = "zip"
-
+    if value_text is not None:
+        prefixed_scope, stripped_value = _split_prefixed_geography(value_text)
+        if prefixed_scope == "national":
+            return "national", "US", "national"
+        if prefixed_scope is not None:
+            scope = scope or prefixed_scope
+            value_text = stripped_value
+    scope = scope or _infer_geography_scope(value_text)
     if scope == "national":
         return "national", "US", "national"
     if scope is None:
-        return None, value_text, selected_geography_text or None
-    return scope, value_text, selected_geography_text or (f"{scope}:{value_text}" if value_text else None)
+        return None, value_text, selected_text or None
+    return scope, value_text, selected_text or (f"{scope}:{value_text}" if value_text else None)
 
 
 def _is_row_geography_match(
@@ -2955,6 +3002,14 @@ def _is_row_geography_match(
     row_scope = _normalize_peer_geography_scope(row_scope)
     row_value_text = str(row_value or "").strip().upper()
     target_value_text = str(target_value or "").strip().upper()
+    for prefix in ("ZIP:", "STATE:", "NATIONAL:"):
+        if row_value_text.startswith(prefix):
+            row_value_text = row_value_text[len(prefix) :].strip()
+            break
+    for prefix in ("ZIP:", "STATE:", "NATIONAL:"):
+        if target_value_text.startswith(prefix):
+            target_value_text = target_value_text[len(prefix) :].strip()
+            break
 
     if target_scope == "national":
         if row_scope in {None, "national"}:
@@ -2980,6 +3035,7 @@ def _is_row_geography_match(
 def _procedure_match_ratio(
     payload_lower: dict[str, Any], requested_procedure_codes: set[str]
 ) -> tuple[float, str | None]:
+    """Compute overlap ratio against procedure-coded buckets; generic class buckets never match explicit codes."""
     bucket_raw = _pick_first_from_lowered(
         payload_lower,
         "procedure_bucket",
@@ -2988,12 +3044,15 @@ def _procedure_match_ratio(
         "procedure_codes_csv",
         "procedure_code_set",
     )
+    bucket_text = str(bucket_raw or "").strip()
+    if is_generic_procedure_bucket(bucket_text):
+        return (0.0 if requested_procedure_codes else 1.0), None
     bucket_tokens = set(_parse_token_list(bucket_raw))
-    bucket_display = str(bucket_raw).strip() if bucket_raw not in (None, "") else None
+    bucket_display = bucket_text or None
     if not requested_procedure_codes:
         return 1.0, bucket_display
     if not bucket_tokens:
-        return 1.0, bucket_display
+        return 0.0, bucket_display
     overlap = requested_procedure_codes.intersection(bucket_tokens)
     ratio = len(overlap) / max(len(requested_procedure_codes), 1)
     return ratio, bucket_display
@@ -3009,8 +3068,9 @@ def _cohort_level_rank(cohort_level: str | None) -> int:
     return int(normalized[-1])
 
 
-def _peer_target_sort_key(item: dict[str, Any]) -> tuple[int, int, float, float]:
+def _peer_target_sort_key(item: dict[str, Any]) -> tuple[int, int, int, float, float]:
     return (
+        int(item.get("priority_rank", 99)),
         int(item["geography_rank"]),
         int(item["cohort_rank"]),
         -float(item["peer_count"]),
@@ -3059,57 +3119,30 @@ def _collect_peer_target_candidates(
     specialty_key: str | None,
     taxonomy_code: str | None,
     requested_procedure_codes: set[str],
+    provider_class: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect quality peer targets matching geography, specialty, taxonomy, and procedure criteria."""
-    geography_priority = _geography_priority_for_benchmark_mode(benchmark_mode, state_key=state_key, zip5=zip5)
-    candidates: list[dict[str, Any]] = []
-
-    for peer_target_row in peer_target_rows:
-        payload_lower = _get_cached_lowercase_payload(peer_target_row)
-        row_mode = str(_pick_first_from_lowered(payload_lower, "benchmark_mode", "mode") or "").strip().lower()
-        if row_mode and row_mode in QUALITY_BENCHMARK_MODE_ORDER and row_mode != benchmark_mode:
-            continue
-        geography_match = _matched_peer_target_geography(
-            payload_lower,
-            geography_priority,
-        )
-        if geography_match is None:
-            continue
-        geography_rank, selected_geography = geography_match
-        cohort_level = (
-            _normalize_cohort_level(
-                _pick_first_from_lowered(payload_lower, "cohort_level", "cohort_tier", "cohort", "level")
-            )
-            or "L3"
-        )
-        is_specialty_match = _is_value_match_or_generic(
-            _pick_first_from_lowered(payload_lower, "specialty_key", "specialty"),
-            specialty_key,
-            upper=False,
-        )
-        is_taxonomy_match = _is_value_match_or_generic(
-            _pick_first_from_lowered(payload_lower, "taxonomy_code", "taxonomy"),
-            taxonomy_code,
-            upper=True,
-        )
-        procedure_match_ratio, procedure_bucket = _procedure_match_ratio(payload_lower, requested_procedure_codes)
-        candidates.append(
-            {
-                "row": peer_target_row,
-                "payload_lower": payload_lower,
-                "geography_rank": geography_rank,
-                "cohort_level": cohort_level,
-                "cohort_rank": _cohort_level_rank(cohort_level),
-                "specialty_match": is_specialty_match,
-                "taxonomy_match": is_taxonomy_match,
-                "procedure_match_ratio": procedure_match_ratio,
-                "strict_match": bool(is_specialty_match and is_taxonomy_match),
-                "procedure_bucket": procedure_bucket,
-                "peer_count": _peer_count_from_row(payload_lower),
-                "selected_geography": selected_geography,
-            }
-        )
-    return sorted(candidates, key=_peer_target_sort_key)
+    """Collect quality peer targets matching geography, class, specialty, taxonomy, and peer minimums."""
+    return collect_peer_target_candidates_v3(
+        peer_target_rows,
+        PeerCandidateQuery(
+            benchmark_mode=benchmark_mode,
+            state_key=state_key,
+            zip5=zip5,
+            specialty_key=specialty_key,
+            taxonomy_code=taxonomy_code,
+            requested_procedure_codes=requested_procedure_codes,
+            provider_class=provider_class,
+        ),
+        {
+            "get_payload_lower": _get_cached_lowercase_payload,
+            "pick_first": _pick_first_from_lowered,
+            "matched_geography": _matched_peer_target_geography,
+            "extract_geography": _extract_peer_target_geography,
+            "procedure_match": _procedure_match_ratio,
+            "peer_count": _peer_count_from_row,
+            "sort_key": _peer_target_sort_key,
+        },
+    )
 
 
 def _variant_scope_inputs_from_mode_payload(
@@ -3126,12 +3159,9 @@ def _variant_scope_inputs_from_mode_payload(
         return fallback_specialty_key, fallback_taxonomy_code, set(fallback_procedure_codes)
 
     specialty_key = _parse_specialty_key(context.get("specialty_key")) or fallback_specialty_key
-    taxonomy_raw = context.get("taxonomy_code")
-    taxonomy_code = str(taxonomy_raw).strip().upper() if taxonomy_raw not in (None, "") else fallback_taxonomy_code
+    taxonomy_code = _normalize_generic_taxonomy(context.get("taxonomy_code")) or fallback_taxonomy_code
     procedure_bucket = context.get("procedure_bucket")
-    procedure_codes = set(_parse_token_list(procedure_bucket))
-    if not procedure_codes:
-        procedure_codes = set(fallback_procedure_codes)
+    procedure_codes = set(_parse_token_list(procedure_bucket)) or set(fallback_procedure_codes)
     return specialty_key, taxonomy_code, procedure_codes
 
 
@@ -3141,6 +3171,8 @@ def _collect_provider_scope_variant_candidates(
     provider_specialty_key: str | None,
     provider_taxonomy_code: str | None,
     provider_procedure_codes: set[str],
+    procedure_match_threshold: float = PROCEDURE_MATCH_THRESHOLD_DEFAULT,
+    enforce_procedure_threshold: bool = False,
 ) -> list[dict[str, Any]]:
     filtered_candidates: list[dict[str, Any]] = []
     for candidate in candidates:
@@ -3150,18 +3182,25 @@ def _collect_provider_scope_variant_candidates(
 
         row_specialty = _parse_specialty_key(_pick_first_from_lowered(payload_lower, "specialty_key", "specialty"))
         row_taxonomy_raw = _pick_first_from_lowered(payload_lower, "taxonomy_code", "taxonomy")
-        row_taxonomy = str(row_taxonomy_raw).strip().upper() if row_taxonomy_raw not in (None, "") else None
 
         if provider_specialty_key and row_specialty and row_specialty != provider_specialty_key:
             continue
-        if provider_taxonomy_code and row_taxonomy != provider_taxonomy_code:
+        if provider_taxonomy_code and not _is_value_match_or_generic(
+            row_taxonomy_raw, provider_taxonomy_code, upper=True
+        ):
             continue
-        if provider_procedure_codes and (_as_float(candidate.get("procedure_match_ratio")) or 0.0) <= 0.0:
-            continue
+        if provider_procedure_codes:
+            match_ratio = _as_float(candidate.get("procedure_match_ratio")) or 0.0
+            if match_ratio <= 0.0:
+                continue
+            if enforce_procedure_threshold and match_ratio < procedure_match_threshold:
+                continue
         filtered_candidates.append(candidate)
 
     if filtered_candidates:
         return filtered_candidates
+    if enforce_procedure_threshold:
+        return []
     if candidates:
         return [candidates[0]]
     return []
@@ -3187,20 +3226,15 @@ def _select_peer_target_candidate(
         taxonomy_code=taxonomy_code,
         requested_procedure_codes=requested_procedure_codes,
     )
-    if not candidates:
-        return None
-
-    strict_candidates = [
-        candidate
-        for candidate in candidates
-        if candidate["specialty_match"]
-        and candidate["taxonomy_match"]
-        and float(candidate["procedure_match_ratio"]) >= procedure_match_threshold
-    ]
-    if strict_candidates:
-        return strict_candidates[0]
-
-    return candidates[0]
+    for candidate in candidates:
+        if (
+            candidate["specialty_match"]
+            and candidate["taxonomy_match"]
+            and int(candidate["peer_count"]) >= int(candidate["min_peer_n"])
+            and float(candidate["procedure_match_ratio"]) >= procedure_match_threshold
+        ):
+            return candidate
+    return None
 
 
 def _extract_peer_target_values(payload_lower: dict[str, Any]) -> dict[str, float | None]:
@@ -3260,21 +3294,11 @@ def _geometric_mean(values: list[float | None]) -> float:
 
 
 def _score_from_risk_ratio(risk_ratio: float | None) -> float:
-    rr = _as_float(risk_ratio) or 1.0
-    return round(min(100.0, max(0.0, 50.0 - 125.0 * (rr - 1.0))), 2)
+    return logistic_score_from_rr(_as_float(risk_ratio) or 1.0) or 50.0
 
 
-def _estimated_cost_level_from_risk_ratio(rr_cost: float | None) -> str:
-    value = _as_float(rr_cost) or 1.0
-    if value <= 0.80:
-        return "$"
-    if value <= 0.90:
-        return "$$"
-    if value <= 1.10:
-        return "$$$"
-    if value <= 1.25:
-        return "$$$$"
-    return "$$$$$"
+def _estimated_cost_level_from_risk_ratio(rr_cost: float | None) -> str | None:
+    return cost_level_from_rr(_as_float(rr_cost))
 
 
 def _compute_live_measure(
@@ -3653,7 +3677,9 @@ def _estimated_quality_identity(
     taxonomy_code = str(taxonomy_code_override or profile.get("taxonomy_code") or "").strip().upper() or None
     return _EstimatedQualityIdentity(
         taxonomy_code=taxonomy_code,
-        specialty_key=_parse_specialty_key(specialty_key_override or profile.get("specialty_key")),
+        specialty_key=_parse_specialty_key(
+            specialty_key_override or profile.get("specialty_key") or profile.get("taxonomy_classification")
+        ),
         provider_class=_normalize_provider_class(profile.get("provider_class")),
     )
 
@@ -3731,7 +3757,8 @@ async def _load_estimated_score_row(
         return None
     score_row_by_field = _row_to_dict(score_row)
     peer_count = _as_int(score_row_by_field.get("peer_count")) or 0
-    if peer_count <= 0:
+    min_peer_n = _min_peer_n_for_scope(cohort.mode)
+    if peer_count < min_peer_n:
         return None
     return _EstimatedQualityScore(
         row_by_field=score_row_by_field,
@@ -3807,14 +3834,9 @@ def _estimated_quality_score_map(
     ci75_high = _as_float(score_row_by_field.get("ci75_high"))
     ci90_low = _as_float(score_row_by_field.get("ci90_low"))
     return {
-        "model_version": PROVIDER_QUALITY_MODEL_VERSION,
+        "model_version": "v2.0_legacy",
         "benchmark_mode": cohort.mode,
-        "tier": _tier_from_quality_summary(
-            risk_ratio_point=risk_ratio_point,
-            ci75_high=ci75_high,
-            ci90_low=ci90_low,
-            confidence_0_100=confidence_0_100,
-        ),
+        "tier": "acceptable",
         "borderline_status": False,
         "score_0_100": _as_float(score_row_by_field.get("score_0_100")) or _score_from_risk_ratio(risk_ratio_point),
         "estimated_cost_level": _estimated_cost_level_from_risk_ratio(cost_risk_ratio),
@@ -3835,10 +3857,10 @@ def _estimated_quality_score_map(
         "ci75_high": ci75_high,
         "ci90_low": ci90_low,
         "ci90_high": _as_float(score_row_by_field.get("ci90_high")),
-        "low_score_threshold_failed": (risk_ratio_point or 0.0) >= 1.12,
-        "low_confidence_threshold_failed": (ci90_low or 0.0) >= 1.08,
-        "high_score_threshold_passed": (risk_ratio_point or 1.0) <= 0.88,
-        "high_confidence_threshold_passed": (ci75_high is not None and (ci75_high or 0.0) < 1.0),
+        "low_score_threshold_failed": False,
+        "low_confidence_threshold_failed": False,
+        "high_score_threshold_passed": False,
+        "high_confidence_threshold_passed": False,
     }
 
 
@@ -3869,6 +3891,78 @@ def _estimated_quality_cohort_context(
     }
 
 
+async def _load_precomputed_estimated_mode(
+    session,
+    *,
+    profile: dict[str, Any],
+    year: int,
+    mode: str,
+    identity: _EstimatedQualityIdentity,
+) -> dict[str, Any] | None:
+    """O(1) lookup against precomputed predictive cohort quantiles on peer_target."""
+    return await load_precomputed_estimated_mode_v3(
+        session,
+        PrecomputedEstimateRequest(
+            schema=PRICING_SCHEMA,
+            peer_target_table=QUALITY_PEER_TARGET_TABLE_NAME,
+            profile_by_field=profile,
+            year=year,
+            mode=mode,
+            specialty_key=identity.specialty_key,
+            taxonomy_code=identity.taxonomy_code,
+            provider_class=identity.provider_class,
+        ),
+        {
+            "row_to_dict": _row_to_dict,
+            "selected_geo_label": _selected_geography_label,
+            "data_coverage": _estimated_data_coverage_score,
+            "build_mode_payload": _build_quality_mode_payload,
+        },
+    )
+
+
+async def _has_populated_v3_precomputed_estimates(session, year: int) -> bool:
+    """Detect whether the peer_target table contains populated v3.0 precomputed quantiles for year."""
+    if not await _is_table_available(session, QUALITY_PEER_TARGET_TABLE_NAME):
+        return False
+    if "est_rr_point" not in await _table_columns(session, QUALITY_PEER_TARGET_TABLE_NAME):
+        return False
+    exists_res = await session.execute(
+        text(
+            f"SELECT EXISTS (SELECT 1 FROM {PRICING_SCHEMA}.{QUALITY_PEER_TARGET_TABLE_NAME} "
+            f"WHERE year = :year AND est_rr_point IS NOT NULL LIMIT 1)"
+        ),
+        {"year": year},
+    )
+    return bool(exists_res.scalar())
+
+
+async def _load_estimated_mode_with_fallback(
+    session,
+    *,
+    profile: dict[str, Any],
+    year: int,
+    mode: str,
+    identity: _EstimatedQualityIdentity,
+    has_v3_precomputed_estimates: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve predictive quantiles for v3-published years, or legacy aggregates for pre-v3 years."""
+    if has_v3_precomputed_estimates:
+        return await _load_precomputed_estimated_mode(session, profile=profile, year=year, mode=mode, identity=identity)
+    cohort = _estimated_quality_cohort(profile, year, mode, identity)
+    if cohort is None:
+        return None
+    score = await _load_estimated_score_row(session, cohort)
+    if score is None:
+        return None
+    domain_payloads = await _load_estimated_domain_payloads(session, cohort, score.peer_count)
+    return _build_quality_mode_payload(
+        _estimated_quality_score_map(profile, cohort, score, domain_payloads),
+        domain_payloads,
+        cohort_context=_estimated_quality_cohort_context(profile, cohort, score.peer_count),
+    )
+
+
 async def _load_estimated_quality_modes(
     session,
     *,
@@ -3878,47 +3972,21 @@ async def _load_estimated_quality_modes(
     taxonomy_code_override: str | None = None,
     specialty_key_override: str | None = None,
 ) -> dict[str, dict[str, Any] | None]:
-    """Load estimated quality scores for the profile's eligible benchmark modes."""
-
+    """Load estimated quality scores via O(1) precomputed peer_target quantiles with legacy fallback."""
     scores_by_benchmark_mode: dict[str, dict[str, Any] | None] = dict.fromkeys(QUALITY_BENCHMARK_MODE_ORDER)
     candidate_modes = _estimated_benchmark_modes_for_profile(profile, benchmark_mode=benchmark_mode)
     if not candidate_modes:
         return scores_by_benchmark_mode
-    identity = _estimated_quality_identity(
-        profile,
-        taxonomy_code_override,
-        specialty_key_override,
-    )
+    identity = _estimated_quality_identity(profile, taxonomy_code_override, specialty_key_override)
+    has_v3_precomputed_estimates = await _has_populated_v3_precomputed_estimates(session, year)
     for mode in candidate_modes:
-        cohort = _estimated_quality_cohort(
-            profile,
-            year,
-            mode,
-            identity,
-        )
-        if cohort is None:
-            continue
-        score = await _load_estimated_score_row(session, cohort)
-        if score is None:
-            continue
-        domain_payloads = await _load_estimated_domain_payloads(
+        scores_by_benchmark_mode[mode] = await _load_estimated_mode_with_fallback(
             session,
-            cohort,
-            score.peer_count,
-        )
-        scores_by_benchmark_mode[mode] = _build_quality_mode_payload(
-            _estimated_quality_score_map(
-                profile,
-                cohort,
-                score,
-                domain_payloads,
-            ),
-            domain_payloads,
-            cohort_context=_estimated_quality_cohort_context(
-                profile,
-                cohort,
-                score.peer_count,
-            ),
+            profile=profile,
+            year=year,
+            mode=mode,
+            identity=identity,
+            has_v3_precomputed_estimates=has_v3_precomputed_estimates,
         )
     return scores_by_benchmark_mode
 
@@ -3946,13 +4014,17 @@ async def _resolve_procedure_override_codes(
             code_context = await _resolve_code_context(session, procedure_code_system, code, expand_codes=False)
         except sanic.exceptions.ServiceUnavailable:
             raise
-        except Exception:
+        except Exception as error:
+            if _is_operational_db_error(error):
+                raise
+            resolved_codes.add(f"unmapped:{code}")
             continue
-        for internal_code in code_context.get("internal_codes", []):
-            resolved_codes.add(str(internal_code))
-    if resolved_codes:
-        return resolved_codes
-    return set(normalized_codes)
+        internal_codes = [str(internal_code) for internal_code in code_context.get("internal_codes", [])]
+        if internal_codes:
+            resolved_codes.update(internal_codes)
+        else:
+            resolved_codes.add(f"unmapped:{code}")
+    return resolved_codes
 
 
 async def _load_provider_qpp_scores(
@@ -3960,31 +4032,41 @@ async def _load_provider_qpp_scores(
     *,
     npi: int,
     year: int,
-) -> tuple[float | None, float | None]:
+) -> dict[str, Any]:
+    """Load QPP scores and optional v3 attribution metadata using legacy-compatible SELECT *."""
+    if not await _is_table_available(session, QUALITY_QPP_TABLE_NAME):
+        return {}
     try:
-        qpp_result = await session.execute(
-            text(
-                f"""
-                SELECT quality_score, cost_score
-                FROM {PRICING_SCHEMA}.{QUALITY_QPP_TABLE_NAME}
-                WHERE npi = :npi AND year = :year
-                LIMIT 1
-                """
-            ),
-            {"npi": npi, "year": year},
-        )
-        qpp_row = qpp_result.first()
+        async with _optional_query_savepoint(session):
+            qpp_result = await session.execute(
+                text(
+                    f"""
+                    SELECT *
+                    FROM {PRICING_SCHEMA}.{QUALITY_QPP_TABLE_NAME}
+                    WHERE npi = :npi AND year = :year
+                    LIMIT 1
+                    """
+                ),
+                {"npi": npi, "year": year},
+            )
+            qpp_row = qpp_result.first()
         if qpp_row is None:
-            return None, None
+            return {}
         qpp_payload = _row_to_dict(qpp_row)
-        return (
-            _as_float(qpp_payload.get("quality_score")),
-            _as_float(qpp_payload.get("cost_score")),
-        )
+        return {
+            "quality_score": _as_float(qpp_payload.get("quality_score")),
+            "cost_score": _as_float(qpp_payload.get("cost_score")),
+            "final_score": _as_float(qpp_payload.get("final_score")),
+            "attribution_type": str(qpp_payload.get("attribution_type") or "").strip().lower() or None,
+            "quality_score_spread": _as_float(qpp_payload.get("quality_score_spread")),
+            "reporting_row_count": _as_int(qpp_payload.get("reporting_row_count")),
+        }
     except sanic.exceptions.ServiceUnavailable:
         raise
-    except Exception:
-        return None, None
+    except Exception as error:
+        if not _is_missing_schema_object_error(error):
+            raise
+        return {}
 
 
 async def _load_provider_rx_totals(
@@ -3993,19 +4075,24 @@ async def _load_provider_rx_totals(
     npi: int,
     year: int,
 ) -> tuple[float, float]:
+    if not await _is_table_available(session, provider_prescription_table.name):
+        return 0.0, 0.0
     try:
-        rx_result = await session.execute(
-            select(
-                func.coalesce(func.sum(provider_prescription_table.c.total_claims), 0.0).label("total_rx_claims"),
-                func.coalesce(func.sum(provider_prescription_table.c.total_benes), 0.0).label("total_rx_beneficiaries"),
-            ).where(
-                and_(
-                    provider_prescription_table.c.npi == npi,
-                    provider_prescription_table.c.year == year,
-                )
-            ),
-        )
-        rx_row = rx_result.first()
+        async with _optional_query_savepoint(session):
+            rx_result = await session.execute(
+                select(
+                    func.coalesce(func.sum(provider_prescription_table.c.total_claims), 0.0).label("total_rx_claims"),
+                    func.coalesce(func.sum(provider_prescription_table.c.total_benes), 0.0).label(
+                        "total_rx_beneficiaries"
+                    ),
+                ).where(
+                    and_(
+                        provider_prescription_table.c.npi == npi,
+                        provider_prescription_table.c.year == year,
+                    )
+                ),
+            )
+            rx_row = rx_result.first()
         if rx_row is None:
             return 0.0, 0.0
         rx_payload = _row_to_dict(rx_row)
@@ -4015,78 +4102,63 @@ async def _load_provider_rx_totals(
         )
     except sanic.exceptions.ServiceUnavailable:
         raise
-    except Exception:
+    except Exception as error:
+        if not _is_missing_schema_object_error(error):
+            raise
         return 0.0, 0.0
 
 
 async def _load_provider_svi(session, *, zip5: str | None, year: int) -> float:
     if not zip5:
         return PROVIDER_QUALITY_DEFAULT_SVI
+    if not await _is_table_available(session, QUALITY_SVI_TABLE_NAME):
+        return PROVIDER_QUALITY_DEFAULT_SVI
     try:
-        svi_result = await session.execute(
-            text(
-                f"""
-                SELECT svi_overall
-                FROM {PRICING_SCHEMA}.{QUALITY_SVI_TABLE_NAME}
-                WHERE zcta = :zcta AND year = :year
-                LIMIT 1
-                """
-            ),
-            {"zcta": zip5, "year": year},
-        )
-        svi_value = _as_float(svi_result.scalar())
-        if svi_value is not None:
-            return min(1.0, max(0.0, svi_value))
+        async with _optional_query_savepoint(session):
+            svi_result = await session.execute(
+                text(
+                    f"""
+                    SELECT svi_overall
+                    FROM {PRICING_SCHEMA}.{QUALITY_SVI_TABLE_NAME}
+                    WHERE zcta = :zcta
+                    ORDER BY CASE WHEN year = :year THEN 0 ELSE 1 END, year DESC
+                    LIMIT 1
+                    """
+                ),
+                {"zcta": zip5, "year": year},
+            )
+            svi_value = svi_result.scalar()
+        sanitized = sanitize_svi_score(svi_value)
+        return sanitized if sanitized is not None else PROVIDER_QUALITY_DEFAULT_SVI
     except sanic.exceptions.ServiceUnavailable:
         raise
-    except Exception:
+    except Exception as error:
+        if not _is_missing_schema_object_error(error):
+            raise
         return PROVIDER_QUALITY_DEFAULT_SVI
-    return PROVIDER_QUALITY_DEFAULT_SVI
 
 
 async def _load_provider_quality_observed(session, *, npi: int, year: int) -> dict[str, Any] | None:
-    """Load observed utilization, cost, prescription, and QPP measures for a provider and year."""
-    provider_result = await session.execute(
-        select(provider_table).where(and_(provider_table.c.npi == npi, provider_table.c.year == year))
+    """Load observed v3.0 quality features and QPP metadata for a provider and year."""
+    return await load_provider_quality_observed_v3(
+        session,
+        ObservedQualityRequest(
+            schema=PRICING_SCHEMA,
+            feature_table=QUALITY_FEATURE_TABLE_NAME,
+            provider_table=provider_table,
+            npi=npi,
+            year=year,
+            qpp_table=QUALITY_QPP_TABLE_NAME,
+        ),
+        {
+            "is_table_available": _is_table_available,
+            "load_qpp_scores": _load_provider_qpp_scores,
+            "load_rx_totals": _load_provider_rx_totals,
+            "row_to_dict": _row_to_dict,
+            "parse_specialty": _parse_specialty_key,
+            "as_bool": _as_bool,
+        },
     )
-    provider_row = provider_result.first()
-    if provider_row is None:
-        return None
-    provider_payload = _row_to_dict(provider_row)
-
-    total_services = _as_float(provider_payload.get("total_services")) or 0.0
-    total_beneficiaries = _as_float(provider_payload.get("total_beneficiaries")) or 0.0
-    total_allowed_amount = _as_float(provider_payload.get("total_allowed_amount")) or 0.0
-    state_key = str(provider_payload.get("state") or "").strip().upper() or None
-    zip5 = str(provider_payload.get("zip5") or "").strip() or None
-    qpp_quality_score, qpp_cost_score = await _load_provider_qpp_scores(session, npi=npi, year=year)
-    total_rx_claims, total_rx_beneficiaries = await _load_provider_rx_totals(session, npi=npi, year=year)
-    svi_overall = await _load_provider_svi(session, zip5=zip5, year=year)
-
-    utilization_rate = total_services / total_beneficiaries if total_beneficiaries > 0 else None
-    svi_adjustment = 1.0 + 0.2 * (svi_overall - 0.5)
-    if svi_adjustment == 0:
-        svi_adjustment = 1.0
-    utilization_adjusted = (utilization_rate / svi_adjustment) if utilization_rate is not None else None
-    cost_adjusted = total_allowed_amount / svi_adjustment
-    rx_claim_rate = (total_rx_claims / total_rx_beneficiaries) if total_rx_beneficiaries > 0 else None
-
-    return {
-        "npi": npi,
-        "year": year,
-        "state_key": state_key,
-        "zip5": zip5,
-        "total_services": total_services,
-        "total_beneficiaries": total_beneficiaries,
-        "total_allowed_amount": total_allowed_amount,
-        "total_rx_claims": total_rx_claims,
-        "total_rx_beneficiaries": total_rx_beneficiaries,
-        "utilization_adjusted": utilization_adjusted,
-        "cost_adjusted": cost_adjusted,
-        "qpp_quality_score": qpp_quality_score,
-        "qpp_cost_score": qpp_cost_score,
-        "rx_claim_rate": rx_claim_rate,
-    }
 
 
 def _quality_peer_target_query_context(
@@ -4122,21 +4194,7 @@ def _quality_peer_target_query_context(
     )
 
     select_sql = f"""
-        SELECT
-            year,
-            benchmark_mode,
-            geography_scope,
-            geography_value,
-            cohort_level,
-            specialty_key,
-            taxonomy_code,
-            procedure_bucket,
-            peer_n,
-            target_appropriateness,
-            target_cost,
-            target_effectiveness,
-            target_qpp_cost,
-            target_rx_appropriateness
+        SELECT *
         FROM {PRICING_SCHEMA}.{QUALITY_PEER_TARGET_TABLE_NAME}
         WHERE year = :year
           AND benchmark_mode IN ({mode_placeholders})
@@ -4153,6 +4211,8 @@ async def _load_quality_peer_targets(
     zip5: str | None = None,
 ) -> list[dict[str, Any]]:
     """Load quality peer targets for the requested benchmark modes and geographic scopes."""
+    if not await _is_table_available(session, QUALITY_PEER_TARGET_TABLE_NAME):
+        return []
     select_sql, parameter_map, state_enabled, zip_enabled = _quality_peer_target_query_context(
         year=year,
         benchmark_modes=benchmark_modes,
@@ -4162,20 +4222,23 @@ async def _load_quality_peer_targets(
     fast_query, scoped_fallback_query = _quality_peer_target_query_variants(select_sql, state_enabled, zip_enabled)
 
     try:
-        peer_target_query_result = await session.execute(text(fast_query), parameter_map)
-        peer_target_rows = [_row_to_dict(peer_target_row) for peer_target_row in peer_target_query_result]
-        if peer_target_rows:
-            return peer_target_rows
-        # Safety fallback for unexpected geography-key formats.
-        fallback_result = await session.execute(text(scoped_fallback_query), parameter_map)
-        fallback_rows = [_row_to_dict(peer_target_row) for peer_target_row in fallback_result]
-        if fallback_rows:
-            return fallback_rows
-        fallback_result = await session.execute(text(select_sql), parameter_map)
-        return [_row_to_dict(peer_target_row) for peer_target_row in fallback_result]
+        async with _optional_query_savepoint(session):
+            peer_target_query_result = await session.execute(text(fast_query), parameter_map)
+            peer_target_rows = [_row_to_dict(peer_target_row) for peer_target_row in peer_target_query_result]
+            if peer_target_rows:
+                return peer_target_rows
+            # Safety fallback for unexpected geography-key formats.
+            fallback_result = await session.execute(text(scoped_fallback_query), parameter_map)
+            fallback_rows = [_row_to_dict(peer_target_row) for peer_target_row in fallback_result]
+            if fallback_rows:
+                return fallback_rows
+            fallback_result = await session.execute(text(select_sql), parameter_map)
+            return [_row_to_dict(peer_target_row) for peer_target_row in fallback_result]
     except sanic.exceptions.ServiceUnavailable:
         raise
-    except Exception:
+    except Exception as error:
+        if not _is_missing_schema_object_error(error):
+            raise
         return []
 
 
@@ -4204,8 +4267,9 @@ def _live_candidate_context(
         selected_specialty_raw = _pick_first_from_lowered(payload_lower, "specialty_key", "specialty")
         selected_taxonomy_raw = _pick_first_from_lowered(payload_lower, "taxonomy_code", "taxonomy")
         selected_specialty_key = _parse_specialty_key(selected_specialty_raw) or specialty_key
-        if selected_taxonomy_raw not in (None, ""):
-            selected_taxonomy_code = str(selected_taxonomy_raw).strip().upper()
+        selected_taxonomy_code = _normalize_generic_taxonomy(selected_taxonomy_raw) or (
+            None if str(selected_candidate.get("cohort_level") or "").upper() == "L2" else taxonomy_code
+        )
         selected_procedure_bucket = selected_candidate.get("procedure_bucket")
         selected_peer_count = _as_int(selected_candidate.get("peer_count"))
         selected_geography = selected_candidate.get("selected_geography")
@@ -4225,122 +4289,17 @@ def _live_candidate_context(
     }
 
 
-def _live_measures_by_domain(
-    observed_data: dict[str, Any],
-    target_values_by_name: dict[str, float | None],
-) -> dict[str, list[dict[str, Any]]]:
-    """Build the live measures grouped by score domain."""
-
-    evidence_n_claims = max(
-        _as_float(observed_data.get("total_services")) or 0.0,
-        _as_float(observed_data.get("total_beneficiaries")) or 0.0,
-        1.0,
-    )
-    evidence_n_rx = max(
-        _as_float(observed_data.get("total_rx_claims")) or 0.0,
-        _as_float(observed_data.get("total_rx_beneficiaries")) or 0.0,
-        1.0,
-    )
-    return {
-        "appropriateness": [
-            _compute_live_measure(
-                observed=_as_float(observed_data.get("utilization_adjusted")),
-                peer_target=target_values_by_name.get("target_appropriateness"),
-                evidence_n=evidence_n_claims,
-                reverse_ratio=False,
-            ),
-            _compute_live_measure(
-                observed=_as_float(observed_data.get("rx_claim_rate")),
-                peer_target=target_values_by_name.get("target_rx_appropriateness"),
-                evidence_n=evidence_n_rx,
-                reverse_ratio=False,
-            ),
-        ],
-        "effectiveness": [
-            _compute_live_measure(
-                observed=_as_float(observed_data.get("qpp_quality_score")),
-                peer_target=target_values_by_name.get("target_effectiveness"),
-                evidence_n=evidence_n_claims,
-                reverse_ratio=True,
-            ),
-        ],
-        "cost": [
-            _compute_live_measure(
-                observed=_as_float(observed_data.get("qpp_cost_score")),
-                peer_target=target_values_by_name.get("target_qpp_cost"),
-                evidence_n=evidence_n_claims,
-                reverse_ratio=True,
-            ),
-            _compute_live_measure(
-                observed=_as_float(observed_data.get("cost_adjusted")),
-                peer_target=target_values_by_name.get("target_cost"),
-                evidence_n=evidence_n_claims,
-                reverse_ratio=False,
-            ),
-        ],
-    }
-
-
-def _combined_live_ratio(
-    appropriateness: float,
-    effectiveness: float,
-    cost: float,
-) -> float:
-    clinical = math.sqrt(max(appropriateness, 0.0001) * max(effectiveness, 0.0001))
-    return math.exp(0.5 * math.log(max(clinical, 0.0001)) + 0.5 * math.log(max(cost, 0.0001)))
-
-
-def _live_domain_ratio(
-    domains_payload: dict[str, Any],
-    domain: str,
-    *keys: str,
-) -> float:
-    ratio_value: Any = domains_payload[domain]
-    for key in keys:
-        ratio_value = ratio_value[key]
-    return _as_float(ratio_value) or 1.0
-
-
-def _live_overall_ratios(domains_payload: dict[str, Any]) -> dict[str, float]:
-    """Combine the three score domains into overall point and interval ratios."""
-
-    def _combined(*keys: str) -> float:
-        return _combined_live_ratio(
-            _live_domain_ratio(domains_payload, "appropriateness", *keys),
-            _live_domain_ratio(domains_payload, "effectiveness", *keys),
-            _live_domain_ratio(domains_payload, "cost", *keys),
-        )
-
-    return {
-        "risk_ratio_point": _combined("risk_ratio_point"),
-        "ci75_low": _combined("ci_75", "low"),
-        "ci75_high": _combined("ci_75", "high"),
-        "ci90_low": _combined("ci_90", "low"),
-        "ci90_high": _combined("ci_90", "high"),
-    }
-
-
 def _live_tier_evidence(overall_ratios: dict[str, float]) -> dict[str, Any]:
-    rr_overall = overall_ratios["risk_ratio_point"]
-    is_low_score = rr_overall >= 1.12
-    is_low_confidence = overall_ratios["ci90_low"] >= 1.08
-    is_high_score = rr_overall <= 0.88
-    is_high_confidence = overall_ratios["ci75_high"] < 1.0
-    if is_low_score and is_low_confidence:
-        tier = "low"
-    elif is_high_score and is_high_confidence:
-        tier = "high"
-    else:
-        tier = "acceptable"
-    is_borderline = (int(is_low_score) + int(is_low_confidence)) == 1
-    return {
-        "tier": tier,
-        "borderline_status": is_borderline,
-        "low_score_threshold_failed": is_low_score,
-        "low_confidence_threshold_failed": is_low_confidence,
-        "high_score_threshold_passed": is_high_score,
-        "high_confidence_threshold_passed": is_high_confidence,
-    }
+    ci90_high = overall_ratios.get("ci90_high")
+    if ci90_high is None:
+        ci90_high = overall_ratios.get("ci75_high")
+    confidence = overall_ratios.get("confidence_0_100")
+    return evaluate_tier_v3(
+        _as_float(overall_ratios.get("risk_ratio_point")),
+        _as_float(overall_ratios.get("ci90_low")),
+        _as_float(ci90_high),
+        _as_float(confidence) if confidence is not None else 100.0,
+    )
 
 
 def _live_score_method(has_claims: bool, has_qpp: bool, has_rx: bool) -> str:
@@ -4361,100 +4320,6 @@ def _live_confidence_band(confidence_0_100: float) -> str:
     return "none"
 
 
-def _live_evidence_confidence(
-    observed_data: dict[str, Any],
-    cohort_context: dict[str, Any],
-) -> dict[str, Any]:
-    has_claims = (_as_float(observed_data.get("total_services")) or 0.0) > 0 or (
-        _as_float(observed_data.get("total_beneficiaries")) or 0.0
-    ) > 0
-    has_qpp = (
-        _as_float(observed_data.get("qpp_quality_score")) is not None
-        or _as_float(observed_data.get("qpp_cost_score")) is not None
-    )
-    has_rx = (_as_float(observed_data.get("total_rx_claims")) or 0.0) > 0
-    selected_peer_count = _as_int(cohort_context.get("peer_count"))
-    data_coverage_0_100 = min(
-        100.0,
-        (
-            (40.0 if has_claims else 0.0)
-            + (25.0 if has_qpp else 0.0)
-            + (15.0 if has_rx else 0.0)
-            + (10.0 if selected_peer_count and selected_peer_count >= 30 else 0.0)
-            + (10.0 if observed_data.get("zip5") or observed_data.get("state_key") else 0.0)
-        ),
-    )
-    confidence_0_100 = min(
-        100.0,
-        (
-            (35.0 if has_claims else 0.0)
-            + (20.0 if has_qpp else 0.0)
-            + (10.0 if has_rx else 0.0)
-            + (
-                10.0
-                if selected_peer_count and selected_peer_count >= 100
-                else 5.0
-                if selected_peer_count and selected_peer_count >= 30
-                else 0.0
-            )
-            + (5.0 if observed_data.get("zip5") else 0.0)
-            + (5.0 if observed_data.get("state_key") else 0.0)
-        ),
-    )
-    return {
-        "score_method": _live_score_method(has_claims, has_qpp, has_rx),
-        "cost_source": "direct" if has_claims else "peer_estimated",
-        "confidence_0_100": confidence_0_100,
-        "confidence_band": _live_confidence_band(confidence_0_100),
-        "data_coverage_0_100": data_coverage_0_100,
-        "has_claims": has_claims,
-        "has_qpp": has_qpp,
-        "has_rx": has_rx,
-    }
-
-
-def _live_score_payload(
-    benchmark_mode: str,
-    observed_data: dict[str, Any],
-    domains_payload: dict[str, Any],
-    overall_ratios: dict[str, float],
-    cohort_context: dict[str, Any],
-    evidence_by_field: dict[str, Any],
-) -> dict[str, Any]:
-    quality_score_by_field = {
-        "model_version": PROVIDER_QUALITY_MODEL_VERSION,
-        "benchmark_mode": benchmark_mode,
-        "tier": evidence_by_field["tier"],
-        "borderline_status": evidence_by_field["borderline_status"],
-        "score_0_100": _score_from_risk_ratio(overall_ratios["risk_ratio_point"]),
-        "estimated_cost_level": _estimated_cost_level_from_risk_ratio(
-            _live_domain_ratio(domains_payload, "cost", "risk_ratio_point")
-        ),
-        **overall_ratios,
-        "low_score_threshold_failed": evidence_by_field["low_score_threshold_failed"],
-        "low_confidence_threshold_failed": evidence_by_field["low_confidence_threshold_failed"],
-        "high_score_threshold_passed": evidence_by_field["high_score_threshold_passed"],
-        "high_confidence_threshold_passed": evidence_by_field["high_confidence_threshold_passed"],
-        "score_method": evidence_by_field["score_method"],
-        "cost_source": evidence_by_field["cost_source"],
-        "confidence_0_100": evidence_by_field["confidence_0_100"],
-        "confidence_band": evidence_by_field["confidence_band"],
-        "data_coverage_0_100": evidence_by_field["data_coverage_0_100"],
-        "provider_class": observed_data.get("provider_class"),
-        "location_source": observed_data.get("location_source"),
-        "has_claims": evidence_by_field["has_claims"],
-        "has_qpp": evidence_by_field["has_qpp"],
-        "has_rx": evidence_by_field["has_rx"],
-        "has_enrollment": observed_data.get("has_enrollment"),
-        "has_medicare_claims": observed_data.get("has_medicare_claims"),
-    }
-    return _build_quality_mode_payload(
-        quality_score_by_field,
-        domains_payload,
-        cohort_context=cohort_context,
-    )
-
-
 def _build_live_mode_payload_for_candidate(
     *,
     benchmark_mode: str,
@@ -4463,34 +4328,21 @@ def _build_live_mode_payload_for_candidate(
     taxonomy_code: str | None,
     procedure_match_threshold: float,
     selected_candidate: dict[str, Any] | None,
+    qpp_candidate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a live quality-score payload from observed measures and a selected peer target."""
-    candidate_context = _live_candidate_context(
-        selected_candidate,
-        specialty_key,
-        taxonomy_code,
-        procedure_match_threshold,
-    )
-    measures_by_domain = _live_measures_by_domain(
-        observed_data,
-        candidate_context["target_values_by_name"],
-    )
-    domains_payload = _empty_domain_payloads_by_name()
-    for domain, measures in measures_by_domain.items():
-        domains_payload[domain] = _aggregate_domain(measures)
-    overall_ratios = _live_overall_ratios(domains_payload)
-    cohort_context = candidate_context["cohort_context"]
-    evidence_by_field = {
-        **_live_tier_evidence(overall_ratios),
-        **_live_evidence_confidence(observed_data, cohort_context),
-    }
-    return _live_score_payload(
-        benchmark_mode,
-        observed_data,
-        domains_payload,
-        overall_ratios,
-        cohort_context,
-        evidence_by_field,
+    """Build a live v3.0 quality-score payload for one explicit candidate."""
+    candidate_list = [candidate for candidate in (selected_candidate, qpp_candidate) if candidate is not None]
+    return score_live_candidates_v3(
+        LiveScoreRequest(
+            benchmark_mode=benchmark_mode,
+            observed_by_field=observed_data,
+            candidates=candidate_list,
+            specialty_key=specialty_key,
+            taxonomy_code=taxonomy_code,
+            procedure_match_threshold=procedure_match_threshold,
+            build_candidate_context=_live_candidate_context,
+            build_mode_payload=_build_quality_mode_payload,
+        )
     )
 
 
@@ -4504,23 +4356,37 @@ def _build_live_mode_payload(
     requested_procedure_codes: set[str],
     procedure_match_threshold: float,
 ) -> dict[str, Any]:
-    selected_candidate = _select_peer_target_candidate(
+    effective_specialty = specialty_key or observed_data.get("feature_specialty_key")
+    effective_taxonomy = taxonomy_code or observed_data.get("feature_taxonomy_code")
+    candidates = _collect_peer_target_candidates(
         peer_target_rows,
         benchmark_mode=benchmark_mode,
         state_key=observed_data.get("state_key"),
         zip5=observed_data.get("zip5"),
-        specialty_key=specialty_key,
-        taxonomy_code=taxonomy_code,
+        specialty_key=effective_specialty,
+        taxonomy_code=effective_taxonomy,
         requested_procedure_codes=requested_procedure_codes,
-        procedure_match_threshold=procedure_match_threshold,
+        provider_class=observed_data.get("provider_class"),
     )
-    return _build_live_mode_payload_for_candidate(
-        benchmark_mode=benchmark_mode,
-        observed_data=observed_data,
-        specialty_key=specialty_key,
-        taxonomy_code=taxonomy_code,
-        procedure_match_threshold=procedure_match_threshold,
-        selected_candidate=selected_candidate,
+    matching_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate["specialty_match"]
+        and candidate["taxonomy_match"]
+        and (not requested_procedure_codes or float(candidate["procedure_match_ratio"]) > 0.0)
+        and float(candidate["procedure_match_ratio"]) >= procedure_match_threshold
+    ]
+    return score_live_candidates_v3(
+        LiveScoreRequest(
+            benchmark_mode=benchmark_mode,
+            observed_by_field=observed_data,
+            candidates=matching_candidates,
+            specialty_key=effective_specialty,
+            taxonomy_code=effective_taxonomy,
+            procedure_match_threshold=procedure_match_threshold,
+            build_candidate_context=_live_candidate_context,
+            build_mode_payload=_build_quality_mode_payload,
+        )
     )
 
 
@@ -4557,6 +4423,10 @@ def _build_live_variant_payload(
 
 def _is_live_mode_payload_available(payload: dict[str, Any] | None) -> bool:
     if not isinstance(payload, dict):
+        return False
+    if payload.get("score_0_100") is None:
+        return False
+    if str(payload.get("score_method") or "").strip().lower() == "unavailable":
         return False
     context = payload.get("cohort_context")
     if not isinstance(context, dict):
@@ -7929,8 +7799,9 @@ async def _pricing_provider_list_query(session, year, where_clause, benchmark_mo
             .where(where_clause)
             .order_by(
                 tier_rank.asc(),
-                quality_score_table.c.score_0_100.desc(),
-                provider_table.c.total_allowed_amount.desc(),
+                quality_score_table.c.score_0_100.desc().nulls_last(),
+                quality_score_table.c.confidence_0_100.desc().nulls_last(),
+                provider_table.c.npi.asc(),
             )
         )
     else:
@@ -8158,10 +8029,13 @@ async def get_pricing_provider_score(request, npi: str):
         *,
         year_used: int,
         year_source_value: str,
+        allow_estimated_fallback: bool = True,
     ):
         """Return a fallback provider quality response for the selected year and benchmark mode."""
         profile = await _load_provider_quality_profile(session, npi=provider_npi, year=year_used)
         reasons = _provider_quality_unavailable_reasons(profile, benchmark_mode=benchmark_mode)
+        if not allow_estimated_fallback:
+            reasons.append("procedure_match_threshold_unmet")
         scores_by_benchmark_mode: dict[str, dict[str, Any] | None] = {
             mode: None for mode in QUALITY_BENCHMARK_MODE_ORDER
         }
@@ -8177,7 +8051,9 @@ async def get_pricing_provider_score(request, npi: str):
                 )
             except sanic.exceptions.ServiceUnavailable:
                 raise
-            except Exception:
+            except Exception as error:
+                if _is_operational_db_error(error):
+                    raise
                 scores_by_benchmark_mode = {mode: None for mode in QUALITY_BENCHMARK_MODE_ORDER}
             available_modes = [
                 mode for mode in QUALITY_BENCHMARK_MODE_ORDER if scores_by_benchmark_mode.get(mode) is not None
@@ -8287,10 +8163,20 @@ async def get_pricing_provider_score(request, npi: str):
 
     override_requested = bool(specialty_key or taxonomy_code or procedure_codes or variants_scope is not None)
     if override_requested:
-        year, year_source = await _resolve_year(session, provider_table, year)
+        if year is None and await _is_table_available(session, QUALITY_SCORE_TABLE_NAME):
+            try:
+                year, year_source = await _resolve_quality_year(session, year)
+            except sanic.exceptions.NotFound:
+                year, year_source = await _resolve_year(session, provider_table, year)
+        else:
+            year, year_source = await _resolve_year(session, provider_table, year)
         observed_data = await _load_provider_quality_observed(session, npi=provider_npi, year=year)
         if observed_data is None:
-            return await _fallback_response(year_used=year, year_source_value=year_source)
+            return await _fallback_response(
+                year_used=year,
+                year_source_value=year_source,
+                allow_estimated_fallback=not bool(procedure_codes),
+            )
 
         requested_procedure_codes = await _resolve_procedure_override_codes(
             session,
@@ -8327,11 +8213,13 @@ async def get_pricing_provider_score(request, npi: str):
                 provider_specialty_key, provider_taxonomy_code, provider_procedure_codes = (
                     _variant_scope_inputs_from_mode_payload(
                         mode_payload,
-                        fallback_specialty_key=specialty_key,
-                        fallback_taxonomy_code=taxonomy_code,
+                        fallback_specialty_key=specialty_key or observed_data.get("feature_specialty_key"),
+                        fallback_taxonomy_code=taxonomy_code or observed_data.get("feature_taxonomy_code"),
                         fallback_procedure_codes=requested_procedure_codes,
                     )
                 )
+                if procedure_codes:
+                    provider_procedure_codes = set(requested_procedure_codes)
                 mode_candidates = _collect_peer_target_candidates(
                     peer_target_rows,
                     benchmark_mode=mode,
@@ -8340,12 +8228,15 @@ async def get_pricing_provider_score(request, npi: str):
                     specialty_key=provider_specialty_key,
                     taxonomy_code=provider_taxonomy_code,
                     requested_procedure_codes=provider_procedure_codes,
+                    provider_class=observed_data.get("provider_class"),
                 )
                 mode_candidates = _collect_provider_scope_variant_candidates(
                     mode_candidates,
                     provider_specialty_key=provider_specialty_key,
                     provider_taxonomy_code=provider_taxonomy_code,
                     provider_procedure_codes=provider_procedure_codes,
+                    procedure_match_threshold=procedure_match_threshold,
+                    enforce_procedure_threshold=bool(procedure_codes),
                 )
                 variants_by_benchmark_mode[mode] = [
                     _build_live_variant_payload(
@@ -8360,14 +8251,23 @@ async def get_pricing_provider_score(request, npi: str):
                 ]
 
         available_modes = [mode for mode in QUALITY_BENCHMARK_MODE_ORDER if scores_by_benchmark_mode.get(mode)]
+        should_allow_estimated_fallback = not bool(procedure_codes)
         if benchmark_mode is not None:
             selected_mode = benchmark_mode
             selected_payload = scores_by_benchmark_mode.get(selected_mode)
             if selected_payload is None:
-                return await _fallback_response(year_used=year, year_source_value=year_source)
+                return await _fallback_response(
+                    year_used=year,
+                    year_source_value=year_source,
+                    allow_estimated_fallback=should_allow_estimated_fallback,
+                )
         else:
             if not available_modes:
-                return await _fallback_response(year_used=year, year_source_value=year_source)
+                return await _fallback_response(
+                    year_used=year,
+                    year_source_value=year_source,
+                    allow_estimated_fallback=should_allow_estimated_fallback,
+                )
             selected_mode = available_modes[0]
             selected_payload = scores_by_benchmark_mode[selected_mode]
         assert selected_payload is not None
@@ -8404,8 +8304,17 @@ async def get_pricing_provider_score(request, npi: str):
     if not score_rows:
         return await _fallback_response(year_used=year, year_source_value=year_source)
 
+    usable_score_rows = [
+        score_entry
+        for score_entry in score_rows
+        if score_entry.get("score_0_100") is not None
+        and str(score_entry.get("score_method") or "direct").strip().lower() != "unavailable"
+    ]
+    if not usable_score_rows:
+        return await _fallback_response(year_used=year, year_source_value=year_source)
+
     scores_by_mode_raw: dict[str, dict[str, Any]] = {}
-    for score_entry in score_rows:
+    for score_entry in usable_score_rows:
         mode = str(score_entry.get("benchmark_mode") or "").strip().lower()
         if mode in QUALITY_BENCHMARK_MODE_ORDER and mode not in scores_by_mode_raw:
             scores_by_mode_raw[mode] = score_entry
@@ -8414,6 +8323,8 @@ async def get_pricing_provider_score(request, npi: str):
         selected_mode = benchmark_mode
         score_data = scores_by_mode_raw.get(selected_mode)
         if score_data is None:
+            if any(str(entry.get("benchmark_mode") or "").strip().lower() == selected_mode for entry in score_rows):
+                return await _fallback_response(year_used=year, year_source_value=year_source)
             raise sanic.exceptions.NotFound(f"Provider quality score not found for benchmark_mode='{selected_mode}'")
     else:
         selected_mode = None
@@ -8424,7 +8335,7 @@ async def get_pricing_provider_score(request, npi: str):
                 score_data = scores_by_mode_raw[mode]
                 break
         if score_data is None:
-            score_data = score_rows[0]
+            score_data = usable_score_rows[0]
             selected_mode = str(score_data.get("benchmark_mode") or "national")
 
     selected_cohort_context = _cohort_context_from_score_row(

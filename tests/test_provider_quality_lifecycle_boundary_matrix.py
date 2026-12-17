@@ -289,6 +289,7 @@ async def test_finalize_publishes_sharded_degraded_run_and_cleans_workdir(
     )
     monkeypatch.setattr(provider_quality, "PROVIDER_QUALITY_DEFER_STAGE_INDEXES", True)
     monkeypatch.setattr(provider_quality, "PROVIDER_QUALITY_KEEP_WORKDIR", False)
+    monkeypatch.setattr(provider_quality, "PROVIDER_QUALITY_WORKDIR", str(tmp_path))
 
     finalize_result = await provider_quality.provider_quality_finalize(
         {"redis": redis},
@@ -297,9 +298,11 @@ async def test_finalize_publishes_sharded_degraded_run_and_cleans_workdir(
 
     assert finalize_result["run_id"] == "manifest-run"
     assert finalize_result["stage_suffix"] == "manifest-stage"
+    assert finalize_result["published"] is False
     assert not work_dir.exists()
     calls_by_name["materialize_sharded"].assert_awaited_once()
     calls_by_name["indexes"].assert_awaited_once()
+    calls_by_name["publish"].assert_not_awaited()
     assert calls_by_name["metadata"].await_args.kwargs["status"] == "degraded_test"
     calls_by_name["release"].assert_awaited_once_with(
         redis,
@@ -366,18 +369,31 @@ async def test_finalize_retry_releases_global_lock_without_failure_mark(
 
 
 @pytest.mark.asyncio
-async def test_finalize_unsharded_publication_preserves_empty_manifest(monkeypatch) -> None:
+async def test_finalize_unsharded_publication_requires_manifest_and_publishes_with_valid_manifest(monkeypatch) -> None:
     calls_by_name = _patch_finalize_common(monkeypatch)
     monkeypatch.setattr(provider_quality, "PROVIDER_QUALITY_COHORT_ENABLED", False)
     monkeypatch.setattr(provider_quality, "PROVIDER_QUALITY_DEFER_STAGE_INDEXES", False)
 
+    with pytest.raises(RuntimeError, match="Missing provider-quality run manifest"):
+        await provider_quality.provider_quality_finalize(
+            {},
+            {"run_id": "run", "stage_suffix": "stage", "schema": "mrf"},
+        )
+    calls_by_name["publish"].assert_not_awaited()
+    calls_by_name["materialize"].reset_mock()
+
+    monkeypatch.setattr(
+        provider_quality,
+        "_read_manifest",
+        lambda _path: {"run_id": "run", "stage_suffix": "stage", "published_years": [2024]},
+    )
     finalize_result = await provider_quality.provider_quality_finalize(
         {},
-        {"run_id": "run", "stage_suffix": "stage", "schema": "mrf"},
+        {"run_id": "run", "stage_suffix": "stage", "schema": "mrf", "manifest_path": "manifest.json"},
     )
 
     assert finalize_result["ok"] is True
-    calls_by_name["materialize"].assert_awaited_once_with({}, "mrf", "run")
+    calls_by_name["materialize"].assert_awaited_once_with({}, "mrf", "run", reporting_years=(2024,))
     assert calls_by_name["metadata"].await_args.kwargs["status"] == "published"
     calls_by_name["indexes"].assert_not_awaited()
 
@@ -403,9 +419,7 @@ def test_source_policy_and_rx_table_name_boundaries(monkeypatch) -> None:
         )
         == "pricing_provider_quality_rx_agg_stage"
     )
-    assert provider_quality._provider_quality_rx_agg_table({}) == (
-        "pricing_provider_quality_rx_agg"
-    )
+    assert provider_quality._provider_quality_rx_agg_table({}) == ("pricing_provider_quality_rx_agg")
 
 
 @pytest.mark.asyncio
@@ -422,10 +436,7 @@ async def test_rx_aggregate_skips_empty_unavailable_and_existing_cases(
     await provider_quality._ensure_provider_quality_rx_agg_table({}, "mrf", (2024,))
 
     provider_quality.db.scalar.assert_awaited_once()
-    assert any(
-        "ANALYZE" in call.args[0]
-        for call in provider_quality.db.status.await_args_list
-    )
+    assert any("ANALYZE" in call.args[0] for call in provider_quality.db.status.await_args_list)
 
 
 @pytest.mark.asyncio
@@ -435,12 +446,15 @@ async def test_split_source_handles_empty_and_bounded_test_rows(
 ) -> None:
     empty_path = tmp_path / "empty.csv"
     empty_path.write_text("", encoding="utf-8")
-    assert await provider_quality._split_source_into_chunks(
-        "unknown",
-        str(empty_path),
-        tmp_path / "empty-chunks",
-        False,
-    ) == []
+    assert (
+        await provider_quality._split_source_into_chunks(
+            "unknown",
+            str(empty_path),
+            tmp_path / "empty-chunks",
+            False,
+        )
+        == []
+    )
 
     source_path = tmp_path / "source.csv"
     source_path.write_text(

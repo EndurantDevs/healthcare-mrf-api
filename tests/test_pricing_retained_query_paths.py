@@ -59,7 +59,7 @@ async def test_procedure_terminology_normalizes_deduplicates_and_bounds_resoluti
         ([None, " "], "CPT", [], set()),
         (["001", "bad"], pricing.INTERNAL_CODE_SYSTEM, [], {"1"}),
         ([" lower "], "CPT", [2, 3], {"2", "3"}),
-        ([" lower "], "CPT", [], {"LOWER"}),
+        ([" lower "], "CPT", [], {"unmapped:LOWER"}),
     ],
 )
 @pytest.mark.asyncio
@@ -73,7 +73,7 @@ async def test_procedure_overrides_preserve_normalized_fallbacks(monkeypatch, co
 @pytest.mark.asyncio
 async def test_procedure_override_resolution_failure_keeps_requested_code(monkeypatch):
     monkeypatch.setattr(pricing, "_resolve_code_context", AsyncMock(side_effect=RuntimeError("unavailable")))
-    assert await pricing._resolve_procedure_override_codes(FakeSession(), [" a "], "CPT") == {"A"}
+    assert await pricing._resolve_procedure_override_codes(FakeSession(), [" a "], "CPT") == {"unmapped:A"}
 
 
 @pytest.mark.parametrize(
@@ -133,19 +133,22 @@ async def test_column_cache_returns_independent_sets_and_refreshes(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "requested,configured,stored,expected",
+    "requested,configured,stored,expected,expected_queries",
     [
-        (2023, 2024, None, (2023, "request")),
-        (None, 2024, None, (2024, "env")),
-        (None, None, 2022, (2022, "data_max")),
+        (2023, 2024, None, (2023, "request"), 0),
+        (None, 2024, None, (2024, "env"), 1),
+        (None, 2024, 2023, (2023, "env_fallback_max"), 1),
+        (None, None, 2022, (2022, "data_max"), 1),
     ],
 )
 @pytest.mark.asyncio
-async def test_quality_year_precedence_avoids_unnecessary_queries(monkeypatch, requested, configured, stored, expected):
+async def test_quality_year_precedence_avoids_unnecessary_queries(
+    monkeypatch, requested, configured, stored, expected, expected_queries
+):
     monkeypatch.setattr(pricing, "PRICING_DEFAULT_YEAR", configured)
     session = FakeSession([FakeResult(scalar=stored)])
     assert await pricing._resolve_quality_year(session, requested) == expected
-    assert len(session.executions) == (1 if expected[1] == "data_max" else 0)
+    assert len(session.executions) == expected_queries
 
 
 @pytest.mark.asyncio

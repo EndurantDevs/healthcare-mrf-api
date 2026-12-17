@@ -347,10 +347,13 @@ def _patch_materialize_state_machine(monkeypatch, phase: str) -> dict[str, Async
     monkeypatch.setattr(provider_quality, "_ensure_materialize_indexes", calls_by_name["indexes"])
     monkeypatch.setattr(provider_quality, "_enqueue_materialize_phase_shards", calls_by_name["enqueue"])
     monkeypatch.setattr(provider_quality, "_wait_for_materialize_phase_completion", calls_by_name["wait"])
+    monkeypatch.setattr(provider_quality, "_compute_npi_shard_ranges", AsyncMock(return_value={}))
+    monkeypatch.setattr(provider_quality, "_deduplicate_qpp_stage_if_present", AsyncMock())
     monkeypatch.setattr(provider_quality.db, "status", AsyncMock())
     monkeypatch.setattr(provider_quality, "_cohort_sql_phase_1_build_features", lambda _context: "phase-1")
     monkeypatch.setattr(provider_quality, "_cohort_sql_phase_3_procedure_bucket", lambda _context: "phase-3")
-    monkeypatch.setattr(provider_quality, "_cohort_sql_phase_4_peer_targets", lambda _context: "phase-4")
+    monkeypatch.setattr(provider_quality, "_cohort_sql_phase_4_peer_targets", lambda _context: ("phase-4",))
+    monkeypatch.setattr(provider_quality, "_precompute_peer_estimates_sql", lambda _context: "phase-7b")
     return calls_by_name
 
 
@@ -422,11 +425,11 @@ async def test_materialize_state_machine_skips_lsh_without_procedure_bucket(
             manifest={"year": 2024},
         )
 
-    calls_by_name["enqueue"].assert_not_awaited()
+    calls_by_name["enqueue"].assert_awaited_once()
     calls_by_name["set_phase"].assert_awaited_with(
         ANY,
         "run",
-        provider_quality.MAT_PHASE_3_UPDATE_PROCEDURE_BUCKET,
+        provider_quality.MAT_PHASE_4_BUILD_PEER_TARGETS,
         total=0,
     )
 

@@ -8,17 +8,19 @@ from typing import Any, Awaitable, Callable
 from db.models import (
     DoctorClinicianAddress,
     EntityAddressUnified,
+    GeoZipLookup,
     NPIAddress,
     NPIData,
     NPIDataTaxonomy,
     NUCCTaxonomy,
+    PricingProvider,
     PricingProviderPrescription,
+    PricingProviderProcedure,
+    PricingProviderProcedureLocation,
     ProviderEnrichmentSummary,
 )
 from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_BENCHMARK_MODE,
-    PROVIDER_QUALITY_MAX_YEAR,
-    PROVIDER_QUALITY_MIN_YEAR,
     PROVIDER_QUALITY_MODEL_VERSION,
     _benchmark_modes_for_materialization,
 )
@@ -27,7 +29,16 @@ from process.provider_quality_parts.model_helpers import (
     _model_columns,
     _optional_column_pairs,
 )
-from process.provider_quality_parts.table_helpers import _table_columns, _is_table_available
+from process.provider_quality_parts.scoring_math import (
+    LOGISTIC_K,
+    Z_75,
+    Z_90,
+)
+from process.provider_quality_parts.table_helpers import (
+    _is_table_available,
+    _table_columns,
+    _zip_ring_table_name,
+)
 
 
 async def _build_cohort_materialization_context(
@@ -37,7 +48,7 @@ async def _build_cohort_materialization_context(
     table_exists: Callable[[str, str], Awaitable[bool]] = _is_table_available,
     table_columns: Callable[[str, str], Awaitable[set[str]]] = _table_columns,
 ) -> dict[str, Any]:
-    """Build table and column context for cohort materialization."""
+    """Build table and column context for v3.0 cohort materialization."""
     qpp_table = classes["PricingQppProvider"].__tablename__
     svi_table = classes["PricingSviZcta"].__tablename__
     measure_table = classes["PricingProviderQualityMeasure"].__tablename__
@@ -48,6 +59,7 @@ async def _build_cohort_materialization_context(
     peer_target_table = classes["PricingProviderQualityPeerTarget"].__tablename__
     rx_table = PricingProviderPrescription.__tablename__
     rx_agg_table = qpp_table.replace("pricing_qpp_provider_", "pricing_provider_quality_rx_agg_", 1)
+
     rx_table_exists = await table_exists(schema, rx_table)
     rx_agg_table_exists = await table_exists(schema, rx_agg_table)
     npi_table_exists = await table_exists(schema, NPIData.__tablename__)
@@ -57,21 +69,34 @@ async def _build_cohort_materialization_context(
     doctor_clinician_exists = await table_exists(schema, DoctorClinicianAddress.__tablename__)
     unified_address_exists = await table_exists(schema, EntityAddressUnified.__tablename__)
     npi_address_exists = await table_exists(schema, NPIAddress.__tablename__)
+    geo_zip_exists = await table_exists(schema, GeoZipLookup.__tablename__)
+    procedure_table_exists = await table_exists(schema, PricingProviderProcedure.__tablename__)
+    procedure_location_exists = await table_exists(schema, PricingProviderProcedureLocation.__tablename__)
+
+    pricing_provider_columns = (
+        await table_columns(schema, PricingProvider.__tablename__)
+        if await table_exists(schema, PricingProvider.__tablename__)
+        else set()
+    )
+    procedure_table_columns = (
+        await table_columns(schema, PricingProviderProcedure.__tablename__) if procedure_table_exists else set()
+    )
+    procedure_location_columns = (
+        await table_columns(schema, PricingProviderProcedureLocation.__tablename__)
+        if procedure_location_exists
+        else set()
+    )
     unified_address_columns = (
-        await table_columns(schema, EntityAddressUnified.__tablename__)
-        if unified_address_exists
-        else set()
+        await table_columns(schema, EntityAddressUnified.__tablename__) if unified_address_exists else set()
     )
-    nucc_columns = (
-        await table_columns(schema, NUCCTaxonomy.__tablename__)
-        if nucc_table_exists
-        else set()
-    )
+    nucc_columns = await table_columns(schema, NUCCTaxonomy.__tablename__) if nucc_table_exists else set()
+    qpp_stage_columns = _model_columns(classes.get("PricingQppProvider"))
 
     feature_columns = _model_columns(classes.get("PricingProviderQualityFeature"))
     lsh_columns = _model_columns(classes.get("PricingProviderQualityProcedureLSH"))
     peer_target_columns = _model_columns(classes.get("PricingProviderQualityPeerTarget"))
     measure_columns = _model_columns(classes.get("PricingProviderQualityMeasure"))
+    domain_columns = _model_columns(classes.get("PricingProviderQualityDomain"))
     score_columns = _model_columns(classes.get("PricingProviderQualityScore"))
 
     feature_npi_col = _first_existing_column(feature_columns, "npi")
@@ -131,8 +156,20 @@ async def _build_cohort_materialization_context(
             ("taxonomy", "f.taxonomy"),
             ("taxonomy_code", "f.taxonomy"),
             ("classification", "f.classification"),
+            ("taxonomy_classification", "f.classification"),
             ("procedure_count", "f.procedure_count"),
             ("procedure_bucket", "f.procedure_bucket"),
+            ("cost_proc_oe", "f.cost_proc_oe"),
+            ("cost_med_per_bene", "f.cost_med_per_bene"),
+            ("cost_matched_allowed_share", "f.cost_matched_allowed_share"),
+            ("cost_matched_service_share", "f.cost_matched_service_share"),
+            ("cost_summary_coverage", "f.cost_summary_coverage"),
+            ("utilization_day_rate", "f.utilization_day_rate"),
+            ("utilization_raw_day_rate", "f.utilization_raw_day_rate"),
+            ("effective_bene_n", "f.effective_bene_n"),
+            ("bene_avg_risk_score", "f.bene_avg_risk_score"),
+            ("facility_service_share", "f.facility_service_share"),
+            ("dual_eligible_share", "f.dual_eligible_share"),
             ("source", "f.source"),
             ("updated_at", "f.updated_at"),
         ),
@@ -168,14 +205,38 @@ async def _build_cohort_materialization_context(
             ("taxonomy_code", "t.taxonomy"),
             ("classification", "t.classification"),
             ("procedure_bucket", "t.procedure_bucket"),
+            ("provider_class", "t.provider_class"),
+            ("selected_ring", "t.selected_ring"),
             ("peer_n", "t.peer_n"),
             ("peer_count", "t.peer_n"),
             ("provider_count", "t.peer_n"),
+            ("peer_n_appropriateness", "t.peer_n_appropriateness"),
+            ("peer_n_cost", "t.peer_n_cost"),
+            ("peer_n_effectiveness", "t.peer_n_effectiveness"),
             ("target_appropriateness", "t.target_appropriateness"),
             ("target_cost", "t.target_cost"),
             ("target_effectiveness", "t.target_effectiveness"),
             ("target_qpp_cost", "t.target_qpp_cost"),
             ("target_rx_appropriateness", "t.target_rx_appropriateness"),
+            ("target_log_appropriateness_sum", "t.target_log_appropriateness_sum"),
+            ("target_log_appropriateness_sq_sum", "t.target_log_appropriateness_sq_sum"),
+            ("target_log_cost_sum", "t.target_log_cost_sum"),
+            ("target_log_cost_sq_sum", "t.target_log_cost_sq_sum"),
+            ("target_effectiveness_iqr", "t.target_effectiveness_iqr"),
+            ("cov_cost_approp", "t.cov_cost_approp"),
+            ("cost_p01", "t.cost_p01"),
+            ("cost_p99", "t.cost_p99"),
+            ("approp_p01", "t.approp_p01"),
+            ("approp_p99", "t.approp_p99"),
+            ("qpp_q25_0", "t.qpp_q25_0"),
+            ("qpp_q25_1", "t.qpp_q25_1"),
+            ("qpp_q25_2", "t.qpp_q25_2"),
+            ("qpp_q50_0", "t.qpp_q50_0"),
+            ("qpp_q50_1", "t.qpp_q50_1"),
+            ("qpp_q50_2", "t.qpp_q50_2"),
+            ("qpp_q75_0", "t.qpp_q75_0"),
+            ("qpp_q75_1", "t.qpp_q75_1"),
+            ("qpp_q75_2", "t.qpp_q75_2"),
             ("source", "t.source"),
             ("updated_at", "t.updated_at"),
         ),
@@ -192,7 +253,7 @@ async def _build_cohort_materialization_context(
 
     feature_specialty_col = _first_existing_column(feature_columns, "specialty", "specialty_key")
     feature_taxonomy_col = _first_existing_column(feature_columns, "taxonomy", "taxonomy_code")
-    feature_classification_col = _first_existing_column(feature_columns, "classification")
+    feature_classification_col = _first_existing_column(feature_columns, "taxonomy_classification", "classification")
     feature_procedure_bucket_col = _first_existing_column(feature_columns, "procedure_bucket")
     feature_state_col = _first_existing_column(feature_columns, "state")
     feature_zip_col = _first_existing_column(feature_columns, "zip5")
@@ -204,7 +265,7 @@ async def _build_cohort_materialization_context(
     feature_specialty_expr = (
         f"COALESCE(NULLIF(LOWER(BTRIM(COALESCE(f.{feature_specialty_col}, ''))), ''), 'unknown')"
         if feature_specialty_col
-        else "COALESCE(NULLIF(LOWER(BTRIM(COALESCE(p.provider_type, ''))), ''), 'unknown')"
+        else "'unknown'::varchar"
     )
     feature_taxonomy_expr = (
         f"COALESCE(NULLIF(LOWER(BTRIM(COALESCE(f.{feature_taxonomy_col}, ''))), ''), 'unknown')"
@@ -222,15 +283,9 @@ async def _build_cohort_materialization_context(
         else "'bucket:none'::varchar"
     )
     feature_state_expr = (
-        f"COALESCE(NULLIF(UPPER(BTRIM(COALESCE(f.{feature_state_col}, ''))), ''), p.state_key)"
-        if feature_state_col
-        else "p.state_key"
+        f"NULLIF(UPPER(BTRIM(COALESCE(f.{feature_state_col}, ''))), '')" if feature_state_col else "NULL::varchar"
     )
-    feature_zip_expr = (
-        f"COALESCE(NULLIF(BTRIM(COALESCE(f.{feature_zip_col}, '')), ''), p.zip5)"
-        if feature_zip_col
-        else "p.zip5"
-    )
+    feature_zip_expr = f"NULLIF(BTRIM(COALESCE(f.{feature_zip_col}, '')), '')" if feature_zip_col else "NULL::varchar"
     feature_provider_class_expr = (
         f"COALESCE(NULLIF(LOWER(BTRIM(COALESCE(f.{feature_provider_class_col}, ''))), ''), 'unknown')"
         if feature_provider_class_col
@@ -242,45 +297,28 @@ async def _build_cohort_materialization_context(
         else "'claims_pricing'::varchar"
     )
     feature_has_enrollment_expr = (
-        f"COALESCE(f.{feature_has_enrollment_col}, FALSE)"
-        if feature_has_enrollment_col
-        else "FALSE"
+        f"COALESCE(f.{feature_has_enrollment_col}, FALSE)" if feature_has_enrollment_col else "FALSE"
     )
     feature_has_medicare_claims_expr = (
-        f"COALESCE(f.{feature_has_medicare_claims_col}, FALSE)"
-        if feature_has_medicare_claims_col
-        else "FALSE"
+        f"COALESCE(f.{feature_has_medicare_claims_col}, FALSE)" if feature_has_medicare_claims_col else "FALSE"
     )
 
     peer_scope_expr = f"t.{peer_target_geo_scope_col}"
     peer_benchmark_mode_expr = (
-        f"t.{peer_target_benchmark_mode_col}"
-        if peer_target_benchmark_mode_col
-        else "pk.benchmark_mode"
+        f"t.{peer_target_benchmark_mode_col}" if peer_target_benchmark_mode_col else "'national'::varchar"
     )
     peer_geo_value_expr = f"t.{peer_target_geo_value_col}"
     peer_cohort_level_expr = f"t.{peer_target_cohort_level_col}"
     peer_peer_n_expr = f"t.{peer_target_peer_n_col}"
-    peer_specialty_expr = (
-        f"t.{peer_target_specialty_col}"
-        if peer_target_specialty_col
-        else "'unknown'::varchar"
-    )
-    peer_taxonomy_expr = (
-        f"t.{peer_target_taxonomy_col}"
-        if peer_target_taxonomy_col
-        else "'unknown'::varchar"
-    )
+    peer_specialty_expr = f"t.{peer_target_specialty_col}" if peer_target_specialty_col else "'unknown'::varchar"
+    peer_taxonomy_expr = f"t.{peer_target_taxonomy_col}" if peer_target_taxonomy_col else "'unknown'::varchar"
     peer_classification_expr = (
-        f"t.{peer_target_classification_col}"
-        if peer_target_classification_col
-        else "'unknown'::varchar"
+        f"t.{peer_target_classification_col}" if peer_target_classification_col else "'unknown'::varchar"
     )
     peer_procedure_bucket_expr = (
-        f"t.{peer_target_procedure_bucket_col}"
-        if peer_target_procedure_bucket_col
-        else "'bucket:none'::varchar"
+        f"t.{peer_target_procedure_bucket_col}" if peer_target_procedure_bucket_col else "'bucket:none'::varchar"
     )
+
     measure_optional_pairs = _optional_column_pairs(
         measure_columns,
         (
@@ -297,6 +335,10 @@ async def _build_cohort_materialization_context(
             ("cohort_classification", "s.selected_classification"),
             ("cohort_procedure_bucket", "s.selected_procedure_bucket"),
             ("cohort_peer_n", "ROUND(s.selected_peer_n)::int"),
+            ("log_risk_ratio", "s.log_risk_ratio::float8"),
+            ("log_variance", "s.log_variance::float8"),
+            ("shrinkage_reliability", "s.shrinkage_reliability::float8"),
+            ("measure_peer_n", "ROUND(s.measure_peer_n)::int"),
         ),
     )
     measure_insert_columns = [
@@ -324,14 +366,14 @@ async def _build_cohort_materialization_context(
         "s.benchmark_mode",
         "s.measure_id",
         "s.domain",
-        "s.observed_value",
-        "s.target_value",
-        "(1.0 + (s.rr_raw - 1.0) * s.shrink_weight)::float8 AS risk_ratio",
-        "GREATEST(0.01, (1.0 + (s.rr_raw - 1.0) * s.shrink_weight) - 1.15 * s.stderr)::float8 AS ci75_low",
-        "((1.0 + (s.rr_raw - 1.0) * s.shrink_weight) + 1.15 * s.stderr)::float8 AS ci75_high",
-        "GREATEST(0.01, (1.0 + (s.rr_raw - 1.0) * s.shrink_weight) - 1.64 * s.stderr)::float8 AS ci90_low",
-        "((1.0 + (s.rr_raw - 1.0) * s.shrink_weight) + 1.64 * s.stderr)::float8 AS ci90_high",
-        "ROUND(s.evidence_n)::int",
+        "s.observed_value::float8",
+        "s.target_value::float8",
+        "EXP(s.log_risk_ratio)::float8 AS risk_ratio",
+        f"EXP(s.log_risk_ratio - {Z_75} * SQRT(GREATEST(s.log_variance, 1e-6)))::float8 AS ci75_low",
+        f"EXP(s.log_risk_ratio + {Z_75} * SQRT(GREATEST(s.log_variance, 1e-6)))::float8 AS ci75_high",
+        f"EXP(s.log_risk_ratio - {Z_90} * SQRT(GREATEST(s.log_variance, 1e-6)))::float8 AS ci90_low",
+        f"EXP(s.log_risk_ratio + {Z_90} * SQRT(GREATEST(s.log_variance, 1e-6)))::float8 AS ci90_high",
+        "ROUND(GREATEST(COALESCE(s.evidence_n, 1.0), 1.0))::int",
         "s.peer_group",
         "s.direction",
         "s.source",
@@ -342,10 +384,57 @@ async def _build_cohort_materialization_context(
     measure_insert_cols_sql = ",\n            ".join(measure_insert_columns)
     measure_select_cols_sql = ",\n            ".join(measure_select_columns)
 
+    domain_optional_pairs = _optional_column_pairs(
+        domain_columns,
+        (
+            ("log_risk_ratio", "d.log_risk_ratio::float8"),
+            ("log_variance", "d.log_variance::float8"),
+            ("shrinkage_reliability", "d.shrinkage_reliability::float8"),
+        ),
+    )
+    domain_insert_columns = [
+        "npi",
+        "year",
+        "benchmark_mode",
+        "domain",
+        "risk_ratio",
+        "score_0_100",
+        "ci75_low",
+        "ci75_high",
+        "ci90_low",
+        "ci90_high",
+        "evidence_n",
+        "measure_count",
+        "updated_at",
+    ]
+    domain_select_columns = [
+        "d.npi",
+        "d.year",
+        "d.benchmark_mode",
+        "d.domain",
+        "EXP(d.log_risk_ratio)::float8 AS risk_ratio",
+        f"ROUND((100.0 / (1.0 + POWER(EXP(d.log_risk_ratio), {LOGISTIC_K})))::numeric, 2)::float8 AS score_0_100",
+        f"EXP(d.log_risk_ratio - {Z_75} * SQRT(GREATEST(d.log_variance, 1e-6)))::float8 AS ci75_low",
+        f"EXP(d.log_risk_ratio + {Z_75} * SQRT(GREATEST(d.log_variance, 1e-6)))::float8 AS ci75_high",
+        f"EXP(d.log_risk_ratio - {Z_90} * SQRT(GREATEST(d.log_variance, 1e-6)))::float8 AS ci90_low",
+        f"EXP(d.log_risk_ratio + {Z_90} * SQRT(GREATEST(d.log_variance, 1e-6)))::float8 AS ci90_high",
+        "ROUND(GREATEST(COALESCE(d.evidence_n, 1.0), 1.0))::int AS evidence_n",
+        "d.measure_count::int",
+        "NOW() AS updated_at",
+    ]
+    domain_insert_columns.extend(column for column, _ in domain_optional_pairs)
+    domain_select_columns.extend(expr for _, expr in domain_optional_pairs)
+    domain_insert_cols_sql = ",\n            ".join(domain_insert_columns)
+    domain_select_cols_sql = ",\n            ".join(domain_select_columns)
+
     measure_metadata_source_by_alias = {
         "selected_cohort_level": _first_existing_column(measure_columns, "cohort_level", "cohort_tier"),
-        "selected_geography_scope": _first_existing_column(measure_columns, "cohort_geography_scope", "cohort_geo_scope"),
-        "selected_geography_value": _first_existing_column(measure_columns, "cohort_geography_value", "cohort_geo_value"),
+        "selected_geography_scope": _first_existing_column(
+            measure_columns, "cohort_geography_scope", "cohort_geo_scope"
+        ),
+        "selected_geography_value": _first_existing_column(
+            measure_columns, "cohort_geography_value", "cohort_geo_value"
+        ),
         "selected_specialty": _first_existing_column(measure_columns, "cohort_specialty", "cohort_specialty_key"),
         "selected_taxonomy": _first_existing_column(measure_columns, "cohort_taxonomy", "cohort_taxonomy_code"),
         "selected_classification": _first_existing_column(measure_columns, "cohort_classification"),
@@ -353,9 +442,7 @@ async def _build_cohort_materialization_context(
         "selected_peer_n": _first_existing_column(measure_columns, "cohort_peer_n"),
     }
     measure_metadata_source_by_alias = {
-        alias: column
-        for alias, column in measure_metadata_source_by_alias.items()
-        if column
+        alias: column for alias, column in measure_metadata_source_by_alias.items() if column
     }
 
     score_optional_candidates: list[tuple[str, str]] = []
@@ -400,10 +487,16 @@ async def _build_cohort_materialization_context(
         score_optional_candidates.append(("cohort_procedure_bucket", "cm.selected_procedure_bucket"))
     if "selected_peer_n" in measure_metadata_source_by_alias:
         score_optional_candidates.append(("cohort_peer_n", "ROUND(cm.selected_peer_n)::int"))
-    score_optional_pairs = _optional_column_pairs(
-        score_columns,
-        tuple(score_optional_candidates),
+    score_optional_candidates.extend(
+        (
+            ("claims_only_score_0_100", "c.claims_only_score_0_100::float8"),
+            ("claims_only_rr_point", "c.claims_only_rr_point::float8"),
+            ("active_domain_count", "c.active_domain_count::int"),
+            ("qpp_attribution_type", "c.qpp_attribution_type::varchar"),
+            ("qpp_conflict_flag", "c.qpp_conflict_flag::boolean"),
+        )
     )
+    score_optional_pairs = _optional_column_pairs(score_columns, tuple(score_optional_candidates))
 
     score_insert_columns = [
         "npi",
@@ -448,27 +541,26 @@ async def _build_cohort_materialization_context(
         "c.ci75_high::float8",
         "c.ci90_low::float8",
         "c.ci90_high::float8",
-        "ROUND((LEAST(100.0, GREATEST(0.0, 50.0 - 125.0 * (c.rr_overall - 1.0))))::numeric, 2)::float8 AS score_0_100",
+        "c.score_0_100::float8",
         "c.final_tier::varchar AS tier",
-        "((c.low_score_check::int + c.low_confidence_check::int) = 1)::boolean AS borderline_status",
-        "c.low_score_check",
-        "c.low_confidence_check",
-        "c.high_score_check",
-        "c.high_confidence_check",
-        "CASE WHEN c.rr_cost <= 0.80 THEN '$' WHEN c.rr_cost <= 0.90 THEN '$$' "
-        "WHEN c.rr_cost <= 1.10 THEN '$$$' WHEN c.rr_cost <= 1.25 THEN '$$$$' ELSE '$$$$$' END::varchar AS estimated_cost_level",
-        "c.score_method",
-        "c.cost_source",
-        "c.confidence_0_100",
-        "c.confidence_band",
-        "c.data_coverage_0_100",
-        "c.provider_class",
-        "c.location_source",
-        "c.has_claims",
-        "c.has_qpp",
-        "c.has_rx",
-        "c.has_enrollment",
-        "c.has_medicare_claims",
+        "c.borderline_status::boolean",
+        "c.low_score_check::boolean",
+        "c.low_confidence_check::boolean",
+        "c.high_score_check::boolean",
+        "c.high_confidence_check::boolean",
+        "c.estimated_cost_level::varchar",
+        "c.score_method::varchar",
+        "c.cost_source::varchar",
+        "c.confidence_0_100::float8",
+        "c.confidence_band::varchar",
+        "c.data_coverage_0_100::float8",
+        "c.provider_class::varchar",
+        "c.location_source::varchar",
+        "c.has_claims::boolean",
+        "c.has_qpp::boolean",
+        "c.has_rx::boolean",
+        "c.has_enrollment::boolean",
+        "c.has_medicare_claims::boolean",
         "CAST(:run_id AS varchar) AS run_id",
         "NOW() AS updated_at",
     ]
@@ -489,10 +581,7 @@ async def _build_cohort_materialization_context(
                 r.year,
                 COALESCE(r.total_rx_claims, 0.0)::float8 AS total_rx_claims,
                 COALESCE(r.total_rx_beneficiaries, 0.0)::float8 AS total_rx_beneficiaries
-            FROM provider_base b
-            JOIN {schema}.{rx_agg_table} r
-              ON r.npi = b.npi
-             AND r.year = b.year
+            FROM {schema}.{rx_agg_table} r
         ),
         """
     elif rx_table_exists:
@@ -503,10 +592,7 @@ async def _build_cohort_materialization_context(
                 r.year,
                 COALESCE(SUM(COALESCE(r.total_claims, 0.0)), 0.0)::float8 AS total_rx_claims,
                 COALESCE(SUM(COALESCE(r.total_benes, 0.0)), 0.0)::float8 AS total_rx_beneficiaries
-            FROM provider_base b
-            JOIN {schema}.{rx_table} r
-              ON r.npi = b.npi
-             AND r.year = b.year
+            FROM {schema}.{rx_table} r
             GROUP BY r.npi, r.year
         ),
         """
@@ -532,7 +618,12 @@ async def _build_cohort_materialization_context(
         "feature_table": feature_table,
         "lsh_table": lsh_table,
         "peer_target_table": peer_target_table,
+        "zip_ring_table": _zip_ring_table_name(peer_target_table),
         "rx_agg_table": rx_agg_table,
+        "rx_table": rx_table,
+        "rx_agg_table_exists": rx_agg_table_exists,
+        "rx_table_exists": rx_table_exists,
+        "use_npi_range_shard": False,
         "feature_npi_col": feature_npi_col,
         "feature_year_col": feature_year_col,
         "feature_procedure_bucket_col": feature_procedure_bucket_col,
@@ -546,6 +637,16 @@ async def _build_cohort_materialization_context(
         "peer_target_effect_col": peer_target_effect_col,
         "peer_target_qpp_cost_col": peer_target_qpp_cost_col,
         "peer_target_rx_appropr_col": peer_target_rx_appropr_col,
+        "peer_target_has_v3_cols": "target_log_cost_sum" in peer_target_columns,
+        "peer_target_has_loo_bounds": {"cost_p01", "cost_p99", "approp_p01", "approp_p99"}.issubset(
+            peer_target_columns
+        ),
+        "peer_target_has_qpp_order_cols": {"qpp_q50_0", "qpp_q50_1", "qpp_q50_2"}.issubset(peer_target_columns),
+        "peer_target_has_est_cols": "est_rr_point" in peer_target_columns,
+        "feature_has_v3_cols": "cost_med_per_bene" in feature_columns,
+        "qpp_has_attribution_cols": "attribution_type" in qpp_stage_columns,
+        "measure_has_v3_cols": "log_risk_ratio" in measure_columns,
+        "domain_has_v3_cols": "log_risk_ratio" in domain_columns,
         "feature_insert_cols_sql": feature_insert_cols_sql,
         "feature_select_cols_sql": feature_select_cols_sql,
         "lsh_insert_cols_sql": lsh_insert_cols_sql,
@@ -554,6 +655,8 @@ async def _build_cohort_materialization_context(
         "peer_target_select_cols_sql": peer_target_select_cols_sql,
         "measure_insert_cols_sql": measure_insert_cols_sql,
         "measure_select_cols_sql": measure_select_cols_sql,
+        "domain_insert_cols_sql": domain_insert_cols_sql,
+        "domain_select_cols_sql": domain_select_cols_sql,
         "score_insert_cols_sql": score_insert_cols_sql,
         "score_select_cols_sql": score_select_cols_sql,
         "feature_specialty_expr": feature_specialty_expr,
@@ -576,6 +679,7 @@ async def _build_cohort_materialization_context(
         "peer_classification_expr": peer_classification_expr,
         "peer_procedure_bucket_expr": peer_procedure_bucket_expr,
         "provider_rx_cte": provider_rx_cte,
+        "benchmark_modes": benchmark_modes,
         "benchmark_mode_values": benchmark_mode_values,
         "benchmark_mode_list_sql": benchmark_mode_list_sql,
         "measure_meta_sources": measure_metadata_source_by_alias,
@@ -587,6 +691,29 @@ async def _build_cohort_materialization_context(
         "doctor_clinician_exists": doctor_clinician_exists,
         "unified_address_exists": unified_address_exists,
         "npi_address_exists": npi_address_exists,
+        "geo_zip_exists": geo_zip_exists,
+        "procedure_table_exists": procedure_table_exists,
+        "procedure_table_has_reported_code": "reported_code" in procedure_table_columns,
+        "procedure_location_exists": procedure_location_exists,
+        "procedure_location_has_metrics": {
+            "total_services",
+            "total_allowed_amount",
+            "total_beneficiary_day_services",
+        }.issubset(procedure_location_columns),
+        "procedure_location_has_drug_ind": "drug_ind" in procedure_location_columns,
+        "procedure_location_has_reported_code": "reported_code" in procedure_location_columns,
+        "procedure_location_has_std_col": "total_standardized_amount" in procedure_location_columns,
+        "pricing_provider_has_med_cols": {
+            "med_tot_benes",
+            "med_tot_srvcs",
+            "med_tot_allowed_amount",
+            "bene_avg_risk_score",
+        }.issubset(pricing_provider_columns),
+        "pricing_provider_has_std_col": "med_tot_standardized_amount" in pricing_provider_columns,
+        "pricing_provider_has_dual_col": "bene_dual_count" in pricing_provider_columns,
+        "pricing_provider_has_age_lt65_col": "bene_age_lt65_count" in pricing_provider_columns,
+        "pricing_provider_has_drug_col": "drug_tot_allowed_amount" in pricing_provider_columns,
+        "pricing_provider_has_age_col": "bene_avg_age" in pricing_provider_columns,
         "unified_address_has_multi_source_confirmed": "multi_source_confirmed" in unified_address_columns,
         "unified_address_has_source_count": "source_count" in unified_address_columns,
         "unified_address_has_checksum": "checksum" in unified_address_columns,

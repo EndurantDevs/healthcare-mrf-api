@@ -75,7 +75,14 @@ async def test_wait_for_materialize_phase_completion_logs_duration_summary(monke
         provider_quality.MAT_PHASE_7_BUILD_SCORE_SHARDED,
         total=2,
     )
-    redis.store[provider_quality._mat_done_key("run_done")] = "2"
+    from process.provider_quality_parts.state import _is_new_materialize_shard_completion
+
+    await _is_new_materialize_shard_completion(
+        redis, "run_done", "score:0", phase=provider_quality.MAT_PHASE_7_BUILD_SCORE_SHARDED
+    )
+    await _is_new_materialize_shard_completion(
+        redis, "run_done", "score:1", phase=provider_quality.MAT_PHASE_7_BUILD_SCORE_SHARDED
+    )
     redis.store[provider_quality._mat_failed_key("run_done")] = "0"
     await redis.rpush(
         provider_quality._mat_phase_duration_key("run_done", provider_quality.MAT_PHASE_7_BUILD_SCORE_SHARDED),
@@ -228,7 +235,9 @@ async def test_start_source_failure_after_running_mark_fails_the_run(tmp_path, m
     monkeypatch.setattr(provider_quality, "ensure_database", AsyncMock())
     monkeypatch.setattr(provider_quality, "_prepare_tables", AsyncMock(return_value=({}, "mrf")))
     monkeypatch.setattr(
-        provider_quality, "_resolve_sources", lambda **_kwargs: {dataset_key: [{"reporting_year": 2024}]}
+        provider_quality,
+        "_resolve_sources_async",
+        AsyncMock(return_value={dataset_key: [{"reporting_year": 2024}]}),
     )
     monkeypatch.setattr(provider_quality, "_run_dir", lambda *_args: tmp_path)
     monkeypatch.setattr(provider_quality, "_init_run_state", AsyncMock())

@@ -43,6 +43,33 @@ from db.models.plan_release_storage import (
 from db.models.plan_release_storage import (
     PlanReleaseSnapshotPin as PlanReleaseSnapshotPin,
 )
+from db.models.provider_quality import (
+    PricingProviderQualityDomain as PricingProviderQualityDomain,
+)
+from db.models.provider_quality import (
+    PricingProviderQualityFeature as PricingProviderQualityFeature,
+)
+from db.models.provider_quality import (
+    PricingProviderQualityMeasure as PricingProviderQualityMeasure,
+)
+from db.models.provider_quality import (
+    PricingProviderQualityPeerTarget as PricingProviderQualityPeerTarget,
+)
+from db.models.provider_quality import (
+    PricingProviderQualityProcedureLSH as PricingProviderQualityProcedureLSH,
+)
+from db.models.provider_quality import (
+    PricingProviderQualityScore as PricingProviderQualityScore,
+)
+from db.models.provider_quality import (
+    PricingQppProvider as PricingQppProvider,
+)
+from db.models.provider_quality import (
+    PricingQualityRun as PricingQualityRun,
+)
+from db.models.provider_quality import (
+    PricingSviZcta as PricingSviZcta,
+)
 from db.ptg2_v4_attempt_schema import (
     ATTEMPT_FENCE_TABLE,
     ATTEMPT_STAGE_RUN_INDEX,
@@ -4894,6 +4921,7 @@ class PTG2GCCandidate(Base, JSONOutputMixin):
 class PricingProvider(Base, JSONOutputMixin):
     __tablename__ = "pricing_provider"
     __main_table__ = __tablename__
+    __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("provider_key"),
         {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
@@ -4936,6 +4964,15 @@ class PricingProvider(Base, JSONOutputMixin):
     total_allowed_amount = Column(Numeric(scale=2, precision=16, asdecimal=False, decimal_return_scale=None))
     total_submitted_charges = Column(Float)
     total_beneficiaries = Column(Float)
+    med_tot_benes = Column(Float)
+    med_tot_srvcs = Column(Float)
+    med_tot_allowed_amount = Column(Numeric(scale=2, precision=16, asdecimal=False, decimal_return_scale=None))
+    med_tot_standardized_amount = Column(Numeric(scale=2, precision=16, asdecimal=False, decimal_return_scale=None))
+    drug_tot_allowed_amount = Column(Numeric(scale=2, precision=16, asdecimal=False, decimal_return_scale=None))
+    bene_avg_risk_score = Column(Float)
+    bene_avg_age = Column(Float)
+    bene_dual_count = Column(Float)
+    bene_age_lt65_count = Column(Float)
 
 
 class PricingProcedure(Base, JSONOutputMixin):
@@ -5021,6 +5058,7 @@ class PricingProviderProcedure(Base, JSONOutputMixin):
 class PricingProviderProcedureLocation(Base, JSONOutputMixin):
     __tablename__ = "pricing_provider_procedure_location"
     __main_table__ = __tablename__
+    __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("location_key"),
         {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
@@ -5043,6 +5081,14 @@ class PricingProviderProcedureLocation(Base, JSONOutputMixin):
     zip5 = Column(String(5))
     state_fips = Column(String(4))
     country = Column(String)
+    reported_code = Column(String)
+    drug_ind = Column(String(1))
+    total_beneficiaries = Column(Float)
+    total_services = Column(Float)
+    total_beneficiary_day_services = Column(Float)
+    total_allowed_amount = Column(Numeric(scale=2, precision=16, asdecimal=False, decimal_return_scale=None))
+    total_standardized_amount = Column(Numeric(scale=2, precision=16, asdecimal=False, decimal_return_scale=None))
+    total_submitted_charges = Column(Float)
 
 
 class PricingProviderProcedureCostProfile(Base, JSONOutputMixin):
@@ -5356,55 +5402,6 @@ class PricingProviderPrescriptionAutocomplete(Base, JSONOutputMixin):
     source_relation_fingerprint = Column(String(128), nullable=False)
 
 
-class PricingQppProvider(Base, JSONOutputMixin):
-    __tablename__ = "pricing_qpp_provider"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint("npi", "year"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = ["npi", "year"]
-    __my_additional_indexes__ = [
-        {"index_elements": ("year", "npi"), "name": "pricing_qpp_year_npi_idx"},
-        {"index_elements": ("year", "final_score DESC"), "name": "pricing_qpp_year_final_score_desc_idx"},
-        {"index_elements": ("year", "quality_score DESC"), "name": "pricing_qpp_year_quality_score_desc_idx"},
-        {"index_elements": ("year", "cost_score DESC"), "name": "pricing_qpp_year_cost_score_desc_idx"},
-    ]
-
-    npi = Column(BigInteger, nullable=False)
-    year = Column(Integer, nullable=False)
-    quality_score = Column(Float)
-    cost_score = Column(Float)
-    final_score = Column(Float)
-    raw_json_text = Column(TEXT)
-    source = Column(String(128))
-    updated_at = Column(DateTime)
-
-
-class PricingSviZcta(Base, JSONOutputMixin):
-    __tablename__ = "pricing_svi_zcta"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint("zcta", "year"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = ["zcta", "year"]
-    __my_additional_indexes__ = [
-        {"index_elements": ("year", "zcta"), "name": "pricing_svi_year_zcta_idx"},
-        {"index_elements": ("year", "svi_overall"), "name": "pricing_svi_year_overall_idx"},
-    ]
-
-    zcta = Column(String(5), nullable=False)
-    year = Column(Integer, nullable=False)
-    svi_overall = Column(Float)
-    svi_socioeconomic = Column(Float)
-    svi_household = Column(Float)
-    svi_minority = Column(Float)
-    svi_housing = Column(Float)
-    source = Column(String(128))
-    updated_at = Column(DateTime)
-
-
 class PricingPlacesZcta(Base, JSONOutputMixin):
     __tablename__ = "pricing_places_zcta"
     __main_table__ = __tablename__
@@ -5428,42 +5425,6 @@ class PricingPlacesZcta(Base, JSONOutputMixin):
     high_ci = Column(Float)
     data_value_type = Column(String(128))
     source = Column(String(128))
-    updated_at = Column(DateTime)
-
-
-class PricingProviderQualityFeature(Base, JSONOutputMixin):
-    __tablename__ = "pricing_provider_quality_feature"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint("npi", "year"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = ["npi", "year"]
-    __my_additional_indexes__ = [
-        {"index_elements": ("year",), "name": "pricing_quality_feature_year_idx"},
-        {"index_elements": ("year", "state"), "name": "pricing_quality_feature_year_state_idx"},
-        {"index_elements": ("year", "zip5"), "name": "pricing_quality_feature_year_zip5_idx"},
-        {"index_elements": ("year", "provider_class"), "name": "pricing_quality_feature_year_provider_class_idx"},
-        {"index_elements": ("year", "specialty_key"), "name": "pricing_quality_feature_year_specialty_idx"},
-        {"index_elements": ("year", "taxonomy_code"), "name": "pricing_quality_feature_year_taxonomy_code_idx"},
-        {
-            "index_elements": ("year", "taxonomy_classification"),
-            "name": "pricing_quality_feature_year_taxonomy_class_idx",
-        },
-    ]
-
-    npi = Column(BigInteger, nullable=False)
-    year = Column(Integer, nullable=False)
-    zip5 = Column(String(5))
-    state = Column(String(2))
-    provider_class = Column(String(32))
-    location_source = Column(String(64))
-    has_enrollment = Column(Boolean)
-    has_medicare_claims = Column(Boolean)
-    specialty_key = Column(String(128))
-    taxonomy_code = Column(String(32))
-    taxonomy_classification = Column(String)
-    procedure_count = Column(Integer)
     updated_at = Column(DateTime)
 
 
@@ -5516,298 +5477,6 @@ class PricingProcedureTaxonomySignal(Base, JSONOutputMixin):
     total_beneficiaries = Column(Float, nullable=False)
     provider_types = Column(ARRAY(String), nullable=False)
     source_relation_fingerprint = Column(String(128), nullable=False)
-    updated_at = Column(DateTime)
-
-
-class PricingProviderQualityProcedureLSH(Base, JSONOutputMixin):
-    __tablename__ = "pricing_provider_quality_procedure_lsh"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint("npi", "year", "band_no"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = ["npi", "year", "band_no"]
-    __my_additional_indexes__ = [
-        {
-            "index_elements": ("year", "band_no", "band_hash"),
-            "name": "pricing_quality_proc_lsh_year_band_hash_idx",
-        },
-        {"index_elements": ("year", "npi"), "name": "pricing_quality_proc_lsh_year_npi_idx"},
-    ]
-
-    npi = Column(BigInteger, nullable=False)
-    year = Column(Integer, nullable=False)
-    band_no = Column(Integer, nullable=False)
-    band_hash = Column(String(128))
-    updated_at = Column(DateTime)
-
-
-class PricingProviderQualityPeerTarget(Base, JSONOutputMixin):
-    __tablename__ = "pricing_provider_quality_peer_target"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint(
-            "year",
-            "benchmark_mode",
-            "geography_scope",
-            "geography_value",
-            "cohort_level",
-            "specialty_key",
-            "taxonomy_code",
-            "procedure_bucket",
-        ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = [
-        "year",
-        "benchmark_mode",
-        "geography_scope",
-        "geography_value",
-        "cohort_level",
-        "specialty_key",
-        "taxonomy_code",
-        "procedure_bucket",
-    ]
-    __my_additional_indexes__ = []
-
-    year = Column(Integer, nullable=False)
-    benchmark_mode = Column(String(32), nullable=False)
-    geography_scope = Column(String(16), nullable=False)
-    geography_value = Column(String(128), nullable=False)
-    cohort_level = Column(String(32), nullable=False)
-    specialty_key = Column(String(128), nullable=False)
-    taxonomy_code = Column(String(32), nullable=False)
-    procedure_bucket = Column(String(64), nullable=False)
-    peer_n = Column(Integer)
-    target_appropriateness = Column(Float)
-    target_effectiveness = Column(Float)
-    target_cost = Column(Float)
-    target_qpp_cost = Column(Float)
-    target_rx_appropriateness = Column(Float)
-    updated_at = Column(DateTime)
-
-
-class PricingProviderQualityMeasure(Base, JSONOutputMixin):
-    __tablename__ = "pricing_provider_quality_measure"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint("npi", "year", "benchmark_mode", "measure_id", "domain"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = ["npi", "year", "benchmark_mode", "measure_id", "domain"]
-    __my_additional_indexes__ = [
-        {
-            "index_elements": ("year", "benchmark_mode", "domain", "measure_id"),
-            "name": "pricing_quality_measure_year_mode_domain_measure_idx",
-        },
-        {
-            "index_elements": ("year", "benchmark_mode", "npi", "domain"),
-            "name": "pricing_quality_measure_year_mode_npi_domain_idx",
-        },
-        {
-            "index_elements": ("year", "benchmark_mode", "peer_group", "domain"),
-            "name": "pricing_quality_measure_year_mode_peer_domain_idx",
-        },
-        {
-            "index_elements": ("year", "benchmark_mode", "domain", "risk_ratio"),
-            "name": "pricing_quality_measure_year_mode_domain_rr_idx",
-        },
-        {
-            "index_elements": (
-                "year",
-                "benchmark_mode",
-                "cohort_level",
-                "cohort_specialty_key",
-                "cohort_taxonomy_code",
-                "cohort_procedure_bucket",
-            ),
-            "name": "pricing_quality_measure_year_mode_cohort_idx",
-        },
-        {
-            "index_elements": (
-                "year",
-                "benchmark_mode",
-                "npi",
-                "cohort_level",
-                "cohort_specialty_key",
-                "cohort_taxonomy_code",
-                "cohort_procedure_bucket",
-            ),
-            "name": "pricing_quality_measure_year_mode_npi_cohort_idx",
-        },
-    ]
-
-    npi = Column(BigInteger, nullable=False)
-    year = Column(Integer, nullable=False)
-    benchmark_mode = Column(String(32), nullable=False)
-    measure_id = Column(String(128), nullable=False)
-    domain = Column(String(32), nullable=False)
-    observed = Column(Float)
-    target = Column(Float)
-    risk_ratio = Column(Float)
-    ci75_low = Column(Float)
-    ci75_high = Column(Float)
-    ci90_low = Column(Float)
-    ci90_high = Column(Float)
-    evidence_n = Column(Integer)
-    peer_group = Column(String(128))
-    cohort_level = Column(String(32))
-    cohort_geography_scope = Column(String(16))
-    cohort_geography_value = Column(String(128))
-    cohort_specialty_key = Column(String(128))
-    cohort_taxonomy_code = Column(String(32))
-    cohort_procedure_bucket = Column(String(64))
-    cohort_peer_n = Column(Integer)
-    direction = Column(String(16))
-    source = Column(String(128))
-    updated_at = Column(DateTime)
-
-
-class PricingProviderQualityDomain(Base, JSONOutputMixin):
-    __tablename__ = "pricing_provider_quality_domain"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint("npi", "year", "benchmark_mode", "domain"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = ["npi", "year", "benchmark_mode", "domain"]
-    __my_additional_indexes__ = [
-        {
-            "index_elements": ("year", "benchmark_mode", "domain", "score_0_100 DESC"),
-            "name": "pricing_quality_domain_year_mode_domain_score_desc_idx",
-        },
-        {
-            "index_elements": ("year", "benchmark_mode", "domain", "risk_ratio"),
-            "name": "pricing_quality_domain_year_mode_domain_rr_idx",
-        },
-    ]
-
-    npi = Column(BigInteger, nullable=False)
-    year = Column(Integer, nullable=False)
-    benchmark_mode = Column(String(32), nullable=False)
-    domain = Column(String(32), nullable=False)
-    risk_ratio = Column(Float)
-    score_0_100 = Column(Float)
-    ci75_low = Column(Float)
-    ci75_high = Column(Float)
-    ci90_low = Column(Float)
-    ci90_high = Column(Float)
-    evidence_n = Column(Integer)
-    measure_count = Column(Integer)
-    updated_at = Column(DateTime)
-
-
-class PricingProviderQualityScore(Base, JSONOutputMixin):
-    __tablename__ = "pricing_provider_quality_score"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint("npi", "year", "benchmark_mode"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = ["npi", "year", "benchmark_mode"]
-    __my_additional_indexes__ = [
-        {
-            "index_elements": ("year", "benchmark_mode", "tier", "score_0_100 DESC"),
-            "name": "pricing_quality_score_year_mode_tier_score_desc_idx",
-        },
-        {
-            "index_elements": ("year", "benchmark_mode", "risk_ratio_point"),
-            "name": "pricing_quality_score_year_mode_rr_idx",
-        },
-        {
-            "index_elements": ("year", "benchmark_mode", "borderline_status"),
-            "name": "pricing_quality_score_year_mode_borderline_idx",
-        },
-        {"index_elements": ("run_id",), "name": "pricing_quality_score_run_id_idx"},
-        {
-            "index_elements": ("year", "benchmark_mode", "model_version"),
-            "name": "pricing_quality_score_year_benchmark_model_idx",
-        },
-        {
-            "index_elements": (
-                "year",
-                "benchmark_mode",
-                "cohort_level",
-                "cohort_specialty_key",
-                "cohort_taxonomy_code",
-                "cohort_procedure_bucket",
-            ),
-            "name": "pricing_quality_score_year_mode_cohort_idx",
-        },
-        {
-            "index_elements": ("year", "benchmark_mode", "score_method", "confidence_band"),
-            "name": "pricing_quality_score_year_mode_method_conf_idx",
-        },
-    ]
-
-    npi = Column(BigInteger, nullable=False)
-    year = Column(Integer, nullable=False)
-    model_version = Column(String(32))
-    benchmark_mode = Column(String(32), nullable=False)
-    cohort_level = Column(String(32))
-    cohort_specialty_key = Column(String(128))
-    cohort_taxonomy_code = Column(String(32))
-    cohort_procedure_bucket = Column(String(64))
-    cohort_peer_n = Column(Integer)
-    cohort_geography_scope = Column(String(16))
-    cohort_geography_value = Column(String(128))
-    risk_ratio_point = Column(Float)
-    ci75_low = Column(Float)
-    ci75_high = Column(Float)
-    ci90_low = Column(Float)
-    ci90_high = Column(Float)
-    score_0_100 = Column(Float)
-    tier = Column(String(32))
-    borderline_status = Column(Boolean)
-    low_score_threshold_failed = Column(Boolean)
-    low_confidence_threshold_failed = Column(Boolean)
-    high_score_threshold_passed = Column(Boolean)
-    high_confidence_threshold_passed = Column(Boolean)
-    estimated_cost_level = Column(String(5))
-    score_method = Column(String(32))
-    cost_source = Column(String(32))
-    confidence_0_100 = Column(Float)
-    confidence_band = Column(String(16))
-    data_coverage_0_100 = Column(Float)
-    provider_class = Column(String(32))
-    location_source = Column(String(64))
-    has_claims = Column(Boolean)
-    has_qpp = Column(Boolean)
-    has_rx = Column(Boolean)
-    has_enrollment = Column(Boolean)
-    has_medicare_claims = Column(Boolean)
-    run_id = Column(String(64))
-    updated_at = Column(DateTime)
-
-
-class PricingQualityRun(Base, JSONOutputMixin):
-    __tablename__ = "pricing_quality_run"
-    __main_table__ = __tablename__
-    __table_args__ = (
-        PrimaryKeyConstraint("run_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
-    )
-    __my_index_elements__ = ["run_id"]
-    __my_additional_indexes__ = [
-        {"index_elements": ("year", "status"), "name": "pricing_quality_run_year_status_idx"},
-        {"index_elements": ("created_at",), "name": "pricing_quality_run_created_at_idx"},
-        {"index_elements": ("updated_at",), "name": "pricing_quality_run_updated_at_idx"},
-    ]
-
-    run_id = Column(String(64), nullable=False)
-    import_id = Column(String(32))
-    year = Column(Integer)
-    qpp_source_version = Column(String(128))
-    svi_source_version = Column(String(128))
-    status = Column(String(32))
-    qpp_rows = Column(Integer)
-    svi_rows = Column(Integer)
-    measure_rows = Column(Integer)
-    domain_rows = Column(Integer)
-    score_rows = Column(Integer)
-    started_at = Column(DateTime)
-    finished_at = Column(DateTime)
-    created_at = Column(DateTime)
     updated_at = Column(DateTime)
 
 
