@@ -15,6 +15,7 @@ from process import provider_directory_cigna as cigna
 from process import provider_directory_excellus as excellus
 from process import provider_directory_generic_source_policy as source
 from process import provider_directory_network_snapshot_scope as network_scope
+from process import provider_directory_overlay_compact_staging as overlay_staging
 from process import provider_directory_profile_source_inputs as inputs
 from process import provider_directory_published_replacement_inputs as serving_inputs
 from process import provider_directory_published_source_replacement as replacement
@@ -752,12 +753,17 @@ async def _copy(
     return total
 
 
-def _resource_projection(directory, admission, model, dataset):
+def _resource_projection(directory, admission, model, dataset, *, storage_plan=None, ctid_predicate=""):
     """Return one dataset's input, expected rows, parameters and repair kind for a typed heap."""
     if admission.factory is None:
-        statement = directory._provider_directory_artifact_resource_select_sql(
-            model, directory._schema(), dataset=dataset
-        )
+        if storage_plan is not None and storage_plan.is_compact_v2:
+            statement = overlay_staging.compact_v2_overlay_select_sql(
+                directory, model, directory._schema(), dataset, ctid_predicate=ctid_predicate
+            )
+        else:
+            statement = overlay_staging.overlay_ordinary_resource_select_sql(
+                directory, model, directory._schema(), dataset, ctid_predicate=ctid_predicate
+            )
         params_by_name = dict(
             source_ids=[dataset.source_id],
             dataset_ids=[dataset.dataset_id],
@@ -771,9 +777,75 @@ def _resource_projection(directory, admission, model, dataset):
     return _loading_projection(directory, model.__tablename__, statement, params_by_name, admission.prepared)[:4]
 
 
+async def _inserted_work_items(session, directory, admission, model, schema, datasets, concurrency):
+    """Resolve compact-v2 layouts and optional ctid chunks for ordinary overlay staging."""
+    plan_cache = admission.prepared.setdefault("overlay_storage_plans", {})
+    work_items = []
+    for dataset in datasets:
+        plan = plan_cache.get(dataset.dataset_id)
+        if plan is None:
+            plan = await overlay_staging.inspect_dataset_storage(session, directory, schema, dataset)
+            plan_cache[dataset.dataset_id] = plan
+        predicates = overlay_staging.ctid_predicates_for_pages(plan.heap_pages, concurrency=concurrency)
+        for ctid_predicate in predicates:
+            work_items.append(
+                _resource_projection(
+                    directory,
+                    admission,
+                    model,
+                    dataset,
+                    storage_plan=plan,
+                    ctid_predicate=ctid_predicate,
+                )
+            )
+    return work_items
+
+
+async def _finalize_overlay_inserted_model(directory, model, schema, name):
+    """Build only the lookup primary keys needed by address_overlay and analyze the heap."""
+    if model.__tablename__ not in overlay_staging.OVERLAY_SCAN_ONLY_TABLES:
+        await directory._build_artifact_scope_pk(model, schema, name, status_executor=directory.db.status)
+    await directory.db.status(f"ANALYZE {directory._unscoped_qt(schema, name)}")
+
+
+async def _populate_copied_model(session, directory, admission, model, schema, name, datasets, is_selected):
+    """Copy transported source or resource rows, build all indexes, and verify tuple parity."""
+    if model is directory.ProviderDirectorySource:
+        statement = directory._provider_directory_artifact_source_select_sql(model, schema)
+        projections = [(statement, statement, {"source_ids": [dataset.source_id for dataset in datasets]}, None)]
+    else:
+        projections = [_resource_projection(directory, admission, model, dataset) for dataset in datasets]
+    for statement, _expected, params_by_name, kind in projections if is_selected else ():
+        await _copy(directory, session, model, name, statement, params_by_name, admission=admission, kind=kind)
+    await directory._build_artifact_scope_pk(model, schema, name, status_executor=directory.db.status)
+    if model in {
+        directory.ProviderDirectoryPractitionerRole,
+        directory.ProviderDirectoryOrganizationAffiliation,
+    }:
+        _index, sql = directory._provider_directory_profile_bucket_index_sql(schema, name)
+        await directory.db.status(sql)
+    await directory.db.status(f"ANALYZE {directory._unscoped_qt(schema, name)}")
+    for _statement, expected, params_by_name, _kind in projections if is_selected else ():
+        await _verify_set_parity(session, expected, directory._unscoped_qt(schema, name), params_by_name)
+
+
 async def _prepare_model(directory, admission, model, name, created_by_relation):
     """Prepare indexes before validating every expected tuple in one private heap."""
     schema, datasets = directory._schema(), admission.fence.datasets
+    is_selected = (
+        model is directory.ProviderDirectorySource
+        or directory.RESOURCE_TYPES_BY_MODEL[model] in admission.resource_types
+    )
+    # Ordinary resource heaps are filled inside PostgreSQL; only transported copies need tuple parity.
+    is_inserted = model is not directory.ProviderDirectorySource and admission.factory is None
+    can_parallelize = (
+        is_inserted
+        and is_selected
+        and hasattr(directory.db, "_transaction_binding")
+        and directory.db._transaction_binding() is None
+    )
+    concurrency = overlay_staging.staging_concurrency(directory) if can_parallelize else 1
+    parallel_work_items = None
     async with directory.db.transaction() as session:
         require_output(await _catalog(directory, name) is None, "rest_artifact_stage_exists")
         await directory._create_provider_directory_artifact_scope_layout(
@@ -782,34 +854,34 @@ async def _prepare_model(directory, admission, model, name, created_by_relation)
         layout_values = tuple(await _catalog(directory, name))
         created_by_relation[name] = layout_values
         require_output(layout_values == ("r", "u"), "rest_artifact_stage_changed")
-        if model is directory.ProviderDirectorySource:
-            statement = directory._provider_directory_artifact_source_select_sql(model, schema)
-            projections = [(statement, statement, {"source_ids": [dataset.source_id for dataset in datasets]}, None)]
-        else:
-            projections = [_resource_projection(directory, admission, model, dataset) for dataset in datasets]
-        is_selected = (
-            model is directory.ProviderDirectorySource
-            or directory.RESOURCE_TYPES_BY_MODEL[model] in admission.resource_types
+        if not is_inserted:
+            await _populate_copied_model(session, directory, admission, model, schema, name, datasets, is_selected)
+            return
+        work_items = (
+            await _inserted_work_items(session, directory, admission, model, schema, datasets, concurrency)
+            if is_selected
+            else []
         )
-        # Ordinary resource heaps are filled inside PostgreSQL; only transported copies need tuple parity.
-        is_inserted = model is not directory.ProviderDirectorySource and admission.factory is None
-        for statement, expected, params_by_name, kind in projections if is_selected else ():
-            if is_inserted:
+        if can_parallelize and concurrency > 1 and len(work_items) > 1 and hasattr(session, "execute"):
+            parallel_work_items = work_items
+        else:
+            for statement, expected, params_by_name, kind in work_items:
                 await _insert_projection(
                     directory, model, name, statement, expected, params_by_name, kind, admission.prepared
                 )
-            else:
-                await _copy(directory, session, model, name, statement, params_by_name, admission=admission, kind=kind)
-        await directory._build_artifact_scope_pk(model, schema, name, status_executor=directory.db.status)
-        if model in {
-            directory.ProviderDirectoryPractitionerRole,
-            directory.ProviderDirectoryOrganizationAffiliation,
-        }:
-            _index, sql = directory._provider_directory_profile_bucket_index_sql(schema, name)
-            await directory.db.status(sql)
-        await directory.db.status(f"ANALYZE {directory._unscoped_qt(schema, name)}")
-        for _statement, expected, params_by_name, _kind in projections if is_selected and not is_inserted else ():
-            await _verify_set_parity(session, expected, directory._unscoped_qt(schema, name), params_by_name)
+            await _finalize_overlay_inserted_model(directory, model, schema, name)
+            return
+    await overlay_staging.run_parallel_inserts(
+        directory,
+        parallel_work_items,
+        model=model,
+        name=name,
+        enrichment=admission.prepared,
+        insert_fn=_insert_projection,
+        concurrency=concurrency,
+    )
+    async with directory.db.transaction():
+        await _finalize_overlay_inserted_model(directory, model, schema, name)
 
 
 async def _prepare(directory, admission, relation_by_table, created_by_relation):
