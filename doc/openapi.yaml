@@ -18287,6 +18287,9 @@ components:
             hospitals_evaluated:
               type: integer
               minimum: 0
+            canonical_hospitals:
+              type: integer
+              minimum: 0
             states_covered:
               type: integer
               minimum: 0
@@ -18478,6 +18481,9 @@ components:
               type: integer
             hospitals_in_metros:
               type: integer
+            canonical_hospitals_in_metros:
+              type: integer
+              minimum: 0
             procedures_benchmarked:
               type: integer
             metro_procedure_pairs:
@@ -18681,6 +18687,9 @@ components:
           properties:
             hospitals_published:
               type: integer
+            canonical_hospitals:
+              type: integer
+              minimum: 0
             total_negotiated_rates:
               type: integer
             actionable_dollar_share:
