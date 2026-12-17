@@ -1160,3 +1160,55 @@ async def test_shared_price_card_from_published_unplaced_office(geo_db, monkeypa
         assert [(card["npi"], card["city"], card["state"], card["zip5"]) for card in cards] == [
             (101, "Chicago", "IL", "60601")
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookups_per_mile", [0.0, 1_000.0])
+async def test_unscoped_name_search_postgres_parity(geo_db, monkeypatch, lookups_per_mile):
+    """Tokenized, short, and uncounted unscoped name searches match live addresses on PostgreSQL."""
+    from api import provider_geo_scope_sql
+    from api.endpoint.npi import _nearby_name_filter_clause
+    from api.provider_geo_sql import fetch_nearby_batch
+
+    monkeypatch.setattr(provider_geo_scope_sql, "_NPI_LOOKUPS_PER_MILE", lookups_per_mile)
+    await geo_db.connection.execute("""
+        UPDATE mrf.npi SET provider_first_name = 'David', provider_last_name = 'Adams' WHERE npi = 2;
+        UPDATE mrf.npi SET provider_first_name = 'Adam', provider_last_name = 'David' WHERE npi = 4;
+        UPDATE mrf.npi SET provider_first_name = 'David', provider_last_name = 'Smith' WHERE npi = 6;
+        UPDATE mrf.npi SET provider_last_name = NULL, provider_organization_name = 'ST. LUKE''S CLINIC' WHERE npi = 8;
+        UPDATE mrf.npi SET provider_last_name = NULL, provider_organization_name = 'Urgent Care Center' WHERE npi = 10;
+        UPDATE mrf.npi SET provider_last_name = NULL, provider_organization_name = 'St Joseph Clinic' WHERE npi = 12;
+    """)
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    cases = (("St ", {8, 12}), ("St luke", {8}), ("David a", {2, 4}), ("Urgent Care", {10}), ("NoSuchClinic", set()))
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None and search.has_npi_index
+        for raw_query, expected_npis in cases:
+            ilike_clause, name_params, has_trigram = _nearby_name_filter_clause("d", raw_query)
+            extra = "\n AND a.confidence_score >= 45"
+            params_by_name = {**_CHICAGO, "radius": 25.0, **name_params}
+            live_q = _query(None, extra_clause=extra, ilike_clause=ilike_clause)
+            proj_q = replace(
+                _query(search, extra_clause=extra, ilike_clause=ilike_clause), name_has_trigram=has_trigram
+            )
+            live_total = (await read.all(text(build_native_nearby_count_sql(live_q)), **params_by_name))[0][0]
+            proj_total = (await read.all(text(build_native_nearby_count_sql(proj_q)), **params_by_name))[0][0]
+            assert proj_total == live_total == len(expected_npis), raw_query
+            counted_rows = await read.all(
+                text(build_native_nearby_sql(proj_q, use_search_page=True)), limit=50, **params_by_name
+            )
+            assert {int(entry._mapping["npi_code"]) for entry in counted_rows} == expected_npis
+            assert page_total(counted_rows) == (len(expected_npis) if expected_npis else None)
+            uncounted_q = replace(proj_q, include_total=False)
+            uncounted_rows = await fetch_nearby_batch(
+                read,
+                uncounted_q,
+                "",
+                {**params_by_name, "limit": 50},
+                {"use_search_page": True, "legacy_page_clauses": None},
+                is_requested_continuation=False,
+            )
+            assert {int(entry._mapping["npi_code"]) for entry in uncounted_rows} == expected_npis
+            assert page_total(uncounted_rows) is None

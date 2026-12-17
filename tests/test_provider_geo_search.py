@@ -93,8 +93,8 @@ def test_projected_entity_type_filters_count_and_both_page_paths():
     assert nearby.extra_clause == filter_clause
     named = replace(nearby, ilike_clause="\n AND d.provider_last_name ILIKE :q")
     named_count = build_native_nearby_count_sql(named)
-    assert "WITH matched_npis AS MATERIALIZED" in named_count
-    assert "FULL JOIN matched_npis" in named_count and "a.npi IN (SELECT" not in named_count
+    assert "WITH local_rows AS MATERIALIZED" in named_count
+    assert "local_matched AS MATERIALIZED" in named_count and "a.npi IN (SELECT" not in named_count
     assert "d.provider_last_name ILIKE :q" in named_count and "JOIN mrf.npi AS d" not in named_count
     needs_live_provider = build_native_nearby_count_sql(replace(named, search_has_entity_type_code=False))
     assert "JOIN mrf.npi AS d" in needs_live_provider and "matched_npis" not in needs_live_provider
@@ -494,9 +494,9 @@ def test_projected_name_search_materializes_matched_npis_for_page_and_plan_count
 
     unscoped_named = _nearby(ilike_clause=ilike)
     unscoped_page = build_native_nearby_sql(unscoped_named, use_search_page=True).split("hydrated_geo AS")[0]
-    assert "WITH matched_npis AS MATERIALIZED (" in unscoped_page
-    assert "SELECT d.npi FROM mrf.npi AS d WHERE TRUE" in unscoped_page
-    assert "FULL JOIN matched_npis" in unscoped_page and "OFFSET 0" in unscoped_page
+    assert "WITH local_rows AS MATERIALIZED (" in unscoped_page
+    assert "local_matched AS MATERIALIZED (" in unscoped_page
+    assert "OFFSET 0" in unscoped_page and "FULL JOIN matched_npis" not in unscoped_page
 
 
 def test_few_matched_names_use_npi_lookups():
@@ -514,10 +514,13 @@ def test_few_matched_names_use_npi_lookups():
         build_native_nearby_sql(named, cursor_clause="\n AND a.cursor_distance_meters > :cursor"),
     ):
         assert looked_up in sql and "AND a.address_score >= 45\n" in sql
-        assert "(SELECT COUNT(*) FROM matched_npis) > :radius * 2000.0" in sql
-        assert "(SELECT COUNT(*) FROM matched_npis) <= :radius * 2000.0" in sql
+        assert "LIMIT CAST(FLOOR(LEAST(GREATEST(:radius * 2000.0, 0.0), 20000.0)) AS integer) + 1" in sql
+        assert "(SELECT COUNT(*) FROM matched_npis) > LEAST(:radius * 2000.0, 20000.0)" in sql
+        assert "(SELECT COUNT(*) FROM matched_npis) <= LEAST(:radius * 2000.0, 20000.0)" in sql
+        assert "FULL JOIN matched_npis" not in sql
     for other in (
         replace(named, search_has_npi_index=False),
+        replace(named, name_has_trigram=False),
         replace(named, extra_clause="\n AND a.confidence_score >= 44"),
         replace(named, extra_clause=""),
         replace(named, use_taxonomy_filter=True),
@@ -890,3 +893,120 @@ def test_canonical_cursor_extra_clause_matches_inline_and_exists_source_filters(
     assert (
         canonical_cursor_extra_clause(other_extra, 3, "mrf.entity_address_unified", is_unified_geo=True) != legacy_extra
     )
+
+
+def test_nearby_name_query_validation():
+    """Require at least one 2+ alphanumeric term, tokenize safely, and word-start single chars."""
+    import sanic
+
+    for bad_query in ("", "   ", "D", "D a", "---", "%%%", "a_b"):
+        with pytest.raises(sanic.exceptions.InvalidUsage):
+            npi._nearby_name_filter_clause("d", bad_query)
+
+    short_clause, short_params, short_trgm = npi._nearby_name_filter_clause("d", "St ")
+    assert short_params == {"q": "%st%"} and short_trgm is False
+    assert "LIKE :q)" in short_clause
+
+    multi_clause, multi_params, multi_trgm = npi._nearby_name_filter_clause("d", "David %a_")
+    assert multi_params == {"q_0": "%david%", "q_1": "% a%"} and multi_trgm is True
+    assert "LIKE :q_0)" in multi_clause and "(' ' || " in multi_clause and "LIKE :q_1)" in multi_clause
+
+    list_clause, list_params = npi._names_like_filter_clause("d", ["David a"])
+    assert list_params == {"name_like_0_0": "%david%", "name_like_0_1": "% a%"}
+    assert "(' ' || LOWER(COALESCE(d.provider_first_name, '')) LIKE :name_like_0_1)" in list_clause
+
+
+def test_unscoped_name_lookup_projection():
+    """Project only npi_def45 covering columns and avoid uncovered zip5_valid on NPI lookups."""
+    precision = npi._exact_geo_precision_clause("mrf.entity_address_unified")
+    ilike = "\n AND " + npi._name_like_clause("d", "q")
+    named = replace(
+        _nearby(extra_clause="\n AND a.confidence_score >= 45", ilike_clause=ilike),
+        geo_precision_clause=precision,
+        search_has_address_score=True,
+        search_has_npi_index=True,
+        search_has_zip5_valid=True,
+    )
+    page_sql = build_native_nearby_sql(named, use_search_page=True).split("hydrated_geo AS")[0]
+    lookup_part = page_sql.split("CROSS JOIN LATERAL (")[1].split("UNION ALL")[0]
+    assert "SELECT *" not in lookup_part
+    assert "a.zip5_valid" not in lookup_part and "a.zip5" in lookup_part
+    assert "a.zip5_valid" in page_sql.split("local_rows AS MATERIALIZED")[1].split("local_matched")[0]
+
+
+@pytest.mark.asyncio
+async def test_uncounted_unscoped_name_page_routing(monkeypatch):
+    """Route include_total=false unscoped name queries across KNN, empty, selective, and broad paths."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from api import provider_geo_scope_sql, provider_geo_sql
+
+    monkeypatch.setattr(provider_geo_scope_sql, "_NPI_LOOKUPS_PER_MILE", 0.2)
+    base_named = replace(
+        _nearby(
+            extra_clause="\n AND a.confidence_score >= 45", ilike_clause="\n AND " + npi._name_like_clause("d", "q")
+        ),
+        search_has_address_score=True,
+        search_has_npi_index=True,
+        include_total=False,
+    )
+    params_by_name = {"in_long": -87.6, "in_lat": 41.8, "radius": 10.0, "q": "%urgent%", "limit": 6}
+
+    async def _run(nearby_obj, probe_rows):
+        executed_queries: list[tuple[str, dict]] = []
+        knn_toggles: list[bool] = []
+
+        class _FakeConn:
+            async def all(self, statement, **kwargs):
+                sql = str(statement)
+                executed_queries.append((sql, kwargs))
+                return probe_rows if "LIMIT :_name_probe_limit" in sql else [SimpleNamespace(_mapping={"npi_code": 8})]
+
+        @asynccontextmanager
+        async def _fake_nearest(_conn, enabled):
+            knn_toggles.append(bool(enabled))
+            yield
+
+        monkeypatch.setattr(provider_geo_sql, "nearest_first_pages", _fake_nearest)
+        fetched = await provider_geo_sql.fetch_nearby_batch(
+            _FakeConn(), nearby_obj, "", params_by_name, {"use_search_page": True}, is_requested_continuation=False
+        )
+        return fetched, executed_queries, knn_toggles
+
+    short_fetched, short_sql, short_knn = await _run(replace(base_named, name_has_trigram=False), [])
+    assert len(short_fetched) == 1 and len(short_sql) == 1 and short_knn == [True]
+    assert "EXISTS (" in short_sql[0][0] and "_geo_total" not in short_sql[0][0]
+
+    empty_fetched, empty_sql, empty_knn = await _run(base_named, [])
+    assert empty_fetched == [] and len(empty_sql) == 1 and empty_knn == [] and empty_sql[0][1]["_name_probe_limit"] == 3
+
+    sel_fetched, sel_sql, sel_knn = await _run(base_named, [(101,), (102,)])
+    assert len(sel_fetched) == 1 and len(sel_sql) == 2 and sel_knn == []
+    assert "UNNEST(CAST(:_probe_matched_npis AS bigint[]))" in sel_sql[1][0]
+    assert sel_sql[1][1]["_probe_matched_npis"] == [101, 102]
+
+    broad_fetched, broad_sql, broad_knn = await _run(base_named, [(101,), (102,), (103,)])
+    assert len(broad_fetched) == 1 and len(broad_sql) == 2 and broad_knn == [True]
+    assert "EXISTS (" in broad_sql[1][0] and "UNNEST" not in broad_sql[1][0]
+
+
+@pytest.mark.asyncio
+async def test_near_rejects_short_q_queries(monkeypatch):
+    """Reject degenerate q values on /npi/near/ before touching the database."""
+    from types import SimpleNamespace
+
+    import sanic
+
+    def _boom():
+        raise AssertionError("db.acquire should not be called for invalid q")
+
+    monkeypatch.setattr(npi, "db", SimpleNamespace(acquire=_boom))
+    for bad_query in ("D", "D a", "---", "%%%"):
+        with pytest.raises(sanic.exceptions.InvalidUsage):
+            await npi.get_near_npi(
+                SimpleNamespace(
+                    args={"lat": "41.89", "long": "-87.63", "radius": "25", "q": bad_query, "limit": "5"},
+                    app=SimpleNamespace(),
+                )
+            )

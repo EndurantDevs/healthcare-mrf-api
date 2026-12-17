@@ -249,6 +249,25 @@ from api.provider_list_sql import (
     _sql_with_prefix_ctes,
     resolve_phone_candidates_filter,
 )
+from api.provider_name_search_sql import (
+    NAME_LIKE_TEMPLATE,
+    ORGANIZATION_LIKE_TEMPLATE,
+)
+from api.provider_name_search_sql import (
+    name_like_clause as _name_like_clause,
+)
+from api.provider_name_search_sql import (
+    name_search_tokens as _name_search_tokens,
+)
+from api.provider_name_search_sql import (
+    names_like_filter_clause as _build_names_like_filter_clause,
+)
+from api.provider_name_search_sql import (
+    nearby_name_filter_clause as _nearby_name_filter_clause,
+)
+from api.provider_name_search_sql import (
+    validate_name_query_tokens as _validate_name_query_tokens,
+)
 from api.provider_office_status import MIN_BATCH_ROLES, collect_status_members, read_office_statuses
 from api.provider_profile import (
     _without_uncounted_postal_addresses,
@@ -872,24 +891,6 @@ _CLASSIFICATION_TAXONOMY_CODES_CACHE: dict[str, tuple[float, list[str]]] = {}
 _CLASSIFICATION_NPI_CACHE_TTL_SECONDS = 600.0
 _CLASSIFICATION_NPI_CACHE: dict[str, tuple[float, list[int]]] = {}
 _CLASSIFICATION_CACHE_MAX_KEYS = max(1, int(os.getenv("HLTHPRT_CLASSIFICATION_CACHE_MAX_KEYS", "4")))
-
-NAME_LIKE_TEMPLATE = (
-    "LOWER("
-    "COALESCE({alias}provider_first_name,'') || ' ' || "
-    "COALESCE({alias}provider_last_name,'') || ' ' || "
-    "COALESCE({alias}provider_organization_name,'') || ' ' || "
-    "COALESCE({alias}provider_other_organization_name,'') || ' ' || "
-    "COALESCE({alias}do_business_as_text,'')"
-    ")"
-)
-
-ORGANIZATION_LIKE_TEMPLATE = (
-    "LOWER("
-    "COALESCE({alias}provider_organization_name,'') || ' ' || "
-    "COALESCE({alias}provider_other_organization_name,'') || ' ' || "
-    "COALESCE({alias}do_business_as_text,'')"
-    ")"
-)
 
 
 async def _get_taxonomy_codes_for_classification(classification: str, *, session=None) -> list[str]:
@@ -4656,60 +4657,10 @@ def _exact_geo_precision_clause(address_table_sql: str) -> str:
     return EXACT_GEO_PRECISION_CLAUSE if _is_unified_address_table(address_table_sql) else ""
 
 
-def _name_like_clause(alias: str = "", param: str = "name_like") -> str:
-    prefix = alias
-    if prefix and not prefix.endswith("."):
-        prefix = f"{prefix}."
-    expr = NAME_LIKE_TEMPLATE.format(alias=prefix)
-    param_ref = f":{param}" if not param.startswith(":") else param
-    return f"({expr} LIKE {param_ref})"
-
-
-def _name_search_tokens(value: Any) -> tuple[str, ...]:
-    """Return stable alphanumeric terms for order-insensitive name matching."""
-
-    return tuple(
-        dict.fromkeys(token.lower() for token in re.findall(r"[^\W_]+", str(value or ""), flags=re.UNICODE) if token)
-    )
-
-
 def _names_like_filter_clause(alias: str, names: Sequence[str], base_param: str = "name_like") -> tuple[str, dict]:
-    if not names:
-        return "", {}
-    prefix = alias
-    if prefix and not prefix.endswith("."):
-        prefix = f"{prefix}."
-    expr = NAME_LIKE_TEMPLATE.format(alias=prefix)
-    indexed_like_expressions = (
-        f"LOWER(COALESCE({prefix}provider_first_name, ''))",
-        f"LOWER(COALESCE({prefix}provider_last_name, ''))",
-        ORGANIZATION_LIKE_TEMPLATE.format(alias=prefix),
+    return _build_names_like_filter_clause(
+        alias, names, base_param=base_param, enable_trgm_fuzzy=ENABLE_TRGM_FUZZY_NAME_SEARCH
     )
-    clauses = []
-    parameter_map = {}
-    for idx, name in enumerate(names):
-        tokens = _name_search_tokens(name)
-        if not tokens:
-            continue
-        token_clauses = []
-        for token_index, token in enumerate(tokens):
-            parameter_suffix = str(idx) if len(tokens) == 1 else f"{idx}_{token_index}"
-            param_like = f"{base_param}_{parameter_suffix}"
-            indexed_like_clause = " OR ".join(
-                f"({field_expression} LIKE :{param_like})" for field_expression in indexed_like_expressions
-            )
-            if ENABLE_TRGM_FUZZY_NAME_SEARCH:
-                param_fuzzy = f"{param_like}_fuzzy"
-                token_clauses.append(f"(({indexed_like_clause}) OR ({expr} % :{param_fuzzy}))")
-                parameter_map[param_fuzzy] = token
-            else:
-                token_clauses.append(f"({indexed_like_clause})")
-            parameter_map[param_like] = f"%{token}%"
-        clauses.append(f"({' AND '.join(token_clauses)})")
-    if not clauses:
-        return "FALSE", {}
-    joined = " OR ".join(clauses)
-    return f"({joined})", parameter_map
 
 
 def _normalize_zip_code(raw: Optional[str], param_name: str) -> Optional[str]:
@@ -7637,7 +7588,8 @@ async def list_providers(
     order_by = str(args.get("order_by") or "npi").strip().lower()
     if order_by not in {"npi", "relevance"}:
         raise sanic.exceptions.InvalidUsage("order_by must be one of: npi, relevance")
-    relevance_q = " ".join(_name_search_tokens(q_value))
+    q_tokens = _validate_name_query_tokens(q_value, "q") if q_value else ()
+    relevance_q = " ".join(q_tokens)
     if order_by == "relevance" and not relevance_q:
         raise sanic.exceptions.InvalidUsage("order_by=relevance requires q")
     include_total_raw = args.get("include_total")
@@ -10070,6 +10022,9 @@ async def get_near_npi(
     if _extract_name_filters(request, args=args):
         raise sanic.exceptions.InvalidUsage("name_like is no longer supported on /npi/near/; use q")
     name_query = str(args.get("q") or "").strip()
+    ilike_clause, name_parameters, name_has_trigram = (
+        _nearby_name_filter_clause("d", name_query, "q") if name_query else ("", {}, True)
+    )
     try:
         exclude_npi = int(args.get("exclude_npi", 0))
         limit = int(args.get("limit", 5))
@@ -10275,11 +10230,6 @@ async def get_near_npi(
             taxonomy_clauses.append("display_name = :display_name")
         if codes:
             taxonomy_clauses.append("code = ANY(:codes)")
-        ilike_clause = ""
-        q_like = None
-        if name_query:
-            q_like = f"%{name_query.lower()}%"
-            ilike_clause = f"\n            AND {_name_like_clause('d', 'q')}"
 
         taxonomy_conditions = " AND ".join(taxonomy_clauses) if taxonomy_clauses else "1=1"
         has_network_projection, has_provider_projection, source_shift = prepare_nearby_projection_filters(
@@ -10332,12 +10282,13 @@ async def get_near_npi(
             "exclude_npi": exclude_npi,
             "section": section,
             "display_name": display_name,
-            "q": q_like,
+            "q": name_parameters.get("q"),
             "codes": codes,
             "zip_codes": zip_codes,
             "plan_network_array": plan_network_ids,
             "provider_sex_code": provider_sex_code,
             "entity_type_code": entity_type_code,
+            **name_parameters,
             **plan_scope_parameters,
             **dynamic_code_parameters_by_name,
         }
@@ -10366,6 +10317,8 @@ async def get_near_npi(
             ),
             plan_member_sql=plan_member_sql,
             use_resolved_taxonomy_arrays=resolved_taxonomy is not None,
+            name_has_trigram=name_has_trigram,
+            include_total=include_total and is_pagination_requested,
         )
         use_search_page = is_pagination_requested or bool(taxonomy_clauses) or bool(nearby_query.search_table_sql)
         imported_statements = None
