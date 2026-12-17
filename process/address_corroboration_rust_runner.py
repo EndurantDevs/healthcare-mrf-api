@@ -88,6 +88,7 @@ class RustCorroborationConfig:
     has_npi_registry_dates: bool = False
     shards: int = 64
     threads: int | None = None
+    named_dataset_headers: tuple[scoring.EndpointDatasetHeader, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -312,6 +313,20 @@ def _build_work_paths(temp_dir: Path, config: RustCorroborationConfig) -> _RustW
     )
 
 
+def _fhir_overlay_export_config(config: RustCorroborationConfig) -> scoring.FhirOverlayExportConfig:
+    return scoring.FhirOverlayExportConfig(
+        has_dataset_table=config.has_dataset,
+        has_source_table=config.has_source,
+        has_overlay_premise_key=config.has_overlay_premise,
+        affected_group_table=config.affected_group_table,
+        overlay_table=config.overlay_table,
+        has_overlay_published_at=config.has_overlay_published_at,
+        has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+        has_second_line_column=config.has_overlay_second_line,
+        named_dataset_headers=config.named_dataset_headers,
+    )
+
+
 def _corroboration_export_specs(
     db_schema: str,
     stage_table: str,
@@ -338,21 +353,10 @@ def _corroboration_export_specs(
                 db_schema,
                 has_dataset_table=config.has_dataset,
                 has_eligible_column=config.has_eligible_column,
+                named_dataset_headers=config.named_dataset_headers,
             ),
         ),
-        (
-            paths.fhir_path,
-            scoring.copy_fhir_overlay_export_sql(
-                db_schema,
-                has_dataset_table=config.has_dataset,
-                has_overlay_premise_key=config.has_overlay_premise,
-                affected_group_table=config.affected_group_table,
-                overlay_table=config.overlay_table,
-                has_overlay_published_at=config.has_overlay_published_at,
-                has_dataset_acquisition_root=config.has_dataset_acquisition_root,
-                has_second_line_column=config.has_overlay_second_line,
-            ),
-        ),
+        (paths.fhir_path, scoring.fhir_overlay_export_sql(db_schema, _fhir_overlay_export_config(config))),
         (paths.issuer_parents_path, scoring.copy_issuer_parents_export_sql(db_schema)),
         (
             paths.mrf_path,
@@ -510,6 +514,7 @@ async def run_rust_payer_corroboration(
         paths = _build_work_paths(Path(temp_dir_str), config)
         async with database.acquire_driver() as export_conn:
             async with export_conn.transaction(isolation="repeatable_read", readonly=True):
+                await export_conn.execute("SET LOCAL TIME ZONE 'UTC'")
                 await _export_corroboration_inputs(export_conn, db_schema, stage_table, config, paths)
 
         command_args = build_rust_scorer_command(binary, _build_scorer_config(paths, config))

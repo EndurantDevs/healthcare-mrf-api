@@ -51,6 +51,7 @@ import os
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -441,6 +442,33 @@ class CorroborationScoreOptions:
 
 
 @dataclass(frozen=True)
+class EndpointDatasetHeader:
+    """Resolved current published dataset header for one FHIR endpoint."""
+
+    endpoint_id: str
+    published_at: datetime | str
+    acquisition_root_run_id: str | None = None
+    import_run_id: str | None = None
+    dataset_id: str | None = None
+    source_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FhirOverlayExportConfig:
+    """Configuration flags for :func:`fhir_overlay_export_sql`."""
+
+    has_dataset_table: bool
+    has_source_table: bool = True
+    has_overlay_premise_key: bool = True
+    affected_group_table: str | None = None
+    overlay_table: str = "provider_directory_address_overlay"
+    has_overlay_published_at: bool = False
+    has_dataset_acquisition_root: bool = False
+    has_second_line_column: bool = False
+    named_dataset_headers: tuple[EndpointDatasetHeader, ...] = ()
+
+
+@dataclass(frozen=True)
 class FhirCorroborationSqlConfig:
     """Configuration flags for :func:`load_fhir_payer_corroboration_sql`."""
 
@@ -455,6 +483,7 @@ class FhirCorroborationSqlConfig:
     has_overlay_published_at: bool = False
     has_dataset_acquisition_root: bool = False
     has_second_line_column: bool = False
+    named_dataset_headers: tuple[EndpointDatasetHeader, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -531,6 +560,118 @@ def resolve_rust_scorer_binary() -> Path | None:
 
 def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def _sql_safe_text_literal(text_value: str) -> str:
+    """Quote a SQL string without raw colons that SQLAlchemy text() could parse as bind params."""
+    if ":" not in text_value:
+        return _sql_literal(text_value)
+    return " || chr(58) || ".join(_sql_literal(segment) for segment in text_value.split(":"))
+
+
+def _utc_naive_timestamp_iso(published_at: datetime | str) -> str:
+    """Normalize a published_at value to UTC-naive microsecond SQL timestamp text."""
+    if isinstance(published_at, datetime):
+        parsed = published_at
+    elif isinstance(published_at, str) and published_at.strip():
+        raw_text = published_at.strip()
+        if raw_text.endswith(("Z", "z")):
+            raw_text = raw_text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(raw_text)
+    else:
+        raise ValueError(f"invalid dataset published_at: {published_at!r}")
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(UTC).replace(tzinfo=None)
+    return parsed.isoformat(sep=" ", timespec="microseconds")
+
+
+@dataclass(frozen=True)
+class _DatasetRelationSpec:
+    has_dataset_table: bool
+    has_dataset_acquisition_root: bool
+    named_dataset_headers: tuple[EndpointDatasetHeader, ...]
+    include_run_ids: bool
+
+
+def _deduplicated_dataset_headers(
+    headers: Sequence[EndpointDatasetHeader],
+) -> tuple[tuple[EndpointDatasetHeader, str], ...]:
+    """Validate and deduplicate named dataset headers by endpoint_id, keeping latest published_at."""
+    by_endpoint: dict[str, tuple[EndpointDatasetHeader, str]] = {}
+    for header in headers:
+        endpoint_id = str(header.endpoint_id or "").strip()
+        if not endpoint_id:
+            raise ValueError("named dataset header requires non-empty endpoint_id")
+        published_iso = _utc_naive_timestamp_iso(header.published_at)
+        existing = by_endpoint.get(endpoint_id)
+        if existing is None or published_iso >= existing[1]:
+            by_endpoint[endpoint_id] = (header, published_iso)
+    return tuple(by_endpoint[ep_id] for ep_id in sorted(by_endpoint))
+
+
+def _nullable_text_sql(text_value: str | None) -> str:
+    if text_value is None or not str(text_value).strip():
+        return "NULL::text"
+    return f"({_sql_safe_text_literal(str(text_value))})::text"
+
+
+def _named_dataset_values_sql(
+    normalized_headers: Sequence[tuple[EndpointDatasetHeader, str]],
+    *,
+    include_run_ids: bool,
+) -> str:
+    value_rows: list[str] = []
+    for header, published_iso in normalized_headers:
+        ep_sql = f"({_sql_safe_text_literal(header.endpoint_id)})::text"
+        pub_sql = f"{_sql_literal(published_iso)}::timestamp"
+        if include_run_ids:
+            root_sql = _nullable_text_sql(header.acquisition_root_run_id)
+            imp_sql = _nullable_text_sql(header.import_run_id)
+            value_rows.append(f"({ep_sql}, true, {pub_sql}, {root_sql}, {imp_sql})")
+        else:
+            value_rows.append(f"({ep_sql}, true, {pub_sql})")
+    cols = (
+        "endpoint_id, is_current, published_at, acquisition_root_run_id, import_run_id"
+        if include_run_ids
+        else "endpoint_id, is_current, published_at"
+    )
+    return (
+        f"SELECT {cols}\n          FROM (VALUES\n            "
+        + ",\n            ".join(value_rows)
+        + f"\n          ) AS named({cols})"
+    )
+
+
+def _legacy_dataset_exclusion_sql(
+    normalized_headers: Sequence[tuple[EndpointDatasetHeader, str]],
+) -> str:
+    endpoint_literals = ", ".join(_sql_safe_text_literal(hdr.endpoint_id) for hdr, _ in normalized_headers)
+    return f"NOT (legacy.endpoint_id = ANY(ARRAY[{endpoint_literals}]::text[]))"
+
+
+def _current_datasets_cte_sql(db_schema: str, spec: _DatasetRelationSpec) -> tuple[str, str]:
+    """Return ``(materialized_cte_sql, relation_name)`` merging named editions with legacy fallback."""
+    if not spec.named_dataset_headers:
+        return "", f"{db_schema}.provider_directory_endpoint_dataset"
+    normalized = _deduplicated_dataset_headers(spec.named_dataset_headers)
+    named_select = _named_dataset_values_sql(normalized, include_run_ids=spec.include_run_ids)
+    branches = [named_select]
+    if spec.has_dataset_table:
+        exclusion = _legacy_dataset_exclusion_sql(normalized)
+        run_cols = ""
+        if spec.include_run_ids:
+            root_col = "legacy.acquisition_root_run_id::text" if spec.has_dataset_acquisition_root else "NULL::text"
+            run_cols = f", {root_col} AS acquisition_root_run_id, legacy.import_run_id::text AS import_run_id"
+        branches.append(
+            f"SELECT legacy.endpoint_id::text AS endpoint_id, true AS is_current, "
+            f"legacy.published_at AS published_at{run_cols}\n"
+            f"          FROM {db_schema}.provider_directory_endpoint_dataset AS legacy\n"
+            f"         WHERE COALESCE(legacy.is_current, false) = true\n"
+            f"           AND legacy.published_at IS NOT NULL\n"
+            f"           AND {exclusion}"
+        )
+    union_body = "\n        UNION ALL\n        ".join(branches)
+    return f"fhir_cur_ds AS MATERIALIZED (\n        {union_body}\n    )", "fhir_cur_ds"
 
 
 def _validate_identifier(identifier: str, label: str = "identifier") -> str:
@@ -1198,14 +1339,17 @@ def _active_fhir_sources_cte_sql(
     *,
     has_dataset_table: bool,
     has_eligible_column: bool,
+    dataset_relation: str | None = None,
 ) -> str:
     """Select active FHIR sources deduplicated to latest published_at per API base."""
     eligible_expr = "COALESCE(src.corroboration_eligible, true)" if has_eligible_column else "true"
-    if has_dataset_table:
+    has_effective_datasets = has_dataset_table or dataset_relation is not None
+    if has_effective_datasets:
+        ds_ref = dataset_relation or f"{db_schema}.provider_directory_endpoint_dataset"
         pub_join = f"""
           LEFT JOIN (
               SELECT endpoint_id, MAX(published_at) AS published_at
-                FROM {db_schema}.provider_directory_endpoint_dataset
+                FROM {ds_ref}
                WHERE COALESCE(is_current, false) = true
                  AND published_at IS NOT NULL
                GROUP BY endpoint_id
@@ -1286,12 +1430,25 @@ def copy_fhir_sources_export_sql(
     *,
     has_dataset_table: bool,
     has_eligible_column: bool,
+    named_dataset_headers: Sequence[EndpointDatasetHeader] = (),
 ) -> str:
     """SELECT for ``--fhir-sources`` metadata input to the Rust V5 binary."""
     _validate_identifier(db_schema, "db_schema")
     eligible_expr = "COALESCE(src.corroboration_eligible, true)" if has_eligible_column else "true"
-    if has_dataset_table:
-        return f"""
+    group_by_eligible = f", {eligible_expr}" if has_eligible_column else ""
+    headers = tuple(named_dataset_headers)
+    if has_dataset_table or headers:
+        cte_sql, ds_rel = _current_datasets_cte_sql(
+            db_schema,
+            _DatasetRelationSpec(
+                has_dataset_table=has_dataset_table,
+                has_dataset_acquisition_root=False,
+                named_dataset_headers=headers,
+                include_run_ids=False,
+            ),
+        )
+        cte_prefix = f"\n        WITH {cte_sql}" if cte_sql else ""
+        return f"""{cte_prefix}
         SELECT
             src.source_id,
             COALESCE(NULLIF(BTRIM(src.org_name, {_UNICODE_WS_SQL}), ''), ''),
@@ -1299,11 +1456,11 @@ def copy_fhir_sources_export_sql(
             COALESCE(to_char(MAX(ds.published_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), ''),
             {eligible_expr}
           FROM {db_schema}.provider_directory_source AS src
-          LEFT JOIN {db_schema}.provider_directory_endpoint_dataset AS ds
+          LEFT JOIN {ds_rel} AS ds
             ON ds.endpoint_id = src.endpoint_id
            AND COALESCE(ds.is_current, false) = true
            AND ds.published_at IS NOT NULL
-         GROUP BY src.source_id, src.org_name, src.canonical_api_base, src.api_base, {eligible_expr}
+         GROUP BY src.source_id, src.org_name, src.canonical_api_base, src.api_base{group_by_eligible}
         """
     return f"""
     SELECT
@@ -1333,12 +1490,15 @@ def _fhir_superseded_run_filter_sql(
     overlay_table: str = "provider_directory_address_overlay",
     has_overlay_published_at: bool = False,
     has_dataset_acquisition_root: bool = False,
+    dataset_relation: str | None = None,
 ) -> str:
-    if not has_dataset_table:
+    if not (has_dataset_table or dataset_relation is not None):
         return ""
     _validate_identifier(overlay_table, "overlay_table")
+    ds_ref = dataset_relation or f"{db_schema}.provider_directory_endpoint_dataset"
+    use_acquisition_root = has_dataset_acquisition_root or dataset_relation is not None
     ds_run_expr = (
-        "COALESCE(ds.acquisition_root_run_id, ds.import_run_id)" if has_dataset_acquisition_root else "ds.import_run_id"
+        "COALESCE(ds.acquisition_root_run_id, ds.import_run_id)" if use_acquisition_root else "ds.import_run_id"
     )
     published_at_guard = (
         "\n               AND (overlay.published_at IS NULL OR overlay.published_at <= ds.published_at)"
@@ -1349,7 +1509,7 @@ def _fhir_superseded_run_filter_sql(
        AND NOT EXISTS (
             SELECT 1
               FROM {db_schema}.provider_directory_source AS pds
-              JOIN {db_schema}.provider_directory_endpoint_dataset AS ds
+              JOIN {ds_ref} AS ds
                 ON ds.endpoint_id = pds.endpoint_id
              WHERE pds.source_id = overlay.source_id
                AND COALESCE(ds.is_current, false) = true
@@ -1382,6 +1542,49 @@ def _mrf_year_clauses_sql(db_schema: str, *, has_year_column: bool) -> tuple[str
     return year_cte, year_join, year_pred
 
 
+def fhir_overlay_export_sql(db_schema: str, config: FhirOverlayExportConfig) -> str:
+    """SELECT for ``--fhir`` streaming input to the Rust scorer, merging named editions."""
+    _validate_identifier(db_schema, "db_schema")
+    _validate_identifier(config.overlay_table, "overlay_table")
+    aff = _affected_npi_join_sql(db_schema, config.affected_group_table, "aff", "overlay.npi")
+    second_line_col = "overlay.second_line" if config.has_second_line_column else "NULL::text AS second_line"
+    pk_expr = "overlay.premise_key" if config.has_overlay_premise_key else "NULL::uuid"
+    cte_prefix = ""
+    superseded = ""
+    if config.has_source_table:
+        cte_sql, ds_rel = _current_datasets_cte_sql(
+            db_schema,
+            _DatasetRelationSpec(
+                has_dataset_table=config.has_dataset_table,
+                has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+                named_dataset_headers=config.named_dataset_headers,
+                include_run_ids=True,
+            ),
+        )
+        if cte_sql:
+            cte_prefix = f"\n    WITH {cte_sql}"
+        superseded = _fhir_superseded_run_filter_sql(
+            db_schema,
+            has_dataset_table=config.has_dataset_table,
+            overlay_table=config.overlay_table,
+            has_overlay_published_at=config.has_overlay_published_at,
+            has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+            dataset_relation=(ds_rel if cte_sql else None),
+        )
+    return f"""{cte_prefix}
+    SELECT
+        overlay.npi::bigint,
+        overlay.first_line,
+        {second_line_col},
+        overlay.postal_code,
+        {pk_expr},
+        overlay.address_key,
+        overlay.source_id
+      FROM {db_schema}.{config.overlay_table} AS overlay{aff}
+     WHERE overlay.npi IS NOT NULL{superseded}
+    """
+
+
 def copy_fhir_overlay_export_sql(
     db_schema: str,
     *,
@@ -1394,30 +1597,18 @@ def copy_fhir_overlay_export_sql(
     has_second_line_column: bool = False,
 ) -> str:
     """SELECT for ``--fhir`` streaming input to the Rust V9 binary."""
-    _validate_identifier(db_schema, "db_schema")
-    _validate_identifier(overlay_table, "overlay_table")
-    aff = _affected_npi_join_sql(db_schema, affected_group_table, "aff", "overlay.npi")
-    second_line_col = "overlay.second_line" if has_second_line_column else "NULL::text AS second_line"
-    pk_expr = "overlay.premise_key" if has_overlay_premise_key else "NULL::uuid"
-    superseded = _fhir_superseded_run_filter_sql(
+    return fhir_overlay_export_sql(
         db_schema,
-        has_dataset_table=has_dataset_table,
-        overlay_table=overlay_table,
-        has_overlay_published_at=has_overlay_published_at,
-        has_dataset_acquisition_root=has_dataset_acquisition_root,
+        FhirOverlayExportConfig(
+            has_dataset_table=has_dataset_table,
+            has_overlay_premise_key=has_overlay_premise_key,
+            affected_group_table=affected_group_table,
+            overlay_table=overlay_table,
+            has_overlay_published_at=has_overlay_published_at,
+            has_dataset_acquisition_root=has_dataset_acquisition_root,
+            has_second_line_column=has_second_line_column,
+        ),
     )
-    return f"""
-    SELECT
-        overlay.npi::bigint,
-        overlay.first_line,
-        {second_line_col},
-        overlay.postal_code,
-        {pk_expr},
-        overlay.address_key,
-        overlay.source_id
-      FROM {db_schema}.{overlay_table} AS overlay{aff}
-     WHERE overlay.npi IS NOT NULL{superseded}
-    """
 
 
 def copy_mrf_evidence_export_sql(
@@ -1578,14 +1769,18 @@ def _fhir_source_clauses_sql(
     has_source_table: bool,
     has_dataset_table: bool,
     has_eligible_column: bool,
+    dataset_cte_sql: str = "",
+    dataset_relation: str | None = None,
 ) -> tuple[str, str, str, tuple[str, str, str]]:
     if not has_source_table:
         return "", "", "", ("overlay.source_id", "''", "NULL::text")
-    src_cte = "WITH " + _active_fhir_sources_cte_sql(
+    active_cte = _active_fhir_sources_cte_sql(
         db_schema,
         has_dataset_table=has_dataset_table,
         has_eligible_column=has_eligible_column,
+        dataset_relation=dataset_relation,
     )
+    src_cte = f"WITH {dataset_cte_sql},\n{active_cte}" if dataset_cte_sql else f"WITH {active_cte}"
     source_join = (
         "LEFT JOIN fhir_src_ranked AS src ON src.source_id = overlay.source_id "
         "LEFT JOIN fhir_src_best AS sbest ON sbest.norm_api = src.norm_api"
@@ -1607,18 +1802,39 @@ def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> Pay
     """Keep endpoint, run and provider selection in the source database."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(config.overlay_table, "overlay_table")
+    dataset_cte_sql, dataset_rel = (
+        _current_datasets_cte_sql(
+            db_schema,
+            _DatasetRelationSpec(
+                has_dataset_table=config.has_dataset_table,
+                has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+                named_dataset_headers=config.named_dataset_headers,
+                include_run_ids=True,
+            ),
+        )
+        if config.has_source_table
+        else ("", "")
+    )
+    resolved_ds_rel = dataset_rel if dataset_cte_sql else None
     src_cte, source_join, stale_endpoint_filter, parent_fields = _fhir_source_clauses_sql(
         db_schema,
         has_source_table=config.has_source_table,
         has_dataset_table=config.has_dataset_table,
         has_eligible_column=config.has_eligible_column,
+        dataset_cte_sql=dataset_cte_sql,
+        dataset_relation=resolved_ds_rel,
     )
-    superseded_run_filter = _fhir_superseded_run_filter_sql(
-        db_schema,
-        has_dataset_table=config.has_dataset_table,
-        overlay_table=config.overlay_table,
-        has_overlay_published_at=config.has_overlay_published_at,
-        has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+    superseded_run_filter = (
+        _fhir_superseded_run_filter_sql(
+            db_schema,
+            has_dataset_table=config.has_dataset_table,
+            overlay_table=config.overlay_table,
+            has_overlay_published_at=config.has_overlay_published_at,
+            has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+            dataset_relation=resolved_ds_rel,
+        )
+        if config.has_source_table
+        else ""
     )
     affected_join = _affected_npi_join_sql(db_schema, config.affected_group_table, "aff", "overlay.npi")
     fallback_uuid = (
