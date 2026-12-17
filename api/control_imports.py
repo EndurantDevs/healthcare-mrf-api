@@ -2958,12 +2958,15 @@ def _provider_directory_operation(
     metrics: dict[str, Any] | None = None,
 ) -> tuple[str, frozenset[str], str | None]:
     from api.provider_directory_sources import delta_directory_operation
+    from process.provider_directory_address_overlay_rekey import is_ordinary_overlay_rekey_request
     from process.provider_directory_serving_recovery import is_recovery_request
 
     if (delta_operation := delta_directory_operation(params, _is_current_version_census_control)) is not None:
         return delta_operation
     if is_recovery_request("provider-directory-fhir", params):
         return _PROVIDER_DIRECTORY_SCOPED_ARTIFACT, _provider_directory_source_ids(params["source_ids"]), None
+    if is_ordinary_overlay_rekey_request(params):
+        return _PROVIDER_DIRECTORY_SCOPED_ARTIFACT, frozenset(), None
     if _is_current_version_census_control(params):
         return _PROVIDER_DIRECTORY_EXCLUSIVE, frozenset(), None
     if any(
