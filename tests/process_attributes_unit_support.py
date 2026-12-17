@@ -40,7 +40,7 @@ class _AsyncFileContext:
 def _install_csv_rows(monkeypatch, rows):
     monkeypatch.setattr(
         process_attributes,
-        "async_open",
+        "async_text_open",
         lambda *_args, **_kwargs: _AsyncFileContext(),
     )
     monkeypatch.setattr(
