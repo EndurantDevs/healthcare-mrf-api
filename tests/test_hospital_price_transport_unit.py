@@ -152,6 +152,9 @@ def test_godaddy_r1_context_disables_partial_chain_and_verifies_der_digest() -> 
     pem = hospital_tls._CROSS_CERT_PATH.read_text(encoding="ascii")
     der_sha256 = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper()
     assert der_sha256 == hospital_tls.GODADDY_R1_G2_CROSS_CERT_SHA256
+    for cert_path, expected_sha256, _label in hospital_tls._BRIDGE_CERT_SPECS:
+        bridge_der = ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="ascii"))
+        assert hashlib.sha256(bridge_der).hexdigest().upper() == expected_sha256
 
 
 @pytest.mark.asyncio

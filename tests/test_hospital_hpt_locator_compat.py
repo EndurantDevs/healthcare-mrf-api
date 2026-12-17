@@ -35,11 +35,8 @@ def test_reviewed_locator_compatibility_variants():
     "payload",
     (
         b"location-name: Hospital\rmrf-url: https://files.example/mrf.csv\r",
-        b"location-name: Hospital\n"
-        b"mrf-url: https://files.example/mrf.csv\n"
-        b".csv\ncontact-name: Price Team\n",
-        b"location-name: Hospital\n"
-        b"mrf-url: mrf-url: https://files.example/mrf.csv\n",
+        b"location-name: Hospital\nmrf-url: https://files.example/mrf.csv\n.csv\ncontact-name: Price Team\n",
+        b"location-name: Hospital\nmrf-url: mrf-url: https://files.example/mrf.csv\n",
         b"location-name: Hospital\n"
         b"source-page-url: https://hospital.example/patients\n"
         b"  /billing?price-transparency\n"
@@ -47,9 +44,7 @@ def test_reviewed_locator_compatibility_variants():
     ),
 )
 def test_reviewed_locator_syntax_normalizations(payload):
-    assert locator.parse_hospital_hpt_locator(payload) == (
-        _record("Hospital", "https://files.example/mrf.csv"),
-    )
+    assert locator.parse_hospital_hpt_locator(payload) == (_record("Hospital", "https://files.example/mrf.csv"),)
 
 
 @pytest.mark.parametrize(
@@ -60,43 +55,35 @@ def test_reviewed_locator_syntax_normalizations(payload):
             "control_character",
         ),
         (
-            b"location-name: Hospital\n"
-            b"mrf-url: https://files.example/mrf.csv\n\n.csv\n",
+            b"location-name: Hospital\nmrf-url: https://files.example/mrf.csv\n\n.csv\n",
             "line",
         ),
         (
-            b"location-name: Hospital\n"
-            b"mrf-url: https://files.example/mrf.csv\n.csv \n",
+            b"location-name: Hospital\nmrf-url: https://files.example/mrf.csv\n.csv \n",
             "line",
         ),
         (
-            b"location-name: Hospital\n"
-            b"mrf-url: https://files.example/mrf.csv\n.CSV\n",
+            b"location-name: Hospital\nmrf-url: https://files.example/mrf.csv\n.CSV\n",
             "line",
         ),
         (
-            b"location-name: Hospital\n"
-            b"mrf-url: https://files.example/mrf.csv?download=1\n.csv\n",
+            b"location-name: Hospital\nmrf-url: https://files.example/mrf.csv?download=1\n.csv\n",
             "line",
         ),
         (
-            b"location-name: Hospital\n"
-            b"mrf-url: mrf-url: mrf-url: https://files.example/mrf.csv\n",
+            b"location-name: Hospital\nmrf-url: mrf-url: mrf-url: https://files.example/mrf.csv\n",
             "mrf_url",
         ),
         (
-            b"location-name: Hospital\n"
-            b"mrf-url: MRF-URL: https://files.example/mrf.csv\n",
+            b"location-name: Hospital\nmrf-url: MRF-URL: https://files.example/mrf.csv\n",
             "mrf_url",
         ),
         (
-            b"location-name: Hospital\n"
-            b"mrf-url: mrf_url: https://files.example/mrf.csv\n",
+            b"location-name: Hospital\nmrf-url: mrf_url: https://files.example/mrf.csv\n",
             "mrf_url",
         ),
         (
-            b"location-name: Hospital\n"
-            b"mrf-url: mrf-url: relative.csv\n",
+            b"location-name: Hospital\nmrf-url: mrf-url: relative.csv\n",
             "mrf_url",
         ),
         (
@@ -114,9 +101,7 @@ def test_reviewed_locator_syntax_normalizations(payload):
             "line",
         ),
         (
-            b"location-name: Hospital\n"
-            b"source-page-url:\n/billing\n"
-            b"mrf-url: https://files.example/mrf.csv\n",
+            b"location-name: Hospital\nsource-page-url:\n/billing\nmrf-url: https://files.example/mrf.csv\n",
             "line",
         ),
         (
@@ -163,21 +148,9 @@ def test_underscore_aliases_keep_existing_validation(payload, reason):
     ),
 )
 @pytest.mark.parametrize("is_after_record", (False, True))
-def test_reserved_field_like_lines_never_become_headings(
-    malformed_line, is_after_record
-):
-    prefix = (
-        b"location-name: Hospital One\n"
-        b"mrf-url: https://files.example/one.csv\n\n"
-        if is_after_record
-        else b""
-    )
-    payload = (
-        prefix
-        + malformed_line
-        + b"\nlocation-name: Hospital Two\n"
-        b"mrf-url: https://files.example/two.csv\n"
-    )
+def test_reserved_field_like_lines_never_become_headings(malformed_line, is_after_record):
+    prefix = b"location-name: Hospital One\nmrf-url: https://files.example/one.csv\n\n" if is_after_record else b""
+    payload = prefix + malformed_line + b"\nlocation-name: Hospital Two\nmrf-url: https://files.example/two.csv\n"
     with pytest.raises(locator.HospitalHptLocatorError):
         locator.parse_hospital_hpt_locator(payload)
 
@@ -185,13 +158,11 @@ def test_reserved_field_like_lines_never_become_headings(
 @pytest.mark.parametrize(
     "payload",
     (
-        b"location-name: One\n\nSystem Two\n"
-        b"location-name: Two\nmrf-url: https://files.example/two.csv\n",
+        b"location-name: One\n\nSystem Two\nlocation-name: Two\nmrf-url: https://files.example/two.csv\n",
         b"location-name: One\nmrf-url: https://files.example/one.csv\n\n"
         b"System Two\nSystem Three\n"
         b"location-name: Two\nmrf-url: https://files.example/two.csv\n",
-        b"location-name: One\nmrf-url: https://files.example/one.csv\n\n"
-        b"System Two\n",
+        b"location-name: One\nmrf-url: https://files.example/one.csv\n\nSystem Two\n",
     ),
 )
 def test_inter_record_headings_require_one_complete_boundary(payload):
@@ -240,7 +211,10 @@ def test_repeated_contact_names_preserve_record_order():
     [
         (b"mrf-url: https://files.example/mrf.csv\nMRF-URL: https://files.example/mrf.csv\n", "duplicate_field"),
         (b"mrf-url: https://files.example/mrf.csv\nmrf_url: https://files.example/other.csv\n", "duplicate_field"),
-        (b"source-page-url: https://hospital.example/prices\nsource-page_url: https://hospital.example/other\n", "duplicate_field"),
+        (
+            b"source-page-url: https://hospital.example/prices\nsource-page_url: https://hospital.example/other\n",
+            "duplicate_field",
+        ),
         (b"contact-email: one@example.com\ncontact-email: two@example.com\n", "duplicate_field"),
         (b"unknown-field: one\nunknown-field: two\n", "duplicate_field"),
         (b"mrf-url: https://user:password@files.example/mrf.csv\n", "mrf_url"),
@@ -258,8 +232,7 @@ def test_repeated_contacts_do_not_relax_other_validation(fields, reason):
 def test_contact_names_still_require_a_location_first():
     with pytest.raises(locator.HospitalHptLocatorError, match="location_name"):
         locator.parse_hospital_hpt_locator(
-            b"contact-name: One\ncontact-name: Two\n"
-            b"location-name: Hospital\nmrf-url: https://files.example/mrf.csv\n"
+            b"contact-name: One\ncontact-name: Two\nlocation-name: Hospital\nmrf-url: https://files.example/mrf.csv\n"
         )
 
 
@@ -268,10 +241,9 @@ def _html_wrapper(fields: bytes) -> bytes:
         b'<!DOCTYPE html>\r\n<html lang="en"><head>\n'
         b'<link rel="preconnect" href="https://files.example">\n'
         b'<meta name="robots" content="index,follow">\n'
-        b'<style>.error{display:none}</style>\n'
-        b'<script>location-name: Decoy\nmrf-url: https://ignored.example/file</script>\n'
-        b'</head>\r\n<body>\r\n\t\t' + fields
-        + b'\n<script src="/email-decode.js"></script></body>\r\n</html>'
+        b"<style>.error{display:none}</style>\n"
+        b"<script>location-name: Decoy\nmrf-url: https://ignored.example/file</script>\n"
+        b"</head>\r\n<body>\r\n\t\t" + fields + b'\n<script src="/email-decode.js"></script></body>\r\n</html>'
     )
 
 
@@ -291,12 +263,8 @@ def test_html_wrapper_preserves_literal_records_and_query_bytes():
 
 def test_html_wrapper_allows_nonbinding_head_metadata():
     payload = _html_wrapper(b"location-name: Hospital\nmrf-url: https://files.example/a\n")
-    with_metadata = payload.replace(
-        b"<head>", b'<head><!-- metadata --><meta charset="utf-8"/>'
-    )
-    assert locator.parse_hospital_hpt_locator(with_metadata) == (
-        _record("Hospital", "https://files.example/a"),
-    )
+    with_metadata = payload.replace(b"<head>", b'<head><!-- metadata --><meta charset="utf-8"/>')
+    assert locator.parse_hospital_hpt_locator(with_metadata) == (_record("Hospital", "https://files.example/a"),)
 
 
 @pytest.mark.parametrize(
@@ -364,3 +332,37 @@ def test_html_wrapper_requires_complete_safe_envelope(change):
 def test_html_wrapper_retains_existing_field_validation(fields):
     with pytest.raises(locator.HospitalHptLocatorError):
         locator.parse_hospital_hpt_locator(_html_wrapper(fields))
+
+
+def test_bare_source_page_url_before_explicit_mrf_url_is_accepted():
+    """Accept an unlabeled source-page URL only when directly followed by mrf-url."""
+    payload = (
+        b"location-name: Example Valley Hospital\n"
+        b"https://hospital.example/patients-visitors/pricing-guide\n"
+        b"mrf-url: https://cdn.example/hospital_standardcharges.csv\n"
+        b"contact-name: Price Transparency Team\n"
+        b"contact-email: pricing@hospital.example\n"
+    )
+    assert locator.parse_hospital_hpt_locator(payload) == (
+        _record("Example Valley Hospital", "https://cdn.example/hospital_standardcharges.csv"),
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        b"location-name: Example Valley Hospital\n"
+        b"https://hospital.example/patients-visitors/pricing-guide\n"
+        b"contact-name: Price Transparency Team\n",
+        b"location-name: Example Valley Hospital\n"
+        b"https://hospital.example/pricing extra\n"
+        b"mrf-url: https://cdn.example/hospital_standardcharges.csv\n",
+        b"location-name: Example Valley Hospital\n"
+        b"https://\n"
+        b"mrf-url: https://cdn.example/hospital_standardcharges.csv\n",
+    ),
+)
+def test_invalid_bare_source_page_urls_remain_rejected(payload):
+    """Keep bare URLs without a valid source-page URL directly before mrf-url rejected."""
+    with pytest.raises(locator.HospitalHptLocatorError, match="mrf_url"):
+        locator.parse_hospital_hpt_locator(payload)
