@@ -7,9 +7,12 @@ import os
 import re
 from dataclasses import dataclass
 
-
 QPP_CSV_URL_TEMPLATE = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URL", "")).strip()
+QPP_CSV_URLS_JSON = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URLS_JSON", "")).strip()
+QPP_DATASET_ID = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_DATASET_ID", "a174-a962")).strip() or "a174-a962"
+QPP_METASTORE_DATASET_URL = "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items/{dataset_id}"
 SVI_CSV_URL_TEMPLATE = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_SVI_CSV_URL", "")).strip()
+SVI_RELEASE_YEAR = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_SVI_RELEASE_YEAR", "2022")), 2010)
 
 TEST_MAX_DOWNLOAD_BYTES = int(
     os.getenv(
@@ -55,9 +58,10 @@ def _is_environment_enabled(name: str, default: bool = False) -> bool:
 
 PROVIDER_QUALITY_QUEUE_NAME = "arq:ProviderQuality"
 PROVIDER_QUALITY_FINISH_QUEUE_NAME = "arq:ProviderQuality_finish"
-PROVIDER_QUALITY_MATERIALIZE_SHARD_QUEUE_NAME = str(
-    os.getenv("HLTHPRT_PROVIDER_QUALITY_MATERIALIZE_SHARD_QUEUE", PROVIDER_QUALITY_FINISH_QUEUE_NAME)
-).strip() or PROVIDER_QUALITY_FINISH_QUEUE_NAME
+PROVIDER_QUALITY_MATERIALIZE_SHARD_QUEUE_NAME = (
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MATERIALIZE_SHARD_QUEUE", PROVIDER_QUALITY_FINISH_QUEUE_NAME)).strip()
+    or PROVIDER_QUALITY_FINISH_QUEUE_NAME
+)
 # Kept for compatibility with tests/config; current ARQ client ignores per-job max tries kwargs.
 PROVIDER_QUALITY_MATERIALIZE_SHARD_MAX_TRIES = max(
     int(os.getenv("HLTHPRT_PROVIDER_QUALITY_MATERIALIZE_SHARD_MAX_TRIES", "20")),
@@ -121,8 +125,43 @@ PROVIDER_QUALITY_MAX_YEAR = max(
 )
 PROVIDER_QUALITY_YEAR_WINDOW = tuple(range(PROVIDER_QUALITY_MIN_YEAR, PROVIDER_QUALITY_MAX_YEAR + 1))
 
-PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v2.0")).strip() or "v2.0"
-_raw_provider_quality_benchmark_mode = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_BENCHMARK_MODE", "national")).strip().lower()
+
+def _validated_subsecond_lock_timeout(raw_timeout: str, default: str = "200ms") -> str:
+    cleaned = str(raw_timeout or "").strip()
+    match = re.fullmatch(r"(\d+)(ms|s)", cleaned)
+    if not match:
+        return default
+    magnitude = int(match.group(1))
+    unit = match.group(2)
+    millis = magnitude if unit == "ms" else magnitude * 1000
+    if millis < 1 or millis >= 1000:
+        return default
+    return f"{millis}ms"
+
+
+PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v3.0")).strip() or "v3.0"
+PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS = _is_environment_enabled(
+    "HLTHPRT_PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS",
+    default=False,
+)
+PROVIDER_QUALITY_PUBLISH_LOCK_TIMEOUT = _validated_subsecond_lock_timeout(
+    os.getenv("HLTHPRT_PROVIDER_QUALITY_PUBLISH_LOCK_TIMEOUT", "200ms"),
+)
+PROVIDER_QUALITY_PUBLISH_LOCK_RETRIES = max(
+    int(os.getenv("HLTHPRT_PROVIDER_QUALITY_PUBLISH_LOCK_RETRIES", "15")),
+    1,
+)
+PROVIDER_QUALITY_PUBLISH_LOCK_RETRY_BASE_SECONDS = max(
+    float(os.getenv("HLTHPRT_PROVIDER_QUALITY_PUBLISH_LOCK_RETRY_BASE_SECONDS", "0.1")),
+    0.02,
+)
+PROVIDER_QUALITY_PUBLISH_LOCK_RETRY_MAX_SECONDS = max(
+    float(os.getenv("HLTHPRT_PROVIDER_QUALITY_PUBLISH_LOCK_RETRY_MAX_SECONDS", "1.0")),
+    PROVIDER_QUALITY_PUBLISH_LOCK_RETRY_BASE_SECONDS,
+)
+_raw_provider_quality_benchmark_mode = (
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_BENCHMARK_MODE", "national")).strip().lower()
+)
 PROVIDER_QUALITY_BENCHMARK_MODE = (
     _raw_provider_quality_benchmark_mode
     if _raw_provider_quality_benchmark_mode in {"national", "state", "zip"}
@@ -146,7 +185,9 @@ if re.fullmatch(r"\d+(kB|MB|GB)", _raw_provider_quality_shard_work_mem):
     PROVIDER_QUALITY_SHARD_WORK_MEM = _raw_provider_quality_shard_work_mem
 else:
     PROVIDER_QUALITY_SHARD_WORK_MEM = "64MB"
-PROVIDER_QUALITY_SHARD_JIT = "on" if _is_environment_enabled("HLTHPRT_PROVIDER_QUALITY_SHARD_JIT", default=False) else "off"
+PROVIDER_QUALITY_SHARD_JIT = (
+    "on" if _is_environment_enabled("HLTHPRT_PROVIDER_QUALITY_SHARD_JIT", default=False) else "off"
+)
 PROVIDER_QUALITY_SHARD_MAX_PARALLEL_GATHER = int(os.getenv("HLTHPRT_PROVIDER_QUALITY_SHARD_MAX_PARALLEL_GATHER", "0"))
 PROVIDER_QUALITY_NATIONAL_MIN_PEER_N = max(
     int(os.getenv("HLTHPRT_PROVIDER_QUALITY_NATIONAL_MIN_PEER_N", "100")),
@@ -173,16 +214,24 @@ PROVIDER_QUALITY_PROCEDURE_MATCH_BANDS = max(
         int(math.ceil(PROVIDER_QUALITY_MINHASH_BANDS * PROVIDER_QUALITY_PROCEDURE_MATCH_THRESHOLD)),
     ),
 )
-PROVIDER_QUALITY_ZIP_MAX_RADIUS_MILES = max(float(os.getenv("HLTHPRT_PROVIDER_QUALITY_ZIP_MAX_RADIUS_MILES", "50")), 1.0)
-PROVIDER_QUALITY_ZIP_RADIUS_STEP_MILES = max(float(os.getenv("HLTHPRT_PROVIDER_QUALITY_ZIP_RADIUS_STEP_MILES", "10")), 1.0)
+PROVIDER_QUALITY_ZIP_MAX_RADIUS_MILES = max(
+    float(os.getenv("HLTHPRT_PROVIDER_QUALITY_ZIP_MAX_RADIUS_MILES", "50")), 1.0
+)
+PROVIDER_QUALITY_ZIP_RADIUS_STEP_MILES = max(
+    float(os.getenv("HLTHPRT_PROVIDER_QUALITY_ZIP_RADIUS_STEP_MILES", "10")), 1.0
+)
 PROVIDER_QUALITY_ZIP_MAX_RING = max(
     1,
     int(math.ceil(PROVIDER_QUALITY_ZIP_MAX_RADIUS_MILES / PROVIDER_QUALITY_ZIP_RADIUS_STEP_MILES)),
 )
 PROVIDER_QUALITY_SHRINKAGE_ALPHA = max(float(os.getenv("HLTHPRT_PROVIDER_QUALITY_SHRINKAGE_ALPHA", "100.0")), 1.0)
 PROVIDER_QUALITY_DEFAULT_SVI = min(max(float(os.getenv("HLTHPRT_PROVIDER_QUALITY_DEFAULT_SVI", "0.5")), 0.0), 1.0)
-PROVIDER_QUALITY_FAIL_ON_SOURCE_ERROR = _is_environment_enabled("HLTHPRT_PROVIDER_QUALITY_FAIL_ON_SOURCE_ERROR", default=True)
-PROVIDER_QUALITY_ALLOW_DEGRADED_TEST_ONLY = _is_environment_enabled("HLTHPRT_PROVIDER_QUALITY_ALLOW_DEGRADED_TEST_ONLY", default=True)
+PROVIDER_QUALITY_FAIL_ON_SOURCE_ERROR = _is_environment_enabled(
+    "HLTHPRT_PROVIDER_QUALITY_FAIL_ON_SOURCE_ERROR", default=True
+)
+PROVIDER_QUALITY_ALLOW_DEGRADED_TEST_ONLY = _is_environment_enabled(
+    "HLTHPRT_PROVIDER_QUALITY_ALLOW_DEGRADED_TEST_ONLY", default=True
+)
 PROVIDER_QUALITY_TEST_QPP_ROWS = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_TEST_QPP_ROWS", "5000")), 10)
 PROVIDER_QUALITY_TEST_SVI_ROWS = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_TEST_SVI_ROWS", "5000")), 10)
 POSTGRES_IDENTIFIER_MAX_LENGTH = 63

@@ -19,7 +19,7 @@ from tests.test_pricing_api import (
 )
 
 
-def _estimated_score_row(peer_count: int = 12) -> dict[str, object]:
+def _estimated_score_row(peer_count: int = 120) -> dict[str, object]:
     return {
         "peer_count": peer_count,
         "risk_ratio_point": 0.8,
@@ -32,12 +32,13 @@ def _estimated_score_row(peer_count: int = 12) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_estimated_quality_modes_skip_empty_and_unknown_cohorts():
+async def test_estimated_quality_modes_skip_empty_and_unknown_cohorts(monkeypatch):
+    monkeypatch.setattr(pricing_module, "_is_table_available", AsyncMock(return_value=False))
     domain_rows = [
-        {"domain": "unknown", "peer_count": 12},
+        {"domain": "unknown", "peer_count": 120},
         {
             "domain": "cost",
-            "peer_count": 12,
+            "peer_count": 120,
             "risk_ratio": 0.75,
             "score_0_100": 85.0,
             "ci75_low": 0.7,
@@ -87,7 +88,8 @@ async def test_estimated_quality_modes_skip_empty_and_unknown_cohorts():
 
 
 @pytest.mark.asyncio
-async def test_estimated_quality_modes_use_specialty_or_skip_missing_identity():
+async def test_estimated_quality_modes_use_specialty_or_skip_missing_identity(monkeypatch):
+    monkeypatch.setattr(pricing_module, "_is_table_available", AsyncMock(return_value=False))
     specialty_session = FakeSession(
         [
             FakeResult(rows=[_estimated_score_row()]),

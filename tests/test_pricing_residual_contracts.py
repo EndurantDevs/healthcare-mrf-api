@@ -13,9 +13,9 @@ from tests.test_pricing_api import FakeResult, FakeSession, make_request, pricin
 @pytest.mark.parametrize(
     ("risk_ratio", "expected_level"),
     [
-        (None, "$$$"),
-        (0.80, "$"),
-        (0.81, "$$"),
+        (None, None),
+        (0.79, "$"),
+        (0.80, "$$"),
         (0.90, "$$"),
         (0.91, "$$$"),
         (1.10, "$$$"),

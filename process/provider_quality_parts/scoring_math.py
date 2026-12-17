@@ -1,0 +1,757 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Canonical v3.0 mathematical scoring kernel shared by SQL materialization and live APIs."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
+
+MODEL_VERSION_V3 = "v3.0"
+
+# Domain weights (Rx explicitly zero in v3.0; sum of active base weights = 1.00).
+WEIGHT_COST = 0.35
+WEIGHT_APPROPRIATENESS = 0.25
+WEIGHT_EFFECTIVENESS = 0.40
+WEIGHT_RX = 0.0
+
+BASE_DOMAIN_WEIGHTS: dict[str, float] = {
+    "cost": WEIGHT_COST,
+    "appropriateness": WEIGHT_APPROPRIATENESS,
+    "effectiveness": WEIGHT_EFFECTIVENESS,
+}
+
+# Logistic score and z-quantiles.
+LOGISTIC_K = 3.75
+Z_75 = 1.1503493803760079
+Z_90 = 1.6448536269514722
+
+# Symmetric tier and cost-level thresholds.
+HIGH_TIER_RR_MAX = 1.0 / 1.15
+LOW_TIER_RR_MIN = 1.15
+MIN_TIER_CONFIDENCE = 55.0
+HIGH_CONFIDENCE_BAND_MIN = 80.0
+MEDIUM_CONFIDENCE_BAND_MIN = 55.0
+ESTIMATED_CONFIDENCE_CAP = 40.0
+
+COST_LEVEL_1_MAX = 0.80
+COST_LEVEL_2_MAX = 1.0 / 1.10
+COST_LEVEL_3_MAX = 1.10
+COST_LEVEL_4_MAX = 1.25
+
+# Measure clipping, deadband, shrinkage variance, and correlation defaults.
+APPROP_DEADBAND_RATIO = 1.25
+APPROP_DEADBAND_LOG = math.log(APPROP_DEADBAND_RATIO)
+APPROP_LOG_CAP = math.log(2.5)
+APPROP_VAR_NUM = 1.5
+APPROP_VAR_FLOOR = 0.0025
+APPROP_DEFAULT_TAU_SQ = 0.09
+
+COST_BENE_LOG_MIN = math.log(0.25)
+COST_BENE_LOG_MAX = math.log(4.0)
+COST_BENE_VAR_NUM = 2.0
+COST_BENE_VAR_FLOOR = 0.0036
+COST_BENE_DEFAULT_TAU_SQ = 0.16
+
+COST_OE_LOG_MIN = math.log(0.4)
+COST_OE_LOG_MAX = math.log(2.5)
+COST_OE_VAR_NUM = 1.0
+COST_OE_VAR_FLOOR = 0.0016
+COST_OE_TAU_SQ = 0.04
+COST_INTRA_DOMAIN_CORR = 0.50
+
+QPP_SCALE_LOG_PER_SD = math.log(1.25)
+QPP_LOG_CAP = math.log(2.0)
+QPP_SD_FLOOR = 20.0
+QPP_IQR_TO_SD = 1.349
+QPP_TAU_SQ = 0.04
+QPP_VAR_INDIVIDUAL = 0.008
+QPP_VAR_GROUP = 0.025
+QPP_VAR_CONFLICT_ADD = 0.020
+QPP_CONFLICT_SPREAD_THRESHOLD = 20.0
+QPP_APM_ZERO_FINAL_FLOOR = 60.0
+
+LOO_TAU_SQ_MIN = 0.01
+LOO_TAU_SQ_MAX = 0.36
+DEFAULT_COST_APPROP_CORR = 0.35
+MAX_COST_APPROP_CORR = 0.85
+
+# Feature hygiene and minimum cohort thresholds.
+HCC_RISK_MIN = 0.4
+HCC_RISK_MAX = 3.5
+HCC_APPROP_BETA = 0.40
+HCC_COST_BETA = 0.70
+COST_PROC_OE_MIN_BENES = 30.0
+COST_PROC_OE_MIN_ALLOWED_SHARE = 0.60
+COST_PROC_OE_MIN_SERVICE_SHARE = 0.60
+COST_BENE_MIN_BENES = 11.0
+MIN_LOCAL_PEER_N = 30
+MIN_NATIONAL_PEER_N = 100
+
+# Reliability-aware confidence calibration constants.
+CONFIDENCE_SE_SLOPE = 2.5
+CONFIDENCE_RELIABILITY_FLOOR = 0.20
+CONFIDENCE_RELIABILITY_SCALE = 0.80
+CONFIDENCE_COVERAGE_FLOOR = 0.50
+CONFIDENCE_COVERAGE_SCALE = 0.50
+
+_TWO_PLACES = Decimal("0.01")
+_SENTINEL_UNKNOWN = {"", "unknown", "none", "null", "n/a", "na"}
+
+
+def _is_finite_number(candidate: Any) -> bool:
+    if isinstance(candidate, bool):
+        return False
+    return isinstance(candidate, (int, float)) and math.isfinite(float(candidate))
+
+
+def _has_meaningful_identity(raw_text: Any) -> bool:
+    normalized = str(raw_text or "").strip().lower()
+    return normalized not in _SENTINEL_UNKNOWN
+
+
+def round_half_up_2(raw_number: float) -> float:
+    """Round to 2 decimal places using half-away-from-zero matching PostgreSQL ROUND(::numeric, 2)."""
+    if not _is_finite_number(raw_number):
+        return 0.0
+    quantized = Decimal(str(float(raw_number))).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+    return float(quantized)
+
+
+def sanitize_svi_score(raw_score: Any) -> float | None:
+    """Return a valid SVI percentile in [0.0, 1.0], filtering CDC sentinels such as -999."""
+    if raw_score is None or isinstance(raw_score, bool):
+        return None
+    try:
+        parsed = float(raw_score)
+    except TypeError, ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0 or parsed > 1.0:
+        return None
+    return parsed
+
+
+def is_valid_qpp_quality_score(
+    quality_score: Any,
+    attribution_type: str | None = None,
+    final_score: Any = None,
+) -> bool:
+    """Return True when QPP quality_score is valid in [0, 100] and not an APM 0-placeholder."""
+    if quality_score is None or isinstance(quality_score, bool):
+        return False
+    try:
+        q_val = float(quality_score)
+    except TypeError, ValueError:
+        return False
+    if not math.isfinite(q_val) or q_val < 0.0 or q_val > 100.0:
+        return False
+    attr_norm = str(attribution_type or "").strip().lower()
+    if q_val == 0.0 and "apm" in attr_norm:
+        try:
+            f_val = float(final_score) if final_score is not None else 0.0
+        except TypeError, ValueError:
+            f_val = 0.0
+        if math.isfinite(f_val) and f_val >= QPP_APM_ZERO_FINAL_FLOOR:
+            return False
+    return True
+
+
+def logistic_score_from_rr(risk_ratio: float | None) -> float | None:
+    """Map positive risk ratio to a reciprocal-symmetric [0, 100] score anchored at RR=1 -> 50."""
+    if not _is_finite_number(risk_ratio) or float(risk_ratio) <= 0.0:
+        return None
+    rr = float(risk_ratio)
+    raw = 100.0 / (1.0 + math.pow(rr, LOGISTIC_K))
+    return round_half_up_2(max(0.0, min(100.0, raw)))
+
+
+def cost_level_from_rr(cost_rr: float | None) -> str | None:
+    """Map cost risk ratio to log-symmetric 5-tier dollar levels ($ .. $$$$$)."""
+    if not _is_finite_number(cost_rr) or float(cost_rr) <= 0.0:
+        return None
+    rr = float(cost_rr)
+    if rr < COST_LEVEL_1_MAX:
+        return "$"
+    if rr < COST_LEVEL_2_MAX:
+        return "$$"
+    if rr <= COST_LEVEL_3_MAX:
+        return "$$$"
+    if rr <= COST_LEVEL_4_MAX:
+        return "$$$$"
+    return "$$$$$"
+
+
+def confidence_band_from_score(confidence_0_100: float | None) -> str:
+    """Classify numeric confidence into high / medium / low / none."""
+    if not _is_finite_number(confidence_0_100) or float(confidence_0_100) <= 0.0:
+        return "none"
+    conf = float(confidence_0_100)
+    if conf >= HIGH_CONFIDENCE_BAND_MIN:
+        return "high"
+    if conf >= MEDIUM_CONFIDENCE_BAND_MIN:
+        return "medium"
+    return "low"
+
+
+def leave_one_out_log_stats(
+    peer_n: int,
+    log_sum: float | None,
+    log_sq_sum: float | None,
+    is_member: bool,
+    self_log: float | None,
+    default_tau_sq: float,
+    *,
+    winsor_low: float | None = None,
+    winsor_high: float | None = None,
+) -> tuple[int, float | None, float]:
+    """Compute exact leave-one-out peer count, log-mean, and bounded log-variance tau^2."""
+    if peer_n <= 0 or not _is_finite_number(log_sum) or not _is_finite_number(log_sq_sum):
+        return 0, None, default_tau_sq
+    total_sum = float(log_sum)
+    total_sq = float(log_sq_sum)
+    should_remove = is_member and _is_finite_number(self_log)
+    if should_remove:
+        if peer_n <= 1:
+            return 0, None, default_tau_sq
+        contributed = float(self_log)
+        if _is_finite_number(winsor_low) and _is_finite_number(winsor_high):
+            lo_bound = float(winsor_low)
+            hi_bound = float(winsor_high)
+            if lo_bound <= hi_bound:
+                contributed = max(lo_bound, min(hi_bound, contributed))
+        loo_n = peer_n - 1
+        loo_sum = total_sum - contributed
+        loo_sq_sum = total_sq - contributed * contributed
+    else:
+        loo_n = peer_n
+        loo_sum = total_sum
+        loo_sq_sum = total_sq
+    if loo_n <= 0:
+        return 0, None, default_tau_sq
+    loo_mean = loo_sum / loo_n
+    if loo_n > 1:
+        raw_var = (loo_sq_sum - (loo_sum * loo_sum) / loo_n) / (loo_n - 1)
+        tau_sq = max(LOO_TAU_SQ_MIN, min(LOO_TAU_SQ_MAX, raw_var))
+    else:
+        tau_sq = default_tau_sq
+    return loo_n, loo_mean, tau_sq
+
+
+def _loo_single_quantile(
+    peer_n: int,
+    quantile_p: float,
+    self_qpp: float,
+    triplet: Sequence[float | None] | None,
+) -> float | None:
+    if triplet is None or len(triplet) < 3:
+        return None
+    v0, v1, v2 = triplet[0], triplet[1], triplet[2]
+    if not _is_finite_number(v0):
+        return None
+    val0 = float(v0)
+    val1 = float(v1) if _is_finite_number(v1) else val0
+    val2 = float(v2) if _is_finite_number(v2) else val1
+    h_pos = (peer_n - 2) * quantile_p
+    j0 = math.floor(h_pos)
+    j1 = math.ceil(h_pos)
+    alpha = h_pos - j0
+    u0 = val1 if self_qpp <= val0 else val0
+    if j1 == j0:
+        return u0
+    u1 = val2 if self_qpp <= val1 else val1
+    return u0 + alpha * (u1 - u0)
+
+
+def leave_one_out_qpp_quantiles(
+    peer_n: int,
+    is_member: bool,
+    self_qpp: float | None,
+    *,
+    q25_triplet: Sequence[float | None] | None = None,
+    q50_triplet: Sequence[float | None] | None = None,
+    q75_triplet: Sequence[float | None] | None = None,
+    fallback_median: float | None = None,
+    fallback_iqr: float | None = None,
+) -> tuple[int, float | None, float]:
+    """Compute exact O(1) leave-one-out QPP median and IQR from stored order-statistic triplets."""
+    if peer_n <= 0:
+        return 0, None, 0.0
+    should_remove = is_member and _is_finite_number(self_qpp)
+    loo_n = (peer_n - 1) if should_remove else peer_n
+    if loo_n <= 0:
+        return 0, None, 0.0
+    if should_remove and peer_n >= 3 and q50_triplet is not None:
+        self_val = float(self_qpp)
+        loo_median = _loo_single_quantile(peer_n, 0.50, self_val, q50_triplet)
+        loo_q25 = _loo_single_quantile(peer_n, 0.25, self_val, q25_triplet)
+        loo_q75 = _loo_single_quantile(peer_n, 0.75, self_val, q75_triplet)
+        if loo_median is not None:
+            iqr_val = (
+                max(0.0, loo_q75 - loo_q25)
+                if loo_q25 is not None and loo_q75 is not None
+                else max(0.0, float(fallback_iqr or 0.0))
+            )
+            return loo_n, loo_median, iqr_val
+    if not _is_finite_number(fallback_median):
+        return 0, None, 0.0
+    iqr_fallback = float(fallback_iqr) if _is_finite_number(fallback_iqr) else 0.0
+    return loo_n, float(fallback_median), max(0.0, iqr_fallback)
+
+
+def empirical_bayes_shrink(
+    raw_log_rr: float,
+    sampling_var: float,
+    tau_sq: float,
+    peer_n: int,
+) -> tuple[float, float, float]:
+    """Shrink log-risk ratio toward 0 with peer-mean uncertainty tau^2 / peer_n."""
+    if peer_n <= 0 or not _is_finite_number(raw_log_rr):
+        return 0.0, max(sampling_var, 1e-6), 0.0
+    safe_tau_sq = max(float(tau_sq), 1e-6)
+    peer_mean_var = safe_tau_sq / float(peer_n)
+    total_obs_var = max(float(sampling_var), 1e-6) + peer_mean_var
+    reliability = safe_tau_sq / (safe_tau_sq + total_obs_var)
+    shrunk_log_rr = reliability * float(raw_log_rr)
+    posterior_var = max(reliability * total_obs_var, 1e-6)
+    return shrunk_log_rr, posterior_var, reliability
+
+
+@dataclass(frozen=True)
+class QppPeerDistribution:
+    """Leave-one-out peer QPP distribution parameters for effectiveness scoring."""
+
+    median: float | None
+    iqr: float | None
+    peer_n: int
+    min_peer_n: int = MIN_LOCAL_PEER_N
+
+
+@dataclass(frozen=True)
+class _MeasureEstimate:
+    """Normalized posterior measure estimate before CI formatting."""
+
+    observed: float
+    target: float
+    log_rr: float
+    log_var: float
+    reliability: float
+    evidence_n: float
+    peer_n: int
+
+
+def _measure_payload(measure_id: str, domain: str, estimate: _MeasureEstimate) -> dict[str, Any]:
+    se = math.sqrt(max(estimate.log_var, 1e-9))
+    return {
+        "measure_id": measure_id,
+        "domain": domain,
+        "observed": estimate.observed,
+        "target": estimate.target,
+        "log_risk_ratio": estimate.log_rr,
+        "log_variance": estimate.log_var,
+        "shrinkage_reliability": estimate.reliability,
+        "risk_ratio": math.exp(estimate.log_rr),
+        "ci75_low": math.exp(estimate.log_rr - Z_75 * se),
+        "ci75_high": math.exp(estimate.log_rr + Z_75 * se),
+        "ci90_low": math.exp(estimate.log_rr - Z_90 * se),
+        "ci90_high": math.exp(estimate.log_rr + Z_90 * se),
+        "evidence_n": estimate.evidence_n,
+        "measure_peer_n": int(estimate.peer_n),
+    }
+
+
+def compute_appropriateness_measure_v3(
+    observed_day_rate: float | None,
+    effective_bene_n: float | None,
+    loo_peer_n: int,
+    loo_log_mean: float | None,
+    loo_tau_sq: float,
+    min_peer_n: int,
+) -> dict[str, Any] | None:
+    """Compute one-sided excess-utilization appropriateness measure with 1.25x deadband."""
+    if (
+        not _is_finite_number(observed_day_rate)
+        or float(observed_day_rate) <= 0.0
+        or not _is_finite_number(effective_bene_n)
+        or float(effective_bene_n) <= 0.0
+        or loo_peer_n < min_peer_n
+        or not _is_finite_number(loo_log_mean)
+    ):
+        return None
+    obs = float(observed_day_rate)
+    benes = float(effective_bene_n)
+    target_log = float(loo_log_mean)
+    raw_diff = math.log(obs) - target_log
+    excess_log_rr = min(APPROP_LOG_CAP, max(0.0, raw_diff - APPROP_DEADBAND_LOG))
+    sampling_var = (APPROP_VAR_NUM / max(benes, 1.0)) + APPROP_VAR_FLOOR
+    shrunk_log, post_var, reliability = empirical_bayes_shrink(
+        excess_log_rr,
+        sampling_var,
+        loo_tau_sq,
+        loo_peer_n,
+    )
+    return _measure_payload(
+        "utilization_excess_day_rate_v3",
+        "appropriateness",
+        _MeasureEstimate(obs, math.exp(target_log), shrunk_log, post_var, reliability, benes, loo_peer_n),
+    )
+
+
+def compute_bene_cost_v3(
+    observed_med_per_bene: float | None,
+    effective_bene_n: float | None,
+    loo_peer_n: int,
+    loo_log_mean: float | None,
+    loo_tau_sq: float,
+    min_peer_n: int,
+) -> dict[str, Any] | None:
+    """Compute HCC-adjusted non-drug medical allowed spend per beneficiary measure."""
+    if (
+        not _is_finite_number(observed_med_per_bene)
+        or float(observed_med_per_bene) <= 0.0
+        or not _is_finite_number(effective_bene_n)
+        or float(effective_bene_n) < COST_BENE_MIN_BENES
+        or loo_peer_n < min_peer_n
+        or not _is_finite_number(loo_log_mean)
+    ):
+        return None
+    obs = float(observed_med_per_bene)
+    benes = float(effective_bene_n)
+    target_log = float(loo_log_mean)
+    raw_log_rr = max(COST_BENE_LOG_MIN, min(COST_BENE_LOG_MAX, math.log(obs) - target_log))
+    sampling_var = (COST_BENE_VAR_NUM / max(benes, 1.0)) + COST_BENE_VAR_FLOOR
+    shrunk_log, post_var, reliability = empirical_bayes_shrink(
+        raw_log_rr,
+        sampling_var,
+        loo_tau_sq,
+        loo_peer_n,
+    )
+    return _measure_payload(
+        "cost_allowed_per_bene_v3",
+        "cost",
+        _MeasureEstimate(obs, math.exp(target_log), shrunk_log, post_var, reliability, benes, loo_peer_n),
+    )
+
+
+def compute_procedure_cost_v3(
+    observed_proc_oe: float | None,
+    effective_bene_n: float | None,
+    matched_allowed_share: float | None,
+    matched_service_share: float | None,
+    peer_n: int,
+    min_peer_n: int,
+) -> dict[str, Any] | None:
+    """Compute procedure-mix and place-of-service standardized O/E allowed cost ratio."""
+    if (
+        not _is_finite_number(observed_proc_oe)
+        or float(observed_proc_oe) <= 0.0
+        or not _is_finite_number(effective_bene_n)
+        or float(effective_bene_n) < COST_PROC_OE_MIN_BENES
+        or not _is_finite_number(matched_allowed_share)
+        or float(matched_allowed_share) < COST_PROC_OE_MIN_ALLOWED_SHARE
+        or not _is_finite_number(matched_service_share)
+        or float(matched_service_share) < COST_PROC_OE_MIN_SERVICE_SHARE
+        or peer_n < min_peer_n
+    ):
+        return None
+    obs = float(observed_proc_oe)
+    benes = float(effective_bene_n)
+    raw_log_rr = max(COST_OE_LOG_MIN, min(COST_OE_LOG_MAX, math.log(obs)))
+    sampling_var = (COST_OE_VAR_NUM / max(benes, 1.0)) + COST_OE_VAR_FLOOR
+    shrunk_log, post_var, reliability = empirical_bayes_shrink(
+        raw_log_rr,
+        sampling_var,
+        COST_OE_TAU_SQ,
+        peer_n,
+    )
+    return _measure_payload(
+        "cost_proc_oe_v3",
+        "cost",
+        _MeasureEstimate(obs, 1.0, shrunk_log, post_var, reliability, benes, peer_n),
+    )
+
+
+def compute_effectiveness_measure_v3(
+    observed_qpp: float | None,
+    attribution_type: str | None,
+    final_score: float | None,
+    quality_score_spread: float | None,
+    peer_distribution: QppPeerDistribution,
+    reporting_row_count: int | None = None,
+) -> dict[str, Any] | None:
+    """Compute IQR-scaled QPP effectiveness measure with attribution-aware uncertainty."""
+    if (
+        not is_valid_qpp_quality_score(observed_qpp, attribution_type, final_score)
+        or not _is_finite_number(peer_distribution.median)
+        or peer_distribution.peer_n < peer_distribution.min_peer_n
+    ):
+        return None
+    obs = float(observed_qpp)
+    median = float(peer_distribution.median)
+    iqr = float(peer_distribution.iqr) if _is_finite_number(peer_distribution.iqr) else 0.0
+    peer_sd = max(iqr / QPP_IQR_TO_SD, QPP_SD_FLOOR)
+    raw_log_rr = max(-QPP_LOG_CAP, min(QPP_LOG_CAP, ((median - obs) / peer_sd) * QPP_SCALE_LOG_PER_SD))
+    attr_norm = str(attribution_type or "").strip().lower()
+    base_var = QPP_VAR_INDIVIDUAL if attr_norm == "individual" else QPP_VAR_GROUP
+    has_conflict = (
+        _is_finite_number(quality_score_spread) and float(quality_score_spread) > QPP_CONFLICT_SPREAD_THRESHOLD
+    )
+    sampling_var = base_var + (QPP_VAR_CONFLICT_ADD if has_conflict else 0.0)
+    shrunk_log, post_var, reliability = empirical_bayes_shrink(
+        raw_log_rr,
+        sampling_var,
+        QPP_TAU_SQ,
+        peer_distribution.peer_n,
+    )
+    provider_evidence = float(reporting_row_count) if reporting_row_count and reporting_row_count > 0 else 1.0
+    return _measure_payload(
+        "qpp_quality_score_v3",
+        "effectiveness",
+        _MeasureEstimate(obs, median, shrunk_log, post_var, reliability, provider_evidence, peer_distribution.peer_n),
+    )
+
+
+def aggregate_domain_v3(
+    domain: str,
+    measures: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Aggregate 1 or 2 measures within a domain on the log-risk scale with correlated variance."""
+    valid_measures = [
+        measure
+        for measure in measures
+        if _is_finite_number(measure.get("log_risk_ratio"))
+        and _is_finite_number(measure.get("log_variance"))
+        and float(measure["log_variance"]) > 0.0
+    ]
+    if not valid_measures:
+        return None
+    if len(valid_measures) > 2:
+        raise ValueError(f"Unsupported measure count ({len(valid_measures)}) for domain '{domain}'.")
+    if len(valid_measures) == 1:
+        sole = valid_measures[0]
+        log_rr = float(sole["log_risk_ratio"])
+        log_var = float(sole["log_variance"])
+        reliability = float(sole.get("shrinkage_reliability") or 0.0)
+    else:
+        first, second = valid_measures[0], valid_measures[1]
+        log_rr = 0.5 * (float(first["log_risk_ratio"]) + float(second["log_risk_ratio"]))
+        var_1 = float(first["log_variance"])
+        var_2 = float(second["log_variance"])
+        corr = COST_INTRA_DOMAIN_CORR if domain == "cost" else 0.0
+        log_var = 0.25 * (var_1 + var_2) + 0.5 * corr * math.sqrt(var_1 * var_2)
+        reliability = 0.5 * (
+            float(first.get("shrinkage_reliability") or 0.0) + float(second.get("shrinkage_reliability") or 0.0)
+        )
+    se = math.sqrt(max(log_var, 1e-9))
+    rr = math.exp(log_rr)
+    evidence_n = max(float(measure.get("evidence_n") or 0.0) for measure in valid_measures)
+    return {
+        "domain": domain,
+        "log_risk_ratio": log_rr,
+        "log_variance": log_var,
+        "shrinkage_reliability": reliability,
+        "risk_ratio": rr,
+        "score_0_100": logistic_score_from_rr(rr),
+        "ci75_low": math.exp(log_rr - Z_75 * se),
+        "ci75_high": math.exp(log_rr + Z_75 * se),
+        "ci90_low": math.exp(log_rr - Z_90 * se),
+        "ci90_high": math.exp(log_rr + Z_90 * se),
+        "evidence_n": evidence_n,
+        "measure_count": len(valid_measures),
+    }
+
+
+def evaluate_tier_v3(
+    rr_point: float | None,
+    ci90_low: float | None,
+    ci90_high: float | None,
+    confidence_0_100: float | None,
+) -> dict[str, Any]:
+    """Evaluate symmetric v3.0 tier and borderline flags requiring confidence >= 55 and 90% CI separation."""
+    if not _is_finite_number(rr_point) or float(rr_point) <= 0.0:
+        return {
+            "tier": None,
+            "borderline_status": False,
+            "low_score_threshold_failed": False,
+            "low_confidence_threshold_failed": False,
+            "high_score_threshold_passed": False,
+            "high_confidence_threshold_passed": False,
+        }
+    rr = float(rr_point)
+    has_min_conf = _is_finite_number(confidence_0_100) and float(confidence_0_100) >= MIN_TIER_CONFIDENCE
+    is_low_score = rr >= LOW_TIER_RR_MIN
+    is_low_conf = _is_finite_number(ci90_low) and float(ci90_low) > 1.0
+    is_high_score = rr <= HIGH_TIER_RR_MAX
+    is_high_conf = _is_finite_number(ci90_high) and float(ci90_high) < 1.0
+
+    if has_min_conf and is_low_score and is_low_conf:
+        tier = "low"
+    elif has_min_conf and is_high_score and is_high_conf:
+        tier = "high"
+    else:
+        tier = "acceptable"
+
+    is_borderline = tier == "acceptable" and (
+        (is_low_score != is_low_conf)
+        or (is_high_score != is_high_conf)
+        or (not has_min_conf and ((is_low_score and is_low_conf) or (is_high_score and is_high_conf)))
+    )
+    return {
+        "tier": tier,
+        "borderline_status": is_borderline,
+        "low_score_threshold_failed": is_low_score,
+        "low_confidence_threshold_failed": is_low_conf,
+        "high_score_threshold_passed": is_high_score,
+        "high_confidence_threshold_passed": is_high_conf,
+    }
+
+
+def _collect_active_domains(
+    domains_by_name: Mapping[str, Mapping[str, Any] | None],
+) -> dict[str, Mapping[str, Any]]:
+    active_by_domain: dict[str, Mapping[str, Any]] = {}
+    for domain_name in BASE_DOMAIN_WEIGHTS:
+        domain_row = domains_by_name.get(domain_name)
+        if (
+            domain_row is not None
+            and _is_finite_number(domain_row.get("log_risk_ratio"))
+            and _is_finite_number(domain_row.get("log_variance"))
+            and float(domain_row["log_variance"]) > 0.0
+        ):
+            active_by_domain[domain_name] = domain_row
+    return active_by_domain
+
+
+def _composite_log_and_variance(
+    active_by_domain: Mapping[str, Mapping[str, Any]],
+    cov_cost_approp: float | None,
+) -> tuple[float, float, float, float]:
+    active_weight_sum = sum(BASE_DOMAIN_WEIGHTS[name] for name in active_by_domain)
+    norm_weights_by_domain = {name: BASE_DOMAIN_WEIGHTS[name] / active_weight_sum for name in active_by_domain}
+    overall_log_rr = sum(
+        norm_weights_by_domain[name] * float(domain_row["log_risk_ratio"])
+        for name, domain_row in active_by_domain.items()
+    )
+    overall_var = sum(
+        (norm_weights_by_domain[name] ** 2) * float(domain_row["log_variance"])
+        for name, domain_row in active_by_domain.items()
+    )
+    if "cost" in active_by_domain and "appropriateness" in active_by_domain:
+        corr = float(cov_cost_approp) if _is_finite_number(cov_cost_approp) else DEFAULT_COST_APPROP_CORR
+        corr = max(0.0, min(MAX_COST_APPROP_CORR, corr))
+        overall_var += (
+            2.0
+            * norm_weights_by_domain["cost"]
+            * norm_weights_by_domain["appropriateness"]
+            * corr
+            * math.sqrt(
+                float(active_by_domain["cost"]["log_variance"])
+                * float(active_by_domain["appropriateness"]["log_variance"])
+            )
+        )
+    mean_reliability = sum(
+        norm_weights_by_domain[name] * max(0.0, min(1.0, float(domain_row.get("shrinkage_reliability") or 0.0)))
+        for name, domain_row in active_by_domain.items()
+    )
+    return overall_log_rr, max(overall_var, 1e-9), active_weight_sum, mean_reliability
+
+
+def _compute_claims_only_baseline(
+    active_by_domain: Mapping[str, Mapping[str, Any]],
+) -> tuple[float | None, float | None]:
+    claims_domains = [name for name in ("cost", "appropriateness") if name in active_by_domain]
+    if not claims_domains:
+        return None, None
+    claims_weight_sum = sum(BASE_DOMAIN_WEIGHTS[name] for name in claims_domains)
+    claims_log_rr = sum(
+        (BASE_DOMAIN_WEIGHTS[name] / claims_weight_sum) * float(active_by_domain[name]["log_risk_ratio"])
+        for name in claims_domains
+    )
+    claims_only_rr = math.exp(claims_log_rr)
+    return claims_only_rr, logistic_score_from_rr(claims_only_rr)
+
+
+def compute_confidence_v3(
+    overall_se: float,
+    mean_reliability: float,
+    active_weight_sum: float,
+) -> float:
+    """Compute reliability-aware composite confidence in [0, 100]."""
+    clamped_rel = max(0.0, min(1.0, float(mean_reliability)))
+    precision_score = 100.0 * math.exp(-CONFIDENCE_SE_SLOPE * max(float(overall_se), 0.0))
+    reliability_factor = CONFIDENCE_RELIABILITY_FLOOR + CONFIDENCE_RELIABILITY_SCALE * math.sqrt(clamped_rel)
+    coverage_factor = CONFIDENCE_COVERAGE_FLOOR + CONFIDENCE_COVERAGE_SCALE * max(0.0, min(1.0, active_weight_sum))
+    raw_confidence = precision_score * reliability_factor * coverage_factor
+    return round_half_up_2(max(0.0, min(100.0, raw_confidence)))
+
+
+def combine_domains_v3(
+    domains_by_name: Mapping[str, Mapping[str, Any] | None],
+    *,
+    cov_cost_approp: float | None = None,
+) -> dict[str, Any] | None:
+    """Combine active v3.0 domains using exact covariance variance w^T Sigma w."""
+    active_by_domain = _collect_active_domains(domains_by_name)
+    if not active_by_domain:
+        return None
+    overall_log_rr, overall_var, active_weight_sum, mean_reliability = _composite_log_and_variance(
+        active_by_domain,
+        cov_cost_approp,
+    )
+    overall_se = math.sqrt(overall_var)
+    rr_point = math.exp(overall_log_rr)
+    ci75_low = math.exp(overall_log_rr - Z_75 * overall_se)
+    ci75_high = math.exp(overall_log_rr + Z_75 * overall_se)
+    ci90_low = math.exp(overall_log_rr - Z_90 * overall_se)
+    ci90_high = math.exp(overall_log_rr + Z_90 * overall_se)
+    score_0_100 = logistic_score_from_rr(rr_point)
+    confidence_0_100 = compute_confidence_v3(overall_se, mean_reliability, active_weight_sum)
+    tier_fields = evaluate_tier_v3(rr_point, ci90_low, ci90_high, confidence_0_100)
+    claims_only_rr, claims_only_score = _compute_claims_only_baseline(active_by_domain)
+
+    cost_domain = active_by_domain.get("cost")
+    has_claims = ("cost" in active_by_domain) or ("appropriateness" in active_by_domain)
+    has_effect = "effectiveness" in active_by_domain
+    score_method = "direct" if has_claims else ("mixed" if has_effect else "unavailable")
+    cost_source = "medicare_claims" if cost_domain is not None else "unavailable"
+    return {
+        "risk_ratio_point": rr_point,
+        "ci75_low": ci75_low,
+        "ci75_high": ci75_high,
+        "ci90_low": ci90_low,
+        "ci90_high": ci90_high,
+        "score_0_100": score_0_100,
+        "claims_only_rr_point": claims_only_rr,
+        "claims_only_score_0_100": claims_only_score,
+        "estimated_cost_level": cost_level_from_rr(float(cost_domain["risk_ratio"])) if cost_domain else None,
+        "confidence_0_100": confidence_0_100,
+        "confidence_band": confidence_band_from_score(confidence_0_100),
+        "data_coverage_0_100": round_half_up_2(100.0 * active_weight_sum),
+        "score_method": score_method,
+        "cost_source": cost_source,
+        "active_domain_count": len(active_by_domain),
+        "has_claims": has_claims,
+        "has_qpp": has_effect,
+        **tier_fields,
+    }
+
+
+def estimated_confidence_v3(profile: Mapping[str, Any], peer_count: int) -> float:
+    """Compute peer-estimated confidence strictly capped at <= 40 (never tier-eligible)."""
+    confidence = 12.0
+    if _has_meaningful_identity(profile.get("taxonomy_code")):
+        confidence += 10.0
+    if _has_meaningful_identity(profile.get("specialty_key")):
+        confidence += 5.0
+    if _has_meaningful_identity(profile.get("zip5")):
+        confidence += 5.0
+    elif _has_meaningful_identity(profile.get("state_key")):
+        confidence += 3.0
+    if _has_meaningful_identity(profile.get("provider_class")):
+        confidence += 3.0
+    if peer_count >= MIN_NATIONAL_PEER_N:
+        confidence += 5.0
+    elif peer_count >= MIN_LOCAL_PEER_N:
+        confidence += 3.0
+    return round_half_up_2(min(confidence, ESTIMATED_CONFIDENCE_CAP))

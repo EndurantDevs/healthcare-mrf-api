@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -548,22 +549,32 @@ def _find_dataset(catalog: dict[str, Any], landing_page: str) -> dict[str, Any]:
     return {**matches[0], "distribution": [item for dataset in matches for item in dataset.get("distribution", [])]}
 
 
-def _to_float(value: Any) -> float | None:
-    if value in (None, "", "*", "NA"):
+def _to_float(raw_text: Any) -> float | None:
+    if raw_text in (None, "", "*", "NA"):
         return None
     try:
-        return float(str(value).replace(",", ""))
-    except TypeError, ValueError:
+        parsed_float = float(str(raw_text).replace(",", ""))
+    except TypeError, ValueError, OverflowError:
         return None
+    if not math.isfinite(parsed_float):
+        return None
+    return parsed_float
 
 
-def _to_int(value: Any) -> int | None:
-    if value in (None, "", "*", "NA"):
+def _to_int(raw_text: Any) -> int | None:
+    if raw_text in (None, "", "*", "NA"):
+        return None
+    cleaned = str(raw_text).strip().replace(",", "")
+    if not cleaned:
         return None
     try:
-        return int(float(str(value).replace(",", "")))
-    except TypeError, ValueError:
-        return None
+        return int(cleaned)
+    except ValueError:
+        try:
+            parsed_float = float(cleaned)
+        except TypeError, ValueError, OverflowError:
+            return None
+        return int(parsed_float) if math.isfinite(parsed_float) else None
 
 
 def _to_npi(value: Any) -> int | None:
@@ -1261,6 +1272,15 @@ def _provider_row_from_source(
         "total_allowed_amount": _to_float(_row_value(source_row, "Tot_Mdcr_Alowd_Amt", "Tot_Drug_Cst")),
         "total_submitted_charges": _to_float(_row_value(source_row, "Tot_Sbmtd_Chrg", "Tot_Day_Suply")),
         "total_beneficiaries": _to_float(_row_value(source_row, "Tot_Benes")),
+        "med_tot_benes": _to_float(_row_value(source_row, "Med_Tot_Benes")),
+        "med_tot_srvcs": _to_float(_row_value(source_row, "Med_Tot_Srvcs")),
+        "med_tot_allowed_amount": _to_float(_row_value(source_row, "Med_Mdcr_Alowd_Amt")),
+        "med_tot_standardized_amount": _to_float(_row_value(source_row, "Med_Mdcr_Stdzd_Amt")),
+        "drug_tot_allowed_amount": _to_float(_row_value(source_row, "Drug_Mdcr_Alowd_Amt")),
+        "bene_avg_risk_score": _to_float(_row_value(source_row, "Bene_Avg_Risk_Scre")),
+        "bene_avg_age": _to_float(_row_value(source_row, "Bene_Avg_Age")),
+        "bene_dual_count": _to_float(_row_value(source_row, "Bene_Dual_Cnt")),
+        "bene_age_lt65_count": _to_float(_row_value(source_row, "Bene_Age_LT_65_Cnt")),
     }
     return provider_row_by_field, False
 
@@ -1340,7 +1360,9 @@ class _ProviderServiceCandidate:
     total_beneficiary_day_services: float | None
     total_submitted_charges: float | None
     total_allowed_amount: float | None
+    total_standardized_amount: float | None
     total_beneficiaries: float | None
+    drug_ind: str | None
     city: str | None
     state: str | None
     zip5: str | None
@@ -1377,6 +1399,22 @@ def _weighted_total(average_amount: float | None, total_services: float | None) 
     return average_amount * total_services
 
 
+def _normalize_drug_indicator(raw_indicator: str | None) -> str | None:
+    normalized = (raw_indicator or "").strip().upper()
+    if normalized in {"Y", "YES"}:
+        return "Y"
+    if normalized in {"N", "NO"}:
+        return "N"
+    return None
+
+
+def _location_weighted_total(average_amount: float | None, total_services: float | None) -> float | None:
+    if average_amount is None or total_services is None or total_services <= 0.0:
+        return None
+    total_amount = average_amount * total_services
+    return total_amount if math.isfinite(total_amount) else None
+
+
 def _provider_service_candidate(
     source_row: dict[str, Any],
     year: int,
@@ -1391,7 +1429,9 @@ def _provider_service_candidate(
         return None, True
     total_services = _to_float(_row_value(source_row, "Tot_Srvcs", "Tot_Clms"))
     average_allowed_amount = _to_float(_row_value(source_row, "Avg_Mdcr_Alowd_Amt"))
+    average_standardized_amount = _to_float(_row_value(source_row, "Avg_Mdcr_Stdzd_Amt", "AVG_MDCR_STDZD_AMT"))
     average_submitted_charge = _to_float(_row_value(source_row, "Avg_Sbmtd_Chrg"))
+    normalized_drug_ind = _normalize_drug_indicator(_to_str(_row_value(source_row, "HCPCS_Drug_Ind", "HCPCS_DRUG_IND")))
     return (
         _ProviderServiceCandidate(
             npi=npi,
@@ -1403,7 +1443,9 @@ def _provider_service_candidate(
             total_beneficiary_day_services=_to_float(_row_value(source_row, "Tot_Bene_Day_Srvcs", "Tot_30day_Fills")),
             total_submitted_charges=_weighted_total(average_submitted_charge, total_services),
             total_allowed_amount=_weighted_total(average_allowed_amount, total_services),
+            total_standardized_amount=_location_weighted_total(average_standardized_amount, total_services),
             total_beneficiaries=_to_float(_row_value(source_row, "Tot_Benes")),
+            drug_ind=normalized_drug_ind,
             city=_to_str(_row_value(source_row, "Rndrng_Prvdr_City", "Prscrbr_City")),
             state=state,
             zip5=_normalize_zip5(_row_value(source_row, "Rndrng_Prvdr_Zip5", "Prscrbr_zip5")),
@@ -1454,9 +1496,26 @@ def _merge_provider_procedure_fields(
             accumulated_fields[descriptive_field] = candidate_fields[descriptive_field]
 
 
-def _provider_location_fields(candidate: _ProviderServiceCandidate) -> dict[str, Any]:
+_DRUG_IND_CONFLICT = "__CONFLICT__"
+_AMOUNT_UNKNOWN = "__UNKNOWN__"
+_ROW_SEQ_COL = "__hp_row_seq__"
+
+
+def _initial_priced_amount(amount: float | None, is_priced_services: bool) -> Any:
+    """Return an explicit unknown-amount sentinel when positive services lack a priced amount."""
+    if not is_priced_services:
+        return None
+    return amount if amount is not None else _AMOUNT_UNKNOWN
+
+
+def _provider_location_fields(
+    candidate: _ProviderServiceCandidate,
+    location_key: int | None = None,
+) -> dict[str, Any]:
+    resolved_location_key = candidate.location_key if location_key is None else location_key
+    is_priced_services = candidate.total_services is not None and candidate.total_services > 0.0
     return {
-        "location_key": candidate.location_key,
+        "location_key": resolved_location_key,
         "npi": candidate.npi,
         "year": candidate.year,
         "procedure_code": candidate.procedure_code,
@@ -1466,46 +1525,411 @@ def _provider_location_fields(candidate: _ProviderServiceCandidate) -> dict[str,
         "zip5": candidate.zip5,
         "state_fips": candidate.state_fips,
         "country": candidate.country,
+        "reported_code": candidate.reported_code,
+        "drug_ind": candidate.drug_ind,
+        "total_beneficiaries": candidate.total_beneficiaries,
+        "total_services": candidate.total_services,
+        "total_beneficiary_day_services": candidate.total_beneficiary_day_services,
+        "total_allowed_amount": _initial_priced_amount(candidate.total_allowed_amount, is_priced_services),
+        "total_standardized_amount": _initial_priced_amount(candidate.total_standardized_amount, is_priced_services),
+        "total_submitted_charges": _initial_priced_amount(candidate.total_submitted_charges, is_priced_services),
     }
 
 
-async def _flush_location_rows(location_rows: list[dict[str, Any]], location_cls: type) -> None:
-    if not location_rows:
+def _merge_optional_max(existing: float | None, incoming: float | None) -> float | None:
+    if existing is None:
+        return incoming
+    if incoming is None:
+        return existing
+    return max(existing, incoming)
+
+
+def _merge_priced_amount(
+    existing_amount: Any,
+    existing_services: float | None,
+    incoming_amount: float | None,
+    incoming_services: float | None,
+) -> Any:
+    if existing_amount == _AMOUNT_UNKNOWN:
+        return _AMOUNT_UNKNOWN
+    has_existing_services = existing_services is not None and existing_services > 0.0
+    has_incoming_services = incoming_services is not None and incoming_services > 0.0
+    if has_existing_services and existing_amount is None:
+        return _AMOUNT_UNKNOWN
+    if has_incoming_services and incoming_amount is None:
+        return _AMOUNT_UNKNOWN
+    return _sum_optional(existing_amount, incoming_amount)
+
+
+def _merge_location_drug_ind(existing_drug_ind: Any, candidate_drug_ind: str | None) -> Any:
+    """Track conflicting Y/N drug_ind separately from missing values so row order cannot clear a conflict."""
+    if existing_drug_ind == _DRUG_IND_CONFLICT:
+        return _DRUG_IND_CONFLICT
+    if not candidate_drug_ind:
+        return existing_drug_ind
+    if existing_drug_ind is None:
+        return candidate_drug_ind
+    return existing_drug_ind if existing_drug_ind == candidate_drug_ind else _DRUG_IND_CONFLICT
+
+
+def _normalize_location_drug_ind_rows(location_rows: list[dict[str, Any]]) -> None:
+    """Resolve conflict and unknown-amount sentinels to NULL before database insertion."""
+    for location_fields in location_rows:
+        if location_fields.get("drug_ind") == _DRUG_IND_CONFLICT:
+            location_fields["drug_ind"] = None
+        for amount_field in ("total_allowed_amount", "total_standardized_amount", "total_submitted_charges"):
+            if location_fields.get(amount_field) == _AMOUNT_UNKNOWN:
+                location_fields[amount_field] = None
+
+
+def _merge_provider_location_candidate(
+    accumulated_location: dict[str, Any],
+    candidate: _ProviderServiceCandidate,
+) -> None:
+    existing_services = accumulated_location.get("total_services")
+    incoming_services = candidate.total_services
+    accumulated_location["total_allowed_amount"] = _merge_priced_amount(
+        accumulated_location.get("total_allowed_amount"),
+        existing_services,
+        candidate.total_allowed_amount if incoming_services and incoming_services > 0.0 else None,
+        incoming_services,
+    )
+    accumulated_location["total_standardized_amount"] = _merge_priced_amount(
+        accumulated_location.get("total_standardized_amount"),
+        existing_services,
+        candidate.total_standardized_amount if incoming_services and incoming_services > 0.0 else None,
+        incoming_services,
+    )
+    accumulated_location["total_submitted_charges"] = _merge_priced_amount(
+        accumulated_location.get("total_submitted_charges"),
+        existing_services,
+        candidate.total_submitted_charges if incoming_services and incoming_services > 0.0 else None,
+        incoming_services,
+    )
+    accumulated_location["total_services"] = _sum_optional(existing_services, incoming_services)
+    accumulated_location["total_beneficiary_day_services"] = _sum_optional(
+        accumulated_location.get("total_beneficiary_day_services"),
+        candidate.total_beneficiary_day_services,
+    )
+    accumulated_location["total_beneficiaries"] = _merge_optional_max(
+        accumulated_location.get("total_beneficiaries"),
+        candidate.total_beneficiaries,
+    )
+    if not accumulated_location.get("reported_code") and candidate.reported_code:
+        accumulated_location["reported_code"] = candidate.reported_code
+    accumulated_location["drug_ind"] = _merge_location_drug_ind(
+        accumulated_location.get("drug_ind"),
+        candidate.drug_ind,
+    )
+
+
+async def _flush_ready_location_rows(
+    ready_locations: list[dict[str, Any]],
+    location_cls: type,
+) -> None:
+    if not ready_locations:
         return
-    unique_location_rows = _dedupe_rows(location_rows, ("location_key",))
-    unique_location_rows.sort(key=lambda location_fields: location_fields.get("location_key"))
-    await _push_objects_with_retry(unique_location_rows, location_cls)
-    location_rows.clear()
+    _normalize_location_drug_ind_rows(ready_locations)
+    ready_locations.sort(key=lambda location_fields: location_fields.get("location_key"))
+    for location_batch in _chunk_rows(ready_locations, IMPORT_BATCH_SIZE):
+        await _push_objects_with_retry(location_batch, location_cls)
+    ready_locations.clear()
 
 
-async def _flush_provider_procedure_rows(
-    provider_procedure_by_key: dict[tuple[int, int, int], dict[str, Any]],
+async def _flush_ready_procedure_rows(
+    ready_procedures: list[dict[str, Any]],
     provider_procedure_cls: type,
 ) -> None:
-    procedure_rows = list(provider_procedure_by_key.values())
-    procedure_rows.sort(
+    if not ready_procedures:
+        return
+    ready_procedures.sort(
         key=lambda procedure_fields: (
             procedure_fields.get("npi"),
             procedure_fields.get("year"),
             procedure_fields.get("procedure_code"),
         )
     )
-    for procedure_batch in _chunk_rows(procedure_rows, IMPORT_BATCH_SIZE):
+    for procedure_batch in _chunk_rows(ready_procedures, IMPORT_BATCH_SIZE):
         await _push_objects_with_retry(procedure_batch, provider_procedure_cls)
+    ready_procedures.clear()
 
 
-async def _load_provider_service_rows(
+async def _flush_provider_procedure_rows(
+    provider_procedure_by_key: dict[tuple[int, int, int], dict[str, Any]],
+    provider_procedure_cls: type,
+) -> None:
+    await _flush_ready_procedure_rows(list(provider_procedure_by_key.values()), provider_procedure_cls)
+
+
+async def _flush_location_rows(location_rows: list[dict[str, Any]], location_cls: type) -> None:
+    if not location_rows:
+        return
+    _normalize_location_drug_ind_rows(location_rows)
+    unique_location_rows = _dedupe_rows(location_rows, ("location_key",))
+    unique_location_rows.sort(key=lambda location_fields: location_fields.get("location_key"))
+    await _push_objects_with_retry(unique_location_rows, location_cls)
+    location_rows.clear()
+
+
+def _accumulate_provider_service_candidate(
+    candidate: _ProviderServiceCandidate,
+    provider_procedure_by_key: dict[tuple[int, int, int], dict[str, Any]],
+    location_by_key: dict[int, dict[str, Any]],
+) -> None:
+    candidate_fields = _provider_procedure_fields(candidate)
+    accumulated_fields = provider_procedure_by_key.get(candidate.procedure_key)
+    if accumulated_fields is None:
+        provider_procedure_by_key[candidate.procedure_key] = candidate_fields
+    else:
+        _merge_provider_procedure_fields(accumulated_fields, candidate_fields)
+    location_key = candidate.location_key
+    accumulated_location = location_by_key.get(location_key)
+    if accumulated_location is None:
+        location_by_key[location_key] = _provider_location_fields(candidate, location_key)
+    else:
+        _merge_provider_location_candidate(accumulated_location, candidate)
+
+
+async def _flush_completed_npi_group(
+    provider_procedure_by_key: dict[tuple[int, int, int], dict[str, Any]],
+    location_by_key: dict[int, dict[str, Any]],
+    ready_procedures: list[dict[str, Any]],
+    ready_locations: list[dict[str, Any]],
+    provider_procedure_cls: type,
+    location_cls: type,
+) -> None:
+    ready_procedures.extend(provider_procedure_by_key.values())
+    ready_locations.extend(location_by_key.values())
+    provider_procedure_by_key.clear()
+    location_by_key.clear()
+    if len(ready_locations) >= IMPORT_BATCH_SIZE:
+        await _flush_ready_location_rows(ready_locations, location_cls)
+    if len(ready_procedures) >= IMPORT_BATCH_SIZE:
+        await _flush_ready_procedure_rows(ready_procedures, provider_procedure_cls)
+
+
+async def _is_provider_service_csv_monotonic_npi(path: str, test_mode: bool, year: int = 0) -> bool:
+    """Pre-scan accepted service candidates so monotonic streaming matches loader test cutoffs."""
+    last_npi: int | None = None
+    row_number = 0
+    seen_valid = 0
+    async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+        async for source_row in AsyncDictReader(source_handle):
+            row_number += 1
+            if test_mode and not _row_allowed_for_test(row_number):
+                continue
+            candidate, _invalid_state = _provider_service_candidate(source_row, year)
+            if candidate is None:
+                continue
+            npi_val = candidate.npi
+            if last_npi is not None and npi_val < last_npi:
+                return False
+            last_npi = npi_val
+            seen_valid += 1
+            if test_mode and seen_valid >= TEST_PROVIDER_SERVICE_ROW_LIMIT:
+                break
+    return True
+
+
+async def _write_npi_buckets(
+    path: str,
+    bucket_dir: str,
+    test_mode: bool,
+    bucket_count: int,
+    *,
+    year: int = 0,
+    hash_seed: int = 2654435761,
+) -> list[tuple[str, int]]:
+    """Partition accepted provider_service rows into bounded per-hash bucket CSV files."""
+    bucket_paths: list[str] = [""] * bucket_count
+    bucket_counts: list[int] = [0] * bucket_count
+    bucket_handles = []
+    bucket_writers: list[csv.DictWriter | None] = [None] * bucket_count
+    row_number = 0
+    accepted = 0
+    try:
+        async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+            async for source_row in AsyncDictReader(source_handle):
+                row_number += 1
+                if test_mode and not _row_allowed_for_test(row_number):
+                    continue
+                candidate, _invalid_state = _provider_service_candidate(source_row, year)
+                if candidate is None:
+                    continue
+                npi_val = candidate.npi
+                bucket_idx = (((abs(npi_val) * hash_seed) ^ (abs(npi_val) >> 13)) >> 16) % bucket_count
+                writer = bucket_writers[bucket_idx]
+                if writer is None:
+                    b_path = str(Path(bucket_dir) / f"bucket_{bucket_idx}.csv")
+                    handle = open(b_path, "w", encoding="utf-8", newline="")
+                    bucket_paths[bucket_idx] = b_path
+                    bucket_handles.append(handle)
+                    writer = csv.DictWriter(handle, fieldnames=list(source_row.keys()))
+                    writer.writeheader()
+                    bucket_writers[bucket_idx] = writer
+                writer.writerow(source_row)
+                bucket_counts[bucket_idx] += 1
+                accepted += 1
+                if test_mode and accepted >= TEST_PROVIDER_SERVICE_ROW_LIMIT:
+                    break
+    finally:
+        for handle in bucket_handles:
+            handle.close()
+    return [(b_path, count) for b_path, count in zip(bucket_paths, bucket_counts) if b_path and count > 0]
+
+
+def _write_sorted_npi_run(
+    run_rows: list[tuple[int, int, dict[str, Any]]],
+    run_path: str,
+    fieldnames: list[str],
+    *,
+    include_seq: bool = True,
+) -> None:
+    """Sort one bounded chunk of CSV rows by (NPI, global source sequence) and write a temporary run file."""
+    run_rows.sort(key=lambda item: (item[0], item[1]))
+    run_fieldnames = [*fieldnames, _ROW_SEQ_COL] if include_seq else fieldnames
+    with open(run_path, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=run_fieldnames)
+        writer.writeheader()
+        for _, seq_idx, row_map in run_rows:
+            writer.writerow({**row_map, _ROW_SEQ_COL: seq_idx} if include_seq else row_map)
+
+
+def _merge_sorted_npi_runs(run_paths: list[str], output_path: str, fieldnames: list[str]) -> None:
+    """Merge sorted NPI run CSVs in original global sequence order for equal NPIs."""
+    import heapq
+
+    handles = [open(run_path, "r", encoding="utf-8-sig", newline="") for run_path in run_paths]
+    try:
+        iterators = [
+            (
+                (
+                    _to_npi(_row_value(row, "Rndrng_NPI", "PRSCRBR_NPI", "Prscrbr_NPI")) or 0,
+                    int(row.pop(_ROW_SEQ_COL, idx)),
+                    row,
+                )
+                for idx, row in enumerate(csv.DictReader(handle))
+            )
+            for handle in handles
+        ]
+        with open(output_path, "w", encoding="utf-8", newline="") as out_handle:
+            writer = csv.DictWriter(out_handle, fieldnames=fieldnames)
+            writer.writeheader()
+            for _, _, row_map in heapq.merge(*iterators, key=lambda item: (item[0], item[1])):
+                writer.writerow(row_map)
+    finally:
+        for handle in handles:
+            handle.close()
+
+
+async def _external_sort_csv_by_npi(
+    path: str,
+    work_dir: str,
+    max_rows_per_run: int = 25000,
+) -> str:
+    """Externally sort an oversized bucket CSV by NPI so downstream streaming uses O(1) memory."""
+    run_paths: list[str] = []
+    fieldnames: list[str] = []
+    buffered_rows: list[tuple[int, int, dict[str, Any]]] = []
+    row_seq = 0
+    async with async_open(path, "r", encoding="utf-8-sig") as source_handle:
+        async for source_row in AsyncDictReader(source_handle):
+            if not fieldnames:
+                fieldnames = list(source_row.keys())
+            npi_val = _to_npi(_row_value(source_row, "Rndrng_NPI", "PRSCRBR_NPI", "Prscrbr_NPI"))
+            if npi_val is None:
+                continue
+            row_seq += 1
+            buffered_rows.append((npi_val, row_seq, source_row))
+            if len(buffered_rows) >= max_rows_per_run:
+                run_path = str(Path(work_dir) / f"run_{len(run_paths)}.csv")
+                _write_sorted_npi_run(buffered_rows, run_path, fieldnames, include_seq=True)
+                run_paths.append(run_path)
+                buffered_rows.clear()
+    if buffered_rows:
+        run_path = str(Path(work_dir) / f"run_{len(run_paths)}.csv")
+        _write_sorted_npi_run(buffered_rows, run_path, fieldnames, include_seq=bool(run_paths))
+        run_paths.append(run_path)
+        buffered_rows.clear()
+    if len(run_paths) == 1:
+        return run_paths[0]
+    merged_path = str(Path(work_dir) / "merged_sorted.csv")
+    if fieldnames:
+        _merge_sorted_npi_runs(run_paths, merged_path, fieldnames)
+    return merged_path if run_paths else path
+
+
+async def _load_provider_service_sorted_bucket(
+    bucket_path: str,
+    provider_procedure_cls: type,
+    location_cls: type,
+    year: int,
+    max_rows_per_bucket: int,
+) -> None:
+    """Sort an oversized bucket externally by NPI on the source workspace volume and stream it."""
+    spill_parent = str(Path(bucket_path).resolve().parent)
+    with tempfile.TemporaryDirectory(prefix="claims_npi_sort_", dir=spill_parent) as sort_dir:
+        sorted_path = await _external_sort_csv_by_npi(bucket_path, sort_dir, max_rows_per_bucket)
+        await _load_provider_service_rows_direct(
+            sorted_path, provider_procedure_cls, location_cls, year, test_mode=False, is_monotonic_npi=True
+        )
+
+
+async def _load_provider_service_partitioned(
     path: str,
     provider_procedure_cls: type,
     location_cls: type,
     year: int,
     test_mode: bool,
+    bucket_count: int = 32,
+    *,
+    max_rows_per_bucket: int = 25000,
+    depth: int = 0,
 ) -> None:
-    """Load provider procedure and location rows from claims data."""
+    """Recursively hash-partition unsorted provider_service rows on the source workspace volume."""
+    hash_seed = (2654435761 + depth * 2246822519) & 0xFFFFFFFF or 2654435761
+    spill_parent = str(Path(path).resolve().parent)
+    with tempfile.TemporaryDirectory(prefix=f"claims_npi_buckets_d{depth}_", dir=spill_parent) as bucket_dir:
+        bucket_entries = await _write_npi_buckets(
+            path, bucket_dir, test_mode, bucket_count, year=year, hash_seed=hash_seed
+        )
+        for b_path, row_count in bucket_entries:
+            if row_count > max_rows_per_bucket and depth < 3:
+                await _load_provider_service_partitioned(
+                    b_path,
+                    provider_procedure_cls,
+                    location_cls,
+                    year,
+                    test_mode=False,
+                    bucket_count=bucket_count,
+                    max_rows_per_bucket=max_rows_per_bucket,
+                    depth=depth + 1,
+                )
+            elif row_count > max_rows_per_bucket:
+                await _load_provider_service_sorted_bucket(
+                    b_path, provider_procedure_cls, location_cls, year, max_rows_per_bucket
+                )
+            else:
+                await _load_provider_service_rows_direct(
+                    b_path, provider_procedure_cls, location_cls, year, test_mode=False, is_monotonic_npi=False
+                )
 
+
+async def _load_provider_service_rows_direct(
+    path: str,
+    provider_procedure_cls: type,
+    location_cls: type,
+    year: int,
+    *,
+    test_mode: bool,
+    is_monotonic_npi: bool,
+) -> None:
+    """Aggregate and flush provider procedure/location rows (streaming when monotonic, exact per-bucket otherwise)."""
     provider_procedure_by_key: dict[tuple[int, int, int], dict[str, Any]] = {}
-    location_rows: list[dict[str, Any]] = []
-    seen_location_keys: set[int] = set()
+    location_by_key: dict[int, dict[str, Any]] = {}
+    ready_procedures: list[dict[str, Any]] = []
+    ready_locations: list[dict[str, Any]] = []
+    current_npi: int | None = None
     accepted_rows = 0
     invalid_state_rows = 0
     progress_start = time.monotonic()
@@ -1523,29 +1947,47 @@ async def _load_provider_service_rows(
             if candidate is None:
                 invalid_state_rows += int(has_invalid_state)
                 continue
-            candidate_fields = _provider_procedure_fields(candidate)
-            accumulated_fields = provider_procedure_by_key.get(candidate.procedure_key)
-            if accumulated_fields is None:
-                provider_procedure_by_key[candidate.procedure_key] = candidate_fields
-            else:
-                _merge_provider_procedure_fields(accumulated_fields, candidate_fields)
-            if candidate.location_key not in seen_location_keys:
-                seen_location_keys.add(candidate.location_key)
-                location_rows.append(_provider_location_fields(candidate))
-            if len(location_rows) >= IMPORT_BATCH_SIZE:
-                await _flush_location_rows(location_rows, location_cls)
+            if is_monotonic_npi and current_npi is not None and candidate.npi != current_npi:
+                await _flush_completed_npi_group(
+                    provider_procedure_by_key,
+                    location_by_key,
+                    ready_procedures,
+                    ready_locations,
+                    provider_procedure_cls,
+                    location_cls,
+                )
+            current_npi = candidate.npi
+            _accumulate_provider_service_candidate(candidate, provider_procedure_by_key, location_by_key)
             accepted_rows += 1
             if test_mode and accepted_rows >= TEST_PROVIDER_SERVICE_ROW_LIMIT:
                 break
 
-    await _flush_location_rows(location_rows, location_cls)
-    await _flush_provider_procedure_rows(provider_procedure_by_key, provider_procedure_cls)
+    ready_locations.extend(location_by_key.values())
+    ready_procedures.extend(provider_procedure_by_key.values())
+    await _flush_ready_location_rows(ready_locations, location_cls)
+    await _flush_ready_procedure_rows(ready_procedures, provider_procedure_cls)
     _print_row_progress("provider_service", row_number, accepted_rows, progress_start, final=True)
     if invalid_state_rows:
         _safe_print(
             f"[warn] provider_service stage skipped {invalid_state_rows:,} rows due to invalid state values.",
             flush=True,
         )
+
+
+async def _load_provider_service_rows(
+    path: str,
+    provider_procedure_cls: type,
+    location_cls: type,
+    year: int,
+    test_mode: bool,
+) -> None:
+    """Load provider procedure and location rows with verified-monotonic streaming or hash-bucketed fallback."""
+    if await _is_provider_service_csv_monotonic_npi(path, test_mode, year=year):
+        await _load_provider_service_rows_direct(
+            path, provider_procedure_cls, location_cls, year, test_mode=test_mode, is_monotonic_npi=True
+        )
+        return
+    await _load_provider_service_partitioned(path, provider_procedure_cls, location_cls, year, test_mode)
 
 
 def _geo_level_priority(source_row: dict[str, Any]) -> int:
@@ -2470,18 +2912,28 @@ async def _collect_cost_level_diagnostics(classes: dict[str, type], schema: str)
     }
 
 
-async def _publish_by_table_rename(classes: dict[str, type], schema: str) -> None:
-    final_classes = (
-        PricingProvider,
-        PricingProcedure,
-        PricingProviderProcedure,
-        PricingProviderProcedureLocation,
-        PricingProviderProcedureCostProfile,
-        PricingProcedurePeerStats,
-        PricingProcedureGeoBenchmark,
-    )
+def _is_claims_publish_lock_error(exc: BaseException) -> bool:
+    visited_ids: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in visited_ids:
+        visited_ids.add(id(current))
+        sqlstate = getattr(current, "sqlstate", None) or getattr(current, "pgcode", None)
+        if sqlstate in {"55P03", "40P01"}:
+            return True
+        message = str(current).lower()
+        if any(marker in message for marker in ("55p03", "lock timeout", "could not obtain lock", "deadlock")):
+            return True
+        current = getattr(current, "orig", None) or current.__cause__ or current.__context__
+    return False
 
+
+async def _publish_claims_once(
+    final_classes: tuple[type, ...],
+    classes: dict[str, type],
+    schema: str,
+) -> None:
     async with db.transaction():
+        await db.status("SET LOCAL lock_timeout = '200ms';")
         for cls in final_classes:
             staged_class = classes[cls.__name__]
             table = cls.__main_table__
@@ -2514,6 +2966,26 @@ async def _publish_by_table_rename(classes: dict[str, type], schema: str) -> Non
         await mark_procedure_taxonomy_inputs_changed(
             schema, db.status, PricingProvider.__main_table__, PricingProviderProcedure.__main_table__
         )
+
+
+async def _publish_by_table_rename(classes: dict[str, type], schema: str) -> None:
+    final_classes = (
+        PricingProvider,
+        PricingProcedure,
+        PricingProviderProcedure,
+        PricingProviderProcedureLocation,
+        PricingProviderProcedureCostProfile,
+        PricingProcedurePeerStats,
+        PricingProcedureGeoBenchmark,
+    )
+    for attempt in range(1, 16):
+        try:
+            await _publish_claims_once(final_classes, classes, schema)
+            return
+        except Exception as exc:
+            if not _is_claims_publish_lock_error(exc) or attempt >= 15:
+                raise
+            await asyncio.sleep(0.2 * attempt)
 
 
 @dataclass(frozen=True)

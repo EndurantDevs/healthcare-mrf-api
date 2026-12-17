@@ -9,6 +9,7 @@ from tests.test_process_provider_quality_unit import (
     provider_quality_cohort_context,
 )
 
+
 @pytest.mark.asyncio
 async def test_load_qpp_rows_parses_real_cms_field_names(monkeypatch, tmp_path):
     csv_path = tmp_path / "qpp_real_headers.csv"
@@ -56,9 +57,15 @@ async def test_materialize_query_contains_state_benchmark_and_extra_measures(mon
     staging_classes_by_name = {
         "PricingQppProvider": type("QppStage", (), {"__tablename__": "pricing_qpp_provider_stage"}),
         "PricingSviZcta": type("SviStage", (), {"__tablename__": "pricing_svi_zcta_stage"}),
-        "PricingProviderQualityMeasure": type("MeasureStage", (), {"__tablename__": "pricing_provider_quality_measure_stage"}),
-        "PricingProviderQualityDomain": type("DomainStage", (), {"__tablename__": "pricing_provider_quality_domain_stage"}),
-        "PricingProviderQualityScore": type("ScoreStage", (), {"__tablename__": "pricing_provider_quality_score_stage"}),
+        "PricingProviderQualityMeasure": type(
+            "MeasureStage", (), {"__tablename__": "pricing_provider_quality_measure_stage"}
+        ),
+        "PricingProviderQualityDomain": type(
+            "DomainStage", (), {"__tablename__": "pricing_provider_quality_domain_stage"}
+        ),
+        "PricingProviderQualityScore": type(
+            "ScoreStage", (), {"__tablename__": "pricing_provider_quality_score_stage"}
+        ),
     }
 
     await provider_quality._materialize_quality_rows(staging_classes_by_name, "mrf", "run_test")
@@ -97,7 +104,7 @@ async def test_materialize_cohort_query_skips_unusable_lsh_and_l0(monkeypatch):
     await provider_quality._materialize_quality_rows_cohort(classes, "mrf", "run_test")
 
     materialize_sql = "\n".join(statements)
-    assert "taxonomy_choice AS (" in materialize_sql
+    assert "taxonomy_ranked AS (" in materialize_sql
     assert "provider_enrichment_choice AS (" in materialize_sql
     assert "doctor_address_choice AS (" in materialize_sql
     assert "unified_address_choice AS (" in materialize_sql
@@ -105,33 +112,18 @@ async def test_materialize_cohort_query_skips_unusable_lsh_and_l0(monkeypatch):
     assert "FROM mrf.doctor_clinician_address" not in materialize_sql
     assert "signatures AS (" not in materialize_sql
     assert "bands AS (" not in materialize_sql
-    assert "cohort_expanded AS (" in materialize_sql
-    assert "benchmark_modes AS (" in materialize_sql
-    assert "VALUES ('L1'), ('L2'), ('L3')" in materialize_sql
-    assert "VALUES ('L0'), ('L1'), ('L2'), ('L3')" not in materialize_sql
-    assert "('L1'::varchar, 2), ('L2'::varchar, 3), ('L3'::varchar, 4)" in materialize_sql
-    assert "('L0'::varchar, 1)" not in materialize_sql
-    assert "bs.benchmark_mode" in materialize_sql
-    assert "provider_target_keys AS MATERIALIZED (" in materialize_sql
-    assert "AND t.benchmark_mode = pk.benchmark_mode" in materialize_sql
-    assert "AND t.geography_scope = pk.geography_scope" in materialize_sql
-    assert "AND t.geography_value = pk.match_geography_value" in materialize_sql
-    assert "AND t.cohort_level = pk.cohort_level" in materialize_sql
-    assert "AND t.specialty_key = pk.match_specialty" in materialize_sql
-    assert "AND t.taxonomy_code = pk.match_taxonomy" in materialize_sql
-    assert "AND t.procedure_bucket = pk.match_procedure_bucket" in materialize_sql
-    assert "COALESCE(c.procedure_bucket, 'bucket:none')::varchar AS procedure_bucket" in materialize_sql
-    assert "COALESCE(c.specialty, 'unknown')::varchar AS specialty" in materialize_sql
-    assert "COALESCE(c.taxonomy, 'unknown')::varchar AS taxonomy" in materialize_sql
-    assert "ON cm.npi = b.npi" in materialize_sql
+    assert "state_nat_expanded AS (" in materialize_sql
+    assert "benchmark_modes(benchmark_mode) AS (" in materialize_sql
+    assert "'L1'::varchar" in materialize_sql
+    assert "'L2'::varchar" in materialize_sql
+    assert "'L3'::varchar" not in materialize_sql
+    assert "unique_scope_levels(" in materialize_sql
+    assert "winning_ranks AS (" in materialize_sql
     assert "ON cm.npi = c.npi" in materialize_sql
-    assert "('zip'::varchar, 'zip'::varchar, 1)" in materialize_sql
-    assert "WHEN bm.benchmark_mode = 'zip'" not in materialize_sql
-    assert "t.geography_scope = 'zip' AND" not in materialize_sql
+    assert "('zip'::varchar, 'L1'::varchar, 'zip'::varchar, 30)" in materialize_sql
     assert "COALESCE(t.specialty_key" not in materialize_sql
-    assert "COALESCE(t.taxonomy_code" not in materialize_sql
+    assert "AND t.taxonomy_code = u.target_taxonomy" in materialize_sql
     assert "COALESCE(t.procedure_bucket" not in materialize_sql
-    assert "CASE WHEN c.threshold_met THEN 0 ELSE 1 END" in materialize_sql
 
 
 @pytest.mark.asyncio
@@ -148,9 +140,7 @@ async def test_measure_shard_keeps_exact_l0_procedure_keys():
         (),
         {
             "__tablename__": feature.__tablename__,
-            "__table__": SimpleNamespace(
-                columns=tuple(SimpleNamespace(name=column) for column in feature_columns)
-            ),
+            "__table__": SimpleNamespace(columns=tuple(SimpleNamespace(name=column) for column in feature_columns)),
         },
     )
 
@@ -161,11 +151,12 @@ async def test_measure_shard_keeps_exact_l0_procedure_keys():
     )
     measure_sql = provider_quality._cohort_sql_phase_5_measure_shard(ctx)
 
-    assert "('L0'::varchar, 1), ('L1'::varchar, 2)" in measure_sql
-    assert "WHEN lv.cohort_level = 'L0' THEN p.procedure_bucket" in measure_sql
-    assert "AND t.specialty_key = pk.match_specialty" in measure_sql
-    assert "AND t.taxonomy_code = pk.match_taxonomy" in measure_sql
-    assert "AND t.procedure_bucket = pk.match_procedure_bucket" in measure_sql
+    assert "'L1'::varchar" in measure_sql
+    assert "'L2'::varchar" in measure_sql
+    assert "'L3'::varchar" not in measure_sql
+    assert "AND t.specialty_key = u.specialty" in measure_sql
+    assert "AND t.taxonomy_code = u.target_taxonomy" in measure_sql
+    assert "AND t.procedure_bucket = u.class_bucket" in measure_sql
 
 
 @pytest.mark.asyncio
@@ -197,13 +188,11 @@ async def test_measure_shard_supports_peer_model_without_benchmark_mode():
     )
     measure_sql = provider_quality._cohort_sql_phase_5_measure_shard(ctx)
 
-    assert "AND pk.benchmark_mode = pk.benchmark_mode" in measure_sql
+    assert "AND 'national'::varchar = u.canonical_mode" in measure_sql
 
 
 def test_peer_target_staging_uses_only_exact_lookup_index():
-    peer = provider_quality._staging_classes("stage_test", "mrf")[
-        "PricingProviderQualityPeerTarget"
-    ]
+    peer = provider_quality._staging_classes("stage_test", "mrf")["PricingProviderQualityPeerTarget"]
 
     assert peer.__my_index_elements__ == [
         "year",
@@ -228,25 +217,21 @@ async def test_shard_queries_delete_partition_before_insert(monkeypatch):
     ctx = await provider_quality._build_cohort_materialization_context(classes, "mrf")
 
     lsh_sql = provider_quality._cohort_sql_phase_2_lsh_shard(ctx)
-    measure_sql = provider_quality._cohort_sql_phase_5_measure_shard(ctx)
-    domain_sql = provider_quality._cohort_sql_phase_6_domain_shard(ctx)
-    score_sql = provider_quality._cohort_sql_phase_7_score_shard(ctx)
+    delete_measure = provider_quality._cohort_sql_shard_delete("mrf", ctx["measure_table"])
+    delete_domain = provider_quality._cohort_sql_shard_delete("mrf", ctx["domain_table"])
+    delete_score = provider_quality._cohort_sql_shard_delete("mrf", ctx["score_table"])
 
-    assert "WITH deleted AS (" in lsh_sql
-    assert f"DELETE FROM mrf.{ctx['lsh_table']} d" in lsh_sql
-    assert "MOD((d.npi)::bigint, :shard_count) = :shard_id" in lsh_sql
+    assert f"DELETE FROM mrf.{ctx['lsh_table']}" in lsh_sql
+    assert "MOD((npi)::bigint, :shard_count) = :shard_id" in lsh_sql
 
-    assert "WITH deleted AS (" in measure_sql
-    assert f"DELETE FROM mrf.{ctx['measure_table']} d" in measure_sql
-    assert "MOD((d.npi)::bigint, :shard_count) = :shard_id" in measure_sql
+    assert f"DELETE FROM mrf.{ctx['measure_table']}" in delete_measure
+    assert "MOD((npi)::bigint, :shard_count) = :shard_id" in delete_measure
 
-    assert "WITH deleted AS (" in domain_sql
-    assert f"DELETE FROM mrf.{ctx['domain_table']} d" in domain_sql
-    assert "MOD((d.npi)::bigint, :shard_count) = :shard_id" in domain_sql
+    assert f"DELETE FROM mrf.{ctx['domain_table']}" in delete_domain
+    assert "MOD((npi)::bigint, :shard_count) = :shard_id" in delete_domain
 
-    assert "WITH deleted AS (" in score_sql
-    assert f"DELETE FROM mrf.{ctx['score_table']} d" in score_sql
-    assert "MOD((d.npi)::bigint, :shard_count) = :shard_id" in score_sql
+    assert f"DELETE FROM mrf.{ctx['score_table']}" in delete_score
+    assert "MOD((npi)::bigint, :shard_count) = :shard_id" in delete_score
 
 
 @pytest.mark.parametrize(
@@ -293,9 +278,7 @@ async def test_cohort_context_rejects_incomplete_required_models(
         (),
         {
             "__tablename__": table_name,
-            "__table__": SimpleNamespace(
-                columns=tuple(SimpleNamespace(name=column) for column in columns)
-            ),
+            "__table__": SimpleNamespace(columns=tuple(SimpleNamespace(name=column) for column in columns)),
         },
     )
 
@@ -327,9 +310,7 @@ async def test_cohort_context_projects_only_available_measure_metadata():
         (),
         {
             "__tablename__": table_name,
-            "__table__": SimpleNamespace(
-                columns=tuple(SimpleNamespace(name=column) for column in columns)
-            ),
+            "__table__": SimpleNamespace(columns=tuple(SimpleNamespace(name=column) for column in columns)),
         },
     )
 
@@ -363,8 +344,8 @@ async def test_staging_measure_propagates_geography_to_published_score():
     assert "s.selected_geography_scope" in context["measure_select_cols_sql"]
     assert "cohort_geography_value" in context["measure_insert_cols_sql"]
     assert "s.selected_geography_value" in context["measure_select_cols_sql"]
-    assert "MAX(m.cohort_geography_scope) AS selected_geography_scope" in score_sql
-    assert "MAX(m.cohort_geography_value) AS selected_geography_value" in score_sql
+    assert "m.cohort_geography_scope AS selected_geography_scope" in score_sql
+    assert "m.cohort_geography_value AS selected_geography_value" in score_sql
     assert "cohort_geography_scope" in context["score_insert_cols_sql"]
     assert "cm.selected_geography_scope" in context["score_select_cols_sql"]
     assert "cohort_geography_value" in context["score_insert_cols_sql"]
@@ -383,12 +364,11 @@ async def test_measure_shard_limits_rx_cte_to_provider_base():
         table_exists=is_table_existing,
     )
 
-    measure_sql = provider_quality._cohort_sql_phase_5_measure_shard(ctx)
+    score_sql = provider_quality._cohort_sql_phase_7_score_shard(ctx)
 
-    assert "FROM provider_base b" in measure_sql
-    assert "JOIN mrf.pricing_provider_prescription r" in measure_sql
-    assert "ON r.npi = b.npi" in measure_sql
-    assert "AND r.year = b.year" in measure_sql
+    assert "rx_flags AS (" in score_sql
+    assert "FROM mrf.pricing_provider_prescription r" in score_sql
+    assert "MOD((r.npi)::bigint, :shard_count) = :shard_id" in score_sql
 
 
 @pytest.mark.asyncio
@@ -403,8 +383,8 @@ async def test_measure_shard_prefers_rx_aggregate_table():
         table_exists=is_table_existing,
     )
 
-    measure_sql = provider_quality._cohort_sql_phase_5_measure_shard(ctx)
+    score_sql = provider_quality._cohort_sql_phase_7_score_shard(ctx)
 
     assert ctx["rx_agg_table"] == "pricing_provider_quality_rx_agg_stage_test"
-    assert "JOIN mrf.pricing_provider_quality_rx_agg_stage_test r" in measure_sql
-    assert "SUM(COALESCE(r.total_claims" not in measure_sql
+    assert "FROM mrf.pricing_provider_quality_rx_agg_stage_test r" in score_sql
+    assert "SUM(COALESCE(r.total_claims" not in score_sql

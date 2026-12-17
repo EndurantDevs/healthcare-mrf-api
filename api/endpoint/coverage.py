@@ -116,6 +116,8 @@ async def coverage_statistics(request):
         "formularies_tracked": 0,
         "drug_coverage_rows": 0,
         "providers_with_quality_scores": 0,
+        "quality_score_years": [],
+        "latest_quality_score_year": None,
         "providers_with_prescription_history": 0,
         "prescription_codes_tracked": 0,
     }
@@ -220,12 +222,28 @@ async def coverage_statistics(request):
         )
 
     if table_availability_by_name.get(pricing_provider_quality_score_table.name):
+        eligible_quality_filter = (
+            pricing_provider_quality_score_table.c.score_0_100.isnot(None),
+            func.coalesce(pricing_provider_quality_score_table.c.score_method, "direct") != "unavailable",
+        )
         coverage_by_field["providers_with_quality_scores"] = await _scalar_int(
             session,
-            select(func.count(func.distinct(pricing_provider_quality_score_table.c.npi))).select_from(
-                pricing_provider_quality_score_table
-            ),
+            select(func.count(func.distinct(pricing_provider_quality_score_table.c.npi)))
+            .select_from(pricing_provider_quality_score_table)
+            .where(*eligible_quality_filter),
         )
+        quality_years_result = await session.execute(
+            select(func.distinct(pricing_provider_quality_score_table.c.year))
+            .where(*eligible_quality_filter)
+            .order_by(pricing_provider_quality_score_table.c.year.desc())
+        )
+        if hasattr(quality_years_result, "scalars"):
+            quality_years = [int(year_val) for year_val in quality_years_result.scalars().all() if year_val is not None]
+        else:
+            raw_year = quality_years_result.scalar()
+            quality_years = [int(raw_year)] if raw_year is not None else []
+        coverage_by_field["quality_score_years"] = quality_years
+        coverage_by_field["latest_quality_score_year"] = quality_years[0] if quality_years else None
 
     if table_availability_by_name.get(pricing_provider_prescription_table.name):
         coverage_by_field["providers_with_prescription_history"] = await _scalar_int(

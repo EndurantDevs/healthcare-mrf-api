@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+from typing import Any
 
 from db.connection import db
 from db.maintenance import has_matching_primary_key
@@ -15,6 +16,22 @@ def _index_name_for_table(table_name: str, base_name: str) -> str:
     digest = hashlib.sha1(base_name.encode("utf-8")).hexdigest()[:10]
     prefix = table_name[: 63 - len(digest) - 1].rstrip("_")
     return f"{prefix}_{digest}"
+
+
+def _zip_ring_table_name(peer_target_table: str) -> str:
+    """Return a short deterministic temp table name well under PostgreSQL's 63-byte limit."""
+    digest = hashlib.sha256(peer_target_table.encode("utf-8")).hexdigest()[:12]
+    return f"pq_zip_ring_{digest}"
+
+
+def _row_value(row: Any, key: str) -> Any:
+    """Read a column value from either a SQLAlchemy Row or a plain mapping."""
+    mapping = getattr(row, "_mapping", None)
+    if mapping is not None:
+        return mapping.get(key)
+    if isinstance(row, dict):
+        return row.get(key)
+    return getattr(row, key, None)
 
 
 async def _ensure_indexes(model_class: type, db_schema: str) -> None:

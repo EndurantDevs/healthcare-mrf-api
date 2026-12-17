@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -13,18 +14,35 @@ def _to_float(value: Any) -> float | None:
     if value in (None, "", "*", "NA"):
         return None
     try:
-        return float(str(value).replace(",", ""))
-    except (TypeError, ValueError):
+        numeric = float(str(value).replace(",", ""))
+    except TypeError, ValueError:
         return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric
+
+
+def _to_svi_float(value: Any) -> float | None:
+    numeric = _to_float(value)
+    if numeric is None or numeric < 0.0 or numeric > 1.0:
+        return None
+    return numeric
 
 
 def _to_int(value: Any) -> int | None:
     if value in (None, "", "*", "NA"):
         return None
-    try:
-        return int(float(str(value).replace(",", "")))
-    except (TypeError, ValueError):
+    cleaned = str(value).strip().replace(",", "")
+    if not cleaned:
         return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        try:
+            numeric = float(cleaned)
+        except TypeError, ValueError, OverflowError:
+            return None
+        return int(numeric) if math.isfinite(numeric) else None
 
 
 def _to_npi(value: Any) -> int | None:
@@ -33,9 +51,9 @@ def _to_npi(value: Any) -> int | None:
     text = str(value).strip().replace(",", "")
     if not text:
         return None
-    if text.endswith(".0"):
-        text = text[:-2]
-    if not text.isdigit():
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    if not re.fullmatch(r"\d{1,10}", text):
         return None
     npi = int(text)
     if npi <= 0 or npi > MAX_NPI:
@@ -72,10 +90,7 @@ def _pick_first(row: dict[str, Any], *keys: str) -> Any:
 
 
 def _pick_first_ci(row: dict[str, Any], *keys: str) -> Any:
-    value_by_normalized_key = {
-        str(key).strip().lower(): value
-        for key, value in row.items()
-    }
+    value_by_normalized_key = {str(key).strip().lower(): value for key, value in row.items()}
     for key in keys:
         value = value_by_normalized_key.get(str(key).strip().lower())
         if value not in (None, ""):

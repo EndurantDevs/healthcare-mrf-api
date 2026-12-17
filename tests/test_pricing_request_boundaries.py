@@ -235,7 +235,7 @@ def test_peer_selection_excludes_other_geographies(benchmark_mode):
             "geography_scope": "national",
             "geography_value": "US",
             "cohort_level": "L2",
-            "peer_n": 50,
+            "peer_n": 120,
             "specialty_key": "*",
             "taxonomy_code": "ANY",
             "procedure_bucket": "",
@@ -254,7 +254,7 @@ def test_peer_selection_excludes_other_geographies(benchmark_mode):
     )
 
     assert candidate["selected_geography"] == "national"
-    assert candidate["peer_count"] == 50
+    assert candidate["peer_count"] == 120
     assert candidate["procedure_match_ratio"] == 1.0
     assert candidate["taxonomy_match"] is True
 
@@ -291,7 +291,7 @@ def test_peer_selection_returns_best_available_match():
             "geography_value": "US",
             "procedure_bucket": "999",
             "specialty_key": "other",
-            "peer_n": 30,
+            "peer_n": 120,
             "year": 2024,
             "benchmark_mode": "national",
             "cohort_level": "L2",
@@ -308,9 +308,36 @@ def test_peer_selection_returns_best_available_match():
         requested_procedure_codes={"123"},
         procedure_match_threshold=0.8,
     )
-    assert candidate["selected_geography"] == "national"
-    assert candidate["specialty_match"] is False
-    assert candidate["procedure_match_ratio"] == 0.0
+    assert candidate is None
+
+
+def test_peer_selection_matches_exact_national_l2_cohort():
+    matching_rows = [
+        {
+            "geography_scope": "national",
+            "geography_value": "US",
+            "procedure_bucket": "",
+            "specialty_key": "example",
+            "peer_n": 120,
+            "year": 2024,
+            "benchmark_mode": "national",
+            "cohort_level": "L2",
+            "taxonomy_code": "all",
+        }
+    ]
+    matched = pricing_module._select_peer_target_candidate(
+        matching_rows,
+        benchmark_mode="national",
+        state_key=None,
+        zip5=None,
+        specialty_key="example",
+        taxonomy_code=None,
+        requested_procedure_codes=set(),
+        procedure_match_threshold=0.8,
+    )
+    assert matched["selected_geography"] == "national"
+    assert matched["specialty_match"] is True
+    assert matched["peer_count"] == 120
 
 
 @pytest.mark.asyncio
@@ -329,9 +356,9 @@ async def test_quality_modes_preserve_request_defaults(requested_mode):
 @pytest.mark.parametrize(
     ("ratios_by_name", "expected_tier", "expected_borderline"),
     [
-        ({"risk_ratio_point": 1.2, "ci90_low": 1.1, "ci75_high": 1.3}, "low", False),
-        ({"risk_ratio_point": 0.8, "ci90_low": 0.7, "ci75_high": 0.9}, "high", False),
-        ({"risk_ratio_point": 1.2, "ci90_low": 1.0, "ci75_high": 1.3}, "acceptable", True),
+        ({"risk_ratio_point": 1.2, "ci90_low": 1.05, "ci90_high": 1.3}, "low", False),
+        ({"risk_ratio_point": 0.8, "ci90_low": 0.7, "ci90_high": 0.95}, "high", False),
+        ({"risk_ratio_point": 1.2, "ci90_low": 1.0, "ci90_high": 1.3}, "acceptable", True),
     ],
 )
 def test_live_tiers_require_matching_confidence(ratios_by_name, expected_tier, expected_borderline):
@@ -353,7 +380,7 @@ def test_empty_measure_domains_preserve_missing_evidence():
 
 @pytest.mark.asyncio
 async def test_missing_svi_uses_neutral_default():
-    session = FakeSession([FakeResult(scalar=None)])
+    session = FakeSession([FakeResult(scalar="mrf.pricing_svi_zcta"), FakeResult(scalar=None)])
 
     assert (
         await pricing_module._load_provider_svi(session, zip5=None, year=2024)
@@ -364,7 +391,7 @@ async def test_missing_svi_uses_neutral_default():
         await pricing_module._load_provider_svi(session, zip5="60601", year=2024)
         == pricing_module.PROVIDER_QUALITY_DEFAULT_SVI
     )
-    assert session.executions[0][0][1] == {"zcta": "60601", "year": 2024}
+    assert session.executions[-1][0][1] == {"zcta": "60601", "year": 2024}
 
 
 @pytest.mark.asyncio

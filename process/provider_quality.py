@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import csv
 import datetime
+import io
 import json
 import logging
+import re
 import secrets
 import shutil
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -18,9 +21,11 @@ import aiohttp
 from aiocsv import AsyncDictReader
 from aiofile import async_open
 from arq import Retry, create_pool
+from sqlalchemy import TEXT, BigInteger, Column, Float, Integer, String
 
 from db.connection import db
 from db.models import (
+    Base,
     DoctorClinicianAddress,
     EntityAddressUnified,
     GeoZipLookup,
@@ -51,6 +56,7 @@ from process.provider_quality_parts.cohort_context import (
     _build_cohort_materialization_context as _build_cohort_materialization_context_impl,
 )
 from process.provider_quality_parts.cohort_sql import (
+    _cohort_sql_deduplicate_qpp,
     _cohort_sql_phase_1_build_features,
     _cohort_sql_phase_2_lsh_shard,
     _cohort_sql_phase_3_procedure_bucket,
@@ -58,6 +64,8 @@ from process.provider_quality_parts.cohort_sql import (
     _cohort_sql_phase_5_measure_shard,
     _cohort_sql_phase_6_domain_shard,
     _cohort_sql_phase_7_score_shard,
+    _cohort_sql_shard_delete,
+    _precompute_peer_estimates_sql,
 )
 from process.provider_quality_parts.config import (
     COHORT_MODEL_CLASS_NAMES,
@@ -102,6 +110,7 @@ from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_MINHASH_ROWS_PER_BAND,
     PROVIDER_QUALITY_MODEL_VERSION,
     PROVIDER_QUALITY_NATIONAL_MIN_PEER_N,
+    PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS,
     PROVIDER_QUALITY_PROCEDURE_MATCH_BANDS,
     PROVIDER_QUALITY_PROCEDURE_MATCH_THRESHOLD,
     PROVIDER_QUALITY_QUEUE_NAME,
@@ -111,14 +120,19 @@ from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_SHRINKAGE_ALPHA,
     PROVIDER_QUALITY_TEST_QPP_ROWS,
     PROVIDER_QUALITY_TEST_SVI_ROWS,
+    PROVIDER_QUALITY_WORKDIR,
     PROVIDER_QUALITY_YEAR_WINDOW,
     PROVIDER_QUALITY_ZIP_MAX_RADIUS_MILES,
     PROVIDER_QUALITY_ZIP_MAX_RING,
     PROVIDER_QUALITY_ZIP_MIN_PEER_N,
     PROVIDER_QUALITY_ZIP_RADIUS_STEP_MILES,
     QPP_CSV_URL_TEMPLATE,
+    QPP_CSV_URLS_JSON,
+    QPP_DATASET_ID,
+    QPP_METASTORE_DATASET_URL,
     ROW_PROGRESS_INTERVAL_SECONDS,
     SVI_CSV_URL_TEMPLATE,
+    SVI_RELEASE_YEAR,
     TEST_MAX_DOWNLOAD_BYTES,
     _benchmark_modes_for_materialization,
     _is_environment_enabled,
@@ -175,9 +189,12 @@ from process.provider_quality_parts.normalize import (
     _to_float,
     _to_int,
     _to_npi,
+    _to_svi_float,
 )
 from process.provider_quality_parts.publish_helpers import (
+    _collect_stage_row_counts,
     _insert_run_metadata,
+    _preserve_prior_years_in_stage,
     _publish_by_table_rename,
 )
 from process.provider_quality_parts.sql_helpers import (
@@ -202,8 +219,10 @@ from process.provider_quality_parts.state import (
     _mark_materialize_failed,
     _mat_done_key,
     _mat_failed_key,
+    _mat_phase_done_set_key,
     _mat_phase_duration_key,
     _mat_phase_key,
+    _mat_phase_plan_key,
     _mat_total_key,
     _record_materialize_phase_duration,
     _release_global_finalize_lock_safely,
@@ -217,7 +236,9 @@ from process.provider_quality_parts.table_helpers import (
     _ensure_indexes,
     _index_name_for_table,
     _is_table_available,
+    _row_value,
     _table_columns,
+    _zip_ring_table_name,
 )
 from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
@@ -232,6 +253,9 @@ while True:
         break
     except OverflowError:
         _csv_limit = _csv_limit // 10
+
+_PY_YEAR_RE = re.compile(r"\b(?:PY|performance\s+year)\s*(20\d{2})\b", re.IGNORECASE)
+_SVI_YEAR_RE = re.compile(r"SVI[_-]?(20\d{2})", re.IGNORECASE)
 
 
 def _should_fail_on_source_error(test_mode: bool) -> bool:
@@ -278,6 +302,95 @@ def _provider_quality_rx_agg_table(classes: dict[str, type]) -> str:
     if qpp_table.startswith("pricing_qpp_provider_"):
         return qpp_table.replace("pricing_qpp_provider_", "pricing_provider_quality_rx_agg_", 1)
     return "pricing_provider_quality_rx_agg"
+
+
+def _provider_quality_qpp_raw_table(classes: dict[str, type]) -> str:
+    qpp_model = classes.get("PricingQppProvider")
+    qpp_table = str(getattr(qpp_model, "__tablename__", "") or "")
+    if qpp_table.startswith("pricing_qpp_provider_"):
+        return qpp_table.replace("pricing_qpp_provider_", "pricing_qpp_provider_raw_", 1)
+    return "pricing_qpp_provider_raw"
+
+
+def _provider_quality_zip_ring_table(classes: dict[str, type]) -> str:
+    peer_model = classes.get("PricingProviderQualityPeerTarget")
+    peer_table = str(getattr(peer_model, "__tablename__", "") or "")
+    if peer_table.startswith("pricing_provider_quality_peer_target_"):
+        return _zip_ring_table_name(peer_table)
+    return ""
+
+
+def _qpp_raw_stage_model(table_name: str, schema: str) -> type:
+    """Return a lightweight ORM table class for append-only raw QPP chunk staging."""
+    class_name = f"PricingQppRawStage_{abs(hash((schema, table_name))) % 1000000}"
+    column_by_name = {
+        "__tablename__": table_name,
+        "__table_args__": {"schema": schema, "extend_existing": True},
+        "npi": Column(BigInteger, primary_key=True),
+        "year": Column(Integer, primary_key=True),
+        "chunk_id": Column(String(128)),
+        "org_pac_id": Column(String(32)),
+        "source_track": Column(String(32)),
+        "quality_score": Column(Float),
+        "cost_score": Column(Float),
+        "final_score": Column(Float),
+        "source": Column(String(128)),
+        "raw_json_text": Column(TEXT),
+    }
+    return type(class_name, (Base,), column_by_name)
+
+
+async def _ensure_qpp_raw_table(classes: dict[str, type], schema: str) -> str:
+    raw_table = _provider_quality_qpp_raw_table(classes)
+    await db.status(
+        f"""
+        CREATE TABLE IF NOT EXISTS {schema}.{raw_table} (
+            npi BIGINT NOT NULL,
+            year INTEGER NOT NULL,
+            chunk_id VARCHAR(128),
+            org_pac_id VARCHAR(32),
+            source_track VARCHAR(32),
+            quality_score DOUBLE PRECISION,
+            cost_score DOUBLE PRECISION,
+            final_score DOUBLE PRECISION,
+            source VARCHAR(128),
+            raw_json_text TEXT
+        );
+        """
+    )
+    chunk_index_name = _index_name_for_table(raw_table, f"{raw_table}_chunk_id_idx")
+    await db.status(f"CREATE INDEX IF NOT EXISTS {chunk_index_name} ON {schema}.{raw_table} (chunk_id);")
+    return raw_table
+
+
+async def _deduplicate_qpp_stage_if_present(classes: dict[str, type], schema: str) -> None:
+    """Deterministically collapse raw QPP staging rows into canonical (npi, year)."""
+    qpp_model = classes.get("PricingQppProvider")
+    if qpp_model is None:
+        return
+    raw_table = _provider_quality_qpp_raw_table(classes)
+    if not await _is_table_available(schema, raw_table):
+        return
+    raw_count = _safe_int(await db.scalar(f"SELECT COUNT(*) FROM {schema}.{raw_table};"), 0)
+    if raw_count <= 0:
+        return
+    dedup_statements = _cohort_sql_deduplicate_qpp(schema, raw_table, qpp_model.__tablename__)
+    await _execute_shard_sql(dedup_statements)
+    await db.status(f"ANALYZE {schema}.{qpp_model.__tablename__};")
+
+
+async def _cleanup_temp_tables(classes: dict[str, type], schema: str) -> None:
+    """Drop run-scoped temporary helper tables so zero orphan tables remain."""
+    for helper_table in (
+        _provider_quality_rx_agg_table(classes),
+        _provider_quality_qpp_raw_table(classes),
+        _provider_quality_zip_ring_table(classes),
+    ):
+        if helper_table and helper_table not in {"pricing_provider_quality_rx_agg", "pricing_qpp_provider_raw"}:
+            try:
+                await db.status(f"DROP TABLE IF EXISTS {schema}.{helper_table};")
+            except Exception as exc:
+                logger.warning("Failed to drop temporary table %s.%s: %r", schema, helper_table, exc)
 
 
 async def _ensure_provider_quality_rx_agg_table(classes: dict[str, type], schema: str, years: tuple[int, ...]) -> None:
@@ -337,17 +450,21 @@ async def _prepare_tables(stage_suffix: str, test_mode: bool) -> tuple[dict[str,
         *_cohort_model_classes(),
     )
 
-    for cls in staging_models:
-        obj = make_class(cls, stage_suffix, schema_override=db_schema)
-        staging_model_by_name[cls.__name__] = obj
-        await db.status(f"DROP TABLE IF EXISTS {db_schema}.{obj.__tablename__};")
-        await db.status(f"DROP TYPE IF EXISTS {db_schema}.{obj.__tablename__} CASCADE;")
-        await db.create_table(obj.__table__, checkfirst=True)
+    for model_class in staging_models:
+        staged_model = make_class(model_class, stage_suffix, schema_override=db_schema)
+        staging_model_by_name[model_class.__name__] = staged_model
+        await db.status(f"DROP TABLE IF EXISTS {db_schema}.{staged_model.__tablename__};")
+        await db.status(f"DROP TYPE IF EXISTS {db_schema}.{staged_model.__tablename__} CASCADE;")
+        await db.create_table(staged_model.__table__, checkfirst=True)
         if not PROVIDER_QUALITY_DEFER_STAGE_INDEXES:
-            await _ensure_indexes(obj, db_schema)
+            await _ensure_indexes(staged_model, db_schema)
 
-    for cls in (*staging_models, PricingQualityRun):
-        await db.create_table(cls.__table__, checkfirst=True)
+    raw_qpp_table = _provider_quality_qpp_raw_table(staging_model_by_name)
+    await db.status(f"DROP TABLE IF EXISTS {db_schema}.{raw_qpp_table};")
+    await _ensure_qpp_raw_table(staging_model_by_name, db_schema)
+
+    for model_class in (*staging_models, PricingQualityRun):
+        await db.create_table(model_class.__table__, checkfirst=True)
 
     return staging_model_by_name, db_schema
 
@@ -379,12 +496,37 @@ async def _download_csv_head(url: str, path: str, max_bytes: int) -> None:
             await _write_bounded_csv_response(response, path, max_bytes)
 
 
+def _qpp_urls_by_year_map() -> dict[int, str]:
+    raw_json = str(QPP_CSV_URLS_JSON or "").strip()
+    if not raw_json:
+        return {}
+    try:
+        parsed_map = json.loads(raw_json)
+    except json.JSONDecodeError:
+        logger.warning("Invalid HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URLS_JSON; ignoring map")
+        return {}
+    if not isinstance(parsed_map, dict):
+        return {}
+    url_by_year: dict[int, str] = {}
+    for raw_year, raw_url in parsed_map.items():
+        year_int = _to_int(raw_year)
+        url_text = str(raw_url or "").strip()
+        if year_int is not None and url_text:
+            url_by_year[year_int] = url_text
+    return url_by_year
+
+
 def _qpp_url_for_year(year: int) -> str:
+    explicit_by_year = _qpp_urls_by_year_map()
+    if year in explicit_by_year:
+        return explicit_by_year[year]
     template = QPP_CSV_URL_TEMPLATE
     if not template:
         return ""
     if "{year}" in template:
         return template.format(year=year)
+    if len(PROVIDER_QUALITY_YEAR_WINDOW) > 1 and year != max(PROVIDER_QUALITY_YEAR_WINDOW):
+        return ""
     return template
 
 
@@ -395,6 +537,77 @@ def _svi_url_for_year(year: int) -> str:
     if "{year}" in template:
         return template.format(year=year)
     return template
+
+
+def _extract_svi_release_year(url: str) -> int | None:
+    """Return the 4-digit SVI vintage embedded in a source URL, or None when unspecified."""
+    match = _SVI_YEAR_RE.search(url or "")
+    return int(match.group(1)) if match else None
+
+
+def _extract_metastore_py_year(dataset: Mapping[str, Any]) -> int | None:
+    for field_name in ("title", "description"):
+        text_val = str(dataset.get(field_name) or "")
+        match = _PY_YEAR_RE.search(text_val)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _metastore_csv_urls(dataset: Mapping[str, Any]) -> list[str]:
+    distributions = dataset.get("distribution")
+    if not isinstance(distributions, list):
+        return []
+    candidate_urls: list[str] = []
+    for distribution in distributions:
+        if not isinstance(distribution, Mapping):
+            continue
+        url = str(distribution.get("downloadURL") or "").strip()
+        if not url:
+            continue
+        media_type = str(distribution.get("mediaType") or "").lower()
+        if "csv" in media_type or url.lower().endswith(".csv"):
+            candidate_urls.append(url)
+    return candidate_urls
+
+
+async def _fetch_qpp_metastore_url(year: int) -> tuple[str | None, int | None]:
+    """Resolve the current CMS QPP CSV URL from Provider Data metastore with PY validation."""
+    dataset_id = str(QPP_DATASET_ID or "").strip()
+    if not dataset_id:
+        return None, None
+    metastore_url = QPP_METASTORE_DATASET_URL.format(dataset_id=dataset_id)
+    try:
+        client = await get_http_client()
+        async with client:
+            async with client.get(metastore_url, timeout=aiohttp.ClientTimeout(total=60)) as response:
+                response.raise_for_status()
+                dataset = await response.json(content_type=None)
+    except Exception as exc:
+        logger.warning("QPP CMS metastore lookup failed for dataset=%s: %r", dataset_id, exc)
+        return None, None
+    if not isinstance(dataset, Mapping):
+        return None, None
+    detected_py = _extract_metastore_py_year(dataset)
+    if detected_py is None and len(PROVIDER_QUALITY_YEAR_WINDOW) > 1:
+        logger.warning(
+            "QPP CMS metastore dataset=%s omits performance year for multi-year window; skipping year=%s",
+            dataset_id,
+            year,
+        )
+        return None, None
+    if detected_py is not None and detected_py != year:
+        logger.warning(
+            "QPP CMS metastore dataset=%s reports PY %s which does not match target year=%s; skipping",
+            dataset_id,
+            detected_py,
+            year,
+        )
+        return None, detected_py
+    candidate_urls = _metastore_csv_urls(dataset)
+    if not candidate_urls:
+        return None, detected_py
+    return candidate_urls[0], detected_py
 
 
 def _resolve_sources(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]:
@@ -419,9 +632,70 @@ def _resolve_sources(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]
                 {
                     "url": svi_url,
                     "reporting_year": year,
+                    "release_year": _extract_svi_release_year(svi_url),
                     "dataset_title": "CDC SVI ZCTA",
                 }
             )
+    return source_specs_by_dataset
+
+
+async def _resolve_sources_async(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]:
+    """Resolve QPP (preferring per-year JSON, then live CMS metastore, then template) and SVI."""
+    source_specs_by_dataset = _resolve_sources(test_mode=test_mode)
+    explicit_by_year = _qpp_urls_by_year_map()
+    years = list(PROVIDER_QUALITY_YEAR_WINDOW)
+    if test_mode and years:
+        years = [max(years)]
+
+    resolved_qpp_specs: list[dict[str, Any]] = []
+    seen_qpp_urls: set[str] = set()
+    missing_qpp_years: list[int] = []
+    for year in years:
+        if year in explicit_by_year:
+            explicit_url = explicit_by_year[year]
+            if explicit_url and explicit_url not in seen_qpp_urls:
+                seen_qpp_urls.add(explicit_url)
+                resolved_qpp_specs.append(
+                    {
+                        "url": explicit_url,
+                        "reporting_year": year,
+                        "dataset_title": "QPP Provider Performance",
+                        "resolution": "per_year_override",
+                    }
+                )
+            else:
+                missing_qpp_years.append(year)
+            continue
+        metastore_url, detected_py = await _fetch_qpp_metastore_url(year)
+        if metastore_url and metastore_url not in seen_qpp_urls:
+            seen_qpp_urls.add(metastore_url)
+            resolved_qpp_specs.append(
+                {
+                    "url": metastore_url,
+                    "reporting_year": year,
+                    "performance_year": detected_py or year,
+                    "dataset_id": QPP_DATASET_ID,
+                    "dataset_title": "QPP Provider Performance",
+                    "resolution": "cms_metastore",
+                }
+            )
+            continue
+        fallback_url = _qpp_url_for_year(year)
+        if fallback_url and fallback_url not in seen_qpp_urls:
+            seen_qpp_urls.add(fallback_url)
+            resolved_qpp_specs.append(
+                {
+                    "url": fallback_url,
+                    "reporting_year": year,
+                    "dataset_title": "QPP Provider Performance",
+                    "resolution": "template_fallback",
+                }
+            )
+            continue
+        missing_qpp_years.append(year)
+    if missing_qpp_years and _should_fail_on_source_error(test_mode):
+        raise RuntimeError(f"Failed to resolve distinct QPP source URLs for reporting year(s) {missing_qpp_years}.")
+    source_specs_by_dataset["qpp_provider"] = resolved_qpp_specs
     return source_specs_by_dataset
 
 
@@ -502,16 +776,16 @@ def _provider_quality_chunk_descriptor(
 def _write_provider_quality_chunk(
     dataset_key: str,
     chunks_dir: Path,
-    header: str,
-    chunk_rows: list[str],
+    header_fields: list[str],
+    chunk_records: list[list[str]],
     chunk_index: int,
 ) -> dict[str, Any]:
-    """Write one provider-quality chunk and return its descriptor."""
-
+    """Write one CSV-record-safe provider-quality chunk and return its descriptor."""
     chunk_path = chunks_dir / f"chunk_{chunk_index:05d}.csv"
-    with open(chunk_path, "w", encoding="utf-8", newline="") as out:
-        out.write(header)
-        out.writelines(chunk_rows)
+    with open(chunk_path, "w", encoding="utf-8", newline="") as out_handle:
+        writer = csv.writer(out_handle)
+        writer.writerow(header_fields)
+        writer.writerows(chunk_records)
     return _provider_quality_chunk_descriptor(dataset_key, chunk_index, chunk_path)
 
 
@@ -521,25 +795,25 @@ async def _split_source_into_chunks(
     chunks_dir: Path,
     test_mode: bool,
 ) -> list[dict[str, Any]]:
-    """Split a provider-quality CSV into bounded import chunks."""
-
+    """Split a provider-quality CSV into bounded record-safe import chunks."""
     chunks_dir.mkdir(parents=True, exist_ok=True)
     dataset = DATASET_BY_KEY.get(dataset_key)
     row_limit = dataset.row_limit_test if dataset else 5000
 
     chunks: list[dict[str, Any]] = []
-    chunk_rows: list[str] = []
+    chunk_records: list[list[str]] = []
     chunk_bytes = 0
     chunk_index = 0
 
-    with open(source_path, "r", encoding="utf-8-sig", newline="") as src:
-        header = src.readline()
-        if not header:
+    with open(source_path, "r", encoding="utf-8-sig", newline="") as src_handle:
+        reader = csv.reader(src_handle)
+        header_fields = next(reader, None)
+        if not header_fields:
             return []
         row_number = 0
         accepted = 0
 
-        for line in src:
+        for csv_fields in reader:
             row_number += 1
             if test_mode:
                 if not _is_row_allowed_for_test(row_number):
@@ -547,27 +821,34 @@ async def _split_source_into_chunks(
                 if accepted >= row_limit:
                     break
 
-            chunk_rows.append(line)
-            chunk_bytes += len(line.encode("utf-8", errors="ignore"))
+            chunk_records.append(csv_fields)
+            chunk_bytes += sum(len(field.encode("utf-8", errors="ignore")) + 1 for field in csv_fields) + 1
             accepted += 1
             if chunk_bytes >= PROVIDER_QUALITY_CHUNK_TARGET_BYTES:
-                chunks.append(_write_provider_quality_chunk(dataset_key, chunks_dir, header, chunk_rows, chunk_index))
-                chunk_rows = []
+                chunks.append(
+                    _write_provider_quality_chunk(dataset_key, chunks_dir, header_fields, chunk_records, chunk_index)
+                )
+                chunk_records = []
                 chunk_bytes = 0
                 chunk_index += 1
-        if chunk_rows:
-            chunks.append(_write_provider_quality_chunk(dataset_key, chunks_dir, header, chunk_rows, chunk_index))
+        if chunk_records:
+            chunks.append(
+                _write_provider_quality_chunk(dataset_key, chunks_dir, header_fields, chunk_records, chunk_index)
+            )
     return chunks
 
 
-def _extract_qpp_score(row: dict[str, Any], *keys: str) -> float | None:
-    value = _pick_first_ci(row, *keys)
-    if isinstance(value, str):
-        cleaned = value.strip()
+def _extract_qpp_score(csv_row: dict[str, Any], *keys: str) -> float | None:
+    raw_val = _pick_first_ci(csv_row, *keys)
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
         if cleaned.endswith("%"):
             cleaned = cleaned[:-1]
-        value = cleaned
-    return _to_float(value)
+        raw_val = cleaned
+    score_val = _to_float(raw_val)
+    if score_val is not None and (score_val < 0.0 or score_val > 100.0):
+        return None
+    return score_val
 
 
 _QPP_NPI_FIELDS = (
@@ -583,6 +864,18 @@ _QPP_YEAR_FIELDS = (
     "performance year",
     "reporting_year",
     "reporting year",
+)
+_QPP_ORG_PAC_FIELDS = (
+    "org_pac_id",
+    "org pac id",
+    "facility_affiliations_certification_number",
+    "group_pac_id",
+)
+_QPP_SOURCE_TRACK_FIELDS = (
+    "source",
+    "attribution_type",
+    "reporting_source",
+    "submission_type",
 )
 _QPP_SCORE_FIELDS = {
     "quality_score": (
@@ -618,6 +911,23 @@ _QPP_SCORE_FIELDS = {
 }
 
 
+def _normalize_qpp_source_track(raw_source: Any) -> str:
+    normalized = str(raw_source or "").strip().lower()
+    if not normalized:
+        return "unknown"
+    if "apm" in normalized:
+        return "apm"
+    if "individual" in normalized:
+        return "individual"
+    if "virtual" in normalized:
+        return "virtual_group"
+    if "subgroup" in normalized:
+        return "subgroup"
+    if "group" in normalized:
+        return "group"
+    return "unknown"
+
+
 def _qpp_entry(
     qpp_csv_fields: dict[str, Any],
     reporting_year: int,
@@ -626,26 +936,63 @@ def _qpp_entry(
     if npi is None:
         return None
     year = _to_int(_pick_first_ci(qpp_csv_fields, *_QPP_YEAR_FIELDS))
+    if year is not None and year != reporting_year:
+        return None
+    raw_org_pac = _pick_first_ci(qpp_csv_fields, *_QPP_ORG_PAC_FIELDS)
+    org_pac_id = str(raw_org_pac).strip()[:32] if raw_org_pac not in (None, "") else None
+    source_track = _normalize_qpp_source_track(_pick_first_ci(qpp_csv_fields, *_QPP_SOURCE_TRACK_FIELDS))
     return {
         "npi": npi,
         "year": max(year or reporting_year, 2013),
+        "org_pac_id": org_pac_id,
+        "source_track": source_track,
         **{
             score_name: _extract_qpp_score(qpp_csv_fields, *source_fields)
             for score_name, source_fields in _QPP_SCORE_FIELDS.items()
         },
-        "raw_json_text": json.dumps(qpp_csv_fields, ensure_ascii=True),
+        "raw_json_text": json.dumps(
+            {str(key): value for key, value in qpp_csv_fields.items()},
+            ensure_ascii=True,
+            sort_keys=True,
+        ),
         "updated_at": datetime.datetime.utcnow(),
+    }
+
+
+def _qpp_raw_entry_projection(
+    qpp_entry: Mapping[str, Any],
+    *,
+    chunk_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "npi": qpp_entry["npi"],
+        "year": qpp_entry["year"],
+        "chunk_id": chunk_id,
+        "org_pac_id": qpp_entry.get("org_pac_id"),
+        "source_track": qpp_entry.get("source_track"),
+        "quality_score": qpp_entry.get("quality_score"),
+        "cost_score": qpp_entry.get("cost_score"),
+        "final_score": qpp_entry.get("final_score"),
+        "source": qpp_entry.get("source") or "cms_qpp_ec_score",
+        "raw_json_text": qpp_entry.get("raw_json_text"),
     }
 
 
 async def _flush_qpp_entries(
     qpp_entries: list[dict[str, Any]],
     qpp_cls: type,
+    *,
+    is_raw_append: bool = False,
+    chunk_id: str | None = None,
 ) -> None:
     if not qpp_entries:
         return
-    entry_by_identity = {(entry.get("npi"), entry.get("year")): entry for entry in qpp_entries}
-    await _push_objects_with_retry(list(entry_by_identity.values()), qpp_cls)
+    if is_raw_append:
+        raw_qpp_entries = [_qpp_raw_entry_projection(entry, chunk_id=chunk_id) for entry in qpp_entries]
+        await _push_objects_with_retry(raw_qpp_entries, qpp_cls, rewrite=False, use_copy=True)
+    else:
+        entry_by_identity = {(entry.get("npi"), entry.get("year")): entry for entry in qpp_entries}
+        await _push_objects_with_retry(list(entry_by_identity.values()), qpp_cls)
     qpp_entries.clear()
 
 
@@ -665,7 +1012,15 @@ def _missing_svi_zcta_example(svi_csv_fields: dict[str, Any]) -> str:
     return json.dumps(present_zcta_field_by_name, ensure_ascii=True)[:220]
 
 
-async def _load_qpp_rows(path: str, qpp_cls: type, reporting_year: int, test_mode: bool) -> None:
+async def _load_qpp_rows(
+    path: str,
+    qpp_cls: type,
+    reporting_year: int,
+    test_mode: bool,
+    *,
+    is_raw_append: bool = False,
+    chunk_id: str | None = None,
+) -> None:
     """Load normalized QPP provider rows from one source artifact."""
     qpp_entries: list[dict[str, Any]] = []
     accepted = 0
@@ -688,16 +1043,21 @@ async def _load_qpp_rows(path: str, qpp_cls: type, reporting_year: int, test_mod
             qpp_entries.append(qpp_entry)
             accepted += 1
             if len(qpp_entries) >= IMPORT_BATCH_SIZE:
-                await _flush_qpp_entries(qpp_entries, qpp_cls)
+                await _flush_qpp_entries(qpp_entries, qpp_cls, is_raw_append=is_raw_append, chunk_id=chunk_id)
 
             if test_mode and accepted >= PROVIDER_QUALITY_TEST_QPP_ROWS:
                 break
 
-    await _flush_qpp_entries(qpp_entries, qpp_cls)
+    await _flush_qpp_entries(qpp_entries, qpp_cls, is_raw_append=is_raw_append, chunk_id=chunk_id)
     _print_row_progress("qpp_provider", row_number, accepted, progress_start, final=True)
 
 
-def _svi_entry(svi_csv_fields: Mapping[str, Any], reporting_year: int) -> dict[str, Any] | None:
+def _svi_entry(
+    svi_csv_fields: Mapping[str, Any],
+    reporting_year: int,
+    *,
+    release_year: int | None = None,
+) -> dict[str, Any] | None:
     zcta = _normalize_zcta(
         _pick_first(
             svi_csv_fields,
@@ -714,15 +1074,19 @@ def _svi_entry(svi_csv_fields: Mapping[str, Any], reporting_year: int) -> dict[s
     )
     if not zcta:
         return None
-    year = max(_to_int(_pick_first(svi_csv_fields, "year", "Year")) or reporting_year, 2013)
+    csv_vintage_year = _to_int(_pick_first(svi_csv_fields, "year", "Year"))
+    resolved_release_year = release_year if release_year is not None else (csv_vintage_year or SVI_RELEASE_YEAR)
     return {
         "zcta": zcta,
-        "year": year,
-        "svi_overall": _to_float(_pick_first(svi_csv_fields, "svi_overall", "RPL_THEMES", "SVI Overall")),
-        "svi_socioeconomic": _to_float(_pick_first(svi_csv_fields, "svi_socioeconomic", "RPL_THEME1", "SVI Theme 1")),
-        "svi_household": _to_float(_pick_first(svi_csv_fields, "svi_household", "RPL_THEME2", "SVI Theme 2")),
-        "svi_minority": _to_float(_pick_first(svi_csv_fields, "svi_minority", "RPL_THEME3", "SVI Theme 3")),
-        "svi_housing": _to_float(_pick_first(svi_csv_fields, "svi_housing", "RPL_THEME4", "SVI Theme 4")),
+        "year": max(int(reporting_year), 2013),
+        "release_year": resolved_release_year,
+        "svi_overall": _to_svi_float(_pick_first(svi_csv_fields, "svi_overall", "RPL_THEMES", "SVI Overall")),
+        "svi_socioeconomic": _to_svi_float(
+            _pick_first(svi_csv_fields, "svi_socioeconomic", "RPL_THEME1", "SVI Theme 1")
+        ),
+        "svi_household": _to_svi_float(_pick_first(svi_csv_fields, "svi_household", "RPL_THEME2", "SVI Theme 2")),
+        "svi_minority": _to_svi_float(_pick_first(svi_csv_fields, "svi_minority", "RPL_THEME3", "SVI Theme 3")),
+        "svi_housing": _to_svi_float(_pick_first(svi_csv_fields, "svi_housing", "RPL_THEME4", "SVI Theme 4")),
         "updated_at": datetime.datetime.utcnow(),
     }
 
@@ -735,44 +1099,15 @@ async def _flush_svi_entries(svi_entries: list[dict[str, Any]], svi_cls: type) -
     svi_entries.clear()
 
 
-async def _load_svi_rows(path: str, svi_cls: type, reporting_year: int, test_mode: bool) -> None:
-    """Load normalized social-vulnerability rows from one source artifact."""
-    svi_entries: list[dict[str, Any]] = []
-    accepted = 0
-    skipped_missing_zcta = 0
-    header_keys: tuple[str, ...] = ()
-    missing_zcta_examples: list[str] = []
-    progress_start = time.monotonic()
-    progress_last = progress_start
-
-    async with async_open(path, "r", encoding="utf-8-sig") as handle:
-        reader = AsyncDictReader(handle)
-        row_number = 0
-        async for svi_csv_fields in reader:
-            row_number += 1
-            if row_number == 1:
-                header_keys = tuple(str(key) for key in svi_csv_fields.keys())
-            now = time.monotonic()
-            if now - progress_last >= ROW_PROGRESS_INTERVAL_SECONDS:
-                _print_row_progress("svi_zcta", row_number, accepted, progress_start)
-                progress_last = now
-
-            svi_entry_by_field = _svi_entry(svi_csv_fields, reporting_year)
-            if svi_entry_by_field is None:
-                skipped_missing_zcta += 1
-                if len(missing_zcta_examples) < 3:
-                    missing_zcta_examples.append(_missing_svi_zcta_example(svi_csv_fields))
-                continue
-            svi_entries.append(svi_entry_by_field)
-            accepted += 1
-            if len(svi_entries) >= IMPORT_BATCH_SIZE:
-                await _flush_svi_entries(svi_entries, svi_cls)
-
-            if test_mode and accepted >= PROVIDER_QUALITY_TEST_SVI_ROWS:
-                break
-
-    await _flush_svi_entries(svi_entries, svi_cls)
-    _print_row_progress("svi_zcta", row_number, accepted, progress_start, final=True)
+def _log_svi_ingest_summary(
+    path: str,
+    reporting_year: int,
+    row_number: int,
+    accepted: int,
+    skipped_missing_zcta: int,
+    header_keys: tuple[str, ...],
+    missing_zcta_examples: list[str],
+) -> None:
     logger.info(
         "SVI ingest summary: path=%s year=%s parsed=%s accepted=%s skipped_missing_zcta=%s",
         path,
@@ -791,6 +1126,50 @@ async def _load_svi_rows(path: str, svi_cls: type, reporting_year: int, test_mod
         )
 
 
+async def _load_svi_rows(
+    path: str,
+    svi_cls: type,
+    reporting_year: int,
+    test_mode: bool,
+    *,
+    release_year: int | None = None,
+) -> None:
+    """Load sanitized social-vulnerability rows from one source artifact."""
+    svi_entries: list[dict[str, Any]] = []
+    accepted = 0
+    skipped_missing_zcta = 0
+    header_keys: tuple[str, ...] = ()
+    missing_zcta_examples: list[str] = []
+    progress_start = time.monotonic()
+    progress_last = progress_start
+    row_number = 0
+    async with async_open(path, "r", encoding="utf-8-sig") as handle:
+        async for svi_csv_fields in AsyncDictReader(handle):
+            row_number += 1
+            if row_number == 1:
+                header_keys = tuple(str(key) for key in svi_csv_fields.keys())
+            if time.monotonic() - progress_last >= ROW_PROGRESS_INTERVAL_SECONDS:
+                _print_row_progress("svi_zcta", row_number, accepted, progress_start)
+                progress_last = time.monotonic()
+            svi_entry_by_field = _svi_entry(svi_csv_fields, reporting_year, release_year=release_year)
+            if svi_entry_by_field is None:
+                skipped_missing_zcta += 1
+                if len(missing_zcta_examples) < 3:
+                    missing_zcta_examples.append(_missing_svi_zcta_example(svi_csv_fields))
+                continue
+            svi_entries.append(svi_entry_by_field)
+            accepted += 1
+            if len(svi_entries) >= IMPORT_BATCH_SIZE:
+                await _flush_svi_entries(svi_entries, svi_cls)
+            if test_mode and accepted >= PROVIDER_QUALITY_TEST_SVI_ROWS:
+                break
+    await _flush_svi_entries(svi_entries, svi_cls)
+    _print_row_progress("svi_zcta", row_number, accepted, progress_start, final=True)
+    _log_svi_ingest_summary(
+        path, reporting_year, row_number, accepted, skipped_missing_zcta, header_keys, missing_zcta_examples
+    )
+
+
 async def _build_cohort_materialization_context(classes: dict[str, type], schema: str) -> dict[str, Any]:
     return await _build_cohort_materialization_context_impl(
         classes,
@@ -800,54 +1179,75 @@ async def _build_cohort_materialization_context(classes: dict[str, type], schema
     )
 
 
-async def _materialize_quality_rows_cohort(classes: dict[str, type], schema: str, run_id: str) -> None:
+async def _materialize_quality_rows_cohort(
+    classes: dict[str, type],
+    schema: str,
+    run_id: str,
+    *,
+    reporting_years: tuple[int, ...] | None = None,
+) -> None:
+    years = tuple(reporting_years) if reporting_years else tuple(PROVIDER_QUALITY_YEAR_WINDOW)
+    await _ensure_provider_quality_rx_agg_table(classes, schema, years)
+    await _deduplicate_qpp_stage_if_present(classes, schema)
     ctx = await _build_cohort_materialization_context(classes, schema)
+    ctx["reporting_years"] = years
 
-    await db.status(f"TRUNCATE TABLE {schema}.{ctx['feature_table']};")
-    await db.status(f"TRUNCATE TABLE {schema}.{ctx['lsh_table']};")
-    await db.status(f"TRUNCATE TABLE {schema}.{ctx['peer_target_table']};")
-    await db.status(f"TRUNCATE TABLE {schema}.{ctx['measure_table']};")
-    await db.status(f"TRUNCATE TABLE {schema}.{ctx['domain_table']};")
-    await db.status(f"TRUNCATE TABLE {schema}.{ctx['score_table']};")
+    for table_key in (
+        "feature_table",
+        "lsh_table",
+        "peer_target_table",
+        "measure_table",
+        "domain_table",
+        "score_table",
+    ):
+        await db.status(f"TRUNCATE TABLE {schema}.{ctx[table_key]};")
 
-    await db.status(_cohort_sql_phase_1_build_features(ctx))
+    await _execute_shard_sql(_cohort_sql_phase_1_build_features(ctx))
+    await db.status(f"ANALYZE {schema}.{ctx['feature_table']};")
+    await _execute_shard_sql(_cohort_sql_phase_4_peer_targets(ctx))
+    await db.status(f"ANALYZE {schema}.{ctx['peer_target_table']};")
 
-    if ctx["feature_procedure_bucket_col"]:
-        for year in PROVIDER_QUALITY_YEAR_WINDOW:
-            await db.status(
-                _cohort_sql_phase_2_lsh_shard(ctx),
-                year=year,
-                shard_id=0,
-                shard_count=1,
-            )
-
-    phase_3_sql = _cohort_sql_phase_3_procedure_bucket(ctx)
-    if phase_3_sql:
-        await db.status(phase_3_sql)
-
-    await db.status(_cohort_sql_phase_4_peer_targets(ctx))
-
-    for year in PROVIDER_QUALITY_YEAR_WINDOW:
+    for year in years:
         shard_parameter_map = {"year": year, "shard_id": 0, "shard_count": 1}
-        await db.status(_cohort_sql_phase_5_measure_shard(ctx), **shard_parameter_map)
-        await db.status(_cohort_sql_phase_6_domain_shard(ctx), **shard_parameter_map)
-        await db.status(
-            _cohort_sql_phase_7_score_shard(ctx),
+        await _execute_shard_sql(
+            (_cohort_sql_shard_delete(schema, ctx["measure_table"]), _cohort_sql_phase_5_measure_shard(ctx)),
+            **shard_parameter_map,
+        )
+        await _execute_shard_sql(
+            (_cohort_sql_shard_delete(schema, ctx["domain_table"]), _cohort_sql_phase_6_domain_shard(ctx)),
+            **shard_parameter_map,
+        )
+        await _execute_shard_sql(
+            (_cohort_sql_shard_delete(schema, ctx["score_table"]), _cohort_sql_phase_7_score_shard(ctx)),
             run_id=run_id,
             **shard_parameter_map,
         )
 
+    precompute_est_sql = _precompute_peer_estimates_sql(ctx)
+    if precompute_est_sql:
+        await _execute_shard_sql(precompute_est_sql)
+        await db.status(f"ANALYZE {schema}.{ctx['peer_target_table']};")
 
-async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_id: str) -> None:
+
+async def _materialize_quality_rows(
+    classes: dict[str, type],
+    schema: str,
+    run_id: str,
+    *,
+    reporting_years: tuple[int, ...] | None = None,
+) -> None:
     """Materialize provider-quality rows using the configured cohort mode."""
+    target_years = tuple(reporting_years) if reporting_years else tuple(PROVIDER_QUALITY_YEAR_WINDOW)
     if PROVIDER_QUALITY_COHORT_ENABLED and _cohort_models_present(classes):
-        await _materialize_quality_rows_cohort(classes, schema, run_id)
+        await _materialize_quality_rows_cohort(classes, schema, run_id, reporting_years=target_years)
         return
+    await _deduplicate_qpp_stage_if_present(classes, schema)
     if PROVIDER_QUALITY_COHORT_ENABLED and not _cohort_models_present(classes):
         logger.warning(
             "Provider-quality cohort mode requested, but cohort models are unavailable; using legacy geo-only materialization",
         )
 
+    year_list_sql = ", ".join(str(int(year)) for year in target_years)
     qpp_table = classes["PricingQppProvider"].__tablename__
     svi_table = classes["PricingSviZcta"].__tablename__
     rx_table = PricingProviderPrescription.__tablename__
@@ -866,7 +1266,7 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
                 COALESCE(SUM(COALESCE(r.total_claims, 0.0)), 0.0)::float8 AS total_rx_claims,
                 COALESCE(SUM(COALESCE(r.total_benes, 0.0)), 0.0)::float8 AS total_rx_beneficiaries
             FROM {schema}.{rx_table} r
-            WHERE r.year BETWEEN {PROVIDER_QUALITY_MIN_YEAR} AND {PROVIDER_QUALITY_MAX_YEAR}
+            WHERE r.year IN ({year_list_sql})
             GROUP BY r.npi, r.year
         ),
         """
@@ -947,7 +1347,7 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
                     ELSE NULL
                 END AS utilization_rate
             FROM {schema}.{PricingProvider.__tablename__} p
-            WHERE p.year BETWEEN {PROVIDER_QUALITY_MIN_YEAR} AND {PROVIDER_QUALITY_MAX_YEAR}
+            WHERE p.year IN ({year_list_sql})
         ),
         {provider_rx_cte}
         {geo_zip_cte}
@@ -965,15 +1365,16 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
                 COALESCE(q.cost_score, NULL) AS qpp_cost_score,
                 COALESCE(rx.total_rx_claims, 0.0)::float8 AS total_rx_claims,
                 COALESCE(rx.total_rx_beneficiaries, 0.0)::float8 AS total_rx_beneficiaries,
-                COALESCE(s.svi_overall, {PROVIDER_QUALITY_DEFAULT_SVI}) AS svi_overall,
-                COALESCE(
-                    b.utilization_rate / NULLIF(1.0 + 0.2 * (COALESCE(s.svi_overall, {PROVIDER_QUALITY_DEFAULT_SVI}) - 0.5), 0.0),
-                    b.utilization_rate
-                ) AS utilization_adjusted,
-                COALESCE(
-                    b.total_allowed_amount / NULLIF(1.0 + 0.2 * (COALESCE(s.svi_overall, {PROVIDER_QUALITY_DEFAULT_SVI}) - 0.5), 0.0),
-                    b.total_allowed_amount
-                ) AS cost_adjusted,
+                CASE
+                    WHEN s.svi_overall BETWEEN 0.0 AND 1.0 THEN s.svi_overall
+                    ELSE {PROVIDER_QUALITY_DEFAULT_SVI}
+                END AS svi_overall,
+                b.utilization_rate AS utilization_adjusted,
+                CASE
+                    WHEN b.total_beneficiaries > 0
+                    THEN b.total_allowed_amount / NULLIF(b.total_beneficiaries, 0.0)
+                    ELSE NULL
+                END AS cost_adjusted,
                 CASE
                     WHEN COALESCE(rx.total_rx_beneficiaries, 0.0) > 0
                     THEN COALESCE(rx.total_rx_claims, 0.0)::float8 / NULLIF(COALESCE(rx.total_rx_beneficiaries, 0.0), 0.0)
@@ -1109,37 +1510,18 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
                 anchor_zip5,
                 anchor_state_key,
                 ring,
-                SUM(ring_peer_n) OVER (
-                    PARTITION BY year, anchor_zip5
-                    ORDER BY ring
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                )::int AS cum_peer_n,
-                SUM(ring_appropr_weighted) OVER (
-                    PARTITION BY year, anchor_zip5
-                    ORDER BY ring
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                )::float8 AS cum_appropr_weighted,
-                SUM(ring_cost_weighted) OVER (
-                    PARTITION BY year, anchor_zip5
-                    ORDER BY ring
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                )::float8 AS cum_cost_weighted,
-                SUM(ring_effect_weighted) OVER (
-                    PARTITION BY year, anchor_zip5
-                    ORDER BY ring
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                )::float8 AS cum_effect_weighted,
-                SUM(ring_qpp_cost_weighted) OVER (
-                    PARTITION BY year, anchor_zip5
-                    ORDER BY ring
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                )::float8 AS cum_qpp_cost_weighted,
-                SUM(ring_rx_appropr_weighted) OVER (
-                    PARTITION BY year, anchor_zip5
-                    ORDER BY ring
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                )::float8 AS cum_rx_appropr_weighted
+                SUM(ring_peer_n) OVER w::int AS cum_peer_n,
+                SUM(ring_appropr_weighted) OVER w::float8 AS cum_appropr_weighted,
+                SUM(ring_cost_weighted) OVER w::float8 AS cum_cost_weighted,
+                SUM(ring_effect_weighted) OVER w::float8 AS cum_effect_weighted,
+                SUM(ring_qpp_cost_weighted) OVER w::float8 AS cum_qpp_cost_weighted,
+                SUM(ring_rx_appropr_weighted) OVER w::float8 AS cum_rx_appropr_weighted
             FROM zip_ring_rollup
+            WINDOW w AS (
+                PARTITION BY year, anchor_zip5
+                ORDER BY ring
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            )
         ),
         zip_choice AS (
             SELECT DISTINCT ON (year, anchor_zip5)
@@ -1177,47 +1559,37 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
                 p.qpp_cost_score,
                 p.rx_claim_rate,
                 CASE
-                    WHEN bm.benchmark_mode = 'zip'
-                         AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
+                    WHEN bm.benchmark_mode = 'zip' AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
                     THEN zc.target_appropriateness
-                    WHEN bm.benchmark_mode IN ('state', 'zip')
-                         AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
+                    WHEN bm.benchmark_mode IN ('state', 'zip') AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
                     THEN ps.target_appropriateness
                     ELSE pn.target_appropriateness
                 END AS target_appropriateness,
                 CASE
-                    WHEN bm.benchmark_mode = 'zip'
-                         AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
+                    WHEN bm.benchmark_mode = 'zip' AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
                     THEN zc.target_cost
-                    WHEN bm.benchmark_mode IN ('state', 'zip')
-                         AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
+                    WHEN bm.benchmark_mode IN ('state', 'zip') AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
                     THEN ps.target_cost
                     ELSE pn.target_cost
                 END AS target_cost,
                 CASE
-                    WHEN bm.benchmark_mode = 'zip'
-                         AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
+                    WHEN bm.benchmark_mode = 'zip' AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
                     THEN zc.target_effectiveness
-                    WHEN bm.benchmark_mode IN ('state', 'zip')
-                         AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
+                    WHEN bm.benchmark_mode IN ('state', 'zip') AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
                     THEN ps.target_effectiveness
                     ELSE pn.target_effectiveness
                 END AS target_effectiveness,
                 CASE
-                    WHEN bm.benchmark_mode = 'zip'
-                         AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
+                    WHEN bm.benchmark_mode = 'zip' AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
                     THEN zc.target_qpp_cost
-                    WHEN bm.benchmark_mode IN ('state', 'zip')
-                         AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
+                    WHEN bm.benchmark_mode IN ('state', 'zip') AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
                     THEN ps.target_qpp_cost
                     ELSE pn.target_qpp_cost
                 END AS target_qpp_cost,
                 CASE
-                    WHEN bm.benchmark_mode = 'zip'
-                         AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
+                    WHEN bm.benchmark_mode = 'zip' AND COALESCE(zc.peer_n, 0) >= {PROVIDER_QUALITY_ZIP_MIN_PEER_N}
                     THEN zc.target_rx_appropriateness
-                    WHEN bm.benchmark_mode IN ('state', 'zip')
-                         AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
+                    WHEN bm.benchmark_mode IN ('state', 'zip') AND COALESCE(ps.peer_n, 0) >= {PROVIDER_QUALITY_MIN_STATE_PEER_N}
                     THEN ps.target_rx_appropriateness
                     ELSE pn.target_rx_appropriateness
                 END AS target_rx_appropriateness,
@@ -1237,24 +1609,17 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
                     THEN ('state:' || p.state_key)
                     ELSE 'national'
                 END::varchar AS peer_group,
-                GREATEST(COALESCE(p.total_services, 0.0), COALESCE(p.total_beneficiaries, 0.0), 1.0) AS evidence_n_claims,
-                GREATEST(COALESCE(p.total_rx_claims, 0.0), COALESCE(p.total_rx_beneficiaries, 0.0), 1.0) AS evidence_n_rx
+                GREATEST(COALESCE(p.total_beneficiaries, 0.0), 1.0) AS evidence_n_claims,
+                GREATEST(COALESCE(p.total_rx_beneficiaries, 0.0), 1.0) AS evidence_n_rx
             FROM provider_plus p
             CROSS JOIN benchmark_modes bm
-            JOIN peers_national pn
-              ON pn.year = p.year
-            LEFT JOIN peers_state ps
-              ON ps.year = p.year
-             AND ps.state_key = p.state_key
-            LEFT JOIN zip_choice zc
-              ON zc.year = p.year
-             AND zc.zip5 = p.zip5
+            JOIN peers_national pn ON pn.year = p.year
+            LEFT JOIN peers_state ps ON ps.year = p.year AND ps.state_key = p.state_key
+            LEFT JOIN zip_choice zc ON zc.year = p.year AND zc.zip5 = p.zip5
         ),
         expanded AS (
             SELECT
-                npi,
-                year,
-                benchmark_mode,
+                npi, year, benchmark_mode,
                 'appropriateness_utilization'::varchar AS measure_id,
                 'appropriateness'::varchar AS domain,
                 utilization_adjusted::float8 AS observed_value,
@@ -1271,9 +1636,7 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
             FROM measure_inputs
             UNION ALL
             SELECT
-                npi,
-                year,
-                benchmark_mode,
+                npi, year, benchmark_mode,
                 'appropriateness_drug_proxy'::varchar AS measure_id,
                 'appropriateness'::varchar AS domain,
                 rx_claim_rate::float8 AS observed_value,
@@ -1290,9 +1653,7 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
             FROM measure_inputs
             UNION ALL
             SELECT
-                npi,
-                year,
-                benchmark_mode,
+                npi, year, benchmark_mode,
                 'effectiveness_qpp_quality'::varchar AS measure_id,
                 'effectiveness'::varchar AS domain,
                 qpp_quality_score::float8 AS observed_value,
@@ -1309,9 +1670,7 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
             FROM measure_inputs
             UNION ALL
             SELECT
-                npi,
-                year,
-                benchmark_mode,
+                npi, year, benchmark_mode,
                 'cost_qpp_component'::varchar AS measure_id,
                 'cost'::varchar AS domain,
                 qpp_cost_score::float8 AS observed_value,
@@ -1328,9 +1687,7 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
             FROM measure_inputs
             UNION ALL
             SELECT
-                npi,
-                year,
-                benchmark_mode,
+                npi, year, benchmark_mode,
                 'cost_allowed_amount'::varchar AS measure_id,
                 'cost'::varchar AS domain,
                 cost_adjusted::float8 AS observed_value,
@@ -1354,23 +1711,15 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
             FROM expanded e
         )
         SELECT
-            s.npi,
-            s.year,
-            s.benchmark_mode,
-            s.measure_id,
-            s.domain,
-            s.observed_value,
-            s.target_value,
+            s.npi, s.year, s.benchmark_mode, s.measure_id, s.domain,
+            s.observed_value, s.target_value,
             (1.0 + (s.rr_raw - 1.0) * s.shrink_weight)::float8 AS risk_ratio,
             GREATEST(0.01, (1.0 + (s.rr_raw - 1.0) * s.shrink_weight) - 1.15 * s.stderr)::float8 AS ci75_low,
             ((1.0 + (s.rr_raw - 1.0) * s.shrink_weight) + 1.15 * s.stderr)::float8 AS ci75_high,
             GREATEST(0.01, (1.0 + (s.rr_raw - 1.0) * s.shrink_weight) - 1.64 * s.stderr)::float8 AS ci90_low,
             ((1.0 + (s.rr_raw - 1.0) * s.shrink_weight) + 1.64 * s.stderr)::float8 AS ci90_high,
             ROUND(s.evidence_n)::int,
-            s.peer_group,
-            s.direction,
-            s.source,
-            NOW() AS updated_at
+            s.peer_group, s.direction, s.source, NOW() AS updated_at
         FROM shrunk s;
         """
     )
@@ -1379,27 +1728,13 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
         f"""
         INSERT INTO {schema}.{domain_table}
         (
-            npi,
-            year,
-            benchmark_mode,
-            domain,
-            risk_ratio,
-            score_0_100,
-            ci75_low,
-            ci75_high,
-            ci90_low,
-            ci90_high,
-            evidence_n,
-            measure_count,
-            updated_at
+            npi, year, benchmark_mode, domain, risk_ratio, score_0_100,
+            ci75_low, ci75_high, ci90_low, ci90_high, evidence_n, measure_count, updated_at
         )
         SELECT
-            m.npi,
-            m.year,
-            m.benchmark_mode,
-            m.domain,
+            m.npi, m.year, m.benchmark_mode, m.domain,
             EXP(AVG(LN(GREATEST(m.risk_ratio, 0.0001))))::float8 AS risk_ratio,
-            ROUND((LEAST(100.0, GREATEST(0.0, 50.0 - 125.0 * (EXP(AVG(LN(GREATEST(m.risk_ratio, 0.0001)))) - 1.0))))::numeric, 2)::float8 AS score_0_100,
+            ROUND((100.0 / (1.0 + POWER(EXP(AVG(LN(GREATEST(m.risk_ratio, 0.0001)))), 3.75)))::numeric, 2)::float8 AS score_0_100,
             EXP(AVG(LN(GREATEST(m.ci75_low, 0.0001))))::float8 AS ci75_low,
             EXP(AVG(LN(GREATEST(m.ci75_high, 0.0001))))::float8 AS ci75_high,
             EXP(AVG(LN(GREATEST(m.ci90_low, 0.0001))))::float8 AS ci90_low,
@@ -1416,31 +1751,15 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
         f"""
         INSERT INTO {schema}.{score_table}
         (
-            npi,
-            year,
-            model_version,
-            benchmark_mode,
-            risk_ratio_point,
-            ci75_low,
-            ci75_high,
-            ci90_low,
-            ci90_high,
-            score_0_100,
-            tier,
-            borderline_status,
-            low_score_threshold_failed,
-            low_confidence_threshold_failed,
-            high_score_threshold_passed,
-            high_confidence_threshold_passed,
-            estimated_cost_level,
-            run_id,
-            updated_at
+            npi, year, model_version, benchmark_mode, risk_ratio_point,
+            ci75_low, ci75_high, ci90_low, ci90_high, score_0_100, tier,
+            borderline_status, low_score_threshold_failed, low_confidence_threshold_failed,
+            high_score_threshold_passed, high_confidence_threshold_passed,
+            estimated_cost_level, run_id, updated_at
         )
         WITH domain_pivot AS (
             SELECT
-                d.npi,
-                d.year,
-                d.benchmark_mode,
+                d.npi, d.year, d.benchmark_mode,
                 MAX(CASE WHEN d.domain = 'appropriateness' THEN d.risk_ratio END) AS rr_appropr,
                 MAX(CASE WHEN d.domain = 'effectiveness' THEN d.risk_ratio END) AS rr_effect,
                 MAX(CASE WHEN d.domain = 'cost' THEN d.risk_ratio END) AS rr_cost,
@@ -1461,69 +1780,64 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
         ),
         blended AS (
             SELECT
-                p.npi,
-                p.year,
-                p.benchmark_mode,
-                COALESCE(p.rr_appropr, 1.0) AS rr_appropr,
-                COALESCE(p.rr_effect, 1.0) AS rr_effect,
+                p.npi, p.year, p.benchmark_mode,
                 COALESCE(p.rr_cost, 1.0) AS rr_cost,
-                SQRT(COALESCE(p.rr_appropr, 1.0) * COALESCE(p.rr_effect, 1.0)) AS rr_clinical,
                 EXP(
-                    0.5 * LN(GREATEST(SQRT(COALESCE(p.rr_appropr, 1.0) * COALESCE(p.rr_effect, 1.0)), 0.0001))
-                    + 0.5 * LN(GREATEST(COALESCE(p.rr_cost, 1.0), 0.0001))
+                    0.30 * LN(GREATEST(COALESCE(p.rr_appropr, 1.0), 0.0001))
+                    + 0.40 * LN(GREATEST(COALESCE(p.rr_effect, 1.0), 0.0001))
+                    + 0.30 * LN(GREATEST(COALESCE(p.rr_cost, 1.0), 0.0001))
                 ) AS rr_overall,
                 EXP(
-                    0.5 * LN(GREATEST(SQRT(COALESCE(p.ci75_appropr_low, 1.0) * COALESCE(p.ci75_effect_low, 1.0)), 0.0001))
-                    + 0.5 * LN(GREATEST(COALESCE(p.ci75_cost_low, 1.0), 0.0001))
+                    0.30 * LN(GREATEST(COALESCE(p.ci75_appropr_low, 1.0), 0.0001))
+                    + 0.40 * LN(GREATEST(COALESCE(p.ci75_effect_low, 1.0), 0.0001))
+                    + 0.30 * LN(GREATEST(COALESCE(p.ci75_cost_low, 1.0), 0.0001))
                 ) AS ci75_low,
                 EXP(
-                    0.5 * LN(GREATEST(SQRT(COALESCE(p.ci75_appropr_high, 1.0) * COALESCE(p.ci75_effect_high, 1.0)), 0.0001))
-                    + 0.5 * LN(GREATEST(COALESCE(p.ci75_cost_high, 1.0), 0.0001))
+                    0.30 * LN(GREATEST(COALESCE(p.ci75_appropr_high, 1.0), 0.0001))
+                    + 0.40 * LN(GREATEST(COALESCE(p.ci75_effect_high, 1.0), 0.0001))
+                    + 0.30 * LN(GREATEST(COALESCE(p.ci75_cost_high, 1.0), 0.0001))
                 ) AS ci75_high,
                 EXP(
-                    0.5 * LN(GREATEST(SQRT(COALESCE(p.ci90_appropr_low, 1.0) * COALESCE(p.ci90_effect_low, 1.0)), 0.0001))
-                    + 0.5 * LN(GREATEST(COALESCE(p.ci90_cost_low, 1.0), 0.0001))
+                    0.30 * LN(GREATEST(COALESCE(p.ci90_appropr_low, 1.0), 0.0001))
+                    + 0.40 * LN(GREATEST(COALESCE(p.ci90_effect_low, 1.0), 0.0001))
+                    + 0.30 * LN(GREATEST(COALESCE(p.ci90_cost_low, 1.0), 0.0001))
                 ) AS ci90_low,
                 EXP(
-                    0.5 * LN(GREATEST(SQRT(COALESCE(p.ci90_appropr_high, 1.0) * COALESCE(p.ci90_effect_high, 1.0)), 0.0001))
-                    + 0.5 * LN(GREATEST(COALESCE(p.ci90_cost_high, 1.0), 0.0001))
+                    0.30 * LN(GREATEST(COALESCE(p.ci90_appropr_high, 1.0), 0.0001))
+                    + 0.40 * LN(GREATEST(COALESCE(p.ci90_effect_high, 1.0), 0.0001))
+                    + 0.30 * LN(GREATEST(COALESCE(p.ci90_cost_high, 1.0), 0.0001))
                 ) AS ci90_high
             FROM domain_pivot p
         ),
         checks AS (
             SELECT
                 b.*,
-                (b.rr_overall >= 1.12)::boolean AS low_score_check,
-                (b.ci90_low >= 1.08)::boolean AS low_confidence_check,
-                (b.rr_overall <= 0.88)::boolean AS high_score_check,
-                (b.ci75_high < 1.0)::boolean AS high_confidence_check
+                (b.rr_overall >= 1.15)::boolean AS low_score_check,
+                (b.ci90_low > 1.0)::boolean AS low_confidence_check,
+                (b.rr_overall <= (1.0 / 1.15))::boolean AS high_score_check,
+                (b.ci90_high < 1.0)::boolean AS high_confidence_check
             FROM blended b
         )
         SELECT
-            c.npi,
-            c.year,
-            '{PROVIDER_QUALITY_MODEL_VERSION}'::varchar AS model_version,
+            c.npi, c.year,
+            'v2.0_legacy'::varchar AS model_version,
             c.benchmark_mode::varchar AS benchmark_mode,
             c.rr_overall::float8 AS risk_ratio_point,
-            c.ci75_low::float8,
-            c.ci75_high::float8,
-            c.ci90_low::float8,
-            c.ci90_high::float8,
-            ROUND((LEAST(100.0, GREATEST(0.0, 50.0 - 125.0 * (c.rr_overall - 1.0))))::numeric, 2)::float8 AS score_0_100,
+            c.ci75_low::float8, c.ci75_high::float8, c.ci90_low::float8, c.ci90_high::float8,
+            ROUND((100.0 / (1.0 + POWER(c.rr_overall, 3.75)))::numeric, 2)::float8 AS score_0_100,
             CASE
                 WHEN c.low_score_check AND c.low_confidence_check THEN 'low'
-                WHEN (c.low_score_check::int + c.low_confidence_check::int) = 1 THEN 'acceptable'
                 WHEN c.high_score_check AND c.high_confidence_check THEN 'high'
                 ELSE 'acceptable'
             END::varchar AS tier,
-            ((c.low_score_check::int + c.low_confidence_check::int) = 1)::boolean AS borderline_status,
-            c.low_score_check,
-            c.low_confidence_check,
-            c.high_score_check,
-            c.high_confidence_check,
+            (
+                ((c.low_score_check::int + c.low_confidence_check::int) = 1)
+                OR ((c.high_score_check::int + c.high_confidence_check::int) = 1)
+            )::boolean AS borderline_status,
+            c.low_score_check, c.low_confidence_check, c.high_score_check, c.high_confidence_check,
             CASE
-                WHEN c.rr_cost <= 0.80 THEN '$'
-                WHEN c.rr_cost <= 0.90 THEN '$$'
+                WHEN c.rr_cost < 0.80 THEN '$'
+                WHEN c.rr_cost < (1.0 / 1.10) THEN '$$'
                 WHEN c.rr_cost <= 1.10 THEN '$$$'
                 WHEN c.rr_cost <= 1.25 THEN '$$$$'
                 ELSE '$$$$$'
@@ -1534,6 +1848,202 @@ async def _materialize_quality_rows(classes: dict[str, type], schema: str, run_i
         """,
         run_id=run_id,
     )
+
+
+async def _compute_npi_shard_ranges(
+    schema: str,
+    feature_table: str,
+    years: tuple[int, ...],
+    shard_count: int,
+) -> dict[int, list[tuple[int, int]]]:
+    """Compute disjoint contiguous NPI ranges per year for O(N/K) PK range scans."""
+    if shard_count <= 1 or not await _is_table_available(schema, feature_table):
+        return {}
+    ranges_by_year: dict[int, list[tuple[int, int]]] = {}
+    fractions_sql = ", ".join(f"{idx / shard_count:.8f}" for idx in range(1, shard_count))
+    for year in years:
+        try:
+            bounds_row = await db.all(
+                f"""
+                SELECT
+                    MIN(npi)::bigint AS min_npi,
+                    MAX(npi)::bigint AS max_npi,
+                    PERCENTILE_DISC(ARRAY[{fractions_sql}]::float8[]) WITHIN GROUP (ORDER BY npi) AS cuts
+                FROM {schema}.{feature_table}
+                WHERE year = :year
+                """,
+                year=year,
+            )
+        except Exception:
+            continue
+        if not bounds_row:
+            continue
+        first = bounds_row[0]
+        min_npi = _row_value(first, "min_npi")
+        max_npi = _row_value(first, "max_npi")
+        if min_npi is None or max_npi is None:
+            continue
+        raw_cuts = list(_row_value(first, "cuts") or [])
+        boundaries = [int(min_npi)]
+        for cut in raw_cuts:
+            if cut is not None:
+                boundaries.append(max(int(cut), boundaries[-1]))
+        while len(boundaries) < shard_count:
+            boundaries.append(int(max_npi) + 1)
+        boundaries.append(int(max_npi) + 1)
+        ranges_by_year[year] = [(boundaries[idx], boundaries[idx + 1]) for idx in range(shard_count)]
+    return ranges_by_year
+
+
+@dataclass(frozen=True)
+class _ShardEnqueueSpec:
+    """Parameters for scheduling sharded materialization jobs with optional NPI bounds."""
+
+    run_id: str
+    phase: str
+    years: tuple[int, ...]
+    shard_count: int
+    stage_suffix: str
+    schema: str
+    is_test_mode: bool
+    npi_ranges_by_year: dict[int, list[tuple[int, int]]] | None = None
+
+
+def _parse_persisted_phase_plan(
+    raw_plan: Any, fallback_shard_count: int
+) -> tuple[int, dict[int, list[tuple[int, int]]] | None]:
+    """Decode a persisted Redis shard plan into (shard_count, year->ranges or None)."""
+    plan_text = _decode_redis_str(raw_plan).strip()
+    if not plan_text:
+        return fallback_shard_count, None
+    payload_by_key = json.loads(plan_text)
+    persisted_count = max(_safe_int(payload_by_key.get("shard_count"), fallback_shard_count), 1)
+    if payload_by_key.get("mode") != "range":
+        return persisted_count, None
+    raw_ranges_by_year = payload_by_key.get("ranges") or {}
+    ranges_by_year = {
+        int(year_key): [(int(bounds[0]), int(bounds[1])) for bounds in year_bounds]
+        for year_key, year_bounds in raw_ranges_by_year.items()
+    }
+    return persisted_count, ranges_by_year
+
+
+async def _resolve_persisted_phase_plan(
+    redis,
+    spec: _ShardEnqueueSpec,
+) -> tuple[int, dict[int, list[tuple[int, int]]] | None]:
+    """Persist shard_count and partition mode once per phase so retries stay identical."""
+    plan_key = _mat_phase_plan_key(spec.run_id, spec.phase)
+    has_complete_ranges = bool(
+        spec.npi_ranges_by_year
+        and all(
+            year in spec.npi_ranges_by_year and len(spec.npi_ranges_by_year[year]) == spec.shard_count
+            for year in spec.years
+        )
+    )
+    desired_plan = (
+        {
+            "mode": "range",
+            "shard_count": spec.shard_count,
+            "ranges": {str(year): [list(bounds) for bounds in spec.npi_ranges_by_year[year]] for year in spec.years},
+        }
+        if has_complete_ranges and spec.npi_ranges_by_year is not None
+        else {"mode": "modulo", "shard_count": spec.shard_count}
+    )
+    if hasattr(redis, "get") and hasattr(redis, "set"):
+        existing_raw = await redis.get(plan_key)
+        if existing_raw:
+            return _parse_persisted_phase_plan(existing_raw, spec.shard_count)
+        try:
+            await redis.set(plan_key, json.dumps(desired_plan), ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS, nx=True)
+        except TypeError:
+            await redis.set(plan_key, json.dumps(desired_plan), ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+        stored_raw = await redis.get(plan_key)
+        if stored_raw:
+            return _parse_persisted_phase_plan(stored_raw, spec.shard_count)
+    return spec.shard_count, (spec.npi_ranges_by_year if has_complete_ranges else None)
+
+
+async def _resolve_persisted_phase_npi_ranges(
+    redis,
+    spec: _ShardEnqueueSpec,
+) -> dict[int, list[tuple[int, int]]] | None:
+    """Return only the persisted NPI ranges from a phase partition plan."""
+    _shard_count, ranges_by_year = await _resolve_persisted_phase_plan(redis, spec)
+    return ranges_by_year
+
+
+def _build_materialize_shard_tasks(
+    spec: _ShardEnqueueSpec,
+    effective_shard_count: int,
+    persisted_ranges_by_year: dict[int, list[tuple[int, int]]] | None,
+) -> list[dict[str, Any]]:
+    """Construct the ordered shard task payloads for one sharded materialization phase."""
+    shard_tasks: list[dict[str, Any]] = []
+    for year in spec.years:
+        year_ranges = (persisted_ranges_by_year or {}).get(year)
+        for shard_id in range(effective_shard_count):
+            shard_task_map: dict[str, Any] = {
+                "run_id": spec.run_id,
+                "stage_suffix": spec.stage_suffix,
+                "schema": spec.schema,
+                "test_mode": bool(spec.is_test_mode),
+                "year": year,
+                "shard_id": shard_id,
+                "shard_count": effective_shard_count,
+            }
+            if year_ranges and shard_id < len(year_ranges):
+                shard_task_map["npi_lower"] = year_ranges[shard_id][0]
+                shard_task_map["npi_upper"] = year_ranges[shard_id][1]
+            shard_tasks.append(shard_task_map)
+    return shard_tasks
+
+
+async def _dispatch_materialize_shard_tasks(
+    redis,
+    spec: _ShardEnqueueSpec,
+) -> int:
+    """Persist the phase plan, initialize once, enqueue all shards, and publish phase metadata."""
+    job_name = {
+        MAT_PHASE_2_BUILD_LSH_SHARDED: "provider_quality_materialize_lsh_shard",
+        MAT_PHASE_5_BUILD_MEASURE_SHARDED: "provider_quality_materialize_measure_shard",
+        MAT_PHASE_6_BUILD_DOMAIN_SHARDED: "provider_quality_materialize_domain_shard",
+        MAT_PHASE_7_BUILD_SCORE_SHARDED: "provider_quality_materialize_score_shard",
+    }[spec.phase]
+    effective_shard_count, persisted_ranges_by_year = await _resolve_persisted_phase_plan(redis, spec)
+    shard_tasks = _build_materialize_shard_tasks(spec, effective_shard_count, persisted_ranges_by_year)
+    logger.info(
+        "provider quality materialize enqueue run_id=%s phase=%s shards=%s years=%s job=%s",
+        spec.run_id,
+        spec.phase,
+        len(shard_tasks),
+        ",".join(str(y) for y in spec.years),
+        job_name,
+    )
+    init_key = _state_key(spec.run_id, f"mat_init:{spec.phase}")
+    is_first_init = True
+    if hasattr(redis, "set"):
+        try:
+            is_first_init = bool(await redis.set(init_key, "1", ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS, nx=True))
+        except TypeError:
+            is_first_init = True
+    if is_first_init:
+        await redis.delete(
+            _mat_phase_duration_key(spec.run_id, spec.phase), _mat_phase_done_set_key(spec.run_id, spec.phase)
+        )
+        await redis.set(_mat_done_key(spec.run_id), 0, ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+        await redis.set(_mat_failed_key(spec.run_id), 0, ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+    for shard_task_map in shard_tasks:
+        year = _safe_int(shard_task_map.get("year"), PROVIDER_QUALITY_MIN_YEAR)
+        shard_id = _safe_int(shard_task_map.get("shard_id"), 0)
+        await redis.enqueue_job(
+            job_name,
+            shard_task_map,
+            _queue_name=PROVIDER_QUALITY_MATERIALIZE_SHARD_QUEUE_NAME,
+            _job_id=_materialize_shard_job_id(spec.run_id, spec.phase, year, shard_id),
+        )
+    await _set_materialize_phase(redis, spec.run_id, spec.phase, total=len(shard_tasks), clear_done_set=False)
+    return len(shard_tasks)
 
 
 async def _enqueue_materialize_phase_shards(
@@ -1547,53 +2057,60 @@ async def _enqueue_materialize_phase_shards(
     schema: str,
     test_mode: bool,
 ) -> int:
-    job_name = {
-        MAT_PHASE_2_BUILD_LSH_SHARDED: "provider_quality_materialize_lsh_shard",
-        MAT_PHASE_5_BUILD_MEASURE_SHARDED: "provider_quality_materialize_measure_shard",
-        MAT_PHASE_6_BUILD_DOMAIN_SHARDED: "provider_quality_materialize_domain_shard",
-        MAT_PHASE_7_BUILD_SCORE_SHARDED: "provider_quality_materialize_score_shard",
-    }[phase]
-    payloads: list[dict[str, Any]] = []
-    for year in years:
-        for shard_id in range(shard_count):
-            payloads.append(
-                {
-                    "run_id": run_id,
-                    "stage_suffix": stage_suffix,
-                    "schema": schema,
-                    "test_mode": bool(test_mode),
-                    "year": year,
-                    "shard_id": shard_id,
-                    "shard_count": shard_count,
-                }
-            )
-
-    await _set_materialize_phase(redis, run_id, phase, total=len(payloads))
-    logger.info(
-        "provider quality materialize enqueue run_id=%s phase=%s shards=%s years=%s job=%s",
-        run_id,
-        phase,
-        len(payloads),
-        ",".join(str(y) for y in years),
-        job_name,
+    return await _dispatch_materialize_shard_tasks(
+        redis,
+        _ShardEnqueueSpec(
+            run_id=run_id,
+            phase=phase,
+            years=years,
+            shard_count=shard_count,
+            stage_suffix=stage_suffix,
+            schema=schema,
+            is_test_mode=test_mode,
+        ),
     )
-    for shard_task_payload_map in payloads:
-        year = _safe_int(shard_task_payload_map.get("year"), PROVIDER_QUALITY_MIN_YEAR)
-        shard_id = _safe_int(shard_task_payload_map.get("shard_id"), 0)
-        await redis.enqueue_job(
-            job_name,
-            shard_task_payload_map,
-            _queue_name=PROVIDER_QUALITY_MATERIALIZE_SHARD_QUEUE_NAME,
-            _job_id=_materialize_shard_job_id(run_id, phase, year, shard_id),
+
+
+async def _enqueue_next_sharded_phase(
+    redis,
+    spec: _ShardEnqueueSpec,
+) -> None:
+    if spec.npi_ranges_by_year:
+        await _dispatch_materialize_shard_tasks(redis, spec)
+    else:
+        await _enqueue_materialize_phase_shards(
+            redis,
+            run_id=spec.run_id,
+            phase=spec.phase,
+            years=spec.years,
+            shard_count=spec.shard_count,
+            stage_suffix=spec.stage_suffix,
+            schema=spec.schema,
+            test_mode=spec.is_test_mode,
         )
-    return len(payloads)
 
 
-async def _wait_for_materialize_phase_completion(redis, run_id: str, phase: str) -> None:
+async def _wait_for_materialize_phase_completion(
+    redis,
+    run_id: str,
+    phase: str,
+    *,
+    expected_total: int | None = None,
+    year_count: int | None = None,
+) -> None:
+    """Block until every expected shard in the active phase finishes or fails."""
     total, done, failed = await _get_materialize_progress(redis, run_id)
+    persisted_total = 0
+    if total <= 0 and year_count and year_count > 0 and hasattr(redis, "get"):
+        plan_raw = await redis.get(_mat_phase_plan_key(run_id, phase))
+        if plan_raw:
+            persisted_shards, _ = _parse_persisted_phase_plan(plan_raw, 0)
+            if persisted_shards > 0:
+                persisted_total = int(year_count) * persisted_shards
+    effective_total = total if total > 0 else (persisted_total if persisted_total > 0 else int(expected_total or 0))
     elapsed_sec = await _get_materialize_phase_elapsed_seconds(redis, run_id)
-    pending = max(total - done - failed, 0)
-    progress_pct = (float(done) * 100.0 / float(total)) if total > 0 else 100.0
+    pending = max(effective_total - done - failed, 0)
+    progress_pct = (float(done) * 100.0 / float(effective_total)) if effective_total > 0 else 0.0
     shards_per_sec = (float(done) / elapsed_sec) if elapsed_sec > 0.0 else 0.0
     eta_sec = (float(pending) / shards_per_sec) if shards_per_sec > 0.0 else 0.0
     eta_text = _format_duration_compact(eta_sec) if shards_per_sec > 0.0 else "n/a"
@@ -1601,10 +2118,12 @@ async def _wait_for_materialize_phase_completion(redis, run_id: str, phase: str)
     if failed > 0:
         raise RuntimeError(
             "Provider quality materialization failed in "
-            f"{phase}: failed_shards={failed} total={total} done={done} "
+            f"{phase}: failed_shards={failed} total={effective_total} done={done} "
             f"elapsed={elapsed_text}"
         )
-    if done < total:
+    if effective_total <= 0:
+        raise RuntimeError(f"Provider quality materialization in {phase} has zero total shards; refusing completion.")
+    if done < effective_total:
         enqueue_live_progress(
             run_id=run_id,
             importer="provider-quality",
@@ -1612,18 +2131,25 @@ async def _wait_for_materialize_phase_completion(redis, run_id: str, phase: str)
             phase=f"provider-quality materialize {phase}",
             unit="shards",
             done=done,
-            total=total,
+            total=effective_total,
             eta_seconds=eta_sec if shards_per_sec > 0.0 else None,
-            message=f"materializing {phase} {done}/{total} shards",
+            message=f"materializing {phase} {done}/{effective_total} shards",
         )
         print(
-            f"[finalize] materialize progress phase={phase} done={done}/{total} "
+            f"[finalize] materialize progress phase={phase} done={done}/{effective_total} "
             f"pending={pending} failed={failed} pct={progress_pct:.1f}% "
             f"elapsed={elapsed_text} rate={shards_per_sec:.4f}/s eta={eta_text} run_id={run_id}",
             flush=True,
         )
         raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
-    await _log_materialize_phase_summary(redis, run_id, phase, total=total, done=done, failed=failed)
+    await _log_materialize_phase_summary(redis, run_id, phase, total=effective_total, done=done, failed=failed)
+
+
+async def _analyze_or_index_stage_model(classes: dict[str, type], schema: str, model_name: str) -> None:
+    if PROVIDER_QUALITY_DEFER_STAGE_INDEXES and classes.get(model_name) is not None:
+        await db.status(f"ANALYZE {schema}.{classes[model_name].__tablename__};")
+        return
+    await _ensure_materialize_indexes(classes, schema, model_name)
 
 
 async def _materialize_quality_rows_sharded(
@@ -1640,6 +2166,7 @@ async def _materialize_quality_rows_sharded(
     years = _materialize_reporting_years(manifest)
     await _ensure_provider_quality_rx_agg_table(classes, schema, years)
     context = await _build_cohort_materialization_context(classes, schema)
+    context["reporting_years"] = years
     phase = await _get_materialize_phase(redis, run_id)
     if phase and phase not in MAT_PHASE_SEQUENCE:
         await _reset_materialize_state(redis, run_id)
@@ -1651,106 +2178,196 @@ async def _materialize_quality_rows_sharded(
 
     if phase == MAT_PHASE_1_BUILD_FEATURES:
         logger.info("provider quality materialize phase start run_id=%s phase=%s", run_id, phase)
-        await db.status(f"TRUNCATE TABLE {schema}.{context['feature_table']};")
-        await db.status(f"TRUNCATE TABLE {schema}.{context['lsh_table']};")
-        await db.status(f"TRUNCATE TABLE {schema}.{context['peer_target_table']};")
-        await db.status(f"TRUNCATE TABLE {schema}.{context['measure_table']};")
-        await db.status(f"TRUNCATE TABLE {schema}.{context['domain_table']};")
-        await db.status(f"TRUNCATE TABLE {schema}.{context['score_table']};")
-        await db.status(_cohort_sql_phase_1_build_features(context))
-        await _ensure_materialize_indexes(classes, schema, "PricingProviderQualityFeature")
-        if context["feature_procedure_bucket_col"]:
-            await _enqueue_materialize_phase_shards(
-                redis,
-                run_id=run_id,
-                phase=MAT_PHASE_2_BUILD_LSH_SHARDED,
-                years=years,
-                shard_count=PROVIDER_QUALITY_LSH_SHARDS,
-                stage_suffix=stage_suffix,
-                schema=schema,
-                test_mode=test_mode,
-            )
-        else:
-            await _set_materialize_phase(
-                redis,
-                run_id,
-                MAT_PHASE_3_UPDATE_PROCEDURE_BUCKET,
-                total=0,
-            )
-        raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
+        await _deduplicate_qpp_stage_if_present(classes, schema)
+        for table_key in (
+            "feature_table",
+            "lsh_table",
+            "peer_target_table",
+            "measure_table",
+            "domain_table",
+            "score_table",
+        ):
+            await db.status(f"TRUNCATE TABLE {schema}.{context[table_key]};")
+        await _execute_shard_sql(_cohort_sql_phase_1_build_features(context))
+        await _analyze_or_index_stage_model(classes, schema, "PricingProviderQualityFeature")
+        await _set_materialize_phase(redis, run_id, MAT_PHASE_4_BUILD_PEER_TARGETS, total=0)
+        phase = MAT_PHASE_4_BUILD_PEER_TARGETS
 
-    if phase == MAT_PHASE_2_BUILD_LSH_SHARDED:
-        logger.info("provider quality materialize phase wait run_id=%s phase=%s", run_id, phase)
-        await _wait_for_materialize_phase_completion(redis, run_id, phase)
-        await _ensure_materialize_indexes(classes, schema, "PricingProviderQualityProcedureLSH")
-        await _set_materialize_phase(redis, run_id, MAT_PHASE_3_UPDATE_PROCEDURE_BUCKET, total=0)
-        phase = MAT_PHASE_3_UPDATE_PROCEDURE_BUCKET
-
-    if phase == MAT_PHASE_3_UPDATE_PROCEDURE_BUCKET:
-        logger.info("provider quality materialize phase start run_id=%s phase=%s", run_id, phase)
-        procedure_bucket_sql = _cohort_sql_phase_3_procedure_bucket(context)
-        if procedure_bucket_sql:
-            await db.status(procedure_bucket_sql)
-        await db.status(f"ANALYZE {schema}.{context['feature_table']};")
+    if phase in {MAT_PHASE_2_BUILD_LSH_SHARDED, MAT_PHASE_3_UPDATE_PROCEDURE_BUCKET}:
         await _set_materialize_phase(redis, run_id, MAT_PHASE_4_BUILD_PEER_TARGETS, total=0)
         phase = MAT_PHASE_4_BUILD_PEER_TARGETS
 
     if phase == MAT_PHASE_4_BUILD_PEER_TARGETS:
         logger.info("provider quality materialize phase start run_id=%s phase=%s", run_id, phase)
-        await db.status(_cohort_sql_phase_4_peer_targets(context))
-        await _ensure_materialize_indexes(classes, schema, "PricingProviderQualityPeerTarget")
-        await _enqueue_materialize_phase_shards(
+        await _execute_shard_sql(_cohort_sql_phase_4_peer_targets(context))
+        await _analyze_or_index_stage_model(classes, schema, "PricingProviderQualityPeerTarget")
+        npi_ranges_by_year = await _compute_npi_shard_ranges(
+            schema, context["feature_table"], years, PROVIDER_QUALITY_MEASURE_SHARDS
+        )
+        await _enqueue_next_sharded_phase(
             redis,
-            run_id=run_id,
-            phase=MAT_PHASE_5_BUILD_MEASURE_SHARDED,
-            years=years,
-            shard_count=PROVIDER_QUALITY_MEASURE_SHARDS,
-            stage_suffix=stage_suffix,
-            schema=schema,
-            test_mode=test_mode,
+            _ShardEnqueueSpec(
+                run_id,
+                MAT_PHASE_5_BUILD_MEASURE_SHARDED,
+                years,
+                PROVIDER_QUALITY_MEASURE_SHARDS,
+                stage_suffix,
+                schema,
+                test_mode,
+                npi_ranges_by_year or None,
+            ),
         )
         raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
 
     if phase == MAT_PHASE_5_BUILD_MEASURE_SHARDED:
         logger.info("provider quality materialize phase wait run_id=%s phase=%s", run_id, phase)
-        await _wait_for_materialize_phase_completion(redis, run_id, phase)
-        await _ensure_materialize_indexes(classes, schema, "PricingProviderQualityMeasure")
-        await _enqueue_materialize_phase_shards(
+        await _wait_for_materialize_phase_completion(
             redis,
-            run_id=run_id,
-            phase=MAT_PHASE_6_BUILD_DOMAIN_SHARDED,
-            years=years,
-            shard_count=PROVIDER_QUALITY_DOMAIN_SHARDS,
-            stage_suffix=stage_suffix,
-            schema=schema,
-            test_mode=test_mode,
+            run_id,
+            phase,
+            expected_total=len(years) * PROVIDER_QUALITY_MEASURE_SHARDS,
+            year_count=len(years),
+        )
+        await _analyze_or_index_stage_model(classes, schema, "PricingProviderQualityMeasure")
+        npi_ranges_by_year = await _compute_npi_shard_ranges(
+            schema, context["feature_table"], years, PROVIDER_QUALITY_DOMAIN_SHARDS
+        )
+        await _enqueue_next_sharded_phase(
+            redis,
+            _ShardEnqueueSpec(
+                run_id,
+                MAT_PHASE_6_BUILD_DOMAIN_SHARDED,
+                years,
+                PROVIDER_QUALITY_DOMAIN_SHARDS,
+                stage_suffix,
+                schema,
+                test_mode,
+                npi_ranges_by_year or None,
+            ),
         )
         raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
 
     if phase == MAT_PHASE_6_BUILD_DOMAIN_SHARDED:
         logger.info("provider quality materialize phase wait run_id=%s phase=%s", run_id, phase)
-        await _wait_for_materialize_phase_completion(redis, run_id, phase)
-        await _ensure_materialize_indexes(classes, schema, "PricingProviderQualityDomain")
-        await _enqueue_materialize_phase_shards(
+        await _wait_for_materialize_phase_completion(
             redis,
-            run_id=run_id,
-            phase=MAT_PHASE_7_BUILD_SCORE_SHARDED,
-            years=years,
-            shard_count=PROVIDER_QUALITY_SCORE_SHARDS,
-            stage_suffix=stage_suffix,
-            schema=schema,
-            test_mode=test_mode,
+            run_id,
+            phase,
+            expected_total=len(years) * PROVIDER_QUALITY_DOMAIN_SHARDS,
+            year_count=len(years),
+        )
+        await _analyze_or_index_stage_model(classes, schema, "PricingProviderQualityDomain")
+        npi_ranges_by_year = await _compute_npi_shard_ranges(
+            schema, context["feature_table"], years, PROVIDER_QUALITY_SCORE_SHARDS
+        )
+        await _enqueue_next_sharded_phase(
+            redis,
+            _ShardEnqueueSpec(
+                run_id,
+                MAT_PHASE_7_BUILD_SCORE_SHARDED,
+                years,
+                PROVIDER_QUALITY_SCORE_SHARDS,
+                stage_suffix,
+                schema,
+                test_mode,
+                npi_ranges_by_year or None,
+            ),
         )
         raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
 
     if phase == MAT_PHASE_7_BUILD_SCORE_SHARDED:
         logger.info("provider quality materialize phase wait run_id=%s phase=%s", run_id, phase)
-        await _wait_for_materialize_phase_completion(redis, run_id, phase)
+        await _wait_for_materialize_phase_completion(
+            redis,
+            run_id,
+            phase,
+            expected_total=len(years) * PROVIDER_QUALITY_SCORE_SHARDS,
+            year_count=len(years),
+        )
+        await _analyze_or_index_stage_model(classes, schema, "PricingProviderQualityScore")
+        precompute_est_sql = _precompute_peer_estimates_sql(context)
+        if precompute_est_sql:
+            await _execute_shard_sql(precompute_est_sql)
+            await db.status(f"ANALYZE {schema}.{context['peer_target_table']};")
         await _set_materialize_phase(redis, run_id, MAT_PHASE_DONE, total=0)
         return
 
     if phase != MAT_PHASE_DONE:
         raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
+
+
+def _validated_removable_work_dir(raw_work_dir: Any) -> Path | None:
+    """Return a validated run work_dir strictly inside PROVIDER_QUALITY_WORKDIR."""
+    text_dir = str(raw_work_dir or "").strip()
+    if not text_dir:
+        return None
+    candidate = Path(text_dir).resolve()
+    base_dir = Path(PROVIDER_QUALITY_WORKDIR).resolve()
+    cwd = Path.cwd().resolve()
+    if candidate in {cwd, Path("/"), base_dir}:
+        return None
+    if not candidate.is_relative_to(base_dir):
+        return None
+    return candidate if candidate.exists() and candidate.is_dir() else None
+
+
+async def _enqueue_split_chunks_for_source(
+    redis,
+    *,
+    split_chunks: list[dict[str, Any]],
+    import_id_val: str,
+    run_id: str,
+    stage_suffix: str,
+    schema: str,
+    test_mode: bool,
+) -> None:
+    for chunk in split_chunks:
+        reporting_year = max(_safe_int(chunk.get("reporting_year"), PROVIDER_QUALITY_MIN_YEAR), 2013)
+        source_index = max(_safe_int(chunk.get("source_index"), 0), 0)
+        chunk_index = max(_safe_int(chunk.get("chunk_index"), 0), 0)
+        unique_chunk_id = f"{chunk['dataset_key']}:{reporting_year}:{source_index}:{chunk_index}"
+        chunk_task_map: dict[str, Any] = {
+            "import_id": import_id_val,
+            "run_id": run_id,
+            "stage_suffix": stage_suffix,
+            "schema": schema,
+            "test_mode": test_mode,
+            "dataset_key": chunk["dataset_key"],
+            "chunk_id": unique_chunk_id,
+            "chunk_path": chunk["chunk_path"],
+            "reporting_year": reporting_year,
+        }
+        if chunk.get("release_year") is not None:
+            chunk_task_map["release_year"] = int(chunk["release_year"])
+        await redis.enqueue_job(
+            "provider_quality_process_chunk",
+            chunk_task_map,
+            _queue_name=PROVIDER_QUALITY_QUEUE_NAME,
+            _job_id=_chunk_job_id(run_id, chunk["dataset_key"], source_index, reporting_year, chunk_index),
+        )
+
+
+async def _record_start_source_failure(
+    schema: str,
+    run_id: str,
+    import_id_val: str,
+    source_specs_by_dataset: dict[str, list[dict[str, Any]]],
+) -> None:
+    failure_manifest_map = {
+        "year": max(PROVIDER_QUALITY_YEAR_WINDOW) if PROVIDER_QUALITY_YEAR_WINDOW else PROVIDER_QUALITY_MIN_YEAR,
+        "model_version": PROVIDER_QUALITY_MODEL_VERSION,
+        "sources": source_specs_by_dataset,
+    }
+    try:
+        await _insert_run_metadata(
+            schema,
+            run_id,
+            import_id_val,
+            failure_manifest_map,
+            status="failed_source",
+        )
+    except Exception as metadata_exc:
+        logger.warning("Failed to write provider-quality failed_source metadata: %r", metadata_exc)
 
 
 async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
@@ -1775,29 +2392,24 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
         progress_message="splitting source files",
     )
 
-    # Finalize owns the run once it is enqueued.
     async with control_run_failure_guard(run_id, "provider-quality start failed"):
         await ensure_database(test_mode)
-
         step_started_at = _step_start("prepare staging tables")
         _classes, schema = await _prepare_tables(stage_suffix, test_mode)
         _step_end("prepare staging tables", step_started_at)
 
         step_started_at = _step_start("resolve provider quality sources")
-        source_specs_by_dataset = _resolve_sources(test_mode=test_mode)
+        source_specs_by_dataset = await _resolve_sources_async(test_mode=test_mode)
         _step_end("resolve provider quality sources", step_started_at)
 
         work_dir = _run_dir(import_id_val, run_id)
         downloads_dir = work_dir / "downloads"
         chunks_root = work_dir / "chunks"
         chunks_root.mkdir(parents=True, exist_ok=True)
-
         chunks: list[dict[str, Any]] = []
         local_paths_by_dataset: dict[str, list[str]] = {}
         degraded_sources: list[dict[str, Any]] = []
-
         await _init_run_state(redis, run_id, 0)
-
         semaphore = asyncio.Semaphore(PROVIDER_QUALITY_DOWNLOAD_CONCURRENCY)
 
         async def _download_split_source(dataset_key: str, source_spec: dict[str, Any], source_index: int):
@@ -1806,20 +2418,19 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
                 step = _step_start(f"download+split {dataset_key} year={reporting_year}")
                 try:
                     local_path, degraded = await _download_source_file(
-                        dataset_key,
-                        source_spec,
-                        str(downloads_dir),
-                        test_mode,
+                        dataset_key, source_spec, str(downloads_dir), test_mode
                     )
                     split_chunks = await _split_source_into_chunks(
                         dataset_key=dataset_key,
                         source_path=local_path,
-                        chunks_dir=chunks_root / dataset_key,
+                        chunks_dir=chunks_root / dataset_key / f"{reporting_year}_{source_index:04d}",
                         test_mode=test_mode,
                     )
                     for chunk in split_chunks:
                         chunk["reporting_year"] = reporting_year
                         chunk["source_index"] = source_index
+                        if source_spec.get("release_year") is not None:
+                            chunk["release_year"] = int(source_spec["release_year"])
                     return dataset_key, local_path, split_chunks, degraded, reporting_year
                 finally:
                     _step_end(f"download+split {dataset_key} year={reporting_year}", step)
@@ -1829,56 +2440,27 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
             for dataset in DATASETS
             for idx, source_spec in enumerate(source_specs_by_dataset.get(dataset.key, []))
         ]
-
         step_started_at = _step_start("download+split+enqueue chunks (streaming)")
         try:
             for completed in asyncio.as_completed(dataset_tasks):
-                dataset_key, local_path, split_chunks, degraded, reporting_year = await completed
+                dataset_key, local_path, split_chunks, is_degraded, reporting_year = await completed
                 local_paths_by_dataset.setdefault(dataset_key, []).append(local_path)
-                if degraded:
+                if is_degraded:
                     degraded_sources.append({"dataset_key": dataset_key, "reporting_year": reporting_year})
-                for chunk in split_chunks:
-                    reporting_year = max(_safe_int(chunk.get("reporting_year"), PROVIDER_QUALITY_MIN_YEAR), 2013)
-                    source_index = max(_safe_int(chunk.get("source_index"), 0), 0)
-                    chunk_index = max(_safe_int(chunk.get("chunk_index"), 0), 0)
-                    unique_chunk_id = f"{chunk['dataset_key']}:{reporting_year}:{source_index}:{chunk_index}"
-                    chunk_task_payload_map = {
-                        "import_id": import_id_val,
-                        "run_id": run_id,
-                        "stage_suffix": stage_suffix,
-                        "schema": schema,
-                        "test_mode": test_mode,
-                        "dataset_key": chunk["dataset_key"],
-                        "chunk_id": unique_chunk_id,
-                        "chunk_path": chunk["chunk_path"],
-                        "reporting_year": reporting_year,
-                    }
-                    await redis.enqueue_job(
-                        "provider_quality_process_chunk",
-                        chunk_task_payload_map,
-                        _queue_name=PROVIDER_QUALITY_QUEUE_NAME,
-                        _job_id=_chunk_job_id(run_id, chunk["dataset_key"], source_index, reporting_year, chunk_index),
-                    )
+                await _enqueue_split_chunks_for_source(
+                    redis,
+                    split_chunks=split_chunks,
+                    import_id_val=import_id_val,
+                    run_id=run_id,
+                    stage_suffix=stage_suffix,
+                    schema=schema,
+                    test_mode=test_mode,
+                )
                 if split_chunks:
                     await _increment_total_chunks(redis, run_id, len(split_chunks))
                     chunks.extend(split_chunks)
         except Exception:
-            failure_manifest_map = {
-                "year": max(PROVIDER_QUALITY_YEAR_WINDOW)
-                if PROVIDER_QUALITY_YEAR_WINDOW
-                else PROVIDER_QUALITY_MIN_YEAR,
-                "sources": source_specs_by_dataset,
-            }
-            try:
-                await _insert_run_metadata(
-                    schema,
-                    run_id,
-                    import_id_val,
-                    failure_manifest_map,
-                    status="failed_source",
-                )
-            except Exception as metadata_exc:
-                logger.warning("Failed to write provider-quality failed_source metadata: %r", metadata_exc)
+            await _record_start_source_failure(schema, run_id, import_id_val, source_specs_by_dataset)
             raise
         finally:
             for task_ref in dataset_tasks:
@@ -1892,6 +2474,7 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
             "stage_suffix": stage_suffix,
             "schema": schema,
             "test_mode": test_mode,
+            "model_version": PROVIDER_QUALITY_MODEL_VERSION,
             "sources": source_specs_by_dataset,
             "local_paths": local_paths_by_dataset,
             "degraded_sources": degraded_sources,
@@ -1899,13 +2482,20 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
             "total_chunks": len(chunks),
             "total_rows": 0,
             "year": max(PROVIDER_QUALITY_YEAR_WINDOW) if PROVIDER_QUALITY_YEAR_WINDOW else PROVIDER_QUALITY_MIN_YEAR,
+            "published_years": (
+                [max(PROVIDER_QUALITY_YEAR_WINDOW)]
+                if test_mode and PROVIDER_QUALITY_YEAR_WINDOW
+                else list(PROVIDER_QUALITY_YEAR_WINDOW)
+            ),
             "created_at": datetime.datetime.utcnow().isoformat(),
             "work_dir": str(work_dir),
         }
-
         manifest_path = _manifest_path(work_dir)
         _write_manifest(manifest_path, run_manifest_map)
-
+        if hasattr(redis, "set"):
+            await redis.set(
+                _state_key(run_id, "manifest_path"), str(manifest_path), ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS
+            )
         await redis.enqueue_job(
             "provider_quality_finalize",
             {
@@ -1940,7 +2530,6 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
             "phase": "provider-quality chunks queued",
         },
     )
-
     return {
         "ok": True,
         "queued": True,
@@ -1952,35 +2541,91 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
     }
 
 
+async def _load_quality_chunk_into_stage(
+    *,
+    dataset_key: str,
+    chunk_id: str,
+    chunk_path: str,
+    classes: dict[str, type],
+    schema: str,
+    year: int,
+    test_mode: bool,
+    release_year: int | None,
+) -> None:
+    if dataset_key == "qpp_provider":
+        qpp_stage_model = classes["PricingQppProvider"]
+        raw_table = _provider_quality_qpp_raw_table(classes)
+        is_staged_qpp = getattr(qpp_stage_model, "__tablename__", "").startswith("pricing_qpp_provider_")
+        if is_staged_qpp and await _is_table_available(schema, raw_table):
+            attempt_chunk_id = f"__attempt:{secrets.token_hex(8)}:{chunk_id}"[:128]
+            stale_attempt_pattern = f"__attempt:%:{chunk_id}"
+            raw_cls = _qpp_raw_stage_model(raw_table, schema)
+            try:
+                await _load_qpp_rows(
+                    chunk_path, raw_cls, year, test_mode=test_mode, is_raw_append=True, chunk_id=attempt_chunk_id
+                )
+                async with db.transaction():
+                    await db.status(
+                        f"DELETE FROM {schema}.{raw_table} "
+                        f"WHERE chunk_id = :chunk_id "
+                        f"OR (chunk_id LIKE :stale_pattern AND chunk_id <> :attempt_id)",
+                        chunk_id=chunk_id,
+                        stale_pattern=stale_attempt_pattern,
+                        attempt_id=attempt_chunk_id,
+                    )
+                    await db.status(
+                        f"UPDATE {schema}.{raw_table} SET chunk_id = :chunk_id WHERE chunk_id = :attempt_id",
+                        chunk_id=chunk_id,
+                        attempt_id=attempt_chunk_id,
+                    )
+            except Exception:
+                await db.status(
+                    f"DELETE FROM {schema}.{raw_table} WHERE chunk_id = :attempt_id", attempt_id=attempt_chunk_id
+                )
+                raise
+        else:
+            await _load_qpp_rows(chunk_path, qpp_stage_model, year, test_mode=test_mode)
+    elif dataset_key == "svi_zcta":
+        if release_year is not None:
+            await _load_svi_rows(
+                chunk_path, classes["PricingSviZcta"], year, test_mode=test_mode, release_year=release_year
+            )
+        else:
+            await _load_svi_rows(chunk_path, classes["PricingSviZcta"], year, test_mode=test_mode)
+    else:
+        raise RuntimeError(f"Unsupported dataset_key for chunk processing: {dataset_key}")
+
+
 async def provider_quality_process_chunk(ctx, task: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
     """Load one provider-quality source chunk into staging tables."""
     task = task or {}
     dataset_key = str(task.get("dataset_key") or "")
     chunk_id = str(task.get("chunk_id") or "")
     chunk_path = str(task.get("chunk_path") or "")
-    import_id_val = _normalize_import_id(task.get("import_id"))
-    stage_suffix = str(task.get("stage_suffix") or _build_stage_suffix(import_id_val, str(task.get("run_id") or "")))
-    schema = str(task.get("schema") or get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", bool(task.get("test_mode"))))
-    run_id = str(task.get("run_id") or "")
-    test_mode = bool(task.get("test_mode", False))
-
     if not dataset_key or not chunk_id or not chunk_path:
         raise RuntimeError("Chunk payload is missing required fields: dataset_key/chunk_id/chunk_path.")
-
     if not Path(chunk_path).exists():
         raise RuntimeError(f"Chunk file does not exist: {chunk_path}")
 
-    await ensure_database(test_mode)
-    classes = _staging_classes(stage_suffix, schema)
+    import_id_val = _normalize_import_id(task.get("import_id"))
+    run_id = str(task.get("run_id") or "")
+    test_mode = bool(task.get("test_mode", False))
+    stage_suffix = str(task.get("stage_suffix") or _build_stage_suffix(import_id_val, run_id))
+    schema = str(task.get("schema") or get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", test_mode))
     year = max(_safe_int(task.get("reporting_year"), PROVIDER_QUALITY_MIN_YEAR), 2013)
 
-    if dataset_key == "qpp_provider":
-        await _load_qpp_rows(chunk_path, classes["PricingQppProvider"], year, test_mode=test_mode)
-    elif dataset_key == "svi_zcta":
-        await _load_svi_rows(chunk_path, classes["PricingSviZcta"], year, test_mode=test_mode)
-    else:
-        raise RuntimeError(f"Unsupported dataset_key for chunk processing: {dataset_key}")
-
+    await ensure_database(test_mode)
+    classes = _staging_classes(stage_suffix, schema)
+    await _load_quality_chunk_into_stage(
+        dataset_key=dataset_key,
+        chunk_id=chunk_id,
+        chunk_path=chunk_path,
+        classes=classes,
+        schema=schema,
+        year=year,
+        test_mode=test_mode,
+        release_year=_to_int(task.get("release_year")),
+    )
     redis = ctx.get("redis")
     if redis is not None and run_id:
         await _mark_chunk_done_with_retry(redis, run_id, chunk_id)
@@ -1995,12 +2640,392 @@ async def provider_quality_process_chunk(ctx, task: dict[str, Any] | None = None
             total=total_chunks,
             message=f"processed {done_chunks}/{total_chunks} chunks",
         )
+    return {"ok": True, "chunk_id": chunk_id, "dataset_key": dataset_key}
 
-    return {
-        "ok": True,
-        "chunk_id": chunk_id,
-        "dataset_key": dataset_key,
+
+async def _acquire_finalize_locks_or_retry(
+    redis,
+    run_id: str,
+    expected_chunks: int,
+    global_lock_owner: str,
+) -> tuple[bool, int, int, float | None]:
+    if redis is None or not run_id:
+        return False, expected_chunks, expected_chunks, None
+    if await redis.get(_state_key(run_id, "finalized")):
+        return True, 0, 0, None
+    total_chunks, done_chunks = await _get_run_progress(redis, run_id, expected_chunks)
+    if done_chunks < total_chunks:
+        enqueue_live_progress(
+            run_id=run_id,
+            importer="provider-quality",
+            status="running",
+            phase="provider-quality chunks running",
+            unit="chunks",
+            done=done_chunks,
+            total=total_chunks,
+            message=f"waiting for chunks {done_chunks}/{total_chunks}",
+        )
+        print(f"[finalize] waiting for chunks: done={done_chunks}/{total_chunks} run_id={run_id}", flush=True)
+        raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
+    if not await _has_finalize_lock(redis, run_id):
+        raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
+    lock_started_at = asyncio.get_running_loop().time()
+    if not await _has_global_finalize_lock(redis, global_lock_owner):
+        raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
+    return False, total_chunks, done_chunks, lock_started_at
+
+
+@dataclass(frozen=True)
+class _FinalizeExecutionContext:
+    """Immutable run parameters passed into finalize materialization and publication."""
+
+    classes: dict[str, type]
+    schema: str
+    run_id: str
+    import_id_val: str
+    stage_suffix: str
+    is_test_mode: bool
+    manifest: dict[str, Any]
+    is_degraded_run: bool
+    is_test_or_degraded: bool
+    total_chunks: int
+    done_chunks: int
+
+
+def _validate_manifest_identity(
+    manifest: dict[str, Any],
+    *,
+    run_id: str,
+    stage_suffix: str,
+    context: str,
+) -> None:
+    """Require manifest run_id and stage_suffix to be non-empty exact matches without padding."""
+    expected_stage = stage_suffix if isinstance(stage_suffix, str) else ""
+    manifest_stage_raw = manifest.get("stage_suffix")
+    manifest_stage = manifest_stage_raw if isinstance(manifest_stage_raw, str) else ""
+    if (
+        not manifest_stage.strip()
+        or not expected_stage.strip()
+        or manifest_stage != manifest_stage.strip()
+        or manifest_stage != expected_stage
+    ):
+        raise RuntimeError(f"Manifest stage_suffix {manifest_stage!r} does not match {expected_stage!r} {context}.")
+    expected_run_id = run_id if isinstance(run_id, str) else ""
+    manifest_run_id_raw = manifest.get("run_id")
+    manifest_run_id = manifest_run_id_raw if isinstance(manifest_run_id_raw, str) else ""
+    if (
+        not manifest_run_id.strip()
+        or not expected_run_id.strip()
+        or manifest_run_id != manifest_run_id.strip()
+        or manifest_run_id != expected_run_id
+    ):
+        raise RuntimeError(f"Manifest run_id {manifest_run_id!r} does not match {expected_run_id!r} {context}.")
+
+
+def _validate_optional_manifest_identity(exec_ctx: _FinalizeExecutionContext, context: str) -> None:
+    """Validate manifest identity when present, even on test or degraded runs."""
+    if exec_ctx.manifest:
+        _validate_manifest_identity(
+            exec_ctx.manifest,
+            run_id=exec_ctx.run_id,
+            stage_suffix=exec_ctx.stage_suffix,
+            context=context,
+        )
+
+
+def _validate_sharded_finalize_preconditions(exec_ctx: _FinalizeExecutionContext) -> None:
+    """Validate finalized manifest identity and chunk completion before sharded phase checkpoints."""
+    _validate_optional_manifest_identity(exec_ctx, "before sharded materialization")
+    if exec_ctx.is_test_or_degraded:
+        return
+    if not exec_ctx.manifest:
+        raise RuntimeError(
+            "Missing finalized provider-quality run manifest before sharded materialization; "
+            "refusing to checkpoint incomplete stage."
+        )
+    manifest_chunks = _safe_int(exec_ctx.manifest.get("total_chunks"), 0)
+    required_chunks = max(exec_ctx.total_chunks, manifest_chunks)
+    if required_chunks > 0 and exec_ctx.done_chunks < required_chunks:
+        raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
+
+
+async def _materialize_and_prepare_finalize_stage(redis, exec_ctx: _FinalizeExecutionContext) -> tuple[int, ...]:
+    """Materialize staged provider-quality tables, preserve prior years if enabled, and build indexes."""
+    _validate_optional_manifest_identity(exec_ctx, "before materialization")
+    staged_years = _materialize_reporting_years(exec_ctx.manifest)
+    if redis is not None and exec_ctx.run_id:
+        await mark_control_run(
+            exec_ctx.run_id,
+            status="finalizing",
+            phase_detail="provider-quality finalizing",
+            progress_message="finalizing",
+            progress={
+                "unit": "chunks",
+                "total": exec_ctx.total_chunks,
+                "done": exec_ctx.done_chunks,
+                "pct": 99,
+                "message": "finalizing",
+                "phase": "provider-quality finalizing",
+            },
+        )
+    step_started_at = _step_start("materialize provider quality rows")
+    use_sharded = (
+        PROVIDER_QUALITY_COHORT_ENABLED
+        and PROVIDER_QUALITY_MATERIALIZE_SHARDED_ENABLED
+        and _cohort_models_present(exec_ctx.classes)
+    )
+    if use_sharded:
+        if redis is None or not exec_ctx.run_id:
+            raise RuntimeError("Sharded provider-quality materialization requires redis and run_id.")
+        _validate_sharded_finalize_preconditions(exec_ctx)
+        await _materialize_quality_rows_sharded(
+            redis,
+            classes=exec_ctx.classes,
+            schema=exec_ctx.schema,
+            run_id=exec_ctx.run_id,
+            stage_suffix=exec_ctx.stage_suffix,
+            test_mode=exec_ctx.is_test_mode,
+            manifest=exec_ctx.manifest,
+        )
+    else:
+        await _materialize_quality_rows(
+            exec_ctx.classes, exec_ctx.schema, exec_ctx.run_id, reporting_years=staged_years
+        )
+    _step_end("materialize provider quality rows", step_started_at)
+    if PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS and not exec_ctx.is_test_or_degraded and exec_ctx.classes:
+        step_started_at = _step_start("preserve prior serving years in staging")
+        is_cohort_run = bool(PROVIDER_QUALITY_COHORT_ENABLED and _cohort_models_present(exec_ctx.classes))
+        await _preserve_prior_years_in_stage(
+            exec_ctx.classes,
+            exec_ctx.schema,
+            staged_years,
+            target_model_version=PROVIDER_QUALITY_MODEL_VERSION if is_cohort_run else "v2.0_legacy",
+        )
+        _step_end("preserve prior serving years in staging", step_started_at)
+    if PROVIDER_QUALITY_DEFER_STAGE_INDEXES:
+        step_started_at = _step_start("build provider quality staging indexes")
+        await _build_staging_indexes(exec_ctx.classes, exec_ctx.schema)
+        _step_end("build provider quality staging indexes", step_started_at)
+    return staged_years
+
+
+@dataclass(frozen=True)
+class _FinalizeOutcome:
+    """Result of executing finalize materialization and optional live publication."""
+
+    is_published: bool
+
+
+async def _assert_stage_table_covers_years(
+    schema: str,
+    model_cls: type | None,
+    staged_years: tuple[int, ...],
+    label: str,
+) -> None:
+    """Require at least one staged row per target reporting year in a source table."""
+    if model_cls is None or not staged_years:
+        return
+    year_list_sql = ", ".join(str(int(year)) for year in staged_years)
+    year_rows = await db.all(
+        f"SELECT year, COUNT(*) AS cnt FROM {schema}.{model_cls.__tablename__} "
+        f"WHERE year IN ({year_list_sql}) GROUP BY year"
+    )
+    covered_years = {
+        int(year_val)
+        for row_entry in year_rows
+        if (year_val := _row_value(row_entry, "year")) is not None and _safe_int(_row_value(row_entry, "cnt"), 0) > 0
     }
+    missing_years = [year for year in staged_years if year not in covered_years]
+    if missing_years:
+        raise RuntimeError(f"Staged {label} source rows missing target years {missing_years}; refusing publish.")
+
+
+async def _validate_stage_source_coverage(
+    exec_ctx: _FinalizeExecutionContext,
+    stage_counts_by_metric: dict[str, int],
+    staged_years: tuple[int, ...],
+) -> None:
+    """Verify QPP and SVI staging tables cover every target reporting year before live swap."""
+    sources_by_key = exec_ctx.manifest.get("sources") if isinstance(exec_ctx.manifest.get("sources"), dict) else {}
+    qpp_specs = sources_by_key.get("qpp_provider")
+    if not isinstance(qpp_specs, list) or not qpp_specs or int(stage_counts_by_metric.get("qpp_rows") or 0) <= 0:
+        raise RuntimeError("Staged QPP source table or manifest QPP provenance is empty; refusing publish.")
+    svi_specs = sources_by_key.get("svi_zcta")
+    if not isinstance(svi_specs, list) or not svi_specs or int(stage_counts_by_metric.get("svi_rows") or 0) <= 0:
+        raise RuntimeError("Staged SVI source table or manifest SVI provenance is empty; refusing publish.")
+    await _assert_stage_table_covers_years(
+        exec_ctx.schema, exec_ctx.classes.get("PricingQppProvider"), staged_years, "QPP"
+    )
+    await _assert_stage_table_covers_years(exec_ctx.schema, exec_ctx.classes.get("PricingSviZcta"), staged_years, "SVI")
+
+
+async def _validate_stage_ready_for_publish(
+    exec_ctx: _FinalizeExecutionContext,
+    stage_counts_by_metric: dict[str, int] | None,
+    staged_years: tuple[int, ...],
+) -> None:
+    """Reject missing manifests, empty/unavailable candidates, or incomplete chunks before swap."""
+    if not exec_ctx.manifest:
+        raise RuntimeError("Missing provider-quality run manifest; refusing to publish without provenance.")
+    _validate_manifest_identity(
+        exec_ctx.manifest,
+        run_id=exec_ctx.run_id,
+        stage_suffix=exec_ctx.stage_suffix,
+        context="before publish",
+    )
+    manifest_chunks = _safe_int(exec_ctx.manifest.get("total_chunks"), 0)
+    required_chunks = max(exec_ctx.total_chunks, manifest_chunks)
+    if required_chunks > 0 and exec_ctx.done_chunks < required_chunks:
+        raise RuntimeError(
+            f"Incomplete provider-quality chunks ({exec_ctx.done_chunks}/{required_chunks}); refusing publish."
+        )
+    if stage_counts_by_metric is None:
+        return
+    if not staged_years:
+        raise RuntimeError("Provider-quality run manifest has no target years; refusing publish.")
+    for metric_key in ("score_rows", "measure_rows", "domain_rows"):
+        if int(stage_counts_by_metric.get(metric_key) or 0) <= 0:
+            raise RuntimeError(f"Staged provider quality {metric_key} is empty; refusing to replace live tables.")
+    await _validate_stage_source_coverage(exec_ctx, stage_counts_by_metric, staged_years)
+    score_model = exec_ctx.classes.get("PricingProviderQualityScore")
+    if score_model is None:
+        return
+    year_list_sql = ", ".join(str(int(year)) for year in staged_years)
+    year_rows = await db.all(
+        f"SELECT year, COUNT(*) AS cnt FROM {exec_ctx.schema}.{score_model.__tablename__} "
+        f"WHERE year IN ({year_list_sql}) AND score_0_100 IS NOT NULL "
+        f"AND COALESCE(score_method, 'direct') <> 'unavailable' GROUP BY year"
+    )
+    covered_years = {
+        int(year_val)
+        for row_entry in year_rows
+        if (year_val := _row_value(row_entry, "year")) is not None and _safe_int(_row_value(row_entry, "cnt"), 0) > 0
+    }
+    missing_years = [year for year in staged_years if year not in covered_years]
+    if missing_years:
+        raise RuntimeError(f"Staged provider quality scores missing target years {missing_years}; refusing publish.")
+
+
+async def _load_published_stage_counts(redis, run_id: str) -> tuple[bool, dict[str, int] | None]:
+    """Return whether this run already committed its table swap plus cached stage row counts."""
+    if redis is None or not run_id or not hasattr(redis, "get"):
+        return False, None
+    if not await redis.get(_state_key(run_id, "published")):
+        return False, None
+    raw_counts = _decode_redis_str(await redis.get(_state_key(run_id, "published_counts"))).strip()
+    if not raw_counts:
+        return True, None
+    try:
+        parsed_counts = json.loads(raw_counts)
+    except Exception:
+        return True, None
+    if not isinstance(parsed_counts, dict):
+        return True, None
+    return True, {str(metric_key): _safe_int(metric_val, 0) for metric_key, metric_val in parsed_counts.items()}
+
+
+async def _record_published_state(
+    redis,
+    run_id: str,
+    stage_counts_by_metric: dict[str, int] | None,
+) -> None:
+    """Persist post-swap marker so retries after a metadata write failure skip re-swapping."""
+    if redis is None or not run_id or not hasattr(redis, "set"):
+        return
+    await redis.set(_state_key(run_id, "published"), "1", ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+    if stage_counts_by_metric is not None:
+        await redis.set(
+            _state_key(run_id, "published_counts"),
+            json.dumps(stage_counts_by_metric, sort_keys=True),
+            ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS,
+        )
+
+
+async def _materialize_and_publish_stage(
+    redis,
+    exec_ctx: _FinalizeExecutionContext,
+) -> tuple[bool, str, dict[str, int] | None]:
+    """Materialize staged tables and atomically swap them unless already published on an earlier attempt."""
+    is_already_published, recovered_counts = await _load_published_stage_counts(redis, exec_ctx.run_id)
+    if is_already_published:
+        logger.info("Recovering post-swap metadata finalization for already-published run_id=%s", exec_ctx.run_id)
+        return True, "published", recovered_counts
+    staged_years = await _materialize_and_prepare_finalize_stage(redis, exec_ctx)
+    stage_counts_by_metric = (
+        await _collect_stage_row_counts(exec_ctx.classes, exec_ctx.schema, staged_years)
+        if exec_ctx.classes and "PricingQppProvider" in exec_ctx.classes
+        else None
+    )
+    if exec_ctx.is_test_or_degraded:
+        logger.warning(
+            "Skipping live table publish for test/degraded run run_id=%s test_mode=%s degraded=%s",
+            exec_ctx.run_id,
+            exec_ctx.is_test_mode,
+            exec_ctx.is_degraded_run,
+        )
+        run_status = "degraded_test" if exec_ctx.is_degraded_run else "test_staged"
+        return False, run_status, stage_counts_by_metric
+    await _validate_stage_ready_for_publish(exec_ctx, stage_counts_by_metric, staged_years)
+    step_started_at = _step_start("publish provider quality staging -> final")
+    await _publish_by_table_rename(exec_ctx.classes, exec_ctx.schema)
+    _step_end("publish provider quality staging -> final", step_started_at)
+    await _record_published_state(redis, exec_ctx.run_id, stage_counts_by_metric)
+    return True, "published", stage_counts_by_metric
+
+
+async def _execute_finalize_body(redis, exec_ctx: _FinalizeExecutionContext) -> _FinalizeOutcome:
+    """Materialize staged tables, publish non-degraded runs, and record run metadata."""
+    is_published, run_status, stage_counts_by_metric = await _materialize_and_publish_stage(redis, exec_ctx)
+
+    is_cohort_run = bool(PROVIDER_QUALITY_COHORT_ENABLED and _cohort_models_present(exec_ctx.classes))
+    effective_manifest = (
+        exec_ctx.manifest
+        if is_cohort_run or not exec_ctx.manifest
+        else {**exec_ctx.manifest, "model_version": "v2.0_legacy"}
+    )
+    step_started_at = _step_start("write provider quality run metadata")
+    if stage_counts_by_metric is not None:
+        await _insert_run_metadata(
+            exec_ctx.schema,
+            exec_ctx.run_id,
+            exec_ctx.import_id_val,
+            effective_manifest,
+            status=run_status,
+            row_counts_by_metric=stage_counts_by_metric,
+        )
+    else:
+        await _insert_run_metadata(
+            exec_ctx.schema, exec_ctx.run_id, exec_ctx.import_id_val, effective_manifest, status=run_status
+        )
+    _step_end("write provider quality run metadata", step_started_at)
+    await _cleanup_temp_tables(exec_ctx.classes, exec_ctx.schema)
+    if redis is not None and exec_ctx.run_id:
+        await redis.set(_state_key(exec_ctx.run_id, "finalized"), "1", ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+        await redis.expire(_state_key(exec_ctx.run_id, "finalized"), PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+    return _FinalizeOutcome(is_published=is_published)
+
+
+async def _validate_finalize_manifest_or_fail(
+    manifest: dict[str, Any],
+    *,
+    run_id: str,
+    import_id_val: str,
+    stage_suffix: str,
+) -> None:
+    """Validate manifest identity before honoring manifest flags or locks; mark run failed on mismatch."""
+    if not manifest:
+        return
+    try:
+        _validate_manifest_identity(
+            manifest,
+            run_id=run_id,
+            stage_suffix=stage_suffix,
+            context="before finalization",
+        )
+    except Exception as exc:
+        logger.exception("provider quality finalize manifest rejected run_id=%s import_id=%s", run_id, import_id_val)
+        await _mark_provider_quality_finalize_failed(run_id, exc)
+        raise
 
 
 async def provider_quality_finalize(ctx, task: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
@@ -2015,114 +3040,54 @@ async def provider_quality_finalize(ctx, task: dict[str, Any] | None = None, **_
     redis = ctx.get("redis")
 
     await ensure_database(test_mode)
-
+    if redis is not None and run_id and hasattr(redis, "get") and await redis.get(_state_key(run_id, "finalized")):
+        return {"ok": True, "already_finalized": True, "run_id": run_id, "import_id": import_id_val}
+    if not manifest_path and redis is not None and run_id and hasattr(redis, "get"):
+        manifest_path = _decode_redis_str(await redis.get(_state_key(run_id, "manifest_path"))).strip()
     manifest = _read_manifest(manifest_path) if manifest_path else {}
-    expected_chunks = _safe_int(manifest.get("total_chunks"), _safe_int(task.get("total_chunks"), 0))
     if not run_id:
         run_id = str(manifest.get("run_id") or "")
     if not stage_suffix:
         stage_suffix = str(manifest.get("stage_suffix") or _build_stage_suffix(import_id_val, run_id))
+    await _validate_finalize_manifest_or_fail(
+        manifest,
+        run_id=run_id,
+        import_id_val=import_id_val,
+        stage_suffix=stage_suffix,
+    )
+    expected_chunks = _safe_int(manifest.get("total_chunks"), _safe_int(task.get("total_chunks"), 0))
+    is_degraded_run = bool(manifest.get("degraded_sources"))
+    is_test_or_degraded = bool(test_mode or manifest.get("test_mode") or is_degraded_run)
 
     global_lock_owner = f"provider_quality:{run_id}:{secrets.token_hex(16)}"
-    has_global_lock = False
-    global_lock_started_at = None
-    if redis is not None and run_id:
-        finalized_key = _state_key(run_id, "finalized")
-        if await redis.get(finalized_key):
-            return {
-                "ok": True,
-                "already_finalized": True,
-                "run_id": run_id,
-                "import_id": import_id_val,
-            }
+    is_already_finalized, total_chunks, done_chunks, lock_started_at = await _acquire_finalize_locks_or_retry(
+        redis, run_id, expected_chunks, global_lock_owner
+    )
+    if is_already_finalized:
+        return {"ok": True, "already_finalized": True, "run_id": run_id, "import_id": import_id_val}
+    has_global_lock = lock_started_at is not None
 
-        total_chunks, done_chunks = await _get_run_progress(redis, run_id, expected_chunks)
-        if done_chunks < total_chunks:
-            enqueue_live_progress(
-                run_id=run_id,
-                importer="provider-quality",
-                status="running",
-                phase="provider-quality chunks running",
-                unit="chunks",
-                done=done_chunks,
-                total=total_chunks,
-                message=f"waiting for chunks {done_chunks}/{total_chunks}",
-            )
-            print(
-                f"[finalize] waiting for chunks: done={done_chunks}/{total_chunks} run_id={run_id}",
-                flush=True,
-            )
-            raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
-
-        if not await _has_finalize_lock(redis, run_id):
-            raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
-        global_lock_started_at = asyncio.get_running_loop().time()
-        if not await _has_global_finalize_lock(redis, global_lock_owner):
-            raise Retry(defer=PROVIDER_QUALITY_FINISH_RETRY_SECONDS)
-        has_global_lock = True
-
+    is_published = False
     try:
         classes = _staging_classes(stage_suffix, schema)
-
-        async with _maintain_global_finalize_lock(
-            redis,
-            global_lock_owner,
-            lease_started_at=global_lock_started_at,
-        ):
-            if redis is not None and run_id:
-                await mark_control_run(
-                    run_id,
-                    status="finalizing",
-                    phase_detail="provider-quality finalizing",
-                    progress_message="finalizing",
-                    progress={
-                        "unit": "chunks",
-                        "total": total_chunks,
-                        "done": done_chunks,
-                        "pct": 99,
-                        "message": "finalizing",
-                        "phase": "provider-quality finalizing",
-                    },
-                )
-            step_started_at = _step_start("materialize provider quality rows")
-            use_sharded_materialization = (
-                PROVIDER_QUALITY_COHORT_ENABLED
-                and PROVIDER_QUALITY_MATERIALIZE_SHARDED_ENABLED
-                and _cohort_models_present(classes)
-            )
-            if use_sharded_materialization:
-                if redis is None or not run_id:
-                    raise RuntimeError("Sharded provider-quality materialization requires redis and run_id.")
-                await _materialize_quality_rows_sharded(
-                    redis,
+        async with _maintain_global_finalize_lock(redis, global_lock_owner, lease_started_at=lock_started_at):
+            finalize_outcome = await _execute_finalize_body(
+                redis,
+                _FinalizeExecutionContext(
                     classes=classes,
                     schema=schema,
                     run_id=run_id,
+                    import_id_val=import_id_val,
                     stage_suffix=stage_suffix,
-                    test_mode=test_mode,
+                    is_test_mode=test_mode,
                     manifest=manifest,
-                )
-            else:
-                await _materialize_quality_rows(classes, schema, run_id)
-            _step_end("materialize provider quality rows", step_started_at)
-
-            if PROVIDER_QUALITY_DEFER_STAGE_INDEXES:
-                step_started_at = _step_start("build provider quality staging indexes")
-                await _build_staging_indexes(classes, schema)
-                _step_end("build provider quality staging indexes", step_started_at)
-
-            step_started_at = _step_start("publish provider quality staging -> final")
-            await _publish_by_table_rename(classes, schema)
-            _step_end("publish provider quality staging -> final", step_started_at)
-
-            step_started_at = _step_start("write provider quality run metadata")
-            run_status = "degraded_test" if bool(manifest.get("degraded_sources")) else "published"
-            await _insert_run_metadata(schema, run_id, import_id_val, manifest, status=run_status)
-            _step_end("write provider quality run metadata", step_started_at)
-
-            if redis is not None and run_id:
-                await redis.set(_state_key(run_id, "finalized"), "1", ex=PROVIDER_QUALITY_REDIS_TTL_SECONDS)
-                await redis.expire(_state_key(run_id, "finalized"), PROVIDER_QUALITY_REDIS_TTL_SECONDS)
+                    is_degraded_run=is_degraded_run,
+                    is_test_or_degraded=is_test_or_degraded,
+                    total_chunks=total_chunks,
+                    done_chunks=done_chunks,
+                ),
+            )
+            is_published = finalize_outcome.is_published
     except Retry:
         raise
     except Exception as exc:
@@ -2133,14 +3098,15 @@ async def provider_quality_finalize(ctx, task: dict[str, Any] | None = None, **_
         if redis is not None and run_id and has_global_lock:
             await _release_global_finalize_lock_safely(redis, global_lock_owner)
 
-    if manifest:
-        run_work_dir = Path(manifest.get("work_dir", ""))
-        if run_work_dir and run_work_dir.exists() and not PROVIDER_QUALITY_KEEP_WORKDIR:
-            shutil.rmtree(run_work_dir, ignore_errors=True)
+    if manifest and not PROVIDER_QUALITY_KEEP_WORKDIR:
+        removable_work_dir = _validated_removable_work_dir(manifest.get("work_dir"))
+        if removable_work_dir is not None:
+            shutil.rmtree(removable_work_dir, ignore_errors=True)
 
     logger.info(
-        "provider quality import finalized: test_mode=%s import_id=%s run_id=%s",
+        "provider quality import finalized: test_mode=%s published=%s import_id=%s run_id=%s",
         test_mode,
+        is_published,
         import_id_val,
         run_id,
     )
@@ -2149,11 +3115,11 @@ async def provider_quality_finalize(ctx, task: dict[str, Any] | None = None, **_
         status="succeeded",
         phase_detail="provider-quality finalized",
         progress_message="succeeded",
-        metrics={"stage_suffix": stage_suffix, "schema": schema},
+        metrics={"stage_suffix": stage_suffix, "schema": schema, "published": is_published},
     )
-
     return {
         "ok": True,
+        "published": is_published,
         "import_id": import_id_val,
         "run_id": run_id,
         "stage_suffix": stage_suffix,
@@ -2165,14 +3131,14 @@ async def main(test_mode: bool = False, import_id: str | None = None) -> dict[st
     """Queue a provider-quality import and return its run identity."""
     redis = await create_pool(build_redis_settings(), job_serializer=serialize_job, job_deserializer=deserialize_job)
     run_id = _normalize_run_id(None)
-    start_task_payload_map = {
+    start_task_map = {
         "test_mode": bool(test_mode),
         "import_id": import_id,
         "run_id": run_id,
     }
     await redis.enqueue_job(
         "provider_quality_start",
-        start_task_payload_map,
+        start_task_map,
         _queue_name=PROVIDER_QUALITY_QUEUE_NAME,
         _job_id=f"provider_quality_start_{run_id}",
     )
@@ -2201,17 +3167,20 @@ async def finish_main(
     """Queue finalization for an existing provider-quality run."""
     redis = await create_pool(build_redis_settings(), job_serializer=serialize_job, job_deserializer=deserialize_job)
     stage_suffix = _build_stage_suffix(_normalize_import_id(import_id), run_id)
-    finalize_task_payload_map = {
+    finalize_task_map = {
         "import_id": import_id,
         "run_id": run_id,
         "stage_suffix": stage_suffix,
         "test_mode": bool(test_mode),
     }
-    if manifest_path:
-        finalize_task_payload_map["manifest_path"] = manifest_path
+    resolved_manifest_path = str(manifest_path or "").strip()
+    if not resolved_manifest_path and hasattr(redis, "get"):
+        resolved_manifest_path = _decode_redis_str(await redis.get(_state_key(run_id, "manifest_path"))).strip()
+    if resolved_manifest_path:
+        finalize_task_map["manifest_path"] = resolved_manifest_path
     await redis.enqueue_job(
         "provider_quality_finalize",
-        finalize_task_payload_map,
+        finalize_task_map,
         _queue_name=PROVIDER_QUALITY_FINISH_QUEUE_NAME,
         _job_id=f"provider_quality_finalize_{run_id}_{secrets.token_hex(4)}",
     )

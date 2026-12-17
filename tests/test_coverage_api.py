@@ -25,6 +25,14 @@ class FakeResult:
         return self._scalar
 
 
+class FakeYearsResult:
+    def __init__(self, years):
+        self._years = list(years)
+
+    def scalars(self):
+        return types.SimpleNamespace(all=lambda: list(self._years))
+
+
 class FakeSession:
     def __init__(self, results=None):
         self._results = list(results or [])
@@ -42,9 +50,7 @@ def make_request(results=None):
 
 def test_coverage_helpers_require_session_and_use_default_schema():
     with pytest.raises(RuntimeError, match="session not available"):
-        coverage_module._get_session(
-            types.SimpleNamespace(ctx=types.SimpleNamespace(sa_session=None))
-        )
+        coverage_module._get_session(types.SimpleNamespace(ctx=types.SimpleNamespace(sa_session=None)))
     table = types.SimpleNamespace(schema=None, name="sample")
     assert coverage_module._qualified_table_name(table) == "mrf.sample"
 
@@ -71,6 +77,7 @@ async def test_coverage_statistics_success(monkeypatch):
             FakeResult(3214),
             FakeResult(12692040),
             FakeResult(1259245),
+            FakeYearsResult([2024, 2023]),
             FakeResult(1104162),
             FakeResult(3144),
         ]
@@ -93,6 +100,8 @@ async def test_coverage_statistics_success(monkeypatch):
         "formularies_tracked": 3214,
         "drug_coverage_rows": 12692040,
         "providers_with_quality_scores": 1259245,
+        "quality_score_years": [2024, 2023],
+        "latest_quality_score_year": 2024,
         "providers_with_prescription_history": 1104162,
         "prescription_codes_tracked": 3144,
     }

@@ -168,6 +168,7 @@ async def test_materialize_state_tracks_phases_progress_and_duration(
     await state._set_materialize_phase(redis, "run", "load", total=3)
     assert await state._get_materialize_phase(redis, "run") == "load"
     assert await state._get_materialize_progress(redis, "run") == (3, 0, 0)
+    await state._is_new_materialize_shard_completion(redis, "run", "load:0", phase="load")
     await state._mark_materialize_done(redis, "run")
     await state._mark_materialize_failed(redis, "run")
     assert await state._get_materialize_progress(redis, "run") == (3, 1, 1)
