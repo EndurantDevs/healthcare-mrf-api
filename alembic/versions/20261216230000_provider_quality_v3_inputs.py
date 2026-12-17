@@ -20,6 +20,16 @@ depends_on = None
 _SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LOCK_RETRY_ATTEMPTS = 8
 _LOCK_BASE_BACKOFF_SECONDS = 0.2
+_CANONICAL_PG_TYPES: dict[str, str] = {
+    "DOUBLE PRECISION": "double precision",
+    "NUMERIC(16, 2)": "numeric(16,2)",
+    "VARCHAR": "character varying",
+    "VARCHAR(1)": "character varying(1)",
+    "VARCHAR(32)": "character varying(32)",
+    "VARCHAR(64)": "character varying(64)",
+    "INTEGER": "integer",
+    "BOOLEAN": "boolean",
+}
 
 _TABLE_COLUMN_ADDITIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
@@ -154,19 +164,88 @@ _TABLE_COLUMN_ADDITIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 )
 
 
-def _schema_name() -> str:
-    schema = (os.getenv("HLTHPRT_DB_SCHEMA") or "mrf").strip() or "mrf"
-    if not _SCHEMA_PATTERN.match(schema):
+def _validate_schema(schema: str) -> str:
+    normalized_schema = (schema or "").strip()
+    if not _SCHEMA_PATTERN.match(normalized_schema):
         raise ValueError(f"Invalid target schema name: {schema!r}")
-    return schema
+    return normalized_schema
 
 
-def _has_table(connection, schema: str, table_name: str) -> bool:
-    regclass_name = connection.execute(
-        text("SELECT to_regclass(:relation_name)"),
-        {"relation_name": f'"{schema}"."{table_name}"'},
+def _schema_name() -> str:
+    return _validate_schema(os.getenv("HLTHPRT_DB_SCHEMA") or "mrf")
+
+
+def _selected_table_additions(
+    table_names: tuple[str, ...] | list[str] | set[str] | None,
+) -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
+    if table_names is None:
+        return _TABLE_COLUMN_ADDITIONS
+    requested_tables = set(table_names)
+    known_tables = {table_name for table_name, _column_specs in _TABLE_COLUMN_ADDITIONS}
+    unknown_tables = sorted(requested_tables - known_tables)
+    if unknown_tables:
+        raise ValueError(f"Unsupported migration table subset: {', '.join(unknown_tables)}")
+    return tuple(table_spec for table_spec in _TABLE_COLUMN_ADDITIONS if table_spec[0] in requested_tables)
+
+
+def _existing_columns_by_name(
+    connection,
+    schema: str,
+    table_name: str,
+) -> dict[str, tuple[str, bool]] | None:
+    """Return {column_name: (format_type, attnotnull)} for an existing table, or None if absent."""
+    relation_oid = connection.execute(
+        text(
+            "SELECT pg_class.oid "
+            "FROM pg_catalog.pg_class AS pg_class "
+            "JOIN pg_catalog.pg_namespace AS pg_namespace ON pg_namespace.oid = pg_class.relnamespace "
+            "WHERE pg_namespace.nspname = :schema_name "
+            "AND pg_class.relname = :table_name "
+            "AND pg_class.relkind IN ('r', 'p')"
+        ),
+        {"schema_name": schema, "table_name": table_name},
     ).scalar()
-    return regclass_name is not None
+    if relation_oid is None:
+        return None
+    attribute_records = connection.execute(
+        text(
+            "SELECT pg_attribute.attname, "
+            "pg_catalog.format_type(pg_attribute.atttypid, pg_attribute.atttypmod), "
+            "pg_attribute.attnotnull "
+            "FROM pg_catalog.pg_attribute AS pg_attribute "
+            "WHERE pg_attribute.attrelid = :relation_oid "
+            "AND pg_attribute.attnum > 0 "
+            "AND NOT pg_attribute.attisdropped"
+        ),
+        {"relation_oid": relation_oid},
+    ).all()
+    return {
+        str(column_name): (str(column_type), bool(is_not_null))
+        for column_name, column_type, is_not_null in attribute_records
+    }
+
+
+def _missing_column_specs(
+    table_name: str,
+    column_specs: tuple[tuple[str, str], ...],
+    existing_by_name: dict[str, tuple[str, bool]],
+) -> list[tuple[str, str]]:
+    """Return missing column specs and reject existing columns with incompatible type or nullability."""
+    missing_specs: list[tuple[str, str]] = []
+    for column_name, column_type in column_specs:
+        existing_column = existing_by_name.get(column_name)
+        if existing_column is None:
+            missing_specs.append((column_name, column_type))
+            continue
+        actual_type, is_not_null = existing_column
+        expected_type = _CANONICAL_PG_TYPES[column_type]
+        if actual_type != expected_type or is_not_null:
+            nullability_label = "NOT NULL " if is_not_null else ""
+            raise RuntimeError(
+                f"Incompatible existing column {table_name}.{column_name}: "
+                f"expected nullable {expected_type}, found {nullability_label}{actual_type}"
+            )
+    return missing_specs
 
 
 def _is_lock_timeout_error(exc: BaseException) -> bool:
@@ -203,49 +282,110 @@ def _execute_table_ddl_with_retry(
             time.sleep(_LOCK_BASE_BACKOFF_SECONDS * attempt + jitter)
 
 
+def _require_autocommit_connection(connection) -> None:
+    """Reject non-autocommit connections so lock_timeout applies per statement without holding locks across retries."""
+    if connection.get_execution_options().get("isolation_level") != "AUTOCOMMIT":
+        raise RuntimeError("Per-table v3 column DDL requires an AUTOCOMMIT connection")
+
+
+def apply_table_column_additions(
+    connection,
+    schema: str,
+    *,
+    table_names: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> list[str]:
+    """Add missing nullable v3.0 columns for selected tables under 100ms lock_timeout and return altered tables."""
+    target_schema = _validate_schema(schema)
+    selected_tables = _selected_table_additions(table_names)
+    _require_autocommit_connection(connection)
+    altered_tables: list[str] = []
+    connection.execute(text(f"SET lock_timeout = '{_LOCK_TIMEOUT}'"))
+    try:
+        for table_name, column_specs in selected_tables:
+            existing_by_name = _existing_columns_by_name(connection, target_schema, table_name)
+            if existing_by_name is None:
+                continue
+            missing_specs = _missing_column_specs(table_name, column_specs, existing_by_name)
+            if not missing_specs:
+                continue
+            clauses = ", ".join(
+                f"ADD COLUMN IF NOT EXISTS {column_name} {column_type}" for column_name, column_type in missing_specs
+            )
+            _execute_table_ddl_with_retry(
+                connection,
+                f'ALTER TABLE "{target_schema}"."{table_name}" {clauses}',
+            )
+            altered_tables.append(table_name)
+    finally:
+        connection.execute(text("RESET lock_timeout"))
+    return altered_tables
+
+
+def apply_table_column_removals(
+    connection,
+    schema: str,
+    *,
+    table_names: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> list[str]:
+    """Drop present v3.0 columns for selected tables under 100ms lock_timeout and return altered tables."""
+    target_schema = _validate_schema(schema)
+    selected_tables = _selected_table_additions(table_names)
+    _require_autocommit_connection(connection)
+    altered_tables: list[str] = []
+    connection.execute(text(f"SET lock_timeout = '{_LOCK_TIMEOUT}'"))
+    try:
+        for table_name, column_specs in reversed(selected_tables):
+            existing_by_name = _existing_columns_by_name(connection, target_schema, table_name)
+            if existing_by_name is None:
+                continue
+            present_columns = [
+                column_name for column_name, _column_type in column_specs if column_name in existing_by_name
+            ]
+            if not present_columns:
+                continue
+            clauses = ", ".join(f"DROP COLUMN IF EXISTS {column_name}" for column_name in present_columns)
+            _execute_table_ddl_with_retry(
+                connection,
+                f'ALTER TABLE "{target_schema}"."{table_name}" {clauses}',
+            )
+            altered_tables.append(table_name)
+    finally:
+        connection.execute(text("RESET lock_timeout"))
+    return altered_tables
+
+
 def upgrade() -> None:
     """Add nullable v3.0 columns non-blockingly using per-table autocommit DDL under 100ms lock_timeout."""
     schema = _schema_name()
     with op.get_context().autocommit_block():
-        connection = op.get_bind()
-        connection.execute(text(f"SET lock_timeout = '{_LOCK_TIMEOUT}'"))
-        try:
-            for table_name, column_specs in _TABLE_COLUMN_ADDITIONS:
-                clauses = ", ".join(
-                    f"ADD COLUMN IF NOT EXISTS {column_name} {column_type}" for column_name, column_type in column_specs
-                )
-                if op.get_context().as_sql:
+        if op.get_context().as_sql:
+            op.execute(f"SET lock_timeout = '{_LOCK_TIMEOUT}'")
+            try:
+                for table_name, column_specs in _TABLE_COLUMN_ADDITIONS:
+                    clauses = ", ".join(
+                        f"ADD COLUMN IF NOT EXISTS {column_name} {column_type}"
+                        for column_name, column_type in column_specs
+                    )
                     op.execute(f'ALTER TABLE IF EXISTS "{schema}"."{table_name}" {clauses}')
-                    continue
-                if not _has_table(connection, schema, table_name):
-                    continue
-                _execute_table_ddl_with_retry(
-                    connection,
-                    f'ALTER TABLE "{schema}"."{table_name}" {clauses}',
-                )
-        finally:
-            connection.execute(text("RESET lock_timeout"))
+            finally:
+                op.execute("RESET lock_timeout")
+            return
+        apply_table_column_additions(op.get_bind(), schema)
 
 
 def downgrade() -> None:
     """Drop the additive v3.0 columns non-blockingly using per-table autocommit DDL under 100ms lock_timeout."""
     schema = _schema_name()
     with op.get_context().autocommit_block():
-        connection = op.get_bind()
-        connection.execute(text(f"SET lock_timeout = '{_LOCK_TIMEOUT}'"))
-        try:
-            for table_name, column_specs in reversed(_TABLE_COLUMN_ADDITIONS):
-                clauses = ", ".join(
-                    f"DROP COLUMN IF EXISTS {column_name}" for column_name, _column_type in column_specs
-                )
-                if op.get_context().as_sql:
+        if op.get_context().as_sql:
+            op.execute(f"SET lock_timeout = '{_LOCK_TIMEOUT}'")
+            try:
+                for table_name, column_specs in reversed(_TABLE_COLUMN_ADDITIONS):
+                    clauses = ", ".join(
+                        f"DROP COLUMN IF EXISTS {column_name}" for column_name, _column_type in column_specs
+                    )
                     op.execute(f'ALTER TABLE IF EXISTS "{schema}"."{table_name}" {clauses}')
-                    continue
-                if not _has_table(connection, schema, table_name):
-                    continue
-                _execute_table_ddl_with_retry(
-                    connection,
-                    f'ALTER TABLE "{schema}"."{table_name}" {clauses}',
-                )
-        finally:
-            connection.execute(text("RESET lock_timeout"))
+            finally:
+                op.execute("RESET lock_timeout")
+            return
+        apply_table_column_removals(op.get_bind(), schema)

@@ -900,3 +900,268 @@ async def test_v3_optional_pricing_reads_savepoint_survives_missing_column(monke
         async with engine.begin() as conn:
             await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
         await engine.dispose()
+
+
+_V3_MIGRATION_MODELS = (
+    PricingProvider,
+    PricingProviderProcedureLocation,
+    PricingQppProvider,
+    PricingSviZcta,
+    PricingProviderQualityFeature,
+    PricingProviderQualityPeerTarget,
+    PricingProviderQualityMeasure,
+    PricingProviderQualityDomain,
+    PricingProviderQualityScore,
+    PricingQualityRun,
+)
+_COMPANION_MIGRATION_TABLES = ("pricing_provider", "pricing_provider_procedure_location")
+
+
+def _run_alembic_v3_step(sync_conn, schema: str, migration_mod, monkeypatch, *, action: str) -> None:
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema)
+    migration_context = MigrationContext.configure(sync_conn)
+    migration_mod.op = Operations(migration_context)
+    with migration_context.begin_transaction():
+        getattr(migration_mod, action)()
+
+
+async def _provision_split_ownership_schema(
+    admin_engine,
+    schema: str,
+    owner_role: str,
+    publisher_role: str,
+    app_role: str,
+    role_password: str,
+) -> None:
+    """Create downgraded v3 tables split between companion owner and app roles."""
+    migration_mod = _load_v3_migration_module()
+    async with admin_engine.begin() as setup_conn:
+        await setup_conn.run_sync(_seed_migration_tables, schema, _V3_MIGRATION_MODELS)
+    async with admin_engine.connect() as downgrade_conn:
+        autocommit_conn = await downgrade_conn.execution_options(isolation_level="AUTOCOMMIT")
+        await autocommit_conn.run_sync(migration_mod.apply_table_column_removals, schema)
+    async with admin_engine.begin() as role_conn:
+        await role_conn.execute(
+            text(f'CREATE ROLE "{owner_role}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS')
+        )
+        for login_role in (publisher_role, app_role):
+            await role_conn.execute(
+                text(
+                    f'CREATE ROLE "{login_role}" LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                    f"NOREPLICATION NOBYPASSRLS PASSWORD '{role_password}'"
+                )
+            )
+        await role_conn.execute(text(f'GRANT "{owner_role}" TO "{publisher_role}" WITH INHERIT TRUE, SET TRUE'))
+        await role_conn.execute(text(f'GRANT USAGE ON SCHEMA "{schema}" TO "{owner_role}"'))
+        await role_conn.execute(text(f'GRANT USAGE, CREATE ON SCHEMA "{schema}" TO "{app_role}"'))
+        for model_cls in _V3_MIGRATION_MODELS:
+            table_name = model_cls.__tablename__
+            if table_name in _COMPANION_MIGRATION_TABLES:
+                await role_conn.execute(text(f'ALTER TABLE ONLY "{schema}"."{table_name}" OWNER TO "{owner_role}"'))
+                await role_conn.execute(
+                    text(
+                        f'REVOKE ALL PRIVILEGES ON "{schema}"."{table_name}" FROM PUBLIC, "{app_role}", "{owner_role}"'
+                    )
+                )
+                await role_conn.execute(text(f'GRANT SELECT ON "{schema}"."{table_name}" TO "{app_role}"'))
+                await role_conn.execute(text(f'GRANT SELECT, MAINTAIN ON "{schema}"."{table_name}" TO "{owner_role}"'))
+            else:
+                await role_conn.execute(text(f'ALTER TABLE ONLY "{schema}"."{table_name}" OWNER TO "{app_role}"'))
+
+
+async def _cleanup_split_ownership_schema(
+    admin_engine,
+    schema: str,
+    owner_role: str,
+    publisher_role: str,
+    app_role: str,
+) -> None:
+    async with admin_engine.begin() as cleanup_conn:
+        await cleanup_conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        for role_name in (publisher_role, app_role, owner_role):
+            await cleanup_conn.execute(text(f'DROP ROLE IF EXISTS "{role_name}"'))
+
+
+async def _verify_split_ownership_upgrade(
+    engines_tuple: tuple,
+    schema: str,
+    owner_role: str,
+    migration_mod,
+    monkeypatch,
+) -> None:
+    """Assert companion pre-step preserves owner and enables app-role upgrade."""
+    admin_engine, publisher_engine, app_engine = engines_tuple
+    async with publisher_engine.connect() as pub_conn:
+        autocommit_pub = await pub_conn.execution_options(isolation_level="AUTOCOMMIT")
+        altered_first = await autocommit_pub.run_sync(
+            lambda sync_conn: migration_mod.apply_table_column_additions(
+                sync_conn, schema, table_names=_COMPANION_MIGRATION_TABLES
+            )
+        )
+        altered_second = await autocommit_pub.run_sync(
+            lambda sync_conn: migration_mod.apply_table_column_additions(
+                sync_conn, schema, table_names=_COMPANION_MIGRATION_TABLES
+            )
+        )
+    assert altered_first == list(_COMPANION_MIGRATION_TABLES)
+    assert altered_second == []
+    async with app_engine.connect() as app_conn:
+        await app_conn.run_sync(_run_alembic_v3_step, schema, migration_mod, monkeypatch, action="upgrade")
+    async with admin_engine.connect() as verify_conn:
+        for model_cls in _V3_MIGRATION_MODELS:
+            actual_cols = await verify_conn.run_sync(_catalog_columns_for_table, schema, model_cls.__tablename__)
+            assert actual_cols == [column.name for column in model_cls.__table__.columns]
+        companion_owners = (
+            await verify_conn.execute(
+                text(
+                    "SELECT tablename, tableowner FROM pg_tables "
+                    "WHERE schemaname = :schema_name AND tablename = ANY(:table_names)"
+                ),
+                {"schema_name": schema, "table_names": list(_COMPANION_MIGRATION_TABLES)},
+            )
+        ).all()
+        assert dict(companion_owners) == {name: owner_role for name in _COMPANION_MIGRATION_TABLES}
+
+
+@pytest.mark.asyncio
+async def test_v3_migration_split_ownership_and_unauthorized_ddl(monkeypatch):
+    """Verify split companion/app table ownership rejects unauthorized ALTER and succeeds after companion pre-step."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ProgrammingError
+
+    base_url = make_url(_database_url())
+    suffix = uuid4().hex[:8]
+    schema = f"pq_v3_split_{suffix}"
+    owner_role = f"pq_v3_owner_{suffix}"
+    publisher_role = f"pq_v3_pub_{suffix}"
+    app_role = f"pq_v3_app_{suffix}"
+    role_password = f"pw_{uuid4().hex}"
+    migration_mod = _load_v3_migration_module()
+    admin_engine = create_async_engine(base_url)
+    publisher_engine = create_async_engine(base_url.set(username=publisher_role, password=role_password))
+    app_engine = create_async_engine(base_url.set(username=app_role, password=role_password))
+    try:
+        await _provision_split_ownership_schema(
+            admin_engine, schema, owner_role, publisher_role, app_role, role_password
+        )
+        with pytest.raises(ProgrammingError) as unauthorized_exc:
+            async with app_engine.connect() as app_conn:
+                await app_conn.run_sync(_run_alembic_v3_step, schema, migration_mod, monkeypatch, action="upgrade")
+        assert _extract_pgcode(unauthorized_exc.value) == "42501"
+        await _verify_split_ownership_upgrade(
+            (admin_engine, publisher_engine, app_engine), schema, owner_role, migration_mod, monkeypatch
+        )
+        async with publisher_engine.connect() as pub_conn:
+            autocommit_pub = await pub_conn.execution_options(isolation_level="AUTOCOMMIT")
+            removed_companions = await autocommit_pub.run_sync(
+                lambda sync_conn: migration_mod.apply_table_column_removals(
+                    sync_conn, schema, table_names=_COMPANION_MIGRATION_TABLES
+                )
+            )
+        assert removed_companions == list(reversed(_COMPANION_MIGRATION_TABLES))
+        async with app_engine.connect() as app_conn:
+            await app_conn.run_sync(_run_alembic_v3_step, schema, migration_mod, monkeypatch, action="downgrade")
+    finally:
+        await publisher_engine.dispose()
+        await app_engine.dispose()
+        await _cleanup_split_ownership_schema(admin_engine, schema, owner_role, publisher_role, app_role)
+        await admin_engine.dispose()
+
+
+async def _assert_partial_and_incompatible_column_guards(autocommit_conn, schema: str, migration_mod) -> None:
+    """Exercise partial completion, type mismatch, NOT NULL mismatch, and unknown-table rejection."""
+    await autocommit_conn.run_sync(migration_mod.apply_table_column_removals, schema)
+    await autocommit_conn.execute(
+        text(f'ALTER TABLE "{schema}"."pricing_provider" ADD COLUMN med_tot_benes DOUBLE PRECISION')
+    )
+    altered_tables = await autocommit_conn.run_sync(
+        lambda sync_conn: migration_mod.apply_table_column_additions(
+            sync_conn, schema, table_names=("pricing_provider",)
+        )
+    )
+    assert altered_tables == ["pricing_provider"]
+    upgraded_cols = await autocommit_conn.run_sync(_catalog_columns_for_table, schema, "pricing_provider")
+    assert upgraded_cols == [column.name for column in PricingProvider.__table__.columns]
+    await autocommit_conn.execute(
+        text(
+            f'ALTER TABLE "{schema}"."pricing_provider" '
+            "DROP COLUMN med_tot_allowed_amount, ADD COLUMN med_tot_allowed_amount NUMERIC(10, 2)"
+        )
+    )
+    with pytest.raises(RuntimeError, match="Incompatible existing column pricing_provider.med_tot_allowed_amount"):
+        await autocommit_conn.run_sync(
+            lambda sync_conn: migration_mod.apply_table_column_additions(
+                sync_conn, schema, table_names=("pricing_provider",)
+            )
+        )
+    await autocommit_conn.execute(
+        text(f'ALTER TABLE "{schema}"."pricing_svi_zcta" ADD COLUMN release_year INTEGER NOT NULL DEFAULT 2022')
+    )
+    with pytest.raises(RuntimeError, match="Incompatible existing column pricing_svi_zcta.release_year"):
+        await autocommit_conn.run_sync(
+            lambda sync_conn: migration_mod.apply_table_column_additions(
+                sync_conn, schema, table_names=("pricing_svi_zcta",)
+            )
+        )
+    with pytest.raises(ValueError, match="Unsupported migration table subset"):
+        await autocommit_conn.run_sync(
+            lambda sync_conn: migration_mod.apply_table_column_additions(
+                sync_conn, schema, table_names=("nonexistent_table",)
+            )
+        )
+
+
+def _assert_offline_sql_migration_generation(schema: str, migration_mod, monkeypatch) -> None:
+    """Verify offline --sql generation emits all column additions and removals without DB access."""
+    import io
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema)
+    sql_buffer = io.StringIO()
+    offline_context = MigrationContext.configure(
+        dialect_name="postgresql",
+        opts={"as_sql": True, "output_buffer": sql_buffer},
+    )
+    migration_mod.op = Operations(offline_context)
+    with offline_context.begin_transaction():
+        migration_mod.upgrade()
+        migration_mod.downgrade()
+    emitted_sql = sql_buffer.getvalue()
+    expected_columns = sum(len(column_specs) for _table_name, column_specs in migration_mod._TABLE_COLUMN_ADDITIONS)
+    assert emitted_sql.count("ADD COLUMN IF NOT EXISTS") == expected_columns
+    assert emitted_sql.count("DROP COLUMN IF EXISTS") == expected_columns
+    assert emitted_sql.count("SET lock_timeout = '100ms'") == 2
+    assert emitted_sql.count("RESET lock_timeout") == 2
+    assert emitted_sql.count("COMMIT;") >= 2
+    assert emitted_sql.count("BEGIN;") >= 2
+
+
+@pytest.mark.asyncio
+async def test_v3_migration_partial_completion_and_validation_guards(monkeypatch):
+    """Verify partial column completion, incompatible-column rejection, autocommit guard, and offline SQL."""
+    schema = f"pq_v3_guard_{uuid4().hex[:8]}"
+    migration_mod = _load_v3_migration_module()
+    engine = create_async_engine(_database_url())
+    try:
+        async with engine.begin() as setup_conn:
+            await setup_conn.run_sync(_seed_migration_tables, schema, _V3_MIGRATION_MODELS)
+        async with engine.connect() as raw_conn:
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                await raw_conn.run_sync(
+                    lambda sync_conn: migration_mod.apply_table_column_additions(
+                        sync_conn, schema, table_names=("pricing_provider",)
+                    )
+                )
+        async with engine.connect() as autocommit_base:
+            autocommit_conn = await autocommit_base.execution_options(isolation_level="AUTOCOMMIT")
+            await _assert_partial_and_incompatible_column_guards(autocommit_conn, schema, migration_mod)
+        _assert_offline_sql_migration_generation(schema, migration_mod, monkeypatch)
+    finally:
+        async with engine.begin() as cleanup_conn:
+            await cleanup_conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()
