@@ -1916,7 +1916,11 @@ def _prepare_browser_response(
             raise _BrowserRedirectRequired(urljoin(url, location))
     if status != 200:
         retry_after = parse_retry_after_seconds(response.headers.get("Retry-After"))
-        response_headers = dict(response.headers.items()) if hasattr(response.headers, "items") else {}
+        response_headers = (
+            {str(header_name).lower(): str(header_value) for header_name, header_value in response.headers.items()}
+            if hasattr(response.headers, "items")
+            else {}
+        )
         raise _BrowserDownloadStatusError(status, retry_after=retry_after, headers=response_headers)
     content_length = response.headers.get("Content-Length")
     state.wire_content_length = int(content_length) if content_length and content_length.isdigit() else None
@@ -1972,6 +1976,20 @@ async def _stream_browser_response(
                     state.next_progress_bytes += _download_progress_interval_bytes()
 
 
+async def _abort_browser_response(response: Any) -> None:
+    quit_now = getattr(response, "quit_now", None)
+    if quit_now is not None:
+        quit_now.set()
+    stream_task = getattr(response, "astream_task", None)
+    if stream_task is not None:
+        stream_task.cancel()
+        await asyncio.gather(stream_task, return_exceptions=True)
+        response.astream_task = None
+    aclose_stream = getattr(response, "aclose", None)
+    if callable(aclose_stream) and not getattr(response, "_stream_closed", False):
+        await aclose_stream()
+
+
 async def _consume_browser_response(
     response: Any,
     *,
@@ -2002,13 +2020,7 @@ async def _consume_browser_response(
             proxied=proxied,
         )
     except BaseException:
-        if response.quit_now is not None:
-            response.quit_now.set()
-        stream_task = response.astream_task
-        if stream_task is not None:
-            stream_task.cancel()
-            await asyncio.gather(stream_task, return_exceptions=True)
-            response.astream_task = None
+        await _abort_browser_response(response)
         raise
 
 

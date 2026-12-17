@@ -443,3 +443,136 @@ async def test_host_slot_rechecks_extended_cooldown_during_sleep(monkeypatch):
     async with throttle.host_slot("slow.example"):
         assert clock_state_map["now"] == 105.0
     assert sleep_calls == [2.0, 3.0]
+
+
+class _ModernCurlStreamResponse:
+    """Minimal curl_cffi >=0.17 stream Response double (aclose only, no quit_now/astream_task)."""
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        chunks: tuple[bytes, ...] = (b"ok",),
+    ) -> None:
+        self.url = url
+        self.status_code = status_code
+        self.headers = headers or {}
+        self._chunks = chunks
+        self.redirect_count = 0
+        self.primary_ip = "93.184.216.34"
+        self.primary_port = 443
+        self.http_version = CurlHttpVersion.V2_0
+        self._stream_closed = False
+        self.aclose_calls = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        await self.aclose()
+        return False
+
+    async def aclose(self) -> None:
+        self._stream_closed = True
+        self.aclose_calls += 1
+
+    async def aiter_content(self):
+        for chunk in self._chunks:
+            yield chunk
+
+
+def _install_modern_curl_session(
+    monkeypatch,
+    responses_by_url: dict[str, _ModernCurlStreamResponse],
+) -> None:
+    async def fake_resolve(_target_url: str, _policy=None):
+        return ("modern-redirect.example", 443, ("93.184.216.34",))
+
+    async def fake_assert_safe(_target_url: str, _policy=None):
+        return None
+
+    class _ModernSession:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def stream(self, _method: str, target_url: str, **_kwargs):
+            return responses_by_url[target_url]
+
+    monkeypatch.setattr(source_download, "_assert_safe_url_for_policy", fake_assert_safe)
+    monkeypatch.setattr(source_download, "_resolve_safe_url_for_policy", fake_resolve)
+    monkeypatch.setattr(source_download, "AsyncSession", _ModernSession)
+
+
+@pytest.mark.asyncio
+async def test_modern_curl_response_without_quit_now_handles_redirect(tmp_path, monkeypatch):
+    """Follow redirects on curl_cffi >=0.17 stream responses that expose aclose only."""
+    initial_url = "https://www.modern-redirect.example/cms-hpt.txt"
+    final_url = "https://cdn.modern-redirect.example/cms-hpt.txt"
+    redirect_response = _ModernCurlStreamResponse(
+        url=initial_url,
+        status_code=302,
+        headers={"Location": final_url},
+        chunks=(),
+    )
+    final_response = _ModernCurlStreamResponse(
+        url=final_url,
+        status_code=200,
+        headers={"Content-Length": "4"},
+        chunks=(b"data",),
+    )
+    _install_modern_curl_session(monkeypatch, {initial_url: redirect_response, final_url: final_response})
+
+    artifact = await source_download.download_via_proxy_pool(
+        initial_url,
+        proxy_url="https://user:pass@proxy.example:10001",
+        store=source_download.PTG2ArtifactStore(tmp_path),
+        max_bytes=1024,
+        exact_get_evidence=True,
+        browser_profile="chrome136",
+    )
+    assert artifact.head is not None
+    assert artifact.head.url == final_url
+    assert artifact.byte_count == 4
+    assert redirect_response.aclose_calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_modern_curl_response_without_quit_now_preserves_status_headers(tmp_path, monkeypatch):
+    """Preserve normalized status headers on curl_cffi >=0.17 errors without quit_now."""
+    challenge_url = "https://www.modern-challenge.example/cms-hpt.txt"
+    challenge_response = _ModernCurlStreamResponse(
+        url=challenge_url,
+        status_code=403,
+        headers={"CF-Mitigated": "challenge", "Retry-After": "7"},
+        chunks=(),
+    )
+    _install_modern_curl_session(monkeypatch, {challenge_url: challenge_response})
+
+    with pytest.raises(source_download._BrowserDownloadStatusError) as exc_info:
+        await source_download.download_via_proxy_pool(
+            challenge_url,
+            proxy_url="https://user:pass@proxy.example:10002",
+            store=source_download.PTG2ArtifactStore(tmp_path),
+            max_bytes=1024,
+            exact_get_evidence=True,
+            browser_profile="chrome136",
+        )
+    assert exc_info.value.status == 403
+    assert challenge_response.aclose_calls >= 1
+    assert hospital_price_source_download.is_challenge_response(exc_info.value)
+    assert hospital_price_proxy_pool.extract_retry_after_seconds(exc_info.value) == 7.0
+
+
+def test_mixed_case_challenge_and_retry_after_headers():
+    mixed_challenge = source_download._BrowserDownloadStatusError(403, headers={"X-Vercel-Mitigated": "Challenge"})
+    assert hospital_price_source_download.is_challenge_response(mixed_challenge)
+    mixed_retry = SimpleNamespace(headers={"retry-after": "12"})
+    assert hospital_price_proxy_pool.extract_retry_after_seconds(mixed_retry) == 12.0
