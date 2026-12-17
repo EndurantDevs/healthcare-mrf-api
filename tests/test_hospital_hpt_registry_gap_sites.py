@@ -20,27 +20,32 @@ def test_publisher_fallback_preserves_existing_shared_source_identity():
 
 def test_reviewed_gap_sites_preserve_locator_closure_and_shared_content():
     """Two campuses bind separate records while downloading one shared MRF."""
-    ids = ("hospital-007357", "hospital-007358", "hospital-007359")
-    hospitals = selected_hospital_hpt_registry({"hospital_ids": list(ids)})
-    assert tuple(row["hospital_id"] for row in hospitals) == ids
-    assert tuple(row["name"] for row in hospitals) == (
+    hospital_ids = ("hospital-007357", "hospital-007358", "hospital-007359")
+    hospitals = selected_hospital_hpt_registry({"hospital_ids": list(hospital_ids)})
+    assert tuple(entry["hospital_id"] for entry in hospitals) == hospital_ids
+    assert tuple(entry["name"] for entry in hospitals) == (
         "College Hospital Costa Mesa",
         "El Camino Hospital (Mountain View)",
         "El Camino Hospital (Los Gatos)",
     )
-    assert tuple(row["cms_hpt_url"] for row in hospitals) == (
+    assert tuple(entry["cms_hpt_url"] for entry in hospitals) == (
         "https://chcm.us/cms-hpt.txt",
         "https://www.elcaminohealth.org/cms-hpt.txt",
         "https://www.elcaminohealth.org/cms-hpt.txt",
     )
-    assert all("alias_of" not in row for row in hospitals)
+    assert all("alias_of" not in entry for entry in hospitals)
     shared_url = "https://hospital.example/shared.json"
-    records = tuple(HospitalHptLocatorRecord(name, shared_url) for name in (
-        "El Camino Hospital (Los Gatos)", "El Camino Hospital (Mountain View)",
-    ))
-    match = match_hospital_hpt_locator(hospitals, hospitals[1]["cms_hpt_url"], records)
+    locator_records = tuple(
+        HospitalHptLocatorRecord(name, shared_url)
+        for name in (
+            "El Camino Hospital (Los Gatos)",
+            "El Camino Hospital (Mountain View)",
+        )
+    )
+    match = match_hospital_hpt_locator(hospitals, hospitals[1]["cms_hpt_url"], locator_records)
     assert [(binding.hospital_id, binding.record_index) for binding in match.bindings] == [
-        (ids[1], 1), (ids[2], 0),
+        (hospital_ids[1], 1),
+        (hospital_ids[2], 0),
     ]
     assert match.content_targets == (shared_url,)
     assert not match.unmatched_hospital_ids
@@ -50,9 +55,11 @@ def test_reviewed_gap_sites_preserve_locator_closure_and_shared_content():
 
 def test_reviewed_gap_hospitals_bind_their_own_locator_records():
     """Separate official domains keep independently identified hospitals distinct."""
-    hospitals = selected_hospital_hpt_registry({
-        "hospital_ids": ["hospital-007360", "hospital-007361", "hospital-007362"],
-    })
+    hospitals = selected_hospital_hpt_registry(
+        {
+            "hospital_ids": ["hospital-007360", "hospital-007361", "hospital-007362"],
+        }
+    )
     assert [(row["hospital_id"], row["name"], row["cms_hpt_url"]) for row in hospitals] == [
         ("hospital-007360", "Andalusia Health", "https://www.andalusiahealth.com/cms-hpt.txt"),
         ("hospital-007361", "Oroville Hospital", "https://www.orovillehospital.com/cms-hpt.txt"),
@@ -77,9 +84,11 @@ def test_reviewed_gap_hospitals_bind_their_own_locator_records():
 
 def test_state_specific_locators_preserve_same_named_hospitals():
     """Separate state files must not redirect the unrelated published hospital."""
-    hospitals = selected_hospital_hpt_registry({
-        "hospital_ids": ["hospital-003393", "hospital-003394", "hospital-003395"],
-    })
+    hospitals = selected_hospital_hpt_registry(
+        {
+            "hospital_ids": ["hospital-003393", "hospital-003394", "hospital-003395"],
+        }
+    )
     assert [(row["hospital_id"], row["cms_hpt_url"]) for row in hospitals] == [
         ("hospital-003393", "https://www.kdmc.org/cms-hpt.txt"),
         ("hospital-003394", "https://search.hospitalpriceindex.com/7804/cms-hpt.txt"),
@@ -100,14 +109,25 @@ def test_state_specific_locators_preserve_same_named_hospitals():
 
 def test_new_hospital_locators_keep_duplicate_records_and_clinics_separate():
     """One reviewed selector resolves a duplicate name, without adding clinics."""
-    hospitals = selected_hospital_hpt_registry({
-        "hospital_ids": ["hospital-007363", "hospital-007364", "hospital-007365"],
-    })
+    hospitals = selected_hospital_hpt_registry(
+        {
+            "hospital_ids": ["hospital-007363", "hospital-007364", "hospital-007365"],
+        }
+    )
     helen, red_bay, hale = hospitals
     assert [hospital["name"] for hospital in hospitals] == [
-        "Helen Keller Hospital", "Red Bay Hospital", "Hale County Hospital",
+        "Helen Keller Hospital",
+        "Red Bay Hospital",
+        "Hale County Hospital",
     ]
-    assert all("alias_of" not in hospital and "fallback_mrf_url" not in hospital for hospital in hospitals)
+    assert all("alias_of" not in hospital for hospital in hospitals)
+    assert "fallback_mrf_url" not in hale
+    assert helen["fallback_mrf_url"] == (
+        "https://hh.health/wp-content/uploads/472323163_hellen-keller-hospital_standardcharges.csv"
+    )
+    assert red_bay["fallback_mrf_url"] == (
+        "https://hh.health/wp-content/uploads/472323163_red-bay-hospital_standardcharges.csv"
+    )
     assert helen["cms_hpt_url"] == red_bay["cms_hpt_url"] == "https://hh.health/cms-hpt.txt"
     assert red_bay["locator_mrf_url"] == (
         "https://hh.health/wp-content/uploads/472323163_red-bay-hospital_standardcharges.csv"
@@ -119,14 +139,19 @@ def test_new_hospital_locators_keep_duplicate_records_and_clinics_separate():
     )
     hh_match = match_hospital_hpt_locator(hospitals, helen["cms_hpt_url"], hh_records)
     assert [(binding.hospital_id, binding.record_index) for binding in hh_match.bindings] == [
-        (helen["hospital_id"], 0), (red_bay["hospital_id"], 2),
+        (helen["hospital_id"], 0),
+        (red_bay["hospital_id"], 2),
     ]
     assert not hh_match.ambiguous_hospital_ids and hh_match.unmatched_record_indexes == (1,)
     assert hale["cms_hpt_url"] == "https://www.halecountyhospital.com/cms-hpt.txt"
-    hale_records = tuple(HospitalHptLocatorRecord(name, "https://hospital.example/shared.csv")
-        for name in (hale["name"], "Hale County Hospital Clinic", "Moundville Medical Associates"))
+    hale_records = tuple(
+        HospitalHptLocatorRecord(name, "https://hospital.example/shared.csv")
+        for name in (hale["name"], "Hale County Hospital Clinic", "Moundville Medical Associates")
+    )
     hale_match = match_hospital_hpt_locator(hospitals, hale["cms_hpt_url"], hale_records)
-    assert [(binding.hospital_id, binding.record_index) for binding in hale_match.bindings] == [(hale["hospital_id"], 0)]
+    assert [(binding.hospital_id, binding.record_index) for binding in hale_match.bindings] == [
+        (hale["hospital_id"], 0)
+    ]
     assert hale_match.unmatched_record_indexes == (1, 2)
     assert hale_match.content_targets == ("https://hospital.example/shared.csv",)
     registered = load_hospital_hpt_registry()
