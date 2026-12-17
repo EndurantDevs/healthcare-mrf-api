@@ -155,8 +155,7 @@ fn parse_csv_metadata(
             .and_then(|index| values.get(*index))
             .and_then(optional_text)
     };
-    let version = required_text(value("version")?, "version")?.to_owned();
-    let declared_profile = CmsProfile::parse_csv(&version)?;
+    let raw_version = required_text(value("version")?, "version")?.to_owned();
     // A single V3 name may be repeated verbatim under the legacy header.
     // Retain the existing 3.0.0 redundant-address case; compare decoded cells
     // before trimming so conflicting or multi-site data stays invalid.
@@ -165,10 +164,21 @@ fn parse_csv_metadata(
             .map(|name| fields.get(name).and_then(|index| values.get(*index))),
         [Some(legacy), Some(address), Some(location)]
             if (legacy == location
-                || (version == HOSPITAL_MRF_SCHEMA_VERSION && legacy == address))
+                || (raw_version == HOSPITAL_MRF_SCHEMA_VERSION && legacy == address))
                 && !address.trim().is_empty() && !address.contains('|')
                 && !location.trim().is_empty() && !location.contains('|')
     );
+    let has_strict_v3_metadata_headers = fields.contains_key("location_name")
+        && attestation_index.is_some()
+        && (!fields.contains_key("hospital_location") || has_redundant_legacy_location)
+        && affirmation_index.is_none();
+    let (version, declared_profile) = match CmsProfile::parse_csv(&raw_version) {
+        Ok(parsed_profile) => (raw_version, parsed_profile),
+        Err(_) if is_producer_v3_csv_version_variant(&raw_version) && has_strict_v3_metadata_headers => {
+            (HOSPITAL_MRF_SCHEMA_VERSION.to_owned(), CmsProfile::V3)
+        }
+        Err(err) => return Err(err),
+    };
     let profile = if version == "4.0.0"
         && fields.contains_key("hospital_location")
         && affirmation_index.is_some()
@@ -176,12 +186,7 @@ fn parse_csv_metadata(
         && attestation_index.is_none()
     {
         CmsProfile::V2
-    } else if declared_profile == CmsProfile::V2
-        && fields.contains_key("location_name")
-        && attestation_index.is_some()
-        && (!fields.contains_key("hospital_location") || has_redundant_legacy_location)
-        && affirmation_index.is_none()
-    {
+    } else if declared_profile == CmsProfile::V2 && has_strict_v3_metadata_headers {
         CmsProfile::V3
     } else {
         declared_profile

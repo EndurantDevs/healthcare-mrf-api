@@ -28,9 +28,20 @@ fn parse_csv_service(
     }
     let drug_unit = optional_decimal(csv_profile_value(record, columns.drug_unit), "drug unit")?;
     let drug_type = optional_text(csv_profile_value(record, columns.drug_type));
+    let raw_description = record.get(columns.description).unwrap_or("");
+    let description = if raw_description.contains('\0') {
+        let stripped = raw_description.replace('\0', "");
+        if stripped.trim().is_empty() {
+            raw_description.to_owned()
+        } else {
+            stripped
+        }
+    } else {
+        raw_description.to_owned()
+    };
     let service = validate_service(
         ServiceRow {
-            description: record.get(columns.description).unwrap_or("").to_owned(),
+            description,
             codes,
             drug_unit,
             drug_type,
@@ -107,10 +118,16 @@ fn parse_csv_modifier(
     })
 }
 
+enum TallModifierPayerOutcome {
+    Absent,
+    EmptyNamedPayer,
+    Present(ModifierPayerRow),
+}
+
 fn parse_tall_modifier_payer(
     record: &StringRecord,
     columns: &TallCsvColumns,
-) -> io::Result<Option<ModifierPayerRow>> {
+) -> io::Result<TallModifierPayerOutcome> {
     let payer_name = optional_text(csv_value(record, columns.payer_name));
     let plan_name = optional_text(csv_value(record, columns.plan_name));
     let standard_charge_dollar = optional_decimal(
@@ -136,16 +153,7 @@ fn parse_tall_modifier_payer(
         && standard_charge_algorithm.is_none()
         && description.is_none()
     {
-        return Ok(None);
-    }
-    if standard_charge_dollar.is_none()
-        && standard_charge_percentage.is_none()
-        && standard_charge_algorithm.is_none()
-        && description.is_none()
-    {
-        return Err(invalid(
-            "modifier payer requires a charge adjustment or explanatory note",
-        ));
+        return Ok(TallModifierPayerOutcome::Absent);
     }
     if payer_name.is_some() != plan_name.is_some() {
         return Err(invalid(if payer_name.is_some() {
@@ -154,7 +162,19 @@ fn parse_tall_modifier_payer(
             "modifier payer evidence requires payer_name"
         }));
     }
-    Ok(Some(ModifierPayerRow {
+    if standard_charge_dollar.is_none()
+        && standard_charge_percentage.is_none()
+        && standard_charge_algorithm.is_none()
+        && description.is_none()
+    {
+        if payer_name.is_some() && plan_name.is_some() {
+            return Ok(TallModifierPayerOutcome::EmptyNamedPayer);
+        }
+        return Err(invalid(
+            "modifier payer requires a charge adjustment or explanatory note",
+        ));
+    }
+    Ok(TallModifierPayerOutcome::Present(ModifierPayerRow {
         payer_name,
         plan_name,
         negotiated_rate_term: None,
@@ -177,10 +197,10 @@ fn parse_wide_modifier_payers(
             payer.standard_charge_percentage,
             payer.standard_charge_algorithm,
         ];
-        let description = csv_value(record, payer.additional_payer_notes);
+        let description = csv_profile_value(record, payer.additional_payer_notes);
         if adjustment_columns
             .iter()
-            .all(|column| csv_value(record, *column).is_empty())
+            .all(|column| csv_profile_value(record, *column).is_empty())
             && description.is_empty()
         {
             continue;
@@ -193,14 +213,14 @@ fn parse_wide_modifier_payers(
             negotiated_rate_term: payer.negotiated_rate_term.clone(),
             description: optional_text(description),
             standard_charge_dollar: optional_decimal(
-                csv_value(record, payer.standard_charge_dollar),
+                csv_profile_value(record, payer.standard_charge_dollar),
                 "standard_charge_dollar",
             )?,
             standard_charge_percentage: optional_decimal(
-                csv_value(record, payer.standard_charge_percentage),
+                csv_profile_value(record, payer.standard_charge_percentage),
                 "standard_charge_percentage",
             )?,
-            standard_charge_algorithm: optional_text(csv_value(
+            standard_charge_algorithm: optional_text(csv_profile_value(
                 record,
                 payer.standard_charge_algorithm,
             )),
@@ -214,6 +234,11 @@ fn parse_tall_payer(
     columns: &TallCsvColumns,
     generic_notes: Option<&str>,
 ) -> io::Result<Option<PayerChargeRow>> {
+    if columns.profile == CmsProfile::V3
+        && !csv_profile_value(record, columns.estimated_amount).is_empty()
+    {
+        return Err(invalid("estimated_amount is not valid for CMS V3"));
+    }
     let explicit_payer_notes = csv_profile_value(record, columns.additional_payer_notes);
     if explicit_payer_notes.contains('\0') {
         return Err(invalid("hospital MRF payer_charge COPY row contains NUL"));
@@ -383,15 +408,15 @@ fn parse_wide_payers(
     for payer in columns {
         reject_used_wide_payer_placeholder(record, payer)?;
         let relevant_columns = [
-            Some(payer.standard_charge_dollar),
-            Some(payer.standard_charge_percentage),
-            Some(payer.standard_charge_algorithm),
+            payer.standard_charge_dollar,
+            payer.standard_charge_percentage,
+            payer.standard_charge_algorithm,
             payer.estimated_amount,
             payer.median_amount,
             payer.percentile_10,
             payer.percentile_90,
             payer.allowed_count,
-            Some(payer.methodology),
+            payer.methodology,
         ];
         if relevant_columns
             .iter()
@@ -400,21 +425,24 @@ fn parse_wide_payers(
             continue;
         }
         let standard_charge_dollar = optional_decimal(
-            csv_value(record, payer.standard_charge_dollar),
+            csv_profile_value(record, payer.standard_charge_dollar),
             "standard_charge_dollar",
         )?;
         let has_standard_charge_dollar = standard_charge_dollar.is_some();
         let estimated_amount_value = csv_profile_value(record, payer.estimated_amount);
+        if profile == CmsProfile::V3 && !estimated_amount_value.is_empty() {
+            return Err(invalid("estimated_amount is not valid for CMS V3"));
+        }
         let parsed = PayerChargeRow {
             payer_name: payer.payer_name.clone(),
             plan_name: optional_text(&payer.plan_name),
             negotiated_rate_term: payer.negotiated_rate_term.clone(),
             standard_charge_dollar,
             standard_charge_percentage: optional_decimal(
-                csv_value(record, payer.standard_charge_percentage),
+                csv_profile_value(record, payer.standard_charge_percentage),
                 "standard_charge_percentage",
             )?,
-            standard_charge_algorithm: optional_text(csv_value(
+            standard_charge_algorithm: optional_text(csv_profile_value(
                 record,
                 payer.standard_charge_algorithm,
             )),
@@ -454,8 +482,8 @@ fn parse_wide_payers(
                 .as_deref()
                 .map(|value| allowed_count(value, true))
                 .transpose()?,
-            methodology: csv_value(record, payer.methodology).to_owned(),
-            additional_payer_notes: optional_text(csv_value(
+            methodology: csv_profile_value(record, payer.methodology).to_owned(),
+            additional_payer_notes: optional_text(csv_profile_value(
                 record,
                 payer.additional_payer_notes,
             )),
@@ -496,7 +524,17 @@ fn parse_tall_records<R: Read>(
         if !csv_row_has_code(&record, &columns.common) {
             flush_charge(&mut charge_accumulator, outputs, version_id)?;
             let mut modifier = parse_csv_modifier(&record, &columns.common)?;
-            let payer = parse_tall_modifier_payer(&record, columns)?;
+            let payer = match parse_tall_modifier_payer(&record, columns)? {
+                TallModifierPayerOutcome::Absent => None,
+                TallModifierPayerOutcome::EmptyNamedPayer => {
+                    if modifier.additional_generic_notes.is_none() {
+                        current_service = None;
+                        continue;
+                    }
+                    None
+                }
+                TallModifierPayerOutcome::Present(payer) => Some(payer),
+            };
             if payer.is_some() && columns.additional_payer_notes.is_none() {
                 modifier.additional_generic_notes = None;
             }
