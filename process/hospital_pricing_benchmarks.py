@@ -691,13 +691,14 @@ def _benchmark_single_procedure(
 
 
 def _benchmarks_summary_section(
-    distinct_hospital_count: int,
+    hospital_counts: tuple[int, int],
     state_count: int,
     procedure_entries: Sequence[Mapping[str, Any]],
     total_observations: int,
     markup_tuple: tuple[Sequence[float], int],
     cash_beats_tuple: tuple[float, int, int],
 ) -> dict[str, Any]:
+    distinct_mrf_count, canonical_hospital_count = hospital_counts
     pooled_markups, markup_hospital_count = markup_tuple
     cash_beats_sum, cash_pairs, beats_hospital_count = cash_beats_tuple
     spread_candidates = [
@@ -717,7 +718,8 @@ def _benchmarks_summary_section(
         else None
     )
     return {
-        "hospitals_evaluated": distinct_hospital_count,
+        "hospitals_evaluated": distinct_mrf_count,
+        "canonical_hospitals": canonical_hospital_count,
         "states_covered": state_count,
         "procedures_benchmarked": len(procedure_entries),
         "total_observations": total_observations,
@@ -764,7 +766,7 @@ def assemble_benchmarks_report(
 
     state_entries = _build_state_benchmark_entries(state_versions_by_code, obs_by_code, national_cash_by_cpt)
     summary_by_field = _benchmarks_summary_section(
-        len({profile.version_id for profile in profiles}),
+        (len({profile.version_id for profile in profiles}), len({profile.hospital_id for profile in profiles})),
         len(state_entries),
         procedure_entries,
         total_observations,
@@ -863,6 +865,20 @@ def _metro_dispersion_slice(
     return metro_entry_by_field, metro_proc_entries, priced_versions
 
 
+def _canonical_metro_hospital_count(
+    profiles: Sequence[HospitalGeoProfile],
+    priced_cbsa_versions: set[tuple[str, str]],
+) -> int:
+    """Count distinct canonical hospital_ids whose (cbsa, version_id) entered priced metros."""
+    return len(
+        {
+            profile.hospital_id
+            for profile in profiles
+            if profile.cbsa_code is not None and (profile.cbsa_code, profile.version_id) in priced_cbsa_versions
+        }
+    )
+
+
 def assemble_metro_dispersion_report(
     profiles: Sequence[HospitalGeoProfile],
     obs_by_code: Mapping[tuple[str, str], Mapping[str, PriceObservation]],
@@ -876,6 +892,7 @@ def assemble_metro_dispersion_report(
     metro_entries: list[dict[str, Any]] = []
     metro_procedure_entries: list[dict[str, Any]] = []
     hospitals_in_metros_set: set[str] = set()
+    priced_cbsa_versions: set[tuple[str, str]] = set()
     for cbsa_code, metro_ver_ids in sorted(versions_by_cbsa.items()):
         metro_entry_by_field, proc_entries, priced_versions = _metro_dispersion_slice(
             cbsa_code, metro_ver_ids, obs_by_code, national_cash_by_cpt
@@ -885,6 +902,7 @@ def assemble_metro_dispersion_report(
         metro_entries.append(metro_entry_by_field)
         metro_procedure_entries.extend(proc_entries)
         hospitals_in_metros_set.update(priced_versions)
+        priced_cbsa_versions.update((cbsa_code, version_id) for version_id in priced_versions)
 
     metro_entries.sort(key=lambda entry: (-entry["hospitals_priced"], entry["cbsa_code"]))
     spread_entries = [
@@ -904,6 +922,7 @@ def assemble_metro_dispersion_report(
         "summary": {
             "metros_covered": len(metro_entries),
             "hospitals_in_metros": len(hospitals_in_metros_set),
+            "canonical_hospitals_in_metros": _canonical_metro_hospital_count(profiles, priced_cbsa_versions),
             "procedures_benchmarked": len({entry["code"] for entry in metro_procedure_entries}),
             "metro_procedure_pairs": len(metro_procedure_entries),
             "median_within_metro_spread": round_metric(linear_quantile(all_spreads, 0.5), 2),

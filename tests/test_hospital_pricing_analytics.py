@@ -1210,3 +1210,54 @@ def test_chunked_collect_matches_single_shot_across_shared_block():
     )
     assert chunked_by_ver_code == {} and keys_by_ver_code == {}
     assert chunked_obs == single_shot
+
+
+@pytest.mark.asyncio
+async def test_multi_campus_shared_mrfs_emit_both_unique_and_canonical_hospital_counts():
+    """Verify summaries report both deduplicated MRF counts and canonical hospital campus counts."""
+    profiles = [
+        metros.HospitalGeoProfile("h1", "v-shared", "json", 0, 0, "NY", "36061", "35620"),
+        metros.HospitalGeoProfile("h2", "v-shared", "json", 0, 0, "NY", "36061", "35620"),
+        metros.HospitalGeoProfile("h3", "v-solo-1", "json", 0, 0, "NY", "36061", "35620"),
+        metros.HospitalGeoProfile("h4", "v-solo-2", "json", 0, 0, "NY", "36061", "35620"),
+        metros.HospitalGeoProfile("h5", "v-shared", "json", 0, 0, "IL", "17031", "16980"),
+        metros.HospitalGeoProfile("h6", "v-unpriced", "json", 0, 0, "IL", "17031", "16980"),
+        metros.HospitalGeoProfile("h7", "v-shared", "json", 0, 0, "MT", "30013", None),
+    ]
+    obs_by_code = {
+        ("CPT", "70553"): {
+            "v-shared": catalog.PriceObservation(
+                gross_charge=4000.0, discounted_cash=2000.0, minimum=1200.0, maximum=3000.0
+            ),
+            "v-solo-1": catalog.PriceObservation(
+                gross_charge=5000.0, discounted_cash=2500.0, minimum=1500.0, maximum=3500.0
+            ),
+            "v-solo-2": catalog.PriceObservation(
+                gross_charge=6000.0, discounted_cash=3000.0, minimum=1800.0, maximum=4000.0
+            ),
+        }
+    }
+    bench_report, nat_cash = benchmarks.assemble_benchmarks_report(
+        profiles, obs_by_code, source_epoch="ep-multi", computed_at="2026-12-17T12:00:00Z"
+    )
+    assert bench_report["summary"]["hospitals_evaluated"] == 4
+    assert bench_report["summary"]["canonical_hospitals"] == 7
+
+    metro_report = benchmarks.assemble_metro_dispersion_report(
+        profiles, obs_by_code, nat_cash, source_epoch="ep-multi", computed_at="2026-12-17T12:00:00Z"
+    )
+    # Priced CBSAs include NY (h1-h4 across 3 MRFs) and IL (h5 on v-shared); unpriced h6 and rural h7 are excluded.
+    assert metro_report["summary"]["metros_covered"] == 2
+    assert metro_report["summary"]["hospitals_in_metros"] == 3
+    assert metro_report["summary"]["canonical_hospitals_in_metros"] == 5
+
+    rq_doc = await quality.compute_rate_quality_report(
+        None,
+        "mrf",
+        profiles,
+        native_module=None,
+        source_epoch="ep-multi",
+        computed_at="2026-12-17T12:00:00Z",
+    )
+    assert rq_doc["summary"]["hospitals_published"] == 4
+    assert rq_doc["summary"]["canonical_hospitals"] == 7

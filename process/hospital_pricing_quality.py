@@ -464,6 +464,8 @@ def _assemble_rate_quality_document(
     computed_at: str,
     sampling: _AuditSamplingStats,
     rollup: _QualityRollup,
+    *,
+    canonical_hospitals: int,
 ) -> dict[str, Any]:
     national = rollup.national
     return {
@@ -481,6 +483,7 @@ def _assemble_rate_quality_document(
         },
         "summary": {
             "hospitals_published": national.hospitals,
+            "canonical_hospitals": canonical_hospitals,
             "total_negotiated_rates": national.total_negotiated_rates,
             "actionable_dollar_share": _share(national.actionable_dollar, national.weighted_rows),
             "percentage_only_share": _share(national.percentage_only, national.weighted_rows),
@@ -572,4 +575,10 @@ async def compute_rate_quality_report(
         fact_rows_audited=fact_rows_audited,
         max_blocks_per_version=max_blocks_per_version,
     )
-    return _assemble_rate_quality_document(source_epoch, computed_at, sampling, rollup)
+    return _assemble_rate_quality_document(
+        source_epoch,
+        computed_at,
+        sampling,
+        rollup,
+        canonical_hospitals=len({profile.hospital_id for profile in profiles}),
+    )

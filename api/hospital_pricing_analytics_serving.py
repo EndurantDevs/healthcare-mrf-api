@@ -235,6 +235,7 @@ def _empty_benchmarks_skeleton(source_epoch: str) -> dict[str, Any]:
         "computed_at": None,
         "summary": {
             "hospitals_evaluated": 0,
+            "canonical_hospitals": 0,
             "states_covered": 0,
             "procedures_benchmarked": 0,
             "total_observations": 0,
@@ -258,6 +259,7 @@ def _empty_metro_skeleton(source_epoch: str) -> dict[str, Any]:
         "summary": {
             "metros_covered": 0,
             "hospitals_in_metros": 0,
+            "canonical_hospitals_in_metros": 0,
             "procedures_benchmarked": 0,
             "metro_procedure_pairs": 0,
             "median_within_metro_spread": None,
@@ -286,6 +288,7 @@ def _empty_rate_quality_skeleton(source_epoch: str) -> dict[str, Any]:
         },
         "summary": {
             "hospitals_published": 0,
+            "canonical_hospitals": 0,
             "total_negotiated_rates": 0,
             "actionable_dollar_share": None,
             "percentage_only_share": None,
