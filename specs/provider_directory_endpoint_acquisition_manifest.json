@@ -396,7 +396,7 @@
       "display_name": "Idaho",
       "owner_id": "state-of-idaho-medicaid",
       "source_ids": ["pdfhir_b6fdc036a4686d0ab69f6f3a"],
-      "canonical_base": "https://api-idmedicaid.safhir.io/v1/api/provider-directory",
+      "canonical_base": "https://api-ida-prd.safhir.io/v1/api/provider-directory",
       "classification": "acquisition",
       "launch_mode": "create",
       "resource_profile": "R8",

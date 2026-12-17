@@ -2227,3 +2227,101 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
 
         return await subject_token_partition.maybe_fetch_resource_rows(directory, **request_fields)
     return await bcbs_mi.dispatch_partitioned(directory, is_anthem_source=is_anthem_source, **request_fields)
+
+
+def _idaho_medicaid_provider_directory_override(
+    directory,
+    seed_row_by_field: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the Idaho Medicaid override preserving legacy source identity."""
+    return {
+        "api_base": directory.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE,
+        "canonical_api_base": directory.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE,
+        "source_identity_api_base": directory.IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE,
+        "requires_registration": False,
+        "auth_type": "none",
+        "last_validated_status": "valid",
+        "endpoints": directory._source_override_endpoint_fields(directory.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE),
+        "metadata": {
+            "provider_directory_override": "idaho_medicaid_public_providerdirectory",
+            "provider_directory_override_reason": (
+                "Idaho Medicaid serves its live public R4 Provider Directory on api-ida-prd.safhir.io "
+                "while retaining source identity from the legacy CMS SMA catalog host."
+            ),
+            "provider_directory_previous_api_base": directory._clean_text(seed_row_by_field.get("api_base")),
+            "provider_directory_confirmed_base": directory.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE,
+            "provider_directory_confirmed_metadata_url": (
+                f"{directory.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE}/metadata"
+            ),
+            "provider_directory_supported_resources": list(directory.DEFAULT_RESOURCES),
+        },
+    }
+
+
+def _seven_resource_state_override(
+    directory,
+    seed_row_by_field: dict[str, Any],
+    *,
+    api_base: str,
+    metadata_url: str,
+    override_name: str,
+    state_label: str,
+    last_validated_status: str | None = None,
+) -> dict[str, Any]:
+    """Build a public seven-resource state Medicaid Provider Directory override."""
+    override_by_field: dict[str, Any] = {
+        "api_base": api_base,
+        "canonical_api_base": api_base,
+        "requires_registration": False,
+        "auth_type": "none",
+        "endpoints": directory._source_override_endpoint_fields(api_base),
+        "metadata": {
+            "provider_directory_override": override_name,
+            "provider_directory_override_reason": (
+                f"{state_label} publishes public Provider Directory FHIR metadata and resource bundles; "
+                "seed rows can retain stale OAuth/SMART labels."
+            ),
+            "provider_directory_previous_api_base": directory._clean_text(seed_row_by_field.get("api_base")),
+            "provider_directory_confirmed_base": api_base,
+            "provider_directory_confirmed_metadata_url": metadata_url,
+            "provider_directory_supported_resources": list(directory.PUBLIC_DIRECTORY_SEVEN_RESOURCES),
+            "provider_directory_expected_nonempty_resources": sorted(directory.STATE_EXPECTED_NONEMPTY_RESOURCES),
+        },
+    }
+    if last_validated_status is not None:
+        override_by_field["last_validated_status"] = last_validated_status
+    return override_by_field
+
+
+def state_public_provider_directory_override(
+    directory,
+    seed_row_by_field: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Normalize public state Medicaid Provider Directory seed rows to confirmed live bases."""
+    api_base = directory._canonical_base(seed_row_by_field.get("api_base"))
+    if api_base == directory.TMHP_PROVIDER_DIRECTORY_BASE:
+        return _seven_resource_state_override(
+            directory,
+            seed_row_by_field,
+            api_base=directory.TMHP_PROVIDER_DIRECTORY_BASE,
+            metadata_url=directory.TMHP_PROVIDER_DIRECTORY_METADATA_URL,
+            override_name="tmhp_public_providerdirectory",
+            state_label="Texas TMHP",
+            last_validated_status="valid",
+        )
+    if api_base == directory.NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE:
+        return _seven_resource_state_override(
+            directory,
+            seed_row_by_field,
+            api_base=directory.NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE,
+            metadata_url=directory.NEBRASKA_DHHS_PROVIDER_DIRECTORY_METADATA_URL,
+            override_name="nebraska_dhhs_public_providerdirectory",
+            state_label="Nebraska DHHS",
+        )
+    normalized_idaho_base = directory._canonical_base(directory._resource_or_metadata_parent_base(api_base) or api_base)
+    if normalized_idaho_base in {
+        directory.IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE,
+        directory.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE,
+    }:
+        return _idaho_medicaid_provider_directory_override(directory, seed_row_by_field)
+    return None

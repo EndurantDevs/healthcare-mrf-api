@@ -73,7 +73,7 @@ fn cms_npd_typed_copy_organization_row_and_addresses() {
     assert_eq!(text(&row[0]), Some("1234567890"));
     assert_eq!(int8(&row[1]), Some(1_234_567_890));
     assert_eq!(int8s(&row[2]), Some(vec![1_098_765_432]));
-    assert_eq!(uuids(&row[3]), Some(vec![u(U1)]));
+    assert_eq!(texts(&row[3]), strings(&[U1]));
     assert_eq!(int4(&row[4]), Some(3631));
     assert_eq!(text(&row[5]), Some("Example Clinic \u{e9}"));
     assert_eq!(boolean(&row[6]), Some(true));
@@ -371,4 +371,119 @@ fn cms_npd_typed_copy_missing_last_updated_is_null() {
     let row = single_row("Location", &line);
     assert_eq!(uuid(&row[0]), Some(u(U1)));
     assert_eq!(int8(row.last().unwrap()), None);
+}
+
+#[test]
+fn cms_npd_typed_copy_accepts_unprefixed_ids_and_references() {
+    let tax = "http://hl7.org/fhir/us/ndh/ValueSet/HealthcareIndividualTaxonomyVS";
+    let pseudo_ein_digest = "0123456789abcdef".repeat(8);
+    let org = json!({
+        "resourceType": "Organization", "id": "1234567890", "meta": {"lastUpdated": TS},
+        "identifier": [{"system": "https://npd.cms.gov/fhir/sid/us-pseudo-ein", "value": pseudo_ein_digest}],
+        "name": "Example Clinic",
+        "partOf": {"reference": "Organization/10000000000000000001"},
+        "endpoint": [{"reference": format!("Endpoint/{U2}")}]
+    })
+    .to_string();
+    let org_row = single_row("Organization", &org);
+    assert_eq!(text(&org_row[0]), Some("1234567890"));
+    assert_eq!(texts(&org_row[3]), strings(&[pseudo_ein_digest.as_str()]));
+    assert_eq!(text(&org_row[10]), Some("10000000000000000001"));
+    assert_eq!(uuids(&org_row[12]), Some(vec![u(U2)]));
+
+    let practitioner = json!({
+        "resourceType": "Practitioner", "id": "1234567890", "meta": {"lastUpdated": TS},
+        "qualification": [{
+            "code": {"coding": [{"system": tax, "code": "207Q00000X"}]},
+            "identifier": [{"value": "LIC-1"}],
+            "issuer": {"reference": "Organization/State-ZZ"}
+        }]
+    })
+    .to_string();
+    let practitioner_row = single_row("Practitioner", &practitioner);
+    assert_eq!(int8(&practitioner_row[0]), Some(1_234_567_890));
+    assert_eq!(texts(&practitioner_row[18]), strings(&["ZZ"]));
+
+    let role = json!({
+        "resourceType": "PractitionerRole", "id": U1, "meta": {"lastUpdated": TS},
+        "practitioner": {"reference": "Practitioner/1234567890"},
+        "organization": {"reference": "Organization/1098765432"},
+        "location": [{"reference": format!("Location/{U2}")}],
+        "endpoint": [{"reference": format!("Endpoint/{U3}")}],
+        "extension": [{"url": format!("{EXT}base-ext-network-reference"), "valueReference": {"reference": format!("Organization/{U3}")}}],
+        "insurancePlan": [{"reference": format!("InsurancePlan/{U2}")}],
+        "network": [{"reference": "Organization/net-1"}]
+    })
+    .to_string();
+    let role_row = single_row("PractitionerRole", &role);
+    assert_eq!(uuid(&role_row[0]), Some(u(U1)));
+    assert_eq!(int8(&role_row[1]), Some(1_234_567_890));
+    assert_eq!(text(&role_row[2]), Some("1098765432"));
+    assert_eq!(uuids(&role_row[4]), Some(vec![u(U2)]));
+    assert_eq!(uuids(&role_row[5]), Some(vec![u(U3)]));
+    assert_eq!(text(&role_row[6]), Some(U3));
+    assert_eq!(uuids(&role_row[13]), Some(vec![u(U2)]));
+    assert_eq!(texts(&role_row[14]), strings(&["net-1"]));
+
+    let location = json!({
+        "resourceType": "Location", "id": U1, "meta": {"lastUpdated": TS},
+        "managingOrganization": {"reference": "Organization/1234567890"},
+        "partOf": {"reference": format!("Location/{U2}")}
+    })
+    .to_string();
+    let location_row = single_row("Location", &location);
+    assert_eq!(uuid(&location_row[0]), Some(u(U1)));
+    assert_eq!(text(&location_row[12]), Some("1234567890"));
+    assert_eq!(uuid(&location_row[15]), Some(u(U2)));
+
+    let endpoint = json!({
+        "resourceType": "Endpoint", "id": U1, "meta": {"lastUpdated": TS},
+        "managingOrganization": {"reference": format!("Organization/{U2}")}
+    })
+    .to_string();
+    let endpoint_row = single_row("Endpoint", &endpoint);
+    assert_eq!(uuid(&endpoint_row[0]), Some(u(U1)));
+    assert_eq!(text(&endpoint_row[6]), Some(U2));
+
+    let service = json!({
+        "resourceType": "HealthcareService", "id": U1, "meta": {"lastUpdated": TS},
+        "providedBy": {"reference": "Organization/1234567890"},
+        "location": [{"reference": format!("Location/{U2}")}],
+        "extension": [{"url": format!("{EXT}base-ext-network-reference"), "valueReference": {"reference": format!("Organization/{U3}")}}]
+    })
+    .to_string();
+    let service_row = single_row("HealthcareService", &service);
+    assert_eq!(uuid(&service_row[0]), Some(u(U1)));
+    assert_eq!(text(&service_row[2]), Some(U3));
+    assert_eq!(text(&service_row[3]), Some("1234567890"));
+    assert_eq!(uuids(&service_row[4]), Some(vec![u(U2)]));
+
+    let plan = json!({
+        "resourceType": "InsurancePlan", "id": U1, "meta": {"lastUpdated": TS},
+        "ownedBy": {"reference": format!("Organization/{U2}")},
+        "network": [{"reference": format!("Organization/{U3}")}],
+        "administeredBy": {"reference": "Organization/1234567890"},
+        "coverageArea": [{"reference": format!("Location/{U2}")}],
+        "plan": [{"network": [{"reference": "Organization/net-1"}], "coverageArea": [{"reference": format!("Location/{U3}")}]}]
+    })
+    .to_string();
+    let plan_row = single_row("InsurancePlan", &plan);
+    assert_eq!(uuid(&plan_row[0]), Some(u(U1)));
+    assert_eq!(text(&plan_row[4]), Some(U2));
+    assert_eq!(texts(&plan_row[5]), strings(&[U3]));
+    assert_eq!(text(&plan_row[9]), Some("1234567890"));
+    assert_eq!(uuids(&plan_row[10]), Some(vec![u(U2)]));
+
+    let affiliation = json!({
+        "resourceType": "OrganizationAffiliation", "id": U1, "meta": {"lastUpdated": TS},
+        "organization": {"reference": "Organization/10000000000000000002"},
+        "participatingOrganization": {"reference": "Organization/1234567890"},
+        "network": [{"reference": format!("Organization/{U2}")}]
+    })
+    .to_string();
+    let affiliation_row = single_row("OrganizationAffiliation", &affiliation);
+    assert_eq!(uuid(&affiliation_row[0]), Some(u(U1)));
+    assert_eq!(text(&affiliation_row[3]), Some("10000000000000000002"));
+    assert_eq!(text(&affiliation_row[4]), Some("1234567890"));
+    assert_eq!(texts(&affiliation_row[5]), strings(&[U2]));
 }
