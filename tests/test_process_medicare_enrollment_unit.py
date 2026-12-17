@@ -1,8 +1,8 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-from contextlib import asynccontextmanager
 import importlib
 import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -179,13 +179,9 @@ async def test_catalog_and_year_resolution_validate_remote_contract():
     with pytest.raises(ValueError, match="Could not find"):
         await module._resolve_enrollment_api_url(_Client(_Response({})))
     with pytest.raises(ValueError, match="No annual"):
-        await module._resolve_latest_annual_year(
-            _Client(_Response([])), api_url
-        )
+        await module._resolve_latest_annual_year(_Client(_Response([])), api_url)
     with pytest.raises(ValueError, match="latest annual YEAR"):
-        await module._resolve_latest_annual_year(
-            _Client(_Response([{"YEAR": "bad"}])), api_url
-        )
+        await module._resolve_latest_annual_year(_Client(_Response([{"YEAR": "bad"}])), api_url)
 
 
 def test_allocation_handles_empty_zero_and_remainder_inputs():
@@ -216,24 +212,16 @@ async def test_county_zip_weights_normalize_dedupe_and_bad_population(monkeypatc
         SimpleNamespace(county_code="bad", zip_code="54321", population=3),
         SimpleNamespace(county_code="01003", zip_code="bad", population=3),
     )
-    monkeypatch.setattr(
-        module, "_has_geo_zip_lookup_table", AsyncMock(return_value=True)
-    )
-    monkeypatch.setattr(
-        module, "_load_county_zip_weight_rows", AsyncMock(return_value=rows)
-    )
+    monkeypatch.setattr(module, "_has_geo_zip_lookup_table", AsyncMock(return_value=True))
+    monkeypatch.setattr(module, "_load_county_zip_weight_rows", AsyncMock(return_value=rows))
 
-    assert await module._load_county_zip_weights() == {
-        "01001": [("12345", 10), ("54321", 0)]
-    }
+    assert await module._load_county_zip_weights() == {"01001": [("12345", 10), ("54321", 0)]}
 
 
 @pytest.mark.asyncio
 async def test_county_zip_weights_reconnect_only_in_test_mode(monkeypatch):
     module = _module()
-    monkeypatch.setattr(
-        module, "_has_geo_zip_lookup_table", AsyncMock(return_value=False)
-    )
+    monkeypatch.setattr(module, "_has_geo_zip_lookup_table", AsyncMock(return_value=False))
     with pytest.raises(RuntimeError, match="requires mrf.geo_zip_lookup"):
         await module._load_county_zip_weights()
 
@@ -259,18 +247,10 @@ async def test_county_zip_weights_load_after_test_reconnect(monkeypatch):
     monkeypatch.setattr(
         module,
         "_load_county_zip_weight_rows",
-        AsyncMock(
-            return_value=(
-                SimpleNamespace(
-                    county_code="01001", zip_code="12345", population=7
-                ),
-            )
-        ),
+        AsyncMock(return_value=(SimpleNamespace(county_code="01001", zip_code="12345", population=7),)),
     )
 
-    assert await module._load_county_zip_weights(test_mode=True) == {
-        "01001": [("12345", 7)]
-    }
+    assert await module._load_county_zip_weights(test_mode=True) == {"01001": [("12345", 7)]}
 
 
 @pytest.mark.asyncio
@@ -352,9 +332,7 @@ async def test_process_data_test_limit_and_http_failure_close_clients(monkeypatc
         _Response([{"YEAR": "2025"}]),
         _Response([source_row_by_field, dict(source_row_by_field, BENE_FIPS_CD="01003")]),
     )
-    _patch_process_dependencies(
-        monkeypatch, module, limited_client, {"01001": [("12345", 1)]}
-    )
+    _patch_process_dependencies(monkeypatch, module, limited_client, {"01001": [("12345", 1)]})
     monkeypatch.setenv("HLTHPRT_MEDICARE_ENROLLMENT_TEST_ROWS", "1")
     await module.process_data(
         {"import_date": "20250725", "context": {}},
@@ -452,9 +430,7 @@ async def test_shutdown_skips_empty_and_publishes_test_run(monkeypatch):
         ((500, 5000), {"county_rows": 10, "unmatched_counties": 2}, "unmatched county ratio"),
     ),
 )
-async def test_shutdown_rejects_incomplete_production_stages(
-    monkeypatch, counts, context_values, message
-):
+async def test_shutdown_rejects_incomplete_production_stages(monkeypatch, counts, context_values, message):
     module = _module()
     _patch_shutdown_dependencies(monkeypatch, module, counts)
     shutdown_context_by_name = {"import_date": "20250725", "context": {"run": 1}}
@@ -500,3 +476,61 @@ async def test_main_enqueues_serialized_worker_payload(monkeypatch):
         {"test_mode": True},
         _queue_name=module.MEDICARE_ENROLLMENT_QUEUE_NAME,
     )
+
+
+class _TextResponse:
+    def __init__(self, body: str, *, status: int = 200, headers: dict[str, str] | None = None):
+        self.body = body
+        self.status = status
+        self.headers = headers or {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def text(self) -> str:
+        return self.body
+
+
+@pytest.mark.asyncio
+async def test_medicare_enrollment_retries_empty_body_rate_limit_and_offset_zero(monkeypatch):
+    """Verify retries recover from empty 200 bodies, 429 Retry-After, and empty offset=0 pages, while 404 fails fast."""
+    module = _module()
+    monkeypatch.setenv("HLTHPRT_MEDICARE_ENROLLMENT_HTTP_BACKOFF_SECONDS", "0")
+    monkeypatch.setenv("HLTHPRT_MEDICARE_ENROLLMENT_HTTP_MAX_ATTEMPTS", "4")
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr(module.asyncio, "sleep", sleep_mock)
+    api_url = "https://example.test/data-api/v1/dataset/abc/data"
+
+    retry_client = _Client(
+        _TextResponse("", status=200),
+        _TextResponse("rate limited", status=429, headers={"Retry-After": "0"}),
+        _TextResponse('[{"YEAR": "2025"}]', status=200),
+        _TextResponse("[]", status=200),
+        _TextResponse('[{"BENE_FIPS_CD": "01001", "YEAR": "2025", "TOT_BENES": "50"}]', status=200),
+        _TextResponse("[]", status=200),
+    )
+    year = await module._resolve_latest_annual_year(retry_client, api_url)
+    assert year == 2025
+    by_county = await module._fetch_county_enrollment(retry_client, api_url, 2025, page_size=5000, test_row_limit=None)
+    assert by_county == {("01001", 2025): {"total_beneficiaries": 50, "part_d_beneficiaries": 0}}
+    assert sleep_mock.await_count == 3
+
+    not_found_client = _Client(_TextResponse("not found", status=404))
+    with pytest.raises(ValueError, match="HTTP 404"):
+        await module._resolve_latest_annual_year(not_found_client, api_url)
+    assert len(not_found_client.urls) == 1
+
+    empty_first_page_client = _Client(
+        _TextResponse("[]", status=200),
+        _TextResponse("[]", status=200),
+        _TextResponse("[]", status=200),
+        _TextResponse("[]", status=200),
+    )
+    with pytest.raises(ValueError, match="empty first page"):
+        await module._fetch_county_enrollment(
+            empty_first_page_client, api_url, 2025, page_size=5000, test_row_limit=None
+        )
+    assert len(empty_first_page_client.urls) == 4

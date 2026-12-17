@@ -1122,7 +1122,7 @@ def test_provider_quality_archive_index_names_reuse_collision_safe_staging_ident
             names.append(expected)
             raw_names.append(raw_name)
 
-    assert len(names) == 30
+    assert len(names) == 31
     assert len(names) == len(set(names))
     assert all(len(name) <= 63 for name in names)
     long_names = [name for name in raw_names if len(name) > 63]

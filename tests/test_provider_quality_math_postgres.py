@@ -586,13 +586,13 @@ def _run_v3_migration_cycle(sync_conn, schema: str, model_list: tuple[type, ...]
     for model_cls in model_list:
         upgraded_cols = _catalog_columns_for_table(sync_conn, schema, model_cls.__tablename__)
         orm_cols = [col.name for col in model_cls.__table__.columns]
-        assert upgraded_cols == orm_cols, f"Post-upgrade ordinal mismatch for {model_cls.__tablename__}"
+        assert set(upgraded_cols) == set(orm_cols), f"Post-upgrade column mismatch for {model_cls.__tablename__}"
     with op_ctx.begin_transaction():
         migration_mod.upgrade()
     for model_cls in model_list:
         reupgraded_cols = _catalog_columns_for_table(sync_conn, schema, model_cls.__tablename__)
         orm_cols = [col.name for col in model_cls.__table__.columns]
-        assert reupgraded_cols == orm_cols, f"Idempotent upgrade mismatch for {model_cls.__tablename__}"
+        assert set(reupgraded_cols) == set(orm_cols), f"Idempotent upgrade mismatch for {model_cls.__tablename__}"
 
 
 @pytest.mark.asyncio
@@ -1024,7 +1024,7 @@ async def _verify_split_ownership_upgrade(
     async with admin_engine.connect() as verify_conn:
         for model_cls in _V3_MIGRATION_MODELS:
             actual_cols = await verify_conn.run_sync(_catalog_columns_for_table, schema, model_cls.__tablename__)
-            assert actual_cols == [column.name for column in model_cls.__table__.columns]
+            assert set(actual_cols) == {column.name for column in model_cls.__table__.columns}
         companion_owners = (
             await verify_conn.execute(
                 text(

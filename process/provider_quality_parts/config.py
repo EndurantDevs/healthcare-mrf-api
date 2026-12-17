@@ -139,7 +139,7 @@ def _validated_subsecond_lock_timeout(raw_timeout: str, default: str = "200ms") 
     return f"{millis}ms"
 
 
-PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v3.0")).strip() or "v3.0"
+PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v3.1")).strip() or "v3.1"
 PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS = _is_environment_enabled(
     "HLTHPRT_PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS",
     default=False,

@@ -207,7 +207,13 @@ def test_peer_target_staging_uses_only_exact_lookup_index():
         "taxonomy_code",
         "procedure_bucket",
     ]
-    assert peer.__my_additional_indexes__ == []
+    assert peer.__my_additional_indexes__ == [
+        {
+            "name": "pricing_provider_quality_peer_target_est_year_idx",
+            "index_elements": ("year",),
+            "where": "est_rr_point IS NOT NULL",
+        }
+    ]
 
 
 @pytest.mark.asyncio

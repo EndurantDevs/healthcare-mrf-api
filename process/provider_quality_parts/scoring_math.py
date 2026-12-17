@@ -9,11 +9,11 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-MODEL_VERSION_V3 = "v3.0"
+MODEL_VERSION_V3 = "v3.1"
 
-# Domain weights (Rx explicitly zero in v3.0; sum of active base weights = 1.00).
-WEIGHT_COST = 0.35
-WEIGHT_APPROPRIATENESS = 0.25
+# Domain weights (Rx explicitly zero in v3.1; sum of active base weights = 1.00).
+WEIGHT_COST = 0.40
+WEIGHT_APPROPRIATENESS = 0.20
 WEIGHT_EFFECTIVENESS = 0.40
 WEIGHT_RX = 0.0
 
@@ -42,7 +42,7 @@ COST_LEVEL_3_MAX = 1.10
 COST_LEVEL_4_MAX = 1.25
 
 # Measure clipping, deadband, shrinkage variance, and correlation defaults.
-APPROP_DEADBAND_RATIO = 1.25
+APPROP_DEADBAND_RATIO = 1.30
 APPROP_DEADBAND_LOG = math.log(APPROP_DEADBAND_RATIO)
 APPROP_LOG_CAP = math.log(2.5)
 APPROP_VAR_NUM = 1.5
@@ -61,6 +61,17 @@ COST_OE_VAR_NUM = 1.0
 COST_OE_VAR_FLOOR = 0.0016
 COST_OE_TAU_SQ = 0.04
 COST_INTRA_DOMAIN_CORR = 0.50
+COST_PROC_OE_WEIGHT = 0.80
+COST_PER_DAY_WEIGHT = 0.20
+
+FACILITY_OLS_MIN_N = 30
+FACILITY_OLS_MIN_VAR = 0.01
+FACILITY_OLS_SLOPE_MIN = -2.0
+FACILITY_OLS_SLOPE_MAX = 2.0
+
+QPP_LOW_VETO_MIN_TARGET = 30.0
+QPP_LOW_VETO_ABS_MAX = 25.0
+QPP_LOW_VETO_REL_RATIO = 0.25
 
 QPP_SCALE_LOG_PER_SD = math.log(1.25)
 QPP_LOG_CAP = math.log(2.0)
@@ -398,6 +409,22 @@ def compute_appropriateness_measure_v3(
     )
 
 
+def is_low_qpp_high_tier_vetoed(
+    qpp_observed: Any,
+    qpp_target: Any,
+) -> bool:
+    """Return True when a valid low QPP score vetoes high-tier assignment."""
+    if not _is_finite_number(qpp_observed) or not _is_finite_number(qpp_target):
+        return False
+    obs = float(qpp_observed)
+    target = float(qpp_target)
+    if obs < 0.0:
+        return False
+    if obs == 0.0 and target > 0.0:
+        return True
+    return target >= QPP_LOW_VETO_MIN_TARGET and obs < min(QPP_LOW_VETO_ABS_MAX, QPP_LOW_VETO_REL_RATIO * target)
+
+
 def compute_bene_cost_v3(
     observed_med_per_bene: float | None,
     effective_bene_n: float | None,
@@ -405,8 +432,10 @@ def compute_bene_cost_v3(
     loo_log_mean: float | None,
     loo_tau_sq: float,
     min_peer_n: int,
+    *,
+    measure_id: str = "cost_allowed_per_bene_v3",
 ) -> dict[str, Any] | None:
-    """Compute HCC-adjusted non-drug medical allowed spend per beneficiary measure."""
+    """Compute HCC-adjusted non-drug medical allowed spend measure (per-day in v3.1, per-bene legacy)."""
     if (
         not _is_finite_number(observed_med_per_bene)
         or float(observed_med_per_bene) <= 0.0
@@ -428,7 +457,7 @@ def compute_bene_cost_v3(
         loo_peer_n,
     )
     return _measure_payload(
-        "cost_allowed_per_bene_v3",
+        measure_id,
         "cost",
         _MeasureEstimate(obs, math.exp(target_log), shrunk_log, post_var, reliability, benes, loo_peer_n),
     )
@@ -512,11 +541,26 @@ def compute_effectiveness_measure_v3(
     )
 
 
+def _pair_measure_weights(
+    domain: str,
+    first: Mapping[str, Any],
+    second: Mapping[str, Any],
+) -> tuple[float, float]:
+    if domain != "cost":
+        return 0.5, 0.5
+    raw_w1 = COST_PROC_OE_WEIGHT if first.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
+    raw_w2 = COST_PROC_OE_WEIGHT if second.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
+    weight_sum = raw_w1 + raw_w2
+    if weight_sum <= 0.0:
+        return 0.5, 0.5
+    return raw_w1 / weight_sum, raw_w2 / weight_sum
+
+
 def aggregate_domain_v3(
     domain: str,
     measures: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any] | None:
-    """Aggregate 1 or 2 measures within a domain on the log-risk scale with correlated variance."""
+    """Aggregate 1 or 2 measures within a domain on the log-risk scale with weighted correlated variance."""
     valid_measures = [
         measure
         for measure in measures
@@ -528,25 +572,30 @@ def aggregate_domain_v3(
         return None
     if len(valid_measures) > 2:
         raise ValueError(f"Unsupported measure count ({len(valid_measures)}) for domain '{domain}'.")
+    sole_observed = None
+    sole_target = None
     if len(valid_measures) == 1:
         sole = valid_measures[0]
         log_rr = float(sole["log_risk_ratio"])
         log_var = float(sole["log_variance"])
         reliability = float(sole.get("shrinkage_reliability") or 0.0)
+        sole_observed = sole.get("observed")
+        sole_target = sole.get("target")
     else:
         first, second = valid_measures[0], valid_measures[1]
-        log_rr = 0.5 * (float(first["log_risk_ratio"]) + float(second["log_risk_ratio"]))
+        w1, w2 = _pair_measure_weights(domain, first, second)
+        log_rr = w1 * float(first["log_risk_ratio"]) + w2 * float(second["log_risk_ratio"])
         var_1 = float(first["log_variance"])
         var_2 = float(second["log_variance"])
         corr = COST_INTRA_DOMAIN_CORR if domain == "cost" else 0.0
-        log_var = 0.25 * (var_1 + var_2) + 0.5 * corr * math.sqrt(var_1 * var_2)
-        reliability = 0.5 * (
-            float(first.get("shrinkage_reliability") or 0.0) + float(second.get("shrinkage_reliability") or 0.0)
+        log_var = (w1 * w1) * var_1 + (w2 * w2) * var_2 + 2.0 * w1 * w2 * corr * math.sqrt(var_1 * var_2)
+        reliability = w1 * float(first.get("shrinkage_reliability") or 0.0) + w2 * float(
+            second.get("shrinkage_reliability") or 0.0
         )
     se = math.sqrt(max(log_var, 1e-9))
     rr = math.exp(log_rr)
     evidence_n = max(float(measure.get("evidence_n") or 0.0) for measure in valid_measures)
-    return {
+    domain_summary_map: dict[str, Any] = {
         "domain": domain,
         "log_risk_ratio": log_rr,
         "log_variance": log_var,
@@ -560,6 +609,11 @@ def aggregate_domain_v3(
         "evidence_n": evidence_n,
         "measure_count": len(valid_measures),
     }
+    if sole_observed is not None:
+        domain_summary_map["observed"] = sole_observed
+    if sole_target is not None:
+        domain_summary_map["target"] = sole_target
+    return domain_summary_map
 
 
 def evaluate_tier_v3(
@@ -567,8 +621,10 @@ def evaluate_tier_v3(
     ci90_low: float | None,
     ci90_high: float | None,
     confidence_0_100: float | None,
+    *,
+    low_qpp_veto: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate symmetric v3.0 tier and borderline flags requiring confidence >= 55 and 90% CI separation."""
+    """Evaluate symmetric v3.1 tier and borderline flags with confidence >= 55, 90% CI, and low-QPP veto."""
     if not _is_finite_number(rr_point) or float(rr_point) <= 0.0:
         return {
             "tier": None,
@@ -587,15 +643,19 @@ def evaluate_tier_v3(
 
     if has_min_conf and is_low_score and is_low_conf:
         tier = "low"
-    elif has_min_conf and is_high_score and is_high_conf:
+    elif has_min_conf and is_high_score and is_high_conf and not low_qpp_veto:
         tier = "high"
     else:
         tier = "acceptable"
 
-    is_borderline = tier == "acceptable" and (
-        (is_low_score != is_low_conf)
-        or (is_high_score != is_high_conf)
-        or (not has_min_conf and ((is_low_score and is_low_conf) or (is_high_score and is_high_conf)))
+    is_borderline = (
+        tier == "acceptable"
+        and not (low_qpp_veto and has_min_conf and is_high_score and is_high_conf)
+        and (
+            (is_low_score != is_low_conf)
+            or (is_high_score != is_high_conf)
+            or (not has_min_conf and ((is_low_score and is_low_conf) or (is_high_score and is_high_conf)))
+        )
     )
     return {
         "tier": tier,
@@ -686,12 +746,25 @@ def compute_confidence_v3(
     return round_half_up_2(max(0.0, min(100.0, raw_confidence)))
 
 
+def _is_low_qpp_vetoed(
+    active_by_domain: Mapping[str, Mapping[str, Any]],
+    low_qpp_veto: bool | None,
+) -> bool:
+    if low_qpp_veto is not None:
+        return bool(low_qpp_veto)
+    effect_domain = active_by_domain.get("effectiveness")
+    if effect_domain is None:
+        return False
+    return is_low_qpp_high_tier_vetoed(effect_domain.get("observed"), effect_domain.get("target"))
+
+
 def combine_domains_v3(
     domains_by_name: Mapping[str, Mapping[str, Any] | None],
     *,
     cov_cost_approp: float | None = None,
+    low_qpp_veto: bool | None = None,
 ) -> dict[str, Any] | None:
-    """Combine active v3.0 domains using exact covariance variance w^T Sigma w."""
+    """Combine active v3.1 domains using exact covariance variance w^T Sigma w and low-QPP veto."""
     active_by_domain = _collect_active_domains(domains_by_name)
     if not active_by_domain:
         return None
@@ -701,35 +774,35 @@ def combine_domains_v3(
     )
     overall_se = math.sqrt(overall_var)
     rr_point = math.exp(overall_log_rr)
-    ci75_low = math.exp(overall_log_rr - Z_75 * overall_se)
-    ci75_high = math.exp(overall_log_rr + Z_75 * overall_se)
     ci90_low = math.exp(overall_log_rr - Z_90 * overall_se)
     ci90_high = math.exp(overall_log_rr + Z_90 * overall_se)
-    score_0_100 = logistic_score_from_rr(rr_point)
     confidence_0_100 = compute_confidence_v3(overall_se, mean_reliability, active_weight_sum)
-    tier_fields = evaluate_tier_v3(rr_point, ci90_low, ci90_high, confidence_0_100)
+    tier_fields = evaluate_tier_v3(
+        rr_point,
+        ci90_low,
+        ci90_high,
+        confidence_0_100,
+        low_qpp_veto=_is_low_qpp_vetoed(active_by_domain, low_qpp_veto),
+    )
     claims_only_rr, claims_only_score = _compute_claims_only_baseline(active_by_domain)
-
     cost_domain = active_by_domain.get("cost")
     has_claims = ("cost" in active_by_domain) or ("appropriateness" in active_by_domain)
     has_effect = "effectiveness" in active_by_domain
-    score_method = "direct" if has_claims else ("mixed" if has_effect else "unavailable")
-    cost_source = "medicare_claims" if cost_domain is not None else "unavailable"
     return {
         "risk_ratio_point": rr_point,
-        "ci75_low": ci75_low,
-        "ci75_high": ci75_high,
+        "ci75_low": math.exp(overall_log_rr - Z_75 * overall_se),
+        "ci75_high": math.exp(overall_log_rr + Z_75 * overall_se),
         "ci90_low": ci90_low,
         "ci90_high": ci90_high,
-        "score_0_100": score_0_100,
+        "score_0_100": logistic_score_from_rr(rr_point),
         "claims_only_rr_point": claims_only_rr,
         "claims_only_score_0_100": claims_only_score,
         "estimated_cost_level": cost_level_from_rr(float(cost_domain["risk_ratio"])) if cost_domain else None,
         "confidence_0_100": confidence_0_100,
         "confidence_band": confidence_band_from_score(confidence_0_100),
         "data_coverage_0_100": round_half_up_2(100.0 * active_weight_sum),
-        "score_method": score_method,
-        "cost_source": cost_source,
+        "score_method": "direct" if has_claims else ("mixed" if has_effect else "unavailable"),
+        "cost_source": "medicare_claims" if cost_domain is not None else "unavailable",
         "active_domain_count": len(active_by_domain),
         "has_claims": has_claims,
         "has_qpp": has_effect,

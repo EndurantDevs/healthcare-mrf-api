@@ -25,6 +25,10 @@ from process.provider_quality_parts.config import (
 )
 from process.provider_quality_parts.lifecycle import _npi_shard_filter_sql
 from process.provider_quality_parts.scoring_math import (
+    FACILITY_OLS_MIN_N,
+    FACILITY_OLS_MIN_VAR,
+    FACILITY_OLS_SLOPE_MAX,
+    FACILITY_OLS_SLOPE_MIN,
     HCC_APPROP_BETA,
     HCC_COST_BETA,
     HCC_RISK_MAX,
@@ -1082,7 +1086,7 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
             WHERE bene_avg_risk_score IS NOT NULL
             GROUP BY year, provider_class, specialty
         ),
-        feature_rows AS (
+        feature_raw AS (
             SELECT
                 pb.npi,
                 pb.year,
@@ -1118,7 +1122,24 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                         )
                     )::float8
                     ELSE NULL
-                END AS cost_med_per_bene,
+                END AS raw_cost_per_bene,
+                CASE
+                    WHEN pb.med_allowed_total > 0.0 AND pb.eff_day_services > 0.0
+                    THEN (
+                        (pb.med_allowed_total / pb.eff_day_services)
+                        / POWER(
+                            LEAST(
+                                {hcc_risk_max},
+                                GREATEST(
+                                    {hcc_risk_min},
+                                    COALESCE(pb.bene_avg_risk_score, hm.median_hcc, 1.0)
+                                )
+                            ),
+                            {hcc_cost_beta}
+                        )
+                    )::float8
+                    ELSE NULL
+                END AS raw_cost_per_day,
                 CASE
                     WHEN pb.total_non_drug_allowed > 0.0
                     THEN LEAST(1.0, GREATEST(0.0, COALESCE(pb.matched_allowed, 0.0) / pb.total_non_drug_allowed))::float8
@@ -1150,7 +1171,7 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                         )
                     )::float8
                     ELSE NULL
-                END AS utilization_day_rate,
+                END AS raw_util_day_rate,
                 CASE
                     WHEN pb.eff_day_services > 0.0 AND pb.effective_bene_n > 0.0
                     THEN (pb.eff_day_services / pb.effective_bene_n)::float8
@@ -1163,19 +1184,120 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                     THEN LEAST(1.0, GREATEST(0.0, COALESCE(pb.facility_services, 0.0) / pb.total_non_drug_services))::float8
                     ELSE NULL
                 END AS facility_service_share,
-                pb.dual_eligible_share::float8 AS dual_eligible_share,
-                'claims_pricing_v3'::varchar AS source,
-                NOW() AS updated_at
+                pb.dual_eligible_share::float8 AS dual_eligible_share
             FROM provider_base pb
             LEFT JOIN specialty_hcc_median hm
               ON hm.year = pb.year
              AND hm.provider_class = pb.provider_class
              AND hm.specialty = pb.specialty
+        ),
+        specialty_fac_ols AS (
+            SELECT
+                year,
+                provider_class,
+                specialty,
+                {fac_ols_cost_day_sql},
+                {fac_ols_cost_bene_sql},
+                {fac_ols_util_sql}
+            FROM feature_raw
+            GROUP BY year, provider_class, specialty
+        ),
+        feature_rows AS (
+            SELECT
+                fr.npi,
+                fr.year,
+                fr.specialty,
+                fr.taxonomy,
+                fr.classification,
+                fr.procedure_bucket,
+                fr.state,
+                fr.zip5,
+                fr.provider_class,
+                fr.location_source,
+                fr.has_enrollment,
+                fr.has_medicare_claims,
+                fr.procedure_count,
+                fr.cost_proc_oe,
+                CASE
+                    WHEN fr.raw_cost_per_bene IS NULL
+                      OR fr.raw_cost_per_bene = 'NaN'::float8
+                      OR fr.raw_cost_per_bene = 'Infinity'::float8
+                    THEN NULL
+                    WHEN fr.facility_service_share IS NOT NULL
+                      AND fr.facility_service_share <> 'NaN'::float8
+                      AND fr.facility_service_share BETWEEN 0.0 AND 1.0
+                      AND fo.mean_fac_cost_bene IS NOT NULL
+                      AND fo.beta_cost_bene IS NOT NULL
+                      AND fo.beta_cost_bene <> 'NaN'::float8
+                    THEN (fr.raw_cost_per_bene * EXP(-fo.beta_cost_bene * (fr.facility_service_share - fo.mean_fac_cost_bene)))::float8
+                    ELSE fr.raw_cost_per_bene
+                END AS cost_med_per_bene,
+                CASE
+                    WHEN fr.raw_cost_per_day IS NULL
+                      OR fr.raw_cost_per_day = 'NaN'::float8
+                      OR fr.raw_cost_per_day = 'Infinity'::float8
+                    THEN NULL
+                    WHEN fr.facility_service_share IS NOT NULL
+                      AND fr.facility_service_share <> 'NaN'::float8
+                      AND fr.facility_service_share BETWEEN 0.0 AND 1.0
+                      AND fo.mean_fac_cost_day IS NOT NULL
+                      AND fo.beta_cost_day IS NOT NULL
+                      AND fo.beta_cost_day <> 'NaN'::float8
+                    THEN (fr.raw_cost_per_day * EXP(-fo.beta_cost_day * (fr.facility_service_share - fo.mean_fac_cost_day)))::float8
+                    ELSE fr.raw_cost_per_day
+                END AS cost_allowed_per_day,
+                fr.cost_matched_allowed_share,
+                fr.cost_matched_service_share,
+                fr.cost_summary_coverage,
+                CASE
+                    WHEN fr.raw_util_day_rate IS NULL
+                      OR fr.raw_util_day_rate = 'NaN'::float8
+                      OR fr.raw_util_day_rate = 'Infinity'::float8
+                    THEN NULL
+                    WHEN fr.facility_service_share IS NOT NULL
+                      AND fr.facility_service_share <> 'NaN'::float8
+                      AND fr.facility_service_share BETWEEN 0.0 AND 1.0
+                      AND fo.mean_fac_util IS NOT NULL
+                      AND fo.beta_util IS NOT NULL
+                      AND fo.beta_util <> 'NaN'::float8
+                    THEN (fr.raw_util_day_rate * EXP(-fo.beta_util * (fr.facility_service_share - fo.mean_fac_util)))::float8
+                    ELSE fr.raw_util_day_rate
+                END AS utilization_day_rate,
+                fr.utilization_raw_day_rate,
+                fr.effective_bene_n,
+                fr.bene_avg_risk_score,
+                fr.facility_service_share,
+                fr.dual_eligible_share,
+                'claims_pricing_v3'::varchar AS source,
+                NOW() AS updated_at
+            FROM feature_raw fr
+            LEFT JOIN specialty_fac_ols fo
+              ON fo.year = fr.year
+             AND fo.provider_class = fr.provider_class
+             AND fo.specialty = fr.specialty
         )
         SELECT
             {feature_select_cols_sql}
         FROM feature_rows f;
     """
+
+
+def _fac_ols_metric_sql(metric_col: str, suffix: str) -> str:
+    """Return finite-positive specialty facility-share OLS mean and clamped slope SQL expressions."""
+    valid_pred = (
+        f"{metric_col} > 0.0 AND {metric_col} <> 'NaN'::float8 AND {metric_col} < 'Infinity'::float8 "
+        "AND facility_service_share IS NOT NULL AND facility_service_share <> 'NaN'::float8 "
+        "AND facility_service_share BETWEEN 0.0 AND 1.0"
+    )
+    return (
+        f"AVG(facility_service_share) FILTER (WHERE {valid_pred}) AS mean_fac_{suffix}, "
+        f"CASE WHEN COUNT(*) FILTER (WHERE {valid_pred}) >= {FACILITY_OLS_MIN_N} "
+        f"AND COALESCE(VAR_POP(facility_service_share) FILTER (WHERE {valid_pred}), 0.0) >= {FACILITY_OLS_MIN_VAR} "
+        f"THEN LEAST({FACILITY_OLS_SLOPE_MAX}, GREATEST({FACILITY_OLS_SLOPE_MIN}, "
+        f"(COVAR_POP(LN({metric_col}), facility_service_share) FILTER (WHERE {valid_pred})) "
+        f"/ (VAR_POP(facility_service_share) FILTER (WHERE {valid_pred})))) "
+        f"ELSE 0.0 END::float8 AS beta_{suffix}"
+    )
 
 
 def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> tuple[str, ...]:
@@ -1202,6 +1324,9 @@ def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> tuple[str, ...]:
         hcc_risk_min=HCC_RISK_MIN,
         hcc_cost_beta=HCC_COST_BETA,
         hcc_approp_beta=HCC_APPROP_BETA,
+        fac_ols_cost_day_sql=_fac_ols_metric_sql("raw_cost_per_day", "cost_day"),
+        fac_ols_cost_bene_sql=_fac_ols_metric_sql("raw_cost_per_bene", "cost_bene"),
+        fac_ols_util_sql=_fac_ols_metric_sql("raw_util_day_rate", "util"),
     )
     return (
         *_phase1_identity_temp_statements(ctx),

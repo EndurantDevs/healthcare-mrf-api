@@ -641,3 +641,201 @@ async def test_nppes_audit_without_configuration_does_not_fetch(monkeypatch):
     assert report["checked"] is False
     assert "are not configured" in report["error"]
     download.assert_not_awaited()
+
+
+_DATED_CMS_CATALOG_MAP = {
+    "dataset": [
+        {
+            "title": "Medicare Fee-For-Service Public Provider Enrollment : 2026-12-01",
+            "modified": "2026-12-10",
+            "identifier": "id-shell",
+            "distribution": [
+                {
+                    "description": "latest",
+                    "format": "API",
+                    "resourcesAPI": "https://example.com/ffs-incomplete",
+                    "modified": "2026-12-10",
+                }
+            ],
+        },
+        {
+            "title": "Medicare Fee-For-Service Public Provider Enrollment : 2024-01-01",
+            "modified": "2026-12-15",
+            "identifier": "id-old-modified-late",
+            "distribution": [
+                {
+                    "format": "API",
+                    "resourcesAPI": "https://example.com/ffs-2024",
+                    "modified": "2026-12-15",
+                }
+            ],
+        },
+        {
+            "title": "Medicare Fee-For-Service Public Provider Enrollment : 2026-10-01",
+            "modified": "2026-10-19",
+            "identifier": "id-2026-10",
+            "distribution": [
+                {
+                    "format": "API",
+                    "resourcesAPI": "https://example.com/ffs-2026-10",
+                    "modified": "2026-10-19",
+                }
+            ],
+        },
+        {
+            "title": "Hospital Enrollments : 2024-02-01",
+            "modified": "2026-12-16",
+            "identifier": "hosp-old",
+            "distribution": [
+                {
+                    "downloadURL": "https://example.com/hosp-2024.csv",
+                    "mediaType": "text/csv",
+                    "title": "Hospital Enrollments : 2024-02-01",
+                    "modified": "2026-12-16",
+                }
+            ],
+        },
+        {
+            "title": "Hospital Enrollments : 2026-11-01",
+            "modified": "2026-11-15",
+            "identifier": "hosp-new",
+            "distribution": [
+                {
+                    "downloadURL": "https://example.com/hosp-2026-11.csv",
+                    "mediaType": "text/csv",
+                    "title": "Hospital Enrollments : 2026-11-01",
+                    "modified": "2026-11-15",
+                }
+            ],
+        },
+    ]
+}
+
+
+_FFS_FALLBACK_CATALOG_MAP = {
+    "dataset": [
+        {
+            "title": "Medicare Fee-For-Service Public Provider Enrollment",
+            "distribution": [
+                {
+                    "mediaType": "API",
+                    "resourcesAPI": "https://example.com/ffs-broken",
+                    "temporal": "2026-12-01/2026-12-01",
+                },
+                {
+                    "mediaType": "API",
+                    "resourcesAPI": "https://example.com/ffs-good",
+                    "temporal": "2026-10-01/2026-10-01",
+                },
+            ],
+        },
+        {
+            "title": "Hospital Enrollments",
+            "distribution": [
+                {
+                    "mediaType": "text/csv",
+                    "downloadURL": "https://example.com/hosp-a.csv",
+                    "temporal": "2026-11-01/2026-11-01",
+                },
+                {
+                    "mediaType": "text/csv",
+                    "downloadURL": "https://example.com/hosp-a.csv",
+                    "temporal": "2026-10-01/2026-10-01",
+                },
+                {
+                    "mediaType": "text/csv",
+                    "downloadURL": "https://example.com/hosp-b.csv",
+                    "temporal": "2026-09-01/2026-09-01",
+                },
+            ],
+        },
+    ]
+}
+
+
+def _ffs_bundle_payload_map(release_date: str, suffix: str) -> dict[str, list[dict[str, str]]]:
+    return {
+        "data": [
+            {
+                "name": f"Medicare FFS Public Provider Enrollment : {release_date}",
+                "downloadURL": f"https://example.com/ffs{suffix}.csv",
+            },
+            {
+                "name": f"Additional NPIs Sub-File : {release_date}",
+                "downloadURL": f"https://example.com/add{suffix}.csv",
+            },
+            {"name": f"Reassignment Sub-File : {release_date}", "downloadURL": f"https://example.com/reas{suffix}.csv"},
+            {"name": f"Address Sub-File : {release_date}", "downloadURL": f"https://example.com/addr{suffix}.csv"},
+            {
+                "name": f"Secondary Specialty Sub-File : {release_date}",
+                "downloadURL": f"https://example.com/sec{suffix}.csv",
+            },
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_discover_sources_resolves_dated_cms_titles_and_skips_incomplete_ffs_shell(monkeypatch):
+    """Verify CMS trailing YYYY-MM-DD titles sort by release date over modified and require complete FFS bundle."""
+    payloads_by_url = {
+        provider_enrichment.CATALOG_URL: _DATED_CMS_CATALOG_MAP,
+        "https://example.com/ffs-incomplete": {
+            "data": [
+                {
+                    "name": "Medicare FFS Public Provider Enrollment : 2026-12-01",
+                    "downloadURL": "https://example.com/shell.csv",
+                }
+            ]
+        },
+        "https://example.com/ffs-2026-10": _ffs_bundle_payload_map("2026-10-01", "10"),
+        "https://example.com/ffs-2024": _ffs_bundle_payload_map("2024-10-01", "2024"),
+    }
+    requested_urls: list[str] = []
+
+    async def fake_download(url: str) -> str:
+        requested_urls.append(url)
+        if url in payloads_by_url:
+            return json.dumps(payloads_by_url[url])
+        raise AssertionError(f"unexpected URL fetched: {url}")
+
+    monkeypatch.setattr(provider_enrichment, "STRICT_SOURCE_PRESENCE", False)
+    monkeypatch.setattr(provider_enrichment, "INCLUDE_PROVIDER_ENRICHMENT_HISTORY", False)
+    monkeypatch.setenv("HLTHPRT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET", "1")
+    monkeypatch.setattr(provider_enrichment, "download_it", fake_download)
+
+    discovered_sources, unmapped = await provider_enrichment._discover_sources(test_mode=False)
+
+    assert unmapped == []
+    assert "https://example.com/ffs-2024" not in requested_urls
+    by_key = {src["spec_key"]: src for src in discovered_sources}
+    assert len(discovered_sources) == 6
+    assert by_key["ffs_public"]["download_url"] == "https://example.com/ffs10.csv"
+    assert by_key["ffs_secondary_specialty"]["download_url"] == "https://example.com/sec10.csv"
+    assert by_key["hospital"]["download_url"] == "https://example.com/hosp-2026-11.csv"
+
+
+@pytest.mark.asyncio
+async def test_discover_sources_logs_ffs_fetch_error_and_deduplicates_before_limit(monkeypatch, capsys) -> None:
+    """Transient FFS API errors must log cleanly and duplicate URLs must not consume per-dataset limits."""
+    good_ffs_payload_map = _ffs_bundle_payload_map("2026-10-01", "-ok")
+
+    async def fake_download(url: str) -> str:
+        if url == provider_enrichment.CATALOG_URL:
+            return json.dumps(_FFS_FALLBACK_CATALOG_MAP)
+        if url == "https://example.com/ffs-broken":
+            raise RuntimeError("temporary 503")
+        if url == "https://example.com/ffs-good":
+            return json.dumps(good_ffs_payload_map)
+        raise AssertionError(f"unexpected URL fetched: {url}")
+
+    monkeypatch.setattr(provider_enrichment, "STRICT_SOURCE_PRESENCE", False)
+    monkeypatch.setattr(provider_enrichment, "INCLUDE_PROVIDER_ENRICHMENT_HISTORY", False)
+    monkeypatch.setenv("HLTHPRT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET", "2")
+    monkeypatch.setattr(provider_enrichment, "download_it", fake_download)
+
+    discovered_sources, _unmapped = await provider_enrichment._discover_sources(test_mode=False)
+
+    captured = capsys.readouterr().out
+    assert "Failed fetching FFS resources API https://example.com/ffs-broken: temporary 503" in captured
+    hospital_urls = [src["download_url"] for src in discovered_sources if src["spec_key"] == "hospital"]
+    assert hospital_urls == ["https://example.com/hosp-a.csv", "https://example.com/hosp-b.csv"]

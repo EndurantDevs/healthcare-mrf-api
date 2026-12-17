@@ -234,9 +234,12 @@ from api.ptg2_shared_blocks import (
 from api.ptg2_snapshot import current_network_snapshots_for_plan, current_source_snapshot_id_for_plan
 from api.ptg2_tables import _safe_table_name, snapshot_serving_tables
 from api.reader_metadata_cache import (
-    pg_attribute_columns_query,
-    reader_metadata_get,
-    reader_metadata_set,
+    PeerTargetCacheContext,
+    clear_reader_metadata_cache,
+    has_v3_precomputed_estimates_cached,
+    is_peer_target_ready,
+    is_table_available_cached,
+    load_table_columns_cached,
 )
 from api.reference_family_reads import _query_catalog_neighbors, claims_dictionary_tables
 from api.signed_request_reader import is_owned_reader
@@ -562,6 +565,15 @@ ENABLE_PRICING_SCHEMA_CACHE = _is_env_flag_enabled(
 _PRICING_SCHEMA_CACHE_TTL_SECONDS = 300.0
 _PRICING_TABLE_EXISTS_CACHE: dict[str, tuple[float, bool]] = {}
 _PRICING_TABLE_COLUMNS_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
+
+
+def clear_pricing_catalog_cache() -> None:
+    """Clear pricing table/column and precomputed-estimate availability caches."""
+    _PRICING_TABLE_EXISTS_CACHE.clear()
+    _PRICING_TABLE_COLUMNS_CACHE.clear()
+    clear_reader_metadata_cache()
+
+
 _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS = max(
     float(os.getenv("HLTHPRT_PRICING_ZIP_RADIUS_CACHE_TTL_SECONDS", "86400")),
     0.0,
@@ -1947,46 +1959,25 @@ async def _resolve_year(session, table, requested_year: int | None) -> tuple[int
 
 
 async def _is_table_available(session, table_name: str) -> bool:
-    has_guarded_read = getattr(session, "info", {}).get("api_reader_verified") is True
     qualified_name = table_name if "." in table_name else f"{PRICING_SCHEMA}.{table_name}"
-    if has_guarded_read:
-        hit, cached_exists = reader_metadata_get(session, "pricing_exists", qualified_name)
-        if hit:
-            return bool(cached_exists)
-    elif ENABLE_PRICING_SCHEMA_CACHE:
-        cached = _PRICING_TABLE_EXISTS_CACHE.get(qualified_name)
-        if cached is not None and (time.monotonic() - cached[0]) <= _PRICING_SCHEMA_CACHE_TTL_SECONDS:
-            return bool(cached[1])
-        _PRICING_TABLE_EXISTS_CACHE.pop(qualified_name, None)
-    result = await session.execute(text("SELECT to_regclass(:name)"), {"name": qualified_name})
-    exists = bool(result.scalar())
-    if has_guarded_read:
-        return bool(reader_metadata_set(session, "pricing_exists", qualified_name, exists))
-    if ENABLE_PRICING_SCHEMA_CACHE:
-        _PRICING_TABLE_EXISTS_CACHE[qualified_name] = (time.monotonic(), exists)
-    return exists
+    return await is_table_available_cached(
+        session,
+        qualified_name,
+        enable_global_cache=ENABLE_PRICING_SCHEMA_CACHE,
+        global_cache=_PRICING_TABLE_EXISTS_CACHE,
+        global_ttl_seconds=_PRICING_SCHEMA_CACHE_TTL_SECONDS,
+    )
 
 
 async def _table_columns(session, table_name: str) -> set[str]:
-    has_guarded_read = getattr(session, "info", {}).get("api_reader_verified") is True
     qualified_name = table_name if "." in table_name else f"{PRICING_SCHEMA}.{table_name}"
-    if has_guarded_read:
-        hit, cached_cols = reader_metadata_get(session, "pricing_columns", qualified_name)
-        if hit:
-            return set(cached_cols)
-    elif ENABLE_PRICING_SCHEMA_CACHE:
-        cached = _PRICING_TABLE_COLUMNS_CACHE.get(qualified_name)
-        if cached is not None and (time.monotonic() - cached[0]) <= _PRICING_SCHEMA_CACHE_TTL_SECONDS:
-            return set(cached[1])
-        _PRICING_TABLE_COLUMNS_CACHE.pop(qualified_name, None)
-    result = await session.execute(pg_attribute_columns_query(), {"table_ref": qualified_name})
-    columns = tuple(str(row[0]).strip() for row in result.fetchall() if row and row[0])
-    if has_guarded_read:
-        reader_metadata_set(session, "pricing_columns", qualified_name, columns)
-        return set(columns)
-    if ENABLE_PRICING_SCHEMA_CACHE:
-        _PRICING_TABLE_COLUMNS_CACHE[qualified_name] = (time.monotonic(), columns)
-    return set(columns)
+    return await load_table_columns_cached(
+        session,
+        qualified_name,
+        enable_global_cache=ENABLE_PRICING_SCHEMA_CACHE,
+        global_cache=_PRICING_TABLE_COLUMNS_CACHE,
+        global_ttl_seconds=_PRICING_SCHEMA_CACHE_TTL_SECONDS,
+    )
 
 
 def _is_unified_address_serving_requested() -> bool:
@@ -3921,20 +3912,19 @@ async def _load_precomputed_estimated_mode(
     )
 
 
-async def _has_populated_v3_precomputed_estimates(session, year: int) -> bool:
-    """Detect whether the peer_target table contains populated v3.0 precomputed quantiles for year."""
-    if not await _is_table_available(session, QUALITY_PEER_TARGET_TABLE_NAME):
-        return False
-    if "est_rr_point" not in await _table_columns(session, QUALITY_PEER_TARGET_TABLE_NAME):
-        return False
-    exists_res = await session.execute(
-        text(
-            f"SELECT EXISTS (SELECT 1 FROM {PRICING_SCHEMA}.{QUALITY_PEER_TARGET_TABLE_NAME} "
-            f"WHERE year = :year AND est_rr_point IS NOT NULL LIMIT 1)"
-        ),
-        {"year": year},
+def _peer_target_cache_context() -> PeerTargetCacheContext:
+    return PeerTargetCacheContext(
+        PRICING_SCHEMA,
+        QUALITY_PEER_TARGET_TABLE_NAME,
+        _is_table_available,
+        _table_columns,
+        _PRICING_TABLE_COLUMNS_CACHE,
     )
-    return bool(exists_res.scalar())
+
+
+async def _has_populated_v3_precomputed_estimates(session, year: int) -> bool:
+    """Detect whether peer_target contains populated v3 precomputed quantiles for year (with TTL cache)."""
+    return await has_v3_precomputed_estimates_cached(session, year, _peer_target_cache_context())
 
 
 async def _load_estimated_mode_with_fallback(
@@ -3972,21 +3962,27 @@ async def _load_estimated_quality_modes(
     taxonomy_code_override: str | None = None,
     specialty_key_override: str | None = None,
 ) -> dict[str, dict[str, Any] | None]:
-    """Load estimated quality scores via O(1) precomputed peer_target quantiles with legacy fallback."""
+    """Try O(1) precomputed peer_target lookup first, probing v3 existence only on a miss."""
     scores_by_benchmark_mode: dict[str, dict[str, Any] | None] = dict.fromkeys(QUALITY_BENCHMARK_MODE_ORDER)
     candidate_modes = _estimated_benchmark_modes_for_profile(profile, benchmark_mode=benchmark_mode)
     if not candidate_modes:
         return scores_by_benchmark_mode
     identity = _estimated_quality_identity(profile, taxonomy_code_override, specialty_key_override)
-    has_v3_precomputed_estimates = await _has_populated_v3_precomputed_estimates(session, year)
+    is_peer_target_ready_now = await is_peer_target_ready(session, _peer_target_cache_context())
+    if is_peer_target_ready_now:
+        has_precomputed_hit = False
+        for mode in candidate_modes:
+            precomputed = await _load_precomputed_estimated_mode(
+                session, profile=profile, year=year, mode=mode, identity=identity
+            )
+            if precomputed is not None:
+                scores_by_benchmark_mode[mode] = precomputed
+                has_precomputed_hit = True
+        if has_precomputed_hit or await _has_populated_v3_precomputed_estimates(session, year):
+            return scores_by_benchmark_mode
     for mode in candidate_modes:
         scores_by_benchmark_mode[mode] = await _load_estimated_mode_with_fallback(
-            session,
-            profile=profile,
-            year=year,
-            mode=mode,
-            identity=identity,
-            has_v3_precomputed_estimates=has_v3_precomputed_estimates,
+            session, profile=profile, year=year, mode=mode, identity=identity, has_v3_precomputed_estimates=False
         )
     return scores_by_benchmark_mode
 
