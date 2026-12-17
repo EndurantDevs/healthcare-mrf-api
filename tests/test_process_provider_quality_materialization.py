@@ -1,5 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -39,6 +40,38 @@ async def test_load_qpp_rows_parses_real_cms_field_names(monkeypatch, tmp_path):
     assert row["quality_score"] == 91.5
     assert row["cost_score"] == 82.0
     assert row["final_score"] == 88.25
+
+
+@pytest.mark.asyncio
+async def test_load_qpp_rows_reads_accented_text_exactly(monkeypatch, tmp_path):
+    """Accented text in a file longer than one read chunk must not repeat or shift any characters."""
+    source_rows = [
+        {
+            "Clinician_NPI": str(1000000000 + number),
+            "Performance_Year": "2024",
+            "Facility_Name": f"Clínica Señor {number:05d}",
+            "final_MIPS_score": "88.25",
+        }
+        for number in range(10000)
+    ]
+    csv_path = tmp_path / "qpp.csv"
+    csv_path.write_text(
+        ",".join(source_rows[0]) + "\n" + "".join(",".join(row.values()) + "\n" for row in source_rows),
+        encoding="utf-8-sig",
+    )
+    captured_rows: list[dict[str, object]] = []
+
+    async def _capture_push(rows, _cls, **_kwargs):
+        captured_rows.extend(rows)
+
+    monkeypatch.setattr(provider_quality, "_push_objects_with_retry", _capture_push)
+
+    fake_cls = type("QppStage", (), {"__tablename__": "pricing_qpp_provider_stage"})
+    await provider_quality._load_qpp_rows(str(csv_path), fake_cls, 2024, test_mode=False)
+
+    assert [row["raw_json_text"] for row in captured_rows] == [
+        json.dumps(row, ensure_ascii=True, sort_keys=True) for row in source_rows
+    ]
 
 
 @pytest.mark.asyncio

@@ -258,3 +258,38 @@ async def test_main_enqueues_process_data_job(monkeypatch, places_module):
         {"test_mode": True},
         _queue_name=places_module.PLACES_ZCTA_QUEUE_NAME,
     )
+
+
+@pytest.mark.asyncio
+async def test_read_places_rows_reads_accented_text_exactly(places_module, monkeypatch, tmp_path):
+    """Accented measure names in a file longer than one read chunk must not repeat or shift any characters."""
+    source_rows = [(f"{10000 + number}", f"M{number:05d}", f"Prévalence señor {number:05d}") for number in range(10000)]
+    csv_path = tmp_path / "places.csv"
+    csv_path.write_text(
+        "Year,LocationID,MeasureId,Measure,Data_Value\n"
+        + "".join(f"2025,{zcta},{measure_id},{measure},12.5\n" for zcta, measure_id, measure in source_rows),
+        encoding="utf-8-sig",
+    )
+    staged_rows = []
+
+    async def capture_rows(rows, *_args, **_kwargs):
+        staged_rows.extend(rows)
+
+    monkeypatch.setattr(places_module, "push_objects", capture_rows)
+    monkeypatch.setattr(places_module, "raise_if_cancelled", AsyncMock())
+
+    assert await places_module._detect_latest_year(str(csv_path)) == 2025
+    await places_module._read_places_rows(
+        str(csv_path),
+        latest_year=2025,
+        target_cls=object,
+        batch_size=1000,
+        test_mode=False,
+        test_row_limit=0,
+        ctx={},
+        task={},
+    )
+
+    assert [
+        (staged["zcta"], staged["measure_id"], staged["measure_name"], staged["data_value"]) for staged in staged_rows
+    ] == [(zcta, measure_id, measure, 12.5) for zcta, measure_id, measure in source_rows]

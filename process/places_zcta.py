@@ -12,7 +12,7 @@ from pathlib import PurePath
 from typing import Any
 
 from aiocsv import AsyncDictReader
-from aiofile import async_open
+from aiofiles import open as async_text_open
 from arq import create_pool
 
 from db.models import PricingPlacesZcta, db
@@ -147,7 +147,7 @@ def _build_places_record(row: dict[str, Any], latest_year: int) -> dict[str, Any
 async def _detect_latest_year(csv_path: str) -> int:
     latest_year: int | None = None
 
-    async with async_open(csv_path, "r", encoding="utf-8-sig") as handle:
+    async with async_text_open(csv_path, "r", encoding="utf-8-sig", newline="") as handle:
         reader = AsyncDictReader(handle, delimiter=",")
         async for row in reader:
             year = _safe_int(row.get("Year"))
@@ -189,7 +189,7 @@ async def _read_places_rows(
     processed_rows = 0
     accepted_rows = 0
     matched_rows = 0
-    async with async_open(csv_path, "r", encoding="utf-8-sig") as handle:
+    async with async_text_open(csv_path, "r", encoding="utf-8-sig", newline="") as handle:
         reader = AsyncDictReader(handle, delimiter=",")
         async for source_row in reader:
             processed_rows += 1
