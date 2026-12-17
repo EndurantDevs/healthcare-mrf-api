@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Sequence
 
-from sqlalchemy import text
+from sqlalchemy import Result, text
 
 from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg2_candidate_audit_cache import (
@@ -344,6 +344,26 @@ def _validate_pack_geometry(
         raise FinalizerMapError("packed finalizer map pack geometry is inconsistent")
 
 
+def _target_metadata_rows(query: Any) -> Iterable[tuple[bytes, int, str, str, int, int, int]]:
+    """Resolve the column order once for all targets in a pack page."""
+    if isinstance(query, Result):
+        yield from query.columns(
+            "block_hash", "format_version", "object_kind", "codec", "entry_count", "raw_byte_count", "stored_byte_count"
+        )
+        return
+    for row in query:
+        fields = _row_mapping(row)
+        yield (
+            bytes(fields.get("block_hash") or b""),
+            int(fields.get("format_version") or 0),
+            str(fields.get("object_kind") or ""),
+            str(fields.get("codec") or ""),
+            int(fields.get("entry_count") or 0),
+            int(fields.get("raw_byte_count") or 0),
+            int(fields.get("stored_byte_count") or 0),
+        )
+
+
 async def _load_target_metadata(
     session: Any,
     *,
@@ -358,20 +378,12 @@ async def _load_target_metadata(
         {"block_hashes": tuple(sorted(target_hashes))},
     )
     metadata_by_hash: dict[bytes, tuple[str, int, int]] = {}
-    for raw_anchor in anchor_query:
-        anchor_fields = getattr(raw_anchor, "_mapping", None)
-        if anchor_fields is None:
-            anchor_fields = _row_mapping(raw_anchor)
-        block_hash = bytes(anchor_fields.get("block_hash") or b"")
-        codec = str(anchor_fields.get("codec") or "")
-        object_kind = str(anchor_fields.get("object_kind") or "")
-        entry_count = int(anchor_fields.get("entry_count") or 0)
-        raw_byte_count = int(anchor_fields.get("raw_byte_count") or 0)
-        stored_byte_count = int(anchor_fields.get("stored_byte_count") or 0)
+    anchors = _target_metadata_rows(anchor_query)
+    for block_hash, version, object_kind, codec, entry_count, raw_byte_count, stored_byte_count in anchors:
         if (
             block_hash not in target_hashes
             or block_hash in metadata_by_hash
-            or int(anchor_fields.get("format_version") or 0) != PTG2_V3_SHARED_FORMAT_VERSION
+            or version != PTG2_V3_SHARED_FORMAT_VERSION
             or object_kind not in PTG2_V4_FINALIZER_PACKED_OBJECT_KIND_SET
             or codec not in {"none", "zlib"}
             or min(entry_count, raw_byte_count, stored_byte_count) < 0
@@ -379,7 +391,7 @@ async def _load_target_metadata(
         ):
             raise FinalizerMapError("packed finalizer map target CAS metadata is invalid")
         metadata_by_hash[block_hash] = (object_kind, entry_count, raw_byte_count)
-    if set(metadata_by_hash) != target_hashes:
+    if len(metadata_by_hash) != len(target_hashes):
         raise FinalizerMapError("packed finalizer map is missing a durable target anchor")
     return metadata_by_hash
 
@@ -467,7 +479,7 @@ async def load_v4_finalizer_mapping_records(
     normalized_row_limit = int(row_limit)
     if normalized_row_limit < 1:
         raise ValueError("packed finalizer map row limit must be positive")
-    normalized_block_keys = tuple(sorted({int(block_key) for block_key in block_keys}))
+    normalized_block_keys = {int(block_key) for block_key in block_keys}
     has_fragment_filter = fragment_nos is not None
     normalized_fragment_nos = (
         tuple(sorted({int(fragment_no) for fragment_no in fragment_nos})) if fragment_nos is not None else ()

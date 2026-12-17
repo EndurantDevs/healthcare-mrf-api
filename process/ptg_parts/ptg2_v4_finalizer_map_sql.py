@@ -182,12 +182,11 @@ _MAP_PACK_SQL = """
                )
            ) OR (
                NOT :has_fragment_filter
-               AND EXISTS (
-                   SELECT 1
-                     FROM unnest(CAST(:block_keys AS bigint[])) AS wanted_key(block_key)
-                    WHERE wanted_key.block_key
-                          BETWEEN pack.first_block_key AND pack.last_block_key
-               )
+               -- Find the last requested key at or below the inclusive upper bound.
+               -- Bucket zero selects NULL when every requested key is above the pack.
+               AND (CAST(:block_keys AS bigint[]))[
+                     width_bucket(pack.last_block_key, CAST(:block_keys AS bigint[]))
+                   ] >= pack.first_block_key
            )
        )
      ORDER BY pack.pack_no

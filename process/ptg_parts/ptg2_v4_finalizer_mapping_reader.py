@@ -297,7 +297,7 @@ async def load_selected_mapping_rows(
     schema: str,
     snapshot_key: int,
     object_kind: str,
-    block_keys: tuple[int, ...],
+    block_keys: Iterable[int],
     fragment_nos: tuple[int, ...],
     has_fragment_filter: bool,
     row_limit: int,
@@ -308,7 +308,8 @@ async def load_selected_mapping_rows(
         schema=schema,
         snapshot_key=snapshot_key,
         object_kind=object_kind,
-        block_keys=block_keys,
+        # The pack query uses a binary search over the requested keys.
+        block_keys=tuple(sorted(block_keys)),
         fragment_nos=fragment_nos,
         has_fragment_filter=has_fragment_filter,
         row_limit=row_limit,

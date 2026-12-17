@@ -17,10 +17,14 @@ from alembic.operations import Operations
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from process.ptg_parts.ptg2_shared_blocks import SharedBlock
 from process.ptg_parts.ptg2_v4_finalizer_map_sql import _TARGET_ANCHOR_SQL
+from process.ptg_parts.ptg2_v4_finalizer_mapping_reader import load_selected_mapping_rows
 from process.ptg_parts.ptg2_v4_finalizer_maps import (
     PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS,
+    FinalizerMapError,
 )
+from process.ptg_parts.ptg2_v4_snapshot_maps import PTG2_V4_MAP_BLOCK_KIND, encode_v4_snapshot_map_pack
 from tests.ptg2_v4_stale_metadata_postgres_support import (
     postgres_dsn,
     quoted,
@@ -265,6 +269,88 @@ async def test_target_metadata_probes_one_partition_per_hash(monkeypatch):
             scans = list(_block_scans(json.loads(raw)[0]["Plan"]))
             assert sum(scan["Actual Loops"] for scan in scans) == len(hashes)
             assert all(scan["Actual Rows"] == 1 for scan in scans if scan["Actual Loops"])
+
+
+async def _insert_sparse_pack(connection, schema, kind, pack_no, first):
+    """Insert a two-coordinate pack and return its last target hash."""
+    left = SharedBlock(kind, first, 0, 3, "none", 1, bytes([first]))
+    right = SharedBlock(kind, first + 9, 1, 4, "none", 2, bytes([first, 1]))
+    map_payload = encode_v4_snapshot_map_pack(kind, (left.reference(), right.reference()))
+    pack = SharedBlock(PTG2_V4_MAP_BLOCK_KIND, pack_no, 0, 2, "none", len(map_payload), map_payload)
+    await connection.executemany(
+        f"""
+        INSERT INTO {schema}.ptg2_v3_block
+            (block_hash, format_version, object_kind, codec, entry_count,
+             raw_byte_count, stored_byte_count, payload)
+        VALUES ($1, $2, $3, 'none', $4, $5, $5, $6)
+        """,
+        [
+            (
+                block.block_hash,
+                block.format_version,
+                block.object_kind,
+                block.entry_count,
+                block.raw_byte_count,
+                block.payload,
+            )
+            for block in (left, right, pack)
+        ],
+    )
+    await connection.execute(
+        f"""
+        INSERT INTO {schema}.ptg2_v4_finalizer_map_pack
+            (snapshot_key, object_kind, pack_no, first_block_key, first_fragment_no,
+             last_block_key, last_fragment_no, coordinate_count, entry_count, logical_byte_count, map_block_hash)
+        VALUES (1, $1, $2, $3, 0, $4, 1, 2, 7, 3, $5)
+        """,
+        kind,
+        pack_no,
+        first,
+        first + 9,
+        pack.block_hash,
+    )
+    return right.block_hash
+
+
+@pytest.mark.asyncio
+async def test_sparse_pack_selection_validates_all_targets(monkeypatch):
+    """Check boundary selection and reject corruption even in an unrequested coordinate."""
+    async with _database(monkeypatch) as (dsn, schema_name, connection):
+        await _seed_map(connection, schema_name, 1)
+        schema = quoted(schema_name)
+        kind = PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS[0]
+        # The seed pack at key 1 is outside every request and has no decodable payload.
+        await _insert_sparse_pack(connection, schema, kind, pack_no=1, first=10)
+        unrequested_hash = await _insert_sparse_pack(connection, schema, kind, pack_no=2, first=30)
+        engine = create_async_engine(dsn.replace("postgresql://", "postgresql+asyncpg://", 1))
+        try:
+            async with engine.connect() as session:
+
+                async def selected(keys, fragments=None):
+                    matches = await load_selected_mapping_rows(
+                        session,
+                        schema=schema,
+                        snapshot_key=1,
+                        object_kind=kind,
+                        block_keys=keys,
+                        fragment_nos=fragments or (),
+                        has_fragment_filter=fragments is not None,
+                        row_limit=4,
+                    )
+                    return [(match["block_key"], match["mapping_entry_count"]) for match in matches]
+
+                assert await selected((39, 19, 30, 10, 19)) == [(10, 3), (19, 4), (30, 3), (39, 4)]
+                assert await selected((0, 9, 20, 29, 40)) == []
+                assert await selected(()) == []
+                assert await selected((30, 19, 10, 39), (1,)) == [(19, 4), (39, 4)]
+                await connection.execute(
+                    f"UPDATE {schema}.ptg2_v3_block SET stored_byte_count = 0 WHERE block_hash = $1", unrequested_hash
+                )
+                assert await selected((19,)) == [(19, 4)]
+                with pytest.raises(FinalizerMapError, match="target CAS metadata is invalid"):
+                    await selected((30,))
+        finally:
+            await engine.dispose()
 
 
 @pytest.mark.asyncio
