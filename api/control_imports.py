@@ -455,6 +455,7 @@ _SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "payload": "control_wrapped",
         "target_module": "process.places_zcta",
         "target_function": "process_data",
+        "run_shutdown": True,
         "job_prefix": "places_zcta_start",
     },
     "lodes": {
@@ -463,6 +464,7 @@ _SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "payload": "control_wrapped",
         "target_module": "process.lodes",
         "target_function": "process_data",
+        "run_shutdown": True,
     },
     "medicare-enrollment": {
         "queue": "arq:MedicareEnrollment",
@@ -470,6 +472,7 @@ _SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "payload": "control_wrapped",
         "target_module": "process.medicare_enrollment",
         "target_function": "process_data",
+        "run_shutdown": True,
     },
     "cms-doctors": {
         "queue": "arq:CMSDoctors",
@@ -494,6 +497,7 @@ _SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "payload": "control_wrapped",
         "target_module": "process.pharmacy_economics",
         "target_function": "process_data",
+        "run_shutdown": True,
     },
     "provider-enrichment": {
         "queue": "arq:ProviderEnrichment",
