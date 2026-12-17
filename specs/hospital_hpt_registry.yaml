@@ -421,7 +421,7 @@ hospitals:
   name: ADVENTIST HEALTH CLEARLAKE HOSPITAL INC
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
   alias_of: hospital-000120
-  locator_name: ADVENTIST HEALTH CLEARLAKE HOSPITAL
+  locator_name: ADVENTIST HEALTH CLEAR LAKE MEDICAL CENTER
 - hospital_id: hospital-000122
   name: ADVENTIST HEALTH DELANO
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -861,7 +861,6 @@ hospitals:
   name: Ascension All Saints Hospital - Wisconsin Avenue Campus
   cms_hpt_url: https://healthcare.ascension.org/cms-hpt.txt
   locator_name: Ascension All Saints Hospital - Wisconsin Avenue Campus (Ascension All Saints Hospital, Inc.)
-  locator_mrf_url: https://healthcare.ascension.org/-/media/project/ascension/healthcare/price-transparency-files/wi-csv/391264986_ascension-all-saints-hospital-inc_standardcharges.csv
 - hospital_id: hospital-000254
   name: Ascension All Saints Hospital - Wisconsin Avenue Campus (Ascension All Saints Hospital, Inc.)
   cms_hpt_url: https://healthcare.ascension.org/cms-hpt.txt
@@ -869,7 +868,6 @@ hospitals:
   name: Ascension All Saints Hospital- Spring Street Campus
   cms_hpt_url: https://healthcare.ascension.org/cms-hpt.txt
   locator_name: Ascension All Saints Hospital - Spring Street Campus (Ascension All Saints Hospital, Inc.)
-  locator_mrf_url: https://healthcare.ascension.org/-/media/project/ascension/healthcare/price-transparency-files/wi-csv/391264986_ascension-all-saints-hospital-inc_standardcharges.csv
 - hospital_id: hospital-000256
   name: Ascension Columbia St. Mary's Hospital - Milwaukee Campus
   cms_hpt_url: https://healthcare.ascension.org/cms-hpt.txt
@@ -3405,7 +3403,6 @@ hospitals:
   name: Broadlawns Cityville Clinic
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
   locator_name: Broadlawns Medical Center
-  locator_mrf_url: https://files.trueaccess.care/broadlawns/426005830_cityville_standardcharges.csv
 - hospital_id: hospital-000987
   name: Broadlawns Cityville Urgent Care & Family Medicine
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
@@ -3422,7 +3419,6 @@ hospitals:
   name: Broadlawns East University Clinic
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
   locator_name: Broadlawns Medical Center
-  locator_mrf_url: https://files.trueaccess.care/broadlawns/426005830_eastuniversity_standardcharges.csv
 - hospital_id: hospital-000991
   name: Broadlawns East University Urgent Care & Family Medicine
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
@@ -3431,7 +3427,6 @@ hospitals:
   name: Broadlawns Medical Center - Outpatient Clinic
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
   locator_name: Broadlawns Medical Center
-  locator_mrf_url: https://files.trueaccess.care/broadlawns/426005830_broadlawnsclinic_standardcharges.csv
 - hospital_id: hospital-000993
   name: Brodstone Memorial Hospital
   cms_hpt_url: https://brodstone.org/cms-hpt.txt
@@ -5044,7 +5039,6 @@ hospitals:
   name: Coffey County Hospital Main Campus
   cms_hpt_url: https://coffeyhealth.org/cms-hpt.txt
   locator_name: Coffey County Hospital
-  locator_mrf_url: https://coffeyhealth.org/Documents/480860883_Coffey_County_Hospital_Standardcharges.csv
 - hospital_id: hospital-001477
   name: Cogdell Memorial Hospital
   cms_hpt_url: https://cogdellhospital.com/cms-hpt.txt
@@ -5407,7 +5401,6 @@ hospitals:
   name: COQUILLE VALLEY HOSPITAL (CA)
   cms_hpt_url: https://www.cvhospital.org/cms-hpt.txt
   locator_name: Coquille Valley Hospital
-  locator_mrf_url: https://www.cvhospital.org/wp-content/uploads/2026/07/930579541_coquille-valley-hospital_standardcharges.csv
 - hospital_id: hospital-001584
   name: Coral Gables Hospital
   cms_hpt_url: https://coralgableshospital.org/cms-hpt.txt
@@ -7024,7 +7017,6 @@ hospitals:
   name: EphraimMcDowellHealth
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
   locator_name: Ephraim McDowell Regional Medical Center
-  locator_mrf_url: https://emhealth.slicedhealth.io/pricer/61-0510934-1902862824_EphraimMcDowellHealth_standardcharges.CSV
 - hospital_id: hospital-002076
   name: Episcopal Health Services
   cms_hpt_url: https://ehs.org/cms-hpt.txt
@@ -7582,7 +7574,6 @@ hospitals:
   name: Fort Logan Hospital
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
   locator_name: Fort Logan Hospital
-  locator_mrf_url: https://emhealth.slicedhealth.io/pricer/61-1388556-1932254265_EphraimMcDowellHealth_standardcharges.CSV
 - hospital_id: hospital-002242
   name: Fort Loudoun Medical Center
   cms_hpt_url: https://www.covenanthealth.com/cms-hpt.txt
@@ -10834,7 +10825,6 @@ hospitals:
   name: James B Haggin Memorial Hospital
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
   locator_name: James B Haggin Memorial Hospital
-  locator_mrf_url: https://emhealth.slicedhealth.io/pricer/61-0510934-1902862824_EphraimMcDowellHealth_standardcharges.CSV
 - hospital_id: hospital-003198
   name: James Cancer Hospital
   cms_hpt_url: https://wexnermedical.osu.edu/cms-hpt.txt
@@ -16148,7 +16138,6 @@ hospitals:
   name: Ochsner Baptist
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004776
   name: Ochsner Choctaw General Hospital
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
@@ -16159,12 +16148,10 @@ hospitals:
   name: Ochsner Hospital for Orthopedics and Sports Medicine
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004779
   name: OCHSNER LAFAYETTE GENERAL MEDICAL CENTER
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Lafayette General Medical Center (This file encompasses multiple facilities, including Ochsner Lafayette General Medical Center, Ochsner Lafayette General Surgery Hospital & Ochsner Lafayette General Orthopedic Hospital)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720535375_lafayette-general-medical-center-inc-_standardcharges.csv_2026-03-26-182338_dpgv.csv
 - hospital_id: hospital-004780
   name: Ochsner Lafayette General Medical Center (This file encompasses multiple facilities, including Ochsner Lafayette General Medical Center, Ochsner Lafayette General Surgery Hospital & Ochsner Lafayette General Orthopedic Hospital)
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
@@ -16172,12 +16159,10 @@ hospitals:
   name: Ochsner Lafayette General Orthopedic Hospital
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Lafayette General Medical Center (This file encompasses multiple facilities, including Ochsner Lafayette General Medical Center, Ochsner Lafayette General Surgery Hospital & Ochsner Lafayette General Orthopedic Hospital)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720535375_lafayette-general-medical-center-inc-_standardcharges.csv_2026-03-26-182338_dpgv.csv
 - hospital_id: hospital-004782
   name: Ochsner Lafayette General Surgical Hospital
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Lafayette General Medical Center (This file encompasses multiple facilities, including Ochsner Lafayette General Medical Center, Ochsner Lafayette General Surgery Hospital & Ochsner Lafayette General Orthopedic Hospital)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720535375_lafayette-general-medical-center-inc-_standardcharges.csv_2026-03-26-182338_dpgv.csv
 - hospital_id: hospital-004783
   name: Ochsner Laird Hospital
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
@@ -16198,7 +16183,6 @@ hospitals:
   name: OCHSNER MEDICAL CENTER
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004789
   name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
@@ -16215,17 +16199,14 @@ hospitals:
   name: Ochsner Medical Center - West Bank Campus
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004794
   name: OCHSNER MEDICAL CENTER- West Campus
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004795
   name: "Ochsner Medical Complex \x96 Clearview"
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004796
   name: Ochsner Medical Complex - The Grove
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
@@ -16243,7 +16224,6 @@ hospitals:
   name: OCHSNER ST. ANNE GENERAL HOSPITAL
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
   locator_name: Ochsner St. Anne Hospital
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/204670876_ochsner-bayou-llc_standardcharges.csv_2026-03-26-185249_qnyg.csv
 - hospital_id: hospital-004801
   name: Ochsner St. Anne Hospital
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
@@ -18957,7 +18937,7 @@ hospitals:
 - hospital_id: hospital-005625
   name: SAN JOAQUIN COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
-  locator_name: SAN JOAQUIN COMMUNITY HOSPITAL
+  locator_name: ADVENTIST HEALTH BAKERSFIELD MEDICAL CENTER
   alias_of: hospital-005624
 - hospital_id: hospital-005626
   name: San Joaquin General Hospital
@@ -19558,7 +19538,7 @@ hospitals:
   name: SIMI VALLEY HOSPITAL AND HEALTH CARE SERVICES
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
   alias_of: hospital-005798
-  locator_name: SIMI VALLEY HOSPITAL AND HEALTH CARE SERVICES
+  locator_name: ADVENTIST HEALTH SIMI VALLEY MEDICAL CENTER
 - hospital_id: hospital-005798
   name: SIMI VALLEY HOSPITAL AND HEALTH CARE SERVICES
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -22457,7 +22437,7 @@ hospitals:
   name: TWIN CITIES COMMUNITY HOSPITAL INC
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
   alias_of: hospital-006649
-  locator_name: TWIN CITIES COMMUNITY HOSPITAL
+  locator_name: ADVENTIST HEALTH TWIN CITIES MEDICAL CENTER
 - hospital_id: hospital-006651
   name: Twin County Regional Healthcare
   cms_hpt_url: https://www.tcrh.org/cms-hpt.txt
