@@ -263,6 +263,9 @@ def compact_payload_secondary_index_ddl(tables, *, if_not_exists=False):
         '(dataset_id,resource_type COLLATE "C",resource_id COLLATE "C",batch_ordinal,row_ordinal)',
         f"CREATE INDEX {clause}{storage_identifier(tables.aliases + '_npi')} ON {aliases}"
         "(npi_text,dataset_id,resource_type) WHERE resource_type IN('Practitioner','PractitionerRole')",
+        f"CREATE INDEX {clause}{storage_identifier(tables.aliases + '_lu_hash')} ON {aliases}"
+        '(dataset_id,resource_type COLLATE "C",payload_hash,resource_id COLLATE "C",batch_ordinal) '
+        "WHERE left(resource_type,3)='LU:'",
     )
 
 

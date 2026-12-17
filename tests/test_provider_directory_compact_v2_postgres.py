@@ -710,3 +710,160 @@ async def test_v2_shared_index_block_merge_tamper_cases():
                 with pytest.raises(candidate.GenericCandidateError, match="compact_shared_body_changed"):
                     await compact_v2._validate_v2_shared_index(connection, shared_bodies, shared_index, "dataset")
                 await connection.execute("ROLLBACK")
+
+
+def _retry_row_entry(resource_id, payload_hash, window_id, fingerprint, *, resource_type="LU:Organization:pass:1"):
+    """Build one synthetic retry proof observation."""
+    return {
+        "dataset_id": "dataset",
+        "resource_type": resource_type,
+        "resource_id": resource_id,
+        "payload_hash": payload_hash,
+        "payload_json": {"window_id": window_id, "fingerprint": fingerprint},
+        "acquired_resource_sha256": None,
+    }
+
+
+def _retry_test_batches(hash_a, hash_b, hash_c):
+    """Build cutoff, overwrite, same-batch duplicate, non-LU, and post-ordinal batches."""
+    return [
+        [_retry_row_entry("org-cut", hash_a, "w0", "cut")],
+        [
+            _retry_row_entry("org-a1", hash_a, "wa", "fa1"),
+            _retry_row_entry("org-overwritten", hash_a, "wa", "old"),
+            _retry_row_entry("org-same-batch", hash_a, "wa", "first-in-batch"),
+            _retry_row_entry("org-same-batch", hash_b, "wb", "second-in-batch"),
+        ],
+        [
+            _retry_row_entry("org-overwritten", hash_b, "wb", "new"),
+            _retry_row_entry("org-b1", hash_b, "wb", "fb1"),
+            _retry_row_entry("org-a1", hash_a, "wa", "non-lu", resource_type="Organization"),
+        ],
+        [
+            _retry_row_entry("org-future", hash_a, "wa", "future"),
+            _retry_row_entry("org-a1", hash_c, "wc", "future-overwrite"),
+        ],
+    ]
+
+
+def _retry_test_binding_by_field():
+    """Return compact-v2 candidate table metadata matching _v2_storage."""
+    from process import provider_directory_generic_source_storage as storage
+
+    return {
+        "contract": storage.NAMED_COMPACT_CONTRACT,
+        "payload_format": compact.COMPACT_V2_FORMAT,
+        "ordinal": 3,
+        "tables": {
+            "resource_input": {"schema": "compact_v2_test", "name": "resource_input"},
+            "resource_aliases": {"schema": "compact_v2_test", "name": "aliases"},
+            "resource_reference_sets": {"schema": "compact_v2_test", "name": "sets"},
+            "resource_body_blocks": {"schema": "compact_v2_test", "name": "blocks"},
+            "resource_shared_bodies": {"schema": "compact_v2_test", "name": "shared_bodies"},
+            "resource_shared_body_index": {"schema": "compact_v2_test", "name": "shared_body_index"},
+            "resource_reference_tokens": {"schema": "compact_v2_test", "name": "reference_tokens"},
+        },
+    }
+
+
+def _retry_parity_cases(hash_a, hash_b, hash_c):
+    """Return filter combinations and expected ordered (resource_id, payload) pairs."""
+    window_b_pairs = [
+        ("org-b1", {"window_id": "wb", "fingerprint": "fb1"}),
+        ("org-overwritten", {"window_id": "wb", "fingerprint": "new"}),
+        ("org-same-batch", {"window_id": "wb", "fingerprint": "second-in-batch"}),
+    ]
+    return [
+        (hash_a, None, [("org-a1", {"window_id": "wa", "fingerprint": "fa1"})]),
+        (hash_b, None, window_b_pairs),
+        (hash_c, None, []),
+        (hash_b, ["org-b1", "org-a1", "org-b1"], [("org-b1", {"window_id": "wb", "fingerprint": "fb1"})]),
+        (
+            None,
+            ["org-overwritten", "org-same-batch", "org-cut", "org-future", "org-overwritten"],
+            window_b_pairs[1:],
+        ),
+        (None, [], []),
+        (None, None, [("org-a1", {"window_id": "wa", "fingerprint": "fa1"}), *window_b_pairs]),
+    ]
+
+
+async def _assert_retry_index_plans(connection, policy_stub, binding_by_field, hash_a):
+    """Verify PostgreSQL uses aliases_lu_hash and aliases_keys on compact retry queries."""
+    from process import provider_directory_generic_source_adapters as adapters
+
+    async with connection.transaction():
+        await connection.execute("SET LOCAL enable_seqscan = off")
+        hash_query, hash_args = adapters._compact_retry_rows_query(
+            policy_stub,
+            binding_by_field,
+            "dataset",
+            "LU:Organization:pass:1",
+            1,
+            payload_hash=hash_a,
+            resource_ids=None,
+        )
+        plan_json = await connection.fetchval(f"EXPLAIN (FORMAT JSON) {hash_query}", *hash_args)
+        assert "aliases_lu_hash" in plan_json and "aliases_keys" in plan_json
+
+        ids_query, ids_args = adapters._compact_retry_rows_query(
+            policy_stub,
+            binding_by_field,
+            "dataset",
+            "LU:Organization:pass:1",
+            1,
+            payload_hash=None,
+            resource_ids=["org-a1"],
+        )
+        ids_plan_json = await connection.fetchval(f"EXPLAIN (FORMAT JSON) {ids_query}", *ids_args)
+        assert "aliases_keys" in ids_plan_json
+
+
+async def test_compact_v2_retry_rows_parity_and_index_plan():
+    """Verify compact retry-row queries match _ri DISTINCT ON semantics and use partial/key indexes."""
+    from types import SimpleNamespace
+
+    from process import provider_directory_generic_source_adapters as adapters
+
+    hash_a, hash_b, hash_c = "a" * 64, "b" * 64, "c" * 64
+    reference_sql = (
+        'SELECT resource_id,payload_json FROM (SELECT DISTINCT ON (resource_id COLLATE "C") '
+        'resource_id,payload_json,payload_hash FROM "compact_v2_test"."resource_input" '
+        "WHERE resource_type=$1 AND batch_ordinal>$2 AND batch_ordinal<=$5 "
+        'ORDER BY resource_id COLLATE "C",batch_ordinal DESC,row_ordinal DESC) latest '
+        "WHERE ($3::text IS NULL OR payload_hash=$3) AND ($4::text[] IS NULL OR resource_id=ANY($4)) "
+        'ORDER BY resource_id COLLATE "C"'
+    )
+    binding_by_field = _retry_test_binding_by_field()
+    policy_stub = SimpleNamespace(schema="compact_v2_test")
+    async with _v2_storage() as (connection, tables):
+        view_sql = compact.compact_resource_sql(tables, observations=True)
+        await connection.execute(f'CREATE VIEW "compact_v2_test"."resource_input" AS {view_sql}')
+        async with connection.transaction():
+            for batch_ordinal, batch_rows in enumerate(_retry_test_batches(hash_a, hash_b, hash_c), start=1):
+                await compact.append_compact_payload_batch(
+                    connection,
+                    tables,
+                    batch_rows,
+                    dataset_id="dataset",
+                    batch_ordinal=batch_ordinal,
+                    format_id=compact.COMPACT_V2_FORMAT,
+                )
+
+        for payload_hash, resource_ids, expected_pairs in _retry_parity_cases(hash_a, hash_b, hash_c):
+            query, arguments = adapters._compact_retry_rows_query(
+                policy_stub,
+                binding_by_field,
+                "dataset",
+                "LU:Organization:pass:1",
+                1,
+                payload_hash=payload_hash,
+                resource_ids=resource_ids,
+            )
+            actual_rows = await connection.fetch(query, *arguments)
+            ref_rows = await connection.fetch(reference_sql, "LU:Organization:pass:1", 1, payload_hash, resource_ids, 3)
+            actual_pairs = [(entry["resource_id"], json.loads(entry["payload_json"])) for entry in actual_rows]
+            ref_pairs = [(entry["resource_id"], json.loads(entry["payload_json"])) for entry in ref_rows]
+            assert actual_pairs == expected_pairs == ref_pairs
+
+        await _assert_retry_index_plans(connection, policy_stub, binding_by_field, hash_a)

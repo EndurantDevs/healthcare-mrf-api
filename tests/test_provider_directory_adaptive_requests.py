@@ -62,9 +62,9 @@ def start_fetch(source_record, index, base=BASE):
     return asyncio.create_task(importer._fetch_source_json_once(source_record, f"{base}/{index}", timeout=1))
 
 
-@pytest.mark.parametrize(("base", "allowance"), [(BASE, 1), (importer.UHC_PROVIDER_DIRECTORY_BASE, 4)])
-async def test_concurrent_load_failures_share_one_reduction_only_for_optum(monkeypatch, base, allowance):
-    """An old wave cannot successively halve Optum's allowance while its cursors drain."""
+@pytest.mark.parametrize(("base", "allowance"), [(BASE, 4), (importer.UHC_PROVIDER_DIRECTORY_BASE, 4)])
+async def test_concurrent_load_failures_share_one_reduction(monkeypatch, base, allowance):
+    """An old wave cannot successively halve endpoint allowance within the reduction cooldown."""
     network = BlockedRequests(12)
     responses = ((503, {}, None, 0), (504, {}, None, 0), (None, {}, "TimeoutError", 0))
     for index in range(8):
@@ -366,8 +366,8 @@ async def test_only_load_or_timeout_failures_reduce_following_request_admission(
             await finish(tasks)
 
 
-async def test_repeated_throttles_keep_at_least_one_request_slot(monkeypatch):
-    """Success can continue at the floor after more throttles than reductions."""
+async def test_repeated_throttles_keep_at_least_one_request_slot(monkeypatch, source_request_clock):
+    """Success can continue at the floor after sustained throttles beyond cooldown."""
     network = BlockedRequests(7)
     for index in range(5):
         network.results[index] = (429, {}, None, 0)
@@ -377,6 +377,7 @@ async def test_repeated_throttles_keep_at_least_one_request_slot(monkeypatch):
     async with importer._source_http_session_scope(force=True, request_concurrency=8):
         for index in range(5):
             await importer._fetch_source_json_once(shared_source, f"{BASE}/{index}", timeout=1)
+            source_request_clock.now += 15.0
         tasks = [
             asyncio.create_task(importer._fetch_source_json_once(shared_source, f"{BASE}/{index}", timeout=1))
             for index in (5, 6)

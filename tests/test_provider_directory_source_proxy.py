@@ -1415,6 +1415,71 @@ async def test_cigna_and_humana_use_aimd_request_slots_with_recovery(monkeypatch
         importer._SOURCE_HTTP_SESSION.reset(session_token)
 
 
+async def _exercise_adaptive_slot_recovery(slots):
+    """Verify consecutive clean 200 responses wake a waiter and cap recovery at capacity."""
+    woken = asyncio.Event()
+    async with slots:
+        waiter = asyncio.create_task(slots.__aenter__())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        for _ in range(slots.RECOVERY_CLEAN_RESPONSES - 1):
+            await slots.send(importer, lambda: asyncio.sleep(0, result=(200, BUNDLE, None, 50)), None)
+        assert slots.limit == 1 and not waiter.done()
+        await slots.send(importer, lambda: asyncio.sleep(0, result=(200, BUNDLE, None, 50)), None)
+        assert slots.limit == 2
+        await asyncio.wait_for(waiter, timeout=2)
+        woken.set()
+        await slots.__aexit__(None, None, None)
+    assert woken.is_set() and slots.active == 0
+    for _ in range(slots.RECOVERY_CLEAN_RESPONSES * 10):
+        await slots.send(importer, lambda: asyncio.sleep(0, result=(200, BUNDLE, None, 50)), None)
+    assert slots.limit == 8
+
+
+@pytest.mark.asyncio
+async def test_default_adaptive_request_slots_use_cooldown_and_aimd_recovery(monkeypatch):
+    """Default AdaptiveRequestSlots bound burst halving and recover concurrency on clean 200s."""
+    from process import provider_directory_fhir_response as fhir_response
+
+    clock_seconds = [100.0]
+    monkeypatch.setattr(importer.time, "monotonic", lambda: clock_seconds[0])
+    api_base = "https://ordinary.example.test/fhir"
+    source_by_field = {
+        "source_id": "synthetic-ordinary",
+        "canonical_api_base": api_base,
+        "api_base": api_base,
+        "_provider_directory_request_pacing_state": {},
+    }
+    session = SimpleNamespace(connector=SimpleNamespace(limit=16, limit_per_host=8))
+    session_token = importer._SOURCE_HTTP_SESSION.set(session)
+    slots_token = fhir_response.SOURCE_HTTP_REQUEST_SLOTS.set({})
+    try:
+        _pacing, slots, _total = fhir_response._source_response_slots(importer, source_by_field, f"{api_base}/Location")
+        assert type(slots) is fhir_response.AdaptiveRequestSlots
+        assert slots.limit == 8 and slots.capacity == 8
+
+        for _ in range(3):
+            await slots.send(importer, lambda: asyncio.sleep(0, result=(504, None, None, 100)), None)
+        assert slots.limit == 4
+
+        clock_seconds[0] += slots.REDUCTION_COOLDOWN_SECONDS
+        await slots.send(importer, lambda: asyncio.sleep(0, result=(None, None, "TimeoutError", 100)), None)
+        assert slots.limit == 2
+        clock_seconds[0] += slots.REDUCTION_COOLDOWN_SECONDS
+        await slots.send(importer, lambda: asyncio.sleep(0, result=(429, None, None, 100)), None)
+        assert slots.limit == 1
+
+        outcome_by_field = {"resourceType": "OperationOutcome", "issue": [{"severity": "error"}]}
+        for _ in range(slots.RECOVERY_CLEAN_RESPONSES):
+            await slots.send(importer, lambda: asyncio.sleep(0, result=(200, outcome_by_field, None, 50)), None)
+        assert slots.limit == 1
+
+        await _exercise_adaptive_slot_recovery(slots)
+    finally:
+        fhir_response.SOURCE_HTTP_REQUEST_SLOTS.reset(slots_token)
+        importer._SOURCE_HTTP_SESSION.reset(session_token)
+
+
 @pytest.mark.asyncio
 async def test_bcbs_la_proxy_sends_browser_user_agent_and_defers_continuation_403(monkeypatch):
     """Proxied BCBS LA sends browser headers, rotates continuation 403/429, and keeps bare 403 fail-closed."""

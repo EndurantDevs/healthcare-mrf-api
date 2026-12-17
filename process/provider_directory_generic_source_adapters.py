@@ -395,9 +395,69 @@ async def prepare_timestamp_recovery(
     return replace(resume, next_url=next_url, completeness=proof)
 
 
+def _compact_retry_rows_query(policy, binding, dataset_id, resource_type, cutoff, *, payload_hash, resource_ids):
+    """Select latest matching alias rows before reconstructing compact payloads."""
+    from process import provider_directory_compact_payload as compact_payload
+    from process import provider_directory_compact_source_storage as compact_layout
+
+    tables = compact_layout.payload_tables(policy, binding["tables"])
+    aliases = tables.relation("aliases")
+    logical_sql = compact_payload.compact_resource_sql(tables, observations=True, alias_cte="selected")
+    ordinal = binding["ordinal"]
+    if payload_hash is not None:
+        return (
+            "WITH candidate_ids AS MATERIALIZED ("
+            'SELECT DISTINCT a.resource_id COLLATE "C" AS resource_id '
+            f"FROM {aliases} a "
+            'WHERE a.dataset_id=$1 AND a.resource_type COLLATE "C"=$2 '
+            "AND left(a.resource_type,3)='LU:' "
+            "AND a.batch_ordinal>$3 AND a.batch_ordinal<=$4 AND a.payload_hash=$5 "
+            'AND ($6::text[] IS NULL OR a.resource_id COLLATE "C"=ANY($6))'
+            "), selected AS MATERIALIZED ("
+            "SELECT latest.* FROM candidate_ids c "
+            f"CROSS JOIN LATERAL (SELECT a.* FROM {aliases} a "
+            'WHERE a.dataset_id=$1 AND a.resource_type COLLATE "C"=$2 '
+            'AND a.resource_id COLLATE "C"=c.resource_id '
+            "AND a.batch_ordinal>$3 AND a.batch_ordinal<=$4 "
+            "ORDER BY a.batch_ordinal DESC, a.row_ordinal DESC LIMIT 1) latest "
+            "WHERE latest.payload_hash=$5"
+            ") "
+            f"SELECT resource_id,payload_json FROM ({logical_sql}) logical "
+            'ORDER BY resource_id COLLATE "C"',
+            (dataset_id, resource_type, cutoff, ordinal, payload_hash, resource_ids),
+        )
+    if resource_ids is not None:
+        return (
+            'WITH candidate_ids AS (SELECT DISTINCT id COLLATE "C" AS resource_id '
+            "FROM unnest($5::text[]) AS id), "
+            "selected AS MATERIALIZED ("
+            "SELECT latest.* FROM candidate_ids c "
+            f"CROSS JOIN LATERAL (SELECT a.* FROM {aliases} a "
+            'WHERE a.dataset_id=$1 AND a.resource_type COLLATE "C"=$2 '
+            'AND a.resource_id COLLATE "C"=c.resource_id '
+            "AND a.batch_ordinal>$3 AND a.batch_ordinal<=$4 "
+            "ORDER BY a.batch_ordinal DESC, a.row_ordinal DESC LIMIT 1) latest"
+            ") "
+            f"SELECT resource_id,payload_json FROM ({logical_sql}) logical "
+            'ORDER BY resource_id COLLATE "C"',
+            (dataset_id, resource_type, cutoff, ordinal, resource_ids),
+        )
+    return (
+        'WITH selected AS MATERIALIZED (SELECT DISTINCT ON (a.resource_id COLLATE "C") a.* '
+        f"FROM {aliases} a "
+        'WHERE a.dataset_id=$1 AND a.resource_type COLLATE "C"=$2 '
+        "AND a.batch_ordinal>$3 AND a.batch_ordinal<=$4 "
+        'ORDER BY a.resource_id COLLATE "C", a.batch_ordinal DESC, a.row_ordinal DESC) '
+        f"SELECT resource_id,payload_json FROM ({logical_sql}) logical "
+        'ORDER BY resource_id COLLATE "C"',
+        (dataset_id, resource_type, cutoff, ordinal),
+    )
+
+
 async def source_retry_rows(directory, dataset_id, resource_type, *, payload_hash=None, resource_ids=None):
     """Set-based replay over the isolated input; no live/history resource writes."""
     _require(type(resource_type) is str and resource_type.startswith("LU:"), "retry_type_invalid")
+    from process import provider_directory_compact_reader as compact_reader
     from process.provider_directory_generic_source_policy import bound_publisher
 
     async with source_transaction(directory.db):
@@ -412,20 +472,32 @@ async def source_retry_rows(directory, dataset_id, resource_type, *, payload_has
         await _verify_tables(connection, policy, binding)
         resets = binding["resets"]
         cutoff = max(resets.get("*", 0), resets.get(resource_type, 0), resets.get(resource_type.split(":")[1], 0))
-        table = storage_relation(policy.schema, binding["tables"]["resource_input"]["name"])
-        retry_rows = await connection.fetch(
-            f'SELECT resource_id,payload_json FROM (SELECT DISTINCT ON (resource_id COLLATE "C") '
-            f"resource_id,payload_json,payload_hash FROM {table} WHERE resource_type=$1 AND batch_ordinal>$2 "
-            "AND batch_ordinal<=$5 "
-            'ORDER BY resource_id COLLATE "C",batch_ordinal DESC,row_ordinal DESC) latest '
-            "WHERE ($3::text IS NULL OR payload_hash=$3) AND ($4::text[] IS NULL OR resource_id=ANY($4)) "
-            'ORDER BY resource_id COLLATE "C"',
-            resource_type,
-            cutoff,
-            payload_hash,
-            resource_ids,
-            binding["ordinal"],
-        )
+        if compact_reader.is_compact_resource_view(binding, "resource_input"):
+            query, arguments = _compact_retry_rows_query(
+                policy,
+                binding,
+                dataset_id,
+                resource_type,
+                cutoff,
+                payload_hash=payload_hash,
+                resource_ids=resource_ids,
+            )
+            retry_rows = await connection.fetch(query, *arguments)
+        else:
+            table = storage_relation(policy.schema, binding["tables"]["resource_input"]["name"])
+            retry_rows = await connection.fetch(
+                f'SELECT resource_id,payload_json FROM (SELECT DISTINCT ON (resource_id COLLATE "C") '
+                f"resource_id,payload_json,payload_hash FROM {table} WHERE resource_type=$1 AND batch_ordinal>$2 "
+                "AND batch_ordinal<=$5 "
+                'ORDER BY resource_id COLLATE "C",batch_ordinal DESC,row_ordinal DESC) latest '
+                "WHERE ($3::text IS NULL OR payload_hash=$3) AND ($4::text[] IS NULL OR resource_id=ANY($4)) "
+                'ORDER BY resource_id COLLATE "C"',
+                resource_type,
+                cutoff,
+                payload_hash,
+                resource_ids,
+                binding["ordinal"],
+            )
         return [
             {"resource_id": retry_row["resource_id"], "payload_json": _json(retry_row["payload_json"])}
             for retry_row in retry_rows

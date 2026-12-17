@@ -422,6 +422,71 @@ async def test_retry_reader_pins_before_family_lock_and_bounds_committed_batches
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload_hash, resource_ids, expected_fragments",
+    [
+        (
+            "a" * 64,
+            None,
+            (
+                "candidate_ids AS MATERIALIZED",
+                "left(a.resource_type,3)='LU:'",
+                "LATERAL",
+                "LIMIT 1",
+                "latest.payload_hash=$5",
+            ),
+        ),
+        (None, ["id-1", "id-2"], ("unnest($5::text[])", "LATERAL", "LIMIT 1", 'FROM "selected" a')),
+        (None, None, ("selected AS MATERIALIZED", 'DISTINCT ON (a.resource_id COLLATE "C")', 'FROM "selected" a')),
+    ],
+)
+async def test_compact_retry_reader_filters_aliases_before_payload_reconstruction(
+    monkeypatch, payload_hash, resource_ids, expected_fragments
+):
+    """Compact source_retry_rows filters aliases with LATERAL LIMIT 1 before reconstructing JSON."""
+    from process import provider_directory_compact_payload as compact_payload
+
+    async with _loading_count_case(monkeypatch) as case:
+        prefix = "pdgs_" + "1" * 32
+        binding = case.header["candidate_storage_json"]
+        binding["contract"] = storage.NAMED_COMPACT_CONTRACT
+        binding["payload_format"] = compact_payload.COMPACT_V2_FORMAT
+        binding["tables"] = {
+            "resource_input": {"schema": "source_schema", "name": f"{prefix}_ri"},
+            "witness_input": {"schema": "source_schema", "name": f"{prefix}_wi"},
+            "resource_aliases": {"schema": "source_schema", "name": f"{prefix}_ra"},
+            "resource_reference_sets": {"schema": "source_schema", "name": f"{prefix}_rs"},
+            "resource_body_blocks": {"schema": "source_schema", "name": f"{prefix}_rb"},
+            "resource_shared_bodies": {"schema": "source_schema", "name": f"{prefix}_sb"},
+            "resource_shared_body_index": {"schema": "source_schema", "name": f"{prefix}_si"},
+            "resource_reference_tokens": {"schema": "source_schema", "name": f"{prefix}_rt"},
+        }
+        replay_queries = []
+
+        async def replay_fetch(query, *arguments):
+            replay_queries.append((query, arguments))
+            return [{"resource_id": "id-1", "payload_json": {"window_id": "w1"}}]
+
+        case.native.fetch = replay_fetch
+        retry_rows = await adapters.source_retry_rows(
+            case.directory,
+            "dataset",
+            "LU:Organization:pass:1",
+            payload_hash=payload_hash,
+            resource_ids=resource_ids,
+        )
+        assert retry_rows == [{"resource_id": "id-1", "payload_json": {"window_id": "w1"}}]
+        assert len(replay_queries) == 1
+        query, arguments = replay_queries[0]
+        assert f'"source_schema"."{prefix}_ra"' in query
+        assert f'"source_schema"."{prefix}_ri"' not in query
+        assert "a.dataset_id=$1" in query and "a.batch_ordinal>$3 AND a.batch_ordinal<=$4" in query
+        for fragment in expected_fragments:
+            assert fragment in query
+        assert arguments[:4] == ("dataset", "LU:Organization:pass:1", 2, 4)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("limit, expected", [(2, ("first", "second")), (1, ())])
 async def test_organization_reference_reader_pins_capture_and_refuses_truncation(monkeypatch, limit, expected):
     async with _loading_count_case(monkeypatch) as case:
