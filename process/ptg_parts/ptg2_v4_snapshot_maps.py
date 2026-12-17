@@ -486,20 +486,9 @@ def decode_v4_snapshot_map_pack(
         raise ValueError("PTG V4 map pack byte count does not match its header")
     coordinates: list[V4SnapshotMapCoordinate] = []
     previous: tuple[int, int] | None = None
-    offset = _MAP_HEADER.size
-    for _index in range(int(coordinate_count)):
-        block_key, fragment_no, entry_count, block_hash = _MAP_RECORD.unpack_from(
-            raw_payload,
-            offset,
-        )
-        offset += _MAP_RECORD.size
-        coordinate = V4SnapshotMapCoordinate(
-            object_kind=object_kind,
-            block_key=block_key,
-            fragment_no=fragment_no,
-            entry_count=entry_count,
-            block_hash=block_hash,
-        )
+    coordinate_bytes = memoryview(raw_payload)[_MAP_HEADER.size :]
+    for block_key, fragment_no, entry_count, block_hash in _MAP_RECORD.iter_unpack(coordinate_bytes):
+        coordinate = V4SnapshotMapCoordinate(object_kind, block_key, fragment_no, entry_count, block_hash)
         local_coordinate = (coordinate.block_key, coordinate.fragment_no)
         if previous is not None and local_coordinate <= previous:
             raise ValueError("PTG V4 map pack coordinates are not strictly ordered")
