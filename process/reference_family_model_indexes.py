@@ -259,6 +259,7 @@ def _reviewed_index_where(where_clause):
 
     if where_clause not in {
         None,
+        "est_rr_point IS NOT NULL",
         "estimated_gross_margin IS NOT NULL",
         "rx_code_system = 'HP_RX_CODE'",
         "geography_scope = 'zip5'",

@@ -20,6 +20,7 @@ from api.provider_quality_values import (
     provider_class_bucket,
     provider_class_from_bucket,
 )
+from api.reader_metadata_cache import bind_metadata_get, bind_metadata_set
 from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_MIN_STATE_PEER_N,
     PROVIDER_QUALITY_NATIONAL_MIN_PEER_N,
@@ -262,7 +263,10 @@ def _legacy_cost_target_inputs(
 ) -> tuple[float | None, float | None, int, float | None, float] | None:
     """Resolve legacy cost observation and target moments when peer targets lack v3 log sums."""
     legacy_cost = _to_float(observed_by_field.get("legacy_cost_adjusted"))
-    has_v3_cost_metric = _to_float(observed_by_field.get("cost_med_per_bene")) is not None
+    has_v3_cost_metric = (
+        _to_float(observed_by_field.get("cost_allowed_per_day")) is not None
+        or _to_float(observed_by_field.get("cost_med_per_bene")) is not None
+    )
     if (
         observed_by_field.get("has_v3_feature_row")
         or (legacy_cost is None and (has_v3_cost_metric or observed_by_field.get("has_v3_provider_summary")))
@@ -292,9 +296,17 @@ def _evaluate_cost_for_candidate(
     eff_bene_n = _to_float(observed_by_field.get("effective_bene_n")) or _to_float(
         observed_by_field.get("total_beneficiaries")
     )
-    cost_val = _to_float(observed_by_field.get("cost_med_per_bene")) or _to_float(
-        observed_by_field.get("cost_adjusted")
+    cost_per_day_val = _to_float(observed_by_field.get("cost_allowed_per_day"))
+    has_v31_flag = observed_by_field.get("has_v31_cost_day_column")
+    is_v31_cost_day = bool(has_v31_flag) if has_v31_flag is not None else (cost_per_day_val is not None)
+    cost_val = (
+        cost_per_day_val
+        if is_v31_cost_day
+        else (
+            _to_float(observed_by_field.get("cost_med_per_bene")) or _to_float(observed_by_field.get("cost_adjusted"))
+        )
     )
+    cost_measure_id = "cost_allowed_per_day_v3" if is_v31_cost_day else "cost_allowed_per_bene_v3"
     self_log = math.log(cost_val) if (cost_val is not None and cost_val > 0.0) else None
     peer_n_raw = _to_int(payload_lower.get("peer_n_cost"))
     log_sum = _to_float(payload_lower.get("target_log_cost_sum"))
@@ -316,7 +328,9 @@ def _evaluate_cost_for_candidate(
             return []
         cost_val, eff_bene_n, loo_n, loo_mean, tau_sq = legacy_inputs
     cost_measures: list[dict[str, Any]] = []
-    bene_measure = compute_bene_cost_v3(cost_val, eff_bene_n, loo_n, loo_mean, tau_sq, min_peer_n)
+    bene_measure = compute_bene_cost_v3(
+        cost_val, eff_bene_n, loo_n, loo_mean, tau_sq, min_peer_n, measure_id=cost_measure_id
+    )
     if bene_measure is not None:
         cost_measures.append(bene_measure)
         proc_measure = compute_procedure_cost_v3(
@@ -948,7 +962,7 @@ def _fallback_claims_metrics(
     *,
     is_drug_only: bool = False,
 ) -> tuple[float | None, float | None, float | None]:
-    """Compute claims cost/utilization fallback strictly when no v3.0 feature row exists."""
+    """Compute claims cost/utilization fallback strictly when no v3.1 feature row exists."""
     if is_drug_only:
         return None, None, None
     has_v3_summary = _has_v3_provider_summary_cols(provider_by_field)
@@ -980,20 +994,49 @@ def _fallback_claims_metrics(
     return eff_bene_n, cost_per_bene, util_rate
 
 
+def _fallback_cost_per_day(
+    provider_by_field: dict[str, Any],
+    *,
+    is_drug_only: bool = False,
+) -> float | None:
+    if is_drug_only:
+        return None
+    has_v3_summary = _has_v3_provider_summary_cols(provider_by_field)
+    med_allowed = _to_float(provider_by_field.get("med_tot_standardized_amount"))
+    if med_allowed is None:
+        med_allowed = _to_float(provider_by_field.get("med_tot_allowed_amount"))
+    if med_allowed is None and not has_v3_summary:
+        med_allowed = _to_float(provider_by_field.get("total_allowed_amount"))
+    med_srvcs = _to_float(provider_by_field.get("med_tot_srvcs"))
+    if med_srvcs is None and not has_v3_summary:
+        med_srvcs = _to_float(provider_by_field.get("total_services"))
+    if not (med_allowed and med_allowed > 0.0 and med_srvcs and med_srvcs > 0.0):
+        return None
+    cost_per_day = med_allowed / med_srvcs
+    raw_hcc = _to_float(provider_by_field.get("bene_avg_risk_score"))
+    if raw_hcc is not None and raw_hcc > 0.0:
+        hcc_clamped = min(max(raw_hcc, HCC_RISK_MIN), HCC_RISK_MAX)
+        cost_per_day = cost_per_day / (hcc_clamped**HCC_COST_BETA)
+    return cost_per_day
+
+
 def _resolve_observed_claims_metrics(
     provider_by_field: dict[str, Any],
     feature_map: dict[str, Any],
     *,
     is_drug_only: bool = False,
-) -> tuple[float | None, float | None, float | None]:
+) -> tuple[float | None, float | None, float | None, float | None]:
     """Return authoritative feature-table claims metrics or HCC-damped provider fallback metrics."""
     if feature_map:
         return (
             _to_float(feature_map.get("effective_bene_n")),
             _to_float(feature_map.get("cost_med_per_bene")),
+            _to_float(feature_map.get("cost_allowed_per_day")),
             _to_float(feature_map.get("utilization_day_rate")),
         )
-    return _fallback_claims_metrics(provider_by_field, is_drug_only=is_drug_only)
+    eff_bene_n, cost_per_bene, util_rate = _fallback_claims_metrics(provider_by_field, is_drug_only=is_drug_only)
+    cost_per_day = _fallback_cost_per_day(provider_by_field, is_drug_only=is_drug_only)
+    return eff_bene_n, cost_per_bene, cost_per_day, util_rate
 
 
 def _observed_identity_fields(
@@ -1026,6 +1069,7 @@ def _observed_identity_fields(
 _V3_FEATURE_METRIC_COLUMNS = (
     "cost_proc_oe",
     "cost_med_per_bene",
+    "cost_allowed_per_day",
     "cost_matched_allowed_share",
     "cost_matched_service_share",
     "cost_summary_coverage",
@@ -1062,6 +1106,16 @@ def _legacy_observed_claims_fallback(
     )
 
 
+def _apply_v31_cost_day_flag(observed_map: dict[str, Any], has_v31_cost_day: bool) -> dict[str, Any]:
+    observed_map["has_v31_cost_day_column"] = has_v31_cost_day
+    if not has_v31_cost_day:
+        observed_map["cost_allowed_per_day"] = None
+        observed_map["cost_adjusted"] = observed_map.get("cost_med_per_bene")
+    else:
+        observed_map["cost_adjusted"] = observed_map.get("cost_allowed_per_day")
+    return observed_map
+
+
 def _assemble_observed_quality_map(
     request: ObservedQualityRequest,
     provider_by_field: dict[str, Any],
@@ -1074,10 +1128,11 @@ def _assemble_observed_quality_map(
     feature_table_available: bool = False,
 ) -> dict[str, Any]:
     """Assemble the normalized observed-quality dict from feature, claims, QPP, and Rx rows."""
-    effective_bene_n, cost_med_per_bene, utilization_day_rate = _resolve_observed_claims_metrics(
+    effective_bene_n, cost_med_per_bene, cost_allowed_per_day, utilization_day_rate = _resolve_observed_claims_metrics(
         provider_by_field, feature_map, is_drug_only=is_drug_only
     )
     has_v3_feature_metrics = _has_v3_feature_metrics(feature_map)
+    has_v31_cost_day = "cost_allowed_per_day" in feature_map
     legacy_benes, legacy_cost_adjusted, legacy_utilization_adjusted = _legacy_observed_claims_fallback(
         provider_by_field, feature_map, is_drug_only=is_drug_only
     )
@@ -1093,6 +1148,8 @@ def _assemble_observed_quality_map(
         "cost_matched_allowed_share": _to_float(feature_map.get("cost_matched_allowed_share")),
         "cost_matched_service_share": _to_float(feature_map.get("cost_matched_service_share")),
         "cost_med_per_bene": cost_med_per_bene,
+        "cost_allowed_per_day": cost_allowed_per_day,
+        "has_v31_cost_day_column": has_v31_cost_day,
         "has_v3_feature_row": has_v3_feature_metrics,
         "legacy_feature_row": bool(feature_map and not has_v3_feature_metrics),
         "feature_table_available": feature_table_available,
@@ -1104,7 +1161,7 @@ def _assemble_observed_quality_map(
         "total_rx_claims": total_rx_claims,
         "total_rx_beneficiaries": total_rx_beneficiaries,
         "utilization_adjusted": utilization_day_rate,
-        "cost_adjusted": cost_med_per_bene,
+        "cost_adjusted": cost_allowed_per_day if has_v31_cost_day else cost_med_per_bene,
         "qpp_quality_score": qpp_by_field.get("quality_score"),
         "qpp_cost_score": qpp_by_field.get("cost_score"),
         "qpp_final_score": qpp_by_field.get("final_score"),
@@ -1220,31 +1277,74 @@ async def _is_provider_drug_only_in_locations(
     return drug_cnt > 0 and non_drug_cnt == 0
 
 
-async def _load_optional_feature_row(
-    session,
-    request: ObservedQualityRequest,
-    callbacks_by_name: dict[str, Callable[..., Any]],
-) -> tuple[bool, dict[str, Any] | None]:
-    feature_table_available = await callbacks_by_name["is_table_available"](session, request.feature_table)
-    if not feature_table_available:
-        return False, None
+async def _has_v31_cost_day(session, schema: str, feature_table: str, year: int) -> bool:
+    """Return True when feature_table has populated v3.1 per-day costs for year (bind-cached 60s/5s)."""
+    cache_key = f"{schema}.{feature_table}:{year}"
+    has_entry, cached_flag = bind_metadata_get(session, "pricing_v31_cost_day", cache_key)
+    if has_entry:
+        return bool(cached_flag)
     try:
         async with _optional_query_savepoint(session):
-            feature_row = (
-                await session.execute(
-                    text(
-                        f"SELECT * FROM {request.schema}.{request.feature_table} WHERE npi = :npi AND year = :year LIMIT 1"
-                    ),
-                    {"npi": request.npi, "year": request.year},
-                )
-            ).first()
-        return True, (callbacks_by_name["row_to_dict"](feature_row) if feature_row is not None else None)
+            exists_val = await session.execute(
+                text(
+                    f"SELECT EXISTS (SELECT 1 FROM {schema}.{feature_table} "
+                    "WHERE year = :year AND cost_allowed_per_day IS NOT NULL LIMIT 1)"
+                ),
+                {"year": year},
+            )
+            has_populated = bool(exists_val.scalar())
     except sanic.exceptions.ServiceUnavailable:
         raise
     except Exception as error:
         if not _is_missing_schema_object_error(error):
             raise
-        return True, None
+        has_populated = False
+    return bool(
+        bind_metadata_set(
+            session,
+            "pricing_v31_cost_day",
+            cache_key,
+            has_populated,
+            positive_ttl=60.0,
+            negative_ttl=5.0,
+            is_positive=has_populated,
+        )
+    )
+
+
+async def _load_optional_feature_row(
+    session,
+    request: ObservedQualityRequest,
+    callbacks_by_name: dict[str, Callable[..., Any]],
+) -> tuple[bool, dict[str, Any] | None, bool]:
+    feature_table_available = await callbacks_by_name["is_table_available"](session, request.feature_table)
+    if not feature_table_available:
+        return False, None, False
+    try:
+        async with _optional_query_savepoint(session):
+            query_result = await session.execute(
+                text(
+                    f"SELECT * FROM {request.schema}.{request.feature_table} WHERE npi = :npi AND year = :year LIMIT 1"
+                ),
+                {"npi": request.npi, "year": request.year},
+            )
+            keys_fn = getattr(query_result, "keys", None)
+            result_columns = set(keys_fn()) if callable(keys_fn) else set()
+            feature_row = query_result.first()
+        feature_dict = callbacks_by_name["row_to_dict"](feature_row) if feature_row is not None else None
+        if isinstance(feature_dict, dict) and _to_float(feature_dict.get("cost_allowed_per_day")) is not None:
+            has_v31_cost_day = True
+        elif "cost_allowed_per_day" in result_columns:
+            has_v31_cost_day = await _has_v31_cost_day(session, request.schema, request.feature_table, request.year)
+        else:
+            has_v31_cost_day = False
+        return True, feature_dict, has_v31_cost_day
+    except sanic.exceptions.ServiceUnavailable:
+        raise
+    except Exception as error:
+        if not _is_missing_schema_object_error(error):
+            raise
+        return True, None, False
 
 
 async def load_provider_quality_observed_v3(
@@ -1262,7 +1362,9 @@ async def load_provider_quality_observed_v3(
             .where(and_(request.provider_table.c.npi == request.npi, request.provider_table.c.year == request.year))
         )
     ).first()
-    feature_table_available, feature_by_field = await _load_optional_feature_row(session, request, callbacks_by_name)
+    feature_table_available, feature_by_field, has_v31_cost_day = await _load_optional_feature_row(
+        session, request, callbacks_by_name
+    )
     qpp_by_field = await callbacks_by_name["load_qpp_scores"](session, npi=request.npi, year=request.year)
     if (
         provider_row is None
@@ -1278,7 +1380,7 @@ async def load_provider_quality_observed_v3(
         else False
     )
     rx_totals = await callbacks_by_name["load_rx_totals"](session, npi=request.npi, year=request.year)
-    return _assemble_observed_quality_map(
+    observed_map = _assemble_observed_quality_map(
         request,
         provider_by_field,
         feature_by_field or {},
@@ -1288,3 +1390,4 @@ async def load_provider_quality_observed_v3(
         is_drug_only=is_drug_only,
         feature_table_available=feature_table_available,
     )
+    return _apply_v31_cost_day_flag(observed_map, has_v31_cost_day)

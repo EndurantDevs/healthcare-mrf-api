@@ -131,8 +131,40 @@ def _normalize_import_id(raw: str | None) -> str:
     return datetime.datetime.now().strftime("%Y%m%d")
 
 
+_TRAILING_DATE_SUFFIX_RE = re.compile(r"\s*:\s*(\d{4}-\d{2}-\d{2})\s*$")
+
+
 def _normalize_title(raw: str) -> str:
     return " ".join(str(raw or "").strip().lower().split())
+
+
+def _split_dated_title(raw: str) -> tuple[str, datetime.date | None]:
+    text = str(raw or "").strip()
+    match = _TRAILING_DATE_SUFFIX_RE.search(text)
+    if not match:
+        return _normalize_title(text), None
+    parsed_date: datetime.date | None = None
+    try:
+        parsed_date = datetime.date.fromisoformat(match.group(1))
+    except ValueError:
+        parsed_date = None
+    return _normalize_title(text[: match.start()]), parsed_date
+
+
+def _dataset_release_sort_key(
+    dataset_obj: dict[str, Any],
+    distribution: dict[str, Any] | None = None,
+) -> tuple[datetime.date, datetime.datetime, str]:
+    _, title_date = _split_dated_title(str(dataset_obj.get("title") or ""))
+    dist_date = _split_dated_title(str(distribution.get("title") or ""))[1] if distribution else None
+    effective_date = title_date or dist_date or datetime.date.min
+    modified_dt = (
+        (_safe_datetime(distribution.get("modified")) if distribution else None)
+        or _safe_datetime(dataset_obj.get("modified"))
+        or datetime.datetime.min
+    )
+    identifier = str(dataset_obj.get("identifier") or "")
+    return effective_date, modified_dt, identifier
 
 
 def _safe_int(raw: Any, default: int | None = None) -> int | None:
@@ -462,7 +494,7 @@ async def _is_table_available(schema: str, table: str) -> bool:
 
 
 def _match_spec(title: str) -> dict[str, Any] | None:
-    normalized = _normalize_title(title)
+    normalized, _ = _split_dated_title(title)
     for spec in CATALOG_DISCOVERY_SPECS:
         for pattern in spec["title_patterns"]:
             if _normalize_title(pattern) == normalized:
@@ -471,7 +503,7 @@ def _match_spec(title: str) -> dict[str, Any] | None:
 
 
 def _match_ffs_resource_spec(name: str) -> dict[str, Any] | None:
-    normalized = _normalize_title(name)
+    normalized, _ = _split_dated_title(name)
     for spec in FFS_RESOURCE_BUNDLE_SPECS:
         for pattern in spec.get("resource_name_patterns") or ():
             if _normalize_title(pattern) in normalized:
@@ -480,7 +512,7 @@ def _match_ffs_resource_spec(name: str) -> dict[str, Any] | None:
 
 
 def _is_ffs_bundle_dataset_title(title: str) -> bool:
-    normalized = _normalize_title(title)
+    normalized, _ = _split_dated_title(title)
     for pattern in SPEC_BY_KEY["ffs_public"].get("title_patterns") or ():
         if _normalize_title(pattern) == normalized:
             return True
@@ -513,7 +545,7 @@ def _collect_csv_distributions(dataset_obj: dict[str, Any]) -> list[dict[str, An
             continue
         distributions.append(item)
     distributions.sort(
-        key=lambda row: _safe_datetime(row.get("modified")) or datetime.datetime.min,
+        key=lambda row: _dataset_release_sort_key(dataset_obj, row),
         reverse=True,
     )
     return distributions
@@ -528,43 +560,49 @@ class _ProviderEnrichmentDiscovery:
     seen_urls: set[str]
 
 
-def _ffs_bundle_dataset(datasets: list[Any]) -> dict[str, Any] | None:
-    return next(
-        (
-            dataset
-            for dataset in datasets
-            if isinstance(dataset, dict) and _is_ffs_bundle_dataset_title(str(dataset.get("title") or ""))
-        ),
-        None,
-    )
+def _ffs_bundle_datasets(datasets: list[Any]) -> list[dict[str, Any]]:
+    candidates = [
+        dataset
+        for dataset in datasets
+        if isinstance(dataset, dict) and _is_ffs_bundle_dataset_title(str(dataset.get("title") or ""))
+    ]
+    candidates.sort(key=lambda ds: _dataset_release_sort_key(ds), reverse=True)
+    return candidates
 
 
-def _latest_ffs_resource_distribution(
+def _ordered_ffs_resource_distributions(
     ffs_dataset: dict[str, Any],
-) -> tuple[str | None, dict[str, Any] | None]:
-    latest_distribution = None
+) -> list[tuple[str, dict[str, Any]]]:
+    preferred_pairs: list[tuple[str, dict[str, Any]]] = []
+    fallback_pairs: list[tuple[str, dict[str, Any]]] = []
     for distribution in ffs_dataset.get("distribution") or []:
         if not isinstance(distribution, dict):
             continue
-        if _normalize_title(distribution.get("description") or "") != FFS_LATEST_DESCRIPTION:
-            continue
-        latest_distribution = distribution
         resources_api = str(distribution.get("resourcesAPI") or "").strip()
-        if resources_api:
-            return resources_api, distribution
-    return None, latest_distribution
+        if not resources_api:
+            continue
+        if _normalize_title(distribution.get("description") or "") == FFS_LATEST_DESCRIPTION:
+            preferred_pairs.append((resources_api, distribution))
+        else:
+            fallback_pairs.append((resources_api, distribution))
+    return preferred_pairs + fallback_pairs
 
 
-def _append_ffs_bundle_resources(
-    discovery: _ProviderEnrichmentDiscovery,
+def _extract_ffs_bundle_sources(
     ffs_dataset: dict[str, Any],
     latest_distribution: dict[str, Any],
     resources: list[Any],
-) -> set[str]:
-    resource_modified = _safe_datetime(latest_distribution.get("modified"))
+    seen_urls: set[str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    resource_modified = _safe_datetime(latest_distribution.get("modified")) or _safe_datetime(
+        ffs_dataset.get("modified")
+    )
     resource_temporal = _safe_text(latest_distribution.get("temporal"))
     period_start, period_end = _extract_period_bounds(resource_temporal)
-    bundle_hits = set()
+    _, title_date = _split_dated_title(str(ffs_dataset.get("title") or ""))
+    candidate_sources: list[dict[str, Any]] = []
+    bundle_hits: set[str] = set()
+    seen_url_set = set(seen_urls)
     for resource_map in resources:
         if not isinstance(resource_map, dict):
             continue
@@ -577,17 +615,19 @@ def _append_ffs_bundle_resources(
         if not _looks_like_csv_download(download_url):
             continue
         spec = _match_ffs_resource_spec(resource_name)
-        if spec is None or download_url in discovery.seen_urls:
+        if spec is None or download_url in seen_url_set or spec["key"] in bundle_hits:
             continue
         reporting_year = (
             _extract_year(
                 resource_name,
                 latest_distribution.get("title"),
+                ffs_dataset.get("title"),
                 latest_distribution.get("modified"),
             )
+            or (title_date.year if title_date else None)
             or datetime.datetime.utcnow().year
         )
-        discovery.discovered_sources.append(
+        candidate_sources.append(
             {
                 "spec_key": spec["key"],
                 "dataset_title": ffs_dataset.get("title"),
@@ -600,8 +640,26 @@ def _append_ffs_bundle_resources(
                 "reporting_year": reporting_year,
             }
         )
-        discovery.seen_urls.add(download_url)
+        seen_url_set.add(download_url)
         bundle_hits.add(spec["key"])
+    return candidate_sources, bundle_hits
+
+
+def _append_ffs_bundle_resources(
+    discovery: _ProviderEnrichmentDiscovery,
+    ffs_dataset: dict[str, Any],
+    latest_distribution: dict[str, Any],
+    resources: list[Any],
+) -> set[str]:
+    candidate_sources, bundle_hits = _extract_ffs_bundle_sources(
+        ffs_dataset,
+        latest_distribution,
+        resources,
+        discovery.seen_urls,
+    )
+    for source_map in candidate_sources:
+        discovery.discovered_sources.append(source_map)
+        discovery.seen_urls.add(source_map["download_url"])
     return bundle_hits
 
 
@@ -615,28 +673,70 @@ def _assert_ffs_bundle_complete(bundle_hits: set[str]) -> None:
         )
 
 
+async def _fetch_ffs_resources_list(resources_api: str) -> list[Any]:
+    resource_payload = await download_it(resources_api)
+    payload_obj = json.loads(resource_payload)
+    if not isinstance(payload_obj, dict):
+        raise ValueError("FFS resources API payload must be a JSON object.")
+    raw_resources = payload_obj.get("data")
+    if raw_resources is None:
+        return []
+    if isinstance(raw_resources, list):
+        return raw_resources
+    raise ValueError("FFS resources API payload 'data' field must be a list.")
+
+
 async def _discover_ffs_resource_bundle(
     discovery: _ProviderEnrichmentDiscovery,
 ) -> None:
-    ffs_dataset = _ffs_bundle_dataset(discovery.datasets)
-    if ffs_dataset is None:
+    """Discover the newest complete 5-CSV FFS provider-enrollment bundle across dated CMS releases."""
+    ffs_candidates = _ffs_bundle_datasets(discovery.datasets)
+    if not ffs_candidates:
         if STRICT_SOURCE_PRESENCE:
             raise RuntimeError("No FFS provider-enrollment dataset found in CMS catalog.")
         return
-    resources_api, latest_distribution = _latest_ffs_resource_distribution(ffs_dataset)
-    if not resources_api or latest_distribution is None:
+    required_keys = {spec["key"] for spec in FFS_RESOURCE_BUNDLE_SPECS}
+    best_incomplete: tuple[list[dict[str, Any]], set[str]] | None = None
+    has_resources_api = False
+    last_fetch_error: Exception | None = None
+    for ffs_dataset in ffs_candidates:
+        for resources_api, latest_distribution in _ordered_ffs_resource_distributions(ffs_dataset):
+            has_resources_api = True
+            try:
+                resources = await _fetch_ffs_resources_list(resources_api)
+            except Exception as exc:
+                last_fetch_error = exc
+                print(f"[warn] Failed fetching FFS resources API {resources_api}: {exc}")
+                continue
+            candidate_sources, bundle_hits = _extract_ffs_bundle_sources(
+                ffs_dataset,
+                latest_distribution,
+                resources,
+                discovery.seen_urls,
+            )
+            if required_keys.issubset(bundle_hits):
+                for source_map in candidate_sources:
+                    discovery.discovered_sources.append(source_map)
+                    discovery.seen_urls.add(source_map["download_url"])
+                return
+            if best_incomplete is None or len(bundle_hits) > len(best_incomplete[1]):
+                best_incomplete = (candidate_sources, bundle_hits)
+    if not has_resources_api:
         if STRICT_SOURCE_PRESENCE:
             raise RuntimeError("FFS provider-enrollment dataset is missing a latest resources API.")
         return
-    resource_payload = await download_it(resources_api)
-    resources = json.loads(resource_payload).get("data") or []
-    bundle_hits = _append_ffs_bundle_resources(
-        discovery,
-        ffs_dataset,
-        latest_distribution,
-        resources,
-    )
-    _assert_ffs_bundle_complete(bundle_hits)
+    if best_incomplete is not None:
+        candidate_sources, bundle_hits = best_incomplete
+        for source_map in candidate_sources:
+            discovery.discovered_sources.append(source_map)
+            discovery.seen_urls.add(source_map["download_url"])
+        if last_fetch_error is not None and STRICT_SOURCE_PRESENCE:
+            raise last_fetch_error
+        _assert_ffs_bundle_complete(bundle_hits)
+    elif last_fetch_error is not None and STRICT_SOURCE_PRESENCE:
+        raise last_fetch_error
+    else:
+        _assert_ffs_bundle_complete(set())
 
 
 def _provider_enrichment_distribution_limit(test_mode: bool) -> int | None:
@@ -683,32 +783,52 @@ def _catalog_distribution_source(
 
 def _discover_catalog_dataset_sources(
     discovery: _ProviderEnrichmentDiscovery,
-    dataset_map: dict[str, Any],
+    datasets: list[Any],
 ) -> None:
-    dataset_title = str(dataset_map.get("title") or "")
-    if not dataset_title or _is_ffs_bundle_dataset_title(dataset_title):
-        return
-    spec = _match_spec(dataset_title)
-    if spec is None:
-        if _is_provider_enrollment_title(dataset_title):
-            discovery.unmapped_titles.add(dataset_title)
-        return
-    csv_distributions = _collect_csv_distributions(dataset_map)
-    if not csv_distributions and STRICT_SOURCE_PRESENCE:
-        raise RuntimeError(f"Registered provider-enrichment dataset has no CSV distributions: {dataset_title}")
-    limit = _provider_enrichment_distribution_limit(discovery.test_mode)
-    selected_distributions = csv_distributions if limit is None else csv_distributions[:limit]
-    for distribution in selected_distributions:
-        source_map = _catalog_distribution_source(
-            dataset_title,
-            distribution,
-            spec,
-        )
-        download_url = source_map["download_url"]
-        if not download_url or download_url in discovery.seen_urls:
+    candidates_by_spec: dict[
+        str, list[tuple[tuple[datetime.date, datetime.datetime, str], dict[str, Any], dict[str, Any], dict[str, Any]]]
+    ] = {}
+    matched_titles_by_spec: dict[str, list[str]] = {}
+    for dataset_map in datasets:
+        if not isinstance(dataset_map, dict):
             continue
-        discovery.seen_urls.add(download_url)
-        discovery.discovered_sources.append(source_map)
+        dataset_title = str(dataset_map.get("title") or "")
+        if not dataset_title or _is_ffs_bundle_dataset_title(dataset_title):
+            continue
+        spec = _match_spec(dataset_title)
+        if spec is None:
+            if _is_provider_enrollment_title(dataset_title):
+                discovery.unmapped_titles.add(dataset_title)
+            continue
+        spec_key = spec["key"]
+        matched_titles_by_spec.setdefault(spec_key, []).append(dataset_title)
+        for distribution in _collect_csv_distributions(dataset_map):
+            candidates_by_spec.setdefault(spec_key, []).append(
+                (_dataset_release_sort_key(dataset_map, distribution), dataset_map, distribution, spec)
+            )
+    limit = _provider_enrichment_distribution_limit(discovery.test_mode)
+    for spec_key, titles in matched_titles_by_spec.items():
+        candidates = candidates_by_spec.get(spec_key) or []
+        if not candidates:
+            if STRICT_SOURCE_PRESENCE:
+                raise RuntimeError(f"Registered provider-enrichment dataset has no CSV distributions: {titles[0]}")
+            continue
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        added_count = 0
+        for _sort_key, dataset_map, distribution, spec in candidates:
+            if limit is not None and added_count >= limit:
+                break
+            source_map = _catalog_distribution_source(
+                str(dataset_map.get("title") or ""),
+                distribution,
+                spec,
+            )
+            download_url = source_map["download_url"]
+            if not download_url or download_url in discovery.seen_urls:
+                continue
+            discovery.seen_urls.add(download_url)
+            discovery.discovered_sources.append(source_map)
+            added_count += 1
 
 
 def _assert_catalog_sources_present(
@@ -735,9 +855,7 @@ async def _discover_sources(
         seen_urls=set(),
     )
     await _discover_ffs_resource_bundle(discovery)
-    for dataset_map in discovery.datasets:
-        if isinstance(dataset_map, dict):
-            _discover_catalog_dataset_sources(discovery, dataset_map)
+    _discover_catalog_dataset_sources(discovery, discovery.datasets)
     _assert_catalog_sources_present(discovery.discovered_sources)
     discovery.discovered_sources.sort(
         key=lambda source_map: (

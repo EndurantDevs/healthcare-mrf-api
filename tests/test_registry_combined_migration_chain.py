@@ -60,6 +60,7 @@ _COMBINED_MIGRATION_CHAIN = (
     "20261216190000_hospital_price_v3_0_label",
     "20261216220000_restore_ptg_code_uniqueness_and_graph_lookup",
     "20261216230000_provider_quality_v3_inputs",
+    "20261217120000_provider_quality_v31_calibration_and_partial_idx",
 )
 
 

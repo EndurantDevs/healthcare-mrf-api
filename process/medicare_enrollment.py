@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hashlib
+import json
 import logging
 import os
+import random
 import urllib.parse
 from collections import defaultdict
+from email.utils import parsedate_to_datetime
 
 from arq import create_pool
 from sqlalchemy import and_, select
@@ -35,6 +38,14 @@ DEFAULT_MIN_ZIP_ROWS = 5000
 DEFAULT_TEST_ROWS = 2000
 DEFAULT_PAGE_SIZE = 5000
 DEFAULT_MAX_UNMATCHED_COUNTY_RATIO = 0.10
+DEFAULT_HTTP_MAX_ATTEMPTS = 4
+DEFAULT_HTTP_BASE_BACKOFF_SECONDS = 1.0
+DEFAULT_HTTP_MAX_RETRY_AFTER_SECONDS = 30.0
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+_DEFAULT_HTTP_HEADERS = {
+    "User-Agent": "HealthPorta-MedicareEnrollment/1.0",
+    "Accept": "application/json",
+}
 
 
 def _stage_index_name(stage_table: str, index_name: str) -> str:
@@ -104,9 +115,159 @@ async def _ensure_schema_exists(db_schema: str) -> None:
         raise
 
 
+def _build_http_client(aiohttp_module):
+    """Build an aiohttp ClientSession with explicit timeouts and JSON headers when supported."""
+    if hasattr(aiohttp_module, "ClientTimeout"):
+        timeout = aiohttp_module.ClientTimeout(connect=10, sock_read=60, total=90)
+        return aiohttp_module.ClientSession(headers=_DEFAULT_HTTP_HEADERS, timeout=timeout)
+    return aiohttp_module.ClientSession()
+
+
+def _transient_http_errors() -> tuple[type[BaseException], ...]:
+    try:
+        import aiohttp
+    except ImportError:
+        return (TimeoutError, OSError)
+    return (TimeoutError, OSError, aiohttp.ClientError)
+
+
+def _parse_retry_after_seconds(response: object | None) -> float | None:
+    if response is None:
+        return None
+    headers = getattr(response, "headers", None) or {}
+    raw_retry_after = headers.get("Retry-After") or headers.get("retry-after")
+    if raw_retry_after is None:
+        return None
+    text_val = str(raw_retry_after).strip()
+    try:
+        retry_after = float(text_val)
+    except TypeError, ValueError:
+        try:
+            retry_dt = parsedate_to_datetime(text_val)
+        except TypeError, ValueError:
+            return None
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=datetime.UTC)
+        retry_after = (retry_dt - datetime.datetime.now(datetime.UTC)).total_seconds()
+    if retry_after >= 0.0:
+        return min(retry_after, DEFAULT_HTTP_MAX_RETRY_AFTER_SECONDS)
+    return 0.0
+
+
+def _retry_delay_seconds(attempt: int, response: object | None = None) -> float:
+    retry_after = _parse_retry_after_seconds(response)
+    if retry_after is not None:
+        return retry_after
+    base_backoff = float(
+        os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_HTTP_BACKOFF_SECONDS", str(DEFAULT_HTTP_BASE_BACKOFF_SECONDS))
+    )
+    return max(0.0, base_backoff * (2 ** (attempt - 1)) + random.uniform(0.0, 0.25))
+
+
+async def _decode_json_response(response) -> object:
+    text_method = getattr(response, "text", None)
+    if callable(text_method):
+        raw_text = await text_method()
+        if not str(raw_text or "").strip():
+            raise ValueError("empty response body")
+        return json.loads(raw_text)
+    return await response.json(content_type=None)
+
+
+async def _execute_json_attempt(
+    client,
+    url: str,
+    *,
+    context_label: str,
+    expected_type: type,
+    allow_empty_list: bool,
+    empty_error_message: str | None,
+) -> tuple[bool, object, Exception | None, object | None]:
+    async with client.get(url, timeout=60) as response:
+        http_status = getattr(response, "status", 200)
+        if http_status in _RETRYABLE_HTTP_STATUSES:
+            return (
+                False,
+                None,
+                ValueError(f"Medicare Monthly Enrollment API returned HTTP {http_status} ({context_label})"),
+                response,
+            )
+        if http_status != 200:
+            raise ValueError(f"Medicare Monthly Enrollment API returned HTTP {http_status} ({context_label})")
+        decoded_json = await _decode_json_response(response)
+        if not isinstance(decoded_json, expected_type):
+            return (
+                False,
+                None,
+                ValueError(f"Medicare Monthly Enrollment API returned unexpected payload ({context_label})"),
+                None,
+            )
+        if expected_type is list and not decoded_json and not allow_empty_list:
+            return (
+                False,
+                None,
+                ValueError(
+                    empty_error_message or f"Medicare Monthly Enrollment API returned empty list ({context_label})"
+                ),
+                None,
+            )
+        return True, decoded_json, None, None
+
+
+async def _fetch_json_with_retry(
+    client,
+    url: str,
+    *,
+    context_label: str,
+    expected_type: type,
+    allow_empty_list: bool = True,
+    empty_error_message: str | None = None,
+) -> object:
+    """Fetch and validate JSON with bounded jittered retries on transient HTTP/empty-body failures."""
+    max_attempts = max(
+        1,
+        int(os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_HTTP_MAX_ATTEMPTS", str(DEFAULT_HTTP_MAX_ATTEMPTS))),
+    )
+    last_error: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        retry_response = None
+        try:
+            is_ok, decoded_json, attempt_error, retry_response = await _execute_json_attempt(
+                client,
+                url,
+                context_label=context_label,
+                expected_type=expected_type,
+                allow_empty_list=allow_empty_list,
+                empty_error_message=empty_error_message,
+            )
+            if is_ok:
+                return decoded_json
+            last_error = attempt_error
+        except IndexError:
+            if last_error is not None:
+                raise last_error from None
+            raise
+        except (ValueError, json.JSONDecodeError) as exc:
+            if "returned HTTP " in str(exc) and retry_response is None:
+                raise
+            last_error = exc
+        except _transient_http_errors() as exc:
+            last_error = exc
+        if attempt >= max_attempts:
+            break
+        await asyncio.sleep(_retry_delay_seconds(attempt, retry_response))
+    if last_error is not None:
+        raise last_error
+    raise ValueError(f"Medicare Monthly Enrollment request failed ({context_label})")
+
+
 async def _resolve_enrollment_api_url(client) -> str:
-    async with client.get(CMS_DATA_JSON_URL, timeout=60) as response:
-        catalog = await response.json(content_type=None)
+    catalog = await _fetch_json_with_retry(
+        client,
+        CMS_DATA_JSON_URL,
+        context_label="catalog",
+        expected_type=dict,
+    )
 
     for dataset in catalog.get("dataset", []):
         title = str(dataset.get("title", "")).lower()
@@ -152,10 +313,14 @@ async def _resolve_latest_annual_year(client, api_url: str) -> int:
         "filter[BENE_GEO_LVL]": "County",
     }
     query = urllib.parse.urlencode(query_params_by_field)
-    async with client.get(f"{api_url}?{query}", timeout=60) as response:
-        rows = await response.json(content_type=None)
-    if not rows:
-        raise ValueError("No annual county rows returned from Medicare Monthly Enrollment API.")
+    rows = await _fetch_json_with_retry(
+        client,
+        f"{api_url}?{query}",
+        context_label="latest annual year",
+        expected_type=list,
+        allow_empty_list=False,
+        empty_error_message="No annual county rows returned from Medicare Monthly Enrollment API.",
+    )
     year = _to_int(rows[0].get("YEAR"))
     if year <= 0:
         raise ValueError("Could not resolve latest annual YEAR from Medicare Monthly Enrollment API.")
@@ -330,10 +495,14 @@ async def _fetch_county_enrollment(
                 "filter[YEAR]": str(latest_year),
             }
         )
-        async with client.get(f"{api_url}?{query}", timeout=60) as response:
-            if response.status != 200:
-                raise ValueError(f"Medicare Monthly Enrollment API returned HTTP {response.status} at offset {offset}")
-            enrollment_rows = await response.json(content_type=None)
+        enrollment_rows = await _fetch_json_with_retry(
+            client,
+            f"{api_url}?{query}",
+            context_label=f"offset {offset}",
+            expected_type=list,
+            allow_empty_list=offset > 0,
+            empty_error_message=f"Medicare Monthly Enrollment API returned empty first page at offset {offset}",
+        )
         if not enrollment_rows:
             return enrollment_by_county
         for enrollment_row in enrollment_rows:
@@ -419,7 +588,7 @@ async def process_medicare_enrollment_data(ctx, task=None):
 
     import aiohttp
 
-    client = aiohttp.ClientSession()
+    client = _build_http_client(aiohttp)
     try:
         api_url = await _resolve_enrollment_api_url(client)
         latest_year = await _resolve_latest_annual_year(client, api_url)
@@ -519,6 +688,7 @@ async def _validate_medicare_enrollment_stage_counts(
         )
     )
 
+    min_county_rows = int(os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_MIN_COUNTY_ROWS", str(DEFAULT_MIN_COUNTY_ROWS)))
     if context.get("test_mode"):
         logger.info(
             "Medicare Enrollment test mode: county_rows=%d zip_rows=%d unmatched_counties=%d",
@@ -526,10 +696,9 @@ async def _validate_medicare_enrollment_stage_counts(
             zip_stage_rows,
             unmatched_counties,
         )
-    elif county_stage_rows < DEFAULT_MIN_COUNTY_ROWS:
+    elif county_stage_rows < min_county_rows:
         raise RuntimeError(
-            "Medicare Enrollment county stage row count "
-            f"{county_stage_rows} below minimum {DEFAULT_MIN_COUNTY_ROWS}; aborting."
+            f"Medicare Enrollment county stage row count {county_stage_rows} below minimum {min_county_rows}; aborting."
         )
     elif zip_stage_rows < DEFAULT_MIN_ZIP_ROWS:
         raise RuntimeError(

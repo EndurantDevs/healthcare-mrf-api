@@ -40,9 +40,11 @@ from process.provider_quality_parts.scoring_math import (
     COST_OE_TAU_SQ,
     COST_OE_VAR_FLOOR,
     COST_OE_VAR_NUM,
+    COST_PER_DAY_WEIGHT,
     COST_PROC_OE_MIN_ALLOWED_SHARE,
     COST_PROC_OE_MIN_BENES,
     COST_PROC_OE_MIN_SERVICE_SHARE,
+    COST_PROC_OE_WEIGHT,
     DEFAULT_COST_APPROP_CORR,
     HIGH_CONFIDENCE_BAND_MIN,
     HIGH_TIER_RR_MAX,
@@ -57,6 +59,9 @@ from process.provider_quality_parts.scoring_math import (
     QPP_CONFLICT_SPREAD_THRESHOLD,
     QPP_IQR_TO_SD,
     QPP_LOG_CAP,
+    QPP_LOW_VETO_ABS_MAX,
+    QPP_LOW_VETO_MIN_TARGET,
+    QPP_LOW_VETO_REL_RATIO,
     QPP_SCALE_LOG_PER_SD,
     QPP_SD_FLOOR,
     QPP_TAU_SQ,
@@ -251,7 +256,7 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                 {feature_zip_expr} AS zip5,
                 ('class:' || {feature_provider_class_expr})::varchar AS class_bucket,
                 f.cost_proc_oe::float8 AS cost_proc_oe,
-                f.cost_med_per_bene::float8 AS cost_med_per_bene,
+                ({feature_cost_expr})::float8 AS cost_med_per_bene,
                 f.cost_matched_allowed_share::float8 AS cost_matched_allowed_share,
                 f.cost_matched_service_share::float8 AS cost_matched_service_share,
                 f.utilization_day_rate::float8 AS utilization_day_rate,
@@ -269,15 +274,15 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                     ELSE NULL
                 END AS self_log_approp,
                 CASE
-                    WHEN f.cost_med_per_bene IS NOT NULL
-                     AND f.cost_med_per_bene <> 'NaN'::float8
-                     AND f.cost_med_per_bene > 0.0
-                     AND f.cost_med_per_bene < 'Infinity'::float8
+                    WHEN ({feature_cost_expr}) IS NOT NULL
+                     AND ({feature_cost_expr}) <> 'NaN'::float8
+                     AND ({feature_cost_expr}) > 0.0
+                     AND ({feature_cost_expr}) < 'Infinity'::float8
                      AND f.effective_bene_n IS NOT NULL
                      AND f.effective_bene_n <> 'NaN'::float8
                      AND f.effective_bene_n >= {cost_bene_min_benes}
                      AND f.effective_bene_n < 'Infinity'::float8
-                    THEN LN(f.cost_med_per_bene::float8)
+                    THEN LN(({feature_cost_expr})::float8)
                     ELSE NULL
                 END AS self_log_cost,
                 CASE WHEN {qpp_valid_pred} THEN q.quality_score::float8 ELSE NULL END AS qpp_quality_valid,
@@ -483,7 +488,7 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                     ),
                     (
                         c.priority_rank = c.cost_rank AND c.is_cost_eligible,
-                        'cost_allowed_per_bene_v3'::varchar,
+                        '{cost_secondary_measure_id}'::varchar,
                         'cost'::varchar,
                         c.cost_med_per_bene::float8,
                         CASE WHEN c.is_cost_eligible THEN EXP(c.cost_loo_mean)::float8 ELSE NULL END,
@@ -675,6 +680,12 @@ def _phase5_format_params(ctx: dict[str, Any]) -> dict[str, Any]:
     return {
         **ctx,
         **_PHASE5_STATIC_PARAMS,
+        "feature_cost_expr": (
+            "f.cost_allowed_per_day" if ctx.get("feature_has_v31_cost_day") else "f.cost_med_per_bene"
+        ),
+        "cost_secondary_measure_id": (
+            "cost_allowed_per_day_v3" if ctx.get("feature_has_v31_cost_day") else "cost_allowed_per_bene_v3"
+        ),
         "shard_pred": _npi_shard_filter_sql(f"f.{ctx['feature_npi_col']}", use_npi_range=use_range),
         "qpp_attr_col": qpp_attr_col,
         "qpp_spread_col": "COALESCE(q.quality_score_spread, 0.0)::float8"
@@ -698,16 +709,8 @@ def _cohort_sql_phase_5_measure_shard(ctx: dict[str, Any]) -> str:
     return _PHASE5_MEASURE_SQL_TEMPLATE.format(**_phase5_format_params(ctx))
 
 
-def _cohort_sql_phase_6_domain_shard(ctx: dict[str, Any]) -> str:
-    """Aggregate v3.0 domains using window-free GROUP BY with correlated intra-cost variance."""
-    schema = ctx["schema"]
-    measure_table = ctx["measure_table"]
-    domain_table = ctx["domain_table"]
-    use_range = bool(ctx.get("use_npi_range_shard"))
-    shard_pred = _npi_shard_filter_sql("m.npi", use_npi_range=use_range)
-
-    return f"""
-        INSERT INTO {schema}.{domain_table} ({ctx["domain_insert_cols_sql"]})
+_PHASE6_DOMAIN_SQL_TEMPLATE = """
+        INSERT INTO {schema}.{domain_table} ({domain_insert_cols_sql})
         WITH valid_measures AS (
             SELECT
                 m.npi,
@@ -717,7 +720,12 @@ def _cohort_sql_phase_6_domain_shard(ctx: dict[str, Any]) -> str:
                 m.log_risk_ratio::float8 AS log_rr,
                 m.log_variance::float8 AS log_var,
                 COALESCE(m.shrinkage_reliability, 0.0)::float8 AS reliability,
-                COALESCE(m.evidence_n, 1)::float8 AS evidence_n
+                COALESCE(m.evidence_n, 1)::float8 AS evidence_n,
+                CASE
+                    WHEN m.domain = 'cost' AND m.measure_id = 'cost_proc_oe_v3' THEN {cost_proc_oe_weight}
+                    WHEN m.domain = 'cost' THEN {cost_per_day_weight}
+                    ELSE 0.5
+                END::float8 AS raw_weight
             FROM {schema}.{measure_table} m
             WHERE m.year = :year
               AND {shard_pred}
@@ -735,25 +743,52 @@ def _cohort_sql_phase_6_domain_shard(ctx: dict[str, Any]) -> str:
                 benchmark_mode,
                 domain,
                 COUNT(*)::int AS measure_count,
-                AVG(log_rr)::float8 AS log_risk_ratio,
+                CASE
+                    WHEN COUNT(*) = 1 THEN MAX(log_rr)
+                    WHEN SUM(raw_weight) > 0.0 THEN (SUM(raw_weight * log_rr) / SUM(raw_weight))
+                    ELSE AVG(log_rr)
+                END::float8 AS log_risk_ratio,
                 CASE
                     WHEN COUNT(*) = 1 THEN MAX(log_var)
-                    WHEN COUNT(*) = 2 THEN (
-                        0.25 * SUM(log_var)
-                        + 0.5 * CASE WHEN domain = 'cost' THEN {COST_INTRA_DOMAIN_CORR} ELSE 0.0 END
-                              * SQRT(MIN(log_var) * MAX(log_var))
+                    WHEN COUNT(*) = 2 AND SUM(raw_weight) > 0.0 THEN (
+                        (SUM(POWER(raw_weight, 2) * log_var) / POWER(SUM(raw_weight), 2))
+                        + (
+                            GREATEST(0.0, 1.0 - (SUM(POWER(raw_weight, 2)) / POWER(SUM(raw_weight), 2)))
+                            * CASE WHEN domain = 'cost' THEN {cost_intra_domain_corr} ELSE 0.0 END
+                            * SQRT(MIN(log_var) * MAX(log_var))
+                        )
                     )
                     ELSE AVG(log_var)
                 END::float8 AS log_variance,
-                AVG(reliability)::float8 AS shrinkage_reliability,
+                CASE
+                    WHEN COUNT(*) = 1 THEN MAX(reliability)
+                    WHEN SUM(raw_weight) > 0.0 THEN (SUM(raw_weight * reliability) / SUM(raw_weight))
+                    ELSE AVG(reliability)
+                END::float8 AS shrinkage_reliability,
                 MAX(evidence_n)::float8 AS evidence_n
             FROM valid_measures
             GROUP BY npi, year, benchmark_mode, domain
         )
         SELECT
-            {ctx["domain_select_cols_sql"]}
+            {domain_select_cols_sql}
         FROM domain_agg d;
     """
+
+
+def _cohort_sql_phase_6_domain_shard(ctx: dict[str, Any]) -> str:
+    """Aggregate v3.1 domains using window-free GROUP BY with weighted correlated intra-cost variance."""
+    use_range = bool(ctx.get("use_npi_range_shard"))
+    return _PHASE6_DOMAIN_SQL_TEMPLATE.format(
+        schema=ctx["schema"],
+        measure_table=ctx["measure_table"],
+        domain_table=ctx["domain_table"],
+        domain_insert_cols_sql=ctx["domain_insert_cols_sql"],
+        domain_select_cols_sql=ctx["domain_select_cols_sql"],
+        shard_pred=_npi_shard_filter_sql("m.npi", use_npi_range=use_range),
+        cost_proc_oe_weight=COST_PROC_OE_WEIGHT,
+        cost_per_day_weight=COST_PER_DAY_WEIGHT,
+        cost_intra_domain_corr=COST_INTRA_DOMAIN_CORR,
+    )
 
 
 def _phase7_rx_cte_sql(ctx: dict[str, Any], use_range: bool) -> str:
@@ -830,7 +865,9 @@ _PHASE7_COHORT_META_TEMPLATE = """
                 m.npi,
                 m.year,
                 m.benchmark_mode,
-                m.domain
+                m.domain,
+                m.observed::float8 AS obs_val,
+                m.target::float8 AS tgt_val
                 {meta_select_sql},
                 ROW_NUMBER() OVER (
                     PARTITION BY m.npi, m.year, m.benchmark_mode
@@ -850,12 +887,14 @@ _PHASE7_COHORT_META_TEMPLATE = """
             SELECT
                 npi,
                 year,
-                benchmark_mode
+                benchmark_mode,
+                MAX(obs_val) FILTER (WHERE domain = 'effectiveness' AND dom_rn = 1) AS qpp_observed,
+                MAX(tgt_val) FILTER (WHERE domain = 'effectiveness' AND dom_rn = 1) AS qpp_target
                 {meta_pivot_sql}
                 {cov_pivot_sql}
             FROM measure_ranked
             WHERE meta_rn = 1
-               OR (domain IN ('cost', 'appropriateness') AND dom_rn = 1)
+               OR (domain IN ('cost', 'appropriateness', 'effectiveness') AND dom_rn = 1)
             GROUP BY npi, year, benchmark_mode
         ),
         {cov_cte}
@@ -996,6 +1035,8 @@ _PHASE7_SCORE_SQL_TEMPLATE = """
                 dp.var_effect,
                 dp.rel_effect,
                 COALESCE(cc.cov_cost_approp, {default_cost_approp_corr})::float8 AS cov_cost_approp,
+                cm_qpp.qpp_observed,
+                cm_qpp.qpp_target,
                 (
                     CASE WHEN dp.log_rr_cost IS NOT NULL AND dp.var_cost IS NOT NULL THEN {weight_cost} ELSE 0.0 END
                     + CASE WHEN dp.log_rr_approp IS NOT NULL AND dp.var_approp IS NOT NULL THEN {weight_approp} ELSE 0.0 END
@@ -1012,6 +1053,8 @@ _PHASE7_SCORE_SQL_TEMPLATE = """
               ON dp.npi = fg.npi AND dp.year = fg.year AND dp.benchmark_mode = fg.benchmark_mode
             LEFT JOIN cohort_cov cc
               ON cc.npi = fg.npi AND cc.year = fg.year AND cc.benchmark_mode = fg.benchmark_mode
+            LEFT JOIN cohort_meta cm_qpp
+              ON cm_qpp.npi = fg.npi AND cm_qpp.year = fg.year AND cm_qpp.benchmark_mode = fg.benchmark_mode
         ),
         composite_weights AS (
             SELECT
@@ -1138,6 +1181,21 @@ _PHASE7_SCORE_SQL_TEMPLATE = """
                 (m.ci90_low IS NOT NULL AND m.ci90_low > 1.0) AS low_confidence_check,
                 (m.rr_overall IS NOT NULL AND m.rr_overall <= {high_tier_rr_max}) AS high_score_check,
                 (m.ci90_high IS NOT NULL AND m.ci90_high < 1.0) AS high_confidence_check,
+                (
+                    m.has_qpp
+                    AND m.qpp_observed IS NOT NULL
+                    AND m.qpp_target IS NOT NULL
+                    AND m.qpp_observed <> 'NaN'::float8
+                    AND m.qpp_target <> 'NaN'::float8
+                    AND m.qpp_observed >= 0.0
+                    AND (
+                        (m.qpp_observed = 0.0 AND m.qpp_target > 0.0)
+                        OR (
+                            m.qpp_target >= {qpp_low_veto_min_target}
+                            AND m.qpp_observed < LEAST({qpp_low_veto_abs_max}, {qpp_low_veto_rel_ratio} * m.qpp_target)
+                        )
+                    )
+                ) AS low_qpp_veto,
                 CASE
                     WHEN m.confidence_0_100 >= {high_conf_band_min} THEN 'high'
                     WHEN m.confidence_0_100 >= {med_conf_band_min} THEN 'medium'
@@ -1152,7 +1210,7 @@ _PHASE7_SCORE_SQL_TEMPLATE = """
                 CASE
                     WHEN t.rr_overall IS NULL THEN NULL
                     WHEN t.confidence_0_100 >= {min_tier_conf} AND t.low_score_check AND t.low_confidence_check THEN 'low'
-                    WHEN t.confidence_0_100 >= {min_tier_conf} AND t.high_score_check AND t.high_confidence_check THEN 'high'
+                    WHEN t.confidence_0_100 >= {min_tier_conf} AND t.high_score_check AND t.high_confidence_check AND NOT t.low_qpp_veto THEN 'high'
                     ELSE 'acceptable'
                 END::varchar AS final_tier,
                 CASE
@@ -1220,4 +1278,7 @@ def _cohort_sql_phase_7_score_shard(ctx: dict[str, Any]) -> str:
         high_conf_band_min=HIGH_CONFIDENCE_BAND_MIN,
         med_conf_band_min=MEDIUM_CONFIDENCE_BAND_MIN,
         min_tier_conf=MIN_TIER_CONFIDENCE,
+        qpp_low_veto_min_target=QPP_LOW_VETO_MIN_TARGET,
+        qpp_low_veto_abs_max=QPP_LOW_VETO_ABS_MAX,
+        qpp_low_veto_rel_ratio=QPP_LOW_VETO_REL_RATIO,
     )

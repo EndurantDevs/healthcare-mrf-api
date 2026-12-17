@@ -90,15 +90,15 @@ _PROVIDER_WINSOR_TEMP_SQL_TEMPLATE = """
                     ELSE NULL
                 END::float8 AS log_approp,
                 CASE
-                    WHEN f.cost_med_per_bene IS NOT NULL
-                     AND f.cost_med_per_bene <> 'NaN'::float8
-                     AND f.cost_med_per_bene > 0.0
-                     AND f.cost_med_per_bene < 'Infinity'::float8
+                    WHEN ({feature_cost_expr}) IS NOT NULL
+                     AND ({feature_cost_expr}) <> 'NaN'::float8
+                     AND ({feature_cost_expr}) > 0.0
+                     AND ({feature_cost_expr}) < 'Infinity'::float8
                      AND f.effective_bene_n IS NOT NULL
                      AND f.effective_bene_n <> 'NaN'::float8
                      AND f.effective_bene_n >= {cost_bene_min_benes}
                      AND f.effective_bene_n < 'Infinity'::float8
-                    THEN LN(f.cost_med_per_bene::float8)
+                    THEN LN(({feature_cost_expr})::float8)
                     ELSE NULL
                 END::float8 AS log_cost,
                 CASE WHEN {qpp_valid_pred} THEN q.quality_score::float8 ELSE NULL END::float8 AS qpp_quality_valid
@@ -592,6 +592,7 @@ _ZIP_QPP_STATS_TEMP_SQL_TEMPLATE = """
 def _provider_winsor_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
     """Materialize and analyze winsorized provider inputs once for Phase 4."""
     qpp_attr_col = "q.attribution_type" if ctx.get("qpp_has_attribution_cols") else "'unknown'::varchar"
+    feature_cost_expr = "f.cost_allowed_per_day" if ctx.get("feature_has_v31_cost_day") else "f.cost_med_per_bene"
     create_sql = _PROVIDER_WINSOR_TEMP_SQL_TEMPLATE.format(
         schema=ctx["schema"],
         feature_table=ctx["feature_table"],
@@ -603,6 +604,7 @@ def _provider_winsor_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
         feature_taxonomy_expr=ctx["feature_taxonomy_expr"],
         feature_state_expr=ctx["feature_state_expr"],
         feature_zip_expr=ctx["feature_zip_expr"],
+        feature_cost_expr=feature_cost_expr,
         years_filter=_years_filter_sql(ctx, f"f.{ctx['feature_year_col']}"),
         cost_bene_min_benes=COST_BENE_MIN_BENES,
         qpp_valid_pred=_valid_qpp_quality_sql("q.quality_score", qpp_attr_col, "q.final_score"),

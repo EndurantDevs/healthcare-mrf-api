@@ -121,6 +121,7 @@ class PricingProviderQualityFeature(Base, JSONOutputMixin):
     bene_avg_risk_score = Column(Float)
     facility_service_share = Column(Float)
     dual_eligible_share = Column(Float)
+    cost_allowed_per_day = Column(Float)
 
 
 class PricingProviderQualityProcedureLSH(Base, JSONOutputMixin):
@@ -174,7 +175,13 @@ class PricingProviderQualityPeerTarget(Base, JSONOutputMixin):
         "taxonomy_code",
         "procedure_bucket",
     ]
-    __my_additional_indexes__ = []
+    __my_additional_indexes__ = [
+        {
+            "index_elements": ("year",),
+            "name": "pricing_provider_quality_peer_target_est_year_idx",
+            "where": "est_rr_point IS NOT NULL",
+        },
+    ]
 
     year = Column(Integer, nullable=False)
     benchmark_mode = Column(String(32), nullable=False)
