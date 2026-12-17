@@ -1013,17 +1013,50 @@ def _extract_standard_charge_summary(
     }
 
 
-async def _find_service_refs_for_code(
+def _selector_page_refs(decoded: Mapping[str, Any], max_refs: int) -> list[int]:
+    """Validate and extract bounded charge keys from one decoded selector page."""
+    if not decoded.get("found"):
+        return []
+    refs = decoded.get("refs")
+    if not isinstance(refs, (list, tuple)):
+        return []
+    return [
+        int(ref_id)
+        for ref_id in refs[:max_refs]
+        if isinstance(ref_id, int) and not isinstance(ref_id, bool) and ref_id >= 0
+    ]
+
+
+async def _find_charge_keys_for_code(
     session: Any, schema: str, version_id: str, code_type: str, code: str
 ) -> list[int]:
+    """Resolve up to 64 charge keys for one (version_id, code_type, code) from packed data blocks."""
     key_sha256 = bytes(_NATIVE.hospital_price_selector_sha256("code", code_type, code))
+    packed_root = _qt(schema, "hospital_price_packed_root")
+    data_block = _qt(schema, "hospital_price_data_block")
     sel_records = (
         (
             await session.execute(
                 text(
-                    f"SELECT payload, page_index, page_count FROM {_qt(schema, 'hospital_price_selector_page')} "
-                    "WHERE version_id = :vid AND selector_kind = 'code' AND key_sha256 = :k "
-                    "ORDER BY page_index ASC LIMIT 4"
+                    f"WITH selector_format AS ("
+                    f"  SELECT format_version FROM {packed_root} WHERE version_id = :vid"
+                    f"), predecessor AS ("
+                    f"  SELECT block.logical_first, block.parent_sha256, root.format_version "
+                    f"  FROM {data_block} AS block "
+                    f"  CROSS JOIN selector_format AS root "
+                    f"  WHERE block.version_id = :vid AND block.block_kind = 3 "
+                    f"    AND ((root.format_version = 1 AND block.key_sha256 = :k) "
+                    f"      OR (root.format_version = 2 AND block.key_sha256 <= :k)) "
+                    f"  ORDER BY block.key_sha256 DESC, block.logical_first ASC LIMIT 1"
+                    f"), key_owner AS ("
+                    f"  SELECT logical_first FROM predecessor "
+                    f"  WHERE format_version = 1 OR parent_sha256 >= :k"
+                    f") "
+                    f"SELECT block.payload, block.page_index, block.page_count "
+                    f"FROM {data_block} AS block "
+                    f"JOIN key_owner AS owner USING (logical_first) "
+                    f"WHERE block.version_id = :vid AND block.block_kind = 3 "
+                    f"ORDER BY block.secondary_first ASC LIMIT 4"
                 ),
                 {"vid": version_id, "k": key_sha256},
             )
@@ -1031,8 +1064,11 @@ async def _find_service_refs_for_code(
         .mappings()
         .all()
     )
-    service_refs: list[int] = []
+    charge_keys: list[int] = []
     for sel_entry in sel_records:
+        remaining = 64 - len(charge_keys)
+        if remaining <= 0:
+            break
         decoded = await asyncio.to_thread(
             _NATIVE.hospital_price_decode_selector_page,
             bytes(sel_entry["payload"]),
@@ -1040,12 +1076,48 @@ async def _find_service_refs_for_code(
             code_type,
             code,
             [(0, 1 << 32)],
-            64,
+            remaining,
         )
-        service_refs.extend(int(ref_id) for ref_id in (decoded.get("refs") or ()))
-        if len(service_refs) >= 64:
-            break
-    return sorted(set(service_refs))[:64]
+        charge_keys.extend(_selector_page_refs(decoded, remaining))
+    return sorted(set(charge_keys))[:64]
+
+
+def _has_matching_service_code(service_entry: Mapping[str, Any], code_type: str, code: str) -> bool:
+    """Confirm a decoded service entry carries the requested (code_type, code) pair."""
+    return any(
+        isinstance(item, Mapping) and item.get("code_type") == code_type and item.get("code") == code
+        for item in (service_entry.get("codes") or ())
+    )
+
+
+async def _decode_compare_service_block(
+    block_entry: Mapping[str, Any],
+    charge_key_set: set[int],
+) -> list[Mapping[str, Any]]:
+    """Decode matching charges from one packed service block using selective decoding when available."""
+    payload = bytes(block_entry["payload"])
+    if hasattr(_NATIVE, "hospital_price_decode_selected_service_block"):
+        bounds = (
+            int(block_entry["logical_first"]),
+            int(block_entry["logical_count"]),
+            int(block_entry["secondary_first"]),
+            int(block_entry["secondary_count"]),
+        )
+        selected = await asyncio.to_thread(
+            _NATIVE.hospital_price_decode_selected_service_block,
+            payload,
+            bounds,
+            sorted(charge_key_set),
+        )
+        return list(selected or ())
+    decoded_all = await asyncio.to_thread(_NATIVE.hospital_price_decode_service_block, payload)
+    return [
+        {
+            **service_entry,
+            "charges": [chg for chg in (service_entry.get("charges") or ()) if chg.get("charge_key") in charge_key_set],
+        }
+        for service_entry in (decoded_all or ())
+    ]
 
 
 async def _read_version_code_prices(
@@ -1058,36 +1130,46 @@ async def _read_version_code_prices(
     """Decode matching standard charge summary for one (version_id, code_type, code) from packed blocks."""
     if _NATIVE is None or not hasattr(_NATIVE, "hospital_price_selector_sha256"):
         return None
-    unique_refs = await _find_service_refs_for_code(session, schema, version_id, code_type, code)
-    if not unique_refs:
+    charge_keys = await _find_charge_keys_for_code(session, schema, version_id, code_type, code)
+    if not charge_keys:
         return None
+    data_block = _qt(schema, "hospital_price_data_block")
     block_records = (
         (
             await session.execute(
                 text(
-                    f"SELECT first_ordinal, last_ordinal, payload FROM {_qt(schema, 'hospital_price_data_block')} "
-                    "WHERE version_id = :vid AND block_kind = 'service' "
-                    "  AND EXISTS ("
-                    "      SELECT 1 FROM unnest(CAST(:refs AS integer[])) AS ref_id "
-                    "       WHERE ref_id >= first_ordinal AND ref_id <= last_ordinal"
-                    "  ) "
-                    "ORDER BY first_ordinal ASC"
+                    f"WITH selected AS ("
+                    f"  SELECT DISTINCT block.block_ordinal "
+                    f"  FROM unnest(CAST(:charge_keys AS bigint[])) AS wanted(charge_key) "
+                    f"  CROSS JOIN LATERAL ("
+                    f"    SELECT candidate.block_ordinal, candidate.secondary_first, candidate.secondary_count "
+                    f"    FROM {data_block} AS candidate "
+                    f"    WHERE candidate.version_id = :vid AND candidate.block_kind = 1 "
+                    f"      AND candidate.secondary_first <= wanted.charge_key "
+                    f"    ORDER BY candidate.secondary_first DESC LIMIT 1"
+                    f"  ) AS block "
+                    f"  WHERE wanted.charge_key < block.secondary_first + block.secondary_count"
+                    f") "
+                    f"SELECT block.block_ordinal, block.logical_first, block.logical_count, "
+                    f"       block.secondary_first, block.secondary_count, block.payload "
+                    f"FROM selected "
+                    f"JOIN {data_block} AS block "
+                    f"  ON block.version_id = :vid AND block.block_kind = 1 "
+                    f" AND block.block_ordinal = selected.block_ordinal "
+                    f"ORDER BY block.block_ordinal ASC"
                 ),
-                {"vid": version_id, "refs": unique_refs},
+                {"vid": version_id, "charge_keys": charge_keys},
             )
         )
         .mappings()
         .all()
     )
     matched_services: list[Mapping[str, Any]] = []
-    ref_set = set(unique_refs)
+    charge_key_set = set(charge_keys)
     for block_entry in block_records:
-        first_ord = int(block_entry["first_ordinal"])
-        decoded_services = await asyncio.to_thread(
-            _NATIVE.hospital_price_decode_service_block, bytes(block_entry["payload"])
-        )
-        for idx, service_entry in enumerate(decoded_services or ()):
-            if (first_ord + idx) in ref_set:
+        decoded_services = await _decode_compare_service_block(block_entry, charge_key_set)
+        for service_entry in decoded_services:
+            if service_entry.get("charges") and _has_matching_service_code(service_entry, code_type, code):
                 matched_services.append(service_entry)
     return _extract_standard_charge_summary(matched_services)
 
@@ -1123,22 +1205,63 @@ def _parse_compare_params(params: Mapping[str, str]) -> dict[str, Any]:
     }
 
 
+def _compare_selector_exists_sql(schema: str) -> str:
+    """Build correlated EXISTS predicate matching packed code selector blocks for format versions 1 and 2."""
+    packed_root = _qt(schema, "hospital_price_packed_root")
+    data_block = _qt(schema, "hospital_price_data_block")
+    return (
+        f"WHERE EXISTS ("
+        f"  SELECT 1 FROM {packed_root} AS pr "
+        f"  CROSS JOIN LATERAL ("
+        f"    SELECT sp.parent_sha256 FROM {data_block} AS sp "
+        f"    WHERE sp.version_id = pr.version_id AND sp.block_kind = 3 "
+        f"      AND ((pr.format_version = 1 AND sp.key_sha256 = :selector_key) "
+        f"        OR (pr.format_version = 2 AND sp.key_sha256 <= :selector_key)) "
+        f"    ORDER BY sp.key_sha256 DESC, sp.logical_first ASC LIMIT 1"
+        f"  ) AS pred "
+        f"  WHERE pr.version_id = ol.version_id "
+        f"    AND (pr.format_version = 1 OR pred.parent_sha256 >= :selector_key)"
+        f") "
+    )
+
+
+async def _load_compare_outcomes(
+    session: Any,
+    schema: str,
+    ccns: Sequence[str],
+    condition: str | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Load condition-scoped hospital outcome measures for compare candidates."""
+    outcomes_by_ccn: dict[str, list[dict[str, Any]]] = {}
+    if not (ccns and condition):
+        return outcomes_by_ccn
+    measure_records = (
+        (
+            await session.execute(
+                text(
+                    f"SELECT * FROM {_qt(schema, 'cms_care_compare_measure')} "
+                    "WHERE facility_type = 'hospital' AND medicare_ccn = ANY(CAST(:ccns AS varchar[])) "
+                    "  AND condition_group = :condition ORDER BY measure_domain, measure_id"
+                ),
+                {"ccns": list(ccns), "condition": condition},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    for measure_entry in measure_records:
+        outcomes_by_ccn.setdefault(str(measure_entry["medicare_ccn"]), []).append(_serialize_measure(measure_entry))
+    return outcomes_by_ccn
+
+
 async def _load_compare_candidates_and_outcomes(
     session: Any,
     schema: str,
     query_by_name: Mapping[str, Any],
 ) -> tuple[Sequence[Mapping[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Select bounded hospital candidates with packed code selector matches and load relevant outcomes."""
     clauses = ["f.facility_type = 'hospital'", "c.version_id IS NOT NULL"]
-    params_by_name: dict[str, Any] = {}
-    if _NATIVE is not None and hasattr(_NATIVE, "hospital_price_selector_sha256"):
-        selector_key = bytes(
-            _NATIVE.hospital_price_selector_sha256("code", query_by_name["code_type"], query_by_name["code"])
-        )
-        clauses.append(
-            f"EXISTS (SELECT 1 FROM {_qt(schema, 'hospital_price_selector_page')} AS sp "
-            "WHERE sp.version_id = c.version_id AND sp.selector_kind = 'code' AND sp.key_sha256 = :selector_key)"
-        )
-        params_by_name["selector_key"] = selector_key
+    params_by_name: dict[str, Any] = {"max_candidates": min(200, max(int(query_by_name["limit"]) * 4, 80))}
     for key, clause in (
         ("state", "f.state = :state"),
         ("zip5", "f.zip_code = :zip5"),
@@ -1147,37 +1270,35 @@ async def _load_compare_candidates_and_outcomes(
         if query_by_name[key] is not None:
             clauses.append(clause)
             params_by_name[key] = query_by_name[key]
+    selector_where = ""
+    if _NATIVE is not None and hasattr(_NATIVE, "hospital_price_selector_sha256"):
+        params_by_name["selector_key"] = bytes(
+            _NATIVE.hospital_price_selector_sha256("code", query_by_name["code_type"], query_by_name["code"])
+        )
+        selector_where = _compare_selector_exists_sql(schema)
     sql = (
-        f"SELECT DISTINCT ON (f.medicare_ccn) "
-        f"       f.*, l.hospital_id, l.match_method, l.match_confidence, "
-        f"       c.version_id, c.service_count, c.charge_count, c.payer_charge_count, c.last_success_at "
-        f"FROM {_qt(schema, 'cms_care_compare_hospital_price_link')} AS l "
-        f"JOIN {_qt(schema, 'cms_care_compare_facility')} AS f "
-        f"  ON f.facility_type = l.facility_type AND f.medicare_ccn = l.medicare_ccn "
-        f"JOIN {_qt(schema, 'hospital_price_current')} AS c ON c.hospital_id = l.hospital_id "
-        f"WHERE {' AND '.join(clauses)} "
-        "ORDER BY f.medicare_ccn, l.is_primary DESC, l.match_confidence DESC, c.last_success_at DESC NULLS LAST"
+        f"WITH ordered_links AS MATERIALIZED ("
+        f"  SELECT f.*, l.hospital_id, l.match_method, l.match_confidence, l.is_primary, "
+        f"         c.version_id, c.service_count, c.charge_count, c.payer_charge_count, c.last_success_at "
+        f"  FROM {_qt(schema, 'cms_care_compare_hospital_price_link')} AS l "
+        f"  JOIN {_qt(schema, 'cms_care_compare_facility')} AS f "
+        f"    ON f.facility_type = l.facility_type AND f.medicare_ccn = l.medicare_ccn "
+        f"  JOIN {_qt(schema, 'hospital_price_current')} AS c ON c.hospital_id = l.hospital_id "
+        f"  WHERE {' AND '.join(clauses)} "
+        f"  ORDER BY f.overall_star_rating DESC NULLS LAST, f.medicare_ccn ASC, "
+        f"           l.is_primary DESC, l.match_confidence DESC, c.last_success_at DESC NULLS LAST"
+        f") "
+        f"SELECT DISTINCT ON (ol.overall_star_rating, ol.medicare_ccn) ol.* "
+        f"FROM ordered_links AS ol "
+        f"{selector_where}"
+        f"ORDER BY ol.overall_star_rating DESC NULLS LAST, ol.medicare_ccn ASC, "
+        f"         ol.is_primary DESC, ol.match_confidence DESC, ol.last_success_at DESC NULLS LAST "
+        f"LIMIT :max_candidates"
     )
     candidates = (await session.execute(text(sql), params_by_name)).mappings().all()
-    ccns = [str(cand["medicare_ccn"]) for cand in candidates]
-    outcomes_by_ccn: dict[str, list[dict[str, Any]]] = {}
-    if ccns and query_by_name["condition"]:
-        measure_records = (
-            (
-                await session.execute(
-                    text(
-                        f"SELECT * FROM {_qt(schema, 'cms_care_compare_measure')} "
-                        "WHERE facility_type = 'hospital' AND medicare_ccn = ANY(CAST(:ccns AS varchar[])) "
-                        "  AND condition_group = :condition ORDER BY measure_domain, measure_id"
-                    ),
-                    {"ccns": ccns, "condition": query_by_name["condition"]},
-                )
-            )
-            .mappings()
-            .all()
-        )
-        for measure_entry in measure_records:
-            outcomes_by_ccn.setdefault(str(measure_entry["medicare_ccn"]), []).append(_serialize_measure(measure_entry))
+    outcomes_by_ccn = await _load_compare_outcomes(
+        session, schema, [str(cand["medicare_ccn"]) for cand in candidates], query_by_name["condition"]
+    )
     return (candidates, outcomes_by_ccn)
 
 
@@ -1287,15 +1408,20 @@ async def compare_hospital_prices_and_quality(
     if not (
         await _has_table(session, schema, "cms_care_compare_hospital_price_link")
         and await _has_table(session, schema, "hospital_price_current")
+        and await _has_table(session, schema, "hospital_price_packed_root")
+        and await _has_table(session, schema, "hospital_price_data_block")
     ):
         raise CareCompareUnavailableError("Hospital price linkage tables are unavailable")
 
     candidates, outcomes_by_ccn = await _load_compare_candidates_and_outcomes(session, schema, query_by_name)
     compared_entries: list[dict[str, Any]] = []
     for cand in candidates:
-        price_summary = await _read_version_code_prices(
-            session, schema, str(cand["version_id"]), query_by_name["code_type"], query_by_name["code"]
-        )
+        try:
+            price_summary = await _read_version_code_prices(
+                session, schema, str(cand["version_id"]), query_by_name["code_type"], query_by_name["code"]
+            )
+        except ValueError, RuntimeError:
+            continue
         if price_summary is None:
             continue
         compared_entries.append(
