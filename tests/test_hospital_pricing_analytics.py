@@ -1134,3 +1134,79 @@ def test_openapi_documents_all_hospital_pricing_analytics_routes_and_schemas():
         "HospitalPricingAnalyticsRefreshResponse",
     ):
         assert schemas[schema_name]["additionalProperties"] is False
+
+
+def _chunked_service_block_fixture():
+    service_blocks = [
+        {
+            "version_id": "v1",
+            "block_ordinal": 0,
+            "logical_first": 0,
+            "logical_count": 1,
+            "secondary_first": 10,
+            "secondary_count": 5,
+            "payload": b"blk0",
+        }
+    ]
+    fake_native = SimpleNamespace(
+        hospital_price_decode_selected_service_block=lambda _raw, _bounds, keys: [
+            {
+                "codes": [{"code_type": "CPT", "code": "70553"}],
+                "charges": [
+                    {
+                        "charge_key": ck,
+                        "setting": "outpatient",
+                        "billing_class": "facility",
+                        "modifier_codes": [],
+                        "gross_charge": str(1000 + ck * 100),
+                        "discounted_cash": str(500 + ck * 50),
+                        "additional_generic_notes": "trimmed",
+                    }
+                    for ck in keys
+                ],
+            }
+        ]
+    )
+    return service_blocks, fake_native
+
+
+def test_chunked_collect_matches_single_shot_across_shared_block():
+    """Verify chunked service-block decoding matches single-shot extraction and releases buffers."""
+    service_blocks, fake_native = _chunked_service_block_fixture()
+    charge_keys_by_ver_code = {"v1": {("CPT", "70553"): {10, 11, 12, 13}}}
+    proc = catalog.CURATED_PROCEDURE_BY_KEY[("CPT", "70553")]
+    single_shot = benchmarks._extract_batch_observations(
+        fake_native, service_blocks, charge_keys_by_ver_code, {("CPT", "70553"): proc}
+    )
+
+    chunked_by_ver_code: dict[tuple[str, tuple[str, str]], list[dict[str, object]]] = {}
+    first_blocks = list(service_blocks)
+    benchmarks._collect_chunk_charges(
+        fake_native,
+        first_blocks,
+        charge_keys_by_ver_code,
+        chunked_by_ver_code,
+        chunk_pairs=[("v1", 10), ("v1", 11)],
+        clear_blocks=True,
+    )
+    second_blocks = list(service_blocks)
+    benchmarks._collect_chunk_charges(
+        fake_native,
+        second_blocks,
+        charge_keys_by_ver_code,
+        chunked_by_ver_code,
+        chunk_pairs=[("v1", 12), ("v1", 13)],
+        clear_blocks=True,
+    )
+    assert first_blocks == [] and second_blocks == []
+    assert [chg["charge_key"] for chg in chunked_by_ver_code[("v1", ("CPT", "70553"))]] == [10, 11, 12, 13]
+    assert all("additional_generic_notes" not in chg for chg in chunked_by_ver_code[("v1", ("CPT", "70553"))])
+    keys_by_ver_code = {"v1": {("CPT", "70553"): {10, 11, 12, 13}}}
+    chunked_obs = benchmarks._select_batch_observations(
+        chunked_by_ver_code,
+        {("CPT", "70553"): proc},
+        clear_input=True,
+        charge_keys_by_ver_code=keys_by_ver_code,
+    )
+    assert chunked_by_ver_code == {} and keys_by_ver_code == {}
+    assert chunked_obs == single_shot
