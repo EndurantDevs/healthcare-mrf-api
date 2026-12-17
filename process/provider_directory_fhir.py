@@ -70207,7 +70207,7 @@ async def _address_overlay_stage_catalog_rows(schema: str) -> list[Any]:
           FROM pg_catalog.pg_class AS cls
           JOIN pg_catalog.pg_namespace AS ns ON ns.oid = cls.relnamespace
          WHERE ns.nspname = :schema_name
-           AND cls.relkind IN ('r', 'p')
+           AND cls.relkind IN ('r', 'p') AND NOT cls.relispartition
            AND cls.relname LIKE :stage_name_pattern ESCAPE '\\'
          ORDER BY cls.relname
          LIMIT :cleanup_limit;
