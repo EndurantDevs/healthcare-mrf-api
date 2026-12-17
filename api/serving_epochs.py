@@ -37,6 +37,7 @@ SERVING_EPOCH_DOMAINS: tuple[str, ...] = (
     "site_intelligence",
     "fhir_formulary",
     "hospital_prices",
+    "hospital_pricing_analytics",
     "pharmacies",
     "geo",
     "codes",
@@ -115,6 +116,7 @@ _REQUIRED_KEYS_BY_DOMAIN: Mapping[str, frozenset[str]] = {
     "quality": frozenset({"ref_family", "import_run"}),
     "fhir_formulary": frozenset({"fhir_formulary"}),
     "hospital_prices": frozenset({"hospital_prices", "hospital_price_attempts"}),
+    "hospital_pricing_analytics": frozenset({"hospital_pricing_analytics"}),
     "codes": frozenset(
         {"writer_generations", "code_sets_gen", "ms_drg_gen", "clinical_area", "ref_family", "import_run"}
     ),
@@ -247,6 +249,7 @@ def _candidate_relations(
         "fhir_formulary": _qualified(db_schema, "fhir_formulary_current"),
         "hospital_prices": _qualified(db_schema, "hospital_price_current"),
         "hospital_price_attempts": _qualified(db_schema, "hospital_price_import_attempt"),
+        "hospital_pricing_analytics": _qualified(db_schema, "hospital_pricing_report_summary"),
         "partd_snapshot": _qualified(db_schema, "partd_formulary_snapshot_v2"),
         "license_snapshot": _qualified(db_schema, "pharmacy_license_snapshot_v1"),
         "code_sets_gen": _qualified(db_schema, "code_sets_result_generation"),
@@ -354,6 +357,9 @@ _SUBQUERY_TEMPLATES: Mapping[str, str] = {
         f"{_utc_ts('max(started_at)')}, {_utc_ts('max(finished_at)')}, "
         "coalesce(max(error_code), '')"
         ")::text FROM {rel}"
+    ),
+    "hospital_pricing_analytics": (
+        f"SELECT jsonb_build_array(count(*), {_utc_ts('max(updated_at)')})::text FROM {{rel}}"
     ),
     "partd_snapshot": (
         "SELECT coalesce(jsonb_agg("
@@ -550,6 +556,11 @@ def _digest(domain: str, payload: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+def hospital_pricing_analytics_epoch_digest(report_count: int, max_updated_at_utc: str | None) -> str:
+    """Return the canonical 16-hex serving-epoch digest for hospital_pricing_analytics."""
+    return _digest("hospital_pricing_analytics", {"reports": [int(report_count), max_updated_at_utc]})
+
+
 def _base_domain_epochs(decoded_by_key: Mapping[str, Any], ref_families: Any, import_runs: Any) -> dict[str, str]:
     """Hash each base read domain with its independently swappable source generations."""
     payload_by_domain = {
@@ -590,6 +601,9 @@ def _base_domain_epochs(decoded_by_key: Mapping[str, Any], ref_families: Any, im
         "hospital_prices": {
             "current": decoded_by_key.get("hospital_prices"),
             "attempts": decoded_by_key.get("hospital_price_attempts"),
+        },
+        "hospital_pricing_analytics": {
+            "reports": decoded_by_key.get("hospital_pricing_analytics"),
         },
         "codes": {
             "code_sets": decoded_by_key.get("code_sets_gen"),

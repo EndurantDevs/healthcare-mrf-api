@@ -149,6 +149,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261216220000_restore_ptg_code_uniqueness_and_graph_lookup",
     "20261216230000_provider_quality_v3_inputs",
     "20261217120000_provider_quality_v31_calibration_and_partial_idx",
+    "20261217130000_hospital_pricing_analytics_summary",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

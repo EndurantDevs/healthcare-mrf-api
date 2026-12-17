@@ -19,6 +19,7 @@ from db.models.formulary_fhir_admission import *
 from db.models.hospital_price import *
 from db.models.hospital_price_facts import *
 from db.models.hospital_price_header import *
+from db.models.hospital_pricing_analytics import *
 from db.models.manual_directory_registry import *
 from db.models.network_membership_draft import *
 from db.models.network_registry import *

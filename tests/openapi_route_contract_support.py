@@ -216,6 +216,11 @@ ROUTE_QUERY_PARAM_ADDITIONS = {
         "plan_name",
         "version_id",
     },
+    ("get", "/hospital-prices/analytics/procedures"): {
+        "code",
+        "code_type",
+        "state",
+    },
     # The shared specialty-filter helper parses these outside the decorated
     # group-plan route's AST.
     ("get", "/pricing/group-plan-providers"): {
