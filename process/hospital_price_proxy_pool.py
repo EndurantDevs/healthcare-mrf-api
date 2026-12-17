@@ -69,9 +69,12 @@ def extract_retry_after_seconds(error: BaseException) -> float | None:
     if isinstance(direct_retry_after, (int, float)) and direct_retry_after >= 0:
         return float(direct_retry_after)
     headers = getattr(error, "headers", None)
-    if headers is None:
+    if headers is None or not hasattr(headers, "items"):
         return None
-    return parse_retry_after_seconds(headers.get("Retry-After"))
+    for header_name, header_value in headers.items():
+        if str(header_name).lower() == "retry-after":
+            return parse_retry_after_seconds(header_value)
+    return None
 
 
 def normalized_request_hostname(url: str) -> str:

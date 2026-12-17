@@ -112,9 +112,8 @@ def is_challenge_response(exc: BaseException) -> bool:
         headers = getattr(exc, "headers")
     else:
         return False
-    for header_name in _CHALLENGE_HEADERS:
-        header_value = str(headers.get(header_name) or "").strip().lower()
-        if "challenge" in header_value:
+    for header_name, header_value in headers.items():
+        if str(header_name).lower() in _CHALLENGE_HEADERS and "challenge" in str(header_value or "").strip().lower():
             return True
     return False
 
