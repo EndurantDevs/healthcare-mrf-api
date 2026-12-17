@@ -288,6 +288,17 @@ async def _seed_synthetic_cohort(session, schema: str, raw_qpp_table: str) -> No
     )
 
 
+async def _exec_phase_sql(db_facade: _AsyncDbFacade, sql_or_stmts, **params) -> list[int | None]:
+    """Execute one SQL string or transactional statement tuple matching production shard execution."""
+    statements = (sql_or_stmts,) if isinstance(sql_or_stmts, str) else tuple(sql_or_stmts)
+    counts: list[int | None] = []
+    async with db_facade.transaction():
+        for statement in statements:
+            if statement:
+                counts.append(await db_facade.status(statement, **params))
+    return counts
+
+
 async def _run_full_v3_sql_pipeline(
     db_facade: _AsyncDbFacade, classes: dict[str, type], schema: str, raw_qpp: str
 ) -> dict:
@@ -303,8 +314,7 @@ async def _run_full_v3_sql_pipeline(
         return {str(r["column_name"]) for r in rows}
 
     qpp_table = classes["PricingQppProvider"].__tablename__
-    for stmt in cohort_sql_features._cohort_sql_deduplicate_qpp(schema, raw_qpp, qpp_table):
-        await db_facade.status(stmt)
+    await _exec_phase_sql(db_facade, cohort_sql_features._cohort_sql_deduplicate_qpp(schema, raw_qpp, qpp_table))
 
     ctx = await cohort_context._build_cohort_materialization_context(
         classes, schema, table_exists=is_present, table_columns=fetch_columns
@@ -314,20 +324,19 @@ async def _run_full_v3_sql_pipeline(
     ctx["benchmark_mode_list_sql"] = "'zip', 'state', 'national'"
     ctx["benchmark_mode_values"] = "('zip'::varchar), ('state'::varchar), ('national'::varchar)"
 
-    await db_facade.status(cohort_sql_features._cohort_sql_phase_1_build_features(ctx))
-    for stmt in cohort_sql_targets._cohort_sql_phase_4_peer_targets(ctx):
-        await db_facade.status(stmt)
+    await _exec_phase_sql(db_facade, cohort_sql_features._cohort_sql_phase_1_build_features(ctx))
+    await _exec_phase_sql(db_facade, cohort_sql_targets._cohort_sql_phase_4_peer_targets(ctx))
 
     ctx["use_npi_range_shard"] = True
     shard_param_map = {"year": 2024, "npi_lower": 1000000100, "npi_upper": 1000000300}
-    await db_facade.status(cohort_sql_scoring._cohort_sql_phase_5_measure_shard(ctx), **shard_param_map)
-    await db_facade.status(cohort_sql_scoring._cohort_sql_phase_6_domain_shard(ctx), **shard_param_map)
-    await db_facade.status(
-        cohort_sql_scoring._cohort_sql_phase_7_score_shard(ctx), **shard_param_map, run_id="run_v3_test"
+    await _exec_phase_sql(db_facade, cohort_sql_scoring._cohort_sql_phase_5_measure_shard(ctx), **shard_param_map)
+    await _exec_phase_sql(db_facade, cohort_sql_scoring._cohort_sql_phase_6_domain_shard(ctx), **shard_param_map)
+    await _exec_phase_sql(
+        db_facade, cohort_sql_scoring._cohort_sql_phase_7_score_shard(ctx), **shard_param_map, run_id="run_v3_test"
     )
     est_sql = cohort_sql_targets._precompute_peer_estimates_sql(ctx)
     assert est_sql
-    await db_facade.status(est_sql)
+    await _exec_phase_sql(db_facade, est_sql)
     return ctx
 
 
@@ -490,7 +499,9 @@ async def _assert_v3_pipeline_invariants(
         assert sql_score["tier"] == tier_check["tier"]
 
     await db_facade.status(f"DELETE FROM {schema}.{ctx['score_table']}")
-    await db_facade.status(cohort_sql_targets._precompute_peer_estimates_sql(ctx))
+    est_clear_sql = cohort_sql_targets._precompute_peer_estimates_sql(ctx)
+    assert est_clear_sql
+    await _exec_phase_sql(db_facade, est_clear_sql)
     remaining_est = await db_facade.scalar(
         f"SELECT COUNT(*) FROM {schema}.{ctx['peer_target_table']} WHERE est_rr_point IS NOT NULL"
     )

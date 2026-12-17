@@ -299,7 +299,7 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                 ('state'::varchar, 'L2'::varchar, '{canonical_state_mode}'::varchar, {state_min_peer_n}),
                 ('national'::varchar, 'L2'::varchar, '{canonical_nat_mode}'::varchar, {nat_min_peer_n})
         ),
-        unique_candidates AS (
+        unique_candidates AS MATERIALIZED (
             SELECT
                 pf.*,
                 sl.geography_scope,
@@ -310,11 +310,11 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                     WHEN 'zip' THEN CASE WHEN pf.zip5 IS NOT NULL THEN 'zip:' || pf.zip5 ELSE NULL END
                     WHEN 'state' THEN CASE WHEN pf.state IS NOT NULL THEN 'state:' || pf.state ELSE NULL END
                     ELSE 'national'
-                END AS geography_value,
+                END::varchar AS geography_value,
                 CASE sl.cohort_level
                     WHEN 'L1' THEN pf.taxonomy
                     ELSE 'all'::varchar
-                END AS target_taxonomy
+                END::varchar AS target_taxonomy
             FROM provider_featured pf
             CROSS JOIN unique_scope_levels sl
             WHERE pf.provider_class <> 'unknown'
@@ -369,7 +369,54 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
             SELECT
                 mp.benchmark_mode,
                 mp.priority_rank,
-                eu.*
+                eu.*,
+                (
+                    eu.utilization_day_rate IS NOT NULL
+                    AND eu.utilization_day_rate <> 'NaN'::float8
+                    AND eu.utilization_day_rate > 0.0
+                    AND eu.utilization_day_rate < 'Infinity'::float8
+                    AND eu.effective_bene_n IS NOT NULL
+                    AND eu.effective_bene_n <> 'NaN'::float8
+                    AND eu.effective_bene_n > 0.0
+                    AND eu.effective_bene_n < 'Infinity'::float8
+                    AND eu.approp_loo_n >= eu.min_peer_n
+                    AND eu.approp_loo_mean IS NOT NULL
+                ) AS is_approp_eligible,
+                (
+                    eu.cost_med_per_bene IS NOT NULL
+                    AND eu.cost_med_per_bene <> 'NaN'::float8
+                    AND eu.cost_med_per_bene > 0.0
+                    AND eu.cost_med_per_bene < 'Infinity'::float8
+                    AND eu.effective_bene_n IS NOT NULL
+                    AND eu.effective_bene_n <> 'NaN'::float8
+                    AND eu.effective_bene_n >= {cost_bene_min_benes}
+                    AND eu.effective_bene_n < 'Infinity'::float8
+                    AND eu.cost_loo_n >= eu.min_peer_n
+                    AND eu.cost_loo_mean IS NOT NULL
+                ) AS is_cost_eligible,
+                (
+                    eu.cost_proc_oe IS NOT NULL
+                    AND eu.cost_proc_oe <> 'NaN'::float8
+                    AND eu.cost_proc_oe > 0.0
+                    AND eu.cost_proc_oe < 'Infinity'::float8
+                    AND eu.effective_bene_n IS NOT NULL
+                    AND eu.effective_bene_n <> 'NaN'::float8
+                    AND eu.effective_bene_n >= {cost_proc_oe_min_benes}
+                    AND eu.effective_bene_n < 'Infinity'::float8
+                    AND eu.cost_matched_allowed_share IS NOT NULL
+                    AND eu.cost_matched_allowed_share <> 'NaN'::float8
+                    AND eu.cost_matched_allowed_share >= {cost_proc_oe_min_allowed_share}
+                    AND eu.cost_matched_allowed_share < 'Infinity'::float8
+                    AND eu.cost_matched_service_share IS NOT NULL
+                    AND eu.cost_matched_service_share <> 'NaN'::float8
+                    AND eu.cost_matched_service_share >= {cost_proc_oe_min_service_share}
+                    AND eu.cost_matched_service_share < 'Infinity'::float8
+                ) AS is_cost_oe_eligible,
+                (
+                    eu.qpp_quality_valid IS NOT NULL
+                    AND eu.qpp_loo_n >= eu.min_peer_n
+                    AND eu.qpp_loo_median IS NOT NULL
+                ) AS is_qpp_eligible
             FROM evaluated_unique eu
             JOIN mode_priorities mp
               ON mp.geography_scope = eu.selected_geography_scope
@@ -377,52 +424,27 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
         ),
         winning_ranks AS (
             SELECT
-                npi,
-                year,
-                benchmark_mode,
-                MIN(priority_rank) FILTER (
-                    WHERE utilization_day_rate IS NOT NULL
-                      AND utilization_day_rate <> 'NaN'::float8
-                      AND utilization_day_rate > 0.0
-                      AND utilization_day_rate < 'Infinity'::float8
-                      AND effective_bene_n IS NOT NULL
-                      AND effective_bene_n <> 'NaN'::float8
-                      AND effective_bene_n > 0.0
-                      AND effective_bene_n < 'Infinity'::float8
-                      AND approp_loo_n >= min_peer_n AND approp_loo_mean IS NOT NULL
-                ) AS approp_rank,
-                MIN(priority_rank) FILTER (
-                    WHERE cost_med_per_bene IS NOT NULL
-                      AND cost_med_per_bene <> 'NaN'::float8
-                      AND cost_med_per_bene > 0.0
-                      AND cost_med_per_bene < 'Infinity'::float8
-                      AND effective_bene_n IS NOT NULL
-                      AND effective_bene_n <> 'NaN'::float8
-                      AND effective_bene_n >= {cost_bene_min_benes}
-                      AND effective_bene_n < 'Infinity'::float8
-                      AND cost_loo_n >= min_peer_n AND cost_loo_mean IS NOT NULL
-                ) AS cost_rank,
-                MIN(priority_rank) FILTER (
-                    WHERE qpp_quality_valid IS NOT NULL
-                      AND qpp_loo_n >= min_peer_n AND qpp_loo_median IS NOT NULL
-                ) AS qpp_rank
-            FROM mode_candidates
-            GROUP BY npi, year, benchmark_mode
+                c.*,
+                MIN(c.priority_rank) FILTER (WHERE c.is_approp_eligible) OVER w AS approp_rank,
+                MIN(c.priority_rank) FILTER (WHERE c.is_cost_eligible) OVER w AS cost_rank,
+                MIN(c.priority_rank) FILTER (WHERE c.is_qpp_eligible) OVER w AS qpp_rank
+            FROM mode_candidates c
+            WINDOW w AS (PARTITION BY c.npi, c.year, c.benchmark_mode)
         ),
         raw_measures AS (
             SELECT
                 c.npi,
                 c.year,
                 c.benchmark_mode,
-                'utilization_excess_day_rate_v3'::varchar AS measure_id,
-                'appropriateness'::varchar AS domain,
-                c.utilization_day_rate::float8 AS observed_value,
-                EXP(c.approp_loo_mean)::float8 AS target_value,
-                LEAST({approp_log_cap}, GREATEST(0.0, LN(c.utilization_day_rate) - c.approp_loo_mean - {approp_deadband_log}))::float8 AS raw_log_rr,
-                (({approp_var_num} / GREATEST(c.effective_bene_n, 1.0)) + {approp_var_floor})::float8 AS sampling_var,
-                c.approp_loo_tau_sq::float8 AS tau_sq,
-                c.approp_loo_n::float8 AS measure_peer_n,
-                c.effective_bene_n::float8 AS evidence_n,
+                m.measure_id,
+                m.domain,
+                m.observed_value,
+                m.target_value,
+                m.raw_log_rr,
+                m.sampling_var,
+                m.tau_sq,
+                m.measure_peer_n,
+                m.evidence_n,
                 {peer_group_expr} AS peer_group,
                 c.selected_cohort_level,
                 c.selected_geography_scope,
@@ -432,138 +454,128 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                 c.selected_classification,
                 c.selected_procedure_bucket,
                 c.selected_peer_n,
-                'lower_is_better'::varchar AS direction,
-                'claims_pricing_v3'::varchar AS source
-            FROM mode_candidates c
-            JOIN winning_ranks w
-              ON w.npi = c.npi AND w.year = c.year
-             AND w.benchmark_mode = c.benchmark_mode
-             AND w.approp_rank = c.priority_rank
-
-            UNION ALL
-
-            SELECT
-                c.npi,
-                c.year,
-                c.benchmark_mode,
-                'cost_allowed_per_bene_v3'::varchar AS measure_id,
-                'cost'::varchar AS domain,
-                c.cost_med_per_bene::float8 AS observed_value,
-                EXP(c.cost_loo_mean)::float8 AS target_value,
-                LEAST({cost_bene_log_max}, GREATEST({cost_bene_log_min}, LN(c.cost_med_per_bene) - c.cost_loo_mean))::float8 AS raw_log_rr,
-                (({cost_bene_var_num} / GREATEST(c.effective_bene_n, 1.0)) + {cost_bene_var_floor})::float8 AS sampling_var,
-                c.cost_loo_tau_sq::float8 AS tau_sq,
-                c.cost_loo_n::float8 AS measure_peer_n,
-                c.effective_bene_n::float8 AS evidence_n,
-                {peer_group_expr} AS peer_group,
-                c.selected_cohort_level,
-                c.selected_geography_scope,
-                c.selected_geography_value,
-                c.selected_specialty,
-                c.selected_taxonomy,
-                c.selected_classification,
-                c.selected_procedure_bucket,
-                c.selected_peer_n,
-                'lower_is_better'::varchar AS direction,
-                'claims_pricing_v3'::varchar AS source
-            FROM mode_candidates c
-            JOIN winning_ranks w
-              ON w.npi = c.npi AND w.year = c.year
-             AND w.benchmark_mode = c.benchmark_mode
-             AND w.cost_rank = c.priority_rank
-
-            UNION ALL
-
-            SELECT
-                c.npi,
-                c.year,
-                c.benchmark_mode,
-                'cost_proc_oe_v3'::varchar AS measure_id,
-                'cost'::varchar AS domain,
-                c.cost_proc_oe::float8 AS observed_value,
-                1.0::float8 AS target_value,
-                LEAST({cost_oe_log_max}, GREATEST({cost_oe_log_min}, LN(c.cost_proc_oe)))::float8 AS raw_log_rr,
-                (({cost_oe_var_num} / GREATEST(c.effective_bene_n, 1.0)) + {cost_oe_var_floor})::float8 AS sampling_var,
-                {cost_oe_tau_sq}::float8 AS tau_sq,
-                c.cost_loo_n::float8 AS measure_peer_n,
-                c.effective_bene_n::float8 AS evidence_n,
-                {peer_group_expr} AS peer_group,
-                c.selected_cohort_level,
-                c.selected_geography_scope,
-                c.selected_geography_value,
-                c.selected_specialty,
-                c.selected_taxonomy,
-                c.selected_classification,
-                c.selected_procedure_bucket,
-                c.selected_peer_n,
-                'lower_is_better'::varchar AS direction,
-                'claims_pricing_v3'::varchar AS source
-            FROM mode_candidates c
-            JOIN winning_ranks w
-              ON w.npi = c.npi AND w.year = c.year
-             AND w.benchmark_mode = c.benchmark_mode
-             AND w.cost_rank = c.priority_rank
-            WHERE c.cost_proc_oe IS NOT NULL
-              AND c.cost_proc_oe <> 'NaN'::float8
-              AND c.cost_proc_oe > 0.0
-              AND c.cost_proc_oe < 'Infinity'::float8
-              AND c.effective_bene_n IS NOT NULL
-              AND c.effective_bene_n <> 'NaN'::float8
-              AND c.effective_bene_n >= {cost_proc_oe_min_benes}
-              AND c.effective_bene_n < 'Infinity'::float8
-              AND c.cost_matched_allowed_share IS NOT NULL
-              AND c.cost_matched_allowed_share <> 'NaN'::float8
-              AND c.cost_matched_allowed_share >= {cost_proc_oe_min_allowed_share}
-              AND c.cost_matched_allowed_share < 'Infinity'::float8
-              AND c.cost_matched_service_share IS NOT NULL
-              AND c.cost_matched_service_share <> 'NaN'::float8
-              AND c.cost_matched_service_share >= {cost_proc_oe_min_service_share}
-              AND c.cost_matched_service_share < 'Infinity'::float8
-
-            UNION ALL
-
-            SELECT
-                c.npi,
-                c.year,
-                c.benchmark_mode,
-                'qpp_quality_score_v3'::varchar AS measure_id,
-                'effectiveness'::varchar AS domain,
-                c.qpp_quality_valid::float8 AS observed_value,
-                c.qpp_loo_median::float8 AS target_value,
-                LEAST(
-                    {qpp_log_cap},
-                    GREATEST(
-                        -{qpp_log_cap},
-                        ((c.qpp_loo_median - c.qpp_quality_valid) / GREATEST(c.qpp_loo_iqr / {qpp_iqr_to_sd}, {qpp_sd_floor})) * {qpp_scale_log_per_sd}
+                m.direction,
+                m.source
+            FROM winning_ranks c
+            CROSS JOIN LATERAL (
+                VALUES
+                    (
+                        c.priority_rank = c.approp_rank AND c.is_approp_eligible,
+                        'utilization_excess_day_rate_v3'::varchar,
+                        'appropriateness'::varchar,
+                        c.utilization_day_rate::float8,
+                        CASE WHEN c.is_approp_eligible THEN EXP(c.approp_loo_mean)::float8 ELSE NULL END,
+                        CASE
+                            WHEN c.is_approp_eligible
+                            THEN LEAST({approp_log_cap}, GREATEST(0.0, LN(c.utilization_day_rate) - c.approp_loo_mean - {approp_deadband_log}))::float8
+                            ELSE NULL
+                        END,
+                        CASE
+                            WHEN c.is_approp_eligible
+                            THEN (({approp_var_num} / GREATEST(c.effective_bene_n, 1.0)) + {approp_var_floor})::float8
+                            ELSE NULL
+                        END,
+                        c.approp_loo_tau_sq::float8,
+                        c.approp_loo_n::float8,
+                        c.effective_bene_n::float8,
+                        'lower_is_better'::varchar,
+                        'claims_pricing_v3'::varchar
+                    ),
+                    (
+                        c.priority_rank = c.cost_rank AND c.is_cost_eligible,
+                        'cost_allowed_per_bene_v3'::varchar,
+                        'cost'::varchar,
+                        c.cost_med_per_bene::float8,
+                        CASE WHEN c.is_cost_eligible THEN EXP(c.cost_loo_mean)::float8 ELSE NULL END,
+                        CASE
+                            WHEN c.is_cost_eligible
+                            THEN LEAST({cost_bene_log_max}, GREATEST({cost_bene_log_min}, LN(c.cost_med_per_bene) - c.cost_loo_mean))::float8
+                            ELSE NULL
+                        END,
+                        CASE
+                            WHEN c.is_cost_eligible
+                            THEN (({cost_bene_var_num} / GREATEST(c.effective_bene_n, 1.0)) + {cost_bene_var_floor})::float8
+                            ELSE NULL
+                        END,
+                        c.cost_loo_tau_sq::float8,
+                        c.cost_loo_n::float8,
+                        c.effective_bene_n::float8,
+                        'lower_is_better'::varchar,
+                        'claims_pricing_v3'::varchar
+                    ),
+                    (
+                        c.priority_rank = c.cost_rank AND c.is_cost_eligible AND c.is_cost_oe_eligible,
+                        'cost_proc_oe_v3'::varchar,
+                        'cost'::varchar,
+                        c.cost_proc_oe::float8,
+                        1.0::float8,
+                        CASE
+                            WHEN c.is_cost_eligible AND c.is_cost_oe_eligible
+                            THEN LEAST({cost_oe_log_max}, GREATEST({cost_oe_log_min}, LN(c.cost_proc_oe)))::float8
+                            ELSE NULL
+                        END,
+                        CASE
+                            WHEN c.is_cost_eligible AND c.is_cost_oe_eligible
+                            THEN (({cost_oe_var_num} / GREATEST(c.effective_bene_n, 1.0)) + {cost_oe_var_floor})::float8
+                            ELSE NULL
+                        END,
+                        {cost_oe_tau_sq}::float8,
+                        c.cost_loo_n::float8,
+                        c.effective_bene_n::float8,
+                        'lower_is_better'::varchar,
+                        'claims_pricing_v3'::varchar
+                    ),
+                    (
+                        c.priority_rank = c.qpp_rank AND c.is_qpp_eligible,
+                        'qpp_quality_score_v3'::varchar,
+                        'effectiveness'::varchar,
+                        c.qpp_quality_valid::float8,
+                        c.qpp_loo_median::float8,
+                        CASE
+                            WHEN c.is_qpp_eligible
+                            THEN LEAST(
+                                {qpp_log_cap},
+                                GREATEST(
+                                    -{qpp_log_cap},
+                                    ((c.qpp_loo_median - c.qpp_quality_valid) / GREATEST(c.qpp_loo_iqr / {qpp_iqr_to_sd}, {qpp_sd_floor})) * {qpp_scale_log_per_sd}
+                                )
+                            )::float8
+                            ELSE NULL
+                        END,
+                        (
+                            CASE WHEN LOWER(COALESCE(c.qpp_attribution_type, '')) = 'individual'
+                                 THEN {qpp_var_individual}
+                                 ELSE {qpp_var_group} END
+                            + CASE WHEN COALESCE(c.qpp_quality_spread, 0.0) > {qpp_conflict_spread_threshold}
+                                   THEN {qpp_var_conflict_add}
+                                   ELSE 0.0 END
+                        )::float8,
+                        {qpp_tau_sq}::float8,
+                        c.qpp_loo_n::float8,
+                        c.qpp_evidence_n::float8,
+                        'higher_is_better'::varchar,
+                        'cms_qpp_v3'::varchar
                     )
-                )::float8 AS raw_log_rr,
-                (
-                    CASE WHEN LOWER(COALESCE(c.qpp_attribution_type, '')) = 'individual'
-                         THEN {qpp_var_individual}
-                         ELSE {qpp_var_group} END
-                    + CASE WHEN COALESCE(c.qpp_quality_spread, 0.0) > {qpp_conflict_spread_threshold}
-                           THEN {qpp_var_conflict_add}
-                           ELSE 0.0 END
-                )::float8 AS sampling_var,
-                {qpp_tau_sq}::float8 AS tau_sq,
-                c.qpp_loo_n::float8 AS measure_peer_n,
-                c.qpp_evidence_n::float8 AS evidence_n,
-                {peer_group_expr} AS peer_group,
-                c.selected_cohort_level,
-                c.selected_geography_scope,
-                c.selected_geography_value,
-                c.selected_specialty,
-                c.selected_taxonomy,
-                c.selected_classification,
-                c.selected_procedure_bucket,
-                c.selected_peer_n,
-                'higher_is_better'::varchar AS direction,
-                'cms_qpp_v3'::varchar AS source
-            FROM mode_candidates c
-            JOIN winning_ranks w
-              ON w.npi = c.npi AND w.year = c.year
-             AND w.benchmark_mode = c.benchmark_mode
-             AND w.qpp_rank = c.priority_rank
+            ) AS m(
+                emit_row,
+                measure_id,
+                domain,
+                observed_value,
+                target_value,
+                raw_log_rr,
+                sampling_var,
+                tau_sq,
+                measure_peer_n,
+                evidence_n,
+                direction,
+                source
+            )
+            WHERE (
+                (c.priority_rank = c.approp_rank AND c.is_approp_eligible)
+                OR (c.priority_rank = c.cost_rank AND c.is_cost_eligible)
+                OR (c.priority_rank = c.qpp_rank AND c.is_qpp_eligible)
+            )
+              AND m.emit_row
         ),
         shrunk AS (
             SELECT
@@ -775,47 +787,33 @@ def _phase7_rx_cte_sql(ctx: dict[str, Any], use_range: bool) -> str:
 
 
 _PHASE7_COV_CTE_TEMPLATE = """
-        cost_cohort AS (
-            SELECT DISTINCT ON (m.npi, m.year, m.benchmark_mode)
-                m.npi, m.year, m.benchmark_mode,
-                m.{g_scope} AS g_scope, m.{g_val} AS g_val, m.{c_lvl} AS c_lvl,
-                m.{c_spec} AS c_spec, m.{c_tax} AS c_tax, m.{c_bkt} AS c_bkt
-            FROM {schema}.{measure_table} m
-            WHERE m.year = :year AND {shard_pred_m} AND m.domain = 'cost'
-            ORDER BY m.npi, m.year, m.benchmark_mode, m.measure_id ASC
-        ),
-        approp_cohort AS (
-            SELECT DISTINCT ON (m.npi, m.year, m.benchmark_mode)
-                m.npi, m.year, m.benchmark_mode,
-                m.{g_scope} AS g_scope, m.{g_val} AS g_val, m.{c_lvl} AS c_lvl,
-                m.{c_spec} AS c_spec, m.{c_tax} AS c_tax, m.{c_bkt} AS c_bkt
-            FROM {schema}.{measure_table} m
-            WHERE m.year = :year AND {shard_pred_m} AND m.domain = 'appropriateness'
-            ORDER BY m.npi, m.year, m.benchmark_mode, m.measure_id ASC
-        ),
         cohort_cov AS (
             SELECT
-                cc.npi,
-                cc.year,
-                cc.benchmark_mode,
+                mp.npi,
+                mp.year,
+                mp.benchmark_mode,
                 LEAST(
                     {max_cost_approp_corr},
                     GREATEST(0.0, COALESCE(t.cov_cost_approp, {default_cost_approp_corr}))
                 )::float8 AS cov_cost_approp
-            FROM cost_cohort cc
-            JOIN approp_cohort ac
-              ON ac.npi = cc.npi AND ac.year = cc.year AND ac.benchmark_mode = cc.benchmark_mode
-             AND ac.g_scope = cc.g_scope AND ac.g_val = cc.g_val AND ac.c_lvl = cc.c_lvl
-             AND ac.c_spec = cc.c_spec AND ac.c_tax = cc.c_tax AND ac.c_bkt = cc.c_bkt
+            FROM cohort_meta mp
             LEFT JOIN {schema}.{peer_target_table} t
-              ON t.{peer_target_year_col} = cc.year
-             AND {peer_benchmark_mode_expr} = cc.benchmark_mode
-             AND {peer_scope_expr} = cc.g_scope
-             AND {peer_geo_value_expr} = cc.g_val
-             AND {peer_cohort_level_expr} = cc.c_lvl
-             AND {peer_specialty_expr} = cc.c_spec
-             AND {peer_taxonomy_expr} = cc.c_tax
-             AND {peer_procedure_bucket_expr} = cc.c_bkt
+              ON t.{peer_target_year_col} = mp.year
+             AND {peer_benchmark_mode_expr} = mp.benchmark_mode
+             AND {peer_scope_expr} = mp.cost_g_scope
+             AND {peer_geo_value_expr} = mp.cost_g_val
+             AND {peer_cohort_level_expr} = mp.cost_c_lvl
+             AND {peer_specialty_expr} = mp.cost_c_spec
+             AND {peer_taxonomy_expr} = mp.cost_c_tax
+             AND {peer_procedure_bucket_expr} = mp.cost_c_bkt
+            WHERE mp.has_cost_meta
+              AND mp.has_approp_meta
+              AND mp.cost_g_scope = mp.approp_g_scope
+              AND mp.cost_g_val = mp.approp_g_val
+              AND mp.cost_c_lvl = mp.approp_c_lvl
+              AND mp.cost_c_spec = mp.approp_c_spec
+              AND mp.cost_c_tax = mp.approp_c_tax
+              AND mp.cost_c_bkt = mp.approp_c_bkt
         ),
         """
 
@@ -827,31 +825,68 @@ _PHASE7_EMPTY_COV_CTE = """
         """
 
 _PHASE7_COHORT_META_TEMPLATE = """
-        cohort_meta AS (
-            SELECT DISTINCT ON (m.npi, m.year, m.benchmark_mode)
-                m.npi,
-                m.year,
-                m.benchmark_mode
-                {meta_select_sql}
-            FROM {schema}.{measure_table} m
-            WHERE m.year = :year
-              AND {shard_pred_m}
-            ORDER BY
+        measure_ranked AS (
+            SELECT
                 m.npi,
                 m.year,
                 m.benchmark_mode,
-                CASE m.domain WHEN 'cost' THEN 1 WHEN 'appropriateness' THEN 2 WHEN 'effectiveness' THEN 3 ELSE 4 END ASC,
-                m.measure_id ASC
+                m.domain
+                {meta_select_sql},
+                ROW_NUMBER() OVER (
+                    PARTITION BY m.npi, m.year, m.benchmark_mode
+                    ORDER BY
+                        CASE m.domain WHEN 'cost' THEN 1 WHEN 'appropriateness' THEN 2 WHEN 'effectiveness' THEN 3 ELSE 4 END ASC,
+                        m.measure_id ASC
+                )::int AS meta_rn,
+                ROW_NUMBER() OVER (
+                    PARTITION BY m.npi, m.year, m.benchmark_mode, m.domain
+                    ORDER BY m.measure_id ASC
+                )::int AS dom_rn
+            FROM {schema}.{measure_table} m
+            WHERE m.year = :year
+              AND {shard_pred_m}
+        ),
+        cohort_meta AS MATERIALIZED (
+            SELECT
+                npi,
+                year,
+                benchmark_mode
+                {meta_pivot_sql}
+                {cov_pivot_sql}
+            FROM measure_ranked
+            WHERE meta_rn = 1
+               OR (domain IN ('cost', 'appropriateness') AND dom_rn = 1)
+            GROUP BY npi, year, benchmark_mode
         ),
         {cov_cte}
     """
 
+_PHASE7_COV_PIVOT_SQL = """,
+                BOOL_OR(domain = 'cost' AND dom_rn = 1) AS has_cost_meta,
+                BOOL_OR(domain = 'appropriateness' AND dom_rn = 1) AS has_approp_meta,
+                MAX(selected_geography_scope) FILTER (WHERE domain = 'cost' AND dom_rn = 1) AS cost_g_scope,
+                MAX(selected_geography_value) FILTER (WHERE domain = 'cost' AND dom_rn = 1) AS cost_g_val,
+                MAX(selected_cohort_level) FILTER (WHERE domain = 'cost' AND dom_rn = 1) AS cost_c_lvl,
+                MAX(selected_specialty) FILTER (WHERE domain = 'cost' AND dom_rn = 1) AS cost_c_spec,
+                MAX(selected_taxonomy) FILTER (WHERE domain = 'cost' AND dom_rn = 1) AS cost_c_tax,
+                MAX(selected_procedure_bucket) FILTER (WHERE domain = 'cost' AND dom_rn = 1) AS cost_c_bkt,
+                MAX(selected_geography_scope) FILTER (WHERE domain = 'appropriateness' AND dom_rn = 1) AS approp_g_scope,
+                MAX(selected_geography_value) FILTER (WHERE domain = 'appropriateness' AND dom_rn = 1) AS approp_g_val,
+                MAX(selected_cohort_level) FILTER (WHERE domain = 'appropriateness' AND dom_rn = 1) AS approp_c_lvl,
+                MAX(selected_specialty) FILTER (WHERE domain = 'appropriateness' AND dom_rn = 1) AS approp_c_spec,
+                MAX(selected_taxonomy) FILTER (WHERE domain = 'appropriateness' AND dom_rn = 1) AS approp_c_tax,
+                MAX(selected_procedure_bucket) FILTER (WHERE domain = 'appropriateness' AND dom_rn = 1) AS approp_c_bkt"""
+
 
 def _phase7_cohort_meta_ctes_sql(ctx: dict[str, Any], shard_pred_m: str) -> str:
-    """Render Phase 7 cohort metadata and same-cohort cost/appropriateness covariance CTEs."""
+    """Render single-scan Phase 7 cohort metadata and same-cohort cost/appropriateness covariance CTEs."""
     meta_sources = ctx["measure_meta_sources"]
     meta_selects = ",\n                ".join(f"m.{col} AS {alias}" for alias, col in meta_sources.items())
     meta_select_sql = f",\n                {meta_selects}" if meta_selects else ""
+    meta_pivots = ",\n                ".join(
+        f"MAX({alias}) FILTER (WHERE meta_rn = 1) AS {alias}" for alias in meta_sources
+    )
+    meta_pivot_sql = f",\n                {meta_pivots}" if meta_pivots else ""
     required_keys = (
         "selected_geography_scope",
         "selected_geography_value",
@@ -860,25 +895,23 @@ def _phase7_cohort_meta_ctes_sql(ctx: dict[str, Any], shard_pred_m: str) -> str:
         "selected_taxonomy",
         "selected_procedure_bucket",
     )
-    if bool(ctx.get("peer_target_has_v3_cols")) and all(key in meta_sources for key in required_keys):
+    has_cov_keys = bool(ctx.get("peer_target_has_v3_cols")) and all(key in meta_sources for key in required_keys)
+    if has_cov_keys:
         cov_cte = _PHASE7_COV_CTE_TEMPLATE.format(
             **ctx,
-            shard_pred_m=shard_pred_m,
-            g_scope=meta_sources["selected_geography_scope"],
-            g_val=meta_sources["selected_geography_value"],
-            c_lvl=meta_sources["selected_cohort_level"],
-            c_spec=meta_sources["selected_specialty"],
-            c_tax=meta_sources["selected_taxonomy"],
-            c_bkt=meta_sources["selected_procedure_bucket"],
             max_cost_approp_corr=MAX_COST_APPROP_CORR,
             default_cost_approp_corr=DEFAULT_COST_APPROP_CORR,
         )
+        cov_pivot_sql = _PHASE7_COV_PIVOT_SQL
     else:
         cov_cte = _PHASE7_EMPTY_COV_CTE
+        cov_pivot_sql = ""
     return _PHASE7_COHORT_META_TEMPLATE.format(
         schema=ctx["schema"],
         measure_table=ctx["measure_table"],
         meta_select_sql=meta_select_sql,
+        meta_pivot_sql=meta_pivot_sql,
+        cov_pivot_sql=cov_pivot_sql,
         shard_pred_m=shard_pred_m,
         cov_cte=cov_cte,
     )

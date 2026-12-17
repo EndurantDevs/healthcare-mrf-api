@@ -105,10 +105,12 @@ async def test_materialize_cohort_query_skips_unusable_lsh_and_l0(monkeypatch):
 
     materialize_sql = "\n".join(statements)
     assert "taxonomy_ranked AS (" in materialize_sql
-    assert "provider_enrichment_choice AS (" in materialize_sql
-    assert "doctor_address_choice AS (" in materialize_sql
-    assert "unified_address_choice AS (" in materialize_sql
-    assert "npi_address_choice AS (" in materialize_sql
+    assert "CREATE TEMP TABLE pq_p1_enrichment ON COMMIT DROP AS" in materialize_sql
+    assert "CREATE TEMP TABLE pq_p1_doctor_addr ON COMMIT DROP AS" in materialize_sql
+    assert "CREATE TEMP TABLE pq_p1_need_ua ON COMMIT DROP AS" in materialize_sql
+    assert "CREATE TEMP TABLE pq_p1_unified_addr ON COMMIT DROP AS" in materialize_sql
+    assert "CREATE TEMP TABLE pq_p1_need_na ON COMMIT DROP AS" in materialize_sql
+    assert "CREATE TEMP TABLE pq_p1_npi_addr ON COMMIT DROP AS" in materialize_sql
     assert "FROM mrf.doctor_clinician_address" not in materialize_sql
     assert "signatures AS (" not in materialize_sql
     assert "bands AS (" not in materialize_sql
@@ -118,6 +120,7 @@ async def test_materialize_cohort_query_skips_unusable_lsh_and_l0(monkeypatch):
     assert "'L2'::varchar" in materialize_sql
     assert "'L3'::varchar" not in materialize_sql
     assert "unique_scope_levels(" in materialize_sql
+    assert "unique_candidates AS MATERIALIZED (" in materialize_sql
     assert "winning_ranks AS (" in materialize_sql
     assert "ON cm.npi = c.npi" in materialize_sql
     assert "('zip'::varchar, 'L1'::varchar, 'zip'::varchar, 30)" in materialize_sql
