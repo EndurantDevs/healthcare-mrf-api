@@ -134,13 +134,16 @@ def _loo_lateral_subquery_sql(
             SELECT
                 pn.net_ids,
                 {priority_col} AS match_priority,
-                LEAST(100, GREATEST(0,
-                    CASE
-                        WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0
-                        WHEN LOWER(COALESCE(g.address_precision, '')) = 'city_zip' THEN LEAST(10, {loo_score_sql})
-                        ELSE {loo_score_sql}
-                    END
-                ))::smallint AS loo_score
+                LEAST(
+                    COALESCE(g.confidence_score, 100),
+                    LEAST(100, GREATEST(0,
+                        CASE
+                            WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0
+                            WHEN LOWER(COALESCE(g.address_precision, '')) = 'city_zip' THEN LEAST(10, {loo_score_sql})
+                            ELSE {loo_score_sql}
+                        END
+                    ))
+                )::smallint AS loo_score
               FROM ({credit_rows_sql}) AS c
               JOIN parent_nets AS pn ON pn.parent_key = c.parent_key
              WHERE g.canonical_network_ids && pn.net_ids
@@ -547,22 +550,51 @@ async def _resolve_heap_clone_alias_map(
     return {**legacy_fallback_by_parent, **authoritative_by_parent}
 
 
-async def _load_network_parent_map(
+async def _has_canonical_api_base_column(connection, source_table: str) -> bool:
+    """Return True when ``source_table`` has an active ``canonical_api_base`` column."""
+    return bool(
+        await connection.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM pg_attribute
+                 WHERE attrelid = to_regclass($1)
+                   AND attname = 'canonical_api_base'
+                   AND NOT attisdropped
+            )
+            """,
+            source_table,
+        )
+    )
+
+
+async def _load_network_parent_candidates(
     connection,
     binding_table: str,
     source_table: str,
     *,
     clone_alias_by_parent: Mapping[str, str] | None = None,
-) -> dict[int, str]:
-    from process.address_corroboration_scoring import normalize_payer_parent_key
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Load canonical and distinct legacy ``api_base`` parent keys per active network."""
+    from process.address_corroboration_scoring import (
+        _UNICODE_WS_CHARS,
+        _UNICODE_WS_SQL,
+        normalize_payer_parent_key,
+    )
 
+    has_canonical_base = await _has_canonical_api_base_column(connection, source_table)
+    api_base_expr = (
+        f"COALESCE(NULLIF(BTRIM(s.canonical_api_base, {_UNICODE_WS_SQL}), ''), s.api_base)"
+        if has_canonical_base
+        else "s.api_base"
+    )
     binding_rows = await connection.fetch(
         f"""
         SELECT DISTINCT ON (b.network_id)
             b.network_id,
             b.source_id,
             s.org_name,
-            s.api_base
+            {api_base_expr} AS api_base,
+            s.api_base AS raw_api_base
           FROM {binding_table} AS b
           LEFT JOIN {source_table} AS s ON s.source_id = b.source_id
          WHERE NOT COALESCE(b.archived, false)
@@ -572,12 +604,34 @@ async def _load_network_parent_map(
     )
     alias_lookup = clone_alias_by_parent or {}
     parent_by_network: dict[int, str] = {}
+    legacy_parent_by_network: dict[int, str] = {}
     for binding_row in binding_rows:
-        parent_key = normalize_payer_parent_key(
-            binding_row["org_name"] or binding_row["source_id"], binding_row["api_base"], None
-        )
+        org_name = (binding_row["org_name"] or "").strip(_UNICODE_WS_CHARS)
+        label = org_name or binding_row["source_id"]
+        network_id = int(binding_row["network_id"])
+        parent_key = normalize_payer_parent_key(label, binding_row["api_base"], None)
         if parent_key:
-            parent_by_network[int(binding_row["network_id"])] = alias_lookup.get(parent_key, parent_key)
+            parent_by_network[network_id] = alias_lookup.get(parent_key, parent_key)
+        if has_canonical_base:
+            legacy_key = normalize_payer_parent_key(label, binding_row["raw_api_base"], None)
+            if legacy_key and legacy_key != parent_key:
+                legacy_parent_by_network[network_id] = alias_lookup.get(legacy_key, legacy_key)
+    return parent_by_network, legacy_parent_by_network
+
+
+async def _load_network_parent_map(
+    connection,
+    binding_table: str,
+    source_table: str,
+    *,
+    clone_alias_by_parent: Mapping[str, str] | None = None,
+) -> dict[int, str]:
+    parent_by_network, _legacy = await _load_network_parent_candidates(
+        connection,
+        binding_table,
+        source_table,
+        clone_alias_by_parent=clone_alias_by_parent,
+    )
     return parent_by_network
 
 
@@ -606,27 +660,35 @@ def _split_direct_and_fallback_networks(
     *,
     legacy_raw_aliases: Mapping[str, str] | None = None,
     raw_parent_by_net: Mapping[int, str] | None = None,
+    legacy_parent_by_net: Mapping[int, str] | None = None,
+    authoritative_aliases: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, tuple[int, ...]], dict[str, tuple[int, ...]]]:
     direct_ids_by_parent: dict[str, list[int]] = {}
     fallback_ids_by_parent: dict[str, list[int]] = {}
     raw_legacy = legacy_raw_aliases or {}
+    authoritative_alias_map = authoritative_aliases or {}
     for network_id, parent_key in direct_parent_by_net.items():
         direct_ids_by_parent.setdefault(parent_key, []).append(network_id)
-        candidates: set[str] = set()
+        fallback_keys: set[str] = set()
         raw_parent = raw_parent_by_net.get(network_id) if raw_parent_by_net else parent_key
-        for probe_key in (parent_key, raw_parent):
+        legacy_parent = legacy_parent_by_net.get(network_id) if legacy_parent_by_net else None
+        for probe_key in (parent_key, raw_parent, legacy_parent):
             if not probe_key:
                 continue
             if probe_key != parent_key:
-                candidates.add(probe_key)
-            for alias_map in (legacy_fallback_aliases, raw_legacy):
-                target = alias_map.get(probe_key)
-                if target and target != parent_key:
-                    candidates.add(target)
-        for fallback_key in candidates:
+                fallback_keys.add(probe_key)
+            for alias_map in (authoritative_alias_map, legacy_fallback_aliases, raw_legacy):
+                alias_target = alias_map.get(probe_key)
+                if alias_target and alias_target != parent_key:
+                    fallback_keys.add(alias_target)
+        for fallback_key in fallback_keys:
             fallback_ids_by_parent.setdefault(fallback_key, []).append(network_id)
-    direct_by_parent = {k: tuple(sorted(set(ids))) for k, ids in sorted(direct_ids_by_parent.items()) if ids}
-    fallback_by_parent = {k: tuple(sorted(set(ids))) for k, ids in sorted(fallback_ids_by_parent.items()) if ids}
+    direct_by_parent = {
+        parent_key: tuple(sorted(set(ids))) for parent_key, ids in sorted(direct_ids_by_parent.items()) if ids
+    }
+    fallback_by_parent = {
+        parent_key: tuple(sorted(set(ids))) for parent_key, ids in sorted(fallback_ids_by_parent.items()) if ids
+    }
     return direct_by_parent, fallback_by_parent
 
 
@@ -666,7 +728,9 @@ async def _resolve_loo_score_plan(
     authoritative_aliases, legacy_fallback_aliases, legacy_raw_aliases = await _load_layered_clone_alias_details(
         connection, source_stats_table, has_inline_logits=has_inline_logits
     )
-    raw_parent_by_net = await _load_network_parent_map(connection, binding_table, source_table)
+    raw_parent_by_net, legacy_parent_by_net = await _load_network_parent_candidates(
+        connection, binding_table, source_table
+    )
     if not raw_parent_by_net:
         return None
     direct_parent_by_net = {
@@ -677,6 +741,8 @@ async def _resolve_loo_score_plan(
         legacy_fallback_aliases,
         legacy_raw_aliases=legacy_raw_aliases,
         raw_parent_by_net=raw_parent_by_net,
+        legacy_parent_by_net=legacy_parent_by_net,
+        authoritative_aliases=authoritative_aliases,
     )
     return (
         _LooScorePlan(credit_table, direct_by_parent, fallback_by_parent, has_inline_logits)

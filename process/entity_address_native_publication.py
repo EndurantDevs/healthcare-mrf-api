@@ -719,14 +719,15 @@ async def _capture_handoff(session, ctx, handoff):
     return validate_entity_address_native_handoff(handoff)
 
 
-async def _write_handoff(session, handoff, *, payer_source_stats=None):
+async def _write_handoff(session, handoff, *, payer_source_stats=None, payer_source_stats_fitted=False):
     schema = handoff["schema_name"]
     changed = await session.scalar(
         text(
             f"UPDATE \"{schema}\".import_run SET status='finalizing',phase_detail=CAST(:phase AS text),"
             "metrics=(COALESCE(NULLIF(metrics::jsonb,'null'::jsonb),'{}'::jsonb) "
             "|| jsonb_build_object('address_handoff',CAST(:handoff AS jsonb), "
-            "'payer_source_stats',CAST(:source_stats AS jsonb)))::json,"
+            "'payer_source_stats',CAST(:source_stats AS jsonb), "
+            "'payer_source_stats_fitted',CAST(:source_stats_fitted AS boolean)))::json,"
             "progress=(progress::jsonb || jsonb_build_object('phase',CAST(:phase AS text),'message','awaiting publication'))::json,"
             "heartbeat_at=clock_timestamp(),finished_at=NULL,error=NULL "
             "WHERE run_id=:run_id AND importer='entity-address-unified' AND status='running' "
@@ -737,7 +738,8 @@ async def _write_handoff(session, handoff, *, payer_source_stats=None):
             **handoff,
             "phase": HANDOFF_PHASE,
             "handoff": _json(handoff),
-            "source_stats": json.dumps(payer_source_stats or [], allow_nan=False),
+            "source_stats": json.dumps(payer_source_stats, allow_nan=False),
+            "source_stats_fitted": bool(payer_source_stats_fitted),
         },
     )
     _require(changed == handoff["run_id"], "attempt changed during handoff")
@@ -783,7 +785,12 @@ async def handoff_entity_address_generation(ctx, *, schema_name, import_date, de
             async with native.db.transaction() as session:
                 await native.lock_selected_publication_dependencies(native.db, schema_name)
                 captured = await _capture_handoff(session, ctx, handoff_by_field)
-                await _write_handoff(session, captured, payer_source_stats=ctx["context"].get("payer_source_stats"))
+                await _write_handoff(
+                    session,
+                    captured,
+                    payer_source_stats=ctx["context"].get("payer_source_stats"),
+                    payer_source_stats_fitted=bool(ctx["context"].get("payer_source_stats_fitted")),
+                )
         except Exception, asyncio.CancelledError:
             if captured is None:
                 raise
@@ -901,14 +908,22 @@ async def _require_named_execution_catalog(
 
 async def _require_native_attempt(session, handoff):
     run = await _locked_run(session, handoff, "finalizing")
+    metrics_by_key = run["metrics"] or {}
     _require(
-        run["phase_detail"] == HANDOFF_PHASE and (run["metrics"] or {}).get("address_handoff") == handoff,
+        run["phase_detail"] == HANDOFF_PHASE and metrics_by_key.get("address_handoff") == handoff,
         "handoff changed",
     )
     _require(
         _source_contract(handoff, run["params"] or {}) == handoff["source_contract_sha256"], "source contract changed"
     )
-    return (run["metrics"] or {}).get("payer_source_stats")
+    source_stats = metrics_by_key.get("payer_source_stats")
+    is_fitted = metrics_by_key.get("payer_source_stats_fitted") is True
+    # Pre-V10 handoffs wrote [] for no-fit runs; only clear calibration on an explicit authoritative fit.
+    if source_stats:
+        return source_stats, is_fitted
+    if source_stats == [] and is_fitted:
+        return [], True
+    return None, False
 
 
 async def _receipt_inventory(session, handoff):
@@ -1028,7 +1043,9 @@ async def _publish_prepared(session, handoff, prepared, receipt, continuation):
             session, schema_name=handoff["schema_name"]
         )
         _require(_logical_authority(current.as_dict()) == _logical_authority(handoff["incumbent"]), "incumbent changed")
-        prepared.context["payer_source_stats"] = await _require_native_attempt(session, handoff)
+        source_stats, is_fitted = await _require_native_attempt(session, handoff)
+        prepared.context["payer_source_stats"] = source_stats
+        prepared.context["payer_source_stats_fitted"] = is_fitted
         callbacks = native.ordinary_address_receipt_callbacks(native.db, handoff["schema_name"], native._sql_literal)
         await native._run_entity_address_cutover(
             prepared.db_schema,

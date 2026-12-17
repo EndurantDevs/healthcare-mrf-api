@@ -19,7 +19,10 @@ def _is_zero_scalar_probe(statement_text: str) -> bool:
     return (
         "base_address_version IS DISTINCT FROM" in statement_text
         or ("address_alias_v1" in statement_text and "WHERE revoked_at IS NULL" in statement_text)
-        or ("address_corroboration_source_stats" in statement_text and "NOT EXISTS" in statement_text)
+        or (
+            "address_corroboration_source_stats" in statement_text
+            and ("NOT EXISTS" in statement_text or "scoring_version IS DISTINCT FROM" in statement_text)
+        )
     )
 
 

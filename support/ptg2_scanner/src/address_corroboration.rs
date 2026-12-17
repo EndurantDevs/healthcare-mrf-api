@@ -17,7 +17,7 @@ pub use crate::address_corroboration_sites::{
     site_key_for_resolved_sig, subpremise_conflicts, subtract_calendar_months, SubpremiseParts,
 };
 
-pub const SCORING_VERSION: u32 = 9;
+pub const SCORING_VERSION: u32 = 10;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
@@ -274,20 +274,22 @@ fn truncate_ascii_or_char(s: &str, max_chars: usize) -> String {
 
 fn clean_token(value: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(value.len().min(max_len));
-    let mut prev_sep = true;
+    let mut pending_sep = false;
     for b in value.bytes() {
         if b.is_ascii_alphanumeric() {
+            if pending_sep && !out.is_empty() && out.len() < max_len {
+                out.push('_');
+            }
+            pending_sep = false;
             if out.len() < max_len {
                 out.push((b as char).to_ascii_uppercase());
             }
-            prev_sep = false;
-        } else if !prev_sep && out.len() < max_len {
-            out.push('_');
-            prev_sep = true;
+            if out.len() >= max_len {
+                break;
+            }
+        } else if !out.is_empty() {
+            pending_sep = true;
         }
-    }
-    while out.ends_with('_') {
-        out.pop();
     }
     out
 }
@@ -1071,15 +1073,7 @@ pub struct DistanceAnchorCandidate {
 }
 
 /// Select distance-anchor coordinates, per-building anchor flags, and whether
-/// a stale zero-payer primary was displaced for one NPI.
-///
-/// Mirrors the PostgreSQL V8 anchor CTEs:
-/// - A stale (non-recent) primary with zero positive-weight payer support yields
-///   distance anchoring to CMS Doctors (or PECOS FFS) campuses corroborated by
-///   at least `ANCHOR_CORROBORATION_MIN_PAYERS` independent positive payers.
-/// - Otherwise, when primary coordinates exist, corroborated CMS Doctors campuses
-///   join primary coordinates as active distance anchors.
-/// - When no primary coordinates exist, fall back to CMS Doctors, then PECOS FFS.
+/// a stale primary was displaced for one NPI.
 pub fn select_distance_anchors(
     candidates: &[DistanceAnchorCandidate],
 ) -> (Vec<(f64, f64)>, Vec<bool>, bool) {
@@ -1094,6 +1088,27 @@ pub fn select_distance_anchors(
         .map(|c| c.positive_payer_count)
         .max()
         .unwrap_or(0);
+    let has_corr_doc_geo = candidates
+        .iter()
+        .any(|c| c.has_doc && c.geo.is_some() && c.positive_payer_count >= min_payers);
+    let has_corr_pecos_geo = candidates
+        .iter()
+        .any(|c| c.has_pecos && c.geo.is_some() && c.positive_payer_count >= min_payers);
+    let legacy_drop_stale = has_pri_geo
+        && !has_recent_pri_geo
+        && best_pri_payers == 0
+        && (has_corr_doc_geo || has_corr_pecos_geo);
+    select_distance_anchors_v10(candidates, legacy_drop_stale)
+}
+
+/// V10 distance-anchor selection using the authoritative `drop_stale_pri`
+/// decision from hardened stale-primary revocation.
+pub fn select_distance_anchors_v10(
+    candidates: &[DistanceAnchorCandidate],
+    drop_stale_pri: bool,
+) -> (Vec<(f64, f64)>, Vec<bool>, bool) {
+    let min_payers = ANCHOR_CORROBORATION_MIN_PAYERS;
+    let has_pri_geo = candidates.iter().any(|c| c.has_pri && c.geo.is_some());
     let has_doc_geo = candidates.iter().any(|c| c.has_doc && c.geo.is_some());
     let has_corr_doc_geo = candidates
         .iter()
@@ -1101,10 +1116,6 @@ pub fn select_distance_anchors(
     let has_corr_pecos_geo = candidates
         .iter()
         .any(|c| c.has_pecos && c.geo.is_some() && c.positive_payer_count >= min_payers);
-    let drop_stale_pri = has_pri_geo
-        && !has_recent_pri_geo
-        && best_pri_payers == 0
-        && (has_corr_doc_geo || has_corr_pecos_geo);
 
     let mut anchor_geos = Vec::new();
     let mut is_anchor = Vec::with_capacity(candidates.len());
@@ -1113,6 +1124,8 @@ pub fn select_distance_anchors(
             c.has_doc && c.geo.is_some() && c.positive_payer_count >= min_payers
         } else if drop_stale_pri && has_corr_pecos_geo {
             c.has_pecos && c.geo.is_some() && c.positive_payer_count >= min_payers
+        } else if drop_stale_pri {
+            false
         } else if has_pri_geo {
             c.has_pri || (c.has_doc && c.geo.is_some() && c.positive_payer_count >= min_payers)
         } else if has_doc_geo {
@@ -1555,5 +1568,28 @@ mod tests {
         assert!(!is_mailbox_lines(Some("PO Box 42"), Some("123 Main St")));
         assert!(!is_mailbox_lines(Some("123 Main St"), Some("PO Box 42")));
         assert!(!is_mailbox_lines(Some("POB Medical Center"), None));
+    }
+
+    #[test]
+    fn clean_token_matches_python_sql_separator_boundary_truncation() {
+        let prefix = "a".repeat(63);
+        let with_next_word = format!("{prefix} beta");
+        assert_eq!(
+            normalize_payer_parent_key(Some(&with_next_word), None, None),
+            format!("ORG:{}_", "A".repeat(63))
+        );
+        let with_trailing_punct = format!("{prefix} !!!");
+        assert_eq!(
+            normalize_payer_parent_key(Some(&with_trailing_punct), None, None),
+            format!("ORG:{}", "A".repeat(63))
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("\t\r\n"), None, None),
+            "ORG:UNKNOWN"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("\u{00a0}\u{2003}\u{3000}"), None, None),
+            "ORG:UNKNOWN"
+        );
     }
 }

@@ -120,3 +120,229 @@ fn corroborated_offices_keep_their_score_only_for_the_same_provider_and_suite() 
         }
     }
 }
+
+#[test]
+fn v10_cli_handles_16_col_revocation_boundary_and_wide_orgs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stage = String::new();
+    let mut fhir = String::new();
+    let mut sources = String::new();
+    for i in 1..=12 {
+        writeln!(
+            sources,
+            "s{i}\tPlan {i}\thttps://plan{i}.example.org/fhir\t2026-01-01\tt"
+        )
+        .unwrap();
+    }
+    // NPI 201: 1-lagging-payer cross-state relocation on exact inclusive 60m cutoff (2021-12-17) -> revoked.
+    writeln!(stage, "201_aa\t201\t10 Cedar St\t\\N\t01001\t\\N\t00000000-0000-0000-0000-000000000201\tprimary\t1\t2019-01-01\tAA\t40.0\t-74.0\tstreet\tindividual\t2021-12-17").unwrap();
+    writeln!(stage, "201_bb\t201\t20 Birch Rd\t\\N\t02001\t\\N\t00000000-0000-0000-0000-000000000202\tpractice\t4\t\\N\tBB\t40.4\t-73.5\tstreet\tindividual\t2021-12-17").unwrap();
+    writeln!(fhir, "201\t10 Cedar St\t\\N\t01001\t\\N\t\\N\ts1").unwrap();
+    for i in 1..=3 {
+        writeln!(fhir, "201\t20 Birch Rd\t\\N\t02001\t\\N\t\\N\ts{i}").unwrap();
+    }
+    // NPI 202: Same geometry, 1 day after cutoff (2021-12-18) -> NOT revoked.
+    writeln!(stage, "202_aa\t202\t10 Cedar St\t\\N\t01001\t\\N\t00000000-0000-0000-0000-000000000203\tprimary\t1\t2019-01-01\tAA\t40.0\t-74.0\tstreet\tindividual\t2021-12-18").unwrap();
+    writeln!(stage, "202_bb\t202\t20 Birch Rd\t\\N\t02001\t\\N\t00000000-0000-0000-0000-000000000204\tpractice\t4\t\\N\tBB\t40.4\t-73.5\tstreet\tindividual\t2021-12-18").unwrap();
+    writeln!(fhir, "202\t10 Cedar St\t\\N\t01001\t\\N\t\\N\ts1").unwrap();
+    for i in 1..=3 {
+        writeln!(fhir, "202\t20 Birch Rd\t\\N\t02001\t\\N\t\\N\ts{i}").unwrap();
+    }
+    // NPI 203: Wide >64-building org exercising BldgBitset::Wide + CoContractWeightCache.
+    for b in 0..70 {
+        let street = format!("{} Wide Ave", 100 + b);
+        writeln!(stage, "203_b{b}\t203\t{street}\t\\N\t02001\t\\N\t\\N\tpractice\t0\t\\N\tBB\t40.4\t-73.5\tstreet\torganization\t\\N").unwrap();
+        if b < 68 {
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts1").unwrap();
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts2").unwrap();
+        } else {
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts3").unwrap();
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts4").unwrap();
+        }
+    }
+    let root = dir.path();
+    fs::write(root.join("stage"), stage).unwrap();
+    fs::write(root.join("sources"), sources).unwrap();
+    fs::write(root.join("fhir"), fhir).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--scores-out",
+            "scores",
+            "--work-dir",
+            "work",
+            "--recent-cutoff",
+            "2024-12-17",
+            "--stale-primary-cutoff",
+            "2021-12-17",
+            "--shards",
+            "1",
+            "--sample-mod",
+            "100",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = fs::read_to_string(root.join("scores")).unwrap();
+    let rows: HashMap<_, Vec<_>> = text
+        .lines()
+        .map(|line| {
+            let cols: Vec<_> = line.split('\t').collect();
+            (cols[0].to_string(), cols)
+        })
+        .collect();
+    assert!(rows["201_aa"][12].contains("\"_anchored\":0"));
+    assert!(rows["201_aa"][10].parse::<i16>().unwrap() < 45);
+    assert!(rows["202_aa"][12].contains("\"_anchored\":1"));
+    assert!(rows["203_b69"][10].parse::<i16>().unwrap() >= 45);
+}
+
+#[test]
+fn v10_cli_saturated_guard_debit_and_cutoff_ordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut stage = String::new();
+    let mut fhir = String::new();
+    let mut sources = String::new();
+    for i in 1..=18 {
+        writeln!(
+            sources,
+            "s{i}\tPlan {i}\thttps://plan{i}.example.org/fhir\t2026-01-01\tt"
+        )
+        .unwrap();
+    }
+    // NPI 301:
+    // - Building A (primary, anchored): 17 payers (s2..s18) -> best_guard_wo_p(s1) saturates at +15.0.
+    // - Building B (practice, mask=0, Ste 1): s1 matches exact address_key (fanout=1 -> pos_logit ≈ 1.638
+    //   > BEST_OFFICE_MARGIN = 1.5), while s2..s17 are unitless building-only matches (no suite conflict,
+    //   so exact_payers = 1 and removing s1 leaves exact_payers_wo_p = 0 -> escape_loo = false).
+    //   unclipped_guard_logit > 17.0, so removing s1 leaves ~15.5+ (clamped still 15.0 >= 15.0 - 1.5) and
+    //   margin_transition_loo_debit must NOT fire (passing clipped guard_logit=15.0 would falsely drop to
+    //   15.0 - 1.638 = 13.36 < 13.5 and inflate s1's serialized debit to ~15.24).
+    writeln!(stage, "301_a\t301\t100 Alpha St\t\\N\t02001\t\\N\t00000000-0000-0000-0000-000000000301\tprimary\t1\t2025-06-01\tBB\t40.4\t-73.5\tstreet\tindividual\t2025-06-01").unwrap();
+    writeln!(stage, "301_b\t301\t200 Beta St\tSte 1\t02001\t\\N\t00000000-0000-0000-0000-000000000302\tpractice\t0\t\\N\tBB\t40.401\t-73.501\tstreet\tindividual\t2025-06-01").unwrap();
+    for i in 2..=18 {
+        writeln!(
+            fhir,
+            "301\t100 Alpha St\t\\N\t02001\t\\N\t00000000-0000-0000-0000-000000000301\ts{i}"
+        )
+        .unwrap();
+    }
+    writeln!(
+        fhir,
+        "301\t200 Beta St\tSte 1\t02001\t\\N\t00000000-0000-0000-0000-000000000302\ts1"
+    )
+    .unwrap();
+    for i in 2..=17 {
+        writeln!(
+            fhir,
+            "301\t200 Beta St\t\\N\t02001\t\\N\t00000000-0000-0000-0000-000000000399\ts{i}"
+        )
+        .unwrap();
+    }
+    // Calibrate s1 on 60 sampled anchor NPIs (npi % 100 == 0) with 1 CMS Doctors office
+    // (mask=4, practice — avoids NPPES echo dampening) and 4 unconfirmed sites so EM fits
+    // llr_pos(s1) > 1.8 (> BEST_OFFICE_MARGIN = 1.5).
+    for k in 10..70 {
+        let n = k * 100;
+        let good_st = format!("{n} Good Ave");
+        let good_ak = format!("00000000-0000-0000-0001-{n:012}");
+        writeln!(stage, "{n}_g\t{n}\t{good_st}\t\\N\t02001\t\\N\t{good_ak}\tpractice\t4\t\\N\tBB\t40.4\t-73.5\tstreet\tindividual\t\\N").unwrap();
+        for b in 0..4 {
+            let bad_st = format!("{n} Stale {b} Ave");
+            let bad_ak = format!("00000000-0000-0000-001{b}-{n:012}");
+            writeln!(stage, "{n}_b{b}\t{n}\t{bad_st}\t\\N\t02001\t\\N\t{bad_ak}\tpractice\t0\t\\N\tBB\t40.4\t-73.5\tstreet\tindividual\t\\N").unwrap();
+            writeln!(fhir, "{n}\t{bad_st}\t\\N\t02001\t\\N\t{bad_ak}\ts18").unwrap();
+        }
+        writeln!(fhir, "{n}\t{good_st}\t\\N\t02001\t\\N\t{good_ak}\ts1").unwrap();
+    }
+    fs::write(root.join("stage"), stage).unwrap();
+    fs::write(root.join("sources"), sources).unwrap();
+    fs::write(root.join("fhir"), fhir).unwrap();
+
+    // Inverted cutoff must fail closed.
+    let bad = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--scores-out",
+            "scores_bad",
+            "--work-dir",
+            "work_bad",
+            "--recent-cutoff",
+            "2024-12-17",
+            "--stale-primary-cutoff",
+            "2024-12-17",
+            "--shards",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("must be earlier than"));
+
+    let ok = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--scores-out",
+            "scores",
+            "--work-dir",
+            "work",
+            "--recent-cutoff",
+            "2024-12-17",
+            "--stale-primary-cutoff",
+            "2021-12-17",
+            "--shards",
+            "1",
+            "--sample-mod",
+            "100",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let text = fs::read_to_string(root.join("scores")).unwrap();
+    let row_b: Vec<_> = text
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .find(|cols| cols[0] == "301_b")
+        .expect("301_b row");
+    assert_eq!(row_b[10].parse::<i16>().unwrap(), 100);
+    // Parse s1's serialized LOO debit from payer_positive_logits JSON (column 12).
+    let logits_json = row_b[12];
+    let marker = "\"HOST:plan1.example.org\":";
+    let start = logits_json.find(marker).expect("plan1 debit in json") + marker.len();
+    let val_str = logits_json[start..]
+        .split([',', '}'])
+        .next()
+        .expect("numeric value");
+    let debit: f64 = val_str.parse().expect("valid f64 debit");
+    assert!(
+        debit > 1.55 && debit < 6.0,
+        "expected calibrated s1 (> 1.55 margin) unclipped saturated guard base debit (< 6.0), got {debit} in {logits_json}"
+    );
+}

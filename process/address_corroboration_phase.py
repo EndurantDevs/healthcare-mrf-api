@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -77,9 +78,11 @@ class _CorroborationAvailability:
     has_overlay_published_at: bool
     has_dataset_acquisition_root: bool
     has_eligible_col: bool
+    source_stats_exists: bool
     has_source_stats_table: bool
     has_source_stats_v8_cols: bool
     has_source_stats_version_col: bool
+    has_source_stats_pq_cols: bool
     has_global_logit_col: bool
     has_building_key_col: bool
     has_entity_subtype_col: bool
@@ -87,6 +90,7 @@ class _CorroborationAvailability:
     has_overlay_second_line_col: bool
     has_mrf_second_line_col: bool
     has_hospital_second_line_col: bool
+    has_npi_registry_dates: bool
     has_addr_canon_function: bool
 
 
@@ -267,12 +271,34 @@ async def _has_v8_stats_columns(has_stats_table: bool, db_schema: str, callbacks
     )
 
 
+async def _relation_exists_and_readable(
+    db_schema: str,
+    table_name: str,
+    callbacks: PayerCorroborationCallbacks,
+) -> tuple[bool, bool]:
+    """Return ``(exists, readable)`` distinguishing absent relations from denied SELECT."""
+    relation = f'"{db_schema}"."{table_name}"'
+    probe_sql = (
+        "SELECT CASE WHEN to_regclass(:relation) IS NULL THEN 'missing' "
+        "WHEN has_table_privilege(current_user, to_regclass(:relation), 'SELECT') THEN 'readable' "
+        "ELSE 'unreadable' END;"
+    )
+    state: Any = None
+    if preparation_admission._ADMISSION.get() is not None:
+        state = await preparation_admission.read_scalar(callbacks.database, probe_sql, relation=relation)
+    elif callable(getattr(callbacks.database, "scalar", None)):
+        state = await callbacks.database.scalar(probe_sql, relation=relation)
+    if state in ("missing", "readable", "unreadable"):
+        return state != "missing", state == "readable"
+    exists = await callbacks.has_table(db_schema, table_name)
+    return exists, exists
+
+
 async def _has_stale_source_stats_version(db_schema: str, callbacks: PayerCorroborationCallbacks) -> bool:
-    """Return True when published stats exist only for an older scoring version."""
+    """Return True when published stats contain any NULL or mismatched scoring version."""
     stale_sql = (
-        f'SELECT EXISTS (SELECT 1 FROM "{db_schema}".address_corroboration_source_stats) '
-        f'AND NOT EXISTS (SELECT 1 FROM "{db_schema}".address_corroboration_source_stats '
-        "WHERE scoring_version = :scoring_version);"
+        f'SELECT EXISTS (SELECT 1 FROM "{db_schema}".address_corroboration_source_stats '
+        "WHERE scoring_version IS DISTINCT FROM :scoring_version);"
     )
     params_by_name = {"scoring_version": payer_corroboration.SCORING_VERSION}
     if preparation_admission._ADMISSION.get() is not None:
@@ -280,6 +306,117 @@ async def _has_stale_source_stats_version(db_schema: str, callbacks: PayerCorrob
     if not callable(getattr(callbacks.database, "scalar", None)):
         return False
     return bool(await callbacks.database.scalar(stale_sql, **params_by_name))
+
+
+def _source_stats_snapshot_sql(db_schema: str, availability: _CorroborationAvailability) -> str:
+    """Build one MVCC snapshot query exporting ``address_corroboration_source_stats`` as JSON text."""
+    has_v8 = getattr(availability, "has_source_stats_v8_cols", False)
+    has_ver = getattr(availability, "has_source_stats_version_col", False)
+    has_pq = getattr(availability, "has_source_stats_pq_cols", False)
+    n_npis_expr = "n_npis" if has_v8 else "NULL::bigint"
+    p_expr = "sensitivity_p" if has_pq else "NULL::real"
+    q_expr = "false_positive_q" if has_pq else "NULL::real"
+    ver_expr = "scoring_version" if has_ver else "NULL::smallint"
+    canon_expr = "canonical_parent_key" if has_v8 else "NULL::varchar(128)"
+    cov_expr = "covered_states::text" if has_v8 else "NULL::text"
+    rho_expr = "high_rho_peers" if has_v8 else "NULL::jsonb"
+    return (
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object("
+        "'channel', channel, 'parent_key', parent_key, "
+        f"'n_npis', {n_npis_expr}, 'llr_pos', llr_pos, 'llr_neg', llr_neg, "
+        f"'sensitivity_p', {p_expr}, 'false_positive_q', {q_expr}, "
+        f"'scoring_version', {ver_expr}, 'canonical_parent_key', {canon_expr}, "
+        f"'covered_states', {cov_expr}, 'high_rho_peers', {rho_expr}"
+        ") ORDER BY channel, parent_key), '[]'::jsonb)::text "
+        f'FROM "{db_schema}".address_corroboration_source_stats;'
+    )
+
+
+async def _load_and_validate_source_stats_snapshot(
+    db_schema: str,
+    availability: _CorroborationAvailability,
+    callbacks: PayerCorroborationCallbacks,
+) -> str | None:
+    """Atomically read, validate, and pin one calibration snapshot for SQL corroboration."""
+    version = payer_corroboration.SCORING_VERSION
+    if getattr(availability, "source_stats_exists", False) and not availability.has_source_stats_table:
+        raise RuntimeError(
+            f'SQL corroboration cannot read "{db_schema}".address_corroboration_source_stats; '
+            "grant SELECT privilege before running SQL or partial corroboration."
+        )
+    if not availability.has_source_stats_table:
+        return None
+    snapshot_sql = _source_stats_snapshot_sql(db_schema, availability)
+    snapshot_payload: Any = None
+    if preparation_admission._ADMISSION.get() is not None:
+        snapshot_payload = await preparation_admission.read_scalar(callbacks.database, snapshot_sql)
+    elif callable(getattr(callbacks.database, "scalar", None)):
+        snapshot_payload = await callbacks.database.scalar(snapshot_sql)
+    if isinstance(snapshot_payload, str):
+        stat_entries = json.loads(snapshot_payload)
+        has_ver = getattr(availability, "has_source_stats_version_col", False)
+        if not has_ver and stat_entries:
+            raise RuntimeError(
+                f'SQL corroboration requires a versioned "{db_schema}".address_corroboration_source_stats '
+                f"table (scoring version {version}); populated unversioned calibration cannot be verified."
+            )
+        if has_ver and any(entry.get("scoring_version") != version for entry in stat_entries):
+            raise RuntimeError(
+                f"SQL corroboration requires clean scoring version {version} calibration "
+                f'rows in "{db_schema}".address_corroboration_source_stats; run a full entity_address_unified '
+                f"build with the compiled Rust scorer to fit and publish scoring version {version} calibration "
+                "weights before running SQL or partial corroboration."
+            )
+        return json.dumps(stat_entries, allow_nan=False)
+    if getattr(availability, "has_source_stats_version_col", False) and await _has_stale_source_stats_version(
+        db_schema, callbacks
+    ):
+        raise RuntimeError(
+            f"SQL corroboration requires clean scoring version {version} calibration "
+            f'rows in "{db_schema}".address_corroboration_source_stats; run a full entity_address_unified '
+            f"build with the compiled Rust scorer to fit and publish scoring version {version} calibration "
+            "weights before running SQL or partial corroboration."
+        )
+    return None
+
+
+async def _has_npi_registry_dates(db_schema: str, callbacks: PayerCorroborationCallbacks) -> bool:
+    """Verify current_user can SELECT ``(npi, last_update_date, certification_date)`` from ``npi``."""
+    priv_sql = (
+        "SELECT CASE WHEN to_regclass(:relation) IS NULL THEN 'missing' "
+        "WHEN (SELECT COUNT(*) = 3 FROM pg_catalog.pg_attribute "
+        "       WHERE attrelid = to_regclass(:relation) "
+        "         AND attname IN ('npi', 'last_update_date', 'certification_date') "
+        "         AND NOT attisdropped) "
+        "THEN (CASE WHEN (SELECT bool_and(has_column_privilege(current_user, attrelid, attname, 'SELECT')) "
+        "                  FROM pg_catalog.pg_attribute "
+        "                 WHERE attrelid = to_regclass(:relation) "
+        "                   AND attname IN ('npi', 'last_update_date', 'certification_date') "
+        "                   AND NOT attisdropped) "
+        "      THEN 'readable' ELSE 'unreadable' END) "
+        "ELSE 'missing_columns' END;"
+    )
+    relation = f'"{db_schema}"."npi"'
+    state: Any = None
+    if preparation_admission._ADMISSION.get() is not None:
+        state = await preparation_admission.read_scalar(callbacks.database, priv_sql, relation=relation)
+    elif callable(getattr(callbacks.database, "scalar", None)):
+        state = await callbacks.database.scalar(priv_sql, relation=relation)
+    if state == "readable":
+        return True
+    if state == "unreadable":
+        raise RuntimeError(
+            "V10 payer corroboration cannot read registry dates (npi, last_update_date, certification_date) "
+            f'from "{db_schema}".npi; grant SELECT privilege on those columns before running corroboration.'
+        )
+    if state in ("missing", "missing_columns"):
+        return False
+    return (
+        await callbacks.has_table(db_schema, "npi")
+        and await callbacks.has_table_column(db_schema, "npi", "npi")
+        and await callbacks.has_table_column(db_schema, "npi", "last_update_date")
+        and await callbacks.has_table_column(db_schema, "npi", "certification_date")
+    )
 
 
 async def _has_addr_canon_function(db_schema: str, callbacks: PayerCorroborationCallbacks) -> bool:
@@ -308,13 +445,49 @@ async def _has_addr_canon_function(db_schema: str, callbacks: PayerCorroboration
     return bool(await callbacks.database.scalar(v9_probe_sql))
 
 
-async def _resolve_corroboration_availability(
-    request: PayerCorroborationRequest,
+async def _source_stats_column_flags(
+    has_source_stats_table: bool,
+    db_schema: str,
     callbacks: PayerCorroborationCallbacks,
-) -> _CorroborationAvailability:
+) -> tuple[bool, bool, bool]:
+    """Return ``(has_v8_cols, has_version_col, has_pq_cols)`` for ``address_corroboration_source_stats``."""
+    if not has_source_stats_table:
+        return False, False, False
+    has_col = callbacks.has_table_column
+    return (
+        await _has_v8_stats_columns(True, db_schema, callbacks),
+        await has_col(db_schema, "address_corroboration_source_stats", "scoring_version"),
+        await has_col(db_schema, "address_corroboration_source_stats", "sensitivity_p")
+        and await has_col(db_schema, "address_corroboration_source_stats", "false_positive_q"),
+    )
+
+
+async def _second_line_column_flags(
+    db_schema: str,
+    stage_table: str,
+    has_overlay: bool,
+    has_mrf_evidence: bool,
+    has_hospital: bool,
+    callbacks: PayerCorroborationCallbacks,
+) -> tuple[bool, bool, bool, bool]:
+    """Return ``(stage, overlay, mrf, hospital)`` second-line column presence flags."""
+    has_col = callbacks.has_table_column
+    return (
+        await has_col(db_schema, stage_table, "second_line"),
+        has_overlay and await has_col(db_schema, "provider_directory_address_overlay", "second_line"),
+        has_mrf_evidence and await has_col(db_schema, "mrf_address_evidence", "second_line"),
+        has_hospital and await has_col(db_schema, "provider_enrollment_hospital", "address_line_2"),
+    )
+
+
+async def _table_readability_flags(
+    request: PayerCorroborationRequest,
+    overlay_physical: str,
+    archive_physical: str,
+    callbacks: PayerCorroborationCallbacks,
+) -> tuple[bool, bool, bool, bool, bool, bool, bool, bool]:
+    """Check readability of source, overlay, dataset, archive, hospital, MRF, and stats tables."""
     db_schema = request.db_schema
-    overlay_physical = candidate_preparation.table_name("provider_directory_address_overlay")
-    archive_physical = candidate_preparation.table_name("address_archive_v2")
     has_overlay = await _is_available_readable(
         request, "provider_directory_address_overlay", overlay_physical, callbacks
     )
@@ -329,7 +502,45 @@ async def _resolve_corroboration_availability(
         request, "provider_enrollment_hospital", "provider_enrollment_hospital", callbacks
     )
     has_mrf_evidence = await _is_table_readable(db_schema, "mrf_address_evidence", callbacks)
-    has_source_stats_table = await _is_table_readable(db_schema, "address_corroboration_source_stats", callbacks)
+    source_stats_exists, has_source_stats_table = await _relation_exists_and_readable(
+        db_schema, "address_corroboration_source_stats", callbacks
+    )
+    return (
+        has_overlay,
+        has_source,
+        has_dataset,
+        has_archive,
+        has_hospital,
+        has_mrf_evidence,
+        source_stats_exists,
+        has_source_stats_table,
+    )
+
+
+async def _resolve_corroboration_availability(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+) -> _CorroborationAvailability:
+    """Inspect readable source tables, schema columns, and SQL canonicalization functions."""
+    db_schema = request.db_schema
+    overlay_physical = candidate_preparation.table_name("provider_directory_address_overlay")
+    archive_physical = candidate_preparation.table_name("address_archive_v2")
+    (
+        has_overlay,
+        has_source,
+        has_dataset,
+        has_archive,
+        has_hospital,
+        has_mrf_evidence,
+        source_stats_exists,
+        has_source_stats_table,
+    ) = await _table_readability_flags(request, overlay_physical, archive_physical, callbacks)
+    has_v8_cols, has_version_col, has_pq_cols = await _source_stats_column_flags(
+        has_source_stats_table, db_schema, callbacks
+    )
+    stage_l2, overlay_l2, mrf_l2, hospital_l2 = await _second_line_column_flags(
+        db_schema, request.stage_table, has_overlay, has_mrf_evidence, has_hospital, callbacks
+    )
     has_col = callbacks.has_table_column
     return _CorroborationAvailability(
         has_overlay=has_overlay,
@@ -349,19 +560,19 @@ async def _resolve_corroboration_availability(
         has_dataset_acquisition_root=has_dataset
         and await has_col(db_schema, "provider_directory_endpoint_dataset", "acquisition_root_run_id"),
         has_eligible_col=has_source and await has_col(db_schema, "provider_directory_source", "corroboration_eligible"),
+        source_stats_exists=source_stats_exists,
         has_source_stats_table=has_source_stats_table,
-        has_source_stats_v8_cols=await _has_v8_stats_columns(has_source_stats_table, db_schema, callbacks),
-        has_source_stats_version_col=has_source_stats_table
-        and await has_col(db_schema, "address_corroboration_source_stats", "scoring_version"),
+        has_source_stats_v8_cols=has_v8_cols,
+        has_source_stats_version_col=has_version_col,
+        has_source_stats_pq_cols=has_pq_cols,
         has_global_logit_col=await has_col(db_schema, request.stage_table, "global_logit"),
         has_building_key_col=await has_col(db_schema, request.stage_table, "building_key"),
         has_entity_subtype_col=await has_col(db_schema, request.stage_table, "entity_subtype"),
-        has_stage_second_line_col=await has_col(db_schema, request.stage_table, "second_line"),
-        has_overlay_second_line_col=has_overlay
-        and await has_col(db_schema, "provider_directory_address_overlay", "second_line"),
-        has_mrf_second_line_col=has_mrf_evidence and await has_col(db_schema, "mrf_address_evidence", "second_line"),
-        has_hospital_second_line_col=has_hospital
-        and await has_col(db_schema, "provider_enrollment_hospital", "address_line_2"),
+        has_stage_second_line_col=stage_l2,
+        has_overlay_second_line_col=overlay_l2,
+        has_mrf_second_line_col=mrf_l2,
+        has_hospital_second_line_col=hospital_l2,
+        has_npi_registry_dates=await _has_npi_registry_dates(db_schema, callbacks),
         has_addr_canon_function=await _has_addr_canon_function(db_schema, callbacks),
     )
 
@@ -490,6 +701,7 @@ async def _run_rust_corroboration(
         has_overlay_second_line=getattr(availability, "has_overlay_second_line_col", False),
         has_mrf_second_line=getattr(availability, "has_mrf_second_line_col", False),
         has_hospital_second_line=getattr(availability, "has_hospital_second_line_col", False),
+        has_npi_registry_dates=getattr(availability, "has_npi_registry_dates", False),
         shards=runtime.shards,
     )
     report_by_field = await payer_corroboration_rust.run_rust_payer_corroboration(
@@ -502,6 +714,7 @@ async def _run_rust_corroboration(
     if availability.has_source_stats_table and request.affected_group_table is None:
         # A separate publisher may finish the handoff after the scorer has changed.
         request.context_by_key["payer_source_stats"] = _build_source_stats_entries(report_by_field)
+        request.context_by_key["payer_source_stats_fitted"] = True
     callbacks.record_phase_timing(
         request.context_by_key,
         "entity-address-unified rust v5 payer corroboration",
@@ -651,6 +864,10 @@ def _build_shard_sql_config(
     runtime: _CorroborationRuntime,
     hospital_table: str | None,
     remainder: int,
+    *,
+    recent_cutoff_iso: str,
+    stale_primary_cutoff_iso: str,
+    source_stats_snapshot_json: str | None = None,
 ) -> payer_corroboration.ShardCorroborationSqlConfig:
     """Assemble the SQL shard configuration for one corroboration remainder."""
     return payer_corroboration.ShardCorroborationSqlConfig(
@@ -660,6 +877,7 @@ def _build_shard_sql_config(
         has_source_stats_table=availability.has_source_stats_table,
         has_source_stats_v8_columns=getattr(availability, "has_source_stats_v8_cols", False),
         has_source_stats_version_column=getattr(availability, "has_source_stats_version_col", False),
+        has_source_stats_pq_columns=getattr(availability, "has_source_stats_pq_cols", True),
         has_global_logit_column=availability.has_global_logit_col,
         has_building_key_column=availability.has_building_key_col,
         has_entity_subtype_column=getattr(availability, "has_entity_subtype_col", False),
@@ -667,8 +885,30 @@ def _build_shard_sql_config(
         alias_table=runtime.alias_table,
         affected_group_table=request.affected_group_table,
         has_second_line_column=getattr(availability, "has_stage_second_line_col", False),
-        recent_cutoff_iso=payer_corroboration_rust._recent_cutoff_iso(),
+        has_npi_registry_dates=getattr(availability, "has_npi_registry_dates", False),
+        recent_cutoff_iso=recent_cutoff_iso,
+        stale_primary_cutoff_iso=stale_primary_cutoff_iso,
+        source_stats_snapshot_json=source_stats_snapshot_json,
     )
+
+
+async def _run_corroboration_shard_batches(
+    runtime: _CorroborationRuntime,
+    callbacks: PayerCorroborationCallbacks,
+    apply_shard: Callable[[int], Awaitable[None]],
+) -> None:
+    """Execute SQL corroboration shards concurrently outside transactions, sequentially inside them."""
+    if runtime.shards > 1 and callbacks.database._transaction_binding() is None:
+        sem = asyncio.Semaphore(runtime.concurrency)
+
+        async def _guarded(remainder: int) -> None:
+            async with sem:
+                await apply_shard(remainder)
+
+        await address_batches.gather(*(_guarded(i) for i in range(runtime.shards)))
+    else:
+        for remainder in range(runtime.shards):
+            await apply_shard(remainder)
 
 
 async def _apply_corroboration_shards(
@@ -677,11 +917,25 @@ async def _apply_corroboration_shards(
     availability: _CorroborationAvailability,
     runtime: _CorroborationRuntime,
     hospital_table: str | None,
+    *,
+    source_stats_snapshot_json: str | None = None,
 ) -> None:
     """Analyze the staged address table and apply SQL corroboration across all shards."""
+    ref_date = payer_corroboration_rust._semantic_reference_date()
+    recent_cutoff_iso = payer_corroboration_rust._recent_cutoff_iso(ref_date)
+    stale_primary_cutoff_iso = payer_corroboration_rust._stale_primary_cutoff_iso(ref_date)
 
     async def _apply_shard(remainder: int) -> None:
-        shard_config = _build_shard_sql_config(request, availability, runtime, hospital_table, remainder)
+        shard_config = _build_shard_sql_config(
+            request,
+            availability,
+            runtime,
+            hospital_table,
+            remainder,
+            recent_cutoff_iso=recent_cutoff_iso,
+            stale_primary_cutoff_iso=stale_primary_cutoff_iso,
+            source_stats_snapshot_json=source_stats_snapshot_json,
+        )
         await callbacks.run_sql_phase(
             payer_corroboration.apply_payer_corroboration_shard_sql(
                 request.db_schema, request.stage_table, runtime.corrob_table, config=shard_config
@@ -709,17 +963,7 @@ async def _apply_corroboration_shards(
         emit_start=True,
         emit_done=True,
     )
-    if runtime.shards > 1 and callbacks.database._transaction_binding() is None:
-        sem = asyncio.Semaphore(runtime.concurrency)
-
-        async def _guarded(remainder: int) -> None:
-            async with sem:
-                await _apply_shard(remainder)
-
-        await address_batches.gather(*(_guarded(i) for i in range(runtime.shards)))
-    else:
-        for remainder in range(runtime.shards):
-            await _apply_shard(remainder)
+    await _run_corroboration_shard_batches(runtime, callbacks, _apply_shard)
 
 
 def _build_corroboration_runtime(
@@ -755,6 +999,7 @@ async def run_payer_corroboration_phase(
 ) -> None:
     """Compute building-level cross-payer corroboration and inverse-fanout confidence scores."""
     request.context_by_key.pop("payer_source_stats", None)
+    request.context_by_key.pop("payer_source_stats_fitted", None)
     if not callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION", True):
         return
     if not await callbacks.has_table_column(request.db_schema, request.stage_table, "distinct_payer_count"):
@@ -764,37 +1009,42 @@ async def run_payer_corroboration_phase(
     availability = await _resolve_corroboration_availability(request, callbacks)
     if not availability.has_addr_canon_function:
         raise RuntimeError(
-            f'V9 payer corroboration requires canonical V9 SQL functions "{request.db_schema}".addr_street_norm_v1 '
+            f'V10 payer corroboration requires canonical V9 SQL functions "{request.db_schema}".addr_street_norm_v1 '
             f'and "{request.db_schema}".addr_unit_norm_v1 '
             "(apply migration 20261217120000_replay_address_canon_v9_and_evidence_match_v2)."
         )
-    if (
-        request.affected_group_table
-        and availability.has_source_stats_table
-        and getattr(availability, "has_source_stats_version_col", False)
-        and await _has_stale_source_stats_version(request.db_schema, callbacks)
-    ):
+    if getattr(availability, "source_stats_exists", False) and not availability.has_source_stats_table:
         raise RuntimeError(
-            f"Partial refresh requires published scoring version {payer_corroboration.SCORING_VERSION} calibration "
-            f'rows in "{request.db_schema}".address_corroboration_source_stats; run a full entity_address_unified '
-            f"build that fits and publishes scoring version {payer_corroboration.SCORING_VERSION} calibration weights "
-            "before running a partial refresh."
+            f'V10 payer corroboration cannot read "{request.db_schema}".address_corroboration_source_stats; '
+            "grant SELECT privilege before running payer corroboration."
         )
+    rust_binary = _resolve_rust_binary(callbacks, availability, request.affected_group_table)
+    stats_snapshot_json: str | None = None
+    if rust_binary is None:
+        stats_snapshot_json = await _load_and_validate_source_stats_snapshot(request.db_schema, availability, callbacks)
     # The weights belong to this address snapshot, including after a partial refresh or rollback.
     if not await callbacks.has_table_column(request.db_schema, request.stage_table, "payer_positive_logits"):
         await preparation_admission.stage_status(
             f"ALTER TABLE {request.db_schema}.{request.stage_table} ADD COLUMN payer_positive_logits jsonb"
         )
-    rust_binary = _resolve_rust_binary(callbacks, availability, request.affected_group_table)
     if rust_binary is not None:
         await _run_rust_corroboration(rust_binary, request, callbacks, availability, runtime)
         return
 
     async with _office_alias_table(request, availability, runtime):
-        await _run_sql_corroboration(request, callbacks, availability, runtime)
+        await _run_sql_corroboration(
+            request, callbacks, availability, runtime, source_stats_snapshot_json=stats_snapshot_json
+        )
 
 
-async def _run_sql_corroboration(request, callbacks, availability, runtime) -> None:
+async def _run_sql_corroboration(
+    request,
+    callbacks,
+    availability,
+    runtime,
+    *,
+    source_stats_snapshot_json: str | None = None,
+) -> None:
     hospital_table: str | None = None
     await preparation_admission.create_stage_sql(
         request.db_schema,
@@ -818,7 +1068,14 @@ async def _run_sql_corroboration(request, callbacks, availability, runtime) -> N
             await _index_corroboration_pairs(request, callbacks, runtime)
         if availability.has_hospital:
             hospital_table = await _prepare_hospital_buildings(request, callbacks, availability, runtime)
-        await _apply_corroboration_shards(request, callbacks, availability, runtime, hospital_table)
+        await _apply_corroboration_shards(
+            request,
+            callbacks,
+            availability,
+            runtime,
+            hospital_table,
+            source_stats_snapshot_json=source_stats_snapshot_json,
+        )
     finally:
         if hospital_table is not None:
             await preparation_admission.drop_stage(request.db_schema, hospital_table)

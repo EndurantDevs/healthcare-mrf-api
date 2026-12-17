@@ -9,7 +9,7 @@ import logging
 import os
 import tempfile
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,7 @@ class RustScorerCommandConfig:
     credits_out: Path | None = None
     stats_out: Path | None = None
     recent_cutoff: str | None = None
+    stale_primary_cutoff: str | None = None
     shards: int = 64
     sample_mod: int = 100
     clone_min_pairs: int = 50
@@ -84,6 +85,7 @@ class RustCorroborationConfig:
     has_overlay_second_line: bool = False
     has_mrf_second_line: bool = False
     has_hospital_second_line: bool = False
+    has_npi_registry_dates: bool = False
     shards: int = 64
     threads: int | None = None
 
@@ -102,17 +104,55 @@ class _RustWorkPaths:
     work_dir: Path
 
 
+def _coerce_semantic_date(raw_as_of: Any) -> date | None:
+    if isinstance(raw_as_of, datetime):
+        return raw_as_of.date()
+    if isinstance(raw_as_of, date):
+        return raw_as_of
+    if isinstance(raw_as_of, str) and raw_as_of.strip():
+        return date.fromisoformat(raw_as_of.strip())
+    return None
+
+
+def _semantic_reference_date(reference: date | None = None) -> date:
+    if reference is not None:
+        return reference
+    source_query_var = getattr(candidate_preparation, "_SOURCE_QUERY", None)
+    if source_query_var is not None:
+        source_query = source_query_var.get()
+        if (resolved := _coerce_semantic_date(getattr(source_query, "semantic_as_of", None))) is not None:
+            return resolved
+    current_fn = getattr(candidate_preparation, "current", None)
+    if callable(current_fn):
+        inputs = current_fn()
+        if (resolved := _coerce_semantic_date(getattr(inputs, "semantic_as_of", None))) is not None:
+            return resolved
+    semantic_date = getattr(candidate_preparation, "semantic_as_of_date", None)
+    if callable(semantic_date):
+        if (resolved := _coerce_semantic_date(semantic_date())) is not None:
+            return resolved
+    return datetime.now(UTC).date()
+
+
 def _recent_cutoff_iso(reference: date | None = None) -> str:
-    if reference is None:
-        semantic_date = getattr(candidate_preparation, "semantic_as_of_date", None)
-        if callable(semantic_date):
-            reference = semantic_date()
-    ref = reference or date.today()
+    ref = _semantic_reference_date(reference)
     return scoring.subtract_calendar_months(ref, scoring.RECENT_PRIMARY_LOOKBACK_MONTHS).isoformat()
+
+
+def _stale_primary_cutoff_iso(reference: date | None = None) -> str:
+    ref = _semantic_reference_date(reference)
+    return scoring.subtract_calendar_months(ref, scoring.STALE_PRIMARY_LOOKBACK_MONTHS).isoformat()
 
 
 def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> list[str]:
     """Construct exact CLI arguments for ``address_corroboration_score``."""
+    ref = _semantic_reference_date()
+    recent_cutoff = config.recent_cutoff or _recent_cutoff_iso(ref)
+    stale_cutoff = config.stale_primary_cutoff or (
+        scoring.subtract_calendar_months(date.fromisoformat(recent_cutoff), 36).isoformat()
+        if config.recent_cutoff
+        else _stale_primary_cutoff_iso(ref)
+    )
     command_args = [
         str(binary),
         "--stage",
@@ -122,7 +162,9 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
         "--scores-out",
         str(config.scores_out),
         "--recent-cutoff",
-        config.recent_cutoff or _recent_cutoff_iso(),
+        recent_cutoff,
+        "--stale-primary-cutoff",
+        stale_cutoff,
         "--shards",
         str(max(1, int(config.shards))),
         "--sample-mod",
@@ -185,9 +227,25 @@ def _source_stats_extra_clauses(*, has_version_col: bool, has_v8_meta: bool) -> 
     return extra_cols, extra_select, extra_update
 
 
-async def publish_source_stats(database, db_schema: str, entries: list[dict]) -> None:
+async def publish_context_source_stats(database, db_schema: str, context_by_key: dict) -> None:
+    """Publish calibration weights from cutover context, clearing only on an authoritative full fit."""
+    source_stats = context_by_key.get("payer_source_stats")
+    is_fitted = context_by_key.get("payer_source_stats_fitted") is True
+    if source_stats is not None and (source_stats or is_fitted):
+        await publish_source_stats(database, db_schema, source_stats, clear_when_empty=is_fitted)
+
+
+async def publish_source_stats(
+    database,
+    db_schema: str,
+    entries: list[dict],
+    *,
+    clear_when_empty: bool = False,
+) -> None:
     """Replace the full fit in the transaction that publishes its addresses."""
     if not entries:
+        if clear_when_empty:
+            await database.status(f'DELETE FROM "{db_schema}".address_corroboration_source_stats')
         return
     # Legacy fits are safe only on tables that do not label weights by version.
     version = entries[0].get("scoring_version")
@@ -271,6 +329,7 @@ def _corroboration_export_specs(
                 affected_group_table=config.affected_group_table,
                 has_entity_subtype_column=config.has_entity_subtype,
                 has_second_line_column=config.has_stage_second_line,
+                has_npi_registry_dates=config.has_npi_registry_dates,
             ),
         ),
         (
@@ -350,14 +409,14 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
 
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
-        f"{binary} must support address-corroboration/5. Rebuild the Rust scorer or set "
+        f"{binary} must support address-corroboration/6. Rebuild the Rust scorer or set "
         f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
     )
     try:
         stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
     except (OSError, RuntimeError, TimeoutError) as exc:
         raise RuntimeError(diagnostic) from exc
-    if stdout != b"address-corroboration/5\n":
+    if stdout != b"address-corroboration/6\n":
         raise RuntimeError(diagnostic)
 
 
@@ -413,6 +472,7 @@ def _build_scorer_config(paths: _RustWorkPaths, config: RustCorroborationConfig)
     is_partial = bool(config.affected_group_table)
     sample_mod = 1 if is_partial else max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "100")))
     clone_min = 15 if is_partial else max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_CLONE_MIN_PAIRS", "50")))
+    ref = _semantic_reference_date()
     return RustScorerCommandConfig(
         stage_path=paths.stage_path,
         work_dir=paths.work_dir,
@@ -424,6 +484,8 @@ def _build_scorer_config(paths: _RustWorkPaths, config: RustCorroborationConfig)
         hospitals_path=paths.hospitals_path,
         aliases_path=paths.aliases_path,
         stats_out=paths.stats_out,
+        recent_cutoff=_recent_cutoff_iso(ref),
+        stale_primary_cutoff=_stale_primary_cutoff_iso(ref),
         shards=max(1, min(64, 8 if is_partial else config.shards)),
         sample_mod=sample_mod,
         clone_min_pairs=clone_min,
