@@ -306,15 +306,20 @@ def _fast_zip5_expr(col_expr: str) -> str:
     )
 
 
-_NPI_BASE_CTE_TEMPLATE = """
-        npi_base AS (
-            SELECT
-                n.npi::bigint AS npi,
-                n.entity_type_code
-            FROM {schema}.{table_name} n
-            JOIN active_npis a ON a.npi = n.npi
-        ),
-        """
+_NPI_BASE_TEMP_SQL_TEMPLATE = """
+        CREATE TEMP TABLE pq_p1_npi_base ON COMMIT DROP AS
+        SELECT DISTINCT ON (n.npi)
+            n.npi::bigint AS npi,
+            n.entity_type_code::int AS entity_type_code
+        FROM {schema}.{table_name} n
+        JOIN pg_temp.pq_p1_active_npis a ON a.npi = n.npi
+        ORDER BY n.npi;
+    """
+
+_EMPTY_NPI_BASE_TEMP_SQL = """
+        CREATE TEMP TABLE pq_p1_npi_base ON COMMIT DROP AS
+        SELECT NULL::bigint AS npi, NULL::int AS entity_type_code WHERE FALSE;
+    """
 
 _TAXONOMY_RANKED_CTE_TEMPLATE = """
         taxonomy_ranked AS (
@@ -322,7 +327,7 @@ _TAXONOMY_RANKED_CTE_TEMPLATE = """
                 t.npi::bigint AS npi,
                 NULLIF(UPPER(BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, ''))), '') AS taxonomy_code
             FROM {schema}.{table_name} t
-            JOIN active_npis a ON a.npi = t.npi
+            JOIN pg_temp.pq_p1_active_npis a ON a.npi = t.npi
             WHERE NULLIF(BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, '')), '') IS NOT NULL
             ORDER BY
                 t.npi,
@@ -342,43 +347,94 @@ _NUCC_DEDUP_CTE_TEMPLATE = """
         ),
         """
 
-_ENRICHMENT_CTE_TEMPLATE = """
-        provider_enrichment_choice AS (
-            SELECT
-                e.npi::bigint AS npi,
-                ({state_expr})::varchar AS state,
-                COALESCE(e.has_any_enrollment, FALSE)::boolean AS has_enrollment,
-                COALESCE(e.has_hospital_enrollment, FALSE)::boolean AS has_hospital_enrollment,
-                COALESCE(e.has_hha_enrollment, FALSE)::boolean AS has_hha_enrollment,
-                COALESCE(e.has_hospice_enrollment, FALSE)::boolean AS has_hospice_enrollment,
-                COALESCE(e.has_fqhc_enrollment, FALSE)::boolean AS has_fqhc_enrollment,
-                COALESCE(e.has_rhc_enrollment, FALSE)::boolean AS has_rhc_enrollment,
-                COALESCE(e.has_snf_enrollment, FALSE)::boolean AS has_snf_enrollment
-            FROM {schema}.{table_name} e
-            JOIN active_npis a ON a.npi = e.npi
-        ),
-        """
+_ENRICHMENT_TEMP_SQL_TEMPLATE = """
+        CREATE TEMP TABLE pq_p1_enrichment ON COMMIT DROP AS
+        SELECT DISTINCT ON (e.npi)
+            e.npi::bigint AS npi,
+            ({state_expr})::varchar AS state,
+            COALESCE(e.has_any_enrollment, FALSE)::boolean AS has_enrollment,
+            COALESCE(e.has_hospital_enrollment, FALSE)::boolean AS has_hospital_enrollment,
+            COALESCE(e.has_hha_enrollment, FALSE)::boolean AS has_hha_enrollment,
+            COALESCE(e.has_hospice_enrollment, FALSE)::boolean AS has_hospice_enrollment,
+            COALESCE(e.has_fqhc_enrollment, FALSE)::boolean AS has_fqhc_enrollment,
+            COALESCE(e.has_rhc_enrollment, FALSE)::boolean AS has_rhc_enrollment,
+            COALESCE(e.has_snf_enrollment, FALSE)::boolean AS has_snf_enrollment
+        FROM {schema}.{table_name} e
+        JOIN pg_temp.pq_p1_active_npis a ON a.npi = e.npi
+        ORDER BY e.npi;
+    """
 
-_EMPTY_ENRICHMENT_CTE = """
-        provider_enrichment_choice AS (
-            SELECT
-                NULL::bigint AS npi, NULL::varchar AS state, FALSE AS has_enrollment,
-                FALSE AS has_hospital_enrollment, FALSE AS has_hha_enrollment,
-                FALSE AS has_hospice_enrollment, FALSE AS has_fqhc_enrollment,
-                FALSE AS has_rhc_enrollment, FALSE AS has_snf_enrollment
-            WHERE FALSE
-        ),
-        """
+_EMPTY_ENRICHMENT_TEMP_SQL = """
+        CREATE TEMP TABLE pq_p1_enrichment ON COMMIT DROP AS
+        SELECT
+            NULL::bigint AS npi, NULL::varchar AS state, FALSE::boolean AS has_enrollment,
+            FALSE::boolean AS has_hospital_enrollment, FALSE::boolean AS has_hha_enrollment,
+            FALSE::boolean AS has_hospice_enrollment, FALSE::boolean AS has_fqhc_enrollment,
+            FALSE::boolean AS has_rhc_enrollment, FALSE::boolean AS has_snf_enrollment
+        WHERE FALSE;
+    """
+
+
+def _phase1_temp_table_stmts(table_name: str, create_sql: str, *, add_pk: bool = True) -> tuple[str, ...]:
+    """Return idempotent DROP, CREATE TEMP, optional PK, and ANALYZE statements."""
+    stmts = [
+        f"DROP TABLE IF EXISTS pg_temp.{table_name};",
+        create_sql,
+    ]
+    if add_pk:
+        stmts.append(f"ALTER TABLE pg_temp.{table_name} ADD PRIMARY KEY (npi);")
+    stmts.append(f"ANALYZE pg_temp.{table_name};")
+    return tuple(stmts)
+
+
+def _phase1_identity_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
+    """Materialize analyzed provider_universe, active_npis, npi_base, and enrichment temp tables."""
+    schema = ctx["schema"]
+    universe_sql = f"""
+        CREATE TEMP TABLE pq_p1_provider_universe ON COMMIT DROP AS
+        SELECT DISTINCT p.npi::bigint AS npi, p.year::int AS year
+        FROM {schema}.{PricingProvider.__tablename__} p
+        WHERE {_years_filter_sql(ctx, "p.year")}
+          AND p.npi IS NOT NULL
+        UNION
+        SELECT DISTINCT q.npi::bigint AS npi, q.year::int AS year
+        FROM {schema}.{ctx["qpp_table"]} q
+        WHERE {_years_filter_sql(ctx, "q.year")}
+          AND q.npi IS NOT NULL;
+    """
+    active_sql = """
+        CREATE TEMP TABLE pq_p1_active_npis ON COMMIT DROP AS
+        SELECT DISTINCT npi::bigint AS npi
+        FROM pg_temp.pq_p1_provider_universe;
+    """
+    npi_sql = (
+        _NPI_BASE_TEMP_SQL_TEMPLATE.format(schema=schema, table_name=NPIData.__tablename__)
+        if ctx["npi_table_exists"]
+        else _EMPTY_NPI_BASE_TEMP_SQL
+    )
+    enrichment_sql = (
+        _ENRICHMENT_TEMP_SQL_TEMPLATE.format(
+            schema=schema,
+            table_name=ProviderEnrichmentSummary.__tablename__,
+            state_expr=_state_code_sql("e.primary_state"),
+        )
+        if ctx["provider_enrichment_exists"]
+        else _EMPTY_ENRICHMENT_TEMP_SQL
+    )
+    return (
+        "DROP TABLE IF EXISTS pg_temp.pq_p1_provider_universe;",
+        universe_sql,
+        "CREATE INDEX pq_p1_provider_universe_npi_idx ON pg_temp.pq_p1_provider_universe (npi);",
+        "ANALYZE pg_temp.pq_p1_provider_universe;",
+        *_phase1_temp_table_stmts("pq_p1_active_npis", active_sql),
+        *_phase1_temp_table_stmts("pq_p1_npi_base", npi_sql),
+        *_phase1_temp_table_stmts("pq_p1_enrichment", enrichment_sql),
+    )
 
 
 def _phase1_identity_ctes(ctx: dict[str, Any]) -> str:
-    """Render Phase 1 provider identity, taxonomy, NUCC, and enrollment CTEs."""
+    """Render Phase 1 taxonomy and NUCC CTEs backed by analyzed temp tables."""
     schema = ctx["schema"]
-    npi_cte = (
-        _NPI_BASE_CTE_TEMPLATE.format(schema=schema, table_name=NPIData.__tablename__)
-        if ctx["npi_table_exists"]
-        else "npi_base AS (SELECT NULL::bigint AS npi, NULL::int AS entity_type_code WHERE FALSE),"
-    )
     taxonomy_cte = (
         _TAXONOMY_RANKED_CTE_TEMPLATE.format(schema=schema, table_name=NPIDataTaxonomy.__tablename__)
         if ctx["taxonomy_table_exists"]
@@ -393,93 +449,93 @@ def _phase1_identity_ctes(ctx: dict[str, Any]) -> str:
         )
     else:
         nucc_cte = "nucc_dedup AS (SELECT NULL::varchar AS code_upper, NULL::varchar AS classification WHERE FALSE),"
-    enrichment_cte = (
-        _ENRICHMENT_CTE_TEMPLATE.format(
-            schema=schema,
-            table_name=ProviderEnrichmentSummary.__tablename__,
-            state_expr=_state_code_sql("e.primary_state"),
-        )
-        if ctx["provider_enrichment_exists"]
-        else _EMPTY_ENRICHMENT_CTE
-    )
-    return npi_cte + taxonomy_cte + nucc_cte + enrichment_cte
+    return taxonomy_cte + nucc_cte
 
 
-_DOCTOR_ADDR_CTE_TEMPLATE = """
-        doctor_address_choice AS (
-            SELECT DISTINCT ON (d.npi)
-                d.npi::bigint AS npi,
-                ({doc_state})::varchar AS state,
-                ({doc_zip})::varchar AS zip5
-            FROM {schema}.{table_name} d
-            JOIN active_npis a ON a.npi = d.npi
-            WHERE ({doc_zip}) IS NOT NULL
-               OR ({doc_state}) IS NOT NULL
-            ORDER BY
-                d.npi,
-                (({doc_zip}) IS NOT NULL) DESC,
-                (({doc_state}) IS NOT NULL) DESC,
-                d.updated_at DESC NULLS LAST,
-                d.address_checksum ASC
-        ),
-        """
+_DOCTOR_ADDR_TEMP_SQL_TEMPLATE = """
+        CREATE TEMP TABLE pq_p1_doctor_addr ON COMMIT DROP AS
+        SELECT DISTINCT ON (d.npi)
+            d.npi::bigint AS npi,
+            ({doc_state})::varchar AS state,
+            ({doc_zip})::varchar AS zip5
+        FROM {schema}.{table_name} d
+        JOIN pg_temp.pq_p1_active_npis a ON a.npi = d.npi
+        WHERE ({doc_zip}) IS NOT NULL
+           OR ({doc_state}) IS NOT NULL
+        ORDER BY
+            d.npi,
+            (({doc_zip}) IS NOT NULL) DESC,
+            (({doc_state}) IS NOT NULL) DESC,
+            d.updated_at DESC NULLS LAST,
+            d.address_checksum ASC;
+    """
 
-_UNIFIED_ADDR_CTE_TEMPLATE = """
-        unified_address_choice AS (
-            SELECT DISTINCT ON (COALESCE(u.npi, u.inferred_npi))
-                COALESCE(u.npi, u.inferred_npi)::bigint AS npi,
-                ({uni_state})::varchar AS state,
-                ({uni_zip})::varchar AS zip5
-            FROM {schema}.{table_name} u
-            JOIN active_npis a ON a.npi = COALESCE(u.npi, u.inferred_npi)
-            WHERE u.type IN ('practice', 'primary', 'secondary', 'site')
-              AND (({uni_zip}) IS NOT NULL OR ({uni_state}) IS NOT NULL)
-            ORDER BY
-                COALESCE(u.npi, u.inferred_npi),
-                (({uni_zip}) IS NOT NULL) DESC,
-                {confirmed_order}
-                {source_count_order}
-                CASE u.type WHEN 'practice' THEN 0 WHEN 'primary' THEN 1 WHEN 'secondary' THEN 2 ELSE 3 END ASC,
-                (({uni_state}) IS NOT NULL) DESC,
-                {checksum_order}
-        ),
-        """
+_UNIFIED_ADDR_TEMP_SQL_TEMPLATE = """
+        CREATE TEMP TABLE pq_p1_unified_addr ON COMMIT DROP AS
+        SELECT DISTINCT ON (COALESCE(u.npi, u.inferred_npi))
+            COALESCE(u.npi, u.inferred_npi)::bigint AS npi,
+            ({uni_state})::varchar AS state,
+            ({uni_zip})::varchar AS zip5
+        FROM {schema}.{table_name} u
+        JOIN pg_temp.pq_p1_need_ua a ON a.npi = COALESCE(u.npi, u.inferred_npi)
+        WHERE u.type IN ('practice', 'primary', 'secondary', 'site')
+          AND (({uni_zip}) IS NOT NULL OR ({uni_state}) IS NOT NULL)
+        ORDER BY
+            COALESCE(u.npi, u.inferred_npi),
+            (({uni_zip}) IS NOT NULL) DESC,
+            {confirmed_order}
+            {source_count_order}
+            CASE u.type WHEN 'practice' THEN 0 WHEN 'primary' THEN 1 WHEN 'secondary' THEN 2 ELSE 3 END ASC,
+            (({uni_state}) IS NOT NULL) DESC,
+            {checksum_order};
+    """
 
-_NPI_ADDR_CTE_TEMPLATE = """
-        npi_address_choice AS (
-            SELECT DISTINCT ON (a.npi)
-                a.npi::bigint AS npi,
-                ({npi_state})::varchar AS state,
-                ({npi_zip})::varchar AS zip5
-            FROM {schema}.{table_name} a
-            JOIN active_npis act ON act.npi = a.npi
-            WHERE a.type IN ('primary', 'practice', 'secondary')
-              AND (({npi_zip}) IS NOT NULL OR ({npi_state}) IS NOT NULL)
-            ORDER BY
-                a.npi,
-                CASE a.type WHEN 'practice' THEN 0 WHEN 'primary' THEN 1 WHEN 'secondary' THEN 2 ELSE 3 END ASC,
-                (({npi_zip}) IS NOT NULL) DESC,
-                (({npi_state}) IS NOT NULL) DESC,
-                a.checksum ASC
-        ),
-        """
+_NPI_ADDR_TEMP_SQL_TEMPLATE = """
+        CREATE TEMP TABLE pq_p1_npi_addr ON COMMIT DROP AS
+        SELECT DISTINCT ON (a.npi)
+            a.npi::bigint AS npi,
+            ({npi_state})::varchar AS state,
+            ({npi_zip})::varchar AS zip5
+        FROM {schema}.{table_name} a
+        JOIN pg_temp.pq_p1_need_na act ON act.npi = a.npi
+        WHERE a.type IN ('primary', 'practice', 'secondary')
+          AND (({npi_zip}) IS NOT NULL OR ({npi_state}) IS NOT NULL)
+        ORDER BY
+            a.npi,
+            CASE a.type WHEN 'practice' THEN 0 WHEN 'primary' THEN 1 WHEN 'secondary' THEN 2 ELSE 3 END ASC,
+            (({npi_zip}) IS NOT NULL) DESC,
+            (({npi_state}) IS NOT NULL) DESC,
+            a.checksum ASC;
+    """
+
+_EMPTY_ADDR_TEMP_SQL_TEMPLATE = """
+        CREATE TEMP TABLE {temp_table} ON COMMIT DROP AS
+        SELECT NULL::bigint AS npi, NULL::varchar AS state, NULL::varchar AS zip5 WHERE FALSE;
+    """
 
 
-def _phase1_address_ctes(ctx: dict[str, Any]) -> str:
-    """Render Phase 1 prioritized provider address CTEs."""
+def _phase1_address_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
+    """Cascade address resolution through analyzed temp tables to avoid scanning resolved NPIs."""
     schema = ctx["schema"]
-    doctor_cte = (
-        _DOCTOR_ADDR_CTE_TEMPLATE.format(
+    doctor_sql = (
+        _DOCTOR_ADDR_TEMP_SQL_TEMPLATE.format(
             schema=schema,
             table_name=DoctorClinicianAddress.__tablename__,
             doc_state=_state_code_sql("d.state"),
             doc_zip=_fast_zip5_expr("d.zip_code"),
         )
         if ctx["doctor_clinician_exists"]
-        else "doctor_address_choice AS (SELECT NULL::bigint AS npi, NULL::varchar AS state, NULL::varchar AS zip5 WHERE FALSE),"
+        else _EMPTY_ADDR_TEMP_SQL_TEMPLATE.format(temp_table="pq_p1_doctor_addr")
     )
+    need_ua_sql = """
+        CREATE TEMP TABLE pq_p1_need_ua ON COMMIT DROP AS
+        SELECT a.npi::bigint AS npi
+        FROM pg_temp.pq_p1_active_npis a
+        LEFT JOIN pg_temp.pq_p1_doctor_addr da ON da.npi = a.npi
+        WHERE da.zip5 IS NULL;
+    """
     if ctx["unified_address_exists"]:
-        unified_cte = _UNIFIED_ADDR_CTE_TEMPLATE.format(
+        unified_sql = _UNIFIED_ADDR_TEMP_SQL_TEMPLATE.format(
             schema=schema,
             table_name=EntityAddressUnified.__tablename__,
             uni_state=_state_code_sql("COALESCE(NULLIF(BTRIM(COALESCE(u.state_code, '')), ''), u.state_name)"),
@@ -493,19 +549,38 @@ def _phase1_address_ctes(ctx: dict[str, Any]) -> str:
             else "COALESCE(u.entity_id::text, '') ASC",
         )
     else:
-        unified_cte = "unified_address_choice AS (SELECT NULL::bigint AS npi, NULL::varchar AS state, NULL::varchar AS zip5 WHERE FALSE),"
-    npi_addr_cte = (
-        _NPI_ADDR_CTE_TEMPLATE.format(
+        unified_sql = _EMPTY_ADDR_TEMP_SQL_TEMPLATE.format(temp_table="pq_p1_unified_addr")
+    need_na_sql = """
+        CREATE TEMP TABLE pq_p1_need_na ON COMMIT DROP AS
+        SELECT a.npi::bigint AS npi
+        FROM pg_temp.pq_p1_need_ua a
+        LEFT JOIN pg_temp.pq_p1_unified_addr ua ON ua.npi = a.npi
+        WHERE ua.zip5 IS NULL;
+    """
+    npi_addr_sql = (
+        _NPI_ADDR_TEMP_SQL_TEMPLATE.format(
             schema=schema,
             table_name=NPIAddress.__tablename__,
             npi_state=_state_code_sql("a.state_name"),
             npi_zip=_fast_zip5_expr("a.postal_code"),
         )
         if ctx["npi_address_exists"]
-        else "npi_address_choice AS (SELECT NULL::bigint AS npi, NULL::varchar AS state, NULL::varchar AS zip5 WHERE FALSE),"
+        else _EMPTY_ADDR_TEMP_SQL_TEMPLATE.format(temp_table="pq_p1_npi_addr")
     )
-    zip_state_cte = (
-        f"""
+    return (
+        *_phase1_temp_table_stmts("pq_p1_doctor_addr", doctor_sql),
+        *_phase1_temp_table_stmts("pq_p1_need_ua", need_ua_sql),
+        *_phase1_temp_table_stmts("pq_p1_unified_addr", unified_sql),
+        *_phase1_temp_table_stmts("pq_p1_need_na", need_na_sql),
+        *_phase1_temp_table_stmts("pq_p1_npi_addr", npi_addr_sql),
+    )
+
+
+def _phase1_address_ctes(ctx: dict[str, Any]) -> str:
+    """Render Phase 1 ZIP-to-state lookup CTE."""
+    schema = ctx["schema"]
+    if ctx.get("geo_zip_exists"):
+        return f"""
         zip_state_lookup AS (
             SELECT DISTINCT ON (LEFT(BTRIM(z.zip_code), 5))
                 LEFT(BTRIM(z.zip_code), 5)::varchar AS zip5,
@@ -517,10 +592,7 @@ def _phase1_address_ctes(ctx: dict[str, Any]) -> str:
             ORDER BY LEFT(BTRIM(z.zip_code), 5), z.population DESC NULLS LAST
         ),
         """
-        if ctx.get("geo_zip_exists")
-        else "zip_state_lookup AS (SELECT NULL::varchar AS zip5, NULL::varchar AS state WHERE FALSE),"
-    )
-    return doctor_cte + unified_cte + npi_addr_cte + zip_state_cte
+    return "zip_state_lookup AS (SELECT NULL::varchar AS zip5, NULL::varchar AS state WHERE FALSE),"
 
 
 _PROC_COUNTS_CTE_TEMPLATE = """
@@ -587,8 +659,8 @@ _PROC_OE_CTES_TEMPLATE = """
                 (SUM(({amount_expr})) / NULLIF(SUM(l.total_services::float8), 0.0))::float8 AS unit_allowed
             FROM {schema}.{table_name} l
             {proc_code_join}
-            LEFT JOIN npi_base nb ON nb.npi = l.npi
-            LEFT JOIN provider_enrichment_choice pe ON pe.npi = l.npi
+            LEFT JOIN pg_temp.pq_p1_npi_base nb ON nb.npi = l.npi
+            LEFT JOIN pg_temp.pq_p1_enrichment pe ON pe.npi = l.npi
             WHERE {years_filter_loc}
               AND ({drug_cond})
               AND l.total_services IS NOT NULL
@@ -698,27 +770,37 @@ _EMPTY_PROC_OE_CTES = """
         """
 
 
-def _phase1_non_drug_location_cond(ctx: dict[str, Any], has_proc_code: bool) -> str:
-    if ctx["procedure_location_has_reported_code"] and has_proc_code:
-        resolved_code_expr = (
-            "COALESCE(NULLIF(UPPER(BTRIM(COALESCE(l.reported_code, ''))), ''),"
-            " UPPER(BTRIM(COALESCE(pp.reported_code, ''))))"
-        )
-    elif ctx["procedure_location_has_reported_code"]:
-        resolved_code_expr = "UPPER(BTRIM(COALESCE(l.reported_code, '')))"
-    elif has_proc_code:
-        resolved_code_expr = "UPPER(BTRIM(COALESCE(pp.reported_code, '')))"
-    else:
-        resolved_code_expr = ""
-    if ctx["procedure_location_has_drug_ind"] and resolved_code_expr:
-        return (
-            f"UPPER(BTRIM(COALESCE(l.drug_ind, ''))) = 'N'"
-            f" OR (NULLIF(BTRIM(COALESCE(l.drug_ind, '')), '') IS NULL"
-            f"     AND {resolved_code_expr} !~ '{_NON_DRUG_FALLBACK_REGEX}')"
-        )
-    if ctx["procedure_location_has_drug_ind"]:
-        return "UPPER(BTRIM(COALESCE(l.drug_ind, ''))) <> 'Y'"
-    return f"{resolved_code_expr} !~ '{_NON_DRUG_FALLBACK_REGEX}'" if resolved_code_expr else "TRUE"
+def _phase1_non_drug_location_cond(ctx: dict[str, Any], has_proc_code: bool) -> tuple[str, bool]:
+    """Return (non-drug SQL predicate, needs_proc_join) with short-circuit fallback to procedure table."""
+    schema = ctx["schema"]
+    has_drug_ind = bool(ctx.get("procedure_location_has_drug_ind"))
+    has_loc_code = bool(ctx.get("procedure_location_has_reported_code"))
+    if has_drug_ind and not has_loc_code and not has_proc_code:
+        return "UPPER(BTRIM(COALESCE(l.drug_ind, ''))) <> 'Y'", False
+    if has_drug_ind or has_loc_code:
+        when_clauses: list[str] = []
+        if has_drug_ind:
+            when_clauses.append("WHEN UPPER(BTRIM(COALESCE(l.drug_ind, ''))) = 'N' THEN TRUE")
+            when_clauses.append("WHEN NULLIF(BTRIM(COALESCE(l.drug_ind, '')), '') IS NOT NULL THEN FALSE")
+        if has_loc_code:
+            when_clauses.append(
+                "WHEN NULLIF(UPPER(BTRIM(COALESCE(l.reported_code, ''))), '') IS NOT NULL"
+                f" THEN UPPER(BTRIM(l.reported_code)) !~ '{_NON_DRUG_FALLBACK_REGEX}'"
+            )
+        if has_proc_code:
+            fallback_sql = (
+                "COALESCE((SELECT UPPER(BTRIM(COALESCE(pp.reported_code, '')))"
+                f" FROM {schema}.{PricingProviderProcedure.__tablename__} pp"
+                " WHERE pp.npi = l.npi AND pp.year = l.year AND pp.procedure_code = l.procedure_code"
+                " ORDER BY pp.reported_code NULLS LAST LIMIT 1), '')"
+                f" !~ '{_NON_DRUG_FALLBACK_REGEX}'"
+            )
+        else:
+            fallback_sql = "TRUE"
+        return f"CASE {' '.join(when_clauses)} ELSE ({fallback_sql}) END", False
+    if has_proc_code:
+        return f"UPPER(BTRIM(COALESCE(pp.reported_code, ''))) !~ '{_NON_DRUG_FALLBACK_REGEX}'", True
+    return "TRUE", False
 
 
 def _phase1_procedure_ctes(ctx: dict[str, Any]) -> str:
@@ -740,13 +822,13 @@ def _phase1_procedure_ctes(ctx: dict[str, Any]) -> str:
     )
     if not (ctx["procedure_location_exists"] and ctx["procedure_location_has_metrics"]):
         return proc_counts_cte + _EMPTY_PROC_OE_CTES
+    drug_cond, needs_proc_join = _phase1_non_drug_location_cond(ctx, has_proc_code)
     proc_code_join = (
         f"LEFT JOIN {schema}.{PricingProviderProcedure.__tablename__} pp"
         " ON pp.npi = l.npi AND pp.year = l.year AND pp.procedure_code = l.procedure_code"
-        if has_proc_code
+        if needs_proc_join
         else ""
     )
-    drug_cond = _phase1_non_drug_location_cond(ctx, has_proc_code)
     amount_expr = (
         "COALESCE(NULLIF(l.total_standardized_amount::float8, 0.0), l.total_allowed_amount::float8)"
         if ctx.get("procedure_location_has_std_col")
@@ -919,21 +1001,7 @@ def _phase1_medical_expressions(ctx: dict[str, Any]) -> dict[str, str]:
 
 _PHASE1_BUILD_FEATURES_TEMPLATE = """
         INSERT INTO {schema}.{feature_table} ({feature_insert_cols_sql})
-        WITH provider_universe AS (
-            SELECT DISTINCT p.npi, p.year
-            FROM {schema}.{provider_table} p
-            WHERE {years_filter_p}
-              AND p.npi IS NOT NULL
-            UNION
-            SELECT DISTINCT q.npi, q.year
-            FROM {schema}.{qpp_table} q
-            WHERE {years_filter_q}
-              AND q.npi IS NOT NULL
-        ),
-        active_npis AS (
-            SELECT DISTINCT npi
-            FROM provider_universe
-        ),
+        WITH
         {identity_ctes}
         {address_ctes}
         {procedure_ctes}
@@ -990,15 +1058,15 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                 ps.matched_allowed,
                 ps.matched_services,
                 ps.expected_allowed
-            FROM provider_universe pu
+            FROM pg_temp.pq_p1_provider_universe pu
             LEFT JOIN {schema}.{provider_table} p ON p.npi = pu.npi AND p.year = pu.year
-            LEFT JOIN npi_base nb ON nb.npi = pu.npi
+            LEFT JOIN pg_temp.pq_p1_npi_base nb ON nb.npi = pu.npi
             LEFT JOIN taxonomy_ranked t ON t.npi = pu.npi
             LEFT JOIN nucc_dedup u ON u.code_upper = t.taxonomy_code
-            LEFT JOIN provider_enrichment_choice pe ON pe.npi = pu.npi
-            LEFT JOIN doctor_address_choice da ON da.npi = pu.npi
-            LEFT JOIN unified_address_choice ua ON ua.npi = pu.npi
-            LEFT JOIN npi_address_choice na ON na.npi = pu.npi
+            LEFT JOIN pg_temp.pq_p1_enrichment pe ON pe.npi = pu.npi
+            LEFT JOIN pg_temp.pq_p1_doctor_addr da ON da.npi = pu.npi
+            LEFT JOIN pg_temp.pq_p1_unified_addr ua ON ua.npi = pu.npi
+            LEFT JOIN pg_temp.pq_p1_npi_addr na ON na.npi = pu.npi
             LEFT JOIN zip_state_lookup zsl ON zsl.zip5 = COALESCE(da.zip5, ua.zip5, na.zip5, ({p_zip}))
             LEFT JOIN procedure_counts pc ON pc.npi = pu.npi AND pc.year = pu.year
             LEFT JOIN provider_drug_lines pdl ON pdl.npi = pu.npi AND pdl.year = pu.year
@@ -1110,18 +1178,15 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
     """
 
 
-def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> str:
-    """Build v3.0 provider quality features with POS-separated O/E, HCC adjustment, and atomic location."""
+def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> tuple[str, ...]:
+    """Build v3.0 provider quality features using analyzed temp tables and short-circuit drug checks."""
     med_exprs = _phase1_medical_expressions(ctx)
-    return _PHASE1_BUILD_FEATURES_TEMPLATE.format(
+    insert_sql = _PHASE1_BUILD_FEATURES_TEMPLATE.format(
         schema=ctx["schema"],
         feature_table=ctx["feature_table"],
         feature_insert_cols_sql=ctx["feature_insert_cols_sql"],
         feature_select_cols_sql=ctx["feature_select_cols_sql"],
         provider_table=PricingProvider.__tablename__,
-        qpp_table=ctx["qpp_table"],
-        years_filter_p=_years_filter_sql(ctx, "p.year"),
-        years_filter_q=_years_filter_sql(ctx, "q.year"),
         identity_ctes=_phase1_identity_ctes(ctx),
         address_ctes=_phase1_address_ctes(ctx),
         procedure_ctes=_phase1_procedure_ctes(ctx),
@@ -1137,6 +1202,11 @@ def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> str:
         hcc_risk_min=HCC_RISK_MIN,
         hcc_cost_beta=HCC_COST_BETA,
         hcc_approp_beta=HCC_APPROP_BETA,
+    )
+    return (
+        *_phase1_identity_temp_statements(ctx),
+        *_phase1_address_temp_statements(ctx),
+        insert_sql,
     )
 
 
