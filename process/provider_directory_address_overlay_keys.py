@@ -112,24 +112,42 @@ async def insert_components(
     selected_components: tuple[str, ...],
 ) -> tuple[dict[str, int], dict[str, float]]:
     """Insert scoped overlay components independently and record their durations."""
+    from process import provider_directory_address_overlay_role_parallel as role_parallel
+
     inserted_rows_by_component: dict[str, int] = {}
     duration_seconds_by_component: dict[str, float] = {}
     async with staged_location_keys(fhir, schema, run_id, source_ids, selected_components) as key_table:
         for component in selected_components:
             component_started = time.monotonic()
-            inserted_rows_by_component[component] = fhir._coerce_rowcount(
-                await fhir.db.status(
-                    fhir._address_overlay_component_insert_sql(
-                        schema,
-                        stage_table,
-                        component=component,
-                        run_id=run_id,
-                        source_ids=source_ids,
-                        location_key_table=key_table,
-                    ),
-                    **query_param_dict,
+            parallel_inserted = (
+                await role_parallel.insert_practitioner_role_parallel(
+                    fhir,
+                    schema,
+                    stage_table,
+                    run_id=run_id,
+                    source_ids=source_ids,
+                    query_param_dict=query_param_dict,
+                    location_key_table=key_table,
                 )
+                if component == "practitioner_role"
+                else None
             )
+            if parallel_inserted is not None:
+                inserted_rows_by_component[component] = parallel_inserted
+            else:
+                inserted_rows_by_component[component] = fhir._coerce_rowcount(
+                    await fhir.db.status(
+                        fhir._address_overlay_component_insert_sql(
+                            schema,
+                            stage_table,
+                            component=component,
+                            run_id=run_id,
+                            source_ids=source_ids,
+                            location_key_table=key_table,
+                        ),
+                        **query_param_dict,
+                    )
+                )
             duration_seconds_by_component[component] = round(time.monotonic() - component_started, 3)
             await report_step(
                 f"inserted {component} rows={inserted_rows_by_component[component]} "
