@@ -55,46 +55,45 @@ fn street_relation(
     None
 }
 
+fn is_inferred_unit_target_prefix(prefix: &str) -> bool {
+    matches!(prefix, "ste" | "unit" | "apt")
+}
+
 fn unit_synonym_rank(prefix: &str) -> Option<u8> {
     match prefix {
         "ste" => Some(0),
         "unit" => Some(1),
         "apt" => Some(2),
         "ofc" => Some(3),
-        "rm" => Some(4),
         _ => None,
     }
 }
-fn ascii_tokens_with_offsets(value: &str) -> Vec<(String, usize)> {
+
+fn ascii_tokens_with_spans(value: &str) -> Vec<(String, usize, usize)> {
     let mut tokens = Vec::new();
     let mut start = None;
     for (index, ch) in value.char_indices() {
         if ch.is_ascii_alphanumeric() {
             start.get_or_insert(index);
         } else if let Some(token_start) = start.take() {
-            tokens.push((value[token_start..index].to_ascii_lowercase(), token_start));
+            tokens.push((
+                value[token_start..index].to_ascii_lowercase(),
+                token_start,
+                index,
+            ));
         }
     }
     if let Some(token_start) = start {
-        tokens.push((value[token_start..].to_ascii_lowercase(), token_start));
+        tokens.push((
+            value[token_start..].to_ascii_lowercase(),
+            token_start,
+            value.len(),
+        ));
     }
     tokens
 }
 
-fn has_explicit_unit(first: Option<&str>, second: Option<&str>) -> bool {
-    for part in [first, second].into_iter().flatten() {
-        if part.contains('#')
-            || ascii_tokens_with_offsets(part)
-                .iter()
-                .any(|(token, _)| address_evidence_unit_prefix(token).is_some())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn removes_route_number(tokens: &[(String, usize)], base_end: usize) -> bool {
+fn removes_route_number(tokens: &[(String, usize, usize)], base_end: usize) -> bool {
     if base_end == 0 || base_end >= tokens.len() {
         return false;
     }
@@ -117,6 +116,70 @@ fn removes_route_number(tokens: &[(String, usize)], base_end: usize) -> bool {
                         || matches!(tokens[base_end - 2].0.as_str(), "business" | "state")))))
 }
 
+fn is_dash_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '-' | '\u{2010}'
+            | '\u{2011}'
+            | '\u{2012}'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '\u{2015}'
+            | '\u{2212}'
+            | '\u{fe58}'
+            | '\u{fe63}'
+            | '\u{ff0d}'
+    )
+}
+
+fn is_matcher_space_char(ch: char) -> bool {
+    ch.is_ascii_whitespace()
+        || matches!(
+            ch,
+            '\u{000b}'
+                | '\u{00a0}'
+                | '\u{202f}'
+                | '\u{2009}'
+                | '\u{200a}'
+                | '\u{2007}'
+                | '\u{2006}'
+                | '\u{2005}'
+                | '\u{2004}'
+                | '\u{2003}'
+                | '\u{2002}'
+                | '\u{2001}'
+                | '\u{2000}'
+                | '\u{2008}'
+                | '\u{1680}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{0085}'
+        )
+}
+
+fn join_two_unit_tokens(first_tok: &str, second_tok: &str, gap: &str) -> Option<String> {
+    if !gap.is_empty() && gap.chars().all(is_matcher_space_char) {
+        if first_tok.bytes().all(|b| b.is_ascii_digit())
+            && second_tok.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        return Some(format!("{first_tok}{second_tok}"));
+    }
+    let mut trimmed = gap.trim_matches(is_matcher_space_char).chars();
+    if trimmed.next().is_some_and(is_dash_char) && trimmed.next().is_none() {
+        return Some(format!("{first_tok}-{second_tok}"));
+    }
+    None
+}
+
+fn has_compound_tail_sep(gap: &str) -> bool {
+    gap.chars()
+        .any(|ch| matches!(ch, '&' | '/' | '+') || is_dash_char(ch))
+}
+
 fn canonical_for(row: &ArchiveRow, first: &str, second: &str) -> CanonicalAddress {
     canonicalize_address(
         Some(first),
@@ -128,13 +191,38 @@ fn canonical_for(row: &ArchiveRow, first: &str, second: &str) -> CanonicalAddres
     )
 }
 
-struct BareUnitCandidate<'a> {
-    base: &'a str,
+fn fold_matcher_diacritics(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        let mapped = match ch {
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'Ç' | 'ç' => 'c',
+            'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => 'e',
+            'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => 'i',
+            'Ñ' | 'ñ' => 'n',
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'Ý' | 'ý' | 'ÿ' => 'y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn is_valid_folded_unit_slice(value: &str) -> bool {
+    value
+        .chars()
+        .all(|ch| ch.is_ascii() || is_dash_char(ch) || is_matcher_space_char(ch))
+}
+
+struct BareUnitCandidate {
+    base: String,
     bare_value: String,
     base_features: AddressEvidenceFeatures,
 }
 
-fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate<'_>> {
+fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate> {
     if !source
         .raw
         .second
@@ -146,8 +234,9 @@ fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate<'_
     {
         return Vec::new();
     }
-    let first = source.raw.first.as_deref().unwrap_or("");
-    let tokens = ascii_tokens_with_offsets(first);
+    let raw_first = source.raw.first.as_deref().unwrap_or("");
+    let first = fold_matcher_diacritics(raw_first);
+    let tokens = ascii_tokens_with_spans(&first);
     let mut candidates = Vec::with_capacity(2);
     for tail_size in 1..=2 {
         let Some(base_end) = tokens.len().checked_sub(tail_size) else {
@@ -157,18 +246,35 @@ fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate<'_
             continue;
         }
         let tail = &tokens[base_end..];
-        if tail.iter().any(|(token, _)| {
+        if tail.iter().any(|(token, _, _)| {
             address_evidence_token_is_directional(token) || address_evidence_token_is_suffix(token)
         }) || removes_route_number(&tokens, base_end)
         {
             continue;
         }
-        let bare_value = tail
-            .iter()
-            .map(|(token, _)| token.as_str())
-            .collect::<String>();
-        let base = first[..tokens[base_end].1].trim_end_matches([' ', ',']);
-        let base_features = address_evidence_features(Some(base), None);
+        let gap_before = &first[tokens[base_end - 1].2..tokens[base_end].1];
+        if has_compound_tail_sep(gap_before) {
+            continue;
+        }
+        if !is_valid_folded_unit_slice(&first[tokens[base_end - 1].2..]) {
+            continue;
+        }
+        let bare_value = if tail_size == 1 {
+            tail[0].0.clone()
+        } else {
+            let gap_between = &first[tail[0].2..tail[1].1];
+            let Some(joined) = join_two_unit_tokens(&tail[0].0, &tail[1].0, gap_between) else {
+                continue;
+            };
+            joined
+        };
+        let base = first[..tokens[base_end].1]
+            .trim_end_matches([' ', ','])
+            .to_owned();
+        if is_guarded_route_matcher_prefix(&base) {
+            continue;
+        }
+        let base_features = address_evidence_features(Some(&base), None);
         candidates.push(BareUnitCandidate {
             base,
             bare_value,
@@ -181,31 +287,29 @@ fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate<'_
 fn bare_unit_match_with_candidates(
     source: &ArchiveRow,
     target: &ArchiveRow,
-    candidates: &[BareUnitCandidate<'_>],
+    candidates: &[BareUnitCandidate],
 ) -> Option<PairMatch> {
-    if candidates.is_empty() || target.features.unit.is_empty() || !target.explicit_unit {
+    if candidates.is_empty()
+        || target.features.unit.is_empty()
+        || address_evidence_is_pmb(&source.features.unit)
+        || address_evidence_is_pmb(&target.features.unit)
+    {
         return None;
     }
     let (prefix, _) = address_evidence_unit_parts(&target.features.unit)?;
-    let mut skipped_without_relation: Vec<&BareUnitCandidate<'_>> = Vec::new();
+    if !is_inferred_unit_target_prefix(prefix) {
+        return None;
+    }
     for candidate in candidates {
         let Some(relation) = street_relation(
             &candidate.base_features,
-            Some(candidate.base),
+            Some(&candidate.base),
             &target.features,
         ) else {
-            skipped_without_relation.push(candidate);
             continue;
         };
-        for earlier in &skipped_without_relation {
-            let earlier_second = format!("{prefix} {}", earlier.bare_value);
-            if canonical_for(source, earlier.base, &earlier_second).unit_norm == target.features.unit
-            {
-                return None;
-            }
-        }
         let alternate_second = format!("{prefix} {}", candidate.bare_value);
-        let alternate = canonical_for(source, candidate.base, &alternate_second);
+        let alternate = canonical_for(source, &candidate.base, &alternate_second);
         if alternate.unit_norm != target.features.unit {
             continue;
         }
@@ -219,7 +323,7 @@ fn bare_unit_match_with_candidates(
             source: 0,
             target: 0,
             rule: "candidate_confirmed_bare_unit",
-            effective_first: candidate.base.to_string(),
+            effective_first: candidate.base.clone(),
             relation,
             priority: 10,
         });
@@ -237,7 +341,6 @@ fn bare_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch
         .is_empty()
         || !source.features.unit.is_empty()
         || target.features.unit.is_empty()
-        || !target.explicit_unit
     {
         return None;
     }
@@ -263,16 +366,22 @@ fn punctuation_repair(value: &str) -> Option<String> {
         }
         output.push_str(&value[start..cursor]);
         let mut separator = cursor;
-        while separator < bytes.len() && bytes[separator].is_ascii_whitespace() {
-            separator += 1;
+        while let Some(ws) = value[separator..].chars().next() {
+            if !is_matcher_space_char(ws) {
+                break;
+            }
+            separator += ws.len_utf8();
         }
         if address_evidence_unit_prefix(&value[start..cursor]).is_some()
             && separator < bytes.len()
             && bytes[separator] == b':'
         {
             separator += 1;
-            while separator < bytes.len() && bytes[separator].is_ascii_whitespace() {
-                separator += 1;
+            while let Some(ws) = value[separator..].chars().next() {
+                if !is_matcher_space_char(ws) {
+                    break;
+                }
+                separator += ws.len_utf8();
             }
             output.push(' ');
             cursor = separator;
@@ -314,24 +423,44 @@ fn punctuation_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMat
 fn spaced_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
     if !source.features.unit.is_empty()
         || target.features.unit.is_empty()
-        || source.raw.second.as_deref().unwrap_or("").trim().is_empty()
+        || address_evidence_is_pmb(&source.features.unit)
+        || address_evidence_is_pmb(&target.features.unit)
+        || source.raw.second.as_deref().unwrap_or("").trim_matches(' ').is_empty()
     {
         return None;
     }
     let first = source.raw.first.as_deref().unwrap_or("");
+    if is_guarded_route_matcher_prefix(first) {
+        return None;
+    }
+    let raw_second = source.raw.second.as_deref().unwrap_or("");
+    let second = fold_matcher_diacritics(raw_second);
+    if !is_valid_folded_unit_slice(&second)
+        || second.bytes().any(|b| matches!(b, b'&' | b'/' | b','))
+    {
+        return None;
+    }
     let relation = street_relation(&source.marker_features, Some(first), &target.features)?;
-    let (_, target_value) = address_evidence_unit_parts(&target.features.unit)?;
-    let tokens = ascii_tokens_with_offsets(source.raw.second.as_deref().unwrap_or(""));
+    let (target_prefix, _) = address_evidence_unit_parts(&target.features.unit)?;
+    if !is_inferred_unit_target_prefix(target_prefix) {
+        return None;
+    }
+    let tokens = ascii_tokens_with_spans(&second);
     if !(1..=2).contains(&tokens.len())
-        || tokens.iter().any(|(token, _)| {
+        || tokens.iter().any(|(token, _, _)| {
             address_evidence_token_is_directional(token) || address_evidence_token_is_suffix(token)
         })
-        || tokens
-            .iter()
-            .map(|(token, _)| token.as_str())
-            .collect::<String>()
-            != target_value
     {
+        return None;
+    }
+    let bare_value = if tokens.len() == 1 {
+        tokens[0].0.clone()
+    } else {
+        let gap = &second[tokens[0].2..tokens[1].1];
+        join_two_unit_tokens(&tokens[0].0, &tokens[1].0, gap)?
+    };
+    let alternate_second = format!("{target_prefix} {bare_value}");
+    if canonical_for(source, first, &alternate_second).unit_norm != target.features.unit {
         return None;
     }
     Some(PairMatch {
@@ -352,8 +481,16 @@ fn match_pair(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
 fn match_pair_with_bare(
     source: &ArchiveRow,
     target: &ArchiveRow,
-    bare_candidates: Option<&[BareUnitCandidate<'_>]>,
+    bare_candidates: Option<&[BareUnitCandidate]>,
 ) -> Option<PairMatch> {
+    if source.raw_geo.is_none() || source.raw_geo != target.raw_geo {
+        return None;
+    }
+    if address_evidence_is_pmb(&source.features.unit)
+        || address_evidence_is_pmb(&target.features.unit)
+    {
+        return None;
+    }
     let bare = match bare_candidates {
         Some(candidates) => bare_unit_match_with_candidates(source, target, candidates),
         None => bare_unit_match(source, target),

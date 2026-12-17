@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import text
 
@@ -34,6 +36,15 @@ class NumericGridAliasRevokeResult:
 
 
 @dataclass(frozen=True)
+class ExpectedAliasRunIds:
+    """Optional provenance run identifiers and in-transaction recheck verified under FOR UPDATE."""
+
+    apply_run_id: str | None = None
+    shadow_run_id: str | None = None
+    recheck_in_tx: Callable[[Any], Awaitable[None]] | None = None
+
+
+@dataclass(frozen=True)
 class _RevokeContext:
     schema: str
     source_key: str
@@ -44,13 +55,16 @@ class _RevokeContext:
     run_id: str
     alias_kind: str
     ruleset_version: int
+    expected_apply_run_id: str | None = None
+    expected_shadow_run_id: str | None = None
+    recheck_in_tx: Callable[[Any], Awaitable[None]] | None = None
 
 
 def _uuid(value: str | None, *, name: str) -> str:
     normalized = str(value or "").strip().lower()
     try:
         return str(uuid.UUID(normalized))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         raise ValueError(f"{name} must be a valid UUID") from None
 
 
@@ -71,7 +85,7 @@ async def _lock_active_alias(
     timeout: str,
     alias_kind: str = address_alias_sql.NUMERIC_GRID_ALIAS_KIND,
     ruleset_version: int = address_alias_sql.NUMERIC_GRID_ALIAS_RULESET_VERSION,
-) -> None:
+):
     await session.execute(text(f"SET LOCAL lock_timeout = '{timeout}';"))
     await session.execute(text(f"SET LOCAL statement_timeout = '{timeout}';"))
     await session.execute(text(address_alias_sql.alias_advisory_xact_lock_sql()))
@@ -80,7 +94,11 @@ async def _lock_active_alias(
         await session.execute(
             text(
                 f"""
-                SELECT source_address_key::text, target_address_key::text
+                SELECT
+                    source_address_key::text,
+                    target_address_key::text,
+                    apply_run_id::text,
+                    shadow_run_id::text
                 FROM {aliases}
                 WHERE source_address_key = CAST(:source_key AS uuid)
                   AND alias_kind = :alias_kind
@@ -103,6 +121,24 @@ async def _lock_active_alias(
             "active alias target differs from expected target: "
             f"active={active_alias.target_address_key} expected={target_key}"
         )
+    return active_alias
+
+
+def _assert_expected_alias_runs(active_alias, context: _RevokeContext) -> None:
+    if context.expected_apply_run_id is not None:
+        active_apply = str(getattr(active_alias, "apply_run_id", "") or "")
+        if active_apply != context.expected_apply_run_id:
+            raise RuntimeError(
+                "active alias apply_run_id differs from expected apply_run_id: "
+                f"active={active_apply} expected={context.expected_apply_run_id}"
+            )
+    if context.expected_shadow_run_id is not None:
+        active_shadow = str(getattr(active_alias, "shadow_run_id", "") or "")
+        if active_shadow != context.expected_shadow_run_id:
+            raise RuntimeError(
+                "active alias shadow_run_id differs from expected shadow_run_id: "
+                f"active={active_shadow} expected={context.expected_shadow_run_id}"
+            )
 
 
 async def _revoke_alias_row(
@@ -176,14 +212,22 @@ async def _prepare_revoke_context(
     schema: str | None,
     timeout: str,
     alias_kind: str,
+    expected_runs: ExpectedAliasRunIds | None = None,
 ) -> _RevokeContext:
     normalized_alias_kind = str(alias_kind or "").strip()
     ruleset_version = address_alias_sql.alias_ruleset(normalized_alias_kind)
+    expected_apply_run_id = (
+        _uuid(expected_runs.apply_run_id, name="expected_apply_run_id")
+        if expected_runs and expected_runs.apply_run_id
+        else None
+    )
+    expected_shadow_run_id = (
+        _uuid(expected_runs.shadow_run_id, name="expected_shadow_run_id")
+        if expected_runs and expected_runs.shadow_run_id
+        else None
+    )
     context = _RevokeContext(
-        schema=schema
-        or os.getenv("HLTHPRT_DB_SCHEMA")
-        or os.getenv("DB_SCHEMA")
-        or "mrf",
+        schema=schema or os.getenv("HLTHPRT_DB_SCHEMA") or os.getenv("DB_SCHEMA") or "mrf",
         source_key=_uuid(source_address_key, name="source_address_key"),
         target_key=_uuid(
             expected_target_address_key,
@@ -195,6 +239,9 @@ async def _prepare_revoke_context(
         run_id=str(uuid.uuid4()),
         alias_kind=normalized_alias_kind,
         ruleset_version=ruleset_version,
+        expected_apply_run_id=expected_apply_run_id,
+        expected_shadow_run_id=expected_shadow_run_id,
+        recheck_in_tx=expected_runs.recheck_in_tx if expected_runs else None,
     )
     await _insert_run(
         run_by_field={
@@ -217,7 +264,7 @@ async def _execute_revoke(context: _RevokeContext) -> NumericGridAliasRevokeResu
     aliases = _relation(context.schema, address_alias_sql.ADDRESS_ALIAS_TABLE)
     runs = _relation(context.schema, address_alias_sql.ADDRESS_ALIAS_RUN_TABLE)
     async with db.transaction() as session:
-        await _lock_active_alias(
+        active_alias = await _lock_active_alias(
             session,
             schema=context.schema,
             aliases=aliases,
@@ -227,6 +274,9 @@ async def _execute_revoke(context: _RevokeContext) -> NumericGridAliasRevokeResu
             alias_kind=context.alias_kind,
             ruleset_version=context.ruleset_version,
         )
+        _assert_expected_alias_runs(active_alias, context)
+        if context.recheck_in_tx is not None:
+            await context.recheck_in_tx(session)
         await _revoke_alias_row(
             session,
             aliases=aliases,
@@ -272,6 +322,7 @@ async def revoke_numeric_grid_alias(
     schema: str | None = None,
     timeout: str = "30s",
     alias_kind: str = address_alias_sql.NUMERIC_GRID_ALIAS_KIND,
+    expected_runs: ExpectedAliasRunIds | None = None,
 ) -> NumericGridAliasRevokeResult:
     """Revoke exactly one active alias and advance the active-set generation."""
     context = await _prepare_revoke_context(
@@ -282,6 +333,7 @@ async def revoke_numeric_grid_alias(
         schema=schema,
         timeout=timeout,
         alias_kind=alias_kind,
+        expected_runs=expected_runs,
     )
     try:
         return await _execute_revoke(context)

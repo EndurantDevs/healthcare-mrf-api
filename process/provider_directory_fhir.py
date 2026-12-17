@@ -69848,41 +69848,30 @@ async def _address_overlay_alias_violation(
 
 
 async def _rewrite_address_overlay_alias_rows(
-    stage_ref: str,
-    aliases: str,
-    archive: str,
+    stage_ref: str, aliases: str, archive: str, *, schema: str | None = None
 ) -> tuple[int, int]:
     """Rewrite active source keys and return materialized and residual counts."""
-    assignments = ", ".join(
-        f"{column} = {expression}" for column, expression in address_overlay_alias_columns().items()
+    resolved_schema = schema or aliases.split(".", 1)[0].strip('"')
+    assignments = ", ".join(f"{col} = {expr}" for col, expr in address_overlay_alias_columns().items())
+    fn_sig = f'"{resolved_schema}".{address_alias_sql.EVIDENCE_MATCH_FN_SIGNATURE}'
+    has_match_fn = bool(await db.scalar("SELECT to_regprocedure(:fn_sig) IS NOT NULL;", fn_sig=fn_sig))
+    rewrite_sql = address_alias_sql.overlay_alias_rewrite_sql(
+        schema=resolved_schema,
+        stage_ref=stage_ref,
+        aliases=aliases,
+        archive=archive,
+        assignments=assignments,
+        has_evidence_match_fn=has_match_fn,
     )
-    aliases_materialized = _coerce_rowcount(
-        await db.status(
-            f"""
-            UPDATE {stage_ref} AS stage_row
-               SET {assignments}
-              FROM {aliases} AS active
-              JOIN {archive} AS target
-                ON target.address_key = active.target_address_key
-               AND target.merged_into IS NULL
-             WHERE active.source_address_key = stage_row.address_key
-               AND active.revoked_at IS NULL;
-            """
-        )
+    residual_sql = address_alias_sql.residual_alias_source_count_sql(
+        schema=resolved_schema,
+        stage_relation=stage_ref,
+        archive_relation=archive,
+        alias_relation=aliases,
+        has_evidence_match_fn=has_match_fn,
+        has_alias_kind=True,
     )
-    residual_source_keys = int(
-        await db.scalar(
-            f"""
-            SELECT count(*)
-            FROM {stage_ref} AS stage_row
-            JOIN {aliases} AS active
-              ON active.source_address_key = stage_row.address_key
-             AND active.revoked_at IS NULL;
-            """
-        )
-        or 0
-    )
-    return aliases_materialized, residual_source_keys
+    return _coerce_rowcount(await db.status(rewrite_sql)), int(await db.scalar(residual_sql) or 0)
 
 
 async def _materialize_address_overlay_aliases(
@@ -69918,7 +69907,9 @@ async def _materialize_address_overlay_aliases(
             f"source={violation.source_address_key} "
             f"target={violation.target_address_key}"
         )
-    aliases_materialized, residual_source_keys = await _rewrite_address_overlay_alias_rows(stage_ref, aliases, archive)
+    aliases_materialized, residual_source_keys = await _rewrite_address_overlay_alias_rows(
+        stage_ref, aliases, archive, schema=schema
+    )
     if residual_source_keys:
         raise RuntimeError("provider-directory address alias materialization left active source keys")
     return {

@@ -23,10 +23,9 @@ def evidence_source_count_sql(*, schema: str, archive: str) -> str:
           ON archived.address_key = visible.address_key
          AND archived.merged_into IS NULL
         WHERE visible.type IN ('primary', 'secondary', 'practice', 'site')
+          AND visible.npi IS NOT NULL
           AND visible.address_key IS NOT NULL
-          AND {qschema}.public_evidence_npi_valid(
-                COALESCE(visible.npi, visible.inferred_npi)::text
-              )
+          AND {qschema}.public_evidence_npi_valid(visible.npi::text)
           AND COALESCE(
                 archived.precision,
                 split_part(archived.identity_key, '|', 8)
@@ -43,12 +42,16 @@ def evidence_source_count_sql(*, schema: str, archive: str) -> str:
 
 
 def evidence_input_stale_count_sql(*, schema: str) -> str:
-    """Count serving rows built against a different active alias generation."""
+    """Count serving rows built against a different canonical ruleset or alias generation."""
+    from process.ext.address_canon import CURRENT_ADDRESS_CANON_RULESET_VERSION
+
     unified = _relation(schema, "entity_address_unified")
+    canon_tag = f"+canon-v{CURRENT_ADDRESS_CANON_RULESET_VERSION}+"
     return f"""
         SELECT count(*)::bigint
         FROM {unified}
         WHERE base_address_version IS NULL
+           OR strpos(base_address_version, '{canon_tag}') = 0
            OR base_address_version !~ (
                 '\\+alias-v1:g' || CAST(:alias_generation AS bigint)::text || '$'
            );
@@ -58,17 +61,16 @@ def evidence_input_stale_count_sql(*, schema: str) -> str:
 _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
         WITH memberships AS MATERIALIZED (
             SELECT
-                COALESCE(visible.npi, visible.inferred_npi)::bigint AS npi,
-                visible.address_key
+                visible.npi::bigint AS npi,
+                visible.address_key{membership_raw_select}
             FROM {unified} AS visible
             WHERE visible.type IN ('primary', 'secondary', 'practice', 'site')
+              AND visible.npi IS NOT NULL
               AND visible.address_key IS NOT NULL
-              AND {qschema}.public_evidence_npi_valid(
-                    COALESCE(visible.npi, visible.inferred_npi)::text
-                  )
+              AND {qschema}.public_evidence_npi_valid(visible.npi::text)
             GROUP BY
-                COALESCE(visible.npi, visible.inferred_npi)::bigint,
-                visible.address_key
+                visible.npi::bigint,
+                visible.address_key{membership_raw_group}
         ), visible_addresses AS MATERIALIZED (
             SELECT
                 membership.npi,
@@ -82,6 +84,12 @@ _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
                 archived.state_code,
                 archived.zip5,
                 COALESCE(archived.country_code, 'US') AS country_code,
+                membership.raw_first_line,
+                membership.raw_second_line,
+                membership.raw_city_name,
+                membership.raw_state_name,
+                membership.raw_postal_code,
+                membership.raw_country_code,
                 COALESCE(archived.strict_source_bits, 0) AS strict_source_bits,
                 bit_count(
                     (COALESCE(archived.strict_source_bits, 0)::bigint)::bit(64)
@@ -117,6 +125,11 @@ _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
               AND {qschema}.addr_street_norm_v1(
                     archived.first_line, archived.second_line
                   ) IS NOT NULL
+              AND NOT (
+                    COALESCE({qschema}.addr_unit_norm_v1(
+                        archived.first_line, archived.second_line
+                    ), '') ~ '(^|~)pmb'
+                  )
               AND (
                     CAST(:scope_state_code AS varchar) IS NULL
                     OR archived.state_code = CAST(:scope_state_code AS varchar)
@@ -125,6 +138,34 @@ _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
                     CAST(:scope_zip_prefix AS varchar) IS NULL
                     OR archived.zip5 LIKE CAST(:scope_zip_prefix AS varchar) || '%'
               )
+        ), target_addresses AS MATERIALIZED (
+            SELECT DISTINCT ON (npi, address_key)
+                npi,
+                address_key,
+                identity_key,
+                first_line,
+                second_line,
+                city_name,
+                state_name,
+                postal_code,
+                state_code,
+                zip5,
+                country_code,
+                strict_source_bits,
+                strict_source_count
+            FROM visible_addresses
+            WHERE {qschema}.addr_country_code_v1(raw_country_code) = country_code
+              AND {qschema}.addr_state_code_v1(raw_state_name) = state_code
+              AND {qschema}.addr_zip5_norm_v1(raw_postal_code) = zip5
+              AND {qschema}.addr_identity_key_v1(
+                    raw_first_line,
+                    raw_second_line,
+                    raw_city_name,
+                    raw_state_name,
+                    raw_postal_code,
+                    raw_country_code
+                  ) = identity_key
+            ORDER BY npi, address_key
         ), pair_matches AS MATERIALIZED (
             SELECT
                 source.npi,
@@ -151,7 +192,7 @@ _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
                     ELSE 1000
                 END AS rule_priority
             FROM visible_addresses AS source
-            JOIN visible_addresses AS target
+            JOIN target_addresses AS target
               ON target.npi = source.npi
              AND target.state_code = source.state_code
              AND target.zip5 = source.zip5
@@ -172,8 +213,9 @@ _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
                 target.country_code,
                 target.address_key
             ) AS matched
-            WHERE (
-                    matched.match_rule <> 'direction_relocation'
+            WHERE {raw_revalidation_clause}
+              AND (
+                    COALESCE(matched.street_relation, '') <> 'direction_relocation'
                     OR target.strict_source_count > source.strict_source_count
                   )
               AND (
@@ -401,6 +443,9 @@ _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
                     ) THEN 'ambiguous'
                     WHEN candidate.target_strict_source_count < 2
                         THEN 'insufficient_provenance'
+                    WHEN candidate.match_rule <> 'unit_designator_punctuation'
+                     AND evidence.evidence_npi_count < 2
+                        THEN 'insufficient_provenance'
                     ELSE 'eligible'
                 END::varchar AS decision
             FROM preferred_pairs AS candidate
@@ -447,14 +492,71 @@ _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
     """
 
 
-def evidence_candidate_insert_sql(*, schema: str, archive: str) -> str:
-    """Persist reviewed exact candidates witnessed by one valid visible NPI."""
+def _raw_revalidation_clause_sql(qschema: str) -> str:
+    return (
+        "EXISTS (\n"
+        "                    SELECT 1\n"
+        f"                    FROM {qschema}.addr_evidence_alias_match_v1(\n"
+        "                        source.raw_first_line,\n"
+        "                        source.raw_second_line,\n"
+        "                        source.raw_city_name,\n"
+        "                        source.raw_state_name,\n"
+        "                        source.raw_postal_code,\n"
+        "                        source.raw_country_code,\n"
+        "                        target.first_line,\n"
+        "                        target.second_line,\n"
+        "                        target.city_name,\n"
+        "                        target.state_name,\n"
+        "                        target.postal_code,\n"
+        "                        target.country_code,\n"
+        "                        target.address_key\n"
+        "                    ) AS raw_matched\n"
+        "                    WHERE raw_matched.match_rule = matched.match_rule\n"
+        "                  )"
+    )
+
+
+REQUIRED_UNIFIED_RAW_COLUMNS = (
+    "first_line",
+    "second_line",
+    "city_name",
+    "state_name",
+    "postal_code",
+    "country_code",
+)
+
+
+def evidence_candidate_insert_sql(*, schema: str, archive: str, has_unified_raw_fields: bool = True) -> str:
+    """Persist reviewed exact candidates witnessed by valid visible NPI raw spellings."""
+    if not has_unified_raw_fields:
+        raise ValueError("evidence_alias_requires_unified_raw_fields")
+    qschema = _quote_ident(schema)
+    raw_select = (
+        ",\n                visible.first_line AS raw_first_line,"
+        "\n                visible.second_line AS raw_second_line,"
+        "\n                visible.city_name AS raw_city_name,"
+        "\n                visible.state_name AS raw_state_name,"
+        "\n                visible.postal_code AS raw_postal_code,"
+        "\n                visible.country_code AS raw_country_code"
+    )
+    raw_group = (
+        ",\n                visible.first_line,"
+        "\n                visible.second_line,"
+        "\n                visible.city_name,"
+        "\n                visible.state_name,"
+        "\n                visible.postal_code,"
+        "\n                visible.country_code"
+    )
+    raw_revalidation_clause = _raw_revalidation_clause_sql(qschema)
     return _EVIDENCE_CANDIDATE_INSERT_TEMPLATE.format(
-        qschema=_quote_ident(schema),
+        qschema=qschema,
         unified=_relation(schema, "entity_address_unified"),
         archive=archive,
         aliases=_relation(schema, ADDRESS_ALIAS_TABLE),
         candidates=_relation(schema, ADDRESS_ALIAS_CANDIDATE_TABLE),
+        membership_raw_select=raw_select,
+        membership_raw_group=raw_group,
+        raw_revalidation_clause=raw_revalidation_clause,
     )
 
 
@@ -473,9 +575,8 @@ def evidence_skipped_source_count_sql(*, schema: str, archive: str) -> str:
           ON active.source_address_key = visible.address_key
          AND active.revoked_at IS NULL
         WHERE visible.type IN ('primary', 'secondary', 'practice', 'site')
-          AND {qschema}.public_evidence_npi_valid(
-                COALESCE(visible.npi, visible.inferred_npi)::text
-              )
+          AND visible.npi IS NOT NULL
+          AND {qschema}.public_evidence_npi_valid(visible.npi::text)
           AND (
                 CAST(:scope_state_code AS varchar) IS NULL
                 OR archived.state_code = CAST(:scope_state_code AS varchar)

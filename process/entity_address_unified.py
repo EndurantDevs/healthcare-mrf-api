@@ -103,6 +103,7 @@ from process.entity_address_replacement import (
 from process.entity_address_search_index_sql import partial_scope_index_sql
 from process.entity_address_serving_receipt import ordinary_address_receipt_callbacks
 from process.ext import address_alias_sql
+from process.ext.address_canon_v7 import CURRENT_ADDRESS_CANON_RULESET_VERSION
 from process.ext.address_format import (
     ADDRESS_FORMAT_FUNCTION,
     ADDRESS_FORMAT_SOURCE,
@@ -184,7 +185,9 @@ ENTITY_ADDRESS_REFRESH_MODES = {
     ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL,
 }
 ARCHIVE_IDENTITY_VERSION = "v2"
-BASE_ADDRESS_VERSION = f"address_archive_v2:v2+fmt-v{ADDRESS_FORMAT_VERSION}"
+BASE_ADDRESS_VERSION = (
+    f"address_archive_v2:v2+canon-v{CURRENT_ADDRESS_CANON_RULESET_VERSION}+fmt-v{ADDRESS_FORMAT_VERSION}"
+)
 ALIAS_BASE_ADDRESS_VERSION_PREFIX = f"{BASE_ADDRESS_VERSION}+alias-v1:g"
 ARCHIVE_COORDINATE_EPSILON_DEGREES = "0.0000001"
 SUPPORT_TABLE_MODELS = (
@@ -2436,7 +2439,17 @@ async def _is_address_canon_available(db_schema: str) -> bool:
         "SELECT to_regprocedure(:signature);",
         signature=f"{db_schema}.addr_key_v1(text,text,text,text,text,text)",
     )
-    return isinstance(value, str) and bool(value)
+    if not (isinstance(value, str) and bool(value)):
+        return False
+    is_v9_ready = await preparation_admission.read_scalar(
+        db,
+        f"SELECT {db_schema}.addr_key_v1('100 Main St', 'Ste 10\u201112', 'Austin', 'TX', '78701', 'US') "
+        f"IS DISTINCT FROM {db_schema}.addr_key_v1('100 Main St', 'Ste 1012', 'Austin', 'TX', '78701', 'US') "
+        f"AND COALESCE({db_schema}.addr_unit_norm_v1('100 Main St', 'Room 405'), '') = 'rm405';",
+    )
+    if not bool(is_v9_ready):
+        raise RuntimeError(f"Canonical address SQL functions in schema {db_schema} failed V9 verification probe")
+    return True
 
 
 def _npi_entity_name_expr(alias: str = "n") -> str:
@@ -4743,7 +4756,9 @@ async def _raw_alias_integrity_violation_for_range(
                     computed_address_key, "raw.address_source", is_address_canon_available
                 ),
                 checksum_where=checksum_where,
-                source_identity_key=address_batches.identity_sql(db_schema, "raw"),
+                source_identity_key=(
+                    address_batches.identity_sql(db_schema, "raw") if is_address_canon_available else "NULL::text"
+                ),
                 batch_join=address_batches.join_sql("raw", checksum_shard=bool(checksum_where)),
             ),
         )
@@ -4864,54 +4879,26 @@ def _available_archive_fields_sql() -> str:
 def _available_archive_enrichment_sql(
     db_schema: str,
     is_address_canon_available: bool = True,
+    *,
+    has_evidence_alias_match: bool | None = None,
 ) -> tuple[str, str]:
     """Return archive fields and the exact alias-aware lookup join."""
 
     computed_address_key = _address_key_expr(
-        db_schema,
-        is_address_canon_available,
-        address_source="r.address_source",
-        table_alias="r",
+        db_schema, is_address_canon_available, address_source="r.address_source", table_alias="r"
     )
     should_trust_source_key = archive_fill.is_stored_key_preferred()
-    source_identity_key = address_batches.identity_sql(db_schema, "r")
+    source_identity_key = address_batches.identity_sql(db_schema, "r") if is_address_canon_available else "NULL::text"
     computed_address_key = address_batches.key_sql(computed_address_key, "r.address_source", is_address_canon_available)
-    candidate_values = (
-        f"(r.address_key, 0), ({computed_address_key}, 1)"
-        if should_trust_source_key
-        else f"({computed_address_key}, 0), (r.address_key, 1)"
+    archive_join = address_alias_sql.unified_archive_alias_join_sql(
+        schema=db_schema,
+        archive_table=candidate_preparation.table_name("address_archive_v2"),
+        computed_address_key=computed_address_key,
+        source_identity_key=source_identity_key,
+        should_trust_source_key=should_trust_source_key,
+        is_address_canon_available=is_address_canon_available,
+        has_evidence_alias_match=has_evidence_alias_match,
     )
-    archive_join = f"""
-          LEFT JOIN LATERAL (
-              SELECT archive_row.*,
-                     (
-                         active_alias.source_address_key IS NOT NULL
-                         OR (
-                             {computed_address_key} IS NOT NULL
-                             AND {computed_address_key} IS DISTINCT FROM archive_row.address_key
-                         )
-                     ) AS address_is_aliased
-                FROM (VALUES {candidate_values}) AS candidate(address_key, priority)
-                LEFT JOIN {db_schema}.address_alias_v1 AS active_alias
-                  ON active_alias.source_address_key = candidate.address_key
-                 AND active_alias.revoked_at IS NULL
-                JOIN {db_schema}.{candidate_preparation.table_name("address_archive_v2")} AS archive_row
-                  ON archive_row.address_key = COALESCE(
-                        active_alias.target_address_key,
-                        candidate.address_key
-                     )
-                 AND archive_row.merged_into IS NULL
-                 AND (
-                        active_alias.source_address_key IS NULL
-                        OR (
-                            active_alias.source_identity_key = {source_identity_key}
-                            AND active_alias.target_identity_key = archive_row.identity_key
-                        )
-                 )
-               WHERE candidate.address_key IS NOT NULL
-            ORDER BY candidate.priority
-               LIMIT 1
-          ) a ON TRUE"""
     return _available_archive_fields_sql(), archive_join
 
 
@@ -5014,8 +5001,13 @@ def _enriched_raw_update_sql(
     db_schema: str,
     raw_table: str,
     evidence_shard_set: str,
+    *,
+    is_address_canon_available: bool = True,
 ) -> str:
     """Build the raw-stage update from enriched keyed rows."""
+    base_version_sql = address_alias_sql.raw_base_address_version_sql(
+        db_schema, ALIAS_BASE_ADDRESS_VERSION_PREFIX, is_address_canon_available=is_address_canon_available
+    )
 
     return f"""
     UPDATE {db_schema}.{raw_table} r
@@ -5042,13 +5034,7 @@ def _enriched_raw_update_sql(
                    THEN ARRAY[r.address_source]::varchar[]
                ELSE r.ptg_source_array
            END,
-{evidence_shard_set}           base_address_version = (
-               '{ALIAS_BASE_ADDRESS_VERSION_PREFIX}' || (
-                    SELECT generation::text
-                    FROM {db_schema}.{address_alias_sql.ADDRESS_ALIAS_STATE_TABLE}
-                    WHERE singleton = true
-               )
-           ),
+{evidence_shard_set}           base_address_version = {base_version_sql},
            location_key = {
         _location_key_expr(
             {
@@ -5078,6 +5064,7 @@ def _enrich_raw_stage_sql(
     *,
     archive_available: bool = True,
     is_address_canon_available: bool = True,
+    has_evidence_alias_match: bool | None = None,
     checksum_min: int | None = None,
     checksum_max: int | None = None,
     evidence_shards: int | None = None,
@@ -5086,8 +5073,7 @@ def _enrich_raw_stage_sql(
 
     if archive_available:
         archive_fields, archive_join = _available_archive_enrichment_sql(
-            db_schema,
-            is_address_canon_available,
+            db_schema, is_address_canon_available, has_evidence_alias_match=has_evidence_alias_match
         )
     else:
         archive_fields = _unavailable_archive_fields_sql()
@@ -5110,7 +5096,9 @@ def _enrich_raw_stage_sql(
                 checksum_where,
             ),
             _enriched_raw_keyed_cte_sql(archive_available=archive_available),
-            _enriched_raw_update_sql(db_schema, raw_table, evidence_shard_set),
+            _enriched_raw_update_sql(
+                db_schema, raw_table, evidence_shard_set, is_address_canon_available=is_address_canon_available
+            ),
         )
     )
 
@@ -5920,19 +5908,23 @@ async def _validate_publish_integrity(
 
     alias_generation = await _address_alias_generation(db_schema)
     expected_base_version = f"{ALIAS_BASE_ADDRESS_VERSION_PREFIX}{alias_generation}"
+    alias_caps = await db.first(
+        address_alias_sql.ALIAS_SCHEMA_CAPABILITIES_SQL,
+        fn_sig=f'"{db_schema}".{address_alias_sql.EVIDENCE_MATCH_FN_SIGNATURE}',
+        alias_rel=f'"{db_schema}".{address_alias_sql.ADDRESS_ALIAS_TABLE}',
+    )
+    residual_sql = address_alias_sql.residual_alias_source_count_sql(
+        schema=db_schema,
+        stage_relation=f"{db_schema}.{stage_table}",
+        archive_relation=f"{archive_schema}.{archive_table}",
+        has_evidence_match_fn=bool(alias_caps and alias_caps.has_match_fn),
+        has_alias_kind=bool(alias_caps and alias_caps.has_alias_kind),
+    )
     residual_alias_source_rows, stale_alias_generation_rows = (
         int(metric_value or 0)
         for metric_value in await preparation_admission.validation_operations(
             db,
-            lambda: db.scalar(
-                f"""
-                SELECT count(*)
-                FROM {db_schema}.{stage_table} AS staged
-                JOIN {db_schema}.{address_alias_sql.ADDRESS_ALIAS_TABLE} AS active
-                  ON active.source_address_key = staged.address_key
-                 AND active.revoked_at IS NULL;
-                """
-            ),
+            lambda: db.scalar(residual_sql),
             lambda: db.scalar(
                 f"""
                 SELECT count(*)
@@ -6732,7 +6724,7 @@ def _raw_materialize_aggregate_address_sql(
             (ARRAY_AGG(fax_extension ORDER BY (fax_extension IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS fax_extension,
             (ARRAY_AGG(lat ORDER BY (lat IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS lat,
             (ARRAY_AGG(long ORDER BY (long IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS long,
-            MAX(date_added)::date AS date_added,
+            CASE WHEN bool_or(address_source = 'nppes') THEN MIN(date_added) FILTER (WHERE address_source = 'nppes') ELSE MAX(date_added) END::date AS date_added,
             MAX(place_id)::varchar AS place_id,
             (ARRAY_AGG(address_key ORDER BY source_priority ASC, (address_key IS NULL), updated_at DESC NULLS LAST))[1]::uuid AS address_key,
             ARRAY_REMOVE(ARRAY_AGG(DISTINCT address_source ORDER BY address_source), NULL)::varchar[] AS address_sources,
@@ -6891,7 +6883,6 @@ def _direct_materialize_header_sql(
 
 def _direct_materialize_sanitized_cte_sql(*, native_prepared: bool = False) -> str:
     """Build direct source value sanitization."""
-
     expression_by_field = row_preparation.sanitized_value_expressions(
         importlib.import_module(__name__), native_prepared=native_prepared
     )
@@ -6980,7 +6971,7 @@ def _direct_materialize_aggregated_cte_sql(
             (ARRAY_AGG(fax_extension ORDER BY (fax_extension IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS fax_extension,
             (ARRAY_AGG(lat ORDER BY (lat IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS lat,
             (ARRAY_AGG(long ORDER BY (long IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS long,
-            MAX(date_added)::date AS date_added,
+            CASE WHEN bool_or(address_source = 'nppes') THEN MIN(date_added) FILTER (WHERE address_source = 'nppes') ELSE MAX(date_added) END::date AS date_added,
             MAX(place_id)::varchar AS place_id,
             (ARRAY_AGG(address_key ORDER BY source_priority ASC, (address_key IS NULL), updated_at DESC NULLS LAST))[1]::uuid AS address_key,
             ARRAY_REMOVE(ARRAY_AGG(DISTINCT address_source ORDER BY address_source), NULL)::varchar[] AS address_sources,
@@ -11410,7 +11401,7 @@ async def process_entity_address_unified_data(ctx, task=None):
     if not is_address_canon_available:
         message = (
             "canonical address SQL functions are not available; "
-            "entity_address_unified will publish with NULL address_key values"
+            "entity_address_unified will stage with NULL address_key values and block publication"
         )
         if run_id:
             enqueue_live_progress(
@@ -11426,7 +11417,7 @@ async def process_entity_address_unified_data(ctx, task=None):
             )
         logger.warning(
             "Canonical address SQL functions are not available in schema %s; "
-            "entity_address_unified will publish with NULL address_key values.",
+            "entity_address_unified will stage with NULL address_key values and block publication.",
             db_schema,
         )
     if not source_selects:
@@ -11464,6 +11455,7 @@ async def process_entity_address_unified_data(ctx, task=None):
         )
 
     should_use_chunked_load = _is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CHUNKED_LOAD", True)
+    context["canonical_v9_verified"] = bool(should_use_chunked_load and is_address_canon_available)
     if not should_use_chunked_load:
         active_alias_count = int(
             await preparation_admission.read_scalar(
@@ -11648,6 +11640,9 @@ async def process_entity_address_unified_data(ctx, task=None):
             await archive_fill.archive_missing_addresses(
                 importlib.import_module(__name__), db_schema, raw_table, context=context, run_id=run_id
             )
+            has_evidence_alias_match = await address_alias_sql.has_evidence_alias_match_function(
+                preparation_admission.read_scalar, db, db_schema
+            )
             if enrich_shards > 1:
                 await _run_sql_phase(
                     f"CREATE INDEX IF NOT EXISTS {_stage_index_name(raw_table, 'checksum')} "
@@ -11698,6 +11693,7 @@ async def process_entity_address_unified_data(ctx, task=None):
                                 raw_table,
                                 archive_available=available_relation_map.get("address_archive_v2", False),
                                 is_address_canon_available=is_address_canon_available,
+                                has_evidence_alias_match=has_evidence_alias_match,
                                 checksum_min=checksum_min,
                                 checksum_max=checksum_max,
                                 evidence_shards=(
@@ -11737,6 +11733,7 @@ async def process_entity_address_unified_data(ctx, task=None):
                         raw_table,
                         archive_available=available_relation_map.get("address_archive_v2", False),
                         is_address_canon_available=is_address_canon_available,
+                        has_evidence_alias_match=has_evidence_alias_match,
                         evidence_shards=(
                             aggregate_shards if include_inline_source_evidence and aggregate_shards > 1 else None
                         ),
@@ -11901,12 +11898,9 @@ async def process_entity_address_unified_data(ctx, task=None):
             include_base_address_version=False,
             stage_table=stage_table,
         )
+        # Direct materialization copies stored source keys without V9 canonical verification; never stamp +canon-v9+.
         await preparation_admission.stage_status(
-            f"""
-            UPDATE {db_schema}.{stage_table}
-               SET base_address_version = :base_address_version;
-            """,
-            base_address_version=alias_base_address_version,
+            f"UPDATE {db_schema}.{stage_table} SET base_address_version = NULL::varchar;"
         )
         if run_id:
             enqueue_live_progress(
@@ -12900,6 +12894,8 @@ async def publish_entity_address_unified_generation(
     current_alias_generation = await _address_alias_generation(db_schema)
     if current_alias_generation != int(context.get("address_alias_generation") or 0):
         raise RuntimeError("address alias generation changed during entity-address-unified build")
+    if context.get("canonical_v9_verified") is False:
+        raise RuntimeError("entity-address-unified publication requires chunked V9 canonical verification")
     async with candidate_preparation.snapshot_publication_progress(context, run_id):
         if prepare_only:
             return await candidate_preparation.prepare_finalized_generation(

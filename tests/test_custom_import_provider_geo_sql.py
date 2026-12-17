@@ -83,6 +83,7 @@ def _imported_geo_query(
             address_table_sql=address_table_sql,
             geo_precision_clause="",
             geo_type_clause="AND (a.type = 'primary' OR a.type = 'secondary')",
+            address_has_confidence_score=False,
         ),
         native_parameters=(
             {"in_long": 0.0, "in_lat": 0.0, "radius": 10.0} if native_parameters is None else native_parameters

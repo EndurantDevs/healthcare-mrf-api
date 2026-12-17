@@ -90,7 +90,7 @@ async def _seed_archive(database, schema):
     await _install_archive_schema(database, schema)
     await database.status(f"""CREATE TABLE {schema}.address_alias_v1 (
         source_address_key uuid PRIMARY KEY,target_address_key uuid,source_identity_key text,target_identity_key text,
-        revoked_at timestamptz)""")
+        revoked_at timestamptz,alias_kind varchar(64) NOT NULL DEFAULT 'numeric_grid_direction_v1')""")
     await database.status(
         f"CREATE TABLE {schema}.address_alias_state_v1 (singleton boolean,schema_version int,active_ruleset_version int,generation bigint)"
     )

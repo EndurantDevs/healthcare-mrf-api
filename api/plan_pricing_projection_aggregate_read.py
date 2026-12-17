@@ -34,7 +34,7 @@ from api.plan_pricing_projection_contract import (
 )
 from api.plan_pricing_projection_materialize import rate_fragment
 from api.plan_pricing_projection_v3_aggregate import _aggregate_zip_records
-from api.pricing_address_source_filter import qualifying_cell_sql
+from api.pricing_address_source_filter import qualifying_cell_sql, qualifying_office_ownership_clause
 
 MAX_AGGREGATE_REQUEST_PREFIXES = 16
 MAX_AGGREGATE_REQUEST_STORED_BYTES = 9 * 1024 * 1024
@@ -304,7 +304,9 @@ SELECT metadata.*, result_admission.result_byte_count, aggregates.*
 """
 
 
-def _partial_aggregate_query(binding_ordinals: tuple[int, ...], minimum_sources: int = 0) -> Any:
+def _partial_aggregate_query(
+    binding_ordinals: tuple[int, ...], minimum_sources: int = 0, *, ownership_clause: str = ""
+) -> Any:
     """Bind original contributor ordinals before either native work probe."""
 
     if (
@@ -319,7 +321,11 @@ def _partial_aggregate_query(binding_ordinals: tuple[int, ...], minimum_sources:
             profile_table=table("plan_pricing_rate_profile"),
             membership_table=table("plan_pricing_provider_membership"),
             provider_table=table("plan_pricing_provider_cell"),
-            source_count_sql="AND " + qualifying_cell_sql("provider", minimum_sources) if minimum_sources else "",
+            source_count_sql=(
+                "AND " + qualifying_cell_sql("provider", minimum_sources, ownership_clause=ownership_clause)
+                if minimum_sources
+                else ""
+            ),
         )
     ).bindparams(bindparam("binding_ordinals", list(binding_ordinals), type_=ARRAY(Integer)))
 
@@ -392,7 +398,8 @@ async def _partial_aggregate_records(
 ) -> list[AggregateZipRecord]:
     """Compute one exact bounded attributed aggregate in the supplied Reader."""
 
-    statement = _partial_aggregate_query(binding_ordinals, minimum_sources)
+    ownership_clause = await qualifying_office_ownership_clause(session) if minimum_sources else ""
+    statement = _partial_aggregate_query(binding_ordinals, minimum_sources, ownership_clause=ownership_clause)
     if len(geo_cells) > MAX_AGGREGATE_REQUEST_PREFIXES * MAX_AGGREGATE_PACK_RECORDS or any(
         type(cell) is not str or re.fullmatch(r"[0-9]{5}", cell, flags=re.ASCII) is None for cell in geo_cells
     ):

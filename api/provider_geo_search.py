@@ -16,6 +16,7 @@ from process.provider_geo_search import (
     BUILD_LOCK_ID,
     ENTITY_TYPE_COLUMN,
     LAYOUT,
+    LAYOUT_WITH_PRICING_INDEXES,
     LAYOUT_WITH_SCORE,
     LAYOUT_WITH_SOURCE_COUNT,
     LAYOUT_WITH_ZIP,
@@ -66,6 +67,11 @@ class ProviderGeoSearch:
     has_zip_index: bool = False
     has_state_index: bool = False
 
+    @property
+    def has_facility_ownership(self) -> bool:
+        """Return True when the projection already suppresses overlapping facility_anchor rows."""
+        return self.layout >= LAYOUT
+
 
 def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
     table_name, layout, is_servable = state_record[:3]
@@ -91,8 +97,8 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
         has_npi_index=is_available(5, LEGACY_LAYOUT),
         has_zip5_valid=is_available(6, LAYOUT_WITH_ZIP_VALID),
         has_source_count=is_available(7, LAYOUT_WITH_SOURCE_COUNT),
-        has_zip_index=is_available(8, LAYOUT),
-        has_state_index=is_available(9, LAYOUT),
+        has_zip_index=is_available(8, LAYOUT_WITH_PRICING_INDEXES),
+        has_state_index=is_available(9, LAYOUT_WITH_PRICING_INDEXES),
     )
 
 
@@ -222,9 +228,6 @@ def prepare_nearby_projection_filters(
 ) -> tuple[bool, bool, int]:
     """Resolve active geo projections and prepend an inline or fallback min_address_sources clause."""
     minimum = int(query_context["minimum"])
-    min_score = int(query_context["min_score"])
-    if not minimum and not min_score:
-        return False, False, 0
     scoped_relation_fn = callbacks_by_name["scoped_relation"]
     pre_extra = str(query_context["pre_extra_clause"])
     ilike_clause = str(query_context["ilike_clause"])

@@ -745,6 +745,7 @@ async def _api_rows(held, generation_id):
                 "approved_rows",
                 "address_heap",
                 "geo_search_npi_current",
+                "address_columns",
             }
             assert manifest.compact_layout.artifacts == held.current.compact_layout.artifacts
             async with network_address_read_session_scope(session, manifest, (42,)) as scope:

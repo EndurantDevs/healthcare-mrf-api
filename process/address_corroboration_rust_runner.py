@@ -9,12 +9,14 @@ import logging
 import os
 import tempfile
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 from db.connection import db
 from process import address_corroboration_scoring as scoring
+from process import entity_address_candidate_preparation as candidate_preparation
+from process.ext.address_canon import CURRENT_ADDRESS_CANON_RULESET_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,10 @@ class RustCorroborationConfig:
     archive_table: str | None = None
     has_overlay_published_at: bool = False
     has_dataset_acquisition_root: bool = False
+    has_stage_second_line: bool = False
+    has_overlay_second_line: bool = False
+    has_mrf_second_line: bool = False
+    has_hospital_second_line: bool = False
     shards: int = 64
     threads: int | None = None
 
@@ -97,9 +103,12 @@ class _RustWorkPaths:
 
 
 def _recent_cutoff_iso(reference: date | None = None) -> str:
+    if reference is None:
+        semantic_date = getattr(candidate_preparation, "semantic_as_of_date", None)
+        if callable(semantic_date):
+            reference = semantic_date()
     ref = reference or date.today()
-    # 24-month lookback matching RECENT_PRIMARY_LOOKBACK_MONTHS.
-    return (ref - timedelta(days=730)).isoformat()
+    return scoring.subtract_calendar_months(ref, scoring.RECENT_PRIMARY_LOOKBACK_MONTHS).isoformat()
 
 
 def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> list[str]:
@@ -245,14 +254,14 @@ def _build_work_paths(temp_dir: Path, config: RustCorroborationConfig) -> _RustW
     )
 
 
-async def _export_corroboration_inputs(
-    raw_conn: Any,
+def _corroboration_export_specs(
     db_schema: str,
     stage_table: str,
     config: RustCorroborationConfig,
     paths: _RustWorkPaths,
-) -> None:
-    export_specs: list[tuple[Path | None, str]] = [
+) -> list[tuple[Path | None, str]]:
+    """Build the ordered (output_path, SQL query) pairs exported for the Rust scorer."""
+    return [
         (paths.aliases_path, config.alias_query),
         (
             paths.stage_path,
@@ -261,6 +270,7 @@ async def _export_corroboration_inputs(
                 stage_table,
                 affected_group_table=config.affected_group_table,
                 has_entity_subtype_column=config.has_entity_subtype,
+                has_second_line_column=config.has_stage_second_line,
             ),
         ),
         (
@@ -281,6 +291,7 @@ async def _export_corroboration_inputs(
                 overlay_table=config.overlay_table,
                 has_overlay_published_at=config.has_overlay_published_at,
                 has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+                has_second_line_column=config.has_overlay_second_line,
             ),
         ),
         (paths.issuer_parents_path, scoring.copy_issuer_parents_export_sql(db_schema)),
@@ -291,15 +302,27 @@ async def _export_corroboration_inputs(
                 has_year_column=config.has_mrf_year,
                 affected_group_table=config.affected_group_table,
                 archive_table=config.archive_table,
+                has_second_line_column=config.has_mrf_second_line,
             ),
         ),
         (
             paths.hospitals_path,
-            f"SELECT address_line_1, zip_code FROM {db_schema}.provider_enrollment_hospital "
+            f"SELECT address_line_1, {'address_line_2' if config.has_hospital_second_line else 'NULL::text'}, zip_code "
+            f"FROM {db_schema}.provider_enrollment_hospital "
             "WHERE NULLIF(BTRIM(COALESCE(address_line_1, '')), '') IS NOT NULL",
         ),
     ]
-    for output_path, query in export_specs:
+
+
+async def _export_corroboration_inputs(
+    raw_conn: Any,
+    db_schema: str,
+    stage_table: str,
+    config: RustCorroborationConfig,
+    paths: _RustWorkPaths,
+) -> None:
+    """Export all corroboration input TSV files via PostgreSQL COPY."""
+    for output_path, query in _corroboration_export_specs(db_schema, stage_table, config, paths):
         if output_path is not None:
             await _copy_query_to_file(raw_conn, query, output_path)
 
@@ -327,25 +350,38 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
 
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
-        f"{binary} must support address-corroboration/4. Rebuild the Rust scorer or set "
+        f"{binary} must support address-corroboration/5. Rebuild the Rust scorer or set "
         f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
     )
     try:
         stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
     except (OSError, RuntimeError, TimeoutError) as exc:
         raise RuntimeError(diagnostic) from exc
-    if stdout != b"address-corroboration/4\n":
+    if stdout != b"address-corroboration/5\n":
         raise RuntimeError(diagnostic)
 
 
 def _require_scoring_version(report: dict[str, Any], binary: Path) -> None:
-    """Refuse scores written by a scorer built for another formula."""
-    found = report.get("scoring_version")
-    if found != scoring.SCORING_VERSION:
-        raise RuntimeError(
-            f"{binary} wrote scoring version {found}, expected {scoring.SCORING_VERSION}. Rebuild the Rust scorer "
-            f"or set {scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
-        )
+    """Refuse scores written by a scorer built for another formula, identity, or canon ruleset."""
+    checks = (
+        ("scoring_version", scoring.SCORING_VERSION),
+        ("building_identity_version", scoring.BUILDING_IDENTITY_VERSION),
+        ("canon_ruleset_version", CURRENT_ADDRESS_CANON_RULESET_VERSION),
+    )
+    for field_name, expected in checks:
+        found = report.get(field_name)
+        if found != expected:
+            raise RuntimeError(
+                f"{binary} wrote {field_name} {found}, expected {expected}. Rebuild the Rust scorer "
+                f"or set {scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
+            )
+    total_in = report.get("total_stage_rows_in")
+    if total_in is not None:
+        accounted = int(report.get("total_stage_rows", 0)) + int(report.get("stage_rows_skipped", 0))
+        if accounted != int(total_in):
+            raise RuntimeError(
+                f"{binary} stage row accounting mismatch: {accounted} accounted != {total_in} input rows."
+            )
 
 
 async def _apply_scores_to_stage(

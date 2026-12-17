@@ -65,6 +65,8 @@ class _Connection:
         self.statements.append((sql, args))
         if "attname = 'layout'" in sql:
             return self.answers.get("has_layout", True)
+        if "attname = 'entity_type'" in sql:
+            return self.answers.get("has_entity_type", True)
         if "to_regclass('tiger.zcta5')" in sql:
             return self.answers.get("has_zcta", True)
         if "SELECT EXISTS" in sql:
@@ -175,7 +177,8 @@ async def test_build_indexes_and_analyzes_before_switching_the_pointer():
         'ALTER TABLE "mrf"."provider_geo_search_g3" ALTER COLUMN zip5_valid SET NOT NULL, '
         "ALTER COLUMN source_count SET NOT NULL"
     )
-    assert "ORDER BY (address_score >= 45) DESC," in executed_statements[build]
+    assert "ORDER BY COALESCE(address_score >= 45, false) DESC," in executed_statements[build]
+    assert "a.confidence_score::smallint" in executed_statements[load]
     assert "public.ST_GeoHash(" in executed_statements[build]
     assert "entity_address_unified" not in executed_statements[build]
     assert executed_statements[load - 3 : load] == [

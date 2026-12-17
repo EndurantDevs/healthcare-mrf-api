@@ -20,6 +20,7 @@ from api.address_score_filter import (
     parse_min_address_score_with_flag,
 )
 from api.address_source_filter import parse_min_address_sources
+from process.address_corroboration_scoring import confidence_tier_for_score
 
 _NPI_LOGGER = logging.getLogger("api.endpoint.npi")
 
@@ -39,15 +40,6 @@ _INTEGER_SCORE_FIELDS = (
 HYDRATED_IDENTITY_SCALAR_FIELDS = (
     "archive_identity_version",
     "base_address_version",
-    "confidence_score",
-    "confidence_tier",
-    "distinct_payer_count",
-    "distinct_fhir_payer_count",
-    "distinct_mrf_only_payer_count",
-    "fhir_payer_credit",
-    "mrf_only_payer_credit",
-    "is_hospital_facility",
-    "min_payer_npi_location_count",
     "entity_id",
     "entity_name",
     "entity_subtype",
@@ -68,13 +60,96 @@ HYDRATED_IDENTITY_SCALAR_FIELDS = (
 )
 
 
-def _attach_public_address_score(target: dict[str, Any], source: Mapping[str, Any]) -> None:
-    score = source.get(PUBLIC_ADDRESS_SCORE_KEY)
+UNIFIED_HYDRATION_EXTRA_COLUMNS = frozenset(
+    {
+        "entity_type",
+        "inferred_npi",
+        "premise_key",
+        "source_record_ids",
+        "location_key",
+        "confidence_tier",
+        "distinct_payer_count",
+        "distinct_fhir_payer_count",
+        "distinct_mrf_only_payer_count",
+        "fhir_payer_credit",
+        "mrf_only_payer_credit",
+        "is_hospital_facility",
+        "min_payer_npi_location_count",
+        "global_logit",
+        "building_key",
+    }
+)
+
+
+def _address_entity_type(address: Mapping[str, Any]) -> str:
+    raw_value = address.get("_address_entity_type")
+    if raw_value in (None, ""):
+        raw_value = address.get("entity_type")
+    return str(raw_value or "").strip().lower()
+
+
+def _is_facility_completeness_row(address: Mapping[str, Any]) -> bool:
+    """Return True for uncalibrated facility_anchor rows whose score measures address completeness."""
+    entity_type = _address_entity_type(address)
+    if entity_type == "facility_anchor":
+        return True
+    if entity_type == "npi":
+        return False
+    has_calibrated_signal = (
+        address.get("global_logit") is not None
+        or address.get("confidence_tier") is not None
+        or address.get(PUBLIC_ADDRESS_SCORE_TIER_KEY) is not None
+        or int(address.get("distinct_payer_count") or 0) > 0
+    )
+    return bool(address.get("_is_inferred_npi") and not has_calibrated_signal)
+
+
+def _has_calibrated_practice_score(address: Mapping[str, Any]) -> bool:
+    """Return True when the row carries a calibrated NPI corroboration practice score."""
+    if _is_facility_completeness_row(address):
+        return False
+    return _effective_score_number(address) is not None
+
+
+def _effective_score_number(address: Mapping[str, Any]) -> float | None:
+    score = _address_number(address, PUBLIC_ADDRESS_SCORE_KEY)
     if score is None:
-        score = source.get("confidence_score")
-    if score is not None and not isinstance(score, bool):
-        with contextlib.suppress(TypeError, ValueError):
-            target[PUBLIC_ADDRESS_SCORE_KEY] = int(round(float(score)))
+        score = _address_number(address, "confidence_score")
+    return score
+
+
+def _is_direct_npi_practice_row(address: Mapping[str, Any]) -> bool:
+    """Return True when the row represents a direct NPI practice owning its address score."""
+    if _is_facility_completeness_row(address):
+        return False
+    entity_type = str(address.get("_address_entity_type") or address.get("entity_type") or "").strip().lower()
+    if entity_type == "npi":
+        return True
+    if entity_type:
+        return False
+    if address.get("_is_inferred_npi"):
+        return False
+    row_type = str(address.get("type") or "").strip().lower()
+    return row_type in {"primary", "secondary", "practice", "site"}
+
+
+def _attach_public_address_score(target: dict[str, Any], source: Mapping[str, Any]) -> None:
+    score = _effective_score_number(source)
+    if score is not None:
+        int_score = int(round(float(score)))
+        target[PUBLIC_ADDRESS_SCORE_KEY] = int_score
+        if _is_facility_completeness_row(source):
+            target.pop(PUBLIC_ADDRESS_SCORE_TIER_KEY, None)
+            target.pop("confidence_tier", None)
+        else:
+            derived_tier = confidence_tier_for_score(int_score)
+            if derived_tier is not None:
+                target[PUBLIC_ADDRESS_SCORE_TIER_KEY] = derived_tier
+        return
+    if _is_facility_completeness_row(source):
+        target.pop(PUBLIC_ADDRESS_SCORE_TIER_KEY, None)
+        target.pop("confidence_tier", None)
+        return
     tier = source.get(PUBLIC_ADDRESS_SCORE_TIER_KEY)
     if tier is None:
         tier = source.get("confidence_tier")
@@ -182,35 +257,112 @@ def _fill_hydrated_identity_scalars(
             location_map[field_name] = hydrated_identity_map.get(field_name)
 
 
+_SCORE_BUNDLE_FIELDS: tuple[str, ...] = (
+    "confidence_score",
+    "confidence_tier",
+    PUBLIC_ADDRESS_SCORE_KEY,
+    PUBLIC_ADDRESS_SCORE_TIER_KEY,
+    "distinct_payer_count",
+    "distinct_fhir_payer_count",
+    "distinct_mrf_only_payer_count",
+    "fhir_payer_credit",
+    "mrf_only_payer_credit",
+    "min_payer_npi_location_count",
+    "global_logit",
+    "building_key",
+    "_address_entity_type",
+    "_is_inferred_npi",
+)
+
+
+def _score_bundle_key(address: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Lower-is-better deterministic key selecting one coherent winning score bundle."""
+    score = _effective_score_number(address)
+    type_rank = (
+        int(address["_score_winner_type_rank"])
+        if address.get("_score_winner_type_rank") is not None
+        else _address_type_rank(address)
+    )
+    identity = (
+        str(address["_score_winner_identity"])
+        if address.get("_score_winner_identity") not in (None, "")
+        else _base_address_row_identity(address)
+    )
+    if score is None:
+        owner_rank = 1 if _is_direct_npi_practice_row(address) else 3
+        return (owner_rank, 0 if owner_rank == 1 else 1, 0.0, 0, type_rank, identity)
+    is_calibrated = _has_calibrated_practice_score(address)
+    is_direct = not bool(address.get("_is_inferred_npi"))
+    payer_count = int(address.get("distinct_payer_count") or 0)
+    return (0 if is_calibrated else 2, 0 if is_direct else 1, -float(score), -payer_count, type_rank, identity)
+
+
+def _apply_score_bundle(merged_address: dict[str, Any], winner: Mapping[str, Any]) -> None:
+    """Copy one winning row's score, tier, and corroboration evidence atomically."""
+    snapshot_by_field = dict(winner)
+    for field_name in _SCORE_BUNDLE_FIELDS:
+        if field_name in snapshot_by_field and snapshot_by_field[field_name] is not None:
+            merged_address[field_name] = snapshot_by_field[field_name]
+        else:
+            merged_address.pop(field_name, None)
+    merged_address["_score_winner_type_rank"] = (
+        int(snapshot_by_field["_score_winner_type_rank"])
+        if snapshot_by_field.get("_score_winner_type_rank") is not None
+        else _address_type_rank(snapshot_by_field)
+    )
+    merged_address["_score_winner_identity"] = (
+        str(snapshot_by_field["_score_winner_identity"])
+        if snapshot_by_field.get("_score_winner_identity") not in (None, "")
+        else _base_address_row_identity(snapshot_by_field)
+    )
+    score = _effective_score_number(snapshot_by_field)
+    if score is None:
+        return
+    int_score = int(round(float(score)))
+    merged_address["confidence_score"] = int_score
+    merged_address[PUBLIC_ADDRESS_SCORE_KEY] = int_score
+    if _is_facility_completeness_row(snapshot_by_field):
+        merged_address.pop("confidence_tier", None)
+        merged_address.pop(PUBLIC_ADDRESS_SCORE_TIER_KEY, None)
+    else:
+        derived_tier = confidence_tier_for_score(int_score)
+        if derived_tier is not None:
+            merged_address["confidence_tier"] = derived_tier
+            merged_address[PUBLIC_ADDRESS_SCORE_TIER_KEY] = derived_tier
+
+
 def _merge_address_score_fields(base: dict[str, Any], duplicate: Mapping[str, Any]) -> None:
-    for max_int_field in (
-        "distinct_payer_count",
-        "distinct_fhir_payer_count",
-        "distinct_mrf_only_payer_count",
+    """Merge corroboration score fields coherently; calibrated NPI practice scores beat facility completeness."""
+    base_score = _effective_score_number(base)
+    dup_score = _effective_score_number(duplicate)
+    is_base_calibrated = _has_calibrated_practice_score(base)
+    is_dup_calibrated = _has_calibrated_practice_score(duplicate)
+    if (
+        is_base_calibrated
+        and is_dup_calibrated
+        and base_score is not None
+        and dup_score is not None
+        and int(round(base_score)) != int(round(dup_score))
     ):
-        base_val = base.get(max_int_field)
-        dup_val = duplicate.get(max_int_field)
-        if base_val is not None or dup_val is not None:
-            base[max_int_field] = max(int(base_val or 0), int(dup_val or 0))
-    for max_num_field in (
-        *_INTEGER_SCORE_FIELDS,
-        "fhir_payer_credit",
-        "mrf_only_payer_credit",
-    ):
-        base_num = _address_number(base, max_num_field)
-        dup_num = _address_number(duplicate, max_num_field)
-        if base_num is not None or dup_num is not None:
-            winner = dup_num if base_num is None else (base_num if dup_num is None else max(base_num, dup_num))
-            base[max_num_field] = (
-                int(winner) if max_num_field in _INTEGER_SCORE_FIELDS and float(winner).is_integer() else winner
-            )
+        base["_score_conflict"] = True
+    elif duplicate.get("_score_conflict"):
+        base["_score_conflict"] = True
+
+    winner: Mapping[str, Any] = duplicate if _score_bundle_key(duplicate) < _score_bundle_key(base) else base
+    if _effective_score_number(winner) is not None or _is_direct_npi_practice_row(winner):
+        _apply_score_bundle(base, winner)
+    else:
+        for int_field in (
+            "distinct_payer_count",
+            "distinct_fhir_payer_count",
+            "distinct_mrf_only_payer_count",
+        ):
+            base_val = base.get(int_field)
+            dup_val = duplicate.get(int_field)
+            if base_val is not None or dup_val is not None:
+                base[int_field] = max(int(base_val or 0), int(dup_val or 0))
     if base.get("is_hospital_facility") is not None or duplicate.get("is_hospital_facility") is not None:
         base["is_hospital_facility"] = bool(base.get("is_hospital_facility") or duplicate.get("is_hospital_facility"))
-    base_min_loc = base.get("min_payer_npi_location_count")
-    dup_min_loc = duplicate.get("min_payer_npi_location_count")
-    min_loc_candidates = [int(count) for count in (base_min_loc, dup_min_loc) if count is not None and int(count) > 0]
-    if min_loc_candidates:
-        base["min_payer_npi_location_count"] = min(min_loc_candidates)
 
 
 def _merge_duplicate_address(base: dict[str, Any], duplicate: Mapping[str, Any]) -> None:
@@ -297,7 +449,16 @@ def _merge_address_key_group(ranked_group: list[dict[str, Any]]) -> dict[str, An
             len(site_keys),
         )
     if len(ranked_group) > 1:
-        ranked_group.sort(key=lambda address: (_address_type_rank(address), not _address_key_and_site_key(address)[1]))
+        ranked_group.sort(
+            key=lambda address: (
+                not _has_calibrated_practice_score(address),
+                _is_facility_completeness_row(address),
+                _address_type_rank(address),
+                not _address_key_and_site_key(address)[1],
+                _score_bundle_key(address),
+                _base_address_row_identity(address),
+            )
+        )
     merged_address = ranked_group[0]
     for duplicate in ranked_group[1:]:
         _merge_duplicate_address(merged_address, duplicate)
@@ -468,16 +629,123 @@ class _NearbyScoreFilterContext:
     active_network_scope: Any
     has_provider_projection: bool
     has_provider_scores: bool
+    has_facility_ownership: bool = True
 
 
-def _exists_unified_score_filter_sql(address_table_sql: str, min_score: int, *, is_unified_geo: bool) -> str:
+def _non_overlapping_facility_ownership_sql(
+    alias: str,
+    address_table_sql: str,
+    *,
+    has_inferred_npi: bool = True,
+) -> str:
+    """Block overlapping facility_anchor rows from satisfying score thresholds owned by an npi row."""
+    owner_npi = f"COALESCE({alias}.npi, {alias}.inferred_npi)" if has_inferred_npi else f"{alias}.npi"
+    return (
+        f"(COALESCE({alias}.entity_type, 'npi') <> 'facility_anchor' "
+        f"OR NOT EXISTS ("
+        f"SELECT 1 FROM {address_table_sql} AS _own "
+        f"WHERE _own.npi = {owner_npi} "
+        f"AND _own.address_key = {alias}.address_key "
+        f"AND _own.entity_type = 'npi' "
+        f"AND _own.type IN ('primary', 'secondary', 'practice', 'site')"
+        f"))"
+    )
+
+
+def _projection_facility_ownership_guard_sql(
+    alias: str,
+    address_table_sql: str,
+    *,
+    has_inferred_npi: bool = True,
+) -> str:
+    """Exclude projection rows backed by a facility_anchor whose (npi, address_key) has an npi row."""
+    fac_npi = "COALESCE(_fac.npi, _fac.inferred_npi)" if has_inferred_npi else "_fac.npi"
+    return (
+        f"NOT EXISTS ("
+        f"SELECT 1 FROM {address_table_sql} AS _fac "
+        f"WHERE _fac.location_key = {alias}.location_key "
+        f"AND _fac.entity_type = 'facility_anchor' "
+        f"AND EXISTS ("
+        f"SELECT 1 FROM {address_table_sql} AS _own "
+        f"WHERE _own.npi = {fac_npi} "
+        f"AND _own.address_key = _fac.address_key "
+        f"AND _own.entity_type = 'npi' "
+        f"AND _own.type IN ('primary', 'secondary', 'practice', 'site')"
+        f"))"
+    )
+
+
+def _exists_unified_score_filter_sql(
+    address_table_sql: str,
+    min_score: int,
+    *,
+    is_unified_geo: bool,
+    has_entity_type: bool = False,
+    has_inferred_npi: bool = True,
+) -> str:
     if not is_unified_geo:
         return "FALSE"
     predicate = address_score_filter_sql("score_address", min_score, explicit=True)
+    if has_entity_type:
+        guard = _non_overlapping_facility_ownership_sql(
+            "score_address", address_table_sql, has_inferred_npi=has_inferred_npi
+        )
+        predicate = f"({predicate} AND {guard})"
     return (
         f"EXISTS (SELECT 1 FROM {address_table_sql} score_address "
         f"WHERE score_address.location_key = a.location_key AND {predicate})"
     )
+
+
+def _with_projection_ownership_guard(
+    predicate: str,
+    address_table_sql: str,
+    *,
+    needs_guard: bool,
+    has_inferred_npi: bool,
+) -> str:
+    if not needs_guard:
+        return predicate
+    guard = _projection_facility_ownership_guard_sql("a", address_table_sql, has_inferred_npi=has_inferred_npi)
+    return f"({predicate} AND {guard})"
+
+
+def _projection_nearby_score_filter_sql(
+    context: _NearbyScoreFilterContext,
+    *,
+    has_entity_type: bool,
+    has_inferred_npi: bool,
+) -> str | None:
+    if context.has_network_projection:
+        if context.has_scoped_scores:
+            network_ids = context.active_network_scope.network_ids if context.active_network_scope is not None else None
+            base_net = network_geo_score_filter_sql(
+                "a", context.min_score, network_ids, has_network_scores=True, explicit=context.is_score_explicit
+            )
+            return _with_projection_ownership_guard(
+                base_net, context.address_table_sql, needs_guard=has_entity_type, has_inferred_npi=has_inferred_npi
+            )
+    elif context.has_provider_projection and context.has_provider_scores:
+        needs_proj_guard = has_entity_type and not context.has_facility_ownership
+        base_prov = address_score_filter_sql(
+            "a",
+            context.min_score,
+            score_column="confidence_score",
+            has_score_column=True,
+            explicit=context.is_score_explicit,
+        )
+        return _with_projection_ownership_guard(
+            base_prov, context.address_table_sql, needs_guard=needs_proj_guard, has_inferred_npi=has_inferred_npi
+        )
+    if context.is_score_explicit:
+        return _exists_unified_score_filter_sql(
+            context.address_table_sql,
+            context.min_score,
+            is_unified_geo=context.is_unified_geo,
+            has_entity_type=has_entity_type,
+            has_inferred_npi=has_inferred_npi,
+        )
+    return None
 
 
 async def _nearby_address_score_filter_sql(
@@ -485,36 +753,17 @@ async def _nearby_address_score_filter_sql(
     load_unified_columns: Callable[[], Awaitable[set[str]]],
 ) -> str | None:
     """Build the nearby-search calibrated V5 address-score SQL predicate."""
-    if context.has_network_projection:
-        if context.has_scoped_scores:
-            network_ids = context.active_network_scope.network_ids if context.active_network_scope is not None else None
-            return network_geo_score_filter_sql(
-                "a", context.min_score, network_ids, has_network_scores=True, explicit=context.is_score_explicit
-            )
-        if context.is_score_explicit:
-            return _exists_unified_score_filter_sql(
-                context.address_table_sql, context.min_score, is_unified_geo=context.is_unified_geo
-            )
-        return None
-    if context.has_provider_projection:
-        if context.has_provider_scores:
-            return address_score_filter_sql(
-                "a",
-                context.min_score,
-                score_column="confidence_score",
-                has_score_column=True,
-                explicit=context.is_score_explicit,
-            )
-        if context.is_score_explicit:
-            return _exists_unified_score_filter_sql(
-                context.address_table_sql, context.min_score, is_unified_geo=context.is_unified_geo
-            )
-        return None
+    unified_cols = await load_unified_columns() if context.is_unified_geo else set()
+    has_entity_type = bool(context.is_unified_geo and (not unified_cols or "entity_type" in unified_cols))
+    has_inferred_npi = (not unified_cols) or ("inferred_npi" in unified_cols)
+    if context.has_network_projection or context.has_provider_projection:
+        return _projection_nearby_score_filter_sql(
+            context, has_entity_type=has_entity_type, has_inferred_npi=has_inferred_npi
+        )
     if context.is_unified_geo:
-        has_v5_geo_scores = context.is_score_explicit or ("global_logit" in await load_unified_columns())
-        if not has_v5_geo_scores:
+        if not (context.is_score_explicit or ("global_logit" in unified_cols)):
             return None
-        return address_score_filter_sql(
+        base_filter = address_score_filter_sql(
             "a",
             context.min_score,
             score_column="confidence_score",
@@ -522,6 +771,12 @@ async def _nearby_address_score_filter_sql(
             explicit=context.is_score_explicit,
             allow_null=not context.is_score_explicit,
         )
+        if not has_entity_type:
+            return base_filter
+        guard = _non_overlapping_facility_ownership_sql(
+            "a", context.address_table_sql, has_inferred_npi=has_inferred_npi
+        )
+        return f"({base_filter} AND {guard})"
     return "FALSE" if context.is_score_explicit else None
 
 
@@ -577,8 +832,158 @@ def resolve_cached_table_columns(
     """Return already-cached or request-observed columns for ``cache_key`` without issuing SQL."""
     if getattr(session, "info", {}).get("api_reader_verified") is True:
         hit, cached_cols = reader_get(session, "npi_columns", cache_key)
-        return set(cached_cols) if hit else set()
-    return set(cached_columns) if cached_columns is not None else get_observed_table_columns(cache_key)
+        return record_observed_table_columns(cache_key, cached_cols) if hit else set()
+    observed = get_observed_table_columns(cache_key)
+    if observed:
+        return observed
+    return set(cached_columns) if cached_columns is not None else set()
+
+
+def has_list_implicit_v5_scores(
+    is_list_unified: bool,
+    list_unified_cols: set[str],
+    network_scope: Any,
+) -> bool:
+    """Match nearby implicit V5 score gating across flat, compact, and scored/unscored geo-search scopes."""
+    if not is_list_unified:
+        return False
+    compact_layout = getattr(getattr(network_scope, "manifest", None), "compact_layout", None)
+    if (
+        network_scope is not None
+        and network_scope.network_ids is not None
+        and getattr(network_scope, "legacy_checksums", None) is None
+        and compact_layout is not None
+        and getattr(compact_layout, "geo_search", None) is not None
+    ):
+        return bool(getattr(compact_layout, "has_geo_search_address_scores", False))
+    return "global_logit" in list_unified_cols
+
+
+def _compact_layout_effective_columns(
+    model_columns: set[str],
+    layout: Any,
+    base_columns: set[str],
+    *,
+    require_physical_base_scores: bool = False,
+) -> set[str]:
+    """Return selectable compact-layout columns without falsely advertising synthesized global_logit."""
+    columns = set(model_columns)
+    has_scores = (
+        "global_logit" in base_columns
+        if require_physical_base_scores
+        else (bool(getattr(layout, "has_geo_search_address_scores", False)) or "global_logit" in base_columns)
+    )
+    if not has_scores:
+        columns.discard("global_logit")
+    return columns
+
+
+def _pinned_manifest_columns(scope: Any) -> set[str] | None:
+    cols = getattr(scope.manifest, "address_columns", None)
+    return set(cols) if cols else None
+
+
+def needs_scoped_column_warm(scope: Any) -> bool:
+    """Return True when scoped queries need a catalog lookup for physical base columns."""
+    if scope is None or _pinned_manifest_columns(scope) is not None:
+        return False
+    if getattr(scope.manifest, "compact_layout", None) is not None:
+        return scope.network_ids is None or getattr(scope, "legacy_checksums", None) is not None
+    return False
+
+
+async def resolve_scoped_unified_columns_async(
+    scope: Any,
+    session: Any,
+    model_columns: set[str],
+    fetch_table_cols: Callable[..., Any],
+) -> set[str] | None:
+    """Resolve scoped unified address columns without issuing metadata queries on network-filtered pins."""
+    if scope is None:
+        return None
+    pinned_cols = _pinned_manifest_columns(scope)
+    compact_layout = getattr(scope.manifest, "compact_layout", None)
+    if compact_layout is not None:
+        needs_physical_base = scope.network_ids is None or getattr(scope, "legacy_checksums", None) is not None
+        if pinned_cols is not None:
+            return _compact_layout_effective_columns(
+                pinned_cols, compact_layout, pinned_cols, require_physical_base_scores=needs_physical_base
+            )
+        base = getattr(compact_layout, "base", None)
+        base_cols = (
+            await fetch_table_cols(
+                base.table_name, session=session, cache_key_override=f"{base.schema_name}.{base.table_name}"
+            )
+            if (needs_physical_base and session is not None and base is not None)
+            else set()
+        )
+        return _compact_layout_effective_columns(
+            model_columns, compact_layout, base_cols, require_physical_base_scores=needs_physical_base
+        )
+    if pinned_cols is not None:
+        return pinned_cols
+    return set(model_columns)
+
+
+def resolve_scoped_unified_columns_sync(
+    scope: Any,
+    session: Any,
+    model_columns: set[str],
+    reader_get: Callable[[Any, str, str], tuple[bool, Any]],
+    cache_lookup: Callable[[str], set[str] | None],
+) -> set[str] | None:
+    """Return cached scoped unified columns without issuing SQL."""
+    if scope is None:
+        return None
+    pinned_cols = _pinned_manifest_columns(scope)
+    compact_layout = getattr(scope.manifest, "compact_layout", None)
+    if compact_layout is not None:
+        needs_physical_base = scope.network_ids is None or getattr(scope, "legacy_checksums", None) is not None
+        if pinned_cols is not None:
+            return _compact_layout_effective_columns(
+                pinned_cols, compact_layout, pinned_cols, require_physical_base_scores=needs_physical_base
+            )
+        base = getattr(compact_layout, "base", None)
+        if needs_physical_base and base is not None:
+            base_key = f"{base.schema_name}.{base.table_name}"
+            base_cols = resolve_cached_table_columns(base_key, session, reader_get, cache_lookup(base_key))
+        else:
+            base_cols = set()
+        return _compact_layout_effective_columns(
+            model_columns, compact_layout, base_cols, require_physical_base_scores=needs_physical_base
+        )
+    if pinned_cols is not None:
+        return pinned_cols
+    return set(model_columns)
+
+
+def _match_candidate_column_sql_for_unified(is_unified: bool, *, has_inferred_npi: bool = True) -> dict[str, str]:
+    """Return column projection expressions for provider match-candidate queries."""
+    return {
+        "provider_npi": "COALESCE(a.npi, a.inferred_npi)" if (is_unified and has_inferred_npi) else "a.npi",
+        "premise_key": "a.premise_key::text" if is_unified else "NULL::text",
+        "address_precision": "a.address_precision" if is_unified else "NULL::text",
+        "address_sources": "a.address_sources" if is_unified else "ARRAY[]::varchar[]",
+        "source_record_ids": "a.source_record_ids" if is_unified else "ARRAY[]::varchar[]",
+        "source_count": "a.source_count" if is_unified else "0",
+        "confidence_score": "a.confidence_score" if is_unified else "NULL::smallint",
+        "independent_source_count": "a.independent_source_count" if is_unified else "0",
+        "multi_source_confirmed": "a.multi_source_confirmed" if is_unified else "false",
+        "entity_name": "a.entity_name" if is_unified else "NULL::text",
+        "location_key": "a.location_key" if is_unified else "a.checksum::text",
+        "updated_at": "a.updated_at" if is_unified else "a.date_added::timestamp",
+    }
+
+
+def _provider_directory_profile_json(value: Any) -> dict[str, Any] | None:
+    """Decode one JSON or mapping provider-directory profile payload."""
+    decoded = value
+    if isinstance(decoded, str):
+        try:
+            decoded = json.loads(decoded)
+        except json.JSONDecodeError:
+            return None
+    return dict(decoded) if isinstance(decoded, Mapping) else None
 
 
 _SELECTIVE_UNIFIED_SCORE_FILTERS = ("zip_code", "phone_digits", "address_key", PUBLIC_ADDRESS_SITE_KEY, "npi")
@@ -591,12 +996,15 @@ def _list_address_score_filter_sql(
     *,
     has_score_column: bool,
     explicit: bool,
+    address_table_sql: str | None = None,
+    has_entity_type: bool = True,
+    has_inferred_npi: bool = True,
 ) -> str:
     """Emit the list/count unified address-score SQL predicate with index-fence protection."""
     has_selective_filter = has_score_column and any(
         filters_by_name.get(key) not in (None, "") for key in _SELECTIVE_UNIFIED_SCORE_FILTERS
     )
-    return address_score_filter_sql(
+    score_sql = address_score_filter_sql(
         alias,
         minimum,
         has_score_column=has_score_column,
@@ -604,3 +1012,403 @@ def _list_address_score_filter_sql(
         allow_null=not explicit,
         suppress_index=has_selective_filter,
     )
+    if has_score_column and address_table_sql and has_entity_type:
+        ownership_guard = _non_overlapping_facility_ownership_sql(
+            alias, address_table_sql, has_inferred_npi=has_inferred_npi
+        )
+        return f"({score_sql} AND {ownership_guard})"
+    return score_sql
+
+
+_ROOT_WINNER_SYNC_FIELDS = (
+    "location_key",
+    "source_record_ids",
+    "phone_source_record_ids",
+    "address_sources",
+    "fhir_payer_credit",
+    "mrf_only_payer_credit",
+    "building_key",
+    "global_logit",
+    "min_payer_npi_location_count",
+    "distinct_payer_count",
+    "distinct_fhir_payer_count",
+    "distinct_mrf_only_payer_count",
+    "confidence_score",
+    "confidence_tier",
+    PUBLIC_ADDRESS_SITE_KEY,
+    PUBLIC_ADDRESS_SCORE_KEY,
+    PUBLIC_ADDRESS_SCORE_TIER_KEY,
+)
+
+
+def _sync_root_winner_address_fields(provider_result: dict[str, Any], winner: Mapping[str, Any]) -> None:
+    """Apply the winning address onto the provider root without retaining stale losing attribution."""
+    provider_entity_type = provider_result.get("entity_type")
+    for field_name in _ROOT_WINNER_SYNC_FIELDS:
+        if field_name not in winner:
+            provider_result.pop(field_name, None)
+    provider_result.update(winner)
+    if provider_entity_type is not None:
+        provider_result["entity_type"] = provider_entity_type
+
+
+def _group_npi_location_candidates(
+    query_result: Any,
+    candidate_columns: Sequence[Any],
+) -> dict[int, list[dict[str, Any]]]:
+    """Group candidate address rows by resolved provider NPI while preserving row ownership."""
+    candidates_by_npi: dict[int, list[dict[str, Any]]] = {}
+    for address_record in query_result.all():
+        row_mapping = getattr(address_record, "_mapping", address_record)
+        candidate_map = {column.key: row_mapping[column.key] for column in candidate_columns}
+        raw_npi = candidate_map.get("npi")
+        raw_inferred_npi = candidate_map.get("inferred_npi")
+        provider_npi = raw_npi or raw_inferred_npi
+        if provider_npi is None:
+            continue
+        provider_npi = int(provider_npi)
+        candidate_map["_is_inferred_npi"] = raw_npi is None and raw_inferred_npi is not None
+        row_entity_type = candidate_map.pop("entity_type", None)
+        if row_entity_type not in (None, ""):
+            candidate_map["_address_entity_type"] = str(row_entity_type).strip().lower()
+        candidate_map["npi"] = provider_npi
+        base_identity = _base_address_row_identity(candidate_map)
+        if base_identity:
+            candidate_map["_base_row_identities"] = [base_identity]
+        candidates_by_npi.setdefault(provider_npi, []).append(candidate_map)
+    return candidates_by_npi
+
+
+def _selected_base_identity_list(
+    selected_locations: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Return stable base-row identities for a selected location page."""
+    return sorted(
+        {
+            str(identity_value)
+            for location_map in selected_locations
+            for identity_value in (location_map.get("_base_row_identities") or [])
+            if identity_value not in (None, "")
+        }
+    )
+
+
+def _merge_hydrated_location_candidates(
+    selected_locations: Sequence[Mapping[str, Any]],
+    hydrated_locations: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge hydrated evidence into ranked candidate scalars deterministically."""
+    hydrated_by_identity = {
+        str(identity_value): hydrated_location
+        for hydrated_location in hydrated_locations
+        for identity_value in (hydrated_location.get("_base_row_identities") or [])
+        if identity_value not in (None, "")
+    }
+    merged_locations: list[dict[str, Any]] = []
+    for selected_location in selected_locations:
+        merged_location_map = dict(selected_location)
+        identity_list = sorted(
+            str(identity_value)
+            for identity_value in (selected_location.get("_base_row_identities") or [])
+            if identity_value not in (None, "")
+        )
+        for identity_value in identity_list:
+            hydrated_location = hydrated_by_identity.get(identity_value)
+            if hydrated_location is not None:
+                _merge_duplicate_address(merged_location_map, hydrated_location)
+        primary_identity = _base_address_row_identity(selected_location)
+        if not primary_identity and len(identity_list) == 1:
+            primary_identity = identity_list[0]
+        primary_hydrated_location = hydrated_by_identity.get(primary_identity)
+        if primary_hydrated_location is not None:
+            _fill_hydrated_identity_scalars(
+                merged_location_map,
+                primary_hydrated_location,
+            )
+        merged_locations.append(merged_location_map)
+    return merged_locations
+
+
+def _strip_public_address_debug_fields(
+    address: dict[str, Any],
+    *,
+    excluded_columns: set[str] | frozenset[str],
+    source_debug_only_columns: set[str] | frozenset[str],
+    evidence_debug_columns: set[str] | frozenset[str],
+    include_sources: bool,
+    include_evidence: bool,
+) -> None:
+    """Remove internal and opt-in debug columns according to the request's include flags."""
+    for key in excluded_columns:
+        address.pop(key, None)
+    address.pop("_base_row_identities", None)
+    if not (include_sources or include_evidence):
+        for key in source_debug_only_columns:
+            address.pop(key, None)
+    if not include_evidence:
+        for key in evidence_debug_columns:
+            address.pop(key, None)
+
+
+def _hydrate_address_query_rows_map(
+    query_result: Any,
+    selected_columns: Sequence[Any],
+    selected_identity_set: set[str],
+    *,
+    attach_site_key: Callable[[dict[str, Any], Mapping[str, Any]], None],
+    add_contact_fields: Callable[[dict[str, Any]], dict[str, Any]],
+    preserve_entity_type: bool = False,
+) -> dict[int, list[dict[str, Any]]]:
+    """Group hydrated address rows by their resolved provider NPI."""
+    hydrated_by_npi: dict[int, list[dict[str, Any]]] = {}
+    for address_record in query_result.all():
+        mapping = getattr(address_record, "_mapping", address_record)
+        address_by_field = {column.key: mapping[column.key] for column in selected_columns}
+        raw_npi = address_by_field.get("npi")
+        raw_inferred_npi = address_by_field.get("inferred_npi")
+        provider_npi = raw_npi or raw_inferred_npi
+        if provider_npi is None:
+            continue
+        provider_npi = int(provider_npi)
+        address_by_field["_is_inferred_npi"] = raw_npi is None and raw_inferred_npi is not None
+        row_entity_type = (
+            address_by_field.get("entity_type") if preserve_entity_type else address_by_field.pop("entity_type", None)
+        )
+        if row_entity_type not in (None, ""):
+            address_by_field["_address_entity_type"] = str(row_entity_type).strip().lower()
+        address_by_field["npi"] = provider_npi
+        identity = _base_address_row_identity(address_by_field)
+        if selected_identity_set and identity not in selected_identity_set:
+            continue
+        if identity:
+            address_by_field["_base_row_identities"] = [identity]
+        attach_site_key(address_by_field, address_by_field)
+        hydrated_address = add_contact_fields(address_by_field)
+        hydrated_by_npi.setdefault(provider_npi, []).append(hydrated_address)
+    return hydrated_by_npi
+
+
+def _unified_list_candidate_projection(
+    candidate_columns: Sequence[str],
+    available_columns: set[str] | frozenset[str],
+) -> tuple[str, tuple[str, ...]]:
+    """Build positional SQL projection for unified list search, tolerating older generations."""
+    from process.network_compact_layout import OPTIONAL_ADDRESS_COLUMN_DEFAULTS
+
+    default_by_column = dict(OPTIONAL_ADDRESS_COLUMN_DEFAULTS)
+    projected_names = tuple(col for col in candidate_columns if col not in ("npi", "entity_type")) + (
+        "_address_entity_type",
+        "_is_inferred_npi",
+    )
+    has_known = bool(available_columns)
+    exprs: list[str] = []
+    for col in candidate_columns:
+        if col in ("npi", "entity_type"):
+            continue
+        if has_known and col not in available_columns:
+            exprs.append(f"{default_by_column.get(col, 'NULL')} AS {col}")
+        else:
+            exprs.append(f"c.{col}")
+    entity_expr = (
+        "c.entity_type AS _address_entity_type"
+        if (not has_known or "entity_type" in available_columns)
+        else "NULL::text AS _address_entity_type"
+    )
+    inferred_expr = (
+        "(c.npi IS NULL AND c.inferred_npi IS NOT NULL) AS _is_inferred_npi"
+        if (not has_known or "inferred_npi" in available_columns)
+        else "false AS _is_inferred_npi"
+    )
+    exprs.extend((entity_expr, inferred_expr))
+    return ", ".join(exprs), projected_names
+
+
+def _attach_unified_score_internals(
+    target_by_field: dict[str, Any],
+    source_mapping: Mapping[str, Any],
+    *,
+    include_evidence_fields: bool = False,
+) -> None:
+    """Copy internal unified score ownership metadata onto an address mapping."""
+    raw_entity = source_mapping.get("_address_entity_type")
+    if raw_entity in (None, ""):
+        raw_entity = source_mapping.get("entity_type")
+    if raw_entity not in (None, ""):
+        target_by_field["_address_entity_type"] = str(raw_entity).strip().lower()
+    if "_is_inferred_npi" in source_mapping:
+        target_by_field["_is_inferred_npi"] = bool(source_mapping.get("_is_inferred_npi"))
+    elif "npi" in source_mapping or "inferred_npi" in source_mapping:
+        target_by_field["_is_inferred_npi"] = (
+            source_mapping.get("npi") is None and source_mapping.get("inferred_npi") is not None
+        )
+    if source_mapping.get("global_logit") is not None:
+        target_by_field["global_logit"] = source_mapping.get("global_logit")
+    if include_evidence_fields:
+        for score_key in ("fhir_payer_credit", "mrf_only_payer_credit", "min_payer_npi_location_count", "building_key"):
+            if source_mapping.get(score_key) is not None:
+                target_by_field[score_key] = source_mapping.get(score_key)
+
+
+def _build_search_location_from_mapping(
+    row_mapping: Mapping[str, Any],
+    *,
+    address_column_keys: Sequence[str],
+    excluded_columns: set[str] | frozenset[str],
+    attribution_columns: set[str] | frozenset[str],
+    is_unified: bool,
+    attach_site_key: Callable[[dict[str, Any], Mapping[str, Any]], Any],
+    add_contact_fields: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Project one list-search candidate mapping into a normalized address dictionary."""
+    location_by_field: dict[str, Any] = {
+        key: row_mapping.get(key) for key in address_column_keys if key not in excluded_columns and key in row_mapping
+    }
+    if location_by_field.get("npi") is None and row_mapping.get("inferred_npi") is not None:
+        location_by_field["npi"] = row_mapping.get("inferred_npi")
+    if location_by_field.get("npi") is None:
+        location_by_field["npi"] = row_mapping.get("npi_code")
+    if row_mapping.get("location_key") not in (None, ""):
+        location_by_field["location_key"] = row_mapping.get("location_key")
+    attach_site_key(location_by_field, row_mapping)
+    if is_unified:
+        for key in attribution_columns:
+            if key in row_mapping and key not in excluded_columns:
+                location_by_field[key] = row_mapping.get(key)
+        if "source_record_ids" in row_mapping:
+            location_by_field["source_record_ids"] = row_mapping.get("source_record_ids")
+        _attach_unified_score_internals(location_by_field, row_mapping, include_evidence_fields=True)
+    base_identity = _base_address_row_identity(location_by_field)
+    if base_identity:
+        location_by_field["_base_row_identities"] = [base_identity]
+    location_by_field["location_status"] = "unknown"
+    return add_contact_fields(location_by_field)
+
+
+def _populate_near_provider_fields(
+    provider_by_field: dict[str, Any],
+    row_mapping: Mapping[str, Any],
+    npi_value: int,
+    address_key_value: Any,
+    column_sets: tuple[Sequence[str], Sequence[str], Sequence[str]],
+    is_unified: bool,
+) -> None:
+    """Populate scalar address, attribution, and provider fields for one geo result."""
+    address_keys, npi_keys, attribution_keys = column_sets
+    if row_mapping.get("distance") is not None:
+        provider_by_field["distance"] = row_mapping.get("distance")
+    provider_by_field["_cursor_distance_meters"] = row_mapping.get("cursor_distance_meters")
+    provider_by_field["_cursor_npi"] = npi_value
+    provider_by_field["_cursor_address_key"] = str(address_key_value)
+    for key in address_keys:
+        if key in row_mapping:
+            provider_by_field[key] = row_mapping[key]
+    if is_unified:
+        for key in attribution_keys:
+            if key in row_mapping:
+                provider_by_field[key] = row_mapping[key]
+        _attach_unified_score_internals(provider_by_field, row_mapping)
+    for key in npi_keys:
+        if key in row_mapping:
+            provider_by_field[key] = row_mapping[key]
+    provider_by_field["npi"] = npi_value
+
+
+def _near_provider_column_sets(
+    address_model: Any,
+    npi_model: Any,
+    excluded_address: set[str] | frozenset[str],
+    excluded_npi: set[str] | frozenset[str],
+    attribution_columns: Sequence[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Compute public scalar column lists for near-provider result mapping."""
+    excluded_npi_set = {"npi", "checksum", "do_business_as_text", *excluded_npi}
+    return (
+        [col.key for col in address_model.__table__.columns if col.key not in excluded_address],
+        [col.key for col in npi_model.__table__.columns if col.key not in excluded_npi_set],
+        [col for col in attribution_columns if col not in excluded_address],
+    )
+
+
+def _unified_npi_column_flags(is_unified: bool, columns: set[str]) -> tuple[str, bool, bool]:
+    """Return ``(provider_npi_sql, has_inferred, has_entity_type)`` for a unified list table."""
+    has_inferred = not columns or "inferred_npi" in columns
+    has_entity_type = not columns or "entity_type" in columns
+    provider_npi_sql = "COALESCE(c.npi, c.inferred_npi)" if (is_unified and has_inferred) else "c.npi"
+    return provider_npi_sql, has_inferred, has_entity_type
+
+
+def _optional_projection_ownership_guard_sql(
+    *,
+    is_unified_geo: bool,
+    has_network_projection: bool,
+    has_provider_projection: bool,
+    has_facility_ownership: bool,
+    score_predicate: str | None,
+    address_table_sql: str,
+    unified_columns: set[str],
+) -> str | None:
+    """Return a non-overlapping facility ownership guard for unified or unowned projection reads."""
+    if not is_unified_geo:
+        return None
+    if has_provider_projection and has_facility_ownership:
+        return None
+    if score_predicate and "facility_anchor" in score_predicate:
+        return None
+    if unified_columns and "entity_type" not in unified_columns:
+        return None
+    has_inferred = not unified_columns or "inferred_npi" in unified_columns
+    if has_network_projection or has_provider_projection:
+        return _projection_facility_ownership_guard_sql("a", address_table_sql, has_inferred_npi=has_inferred)
+    return _non_overlapping_facility_ownership_sql("a", address_table_sql, has_inferred_npi=has_inferred)
+
+
+async def _append_nearby_score_and_ownership_filters(
+    extra_filters: list[str],
+    context: _NearbyScoreFilterContext,
+    unified_columns: set[str],
+) -> None:
+    """Append nearby address-score and facility-ownership predicates in one cohesive step."""
+    score_predicate: str | None = None
+    if context.min_score:
+
+        async def _load_cached_unified_columns() -> set[str]:
+            return unified_columns
+
+        score_predicate = await _nearby_address_score_filter_sql(context, _load_cached_unified_columns)
+        if score_predicate:
+            extra_filters.append(score_predicate)
+    ownership_guard = _optional_projection_ownership_guard_sql(
+        is_unified_geo=context.is_unified_geo,
+        has_network_projection=context.has_network_projection,
+        has_provider_projection=context.has_provider_projection,
+        has_facility_ownership=context.has_facility_ownership,
+        score_predicate=score_predicate,
+        address_table_sql=context.address_table_sql,
+        unified_columns=unified_columns,
+    )
+    if ownership_guard:
+        extra_filters.append(ownership_guard)
+
+
+def _project_sitemap_provider_rows(rows: Sequence[Any]) -> list[dict[str, Any]]:
+    """Return the narrow Pharmacy sitemap row shape for DB rows and filtered provider results."""
+    projected_rows: list[dict[str, Any]] = []
+    for row in rows:
+        mapping = row if isinstance(row, Mapping) else getattr(row, "_mapping", None)
+        if not isinstance(mapping, Mapping):
+            continue
+        projected_rows.append(
+            {
+                "npi": mapping.get("npi"),
+                "provider_organization_name": mapping.get("provider_organization_name"),
+                "provider_other_organization_name": mapping.get("provider_other_organization_name"),
+                "last_update_date": mapping.get("last_update_date"),
+                "date_added": mapping.get("date_added"),
+                "postal_code": mapping.get("postal_code"),
+                "formatted_address": mapping.get("formatted_address"),
+                "do_business_as": [],
+                "procedures_array": [],
+                "medications_array": [],
+            }
+        )
+    return projected_rows

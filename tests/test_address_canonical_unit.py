@@ -149,8 +149,8 @@ def _assert_inline_unit_identity() -> None:
         "78701",
         "US",
     )
-    assert ste_200_apt_5 == "v2|123mainst|apt5ste200||TX|78701|US|street"
-    assert ste_300_apt_5 == "v2|123mainst|apt5ste300||TX|78701|US|street"
+    assert ste_200_apt_5 == "v2|123mainst|apt5~ste200||TX|78701|US|street"
+    assert ste_300_apt_5 == "v2|123mainst|apt5~ste300||TX|78701|US|street"
     assert address_canon.key_from_identity(ste_200_apt_5) != address_canon.key_from_identity(ste_300_apt_5)
 
 
@@ -206,7 +206,7 @@ def _assert_compound_unit_identity() -> None:
         "US",
     )
     assert address_canon.street_norm("7281 E EARLL DR STE 1 BLDG A", "Ste 1 Bldg A") == "7281eearlldr"
-    assert address_canon.unit_norm("7281 E EARLL DR STE 1 BLDG A", "Ste 1 Bldg A") == "ste1"
+    assert address_canon.unit_norm("7281 E EARLL DR STE 1 BLDG A", "Ste 1 Bldg A") == "bldga~ste1"
     assert address_canon.identity_key_v1(
         "1623 3rd Ave Ste 201 Ofc 5",
         "Ste 201 Ofc 5",
@@ -223,7 +223,7 @@ def _assert_compound_unit_identity() -> None:
         "US",
     )
     assert address_canon.street_norm("1623 3rd Ave Ste 201 Ofc 5", "Ste 201 Ofc 5") == "16233ave"
-    assert address_canon.unit_norm("1623 3rd Ave Ste 201 Ofc 5", "Ste 201 Ofc 5") == "ste201ste5"
+    assert address_canon.unit_norm("1623 3rd Ave Ste 201 Ofc 5", "Ste 201 Ofc 5") == "ste201~ste5"
 
 
 def _assert_unit_identity_edge_cases() -> None:

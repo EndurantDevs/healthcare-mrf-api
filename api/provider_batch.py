@@ -127,14 +127,6 @@ async def rank_batch_addresses(
         min_address_sources,
         member_npis=source_members if min_address_sources else None,
     )
-    if score_filter is not None and score_filter.min_address_score is not None and score_filter.min_address_score > 0:
-        base_addresses_by_npi = filter_address_score_rows(
-            base_addresses_by_npi,
-            score_filter.min_address_score,
-            explicit=score_filter.is_explicit,
-            strict=score_filter.is_strict,
-            member_npis=source_members,
-        )
     overlay_addresses_by_npi = (
         {}
         if npi.current_network_address_scope() is not None or min_address_sources
@@ -146,7 +138,7 @@ async def rank_batch_addresses(
         use_request_session=use_request_session,
         fail_closed=fail_closed,
     )
-    ranked_addresses_by_npi: dict[int, list[dict[str, Any]]] = {}
+    deduped_addresses_by_npi: dict[int, list[dict[str, Any]]] = {}
     for provider_npi in npis:
         addresses = [
             address
@@ -158,9 +150,19 @@ async def rank_batch_addresses(
             )
             if npi._is_public_street_level_address(address)
         ]
-        ranked_addresses = npi._rank_provider_locations(npi._dedupe_addresses_by_key(addresses))
-        ranked_addresses_by_npi[provider_npi] = ranked_addresses
-    return ranked_addresses_by_npi
+        deduped_addresses_by_npi[provider_npi] = npi._dedupe_addresses_by_key(addresses)
+    if score_filter is not None and score_filter.min_address_score is not None and score_filter.min_address_score > 0:
+        deduped_addresses_by_npi = filter_address_score_rows(
+            deduped_addresses_by_npi,
+            score_filter.min_address_score,
+            explicit=score_filter.is_explicit,
+            strict=score_filter.is_strict,
+            member_npis=source_members,
+        )
+    return {
+        provider_npi: npi._rank_provider_locations(deduped_addresses_by_npi.get(provider_npi, ()))
+        for provider_npi in npis
+    }
 
 
 async def hydrate_batch_addresses(
@@ -253,7 +255,7 @@ def batch_provider_result(
         "summary": npi._public_provider_enrichment_summary(enrichment),
         "ffs_visibility": npi._provider_enrichment_visibility(enrichment, include_chain=False),
     }
-    npi._redact_internal_address_fields(public_provider_map)
+    npi._redact_internal_address_fields(public_provider_map, derive_scores=False)
     return ({"npi": provider_npi, "status": 200, "provider": public_provider_map}, True)
 
 
@@ -442,10 +444,6 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
     if minimum:
         base = _select_batch_address_rows(base, native_args.get("address_key"), native_args.get("address_site_key"))
     base = filter_address_source_rows(base, minimum, member_npis=member_npis if minimum else None)
-    if min_score:
-        base = filter_address_score_rows(
-            base, min_score, explicit=is_score_explicit, strict=is_strict_score, member_npis=member_npis
-        )
     overlays = (
         {}
         if npi.current_network_address_scope() is not None or minimum
@@ -457,12 +455,15 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
         use_request_session=session is not None,
         fail_closed=has_import_context,
     )
-    addresses_by_npi = {
-        identity: npi._rank_provider_locations(
-            npi._dedupe_addresses_by_key(list(base.get(identity, ())) + list(overlays.get(identity, ())))
-        )
+    deduped_by_npi = {
+        identity: npi._dedupe_addresses_by_key(list(base.get(identity, ())) + list(overlays.get(identity, ())))
         for identity in npis
     }
+    if min_score:
+        deduped_by_npi = filter_address_score_rows(
+            deduped_by_npi, min_score, explicit=is_score_explicit, strict=is_strict_score, member_npis=member_npis
+        )
+    addresses_by_npi = {identity: npi._rank_provider_locations(deduped_by_npi.get(identity, ())) for identity in npis}
     return _NativeBatchState(details, addresses_by_npi, frozenset(member_npis))
 
 
@@ -870,7 +871,7 @@ async def build_native_batch_payload(
             other_names_by_npi.get(identity, []),
             enrichment_by_npi.get(identity),
             batch_params,
-            **({"authorized_without_addresses": True} if minimum and identity in member_npis else {}),
+            **({"authorized_without_addresses": True} if identity in member_npis else {}),
         )
         response_items.append(provider_result_map)
         found_count += int(was_found)

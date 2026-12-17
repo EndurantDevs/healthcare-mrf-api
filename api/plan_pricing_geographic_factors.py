@@ -276,8 +276,16 @@ async def geographic_prices(session, projection_id, identity, cells, ordinals, a
         prices.shared = True
         await _read_member_vectors(session, schema, prices, cells_by_npi)
     else:
+        from api.pricing_address_source_filter import qualifying_office_ownership_clause
+
+        minimum_score = parse_min_address_score(args, use_default=False)
+        ownership_clause = (
+            await qualifying_office_ownership_clause(session)
+            if (parse_min_address_sources(args) or minimum_score)
+            else ""
+        )
         eligibility, filters = _factorized_card_frozen_taxonomy(
-            args, minimum_score=parse_min_address_score(args, use_default=False)
+            args, minimum_score=minimum_score, ownership_clause=ownership_clause
         )
         parameters = scoped_address_parameters(
             {"projection_id": projection_id, "cells": list(cells), "probe": _MAX_PROVIDER_CELLS + 1, **filters}

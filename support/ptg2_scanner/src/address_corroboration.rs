@@ -7,14 +7,23 @@
 
 use std::collections::{HashMap, HashSet};
 
-pub use crate::address_building_key::{normalize_building_key, BUILDING_IDENTITY_VERSION};
+pub use crate::address_building_key::{
+    alias_normalize_compat_sig, normalize_building_key, normalize_building_key_and_compat,
+    normalize_building_key_and_compat_with_line2, BUILDING_IDENTITY_VERSION,
+};
+pub use crate::address_corroboration_sites::{
+    compat_signatures_compatible, has_compat_conflict, has_mailbox_hint, is_mailbox_canonical,
+    is_mailbox_lines, is_po_box_street_norm, parse_subpremise_parts, resolve_site_signatures,
+    site_key_for_resolved_sig, subpremise_conflicts, subtract_calendar_months, SubpremiseParts,
+};
 
-pub const SCORING_VERSION: u32 = 8;
+pub const SCORING_VERSION: u32 = 9;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
 pub const DEFAULT_HIGH_RECALL_THRESHOLD: i16 = 10;
 pub const DEFAULT_STRICT_THRESHOLD: i16 = 85;
+pub const SECONDARY_EXACT_ESCAPE_MIN_PAYERS: u32 = 2;
 pub const EXACT_OFFICE_ESCAPE_MIN_PAYERS: u32 = 3;
 pub const EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD: i16 = 95;
 pub const EXTREME_FANOUT_FREE_LOCS: u32 = 10;
@@ -994,6 +1003,17 @@ pub fn independently_supported(logit: f64, payer_count: u32, strongest_vote: f64
     payer_count >= 2 && score_from_logit(logit - strongest_vote) >= DEFAULT_STRICT_THRESHOLD
 }
 
+/// Test secondary-address exact-office cap escape requiring 2+ independent payers
+/// on the exact street address whose leave-strongest-out score clears 85.
+pub fn independently_supported_secondary(
+    logit: f64,
+    exact_payer_count: u32,
+    strongest_vote: f64,
+) -> bool {
+    exact_payer_count >= SECONDARY_EXACT_ESCAPE_MIN_PAYERS
+        && score_from_logit(logit - strongest_vote) >= DEFAULT_STRICT_THRESHOLD
+}
+
 /// Test unanchored exact-office cap escape requiring 3+ independent payers on the
 /// exact street address whose leave-strongest-out score clears 95.
 pub fn independently_supported_exact(
@@ -1514,5 +1534,26 @@ mod tests {
         // Co-located non-anchor at 0.0 miles receives GEO_NEAR_BONUS rather than 0.0.
         assert_eq!(geo_distance_logit(Some(0.0), false, false), GEO_NEAR_BONUS);
         assert_eq!(geo_distance_logit(Some(0.0), true, false), 0.0);
+    }
+
+    #[test]
+    fn mailbox_lines_cross_line_and_whitespace_parity() {
+        assert!(is_mailbox_lines(Some("P.\nO. B. 42"), None));
+        assert!(is_mailbox_lines(Some("P.O."), Some("B. 42")));
+        assert!(is_mailbox_lines(
+            Some("P.                        O."),
+            Some("B. 42")
+        ));
+        assert!(is_mailbox_lines(Some("P-O-B 42"), None));
+        assert!(is_mailbox_lines(Some("Post Office"), Some("Box 42")));
+        assert!(is_mailbox_lines(Some("Post Office"), Some("Box #42")));
+        assert!(is_mailbox_lines(Some("100 Main St PMB\x0b18"), None));
+        assert!(is_mailbox_lines(Some("100 Main St PMB 18 / 19"), None));
+        assert!(is_mailbox_lines(Some("100 Main St PMB 18-19-20"), None));
+        assert!(!is_mailbox_lines(Some("100 Main St PMB 18, 19"), None));
+        assert!(!is_mailbox_lines(Some("100 Main St PMB 18-A, 19"), None));
+        assert!(!is_mailbox_lines(Some("PO Box 42"), Some("123 Main St")));
+        assert!(!is_mailbox_lines(Some("123 Main St"), Some("PO Box 42")));
+        assert!(!is_mailbox_lines(Some("POB Medical Center"), None));
     }
 }

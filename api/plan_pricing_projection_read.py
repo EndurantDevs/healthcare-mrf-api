@@ -37,7 +37,11 @@ from api.plan_release_serving import (
     PlanReleaseServingSelection,
     annotate_plan_release_response,
 )
-from api.pricing_address_source_filter import qualifying_cell_sql, qualifying_compact_offices
+from api.pricing_address_source_filter import (
+    qualifying_cell_sql,
+    qualifying_compact_offices,
+    qualifying_office_ownership_clause,
+)
 from api.provider_service_source_policy import admitted_plan_release_bindings
 from api.ptg2_response import _is_request_flag_enabled
 
@@ -279,7 +283,11 @@ def _validated_projection_request(
         return None
     unsupported_fields = unsupported_projection_fields(
         args,
-        allow_distance=result_type == "provider_cards" and selection.pricing_projection_contract == FACTOR_CONTRACT,
+        allow_distance=(
+            result_type == "provider_cards"
+            and selection.pricing_projection_contract == FACTOR_CONTRACT
+            and current_network_address_scope() is None
+        ),
     )
     if unsupported_fields:
         if result_type == "rate_aggregates":
@@ -312,7 +320,7 @@ def _validated_projection_request(
     )
 
 
-def _page_sql(result_type: str, order_direction: str, minimum_sources: int = 0) -> str:
+def _page_sql(result_type: str, order_direction: str, minimum_sources: int = 0, *, ownership_clause: str = "") -> str:
     table_name = "plan_pricing_card" if result_type == "provider_cards" else "plan_pricing_cell_aggregate"
     order_sql = (
         f"projected.minimum_negotiated_rate {order_direction}, projected.npi"
@@ -327,6 +335,11 @@ def _page_sql(result_type: str, order_direction: str, minimum_sources: int = 0) 
     projected_source_sql = (
         "(SELECT * FROM matched WHERE address_rank = 1) matched" if result_type == "provider_cards" else "matched"
     )
+    cell_filter_sql = (
+        "AND " + qualifying_cell_sql("item", minimum_sources, ownership_clause=ownership_clause)
+        if minimum_sources
+        else ""
+    )
     return f"""
         WITH cells AS MATERIALIZED (
             SELECT geo_cell, ordinal
@@ -338,7 +351,7 @@ def _page_sql(result_type: str, order_direction: str, minimum_sources: int = 0) 
               JOIN {table(table_name)} item ON item.geo_cell = cells.geo_cell
              WHERE item.projection_id = :projection_id
                AND item.code_system = :code_system AND item.code = :code
-               {"AND " + qualifying_cell_sql("item", minimum_sources) if minimum_sources else ""}
+               {cell_filter_sql}
         ), projected AS MATERIALIZED (
             SELECT matched.* FROM {projected_source_sql}
         ), page AS MATERIALIZED (
@@ -374,8 +387,9 @@ async def _read_page(
         )
     minimum_sources = parse_min_address_sources(args)
     order_direction = "DESC" if str(args.get("order") or "asc").strip().lower() == "desc" else "ASC"
+    ownership_clause = await qualifying_office_ownership_clause(session) if minimum_sources else ""
     projected_result = await session.execute(
-        text(_page_sql(request.result_type, order_direction, minimum_sources)),
+        text(_page_sql(request.result_type, order_direction, minimum_sources, ownership_clause=ownership_clause)),
         scoped_address_parameters(
             {
                 **({"min_address_sources": minimum_sources} if minimum_sources else {}),
@@ -396,6 +410,7 @@ async def _read_page(
             session,
             [json.loads(fragment, parse_float=Decimal, parse_int=Decimal) for fragment in fragments],
             minimum_sources,
+            ownership_clause=ownership_clause,
         )
         fragments = [orjson.dumps(card, default=rate_fragment) for card in cards]
     return [orjson.Fragment(fragment) for fragment in fragments], total

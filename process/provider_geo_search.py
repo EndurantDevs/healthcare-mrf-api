@@ -62,14 +62,15 @@ _SERVICE_LOCATION_TYPES = ("primary", "secondary", "practice", "site")
 _TYPE_RANK = (
     "CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END"
 )
-# Nearby reads support previous layouts while the new pricing keys are built.
+# Nearby reads support previous layouts while pricing keys and facility ownership are built.
 PRIOR_LEGACY_LAYOUT = 3
 LEGACY_LAYOUT = 3
 LAYOUT_WITH_ZIP = 4
 LAYOUT_WITH_SCORE = 5
 LAYOUT_WITH_ZIP_VALID = 6
 LAYOUT_WITH_SOURCE_COUNT = 7
-LAYOUT = 8
+LAYOUT_WITH_PRICING_INDEXES = 8
+LAYOUT = 9
 # A generation without published origin (for example after a manual restore) has no usable identity.
 _GENERATION_KEY = (
     "CASE WHEN origin_lineage_id IS NOT NULL AND origin_generation IS NOT NULL THEN "
@@ -183,7 +184,7 @@ def _state(schema: str) -> str:
 
 _STAGE_COLUMNS = {
     "addresses": "npi bigint NOT NULL, address_key uuid NOT NULL, location_key text NOT NULL, "
-    "lat numeric(11,8), long numeric(11,8), state_name text, state_code text, type text NOT NULL, "
+    "entity_type text, lat numeric(11,8), long numeric(11,8), state_name text, state_code text, type text NOT NULL, "
     f"address_precision text, taxonomy_array integer[], zip5 text, postal_code text, "
     f"{ADDRESS_SCORE_COLUMN} smallint, {SOURCE_COUNT_COLUMN} integer NOT NULL",
     "npis": f"npi bigint NOT NULL, {ENTITY_TYPE_COLUMN} integer",
@@ -196,18 +197,33 @@ def _stage_tables(load_table: str) -> dict[str, str]:
     return {stage: f"{load_table}_{stage}" for stage in _STAGE_COLUMNS}
 
 
-def _copy_plans(schema: str, load_table: str, *, uses_service_locations: bool) -> list[tuple[str, str, str, CopyPace]]:
+def _copy_plans(
+    schema: str,
+    load_table: str,
+    *,
+    uses_service_locations: bool,
+    has_entity_type: bool = True,
+) -> list[tuple[str, str, str, CopyPace]]:
     """Return (live relation, alias, INSERT with a {block_range} placeholder, pace) for each copied input."""
     types = _SERVICE_LOCATION_TYPES if uses_service_locations else _SERVICE_LOCATION_TYPES[:2]
     type_list = ", ".join(f"'{address_type}'" for address_type in types)
+    if not uses_service_locations and has_entity_type:
+        extra_types = ", ".join(f"'{address_type}'" for address_type in _SERVICE_LOCATION_TYPES[2:])
+        type_predicate = (
+            f"(a.type IN ({type_list}) OR (COALESCE(a.entity_type, 'npi') = 'npi' AND a.type IN ({extra_types})))"
+        )
+    else:
+        type_predicate = f"a.type IN ({type_list})"
+    entity_type_expr = "a.entity_type" if has_entity_type else "'npi'::text"
+    direct_npi_override = "\n        OR COALESCE(a.entity_type, 'npi') = 'npi'" if has_entity_type else ""
     relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
     return [
         (
             "entity_address_unified",
             "a",
             f"""INSERT INTO {relation_by_stage["addresses"]}
-SELECT a.npi, a.address_key, a.location_key, a.lat, a.long, a.state_name, a.state_code, a.type, a.address_precision,
-       a.taxonomy_array, a.zip5, a.postal_code, COALESCE(a.confidence_score, 0)::smallint,
+SELECT a.npi, a.address_key, a.location_key, {entity_type_expr}, a.lat, a.long, a.state_name, a.state_code, a.type,
+       a.address_precision, a.taxonomy_array, a.zip5, a.postal_code, a.confidence_score::smallint,
        COALESCE(a.source_count, 0)::integer
   FROM {storage_relation(schema, "entity_address_unified")} AS a
  WHERE {{block_range}}
@@ -215,8 +231,8 @@ SELECT a.npi, a.address_key, a.location_key, a.lat, a.long, a.state_name, a.stat
    AND a.address_key IS NOT NULL
    AND a.location_key IS NOT NULL
    AND ((a.lat IS NOT NULL AND a.long IS NOT NULL AND COALESCE(a.address_precision, '') <> 'city_zip')
-        OR COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) ~ '^[0-9]{{{{5}}}}$')
-   AND a.type IN ({type_list})""",
+        OR COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) ~ '^[0-9]{{{{5}}}}$'{direct_npi_override})
+   AND {type_predicate}""",
             address_copy_pace(schema),
         ),
         (
@@ -245,10 +261,20 @@ def _block_range(alias: str, lower: int, upper: int) -> str:
     return f"{alias}.ctid >= '({int(lower)},0)'::tid AND {alias}.ctid < '({int(upper)},0)'::tid"
 
 
-def _eligible_offices_sql(addresses: str, npis: str) -> str:
+def _eligible_offices_sql(addresses: str, npis: str, *, uses_service_locations: bool = True) -> str:
     """Rank nearby points as before, retaining distinct pricing states even when the point is shared."""
+    output_type_filter = (
+        ""
+        if uses_service_locations
+        else "\n       AND a.type IN ("
+        + ", ".join(f"'{location_type}'" for location_type in _SERVICE_LOCATION_TYPES[:2])
+        + ")"
+    )
     return f"""offices AS (
     SELECT a.*, d.{ENTITY_TYPE_COLUMN},
+           bool_or(COALESCE(a.entity_type, 'npi') = 'npi') OVER (
+               PARTITION BY a.npi, a.address_key
+           ) AS has_npi_practice_row,
            d.npi IS NOT NULL AND a.lat IS NOT NULL AND a.long IS NOT NULL
                AND COALESCE(a.address_precision, '') <> 'city_zip' AS has_point,
            COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) AS effective_zip,
@@ -262,7 +288,8 @@ def _eligible_offices_sql(addresses: str, npis: str) -> str:
            row_number() OVER office AS group_rank,
            first_value(a.office_state) OVER office AS preferred_state
       FROM offices AS a
-     WHERE a.has_point OR a.effective_zip ~ '^[0-9]{{5}}$'
+     WHERE (a.has_point OR a.effective_zip ~ '^[0-9]{{5}}$')
+       AND (COALESCE(a.entity_type, 'npi') <> 'facility_anchor' OR NOT a.has_npi_practice_row){output_type_filter}
     WINDOW office AS (
         PARTITION BY a.npi, a.address_key, a.lat, a.long, a.state_name, a.taxonomy_array,
                      a.effective_zip, a.{ADDRESS_SCORE_COLUMN}, a.{SOURCE_COUNT_COLUMN}
@@ -271,11 +298,14 @@ def _eligible_offices_sql(addresses: str, npis: str) -> str:
 )"""
 
 
-def _projection_sql(schema: str, load_table: str, table: str) -> str:
+def _projection_sql(schema: str, load_table: str, table: str, *, uses_service_locations: bool = True) -> str:
     """Build the projection from the staged copies only; no live relation is read."""
     relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
+    eligible_sql = _eligible_offices_sql(
+        relation_by_stage["addresses"], relation_by_stage["npis"], uses_service_locations=uses_service_locations
+    )
     return f"""CREATE TABLE {storage_relation(schema, table)} AS
-WITH {_eligible_offices_sql(relation_by_stage["addresses"], relation_by_stage["npis"])}, primary_taxonomy AS (
+WITH {eligible_sql}, primary_taxonomy AS (
     SELECT t.npi, array_agg(DISTINCT t.code ORDER BY t.code) AS codes
       FROM {relation_by_stage["primary"]} AS t
      GROUP BY t.npi
@@ -303,7 +333,7 @@ WITH {_eligible_offices_sql(relation_by_stage["addresses"], relation_by_stage["n
         OR (e.pricing_zip5 IS NOT NULL AND e.office_state IS NOT NULL AND e.office_state IS DISTINCT FROM e.preferred_state)
 )
 SELECT * FROM placed
- ORDER BY ({ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}) DESC,
+ ORDER BY COALESCE({ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}, false) DESC,
           CASE WHEN geo IS NOT NULL THEN public.ST_GeoHash(
               public.ST_MakePoint(long::double precision, lat::double precision), 9
           ) END"""
@@ -443,7 +473,16 @@ async def _load_rows(connection, schema: str, load_table: str, *, uses_service_l
         relation = storage_relation(schema, name)
         await connection.execute(f"DROP TABLE IF EXISTS {relation}")
         await connection.execute(f"CREATE UNLOGGED TABLE {relation} ({_STAGE_COLUMNS[stage]})")
-    for source, alias, template, pace in _copy_plans(schema, load_table, uses_service_locations=uses_service_locations):
+    has_entity_type = bool(
+        await connection.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute "
+            "WHERE attrelid = to_regclass($1) AND attname = 'entity_type' AND attnum > 0 AND NOT attisdropped)",
+            storage_relation(schema, "entity_address_unified"),
+        )
+    )
+    for source, alias, template, pace in _copy_plans(
+        schema, load_table, uses_service_locations=uses_service_locations, has_entity_type=has_entity_type
+    ):
         blocks = await connection.fetchval(
             "SELECT pg_relation_size(to_regclass($1)) / current_setting('block_size')::bigint",
             storage_relation(schema, source),
@@ -513,12 +552,18 @@ async def _index_projection(connection, table: str, relation: str, index_driver:
 
 
 async def _finish_generation(
-    connection, schema: str, load_table: str, table: str, index_driver: _IndexDriver | None
+    connection,
+    schema: str,
+    load_table: str,
+    table: str,
+    index_driver: _IndexDriver | None,
+    *,
+    uses_service_locations: bool = True,
 ) -> dict[str, int]:
     """Build, order, index, analyze and validate the unpublished table; no live relation is read here."""
     relation = storage_relation(schema, table)
     await connection.execute(f"DROP TABLE IF EXISTS {relation}")
-    await connection.execute(_projection_sql(schema, load_table, table))
+    await connection.execute(_projection_sql(schema, load_table, table, uses_service_locations=uses_service_locations))
     await connection.execute(
         f"ALTER TABLE {relation} ALTER COLUMN {ZIP5_VALID_COLUMN} SET NOT NULL, "
         f"ALTER COLUMN {SOURCE_COUNT_COLUMN} SET NOT NULL"
@@ -563,7 +608,9 @@ async def _build_generation(
         if await _captured_inputs(connection, schema) != captured:
             await _drop_unpublished(connection, schema, tuple(_stage_tables(load_table).values()))
             return None
-        counts = await _finish_generation(connection, schema, load_table, table, index_driver)
+        counts = await _finish_generation(
+            connection, schema, load_table, table, index_driver, uses_service_locations=uses_service_locations
+        )
         await connection.execute(
             f"""INSERT INTO {state} (generation, table_name, address_input, npi_input, include_service_locations,
                                      row_count, identity_unique, layout)

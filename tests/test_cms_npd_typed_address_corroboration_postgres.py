@@ -66,14 +66,21 @@ async def _create_tables(database, schema, sql):
         "schema_version int DEFAULT 2,active_ruleset_version int DEFAULT 1)"
     )
     await database.status(f"INSERT INTO {schema}.address_alias_state_v1(singleton,generation) VALUES (TRUE,0)")
+    evidence_mig = _load_migration(
+        FOUNDATION_MIGRATION_PATH.with_name("20260816020000_address_evidence_alias.py"),
+        "cms_npd_corroboration_evidence_alias",
+    )
+    await database.status(evidence_mig._evidence_match_function_sql(schema, match_ruleset_version=2))
     await database.status(
         f"CREATE TABLE {schema}.address_archive_v2 (address_key uuid PRIMARY KEY,identity_key text NOT NULL,"
         "identity_version smallint DEFAULT 2,precision text DEFAULT 'street',premise_key uuid,zip5 text,"
-        "state_code text,city_norm text,lat numeric,long numeric,place_id text,merged_into uuid)"
+        "state_code text,city_norm text,first_line text,second_line text,city_name text,state_name text,"
+        "postal_code text,country_code text,lat numeric,long numeric,place_id text,merged_into uuid)"
     )
     await database.status(
         f"CREATE TABLE {schema}.address_alias_v1 (source_address_key uuid PRIMARY KEY,target_address_key uuid,"
-        "source_identity_key text,target_identity_key text,revoked_at timestamptz)"
+        "source_identity_key text,target_identity_key text,revoked_at timestamptz,"
+        "alias_kind text DEFAULT 'numeric_grid_direction_v1')"
     )
 
 

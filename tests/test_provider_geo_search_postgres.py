@@ -442,10 +442,10 @@ async def test_score_filter_selects_the_first_eligible_location_per_office(geo_d
         assert search is not None
         parameters_by_name = {**_CHICAGO, "radius": 10.0}
         for minimum, expected in (
-            (0, "loc-4-primary"),
-            (31, "loc-4-primary"),
-            (45, "loc-4-a"),
-            (65, "loc-4-a"),
+            (0, "loc-4-site"),
+            (31, "loc-4-site"),
+            (45, "loc-4-site"),
+            (65, "loc-4-site"),
             (66, "loc-4-site"),
             (91, "loc-4-site"),
             (92, None),
@@ -466,8 +466,14 @@ async def test_score_filter_selects_the_first_eligible_location_per_office(geo_d
         query = _query(search, extra_clause=" AND a.npi = 4 AND a.confidence_score >= 45")
         sql = build_native_nearby_sql(query, use_search_page=True, cursor_clause=" AND a.npi_code > :last_npi")
         page = await read.all(text(sql), limit=5, last_npi=3, **parameters_by_name)
-        assert {page_row._mapping["location_key"] for page_row in page} == {"loc-4-a"}
+        assert {page_row._mapping["location_key"] for page_row in page} == {"loc-4-site"}
         assert not await read.all(text(sql), limit=5, last_npi=4, **parameters_by_name)
+        # When scores tie at 65, role priority still prefers practice (loc-4-a) over secondary.
+        tied_clause = " AND a.npi = 4 AND a.type IN ('practice', 'secondary')"
+        tied_live = await _answers(read, None, parameters_by_name, extra_clause=tied_clause)
+        tied_proj = await _answers(read, search, parameters_by_name, extra_clause=tied_clause)
+        assert tied_proj == tied_live
+        assert tied_live[1][0][1][0] == "loc-4-a"
 
 
 @pytest.mark.asyncio
@@ -1212,3 +1218,26 @@ async def test_unscoped_name_search_postgres_parity(geo_db, monkeypatch, lookups
             )
             assert {int(entry._mapping["npi_code"]) for entry in uncounted_rows} == expected_npis
             assert page_total(uncounted_rows) is None
+
+
+@pytest.mark.asyncio
+async def test_null_confidence_score_ranks_below_zero_on_live_and_projected_reads(geo_db):
+    """Preserve NULL confidence_score in provider_geo_search so live and projected tie-breaks agree."""
+    await geo_db.connection.execute("""
+        UPDATE mrf.entity_address_unified SET type = 'primary', confidence_score = NULL WHERE location_key = 'loc-4-a';
+        INSERT INTO mrf.entity_address_unified
+            (location_key, npi, address_key, lat, long, state_name, type, taxonomy_array, confidence_score, source_count)
+        SELECT 'loc-4-zero', npi, address_key, lat, long, state_name, 'secondary', taxonomy_array, 0, source_count
+          FROM mrf.entity_address_unified
+         WHERE location_key = 'loc-4-a';
+    """)
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None and search.has_address_score
+        params_by_name = {**_CHICAGO, "radius": 25.0}
+        live = await _answers(read, None, params_by_name, extra_clause="\n AND a.npi = 4")
+        projected = await _answers(read, search, params_by_name, extra_clause="\n AND a.npi = 4")
+        assert projected == live
+        assert live[1][0][1][0] == "loc-4-zero"

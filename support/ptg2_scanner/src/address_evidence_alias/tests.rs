@@ -73,7 +73,12 @@ fn native_scanner_writes_the_reviewed_candidate_and_receipt() {
     write_archive(&archive_path, &[source, target]);
     std::fs::write(
         &membership_path,
-        format!("1234567893\t{}\n1234567893\t{}\n", source_key, target_key,),
+        format!(
+            "1234567893\t{source_key}\t4007 Clarksville Pike 301\t\\N\tDallas\tTX\t75001\tUS\n\
+             1234567893\t{target_key}\t4007 Clarksville Pike\tSuite 301\tDallas\tTX\t75001\tUS\n\
+             1234567885\t{source_key}\t4007 Clarksville Pike 301\t\\N\tDallas\tTX\t75001\tUS\n\
+             1234567885\t{target_key}\t4007 Clarksville Pike\tSuite 301\tDallas\tTX\t75001\tUS\n",
+        ),
     )
     .unwrap();
     std::fs::write(&aliases_path, "").unwrap();
@@ -102,13 +107,14 @@ fn native_scanner_writes_the_reviewed_candidate_and_receipt() {
     assert_eq!(fields[9].as_deref(), Some("pending"));
     assert_eq!(fields[10].as_deref(), Some("candidate_confirmed_bare_unit"));
     assert_eq!(fields[11].as_deref(), Some("exact"));
-    assert_eq!(fields[12].as_deref(), Some("1234567893"));
+    assert_eq!(fields[12].as_deref(), Some("1234567885"));
+    assert_eq!(fields[13].as_deref(), Some("2"));
     let summary: serde_json::Value =
         serde_json::from_reader(File::open(summary_path).unwrap()).unwrap();
     assert_eq!(summary["contract"], ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT);
     assert_eq!(summary["archive_rows"], 2);
-    assert_eq!(summary["membership_rows"], 2);
-    assert_eq!(summary["visible_memberships"], 2);
+    assert_eq!(summary["membership_rows"], 4);
+    assert_eq!(summary["visible_memberships"], 4);
     assert_eq!(summary["candidate_rows"], 1);
     assert_eq!(summary["output_sha256"], sha256_file(&output_path).unwrap());
 }
@@ -160,7 +166,11 @@ fn native_scanner_exercises_optional_and_fail_closed_paths() {
     };
     let key = rebuilt.key.clone().unwrap();
     let memberships_path = temporary.path().join("memberships.copy");
-    std::fs::write(&memberships_path, format!("1234567893\t{key}\n")).unwrap();
+    std::fs::write(
+        &memberships_path,
+        format!("1234567893\t{key}\t10 N Main St\t\\N\tDallas\tTX\t75001\tUS\n"),
+    )
+    .unwrap();
     let memberships = load_memberships(
         &memberships_path,
         &[rebuilt],
@@ -169,7 +179,14 @@ fn native_scanner_exercises_optional_and_fail_closed_paths() {
         &HashMap::new(),
     )
     .unwrap();
-    assert_eq!(memberships.rows, vec![(1234567893, 0)]);
+    assert_eq!(
+        memberships.rows,
+        vec![MembershipRow {
+            npi: 1234567893,
+            index: 0,
+            raw_override: None,
+        }]
+    );
 
     let source = row("20 Main", None, 1);
     let first_target = row("20 Main St", None, 6);
@@ -441,7 +458,11 @@ fn active_skip_count_does_not_require_street_precision() {
     let key = archived.key.clone().unwrap();
     let temporary = tempfile::tempdir().unwrap();
     let memberships_path = temporary.path().join("memberships.copy");
-    std::fs::write(&memberships_path, format!("1234567893\t{key}\n")).unwrap();
+    std::fs::write(
+        &memberships_path,
+        format!("1234567893\t{key}\t10 Main St\t\\N\tDallas\tTX\t75001\tUS\n"),
+    )
+    .unwrap();
     let key_index = HashMap::from([(key.clone(), 0)]);
     let active_sources = HashMap::from([(key, None)]);
 
@@ -483,11 +504,12 @@ fn streaming_membership_loader_and_precomputed_bare_unit_preserve_parity() {
     let active_sources = HashMap::new();
 
     for (name, body, expected) in [
-        ("one.copy", "1234567893\n", "has 1 fields, expected 2"),
+        ("one.copy", "1234567893\n", "has 1 fields, expected 8"),
+        ("two.copy", "1234567893\ta\n", "has 2 fields, expected 8"),
         (
             "three.copy",
             "1234567893\ta\tb\n",
-            "has 3 fields, expected 2",
+            "has 3 fields, expected 8",
         ),
     ] {
         let path = temporary.path().join(name);
@@ -523,4 +545,79 @@ fn streaming_membership_loader_and_precomputed_bare_unit_preserve_parity() {
         &address_evidence_features(Some("123 Main St"), None),
         Some("   ")
     ));
+
+    // NULL first_line raw overrides and contradictory raw geography must revalidate and reject,
+    // and vertical-tab separators (`2\x0bB`) and leading-zero multi-token tails (`0 5A`) match Python/SQL parity.
+    let src_valid = row("100 Main St 200", None, 1);
+    let src_key = src_valid.key.clone().unwrap();
+    let tgt_ste = row("100 Main St", Some("Ste 200"), 6);
+    let tgt_key = tgt_ste.key.clone().unwrap();
+    let override_rows = vec![src_valid, tgt_ste];
+    let override_index = HashMap::from([(src_key.clone(), 0u32), (tgt_key.clone(), 1u32)]);
+    let override_path = temporary.path().join("raw_override_cases.copy");
+    std::fs::write(
+        &override_path,
+        format!(
+            "1234567893\t{src_key}\t100 Main St 200\t\\N\tDallas\tTX\t75001\tUS\n\
+             1234567893\t{tgt_key}\t100 Main St\tSte 200\tDallas\tTX\t75001\tUS\n\
+             1003000126\t{src_key}\t\\N\t100 Main St/200\tDallas\tTX\t75001\tUS\n\
+             1003000126\t{tgt_key}\t100 Main St\tSte 200\tDallas\tTX\t75001\tUS\n\
+             1111111112\t{src_key}\t100 Main St 200\t\\N\tNewark\tNJ\t07001\tUS\n\
+             1111111112\t{tgt_key}\t100 Main St\tSte 200\tDallas\tTX\t75001\tUS\n\
+             1222222220\t{src_key}\t100 Main St 200\t\\N\tDallas\tTX\t75001\tUS\n\
+             1222222220\t{tgt_key}\t100 Main St\tSte 200\tNewark\tNJ\t07001\tUS\n\
+             1333333338\t{src_key}\t100 Main St 200\t\\N\tDallas\t\\N\t\\N\tUS\n\
+             1333333338\t{tgt_key}\t100 Main St\tSte 200\tDallas\tTX\t75001\tUS\n\
+             1444444446\t{src_key}\t100 Main St 200\t\\N\tDallas\tTX\t75001\tUS\n\
+             1444444446\t{tgt_key}\t100 Main St\tSte 200\tDallas\t\\N\t\\N\tUS\n\
+             1555555550\t{src_key}\t100 Main St 200\t\\N\tDallas\tTX\t75001\tUS\n\
+             1555555550\t{tgt_key}\t100 Main Street\tSuite 200\tDallas\tTX\t75001\tUS\n\
+             1666666668\t{src_key}\t100 Main St 200\t\\N\tDallas\tTX\t75001\tUS\n\
+             1666666668\t{tgt_key}\t999 Wrong Rd\tSte 200\tDallas\tTX\t75001\tUS\n\
+             1777777776\t{src_key}\t100 Main St 200\t\\N\tDallas\tTX\t75001\tUS\n\
+             1777777776\t{tgt_key}\t\\N\tSte 200\tDallas\tTX\t75001\tUS\n"
+        ),
+    )
+    .unwrap();
+    let override_mem = load_memberships(
+        &override_path,
+        &override_rows,
+        &override_index,
+        &cfg,
+        &HashMap::new(),
+    )
+    .unwrap();
+    let loaded_npis: HashSet<u64> = override_mem.rows.iter().map(|m| m.npi).collect();
+    assert_eq!(
+        loaded_npis,
+        HashSet::from([
+            1234567893, 1003000126, 1111111112, 1222222220, 1333333338, 1444444446, 1555555550,
+            1666666668, 1777777776
+        ])
+    );
+    let bad_row = override_mem
+        .rows
+        .iter()
+        .find(|m| m.npi == 1003000126 && m.index == 0)
+        .unwrap();
+    assert!(bad_row.raw_override.is_some());
+    let (override_matches, _) = pair_matches(
+        &override_rows,
+        &override_mem.rows,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+    );
+    let matched_npis: HashSet<u64> = override_matches.iter().map(|m| m.npi).collect();
+    assert_eq!(matched_npis, HashSet::from([1234567893, 1555555550]));
+
+    let zero_tail = row("100 Main St 0 5A", None, 1);
+    let target_5a = row("100 Main St", Some("Ste 5A"), 6);
+    let zero_cands = extract_bare_unit_candidates(&zero_tail);
+    let zero_match = bare_unit_match_with_candidates(&zero_tail, &target_5a, &zero_cands).unwrap();
+    assert_eq!(zero_match.rule, "candidate_confirmed_bare_unit");
+
+    let vt_src = row("100 Main St 2\x0bB", None, 1);
+    let vt_tgt = row("100 Main St", Some("Ste 2B"), 6);
+    assert!(match_pair(&vt_src, &vt_tgt).is_some());
 }

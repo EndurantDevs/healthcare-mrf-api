@@ -6,7 +6,7 @@ struct RunConfig {
     retry_shadow_run_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RawAddress {
     first: Option<String>,
     second: Option<String>,
@@ -42,7 +42,6 @@ struct ArchiveRow {
     marker_features: AddressEvidenceFeatures,
     raw_geo: Option<String>,
     stored_geo: Option<String>,
-    explicit_unit: bool,
     has_colon: bool,
     global_valid: bool,
     visible_valid: bool,
@@ -103,8 +102,15 @@ struct RunSummary {
 
 type ActiveAliases = (HashMap<String, Option<String>>, HashSet<String>);
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MembershipRow {
+    npi: u64,
+    index: u32,
+    raw_override: Option<RawAddress>,
+}
+
 struct MembershipInput {
-    rows: Vec<(u64, u32)>,
+    rows: Vec<MembershipRow>,
     input_rows: u64,
     source_count: u64,
     active_skipped: u64,
@@ -211,13 +217,13 @@ fn build_archive_row(input: ArchiveInput) -> ArchiveRow {
         && input.key.as_deref() == canonical.address_key.as_deref()
         && input.identity.as_deref() == canonical.identity_key.as_deref();
     let visible_valid = global_valid
+        && !address_evidence_is_pmb(&canonical.unit_norm)
         && input.stored_state == canonical.state_code
         && input.stored_zip == canonical.zip5
         && input.raw.country.as_deref().unwrap_or("US") == canonical.country_code
         && input.stored_state.is_some()
         && input.stored_zip.is_some()
         && canonical.line1_norm.is_some();
-    let explicit_unit = has_explicit_unit(raw.first.as_deref(), raw.second.as_deref());
     let has_colon = raw.first.as_deref().is_some_and(|v| v.contains(':'))
         || raw.second.as_deref().is_some_and(|v| v.contains(':'));
     ArchiveRow {
@@ -233,10 +239,53 @@ fn build_archive_row(input: ArchiveInput) -> ArchiveRow {
         marker_features,
         raw_geo,
         stored_geo,
-        explicit_unit,
         has_colon,
         global_valid,
         visible_valid,
+    }
+}
+
+fn build_override_archive_row(base: &ArchiveRow, raw: &RawAddress) -> ArchiveRow {
+    let effective_raw = raw.clone();
+    let canonical = canonicalize_address(
+        effective_raw.first.as_deref(),
+        effective_raw.second.as_deref(),
+        effective_raw.city.as_deref(),
+        effective_raw.state.as_deref(),
+        effective_raw.postal.as_deref(),
+        effective_raw.country.as_deref(),
+    );
+    let raw_geo = geo(
+        canonical.state_code.as_deref(),
+        canonical.zip5.as_deref(),
+        &canonical.country_code,
+    );
+    let features = address_evidence_features(
+        effective_raw.first.as_deref(),
+        effective_raw.second.as_deref(),
+    );
+    let marker_features = address_evidence_features(effective_raw.first.as_deref(), None);
+    let has_colon = effective_raw.first.as_deref().is_some_and(|v| v.contains(':'))
+        || effective_raw
+            .second
+            .as_deref()
+            .is_some_and(|v| v.contains(':'));
+    ArchiveRow {
+        key: base.key.clone(),
+        identity: canonical.identity_key,
+        precision: base.precision.clone(),
+        raw: effective_raw,
+        strict_bits: base.strict_bits,
+        merged: base.merged,
+        stored_state: base.stored_state.clone(),
+        stored_zip: base.stored_zip.clone(),
+        features,
+        marker_features,
+        raw_geo,
+        stored_geo: base.stored_geo.clone(),
+        has_colon,
+        global_valid: base.global_valid,
+        visible_valid: base.visible_valid,
     }
 }
 

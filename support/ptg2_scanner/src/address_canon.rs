@@ -15,10 +15,15 @@ pub mod display;
 #[path = "address_canon_v7.rs"]
 mod v7;
 
+pub(crate) use v7::{
+    can_peel_rm_prefix, fold_address_text, is_compound_route_slash_prefix,
+    is_guarded_route_hash_prefix, is_guarded_route_matcher_prefix,
+};
+
 const PUB28_SOURCE: &str = include_str!("../../../process/ext/address_pub28.py");
 pub const ADDRESS_IDENTITY_VERSION: u8 = 2;
 pub const ADDRESS_IDENTITY_PREFIX: &str = "v2";
-pub const ADDRESS_CANON_RULESET_VERSION: u8 = 8;
+pub const ADDRESS_CANON_RULESET_VERSION: u8 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CanonicalAddress {
@@ -503,11 +508,17 @@ fn is_inline_unit_alnum(token: &str) -> bool {
     }
 }
 
-fn inline_trailing_unit_decision(joined: &str) -> Option<UnitDecision> {
-    let tokens: Vec<&str> = joined
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .collect();
+fn inline_trailing_unit_decision(joined: &str, preserve_compounds: bool) -> Option<UnitDecision> {
+    let owned_tokens: Vec<String>;
+    let tokens: Vec<&str> = if preserve_compounds {
+        owned_tokens = street_tokens_from_text(joined);
+        owned_tokens.iter().map(String::as_str).collect()
+    } else {
+        joined
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .collect()
+    };
     if tokens.len() < 4 || !house_number_token(tokens[0]) {
         return None;
     }
@@ -808,6 +819,15 @@ fn line2_unit_phrases(tokens: &[String]) -> Option<Line2Phrases> {
     Some(phrases)
 }
 
+fn has_guarded_route_hash_in_line2(l1: &str, l2: &str) -> bool {
+    for (pos, ch) in l2.char_indices() {
+        if ch == '#' && v7::is_guarded_route_hash_prefix(&format!("{l1} {}", &l2[..pos])) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Reduce an annotated line 2 to its unit phrases; `None` keeps line 2 as written.
 ///
 /// A practice, building or department name on line 2 is not part of the street.
@@ -819,8 +839,11 @@ fn line2_units_only(l1: &str, l2: &str, line1_tokens: &[&str]) -> Option<String>
     if !has_street_suffix(line1_tokens) {
         return None;
     }
-    if inline_trailing_unit_decision(&format!(" {l1} {l2} ")).is_some() {
+    if inline_trailing_unit_decision(&format!(" {l1} {l2} "), false).is_some() {
         return None; // `A` or `105 C` is an unlabelled unit, not a name
+    }
+    if has_guarded_route_hash_in_line2(l1, l2) {
+        return None;
     }
     let phrases = line2_unit_phrases(&line2_unit_tokens(l2))?;
     if phrases.dropped.is_empty() || phrases.dropped.iter().all(|token| token.len() == 1) {
@@ -847,7 +870,7 @@ fn line2_units_only(l1: &str, l2: &str, line1_tokens: &[&str]) -> Option<String>
         // A number before another unit continues the street (`RANCH RD` / `2222 SUITE 100`).
         // Alone it stays an unlabelled inline unit: joined for the office key, stripped for the premise key.
         if !phrases.kept.is_empty()
-            || inline_trailing_unit_decision(&format!(" {l1} {} ", phrases.bare)).is_none()
+            || inline_trailing_unit_decision(&format!(" {l1} {} ", phrases.bare), false).is_none()
         {
             return None;
         }
@@ -885,10 +908,11 @@ fn line_pair(l1: String, l2: String) -> (String, String) {
 }
 
 fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
-    let (l1, l2) = line_pair(
-        v7::normalize_po_box_text(&v7::fold_address_text(line1.unwrap_or(""))),
-        v7::normalize_po_box_text(&v7::fold_address_text(line2.unwrap_or(""))),
-    );
+    let folded_l1 = v7::fold_address_text(line1.unwrap_or(""));
+    let folded_l2 = v7::fold_address_text(line2.unwrap_or(""));
+    let norm_l1 = v7::normalize_po_box_text(&folded_l1);
+    let norm_l2 = v7::normalize_po_box_text(&folded_l2);
+    let (l1, l2) = line_pair(norm_l1.clone(), norm_l2.clone());
     let line2_floor_match = v7::parse_full_floor_v7(&l2);
     if line2_floor_match.matched && !line2_floor_match.unit.is_empty() {
         let unit = line2_floor_match.unit;
@@ -901,21 +925,70 @@ fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
         let street_text = strip_duplicate_tail_unit(format!(" {l1} "), &unit);
         return finalize_unit_decision(street_text, unit);
     }
-    let line2_match = v7::parse_full_unit_v7_guarded(
-        &l2,
-        l1.contains("pobox"),
-        v7::can_peel_guarded_tail(&l1, false),
-    );
-    if line2_match.matched {
-        if !line2_match.unit.is_empty() {
-            let unit = line2_match.unit;
-            let street_text = strip_duplicate_tail_unit(format!(" {l1} "), &unit);
-            return finalize_unit_decision(street_text, unit);
-        }
-        return UnitDecision {
-            unit: String::new(),
-            street_text: format!(" {l1} {l2} "),
+    let is_bare_pobox_hash = {
+        let t1 = l1.trim();
+        let rest = t1
+            .strip_prefix("pobox")
+            .map(|s| s.trim_start_matches([' ', '.']));
+        let bare_pobox = rest.is_some_and(|s| {
+            let trimmed = s.trim_end_matches('.');
+            trimmed.is_empty() || trimmed == "no"
+        });
+        bare_pobox && l2.trim_start().starts_with('#')
+    };
+    let is_split_mail_stop = {
+        let t1 = l1.trim().trim_end_matches('.');
+        let ends_mail = t1.ends_with("mail")
+            && t1
+                .get(..t1.len().saturating_sub(4))
+                .and_then(|p| p.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let matches_mailstop_tail = |tail: &str| {
+            let tail = tail.strip_prefix('#').map_or(tail, str::trim_start);
+            let bytes = tail.as_bytes();
+            bytes.first().is_some_and(u8::is_ascii_digit)
+                || (bytes.first() == Some(&b'-') && bytes.get(1).is_some_and(u8::is_ascii_digit))
+                || (bytes.first().is_some_and(u8::is_ascii_lowercase)
+                    && (bytes.get(1).is_some_and(u8::is_ascii_digit)
+                        || (bytes.get(1) == Some(&b'-')
+                            && bytes.get(2).is_some_and(u8::is_ascii_digit))))
         };
+        let t2 = l2.trim_start();
+        let starts_stop = t2.strip_prefix("stop").is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+                && {
+                    let after = after.strip_prefix('.').unwrap_or(after).trim_start();
+                    let after = after
+                        .strip_prefix(['-', ':', '/', '#'])
+                        .map_or(after, str::trim_start);
+                    matches_mailstop_tail(after)
+                        || ["number", "num", "no"].into_iter().any(|kw| {
+                            after.strip_prefix(kw).is_some_and(|after_kw| {
+                                let after_kw =
+                                    after_kw.strip_prefix('.').unwrap_or(after_kw).trim_start();
+                                matches_mailstop_tail(after_kw)
+                            })
+                        })
+                }
+        });
+        ends_mail && starts_stop
+    };
+    if !is_bare_pobox_hash && !is_split_mail_stop {
+        let line2_match = v7::parse_full_unit_v7_guarded(&l2, false, Some(&l1));
+        if line2_match.matched {
+            if !line2_match.unit.is_empty() {
+                let unit = line2_match.unit;
+                let street_text = strip_duplicate_tail_unit(format!(" {l1} "), &unit);
+                return finalize_unit_decision(street_text, unit);
+            }
+            return UnitDecision {
+                unit: String::new(),
+                street_text: format!(" {l1} {l2} "),
+            };
+        }
     }
     if let Some(decision) = repeated_bare_line2_unit_decision(&l1, &l2) {
         return decision;
@@ -923,10 +996,16 @@ fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
     if let Some(decision) = repeated_line2_suffix_decision(&l1, &l2) {
         return decision;
     }
-    let mut joined = format!(" {l1} {l2} ");
-    if let Some(trimmed) = v7::strip_trailing_pmb(&joined) {
-        joined = trimmed;
-    }
+    let joined = if !l1.is_empty() && !l2.is_empty() {
+        let joined_src = if l1 == norm_l1 && l2 == norm_l2 {
+            format!("{folded_l1} {folded_l2}")
+        } else {
+            format!("{l1} {l2}")
+        };
+        format!(" {} ", v7::normalize_po_box_text(&joined_src))
+    } else {
+        format!(" {l1} {l2} ")
+    };
     if let Some((unit, start, has_value)) = v7::tail_unit_v7(&joined)
         && (has_value || l2.trim().is_empty())
     {
@@ -938,7 +1017,85 @@ fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
     }
 }
 
+fn is_route_alnum_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits == bytes.len() || (digits + 1 == bytes.len() && bytes[digits].is_ascii_lowercase())
+}
+
+fn is_route_alpha_num_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let lead_alpha = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
+    lead_alpha > 0 && is_route_alnum_token(&value[lead_alpha..])
+}
+
+fn is_numeric_compound_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut idx = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
+    let lead_digits = bytes[idx..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if lead_digits == 0 {
+        return false;
+    }
+    idx += lead_digits;
+    if idx < bytes.len() && bytes[idx].is_ascii_lowercase() {
+        idx += 1;
+    }
+    let mut has_sep = false;
+    while idx < bytes.len() {
+        if !matches!(bytes[idx], b'-' | b'/' | b'_' | b',') {
+            return false;
+        }
+        has_sep = true;
+        idx += 1;
+        let seg_digits = bytes[idx..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if seg_digits == 0 {
+            return false;
+        }
+        idx += seg_digits;
+        if idx < bytes.len() && bytes[idx].is_ascii_lowercase() {
+            idx += 1;
+        }
+    }
+    has_sep
+}
+
+fn is_single_dash_sep(sep: &str) -> bool {
+    let mut found_dash = false;
+    for byte in sep.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'-' && !found_dash {
+            found_dash = true;
+        } else {
+            return false;
+        }
+    }
+    found_dash
+}
+
+fn has_compound_punct_sep(sep: &str) -> bool {
+    sep.bytes().any(|b| matches!(b, b'&' | b'/' | b'+' | b'-'))
+}
+
+fn is_pure_space_sep(sep: &str) -> bool {
+    !sep.is_empty() && sep.bytes().all(|b| b.is_ascii_whitespace())
+}
+
 fn street_token_norm(value: &str) -> String {
+    let lowered = value.to_ascii_lowercase();
+    if is_numeric_compound_token(&lowered) {
+        return lowered;
+    }
     let token = ascii_alnum_lower(value);
     if token.is_empty() {
         return String::new();
@@ -1028,6 +1185,9 @@ pub(crate) fn address_evidence_unit_prefix(value: &str) -> Option<String> {
 }
 
 pub(crate) fn address_evidence_unit_parts(value: &str) -> Option<(&str, &str)> {
+    if value.is_empty() || value.contains('~') {
+        return None;
+    }
     tables().unit_prefixes_by_len.iter().find_map(|prefix| {
         value
             .strip_prefix(prefix)
@@ -1036,11 +1196,26 @@ pub(crate) fn address_evidence_unit_parts(value: &str) -> Option<(&str, &str)> {
     })
 }
 
+pub(crate) fn address_evidence_is_pmb(unit_norm: &str) -> bool {
+    v7::is_pmb_unit_norm(unit_norm)
+}
+
 pub(crate) fn address_evidence_route_marker(value: &str) -> bool {
     let token = ascii_alnum_lower(value);
     matches!(
         token.as_str(),
-        "route" | "rte" | "interstate" | "us" | "sr" | "sh" | "cr" | "i" | "fm"
+        "route"
+            | "rte"
+            | "rt"
+            | "interstate"
+            | "ih"
+            | "us"
+            | "sr"
+            | "sh"
+            | "cr"
+            | "i"
+            | "fm"
+            | "rm"
     ) || tables()
         .suffix
         .get(&token)
@@ -1075,6 +1250,10 @@ fn cardinal_word_value(token: &str) -> Option<&'static str> {
 }
 
 fn street_token_norm_context(token: &str, next_token: Option<&str>) -> String {
+    let lowered = token.to_ascii_lowercase();
+    if is_numeric_compound_token(&lowered) {
+        return lowered;
+    }
     let cleaned = ascii_alnum_lower(token);
     if cleaned.is_empty() {
         return String::new();
@@ -1100,17 +1279,57 @@ fn street_token_norm_context(token: &str, next_token: Option<&str>) -> String {
 
 fn street_tokens_from_text(street_text: &str) -> Vec<String> {
     let raw = v7::normalize_po_box_text(&v7::fold_address_text(street_text));
-    let mut tokens = Vec::new();
-    let mut token = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            token.push(ch);
-        } else if !token.is_empty() {
-            tokens.push(std::mem::take(&mut token));
+    let bytes = raw.as_bytes();
+    let unit_table = &tables().unit;
+    let mut tokens: Vec<String> = Vec::new();
+    let mut last_non_digit = "";
+    let mut prev_raw_tok = "";
+    let mut prev_end = 0usize;
+    let mut raw_idx = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if !bytes[idx].is_ascii_alphanumeric() {
+            idx += 1;
+            continue;
         }
-    }
-    if !token.is_empty() {
-        tokens.push(token);
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphanumeric() {
+            idx += 1;
+        }
+        let tok = &raw[start..idx];
+        let sep = &raw[prev_end..start];
+        let tok_is_num = is_route_alnum_token(tok);
+        let tok_is_alpha_num = !tok_is_num && is_route_alpha_num_token(tok);
+        let prev_is_num = is_route_alnum_token(prev_raw_tok);
+        let prev_is_alpha_num = !prev_is_num && is_route_alpha_num_token(prev_raw_tok);
+        let can_join = tok_is_num
+            && ((raw_idx >= 3 && (prev_is_num || prev_is_alpha_num))
+                || (raw_idx == 2 && prev_is_alpha_num));
+        if can_join && is_single_dash_sep(sep) {
+            let last = tokens.last_mut().unwrap();
+            last.push('-');
+            last.push_str(tok);
+        } else if can_join && has_compound_punct_sep(sep) {
+            let last = tokens.last_mut().unwrap();
+            last.push('/');
+            last.push_str(tok);
+        } else if can_join && is_pure_space_sep(sep) && !unit_table.contains_key(last_non_digit) {
+            let last = tokens.last_mut().unwrap();
+            last.push('_');
+            last.push_str(tok);
+        } else if can_join && !sep.is_empty() && !unit_table.contains_key(last_non_digit) {
+            let last = tokens.last_mut().unwrap();
+            last.push(',');
+            last.push_str(tok);
+        } else {
+            tokens.push(tok.to_owned());
+            if !tok_is_num && !tok_is_alpha_num {
+                last_non_digit = tok;
+            }
+        }
+        prev_raw_tok = tok;
+        prev_end = idx;
+        raw_idx += 1;
     }
     v7::expand_street_tokens_v7(tokens)
 }
@@ -1310,6 +1529,16 @@ pub fn canon_version_json() -> String {
     .to_string()
 }
 
+/// Parse canonical `(line1_norm, unit_norm)` without locality normalization or UUID hashing.
+pub fn parse_street_and_unit_norm(
+    first_line: Option<&str>,
+    second_line: Option<&str>,
+) -> (Option<String>, String) {
+    let unit = unit_decision(first_line, second_line);
+    let street = street_norm_from_text(&unit.street_text);
+    (street, unit.unit)
+}
+
 pub fn canonicalize_address(
     first_line: Option<&str>,
     second_line: Option<&str>,
@@ -1339,7 +1568,7 @@ pub fn canonicalize_address(
 
     // A premise omits the unit. An inline unit may still be part of the office street.
     let premise_identity_key = if unit.unit.is_empty()
-        && let Some(inline) = inline_trailing_unit_decision(&unit.street_text)
+        && let Some(inline) = inline_trailing_unit_decision(&unit.street_text, true)
     {
         identity(
             street_norm_from_text(&inline.street_text).as_deref(),
@@ -1371,7 +1600,7 @@ pub fn canonicalize_address(
     }
 }
 
-pub(crate) fn decode_copy_field(value: &str) -> Option<String> {
+pub fn decode_copy_field(value: &str) -> Option<String> {
     if value == "\\N" {
         return None;
     }
@@ -2112,27 +2341,27 @@ mod tests {
             (("100 Main St, Office", ""), ("100 Main St", "")),
             (
                 ("100 Main St, Building A, Suite 200", ""),
-                ("100 Main St", "Suite 200"),
+                ("100 Main St, Suite 200", "Building A"),
             ),
             (
                 ("100 Main St, Building A", "Suite 200"),
-                ("100 Main St", "Suite 200"),
+                ("100 Main St", "Building A, Suite 200"),
             ),
             (
                 ("100 Main St, Tower 1 Apt 1407", ""),
-                ("100 Main St", "Apt 1407"),
+                ("100 Main St", "Tower 1, Apt 1407"),
             ),
             (
                 ("100 Main St, Pavilion B, Suite 300", ""),
-                ("100 Main St", "Suite 300"),
+                ("100 Main St", "Pavilion B, Suite 300"),
             ),
             (("100 Main St, Mail Stop 196", ""), ("100 Main St", "")),
             (("100 Main St, M/S 123", ""), ("100 Main St", "")),
             (("100 Main St, # MS 8414", ""), ("100 Main St", "")),
-            (("100 Main St, PMB # 84", ""), ("100 Main St", "")),
+            (("100 Main St, PMB # 84", ""), ("100 Main St", "PMB 84")),
             (
                 ("100 Main St, Ste 320 PMB 236", ""),
-                ("100 Main St", "Suite 320"),
+                ("100 Main St", "Suite 320, PMB 236"),
             ),
             (("100 Main St, Hangar 4", ""), ("100 Main St", "")),
         ] {
@@ -2145,6 +2374,16 @@ mod tests {
         for ((l1a, l2a), (l1b, l2b)) in [
             (("100 Main St", "Building A"), ("100 Main St", "")),
             (("100 Main St", "Building A"), ("100 Main St", "Building B")),
+            (
+                ("100 Main St", "Building A, Suite 200"),
+                ("100 Main St", "Building B, Suite 200"),
+            ),
+            (
+                ("100 Main St", "Tower 1, Suite 10"),
+                ("100 Main St", "Tower 2, Suite 10"),
+            ),
+            (("100 Main St", "Room 405"), ("100 Main St", "Room 406")),
+            (("100 Main St", "PMB 84"), ("100 Main St", "")),
             (("100 Main St", "Tower 1"), ("100 Main St", "")),
             (("100 Main St", "Pavilion B"), ("100 Main St", "")),
             (("334-A MS 15 S", ""), ("334-A MS 16 S", "")),

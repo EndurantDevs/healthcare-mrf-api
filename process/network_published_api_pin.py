@@ -15,7 +15,12 @@ from process.network_compact_layout import (
     CompactNetworkLayout,
     is_independent_network_candidate,
 )
-from process.network_serving_read import NetworkServingReadUnavailable, _object, _pinned_manifest
+from process.network_serving_read import (
+    NetworkServingReadUnavailable,
+    _object,
+    _pinned_address_columns_sql,
+    _pinned_manifest,
+)
 
 _PIN_TABLE_CASE = (
     "CASE WHEN candidate.validation_json#>>'{{serving_readiness,component}}'='compact_network_serving' "
@@ -39,7 +44,8 @@ _PUBLISHED_SQL = """SELECT jsonb_build_object(
  {approved_rows} AS approved_rows,
  (SELECT {address_heap} FROM (SELECT candidate.validation_json#>'{{serving_readiness,address_artifact}}' AS artifact) a
   WHERE a.artifact->>'contract'='network_address_artifact.postgres.v1' AND a.artifact->>'revision'='2') AS address_heap,
- {geo_search_npi_current} AS geo_search_npi_current
+ {geo_search_npi_current} AS geo_search_npi_current,
+ {address_columns} AS address_columns
  FROM (
   SELECT manifest.* FROM {control}.network_serving_manifest manifest
   WHERE manifest.generation_id=coalesce($1::bigint,
@@ -117,6 +123,7 @@ def published_api_pin_statement(control_schema, *, approved=True):
         approved_rows=approved_rows,
         address_heap=_ADDRESS_HEAP_SQL,
         geo_search_npi_current=_GEO_SEARCH_NPI_CURRENT_SQL,
+        address_columns=_pinned_address_columns_sql(),
         pin_table=_PIN_TABLE_CASE,
     )
 

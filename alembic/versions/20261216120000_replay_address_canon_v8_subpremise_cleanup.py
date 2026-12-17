@@ -133,7 +133,7 @@ def upgrade() -> None:
             "Canonical address SQL functions need the V8 subpremise cleanup replay, "
             f"but the current database user does not own functions in schema {schema!r}."
         )
-    foundation._exec_sql_batch(bind, foundation._create_functions_sql(schema))
+    foundation._exec_sql_batch(bind, foundation._create_functions_sql(schema, ruleset_version=8))
     has_humanizer = bool(
         bind.exec_driver_sql(
             f"SELECT to_regprocedure('{schema}.addr_humanize_component_v2(text,text,boolean)') IS NOT NULL;"
@@ -145,6 +145,7 @@ def upgrade() -> None:
                 schema,
                 compound_units=True,
                 subpremise_cleanup=True,
+                ruleset_version=8,
             ).strip()
         )
     has_formatted = bool(
@@ -158,6 +159,7 @@ def upgrade() -> None:
                 schema,
                 compound_units=True,
                 subpremise_cleanup=True,
+                ruleset_version=8,
             ).strip()
         )
     if not _is_v8_subpremise_cleanup_current(bind, foundation, schema):
@@ -183,6 +185,7 @@ def downgrade() -> None:
                 schema,
                 compound_units=True,
                 subpremise_cleanup=False,
+                ruleset_version=8,
             ).strip()
         )
     has_formatted = bool(
@@ -196,5 +199,6 @@ def downgrade() -> None:
                 schema,
                 compound_units=True,
                 subpremise_cleanup=False,
+                ruleset_version=8,
             ).strip()
         )

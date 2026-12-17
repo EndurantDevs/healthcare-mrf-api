@@ -23,6 +23,7 @@ from process import address_corroboration_scoring as scoring
 from process import network_geo_search_loo as loo
 from process.network_compact_layout import CompactAddressRelation
 from tests.ptg2_v4_stale_metadata_postgres_support import database_for_dsn
+from tests.test_address_corroboration_premise_postgres import _install_v9_canon_functions
 
 _MIGRATION_PATH = (
     Path(__file__).resolve().parents[1]
@@ -37,7 +38,7 @@ _V3_KEY_CASES: tuple[tuple[str, str, str | None, str | None], ...] = (
     ("40 Tower Ct", "01002", None, "40|TOWER|01002"),
     ("300A North Maple Street", "01003", None, "300|MAPLE|01003"),
     ("400b Harbor Place Blvd", "01003", None, "400|HBR|01003"),
-    ("W1000 County Rd AA", "01004", None, "W1000|COUNTY|01004"),
+    ("W1000 County Rd AA", "01004", None, "W1000|CR_AA|01004"),
     ("W100N2000 Summit Ct", "01004", None, "W100N2000|SUMMIT|01004"),
     ("123-45 Queens Blvd", "01005", None, "123-45|QUEENS|01005"),
     ("123 - 45A Queens Blvd Ste 2", "01005", None, "123-45|QUEENS|01005"),
@@ -55,8 +56,8 @@ _V3_KEY_CASES: tuple[tuple[str, str, str | None, str | None], ...] = (
     ("910 St Clair Ct", "01008", None, "910|ST_CLAIR|01008"),
     ("1100 S Center Rd Ste 2", "01009", None, "1100|CTR|01009"),
     ("1100 S Ctr Rd", "01009", None, "1100|CTR|01009"),
-    ("1200 Highway 50 NE", "01009", None, "1200|HWY|01009"),
-    ("1300 Route 20", "01009", None, "1300|RT|01009"),
+    ("1200 Highway 50 NE", "01009", None, "1200|HWY_50|01009"),
+    ("1300 Route 20", "01009", None, "1300|RT_20|01009"),
     ("0045 Main St", "01001", None, "45|MAIN|01001"),
     ("123 STE 4", "01001", "FALLBACK-1", "uuid:fallback-1"),
     ("PO BOX 123", "01001", "ABC-DEF", "uuid:abc-def"),
@@ -297,6 +298,7 @@ async def _setup_v8_sql_schema(pg_conn, schema: str) -> None:
         );
     """)
     await pg_conn.execute(scoring.prepare_payer_corroboration_table_sql(schema, "corrob", unlogged=False))
+    await _install_v9_canon_functions(pg_conn, schema)
 
 
 def _stat_entry(parent_key: str, p_val: float, q_val: float, llr_pos: float, llr_neg: float, **extra) -> dict:
@@ -852,6 +854,7 @@ async def test_fhir_superseded_run_filter_preserves_unmatched_overlay_sources_po
     pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         await pg_conn.execute(_OVERLAY_RUN_FILTER_DDL.format(schema=schema))
+        await _install_v9_canon_functions(pg_conn, schema)
         export_sql = scoring.copy_fhir_overlay_export_sql(
             schema,
             has_dataset_table=True,

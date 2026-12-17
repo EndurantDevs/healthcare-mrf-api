@@ -110,13 +110,14 @@ async def _seed_visible_matrix(schema, key_by_case) -> None:
         ("conflict_source", "conflict_target", "conflicting_direction"),
     )
     for group_index, case_names in enumerate(visible_groups):
-        for address_index, case_name in enumerate(case_names):
-            await _insert_visible_address(
-                schema,
-                location_key=f"location-{group_index}-{address_index}",
-                npi=1234567893,
-                address_key=key_by_case[case_name],
-            )
+        for npi_idx, npi in enumerate((1234567893, 1111111112)):
+            for address_index, case_name in enumerate(case_names):
+                await _insert_visible_address(
+                    schema,
+                    location_key=f"location-{group_index}-{npi_idx}-{address_index}",
+                    npi=npi,
+                    address_key=key_by_case[case_name],
+                )
     special_memberships = (
         ("different-npi-source", 1234567893, "different_npi_source"),
         ("different-npi-target", 1000000004, "different_npi_target"),
@@ -197,8 +198,8 @@ async def _shadow_and_assert_matrix(schema, key_by_case):
         "decision": "eligible",
         "match_rule": "candidate_confirmed_bare_unit",
         "match_classification": "exact",
-        "evidence_npi": 1234567893,
-        "evidence_npi_count": 1,
+        "evidence_npi": 1111111112,
+        "evidence_npi_count": 2,
     }
     missing_dir_record = await _candidate_record(
         schema,
@@ -211,8 +212,8 @@ async def _shadow_and_assert_matrix(schema, key_by_case):
         "decision": "eligible",
         "match_rule": "missing_directional",
         "match_classification": "exact",
-        "evidence_npi": 1234567893,
-        "evidence_npi_count": 1,
+        "evidence_npi": 1111111112,
+        "evidence_npi_count": 2,
     }
     for case_name in ("ambiguous_source", "archive_ambiguous_source"):
         assert await _candidate_count(schema, shadow.run_id, key_by_case[case_name]) == 2

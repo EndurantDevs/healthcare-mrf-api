@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import re
 
-
 ADDRESS_ALIAS_TABLE = "address_alias_v1"
 ADDRESS_ALIAS_STATE_TABLE = "address_alias_state_v1"
 ADDRESS_ALIAS_RUN_TABLE = "address_alias_run_v1"
@@ -20,6 +19,14 @@ EVIDENCE_ADDRESS_MATCH_ALIAS_KIND = "evidence_gated_address_match_v1"
 EVIDENCE_ADDRESS_MATCH_RULESET_VERSION = 1
 NUMERIC_GRID_ALIAS_MODES = frozenset({"off", "shadow", "apply"})
 ADDRESS_ALIAS_ADVISORY_LOCK_KEY = "address_numeric_grid_alias_v1"
+EVIDENCE_MATCH_FN_SIGNATURE = (
+    "addr_evidence_alias_match_v1(text,text,text,text,text,text,text,text,text,text,text,text,uuid)"
+)
+ALIAS_SCHEMA_CAPABILITIES_SQL = (
+    "SELECT to_regprocedure(:fn_sig) IS NOT NULL AS has_match_fn, "
+    "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass(:alias_rel) "
+    "AND attname = 'alias_kind' AND attnum > 0 AND NOT attisdropped) AS has_alias_kind;"
+)
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -67,11 +74,7 @@ def active_alias_generation_sql(*, schema: str) -> str:
 
 def alias_advisory_xact_lock_sql() -> str:
     """Serialize alias activation with derived-artifact cutovers."""
-    return (
-        "SELECT pg_advisory_xact_lock("
-        f"hashtext('{ADDRESS_ALIAS_ADVISORY_LOCK_KEY}')"
-        ");"
-    )
+    return f"SELECT pg_advisory_xact_lock(hashtext('{ADDRESS_ALIAS_ADVISORY_LOCK_KEY}'));"
 
 
 def numeric_grid_source_count_sql(*, schema: str, archive: str) -> str:
@@ -273,14 +276,196 @@ def numeric_grid_candidate_insert_sql(
     )
 
 
+def evidence_alias_revalidation_sql(
+    *,
+    schema: str,
+    alias_name: str,
+    source_alias: str,
+    target_alias: str,
+    has_evidence_alias_match: bool = True,
+) -> str:
+    """Return a SQL predicate revalidating staged raw source text against an approved evidence target."""
+    if not has_evidence_alias_match:
+        return f"({alias_name}.alias_kind IS DISTINCT FROM '{EVIDENCE_ADDRESS_MATCH_ALIAS_KIND}')"
+    qschema = _quote_ident(schema)
+    return (
+        f"({alias_name}.alias_kind IS DISTINCT FROM '{EVIDENCE_ADDRESS_MATCH_ALIAS_KIND}' "
+        f"OR EXISTS ("
+        f"SELECT 1 FROM {qschema}.addr_evidence_alias_match_v1("
+        f"{source_alias}.first_line, {source_alias}.second_line, {source_alias}.city_name, "
+        f"{source_alias}.state_name, {source_alias}.postal_code, COALESCE({source_alias}.country_code, 'US'), "
+        f"{target_alias}.first_line, {target_alias}.second_line, {target_alias}.city_name, "
+        f"{target_alias}.state_name, {target_alias}.postal_code, COALESCE({target_alias}.country_code, 'US'), "
+        f"{target_alias}.address_key"
+        f")))"
+    )
+
+
+def overlay_alias_rewrite_sql(
+    *,
+    schema: str,
+    stage_ref: str,
+    aliases: str,
+    archive: str,
+    assignments: str,
+    has_evidence_match_fn: bool = True,
+) -> str:
+    """Build the provider-directory overlay UPDATE rewriting revalidated active aliases."""
+    reval = (
+        f"\n               AND {evidence_alias_revalidation_sql(schema=schema, alias_name='active', source_alias='stage_row', target_alias='target')}"
+        if has_evidence_match_fn
+        else f"\n               AND active.alias_kind <> '{EVIDENCE_ADDRESS_MATCH_ALIAS_KIND}'"
+    )
+    return f"""
+            UPDATE {stage_ref} AS stage_row
+               SET {assignments}
+              FROM {aliases} AS active
+              JOIN {archive} AS target
+                ON target.address_key = active.target_address_key
+               AND target.merged_into IS NULL
+             WHERE active.source_address_key = stage_row.address_key
+               AND active.revoked_at IS NULL{reval};
+            """
+
+
+def residual_alias_source_count_sql(
+    *,
+    schema: str,
+    stage_relation: str,
+    archive_relation: str,
+    alias_relation: str | None = None,
+    has_evidence_match_fn: bool = True,
+    has_alias_kind: bool = False,
+) -> str:
+    """Count staged rows still carrying active alias source keys whose raw spellings revalidate."""
+    aliases = alias_relation or _relation(schema, ADDRESS_ALIAS_TABLE)
+    if not has_evidence_match_fn:
+        kind_guard = (
+            f"\n                 AND active.alias_kind <> '{EVIDENCE_ADDRESS_MATCH_ALIAS_KIND}'"
+            if has_alias_kind
+            else ""
+        )
+        return f"""
+                SELECT count(*)
+                FROM {stage_relation} AS staged
+                JOIN {aliases} AS active
+                  ON active.source_address_key = staged.address_key
+                 AND active.revoked_at IS NULL{kind_guard};
+                """
+    reval = evidence_alias_revalidation_sql(
+        schema=schema,
+        alias_name="active",
+        source_alias="staged",
+        target_alias="target",
+    )
+    return f"""
+                SELECT count(*)
+                FROM {stage_relation} AS staged
+                JOIN {aliases} AS active
+                  ON active.source_address_key = staged.address_key
+                 AND active.revoked_at IS NULL
+                LEFT JOIN {archive_relation} AS target
+                  ON target.address_key = active.target_address_key
+                 AND target.merged_into IS NULL
+               WHERE target.address_key IS NULL
+                  OR {reval};
+                """
+
+
+async def has_evidence_alias_match_function(read_scalar_fn, db_obj, schema: str) -> bool:
+    """Return True only when addr_evidence_alias_match_v1 exists in ``schema``."""
+    sig = f"{schema}.addr_evidence_alias_match_v1({','.join(['text'] * 12 + ['uuid'])})"
+    value = await read_scalar_fn(db_obj, "SELECT to_regprocedure(:signature);", signature=sig)
+    return isinstance(value, str) and bool(value)
+
+
+def raw_base_address_version_sql(
+    schema: str,
+    prefix: str,
+    *,
+    is_address_canon_available: bool,
+) -> str:
+    """Stamp ``base_address_version`` only when V9 canonical identity provenance is verified."""
+    if not is_address_canon_available:
+        return "NULL::varchar"
+    return f"('{prefix}' || (SELECT generation::text FROM {schema}.{ADDRESS_ALIAS_STATE_TABLE} WHERE singleton = true))"
+
+
+def unified_archive_alias_join_sql(
+    *,
+    schema: str,
+    archive_table: str,
+    computed_address_key: str,
+    source_identity_key: str,
+    should_trust_source_key: bool,
+    is_address_canon_available: bool,
+    has_evidence_alias_match: bool | None = None,
+) -> str:
+    """Build the lateral archive enrichment join with V9 identity and evidence-alias raw revalidation."""
+    candidate_values = (
+        f"(r.address_key, 0), ({computed_address_key}, 1)"
+        if should_trust_source_key
+        else f"({computed_address_key}, 0), (r.address_key, 1)"
+    )
+    allow_evidence_match = (
+        is_address_canon_available if has_evidence_alias_match is None else bool(has_evidence_alias_match)
+    )
+    revalidation_sql = (
+        f"AND {evidence_alias_revalidation_sql(schema=schema, alias_name='active_alias', source_alias='r', target_alias='alias_target')}"
+        if allow_evidence_match
+        else f"AND active_alias.alias_kind <> '{EVIDENCE_ADDRESS_MATCH_ALIAS_KIND}'"
+    )
+    unaliased_identity_guard = (
+        f"AND {source_identity_key} IS NOT NULL AND archive_row.identity_key = {source_identity_key}"
+    )
+    return f"""
+          LEFT JOIN LATERAL (
+              SELECT archive_row.*,
+                     (
+                         (active_alias.source_address_key IS NOT NULL AND alias_target.address_key IS NOT NULL)
+                         OR (
+                             {computed_address_key} IS NOT NULL
+                             AND {computed_address_key} IS DISTINCT FROM archive_row.address_key
+                         )
+                     ) AS address_is_aliased
+                FROM (VALUES {candidate_values}) AS candidate(address_key, priority)
+                LEFT JOIN {schema}.{ADDRESS_ALIAS_TABLE} AS active_alias
+                  ON active_alias.source_address_key = candidate.address_key
+                 AND active_alias.revoked_at IS NULL
+                LEFT JOIN {schema}.{archive_table} AS alias_target
+                  ON alias_target.address_key = active_alias.target_address_key
+                 AND alias_target.merged_into IS NULL
+                 AND active_alias.source_identity_key = {source_identity_key}
+                 AND active_alias.target_identity_key = alias_target.identity_key
+                 {revalidation_sql}
+                JOIN {schema}.{archive_table} AS archive_row
+                  ON archive_row.address_key = COALESCE(
+                        alias_target.address_key,
+                        candidate.address_key
+                     )
+                 AND archive_row.merged_into IS NULL
+                 AND (alias_target.address_key IS NOT NULL OR (TRUE {unaliased_identity_guard}))
+               WHERE candidate.address_key IS NOT NULL
+            ORDER BY candidate.priority
+               LIMIT 1
+          ) a ON TRUE"""
+
+
 def existing_address_aliases_sql(
     *,
     schema: str,
     keyed_table: str,
     archive: str,
+    has_evidence_match_fn: bool = True,
 ) -> str:
     """Materialize every supported active alias matching strict staged keys."""
     aliases = _relation(schema, ADDRESS_ALIAS_TABLE)
+    revalidated_expr = (
+        f"(target.address_key IS NULL OR "
+        f"{evidence_alias_revalidation_sql(schema=schema, alias_name='active', source_alias='keyed', target_alias='target')})"
+        if has_evidence_match_fn
+        else f"(active.alias_kind <> '{EVIDENCE_ADDRESS_MATCH_ALIAS_KIND}')"
+    )
     return f"""
         CREATE TEMP TABLE address_existing_aliases ON COMMIT DROP AS
         SELECT
@@ -303,7 +488,8 @@ def existing_address_aliases_sql(
             target.second_line AS target_second_line,
             target.city_name AS target_city_name,
             target.state_name AS target_state_name,
-            target.postal_code AS target_postal_code
+            target.postal_code AS target_postal_code,
+            {revalidated_expr} AS is_raw_revalidated
         FROM {keyed_table} AS keyed
         JOIN {aliases} AS active
           ON active.source_address_key = keyed.computed_address_key
@@ -372,7 +558,8 @@ def update_existing_alias_keyed_rows_sql(*, keyed_table: str) -> str:
                state_name = aliases.target_state_name,
                postal_code = aliases.target_postal_code
           FROM address_existing_aliases AS aliases
-         WHERE keyed.rn = aliases.rn;
+         WHERE keyed.rn = aliases.rn
+           AND aliases.is_raw_revalidated;
     """
 
 

@@ -86,18 +86,28 @@ def _loo_score_expr(credit_alias: str = "c", *, has_inline_logits: bool = False)
         f"CASE WHEN COALESCE(a.distinct_payer_count, 0) <= 1 AND NOT ({is_anchored_expr}) THEN 1.50 ELSE 0.0 END"
     )
     if has_inline_logits:
-        loo_logit = (
+        base_loo_logit = (
             "CASE WHEN a.payer_positive_logits ? '_raw_logit' "
             "THEN LEAST(a.global_logit, "
             f"(a.payer_positive_logits->>'_raw_logit')::double precision - {credit_alias}.pos_logit - {zero_ev_penalty}) "
             f"ELSE a.global_logit - {credit_alias}.pos_logit - {zero_ev_penalty} END"
+        )
+        loo_logit = (
+            f"CASE WHEN a.payer_positive_logits->>'_suite_pivotal_parent' = {credit_alias}.parent_key "
+            f"THEN LEAST(({base_loo_logit}), -0.2412::double precision) "
+            f"ELSE ({base_loo_logit}) END"
         )
     else:
         loo_logit = f"a.global_logit - {credit_alias}.pos_logit - {zero_ev_penalty}"
     return f"FLOOR(100.0 / (1.0 + exp(-GREATEST(-15.0, LEAST(15.0, {loo_logit})))) + 0.5)::int"
 
 
-def _loo_lateral_subquery_sql(credit_table: str | None, *, has_inline_logits: bool = False) -> str:
+def _loo_lateral_subquery_sql(
+    credit_table: str | None,
+    *,
+    has_inline_logits: bool = False,
+    has_priority_column: bool = False,
+) -> str:
     loo_score_sql = _loo_score_expr("c", has_inline_logits=has_inline_logits)
     arms = []
     if has_inline_logits:
@@ -113,10 +123,17 @@ def _loo_lateral_subquery_sql(credit_table: str | None, *, has_inline_logits: bo
             "WHERE legacy.npi = COALESCE(a.npi, a.inferred_npi) AND legacy.building_key = a.building_key" + legacy_only
         )
     credit_rows_sql = " UNION ALL ".join(arms)
+    priority_col = "pn.match_priority" if has_priority_column else "0"
+    order_clause = (
+        "ORDER BY m.match_priority ASC, cardinality(m.net_ids) ASC, m.loo_score ASC"
+        if has_priority_column
+        else "ORDER BY cardinality(m.net_ids) ASC, m.loo_score ASC"
+    )
     return f"""(
         WITH matched AS MATERIALIZED (
             SELECT
                 pn.net_ids,
+                {priority_col} AS match_priority,
                 LEAST(100, GREATEST(0,
                     CASE
                         WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0
@@ -134,7 +151,7 @@ def _loo_lateral_subquery_sql(credit_table: str | None, *, has_inline_logits: bo
           FROM unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)
           CROSS JOIN LATERAL (
             SELECT COALESCE(
-                (SELECT m.loo_score FROM matched AS m WHERE u.network_id = ANY(m.net_ids) LIMIT 1),
+                (SELECT m.loo_score FROM matched AS m WHERE u.network_id = ANY(m.net_ids) {order_clause} LIMIT 1),
                 LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint
             ) AS score
           ) AS sc
@@ -142,16 +159,24 @@ def _loo_lateral_subquery_sql(credit_table: str | None, *, has_inline_logits: bo
     )"""
 
 
-def _parent_nets_cte_and_all_ids(networks_by_parent: Mapping[str, Sequence[int]]) -> tuple[str, str]:
+def _parent_nets_cte_and_all_ids(
+    networks_by_parent: Mapping[str, Sequence[int]],
+    *,
+    fallback_networks_by_parent: Mapping[str, Sequence[int]] | None = None,
+) -> tuple[str, str]:
     parent_rows: list[str] = []
     all_ids: list[int] = []
-    for parent_key in sorted(networks_by_parent):
-        ids = sorted({int(nid) for nid in networks_by_parent[parent_key]})
-        if not ids:
-            continue
-        all_ids.extend(ids)
-        id_list = ",".join(str(nid) for nid in ids)
-        parent_rows.append(f"({_sql_text_literal(parent_key)}::text, ARRAY[{id_list}]::integer[])")
+    for priority, mapping in ((0, networks_by_parent), (1, fallback_networks_by_parent or {})):
+        for parent_key in sorted(mapping):
+            ids = sorted({int(nid) for nid in mapping[parent_key]})
+            if not ids:
+                continue
+            all_ids.extend(ids)
+            id_list = ",".join(str(nid) for nid in ids)
+            if fallback_networks_by_parent is not None:
+                parent_rows.append(f"({_sql_text_literal(parent_key)}::text, ARRAY[{id_list}]::integer[], {priority})")
+            else:
+                parent_rows.append(f"({_sql_text_literal(parent_key)}::text, ARRAY[{id_list}]::integer[])")
     all_ids_sorted = ",".join(str(nid) for nid in sorted(set(all_ids)))
     return ", ".join(parent_rows), f"ARRAY[{all_ids_sorted}]::integer[]"
 
@@ -245,27 +270,8 @@ def _enrichment_ctes_and_joins(
     return ctes, joins, expr_by_col
 
 
-def network_loo_geo_insert_sql(
-    target_table: str,
-    staged_table: str,
-    base_address_table: str,
-    credit_table: str | None,
-    columns: Sequence[str],
-    networks_by_parent: Mapping[str, Sequence[int]],
-    *,
-    has_inline_logits: bool = False,
-    enrichment: _GeoSearchEnrichmentInputs | None = None,
-) -> str:
-    """Build score-and-GeoHash-ordered INSERT into ``network_geo_search`` with inline LOO scores.
-
-    Computes ``network_scores``, ``max_network_score``, and optional v3 provider/ZCTA columns per
-    row during the single ordered copy from the unlogged staging table, avoiding both a
-    multi-billion-row global unnest/sort and a full-table post-copy ``UPDATE`` rewrite.
-    """
-    parent_values_sql, all_ids_sql = _parent_nets_cte_and_all_ids(networks_by_parent)
-    lateral_sql = _loo_lateral_subquery_sql(credit_table, has_inline_logits=has_inline_logits)
-    enrichment_ctes, enrichment_joins, enrichment_exprs = _enrichment_ctes_and_joins(enrichment)
-    col_list = ",".join(compact_identifier(col) for col in columns)
+def _loo_geo_select_expressions(columns: Sequence[str], enrichment_exprs: Mapping[str, str]) -> str:
+    """Build the ordered SELECT expression list for inline-LOO geo-search inserts."""
     select_exprs: list[str] = []
     for col in columns:
         ident = compact_identifier(col)
@@ -277,9 +283,36 @@ def network_loo_geo_insert_sql(
             select_exprs.append(enrichment_exprs[col])
         else:
             select_exprs.append(f"g.{ident}")
-    select_list = ",\n        ".join(select_exprs)
+    return ",\n        ".join(select_exprs)
+
+
+def _render_loo_geo_insert_sql(
+    target_table: str,
+    staged_table: str,
+    base_address_table: str,
+    columns: Sequence[str],
+    plan: _LooScorePlan,
+    enrichment: _GeoSearchEnrichmentInputs | None = None,
+) -> str:
+    """Render the ordered inline-LOO geo-search INSERT for a resolved score plan."""
+    has_priority = bool(plan.fallback_networks_by_parent)
+    parent_values_sql, all_ids_sql = _parent_nets_cte_and_all_ids(
+        plan.direct_networks_by_parent,
+        fallback_networks_by_parent=plan.fallback_networks_by_parent if has_priority else None,
+    )
+    lateral_sql = _loo_lateral_subquery_sql(
+        plan.credit_table,
+        has_inline_logits=plan.has_inline_logits,
+        has_priority_column=has_priority,
+    )
+    enrichment_ctes, enrichment_joins, enrichment_exprs = _enrichment_ctes_and_joins(enrichment)
+    col_list = ",".join(compact_identifier(col) for col in columns)
+    select_list = _loo_geo_select_expressions(columns, enrichment_exprs)
+    parent_cte_hdr = (
+        "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
+    )
     cte_blocks = [
-        f"""parent_nets(parent_key, net_ids) AS (
+        f"""{parent_cte_hdr} AS (
         VALUES {parent_values_sql}
     )""",
         *enrichment_ctes,
@@ -303,6 +336,27 @@ def network_loo_geo_insert_sql(
      ORDER BY (COALESCE(loo.max_score, g.max_network_score) >= {_DEFAULT_MIN_ADDRESS_SCORE}) DESC,
               public.ST_GeoHash(g.geo::public.geometry), g.location_key
     """
+
+
+def network_loo_geo_insert_sql(
+    target_table: str,
+    staged_table: str,
+    base_address_table: str,
+    credit_table: str | None,
+    columns: Sequence[str],
+    networks_by_parent: Mapping[str, Sequence[int]],
+    *,
+    has_inline_logits: bool = False,
+    enrichment: _GeoSearchEnrichmentInputs | None = None,
+) -> str:
+    """Build score-and-GeoHash-ordered INSERT into ``network_geo_search`` with inline LOO scores."""
+    plan = _LooScorePlan(
+        credit_table=credit_table,
+        direct_networks_by_parent=networks_by_parent,
+        fallback_networks_by_parent={},
+        has_inline_logits=has_inline_logits,
+    )
+    return _render_loo_geo_insert_sql(target_table, staged_table, base_address_table, columns, plan, enrichment)
 
 
 def _unique_schemas(*names: str | None) -> tuple[str, ...]:
@@ -337,35 +391,160 @@ async def _resolve_selectable_relation(connection, schemas: Sequence[str], table
     return None
 
 
-async def _load_clone_alias_map(connection, source_stats_table: str | None) -> dict[str, str]:
+def _clone_alias_query_sql(
+    source_stats_table: str,
+    *,
+    has_version: bool,
+    target_scoring_version: int | None,
+    exclude_scoring_version: int | None,
+) -> tuple[str, tuple[int, ...]]:
+    """Build channel-preferred clone alias SQL (FHIR precedes MRF before filtering NULL)."""
+    where_clause = ""
+    params: tuple[int, ...] = ()
+    if has_version and target_scoring_version is not None:
+        where_clause = " WHERE scoring_version = $1"
+        params = (int(target_scoring_version),)
+    elif has_version and exclude_scoring_version is not None:
+        where_clause = " WHERE COALESCE(scoring_version, 0) <> $1"
+        params = (int(exclude_scoring_version),)
+    query_sql = f"""
+        SELECT parent_key, canonical_parent_key
+          FROM (
+            SELECT DISTINCT ON (parent_key) parent_key, canonical_parent_key
+              FROM {source_stats_table}{where_clause}
+             ORDER BY parent_key, (channel = 'f') DESC, channel ASC
+          ) AS preferred
+         WHERE canonical_parent_key IS NOT NULL
+           AND canonical_parent_key <> parent_key
+    """
+    return query_sql, params
+
+
+async def _fetch_source_stats_column_flags(connection, source_stats_table: str) -> tuple[bool, bool]:
+    """Return ``(has_canonical_parent_key, has_scoring_version)`` for a stats table."""
+    stat_cols = await connection.fetchrow(
+        """
+        SELECT
+            bool_or(attname = 'canonical_parent_key') AS has_canonical,
+            bool_or(attname = 'scoring_version') AS has_version
+          FROM pg_catalog.pg_attribute
+         WHERE attrelid = to_regclass($1::text)
+           AND attname IN ('canonical_parent_key', 'scoring_version')
+           AND attnum > 0
+           AND NOT attisdropped
+        """,
+        source_stats_table,
+    )
+    if not stat_cols:
+        return False, False
+    return bool(stat_cols["has_canonical"]), bool(stat_cols["has_version"])
+
+
+async def _load_clone_alias_map(
+    connection,
+    source_stats_table: str | None,
+    *,
+    target_scoring_version: int | None = None,
+    exclude_scoring_version: int | None = None,
+) -> dict[str, str]:
+    """Load channel-preferred clone parent aliases from payer corroboration stats."""
     if not source_stats_table:
         return {}
-    has_canonical = bool(
-        await connection.fetchval(
-            """
-            SELECT EXISTS (
-                SELECT 1
-                  FROM pg_catalog.pg_attribute
-                 WHERE attrelid = to_regclass($1::text)
-                   AND attname = 'canonical_parent_key'
-                   AND attnum > 0
-                   AND NOT attisdropped
-            )
-            """,
-            source_stats_table,
-        )
-    )
+    has_canonical, has_version = await _fetch_source_stats_column_flags(connection, source_stats_table)
     if not has_canonical:
         return {}
-    alias_rows = await connection.fetch(
-        f"""
-        SELECT DISTINCT ON (parent_key) parent_key, canonical_parent_key
-          FROM {source_stats_table}
-         WHERE canonical_parent_key IS NOT NULL
-         ORDER BY parent_key, (channel = 'f') DESC, channel ASC
-        """
+    query_sql, params = _clone_alias_query_sql(
+        source_stats_table,
+        has_version=has_version,
+        target_scoring_version=target_scoring_version,
+        exclude_scoring_version=exclude_scoring_version,
     )
-    return {str(row["parent_key"]): str(row["canonical_parent_key"]) for row in alias_rows}
+    alias_rows = await connection.fetch(query_sql, *params)
+    return {str(alias_row["parent_key"]): str(alias_row["canonical_parent_key"]) for alias_row in alias_rows}
+
+
+async def _load_layered_clone_alias_details(
+    connection,
+    source_stats_table: str | None,
+    *,
+    has_inline_logits: bool,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Return ``(v9_authoritative, legacy_resolved, legacy_raw)`` clone parent alias maps."""
+    from process.address_corroboration_scoring import SCORING_VERSION
+
+    if not source_stats_table:
+        return {}, {}, {}
+    if not has_inline_logits:
+        return await _load_clone_alias_map(connection, source_stats_table), {}, {}
+    has_canonical, has_version = await _fetch_source_stats_column_flags(connection, source_stats_table)
+    if not has_canonical:
+        return {}, {}, {}
+    if not has_version:
+        return await _load_clone_alias_map(connection, source_stats_table), {}, {}
+    preferred_rows = await connection.fetch(
+        f"""
+        SELECT DISTINCT ON (parent_key)
+               parent_key,
+               canonical_parent_key,
+               scoring_version
+          FROM {source_stats_table}
+         ORDER BY parent_key,
+                  (scoring_version = $1) DESC NULLS LAST,
+                  (channel = 'f') DESC,
+                  channel ASC,
+                  scoring_version DESC NULLS LAST
+        """,
+        int(SCORING_VERSION),
+    )
+    v9_aliases_by_parent: dict[str, str] = {}
+    legacy_raw_by_parent: dict[str, str] = {}
+    for preferred_row in preferred_rows:
+        parent_key = str(preferred_row["parent_key"])
+        canonical = (
+            str(preferred_row["canonical_parent_key"]) if preferred_row["canonical_parent_key"] is not None else None
+        )
+        if not canonical or canonical == parent_key:
+            continue
+        if preferred_row["scoring_version"] == SCORING_VERSION:
+            v9_aliases_by_parent[parent_key] = canonical
+        else:
+            legacy_raw_by_parent[parent_key] = canonical
+    legacy_fallback_by_parent: dict[str, str] = {}
+    for src, dst in legacy_raw_by_parent.items():
+        resolved = v9_aliases_by_parent.get(dst, dst)
+        if resolved != src:
+            legacy_fallback_by_parent[src] = resolved
+    return v9_aliases_by_parent, legacy_fallback_by_parent, legacy_raw_by_parent
+
+
+async def _load_layered_clone_alias_maps(
+    connection,
+    source_stats_table: str | None,
+    *,
+    has_inline_logits: bool,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(authoritative_aliases, legacy_fallback_aliases)`` for per-row mixed-generation LOO."""
+    v9_aliases, legacy_resolved, _ = await _load_layered_clone_alias_details(
+        connection, source_stats_table, has_inline_logits=has_inline_logits
+    )
+    return v9_aliases, legacy_resolved
+
+
+async def _resolve_heap_clone_alias_map(
+    connection,
+    source_stats_table: str | None,
+    relations: Sequence[str],
+    *,
+    has_inline_logits: bool,
+) -> dict[str, str]:
+    """Return merged authoritative and active legacy clone parent aliases."""
+    _ = relations
+    authoritative_by_parent, legacy_fallback_by_parent = await _load_layered_clone_alias_maps(
+        connection,
+        source_stats_table,
+        has_inline_logits=has_inline_logits,
+    )
+    return {**legacy_fallback_by_parent, **authoritative_by_parent}
 
 
 async def _load_network_parent_map(
@@ -402,14 +581,62 @@ async def _load_network_parent_map(
     return parent_by_network
 
 
-async def resolve_loo_score_inputs(
+@dataclass(frozen=True, slots=True)
+class _LooScorePlan:
+    credit_table: str | None
+    direct_networks_by_parent: dict[str, tuple[int, ...]]
+    fallback_networks_by_parent: dict[str, tuple[int, ...]]
+    has_inline_logits: bool
+
+
+def _merge_network_parent_groups(
+    direct_by_parent: Mapping[str, tuple[int, ...]],
+    fallback_by_parent: Mapping[str, tuple[int, ...]],
+) -> dict[str, tuple[int, ...]]:
+    merged_ids_by_parent: dict[str, set[int]] = {}
+    for mapping in (direct_by_parent, fallback_by_parent):
+        for parent_key, ids in mapping.items():
+            merged_ids_by_parent.setdefault(parent_key, set()).update(ids)
+    return {parent_key: tuple(sorted(ids)) for parent_key, ids in sorted(merged_ids_by_parent.items()) if ids}
+
+
+def _split_direct_and_fallback_networks(
+    direct_parent_by_net: Mapping[int, str],
+    legacy_fallback_aliases: Mapping[str, str],
+    *,
+    legacy_raw_aliases: Mapping[str, str] | None = None,
+    raw_parent_by_net: Mapping[int, str] | None = None,
+) -> tuple[dict[str, tuple[int, ...]], dict[str, tuple[int, ...]]]:
+    direct_ids_by_parent: dict[str, list[int]] = {}
+    fallback_ids_by_parent: dict[str, list[int]] = {}
+    raw_legacy = legacy_raw_aliases or {}
+    for network_id, parent_key in direct_parent_by_net.items():
+        direct_ids_by_parent.setdefault(parent_key, []).append(network_id)
+        candidates: set[str] = set()
+        raw_parent = raw_parent_by_net.get(network_id) if raw_parent_by_net else parent_key
+        for probe_key in (parent_key, raw_parent):
+            if not probe_key:
+                continue
+            if probe_key != parent_key:
+                candidates.add(probe_key)
+            for alias_map in (legacy_fallback_aliases, raw_legacy):
+                target = alias_map.get(probe_key)
+                if target and target != parent_key:
+                    candidates.add(target)
+        for fallback_key in candidates:
+            fallback_ids_by_parent.setdefault(fallback_key, []).append(network_id)
+    direct_by_parent = {k: tuple(sorted(set(ids))) for k, ids in sorted(direct_ids_by_parent.items()) if ids}
+    fallback_by_parent = {k: tuple(sorted(set(ids))) for k, ids in sorted(fallback_ids_by_parent.items()) if ids}
+    return direct_by_parent, fallback_by_parent
+
+
+async def _resolve_loo_score_plan(
     connection,
     base_relation: CompactAddressRelation,
     *,
     custom_relation: CompactAddressRelation | None = None,
     control_schema: str | None = None,
-) -> tuple[str | None, dict[str, tuple[int, ...]], bool] | None:
-    """Resolve selectable credit and binding inputs for inline LOO scoring."""
+) -> _LooScorePlan | None:
     relations = [_qualified(heap) for heap in (base_relation, custom_relation) if heap is not None]
     shape = await connection.fetchrow(
         """SELECT bool_or(has_scores) AS scored, bool_or(has_logits) AS inline
@@ -423,7 +650,7 @@ async def resolve_loo_score_inputs(
     )
     if not shape["scored"]:
         return None
-    has_inline_logits = shape["inline"]
+    has_inline_logits = bool(shape["inline"])
     base_candidates = _unique_schemas(base_relation.schema_name, "mrf")
     binding_candidates = _unique_schemas(control_schema, "registry", base_relation.schema_name)
     credit_table = await _resolve_selectable_relation(connection, base_candidates, "npi_building_payer_credit")
@@ -436,19 +663,46 @@ async def resolve_loo_score_inputs(
         return None
     if not has_inline_logits and not await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {credit_table})"):
         return None
-    clone_alias_by_parent = await _load_clone_alias_map(connection, source_stats_table)
-    parent_by_network = await _load_network_parent_map(
-        connection, binding_table, source_table, clone_alias_by_parent=clone_alias_by_parent
+    authoritative_aliases, legacy_fallback_aliases, legacy_raw_aliases = await _load_layered_clone_alias_details(
+        connection, source_stats_table, has_inline_logits=has_inline_logits
     )
-    if not parent_by_network:
+    raw_parent_by_net = await _load_network_parent_map(connection, binding_table, source_table)
+    if not raw_parent_by_net:
         return None
-    network_ids_by_parent: dict[str, list[int]] = {}
-    for network_id, parent_key in parent_by_network.items():
-        network_ids_by_parent.setdefault(parent_key, []).append(network_id)
-    networks_by_parent = {
-        parent_key: tuple(sorted(set(ids))) for parent_key, ids in sorted(network_ids_by_parent.items()) if ids
+    direct_parent_by_net = {
+        net_id: authoritative_aliases.get(parent_key, parent_key) for net_id, parent_key in raw_parent_by_net.items()
     }
-    return (credit_table, networks_by_parent, has_inline_logits) if networks_by_parent else None
+    direct_by_parent, fallback_by_parent = _split_direct_and_fallback_networks(
+        direct_parent_by_net,
+        legacy_fallback_aliases,
+        legacy_raw_aliases=legacy_raw_aliases,
+        raw_parent_by_net=raw_parent_by_net,
+    )
+    return (
+        _LooScorePlan(credit_table, direct_by_parent, fallback_by_parent, has_inline_logits)
+        if direct_by_parent
+        else None
+    )
+
+
+async def resolve_loo_score_inputs(
+    connection,
+    base_relation: CompactAddressRelation,
+    *,
+    custom_relation: CompactAddressRelation | None = None,
+    control_schema: str | None = None,
+) -> tuple[str | None, dict[str, tuple[int, ...]], bool] | None:
+    """Resolve selectable credit and binding inputs for inline LOO scoring."""
+    plan = await _resolve_loo_score_plan(
+        connection,
+        base_relation,
+        custom_relation=custom_relation,
+        control_schema=control_schema,
+    )
+    if plan is None:
+        return None
+    merged_networks = _merge_network_parent_groups(plan.direct_networks_by_parent, plan.fallback_networks_by_parent)
+    return (plan.credit_table, merged_networks, plan.has_inline_logits) if merged_networks else None
 
 
 async def _resolve_enrichment_inputs(connection, base_relation: CompactAddressRelation) -> _GeoSearchEnrichmentInputs:
@@ -574,22 +828,19 @@ async def copy_geo_search_with_loo_scores(
         staged_table,
     )
     staged_columns = tuple(str(attribute_row["attname"]) for attribute_row in attribute_rows)
-    loo_credit_plan = await resolve_loo_score_inputs(
+    loo_plan = await _resolve_loo_score_plan(
         connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
     )
-    if loo_credit_plan is None:
+    if loo_plan is None:
         insert_sql = _plain_geo_insert_sql(target_table, staged_table, staged_columns, extra_columns, enrichment)
     else:
-        credit_table, networks_by_parent, has_inline_logits = loo_credit_plan
-        insert_sql = network_loo_geo_insert_sql(
+        insert_sql = _render_loo_geo_insert_sql(
             target_table,
             staged_table,
             score_address_rows(layout),
-            credit_table,
             (*staged_columns, *extra_columns),
-            networks_by_parent,
-            has_inline_logits=has_inline_logits,
-            enrichment=enrichment,
+            loo_plan,
+            enrichment,
         )
     status = await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "2GB"),))
     npi_input_after = (

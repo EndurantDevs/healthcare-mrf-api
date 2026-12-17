@@ -3,7 +3,9 @@
 pub mod address_building_key;
 pub mod address_canon;
 pub mod address_corroboration;
+pub mod address_corroboration_sites;
 pub mod address_corroboration_v8;
+pub mod address_corroboration_v9_suite;
 pub mod address_evidence_alias;
 pub mod admission_copy_stream;
 pub mod canonical_network_values;
@@ -730,6 +732,20 @@ mod python_api {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (first_line=None, postal_code=None, fallback_key=None))]
+    fn v5_normalize_building_key_and_compat(
+        first_line: Option<&str>,
+        postal_code: Option<&str>,
+        fallback_key: Option<&str>,
+    ) -> (Option<String>, String) {
+        crate::address_building_key::normalize_building_key_and_compat(
+            first_line,
+            postal_code,
+            fallback_key,
+        )
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (org_name=None, api_base=None, registry_group_name=None))]
     fn v5_normalize_payer_parent_key(
         org_name: Option<&str>,
@@ -746,6 +762,7 @@ mod python_api {
     #[pymodule]
     fn ptg2_address_canon(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(v5_normalize_building_key, m)?)?;
+        m.add_function(wrap_pyfunction!(v5_normalize_building_key_and_compat, m)?)?;
         m.add_function(wrap_pyfunction!(v5_normalize_payer_parent_key, m)?)?;
         m.add_class::<crate::network_slice_hasher::NetworkSliceRefHasher>()?;
         m.add_class::<crate::network_validation_sample::NetworkValidationSampler>()?;
@@ -812,6 +829,7 @@ mod python_api {
         m.add_function(wrap_pyfunction!(prepare_entity_address_rows, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_payer_evidence_v1, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_payer_evidence_v2, m)?)?;
+        m.add_function(wrap_pyfunction!(prepare_payer_evidence_v3, m)?)?;
         m.add_function(wrap_pyfunction!(entity_address_rows_version, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_provider_directory_rows_v1, m)?)?;
         m.add_function(wrap_pyfunction!(

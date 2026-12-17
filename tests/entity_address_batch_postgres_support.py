@@ -49,6 +49,11 @@ async def database_fixture(monkeypatch, *, mixed=False):
 
 
 async def create_archive(database, schema):
+    evidence_mig = fixtures._load_migration(
+        fixtures.FOUNDATION_MIGRATION_PATH.with_name("20260816020000_address_evidence_alias.py"),
+        "entity_address_batch_evidence_alias",
+    )
+    await database.status(evidence_mig._evidence_match_function_sql(schema, match_ruleset_version=2))
     await database.status(
         f"CREATE TABLE {schema}.address_alias_state_v1 (singleton boolean PRIMARY KEY,generation bigint,"
         "schema_version int DEFAULT 2,active_ruleset_version int DEFAULT 1)"
@@ -57,21 +62,27 @@ async def create_archive(database, schema):
     await database.status(
         f"CREATE TABLE {schema}.address_archive_v2 (address_key uuid PRIMARY KEY,identity_key text NOT NULL,"
         "identity_version smallint DEFAULT 2,precision text DEFAULT 'street',premise_key uuid,zip5 text,"
-        "state_code text,city_norm text,lat numeric,long numeric,place_id text,merged_into uuid)"
+        "state_code text,city_norm text,first_line text,second_line text,city_name text,state_name text,"
+        "postal_code text,country_code text,lat numeric,long numeric,place_id text,merged_into uuid)"
     )
     await database.status(
-        f"INSERT INTO {schema}.address_archive_v2(address_key,identity_key) SELECT DISTINCT "
+        f"INSERT INTO {schema}.address_archive_v2"
+        "(address_key,identity_key,first_line,second_line,city_name,state_name,postal_code,country_code) "
+        f"SELECT DISTINCT ON ({schema}.addr_key_v1(first_line,second_line,city_name,state_name,postal_code,country_code)) "
         f"{schema}.addr_key_v1(first_line,second_line,city_name,state_name,postal_code,country_code),"
-        f"{schema}.addr_identity_key_v1(first_line,second_line,city_name,state_name,postal_code,country_code) "
+        f"{schema}.addr_identity_key_v1(first_line,second_line,city_name,state_name,postal_code,country_code),"
+        f"first_line,second_line,city_name,state_name,postal_code,country_code "
         f"FROM {schema}.source_rows"
     )
     await database.status(
         f"CREATE TABLE {schema}.address_alias_v1 (source_address_key uuid PRIMARY KEY,target_address_key uuid,"
-        "source_identity_key text,target_identity_key text,revoked_at timestamptz)"
+        "source_identity_key text,target_identity_key text,revoked_at timestamptz,"
+        "alias_kind text DEFAULT 'numeric_grid_direction_v1')"
     )
     await database.status(
-        f"INSERT INTO {schema}.address_alias_v1 SELECT '00000000-0000-4000-8000-000000000002',"
-        "address_key,identity_key,identity_key,NULL "
+        f"INSERT INTO {schema}.address_alias_v1"
+        "(source_address_key,target_address_key,source_identity_key,target_identity_key,revoked_at) "
+        "SELECT '00000000-0000-4000-8000-000000000002',address_key,identity_key,identity_key,NULL "
         f"FROM {schema}.address_archive_v2 WHERE identity_key LIKE '%12mainst%' LIMIT 1"
     )
 

@@ -150,13 +150,17 @@ The shared workflow supports two closed policy kinds:
 
 - `numeric_grid_direction_v1` is the existing numeric-grid structural rule.
 - `evidence_gated_address_match_v1` discovers exact address equivalences from
-  current provider-serving evidence. It requires one valid shared NPI, country,
+  current provider-serving evidence. It requires at least two valid shared
+  witness NPIs whose raw spellings revalidate under the same rule (or one valid
+  shared witness NPI for `unit_designator_punctuation`), matching country,
   state, exact ZIP5, one globally unique target key, and at least two strict
   target source bits. It permits candidate-confirmed bare/spaced units, unit
-  punctuation, direction relocation, and a one-sided terminal suffix. Missing
-  directions, descriptive second lines, route-number reinterpretation,
-  conflicting markers, ambiguous targets, and `premise_only` results are never
-  eligible.
+  punctuation, direction relocation (when the target has strictly more strict
+  source bits), guarded missing direction (when only one directional variant
+  exists on that street in the ZIP5), and a one-sided terminal suffix. PMBs,
+  ambiguous missing directions, descriptive second lines, route-number
+  reinterpretation, conflicting markers, ambiguous targets, and `premise_only`
+  results are never eligible.
 
 Both policies preserve `identity_key`, `premise_key`, `address_key`, and the
 canonical ruleset version. Rust remains the preferred import materializer;

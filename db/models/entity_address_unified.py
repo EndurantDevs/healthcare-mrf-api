@@ -101,7 +101,7 @@ class EntityAddressUnified(Base, JSONOutputMixin):
         # Counts of large specialties check every matched provider; this answers without reading the wide heap.
         {
             "index_elements": ("coalesce(npi, inferred_npi)",),
-            "include": ("npi", "inferred_npi"),
+            "include": ("npi", "inferred_npi", "entity_type", "address_key"),
             "name": "service_scored_npi",
             "where": (
                 "type IN ('primary', 'secondary', 'practice', 'site') "

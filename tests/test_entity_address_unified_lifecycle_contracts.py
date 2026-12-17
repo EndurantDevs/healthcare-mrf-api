@@ -15,6 +15,14 @@ class _StageClass:
     __table__ = object()
 
 
+def _is_zero_scalar_probe(statement_text: str) -> bool:
+    return (
+        "base_address_version IS DISTINCT FROM" in statement_text
+        or ("address_alias_v1" in statement_text and "WHERE revoked_at IS NULL" in statement_text)
+        or ("address_corroboration_source_stats" in statement_text and "NOT EXISTS" in statement_text)
+    )
+
+
 def _configure_database_harness(monkeypatch, sql_events):
     """Route database effects into a deterministic SQL event log."""
 
@@ -33,11 +41,7 @@ def _configure_database_harness(monkeypatch, sql_events):
         sql_events.append(statement_text)
         if statement_text.startswith("SELECT ARRAY(SELECT DISTINCT dataset_id FROM"):
             return ["synthetic-dataset"]
-        if "base_address_version IS DISTINCT FROM" in statement_text or (
-            "address_alias_v1" in statement_text and "WHERE revoked_at IS NULL" in statement_text
-        ):
-            return 0
-        return 1
+        return 0 if _is_zero_scalar_probe(statement_text) else 1
 
     async def run_sql_phase(statement, **options):
         sql_events.append(str(statement))

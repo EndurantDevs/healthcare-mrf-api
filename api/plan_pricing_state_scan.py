@@ -277,9 +277,15 @@ async def _read_state_npis(
     if binding_ordinals is not None:
         parameters_by_name["admitted_binding_ordinals"] = list(binding_ordinals)
     minimum_score = projection_options.get("minimum_score", 0)
+    page_options_by_name = dict(projection_options)
     if min_address_sources or minimum_score:
+        from api.plan_pricing_projection_source import scoped_ownership_guard_clause
+
         parameters_by_name.update(scoped_address_parameters({"min_address_sources": min_address_sources}))
-    statement = _provider_page_sql(binding_ordinals, min_address_sources, **projection_options)
+        page_options_by_name["ownership_clause"] = await scoped_ownership_guard_clause(
+            session, alias="source_address", use_scoped=True
+        )
+    statement = _provider_page_sql(binding_ordinals, min_address_sources, **page_options_by_name)
     state_result = await session.execute(text(statement), parameters_by_name)
     state_rows = [row_mapping(state_row) for state_row in state_result.mappings().all()]
     has_more = len(state_rows) > limit

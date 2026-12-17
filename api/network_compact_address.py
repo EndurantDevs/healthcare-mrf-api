@@ -45,33 +45,33 @@ def compact_address_read_relations(layout):
 def _v2_membership_arm(layout, index, ref_map, artifact_filter, selector, dict_table, *, selected, location_lookup):
     if selected and location_lookup:
         if layout.has_dict_network_ids:
-            return f"""SELECT d.location_key FROM ONLY {dict_table} d
-                    WHERE d.location_key=office.location_key
-                      AND d.network_ids && CAST(:_canonical_network_ids AS integer[])
+            return f"""SELECT dict_row.location_key FROM ONLY {dict_table} dict_row
+                    WHERE dict_row.location_key=office.location_key
+                      AND dict_row.network_ids && CAST(:_canonical_network_ids AS integer[])
                       AND CAST(:_compact_artifact_{index} AS uuid) IS NOT NULL"""
-        return f"""SELECT d.location_key FROM ONLY {dict_table} d
-                    WHERE d.location_key=office.location_key AND EXISTS(
+        return f"""SELECT dict_row.location_key FROM ONLY {dict_table} dict_row
+                    WHERE dict_row.location_key=office.location_key AND EXISTS(
                         SELECT 1 FROM ONLY {ref_map} ref
                         WHERE {artifact_filter} {selector}
                         AND ref.office_bucket=(get_byte(sha256(convert_to(office.location_key,'UTF8')),0)&63)
-                        AND d.office_id=ANY(ref.office_ids)
+                        AND dict_row.office_id=ANY(ref.office_ids)
                     )"""
     if selected:
-        return f"""SELECT d.location_key FROM ONLY {ref_map} ref
+        return f"""SELECT dict_row.location_key FROM ONLY {ref_map} ref
                     CROSS JOIN LATERAL unnest(ref.office_ids) AS o(office_id)
-                    JOIN ONLY {dict_table} d ON d.office_id=o.office_id
+                    JOIN ONLY {dict_table} dict_row ON dict_row.office_id=o.office_id
                     WHERE {artifact_filter} {selector}"""
     if layout.has_dict_network_ids:
-        return f"""SELECT n.network_id FROM ONLY {dict_table} d
-                    CROSS JOIN LATERAL unnest(d.network_ids) AS n(network_id)
-                    WHERE d.location_key=office.location_key
+        return f"""SELECT n.network_id FROM ONLY {dict_table} dict_row
+                    CROSS JOIN LATERAL unnest(dict_row.network_ids) AS n(network_id)
+                    WHERE dict_row.location_key=office.location_key
                       AND CAST(:_compact_artifact_{index} AS uuid) IS NOT NULL"""
-    return f"""SELECT ref.network_id FROM ONLY {dict_table} d
+    return f"""SELECT ref.network_id FROM ONLY {dict_table} dict_row
                     JOIN ONLY {ref_map} ref
                       ON {artifact_filter}
-                     AND ref.office_bucket=(get_byte(sha256(convert_to(d.location_key,'UTF8')),0)&63)
-                     AND d.office_id=ANY(ref.office_ids)
-                    WHERE d.location_key=office.location_key"""
+                     AND ref.office_bucket=(get_byte(sha256(convert_to(dict_row.location_key,'UTF8')),0)&63)
+                     AND dict_row.office_id=ANY(ref.office_ids)
+                    WHERE dict_row.location_key=office.location_key"""
 
 
 def _membership_arms(layout, *, selected, location_lookup=False):

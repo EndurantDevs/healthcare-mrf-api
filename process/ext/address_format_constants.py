@@ -24,6 +24,13 @@ _DISPLAY_SPACE_CODEPOINTS = (
     "\u2002",
     "\u2001",
     "\u2000",
+    "\u2008",
+    "\u1680",
+    "\u205f",
+    "\u3000",
+    "\u2028",
+    "\u2029",
+    "\u0085",
 )
 _DISPLAY_SPACE_TRANSLATION = str.maketrans({codepoint: " " for codepoint in _DISPLAY_SPACE_CODEPOINTS})
 _ASCII_WHITESPACE_RE = re.compile(r"[ \t\n\r\f\v]+")
@@ -80,8 +87,12 @@ ADDRESS_UNIT_PREFIX_DISPLAY = {
     "uppr": "Upper",
     "wing": "Wing",
 }
-DISPLAY_TENANT_UNIT_PREFIXES = frozenset({"ste", "unit", "apt"})
+DISPLAY_TENANT_UNIT_PREFIXES = frozenset({"ste", "unit", "apt", "rm"})
 DISPLAY_CONTAINER_UNIT_PREFIXES = frozenset({"bldg", "twr", "pav"})
+DISPLAY_MAILBOX_UNIT_PREFIXES = frozenset({"pmb"})
+DISPLAY_KEPT_UNIT_PREFIXES = (
+    DISPLAY_TENANT_UNIT_PREFIXES | DISPLAY_CONTAINER_UNIT_PREFIXES | DISPLAY_MAILBOX_UNIT_PREFIXES
+)
 _UNIT_PREFIX_DISPLAY = tuple(sorted(ADDRESS_UNIT_PREFIX_DISPLAY.items(), key=lambda pair: -len(pair[0])))
 _ADDRESS_ACRONYMS = frozenset(
     {
@@ -96,6 +107,7 @@ _ADDRESS_ACRONYMS = frozenset(
         "PMB",
         "PO",
         "PSC",
+        "RM",
         "RR",
         "SH",
         "SR",

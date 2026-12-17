@@ -3,8 +3,8 @@
 """PostgreSQL planner, concurrency, and lineage tests for address aliases."""
 
 from tests.test_address_numeric_grid_alias_db import (
-    ROOT,
     _PUBLIC_EVIDENCE_NPI_SQL,
+    ROOT,
     _insert_archive_address,
     _load_module,
     _requires_test_database,
@@ -22,6 +22,8 @@ from tests.test_address_numeric_grid_alias_db import (
     stamp_address_keys,
     suppress,
 )
+
+
 async def _connect_runtime_database():
     """Open a disposable PostgreSQL connection for runtime probes."""
     return await asyncpg.connect(
@@ -31,6 +33,7 @@ async def _connect_runtime_database():
         port=int(os.getenv("HLTHPRT_DB_PORT", "5432")),
         database=os.getenv("HLTHPRT_DB_DATABASE"),
     )
+
 
 async def _create_alias_probe_schema(connection, schema: str, module_suffix: str) -> None:
     """Create canonical functions, archive, and alias schema for a probe."""
@@ -54,12 +57,8 @@ async def _create_alias_probe_schema(connection, schema: str, module_suffix: str
     await connection.execute(f'CREATE SCHEMA "{schema}";')
     await connection.execute(foundation._create_functions_sql(schema))
     await connection.execute(foundation._create_archive_sql(schema))
-    await connection.execute(
-        formatted_migration._humanize_component_function_sql(schema)
-    )
-    await connection.execute(
-        formatted_migration._formatted_address_function_sql(schema)
-    )
+    await connection.execute(formatted_migration._humanize_component_function_sql(schema))
+    await connection.execute(formatted_migration._formatted_address_function_sql(schema))
     await connection.execute(
         f"""
         ALTER TABLE "{schema}".address_archive_v2
@@ -68,13 +67,13 @@ async def _create_alias_probe_schema(connection, schema: str, module_suffix: str
         """
     )
     await connection.execute(migration._numeric_grid_function_sql(schema))
-    for statement in migration._split_sql_statements(
-        migration._alias_schema_sql(schema)
-    ):
+    for statement in migration._split_sql_statements(migration._alias_schema_sql(schema)):
         await connection.execute(statement)
     await connection.execute(_PUBLIC_EVIDENCE_NPI_SQL.format(schema=schema))
-    for statement in evidence_migration._upgrade_statements(schema):
+    for statement in evidence_migration._upgrade_statements(schema, match_ruleset_version=2):
         await connection.execute(statement)
+    from process.entity_address_unified import ALIAS_BASE_ADDRESS_VERSION_PREFIX
+
     await connection.execute(
         f"""
         CREATE TABLE "{schema}".entity_address_unified (
@@ -83,10 +82,16 @@ async def _create_alias_probe_schema(connection, schema: str, module_suffix: str
             inferred_npi bigint,
             type varchar(32) NOT NULL,
             address_key uuid,
+            first_line text,
+            second_line text,
+            city_name text,
+            state_name text,
+            postal_code text,
+            country_code text,
             address_sources varchar[] NOT NULL DEFAULT '{{}}',
             formatted_address text,
             base_address_version varchar(64) NOT NULL DEFAULT
-                'address_archive_v2:v2+fmt-v2+alias-v1:g1'
+                '{ALIAS_BASE_ADDRESS_VERSION_PREFIX}1'
         );
         """
     )
@@ -170,27 +175,24 @@ async def _assert_projection_uses_index(
 ) -> None:
     """Verify one strict-source projection uses its leading address-key index."""
     projection_by_name = {
-        projection.name: projection
-        for projection in address_strict_source_backfill_sql.SOURCE_PROJECTIONS
+        projection.name: projection for projection in address_strict_source_backfill_sql.SOURCE_PROJECTIONS
     }
     projection = projection_by_name[projection_name]
-    evidence_sql = address_strict_source_backfill_sql.evidence_insert_sql(
-        schema=schema,
-        projection=projection,
-    ).strip().rstrip(";")
+    evidence_sql = (
+        address_strict_source_backfill_sql.evidence_insert_sql(
+            schema=schema,
+            projection=projection,
+        )
+        .strip()
+        .rstrip(";")
+    )
     encoded_plan = await connection.fetchval(f"EXPLAIN (FORMAT JSON) {evidence_sql}")
     plan = json.loads(encoded_plan) if isinstance(encoded_plan, str) else encoded_plan
-    source_nodes = [
-        node
-        for node in _plan_nodes(plan)
-        if node.get("Relation Name") == projection.table
-    ]
+    source_nodes = [node for node in _plan_nodes(plan) if node.get("Relation Name") == projection.table]
     assert source_nodes, projection_name
     assert all(node.get("Node Type") != "Seq Scan" for node in source_nodes)
     assert all(
-        node.get("Node Type")
-        in {"Index Scan", "Index Only Scan", "Bitmap Heap Scan"}
-        for node in source_nodes
+        node.get("Node Type") in {"Index Scan", "Index Only Scan", "Bitmap Heap Scan"} for node in source_nodes
     ), (projection_name, source_nodes)
 
 
@@ -344,12 +346,15 @@ async def test_apply_rereads_archive_after_waiting_for_resolver_lock():
         with pytest.raises(RuntimeError, match="candidate set changed after review"):
             await apply_task
         apply_task = None
-        assert await db.scalar(
-            f"""
+        assert (
+            await db.scalar(
+                f"""
             SELECT count(*) FROM {probe_schema}.address_alias_v1
             WHERE revoked_at IS NULL;
             """
-        ) == 0
+            )
+            == 0
+        )
     finally:
         await _cleanup_apply_race(
             connection,
@@ -357,10 +362,6 @@ async def test_apply_rereads_archive_after_waiting_for_resolver_lock():
             transaction,
             apply_task,
         )
-
-
-
-
 
 
 _PARTD_FIELD_MAP = {

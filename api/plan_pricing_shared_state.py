@@ -4,15 +4,60 @@
 import numpy as np
 from sqlalchemy import text
 
+from api import plan_pricing_projection_contract as contract
 from api.address_score_filter import parse_min_address_score
+from api.network_address_scope import (
+    current_network_address_scope,
+    scoped_address_parameters,
+    scoped_address_relation_sql,
+)
+from api.npi_address_score_helpers import _projection_facility_ownership_guard_sql
 from api.plan_pricing_projection_contract import FACTOR_CONTRACT, PlanPricingProjectionUnavailable
-from api.plan_pricing_projection_source import projection_provider_rows_for_npis
+from api.plan_pricing_projection_source import _pricing_address_relations, projection_provider_rows_for_npis
 from api.plan_pricing_projection_v3_provider_cells import _normalized_taxonomy_codes, _state_fragment
 from api.plan_pricing_shared_providers import _binding_members, _contains, shared_eligibility, shared_geo_search
 
 _CHUNK = 4096
 # Chunks one page reads before it stops short, its cursor at the scan position (large state and plan, little overlap).
 MAX_PAGE_CHUNKS = 64
+_COL_PROBE_SQL = text(
+    "SELECT array_agg(attname::text) FROM pg_catalog.pg_attribute "
+    "WHERE attrelid = to_regclass(:table_ref) AND attnum > 0 AND NOT attisdropped"
+)
+
+
+async def _table_column_set(session, table_ref: str) -> set[str]:
+    """Return physical column names for table_ref, or an empty set when absent or mocked."""
+    cols = await session.scalar(_COL_PROBE_SQL, {"table_ref": table_ref})
+    return set(cols) if isinstance(cols, (list, tuple, set, frozenset)) else set()
+
+
+async def _state_walk_ownership_guard(session, search) -> str:
+    """Reject overlapping facility_anchor rows on Layout 8 shared geo search before pagination."""
+    if getattr(search, "has_facility_ownership", False) or not hasattr(session, "scalar"):
+        return ""
+    if "location_key" not in await _table_column_set(session, search.table_sql):
+        return ""
+    is_scoped = current_network_address_scope() is not None
+    address_relation, _own_rel, probe_relation, scope = _pricing_address_relations(use_scoped=is_scoped)
+    pinned_cols = getattr(scope.manifest, "address_columns", None) if scope is not None else None
+    col_set = set(pinned_cols) if pinned_cols else await _table_column_set(session, probe_relation)
+    if "entity_type" not in col_set:
+        return ""
+    has_inferred_npi = "inferred_npi" in col_set
+    if scope is not None and scope.legacy_checksums is None:
+        proj_cols = (
+            ("npi", "inferred_npi", "address_key", "entity_type", "type", "location_key")
+            if has_inferred_npi
+            else ("npi", "address_key", "entity_type", "type", "location_key")
+        )
+        own_relation = scoped_address_relation_sql(
+            f"{contract.SCHEMA}.entity_address_unified", location_lookup=True, columns=proj_cols
+        )
+    else:
+        own_relation = address_relation
+    guard = _projection_facility_ownership_guard_sql("a", own_relation, has_inferred_npi=has_inferred_npi)
+    return f" AND {guard}"
 
 
 def _members_after(member_arrays, position, count):
@@ -38,20 +83,26 @@ class _StateWalk:
         self.state = state
         self.floor = parse_min_address_score(args)
         self.eligibility, self.parameter_by_name = shared_eligibility(args)
+        self.ownership_guard: str | None = None
 
     async def npis(self, *, after=None, among=None, limit=None):
         """Eligible state NPIs above `after` (the first `limit`), or those among the given member NPIs."""
+        if self.ownership_guard is None:
+            self.ownership_guard = await _state_walk_ownership_guard(self.session, self.search)
         bound = "a.npi > :after" if among is None else "a.npi = ANY(CAST(:among AS bigint[]))"
+        params_by_name = {
+            **self.parameter_by_name,
+            "state": self.state,
+            **({"after": after} if among is None else {"among": among.tolist()}),
+            **({"limit": limit} if limit else {}),
+        }
+        if self.ownership_guard and current_network_address_scope() is not None:
+            params_by_name = scoped_address_parameters(params_by_name)
         result = await self.session.execute(
             text(f"""SELECT DISTINCT a.npi FROM {self.search.table_sql} a
-                      WHERE a.pricing_state = :state AND {bound} AND {self.eligibility}
+                      WHERE a.pricing_state = :state AND {bound} AND {self.eligibility}{self.ownership_guard}
                       ORDER BY a.npi {"LIMIT :limit" if limit else ""}"""),
-            {
-                **self.parameter_by_name,
-                "state": self.state,
-                **({"after": after} if among is None else {"among": among.tolist()}),
-                **({"limit": limit} if limit else {}),
-            },
+            params_by_name,
         )
         return np.asarray(result.scalars().all(), dtype=np.int64)
 

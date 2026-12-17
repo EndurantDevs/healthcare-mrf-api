@@ -728,7 +728,7 @@ async def _seed_missing_rep_reader_fixture(database, schema: str) -> None:
         f"CREATE TABLE {schema}.entity_address_unified ("
         "npi bigint, inferred_npi bigint, address_key uuid, phone_number varchar(15), "
         "telephone_number varchar, type varchar(32), source_count integer, is_primary boolean, "
-        "address_score numeric, first_line varchar, postal_code varchar)"
+        "address_score numeric, first_line varchar, postal_code varchar, entity_type text DEFAULT 'npi')"
     )
 
 

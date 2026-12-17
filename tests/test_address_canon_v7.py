@@ -51,9 +51,9 @@ def _prem_key(
         (("100 Main St#41", ""), ("100 Main St", "#41")),
         (("100 Main St", "Ground Floor"), ("100 Main St", "Fl G")),
         (("100 Main St", "Gnd Flr"), ("100 Main St", "Fl G")),
-        # PMB removal on line 1 and line 2
-        (("100 Main St PMB 204", ""), ("100 Main St", "")),
-        (("100 Main St Ste 110 PMB 204", ""), ("100 Main St", "Ste 110")),
+        # PMB preserved on line 1 and line 2 under V9 (normalized with or without #)
+        (("100 Main St PMB 204", ""), ("100 Main St", "PMB #204")),
+        (("100 Main St Ste 110 PMB 204", ""), ("100 Main St", "Ste 110 PMB 204")),
         # Latin-1 diacritics, Unicode dashes/quotes, route alias RT
         (("500 N La Cañada Dr", ""), ("500 N La Canada Dr", "")),
         (("100 Main St – Ste 200", ""), ("100 Main St - Ste 200", "")),
@@ -147,8 +147,8 @@ def test_canon_v7_city_norm_folds_diacritics():
     assert canon.city_norm("San José") == "sanjose"
 
 
-def test_network_capture_contract_recaptures_all_sources_under_v8():
-    assert canon.CURRENT_ADDRESS_CANON_RULESET_VERSION == 8
+def test_network_capture_contract_recaptures_all_sources_under_v9():
+    assert canon.CURRENT_ADDRESS_CANON_RULESET_VERSION == 9
     assert network_fhir_typed_contract.KEPT_ADDRESS_RULESET_SOURCE_IDS == frozenset()
 
 
@@ -338,7 +338,7 @@ async def test_replay_compound_units_migration_verifies_sql_functions_in_postgre
         (("100 Main St, 2nd Floor East Wing Suite 208", ""), ("100 Main St", "Suite 208")),
         (("100 Main St", "5th Flr D Wing"), ("100 Main St", "")),
         (("100 Main St, East Wing", ""), ("100 Main St", "")),
-        (("100 Main St, Room 405", ""), ("100 Main St", "")),
+        (("100 Main St, Room 405", ""), ("100 Main St", "Rm 405")),
         (("100 Main St, Dept 12", ""), ("100 Main St", "")),
         (("100 Main St, Lobby", ""), ("100 Main St", "")),
         (("100 Main St, Basement, Suite 10", ""), ("100 Main St", "Suite 10")),
@@ -348,15 +348,15 @@ async def test_replay_compound_units_migration_verifies_sql_functions_in_postgre
         (("100 Main St, Office 200", ""), ("100 Main St", "Suite 200")),
         (("100 Main St", "Ofc 200"), ("100 Main St", "Ste 200")),
         (("100 Main St, Office", ""), ("100 Main St", "")),
-        # Container (Building/Tower/Pavilion) stripped when paired with tenant unit
-        (("100 Main St, Building A, Suite 200", ""), ("100 Main St", "Suite 200")),
-        (("100 Main St, Building A", "Suite 200"), ("100 Main St", "Suite 200")),
-        (("100 Main St, Suite 200", "Building A"), ("100 Main St", "Suite 200")),
-        (("100 Main St, Tower 1 Apt 1407", ""), ("100 Main St", "Apt 1407")),
-        (("100 Main St, Pavilion B, Suite 300", ""), ("100 Main St", "Suite 300")),
+        # V9 preserves container (Building/Tower/Pavilion) paired with tenant unit in order-independent form
+        (("100 Main St, Building A, Suite 200", ""), ("100 Main St", "Building A, Suite 200")),
+        (("100 Main St, Building A", "Suite 200"), ("100 Main St", "Suite 200, Building A")),
+        (("100 Main St, Suite 200", "Building A"), ("100 Main St, Building A", "Suite 200")),
+        (("100 Main St, Tower 1 Apt 1407", ""), ("100 Main St", "Tower 1, Apt 1407")),
+        (("100 Main St, Pavilion B, Suite 300", ""), ("100 Main St", "Pavilion B, Suite 300")),
         # Standalone container preserved when unpaired with tenant unit
         (("100 Main St, Building A", "Floor 3"), ("100 Main St", "Building A")),
-        # Mail Stop & PMB variants stripped
+        # Mail Stop variants stripped; PMB preserved and normalized under V9
         (("100 Main St, Mail Stop 196", ""), ("100 Main St", "")),
         (("100 Main St, Mailstop 2012", ""), ("100 Main St", "")),
         (("100 Main St, MS 4017", ""), ("100 Main St", "")),
@@ -364,9 +364,9 @@ async def test_replay_compound_units_migration_verifies_sql_functions_in_postgre
         (("100 Main St, Ste 200 MS 40", ""), ("100 Main St", "Suite 200")),
         (("100 Main St, M/S 123", ""), ("100 Main St", "")),
         (("100 Main St, # MS 8414", ""), ("100 Main St", "")),
-        (("100 Main St, PMB # 84", ""), ("100 Main St", "")),
-        (("100 Main St", "PMB 5"), ("100 Main St", "")),
-        (("100 Main St, Ste 320 PMB 236", ""), ("100 Main St", "Suite 320")),
+        (("100 Main St, PMB # 84", ""), ("100 Main St", "PMB 84")),
+        (("100 Main St", "PMB 5"), ("100 Main St PMB #5", "")),
+        (("100 Main St, Ste 320 PMB 236", ""), ("100 Main St", "Suite 320, PMB 236")),
         # Full-line MS highway and PO Box + PMB match inline forms
         (("334-A", "MS 15"), ("334-A MS 15", "")),
         (("PO Box 10200", "PMB 5"), ("PO Box 10200 PMB 5", "")),
@@ -488,6 +488,12 @@ async def test_replay_v8_subpremise_cleanup_migration_verifies_sql_functions_in_
                 )
                 migration.upgrade()
                 assert migration._is_v8_subpremise_cleanup_current(sync_conn, foundation, schema) is True
+                v9_migration = migration._migration_module(
+                    "20261217120000_replay_address_canon_v9_and_evidence_match_v2.py",
+                    "_test_replay_v9_after_v8_cleanup",
+                )
+                v9_migration.upgrade()
+                assert v9_migration._is_v9_replay_current(sync_conn, foundation, schema) is True
 
             await conn.run_sync(_run_upgrade)
         for first_line, second_line, city_name, state_name, postal_code, country_code in V8_REPLAY_PARITY_CASES:
