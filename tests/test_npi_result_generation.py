@@ -203,6 +203,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261216220000_restore_ptg_code_uniqueness_and_graph_lookup",
     "20261216230000_provider_quality_v3_inputs",
     "20261217120000_provider_quality_v31_calibration_and_partial_idx",
+    "20261217130000_hospital_pricing_analytics_summary",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",

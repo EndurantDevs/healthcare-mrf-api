@@ -13,6 +13,7 @@ from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
 
 from api.address_source_filter import parse_min_address_sources
+from api.control_auth import require_registry_auth
 from api.hospital_price_payer_plans import read_hospital_payer_plan_page
 from api.hospital_price_request import validate_hospital_payer_plan_query, validate_hospital_price_plan
 from api.hospital_price_serving import (
@@ -26,6 +27,19 @@ from api.hospital_price_serving import (
     validate_hospital_price_query,
 )
 from api.hospital_price_status import list_hospital_price_status_page
+from api.hospital_pricing_analytics_serving import (
+    clear_hospital_pricing_analytics_cache,
+    read_pricing_report_with_epoch,
+    read_procedure_summary_with_epoch,
+    validate_procedure_analytics_query,
+)
+from process.hospital_pricing_analytics import (
+    REPORT_BENCHMARKS_KEY,
+    REPORT_METRO_DISPERSION_KEY,
+    REPORT_RATE_QUALITY_KEY,
+    refresh_hospital_pricing_analytics,
+)
+from process.hospital_pricing_quality import DEFAULT_MAX_FACT_BLOCKS_PER_VERSION
 
 blueprint = Blueprint(
     "hospital_prices",
@@ -38,6 +52,10 @@ _QUERY_FIELDS = frozenset(
 )
 _FACILITY_QUERY_FIELDS = frozenset({"q", "published", "cursor", "limit", "include_metadata", "min_address_sources"})
 _PAYER_PLAN_QUERY_FIELDS = frozenset({"version_id", "cursor", "limit"})
+_ANALYTICS_PROCEDURE_QUERY_FIELDS = frozenset({"code_type", "code", "state"})
+_ANALYTICS_REFRESH_BODY_FIELDS = frozenset({"max_fact_blocks_per_version", "extra_top_claims_codes"})
+_MAX_REFRESH_FACT_BLOCKS = 1024
+_MAX_REFRESH_EXTRA_CODES = 500
 _FACILITY_CURSOR_PATTERN = re.compile(r"hospital-[0-9]{6}\Z")
 _FACILITY_LIMIT_PATTERN = re.compile(r"[1-9][0-9]{0,2}\Z")
 _MAX_FACILITY_LIMIT = 200
@@ -233,5 +251,141 @@ async def get_hospital_payer_plans(request: Any, hospital_id: str):
     try:
         query = validate_hospital_payer_plan_query(hospital_id, **_query_values(request, _PAYER_PLAN_QUERY_FIELDS))
         return _json_response(await read_hospital_payer_plan_page(_get_session(request), query), status=200)
+    except Exception as failure:
+        return _failure_response(failure)
+
+
+def _analytics_json_response(
+    document_by_field: dict[str, Any],
+    *,
+    status: int = 200,
+    cache_control: str,
+    analytics_epoch: str | None = None,
+):
+    headers_by_name = {"Cache-Control": cache_control}
+    if document_by_field.get("materialized") is True and analytics_epoch and analytics_epoch != "unmaterialized":
+        headers_by_name["X-HealthPorta-Analytics-Epoch"] = analytics_epoch
+    return response.raw(
+        orjson.dumps(document_by_field),
+        status=status,
+        headers=headers_by_name,
+        content_type="application/json",
+    )
+
+
+def _analytics_cache_header(document_by_field: dict[str, Any]) -> str:
+    max_age = 60 if document_by_field.get("materialized") is True else 15
+    return f"public, max-age={max_age}"
+
+
+def _parse_refresh_options(request: Any) -> tuple[int, int]:
+    raw_body = getattr(request, "body", b"") or b""
+    if not raw_body:
+        return DEFAULT_MAX_FACT_BLOCKS_PER_VERSION, 0
+    try:
+        parsed_by_field = orjson.loads(raw_body)
+    except Exception:
+        raise HospitalPriceInvalidRequestError("hospital pricing analytics refresh body is invalid") from None
+    if type(parsed_by_field) is not dict or not set(parsed_by_field).issubset(_ANALYTICS_REFRESH_BODY_FIELDS):
+        raise HospitalPriceInvalidRequestError("hospital pricing analytics refresh body is invalid")
+    max_blocks = parsed_by_field.get("max_fact_blocks_per_version", DEFAULT_MAX_FACT_BLOCKS_PER_VERSION)
+    extra_codes = parsed_by_field.get("extra_top_claims_codes", 0)
+    if (
+        type(max_blocks) is not int
+        or not 0 <= max_blocks <= _MAX_REFRESH_FACT_BLOCKS
+        or type(extra_codes) is not int
+        or not 0 <= extra_codes <= _MAX_REFRESH_EXTRA_CODES
+    ):
+        raise HospitalPriceInvalidRequestError("hospital pricing analytics refresh options are invalid")
+    return max_blocks, extra_codes
+
+
+@blueprint.get("/analytics/benchmarks", name="hospital_prices.analytics_benchmarks")
+async def get_hospital_pricing_benchmarks(request: Any):
+    """Return precomputed national and state hospital pricing benchmarks."""
+
+    try:
+        _query_values(request, frozenset())
+        report_by_field, analytics_epoch = await read_pricing_report_with_epoch(
+            _get_session(request), REPORT_BENCHMARKS_KEY
+        )
+        return _analytics_json_response(
+            report_by_field,
+            cache_control=_analytics_cache_header(report_by_field),
+            analytics_epoch=analytics_epoch,
+        )
+    except Exception as failure:
+        return _failure_response(failure)
+
+
+@blueprint.get("/analytics/metro-dispersion", name="hospital_prices.analytics_metro_dispersion")
+async def get_hospital_pricing_metro_dispersion(request: Any):
+    """Return precomputed within-metro hospital cash-price dispersion across Top 25 CBSAs."""
+
+    try:
+        _query_values(request, frozenset())
+        report_by_field, analytics_epoch = await read_pricing_report_with_epoch(
+            _get_session(request), REPORT_METRO_DISPERSION_KEY
+        )
+        return _analytics_json_response(
+            report_by_field,
+            cache_control=_analytics_cache_header(report_by_field),
+            analytics_epoch=analytics_epoch,
+        )
+    except Exception as failure:
+        return _failure_response(failure)
+
+
+@blueprint.get("/analytics/rate-quality", name="hospital_prices.analytics_rate_quality")
+async def get_hospital_pricing_rate_quality(request: Any):
+    """Return precomputed population-weighted hospital negotiated rate quality metrics."""
+
+    try:
+        _query_values(request, frozenset())
+        report_by_field, analytics_epoch = await read_pricing_report_with_epoch(
+            _get_session(request), REPORT_RATE_QUALITY_KEY
+        )
+        return _analytics_json_response(
+            report_by_field,
+            cache_control=_analytics_cache_header(report_by_field),
+            analytics_epoch=analytics_epoch,
+        )
+    except Exception as failure:
+        return _failure_response(failure)
+
+
+@blueprint.get("/analytics/procedures", name="hospital_prices.analytics_procedures")
+async def get_hospital_pricing_procedure_summary(request: Any):
+    """Return precomputed national and optional state hospital price distributions for one code."""
+
+    try:
+        query = validate_procedure_analytics_query(_query_values(request, _ANALYTICS_PROCEDURE_QUERY_FIELDS))
+        summary_by_field, analytics_epoch = await read_procedure_summary_with_epoch(_get_session(request), query)
+        return _analytics_json_response(
+            summary_by_field,
+            cache_control=_analytics_cache_header(summary_by_field),
+            analytics_epoch=analytics_epoch,
+        )
+    except Exception as failure:
+        return _failure_response(failure)
+
+
+@blueprint.post("/analytics/refresh", name="hospital_prices.analytics_refresh")
+async def refresh_hospital_pricing_analytics_endpoint(request: Any):
+    """Recompute and persist all pre-aggregated hospital pricing analytics summaries."""
+
+    require_registry_auth(request)
+    try:
+        _query_values(request, frozenset())
+        max_blocks, extra_codes = _parse_refresh_options(request)
+        session = _get_session(request)
+        receipt_by_field = await refresh_hospital_pricing_analytics(
+            session,
+            max_fact_blocks_per_version=max_blocks,
+            extra_top_claims_codes=extra_codes,
+        )
+        await session.commit()
+        clear_hospital_pricing_analytics_cache()
+        return _analytics_json_response(receipt_by_field, status=200, cache_control=HOSPITAL_PRICE_CACHE_CONTROL)
     except Exception as failure:
         return _failure_response(failure)

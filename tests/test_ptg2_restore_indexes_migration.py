@@ -186,7 +186,7 @@ def test_restore_migration_is_single_alembic_head() -> None:
     """Confirm the restoration migration is the sole Alembic head revision."""
     script_dir = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
     migration = _load_migration("ptg_restore_head_check")
-    assert script_dir.get_heads() == ["20261217120000_provider_quality_v31_calibration_and_partial_idx"]
+    assert script_dir.get_heads() == ["20261217130000_hospital_pricing_analytics_summary"]
     assert migration.revision == "20261216220000_restore_ptg_code_uniqueness_and_graph_lookup"
 
 

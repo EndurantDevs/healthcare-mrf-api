@@ -184,6 +184,7 @@ def _baseline_raw_inputs() -> dict[str, object]:
         "rx_rollup": json.dumps([90, "mrf.pricing_provider_prescription"]),
         "fhir_formulary": json.dumps([["src-1", "ds-1", 1, "2026-01-07T00:00:00.000000Z"]]),
         "hospital_prices": json.dumps([5, "15", "2026-01-08T00:00:00.000000Z"]),
+        "hospital_pricing_analytics": json.dumps([3, "2026-01-08T01:00:00.000000Z"]),
         "partd_snapshot": json.dumps([["partd-1", "active", "2026-01-09T00:00:00.000000"]]),
         "license_snapshot": json.dumps([["lic-1", "active", "2026-01-10T00:00:00.000000"]]),
         "code_sets_gen": json.dumps(gen_fields),
@@ -238,6 +239,9 @@ def test_compute_domain_epochs_deterministic_and_propagates():
         "quality": {"import_run": json.dumps({"provider-quality": ["run-q2", "2026-02-01T00:00:00.000000"]})},
         "fhir_formulary": {"fhir_formulary": json.dumps([["src-1", "ds-2", 2, "2026-02-01T00:00:00.000000Z"]])},
         "hospital_prices": {"hospital_prices": json.dumps([5, "16", "2026-02-01T00:00:00.000000Z"])},
+        "hospital_pricing_analytics": {
+            "hospital_pricing_analytics": json.dumps([3, "2026-02-01T01:00:00.000000Z"]),
+        },
         "pharmacies": {"partd_snapshot": json.dumps([["partd-2", "active", "2026-02-01T00:00:00.000000"]])},
         "codes": {"ms_drg_gen": json.dumps([_UUID_A, 2, _UUID_B, 2, "2026-02-01T00:00:00.000000Z"])},
     }

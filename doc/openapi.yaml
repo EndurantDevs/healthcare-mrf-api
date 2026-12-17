@@ -3298,6 +3298,208 @@ paths:
           description: Cursor is stale because the current version changed
         '503':
           description: Packed serving evidence is unavailable or invalid
+  /hospital-prices/analytics/benchmarks:
+    get:
+      operationId: getHospitalPricingBenchmarks
+      summary: Precomputed national and state hospital pricing benchmarks
+      description: |
+        Returns the pre-aggregated national and state benchmark report across curated
+        shoppable procedures via an O(1) summary lookup. Returns a `materialized: false`
+        skeleton when analytics summaries have not been materialized yet.
+      responses:
+        '200':
+          description: Precomputed hospital pricing benchmark summary
+          headers:
+            X-HealthPorta-Analytics-Epoch:
+              required: false
+              description: Serving epoch digest of the `hospital_pricing_analytics` domain when materialized.
+              schema:
+                type: string
+                pattern: '^[0-9a-f]{16}$'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPricingBenchmarksResponse'
+        '400':
+          description: Unexpected query parameters supplied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+        '503':
+          description: Hospital pricing analytics serving is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+  /hospital-prices/analytics/metro-dispersion:
+    get:
+      operationId: getHospitalPricingMetroDispersion
+      summary: Precomputed within-metro hospital cash-price dispersion across Top 25 CBSAs
+      description: |
+        Returns the pre-aggregated within-metro cash-price dispersion report across
+        the 25 largest U.S. OMB metropolitan statistical areas.
+      responses:
+        '200':
+          description: Precomputed metro hospital cash-price dispersion summary
+          headers:
+            X-HealthPorta-Analytics-Epoch:
+              required: false
+              description: Serving epoch digest of the `hospital_pricing_analytics` domain when materialized.
+              schema:
+                type: string
+                pattern: '^[0-9a-f]{16}$'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPricingMetroDispersionResponse'
+        '400':
+          description: Unexpected query parameters supplied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+        '503':
+          description: Hospital pricing analytics serving is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+  /hospital-prices/analytics/rate-quality:
+    get:
+      operationId: getHospitalPricingRateQuality
+      summary: Precomputed population-weighted hospital negotiated rate quality audit
+      description: |
+        Returns the pre-aggregated negotiated-rate data quality, CMS v3 field adoption,
+        pricing methodology breakdown, format comparison, and 51-state quality scores.
+      responses:
+        '200':
+          description: Precomputed hospital negotiated rate quality report
+          headers:
+            X-HealthPorta-Analytics-Epoch:
+              required: false
+              description: Serving epoch digest of the `hospital_pricing_analytics` domain when materialized.
+              schema:
+                type: string
+                pattern: '^[0-9a-f]{16}$'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPricingRateQualityResponse'
+        '400':
+          description: Unexpected query parameters supplied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+        '503':
+          description: Hospital pricing analytics serving is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+  /hospital-prices/analytics/procedures:
+    get:
+      operationId: getHospitalPricingProcedureSummary
+      summary: Precomputed national and optional state hospital price distributions for one code
+      description: |
+        Reads pre-aggregated national (`US`) and optional state-level hospital standard
+        charge distributions for a single CPT or HCPCS procedure code.
+      parameters:
+        - name: code_type
+          in: query
+          required: false
+          description: Billing code system (`CPT` or `HCPCS`). Defaults to `CPT`.
+          schema:
+            type: string
+            enum: [CPT, HCPCS]
+            default: CPT
+        - name: code
+          in: query
+          required: true
+          description: Exact CPT or HCPCS code (`4` to `10` uppercase alphanumeric or hyphen characters).
+          schema:
+            type: string
+            pattern: '^[A-Z0-9-]{4,10}$'
+        - name: state
+          in: query
+          required: false
+          description: Optional 2-letter U.S. state or DC abbreviation for state-scoped benchmarks.
+          schema:
+            type: string
+            pattern: '^[A-Z]{2}$'
+      responses:
+        '200':
+          description: Precomputed national and optional state procedure price summary
+          headers:
+            X-HealthPorta-Analytics-Epoch:
+              required: false
+              description: Serving epoch digest of the `hospital_pricing_analytics` domain when materialized.
+              schema:
+                type: string
+                pattern: '^[0-9a-f]{16}$'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPricingProcedureSummaryResponse'
+        '400':
+          description: Invalid or unknown query parameters supplied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+        '503':
+          description: Hospital pricing analytics serving is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+  /hospital-prices/analytics/refresh:
+    post:
+      operationId: refreshHospitalPricingAnalytics
+      summary: Recompute and persist pre-aggregated hospital pricing analytics summaries
+      security:
+        - RegistryControlBearer: []
+        - RegistryControlHeader: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                max_fact_blocks_per_version:
+                  type: integer
+                  minimum: 0
+                  maximum: 1024
+                  default: 8
+                extra_top_claims_codes:
+                  type: integer
+                  minimum: 0
+                  maximum: 500
+                  default: 0
+      responses:
+        '200':
+          description: Recomputed and persisted hospital pricing analytics summaries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPricingAnalyticsRefreshResponse'
+        '400':
+          description: Invalid refresh options supplied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+        '403':
+          $ref: '#/components/responses/RegistryControlDenied'
+        '503':
+          description: Hospital pricing analytics refresh failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
   /nucc/:
     get:
       operationId: getNucc
@@ -16113,6 +16315,7 @@ components:
             - site_intelligence
             - fhir_formulary
             - hospital_prices
+            - hospital_pricing_analytics
             - pharmacies
             - geo
             - codes
@@ -16148,6 +16351,9 @@ components:
               type: string
               pattern: '^[0-9a-f]{16}$'
             hospital_prices:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            hospital_pricing_analytics:
               type: string
               pattern: '^[0-9a-f]{16}$'
             pharmacies:
@@ -17505,6 +17711,705 @@ components:
         - claims
         - freshness
       additionalProperties: false
+    HospitalPriceErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - hospital_price_invalid_request
+                - hospital_price_not_found
+                - hospital_price_cursor_stale
+                - hospital_price_serving_unavailable
+            message:
+              type: string
+    HospitalPricingProcedureScopeSummary:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required:
+        - scope_code
+        - hospitals_priced
+        - gross_median
+        - gross_p10
+        - gross_p90
+        - cash_median
+        - cash_p10
+        - cash_p90
+        - min_negotiated_median
+        - max_negotiated_median
+        - cash_beats_max_share
+        - gross_to_cash_ratio
+      properties:
+        scope_code:
+          type: string
+        hospitals_priced:
+          type: integer
+          minimum: 0
+        gross_median:
+          type: number
+          nullable: true
+        gross_p10:
+          type: number
+          nullable: true
+        gross_p90:
+          type: number
+          nullable: true
+        cash_median:
+          type: number
+          nullable: true
+        cash_p10:
+          type: number
+          nullable: true
+        cash_p90:
+          type: number
+          nullable: true
+        min_negotiated_median:
+          type: number
+          nullable: true
+        max_negotiated_median:
+          type: number
+          nullable: true
+        cash_beats_max_share:
+          type: number
+          nullable: true
+        gross_to_cash_ratio:
+          type: number
+          nullable: true
+    HospitalPricingProcedureSummaryResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - schema_version
+        - materialized
+        - available
+        - code_type
+        - code
+        - source_epoch
+        - computed_at
+        - national
+        - state
+      properties:
+        schema_version:
+          type: integer
+        materialized:
+          type: boolean
+        available:
+          type: boolean
+        code_type:
+          type: string
+          enum: [CPT, HCPCS]
+        code:
+          type: string
+        source_epoch:
+          type: string
+        computed_at:
+          type: string
+          format: date-time
+          nullable: true
+        national:
+          $ref: '#/components/schemas/HospitalPricingProcedureScopeSummary'
+        state:
+          $ref: '#/components/schemas/HospitalPricingProcedureScopeSummary'
+    HospitalPricingBenchmarksResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - schema_version
+        - materialized
+        - source_epoch
+        - computed_at
+        - summary
+        - procedures
+        - states
+        - state_by_procedure
+      properties:
+        schema_version:
+          type: integer
+        materialized:
+          type: boolean
+        source_epoch:
+          type: string
+        computed_at:
+          type: string
+          format: date-time
+          nullable: true
+        summary:
+          type: object
+          additionalProperties: false
+          required:
+            - hospitals_evaluated
+            - states_covered
+            - procedures_benchmarked
+            - total_observations
+            - median_gross_to_cash_markup
+            - overall_cash_beats_max_share
+            - max_p90_to_p10_spread
+            - max_spread_cpt
+          properties:
+            hospitals_evaluated:
+              type: integer
+              minimum: 0
+            states_covered:
+              type: integer
+              minimum: 0
+            procedures_benchmarked:
+              type: integer
+              minimum: 0
+            total_observations:
+              type: integer
+              minimum: 0
+            median_gross_to_cash_markup:
+              type: number
+              nullable: true
+            overall_cash_beats_max_share:
+              type: number
+              nullable: true
+            max_p90_to_p10_spread:
+              type: number
+              nullable: true
+            max_spread_cpt:
+              type: string
+              nullable: true
+        procedures:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - code_type
+              - code
+              - name
+              - category
+              - hospitals_priced
+              - states_covered
+              - gross_median
+              - cash_median
+              - cash_p10
+              - cash_p90
+              - p90_to_p10_spread
+              - min_negotiated_median
+              - max_negotiated_median
+              - gross_to_cash_ratio
+              - cash_beats_max_share
+            properties:
+              code_type:
+                type: string
+              code:
+                type: string
+              name:
+                type: string
+              category:
+                type: string
+              hospitals_priced:
+                type: integer
+              states_covered:
+                type: integer
+              gross_median:
+                type: number
+                nullable: true
+              cash_median:
+                type: number
+                nullable: true
+              cash_p10:
+                type: number
+                nullable: true
+              cash_p90:
+                type: number
+                nullable: true
+              p90_to_p10_spread:
+                type: number
+                nullable: true
+              min_negotiated_median:
+                type: number
+                nullable: true
+              max_negotiated_median:
+                type: number
+                nullable: true
+              gross_to_cash_ratio:
+                type: number
+                nullable: true
+              cash_beats_max_share:
+                type: number
+                nullable: true
+        states:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - state
+              - hospitals_priced
+              - procedures_covered
+              - observations
+              - cash_price_index
+              - median_gross_to_cash_ratio
+              - cash_beats_max_share
+              - brain_mri_cash
+              - ed_level4_cash
+              - colonoscopy_cash
+            properties:
+              state:
+                type: string
+              hospitals_priced:
+                type: integer
+              procedures_covered:
+                type: integer
+              observations:
+                type: integer
+              cash_price_index:
+                type: number
+                nullable: true
+              median_gross_to_cash_ratio:
+                type: number
+                nullable: true
+              cash_beats_max_share:
+                type: number
+                nullable: true
+              brain_mri_cash:
+                type: number
+                nullable: true
+              ed_level4_cash:
+                type: number
+                nullable: true
+              colonoscopy_cash:
+                type: number
+                nullable: true
+        state_by_procedure:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              additionalProperties: false
+              required:
+                - state
+                - hospitals_priced
+                - cash_median
+                - min_negotiated_median
+                - max_negotiated_median
+              properties:
+                state:
+                  type: string
+                hospitals_priced:
+                  type: integer
+                cash_median:
+                  type: number
+                  nullable: true
+                min_negotiated_median:
+                  type: number
+                  nullable: true
+                max_negotiated_median:
+                  type: number
+                  nullable: true
+    HospitalPricingMetroDispersionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - schema_version
+        - materialized
+        - source_epoch
+        - computed_at
+        - summary
+        - metros
+        - metro_procedures
+      properties:
+        schema_version:
+          type: integer
+        materialized:
+          type: boolean
+        source_epoch:
+          type: string
+        computed_at:
+          type: string
+          format: date-time
+          nullable: true
+        summary:
+          type: object
+          additionalProperties: false
+          required:
+            - metros_covered
+            - hospitals_in_metros
+            - procedures_benchmarked
+            - metro_procedure_pairs
+            - median_within_metro_spread
+            - max_within_metro_spread
+            - max_spread_metro
+            - max_spread_cpt
+          properties:
+            metros_covered:
+              type: integer
+            hospitals_in_metros:
+              type: integer
+            procedures_benchmarked:
+              type: integer
+            metro_procedure_pairs:
+              type: integer
+            median_within_metro_spread:
+              type: number
+              nullable: true
+            max_within_metro_spread:
+              type: number
+              nullable: true
+            max_spread_metro:
+              type: string
+              nullable: true
+            max_spread_cpt:
+              type: string
+              nullable: true
+        metros:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - cbsa_code
+              - metro_name
+              - short_name
+              - primary_state
+              - states
+              - hospitals_priced
+              - procedures_covered
+              - median_p90_to_p10_spread
+              - max_p90_to_p10_spread
+              - max_spread_cpt
+              - composite_cash_index
+              - brain_mri_p10
+              - brain_mri_median
+              - brain_mri_p90
+              - brain_mri_spread
+            properties:
+              cbsa_code:
+                type: string
+              metro_name:
+                type: string
+              short_name:
+                type: string
+              primary_state:
+                type: string
+              states:
+                type: array
+                items:
+                  type: string
+              hospitals_priced:
+                type: integer
+              procedures_covered:
+                type: integer
+              median_p90_to_p10_spread:
+                type: number
+                nullable: true
+              max_p90_to_p10_spread:
+                type: number
+                nullable: true
+              max_spread_cpt:
+                type: string
+                nullable: true
+              composite_cash_index:
+                type: number
+                nullable: true
+              brain_mri_p10:
+                type: number
+                nullable: true
+              brain_mri_median:
+                type: number
+                nullable: true
+              brain_mri_p90:
+                type: number
+                nullable: true
+              brain_mri_spread:
+                type: number
+                nullable: true
+        metro_procedures:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - cbsa_code
+              - metro_name
+              - primary_state
+              - code_type
+              - code
+              - name
+              - category
+              - hospitals_priced
+              - cash_p10
+              - cash_median
+              - cash_p90
+              - p90_to_p10_spread
+              - gross_median
+              - min_negotiated_median
+              - max_negotiated_median
+            properties:
+              cbsa_code:
+                type: string
+              metro_name:
+                type: string
+              primary_state:
+                type: string
+              code_type:
+                type: string
+              code:
+                type: string
+              name:
+                type: string
+              category:
+                type: string
+              hospitals_priced:
+                type: integer
+              cash_p10:
+                type: number
+                nullable: true
+              cash_median:
+                type: number
+                nullable: true
+              cash_p90:
+                type: number
+                nullable: true
+              p90_to_p10_spread:
+                type: number
+                nullable: true
+              gross_median:
+                type: number
+                nullable: true
+              min_negotiated_median:
+                type: number
+                nullable: true
+              max_negotiated_median:
+                type: number
+                nullable: true
+    HospitalPricingRateQualityResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - schema_version
+        - materialized
+        - source_epoch
+        - computed_at
+        - sampling
+        - summary
+        - methodologies
+        - by_format
+        - states
+      properties:
+        schema_version:
+          type: integer
+        materialized:
+          type: boolean
+        source_epoch:
+          type: string
+        computed_at:
+          type: string
+          format: date-time
+          nullable: true
+        sampling:
+          type: object
+          additionalProperties: false
+          required:
+            - mode
+            - versions_audited
+            - versions_total
+            - fact_rows_audited
+            - total_negotiated_rates
+            - max_blocks_per_version
+          properties:
+            mode:
+              type: string
+            versions_audited:
+              type: integer
+            versions_total:
+              type: integer
+            fact_rows_audited:
+              type: integer
+            total_negotiated_rates:
+              type: integer
+            max_blocks_per_version:
+              type: integer
+        summary:
+          type: object
+          additionalProperties: false
+          required:
+            - hospitals_published
+            - total_negotiated_rates
+            - actionable_dollar_share
+            - percentage_only_share
+            - algorithm_only_share
+            - other_or_unpriced_share
+            - plan_missing_share
+            - estimated_amount_share
+            - non_dollar_with_estimate_share
+            - cms_v3_median_share
+            - cms_v3_percentile_share
+            - cms_v3_allowed_count_share
+          properties:
+            hospitals_published:
+              type: integer
+            total_negotiated_rates:
+              type: integer
+            actionable_dollar_share:
+              type: number
+              nullable: true
+            percentage_only_share:
+              type: number
+              nullable: true
+            algorithm_only_share:
+              type: number
+              nullable: true
+            other_or_unpriced_share:
+              type: number
+              nullable: true
+            plan_missing_share:
+              type: number
+              nullable: true
+            estimated_amount_share:
+              type: number
+              nullable: true
+            non_dollar_with_estimate_share:
+              type: number
+              nullable: true
+            cms_v3_median_share:
+              type: number
+              nullable: true
+            cms_v3_percentile_share:
+              type: number
+              nullable: true
+            cms_v3_allowed_count_share:
+              type: number
+              nullable: true
+        methodologies:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - methodology
+              - estimated_rate_count
+              - share
+              - has_dollar_share
+              - has_percentage_share
+              - has_algorithm_share
+              - has_estimated_amount_share
+              - plan_missing_share
+            properties:
+              methodology:
+                type: string
+              estimated_rate_count:
+                type: integer
+              share:
+                type: number
+              has_dollar_share:
+                type: number
+              has_percentage_share:
+                type: number
+              has_algorithm_share:
+                type: number
+              has_estimated_amount_share:
+                type: number
+              plan_missing_share:
+                type: number
+        by_format:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - source_format
+              - hospitals
+              - total_negotiated_rates
+              - actionable_dollar_share
+              - plan_missing_share
+              - cms_v3_percentile_share
+            properties:
+              source_format:
+                type: string
+              hospitals:
+                type: integer
+              total_negotiated_rates:
+                type: integer
+              actionable_dollar_share:
+                type: number
+                nullable: true
+              plan_missing_share:
+                type: number
+                nullable: true
+              cms_v3_percentile_share:
+                type: number
+                nullable: true
+        states:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - state
+              - hospitals
+              - total_negotiated_rates
+              - actionable_dollar_share
+              - percentage_only_share
+              - algorithm_only_share
+              - plan_missing_share
+              - estimated_amount_share
+              - cms_v3_percentile_share
+              - quality_score
+            properties:
+              state:
+                type: string
+              hospitals:
+                type: integer
+              total_negotiated_rates:
+                type: integer
+              actionable_dollar_share:
+                type: number
+                nullable: true
+              percentage_only_share:
+                type: number
+                nullable: true
+              algorithm_only_share:
+                type: number
+                nullable: true
+              plan_missing_share:
+                type: number
+                nullable: true
+              estimated_amount_share:
+                type: number
+                nullable: true
+              cms_v3_percentile_share:
+                type: number
+                nullable: true
+              quality_score:
+                type: number
+                nullable: true
+    HospitalPricingAnalyticsRefreshResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - source_epoch
+        - computed_at
+        - reports_updated
+        - procedure_rows_updated
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        source_epoch:
+          type: string
+        computed_at:
+          type: string
+          format: date-time
+        reports_updated:
+          type: integer
+          minimum: 0
+        procedure_rows_updated:
+          type: integer
+          minimum: 0
     ImporterStats:
       type: object
       properties:
