@@ -81,6 +81,20 @@ async def test_provider_split_empty_input_is_explicit(tmp_path, capsys):
 
 
 @pytest.mark.asyncio
+async def test_provider_partition_reads_accented_text_exactly(tmp_path, monkeypatch):
+    """Accented names in a file longer than one read chunk must not repeat or shift any characters."""
+    csv_lines = ["Prscrbr_NPI,Gnrc_Name,Tot_Clms"]
+    csv_lines.extend(f"{1000000000 + number},Genérico Señor {number:04d},11" for number in range(5000))
+    source_path = tmp_path / "provider.csv"
+    source_path.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(drug_claims, "_native_csv", None)
+
+    await drug_claims._partition_provider_drug_rows(str(source_path), tmp_path, 1, None, test_mode=False)
+
+    assert (tmp_path / "chunk_00000.csv").read_text(encoding="utf-8").splitlines() == csv_lines
+
+
+@pytest.mark.asyncio
 async def test_spending_split_preserves_header_and_boundaries(tmp_path, monkeypatch):
     source_path = tmp_path / "spending.csv"
     source_path.write_bytes(b"Gnrc_Name,Tot_Clms\nGeneric A,1\nGeneric B,2\nGeneric C,3\n")

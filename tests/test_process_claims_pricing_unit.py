@@ -413,6 +413,19 @@ async def test_split_provider_service_chunks_ignores_overflow_fields(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_external_sort_reads_accented_text_exactly(tmp_path):
+    """Accented names in a file longer than one read chunk must not repeat or shift any characters."""
+    csv_lines = ["Rndrng_NPI,Rndrng_Prvdr_Last_Org_Name,HCPCS_Cd"]
+    csv_lines.extend(f"{1000000000 + number},Clínica Señor {number:04d},99213" for number in range(5000))
+    source_path = tmp_path / "provider_service.csv"
+    source_path.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+
+    sorted_path = await claims_pricing._external_sort_csv_by_npi(str(source_path), str(tmp_path))
+
+    assert Path(sorted_path).read_text(encoding="utf-8").splitlines() == csv_lines
+
+
+@pytest.mark.asyncio
 async def test_push_objects_with_retry_retries_deadlock(monkeypatch):
     attempt_count_by_status = {"count": 0}
 
