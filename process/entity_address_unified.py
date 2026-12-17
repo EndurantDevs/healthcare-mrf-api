@@ -7313,7 +7313,6 @@ async def _run_payer_corroboration_phase(
     run_id: str | None,
 ) -> None:
     """Compute building-level cross-payer corroboration and inverse-fanout confidence scores."""
-    del is_address_canon_available
     request = payer_corroboration_phase.PayerCorroborationRequest(
         db_schema=db_schema,
         stage_table=stage_table,
@@ -12211,15 +12210,16 @@ async def process_entity_address_unified_data(ctx, task=None):
             await _apply_evidence_shard(0)
         await preparation_admission.drop_stage(db_schema, evidence_table)
 
-    await _run_payer_corroboration_phase(
-        db_schema,
-        stage_table,
-        available=available_relation_map,
-        is_address_canon_available=is_address_canon_available,
-        affected_group_table=affected_group_table if is_partial_provider_directory_refresh else None,
-        context=context,
-        run_id=run_id,
-    )
+    with named_source_editions.address_editions(editions):
+        await _run_payer_corroboration_phase(
+            db_schema,
+            stage_table,
+            available=available_relation_map,
+            is_address_canon_available=is_address_canon_available,
+            affected_group_table=affected_group_table if is_partial_provider_directory_refresh else None,
+            context=context,
+            run_id=run_id,
+        )
 
     node_id = str(os.getenv("HLTHPRT_IMPORT_NODE_ID") or "").strip() or None
     cached_support_counts = context.get("support_counts")

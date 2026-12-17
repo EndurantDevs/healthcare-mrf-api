@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from db.plan_release_storage import storage_identifier, storage_relation
 from process import address_corroboration_partial as partial_pairs
 from process import address_corroboration_rust_runner as payer_corroboration_rust
 from process import address_corroboration_scoring as payer_corroboration
@@ -18,6 +20,10 @@ from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_ordinary_preparation as ordinary_preparation
 from process import entity_address_preparation_admission as preparation_admission
+from process import provider_directory_generic_source_policy as source_policy
+from process import provider_directory_named_edition as named_source_editions
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,7 @@ class PayerCorroborationRequest:
     affected_group_table: str | None
     context_by_key: dict[str, Any]
     run_id: str | None
+    named_editions: tuple[Any, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +99,7 @@ class _CorroborationAvailability:
     has_hospital_second_line_col: bool
     has_npi_registry_dates: bool
     has_addr_canon_function: bool
+    named_dataset_headers: tuple[payer_corroboration.EndpointDatasetHeader, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -517,6 +525,255 @@ async def _table_readability_flags(
     )
 
 
+def _pointer_table_state_sql() -> str:
+    ptr_rel = storage_relation(named_source_editions.POINTER_SCHEMA, named_source_editions.POINTER_TABLE)
+    ptr_schema_lit = payer_corroboration._sql_literal(named_source_editions.POINTER_SCHEMA)
+    ptr_rel_lit = payer_corroboration._sql_literal(ptr_rel)
+    return (
+        "SELECT CASE "
+        f"WHEN to_regnamespace(format('%I', {ptr_schema_lit})) IS NULL THEN 'missing' "
+        f"WHEN NOT has_schema_privilege(current_user, to_regnamespace(format('%I', {ptr_schema_lit})), 'USAGE') "
+        "THEN 'unreadable' "
+        f"WHEN to_regclass({ptr_rel_lit}) IS NULL THEN 'missing' "
+        f"WHEN has_table_privilege(current_user, to_regclass({ptr_rel_lit}), 'SELECT') THEN 'readable' "
+        "ELSE 'unreadable' END;"
+    )
+
+
+def _edition_attr_exists_sql(attr_name: str) -> str:
+    return (
+        "CASE WHEN to_regnamespace(format('%I', p.schema_name)) IS NULL THEN false "
+        "WHEN NOT has_schema_privilege(current_user, to_regnamespace(format('%I', p.schema_name)), 'USAGE') "
+        "THEN false "
+        "ELSE EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        "WHERE attrelid = to_regclass(format('%I.provider_directory_endpoint_dataset', p.schema_name)) "
+        f"AND attname = '{attr_name}' AND attnum > 0 AND NOT attisdropped) END"
+    )
+
+
+def _edition_pointers_sql() -> str:
+    ptr_rel = storage_relation(named_source_editions.POINTER_SCHEMA, named_source_editions.POINTER_TABLE)
+    return (
+        "SELECT p.endpoint_id, p.dataset_id, p.schema_name, "
+        "CASE WHEN to_regnamespace(format('%I', p.schema_name)) IS NULL THEN 'missing' "
+        "WHEN NOT has_schema_privilege(current_user, to_regnamespace(format('%I', p.schema_name)), 'USAGE') "
+        "THEN 'unreadable' "
+        "WHEN to_regclass(format('%I.provider_directory_endpoint_dataset', p.schema_name)) IS NULL THEN 'missing' "
+        "WHEN has_table_privilege(current_user, to_regclass(format('%I.provider_directory_endpoint_dataset', "
+        "p.schema_name)), 'SELECT') THEN 'readable' "
+        "ELSE 'unreadable' END AS header_state, "
+        f"{_edition_attr_exists_sql('import_run_id')} AS has_import_run "
+        f"FROM {ptr_rel} AS p "
+        "WHERE p.catalog_schema = :catalog_schema "
+        "ORDER BY p.endpoint_id;"
+    )
+
+
+def _header_from_edition(edition: Any, db_schema: str) -> payer_corroboration.EndpointDatasetHeader | None:
+    if isinstance(edition, payer_corroboration.EndpointDatasetHeader):
+        return edition
+    header = getattr(edition, "header", None)
+    if not isinstance(header, dict):
+        return None
+    edition_schema = getattr(edition, "catalog_schema", db_schema)
+    if edition_schema != db_schema:
+        logger.warning(
+            "Skipping named edition for endpoint %s: catalog_schema %r differs from %r",
+            getattr(edition, "endpoint_id", None),
+            edition_schema,
+            db_schema,
+        )
+        return None
+    if (
+        header.get("status") != "published"
+        or header.get("is_current") is not True
+        or header.get("published_at") is None
+        or header.get("superseded_at") is not None
+    ):
+        return None
+    endpoint_id = str(getattr(edition, "endpoint_id", None) or header.get("endpoint_id") or "").strip()
+    if not endpoint_id:
+        return None
+    return payer_corroboration.EndpointDatasetHeader(
+        endpoint_id=endpoint_id,
+        published_at=header["published_at"],
+        acquisition_root_run_id=header.get("acquisition_root_run_id"),
+        import_run_id=header.get("import_run_id"),
+        dataset_id=getattr(edition, "dataset_id", None) or header.get("dataset_id"),
+    )
+
+
+def _extract_edition_headers(
+    editions: Sequence[Any], db_schema: str
+) -> tuple[payer_corroboration.EndpointDatasetHeader, ...]:
+    extracted_headers = [_header_from_edition(edition, db_schema) for edition in editions]
+    return tuple(header for header in extracted_headers if header is not None)
+
+
+async def _read_corrob_scalar(callbacks: PayerCorroborationCallbacks, statement: str, **params: Any) -> Any:
+    if preparation_admission._ADMISSION.get() is not None:
+        return await preparation_admission.read_scalar(callbacks.database, statement, **params)
+    if callable(getattr(callbacks.database, "scalar", None)):
+        return await callbacks.database.scalar(statement, **params)
+    return None
+
+
+async def _read_corrob_all(callbacks: PayerCorroborationCallbacks, statement: str, **params: Any) -> list[Any]:
+    if preparation_admission._ADMISSION.get() is not None:
+        return list(await preparation_admission.read_all(callbacks.database, statement, **params))
+    if callable(getattr(callbacks.database, "all", None)):
+        return list(await callbacks.database.all(statement, **params))
+    return []
+
+
+def _record_as_dict(record: Any, columns: tuple[str, ...]) -> dict[str, Any]:
+    mapping = getattr(record, "_mapping", None)
+    if mapping is not None:
+        return dict(mapping)
+    if isinstance(record, dict):
+        return dict(record)
+    return dict(zip(columns, record, strict=True))
+
+
+def _validated_edition_schema(schema_name: str) -> str:
+    cleaned = str(schema_name or "").strip()
+    if not cleaned or cleaned in {"public", "information_schema"} or cleaned.startswith("pg_"):
+        raise RuntimeError(f"Invalid named edition schema {schema_name!r}")
+    storage_identifier(cleaned)
+    return cleaned
+
+
+def _edition_batch_query(chunk: Sequence[dict[str, Any]], offset: int) -> tuple[str, dict[str, Any]]:
+    branches: list[str] = []
+    params_by_key: dict[str, Any] = {}
+    for idx, pointer in enumerate(chunk):
+        relation = storage_relation(pointer["schema_name"], named_source_editions.HEADER)
+        imp_expr = "import_run_id::text" if pointer["has_import_run"] else "NULL::text"
+        param_key = f"dataset_id_{idx}"
+        params_by_key[param_key] = pointer["dataset_id"]
+        branches.append(
+            f"SELECT {offset + idx} AS _edition_index, "
+            f"endpoint_id::text AS endpoint_id, dataset_id::text AS dataset_id, "
+            f"published_at AS published_at, "
+            f"acquisition_root_run_id::text AS acquisition_root_run_id, "
+            f"{imp_expr} AS import_run_id "
+            f"FROM {relation} "
+            f"WHERE dataset_id = :{param_key} AND status = 'published' "
+            "AND COALESCE(is_current, false) = true AND published_at IS NOT NULL AND superseded_at IS NULL"
+        )
+    return " UNION ALL ".join(branches), params_by_key
+
+
+def _validated_pointer_rows(raw_pointers: Sequence[Any]) -> list[dict[str, Any]]:
+    pointer_cols = ("endpoint_id", "dataset_id", "schema_name", "header_state", "has_import_run")
+    pointers: list[dict[str, Any]] = []
+    for raw_ptr in raw_pointers:
+        ptr = _record_as_dict(raw_ptr, pointer_cols)
+        ptr["schema_name"] = _validated_edition_schema(ptr["schema_name"])
+        if ptr["header_state"] != "readable":
+            raise RuntimeError(
+                f'V10 payer corroboration cannot read named edition "{ptr["schema_name"]}".'
+                f"{named_source_editions.HEADER} for endpoint {ptr['endpoint_id']} (state={ptr['header_state']})."
+            )
+        pointers.append(ptr)
+    return pointers
+
+
+def _validated_discovered_header(
+    ptr: dict[str, Any], hdr: dict[str, Any] | None
+) -> payer_corroboration.EndpointDatasetHeader:
+    if (
+        hdr is None
+        or str(hdr.get("endpoint_id") or "") != str(ptr["endpoint_id"])
+        or str(hdr.get("dataset_id") or "") != str(ptr["dataset_id"])
+    ):
+        raise RuntimeError(
+            f'V10 payer corroboration named edition "{ptr["schema_name"]}".{named_source_editions.HEADER} '
+            f"missing or mismatched published header for endpoint {ptr['endpoint_id']}."
+        )
+    return payer_corroboration.EndpointDatasetHeader(
+        endpoint_id=str(hdr["endpoint_id"]),
+        published_at=hdr["published_at"],
+        acquisition_root_run_id=hdr.get("acquisition_root_run_id"),
+        import_run_id=hdr.get("import_run_id"),
+        dataset_id=hdr.get("dataset_id"),
+    )
+
+
+async def _fetch_discovered_headers(
+    db_schema: str, callbacks: PayerCorroborationCallbacks
+) -> tuple[payer_corroboration.EndpointDatasetHeader, ...]:
+    pointers = _validated_pointer_rows(
+        await _read_corrob_all(callbacks, _edition_pointers_sql(), catalog_schema=db_schema)
+    )
+    header_cols = (
+        "_edition_index",
+        "endpoint_id",
+        "dataset_id",
+        "published_at",
+        "acquisition_root_run_id",
+        "import_run_id",
+    )
+    headers_by_index: dict[int, dict[str, Any]] = {}
+    for offset in range(0, len(pointers), 64):
+        chunk = pointers[offset : offset + 64]
+        query_sql, query_params = _edition_batch_query(chunk, offset)
+        for raw_hdr in await _read_corrob_all(callbacks, query_sql, **query_params):
+            hdr = _record_as_dict(raw_hdr, header_cols)
+            ed_idx = int(hdr["_edition_index"])
+            if ed_idx in headers_by_index:
+                raise RuntimeError(f"Duplicate named edition header for pointer index {ed_idx}")
+            headers_by_index[ed_idx] = hdr
+    return tuple(_validated_discovered_header(ptr, headers_by_index.get(idx)) for idx, ptr in enumerate(pointers))
+
+
+async def _discover_named_headers(
+    db_schema: str, callbacks: PayerCorroborationCallbacks
+) -> tuple[payer_corroboration.EndpointDatasetHeader, ...]:
+    if preparation_admission._ADMISSION.get() is None and not (
+        callable(getattr(callbacks.database, "scalar", None)) and callable(getattr(callbacks.database, "all", None))
+    ):
+        return ()
+    pointer_state = await _read_corrob_scalar(callbacks, _pointer_table_state_sql())
+    if pointer_state == "missing":
+        return ()
+    if pointer_state != "readable":
+        ptr_rel = storage_relation(named_source_editions.POINTER_SCHEMA, named_source_editions.POINTER_TABLE)
+        raise RuntimeError(
+            f"V10 payer corroboration cannot read named edition pointer {ptr_rel} (state={pointer_state!r})."
+        )
+    can_wrap_snapshot = (
+        preparation_admission._ADMISSION.get() is None
+        and callable(getattr(callbacks.database, "transaction", None))
+        and callable(getattr(callbacks.database, "status", None))
+        and getattr(callbacks.database, "_transaction_binding", lambda: None)() is None
+        and getattr(callbacks.database, "_reader_binding", lambda: None)() is None
+    )
+    if can_wrap_snapshot:
+        async with callbacks.database.transaction():
+            await callbacks.database.status("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            return await _fetch_discovered_headers(db_schema, callbacks)
+    return await _fetch_discovered_headers(db_schema, callbacks)
+
+
+async def _resolve_named_headers(
+    request: PayerCorroborationRequest,
+    has_source: bool,
+    callbacks: PayerCorroborationCallbacks,
+) -> tuple[payer_corroboration.EndpointDatasetHeader, ...]:
+    if not has_source:
+        return ()
+    if request.named_editions is not None:
+        return _extract_edition_headers(request.named_editions, request.db_schema)
+    if candidate_preparation.current() is not None:
+        return _extract_edition_headers(candidate_preparation._NAMED_EDITIONS.get(), request.db_schema)
+    if named_source_editions._ADDRESS_EDITIONS_BOUND.get():
+        return _extract_edition_headers(named_source_editions._ADDRESS_EDITIONS.get(), request.db_schema)
+    if source_policy.is_source_storage_required():
+        return ()
+    return await _discover_named_headers(request.db_schema, callbacks)
+
+
 async def _resolve_corroboration_availability(
     request: PayerCorroborationRequest,
     callbacks: PayerCorroborationCallbacks,
@@ -525,21 +782,11 @@ async def _resolve_corroboration_availability(
     db_schema = request.db_schema
     overlay_physical = candidate_preparation.table_name("provider_directory_address_overlay")
     archive_physical = candidate_preparation.table_name("address_archive_v2")
-    (
-        has_overlay,
-        has_source,
-        has_dataset,
-        has_archive,
-        has_hospital,
-        has_mrf_evidence,
-        source_stats_exists,
-        has_source_stats_table,
-    ) = await _table_readability_flags(request, overlay_physical, archive_physical, callbacks)
-    has_v8_cols, has_version_col, has_pq_cols = await _source_stats_column_flags(
-        has_source_stats_table, db_schema, callbacks
-    )
+    flags = await _table_readability_flags(request, overlay_physical, archive_physical, callbacks)
+    has_overlay, has_source, has_dataset, has_archive, has_hospital, has_mrf, stats_exists, has_stats = flags
+    has_v8_cols, has_version_col, has_pq_cols = await _source_stats_column_flags(has_stats, db_schema, callbacks)
     stage_l2, overlay_l2, mrf_l2, hospital_l2 = await _second_line_column_flags(
-        db_schema, request.stage_table, has_overlay, has_mrf_evidence, has_hospital, callbacks
+        db_schema, request.stage_table, has_overlay, has_mrf, has_hospital, callbacks
     )
     has_col = callbacks.has_table_column
     return _CorroborationAvailability(
@@ -547,9 +794,9 @@ async def _resolve_corroboration_availability(
         has_source=has_source,
         has_dataset=has_dataset,
         has_archive=has_archive,
-        has_mrf_evidence=has_mrf_evidence,
-        has_mrf_year=has_mrf_evidence and await has_col(db_schema, "mrf_address_evidence", "year"),
-        has_registry=await _has_registry_tables(has_mrf_evidence, db_schema, callbacks),
+        has_mrf_evidence=has_mrf,
+        has_mrf_year=has_mrf and await has_col(db_schema, "mrf_address_evidence", "year"),
+        has_registry=await _has_registry_tables(has_mrf, db_schema, callbacks),
         has_hospital=has_hospital,
         overlay_physical=overlay_physical,
         archive_physical=archive_physical,
@@ -560,8 +807,8 @@ async def _resolve_corroboration_availability(
         has_dataset_acquisition_root=has_dataset
         and await has_col(db_schema, "provider_directory_endpoint_dataset", "acquisition_root_run_id"),
         has_eligible_col=has_source and await has_col(db_schema, "provider_directory_source", "corroboration_eligible"),
-        source_stats_exists=source_stats_exists,
-        has_source_stats_table=has_source_stats_table,
+        source_stats_exists=stats_exists,
+        has_source_stats_table=has_stats,
         has_source_stats_v8_cols=has_v8_cols,
         has_source_stats_version_col=has_version_col,
         has_source_stats_pq_cols=has_pq_cols,
@@ -574,6 +821,7 @@ async def _resolve_corroboration_availability(
         has_hospital_second_line_col=hospital_l2,
         has_npi_registry_dates=await _has_npi_registry_dates(db_schema, callbacks),
         has_addr_canon_function=await _has_addr_canon_function(db_schema, callbacks),
+        named_dataset_headers=await _resolve_named_headers(request, has_source, callbacks),
     )
 
 
@@ -702,6 +950,7 @@ async def _run_rust_corroboration(
         has_mrf_second_line=getattr(availability, "has_mrf_second_line_col", False),
         has_hospital_second_line=getattr(availability, "has_hospital_second_line_col", False),
         has_npi_registry_dates=getattr(availability, "has_npi_registry_dates", False),
+        named_dataset_headers=getattr(availability, "named_dataset_headers", ()),
         shards=runtime.shards,
     )
     report_by_field = await payer_corroboration_rust.run_rust_payer_corroboration(
@@ -742,6 +991,7 @@ async def _load_corroboration_pairs(
             overlay_table=availability.overlay_physical,
             alias_table=runtime.alias_table,
             has_second_line_column=getattr(availability, "has_overlay_second_line_col", False),
+            named_dataset_headers=getattr(availability, "named_dataset_headers", ()),
         )
         fhir_source = payer_corroboration.fhir_observations(request.db_schema, fhir_config)
         await _load_channel(request, callbacks, runtime, fhir_config, fhir_source)

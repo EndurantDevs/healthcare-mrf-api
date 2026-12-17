@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from db.plan_release_storage import storage_identifier, storage_relation
 
 _ADDRESS_EDITIONS = ContextVar("provider_directory_address_editions", default=())
+_ADDRESS_EDITIONS_BOUND = ContextVar("provider_directory_address_editions_bound", default=False)
 POINTER_SCHEMA = "provider_directory_editions"
 POINTER_TABLE = "current_edition"
 HEADER = "provider_directory_endpoint_dataset"
@@ -347,9 +348,11 @@ def source_relation_sql(
 def address_editions(editions):
     """Build the Address SQL inside this scope from one selection's current named editions."""
     token = _ADDRESS_EDITIONS.set(tuple(editions))
+    bound_token = _ADDRESS_EDITIONS_BOUND.set(True)
     try:
         yield
     finally:
+        _ADDRESS_EDITIONS_BOUND.reset(bound_token)
         _ADDRESS_EDITIONS.reset(token)
 
 
