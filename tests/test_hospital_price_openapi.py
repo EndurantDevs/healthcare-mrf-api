@@ -18,6 +18,7 @@ def test_hospital_facility_search_publishes_source_hidden_contract():
         "cursor",
         "limit",
         "include_metadata",
+        "include_quality",
         "min_address_sources",
     }
     response_schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
@@ -28,7 +29,7 @@ def test_hospital_facility_search_publishes_source_hidden_contract():
         "name",
         "publication",
     }
-    assert set(item["properties"]) == set(item["required"]) | {"metadata"}
+    assert set(item["properties"]) == set(item["required"]) | {"metadata", "quality"}
     assert item["properties"]["publication"]["nullable"] is True
     assert "cms_hpt_url" not in str(item)
     assert "attempt" not in str(item)

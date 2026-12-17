@@ -20,6 +20,7 @@ from api.control_registry_ptg_scope import blueprint as registry_ptg_scope_contr
 from api.control_rejection_evidence import blueprint as rejection_evidence_blueprint
 from api.control_rejection_evidence import register_rejection_private_responses
 from api.control_source_batch import blueprint as source_batch_blueprint
+from api.endpoint.care_compare import blueprint as v1_care_compare
 from api.endpoint.clinical import blueprint as v1_clinical
 from api.endpoint.codes import blueprint as v1_codes
 from api.endpoint.coverage import blueprint as v1_coverage
@@ -86,6 +87,7 @@ _PUBLIC_V1_BLUEPRINTS = (
     v1_healthcheck,
     v1_serving_epochs,
     v1_hospital_prices,
+    v1_care_compare,
     v1_coverage,
     v1_plan,
     v1_formulary,

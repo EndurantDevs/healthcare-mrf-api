@@ -65,7 +65,7 @@ _PRICING_IMPORTERS = (
     "ptg2",
 )
 _DRUG_IMPORTERS = ("drug-claims",)
-_QUALITY_IMPORTERS = ("provider-quality",)
+_QUALITY_IMPORTERS = ("provider-quality", "cms-star-ratings")
 _CODES_IMPORTERS = (
     "clinical-reference",
     "code-sets",
@@ -113,7 +113,7 @@ _REQUIRED_KEYS_BY_DOMAIN: Mapping[str, frozenset[str]] = {
         }
     ),
     "drug_claims": frozenset({"writer_generations", "rx_rollup", "import_run"}),
-    "quality": frozenset({"ref_family", "import_run"}),
+    "quality": frozenset({"ref_family", "cms_care_compare", "import_run"}),
     "fhir_formulary": frozenset({"fhir_formulary"}),
     "hospital_prices": frozenset({"hospital_prices", "hospital_price_attempts"}),
     "hospital_pricing_analytics": frozenset({"hospital_pricing_analytics"}),
@@ -250,6 +250,7 @@ def _candidate_relations(
         "hospital_prices": _qualified(db_schema, "hospital_price_current"),
         "hospital_price_attempts": _qualified(db_schema, "hospital_price_import_attempt"),
         "hospital_pricing_analytics": _qualified(db_schema, "hospital_pricing_report_summary"),
+        "cms_care_compare": _qualified(db_schema, "cms_care_compare_source_state"),
         "partd_snapshot": _qualified(db_schema, "partd_formulary_snapshot_v2"),
         "license_snapshot": _qualified(db_schema, "pharmacy_license_snapshot_v1"),
         "code_sets_gen": _qualified(db_schema, "code_sets_result_generation"),
@@ -360,6 +361,9 @@ _SUBQUERY_TEMPLATES: Mapping[str, str] = {
     ),
     "hospital_pricing_analytics": (
         f"SELECT jsonb_build_array(count(*), {_utc_ts('max(updated_at)')})::text FROM {{rel}}"
+    ),
+    "cms_care_compare": (
+        f"SELECT jsonb_build_array(count(*), {_utc_ts('max(published_at)')}, max(import_id))::text FROM {{rel}}"
     ),
     "partd_snapshot": (
         "SELECT coalesce(jsonb_agg("
@@ -561,6 +565,22 @@ def hospital_pricing_analytics_epoch_digest(report_count: int, max_updated_at_ut
     return _digest("hospital_pricing_analytics", {"reports": [int(report_count), max_updated_at_utc]})
 
 
+def _attach_optional_domain_inputs(
+    payload_by_domain: dict[str, dict[str, Any]],
+    decoded_by_key: Mapping[str, Any],
+) -> None:
+    cms_care_compare = decoded_by_key.get("cms_care_compare")
+    if cms_care_compare is not None:
+        payload_by_domain["quality"]["cms_care_compare"] = cms_care_compare
+    writers = decoded_by_key.get("writer_generations")
+    if writers:
+        # All three writers contribute to the shared code dictionary.
+        payload_by_domain["codes"]["writer_generations"] = writers
+        for importer, domain in (("claims-pricing", "pricing_claims"), ("drug-claims", "drug_claims")):
+            if importer in writers:
+                payload_by_domain[domain]["writer_generation"] = writers[importer]
+
+
 def _base_domain_epochs(decoded_by_key: Mapping[str, Any], ref_families: Any, import_runs: Any) -> dict[str, str]:
     """Hash each base read domain with its independently swappable source generations."""
     payload_by_domain = {
@@ -613,13 +633,7 @@ def _base_domain_epochs(decoded_by_key: Mapping[str, Any], ref_families: Any, im
             "import_run": _subset(import_runs, _CODES_IMPORTERS),
         },
     }
-    writers = decoded_by_key.get("writer_generations")
-    if writers:
-        # All three writers contribute to the shared code dictionary.
-        payload_by_domain["codes"]["writer_generations"] = writers
-        for importer, domain in (("claims-pricing", "pricing_claims"), ("drug-claims", "drug_claims")):
-            if importer in writers:
-                payload_by_domain[domain]["writer_generation"] = writers[importer]
+    _attach_optional_domain_inputs(payload_by_domain, decoded_by_key)
     return {domain: _digest(domain, domain_inputs) for domain, domain_inputs in payload_by_domain.items()}
 
 

@@ -55,7 +55,7 @@ def _async_postgres_url() -> str | None:
 def test_grant_migration_extends_single_alembic_head() -> None:
     """Verify the privilege migration is the single Alembic head revising the overlay revision."""
     script_dir = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert script_dir.get_heads() == ["20261217120000_replay_address_canon_v9_and_evidence_match_v2"]
+    assert script_dir.get_heads() == ["20261217150000_cms_care_compare_ratings_and_outcomes"]
     grant_migration = _load_module("ptg_code_dict_grants_migration", GRANT_MIGRATION_PATH)
     assert grant_migration.revision == "20261215010000_grant_ptg_code_dict_privileges"
     assert grant_migration.down_revision == "20261214140000_provider_directory_address_overlay_member_ids"

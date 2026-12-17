@@ -13,6 +13,13 @@ from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
 
 from api.address_source_filter import parse_min_address_sources
+from api.care_compare_serving import (
+    CareCompareInvalidRequestError,
+    CareCompareNotFoundError,
+    CareCompareUnavailableError,
+    fetch_compact_quality_by_hospital_ids,
+    get_hospital_price_facility_quality,
+)
 from api.control_auth import require_registry_auth
 from api.hospital_price_payer_plans import read_hospital_payer_plan_page
 from api.hospital_price_request import validate_hospital_payer_plan_query, validate_hospital_price_plan
@@ -50,7 +57,10 @@ logger = logging.getLogger(__name__)
 _QUERY_FIELDS = frozenset(
     {"code_type", "code", "payer_name", "plan_name", "plan_missing", "version_id", "cursor", "limit"}
 )
-_FACILITY_QUERY_FIELDS = frozenset({"q", "published", "cursor", "limit", "include_metadata", "min_address_sources"})
+_FACILITY_QUERY_FIELDS = frozenset(
+    {"q", "published", "cursor", "limit", "include_metadata", "include_quality", "min_address_sources"}
+)
+_FACILITY_QUALITY_QUERY_FIELDS = frozenset({"domain", "condition", "measure_id", "performance_tier"})
 _PAYER_PLAN_QUERY_FIELDS = frozenset({"version_id", "cursor", "limit"})
 _ANALYTICS_PROCEDURE_QUERY_FIELDS = frozenset({"code_type", "code", "state"})
 _ANALYTICS_REFRESH_BODY_FIELDS = frozenset({"max_fact_blocks_per_version", "extra_top_claims_codes"})
@@ -103,6 +113,8 @@ def _query_values(
 def _facility_search_query(values_by_field: dict[str, str]) -> dict[str, object]:
     if values_by_field.get("include_metadata") not in {None, "true", "false"}:
         raise HospitalPriceInvalidRequestError("hospital facility metadata selector is invalid")
+    if values_by_field.get("include_quality") not in {None, "true", "false"}:
+        raise HospitalPriceInvalidRequestError("hospital facility quality selector is invalid")
     query = values_by_field.get("q")
     if query is not None and (not query or query != query.strip() or len(query) > 256):
         raise HospitalPriceInvalidRequestError("hospital facility query is invalid")
@@ -155,6 +167,8 @@ def _public_facility_item(status_item: dict[str, Any]) -> dict[str, object]:
     }
     if "metadata" in status_item:
         public_by_field["metadata"] = status_item["metadata"]
+    if "quality" in status_item:
+        public_by_field["quality"] = status_item["quality"]
     return public_by_field
 
 
@@ -179,12 +193,14 @@ def _error_response(status: int):
 
 
 def _failure_response(failure: Exception):
-    if isinstance(failure, (HospitalPriceInvalidRequestError, InvalidUsage)):
+    if isinstance(failure, (HospitalPriceInvalidRequestError, CareCompareInvalidRequestError, InvalidUsage)):
         return _error_response(400)
-    if isinstance(failure, HospitalPriceNotFoundError):
+    if isinstance(failure, (HospitalPriceNotFoundError, CareCompareNotFoundError)):
         return _error_response(404)
     if isinstance(failure, HospitalPriceCursorStaleError):
         return _error_response(409)
+    if isinstance(failure, CareCompareUnavailableError):
+        return _error_response(503)
     logger.warning(
         "hospital price request failed",
         extra={"hospital_price_failure_class": type(failure).__name__},
@@ -192,23 +208,46 @@ def _failure_response(failure: Exception):
     return _error_response(503)
 
 
+async def _attach_facility_quality_summaries(request: Any, status_entries: list[dict[str, Any]]) -> None:
+    """Attach compact CMS Care Compare summaries onto facility search entries when requested."""
+    all_hospital_ids = [
+        hospital_id
+        for entry in status_entries
+        for hospital_id in (entry["hospital_id"], *entry.get("alias_hospital_ids", ()))
+    ]
+    quality_by_id = await fetch_compact_quality_by_hospital_ids(_get_session(request), all_hospital_ids)
+    for entry in status_entries:
+        entry["quality"] = next(
+            (
+                quality_by_id[hospital_id]
+                for hospital_id in (entry["hospital_id"], *entry.get("alias_hospital_ids", ()))
+                if hospital_id in quality_by_id
+            ),
+            None,
+        )
+
+
 @blueprint.get("/facilities", name="hospital_prices.facilities")
 async def search_hospital_price_facilities(request: Any):
     """Return source-hidden canonical facility identities for price discovery."""
 
     try:
-        values = _query_values(request, _FACILITY_QUERY_FIELDS)
-        min_address_sources = parse_min_address_sources(values)
-        values.pop("min_address_sources", None)
-        search_by_field = _facility_search_query(values)
+        query_by_field = _query_values(request, _FACILITY_QUERY_FIELDS)
+        min_address_sources = parse_min_address_sources(query_by_field)
+        query_by_field.pop("min_address_sources", None)
+        search_by_field = _facility_search_query(query_by_field)
         # Source metadata has no canonical office correspondence or stored count.
         if min_address_sources:
             return _json_response({"items": [], "next_cursor": None}, status=200)
+        include_quality = query_by_field.get("include_quality") == "true"
         search_by_field["identity_query_only"] = True
         status_page = await list_hospital_price_status_page(**search_by_field)
+        status_entries = list(status_page["items"])
+        if include_quality and status_entries:
+            await _attach_facility_quality_summaries(request, status_entries)
         return _json_response(
             {
-                "items": [_public_facility_item(item) for item in status_page["items"]],
+                "items": [_public_facility_item(entry) for entry in status_entries],
                 "next_cursor": status_page["next_cursor"],
             },
             status=200,
@@ -251,6 +290,18 @@ async def get_hospital_payer_plans(request: Any, hospital_id: str):
     try:
         query = validate_hospital_payer_plan_query(hospital_id, **_query_values(request, _PAYER_PLAN_QUERY_FIELDS))
         return _json_response(await read_hospital_payer_plan_page(_get_session(request), query), status=200)
+    except Exception as failure:
+        return _failure_response(failure)
+
+
+@blueprint.get("/facilities/<hospital_id>/quality", name="hospital_prices.facility_quality")
+async def get_hospital_facility_quality(request: Any, hospital_id: str):
+    """Return CMS Care Compare star ratings and clinical outcomes mapped to one hospital price facility."""
+
+    try:
+        values = _query_values(request, _FACILITY_QUALITY_QUERY_FIELDS)
+        payload = await get_hospital_price_facility_quality(_get_session(request), hospital_id, values)
+        return _json_response(payload, status=200)
     except Exception as failure:
         return _failure_response(failure)
 
