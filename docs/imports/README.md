@@ -80,6 +80,7 @@ Apply these conversions online; do not stamp them without running their work.
 | CMS doctors | `python main.py start cms-doctors` | shutdown publish in worker | Medicare doctors and clinicians practice-location coverage |
 | New York physician profiles | managed import API: `new-york-nypp-profile`, empty parameters | atomic publication in `process.NewYorkNYPPProfile` | physician education, postgraduate training, and reported board certifications |
 | Facility anchors | `python main.py start facility-anchors` | shutdown publish in worker | HRSA FQHC and CMS hospital anchor coverage |
+| CMS Care Compare star ratings & outcomes | `python main.py start cms-star-ratings` | shutdown publish in worker | CMS.gov Care Compare facility star ratings (hospitals, HCAHPS, SNFs, home health, dialysis), hospital clinical outcomes, outpatient/ASC quality, and NPI + hospital-price crosswalks (monthly freshness check) |
 | Pharmacy economics | `python main.py start pharmacy-economics` | shutdown publish in worker | SDUD + NADAC + FUL state/NDC economics reference |
 | Entity address unified | `python main.py start entity-address-unified` | shutdown publish in worker | unified address/entity materialization from imported provider/facility sources |
 
@@ -108,6 +109,7 @@ Apply these conversions online; do not stamp them without running their work.
 - [Medicare enrollment import](./medicare-enrollment.md)
 - [CMS doctors import](./cms-doctors.md)
 - [Facility anchors import](./facility-anchors.md)
+- [CMS Care Compare star ratings and clinical outcomes import](./cms-star-ratings.md)
 - [Pharmacy economics import](./pharmacy-economics.md)
 - [Entity address unified import](./entity-address-unified.md)
 

@@ -2,6 +2,7 @@
 
 from db.connection import Base, db
 from db.models._legacy import *
+from db.models.cms_care_compare import *
 from db.models.company_group_registry import *
 from db.models.company_registry import *
 from db.models.company_registry_assertions import *

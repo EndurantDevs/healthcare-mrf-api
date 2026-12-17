@@ -2907,6 +2907,12 @@ paths:
             type: string
             enum: ['true', 'false']
           description: Opt in to source-version-bound header and physical address evidence. Omitted or false preserves the original response shape.
+        - name: include_quality
+          in: query
+          schema:
+            type: string
+            enum: ['true', 'false']
+          description: Opt in to compact CMS Care Compare star ratings and clinical outcome summary counts mapped to each hospital. Omitted or false preserves the original response shape.
         - name: cursor
           in: query
           schema:
@@ -2979,6 +2985,40 @@ paths:
                               nullable: true
                             hospital_address:
                               type: string
+                              nullable: true
+                        quality:
+                          type: object
+                          nullable: true
+                          properties:
+                            medicare_ccn:
+                              type: string
+                            match_method:
+                              type: string
+                            match_confidence:
+                              type: number
+                              nullable: true
+                            overall_star_rating:
+                              type: number
+                              nullable: true
+                            patient_experience_star_rating:
+                              type: number
+                              nullable: true
+                            measures_total:
+                              type: integer
+                            measures_better:
+                              type: integer
+                            measures_same:
+                              type: integer
+                            measures_worse:
+                              type: integer
+                            hospital_type:
+                              type: string
+                              nullable: true
+                            ownership_type:
+                              type: string
+                              nullable: true
+                            emergency_services:
+                              type: boolean
                               nullable: true
                         publication:
                           type: object
@@ -3500,6 +3540,396 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HospitalPriceErrorResponse'
+  /hospital-prices/facilities/{hospital_id}/quality:
+    get:
+      operationId: getHospitalPriceFacilityQuality
+      summary: Get CMS Care Compare star ratings and clinical outcomes for one hospital price facility
+      parameters:
+        - name: hospital_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^hospital-[0-9]{6}$'
+        - name: domain
+          in: query
+          schema:
+            type: string
+            enum: [complications_deaths, unplanned_visits, timely_effective, outpatient_imaging, asc_quality, patient_experience, home_health_outcomes, dialysis_outcomes]
+        - name: condition
+          in: query
+          schema:
+            type: string
+        - name: measure_id
+          in: query
+          schema:
+            type: string
+        - name: performance_tier
+          in: query
+          schema:
+            type: string
+            enum: [better, same, worse, unavailable]
+      responses:
+        '200':
+          description: CMS Care Compare facility scorecard linked to the requested hospital_id
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+        '404':
+          description: Hospital or linked Care Compare rating not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+        '503':
+          description: Care Compare serving unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HospitalPriceErrorResponse'
+  /care-compare/facilities:
+    get:
+      operationId: searchCareCompareFacilities
+      summary: Search CMS Care Compare facilities by star ratings, clinical outcomes, and hospital-price availability
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+        - name: facility_type
+          in: query
+          schema:
+            type: string
+            enum: [hospital, nursing_home, home_health, dialysis, asc]
+        - name: state
+          in: query
+          schema:
+            type: string
+            pattern: '^[A-Z]{2}$'
+        - name: zip
+          in: query
+          schema:
+            type: string
+            pattern: '^[0-9]{5}$'
+        - name: city
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+        - name: min_stars
+          in: query
+          schema:
+            type: number
+            minimum: 1
+            maximum: 5
+        - name: max_stars
+          in: query
+          schema:
+            type: number
+            minimum: 1
+            maximum: 5
+        - name: min_patient_experience_stars
+          in: query
+          schema:
+            type: number
+            minimum: 1
+            maximum: 5
+        - name: has_hospital_prices
+          in: query
+          schema:
+            type: string
+            enum: ['true', 'false']
+        - name: condition
+          in: query
+          schema:
+            type: string
+        - name: measure_id
+          in: query
+          schema:
+            type: string
+        - name: performance_tier
+          in: query
+          schema:
+            type: string
+            enum: [better, same, worse, unavailable]
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [stars_desc, stars_asc, patient_experience_desc, better_measures_desc, name_asc]
+            default: stars_desc
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: Matching CMS Care Compare facilities
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: Care Compare serving unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+  /care-compare/facilities/{medicare_ccn}:
+    get:
+      operationId: getCareCompareFacilityDetail
+      summary: Get full CMS Care Compare star ratings, clinical outcomes, NPIs, and hospital-price links for a Medicare CCN
+      parameters:
+        - name: medicare_ccn
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: facility_type
+          in: query
+          schema:
+            type: string
+            enum: [hospital, nursing_home, home_health, dialysis, asc]
+        - name: domain
+          in: query
+          schema:
+            type: string
+            enum: [complications_deaths, unplanned_visits, timely_effective, outpatient_imaging, asc_quality, patient_experience, home_health_outcomes, dialysis_outcomes]
+        - name: condition
+          in: query
+          schema:
+            type: string
+        - name: measure_id
+          in: query
+          schema:
+            type: string
+        - name: performance_tier
+          in: query
+          schema:
+            type: string
+            enum: [better, same, worse, unavailable]
+      responses:
+        '200':
+          description: Complete Care Compare facility scorecard
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid parameters
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: Care Compare facility not found
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: Care Compare serving unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+  /care-compare/by-npi/{npi}:
+    get:
+      operationId: getCareCompareByNpi
+      summary: Look up CMS Care Compare star ratings and clinical outcomes linked to a 10-digit facility NPI
+      parameters:
+        - name: npi
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[0-9]{10}$'
+        - name: facility_type
+          in: query
+          schema:
+            type: string
+            enum: [hospital, nursing_home, home_health, dialysis, asc]
+        - name: domain
+          in: query
+          schema:
+            type: string
+        - name: condition
+          in: query
+          schema:
+            type: string
+        - name: include_measures
+          in: query
+          schema:
+            type: string
+            enum: ['true', 'false']
+            default: 'true'
+      responses:
+        '200':
+          description: Care Compare facilities linked to the requested NPI
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid NPI or query parameters
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: No Care Compare facility linked to this NPI
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: Care Compare serving unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+  /care-compare/measures:
+    get:
+      operationId: listCareCompareMeasures
+      summary: List available CMS Care Compare clinical quality measures and national tier counts
+      parameters:
+        - name: facility_type
+          in: query
+          schema:
+            type: string
+            enum: [hospital, nursing_home, home_health, dialysis, asc]
+        - name: domain
+          in: query
+          schema:
+            type: string
+        - name: condition
+          in: query
+          schema:
+            type: string
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: Clinical quality measures directory
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: Care Compare serving unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+  /care-compare/compare:
+    get:
+      operationId: compareHospitalPricesAndQuality
+      summary: Compare hospital standard charges side-by-side with CMS star ratings and procedure-relevant clinical outcomes
+      parameters:
+        - name: code_type
+          in: query
+          schema:
+            type: string
+            enum: [CPT, HCPCS, MS-DRG, DRG, APC, RC]
+            default: CPT
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 32
+        - name: state
+          in: query
+          schema:
+            type: string
+            pattern: '^[A-Z]{2}$'
+        - name: zip
+          in: query
+          schema:
+            type: string
+            pattern: '^[0-9]{5}$'
+        - name: min_stars
+          in: query
+          schema:
+            type: number
+            minimum: 1
+            maximum: 5
+        - name: condition
+          in: query
+          schema:
+            type: string
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [value, cash_price_asc, stars_desc, min_negotiated_asc]
+            default: value
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        '200':
+          description: Side-by-side hospital pricing and CMS clinical quality comparison
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: Care Compare or hospital price data unavailable
+          content:
+            application/json:
+              schema:
+                type: object
   /nucc/:
     get:
       operationId: getNucc

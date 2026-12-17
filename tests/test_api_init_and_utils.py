@@ -11,6 +11,7 @@ from api.endpoint.network_catalog import private_catalog_response
 from api.utils import square_poly
 
 EXPECTED_PUBLIC_BLUEPRINT_NAMES = {
+    "care_compare",
     "coverage",
     "clinical",
     "codes",

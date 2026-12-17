@@ -68,6 +68,7 @@ from process.claims_pricing import claims_pricing_finalize, claims_pricing_proce
 from process.claims_pricing import finish_main as finish_claims_pricing
 from process.claims_pricing import main as initiate_claims_pricing
 from process.clinical_reference import main as initiate_clinical_reference
+from process.cms_care_compare_mapping import refresh_hospital_price_care_compare_links
 from process.cms_doctors import main as initiate_cms_doctors
 from process.cms_doctors import process_data as process_cms_doctors_data
 from process.cms_doctors import shutdown as cms_doctors_shutdown
@@ -76,6 +77,10 @@ from process.cms_npd_typed_worker import main as initiate_cms_npd
 from process.cms_npd_typed_worker import process_data as process_cms_npd_data
 from process.cms_npd_typed_worker import shutdown as cms_npd_shutdown
 from process.cms_npd_typed_worker import startup as cms_npd_startup
+from process.cms_star_ratings import main as initiate_cms_star_ratings
+from process.cms_star_ratings import process_data as process_cms_star_ratings_data
+from process.cms_star_ratings import shutdown as cms_star_ratings_shutdown
+from process.cms_star_ratings import startup as cms_star_ratings_startup
 from process.code_sets import main as initiate_code_sets
 from process.control_lifecycle import (
     _flush_terminal_status_events,
@@ -1046,6 +1051,19 @@ class FacilityAnchors_finish:
     job_deserializer = deserialize_job
 
 
+class CMSStarRatings:
+    functions = [arq_func(process_cms_star_ratings_data, name="process_data"), control_single_job_start]
+    on_startup = cms_star_ratings_startup
+    on_shutdown = cms_star_ratings_shutdown
+    max_jobs = 1
+    queue_read_limit = 2
+    queue_name = "arq:CMSStarRatings"
+    job_timeout = 86400
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
 class PharmacyEconomics:
     functions = [process_pharmacy_economics_data, control_single_job_start]
     on_startup = pharmacy_economics_startup
@@ -1821,6 +1839,29 @@ def facility_anchors(test: bool):
     _run(initiate_facility_anchors(test_mode=test))
 
 
+@click.command(help="Check and import CMS Care Compare star ratings and clinical outcomes")
+@click.option("--test", is_flag=True, help="Process a small sample of rows for a smoke run.")
+@click.option("--force", is_flag=True, help="Re-download and publish even when CMS catalog metadata is unchanged.")
+@click.option("--check-only", is_flag=True, help="Check CMS catalog freshness without downloading or publishing.")
+def cms_star_ratings_command(test: bool, force: bool, check_only: bool):
+    """Run the CMS Care Compare star ratings & clinical outcomes importer."""
+    _run(initiate_cms_star_ratings(test_mode=test, force_reimport=force, check_only=check_only))
+
+
+@click.command(help="Refresh hospital-price to CMS Care Compare CCN crosswalk links without re-downloading CSVs")
+def cms_star_ratings_relink_command():
+    """Recompute hospital_price -> Care Compare CCN links."""
+    from db.models import db as _db
+    from process.ext.utils import my_init_db as _init_db
+
+    async def _do_relink():
+        await _init_db(_db)
+        schema = os.getenv("HLTHPRT_DB_SCHEMA") or os.getenv("DB_SCHEMA") or "mrf"
+        return await refresh_hospital_price_care_compare_links(_db, schema)
+
+    _run(_do_relink())
+
+
 @click.command(help="Run Pharmacy Economics import (SDUD + NADAC + FUL margins)")
 @click.option("--test", is_flag=True, help="Process a small sample of data for a quick smoke run.")
 def pharmacy_economics(test: bool):
@@ -2240,6 +2281,8 @@ process_group.add_command(hospital_prices, name="hospital-prices")
 process_group.add_command(cms_doctors, name="cms-doctors")
 process_group.add_command(cms_npd, name="cms-npd")
 process_group.add_command(facility_anchors, name="facility-anchors")
+process_group.add_command(cms_star_ratings_command, name="cms-star-ratings")
+process_group.add_command(cms_star_ratings_relink_command, name="cms-star-ratings-relink")
 process_group.add_command(pharmacy_economics, name="pharmacy-economics")
 process_group.add_command(entity_address_unified, name="entity-address-unified")
 process_group.add_command(openaddresses, name="openaddresses")

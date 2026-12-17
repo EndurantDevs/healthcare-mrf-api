@@ -33,6 +33,7 @@ from sqlalchemy.exc import IntegrityError
 
 from api import plan_pricing_build_admission as factor_admission
 from api import provider_directory_cms_registry_stop as cms_registry_stop
+from api.care_compare_serving import CMS_STAR_RATINGS_CONTROL_ADAPTER
 from api.cigna_collection_worker import (
     _locked_ptg_source_replay,
     recheck_collection_attempt,
@@ -491,6 +492,7 @@ _SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "target_function": "process_data",
         "run_shutdown": True,
     },
+    "cms-star-ratings": CMS_STAR_RATINGS_CONTROL_ADAPTER,
     "pharmacy-economics": {
         "queue": "arq:PharmacyEconomics",
         "function": "control_single_job_start",
