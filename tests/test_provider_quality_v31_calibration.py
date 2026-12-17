@@ -260,6 +260,7 @@ def test_v31_offline_migration_emits_concurrent_partial_index_and_column_ddl(mon
     mig_mod.upgrade()
     mig_mod.downgrade()
     assert any("ADD COLUMN IF NOT EXISTS cost_allowed_per_day DOUBLE PRECISION" in ddl for ddl in emitted_statements)
+    assert "SET lock_timeout = '0'" in emitted_statements
     assert any(
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS" in ddl and "est_rr_point IS NOT NULL" in ddl
         for ddl in emitted_statements

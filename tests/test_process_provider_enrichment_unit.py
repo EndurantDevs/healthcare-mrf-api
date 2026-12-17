@@ -839,3 +839,23 @@ async def test_discover_sources_logs_ffs_fetch_error_and_deduplicates_before_lim
     assert "Failed fetching FFS resources API https://example.com/ffs-broken: temporary 503" in captured
     hospital_urls = [src["download_url"] for src in discovered_sources if src["spec_key"] == "hospital"]
     assert hospital_urls == ["https://example.com/hosp-a.csv", "https://example.com/hosp-b.csv"]
+
+
+def test_normalize_temporal_parses_dcat_period_of_time_into_bounded_interval() -> None:
+    """CMS DCAT-US PeriodOfTime objects must normalize to YYYY-MM-DD/YYYY-MM-DD within VARCHAR(64)."""
+    raw_periods = [{"@type": "PeriodOfTime", "startDate": "2026-11-01", "endDate": "2026-11-30"}]
+    normalized = provider_enrichment._normalize_temporal(raw_periods)
+    assert normalized == "2026-11-01/2026-11-30"
+    assert len(normalized) <= 64
+    period_start, period_end = provider_enrichment._extract_period_bounds(raw_periods)
+    assert str(period_start) == "2026-11-01"
+    assert str(period_end) == "2026-11-30"
+    source_map = provider_enrichment._catalog_distribution_source(
+        "Skilled Nursing Facility Enrollments : 2026-11-01",
+        {"downloadURL": "https://example.com/snf.csv", "temporal": raw_periods},
+        provider_enrichment.SPEC_BY_KEY["snf"],
+    )
+    assert source_map["source_temporal"] == "2026-11-01/2026-11-30"
+    assert str(source_map["reporting_period_start"]) == "2026-11-01"
+    assert str(source_map["reporting_period_end"]) == "2026-11-30"
+    assert len(provider_enrichment._normalize_temporal("x" * 100) or "") == 64
