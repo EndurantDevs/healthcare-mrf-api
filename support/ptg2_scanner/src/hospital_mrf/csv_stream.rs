@@ -26,6 +26,13 @@ fn parse_wide_records<R: Read>(
                 )));
             }
         }
+        for &orphan_col in &columns.orphan_empty_columns {
+            if !csv_value(&record, orphan_col).is_empty() {
+                return Err(invalid(
+                    "wide CSV orphan statistics column must be empty",
+                ));
+            }
+        }
         if record.iter().all(|value| value.trim().is_empty()) {
             continue;
         }

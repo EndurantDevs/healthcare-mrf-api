@@ -120,12 +120,20 @@ fn parse_json<R: Read>(
                 json_reader.begin_array().map_err(to_io_error)?;
                 let mut ordinal = 0u64;
                 while json_reader.has_next().map_err(to_io_error)? {
-                    with_json_retained_budget(|| -> io::Result<()> {
+                    let emitted = with_json_retained_budget(|| -> io::Result<bool> {
                         let provision: ContractProvision =
                             json_reader.deserialize_next().map_err(to_io_error)?;
-                        emit_contract_provision(outputs, version_id, ordinal, provision)
+                        if provision.provisions.trim().is_empty()
+                            && !provision.provisions.contains('\0')
+                        {
+                            return Ok(false);
+                        }
+                        emit_contract_provision(outputs, version_id, ordinal, provision)?;
+                        Ok(true)
                     })?;
-                    ordinal = ordinal.saturating_add(1);
+                    if emitted {
+                        ordinal = ordinal.saturating_add(1);
+                    }
                 }
                 json_reader.end_array().map_err(to_io_error)?;
             }

@@ -150,11 +150,15 @@ fn parse_tall_columns(
                 )
             }
             CmsProfile::V3 => {
-                if estimated_amount.is_some() {
+                let all_v3_stats = median_amount.is_some()
+                    && percentile_10.is_some()
+                    && percentile_90.is_some()
+                    && allowed_count.is_some();
+                if estimated_amount.is_some() && !all_v3_stats {
                     return Err(invalid("CMS CSV data headers mix V2 and V3 payer profiles"));
                 }
                 (
-                    None,
+                    estimated_amount,
                     Some(
                         median_amount.ok_or(invalid("missing CSV header median_amount"))?,
                     ),
@@ -229,6 +233,259 @@ fn canonical_wide_rate_term(value: &str) -> io::Result<String> {
             .trim()
     };
     Ok(required_text(term, "negotiated_rate_term")?.to_owned())
+}
+
+fn fold_wide_payer_token(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn wide_builder_has_charge_columns(builder: &WidePayerBuilder) -> bool {
+    builder.standard_charge_dollar.is_some()
+        || builder.standard_charge_percentage.is_some()
+        || builder.standard_charge_algorithm.is_some()
+        || builder.methodology.is_some()
+        || builder.additional_payer_notes.is_some()
+}
+
+fn wide_builder_is_complete(
+    builder: &WidePayerBuilder,
+    profile: CmsProfile,
+    requires_estimated_amount: bool,
+) -> bool {
+    let base_complete = builder.standard_charge_dollar.is_some()
+        && builder.standard_charge_percentage.is_some()
+        && builder.standard_charge_algorithm.is_some()
+        && builder.methodology.is_some()
+        && builder.additional_payer_notes.is_some();
+    if !base_complete {
+        return false;
+    }
+    match profile {
+        CmsProfile::V2 => !requires_estimated_amount || builder.estimated_amount.is_some(),
+        CmsProfile::V3 => {
+            builder.median_amount.is_some()
+                && builder.percentile_10.is_some()
+                && builder.percentile_90.is_some()
+                && builder.allowed_count.is_some()
+        }
+    }
+}
+
+fn wide_builders_disjoint(left: &WidePayerBuilder, right: &WidePayerBuilder) -> bool {
+    let slots = [
+        (left.standard_charge_dollar, right.standard_charge_dollar),
+        (left.standard_charge_percentage, right.standard_charge_percentage),
+        (left.standard_charge_algorithm, right.standard_charge_algorithm),
+        (left.estimated_amount, right.estimated_amount),
+        (left.median_amount, right.median_amount),
+        (left.percentile_10, right.percentile_10),
+        (left.percentile_90, right.percentile_90),
+        (left.allowed_count, right.allowed_count),
+        (left.methodology, right.methodology),
+        (left.additional_payer_notes, right.additional_payer_notes),
+    ];
+    slots.into_iter().all(|(a, b)| a.is_none() || b.is_none())
+}
+
+fn merge_wide_builder(target: &mut WidePayerBuilder, source: WidePayerBuilder) {
+    target.standard_charge_dollar = target.standard_charge_dollar.or(source.standard_charge_dollar);
+    target.standard_charge_percentage = target
+        .standard_charge_percentage
+        .or(source.standard_charge_percentage);
+    target.standard_charge_algorithm = target
+        .standard_charge_algorithm
+        .or(source.standard_charge_algorithm);
+    target.estimated_amount = target.estimated_amount.or(source.estimated_amount);
+    target.median_amount = target.median_amount.or(source.median_amount);
+    target.percentile_10 = target.percentile_10.or(source.percentile_10);
+    target.percentile_90 = target.percentile_90.or(source.percentile_90);
+    target.allowed_count = target.allowed_count.or(source.allowed_count);
+    target.methodology = target.methodology.or(source.methodology);
+    target.additional_payer_notes = target.additional_payer_notes.or(source.additional_payer_notes);
+}
+
+type WidePayerKey = (String, String, Option<String>);
+
+fn coalesce_wide_payer_partners(
+    payer_order: &mut Vec<WidePayerKey>,
+    payers: &mut BTreeMap<WidePayerKey, WidePayerBuilder>,
+    profile: CmsProfile,
+    requires_estimated_amount: bool,
+) {
+    let mut folded_groups = BTreeMap::<(String, String, Option<String>), Vec<WidePayerKey>>::new();
+    for key in payer_order.iter() {
+        let builder = &payers[key];
+        if wide_builder_is_complete(builder, profile, requires_estimated_amount) {
+            continue;
+        }
+        let folded = (
+            fold_wide_payer_token(&builder.payer_name),
+            fold_wide_payer_token(&builder.plan_name),
+            builder
+                .negotiated_rate_term
+                .as_deref()
+                .map(fold_wide_payer_token),
+        );
+        folded_groups.entry(folded).or_default().push(key.clone());
+    }
+    let mut removed_keys = BTreeSet::<WidePayerKey>::new();
+    for group in folded_groups.into_values() {
+        if group.len() != 2 {
+            continue;
+        }
+        let first = &payers[&group[0]];
+        let second = &payers[&group[1]];
+        if !wide_builders_disjoint(first, second) {
+            continue;
+        }
+        let (primary_key, secondary_key) =
+            if second.standard_charge_dollar.is_some() && first.standard_charge_dollar.is_none() {
+                (group[1].clone(), group[0].clone())
+            } else {
+                (group[0].clone(), group[1].clone())
+            };
+        let secondary = payers.remove(&secondary_key).expect("partner builder exists");
+        let primary = payers.get_mut(&primary_key).expect("primary builder exists");
+        merge_wide_builder(primary, secondary);
+        removed_keys.insert(secondary_key);
+    }
+    if !removed_keys.is_empty() {
+        payer_order.retain(|key| !removed_keys.contains(key));
+    }
+}
+
+fn build_wide_payer_columns(
+    builder: WidePayerBuilder,
+    profile: CmsProfile,
+    requires_estimated_amount: bool,
+    allow_partial: bool,
+) -> io::Result<WidePayerColumns> {
+    let payer_label = match builder.negotiated_rate_term.as_deref() {
+        Some(term) => format!("{} / {} / {term}", builder.payer_name, builder.plan_name),
+        None => format!("{} / {}", builder.payer_name, builder.plan_name),
+    };
+    let all_v3_stats = builder.median_amount.is_some()
+        && builder.percentile_10.is_some()
+        && builder.percentile_90.is_some()
+        && builder.allowed_count.is_some();
+    match profile {
+        CmsProfile::V2
+            if builder.median_amount.is_some()
+                || builder.percentile_10.is_some()
+                || builder.percentile_90.is_some()
+                || builder.allowed_count.is_some() =>
+        {
+            return Err(invalid("CMS CSV data headers mix V2 and V3 payer profiles"));
+        }
+        CmsProfile::V3 if builder.estimated_amount.is_some() && !all_v3_stats => {
+            return Err(invalid("CMS CSV data headers mix V2 and V3 payer profiles"));
+        }
+        _ => {}
+    }
+    if allow_partial {
+        return Ok(WidePayerColumns {
+            payer_name: builder.payer_name,
+            plan_name: builder.plan_name,
+            negotiated_rate_term: builder.negotiated_rate_term,
+            standard_charge_dollar: builder.standard_charge_dollar,
+            standard_charge_percentage: builder.standard_charge_percentage,
+            standard_charge_algorithm: builder.standard_charge_algorithm,
+            estimated_amount: builder.estimated_amount,
+            median_amount: match profile {
+                CmsProfile::V2 => None,
+                CmsProfile::V3 => builder.median_amount,
+            },
+            percentile_10: match profile {
+                CmsProfile::V2 => None,
+                CmsProfile::V3 => builder.percentile_10,
+            },
+            percentile_90: match profile {
+                CmsProfile::V2 => None,
+                CmsProfile::V3 => builder.percentile_90,
+            },
+            allowed_count: match profile {
+                CmsProfile::V2 => None,
+                CmsProfile::V3 => builder.allowed_count,
+            },
+            methodology: builder.methodology,
+            additional_payer_notes: builder.additional_payer_notes,
+        });
+    }
+    Ok(WidePayerColumns {
+        payer_name: builder.payer_name,
+        plan_name: builder.plan_name,
+        negotiated_rate_term: builder.negotiated_rate_term,
+        standard_charge_dollar: Some(required_wide_column(
+            builder.standard_charge_dollar,
+            &payer_label,
+            "negotiated_dollar",
+        )?),
+        standard_charge_percentage: Some(required_wide_column(
+            builder.standard_charge_percentage,
+            &payer_label,
+            "negotiated_percentage",
+        )?),
+        standard_charge_algorithm: Some(required_wide_column(
+            builder.standard_charge_algorithm,
+            &payer_label,
+            "negotiated_algorithm",
+        )?),
+        estimated_amount: match profile {
+            CmsProfile::V2 if !requires_estimated_amount => builder.estimated_amount,
+            CmsProfile::V2 => Some(required_wide_column(
+                builder.estimated_amount,
+                &payer_label,
+                "estimated_amount",
+            )?),
+            CmsProfile::V3 => builder.estimated_amount,
+        },
+        median_amount: match profile {
+            CmsProfile::V2 => None,
+            CmsProfile::V3 => Some(required_wide_column(
+                builder.median_amount,
+                &payer_label,
+                "median_amount",
+            )?),
+        },
+        percentile_10: match profile {
+            CmsProfile::V2 => None,
+            CmsProfile::V3 => Some(required_wide_column(
+                builder.percentile_10,
+                &payer_label,
+                "10th_percentile",
+            )?),
+        },
+        percentile_90: match profile {
+            CmsProfile::V2 => None,
+            CmsProfile::V3 => Some(required_wide_column(
+                builder.percentile_90,
+                &payer_label,
+                "90th_percentile",
+            )?),
+        },
+        allowed_count: match profile {
+            CmsProfile::V2 => None,
+            CmsProfile::V3 => Some(required_wide_column(
+                builder.allowed_count,
+                &payer_label,
+                "count",
+            )?),
+        },
+        methodology: Some(required_wide_column(
+            builder.methodology,
+            &payer_label,
+            "methodology",
+        )?),
+        additional_payer_notes: Some(required_wide_column(
+            builder.additional_payer_notes,
+            &payer_label,
+            "additional_payer_notes",
+        )?),
+    })
 }
 
 fn parse_wide_columns(
@@ -387,110 +644,50 @@ fn parse_wide_columns(
             *slot = Some(column);
         }
     }
-    let payers = payer_order
-        .into_iter()
-        .map(|key| {
-            let builder = payers.remove(&key).expect("wide payer key exists");
-            let payer_label = match builder.negotiated_rate_term.as_deref() {
-                Some(term) => format!("{} / {} / {term}", builder.payer_name, builder.plan_name),
-                None => format!("{} / {}", builder.payer_name, builder.plan_name),
-            };
-            match profile {
-                CmsProfile::V2
-                    if builder.median_amount.is_some()
-                        || builder.percentile_10.is_some()
-                        || builder.percentile_90.is_some()
-                        || builder.allowed_count.is_some() =>
-                {
-                    return Err(invalid(
-                        "CMS CSV data headers mix V2 and V3 payer profiles",
-                    ));
-                }
-                CmsProfile::V3 if builder.estimated_amount.is_some() => {
-                    return Err(invalid(
-                        "CMS CSV data headers mix V2 and V3 payer profiles",
-                    ));
-                }
-                _ => {}
+    coalesce_wide_payer_partners(&mut payer_order, &mut payers, profile, requires_estimated_amount);
+    let has_named_payer = payer_order
+        .iter()
+        .any(|key| !payers[key].payer_name.trim().is_empty());
+    let has_complete_payer = payer_order.iter().any(|key| {
+        let builder = &payers[key];
+        !builder.payer_name.trim().is_empty()
+            && wide_builder_is_complete(builder, profile, requires_estimated_amount)
+    });
+    let mut built_payers = Vec::with_capacity(payer_order.len());
+    let mut orphan_empty_columns = Vec::new();
+    for key in payer_order {
+        let builder = payers.remove(&key).expect("wide payer key exists");
+        if has_named_payer && builder.payer_name.trim().is_empty() {
+            continue;
+        }
+        if has_complete_payer && !wide_builder_has_charge_columns(&builder) {
+            for column in [
+                builder.estimated_amount,
+                builder.median_amount,
+                builder.percentile_10,
+                builder.percentile_90,
+                builder.allowed_count,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                orphan_empty_columns.push(column);
             }
-            Ok(WidePayerColumns {
-                payer_name: builder.payer_name,
-                plan_name: builder.plan_name,
-                negotiated_rate_term: builder.negotiated_rate_term,
-                standard_charge_dollar: required_wide_column(
-                    builder.standard_charge_dollar,
-                    &payer_label,
-                    "negotiated_dollar",
-                )?,
-                standard_charge_percentage: required_wide_column(
-                    builder.standard_charge_percentage,
-                    &payer_label,
-                    "negotiated_percentage",
-                )?,
-                standard_charge_algorithm: required_wide_column(
-                    builder.standard_charge_algorithm,
-                    &payer_label,
-                    "negotiated_algorithm",
-                )?,
-                estimated_amount: match profile {
-                    CmsProfile::V2 if !requires_estimated_amount => builder.estimated_amount,
-                    CmsProfile::V2 => Some(required_wide_column(
-                        builder.estimated_amount,
-                        &payer_label,
-                        "estimated_amount",
-                    )?),
-                    CmsProfile::V3 => None,
-                },
-                median_amount: match profile {
-                    CmsProfile::V2 => None,
-                    CmsProfile::V3 => Some(required_wide_column(
-                        builder.median_amount,
-                        &payer_label,
-                        "median_amount",
-                    )?),
-                },
-                percentile_10: match profile {
-                    CmsProfile::V2 => None,
-                    CmsProfile::V3 => Some(required_wide_column(
-                        builder.percentile_10,
-                        &payer_label,
-                        "10th_percentile",
-                    )?),
-                },
-                percentile_90: match profile {
-                    CmsProfile::V2 => None,
-                    CmsProfile::V3 => Some(required_wide_column(
-                        builder.percentile_90,
-                        &payer_label,
-                        "90th_percentile",
-                    )?),
-                },
-                allowed_count: match profile {
-                    CmsProfile::V2 => None,
-                    CmsProfile::V3 => Some(required_wide_column(
-                        builder.allowed_count,
-                        &payer_label,
-                        "count",
-                    )?),
-                },
-                methodology: required_wide_column(
-                    builder.methodology,
-                    &payer_label,
-                    "methodology",
-                )?,
-                additional_payer_notes: required_wide_column(
-                    builder.additional_payer_notes,
-                    &payer_label,
-                    "additional_payer_notes",
-                )?,
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+            continue;
+        }
+        built_payers.push(build_wide_payer_columns(
+            builder,
+            profile,
+            requires_estimated_amount,
+            has_complete_payer,
+        )?);
+    }
     Ok(WideCsvColumns {
         profile,
         requires_estimated_amount,
         common: parse_common_columns(headers, profile, max_fanout_rows)?,
-        payers,
+        payers: built_payers,
         duplicate_columns,
+        orphan_empty_columns,
     })
 }

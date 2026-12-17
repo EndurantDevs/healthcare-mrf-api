@@ -334,7 +334,16 @@ fn v3_tall_service_only_rejects_values() {
             assert_historical_csv_error(InputFormat::TallCsv, &invalid, error);
         }
     }
-    for value in ["", "0", "1"] {
+    {
+        let mut blank_estimated = records.clone();
+        for record in &mut blank_estimated {
+            record.push(String::new());
+        }
+        *blank_estimated[2].last_mut().unwrap() = "estimated_amount".to_owned();
+        let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&blank_estimated), false);
+        assert!(rows["payer_charge"].is_empty());
+    }
+    for value in ["0", "1"] {
         let mut invalid = records.clone();
         for record in &mut invalid {
             record.push(String::new());
@@ -344,7 +353,7 @@ fn v3_tall_service_only_rejects_values() {
         assert_historical_csv_error(
             InputFormat::TallCsv,
             &invalid,
-            "headers mix V2 and V3 payer profiles",
+            "estimated_amount is not valid for CMS V3",
         );
     }
 }

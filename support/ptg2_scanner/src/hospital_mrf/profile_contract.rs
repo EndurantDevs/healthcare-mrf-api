@@ -37,6 +37,16 @@ impl CmsProfile {
     }
 }
 
+fn is_producer_v3_csv_version_variant(version: &str) -> bool {
+    let trimmed = version.trim();
+    matches!(
+        trimmed,
+        "3.00" | "3.0,0" | "3.0.2" | "3.2.0" | "4.1.0" | "4.3.0" | "5.0.0" | "2026.1.0" | "9"
+    ) || trimmed.eq_ignore_ascii_case("v3.0")
+        || trimmed.eq_ignore_ascii_case("v3.0.0")
+        || trimmed.eq_ignore_ascii_case("version 4.0")
+}
+
 fn is_v3_only_code_type(value: &str) -> bool {
     matches!(value, "CMG" | "MS-LTC-DRG")
 }

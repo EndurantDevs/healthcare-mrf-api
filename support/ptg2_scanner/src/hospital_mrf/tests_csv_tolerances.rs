@@ -216,7 +216,7 @@ include!("tests_metadata_address.rs");
             for (field, value, error) in [
                 ("type_2_npi", "", "type_2_npi"), ("attester_name", "", "attester_name"),
                 (ATTESTATION_TEXT, "1", "attestation value must be true or false"),
-                ("version", "5.0.0", "unsupported CMS CSV version"),
+                ("version", "99.0.0", "unsupported CMS CSV version"),
             ] {
                 let mut records = fixture.clone();
                 let index = csv_fixture_index(&records[0], field);
@@ -566,3 +566,5 @@ include!("tests_metadata_address.rs");
             "CSV record exceeds configured limit",
         );
     }
+
+include!("tests_producer_tolerances.rs");

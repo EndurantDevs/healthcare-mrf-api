@@ -44,16 +44,16 @@ struct WidePayerColumns {
     payer_name: String,
     plan_name: String,
     negotiated_rate_term: Option<String>,
-    standard_charge_dollar: usize,
-    standard_charge_percentage: usize,
-    standard_charge_algorithm: usize,
+    standard_charge_dollar: Option<usize>,
+    standard_charge_percentage: Option<usize>,
+    standard_charge_algorithm: Option<usize>,
     estimated_amount: Option<usize>,
     median_amount: Option<usize>,
     percentile_10: Option<usize>,
     percentile_90: Option<usize>,
     allowed_count: Option<usize>,
-    methodology: usize,
-    additional_payer_notes: usize,
+    methodology: Option<usize>,
+    additional_payer_notes: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +63,7 @@ struct WideCsvColumns {
     common: CommonCsvColumns,
     payers: Vec<WidePayerColumns>,
     duplicate_columns: Vec<(usize, usize)>,
+    orphan_empty_columns: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -97,16 +98,16 @@ fn reject_used_wide_payer_placeholder(
         return Ok(());
     }
     let evidence_columns = [
-        Some(payer.standard_charge_dollar),
-        Some(payer.standard_charge_percentage),
-        Some(payer.standard_charge_algorithm),
+        payer.standard_charge_dollar,
+        payer.standard_charge_percentage,
+        payer.standard_charge_algorithm,
         payer.estimated_amount,
         payer.median_amount,
         payer.percentile_10,
         payer.percentile_90,
         payer.allowed_count,
-        Some(payer.methodology),
-        Some(payer.additional_payer_notes),
+        payer.methodology,
+        payer.additional_payer_notes,
     ];
     if evidence_columns
         .iter()
