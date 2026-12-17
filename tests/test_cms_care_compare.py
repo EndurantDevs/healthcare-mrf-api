@@ -512,3 +512,239 @@ def test_care_compare_api_endpoints_validation_and_responses(monkeypatch):
     )
     assert resp_cmp.status == 200
     assert orjson.loads(resp_cmp.body)["query"]["condition"] == "hip_knee"
+
+
+class _MappingResult:
+    def __init__(self, rows: list[dict[str, object]]):
+        self._rows = rows
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return list(self._rows)
+
+
+class _CompareFakeSession:
+    def __init__(self, responses: list[list[dict[str, object]]]):
+        self._responses = list(responses)
+        self.queries: list[tuple[str, dict[str, object]]] = []
+
+    async def execute(self, stmt, params=None):
+        self.queries.append((str(stmt), dict(params or {})))
+        return _MappingResult(self._responses.pop(0) if self._responses else [])
+
+
+class _FakeNativeSelective:
+    def hospital_price_selector_sha256(self, kind: str, code_type: str, code: str) -> bytes:
+        assert (kind, code_type, code) == ("code", "CPT", "27447")
+        return b"\x11" * 32
+
+    def hospital_price_decode_selector_page(self, payload, kind, code_type, code, ranges, limit):
+        assert payload == b"sel-payload"
+        assert (kind, code_type, code, limit) == ("code", "CPT", "27447", 64)
+        return {"found": True, "refs": [12, 15]}
+
+    def hospital_price_decode_selected_service_block(self, payload, bounds, charge_keys):
+        assert payload == b"svc-payload"
+        assert bounds == (10, 5, 10, 8)
+        assert charge_keys == [12, 15]
+        return [
+            {
+                "codes": [{"code_type": "CPT", "code": "27447"}],
+                "charges": [
+                    {"charge_key": 12, "gross_charge": 25000.0, "discounted_cash": 14000.0, "minimum": 9500.0},
+                    {"charge_key": 15, "maximum": 21000.0},
+                ],
+            },
+            {
+                "codes": [{"code_type": "CPT", "code": "99999"}],
+                "charges": [{"charge_key": 12, "discounted_cash": 1.0}],
+            },
+        ]
+
+
+class _FakeNativeFallback:
+    def hospital_price_selector_sha256(self, kind: str, code_type: str, code: str) -> bytes:
+        return b"\x22" * 32
+
+    def hospital_price_decode_selector_page(self, payload, kind, code_type, code, ranges, limit):
+        if payload == b"miss":
+            return {"found": False, "refs": [99]}
+        if payload == b"full":
+            return {"found": True, "refs": list(range(64))}
+        return {"found": True, "refs": [4]}
+
+    def hospital_price_decode_service_block(self, payload):
+        return [
+            {
+                "codes": [{"code_type": "CPT", "code": "27447"}],
+                "charges": [
+                    {"charge_key": 3, "discounted_cash": 999.0},
+                    {"charge_key": 4, "discounted_cash": 12500.0, "minimum": 8200.0},
+                ],
+            }
+        ]
+
+
+def _sample_compare_candidates() -> list[dict[str, object]]:
+    return [
+        {
+            "medicare_ccn": "030119",
+            "facility_name": "BROKEN BLOCK HOSPITAL",
+            "city": "GILBERT",
+            "state": "AZ",
+            "zip_code": "85297",
+            "overall_star_rating": 5.0,
+            "measures_total": 10,
+            "measures_better": 4,
+            "measures_same": 6,
+            "measures_worse": 0,
+            "hospital_id": "hospital-000001",
+            "match_method": "mrf_header_npi_unique",
+            "match_confidence": 0.99,
+            "version_id": "v-bad",
+        },
+        {
+            "medicare_ccn": "030024",
+            "facility_name": "HEALTHY BLOCK HOSPITAL",
+            "city": "PHOENIX",
+            "state": "AZ",
+            "zip_code": "85013",
+            "overall_star_rating": 4.0,
+            "measures_total": 8,
+            "measures_better": 3,
+            "measures_same": 5,
+            "measures_worse": 0,
+            "hospital_id": "hospital-000002",
+            "match_method": "mrf_header_npi_unique",
+            "match_confidence": 0.99,
+            "version_id": "v-good",
+        },
+    ]
+
+
+def test_compare_reads_packed_data_blocks(monkeypatch):
+    """Compare price decoding must query hospital_price_packed_root and hospital_price_data_block."""
+    monkeypatch.setattr(care_compare_serving, "_NATIVE", _FakeNativeSelective())
+    session = _CompareFakeSession(
+        [
+            [{"payload": b"sel-payload", "page_index": 0, "page_count": 1}],
+            [
+                {
+                    "block_ordinal": 2,
+                    "logical_first": 10,
+                    "logical_count": 5,
+                    "secondary_first": 10,
+                    "secondary_count": 8,
+                    "payload": b"svc-payload",
+                }
+            ],
+        ]
+    )
+    summary = asyncio.run(care_compare_serving._read_version_code_prices(session, "mrf", "v1", "CPT", "27447"))
+    assert summary == {
+        "gross_charge": 25000.0,
+        "discounted_cash": 14000.0,
+        "min_negotiated": 9500.0,
+        "max_negotiated": 21000.0,
+    }
+    sel_sql, svc_sql = session.queries[0][0], session.queries[1][0]
+    assert "hospital_price_selector_page" not in sel_sql
+    assert '"mrf"."hospital_price_packed_root"' in sel_sql
+    assert "block.block_kind = 3" in sel_sql
+    assert "candidate.block_kind = 1" in svc_sql
+
+
+def test_compare_fallback_and_selector_bounds(monkeypatch):
+    """Compare decoding must support full-block fallback, reject invalid refs, and cap at 64 keys."""
+    monkeypatch.setattr(care_compare_serving, "_NATIVE", _FakeNativeFallback())
+    assert care_compare_serving._selector_page_refs({"found": True, "refs": "bad"}, 64) == []
+    miss_session = _CompareFakeSession([[{"payload": b"miss", "page_index": 0, "page_count": 1}]])
+    assert (
+        asyncio.run(care_compare_serving._read_version_code_prices(miss_session, "mrf", "v1", "CPT", "27447")) is None
+    )
+    full_session = _CompareFakeSession(
+        [
+            [
+                {"payload": b"full", "page_index": 0, "page_count": 2},
+                {"payload": b"full", "page_index": 1, "page_count": 2},
+            ]
+        ]
+    )
+    assert (
+        len(asyncio.run(care_compare_serving._find_charge_keys_for_code(full_session, "mrf", "v1", "CPT", "27447")))
+        == 64
+    )
+    hit_session = _CompareFakeSession(
+        [
+            [{"payload": b"hit", "page_index": 0, "page_count": 1}],
+            [
+                {
+                    "block_ordinal": 0,
+                    "logical_first": 0,
+                    "logical_count": 1,
+                    "secondary_first": 0,
+                    "secondary_count": 5,
+                    "payload": b"svc",
+                }
+            ],
+        ]
+    )
+    summary = asyncio.run(care_compare_serving._read_version_code_prices(hit_session, "mrf", "v1", "CPT", "27447"))
+    assert summary == {
+        "gross_charge": None,
+        "discounted_cash": 12500.0,
+        "min_negotiated": 8200.0,
+        "max_negotiated": None,
+    }
+
+
+def test_compare_requires_packed_tables(monkeypatch):
+    """Compare must raise CareCompareUnavailableError when packed price tables are absent."""
+    monkeypatch.setattr(care_compare_serving, "_NATIVE", _FakeNativeFallback())
+    monkeypatch.setattr(care_compare_serving, "_require_care_compare_tables", AsyncMock())
+
+    async def _has_table_without_packed_root(_session, _schema, table):
+        return table != "hospital_price_packed_root"
+
+    monkeypatch.setattr(care_compare_serving, "_has_table", _has_table_without_packed_root)
+    with pytest.raises(care_compare_serving.CareCompareUnavailableError):
+        asyncio.run(
+            care_compare_serving.compare_hospital_prices_and_quality(
+                _CompareFakeSession([]), {"code_type": "CPT", "code": "27447"}
+            )
+        )
+
+
+def test_compare_skips_corrupt_decode(monkeypatch):
+    """Compare must stream bounded packed candidates and isolate per-hospital decode errors."""
+    monkeypatch.setattr(care_compare_serving, "_NATIVE", _FakeNativeFallback())
+    monkeypatch.setattr(care_compare_serving, "_require_care_compare_tables", AsyncMock())
+    monkeypatch.setattr(care_compare_serving, "_has_table", AsyncMock(return_value=True))
+    session = _CompareFakeSession([_sample_compare_candidates(), []])
+
+    async def _fake_read_prices(_session, _schema, version_id, _code_type, _code):
+        if version_id == "v-bad":
+            raise ValueError("corrupt packed payload")
+        return {
+            "gross_charge": 20000.0,
+            "discounted_cash": 11000.0,
+            "min_negotiated": 8500.0,
+            "max_negotiated": 15000.0,
+        }
+
+    monkeypatch.setattr(care_compare_serving, "_read_version_code_prices", _fake_read_prices)
+    compare_payload = asyncio.run(
+        care_compare_serving.compare_hospital_prices_and_quality(
+            session, {"code_type": "CPT", "code": "27447", "state": "AZ", "limit": "5"}
+        )
+    )
+    cand_sql, cand_params = session.queries[0]
+    assert "hospital_price_selector_page" not in cand_sql
+    assert "ordered_links AS MATERIALIZED" in cand_sql
+    assert "hospital_price_packed_root" in cand_sql
+    assert cand_params["max_candidates"] == 80
+    assert compare_payload["summary"]["hospitals_evaluated"] == 2
+    assert compare_payload["summary"]["hospitals_with_prices"] == 1
+    assert compare_payload["items"][0]["hospital_id"] == "hospital-000002"
