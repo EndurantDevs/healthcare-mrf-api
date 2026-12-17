@@ -2258,6 +2258,34 @@ def _idaho_medicaid_provider_directory_override(
     }
 
 
+def _wyoming_medicaid_provider_directory_override(
+    directory,
+    seed_row_by_field: dict[str, Any],
+) -> dict[str, Any]:
+    """Serialize Wyoming Medicaid resource scans to avoid concurrent HAPI cursor eviction."""
+    return {
+        "api_base": directory.WYOMING_PROVIDER_DIRECTORY_BASE,
+        "canonical_api_base": directory.WYOMING_PROVIDER_DIRECTORY_BASE,
+        "requires_registration": False,
+        "auth_type": "none",
+        "last_validated_status": "valid",
+        "endpoints": directory._source_override_endpoint_fields(directory.WYOMING_PROVIDER_DIRECTORY_BASE),
+        "metadata": {
+            "provider_directory_override": "wyoming_medicaid_public_providerdirectory",
+            "provider_directory_override_reason": (
+                "Wyoming Medicaid serves public R4 Provider Directory collections whose opaque "
+                "HAPI _getpages cursors require sequential single-collection traversal."
+            ),
+            "provider_directory_previous_api_base": directory._clean_text(seed_row_by_field.get("api_base")),
+            "provider_directory_confirmed_base": directory.WYOMING_PROVIDER_DIRECTORY_BASE,
+            "provider_directory_confirmed_metadata_url": (f"{directory.WYOMING_PROVIDER_DIRECTORY_BASE}/metadata"),
+            "provider_directory_supported_resources": list(directory.DEFAULT_RESOURCES),
+            "provider_directory_expected_nonempty_resources": sorted(directory.STATE_EXPECTED_NONEMPTY_RESOURCES),
+            "provider_directory_resource_scan_concurrency": 1,
+        },
+    }
+
+
 def _seven_resource_state_override(
     directory,
     seed_row_by_field: dict[str, Any],
@@ -2324,4 +2352,6 @@ def state_public_provider_directory_override(
         directory.IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE,
     }:
         return _idaho_medicaid_provider_directory_override(directory, seed_row_by_field)
+    if api_base == directory.WYOMING_PROVIDER_DIRECTORY_BASE:
+        return _wyoming_medicaid_provider_directory_override(directory, seed_row_by_field)
     return None
