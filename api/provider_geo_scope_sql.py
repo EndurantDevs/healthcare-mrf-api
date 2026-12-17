@@ -8,6 +8,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from sqlalchemy import text
+
 from process.provider_geo_search import DEFAULT_MIN_ADDRESS_SCORE
 
 _PROVIDER_COLUMN = re.compile(r"(?<![\w.])d\s*\.")
@@ -15,11 +17,30 @@ _SEARCH_ADDRESS_COLUMN = re.compile(r"(?<![\w.])a\s*\.\s*([a-z_][a-z0-9_]*)", re
 _MIN_ADDRESS_SCORE = re.compile(r"(?<![\w.])a\.address_score >= (\d+)")
 # A wider radius holds more rows to scan, so it pays to look up more matched names instead.
 _NPI_LOOKUPS_PER_MILE = 2_000.0
+_MAX_NAME_LOOKUP_NPIS = 20_000
 PROJECTED_TOTAL_SQL = (
     "COUNT(*) FILTER (WHERE NOT a.shares_identity) "
     "+ COUNT(DISTINCT (a.npi, a.address_key)) FILTER (WHERE a.shares_identity)"
 )
 _GEO_CENTER = "Geography(ST_MakePoint(CAST(:in_long AS double precision), CAST(:in_lat AS double precision)))"
+_TYPE_ORDER = "CASE {alias}.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END"
+_NPI_INDEX_COVERED_COLUMNS = frozenset(
+    {
+        "npi",
+        "geo",
+        "address_key",
+        "location_key",
+        "type",
+        "zip5",
+        "state_name",
+        "lat",
+        "long",
+        "address_precision",
+        "shares_identity",
+        "entity_type_code",
+        "address_score",
+    }
+)
 
 
 def _is_balanced_parentheses(sql_fragment: str) -> bool:
@@ -83,29 +104,63 @@ def _needs_deferred_location_key(deferred_exists: str) -> bool:
     }
 
 
+def can_lookup_name_npis(nearby: Any) -> bool:
+    """Return whether selective name matches can probe provider_geo_search via its NPI index."""
+    min_score = _MIN_ADDRESS_SCORE.search(nearby.search_extra_clause)
+    return (
+        nearby.search_has_npi_index
+        and not nearby.use_taxonomy_filter
+        and min_score is not None
+        and int(min_score[1]) >= DEFAULT_MIN_ADDRESS_SCORE
+    )
+
+
+def name_probe_cap(radius: float) -> int:
+    """Return the maximum matched-NPI count that uses direct NPI lookups for this radius."""
+    return min(max(int(float(radius) * _NPI_LOOKUPS_PER_MILE), 0), _MAX_NAME_LOOKUP_NPIS)
+
+
+def _name_lookup_cap_sql() -> str:
+    return f"LEAST(:radius * {_NPI_LOOKUPS_PER_MILE}, {_MAX_NAME_LOOKUP_NPIS}.0)"
+
+
+def _name_probe_limit_sql() -> str:
+    return (
+        f"CAST(FLOOR(LEAST(GREATEST(:radius * {_NPI_LOOKUPS_PER_MILE}, 0.0), "
+        f"{_MAX_NAME_LOOKUP_NPIS}.0)) AS integer) + 1"
+    )
+
+
+def unscoped_name_scope(nearby: Any) -> tuple[str, str, bool] | None:
+    """Return local filters, deferred EXISTS, and capped-probe eligibility for unscoped name geo reads."""
+    if not nearby.search_provider_facts or not nearby.ilike_clause:
+        return None
+    stripped_extra, has_plan = strip_plan_membership_clause(nearby.search_extra_clause, nearby.plan_member_sql)
+    if has_plan or _PROVIDER_COLUMN.search(stripped_extra):
+        return None
+    local_extra, deferred_exists = split_deferred_npi_exists(stripped_extra)
+    use_capped_probe = bool(nearby.name_has_trigram and can_lookup_name_npis(nearby))
+    return local_extra, deferred_exists, use_capped_probe
+
+
 def search_scope_cte(nearby: Any) -> tuple[str, str, str, str, bool]:
-    """Build a materialized plan and/or name NPI scope CTE for provider_geo_search queries."""
+    """Build a materialized plan-scope (or plan+name) NPI CTE for provider_geo_search queries."""
     if not nearby.search_provider_facts:
         return "", "", nearby.search_extra_clause, "", False
     stripped_extra, has_plan = strip_plan_membership_clause(nearby.search_extra_clause, nearby.plan_member_sql)
-    can_materialize_name = bool(nearby.ilike_clause) and not _PROVIDER_COLUMN.search(stripped_extra)
-    if not has_plan and not can_materialize_name:
+    if not has_plan:
         return "", "", nearby.search_extra_clause, "", False
     local_extra, deferred_exists = split_deferred_npi_exists(stripped_extra)
+    can_materialize_name = bool(nearby.ilike_clause) and not _PROVIDER_COLUMN.search(stripped_extra)
     if can_materialize_name:
-        if has_plan:
-            cte_sql = (
-                "matched_npis AS MATERIALIZED (\n"
-                "    SELECT DISTINCT d.npi\n"
-                f"      FROM ({nearby.plan_member_sql}) AS _plan_scope\n"
-                "      JOIN mrf.npi AS d ON d.npi = _plan_scope.npi\n"
-                f"     WHERE TRUE{nearby.ilike_clause}\n"
-                ")"
-            )
-        else:
-            cte_sql = (
-                f"matched_npis AS MATERIALIZED (\n    SELECT d.npi FROM mrf.npi AS d WHERE TRUE{nearby.ilike_clause}\n)"
-            )
+        cte_sql = (
+            "matched_npis AS MATERIALIZED (\n"
+            "    SELECT DISTINCT d.npi\n"
+            f"      FROM ({nearby.plan_member_sql}) AS _plan_scope\n"
+            "      JOIN mrf.npi AS d ON d.npi = _plan_scope.npi\n"
+            f"     WHERE TRUE{nearby.ilike_clause}\n"
+            ")"
+        )
         return cte_sql, "matched_npis", local_extra, deferred_exists, True
     cte_sql = (
         "plan_members AS MATERIALIZED (\n"
@@ -335,6 +390,382 @@ def projected_full_join_eligible_cte(
                   WHEN 'secondary' THEN 3
                   ELSE 9
               END ASC,
+              {tiebreaker}
+)"""
+
+
+def _local_matched_ctes(nearby: Any, *, columns: str, predicates: str, gate_sql: str = "") -> str:
+    """Scan local projected rows in the radius, then check mrf.npi once per distinct local NPI by PK."""
+    return f"""local_rows AS MATERIALIZED (
+    SELECT {columns}
+      FROM {nearby.search_table_sql} AS a
+     WHERE {gate_sql}{predicates}
+),
+local_matched AS MATERIALIZED (
+    SELECT u.npi
+      FROM (SELECT DISTINCT npi FROM local_rows) AS u
+     WHERE EXISTS (
+         SELECT 1
+           FROM mrf.npi AS d
+          WHERE d.npi = u.npi{nearby.ilike_clause}
+         OFFSET 0
+     )
+)"""
+
+
+def _npi_lookup_projection(columns: str, predicates: str, deferred_exists: str) -> str:
+    """Select only covered npi_def45 columns when possible so Postgres can use an Index Only Scan."""
+    referenced_columns = {
+        col.lower()
+        for fragment in (columns, predicates, deferred_exists)
+        for col in _SEARCH_ADDRESS_COLUMN.findall(fragment)
+    }
+    if referenced_columns and referenced_columns <= _NPI_INDEX_COVERED_COLUMNS:
+        return ", ".join(f"a.{col}" for col in sorted(referenced_columns))
+    return "*"
+
+
+def _npi_lookup_predicates(
+    scoped_nearby: Any,
+    predicates: str,
+    *,
+    taxonomy_where: str | None = None,
+    bbox_clause: str = "",
+    search_geo_predicates=None,
+) -> str:
+    """Prefer zip5 over uncovered zip5_valid in npi_def45 lookups so heap fetches stay at zero."""
+    if search_geo_predicates is None or not scoped_nearby.search_has_zip5_valid:
+        return predicates
+    if _SEARCH_ADDRESS_COLUMN.findall(scoped_nearby.search_extra_clause):
+        extra_columns = {col.lower() for col in _SEARCH_ADDRESS_COLUMN.findall(scoped_nearby.search_extra_clause)}
+        if not extra_columns <= _NPI_INDEX_COVERED_COLUMNS:
+            return predicates
+    covered_nearby = replace(scoped_nearby, search_has_zip5_valid=False)
+    return search_geo_predicates(covered_nearby, taxonomy_where or "") + ("\n   " + bbox_clause if bbox_clause else "")
+
+
+def _unscoped_name_source_ctes(
+    nearby: Any,
+    *,
+    columns: str,
+    predicates: str,
+    lookup_predicates: str,
+    deferred_exists: str,
+    use_capped_probe: bool,
+) -> tuple[str, str]:
+    """Build bounded CTEs and FROM SQL for unscoped name-filtered provider_geo_search queries."""
+    if not use_capped_probe:
+        ctes = _local_matched_ctes(nearby, columns=columns, predicates=predicates)
+        from_sql = "local_rows AS a\n      JOIN local_matched AS matched_local ON matched_local.npi = a.npi"
+        return ctes, from_sql
+    cap_sql = _name_lookup_cap_sql()
+    probe_limit_sql = _name_probe_limit_sql()
+    lookup_projection = _npi_lookup_projection(columns, lookup_predicates, deferred_exists)
+    ctes = (
+        "matched_npis AS MATERIALIZED (\n"
+        f"    SELECT d.npi FROM mrf.npi AS d WHERE TRUE{nearby.ilike_clause}\n"
+        f"     LIMIT {probe_limit_sql}\n"
+        "),\n"
+        + _local_matched_ctes(
+            nearby,
+            columns=columns,
+            predicates=predicates,
+            gate_sql=f"(SELECT COUNT(*) FROM matched_npis) > {cap_sql}\n       AND ",
+        )
+    )
+    from_sql = f"""(
+          SELECT {columns}
+            FROM matched_npis AS named
+           CROSS JOIN LATERAL (
+              SELECT {lookup_projection}
+                FROM {nearby.search_table_sql} AS a
+               WHERE a.npi = named.npi
+                 AND a.address_score >= {DEFAULT_MIN_ADDRESS_SCORE}
+              OFFSET 0
+           ) AS a
+           WHERE (SELECT COUNT(*) FROM matched_npis) <= {cap_sql}
+             AND {lookup_predicates}
+          UNION ALL
+          SELECT local_a.*
+            FROM local_rows AS local_a
+            JOIN local_matched AS matched_local
+              ON matched_local.npi = local_a.npi
+      ) AS a"""
+    return ctes, from_sql
+
+
+def name_probe_sql(nearby: Any) -> str:
+    """Return a bounded probe of nationwide NPIs matching the name filter."""
+    return f"SELECT d.npi FROM mrf.npi AS d WHERE TRUE{nearby.ilike_clause} LIMIT :_name_probe_limit"
+
+
+async def fetch_unscoped_name_page(
+    connection,
+    nearby: Any,
+    batch_parameters_by_name: Mapping[str, Any],
+    *,
+    taxonomy_where: str,
+    search_geo_predicates,
+    hydrated_geo_cte,
+    nearest_first_pages,
+) -> Sequence[Any] | None:
+    """Serve an uncounted first page for unscoped name search without scanning all nationwide NPIs."""
+    scope = unscoped_name_scope(nearby)
+    if scope is None or nearby.include_total:
+        return None
+    _local_extra, _deferred_exists, use_capped_probe = scope
+    if use_capped_probe:
+        cap = name_probe_cap(float(batch_parameters_by_name["radius"]))
+        probe_entries = await connection.all(
+            text(name_probe_sql(nearby)),
+            **batch_parameters_by_name,
+            _name_probe_limit=cap + 1,
+        )
+        if not probe_entries:
+            return []
+        if len(probe_entries) <= cap:
+            probed_sql = projected_probed_name_page_sql(
+                nearby,
+                scope,
+                taxonomy_where=taxonomy_where,
+                search_geo_predicates=search_geo_predicates,
+                hydrated_geo_cte=hydrated_geo_cte,
+            )
+            matched_ids = [
+                int(entry._mapping["npi"]) if hasattr(entry, "_mapping") and "npi" in entry._mapping else int(entry[0])
+                for entry in probe_entries
+            ]
+            return await connection.all(text(probed_sql), **batch_parameters_by_name, _probe_matched_npis=matched_ids)
+    knn_sql = projected_knn_name_page_sql(
+        nearby,
+        scope,
+        taxonomy_where=taxonomy_where,
+        search_geo_predicates=search_geo_predicates,
+        hydrated_geo_cte=hydrated_geo_cte,
+    )
+    async with nearest_first_pages(connection, True):
+        return await connection.all(text(knn_sql), **batch_parameters_by_name)
+
+
+def projected_unscoped_name_count_sql(
+    nearby: Any,
+    scope: tuple[str, str, bool],
+    *,
+    taxonomy_where: str,
+    bbox_clause: str,
+    total_expr: str,
+    search_geo_predicates,
+) -> str:
+    """Count unscoped name-filtered projected offices without an unbounded nationwide NPI scan."""
+    local_extra, deferred_exists, use_capped_probe = scope
+    scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
+    predicates = search_geo_predicates(scoped_nearby, taxonomy_where) + ("\n   " + bbox_clause if bbox_clause else "")
+    lookup_predicates = _npi_lookup_predicates(
+        scoped_nearby,
+        predicates,
+        taxonomy_where=taxonomy_where,
+        bbox_clause=bbox_clause,
+        search_geo_predicates=search_geo_predicates,
+    )
+    inner_cols = (
+        "a.npi, a.address_key, a.shares_identity, a.location_key"
+        if _needs_deferred_location_key(deferred_exists)
+        else "a.npi, a.address_key, a.shares_identity"
+    )
+    ctes, from_sql = _unscoped_name_source_ctes(
+        nearby,
+        columns=inner_cols,
+        predicates=predicates,
+        lookup_predicates=lookup_predicates,
+        deferred_exists=deferred_exists,
+        use_capped_probe=use_capped_probe,
+    )
+    return f"""WITH {ctes}
+SELECT {total_expr} AS total_count
+  FROM {from_sql}
+ WHERE TRUE{deferred_exists};"""
+
+
+def projected_unscoped_name_page_sql(
+    nearby: Any,
+    scope: tuple[str, str, bool],
+    *,
+    taxonomy_where: str,
+    search_geo_predicates,
+    hydrated_geo_cte,
+) -> str:
+    """Build an unscoped name-filtered projected first page with its exact total."""
+    local_extra, deferred_exists, use_capped_probe = scope
+    scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
+    predicates = search_geo_predicates(scoped_nearby, taxonomy_where)
+    lookup_predicates = _npi_lookup_predicates(
+        scoped_nearby,
+        predicates,
+        taxonomy_where=taxonomy_where,
+        search_geo_predicates=search_geo_predicates,
+    )
+    page_columns = "a.npi, a.address_key, a.location_key, a.type, a.geo, a.shares_identity"
+    ctes, from_sql = _unscoped_name_source_ctes(
+        nearby,
+        columns=page_columns,
+        predicates=predicates,
+        lookup_predicates=lookup_predicates,
+        deferred_exists=deferred_exists,
+        use_capped_probe=use_capped_probe,
+    )
+    return f"""WITH {ctes},
+named_geo AS MATERIALIZED (
+    SELECT a.*
+      FROM {from_sql}
+     WHERE TRUE{deferred_exists}
+),
+page_geo AS MATERIALIZED (
+    SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
+           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+      FROM named_geo AS a
+     ORDER BY a.geo <-> {_GEO_CENTER},
+              a.npi, a.address_key,
+              {_TYPE_ORDER.format(alias="a")},
+              a.location_key
+     LIMIT :limit
+),
+{hydrated_geo_cte(None, nearby, include_position=False)}
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display,
+       (SELECT {PROJECTED_TOTAL_SQL} FROM named_geo AS a) AS _geo_total
+  FROM hydrated_geo
+  LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
+  LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
+ ORDER BY hydrated_geo.cursor_distance_meters, hydrated_geo.npi_code, hydrated_geo.address_key,
+          {_TYPE_ORDER.format(alias="hydrated_geo")},
+          hydrated_geo.location_key;"""
+
+
+def projected_knn_name_page_sql(
+    nearby: Any,
+    scope: tuple[str, str, bool],
+    *,
+    taxonomy_where: str,
+    search_geo_predicates,
+    hydrated_geo_cte,
+) -> str:
+    """Build an uncounted nearest-first KNN first page with per-NPI PK name probes."""
+    local_extra, deferred_exists, _use_capped_probe = scope
+    scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
+    predicates = search_geo_predicates(scoped_nearby, taxonomy_where)
+    return f"""WITH page_geo AS MATERIALIZED (
+    SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
+           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+      FROM {nearby.search_table_sql} AS a
+     WHERE {predicates}
+       AND EXISTS (
+           SELECT 1
+             FROM mrf.npi AS d
+            WHERE d.npi = a.npi{nearby.ilike_clause}
+           OFFSET 0
+       ){deferred_exists}
+     ORDER BY a.geo <-> {_GEO_CENTER},
+              a.npi, a.address_key,
+              {_TYPE_ORDER.format(alias="a")},
+              a.location_key
+     LIMIT :limit
+),
+{hydrated_geo_cte(None, nearby, include_position=False)}
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
+  FROM hydrated_geo
+  LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
+  LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
+ ORDER BY hydrated_geo.cursor_distance_meters, hydrated_geo.npi_code, hydrated_geo.address_key,
+          {_TYPE_ORDER.format(alias="hydrated_geo")},
+          hydrated_geo.location_key;"""
+
+
+def projected_probed_name_page_sql(
+    nearby: Any,
+    scope: tuple[str, str, bool],
+    *,
+    taxonomy_where: str,
+    search_geo_predicates,
+    hydrated_geo_cte,
+) -> str:
+    """Build an uncounted first page from a selective probed NPI array via the NPI covering index."""
+    local_extra, deferred_exists, _use_capped_probe = scope
+    scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
+    predicates = search_geo_predicates(scoped_nearby, taxonomy_where)
+    lookup_predicates = _npi_lookup_predicates(
+        scoped_nearby,
+        predicates,
+        taxonomy_where=taxonomy_where,
+        search_geo_predicates=search_geo_predicates,
+    )
+    page_columns = "a.npi, a.address_key, a.location_key, a.type, a.geo"
+    lookup_projection = _npi_lookup_projection(page_columns, lookup_predicates, deferred_exists)
+    return f"""WITH page_geo AS MATERIALIZED (
+    SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
+           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+      FROM UNNEST(CAST(:_probe_matched_npis AS bigint[])) AS named(npi)
+     CROSS JOIN LATERAL (
+        SELECT {lookup_projection}
+          FROM {nearby.search_table_sql} AS a
+         WHERE a.npi = named.npi
+           AND a.address_score >= {DEFAULT_MIN_ADDRESS_SCORE}
+        OFFSET 0
+     ) AS a
+     WHERE {lookup_predicates}{deferred_exists}
+     ORDER BY a.geo <-> {_GEO_CENTER},
+              a.npi, a.address_key,
+              {_TYPE_ORDER.format(alias="a")},
+              a.location_key
+     LIMIT :limit
+),
+{hydrated_geo_cte(None, nearby, include_position=False)}
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
+  FROM hydrated_geo
+  LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
+  LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
+ ORDER BY hydrated_geo.cursor_distance_meters, hydrated_geo.npi_code, hydrated_geo.address_key,
+          {_TYPE_ORDER.format(alias="hydrated_geo")},
+          hydrated_geo.location_key;"""
+
+
+def projected_unscoped_name_eligible_cte(
+    nearby: Any,
+    scope: tuple[str, str, bool],
+    *,
+    relation_name: str,
+    filters: str,
+    lookup_filters: str,
+    radius: str,
+    row_keys: tuple[str, ...],
+    tiebreaker: str,
+) -> str:
+    """Build the eligible-geo CTE for unscoped name-filtered cursor and imported geo queries."""
+    _local_extra, deferred_exists, use_capped_probe = scope
+    address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
+    projected_columns = tuple(dict.fromkeys(("npi", "address_key", "geo", "type", *row_keys)))
+    local_columns = ", ".join(f"a.{column}" for column in projected_columns)
+    predicates = f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){filters}"
+    lookup_predicates = f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){lookup_filters}"
+    ctes, from_sql = _unscoped_name_source_ctes(
+        nearby,
+        columns=local_columns,
+        predicates=predicates,
+        lookup_predicates=lookup_predicates,
+        deferred_exists=deferred_exists,
+        use_capped_probe=use_capped_probe,
+    )
+    return f"""{ctes},
+{relation_name} AS MATERIALIZED (
+    SELECT DISTINCT ON (a.npi, a.address_key)
+           a.npi AS npi_code,
+           a.address_key,
+           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters,
+           {address_key_columns}
+      FROM {from_sql}
+     WHERE TRUE{deferred_exists}
+     ORDER BY a.npi ASC,
+              a.address_key ASC,
+              a.geo <-> {_GEO_CENTER} ASC,
+              {_TYPE_ORDER.format(alias="a")} ASC,
               {tiebreaker}
 )"""
 

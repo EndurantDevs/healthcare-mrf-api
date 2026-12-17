@@ -2019,13 +2019,10 @@ def test_names_like_filter_clause_tokenizes_punctuation_as_and_terms(monkeypatch
     assert ":name_like_0_1" in clause
 
 
-@pytest.mark.parametrize("query_param", ["q", "name_like"])
 @pytest.mark.asyncio
-async def test_get_all_punctuation_only_name_filters_fail_closed(
-    monkeypatch,
-    query_param,
-):
-    """A supplied name filter with no searchable tokens cannot widen the query."""
+async def test_get_all_punctuation_only_name_filters_fail_closed(monkeypatch):
+    """Legacy punctuation-only name_like fails closed while invalid q is rejected before DB execution."""
+    import sanic
 
     conn = RecordingConnection()
     monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(conn))
@@ -2033,7 +2030,7 @@ async def test_get_all_punctuation_only_name_filters_fail_closed(
     await get_all(
         types.SimpleNamespace(
             args={
-                query_param: "---",
+                "name_like": "---",
                 "include_total": "false",
                 "limit": "5",
                 "start": "0",
@@ -2043,6 +2040,21 @@ async def test_get_all_punctuation_only_name_filters_fail_closed(
 
     page_sql = next(sql for sql, _params in conn.sql_calls if "page_npis AS" in sql)
     assert "WHERE FALSE" in page_sql
+
+    conn.sql_calls.clear()
+    for bad_q in ("---", "D", "D a", "%%%"):
+        with pytest.raises(sanic.exceptions.InvalidUsage):
+            await get_all(
+                types.SimpleNamespace(
+                    args={
+                        "q": bad_q,
+                        "include_total": "false",
+                        "limit": "5",
+                        "start": "0",
+                    }
+                )
+            )
+    assert conn.sql_calls == []
 
 
 @pytest.mark.asyncio

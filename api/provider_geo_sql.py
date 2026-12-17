@@ -16,11 +16,17 @@ from sqlalchemy import BigInteger, bindparam, column, select, table, text
 from api.custom_import_provider_sql import ProviderImportQuery
 from api.provider_geo_scope_sql import (
     PROJECTED_TOTAL_SQL,
+    fetch_unscoped_name_page,
     nearby_claims_code_filters,
     projected_full_join_count_sql,
     projected_full_join_eligible_cte,
     projected_full_join_page_sql,
+    projected_knn_name_page_sql,
+    projected_unscoped_name_count_sql,
+    projected_unscoped_name_eligible_cte,
+    projected_unscoped_name_page_sql,
     search_scope_cte,
+    unscoped_name_scope,
 )
 from api.provider_geo_search import nearest_first_pages
 from api.provider_list_sql import _address_zip5_filter, _provider_list_connection, _provider_list_parameters
@@ -119,6 +125,8 @@ class NearbySqlQuery:
     search_has_npi_exists: bool = False
     use_resolved_taxonomy_arrays: bool = False
     plan_member_sql: str | None = None
+    name_has_trigram: bool = True
+    include_total: bool = True
 
     @property
     def search_extra_clause(self) -> str:
@@ -429,6 +437,23 @@ def _projected_eligible_geo_cte(
     nearby: NearbySqlQuery, *, spatial_first: bool, cursor_bounded: bool, radius: str
 ) -> str | None:
     """Return a materialized-scope eligible-geo CTE when provider_geo_search carries plan/name filters."""
+    unscoped = unscoped_name_scope(nearby)
+    if unscoped is not None:
+        local_extra, _deferred_exists, _use_capped_probe = unscoped
+        scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
+        _npi_column, _geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
+        lookup_nearby = replace(scoped_nearby, search_has_zip5_valid=False)
+        _lookup_npi_col, _lookup_source, lookup_filters = _native_geo_source(lookup_nearby, spatial_first=spatial_first)
+        return projected_unscoped_name_eligible_cte(
+            nearby,
+            unscoped,
+            relation_name=_NATIVE_GEO_RELATION,
+            filters=filters,
+            lookup_filters=lookup_filters,
+            radius=radius,
+            row_keys=_address_row_key_columns(nearby.address_table_sql),
+            tiebreaker=nearby_row_tiebreaker(nearby.address_table_sql),
+        )
     scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = search_scope_cte(nearby)
     if not scope_cte:
         return None
@@ -1093,6 +1118,18 @@ async def fetch_nearby_batch(
         if batch_rows:
             return batch_rows
         batch_parameters_by_name.update(_PAST_EVERY_IDENTITY, cursor_distance_meters=page_edge_meters)
+    if not cursor_clause and page_options_by_name.get("use_search_page") and nearby.search_table_sql:
+        uncounted_rows = await fetch_unscoped_name_page(
+            connection,
+            nearby,
+            batch_parameters_by_name,
+            taxonomy_where=_taxonomy_filter_where(nearby, on_search=True),
+            search_geo_predicates=_search_geo_predicates,
+            hydrated_geo_cte=_hydrated_geo_cte,
+            nearest_first_pages=nearest_first_pages,
+        )
+        if uncounted_rows is not None:
+            return uncounted_rows
     radius_sql = build_native_nearby_sql(nearby, cursor_clause=cursor_clause, **page_options_by_name)
     return await connection.all(text(radius_sql), **batch_parameters_by_name)
 
@@ -1210,6 +1247,16 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
             )
     taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
     total = PROJECTED_TOTAL_SQL if nearby.search_provider_facts else "COUNT(DISTINCT (a.npi, a.address_key))"
+    unscoped = unscoped_name_scope(nearby)
+    if unscoped is not None:
+        return projected_unscoped_name_count_sql(
+            nearby,
+            unscoped,
+            taxonomy_where=taxonomy_where,
+            bbox_clause=bbox_clause,
+            total_expr=total,
+            search_geo_predicates=_search_geo_predicates,
+        )
     # A plain IN lets the planner pick a nested loop: it underestimates the rows in the radius by orders of magnitude.
     if search_scope_cte(nearby)[0]:
         return projected_full_join_count_sql(
@@ -1272,19 +1319,12 @@ def _search_geo_predicates(nearby: NearbySqlQuery, taxonomy_where: str) -> str:
    {nearby.search_extra_clause}{nearby.ilike_clause}"""
 
 
-def _native_search_page(nearby: NearbySqlQuery) -> str:
-    """Limit physical search rows before hydrating wide provider/address records."""
-    taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
-    scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = search_scope_cte(nearby)
-    if scope_cte and clears_ilike:
-        return projected_full_join_page_sql(
-            nearby,
-            (scope_cte, scope_name, local_extra, deferred_exists),
-            taxonomy_where=taxonomy_where,
-            search_geo_predicates=_search_geo_predicates,
-            hydrated_geo_cte=_hydrated_geo_cte,
-        )
-    scope_prefix = ""
+def _native_search_page_source(
+    nearby: NearbySqlQuery,
+    taxonomy_where: str,
+    scope: tuple[str, str, str, str, bool],
+) -> tuple[str, str, str, str]:
+    scope_cte, scope_name, local_extra, deferred_exists, _clears_ilike = scope
     split = (
         _split_provider_filters(nearby.search_extra_clause, nearby.ilike_clause)
         if not nearby.search_provider_facts and not nearby.has_inline_provider_facts
@@ -1297,17 +1337,41 @@ def _native_search_page(nearby: NearbySqlQuery) -> str:
             _search_geo_predicates(scoped_nearby, taxonomy_where)
             + f"\n   AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
         )
-        scope_prefix = f"{scope_cte},\n"
-    elif split is not None:
+        return f"{scope_cte},\n", npi_column, npi_join, predicates
+    if split is not None:
         a_extra, provider_predicates = split
-        npi_column, npi_join = "a.npi", ""
         predicates = (
             _search_geo_predicates(replace(nearby, extra_clause=a_extra, ilike_clause=""), taxonomy_where)
             + f"\n   AND {_provider_exists_sql('a.npi', provider_predicates)}"
         )
-    else:
-        npi_column, npi_join = _search_npi_source(nearby)
-        predicates = _search_geo_predicates(nearby, taxonomy_where)
+        return "", "a.npi", "", predicates
+    npi_column, npi_join = _search_npi_source(nearby)
+    return "", npi_column, npi_join, _search_geo_predicates(nearby, taxonomy_where)
+
+
+def _native_search_page(nearby: NearbySqlQuery) -> str:
+    """Limit physical search rows before hydrating wide provider/address records."""
+    taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
+    unscoped = unscoped_name_scope(nearby)
+    if unscoped is not None:
+        builder = projected_unscoped_name_page_sql if nearby.include_total else projected_knn_name_page_sql
+        return builder(
+            nearby,
+            unscoped,
+            taxonomy_where=taxonomy_where,
+            search_geo_predicates=_search_geo_predicates,
+            hydrated_geo_cte=_hydrated_geo_cte,
+        )
+    scope = search_scope_cte(nearby)
+    if scope[0] and scope[4]:
+        return projected_full_join_page_sql(
+            nearby,
+            scope[:4],
+            taxonomy_where=taxonomy_where,
+            search_geo_predicates=_search_geo_predicates,
+            hydrated_geo_cte=_hydrated_geo_cte,
+        )
+    scope_prefix, npi_column, npi_join, predicates = _native_search_page_source(nearby, taxonomy_where, scope)
     return f"""WITH {scope_prefix}page_geo AS MATERIALIZED (
     SELECT {npi_column} AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
            a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
