@@ -513,33 +513,13 @@ def _build_office_entry(office_record: Any, location_id: str, location_key: str)
 
 
 def _hydrate_offices_sql(address_table: str, office_where: str) -> str:
-    """Build office hydration SQL using UNION ALL over direct/inferred NPI indexes on plain unified tables."""
+    """Build office hydration SQL using the serving coalesced-NPI index."""
     projection = """
            c.address_key::text AS location_id,
            c.location_key, c.entity_name, c.first_line, c.second_line,
            c.city_name, c.state_name, c.postal_code, c.country_code, c.lat, c.long,
            CASE c.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1
                        WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END AS type_rank"""
-    if not address_table.lstrip().startswith("(") and address_table.endswith(".entity_address_unified"):
-        return f"""
-        SELECT matched.npi, matched.location_id, matched.location_key, matched.entity_name,
-               matched.first_line, matched.second_line, matched.city_name, matched.state_name,
-               matched.postal_code, matched.country_code, matched.lat, matched.long, matched.type_rank
-          FROM (
-              SELECT c.npi AS npi,{projection}
-                FROM {address_table} AS c
-               WHERE c.npi = ANY(:page_npis) AND {office_where}
-              UNION ALL
-              SELECT c.inferred_npi AS npi,{projection}
-                FROM (
-                    SELECT * FROM {address_table} AS c_inf
-                     WHERE c_inf.inferred_npi = ANY(:page_npis)
-                    OFFSET 0
-                ) AS c
-               WHERE c.npi IS NULL AND {office_where}
-          ) AS matched
-         ORDER BY matched.npi ASC, matched.type_rank ASC, matched.location_id ASC, matched.location_key ASC
-        """
     return f"""
     SELECT COALESCE(c.npi, c.inferred_npi) AS npi,{projection}
       FROM {address_table} AS c
