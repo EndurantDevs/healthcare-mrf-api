@@ -16,7 +16,7 @@ from pathlib import PurePath
 from typing import Any
 
 from aiocsv import AsyncDictReader
-from aiofile import async_open
+from aiofiles import open as async_text_open
 from arq import create_pool
 from asyncpg import DuplicateTableError
 from dateutil.parser import parse as parse_date
@@ -1613,7 +1613,7 @@ async def _stage_provider_enrichment_rows(
     payload_rows: list[dict[str, Any]] = []
     save_tasks: list[asyncio.Task] = []
     model_columns = _model_columns(spec["model"])
-    async with async_open(local_path, "r", encoding=csv_encoding) as handle:
+    async with async_text_open(local_path, "r", encoding=csv_encoding, newline="") as handle:
         reader = AsyncDictReader(handle, delimiter=",")
         async for source_row_map in reader:
             stats.processed_rows += 1

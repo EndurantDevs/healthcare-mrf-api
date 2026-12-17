@@ -20,6 +20,7 @@ from typing import Any, Mapping
 import aiohttp
 from aiocsv import AsyncDictReader
 from aiofile import async_open
+from aiofiles import open as async_text_open
 from arq import Retry, create_pool
 from sqlalchemy import TEXT, BigInteger, Column, Float, Integer, String
 
@@ -1027,7 +1028,7 @@ async def _load_qpp_rows(
     progress_start = time.monotonic()
     progress_last = progress_start
 
-    async with async_open(path, "r", encoding="utf-8-sig") as handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as handle:
         reader = AsyncDictReader(handle)
         row_number = 0
         async for qpp_csv_fields in reader:
@@ -1143,7 +1144,7 @@ async def _load_svi_rows(
     progress_start = time.monotonic()
     progress_last = progress_start
     row_number = 0
-    async with async_open(path, "r", encoding="utf-8-sig") as handle:
+    async with async_text_open(path, "r", encoding="utf-8-sig", newline="") as handle:
         async for svi_csv_fields in AsyncDictReader(handle):
             row_number += 1
             if row_number == 1:

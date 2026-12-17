@@ -93,6 +93,39 @@ async def test_stage_rows_test_limit_flushes_partial_batch(monkeypatch, tmp_path
     assert saved_task_maps == [{"hospital_rows": [{"npi": 1}]}]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "cp1252"])
+async def test_stage_rows_reads_accented_text_exactly(monkeypatch, tmp_path, encoding):
+    """Accented names in a file longer than one read chunk must not repeat or shift any characters."""
+    source_rows = [
+        {"NPI": str(1000000000 + number), "ORGANIZATION NAME": f"Clínica Señor {number:05d}"} for number in range(15000)
+    ]
+    source_path = tmp_path / "source.csv"
+    source_path.write_text(
+        "NPI,ORGANIZATION NAME\n" + "".join(f"{row['NPI']},{row['ORGANIZATION NAME']}\n" for row in source_rows),
+        encoding=encoding,
+    )
+    saved_task_maps = []
+
+    async def save_rows(_worker_context_map, task_map):
+        saved_task_maps.append(task_map)
+
+    monkeypatch.setattr(enrichment, "_build_row_payload", lambda source_row, *_args: (dict(source_row), None))
+    monkeypatch.setattr(enrichment, "save_provider_enrichment_data", save_rows)
+    csv_encoding = enrichment._select_csv_encoding(str(source_path))
+
+    await enrichment._stage_provider_enrichment_rows(
+        _provider_import_state(batch_size=1000),
+        {},
+        {"model": enrichment.ProviderEnrollmentHospital, "task_key": "hospital_rows"},
+        str(source_path),
+        csv_encoding,
+    )
+
+    assert csv_encoding == encoding
+    assert [row for task_map in saved_task_maps for row in task_map["hospital_rows"]] == source_rows
+
+
 def test_record_source_stats_accumulates_dataset_totals():
     import_state = _provider_import_state()
     source_map = {
