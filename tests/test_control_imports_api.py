@@ -554,7 +554,15 @@ def test_control_wrapped_publish_importers_request_shutdown():
         == "https://raw.githubusercontent.com/hltiunn/provider-directory-db/main/data/retest_results.json"
     )
     assert npi_payload["run_shutdown"] is True
-    for importer in ("nucc", "cms-doctors", "provider-enrichment"):
+    for importer in (
+        "nucc",
+        "cms-doctors",
+        "provider-enrichment",
+        "places-zcta",
+        "lodes",
+        "medicare-enrollment",
+        "pharmacy-economics",
+    ):
         shutdown_payload_by_field = control_imports._adapter_payload(
             control_imports._SINGLE_JOB_ADAPTERS[importer],
             {"run_id": f"run_{importer}", "importer": importer},
