@@ -5,6 +5,7 @@
 import pytest
 
 from process.address_numeric_grid_alias import run_numeric_grid_alias
+from tests import provider_directory_address_overlay_alias_fast_pg_support as overlay_alias_pg
 from tests.address_evidence_alias_test_support import _insert_visible_address
 from tests.test_address_numeric_grid_alias_runtime_db import (
     _connect_runtime_database,
@@ -289,3 +290,45 @@ async def test_candidate_guard_binds_evidence_to_the_parent_policy():
     finally:
         await connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE;')
         await connection.close()
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_overlay_alias_parallel_ctas_matches_single_statement_parity(monkeypatch):
+    """Parallel deduplicated alias CTAS matches the single-statement rewrite exactly."""
+    await overlay_alias_pg.run_parallel_ctas_parity_check(monkeypatch)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_overlay_alias_violation_preserves_state_code_identity_mismatch(monkeypatch):
+    """Blank state_name with divergent state_code triggers source_identity_mismatch."""
+    await overlay_alias_pg.run_violation_state_code_check(monkeypatch)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_overlay_alias_merged_target_and_residual_multiplicity(monkeypatch):
+    """Merged targets fail integrity checks and count every duplicate staged row."""
+    await overlay_alias_pg.run_merged_target_and_multiplicity_check(monkeypatch)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_overlay_alias_parallel_planner_uses_gather_and_tid_scan(monkeypatch):
+    """Candidate and validation CTAS run parallel workers under Gather and UPDATE uses Tid Scan."""
+    await overlay_alias_pg.run_parallel_planner_check(monkeypatch)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_overlay_stage_parallel_indexes_build_all_valid_indexes(monkeypatch):
+    """Parallel stage-only overlay index builder builds all seven valid indexes."""
+    await overlay_alias_pg.run_parallel_stage_indexes_check(monkeypatch)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_overlay_alias_parallel_rejects_multi_hop_and_cleans_scratch(monkeypatch):
+    """Frozen multi-hop chains fail closed and leave no scratch tables."""
+    await overlay_alias_pg.run_multi_hop_cleanup_check(monkeypatch)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_overlay_live_table_indexes_stay_sequential_with_parallel_flag(monkeypatch):
+    """Live serving table index builds stay sequential even when parallel=True is passed."""
+    await overlay_alias_pg.run_live_table_sequential_guard_check(monkeypatch)

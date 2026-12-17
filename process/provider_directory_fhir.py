@@ -68561,43 +68561,18 @@ async def _create_provider_directory_address_overlay_indexes(
     *,
     include_premise_index: bool = False,
     include_scope_index: bool = False,
+    parallel: bool = False,
 ) -> None:
-    table_ref = _qt(schema, table_name)
-    statements = [
-        f"CREATE UNIQUE INDEX IF NOT EXISTS {_q(_address_overlay_index_name(table_name, 'source_record_idx'))} "
-        f"ON {table_ref} (source_record_id);",
-        f"CREATE INDEX IF NOT EXISTS {_q(_address_overlay_index_name(table_name, 'npi_idx'))} ON {table_ref} (npi);",
-        f"CREATE INDEX IF NOT EXISTS {_q(_address_overlay_index_name(table_name, 'address_key_idx'))} "
-        f"ON {table_ref} (address_key);",
-        f"CREATE INDEX IF NOT EXISTS {_q(_address_overlay_index_name(table_name, 'source_idx'))} "
-        f"ON {table_ref} (source_id);",
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(_address_overlay_index_name(table_name, "phone_idx"))}
-            ON {table_ref} (phone_number, npi)
-         WHERE phone_number IS NOT NULL AND phone_number <> '';
-        """,
-    ]
-    if include_premise_index:
-        # Premise values are archive-hydrated only on the unpublished stage.
-        # Keep this index stage-only so compatibility checks never scan the
-        # large live overlay during a migration or routine target ensure.
-        statements.insert(
-            2,
-            f"""
-            CREATE INDEX IF NOT EXISTS {_q(_address_overlay_index_name(table_name, "npi_premise_key_idx"))}
-                ON {table_ref} (npi, premise_key)
-             WHERE premise_key IS NOT NULL;
-            """,
-        )
-    if include_scope_index:
-        statements.append(
-            f"""
-            CREATE INDEX IF NOT EXISTS {_q(_address_overlay_index_name(table_name, "source_run_resource_idx"))}
-                ON {table_ref} (source_id, last_seen_run_id, resource_type, resource_id);
-            """
-        )
-    for statement in statements:
-        await db.status(statement)
+    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
+
+    await overlay_alias_fast.create_overlay_indexes(
+        sys.modules[__name__],
+        schema,
+        table_name,
+        include_premise_index=include_premise_index,
+        include_scope_index=include_scope_index,
+        parallel=parallel,
+    )
 
 
 async def _create_address_overlay_stage_indexes(schema: str, stage_table: str) -> None:
@@ -68607,6 +68582,7 @@ async def _create_address_overlay_stage_indexes(schema: str, stage_table: str) -
         stage_table,
         include_premise_index=True,
         include_scope_index=True,
+        parallel=True,
     )
 
 
@@ -69774,60 +69750,7 @@ async def _normalize_address_overlay_stage_countries(stage_ref: str) -> int:
     )
 
 
-_ADDRESS_OVERLAY_ALIAS_VIOLATION_SQL = """
-    WITH matching AS (
-        SELECT
-            stage_row.address_key AS source_address_key,
-            active.target_address_key,
-            active.source_identity_key,
-            active.target_identity_key AS recorded_target_identity_key,
-            {quoted_schema}.addr_identity_key_v1(
-                stage_row.first_line,
-                stage_row.second_line,
-                stage_row.city_name,
-                COALESCE(NULLIF(stage_row.state_name, ''), stage_row.state_code),
-                stage_row.postal_code,
-                COALESCE(NULLIF(stage_row.country_code, ''), 'US')
-            ) AS staged_source_identity_key,
-            target.identity_key AS current_target_identity_key,
-            target.address_key AS current_target_address_key
-        FROM {stage_ref} AS stage_row
-        JOIN {aliases} AS active
-          ON active.source_address_key = stage_row.address_key
-         AND active.revoked_at IS NULL
-        LEFT JOIN {archive} AS target
-          ON target.address_key = active.target_address_key
-         AND target.merged_into IS NULL
-    ), violations AS (
-        SELECT
-            CASE
-                WHEN source_identity_key IS DISTINCT FROM staged_source_identity_key
-                    THEN 'source_identity_mismatch'
-                WHEN current_target_address_key IS NULL
-                    THEN 'missing_or_merged_target'
-                WHEN recorded_target_identity_key IS DISTINCT FROM current_target_identity_key
-                    THEN 'target_identity_mismatch'
-                ELSE NULL
-            END AS violation_kind,
-            source_address_key,
-            target_address_key
-        FROM matching
-        UNION ALL
-        SELECT
-            'multi_hop_alias',
-            matching.source_address_key,
-            matching.target_address_key
-        FROM matching
-        JOIN {aliases} AS downstream
-          ON downstream.source_address_key = matching.target_address_key
-         AND downstream.revoked_at IS NULL
-    )
-    SELECT *
-    FROM violations
-    WHERE violation_kind IS NOT NULL
-    ORDER BY violation_kind, source_address_key
-    LIMIT 1;
-"""
+_ADDRESS_OVERLAY_ALIAS_VIOLATION_SQL = address_alias_sql.OVERLAY_ALIAS_VIOLATION_SQL
 
 
 async def _address_overlay_alias_violation(
@@ -69851,27 +69774,15 @@ async def _rewrite_address_overlay_alias_rows(
     stage_ref: str, aliases: str, archive: str, *, schema: str | None = None
 ) -> tuple[int, int]:
     """Rewrite active source keys and return materialized and residual counts."""
-    resolved_schema = schema or aliases.split(".", 1)[0].strip('"')
-    assignments = ", ".join(f"{col} = {expr}" for col, expr in address_overlay_alias_columns().items())
-    fn_sig = f'"{resolved_schema}".{address_alias_sql.EVIDENCE_MATCH_FN_SIGNATURE}'
-    has_match_fn = bool(await db.scalar("SELECT to_regprocedure(:fn_sig) IS NOT NULL;", fn_sig=fn_sig))
-    rewrite_sql = address_alias_sql.overlay_alias_rewrite_sql(
-        schema=resolved_schema,
-        stage_ref=stage_ref,
-        aliases=aliases,
-        archive=archive,
-        assignments=assignments,
-        has_evidence_match_fn=has_match_fn,
+    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
+
+    return await overlay_alias_fast.rewrite_address_overlay_alias_rows(
+        sys.modules[__name__],
+        stage_ref,
+        aliases,
+        archive,
+        schema=schema,
     )
-    residual_sql = address_alias_sql.residual_alias_source_count_sql(
-        schema=resolved_schema,
-        stage_relation=stage_ref,
-        archive_relation=archive,
-        alias_relation=aliases,
-        has_evidence_match_fn=has_match_fn,
-        has_alias_kind=True,
-    )
-    return _coerce_rowcount(await db.status(rewrite_sql)), int(await db.scalar(residual_sql) or 0)
 
 
 async def _materialize_address_overlay_aliases(

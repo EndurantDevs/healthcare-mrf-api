@@ -301,6 +301,216 @@ def evidence_alias_revalidation_sql(
     )
 
 
+OVERLAY_ALIAS_VIOLATION_SQL = """
+    WITH distinct_stage AS MATERIALIZED (
+        SELECT DISTINCT
+            stage_row.address_key AS source_address_key,
+            stage_row.first_line,
+            stage_row.second_line,
+            stage_row.city_name,
+            COALESCE(NULLIF(stage_row.state_name, ''), stage_row.state_code) AS norm_state,
+            stage_row.postal_code,
+            COALESCE(NULLIF(stage_row.country_code, ''), 'US') AS norm_country,
+            active.target_address_key,
+            active.source_identity_key,
+            active.target_identity_key AS recorded_target_identity_key
+          FROM {stage_ref} AS stage_row
+          JOIN {aliases} AS active
+            ON active.source_address_key = stage_row.address_key
+           AND active.revoked_at IS NULL
+    ), matching AS MATERIALIZED (
+        SELECT
+            staged.source_address_key,
+            staged.target_address_key,
+            staged.source_identity_key,
+            staged.recorded_target_identity_key,
+            {quoted_schema}.addr_identity_key_v1(
+                staged.first_line,
+                staged.second_line,
+                staged.city_name,
+                staged.norm_state,
+                staged.postal_code,
+                staged.norm_country
+            ) AS staged_source_identity_key,
+            target.identity_key AS current_target_identity_key,
+            target.address_key AS current_target_address_key
+          FROM distinct_stage AS staged
+          LEFT JOIN {archive} AS target
+            ON target.address_key = staged.target_address_key
+           AND target.merged_into IS NULL
+    ), violations AS (
+        SELECT
+            CASE
+                WHEN source_identity_key IS DISTINCT FROM staged_source_identity_key
+                    THEN 'source_identity_mismatch'
+                WHEN current_target_address_key IS NULL
+                    THEN 'missing_or_merged_target'
+                WHEN recorded_target_identity_key IS DISTINCT FROM current_target_identity_key
+                    THEN 'target_identity_mismatch'
+                ELSE NULL
+            END AS violation_kind,
+            source_address_key,
+            target_address_key
+          FROM matching
+        UNION ALL
+        SELECT
+            'multi_hop_alias',
+            matching.source_address_key,
+            matching.target_address_key
+          FROM matching
+          JOIN {aliases} AS downstream
+            ON downstream.source_address_key = matching.target_address_key
+           AND downstream.revoked_at IS NULL
+    )
+    SELECT *
+      FROM violations
+     WHERE violation_kind IS NOT NULL
+     ORDER BY violation_kind, source_address_key
+     LIMIT 1;
+"""
+
+
+def _evidence_reval_case_sql(*, schema: str, alias_name: str, source_alias: str, target_alias: str) -> str:
+    qschema = _quote_ident(schema)
+    return (
+        f"CASE WHEN {alias_name}.alias_kind IS DISTINCT FROM '{EVIDENCE_ADDRESS_MATCH_ALIAS_KIND}' "
+        f"THEN TRUE ELSE EXISTS (SELECT 1 FROM {qschema}.addr_evidence_alias_match_v1("
+        f"{source_alias}.first_line, {source_alias}.second_line, {source_alias}.city_name, "
+        f"{source_alias}.state_name, {source_alias}.postal_code, COALESCE({source_alias}.country_code, 'US'), "
+        f"{target_alias}.first_line, {target_alias}.second_line, {target_alias}.city_name, "
+        f"{target_alias}.state_name, {target_alias}.postal_code, COALESCE({target_alias}.country_code, 'US'), "
+        f"{target_alias}.address_key)) END"
+    )
+
+
+_OVERLAY_ALIAS_REWRITE_NO_MATCH_TEMPLATE = """
+            WITH active_targets AS MATERIALIZED (
+                SELECT
+                    active.source_address_key,
+                    target.address_key,
+                    target.premise_key,
+                    target.lat,
+                    target.long
+                  FROM {aliases} AS active
+                  JOIN {archive} AS target
+                    ON target.address_key = active.target_address_key
+                   AND target.merged_into IS NULL
+                 WHERE active.revoked_at IS NULL
+                   AND active.alias_kind <> '{evidence_kind}'
+            )
+            UPDATE {stage_ref} AS stage_row
+               SET {assignments}
+              FROM active_targets AS target
+             WHERE target.source_address_key = stage_row.address_key;
+            """
+
+_OVERLAY_ALIAS_REWRITE_EVIDENCE_TEMPLATE = """
+            WITH distinct_stage AS MATERIALIZED (
+                SELECT
+                    stage_row.address_key AS source_address_key,
+                    stage_row.first_line,
+                    stage_row.second_line,
+                    stage_row.city_name,
+                    stage_row.state_name,
+                    stage_row.postal_code,
+                    COALESCE(stage_row.country_code, 'US') AS country_code,
+                    active.target_address_key,
+                    active.alias_kind,
+                    array_agg(stage_row.ctid) AS row_tids
+                  FROM {stage_ref} AS stage_row
+                  JOIN {aliases} AS active
+                    ON active.source_address_key = stage_row.address_key
+                   AND active.revoked_at IS NULL
+                 GROUP BY
+                    stage_row.address_key,
+                    stage_row.first_line,
+                    stage_row.second_line,
+                    stage_row.city_name,
+                    stage_row.state_name,
+                    stage_row.postal_code,
+                    COALESCE(stage_row.country_code, 'US'),
+                    active.target_address_key,
+                    active.alias_kind
+            ), validated_matches AS MATERIALIZED (
+                SELECT
+                    staged.source_address_key,
+                    staged.row_tids,
+                    target.address_key,
+                    target.premise_key,
+                    target.lat,
+                    target.long
+                  FROM distinct_stage AS staged
+                  JOIN {archive} AS target
+                    ON target.address_key = staged.target_address_key
+                   AND target.merged_into IS NULL
+                 WHERE {reval}
+            ), target_rows AS (
+                SELECT
+                    expanded.target_tid,
+                    expanded.source_address_key,
+                    expanded.address_key,
+                    expanded.premise_key,
+                    expanded.lat,
+                    expanded.long
+                  FROM (
+                      SELECT
+                          unnest(validated.row_tids) AS target_tid,
+                          validated.source_address_key,
+                          validated.address_key,
+                          validated.premise_key,
+                          validated.lat,
+                          validated.long
+                        FROM validated_matches AS validated
+                  ) AS expanded
+                 ORDER BY expanded.target_tid
+            )
+            UPDATE {stage_ref} AS stage_row
+               SET {assignments}
+              FROM target_rows AS target
+             WHERE stage_row.ctid = target.target_tid
+               AND stage_row.address_key = target.source_address_key;
+            """
+
+_RESIDUAL_ALIAS_EVIDENCE_TEMPLATE = """
+                WITH distinct_staged AS MATERIALIZED (
+                    SELECT
+                        staged.address_key AS source_address_key,
+                        staged.first_line,
+                        staged.second_line,
+                        staged.city_name,
+                        staged.state_name,
+                        staged.postal_code,
+                        COALESCE(staged.country_code, 'US') AS country_code,
+                        active.target_address_key,
+                        active.alias_kind,
+                        count(*)::bigint AS row_count
+                      FROM {stage_relation} AS staged
+                      JOIN {aliases} AS active
+                        ON active.source_address_key = staged.address_key
+                       AND active.revoked_at IS NULL
+                     GROUP BY
+                        staged.address_key,
+                        staged.first_line,
+                        staged.second_line,
+                        staged.city_name,
+                        staged.state_name,
+                        staged.postal_code,
+                        COALESCE(staged.country_code, 'US'),
+                        active.target_address_key,
+                        active.alias_kind
+                )
+                SELECT COALESCE(SUM(staged.row_count), 0)::bigint
+                  FROM distinct_staged AS staged
+                  LEFT JOIN {archive_relation} AS target
+                    ON target.address_key = staged.target_address_key
+                   AND target.merged_into IS NULL
+                 WHERE CASE
+                           WHEN target.address_key IS NULL THEN TRUE
+                           ELSE {reval}
+                       END;
+                """
+
+
 def overlay_alias_rewrite_sql(
     *,
     schema: str,
@@ -311,21 +521,27 @@ def overlay_alias_rewrite_sql(
     has_evidence_match_fn: bool = True,
 ) -> str:
     """Build the provider-directory overlay UPDATE rewriting revalidated active aliases."""
-    reval = (
-        f"\n               AND {evidence_alias_revalidation_sql(schema=schema, alias_name='active', source_alias='stage_row', target_alias='target')}"
-        if has_evidence_match_fn
-        else f"\n               AND active.alias_kind <> '{EVIDENCE_ADDRESS_MATCH_ALIAS_KIND}'"
+    if not has_evidence_match_fn:
+        return _OVERLAY_ALIAS_REWRITE_NO_MATCH_TEMPLATE.format(
+            aliases=aliases,
+            archive=archive,
+            evidence_kind=EVIDENCE_ADDRESS_MATCH_ALIAS_KIND,
+            stage_ref=stage_ref,
+            assignments=assignments,
+        )
+    reval = _evidence_reval_case_sql(
+        schema=schema,
+        alias_name="staged",
+        source_alias="staged",
+        target_alias="target",
     )
-    return f"""
-            UPDATE {stage_ref} AS stage_row
-               SET {assignments}
-              FROM {aliases} AS active
-              JOIN {archive} AS target
-                ON target.address_key = active.target_address_key
-               AND target.merged_into IS NULL
-             WHERE active.source_address_key = stage_row.address_key
-               AND active.revoked_at IS NULL{reval};
-            """
+    return _OVERLAY_ALIAS_REWRITE_EVIDENCE_TEMPLATE.format(
+        aliases=aliases,
+        stage_ref=stage_ref,
+        archive=archive,
+        reval=reval,
+        assignments=assignments,
+    )
 
 
 def residual_alias_source_count_sql(
@@ -352,24 +568,18 @@ def residual_alias_source_count_sql(
                   ON active.source_address_key = staged.address_key
                  AND active.revoked_at IS NULL{kind_guard};
                 """
-    reval = evidence_alias_revalidation_sql(
+    reval = _evidence_reval_case_sql(
         schema=schema,
-        alias_name="active",
+        alias_name="staged",
         source_alias="staged",
         target_alias="target",
     )
-    return f"""
-                SELECT count(*)
-                FROM {stage_relation} AS staged
-                JOIN {aliases} AS active
-                  ON active.source_address_key = staged.address_key
-                 AND active.revoked_at IS NULL
-                LEFT JOIN {archive_relation} AS target
-                  ON target.address_key = active.target_address_key
-                 AND target.merged_into IS NULL
-               WHERE target.address_key IS NULL
-                  OR {reval};
-                """
+    return _RESIDUAL_ALIAS_EVIDENCE_TEMPLATE.format(
+        aliases=aliases,
+        stage_relation=stage_relation,
+        archive_relation=archive_relation,
+        reval=reval,
+    )
 
 
 async def has_evidence_alias_match_function(read_scalar_fn, db_obj, schema: str) -> bool:
