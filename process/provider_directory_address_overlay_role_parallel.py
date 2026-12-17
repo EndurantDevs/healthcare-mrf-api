@@ -598,6 +598,8 @@ async def _drain_and_reraise_cancel(awaitable: Any) -> Any:
             outcome = await asyncio.shield(cleanup_task)
             break
         except asyncio.CancelledError:
+            if cleanup_task.cancelled():
+                raise
             is_cancelled = True
     if is_cancelled:
         raise asyncio.CancelledError
