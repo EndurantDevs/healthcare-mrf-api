@@ -14499,6 +14499,10 @@ components:
           $ref: '#/components/schemas/PricingProviderSummary'
         service_code_coverage:
           $ref: '#/components/schemas/PricingProviderServiceCodeCoverage'
+        clinical_quality:
+          $ref: '#/components/schemas/ProviderClinicalQualitySummary'
+        cost_efficiency:
+          $ref: '#/components/schemas/ProviderCostEfficiencySummary'
         legacy_field_aliases:
           $ref: '#/components/schemas/PricingLegacyFieldAliases'
     PricingProviderProcedureRecord:
@@ -15622,6 +15626,10 @@ components:
               type: boolean
             high_confidence_threshold_passed:
               type: boolean
+        clinical_quality:
+          $ref: '#/components/schemas/ProviderClinicalQuality'
+        cost_efficiency:
+          $ref: '#/components/schemas/ProviderCostEfficiency'
         cohort_context:
           $ref: '#/components/schemas/PricingProviderScoreCohortContext'
           nullable: true
@@ -15742,6 +15750,10 @@ components:
         domains:
           type: object
           additionalProperties: true
+        clinical_quality:
+          $ref: '#/components/schemas/ProviderClinicalQuality'
+        cost_efficiency:
+          $ref: '#/components/schemas/ProviderCostEfficiency'
         curation_checks:
           type: object
           properties:
@@ -15801,6 +15813,14 @@ components:
         domains:
           type: object
           additionalProperties: true
+        clinical_quality:
+          allOf:
+            - $ref: '#/components/schemas/ProviderClinicalQuality'
+          nullable: true
+        cost_efficiency:
+          allOf:
+            - $ref: '#/components/schemas/ProviderCostEfficiency'
+          nullable: true
         curation_checks:
           type: object
           properties:
@@ -15815,6 +15835,286 @@ components:
         cohort_context:
           $ref: '#/components/schemas/PricingProviderScoreCohortContext'
           nullable: true
+    ProviderClinicalQualityFacility:
+      type: object
+      nullable: true
+      properties:
+        facility_type:
+          type: string
+          nullable: true
+          enum: [hospital, nursing_home, home_health, dialysis, asc, null]
+        medicare_ccn:
+          type: string
+          nullable: true
+        facility_name:
+          type: string
+          nullable: true
+        overall_star_rating:
+          type: number
+          nullable: true
+        rating_basis:
+          type: string
+          nullable: true
+          enum: [overall_stars, outcomes_only, null]
+        measures_better:
+          type: integer
+          minimum: 0
+        measures_same:
+          type: integer
+          minimum: 0
+        measures_worse:
+          type: integer
+          minimum: 0
+        eligible_family_count:
+          type: integer
+          minimum: 0
+        link_method:
+          type: string
+          nullable: true
+        link_confidence:
+          type: number
+          nullable: true
+        source_modified:
+          type: string
+          nullable: true
+    ProviderClinicalQuality:
+      type: object
+      nullable: true
+      required: [model_version, source, reasons]
+      properties:
+        model_version:
+          type: string
+        source:
+          type: string
+          enum: [clinician, cms_care_compare, unavailable]
+        basis:
+          type: string
+          nullable: true
+          enum:
+            - effectiveness_and_appropriateness
+            - effectiveness_only
+            - appropriateness_only
+            - overall_stars
+            - outcomes_only
+            - multiple_facilities
+            - null
+        score_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        tier:
+          type: string
+          nullable: true
+          enum: [high, acceptable, low, null]
+        borderline_status:
+          type: boolean
+          nullable: true
+        confidence_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        confidence_band:
+          type: string
+          nullable: true
+          enum: [high, medium, low, none, null]
+        data_coverage_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        risk_ratio_point:
+          type: number
+          nullable: true
+        ci_90:
+          type: object
+          nullable: true
+          properties:
+            low:
+              type: number
+              nullable: true
+            high:
+              type: number
+              nullable: true
+        low_qpp_veto:
+          type: boolean
+          nullable: true
+        facility:
+          allOf:
+            - $ref: '#/components/schemas/ProviderClinicalQualityFacility'
+          nullable: true
+        facilities:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderClinicalQualityFacility'
+        utilization_screen:
+          type: object
+          nullable: true
+          properties:
+            risk_ratio_point:
+              type: number
+              nullable: true
+            score_0_100:
+              type: number
+              nullable: true
+            evidence_n:
+              type: number
+              nullable: true
+        reasons:
+          type: array
+          items:
+            type: string
+    ProviderCostEfficiencyPlan:
+      type: object
+      nullable: true
+      properties:
+        release_month:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum:
+            - scored
+            - no_eligible_rate
+            - no_requested_code_match
+            - insufficient_comparators
+            - not_ready
+            - timeout
+        basket_kind:
+          type: string
+          nullable: true
+          enum: [requested, specialty_anchor, provider_claims, provider_commercial, null]
+        billing_class:
+          type: string
+          nullable: true
+          enum: [professional, institutional, null]
+        codes_considered:
+          type: integer
+          minimum: 0
+        codes_matched:
+          type: integer
+          minimum: 0
+        min_peer_n:
+          type: integer
+          nullable: true
+    ProviderCostEfficiencyMedicareBaseline:
+      type: object
+      nullable: true
+      required: [source]
+      properties:
+        source:
+          type: string
+          enum: [medicare_claims, peer_estimated, unavailable]
+        score_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        cost_level:
+          type: string
+          nullable: true
+          enum: ['$', '$$', '$$$', '$$$$', '$$$$$', null]
+        risk_ratio_point:
+          type: number
+          nullable: true
+        confidence_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+    ProviderCostEfficiency:
+      type: object
+      nullable: true
+      required: [model_version, source, reasons]
+      properties:
+        model_version:
+          type: string
+        source:
+          type: string
+          enum: [commercial_ptg, medicare_claims, peer_estimated, unavailable]
+        score_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        cost_level:
+          type: string
+          nullable: true
+          enum: ['$', '$$', '$$$', '$$$$', '$$$$$', null]
+        risk_ratio_point:
+          type: number
+          nullable: true
+        ci_90:
+          type: object
+          nullable: true
+          properties:
+            low:
+              type: number
+              nullable: true
+            high:
+              type: number
+              nullable: true
+        confidence_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        confidence_band:
+          type: string
+          nullable: true
+          enum: [high, medium, low, none, null]
+        benchmark_method:
+          type: string
+          nullable: true
+          enum: [same_plan_peer_median, medicare_cost_domain, medicare_peer_median, null]
+        plan:
+          allOf:
+            - $ref: '#/components/schemas/ProviderCostEfficiencyPlan'
+          nullable: true
+        medicare_baseline:
+          allOf:
+            - $ref: '#/components/schemas/ProviderCostEfficiencyMedicareBaseline'
+          nullable: true
+        reasons:
+          type: array
+          items:
+            type: string
+    ProviderClinicalQualitySummary:
+      type: object
+      required: [score_0_100, tier, source, basis]
+      properties:
+        score_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        tier:
+          type: string
+          nullable: true
+          enum: [high, acceptable, low, null]
+        source:
+          type: string
+          enum: [clinician, cms_care_compare, unavailable]
+        basis:
+          type: string
+          nullable: true
+    ProviderCostEfficiencySummary:
+      type: object
+      required: [score_0_100, cost_level, source]
+      properties:
+        score_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        cost_level:
+          type: string
+          nullable: true
+          enum: ['$', '$$', '$$$', '$$$$', '$$$$$', null]
+        source:
+          type: string
+          enum: [commercial_ptg, medicare_claims, peer_estimated, unavailable]
     PricingCostLevelThresholdAverage:
       type: object
       properties:

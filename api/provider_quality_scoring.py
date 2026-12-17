@@ -49,6 +49,11 @@ from process.provider_quality_parts.scoring_math import (
     leave_one_out_qpp_quantiles,
     logistic_score_from_rr,
 )
+from process.provider_quality_parts.split_scoring import (
+    compute_clinician_clinical_quality,
+    compute_medicare_cost_efficiency,
+    unavailable_clinical_quality,
+)
 
 
 @dataclass(frozen=True)
@@ -522,6 +527,31 @@ def _combined_score_map(
     }
 
 
+def _resolve_live_clinical_effectiveness(
+    observed_by_field: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    domain_by_name: dict[str, dict[str, Any] | None],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Resolve clinical effectiveness domain while rejecting missing/nonpositive peer targets."""
+    eff_domain = domain_by_name.get("effectiveness")
+    if eff_domain is None:
+        return None, []
+    obs_val = _to_float(eff_domain.get("observed"))
+    tgt = _to_float(eff_domain.get("target"))
+    if obs_val is not None and tgt is not None and tgt > 0.0:
+        return eff_domain, []
+    for candidate in candidates:
+        is_member = _is_candidate_self_member(observed_by_field, candidate)
+        measure = _evaluate_effect_for_candidate(observed_by_field, candidate, is_member)
+        if measure is None:
+            continue
+        fb_obs = _to_float(measure.get("observed"))
+        fb_tgt = _to_float(measure.get("target"))
+        if fb_obs is not None and fb_tgt is not None and fb_tgt > 0.0:
+            return aggregate_domain_v3("effectiveness", [measure]), ["degenerate_qpp_target_fallback"]
+    return None, ["degenerate_qpp_target"]
+
+
 def score_live_candidates_v3(request: LiveScoreRequest) -> dict[str, Any]:
     """Compute a live v3.0 quality mode payload with independent per-measure post-LOO selection."""
     obs = request.observed_by_field
@@ -537,6 +567,13 @@ def score_live_candidates_v3(request: LiveScoreRequest) -> dict[str, Any]:
     )["cohort_context"]
     cov_ca = _resolve_cov_cost_approp(winner_by_domain)
     combined = combine_domains_v3(domain_by_name, cov_cost_approp=cov_ca)
+    clinical_eff, clinical_reasons = _resolve_live_clinical_effectiveness(obs, request.candidates, domain_by_name)
+    clinical_quality = compute_clinician_clinical_quality(
+        clinical_eff,
+        domain_by_name.get("appropriateness"),
+        extra_reasons=clinical_reasons,
+    )
+    cost_efficiency = compute_medicare_cost_efficiency(domain_by_name.get("cost"))
     public_domains_by_name = {
         "appropriateness": _format_public_domain(domain_by_name.get("appropriateness")),
         "effectiveness": _format_public_domain(domain_by_name.get("effectiveness")),
@@ -547,7 +584,10 @@ def score_live_candidates_v3(request: LiveScoreRequest) -> dict[str, Any]:
         if combined is None
         else _combined_score_map(request.benchmark_mode, obs, combined)
     )
-    return request.build_mode_payload(score_by_field, public_domains_by_name, cohort_context=cohort_context)
+    mode_payload = request.build_mode_payload(score_by_field, public_domains_by_name, cohort_context=cohort_context)
+    mode_payload["clinical_quality"] = clinical_quality
+    mode_payload["cost_efficiency"] = cost_efficiency
+    return mode_payload
 
 
 def _candidate_from_peer_row(
@@ -718,6 +758,8 @@ def _precomputed_probe_rows(
 def _build_precomputed_estimate_query(
     request: PrecomputedEstimateRequest,
     probes: list[tuple[int, str, str, str, str, int]],
+    *,
+    require_cost_estimate: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     clause_parts: list[str] = []
     rank_cases: list[str] = []
@@ -740,13 +782,18 @@ def _build_precomputed_estimate_query(
         param_by_name[f"lvl_{idx}"] = level
         param_by_name[f"tax_{idx}"] = tax_key
         param_by_name[f"min_{idx}"] = min_peer_n
+    required_metric_clause = (
+        "AND est_rr_cost IS NOT NULL AND est_rr_cost > 0 AND est_rr_cost < 'Infinity'::float8 "
+        if require_cost_estimate
+        else "AND est_rr_point IS NOT NULL "
+    )
     query_sql = (
         f"SELECT geography_scope, geography_value, cohort_level, specialty_key, taxonomy_code, "
         f"est_peer_n, est_rr_point, est_rr_p10, est_rr_p25, est_rr_p75, est_rr_p90, "
         f"est_score_0_100, est_rr_cost, est_rr_approp, est_rr_effect "
         f"FROM {request.schema}.{request.peer_target_table} "
         f"WHERE year = :year AND benchmark_mode = :benchmark_mode AND procedure_bucket = :procedure_bucket "
-        f"{specialty_clause}AND est_rr_point IS NOT NULL "
+        f"{specialty_clause}{required_metric_clause}"
         f"AND ({' OR '.join(clause_parts)}) "
         f"ORDER BY CASE {' '.join(rank_cases)} ELSE 99 END ASC, est_peer_n DESC LIMIT 1"
     )
@@ -848,6 +895,12 @@ def _format_precomputed_estimate_document(
         "p75": _to_float(est_by_field.get("est_rr_p75")),
         "p90": _to_float(est_by_field.get("est_rr_p90")),
     }
+    mode_document["clinical_quality"] = unavailable_clinical_quality(reasons=["estimated_peer_cohort_only"])
+    mode_document["cost_efficiency"] = compute_medicare_cost_efficiency(
+        None,
+        peer_estimated_rr=cost_rr,
+        peer_estimated_confidence=_to_float(score_by_field.get("confidence_0_100")),
+    )
     return mode_document
 
 
