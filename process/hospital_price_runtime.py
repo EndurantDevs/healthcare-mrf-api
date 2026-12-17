@@ -319,6 +319,37 @@ def configured_locator_concurrency() -> int:
     return min(requested, MAX_LOCATOR_CONCURRENCY)
 
 
+def uncompressed_raw_limit(max_raw: int, max_decompressed: int, fetch_slots: int) -> int | None:
+    """Return the larger uncompressed-only raw cap supported by all fetch slots, if any."""
+
+    slot_budget = max_raw * max(fetch_slots, 1)
+    candidate = min(max_decompressed, slot_budget)
+    return candidate if candidate > max_raw else None
+
+
+@asynccontextmanager
+async def hospital_exclusive_resource_slots(
+    store: PTG2ArtifactStore,
+    resource: str,
+    slot_count: int,
+):
+    """Hold every crash-releasing cross-process resource slot in deterministic order."""
+
+    if resource not in {"fetch", "load", "locator"} or slot_count < 1:
+        raise ValueError("hospital resource slot is invalid")
+    locks = tuple(store.named_lock("hospital-price", f"{resource}-slot-{index:03d}") for index in range(slot_count))
+    acquired_locks: list[Any] = []
+    try:
+        for lock in locks:
+            while await _try_acquire_slot(lock) is None:
+                await asyncio.sleep(0.1)
+            acquired_locks.append(lock)
+        yield
+    finally:
+        for lock in reversed(acquired_locks):
+            lock.release()
+
+
 @asynccontextmanager
 async def hospital_resource_slot(store: PTG2ArtifactStore, resource: str, slot_count: int):
     """Hold one crash-releasing cross-process resource slot."""

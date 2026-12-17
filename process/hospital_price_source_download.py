@@ -11,12 +11,14 @@ from urllib.parse import urlsplit
 
 from process.control_cancel import ImportCancelledError
 from process.hospital_price_transport import (
+    HospitalDownloadPolicy,
     build_hospital_download_policy,
     hospital_download_policy_context,
     is_challenge_response,
 )
 from process.ptg_parts.artifacts import PTG2ArtifactStore
 from process.ptg_parts.domain import PTG2RawArtifact
+from process.ptg_parts.download_size_guard import UncompressedDownloadEscalationRequired
 from process.ptg_parts.source_download import (
     download_raw_artifact_via_proxy,
     is_prebody_connect_or_timeout,
@@ -73,7 +75,7 @@ async def _download_with_user_agents(
                 **options,
                 **({"user_agent": override} if override else {}),
             )
-        except ImportCancelledError, asyncio.CancelledError:
+        except ImportCancelledError, asyncio.CancelledError, UncompressedDownloadEscalationRequired:
             raise
         except Exception as exc:
             if first_error is None:
@@ -111,6 +113,30 @@ async def _download_direct(
     return await _download_with_user_agents(download, url, download_option_map, user_agent)
 
 
+async def _download_via_proxy(
+    url: str,
+    *,
+    proxy_url: str,
+    store: PTG2ArtifactStore,
+    max_bytes: int,
+    exact_get_evidence: bool,
+    user_agent: str | None,
+    browser_profile: str | None,
+    proxy_policy: HospitalDownloadPolicy,
+) -> PTG2RawArtifact:
+    with hospital_download_policy_context(proxy_policy):
+        return await download_raw_artifact_via_proxy(
+            url,
+            proxy_url=proxy_url,
+            store=store,
+            max_bytes=max_bytes,
+            exact_get_evidence=exact_get_evidence,
+            user_agent=None if browser_profile else user_agent,
+            browser_profile=browser_profile,
+            single_get_max_bytes=min(max_bytes, _PROXY_SINGLE_GET_MAX_BYTES),
+        )
+
+
 async def download_hospital_source(
     download: Callable[..., Awaitable[PTG2RawArtifact]],
     url: str,
@@ -119,6 +145,8 @@ async def download_hospital_source(
     user_agent: str,
     *,
     exact_get_evidence: bool = False,
+    uncompressed_max_bytes: int | None = None,
+    require_exclusive_above_max_bytes: bool = False,
 ) -> PTG2RawArtifact:
     """Retry an exact pre-body 403 with the approved source agents."""
 
@@ -131,33 +159,37 @@ async def download_hospital_source(
     }
     browser_profile = _browser_profile(url)
     proxy_url = _configured_proxy(url)
+    size_policy_option_map = {
+        "is_locator": exact_get_evidence,
+        "uncompressed_max_bytes": uncompressed_max_bytes,
+        "require_exclusive_above_max_bytes": require_exclusive_above_max_bytes,
+    }
     direct_policy = build_hospital_download_policy(
         has_proxy_fallback=proxy_url is not None,
-        is_locator=exact_get_evidence,
+        **size_policy_option_map,
     )
     try:
         with hospital_download_policy_context(direct_policy):
             return await _download_direct(download, url, download_option_map, user_agent, browser_profile)
-    except ImportCancelledError, asyncio.CancelledError:
+    except ImportCancelledError, asyncio.CancelledError, UncompressedDownloadEscalationRequired:
         raise
     except Exception as exc:
         if not proxy_url or not _is_proxyable_failure(exc):
             raise
         direct_error = exc
-    proxy_policy = build_hospital_download_policy(has_proxy_fallback=False, is_locator=exact_get_evidence)
+    proxy_policy = build_hospital_download_policy(has_proxy_fallback=False, **size_policy_option_map)
     try:
-        with hospital_download_policy_context(proxy_policy):
-            return await download_raw_artifact_via_proxy(
-                url,
-                proxy_url=proxy_url,
-                store=store,
-                max_bytes=max_bytes,
-                exact_get_evidence=exact_get_evidence,
-                user_agent=None if browser_profile else user_agent,
-                browser_profile=browser_profile,
-                single_get_max_bytes=min(max_bytes, _PROXY_SINGLE_GET_MAX_BYTES),
-            )
-    except ImportCancelledError, asyncio.CancelledError:
+        return await _download_via_proxy(
+            url,
+            proxy_url=proxy_url,
+            store=store,
+            max_bytes=max_bytes,
+            exact_get_evidence=exact_get_evidence,
+            user_agent=user_agent,
+            browser_profile=browser_profile,
+            proxy_policy=proxy_policy,
+        )
+    except ImportCancelledError, asyncio.CancelledError, UncompressedDownloadEscalationRequired:
         raise
     except Exception as proxy_error:
         if getattr(direct_error, "status", None) == 403 and is_prebody_connect_or_timeout(proxy_error):

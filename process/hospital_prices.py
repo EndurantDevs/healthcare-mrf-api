@@ -32,6 +32,7 @@ from process.hospital_price_acquisition import (
     download_source,
     error_details,
     fetch_locator,
+    hospital_uncompressed_download_budget,
     positive_env,
     run_native_parser,
     sync_registry,
@@ -177,6 +178,7 @@ _bounded = _runtime.bounded
 _cancel_and_drain = _runtime.cancel_and_drain
 _guard_cancellation = _runtime.guard_cancellation
 _hospital_digest_lock = _runtime.hospital_digest_lock
+_hospital_exclusive_resource_slots = _runtime.hospital_exclusive_resource_slots
 _hospital_price_artifact_store = _runtime.hospital_price_artifact_store
 _hospital_resource_slot = _runtime.hospital_resource_slot
 _locator_groups = _runtime.locator_groups
@@ -357,6 +359,7 @@ async def _download_worker(
     required_free_bytes: int,
     *,
     slot_count: int,
+    uncompressed_max_raw_bytes: int | None = None,
 ) -> None:
     """Download private sources while their artifact leases remain held."""
 
@@ -377,6 +380,13 @@ async def _download_worker(
                 resource="fetch",
                 slot_count=slot_count,
             ),
+            exclusive_resource_slots=partial(
+                _hospital_exclusive_resource_slots,
+                resource="fetch",
+                slot_count=slot_count,
+            ),
+            uncompressed_max_raw_bytes=uncompressed_max_raw_bytes,
+            uncompressed_budget_context=hospital_uncompressed_download_budget,
             disk_write=partial(_runtime.disk_write, check_capacity=_require_disk_capacity),
             account_artifact=_runtime.account_artifact,
             artifact_cleanup=_runtime.artifact_cleanup,
@@ -498,6 +508,11 @@ async def _stream_sources(
     resource_context: tuple[str, int, int, int, int],
 ) -> dict[str, int]:
     fetches, loads, fetch_slots, load_slots = concurrency
+    uncompressed_max_raw_bytes = _runtime.uncompressed_raw_limit(
+        resource_context[1],
+        resource_context[2],
+        fetch_slots,
+    )
     return await _run_source_pipeline(
         ctx,
         task,
@@ -507,7 +522,11 @@ async def _stream_sources(
         progress_context,
         resource_context,
         SimpleNamespace(
-            download_worker=partial(_download_worker, slot_count=fetch_slots),
+            download_worker=partial(
+                _download_worker,
+                slot_count=fetch_slots,
+                uncompressed_max_raw_bytes=uncompressed_max_raw_bytes,
+            ),
             load_worker=partial(_load_worker, slot_count=load_slots),
             cancel_and_drain=_cancel_and_drain,
         ),

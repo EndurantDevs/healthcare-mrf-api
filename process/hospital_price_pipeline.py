@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Iterable, Sequence
@@ -221,6 +222,82 @@ class _HostPermit:
             self._release_callback(self._host)
 
 
+def _uncompressed_budget_scope(
+    operations: SimpleNamespace,
+    *,
+    require_exclusive: bool,
+) -> Any:
+    uncompressed_max_raw = getattr(operations, "uncompressed_max_raw_bytes", None)
+    budget_context = getattr(operations, "uncompressed_budget_context", None)
+    if uncompressed_max_raw is None or budget_context is None:
+        return nullcontext()
+    return budget_context(
+        uncompressed_max_raw,
+        require_exclusive_above_max_bytes=require_exclusive,
+    )
+
+
+async def _download_job_in_slot(
+    job: tuple[str, tuple[Any, ...]],
+    job_context: SimpleNamespace,
+    *,
+    require_exclusive: bool,
+    slot_context: Any,
+) -> Any:
+    """Download and queue one source job while holding the selected resource slot context."""
+
+    async with slot_context(job_context.store):
+        with _uncompressed_budget_scope(job_context.operations, require_exclusive=require_exclusive):
+            downloaded_source = await _download_with_auth_refresh(
+                job,
+                job_context.source_store,
+                job_context.downloads,
+                job_context.download_once,
+                job_context.operations,
+            )
+        if downloaded_source.raw is None:
+            return downloaded_source
+        job_context.host_permit.release()
+        await _queue_download(job_context.downloads, downloaded_source)
+        return None
+
+
+async def _run_source_job_with_escalation(
+    source_job: tuple[str, tuple[Any, ...]],
+    job_context: SimpleNamespace,
+) -> Any:
+    """Attempt one source in a single fetch slot and escalate to exclusive slots when needed."""
+
+    escalated_source = None
+    operations = job_context.operations
+    try:
+        failed_download = await _download_job_in_slot(
+            source_job,
+            job_context,
+            require_exclusive=True,
+            slot_context=operations.resource_slot,
+        )
+        if failed_download is None:
+            return None
+        exclusive_slots = getattr(operations, "exclusive_resource_slots", None)
+        if getattr(failed_download, "exclusive_fetch_required", False) and exclusive_slots is not None:
+            escalated_source = failed_download
+        else:
+            return failed_download
+    finally:
+        if escalated_source is None:
+            job_context.host_permit.release()
+    try:
+        return await _download_job_in_slot(
+            (escalated_source.url, escalated_source.attempts),
+            job_context,
+            require_exclusive=False,
+            slot_context=operations.exclusive_resource_slots,
+        )
+    finally:
+        job_context.host_permit.release()
+
+
 async def _run_one_source_job(
     source_job: tuple[str, tuple[Any, ...]],
     downloads: asyncio.Queue[Any],
@@ -231,6 +308,8 @@ async def _run_one_source_job(
     operations: SimpleNamespace,
     host_permit: _HostPermit,
 ) -> Any:
+    """Execute one leased hospital source job and return any terminal failure."""
+
     failed_downloads: list[Any] = []
     with operations.artifact_cleanup() as resources:
         source_root = resources.enter_context(
@@ -248,24 +327,20 @@ async def _run_one_source_job(
                         )
                     return result
 
-            async def _download_and_wait() -> None:
-                async with operations.resource_slot(store):
-                    try:
-                        downloaded_source = await _download_with_auth_refresh(
-                            source_job,
-                            source_store,
-                            downloads,
-                            _download,
-                            operations,
-                        )
-                    finally:
-                        host_permit.release()
-                    if downloaded_source.raw is None:
-                        failed_downloads.append(downloaded_source)
-                        return
-                    await _queue_download(downloads, downloaded_source)
-
-            await operations.guard_artifact_lease(lease, _download_and_wait())
+            job_context = SimpleNamespace(
+                source_store=source_store,
+                downloads=downloads,
+                store=store,
+                download_once=_download,
+                operations=operations,
+                host_permit=host_permit,
+            )
+            failed_download = await operations.guard_artifact_lease(
+                lease,
+                _run_source_job_with_escalation(source_job, job_context),
+            )
+            if failed_download is not None:
+                failed_downloads.append(failed_download)
     return failed_downloads[0] if failed_downloads else None
 
 
