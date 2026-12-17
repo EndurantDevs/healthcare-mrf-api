@@ -142,6 +142,20 @@ from api.provider_quality_scoring import (
 )
 from api.provider_quality_scoring import min_peer_n_for_scope as _min_peer_n_for_scope
 from api.provider_quality_scoring import specialty_first_priority_rank as _specialty_first_priority_rank
+from api.provider_quality_split import (
+    FallbackSplitRequest,
+    SplitEnrichmentContext,
+    enrich_fallback_or_live_score_modes,
+    enrich_materialized_score_modes,
+    enrich_provider_list_split_pillars,
+    load_materialized_quality_domains,
+)
+from api.provider_quality_split import (
+    ProviderQualityResponseIdentity as _ProviderQualityResponseIdentity,
+)
+from api.provider_quality_split import (
+    build_provider_quality_response_payload as _build_provider_quality_response_payload,
+)
 from api.provider_quality_values import as_bool as _as_bool
 from api.provider_quality_values import empty_domain_payload as _empty_domain_payload
 from api.provider_quality_values import estimated_benchmark_modes_for_profile as _estimated_benchmark_modes_for_profile
@@ -2638,6 +2652,10 @@ def _build_quality_mode_payload(
     }
     if cohort_context is not None:
         quality_mode_payload_by_field["cohort_context"] = cohort_context
+    if "clinical_quality" in score_data:
+        quality_mode_payload_by_field["clinical_quality"] = score_data["clinical_quality"]
+    if "cost_efficiency" in score_data:
+        quality_mode_payload_by_field["cost_efficiency"] = score_data["cost_efficiency"]
     return quality_mode_payload_by_field
 
 
@@ -2816,66 +2834,6 @@ def _estimated_data_coverage_score(profile: dict[str, Any]) -> float:
 
 def _estimated_confidence_score(profile: dict[str, Any], peer_count: int) -> float:
     return estimated_confidence_v3(profile, peer_count)
-
-
-class _ProviderQualityResponseIdentity(NamedTuple):
-    provider_npi: int
-    year_used: int
-    year_source: str
-
-
-def _build_provider_quality_response_payload(
-    *,
-    identity: _ProviderQualityResponseIdentity,
-    selected_payload: dict[str, Any],
-    selected_mode: str,
-    scores_by_benchmark_mode: dict[str, dict[str, Any] | None],
-    benchmark_mode: str | None,
-    restrict_available_to_selected: bool = False,
-    variants_scope: str | None = None,
-    variants_by_benchmark_mode: dict[str, list[dict[str, Any]]] | None = None,
-) -> dict[str, Any]:
-    available_modes = [mode for mode in QUALITY_BENCHMARK_MODE_ORDER if scores_by_benchmark_mode.get(mode) is not None]
-    response_payload_map = {
-        "npi": identity.provider_npi,
-        "year_used": identity.year_used,
-        "year_source": identity.year_source,
-        "model_version": selected_payload.get("model_version"),
-        "benchmark_mode": selected_mode,
-        "tier": selected_payload.get("tier"),
-        "borderline_status": selected_payload.get("borderline_status"),
-        "score_0_100": selected_payload.get("score_0_100"),
-        "estimated_cost_level": selected_payload.get("estimated_cost_level"),
-        "score_method": selected_payload.get("score_method"),
-        "confidence_0_100": selected_payload.get("confidence_0_100"),
-        "confidence_band": selected_payload.get("confidence_band"),
-        "cost_source": selected_payload.get("cost_source"),
-        "data_coverage_0_100": selected_payload.get("data_coverage_0_100"),
-        "provider_class": selected_payload.get("provider_class"),
-        "evidence_profile": selected_payload.get("evidence_profile"),
-        "unavailable_reasons": selected_payload.get("unavailable_reasons"),
-        "overall": selected_payload.get("overall"),
-        "domains": selected_payload.get("domains"),
-        "curation_checks": selected_payload.get("curation_checks"),
-        "available_benchmark_modes": (
-            available_modes
-            if (
-                benchmark_mode is None
-                or selected_payload.get("score_method") == "unavailable"
-                or not restrict_available_to_selected
-            )
-            else [selected_mode]
-        ),
-        "scores_by_benchmark_mode": scores_by_benchmark_mode,
-    }
-    if selected_payload.get("cohort_context") is not None:
-        response_payload_map["cohort_context"] = selected_payload.get("cohort_context")
-    if variants_scope == SCORE_VARIANTS_SCOPE_PROVIDER:
-        response_payload_map["variants_scope"] = variants_scope
-        response_payload_map["variants_by_benchmark_mode"] = variants_by_benchmark_mode or {
-            mode: [] for mode in QUALITY_BENCHMARK_MODE_ORDER
-        }
-    return response_payload_map
 
 
 def _parse_token_list(raw_tokens: Any) -> list[str]:
@@ -4410,6 +4368,8 @@ def _build_live_variant_payload(
         "score_0_100": mode_payload.get("score_0_100"),
         "overall": mode_payload.get("overall"),
         "domains": mode_payload.get("domains"),
+        "clinical_quality": mode_payload.get("clinical_quality"),
+        "cost_efficiency": mode_payload.get("cost_efficiency"),
         "curation_checks": mode_payload.get("curation_checks"),
         "cohort_context": cohort_context,
         "strict_match": bool(candidate.get("specialty_match") and candidate.get("taxonomy_match")),
@@ -7924,6 +7884,13 @@ async def list_pricing_providers(request):
         pagination,
         list_values_by_name["include_legacy_fields"],
     )
+    await enrich_provider_list_split_pillars(
+        session,
+        provider_items=page["items"],
+        year=year,
+        benchmark_mode=list_values_by_name["benchmark_mode"],
+        ctx=_split_enrichment_context(),
+    )
     return response.json(
         _pricing_provider_list_document(
             page,
@@ -7990,6 +7957,18 @@ async def get_pricing_provider(request, npi: str):
     return response.json(provider_payload)
 
 
+def _split_enrichment_context() -> SplitEnrichmentContext:
+    return SplitEnrichmentContext(
+        schema=PRICING_SCHEMA,
+        is_table_available=_is_table_available,
+        row_to_dict=_row_to_dict,
+        parse_specialty=_parse_specialty_key,
+        as_float=_as_float,
+        ci_payload=_ci_payload,
+        benchmark_mode_order=QUALITY_BENCHMARK_MODE_ORDER,
+    )
+
+
 @blueprint.get("/providers/<npi>/score", name="pricing.providers.score")
 @blueprint.get("/physicians/<npi>/score", name="pricing.physicians.score")
 async def get_pricing_provider_score(request, npi: str):
@@ -8035,6 +8014,38 @@ async def get_pricing_provider_score(request, npi: str):
         scores_by_benchmark_mode: dict[str, dict[str, Any] | None] = {
             mode: None for mode in QUALITY_BENCHMARK_MODE_ORDER
         }
+
+        async def _finish_fallback(
+            mode_name: str,
+            mode_doc: dict[str, Any],
+            *,
+            requested_mode: str | None,
+            restrict_selected: bool = False,
+        ):
+            await enrich_fallback_or_live_score_modes(
+                session,
+                request=FallbackSplitRequest(
+                    npi=provider_npi,
+                    year=year_used,
+                    selected_mode=mode_name,
+                    selected_payload=mode_doc,
+                    scores_by_benchmark_mode=scores_by_benchmark_mode,
+                    profile=profile,
+                    allow_estimated_fallback=allow_estimated_fallback,
+                ),
+                ctx=_split_enrichment_context(),
+            )
+            return response.json(
+                _build_provider_quality_response_payload(
+                    identity=_ProviderQualityResponseIdentity(provider_npi, year_used, year_source_value),
+                    selected_payload=mode_doc,
+                    selected_mode=mode_name,
+                    scores_by_benchmark_mode=scores_by_benchmark_mode,
+                    benchmark_mode=requested_mode,
+                    restrict_available_to_selected=restrict_selected,
+                )
+            )
+
         if not reasons and profile is not None:
             try:
                 scores_by_benchmark_mode = await _load_estimated_quality_modes(
@@ -8057,30 +8068,15 @@ async def get_pricing_provider_score(request, npi: str):
             if benchmark_mode is not None:
                 selected_payload = scores_by_benchmark_mode.get(benchmark_mode)
                 if selected_payload is not None:
-                    return response.json(
-                        _build_provider_quality_response_payload(
-                            identity=_ProviderQualityResponseIdentity(provider_npi, year_used, year_source_value),
-                            selected_payload=selected_payload,
-                            selected_mode=benchmark_mode,
-                            scores_by_benchmark_mode=scores_by_benchmark_mode,
-                            benchmark_mode=benchmark_mode,
-                            restrict_available_to_selected=True,
-                        )
+                    return await _finish_fallback(
+                        benchmark_mode, selected_payload, requested_mode=benchmark_mode, restrict_selected=True
                     )
                 reasons.append(f"benchmark_mode_{benchmark_mode}_estimate_unavailable")
             elif available_modes:
                 selected_mode = available_modes[0]
                 selected_payload = scores_by_benchmark_mode[selected_mode]
                 assert selected_payload is not None
-                return response.json(
-                    _build_provider_quality_response_payload(
-                        identity=_ProviderQualityResponseIdentity(provider_npi, year_used, year_source_value),
-                        selected_payload=selected_payload,
-                        selected_mode=selected_mode,
-                        scores_by_benchmark_mode=scores_by_benchmark_mode,
-                        benchmark_mode=None,
-                    )
-                )
+                return await _finish_fallback(selected_mode, selected_payload, requested_mode=None)
             else:
                 reasons.append("no_matching_peer_cohort")
 
@@ -8146,15 +8142,8 @@ async def get_pricing_provider_score(request, npi: str):
                 else None
             ),
         )
-        return response.json(
-            _build_provider_quality_response_payload(
-                identity=_ProviderQualityResponseIdentity(provider_npi, year_used, year_source_value),
-                selected_payload=selected_payload,
-                selected_mode=selected_mode,
-                scores_by_benchmark_mode=scores_by_benchmark_mode,
-                benchmark_mode=benchmark_mode,
-                restrict_available_to_selected=True,
-            )
+        return await _finish_fallback(
+            selected_mode, selected_payload, requested_mode=benchmark_mode, restrict_selected=True
         )
 
     override_requested = bool(specialty_key or taxonomy_code or procedure_codes or variants_scope is not None)
@@ -8268,6 +8257,20 @@ async def get_pricing_provider_score(request, npi: str):
             selected_payload = scores_by_benchmark_mode[selected_mode]
         assert selected_payload is not None
 
+        await enrich_fallback_or_live_score_modes(
+            session,
+            request=FallbackSplitRequest(
+                npi=provider_npi,
+                year=year,
+                selected_mode=selected_mode,
+                selected_payload=selected_payload,
+                scores_by_benchmark_mode=scores_by_benchmark_mode,
+                profile=observed_data,
+                allow_estimated_fallback=should_allow_estimated_fallback,
+                variants_by_benchmark_mode=variants_by_benchmark_mode,
+            ),
+            ctx=_split_enrichment_context(),
+        )
         return response.json(
             _build_provider_quality_response_payload(
                 identity=_ProviderQualityResponseIdentity(provider_npi, year, year_source),
@@ -8348,41 +8351,12 @@ async def get_pricing_provider_score(request, npi: str):
         for mode, mode_score in scores_by_mode_raw.items()
     }
 
-    domains_by_mode: dict[str, dict[str, Any]] = {
-        mode: _empty_domain_payloads_by_name() for mode in QUALITY_BENCHMARK_MODE_ORDER
-    }
-    domain_query = text(
-        f"""
-        SELECT
-            benchmark_mode,
-            domain,
-            risk_ratio,
-            score_0_100,
-            ci75_low,
-            ci75_high,
-            ci90_low,
-            ci90_high,
-            evidence_n
-        FROM {PRICING_SCHEMA}.{QUALITY_DOMAIN_TABLE_NAME}
-        WHERE npi = :npi AND year = :year
-        """
+    domains_by_mode, raw_domains_by_mode = await load_materialized_quality_domains(
+        session,
+        npi=provider_npi,
+        year=year,
+        ctx=_split_enrichment_context(),
     )
-    domain_result = await session.execute(domain_query, {"npi": provider_npi, "year": year})
-    for domain_row in domain_result:
-        row_data = _row_to_dict(domain_row)
-        mode = str(row_data.get("benchmark_mode") or "").strip().lower()
-        if mode not in QUALITY_BENCHMARK_MODE_ORDER:
-            continue
-        domain_name = str(row_data.get("domain") or "").strip().lower()
-        if domain_name not in domains_by_mode[mode]:
-            continue
-        domains_by_mode[mode][domain_name] = {
-            "risk_ratio_point": _as_float(row_data.get("risk_ratio")),
-            "score_0_100": _as_float(row_data.get("score_0_100")),
-            "evidence_n": _as_float(row_data.get("evidence_n")),
-            "ci_75": _ci_payload(row_data.get("ci75_low"), row_data.get("ci75_high")),
-            "ci_90": _ci_payload(row_data.get("ci90_low"), row_data.get("ci90_high")),
-        }
 
     selected_payload = _build_quality_mode_payload(
         score_data,
@@ -8401,6 +8375,17 @@ async def get_pricing_provider_score(request, npi: str):
             domains_by_mode.get(mode, _empty_domain_payloads_by_name()),
             cohort_context=cohort_context_by_mode.get(mode),
         )
+
+    await enrich_materialized_score_modes(
+        session,
+        npi=provider_npi,
+        year=year,
+        selected_mode=selected_mode,
+        selected_payload=selected_payload,
+        scores_by_benchmark_mode=scores_by_benchmark_mode,
+        raw_domains_by_mode=raw_domains_by_mode,
+        ctx=_split_enrichment_context(),
+    )
 
     return response.json(
         _build_provider_quality_response_payload(
