@@ -252,8 +252,28 @@ def _is_likely_csv_download(url: str) -> bool:
 _looks_like_csv_download = _is_likely_csv_download
 
 
-def _extract_period_bounds(temporal: str | None) -> tuple[datetime.date | None, datetime.date | None]:
-    text = str(temporal or "").strip()
+def _normalize_temporal(temporal: Any) -> str | None:
+    """Normalize DCAT-US temporal strings or PeriodOfTime objects into bounded ISO interval text."""
+    candidate = temporal
+    if isinstance(candidate, (list, tuple)):
+        period_entry = next(
+            (item for item in candidate if isinstance(item, dict) and (item.get("startDate") or item.get("endDate"))),
+            None,
+        )
+        candidate = period_entry if period_entry is not None else next((item for item in candidate if item), None)
+    if isinstance(candidate, dict):
+        start_val = str(candidate.get("startDate") or candidate.get("start_date") or "").strip()
+        end_val = str(candidate.get("endDate") or candidate.get("end_date") or "").strip()
+        if start_val and end_val:
+            return f"{start_val}/{end_val}"[:64]
+        single_val = start_val or end_val
+        return single_val[:64] if single_val else None
+    normalized = _safe_text(candidate)
+    return normalized[:64] if normalized is not None else None
+
+
+def _extract_period_bounds(temporal: Any) -> tuple[datetime.date | None, datetime.date | None]:
+    text = _normalize_temporal(temporal) or ""
     if not text or "/" not in text:
         return None, None
     start_raw, end_raw = text.split("/", 1)
@@ -597,7 +617,7 @@ def _extract_ffs_bundle_sources(
     resource_modified = _safe_datetime(latest_distribution.get("modified")) or _safe_datetime(
         ffs_dataset.get("modified")
     )
-    resource_temporal = _safe_text(latest_distribution.get("temporal"))
+    resource_temporal = _normalize_temporal(latest_distribution.get("temporal"))
     period_start, period_end = _extract_period_bounds(resource_temporal)
     _, title_date = _split_dated_title(str(ffs_dataset.get("title") or ""))
     candidate_sources: list[dict[str, Any]] = []
@@ -758,7 +778,8 @@ def _catalog_distribution_source(
     distribution: dict[str, Any],
     spec: dict[str, Any],
 ) -> dict[str, Any]:
-    period_start, period_end = _extract_period_bounds(distribution.get("temporal"))
+    normalized_temporal = _normalize_temporal(distribution.get("temporal"))
+    period_start, period_end = _extract_period_bounds(normalized_temporal)
     reporting_year = (
         (period_start.year if period_start else None)
         or _extract_year(
@@ -774,7 +795,7 @@ def _catalog_distribution_source(
         "distribution_title": distribution.get("title") or dataset_title,
         "download_url": str(distribution.get("downloadURL") or "").strip(),
         "source_modified": _safe_datetime(distribution.get("modified")),
-        "source_temporal": _safe_text(distribution.get("temporal")),
+        "source_temporal": normalized_temporal,
         "reporting_period_start": period_start,
         "reporting_period_end": period_end,
         "reporting_year": reporting_year,

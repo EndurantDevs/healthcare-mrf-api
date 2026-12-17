@@ -22,7 +22,7 @@ _SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LOCK_RETRY_ATTEMPTS = 8
 _LOCK_BASE_BACKOFF_SECONDS = 0.2
 _LOCK_TIMEOUT = "100ms"
-_CONCURRENT_INDEX_LOCK_TIMEOUT = "2s"
+_CONCURRENT_INDEX_LOCK_TIMEOUT = "0"
 _PARTIAL_INDEX_NAME = "pricing_provider_quality_peer_target_est_year_idx"
 
 
@@ -139,6 +139,7 @@ def _partial_index_validity(connection, schema: str, index_name: str) -> bool | 
 
 
 def _ensure_valid_partial_index(connection, schema: str) -> None:
+    """Create or rebuild the partial index concurrently without tripping lock_timeout on unrelated snapshots."""
     index_valid = _partial_index_validity(connection, schema, _PARTIAL_INDEX_NAME)
     if index_valid is True:
         return
