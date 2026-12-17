@@ -84,6 +84,7 @@ hospitals:
   name: Ocean Care Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
   locator_name: Ocean University Medical Center
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Ocean%20University%20Medical%20Center/221487576-1477065126_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-000022
   name: Provident Hospital of Cook County
   cms_hpt_url: https://cookcountyhealth.org/cms-hpt.txt
@@ -136,14 +137,17 @@ hospitals:
   name: Virtua_Mount_Holly_Hospital_Behavioral_Health_Unit
   cms_hpt_url: https://www.virtua.org/cms-hpt.txt
   locator_name: Virtua Mount Holly Hospital
+  fallback_mrf_url: https://www.virtua.org/-/media/Project/Virtua-Tenant/Virtua/PDFs/Hospital-Charges-June-2026/210634562_virtua-memorial-hospital-burlington-county-inc_standardcharges.csv
 - hospital_id: hospital-000035
   name: Virtua_Our_Lady_of_Lourdes_Rehabilitation_Unit
   cms_hpt_url: https://www.virtua.org/cms-hpt.txt
   locator_name: Virtua Our Lady of Lourdes Hospital
+  fallback_mrf_url: https://www.virtua.org/-/media/Project/Virtua-Tenant/Virtua/PDFs/Hospital-Charges-June-2026/210635001_virtua-our-lady-of-lourdes-hospital-inc_standardcharges.csv
 - hospital_id: hospital-000036
   name: Virtua_Willingboro_Hospital_Psych
   cms_hpt_url: https://www.virtua.org/cms-hpt.txt
   locator_name: Virtua Willingboro Hospital
+  fallback_mrf_url: https://www.virtua.org/-/media/Project/Virtua-Tenant/Virtua/PDFs/Hospital-Charges-June-2026/223612265_virtua-willingboro-hospital-inc_standardcharges.csv
 - hospital_id: hospital-000037
   name: Walnut Creek Medical Center
   cms_hpt_url: https://www.johnmuirhealth.com/cms-hpt.txt
@@ -228,7 +232,7 @@ hospitals:
 - hospital_id: hospital-000060
   name: Advanced Care Hospital of Montana
   cms_hpt_url: https://achm.ernesthealth.com/cms-hpt.txt
-  locator_name: Advanced Care Hospital of Montana, Inc.
+  locator_name: Big Sky Rehabilitation Hospital
 - hospital_id: hospital-000061
   alias_of: hospital-000060
   name: Advanced Care Hospital of Montana, Inc.
@@ -412,6 +416,7 @@ hospitals:
 - hospital_id: hospital-000120
   name: ADVENTIST HEALTH CLEARLAKE HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH CLEAR LAKE MEDICAL CENTER
 - hospital_id: hospital-000121
   name: ADVENTIST HEALTH CLEARLAKE HOSPITAL INC
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -420,7 +425,7 @@ hospitals:
 - hospital_id: hospital-000122
   name: ADVENTIST HEALTH DELANO
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
-  locator_name: ADVENTIST HEALTH DELANO
+  locator_name: ADVENTIST HEALTH DELANO MEDICAL CENTER
 - hospital_id: hospital-000123
   name: ADVENTIST HEALTH DELANO
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -428,16 +433,19 @@ hospitals:
 - hospital_id: hospital-000124
   name: ADVENTIST HEALTH MEDICAL CENTER TEHACHAPI
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH TEHACHAPI VALLEY MEDICAL CENTER
 - hospital_id: hospital-000125
   name: ADVENTIST HEALTH MENDOCINO COAST
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH MENDOCINO COAST MEDICAL CENTER
 - hospital_id: hospital-000126
   name: ADVENTIST HEALTH SELMA
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
-  locator_name: HANFORD COMMUNITY HOSPITAL
+  locator_name: ADVENTIST HEALTH HANFORD MEDICAL CENTER
 - hospital_id: hospital-000127
   name: ADVENTIST HEALTH TULARE
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH TULARE MEDICAL CENTER
 - hospital_id: hospital-000128
   name: Advocate Childrens Hospital - Park Ridge
   cms_hpt_url: https://www.advocatehealth.com/cms-hpt.txt
@@ -494,6 +502,7 @@ hospitals:
 - hospital_id: hospital-000145
   name: Aitkin Community Hospital Inc.
   cms_hpt_url: https://riverwoodhealthcare.org/cms-hpt.txt
+  locator_name: Aitkin Community Hospital
 - hospital_id: hospital-000146
   name: Akron Children's Hospital - Akron
   cms_hpt_url: https://www.akronchildrens.org/cms-hpt.txt
@@ -564,6 +573,7 @@ hospitals:
   name: Allenmore
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8062/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8058/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
 - hospital_id: hospital-000167
   name: Alliance Community Hospital
   cms_hpt_url: https://aultman.org/cms-hpt.txt
@@ -850,6 +860,7 @@ hospitals:
 - hospital_id: hospital-000253
   name: Ascension All Saints Hospital - Wisconsin Avenue Campus
   cms_hpt_url: https://healthcare.ascension.org/cms-hpt.txt
+  locator_name: Ascension All Saints Hospital - Wisconsin Avenue Campus (Ascension All Saints Hospital, Inc.)
   locator_mrf_url: https://healthcare.ascension.org/-/media/project/ascension/healthcare/price-transparency-files/wi-csv/391264986_ascension-all-saints-hospital-inc_standardcharges.csv
 - hospital_id: hospital-000254
   name: Ascension All Saints Hospital - Wisconsin Avenue Campus (Ascension All Saints Hospital, Inc.)
@@ -857,6 +868,7 @@ hospitals:
 - hospital_id: hospital-000255
   name: Ascension All Saints Hospital- Spring Street Campus
   cms_hpt_url: https://healthcare.ascension.org/cms-hpt.txt
+  locator_name: Ascension All Saints Hospital - Spring Street Campus (Ascension All Saints Hospital, Inc.)
   locator_mrf_url: https://healthcare.ascension.org/-/media/project/ascension/healthcare/price-transparency-files/wi-csv/391264986_ascension-all-saints-hospital-inc_standardcharges.csv
 - hospital_id: hospital-000256
   name: Ascension Columbia St. Mary's Hospital - Milwaukee Campus
@@ -1273,6 +1285,7 @@ hospitals:
 - hospital_id: hospital-000379
   name: Athens-Limestone Hospital
   cms_hpt_url: https://www.athenslimestonehospital.com/cms-hpt.txt
+  fallback_mrf_url: https://hh.health/wp-content/uploads/475531420_Athens-Limestone-Hospital_standardcharges.csv
 - hospital_id: hospital-000380
   name: Atlantic General Hospital
   cms_hpt_url: https://www.tidalhealth.org/cms-hpt.txt
@@ -1539,10 +1552,12 @@ hospitals:
   name: Aurora Las Encinas
   cms_hpt_url: https://www.lasencinashospital.com/cms-hpt.txt
   locator_name: Aurora Las Encinas, LLC
+  locator_mrf_url: https://www.lasencinashospital.com/wp-content/uploads/2026/07/32-0039155_Aurora-Las-Encinas-LLC_standardcharges_1.csv
 - hospital_id: hospital-000460
   alias_of: hospital-000459
   name: Aurora Las Encinas, LLC
   cms_hpt_url: https://www.lasencinashospital.com/cms-hpt.txt
+  locator_mrf_url: https://www.lasencinashospital.com/wp-content/uploads/2026/07/32-0039155_Aurora-Las-Encinas-LLC_standardcharges_1.csv
 - hospital_id: hospital-000461
   name: Aurora Medical Center Bay Area
   cms_hpt_url: https://www.aurorahealthcare.org/cms-hpt.txt
@@ -1648,6 +1663,7 @@ hospitals:
 - hospital_id: hospital-000490
   name: Avenues Recovery Medical Center at Valley Forge
   cms_hpt_url: https://www.vfmc.net/cms-hpt.txt
+  locator_name: Valley Forge Medical Center & Hospital
 - hospital_id: hospital-000491
   name: Avera Behavioral Health Hospital
   cms_hpt_url: https://www.avera.org/cms-hpt.txt
@@ -1855,18 +1871,23 @@ hospitals:
 - hospital_id: hospital-000551
   name: Banner Baywood Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/363386394_banner-baywood-medical-center_standardcharges.csv
 - hospital_id: hospital-000552
   name: Banner Behavioral Health Hospital
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/270036480_banner-behavioral-health-hospital_standardcharges.csv
 - hospital_id: hospital-000553
   name: Banner Boswell Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900389314_banner-boswell-medical-center_standardcharges.csv
 - hospital_id: hospital-000554
   name: Banner Casa Grande Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/450233470_banner-casa-grande-medical-center_standardcharges.csv
 - hospital_id: hospital-000555
   name: Banner Churchill Community Hospital
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/880321712_banner-churchill-community-hospital_standardcharges.csv
 - hospital_id: hospital-000556
   alias_of: hospital-001528
   name: Banner Community Hospital
@@ -1878,43 +1899,56 @@ hospitals:
 - hospital_id: hospital-000558
   name: Banner Del Webb Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900389312_banner-del-e-webb-medical-center_standardcharges.csv
 - hospital_id: hospital-000559
   name: Banner Desert Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900054201_banner-desert-medical-center_standardcharges.csv
 - hospital_id: hospital-000560
   name: Banner Estrella Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900065118_banner-estrella-medical-center_standardcharges.csv
 - hospital_id: hospital-000561
   name: Banner Fort Collins Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/450233470_banner-fort-collins-medical-center_standardcharges.csv
 - hospital_id: hospital-000562
   name: Banner Gateway Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900220728_banner-gateway-medical-center_standardcharges.csv
 - hospital_id: hospital-000563
   name: Banner Gateway Medical Center Banner MD Anderson Cancer Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
   locator_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900220728_banner-gateway-medical-center_standardcharges.csv
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900220728_banner-gateway-medical-center_standardcharges.csv
 - hospital_id: hospital-000564
   name: Banner Goldfield Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900981239_banner-goldfield-medical-center_standardcharges.csv
 - hospital_id: hospital-000565
   name: Banner Heart Hospital
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/861035549_banner-heart-hospital_standardcharges.csv
 - hospital_id: hospital-000566
   name: Banner Ironwood Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/900412842_banner-ironwood-medical-center_standardcharges.csv
 - hospital_id: hospital-000567
   name: Banner Lassen Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/680422620_banner-lassen-medical-center_standardcharges.csv
 - hospital_id: hospital-000568
   name: Banner North Colorado Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/841287638_banner-north-colorado-medical-center_standardcharges.csv
 - hospital_id: hospital-000569
   name: Banner North Colorado Medical Center - Loveland Campus
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/841287638_banner-north-colorado-medical-center--loveland-campus_standardcharges.csv
 - hospital_id: hospital-000570
   name: Banner Ocotillo Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/450233470_banner-ocotillo-medical-center_standardcharges.csv
 - hospital_id: hospital-000571
   alias_of: hospital-004809
   name: Banner Ogallala Community Hospital
@@ -1922,12 +1956,15 @@ hospitals:
 - hospital_id: hospital-000572
   name: Banner Page Hospital
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/860394148_page-hospital_standardcharges.csv
 - hospital_id: hospital-000573
   name: Banner Payson Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/450233470_banner-payson-medical-center_standardcharges.csv
 - hospital_id: hospital-000574
   name: Banner Thunderbird Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/270036484_banner-thunderbird-medical-center_standardcharges.csv
 - hospital_id: hospital-000575
   alias_of: hospital-000577
   name: Banner University Med Center South
@@ -1935,26 +1972,33 @@ hospitals:
 - hospital_id: hospital-000576
   name: Banner University Medical Center Phoenix
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/270036499_banner-university-medical-center-phoenix_standardcharges.csv
 - hospital_id: hospital-000577
   name: Banner University Medical Center South
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/901074558_banner-university-med-center-south_standardcharges.csv
 - hospital_id: hospital-000578
   name: Banner University Medical Center Tucson
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/901074557_banner-university-medical-center-tucson_standardcharges.csv
 - hospital_id: hospital-000579
   name: Banner University Medical Center Tucson Campus Cancer Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
   locator_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/901074557_banner-university-medical-center-tucson_standardcharges.csv
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/901074557_banner-university-medical-center-tucson_standardcharges.csv
 - hospital_id: hospital-000580
   name: Banner University Medical Center Tucson University of Arizona Cancer Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
   locator_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/901074557_banner-university-medical-center-tucson_standardcharges.csv
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/901074557_banner-university-medical-center-tucson_standardcharges.csv
 - hospital_id: hospital-000581
   name: Banner Wyoming Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/830279242_banner-wyoming-medical-center_standardcharges.csv
 - hospital_id: hospital-000582
   name: Banner Wyoming Medical Center East Campus
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/830279242_banner-wyoming-medical-center_standardcharges.csv
 - hospital_id: hospital-000583
   name: Baptist & Wolfson Oakleaf Emergency Room
   cms_hpt_url: https://www.baptistjax.com/cms-hpt.txt
@@ -2586,28 +2630,36 @@ hospitals:
 - hospital_id: hospital-000759
   name: Baylor Scott & White Emergency Hospital Aubrey
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
+  fallback_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/262978009_CR-Emergency-Room,-LLC-_standardcharges.csv
 - hospital_id: hospital-000760
   name: Baylor Scott & White Emergency Hospital Burleson
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
+  fallback_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/364755936_EBD-BEMC-Burleson-LLC_standardcharges.csv
 - hospital_id: hospital-000761
   name: Baylor Scott & White Emergency Hospital Colleyville
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
+  fallback_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/262978009_CR-Emergency-Room,-LLC-_standardcharges.csv
 - hospital_id: hospital-000762
   name: Baylor Scott & White Emergency Hospital Grand Prairie
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
+  fallback_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/364755936_EBD-BEMC-Burleson-LLC_standardcharges.csv
 - hospital_id: hospital-000763
   name: Baylor Scott & White Emergency Hospital Keller
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
   locator_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/364755936_EBD-BEMC-Burleson-LLC_standardcharges.csv
+  fallback_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/364755936_EBD-BEMC-Burleson-LLC_standardcharges.csv
 - hospital_id: hospital-000764
   name: Baylor Scott & White Emergency Hospital Mansfield
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
+  fallback_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/364755936_EBD-BEMC-Burleson-LLC_standardcharges.csv
 - hospital_id: hospital-000765
   name: Baylor Scott & White Emergency Hospital Murphy
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
+  fallback_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/262978009_CR-Emergency-Room,-LLC-_standardcharges.csv
 - hospital_id: hospital-000766
   name: Baylor Scott & White Emergency Hospital Rockwall
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
+  fallback_mrf_url: https://mrfs.hyvehealthcare.com/Emerus/262978009_CR-Emergency-Room,-LLC-_standardcharges.csv
 - hospital_id: hospital-000767
   name: Baylor Scott & White Emergency Hospital-Keller
   cms_hpt_url: https://bsweh.org/cms-hpt.txt
@@ -2735,6 +2787,7 @@ hospitals:
 - hospital_id: hospital-000807
   name: Baylor St. Luke's Medical Center (McNair)
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
+  fallback_mrf_url: https://www.commonspirit.org/content/dam/commonspiritorg/en/bslmc/soho/finance/price-transparency/741161938-1184622847_chi-st-lukes-health-baylor-college-of-medicine-medical-center_standardcharges.csv
 - hospital_id: hospital-000808
   name: Baylor Surgical Hospital at Fort Worth
   cms_hpt_url: https://bshfw.com/cms-hpt.txt
@@ -2762,9 +2815,11 @@ hospitals:
   name: Bayshore Community Hospital
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
   locator_name: Bayshore Medical Center
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Bayshore%20Medical%20Center/221487576-1760994412_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-000816
   name: Bayshore Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Bayshore%20Medical%20Center/221487576-1760994412_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-000817
   name: Baystate Franklin Medical Center
   cms_hpt_url: https://www.baystatehealth.org/cms-hpt.txt
@@ -2791,6 +2846,7 @@ hospitals:
 - hospital_id: hospital-000824
   name: Beacon Behavioral Hospital LLC
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
+  locator_name: Beacon Children's Hospital
 - hospital_id: hospital-000825
   name: Beacon Behavioral Hospital New Orleans
   cms_hpt_url: https://www.beaconbh.com/cms-hpt.txt
@@ -2810,6 +2866,7 @@ hospitals:
 - hospital_id: hospital-000829
   name: BEAR VALLEY COMMUNITY HOSPITAL
   cms_hpt_url: https://bvchd.com/cms-hpt.txt
+  locator_name: BEAR VALLEY COMMUNITY HEALTHCARE DISTRICT
 - hospital_id: hospital-000830
   name: Beatrice Community Hospital
   cms_hpt_url: https://beatricecommunityhospital.com/cms-hpt.txt
@@ -3347,26 +3404,33 @@ hospitals:
 - hospital_id: hospital-000986
   name: Broadlawns Cityville Clinic
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
+  locator_name: Broadlawns Medical Center
   locator_mrf_url: https://files.trueaccess.care/broadlawns/426005830_cityville_standardcharges.csv
 - hospital_id: hospital-000987
   name: Broadlawns Cityville Urgent Care & Family Medicine
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
+  locator_name: Broadlawns Medical Center
 - hospital_id: hospital-000988
   name: Broadlawns Clinics
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
+  locator_name: Broadlawns Medical Center
 - hospital_id: hospital-000989
   name: Broadlawns Community Clinic at Drake
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
+  locator_name: Broadlawns Medical Center
 - hospital_id: hospital-000990
   name: Broadlawns East University Clinic
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
+  locator_name: Broadlawns Medical Center
   locator_mrf_url: https://files.trueaccess.care/broadlawns/426005830_eastuniversity_standardcharges.csv
 - hospital_id: hospital-000991
   name: Broadlawns East University Urgent Care & Family Medicine
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
+  locator_name: Broadlawns Medical Center
 - hospital_id: hospital-000992
   name: Broadlawns Medical Center - Outpatient Clinic
   cms_hpt_url: https://www.broadlawns.org/cms-hpt.txt
+  locator_name: Broadlawns Medical Center
   locator_mrf_url: https://files.trueaccess.care/broadlawns/426005830_broadlawnsclinic_standardcharges.csv
 - hospital_id: hospital-000993
   name: Brodstone Memorial Hospital
@@ -3741,7 +3805,7 @@ hospitals:
 - hospital_id: hospital-001105
   name: Carmi Family Medicine
   cms_hpt_url: https://ferrellhospital.org/cms-hpt.txt
-  locator_name: Ferrell Hospital
+  locator_name: Ferrell Hospital Community Foundation
 - hospital_id: hospital-001106
   name: Carnegie Tri-County Municipal Hospital
   cms_hpt_url: https://www.carnegiehospital.com/cms-hpt.txt
@@ -3792,6 +3856,7 @@ hospitals:
 - hospital_id: hospital-001120
   name: Carrier Clinic
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Carrier%20Clinic/221714106-1225039399_hmh-carrier-behavioral-health-inc_standardcharges.csv
 - hospital_id: hospital-001121
   name: Carroll County Memorial Hospital
   cms_hpt_url: https://www.ccmhosp.com/cms-hpt.txt
@@ -3869,6 +3934,7 @@ hospitals:
 - hospital_id: hospital-001143
   name: CASTLE MEDICAL CENTER
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH CASTLE MEDICAL CENTER
 - hospital_id: hospital-001144
   name: Castleview Hospital
   cms_hpt_url: https://www.castleviewhospital.net/cms-hpt.txt
@@ -3917,7 +3983,7 @@ hospitals:
   cms_hpt_url: https://cedarhillshospital.com/cms-hpt.txt
 - hospital_id: hospital-001158
   name: Cedars-Sinai Marina Hospital
-  cms_hpt_url: https://www.marinahospital.com/cms-hpt.txt
+  cms_hpt_url: https://www.cedars-sinai.org/cms-hpt.txt
 - hospital_id: hospital-001159
   name: Cedars-Sinai Medical Center
   cms_hpt_url: https://cedars-sinai.org/cms-hpt.txt
@@ -4294,7 +4360,7 @@ hospitals:
 - hospital_id: hospital-001271
   name: CHI St. Luke's Health - Baylor St. Luke's Medical Center ER
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
-  locator_mrf_url: https://www.commonspirit.org/content/dam/commonspiritorg/en/bslmc/soho/finance/price-transparency/741161938-1184622847_chi-st-lukes-health-baylor-college-of-medicine-medical-center_standardcharges.json
+  locator_mrf_url: https://www.commonspirit.org/content/dam/commonspiritorg/en/bslmc/soho/finance/price-transparency/741161938-1184622847_chi-st-lukes-health-baylor-college-of-medicine-medical-center_standardcharges.csv
 - hospital_id: hospital-001272
   name: CHI St. Luke's Health Brazosport
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
@@ -4411,6 +4477,7 @@ hospitals:
 - hospital_id: hospital-001305
   name: Children's Hospital of Orange County
   cms_hpt_url: https://choc.org/cms-hpt.txt
+  fallback_mrf_url: https://choc.org/files/charges/952321786_Childrens-Hospital-of-Orange_MRF.csv
 - hospital_id: hospital-001306
   name: Children's Hospital of Philadelphia
   cms_hpt_url: https://www.chop.edu/cms-hpt.txt
@@ -4473,6 +4540,7 @@ hospitals:
 - hospital_id: hospital-001323
   name: Children's Minnesota - Minnetonka Ambulatory Surgical Center
   cms_hpt_url: https://www.childrensmn.org/cms-hpt.txt
+  locator_name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital
 - hospital_id: hospital-001324
   name: Children's Nebraska
   cms_hpt_url: https://www.childrensnebraska.org/cms-hpt.txt
@@ -4480,21 +4548,23 @@ hospitals:
   name: Childrens Hospital at Mission
   cms_hpt_url: https://choc.org/cms-hpt.txt
   locator_mrf_url: https://choc.org/files/charges/330528802_Childrens-Hospital-at-Mission_standardcharges.csv
+  fallback_mrf_url: https://choc.org/files/charges/330528802_Childrens-Hospital-at-Mission_MRF.csv
 - hospital_id: hospital-001326
   name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital
   cms_hpt_url: https://www.childrensmn.org/cms-hpt.txt
-  locator_name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital | Childrens Hospitals and Clinics of Minnesota - St. Paul Hospital
+  locator_name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital
 - hospital_id: hospital-001327
   name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital | Childrens Hospitals and Clinics of Minnesota - St. Paul Hospital
   cms_hpt_url: https://www.childrensmn.org/cms-hpt.txt
+  locator_name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital
 - hospital_id: hospital-001328
   name: Childrens Hospitals and Clinics of Minnesota - St. Paul Hospital
   cms_hpt_url: https://www.childrensmn.org/cms-hpt.txt
-  locator_name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital | Childrens Hospitals and Clinics of Minnesota - St. Paul Hospital
+  locator_name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital
 - hospital_id: hospital-001329
   name: Childrens Minnesota Minnetonka Ambulatory Surgery Center
-  locator_name: Children's Minnesota - Minnetonka Ambulatory Surgical Center
   cms_hpt_url: https://www.childrensmn.org/cms-hpt.txt
+  locator_name: Childrens Hospitals and Clinics of Minnesota - Minneapolis Hospital
 - hospital_id: hospital-001330
   name: Childrens Specialized Hospital
   cms_hpt_url: https://www.rwjbh.org/cms-hpt.txt
@@ -4514,6 +4584,7 @@ hospitals:
 - hospital_id: hospital-001335
   name: CHOC at Mission Hospital
   cms_hpt_url: https://choc.org/cms-hpt.txt
+  fallback_mrf_url: https://choc.org/files/charges/330528802_Childrens-Hospital-at-Mission_MRF.csv
 - hospital_id: hospital-001336
   name: Choctaw Memorial Hospital
   cms_hpt_url: https://choctawmemorial.com/cms-hpt.txt
@@ -4972,6 +5043,7 @@ hospitals:
 - hospital_id: hospital-001476
   name: Coffey County Hospital Main Campus
   cms_hpt_url: https://coffeyhealth.org/cms-hpt.txt
+  locator_name: Coffey County Hospital
   locator_mrf_url: https://coffeyhealth.org/Documents/480860883_Coffey_County_Hospital_Standardcharges.csv
 - hospital_id: hospital-001477
   name: Cogdell Memorial Hospital
@@ -5159,6 +5231,7 @@ hospitals:
 - hospital_id: hospital-001528
   name: Community Hospital
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/510147309_banner-community-hospital_standardcharges.csv
 - hospital_id: hospital-001529
   name: Community Hospital
   cms_hpt_url: https://www.powershealth.org/cms-hpt.txt
@@ -5333,6 +5406,7 @@ hospitals:
 - hospital_id: hospital-001583
   name: COQUILLE VALLEY HOSPITAL (CA)
   cms_hpt_url: https://www.cvhospital.org/cms-hpt.txt
+  locator_name: Coquille Valley Hospital
   locator_mrf_url: https://www.cvhospital.org/wp-content/uploads/2026/07/930579541_coquille-valley-hospital_standardcharges.csv
 - hospital_id: hospital-001584
   name: Coral Gables Hospital
@@ -5378,6 +5452,7 @@ hospitals:
 - hospital_id: hospital-001595
   name: Corewell Health Helen Devos Children’s Hospital
   cms_hpt_url: https://corewellhealth.org/cms-hpt.txt
+  locator_name: Corewell Health Helen Devos Children's Hospital
 - hospital_id: hospital-001596
   name: Corewell Health Lakeland Hospitals Niles Hospital
   cms_hpt_url: https://corewellhealth.org/cms-hpt.txt
@@ -5878,16 +5953,20 @@ hospitals:
 - hospital_id: hospital-001742
   name: Decatur Morgan Hospital
   cms_hpt_url: https://decaturmorganhospital.net/cms-hpt.txt
+  fallback_mrf_url: https://hh.health/wp-content/uploads/460928982_decatur-morgan-hospital_standardcharges.csv
 - hospital_id: hospital-001743
   name: DECATUR MORGAN HOSPITAL (ACU)
   cms_hpt_url: https://decaturmorganhospital.net/cms-hpt.txt
   locator_name: Decatur Morgan Hospital West
+  fallback_mrf_url: https://hh.health/wp-content/uploads/460928982_decatur-morgan-hospital-west_standardcharges.csv
 - hospital_id: hospital-001744
   name: Decatur Morgan Hospital Parkway Campus
   cms_hpt_url: https://decaturmorganhospital.net/cms-hpt.txt
+  fallback_mrf_url: https://hh.health/wp-content/uploads/460928982_decatur-morgan-hospital-parkway-campus_standardcharges.csv
 - hospital_id: hospital-001745
   name: Decatur Morgan Hospital West
   cms_hpt_url: https://decaturmorganhospital.net/cms-hpt.txt
+  fallback_mrf_url: https://hh.health/wp-content/uploads/460928982_decatur-morgan-hospital-west_standardcharges.csv
 - hospital_id: hospital-001746
   name: Deckerville Community Hospital
   cms_hpt_url: https://aspirerhs.org/cms-hpt.txt
@@ -6282,6 +6361,7 @@ hospitals:
 - hospital_id: hospital-001863
   name: East Morgan County Hospital
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/840826336_east-morgan-county-hospital_standardcharges.csv
 - hospital_id: hospital-001864
   name: East Mountain Medical
   cms_hpt_url: https://www.berkshirehealthsystems.org/cms-hpt.txt
@@ -6313,6 +6393,7 @@ hospitals:
 - hospital_id: hospital-001872
   name: Eastern State Hospital
   cms_hpt_url: https://ukhealthcare.uky.edu/cms-hpt.txt
+  fallback_mrf_url: https://ukhealthcare.uky.edu/sites/ukhc/files/2026-06/610600439_eastern-state-hospital_standardcharges.csv
 - hospital_id: hospital-001873
   name: EastPointe Hospital
   cms_hpt_url: https://altapointe.org/cms-hpt.txt
@@ -6370,7 +6451,7 @@ hospitals:
 - hospital_id: hospital-001889
   name: Eldorado Family Medicine
   cms_hpt_url: https://ferrellhospital.org/cms-hpt.txt
-  locator_name: Ferrell Hospital
+  locator_name: Ferrell Hospital Community Foundation
 - hospital_id: hospital-001890
   name: Elite Hospital Kingwood
   cms_hpt_url: https://elitekingwood.com/cms-hpt.txt
@@ -6931,15 +7012,18 @@ hospitals:
 - hospital_id: hospital-002072
   name: Ephraim McDowell Fort Logan Hospital
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
+  locator_name: Fort Logan Hospital
 - hospital_id: hospital-002073
   name: Ephraim McDowell James B. Haggin Hospital
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
+  locator_name: James B Haggin Memorial Hospital
 - hospital_id: hospital-002074
   name: Ephraim McDowell Regional Medical Center
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
 - hospital_id: hospital-002075
   name: EphraimMcDowellHealth
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
+  locator_name: Ephraim McDowell Regional Medical Center
   locator_mrf_url: https://emhealth.slicedhealth.io/pricer/61-0510934-1902862824_EphraimMcDowellHealth_standardcharges.CSV
 - hospital_id: hospital-002076
   name: Episcopal Health Services
@@ -7396,18 +7480,18 @@ hospitals:
 - hospital_id: hospital-002211
   name: Ferrell Hospital
   cms_hpt_url: https://ferrellhospital.org/cms-hpt.txt
+  locator_name: Ferrell Hospital Community Foundation
 - hospital_id: hospital-002212
   name: Ferrell Hospital Community Foundation
   cms_hpt_url: https://ferrellhospital.org/cms-hpt.txt
-  locator_name: Ferrell Hospital
 - hospital_id: hospital-002213
   name: Ferrell Hospital Family Practice
   cms_hpt_url: https://ferrellhospital.org/cms-hpt.txt
-  locator_name: Ferrell Hospital
+  locator_name: Ferrell Hospital Community Foundation
 - hospital_id: hospital-002214
   name: Ferrell Hospital Family Practice Harrisburg
   cms_hpt_url: https://ferrellhospital.org/cms-hpt.txt
-  locator_name: Ferrell Hospital
+  locator_name: Ferrell Hospital Community Foundation
 - hospital_id: hospital-002215
   name: FHN Memorial Hospital
   cms_hpt_url: https://www.mercyhealthsystem.org/cms-hpt.txt
@@ -7497,6 +7581,7 @@ hospitals:
 - hospital_id: hospital-002241
   name: Fort Logan Hospital
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
+  locator_name: Fort Logan Hospital
   locator_mrf_url: https://emhealth.slicedhealth.io/pricer/61-1388556-1932254265_EphraimMcDowellHealth_standardcharges.CSV
 - hospital_id: hospital-002242
   name: Fort Loudoun Medical Center
@@ -7563,7 +7648,7 @@ hospitals:
 - hospital_id: hospital-002260
   name: Franciscan Health Indianapolis Orthopedic Hospital
   cms_hpt_url: https://www.franciscanhealth.org/cms-hpt.txt
-  locator_name: Franciscan Health Orthopedic-Carmel
+  locator_name: Franciscan Health Carmel
 - hospital_id: hospital-002261
   name: Franciscan Health Lafayette
   cms_hpt_url: https://www.franciscanhealth.org/cms-hpt.txt
@@ -7617,6 +7702,7 @@ hospitals:
 - hospital_id: hospital-002277
   name: Franklin Memorial Hospital
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Franklin Hospital
 - hospital_id: hospital-002278
   name: Franklin Woods Community Hospital
   cms_hpt_url: https://www.balladhealth.org/cms-hpt.txt
@@ -7824,7 +7910,7 @@ hospitals:
 - hospital_id: hospital-002334
   name: Garland, TX
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
-  locator_name: Perimeter Behavioral Hospital of Garland
+  locator_name: Perimeter Behavioral Hospital of Dallas
 - hospital_id: hospital-002335
   name: Garnet Health Medical Center
   cms_hpt_url: https://www.garnethealth.org/cms-hpt.txt
@@ -7957,6 +8043,7 @@ hospitals:
 - hospital_id: hospital-002374
   name: Glenbeigh Hospital of Rock Creek
   cms_hpt_url: https://glenbeigh.com/cms-hpt.txt
+  locator_name: Glenbeigh
 - hospital_id: hospital-002375
   name: Glenbrook Hospital
   cms_hpt_url: https://www.endeavorhealth.org/cms-hpt.txt
@@ -7964,6 +8051,7 @@ hospitals:
 - hospital_id: hospital-002376
   name: GLENDALE ADVENTIST MEDICAL CENTER
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH GLENDALE MEDICAL CENTER
 - hospital_id: hospital-002377
   name: Glendale Memorial Hospital and Health Center
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
@@ -8018,6 +8106,7 @@ hospitals:
   name: Good Samaritan Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
 - hospital_id: hospital-002393
   name: Good Samaritan Hospital
   cms_hpt_url: https://www.goodsamhospital.com/cms-hpt.txt
@@ -8377,6 +8466,7 @@ hospitals:
 - hospital_id: hospital-002498
   name: Hackensack University Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Hackensack%20University%20Medical%20Center/221487576-1457456279_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-002499
   name: Hackettstown Medical Center
   cms_hpt_url: https://www.atlantichealth.org/cms-hpt.txt
@@ -8444,7 +8534,7 @@ hospitals:
 - hospital_id: hospital-002519
   name: HANFORD COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
-  locator_name: HANFORD COMMUNITY HOSPITAL
+  locator_name: ADVENTIST HEALTH HANFORD MEDICAL CENTER
 - hospital_id: hospital-002520
   name: HANFORD COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -9631,10 +9721,11 @@ hospitals:
 - hospital_id: hospital-002871
   name: Hendricks Community Hospital
   cms_hpt_url: https://www.hendrickshosp.org/cms-hpt.txt
-  locator_name: Hendricks Community Hospital Association
+  locator_name: Hendricks Community Hospital
 - hospital_id: hospital-002872
   name: Hendricks Community Hospital Association
   cms_hpt_url: https://www.hendrickshosp.org/cms-hpt.txt
+  locator_name: Hendricks Community Hospital
 - hospital_id: hospital-002873
   name: Hendricks Regional Health
   cms_hpt_url: https://www.hendricks.org/cms-hpt.txt
@@ -9751,6 +9842,7 @@ hospitals:
   name: HH HEALTH SYSTEM ATHENS LIMESTONE (ACU)
   cms_hpt_url: https://www.athenslimestonehospital.com/cms-hpt.txt
   locator_name: Athens-Limestone Hospital
+  fallback_mrf_url: https://hh.health/wp-content/uploads/475531420_Athens-Limestone-Hospital_standardcharges.csv
 - hospital_id: hospital-002908
   name: HH HEALTH SYSTEM DEKALB (ACU)
   cms_hpt_url: https://dekalbregional.org/cms-hpt.txt
@@ -9986,7 +10078,7 @@ hospitals:
 - hospital_id: hospital-002977
   name: Holy Redeemer Hospital
   cms_hpt_url: https://redeemerhealth.org/cms-hpt.txt
-  locator_name: Redeemer Health
+  locator_name: Holy Redeemer Hospital
 - hospital_id: hospital-002978
   name: Holy Rosary Healthcare
   cms_hpt_url: https://intermountainhealthcare.org/cms-hpt.txt
@@ -10098,6 +10190,7 @@ hospitals:
 - hospital_id: hospital-003010
   name: Hospital for Extended Recovery
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/h/hospitalforextendedrecoverystandardchargesxlsx-1395257
 - hospital_id: hospital-003011
   name: Hospital for Special Care
   cms_hpt_url: https://hfsc.org/cms-hpt.txt
@@ -10695,9 +10788,11 @@ hospitals:
 - hospital_id: hospital-003184
   name: Jackson Memorial Hospital
   cms_hpt_url: https://jacksonhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://apps.para-hcfs.com/PTT/FinalLinks/Reports.aspx?dbName=dbJMHMiamiFL&type=CDMWithoutLabel&fileType=CSV
 - hospital_id: hospital-003185
   name: Jackson North Medical Center
   cms_hpt_url: https://jacksonhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://apps.para-hcfs.com/PTT/FinalLinks/Reports.aspx?dbName=dbJNMCNorthMiamiBeachFL&type=CDMWithoutLabel&fileType=CSV
 - hospital_id: hospital-003186
   name: Jackson Parish Hospital
   cms_hpt_url: https://jacksonparishhospital.com/cms-hpt.txt
@@ -10710,13 +10805,15 @@ hospitals:
 - hospital_id: hospital-003189
   name: Jackson South Medical Center
   cms_hpt_url: https://jacksonhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://apps.para-hcfs.com/PTT/FinalLinks/Reports.aspx?dbName=dbJSCHMiamiFL&type=CDMWithoutLabel&fileType=CSV
 - hospital_id: hospital-003190
   name: Jackson TN
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
-  locator_name: Woodridge of West Tennessee LLC
+  locator_name: Perimeter Behavioral Hospital of Jackson
 - hospital_id: hospital-003191
   name: Jackson West Medical Center
   cms_hpt_url: https://jacksonhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://apps.para-hcfs.com/PTT/FinalLinks/Reports.aspx?dbName=dbJWMCMIAMIFL&type=CDMWithoutLabel&fileType=CSV
 - hospital_id: hospital-003192
   name: Jacksonville
   cms_hpt_url: https://memorial.health/cms-hpt.txt
@@ -10736,6 +10833,7 @@ hospitals:
 - hospital_id: hospital-003197
   name: James B Haggin Memorial Hospital
   cms_hpt_url: https://emhealth.org/cms-hpt.txt
+  locator_name: James B Haggin Memorial Hospital
   locator_mrf_url: https://emhealth.slicedhealth.io/pricer/61-0510934-1902862824_EphraimMcDowellHealth_standardcharges.CSV
 - hospital_id: hospital-003198
   name: James Cancer Hospital
@@ -11121,7 +11219,6 @@ hospitals:
 - hospital_id: hospital-003312
   name: Kennedy Krieger Institute
   cms_hpt_url: https://www.kennedykrieger.org/cms-hpt.txt
-  fallback_mrf_url: https://www.kennedykrieger.org/sites/default/files/library/documents/about-us/Financial%20Docs/520607971_kennedy-krieger-institute_standardcharges_0.csv
 - hospital_id: hospital-003313
   name: Kenner LA
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
@@ -11221,6 +11318,7 @@ hospitals:
 - hospital_id: hospital-003340
   name: KidsPeace Childrens Hospital
   cms_hpt_url: https://www.kidspeace.org/cms-hpt.txt
+  locator_name: KidsPeace Children's Hospital
 - hospital_id: hospital-003341
   name: Kimball County Hospital
   cms_hpt_url: https://kimballhealth.org/cms-hpt.txt
@@ -11769,6 +11867,7 @@ hospitals:
 - hospital_id: hospital-003509
   name: Latrobe Area Hospital
   cms_hpt_url: https://www.independence.health/cms-hpt.txt
+  locator_name: Latrobe Hospital
 - hospital_id: hospital-003510
   name: Laureate Psychiatric Clinic and Hospital
   cms_hpt_url: https://www.saintfrancis.com/cms-hpt.txt
@@ -12002,6 +12101,7 @@ hospitals:
 - hospital_id: hospital-003580
   name: Lincoln Health
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth LincolnHealth
 - hospital_id: hospital-003581
   name: Lincoln Medical Center
   cms_hpt_url: https://www.nychealthandhospitals.org/cms-hpt.txt
@@ -12067,6 +12167,7 @@ hospitals:
 - hospital_id: hospital-003600
   name: LODI MEMORIAL HOSPITAL ASSOCIATION INC
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH LODI MEMORIAL MEDICAL CENTER
 - hospital_id: hospital-003601
   name: LOGAN COUNTY HOSPITAL
   cms_hpt_url: https://www.logancountyhospital.org/cms-hpt.txt
@@ -12076,12 +12177,15 @@ hospitals:
 - hospital_id: hospital-003603
   name: Loma Linda University Behavioral Medicine Center
   cms_hpt_url: https://lluh.org/cms-hpt.txt
+  fallback_mrf_url: https://pricetransparency.healthcare/llu-bmc/charges/export
 - hospital_id: hospital-003604
   name: Loma Linda University Medical Center
   cms_hpt_url: https://lluh.org/cms-hpt.txt
+  fallback_mrf_url: https://pricetransparency.healthcare/llu-mc/charges/export
 - hospital_id: hospital-003605
   name: Loma Linda University Medical Center Murrieta
   cms_hpt_url: https://lluh.org/cms-hpt.txt
+  fallback_mrf_url: https://pricetransparency.healthcare/llu-murrieta/charges/export
 - hospital_id: hospital-003606
   name: LONE PEAK HOSPITAL
   cms_hpt_url: https://www.mountainstar.com/cms-hpt.txt
@@ -12140,10 +12244,11 @@ hospitals:
 - hospital_id: hospital-003623
   name: Los Angeles
   cms_hpt_url: https://ladowntownmc.com/cms-hpt.txt
-  locator_name: Los Angeles Downtown Medical Center
+  locator_name: L.A. Downtown Medical Center - Downtown Campus
 - hospital_id: hospital-003624
   name: Los Angeles Downtown Medical Center
   cms_hpt_url: https://ladowntownmc.com/cms-hpt.txt
+  locator_name: L.A. Downtown Medical Center - Downtown Campus
 - hospital_id: hospital-003625
   name: Los Angeles General Medical Center
   cms_hpt_url: https://dhs.lacounty.gov/cms-hpt.txt
@@ -12263,7 +12368,7 @@ hospitals:
 - hospital_id: hospital-003662
   name: Luverne AL
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
-  locator_name: Beacon Behavioral Hospital LLC
+  locator_name: Beacon Children's Hospital
 - hospital_id: hospital-003663
   name: Lyndon B Johnson Hospital
   cms_hpt_url: https://www.harrishealth.org/cms-hpt.txt
@@ -12403,16 +12508,19 @@ hospitals:
 - hospital_id: hospital-003702
   name: Maine Medical Center Biddeford
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Maine Medical Center Biddeford
 - hospital_id: hospital-003703
   name: Maine Medical Center Portland
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
-  locator_name: MaineHealth Maine Medical Center Portland
+  locator_name: MaineHealth Maine Medical Center
 - hospital_id: hospital-003704
   name: MaineHealth - Memorial Hospital
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Memorial Hospital
 - hospital_id: hospital-003705
   name: MaineHealth Maine Medical Center Portland
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Maine Medical Center
 - hospital_id: hospital-003706
   name: Major Hospital
   cms_hpt_url: https://www.mymhp.org/cms-hpt.txt
@@ -12639,6 +12747,7 @@ hospitals:
   name: Mary Bridge Children's Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8057/911352172-1306952726_mary-bridge-childrens-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8057/911352172-1306952726_mary-bridge-childrens-hospital_standardcharges.csv
 - hospital_id: hospital-003773
   name: Mary Free Bed Rehabilitation Hospital
   cms_hpt_url: https://www.maryfreebed.com/cms-hpt.txt
@@ -12807,7 +12916,7 @@ hospitals:
 - hospital_id: hospital-003825
   name: McLeansboro Family Medicine
   cms_hpt_url: https://ferrellhospital.org/cms-hpt.txt
-  locator_name: Ferrell Hospital
+  locator_name: Ferrell Hospital Community Foundation
 - hospital_id: hospital-003826
   name: McLeod Health Carolina Forest
   cms_hpt_url: https://www.mcleodhealth.org/cms-hpt.txt
@@ -13216,7 +13325,7 @@ hospitals:
 - hospital_id: hospital-003947
   name: Memorial Hospital
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
-  locator_name: MaineHealth - Memorial Hospital
+  locator_name: MaineHealth Memorial Hospital
 - hospital_id: hospital-003948
   name: Memorial Hospital
   cms_hpt_url: https://www.bjc.org/cms-hpt.txt
@@ -13940,6 +14049,7 @@ hospitals:
 - hospital_id: hospital-004159
   name: Methodist Charlton Medical Center
   cms_hpt_url: https://www.methodisthealthsystem.org/cms-hpt.txt
+  locator_name: Methodist Southwest Medical Center
 - hospital_id: hospital-004160
   name: Methodist Dallas Medical Center
   cms_hpt_url: https://www.methodisthealthsystem.org/cms-hpt.txt
@@ -14217,9 +14327,11 @@ hospitals:
 - hospital_id: hospital-004242
   name: Mid Coast Hospital
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Mid Coast Hospital
 - hospital_id: hospital-004243
   name: MID-COLUMBIA MEDICAL CENTER
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH COLUMBIA GORGE MEDICAL CENTER
 - hospital_id: hospital-004244
   name: Mid-Jefferson Extended Care Hospital
   cms_hpt_url: https://www.midjeffextendedcare.com/cms-hpt.txt
@@ -14823,53 +14935,68 @@ hospitals:
 - hospital_id: hospital-004423
   name: MultiCare Allenmore Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8058/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
 - hospital_id: hospital-004424
   name: MultiCare Auburn Medical Center
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8059/911352172-1255327201_multicare-auburn-medical-center_standardcharges.csv
 - hospital_id: hospital-004425
   name: MultiCare Bonney Lake Emergency
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
 - hospital_id: hospital-004426
   name: MultiCare Capital Medical Center
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/9371/911352172-1841258639_multicare-capital-medical-center_standardcharges.csv
 - hospital_id: hospital-004427
   name: MultiCare Covington Medical Center
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8060/911352172-1326564071_multicare-covington-medical-center_standardcharges.csv
 - hospital_id: hospital-004428
   name: MultiCare Deaconess Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8063/911352172-1356528269_multicare-deaconess-hospital_standardcharges.csv
 - hospital_id: hospital-004429
   name: MultiCare Deaconess North Emergency Center
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8063/911352172-1356528269_multicare-deaconess-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8063/911352172-1356528269_multicare-deaconess-hospital_standardcharges.csv
 - hospital_id: hospital-004430
   name: MultiCare Emergency Lacey
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/9371/911352172-1841258639_multicare-capital-medical-center_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/9371/911352172-1841258639_multicare-capital-medical-center_standardcharges.csv
 - hospital_id: hospital-004431
   name: MultiCare Good Samaritan Emergency Parkland
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
 - hospital_id: hospital-004432
   name: MultiCare Good Samaritan Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
 - hospital_id: hospital-004433
   name: MultiCare Mary Bridge Children's Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8057/911352172-1306952726_mary-bridge-childrens-hospital_standardcharges.csv
 - hospital_id: hospital-004434
   name: MultiCare South Hill Emergency
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8061/911352172-1841231461_good-samaritan-hospital_standardcharges.csv
 - hospital_id: hospital-004435
   name: MultiCare Tacoma General Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8062/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
 - hospital_id: hospital-004436
   name: MultiCare Valley Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8064/911352172-1538345251_multicare-valley-hospital_standardcharges.csv
 - hospital_id: hospital-004437
   name: MultiCare Yakima Memorial Hospital
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/11188/910567263-1053373480_multicare-yakima-valley-memorial-hospital-association_standardcharges.csv
 - hospital_id: hospital-004438
   name: Munson Healthcare Cadillac
   cms_hpt_url: https://www.munsonhealthcare.org/cms-hpt.txt
@@ -15043,10 +15170,12 @@ hospitals:
 - hospital_id: hospital-004488
   name: Navos
   cms_hpt_url: https://multicare.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8166/910848698-1194728105_navos-multitreatment-center_standardcharges.csv
 - hospital_id: hospital-004489
   name: Navos Multi-Treatment Center
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8166/910848698-1194728105_navos-multitreatment-center_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8166/910848698-1194728105_navos-multitreatment-center_standardcharges.csv
 - hospital_id: hospital-004490
   name: Nazareth Hospital
   cms_hpt_url: https://www.trinityhealthma.org/cms-hpt.txt
@@ -15459,13 +15588,16 @@ hospitals:
 - hospital_id: hospital-004606
   name: NorthBay Health Medical Center
   cms_hpt_url: https://www.northbay.org/cms-hpt.txt
+  fallback_mrf_url: https://app-nhea01saasr6en8p001.cms.optimizely.com/globalassets/patients-visitors/941458282_northbay-medical-center_standardcharges.csv
 - hospital_id: hospital-004607
   name: NorthBay Health VacaValley Hospital
   cms_hpt_url: https://www.northbay.org/cms-hpt.txt
+  fallback_mrf_url: https://app-nhea01saasr6en8p001.cms.optimizely.com/globalassets/patients-visitors/941458282_northbay-vacavalley-hospital_standardcharges.csv
 - hospital_id: hospital-004608
   name: Northbay Medical Center
   cms_hpt_url: https://www.northbay.org/cms-hpt.txt
   locator_name: NorthBay Health Medical Center
+  fallback_mrf_url: https://app-nhea01saasr6en8p001.cms.optimizely.com/globalassets/patients-visitors/941458282_northbay-medical-center_standardcharges.csv
 - hospital_id: hospital-004609
   name: Northbrook Behavioral Health Hospital
   cms_hpt_url: https://northbrookbhh.com/cms-hpt.txt
@@ -15662,7 +15794,7 @@ hospitals:
 - hospital_id: hospital-004666
   name: NORTHWEST MEDICAL FOUNDATION OF TILLAMOOK
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
-  locator_name: NORTHWEST MEDICAL FOUNDATION OF TILLAMOOK
+  locator_name: ADVENTIST HEALTH TILLAMOOK MEDICAL CENTER
 - hospital_id: hospital-004667
   name: NORTHWEST MEDICAL FOUNDATION OF TILLAMOOK
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -15904,9 +16036,11 @@ hospitals:
 - hospital_id: hospital-004740
   name: Ocean University Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Ocean%20University%20Medical%20Center/221487576-1477065126_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-004741
   name: Ocean University Medical Center Johnson Rehabilitation Institute
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/OUMC%20Johnson%20Rehabilitation%20Institute/221487576-1316599541_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-004742
   name: Ocean View Psychiatric Health Facility
   cms_hpt_url: https://ovphf.com/cms-hpt.txt
@@ -16013,6 +16147,7 @@ hospitals:
 - hospital_id: hospital-004775
   name: Ochsner Baptist
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004776
   name: Ochsner Choctaw General Hospital
@@ -16023,10 +16158,12 @@ hospitals:
 - hospital_id: hospital-004778
   name: Ochsner Hospital for Orthopedics and Sports Medicine
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004779
   name: OCHSNER LAFAYETTE GENERAL MEDICAL CENTER
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Lafayette General Medical Center (This file encompasses multiple facilities, including Ochsner Lafayette General Medical Center, Ochsner Lafayette General Surgery Hospital & Ochsner Lafayette General Orthopedic Hospital)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720535375_lafayette-general-medical-center-inc-_standardcharges.csv_2026-03-26-182338_dpgv.csv
 - hospital_id: hospital-004780
   name: Ochsner Lafayette General Medical Center (This file encompasses multiple facilities, including Ochsner Lafayette General Medical Center, Ochsner Lafayette General Surgery Hospital & Ochsner Lafayette General Orthopedic Hospital)
@@ -16034,10 +16171,12 @@ hospitals:
 - hospital_id: hospital-004781
   name: Ochsner Lafayette General Orthopedic Hospital
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Lafayette General Medical Center (This file encompasses multiple facilities, including Ochsner Lafayette General Medical Center, Ochsner Lafayette General Surgery Hospital & Ochsner Lafayette General Orthopedic Hospital)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720535375_lafayette-general-medical-center-inc-_standardcharges.csv_2026-03-26-182338_dpgv.csv
 - hospital_id: hospital-004782
   name: Ochsner Lafayette General Surgical Hospital
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Lafayette General Medical Center (This file encompasses multiple facilities, including Ochsner Lafayette General Medical Center, Ochsner Lafayette General Surgery Hospital & Ochsner Lafayette General Orthopedic Hospital)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720535375_lafayette-general-medical-center-inc-_standardcharges.csv_2026-03-26-182338_dpgv.csv
 - hospital_id: hospital-004783
   name: Ochsner Laird Hospital
@@ -16058,6 +16197,7 @@ hospitals:
 - hospital_id: hospital-004788
   name: OCHSNER MEDICAL CENTER
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004789
   name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
@@ -16074,19 +16214,22 @@ hospitals:
 - hospital_id: hospital-004793
   name: Ochsner Medical Center - West Bank Campus
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004794
   name: OCHSNER MEDICAL CENTER- West Campus
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004795
   name: "Ochsner Medical Complex \x96 Clearview"
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner Medical Center - (This file encompasses multiple facilities, including OMC – Jeff Hwy, OMC – Baptist, OMC – Clearview, Ochsner Hospital for Orthopedics & Sports Medicine, and OMC – West Bank Campus)
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/720502505_ochsner-clinic-foundation_standardcharges.csv_2026-03-26-204318_iros.csv
 - hospital_id: hospital-004796
   name: Ochsner Medical Complex - The Grove
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
-  locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/201729674_east-baton-rouge-medical-center-llc_standardcharges.csv_2026-03-26-183013_xbbv.csv
+  locator_name: Ochsner Medical Center - Baton Rouge
 - hospital_id: hospital-004797
   name: Ochsner Rush Medical Center
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
@@ -16099,6 +16242,7 @@ hospitals:
 - hospital_id: hospital-004800
   name: OCHSNER ST. ANNE GENERAL HOSPITAL
   cms_hpt_url: https://www.ochsner.org/cms-hpt.txt
+  locator_name: Ochsner St. Anne Hospital
   locator_mrf_url: https://ochsner-craft.s3.amazonaws.com/core/204670876_ochsner-bayou-llc_standardcharges.csv_2026-03-26-185249_qnyg.csv
 - hospital_id: hospital-004801
   name: Ochsner St. Anne Hospital
@@ -16128,6 +16272,7 @@ hospitals:
 - hospital_id: hospital-004809
   name: Ogallala Community Hospital
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/470395795_banner-ogallala-community-hospital_standardcharges.csv
 - hospital_id: hospital-004810
   name: OGDEN REGIONAL MEDICAL CENTER
   cms_hpt_url: https://www.mountainstar.com/cms-hpt.txt
@@ -16293,6 +16438,7 @@ hospitals:
   name: Orange County, CA
   cms_hpt_url: https://choc.org/cms-hpt.txt
   locator_mrf_url: https://choc.org/files/charges/952321786_Childrens-Hospital-of-Orange_standardcharges.csv
+  fallback_mrf_url: https://choc.org/files/charges/952321786_Childrens-Hospital-of-Orange_MRF.csv
 - hospital_id: hospital-004855
   name: Orchard Hospital
   cms_hpt_url: https://orchardhospital.com/cms-hpt.txt
@@ -16453,6 +16599,7 @@ hospitals:
   name: OUMC Johnson Rehabilitation Institute
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
   locator_name: Ocean University Medical Center Johnson Rehabilitation Institute
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/OUMC%20Johnson%20Rehabilitation%20Institute/221487576-1316599541_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-004904
   name: Our Lady of Lourdes Women & Childrens Hospital
   cms_hpt_url: https://fmolhs.org/cms-hpt.txt
@@ -16526,6 +16673,7 @@ hospitals:
 - hospital_id: hospital-004925
   name: Palisades Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Palisades%20Medical%20Center/221487576-1730692344_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-004926
   name: Palm Bay Hospital
   cms_hpt_url: https://www.hf.org/cms-hpt.txt
@@ -16797,7 +16945,7 @@ hospitals:
 - hospital_id: hospital-005010
   name: Parkview Behavorial Health
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
-  locator_name: Parkview Regional Medical Center & Parkview Hospital Randallia
+  locator_name: Parkview Regional Medical Center
 - hospital_id: hospital-005011
   name: Parkview Bryan Hospital
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
@@ -16807,14 +16955,14 @@ hospitals:
 - hospital_id: hospital-005013
   name: Parkview Hospital Randallia
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
-  locator_name: Parkview Regional Medical Center & Parkview Hospital Randallia
+  locator_name: Parkview Regional Medical Center
 - hospital_id: hospital-005014
   name: Parkview Huntington Hospital
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
 - hospital_id: hospital-005015
   name: Parkview Kosciusko Hospital
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
-  locator_name: Parkview Whitley Hospital & Parkview Kosciusko Hospital
+  locator_name: Parkview Whitley Hospital
 - hospital_id: hospital-005016
   name: Parkview LaGrange Hospital
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
@@ -16840,14 +16988,14 @@ hospitals:
 - hospital_id: hospital-005023
   name: Parkview Regional Medical Center
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
-  locator_name: Parkview Regional Medical Center & Parkview Hospital Randallia
 - hospital_id: hospital-005024
   name: Parkview Regional Medical Center & Parkview Hospital Randallia
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
+  locator_name: Parkview Regional Medical Center
 - hospital_id: hospital-005025
   name: Parkview Southwest Emergency Department
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
-  locator_name: Parkview Regional Medical Center & Parkview Hospital Randallia
+  locator_name: Parkview Regional Medical Center
 - hospital_id: hospital-005026
   name: Parkview Wabash Hospital
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
@@ -16859,18 +17007,20 @@ hospitals:
 - hospital_id: hospital-005028
   name: Parkview Whitley Hospital
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
-  locator_name: Parkview Whitley Hospital & Parkview Kosciusko Hospital
 - hospital_id: hospital-005029
   name: Parkview Whitley Hospital & Parkview Kosciusko Hospital
   cms_hpt_url: https://www.parkview.com/cms-hpt.txt
+  locator_name: Parkview Whitley Hospital
 - hospital_id: hospital-005030
   name: PARKWAY CAMPUS
   cms_hpt_url: https://decaturmorganhospital.net/cms-hpt.txt
   locator_name: Decatur Morgan Hospital Parkway Campus
+  fallback_mrf_url: https://hh.health/wp-content/uploads/460928982_decatur-morgan-hospital-parkway-campus_standardcharges.csv
 - hospital_id: hospital-005031
   name: PARKWAY CAMPUS
   cms_hpt_url: https://decaturmorganhospital.net/cms-hpt.txt
   locator_name: Decatur Morgan Hospital West
+  fallback_mrf_url: https://hh.health/wp-content/uploads/460928982_decatur-morgan-hospital-west_standardcharges.csv
 - hospital_id: hospital-005032
   name: Parkwest Medical Center
   cms_hpt_url: https://www.covenanthealth.com/cms-hpt.txt
@@ -17009,6 +17159,7 @@ hospitals:
 - hospital_id: hospital-005081
   name: Pen Bay Medical Center
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Penobscot Bay Medical Center
 - hospital_id: hospital-005082
   name: Pender Community Hospital
   cms_hpt_url: https://www.pchne.org/cms-hpt.txt
@@ -17066,6 +17217,7 @@ hospitals:
 - hospital_id: hospital-005098
   name: Perimeter Behavioral Hospital of Garland
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
+  locator_name: Perimeter Behavioral Hospital of Dallas
 - hospital_id: hospital-005099
   name: Permian Regional Medical Center
   cms_hpt_url: https://permianregional.com/cms-hpt.txt
@@ -17321,6 +17473,7 @@ hospitals:
 - hospital_id: hospital-005176
   name: Platte County Hospital
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/830249710_platte-county-hospital_standardcharges.csv
 - hospital_id: hospital-005177
   name: Platte Health Center Avera
   cms_hpt_url: https://www.avera.org/cms-hpt.txt
@@ -17367,6 +17520,7 @@ hospitals:
 - hospital_id: hospital-005190
   name: PORTLAND ADVENTIST MEDICAL CENTER
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH PORTLAND MEDICAL CENTER
 - hospital_id: hospital-005191
   name: PORTSMOUTH AMUBLANCE
   cms_hpt_url: https://www.portsmouthhospital.com/cms-hpt.txt
@@ -17689,6 +17843,7 @@ hospitals:
 - hospital_id: hospital-005291
   name: Pushmataha Hospital
   cms_hpt_url: https://pushmatahahospital.com/cms-hpt.txt
+  locator_name: pushmataha-county-city-of-antlers-hospital-authority
 - hospital_id: hospital-005292
   name: PUTNAM COUNTY HOSPITAL
   cms_hpt_url: https://pchosp.org/cms-hpt.txt
@@ -17762,6 +17917,7 @@ hospitals:
 - hospital_id: hospital-005313
   name: Raritan Bay Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Raritan%20Bay%20Medical%20Center/221487576-1790297455_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-005314
   name: Reading Hospital
   cms_hpt_url: https://towerhealth.org/cms-hpt.txt
@@ -17784,6 +17940,7 @@ hospitals:
 - hospital_id: hospital-005320
   name: Redeemer Health
   cms_hpt_url: https://redeemerhealth.org/cms-hpt.txt
+  locator_name: Holy Redeemer Hospital
 - hospital_id: hospital-005321
   alias_of: hospital-005322
   name: Redington-Fairview
@@ -17811,7 +17968,7 @@ hospitals:
 - hospital_id: hospital-005328
   name: REEDLEY COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
-  locator_name: REEDLEY COMMUNITY HOSPITAL
+  locator_name: ADVENTIST HEALTH REEDLEY MEDICAL CENTER
 - hospital_id: hospital-005329
   name: REEDLEY COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -18083,6 +18240,7 @@ hospitals:
 - hospital_id: hospital-005409
   name: RIDEOUT MEMORIAL HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH AND RIDEOUT MEDICAL CENTER
 - hospital_id: hospital-005410
   name: Ridgecrest Regional Hospital
   cms_hpt_url: https://rrh.org/cms-hpt.txt
@@ -18209,6 +18367,7 @@ hospitals:
 - hospital_id: hospital-005446
   name: RiverValley Behavioral Health Children’s Hospital
   cms_hpt_url: https://www.rvbh.com/cms-hpt.txt
+  locator_name: RiverValley Behavioral Health Children's Hospital
 - hospital_id: hospital-005447
   name: Riverview Behavioral Health
   cms_hpt_url: https://www.riverviewbehavioralhealth.com/cms-hpt.txt
@@ -18242,6 +18401,7 @@ hospitals:
 - hospital_id: hospital-005456
   name: Riverview Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Riverview%20Medical%20Center/221487576-1710499462_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-005457
   name: Riverview Regional Medical Center
   cms_hpt_url: https://www.highpointhealthsystem.com/cms-hpt.txt
@@ -18266,7 +18426,7 @@ hospitals:
   alias_of: hospital-005461
   name: RML Specialty Hospital Chicago
   cms_hpt_url: https://www.rmlspecialtyhospital.org/cms-hpt.txt
-  locator_mrf_url: https://www.rmlspecialtyhospital.org/wp-content/uploads/2026/03/364113692_RMLHealthProvidersLP_shoppableservices.csv
+  locator_mrf_url: https://www.rmlspecialtyhospital.org/wp-content/uploads/2026/04/364113692_RMLHealthProvidersLP_standardcharges.csv
 - hospital_id: hospital-005464
   name: RML Specialty Hospital Hinsdale
   cms_hpt_url: https://www.rmlspecialtyhospital.org/cms-hpt.txt
@@ -18277,7 +18437,7 @@ hospitals:
   alias_of: hospital-005464
   name: RML Specialty Hospital Hinsdale
   cms_hpt_url: https://www.rmlspecialtyhospital.org/cms-hpt.txt
-  locator_mrf_url: https://www.rmlspecialtyhospital.org/wp-content/uploads/2026/03/364113692_RMLHealthProvidersLP_shoppableservices.csv
+  locator_mrf_url: https://www.rmlspecialtyhospital.org/wp-content/uploads/2026/04/364113692_RMLHealthProvidersLP_standardcharges.csv
 - hospital_id: hospital-005467
   name: Roane County Medical Center
   cms_hpt_url: https://www.covenanthealth.com/cms-hpt.txt
@@ -18510,15 +18670,12 @@ hospitals:
 - hospital_id: hospital-005537
   name: Saint Clares Behavioral Health – Boonton
   cms_hpt_url: https://saintclares.com/cms-hpt.txt
-  locator_name: Saint Clare's Health
 - hospital_id: hospital-005538
   name: Saint Clares Denville Hospital
   cms_hpt_url: https://saintclares.com/cms-hpt.txt
-  locator_name: Saint Clare's Health
 - hospital_id: hospital-005539
   name: Saint Clares Dover Hospital
   cms_hpt_url: https://saintclares.com/cms-hpt.txt
-  locator_name: Saint Clare's Health
 - hospital_id: hospital-005540
   name: SAINT CROIX REGIONAL MEDICAL CENTER
   cms_hpt_url: https://www.saintcroixhealth.org/cms-hpt.txt
@@ -18796,6 +18953,7 @@ hospitals:
 - hospital_id: hospital-005624
   name: SAN JOAQUIN COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH BAKERSFIELD MEDICAL CENTER
 - hospital_id: hospital-005625
   name: SAN JOAQUIN COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -18924,6 +19082,7 @@ hospitals:
 - hospital_id: hospital-005660
   name: Sarah Bush Lincoln
   cms_hpt_url: https://www.sarahbush.org/cms-hpt.txt
+  locator_name: Sarah Bush Lincoln Health Center
 - hospital_id: hospital-005661
   name: Sarah Bush Lincoln Fayette County Hospital Rural Health
   cms_hpt_url: https://www.sblfch.org/cms-hpt.txt
@@ -19014,6 +19173,7 @@ hospitals:
 - hospital_id: hospital-005687
   name: SCHUYLER COUNTY HOSPITAL DISTRICT
   cms_hpt_url: https://cmhospital.com/cms-hpt.txt
+  locator_name: SCHUYLER COUNTY HOSPITAL DISTRICT d/b/a Sarah D. Culbertson Memorial Hospital
 - hospital_id: hospital-005688
   name: Schuyler Hospital
   cms_hpt_url: https://arnothealth.org/cms-hpt.txt
@@ -19079,6 +19239,7 @@ hospitals:
 - hospital_id: hospital-005706
   name: Sentara Albemarle Regional Medical Center
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaraalbemarlemedicalcenterstandardchargesxlsx-1395240
 - hospital_id: hospital-005707
   alias_of: hospital-005706
   name: Sentara Albemarle Regional Medical Center, LLC
@@ -19087,51 +19248,66 @@ hospitals:
 - hospital_id: hospital-005708
   name: Sentara BelleHarbour
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaraobicihospitalstandardchargesxlsx-1395273
 - hospital_id: hospital-005709
   name: Sentara CarePlex Hospital
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaracareplexhospitalstandardchargesxlsx-1395308
 - hospital_id: hospital-005710
   name: Sentara Halifax Regional Hospital
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentarahalifaxregionalhospitalstandardchargesxlsx-1395297
 - hospital_id: hospital-005711
   name: Sentara Independence
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaravirginiabeachgeneralhospitalstandardchargesxlsx-1395265
 - hospital_id: hospital-005712
   name: Sentara Lake Ridge
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaranorthernvirginiamedicalcenterstandardchargesxlsx-1395275
 - hospital_id: hospital-005713
   name: Sentara Leigh Hospital
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaraleighhospitalstandardchargesxlsx-1395299
 - hospital_id: hospital-005714
   name: Sentara Martha Jefferson Hospital
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaramarthajeffersonhospitalstandardchargesxlsx-1395290
 - hospital_id: hospital-005715
   name: Sentara Martha Jefferson Outpatient Care Center at Proffit Road
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaramarthajeffersonhospitalstandardchargesxlsx-1395290
 - hospital_id: hospital-005716
   name: Sentara Norfolk General Hospital
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaranorfolkgeneralhospitalstandardchargesxlsx-1395284
 - hospital_id: hospital-005717
   name: Sentara Northern Virginia Medical Center
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaranorthernvirginiamedicalcenterstandardchargesxlsx-1395275
 - hospital_id: hospital-005718
   name: Sentara Obici Hospital
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaraobicihospitalstandardchargesxlsx-1395273
 - hospital_id: hospital-005719
   name: Sentara Port Warwick
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaracareplexhospitalstandardchargesxlsx-1395308
 - hospital_id: hospital-005720
   name: Sentara Princess Anne Hospital
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
 - hospital_id: hospital-005721
   name: Sentara RMH Medical Center
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentararmhmedicalcenterstandardchargesxlsx-1395259
 - hospital_id: hospital-005722
   name: Sentara Virginia Beach General Hospital
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentaravirginiabeachgeneralhospitalstandardchargesxlsx-1395265
 - hospital_id: hospital-005723
   name: Sentara Williamsburg Regional Medical Center
   cms_hpt_url: https://www.sentara.com/cms-hpt.txt
+  fallback_mrf_url: https://www.sentara.com/en/health-care/documents/general-documents/s/sentarawilliamsburgregionalmedicalcenterstandardchargesxlsx-1395261
 - hospital_id: hospital-005724
   name: Sequoia Hospital
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
@@ -19361,6 +19537,7 @@ hospitals:
 - hospital_id: hospital-005791
   name: SIERRA VISTA HOSPITAL, INC.
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH SIERRA VISTA MEDICAL CENTER
 - hospital_id: hospital-005792
   name: Signature Healthcare
   cms_hpt_url: https://signature-healthcare.org/cms-hpt.txt
@@ -19385,6 +19562,7 @@ hospitals:
 - hospital_id: hospital-005798
   name: SIMI VALLEY HOSPITAL AND HEALTH CARE SERVICES
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH SIMI VALLEY MEDICAL CENTER
 - hospital_id: hospital-005799
   name: Singing River Gulfport
   cms_hpt_url: https://singingriverhealthsystem.com/cms-hpt.txt
@@ -19561,6 +19739,7 @@ hospitals:
 - hospital_id: hospital-005851
   name: SONORA COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH SONORA MEDICAL CENTER
 - hospital_id: hospital-005852
   name: SOUTH ASHEVILLE ER
   cms_hpt_url: https://www.missionhealth.org/cms-hpt.txt
@@ -19619,6 +19798,7 @@ hospitals:
 - hospital_id: hospital-005868
   name: South Mississippi Regional Medical Center
   cms_hpt_url: https://mchsys.org/cms-hpt.txt
+  locator_name: SMC Regional Medical Center
 - hospital_id: hospital-005869
   name: South Nassau Communities Hospital Off-Campus Emergency Department
   cms_hpt_url: https://www.mountsinai.org/cms-hpt.txt
@@ -19808,10 +19988,11 @@ hospitals:
 - hospital_id: hospital-005923
   name: Southwell Medical Center
   cms_hpt_url: https://mysouthwell.com/cms-hpt.txt
+  locator_name: Southwell Medical
 - hospital_id: hospital-005924
   name: Southwell Medical, A Campus Of Trmc
   cms_hpt_url: https://mysouthwell.com/cms-hpt.txt
-  locator_name: Southwell Medical Center
+  locator_name: Southwell Medical
 - hospital_id: hospital-005925
   name: Southwest Arkansas Regional Medical Center
   cms_hpt_url: https://www.swarmc.org/cms-hpt.txt
@@ -19969,6 +20150,7 @@ hospitals:
 - hospital_id: hospital-005969
   name: Spring Harbor Hospital
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Behavioral Health
 - hospital_id: hospital-005970
   name: Spring Mountain Sahara
   cms_hpt_url: https://www.springvalleyhospital.com/cms-hpt.txt
@@ -20001,6 +20183,7 @@ hospitals:
 - hospital_id: hospital-005977
   name: Springfield Behavioral Hospital LLC
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
+  locator_name: Perimeter Behavioral Hospital of Springfield
 - hospital_id: hospital-005978
   name: Springfield Hospital
   cms_hpt_url: https://springfieldhospital.org/cms-hpt.txt
@@ -20013,7 +20196,7 @@ hospitals:
 - hospital_id: hospital-005981
   name: Springfield MO
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
-  locator_name: Springfield Behavioral Hospital LLC
+  locator_name: Perimeter Behavioral Hospital of Springfield
 - hospital_id: hospital-005982
   name: Springfield Reg Med Ctr
   cms_hpt_url: https://www.mercy.com/cms-hpt.txt
@@ -20175,6 +20358,7 @@ hospitals:
 - hospital_id: hospital-006030
   name: ST HELENA HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH ST. HELENA MEDICAL CENTER
 - hospital_id: hospital-006031
   name: ST JAMES HOSPITAL
   cms_hpt_url: https://www.urmc.rochester.edu/cms-hpt.txt
@@ -20483,6 +20667,7 @@ hospitals:
 - hospital_id: hospital-006121
   name: St. Clairsville Neighborhood Hospital
   cms_hpt_url: https://trinityhealth.com/cms-hpt.txt
+  locator_name: UPMC Trinity St. Clairsville
 - hospital_id: hospital-006122
   name: St. Clare Hospital
   cms_hpt_url: https://www.vmfh.org/cms-hpt.txt
@@ -20654,6 +20839,7 @@ hospitals:
 - hospital_id: hospital-006173
   name: St. Joseph Health Grimes Hospital
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
+  locator_name: St. Joseph Health Center - Grimes
 - hospital_id: hospital-006174
   name: St. Joseph Health Madison Hospital
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
@@ -20720,6 +20906,7 @@ hospitals:
 - hospital_id: hospital-006192
   name: St. Joseph’s Westgate Medical Center
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
+  fallback_mrf_url: https://www.commonspirit.org/content/dam/commonspiritorg/en/dharz/ceaz/finance/price-transparency/941196203-1992131734-dignity-health_standardcharges.json
 - hospital_id: hospital-006193
   name: St. Jude Children's Research Hospital
   cms_hpt_url: https://www.stjude.org/cms-hpt.txt
@@ -20896,6 +21083,7 @@ hospitals:
 - hospital_id: hospital-006246
   name: St. Mary's Hospital
   cms_hpt_url: https://stmaryshospitalkankakee.org/cms-hpt.txt
+  locator_name: St. Mary’s Hospital
 - hospital_id: hospital-006247
   name: St. Mary's Hospital
   cms_hpt_url: https://www.essentiahealth.org/cms-hpt.txt
@@ -20903,7 +21091,7 @@ hospitals:
 - hospital_id: hospital-006248
   name: St. Mary's Hospital - Kankakee
   cms_hpt_url: https://stmaryshospitalkankakee.org/cms-hpt.txt
-  locator_name: St. Mary's Hospital
+  locator_name: St. Mary’s Hospital
 - hospital_id: hospital-006249
   name: St. Mary's Hospital of Green Bay
   cms_hpt_url: https://www.hshs.org/cms-hpt.txt
@@ -20939,6 +21127,7 @@ hospitals:
 - hospital_id: hospital-006258
   name: St. Michael Medical Center
   cms_hpt_url: https://www.vmfh.org/cms-hpt.txt
+  fallback_mrf_url: https://www.vmfh.org/content/dam/vmfhorg/documents/price-transparency/910565546-1518912609_commonspirit-washington-community-care_standardcharges.json
 - hospital_id: hospital-006259
   name: St. Michael Rehabilitation Hospital
   cms_hpt_url: https://www.christushealth.org/cms-hpt.txt
@@ -21068,22 +21257,22 @@ hospitals:
 - hospital_id: hospital-006296
   name: Stephens Memorial Hospital
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Stephens Hospital
 - hospital_id: hospital-006297
   name: Stephens Memorial Hospital
   cms_hpt_url: https://smhtx.com/cms-hpt.txt
 - hospital_id: hospital-006298
   name: Sterling Regional Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/840826331_sterling-regional-medical-center_standardcharges.csv
 - hospital_id: hospital-006299
   alias_of: hospital-006300
   name: STERLINGTON REHAB
   cms_hpt_url: https://sterlingtonrehab.com/cms-hpt.txt
-  fallback_mrf_url: https://sterlingtonrehab.com/wp-content/uploads/2026/07/STERLNGTON-REHAB-STANDARD-CHARGES-1in.csv
   locator_name: Sterlington Rehabilitation Hospital & Rural Health Clinics
 - hospital_id: hospital-006300
   name: Sterlington Rehabilitation Hospital & Rural Health Clinics
   cms_hpt_url: https://sterlingtonrehab.com/cms-hpt.txt
-  fallback_mrf_url: https://sterlingtonrehab.com/wp-content/uploads/2026/07/STERLNGTON-REHAB-STANDARD-CHARGES-1in.csv
 - hospital_id: hospital-006301
   name: STEVENS COMMUNITY MEDICAL CENTER INC
   cms_hpt_url: https://www.sarahbush.org/cms-hpt.txt
@@ -21256,11 +21445,12 @@ hospitals:
 - hospital_id: hospital-006352
   name: Summit Surgical
   cms_hpt_url: https://summitks.com/cms-hpt.txt
+  locator_name: Summit Surgical, LLC
 - hospital_id: hospital-006353
   alias_of: hospital-006352
   name: Summit Surgical, LLC
   cms_hpt_url: https://summitks.com/cms-hpt.txt
-  locator_name: Summit Surgical
+  locator_name: Summit Surgical, LLC
 - hospital_id: hospital-006354
   name: Sumner Regional Medical Center
   cms_hpt_url: https://www.highpointhealthsystem.com/cms-hpt.txt
@@ -21390,14 +21580,17 @@ hospitals:
   name: Tacoma General
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8062/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8062/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
 - hospital_id: hospital-006393
   name: Tacoma General Emergency Bremerton
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8062/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8062/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
 - hospital_id: hospital-006394
   name: Tacoma General Emergency Federal Way
   cms_hpt_url: https://multicare.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8062/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8062/911352172-1366556227_tacoma-general-allenmore-hospital_standardcharges.csv
 - hospital_id: hospital-006395
   name: Tahoe Forest Health System
   cms_hpt_url: https://www.tfhd.com/cms-hpt.txt
@@ -21758,7 +21951,6 @@ hospitals:
 - hospital_id: hospital-006502
   name: The Kennedy Krieger Institute
   cms_hpt_url: https://www.kennedykrieger.org/cms-hpt.txt
-  fallback_mrf_url: https://www.kennedykrieger.org/sites/default/files/library/documents/about-us/Financial%20Docs/520607971_kennedy-krieger-institute_standardcharges_0.csv
   locator_name: Kennedy Krieger Institute
 - hospital_id: hospital-006503
   alias_of: hospital-003777
@@ -21912,6 +22104,7 @@ hospitals:
 - hospital_id: hospital-006548
   name: The Women's Hospital
   cms_hpt_url: https://www.deaconess.com/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/8113/350593390-1780535427_deaconess-hospital-inc_standardcharges.csv
 - hospital_id: hospital-006549
   name: The Women's Hospital at Saint Joseph East
   cms_hpt_url: https://www.commonspirit.org/cms-hpt.txt
@@ -21984,6 +22177,7 @@ hospitals:
 - hospital_id: hospital-006571
   name: TJ HEALTH COLUMBIA
   cms_hpt_url: https://www.tjregionalhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://apps.para-hcfs.com/PTT/FinalLinks/Reports.aspx?dbName=dbJHCCOLUMBIAKY&type=CDMWithoutLabel&fileType=CSV
 - hospital_id: hospital-006572
   alias_of: hospital-006571
   name: TJ HEALTH COLUMBIA INC
@@ -21991,6 +22185,7 @@ hospitals:
 - hospital_id: hospital-006573
   name: TJ HEALTH SAMSON COMMUNITY HOSPITAL
   cms_hpt_url: https://www.tjregionalhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://apps.para-hcfs.com/PTT/FinalLinks/Reports.aspx?dbName=dbTJSamsonCommunity&type=CDMWithoutLabel&fileType=CSV
 - hospital_id: hospital-006574
   name: TMC Behavioral Health Center
   cms_hpt_url: https://texomamedicalcenter.net/cms-hpt.txt
@@ -22120,9 +22315,11 @@ hospitals:
 - hospital_id: hospital-006613
   name: Trinity Medical Center East
   cms_hpt_url: https://trinityhealth.com/cms-hpt.txt
+  locator_name: UPMC Trinity Medical Center East
 - hospital_id: hospital-006614
   name: Trinity Medical Center West
   cms_hpt_url: https://trinityhealth.com/cms-hpt.txt
+  locator_name: UPMC Trinity Medical Center West
 - hospital_id: hospital-006615
   name: Trinity Spring North
   cms_hpt_url: https://jpshealthnet.org/cms-hpt.txt
@@ -22255,6 +22452,7 @@ hospitals:
 - hospital_id: hospital-006649
   name: TWIN CITIES COMMUNITY HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH TWIN CITIES MEDICAL CENTER
 - hospital_id: hospital-006650
   name: TWIN CITIES COMMUNITY HOSPITAL INC
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
@@ -22329,10 +22527,12 @@ hospitals:
 - hospital_id: hospital-006671
   name: UCSF Benioff Children's Hospital Oakland
   cms_hpt_url: https://www.ucsfbenioffchildrens.org/cms-hpt.txt
+  fallback_mrf_url: https://app.box.com/index.php?rm=box_download_shared_file&shared_name=pkobyi0jmi5a4ybe6wu06bk99lki5qnu&file_id=f_1959275788430
 - hospital_id: hospital-006672
   name: UCSF Benioff Childrens Oakland
   cms_hpt_url: https://www.ucsfbenioffchildrens.org/cms-hpt.txt
   locator_name: UCSF Benioff Children's Hospital Oakland
+  fallback_mrf_url: https://app.box.com/index.php?rm=box_download_shared_file&shared_name=pkobyi0jmi5a4ybe6wu06bk99lki5qnu&file_id=f_1959275788430
 - hospital_id: hospital-006673
   name: UCSF Health Saint Francis Hospital
   cms_hpt_url: https://sfcommunityhospitals.ucsfhealth.org/cms-hpt.txt
@@ -22353,6 +22553,7 @@ hospitals:
 - hospital_id: hospital-006678
   name: UCSF Medical Center & UCSF Benioff Children's Hospital San Francisco
   cms_hpt_url: https://www.ucsfbenioffchildrens.org/cms-hpt.txt
+  fallback_mrf_url: https://app.box.com/index.php?rm=box_download_shared_file&shared_name=ldckxfm5nm9wah74gqi7fdhe6mrtpg5e&file_id=f_1959275070690
 - hospital_id: hospital-006679
   name: UCSF Mission Bay
   cms_hpt_url: https://www.ucsfhealth.org/cms-hpt.txt
@@ -22407,6 +22608,7 @@ hospitals:
 - hospital_id: hospital-006695
   name: UKIAH ADVENTIST HOSPITAL
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH UKIAH VALLEY MEDICAL CENTER
 - hospital_id: hospital-006696
   name: UM Baltimore Washington Medical Center
   cms_hpt_url: https://www.umms.org/cms-hpt.txt
@@ -22619,19 +22821,23 @@ hospitals:
 - hospital_id: hospital-006762
   name: UnityPoint Health - Jones Regional Medical Center
   cms_hpt_url: https://unitypoint.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/7947/421487967_st-lukesjones-regional-medical-center_standardcharges.csv
 - hospital_id: hospital-006763
   name: UnityPoint Health - Marshalltown
   cms_hpt_url: https://unitypoint.org/cms-hpt.txt
 - hospital_id: hospital-006764
   name: UnityPoint Health - Meriter Hospital
   cms_hpt_url: https://unitypoint.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/7949/390806367_meriter-hospital-inc_standardcharges.csv
 - hospital_id: hospital-006765
   name: UnityPoint Health - St. Luke's Hospital
   cms_hpt_url: https://unitypoint.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/7955/420504780_st-lukes-methodist-hospital_standardcharges.csv
 - hospital_id: hospital-006766
   name: UnityPoint Health - St. Luke's Methodist Hospital
   cms_hpt_url: https://unitypoint.org/cms-hpt.txt
   locator_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/7955/420504780_st-luke's-methodist-hospital_standardcharges.csv
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/7955/420504780_st-lukes-methodist-hospital_standardcharges.csv
 - hospital_id: hospital-006767
   name: UnityPoint Health - St. Luke's Regional Medical Center
   cms_hpt_url: https://unitypoint.org/cms-hpt.txt
@@ -22641,6 +22847,7 @@ hospitals:
 - hospital_id: hospital-006769
   name: UnityPoint Health - St. Lukes Hospital Marion Emergency Department
   cms_hpt_url: https://unitypoint.org/cms-hpt.txt
+  fallback_mrf_url: https://sthpiprd.blob.core.windows.net/machine-readable-files/7955/420504780_st-lukes-methodist-hospital_standardcharges.csv
 - hospital_id: hospital-006770
   name: UnityPoint Health - Trinity Bettendorf
   cms_hpt_url: https://unitypoint.org/cms-hpt.txt
@@ -22746,10 +22953,11 @@ hospitals:
 - hospital_id: hospital-006803
   name: University of Arkansas for Medical Sciences
   cms_hpt_url: https://uamshealth.com/cms-hpt.txt
+  locator_name: UAMS Medical Center
 - hospital_id: hospital-006804
   name: University of Arkansas for Medical Sciences Medical Center
   cms_hpt_url: https://uamshealth.com/cms-hpt.txt
-  locator_name: University of Arkansas for Medical Sciences
+  locator_name: UAMS Medical Center
 - hospital_id: hospital-006805
   name: University of California Davis Medical Center
   cms_hpt_url: https://health.ucdavis.edu/cms-hpt.txt
@@ -23358,18 +23566,23 @@ hospitals:
 - hospital_id: hospital-006992
   name: Virtua Marlton Hospital
   cms_hpt_url: https://www.virtua.org/cms-hpt.txt
+  fallback_mrf_url: https://www.virtua.org/-/media/Project/Virtua-Tenant/Virtua/PDFs/Hospital-Charges-June-2026/210634532_virtua-west-jersey-health-system_standardcharges.csv
 - hospital_id: hospital-006993
   name: Virtua Mount Holly Hospital
   cms_hpt_url: https://www.virtua.org/cms-hpt.txt
+  fallback_mrf_url: https://www.virtua.org/-/media/Project/Virtua-Tenant/Virtua/PDFs/Hospital-Charges-June-2026/210634562_virtua-memorial-hospital-burlington-county-inc_standardcharges.csv
 - hospital_id: hospital-006994
   name: Virtua Our Lady of Lourdes Hospital
   cms_hpt_url: https://www.virtua.org/cms-hpt.txt
+  fallback_mrf_url: https://www.virtua.org/-/media/Project/Virtua-Tenant/Virtua/PDFs/Hospital-Charges-June-2026/210635001_virtua-our-lady-of-lourdes-hospital-inc_standardcharges.csv
 - hospital_id: hospital-006995
   name: Virtua Voorhees Hospital
   cms_hpt_url: https://www.virtua.org/cms-hpt.txt
+  fallback_mrf_url: https://www.virtua.org/-/media/Project/Virtua-Tenant/Virtua/PDFs/Hospital-Charges-Sept-2026/210634532_virtua-west-jersey-health-system-inc_standardcharges.csv
 - hospital_id: hospital-006996
   name: Virtua Willingboro Hospital
   cms_hpt_url: https://www.virtua.org/cms-hpt.txt
+  fallback_mrf_url: https://www.virtua.org/-/media/Project/Virtua-Tenant/Virtua/PDFs/Hospital-Charges-June-2026/223612265_virtua-willingboro-hospital-inc_standardcharges.csv
 - hospital_id: hospital-006997
   name: Vista Del Mar Hospital
   cms_hpt_url: https://www.vistadelmarhospital.com/cms-hpt.txt
@@ -23423,6 +23636,7 @@ hospitals:
 - hospital_id: hospital-007012
   name: Waldo County General Hospital
   cms_hpt_url: https://mainehealth.org/cms-hpt.txt
+  locator_name: MaineHealth Waldo Hospital
 - hospital_id: hospital-007013
   name: WALLOWA COUNTY HEALTH CARE DISTRICT
   cms_hpt_url: https://wchcd.org/cms-hpt.txt
@@ -23468,6 +23682,7 @@ hospitals:
 - hospital_id: hospital-007026
   name: Washakie Medical Center
   cms_hpt_url: https://www.bannerhealth.com/cms-hpt.txt
+  fallback_mrf_url: https://images.pricetransparency.healthcare/public-mrfs/banner/830249708_washakie-medical-center_standardcharges.csv
 - hospital_id: hospital-007027
   name: Washington County Hospital
   cms_hpt_url: https://washcohospital.com/cms-hpt.txt
@@ -23616,9 +23831,11 @@ hospitals:
   name: Wellstar Roosevelt Long Term Acute Care At Warm Sp
   cms_hpt_url: https://www.wellstar.org/cms-hpt.txt
   locator_mrf_url: https://www.wellstar.org/wellstar-roosevelt-long-term-acute-care-at-warm-sp_standardcharges
+  fallback_mrf_url: https://www.wellstar.org/-/media/project/wellstar/org/documents/hospital-pricing-transparency-2026/464824043_wellstar-roosevelt-long-term-acute-care-at-warm-sp_standardcharges.csv
 - hospital_id: hospital-007073
   name: Wellstar Roosevelt Long Term Acute Care at Warm Springs
   cms_hpt_url: https://www.wellstar.org/cms-hpt.txt
+  fallback_mrf_url: https://www.wellstar.org/-/media/project/wellstar/org/documents/hospital-pricing-transparency-2026/464824043_wellstar-roosevelt-long-term-acute-care-at-warm-sp_standardcharges.csv
 - hospital_id: hospital-007074
   name: Wellstar Spalding Regional Hospital
   cms_hpt_url: https://www.wellstar.org/cms-hpt.txt
@@ -23692,11 +23909,12 @@ hospitals:
   locator_mrf_url: https://www.uchealth.com/content/dam/uchealth/json-files/311588499_West-Chester-Hospital_StandardCharges.json
 - hospital_id: hospital-007095
   name: West Covina
-  cms_hpt_url: https://westcovinamc.com/cms-hpt.txt
-  locator_name: West Covina Medical Center (WCMC)
+  cms_hpt_url: https://ladowntownmc.com/cms-hpt.txt
+  locator_name: L.A. Downtown Medical Center - West Covina Campus
 - hospital_id: hospital-007096
   name: West Covina Medical Center (WCMC)
-  cms_hpt_url: https://westcovinamc.com/cms-hpt.txt
+  cms_hpt_url: https://ladowntownmc.com/cms-hpt.txt
+  locator_name: L.A. Downtown Medical Center - West Covina Campus
 - hospital_id: hospital-007097
   name: West Feliciana Hospital
   cms_hpt_url: https://www.wfph.org/cms-hpt.txt
@@ -23726,7 +23944,7 @@ hospitals:
 - hospital_id: hospital-007105
   name: West Memphis AR
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
-  locator_name: Woodridge of West Memphis LLC
+  locator_name: Perimeter Behavioral Hospital of West Memphis
 - hospital_id: hospital-007106
   name: West Park Hospital District
   cms_hpt_url: https://codyregionalhealth.org/cms-hpt.txt
@@ -23792,6 +24010,7 @@ hospitals:
 - hospital_id: hospital-007125
   name: Westmoreland Regional Hospital
   cms_hpt_url: https://www.independence.health/cms-hpt.txt
+  locator_name: Westmoreland Hospital
 - hospital_id: hospital-007126
   name: Weston County Health Services
   cms_hpt_url: https://wchs-wy.org/cms-hpt.txt
@@ -23837,6 +24056,7 @@ hospitals:
 - hospital_id: hospital-007138
   name: WHITE MEMORIAL MEDICAL CENTER
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH WHITE MEMORIAL MEDICAL CENTER
 - hospital_id: hospital-007139
   name: White Plains Hospital
   cms_hpt_url: https://www.wphospital.org/cms-hpt.txt
@@ -23907,6 +24127,7 @@ hospitals:
 - hospital_id: hospital-007159
   name: Williamson Medical Center
   cms_hpt_url: https://williamsonhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://williamsonhealth.org/content/uploads/2026/12/621501534_williamson-medical-center_standardcharges.csv.zip
 - hospital_id: hospital-007160
   name: Williamstown Medical
   cms_hpt_url: https://www.berkshirehealthsystems.org/cms-hpt.txt
@@ -23926,6 +24147,7 @@ hospitals:
 - hospital_id: hospital-007164
   name: WILLITS HOSPITAL INC
   cms_hpt_url: https://www.adventisthealth.org/cms-hpt.txt
+  locator_name: ADVENTIST HEALTH HOWARD MEMORIAL MEDICAL CENTER
 - hospital_id: hospital-007165
   name: Willow Creek Behavioral Health
   cms_hpt_url: https://willowcreekbh.com/cms-hpt.txt
@@ -24035,7 +24257,6 @@ hospitals:
 - hospital_id: hospital-007197
   name: Wood County Hospital
   cms_hpt_url: https://www.woodcountyhospital.org/cms-hpt.txt
-  fallback_mrf_url: https://www.woodcountyhospital.org/media/kddhfk3m/344440884_wood-county_standardchargescsv.zip
 - hospital_id: hospital-007198
   name: Woodhull Medical Center
   cms_hpt_url: https://www.nychealthandhospitals.org/cms-hpt.txt
@@ -24057,9 +24278,11 @@ hospitals:
 - hospital_id: hospital-007204
   name: Woodridge of West Memphis LLC
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
+  locator_name: Perimeter Behavioral Hospital of West Memphis
 - hospital_id: hospital-007205
   name: Woodridge of West Tennessee LLC
   cms_hpt_url: https://www.perimeterhealthcare.com/cms-hpt.txt
+  locator_name: Perimeter Behavioral Hospital of Jackson
 - hospital_id: hospital-007206
   name: Wright Memorial Hospital
   cms_hpt_url: https://www.saintlukeskc.org/cms-hpt.txt
@@ -24195,6 +24418,7 @@ hospitals:
 - hospital_id: hospital-007241
   name: York Hospital
   cms_hpt_url: https://www.yorkhospital.com/cms-hpt.txt
+  fallback_mrf_url: https://www.yorkhospital.com/application/files/7917/8777/6819/010212444_York_Hospital_standard_charges_2026-07-04.csv
 - hospital_id: hospital-007242
   name: York Hospital at Long Sands
   cms_hpt_url: https://www.yorkhospital.com/cms-hpt.txt
@@ -24506,17 +24730,21 @@ hospitals:
   name: "FRISBIE MEMORIAL HOSPITAL"
   cms_hpt_url: https://www.frisbiehospital.com/cms-hpt.txt
 - hospital_id: hospital-007325
-  name: "Jersey Shore University Medical Center"
+  name: Jersey Shore University Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Jersey%20Shore%20University%20Medical%20Center/221487576-1790297547_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-007326
-  name: "JFK University Medical Center"
+  name: JFK University Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/JFK%20University%20Medical%20Center/221487576-1144894577_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-007327
-  name: "Old Bridge Medical Center"
+  name: Old Bridge Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Old%20Bridge%20Medical%20Center/221487576-1356828172_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-007328
-  name: "Southern Ocean Medical Center"
+  name: Southern Ocean Medical Center
   cms_hpt_url: https://www.hackensackmeridianhealth.org/cms-hpt.txt
+  fallback_mrf_url: https://www.hackensackmeridianhealth.org/-/media/Project/HMH/HMH/Public/Files/CDM/20270101/Southern%20Ocean%20Medical%20Center/221487576-1831601590_hmh-hospitals-corporation_standardcharges.csv
 - hospital_id: hospital-007329
   name: "MEDICAL CITY DENTON HOSPITAL"
   cms_hpt_url: https://www.medicalcityhealthcare.com/cms-hpt.txt
@@ -24551,9 +24779,8 @@ hospitals:
   name: "Northwestern Memorial Hospital"
   cms_hpt_url: https://www.nm.org/cms-hpt.txt
 - hospital_id: hospital-007340
-  name: "North Mississippi Medical Center, Inc."
+  name: North Mississippi Medical Center, Inc.
   cms_hpt_url: https://www.nmhs.net/cms-hpt.txt
-  fallback_mrf_url: https://apps.nmhs.net/files/pt_mrf/640662976_north-mississippi-medical-center_standardcharges.json
 - hospital_id: hospital-007341
   name: "The Hospital of the University of Pennsylvania"
   cms_hpt_url: https://www.pennmedicine.org/cms-hpt.txt
@@ -24622,12 +24849,14 @@ hospitals:
   cms_hpt_url: https://www.evergreenmedical.org/cms-hpt.txt
   fallback_mrf_url: https://irp.cdn-website.com/1a9867e2/files/uploaded/208057151_evergreenmedicalcenter_standardcharges-8969ef83.csv
 - hospital_id: hospital-007363
-  name: "Helen Keller Hospital"
+  name: Helen Keller Hospital
   cms_hpt_url: https://hh.health/cms-hpt.txt
+  fallback_mrf_url: https://hh.health/wp-content/uploads/472323163_hellen-keller-hospital_standardcharges.csv
 - hospital_id: hospital-007364
-  name: "Red Bay Hospital"
+  name: Red Bay Hospital
   cms_hpt_url: https://hh.health/cms-hpt.txt
   locator_mrf_url: https://hh.health/wp-content/uploads/472323163_red-bay-hospital_standardcharges.csv
+  fallback_mrf_url: https://hh.health/wp-content/uploads/472323163_red-bay-hospital_standardcharges.csv
 - hospital_id: hospital-007365
   name: "Hale County Hospital"
   cms_hpt_url: https://www.halecountyhospital.com/cms-hpt.txt
