@@ -354,7 +354,10 @@ def test_partition_count_and_work_mem_validation(monkeypatch):
     """Partition counts scale with heap size and invalid work_mem falls back safely."""
     assert role_parallel.partition_count_for_pages(50_000) == 8
     assert role_parallel.partition_count_for_pages(250_000) == 16
-    assert role_parallel.partition_count_for_pages(2_000_000) == 32
+    assert role_parallel.partition_count_for_pages(2_000_000) == 64
+    assert role_parallel.final_partition_count_for_pages(50_000) == 8
+    assert role_parallel.final_partition_count_for_pages(250_000) == 16
+    assert role_parallel.final_partition_count_for_pages(2_000_000) == 64
     monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_WORK_MEM", "512MB")
     assert role_parallel.configured_role_work_mem() == "512MB"
     monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_WORK_MEM", "512MB; DROP TABLE users")

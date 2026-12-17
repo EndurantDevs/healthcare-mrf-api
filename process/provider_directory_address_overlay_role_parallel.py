@@ -1,6 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-"""Bounded-memory two-stage parallel insert for the PractitionerRole address overlay."""
+"""Bounded-memory hash-partitioned parallel insert for the PractitionerRole address overlay."""
 
 from __future__ import annotations
 
@@ -12,281 +12,23 @@ from dataclasses import dataclass
 from typing import Any
 
 from process import provider_directory_address_batch as overlay_batch
-from process import provider_directory_address_overlay_collapse as overlay_collapse
 from process import provider_directory_address_overlay_keys as overlay_keys
+from process import provider_directory_address_overlay_role_parallel_sql as role_sql
+from process import provider_directory_address_overlay_verify as overlay_verify
 from process import provider_directory_overlay_compact_staging as compact_staging
 
 DEFAULT_ROLE_MIN_PAGES = 16_384
 ROLE_CTID_MAX_CHUNK_PAGES = 100_000
 ROLE_CTID_MIN_CHUNK_PAGES = 8_192
+DEFAULT_SELECTIVE_LOC_MAX_ROWS = 100_000
 DEFAULT_ROLE_WORK_MEM = "256MB"
 _WORK_MEM_RE = re.compile(r"^[1-9][0-9]{0,5}(?:kB|MB|GB)$")
 _ROLE_TABLE_NAME = "provider_directory_practitioner_role"
+_LOCATION_TABLE_NAME = "provider_directory_location"
 _ROLE_UNIQUE_KEY_COLUMNS = frozenset({"source_id", "resource_id"})
 
-_STAGE1_INSERT_SQL_TEMPLATE = """
-INSERT INTO {partition_table_ref} (
-    part_id,
-    source_id,
-    last_seen_run_id,
-    npi,
-    loc_res_id,
-    role_phone,
-    role_fax,
-    prac_phone,
-    prac_fax,
-    singleton_guard,
-    role_ids,
-    max_role_updated_at,
-    has_null_role_updated_at,
-    max_prac_updated_at
-)
-WITH raw_slice AS MATERIALIZED (
-    SELECT
-        role.source_id::varchar AS source_id,
-        role.last_seen_run_id::varchar AS last_seen_run_id,
-        role.resource_id::varchar AS resource_id,
-        role.npi AS role_npi,
-        NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '') AS prac_res_id,
-        role.location_refs,
-        role.healthcare_service_refs,
-        {role_phone_expr} AS role_phone,
-        {role_fax_expr} AS role_fax,
-        role.updated_at AS role_updated_at
-      FROM {practitioner_role_table} AS role
-     WHERE role.active IS DISTINCT FROM false
-       AND (role.source_id <> 'cms-npd' OR role.practitioner_ref ~ '^Practitioner/[A-Za-z0-9.-]{{1,64}}$')
-       AND NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '') IS NOT NULL{ctid_clause}{component_scope}
-),
-distinct_pracs AS MATERIALIZED (
-    SELECT DISTINCT source_id, prac_res_id
-      FROM raw_slice
-),
-prac_lookup AS MATERIALIZED (
-    SELECT
-        practitioner.source_id::varchar AS source_id,
-        practitioner.resource_id::varchar AS prac_res_id,
-        practitioner.npi AS prac_npi,
-        practitioner.updated_at AS prac_updated_at,
-        {prac_phone_expr} AS prac_phone,
-        {prac_fax_expr} AS prac_fax
-      FROM distinct_pracs AS dp
-      JOIN {practitioner_table} AS practitioner
-        ON practitioner.source_id = dp.source_id
-       AND practitioner.resource_id = dp.prac_res_id
-       AND practitioner.active IS DISTINCT FROM false
-),
-expanded AS (
-    SELECT
-        role.source_id,
-        role.last_seen_run_id,
-        COALESCE(prac.prac_npi, role.role_npi)::bigint AS npi,
-        lref.loc_res_id::varchar AS loc_res_id,
-        role.role_phone,
-        role.role_fax,
-        prac.prac_phone,
-        prac.prac_fax,
-        CASE
-            WHEN NULLIF(split_part({member_id_expr}, ':', 4), '') IS DISTINCT FROM role.resource_id
-            THEN {member_id_expr}::varchar
-            ELSE ''::varchar
-        END AS singleton_guard,
-        role.resource_id,
-        role.role_updated_at,
-        prac.prac_updated_at
-      FROM raw_slice AS role
-      JOIN prac_lookup AS prac
-        ON prac.source_id = role.source_id
-       AND prac.prac_res_id = role.prac_res_id
-      CROSS JOIN LATERAL (
-          SELECT DISTINCT NULLIF(regexp_replace(location_ref.value, '^.*/', ''), '') AS loc_res_id
-            FROM (
-                {component_role_location_refs_sql}
-            ) AS location_ref(value)
-           WHERE (role.source_id <> 'cms-npd' OR location_ref.value ~ '^Location/[A-Za-z0-9.-]{{1,64}}$')
-      ) AS lref
-     WHERE COALESCE(prac.prac_npi, role.role_npi) BETWEEN 1000000000 AND 9999999999
-       AND lref.loc_res_id IS NOT NULL
-)
-SELECT
-    (npi % {partition_count})::smallint AS part_id,
-    source_id,
-    last_seen_run_id,
-    npi,
-    loc_res_id,
-    role_phone,
-    role_fax,
-    prac_phone,
-    prac_fax,
-    singleton_guard,
-    array_agg(DISTINCT resource_id)::varchar[] AS role_ids,
-    max(role_updated_at) AS max_role_updated_at,
-    bool_or(role_updated_at IS NULL) AS has_null_role_updated_at,
-    max(CASE WHEN role_updated_at IS NULL THEN prac_updated_at END) AS max_prac_updated_at
-  FROM expanded
- GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10;
-""".strip()
-
-_STAGE2_SELECT_SQL_TEMPLATE = """
-WITH merged_part AS MATERIALIZED (
-    SELECT
-        part_row.source_id,
-        part_row.last_seen_run_id,
-        part_row.npi,
-        part_row.loc_res_id,
-        part_row.role_phone,
-        part_row.role_fax,
-        part_row.prac_phone,
-        part_row.prac_fax,
-        part_row.singleton_guard,
-        array_agg(DISTINCT expanded_rid.role_id)::varchar[] AS role_ids,
-        max(part_row.max_role_updated_at) AS max_role_updated_at,
-        bool_or(part_row.has_null_role_updated_at) AS has_null_role_updated_at,
-        max(part_row.max_prac_updated_at) AS max_prac_updated_at
-      FROM {child_partition_ref} AS part_row
-      CROSS JOIN LATERAL unnest(part_row.role_ids) AS expanded_rid(role_id)
-     GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
-),
-distinct_locs AS MATERIALIZED (
-    SELECT DISTINCT source_id, loc_res_id
-      FROM merged_part
-),
-loc_lookup AS MATERIALIZED (
-    SELECT
-        loc.source_id::varchar AS source_id,
-        loc.resource_id::varchar AS loc_res_id,
-        CASE
-            WHEN loc.address_key ~* '{uuid_re}' THEN loc.address_key::uuid
-            WHEN keyed.address_key IS NOT NULL THEN keyed.address_key::uuid
-            ELSE {qschema}.addr_key_v1(
-                loc.first_line,
-                loc.second_line,
-                loc.city_name,
-                COALESCE(NULLIF(loc.state_name, ''), loc.state_code),
-                loc.postal_code,
-                {location_country_expr}
-            )
-        END AS address_key,
-        loc.first_line::varchar AS first_line,
-        loc.second_line::varchar AS second_line,
-        loc.city_name::varchar AS city_name,
-        COALESCE(NULLIF(loc.state_name, ''), loc.state_code)::varchar AS state_name,
-        loc.state_code::varchar AS state_code,
-        loc.postal_code::varchar AS postal_code,
-        {location_country_expr}::varchar AS country_code,
-        loc.telephone_number::varchar AS telephone_number,
-        loc.fax_number::varchar AS fax_number,
-        loc.phone_number::varchar AS phone_number,
-        loc.fax_number_digits::varchar AS fax_number_digits,
-        {location_lat_expr} AS lat,
-        {location_long_expr} AS long,
-        loc.updated_at AS loc_updated_at
-      FROM distinct_locs AS dl
-      JOIN {location_table} AS loc
-        ON loc.source_id = dl.source_id
-       AND loc.resource_id = dl.loc_res_id
-      LEFT JOIN {location_key_table} AS keyed
-        ON keyed.source_id = loc.source_id
-       AND keyed.resource_id = loc.resource_id
-       {loc_key_row_version}
-     WHERE (loc.status IS NULL OR lower(loc.status) <> 'inactive')
-       AND NULLIF(TRIM(loc.first_line), '') IS NOT NULL
-       AND NULLIF(TRIM(loc.city_name), '') IS NOT NULL
-       AND NULLIF(TRIM(loc.postal_code), '') IS NOT NULL
-       AND (loc.source_id <> 'cms-npd' OR (
-            lower(COALESCE(loc.mode, '')) <> 'kind' AND EXISTS (
-            SELECT 1 FROM jsonb_array_elements(COALESCE(loc.addresses::jsonb, '[]'::jsonb)) AS physical_address(value)
-             WHERE lower(physical_address.value->>'use') = 'work'
-               AND lower(physical_address.value->>'type') IN ('physical', 'both')
-            )
-       ))
-),
-loc_joined AS (
-    SELECT
-        merged.source_id,
-        merged.last_seen_run_id,
-        'PractitionerRole'::varchar AS resource_type,
-        merged.npi,
-        merged.loc_res_id,
-        merged.singleton_guard,
-        merged.role_ids,
-        loc.address_key,
-        loc.first_line,
-        loc.second_line,
-        loc.city_name,
-        loc.state_name,
-        loc.state_code,
-        loc.postal_code,
-        loc.country_code,
-        COALESCE(
-            CASE WHEN loc.phone_number IS NOT NULL THEN loc.telephone_number END,
-            merged.role_phone,
-            merged.prac_phone
-        )::varchar AS telephone_number,
-        COALESCE(
-            merged.role_fax,
-            loc.fax_number,
-            merged.prac_fax
-        )::varchar AS fax_number,
-        COALESCE(
-            loc.phone_number,
-            {role_phone_number_expr},
-            {practitioner_phone_number_expr}
-        )::varchar AS phone_number,
-        COALESCE(
-            {role_fax_number_expr},
-            loc.fax_number_digits,
-            {practitioner_fax_number_expr}
-        )::varchar AS fax_number_digits,
-        loc.lat,
-        loc.long,
-        'street'::varchar AS address_precision,
-        GREATEST(
-            merged.max_role_updated_at,
-            CASE
-                WHEN merged.has_null_role_updated_at
-                THEN COALESCE(loc.loc_updated_at, merged.max_prac_updated_at)
-            END
-        ) AS source_updated_at
-      FROM merged_part AS merged
-      JOIN loc_lookup AS loc
-        ON loc.source_id = merged.source_id
-       AND loc.loc_res_id = merged.loc_res_id
-     WHERE loc.address_key IS NOT NULL
-)
-SELECT
-    MIN({member_id_expr})::varchar AS source_record_id,
-    loc_joined.source_id,
-    loc_joined.last_seen_run_id,
-    loc_joined.resource_type,
-    (MIN(ARRAY[{member_id_expr}, member_rid.role_id]))[2]::varchar AS resource_id,
-    loc_joined.npi,
-    loc_joined.address_key,
-    loc_joined.first_line,
-    loc_joined.second_line,
-    loc_joined.city_name,
-    loc_joined.state_name,
-    loc_joined.state_code,
-    loc_joined.postal_code,
-    loc_joined.country_code,
-    loc_joined.telephone_number,
-    loc_joined.fax_number,
-    loc_joined.phone_number,
-    loc_joined.fax_number_digits,
-    loc_joined.lat,
-    loc_joined.long,
-    loc_joined.address_precision,
-    MAX(loc_joined.source_updated_at) AS source_updated_at,
-    now() AS published_at,
-    CASE
-        WHEN COUNT(DISTINCT {member_id_expr}) > 1
-        THEN ARRAY_AGG(DISTINCT {member_id_expr} ORDER BY {member_id_expr})::varchar[]
-        ELSE NULL::varchar[]
-    END AS {member_column}
-  FROM loc_joined
-  CROSS JOIN LATERAL unnest(loc_joined.role_ids) AS member_rid(role_id)
- GROUP BY {group_by_columns}
-""".strip()
+build_stage1_insert_sql = role_sql.build_stage1_insert_sql
+build_stage2_select_sql = role_sql.build_stage2_select_sql
 
 
 @dataclass(frozen=True)
@@ -299,6 +41,23 @@ class ParallelRolePlan:
     ctid_predicates: tuple[str, ...]
     work_mem: str
     use_separate_transactions: bool
+    final_partition_count: int = 8
+
+
+@dataclass(frozen=True)
+class _PartitionedScratch:
+    parent_ref: str
+    child_refs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _ParallelRunContext:
+    schema: str
+    owner_run_id: str | None
+    context_by_name: dict[str, str]
+    source_ids: list[str] | tuple[str, ...]
+    location_key_table: str | None
+    plan: ParallelRolePlan
 
 
 def _env_non_negative_int(env_name: str, default: int) -> int:
@@ -319,16 +78,25 @@ def configured_role_work_mem() -> str:
 
 
 def partition_count_for_pages(heap_pages: int) -> int:
-    """Select Stage 2 hash partition count proportional to the staged role heap."""
+    """Select location hash partition count so Stage 2A hash tables fit bounded work_mem."""
     if heap_pages >= 1_000_000:
-        return 32
+        return 64
     if heap_pages >= 100_000:
         return 16
     return 8
 
 
-def role_ctid_predicates(heap_pages: int, *, concurrency: int) -> tuple[str, ...]:
-    """Split the PractitionerRole heap into contiguous, exhaustive Tid Range Scan chunks."""
+def final_partition_count_for_pages(heap_pages: int) -> int:
+    """Select address_key reduce partition count so Stage 2B collapse and lookups stay cache-local."""
+    if heap_pages >= 1_000_000:
+        return 64
+    if heap_pages >= 100_000:
+        return 16
+    return 8
+
+
+def ctid_predicates_for_pages(heap_pages: int, *, alias: str, concurrency: int) -> tuple[str, ...]:
+    """Split a heap into contiguous, exhaustive Tid Range Scan predicates for ``alias``."""
     if heap_pages < ROLE_CTID_MIN_CHUNK_PAGES * 2:
         return ("",)
     target_chunks = max(concurrency * 4, 2)
@@ -343,23 +111,33 @@ def role_ctid_predicates(heap_pages: int, *, concurrency: int) -> tuple[str, ...
     while start < heap_pages:
         end = start + step
         if start == 0:
-            predicates.append(f"role.ctid < '({end},0)'::tid")
+            predicates.append(f"{alias}.ctid < '({end},0)'::tid")
         elif end >= heap_pages:
-            predicates.append(f"role.ctid >= '({start},0)'::tid")
+            predicates.append(f"{alias}.ctid >= '({start},0)'::tid")
             break
         else:
-            predicates.append(f"(role.ctid >= '({start},0)'::tid AND role.ctid < '({end},0)'::tid)")
+            predicates.append(f"({alias}.ctid >= '({start},0)'::tid AND {alias}.ctid < '({end},0)'::tid)")
         start = end
     return tuple(predicates) if len(predicates) > 1 else ("",)
 
 
-def _is_staged_role_override(fhir: Any) -> bool:
-    """Return True when PractitionerRole resolves to a unique edition-staged scratch heap."""
+def role_ctid_predicates(heap_pages: int, *, concurrency: int) -> tuple[str, ...]:
+    """Split the PractitionerRole heap into contiguous, exhaustive Tid Range Scan chunks."""
+    return ctid_predicates_for_pages(heap_pages, alias="role", concurrency=concurrency)
+
+
+def _is_staged_relation_override(fhir: Any, table_name: str) -> bool:
+    """Return True when ``table_name`` resolves to an immutable edition-staged scratch heap."""
     overrides = getattr(fhir, "_PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES", None)
     if overrides is None:
         return False
-    scoped_relation = overrides.get().get(_ROLE_TABLE_NAME)
-    return isinstance(scoped_relation, str) and scoped_relation != _ROLE_TABLE_NAME
+    scoped_relation = overrides.get().get(table_name)
+    return isinstance(scoped_relation, str) and scoped_relation != table_name
+
+
+def _is_staged_role_override(fhir: Any) -> bool:
+    """Return True when PractitionerRole resolves to a unique edition-staged scratch heap."""
+    return _is_staged_relation_override(fhir, _ROLE_TABLE_NAME)
 
 
 def _is_admitted_overlay_build(fhir: Any) -> bool:
@@ -367,6 +145,24 @@ def _is_admitted_overlay_build(fhir: Any) -> bool:
     from process.provider_directory_cms_preparation import _ACTIVE as nonprofile_admission
 
     return nonprofile_admission.get() is not None or fhir._provider_directory_profile_capacity_admission() is not None
+
+
+async def _relation_heap_pages(fhir: Any, relation_ref: str) -> int | None:
+    """Return heap page count for a plain table reference, or None for subqueries/views."""
+    if not relation_ref or relation_ref.lstrip().startswith("("):
+        return None
+    meta_row = await fhir.db.first(
+        """
+        SELECT cls.relkind::text,
+               (pg_catalog.pg_relation_size(cls.oid) / current_setting('block_size')::bigint)::bigint
+          FROM pg_catalog.pg_class AS cls
+         WHERE cls.oid = to_regclass(:relation_ref)
+        """,
+        relation_ref=relation_ref,
+    )
+    if meta_row is None or meta_row[0] != "r" or meta_row[1] is None:
+        return None
+    return int(meta_row[1])
 
 
 async def _has_unique_source_resource_index(fhir: Any, relation_ref: str) -> bool:
@@ -405,157 +201,67 @@ def _is_parallel_role_enabled(fhir: Any) -> bool:
 
 
 async def inspect_parallel_role_plan(fhir: Any, schema: str) -> ParallelRolePlan | None:
-    """Return an execution plan when PractitionerRole qualifies for two-stage parallel insert."""
+    """Return an execution plan when PractitionerRole qualifies for parallel hash-partitioned insert."""
     if not _is_parallel_role_enabled(fhir) or getattr(fhir.db, "engine", None) is None:
         return None
     role_relation = fhir._qt(schema, _ROLE_TABLE_NAME)
-    if not role_relation or role_relation.lstrip().startswith("("):
+    heap_pages = await _relation_heap_pages(fhir, role_relation)
+    if heap_pages is None:
         return None
-    meta_row = await fhir.db.first(
-        """
-        SELECT cls.relkind::text,
-               (pg_catalog.pg_relation_size(cls.oid) / current_setting('block_size')::bigint)::bigint
-          FROM pg_catalog.pg_class AS cls
-         WHERE cls.oid = to_regclass(:relation_ref)
-        """,
-        relation_ref=role_relation,
-    )
-    if meta_row is None or meta_row[0] != "r" or meta_row[1] is None:
-        return None
-    heap_pages = int(meta_row[1])
     min_pages = _env_non_negative_int("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", DEFAULT_ROLE_MIN_PAGES)
     if heap_pages < min_pages:
         return None
     if not _is_staged_role_override(fhir) and not await _has_unique_source_resource_index(fhir, role_relation):
         return None
+    loc_pages = await _relation_heap_pages(fhir, fhir._qt(schema, _LOCATION_TABLE_NAME)) or 0
+    partition_sizing_pages = max(heap_pages, loc_pages)
     has_outer_tx = hasattr(fhir.db, "_transaction_binding") and fhir.db._transaction_binding() is not None
     concurrency = 1 if has_outer_tx else compact_staging.staging_concurrency(fhir)
     return ParallelRolePlan(
         heap_pages=heap_pages,
         concurrency=concurrency,
-        partition_count=partition_count_for_pages(heap_pages),
+        partition_count=partition_count_for_pages(partition_sizing_pages),
         ctid_predicates=role_ctid_predicates(heap_pages, concurrency=concurrency),
         work_mem=configured_role_work_mem(),
         use_separate_transactions=not has_outer_tx,
+        final_partition_count=final_partition_count_for_pages(heap_pages),
     )
 
 
-def _telecom_lookup_sql(column_expr: str, system: str) -> str:
-    """Extract the first non-blank phone or fax value only when a JSON array is non-empty."""
-    return (
-        f"CASE WHEN {column_expr} IS NOT NULL "
-        f"AND jsonb_typeof({column_expr}::jsonb) = 'array' "
-        f"AND jsonb_array_length({column_expr}::jsonb) > 0 "
-        "THEN ("
-        "SELECT telecom.value->>'value' "
-        f"FROM jsonb_array_elements({column_expr}::jsonb) AS telecom(value) "
-        f"WHERE telecom.value->>'system' = '{system}' "
-        "AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL "
-        "LIMIT 1"
-        ") END"
-    )
-
-
-def build_stage1_insert_sql(
-    context_by_name: dict[str, str],
-    *,
-    partition_table_ref: str,
-    partition_count: int,
-    ctid_predicate: str,
-) -> str:
-    """Build one bounded Stage 1 map+pre-collapse INSERT for a single PractitionerRole ctid slice."""
-    ctid_clause = f"\n       AND {ctid_predicate}" if ctid_predicate else ""
-    member_id_expr = (
-        "('provider_directory_fhir:practitioner_role:' || role.source_id || ':' || "
-        "role.resource_id || ':' || lref.loc_res_id)"
-    )
-    return _STAGE1_INSERT_SQL_TEMPLATE.format(
-        **context_by_name,
-        partition_table_ref=partition_table_ref,
-        partition_count=partition_count,
-        ctid_clause=ctid_clause,
-        role_phone_expr=_telecom_lookup_sql("role.telecom", "phone"),
-        role_fax_expr=_telecom_lookup_sql("role.telecom", "fax"),
-        prac_phone_expr=_telecom_lookup_sql("practitioner.telecom", "phone"),
-        prac_fax_expr=_telecom_lookup_sql("practitioner.telecom", "fax"),
-        member_id_expr=member_id_expr,
-    )
-
-
-def build_stage2_select_sql(
-    fhir: Any,
-    context_by_name: dict[str, str],
-    *,
-    child_partition_ref: str,
-) -> str:
-    """Build the Stage 2 reduce+location-join+collapse SELECT for one NPI hash partition."""
-    contact_by_name = {
-        **fhir._contact_pair_sql_context("role", "merged.role_phone", "merged.role_fax", "loc.country_code"),
-        **fhir._contact_pair_sql_context("practitioner", "merged.prac_phone", "merged.prac_fax", "loc.country_code"),
-    }
-    member_id_expr = (
-        "('provider_directory_fhir:practitioner_role:' || loc_joined.source_id || ':' || "
-        "member_rid.role_id || ':' || loc_joined.loc_res_id)::varchar"
-    )
-    group_by_columns = ", ".join(
-        (
-            *(f"loc_joined.{col}" for col in overlay_collapse.OVERLAY_CONTENT_KEY_COLUMNS),
-            "loc_joined.singleton_guard",
-        )
-    )
-    render_by_name = {
-        **context_by_name,
-        **contact_by_name,
-        "child_partition_ref": child_partition_ref,
-        "member_id_expr": member_id_expr,
-        "member_column": overlay_collapse.OVERLAY_MEMBER_COLUMN,
-        "group_by_columns": group_by_columns,
-    }
-    return _STAGE2_SELECT_SQL_TEMPLATE.format(**render_by_name)
-
-
-async def _create_partitioned_scratch(
+async def _create_partitioned_table(
     fhir: Any,
     schema: str,
     owner_run_id: str | None,
+    *,
+    columns_sql: str,
     partition_count: int,
-) -> tuple[str, tuple[str, ...]]:
-    """Create an owner-tagged partitioned scratch table with UNLOGGED child partitions."""
-    parent_name = fhir._address_overlay_stage_table_name(owner_run_id)
-    parent_ref = fhir._unscoped_qt(schema, parent_name)
-    await fhir.db.status(
-        f"""
-        CREATE TABLE {parent_ref} (
-            part_id smallint NOT NULL,
-            source_id varchar NOT NULL,
-            last_seen_run_id varchar,
-            npi bigint NOT NULL,
-            loc_res_id varchar NOT NULL,
-            role_phone text,
-            role_fax text,
-            prac_phone text,
-            prac_fax text,
-            singleton_guard varchar NOT NULL,
-            role_ids varchar[] NOT NULL,
-            max_role_updated_at timestamp without time zone,
-            has_null_role_updated_at boolean NOT NULL,
-            max_prac_updated_at timestamp without time zone
-        ) PARTITION BY LIST (part_id);
-        """
+    use_separate_transactions: bool,
+) -> _PartitionedScratch:
+    """Atomically create an owner-tagged LIST-partitioned table with UNLOGGED child partitions."""
+    parent_ref = fhir._unscoped_qt(schema, fhir._address_overlay_stage_table_name(owner_run_id))
+    child_refs = tuple(
+        fhir._unscoped_qt(schema, fhir._address_overlay_stage_table_name(owner_run_id)) for _ in range(partition_count)
     )
-    child_refs: list[str] = []
-    try:
-        for part_id in range(partition_count):
-            child_name = fhir._address_overlay_stage_table_name(owner_run_id)
-            child_ref = fhir._unscoped_qt(schema, child_name)
+
+    async def _create_all() -> None:
+        await fhir.db.status(f"CREATE TABLE {parent_ref} ({columns_sql}) PARTITION BY LIST (part_id);")
+        for part_id, child_ref in enumerate(child_refs):
             await fhir.db.status(
-                f"CREATE UNLOGGED TABLE {child_ref} PARTITION OF {parent_ref} FOR VALUES IN ({part_id});"
+                f"CREATE UNLOGGED TABLE {child_ref} PARTITION OF {parent_ref} "
+                f"FOR VALUES IN ({part_id}) WITH (autovacuum_enabled = false);"
             )
-            child_refs.append(child_ref)
-    except Exception:
+
+    if use_separate_transactions:
+        async with fhir.db.transaction():
+            await _create_all()
+        return _PartitionedScratch(parent_ref=parent_ref, child_refs=child_refs)
+
+    try:
+        await _create_all()
+    except BaseException:
         await fhir._drop_address_overlay_stage_best_effort(parent_ref)
         raise
-    return parent_ref, tuple(child_refs)
+    return _PartitionedScratch(parent_ref=parent_ref, child_refs=child_refs)
 
 
 async def _execute_worker_statement(
@@ -564,17 +270,20 @@ async def _execute_worker_statement(
     query_param_dict: dict[str, Any],
     *,
     plan: ParallelRolePlan,
-    truncate_ref: str | None = None,
+    analyze_refs: tuple[str, ...] = (),
+    truncate_refs: tuple[str, ...] = (),
 ) -> int:
-    """Run one Stage 1 or Stage 2 statement with scoped memory and optional partition cleanup."""
+    """Run one worker statement with scoped memory, optional ANALYZE, and optional partition TRUNCATE."""
 
     async def _run_body() -> int:
         await fhir.db.status(f"SET LOCAL work_mem = '{plan.work_mem}';")
         if plan.concurrency > 1:
             await fhir.db.status("SET LOCAL max_parallel_workers_per_gather = 0;")
+        for analyze_ref in analyze_refs:
+            await fhir.db.status(f"ANALYZE {analyze_ref};")
         inserted_count = fhir._coerce_rowcount(await fhir.db.status(sql_text, **query_param_dict))
-        if truncate_ref is not None:
-            await fhir.db.status(f"TRUNCATE {truncate_ref};")
+        if truncate_refs:
+            await fhir.db.status(f"TRUNCATE {', '.join(truncate_refs)};")
         return inserted_count
 
     if plan.use_separate_transactions:
@@ -584,7 +293,7 @@ async def _execute_worker_statement(
 
 
 async def _run_bounded(work_coros: list[Any], concurrency: int) -> list[int]:
-    """Execute worker coroutines with bounded concurrency and return row counts."""
+    """Execute worker coroutines with bounded concurrency and shield sibling drain on cancellation."""
     if concurrency <= 1:
         counts: list[int] = []
         for work_coro in work_coros:
@@ -596,7 +305,15 @@ async def _run_bounded(work_coros: list[Any], concurrency: int) -> list[int]:
         async with semaphore:
             return await work_coro()
 
-    return list(await asyncio.gather(*(_guarded(work_coro) for work_coro in work_coros)))
+    tasks = [asyncio.create_task(_guarded(work_coro)) for work_coro in work_coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await overlay_verify.drain_overlay_cleanup(asyncio.gather(*tasks, return_exceptions=True))
+        raise
 
 
 def _build_role_context(
@@ -605,7 +322,7 @@ def _build_role_context(
     stage_table: str,
     *,
     run_id: str | None,
-    source_ids: list[str],
+    source_ids: list[str] | tuple[str, ...],
     location_key_table: str | None,
 ) -> dict[str, str]:
     """Assemble the exact SQL context dictionary shared with the standard overlay template."""
@@ -621,22 +338,155 @@ def _build_role_context(
     return context_by_name
 
 
+async def _partition_stage0_source(
+    fhir: Any,
+    *,
+    relation_ref: str,
+    alias: str,
+    allow_ctid_chunking: bool,
+    sql_builder: Any,
+    source_params: dict[str, Any],
+    plan: ParallelRolePlan,
+) -> int:
+    """Partition one Stage 0 input table across ctid chunks (only when immutable) or one statement."""
+    heap_pages = await _relation_heap_pages(fhir, relation_ref) if allow_ctid_chunking else None
+    predicates = (
+        ctid_predicates_for_pages(heap_pages, alias=alias, concurrency=plan.concurrency)
+        if heap_pages is not None
+        else ("",)
+    )
+    jobs = [
+        lambda ctid_predicate=ctid_predicate: _execute_worker_statement(
+            fhir,
+            sql_builder(ctid_predicate),
+            source_params,
+            plan=plan,
+        )
+        for ctid_predicate in predicates
+    ]
+    return sum(await _run_bounded(jobs, plan.concurrency))
+
+
+async def _run_stage0_partition_locations(
+    fhir: Any,
+    context_by_name: dict[str, str],
+    *,
+    source_ids: list[str] | tuple[str, ...],
+    loc_scratch: _PartitionedScratch,
+    keyed_scratch: _PartitionedScratch | None,
+    plan: ParallelRolePlan,
+) -> tuple[int, int]:
+    """Partition active Location rows and staged location keys by (source_id, resource_id)."""
+    started = time.monotonic()
+    has_source_filter = bool(source_ids)
+    source_params: dict[str, Any] = {"source_ids": list(source_ids)} if has_source_filter else {}
+    loc_total = await _partition_stage0_source(
+        fhir,
+        relation_ref=context_by_name["location_table"],
+        alias="loc",
+        allow_ctid_chunking=_is_staged_relation_override(fhir, _LOCATION_TABLE_NAME),
+        sql_builder=lambda ctid_predicate: role_sql.build_location_partition_insert_sql(
+            context_by_name,
+            partition_table_ref=loc_scratch.parent_ref,
+            partition_count=plan.partition_count,
+            ctid_predicate=ctid_predicate,
+            has_source_filter=has_source_filter,
+            has_location_key_table=keyed_scratch is not None,
+        ),
+        source_params=source_params,
+        plan=plan,
+    )
+    keyed_total = 0
+    if keyed_scratch is not None:
+        keyed_total = await _partition_stage0_source(
+            fhir,
+            relation_ref=context_by_name["location_key_table"],
+            alias="keyed",
+            allow_ctid_chunking=True,
+            sql_builder=lambda ctid_predicate: role_sql.build_key_partition_insert_sql(
+                context_by_name,
+                partition_table_ref=keyed_scratch.parent_ref,
+                partition_count=plan.partition_count,
+                ctid_predicate=ctid_predicate,
+                has_source_filter=has_source_filter,
+            ),
+            source_params=source_params,
+            plan=plan,
+        )
+    await overlay_keys.report_step(
+        f"practitioner_role stage0 locations={loc_total} keys={keyed_total} "
+        f"partitions={plan.partition_count} seconds={time.monotonic() - started:.0f}"
+    )
+    return loc_total, keyed_total
+
+
+async def _run_stage0_selective_locations(
+    fhir: Any,
+    context_by_name: dict[str, str],
+    *,
+    role_scratch: _PartitionedScratch,
+    loc_scratch: _PartitionedScratch,
+    keyed_scratch: _PartitionedScratch | None,
+    plan: ParallelRolePlan,
+) -> tuple[int, int]:
+    """Stage only the distinct (source_id, loc_res_id) rows mapped by small selective Stage 1 runs."""
+    started = time.monotonic()
+    loc_jobs = [
+        lambda pid=part_idx, rc=role_ref, lc=loc_scratch.child_refs[part_idx]: _execute_worker_statement(
+            fhir,
+            role_sql.build_selective_location_insert_sql(
+                context_by_name,
+                part_id=pid,
+                role_child_ref=rc,
+                loc_child_ref=lc,
+                has_location_key_table=keyed_scratch is not None,
+            ),
+            {},
+            plan=plan,
+        )
+        for part_idx, role_ref in enumerate(role_scratch.child_refs)
+    ]
+    loc_total = sum(await _run_bounded(loc_jobs, plan.concurrency))
+    keyed_total = 0
+    if keyed_scratch is not None:
+        key_jobs = [
+            lambda pid=part_idx, rc=role_ref, kc=keyed_scratch.child_refs[part_idx]: _execute_worker_statement(
+                fhir,
+                role_sql.build_selective_key_insert_sql(
+                    context_by_name,
+                    part_id=pid,
+                    role_child_ref=rc,
+                    keyed_child_ref=kc,
+                ),
+                {},
+                plan=plan,
+            )
+            for part_idx, role_ref in enumerate(role_scratch.child_refs)
+        ]
+        keyed_total = sum(await _run_bounded(key_jobs, plan.concurrency))
+    await overlay_keys.report_step(
+        f"practitioner_role stage0 mode=selective locations={loc_total} keys={keyed_total} "
+        f"partitions={plan.partition_count} seconds={time.monotonic() - started:.0f}"
+    )
+    return loc_total, keyed_total
+
+
 async def _run_stage1_map(
     fhir: Any,
     context_by_name: dict[str, str],
     query_param_dict: dict[str, Any],
     *,
-    parent_ref: str,
+    role_scratch: _PartitionedScratch,
     plan: ParallelRolePlan,
 ) -> int:
-    """Populate the NPI-partitioned scratch table across bounded ctid chunks."""
+    """Populate the location-hash-partitioned PractitionerRole scratch table across ctid chunks."""
     started = time.monotonic()
     stage1_jobs = [
         lambda ctid_predicate=ctid_predicate: _execute_worker_statement(
             fhir,
-            build_stage1_insert_sql(
+            role_sql.build_stage1_insert_sql(
                 context_by_name,
-                partition_table_ref=parent_ref,
+                partition_table_ref=role_scratch.parent_ref,
                 partition_count=plan.partition_count,
                 ctid_predicate=ctid_predicate,
             ),
@@ -653,29 +503,256 @@ async def _run_stage1_map(
     return stage1_total
 
 
-async def _run_stage2_reduce(
+async def _run_stage2a_join(
     fhir: Any,
     context_by_name: dict[str, str],
     *,
-    child_refs: tuple[str, ...],
+    role_scratch: _PartitionedScratch,
+    loc_scratch: _PartitionedScratch,
+    keyed_scratch: _PartitionedScratch | None,
+    final_scratch: _PartitionedScratch,
     plan: ParallelRolePlan,
 ) -> int:
-    """Reduce each NPI partition, join locations and archive fields, and insert into stage."""
-    stage2_jobs = [
+    """Hash-join each location partition locally and route joined rows by address_key partition."""
+    started = time.monotonic()
+    jobs = []
+    for part_idx, role_child_ref in enumerate(role_scratch.child_refs):
+        loc_child_ref = loc_scratch.child_refs[part_idx]
+        keyed_child_ref = keyed_scratch.child_refs[part_idx] if keyed_scratch is not None else None
+        analyze_refs = (
+            (loc_child_ref, keyed_child_ref, role_child_ref)
+            if keyed_child_ref is not None
+            else (loc_child_ref, role_child_ref)
+        )
+        jobs.append(
+            lambda rc=role_child_ref, lc=loc_child_ref, kc=keyed_child_ref, ar=analyze_refs: _execute_worker_statement(
+                fhir,
+                role_sql.build_stage2a_join_sql(
+                    fhir,
+                    context_by_name,
+                    role_child_ref=rc,
+                    loc_child_ref=lc,
+                    keyed_child_ref=kc,
+                    final_parent_ref=final_scratch.parent_ref,
+                    final_partition_count=plan.final_partition_count,
+                ),
+                {},
+                plan=plan,
+                analyze_refs=ar,
+                truncate_refs=ar,
+            )
+        )
+    joined_total = sum(await _run_bounded(jobs, plan.concurrency))
+    await overlay_keys.report_step(
+        f"practitioner_role stage2a partitions={plan.partition_count} "
+        f"rows={joined_total} seconds={time.monotonic() - started:.0f}"
+    )
+    return joined_total
+
+
+async def _run_stage2b_reduce(
+    fhir: Any,
+    context_by_name: dict[str, str],
+    *,
+    final_scratch: _PartitionedScratch,
+    plan: ParallelRolePlan,
+) -> int:
+    """Collapse each address_key partition, attach archive/address fields, and insert into stage."""
+    started = time.monotonic()
+    published_at = await fhir.db.scalar("SELECT now()::timestamp without time zone;")
+    reduce_param_by_name = {"published_at": published_at}
+    stage2b_jobs = [
         lambda child_ref=child_ref: _execute_worker_statement(
             fhir,
             overlay_batch.component_insert_sql(
                 fhir,
                 context_by_name,
-                build_stage2_select_sql(fhir, context_by_name, child_partition_ref=child_ref),
+                role_sql.build_stage2_select_sql(
+                    fhir,
+                    context_by_name,
+                    child_partition_ref=child_ref,
+                    bind_published_at=True,
+                ),
             ),
-            {},
+            reduce_param_by_name,
             plan=plan,
-            truncate_ref=child_ref,
+            analyze_refs=(child_ref,),
+            truncate_refs=(child_ref,),
         )
-        for child_ref in child_refs
+        for child_ref in final_scratch.child_refs
     ]
-    return sum(await _run_bounded(stage2_jobs, plan.concurrency))
+    inserted_total = sum(await _run_bounded(stage2b_jobs, plan.concurrency))
+    await overlay_keys.report_step(
+        f"practitioner_role stage2b partitions={plan.final_partition_count} "
+        f"rows={inserted_total} seconds={time.monotonic() - started:.0f}"
+    )
+    return inserted_total
+
+
+async def _drain_and_reraise_cancel(awaitable: Any) -> Any:
+    """Shield cleanup to completion and re-raise CancelledError if cancellation arrived mid-cleanup."""
+    cleanup_task = asyncio.ensure_future(awaitable)
+    is_cancelled = False
+    while True:
+        try:
+            outcome = await asyncio.shield(cleanup_task)
+            break
+        except asyncio.CancelledError:
+            is_cancelled = True
+    if is_cancelled:
+        raise asyncio.CancelledError
+    return outcome
+
+
+async def _drop_scratch_best_effort(
+    fhir: Any,
+    scratches: list[_PartitionedScratch],
+    *,
+    drain_cleanup: bool,
+) -> None:
+    """Drop all tracked scratch parent tables, draining and propagating cancellation outside outer tx."""
+
+    async def _drop_all() -> None:
+        while scratches:
+            scratch = scratches.pop()
+            await fhir._drop_address_overlay_stage_best_effort(scratch.parent_ref)
+
+    if drain_cleanup:
+        await _drain_and_reraise_cancel(_drop_all())
+    else:
+        await _drop_all()
+
+
+async def _create_tracked_scratch(
+    fhir: Any,
+    run_context: _ParallelRunContext,
+    *,
+    columns_sql: str,
+    partition_count: int,
+    tracked_scratches: list[_PartitionedScratch],
+) -> _PartitionedScratch:
+    scratch = await _create_partitioned_table(
+        fhir,
+        run_context.schema,
+        run_context.owner_run_id,
+        columns_sql=columns_sql,
+        partition_count=partition_count,
+        use_separate_transactions=run_context.plan.use_separate_transactions,
+    )
+    tracked_scratches.append(scratch)
+    return scratch
+
+
+async def _create_downstream_scratches(
+    fhir: Any,
+    run_context: _ParallelRunContext,
+    tracked_scratches: list[_PartitionedScratch],
+) -> tuple[_PartitionedScratch, _PartitionedScratch | None, _PartitionedScratch]:
+    loc_scratch = await _create_tracked_scratch(
+        fhir,
+        run_context,
+        columns_sql=role_sql.LOCATION_SCRATCH_COLUMNS_SQL,
+        partition_count=run_context.plan.partition_count,
+        tracked_scratches=tracked_scratches,
+    )
+    keyed_scratch = (
+        await _create_tracked_scratch(
+            fhir,
+            run_context,
+            columns_sql=role_sql.KEYED_SCRATCH_COLUMNS_SQL,
+            partition_count=run_context.plan.partition_count,
+            tracked_scratches=tracked_scratches,
+        )
+        if run_context.location_key_table
+        else None
+    )
+    final_scratch = await _create_tracked_scratch(
+        fhir,
+        run_context,
+        columns_sql=role_sql.FINAL_SCRATCH_COLUMNS_SQL,
+        partition_count=run_context.plan.final_partition_count,
+        tracked_scratches=tracked_scratches,
+    )
+    return loc_scratch, keyed_scratch, final_scratch
+
+
+async def _populate_stage0_locations(
+    fhir: Any,
+    run_context: _ParallelRunContext,
+    *,
+    stage1_total: int,
+    role_scratch: _PartitionedScratch,
+    loc_scratch: _PartitionedScratch,
+    keyed_scratch: _PartitionedScratch | None,
+) -> tuple[int, int]:
+    selective_max = _env_non_negative_int("HLTHPRT_OVERLAY_ROLE_SELECTIVE_LOC_MAX_ROWS", DEFAULT_SELECTIVE_LOC_MAX_ROWS)
+    if stage1_total <= selective_max:
+        return await _run_stage0_selective_locations(
+            fhir,
+            run_context.context_by_name,
+            role_scratch=role_scratch,
+            loc_scratch=loc_scratch,
+            keyed_scratch=keyed_scratch,
+            plan=run_context.plan,
+        )
+    return await _run_stage0_partition_locations(
+        fhir,
+        run_context.context_by_name,
+        source_ids=run_context.source_ids,
+        loc_scratch=loc_scratch,
+        keyed_scratch=keyed_scratch,
+        plan=run_context.plan,
+    )
+
+
+async def _run_location_join_and_reduce(
+    fhir: Any,
+    run_context: _ParallelRunContext,
+    *,
+    stage1_total: int,
+    role_scratch: _PartitionedScratch,
+    tracked_scratches: list[_PartitionedScratch],
+) -> int:
+    """Create downstream scratches, run Stage 0 + Stage 2A + Stage 2B, and drop early inputs."""
+    loc_scratch, keyed_scratch, final_scratch = await _create_downstream_scratches(
+        fhir,
+        run_context,
+        tracked_scratches,
+    )
+    await _populate_stage0_locations(
+        fhir,
+        run_context,
+        stage1_total=stage1_total,
+        role_scratch=role_scratch,
+        loc_scratch=loc_scratch,
+        keyed_scratch=keyed_scratch,
+    )
+    await _run_stage2a_join(
+        fhir,
+        run_context.context_by_name,
+        role_scratch=role_scratch,
+        loc_scratch=loc_scratch,
+        keyed_scratch=keyed_scratch,
+        final_scratch=final_scratch,
+        plan=run_context.plan,
+    )
+    early_scratches = [
+        scratch_table for scratch_table in (role_scratch, loc_scratch, keyed_scratch) if scratch_table is not None
+    ]
+    for scratch in early_scratches:
+        if scratch in tracked_scratches:
+            tracked_scratches.remove(scratch)
+    await _drop_scratch_best_effort(
+        fhir,
+        early_scratches,
+        drain_cleanup=run_context.plan.use_separate_transactions,
+    )
+    return await _run_stage2b_reduce(
+        fhir,
+        run_context.context_by_name,
+        final_scratch=final_scratch,
+        plan=run_context.plan,
+    )
 
 
 async def insert_practitioner_role_parallel(
@@ -684,26 +761,53 @@ async def insert_practitioner_role_parallel(
     stage_table: str,
     *,
     run_id: str | None,
-    source_ids: list[str],
+    source_ids: list[str] | tuple[str, ...],
     query_param_dict: dict[str, Any],
     location_key_table: str | None,
 ) -> int | None:
-    """Insert collapsed PractitionerRole rows via two-stage parallel map-reduce when eligible."""
+    """Insert collapsed PractitionerRole rows via bounded hash-partitioned parallel map-reduce."""
     plan = await inspect_parallel_role_plan(fhir, schema)
     if plan is None:
         return None
-    context_by_name = _build_role_context(
-        fhir,
-        schema,
-        stage_table,
-        run_id=run_id,
+    run_context = _ParallelRunContext(
+        schema=schema,
+        owner_run_id=overlay_keys._BUILD_SCOPE.get()[0] or run_id,
+        context_by_name=_build_role_context(
+            fhir,
+            schema,
+            stage_table,
+            run_id=run_id,
+            source_ids=source_ids,
+            location_key_table=location_key_table,
+        ),
         source_ids=source_ids,
         location_key_table=location_key_table,
+        plan=plan,
     )
-    owner_run_id = overlay_keys._BUILD_SCOPE.get()[0] or run_id
-    parent_ref, child_refs = await _create_partitioned_scratch(fhir, schema, owner_run_id, plan.partition_count)
+    tracked_scratches: list[_PartitionedScratch] = []
     try:
-        await _run_stage1_map(fhir, context_by_name, query_param_dict, parent_ref=parent_ref, plan=plan)
-        return await _run_stage2_reduce(fhir, context_by_name, child_refs=child_refs, plan=plan)
+        role_scratch = await _create_tracked_scratch(
+            fhir,
+            run_context,
+            columns_sql=role_sql.ROLE_SCRATCH_COLUMNS_SQL,
+            partition_count=plan.partition_count,
+            tracked_scratches=tracked_scratches,
+        )
+        stage1_total = await _run_stage1_map(
+            fhir,
+            run_context.context_by_name,
+            query_param_dict,
+            role_scratch=role_scratch,
+            plan=plan,
+        )
+        if stage1_total == 0:
+            return 0
+        return await _run_location_join_and_reduce(
+            fhir,
+            run_context,
+            stage1_total=stage1_total,
+            role_scratch=role_scratch,
+            tracked_scratches=tracked_scratches,
+        )
     finally:
-        await fhir._drop_address_overlay_stage_best_effort(parent_ref)
+        await _drop_scratch_best_effort(fhir, tracked_scratches, drain_cleanup=plan.use_separate_transactions)
