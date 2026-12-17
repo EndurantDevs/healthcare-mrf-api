@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence
 
 import pytz
 from aiocsv import AsyncDictReader
-from aiofile import async_open
+from aiofiles import open as async_text_open
 from arq import create_pool
 from dateutil.parser import parse as parse_date
 from sqlalchemy.exc import IntegrityError
@@ -394,7 +394,7 @@ async def process_attributes(ctx, task):
         attr_obj_list = []
 
         count = 0
-        async with async_open(tmp_filename, "r", encoding="utf-8-sig") as afp:
+        async with async_text_open(tmp_filename, "r", encoding="utf-8-sig", newline="") as afp:
             async for attribute_row in AsyncDictReader(afp, delimiter=","):
                 plan_id, full_plan_id = _normalize_plan_ids(
                     attribute_row.get("StandardComponentId"),
@@ -453,7 +453,7 @@ async def process_benefits(ctx, task):
         attr_obj_list = []
 
         count = 0
-        async with async_open(tmp_filename, "r", encoding="utf-8-sig") as afp:
+        async with async_text_open(tmp_filename, "r", encoding="utf-8-sig", newline="") as afp:
             async for benefit_row in AsyncDictReader(afp, delimiter=","):
                 plan_id, full_plan_id = _normalize_plan_ids(
                     benefit_row.get("StandardComponentId"), benefit_row.get("PlanId")
@@ -501,7 +501,7 @@ async def process_rating_areas(ctx):
     rating_areas_path = _PROJECT_ROOT / "data" / "rating_areas.csv"
     if not rating_areas_path.exists():
         rating_areas_path = _PROJECT_ROOT / "restore" / "data" / "rating_areas.csv"
-    async with async_open(rating_areas_path, "r", encoding="utf-8-sig") as afp:
+    async with async_text_open(rating_areas_path, "r", encoding="utf-8-sig", newline="") as afp:
         async for row in AsyncDictReader(afp, delimiter=";"):
             rating_area_dict = {
                 "state": row["STATE CODE"].upper(),
@@ -546,7 +546,7 @@ async def process_prices(ctx, task):
         range_regex = re.compile(r"^(\d+)-(\d+)$")
         int_more_regex = re.compile(r"^(\d+) and over$")
         clean_int = re.compile(r"^(\d+)$")
-        async with async_open(tmp_filename, "r", encoding="utf-8-sig") as afp:
+        async with async_text_open(tmp_filename, "r", encoding="utf-8-sig", newline="") as afp:
             async for price_row in AsyncDictReader(afp, delimiter=","):
                 if not price_row["PlanId"]:
                     continue
@@ -760,7 +760,7 @@ async def process_state_attributes(ctx, task):
         attr_obj_list = []
 
         count = 0
-        async with async_open(tmp_filename, "r", encoding="utf-8-sig") as afp:
+        async with async_text_open(tmp_filename, "r", encoding="utf-8-sig", newline="") as afp:
             async for attribute_row in AsyncDictReader(afp, delimiter=","):
                 plan_id, full_plan_id = _normalize_plan_ids(
                     attribute_row.get("STANDARD COMPONENT ID"),

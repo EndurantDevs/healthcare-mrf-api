@@ -180,7 +180,7 @@ async def test_process_state_attributes_reads_plans_from_a_folder(monkeypatch):
     _install_csv_rows(monkeypatch, [{"STANDARD COMPONENT ID": "12345678901234", "PLAN ID": "12345678901234-01"}])
     monkeypatch.setattr(
         process_attributes,
-        "async_open",
+        "async_text_open",
         lambda path, *_args, **_kwargs: opened_paths.append(path) or _AsyncFileContext(),
     )
     monkeypatch.setattr(process_attributes, "download_it_and_save", download)
@@ -199,6 +199,43 @@ async def test_process_state_attributes_reads_plans_from_a_folder(monkeypatch):
         "StateFolder/STPlans.csv"
     ]
     push_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_process_state_attributes_reads_accented_text_exactly(monkeypatch):
+    """Accented names in a file longer than one read chunk must not repeat or shift any characters."""
+    plan_names = [f"Plan Señor {number:04d}" for number in range(4000)]
+    csv_lines = ["STANDARD COMPONENT ID,PLAN ID,PLAN MARKETING NAME"]
+    expected_attributes = []
+    for number, plan_name in enumerate(plan_names):
+        component_id = f"12345NM{number:07d}"
+        csv_lines.append(f"{component_id},{component_id}-01,{plan_name}")
+        expected_attributes += [
+            ("StandardComponentId", component_id),
+            ("PlanId", f"{component_id}-01"),
+            ("PlanMarketingName", plan_name),
+        ]
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as state_zip:
+        state_zip.writestr("STPlans.csv", "\n".join(csv_lines) + "\n")
+
+    async def download(_url, destination):
+        Path(destination).write_bytes(archive.getvalue())
+
+    monkeypatch.setattr(process_attributes, "download_it_and_save", download)
+    monkeypatch.setattr(process_attributes, "_prepare_attribute_tables", AsyncMock())
+    monkeypatch.setattr(process_attributes, "get_import_schema", lambda *_args, **_kwargs: "mrf_test")
+    monkeypatch.setattr(process_attributes, "make_class", lambda model, *_args, **_kwargs: model)
+    push_mock = AsyncMock()
+    monkeypatch.setattr(process_attributes, "push_objects", push_mock)
+
+    await process_attributes.process_state_attributes(
+        {"redis": SimpleNamespace(enqueue_job=AsyncMock()), "import_date": "20260721", "context": {}},
+        {"url": "https://example.test/state.zip", "year": "2026", "context": {"test_mode": False}},
+    )
+
+    staged_attributes = push_mock.await_args.args[0]
+    assert [(staged["attr_name"], staged["attr_value"]) for staged in staged_attributes] == expected_attributes
 
 
 @pytest.mark.asyncio

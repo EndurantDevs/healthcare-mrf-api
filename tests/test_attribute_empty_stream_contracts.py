@@ -41,7 +41,7 @@ async def test_empty_attribute_streams_skip_staging(monkeypatch):
     monkeypatch.setattr(attributes, "download_it_and_save", AsyncMock())
     monkeypatch.setattr(attributes, "_safe_unzip", AsyncMock())
     monkeypatch.setattr(attributes.glob, "glob", lambda _pattern, **_kwargs: ["/virtual/source.csv"])
-    monkeypatch.setattr(attributes, "async_open", lambda *_args, **_kwargs: _AsyncFile())
+    monkeypatch.setattr(attributes, "async_text_open", lambda *_args, **_kwargs: _AsyncFile())
     monkeypatch.setattr(attributes, "AsyncDictReader", lambda *_args, **_kwargs: _EmptyRows())
     monkeypatch.setattr(attributes, "push_objects", staged_rows)
 
