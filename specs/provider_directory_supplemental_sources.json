@@ -650,7 +650,10 @@
     "requires_registration": false,
     "auth_type": "open",
     "last_validated_status": "valid",
-    "source_detail": "CMS State Medicaid Agency Interoperability Endpoint Directory"
+    "source_detail": "CMS State Medicaid Agency Interoperability Endpoint Directory",
+    "metadata_json": {
+      "provider_directory_resource_scan_concurrency": 1
+    }
   },
   {
     "id": "devoted-health-provider-directory",
