@@ -183,21 +183,13 @@ def build_match_candidate_taxonomy_arms(
 
 
 def build_matched_npis_address_from_sql(address_table_sql: str, service_types_sql: str) -> str:
-    """Pre-scope unified candidate lookups by direct and inferred NPI B-tree indexes."""
-    direct_types = service_types_sql.replace("a.", "a_direct.")
-    inferred_types = service_types_sql.replace("a.", "a_inf.")
+    """Pre-scope unified candidate lookups by the serving coalesced-NPI B-tree index."""
+    scoped_types = service_types_sql.replace("a.", "a_scoped.")
     return (
         "FROM ("
-        f"SELECT * FROM {address_table_sql} AS a_direct "
-        f"WHERE a_direct.npi = ANY(CAST(:matched_npis AS bigint[])) AND {direct_types} "
-        "UNION ALL "
-        "SELECT * FROM ("
-        f"SELECT * FROM {address_table_sql} AS a_inf "
-        "WHERE a_inf.inferred_npi = ANY(CAST(:matched_npis AS bigint[])) "
-        f"AND {inferred_types} "
-        "OFFSET 0"
-        ") AS a_inferred "
-        "WHERE a_inferred.npi IS NULL "
+        f"SELECT * FROM {address_table_sql} AS a_scoped "
+        "WHERE COALESCE(a_scoped.npi, a_scoped.inferred_npi) = ANY(CAST(:matched_npis AS bigint[])) "
+        f"AND {scoped_types} "
         "OFFSET 0"
         ") AS a"
     )

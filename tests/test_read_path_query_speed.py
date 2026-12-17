@@ -70,16 +70,15 @@ def _match_criteria(**overrides):
     return criteria_by_name
 
 
-def test_matched_npis_union_all_rewrite():
+def test_matched_npis_coalesced_index_prescope():
     stmt, params_by_name = npi_endpoint._match_candidate_query(
         _match_criteria(),
         "mrf.entity_address_unified",
         matched_npis=[1000000001, 1000000002],
     )
     sql = str(stmt)
-    assert "a_direct.npi = ANY(CAST(:matched_npis AS bigint[]))" in sql
-    assert "a_inf.inferred_npi = ANY(CAST(:matched_npis AS bigint[]))" in sql
-    assert "WHERE a_inferred.npi IS NULL" in sql
+    assert "COALESCE(a_scoped.npi, a_scoped.inferred_npi) = ANY(CAST(:matched_npis AS bigint[]))" in sql
+    assert "inferred_npi = ANY" not in sql
     assert "OFFSET 0" in sql
     assert params_by_name["matched_npis"] == [1000000001, 1000000002]
 
@@ -88,14 +87,14 @@ def test_matched_npis_union_all_rewrite():
         "(SELECT * FROM mrf.entity_address_unified) AS entity_address_unified",
         matched_npis=[1000000001],
     )
-    assert "a_direct.npi" not in str(scoped_stmt)
+    assert "a_scoped." not in str(scoped_stmt)
 
     legacy_stmt, _ = npi_endpoint._match_candidate_query(
         _match_criteria(),
         "mrf.npi_address",
         matched_npis=[1000000001],
     )
-    assert "a_direct.npi" not in str(legacy_stmt)
+    assert "a_scoped." not in str(legacy_stmt)
 
 
 def test_phone_and_plan_member_rewrites():
@@ -124,9 +123,10 @@ def test_phone_and_plan_member_rewrites():
     )
     office_where = plan_member_read._office_where_sql(pm_query, alias="c")
     unified_sql = plan_member_read._hydrate_offices_sql("mrf.entity_address_unified", office_where)
-    assert "WHERE c.npi = ANY(:page_npis)" in unified_sql
-    assert "WHERE c_inf.inferred_npi = ANY(:page_npis)" in unified_sql
-    assert "WHERE c.npi IS NULL" in unified_sql
+    assert "WHERE COALESCE(c.npi, c.inferred_npi) = ANY(:page_npis)" in unified_sql
+    assert "inferred_npi = ANY" not in unified_sql
+    assert "coalesced_npi" in ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES
+    assert "service_coalesced_npi" in ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES
 
     scoped_sql = plan_member_read._hydrate_offices_sql("(SELECT * FROM mrf.entity_address_unified)", office_where)
     assert "WHERE COALESCE(c.npi, c.inferred_npi) = ANY(:page_npis)" in scoped_sql
