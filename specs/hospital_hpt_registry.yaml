@@ -729,7 +729,7 @@ hospitals:
 - hospital_id: hospital-000214
   name: AnMed Piedmont
   cms_hpt_url: https://anmed.org/cms-hpt.txt
-  locator_mrf_url: https://anmed.org/sites/default/files/pricing/anmed-health-piedmont_standardcharges.zip
+  locator_name: AnMed Health Piedmont
 - hospital_id: hospital-000215
   name: Anna Jaques Hospital
   cms_hpt_url: https://bilh.org/cms-hpt.txt
@@ -3247,6 +3247,7 @@ hospitals:
 - hospital_id: hospital-000939
   name: Boone Memorial Hospital
   cms_hpt_url: https://www.bmh.org/cms-hpt.txt
+  locator_name: Boone Memorial Hospital, Inc.
 - hospital_id: hospital-000940
   name: Boston Children's Brookline
   cms_hpt_url: https://www.childrenshospital.org/cms-hpt.txt
@@ -3761,28 +3762,28 @@ hospitals:
   cms_hpt_url: https://www.carilionclinic.org/cms-hpt.txt
 - hospital_id: hospital-001093
   name: Carle BroMenn Medical Center
-  cms_hpt_url: https://carle.org/cms-hpt.txt
+  cms_hpt_url: https://carlehealth.org/cms-hpt.txt
 - hospital_id: hospital-001094
   name: Carle Eureka Hospital
-  cms_hpt_url: https://carle.org/cms-hpt.txt
+  cms_hpt_url: https://carlehealth.org/cms-hpt.txt
 - hospital_id: hospital-001095
   name: Carle Foundation Hospital
-  cms_hpt_url: https://carle.org/cms-hpt.txt
+  cms_hpt_url: https://carlehealth.org/cms-hpt.txt
 - hospital_id: hospital-001096
   name: Carle Health Methodist Hospital
-  cms_hpt_url: https://carle.org/cms-hpt.txt
+  cms_hpt_url: https://carlehealth.org/cms-hpt.txt
 - hospital_id: hospital-001097
   name: Carle Health Pekin Hospital
-  cms_hpt_url: https://carle.org/cms-hpt.txt
+  cms_hpt_url: https://carlehealth.org/cms-hpt.txt
 - hospital_id: hospital-001098
   name: Carle Health Proctor Hospital
-  cms_hpt_url: https://carle.org/cms-hpt.txt
+  cms_hpt_url: https://carlehealth.org/cms-hpt.txt
 - hospital_id: hospital-001099
   name: Carle Hoopeston Regional Health Center
-  cms_hpt_url: https://carle.org/cms-hpt.txt
+  cms_hpt_url: https://carlehealth.org/cms-hpt.txt
 - hospital_id: hospital-001100
   name: Carle Richland Memorial Hospital
-  cms_hpt_url: https://carle.org/cms-hpt.txt
+  cms_hpt_url: https://carlehealth.org/cms-hpt.txt
 - hospital_id: hospital-001101
   name: Carlinville Area Hospital
   cms_hpt_url: https://www.cahcare.com/cms-hpt.txt
@@ -5214,7 +5215,7 @@ hospitals:
 - hospital_id: hospital-001525
   name: Community HealthCare System Hospital
   cms_hpt_url: https://www.chcsks.org/cms-hpt.txt
-  locator_mrf_url: https://www.chcsks.org/uploads/userfiles/files/documents/481020227_Community-HealthCare-System_Hospital_standardcharges%5B47%5D.csv
+  locator_name: Community HealthCare System, Inc.
 - hospital_id: hospital-001526
   name: Community HealthCare System, Inc.
   cms_hpt_url: https://www.chcsks.org/cms-hpt.txt
@@ -8003,6 +8004,7 @@ hospitals:
 - hospital_id: hospital-002364
   name: Gibson Area Hospital & Health Services
   cms_hpt_url: https://www.gibsonhospital.org/cms-hpt.txt
+  locator_name: Gibson Area Hospital
 - hospital_id: hospital-002365
   name: Gibson Family Health Center
   cms_hpt_url: https://hnjh.org/cms-hpt.txt
@@ -8117,7 +8119,7 @@ hospitals:
 - hospital_id: hospital-002398
   name: Good Samaritan Hosptial
   cms_hpt_url: https://www.gshvin.org/cms-hpt.txt
-  locator_mrf_url: https://www.gshvin.org/clientfiles/getfile/356001532_GoodSamaritan_standardcharges.csv
+  locator_name: Good Samaritan Hospital (GSH)
 - hospital_id: hospital-002399
   name: Good Samaritan Medical Center - Western Ridge
   cms_hpt_url: https://www.trihealth.com/cms-hpt.txt
@@ -8203,7 +8205,7 @@ hospitals:
 - hospital_id: hospital-002424
   name: Grady Memorial Hospital OK
   cms_hpt_url: https://www.gradymem.org/cms-hpt.txt
-  locator_mrf_url: https://mrfs.hyvehealthcare.com/GradyMemorialHospital/736082972_grady-memorial-hospital-ok_standardcharges.json
+  locator_name: Grady Memorial Hospital
 - hospital_id: hospital-002425
   name: Graham County Hospital
   cms_hpt_url: https://grahamcountyhospital.org/cms-hpt.txt
@@ -8440,10 +8442,11 @@ hospitals:
 - hospital_id: hospital-002493
   name: Guthrie Robert Packer Towanda
   cms_hpt_url: https://www.guthrie.org/cms-hpt.txt
-  locator_name: Guthrie Towanda Memorial Hospital
+  locator_name: Guthrie Robert Packer Hospital, Towanda Campus
 - hospital_id: hospital-002494
   name: Guthrie Towanda Memorial Hospital
   cms_hpt_url: https://www.guthrie.org/cms-hpt.txt
+  locator_name: Guthrie Robert Packer Hospital, Towanda Campus
 - hospital_id: hospital-002495
   name: Guthrie Troy Community Hospital
   cms_hpt_url: https://www.guthrie.org/cms-hpt.txt
@@ -10124,6 +10127,7 @@ hospitals:
 - hospital_id: hospital-002994
   name: Horizon Health
   cms_hpt_url: https://myhorizonhealth.org/cms-hpt.txt
+  locator_name: Horizon Health Hospital and Medical Foundation of Paris, Inc
 - hospital_id: hospital-002995
   name: HORIZON MEDICAL CENTER
   cms_hpt_url: https://www.tristarhealth.com/cms-hpt.txt
@@ -11540,10 +11544,10 @@ hospitals:
   cms_hpt_url: https://knoxvillehospital.org/cms-hpt.txt
 - hospital_id: hospital-003415
   name: Kohala Hospital
-  cms_hpt_url: https://kohala.hhsc.org/cms-hpt.txt
+  cms_hpt_url: https://hhsc.org/cms-hpt.txt
 - hospital_id: hospital-003416
   name: Kona Community Hospital
-  cms_hpt_url: https://kch.hhsc.org/cms-hpt.txt
+  cms_hpt_url: https://hhsc.org/cms-hpt.txt
 - hospital_id: hospital-003417
   name: Kootenai Health
   cms_hpt_url: https://kh.org/cms-hpt.txt
@@ -15699,7 +15703,7 @@ hospitals:
 - hospital_id: hospital-004641
   name: Northern Inyo Hospital
   cms_hpt_url: https://www.nih.org/cms-hpt.txt
-  locator_mrf_url: https://www.nih.org/documents/956005449_northern-inyo-hospital_standardcharges.csv
+  locator_name: Northern Inyo Healthcare District Hospital
 - hospital_id: hospital-004642
   name: Northern Itasca Hospital District
   cms_hpt_url: https://www.bigforkvalley.org/cms-hpt.txt
@@ -21255,8 +21259,8 @@ hospitals:
   cms_hpt_url: https://sterlingtonrehab.com/cms-hpt.txt
 - hospital_id: hospital-006301
   name: STEVENS COMMUNITY MEDICAL CENTER INC
-  cms_hpt_url: https://www.sarahbush.org/cms-hpt.txt
-  locator_name: Sarah Bush Lincoln
+  cms_hpt_url: https://www.scmcinc.org/cms-hpt.txt
+  locator_name: STEVENS COMMUNITY MEDICAL CENTER
 - hospital_id: hospital-006302
   name: STEVENS COUNTY HOSPITAL
   cms_hpt_url: https://www.stevenscountyhospital.com/cms-hpt.txt

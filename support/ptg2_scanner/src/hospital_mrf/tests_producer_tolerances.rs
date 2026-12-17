@@ -142,3 +142,47 @@
             "fixture-version\t0\tPayer B\tPlan 2\tActive provision\n"
         );
     }
+
+    #[test]
+    fn csv_normalizes_unambiguous_percent_billed_charges_methodology_variants() {
+        for variant in [
+            "percent of total billed charge",
+            "percent ot total billed charges",
+            "percent of billed charges",
+            "percent of total charges",
+            "Percent of Total Billed Chargers",
+        ] {
+            let mut records = csv_fixture_records(&fixture_tall_csv());
+            let meth_idx = csv_fixture_index(&records[2], "standard_charge | methodology");
+            records[3][meth_idx] = variant.to_owned();
+            let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false);
+            let payer_text = String::from_utf8(rows["payer_charge"].clone()).unwrap();
+            assert!(
+                payer_text.contains("\tpercent of total billed charges\t"),
+                "variant {variant} did not canonicalize: {payer_text}"
+            );
+        }
+
+        // Strict JSON rejects CSV spelling variants.
+        let mut json_payload: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
+        *json_payload
+            .pointer_mut("/standard_charge_information/0/standard_charges/0/payers_information/0/methodology")
+            .unwrap() = json!("percent of billed charges");
+        assert_import_error(
+            InputFormat::Json,
+            &serde_json::to_vec(&json_payload).unwrap(),
+            DEFAULT_MAX_FANOUT_ROWS,
+            "invalid standard charge methodology",
+        );
+
+        // Unrecognized CSV methodologies remain rejected.
+        let mut bad_records = csv_fixture_records(&fixture_tall_csv());
+        let meth_idx = csv_fixture_index(&bad_records[2], "standard_charge | methodology");
+        bad_records[3][meth_idx] = "mystery formula".to_owned();
+        assert_import_error(
+            InputFormat::TallCsv,
+            &csv_fixture_bytes(&bad_records),
+            DEFAULT_MAX_FANOUT_ROWS,
+            "invalid standard charge methodology",
+        );
+    }

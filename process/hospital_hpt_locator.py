@@ -16,16 +16,13 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from process.ptg_parts.domain import PTG2_STRIPPED_QUERY_PARAMS
 
-
 MAX_HOSPITAL_HPT_LOCATOR_BYTES = 1_000_000
 HCA_STRUCTURED_LOCATOR_URL = (
     "https://www.medicalcityhealthcare.com/patient-resources/"
     "patient-financial-resources/"
     "pricing-transparency-cms-required-file-of-standard-charges"
 )
-_HOSPITAL_MRF_CREDENTIAL_QUERY_KEYS = frozenset(
-    PTG2_STRIPPED_QUERY_PARAMS
-) | {"si", "sr"}
+_HOSPITAL_MRF_CREDENTIAL_QUERY_KEYS = frozenset(PTG2_STRIPPED_QUERY_PARAMS) | {"si", "sr"}
 _MRF_URL_WITH_CONTACT_NAME = re.compile(
     r"(?P<url>https?://\S+)\s+contact-name:\s*(?P<name>\S(?:.*\S)?)",
     re.IGNORECASE,
@@ -105,11 +102,7 @@ def _decoded_locator(payload: bytes) -> str:
     text = text.replace("\t", " ")
     if "\r" in text or "\ufeff" in text:
         raise _locator_error("control_character")
-    if any(
-        character != "\n"
-        and unicodedata.category(character) in {"Cc", "Zl", "Zp"}
-        for character in text
-    ):
+    if any(character != "\n" and unicodedata.category(character) in {"Cc", "Zl", "Zp"} for character in text):
         raise _locator_error("control_character")
     return text
 
@@ -134,7 +127,7 @@ class _LocatorHtmlBody(HTMLParser):
     def _body_text(self) -> None:
         # Slice the original text: HTMLParser entity callbacks split bare query
         # parameters such as &type=CSV. Never reconstruct or unescape those bytes.
-        part = self.text[self.cursor:self._offset()]
+        part = self.text[self.cursor : self._offset()]
         self.parts.append(part)
         self.tail = (self.tail + part).rsplit("\n", 1)[-1]
 
@@ -154,9 +147,7 @@ class _LocatorHtmlBody(HTMLParser):
             self.stack.append(tag)
         elif self.stack == ["html", "body"]:
             self._body_text()
-            is_contact_anchor = tag == "a" and re.fullmatch(
-                r"\s*contact-email\s*:\s*", self.tail, re.IGNORECASE
-            )
+            is_contact_anchor = tag == "a" and re.fullmatch(r"\s*contact-email\s*:\s*", self.tail, re.IGNORECASE)
             if not (is_contact_anchor or tag in {"script", "style"} and not self.tail.strip()):
                 raise _locator_error("html_wrapper")
             self.stack.append(tag)
@@ -273,9 +264,11 @@ class _HcaNextData(HTMLParser):
         if tag != "script" or ("id", "__NEXT_DATA__") not in attrs:
             return
         binding_attrs = [(key, value) for key, value in attrs if key in {"id", "type"}]
-        if self.seen or len(binding_attrs) != 2 or dict(binding_attrs) != {
-            "id": "__NEXT_DATA__", "type": "application/json"
-        }:
+        if (
+            self.seen
+            or len(binding_attrs) != 2
+            or dict(binding_attrs) != {"id": "__NEXT_DATA__", "type": "application/json"}
+        ):
             raise _locator_error("hca_script")
         self.seen = self.active = True
 
@@ -316,7 +309,8 @@ def _hca_facilities(text: str) -> list[dict]:
         raise _locator_error("hca_script")
     try:
         document = json.loads(
-            "".join(parser.parts), object_pairs_hook=_unique_hca_object,
+            "".join(parser.parts),
+            object_pairs_hook=_unique_hca_object,
             parse_constant=_invalid_hca_constant,
         )
         route = document["props"]["pageProps"]["layoutData"]["sitecore"]["route"]
@@ -351,7 +345,9 @@ def _hca_facilities(text: str) -> list[dict]:
 
 def _hca_text(value: object) -> str:
     if (
-        type(value) is not str or not value or value != value.strip()
+        type(value) is not str
+        or not value
+        or value != value.strip()
         or any(unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in value)
     ):
         raise _locator_error("hca_text")
@@ -364,9 +360,7 @@ def _hca_locator_records(locator_payload: bytes) -> tuple[HospitalHptLocatorReco
     seen_names: set[str] = set()
     seen_selectors: set[str] = set()
     for facility in _hca_facilities(_utf8_locator(locator_payload)):
-        if not isinstance(facility, dict) or set(facility) != {
-            "locations", "mrfPriceTransparencyDownloadURL"
-        }:
+        if not isinstance(facility, dict) or set(facility) != {"locations", "mrfPriceTransparencyDownloadURL"}:
             raise _locator_error("hca_facility")
         locations = facility["locations"]
         if not isinstance(locations, list) or not locations:
@@ -400,9 +394,7 @@ def _field_key(value: str) -> str:
 def _has_reserved_field_prefix(value: str) -> bool:
     candidate = value.strip().casefold()
     return any(
-        candidate.startswith(field)
-        and len(candidate) > len(field)
-        and candidate[len(field)].isspace()
+        candidate.startswith(field) and len(candidate) > len(field) and candidate[len(field)].isspace()
         for field in _LOCATOR_FIELD_PREFIXES
     )
 
@@ -431,24 +423,53 @@ def _is_inter_record_heading(
     return False
 
 
+def _is_bare_source_page(
+    lines: Sequence[str],
+    index: int,
+    fields_by_key: Mapping[str, str],
+) -> bool:
+    """Accept an unlabeled source-page URL only immediately before mrf-url."""
+
+    stripped_line = lines[index].strip()
+    if (
+        not stripped_line.casefold().startswith(("http://", "https://"))
+        or any(character.isspace() for character in stripped_line)
+        or not fields_by_key.get("location-name")
+        or "source-page-url" in fields_by_key
+        or "mrf-url" in fields_by_key
+    ):
+        return False
+    try:
+        parsed = urlsplit(stripped_line)
+        _validated_port = parsed.port
+    except ValueError:
+        return False
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return False
+    for next_line in lines[index + 1 :]:
+        if not next_line.strip():
+            continue
+        raw_key, separator, _raw_value = next_line.partition(":")
+        return bool(separator and _field_key(raw_key) == "mrf-url")
+    return False
+
+
 def _line_fields(
-    line: str,
+    lines: Sequence[str],
+    index: int,
     fields_by_key: Mapping[str, str],
     is_empty_mrf_continuation_allowed: bool,
 ) -> tuple[tuple[tuple[str, str], ...], bool]:
+    line = lines[index]
     stripped_line = line.strip()
+    if _is_bare_source_page(lines, index, fields_by_key):
+        return (("source-page-url", stripped_line),), False
     has_mrf_url = "mrf-url" in fields_by_key
     if (
         stripped_line.casefold().startswith(("http://", "https://"))
         and fields_by_key.get("location-name")
         and fields_by_key.get("source-page-url")
-        and (
-            not has_mrf_url
-            or (
-                is_empty_mrf_continuation_allowed
-                and not fields_by_key["mrf-url"]
-            )
-        )
+        and (not has_mrf_url or (is_empty_mrf_continuation_allowed and not fields_by_key["mrf-url"]))
     ):
         return (("mrf-url", stripped_line),), has_mrf_url
     if stripped_line.casefold().startswith(("http://", "https://")):
@@ -464,11 +485,7 @@ def _line_fields(
     field_value = raw_value.strip()
     if key == "mrf-url" and field_value.startswith("mrf-url:"):
         field_value = field_value.removeprefix("mrf-url:").strip()
-    contact_match = (
-        _MRF_URL_WITH_CONTACT_NAME.fullmatch(field_value)
-        if key == "mrf-url"
-        else None
-    )
+    contact_match = _MRF_URL_WITH_CONTACT_NAME.fullmatch(field_value) if key == "mrf-url" else None
     if contact_match:
         return (
             (
@@ -485,11 +502,7 @@ def _is_locator_compatibility_line_consumed(
     previous_field_key: str | None,
     fields_by_key: dict[str, str],
 ) -> bool:
-    if (
-        line == ".csv"
-        and previous_field_key == "mrf-url"
-        and fields_by_key.get("mrf-url", "").endswith(".csv")
-    ):
+    if line == ".csv" and previous_field_key == "mrf-url" and fields_by_key.get("mrf-url", "").endswith(".csv"):
         return True
     if (
         previous_field_key == "source-page-url"
@@ -521,9 +534,7 @@ def parse_hospital_hpt_locator(
         if _is_locator_compatibility_line_consumed(line, previous_field_key, fields_by_key):
             previous_field_key = None
             continue
-        if has_records_started and _is_inter_record_heading(
-            lines, index, fields_by_key, is_preceded_by_blank
-        ):
+        if has_records_started and _is_inter_record_heading(lines, index, fields_by_key, is_preceded_by_blank):
             is_preceded_by_blank = False
             continue
         if not has_records_started:
@@ -537,7 +548,7 @@ def parse_hospital_hpt_locator(
                 continue
             has_records_started = True
         line_fields, replaces_empty_mrf_url = _line_fields(
-            line, fields_by_key, is_empty_mrf_continuation_allowed
+            lines, index, fields_by_key, is_empty_mrf_continuation_allowed
         )
         is_preceded_by_blank = False
         is_empty_mrf_continuation_allowed = line_fields == (("mrf-url", ""),)
@@ -552,9 +563,7 @@ def parse_hospital_hpt_locator(
                 raise _locator_error("duplicate_field")
             fields_by_key[key] = field_value
         raw_key, separator, _raw_value = line.partition(":")
-        previous_field_key = (
-            _field_key(raw_key) if separator and len(line_fields) == 1 else None
-        )
+        previous_field_key = _field_key(raw_key) if separator and len(line_fields) == 1 else None
     if fields_by_key:
         locator_records.append(_record(fields_by_key))
     if not locator_records:
@@ -563,7 +572,9 @@ def parse_hospital_hpt_locator(
 
 
 def parse_hospital_locator_source(
-    locator_payload: bytes, *, cms_hpt_url: str | None,
+    locator_payload: bytes,
+    *,
+    cms_hpt_url: str | None,
 ) -> tuple[HospitalHptLocatorRecord, ...]:
     """Dispatch only the reviewed structured page; other locators stay textual."""
     if cms_hpt_url == HCA_STRUCTURED_LOCATOR_URL:
@@ -579,19 +590,14 @@ def normalized_hospital_location_name(value: str) -> str:
     return " ".join(normalized.split()).casefold()
 
 
-def hospital_mrf_selector(
-    mrf_url: str, *, allow_credentials: bool = False
-) -> str | None:
+def hospital_mrf_selector(mrf_url: str, *, allow_credentials: bool = False) -> str | None:
     """Return one exact queryless MRF identity or fail closed."""
 
     if (
         not mrf_url
         or "#" in mrf_url
         or "\\" in mrf_url
-        or any(
-            character.isspace() or unicodedata.category(character) == "Cc"
-            for character in mrf_url
-        )
+        or any(character.isspace() or unicodedata.category(character) == "Cc" for character in mrf_url)
     ):
         return None
     try:
@@ -601,29 +607,18 @@ def hospital_mrf_selector(
         return None
     scheme = parsed.scheme.lower()
     hostname = (parsed.hostname or "").lower()
-    if (
-        scheme not in {"http", "https"}
-        or not hostname
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
+    if scheme not in {"http", "https"} or not hostname or parsed.username is not None or parsed.password is not None:
         return None
     if parsed.query:
         try:
-            query = parse_qsl(
-                parsed.query, keep_blank_values=True, max_num_fields=64
-            )
+            query = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=64)
         except ValueError:
             return None
         if (
             not allow_credentials
             or ";" in parsed.query
             or not query
-            or any(
-                not key
-                or key.casefold() not in _HOSPITAL_MRF_CREDENTIAL_QUERY_KEYS
-                for key, _value in query
-            )
+            or any(not key or key.casefold() not in _HOSPITAL_MRF_CREDENTIAL_QUERY_KEYS for key, _value in query)
         ):
             return None
     default_port = 443 if scheme == "https" else 80
@@ -635,9 +630,7 @@ def hospital_mrf_selector(
 def _indexes_by_name(values: Iterable[str]) -> dict[str, list[int]]:
     indexes_by_name: dict[str, list[int]] = {}
     for index, value in enumerate(values):
-        indexes_by_name.setdefault(
-            normalized_hospital_location_name(value), []
-        ).append(index)
+        indexes_by_name.setdefault(normalized_hospital_location_name(value), []).append(index)
     return indexes_by_name
 
 
@@ -654,16 +647,12 @@ def _selector_binding(
     selector_indexes = tuple(
         index
         for index, locator_record in enumerate(locator_records)
-        if hospital_mrf_selector(
-            locator_record.mrf_url, allow_credentials=True
-        ) == selector
+        if hospital_mrf_selector(locator_record.mrf_url, allow_credentials=True) == selector
     )
     if not selector_indexes:
         return None, ()
     selector_index_set = set(selector_indexes)
-    named_selector_indexes = tuple(
-        index for index in named_indexes if index in selector_index_set
-    )
+    named_selector_indexes = tuple(index for index in named_indexes if index in selector_index_set)
     selected_index = (named_selector_indexes or selector_indexes)[0]
     return HospitalMrfBinding(
         hospital_id=hospital["hospital_id"],
@@ -673,37 +662,30 @@ def _selector_binding(
 
 
 def match_hospital_hpt_locator(
-    hospitals: Iterable[Mapping[str, str]], cms_hpt_url: str,
+    hospitals: Iterable[Mapping[str, str]],
+    cms_hpt_url: str,
     locator_records: Sequence[HospitalHptLocatorRecord],
 ) -> HospitalHptLocatorMatch:
     """Bind exact names or reviewed exact content selectors."""
-    cohort_hospitals = tuple(hospital for hospital in hospitals
-                             if hospital.get("cms_hpt_url") == cms_hpt_url)
-    record_names = _indexes_by_name(locator_record.location_name
-                                    for locator_record in locator_records)
+    cohort_hospitals = tuple(hospital for hospital in hospitals if hospital.get("cms_hpt_url") == cms_hpt_url)
+    record_names = _indexes_by_name(locator_record.location_name for locator_record in locator_records)
     bindings: list[HospitalMrfBinding] = []
     unmatched_hospital_ids: list[str] = []
     ambiguous_hospital_ids: list[str] = []
     ambiguous_record_indexes: set[int] = set()
     bound_record_indexes: set[int] = set()
     for hospital in cohort_hospitals:
-        indexes = record_names.get(
-            normalized_hospital_location_name(_hospital_locator_name(hospital)), []
-        )
+        indexes = record_names.get(normalized_hospital_location_name(_hospital_locator_name(hospital)), [])
         selector = hospital.get("locator_mrf_url")
         if selector:
-            binding, selector_indexes = _selector_binding(
-                hospital, locator_records, indexes, selector
-            )
+            binding, selector_indexes = _selector_binding(hospital, locator_records, indexes, selector)
             if binding is None:
                 unmatched_hospital_ids.append(hospital["hospital_id"])
             else:
                 bindings.append(binding)
                 bound_record_indexes.update(selector_indexes)
             continue
-        indexes_by_mrf_url = {
-            locator_records[index].mrf_url: index for index in reversed(indexes)
-        }
+        indexes_by_mrf_url = {locator_records[index].mrf_url: index for index in reversed(indexes)}
         if len(indexes_by_mrf_url) == 1:
             record_index = next(iter(indexes_by_mrf_url.values()))
             bindings.append(
@@ -726,8 +708,7 @@ def match_hospital_hpt_locator(
         unmatched_record_indexes=tuple(
             index
             for index in range(len(locator_records))
-            if index not in bound_record_indexes
-            and index not in ambiguous_record_indexes
+            if index not in bound_record_indexes and index not in ambiguous_record_indexes
         ),
         ambiguous_hospital_ids=tuple(ambiguous_hospital_ids),
         ambiguous_record_indexes=tuple(sorted(ambiguous_record_indexes)),

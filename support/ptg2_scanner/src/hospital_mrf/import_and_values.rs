@@ -389,7 +389,14 @@ fn canonical_setting(value: &str, normalize_case: bool) -> io::Result<String> {
 
 fn canonical_methodology(value: &str, normalize_case: bool) -> io::Result<String> {
     let value = if normalize_case {
-        value.trim().to_ascii_lowercase()
+        match value.trim().to_ascii_lowercase().as_str() {
+            "percent of total billed charge"
+            | "percent ot total billed charges"
+            | "percent of billed charges"
+            | "percent of total charges"
+            | "percent of total billed chargers" => "percent of total billed charges".to_owned(),
+            normalized => normalized.to_owned(),
+        }
     } else {
         value.to_owned()
     };

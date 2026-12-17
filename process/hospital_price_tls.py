@@ -13,9 +13,25 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 GODADDY_R1_G2_CROSS_CERT_SHA256 = "7BCB0F2F2D1031A6AF8D61BAA835D2835A3B8BCC26D94A3B048B1655FB81298C"
+GODADDY_G2_INTERMEDIATE_SHA256 = "973A41276FFD01E027A2AAD49E34C37846D3E976FF6A620B6712E33832041AA6"
+SECTIGO_OV_R36_INTERMEDIATE_SHA256 = "6542D176BED50F193C0CE297AE44ECD8A0A86BEC2EDE682769344059B4E78530"
 GODADDY_R1_HOSTS_ENV = "HLTHPRT_HOSPITAL_GODADDY_R1_HOSTS"
 DEFAULT_GODADDY_R1_HOSTS = frozenset({"apps.para-hcfs.com"})
-_CROSS_CERT_PATH = Path(__file__).resolve().parent / "certs" / "godaddy_tls_root_r1_cross_g2.pem"
+_CERTS_DIR = Path(__file__).resolve().parent / "certs"
+_CROSS_CERT_PATH = _CERTS_DIR / "godaddy_tls_root_r1_cross_g2.pem"
+_BRIDGE_CERT_SPECS = (
+    (_CROSS_CERT_PATH, GODADDY_R1_G2_CROSS_CERT_SHA256, "GoDaddy R1-to-G2 cross-certificate"),
+    (
+        _CERTS_DIR / "godaddy_secure_ca_g2.pem",
+        GODADDY_G2_INTERMEDIATE_SHA256,
+        "GoDaddy Secure CA G2 intermediate",
+    ),
+    (
+        _CERTS_DIR / "sectigo_public_server_ov_r36.pem",
+        SECTIGO_OV_R36_INTERMEDIATE_SHA256,
+        "Sectigo Public Server OV R36 intermediate",
+    ),
+)
 _MISSING_ISSUER_VERIFY_CODES = frozenset({19, 20, 21})
 
 
@@ -26,13 +42,16 @@ def _configured_godaddy_r1_hosts() -> frozenset[str]:
     return frozenset(host.strip().lower() for host in re.split(r"[, ]+", raw_value) if host.strip())
 
 
-def _cross_cert_pem() -> str:
-    pem = _CROSS_CERT_PATH.read_text(encoding="ascii")
-    der = ssl.PEM_cert_to_DER_cert(pem)
-    actual_sha256 = hashlib.sha256(der).hexdigest().upper()
-    if actual_sha256 != GODADDY_R1_G2_CROSS_CERT_SHA256:
-        raise RuntimeError("bundled GoDaddy R1-to-G2 cross-certificate digest mismatch")
-    return pem
+def _verified_bridge_cert_pems() -> str:
+    verified_pems: list[str] = []
+    for cert_path, expected_sha256, label in _BRIDGE_CERT_SPECS:
+        pem = cert_path.read_text(encoding="ascii")
+        der = ssl.PEM_cert_to_DER_cert(pem)
+        actual_sha256 = hashlib.sha256(der).hexdigest().upper()
+        if actual_sha256 != expected_sha256:
+            raise RuntimeError(f"bundled {label} digest mismatch")
+        verified_pems.append(pem)
+    return "\n".join(verified_pems)
 
 
 @lru_cache(maxsize=1)
@@ -44,13 +63,13 @@ def hospital_default_ssl_context() -> ssl.SSLContext:
 
 @lru_cache(maxsize=1)
 def hospital_godaddy_r1_ssl_context() -> ssl.SSLContext:
-    """Return a strict context bridging GoDaddy R1 chains to the trusted G2 root."""
+    """Return a strict context with SHA-256-pinned public CA intermediate bridges."""
 
-    pem = _cross_cert_pem()
+    pem_bundle = _verified_bridge_cert_pems()
     context = ssl.create_default_context()
-    # Disable partial-chain trust so the cross-certificate cannot anchor trust on its own.
+    # Disable partial-chain trust so bundled intermediates cannot anchor trust on their own.
     context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
-    context.load_verify_locations(cadata=pem)
+    context.load_verify_locations(cadata=pem_bundle)
     return context
 
 

@@ -18,7 +18,7 @@ from process.hospital_hpt_locator import hospital_mrf_selector
 
 HOSPITAL_HPT_REGISTRY_PATH = Path(__file__).resolve().parents[1] / "specs/hospital_hpt_registry.yaml"
 EXPECTED_HOSPITAL_HPT_REGISTRY_COUNT = 7_366
-EXPECTED_HOSPITAL_HPT_REGISTRY_SHA256 = "fea4240f4ad51d0ccd764825b4710f2508036a8fbd9198a055d3bc4e14548c7f"
+EXPECTED_HOSPITAL_HPT_REGISTRY_SHA256 = "e3921d71366e1fb34ec349f2ec2b65fbb0dcb8655994a799fc74ef323a5ce745"
 MAX_HOSPITAL_HPT_SELECTION = 200
 _DOCUMENT_FIELDS = frozenset({"version", "hospitals"})
 _HOSPITAL_REQUIRED_FIELDS = frozenset({"name", "cms_hpt_url"})
