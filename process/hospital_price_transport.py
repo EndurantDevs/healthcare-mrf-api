@@ -8,6 +8,7 @@ import asyncio
 import datetime as dt
 import socket
 import ssl
+from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -105,9 +106,12 @@ def is_permanent_dns_error(exc: BaseException) -> bool:
 def is_challenge_response(exc: BaseException) -> bool:
     """Return True when an HTTP response carries an explicit anti-bot challenge header."""
 
-    if not isinstance(exc, aiohttp.ClientResponseError):
+    if isinstance(exc, aiohttp.ClientResponseError):
+        headers = exc.headers or {}
+    elif getattr(exc, "status", None) is not None and isinstance(getattr(exc, "headers", None), Mapping):
+        headers = getattr(exc, "headers")
+    else:
         return False
-    headers = exc.headers or {}
     for header_name in _CHALLENGE_HEADERS:
         header_value = str(headers.get(header_name) or "").strip().lower()
         if "challenge" in header_value:
