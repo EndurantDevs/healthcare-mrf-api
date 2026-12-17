@@ -9,28 +9,27 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-
 importer = importlib.import_module("process.provider_directory_fhir")
 
 
 def test_historically_reviewed_sources_keep_distinct_nonempty_campaigns():
-    campaign_ids = list(
-        importer.REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID.values()
-    )
+    campaign_ids = list(importer.REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID.values())
 
     assert all(campaign_ids)
     assert len(campaign_ids) == len(set(campaign_ids))
-    reviewed_rows = [
+    reviewed_rows = importer._reviewed_provider_directory_candidate_seed_rows()
+    promoted_full_rows = [
         row
-        for row in importer._reviewed_provider_directory_candidate_seed_rows()
-        if "provider_directory_candidate_status" in row["metadata_json"]
-    ]
-    assert {
-        row["id"]: row["metadata_json"][
-            importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY
-        ]
         for row in reviewed_rows
-    } == importer.REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID
+        if row["metadata_json"].get("provider_directory_acquisition_enabled") is True
+        and importer.LAST_UPDATED_PARTITION_METADATA_KEY not in row["metadata_json"]
+    ]
+    assert {row["id"] for row in promoted_full_rows} == set(importer.REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID)
+    assert all(
+        "provider_directory_candidate_status" not in row["metadata_json"]
+        and importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY not in row["metadata_json"]
+        for row in reviewed_rows
+    )
 
 
 def test_established_checkpoint_candidate_keeps_legacy_profile_compatibility():
@@ -41,21 +40,17 @@ def test_established_checkpoint_candidate_keeps_legacy_profile_compatibility():
         "canonical_api_base": importer.IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE,
         "metadata_json": {
             "provider_directory_supported_resources": ["Organization"],
-            "provider_directory_fully_enumerable_resources": [
-                "Organization"
-            ],
+            "provider_directory_fully_enumerable_resources": ["Organization"],
         },
     }
+    assert importer._is_artifact_source_verification_profile_present(source_by_field) is False
     assert (
-        importer._is_artifact_source_verification_profile_present(
-            source_by_field
+        importer._pagination_checkpoint_scope_identity(
+            source_by_field,
+            ["source_a"],
         )
-        is False
+        is not None
     )
-    assert importer._pagination_checkpoint_scope_identity(
-        source_by_field,
-        ["source_a"],
-    ) is not None
     dataset = importer._provider_directory_artifact_dataset_from_row(
         {
             "source_id": "source_a",
@@ -75,9 +70,7 @@ def test_established_checkpoint_candidate_keeps_legacy_profile_compatibility():
             "dataset_hash": "a" * 64,
             "resource_count": 1,
             "validated_at": "2026-07-20T00:00:00+00:00",
-            "publication_metadata_json": {
-                "selected_resources": ["Organization"]
-            },
+            "publication_metadata_json": {"selected_resources": ["Organization"]},
         }
     )
 
@@ -91,21 +84,15 @@ def test_established_checkpoint_candidate_keeps_legacy_profile_compatibility():
 def test_established_aetna_checkpoint_scope_hash_is_byte_stable(monkeypatch):
     monkeypatch.delenv(importer.PROVIDER_DIRECTORY_CREDENTIALS_JSON_ENV, raising=False)
     monkeypatch.delenv(importer.PROVIDER_DIRECTORY_CREDENTIALS_FILE_ENV, raising=False)
-    override_token = importer._PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.set(
-        None
-    )
+    override_token = importer._PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.set(None)
     try:
-        source_record = importer._source_row_from_seed(
-            importer._aetna_provider_directory_data_seed_rows()[0]
-        )
+        source_record = importer._source_row_from_seed(importer._aetna_provider_directory_data_seed_rows()[0])
         scope_identity = importer._pagination_checkpoint_scope_identity(
             source_record,
             [source_record["source_id"]],
         )
     finally:
-        importer._PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.reset(
-            override_token
-        )
+        importer._PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.reset(override_token)
 
     assert source_record["source_id"] == "pdfhir_d68a896335981928bdbbb80e"
     assert scope_identity == (
@@ -124,19 +111,11 @@ def _source_record(
         "api_base": importer.IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE,
         "canonical_api_base": importer.IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE,
         "metadata_json": {
-            "provider_directory_candidate_status": (
-                source_status
-            ),
-            importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY: (
-                "campaign-v1"
-            ),
-            importer.PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY: (
-                "candidate_endpoint"
-            ),
+            "provider_directory_candidate_status": (source_status),
+            importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY: ("campaign-v1"),
+            importer.PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY: ("candidate_endpoint"),
             "provider_directory_supported_resources": ["Organization"],
-            "provider_directory_fully_enumerable_resources": [
-                "Organization"
-            ],
+            "provider_directory_fully_enumerable_resources": ["Organization"],
             "provider_directory_acquisition_enabled": True,
             "provider_directory_coverage_mode": "full",
         },
@@ -189,9 +168,7 @@ def _reviewed_scope_hash(source_record: dict[str, object]) -> str:
         pytest.param(
             {
                 "provider_directory_supported_resources": ["Practitioner"],
-                "provider_directory_fully_enumerable_resources": [
-                    "Practitioner"
-                ],
+                "provider_directory_fully_enumerable_resources": ["Practitioner"],
             },
             id="expected-resources",
         ),
@@ -229,21 +206,15 @@ def test_reviewed_twin_scope_binds_operational_metadata(
 def test_reviewed_twin_scope_binds_resource_endpoint_config():
     source_record = _source_record()
     changed_source_record = copy.deepcopy(source_record)
-    changed_source_record["endpoint_organization"] = (
-        "https://replacement.example.test/fhir/Organization"
-    )
+    changed_source_record["endpoint_organization"] = "https://replacement.example.test/fhir/Organization"
 
-    assert _reviewed_scope_hash(changed_source_record) != _reviewed_scope_hash(
-        source_record
-    )
+    assert _reviewed_scope_hash(changed_source_record) != _reviewed_scope_hash(source_record)
 
 
 def test_reviewed_twin_scope_rejects_alias_contract_drift():
     source_a = _source_record("source_a")
     source_b = _source_record("source_b")
-    source_b["metadata_json"]["provider_directory_coverage_mode"] = (
-        "targeted"
-    )
+    source_b["metadata_json"]["provider_directory_coverage_mode"] = "targeted"
 
     with pytest.raises(RuntimeError, match="verification_scope_ambiguous"):
         importer._twin_root_scope_hash(
@@ -255,9 +226,7 @@ def test_reviewed_twin_scope_rejects_alias_contract_drift():
 
 def test_reviewed_twin_scope_binds_credential_descriptor(monkeypatch):
     monkeypatch.delenv(importer.PROVIDER_DIRECTORY_CREDENTIALS_FILE_ENV, raising=False)
-    override_token = importer._PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.set(
-        None
-    )
+    override_token = importer._PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.set(None)
     source_record = _source_record()
     try:
         monkeypatch.delenv(
@@ -267,19 +236,11 @@ def test_reviewed_twin_scope_binds_credential_descriptor(monkeypatch):
         baseline_hash = _reviewed_scope_hash(source_record)
         monkeypatch.setenv(
             importer.PROVIDER_DIRECTORY_CREDENTIALS_JSON_ENV,
-            json.dumps(
-                {
-                    "sources": {
-                        "source_a": {"headers": {"X-Provider-Key": "secret"}}
-                    }
-                }
-            ),
+            json.dumps({"sources": {"source_a": {"headers": {"X-Provider-Key": "secret"}}}}),
         )
         credentialed_hash = _reviewed_scope_hash(source_record)
     finally:
-        importer._PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.reset(
-            override_token
-        )
+        importer._PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.reset(override_token)
 
     assert credentialed_hash != baseline_hash
 
@@ -325,9 +286,7 @@ def _selected_dataset(
                 "selected_resources": ["Organization"],
                 "expected_resources": ["Organization"],
                 importer.TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY: "campaign-v1",
-                importer.TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY: (
-                    verification_scope_hash
-                ),
+                importer.TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY: (verification_scope_hash),
             },
         }
     )
@@ -339,9 +298,7 @@ def _selected_dataset(
 
 def test_promotion_contract_rejects_pending_source_profile():
     with pytest.raises(RuntimeError, match="candidate_status_not_verified"):
-        _selected_dataset(
-            source_status=importer.PROVIDER_DIRECTORY_TWIN_ROOT_PENDING
-        )
+        _selected_dataset(source_status=importer.PROVIDER_DIRECTORY_TWIN_ROOT_PENDING)
 
 
 def _locked_alias_row(source_record: dict[str, object]) -> dict[str, object]:
@@ -406,9 +363,7 @@ def test_cutover_source_contract_rejects_acquisition_config_drift():
     dataset = _selected_dataset()
     fence = importer.ProviderDirectoryArtifactDatasetFence((dataset,))
     changed_source = copy.deepcopy(_source_record())
-    changed_source["canonical_api_base"] = (
-        "https://replacement.example.test/fhir"
-    )
+    changed_source["canonical_api_base"] = "https://replacement.example.test/fhir"
 
     with pytest.raises(
         importer.ProviderDirectoryArtifactBuildStale,
@@ -433,17 +388,10 @@ async def test_reviewed_promotion_expands_and_repoints_full_proven_alias_set(
     monkeypatch.setattr(
         importer.db,
         "all",
-        AsyncMock(
-            return_value=[
-                _locked_alias_row(source_record)
-                for source_record in source_records
-            ]
-        ),
+        AsyncMock(return_value=[_locked_alias_row(source_record) for source_record in source_records]),
     )
 
-    expanded_fence = await importer._expand_reviewed_artifact_promotion_aliases(
-        initial_fence
-    )
+    expanded_fence = await importer._expand_reviewed_artifact_promotion_aliases(initial_fence)
 
     assert expanded_fence.source_ids == ["source_a"]
     assert expanded_fence.locked_source_ids == ["source_a", "source_b"]
@@ -453,17 +401,11 @@ async def test_reviewed_promotion_expands_and_repoints_full_proven_alias_set(
     )
     update_status = AsyncMock(return_value=1)
     monkeypatch.setattr(importer.db, "status", update_status)
-    await importer._cutover_provider_directory_artifact_sources(
-        expanded_fence
-    )
-    assert [
-        call.kwargs["source_id"] for call in update_status.await_args_list
-    ] == ["source_a", "source_b"]
+    await importer._cutover_provider_directory_artifact_sources(expanded_fence)
+    assert [call.kwargs["source_id"] for call in update_status.await_args_list] == ["source_a", "source_b"]
 
     changed_source_b = copy.deepcopy(source_records[1])
-    changed_source_b["metadata_json"][
-        importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY
-    ] = "campaign-v2"
+    changed_source_b["metadata_json"][importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY] = "campaign-v2"
     with pytest.raises(
         importer.ProviderDirectoryArtifactBuildStale,
         match="source_verification_contract_changed",

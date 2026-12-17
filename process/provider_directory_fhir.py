@@ -293,6 +293,8 @@ from process.provider_directory_fhir_root_policy import (
     REVIEWED_ROOT_POLICY_METADATA_KEY,
     REVIEWED_ROOT_POLICY_VERSION,
     ReviewedRootPolicy,
+    ordinary_reviewed_generation_reset_expression,
+    ordinary_reviewed_generation_reset_sql,
     reviewed_root_policy_for_status,
     reviewed_root_policy_from_document,
 )
@@ -1359,10 +1361,10 @@ REVIEWED_PRACTITIONER_ROLE_TIMEOUT_MIN_SECONDS = 300
 REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES = {
     "PractitionerRole": {
         "start": "1900-01-01T00:00:00Z",
-        "end": "2026-08-17T00:00:00Z",
+        "end": "resolved_now",
         "ceiling": 3000,
-        "minimum_width_seconds": 1,
-        "boundary_precision_seconds": 1,
+        "minimum_width_seconds": 0.001,
+        "boundary_precision_seconds": 0.001,
         "page_count": 1000,
         "maximum_pages_per_window": 4,
         "volatile_metadata_paths": [],
@@ -5691,6 +5693,7 @@ def _state_public_provider_directory_override(
             "canonical_api_base": TMHP_PROVIDER_DIRECTORY_BASE,
             "requires_registration": False,
             "auth_type": "none",
+            "last_validated_status": "valid",
             "endpoints": _source_override_endpoint_fields(TMHP_PROVIDER_DIRECTORY_BASE),
             "metadata": {
                 "provider_directory_override": "tmhp_public_providerdirectory",
@@ -36980,105 +36983,18 @@ def _ordinary_partition_generation_reset_expression(
     target_metadata: Any,
     incoming_metadata: Any,
 ) -> Any:
-    """Retire one legacy review profile without changing its transport."""
+    """Retire legacy reviewed twin-root profiles without changing transport."""
 
-    status_key = "provider_directory_candidate_status"
-    campaign_key = PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY
-    expected_partition = literal(
-        json.dumps(
-            {
-                "enabled": True,
-                "resources": REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES,
-            },
-            sort_keys=True,
-        )
-    ).cast(JSONB)
-    protected_keys = (
-        REVIEWED_ROOT_POLICY_METADATA_KEY,
-        REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
-        REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
-    )
-    return and_(
-        target_metadata.op("->>")(literal(status_key)) == literal(PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED),
-        target_metadata.op("->>")(literal(campaign_key)) == literal(LEGACY_REVIEWED_PARTITION_CAMPAIGN_ID),
-        *(
-            metadata.op("->>")(literal("provider_directory_override")) == literal("reviewed_candidate_acquisition")
-            for metadata in (target_metadata, incoming_metadata)
-        ),
-        *(
-            metadata.op("->>")(literal("provider_directory_acquisition_enabled")) == literal("true")
-            for metadata in (target_metadata, incoming_metadata)
-        ),
-        *(
-            metadata.op("->")(literal(LAST_UPDATED_PARTITION_METADATA_KEY)) == expected_partition
-            for metadata in (target_metadata, incoming_metadata)
-        ),
-        *(
-            metadata.op("?")(literal(key)) == literal(False)
-            for metadata, keys in (
-                (target_metadata, protected_keys),
-                (incoming_metadata, (status_key, campaign_key, *protected_keys)),
-            )
-            for key in keys
-        ),
-    )
+    return ordinary_reviewed_generation_reset_expression(sys.modules[__name__], target_metadata, incoming_metadata)
 
 
 def _ordinary_partition_generation_reset_sql(
     target_metadata: str,
     incoming_metadata: str,
 ) -> str:
-    """Render COPY-upsert parity for the ordinary partition reset."""
+    """Render COPY-upsert parity for legacy reviewed twin-root resets."""
 
-    expected_partition = json.dumps(
-        {
-            "enabled": True,
-            "resources": REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES,
-        },
-        sort_keys=True,
-    )
-    expected_partition = _sql_string_literal(expected_partition)
-    protected_keys = (
-        REVIEWED_ROOT_POLICY_METADATA_KEY,
-        REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
-        REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
-    )
-    protected_absence = " AND ".join(
-        f"NOT ({metadata} ? '{key}')"
-        for metadata, keys in (
-            (target_metadata, protected_keys),
-            (
-                incoming_metadata,
-                (
-                    "provider_directory_candidate_status",
-                    PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY,
-                    *protected_keys,
-                ),
-            ),
-        )
-        for key in keys
-    )
-    return " AND ".join(
-        (
-            f"{target_metadata} ->> 'provider_directory_candidate_status' = '{PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED}'",
-            f"{target_metadata} ->> "
-            f"'{PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY}' = "
-            f"'{LEGACY_REVIEWED_PARTITION_CAMPAIGN_ID}'",
-            *(
-                f"{metadata} ->> 'provider_directory_override' = 'reviewed_candidate_acquisition'"
-                for metadata in (target_metadata, incoming_metadata)
-            ),
-            *(
-                f"{metadata} ->> 'provider_directory_acquisition_enabled' = 'true'"
-                for metadata in (target_metadata, incoming_metadata)
-            ),
-            *(
-                f"{metadata} -> '{LAST_UPDATED_PARTITION_METADATA_KEY}' = {expected_partition}::jsonb"
-                for metadata in (target_metadata, incoming_metadata)
-            ),
-            protected_absence,
-        )
-    )
+    return ordinary_reviewed_generation_reset_sql(sys.modules[__name__], target_metadata, incoming_metadata)
 
 
 def _source_generation_metadata_without_state_expression(metadata: Any) -> Any:
@@ -38802,7 +38718,10 @@ def _reviewed_candidate_metadata(candidate: _ReviewedCandidateSeed) -> dict[str,
             }
         )
         if candidate.candidate_status is None:
-            if candidate.last_updated_partition_resources != REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES:
+            if (
+                candidate.last_updated_partition_resources != REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES
+                and candidate.row_id not in REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID
+            ):
                 raise RuntimeError("provider_directory_reviewed_candidate_campaign_missing")
             return metadata
         campaign_id = REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID.get(candidate.row_id)
@@ -38881,7 +38800,6 @@ def _reviewed_provider_directory_candidate_seed_rows(
                 seed_source=CMS_SMA_ENDPOINT_DIRECTORY_SOURCE,
                 resources=state_resources,
                 expected_nonempty_resources=tuple(sorted(IOWA_MEDICAID_EXPECTED_NONEMPTY_RESOURCES)),
-                candidate_status=PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED,
             )
         ),
         _reviewed_candidate_row(
@@ -38894,7 +38812,6 @@ def _reviewed_provider_directory_candidate_seed_rows(
                 seed_source=CMS_SMA_ENDPOINT_DIRECTORY_SOURCE,
                 resources=state_resources,
                 expected_nonempty_resources=tuple(sorted(STATE_EXPECTED_NONEMPTY_RESOURCES)),
-                candidate_status=PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED,
             )
         ),
         _reviewed_candidate_row(
@@ -38906,7 +38823,6 @@ def _reviewed_provider_directory_candidate_seed_rows(
                 source_url="https://wp.sbcounty.gov/dbh/developersapis/",
                 resources=state_resources,
                 expected_nonempty_resources=county_expected_resources,
-                candidate_status=PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED,
             )
         ),
         _reviewed_candidate_row(
@@ -38918,7 +38834,6 @@ def _reviewed_provider_directory_candidate_seed_rows(
                 source_url="https://www.smchealth.org/node/6722",
                 resources=state_resources,
                 expected_nonempty_resources=county_expected_resources,
-                candidate_status=PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED,
             )
         ),
         _reviewed_candidate_row(
@@ -38961,7 +38876,6 @@ def _reviewed_provider_directory_candidate_seed_rows(
                 source_url="https://simpra.healthlx.com/developers",
                 resources=AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES,
                 expected_nonempty_resources=AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES,
-                candidate_status=PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED,
             )
         ),
         _reviewed_candidate_row(

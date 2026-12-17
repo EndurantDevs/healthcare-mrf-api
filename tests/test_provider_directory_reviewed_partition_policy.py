@@ -9,24 +9,21 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-
 importer = importlib.import_module("process.provider_directory_fhir")
 
 EXPECTED_ROLE_PARTITION = {
     "PractitionerRole": {
         "start": "1900-01-01T00:00:00Z",
-        "end": "2026-08-17T00:00:00Z",
+        "end": "resolved_now",
         "ceiling": 3000,
-        "minimum_width_seconds": 1,
-        "boundary_precision_seconds": 1,
+        "minimum_width_seconds": 0.001,
+        "boundary_precision_seconds": 0.001,
         "page_count": 1000,
         "maximum_pages_per_window": 4,
         "volatile_metadata_paths": [],
     }
 }
-EXPECTED_CAMPAIGN = (
-    "provider-directory-reviewed-practitioner-role-partition-2026-08-17-v3"
-)
+EXPECTED_CAMPAIGN = "provider-directory-reviewed-practitioner-role-partition-2026-08-17-v3"
 
 
 def _partitioned_reviewed_seed_row():
@@ -59,10 +56,7 @@ def test_reviewed_role_partition_policy_is_fixed_and_ordinary():
     }
     source_record = _partitioned_source_record()
     assert "provider_directory_candidate_status" not in metadata
-    assert (
-        importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY
-        not in metadata
-    )
+    assert importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY not in metadata
     assert importer.REVIEWED_ROOT_POLICY_METADATA_KEY not in metadata
     assert importer.REVIEWED_SUBSET_ACTIVATION_METADATA_KEY not in metadata
     assert importer.REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2 not in metadata
@@ -114,12 +108,8 @@ def test_reviewed_role_partition_policy_fences_prior_root_scope():
         legacy_source,
         source_ids,
     )
-    current_twin_scope = importer._twin_root_scope_hash(
-        [current_source], EXPECTED_CAMPAIGN, None
-    )
-    legacy_twin_scope = importer._twin_root_scope_hash(
-        [legacy_source], EXPECTED_CAMPAIGN, None
-    )
+    current_twin_scope = importer._twin_root_scope_hash([current_source], EXPECTED_CAMPAIGN, None)
+    legacy_twin_scope = importer._twin_root_scope_hash([legacy_source], EXPECTED_CAMPAIGN, None)
 
     assert legacy_checkpoint is not None
     assert current_scope != legacy_scope
@@ -128,9 +118,7 @@ def test_reviewed_role_partition_policy_fences_prior_root_scope():
         RuntimeError,
         match="provider_directory_endpoint_dataset_verification_scope_mismatch",
     ):
-        importer._twin_root_scope_hash(
-            [current_source], EXPECTED_CAMPAIGN, legacy_checkpoint
-        )
+        importer._twin_root_scope_hash([current_source], EXPECTED_CAMPAIGN, legacy_checkpoint)
 
 
 def test_reviewed_role_partition_policy_fences_prior_campaign_generation():
@@ -140,9 +128,7 @@ def test_reviewed_role_partition_policy_fences_prior_campaign_generation():
     prior_metadata[importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY] = (
         "provider-directory-reviewed-practitioner-role-partition-2026-08-11-v2"
     )
-    prior_role = prior_metadata[importer.LAST_UPDATED_PARTITION_METADATA_KEY][
-        "resources"
-    ]["PractitionerRole"]
+    prior_role = prior_metadata[importer.LAST_UPDATED_PARTITION_METADATA_KEY]["resources"]["PractitionerRole"]
     prior_role["end"] = "2026-08-11T00:00:00Z"
     prior_role["maximum_pages_per_window"] = 3
     source_ids = [current_source["source_id"]]
@@ -157,9 +143,7 @@ def test_reviewed_role_partition_policy_fences_prior_campaign_generation():
         current_source,
         source_ids,
     ) != importer._pagination_checkpoint_scope_identity(prior_source, source_ids)
-    assert importer._twin_root_scope_hash(
-        [current_source], EXPECTED_CAMPAIGN, None
-    ) != importer._twin_root_scope_hash(
+    assert importer._twin_root_scope_hash([current_source], EXPECTED_CAMPAIGN, None) != importer._twin_root_scope_hash(
         [prior_source],
         prior_metadata[importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY],
         None,
@@ -168,9 +152,7 @@ def test_reviewed_role_partition_policy_fences_prior_campaign_generation():
         RuntimeError,
         match="provider_directory_endpoint_dataset_verification_scope_mismatch",
     ):
-        importer._twin_root_scope_hash(
-            [current_source], EXPECTED_CAMPAIGN, prior_checkpoint
-        )
+        importer._twin_root_scope_hash([current_source], EXPECTED_CAMPAIGN, prior_checkpoint)
 
 
 def test_partition_page_limit_uses_only_bound_metadata(
@@ -218,9 +200,9 @@ def test_partition_page_limit_uses_only_bound_metadata(
 @pytest.mark.parametrize("maximum_pages", (True, 0, 3001))
 def test_partition_page_limit_rejects_invalid_metadata(maximum_pages):
     source_record = copy.deepcopy(_partitioned_source_record())
-    source_record["metadata_json"][importer.LAST_UPDATED_PARTITION_METADATA_KEY][
-        "resources"
-    ]["PractitionerRole"]["maximum_pages_per_window"] = maximum_pages
+    source_record["metadata_json"][importer.LAST_UPDATED_PARTITION_METADATA_KEY]["resources"]["PractitionerRole"][
+        "maximum_pages_per_window"
+    ] = maximum_pages
 
     partition_config, error = importer._last_updated_partition_config(
         source_record,
@@ -308,9 +290,7 @@ async def test_persisted_partition_generation_rejects_drift(
         RuntimeError,
         match="reviewed_partition_generation_persistence_mismatch",
     ):
-        await importer._assert_persisted_reviewed_partition_generations(
-            [expected_source]
-        )
+        await importer._assert_persisted_reviewed_partition_generations([expected_source])
 
 
 @pytest.mark.asyncio
@@ -329,9 +309,7 @@ async def test_partition_generation_rejects_protected_expected_metadata(
         RuntimeError,
         match="reviewed_partition_generation_persistence_mismatch",
     ):
-        await importer._assert_persisted_reviewed_partition_generations(
-            [expected_source]
-        )
+        await importer._assert_persisted_reviewed_partition_generations([expected_source])
 
 
 @pytest.mark.asyncio
@@ -339,9 +317,7 @@ async def test_partition_generation_readback_rejects_other_campaigns(
     monkeypatch,
 ):
     source_record = _attached_partition_source_record()
-    source_record["metadata_json"][
-        importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY
-    ] = "other-campaign"
+    source_record["metadata_json"][importer.PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY] = "other-campaign"
     query = AsyncMock(return_value=[copy.deepcopy(source_record)])
     monkeypatch.setattr(importer.db, "all", query)
 
@@ -349,6 +325,4 @@ async def test_partition_generation_readback_rejects_other_campaigns(
         RuntimeError,
         match="reviewed_partition_generation_persistence_mismatch",
     ):
-        await importer._assert_persisted_reviewed_partition_generations(
-            [source_record]
-        )
+        await importer._assert_persisted_reviewed_partition_generations([source_record])
