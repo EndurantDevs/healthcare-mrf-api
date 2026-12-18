@@ -22,6 +22,7 @@ from api.network_provider_only_scope import (
     combined_point_hydration_address_relation_sql,
     custom_shadow_exclusion_sql,
     merge_address_rows_by_location,
+    provider_only_evidence_probe_sql,
     pure_provider_only_npi_probe_sql,
     pure_provider_only_npi_sql,
     resolve_point_provider_only_npis,
@@ -249,11 +250,12 @@ def _initial_po_geo_filters(
         if shadow_predicate:
             po_filters.append(shadow_predicate)
     po_member_sql = None
-    if not po_scope.mixed_network_ids:
-        if provider_search is None:
-            po_filters.append(pure_provider_only_npi_probe_sql(po_scope, npi_expr="a.npi"))
-        else:
-            po_member_sql = pure_provider_only_npi_sql(po_scope)
+    if po_scope.mixed_network_ids:
+        po_filters.append(provider_only_evidence_probe_sql(po_scope, npi_expr="a.npi"))
+    elif provider_search is None:
+        po_filters.append(pure_provider_only_npi_probe_sql(po_scope, npi_expr="a.npi"))
+    else:
+        po_member_sql = pure_provider_only_npi_sql(po_scope)
     return po_filters, po_member_sql
 
 

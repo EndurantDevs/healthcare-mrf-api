@@ -318,7 +318,8 @@ def public_base_address_relation_sql(
     shadow_guard = custom_shadow_exclusion_sql(po_scope, "_po_base")
     inner = (
         f"SELECT {physical_cols} FROM {po_scope.base_relation_sql} _po_base "
-        f"WHERE _po_base.row_origin IN {_PUBLIC_ROW_ORIGINS_SQL}{shadow_guard}"
+        "WHERE _po_base.row_origin <> 'network_custom' "
+        f"AND _po_base.row_origin IN {_PUBLIC_ROW_ORIGINS_SQL}{shadow_guard}"
     )
     normalized = with_optional_address_columns(inner, requested)
     if "canonical_network_ids" not in requested:
@@ -350,6 +351,24 @@ def pure_provider_only_npi_probe_sql(po_scope: NetworkProviderOnlyScope, *, npi_
         "EXISTS ("
         f"SELECT 1 FROM {po_scope.evidence_relation_sql} _po "
         "WHERE _po.network_id = ANY(CAST(:_po_pure_network_ids AS integer[])) "
+        "AND _po.provider_system = 'npi' "
+        f"AND _po.provider_id = lpad(({npi_expr})::text, 10, '0') COLLATE \"C\""
+        ")"
+    )
+
+
+def provider_only_evidence_probe_sql(po_scope: NetworkProviderOnlyScope, *, npi_expr: str = "a.npi") -> str:
+    """Return an O(log N) evidence-PK EXISTS pre-filter spanning pure and mixed selected PO networks."""
+    if po_scope.pure_po_network_ids and po_scope.mixed_network_ids:
+        network_ids_expr = "CAST(:_po_pure_network_ids AS integer[]) || CAST(:_po_mixed_network_ids AS integer[])"
+    elif po_scope.mixed_network_ids:
+        network_ids_expr = "CAST(:_po_mixed_network_ids AS integer[])"
+    else:
+        network_ids_expr = "CAST(:_po_pure_network_ids AS integer[])"
+    return (
+        "EXISTS ("
+        f"SELECT 1 FROM {po_scope.evidence_relation_sql} _po "
+        f"WHERE _po.network_id = ANY({network_ids_expr}) "
         "AND _po.provider_system = 'npi' "
         f"AND _po.provider_id = lpad(({npi_expr})::text, 10, '0') COLLATE \"C\""
         ")"
@@ -439,17 +458,20 @@ def _flat_mixed_office_exists_sql(
     return f"({npi_exists} OR {custom_exists})"
 
 
-def _factored_mixed_custom_office_sql(po_scope: NetworkProviderOnlyScope, schema_sql: str) -> str:
-    """Build optional custom-office UNION arm for factored mixed-network anti-joins."""
+def _factored_mixed_custom_office_arm_sql(
+    po_scope: NetworkProviderOnlyScope, schema_sql: str, pids_cte_name: str
+) -> str:
+    """Build bounded custom-office UNION arm driven by candidate NPIs and PK network_set_dict lookup."""
     custom_rel = po_scope.custom_relation_sql
     if custom_rel is None:
         return ""
     mc_npi = po_scope.effective_npi_expr("_mc")
     return (
         " UNION "
-        f"SELECT DISTINCT lpad({mc_npi}::text, 10, '0') COLLATE \"C\" AS provider_id, "
-        "_cms.network_id "
-        f"FROM {custom_rel} _mc "
+        'SELECT DISTINCT _mp.provider_id COLLATE "C" AS provider_id, '
+        "_cu.network_id "
+        f"FROM {pids_cte_name} _mp "
+        f"JOIN {custom_rel} _mc ON {mc_npi} = _mp.npi "
         f"JOIN ONLY {schema_sql}.provider_location_binding _mb "
         "ON _mb.location_key = _mc.location_key "
         "AND _mb.entity_type = _mc.entity_type "
@@ -458,15 +480,17 @@ def _factored_mixed_custom_office_sql(po_scope: NetworkProviderOnlyScope, schema
         "ON _mco.provider_system = _mb.provider_system "
         "AND _mco.provider_id = _mb.provider_id "
         "AND _mco.location_id = _mb.location_id "
-        "JOIN _po_mixed_sets _cms ON _cms.network_set_id = _mco.network_set_id "
-        f"WHERE {mc_npi} IS NOT NULL "
-        "AND _mc.type IN ('primary','secondary','practice','site')"
+        f"JOIN ONLY {schema_sql}.network_set_dict _cms ON _cms.network_set_id = _mco.network_set_id "
+        "CROSS JOIN LATERAL unnest(_cms.network_ids) AS _cu(network_id) "
+        "WHERE _mc.type IN ('primary','secondary','practice','site') "
+        "AND _cms.network_ids && CAST(:_po_mixed_network_ids AS integer[]) "
+        "AND _cu.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[]))"
     )
 
 
 def _factored_mixed_po_npi_sql(po_scope: NetworkProviderOnlyScope, schema_sql: str) -> str:
     """Build factored set-based mixed-network provider-only subtraction subquery."""
-    custom_has_office = _factored_mixed_custom_office_sql(po_scope, schema_sql)
+    custom_has_office = _factored_mixed_custom_office_arm_sql(po_scope, schema_sql, "_po_mixed_ev_pids")
     return (
         "SELECT _m_res.npi FROM ("
         "WITH _po_mixed_sets AS MATERIALIZED ("
@@ -476,25 +500,24 @@ def _factored_mixed_po_npi_sql(po_scope: NetworkProviderOnlyScope, schema_sql: s
         "WHERE _ms.network_ids && CAST(:_po_mixed_network_ids AS integer[]) "
         "AND _mu.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[]))"
         "), _po_mixed_ev AS MATERIALIZED ("
-        "SELECT DISTINCT _po.network_id, _po.provider_id "
+        "SELECT DISTINCT _po.network_id, _po.provider_id, "
+        f"CASE WHEN _po.provider_id ~ {_NPI_REGEX_SQL} THEN _po.provider_id::bigint END AS npi "
         f"FROM {po_scope.evidence_relation_sql} _po "
         "WHERE _po.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])) "
         "AND _po.provider_system = 'npi' "
         f"AND _po.provider_id ~ {_NPI_REGEX_SQL}"
+        "), _po_mixed_ev_pids AS MATERIALIZED ("
+        "SELECT DISTINCT provider_id, npi FROM _po_mixed_ev WHERE npi IS NOT NULL"
         "), _po_mixed_has_office AS MATERIALIZED ("
         'SELECT DISTINCT _mo.provider_id COLLATE "C" AS provider_id, _ms.network_id '
-        "FROM _po_mixed_sets _ms "
-        "JOIN LATERAL ("
-        "SELECT _m.provider_id "
-        f"FROM ONLY {schema_sql}.network_office_membership _m "
-        "WHERE _m.network_set_id = _ms.network_set_id "
-        "AND _m.provider_system = 'npi' "
-        "OFFSET 0"
-        ") _mo ON TRUE"
+        "FROM _po_mixed_ev_pids _mp "
+        f"JOIN ONLY {schema_sql}.network_office_membership _mo "
+        'ON _mo.provider_system COLLATE "C" = \'npi\' COLLATE "C" '
+        'AND _mo.provider_id COLLATE "C" = _mp.provider_id '
+        "JOIN _po_mixed_sets _ms ON _ms.network_set_id = _mo.network_set_id"
         f"{custom_has_office}"
         ") "
-        "SELECT DISTINCT "
-        f"CASE WHEN _ev.provider_id ~ {_NPI_REGEX_SQL} THEN _ev.provider_id::bigint END AS npi "
+        "SELECT DISTINCT _ev.npi "
         "FROM _po_mixed_ev _ev "
         "LEFT JOIN _po_mixed_has_office _ho "
         "ON _ho.provider_id = _ev.provider_id AND _ho.network_id = _ev.network_id "
@@ -543,36 +566,9 @@ def eligible_provider_only_npi_sql(po_scope: NetworkProviderOnlyScope) -> str:
     return f"SELECT npi FROM (({arms[0]}) UNION ({arms[1]})) _po_union"
 
 
-def _spatial_mixed_custom_office_sql(po_scope: NetworkProviderOnlyScope, schema_sql: str) -> str:
-    """Build optional custom-office UNION arm for spatial-first factored mixed-network checks."""
-    custom_rel = po_scope.custom_relation_sql
-    if custom_rel is None:
-        return ""
-    mc_npi = po_scope.effective_npi_expr("_mc")
-    return (
-        " UNION "
-        f"SELECT DISTINCT lpad({mc_npi}::text, 10, '0') COLLATE \"C\" AS provider_id, "
-        "_cu.network_id "
-        f"FROM {custom_rel} _mc "
-        f"JOIN ONLY {schema_sql}.provider_location_binding _mb "
-        "ON _mb.location_key = _mc.location_key "
-        "AND _mb.entity_type = _mc.entity_type "
-        "AND _mb.entity_id = _mc.entity_id "
-        f"JOIN ONLY {schema_sql}.network_office_membership _mco "
-        "ON _mco.provider_system = _mb.provider_system "
-        "AND _mco.provider_id = _mb.provider_id "
-        "AND _mco.location_id = _mb.location_id "
-        "JOIN _po_spatial_mixed_sets _cms ON _cms.network_set_id = _mco.network_set_id "
-        "CROSS JOIN LATERAL unnest(_cms.network_ids) AS _cu(network_id) "
-        f"WHERE {mc_npi} IS NOT NULL "
-        "AND _mc.type IN ('primary','secondary','practice','site') "
-        "AND _cu.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[]))"
-    )
-
-
 def _spatial_mixed_factored_ctes(po_scope: NetworkProviderOnlyScope, schema_sql: str) -> tuple[list[str], str]:
     """Build factored CTEs and anti-join SELECT arm for spatially narrowed mixed-network NPIs."""
-    custom_has_office = _spatial_mixed_custom_office_sql(po_scope, schema_sql)
+    custom_has_office = _factored_mixed_custom_office_arm_sql(po_scope, schema_sql, "_po_spatial_mixed_pids")
     ctes = [
         "_po_spatial_mixed_sets AS MATERIALIZED ("
         "SELECT network_set_id, network_ids "
@@ -585,7 +581,7 @@ def _spatial_mixed_factored_ctes(po_scope: NetworkProviderOnlyScope, schema_sql:
         "ON _po.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])) "
         "AND _po.provider_system = 'npi' "
         "AND _po.provider_id = _sn.provider_id)",
-        "_po_spatial_mixed_pids AS MATERIALIZED (SELECT DISTINCT provider_id FROM _po_spatial_mixed_ev)",
+        "_po_spatial_mixed_pids AS MATERIALIZED (SELECT DISTINCT provider_id, npi FROM _po_spatial_mixed_ev)",
         "_po_spatial_has_office AS MATERIALIZED ("
         'SELECT DISTINCT _mo.provider_id COLLATE "C" AS provider_id, _mu.network_id '
         "FROM _po_spatial_mixed_pids _mp "
@@ -658,6 +654,26 @@ def spatial_eligible_po_npis_ctes_sql(
     return ",\n".join(ctes)
 
 
+def _po_eligibility_probe_sql(po_scope: NetworkProviderOnlyScope, npi_expr: str) -> str:
+    """Return a point-NPI EXISTS eligibility predicate across pure and mixed selected PO networks."""
+    pid_expr = f"lpad(({npi_expr})::text, 10, '0') COLLATE \"C\""
+    po_probes: list[str] = []
+    if po_scope.pure_po_network_ids:
+        po_probes.append(pure_provider_only_npi_probe_sql(po_scope, npi_expr=npi_expr))
+    if po_scope.mixed_network_ids:
+        office_exists = _mixed_office_exists_sql(po_scope)
+        po_probes.append(
+            "EXISTS ("
+            f"SELECT 1 FROM {po_scope.evidence_relation_sql} _po "
+            "WHERE _po.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])) "
+            "AND _po.provider_system = 'npi' "
+            f"AND _po.provider_id = {pid_expr} "
+            f"AND NOT {office_exists}"
+            ")"
+        )
+    return " OR ".join(po_probes) if po_probes else "FALSE"
+
+
 def combined_point_hydration_address_relation_sql(
     office_lookup_relation_sql: str,
     po_scope: NetworkProviderOnlyScope,
@@ -669,34 +685,7 @@ def combined_point_hydration_address_relation_sql(
     public_base = public_base_address_relation_sql(po_scope)
     po_npi_expr = "COALESCE(_hyd_po.npi, _hyd_po.inferred_npi)" if has_inferred_npi else "_hyd_po.npi"
     off_npi_expr = "COALESCE(_hyd_off.npi, _hyd_off.inferred_npi)" if has_inferred_npi else "_hyd_off.npi"
-    pid_expr = f"lpad(({npi_ref})::text, 10, '0') COLLATE \"C\""
-    po_probes: list[str] = []
-    if po_scope.pure_po_network_ids:
-        po_probes.append(pure_provider_only_npi_probe_sql(po_scope, npi_expr=npi_ref))
-    if po_scope.mixed_network_ids:
-        office_exists = (
-            _factored_mixed_office_exists_sql(
-                po_scope,
-                provider_id_expr="_po.provider_id",
-                network_id_expr="_po.network_id",
-            )
-            if po_scope.is_factored_membership
-            else _flat_mixed_office_exists_sql(
-                po_scope,
-                provider_id_expr="_po.provider_id",
-                network_id_expr="_po.network_id",
-            )
-        )
-        po_probes.append(
-            "EXISTS ("
-            f"SELECT 1 FROM {po_scope.evidence_relation_sql} _po "
-            "WHERE _po.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])) "
-            "AND _po.provider_system = 'npi' "
-            f"AND _po.provider_id = {pid_expr} "
-            f"AND NOT {office_exists}"
-            ")"
-        )
-    po_guard = " OR ".join(po_probes) if po_probes else "FALSE"
+    po_guard = _po_eligibility_probe_sql(po_scope, npi_ref)
     is_single_mixed_only = not po_scope.pure_po_network_ids and len(po_scope.office_network_ids) == 1
     dup_clause = ""
     if not is_single_mixed_only:
@@ -723,12 +712,12 @@ def combined_discovery_address_relation_sql(
     """Build a discovery-only union of explicit office rows and provider-only public base rows.
 
     Explicit office rows always take precedence over public base rows with the same location_key.
-    For a single mixed network, office and eligible provider-only NPIs are already disjoint, so
-    the duplicate probe is skipped.
+    Uses point-NPI EXISTS eligibility probing so state/zip/limit list reads stay bounded without
+    materializing nationwide mixed-network office sets.
     """
     public_base = public_base_address_relation_sql(po_scope)
-    po_npis_sql = eligible_provider_only_npi_sql(po_scope)
     npi_expr = "COALESCE(_disc_po.npi, _disc_po.inferred_npi)" if has_inferred_npi else "_disc_po.npi"
+    po_guard = _po_eligibility_probe_sql(po_scope, npi_expr)
     is_single_mixed_only = not po_scope.pure_po_network_ids and len(po_scope.office_network_ids) == 1
     dup_clause = ""
     if not is_single_mixed_only:
@@ -741,7 +730,7 @@ def combined_discovery_address_relation_sql(
         f"(SELECT * FROM {office_relation_sql} _disc_office "
         "UNION ALL "
         f"SELECT _disc_po.* FROM {public_base} _disc_po "
-        f"WHERE {npi_expr} IN ({po_npis_sql}){dup_clause})"
+        f"WHERE ({po_guard}){dup_clause})"
     )
 
 
