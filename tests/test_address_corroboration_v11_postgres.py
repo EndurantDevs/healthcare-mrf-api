@@ -66,14 +66,17 @@ def _build_pyo3_parity_fixtures() -> tuple[tuple[v11.PyV11ActivePayer, ...], tup
         v11.PyV11ActivePayer("f", "FAM_A1", "FAM_A", 2, p_a, q_a, pos_a, neg_a, 500, ("BB", "AA"), ("BB",)),
         v11.PyV11ActivePayer("f", "FAM_A2", "FAM_A", 1, p_b, q_b, pos_b, neg_b, 500, ("BB", "AA"), ("BB",)),
         v11.PyV11ActivePayer("m", "FAM_A3", "FAM_A", 1, p_b, q_b, pos_b, neg_b, 500, ("BB", "AA"), ("BB",)),
-        v11.PyV11ActivePayer("f", "IND_1", "IND_1", 12, p_a, q_a, pos_a, neg_a, 500, ("BB", "AA"), ("BB", "AA")),
+        v11.PyV11ActivePayer("f", "IND_1", "IND_1", 20, p_a, q_a, pos_a, neg_a, 500, ("BB", "AA"), ("BB", "AA")),
         v11.PyV11ActivePayer("f", "REG_BB", "REG_BB", 1, p_a, q_a, pos_a, neg_a, 500, ("BB",), ("BB",)),
         v11.PyV11ActivePayer("f", "ZERO_INFO", "ZERO_INFO", 1, p_z, q_z, pos_z, neg_z, 500, ("BB",), ("BB",)),
+        v11.PyV11ActivePayer(
+            "f", "TAIL_DUMP", "TAIL_DUMP", 200, p_a, q_a, pos_a, neg_a, 500, ("BB", "AA"), ("BB", "AA")
+        ),
     )
     bldgs = (
         v11.PyV11BuildingInput(True, False, True, False, True, "BB", 0.0, True, False, (0, 1, 3, 4)),
         v11.PyV11BuildingInput(False, False, False, False, True, "BB", 6.0, False, False, (2, 5)),
-        v11.PyV11BuildingInput(False, False, False, False, True, "AA", 95.0, False, True, (0, 3)),
+        v11.PyV11BuildingInput(False, False, False, False, True, "AA", 95.0, False, True, (0, 3, 6)),
     )
     return payers, bldgs
 
@@ -155,10 +158,17 @@ def test_v11_python_oracle_gls_loo_and_validation():
 
 
 def test_v11_pyo3_native_binding_parity():
-    """When ptg2_address_canon exports v11_score_npi_gls_json, verify full PyO3 vs Python parity without fallback."""
+    """Verify full PyO3 vs Python parity without fallback when extension matches SCORING_VERSION."""
     canon_mod = pytest.importorskip("ptg2_address_canon", exc_type=ModuleNotFoundError)
-    if not hasattr(canon_mod, "v11_score_npi_gls_json"):
-        pytest.skip("installed ptg2_address_canon wheel predates v11_score_npi_gls_json")
+    ver_fn = getattr(canon_mod, "address_corroboration_scoring_version", None)
+    if (
+        not hasattr(canon_mod, "v11_score_npi_gls_json")
+        or not callable(ver_fn)
+        or int(ver_fn()) != scoring.SCORING_VERSION
+    ):
+        if os.getenv("HLTHPRT_ADDRESS_CORROBORATION_V11_POSTGRES_REQUIRED") == "1":
+            pytest.fail(f"CI requires ptg2_address_canon matching scoring version {scoring.SCORING_VERSION}")
+        pytest.skip(f"installed ptg2_address_canon wheel predates scoring version {scoring.SCORING_VERSION}")
     payers, bldgs = _build_pyo3_parity_fixtures()
     py_outputs = v11.score_npi_v11_py(
         bldgs, payers, n_doc_bldgs=1, n_pecos_bldgs=0, eff_has_pri_any=True, is_organization=False
@@ -197,6 +207,34 @@ def test_v11_pyo3_native_binding_parity():
     assert py_na[1].guard_logit == pytest.approx(nat_na[1].guard_logit, abs=1e-11)
 
 
+def test_v11_pyo3_native_falls_back_on_stale_extension_version(monkeypatch):
+    """Stale or unversioned native extensions are never invoked; wrapper falls back cleanly to Python."""
+    payers, bldgs = _build_pyo3_parity_fixtures()
+    expected = v11.score_npi_v11_py(
+        bldgs, payers, n_doc_bldgs=1, n_pecos_bldgs=0, eff_has_pri_any=True, is_organization=False
+    )
+
+    def _forbid_stale(_payload: str) -> str:
+        raise AssertionError("stale native scorer must not be invoked")
+
+    for fake_mod in (
+        SimpleNamespace(v11_score_npi_gls_json=_forbid_stale),
+        SimpleNamespace(
+            address_corroboration_scoring_version=lambda: scoring.SCORING_VERSION - 1,
+            v11_score_npi_gls_json=_forbid_stale,
+        ),
+        SimpleNamespace(
+            address_corroboration_scoring_version=lambda: scoring.SCORING_VERSION + 1,
+            v11_score_npi_gls_json=_forbid_stale,
+        ),
+    ):
+        monkeypatch.setattr(v11.importlib, "import_module", lambda _name, mod=fake_mod: mod)
+        got = v11.score_npi_v11_native(
+            bldgs, payers, n_doc_bldgs=1, n_pecos_bldgs=0, eff_has_pri_any=True, is_organization=False
+        )
+        assert got == expected
+
+
 def test_v11_family_based_revocation_blocks_echo_family_flood():
     """100 echo-family clones count as 1 family and cannot revoke a stale primary."""
     fam_map = {f"ECHO_{i}": "ECHO_ROOT" for i in range(100)}
@@ -231,10 +269,12 @@ async def _assert_v11_publish_gates(base_by_field: dict) -> None:
     ]
     for cols, ver_val, peers_val, err_match in (
         ([("channel",), ("parent_key",)], scoring.SCORING_VERSION, {"_family": "ORG:LEGACY_PLAN"}, "scoring_version"),
+        ([("channel",), ("parent_key",)], 11, {"_family": "ORG:LEGACY_PLAN"}, "scoring_version"),
         ([("channel",), ("parent_key",), ("scoring_version",)], scoring.SCORING_VERSION, None, "metadata columns"),
         (full_cols, scoring.SCORING_VERSION, None, "non-empty '_family'"),
         (full_cols, scoring.SCORING_VERSION, {"ORG:OTHER": 0.91}, "non-empty '_family'"),
         (full_cols, scoring.SCORING_VERSION - 1, {"_family": "ORG:LEGACY_PLAN"}, "stale scoring version"),
+        (full_cols, scoring.SCORING_VERSION + 1, {"_family": "ORG:LEGACY_PLAN"}, "unsupported scoring version"),
     ):
         mock_db = SimpleNamespace(all=AsyncMock(return_value=cols), status=AsyncMock())
         with pytest.raises(ValueError, match=err_match):
@@ -243,6 +283,7 @@ async def _assert_v11_publish_gates(base_by_field: dict) -> None:
                 "mrf",
                 [{**base_by_field, "scoring_version": ver_val, "p": 0.75, "q": 0.2, "high_rho_peers": peers_val}],
             )
+        mock_db.status.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -514,13 +555,58 @@ _V11_SPOTLIGHT_OFFICES: tuple[tuple, ...] = (
 )
 
 
+def _append_v12_fanout_spotlights(offices: list[tuple], overlay_entries: list[tuple]) -> None:
+    """Append high-fan-out spotlights 9107 (20-office power branch) and 9109 (40-office 25/L tail)."""
+    for idx in range(1, 21):
+        street = f"{500 + idx} Multi Clinic Rd"
+        addr_id = _uuid(910700 + idx)
+        offices.append(
+            (
+                f"sp-9107-c{idx:02d}",
+                9107,
+                "individual",
+                street,
+                "02001",
+                addr_id,
+                "primary" if idx == 1 else "practice",
+                1 if idx == 1 else 0,
+                date(2025, 1, 1) if idx == 1 else None,
+                "BB",
+                40.40 + 0.001 * idx,
+                -73.50 - 0.001 * idx,
+            )
+        )
+        for sid in ("s_big", "s_ind1", "s_ind2", "s_reg"):
+            overlay_entries.append((9107, street, "02001", sid, addr_id))
+    for idx in range(1, 41):
+        street = f"{700 + idx} Spray Roster Ave"
+        addr_id = _uuid(910900 + idx)
+        offices.append(
+            (
+                f"sp-9109-d{idx:02d}",
+                9109,
+                "individual",
+                street,
+                "02001",
+                addr_id,
+                "practice",
+                0,
+                None,
+                "BB",
+                40.45 + 0.0005 * idx,
+                -73.55 - 0.0005 * idx,
+            )
+        )
+        overlay_entries.append((9109, street, "02001", "s_big", addr_id))
+
+
 def _append_v11_spotlight_rows(
     offices: list[tuple],
     overlay_entries: list[tuple],
     mrf_entries: list[tuple],
     npi_dates: list[tuple],
 ) -> None:
-    """Append spotlight NPIs 9101..9104 exercising family revocation, suite dampening, subset clones, and multi-site."""
+    """Append spotlight NPIs 9101..9109 exercising revocation, suite dampening, subset clones, and fan-out tail."""
     offices.extend(_V11_SPOTLIGHT_OFFICES)
     for sid in ("s_ind1", "s_ind2", "s_reg"):
         overlay_entries.append((9101, "20 New Rd", "02001", sid, _uuid(91012)))
@@ -535,6 +621,7 @@ def _append_v11_spotlight_rows(
         overlay_entries.append((9104, "410 Clinic Ave", "02001", sid, _uuid(91042)))
     overlay_entries.append((9104, "410 Clinic Ave", "02001", "s_zero", _uuid(91042)))
     mrf_entries.append((9104, "410 Clinic Ave", "02001", "mrf-1", "Market Plan One", _uuid(91042)))
+    _append_v12_fanout_spotlights(offices, overlay_entries)
     npi_dates.extend([(9101, date(2020, 1, 1), None), (9102, date(2020, 1, 1), None)])
 
 
@@ -569,12 +656,12 @@ async def _seed_v11_parity_schema(pg_conn, schema: str) -> None:
     )
     await pg_conn.executemany(
         f"INSERT INTO {schema}.affected_npis VALUES ($1)",
-        [(9101,), (9102,), (9103,), (9104,)],
+        [(9101,), (9102,), (9103,), (9104,), (9107,), (9109,)],
     )
 
 
 def _assert_v11_spotlight_contracts(rust_by_key: dict) -> None:
-    """Assert behavioral contracts on V11 spotlight NPIs 9101..9104."""
+    """Assert behavioral contracts on spotlight NPIs 9101..9109."""
     rev_logits = json.loads(rust_by_key["sp-9101-aa"]["payer_positive_logits"])
     assert type(rev_logits.get("_anchored")) is int and rev_logits["_anchored"] == 0
     assert rust_by_key["sp-9101-aa"]["confidence_score"] < 45
@@ -589,6 +676,10 @@ def _assert_v11_spotlight_contracts(rust_by_key: dict) -> None:
     assert "HOST:big.example.org" in sole_logits
     assert rust_by_key["sp-9104-p1"]["confidence_score"] >= 45
     assert rust_by_key["sp-9104-p2"]["confidence_score"] >= 45
+    assert rust_by_key["sp-9107-c01"]["confidence_score"] >= 45
+    assert rust_by_key["sp-9107-c20"]["confidence_score"] >= 45
+    assert rust_by_key["sp-9109-d01"]["confidence_score"] < 45
+    assert rust_by_key["sp-9109-d40"]["confidence_score"] < 45
 
 
 def _assert_v11_row_parity(rust_by_key: dict, other_by_key: dict, other_label: str) -> None:
@@ -740,7 +831,7 @@ async def test_v11_rust_sql_partial_and_loo_consumer_exact_parity_postgres(monke
     try:
         await _seed_v11_parity_schema(pg_conn, schema)
         stats_entries = await _run_v11_tri_engine_builds(monkeypatch, native, writer, schema)
-        assert all(entry["scoring_version"] == 11 for entry in stats_entries)
+        assert all(entry["scoring_version"] == scoring.SCORING_VERSION for entry in stats_entries)
         stat_by_key = {(entry["channel"], entry["parent_key"]): entry for entry in stats_entries}
         assert stat_by_key[("f", "HOST:sub.example.org")]["canonical_parent_key"] == "HOST:big.example.org"
         assert stat_by_key[("f", "HOST:zero.example.org")]["llr_pos"] == 0.0

@@ -25,7 +25,7 @@ use ptg2_scanner::address_canon::{parse_street_and_unit_norm, ADDRESS_CANON_RULE
 use ptg2_scanner::address_corroboration::{
     alias_normalize_compat_sig, build_complete_link_echo_families_with_stats,
     cluster_clone_sources, compat_signatures_compatible, finalize_row_score,
-    fit_dawid_skene_em_v11, haversine_miles, is_mailbox_canonical, is_mailbox_lines,
+    fit_dawid_skene_em_v12, haversine_miles, is_mailbox_canonical, is_mailbox_lines,
     is_organization_subtype, normalize_building_key_and_compat_with_line2,
     normalize_payer_parent_key, parse_subpremise_parts, per_npi_fanout_credit,
     select_distance_anchors_v10, should_skip_regional_silence, street_office_key,
@@ -1006,6 +1006,7 @@ fn resolve_sample_sites(
                 entry.has_doc |= meta.has_doc;
                 entry.has_pri |= meta.has_pri;
                 entry.has_pecos |= meta.has_pecos;
+                entry.is_org |= meta.is_org;
                 entry.state = entry.state.max(meta.state);
             }
         }
@@ -1426,6 +1427,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             has_doc: is_cms_doc,
                             has_pri: is_primary,
                             has_pecos: is_pecos_ffs,
+                            is_org,
                             state,
                         },
                     ));
@@ -1965,6 +1967,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 m_by_b.entry(bh).or_default().push(pid);
             }
         }
+        let is_org = bmap.values().any(|m| m.is_org);
         let has_doc_any = bmap.values().any(|m| m.has_doc);
         let has_pri_any = bmap.values().any(|m| m.has_pri);
         let mut bldg_hashes: Vec<u64> = bmap.keys().copied().collect();
@@ -1982,6 +1985,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             bldgs.push(EmBuildingSample {
                 has_doc: meta.has_doc,
                 has_pri: meta.has_pri,
+                state: meta.state,
                 fhir_parents: fp,
                 mrf_only_parents: mp,
             });
@@ -1992,6 +1996,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut mrf_only_counts: Vec<(u16, u32)> = m_cnt.into_iter().collect();
             mrf_only_counts.sort_unstable();
             em_samples.push(EmNpiSample {
+                is_org,
                 has_doc_any,
                 has_pri_any,
                 fhir_counts,
@@ -2000,17 +2005,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     }
-    let em: EmModel = quantize_em_model(fit_dawid_skene_em_v11(
+    let em: EmModel = quantize_em_model(fit_dawid_skene_em_v12(
         &em_samples,
         &sample_f_avg,
         &sample_m_avg,
         &family_of,
+        &covered_states_map,
         args.em_iters,
     ));
     let default_fhir_rel = quantize_reliability_for_storage(SourceReliability::default_fhir());
     let default_mrf_rel = quantize_reliability_for_storage(SourceReliability::default_mrf());
     eprintln!(
-        "[{:.1}s] fit V11 GLS-tempered EM ({} iters, {} sample NPIs, {} clone merges, {} echo edges)",
+        "[{:.1}s] fit V12 GLS-tempered EM ({} iters, {} sample NPIs, {} clone merges, {} echo edges)",
         t0.elapsed().as_secs_f64(),
         args.em_iters,
         em_samples.len(),

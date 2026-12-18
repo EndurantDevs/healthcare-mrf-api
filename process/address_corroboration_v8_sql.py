@@ -16,7 +16,10 @@ V8_PECOS_SOURCE_BIT = 16
 V8_W_PECOS_FFS = 0.90
 V8_W_PECOS_FFS_CO_BONUS = 0.20
 V8_PECOS_FANOUT_EXP = 0.25
-V8_EXTREME_FANOUT_FREE_LOCS = 10
+V8_EXTREME_FANOUT_FREE_LOCS = 15
+V8_EXTREME_FANOUT_EXP = 0.25
+V8_EXTREME_FANOUT_TAIL_CAP_LOCS = 25
+SCORING_VERSION = 12
 V8_SECONDARY_EXACT_ESCAPE_MIN_PAYERS = v9.SECONDARY_EXACT_ESCAPE_MIN_PAYERS
 V8_EXACT_OFFICE_ESCAPE_MIN_PAYERS = 3
 V8_EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD = 95
@@ -48,7 +51,7 @@ class V8ScoreConstants:
     nppes_bit: int
     cms_bit: int
     recent_months: int
-    scoring_version: int = 11
+    scoring_version: int = SCORING_VERSION
     recent_cutoff_iso: str | None = None
     stale_primary_cutoff_iso: str | None = None
     default_f_p: float = 0.70
@@ -153,9 +156,14 @@ def source_stats_v8_sql(
 
 def _fanout_mult_sql(n_locs_expr: str) -> str:
     free = V8_EXTREME_FANOUT_FREE_LOCS
+    exp = V8_EXTREME_FANOUT_EXP
+    tail_cap = V8_EXTREME_FANOUT_TAIL_CAP_LOCS
     return (
         f"CASE WHEN COALESCE(na_org.is_org, false) OR {n_locs_expr} <= {free} "
-        f"THEN 1.0::double precision ELSE sqrt({free}.0::double precision / {n_locs_expr}::double precision) END"
+        f"THEN 1.0::double precision "
+        f"ELSE LEAST("
+        f"power({free}.0::double precision / {n_locs_expr}::double precision, {exp}::double precision), "
+        f"{tail_cap}.0::double precision / {n_locs_expr}::double precision) END"
     )
 
 
@@ -478,7 +486,7 @@ def fhir_weighting_ctes_sql(
     *,
     has_v8_stats_columns: bool,
     has_version_column: bool = False,
-    scoring_version: int = 11,
+    scoring_version: int = SCORING_VERSION,
     source_stats_relation: str | None = None,
 ) -> str:
     """Build cross-channel echo-family map, FHIR pairing, and weighted per-site evidence CTEs."""

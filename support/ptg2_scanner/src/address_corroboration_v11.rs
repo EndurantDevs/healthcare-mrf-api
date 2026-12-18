@@ -1026,7 +1026,7 @@ mod tests {
                 channel: b'f',
                 parent_id: 3,
                 family_id: 3,
-                n_locs: 12,
+                n_locs: 20,
                 rel: rel_a,
                 is_informative: true,
             },
@@ -1306,6 +1306,7 @@ mod tests {
                 c_noisy.push((0, s0_cnt));
             }
             samples_clean.push(EmNpiSample {
+                is_org: false,
                 has_doc_any: true,
                 has_pri_any: true,
                 fhir_counts: c_clean,
@@ -1314,12 +1315,14 @@ mod tests {
                     EmBuildingSample {
                         has_doc: true,
                         has_pri: true,
+                        state: *b"BB",
                         fhir_parents: f0.clone(),
                         mrf_only_parents: vec![],
                     },
                     EmBuildingSample {
                         has_doc: false,
                         has_pri: false,
+                        state: *b"BB",
                         fhir_parents: f1.clone(),
                         mrf_only_parents: vec![],
                     },
@@ -1343,6 +1346,7 @@ mod tests {
                 }
             }
             samples_noisy.push(EmNpiSample {
+                is_org: false,
                 has_doc_any: true,
                 has_pri_any: true,
                 fhir_counts: c_noisy,
@@ -1351,12 +1355,14 @@ mod tests {
                     EmBuildingSample {
                         has_doc: true,
                         has_pri: true,
+                        state: *b"BB",
                         fhir_parents: nf0,
                         mrf_only_parents: vec![],
                     },
                     EmBuildingSample {
                         has_doc: false,
                         has_pri: false,
+                        state: *b"BB",
                         fhir_parents: nf1,
                         mrf_only_parents: vec![],
                     },
@@ -1386,6 +1392,340 @@ mod tests {
             r_clean.llr_pos,
             r_noisy.llr_pos
         );
+    }
+
+    #[test]
+    fn v12_em_avoids_double_attenuation_and_applies_eb_q_prior_and_regional_coverage() {
+        use crate::address_corroboration::{fit_dawid_skene_em_v12, EmBuildingSample, EmNpiSample};
+        // 1. Multi-payer unanchored + anchored sample: fitted sensitivities remain calibrated
+        //    instead of collapsing under double-attenuation.
+        let mut samples = Vec::new();
+        let mut global_f: HashMap<u16, (f64, u64)> = HashMap::new();
+        for pid in 0..5u16 {
+            global_f.insert(pid, (1.5, 400));
+        }
+        // pid 5: accurate high-avg-locs multi-clinic feed (avg_locs=6.0 -> legacy hard q_floor=0.44).
+        global_f.insert(5, (6.0, 400));
+        // pid 6: noisy high-avg-locs feed (lists noise buildings more often than true buildings).
+        global_f.insert(6, (6.0, 400));
+        // pid 7: regional AA-only payer (n_npis=500) observed on AA+BB two-state providers.
+        global_f.insert(7, (1.2, 500));
+
+        for i in 0..200u64 {
+            let anchored = i < 40;
+            let mut b0_f = Vec::new();
+            let mut b1_f = Vec::new();
+            let mut b2_f = Vec::new();
+            let mut f_cnt: Vec<(u16, u32)> = Vec::new();
+            for pid in 0..5u16 {
+                let on_true = (i + u64::from(pid)) % 10 != 0; // 90% sensitivity
+                let on_noise = (i + u64::from(pid)) % 20 == 0; // 5% false positive
+                let on_other = (i + u64::from(pid)) % 5 != 0; // 80% on second active state
+                let mut c = 0u32;
+                if on_true {
+                    b0_f.push(pid);
+                    c += 1;
+                }
+                if on_noise {
+                    b1_f.push(pid);
+                    c += 1;
+                }
+                if on_other {
+                    b2_f.push(pid);
+                    c += 1;
+                }
+                if c > 0 {
+                    f_cnt.push((pid, c));
+                }
+            }
+            // pid 5 accurately lists both active sites (b0, b2) and rarely lists noise (b1).
+            b0_f.push(5);
+            b2_f.push(5);
+            let mut c5 = 2u32;
+            if i % 10 == 0 {
+                b1_f.push(5);
+                c5 += 1;
+            }
+            f_cnt.push((5, c5));
+            // pid 6 mostly lists noise (b1) and rarely lists true sites.
+            let mut c6 = 0u32;
+            if i % 5 == 0 {
+                b0_f.push(6);
+                c6 += 1;
+            }
+            if i % 5 < 3 {
+                b1_f.push(6);
+                c6 += 1;
+            }
+            if c6 > 0 {
+                f_cnt.push((6, c6));
+            }
+            // pid 7 is regional AA-only: lists AA true site b0 on 90% of NPIs, never lists BB site b2.
+            let mut c7 = 0u32;
+            if i % 10 != 0 {
+                b0_f.push(7);
+                c7 += 1;
+            }
+            if i % 20 == 0 {
+                b1_f.push(7);
+                c7 += 1;
+            }
+            if c7 > 0 {
+                f_cnt.push((7, c7));
+            }
+
+            samples.push(EmNpiSample {
+                is_org: false,
+                has_doc_any: anchored,
+                has_pri_any: anchored,
+                fhir_counts: f_cnt,
+                mrf_only_counts: vec![],
+                buildings: vec![
+                    EmBuildingSample {
+                        has_doc: anchored,
+                        has_pri: anchored,
+                        state: *b"AA",
+                        fhir_parents: b0_f,
+                        mrf_only_parents: vec![],
+                    },
+                    EmBuildingSample {
+                        has_doc: false,
+                        has_pri: false,
+                        state: *b"AA",
+                        fhir_parents: b1_f,
+                        mrf_only_parents: vec![],
+                    },
+                    EmBuildingSample {
+                        has_doc: false,
+                        has_pri: false,
+                        state: *b"BB",
+                        fhir_parents: b2_f,
+                        mrf_only_parents: vec![],
+                    },
+                ],
+            });
+        }
+        let mut cov_states: HashMap<(u8, u16), Vec<[u8; 2]>> = HashMap::new();
+        cov_states.insert((b'f', 7), vec![*b"AA"]);
+        let fam_empty = HashMap::new();
+
+        let m_cov = fit_dawid_skene_em_v12(
+            &samples,
+            &global_f,
+            &HashMap::new(),
+            &fam_empty,
+            &cov_states,
+            10,
+        );
+        let m_nocov = fit_dawid_skene_em_v12(
+            &samples,
+            &global_f,
+            &HashMap::new(),
+            &fam_empty,
+            &HashMap::new(),
+            10,
+        );
+        // Core payers keep high calibrated sensitivity and meaningful absence LLR.
+        for pid in 0..5u16 {
+            let r = m_cov.fhir[&pid];
+            assert!(r.p >= 0.75, "pid {pid} collapsed p={}", r.p);
+            assert!(r.llr_neg <= -0.50, "pid {pid} weak llr_neg={}", r.llr_neg);
+        }
+        // The 30-observation EB prior rescues accurate high-avg-locs feed (pid 5) well below the
+        // legacy hard floor 0.44, while genuinely noisy high-avg-locs feed (pid 6) stays zero-info.
+        let r_multi = m_cov.fhir[&5];
+        assert!(
+            r_multi.q < 0.25 && r_multi.llr_pos > 1.0,
+            "accurate multi-clinic feed pinned: p={}, q={}, lp={}",
+            r_multi.p,
+            r_multi.q,
+            r_multi.llr_pos
+        );
+        let r_noisy = m_cov.fhir[&6];
+        assert_eq!(
+            r_noisy.llr_pos, 0.0,
+            "noisy multi-clinic feed leaked positive weight: p={}, q={}",
+            r_noisy.p, r_noisy.q
+        );
+        // Regional AA-only payer (pid 7) is NOT penalized for silence on BB buildings when
+        // covered_states is supplied, so its fitted sensitivity is markedly higher than without cov.
+        let r_reg_cov = m_cov.fhir[&7];
+        let r_reg_nocov = m_nocov.fhir[&7];
+        assert!(
+            r_reg_cov.p > r_reg_nocov.p + 0.20 && r_reg_cov.p >= 0.75,
+            "regional coverage alignment did not protect AA-only payer: cov p={} vs nocov p={}",
+            r_reg_cov.p,
+            r_reg_nocov.p
+        );
+    }
+
+    #[test]
+    fn v12_em_respects_is_org_fanout_exemption() {
+        use crate::address_corroboration::{fit_dawid_skene_em_v12, EmBuildingSample, EmNpiSample};
+        let mut global_f: HashMap<u16, (f64, u64)> = HashMap::new();
+        for pid in 0..3u16 {
+            global_f.insert(pid, (2.0, 200));
+        }
+        global_f.insert(3, (2.0, 200));
+        let build_samples = |is_org: bool| {
+            let mut out = Vec::new();
+            // 150 anchored 2-building NPIs establish clean baseline p > q for sources 0, 1, 2.
+            for n in 0..150usize {
+                let mut f_true = Vec::new();
+                let mut f_cnt = Vec::new();
+                for pid in 0..3u16 {
+                    if (n + usize::from(pid)) % 10 != 0 {
+                        f_true.push(pid);
+                        f_cnt.push((pid, 1));
+                    }
+                }
+                f_cnt.push((3, 1));
+                out.push(EmNpiSample {
+                    is_org: false,
+                    has_doc_any: true,
+                    has_pri_any: true,
+                    fhir_counts: f_cnt,
+                    mrf_only_counts: vec![],
+                    buildings: vec![
+                        EmBuildingSample {
+                            has_doc: true,
+                            has_pri: true,
+                            state: *b"AA",
+                            fhir_parents: f_true,
+                            mrf_only_parents: vec![],
+                        },
+                        EmBuildingSample {
+                            has_doc: false,
+                            has_pri: false,
+                            state: *b"AA",
+                            fhir_parents: vec![3],
+                            mrf_only_parents: vec![],
+                        },
+                    ],
+                });
+            }
+            // 10 unanchored 60-building high-fanout entities: org exemption keeps full 1.0 credit
+            // vs individual 25/60 bounded tail on non-clone coverage + 6 retained decoy buildings.
+            for n in 0..10usize {
+                let mut bldgs = Vec::new();
+                let mut counts = [0u32; 4];
+                for j in 0..60usize {
+                    let mut fp = Vec::new();
+                    for pid in 0..3u16 {
+                        if (j + n + usize::from(pid) * 3) % 10 != 0 {
+                            fp.push(pid);
+                            counts[usize::from(pid)] += 1;
+                        }
+                    }
+                    if fp.is_empty() {
+                        fp.push(0);
+                        counts[0] += 1;
+                    }
+                    bldgs.push(EmBuildingSample {
+                        has_doc: false,
+                        has_pri: false,
+                        state: *b"AA",
+                        fhir_parents: fp,
+                        mrf_only_parents: vec![],
+                    });
+                }
+                for _ in 0..6 {
+                    counts[3] += 1;
+                    bldgs.push(EmBuildingSample {
+                        has_doc: false,
+                        has_pri: false,
+                        state: *b"AA",
+                        fhir_parents: vec![3],
+                        mrf_only_parents: vec![],
+                    });
+                }
+                let f_cnt: Vec<(u16, u32)> = counts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pid, &c)| (c > 0).then_some((pid as u16, c)))
+                    .collect();
+                out.push(EmNpiSample {
+                    is_org,
+                    has_doc_any: false,
+                    has_pri_any: false,
+                    fhir_counts: f_cnt,
+                    mrf_only_counts: vec![],
+                    buildings: bldgs,
+                });
+            }
+            out
+        };
+        let m_org = fit_dawid_skene_em_v12(
+            &build_samples(true),
+            &global_f,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            10,
+        );
+        let m_ind = fit_dawid_skene_em_v12(
+            &build_samples(false),
+            &global_f,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            10,
+        );
+        assert!(
+            m_org.fhir[&0].llr_pos > m_ind.fhir[&0].llr_pos + 0.08
+                && m_org.fhir[&0].q < m_ind.fhir[&0].q - 0.05,
+            "expected is_org exemption to preserve markedly stronger EM calibration on 60-site orgs: org=(p={},q={},lp={}) vs ind=(p={},q={},lp={})",
+            m_org.fhir[&0].p,
+            m_org.fhir[&0].q,
+            m_org.fhir[&0].llr_pos,
+            m_ind.fhir[&0].p,
+            m_ind.fhir[&0].q,
+            m_ind.fhir[&0].llr_pos
+        );
+    }
+
+    #[test]
+    fn v12_bounded_fanout_tail_blocks_200_office_single_payer_dump_and_exempts_orgs() {
+        let rel_high = mk_rel(0.90, 0.05);
+        let rel_mid = mk_rel(0.80, 0.10);
+        for rel in [rel_mid, rel_high] {
+            let active = vec![V11ActivePayer {
+                channel: b'f',
+                parent_id: 0,
+                family_id: 0,
+                n_locs: 200,
+                rel,
+                is_informative: true,
+            }];
+            let bldgs: Vec<V11BuildingInput> = (0..200)
+                .map(|_| V11BuildingInput {
+                    has_cms_doctors: false,
+                    has_pecos_ffs: false,
+                    eff_has_nppes_primary: false,
+                    has_recent_nppes_primary: false,
+                    has_street_row: true,
+                    state: *b"AA",
+                    distance_to_anchor_miles: None,
+                    is_distance_anchor: false,
+                    moved_out_of_state: false,
+                    present_payer_indices: vec![0],
+                })
+                .collect();
+            let ind_out = score_npi_v11(&bldgs, &active, 0, 0, false, false, |_, _, _| false);
+            let org_out = score_npi_v11(&bldgs, &active, 0, 0, false, true, |_, _, _| false);
+            assert!(
+                ind_out
+                    .iter()
+                    .all(|o| score_from_logit(o.pre_suite_logit) < 45),
+                "200-office single-payer dump leaked >=45 for individual: {}",
+                score_from_logit(ind_out[0].pre_suite_logit)
+            );
+            assert!(
+                score_from_logit(org_out[0].pre_suite_logit) >= 45,
+                "organization exemption failed on 200-office roster: {}",
+                score_from_logit(org_out[0].pre_suite_logit)
+            );
+        }
     }
 
     #[test]

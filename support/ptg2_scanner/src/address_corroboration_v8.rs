@@ -13,6 +13,7 @@ pub struct SampleAnchorMeta {
     pub has_doc: bool,
     pub has_pri: bool,
     pub has_pecos: bool,
+    pub is_org: bool,
     pub state: [u8; 2],
 }
 

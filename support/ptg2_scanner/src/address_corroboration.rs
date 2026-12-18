@@ -17,7 +17,7 @@ pub use crate::address_corroboration_sites::{
     site_key_for_resolved_sig, subpremise_conflicts, subtract_calendar_months, SubpremiseParts,
 };
 
-pub const SCORING_VERSION: u32 = 11;
+pub const SCORING_VERSION: u32 = 12;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
@@ -26,10 +26,13 @@ pub const DEFAULT_STRICT_THRESHOLD: i16 = 85;
 pub const SECONDARY_EXACT_ESCAPE_MIN_PAYERS: u32 = 2;
 pub const EXACT_OFFICE_ESCAPE_MIN_PAYERS: u32 = 3;
 pub const EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD: i16 = 95;
-pub const EXTREME_FANOUT_FREE_LOCS: u32 = 10;
-pub const EXTREME_FANOUT_EXP: f64 = 0.50;
+pub const EXTREME_FANOUT_FREE_LOCS: u32 = 15;
+pub const EXTREME_FANOUT_EXP: f64 = 0.25;
+pub const EXTREME_FANOUT_TAIL_CAP_LOCS: u32 = 25;
 pub const ABSENCE_SENSITIVITY_CAP: f64 = 0.80;
 pub const ABSENCE_LLR_TEMPER: f64 = 0.85;
+pub const EM_Q_PRIOR_MIN: f64 = 0.20;
+pub const EM_Q_PRIOR_STRENGTH: f64 = 30.0;
 pub const REGIONAL_SILENCE_MIN_REL_PENETRATION: f64 = 0.20;
 pub const REGIONAL_SILENCE_MIN_NPIS: u64 = 100;
 
@@ -416,7 +419,10 @@ pub fn extreme_fanout_multiplier(n_locs: u32, is_organization: bool) -> f64 {
     if is_organization || n_locs <= EXTREME_FANOUT_FREE_LOCS {
         1.0
     } else {
-        (EXTREME_FANOUT_FREE_LOCS as f64 / n_locs as f64).powf(EXTREME_FANOUT_EXP)
+        let nl = n_locs as f64;
+        (EXTREME_FANOUT_FREE_LOCS as f64 / nl)
+            .powf(EXTREME_FANOUT_EXP)
+            .min(EXTREME_FANOUT_TAIL_CAP_LOCS as f64 / nl)
     }
 }
 
@@ -519,6 +525,7 @@ impl SourceReliability {
 
 #[derive(Debug, Clone)]
 pub struct EmNpiSample {
+    pub is_org: bool,
     pub has_doc_any: bool,
     pub has_pri_any: bool,
     pub fhir_counts: Vec<(u16, u32)>,     // (parent_id, n_locs)
@@ -530,6 +537,7 @@ pub struct EmNpiSample {
 pub struct EmBuildingSample {
     pub has_doc: bool,
     pub has_pri: bool,
+    pub state: [u8; 2],
     pub fhir_parents: Vec<u16>,
     pub mrf_only_parents: Vec<u16>,
 }
@@ -560,12 +568,7 @@ pub fn fit_dawid_skene_em(
     )
 }
 
-/// V11 Two-Level GLS-tempered Dawid-Skene EM with pure anchor-seeded `z0` initialization.
-///
-/// Pure anchor seeding (`0.90 / 0.72 / 0.15`) makes initialization invariant to
-/// arbitrary echo-family floods, and tempering every E-step with exact Two-Level
-/// GLS weights `u_j = 1 / (d_{c(j)} * (1 + rho0 * H))` prevents correlated
-/// payer directories from collapsing fitted `(p, q)` as `K` grows.
+/// Convenience wrapper around [`fit_dawid_skene_em_v12`] with an empty regional coverage map.
 pub fn fit_dawid_skene_em_v11(
     samples: &[EmNpiSample],
     global_fhir_avg: &HashMap<u16, (f64, u64)>,
@@ -573,7 +576,178 @@ pub fn fit_dawid_skene_em_v11(
     family_of: &HashMap<u16, u16>,
     iterations: usize,
 ) -> EmModel {
+    fit_dawid_skene_em_v12(
+        samples,
+        global_fhir_avg,
+        global_mrf_avg,
+        family_of,
+        &HashMap::new(),
+        iterations,
+    )
+}
+
+struct EmNpiCovSchedule {
+    states: Vec<[u8; 2]>,
+    bldg_state_idx: Vec<usize>,
+    fhir_skip: Vec<bool>,
+    mrf_skip: Vec<bool>,
+    bldg_fhir_mult: Vec<f64>,
+    bldg_fhir_offsets: Vec<usize>,
+    bldg_mrf_mult: Vec<f64>,
+    bldg_mrf_offsets: Vec<usize>,
+}
+
+#[inline]
+fn em_eb_false_positive_q(nh: f64, nt: f64, avg_locs: f64, slope: f64, max_prior: f64) -> f64 {
+    let q0 = if avg_locs.is_finite() {
+        (slope * (avg_locs - 0.5)).clamp(EM_Q_PRIOR_MIN, max_prior)
+    } else {
+        EM_Q_PRIOR_MIN
+    };
+    ((nh + EM_Q_PRIOR_STRENGTH * q0) / (nt + EM_Q_PRIOR_STRENGTH)).clamp(0.05, 0.80)
+}
+
+struct EmScheduleScratch {
+    fhir_states: HashMap<u16, Vec<[u8; 2]>>,
+    mrf_states: HashMap<u16, Vec<[u8; 2]>>,
+    fhir_cnt: HashMap<u16, u32>,
+    mrf_cnt: HashMap<u16, u32>,
+}
+
+fn build_em_npi_cov_schedule(
+    npi: &EmNpiSample,
+    global_fhir_avg: &HashMap<u16, (f64, u64)>,
+    global_mrf_avg: &HashMap<u16, (f64, u64)>,
+    covered_states: &HashMap<(u8, u16), Vec<[u8; 2]>>,
+    scratch: &mut EmScheduleScratch,
+) -> EmNpiCovSchedule {
+    let mut states: Vec<[u8; 2]> = Vec::new();
+    let mut bldg_state_idx: Vec<usize> = Vec::with_capacity(npi.buildings.len());
+    let has_cov = !covered_states.is_empty();
+    scratch.fhir_states.clear();
+    scratch.mrf_states.clear();
+    scratch.fhir_cnt.clear();
+    scratch.mrf_cnt.clear();
+    for &(pid, nl) in &npi.fhir_counts {
+        scratch.fhir_cnt.insert(pid, nl);
+    }
+    for &(pid, nl) in &npi.mrf_only_counts {
+        scratch.mrf_cnt.insert(pid, nl);
+    }
+    let mut bldg_fhir_mult: Vec<f64> = Vec::new();
+    let mut bldg_fhir_offsets: Vec<usize> = Vec::with_capacity(npi.buildings.len() + 1);
+    let mut bldg_mrf_mult: Vec<f64> = Vec::new();
+    let mut bldg_mrf_offsets: Vec<usize> = Vec::with_capacity(npi.buildings.len() + 1);
+    bldg_fhir_offsets.push(0);
+    bldg_mrf_offsets.push(0);
+
+    for b in &npi.buildings {
+        let idx = if let Some(pos) = states.iter().position(|&s| s == b.state) {
+            pos
+        } else {
+            states.push(b.state);
+            states.len() - 1
+        };
+        bldg_state_idx.push(idx);
+        for &pid in &b.fhir_parents {
+            let nl = scratch.fhir_cnt.get(&pid).copied().unwrap_or(1);
+            bldg_fhir_mult.push(extreme_fanout_multiplier(nl, npi.is_org));
+            if has_cov && b.state != [0, 0] {
+                let entry = scratch.fhir_states.entry(pid).or_default();
+                if !entry.contains(&b.state) {
+                    entry.push(b.state);
+                }
+            }
+        }
+        bldg_fhir_offsets.push(bldg_fhir_mult.len());
+        for &pid in &b.mrf_only_parents {
+            let nl = scratch.mrf_cnt.get(&pid).copied().unwrap_or(1);
+            bldg_mrf_mult.push(extreme_fanout_multiplier(nl, npi.is_org));
+            if has_cov && b.state != [0, 0] {
+                let entry = scratch.mrf_states.entry(pid).or_default();
+                if !entry.contains(&b.state) {
+                    entry.push(b.state);
+                }
+            }
+        }
+        bldg_mrf_offsets.push(bldg_mrf_mult.len());
+    }
+    let n_st = states.len();
+    let mut fhir_skip = vec![false; npi.fhir_counts.len() * n_st];
+    let mut mrf_skip = vec![false; npi.mrf_only_counts.len() * n_st];
+    if has_cov && n_st > 0 {
+        for (fi, &(pid, _)) in npi.fhir_counts.iter().enumerate() {
+            let Some(cov) = covered_states.get(&(b'f', pid)) else {
+                continue;
+            };
+            let n_npis = global_fhir_avg.get(&pid).map_or(0, |x| x.1);
+            if n_npis < REGIONAL_SILENCE_MIN_NPIS || cov.is_empty() {
+                continue;
+            }
+            let payer_states = scratch
+                .fhir_states
+                .get(&pid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let base = fi * n_st;
+            for (si, &st) in states.iter().enumerate() {
+                fhir_skip[base + si] = should_skip_regional_silence(st, cov, n_npis, payer_states);
+            }
+        }
+        for (mi, &(pid, _)) in npi.mrf_only_counts.iter().enumerate() {
+            let Some(cov) = covered_states.get(&(b'm', pid)) else {
+                continue;
+            };
+            let n_npis = global_mrf_avg.get(&pid).map_or(0, |x| x.1);
+            if n_npis < REGIONAL_SILENCE_MIN_NPIS || cov.is_empty() {
+                continue;
+            }
+            let payer_states = scratch
+                .mrf_states
+                .get(&pid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let base = mi * n_st;
+            for (si, &st) in states.iter().enumerate() {
+                mrf_skip[base + si] = should_skip_regional_silence(st, cov, n_npis, payer_states);
+            }
+        }
+    }
+    EmNpiCovSchedule {
+        states,
+        bldg_state_idx,
+        fhir_skip,
+        mrf_skip,
+        bldg_fhir_mult,
+        bldg_fhir_offsets,
+        bldg_mrf_mult,
+        bldg_mrf_offsets,
+    }
+}
+
+/// V12 Two-Level GLS-tempered Dawid-Skene EM with payer likelihoods aligned to the live scorer.
+///
+/// Aligns E-step payer LLR terms via [`SourceReliability::from_pq`], scoring prior
+/// (`V5_LOGIT_BIAS`), organization-exempt bounded fan-out damping, regional state-coverage
+/// skipping across both M-step and per-state GLS E-step, and an Empirical-Bayes 30-observation
+/// Beta prior on `q`. Anchor terms (`cms_doctors`, `nppes` primary) remain 0.65-tempered fitted
+/// log-likelihood ratios.
+pub fn fit_dawid_skene_em_v12(
+    samples: &[EmNpiSample],
+    global_fhir_avg: &HashMap<u16, (f64, u64)>,
+    global_mrf_avg: &HashMap<u16, (f64, u64)>,
+    family_of: &HashMap<u16, u16>,
+    covered_states: &HashMap<(u8, u16), Vec<[u8; 2]>>,
+    iterations: usize,
+) -> EmModel {
     let mut z_by_npi: Vec<Vec<f64>> = Vec::with_capacity(samples.len());
+    let mut schedules: Vec<EmNpiCovSchedule> = Vec::with_capacity(samples.len());
+    let mut sched_scratch = EmScheduleScratch {
+        fhir_states: HashMap::new(),
+        mrf_states: HashMap::new(),
+        fhir_cnt: HashMap::new(),
+        mrf_cnt: HashMap::new(),
+    };
     let mut all_fhir_ids: HashSet<u16> = global_fhir_avg.keys().copied().collect();
     let mut all_mrf_ids: HashSet<u16> = global_mrf_avg.keys().copied().collect();
 
@@ -596,6 +770,13 @@ pub fn fit_dawid_skene_em_v11(
             zs.push(z0);
         }
         z_by_npi.push(zs);
+        schedules.push(build_em_npi_cov_schedule(
+            npi,
+            global_fhir_avg,
+            global_mrf_avg,
+            covered_states,
+            &mut sched_scratch,
+        ));
     }
 
     let max_f = all_fhir_ids.iter().copied().max().unwrap_or(0) as usize + 1;
@@ -603,8 +784,12 @@ pub fn fit_dawid_skene_em_v11(
 
     let mut p_f = vec![0.70_f64; max_f];
     let mut q_f = vec![0.22_f64; max_f];
+    let mut llr_pos_f = vec![0.0_f64; max_f];
+    let mut llr_neg_f = vec![0.0_f64; max_f];
     let mut p_m = vec![0.50_f64; max_m];
     let mut q_m = vec![0.22_f64; max_m];
+    let mut llr_pos_m = vec![0.0_f64; max_m];
+    let mut llr_neg_m = vec![0.0_f64; max_m];
     let mut p_doc = 0.70_f64;
     let mut q_doc = 0.09_f64;
     let mut p_pri = 0.65_f64;
@@ -612,6 +797,8 @@ pub fn fit_dawid_skene_em_v11(
 
     let iters = iterations.max(1);
     let mut fam_counts: BTreeMap<u16, u32> = BTreeMap::new();
+    let mut sum_z_by_state: Vec<f64> = Vec::new();
+    let mut sum_oz_by_state: Vec<f64> = Vec::new();
     for _ in 0..iters {
         let mut ph_f = vec![0.0_f64; max_f];
         let mut pt_f = vec![0.0_f64; max_f];
@@ -624,29 +811,21 @@ pub fn fit_dawid_skene_em_v11(
         let (mut pd_h, mut pd_t, mut qd_h, mut qd_t) = (0.0, 0.0, 0.0, 0.0);
         let (mut pp_h, mut pp_t, mut qp_h, mut qp_t) = (0.0, 0.0, 0.0, 0.0);
 
-        for (npi, zs) in samples.iter().zip(z_by_npi.iter()) {
-            let sum_z: f64 = zs.iter().sum();
-            let sum_oz: f64 = zs.len() as f64 - sum_z;
-            if npi.has_doc_any {
-                pd_t += sum_z;
-                qd_t += sum_oz;
-            }
-            if npi.has_pri_any {
-                pp_t += sum_z;
-                qp_t += sum_oz;
-            }
-            for &(pid, _) in &npi.fhir_counts {
-                let idx = pid as usize;
-                pt_f[idx] += sum_z;
-                nt_f[idx] += sum_oz;
-            }
-            for &(pid, _) in &npi.mrf_only_counts {
-                let idx = pid as usize;
-                pt_m[idx] += sum_z;
-                nt_m[idx] += sum_oz;
-            }
-            for (b, &zi) in npi.buildings.iter().zip(zs.iter()) {
+        for ((npi, zs), sched) in samples.iter().zip(z_by_npi.iter()).zip(schedules.iter()) {
+            let n_st = sched.states.len();
+            sum_z_by_state.clear();
+            sum_z_by_state.resize(n_st, 0.0);
+            sum_oz_by_state.clear();
+            sum_oz_by_state.resize(n_st, 0.0);
+            for ((b, &zi), &si) in npi
+                .buildings
+                .iter()
+                .zip(zs.iter())
+                .zip(sched.bldg_state_idx.iter())
+            {
                 let ozi = 1.0 - zi;
+                sum_z_by_state[si] += zi;
+                sum_oz_by_state[si] += ozi;
                 if npi.has_doc_any && b.has_doc {
                     pd_h += zi;
                     qd_h += ozi;
@@ -666,6 +845,36 @@ pub fn fit_dawid_skene_em_v11(
                     nh_m[idx] += ozi;
                 }
             }
+            let sum_z: f64 = sum_z_by_state.iter().sum();
+            let sum_oz: f64 = sum_oz_by_state.iter().sum();
+            if npi.has_doc_any {
+                pd_t += sum_z;
+                qd_t += sum_oz;
+            }
+            if npi.has_pri_any {
+                pp_t += sum_z;
+                qp_t += sum_oz;
+            }
+            for (fi, &(pid, _)) in npi.fhir_counts.iter().enumerate() {
+                let idx = pid as usize;
+                let base = fi * n_st;
+                for si in 0..n_st {
+                    if !sched.fhir_skip[base + si] {
+                        pt_f[idx] += sum_z_by_state[si];
+                        nt_f[idx] += sum_oz_by_state[si];
+                    }
+                }
+            }
+            for (mi, &(pid, _)) in npi.mrf_only_counts.iter().enumerate() {
+                let idx = pid as usize;
+                let base = mi * n_st;
+                for si in 0..n_st {
+                    if !sched.mrf_skip[base + si] {
+                        pt_m[idx] += sum_z_by_state[si];
+                        nt_m[idx] += sum_oz_by_state[si];
+                    }
+                }
+            }
         }
 
         p_doc = ((pd_h + 14.0) / (pd_t + 20.0)).clamp(0.25, 0.92);
@@ -675,120 +884,132 @@ pub fn fit_dawid_skene_em_v11(
 
         for &pid in &all_fhir_ids {
             let idx = pid as usize;
-            let avg_l = global_fhir_avg.get(&pid).map(|x| x.0).unwrap_or(2.0);
-            let q_floor = (0.08 * (avg_l - 0.5)).clamp(0.05, 0.55);
+            let (avg_l, n_npis) = global_fhir_avg.get(&pid).copied().unwrap_or((2.0, 0));
             p_f[idx] = ((ph_f[idx] + 21.0) / (pt_f[idx] + 30.0)).clamp(0.18, 0.92);
-            q_f[idx] = ((nh_f[idx] + 6.0) / (nt_f[idx] + 30.0))
-                .clamp(0.05, 0.80)
-                .max(q_floor);
+            q_f[idx] = em_eb_false_positive_q(nh_f[idx], nt_f[idx], avg_l, 0.08, 0.55);
+            let rel = SourceReliability::from_pq(p_f[idx], q_f[idx], avg_l, n_npis);
+            llr_pos_f[idx] = rel.llr_pos;
+            llr_neg_f[idx] = rel.llr_neg;
         }
         for &pid in &all_mrf_ids {
             let idx = pid as usize;
-            let avg_l = global_mrf_avg.get(&pid).map(|x| x.0).unwrap_or(2.0);
-            let q_floor = (0.09 * (avg_l - 0.5)).clamp(0.05, 0.60);
+            let (avg_l, n_npis) = global_mrf_avg.get(&pid).copied().unwrap_or((2.0, 0));
             p_m[idx] = ((ph_m[idx] + 15.0) / (pt_m[idx] + 30.0)).clamp(0.18, 0.90);
-            q_m[idx] = ((nh_m[idx] + 6.0) / (nt_m[idx] + 30.0))
-                .clamp(0.05, 0.80)
-                .max(q_floor);
+            q_m[idx] = em_eb_false_positive_q(nh_m[idx], nt_m[idx], avg_l, 0.09, 0.60);
+            let rel = SourceReliability::from_pq(p_m[idx], q_m[idx], avg_l, n_npis);
+            llr_pos_m[idx] = rel.llr_pos;
+            llr_neg_m[idx] = rel.llr_neg;
         }
 
-        // GLS-tempered E-step (additive rewrite: total_neg + sum_present(u_j * (pos - neg))).
+        // Per-state GLS-tempered E-step aligned with live scoring weights and regional coverage.
         let doc_pos = 0.65 * (p_doc / q_doc).ln();
         let doc_neg = 0.65 * ((1.0 - p_doc) / (1.0 - q_doc)).ln();
         let pri_pos = 0.65 * (p_pri / q_pri).ln();
         let pri_neg = 0.65 * ((1.0 - p_pri) / (1.0 - q_pri)).ln();
 
-        for (npi, zs) in samples.iter().zip(z_by_npi.iter_mut()) {
-            // Exclude zero-information sources (p <= q) from both GLS denominators and E-step
-            // contributions so uninformative feeds cannot dilute informative sources during EM,
-            // while still re-estimating all sources in the M-step so they can recover.
-            fam_counts.clear();
-            for &(pid, _) in &npi.fhir_counts {
-                let idx = pid as usize;
-                if p_f[idx] <= q_f[idx] {
-                    continue;
+        for ((npi, zs), sched) in samples
+            .iter()
+            .zip(z_by_npi.iter_mut())
+            .zip(schedules.iter())
+        {
+            let n_st = sched.states.len();
+            for si in 0..n_st {
+                // Exclude zero-information (p <= q) and regionally skipped sources from GLS
+                // denominators and E-step contributions for state `si`.
+                fam_counts.clear();
+                for (fi, &(pid, _)) in npi.fhir_counts.iter().enumerate() {
+                    let idx = pid as usize;
+                    if p_f[idx] <= q_f[idx] || sched.fhir_skip[fi * n_st + si] {
+                        continue;
+                    }
+                    let fam = family_of.get(&pid).copied().unwrap_or(pid);
+                    *fam_counts.entry(fam).or_insert(0) += 1;
                 }
-                let fam = family_of.get(&pid).copied().unwrap_or(pid);
-                *fam_counts.entry(fam).or_insert(0) += 1;
-            }
-            for &(pid, _) in &npi.mrf_only_counts {
-                let idx = pid as usize;
-                if p_m[idx] <= q_m[idx] {
-                    continue;
+                for (mi, &(pid, _)) in npi.mrf_only_counts.iter().enumerate() {
+                    let idx = pid as usize;
+                    if p_m[idx] <= q_m[idx] || sched.mrf_skip[mi * n_st + si] {
+                        continue;
+                    }
+                    let fam = family_of.get(&pid).copied().unwrap_or(pid);
+                    *fam_counts.entry(fam).or_insert(0) += 1;
                 }
-                let fam = family_of.get(&pid).copied().unwrap_or(pid);
-                *fam_counts.entry(fam).or_insert(0) += 1;
-            }
-            let h_sum: f64 = fam_counts
-                .values()
-                .map(|&nc| {
+                let h_sum: f64 = fam_counts
+                    .values()
+                    .map(|&nc| {
+                        let dc = (1.0 - GLS_RHO1) + (GLS_RHO1 - GLS_RHO0) * f64::from(nc);
+                        f64::from(nc) / dc
+                    })
+                    .sum();
+                let gls_denom = 1.0 + GLS_RHO0 * h_sum;
+                let gls_weight = |pid: u16| -> f64 {
+                    let fam = family_of.get(&pid).copied().unwrap_or(pid);
+                    let nc = fam_counts.get(&fam).copied().unwrap_or(1);
                     let dc = (1.0 - GLS_RHO1) + (GLS_RHO1 - GLS_RHO0) * f64::from(nc);
-                    f64::from(nc) / dc
-                })
-                .sum();
-            let gls_denom = 1.0 + GLS_RHO0 * h_sum;
-            let gls_weight = |pid: u16| -> f64 {
-                let fam = family_of.get(&pid).copied().unwrap_or(pid);
-                let nc = fam_counts.get(&fam).copied().unwrap_or(1);
-                let dc = (1.0 - GLS_RHO1) + (GLS_RHO1 - GLS_RHO0) * f64::from(nc);
-                1.0 / (dc * gls_denom)
-            };
+                    1.0 / (dc * gls_denom)
+                };
 
-            let mut base_ll = -1.7;
-            if npi.has_doc_any {
-                base_ll += doc_neg;
-            }
-            if npi.has_pri_any {
-                base_ll += pri_neg;
-            }
-            for &(pid, _) in &npi.fhir_counts {
-                let idx = pid as usize;
-                if p_f[idx] <= q_f[idx] {
-                    continue;
+                let mut base_ll = V5_LOGIT_BIAS;
+                if npi.has_doc_any {
+                    base_ll += doc_neg;
                 }
-                base_ll +=
-                    gls_weight(pid) * 0.40 * ((1.0 - p_f[idx]) / (1.0 - q_f[idx])).ln().min(0.0);
-            }
-            for &(pid, _) in &npi.mrf_only_counts {
-                let idx = pid as usize;
-                if p_m[idx] <= q_m[idx] {
-                    continue;
+                if npi.has_pri_any {
+                    base_ll += pri_neg;
                 }
-                base_ll +=
-                    gls_weight(pid) * 0.25 * ((1.0 - p_m[idx]) / (1.0 - q_m[idx])).ln().min(0.0);
-            }
-            for (b, zi) in npi.buildings.iter().zip(zs.iter_mut()) {
-                let mut ll = base_ll;
-                if npi.has_doc_any && b.has_doc {
-                    ll += doc_pos - doc_neg;
-                }
-                if npi.has_pri_any && b.has_pri {
-                    ll += pri_pos - pri_neg;
-                }
-                for &pid in &b.fhir_parents {
+                for (fi, &(pid, _)) in npi.fhir_counts.iter().enumerate() {
                     let idx = pid as usize;
-                    if p_f[idx] <= q_f[idx] {
+                    if p_f[idx] <= q_f[idx] || sched.fhir_skip[fi * n_st + si] {
                         continue;
                     }
-                    let nl = lookup_count(&npi.fhir_counts, pid);
-                    let pos =
-                        0.50 * (p_f[idx] / q_f[idx]).ln().max(0.0) * per_npi_fanout_credit(nl);
-                    let neg = 0.40 * ((1.0 - p_f[idx]) / (1.0 - q_f[idx])).ln().min(0.0);
-                    ll += gls_weight(pid) * (pos - neg);
+                    base_ll += gls_weight(pid) * llr_neg_f[idx];
                 }
-                for &pid in &b.mrf_only_parents {
+                for (mi, &(pid, _)) in npi.mrf_only_counts.iter().enumerate() {
                     let idx = pid as usize;
-                    if p_m[idx] <= q_m[idx] {
+                    if p_m[idx] <= q_m[idx] || sched.mrf_skip[mi * n_st + si] {
                         continue;
                     }
-                    let nl = lookup_count(&npi.mrf_only_counts, pid);
-                    let pos =
-                        0.35 * (p_m[idx] / q_m[idx]).ln().max(0.0) * per_npi_fanout_credit(nl);
-                    let neg = 0.25 * ((1.0 - p_m[idx]) / (1.0 - q_m[idx])).ln().min(0.0);
-                    ll += gls_weight(pid) * (pos - neg);
+                    base_ll += gls_weight(pid) * llr_neg_m[idx];
                 }
-                let clamped = ll.clamp(-10.0, 10.0);
-                *zi = 1.0 / (1.0 + (-clamped).exp());
+                for (bi, ((b, zi), &b_si)) in npi
+                    .buildings
+                    .iter()
+                    .zip(zs.iter_mut())
+                    .zip(sched.bldg_state_idx.iter())
+                    .enumerate()
+                {
+                    if b_si != si {
+                        continue;
+                    }
+                    let mut ll = base_ll;
+                    if npi.has_doc_any && b.has_doc {
+                        ll += doc_pos - doc_neg;
+                    }
+                    if npi.has_pri_any && b.has_pri {
+                        ll += pri_pos - pri_neg;
+                    }
+                    // Present payers are never regionally skipped for their building's state.
+                    let f_mults = &sched.bldg_fhir_mult
+                        [sched.bldg_fhir_offsets[bi]..sched.bldg_fhir_offsets[bi + 1]];
+                    for (&pid, &fan_mult) in b.fhir_parents.iter().zip(f_mults.iter()) {
+                        let idx = pid as usize;
+                        if p_f[idx] <= q_f[idx] {
+                            continue;
+                        }
+                        let pos = llr_pos_f[idx] * fan_mult;
+                        ll += gls_weight(pid) * (pos - llr_neg_f[idx]);
+                    }
+                    let m_mults = &sched.bldg_mrf_mult
+                        [sched.bldg_mrf_offsets[bi]..sched.bldg_mrf_offsets[bi + 1]];
+                    for (&pid, &fan_mult) in b.mrf_only_parents.iter().zip(m_mults.iter()) {
+                        let idx = pid as usize;
+                        if p_m[idx] <= q_m[idx] {
+                            continue;
+                        }
+                        let pos = llr_pos_m[idx] * fan_mult;
+                        ll += gls_weight(pid) * (pos - llr_neg_m[idx]);
+                    }
+                    let clamped = ll.clamp(-10.0, 10.0);
+                    *zi = 1.0 / (1.0 + (-clamped).exp());
+                }
             }
         }
     }
@@ -819,16 +1040,6 @@ pub fn fit_dawid_skene_em_v11(
         p_pri,
         q_pri,
     }
-}
-
-#[inline]
-fn lookup_count(pairs: &[(u16, u32)], pid: u16) -> u32 {
-    for &(k, v) in pairs {
-        if k == pid {
-            return v;
-        }
-    }
-    1
 }
 
 /// Union-Find merge of near-identical and asymmetric subset-clone non-anchor feeds
@@ -1782,9 +1993,12 @@ mod tests {
         assert!(independently_supported_exact(4.5, 3, 1.4));
         assert!(!independently_supported_exact(4.5, 2, 1.4));
         assert!(!independently_supported_exact(3.2, 3, 1.4));
-        assert!((extreme_fanout_multiplier(10, false) - 1.0).abs() < 1e-12);
-        assert!((extreme_fanout_multiplier(16, false) - (10.0_f64 / 16.0).sqrt()).abs() < 1e-12);
-        assert!((extreme_fanout_multiplier(16, true) - 1.0).abs() < 1e-12);
+        assert!((extreme_fanout_multiplier(15, false) - 1.0).abs() < 1e-12);
+        assert!(
+            (extreme_fanout_multiplier(20, false) - (15.0_f64 / 20.0).powf(0.25)).abs() < 1e-12
+        );
+        assert!((extreme_fanout_multiplier(200, false) - (25.0_f64 / 200.0)).abs() < 1e-12);
+        assert!((extreme_fanout_multiplier(200, true) - 1.0).abs() < 1e-12);
         assert!((high_rho_multiplier(1) - 1.0 / 2.0_f64.sqrt()).abs() < 1e-12);
         assert!(should_skip_regional_silence(
             *b"FL",

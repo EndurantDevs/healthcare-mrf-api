@@ -941,8 +941,14 @@ mod python_api {
         })
     }
 
+    #[pyfunction]
+    fn address_corroboration_scoring_version() -> u32 {
+        crate::address_corroboration::SCORING_VERSION
+    }
+
     #[pymodule]
     fn ptg2_address_canon(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(address_corroboration_scoring_version, m)?)?;
         m.add_function(wrap_pyfunction!(v5_normalize_building_key, m)?)?;
         m.add_function(wrap_pyfunction!(v5_normalize_building_key_and_compat, m)?)?;
         m.add_function(wrap_pyfunction!(v5_normalize_payer_parent_key, m)?)?;

@@ -794,7 +794,11 @@ class PyV11BuildingOutput:
 def _extreme_fanout_mult(n_locs: int, is_organization: bool) -> float:
     if is_organization or n_locs <= v8_sql.V8_EXTREME_FANOUT_FREE_LOCS:
         return 1.0
-    return math.sqrt(float(v8_sql.V8_EXTREME_FANOUT_FREE_LOCS) / float(n_locs))
+    nl = float(n_locs)
+    return min(
+        (float(v8_sql.V8_EXTREME_FANOUT_FREE_LOCS) / nl) ** v8_sql.V8_EXTREME_FANOUT_EXP,
+        float(v8_sql.V8_EXTREME_FANOUT_TAIL_CAP_LOCS) / nl,
+    )
 
 
 def _geo_logit(dist: float | None, *, is_anchor: bool, moved_oos: bool) -> float:
@@ -1198,7 +1202,9 @@ def score_npi_v11_native(
     _validate_v11_py_inputs(buildings, active_payers, n_doc_bldgs=n_doc_bldgs, n_pecos_bldgs=n_pecos_bldgs)
     try:
         native = importlib.import_module("ptg2_address_canon")
-        scorer = getattr(native, "v11_score_npi_gls_json", None)
+        version_fn = getattr(native, "address_corroboration_scoring_version", None)
+        native_version = int(version_fn()) if callable(version_fn) else None
+        scorer = getattr(native, "v11_score_npi_gls_json", None) if native_version == v8_sql.SCORING_VERSION else None
     except ImportError:
         scorer = None
     if scorer is None:

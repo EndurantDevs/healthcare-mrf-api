@@ -109,7 +109,7 @@ from process.address_corroboration_v11 import (
 
 _NUMBER_WORD_MAP = PRIMARY_CANON_MAP[:26]
 
-SCORING_VERSION = 11
+SCORING_VERSION = v8_sql.SCORING_VERSION
 
 # A source's fitted evidence counts in full, for a listing and for silence, so
 # this bias puts address_score = 45 at one unit of net evidence.
@@ -135,7 +135,8 @@ RECENT_PRIMARY_LOOKBACK_MONTHS = 24
 ZERO_EVIDENCE_PENALTY = -1.50
 
 EXTREME_FANOUT_FREE_LOCS = v8_sql.V8_EXTREME_FANOUT_FREE_LOCS
-EXTREME_FANOUT_EXP = 0.50
+EXTREME_FANOUT_EXP = v8_sql.V8_EXTREME_FANOUT_EXP
+EXTREME_FANOUT_TAIL_CAP_LOCS = v8_sql.V8_EXTREME_FANOUT_TAIL_CAP_LOCS
 ABSENCE_SENSITIVITY_CAP = 0.80
 ABSENCE_LLR_TEMPER = 0.85
 EXACT_OFFICE_ESCAPE_MIN_PAYERS = v8_sql.V8_EXACT_OFFICE_ESCAPE_MIN_PAYERS
@@ -705,10 +706,11 @@ def per_npi_payer_credit(n_locs: int) -> float:
 
 
 def extreme_fanout_multiplier(n_locs: int, *, is_organization: bool = False) -> float:
-    """Dampen extreme per-NPI payer roster fan-out (>10 offices) for individual NPIs."""
+    """Dampen extreme per-NPI payer roster fan-out (>15 offices, bounded 25/L tail) for individual NPIs."""
     if is_organization or int(n_locs) <= EXTREME_FANOUT_FREE_LOCS:
         return 1.0
-    return (EXTREME_FANOUT_FREE_LOCS / float(n_locs)) ** EXTREME_FANOUT_EXP
+    nl = float(n_locs)
+    return min((EXTREME_FANOUT_FREE_LOCS / nl) ** EXTREME_FANOUT_EXP, EXTREME_FANOUT_TAIL_CAP_LOCS / nl)
 
 
 def high_rho_multiplier(co_peer_count: int) -> float:

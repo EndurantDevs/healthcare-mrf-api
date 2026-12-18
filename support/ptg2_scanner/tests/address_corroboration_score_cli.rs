@@ -357,7 +357,7 @@ fn v10_cli_saturated_guard_debit_and_cutoff_ordering() {
 }
 
 #[test]
-fn v11_cli_stats_emit_scoring_version_11_echo_families_and_subset_clone_collapse() {
+fn v12_cli_stats_emit_scoring_version_12_echo_families_and_subset_clone_collapse() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut stage = String::new();
@@ -440,7 +440,7 @@ fn v11_cli_stats_emit_scoring_version_11_echo_families_and_subset_clone_collapse
     );
     let stats: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(root.join("stats.json")).unwrap()).unwrap();
-    assert_eq!(stats["scoring_version"], 11);
+    assert_eq!(stats["scoring_version"], 12);
     let merges = stats["clone_merges"].as_array().unwrap();
     assert!(
         merges.iter().any(|m| {
