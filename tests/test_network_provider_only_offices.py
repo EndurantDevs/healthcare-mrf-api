@@ -285,6 +285,13 @@ def test_combined_ordered_list_page_splits_arms_with_top_limit():
         both, "(SELECT * FROM office_lookup)", ["c.type IN ('primary')", "state_name = :state"]
     )
     assert state_sql.count("ORDER BY npi LIMIT (CAST(:limit AS bigint) + CAST(:start AS bigint))") == 3
+    assert (
+        state_sql.count(
+            "GROUP BY _po.provider_id ORDER BY _po.provider_id LIMIT (CAST(:limit AS bigint) + CAST(:start AS bigint))"
+        )
+        == 2
+    )
+    assert "CROSS JOIN LATERAL" in state_sql and "unnest(CAST(:_po_mixed_network_ids AS integer[]))" in state_sql
     assert "_po_pure_network_ids" in state_sql and "_po_mixed_network_ids" in state_sql
     assert "ORDER BY npi LIMIT :limit OFFSET :start" in state_sql and "_po_off_prefix_page" not in state_sql
 

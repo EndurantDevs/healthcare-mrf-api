@@ -255,20 +255,28 @@ def _combined_po_ordered_arm_sql(
     has_inferred_npi: bool = True,
     taxonomy_join: str = "",
 ) -> str:
-    """Build one top-(limit+start) NPI-ordered provider-only list arm."""
+    """Build one top-(limit+start) NPI-ordered provider-only list arm via PK-ordered LATERAL."""
     npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
-    safe_npi_cast = f"(CASE WHEN _po.provider_id ~ {_NPI_DIGITS_REGEX_SQL} THEN _po.provider_id::bigint END)"
+    inner_npi_cast = f"(CASE WHEN _po.provider_id ~ {_NPI_DIGITS_REGEX_SQL} THEN _po.provider_id::bigint END)"
+    outer_npi_cast = f"(CASE WHEN _po_arm.provider_id ~ {_NPI_DIGITS_REGEX_SQL} THEN _po_arm.provider_id::bigint END)"
     mixed_guard = f" AND NOT {_mixed_office_exists_sql(po_scope)}" if exclude_explicit_office else ""
     join_sql = f" {taxonomy_join}" if taxonomy_join else ""
     return (
-        f"SELECT DISTINCT {safe_npi_cast} AS npi "
+        f"SELECT DISTINCT {outer_npi_cast} AS npi "
+        f"FROM unnest(CAST(:{network_param} AS integer[])) AS _po_net(network_id) "
+        "CROSS JOIN LATERAL ("
+        "SELECT _po.provider_id "
         f"FROM {po_scope.evidence_relation_sql} AS _po "
-        f"WHERE _po.network_id = ANY(CAST(:{network_param} AS integer[])) "
+        "WHERE _po.network_id = _po_net.network_id "
         "AND _po.provider_system = 'npi' "
         f"AND _po.provider_id ~ {_NPI_DIGITS_REGEX_SQL}"
         f"{mixed_guard} "
         f"AND EXISTS (SELECT 1 FROM {public_base_sql} AS c{join_sql} "
-        f"WHERE {npi_expr} = {safe_npi_cast} AND {clauses_sql}) "
+        f"WHERE {npi_expr} = {inner_npi_cast} AND {clauses_sql}) "
+        "GROUP BY _po.provider_id "
+        "ORDER BY _po.provider_id "
+        f"LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
+        ") AS _po_arm "
         f"ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
     )
 

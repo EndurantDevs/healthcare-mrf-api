@@ -1050,6 +1050,43 @@ async def test_list_all_providers_count_state_zip_and_grouped_counts(po_pg):
         assert (await _all(session, (_NET_OFFICE, _NET_PURE_PO), {"count_only": "1"}))["rows"] == 2
 
 
+async def test_list_all_combined_mixed_and_po_ordered_pages(po_pg):
+    """Verify combined office, pure-PO, and mixed-PO /npi/all pages preserve exact NPI order."""
+    get_all_handler: Any = npi_endpoint.get_all
+
+    async def _all(session, network_ids: tuple[int, ...], query_args_by_name: dict[str, str]):
+        req = _fake_request(session, query_args_by_name)
+        async with session.begin():
+            with await _scope_for(po_pg, network_ids):
+                resp = await get_all_handler(req)
+        return json.loads(resp.body)
+
+    async with async_sessionmaker(po_pg.engine)() as session:
+        mixed_il_page2 = await _all(session, (_NET_MIXED,), {"state": "IL", "limit": "1", "page": "2"})
+        assert [int(entry["npi"]) for entry in mixed_il_page2["rows"]] == [
+            sorted((_NPI_MIXED_HAS_OFFICE, _NPI_MIXED_PO_ONLY, _NPI_MIXED_MANUAL_OFFICE))[1]
+        ]
+        mixed_ins_il = await _all(session, (_NET_MIXED,), {"state": "IL", "has_insurance": "1", "limit": "20"})
+        assert {int(entry["npi"]) for entry in mixed_ins_il["rows"]} == {
+            _NPI_MIXED_HAS_OFFICE,
+            _NPI_MIXED_PO_ONLY,
+            _NPI_MIXED_MANUAL_OFFICE,
+        }
+        combined_mixed_po_il = await _all(session, (_NET_MIXED, _NET_PURE_PO), {"state": "IL", "limit": "20"})
+        expected_combined = sorted(
+            (
+                _NPI_OFFICE_AND_PO,
+                _NPI_PURE_PO,
+                _NPI_MIXED_HAS_OFFICE,
+                _NPI_MIXED_PO_ONLY,
+                _NPI_MIXED_MANUAL_OFFICE,
+            )
+        )
+        assert [int(entry["npi"]) for entry in combined_mixed_po_il["rows"]] == expected_combined
+        combined_page2 = await _all(session, (_NET_MIXED, _NET_PURE_PO), {"state": "IL", "limit": "2", "page": "2"})
+        assert [int(entry["npi"]) for entry in combined_page2["rows"]] == expected_combined[2:4]
+
+
 async def test_detail_pure_po_and_combined_shapes(po_pg, monkeypatch):
     # Pure PO 200 detail: NPI 2 gets _ADDR_2_HIGH and _ADDR_2_NY with network_memberships: [].
     npi2 = await _run_managed_detail(po_pg, monkeypatch, (_NET_PURE_PO,), _NPI_PURE_PO)
