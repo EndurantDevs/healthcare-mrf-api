@@ -341,6 +341,41 @@ def _source_stats_snapshot_sql(db_schema: str, availability: _CorroborationAvail
     )
 
 
+def _validate_source_stats_entries(
+    db_schema: str,
+    stat_entries: list[dict[str, Any]],
+    availability: _CorroborationAvailability,
+) -> None:
+    """Validate version and V11 echo-family metadata on populated calibration snapshot rows."""
+    version = payer_corroboration.SCORING_VERSION
+    has_ver = getattr(availability, "has_source_stats_version_col", False)
+    if not has_ver and stat_entries:
+        raise RuntimeError(
+            f'SQL corroboration requires a versioned "{db_schema}".address_corroboration_source_stats '
+            f"table (scoring version {version}); populated unversioned calibration cannot be verified."
+        )
+    if has_ver and any(entry.get("scoring_version") != version for entry in stat_entries):
+        raise RuntimeError(
+            f"SQL corroboration requires clean scoring version {version} calibration "
+            f'rows in "{db_schema}".address_corroboration_source_stats; run a full entity_address_unified '
+            f"build with the compiled Rust scorer to fit and publish scoring version {version} calibration "
+            "weights before running SQL or partial corroboration."
+        )
+    if stat_entries and not getattr(availability, "has_source_stats_v8_cols", False):
+        raise RuntimeError(
+            f"SQL corroboration requires V11 echo-family metadata columns ('high_rho_peers') on "
+            f'"{db_schema}".address_corroboration_source_stats.'
+        )
+    for entry in stat_entries:
+        peers = entry.get("high_rho_peers")
+        if not isinstance(peers, dict) or not isinstance(peers.get("_family"), str) or not peers["_family"].strip():
+            raise RuntimeError(
+                f"SQL corroboration requires V11 echo-family metadata ('_family') in "
+                f'"{db_schema}".address_corroboration_source_stats.high_rho_peers; '
+                f"got invalid payload for {entry.get('parent_key')!r}."
+            )
+
+
 async def _load_and_validate_source_stats_snapshot(
     db_schema: str,
     availability: _CorroborationAvailability,
@@ -363,19 +398,7 @@ async def _load_and_validate_source_stats_snapshot(
         snapshot_payload = await callbacks.database.scalar(snapshot_sql)
     if isinstance(snapshot_payload, str):
         stat_entries = json.loads(snapshot_payload)
-        has_ver = getattr(availability, "has_source_stats_version_col", False)
-        if not has_ver and stat_entries:
-            raise RuntimeError(
-                f'SQL corroboration requires a versioned "{db_schema}".address_corroboration_source_stats '
-                f"table (scoring version {version}); populated unversioned calibration cannot be verified."
-            )
-        if has_ver and any(entry.get("scoring_version") != version for entry in stat_entries):
-            raise RuntimeError(
-                f"SQL corroboration requires clean scoring version {version} calibration "
-                f'rows in "{db_schema}".address_corroboration_source_stats; run a full entity_address_unified '
-                f"build with the compiled Rust scorer to fit and publish scoring version {version} calibration "
-                "weights before running SQL or partial corroboration."
-            )
+        _validate_source_stats_entries(db_schema, stat_entries, availability)
         return json.dumps(stat_entries, allow_nan=False)
     if getattr(availability, "has_source_stats_version_col", False) and await _has_stale_source_stats_version(
         db_schema, callbacks
@@ -415,7 +438,7 @@ async def _has_npi_registry_dates(db_schema: str, callbacks: PayerCorroborationC
         return True
     if state == "unreadable":
         raise RuntimeError(
-            "V10 payer corroboration cannot read registry dates (npi, last_update_date, certification_date) "
+            "V11 payer corroboration cannot read registry dates (npi, last_update_date, certification_date) "
             f'from "{db_schema}".npi; grant SELECT privilege on those columns before running corroboration.'
         )
     if state in ("missing", "missing_columns"):
@@ -673,7 +696,7 @@ def _validated_pointer_rows(raw_pointers: Sequence[Any]) -> list[dict[str, Any]]
         ptr["schema_name"] = _validated_edition_schema(ptr["schema_name"])
         if ptr["header_state"] != "readable":
             raise RuntimeError(
-                f'V10 payer corroboration cannot read named edition "{ptr["schema_name"]}".'
+                f'V11 payer corroboration cannot read named edition "{ptr["schema_name"]}".'
                 f"{named_source_editions.HEADER} for endpoint {ptr['endpoint_id']} (state={ptr['header_state']})."
             )
         pointers.append(ptr)
@@ -689,7 +712,7 @@ def _validated_discovered_header(
         or str(hdr.get("dataset_id") or "") != str(ptr["dataset_id"])
     ):
         raise RuntimeError(
-            f'V10 payer corroboration named edition "{ptr["schema_name"]}".{named_source_editions.HEADER} '
+            f'V11 payer corroboration named edition "{ptr["schema_name"]}".{named_source_editions.HEADER} '
             f"missing or mismatched published header for endpoint {ptr['endpoint_id']}."
         )
     return payer_corroboration.EndpointDatasetHeader(
@@ -741,7 +764,7 @@ async def _discover_named_headers(
     if pointer_state != "readable":
         ptr_rel = storage_relation(named_source_editions.POINTER_SCHEMA, named_source_editions.POINTER_TABLE)
         raise RuntimeError(
-            f"V10 payer corroboration cannot read named edition pointer {ptr_rel} (state={pointer_state!r})."
+            f"V11 payer corroboration cannot read named edition pointer {ptr_rel} (state={pointer_state!r})."
         )
     can_wrap_snapshot = (
         preparation_admission._ADMISSION.get() is None
@@ -1261,13 +1284,13 @@ async def run_payer_corroboration_phase(
     availability = await _resolve_corroboration_availability(request, callbacks)
     if not availability.has_addr_canon_function:
         raise RuntimeError(
-            f'V10 payer corroboration requires canonical V9 SQL functions "{request.db_schema}".addr_street_norm_v1 '
+            f'V11 payer corroboration requires canonical V9 SQL functions "{request.db_schema}".addr_street_norm_v1 '
             f'and "{request.db_schema}".addr_unit_norm_v1 '
             "(apply migration 20261217120000_replay_address_canon_v9_and_evidence_match_v2)."
         )
     if getattr(availability, "source_stats_exists", False) and not availability.has_source_stats_table:
         raise RuntimeError(
-            f'V10 payer corroboration cannot read "{request.db_schema}".address_corroboration_source_stats; '
+            f'V11 payer corroboration cannot read "{request.db_schema}".address_corroboration_source_stats; '
             "grant SELECT privilege before running payer corroboration."
         )
     rust_binary = _resolve_rust_binary(callbacks, availability, request.affected_group_table)

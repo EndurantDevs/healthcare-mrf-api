@@ -12,9 +12,10 @@ Design properties:
   a streaming Rust binary fast path (``HLTHPRT_ADDRESS_CORROBORATION_BIN``) with
   strict parity (no stored functions, triggers, foreign keys, or custody checks).
   Single-site V9 reference scoring lives in ``score_address_corroboration``; full
-  multi-site V10 scoring (``PPCC-Cont``, stale-primary revocation, ``FullMargin``,
-  and monotonic fixed-anchor O(1) LOO debits) lives in ``address_corroboration_v10``
-  and ``address_corroboration_v10.rs``.
+  multi-site V11 Two-Level GLS scoring (echo-family + cross-family GLS,
+  stale-primary revocation, continuous soft competition gap, and
+  Sherman-Morrison monotonic fixed-anchor O(1) LOO debits) lives in ``address_corroboration_v11`` and
+  ``address_corroboration_v11.rs``.
 - Zero hardcoded payer brand quality weights: unsupervised echo-chamber-guarded
   Dawid-Skene EM learns per-source sensitivity ``p_s`` and false-positive rate
   ``q_s`` (floored by global average buildings per NPI) from unlabeled cross-source
@@ -59,6 +60,7 @@ from process import address_corroboration_aliases as office_aliases
 from process import address_corroboration_v8_sql as v8_sql
 from process import address_corroboration_v9 as v9
 from process import address_corroboration_v10 as v10
+from process import address_corroboration_v11 as v11
 from process.address_corroboration_aliases import AliasSqlConfig
 from process.address_corroboration_building_key import (
     BUILDING_IDENTITY_VERSION,
@@ -91,10 +93,23 @@ from process.address_corroboration_v10 import (
     quantize_f32_for_storage,
     should_revoke_stale_primary_py,
 )
+from process.address_corroboration_v11 import (
+    COMPETITION_GAMMA,
+    COMPETITION_M0,
+    GLS_RHO0,
+    GLS_RHO1,
+    PyV11ActivePayer,
+    PyV11BuildingInput,
+    PyV11BuildingOutput,
+    gls_family_denom,
+    score_npi_v11_native,
+    score_npi_v11_py,
+    should_revoke_primary_v11,
+)
 
 _NUMBER_WORD_MAP = PRIMARY_CANON_MAP[:26]
 
-SCORING_VERSION = 10
+SCORING_VERSION = 11
 
 # A source's fitted evidence counts in full, for a listing and for silence, so
 # this bias puts address_score = 45 at one unit of net evidence.
@@ -747,13 +762,14 @@ def compute_loo_logit(
     self_pos_logit: float,
     *,
     becomes_zero_evidence: bool = False,
+    complete_debit: bool = False,
     self_role: SelfRoleModifiers | None = None,
     uncapped_raw_logit: float | None = None,
     suite_conflict_triggered: bool = False,
 ) -> float:
     """Compute exact O(1) leave-one-payer-out logit from persisted global/raw logits."""
     delta = self_role.logit_delta() if self_role is not None else 0.0
-    zero_ev = ZERO_EVIDENCE_PENALTY if becomes_zero_evidence else 0.0
+    zero_ev = 0.0 if complete_debit else (ZERO_EVIDENCE_PENALTY if becomes_zero_evidence else 0.0)
     if uncapped_raw_logit is not None:
         z = min(float(global_logit), float(uncapped_raw_logit) - float(self_pos_logit) + delta + zero_ev)
     else:
@@ -2452,7 +2468,7 @@ def _shard_scoring_ctes_sql(
     consts: v8_sql.V8ScoreConstants,
     stats_by_key: Mapping[str, str],
 ) -> tuple[str, ...]:
-    """Build the V10 corroboration, site-splitting, weighting, revocation, and conflict CTE chain."""
+    """Build the V11 corroboration, site-splitting, weighting, revocation, and conflict CTE chain."""
     has_v8_cols = bool(config.has_source_stats_table and config.has_source_stats_v8_columns)
     has_version_col = bool(config.has_source_stats_table and config.has_source_stats_version_column)
     stats_rel = "pinned_source_stats" if config.source_stats_snapshot_json is not None else None
@@ -2481,17 +2497,9 @@ def _shard_scoring_ctes_sql(
             scoring_version=consts.scoring_version,
             source_stats_relation=stats_rel,
         ),
-        v8_sql.mrf_weighting_ctes_sql(
-            db_schema,
-            stats_by_key,
-            credit_expr,
-            has_v8_stats_columns=has_v8_cols,
-            has_version_column=has_version_col,
-            scoring_version=consts.scoring_version,
-            source_stats_relation=stats_rel,
-        ),
-        v10.active_and_stage_payer_ctes_sql(),
-        v10.revocation_and_anchors_ctes_sql(
+        v8_sql.mrf_weighting_ctes_sql(stats_by_key, credit_expr),
+        v11.active_and_stage_payer_ctes_sql(),
+        v11.revocation_and_anchors_ctes_sql(
             db_schema,
             consts,
             haversine_sql,
@@ -2499,7 +2507,6 @@ def _shard_scoring_ctes_sql(
             stale_cutoff_iso=consts.stale_primary_cutoff_iso,
         ),
         v9.suite_conflict_ctes_sql(),
-        v10.ppcc_silence_ctes_sql(),
     )
 
 
@@ -2530,7 +2537,7 @@ def apply_payer_corroboration_shard_sql(
     *,
     config: ShardCorroborationSqlConfig,
 ) -> str:
-    """Pure-SQL V10 scorer: score one NPI hash shard with PPCC-Cont, revocation, and monotonic LOO."""
+    """Pure-SQL V11 scorer: score one NPI hash shard with Two-Level GLS, revocation, and monotonic LOO."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(stage_table, "stage_table")
     _validate_identifier(corrob_table, "corrob_table")
@@ -2558,8 +2565,8 @@ def apply_payer_corroboration_shard_sql(
             has_second_line_column=config.has_second_line_column,
         ),
         *_shard_scoring_ctes_sql(db_schema, corrob_table, config, consts, stats_by_key),
-        v10.bldg_v10_scored_ctes_sql(geo_logit_sql, consts),
-        v10.office_v10_scored_ctes_sql(
+        v11.gls_scoring_and_loo_ctes_sql(geo_logit_sql, consts),
+        v11.office_v11_scored_ctes_sql(
             consts,
             hospital_exists_expr=hospital_expr_sql,
             hospital_cte_sql=hospital_cte_sql,

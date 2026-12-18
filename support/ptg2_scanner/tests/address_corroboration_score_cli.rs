@@ -110,14 +110,13 @@ fn corroborated_offices_keep_their_score_only_for_the_same_provider_and_suite() 
         })
         .collect();
     for npi in [101, 102, 103, 104] {
+        // Explicit conflicting Ste 2 without exact support stays suite-conflict dampened at 44.
         assert_eq!(scores[format!("{npi}_other").as_str()], 44);
-        assert_eq!(scores[format!("{npi}_missing").as_str()], 44);
+        // Unitless 20 Center Rd (no suite conflict, 5/5 payers) smoothly avoids V10's hard 44 cliff.
+        let missing_score = scores[format!("{npi}_missing").as_str()];
+        assert!(missing_score >= 55, "{npi} missing scored {missing_score}");
         let score = scores[format!("{npi}_office").as_str()];
-        if npi == 102 {
-            assert_eq!(score, 44);
-        } else {
-            assert!(score >= 85, "{npi} scored {score}");
-        }
+        assert!(score >= 55, "{npi} office scored {score}");
     }
 }
 
@@ -158,6 +157,7 @@ fn v10_cli_handles_16_col_revocation_boundary_and_wide_orgs() {
         } else {
             writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts3").unwrap();
             writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts4").unwrap();
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts5").unwrap();
         }
     }
     let root = dir.path();
@@ -202,6 +202,7 @@ fn v10_cli_handles_16_col_revocation_boundary_and_wide_orgs() {
         })
         .collect();
     assert!(rows["201_aa"][12].contains("\"_anchored\":0"));
+    assert!(rows["201_aa"][12].contains("\"_complete_debit\":1"));
     assert!(rows["201_aa"][10].parse::<i16>().unwrap() < 45);
     assert!(rows["202_aa"][12].contains("\"_anchored\":1"));
     assert!(rows["203_b69"][10].parse::<i16>().unwrap() >= 45);
@@ -331,9 +332,17 @@ fn v10_cli_saturated_guard_debit_and_cutoff_ordering() {
         .map(|l| l.split('\t').collect::<Vec<_>>())
         .find(|cols| cols[0] == "301_b")
         .expect("301_b row");
-    assert_eq!(row_b[10].parse::<i16>().unwrap(), 100);
+    let score_b = row_b[10].parse::<i16>().unwrap();
+    assert!(
+        score_b >= 95,
+        "expected strong V11 GLS score on 17/18-payer office, got {score_b}"
+    );
     // Parse s1's serialized LOO debit from payer_positive_logits JSON (column 12).
     let logits_json = row_b[12];
+    assert!(
+        logits_json.contains("\"_complete_debit\":1"),
+        "missing _complete_debit flag in {logits_json}"
+    );
     let marker = "\"HOST:plan1.example.org\":";
     let start = logits_json.find(marker).expect("plan1 debit in json") + marker.len();
     let val_str = logits_json[start..]
@@ -342,7 +351,127 @@ fn v10_cli_saturated_guard_debit_and_cutoff_ordering() {
         .expect("numeric value");
     let debit: f64 = val_str.parse().expect("valid f64 debit");
     assert!(
-        debit > 1.55 && debit < 6.0,
-        "expected calibrated s1 (> 1.55 margin) unclipped saturated guard base debit (< 6.0), got {debit} in {logits_json}"
+        debit > 0.05 && debit < 1.5,
+        "expected bounded V11 GLS Sherman-Morrison debit among 18 active sources, got {debit} in {logits_json}"
     );
+}
+
+#[test]
+fn v11_cli_stats_emit_scoring_version_11_echo_families_and_subset_clone_collapse() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut stage = String::new();
+    let mut fhir = String::new();
+    let mut sources = String::new();
+    for (sid, org, host) in [
+        ("s_big", "Big Plan", "https://big.example.org/fhir"),
+        ("s_sub", "Sub Plan", "https://sub.example.org/fhir"),
+        ("s_fam_a", "Echo A", "https://echoa.example.org/fhir"),
+        ("s_fam_b", "Echo B", "https://echob.example.org/fhir"),
+        ("s_ind", "Indep Plan", "https://indep.example.org/fhir"),
+    ] {
+        writeln!(sources, "{sid}\t{org}\t{host}\t2026-01-01\tt").unwrap();
+    }
+    // 60 sampled NPIs (npi % 1 == 0): each has 1 anchored primary + 1 unanchored non-anchor site.
+    // s_sub is a 25/60 exact subset clone of s_big on non-anchor sites -> subset-collapsed into s_big.
+    // s_fam_a and s_fam_b share 45 identical non-anchor sites -> merged into one echo family.
+    for n in 1..=60u64 {
+        let pri_st = format!("{n} Primary St");
+        let sec_st = format!("{n} Secondary Ave");
+        let alt_st = format!("{n} Alt Blvd");
+        writeln!(stage, "{n}_p\t{n}\t{pri_st}\t\\N\t02001\t\\N\t00000000-0000-0000-0001-{n:012}\tprimary\t5\t2025-01-01\tBB\t40.4\t-73.5\tstreet\tindividual\t2025-01-01").unwrap();
+        writeln!(stage, "{n}_s\t{n}\t{sec_st}\t\\N\t02001\t\\N\t00000000-0000-0000-0002-{n:012}\tpractice\t0\t\\N\tBB\t40.41\t-73.51\tstreet\tindividual\t2025-01-01").unwrap();
+        writeln!(stage, "{n}_a\t{n}\t{alt_st}\t\\N\t02001\t\\N\t00000000-0000-0000-0003-{n:012}\tpractice\t0\t\\N\tBB\t40.42\t-73.52\tstreet\tindividual\t2025-01-01").unwrap();
+        for sid in ["s_big", "s_fam_a", "s_fam_b", "s_ind"] {
+            writeln!(fhir, "{n}\t{pri_st}\t\\N\t02001\t\\N\t\\N\t{sid}").unwrap();
+        }
+        writeln!(fhir, "{n}\t{sec_st}\t\\N\t02001\t\\N\t\\N\ts_big").unwrap();
+        if n <= 25 {
+            writeln!(fhir, "{n}\t{pri_st}\t\\N\t02001\t\\N\t\\N\ts_sub").unwrap();
+            writeln!(fhir, "{n}\t{sec_st}\t\\N\t02001\t\\N\t\\N\ts_sub").unwrap();
+        }
+        if n <= 45 {
+            writeln!(fhir, "{n}\t{alt_st}\t\\N\t02001\t\\N\t\\N\ts_fam_a").unwrap();
+            writeln!(fhir, "{n}\t{alt_st}\t\\N\t02001\t\\N\t\\N\ts_fam_b").unwrap();
+        }
+    }
+    // Give s_fam_a and s_fam_b distinct regional non-anchor footprints on disjoint NPIs (61..85 and 86..110)
+    // so global Jaccard (45/95 = 0.47 < 0.60) and containment (45/70 = 0.64 < 0.94) keep them distinct
+    // from clones, while shared-NPI Ochiai on n=1..45 is 1.00 >= 0.85 -> echo family {echoa, echob}.
+    for n in 61..=85u64 {
+        let extra = format!("{n} ExtraA Rd");
+        writeln!(stage, "{n}_ea\t{n}\t{extra}\t\\N\t02001\t\\N\t\\N\tpractice\t0\t\\N\tBB\t40.43\t-73.53\tstreet\tindividual\t2025-01-01").unwrap();
+        writeln!(fhir, "{n}\t{extra}\t\\N\t02001\t\\N\t\\N\ts_fam_a").unwrap();
+    }
+    for n in 86..=110u64 {
+        let extra = format!("{n} ExtraB Rd");
+        writeln!(stage, "{n}_eb\t{n}\t{extra}\t\\N\t02001\t\\N\t\\N\tpractice\t0\t\\N\tBB\t40.44\t-73.54\tstreet\tindividual\t2025-01-01").unwrap();
+        writeln!(fhir, "{n}\t{extra}\t\\N\t02001\t\\N\t\\N\ts_fam_b").unwrap();
+    }
+    fs::write(root.join("stage"), stage).unwrap();
+    fs::write(root.join("sources"), sources).unwrap();
+    fs::write(root.join("fhir"), fhir).unwrap();
+    let ok = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--scores-out",
+            "scores",
+            "--stats-out",
+            "stats.json",
+            "--work-dir",
+            "work",
+            "--shards",
+            "2",
+            "--sample-mod",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stats: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("stats.json")).unwrap()).unwrap();
+    assert_eq!(stats["scoring_version"], 11);
+    let merges = stats["clone_merges"].as_array().unwrap();
+    assert!(
+        merges.iter().any(|m| {
+            m["source_parent"] == "HOST:sub.example.org"
+                && m["merged_into"] == "HOST:big.example.org"
+        }),
+        "expected subset clone merge sub -> big, got {merges:?}"
+    );
+    let fams = stats["echo_families"].as_array().unwrap();
+    assert!(
+        fams.iter().any(|grp| {
+            let members: Vec<&str> = grp
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            members.contains(&"HOST:echoa.example.org")
+                && members.contains(&"HOST:echob.example.org")
+        }),
+        "expected echo family {{echoa, echob}}, got {fams:?}"
+    );
+    let mut fam_by_parent = std::collections::HashMap::new();
+    for src in stats["sources"].as_array().unwrap() {
+        let fam = src["high_rho_peers"]["_family"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| panic!("expected _family metadata on every V11 source row: {src}"));
+        fam_by_parent.insert(src["parent_key"].as_str().unwrap(), fam);
+    }
+    let echo_fam = fam_by_parent["HOST:echoa.example.org"];
+    assert_eq!(fam_by_parent["HOST:echob.example.org"], echo_fam);
+    assert_ne!(fam_by_parent["HOST:indep.example.org"], echo_fam);
 }

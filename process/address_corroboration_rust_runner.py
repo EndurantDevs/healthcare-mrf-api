@@ -59,7 +59,7 @@ class RustScorerCommandConfig:
     shards: int = 64
     sample_mod: int = 100
     clone_min_pairs: int = 50
-    em_iters: int = 4
+    em_iters: int = 10
     threads: int = 8
     extra_stage_paths: tuple[Path, ...] = ()
     extra_fhir_paths: tuple[Path, ...] = ()
@@ -242,6 +242,44 @@ async def publish_context_source_stats(database, db_schema: str, context_by_key:
         await publish_source_stats(database, db_schema, source_stats, clear_when_empty=is_fitted)
 
 
+def _validate_source_stats_publish(
+    db_schema: str,
+    entries: list[dict],
+    existing_columns: set[str],
+) -> tuple[bool, bool, list[dict]]:
+    """Validate version consistency and V11 metadata column compatibility before publishing stats."""
+    version = entries[0].get("scoring_version")
+    if any(entry.get("scoring_version") != version for entry in entries):
+        raise ValueError("Mixed scoring versions in fitted weights")
+    has_version_col = "scoring_version" in existing_columns
+    has_v8_meta = {"canonical_parent_key", "covered_states", "high_rho_peers"}.issubset(existing_columns)
+    if has_version_col and version is None:
+        raise ValueError("Missing scoring version in fitted weights")
+    if has_version_col and version is not None and int(version) < scoring.SCORING_VERSION:
+        raise ValueError(
+            f"Refusing to publish stale scoring version {version} into versioned "
+            f'"{db_schema}".address_corroboration_source_stats requiring {scoring.SCORING_VERSION}'
+        )
+    if version is not None and int(version) >= scoring.SCORING_VERSION:
+        if not has_version_col:
+            raise ValueError(
+                f'"{db_schema}".address_corroboration_source_stats lacks required scoring_version column for V11'
+            )
+        if not has_v8_meta:
+            raise ValueError(
+                f'"{db_schema}".address_corroboration_source_stats lacks required V11 echo-family metadata columns'
+            )
+        for entry in entries:
+            peers = entry.get("high_rho_peers")
+            if not isinstance(peers, dict) or not isinstance(peers.get("_family"), str) or not peers["_family"].strip():
+                raise ValueError(
+                    f"V11 source-stats publication requires non-empty '_family' in high_rho_peers "
+                    f"for {entry.get('parent_key')!r}"
+                )
+    filtered_entries = entries if has_v8_meta else [entry for entry in entries if not entry.get("canonical_parent_key")]
+    return has_version_col, has_v8_meta, filtered_entries
+
+
 async def publish_source_stats(
     database,
     db_schema: str,
@@ -255,15 +293,10 @@ async def publish_source_stats(
             await database.status(f'DELETE FROM "{db_schema}".address_corroboration_source_stats')
         return
     # Legacy fits are safe only on tables that do not label weights by version.
-    version = entries[0].get("scoring_version")
-    if any(entry.get("scoring_version") != version for entry in entries):
-        raise ValueError("Mixed scoring versions in fitted weights")
     existing_columns = await _source_stats_column_set(database, db_schema)
-    has_version_col = "scoring_version" in existing_columns
-    has_v8_meta = {"canonical_parent_key", "covered_states", "high_rho_peers"}.issubset(existing_columns)
-    if has_version_col and version is None:
-        raise ValueError("Missing scoring version in fitted weights")
-    filtered_entries = entries if has_v8_meta else [entry for entry in entries if not entry.get("canonical_parent_key")]
+    has_version_col, has_v8_meta, filtered_entries = _validate_source_stats_publish(
+        db_schema, entries, existing_columns
+    )
     if not filtered_entries:
         return
     extra_cols, extra_select, extra_update = _source_stats_extra_clauses(
@@ -467,6 +500,10 @@ def _build_scorer_config_from_manifest(
     return cmd_config, stats_out, scores_out, scores_shards_dir
 
 
+def _load_stats_report_sync(stats_out: Path) -> dict[str, Any]:
+    return json.loads(stats_out.read_text(encoding="utf-8"))
+
+
 async def run_rust_payer_corroboration(
     binary: Path,
     db_schema: str,
@@ -496,7 +533,7 @@ async def run_rust_payer_corroboration(
         )
         await _execute_rust_scorer(build_rust_scorer_command(binary, cmd_config))
 
-        report = json.loads(stats_out.read_text(encoding="utf-8"))
+        report = await asyncio.to_thread(_load_stats_report_sync, stats_out)
         _require_scoring_version(report, binary)
         _require_export_accounting(report, manifest)
         _unlink_exported_inputs(manifest)

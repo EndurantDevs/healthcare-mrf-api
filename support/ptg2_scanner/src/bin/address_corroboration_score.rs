@@ -2,10 +2,11 @@
 //!
 //! Consumes PostgreSQL `COPY TO STDOUT` TSV exports (or named FIFOs), radix-shards
 //! rows by `npi % shards` into compact binary temp files, runs unsupervised clone
-//! clustering and 4-iteration echo-guarded Dawid-Skene EM on a deterministic NPI
-//! sample (`npi % sample_mod == 0`), and writes PostgreSQL `COPY FROM STDIN` TSV
-//! files for unified address scores and compact `(npi, building_key, parent_key)`
-//! LOO credits.
+//! clustering, complete-linkage echo-family clustering, and 10-iteration GLS-tempered
+//! Dawid-Skene EM on a deterministic NPI sample (`npi % sample_mod == 0`), and writes
+//! PostgreSQL `COPY FROM STDIN` TSV files for unified address scores. Optional
+//! `--credits-out` is a diagnostic export of V11 complete LOO debits (the zero-evidence
+//! step is already folded into each debit, matching inline `_complete_debit: 1` JSONB).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,31 +23,28 @@ use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 use ptg2_scanner::address_canon::{parse_street_and_unit_norm, ADDRESS_CANON_RULESET_VERSION};
 use ptg2_scanner::address_corroboration::{
-    alias_normalize_compat_sig, best_street_office_logit, cluster_clone_sources,
-    compat_signatures_compatible, detect_high_rho_pairs, extreme_fanout_multiplier,
-    finalize_row_score, fit_dawid_skene_em, haversine_miles, high_rho_multiplier,
-    is_mailbox_canonical, is_mailbox_lines, is_organization_subtype,
-    normalize_building_key_and_compat_with_line2, normalize_payer_parent_key,
-    parse_subpremise_parts, per_npi_fanout_credit, select_distance_anchors_v10,
-    should_skip_regional_silence, street_office_key, subtract_calendar_months,
-    DistanceAnchorCandidate, EmBuildingSample, EmModel, EmNpiSample, SourceReliability,
-    ANCHOR_CORROBORATION_MIN_PAYERS, BELOW_DEFAULT_LOGIT, BUILDING_IDENTITY_VERSION,
-    SCORING_VERSION,
+    alias_normalize_compat_sig, build_complete_link_echo_families_with_stats,
+    cluster_clone_sources, compat_signatures_compatible, finalize_row_score,
+    fit_dawid_skene_em_v11, haversine_miles, is_mailbox_canonical, is_mailbox_lines,
+    is_organization_subtype, normalize_building_key_and_compat_with_line2,
+    normalize_payer_parent_key, parse_subpremise_parts, per_npi_fanout_credit,
+    select_distance_anchors_v10, should_skip_regional_silence, street_office_key,
+    subtract_calendar_months, DistanceAnchorCandidate, EmBuildingSample, EmModel, EmNpiSample,
+    SourceReliability, ANCHOR_CORROBORATION_MIN_PAYERS, BELOW_DEFAULT_LOGIT,
+    BUILDING_IDENTITY_VERSION, DEFAULT_EM_ITERS, ECHO_FAMILY_MIN_PAIRS,
+    ECHO_FAMILY_MIN_SHARED_NPIS, HIGH_RHO_DIAGNOSTIC_MAX_PAIRS, SCORING_VERSION,
 };
 use ptg2_scanner::address_corroboration_parallel_io::{
     for_each_tsv_line, plan_tsv_chunks, LocalCompatSigCache, LocalShardBuffers, ShardFilePool,
 };
-use ptg2_scanner::address_corroboration_v10::{
-    apply_v10_full_margin, best_guard_without_payer, clamped_v10_base_debit,
-    compute_building_ppcc_silence, compute_building_v10_logits, evaluate_stale_primary_revocation,
-    margin_transition_loo_debit, quantize_reliability_for_storage, remaining_strongest,
-    top_two_votes, ActivePayerInfo, BldgBitset, BuildingV10Score, BuildingV10ScoreInput,
-    CoContractWeightCache, FullMarginInput, MarginTransitionInput, RevokeBuildingMeta,
-    RevokeStalePrimaryInput, StreetGuardBuilding,
+use ptg2_scanner::address_corroboration_v10::quantize_reliability_for_storage;
+use ptg2_scanner::address_corroboration_v11::{
+    evaluate_stale_primary_revocation_v11, is_informative_source, score_npi_v11, V11ActivePayer,
+    V11BuildingInput, V11RevokeBuildingMeta, V11RevokeStalePrimaryInput,
 };
 use ptg2_scanner::address_corroboration_v8::{
-    build_same_channel_rho_peers, compute_covered_states, format_covered_states,
-    format_high_rho_peers, round5, serialize_row_payer_logits, SampleAnchorMeta,
+    ceil_conservative_debit_6, compute_covered_states, format_covered_states,
+    format_echo_family_meta, serialize_row_payer_logits_with_flags, SampleAnchorMeta,
 };
 use ptg2_scanner::address_corroboration_v9_suite::{
     evaluate_site_suite_conflicts, filter_exact_positive_parents, resolve_base_building_group,
@@ -258,7 +256,7 @@ fn parse_args() -> Result<Args, String> {
     let mut shards = 64usize;
     let mut sample_mod = 100u64;
     let mut clone_min_pairs = 50usize;
-    let mut em_iters = 4usize;
+    let mut em_iters = DEFAULT_EM_ITERS;
     let mut threads = 8usize;
     let mut keep_work = false;
 
@@ -311,7 +309,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--keep-work" => keep_work = true,
             "--help" | "-h" => {
-                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 4] [--threads 8]".to_owned());
+                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 10] [--threads 8]".to_owned());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -863,7 +861,7 @@ struct SourceStatOut {
     llr_pos: f64,
     llr_neg: f64,
     covered_states: Vec<String>,
-    high_rho_peers: Option<BTreeMap<String, f64>>,
+    high_rho_peers: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 #[derive(Serialize)]
@@ -911,6 +909,8 @@ struct StatsReport {
     q_pri: f64,
     elapsed_seconds: f64,
     clone_merges: Vec<CloneMergeOut>,
+    echo_families: Vec<Vec<String>>,
+    blocked_echo_family_merges: usize,
     high_rho_pairs: Vec<HighRhoOut>,
     sources: Vec<SourceStatOut>,
 }
@@ -1844,21 +1844,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut rare_f: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
     for &(npi, bh, pid) in &sample_fhir {
-        let is_anc = sample_anchors
-            .get(&npi)
-            .and_then(|m| m.get(&bh))
-            .is_some_and(|m| m.is_any_anchor());
-        if !is_anc {
+        let Some(bmap) = sample_anchors.get(&npi) else {
+            continue;
+        };
+        if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
             rare_f.entry(pid).or_default().push((npi, bh));
         }
     }
     let mut rare_m: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
     for &(npi, bh, pid) in &sample_mrf {
-        let is_anc = sample_anchors
-            .get(&npi)
-            .and_then(|m| m.get(&bh))
-            .is_some_and(|m| m.is_any_anchor());
-        if !is_anc {
+        let Some(bmap) = sample_anchors.get(&npi) else {
+            continue;
+        };
+        if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
             rare_m.entry(pid).or_default().push((npi, bh));
         }
     }
@@ -1883,31 +1881,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let covered_states_map = compute_covered_states(&sample_fhir, &sample_mrf, &sample_anchors);
 
-    // Detect high-rho JV pairs post-clone-merge.
-    let mut rare_all: HashMap<(u8, u16), Vec<(u64, u64)>> = HashMap::new();
+    // Build strict complete-linkage cross-channel echo families post-clone-collapse.
+    let mut non_anchor_by_parent: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
     for &(npi, bh, pid) in &sample_fhir {
-        let is_anc = sample_anchors
-            .get(&npi)
-            .and_then(|m| m.get(&bh))
-            .is_some_and(|m| m.is_any_anchor());
-        if !is_anc {
-            rare_all.entry((b'f', pid)).or_default().push((npi, bh));
+        let Some(bmap) = sample_anchors.get(&npi) else {
+            continue;
+        };
+        if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
+            non_anchor_by_parent.entry(pid).or_default().push((npi, bh));
         }
     }
     for &(npi, bh, pid) in &sample_mrf {
-        let is_anc = sample_anchors
-            .get(&npi)
-            .and_then(|m| m.get(&bh))
-            .is_some_and(|m| m.is_any_anchor());
-        if !is_anc {
-            rare_all.entry((b'm', pid)).or_default().push((npi, bh));
+        let Some(bmap) = sample_anchors.get(&npi) else {
+            continue;
+        };
+        if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
+            non_anchor_by_parent.entry(pid).or_default().push((npi, bh));
         }
     }
-    let high_rho = detect_high_rho_pairs(&rare_all, 15);
-    let rho_peers = build_same_channel_rho_peers(&high_rho);
+    let (family_of, echo_edges, blocked_echo_family_merges) =
+        build_complete_link_echo_families_with_stats(
+            &non_anchor_by_parent,
+            ECHO_FAMILY_MIN_PAIRS,
+            ECHO_FAMILY_MIN_SHARED_NPIS,
+        );
     drop(rare_f);
     drop(rare_m);
-    drop(rare_all);
+    drop(non_anchor_by_parent);
 
     // Compute per-source avg_locs_per_npi from deduplicated sample & build EM inputs.
     let mut sf_by_npi: HashMap<u64, Vec<(u64, u16)>> = HashMap::new();
@@ -2000,21 +2000,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     }
-    let em: EmModel = quantize_em_model(fit_dawid_skene_em(
+    let em: EmModel = quantize_em_model(fit_dawid_skene_em_v11(
         &em_samples,
         &sample_f_avg,
         &sample_m_avg,
+        &family_of,
         args.em_iters,
     ));
     let default_fhir_rel = quantize_reliability_for_storage(SourceReliability::default_fhir());
     let default_mrf_rel = quantize_reliability_for_storage(SourceReliability::default_mrf());
     eprintln!(
-        "[{:.1}s] fit Dawid-Skene EM ({} iters, {} sample NPIs, {} clone merges, {} high-rho pairs)",
+        "[{:.1}s] fit V11 GLS-tempered EM ({} iters, {} sample NPIs, {} clone merges, {} echo edges)",
         t0.elapsed().as_secs_f64(),
         args.em_iters,
         em_samples.len(),
         clone_map_f.len() + clone_map_m.len(),
-        high_rho.len()
+        echo_edges.len()
     );
     drop(sample_anchors);
     drop(sample_fhir);
@@ -2103,7 +2104,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut credit_rows = 0u64;
 
             let mut confirmed_offices: HashSet<(u64, [u8; 16])> = HashSet::new();
-            let mut secondary_offices: HashSet<(u64, [u8; 16])> = HashSet::new();
             let mut si = 0usize;
             let mut pi = 0usize;
             while si < srows.len() {
@@ -2138,9 +2138,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 });
 
                 // Exact office anchors are strictly scoped to (resolved_site_hash, office_key).
-                // Primary office anchors are added only after hardened stale-primary revocation.
+                // Primary office anchors are added only after family-based stale-primary revocation.
                 confirmed_offices.clear();
-                secondary_offices.clear();
                 let is_org = npi_stage
                     .iter()
                     .any(|r| (r.flags & FLAG_IS_MAIL) == 0 && (r.flags & FLAG_IS_ORG) != 0);
@@ -2194,11 +2193,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 && let Some(key) = r.office_key
                             {
                                 confirmed_offices.insert((bh, key));
-                            }
-                            if (r.flags & FLAG_IS_NPPES_SECONDARY) != 0
-                                && let Some(key) = r.office_key
-                            {
-                                secondary_offices.insert((bh, key));
                             }
                             if (r.flags & FLAG_IS_CMS_DOC) != 0 {
                                 has_doc = true;
@@ -2319,36 +2313,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
                 let mut active_payer_idx: HashMap<(u8, u16), usize> =
                     HashMap::with_capacity(fhir_nlocs.len() + mrf_nlocs.len());
-                let mut active_payers: Vec<ActivePayerInfo> =
+                let mut active_payers: Vec<V11ActivePayer> =
                     Vec::with_capacity(fhir_nlocs.len() + mrf_nlocs.len());
                 let mut sorted_fhir_pids: Vec<u16> = fhir_nlocs.keys().copied().collect();
                 sorted_fhir_pids.sort_unstable();
                 for pid in sorted_fhir_pids {
                     let rel = em.fhir.get(&pid).copied().unwrap_or(default_fhir_rel);
+                    let fam = family_of.get(&pid).copied().unwrap_or(pid);
                     let idx = active_payers.len();
                     active_payer_idx.insert((b'f', pid), idx);
-                    active_payers.push(ActivePayerInfo {
+                    active_payers.push(V11ActivePayer {
                         channel: b'f',
                         parent_id: pid,
+                        family_id: fam,
+                        n_locs: fhir_nlocs[&pid],
                         rel,
-                        present_mask: BldgBitset::new(bmetas.len()),
-                        positive_mask: BldgBitset::new(bmetas.len()),
-                        positive_count: 0,
+                        is_informative: is_informative_source(rel),
                     });
                 }
                 let mut sorted_mrf_pids: Vec<u16> = mrf_nlocs.keys().copied().collect();
                 sorted_mrf_pids.sort_unstable();
                 for pid in sorted_mrf_pids {
                     let rel = em.mrf.get(&pid).copied().unwrap_or(default_mrf_rel);
+                    let fam = family_of.get(&pid).copied().unwrap_or(pid);
                     let idx = active_payers.len();
                     active_payer_idx.insert((b'm', pid), idx);
-                    active_payers.push(ActivePayerInfo {
+                    active_payers.push(V11ActivePayer {
                         channel: b'm',
                         parent_id: pid,
+                        family_id: fam,
+                        n_locs: mrf_nlocs[&pid],
                         rel,
-                        present_mask: BldgBitset::new(bmetas.len()),
-                        positive_mask: BldgBitset::new(bmetas.len()),
-                        positive_count: 0,
+                        is_informative: is_informative_source(rel),
                     });
                 }
 
@@ -2356,98 +2352,67 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 struct BldgPayerAgg {
                     f_cnt: u32,
                     m_cnt: u32,
-                    f_pos_cnt: u32,
-                    m_pos_cnt: u32,
+                    positive_family_count: u32,
                     f_cred: f64,
                     m_cred: f64,
-                    pos_sum: f64,
                     min_nlocs: u32,
-                    strongest_vote: f64,
-                    second_strongest_vote: f64,
                 }
                 let mut baggs = vec![BldgPayerAgg::default(); bmetas.len()];
                 let mut bldg_positive_parents: Vec<HashSet<u16>> =
                     vec![HashSet::new(); bmetas.len()];
-                let mut bldg_present_pos: Vec<HashMap<(u8, u16), f64>> =
-                    vec![HashMap::new(); bmetas.len()];
-                let mut bldg_present_list: Vec<Vec<(u8, u16, f64)>> =
+                let mut bldg_present_indices: Vec<Vec<usize>> = vec![Vec::new(); bmetas.len()];
+                let mut bldg_present_tuples: Vec<Vec<(u8, u16, u16)>> =
+                    vec![Vec::new(); bmetas.len()];
+                let mut bldg_positive_tuples: Vec<Vec<(u8, u16, u16)>> =
                     vec![Vec::new(); bmetas.len()];
 
                 let mut f_credit_terms: Vec<(f64, &str)> = Vec::new();
                 let mut m_credit_terms: Vec<(f64, &str)> = Vec::new();
+                let mut bldg_pos_fams: HashSet<u16> = HashSet::new();
                 for bidx in 0..bmetas.len() {
                     let agg = &mut baggs[bidx];
                     f_credit_terms.clear();
                     m_credit_terms.clear();
+                    bldg_pos_fams.clear();
                     for &(ch, present_ids) in &[
                         (b'f', &bldg_f_parents[bidx]),
                         (b'm', &bldg_m_parents[bidx]),
                     ] {
                         for &pid in present_ids.iter() {
-                            let (nl, rel) = if ch == b'f' {
-                                (
-                                    fhir_nlocs[&pid],
-                                    em.fhir.get(&pid).copied().unwrap_or(default_fhir_rel),
-                                )
-                            } else {
-                                (
-                                    mrf_nlocs[&pid],
-                                    em.mrf.get(&pid).copied().unwrap_or(default_mrf_rel),
-                                )
+                            let Some(&ap_idx) = active_payer_idx.get(&(ch, pid)) else {
+                                continue;
                             };
-                            let n_co = rho_peers.get(&(ch, pid)).map_or(0, |peers| {
-                                present_ids
-                                    .iter()
-                                    .filter(|&&other| other != pid && peers.contains_key(&other))
-                                    .count()
-                            });
-                            let pos = rel.llr_pos
-                                * extreme_fanout_multiplier(nl, is_org)
-                                * high_rho_multiplier(n_co);
-                            if let Some(&ap_idx) = active_payer_idx.get(&(ch, pid)) {
-                                active_payers[ap_idx].present_mask.set(bidx);
-                                if pos > 0.0 {
-                                    active_payers[ap_idx].positive_mask.set(bidx);
-                                    active_payers[ap_idx].positive_count += 1;
-                                }
-                            }
-                            if pos > 0.0 {
+                            let ap = active_payers[ap_idx];
+                            bldg_present_indices[bidx].push(ap_idx);
+                            bldg_present_tuples[bidx].push((ch, pid, ap.family_id));
+                            if ap.is_informative {
                                 bldg_positive_parents[bidx].insert(pid);
+                                bldg_positive_tuples[bidx].push((ch, pid, ap.family_id));
+                                bldg_pos_fams.insert(ap.family_id);
                             }
-                            bldg_present_pos[bidx].insert((ch, pid), pos);
-                            bldg_present_list[bidx].push((ch, pid, pos));
                             if ch == b'f' {
                                 agg.f_cnt += 1;
-                                if pos > 0.0 {
-                                    agg.f_pos_cnt += 1;
-                                }
                                 f_credit_terms.push((
-                                    per_npi_fanout_credit(nl),
+                                    per_npi_fanout_credit(ap.n_locs),
                                     parent_names[pid as usize].as_str(),
                                 ));
                             } else {
                                 agg.m_cnt += 1;
-                                if pos > 0.0 {
-                                    agg.m_pos_cnt += 1;
-                                }
                                 m_credit_terms.push((
-                                    per_npi_fanout_credit(nl),
+                                    per_npi_fanout_credit(ap.n_locs),
                                     parent_names[pid as usize].as_str(),
                                 ));
                             }
-                            agg.pos_sum += pos;
                             agg.min_nlocs = if agg.min_nlocs == 0 {
-                                nl
+                                ap.n_locs
                             } else {
-                                agg.min_nlocs.min(nl)
+                                agg.min_nlocs.min(ap.n_locs)
                             };
                         }
                     }
+                    agg.positive_family_count = bldg_pos_fams.len() as u32;
                     agg.f_cred = sum_credits_ascending(&mut f_credit_terms);
                     agg.m_cred = sum_credits_ascending(&mut m_credit_terms);
-                    let (m1, m2) = top_two_votes(bldg_present_list[bidx].iter().map(|x| x.2));
-                    agg.strongest_vote = m1;
-                    agg.second_strongest_vote = m2;
                 }
 
                 let is_regionally_skipped = |ch: u8, pid: u16, st: [u8; 2]| -> bool {
@@ -2471,30 +2436,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let revoke_stale_pri = if is_org || !has_pri_any || has_recent_registry {
                     false
                 } else {
-                    let revoke_metas: Vec<RevokeBuildingMeta> = bmetas
+                    let revoke_metas: Vec<V11RevokeBuildingMeta> = bmetas
                         .iter()
                         .enumerate()
-                        .map(|(i, bm)| RevokeBuildingMeta {
+                        .map(|(i, bm)| V11RevokeBuildingMeta {
                             has_pri: bm.has_pri,
                             has_recent_pri: bm.has_recent_pri,
                             has_doc: bm.has_doc,
                             has_pecos: bm.has_pecos,
                             geo: bm.geo,
                             state: bm.state,
-                            positive_payer_count: baggs[i].f_pos_cnt + baggs[i].m_pos_cnt,
-                            present_payers: bldg_present_list[i]
-                                .iter()
-                                .map(|&(c, p, _)| (c, p))
-                                .collect(),
-                            positive_payers: bldg_present_list[i]
-                                .iter()
-                                .filter(|&&(_, _, pos)| pos > 0.0)
-                                .map(|&(c, p, _)| (c, p))
-                                .collect(),
+                            positive_family_count: baggs[i].positive_family_count,
+                            present_payers: std::mem::take(&mut bldg_present_tuples[i]),
+                            positive_payers: std::mem::take(&mut bldg_positive_tuples[i]),
                         })
                         .collect();
-                    evaluate_stale_primary_revocation(
-                        &RevokeStalePrimaryInput {
+                    evaluate_stale_primary_revocation_v11(
+                        &V11RevokeStalePrimaryInput {
                             buildings: &revoke_metas,
                             is_organization: is_org,
                             has_recent_registry_activity: has_recent_registry,
@@ -2523,7 +2481,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         has_recent_pri: bm.has_recent_pri,
                         has_doc: bm.has_doc,
                         has_pecos: bm.has_pecos,
-                        positive_payer_count: baggs[i].f_pos_cnt + baggs[i].m_pos_cnt,
+                        positive_payer_count: baggs[i].positive_family_count,
                         geo: bm.geo,
                     })
                     .collect();
@@ -2539,11 +2497,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if states.is_empty() {
                         let has_corr_doc = bmetas.iter().enumerate().any(|(i, bm)| {
                             bm.has_doc
-                                && (baggs[i].f_pos_cnt + baggs[i].m_pos_cnt)
+                                && baggs[i].positive_family_count
                                     >= ANCHOR_CORROBORATION_MIN_PAYERS
                         });
                         for (i, bm) in bmetas.iter().enumerate() {
-                            let qual = (baggs[i].f_pos_cnt + baggs[i].m_pos_cnt)
+                            let qual = baggs[i].positive_family_count
                                 >= ANCHOR_CORROBORATION_MIN_PAYERS
                                 && if has_corr_doc {
                                     bm.has_doc
@@ -2560,114 +2518,71 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     primary_states
                 };
 
-                let mut b_scores: Vec<BuildingV10Score> = Vec::with_capacity(bmetas.len());
-                let mut b_base_debits: Vec<HashMap<(u8, u16), f64>> =
-                    vec![HashMap::new(); bmetas.len()];
+                let v11_inputs: Vec<V11BuildingInput> = bmetas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, bm)| {
+                        let is_anchor = is_anchor_flags[i];
+                        let dist = if is_anchor && bm.geo.is_some() {
+                            Some(0.0)
+                        } else if let Some((lat, lon)) = bm.geo
+                            && !anchor_geos.is_empty()
+                        {
+                            anchor_geos
+                                .iter()
+                                .map(|&(al, ao)| haversine_miles(al, ao, lat, lon))
+                                .fold(None, |acc: Option<f64>, d| {
+                                    Some(acc.map_or(d, |cur| cur.min(d)))
+                                })
+                        } else {
+                            None
+                        };
+                        let moved_oos = bm.state != [0, 0]
+                            && !active_anchor_states.is_empty()
+                            && !active_anchor_states.contains(&bm.state);
+                        V11BuildingInput {
+                            has_cms_doctors: bm.has_doc,
+                            has_pecos_ffs: bm.has_pecos,
+                            eff_has_nppes_primary: bm.has_pri && !revoke_stale_pri,
+                            has_recent_nppes_primary: bm.has_recent_pri,
+                            has_street_row: bm.has_street_row,
+                            state: bm.state,
+                            distance_to_anchor_miles: dist,
+                            is_distance_anchor: is_anchor,
+                            moved_out_of_state: moved_oos,
+                            present_payer_indices: std::mem::take(&mut bldg_present_indices[i]),
+                        }
+                    })
+                    .collect();
+
+                let b_scores = score_npi_v11(
+                    &v11_inputs,
+                    &active_payers,
+                    n_doc_bldgs,
+                    n_pecos_bldgs,
+                    eff_has_pri_any,
+                    is_org,
+                    is_regionally_skipped,
+                );
+
                 let mut payer_logits: Vec<BTreeMap<&str, f64>> =
                     vec![BTreeMap::new(); bmetas.len()];
-                let mut weight_cache = CoContractWeightCache::new(active_payers.len());
-
                 for (i, bm) in bmetas.iter().enumerate() {
-                    let is_anchor = is_anchor_flags[i];
-                    let dist = if is_anchor && bm.geo.is_some() {
-                        Some(0.0)
-                    } else if let Some((lat, lon)) = bm.geo
-                        && !anchor_geos.is_empty()
-                    {
-                        anchor_geos
-                            .iter()
-                            .map(|&(al, ao)| haversine_miles(al, ao, lat, lon))
-                            .fold(None, |acc: Option<f64>, d| {
-                                Some(acc.map_or(d, |cur| cur.min(d)))
-                            })
-                    } else {
-                        None
-                    };
-                    let moved_oos = bm.state != [0, 0]
-                        && !active_anchor_states.is_empty()
-                        && !active_anchor_states.contains(&bm.state);
-                    let eff_has_pri = bm.has_pri && !revoke_stale_pri;
-                    let agg = baggs[i];
-                    let pos_cnt = agg.f_pos_cnt + agg.m_pos_cnt;
-                    let (full_sil, ppcc_sil, sil_debits) = compute_building_ppcc_silence(
-                        i,
-                        bm.state,
-                        is_org,
-                        &active_payers,
-                        &mut weight_cache,
-                        is_regionally_skipped,
-                    );
-                    let score = compute_building_v10_logits(&BuildingV10ScoreInput {
-                        has_cms_doctors: bm.has_doc,
-                        has_pecos_ffs: bm.has_pecos,
-                        eff_has_nppes_primary: eff_has_pri,
-                        has_recent_nppes_primary: bm.has_recent_pri,
-                        n_cms_doctors_buildings: n_doc_bldgs,
-                        n_pecos_ffs_buildings: n_pecos_bldgs,
-                        eff_npi_has_primary_anywhere: eff_has_pri_any,
-                        is_organization: is_org,
-                        has_street_row: bm.has_street_row,
-                        distance_to_anchor_miles: dist,
-                        is_distance_anchor: is_anchor,
-                        moved_out_of_state: moved_oos,
-                        present_pos_sum: agg.pos_sum,
-                        distinct_payer_count: agg.f_cnt + agg.m_cnt,
-                        positive_payer_count: pos_cnt,
-                        full_silence_logit: full_sil,
-                        ppcc_silence_logit: ppcc_sil,
-                    });
-                    b_scores.push(score);
-
-                    let rel_debit = if pos_cnt == 2 {
-                        score.pri_relief + score.doc_relief
-                    } else {
-                        0.0
-                    };
-                    for &(ch, pid, pos) in &bldg_present_list[i] {
-                        let d_sil = sil_debits.get(&(ch, pid)).copied().unwrap_or(0.0);
-                        let base_debit = clamped_v10_base_debit(pos, d_sil, rel_debit);
-                        b_base_debits[i].insert((ch, pid), base_debit);
+                    let pre_suite_z = b_scores[i].pre_suite_logit;
+                    for &(ch, pid, debit) in &b_scores[i].complete_debits {
                         let pname = &parent_names[pid as usize];
-                        let credit = round5(base_debit);
+                        let credit = ceil_conservative_debit_6(pre_suite_z, debit);
                         payer_logits[i].insert(pname.as_str(), credit);
                         if credits_file.is_some() {
                             write!(&mut out_credits, "{npi}\t")?;
                             write_pg_escaped(&mut out_credits, bm.bk)?;
                             out_credits.write_all(b"\t")?;
                             write_pg_escaped(&mut out_credits, pname)?;
-                            writeln!(&mut out_credits, "\t{}\t{credit:.5}", char::from(ch))?;
+                            writeln!(&mut out_credits, "\t{}\t{credit:.6}", char::from(ch))?;
                             credit_rows += 1;
                         }
                     }
                 }
-                let best_guard = best_street_office_logit(
-                    b_scores
-                        .iter()
-                        .map(|s| s.guard_logit)
-                        .zip(bmetas.iter().map(|bm| bm.has_street_row)),
-                );
-
-                // Lazily cache counterfactual best_guard_without_p for uncapped individual rows.
-                let street_guard_bldgs: Vec<StreetGuardBuilding<'_>> =
-                    if !is_org && bmetas.len() > 1 {
-                        bmetas
-                            .iter()
-                            .enumerate()
-                            .map(|(i, bm)| StreetGuardBuilding {
-                                has_street_row: bm.has_street_row,
-                                unclipped_guard_logit: b_scores[i].unclipped_guard_logit,
-                                distinct_payer_count: baggs[i].f_cnt + baggs[i].m_cnt,
-                                eff_is_anchored: bm.has_doc
-                                    || bm.has_pecos
-                                    || (bm.has_pri && !revoke_stale_pri),
-                                state: bm.state,
-                                present_pos_by_payer: &bldg_present_pos[i],
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                let mut best_guard_wo_cache: HashMap<(u8, u16), f64> = HashMap::new();
 
                 // Evaluate per-site typed subpremise conflicts and sole LOO pivotal parents.
                 let suite_decisions: Vec<HashMap<[u8; 16], SuiteConflictDecision>> = bmetas
@@ -2730,30 +2645,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 .unwrap();
                             let agg = baggs[bidx];
                             let bm = &bmetas[bidx];
-                            let bscore = b_scores[bidx];
+                            let bscore = &b_scores[bidx];
                             let d_count = agg.f_cnt + agg.m_cnt;
-                            let is_confirmed = r
-                                .office_key
-                                .is_some_and(|key| confirmed_offices.contains(&(bm.bh, key)));
-                            let is_secondary = r
-                                .office_key
-                                .is_some_and(|key| secondary_offices.contains(&(bm.bh, key)));
-                            let exact_set = r
-                                .office_key
-                                .and_then(|key| exact_office_payers.get(&(bm.bh, key)));
-                            let exact_payers = exact_set.map_or(0, HashSet::len) as u32;
-                            let (mut logit, margin_capped) =
-                                apply_v10_full_margin(&FullMarginInput {
-                                    guard_logit: bscore.guard_logit,
-                                    adj_logit: bscore.adj_logit,
-                                    best_guard_logit: best_guard,
-                                    is_organization: is_org,
-                                    is_confirmed,
-                                    is_secondary,
-                                    distinct_payer_count: d_count,
-                                    exact_payer_count: exact_payers,
-                                    strongest_vote: agg.strongest_vote,
-                                });
+                            let mut logit = bscore.pre_suite_logit;
                             let suite_decision = r
                                 .office_key
                                 .and_then(|key| suite_decisions[bidx].get(&key))
@@ -2771,77 +2665,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 (r.flags & FLAG_PREC_UNKNOWN) != 0,
                                 (r.flags & FLAG_PREC_CITY_ZIP) != 0,
                             );
-                            let eff_has_pri = bm.has_pri && !revoke_stale_pri;
-                            let is_anchored = bm.has_doc || eff_has_pri || bm.has_pecos;
+                            let is_anchored = bscore.eff_is_anchored;
                             let emit_unanchored_zero = !is_anchored && bm.has_pri;
-                            let capped_raw = (logit < bscore.adj_logit).then_some(bscore.adj_logit);
-
-                            let mut row_override_credits: Option<BTreeMap<&str, f64>> = None;
-                            if !is_org
-                                && !margin_capped
-                                && !suite_decision.should_dampen
-                                && logit > BELOW_DEFAULT_LOGIT
-                                && bmetas.len() > 1
-                                && !bldg_present_list[bidx].is_empty()
-                            {
-                                for &(ch, pid, pos) in &bldg_present_list[bidx] {
-                                    let base_debit = b_base_debits[bidx][&(ch, pid)];
-                                    let best_g_wo = *best_guard_wo_cache
-                                        .entry((ch, pid))
-                                        .or_insert_with(|| {
-                                            let rem_neg = active_payer_idx
-                                                .get(&(ch, pid))
-                                                .map_or(0.0, |&idx| active_payers[idx].rel.llr_neg);
-                                            best_guard_without_payer(
-                                                &street_guard_bldgs,
-                                                ch,
-                                                pid,
-                                                rem_neg,
-                                                is_regionally_skipped,
-                                            )
-                                        });
-                                    let exact_wo = if exact_set.is_some_and(|s| s.contains(&pid)) {
-                                        exact_payers.saturating_sub(1)
-                                    } else {
-                                        exact_payers
-                                    };
-                                    let rem_strong = remaining_strongest(
-                                        pos,
-                                        agg.strongest_vote,
-                                        agg.second_strongest_vote,
-                                    );
-                                    let adj_debit =
-                                        margin_transition_loo_debit(&MarginTransitionInput {
-                                            base_debit,
-                                            unclipped_guard_logit: bscore.unclipped_guard_logit,
-                                            adj_logit: bscore.adj_logit,
-                                            best_guard_wo_p: best_g_wo,
-                                            removed_pos: pos,
-                                            remaining_strongest_vote: rem_strong,
-                                            distinct_payer_count: d_count,
-                                            eff_is_anchored: is_anchored,
-                                            is_confirmed,
-                                            is_secondary,
-                                            exact_payers_wo_p: exact_wo,
-                                        });
-                                    if adj_debit > base_debit + 1e-12 {
-                                        let map = row_override_credits
-                                            .get_or_insert_with(|| payer_logits[bidx].clone());
-                                        map.insert(
-                                            parent_names[pid as usize].as_str(),
-                                            round5(adj_debit),
-                                        );
-                                    }
-                                }
-                            }
-                            let credits_ref =
-                                row_override_credits.as_ref().unwrap_or(&payer_logits[bidx]);
-                            let logits_json = serialize_row_payer_logits(
-                                credits_ref,
+                            let capped_raw =
+                                (logit < bscore.pre_suite_logit).then_some(bscore.pre_suite_logit);
+                            let logits_json = serialize_row_payer_logits_with_flags(
+                                &payer_logits[bidx],
                                 is_anchored,
                                 emit_unanchored_zero,
                                 capped_raw,
                                 suite_pivotal_parent,
+                                true,
                             )?;
                             (
                                 d_count,
@@ -2957,6 +2791,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let cov = covered_states_map
                 .get(&(b'f', pid))
                 .map_or(&[][..], Vec::as_slice);
+            let fam_root = interner.name(family_of.get(&pid).copied().unwrap_or(pid));
             sources.push(SourceStatOut {
                 channel: "f".to_owned(),
                 parent_key: interner.name(pid).to_owned(),
@@ -2967,13 +2802,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 llr_pos: (sr.llr_pos * 1_000_000.0).round() / 1_000_000.0,
                 llr_neg: (sr.llr_neg * 1_000_000.0).round() / 1_000_000.0,
                 covered_states: format_covered_states(cov),
-                high_rho_peers: format_high_rho_peers(rho_peers.get(&(b'f', pid)), parent_names),
+                high_rho_peers: Some(format_echo_family_meta(fam_root)),
             });
         }
         for (&pid, &sr) in &em.mrf {
             let cov = covered_states_map
                 .get(&(b'm', pid))
                 .map_or(&[][..], Vec::as_slice);
+            let fam_root = interner.name(family_of.get(&pid).copied().unwrap_or(pid));
             sources.push(SourceStatOut {
                 channel: "m".to_owned(),
                 parent_key: interner.name(pid).to_owned(),
@@ -2984,7 +2820,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 llr_pos: (sr.llr_pos * 1_000_000.0).round() / 1_000_000.0,
                 llr_neg: (sr.llr_neg * 1_000_000.0).round() / 1_000_000.0,
                 covered_states: format_covered_states(cov),
-                high_rho_peers: format_high_rho_peers(rho_peers.get(&(b'm', pid)), parent_names),
+                high_rho_peers: Some(format_echo_family_meta(fam_root)),
             });
         }
         sources.sort_by(|a, b| {
@@ -3014,15 +2850,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .then_with(|| a.source_parent.cmp(&b.source_parent))
         });
 
-        let high_rho_pairs = high_rho
+        let mut fam_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (&pid, &root) in &family_of {
+            fam_groups
+                .entry(interner.name(root).to_owned())
+                .or_default()
+                .push(interner.name(pid).to_owned());
+        }
+        let mut echo_families: Vec<Vec<String>> = fam_groups
+            .into_values()
+            .filter(|members| members.len() > 1)
+            .map(|mut members| {
+                members.sort();
+                members.dedup();
+                members
+            })
+            .collect();
+        echo_families.sort();
+
+        let high_rho_pairs = echo_edges
             .into_iter()
-            .map(|(l, r, rho, shared)| HighRhoOut {
-                left_channel: (l.0 as char).to_string(),
-                left_parent: interner.name(l.1).to_owned(),
-                right_channel: (r.0 as char).to_string(),
-                right_parent: interner.name(r.1).to_owned(),
-                rho: (rho * 10000.0).round() / 10000.0,
-                shared_npis: shared,
+            .take(HIGH_RHO_DIAGNOSTIC_MAX_PAIRS)
+            .map(|edge| HighRhoOut {
+                left_channel: "cross".to_owned(),
+                left_parent: interner.name(edge.left_parent).to_owned(),
+                right_channel: "cross".to_owned(),
+                right_parent: interner.name(edge.right_parent).to_owned(),
+                rho: (edge.similarity * 10000.0).round() / 10000.0,
+                shared_npis: edge.shared_npis,
             })
             .collect();
 
@@ -3056,6 +2911,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             q_pri: (em.q_pri * 10000.0).round() / 10000.0,
             elapsed_seconds: (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
             clone_merges,
+            echo_families,
+            blocked_echo_family_merges,
             high_rho_pairs,
             sources,
         };

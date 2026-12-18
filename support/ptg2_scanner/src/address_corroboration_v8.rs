@@ -144,6 +144,17 @@ pub fn format_high_rho_peers(
     Some(out)
 }
 
+/// Format V11 echo-family metadata stored in `address_corroboration_source_stats.high_rho_peers`
+/// (`{"_family": "<canonical_root>"}`), preserving zero-migration JSONB storage.
+pub fn format_echo_family_meta(family_root: &str) -> BTreeMap<String, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    out.insert(
+        "_family".to_owned(),
+        serde_json::Value::String(family_root.to_owned()),
+    );
+    out
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum LogitJsonValue<'a> {
@@ -157,8 +168,36 @@ pub fn round5(val: f64) -> f64 {
     (val * 100_000.0).round() / 100_000.0
 }
 
+/// Conservative 6-decimal ceiling for persisted V11 LOO debits computed relative
+/// to the persisted `f32` (`real`) global logit basis so `score(gl_f32 - stored_debit)`
+/// can never cross an integer score cutoff above the exact counterfactual `score(z_wo)`.
+#[inline]
+pub fn ceil_conservative_debit_6(pre_suite_logit: f64, exact_debit: f64) -> f64 {
+    if !exact_debit.is_finite() || exact_debit <= 0.0 {
+        return 0.0;
+    }
+    let z_wo = pre_suite_logit - exact_debit;
+    let gl_f32 = f64::from(pre_suite_logit as f32);
+    let raw = (gl_f32 - z_wo).max(0.0);
+    let mut d = (((raw - 1e-11).max(0.0)) * 1_000_000.0).ceil() / 1_000_000.0;
+    let exact_sc = (100.0 / (1.0 + (-z_wo).exp()) + 0.5).floor() as i32;
+    let recon_sc = (100.0 / (1.0 + (-(gl_f32 - d)).exp()) + 0.5).floor() as i32;
+    if recon_sc > exact_sc {
+        d = ((d * 1_000_000.0).round() + 1.0) / 1_000_000.0;
+    }
+    d
+}
+
+/// Conservative 6-decimal floor for persisted `_raw_logit` on suite-dampened rows
+/// so `raw_logit_stored <= gl_f32` and `raw_logit_stored - stored_debit <= z_wo`.
+#[inline]
+pub fn floor_raw_logit_6(pre_suite_logit: f64) -> f64 {
+    let gl_f32 = f64::from(pre_suite_logit as f32);
+    ((gl_f32 + 1e-11) * 1_000_000.0).floor() / 1_000_000.0
+}
+
 /// Serialize per-row `payer_positive_logits` JSONB with optional reserved LOO
-/// metadata (`_anchored`, `_raw_logit`, `_suite_pivotal_parent`).
+/// metadata (`_anchored`, `_complete_debit`, `_raw_logit`, `_suite_pivotal_parent`).
 /// Emits explicit `"_anchored": 0` for revoked stale primaries even when zero
 /// payers are listed so downstream LOO does not fall back to raw primary masks.
 pub fn serialize_row_payer_logits(
@@ -167,6 +206,27 @@ pub fn serialize_row_payer_logits(
     emit_unanchored_zero: bool,
     capped_raw_logit: Option<f64>,
     suite_pivotal_parent: Option<&str>,
+) -> Result<String, serde_json::Error> {
+    serialize_row_payer_logits_with_flags(
+        base_credits,
+        is_anchored,
+        emit_unanchored_zero,
+        capped_raw_logit,
+        suite_pivotal_parent,
+        false,
+    )
+}
+
+/// Serialize per-row V11 `payer_positive_logits` JSONB with explicit `"_complete_debit": 1`
+/// whenever payer entries are present, telling LOO consumers the zero-evidence step
+/// is already folded into each parent's complete monotonic debit.
+pub fn serialize_row_payer_logits_with_flags(
+    base_credits: &BTreeMap<&str, f64>,
+    is_anchored: bool,
+    emit_unanchored_zero: bool,
+    capped_raw_logit: Option<f64>,
+    suite_pivotal_parent: Option<&str>,
+    complete_debit: bool,
 ) -> Result<String, serde_json::Error> {
     if base_credits.is_empty() && !emit_unanchored_zero {
         return Ok("{}".to_owned());
@@ -181,8 +241,16 @@ pub fn serialize_row_payer_logits(
         map.insert("_anchored", LogitJsonValue::Int(0));
     }
     if !base_credits.is_empty() {
+        if complete_debit {
+            map.insert("_complete_debit", LogitJsonValue::Int(1));
+        }
         if let Some(raw) = capped_raw_logit {
-            map.insert("_raw_logit", LogitJsonValue::Float(round5(raw)));
+            let stored_raw = if complete_debit {
+                floor_raw_logit_6(raw)
+            } else {
+                round5(raw)
+            };
+            map.insert("_raw_logit", LogitJsonValue::Float(stored_raw));
         }
         if let Some(pivotal) = suite_pivotal_parent {
             map.insert("_suite_pivotal_parent", LogitJsonValue::Str(pivotal));

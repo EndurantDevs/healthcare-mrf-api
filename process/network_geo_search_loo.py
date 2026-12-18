@@ -80,11 +80,15 @@ def _loo_score_expr(credit_alias: str = "c", *, has_inline_logits: bool = False)
         is_anchored_expr = (
             f"COALESCE((a.payer_positive_logits->>'_anchored')::double precision <> 0, ({row_anchor_fallback}))"
         )
+        zero_ev_penalty = (
+            "CASE WHEN a.payer_positive_logits @> '{\"_complete_debit\": 1}'::jsonb THEN 0.0 "
+            f"WHEN COALESCE(a.distinct_payer_count, 0) <= 1 AND NOT ({is_anchored_expr}) THEN 1.50 ELSE 0.0 END"
+        )
     else:
         is_anchored_expr = f"({row_anchor_fallback})"
-    zero_ev_penalty = (
-        f"CASE WHEN COALESCE(a.distinct_payer_count, 0) <= 1 AND NOT ({is_anchored_expr}) THEN 1.50 ELSE 0.0 END"
-    )
+        zero_ev_penalty = (
+            f"CASE WHEN COALESCE(a.distinct_payer_count, 0) <= 1 AND NOT ({is_anchored_expr}) THEN 1.50 ELSE 0.0 END"
+        )
     if has_inline_logits:
         base_loo_logit = (
             "CASE WHEN a.payer_positive_logits ? '_raw_logit' "
@@ -107,13 +111,13 @@ def _loo_credit_rows_sql(credit_table: str | None, *, has_inline_logits: bool) -
     arms = []
     if has_inline_logits:
         arms.append(
-            "SELECT key AS parent_key, value::real AS pos_logit "
+            "SELECT key AS parent_key, value::double precision AS pos_logit "
             "FROM jsonb_each_text(a.payer_positive_logits) WHERE left(key, 1) <> '_'"
         )
     if credit_table:
         legacy_only = " AND a.payer_positive_logits IS NULL" if has_inline_logits else ""
         arms.append(
-            f"SELECT parent_key, pos_logit FROM {credit_table} legacy "
+            f"SELECT parent_key, pos_logit::double precision AS pos_logit FROM {credit_table} legacy "
             "WHERE legacy.npi = COALESCE(a.npi, a.inferred_npi) AND legacy.building_key = a.building_key" + legacy_only
         )
     return " UNION ALL ".join(arms)
