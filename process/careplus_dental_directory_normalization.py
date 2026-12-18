@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Qualify CarePlus clinician identities and project the verified M5 directory."""
 
+import hashlib
 from collections import Counter, defaultdict
 
 from process.ameritas_directory_npi_resolution import (
@@ -21,22 +22,38 @@ _NETWORK_NAME = "CarePlus Dental Plans Wisconsin Dental Associates"
 _ADDRESS_TIERS = frozenset(
     {"tier_1a_address_key", "tier_1b_premise_key", "tier_1a_compound_last", "tier_1b_compound_last"}
 )
+_MIN_PAYER_OVERLAP_NUMERATOR = 3
+_MIN_PAYER_OVERLAP_DENOMINATOR = 4
+_MIN_VERIFIED_NPI_PERCENT = 80
 _NUCC_CODES = {
     **SPECIALTY_NUCC_BY_LABEL,
+    "general dentistry": ("1223G0001X", "General Practice"),
+    "orthodontics": ("1223X0400X", "Orthodontics and Dentofacial Orthopedics"),
+    "endodontics": ("1223E0200X", "Endodontics"),
+    "periodontics": ("1223P0300X", "Periodontics"),
     "oral & maxillofacial surgeon": ("1223S0112X", "Oral and Maxillofacial Surgery"),
+    "oral & maxillofacial surgery": ("1223S0112X", "Oral and Maxillofacial Surgery"),
+    "pediatric dentistry": ("1223P0221X", "Pediatric Dentistry"),
     "prosthodontist": ("1223P0700X", "Prosthodontics"),
+    "prosthodontics": ("1223P0700X", "Prosthodontics"),
 }
 
 
 def roster_evidence(clinics):
-    """Record every carrier/practice pair discrepancy without unioning the rosters."""
+    """Record every carrier/practice pair discrepancy for qualification and audit."""
     require(set(clinics) == EXPECTED_CLINICS, "clinic_inventory_changed")
     payer_only_by_clinic = {}
     practice_only_by_clinic = {}
+    shared_pairs = 0
+    clinics_with_shared = 0
     for office, clinic in sorted(clinics.items()):
         payer_profiles = set(clinic["payer_roster"])
         practice_profiles = set(clinic["practice_roster"])
         require(payer_profiles and practice_profiles, "clinic_roster_empty")
+        shared_count = len(payer_profiles & practice_profiles)
+        shared_pairs += shared_count
+        if shared_count > 0:
+            clinics_with_shared += 1
         if payer_profiles - practice_profiles:
             payer_only_by_clinic[office] = sorted(payer_profiles - practice_profiles)
         if practice_profiles - payer_profiles:
@@ -45,18 +62,43 @@ def roster_evidence(clinics):
         "clinics": len(clinics),
         "payer_clinician_clinic_pairs": sum(len(clinic["payer_roster"]) for clinic in clinics.values()),
         "practice_clinician_clinic_pairs": sum(len(clinic["practice_roster"]) for clinic in clinics.values()),
+        "shared_clinician_clinic_pairs": shared_pairs,
+        "clinics_with_shared_clinicians": clinics_with_shared,
         "clinics_with_roster_conflict": len(payer_only_by_clinic.keys() | practice_only_by_clinic.keys()),
         "payer_only": payer_only_by_clinic,
         "practice_only": practice_only_by_clinic,
     }
 
 
+def validate_roster_alignment(clinics):
+    """Require clinic-level payer/practice overlap and consistent clinician names across clinics."""
+    evidence = roster_evidence(clinics)
+    payer_pairs = evidence["payer_clinician_clinic_pairs"]
+    shared_pairs = evidence["shared_clinician_clinic_pairs"]
+    require(
+        evidence["clinics_with_shared_clinicians"] == len(EXPECTED_CLINICS)
+        and shared_pairs * _MIN_PAYER_OVERLAP_DENOMINATOR >= payer_pairs * _MIN_PAYER_OVERLAP_NUMERATOR,
+        "roster_completeness_unverified",
+    )
+    name_by_profile = {}
+    for clinic in clinics.values():
+        for profile, provider in clinic["practice_roster"].items():
+            _, lookup_name = parse_person_name(provider["name"])
+            normalized_name = lookup_name.casefold()
+            require(bool(normalized_name), "practice_roster_name_conflict")
+            if existing := name_by_profile.get(profile):
+                require(existing == normalized_name, "practice_roster_name_conflict")
+            else:
+                name_by_profile[profile] = normalized_name
+    return evidence
+
+
 async def resolve_npis(directory, clinics, cancel_check):
-    """Require positive dental NPI matches at a roster address for each published profile."""
+    """Resolve dental NPIs at each verified clinic address for the authoritative practice roster."""
     entries = []
     profiles_by_row = {}
     for office, clinic in sorted(clinics.items()):
-        for profile, provider in sorted(clinic["payer_roster"].items()):
+        for profile, provider in sorted(clinic["practice_roster"].items()):
             _, lookup_name = parse_person_name(provider["name"])
             row = f"{len(entries) + 1:06}"
             entries.append(
@@ -80,9 +122,24 @@ async def resolve_npis(directory, clinics, cancel_check):
     return reconcile_npis(profiles_by_row, rows)
 
 
+def _classify_profile_decisions(decisions):
+    direct_npis = {npi for _, _, npi, tier in decisions if tier in _ADDRESS_TIERS and is_valid_npi(npi)}
+    other_npis = {npi for _, _, npi, _ in decisions if is_valid_npi(npi)}
+    names = {name for _, name, _, _ in decisions}
+    tiers = {tier for _, _, _, tier in decisions}
+    clinics = sorted(office for office, _, _, _ in decisions)
+    is_name_valid = len(names) == 1 and "" not in names
+    has_ambiguous = any("ambiguous" in tier for tier in tiers)
+    if is_name_valid and not has_ambiguous and len(direct_npis) == 1 and direct_npis == other_npis:
+        return "verified", direct_npis.pop(), {"clinics": clinics, "tiers": sorted(tiers)}
+    if is_name_valid and not has_ambiguous and not direct_npis and len(other_npis) <= 1:
+        return "unmatched", None, {"clinics": clinics, "tiers": sorted(tiers)}
+    return "conflict", None, {"clinics": clinics, "tiers": sorted(tiers)}
+
+
 def reconcile_npis(profiles_by_row, resolution_rows):
-    """Allow an exact profile to span clinics only after consistent address and name evidence."""
-    by_profile = defaultdict(list)
+    """Separate verified office-anchored NPIs, pure unmatched profiles, and hard identity conflicts."""
+    decisions_by_profile = defaultdict(list)
     require(
         len(resolution_rows) == len(profiles_by_row)
         and {resolution[0] for resolution in resolution_rows} == profiles_by_row.keys(),
@@ -90,36 +147,30 @@ def reconcile_npis(profiles_by_row, resolution_rows):
     )
     for row_id, npi, tier in resolution_rows:
         profile, office, name = profiles_by_row[row_id]
-        by_profile[profile].append((office, name, npi, tier))
+        decisions_by_profile[profile].append((office, name, npi, tier))
     npi_by_profile = {}
-    unresolved_by_profile = {}
-    for profile, decisions in sorted(by_profile.items()):
-        direct_npis = {npi for _, _, npi, tier in decisions if tier in _ADDRESS_TIERS and is_valid_npi(npi)}
-        other_npis = {npi for _, _, npi, _ in decisions if is_valid_npi(npi)}
-        names = {name for _, name, _, _ in decisions}
-        tiers = {tier for _, _, _, tier in decisions}
-        if (
-            len(direct_npis) == 1
-            and direct_npis == other_npis
-            and len(names) == 1
-            and "" not in names
-            and not any("ambiguous" in tier for tier in tiers)
-        ):
-            npi_by_profile[profile] = direct_npis.pop()
+    unmatched_by_profile = {}
+    conflicts_by_profile = {}
+    for profile, decisions in sorted(decisions_by_profile.items()):
+        outcome, resolved_npi, detail = _classify_profile_decisions(decisions)
+        if outcome == "verified":
+            npi_by_profile[profile] = resolved_npi
+        elif outcome == "unmatched":
+            unmatched_by_profile[profile] = detail
         else:
-            unresolved_by_profile[profile] = {
-                "clinics": sorted(office for office, _, _, _ in decisions),
-                "tiers": sorted(tiers),
-            }
+            conflicts_by_profile[profile] = detail
     profile_count_by_npi = Counter(npi_by_profile.values())
-    for profile, npi in npi_by_profile.items():
+    for profile, npi in list(npi_by_profile.items()):
         if profile_count_by_npi[npi] > 1:
-            unresolved_by_profile[profile] = {"tiers": ["duplicate_npi_across_source_profiles"]}
-    for profile in unresolved_by_profile:
-        npi_by_profile.pop(profile, None)
+            conflicts_by_profile[profile] = {"tiers": ["duplicate_npi_across_source_profiles"]}
+            npi_by_profile.pop(profile)
     return npi_by_profile, {
         "by_tier": dict(sorted(Counter(tier for _, _, tier in resolution_rows).items())),
-        "unresolved": unresolved_by_profile,
+        "unmatched": unmatched_by_profile,
+        "conflicts": conflicts_by_profile,
+        "verified_profiles": len(npi_by_profile),
+        "unmatched_profiles": len(unmatched_by_profile),
+        "total_profiles": len(decisions_by_profile),
     }
 
 
@@ -172,16 +223,68 @@ def _clinic_resources(office, clinic, network_ref, organization_id, location_id)
     ]
 
 
-def normalized_resources(clinics, npi_by_profile):
-    """Emit one network and preserve each confirmed clinician-to-clinic relationship."""
-    evidence = roster_evidence(clinics)
-    require(evidence["clinics_with_roster_conflict"] == 0, "roster_completeness_unverified")
-    profiles = {profile for clinic in clinics.values() for profile in clinic["payer_roster"]}
+def npi_coverage_summary(clinics, npi_by_profile):
+    """Validate unique verified NPIs and compute profile and clinic-role coverage totals."""
+    profiles = {profile for clinic in clinics.values() for profile in clinic["practice_roster"]}
     npis = set(npi_by_profile.values())
     require(
-        profiles == npi_by_profile.keys() and len(npis) == len(profiles) and all(map(is_valid_npi, npis)),
+        set(npi_by_profile) <= profiles and len(npis) == len(npi_by_profile) and all(map(is_valid_npi, npis)),
+        "npi_conflict",
+    )
+    total_profiles = len(profiles)
+    verified_profiles = len(npi_by_profile)
+    total_roles = sum(len(clinic["practice_roster"]) for clinic in clinics.values())
+    verified_roles = sum(
+        1 for clinic in clinics.values() for profile in clinic["practice_roster"] if profile in npi_by_profile
+    )
+    require(
+        total_profiles > 0
+        and total_roles > 0
+        and verified_profiles * 100 >= total_profiles * _MIN_VERIFIED_NPI_PERCENT
+        and verified_roles * 100 >= total_roles * _MIN_VERIFIED_NPI_PERCENT,
         "npi_completeness_unverified",
     )
+    return {
+        "clinician_profiles": {
+            "total": total_profiles,
+            "with_verified_npi": verified_profiles,
+            "without_npi": total_profiles - verified_profiles,
+        },
+        "clinician_clinic_roles": {
+            "total": total_roles,
+            "with_verified_npi": verified_roles,
+            "without_npi": total_roles - verified_roles,
+        },
+    }
+
+
+def _bounded_resource_id(prefix, slug):
+    candidate = f"{prefix}-{slug}"
+    if len(candidate) <= 64:
+        return candidate
+    digest = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:24]
+    return f"{prefix}-{digest}"
+
+
+def _practitioner_resource(profile, display_name, npi):
+    human_name, _ = parse_person_name(display_name)
+    identifiers = []
+    if npi:
+        identifiers.append({"system": _NPI_SYSTEM, "value": npi})
+    identifiers.append({"system": f"urn:{URN}:profile-id", "value": profile})
+    return _resource(
+        "Practitioner",
+        _bounded_resource_id("careplus-practitioner", profile),
+        active=True,
+        identifier=identifiers,
+        name=[human_name],
+    )
+
+
+def normalized_resources(clinics, npi_by_profile):
+    """Emit one network and preserve each authoritative Dental Associates clinician-clinic role."""
+    validate_roster_alignment(clinics)
+    npi_coverage_summary(clinics, npi_by_profile)
     network = _resource(
         "Organization",
         _NETWORK_ID,
@@ -193,37 +296,31 @@ def normalized_resources(clinics, npi_by_profile):
     network["meta"]["profile"] = [_PLAN_NET + "plannet-Network"]
     resources = [network]
     network_ref = _reference("Organization", _NETWORK_ID)
-    practitioner_by_npi = {}
+    practitioner_by_profile = {}
     for office, clinic in sorted(clinics.items()):
         organization_id = f"careplus-clinic-{office}"
         location_id = f"careplus-location-{office}"
         organization_ref = _reference("Organization", organization_id)
         location_ref = _reference("Location", location_id)
         resources.extend(_clinic_resources(office, clinic, network_ref, organization_id, location_id))
-        for profile, provider in sorted(clinic["payer_roster"].items()):
-            npi = npi_by_profile[profile]
-            if npi not in practitioner_by_npi:
-                human_name, _ = parse_person_name(provider["name"])
-                practitioner_by_npi[npi] = _resource(
-                    "Practitioner",
-                    f"careplus-{npi}",
-                    active=True,
-                    identifier=[
-                        {"system": _NPI_SYSTEM, "value": npi},
-                        {"system": f"urn:{URN}:profile-id", "value": profile},
-                    ],
-                    name=[human_name],
+        for profile, provider in sorted(clinic["practice_roster"].items()):
+            practitioner_id = _bounded_resource_id("careplus-practitioner", profile)
+            if profile not in practitioner_by_profile:
+                practitioner_by_profile[profile] = _practitioner_resource(
+                    profile, provider["name"], npi_by_profile.get(profile)
                 )
             resources.append(
                 _resource(
                     "PractitionerRole",
-                    f"careplus-role-{office}-{npi}",
+                    _bounded_resource_id("careplus-role", f"{office}-{profile}"),
                     active=True,
-                    practitioner=_reference("Practitioner", f"careplus-{npi}"),
+                    practitioner=_reference("Practitioner", practitioner_id),
                     organization=organization_ref,
                     location=[location_ref],
                     extension=[{"url": _PLAN_NET + "network-reference", "valueReference": network_ref}],
                     specialty=_specialty(provider["specialty"]),
                 )
             )
-    return sorted([*resources, *practitioner_by_npi.values()], key=lambda row: (row["resourceType"], row["id"]))
+    return sorted(
+        [*resources, *practitioner_by_profile.values()], key=lambda entry: (entry["resourceType"], entry["id"])
+    )

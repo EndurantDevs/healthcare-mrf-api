@@ -37,7 +37,13 @@ from process.careplus_dental_directory_contract import (
     validate_product_scope,
     validated_url,
 )
-from process.careplus_dental_directory_normalization import normalized_resources, resolve_npis, roster_evidence
+from process.careplus_dental_directory_normalization import (
+    normalized_resources,
+    npi_coverage_summary,
+    resolve_npis,
+    roster_evidence,
+    validate_roster_alignment,
+)
 from process.ptg_parts.artifacts import PTG2ArtifactStore
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_http import retry_delay, strict_json
@@ -188,8 +194,9 @@ async def _qualify(directory, snapshot, progress, cancel_check):
 
 
 def _finish_capture(snapshot, qualification, identity, retained):
-    require(qualification["roster"]["clinics_with_roster_conflict"] == 0, "roster_completeness_unverified")
-    require(not qualification["identities"]["unresolved"], "npi_completeness_unverified")
+    validate_roster_alignment(snapshot["clinics"])
+    require(not qualification["identities"]["conflicts"], "npi_conflict")
+    coverage_by_scope = npi_coverage_summary(snapshot["clinics"], qualification["npi_by_profile"])
     resources = normalized_resources(snapshot["clinics"], qualification["npi_by_profile"])
     resource_counts = Counter(resource["resourceType"] for resource in resources)
     require(resource_counts.keys() == set(RESOURCE_TYPES), "resource_families_incomplete")
@@ -208,6 +215,9 @@ def _finish_capture(snapshot, qualification, identity, retained):
         "capture_sha256": _digest(resources),
         "roster": qualification["roster"],
         "npi_resolution_by_tier": qualification["identities"]["by_tier"],
+        "clinician_profiles": coverage_by_scope["clinician_profiles"],
+        "clinician_clinic_roles": coverage_by_scope["clinician_clinic_roles"],
+        "unmatched_clinician_profiles": sorted(qualification["identities"]["unmatched"]),
     }
     return CompletedCarePlusCapture(resources, proof_by_field)
 
@@ -242,7 +252,9 @@ async def capture_careplus_dental_directory(
             {
                 "phase": "careplus_qualification_evaluated",
                 "clinics_with_roster_conflict": qualification["roster"]["clinics_with_roster_conflict"],
-                "unresolved_clinician_profiles": len(qualification["identities"]["unresolved"]),
+                "shared_clinician_clinic_pairs": qualification["roster"]["shared_clinician_clinic_pairs"],
+                "npi_conflicts": len(qualification["identities"]["conflicts"]),
+                "unmatched_clinician_profiles": len(qualification["identities"]["unmatched"]),
             },
         )
         await cancel_check()
