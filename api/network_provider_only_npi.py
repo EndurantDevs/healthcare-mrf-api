@@ -19,10 +19,12 @@ from api.network_address_scope import (
 )
 from api.network_provider_only_scope import (
     PO_DISCOVERY_VERSION,
+    _mixed_office_exists_sql,
     combined_point_hydration_address_relation_sql,
     custom_shadow_exclusion_sql,
     merge_address_rows_by_location,
     provider_only_evidence_probe_sql,
+    public_base_address_relation_sql,
     pure_provider_only_npi_probe_sql,
     pure_provider_only_npi_sql,
     resolve_point_provider_only_npis,
@@ -176,6 +178,217 @@ def combined_list_hydration_source(
         npi_ref="pn.npi",
     )
     return address_source.replace(address_table_sql, point_hydration_rel, 1)
+
+
+_COMBINED_LIST_TOP_LIMIT_SQL = "(CAST(:limit AS bigint) + CAST(:start AS bigint))"
+_COMBINED_OFFICE_PREFIX_SCAN_LIMIT = 32768
+_NPI_DIGITS_REGEX_SQL = "'^[0-9]{10}$'"
+_COMBINED_LIST_LOCATOR_FILTERS = ("zip_code", "address_key", "address_site_key", "npi")
+_COMBINED_LIST_PREFIX_BLOCKING_FILTERS = (
+    "state",
+    "city",
+    "zip_code",
+    "codes",
+    "classification",
+    "specialization",
+    "section",
+    "display_name",
+    "has_insurance",
+    "provider_sex_code",
+    "min_address_sources",
+    "procedure_codes_input",
+    "medication_codes_input",
+)
+
+
+def _combined_office_prefix_arm_sql(
+    po_scope: Any,
+    clauses_sql: str,
+    full_office_arm: str,
+    membership_sql: str,
+    *,
+    has_inferred_npi: bool,
+) -> str:
+    """Fill a small unfiltered office arm from the ordered NPI index before falling back."""
+    npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
+    shadow_guard = custom_shadow_exclusion_sql(po_scope, "c")
+    base_prefix = (
+        f"SELECT c.location_key, {npi_expr} AS effective_npi "
+        f"FROM {po_scope.base_relation_sql} AS c "
+        f"WHERE c.row_origin <> 'network_custom'{shadow_guard} "
+        f"AND {clauses_sql} AND {npi_expr} IS NOT NULL "
+        f"ORDER BY effective_npi LIMIT {_COMBINED_OFFICE_PREFIX_SCAN_LIMIT}"
+    )
+    if po_scope.custom_relation_sql is not None:
+        custom_prefix = (
+            f"SELECT c.location_key, {npi_expr} AS effective_npi "
+            f"FROM {po_scope.custom_relation_sql} AS c "
+            f"WHERE {clauses_sql} AND {npi_expr} IS NOT NULL "
+            f"ORDER BY effective_npi LIMIT {_COMBINED_OFFICE_PREFIX_SCAN_LIMIT}"
+        )
+        prefix_source = (
+            f"SELECT location_key, effective_npi FROM (({base_prefix}) UNION ALL ({custom_prefix})) AS _pref_u "
+            f"ORDER BY effective_npi LIMIT {_COMBINED_OFFICE_PREFIX_SCAN_LIMIT}"
+        )
+    else:
+        prefix_source = base_prefix
+    return (
+        "WITH _po_off_prefix_page AS MATERIALIZED ("
+        f"SELECT DISTINCT office.effective_npi AS npi FROM ({prefix_source}) AS office "
+        f"WHERE {membership_sql} ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
+        "), _po_off_prefix_filled AS ("
+        f"SELECT COUNT(*) = {_COMBINED_LIST_TOP_LIMIT_SQL} AS filled FROM _po_off_prefix_page"
+        ") "
+        "SELECT npi FROM _po_off_prefix_page WHERE (SELECT filled FROM _po_off_prefix_filled) "
+        "UNION ALL "
+        f"SELECT npi FROM ({full_office_arm}) AS _po_off_full WHERE NOT (SELECT filled FROM _po_off_prefix_filled)"
+    )
+
+
+def _combined_po_ordered_arm_sql(
+    po_scope: Any,
+    public_base_sql: str,
+    clauses_sql: str,
+    network_param: str,
+    *,
+    exclude_explicit_office: bool = False,
+    has_inferred_npi: bool = True,
+    taxonomy_join: str = "",
+) -> str:
+    """Build one top-(limit+start) NPI-ordered provider-only list arm."""
+    npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
+    safe_npi_cast = f"(CASE WHEN _po.provider_id ~ {_NPI_DIGITS_REGEX_SQL} THEN _po.provider_id::bigint END)"
+    mixed_guard = f" AND NOT {_mixed_office_exists_sql(po_scope)}" if exclude_explicit_office else ""
+    join_sql = f" {taxonomy_join}" if taxonomy_join else ""
+    return (
+        f"SELECT DISTINCT {safe_npi_cast} AS npi "
+        f"FROM {po_scope.evidence_relation_sql} AS _po "
+        f"WHERE _po.network_id = ANY(CAST(:{network_param} AS integer[])) "
+        "AND _po.provider_system = 'npi' "
+        f"AND _po.provider_id ~ {_NPI_DIGITS_REGEX_SQL}"
+        f"{mixed_guard} "
+        f"AND EXISTS (SELECT 1 FROM {public_base_sql} AS c{join_sql} "
+        f"WHERE {npi_expr} = {safe_npi_cast} AND {clauses_sql}) "
+        f"ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
+    )
+
+
+def _combined_po_list_arms(
+    po_scope: Any,
+    clauses_sql: str,
+    *,
+    has_inferred_npi: bool,
+    taxonomy_join: str,
+) -> list[str]:
+    """Build pure-PO and mixed-PO ordered top-limit list arms for combined /npi/all reads."""
+    public_base_sql = public_base_address_relation_sql(po_scope)
+    po_arms: list[str] = []
+    if po_scope.pure_po_network_ids:
+        po_arms.append(
+            _combined_po_ordered_arm_sql(
+                po_scope,
+                public_base_sql,
+                clauses_sql,
+                "_po_pure_network_ids",
+                exclude_explicit_office=False,
+                has_inferred_npi=has_inferred_npi,
+                taxonomy_join=taxonomy_join,
+            )
+        )
+    if po_scope.mixed_network_ids:
+        po_arms.append(
+            _combined_po_ordered_arm_sql(
+                po_scope,
+                public_base_sql,
+                clauses_sql,
+                "_po_mixed_network_ids",
+                exclude_explicit_office=True,
+                has_inferred_npi=has_inferred_npi,
+                taxonomy_join=taxonomy_join,
+            )
+        )
+    return po_arms
+
+
+def combined_ordered_list_page_sql(
+    po_scope: Any,
+    office_relation_sql: str,
+    clauses: Sequence[str],
+    *,
+    has_inferred_npi: bool = True,
+    taxonomy_join: str = "",
+    office_prefix_membership_sql: str | None = None,
+) -> str:
+    """Return an exact top-(limit+start) UNION page splitting explicit-office and PO list arms."""
+    npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
+    clauses_sql = " AND ".join(f"({clause})" for clause in clauses) if clauses else "TRUE"
+    join_sql = f" {taxonomy_join}" if taxonomy_join else ""
+    full_office_arm = (
+        f"SELECT DISTINCT {npi_expr} AS npi "
+        f"FROM {office_relation_sql} AS c{join_sql} "
+        f"WHERE {clauses_sql} AND {npi_expr} IS NOT NULL "
+        f"ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
+    )
+    office_arm = (
+        _combined_office_prefix_arm_sql(
+            po_scope, clauses_sql, full_office_arm, office_prefix_membership_sql, has_inferred_npi=has_inferred_npi
+        )
+        if office_prefix_membership_sql
+        else full_office_arm
+    )
+    arms = [
+        office_arm,
+        *_combined_po_list_arms(po_scope, clauses_sql, has_inferred_npi=has_inferred_npi, taxonomy_join=taxonomy_join),
+    ]
+    union_body = " UNION ".join(f"({arm})" for arm in arms)
+    return f"SELECT npi FROM ({union_body}) AS _po_combined_page ORDER BY npi LIMIT :limit OFFSET :start"
+
+
+def build_combined_list_plain_page(
+    scope: Any,
+    filters: Mapping[str, Any],
+    clauses: Sequence[str],
+    schema_name: str,
+    page_end: int,
+    *,
+    taxonomy_page: Sequence[Any],
+    address_source: str | None,
+    has_inferred_npi: bool,
+) -> tuple[str | None, str | None, Callable[[str], str], str] | None:
+    """Build a bounded top-(limit+start) UNION page plan for combined office + PO /npi/all reads."""
+    if (
+        address_source is None
+        or not scope.is_compact_network_selection
+        or not scope.manifest.supports_location_lookup
+        or any(filters.get(name) for name in _COMBINED_LIST_LOCATOR_FILTERS)
+    ):
+        return None
+    taxonomy_join, prior_keys = taxonomy_page[0], taxonomy_page[1]
+    address_table_sql = address_source.split(" as c", 1)[0].strip()
+    office_lookup_sql = scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True)
+    layout = scope.manifest.compact_layout
+    office_prefix_membership_sql = None
+    if (
+        page_end <= 64
+        and not taxonomy_join
+        and layout is not None
+        and not any(filters.get(name) for name in _COMBINED_LIST_PREFIX_BLOCKING_FILTERS)
+    ):
+        from api.network_compact_address import _prefix_office_membership
+
+        office_prefix_membership_sql = _prefix_office_membership(layout)
+    combined_page_sql = combined_ordered_list_page_sql(
+        scope.provider_only,
+        office_lookup_sql,
+        clauses,
+        has_inferred_npi=has_inferred_npi,
+        taxonomy_join=taxonomy_join,
+        office_prefix_membership_sql=office_prefix_membership_sql,
+    )
+    hydration_source = combined_list_hydration_source(
+        scope, schema_name, address_source, address_table_sql, has_inferred_npi=has_inferred_npi
+    )
+    return prior_keys, None, lambda _page_sql: combined_page_sql, hydration_source
 
 
 def initial_nearby_po_cursor(
