@@ -114,21 +114,26 @@ class _Transaction:
 
 
 class _PublishDatabase:
-    def __init__(self, scalar_values=()) -> None:
+    def __init__(self, scalar_values=(), all_rows_by_query=None) -> None:
         self.statements = []
         self.scalar_values = list(scalar_values)
+        self.all_rows_by_query = list(all_rows_by_query or ())
         self.is_in_transaction = False
 
     def transaction(self):
         return _Transaction(self)
 
     async def status(self, statement, **_parameters):
-        self.statements.append(statement)
+        self.statements.append(str(statement))
         return 1
 
     async def scalar(self, statement, **_parameters):
-        self.statements.append(statement)
-        return self.scalar_values.pop(0)
+        self.statements.append(str(statement))
+        return self.scalar_values.pop(0) if self.scalar_values else False
+
+    async def all(self, statement, **_parameters):
+        self.statements.append(str(statement))
+        return self.all_rows_by_query.pop(0) if self.all_rows_by_query else []
 
 
 def _publish_classes():
@@ -527,3 +532,69 @@ async def test_insert_run_metadata_captures_counts_and_sources(monkeypatch) -> N
     assert inserted_rows[0]["score_rows"] == 15
     assert inserted_rows[0]["year"] == publish_helpers.PROVIDER_QUALITY_MAX_YEAR
     assert inserted_rows[0]["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_publish_mirrors_reader_grants_before_swap_and_verifies_after(monkeypatch) -> None:
+    """Stage grant mirroring runs before the swap transaction and preserves hyphenated role names."""
+    from process.stage_grant_helpers import mirror_stage_table_grants, verify_published_table_select_grants
+
+    live_classes, stage_classes_by_name = _publish_classes()
+    single_live = (live_classes[0],)
+    stage_by_name = {live_classes[0].__name__: stage_classes_by_name[live_classes[0].__name__]}
+    database = _PublishDatabase(
+        scalar_values=[True],
+        all_rows_by_query=[
+            [("api-reader.ro", "SELECT", False), ("analyst ", "SELECT", True), ("export_ro", "SELECT", False)],
+            [],
+        ],
+    )
+    monkeypatch.setattr(publish_helpers, "_published_models", lambda: single_live)
+    monkeypatch.setattr(publish_helpers, "db", database)
+    monkeypatch.setattr(publish_helpers, "_is_table_available", lambda *_args: _async(True))
+    monkeypatch.setattr(publish_helpers, "publish_local_reference_family_generation", AsyncMock())
+    monkeypatch.setattr(publish_helpers, "mark_procedure_taxonomy_inputs_changed", AsyncMock())
+    monkeypatch.delenv("HLTHPRT_DB_READER_USER", raising=False)
+    monkeypatch.delenv("HLTHPRT_SNAPSHOT_EXPORT_READER_USER", raising=False)
+    monkeypatch.delenv("HLTHPRT_DB_READER_ROLES", raising=False)
+
+    await publish_helpers._publish_by_table_rename(stage_by_name, "mrf")
+    grant_idx = next(
+        idx for idx, stmt in enumerate(database.statements) if 'GRANT SELECT ON TABLE "mrf"."stage_0"' in stmt
+    )
+    rename_idx = next(idx for idx, stmt in enumerate(database.statements) if "RENAME TO live_0_old" in stmt)
+    assert grant_idx < rename_idx
+    assert any('TO "api-reader.ro";' in stmt for stmt in database.statements)
+    assert any('TO "analyst " WITH GRANT OPTION;' in stmt for stmt in database.statements)
+    assert any('TO "export_ro";' in stmt for stmt in database.statements)
+
+    monkeypatch.setenv("HLTHPRT_DB_READER_USER", "api-reader.ro")
+    first_pub_db = _PublishDatabase(scalar_values=[False], all_rows_by_query=[[("api-reader.ro",)]])
+    expected = await mirror_stage_table_grants(first_pub_db, "mrf", (("live_0", "stage_0"),))
+    assert expected == {"live_0": frozenset({"api-reader.ro"})}
+
+    broken_db = _PublishDatabase(all_rows_by_query=[[("api-reader.ro",)]])
+    with pytest.raises(RuntimeError, match="missing roles: api-reader.ro"):
+        await verify_published_table_select_grants(broken_db, "mrf", {"live_0": frozenset({"api-reader.ro"})})
+
+
+@pytest.mark.asyncio
+async def test_post_swap_grant_verification_timeout_never_replays_swap(monkeypatch) -> None:
+    """A lock timeout during post-swap grant verification must propagate without replaying the swap."""
+    live_classes, stage_classes_by_name = _publish_classes()
+    single_live = (live_classes[0],)
+    stage_by_name = {live_classes[0].__name__: stage_classes_by_name[live_classes[0].__name__]}
+    swap_mock = AsyncMock()
+    verify_mock = AsyncMock(side_effect=RuntimeError("55p03 lock timeout during verify"))
+    monkeypatch.setattr(publish_helpers, "_published_models", lambda: single_live)
+    monkeypatch.setattr(publish_helpers, "_is_table_available", lambda *_args: _async(True))
+    monkeypatch.setattr(
+        publish_helpers, "mirror_stage_table_grants", AsyncMock(return_value={"live_0": frozenset({"r"})})
+    )
+    monkeypatch.setattr(publish_helpers, "_publish_swap_once", swap_mock)
+    monkeypatch.setattr(publish_helpers, "verify_published_table_select_grants", verify_mock)
+
+    with pytest.raises(RuntimeError, match="lock timeout"):
+        await publish_helpers._publish_by_table_rename(stage_by_name, "mrf")
+    swap_mock.assert_awaited_once()
+    verify_mock.assert_awaited_once()

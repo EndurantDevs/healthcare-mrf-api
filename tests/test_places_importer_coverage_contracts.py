@@ -2,11 +2,13 @@
 """Behavior contracts for PLACES importer helper boundaries."""
 
 from __future__ import annotations
+
 import csv
 import importlib
 import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
 import pytest
 
 places = importlib.import_module("process.places_zcta")
@@ -170,6 +172,10 @@ async def test_places_index_builder_and_publish_swap_preserve_declared_indexes(m
     monkeypatch.setattr(places.db, "execute_ddl", AsyncMock())
     monkeypatch.setattr(places.db, "status", status)
     monkeypatch.setattr(places.db, "transaction", lambda: _Transaction())
+    mirror_grants = AsyncMock(return_value={"pricing_places_zcta": frozenset({"api_reader"})})
+    verify_grants = AsyncMock()
+    monkeypatch.setattr(places, "mirror_stage_table_grants", mirror_grants)
+    monkeypatch.setattr(places, "verify_published_table_select_grants", verify_grants)
     monkeypatch.setattr(places, "print_time_info", lambda _start: None)
     generation_writer = AsyncMock()
     monkeypatch.setattr(places, "publish_local_reference_family_generation", generation_writer)
@@ -182,6 +188,8 @@ async def test_places_index_builder_and_publish_swap_preserve_declared_indexes(m
     await places.publish_places_zcta_generation(
         {"import_date": "run", "context": {"run": 1, "test_mode": True, "start": "start"}}
     )
+    mirror_grants.assert_awaited_once_with(places.db, "mrf", (("pricing_places_zcta", "places_stage"),))
+    verify_grants.assert_awaited_once_with(places.db, "mrf", {"pricing_places_zcta": frozenset({"api_reader"})})
     generation_writer.assert_awaited_once_with(
         places.db,
         importer_id="places-zcta",

@@ -927,3 +927,375 @@ async def test_get_pricing_provider_score_endpoint_routes_plan_release_id(monkey
     assert body_map["cost_efficiency"]["source"] == "commercial_ptg"
     assert body_map["cost_efficiency"]["plan"]["basket_kind"] == "requested"
     assert body_map["cost_efficiency"]["risk_ratio_point"] == pytest.approx(0.80, abs=1e-4)
+
+
+def _make_streaming_selection():
+    """Return a 2-binding synthetic PlanReleaseServingSelection for streaming builder parity tests."""
+    from api.plan_release_serving import PlanReleaseSnapshotBinding
+
+    binding_tuple = (
+        PlanReleaseSnapshotBinding(
+            binding_ordinal=0,
+            snapshot_id="ptg2:202609:000000000001",
+            source_key="synthetic_payer_0",
+            plan_id="100000001",
+            plan_market_type="group",
+            role="in_network",
+            required=True,
+        ),
+        PlanReleaseSnapshotBinding(
+            binding_ordinal=1,
+            snapshot_id="ptg2:202609:000000000002",
+            source_key="synthetic_payer_1",
+            plan_id="100000002",
+            plan_market_type="group",
+            role="in_network",
+            required=True,
+        ),
+    )
+    return PlanReleaseServingSelection(
+        serving_revision_id=_SYNTHETIC_SERVING_ID,
+        plan_release_id=_SYNTHETIC_RELEASE_ID,
+        healthporta_plan_id=_SYNTHETIC_PLAN_ID,
+        plan_version_id=_SYNTHETIC_VERSION_ID,
+        release_month="2026-09",
+        release_status="published",
+        binding_set_digest="a" * 64,
+        bindings=binding_tuple,
+    )
+
+
+def _multi_binding_stream_fixture():
+    """Build a 2-binding fixture with CPT/HCPCS alias, institutional+prof classes, expiry, and truncation."""
+    from types import SimpleNamespace
+
+    from process import plan_cost_efficiency_build as build_mod
+
+    primary_npis = [1000000000 + offset for offset in range(MIN_PEER_N + 5)]
+    secondary_npis = [1000000000 + offset for offset in range(15, MIN_PEER_N + 20)]
+    proj_by_ord = {
+        0: SimpleNamespace(
+            serving_tables=SimpleNamespace(network_names=["net_0"], ordinal=0),
+            code_rows_by_identity={
+                ("CPT", "99213"): [{"negotiation_arrangement": "ffs", "code": "99213", "geo": 2, "tag": "b0_99213"}],
+                ("CPT", "99214"): [{"negotiation_arrangement": "ffs", "code": "99214", "geo": 1, "tag": "b0_99214"}],
+                ("CPT", "99212"): [
+                    {"negotiation_arrangement": "ffs", "code": "99212", "geo": build_mod.MAX_CODE_OCCURRENCES + 1}
+                ],
+                ("CPT", "99999"): [{"negotiation_arrangement": "ffs", "code": "99999", "geo": 1, "tag": "non_anchor"}],
+            },
+        ),
+        1: SimpleNamespace(
+            serving_tables=SimpleNamespace(network_names=["net_1"], ordinal=1),
+            code_rows_by_identity={
+                ("HCPCS", "99213"): [{"negotiation_arrangement": "ffs", "code": "99213", "geo": 1, "tag": "b1_99213"}],
+                ("CPT", "99215"): [{"negotiation_arrangement": "ffs", "code": "99215", "geo": 1, "tag": "b1_99215"}],
+            },
+        ),
+    }
+    catalog = AnchorCatalog(
+        anchor_year=2024,
+        anchor_codes=("99212", "99213", "99214", "99215"),
+        medicare_ref_cents={"99212": 4_500, "99213": 6_000, "99214": 8_500, "99215": 11_000},
+        national_spend={"99212": 1e9, "99213": 5e9, "99214": 7e9, "99215": 2e9},
+        specialty_top12={"internal_medicine": (("99213", 100.0), ("99214", 200.0), ("99215", 50.0))},
+        global_core_top12=(("99214", 7e9), ("99213", 5e9)),
+    )
+    return _make_streaming_selection(), proj_by_ord, catalog, primary_npis, secondary_npis
+
+
+def _streaming_stub_atoms():
+    """Return synthetic FFS commercial rate atoms for multi-binding streaming parity tests."""
+
+    def _atom(rate: str, bclass: str, exp: str) -> dict:
+        return {
+            "negotiated_rate": rate,
+            "negotiated_type": "negotiated",
+            "billing_class": bclass,
+            "billing_code_modifier": [],
+            "setting": "outpatient",
+            "service_code": ["11"],
+            "expiration_date": exp,
+        }
+
+    return {
+        1: [_atom("100.00", "professional", "2026-12-31"), _atom("250.00", "institutional", "2026-11-15")],
+        2: [_atom("140.00", "professional", "2026-10-31")],
+        3: [_atom("150.00", "professional", "9999-12-31")],
+        4: [_atom("180.00", "professional", "2026-12-15")],
+    }
+
+
+def _patch_streaming_ptg_stubs(monkeypatch, proj_by_ord, npis_a_tuple, npis_b_tuple):
+    """Monkeypatch PTG2 manifest hydration hooks for multi-binding streaming builder tests."""
+    from types import SimpleNamespace
+
+    from process import plan_cost_efficiency_build as build_mod
+
+    rows_by_tag = {
+        "b0_99213": [{"price_key": 1, "provider_set_global_id_128": "ps_a", "negotiation_arrangement": "ffs"}],
+        "b1_99213": [{"price_key": 2, "provider_set_global_id_128": "ps_b", "negotiation_arrangement": "ffs"}],
+        "b0_99214": [{"price_key": 3, "provider_set_global_id_128": "ps_a", "negotiation_arrangement": "ffs"}],
+        "b1_99215": [{"price_key": 4, "provider_set_global_id_128": "ps_b", "negotiation_arrangement": "ffs"}],
+    }
+    atoms_by_pk = _streaming_stub_atoms()
+    pset_npis_by_id = {"ps_a": npis_a_tuple, "ps_b": npis_b_tuple}
+
+    async def _bp(_session, bdict):
+        return proj_by_ord[bdict["binding_ordinal"]]
+
+    async def _merge(_session, _tables, *, code_rows, **_kwargs):
+        return rows_by_tag.get(code_rows[0].get("tag", ""), [])
+
+    async def _prices(_session, _tables, pkeys, **_kwargs):
+        return {pk: atoms_by_pk[pk] for pk in pkeys if pk in atoms_by_pk}
+
+    async def _ps_meta(_session, _tables, ps_ids):
+        return {
+            ps_id: SimpleNamespace(provider_count=len(pset_npis_by_id[ps_id]))
+            for ps_id in ps_ids
+            if ps_id in pset_npis_by_id
+        }
+
+    async def _ps_npis(_session, _tables, ps_ids, **_kwargs):
+        return {ps_id: pset_npis_by_id[ps_id] for ps_id in ps_ids if ps_id in pset_npis_by_id}
+
+    monkeypatch.setattr(build_mod, "binding_projection", _bp)
+    monkeypatch.setattr(build_mod.serving, "_declared_geo_rate_count", lambda rows: sum(row["geo"] for row in rows))
+    monkeypatch.setattr(build_mod.serving, "_merge_manifest_code_variant_rows", _merge)
+    monkeypatch.setattr(build_mod.serving, "_version_three_bounded_prices_by_key", _prices)
+    monkeypatch.setattr(build_mod.serving, "_provider_set_metadata_for_ids", _ps_meta)
+    monkeypatch.setattr(build_mod.serving, "_provider_npis_for_sets", _ps_npis)
+    monkeypatch.setattr(build_mod.serving, "_ptg2_manifest_id", lambda raw: str(raw or ""))
+
+
+def _build_reference_accumulator(npis_a_tuple, npis_b_tuple) -> _HydrationAccumulator:
+    """Build the reference in-memory accumulator matching the 2-binding streaming fixture."""
+    from collections import defaultdict
+
+    ref_acc = _HydrationAccumulator(rates_by_key=defaultdict(lambda: defaultdict(list)), psets_by_key=defaultdict(set))
+    ref_acc.rates_by_key[("CPT", "99213", "professional", "negotiated", "office")] = {
+        npi: ([10_000] if npi in npis_a_tuple else []) + ([14_000] if npi in npis_b_tuple else [])
+        for npi in sorted(set(npis_a_tuple) | set(npis_b_tuple))
+    }
+    ref_acc.rates_by_key[("CPT", "99213", "institutional", "negotiated", "outpatient")] = {
+        npi: [25_000] for npi in npis_a_tuple
+    }
+    ref_acc.rates_by_key[("CPT", "99214", "professional", "negotiated", "office")] = {
+        npi: [15_000] for npi in npis_a_tuple
+    }
+    ref_acc.rates_by_key[("CPT", "99215", "professional", "negotiated", "office")] = {
+        npi: [18_000] for npi in npis_b_tuple
+    }
+    ref_acc.psets_by_key[("CPT", "99213", "professional", "negotiated", "office")] = {(0, "ps_a"), (1, "ps_b")}
+    ref_acc.psets_by_key[("CPT", "99213", "institutional", "negotiated", "outpatient")] = {(0, "ps_a")}
+    ref_acc.psets_by_key[("CPT", "99214", "professional", "negotiated", "office")] = {(0, "ps_a")}
+    ref_acc.psets_by_key[("CPT", "99215", "professional", "negotiated", "office")] = {(1, "ps_b")}
+    assert ref_acc.expiry_by_key is not None
+    ref_acc.expiry_by_key[("CPT", "99213", "professional", "negotiated", "office")] = date(2026, 10, 31)
+    ref_acc.expiry_by_key[("CPT", "99213", "institutional", "negotiated", "outpatient")] = date(2026, 11, 15)
+    ref_acc.expiry_by_key[("CPT", "99215", "professional", "negotiated", "office")] = date(2026, 12, 15)
+    return ref_acc
+
+
+@pytest.mark.asyncio
+async def test_streaming_builder_matches_batch_reference_across_bindings(monkeypatch):
+    """Streaming per-code builder merges CPT/HCPCS aliases across bindings with exact parity."""
+    from collections import defaultdict
+
+    from process import plan_cost_efficiency_build as build_mod
+
+    selection, proj_by_ord, catalog, npis_a_tuple, npis_b_tuple = _multi_binding_stream_fixture()
+    _patch_streaming_ptg_stubs(monkeypatch, proj_by_ord, npis_a_tuple, npis_b_tuple)
+
+    stream_strata, stream_rates_by_key, stream_valid_until = await build_mod._stream_benchmarks_and_provider_rates(
+        object(),
+        selection=selection,
+        catalog=catalog,
+        rates_as_of=date(2026, 9, 1),
+        max_cached_provider_set_npis=40,
+    )
+    assert stream_valid_until == date(2026, 10, 31)
+    assert all(not stratum.npi_rate_cents for _, stratum in stream_strata)
+
+    ref_strata, ref_rates, ref_valid_until = _build_benchmarks(
+        _build_reference_accumulator(npis_a_tuple, npis_b_tuple), catalog
+    )
+    assert build_mod._benchmark_copy_records(stream_strata) == build_mod._benchmark_copy_records(ref_strata)
+    assert stream_valid_until == ref_valid_until
+
+    classes_by_npi: dict[int, list[str]] = defaultdict(list)
+    for npi, bclass in stream_rates_by_key:
+        classes_by_npi[npi].append(bclass)
+    for bclasses in classes_by_npi.values():
+        bclasses.sort()
+    assembly_ctx = build_mod._make_assembly_context(stream_strata, catalog)
+    spec_map = {npis_a_tuple[0]: "internal_medicine"}
+    claims_map = {npis_a_tuple[0]: [("99213", 400.0), ("99214", 600.0), ("99215", 300.0)]}
+    stream_rows = build_mod._assemble_provider_batch_from_arrays(
+        assembly_ctx,
+        batch_npis=sorted(classes_by_npi),
+        classes_by_npi=classes_by_npi,
+        provider_rates=stream_rates_by_key,
+        specialty_by_npi=spec_map,
+        claims_top12_by_npi=claims_map,
+    )
+    ref_rows = _assemble_provider_records(
+        strata=ref_strata,
+        provider_rates=ref_rates,
+        specialty_by_npi=spec_map,
+        claims_top12_by_npi=claims_map,
+        catalog=catalog,
+    )
+    assert stream_rows == ref_rows
+    assert not stream_rates_by_key
+
+
+def test_provider_set_cache_enforces_strict_hard_npi_budget():
+    """ProviderSetCache never exceeds max_total_npis, evicting LRU entries and skipping oversized sets."""
+    from array import array
+
+    from process.provider_quality_parts.commercial_cost_streaming import ProviderSetCache
+
+    cache = ProviderSetCache(max_total_npis=4)
+    cache.put(0, "ps_a", array("q", [1, 2, 3]))
+    cache.put(0, "ps_b", array("q", [4, 5, 6]))
+    assert cache.total_npis == 3 <= cache.max_total_npis
+    assert cache.get(0, "ps_a") is None
+    assert list(cache.get(0, "ps_b") or ()) == [4, 5, 6]
+    cache.put(0, "ps_huge", array("q", [10, 11, 12, 13, 14]))
+    assert cache.total_npis == 3 <= cache.max_total_npis
+    assert cache.get(0, "ps_huge") is None
+
+
+def _make_streaming_copy_prepared():
+    """Return a minimal _PreparedGenerationData with 5 compact provider arrays for streaming COPY tests."""
+    from array import array
+
+    from process import plan_cost_efficiency_build as build_mod
+
+    selection, _proj, catalog, _first, _second = _multi_binding_stream_fixture()
+    stratum = build_mod.BenchmarkStratum(
+        code_system="CPT",
+        code="99213",
+        billing_class="professional",
+        negotiated_type_used="negotiated",
+        is_eligible=True,
+        peer_n=50,
+        provider_set_n=2,
+        p10_cents=8_000,
+        p20_cents=9_000,
+        p40_cents=9_500,
+        p50_cents=10_000,
+        p60_cents=10_500,
+        p80_cents=11_000,
+        p90_cents=12_000,
+        medicare_ref_cents=6_000,
+        sanity_low_cents=1_800,
+        sanity_high_cents=60_000,
+        commercial_to_medicare_median=1.67,
+        npi_rate_cents={},
+    )
+    provider_rates_by_key = {
+        (1000000000 + offset, "professional"): (array("h", [0]), array("q", [10_000 + offset])) for offset in range(5)
+    }
+    return build_mod._PreparedGenerationData(
+        selection=selection,
+        catalog=catalog,
+        anchor_year=2024,
+        rates_as_of=date(2026, 9, 1),
+        valid_until=None,
+        strata=[(0, stratum)],
+        benchmark_records=build_mod._benchmark_copy_records([(0, stratum)]),
+        provider_rates=provider_rates_by_key,
+        eligible_benchmark_count=1,
+        provider_count=5,
+    )
+
+
+@pytest.mark.asyncio
+async def test_streaming_copy_uses_single_repeatable_read_connection(monkeypatch):
+    """Streaming COPY uses one REPEATABLE READ connection, frees arrays, and sends list[int] to asyncpg."""
+    from contextlib import asynccontextmanager
+
+    from process import plan_cost_efficiency_build as build_mod
+
+    prepared = _make_streaming_copy_prepared()
+    copied_batches: list[list[tuple]] = []
+    tx_isolations: list[str] = []
+
+    class _FakeDriver:
+        @asynccontextmanager
+        async def transaction(self, *, isolation: str):
+            tx_isolations.append(isolation)
+            yield self
+
+        async def copy_records_to_table(self, table_name, *, schema_name, columns, records):
+            assert table_name == "provider" and schema_name == "plan_cost_gen_0123456789abcdef0123"
+            assert list(columns) == list(build_mod._PROVIDER_COLUMNS)
+            copied_batches.append(list(records))
+
+    @asynccontextmanager
+    async def _fake_acquire():
+        yield type("_FakeConn", (), {"raw_connection": _FakeDriver()})()
+
+    async def _fake_meta(_driver, *, schema, npis, anchor_year):
+        assert schema == "mrf" and anchor_year == 2024 and len(npis) <= 2
+        return {}, {}
+
+    monkeypatch.setattr(build_mod, "COPY_BATCH_SIZE", 2)
+    monkeypatch.setattr(build_mod.db, "acquire", _fake_acquire)
+    monkeypatch.setattr(build_mod, "load_provider_metadata_on_driver", _fake_meta)
+
+    await build_mod._copy_provider_batches_streaming(
+        prepared, cfg=build_mod.BuildConfig(schema="mrf"), gen_schema="plan_cost_gen_0123456789abcdef0123"
+    )
+    assert tx_isolations == ["repeatable_read"]
+    assert [len(batch) for batch in copied_batches] == [2, 2, 1]
+    assert not prepared.provider_rates
+    assert all(
+        isinstance(copied_row[10], list) and isinstance(copied_row[11], list)
+        for batch in copied_batches
+        for copied_row in batch
+    )
+
+
+@pytest.mark.asyncio
+async def test_provider_set_missing_metadata_and_expansion_cap(monkeypatch):
+    """Missing provider-set metadata raises fail-closed and expansion overflow truncates cleanly."""
+    from array import array
+    from collections import defaultdict
+
+    from process import plan_cost_efficiency_build as build_mod
+    from process.provider_quality_parts.commercial_cost_scoring import ComparableRateAtom
+    from process.provider_quality_parts.commercial_cost_streaming import ProviderSetCache
+
+    async def _empty_meta(_session, _tables, _ids):
+        return {}
+
+    monkeypatch.setattr(build_mod.serving, "_provider_set_metadata_for_ids", _empty_meta)
+    with pytest.raises(RuntimeError, match="Missing PTG2 provider-set metadata"):
+        await build_mod._fetch_provider_set_batch(
+            object(),
+            object(),
+            binding_ordinal=0,
+            batch_pset_ids=["ps_missing"],
+            cache=ProviderSetCache(100),
+            oversized_ids=set(),
+        )
+
+    dup_atom = ComparableRateAtom("professional", "negotiated", "office", 10_000, date(2026, 12, 31))
+    other_atom = ComparableRateAtom("professional", "negotiated", "office", 12_000, date(2026, 11, 30))
+    acc = _HydrationAccumulator(rates_by_key=defaultdict(lambda: defaultdict(list)), psets_by_key=defaultdict(set))
+    monkeypatch.setattr(build_mod, "MAX_CODE_RATE_EXPANSIONS", 3)
+    build_mod._record_pset_atoms(
+        canon_system="CPT",
+        code="99213",
+        binding_ordinal=0,
+        ps_id="ps_dup",
+        parsed_atoms=[dup_atom, dup_atom, dup_atom, other_atom],
+        npis=array("q", [1001, 1002]),
+        acc=acc,
+    )
+    assert acc.expansion_count == 2
+    assert ("CPT", "99213", "professional") in (acc.truncated_keys or set())

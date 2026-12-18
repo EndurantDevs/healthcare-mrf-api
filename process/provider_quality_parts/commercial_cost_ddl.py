@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
-import os
 import re
 from typing import Any
 
 from sqlalchemy import text
 
 from api.provider_quality_commercial import GENERATION_TABLE
+from process.stage_grant_helpers import (
+    collect_direct_select_grantees,
+    existing_configured_reader_roles,
+    quote_role_name,
+)
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
@@ -116,8 +120,24 @@ async def create_candidate_schema(session: Any, gen_schema: str) -> None:
     )
 
 
-async def index_and_validate_candidate(session: Any, gen_schema: str) -> None:
-    """Create candidate PK/indexes, ANALYZE, and validate arrays and class-matched code_indices."""
+async def _assert_provider_row_count(session: Any, q_gen: str, expected_provider_count: int | None) -> None:
+    if expected_provider_count is None:
+        return
+    actual_provider_count = int((await session.execute(text(f'SELECT COUNT(*) FROM {q_gen}."provider"'))).scalar_one())
+    if actual_provider_count != int(expected_provider_count):
+        raise ValueError(
+            f"Candidate provider row count mismatch (actual={actual_provider_count}, "
+            f"expected={int(expected_provider_count)})"
+        )
+
+
+async def index_and_validate_candidate(
+    session: Any,
+    gen_schema: str,
+    *,
+    expected_provider_count: int | None = None,
+) -> None:
+    """Create candidate PK/indexes, ANALYZE, and validate row counts, arrays, and class-matched code_indices."""
     q_gen = _quote(gen_schema)
     await session.execute(text(f'ALTER TABLE {q_gen}."benchmark" ADD PRIMARY KEY (code_system, code, billing_class)'))
     await session.execute(text(f'CREATE UNIQUE INDEX benchmark_uidx_code_index ON {q_gen}."benchmark" (code_index)'))
@@ -170,38 +190,17 @@ async def index_and_validate_candidate(session: Any, gen_schema: str) -> None:
     )
     if orphan_codes > 0:
         raise ValueError(f"Candidate provider references {orphan_codes} unknown or cross-class benchmark indices")
+    await _assert_provider_row_count(session, q_gen, expected_provider_count)
 
 
 async def grant_candidate_readonly_access(session: Any, schema: str, gen_schema: str) -> None:
-    """Grant read-only SELECT access on the isolated generation schema to all API and export readers."""
+    """Grant read-only SELECT access on the isolated generation schema to direct and configured readers."""
     q_gen = _quote(gen_schema)
-    ref_table = _qualified(schema, GENERATION_TABLE)
-    grant_result = await session.execute(
-        text(
-            """
-            SELECT r.rolname
-            FROM pg_catalog.pg_roles AS r
-            WHERE NOT r.rolsuper
-              AND r.rolname <> current_user
-              AND NOT starts_with(r.rolname, 'pg_')
-              AND pg_catalog.has_table_privilege(r.oid, CAST(:ref_table AS regclass), 'SELECT')
-            ORDER BY r.rolname
-            """
-        ),
-        {"ref_table": ref_table},
-    )
-    reader_roles = {str(grant_row[0]) for grant_row in grant_result.all() if grant_row[0]}
-    for env_key in ("HLTHPRT_DB_READER_USER", "HLTHPRT_SNAPSHOT_EXPORT_READER_USER"):
-        configured_role = os.environ.get(env_key, "").strip()
-        if configured_role:
-            reader_roles.add(configured_role)
-    for raw_extra in os.environ.get("HLTHPRT_DB_READER_ROLES", "").split(","):
-        cleaned_extra = raw_extra.strip()
-        if cleaned_extra:
-            reader_roles.add(cleaned_extra)
+    reader_roles = await collect_direct_select_grantees(session, schema, GENERATION_TABLE)
+    reader_roles.update(await existing_configured_reader_roles(session))
     for role_name in sorted(reader_roles):
-        if role_name.upper() == "PUBLIC" or not _SAFE_IDENT_RE.fullmatch(role_name):
+        if role_name.upper() == "PUBLIC" or not role_name.strip() or "\x00" in role_name:
             continue
-        q_role = _quote(role_name)
+        q_role = quote_role_name(role_name)
         await session.execute(text(f"GRANT USAGE ON SCHEMA {q_gen} TO {q_role}"))
         await session.execute(text(f'GRANT SELECT ON TABLE {q_gen}."benchmark", {q_gen}."provider" TO {q_role}'))

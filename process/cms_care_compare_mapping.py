@@ -12,6 +12,8 @@ from typing import Any
 
 from sqlalchemy import text
 
+from process.stage_grant_helpers import mirror_stage_table_grants, verify_published_table_select_grants
+
 logger = logging.getLogger(__name__)
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
@@ -666,27 +668,13 @@ def _is_lock_timeout_error(exc: BaseException) -> bool:
     return "lock timeout" in str(exc).lower()
 
 
-async def _mirror_link_stage_grants(conn: Any, schema: str, live_name: str, stage_name: str) -> None:
-    grant_rows = await conn.all(
-        text(
-            "SELECT grantee, privilege_type, BOOL_OR(is_grantable = 'YES') AS is_grantable "
-            "FROM information_schema.role_table_grants "
-            "WHERE table_schema = :schema_name AND table_name = :table_name "
-            "  AND grantee <> current_user AND grantee <> 'PUBLIC' "
-            "GROUP BY grantee, privilege_type"
-        ),
-        schema_name=schema,
-        table_name=live_name,
-    )
-    allowed_privs = {"SELECT", "INSERT", "UPDATE", "DELETE"}
-    for grant_entry in grant_rows:
-        mapping = getattr(grant_entry, "_mapping", grant_entry)
-        priv = str(mapping["privilege_type"]).upper()
-        if priv not in allowed_privs:
-            continue
-        grantee = _q(str(mapping["grantee"]))
-        grant_opt = " WITH GRANT OPTION" if bool(mapping["is_grantable"]) else ""
-        await conn.status(f"GRANT {priv} ON TABLE {_qt(schema, stage_name)} TO {grantee}{grant_opt};")
+async def _mirror_link_stage_grants(
+    conn: Any,
+    schema: str,
+    live_name: str,
+    stage_name: str,
+) -> dict[str, frozenset[str]]:
+    return await mirror_stage_table_grants(conn, schema, ((live_name, stage_name),))
 
 
 async def _read_care_compare_generation_token(conn: Any, schema: str) -> str:
@@ -784,9 +772,10 @@ async def refresh_hospital_price_care_compare_links(db: Any, db_schema: str = "m
                 f"CREATE INDEX IF NOT EXISTS {_q(f'{stage_name}_idx_ccn_hospital')} "
                 f"ON {_qt(schema, stage_name)} (medicare_ccn, hospital_id);"
             )
-            await _mirror_link_stage_grants(conn, schema, live_name, stage_name)
+            expected_select_by_table = await _mirror_link_stage_grants(conn, schema, live_name, stage_name)
         await _swap_refreshed_link_table(db, schema, live_name, stage_name, old_name, expected_gen)
         is_swapped = True
+        await verify_published_table_select_grants(db, schema, expected_select_by_table)
     except BaseException:
         if is_stage_created and not is_swapped:
             await _drop_stage_best_effort(db, schema, stage_name)
