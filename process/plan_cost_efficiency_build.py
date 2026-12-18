@@ -64,9 +64,16 @@ from process.provider_quality_parts.commercial_cost_scoring import (
 )
 from process.provider_quality_parts.commercial_cost_streaming import (
     MAX_CACHED_PROVIDER_SET_NPIS,
+    CompactNpiRateCollector,
     PreparedBinding,
     ProviderSetCache,
     load_provider_metadata_on_driver,
+)
+from process.provider_quality_parts.commercial_cost_v4_reader import (
+    V4BuildLimits,
+    V4SharedCaches,
+    accumulate_v4_binding_code,
+    partition_v4_and_legacy_bindings,
 )
 from process.ptg_parts.ptg2_manifest_artifacts import ManifestReadLimitError
 
@@ -76,7 +83,7 @@ DEFAULT_MAX_ANCHOR_CODES = 800
 MAX_CODE_OCCURRENCES = 65_536
 MAX_PRICE_HYDRATION_ATOMS = 65_536
 MAX_PROVIDER_SET_NPIS = 250_000
-MAX_CODE_RATE_EXPANSIONS = 5_000_000
+MAX_CODE_RATE_EXPANSIONS = 25_000_000
 PROVIDER_SET_BATCH_SIZE = 20
 COPY_BATCH_SIZE = 5_000
 _MAX_SMALLINT_CODE_INDEX = 32_767
@@ -135,6 +142,7 @@ class _HydrationAccumulator:
     psets_by_key: dict[tuple[str, str, str, str, str], set[tuple[int, str]]]
     expiry_by_key: dict[tuple[str, str, str, str, str], date] | None = None
     truncated_keys: set[tuple[str, str, str]] | None = None
+    collectors_by_key: dict[tuple[str, str, str, str, str], CompactNpiRateCollector] | None = None
     expansion_count: int = 0
 
     def __post_init__(self) -> None:
@@ -142,6 +150,8 @@ class _HydrationAccumulator:
             self.expiry_by_key = {}
         if self.truncated_keys is None:
             self.truncated_keys = set()
+        if self.collectors_by_key is None:
+            self.collectors_by_key = {}
 
 
 def _default_schema() -> str:
@@ -448,27 +458,33 @@ def _record_pset_atoms(
     npis: array,
     acc: _HydrationAccumulator,
 ) -> None:
-    """Record deduplicated atom cents for one provider set under a hard per-code expansion cap."""
-    assert acc.expiry_by_key is not None and acc.truncated_keys is not None
-    npi_count = len(npis)
-    if not npi_count:
+    """Record deduplicated atom cents via CompactNpiRateCollector under unified distinct-observation caps."""
+    assert acc.expiry_by_key is not None and acc.truncated_keys is not None and acc.collectors_by_key is not None
+    if not len(npis):
         return
     for bclass, ntype, pos, rate_cents, exp_date in _dedupe_pset_atoms(parsed_atoms):
         if (canon_system, code, bclass) in acc.truncated_keys:
             continue
-        if acc.expansion_count + npi_count > MAX_CODE_RATE_EXPANSIONS:
-            acc.truncated_keys.add((canon_system, code, bclass))
-            continue
         key = (canon_system, code, bclass, ntype, pos)
+        collector = acc.collectors_by_key.get(key)
+        if collector is None:
+            collector = CompactNpiRateCollector(bclass)
+            acc.collectors_by_key[key] = collector
+        is_truncated = False
+        for npi in npis:
+            if collector.add_rate(int(npi), rate_cents):
+                acc.expansion_count += 1
+                if acc.expansion_count > MAX_CODE_RATE_EXPANSIONS:
+                    acc.truncated_keys.add((canon_system, code, bclass))
+                    is_truncated = True
+                    break
+        if is_truncated:
+            continue
         if exp_date != _SENTINEL_EXPIRY:
             prev_exp = acc.expiry_by_key.get(key)
             if prev_exp is None or exp_date < prev_exp:
                 acc.expiry_by_key[key] = exp_date
-        npi_bucket = acc.rates_by_key[key]
         acc.psets_by_key[key].add((binding_ordinal, ps_id))
-        acc.expansion_count += npi_count
-        for npi in npis:
-            npi_bucket[npi].append(rate_cents)
 
 
 def _mark_code_truncated(acc: _HydrationAccumulator, canon_system: str, code: str) -> None:
@@ -491,7 +507,13 @@ async def _consume_pset_batches(
     assert acc.truncated_keys is not None
     ordered_psets = sorted(atoms_by_pset)
     for offset in range(0, len(ordered_psets), PROVIDER_SET_BATCH_SIZE):
-        batch_ids = ordered_psets[offset : offset + PROVIDER_SET_BATCH_SIZE]
+        batch_ids = [
+            ps_id
+            for ps_id in ordered_psets[offset : offset + PROVIDER_SET_BATCH_SIZE]
+            if any((canon_system, code, atom.billing_class) not in acc.truncated_keys for atom in atoms_by_pset[ps_id])
+        ]
+        if not batch_ids:
+            continue
         resolved_by_id = await _fetch_provider_set_batch(
             session,
             pb.serving_tables,
@@ -630,6 +652,23 @@ async def _prepare_release_bindings(
     return prepared_bindings
 
 
+def _resolve_stratum_medians(
+    collector: CompactNpiRateCollector | None,
+    raw_npi_map: Mapping[int, Sequence[int]] | None,
+    bclass: str,
+) -> dict[int, int]:
+    if collector is not None:
+        for npi, rates in (raw_npi_map or {}).items():
+            for rate_cents in rates:
+                collector.add_rate(npi, rate_cents)
+        return collector.finalize_medians()
+    return {
+        npi: med_cents
+        for npi, rates in (raw_npi_map or {}).items()
+        if (med_cents := compute_distinct_npi_median(rates, billing_class=bclass)) is not None
+    }
+
+
 def _collect_stratum_medians(
     acc: _HydrationAccumulator,
     code_system: str,
@@ -638,14 +677,14 @@ def _collect_stratum_medians(
 ) -> tuple[dict[tuple[str, str], dict[int, int]], dict[tuple[str, str], int]]:
     medians_by_stratum: dict[tuple[str, str], dict[int, int]] = {}
     psets_by_stratum: dict[tuple[str, str], int] = {}
-    for key, raw_npi_map in acc.rates_by_key.items():
-        if key[0] != code_system or key[1] != code or key[2] != bclass:
-            continue
-        distinct_by_npi: dict[int, int] = {}
-        for npi, rates in raw_npi_map.items():
-            med_cents = compute_distinct_npi_median(rates, billing_class=bclass)
-            if med_cents is not None:
-                distinct_by_npi[npi] = med_cents
+    collectors_by_key = acc.collectors_by_key or {}
+    matching_keys = {
+        key
+        for key in (*acc.rates_by_key.keys(), *collectors_by_key.keys())
+        if key[0] == code_system and key[1] == code and key[2] == bclass
+    }
+    for key in sorted(matching_keys):
+        distinct_by_npi = _resolve_stratum_medians(collectors_by_key.get(key), acc.rates_by_key.get(key), bclass)
         if distinct_by_npi:
             stratum_key = (key[3], key[4])
             medians_by_stratum[stratum_key] = distinct_by_npi
@@ -666,8 +705,13 @@ def _finalize_canonical_code(
     earliest_expiry: date | None = None
     truncated_set = acc.truncated_keys or set()
     expiry_map = acc.expiry_by_key or {}
+    collectors_by_key = acc.collectors_by_key or {}
     present_classes = sorted(
-        {bclass for cs, raw_code, bclass, _, _ in acc.rates_by_key if cs == code_system and raw_code == code}
+        {
+            bclass
+            for cs, raw_code, bclass, _, _ in (*acc.rates_by_key.keys(), *collectors_by_key.keys())
+            if cs == code_system and raw_code == code
+        }
     )
     for bclass in present_classes:
         medians_by_stratum, psets_by_stratum = _collect_stratum_medians(acc, code_system, code, bclass)
@@ -707,11 +751,43 @@ def _record_code_strata_into_arrays(
         for npi, rate_cents in stratum.npi_rate_cents.items():
             pair = provider_rates_by_key.get((npi, bclass))
             if pair is None:
-                pair = (array("h"), array("q"))
+                pair = (array("h"), array("I"))
                 provider_rates_by_key[(npi, bclass)] = pair
             pair[0].append(code_index)
             pair[1].append(rate_cents)
         strata_list.append((code_index, replace(stratum, npi_rate_cents={})))
+
+
+async def _hydrate_canonical_code_across_bindings(
+    session: Any,
+    *,
+    canon_key: tuple[str, str],
+    v4_payloads: Sequence[Any],
+    legacy_bindings: Sequence[PreparedBinding],
+    v4_caches: V4SharedCaches,
+    pset_cache: ProviderSetCache,
+    rates_as_of: date,
+) -> _HydrationAccumulator:
+    single_acc = _HydrationAccumulator(
+        rates_by_key=defaultdict(lambda: defaultdict(list)),
+        psets_by_key=defaultdict(set),
+    )
+    for v4_binding in v4_payloads:
+        await accumulate_v4_binding_code(
+            session, v4_binding=v4_binding, canon_key=canon_key, caches=v4_caches, acc=single_acc
+        )
+    for pb in legacy_bindings:
+        for raw_system, raw_code, ffs_rows in pb.ffs_rows_by_canonical.get(canon_key, ()):
+            await _accumulate_binding_code_rows(
+                session,
+                pb=pb,
+                code_identity=(raw_system, raw_code),
+                ffs_rows=ffs_rows,
+                rates_as_of=rates_as_of,
+                provider_set_cache=pset_cache,
+                acc=single_acc,
+            )
+    return single_acc
 
 
 async def _stream_benchmarks_and_provider_rates(
@@ -721,33 +797,38 @@ async def _stream_benchmarks_and_provider_rates(
     catalog: AnchorCatalog,
     rates_as_of: date,
     max_cached_provider_set_npis: int = MAX_CACHED_PROVIDER_SET_NPIS,
+    session_factory: Any = None,
 ) -> tuple[list[tuple[int, BenchmarkStratum]], dict[tuple[int, str], tuple[array, array]], date | None]:
     """Hydrate and score one canonical anchor code at a time into compact per-(npi, bclass) arrays."""
     prepared_bindings = await _prepare_release_bindings(
         session, selection=selection, anchor_code_set=set(catalog.anchor_codes)
     )
     all_canonical_keys = sorted({key for pb in prepared_bindings for key in pb.ffs_rows_by_canonical})
+    v4_payloads, legacy_bindings = await partition_v4_and_legacy_bindings(
+        session,
+        prepared_bindings=prepared_bindings,
+        rates_as_of=rates_as_of,
+        max_occurrences=MAX_CODE_OCCURRENCES,
+        session_factory=session_factory,
+    )
+    v4_caches = V4SharedCaches(
+        limits=V4BuildLimits(MAX_CODE_OCCURRENCES, MAX_PROVIDER_SET_NPIS, MAX_CODE_RATE_EXPANSIONS)
+    )
     pset_cache = ProviderSetCache(max_total_npis=max_cached_provider_set_npis)
     strata_list: list[tuple[int, BenchmarkStratum]] = []
     provider_rates_by_key: dict[tuple[int, str], tuple[array, array]] = {}
     earliest_eligible_expiry: date | None = None
 
     for canon_system, code in all_canonical_keys:
-        single_acc = _HydrationAccumulator(
-            rates_by_key=defaultdict(lambda: defaultdict(list)),
-            psets_by_key=defaultdict(set),
+        single_acc = await _hydrate_canonical_code_across_bindings(
+            session,
+            canon_key=(canon_system, code),
+            v4_payloads=v4_payloads,
+            legacy_bindings=legacy_bindings,
+            v4_caches=v4_caches,
+            pset_cache=pset_cache,
+            rates_as_of=rates_as_of,
         )
-        for pb in prepared_bindings:
-            for raw_system, raw_code, ffs_rows in pb.ffs_rows_by_canonical.get((canon_system, code), ()):
-                await _accumulate_binding_code_rows(
-                    session,
-                    pb=pb,
-                    code_identity=(raw_system, raw_code),
-                    ffs_rows=ffs_rows,
-                    rates_as_of=rates_as_of,
-                    provider_set_cache=pset_cache,
-                    acc=single_acc,
-                )
         code_strata, code_expiry = _finalize_canonical_code(
             single_acc,
             code_system=canon_system,
@@ -758,9 +839,7 @@ async def _stream_benchmarks_and_provider_rates(
         if code_expiry is not None and (earliest_eligible_expiry is None or code_expiry < earliest_eligible_expiry):
             earliest_eligible_expiry = code_expiry
         _record_code_strata_into_arrays(
-            code_strata,
-            strata_list=strata_list,
-            provider_rates_by_key=provider_rates_by_key,
+            code_strata, strata_list=strata_list, provider_rates_by_key=provider_rates_by_key
         )
     return strata_list, provider_rates_by_key, earliest_eligible_expiry
 
@@ -1285,6 +1364,7 @@ async def _prepare_generation_data(
         selection=selection,
         catalog=catalog,
         rates_as_of=rates_as_of,
+        session_factory=db.session if getattr(db, "engine", None) is not None else None,
     )
     return _PreparedGenerationData(
         selection=selection,

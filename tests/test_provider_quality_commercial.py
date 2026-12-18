@@ -1297,5 +1297,341 @@ async def test_provider_set_missing_metadata_and_expansion_cap(monkeypatch):
         npis=array("q", [1001, 1002]),
         acc=acc,
     )
-    assert acc.expansion_count == 2
+    assert acc.expansion_count == 4
     assert ("CPT", "99213", "professional") in (acc.truncated_keys or set())
+
+
+def test_packed_atom_and_compact_collector():
+    """Verify lossless 56-bit atom packing and compact median parity."""
+    from process.provider_quality_parts.commercial_cost_scoring import (
+        ComparableRateAtom,
+        compute_distinct_npi_median,
+    )
+    from process.provider_quality_parts.commercial_cost_streaming import (
+        CompactNpiRateCollector,
+        pack_comparable_atom,
+        unpack_comparable_atom,
+    )
+
+    samples = [
+        ComparableRateAtom("professional", "negotiated", "office", 12_345, date(2026, 12, 31)),
+        ComparableRateAtom("professional", "fee schedule", "facility_outpatient", 25_000_000, date(2027, 6, 30)),
+        ComparableRateAtom("institutional", "negotiated", "outpatient", 50_000_000, date(9999, 12, 31)),
+    ]
+    for atom in samples:
+        unpacked = unpack_comparable_atom(pack_comparable_atom(atom))
+        assert unpacked == (
+            atom.billing_class,
+            atom.negotiated_type,
+            atom.pos_context,
+            atom.rate_cents,
+            atom.expiration_date,
+        )
+
+    collector = CompactNpiRateCollector("professional")
+    assert collector.add_rate(1001, 50) == 0  # below PROF_MIN_CENTS
+    assert collector.add_rate(1001, 10_000) == 1
+    assert collector.add_rate(1001, 10_000) == 0  # duplicate
+    assert collector.add_rate(1001, 12_000) == 1
+    assert collector.add_rate(1002, 9_500) == 1
+    assert collector.finalize_medians() == {
+        1001: compute_distinct_npi_median([50, 10_000, 10_000, 12_000], billing_class="professional"),
+        1002: compute_distinct_npi_median([9_500], billing_class="professional"),
+    }
+
+
+def test_v4_group_and_pset_lru_caches():
+    """Verify strictly bounded LRU eviction (including empty-group overhead) on V4 caches."""
+    from array import array
+
+    from process.provider_quality_parts.commercial_cost_streaming import GroupNpiCache, PsetGroupCache
+
+    group_cache = GroupNpiCache(max_total_keys=5)
+    group_cache.put("mrf", 10, 1, array("I", [0, 1, 2]), True)
+    group_cache.put("mrf", 10, 2, array("I", [3, 4]), True)
+    assert group_cache.total_keys == 5
+    group_cache.put("mrf", 10, 99, array("I"), False)
+    assert group_cache.get("mrf", 10, 1) is None
+    assert group_cache.total_keys <= 5
+    group_cache.put("mrf", 10, 3, array("I", [5, 6, 7]), True)
+    assert group_cache.total_keys <= 5
+    group_cache.put("mrf", 10, 4, array("I", [0, 1, 2, 3, 4, 5]), True)
+    assert group_cache.get("mrf", 10, 4) is None
+
+    pset_cache = PsetGroupCache(max_total_refs=3)
+    pset_cache.put("mrf", 10, 1, (10, 20))
+    pset_cache.put("mrf", 10, 2, (30,))
+    pset_cache.put("mrf", 10, 3, (40, 50))
+    assert pset_cache.get("mrf", 10, 1) is None
+    assert pset_cache.total_refs <= 3
+
+
+@pytest.mark.asyncio
+async def test_npi_scope_lookup_dense_sparse_and_fail_closed():
+    """Streamed NpiScopeLookup handles dense arrays, sparse dicts, and fails closed on missing keys."""
+    from process.provider_quality_parts.commercial_cost_v4_reader import load_npi_scope_lookup
+
+    class _FakeResult:
+        def __init__(self, rows, mapping_row=None):
+            self._rows = rows
+            self._mapping_row = mapping_row
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self._mapping_row
+
+        def __iter__(self):
+            return iter(self._rows)
+
+    class _FakeSession:
+        def __init__(self, bounds, chunks):
+            self._bounds = bounds
+            self._chunks = list(chunks)
+            self._calls = 0
+
+        async def execute(self, _stmt, _params):
+            self._calls += 1
+            if self._calls == 1:
+                return _FakeResult([], self._bounds)
+            return _FakeResult(self._chunks.pop(0))
+
+    dense_session = _FakeSession(
+        {"row_count": 3, "min_key": 0, "max_key": 2}, [[(0, 1000000001), (1, 1000000002), (2, 1000000003)]]
+    )
+    dense_lookup = await load_npi_scope_lookup(dense_session, schema_name="mrf", snapshot_key=9)
+    assert dense_lookup.dense_npis is not None
+    assert dense_lookup.npi_for_key(2) == 1000000003
+    with pytest.raises(RuntimeError, match="out of dense dictionary range"):
+        dense_lookup.npi_for_key(3)
+    with pytest.raises(RuntimeError, match="Negative V4 npi_key"):
+        dense_lookup.npi_for_key(-1)
+
+    sparse_session = _FakeSession({"row_count": 2, "min_key": 5, "max_key": 10}, [[(5, 1000000005), (10, 1000000010)]])
+    sparse_lookup = await load_npi_scope_lookup(sparse_session, schema_name="mrf", snapshot_key=9)
+    assert sparse_lookup.dense_npis is None
+    assert sparse_lookup.npi_for_key(10) == 1000000010
+    with pytest.raises(RuntimeError, match="missing from sparse dictionary"):
+        sparse_lookup.npi_for_key(6)
+
+    mismatch_session = _FakeSession({"row_count": 3, "min_key": 0, "max_key": 2}, [[(0, 1000000001), (1, 1000000002)]])
+    with pytest.raises(RuntimeError, match="row count mismatch"):
+        await load_npi_scope_lookup(mismatch_session, schema_name="mrf", snapshot_key=9)
+
+
+def _build_v4_fake_session(group_one_npis, group_two_npis):
+    from types import SimpleNamespace
+
+    ordered_npis = sorted(set(group_one_npis) | set(group_two_npis))
+    key_by_npi = {npi_val: idx for idx, npi_val in enumerate(ordered_npis)}
+    npi_keys_by_group = {
+        1: tuple(key_by_npi[npi_val] for npi_val in group_one_npis),
+        2: tuple(key_by_npi[npi_val] for npi_val in group_two_npis),
+        3: (),
+    }
+    count_by_pset = {10: len(group_one_npis), 11: len(ordered_npis), 12: 5, 13: 300_000}
+
+    class _FakeV4Session:
+        async def execute(self, stmt, params):
+            sql_text = str(stmt)
+            if "provider_set_key" in sql_text:
+                return [
+                    (pset_key, count_by_pset[pset_key]) for pset_key in params["pset_keys"] if pset_key in count_by_pset
+                ]
+            if "COUNT(*) AS row_count" in sql_text:
+                return SimpleNamespace(
+                    mappings=lambda: SimpleNamespace(
+                        first=lambda: {"row_count": len(ordered_npis), "min_key": 0, "max_key": len(ordered_npis) - 1}
+                    )
+                )
+            return [(idx, npi_val) for idx, npi_val in enumerate(ordered_npis)]
+
+    return _FakeV4Session(), npi_keys_by_group
+
+
+def _build_v4_fake_projection():
+    from types import SimpleNamespace
+
+    serving_tables = SimpleNamespace(
+        uses_v4_graph=True,
+        shared_snapshot_key=77,
+        source_count=1,
+        price_dictionary_item_count=10,
+        price_dictionary_block_bytes=1024,
+        price_key_block_span=512,
+        atom_key_block_span=512,
+        price_atom_constant_values={},
+        network_names=[],
+        payload_schema="mrf",
+    )
+    return SimpleNamespace(
+        serving_tables=serving_tables,
+        code_rows_by_identity={
+            ("CPT", "99213"): [{"code_key": 100, "negotiation_arrangement": "ffs", "rate_count": 3}],
+            ("CPT", "99214"): [{"code_key": 101, "negotiation_arrangement": "ffs", "rate_count": 1}],
+        },
+    )
+
+
+def _patch_v4_serving_helpers(monkeypatch, v4_mod):
+    async def _fake_dict_vals(_session, _st, _atoms):
+        return {}
+
+    def _fake_payload(raw_atom, _dvals, _const):
+        rate_map = {5010: ("100.00", "2026-12-31"), 5020: ("120.00", "2026-11-30"), 5030: ("90.00", "2026-07-01")}
+        rate_str, exp_str = rate_map[raw_atom.atom_key]
+        return {
+            "negotiated_type": "negotiated",
+            "billing_class": "professional",
+            "setting": "outpatient",
+            "service_code": ["11"],
+            "negotiated_rate": rate_str,
+            "expiration_date": exp_str,
+        }
+
+    monkeypatch.setattr(v4_mod.serving, "_version_three_dictionary_values", _fake_dict_vals)
+    monkeypatch.setattr(v4_mod.serving, "_version_three_price_payload", _fake_payload)
+    monkeypatch.setattr(v4_mod.serving, "_shared_v3_provider_set_table", lambda _st: '"mrf"."ptg2_v3_pset"')
+    monkeypatch.setattr(v4_mod.serving, "_payload_schema", lambda _st: "mrf")
+    monkeypatch.setattr(v4_mod.serving, "_version_three_atom_key_bits", lambda _st: 32)
+    monkeypatch.setattr(v4_mod.serving, "_required_shared_snapshot_key", lambda _st: 77)
+    monkeypatch.setattr(v4_mod.serving, "_required_source_count", lambda _st: 1)
+    monkeypatch.setattr(
+        v4_mod.serving,
+        "_version_three_forward_lookup_hints",
+        lambda _st: {"price_dictionary_item_count": 10, "price_dictionary_block_bytes": 1024},
+    )
+
+
+def _install_v4_streaming_fakes(monkeypatch, group_one_npis, group_two_npis):
+    """Install lightweight V4 sidecar/graph fakes for direct-key streaming unit tests."""
+    from types import SimpleNamespace
+
+    from process import plan_cost_efficiency_build as build_mod
+    from process.provider_quality_parts import commercial_cost_v4_reader as v4_mod
+
+    fake_session, npi_keys_by_group = _build_v4_fake_session(group_one_npis, group_two_npis)
+    group_keys_by_pset = {10: (1,), 11: (1, 2), 12: (3,), 13: (2,)}
+    fake_proj = _build_v4_fake_projection()
+
+    async def _fake_proj(_session, _binding_dict):
+        return fake_proj
+
+    async def _fake_occ(_session, code_key, **_kwargs):
+        return [(10, 501, 0), (11, 502, 0), (12, 503, 0)] if code_key == 100 else [(13, 501, 0)]
+
+    async def _fake_mem(_session, _sk, price_keys, **_kwargs):
+        return {int(price_key): (int(price_key) * 10,) for price_key in price_keys}
+
+    async def _fake_atoms(_session, _sk, atom_keys, **_kwargs):
+        return {int(atom_key): SimpleNamespace(atom_key=int(atom_key)) for atom_key in atom_keys}
+
+    async def _fake_pset_groups(_session, _st, *, owner_keys, **_kwargs):
+        return {int(pset_key): group_keys_by_pset.get(int(pset_key), ()) for pset_key in owner_keys}
+
+    async def _fake_group_npis(_session, *, owner_keys, **_kwargs):
+        return {int(group_key): npi_keys_by_group.get(int(group_key), ()) for group_key in owner_keys}
+
+    monkeypatch.setattr(build_mod, "binding_projection", _fake_proj)
+    monkeypatch.setattr(v4_mod, "_MAX_GROUP_ATOM_PAIRS_PER_FLUSH", 2)
+    monkeypatch.setattr(v4_mod, "lookup_code_prefix_occurrences_from_db", _fake_occ)
+    monkeypatch.setattr(v4_mod, "lookup_price_atom_memberships_from_db", _fake_mem)
+    monkeypatch.setattr(v4_mod, "lookup_shared_price_atoms_from_db", _fake_atoms)
+    monkeypatch.setattr(v4_mod, "lookup_v4_relation_members", _fake_group_npis)
+    monkeypatch.setattr(v4_mod.serving, "_v4_members_through_projection", _fake_pset_groups)
+    _patch_v4_serving_helpers(monkeypatch, v4_mod)
+    return fake_session
+
+
+@pytest.mark.asyncio
+async def test_v4_direct_streaming_exact_parity_empty_set_and_truncation(monkeypatch):
+    """V4 direct-key path matches reference medians across shared groups and preserves empty-set/truncation rules."""
+    from api.plan_release_serving import PlanReleaseServingSelection, PlanReleaseSnapshotBinding
+    from process import plan_cost_efficiency_build as build_mod
+
+    group_one_npis = tuple(1000000000 + offset for offset in range(MIN_PEER_N + 5))
+    group_two_npis = tuple(1000000000 + offset for offset in range(5, MIN_PEER_N + 10))
+    fake_session = _install_v4_streaming_fakes(monkeypatch, group_one_npis, group_two_npis)
+    selection = PlanReleaseServingSelection(
+        serving_revision_id="hpserve_01ABCDEFGHJKMNPQRSTVWXYZ01",
+        plan_release_id="hprelease_01ABCDEFGHJKMNPQRSTVWXYZ01",
+        healthporta_plan_id="hpplan_01ABCDEFGHJKMNPQRSTVWXYZ01",
+        plan_version_id="hpversion_01ABCDEFGHJKMNPQRSTVWXYZ01",
+        release_month="2026-09",
+        release_status="published",
+        binding_set_digest="b" * 64,
+        bindings=(PlanReleaseSnapshotBinding(0, "ptg2:202609:000000000001", "syn", "1", "group", "in_network", True),),
+    )
+    catalog = AnchorCatalog(
+        anchor_year=2024,
+        anchor_codes=("99213", "99214"),
+        medicare_ref_cents={"99213": 9_000, "99214": 12_000},
+        national_spend={"99213": 1e9, "99214": 1e9},
+        specialty_top12={},
+        global_core_top12=(("99213", 1e9),),
+    )
+    strata, provider_rates, valid_until = await build_mod._stream_benchmarks_and_provider_rates(
+        fake_session, selection=selection, catalog=catalog, rates_as_of=date(2026, 9, 1)
+    )
+    assert len(strata) == 1
+    code_idx, stratum = strata[0]
+    assert code_idx == 0 and stratum.code == "99213" and stratum.is_eligible is True
+    assert stratum.provider_set_n == 2
+    assert valid_until == date(2026, 11, 30)
+    code_indices_arr, rate_cents_arr = provider_rates[(group_two_npis[0], "professional")]
+    assert rate_cents_arr.typecode == "I"
+    assert list(code_indices_arr) == [0] and list(rate_cents_arr) == [11_000]
+
+
+@pytest.mark.asyncio
+async def test_v4_price_integrity_and_per_raw_variant_admission(monkeypatch):
+    """V4 price reads fail closed on missing memberships/atoms and cap occurrences per raw code variant."""
+    from types import SimpleNamespace
+
+    from process.provider_quality_parts import commercial_cost_v4_reader as v4_mod
+    from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
+
+    serving_tables = SimpleNamespace(
+        shared_snapshot_key=77,
+        price_key_block_span=512,
+        atom_key_block_span=512,
+        price_atom_constant_values={},
+        payload_schema="mrf",
+    )
+    monkeypatch.setattr(v4_mod.serving, "_required_shared_snapshot_key", lambda _st: 77)
+    monkeypatch.setattr(v4_mod.serving, "_payload_schema", lambda _st: "mrf")
+    monkeypatch.setattr(v4_mod.serving, "_version_three_atom_key_bits", lambda _st: 32)
+
+    async def _missing_mem(_session, _sk, _keys, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(v4_mod, "lookup_price_atom_memberships_from_db", _missing_mem)
+    with pytest.raises(PTG2ManifestArtifactError, match="missing a referenced price key"):
+        await v4_mod._hydrate_price_memberships_disjoint(
+            object(), serving_tables=serving_tables, sorted_price_keys=[1], session_factory=None
+        )
+
+    async def _missing_atom(_session, _sk, _keys, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(v4_mod, "lookup_shared_price_atoms_from_db", _missing_atom)
+    with pytest.raises(PTG2ManifestArtifactError, match="missing a referenced atom key"):
+        await v4_mod._hydrate_packed_atoms_disjoint(
+            object(),
+            serving_tables=serving_tables,
+            sorted_atom_keys=[10],
+            rates_as_of=date(2026, 9, 1),
+            session_factory=None,
+        )
+
+    fake_binding = SimpleNamespace(
+        ffs_rows_by_canonical={
+            ("CPT", "99213"): [
+                ("CPT", "99213", [{"code_key": 1, "rate_count": 2}]),
+                ("HCPCS", "99213", [{"code_key": 2, "rate_count": 2}]),
+            ]
+        }
+    )
+    variants, truncated = v4_mod._collect_binding_code_keys(fake_binding, max_occurrences=3)
+    assert len(variants) == 2 and not truncated
