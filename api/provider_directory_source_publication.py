@@ -193,9 +193,9 @@ async def admit_launch(connection, request):
     if any(route["root_run_id"] is None for route in routes):
         raise ValueError("fhir_source_publication_route_invalid")
     route = source._source_route(run, routes=routes)
-    edition_secret = None
+    edition_secret, root_run_id = None, (route["root_run_id"] if route is not None else "")
     if route is None:
-        route, edition_secret = _named_edition_route(run, routes)
+        route, edition_secret, root_run_id = _named_edition_route(run, routes)
     if route is None:
         raise ValueError("fhir_source_publication_disabled")
     proxy_by_field = (
@@ -212,7 +212,7 @@ async def admit_launch(connection, request):
         run["run_id"],
         job_identity["job_id"],
         route["image"],
-        root_run_id=route["root_run_id"] or "",
+        root_run_id=root_run_id or "",
         secret_name=route["secret_name"],
         source_id=route["source_id"],
         endpoint_scope=route["endpoint_scope"],
@@ -249,24 +249,29 @@ def _named_edition_route(run, publication_routes):
     edition_secret = configured_edition_secret()
     params = run["params"]
     receipt = next(iter(run["metrics"]["source_candidate_handoffs"].values()))
-    if (
-        not edition_secret
-        or receipt["document"]["contract"] not in NAMED_CONTRACTS
-        or run["retry_of_run_id"] is not None
-        or {"retry_of_run_id", "provider_directory_pagination_root_run_id", "rooted_graph"}.intersection(params)
-    ):
-        return None, None
+    if not edition_secret or receipt["document"]["contract"] not in NAMED_CONTRACTS or "rooted_graph" in params:
+        return None, None, ""
     routes = source._configured_routes()
-    if any(route["root_run_id"] == run["run_id"] for route in routes):
-        return None, None
+    root = params.get("provider_directory_pagination_root_run_id")
+    is_retry = run["retry_of_run_id"] is not None or bool(
+        {"retry_of_run_id", "provider_directory_pagination_root_run_id"}.intersection(params)
+    )
+    if any(route["root_run_id"] in {run["run_id"], root} - {None} for route in routes):
+        return None, None, ""
     reserved_names = {route["secret_name"] for route in (*routes, *publication_routes)}
     if edition_secret[0] in reserved_names or edition_secret[0] in source.configured_source_proxy_pool_secrets():
         raise ValueError("fhir_source_publication_route_invalid")
     ordinary_routes = [route for route in routes if not source._delta_observed_route_review(route)]
-    route = source._fresh_source_route(run, params, ordinary_routes, is_completed=True)
+    if is_retry:
+        if root is None:
+            return None, None, ""
+        retry_routes = [route for route in ordinary_routes if route.get("allow_retained_retries") is True]
+        route = source._fresh_source_route(run, params, retry_routes, root=root, is_completed=True)
+    else:
+        route = source._fresh_source_route(run, params, ordinary_routes, is_completed=True)
     if route is not None:
         source._require_selected_directory_route(params, route, SourceProxyConfig.from_environment())
-    return route, edition_secret
+    return route, edition_secret, (root if is_retry and route is not None else "")
 
 
 def require_original_stopped(launch):

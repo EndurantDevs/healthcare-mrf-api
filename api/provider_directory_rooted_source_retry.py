@@ -380,7 +380,11 @@ def _is_molina_route_parent(launch, ancestor_by_field, current_params):
     if (
         launch.source_id != molina.SOURCE_ID
         or launch.endpoint_scope != molina.API_BASE
-        or (bool(launch.pool_secret_name) if is_publication_launch else not launch.pool_secret_name)
+        or (
+            bool(launch.pool_secret_name)
+            if is_publication_launch and not launch.edition_secret
+            else not launch.pool_secret_name
+        )
         or ancestor_by_field.get("source_http_proxy_binding") is None
         or ancestor_by_field.get("source_http_proxy_cooldowns") is None
         or not has_terminalized_active_worker_cancel_signal(ancestor_by_field.get("cancel_signal"))
@@ -425,7 +429,11 @@ def _is_bcbs_mi_route_parent(launch, ancestor_by_field, current_params):
     if (
         launch.source_id != bcbs_mi.SOURCE_ID
         or launch.endpoint_scope != bcbs_mi.API_BASE
-        or (bool(launch.pool_secret_name) if is_publication_launch else not launch.pool_secret_name)
+        or (
+            bool(launch.pool_secret_name)
+            if is_publication_launch and not launch.edition_secret
+            else not launch.pool_secret_name
+        )
         or ancestor_by_field.get("source_http_proxy_binding") is None
         or ancestor_by_field.get("source_http_proxy_cooldowns") is None
         or not has_terminalized_active_worker_cancel_signal(ancestor_by_field.get("cancel_signal"))
@@ -481,7 +489,11 @@ def _is_first_health_route_parent(launch, ancestor_by_field, current_params):
     if (
         launch.source_id != first_health.SOURCE_ID
         or launch.endpoint_scope != first_health.ENDPOINT_SCOPE
-        or (bool(launch.pool_secret_name) if is_publication_launch else not launch.pool_secret_name)
+        or (
+            bool(launch.pool_secret_name)
+            if is_publication_launch and not launch.edition_secret
+            else not launch.pool_secret_name
+        )
         or ancestor_by_field.get("source_http_proxy_binding") is None
         or ancestor_by_field.get("source_http_proxy_cooldowns") is None
         or not has_terminalized_active_worker_cancel_signal(ancestor_by_field.get("cancel_signal"))
