@@ -40,6 +40,7 @@ from process.provider_quality_parts.table_helpers import (
     _table_columns,
 )
 from process.reference_family_result_generation import publish_local_reference_family_generation
+from process.stage_grant_helpers import mirror_stage_table_grants, verify_published_table_select_grants
 
 logger = logging.getLogger("process.provider_quality")
 
@@ -203,7 +204,7 @@ async def _swap_single_model_table(
     table = model_class.__main_table__
     await db.status(f"DROP TABLE IF EXISTS {schema}.{table}_old;")
     await db.status(f"ALTER TABLE IF EXISTS {schema}.{table} RENAME TO {table}_old;")
-    await db.status(f"ALTER TABLE IF EXISTS {schema}.{stage} RENAME TO {table};")
+    await db.status(f"ALTER TABLE {schema}.{stage} RENAME TO {table};")
 
     await _archive_live_index(schema, f"{table}_idx_primary")
     primary_name = _index_name_for_table(stage, f"{stage}_idx_primary")
@@ -237,10 +238,15 @@ async def _publish_by_table_rename(classes: dict[str, type], schema: str) -> Non
     """Atomically replace all quality serving tables under bounded sub-second lock_timeout + retry."""
     final_classes = _published_models()
     await _ensure_stage_tables_present(final_classes, classes, schema)
+    table_pairs = tuple(
+        (str(getattr(model_class, "__main_table__")), str(getattr(classes[model_class.__name__], "__tablename__")))
+        for model_class in final_classes
+    )
+    expected_select_by_table = await mirror_stage_table_grants(db, schema, table_pairs)
     for attempt in range(1, PROVIDER_QUALITY_PUBLISH_LOCK_RETRIES + 1):
         try:
             await _publish_swap_once(final_classes, classes, schema)
-            return
+            break
         except Exception as error:
             if not _is_lock_timeout_error(error) or attempt >= PROVIDER_QUALITY_PUBLISH_LOCK_RETRIES:
                 raise
@@ -253,6 +259,7 @@ async def _publish_by_table_rename(classes: dict[str, type], schema: str) -> Non
                 delay,
             )
             await asyncio.sleep(delay)
+    await verify_published_table_select_grants(db, schema, expected_select_by_table)
 
 
 async def _collect_live_row_counts(schema: str) -> dict[str, int]:

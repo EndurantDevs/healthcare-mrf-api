@@ -6,13 +6,13 @@ import asyncio
 import datetime
 import hashlib
 import os
-import tempfile
 import re
+import tempfile
 from pathlib import PurePath
 from typing import Any
 
-from aiofile import async_open
 from aiocsv import AsyncDictReader
+from aiofile import async_open
 from arq import create_pool
 
 from db.models import PricingPlacesZcta, db
@@ -25,16 +25,17 @@ from process.ext.utils import (
     print_time_info,
     push_objects,
 )
-from process.redis_config import build_redis_settings
 from process.places_zcta_handoff import (
     cleanup_places_attempt,
     handoff_places_stage,
     is_protected_places_publication_enabled,
 )
+from process.redis_config import build_redis_settings
 from process.reference_family_result_generation import (
     publish_local_reference_family_generation,
 )
 from process.serialization import deserialize_job, serialize_job
+from process.stage_grant_helpers import mirror_stage_table_grants, verify_published_table_select_grants
 
 PLACES_ZCTA_QUEUE_NAME = "arq:PlacesZcta"
 POSTGRES_IDENTIFIER_MAX_LENGTH = 63
@@ -413,6 +414,9 @@ async def publish_places_zcta_generation(ctx):
         await db.status(f"ALTER INDEX IF EXISTS {db_schema}.{index_name} RENAME TO {archived_name};")
         return archived_name
 
+    expected_select_by_table = await mirror_stage_table_grants(
+        db, str(db_schema), ((str(stage_cls.__main_table__), str(stage_cls.__tablename__)),)
+    )
     async with db.transaction():
         table = stage_cls.__main_table__
         await db.status(f"DROP TABLE IF EXISTS {db_schema}.{table}_old;")
@@ -436,6 +440,7 @@ async def publish_places_zcta_generation(ctx):
             importer_id="places-zcta",
             schema_name=db_schema,
         )
+    await verify_published_table_select_grants(db, str(db_schema), expected_select_by_table)
 
     print_time_info(context.get("start"))
     context["run"] = 0

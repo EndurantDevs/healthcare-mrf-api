@@ -11,9 +11,11 @@ import os
 import re
 import time
 import uuid
+from array import array
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -60,6 +62,12 @@ from process.provider_quality_parts.commercial_cost_scoring import (
     release_month_as_of_date,
     select_benchmark_stratum,
 )
+from process.provider_quality_parts.commercial_cost_streaming import (
+    MAX_CACHED_PROVIDER_SET_NPIS,
+    PreparedBinding,
+    ProviderSetCache,
+    load_provider_metadata_on_driver,
+)
 from process.ptg_parts.ptg2_manifest_artifacts import ManifestReadLimitError
 
 logger = logging.getLogger(__name__)
@@ -68,9 +76,10 @@ DEFAULT_MAX_ANCHOR_CODES = 800
 MAX_CODE_OCCURRENCES = 65_536
 MAX_PRICE_HYDRATION_ATOMS = 65_536
 MAX_PROVIDER_SET_NPIS = 250_000
+MAX_CODE_RATE_EXPANSIONS = 5_000_000
 PROVIDER_SET_BATCH_SIZE = 20
-NPI_LOOKUP_BATCH_SIZE = 10_000
 COPY_BATCH_SIZE = 5_000
+_MAX_SMALLINT_CODE_INDEX = 32_767
 POINTER_LOCK_TIMEOUT = "500ms"
 POINTER_LOCK_RETRIES = 5
 POINTER_LOCK_RETRY_DELAY = 0.25
@@ -126,6 +135,7 @@ class _HydrationAccumulator:
     psets_by_key: dict[tuple[str, str, str, str, str], set[tuple[int, str]]]
     expiry_by_key: dict[tuple[str, str, str, str, str], date] | None = None
     truncated_keys: set[tuple[str, str, str]] | None = None
+    expansion_count: int = 0
 
     def __post_init__(self) -> None:
         if self.expiry_by_key is None:
@@ -334,50 +344,67 @@ async def _hydrate_price_keys_bounded(
     return hydrated_by_key, has_dropped_key
 
 
-async def _hydrate_missing_provider_sets(
+async def _fetch_provider_set_batch(
     session: Any,
     serving_tables: Any,
-    provider_set_ids: set[str],
-    cache: dict[str, tuple[int, ...]],
+    *,
+    binding_ordinal: int,
+    batch_pset_ids: Sequence[str],
+    cache: ProviderSetCache,
     oversized_ids: set[str],
-) -> None:
-    """Decode any uncached PTG2 provider sets once per binding and record oversized drops."""
-    missing_ids = sorted(ps_id for ps_id in provider_set_ids if ps_id not in cache)
+) -> dict[str, array]:
+    """Hydrate one bounded batch of provider sets, returning direct array('q') entries without pinning."""
+    resolved_by_id: dict[str, array] = {}
+    missing_ids: list[str] = []
+    for ps_id in batch_pset_ids:
+        if ps_id in oversized_ids:
+            continue
+        cached = cache.get(binding_ordinal, ps_id)
+        if cached is not None:
+            resolved_by_id[ps_id] = cached
+        else:
+            missing_ids.append(ps_id)
     if not missing_ids:
-        return
+        return resolved_by_id
     meta = await serving._provider_set_metadata_for_ids(session, serving_tables, tuple(missing_ids))
     eligible_ids: list[str] = []
     for ps_id in missing_ids:
         entry = meta.get(ps_id)
-        if entry is not None and 0 < int(entry.provider_count) <= MAX_PROVIDER_SET_NPIS:
+        if entry is None:
+            raise RuntimeError(f"Missing PTG2 provider-set metadata for {ps_id!r} in binding {binding_ordinal}")
+        if int(entry.provider_count) > MAX_PROVIDER_SET_NPIS:
+            oversized_ids.add(ps_id)
+        elif int(entry.provider_count) > 0:
             eligible_ids.append(ps_id)
         else:
-            cache[ps_id] = ()
-            if entry is not None and int(entry.provider_count) > MAX_PROVIDER_SET_NPIS:
-                oversized_ids.add(ps_id)
-    for offset in range(0, len(eligible_ids), PROVIDER_SET_BATCH_SIZE):
-        pset_ids = tuple(eligible_ids[offset : offset + PROVIDER_SET_BATCH_SIZE])
-        max_count = max(int(meta[ps_id].provider_count) for ps_id in pset_ids)
-        fetched_by_set = await serving._provider_npis_for_sets(
-            session,
-            serving_tables,
-            pset_ids,
-            limit_per_set=max_count + 1,
-            use_prefix_cache=False,
-            use_hot_prefixes=False,
-        )
-        for ps_id in pset_ids:
-            cache[ps_id] = tuple(int(npi) for npi in (fetched_by_set.get(ps_id) or ()) if int(npi) > 0)
+            empty_arr = array("q")
+            resolved_by_id[ps_id] = empty_arr
+            cache.put(binding_ordinal, ps_id, empty_arr)
+    if not eligible_ids:
+        return resolved_by_id
+    max_count = max(int(meta[ps_id].provider_count) for ps_id in eligible_ids)
+    fetched_by_set = await serving._provider_npis_for_sets(
+        session,
+        serving_tables,
+        tuple(eligible_ids),
+        limit_per_set=max_count + 1,
+        use_prefix_cache=False,
+        use_hot_prefixes=False,
+    )
+    for ps_id in eligible_ids:
+        npi_arr = array("q", (int(npi) for npi in (fetched_by_set.get(ps_id) or ()) if int(npi) > 0))
+        resolved_by_id[ps_id] = npi_arr
+        cache.put(binding_ordinal, ps_id, npi_arr)
+    return resolved_by_id
 
 
 def _extract_comparable_rows(
     serving_rows: Sequence[Mapping[str, Any]],
     prices_by_key: Mapping[int, Sequence[Mapping[str, Any]]],
     rates_as_of: date,
-) -> tuple[list[tuple[str, list[Any]]], set[str]]:
-    """Filter raw hydrated PTG2 rows to comparable fixed-dollar rate atoms."""
-    comparable_rows: list[tuple[str, list[Any]]] = []
-    needed_pset_ids: set[str] = set()
+) -> dict[str, list[Any]]:
+    """Filter raw hydrated PTG2 rows to comparable fixed-dollar rate atoms grouped by provider set."""
+    atoms_by_pset: dict[str, list[Any]] = defaultdict(list)
     for serving_row in serving_rows:
         pkey = serving_row.get("price_key")
         ps_id = serving._ptg2_manifest_id(serving_row.get("provider_set_global_id_128"))
@@ -396,42 +423,52 @@ def _extract_comparable_rows(
             is not None
         ]
         if parsed_atoms:
-            comparable_rows.append((ps_id, parsed_atoms))
-            needed_pset_ids.add(ps_id)
-    return comparable_rows, needed_pset_ids
+            atoms_by_pset[ps_id].extend(parsed_atoms)
+    return dict(atoms_by_pset)
 
 
-def _record_comparable_atoms(
+def _dedupe_pset_atoms(parsed_atoms: Sequence[Any]) -> list[tuple[str, str, str, int, date]]:
+    """Collapse duplicate (billing_class, negotiated_type, pos_context, rate_cents) atoms before NPI expansion."""
+    earliest_by_key: dict[tuple[str, str, str, int], date] = {}
+    for atom in parsed_atoms:
+        dedupe_key = (atom.billing_class, atom.negotiated_type, atom.pos_context, int(atom.rate_cents))
+        prev_exp = earliest_by_key.get(dedupe_key)
+        if prev_exp is None or atom.expiration_date < prev_exp:
+            earliest_by_key[dedupe_key] = atom.expiration_date
+    return [(bclass, ntype, pos, cents, exp) for (bclass, ntype, pos, cents), exp in earliest_by_key.items()]
+
+
+def _record_pset_atoms(
     *,
-    code_identity: tuple[str, str],
+    canon_system: str,
+    code: str,
     binding_ordinal: int,
-    comparable_rows: Sequence[tuple[str, Sequence[Any]]],
-    provider_set_cache: Mapping[str, tuple[int, ...]],
-    oversized_pset_ids: set[str],
+    ps_id: str,
+    parsed_atoms: Sequence[Any],
+    npis: array,
     acc: _HydrationAccumulator,
 ) -> None:
-    """Record comparable atom cents per NPI, track stratum expiry, and flag oversized drops."""
-    raw_system, code = code_identity
-    canon_system = canonical_cpt_hcpcs_system(code, raw_system)
+    """Record deduplicated atom cents for one provider set under a hard per-code expansion cap."""
     assert acc.expiry_by_key is not None and acc.truncated_keys is not None
-    for ps_id, parsed_atoms in comparable_rows:
-        if ps_id in oversized_pset_ids:
-            for atom in parsed_atoms:
-                acc.truncated_keys.add((canon_system, code, atom.billing_class))
+    npi_count = len(npis)
+    if not npi_count:
+        return
+    for bclass, ntype, pos, rate_cents, exp_date in _dedupe_pset_atoms(parsed_atoms):
+        if (canon_system, code, bclass) in acc.truncated_keys:
             continue
-        npis = provider_set_cache.get(ps_id) or ()
-        if not npis:
+        if acc.expansion_count + npi_count > MAX_CODE_RATE_EXPANSIONS:
+            acc.truncated_keys.add((canon_system, code, bclass))
             continue
-        for atom in parsed_atoms:
-            key = (canon_system, code, atom.billing_class, atom.negotiated_type, atom.pos_context)
-            if atom.expiration_date != _SENTINEL_EXPIRY:
-                prev_exp = acc.expiry_by_key.get(key)
-                if prev_exp is None or atom.expiration_date < prev_exp:
-                    acc.expiry_by_key[key] = atom.expiration_date
-            npi_bucket = acc.rates_by_key[key]
-            acc.psets_by_key[key].add((binding_ordinal, ps_id))
-            for npi in npis:
-                npi_bucket[npi].append(atom.rate_cents)
+        key = (canon_system, code, bclass, ntype, pos)
+        if exp_date != _SENTINEL_EXPIRY:
+            prev_exp = acc.expiry_by_key.get(key)
+            if prev_exp is None or exp_date < prev_exp:
+                acc.expiry_by_key[key] = exp_date
+        npi_bucket = acc.rates_by_key[key]
+        acc.psets_by_key[key].add((binding_ordinal, ps_id))
+        acc.expansion_count += npi_count
+        for npi in npis:
+            npi_bucket[npi].append(rate_cents)
 
 
 def _mark_code_truncated(acc: _HydrationAccumulator, canon_system: str, code: str) -> None:
@@ -440,26 +477,62 @@ def _mark_code_truncated(acc: _HydrationAccumulator, canon_system: str, code: st
     acc.truncated_keys.add((canon_system, code, "institutional"))
 
 
-async def _accumulate_binding_code(
+async def _consume_pset_batches(
     session: Any,
     *,
-    bp: BindingProjection,
-    binding_ordinal: int,
-    code_identity: tuple[str, str],
-    rates_as_of: date,
-    provider_set_cache: dict[str, tuple[int, ...]],
-    oversized_pset_ids: set[str],
+    pb: PreparedBinding,
+    canon_system: str,
+    code: str,
+    atoms_by_pset: Mapping[str, Sequence[Any]],
+    provider_set_cache: ProviderSetCache,
     acc: _HydrationAccumulator,
 ) -> None:
-    """Hydrate comparable FFS atoms and provider sets for one code inside one binding."""
+    """Hydrate and immediately consume provider sets in bounded batches without holding pinned cache memory."""
+    assert acc.truncated_keys is not None
+    ordered_psets = sorted(atoms_by_pset)
+    for offset in range(0, len(ordered_psets), PROVIDER_SET_BATCH_SIZE):
+        batch_ids = ordered_psets[offset : offset + PROVIDER_SET_BATCH_SIZE]
+        resolved_by_id = await _fetch_provider_set_batch(
+            session,
+            pb.serving_tables,
+            binding_ordinal=pb.binding_ordinal,
+            batch_pset_ids=batch_ids,
+            cache=provider_set_cache,
+            oversized_ids=pb.oversized_pset_ids,
+        )
+        for ps_id in batch_ids:
+            parsed_atoms = atoms_by_pset[ps_id]
+            if ps_id in pb.oversized_pset_ids:
+                for atom in parsed_atoms:
+                    acc.truncated_keys.add((canon_system, code, atom.billing_class))
+                continue
+            npis = resolved_by_id.get(ps_id)
+            if npis is None:
+                raise RuntimeError(f"Missing hydrated provider set {ps_id!r} for binding {pb.binding_ordinal}")
+            _record_pset_atoms(
+                canon_system=canon_system,
+                code=code,
+                binding_ordinal=pb.binding_ordinal,
+                ps_id=ps_id,
+                parsed_atoms=parsed_atoms,
+                npis=npis,
+                acc=acc,
+            )
+
+
+async def _accumulate_binding_code_rows(
+    session: Any,
+    *,
+    pb: PreparedBinding,
+    code_identity: tuple[str, str],
+    ffs_rows: Sequence[Mapping[str, Any]],
+    rates_as_of: date,
+    provider_set_cache: ProviderSetCache,
+    acc: _HydrationAccumulator,
+) -> None:
+    """Hydrate comparable FFS atoms and consume bounded provider-set batches for one binding code."""
     raw_system, code = code_identity
     canon_system = canonical_cpt_hcpcs_system(code, raw_system)
-    code_rows = bp.code_rows_by_identity.get(code_identity)
-    ffs_rows = [
-        code_row
-        for code_row in (code_rows or ())
-        if str(code_row.get("negotiation_arrangement") or "").strip().lower() == "ffs"
-    ]
     declared = serving._declared_geo_rate_count(ffs_rows) if ffs_rows else 0
     if declared <= 0:
         return
@@ -468,11 +541,11 @@ async def _accumulate_binding_code(
         return
     serving_rows = await serving._merge_manifest_code_variant_rows(
         session,
-        bp.serving_tables,
+        pb.serving_tables,
         code_rows=ffs_rows,
         provider_set_keys=None,
         source_trace_set_hash=None,
-        network_names=bp.serving_tables.network_names or [],
+        network_names=pb.serving_tables.network_names or [],
         limit=MAX_CODE_OCCURRENCES + 1,
         offset=0,
     )
@@ -482,21 +555,19 @@ async def _accumulate_binding_code(
         _mark_code_truncated(acc, canon_system, code)
         return
     price_keys = [int(srow["price_key"]) for srow in serving_rows if srow.get("price_key") is not None]
-    prices_by_key, has_dropped_key = await _hydrate_price_keys_bounded(session, bp.serving_tables, price_keys)
+    prices_by_key, has_dropped_key = await _hydrate_price_keys_bounded(session, pb.serving_tables, price_keys)
     if has_dropped_key:
         _mark_code_truncated(acc, canon_system, code)
-    comparable_rows, needed_pset_ids = _extract_comparable_rows(serving_rows, prices_by_key, rates_as_of)
-    if not comparable_rows:
+    atoms_by_pset = _extract_comparable_rows(serving_rows, prices_by_key, rates_as_of)
+    if not atoms_by_pset:
         return
-    await _hydrate_missing_provider_sets(
-        session, bp.serving_tables, needed_pset_ids, provider_set_cache, oversized_pset_ids
-    )
-    _record_comparable_atoms(
-        code_identity=code_identity,
-        binding_ordinal=binding_ordinal,
-        comparable_rows=comparable_rows,
+    await _consume_pset_batches(
+        session,
+        pb=pb,
+        canon_system=canon_system,
+        code=code,
+        atoms_by_pset=atoms_by_pset,
         provider_set_cache=provider_set_cache,
-        oversized_pset_ids=oversized_pset_ids,
         acc=acc,
     )
 
@@ -526,34 +597,37 @@ def _matching_code_identities(
     return identities
 
 
-async def _hydrate_release_rates(
+async def _prepare_release_bindings(
     session: Any,
     *,
     selection: PlanReleaseServingSelection,
-    catalog: AnchorCatalog,
-    rates_as_of: date,
-) -> _HydrationAccumulator:
-    acc = _HydrationAccumulator(
-        rates_by_key=defaultdict(lambda: defaultdict(list)),
-        psets_by_key=defaultdict(set),
-    )
-    anchor_code_set = set(catalog.anchor_codes)
+    anchor_code_set: set[str],
+) -> list[PreparedBinding]:
+    """Load each binding projection once and immediately prune to anchor FFS code rows."""
+    prepared_bindings: list[PreparedBinding] = []
     for binding in selection.in_network_bindings:
         bp = await binding_projection(session, _binding_dict(binding))
-        provider_set_by_id: dict[str, tuple[int, ...]] = {}
-        oversized_pset_ids: set[str] = set()
-        for code_identity in _matching_code_identities(bp, anchor_code_set):
-            await _accumulate_binding_code(
-                session,
-                bp=bp,
+        ffs_by_canon: dict[tuple[str, str], list[tuple[str, str, list[dict[str, Any]]]]] = defaultdict(list)
+        for raw_system, code in _matching_code_identities(bp, anchor_code_set):
+            code_rows = bp.code_rows_by_identity.get((raw_system, code)) or ()
+            ffs_rows = [
+                dict(code_row)
+                for code_row in code_rows
+                if str(code_row.get("negotiation_arrangement") or "").strip().lower() == "ffs"
+            ]
+            if not ffs_rows:
+                continue
+            canon_key = (canonical_cpt_hcpcs_system(code, raw_system), code)
+            ffs_by_canon[canon_key].append((raw_system, code, ffs_rows))
+        prepared_bindings.append(
+            PreparedBinding(
                 binding_ordinal=binding.binding_ordinal,
-                code_identity=code_identity,
-                rates_as_of=rates_as_of,
-                provider_set_cache=provider_set_by_id,
-                oversized_pset_ids=oversized_pset_ids,
-                acc=acc,
+                serving_tables=bp.serving_tables,
+                ffs_rows_by_canonical=dict(ffs_by_canon),
+                oversized_pset_ids=set(),
             )
-    return acc
+        )
+    return prepared_bindings
 
 
 def _collect_stratum_medians(
@@ -579,17 +653,23 @@ def _collect_stratum_medians(
     return medians_by_stratum, psets_by_stratum
 
 
-def _build_benchmarks(
+def _finalize_canonical_code(
     acc: _HydrationAccumulator,
+    *,
+    code_system: str,
+    code: str,
     catalog: AnchorCatalog,
-) -> tuple[list[tuple[int, BenchmarkStratum]], dict[int, dict[str, dict[int, int]]], date | None]:
-    grouped_keys: set[tuple[str, str, str]] = {(cs, code, bclass) for cs, code, bclass, _, _ in acc.rates_by_key}
+    next_code_index: int,
+) -> tuple[list[tuple[int, BenchmarkStratum]], date | None]:
+    """Select institutional/professional strata for one canonical code in deterministic order."""
     strata_list: list[tuple[int, BenchmarkStratum]] = []
-    provider_rates_by_npi: dict[int, dict[str, dict[int, int]]] = defaultdict(lambda: defaultdict(dict))
-    earliest_eligible_expiry: date | None = None
+    earliest_expiry: date | None = None
     truncated_set = acc.truncated_keys or set()
     expiry_map = acc.expiry_by_key or {}
-    for code_system, code, bclass in sorted(grouped_keys):
+    present_classes = sorted(
+        {bclass for cs, raw_code, bclass, _, _ in acc.rates_by_key if cs == code_system and raw_code == code}
+    )
+    for bclass in present_classes:
         medians_by_stratum, psets_by_stratum = _collect_stratum_medians(acc, code_system, code, bclass)
         stratum = select_benchmark_stratum(
             code_system=code_system,
@@ -602,77 +682,112 @@ def _build_benchmarks(
         )
         if stratum is None:
             continue
-        code_index = len(strata_list)
+        code_index = next_code_index + len(strata_list)
+        if code_index > _MAX_SMALLINT_CODE_INDEX:
+            raise ValueError(f"Benchmark code_index {code_index} exceeds smallint limit")
         strata_list.append((code_index, stratum))
         if stratum.is_eligible:
             exp_date = expiry_map.get(
                 (code_system, code, bclass, stratum.negotiated_type_used, stratum.pos_context_used)
             )
-            if exp_date is not None and (earliest_eligible_expiry is None or exp_date < earliest_eligible_expiry):
-                earliest_eligible_expiry = exp_date
+            if exp_date is not None and (earliest_expiry is None or exp_date < earliest_expiry):
+                earliest_expiry = exp_date
+    return strata_list, earliest_expiry
+
+
+def _record_code_strata_into_arrays(
+    code_strata: Sequence[tuple[int, BenchmarkStratum]],
+    *,
+    strata_list: list[tuple[int, BenchmarkStratum]],
+    provider_rates_by_key: dict[tuple[int, str], tuple[array, array]],
+) -> None:
+    """Append finalized stratum rates into compact arrays and strip per-NPI maps from BenchmarkStratum."""
+    for code_index, stratum in code_strata:
+        bclass = stratum.billing_class
         for npi, rate_cents in stratum.npi_rate_cents.items():
-            provider_rates_by_npi[npi][bclass][code_index] = rate_cents
-    return strata_list, provider_rates_by_npi, earliest_eligible_expiry
+            pair = provider_rates_by_key.get((npi, bclass))
+            if pair is None:
+                pair = (array("h"), array("q"))
+                provider_rates_by_key[(npi, bclass)] = pair
+            pair[0].append(code_index)
+            pair[1].append(rate_cents)
+        strata_list.append((code_index, replace(stratum, npi_rate_cents={})))
 
 
-async def _load_provider_anchor_metadata(
+async def _stream_benchmarks_and_provider_rates(
     session: Any,
     *,
-    schema: str,
-    npis: Sequence[int],
-    anchor_year: int,
-) -> tuple[dict[int, str], dict[int, list[tuple[str, float]]]]:
-    specialty_by_npi: dict[int, str] = {}
-    claims_top12_by_npi: dict[int, list[tuple[str, float]]] = defaultdict(list)
-    ordered_npis = sorted(set(npis))
-    for offset in range(0, len(ordered_npis), NPI_LOOKUP_BATCH_SIZE):
-        batch = ordered_npis[offset : offset + NPI_LOOKUP_BATCH_SIZE]
-        spec_res = await session.execute(
-            text(
-                f"""
-                SELECT npi, cohort_specialty_key
-                FROM {_qualified(schema, "pricing_provider_quality_score")}
-                WHERE year = :anchor_year
-                  AND benchmark_mode = 'national'
-                  AND npi = ANY(CAST(:npis AS bigint[]))
-                  AND cohort_specialty_key IS NOT NULL
-                """
-            ),
-            {"anchor_year": anchor_year, "npis": batch},
-        )
-        for spec_row in spec_res.mappings():
-            specialty_by_npi[int(spec_row["npi"])] = str(spec_row["cohort_specialty_key"])
+    selection: PlanReleaseServingSelection,
+    catalog: AnchorCatalog,
+    rates_as_of: date,
+    max_cached_provider_set_npis: int = MAX_CACHED_PROVIDER_SET_NPIS,
+) -> tuple[list[tuple[int, BenchmarkStratum]], dict[tuple[int, str], tuple[array, array]], date | None]:
+    """Hydrate and score one canonical anchor code at a time into compact per-(npi, bclass) arrays."""
+    prepared_bindings = await _prepare_release_bindings(
+        session, selection=selection, anchor_code_set=set(catalog.anchor_codes)
+    )
+    all_canonical_keys = sorted({key for pb in prepared_bindings for key in pb.ffs_rows_by_canonical})
+    pset_cache = ProviderSetCache(max_total_npis=max_cached_provider_set_npis)
+    strata_list: list[tuple[int, BenchmarkStratum]] = []
+    provider_rates_by_key: dict[tuple[int, str], tuple[array, array]] = {}
+    earliest_eligible_expiry: date | None = None
 
-        claims_res = await session.execute(
-            text(
-                f"""
-                WITH ranked AS (
-                    SELECT npi,
-                           UPPER(BTRIM(reported_code)) AS code,
-                           SUM(total_allowed_amount) AS spend,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY npi ORDER BY SUM(total_allowed_amount) DESC, UPPER(BTRIM(reported_code))
-                           ) AS rn
-                    FROM {_qualified(schema, "pricing_provider_procedure")}
-                    WHERE year = :anchor_year
-                      AND npi = ANY(CAST(:npis AS bigint[]))
-                      AND reported_code IS NOT NULL
-                      AND total_allowed_amount > 0
-                    GROUP BY npi, UPPER(BTRIM(reported_code))
-                )
-                SELECT npi, code, spend
-                FROM ranked
-                WHERE rn <= 12
-                ORDER BY npi, rn
-                """
-            ),
-            {"anchor_year": anchor_year, "npis": batch},
+    for canon_system, code in all_canonical_keys:
+        single_acc = _HydrationAccumulator(
+            rates_by_key=defaultdict(lambda: defaultdict(list)),
+            psets_by_key=defaultdict(set),
         )
-        for claim_row in claims_res.mappings():
-            claims_top12_by_npi[int(claim_row["npi"])].append(
-                (str(claim_row["code"]), float(claim_row["spend"] or 1.0))
-            )
-    return specialty_by_npi, claims_top12_by_npi
+        for pb in prepared_bindings:
+            for raw_system, raw_code, ffs_rows in pb.ffs_rows_by_canonical.get((canon_system, code), ()):
+                await _accumulate_binding_code_rows(
+                    session,
+                    pb=pb,
+                    code_identity=(raw_system, raw_code),
+                    ffs_rows=ffs_rows,
+                    rates_as_of=rates_as_of,
+                    provider_set_cache=pset_cache,
+                    acc=single_acc,
+                )
+        code_strata, code_expiry = _finalize_canonical_code(
+            single_acc,
+            code_system=canon_system,
+            code=code,
+            catalog=catalog,
+            next_code_index=len(strata_list),
+        )
+        if code_expiry is not None and (earliest_eligible_expiry is None or code_expiry < earliest_eligible_expiry):
+            earliest_eligible_expiry = code_expiry
+        _record_code_strata_into_arrays(
+            code_strata,
+            strata_list=strata_list,
+            provider_rates_by_key=provider_rates_by_key,
+        )
+    return strata_list, provider_rates_by_key, earliest_eligible_expiry
+
+
+def _build_benchmarks(
+    acc: _HydrationAccumulator,
+    catalog: AnchorCatalog,
+) -> tuple[list[tuple[int, BenchmarkStratum]], dict[int, dict[str, dict[int, int]]], date | None]:
+    canonical_keys = sorted({(cs, code) for cs, code, _, _, _ in acc.rates_by_key})
+    strata_list: list[tuple[int, BenchmarkStratum]] = []
+    provider_rates_by_npi: dict[int, dict[str, dict[int, int]]] = defaultdict(lambda: defaultdict(dict))
+    earliest_eligible_expiry: date | None = None
+    for code_system, code in canonical_keys:
+        code_strata, code_expiry = _finalize_canonical_code(
+            acc,
+            code_system=code_system,
+            code=code,
+            catalog=catalog,
+            next_code_index=len(strata_list),
+        )
+        if code_expiry is not None and (earliest_eligible_expiry is None or code_expiry < earliest_eligible_expiry):
+            earliest_eligible_expiry = code_expiry
+        for code_index, stratum in code_strata:
+            strata_list.append((code_index, stratum))
+            for npi, rate_cents in stratum.npi_rate_cents.items():
+                provider_rates_by_npi[npi][stratum.billing_class][code_index] = rate_cents
+    return strata_list, provider_rates_by_npi, earliest_eligible_expiry
 
 
 def _select_provider_default_basket(
@@ -730,6 +845,74 @@ def _select_provider_default_basket(
     return None
 
 
+@dataclass(frozen=True)
+class _ProviderAssemblyContext:
+    """Shared benchmark lookup tables and catalog passed to per-provider record assembly."""
+
+    bench_by_index: Mapping[int, BenchmarkStratum]
+    bench_by_class_code: Mapping[tuple[str, str, str], BenchmarkStratum]
+    catalog: AnchorCatalog
+
+
+def _build_single_provider_record(
+    ctx: _ProviderAssemblyContext,
+    *,
+    npi: int,
+    bclass: str,
+    sorted_indices: list[int],
+    sorted_rates: list[int],
+    provider_claims: Sequence[tuple[str, float]],
+    specialty_codes: Sequence[tuple[str, float]],
+) -> tuple[Any, ...]:
+    rate_by_code = {
+        (
+            canonical_cpt_hcpcs_system(ctx.bench_by_index[idx].code, ctx.bench_by_index[idx].code_system),
+            ctx.bench_by_index[idx].code,
+        ): rate_val
+        for idx, rate_val in zip(sorted_indices, sorted_rates, strict=True)
+    }
+    basket = _select_provider_default_basket(
+        billing_class=bclass,
+        rate_by_code=rate_by_code,
+        bench_by_class_code=ctx.bench_by_class_code,
+        provider_claims=provider_claims,
+        specialty_codes=specialty_codes,
+        catalog=ctx.catalog,
+    )
+    return (
+        int(npi),
+        bclass,
+        basket.basket_kind if basket else None,
+        basket.log_rr if basket else None,
+        basket.log_rr_mad if basket else None,
+        basket.effective_code_n if basket else None,
+        basket.weight_coverage if basket else None,
+        basket.codes_considered if basket else 0,
+        basket.codes_matched if basket else 0,
+        basket.min_peer_n if basket else None,
+        sorted_indices,
+        sorted_rates,
+    )
+
+
+def _make_assembly_context(
+    strata: Sequence[tuple[int, BenchmarkStratum]],
+    catalog: AnchorCatalog,
+) -> _ProviderAssemblyContext:
+    return _ProviderAssemblyContext(
+        bench_by_index={idx: stratum for idx, stratum in strata},
+        bench_by_class_code={
+            (
+                stratum.billing_class,
+                canonical_cpt_hcpcs_system(stratum.code, stratum.code_system),
+                stratum.code,
+            ): stratum
+            for _, stratum in strata
+        },
+        catalog=catalog,
+    )
+
+
 def _assemble_provider_records(
     *,
     strata: Sequence[tuple[int, BenchmarkStratum]],
@@ -738,11 +921,7 @@ def _assemble_provider_records(
     claims_top12_by_npi: Mapping[int, Sequence[tuple[str, float]]],
     catalog: AnchorCatalog,
 ) -> list[tuple[Any, ...]]:
-    bench_by_index = {idx: stratum for idx, stratum in strata}
-    bench_by_class_code = {
-        (stratum.billing_class, canonical_cpt_hcpcs_system(stratum.code, stratum.code_system), stratum.code): stratum
-        for _, stratum in strata
-    }
+    assembly_ctx = _make_assembly_context(strata, catalog)
     provider_records: list[tuple[Any, ...]] = []
     for npi in sorted(provider_rates):
         spec_key = specialty_by_npi.get(npi)
@@ -752,38 +931,49 @@ def _assemble_provider_records(
             idx_map = provider_rates[npi][bclass]
             sorted_indices = sorted(idx_map)
             sorted_rates = [int(idx_map[idx]) for idx in sorted_indices]
-            rate_by_code = {
-                (
-                    canonical_cpt_hcpcs_system(bench_by_index[idx].code, bench_by_index[idx].code_system),
-                    bench_by_index[idx].code,
-                ): int(idx_map[idx])
-                for idx in sorted_indices
-            }
-            basket = _select_provider_default_basket(
-                billing_class=bclass,
-                rate_by_code=rate_by_code,
-                bench_by_class_code=bench_by_class_code,
-                provider_claims=prov_claims,
-                specialty_codes=spec_codes,
-                catalog=catalog,
-            )
             provider_records.append(
-                (
-                    int(npi),
-                    bclass,
-                    basket.basket_kind if basket else None,
-                    basket.log_rr if basket else None,
-                    basket.log_rr_mad if basket else None,
-                    basket.effective_code_n if basket else None,
-                    basket.weight_coverage if basket else None,
-                    basket.codes_considered if basket else 0,
-                    basket.codes_matched if basket else 0,
-                    basket.min_peer_n if basket else None,
-                    sorted_indices,
-                    sorted_rates,
+                _build_single_provider_record(
+                    assembly_ctx,
+                    npi=npi,
+                    bclass=bclass,
+                    sorted_indices=sorted_indices,
+                    sorted_rates=sorted_rates,
+                    provider_claims=prov_claims,
+                    specialty_codes=spec_codes,
                 )
             )
     return provider_records
+
+
+def _assemble_provider_batch_from_arrays(
+    assembly_ctx: _ProviderAssemblyContext,
+    *,
+    batch_npis: Sequence[int],
+    classes_by_npi: dict[int, list[str]],
+    provider_rates: dict[tuple[int, str], tuple[array, array]],
+    specialty_by_npi: Mapping[int, str],
+    claims_top12_by_npi: Mapping[int, Sequence[tuple[str, float]]],
+) -> list[tuple[Any, ...]]:
+    """Convert one bounded NPI batch of compact (array('h'), array('q')) buffers into COPY tuples."""
+    batch_records: list[tuple[Any, ...]] = []
+    for npi in batch_npis:
+        spec_key = specialty_by_npi.get(npi)
+        spec_codes = assembly_ctx.catalog.specialty_top12.get(spec_key, ()) if spec_key else ()
+        prov_claims = claims_top12_by_npi.get(npi, ())
+        for bclass in classes_by_npi.pop(npi, ()):
+            idx_arr, rate_arr = provider_rates.pop((npi, bclass))
+            batch_records.append(
+                _build_single_provider_record(
+                    assembly_ctx,
+                    npi=npi,
+                    bclass=bclass,
+                    sorted_indices=idx_arr.tolist(),
+                    sorted_rates=rate_arr.tolist(),
+                    provider_claims=prov_claims,
+                    specialty_codes=spec_codes,
+                )
+            )
+    return batch_records
 
 
 def _benchmark_copy_records(strata: Sequence[tuple[int, BenchmarkStratum]]) -> list[tuple[Any, ...]]:
@@ -837,6 +1027,56 @@ async def _copy_records_native(
             )
 
 
+async def _copy_provider_batches_streaming(
+    prepared: _PreparedGenerationData,
+    *,
+    cfg: BuildConfig,
+    gen_schema: str,
+) -> None:
+    """Load Medicare metadata and stream native COPY on one connection inside one REPEATABLE READ snapshot."""
+    if not prepared.provider_rates:
+        return
+    classes_by_npi: dict[int, list[str]] = defaultdict(list)
+    for npi, bclass in prepared.provider_rates:
+        classes_by_npi[npi].append(bclass)
+    for bclasses in classes_by_npi.values():
+        bclasses.sort()
+    ordered_npis = sorted(classes_by_npi)
+    assembly_ctx = _make_assembly_context(prepared.strata, prepared.catalog)
+    async with db.acquire() as connection:
+        raw_conn = getattr(connection, "raw_connection", None)
+        driver = getattr(raw_conn, "driver_connection", raw_conn)
+        copy_fn = getattr(driver, "copy_records_to_table", None)
+        if not callable(copy_fn):
+            raise RuntimeError("Native COPY driver (copy_records_to_table) is required")
+        tx_factory = getattr(driver, "transaction", None)
+        tx_ctx = tx_factory(isolation="repeatable_read") if callable(tx_factory) else nullcontext()
+        async with tx_ctx:
+            for offset in range(0, len(ordered_npis), COPY_BATCH_SIZE):
+                batch_npis = ordered_npis[offset : offset + COPY_BATCH_SIZE]
+                specialty_by_npi, claims_top12_by_npi = await load_provider_metadata_on_driver(
+                    driver,
+                    schema=cfg.schema,
+                    npis=batch_npis,
+                    anchor_year=prepared.anchor_year,
+                )
+                batch_records = _assemble_provider_batch_from_arrays(
+                    assembly_ctx,
+                    batch_npis=batch_npis,
+                    classes_by_npi=classes_by_npi,
+                    provider_rates=prepared.provider_rates,
+                    specialty_by_npi=specialty_by_npi,
+                    claims_top12_by_npi=claims_top12_by_npi,
+                )
+                if batch_records:
+                    await copy_fn(
+                        "provider",
+                        schema_name=gen_schema,
+                        columns=list(_PROVIDER_COLUMNS),
+                        records=batch_records,
+                    )
+
+
 async def _copy_and_validate_candidate(
     prepared: _PreparedGenerationData,
     *,
@@ -846,11 +1086,9 @@ async def _copy_and_validate_candidate(
     await _copy_records_native(
         schema_name=gen_schema, table_name="benchmark", columns=_BENCHMARK_COLUMNS, records=prepared.benchmark_records
     )
-    await _copy_records_native(
-        schema_name=gen_schema, table_name="provider", columns=_PROVIDER_COLUMNS, records=prepared.provider_records
-    )
+    await _copy_provider_batches_streaming(prepared, cfg=cfg, gen_schema=gen_schema)
     async with db.transaction() as val_session:
-        await _index_and_validate_candidate(val_session, gen_schema)
+        await _index_and_validate_candidate(val_session, gen_schema, expected_provider_count=prepared.provider_count)
         await _grant_candidate_readonly_access(val_session, cfg.schema, gen_schema)
 
 
@@ -1018,55 +1256,47 @@ async def _find_reusable_generation(
     return query_result.mappings().one_or_none()
 
 
-@dataclass(frozen=True)
+@dataclass
 class _PreparedGenerationData:
-    """Hydrated and assembled records ready to stream into an isolated candidate schema."""
+    """Compact hydrated benchmarks and per-(npi, bclass) arrays ready for batched COPY."""
 
     selection: PlanReleaseServingSelection
+    catalog: AnchorCatalog
     anchor_year: int
     rates_as_of: date
     valid_until: date | None
+    strata: list[tuple[int, BenchmarkStratum]]
     benchmark_records: list[tuple[Any, ...]]
-    provider_records: list[tuple[Any, ...]]
+    provider_rates: dict[tuple[int, str], tuple[array, array]]
     eligible_benchmark_count: int
+    provider_count: int
 
 
 async def _prepare_generation_data(
     session: Any,
     *,
     selection: PlanReleaseServingSelection,
-    cfg: BuildConfig,
     catalog: AnchorCatalog,
     rates_as_of: date,
 ) -> _PreparedGenerationData:
-    """Hydrate PTG2 release rates and assemble benchmark + provider COPY tuples."""
-    acc = await _hydrate_release_rates(
+    """Hydrate PTG2 release rates code-by-code into compact arrays for streaming COPY."""
+    strata, provider_rates, valid_until = await _stream_benchmarks_and_provider_rates(
         session,
         selection=selection,
         catalog=catalog,
         rates_as_of=rates_as_of,
     )
-    strata, provider_rates, valid_until = _build_benchmarks(acc, catalog)
-    specialty_by_npi, claims_top12_by_npi = await _load_provider_anchor_metadata(
-        session,
-        schema=cfg.schema,
-        npis=list(provider_rates.keys()),
-        anchor_year=catalog.anchor_year,
-    )
     return _PreparedGenerationData(
         selection=selection,
+        catalog=catalog,
         anchor_year=catalog.anchor_year,
         rates_as_of=rates_as_of,
         valid_until=valid_until,
+        strata=strata,
         benchmark_records=_benchmark_copy_records(strata),
-        provider_records=_assemble_provider_records(
-            strata=strata,
-            provider_rates=provider_rates,
-            specialty_by_npi=specialty_by_npi,
-            claims_top12_by_npi=claims_top12_by_npi,
-            catalog=catalog,
-        ),
+        provider_rates=provider_rates,
         eligible_benchmark_count=sum(1 for _, stratum in strata if stratum.is_eligible),
+        provider_count=len(provider_rates),
     )
 
 
@@ -1183,7 +1413,7 @@ async def _publish_prepared_generation(
         ready_stats_dict = {
             "benchmark_code_count": len(prepared.benchmark_records),
             "eligible_benchmark_count": prepared.eligible_benchmark_count,
-            "provider_count": len(prepared.provider_records),
+            "provider_count": prepared.provider_count,
             "valid_until": prepared.valid_until,
             "build_seconds": elapsed,
         }
@@ -1203,7 +1433,7 @@ async def _publish_prepared_generation(
             reused=False,
             benchmark_code_count=len(prepared.benchmark_records),
             eligible_benchmark_count=prepared.eligible_benchmark_count,
-            provider_count=len(prepared.provider_records),
+            provider_count=prepared.provider_count,
             build_seconds=elapsed,
         )
     except Exception:
@@ -1307,7 +1537,7 @@ async def build_plan_cost_efficiency_generation(
                 return reused
 
         prepared = await _prepare_generation_data(
-            read_session, selection=selection, cfg=cfg, catalog=active_catalog, rates_as_of=effective_as_of
+            read_session, selection=selection, catalog=active_catalog, rates_as_of=effective_as_of
         )
         if prepared.eligible_benchmark_count == 0 and await _has_healthy_incumbent_pointer(
             read_session, cfg.schema, selection.serving_revision_id, effective_as_of

@@ -52,6 +52,7 @@ from process.control_lifecycle import mark_control_run
 from process.ext.utils import ensure_database, make_class, my_init_db, print_time_info, push_objects
 from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
+from process.stage_grant_helpers import mirror_stage_table_grants, verify_published_table_select_grants
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +66,6 @@ _DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024
 _SWAP_LOCK_TIMEOUT = "500ms"
 _SWAP_MAX_ATTEMPTS = 8
 _SWAP_RETRY_DELAY_SECONDS = 0.25
-_ALLOWED_PRIVILEGES = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"})
 
 _FAMILY_MODELS = (
     CMSCareCompareSourceState,
@@ -713,35 +713,16 @@ async def _validate_staged_family(
     return counts_by_table
 
 
-async def _mirror_stage_grants(db_schema: str, stage_by_model: Mapping[type, type]) -> None:
-    """Mirror live table grants onto staged tables before swap so API reader roles keep SELECT access."""
-    for model, stage_cls in stage_by_model.items():
-        live_name = model.__main_table__
-        stage_name = stage_cls.__tablename__
-        has_live = bool(
-            await db.scalar(text("SELECT to_regclass(:rel) IS NOT NULL"), rel=f'"{db_schema}"."{live_name}"')
-        )
-        if not has_live:
-            continue
-        grant_entries = await db.all(
-            text(
-                "SELECT grantee, privilege_type, BOOL_OR(is_grantable = 'YES') AS is_grantable "
-                "FROM information_schema.role_table_grants "
-                "WHERE table_schema = :schema_name AND table_name = :table_name "
-                "  AND grantee <> current_user AND grantee <> 'PUBLIC' "
-                "GROUP BY grantee, privilege_type"
-            ),
-            schema_name=db_schema,
-            table_name=live_name,
-        )
-        for grant_entry in grant_entries:
-            mapping = getattr(grant_entry, "_mapping", grant_entry)
-            priv = str(mapping["privilege_type"]).upper()
-            if priv not in _ALLOWED_PRIVILEGES:
-                continue
-            grantee = str(mapping["grantee"]).replace('"', '""')
-            grant_opt = " WITH GRANT OPTION" if bool(mapping["is_grantable"]) else ""
-            await db.status(f'GRANT {priv} ON TABLE "{db_schema}"."{stage_name}" TO "{grantee}"{grant_opt};')
+async def _mirror_stage_grants(
+    db_schema: str,
+    stage_by_model: Mapping[type, type],
+) -> dict[str, frozenset[str]]:
+    """Mirror live table grants plus configured reader grants onto staged tables before swap."""
+    table_pairs = tuple(
+        (str(getattr(model, "__main_table__")), str(getattr(stage_cls, "__tablename__")))
+        for model, stage_cls in stage_by_model.items()
+    )
+    return await mirror_stage_table_grants(db, db_schema, table_pairs)
 
 
 async def _swap_single_stage_table(db_schema: str, model: type, stage_cls: type) -> None:
@@ -1001,8 +982,9 @@ async def publish_cms_star_ratings_generation(ctx: dict[str, Any]) -> None:
     }
 
     counts = await _validate_staged_family(stage_by_model, db_schema, test_mode=test_mode)
-    await _mirror_stage_grants(db_schema, stage_by_model)
+    expected_select_by_table = await _mirror_stage_grants(db_schema, stage_by_model)
     await _swap_stage_family_nonblocking(db_schema, stage_by_model)
+    await verify_published_table_select_grants(db, db_schema, expected_select_by_table)
 
     logger.info("CMS Star Ratings publish complete: %s", counts)
     print_time_info(context.get("start"))
