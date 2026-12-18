@@ -16,6 +16,7 @@ import aiohttp
 
 from process.careplus_dental_directory_contract import (
     ADAPTER_ID,
+    CAPTURE_FORMAT_VERSION,
     COVERAGE_MODE,
     ENDPOINT_SCOPE,
     ENTRY_ID,
@@ -202,6 +203,7 @@ def _finish_capture(snapshot, qualification, identity, retained):
     require(resource_counts.keys() == set(RESOURCE_TYPES), "resource_families_incomplete")
     proof_by_field = {
         "adapter_id": ADAPTER_ID,
+        "capture_format_version": CAPTURE_FORMAT_VERSION,
         "source_id": SOURCE_ID,
         "capture_id": identity,
         "coverage_mode": COVERAGE_MODE,
@@ -228,7 +230,7 @@ async def capture_careplus_dental_directory(
     """Hold one source lock and replay immutable evidence for retries of the same acquisition."""
     root = configured_root() if artifact_root is None else Path(artifact_root)
     require(isinstance(root_run_id, str) and 0 < len(root_run_id) <= 256, "capture_identity_invalid")
-    identity = _digest([SOURCE_ID, ADAPTER_ID, root_run_id])
+    identity = _digest([SOURCE_ID, ADAPTER_ID, CAPTURE_FORMAT_VERSION, root_run_id])
     raw = root / identity / "rosters.json"
     audit = raw.with_name("qualification.json")
     lock = PTG2ArtifactStore(root).named_lock(SOURCE_ID, "source-acquisition")
