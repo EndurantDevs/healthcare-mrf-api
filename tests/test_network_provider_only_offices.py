@@ -28,6 +28,7 @@ from api.network_provider_only_scope import (
     has_verified_provider_only_offices,
     merge_address_rows_by_location,
     mixed_provider_only_npi_sql,
+    provider_only_evidence_probe_sql,
     public_base_address_relation_sql,
     pure_provider_only_npi_probe_sql,
     pure_provider_only_npi_sql,
@@ -194,6 +195,7 @@ def test_sql_builders_enforce_safe_cast_and_anti_join():
     assert "_po.provider_system = 'npi'" in pure_sql
 
     pub_sql = public_base_address_relation_sql(pure)
+    assert "_po_base.row_origin <> 'network_custom'" in pub_sql
     assert "_po_base.row_origin IN ('base','ptg_overlay')" in pub_sql
     assert "'{}'::integer[] AS \"canonical_network_ids\"" in pub_sql
     assert "_po_custom.location_key = _po_base.location_key" in pub_sql
@@ -239,6 +241,37 @@ def test_sql_builders_enforce_safe_cast_and_anti_join():
     single_mixed_disc = combined_discovery_address_relation_sql("(SELECT * FROM office_arm)", mixed)
     assert "_disc_dup" not in single_mixed_disc
     assert custom_shadow_exclusion_sql(_po_scope(with_custom=False), "a") == ""
+
+
+def test_mixed_po_bounded_custom_anti_join_and_evidence_probe():
+    """Verify mixed PO builders avoid Cartesian set scans and push evidence-PK pre-filters."""
+    from api.network_provider_only_npi import _initial_po_geo_filters
+
+    mixed = _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True)
+    both = _po_scope(office_ids=(30,), pure_po_ids=(20,), mixed_ids=(30,), is_factored=True)
+
+    mixed_sql = mixed_provider_only_npi_sql(mixed)
+    assert "_po_mixed_ev_pids AS MATERIALIZED" in mixed_sql and "JOIN _po_mixed_sets _cms" not in mixed_sql
+
+    spatial_ctes = spatial_eligible_po_npis_ctes_sql(mixed, spatial_cte_name="native_eligible_geo")
+    assert (
+        "_po_spatial_mixed_pids AS MATERIALIZED (SELECT DISTINCT provider_id, npi FROM _po_spatial_mixed_ev)"
+        in spatial_ctes
+    )
+    assert "JOIN _po_spatial_mixed_sets _cms" not in spatial_ctes
+
+    assert "_po_mixed_sets" not in combined_discovery_address_relation_sql("(SELECT * FROM office_arm)", mixed)
+    assert "_po_mixed_sets" not in combined_discovery_address_relation_sql("(SELECT * FROM office_arm)", both)
+
+    mixed_probe = provider_only_evidence_probe_sql(mixed)
+    assert "_po_mixed_network_ids" in mixed_probe and "_po_pure_network_ids" not in mixed_probe
+    both_probe = provider_only_evidence_probe_sql(both)
+    assert "_po_pure_network_ids" in both_probe and "_po_mixed_network_ids" in both_probe
+
+    filters_with_proj, member_sql = _initial_po_geo_filters(mixed, [], provider_search=SimpleNamespace())
+    assert member_sql is None and any("network_provider_only_evidence" in clause for clause in filters_with_proj)
+    filters_no_proj, member_sql_no_proj = _initial_po_geo_filters(both, [], provider_search=None)
+    assert member_sql_no_proj is None and any("_po_pure_network_ids" in clause for clause in filters_no_proj)
 
 
 def test_scoped_public_base_statement_rewrites_unified_table_with_public_guard():
