@@ -413,6 +413,27 @@ def _native_batch_page_result(provider_items, npis, eligible_npis, missing_npis,
     }
 
 
+async def _verified_po_batch_members(npis, details, session, *, has_locator: bool = False) -> set[int]:
+    """Return requested NPIs authorized as provider-only members with an identity record."""
+    if has_locator:
+        return set()
+    scope = npi.current_network_address_scope()
+    if not getattr(scope, "has_provider_only", False):
+        return set()
+    po_session = session
+    if po_session is None:
+        from db.connection import current_session
+
+        try:
+            po_session = current_session()
+        except RuntimeError:
+            return set()
+    from api.network_provider_only_scope import resolve_point_provider_only_npis
+
+    po_npis = await resolve_point_provider_only_npis(po_session, scope.provider_only, npis)
+    return {identity for identity in po_npis if details.get(identity) is not None}
+
+
 async def _prepare_native_batch(npis, native_args, session, *, import_context=None):
     """Fetch provider identity details and initial ranked addresses for native batch."""
     details = await npi._build_npi_identity_details_map(npis, session=session)
@@ -420,7 +441,8 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
     minimum = parse_min_address_sources(native_args)
     min_score, is_score_explicit = parse_min_address_score_with_flag(native_args)
     is_strict_score = is_strict_address_score(native_args)
-    member_npis: set[int] = set()
+    has_locator = bool(native_args.get("address_key") or native_args.get("address_site_key"))
+    member_npis: set[int] = await _verified_po_batch_members(npis, details, session, has_locator=has_locator)
     if not npi._is_truthy_arg(native_args.get("extra_info"), default=False):
         filter_options = _build_batch_filter_options(
             minimum,
@@ -842,6 +864,7 @@ async def build_native_batch_payload(
     is_strict_score = bool(batch_params.get("strict_address_score", False))
     member_npis: set[int] = set()
     detail_by_npi = await npi._build_npi_identity_details_map(npis, session=session)
+    member_npis.update(await _verified_po_batch_members(npis, detail_by_npi, session))
     filter_options = _build_batch_filter_options(
         minimum, min_score, member_npis, is_score_explicit=is_score_explicit, is_strict_score=is_strict_score
     )

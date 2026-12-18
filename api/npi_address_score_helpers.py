@@ -851,6 +851,7 @@ def has_list_implicit_v5_scores(
     if (
         network_scope is not None
         and network_scope.network_ids is not None
+        and not getattr(network_scope, "is_pure_provider_only", False)
         and getattr(network_scope, "legacy_checksums", None) is None
         and compact_layout is not None
         and getattr(compact_layout, "geo_search", None) is not None
@@ -888,7 +889,11 @@ def needs_scoped_column_warm(scope: Any) -> bool:
     if scope is None or _pinned_manifest_columns(scope) is not None:
         return False
     if getattr(scope.manifest, "compact_layout", None) is not None:
-        return scope.network_ids is None or getattr(scope, "legacy_checksums", None) is not None
+        return (
+            scope.network_ids is None
+            or getattr(scope, "legacy_checksums", None) is not None
+            or getattr(scope, "is_pure_provider_only", False)
+        )
     return False
 
 
@@ -904,7 +909,11 @@ async def resolve_scoped_unified_columns_async(
     pinned_cols = _pinned_manifest_columns(scope)
     compact_layout = getattr(scope.manifest, "compact_layout", None)
     if compact_layout is not None:
-        needs_physical_base = scope.network_ids is None or getattr(scope, "legacy_checksums", None) is not None
+        needs_physical_base = (
+            scope.network_ids is None
+            or getattr(scope, "legacy_checksums", None) is not None
+            or getattr(scope, "is_pure_provider_only", False)
+        )
         if pinned_cols is not None:
             return _compact_layout_effective_columns(
                 pinned_cols, compact_layout, pinned_cols, require_physical_base_scores=needs_physical_base
@@ -938,7 +947,11 @@ def resolve_scoped_unified_columns_sync(
     pinned_cols = _pinned_manifest_columns(scope)
     compact_layout = getattr(scope.manifest, "compact_layout", None)
     if compact_layout is not None:
-        needs_physical_base = scope.network_ids is None or getattr(scope, "legacy_checksums", None) is not None
+        needs_physical_base = (
+            scope.network_ids is None
+            or getattr(scope, "legacy_checksums", None) is not None
+            or getattr(scope, "is_pure_provider_only", False)
+        )
         if pinned_cols is not None:
             return _compact_layout_effective_columns(
                 pinned_cols, compact_layout, pinned_cols, require_physical_base_scores=needs_physical_base

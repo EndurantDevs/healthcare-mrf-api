@@ -7,6 +7,7 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import text
 
@@ -16,7 +17,9 @@ from process.provider_geo_search import (
     BUILD_LOCK_ID,
     ENTITY_TYPE_COLUMN,
     LAYOUT,
+    LAYOUT_WITH_FACILITY_OWNERSHIP,
     LAYOUT_WITH_PRICING_INDEXES,
+    LAYOUT_WITH_PUBLIC_ORIGIN,
     LAYOUT_WITH_SCORE,
     LAYOUT_WITH_SOURCE_COUNT,
     LAYOUT_WITH_ZIP,
@@ -70,7 +73,12 @@ class ProviderGeoSearch:
     @property
     def has_facility_ownership(self) -> bool:
         """Return True when the projection already suppresses overlapping facility_anchor rows."""
-        return self.layout >= LAYOUT
+        return self.layout >= LAYOUT_WITH_FACILITY_OWNERSHIP
+
+    @property
+    def has_public_origin(self) -> bool:
+        """Return True when the projection structurally excludes non-public row_origin rows."""
+        return self.layout >= LAYOUT_WITH_PUBLIC_ORIGIN
 
 
 def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
@@ -253,15 +261,24 @@ def prepare_nearby_projection_filters(
     return has_network, has_provider, 1
 
 
-async def request_geo_search(connection_scope, address_table_sql: str, **lookup):
-    """Look up the projection for a read without a network scope on the unified address table."""
+async def request_geo_search(connection_scope, address_table_sql: str, **lookup_by_name: Any):
+    """Look up the projection for an unscoped read or provider-only network discovery on live unified addresses."""
     from api.network_address_scope import current_network_address_scope
     from api.provider_list_sql import _is_unified_address_table
 
-    if current_network_address_scope() is not None or not _is_unified_address_table(address_table_sql):
+    scope = current_network_address_scope()
+    if scope is not None:
+        po_scope = getattr(scope, "provider_only", None)
+        if po_scope is None or not po_scope.has_provider_only or not po_scope.uses_live_base:
+            return None
+        lookup_by_name = {**lookup_by_name, "require_current_inputs": True}
+    elif not _is_unified_address_table(address_table_sql):
         return None
     async with connection_scope as connection:
-        return await current_provider_geo_search(connection, **lookup)
+        search = await current_provider_geo_search(connection, **lookup_by_name)
+    if scope is not None and (search is None or not search.has_public_origin):
+        return None
+    return search
 
 
 async def resolve_nearby_taxonomy_arrays(
@@ -308,6 +325,7 @@ async def collect_nearby_page_rows(
         is_projected_search=is_projected_search,
         is_continuation=initial_cursor is not None,
     )
+    is_combined_po = getattr(nearby_query, "combined_po_branch", None) is not None
     query_for_batch = nearby_query if use_search_page else replace(nearby_query, search_table_sql=None)
     batch_cursor = initial_cursor
     collected_rows: list[object] = []
@@ -315,7 +333,9 @@ async def collect_nearby_page_rows(
     for batch_number in range(100):
         remaining_identities = max(target_identities - len(collected_identities), 1)
         batch_limit = (
-            candidate_limit
+            target_identities
+            if is_combined_po
+            else candidate_limit
             if batch_number == 0 or not is_projected_search
             else nearby_candidate_limit(remaining_identities, is_projected_search=True, is_continuation=True)
         )
@@ -333,7 +353,7 @@ async def collect_nearby_page_rows(
         collected_rows.extend(batch_rows)
         batch_identities, last_cursor = nearby_batch_identities(batch_rows)
         collected_identities.update(batch_identities)
-        if len(collected_identities) >= target_identities:
+        if is_combined_po or len(collected_identities) >= target_identities:
             break
         if last_cursor is None or last_cursor == batch_cursor:
             break

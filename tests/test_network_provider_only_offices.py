@@ -1,0 +1,570 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Unit tests for read-time public-office discovery on provider-only canonical networks."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sanic.exceptions import InvalidUsage
+from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
+
+from api import network_address_scope as scope_module
+from api import provider_collection_network_contract as collection_contract
+from api import provider_detail_network_metadata as metadata_module
+from api import provider_geo_search as geo_search_module
+from api import provider_geo_sql as geo_sql_module
+from api import provider_list_sql as list_sql_module
+from api.network_provider_only_scope import (
+    PO_DISCOVERY_VERSION,
+    NetworkProviderOnlyScope,
+    combined_discovery_address_relation_sql,
+    combined_point_hydration_address_relation_sql,
+    custom_shadow_exclusion_sql,
+    eligible_provider_only_npi_sql,
+    has_verified_provider_only_npis,
+    has_verified_provider_only_offices,
+    merge_address_rows_by_location,
+    mixed_provider_only_npi_sql,
+    public_base_address_relation_sql,
+    pure_provider_only_npi_probe_sql,
+    pure_provider_only_npi_sql,
+    resolve_network_provider_only_scope,
+    resolve_point_provider_only_npis,
+    scoped_public_base_statement,
+    spatial_eligible_po_npis_ctes_sql,
+)
+from api.npi_address_score_helpers import has_list_implicit_v5_scores, needs_scoped_column_warm
+from api.provider_batch import _verified_po_batch_members
+from db.models import EntityAddressUnified
+from process.network_compact_layout import (
+    CompactAddressRelation,
+    CompactEdgeArtifact,
+    CompactNetworkLayout,
+    bind_compact_geo_search,
+    bind_compact_network_stats,
+)
+from process.network_serving_read import PinnedNetworkServingManifest
+from process.registry_network_catalog_read import RegistryNetworkCatalogError
+
+_CANDIDATE_ID = "00000000-0000-0000-0000-000000000017"
+_SCHEMA = "network_candidate_00000000000000000000000000000017"
+_NPI = 1234567890
+_ADDR_OFFICE = "11111111-1111-4111-8111-111111111111"
+_ADDR_PUBLIC = "22222222-2222-4222-8222-222222222222"
+
+
+def _compact_manifest(*, base_table: str = "entity_address_unified", with_custom: bool = True, with_geo: bool = True):
+    base = CompactAddressRelation("mrf", base_table)
+    custom = CompactAddressRelation(_SCHEMA, "entity_address_unified") if with_custom else None
+    layout = CompactNetworkLayout(
+        ref_map=CompactAddressRelation(_SCHEMA, "network_slice_ref"),
+        base=base,
+        artifacts=(CompactEdgeArtifact(_CANDIDATE_ID, _SCHEMA),),
+        custom=custom,
+    )
+    if with_geo:
+        bind_compact_geo_search(layout, CompactAddressRelation(_SCHEMA, "network_geo_search"))
+        object.__setattr__(layout, "_geo_search_has_address_scores", True)
+    manifest = PinnedNetworkServingManifest(
+        17,
+        _CANDIDATE_ID,
+        _SCHEMA,
+        1,
+        {},
+        5,
+        "a" * 64,
+        base,
+    )
+    object.__setattr__(manifest, "_compact_layout", layout)
+    object.__setattr__(manifest, "_supports_location_lookup", True)
+    object.__setattr__(manifest, "_factored_membership", True)
+    return manifest
+
+
+def _po_scope(
+    *,
+    office_ids: tuple[int, ...] = (),
+    pure_po_ids: tuple[int, ...] = (200,),
+    mixed_ids: tuple[int, ...] = (),
+    base_table: str = "entity_address_unified",
+    with_custom: bool = True,
+    is_factored: bool = True,
+) -> NetworkProviderOnlyScope:
+    return NetworkProviderOnlyScope(
+        schema_name=_SCHEMA,
+        office_network_ids=office_ids,
+        pure_po_network_ids=pure_po_ids,
+        mixed_network_ids=mixed_ids,
+        base_schema="mrf",
+        base_table=base_table,
+        custom_schema=_SCHEMA if with_custom else None,
+        custom_table="entity_address_unified" if with_custom else None,
+        is_factored_membership=is_factored,
+        uses_live_base=(base_table == "entity_address_unified"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_po_scope_classifies_shapes():
+    manifest = _compact_manifest()
+
+    # Pure office -> returns None (zero overhead on pure office path).
+    driver_office = SimpleNamespace(
+        fetchval=AsyncMock(return_value=True),
+        fetch=AsyncMock(return_value=[{"network_id": 10, "has_office": True, "has_po": False}]),
+    )
+    assert await resolve_network_provider_only_scope(driver_office, manifest, (10,)) is None
+
+    # Pure provider-only -> is_pure_provider_only.
+    driver_po = SimpleNamespace(
+        fetchval=AsyncMock(return_value=True),
+        fetch=AsyncMock(return_value=[{"network_id": 200, "has_office": False, "has_po": True}]),
+    )
+    po = await resolve_network_provider_only_scope(driver_po, manifest, (200,))
+    assert po is not None
+    assert po.is_pure_provider_only and not po.is_combined and po.uses_live_base
+    assert po.office_network_ids == () and po.pure_po_network_ids == (200,) and po.mixed_network_ids == ()
+
+    # Multi-network mix (office + pure PO + mixed) -> is_combined.
+    driver_mix = SimpleNamespace(
+        fetchval=AsyncMock(return_value=True),
+        fetch=AsyncMock(
+            return_value=[
+                {"network_id": 10, "has_office": True, "has_po": False},
+                {"network_id": 20, "has_office": False, "has_po": True},
+                {"network_id": 30, "has_office": True, "has_po": True},
+            ]
+        ),
+    )
+    mixed = await resolve_network_provider_only_scope(driver_mix, manifest, (10, 20, 30))
+    assert mixed is not None
+    assert mixed.is_combined and not mixed.is_pure_provider_only
+    assert mixed.office_network_ids == (10, 30)
+    assert mixed.pure_po_network_ids == (20,)
+    assert mixed.mixed_network_ids == (30,)
+
+
+@pytest.mark.asyncio
+async def test_resolve_po_scope_fallbacks_and_stats():
+    manifest = _compact_manifest()
+    driver_po = SimpleNamespace(
+        fetchval=AsyncMock(return_value=True),
+        fetch=AsyncMock(return_value=[{"network_id": 200, "has_office": False, "has_po": True}]),
+    )
+
+    # Missing evidence table (legacy schema) -> returns None gracefully.
+    driver_missing = SimpleNamespace(fetchval=AsyncMock(return_value=False), fetch=AsyncMock())
+    assert await resolve_network_provider_only_scope(driver_missing, manifest, (200,)) is None
+    driver_missing.fetch.assert_not_awaited()
+
+    # Non-DB mock driver without fetchval/fetch -> returns None safely.
+    assert await resolve_network_provider_only_scope(object(), manifest, (200,)) is None
+
+    # Retained historical base heap -> uses_live_base is False.
+    retained_manifest = _compact_manifest(base_table="entity_address_unified_retained_42")
+    po_ret = await resolve_network_provider_only_scope(driver_po, retained_manifest, (200,))
+    assert po_ret is not None and not po_ret.uses_live_base
+
+    # Non-compact (flat) manifest -> returns None cleanly (no column-order UNION mismatches).
+    flat_manifest = PinnedNetworkServingManifest(
+        17, _CANDIDATE_ID, _SCHEMA, 1, {}, 5, "a" * 64, CompactAddressRelation(_SCHEMA, "entity_address_unified")
+    )
+    assert await resolve_network_provider_only_scope(driver_po, flat_manifest, (200,)) is None
+
+    # network_stats_summary classification uses summary counts first (prevents misclassifying pure-office networks).
+    stats_manifest = _compact_manifest()
+    bind_compact_network_stats(stats_manifest.compact_layout, _SCHEMA)
+    driver_stats = SimpleNamespace(
+        fetchval=AsyncMock(return_value=True),
+        fetchrow=AsyncMock(return_value={"evidence_ok": True, "stats_ok": True, "catalog_ok": False}),
+        fetch=AsyncMock(return_value=[{"network_id": 10, "has_office": True, "has_po": False}]),
+    )
+    assert await resolve_network_provider_only_scope(driver_stats, stats_manifest, (10,)) is None
+    assert "network_stats_summary" in driver_stats.fetch.await_args.args[0]
+
+
+def test_sql_builders_enforce_safe_cast_and_anti_join():
+    pure = _po_scope(pure_po_ids=(200,))
+    pure_sql = pure_provider_only_npi_sql(pure)
+    assert "CASE WHEN _po.provider_id ~ '^[0-9]{10}$' THEN _po.provider_id::bigint END" in pure_sql
+    assert "SELECT DISTINCT" in pure_sql
+    assert "_po.provider_system = 'npi'" in pure_sql
+
+    pub_sql = public_base_address_relation_sql(pure)
+    assert "_po_base.row_origin IN ('base','ptg_overlay')" in pub_sql
+    assert "'{}'::integer[] AS \"canonical_network_ids\"" in pub_sql
+    assert "_po_custom.location_key = _po_base.location_key" in pub_sql
+
+    # Factored mixed network anti-join uses network_set_dict + network_office_membership + custom NPI guard.
+    mixed = _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True)
+    mixed_sql = mixed_provider_only_npi_sql(mixed)
+    assert "network_set_dict" in mixed_sql and "network_office_membership" in mixed_sql
+    assert "_ho.network_id = _ev.network_id" in mixed_sql
+    assert "provider_location_binding" in mixed_sql
+
+    # Spatial-first mixed CTE evaluates anti-join on spatial survivors only.
+    spatial_ctes = spatial_eligible_po_npis_ctes_sql(mixed, spatial_cte_name="native_eligible_geo")
+    assert "_po_spatial_npis AS MATERIALIZED" in spatial_ctes
+    assert "_po_spatial_has_office AS MATERIALIZED" in spatial_ctes
+    assert "_ho.network_id = _ev.network_id" in spatial_ctes
+
+    # Flat (non-factored) mixed network without custom table only queries network_membership (never absent candidate heap).
+    mixed_flat = _po_scope(office_ids=(30,), pure_po_ids=(), mixed_ids=(30,), with_custom=False, is_factored=False)
+    flat_sql = mixed_provider_only_npi_sql(mixed_flat)
+    assert "network_membership" in flat_sql and "network_office_membership" not in flat_sql
+    assert "entity_address_unified" not in flat_sql
+
+    # O(log N) PK probe for non-projected fallback geo reads.
+    probe_sql = pure_provider_only_npi_probe_sql(pure)
+    assert "lpad((a.npi)::text, 10, '0')" in probe_sql and "network_provider_only_evidence" in probe_sql
+
+    # Point hydration combined SQL bounds lateral reads to pn.npi without nationwide scans.
+    point_hyd = combined_point_hydration_address_relation_sql("(SELECT * FROM office_lookup)", mixed)
+    assert "pn.npi" in point_hyd and "_po_mixed_sets" not in point_hyd
+
+    # Union of pure + mixed.
+    both = _po_scope(office_ids=(30,), pure_po_ids=(20,), mixed_ids=(30,))
+    both_sql = eligible_provider_only_npi_sql(both)
+    assert "UNION" in both_sql
+
+    # Discovery union gives explicit offices precedence on location_key (using lookup relation),
+    # and skips duplicate probe for single-mixed-only selections (strictly disjoint NPIs).
+    disc_sql = combined_discovery_address_relation_sql(
+        "(SELECT * FROM office_arm)", both, office_lookup_relation_sql="(SELECT * FROM office_lookup)"
+    )
+    assert "_disc_dup.location_key = _disc_po.location_key" in disc_sql and "office_lookup" in disc_sql
+    single_mixed_disc = combined_discovery_address_relation_sql("(SELECT * FROM office_arm)", mixed)
+    assert "_disc_dup" not in single_mixed_disc
+    assert custom_shadow_exclusion_sql(_po_scope(with_custom=False), "a") == ""
+
+
+def test_scoped_public_base_statement_rewrites_unified_table_with_public_guard():
+    po = _po_scope(pure_po_ids=(200,), with_custom=True)
+    stmt = select(EntityAddressUnified.npi, EntityAddressUnified.address_key).where(EntityAddressUnified.npi == _NPI)
+    rewritten = scoped_public_base_statement(stmt, po)
+    compiled = str(rewritten.compile(dialect=postgresql.dialect()))
+    assert 'ONLY "mrf"."entity_address_unified"' in compiled
+    assert "row_origin IN ('base','ptg_overlay')" in compiled
+    assert "_po_custom.location_key" in compiled
+
+
+def test_merge_address_rows_by_location_prefers_explicit_office_rows():
+    office_rows = [{"location_key": "aa", "address_key": _ADDR_OFFICE, "tag": "office"}]
+    public_rows = [
+        {"location_key": "aa", "address_key": _ADDR_OFFICE, "tag": "public_dup_loc"},
+        {"location_key": "bb", "address_key": _ADDR_OFFICE, "tag": "public_dup_addr"},
+        {"location_key": "cc", "address_key": _ADDR_PUBLIC, "tag": "public_new_1"},
+        {"location_key": "dd", "address_key": _ADDR_PUBLIC, "tag": "public_new_2"},
+        {"location_key": "cc", "address_key": _ADDR_PUBLIC, "tag": "public_dup_same_loc"},
+    ]
+    merged_rows = merge_address_rows_by_location(office_rows, public_rows)
+    # Explicit office wins on location_key/address_key; distinct public variants sharing a new address_key survive.
+    assert [entry["tag"] for entry in merged_rows] == ["office", "public_new_1", "public_new_2"]
+
+
+def test_network_address_scope_parameters_relations_cache_key_and_plural_plan_guards():
+    manifest = _compact_manifest()
+    pure = _po_scope(pure_po_ids=(200,))
+    combined = _po_scope(office_ids=(10,), pure_po_ids=(20,), mixed_ids=())
+
+    # Plural plan parameters rejected alongside network_ids; managed collection rejects plan_release_id + selector.
+    for field in ("healthporta_plan_ids", "plan_release_ids"):
+        req = SimpleNamespace(query_string=f"network_ids=10&{field}=hpplan_01TEST")
+        with pytest.raises(InvalidUsage, match="one explicit network selector namespace"):
+            scope_module._request_selector(req, None)
+    for kind in ("list", "geo"):
+        with pytest.raises(ValueError, match="managed_collection_query_invalid"):
+            collection_contract.parse_managed_collection_query(
+                {
+                    "kind": kind,
+                    "native_query": {"plan_release_id": "hprelease_" + "0" * 26},
+                    "selector": {"namespace": "canonical", "values": [200]},
+                }
+            )
+
+    with scope_module.network_address_read_scope(manifest, (200,), provider_only=pure):
+        assert scope_module.scoped_address_insurance_predicate() == "TRUE"
+        pub_rel = scope_module.scoped_public_base_address_relation_sql()
+        assert pub_rel is not None
+        assert scope_module.is_scoped_address_relation(pub_rel)
+        # Public base relation must NEVER be redirected to office-only network_geo_search.
+        assert scope_module.scoped_geo_search_relation_sql(pub_rel) is None
+        params = scope_module.scoped_address_parameters({"limit": 25})
+        assert params["_po_pure_network_ids"] == [200]
+        assert params["_po_office_network_ids"] == []
+        with pytest.raises(ValueError, match="network_address_reserved_parameter"):
+            scope_module.scoped_address_parameters({"_po_pure_network_ids": [999]})
+        cache_key = scope_module.scoped_address_cache_key("base")
+        assert PO_DISCOVERY_VERSION in cache_key and "p=200" in cache_key
+
+    with scope_module.network_address_read_scope(manifest, (10, 20), provider_only=combined):
+        office_rel = scope_module.scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True)
+        geo_rel = scope_module.scoped_geo_search_relation_sql(office_rel)
+        assert geo_rel is not None and ":_po_office_network_ids" in geo_rel
+        caps = scope_module.scoped_geo_search_capabilities()
+        assert caps["search_network_ids"] == (10,)
+
+    # Office-only scope rejects spoofed PO params.
+    with scope_module.network_address_read_scope(manifest, (10,)):
+        with pytest.raises(ValueError, match="network_address_reserved_parameter"):
+            scope_module.scoped_address_parameters({"_po_pure_network_ids": [10]})
+
+
+@pytest.mark.asyncio
+async def test_request_geo_search_gating_for_po_scopes(monkeypatch):
+    manifest = _compact_manifest()
+    fake_search = geo_search_module.ProviderGeoSearch("mrf.provider_geo_search_g50", has_address_score=True)
+    geo_search_mock = AsyncMock(return_value=fake_search)
+    monkeypatch.setattr(geo_search_module, "current_provider_geo_search", geo_search_mock)
+
+    class _DummyConnScope:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    # Pure office -> disabled (None).
+    with scope_module.network_address_read_scope(manifest, (10,)):
+        office_rel = scope_module.scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True)
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), office_rel, schema="mrf") is None
+
+    # Live-base pure PO -> enabled (returns g50) AND passes require_current_inputs=True.
+    pure = _po_scope(pure_po_ids=(200,))
+    with scope_module.network_address_read_scope(manifest, (200,), provider_only=pure):
+        pub_rel = scope_module.scoped_public_base_address_relation_sql()
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_rel, schema="mrf") is fake_search
+        assert geo_search_mock.await_args is not None
+        assert geo_search_mock.await_args.kwargs["require_current_inputs"] is True
+        # Pre-layout-10 projections lacking public-origin filtering are rejected for PO scopes.
+        stale_layout_search = geo_search_module.ProviderGeoSearch(
+            "mrf.provider_geo_search_g49", layout=9, has_address_score=True
+        )
+        monkeypatch.setattr(
+            geo_search_module, "current_provider_geo_search", AsyncMock(return_value=stale_layout_search)
+        )
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_rel, schema="mrf") is None
+        monkeypatch.setattr(geo_search_module, "current_provider_geo_search", geo_search_mock)
+
+    # Retained-base pure PO -> disabled (None; falls back to pinned retained base).
+    retained = _po_scope(pure_po_ids=(200,), base_table="entity_address_unified_retained_42")
+    ret_manifest = _compact_manifest(base_table="entity_address_unified_retained_42")
+    with scope_module.network_address_read_scope(ret_manifest, (200,), provider_only=retained):
+        pub_rel = scope_module.scoped_public_base_address_relation_sql()
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_rel, schema="mrf") is None
+
+
+@pytest.mark.asyncio
+async def test_combined_geo_sql_and_continuation_disabled(monkeypatch):
+    """Verify combined office+PO geo SQL dedup/hydration and disabled bounded continuation."""
+    manifest = _compact_manifest()
+    combined = _po_scope(office_ids=(10,), pure_po_ids=(), mixed_ids=(10,))
+    with scope_module.network_address_read_scope(manifest, (10,), provider_only=combined):
+        office_rel = scope_module.scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True)
+        pub_rel = scope_module.scoped_public_base_address_relation_sql()
+        po_branch = geo_sql_module.NearbySqlQuery(
+            taxonomy_conditions="1=1",
+            extra_clause="\n          AND a.address_score >= 45",
+            ilike_clause="",
+            use_taxonomy_filter=False,
+            primary_only=False,
+            address_table_sql=pub_rel,
+            geo_precision_clause="",
+            geo_type_clause="",
+            search_table_sql="mrf.provider_geo_search_g50",
+            search_provider_facts=True,
+            search_has_address_score=True,
+            po_spatial_scope=combined,
+            address_has_inferred_npi=True,
+        )
+        combined_query = geo_sql_module.NearbySqlQuery(
+            taxonomy_conditions="1=1",
+            extra_clause="\n          AND a.max_network_score >= 45",
+            ilike_clause="",
+            use_taxonomy_filter=False,
+            primary_only=False,
+            address_table_sql=office_rel,
+            geo_precision_clause="",
+            geo_type_clause="",
+            search_table_sql=scope_module.scoped_geo_search_relation_sql(office_rel),
+            combined_po_branch=po_branch,
+            include_total=True,
+            address_has_inferred_npi=True,
+        )
+        page_sql = geo_sql_module.build_native_nearby_sql(combined_query, use_search_page=True)
+        assert "_office_eligible_geo AS MATERIALIZED" in page_sql and "_po_eligible_geo AS MATERIALIZED" in page_sql
+        assert "DISTINCT ON (npi_code, address_key)" in page_sql and "_geo_arm ASC" in page_sql
+        assert "page_geo._geo_arm = 0" in page_sql and "page_geo._geo_arm = 1" in page_sql
+        assert "_po_spatial_has_office AS MATERIALIZED" in page_sql and "AS _geo_total" in page_sql
+        assert (
+            "SELECT COUNT(*) AS total_count FROM native_eligible_geo;"
+            in geo_sql_module.build_native_nearby_count_sql(combined_query)
+        )
+        monkeypatch.setattr(
+            geo_sql_module,
+            "build_nearby_page_edge_sql",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("bounded continuation must be disabled")),
+        )
+        conn = SimpleNamespace(all=AsyncMock(return_value=[]))
+        batch_rows = await geo_sql_module.fetch_nearby_batch(
+            conn,
+            combined_query,
+            " AND (a.cursor_distance_meters, a.npi_code, a.address_key) > (1.0, 1, '00000000-0000-0000-0000-000000000000')",
+            {"radius": 10.0, "cursor_distance_meters": 0.5},
+            {"use_search_page": True, "legacy_page_clauses": None},
+            is_requested_continuation=True,
+        )
+        assert batch_rows == [] and conn.all.await_count == 1
+
+
+def test_list_shortcuts_bypassed_and_v5_score_gating_for_provider_only():
+    manifest = _compact_manifest(with_geo=False)
+    pure = _po_scope(pure_po_ids=(200,))
+    with scope_module.network_address_read_scope(manifest, (200,), provider_only=pure) as scope:
+        pub_rel = scope_module.scoped_public_base_address_relation_sql()
+        assert list_sql_module._is_unified_address_table(pub_rel)
+        assert list_sql_module._provider_indexed_location_address(scope, pub_rel, "mrf", "60601", False) == (
+            False,
+            pub_rel,
+        )
+        assert list_sql_module._provider_network_count_plan(
+            scope, pub_rel, {"state": "IL"}, ["c.type IN ('primary')"], taxonomy_filter_count=0
+        ) == (None, pub_rel, {})
+        assert (
+            list_sql_module._provider_plain_network_page(
+                scope, {"state": "IL"}, ["c.type IN ('primary')"], "mrf", 50, is_plain=True
+            )
+            is None
+        )
+        # Pure PO checks global_logit on base columns rather than office-only network_geo_search.
+        assert has_list_implicit_v5_scores(True, {"global_logit", "confidence_score"}, scope) is True
+        assert has_list_implicit_v5_scores(True, {"confidence_score"}, scope) is False
+        assert needs_scoped_column_warm(scope) is True
+
+
+@pytest.mark.asyncio
+async def test_metadata_projection_pure_office_and_pure_po(monkeypatch):
+    manifest = _compact_manifest()
+    pure = _po_scope(pure_po_ids=(200,))
+    session = SimpleNamespace(in_transaction=lambda: True)
+
+    # 1) Pure office with missing office membership -> still fails closed (503).
+    monkeypatch.setattr(metadata_module, "_read_memberships", AsyncMock(return_value={}))
+    with scope_module.network_address_read_scope(manifest, (10,), access_scope_sha256="b" * 64):
+        with pytest.raises(RegistryNetworkCatalogError):
+            await metadata_module.project_managed_collection_metadata(
+                session,
+                manifest,
+                [{"npi": _NPI, "address_key": _ADDR_PUBLIC}],
+                include_sources=False,
+                include_evidence=False,
+            )
+
+    # 2) Pure PO with verified PO public office -> emits network_memberships: [].
+    verify_ok = AsyncMock(return_value=True)
+    monkeypatch.setattr("api.network_provider_only_scope.has_verified_provider_only_offices", verify_ok)
+    with scope_module.network_address_read_scope(manifest, (200,), access_scope_sha256="b" * 64, provider_only=pure):
+        projected = await metadata_module.project_managed_collection_metadata(
+            session,
+            manifest,
+            [{"npi": _NPI, "address_key": _ADDR_PUBLIC, "plans_network_array": [999]}],
+            include_sources=False,
+            include_evidence=False,
+        )
+        assert projected[0]["network_memberships"] == []
+        assert "plans_network_array" not in projected[0]
+        verify_ok.assert_awaited_once()
+
+    # 3) Pure PO when verifier fails (e.g., non-public/custom office or non-member NPI) -> fails closed (503).
+    monkeypatch.setattr(
+        "api.network_provider_only_scope.has_verified_provider_only_offices", AsyncMock(return_value=False)
+    )
+    with scope_module.network_address_read_scope(manifest, (200,), access_scope_sha256="b" * 64, provider_only=pure):
+        with pytest.raises(RegistryNetworkCatalogError):
+            await metadata_module.project_managed_collection_metadata(
+                session,
+                manifest,
+                [{"npi": _NPI, "address_key": _ADDR_PUBLIC}],
+                include_sources=False,
+                include_evidence=False,
+            )
+
+
+@pytest.mark.asyncio
+async def test_metadata_projection_combined_and_zero_address(monkeypatch):
+    manifest = _compact_manifest()
+    pure = _po_scope(pure_po_ids=(200,))
+    combined = _po_scope(office_ids=(10,), pure_po_ids=(20,))
+    session = SimpleNamespace(in_transaction=lambda: True)
+
+    office_memberships = [
+        {"network_id": 10, "provider_system": "npi", "provider_id": f"{_NPI:010d}", "location_id": _ADDR_OFFICE}
+    ]
+    monkeypatch.setattr(
+        metadata_module, "_read_memberships", AsyncMock(return_value={(_NPI, _ADDR_OFFICE): office_memberships})
+    )
+    verify_combined = AsyncMock(return_value=True)
+    monkeypatch.setattr("api.network_provider_only_scope.has_verified_provider_only_offices", verify_combined)
+    with scope_module.network_address_read_scope(
+        manifest, (10, 20), access_scope_sha256="b" * 64, provider_only=combined
+    ):
+        projected = await metadata_module.project_managed_collection_metadata(
+            session,
+            manifest,
+            [{"npi": _NPI, "address_list": [{"address_key": _ADDR_OFFICE}, {"address_key": _ADDR_PUBLIC}]}],
+            include_sources=False,
+            include_evidence=False,
+        )
+        assert projected[0]["address_list"][0]["network_memberships"] == office_memberships
+        assert projected[0]["address_list"][1]["network_memberships"] == []
+        assert verify_combined.await_args is not None
+        assert verify_combined.await_args.args[2] == [(_NPI, _ADDR_PUBLIC, None)]
+
+    # Zero-address PO provider row fails closed unless has_verified_provider_only_npis passes.
+    monkeypatch.setattr(
+        "api.network_provider_only_scope.has_verified_provider_only_npis", AsyncMock(return_value=False)
+    )
+    with scope_module.network_address_read_scope(manifest, (200,), access_scope_sha256="b" * 64, provider_only=pure):
+        with pytest.raises(RegistryNetworkCatalogError):
+            await metadata_module.project_managed_collection_metadata(
+                session, manifest, [{"npi": _NPI, "address_list": []}], include_sources=False, include_evidence=False
+            )
+
+
+def _fake_scalar_result(entries, scalar_value=None):
+    return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: entries), scalar=lambda: scalar_value)
+
+
+@pytest.mark.asyncio
+async def test_point_probe_verifier_and_batch_members():
+    pure = _po_scope(pure_po_ids=(200,))
+    manifest = _compact_manifest()
+
+    session = SimpleNamespace(execute=AsyncMock(side_effect=[_fake_scalar_result([f"{_NPI:010d}", "not-an-npi"])]))
+    found = await resolve_point_provider_only_npis(session, pure, [_NPI, 9999999999])
+    assert found == frozenset({_NPI})
+
+    # Verifier returns True only when both NPI and public base office counts match.
+    verify_session = SimpleNamespace(
+        execute=AsyncMock(side_effect=[_fake_scalar_result([f"{_NPI:010d}"]), _fake_scalar_result([], scalar_value=1)])
+    )
+    with scope_module.network_address_read_scope(manifest, (200,), provider_only=pure) as scope:
+        assert await has_verified_provider_only_offices(verify_session, scope, [(_NPI, _ADDR_PUBLIC)]) is True
+        assert await has_verified_provider_only_npis(
+            SimpleNamespace(execute=AsyncMock(return_value=_fake_scalar_result([f"{_NPI:010d}"]))), scope, [_NPI]
+        )
+
+    # Batch member helper admits verified PO members with NPPES identity only when no locator is required.
+    batch_session = SimpleNamespace(execute=AsyncMock(return_value=_fake_scalar_result([f"{_NPI:010d}"])))
+    with scope_module.network_address_read_scope(manifest, (200,), provider_only=pure):
+        members = await _verified_po_batch_members(
+            [_NPI, 9999999999],
+            {_NPI: {"npi": _NPI}, 9999999999: {"npi": 9999999999}},
+            batch_session,
+            has_locator=False,
+        )
+        assert members == {_NPI}
+        assert await _verified_po_batch_members([_NPI], {_NPI: {"npi": _NPI}}, batch_session, has_locator=True) == set()

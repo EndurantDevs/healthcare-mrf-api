@@ -292,6 +292,38 @@ async def _read_memberships(session, manifest, copies_by_office, scope, include_
     return memberships_by_office
 
 
+async def _verify_selected_po_metadata(session, scope, provider_rows, memberships_by_office):
+    """Fail closed if any unmatched selected office or addressless PO provider lacks verified PO provenance."""
+    unmatched_offices: list[tuple[int, str, str | None]] = []
+    zero_address_npis: list[int] = []
+    is_selected = True
+    for provider_by_field in provider_rows:
+        provider_npi = provider_by_field["npi"]
+        addresses = _addresses(provider_by_field)
+        if not addresses:
+            zero_address_npis.append(provider_npi)
+            continue
+        for address in addresses:
+            address_key = _address_key(address, selected=is_selected)
+            if address_key is None or memberships_by_office.get((provider_npi, address_key)):
+                continue
+            raw_loc = address.get("location_key")
+            loc_key = raw_loc.strip() if isinstance(raw_loc, str) and raw_loc.strip() else None
+            unmatched_offices.append((provider_npi, address_key, loc_key))
+    if unmatched_offices:
+        if not getattr(scope, "has_provider_only", False):
+            raise _unavailable()
+        from api.network_provider_only_scope import has_verified_provider_only_offices
+
+        if not await has_verified_provider_only_offices(session, scope, unmatched_offices):
+            raise _unavailable()
+    if zero_address_npis and getattr(scope, "has_provider_only", False):
+        from api.network_provider_only_scope import has_verified_zero_address_members
+
+        if not await has_verified_zero_address_members(session, scope, zero_address_npis):
+            raise _unavailable()
+
+
 async def project_managed_collection_metadata(session, manifest, provider_rows, *, include_sources, include_evidence):
     """Use the caller's verified snapshot and row scope; never infer by address alone."""
     scope = current_network_address_scope()
@@ -307,13 +339,16 @@ async def project_managed_collection_metadata(session, manifest, provider_rows, 
     ):
         raise _unavailable()
     copies_by_office, address_count = _office_copies(provider_rows, scope)
-    memberships_by_office = await _read_memberships(session, manifest, copies_by_office, scope, include_evidence)
+    if getattr(scope, "is_pure_provider_only", False):
+        memberships_by_office = {}
+    else:
+        memberships_by_office = await _read_memberships(session, manifest, copies_by_office, scope, include_evidence)
+    if scope.network_ids is not None and scope.legacy_checksums is None:
+        await _verify_selected_po_metadata(session, scope, provider_rows, memberships_by_office)
     membership_count = 0
     metadata_bytes = 2 + 4 * address_count
     for office_key, copies in copies_by_office.items():
         memberships = memberships_by_office.get(office_key, [])
-        if scope.network_ids is not None and scope.legacy_checksums is None and not memberships:
-            raise _unavailable()
         membership_count += copies * len(memberships)
         metadata_bytes += copies * (
             len(json.dumps(memberships, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) - 2

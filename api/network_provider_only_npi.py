@@ -1,0 +1,645 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Endpoint orchestration helpers for provider-only canonical network discovery."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, replace
+from typing import Any
+
+import sanic
+from sqlalchemy import false, select
+
+from api.network_address_scope import (
+    current_network_address_scope,
+    scoped_address_relation_sql,
+    scoped_discovery_address_relation_sql,
+    scoped_public_base_address_relation_sql,
+)
+from api.network_provider_only_scope import (
+    PO_DISCOVERY_VERSION,
+    combined_point_hydration_address_relation_sql,
+    custom_shadow_exclusion_sql,
+    merge_address_rows_by_location,
+    pure_provider_only_npi_probe_sql,
+    pure_provider_only_npi_sql,
+    resolve_point_provider_only_npis,
+    scoped_public_base_statement,
+)
+from api.provider_detail_sql import any_bigint_filter, any_string_filter
+from api.provider_geo_search import prepare_nearby_projection_filters
+from api.provider_geo_sql import nearby_extra_clauses
+from db.models import EntityAddressUnified, NPIAddress
+
+
+@dataclass(frozen=True)
+class CombinedPoGeoContext:
+    """Inputs required to build the public-office geo branch in combined network mode."""
+
+    po_scope: Any
+    base_extra_filters: Sequence[str]
+    base_plan_pos: int
+    provider_search: Any
+    minimum: int
+    min_score: int
+    is_score_explicit: bool
+    ilike_clause: str
+    taxonomy_conditions: str
+    has_taxonomy_clauses: bool
+    is_primary_only: bool
+    has_resolved_taxonomy: bool
+    has_name_trigram: bool
+    unified_cols: set[str]
+
+
+@dataclass(frozen=True)
+class NpiAddressBatchQuery:
+    """Batch address query descriptor shared by candidate ranking and detail hydration."""
+
+    address_model: Any
+    address_table: Any
+    selected_columns: Sequence[Any]
+    unique_npis: list[int]
+    existing_columns: set[str]
+    extra_filters: Sequence[Any]
+    type_clause: Any
+    order_by_columns: Sequence[Any] = ()
+
+
+def require_po_session(session: Any = None) -> Any:
+    """Resolve the active reader session for provider-only queries, failing closed with 503."""
+    if session is not None:
+        return session
+    from db.connection import current_session
+
+    try:
+        return current_session()
+    except RuntimeError as error:
+        raise sanic.exceptions.ServiceUnavailable("Canonical network reader is unavailable.") from error
+
+
+async def execute_public_base_stmt(
+    stmt: Any,
+    po_scope: Any,
+    *,
+    session: Any,
+    cap_deadline: Callable[[Any], Awaitable[Any]],
+    read_fn: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]],
+) -> Any:
+    """Execute a SQLAlchemy SELECT rewritten against the pinned public base address relation."""
+    rewritten = scoped_public_base_statement(stmt, po_scope)
+    po_session = require_po_session(session)
+    await cap_deadline(po_session)
+    return await read_fn(lambda: po_session.execute(rewritten))
+
+
+def append_po_cursor_scope(
+    scope_entries: list[tuple[str, Any]],
+    network_scope: Any,
+    po_geo_source: str | None,
+) -> None:
+    """Bind provider-only discovery version, network split, and geo source into nearby cursors."""
+    if not getattr(network_scope, "has_provider_only", False):
+        return
+    po_scope = network_scope.provider_only
+    scope_entries.append(
+        (
+            "network_po_discovery",
+            (
+                PO_DISCOVERY_VERSION,
+                po_scope.pure_po_network_ids,
+                po_scope.mixed_network_ids,
+                po_geo_source or "",
+            ),
+        )
+    )
+
+
+def resolve_list_po_address_table(
+    network_scope: Any,
+    address_table_sql: str,
+    *,
+    is_list_unified: bool,
+    list_unified_cols: set[str],
+) -> str:
+    """Select public-base or combined discovery relation for /npi/all provider-only scopes."""
+    if not (getattr(network_scope, "has_provider_only", False) and is_list_unified):
+        return address_table_sql
+    if getattr(network_scope, "is_pure_provider_only", False):
+        return scoped_public_base_address_relation_sql()
+    return scoped_discovery_address_relation_sql(
+        has_inferred_npi=(not list_unified_cols or "inferred_npi" in list_unified_cols)
+    )
+
+
+def resolve_po_plan_member(network_scope: Any, plan_member_sql: str | None) -> str | None:
+    """Enforce selector exclusivity and supply the pure provider-only NPI subquery."""
+    if not getattr(network_scope, "has_provider_only", False):
+        return plan_member_sql
+    if plan_member_sql is not None:
+        raise sanic.exceptions.InvalidUsage("Choose one explicit network selector namespace.")
+    if getattr(network_scope, "is_pure_provider_only", False):
+        return pure_provider_only_npi_sql(network_scope.provider_only)
+    return plan_member_sql
+
+
+def list_po_ownership_table(
+    network_scope: Any,
+    address_table_sql: str,
+    *,
+    include_service_locations: bool,
+) -> str | None:
+    """Return the ownership relation for score-filter checks without scanning the combined UNION."""
+    if not include_service_locations:
+        return None
+    if getattr(network_scope, "is_combined_provider_only", False):
+        return scoped_public_base_address_relation_sql()
+    return address_table_sql
+
+
+def combined_list_hydration_source(
+    network_scope: Any,
+    schema_name: str,
+    address_source: str,
+    address_table_sql: str,
+    *,
+    has_inferred_npi: bool,
+) -> str:
+    """Replace the page hydration source with a bounded point-NPI combined relation."""
+    office_lookup_sql = scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True)
+    point_hydration_rel = combined_point_hydration_address_relation_sql(
+        office_lookup_sql,
+        network_scope.provider_only,
+        has_inferred_npi=has_inferred_npi,
+        npi_ref="pn.npi",
+    )
+    return address_source.replace(address_table_sql, point_hydration_rel, 1)
+
+
+def initial_nearby_po_cursor(
+    args: Mapping[str, Any],
+    cursor_raw: str | None,
+    build_scope: Callable[..., str],
+    decode_cursor: Callable[[str, str], Any],
+) -> tuple[str | None, Any]:
+    """Defer nearby cursor decoding when provider-only mode must bind its resolved geo source first."""
+    if getattr(current_network_address_scope(), "has_provider_only", False):
+        return None, None
+    cursor_scope = build_scope(args)
+    return cursor_scope, decode_cursor(cursor_raw, cursor_scope) if cursor_raw else None
+
+
+async def resolve_nearby_po_sources(
+    active_network_scope: Any,
+    *,
+    in_lat: float | None,
+    in_long: float | None,
+    schema_name: str,
+    default_address_sql: Callable[[], Awaitable[str]],
+) -> tuple[Any, bool, bool, str]:
+    """Resolve provider-only flags and primary address relation for /npi/geo."""
+    po_scope = active_network_scope.provider_only if getattr(active_network_scope, "has_provider_only", False) else None
+    is_pure_po_geo = bool(po_scope is not None and po_scope.is_pure_provider_only)
+    is_combined_po_geo = bool(po_scope is not None and po_scope.is_combined)
+    if is_pure_po_geo:
+        return po_scope, is_pure_po_geo, is_combined_po_geo, scoped_public_base_address_relation_sql()
+    if is_combined_po_geo:
+        return (
+            po_scope,
+            is_pure_po_geo,
+            is_combined_po_geo,
+            scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True),
+        )
+    if active_network_scope is not None and in_long is not None and in_lat is not None:
+        address_table_sql = scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True)
+    else:
+        address_table_sql = await default_address_sql()
+    return po_scope, is_pure_po_geo, is_combined_po_geo, address_table_sql
+
+
+def prepare_nearby_po_filters(
+    po_scope: Any,
+    extra_filters: list[str],
+    plan_member_sql: str | None,
+    provider_search: Any,
+) -> tuple[str | None, Any]:
+    """Apply pure-PO probe or custom-shadow filters and select the office branch geo projection."""
+    if po_scope is None:
+        return plan_member_sql, provider_search
+    if po_scope.is_pure_provider_only:
+        if provider_search is None:
+            extra_filters.append(pure_provider_only_npi_probe_sql(po_scope, npi_expr="a.npi"))
+            return None, provider_search
+        if po_scope.custom_relation_sql is not None:
+            shadow_predicate = custom_shadow_exclusion_sql(po_scope, "a").removeprefix(" AND ")
+            if shadow_predicate:
+                extra_filters.append(shadow_predicate)
+        return plan_member_sql, provider_search
+    return plan_member_sql, None
+
+
+def _initial_po_geo_filters(
+    po_scope: Any, base_extra_filters: Sequence[str], provider_search: Any
+) -> tuple[list[str], str | None]:
+    """Build initial provider-only geo filter list and optional pure-PO member subquery."""
+    po_filters = list(base_extra_filters)
+    if provider_search is not None and po_scope.custom_relation_sql is not None:
+        shadow_predicate = custom_shadow_exclusion_sql(po_scope, "a").removeprefix(" AND ")
+        if shadow_predicate:
+            po_filters.append(shadow_predicate)
+    po_member_sql = None
+    if not po_scope.mixed_network_ids:
+        if provider_search is None:
+            po_filters.append(pure_provider_only_npi_probe_sql(po_scope, npi_expr="a.npi"))
+        else:
+            po_member_sql = pure_provider_only_npi_sql(po_scope)
+    return po_filters, po_member_sql
+
+
+def _po_score_filter_context(
+    context: CombinedPoGeoContext,
+    po_address_table_sql: str,
+    po_has_provider_proj: bool,
+    score_ctx_cls: Any,
+) -> Any:
+    """Create the score-filter context for the public-office geo branch."""
+    return score_ctx_cls(
+        min_score=context.min_score,
+        is_score_explicit=context.is_score_explicit,
+        address_table_sql=po_address_table_sql,
+        is_unified_geo=True,
+        has_network_projection=False,
+        has_scoped_scores=False,
+        active_network_scope=None,
+        has_provider_projection=po_has_provider_proj,
+        has_provider_scores=bool(context.provider_search is not None and context.provider_search.has_address_score),
+        has_facility_ownership=bool(
+            context.provider_search is not None and context.provider_search.has_facility_ownership
+        ),
+    )
+
+
+async def build_combined_po_branch(
+    context: CombinedPoGeoContext,
+    *,
+    score_ctx_cls: Any,
+    append_scores: Callable[[list[str], Any, set[str]], Awaitable[Any]],
+    build_nearby_query: Callable[..., Any],
+    exact_geo_precision: Callable[[str], str],
+) -> Any:
+    """Build the public-office NearbySqlQuery branch for combined office + provider-only geo search."""
+    po_scope = context.po_scope
+    po_address_table_sql = scoped_public_base_address_relation_sql()
+    po_filters, po_member_sql = _initial_po_geo_filters(po_scope, context.base_extra_filters, context.provider_search)
+    po_plan_pos = context.base_plan_pos
+    _, po_has_provider_proj, po_source_shift = prepare_nearby_projection_filters(
+        po_filters,
+        po_address_table_sql,
+        context.provider_search,
+        {
+            "minimum": context.minimum,
+            "min_score": context.min_score,
+            "pre_extra_clause": nearby_extra_clauses(po_filters, po_member_sql, po_plan_pos)[0],
+            "ilike_clause": context.ilike_clause,
+            "is_unified_geo": True,
+        },
+        {"scoped_relation": lambda *_args: None, "has_network_source_count": lambda: False},
+    )
+    po_plan_pos += po_source_shift
+    await append_scores(
+        po_filters,
+        _po_score_filter_context(context, po_address_table_sql, po_has_provider_proj, score_ctx_cls),
+        context.unified_cols,
+    )
+    po_extra_clause, _ = nearby_extra_clauses(po_filters, po_member_sql, po_plan_pos)
+    return replace(
+        build_nearby_query(
+            context.taxonomy_conditions,
+            po_extra_clause,
+            context.ilike_clause,
+            use_taxonomy_filter=context.has_taxonomy_clauses,
+            primary_only=context.is_primary_only,
+            address_table_sql=po_address_table_sql,
+            geo_precision_clause=exact_geo_precision(po_address_table_sql),
+            provider_search=context.provider_search,
+        ),
+        plan_member_sql=po_member_sql,
+        po_spatial_scope=po_scope if po_scope.mixed_network_ids else None,
+        use_resolved_taxonomy_arrays=context.has_resolved_taxonomy,
+        name_has_trigram=context.has_name_trigram,
+        include_total=False,
+    )
+
+
+def append_po_counted_with(counted_with: tuple[Any, ...], po_scope: Any, provider_search: Any) -> tuple[Any, ...]:
+    """Extend cursor total fingerprint with provider-only discovery version and resolved geo source."""
+    if po_scope is None:
+        return counted_with
+    effective_source = provider_search.table_sql if provider_search is not None else po_scope.base_relation_sql
+    return (
+        *counted_with,
+        (PO_DISCOVERY_VERSION, po_scope.pure_po_network_ids, po_scope.mixed_network_ids, effective_source),
+    )
+
+
+async def is_authorized_zero_address_po(
+    network_scope: Any,
+    npi: int,
+    request_session: Any,
+    *,
+    is_profile_present: bool,
+    address_key: str | None,
+    address_site_key: str | None,
+) -> bool:
+    """Authorize zero-address detail reads for verified provider-only NPIs when no address filter was requested."""
+    if (
+        network_scope is None
+        or not getattr(network_scope, "has_provider_only", False)
+        or not is_profile_present
+        or address_key is not None
+        or address_site_key is not None
+    ):
+        return False
+    po_detail_session = request_session
+    if po_detail_session is None:
+        from db.connection import current_session
+
+        try:
+            po_detail_session = current_session()
+        except RuntimeError:
+            return False
+    return npi in await resolve_point_provider_only_npis(po_detail_session, network_scope.provider_only, [npi])
+
+
+def _build_batch_statement(
+    query: NpiAddressBatchQuery,
+    npis: Sequence[int],
+    build_npi_filters: Callable[..., list[Any]],
+) -> Any:
+    """Build one SQLAlchemy SELECT for an NPI batch using the configured columns, filters, and order."""
+    npi_filters = build_npi_filters(
+        query.address_model,
+        query.address_table,
+        list(npis),
+        has_inferred_npi="inferred_npi" in query.existing_columns,
+    )
+    stmt = select(*query.selected_columns).where(*npi_filters, *query.extra_filters).where(query.type_clause)
+    if query.order_by_columns:
+        stmt = stmt.order_by(*query.order_by_columns)
+    return stmt
+
+
+def address_identity_filter(
+    address_model: Any,
+    address_table: Any,
+    address_row_identities: Sequence[str] | None,
+) -> tuple[set[str], Any | None]:
+    """Translate selected location/legacy address identities into a SQLAlchemy predicate."""
+    selected_identities = {str(identity) for identity in (address_row_identities or []) if str(identity or "").strip()}
+    if address_row_identities is None:
+        return selected_identities, None
+    if address_model is EntityAddressUnified:
+        selected_keys = sorted(
+            identity.split(":", 1)[1] for identity in selected_identities if identity.startswith("location:")
+        )
+        return selected_identities, (
+            any_string_filter(address_table.c.location_key, selected_keys, "selected_location_keys")
+            if selected_keys
+            else false()
+        )
+    selected_checksums = sorted(
+        int(identity.rsplit(":", 1)[1])
+        for identity in selected_identities
+        if identity.startswith("legacy:") and identity.rsplit(":", 1)[1].lstrip("-").isdigit()
+    )
+    return selected_identities, (
+        any_bigint_filter(address_table.c.checksum, selected_checksums, "selected_checksums")
+        if selected_checksums
+        else false()
+    )
+
+
+def address_hydration_columns(
+    address_model: Any,
+    address_table: Any,
+    existing_columns: set[str],
+    hooks: NpiAddressEndpointHooks,
+    *,
+    include_sources: bool,
+    include_evidence: bool,
+    include_location_key: bool,
+) -> list[Any]:
+    """Select the hydrated columns permitted for the active serving address model."""
+    allowed_columns = set(hooks.model_table_columns(NPIAddress))
+    if address_model is EntityAddressUnified:
+        allowed_columns.update(hooks.attribution_columns)
+        allowed_columns.update(hooks.unified_extra_columns)
+    if include_sources or include_evidence:
+        allowed_columns.update(hooks.source_debug_columns)
+    if include_evidence:
+        allowed_columns.update(hooks.evidence_debug_columns)
+    if include_location_key:
+        allowed_columns.add("location_key")
+    return [
+        address_table.c[column.key]
+        for column in address_table.columns
+        if column.key in allowed_columns and column.key in existing_columns
+    ]
+
+
+@dataclass(frozen=True)
+class NpiAddressEndpointHooks:
+    """Endpoint callbacks read live from api.endpoint.npi so runtime monkeypatches stay respected."""
+
+    address_serving_model: Callable[..., Awaitable[Any]]
+    public_serving_column_keys: Callable[[], set[str]]
+    table_columns: Callable[..., Awaitable[set[str]]]
+    model_table_columns: Callable[[Any], set[str]]
+    npi_batch_address_filters: Callable[..., list[Any]]
+    detail_address_type_clause: Callable[[Any, Any], Any]
+    execute_stmt: Callable[..., Awaitable[Any]]
+    cap_deadline: Callable[[Any], Awaitable[Any]]
+    read_fn: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
+    group_candidates: Callable[[Any, Sequence[Any]], dict[int, list[dict[str, Any]]]]
+    hydrate_rows_map: Callable[..., dict[int, list[dict[str, Any]]]]
+    address_source_filter: Callable[[Any, int], Any]
+    address_score_filter: Callable[..., Any]
+    candidate_column_names: Sequence[str]
+    attribution_columns: AbstractSet[str]
+    unified_extra_columns: AbstractSet[str]
+    source_debug_columns: AbstractSet[str]
+    evidence_debug_columns: AbstractSet[str]
+
+
+def _endpoint_hooks() -> NpiAddressEndpointHooks:
+    from api.endpoint import npi as npi_mod
+
+    return NpiAddressEndpointHooks(
+        npi_mod._address_serving_model,
+        npi_mod._public_address_serving_column_keys,
+        npi_mod._table_columns,
+        npi_mod._model_table_columns,
+        npi_mod._npi_batch_address_filters,
+        npi_mod._provider_detail_address_type_clause,
+        npi_mod._execute_stmt,
+        npi_mod.cap_statement_at_deadline,
+        npi_mod._npi_count_read,
+        npi_mod._group_npi_location_candidates,
+        npi_mod._hydrate_address_query_rows_map,
+        npi_mod.address_source_filter,
+        npi_mod.address_score_filter,
+        npi_mod.NPI_LOCATION_CANDIDATE_COLUMNS,
+        npi_mod.PUBLIC_ADDRESS_ATTRIBUTION_COLUMNS,
+        npi_mod.UNIFIED_HYDRATION_EXTRA_COLUMNS,
+        npi_mod.PUBLIC_ADDRESS_SOURCE_DEBUG_COLUMNS,
+        npi_mod.PUBLIC_ADDRESS_EVIDENCE_DEBUG_COLUMNS,
+    )
+
+
+async def execute_npi_address_batch(
+    query: NpiAddressBatchQuery,
+    hooks: NpiAddressEndpointHooks,
+    *,
+    session: Any,
+    map_rows: Callable[[Any], dict[int, list[dict[str, Any]]]],
+) -> dict[int, list[dict[str, Any]]]:
+    """Execute a batch address query, merging explicit-office and provider-only public rows when needed."""
+    statement = _build_batch_statement(query, query.unique_npis, hooks.npi_batch_address_filters)
+    active_scope = current_network_address_scope()
+    if not (getattr(active_scope, "has_provider_only", False) and query.address_model is EntityAddressUnified):
+        return map_rows(await hooks.execute_stmt(statement, session=session))
+
+    po_session = require_po_session(session)
+    po_npis = await resolve_point_provider_only_npis(po_session, active_scope.provider_only, query.unique_npis)
+    office_by_npi: dict[int, list[dict[str, Any]]] = {}
+    if not active_scope.is_pure_provider_only:
+        office_by_npi = map_rows(await hooks.execute_stmt(statement, session=session))
+    if not po_npis:
+        return office_by_npi
+
+    po_statement = _build_batch_statement(query, sorted(po_npis), hooks.npi_batch_address_filters)
+    po_result = await execute_public_base_stmt(
+        po_statement,
+        active_scope.provider_only,
+        session=po_session,
+        cap_deadline=hooks.cap_deadline,
+        read_fn=hooks.read_fn,
+    )
+    public_by_npi = map_rows(po_result)
+    if active_scope.is_pure_provider_only:
+        return public_by_npi
+    return {
+        provider_npi: merge_address_rows_by_location(
+            office_by_npi.get(provider_npi, ()), public_by_npi.get(provider_npi, ())
+        )
+        for provider_npi in sorted(set(office_by_npi) | set(public_by_npi))
+    }
+
+
+async def fetch_location_candidates_map(
+    npis: Sequence[int],
+    options_by_name: Mapping[str, Any],
+) -> dict[int, list[dict[str, Any]]]:
+    """Read ranking fields for many providers across explicit-office and provider-only scopes."""
+    hooks = _endpoint_hooks()
+    unique_npis = sorted({int(npi) for npi in npis})
+    if not unique_npis:
+        return {}
+    session = options_by_name.get("session")
+    address_model = await hooks.address_serving_model(
+        hooks.public_serving_column_keys() - {"procedures_array", "medications_array"}, session=session
+    )
+    address_table = address_model.__table__
+    existing_columns = await hooks.table_columns(address_model.__tablename__, session=session)
+    if not existing_columns:
+        existing_columns = hooks.model_table_columns(address_model)
+    candidate_columns = [address_table.c[col] for col in hooks.candidate_column_names if col in existing_columns]
+    extra_filters: list[Any] = []
+    if options_by_name.get("min_address_sources"):
+        extra_filters.append(hooks.address_source_filter(address_table, options_by_name["min_address_sources"]))
+    if options_by_name.get("min_address_score"):
+        is_explicit = bool(options_by_name.get("min_address_score_explicit"))
+        extra_filters.append(
+            hooks.address_score_filter(
+                address_table, options_by_name["min_address_score"], explicit=is_explicit, allow_null=not is_explicit
+            )
+        )
+    if options_by_name.get("address_key") is not None:
+        extra_filters.append(address_table.c.address_key == options_by_name["address_key"])
+    if options_by_name.get("address_site_key") is not None:
+        if address_model is not EntityAddressUnified or "premise_key" not in existing_columns:
+            return {}
+        extra_filters.append(address_table.c.premise_key == options_by_name["address_site_key"])
+    query = NpiAddressBatchQuery(
+        address_model,
+        address_table,
+        candidate_columns,
+        unique_npis,
+        existing_columns,
+        extra_filters,
+        hooks.detail_address_type_clause(address_model, address_table),
+    )
+    return await execute_npi_address_batch(
+        query,
+        hooks,
+        session=session,
+        map_rows=lambda query_result: hooks.group_candidates(query_result, candidate_columns),
+    )
+
+
+async def fetch_address_rows_map(
+    npis: Sequence[int],
+    options_by_name: Mapping[str, Any],
+) -> dict[int, list[dict[str, Any]]]:
+    """Hydrate selected address rows for many NPIs across explicit-office and provider-only scopes."""
+    hooks = _endpoint_hooks()
+    unique_npis = sorted({int(npi) for npi in npis})
+    if not unique_npis:
+        return {}
+    session = options_by_name.get("session")
+    include_sources = bool(options_by_name.get("include_sources"))
+    include_evidence = bool(options_by_name.get("include_evidence"))
+    address_key = options_by_name.get("address_key")
+    address_row_identities = options_by_name.get("address_row_identities")
+    address_model = await hooks.address_serving_model(
+        hooks.public_serving_column_keys() - {"procedures_array", "medications_array"}, session=session
+    )
+    address_table = address_model.__table__
+    existing_columns = await hooks.table_columns(
+        address_model.__tablename__, session=session
+    ) or hooks.model_table_columns(address_model)
+    selected_columns = address_hydration_columns(
+        address_model,
+        address_table,
+        existing_columns,
+        hooks,
+        include_sources=include_sources,
+        include_evidence=include_evidence,
+        include_location_key=address_row_identities is not None,
+    )
+    extra_filters: list[Any] = [address_table.c.address_key == address_key] if address_key is not None else []
+    selected_identities, identity_filter = address_identity_filter(address_model, address_table, address_row_identities)
+    if identity_filter is not None:
+        extra_filters.append(identity_filter)
+    query = NpiAddressBatchQuery(
+        address_model,
+        address_table,
+        selected_columns,
+        unique_npis,
+        existing_columns,
+        extra_filters,
+        hooks.detail_address_type_clause(address_model, address_table),
+        (address_table.c.type, address_table.c.first_line, address_table.c.city_name),
+    )
+    return await execute_npi_address_batch(
+        query,
+        hooks,
+        session=session,
+        map_rows=lambda query_result: hooks.hydrate_rows_map(
+            query_result,
+            selected_columns,
+            selected_identities,
+            preserve_entity_type=include_sources or include_evidence,
+        ),
+    )

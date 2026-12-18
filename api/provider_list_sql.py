@@ -664,6 +664,7 @@ def _provider_indexed_location_address(scope, address_sql, schema, zip_code, cit
     if (
         scope is not None
         and scope.is_compact_network_selection
+        and not getattr(scope, "has_provider_only", False)
         and scope.manifest.supports_location_lookup
         and (zip_code or city_state)
     ):
@@ -748,7 +749,12 @@ def _provider_network_count_plan(
 ):
     """Choose an O(1) network_stats count or compact network_geo_search relation for native counts."""
     has_unsupported = has_extra_scope or any(filters_by_name.get(key) for key in _UNSUPPORTED_COUNT_FILTER_KEYS)
-    if has_unsupported or scope is None or not scope.is_compact_network_selection:
+    if (
+        has_unsupported
+        or scope is None
+        or not scope.is_compact_network_selection
+        or getattr(scope, "has_provider_only", False)
+    ):
         return None, address_sql, {}
     if not all(_COUNT_PROJECTION_CLAUSE.fullmatch(clause) for clause in address_clauses):
         return None, address_sql, {}
@@ -930,6 +936,8 @@ def _provider_plain_network_page(
     has_inferred_npi = True
     if isinstance(address_source, tuple):
         address_source, has_inferred_npi = address_source
+    if getattr(scope, "has_provider_only", False):
+        return None
     if scope is None or not scope.is_compact_network_selection or not scope.manifest.supports_location_lookup:
         if taxonomy_page[0] or address_source is None:
             return None
@@ -972,7 +980,9 @@ def _provider_page_access(
     scope, filters, address_source, taxonomy_source, *, npi_sort, ordinary, native_only, bare_location
 ):
     """Choose NPI ordering and the office source for page discovery."""
-    compact = scope is not None and scope.is_compact_network_selection
+    compact = (
+        scope is not None and scope.is_compact_network_selection and not getattr(scope, "has_provider_only", False)
+    )
     network_count = len(scope.network_ids) if compact else 0
     location_lookup = compact and scope.manifest.supports_location_lookup
     is_nationwide_page = network_count in (4, 5)

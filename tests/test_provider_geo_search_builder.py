@@ -67,6 +67,8 @@ class _Connection:
             return self.answers.get("has_layout", True)
         if "attname = 'entity_type'" in sql:
             return self.answers.get("has_entity_type", True)
+        if "attname = 'row_origin'" in sql:
+            return self.answers.get("has_row_origin", True)
         if "to_regclass('tiger.zcta5')" in sql:
             return self.answers.get("has_zcta", True)
         if "SELECT EXISTS" in sql:
