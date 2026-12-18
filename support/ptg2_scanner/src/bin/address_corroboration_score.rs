@@ -13,7 +13,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -33,6 +33,9 @@ use ptg2_scanner::address_corroboration::{
     ANCHOR_CORROBORATION_MIN_PAYERS, BELOW_DEFAULT_LOGIT, BUILDING_IDENTITY_VERSION,
     SCORING_VERSION,
 };
+use ptg2_scanner::address_corroboration_parallel_io::{
+    for_each_tsv_line, plan_tsv_chunks, LocalCompatSigCache, LocalShardBuffers, ShardFilePool,
+};
 use ptg2_scanner::address_corroboration_v10::{
     apply_v10_full_margin, best_guard_without_payer, clamped_v10_base_debit,
     compute_building_ppcc_silence, compute_building_v10_logits, evaluate_stale_primary_revocation,
@@ -50,7 +53,9 @@ use ptg2_scanner::address_corroboration_v9_suite::{
     CompatSigInterner, SiteOfficeSupport, SuiteConflictDecision,
 };
 
-const COPY_PROTOCOL: &str = "address-corroboration/6";
+const COPY_PROTOCOL: &str = "address-corroboration/7";
+const MIN_PARALLEL_INGEST_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const LOCAL_SHARD_FLUSH_BYTES: usize = 128 * 1024;
 
 const FLAG_IS_MAIL: u16 = 1 << 0;
 const FLAG_IS_PRIMARY: u16 = 1 << 1;
@@ -70,15 +75,16 @@ const CMS_DOCTORS_SOURCE_BIT: i64 = 4;
 const PECOS_FFS_ADDRESS_SOURCE_BIT: i64 = 16;
 
 struct Args {
-    stage: PathBuf,
-    fhir: Option<PathBuf>,
+    stage: Vec<PathBuf>,
+    fhir: Vec<PathBuf>,
     fhir_sources: Option<PathBuf>,
-    mrf: Option<PathBuf>,
+    mrf: Vec<PathBuf>,
     issuer_parents: Option<PathBuf>,
     hospitals: Option<PathBuf>,
     office_aliases: Option<PathBuf>,
     work_dir: PathBuf,
-    scores_out: PathBuf,
+    scores_out: Option<PathBuf>,
+    scores_shards_dir: Option<PathBuf>,
     credits_out: Option<PathBuf>,
     stats_out: Option<PathBuf>,
     recent_cutoff: String,        // YYYY-MM-DD (reference - 24 months)
@@ -235,15 +241,16 @@ fn quantize_em_model(mut em: EmModel) -> EmModel {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut stage = None;
-    let mut fhir = None;
+    let mut stage = Vec::new();
+    let mut fhir = Vec::new();
     let mut fhir_sources = None;
-    let mut mrf = None;
+    let mut mrf = Vec::new();
     let mut issuer_parents = None;
     let mut hospitals = None;
     let mut office_aliases = None;
     let mut work_dir = None;
     let mut scores_out = None;
+    let mut scores_shards_dir = None;
     let mut credits_out = None;
     let mut stats_out = None;
     let mut recent_cutoff = default_recent_cutoff_iso();
@@ -259,15 +266,16 @@ fn parse_args() -> Result<Args, String> {
     while let Some(flag) = it.next() {
         let mut next_val = || it.next().ok_or_else(|| format!("missing value for {flag}"));
         match flag.as_str() {
-            "--stage" => stage = Some(PathBuf::from(next_val()?)),
-            "--fhir" => fhir = Some(PathBuf::from(next_val()?)),
+            "--stage" => stage.push(PathBuf::from(next_val()?)),
+            "--fhir" => fhir.push(PathBuf::from(next_val()?)),
             "--fhir-sources" => fhir_sources = Some(PathBuf::from(next_val()?)),
-            "--mrf" => mrf = Some(PathBuf::from(next_val()?)),
+            "--mrf" => mrf.push(PathBuf::from(next_val()?)),
             "--issuer-parents" => issuer_parents = Some(PathBuf::from(next_val()?)),
             "--hospitals" => hospitals = Some(PathBuf::from(next_val()?)),
             "--office-aliases" => office_aliases = Some(PathBuf::from(next_val()?)),
             "--work-dir" => work_dir = Some(PathBuf::from(next_val()?)),
             "--scores-out" => scores_out = Some(PathBuf::from(next_val()?)),
+            "--scores-shards-dir" => scores_shards_dir = Some(PathBuf::from(next_val()?)),
             "--credits-out" => credits_out = Some(PathBuf::from(next_val()?)),
             "--stats-out" => stats_out = Some(PathBuf::from(next_val()?)),
             "--recent-cutoff" => recent_cutoff = next_val()?,
@@ -303,7 +311,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--keep-work" => keep_work = true,
             "--help" | "-h" => {
-                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH --work-dir DIR --scores-out PATH [--fhir PATH] [--fhir-sources PATH] [--mrf PATH] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 4] [--threads 8]".to_owned());
+                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 4] [--threads 8]".to_owned());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -311,9 +319,15 @@ fn parse_args() -> Result<Args, String> {
 
     let (recent_cutoff, resolved_stale_cutoff) =
         resolve_cutoff_dates(recent_cutoff, stale_primary_cutoff)?;
+    if stage.is_empty() {
+        return Err("--stage is required".to_owned());
+    }
+    if scores_out.is_some() == scores_shards_dir.is_some() {
+        return Err("exactly one of --scores-out or --scores-shards-dir is required".to_owned());
+    }
 
     Ok(Args {
-        stage: stage.ok_or("--stage is required")?,
+        stage,
         fhir,
         fhir_sources,
         mrf,
@@ -321,7 +335,8 @@ fn parse_args() -> Result<Args, String> {
         hospitals,
         office_aliases,
         work_dir: work_dir.ok_or("--work-dir is required")?,
-        scores_out: scores_out.ok_or("--scores-out is required")?,
+        scores_out,
+        scores_shards_dir,
         credits_out,
         stats_out,
         recent_cutoff,
@@ -414,6 +429,10 @@ impl ParentInterner {
         }
     }
 
+    fn lookup(&self, name: &str) -> Option<u16> {
+        self.to_id.get(name).copied()
+    }
+
     fn intern(&mut self, name: String) -> u16 {
         if let Some(&id) = self.to_id.get(&name) {
             return id;
@@ -422,6 +441,25 @@ impl ParentInterner {
         self.names.push(name.clone());
         self.to_id.insert(name, id);
         id
+    }
+
+    /// Reassign numeric IDs in deterministic alphabetical order and return `old_id -> new_id`.
+    fn canonicalize_alphabetical(&mut self) -> Vec<u16> {
+        let mut order: Vec<usize> = (0..self.names.len()).collect();
+        order.sort_by(|&a, &b| self.names[a].cmp(&self.names[b]));
+        let mut old_to_new = vec![0u16; self.names.len()];
+        let mut new_names = Vec::with_capacity(self.names.len());
+        let mut new_to_id = HashMap::with_capacity(self.names.len());
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            let new_id = new_idx as u16;
+            old_to_new[old_idx] = new_id;
+            let name = self.names[old_idx].clone();
+            new_to_id.insert(name.clone(), new_id);
+            new_names.push(name);
+        }
+        self.names = new_names;
+        self.to_id = new_to_id;
+        old_to_new
     }
 
     fn name(&self, id: u16) -> &str {
@@ -900,7 +938,7 @@ fn resolve_sample_sites(
     sample_bldg_keys: &HashMap<u64, String>,
     compat_interner: &CompatSigInterner,
 ) -> ResolvedSampleData {
-    let mut npis: HashSet<u64> = HashSet::with_capacity(
+    let mut npis: Vec<u64> = Vec::with_capacity(
         sample_stage_raw
             .len()
             .max(sample_fhir_raw.len())
@@ -909,6 +947,8 @@ fn resolve_sample_sites(
     npis.extend(sample_stage_raw.keys().copied());
     npis.extend(sample_fhir_raw.keys().copied());
     npis.extend(sample_mrf_raw.keys().copied());
+    npis.sort_unstable();
+    npis.dedup();
 
     let mut sample_anchors: HashMap<u64, HashMap<u64, SampleAnchorMeta>> =
         HashMap::with_capacity(sample_stage_raw.len());
@@ -1101,6 +1141,28 @@ fn shard_path(work_dir: &Path, prefix: &str, shard: usize) -> PathBuf {
     work_dir.join(format!("{prefix}_{shard:03}.bin"))
 }
 
+fn merge_sample_bldg_keys(dst: &mut HashMap<u64, String>, src: HashMap<u64, String>) {
+    for (bh, bk) in src {
+        match dst.entry(bh) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(bk);
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if bk < *o.get() {
+                    *o.get_mut() = bk;
+                }
+            }
+        }
+    }
+}
+
+fn intern_parent_shared(lock: &RwLock<ParentInterner>, name: String) -> u16 {
+    if let Some(id) = lock.read().unwrap().lookup(&name) {
+        return id;
+    }
+    lock.write().unwrap().intern(name)
+}
+
 fn main() {
     if env::args_os().skip(1).eq(["--protocol-version"]) {
         println!("{COPY_PROTOCOL}");
@@ -1143,233 +1205,254 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => OfficeAliases::default(),
     };
 
-    let mut compat_interner = CompatSigInterner::new();
+    let compat_interner_lock = RwLock::new(CompatSigInterner::new());
     let mut sample_bldg_keys: HashMap<u64, String> = HashMap::new();
+    let target_ingest_chunks = (args.threads * 4).max(8);
 
-    // 1. Partition stage rows into K binary shards & capture raw sample observations.
+    // 1. Partition stage rows into K binary shards & capture raw sample observations in parallel.
     // Expected TSV columns (16; cols 14 and 15 optional):
     // 0:location_key, 1:npi, 2:first_line, 3:second_line, 4:postal_code,
     // 5:premise_key, 6:address_key, 7:type, 8:address_source_mask, 9:date_added,
     // 10:state_code, 11:lat, 12:long, 13:address_precision, 14:entity_subtype,
     // 15:registry_activity_date
-    let mut stage_writers: Vec<BufWriter<File>> = (0..args.shards)
-        .map(|s| {
-            BufWriter::with_capacity(
-                64 * 1024,
-                File::create(shard_path(&args.work_dir, "stage", s)).unwrap(),
-            )
+    let stage_paths: Vec<PathBuf> = (0..args.shards)
+        .map(|s| shard_path(&args.work_dir, "stage", s))
+        .collect();
+    let stage_pool = ShardFilePool::create(&stage_paths)?;
+    let stage_chunks = plan_tsv_chunks(
+        &args.stage,
+        target_ingest_chunks,
+        MIN_PARALLEL_INGEST_CHUNK_BYTES,
+    )?;
+
+    struct StageChunkAcc {
+        total_in: u64,
+        total_rows: u64,
+        skipped: u64,
+        mailbox: u64,
+        sample_stage: HashMap<u64, Vec<(u64, u32, SampleAnchorMeta)>>,
+        sample_bldg: HashMap<u64, String>,
+    }
+
+    let cutoff = args.recent_cutoff.as_str();
+    let stale_cutoff = args.stale_primary_cutoff.as_str();
+    let stage_accs: Result<Vec<StageChunkAcc>, io::Error> = stage_chunks
+        .par_iter()
+        .map(|chunk| {
+            let mut local_bufs = LocalShardBuffers::new(args.shards, LOCAL_SHARD_FLUSH_BYTES);
+            let mut sig_cache = LocalCompatSigCache::new(&compat_interner_lock);
+            let mut acc = StageChunkAcc {
+                total_in: 0,
+                total_rows: 0,
+                skipped: 0,
+                mailbox: 0,
+                sample_stage: HashMap::new(),
+                sample_bldg: HashMap::new(),
+            };
+            for_each_tsv_line(chunk, |line| {
+                acc.total_in += 1;
+                let (cols, col_count) = split_tsv_fixed::<16>(line);
+                if col_count < 14 {
+                    acc.skipped += 1;
+                    return Ok(());
+                }
+                let Some(npi) = pg_field_fast(cols[1]).and_then(|s| s.parse::<u64>().ok()) else {
+                    acc.skipped += 1;
+                    return Ok(());
+                };
+                let Some(location_key) = pg_unescape_cow(cols[0]) else {
+                    acc.skipped += 1;
+                    return Ok(());
+                };
+                let first_line = pg_unescape_cow(cols[2]);
+                let second_line = pg_unescape_cow(cols[3]);
+                let postal_code = pg_unescape_cow(cols[4]);
+                let fallback = pg_field_fast(cols[5]).or_else(|| pg_field_fast(cols[6]));
+                let (street_norm_opt, unit_norm) =
+                    parse_street_and_unit_norm(first_line.as_deref(), second_line.as_deref());
+                let typ = pg_field_fast(cols[7]).unwrap_or("");
+                let is_mailbox_row =
+                    is_mailbox_canonical(street_norm_opt.as_deref().unwrap_or(""), &unit_norm);
+                let is_mail = typ.eq_ignore_ascii_case("mail") || is_mailbox_row;
+                let (raw_bk, raw_compat_sig) = match normalize_building_key_and_compat_with_line2(
+                    first_line.as_deref(),
+                    second_line.as_deref(),
+                    postal_code.as_deref(),
+                    fallback,
+                ) {
+                    (Some(bk_val), sig_val) => (bk_val, sig_val),
+                    (None, _) if is_mail => (String::new(), String::new()),
+                    (None, _) => {
+                        acc.skipped += 1;
+                        return Ok(());
+                    }
+                };
+                if is_mailbox_row {
+                    acc.mailbox += 1;
+                }
+                let bk = if is_mail {
+                    raw_bk.as_str()
+                } else {
+                    aliases.key(npi, &raw_bk)
+                };
+                let effective_compat_sig = if !is_mail && bk != raw_bk.as_str() {
+                    alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
+                } else {
+                    raw_compat_sig
+                };
+                let base_bldg_hash = if bk.is_empty() {
+                    0
+                } else {
+                    xxh3_64(bk.as_bytes())
+                };
+                let compat_sig_id = if is_mail {
+                    0
+                } else {
+                    sig_cache.intern(&effective_compat_sig)
+                };
+                let mask = pg_field_fast(cols[8])
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let date_added = pg_field_fast(cols[9]).unwrap_or("");
+                let state_raw = pg_field_fast(cols[10]).unwrap_or("").trim();
+                let mut state = [0u8; 2];
+                let sb = state_raw.as_bytes();
+                if sb.len() >= 2 && sb[0].is_ascii_alphabetic() && sb[1].is_ascii_alphabetic() {
+                    state[0] = sb[0].to_ascii_uppercase();
+                    state[1] = sb[1].to_ascii_uppercase();
+                }
+                let lat_opt = pg_field_fast(cols[11]).and_then(|s| s.parse::<f64>().ok());
+                let lon_opt = pg_field_fast(cols[12]).and_then(|s| s.parse::<f64>().ok());
+                let (lat, lon, has_geo) = match (lat_opt, lon_opt) {
+                    (Some(la), Some(lo))
+                        if la.abs() <= 90.0 && lo.abs() <= 180.0 && (la != 0.0 || lo != 0.0) =>
+                    {
+                        (la as f32, lo as f32, true)
+                    }
+                    _ => (0.0, 0.0, false),
+                };
+                let prec = pg_field_fast(cols[13]).unwrap_or("");
+                let is_org = is_organization_subtype(
+                    (col_count >= 15).then(|| pg_field_fast(cols[14])).flatten(),
+                );
+                let reg_date = (col_count >= 16)
+                    .then(|| pg_field_fast(cols[15]))
+                    .flatten()
+                    .unwrap_or("");
+                let (is_recent_reg, is_stale_60m_reg) = if !reg_date.is_empty() {
+                    if parse_iso_ymd(reg_date).is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid registry_activity_date in stage TSV: {reg_date}"),
+                        ));
+                    }
+                    (reg_date >= cutoff, reg_date <= stale_cutoff)
+                } else {
+                    (false, false)
+                };
+
+                let is_nppes = (mask & NPPES_SOURCE_BIT) != 0;
+                let is_primary = !is_mail && typ.eq_ignore_ascii_case("primary") && is_nppes;
+                let is_secondary = !is_mail && typ.eq_ignore_ascii_case("secondary") && is_nppes;
+                let is_recent_pri = is_primary && !date_added.is_empty() && date_added >= cutoff;
+                let is_cms_doc = !is_mail && (mask & CMS_DOCTORS_SOURCE_BIT) != 0;
+                let is_pecos_ffs = !is_mail && (mask & PECOS_FFS_ADDRESS_SOURCE_BIT) != 0;
+
+                let mut flags = 0u16;
+                if is_mail {
+                    flags |= FLAG_IS_MAIL;
+                }
+                if is_primary {
+                    flags |= FLAG_IS_PRIMARY;
+                }
+                if is_secondary {
+                    flags |= FLAG_IS_NPPES_SECONDARY;
+                }
+                if is_recent_pri {
+                    flags |= FLAG_IS_RECENT_PRI;
+                }
+                if is_cms_doc {
+                    flags |= FLAG_IS_CMS_DOC;
+                }
+                if is_pecos_ffs {
+                    flags |= FLAG_IS_PECOS_FFS;
+                }
+                if is_org {
+                    flags |= FLAG_IS_ORG;
+                }
+                if is_recent_reg {
+                    flags |= FLAG_RECENT_REGISTRY;
+                }
+                if is_stale_60m_reg {
+                    flags |= FLAG_STALE_60M_REGISTRY;
+                }
+                if prec.eq_ignore_ascii_case("unknown") {
+                    flags |= FLAG_PREC_UNKNOWN;
+                } else if prec.eq_ignore_ascii_case("city_zip") {
+                    flags |= FLAG_PREC_CITY_ZIP;
+                }
+                if has_geo {
+                    flags |= FLAG_HAS_GEO;
+                }
+
+                let sh = (npi as usize) % args.shards;
+                write_stage_rec(
+                    local_bufs.buffer_mut(sh),
+                    &StageRecRef {
+                        npi,
+                        base_bldg_hash,
+                        compat_sig_id,
+                        office_key: street_office_key(cols[6], prec, is_mail),
+                        flags,
+                        state,
+                        lat,
+                        lon,
+                        location_key: location_key.as_ref(),
+                        building_key: bk,
+                        unit_norm: if is_mail { "" } else { unit_norm.as_str() },
+                    },
+                )?;
+                local_bufs.maybe_flush(sh, &stage_pool)?;
+                acc.total_rows += 1;
+
+                if !is_mail && npi % args.sample_mod == 0 {
+                    acc.sample_bldg
+                        .entry(base_bldg_hash)
+                        .or_insert_with(|| bk.to_owned());
+                    acc.sample_stage.entry(npi).or_default().push((
+                        base_bldg_hash,
+                        compat_sig_id,
+                        SampleAnchorMeta {
+                            has_doc: is_cms_doc,
+                            has_pri: is_primary,
+                            has_pecos: is_pecos_ffs,
+                            state,
+                        },
+                    ));
+                }
+                Ok(())
+            })?;
+            local_bufs.flush_all(&stage_pool)?;
+            Ok(acc)
         })
         .collect();
+
+    stage_pool.flush_all()?;
     let mut sample_stage_raw: HashMap<u64, Vec<(u64, u32, SampleAnchorMeta)>> = HashMap::new();
     let mut total_stage_rows_in = 0u64;
     let mut total_stage_rows = 0u64;
     let mut stage_rows_skipped = 0u64;
     let mut stage_rows_mailbox = 0u64;
-    {
-        let mut r = BufReader::with_capacity(1024 * 1024, File::open(&args.stage)?);
-        let mut line = String::with_capacity(256);
-        let cutoff = args.recent_cutoff.as_str();
-        let stale_cutoff = args.stale_primary_cutoff.as_str();
-        loop {
-            line.clear();
-            if r.read_line(&mut line)? == 0 {
-                break;
-            }
-            if line.ends_with('\n') {
-                line.pop();
-            }
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                continue;
-            }
-            total_stage_rows_in += 1;
-            let (cols, col_count) = split_tsv_fixed::<16>(&line);
-            if col_count < 14 {
-                stage_rows_skipped += 1;
-                continue;
-            }
-            let Some(npi) = pg_field_fast(cols[1]).and_then(|s| s.parse::<u64>().ok()) else {
-                stage_rows_skipped += 1;
-                continue;
-            };
-            let Some(location_key) = pg_unescape_cow(cols[0]) else {
-                stage_rows_skipped += 1;
-                continue;
-            };
-            let first_line = pg_unescape_cow(cols[2]);
-            let second_line = pg_unescape_cow(cols[3]);
-            let postal_code = pg_unescape_cow(cols[4]);
-            let fallback = pg_field_fast(cols[5]).or_else(|| pg_field_fast(cols[6]));
-            let (street_norm_opt, unit_norm) =
-                parse_street_and_unit_norm(first_line.as_deref(), second_line.as_deref());
-            let typ = pg_field_fast(cols[7]).unwrap_or("");
-            let is_mailbox_row =
-                is_mailbox_canonical(street_norm_opt.as_deref().unwrap_or(""), &unit_norm);
-            let is_mail = typ.eq_ignore_ascii_case("mail") || is_mailbox_row;
-            let (raw_bk, raw_compat_sig) = match normalize_building_key_and_compat_with_line2(
-                first_line.as_deref(),
-                second_line.as_deref(),
-                postal_code.as_deref(),
-                fallback,
-            ) {
-                (Some(bk_val), sig_val) => (bk_val, sig_val),
-                (None, _) if is_mail => (String::new(), String::new()),
-                (None, _) => {
-                    stage_rows_skipped += 1;
-                    continue;
-                }
-            };
-            if is_mailbox_row {
-                stage_rows_mailbox += 1;
-            }
-            let bk = if is_mail {
-                raw_bk.as_str()
-            } else {
-                aliases.key(npi, &raw_bk)
-            };
-            let effective_compat_sig = if !is_mail && bk != raw_bk.as_str() {
-                alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
-            } else {
-                raw_compat_sig
-            };
-            let base_bldg_hash = if bk.is_empty() {
-                0
-            } else {
-                xxh3_64(bk.as_bytes())
-            };
-            let compat_sig_id = if is_mail {
-                0
-            } else {
-                compat_interner.intern(&effective_compat_sig)
-            };
-            let mask = pg_field_fast(cols[8])
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            let date_added = pg_field_fast(cols[9]).unwrap_or("");
-            let state_raw = pg_field_fast(cols[10]).unwrap_or("").trim();
-            let mut state = [0u8; 2];
-            let sb = state_raw.as_bytes();
-            if sb.len() >= 2 && sb[0].is_ascii_alphabetic() && sb[1].is_ascii_alphabetic() {
-                state[0] = sb[0].to_ascii_uppercase();
-                state[1] = sb[1].to_ascii_uppercase();
-            }
-            let lat_opt = pg_field_fast(cols[11]).and_then(|s| s.parse::<f64>().ok());
-            let lon_opt = pg_field_fast(cols[12]).and_then(|s| s.parse::<f64>().ok());
-            let (lat, lon, has_geo) = match (lat_opt, lon_opt) {
-                (Some(la), Some(lo))
-                    if la.abs() <= 90.0 && lo.abs() <= 180.0 && (la != 0.0 || lo != 0.0) =>
-                {
-                    (la as f32, lo as f32, true)
-                }
-                _ => (0.0, 0.0, false),
-            };
-            let prec = pg_field_fast(cols[13]).unwrap_or("");
-            let is_org = is_organization_subtype(
-                (col_count >= 15).then(|| pg_field_fast(cols[14])).flatten(),
-            );
-            let reg_date = (col_count >= 16)
-                .then(|| pg_field_fast(cols[15]))
-                .flatten()
-                .unwrap_or("");
-            let (is_recent_reg, is_stale_60m_reg) = if !reg_date.is_empty() {
-                if parse_iso_ymd(reg_date).is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid registry_activity_date in stage TSV: {reg_date}"),
-                    )
-                    .into());
-                }
-                (reg_date >= cutoff, reg_date <= stale_cutoff)
-            } else {
-                (false, false)
-            };
-
-            let is_nppes = (mask & NPPES_SOURCE_BIT) != 0;
-            let is_primary = !is_mail && typ.eq_ignore_ascii_case("primary") && is_nppes;
-            let is_secondary = !is_mail && typ.eq_ignore_ascii_case("secondary") && is_nppes;
-            let is_recent_pri = is_primary && !date_added.is_empty() && date_added >= cutoff;
-            let is_cms_doc = !is_mail && (mask & CMS_DOCTORS_SOURCE_BIT) != 0;
-            let is_pecos_ffs = !is_mail && (mask & PECOS_FFS_ADDRESS_SOURCE_BIT) != 0;
-
-            let mut flags = 0u16;
-            if is_mail {
-                flags |= FLAG_IS_MAIL;
-            }
-            if is_primary {
-                flags |= FLAG_IS_PRIMARY;
-            }
-            if is_secondary {
-                flags |= FLAG_IS_NPPES_SECONDARY;
-            }
-            if is_recent_pri {
-                flags |= FLAG_IS_RECENT_PRI;
-            }
-            if is_cms_doc {
-                flags |= FLAG_IS_CMS_DOC;
-            }
-            if is_pecos_ffs {
-                flags |= FLAG_IS_PECOS_FFS;
-            }
-            if is_org {
-                flags |= FLAG_IS_ORG;
-            }
-            if is_recent_reg {
-                flags |= FLAG_RECENT_REGISTRY;
-            }
-            if is_stale_60m_reg {
-                flags |= FLAG_STALE_60M_REGISTRY;
-            }
-            if prec.eq_ignore_ascii_case("unknown") {
-                flags |= FLAG_PREC_UNKNOWN;
-            } else if prec.eq_ignore_ascii_case("city_zip") {
-                flags |= FLAG_PREC_CITY_ZIP;
-            }
-            if has_geo {
-                flags |= FLAG_HAS_GEO;
-            }
-
-            let sh = (npi as usize) % args.shards;
-            write_stage_rec(
-                &mut stage_writers[sh],
-                &StageRecRef {
-                    npi,
-                    base_bldg_hash,
-                    compat_sig_id,
-                    office_key: street_office_key(cols[6], prec, is_mail),
-                    flags,
-                    state,
-                    lat,
-                    lon,
-                    location_key: location_key.as_ref(),
-                    building_key: bk,
-                    unit_norm: if is_mail { "" } else { unit_norm.as_str() },
-                },
-            )?;
-            total_stage_rows += 1;
-
-            if !is_mail && npi % args.sample_mod == 0 {
-                sample_bldg_keys
-                    .entry(base_bldg_hash)
-                    .or_insert_with(|| bk.to_owned());
-                sample_stage_raw.entry(npi).or_default().push((
-                    base_bldg_hash,
-                    compat_sig_id,
-                    SampleAnchorMeta {
-                        has_doc: is_cms_doc,
-                        has_pri: is_primary,
-                        has_pecos: is_pecos_ffs,
-                        state,
-                    },
-                ));
-            }
+    for acc in stage_accs? {
+        total_stage_rows_in += acc.total_in;
+        total_stage_rows += acc.total_rows;
+        stage_rows_skipped += acc.skipped;
+        stage_rows_mailbox += acc.mailbox;
+        merge_sample_bldg_keys(&mut sample_bldg_keys, acc.sample_bldg);
+        for (npi, rows) in acc.sample_stage {
+            sample_stage_raw.entry(npi).or_default().extend(rows);
         }
     }
-    for w in &mut stage_writers {
-        w.flush()?;
-    }
-    drop(stage_writers);
     eprintln!(
         "[{:.1}s] partitioned {} stage rows ({} skipped, {} mailbox, {} sampled NPIs)",
         t0.elapsed().as_secs_f64(),
@@ -1379,15 +1462,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         sample_stage_raw.len()
     );
 
-    // 2. Partition FHIR & MRF payer pairs into K binary shards & gather raw sample pairs.
-    let mut payer_writers: Vec<BufWriter<File>> = (0..args.shards)
-        .map(|s| {
-            BufWriter::with_capacity(
-                64 * 1024,
-                File::create(shard_path(&args.work_dir, "payer", s)).unwrap(),
-            )
-        })
+    // 2. Partition FHIR & MRF payer pairs into K binary shards & gather raw sample pairs in parallel.
+    let payer_paths: Vec<PathBuf> = (0..args.shards)
+        .map(|s| shard_path(&args.work_dir, "payer", s))
         .collect();
+    let payer_pool = ShardFilePool::create(&payer_paths)?;
+    let interner_lock = RwLock::new(interner);
     let mut sample_fhir_raw: HashMap<u64, Vec<(u64, u32, u16)>> = HashMap::new();
     let mut sample_mrf_raw: HashMap<u64, Vec<(u64, u32, u16)>> = HashMap::new();
     let mut total_fhir_rows_in = 0u64;
@@ -1402,100 +1482,137 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Expected FHIR TSV (7 cols):
     // 0:npi, 1:first_line, 2:second_line, 3:postal_code, 4:premise_key, 5:address_key, 6:source_id
-    if let Some(ref fhir_path) = args.fhir {
-        let mut r = BufReader::with_capacity(1024 * 1024, File::open(fhir_path)?);
-        let mut line = String::with_capacity(256);
-        let mut fallback_src_cache: HashMap<String, u16> = HashMap::new();
-        loop {
-            line.clear();
-            if r.read_line(&mut line)? == 0 {
-                break;
-            }
-            if line.ends_with('\n') {
-                line.pop();
-            }
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                continue;
-            }
-            total_fhir_rows_in += 1;
-            let (cols, col_count) = split_tsv_fixed::<7>(&line);
-            if col_count < 7 {
-                fhir_rows_skipped += 1;
-                continue;
-            }
-            let Some(npi) = pg_field_fast(cols[0]).and_then(|s| s.parse::<u64>().ok()) else {
-                fhir_rows_skipped += 1;
-                continue;
-            };
-            let Some(source_id) = pg_field_fast(cols[6]) else {
-                fhir_rows_skipped += 1;
-                continue;
-            };
-            if dropped_fhir_sources.contains(source_id) {
-                fhir_rows_excluded_stale_source += 1;
-                continue;
-            }
-            let first_line = pg_unescape_cow(cols[1]);
-            let second_line = pg_unescape_cow(cols[2]);
-            if is_mailbox_lines(first_line.as_deref(), second_line.as_deref()) {
-                fhir_rows_excluded_mailbox += 1;
-                continue;
-            }
-            let postal_code = pg_unescape_cow(cols[3]);
-            let fallback = pg_field_fast(cols[4]).or_else(|| pg_field_fast(cols[5]));
-            let (Some(raw_bk), raw_compat_sig) = normalize_building_key_and_compat_with_line2(
-                first_line.as_deref(),
-                second_line.as_deref(),
-                postal_code.as_deref(),
-                fallback,
-            ) else {
-                fhir_rows_skipped += 1;
-                continue;
-            };
-            let bk = aliases.key(npi, &raw_bk);
-            let effective_compat_sig = if bk != raw_bk.as_str() {
-                alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
-            } else {
-                raw_compat_sig
-            };
-            let pid = if let Some(&id) = fhir_src_map.get(source_id) {
-                id
-            } else if let Some(&id) = fallback_src_cache.get(source_id) {
-                id
-            } else {
-                let p = normalize_payer_parent_key(Some(source_id), None, None);
-                let id = interner.intern(p);
-                fallback_src_cache.insert(source_id.to_owned(), id);
-                id
-            };
-            let base_bldg_hash = xxh3_64(bk.as_bytes());
-            let compat_sig_id = compat_interner.intern(&effective_compat_sig);
-            let office_key = street_office_key(cols[5], "street", false);
-            let sh = (npi as usize) % args.shards;
-            write_payer_rec(
-                &mut payer_writers[sh],
-                PayerRec {
-                    npi,
-                    channel: b'f',
-                    parent_id: pid,
-                    base_bldg_hash,
-                    bldg_hash: base_bldg_hash,
-                    compat_sig_id,
-                    office_key,
-                },
-            )?;
-            fhir_rows_accepted += 1;
-            if npi % args.sample_mod == 0 {
-                sample_bldg_keys
-                    .entry(base_bldg_hash)
-                    .or_insert_with(|| bk.to_owned());
-                sample_fhir_raw
-                    .entry(npi)
-                    .or_default()
-                    .push((base_bldg_hash, compat_sig_id, pid));
+    if !args.fhir.is_empty() {
+        let fhir_chunks = plan_tsv_chunks(
+            &args.fhir,
+            target_ingest_chunks,
+            MIN_PARALLEL_INGEST_CHUNK_BYTES,
+        )?;
+
+        struct FhirChunkAcc {
+            total_in: u64,
+            accepted: u64,
+            mailbox: u64,
+            stale: u64,
+            skipped: u64,
+            sample_fhir: HashMap<u64, Vec<(u64, u32, u16)>>,
+            sample_bldg: HashMap<u64, String>,
+        }
+
+        let fhir_accs: Result<Vec<FhirChunkAcc>, io::Error> = fhir_chunks
+            .par_iter()
+            .map(|chunk| {
+                let mut local_bufs = LocalShardBuffers::new(args.shards, LOCAL_SHARD_FLUSH_BYTES);
+                let mut sig_cache = LocalCompatSigCache::new(&compat_interner_lock);
+                let mut fallback_src_cache: HashMap<String, u16> = HashMap::new();
+                let mut acc = FhirChunkAcc {
+                    total_in: 0,
+                    accepted: 0,
+                    mailbox: 0,
+                    stale: 0,
+                    skipped: 0,
+                    sample_fhir: HashMap::new(),
+                    sample_bldg: HashMap::new(),
+                };
+                for_each_tsv_line(chunk, |line| {
+                    acc.total_in += 1;
+                    let (cols, col_count) = split_tsv_fixed::<7>(line);
+                    if col_count < 7 {
+                        acc.skipped += 1;
+                        return Ok(());
+                    }
+                    let Some(npi) = pg_field_fast(cols[0]).and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        acc.skipped += 1;
+                        return Ok(());
+                    };
+                    let Some(source_id) = pg_field_fast(cols[6]) else {
+                        acc.skipped += 1;
+                        return Ok(());
+                    };
+                    if dropped_fhir_sources.contains(source_id) {
+                        acc.stale += 1;
+                        return Ok(());
+                    }
+                    let first_line = pg_unescape_cow(cols[1]);
+                    let second_line = pg_unescape_cow(cols[2]);
+                    if is_mailbox_lines(first_line.as_deref(), second_line.as_deref()) {
+                        acc.mailbox += 1;
+                        return Ok(());
+                    }
+                    let postal_code = pg_unescape_cow(cols[3]);
+                    let fallback = pg_field_fast(cols[4]).or_else(|| pg_field_fast(cols[5]));
+                    let (Some(raw_bk), raw_compat_sig) =
+                        normalize_building_key_and_compat_with_line2(
+                            first_line.as_deref(),
+                            second_line.as_deref(),
+                            postal_code.as_deref(),
+                            fallback,
+                        )
+                    else {
+                        acc.skipped += 1;
+                        return Ok(());
+                    };
+                    let bk = aliases.key(npi, &raw_bk);
+                    let effective_compat_sig = if bk != raw_bk.as_str() {
+                        alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
+                    } else {
+                        raw_compat_sig
+                    };
+                    let pid = if let Some(&id) = fhir_src_map.get(source_id) {
+                        id
+                    } else if let Some(&id) = fallback_src_cache.get(source_id) {
+                        id
+                    } else {
+                        let p = normalize_payer_parent_key(Some(source_id), None, None);
+                        let id = intern_parent_shared(&interner_lock, p);
+                        fallback_src_cache.insert(source_id.to_owned(), id);
+                        id
+                    };
+                    let base_bldg_hash = xxh3_64(bk.as_bytes());
+                    let compat_sig_id = sig_cache.intern(&effective_compat_sig);
+                    let office_key = street_office_key(cols[5], "street", false);
+                    let sh = (npi as usize) % args.shards;
+                    write_payer_rec(
+                        local_bufs.buffer_mut(sh),
+                        PayerRec {
+                            npi,
+                            channel: b'f',
+                            parent_id: pid,
+                            base_bldg_hash,
+                            bldg_hash: base_bldg_hash,
+                            compat_sig_id,
+                            office_key,
+                        },
+                    )?;
+                    local_bufs.maybe_flush(sh, &payer_pool)?;
+                    acc.accepted += 1;
+                    if npi % args.sample_mod == 0 {
+                        acc.sample_bldg
+                            .entry(base_bldg_hash)
+                            .or_insert_with(|| bk.to_owned());
+                        acc.sample_fhir.entry(npi).or_default().push((
+                            base_bldg_hash,
+                            compat_sig_id,
+                            pid,
+                        ));
+                    }
+                    Ok(())
+                })?;
+                local_bufs.flush_all(&payer_pool)?;
+                Ok(acc)
+            })
+            .collect();
+
+        for acc in fhir_accs? {
+            total_fhir_rows_in += acc.total_in;
+            fhir_rows_accepted += acc.accepted;
+            fhir_rows_excluded_mailbox += acc.mailbox;
+            fhir_rows_excluded_stale_source += acc.stale;
+            fhir_rows_skipped += acc.skipped;
+            merge_sample_bldg_keys(&mut sample_bldg_keys, acc.sample_bldg);
+            for (npi, rows) in acc.sample_fhir {
+                sample_fhir_raw.entry(npi).or_default().extend(rows);
             }
         }
         eprintln!(
@@ -1512,142 +1629,176 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Expected MRF TSV (8 or 9 cols):
     // 0:npi, 1:first_line, 2:second_line, 3:postal_code, 4:address_key,
     // 5:issuer_id, 6:issuer_name, 7:source_url, 8:premise_key (optional)
-    if let Some(ref mrf_path) = args.mrf {
-        let mut r = BufReader::with_capacity(1024 * 1024, File::open(mrf_path)?);
-        let mut line = String::with_capacity(256);
-        let mut mrf_key_cache: HashMap<u64, (String, String, String, u16)> = HashMap::new();
-        loop {
-            line.clear();
-            if r.read_line(&mut line)? == 0 {
-                break;
-            }
-            if line.ends_with('\n') {
-                line.pop();
-            }
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                continue;
-            }
-            total_mrf_rows_in += 1;
-            let (cols, col_count) = split_tsv_fixed::<9>(&line);
-            if col_count < 8 {
-                mrf_rows_skipped += 1;
-                continue;
-            }
-            let Some(npi) = pg_field_fast(cols[0]).and_then(|s| s.parse::<u64>().ok()) else {
-                mrf_rows_skipped += 1;
-                continue;
-            };
-            let first_line = pg_unescape_cow(cols[1]);
-            let second_line = pg_unescape_cow(cols[2]);
-            if is_mailbox_lines(first_line.as_deref(), second_line.as_deref()) {
-                mrf_rows_excluded_mailbox += 1;
-                continue;
-            }
-            let postal_code = pg_unescape_cow(cols[3]);
-            let fallback = (col_count >= 9)
-                .then(|| pg_field_fast(cols[8]))
-                .flatten()
-                .or_else(|| pg_field_fast(cols[4]));
-            let (Some(raw_bk), raw_compat_sig) = normalize_building_key_and_compat_with_line2(
-                first_line.as_deref(),
-                second_line.as_deref(),
-                postal_code.as_deref(),
-                fallback,
-            ) else {
-                mrf_rows_skipped += 1;
-                continue;
-            };
-            let bk = aliases.key(npi, &raw_bk);
-            let effective_compat_sig = if bk != raw_bk.as_str() {
-                alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
-            } else {
-                raw_compat_sig
-            };
-            let raw_issuer_id = cols[5];
-            let raw_issuer_name = cols[6];
-            let raw_source_url = cols[7];
-            let raw_hash = hash_mrf_raw_key(raw_issuer_id, raw_issuer_name, raw_source_url);
-            let pid = if let Some((k0, k1, k2, id)) = mrf_key_cache.get(&raw_hash)
-                && k0 == raw_issuer_id
-                && k1 == raw_issuer_name
-                && k2 == raw_source_url
-            {
-                *id
-            } else {
-                let issuer_id = pg_field_fast(raw_issuer_id).unwrap_or("");
-                let issuer_name = pg_unescape_cow(raw_issuer_name);
-                let issuer_name_str = issuer_name.as_deref().unwrap_or("");
-                let source_url = pg_unescape_cow(raw_source_url);
-                let source_url_str = source_url.as_deref().unwrap_or("");
-                let (reg_company, reg_group) = issuer_parents
-                    .get(issuer_id)
-                    .map(|(c, g)| (c.as_str(), g.as_str()))
-                    .unwrap_or(("", ""));
-                let effective_org = if !issuer_name_str.is_empty()
-                    && !issuer_name_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    issuer_name_str
-                } else if !reg_company.is_empty() {
-                    reg_company
-                } else if !issuer_name_str.is_empty() {
-                    issuer_name_str
-                } else {
-                    issuer_id
+    if !args.mrf.is_empty() {
+        let mrf_chunks = plan_tsv_chunks(
+            &args.mrf,
+            target_ingest_chunks,
+            MIN_PARALLEL_INGEST_CHUNK_BYTES,
+        )?;
+
+        struct MrfChunkAcc {
+            total_in: u64,
+            accepted: u64,
+            mailbox: u64,
+            skipped: u64,
+            sample_mrf: HashMap<u64, Vec<(u64, u32, u16)>>,
+            sample_bldg: HashMap<u64, String>,
+        }
+
+        let mrf_accs: Result<Vec<MrfChunkAcc>, io::Error> = mrf_chunks
+            .par_iter()
+            .map(|chunk| {
+                let mut local_bufs = LocalShardBuffers::new(args.shards, LOCAL_SHARD_FLUSH_BYTES);
+                let mut sig_cache = LocalCompatSigCache::new(&compat_interner_lock);
+                let mut mrf_key_cache: HashMap<u64, (String, String, String, u16)> = HashMap::new();
+                let mut acc = MrfChunkAcc {
+                    total_in: 0,
+                    accepted: 0,
+                    mailbox: 0,
+                    skipped: 0,
+                    sample_mrf: HashMap::new(),
+                    sample_bldg: HashMap::new(),
                 };
-                let effective_group = if !reg_group.is_empty() {
-                    Some(reg_group)
-                } else if !reg_company.is_empty() {
-                    Some(reg_company)
-                } else {
-                    None
-                };
-                let p = normalize_payer_parent_key(
-                    Some(effective_org),
-                    Some(source_url_str),
-                    effective_group,
-                );
-                let id = interner.intern(p);
-                if mrf_key_cache.len() < 65_536 {
-                    mrf_key_cache.insert(
-                        raw_hash,
-                        (
-                            raw_issuer_id.to_owned(),
-                            raw_issuer_name.to_owned(),
-                            raw_source_url.to_owned(),
-                            id,
-                        ),
-                    );
-                }
-                id
-            };
-            let base_bldg_hash = xxh3_64(bk.as_bytes());
-            let compat_sig_id = compat_interner.intern(&effective_compat_sig);
-            let office_key = street_office_key(cols[4], "street", false);
-            let sh = (npi as usize) % args.shards;
-            write_payer_rec(
-                &mut payer_writers[sh],
-                PayerRec {
-                    npi,
-                    channel: b'm',
-                    parent_id: pid,
-                    base_bldg_hash,
-                    bldg_hash: base_bldg_hash,
-                    compat_sig_id,
-                    office_key,
-                },
-            )?;
-            mrf_rows_accepted += 1;
-            if npi % args.sample_mod == 0 {
-                sample_bldg_keys
-                    .entry(base_bldg_hash)
-                    .or_insert_with(|| bk.to_owned());
-                sample_mrf_raw
-                    .entry(npi)
-                    .or_default()
-                    .push((base_bldg_hash, compat_sig_id, pid));
+                for_each_tsv_line(chunk, |line| {
+                    acc.total_in += 1;
+                    let (cols, col_count) = split_tsv_fixed::<9>(line);
+                    if col_count < 8 {
+                        acc.skipped += 1;
+                        return Ok(());
+                    }
+                    let Some(npi) = pg_field_fast(cols[0]).and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        acc.skipped += 1;
+                        return Ok(());
+                    };
+                    let first_line = pg_unescape_cow(cols[1]);
+                    let second_line = pg_unescape_cow(cols[2]);
+                    if is_mailbox_lines(first_line.as_deref(), second_line.as_deref()) {
+                        acc.mailbox += 1;
+                        return Ok(());
+                    }
+                    let postal_code = pg_unescape_cow(cols[3]);
+                    let fallback = (col_count >= 9)
+                        .then(|| pg_field_fast(cols[8]))
+                        .flatten()
+                        .or_else(|| pg_field_fast(cols[4]));
+                    let (Some(raw_bk), raw_compat_sig) =
+                        normalize_building_key_and_compat_with_line2(
+                            first_line.as_deref(),
+                            second_line.as_deref(),
+                            postal_code.as_deref(),
+                            fallback,
+                        )
+                    else {
+                        acc.skipped += 1;
+                        return Ok(());
+                    };
+                    let bk = aliases.key(npi, &raw_bk);
+                    let effective_compat_sig = if bk != raw_bk.as_str() {
+                        alias_normalize_compat_sig(&raw_compat_sig, &raw_bk, bk)
+                    } else {
+                        raw_compat_sig
+                    };
+                    let raw_issuer_id = cols[5];
+                    let raw_issuer_name = cols[6];
+                    let raw_source_url = cols[7];
+                    let raw_hash = hash_mrf_raw_key(raw_issuer_id, raw_issuer_name, raw_source_url);
+                    let pid = if let Some((k0, k1, k2, id)) = mrf_key_cache.get(&raw_hash)
+                        && k0 == raw_issuer_id
+                        && k1 == raw_issuer_name
+                        && k2 == raw_source_url
+                    {
+                        *id
+                    } else {
+                        let issuer_id = pg_field_fast(raw_issuer_id).unwrap_or("");
+                        let issuer_name = pg_unescape_cow(raw_issuer_name);
+                        let issuer_name_str = issuer_name.as_deref().unwrap_or("");
+                        let source_url = pg_unescape_cow(raw_source_url);
+                        let source_url_str = source_url.as_deref().unwrap_or("");
+                        let (reg_company, reg_group) = issuer_parents
+                            .get(issuer_id)
+                            .map(|(c, g)| (c.as_str(), g.as_str()))
+                            .unwrap_or(("", ""));
+                        let effective_org = if !issuer_name_str.is_empty()
+                            && !issuer_name_str.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            issuer_name_str
+                        } else if !reg_company.is_empty() {
+                            reg_company
+                        } else if !issuer_name_str.is_empty() {
+                            issuer_name_str
+                        } else {
+                            issuer_id
+                        };
+                        let effective_group = if !reg_group.is_empty() {
+                            Some(reg_group)
+                        } else if !reg_company.is_empty() {
+                            Some(reg_company)
+                        } else {
+                            None
+                        };
+                        let p = normalize_payer_parent_key(
+                            Some(effective_org),
+                            Some(source_url_str),
+                            effective_group,
+                        );
+                        let id = intern_parent_shared(&interner_lock, p);
+                        if mrf_key_cache.len() < 65_536 {
+                            mrf_key_cache.insert(
+                                raw_hash,
+                                (
+                                    raw_issuer_id.to_owned(),
+                                    raw_issuer_name.to_owned(),
+                                    raw_source_url.to_owned(),
+                                    id,
+                                ),
+                            );
+                        }
+                        id
+                    };
+                    let base_bldg_hash = xxh3_64(bk.as_bytes());
+                    let compat_sig_id = sig_cache.intern(&effective_compat_sig);
+                    let office_key = street_office_key(cols[4], "street", false);
+                    let sh = (npi as usize) % args.shards;
+                    write_payer_rec(
+                        local_bufs.buffer_mut(sh),
+                        PayerRec {
+                            npi,
+                            channel: b'm',
+                            parent_id: pid,
+                            base_bldg_hash,
+                            bldg_hash: base_bldg_hash,
+                            compat_sig_id,
+                            office_key,
+                        },
+                    )?;
+                    local_bufs.maybe_flush(sh, &payer_pool)?;
+                    acc.accepted += 1;
+                    if npi % args.sample_mod == 0 {
+                        acc.sample_bldg
+                            .entry(base_bldg_hash)
+                            .or_insert_with(|| bk.to_owned());
+                        acc.sample_mrf.entry(npi).or_default().push((
+                            base_bldg_hash,
+                            compat_sig_id,
+                            pid,
+                        ));
+                    }
+                    Ok(())
+                })?;
+                local_bufs.flush_all(&payer_pool)?;
+                Ok(acc)
+            })
+            .collect();
+
+        for acc in mrf_accs? {
+            total_mrf_rows_in += acc.total_in;
+            mrf_rows_accepted += acc.accepted;
+            mrf_rows_excluded_mailbox += acc.mailbox;
+            mrf_rows_skipped += acc.skipped;
+            merge_sample_bldg_keys(&mut sample_bldg_keys, acc.sample_bldg);
+            for (npi, rows) in acc.sample_mrf {
+                sample_mrf_raw.entry(npi).or_default().extend(rows);
             }
         }
         eprintln!(
@@ -1657,13 +1808,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             mrf_rows_accepted,
             mrf_rows_excluded_mailbox,
             mrf_rows_skipped,
-            interner.names.len()
+            interner_lock.read().unwrap().names.len()
         );
     }
-    for w in &mut payer_writers {
-        w.flush()?;
+    payer_pool.flush_all()?;
+    let compat_interner = compat_interner_lock.into_inner().unwrap();
+    let mut interner = interner_lock.into_inner().unwrap();
+    let parent_remap = interner.canonicalize_alphabetical();
+    for rows in sample_fhir_raw.values_mut() {
+        for r in rows.iter_mut() {
+            r.2 = parent_remap[r.2 as usize];
+        }
     }
-    drop(payer_writers);
+    for rows in sample_mrf_raw.values_mut() {
+        for r in rows.iter_mut() {
+            r.2 = parent_remap[r.2 as usize];
+        }
+    }
 
     // 2b. Resolve site-compatibility splits on the calibration sample before clone/EM fitting.
     let (sample_anchors, mut sample_fhir, mut sample_mrf) = resolve_sample_sites(
@@ -1780,11 +1941,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
-    let mut em_samples: Vec<EmNpiSample> = Vec::with_capacity(sample_anchors.len());
-    for (npi, bmap) in &sample_anchors {
+    let mut anchor_npis: Vec<u64> = sample_anchors.keys().copied().collect();
+    anchor_npis.sort_unstable();
+    let mut em_samples: Vec<EmNpiSample> = Vec::with_capacity(anchor_npis.len());
+    for npi in anchor_npis {
+        let bmap = &sample_anchors[&npi];
         let mut f_cnt: HashMap<u16, u32> = HashMap::new();
         let mut f_by_b: HashMap<u64, Vec<u16>> = HashMap::new();
-        if let Some(fps) = sf_by_npi.get(npi) {
+        if let Some(fps) = sf_by_npi.get(&npi) {
             for &(bh, pid) in fps {
                 *f_cnt.entry(pid).or_insert(0) += 1;
                 f_by_b.entry(bh).or_default().push(pid);
@@ -1792,7 +1956,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut m_cnt: HashMap<u16, u32> = HashMap::new();
         let mut m_by_b: HashMap<u64, Vec<u16>> = HashMap::new();
-        if let Some(mps) = sm_by_npi.get(npi) {
+        if let Some(mps) = sm_by_npi.get(&npi) {
             for &(bh, pid) in mps {
                 if f_cnt.contains_key(&pid) {
                     continue; // NPI-level FHIR-overrides-MRF dedup
@@ -1803,13 +1967,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let has_doc_any = bmap.values().any(|m| m.has_doc);
         let has_pri_any = bmap.values().any(|m| m.has_pri);
+        let mut bldg_hashes: Vec<u64> = bmap.keys().copied().collect();
+        bldg_hashes.sort_unstable();
         let mut bldgs = Vec::new();
-        for (&bh, meta) in bmap {
-            let fp = f_by_b.remove(&bh).unwrap_or_default();
-            let mp = m_by_b.remove(&bh).unwrap_or_default();
+        for bh in bldg_hashes {
+            let meta = bmap[&bh];
+            let mut fp = f_by_b.remove(&bh).unwrap_or_default();
+            let mut mp = m_by_b.remove(&bh).unwrap_or_default();
             if !meta.has_doc && !meta.has_pri && fp.is_empty() && mp.is_empty() {
                 continue;
             }
+            fp.sort_unstable();
+            mp.sort_unstable();
             bldgs.push(EmBuildingSample {
                 has_doc: meta.has_doc,
                 has_pri: meta.has_pri,
@@ -1818,11 +1987,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
         if !bldgs.is_empty() {
+            let mut fhir_counts: Vec<(u16, u32)> = f_cnt.into_iter().collect();
+            fhir_counts.sort_unstable();
+            let mut mrf_only_counts: Vec<(u16, u32)> = m_cnt.into_iter().collect();
+            mrf_only_counts.sort_unstable();
             em_samples.push(EmNpiSample {
                 has_doc_any,
                 has_pri_any,
-                fhir_counts: f_cnt.into_iter().collect(),
-                mrf_only_counts: m_cnt.into_iter().collect(),
+                fhir_counts,
+                mrf_only_counts,
                 buildings: bldgs,
             });
         }
@@ -1850,11 +2023,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(sm_by_npi);
     drop(em_samples);
 
-    // 4. Score all K shards in parallel via Rayon and stream merged outputs safely.
-    let scores_file = Mutex::new(BufWriter::with_capacity(
-        2 * 1024 * 1024,
-        File::create(&args.scores_out)?,
-    ));
+    // 4. Score all K shards in parallel via Rayon and stream outputs safely.
+    let scores_file = match args.scores_out {
+        Some(ref p) => Some(Mutex::new(BufWriter::with_capacity(
+            2 * 1024 * 1024,
+            File::create(p)?,
+        ))),
+        None => None,
+    };
+    if let Some(ref dir) = args.scores_shards_dir {
+        fs::create_dir_all(dir)?;
+    }
     let credits_file = match args.credits_out {
         Some(ref p) => Some(Mutex::new(BufWriter::with_capacity(
             2 * 1024 * 1024,
@@ -1881,8 +2060,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     credit_rows: 0,
                 });
             }
+            let mut shard_scores_writer = match args.scores_shards_dir {
+                Some(ref dir) => Some(BufWriter::with_capacity(
+                    1024 * 1024,
+                    File::create(dir.join(format!("scores_{sh:03}.tsv")))?,
+                )),
+                None => None,
+            };
             let mut prows = read_payer_shard(&shard_path(&args.work_dir, "payer", sh))?;
             for p in &mut prows {
+                p.parent_id = parent_remap[p.parent_id as usize];
                 if p.channel == b'f' {
                     if let Some(&c) = clone_map_f.get(&p.parent_id) {
                         p.parent_id = c;
@@ -1895,11 +2082,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 a.npi
                     .cmp(&b.npi)
                     .then_with(|| a.base_bldg_hash.cmp(&b.base_bldg_hash))
+                    .then_with(|| a.location_key.cmp(&b.location_key))
+                    .then_with(|| a.compat_sig_id.cmp(&b.compat_sig_id))
+                    .then_with(|| a.flags.cmp(&b.flags))
             });
             prows.sort_unstable_by(|a, b| {
                 a.npi
                     .cmp(&b.npi)
                     .then_with(|| a.base_bldg_hash.cmp(&b.base_bldg_hash))
+                    .then_with(|| a.channel.cmp(&b.channel))
+                    .then_with(|| a.parent_id.cmp(&b.parent_id))
+                    .then_with(|| a.compat_sig_id.cmp(&b.compat_sig_id))
+                    .then_with(|| a.office_key.cmp(&b.office_key))
             });
 
             let mut out_scores = Vec::<u8>::with_capacity(1024 * 1024);
@@ -1930,7 +2124,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Resolve site-compatibility splits before grouping, fanout, and exact-office support.
                 resolve_npi_sites(npi_stage, npi_payer, &compat_interner);
-                npi_stage.sort_unstable_by_key(|a| a.bldg_hash);
+                npi_stage.sort_unstable_by(|a, b| {
+                    a.bldg_hash
+                        .cmp(&b.bldg_hash)
+                        .then_with(|| a.location_key.cmp(&b.location_key))
+                });
                 npi_payer.sort_unstable_by(|a, b| {
                     a.channel
                         .cmp(&b.channel)
@@ -2123,7 +2321,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     HashMap::with_capacity(fhir_nlocs.len() + mrf_nlocs.len());
                 let mut active_payers: Vec<ActivePayerInfo> =
                     Vec::with_capacity(fhir_nlocs.len() + mrf_nlocs.len());
-                for &pid in fhir_nlocs.keys() {
+                let mut sorted_fhir_pids: Vec<u16> = fhir_nlocs.keys().copied().collect();
+                sorted_fhir_pids.sort_unstable();
+                for pid in sorted_fhir_pids {
                     let rel = em.fhir.get(&pid).copied().unwrap_or(default_fhir_rel);
                     let idx = active_payers.len();
                     active_payer_idx.insert((b'f', pid), idx);
@@ -2136,7 +2336,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         positive_count: 0,
                     });
                 }
-                for &pid in mrf_nlocs.keys() {
+                let mut sorted_mrf_pids: Vec<u16> = mrf_nlocs.keys().copied().collect();
+                sorted_mrf_pids.sort_unstable();
+                for pid in sorted_mrf_pids {
                     let rel = em.mrf.get(&pid).copied().unwrap_or(default_mrf_rel);
                     let idx = active_payers.len();
                     active_payer_idx.insert((b'm', pid), idx);
@@ -2688,8 +2890,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 if out_scores.len() >= 1024 * 1024 {
-                    let mut guard = scores_file.lock().unwrap();
-                    guard.write_all(&out_scores)?;
+                    if let Some(ref mut w) = shard_scores_writer {
+                        w.write_all(&out_scores)?;
+                    } else if let Some(ref sf) = scores_file {
+                        let mut guard = sf.lock().unwrap();
+                        guard.write_all(&out_scores)?;
+                    }
                     out_scores.clear();
                 }
                 if let Some(ref cf) = credits_file
@@ -2702,8 +2908,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if !out_scores.is_empty() {
-                let mut guard = scores_file.lock().unwrap();
-                guard.write_all(&out_scores)?;
+                if let Some(ref mut w) = shard_scores_writer {
+                    w.write_all(&out_scores)?;
+                } else if let Some(ref sf) = scores_file {
+                    let mut guard = sf.lock().unwrap();
+                    guard.write_all(&out_scores)?;
+                }
+            }
+            if let Some(mut w) = shard_scores_writer {
+                w.flush()?;
             }
             if let Some(ref cf) = credits_file
                 && !out_credits.is_empty()
@@ -2720,7 +2933,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let aggs = shard_results?;
-    scores_file.into_inner().unwrap().flush()?;
+    if let Some(sf) = scores_file {
+        sf.into_inner().unwrap().flush()?;
+    }
     if let Some(cf) = credits_file {
         cf.into_inner().unwrap().flush()?;
     }

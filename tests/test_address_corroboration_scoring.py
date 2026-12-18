@@ -596,7 +596,8 @@ def test_scores_from_a_scorer_built_for_another_formula_are_refused():
         "exit 1",
         "echo 1",
         "printf 'address-corroboration/5\\n'",
-        "printf 'address-corroboration/6\\nextra\\n'",
+        "printf 'address-corroboration/6\\n'",
+        "printf 'address-corroboration/7\\nextra\\n'",
     ],
 )
 async def test_incompatible_scorer_refused_before_export(tmp_path, monkeypatch, reply):

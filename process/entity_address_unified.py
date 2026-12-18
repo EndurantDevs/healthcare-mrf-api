@@ -40,6 +40,7 @@ from process import entity_address_candidate_preparation as candidate_preparatio
 from process import entity_address_cutover_blockers as cutover_blockers
 from process import entity_address_geo_rewrite as geo_rewrite
 from process import entity_address_partial_projection as partial_projection
+from process import entity_address_post_stage_fast as post_stage_fast
 from process import entity_address_preparation_admission as preparation_admission
 from process import entity_address_prepared_doctors as prepared_doctors
 from process import entity_address_result_generation as result_generation
@@ -4809,51 +4810,16 @@ async def _validate_raw_alias_integrity(
     run_id: str | None = None,
 ) -> None:
     """Fail when an active alias no longer matches enriched raw identity."""
-    shard_ranges = checksum_ranges or [(None, None)]
-    started = time.monotonic()
-    progress = _AliasIntegrityProgress(
-        run_id=run_id,
-        total=len(shard_ranges),
-        started=started,
-    )
-    computed_address_key = _address_key_expr(
+    await post_stage_fast.validate_raw_alias_integrity(
+        importlib.import_module(__name__),
         db_schema,
-        is_address_canon_available,
-        address_source="raw.address_source",
-        table_alias="raw",
+        raw_table,
+        is_address_canon_available=is_address_canon_available,
+        checksum_ranges=checksum_ranges,
+        concurrency=concurrency,
+        context=context,
+        run_id=run_id,
     )
-    await _report_raw_alias_integrity_progress(progress, is_completed=False)
-    semaphore = asyncio.Semaphore(max(1, min(int(concurrency), len(shard_ranges))))
-    shard_outcomes = await address_batches.gather(
-        *(
-            _raw_alias_integrity_violation_for_range(
-                db_schema,
-                raw_table,
-                computed_address_key,
-                checksum_range,
-                semaphore,
-                progress,
-                is_address_canon_available=is_address_canon_available,
-            )
-            for checksum_range in shard_ranges
-        ),
-        return_exceptions=True,
-    )
-    violation = _first_raw_alias_integrity_violation(shard_outcomes)
-    if context is not None:
-        _record_phase_timing(
-            context,
-            "entity-address-unified validating aliases",
-            time.monotonic() - started,
-            None,
-        )
-    if violation:
-        raise RuntimeError(
-            "entity-address-unified alias integrity violation: "
-            f"kind={violation.violation_kind} "
-            f"source={violation.source_address_key} "
-            f"target={violation.target_address_key}"
-        )
 
 
 def _available_archive_fields_sql() -> str:
@@ -5210,6 +5176,7 @@ def _materialize_geo_assurance_sql(
     *,
     force: bool = False,
     dependency_bindings=None,
+    order_by_ctid: bool = False,
 ) -> str:
     """Collect the finalized stage rows whose exact evidence or spatial coherence changed.
 
@@ -5229,6 +5196,7 @@ def _materialize_geo_assurance_sql(
     evidence_ctes_sql = geo_projection.projection_evidence_ctes_sql(
         db_schema, stage_table, dependency_bindings=dependency_bindings
     )
+    order_sql = " ORDER BY stage_ctid" if order_by_ctid else ""
     return f"""
     CREATE TEMPORARY TABLE {GEO_ASSURANCE_CHANGES_TABLE} AS
     WITH {targets_cte_sql},{evidence_ctes_sql}
@@ -5247,7 +5215,7 @@ def _materialize_geo_assurance_sql(
             stored_evidence_source_id, stored_identity_coherent, stored_point_coherent, stored_assurance_version
            ) IS DISTINCT FROM (
             geo_evidence_source_id, geo_identity_coherent, geo_point_coherent, {geo_projection.GEO_ASSURANCE_VERSION}
-           ) ORDER BY stage_ctid;
+           ){order_sql};
     """
 
 
@@ -5288,7 +5256,8 @@ async def _apply_geo_assurance_projection(
 
     # The evidence CTEs have no statistics; one misread row count would pick a quadratic nested loop.
     await db.status("SET LOCAL enable_nestloop = off;")
-    await db.status(_materialize_geo_assurance_sql(db_schema, stage_table, **options))
+    order_options = {"order_by_ctid": True} if rewrite else {}
+    await db.status(_materialize_geo_assurance_sql(db_schema, stage_table, **order_options, **options))
     await db.status("SET LOCAL enable_nestloop TO DEFAULT;")
     projected_table = stage_table
     changed_rows = None
@@ -5397,6 +5366,16 @@ async def _materialize_geo_assurance(
     return projected_rows
 
 
+def _record_geo_projection_context(context: dict | None, *, changed_rows: int, is_direct_logged: bool) -> None:
+    if context is None:
+        return
+    context["geo_assurance_changed_rows"] = changed_rows
+    if is_direct_logged:
+        context["geo_assurance_direct_logged"] = True
+    else:
+        context.pop("geo_assurance_direct_logged", None)
+
+
 async def _project_geo_assurance_transaction(
     db_schema: str,
     stage_table: str,
@@ -5407,53 +5386,56 @@ async def _project_geo_assurance_transaction(
     context: dict | None = None,
 ) -> tuple[int, int, int, bool]:
     """Project and validate one source-stable stage; only its publisher records authority."""
-
     named_bindings = prepared_doctors._named_prepared_geo_bindings(db_schema, dependency_bindings)
     if named_bindings is not None and record_candidate and candidate_preparation.current() is not None:
         raise RuntimeError("entity_address_named_geo_global_state_unsupported")
-    if named_bindings is not None:
-        dependency_bindings = named_bindings
-    elif dependency_bindings is not None:
-        dependency_bindings = geo_projection.validate_projection_dependency_bindings(db_schema, dependency_bindings)
-    binding_options = {} if dependency_bindings is None else {"dependency_bindings": dependency_bindings}
-    async with preparation_admission.native_transaction():
-        await _apply_entity_address_transaction_settings()
-        await prepared_doctors._lock_geo_projection_inputs(db_schema, dependency_bindings, named_bindings)
-        # Named input metadata does not establish current semantic freshness.
-        should_force_projection = True
-        rewrite = (
-            record_candidate and not force and await _can_rewrite_locked_geo_stage(db_schema, stage_table, context)
+    dependency_bindings = (
+        named_bindings
+        if named_bindings is not None
+        else (
+            geo_projection.validate_projection_dependency_bindings(db_schema, dependency_bindings)
+            if dependency_bindings is not None
+            else None
         )
-        changed_rows, projected_table = await _apply_geo_assurance_projection(
-            db_schema, stage_table, rewrite=rewrite, force=should_force_projection, **binding_options
-        )
-        projected_rows = int(
-            await preparation_admission.read_scalar(db, f"SELECT COUNT(*) FROM {db_schema}.{projected_table};") or 0
-        )
-        invalid_rows = await _validate_geo_assurance_projection(db_schema, projected_table)
-        if projected_table != stage_table:
-            if projected_rows != changed_rows:
-                raise RuntimeError("Geo assurance replacement row count changed")
-            await geo_rewrite.replace_stage(db, db_schema, stage_table, projected_table)
-        candidate_sql = prepared_doctors._geo_assurance_candidate_receipt_sql(
-            db_schema, stage_table, projected_rows, binding_options, record_candidate=record_candidate
-        )
-        candidate_geo_version = await preparation_admission.read_scalar(db, candidate_sql)
-        if candidate_geo_version is None:
-            raise RuntimeError("geo assurance stage disappeared before receipt")
-    if context is not None:
-        context["geo_assurance_changed_rows"] = changed_rows
-        # A forced snapshot restore persists this context and accepts only durable fields.
-        if projected_table != stage_table:
-            context["geo_assurance_direct_logged"] = True
-        else:
-            context.pop("geo_assurance_direct_logged", None)
-    return (
-        projected_rows,
-        invalid_rows,
-        int(candidate_geo_version),
-        should_force_projection,
     )
+    binding_options = {} if dependency_bindings is None else {"dependency_bindings": dependency_bindings}
+    native_mod = importlib.import_module(__name__)
+    can_parallel_geo = post_stage_fast._can_use_fast_post_stage(native_mod)
+    geo_cleanup = geo_rewrite.ParallelGeoRewriteCleanup()
+    try:
+        async with preparation_admission.native_transaction():
+            await _apply_entity_address_transaction_settings()
+            await prepared_doctors._lock_geo_projection_inputs(db_schema, dependency_bindings, named_bindings)
+            rewrite = (
+                record_candidate and not force and await _can_rewrite_locked_geo_stage(db_schema, stage_table, context)
+            )
+            req = geo_rewrite.GeoProjectionRequest(
+                db_schema, stage_table, rewrite, can_parallel_geo, True, binding_options, dependency_bindings
+            )
+            (
+                changed_rows,
+                projected_rows,
+                invalid_rows,
+                projected_table,
+                used_parallel,
+            ) = await geo_rewrite.execute_geo_projection_or_parallel(native_mod, req, geo_cleanup)
+            if projected_table != stage_table:
+                if projected_rows != changed_rows:
+                    raise RuntimeError("Geo assurance replacement row count changed")
+                await geo_rewrite.replace_stage(db, db_schema, stage_table, projected_table)
+            candidate_sql = prepared_doctors._geo_assurance_candidate_receipt_sql(
+                db_schema, stage_table, projected_rows, binding_options, record_candidate=record_candidate
+            )
+            candidate_geo_version = await preparation_admission.read_scalar(db, candidate_sql)
+            if candidate_geo_version is None:
+                raise RuntimeError("geo assurance stage disappeared before receipt")
+            if used_parallel:
+                await db.status("SET LOCAL synchronous_commit = on;")
+        geo_cleanup.is_committed = True
+    finally:
+        await geo_rewrite.cleanup_parallel_geo_rewrite(db, db_schema, geo_cleanup)
+    _record_geo_projection_context(context, changed_rows=changed_rows, is_direct_logged=projected_table != stage_table)
+    return projected_rows, invalid_rows, int(candidate_geo_version), True
 
 
 async def _apply_entity_address_transaction_settings() -> None:
@@ -5650,14 +5632,12 @@ async def _inherit_archive_coordinates(
     table_name: str,
     *,
     coordinate_scope_table: str | None = None,
+    execute: Callable[[str, str, str | None], Awaitable[dict[str, int]]] | None = None,
 ) -> dict[str, int]:
+    if execute is not None:
+        return await execute(db_schema, table_name, coordinate_scope_table)
     rows = await preparation_admission.read_all(
-        db,
-        _inherit_archive_coordinates_sql(
-            db_schema,
-            table_name,
-            coordinate_scope_table=coordinate_scope_table,
-        ),
+        db, _inherit_archive_coordinates_sql(db_schema, table_name, coordinate_scope_table=coordinate_scope_table)
     )
     if not rows:
         return {"inherited_rows": 0, "ambiguous_rows": 0}
@@ -5704,15 +5684,16 @@ def _entity_address_provider_npi_expr(row_alias: str | None = None) -> str:
 
 def _same_provider_field_aggregate(column_name: str, sql_type: str = "varchar") -> str:
     return (
-        f"(ARRAY_AGG({column_name} ORDER BY ({column_name} IS NULL), "
-        f"source_count DESC, updated_at DESC NULLS LAST, location_key))[1]::{sql_type} AS {column_name}"
+        f"(ARRAY_AGG({column_name} ORDER BY source_count DESC, updated_at DESC NULLS LAST, location_key) "
+        f"FILTER (WHERE {column_name} IS NOT NULL))[1]::{sql_type} AS {column_name}"
     )
 
 
 def _same_provider_coordinate_aggregate(column_name: str) -> str:
+    order_clause = "ORDER BY source_count DESC, updated_at DESC NULLS LAST, location_key"
     return (
-        f"(ARRAY_AGG({column_name} ORDER BY ((lat IS NULL) OR (long IS NULL)), "
-        f"source_count DESC, updated_at DESC NULLS LAST, location_key))[1]::numeric AS {column_name}"
+        f"COALESCE((ARRAY_AGG({column_name} {order_clause}) FILTER (WHERE lat IS NOT NULL AND long IS NOT NULL))[1], "
+        f"(ARRAY_AGG({column_name} {order_clause}))[1])::numeric AS {column_name}"
     )
 
 
@@ -12721,89 +12702,91 @@ async def publish_entity_address_unified_generation(
         and not is_partial_provider_directory_refresh
         and _should_defer_publish_validation()
     )
-    if await _has_table(db_schema, "address_archive_v2"):
-        archive_coordinate_same_key_backfill_rows = await _run_sql_phase(
-            _backfill_archive_coordinates_sql(
+    async with post_stage_fast.post_build_coordinate_scope(
+        importlib.import_module(__name__),
+        db_schema,
+        stage_cls.__tablename__,
+        coordinate_scope_table=coordinate_scope_table,
+    ) as post_build_exec:
+        if await _has_table(db_schema, "address_archive_v2"):
+            archive_coordinate_same_key_backfill_rows = await _run_sql_phase(
+                _backfill_archive_coordinates_sql(
+                    db_schema, stage_cls.__tablename__, coordinate_scope_table=coordinate_scope_table or None
+                ),
+                context=context,
+                run_id=run_id,
+                phase="entity-address-unified backfilling archive coordinates",
+                unit="rows",
+                done=0,
+                total=1,
+                pct=96,
+                message="backfilling missing coordinates from address archive",
+                emit_start=True,
+                emit_done=True,
+                execute=post_build_exec.archive_backfill,
+            )
+            context["archive_coordinate_same_key_backfill_rows"] = int(archive_coordinate_same_key_backfill_rows or 0)
+            inheritance_phase = "entity-address-unified inheriting exact legacy archive coordinates"
+            inheritance_started = time.monotonic()
+            inheritance_metrics = await _inherit_archive_coordinates(
                 db_schema,
                 stage_cls.__tablename__,
                 coordinate_scope_table=coordinate_scope_table or None,
+                execute=post_build_exec.inherit_archive,
+            )
+            _record_phase_timing(
+                context,
+                inheritance_phase,
+                time.monotonic() - inheritance_started,
+                inheritance_metrics["inherited_rows"],
+            )
+            context["archive_coordinate_inherited_rows"] = inheritance_metrics["inherited_rows"]
+            context["archive_coordinate_ambiguous_rows"] = inheritance_metrics["ambiguous_rows"]
+            context["archive_coordinate_backfill_rows"] = (
+                context["archive_coordinate_same_key_backfill_rows"] + context["archive_coordinate_inherited_rows"]
+            )
+            logger.info(
+                "EntityAddressUnified exact legacy coordinate inheritance: inherited=%d ambiguous=%d",
+                context["archive_coordinate_inherited_rows"],
+                context["archive_coordinate_ambiguous_rows"],
+            )
+        else:
+            context["archive_coordinate_backfill_rows"] = context["archive_coordinate_same_key_backfill_rows"] = 0
+            context["archive_coordinate_inherited_rows"] = context["archive_coordinate_ambiguous_rows"] = 0
+        same_provider_address_backfill_rows = await _run_sql_phase(
+            _backfill_same_provider_address_fields_sql(
+                db_schema, stage_cls.__tablename__, coordinate_scope_table=coordinate_scope_table or None
             ),
             context=context,
             run_id=run_id,
-            phase="entity-address-unified backfilling archive coordinates",
+            phase="entity-address-unified backfilling same-provider address fields",
             unit="rows",
             done=0,
             total=1,
             pct=96,
-            message="backfilling missing coordinates from address archive",
+            message="backfilling missing contact and coordinates across same-provider addresses",
             emit_start=True,
             emit_done=True,
+            execute=post_build_exec.same_provider_backfill,
         )
-        context["archive_coordinate_same_key_backfill_rows"] = int(archive_coordinate_same_key_backfill_rows or 0)
-        inheritance_phase = "entity-address-unified inheriting exact legacy archive coordinates"
-        inheritance_started = time.monotonic()
-        inheritance_metrics = await _inherit_archive_coordinates(
-            db_schema,
-            stage_cls.__tablename__,
-            coordinate_scope_table=coordinate_scope_table or None,
+        context["same_provider_address_backfill_rows"] = int(same_provider_address_backfill_rows or 0)
+        invalid_coordinate_clear_rows = await _run_sql_phase(
+            _clear_invalid_coordinates_sql(
+                db_schema, stage_cls.__tablename__, coordinate_scope_table=coordinate_scope_table or None
+            ),
+            context=context,
+            run_id=run_id,
+            phase="entity-address-unified clearing invalid coordinates",
+            unit="rows",
+            done=0,
+            total=1,
+            pct=97,
+            message="clearing invalid staged coordinates",
+            emit_start=True,
+            emit_done=True,
+            execute=post_build_exec.clear_invalid,
         )
-        _record_phase_timing(
-            context,
-            inheritance_phase,
-            time.monotonic() - inheritance_started,
-            inheritance_metrics["inherited_rows"],
-        )
-        context["archive_coordinate_inherited_rows"] = inheritance_metrics["inherited_rows"]
-        context["archive_coordinate_ambiguous_rows"] = inheritance_metrics["ambiguous_rows"]
-        context["archive_coordinate_backfill_rows"] = (
-            context["archive_coordinate_same_key_backfill_rows"] + context["archive_coordinate_inherited_rows"]
-        )
-        logger.info(
-            "EntityAddressUnified exact legacy coordinate inheritance: inherited=%d ambiguous=%d",
-            context["archive_coordinate_inherited_rows"],
-            context["archive_coordinate_ambiguous_rows"],
-        )
-    else:
-        context["archive_coordinate_backfill_rows"] = 0
-        context["archive_coordinate_same_key_backfill_rows"] = 0
-        context["archive_coordinate_inherited_rows"] = 0
-        context["archive_coordinate_ambiguous_rows"] = 0
-    same_provider_address_backfill_rows = await _run_sql_phase(
-        _backfill_same_provider_address_fields_sql(
-            db_schema,
-            stage_cls.__tablename__,
-            coordinate_scope_table=coordinate_scope_table or None,
-        ),
-        context=context,
-        run_id=run_id,
-        phase="entity-address-unified backfilling same-provider address fields",
-        unit="rows",
-        done=0,
-        total=1,
-        pct=96,
-        message="backfilling missing contact and coordinates across same-provider addresses",
-        emit_start=True,
-        emit_done=True,
-    )
-    context["same_provider_address_backfill_rows"] = int(same_provider_address_backfill_rows or 0)
-    invalid_coordinate_clear_rows = await _run_sql_phase(
-        _clear_invalid_coordinates_sql(
-            db_schema,
-            stage_cls.__tablename__,
-            coordinate_scope_table=coordinate_scope_table or None,
-        ),
-        context=context,
-        run_id=run_id,
-        phase="entity-address-unified clearing invalid coordinates",
-        unit="rows",
-        done=0,
-        total=1,
-        pct=97,
-        message="clearing invalid staged coordinates",
-        emit_start=True,
-        emit_done=True,
-    )
-    context["invalid_coordinate_clear_rows"] = int(invalid_coordinate_clear_rows or 0)
+        context["invalid_coordinate_clear_rows"] = int(invalid_coordinate_clear_rows or 0)
     context["geo_assurance_stage_index_drop_attempts"] = await _drop_stage_secondary_indexes(stage_cls, db_schema)
     context["stage_indexes_prepared"] = False
     context["geo_assurance_projected_rows"] = await _materialize_geo_assurance(

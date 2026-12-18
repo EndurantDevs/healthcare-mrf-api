@@ -3,6 +3,7 @@
 pub mod address_building_key;
 pub mod address_canon;
 pub mod address_corroboration;
+pub mod address_corroboration_parallel_io;
 pub mod address_corroboration_sites;
 pub mod address_corroboration_v10;
 pub mod address_corroboration_v8;

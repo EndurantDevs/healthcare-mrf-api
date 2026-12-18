@@ -1,0 +1,907 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Snapshot-synchronized parallel COPY export and zero-bloat score apply for Rust corroboration."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from db.models.entity_address_unified import has_supported_address_storage_columns
+from process import address_corroboration_scoring as scoring
+from process import entity_address_candidate_preparation as candidate_preparation
+from process import entity_address_ordinary_preparation as ordinary_preparation
+from process import entity_address_preparation_admission as preparation_admission
+from process.uhc_flex_practitioner_async_safety import drain_operation
+
+logger = logging.getLogger(__name__)
+
+_SNAPSHOT_ID_RE = re.compile(r"^[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+$")
+_COPY_COUNT_RE = re.compile(r"^COPY\s+(\d+)$")
+_INSERT_COUNT_RE = re.compile(r"^INSERT\s+\d+\s+(\d+)$")
+
+_SCORE_COLUMNS = (
+    "location_key",
+    "building_key",
+    "distinct_payer_count",
+    "distinct_fhir_payer_count",
+    "distinct_mrf_only_payer_count",
+    "fhir_payer_credit",
+    "mrf_only_payer_credit",
+    "is_hospital_facility",
+    "min_payer_npi_location_count",
+    "global_logit",
+    "confidence_score",
+    "confidence_tier",
+    "payer_positive_logits",
+)
+_SCORED_UPDATE_COLUMN_SET = frozenset(_SCORE_COLUMNS[1:])
+_DEFAULT_EXPORT_MIN_PAGES = 8_192
+_DEFAULT_MAX_EXPORT_WORKERS = 8
+_DEFAULT_MAX_APPLY_WORKERS = 8
+_LARGE_SCORE_LOAD_MIN_PAGES = 8_192
+_WORKER_LOCK_TIMEOUT = "30s"
+
+
+@dataclass(frozen=True)
+class CorroborationExportManifest:
+    """Exported TSV file paths and exact PostgreSQL COPY row counts per stream."""
+
+    stage_paths: tuple[Path, ...]
+    fhir_paths: tuple[Path, ...]
+    fhir_sources_path: Path | None
+    mrf_paths: tuple[Path, ...]
+    issuer_parents_path: Path | None
+    hospitals_path: Path | None
+    aliases_path: Path
+    stage_rows: int
+    fhir_rows: int | None
+    mrf_rows: int | None
+
+
+@dataclass(frozen=True)
+class _ExportJob:
+    stream_name: str
+    output_path: Path
+    query: str
+    force_hash_join: bool = False
+
+
+@dataclass(frozen=True)
+class _CoordinatorPrecompute:
+    issuer_max_years: tuple[tuple[Any, int], ...] | None
+    issuer_id_sql_type: str
+    superseded_sources: tuple[tuple[str, str, Any], ...] | None
+
+
+@dataclass(frozen=True)
+class _ShardedJobContext:
+    db_schema: str
+    stage_table: str
+    config: Any
+    overlay_config: scoring.FhirOverlayExportConfig
+    precompute: _CoordinatorPrecompute
+    temp_dir: Path
+
+
+def parse_copy_count(status: Any) -> int:
+    """Extract row count from PostgreSQL ``COPY <n>`` status text."""
+    matched = _COPY_COUNT_RE.match(str(status or "").strip())
+    if matched is None:
+        raise RuntimeError(f"Unexpected PostgreSQL COPY status: {status!r}")
+    return int(matched.group(1))
+
+
+def parse_insert_count(status: Any) -> int:
+    """Extract row count from PostgreSQL ``INSERT 0 <n>`` status text."""
+    matched = _INSERT_COUNT_RE.match(str(status or "").strip())
+    if matched is None:
+        raise RuntimeError(f"Unexpected PostgreSQL INSERT status: {status!r}")
+    return int(matched.group(1))
+
+
+def ctid_page_ranges(total_pages: int, shard_count: int) -> list[tuple[int | None, int | None]]:
+    """Build exhaustive, disjoint half-open page intervals with an open-ended last shard."""
+    clamped_shards = max(1, min(int(shard_count), max(1, int(total_pages))))
+    if clamped_shards <= 1 or total_pages <= 1:
+        return [(None, None)]
+    step = (total_pages + clamped_shards - 1) // clamped_shards
+    bounds: list[tuple[int | None, int | None]] = []
+    page_cursor = 0
+    while page_cursor < total_pages:
+        next_page = page_cursor + step
+        start_bound = None if page_cursor == 0 else page_cursor
+        end_bound = None if next_page >= total_pages else next_page
+        bounds.append((start_bound, end_bound))
+        if end_bound is None:
+            break
+        page_cursor = next_page
+    return bounds
+
+
+def ctid_predicate_sql(alias: str, start_page: int | None, end_page: int | None) -> str | None:
+    """Build one half-open ``ctid`` range predicate on ``alias``."""
+    scoring._validate_identifier(alias, "alias")
+    clauses: list[str] = []
+    if start_page is not None:
+        clauses.append(f"{alias}.ctid >= '({int(start_page)},0)'::tid")
+    if end_page is not None:
+        clauses.append(f"{alias}.ctid < '({int(end_page)},0)'::tid")
+    return " AND ".join(clauses) if clauses else None
+
+
+def compact_score_select_sql(stage_columns: Sequence[str], *, stage_alias: str = "t", score_alias: str = "s") -> str:
+    """Project compact stage columns using explicit match guards so scored NULLs are preserved."""
+    scoring._validate_identifier(stage_alias, "stage_alias")
+    scoring._validate_identifier(score_alias, "score_alias")
+    projections: list[str] = []
+    for col_name in stage_columns:
+        scoring._validate_identifier(col_name, "column")
+        if col_name in _SCORED_UPDATE_COLUMN_SET:
+            projections.append(
+                f"CASE WHEN {score_alias}.location_key IS NOT NULL "
+                f'THEN {score_alias}."{col_name}" ELSE {stage_alias}."{col_name}" END AS "{col_name}"'
+            )
+        else:
+            projections.append(f'{stage_alias}."{col_name}"')
+    return ", ".join(projections)
+
+
+def _pool_total_capacity(database: Any) -> int | None:
+    engine = getattr(database, "engine", None)
+    pool = getattr(engine, "pool", None) if engine is not None else None
+    if pool is None or not callable(getattr(pool, "size", None)):
+        return None
+    base_size = int(pool.size())
+    max_overflow = getattr(pool, "_max_overflow", 0)
+    if isinstance(max_overflow, int) and max_overflow >= 0:
+        return base_size + max_overflow
+    return 16
+
+
+def _pool_worker_budget(database: Any, requested: int) -> int:
+    total_capacity = _pool_total_capacity(database)
+    if total_capacity is None:
+        return max(1, requested)
+    if total_capacity <= 1:
+        return 0
+    return min(max(1, requested), total_capacity - 1)
+
+
+def _available_pool_connections(database: Any) -> int:
+    total_capacity = _pool_total_capacity(database)
+    if total_capacity is None:
+        return 8
+    pool = database.engine.pool
+    checked_out = int(pool.checkedout()) if callable(getattr(pool, "checkedout", None)) else 0
+    return max(0, total_capacity - checked_out)
+
+
+def _can_use_parallel_pool(database: Any) -> bool:
+    return (
+        preparation_admission._ADMISSION.get() is None
+        and candidate_preparation.current() is None
+        and ordinary_preparation.current() is None
+        and getattr(database, "_transaction_binding", lambda: None)() is None
+        and getattr(database, "_reader_binding", lambda: None)() is None
+        and getattr(database, "engine", None) is not None
+        and callable(getattr(database, "acquire_driver", None))
+    )
+
+
+async def _heap_page_count(raw_conn: Any, db_schema: str, table_name: str) -> int:
+    relation_info = await raw_conn.fetchrow(
+        """
+        SELECT c.relkind::text AS relkind,
+               CASE WHEN c.relkind = 'r'
+                    THEN GREATEST(0, pg_relation_size(c.oid) / current_setting('block_size')::bigint)
+                    ELSE 0 END AS pages
+          FROM pg_catalog.pg_class AS c
+          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relname = $2
+        """,
+        db_schema,
+        table_name,
+    )
+    if not relation_info or relation_info["relkind"] != "r":
+        return 0
+    return int(relation_info["pages"] or 0)
+
+
+async def _has_mrf_issuer_year_btree_index(raw_conn: Any, db_schema: str) -> bool:
+    return bool(
+        await raw_conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_index AS ix
+                  JOIN pg_catalog.pg_class AS tbl ON tbl.oid = ix.indrelid
+                  JOIN pg_catalog.pg_namespace AS ns ON ns.oid = tbl.relnamespace
+                  JOIN pg_catalog.pg_class AS idx ON idx.oid = ix.indexrelid
+                  JOIN pg_catalog.pg_am AS am ON am.oid = idx.relam
+                  JOIN pg_catalog.pg_attribute AS a0
+                    ON a0.attrelid = tbl.oid AND a0.attnum = ix.indkey[0]
+                  JOIN pg_catalog.pg_attribute AS a1
+                    ON a1.attrelid = tbl.oid AND a1.attnum = ix.indkey[1]
+                 WHERE ns.nspname = $1
+                   AND tbl.relname = 'mrf_address_evidence'
+                   AND am.amname = 'btree'
+                   AND ix.indisvalid IS TRUE
+                   AND ix.indisready IS TRUE
+                   AND ix.indpred IS NULL
+                   AND ix.indnkeyatts >= 2
+                   AND a0.attname = 'issuer_id'
+                   AND a1.attname = 'year'
+                   AND (ix.indoption[0] & 3) = 0
+                   AND (ix.indoption[1] & 3) = 0
+            )
+            """,
+            db_schema,
+        )
+    )
+
+
+async def _column_sql_type(raw_conn: Any, db_schema: str, table_name: str, column_name: str) -> str:
+    resolved = await raw_conn.fetchval(
+        """
+        SELECT format_type(a.atttypid, a.atttypmod)
+          FROM pg_catalog.pg_attribute AS a
+          JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3
+           AND a.attnum > 0 AND NOT a.attisdropped
+        """,
+        db_schema,
+        table_name,
+        column_name,
+    )
+    return str(resolved or "integer")
+
+
+async def _precompute_coordinator_metadata(
+    raw_conn: Any,
+    db_schema: str,
+    config: Any,
+    overlay_config: scoring.FhirOverlayExportConfig,
+) -> _CoordinatorPrecompute:
+    issuer_max_years: tuple[tuple[Any, int], ...] | None = None
+    issuer_id_sql_type = "integer"
+    if config.has_mrf_evidence and config.has_mrf_year:
+        issuer_id_sql_type = await _column_sql_type(raw_conn, db_schema, "mrf_address_evidence", "issuer_id")
+        use_skip_scan = await _has_mrf_issuer_year_btree_index(raw_conn, db_schema)
+        year_query = (
+            scoring.mrf_max_year_skip_scan_sql(db_schema)
+            if use_skip_scan
+            else scoring.mrf_issuer_max_year_grouped_sql(db_schema)
+        )
+        year_records = await raw_conn.fetch(year_query)
+        issuer_max_years = tuple((rec[0], int(rec[1])) for rec in year_records)
+
+    superseded_sources: tuple[tuple[str, str, Any], ...] | None = None
+    if config.has_overlay and config.has_source:
+        sup_query = scoring.superseded_sources_query_sql(db_schema, overlay_config)
+        if sup_query is not None:
+            sup_records = await raw_conn.fetch(sup_query)
+            superseded_sources = tuple((str(rec[0]), str(rec[1]), rec[2]) for rec in sup_records)
+
+    return _CoordinatorPrecompute(
+        issuer_max_years=issuer_max_years,
+        issuer_id_sql_type=issuer_id_sql_type,
+        superseded_sources=superseded_sources,
+    )
+
+
+def _export_lock_relations(db_schema: str, stage_table: str, config: Any) -> list[str]:
+    relations = {f'"{db_schema}"."{stage_table}"'}
+    if config.has_overlay:
+        relations.add(f'"{db_schema}"."{config.overlay_table}"')
+        if config.has_source:
+            relations.add(f'"{db_schema}".provider_directory_source')
+        if config.has_dataset:
+            relations.add(f'"{db_schema}".provider_directory_endpoint_dataset')
+    if config.has_mrf_evidence:
+        relations.add(f'"{db_schema}".mrf_address_evidence')
+        if config.has_registry:
+            for reg_table in (
+                "registry_issuer_company_assertion",
+                "company_registry",
+                "registry_company_group_assertion",
+                "company_group_registry",
+            ):
+                relations.add(f'"{db_schema}".{reg_table}')
+    if config.archive_table:
+        relations.add(f'"{db_schema}"."{config.archive_table}"')
+    if config.has_hospital:
+        relations.add(f'"{db_schema}".provider_enrollment_hospital')
+    if config.has_npi_registry_dates:
+        relations.add(f'"{db_schema}".npi')
+    if "address_alias_v1" in str(getattr(config, "alias_query", "") or ""):
+        relations.add(f'"{db_schema}".address_alias_v1')
+    return sorted(relations)
+
+
+def _append_stage_export_jobs(
+    ctx: _ShardedJobContext,
+    page_ranges: Sequence[tuple[int | None, int | None]],
+    jobs: list[_ExportJob],
+) -> tuple[Path, ...]:
+    stage_paths: list[Path] = []
+    for idx, (start_p, end_p) in enumerate(page_ranges):
+        out_path = ctx.temp_dir / (f"stage_{idx:02d}.tsv" if len(page_ranges) > 1 else "stage.tsv")
+        stage_paths.append(out_path)
+        jobs.append(
+            _ExportJob(
+                "stage",
+                out_path,
+                scoring.copy_stage_export_sql(
+                    ctx.db_schema,
+                    ctx.stage_table,
+                    affected_group_table=ctx.config.affected_group_table,
+                    has_entity_subtype_column=ctx.config.has_entity_subtype,
+                    has_second_line_column=ctx.config.has_stage_second_line,
+                    has_npi_registry_dates=ctx.config.has_npi_registry_dates,
+                    ctid_predicate=ctid_predicate_sql("t", start_p, end_p),
+                ),
+                force_hash_join=ctx.config.affected_group_table is None,
+            )
+        )
+    return tuple(stage_paths)
+
+
+def _append_fhir_export_jobs(
+    ctx: _ShardedJobContext,
+    page_ranges: Sequence[tuple[int | None, int | None]],
+    jobs: list[_ExportJob],
+) -> tuple[Path | None, tuple[Path, ...]]:
+    if not ctx.config.has_overlay:
+        return None, ()
+    fhir_sources_path: Path | None = None
+    if ctx.config.has_source:
+        fhir_sources_path = ctx.temp_dir / "fhir_sources.tsv"
+        jobs.append(
+            _ExportJob(
+                "fhir_sources",
+                fhir_sources_path,
+                scoring.copy_fhir_sources_export_sql(
+                    ctx.db_schema,
+                    has_dataset_table=ctx.config.has_dataset,
+                    has_eligible_column=ctx.config.has_eligible_column,
+                    named_dataset_headers=ctx.config.named_dataset_headers,
+                ),
+            )
+        )
+    fhir_paths: list[Path] = []
+    for idx, (start_p, end_p) in enumerate(page_ranges):
+        out_path = ctx.temp_dir / (f"fhir_{idx:02d}.tsv" if len(page_ranges) > 1 else "fhir.tsv")
+        fhir_paths.append(out_path)
+        part_cfg = scoring.FhirOverlayExportConfig(
+            has_dataset_table=ctx.overlay_config.has_dataset_table,
+            has_source_table=ctx.overlay_config.has_source_table,
+            has_overlay_premise_key=ctx.overlay_config.has_overlay_premise_key,
+            affected_group_table=ctx.overlay_config.affected_group_table,
+            overlay_table=ctx.overlay_config.overlay_table,
+            has_overlay_published_at=ctx.overlay_config.has_overlay_published_at,
+            has_dataset_acquisition_root=ctx.overlay_config.has_dataset_acquisition_root,
+            has_second_line_column=ctx.overlay_config.has_second_line_column,
+            named_dataset_headers=ctx.overlay_config.named_dataset_headers,
+            ctid_predicate=ctid_predicate_sql("overlay", start_p, end_p),
+            precomputed_superseded_sources=ctx.precompute.superseded_sources,
+        )
+        jobs.append(_ExportJob("fhir", out_path, scoring.fhir_overlay_export_sql(ctx.db_schema, part_cfg)))
+    return fhir_sources_path, tuple(fhir_paths)
+
+
+def _append_mrf_export_jobs(
+    ctx: _ShardedJobContext,
+    page_ranges: Sequence[tuple[int | None, int | None]],
+    jobs: list[_ExportJob],
+) -> tuple[Path | None, tuple[Path, ...]]:
+    if not ctx.config.has_mrf_evidence:
+        return None, ()
+    issuer_parents_path: Path | None = None
+    if ctx.config.has_registry:
+        issuer_parents_path = ctx.temp_dir / "issuer_parents.tsv"
+        jobs.append(
+            _ExportJob("issuer_parents", issuer_parents_path, scoring.copy_issuer_parents_export_sql(ctx.db_schema))
+        )
+    mrf_paths: list[Path] = []
+    for idx, (start_p, end_p) in enumerate(page_ranges):
+        out_path = ctx.temp_dir / (f"mrf_{idx:02d}.tsv" if len(page_ranges) > 1 else "mrf.tsv")
+        mrf_paths.append(out_path)
+        jobs.append(
+            _ExportJob(
+                "mrf",
+                out_path,
+                scoring.copy_mrf_evidence_export_sql(
+                    ctx.db_schema,
+                    has_year_column=ctx.config.has_mrf_year,
+                    affected_group_table=ctx.config.affected_group_table,
+                    archive_table=ctx.config.archive_table,
+                    has_second_line_column=ctx.config.has_mrf_second_line,
+                    ctid_predicate=ctid_predicate_sql("m", start_p, end_p),
+                    precomputed_issuer_max_years=ctx.precompute.issuer_max_years,
+                    issuer_id_sql_type=ctx.precompute.issuer_id_sql_type,
+                ),
+                force_hash_join=ctx.config.affected_group_table is None,
+            )
+        )
+    return issuer_parents_path, tuple(mrf_paths)
+
+
+def _build_sharded_jobs(
+    ctx: _ShardedJobContext,
+    ranges_by_stream: dict[str, list[tuple[int | None, int | None]]],
+) -> tuple[list[_ExportJob], CorroborationExportManifest]:
+    """Assemble per-stream COPY export jobs and their corresponding manifest paths."""
+    aliases_path = ctx.temp_dir / "aliases.tsv"
+    jobs: list[_ExportJob] = [_ExportJob("aliases", aliases_path, ctx.config.alias_query)]
+    stage_paths = _append_stage_export_jobs(ctx, ranges_by_stream["stage"], jobs)
+    fhir_sources_path, fhir_paths = _append_fhir_export_jobs(ctx, ranges_by_stream["fhir"], jobs)
+    issuer_parents_path, mrf_paths = _append_mrf_export_jobs(ctx, ranges_by_stream["mrf"], jobs)
+    hospitals_path: Path | None = None
+    if ctx.config.has_hospital:
+        hospitals_path = ctx.temp_dir / "hospitals.tsv"
+        hosp_l2 = "address_line_2" if ctx.config.has_hospital_second_line else "NULL::text"
+        jobs.append(
+            _ExportJob(
+                "hospitals",
+                hospitals_path,
+                f"SELECT address_line_1, {hosp_l2}, zip_code FROM {ctx.db_schema}.provider_enrollment_hospital "
+                "WHERE NULLIF(BTRIM(COALESCE(address_line_1, '')), '') IS NOT NULL",
+            )
+        )
+    manifest = CorroborationExportManifest(
+        stage_paths=stage_paths,
+        fhir_paths=fhir_paths,
+        fhir_sources_path=fhir_sources_path,
+        mrf_paths=mrf_paths,
+        issuer_parents_path=issuer_parents_path,
+        hospitals_path=hospitals_path,
+        aliases_path=aliases_path,
+        stage_rows=0,
+        fhir_rows=0 if ctx.config.has_overlay else None,
+        mrf_rows=0 if ctx.config.has_mrf_evidence else None,
+    )
+    return jobs, manifest
+
+
+async def _run_export_job(raw_conn: Any, job: _ExportJob) -> tuple[str, int]:
+    if job.force_hash_join:
+        await raw_conn.execute("SET LOCAL enable_mergejoin = off")
+        await raw_conn.execute("SET LOCAL enable_nestloop = off")
+    status = await raw_conn.copy_from_query(job.query, output=str(job.output_path), format="text")
+    if job.force_hash_join:
+        await raw_conn.execute("SET LOCAL enable_mergejoin TO DEFAULT")
+        await raw_conn.execute("SET LOCAL enable_nestloop TO DEFAULT")
+    return job.stream_name, parse_copy_count(status)
+
+
+async def _run_snapshot_export_worker(
+    database: Any,
+    semaphore: asyncio.Semaphore,
+    snapshot_id: str,
+    job: _ExportJob,
+) -> tuple[str, int]:
+    async with semaphore:
+        async with database.acquire_driver() as worker_conn:
+            async with worker_conn.transaction(isolation="repeatable_read", readonly=True):
+                await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
+                await worker_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
+                await worker_conn.execute("SET LOCAL TIME ZONE 'UTC'")
+                await worker_conn.execute("SET LOCAL work_mem = '512MB'")
+                await worker_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                return await _run_export_job(worker_conn, job)
+
+
+def _finalize_manifest_counts(
+    manifest: CorroborationExportManifest,
+    counts: Sequence[tuple[str, int]],
+) -> CorroborationExportManifest:
+    by_stream: dict[str, int] = {}
+    for stream_name, copied_rows in counts:
+        by_stream[stream_name] = by_stream.get(stream_name, 0) + copied_rows
+    return CorroborationExportManifest(
+        stage_paths=manifest.stage_paths,
+        fhir_paths=manifest.fhir_paths,
+        fhir_sources_path=manifest.fhir_sources_path,
+        mrf_paths=manifest.mrf_paths,
+        issuer_parents_path=manifest.issuer_parents_path,
+        hospitals_path=manifest.hospitals_path,
+        aliases_path=manifest.aliases_path,
+        stage_rows=by_stream.get("stage", 0),
+        fhir_rows=by_stream.get("fhir", 0) if manifest.fhir_rows is not None else None,
+        mrf_rows=by_stream.get("mrf", 0) if manifest.mrf_rows is not None else None,
+    )
+
+
+async def _compute_export_shard_ranges(
+    coord_conn: Any,
+    db_schema: str,
+    stage_table: str,
+    config: Any,
+    *,
+    min_pages: int,
+    worker_budget: int,
+) -> dict[str, list[tuple[int | None, int | None]]]:
+    ranges_by_stream: dict[str, list[tuple[int | None, int | None]]] = {
+        "stage": [(None, None)],
+        "fhir": [(None, None)],
+        "mrf": [(None, None)],
+    }
+    stage_pages = await _heap_page_count(coord_conn, db_schema, stage_table)
+    if stage_pages >= min_pages:
+        ranges_by_stream["stage"] = ctid_page_ranges(stage_pages, min(4, worker_budget))
+    if config.has_overlay:
+        fhir_pages = await _heap_page_count(coord_conn, db_schema, config.overlay_table)
+        if fhir_pages >= min_pages:
+            ranges_by_stream["fhir"] = ctid_page_ranges(fhir_pages, min(4, worker_budget))
+    if config.has_mrf_evidence:
+        mrf_pages = await _heap_page_count(coord_conn, db_schema, "mrf_address_evidence")
+        if mrf_pages >= min_pages:
+            ranges_by_stream["mrf"] = ctid_page_ranges(mrf_pages, min(6, worker_budget))
+    return ranges_by_stream
+
+
+async def export_corroboration_inputs_fast(
+    database: Any,
+    db_schema: str,
+    stage_table: str,
+    config: Any,
+    overlay_config: scoring.FhirOverlayExportConfig,
+    temp_dir: Path,
+) -> CorroborationExportManifest:
+    """Export all corroboration TSV inputs under one MVCC snapshot, sharding giant heaps in parallel."""
+    requested_workers = max(
+        1, min(16, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", str(_DEFAULT_MAX_EXPORT_WORKERS))))
+    )
+    min_pages = max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", str(_DEFAULT_EXPORT_MIN_PAGES))))
+    worker_budget = _pool_worker_budget(database, requested_workers)
+    use_parallel = config.affected_group_table is None and _can_use_parallel_pool(database) and worker_budget >= 2
+
+    async with database.acquire_driver() as coord_conn:
+        async with coord_conn.transaction(isolation="repeatable_read", readonly=True):
+            await coord_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
+            await coord_conn.execute("SET LOCAL TIME ZONE 'UTC'")
+            await coord_conn.execute("SET LOCAL work_mem = '512MB'")
+            if use_parallel:
+                lock_sql = ", ".join(_export_lock_relations(db_schema, stage_table, config))
+                await coord_conn.execute(f"LOCK TABLE {lock_sql} IN ACCESS SHARE MODE")
+            precompute = await _precompute_coordinator_metadata(coord_conn, db_schema, config, overlay_config)
+            job_ctx = _ShardedJobContext(db_schema, stage_table, config, overlay_config, precompute, temp_dir)
+            if not use_parallel:
+                default_ranges_by_stream = {"stage": [(None, None)], "fhir": [(None, None)], "mrf": [(None, None)]}
+                jobs, manifest = _build_sharded_jobs(job_ctx, default_ranges_by_stream)
+                counts = [await _run_export_job(coord_conn, job) for job in jobs]
+                return _finalize_manifest_counts(manifest, counts)
+            snapshot_id = str(await coord_conn.fetchval("SELECT pg_export_snapshot()") or "")
+            if not _SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+                raise RuntimeError(f"Invalid PostgreSQL exported snapshot identifier: {snapshot_id!r}")
+            ranges_by_stream = await _compute_export_shard_ranges(
+                coord_conn, db_schema, stage_table, config, min_pages=min_pages, worker_budget=worker_budget
+            )
+            jobs, manifest = _build_sharded_jobs(job_ctx, ranges_by_stream)
+            semaphore = asyncio.Semaphore(worker_budget)
+            async with asyncio.TaskGroup() as group:
+                tasks = [
+                    group.create_task(_run_snapshot_export_worker(database, semaphore, snapshot_id, job))
+                    for job in jobs
+                ]
+            return _finalize_manifest_counts(manifest, [task.result() for task in tasks])
+
+
+async def _stage_rewrite_columns(raw_conn: Any, db_schema: str, stage_table: str) -> tuple[str, ...] | None:
+    meta = await raw_conn.fetchrow(
+        """
+        SELECT c.relpersistence::text AS persistence,
+               (SELECT count(*) FROM pg_catalog.pg_indexes
+                 WHERE schemaname = $1 AND tablename = $2) AS idx_count,
+               (SELECT array_agg(column_name::text ORDER BY ordinal_position)
+                  FROM information_schema.columns
+                 WHERE table_schema = $1 AND table_name = $2) AS col_names
+          FROM pg_catalog.pg_class AS c
+          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relname = $2
+        """,
+        db_schema,
+        stage_table,
+    )
+    if not meta or meta["persistence"] != "u" or int(meta["idx_count"] or 0) != 1:
+        return None
+    col_names = tuple(meta["col_names"] or ())
+    if not has_supported_address_storage_columns(col_names):
+        return None
+    return col_names
+
+
+async def _copy_score_file_worker(
+    database: Any,
+    semaphore: asyncio.Semaphore,
+    db_schema: str,
+    load_table: str,
+    score_path: Path,
+) -> int:
+    async with semaphore:
+        async with database.acquire_driver() as worker_conn:
+            async with worker_conn.transaction():
+                await worker_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
+                await worker_conn.execute("SET LOCAL synchronous_commit = off")
+                status = await worker_conn.copy_to_table(
+                    load_table,
+                    schema_name=db_schema,
+                    columns=_SCORE_COLUMNS,
+                    source=str(score_path),
+                    format="text",
+                )
+                return parse_copy_count(status)
+
+
+async def _insert_compact_score_chunk(
+    database: Any,
+    semaphore: asyncio.Semaphore,
+    insert_sql: str,
+    *,
+    is_large_load: bool,
+) -> int:
+    async with semaphore:
+        async with database.acquire_driver() as worker_conn:
+            async with worker_conn.transaction():
+                await worker_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
+                await worker_conn.execute("SET LOCAL synchronous_commit = off")
+                await worker_conn.execute("SET LOCAL work_mem = '512MB'")
+                await worker_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                await worker_conn.execute("SET LOCAL enable_mergejoin = off")
+                if is_large_load:
+                    await worker_conn.execute("SET LOCAL enable_hashjoin = off")
+                status = await worker_conn.execute(insert_sql)
+                return parse_insert_count(status)
+
+
+async def _drop_scratch_tables(database: Any, db_schema: str, tables: Sequence[str]) -> None:
+    if not tables:
+        return
+    async with database.acquire_driver() as cleanup_conn:
+        for table_name in tables:
+            await cleanup_conn.execute(f"DROP TABLE IF EXISTS {db_schema}.{table_name}")
+
+
+async def _load_and_index_score_table(
+    database: Any,
+    db_schema: str,
+    load_table: str,
+    score_files: Sequence[Path],
+    *,
+    expected_rows: int,
+    worker_budget: int,
+    created_tables: list[str],
+) -> int:
+    async with database.acquire_driver() as setup_conn:
+        await setup_conn.execute(
+            scoring.prepare_score_load_table_sql(db_schema, load_table, unlogged=True).rstrip().rstrip(";")
+            + " WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false);"
+        )
+        created_tables.append(load_table)
+    copy_sem = asyncio.Semaphore(worker_budget)
+    async with asyncio.TaskGroup() as copy_group:
+        copy_tasks = [
+            copy_group.create_task(_copy_score_file_worker(database, copy_sem, db_schema, load_table, score_path))
+            for score_path in score_files
+        ]
+    copied_total = sum(task.result() for task in copy_tasks)
+    if copied_total != expected_rows:
+        raise RuntimeError(f"Corroboration score count differs: expected {expected_rows}, received COPY {copied_total}")
+    async with database.acquire_driver() as index_conn:
+        async with index_conn.transaction():
+            await index_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
+            await index_conn.execute("SET LOCAL maintenance_work_mem = '4GB'")
+            await index_conn.execute("SET LOCAL max_parallel_maintenance_workers = 4")
+            await index_conn.execute(f"CREATE UNIQUE INDEX ON {db_schema}.{load_table} (location_key)")
+            await index_conn.execute(f"ANALYZE {db_schema}.{load_table}")
+            return await _heap_page_count(index_conn, db_schema, load_table)
+
+
+@dataclass(frozen=True)
+class _ScoreRewriteTables:
+    db_schema: str
+    stage_table: str
+    load_table: str
+    compact_table: str
+    stage_columns: tuple[str, ...]
+
+
+async def _copy_stage_into_compact(
+    database: Any,
+    coord_conn: Any,
+    tables: _ScoreRewriteTables,
+    *,
+    worker_budget: int,
+    is_large_load: bool,
+) -> int:
+    await coord_conn.execute("SET LOCAL max_parallel_workers_per_gather = 8")
+    await coord_conn.execute("SET LOCAL jit = off")
+    stage_rows = int(await coord_conn.fetchval(f"SELECT COUNT(*) FROM {tables.db_schema}.{tables.stage_table}") or 0)
+    stage_pages = await _heap_page_count(coord_conn, tables.db_schema, tables.stage_table)
+    ranges = ctid_page_ranges(stage_pages, worker_budget)
+    select_sql = compact_score_select_sql(tables.stage_columns)
+    insert_sem = asyncio.Semaphore(worker_budget)
+    async with asyncio.TaskGroup() as insert_group:
+        insert_tasks = []
+        for start_p, end_p in ranges:
+            pred = ctid_predicate_sql("t", start_p, end_p)
+            where_sql = f" WHERE {pred}" if pred else ""
+            stmt = (
+                f"INSERT INTO {tables.db_schema}.{tables.compact_table} "
+                f"SELECT {select_sql} "
+                f"FROM {tables.db_schema}.{tables.stage_table} AS t "
+                f"LEFT JOIN {tables.db_schema}.{tables.load_table} AS s ON s.location_key = t.location_key"
+                f"{where_sql}"
+            )
+            insert_tasks.append(
+                insert_group.create_task(
+                    _insert_compact_score_chunk(database, insert_sem, stmt, is_large_load=is_large_load)
+                )
+            )
+    inserted_total = sum(task.result() for task in insert_tasks)
+    if inserted_total != stage_rows:
+        raise RuntimeError(
+            f"Compact corroboration rewrite row count differs: expected {stage_rows}, inserted {inserted_total}"
+        )
+    return stage_rows
+
+
+async def _finalize_and_swap_compact_score_stage(coord_conn: Any, tables: _ScoreRewriteTables) -> None:
+    await coord_conn.execute("SET LOCAL maintenance_work_mem = '4GB'")
+    await coord_conn.execute("SET LOCAL max_parallel_maintenance_workers = 4")
+    await coord_conn.execute(f"ALTER TABLE {tables.db_schema}.{tables.compact_table} ADD PRIMARY KEY (location_key)")
+    await coord_conn.execute(f"ANALYZE {tables.db_schema}.{tables.compact_table}")
+    await coord_conn.execute("SET LOCAL work_mem = '512MB'")
+    await coord_conn.execute("SET LOCAL enable_nestloop = off")
+    has_orphan_score = bool(
+        await coord_conn.fetchval(
+            f"SELECT EXISTS (SELECT 1 FROM {tables.db_schema}.{tables.load_table} AS s "
+            f"WHERE NOT EXISTS (SELECT 1 FROM {tables.db_schema}.{tables.compact_table} AS c "
+            "WHERE c.location_key = s.location_key))"
+        )
+    )
+    if has_orphan_score:
+        raise RuntimeError("Corroboration score apply found orphan location_key rows absent from stage.")
+    await coord_conn.execute(f"LOCK TABLE {tables.db_schema}.{tables.stage_table} IN ACCESS EXCLUSIVE MODE NOWAIT")
+    await coord_conn.execute(f"DROP TABLE {tables.db_schema}.{tables.stage_table} RESTRICT")
+    await coord_conn.execute(f"ALTER TABLE {tables.db_schema}.{tables.compact_table} RENAME TO {tables.stage_table}")
+
+
+async def _rewrite_fresh_stage_with_scores(
+    database: Any,
+    db_schema: str,
+    stage_table: str,
+    score_files: Sequence[Path],
+    stage_columns: tuple[str, ...],
+    *,
+    expected_rows: int,
+    worker_budget: int,
+) -> None:
+    """Replace an expendable unlogged stage with a zero-bloat copy merged with Rust scores."""
+    suffix = uuid4().hex[:12]
+    tables = _ScoreRewriteTables(db_schema, stage_table, f"cs_load_{suffix}", f"cs_cmp_{suffix}", stage_columns)
+    created_tables: list[str] = []
+    is_swapped = False
+    try:
+        load_pages = await _load_and_index_score_table(
+            database,
+            db_schema,
+            tables.load_table,
+            score_files,
+            expected_rows=expected_rows,
+            worker_budget=worker_budget,
+            created_tables=created_tables,
+        )
+        async with database.acquire_driver() as setup_conn:
+            await setup_conn.execute(
+                f"CREATE UNLOGGED TABLE {db_schema}.{tables.compact_table} "
+                f"(LIKE {db_schema}.{stage_table} INCLUDING ALL EXCLUDING INDEXES) "
+                "WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false);"
+            )
+            created_tables.append(tables.compact_table)
+        async with database.acquire_driver() as coord_conn:
+            async with coord_conn.transaction():
+                await coord_conn.execute(f"LOCK TABLE {db_schema}.{stage_table} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+                await _copy_stage_into_compact(
+                    database,
+                    coord_conn,
+                    tables,
+                    worker_budget=worker_budget,
+                    is_large_load=load_pages >= _LARGE_SCORE_LOAD_MIN_PAGES,
+                )
+                await _finalize_and_swap_compact_score_stage(coord_conn, tables)
+            is_swapped = True
+    finally:
+        cleanup_tables = [name for name in created_tables if not (is_swapped and name == tables.compact_table)]
+        await drain_operation(_drop_scratch_tables(database, db_schema, cleanup_tables), preserve_cancellation=True)
+
+
+async def _apply_scores_via_temp_update(
+    database: Any,
+    db_schema: str,
+    stage_table: str,
+    score_files: Sequence[Path],
+    *,
+    expected_rows: int,
+) -> None:
+    load_table = scoring.score_load_table_name(stage_table)
+    async with database.acquire_driver() as raw_conn:
+        async with raw_conn.transaction():
+            await raw_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
+            await raw_conn.execute("SET LOCAL synchronous_commit = off")
+            await raw_conn.execute("SET LOCAL work_mem = '512MB'")
+            await raw_conn.execute(scoring.prepare_score_load_table_sql("pg_temp", load_table))
+            copied_total = 0
+            for score_path in score_files:
+                status = await raw_conn.copy_to_table(
+                    load_table,
+                    schema_name="pg_temp",
+                    columns=_SCORE_COLUMNS,
+                    source=str(score_path),
+                    format="text",
+                )
+                copied_total += parse_copy_count(status)
+            if copied_total != expected_rows:
+                raise RuntimeError(
+                    f"Corroboration score count differs: expected {expected_rows}, received COPY {copied_total}"
+                )
+            await raw_conn.execute(f'ANALYZE pg_temp."{load_table}"')
+            has_logits_col = bool(
+                await raw_conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                          FROM information_schema.columns
+                         WHERE table_schema = $1
+                           AND table_name = $2
+                           AND column_name = 'payer_positive_logits'
+                    )
+                    """,
+                    db_schema,
+                    stage_table,
+                )
+            )
+            await raw_conn.execute(
+                scoring.apply_score_load_table_sql(
+                    db_schema, stage_table, load_table, load_schema="pg_temp", has_payer_logits_column=has_logits_col
+                )
+            )
+
+
+async def apply_scores_to_stage_fast(
+    database: Any,
+    db_schema: str,
+    stage_table: str,
+    score_files: Sequence[Path],
+    *,
+    expected_rows: int,
+    is_fresh_stage: bool = False,
+) -> None:
+    """Apply Rust corroboration score files via zero-bloat fresh-stage rewrite or tuned UPDATE."""
+    requested_workers = max(
+        1, min(16, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_APPLY_WORKERS", str(_DEFAULT_MAX_APPLY_WORKERS))))
+    )
+    worker_budget = _pool_worker_budget(database, requested_workers)
+    if is_fresh_stage and _can_use_parallel_pool(database) and worker_budget >= 2:
+        async with database.acquire_driver() as probe_conn:
+            stage_columns = await _stage_rewrite_columns(probe_conn, db_schema, stage_table)
+        if stage_columns is not None:
+            await _rewrite_fresh_stage_with_scores(
+                database,
+                db_schema,
+                stage_table,
+                score_files,
+                stage_columns,
+                expected_rows=expected_rows,
+                worker_budget=worker_budget,
+            )
+            return
+    await _apply_scores_via_temp_update(database, db_schema, stage_table, score_files, expected_rows=expected_rows)
