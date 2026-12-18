@@ -234,12 +234,16 @@ def _replay_display_and_matcher_functions(
 
 def _advance_alias_generation_if_present(bind, schema: str) -> None:
     """Bump alias generation across canonical ruleset transitions so stale unified rows fail freshness checks."""
-    has_state = bool(
+    state_literal = _reg_sql_literal(schema, "address_alias_state_v1")
+    has_state = bool(bind.exec_driver_sql(f"SELECT to_regclass({state_literal}) IS NOT NULL;").scalar())
+    if not has_state:
+        return
+    can_update = bool(
         bind.exec_driver_sql(
-            f"SELECT to_regclass({_reg_sql_literal(schema, 'address_alias_state_v1')}) IS NOT NULL;"
+            f"SELECT has_table_privilege(current_user, to_regclass({state_literal}), 'UPDATE');"
         ).scalar()
     )
-    if has_state:
+    if can_update:
         qschema = f'"{schema.replace(chr(34), chr(34) * 2)}"'
         bind.exec_driver_sql(
             f"UPDATE {qschema}.address_alias_state_v1 "
