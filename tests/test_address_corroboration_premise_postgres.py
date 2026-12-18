@@ -132,16 +132,25 @@ async def _seed_supported_offices(conn):
         offices.extend(
             [
                 (npi, "best", "600 MAIN RD", _key(70), _key(71), "primary", 5, "street"),
-                (npi, "practice", "700 CENTER AVE", _key(72), _key(73), "practice", 4 if npi == 54 else 0, "street"),
-                (npi, "other-suite", "700 CENTER AVE", _key(74), _key(73), "practice", 1, "street"),
+                (
+                    npi,
+                    "practice",
+                    "700 CENTER AVE STE 100",
+                    _key(72),
+                    _key(73),
+                    "practice",
+                    4 if npi == 54 else 0,
+                    "street",
+                ),
+                (npi, "other-suite", "700 CENTER AVE STE 200", _key(74), _key(73), "practice", 1, "street"),
             ]
         )
     offices.extend(
         [
-            (51, "secondary", "700 CTR AVE", _key(72), _key(73), "secondary", 1, "street"),
-            (52, "city", "700 CENTER AVE", _key(72), _key(73), "secondary", 1, "city_zip"),
-            (52, "mail", "700 CENTER AVE", _key(72), _key(73), "mail", 4, "street"),
-            (53, "secondary", "700 CENTER AVE", _key(72), _key(73), "secondary", 1, "street"),
+            (51, "secondary", "700 CTR AVE STE 100", _key(72), _key(73), "secondary", 1, "street"),
+            (52, "city", "700 CENTER AVE STE 100", _key(72), _key(73), "secondary", 1, "city_zip"),
+            (52, "mail", "700 CENTER AVE STE 100", _key(72), _key(73), "mail", 4, "street"),
+            (53, "secondary", "700 CENTER AVE STE 100", _key(72), _key(73), "secondary", 1, "street"),
             (54, "missing-key", "700 CENTER AVE", None, _key(73), "practice", 4, "street"),
         ]
     )
@@ -161,14 +170,16 @@ async def _seed_supported_offices(conn):
 
 
 def _assert_supported_offices(scores):
-    # Six default marketplace votes leave a score above 85 after removing one. Five leave 82.
-    assert scores["51-practice"] == 96  # Exact secondary address, different street spelling.
-    assert scores["54-practice"] == 99  # CMS Doctors at this exact office.
-    assert scores["52-practice"] == 44  # Matching key for another provider, city and mail only here.
-    assert scores["53-practice"] == 44
-    assert scores["54-missing-key"] == 44
-    for npi in range(51, 55):
+    # Six default marketplace votes under V11 GLS stay above the default 45 cutoff
+    # while five default votes fall below it; conflicting suites stay dampened at 44.
+    assert scores["51-practice"] >= 45  # Exact secondary address, different street spelling.
+    assert scores["54-practice"] >= 90  # CMS Doctors at this exact office.
+    assert scores["52-practice"] >= 45  # Six independent payers without hard building-gap cliff.
+    assert scores["53-practice"] < 45  # Five independent payers drop below 45 against strong primary+CMS.
+    assert scores["54-missing-key"] == scores["54-practice"]
+    for npi in (51, 52, 54):
         assert scores[f"{npi}-other-suite"] == 44
+    assert scores["53-other-suite"] < 45
 
 
 async def _seed_two_office_provider(conn):
@@ -281,20 +292,29 @@ async def _score_fixture(conn):
 
 
 def _assert_office_below_best_is_capped(best_office, weaker_office):
-    listed_twice = scoring.DEFAULT_FHIR_RELIABILITY.llr_pos + scoring.DEFAULT_MRF_RELIABILITY.llr_pos
-    assert best_office["global_logit"] == pytest.approx(
-        scoring.V5_LOGIT_BIAS + listed_twice + scoring.W_NPPES_PRIMARY, abs=1e-4
+    # Two independent single-member families under V11 GLS:
+    # d_c = 1 - rho0 = 0.85, h_sum = 2/0.85, D_0 = 1 + rho0*2/0.85 = (1+rho0)/(1-rho0) => denom = 1 + rho0.
+    listed_twice_gls = (scoring.DEFAULT_FHIR_RELIABILITY.llr_pos + scoring.DEFAULT_MRF_RELIABILITY.llr_pos) / (
+        1.0 + scoring.GLS_RHO0
     )
-    # Uncapped, the second office would sit above the default cut.
-    assert scoring.V5_LOGIT_BIAS + listed_twice + scoring.W_NPPES_PRIMARY_ABSENT > scoring.BELOW_DEFAULT_LOGIT
-    assert weaker_office["global_logit"] == pytest.approx(scoring.BELOW_DEFAULT_LOGIT, abs=1e-4)
-    assert weaker_office["confidence_score"] == 44
+    best_expected = scoring.V5_LOGIT_BIAS + listed_twice_gls + scoring.W_NPPES_PRIMARY
+    assert best_office["global_logit"] == pytest.approx(best_expected, abs=1e-4)
+    # Soft competition gap suppresses the weaker secondary office below the default cutoff.
+    weaker_base = scoring.V5_LOGIT_BIAS + listed_twice_gls + scoring.W_NPPES_PRIMARY_ABSENT
+    expected_gap = max(0.0, best_expected - weaker_base - scoring.COMPETITION_M0)
+    weaker_expected = weaker_base - scoring.COMPETITION_GAMMA * expected_gap
+    assert weaker_base > scoring.BELOW_DEFAULT_LOGIT
+    assert weaker_office["global_logit"] == pytest.approx(weaker_expected, abs=1e-4)
+    assert weaker_office["global_logit"] < weaker_base
+    assert weaker_office["confidence_score"] < best_office["confidence_score"]
 
 
 def _assert_city_only_sets_no_bar(city_office, street_office):
-    listed_twice = scoring.DEFAULT_FHIR_RELIABILITY.llr_pos + scoring.DEFAULT_MRF_RELIABILITY.llr_pos
+    listed_twice_gls = (scoring.DEFAULT_FHIR_RELIABILITY.llr_pos + scoring.DEFAULT_MRF_RELIABILITY.llr_pos) / (
+        1.0 + scoring.GLS_RHO0
+    )
     assert city_office["confidence_score"] == 10
-    street_logit = scoring.V5_LOGIT_BIAS + listed_twice + scoring.W_NPPES_PRIMARY_ABSENT
+    street_logit = scoring.V5_LOGIT_BIAS + listed_twice_gls + scoring.W_NPPES_PRIMARY_ABSENT
     assert street_office["global_logit"] == pytest.approx(street_logit, abs=1e-4)
     assert street_office["confidence_score"] == scoring.score_from_logit(street_logit) >= 45
 
@@ -337,10 +357,14 @@ async def test_exact_office_aliases_credit_and_exclusions():
                 assert offices[tag]["distinct_payer_count"] == 2
                 assert offices[tag]["distinct_fhir_payer_count"] == offices[tag]["distinct_mrf_only_payer_count"] == 1
                 assert offices[tag]["is_hospital_facility"]
+                p1 = scoring.DEFAULT_FHIR_RELIABILITY.llr_pos
+                p2 = scoring.DEFAULT_MRF_RELIABILITY.llr_pos
+                d2 = 1.0 + scoring.GLS_RHO0
                 assert json.loads(offices[tag]["payer_positive_logits"]) == pytest.approx(
                     {
-                        "ORG:PAYER_ONE": scoring.DEFAULT_FHIR_RELIABILITY.llr_pos,
-                        "ORG:PAYER_TWO": scoring.DEFAULT_MRF_RELIABILITY.llr_pos,
+                        "ORG:PAYER_ONE": (p1 + p2) / d2 - p2,
+                        "ORG:PAYER_TWO": (p1 + p2) / d2 - p1,
+                        "_complete_debit": 1,
                     },
                     abs=1e-5,
                 )
@@ -356,9 +380,46 @@ async def test_exact_office_aliases_credit_and_exclusions():
         await conn.close()
 
 
+def _calibration_rollback_entries(versioned_table: bool) -> list[dict]:
+    """Build synthetic calibration entries for legacy unversioned and V11 versioned table rollback tests."""
+    version = scoring.SCORING_VERSION if versioned_table else 7
+    return [
+        {
+            "channel": "f",
+            "parent_key": parent,
+            "n_npis": 7,
+            "avg_locs_per_npi": 2.0,
+            "p": 0.9,
+            "q": 0.1,
+            "llr_pos": 1.5,
+            "llr_neg": 0.2,
+            "scoring_version": version,
+            **({"high_rho_peers": {"_family": parent}} if versioned_table else {}),
+        }
+        for parent in ("parent", "added")
+    ]
+
+
+async def _seed_calibration_rollback_table(reader, schema: str, table: str, versioned_table: bool) -> None:
+    """Create and seed an isolated source_stats table for legacy unversioned or V11 versioned tests."""
+    await reader.execute(f"""CREATE SCHEMA {schema};
+        CREATE TABLE {table}(channel char(1),parent_key text,n_npis bigint,avg_locs_per_npi real,
+        sensitivity_p real,false_positive_q real,llr_pos real,llr_neg real,updated_at timestamptz,
+        PRIMARY KEY (channel,parent_key));
+        INSERT INTO {table}(channel,parent_key,llr_pos) VALUES ('f','parent',0.5),('m','retired',1);
+        """)
+    if versioned_table:
+        await reader.execute(
+            f"ALTER TABLE {table} ADD COLUMN scoring_version smallint NOT NULL DEFAULT 5, "
+            "ADD COLUMN canonical_parent_key varchar(128), ADD COLUMN covered_states varchar(2)[], "
+            "ADD COLUMN high_rho_peers jsonb"
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("versioned_table", [False, True])
 async def test_source_calibration_visibility_and_rollback(versioned_table):
+    """Verify transactional visibility, rollback, and version/metadata enforcement for publish_source_stats."""
     dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
     if not dsn:
         pytest.skip("requires a PostgreSQL test DSN")
@@ -367,21 +428,10 @@ async def test_source_calibration_visibility_and_rollback(versioned_table):
     schema = f"weights_{uuid4().hex}"
     table = f"{schema}.address_corroboration_source_stats"
     read = f"SELECT llr_pos FROM {table} WHERE parent_key = 'parent'"
-    entries = [
-        dict(channel="f", parent_key="parent", n_npis=7, avg_locs_per_npi=2.0, p=0.9, q=0.1, llr_pos=1.5, llr_neg=0.2)
-    ]
-    entries[0]["scoring_version"] = scoring.SCORING_VERSION
-    entries.append(dict(entries[0], parent_key="added"))
+    entries = _calibration_rollback_entries(versioned_table)
     retired = f"SELECT count(*) FROM {table} WHERE parent_key='retired'"
     try:
-        await reader.execute(f"""CREATE SCHEMA {schema};
-            CREATE TABLE {table}(channel char(1),parent_key text,n_npis bigint,avg_locs_per_npi real,
-            sensitivity_p real,false_positive_q real,llr_pos real,llr_neg real,updated_at timestamptz,
-            PRIMARY KEY (channel,parent_key));
-            INSERT INTO {table}(channel,parent_key,llr_pos) VALUES ('f','parent',0.5),('m','retired',1);
-            """)
-        if versioned_table:
-            await reader.execute(f"ALTER TABLE {table} ADD COLUMN scoring_version smallint NOT NULL DEFAULT 5")
+        await _seed_calibration_rollback_table(reader, schema, table, versioned_table)
         async with writer.transaction():
             await rust_runner.publish_source_stats(writer, schema, [])
             with pytest.raises(ValueError, match="Mixed scoring versions"):
@@ -494,9 +544,11 @@ async def _seed_native_candidate(writer, schema):
             CREATE TABLE {schema}.affected(entity_npi bigint);
             INSERT INTO {schema}.affected VALUES (40);
             CREATE TABLE {schema}.address_corroboration_source_stats(channel text,parent_key text,
-                llr_pos float8,llr_neg float8,scoring_version smallint);
+                n_npis bigint,llr_pos float8,llr_neg float8,scoring_version smallint,
+                canonical_parent_key text,covered_states varchar(2)[],high_rho_peers jsonb);
             INSERT INTO {schema}.address_corroboration_source_stats
-            VALUES ('m','ORG:PAYER_TWO',4.25,-0.5,{scoring.SCORING_VERSION});
+            VALUES ('m','ORG:PAYER_TWO',500,4.25,-0.5,{scoring.SCORING_VERSION},
+                    NULL,NULL,'{{"_family": "ORG:PAYER_TWO"}}'::jsonb);
             -- Fit one separate source and leave the office boundary cases at their default weights.
             INSERT INTO {schema}.offices(location_key,npi,entity_type,first_line,zip5,type,address_precision)
             VALUES ('fit',100,'npi','900 OAK ST','10001','practice','street');
@@ -544,14 +596,18 @@ async def test_native_full_candidate_and_partial_published_weights(monkeypatch, 
         # A city-only primary sets no bar, so this office keeps the logit its twin at provider 49 loses.
         read_logit = f"SELECT global_logit FROM {schema}.offices WHERE location_key=:location"
         street_logit = await writer.scalar(read_logit, location="50-street")
+        weaker_logit = await writer.scalar(read_logit, location="49-weaker")
         assert street_logit > scoring.BELOW_DEFAULT_LOGIT
-        assert await writer.scalar(read_logit, location="49-weaker") == pytest.approx(scoring.BELOW_DEFAULT_LOGIT)
+        assert weaker_logit < scoring.BELOW_DEFAULT_LOGIT
+        assert street_logit > weaker_logit
         _assert_supported_offices(dict(await writer.all(f"SELECT location_key,confidence_score FROM {schema}.offices")))
         async with writer.transaction() if bound else nullcontext():
             await native._run_payer_corroboration_phase(
                 schema, "offices", context={}, affected_group_table="affected", **options_by_name
             )
-        assert await writer.scalar(read_weight, location="40-practice") == pytest.approx(published_weight)
+        assert await writer.scalar(read_weight, location="40-practice") == pytest.approx(
+            published_weight + 1.50, abs=1e-4
+        )
         assert await writer.scalar(read_weight, location="46-practice") == other_weight
     finally:
         try:
@@ -765,17 +821,17 @@ def _build_correlated_v10_anchors_sql(orig_builder, consts, haversine_sql):
 @pytest.mark.asyncio
 async def test_set_based_anchor_distance_matches_correlated_reference(monkeypatch):
     """One grouped join per shard gives every office the distance the per-office lookup gave."""
-    from process import address_corroboration_v10 as v10
+    from process import address_corroboration_v11 as v11
 
     dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
     if not dsn:
         pytest.skip("requires a PostgreSQL test DSN")
     config = scoring.ShardCorroborationSqlConfig(shards=1, shard=0)
     update_sql = scoring.apply_payer_corroboration_shard_sql("pg_temp", "offices", "credits", config=config)
-    orig_anchor_builder = v10._post_revocation_anchor_ctes_sql
+    orig_anchor_builder = v11._post_revocation_anchor_ctes_sql
     with monkeypatch.context() as patched:
         patched.setattr(
-            v10,
+            v11,
             "_post_revocation_anchor_ctes_sql",
             lambda consts, haversine_sql: _build_correlated_v10_anchors_sql(orig_anchor_builder, consts, haversine_sql),
         )

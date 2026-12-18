@@ -326,9 +326,9 @@ def test_sql_builders_include_all_v5_dedup_fixes():
     assert "global_logit" in shard_sql
     assert "building_key" in shard_sql
     assert "best_guard_logit" in shard_sql
-    assert "bldg_silent_ppcc" in shard_sql
+    assert "bldg_gls_totals" in shard_sql
     assert "npi_revoke_eval" in shard_sql
-    assert "- 1.5000" in shard_sql
+    assert "-1.5000" in shard_sql
     assert "sr.is_mail" not in shard_sql.split("UPDATE mrf.stage_t", 1)[1]
 
 
@@ -500,7 +500,9 @@ def _assert_rust_credit_rows(credits_out: Path, rows_by_key: dict[str, list[str]
     assert len(credit_lines) == 6
     weights_by_parent = {cols[2]: float(cols[4]) for cols in credit_lines}
     for location in ("lk_good", "lk_good_unit", "lk_cz"):
-        assert json.loads(rows_by_key[location][12]) == {**weights_by_parent, "_anchored": 1}
+        loaded = json.loads(rows_by_key[location][12])
+        assert loaded == {**weights_by_parent, "_anchored": 1, "_complete_debit": 1}
+        assert type(loaded["_anchored"]) is int and type(loaded["_complete_debit"]) is int
         assert all(cols[1] == rows_by_key[location][1] for cols in credit_lines)
     assert {credit_cols[2] for credit_cols in credit_lines} == {
         "UNITEDHEALTH_GROUP",
@@ -512,63 +514,95 @@ def _assert_rust_credit_rows(credits_out: Path, rows_by_key: dict[str, list[str]
     }
 
 
+def _build_rust_parity_v11_payers(stat_by_key: dict[tuple[str, str], dict]) -> list:
+    """Build active V11 payer inputs matching the Rust binary's fitted calibration stats."""
+    from process import address_corroboration_v11 as v11
+
+    payers = []
+    for channel, parent_key in (
+        ("f", "UNITEDHEALTH_GROUP"),
+        ("f", "CVS_AETNA"),
+        ("f", "HAP"),
+        ("f", "HCSC"),
+        ("m", "HUMANA"),
+        ("m", "HOST:directory.example"),
+    ):
+        stat = stat_by_key.get((channel, parent_key))
+        rel = scoring.DEFAULT_FHIR_RELIABILITY if channel == "f" else scoring.DEFAULT_MRF_RELIABILITY
+        payers.append(
+            v11.PyV11ActivePayer(
+                channel=channel,
+                parent_key=parent_key,
+                family_key=parent_key,
+                n_locs=1,
+                p=stat["p"] if stat else rel.p,
+                q=stat["q"] if stat else rel.q,
+                llr_pos=stat["llr_pos"] if stat else rel.llr_pos,
+                llr_neg=stat["llr_neg"] if stat else rel.llr_neg,
+                n_npis=stat["n_npis"] if stat else 0,
+                covered_states=(),
+                npi_states=("MI",),
+            )
+        )
+    return payers
+
+
 def _assert_rust_python_parity(
     rows_by_key: dict[str, list[str]],
     stats_out: Path,
     credits_out: Path,
 ) -> None:
+    """Verify compiled Rust scorer outputs match the pure-Python V11 reference oracle."""
+    from process import address_corroboration_v11 as v11
+
     report_by_field = json.loads(stats_out.read_text(encoding="utf-8"))
+    assert report_by_field["scoring_version"] == scoring.SCORING_VERSION
     assert report_by_field["building_identity_version"] == 4
     assert report_by_field["canon_ruleset_version"] == 9
     assert "src_hap_old" in report_by_field["dropped_stale_fhir_sources"]
     assert "src_quar" in report_by_field["dropped_stale_fhir_sources"]
-    fhir_rel_by_parent = {
-        entry["parent_key"]: scoring.SourceReliability(
-            p=entry["p"], q=entry["q"], avg_locs_per_npi=entry["avg_locs_per_npi"]
-        )
-        for entry in report_by_field["sources"]
-        if entry["channel"] == "f"
-    }
-    mrf_rel_by_parent = {
-        entry["parent_key"]: scoring.SourceReliability(
-            p=entry["p"], q=entry["q"], avg_locs_per_npi=entry["avg_locs_per_npi"]
-        )
-        for entry in report_by_field["sources"]
-        if entry["channel"] == "m"
-    }
-    py_good = scoring.score_address_corroboration(
-        fhir_parent_n_locs={"UNITEDHEALTH_GROUP": 1, "CVS_AETNA": 1, "HAP": 1, "HCSC": 1},
-        mrf_parent_n_locs={"HUMANA": 1, "HOST:directory.example": 1},
-        anchor=scoring.AnchorEvidence(has_cms_doctors=True, has_nppes_primary=True, has_recent_nppes_primary_here=True),
-        options=scoring.CorroborationScoreOptions(
-            fhir_reliability=fhir_rel_by_parent, mrf_reliability=mrf_rel_by_parent
-        ),
-    )
-    assert abs(float(rows_by_key["lk_good"][9]) - py_good.global_logit) < 1e-3
-    assert int(rows_by_key["lk_good"][10]) == py_good.score
-    assert int(rows_by_key["lk_good"][11]) == py_good.tier
-
+    stat_by_key = {(entry["channel"], entry["parent_key"]): entry for entry in report_by_field["sources"]}
+    active_payers = _build_rust_parity_v11_payers(stat_by_key)
     dist_stale = scoring.haversine_miles(42.2808, -83.7430, 44.7631, -85.6206)
-    py_stale = scoring.score_address_corroboration(
-        fhir_parent_n_locs={},
-        mrf_parent_n_locs={},
-        anchor=scoring.AnchorEvidence(
-            has_cms_doctors=False,
-            n_cms_doctors_buildings=1,
-            has_nppes_primary=False,
-            npi_has_primary_anywhere=True,
-            distance_to_anchor_miles=dist_stale,
-            is_distance_anchor=False,
-        ),
-        options=scoring.CorroborationScoreOptions(
-            npi_all_fhir_parents={"UNITEDHEALTH_GROUP", "CVS_AETNA", "HAP", "HCSC"},
-            npi_all_mrf_parents={"HUMANA", "HOST:directory.example"},
-            fhir_reliability=fhir_rel_by_parent,
-            mrf_reliability=mrf_rel_by_parent,
-        ),
+    py_good, py_stale = v11.score_npi_v11_py(
+        [
+            v11.PyV11BuildingInput(
+                has_cms_doctors=True,
+                has_pecos_ffs=False,
+                eff_has_nppes_primary=True,
+                has_recent_nppes_primary=True,
+                has_street_row=True,
+                state="MI",
+                distance_to_anchor_miles=0.0,
+                is_distance_anchor=True,
+                moved_out_of_state=False,
+                present_payer_indices=tuple(range(len(active_payers))),
+            ),
+            v11.PyV11BuildingInput(
+                has_cms_doctors=False,
+                has_pecos_ffs=False,
+                eff_has_nppes_primary=False,
+                has_recent_nppes_primary=False,
+                has_street_row=True,
+                state="MI",
+                distance_to_anchor_miles=dist_stale,
+                is_distance_anchor=False,
+                moved_out_of_state=False,
+                present_payer_indices=(),
+            ),
+        ],
+        active_payers,
+        n_doc_bldgs=1,
+        n_pecos_bldgs=0,
+        eff_has_pri_any=True,
+        is_organization=False,
     )
-    assert abs(float(rows_by_key["lk_stale"][9]) - py_stale.global_logit) < 1e-3
-    assert int(rows_by_key["lk_stale"][10]) == py_stale.score
+    good_score = scoring.score_from_logit(py_good.pre_suite_logit)
+    assert abs(float(rows_by_key["lk_good"][9]) - py_good.pre_suite_logit) < 1e-4
+    assert int(rows_by_key["lk_good"][10]) == good_score
+    assert int(rows_by_key["lk_good"][11]) == scoring.confidence_tier_for_score(good_score)
+    assert abs(float(rows_by_key["lk_stale"][9]) - py_stale.pre_suite_logit) < 1e-4
+    assert int(rows_by_key["lk_stale"][10]) == scoring.score_from_logit(py_stale.pre_suite_logit)
     _assert_rust_credit_rows(credits_out, rows_by_key)
 
 

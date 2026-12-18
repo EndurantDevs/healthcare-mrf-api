@@ -48,7 +48,7 @@ class V8ScoreConstants:
     nppes_bit: int
     cms_bit: int
     recent_months: int
-    scoring_version: int = 10
+    scoring_version: int = 11
     recent_cutoff_iso: str | None = None
     stale_primary_cutoff_iso: str | None = None
     default_f_p: float = 0.70
@@ -78,6 +78,10 @@ def _default_source_stats_sql(consts: V8ScoreConstants) -> dict[str, str]:
         "m_rho_join": "",
         "f_rho_mult": "1.0::double precision",
         "m_rho_mult": "1.0::double precision",
+        "f_fam_join": "",
+        "m_fam_join": "",
+        "f_family": "fw.parent_key",
+        "m_family": "mw.parent_key",
         "f_cov": "NULL::varchar(2)[]",
         "m_cov": "NULL::varchar(2)[]",
         "f_npis": "0::bigint",
@@ -101,8 +105,6 @@ def source_stats_v8_sql(
     stats_rel = source_stats_relation or f"{db_schema}.address_corroboration_source_stats"
     version_f = f" AND fs.scoring_version = {int(consts.scoring_version)}" if has_version_column else ""
     version_m = f" AND ms.scoring_version = {int(consts.scoring_version)}" if has_version_column else ""
-    rho_f = "LEFT JOIN fhir_rho_counts AS frc ON frc.npi = fw.npi AND frc.building_key = fw.building_key AND frc.parent_key = fw.parent_key"
-    rho_m = "LEFT JOIN mrf_rho_counts AS mrc ON mrc.npi = mw.npi AND mrc.building_key = mw.building_key AND mrc.parent_key = mw.parent_key"
     f_pos_def = _real_double_sql(consts.default_f_pos)
     f_neg_def = _real_double_sql(consts.default_f_neg)
     f_p_def = _real_double_sql(consts.default_f_p)
@@ -122,14 +124,26 @@ def source_stats_v8_sql(
         "m_neg": f"COALESCE(ms.llr_neg::real::double precision, {m_neg_def})",
         "m_p": (f"COALESCE(ms.sensitivity_p::real::double precision, {m_p_def})" if has_pq_columns else m_p_def),
         "m_q": (f"COALESCE(ms.false_positive_q::real::double precision, {m_q_def})" if has_pq_columns else m_q_def),
-        "f_rho_join": rho_f if has_v8_columns else "",
-        "m_rho_join": rho_m if has_v8_columns else "",
-        "f_rho_mult": "(1.0::double precision / sqrt(1.0::double precision + COALESCE(frc.co_peers, 0.0::double precision)))"
-        if has_v8_columns
-        else "1.0::double precision",
-        "m_rho_mult": "(1.0::double precision / sqrt(1.0::double precision + COALESCE(mrc.co_peers, 0.0::double precision)))"
-        if has_v8_columns
-        else "1.0::double precision",
+        "f_rho_join": "",
+        "m_rho_join": "",
+        "f_rho_mult": "1.0::double precision",
+        "m_rho_mult": "1.0::double precision",
+        "f_fam_join": (
+            "LEFT JOIN parent_echo_families AS fpef ON fpef.parent_key = fw.parent_key" if has_v8_columns else ""
+        ),
+        "m_fam_join": (
+            "LEFT JOIN parent_echo_families AS mpef ON mpef.parent_key = mw.parent_key" if has_v8_columns else ""
+        ),
+        "f_family": (
+            "COALESCE(fpef.family_key, NULLIF(fs.high_rho_peers->>'_family', ''), fw.parent_key)"
+            if has_v8_columns
+            else "fw.parent_key"
+        ),
+        "m_family": (
+            "COALESCE(mpef.family_key, NULLIF(ms.high_rho_peers->>'_family', ''), mw.parent_key)"
+            if has_v8_columns
+            else "mw.parent_key"
+        ),
         "f_cov": "fs.covered_states" if has_v8_columns else "NULL::varchar(2)[]",
         "m_cov": "ms.covered_states" if has_v8_columns else "NULL::varchar(2)[]",
         "f_npis": "COALESCE(fs.n_npis, 0)::bigint" if has_v8_columns else "0::bigint",
@@ -464,34 +478,35 @@ def fhir_weighting_ctes_sql(
     *,
     has_v8_stats_columns: bool,
     has_version_column: bool = False,
-    scoring_version: int = 10,
+    scoring_version: int = 11,
     source_stats_relation: str | None = None,
 ) -> str:
-    """Build FHIR pairing, high-rho discount, and weighted per-site evidence CTEs."""
+    """Build cross-channel echo-family map, FHIR pairing, and weighted per-site evidence CTEs."""
     f_fanout = _fanout_mult_sql("fw.n_locs")
-    fhir_rho_cte = (
-        _channel_rho_cte_sql(
-            db_schema,
-            "f",
-            "fhir_rho_counts",
-            "fhir_pairs",
-            has_version_column=has_version_column,
-            scoring_version=scoring_version,
-            source_stats_relation=source_stats_relation,
-        )
-        if has_v8_stats_columns
-        else ""
-    )
-    return f"""
+    parent_fam_cte = ""
+    if has_v8_stats_columns:
+        stats_rel = source_stats_relation or f"{db_schema}.address_corroboration_source_stats"
+        ver_filter = f" AND scoring_version = {int(scoring_version)}" if has_version_column else ""
+        parent_fam_cte = f"""
+    parent_echo_families AS MATERIALIZED (
+        SELECT parent_key, MIN(NULLIF(high_rho_peers->>'_family', '')) AS family_key
+          FROM {stats_rel}
+         WHERE canonical_parent_key IS NULL
+           AND NULLIF(high_rho_peers->>'_family', '') IS NOT NULL{ver_filter}
+         GROUP BY parent_key
+    ),"""
+    return f"""{parent_fam_cte}
     fhir_pairs AS (
         SELECT DISTINCT npi, building_key, parent_key FROM corrob_canonical WHERE channel = 'f'
     ),
     npi_fhir_parents AS (
         SELECT DISTINCT npi, parent_key FROM fhir_pairs
-    ),{fhir_rho_cte}
+    ),
     fhir_weighted AS (
         SELECT fw.npi, fw.building_key, fw.parent_key, fw.n_locs,
-               (({stats_by_key["f_pos"]}) * ({f_fanout}) * ({stats_by_key["f_rho_mult"]})) AS pos_logit,
+               ({stats_by_key["f_family"]})::varchar(128) AS family_key,
+               (({stats_by_key["f_pos"]}) * ({f_fanout})) AS pos_logit,
+               ({stats_by_key["f_pos"]}) AS raw_llr_pos,
                ({stats_by_key["f_neg"]}) AS neg_logit,
                ({stats_by_key["f_p"]}) AS sens_p, ({stats_by_key["f_q"]}) AS fp_q,
                ({stats_by_key["f_cov"]}) AS covered_states,
@@ -500,7 +515,7 @@ def fhir_weighting_ctes_sql(
                   FROM fhir_pairs) AS fw
           LEFT JOIN npi_org_flags AS na_org ON na_org.npi = fw.npi
           {stats_by_key["f_join"]}
-          {stats_by_key["f_rho_join"]}
+          {stats_by_key["f_fam_join"]}
     ),"""
 
 
@@ -520,40 +535,23 @@ def exact_office_payers_cte_sql() -> str:
 
 
 def mrf_weighting_ctes_sql(
-    db_schema: str,
     stats_by_key: Mapping[str, str],
     credit_expr: str,
-    *,
-    has_v8_stats_columns: bool,
-    has_version_column: bool = False,
-    scoring_version: int = 10,
-    source_stats_relation: str | None = None,
 ) -> str:
-    """Build MRF weighting, high-rho discount, and exact-office payer CTEs."""
+    """Build MRF weighting, cross-channel echo-family resolution, and exact-office payer CTEs."""
     m_fanout = _fanout_mult_sql("mw.n_locs")
-    mrf_rho_cte = (
-        _channel_rho_cte_sql(
-            db_schema,
-            "m",
-            "mrf_rho_counts",
-            "mrf_pairs",
-            has_version_column=has_version_column,
-            scoring_version=scoring_version,
-            source_stats_relation=source_stats_relation,
-        )
-        if has_v8_stats_columns
-        else ""
-    )
     return f"""
     mrf_pairs AS (
         SELECT DISTINCT c.npi, c.building_key, c.parent_key
           FROM corrob_canonical AS c
           LEFT JOIN npi_fhir_parents AS nfp ON nfp.npi = c.npi AND nfp.parent_key = c.parent_key
          WHERE c.channel = 'm' AND nfp.npi IS NULL
-    ),{mrf_rho_cte}
+    ),
     mrf_weighted AS (
         SELECT mw.npi, mw.building_key, mw.parent_key, mw.n_locs,
-               (({stats_by_key["m_pos"]}) * ({m_fanout}) * ({stats_by_key["m_rho_mult"]})) AS pos_logit,
+               ({stats_by_key["m_family"]})::varchar(128) AS family_key,
+               (({stats_by_key["m_pos"]}) * ({m_fanout})) AS pos_logit,
+               ({stats_by_key["m_pos"]}) AS raw_llr_pos,
                ({stats_by_key["m_neg"]}) AS neg_logit,
                ({stats_by_key["m_p"]}) AS sens_p, ({stats_by_key["m_q"]}) AS fp_q,
                ({stats_by_key["m_cov"]}) AS covered_states,
@@ -562,5 +560,5 @@ def mrf_weighting_ctes_sql(
                   FROM mrf_pairs) AS mw
           LEFT JOIN npi_org_flags AS na_org ON na_org.npi = mw.npi
           {stats_by_key["m_join"]}
-          {stats_by_key["m_rho_join"]}
+          {stats_by_key["m_fam_join"]}
     ),{exact_office_payers_cte_sql()}"""

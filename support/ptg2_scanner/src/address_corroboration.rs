@@ -5,7 +5,7 @@
 //! the optional PyO3 Python extension so Rust, Python, and PostgreSQL SQL stay
 //! strictly aligned with zero hardcoded payer brand quality weights.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use crate::address_building_key::{
     alias_normalize_compat_sig, normalize_building_key, normalize_building_key_and_compat,
@@ -17,7 +17,7 @@ pub use crate::address_corroboration_sites::{
     site_key_for_resolved_sig, subpremise_conflicts, subtract_calendar_months, SubpremiseParts,
 };
 
-pub const SCORING_VERSION: u32 = 10;
+pub const SCORING_VERSION: u32 = 11;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
@@ -32,6 +32,13 @@ pub const ABSENCE_SENSITIVITY_CAP: f64 = 0.80;
 pub const ABSENCE_LLR_TEMPER: f64 = 0.85;
 pub const REGIONAL_SILENCE_MIN_REL_PENETRATION: f64 = 0.20;
 pub const REGIONAL_SILENCE_MIN_NPIS: u64 = 100;
+
+// V11 Two-Level GLS (GLS-B) & continuous soft competition gap constants.
+pub const GLS_RHO0: f64 = 0.15;
+pub const GLS_RHO1: f64 = 0.50;
+pub const COMPETITION_GAMMA: f64 = 0.50;
+pub const COMPETITION_M0: f64 = 1.25;
+pub const DEFAULT_EM_ITERS: usize = 10;
 
 // A source's fitted evidence counts in full, for a listing and for silence, so
 // this bias puts address_score = 45 at one unit of net evidence.
@@ -78,10 +85,21 @@ pub const SELF_ROLE_STALE_DAYS_HIGH: i32 = 90;
 pub const SELF_ROLE_STALE_DAYS_HIGH_PENALTY: f64 = -2.20;
 pub const SELF_HCS_MISMATCH_PENALTY: f64 = -1.50;
 
-// Unsupervised clone & JV correlation thresholds.
+// Unsupervised clone, asymmetric subset-clone, and complete-linkage echo-family thresholds.
 pub const CLONE_MIN_SIZE_RATIO: f64 = 0.45;
 pub const CLONE_MIN_CONTAINMENT: f64 = 0.85;
 pub const CLONE_MIN_JACCARD: f64 = 0.60;
+pub const CLONE_SUBSET_MIN_PAIRS: usize = 20;
+pub const CLONE_SUBSET_MIN_GLOBAL_CONT_PCT: u128 = 94;
+pub const CLONE_SUBSET_MIN_SHARED_CONT_PCT: u128 = 96;
+pub const CLONE_SUBSET_MIN_BIG_CONT_PCT: u128 = 50;
+pub const CLONE_SUBSET_MIN_SHARED_NPIS: usize = 15;
+pub const ECHO_FAMILY_MIN_PAIRS: usize = 40;
+pub const ECHO_FAMILY_MIN_SHARED_NPIS: usize = 15;
+pub const ECHO_FAMILY_LINK_SIM_SQ_NUM: u128 = 7_225; // 0.85^2 * 10_000
+pub const ECHO_FAMILY_MIN_PAIR_SIM_SQ_NUM: u128 = 4_225; // 0.65^2 * 10_000
+pub const ECHO_FAMILY_SIM_SQ_DEN: u128 = 10_000;
+pub const HIGH_RHO_DIAGNOSTIC_MAX_PAIRS: usize = 2_000;
 pub const HIGH_RHO_THRESHOLD: f64 = 0.78;
 
 const SHARED_FHIR_HOST_SUBSTRINGS: &[&str] = &[
@@ -533,7 +551,28 @@ pub fn fit_dawid_skene_em(
     global_mrf_avg: &HashMap<u16, (f64, u64)>,
     iterations: usize,
 ) -> EmModel {
-    // Initialize latent z per candidate building using fanout-damped soft anchors.
+    fit_dawid_skene_em_v11(
+        samples,
+        global_fhir_avg,
+        global_mrf_avg,
+        &HashMap::new(),
+        iterations,
+    )
+}
+
+/// V11 Two-Level GLS-tempered Dawid-Skene EM with pure anchor-seeded `z0` initialization.
+///
+/// Pure anchor seeding (`0.90 / 0.72 / 0.15`) makes initialization invariant to
+/// arbitrary echo-family floods, and tempering every E-step with exact Two-Level
+/// GLS weights `u_j = 1 / (d_{c(j)} * (1 + rho0 * H))` prevents correlated
+/// payer directories from collapsing fitted `(p, q)` as `K` grows.
+pub fn fit_dawid_skene_em_v11(
+    samples: &[EmNpiSample],
+    global_fhir_avg: &HashMap<u16, (f64, u64)>,
+    global_mrf_avg: &HashMap<u16, (f64, u64)>,
+    family_of: &HashMap<u16, u16>,
+    iterations: usize,
+) -> EmModel {
     let mut z_by_npi: Vec<Vec<f64>> = Vec::with_capacity(samples.len());
     let mut all_fhir_ids: HashSet<u16> = global_fhir_avg.keys().copied().collect();
     let mut all_mrf_ids: HashSet<u16> = global_mrf_avg.keys().copied().collect();
@@ -548,27 +587,11 @@ pub fn fit_dawid_skene_em(
         let mut zs = Vec::with_capacity(npi.buildings.len());
         for b in &npi.buildings {
             let z0 = if b.has_doc && b.has_pri {
-                0.92
+                0.90
             } else if b.has_doc || b.has_pri {
-                0.76
+                0.72
             } else {
-                let f_eff: f64 = b
-                    .fhir_parents
-                    .iter()
-                    .map(|pid| {
-                        let nl = lookup_count(&npi.fhir_counts, *pid);
-                        1.0 / (nl.max(1) as f64).powf(0.7)
-                    })
-                    .sum();
-                let m_eff: f64 = b
-                    .mrf_only_parents
-                    .iter()
-                    .map(|pid| {
-                        let nl = lookup_count(&npi.mrf_only_counts, *pid);
-                        1.0 / (nl.max(1) as f64).powf(0.7)
-                    })
-                    .sum();
-                (0.06 + 0.22 * f_eff + 0.12 * m_eff).min(0.82)
+                0.15
             };
             zs.push(z0);
         }
@@ -588,6 +611,7 @@ pub fn fit_dawid_skene_em(
     let mut q_pri = 0.06_f64;
 
     let iters = iterations.max(1);
+    let mut fam_counts: BTreeMap<u16, u32> = BTreeMap::new();
     for _ in 0..iters {
         let mut ph_f = vec![0.0_f64; max_f];
         let mut pt_f = vec![0.0_f64; max_f];
@@ -668,13 +692,48 @@ pub fn fit_dawid_skene_em(
                 .max(q_floor);
         }
 
-        // E-step (tempered additive rewrite: total_neg + sum_present(pos - neg)).
+        // GLS-tempered E-step (additive rewrite: total_neg + sum_present(u_j * (pos - neg))).
         let doc_pos = 0.65 * (p_doc / q_doc).ln();
         let doc_neg = 0.65 * ((1.0 - p_doc) / (1.0 - q_doc)).ln();
         let pri_pos = 0.65 * (p_pri / q_pri).ln();
         let pri_neg = 0.65 * ((1.0 - p_pri) / (1.0 - q_pri)).ln();
 
         for (npi, zs) in samples.iter().zip(z_by_npi.iter_mut()) {
+            // Exclude zero-information sources (p <= q) from both GLS denominators and E-step
+            // contributions so uninformative feeds cannot dilute informative sources during EM,
+            // while still re-estimating all sources in the M-step so they can recover.
+            fam_counts.clear();
+            for &(pid, _) in &npi.fhir_counts {
+                let idx = pid as usize;
+                if p_f[idx] <= q_f[idx] {
+                    continue;
+                }
+                let fam = family_of.get(&pid).copied().unwrap_or(pid);
+                *fam_counts.entry(fam).or_insert(0) += 1;
+            }
+            for &(pid, _) in &npi.mrf_only_counts {
+                let idx = pid as usize;
+                if p_m[idx] <= q_m[idx] {
+                    continue;
+                }
+                let fam = family_of.get(&pid).copied().unwrap_or(pid);
+                *fam_counts.entry(fam).or_insert(0) += 1;
+            }
+            let h_sum: f64 = fam_counts
+                .values()
+                .map(|&nc| {
+                    let dc = (1.0 - GLS_RHO1) + (GLS_RHO1 - GLS_RHO0) * f64::from(nc);
+                    f64::from(nc) / dc
+                })
+                .sum();
+            let gls_denom = 1.0 + GLS_RHO0 * h_sum;
+            let gls_weight = |pid: u16| -> f64 {
+                let fam = family_of.get(&pid).copied().unwrap_or(pid);
+                let nc = fam_counts.get(&fam).copied().unwrap_or(1);
+                let dc = (1.0 - GLS_RHO1) + (GLS_RHO1 - GLS_RHO0) * f64::from(nc);
+                1.0 / (dc * gls_denom)
+            };
+
             let mut base_ll = -1.7;
             if npi.has_doc_any {
                 base_ll += doc_neg;
@@ -684,11 +743,19 @@ pub fn fit_dawid_skene_em(
             }
             for &(pid, _) in &npi.fhir_counts {
                 let idx = pid as usize;
-                base_ll += 0.40 * ((1.0 - p_f[idx]) / (1.0 - q_f[idx])).ln().min(0.0);
+                if p_f[idx] <= q_f[idx] {
+                    continue;
+                }
+                base_ll +=
+                    gls_weight(pid) * 0.40 * ((1.0 - p_f[idx]) / (1.0 - q_f[idx])).ln().min(0.0);
             }
             for &(pid, _) in &npi.mrf_only_counts {
                 let idx = pid as usize;
-                base_ll += 0.25 * ((1.0 - p_m[idx]) / (1.0 - q_m[idx])).ln().min(0.0);
+                if p_m[idx] <= q_m[idx] {
+                    continue;
+                }
+                base_ll +=
+                    gls_weight(pid) * 0.25 * ((1.0 - p_m[idx]) / (1.0 - q_m[idx])).ln().min(0.0);
             }
             for (b, zi) in npi.buildings.iter().zip(zs.iter_mut()) {
                 let mut ll = base_ll;
@@ -700,19 +767,25 @@ pub fn fit_dawid_skene_em(
                 }
                 for &pid in &b.fhir_parents {
                     let idx = pid as usize;
+                    if p_f[idx] <= q_f[idx] {
+                        continue;
+                    }
                     let nl = lookup_count(&npi.fhir_counts, pid);
                     let pos =
                         0.50 * (p_f[idx] / q_f[idx]).ln().max(0.0) * per_npi_fanout_credit(nl);
                     let neg = 0.40 * ((1.0 - p_f[idx]) / (1.0 - q_f[idx])).ln().min(0.0);
-                    ll += pos - neg;
+                    ll += gls_weight(pid) * (pos - neg);
                 }
                 for &pid in &b.mrf_only_parents {
                     let idx = pid as usize;
+                    if p_m[idx] <= q_m[idx] {
+                        continue;
+                    }
                     let nl = lookup_count(&npi.mrf_only_counts, pid);
                     let pos =
                         0.35 * (p_m[idx] / q_m[idx]).ln().max(0.0) * per_npi_fanout_credit(nl);
                     let neg = 0.25 * ((1.0 - p_m[idx]) / (1.0 - q_m[idx])).ln().min(0.0);
-                    ll += pos - neg;
+                    ll += gls_weight(pid) * (pos - neg);
                 }
                 let clamped = ll.clamp(-10.0, 10.0);
                 *zi = 1.0 / (1.0 + (-clamped).exp());
@@ -758,39 +831,90 @@ fn lookup_count(pairs: &[(u16, u32)], pid: u16) -> u32 {
     1
 }
 
-/// Union-Find merge of near-identical non-anchor feeds within one channel.
+/// Union-Find merge of near-identical and asymmetric subset-clone non-anchor feeds
+/// within one channel, returning a single-hop flattened `parent_id -> final_root_id` map.
 ///
-/// Returns `parent_id -> canonical_parent_id` remapping for merged pairs.
+/// Expects `u16` parent IDs to be canonically ordered alphabetically so size ties
+/// break deterministically by parent name.
 pub fn cluster_clone_sources(
     rare_pairs_by_parent: &HashMap<u16, Vec<(u64, u64)>>,
     min_pairs: usize,
 ) -> HashMap<u16, u16> {
+    cluster_clone_sources_v11(
+        rare_pairs_by_parent,
+        min_pairs,
+        CLONE_SUBSET_MIN_SHARED_NPIS,
+    )
+}
+
+/// Union-Find merge of symmetric near-identical clones and asymmetric subset clones
+/// (`global_cont >= 94%`, `shared_cont >= 96%`, `big_shared_cont >= 50%`,
+/// `shared_npis >= min_shared_npis`) with single-hop root flattening.
+pub fn cluster_clone_sources_v11(
+    rare_pairs_by_parent: &HashMap<u16, Vec<(u64, u64)>>,
+    min_pairs: usize,
+    min_shared_npis: usize,
+) -> HashMap<u16, u16> {
+    // Pass 1 (symmetric clones) enforces `min_pairs` (50 on full builds); Pass 2
+    // (asymmetric subset clones) admits smaller sub-networks down to `CLONE_SUBSET_MIN_PAIRS` (20).
+    let subset_min_pairs = min_pairs.min(CLONE_SUBSET_MIN_PAIRS);
     let mut sorted_sets: Vec<(u16, Vec<(u64, u64)>)> = rare_pairs_by_parent
         .iter()
-        .filter(|(_, v)| v.len() >= min_pairs)
+        .filter(|(_, v)| v.len() >= subset_min_pairs)
         .map(|(&k, v)| {
             let mut copy = v.clone();
             copy.sort_unstable();
             copy.dedup();
             (k, copy)
         })
-        .filter(|(_, v)| v.len() >= min_pairs)
+        .filter(|(_, v)| v.len() >= subset_min_pairs)
         .collect();
     sorted_sets.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 
+    let rank_by_id: HashMap<u16, usize> = sorted_sets
+        .iter()
+        .enumerate()
+        .map(|(idx, &(k, _))| (k, idx))
+        .collect();
     let mut uf: HashMap<u16, u16> = HashMap::new();
     fn find(uf: &mut HashMap<u16, u16>, mut x: u16) -> u16 {
+        let mut trail = Vec::new();
         while let Some(&p) = uf.get(&x) {
             if p == x {
                 break;
             }
+            trail.push(x);
             x = p;
+        }
+        for node in trail {
+            uf.insert(node, x);
         }
         x
     }
+    let union_largest_first = |uf: &mut HashMap<u16, u16>, ka: u16, kb: u16| {
+        let ra = find(uf, ka);
+        let rb = find(uf, kb);
+        if ra == rb {
+            return;
+        }
+        let rank_a = rank_by_id.get(&ra).copied().unwrap_or(usize::MAX);
+        let rank_b = rank_by_id.get(&rb).copied().unwrap_or(usize::MAX);
+        if rank_a <= rank_b {
+            uf.insert(rb, ra);
+        } else {
+            uf.insert(ra, rb);
+        }
+    };
 
+    // Pass 1: symmetric near-identical clones (enforces full `min_pairs` floor).
     for (i, &(ka, ref va)) in sorted_sets.iter().enumerate() {
+        if va.len() < min_pairs {
+            continue;
+        }
         for &(kb, ref vb) in sorted_sets.iter().skip(i + 1) {
+            if vb.len() < min_pairs {
+                continue;
+            }
             let min_len = va.len().min(vb.len());
             let max_len = va.len().max(vb.len());
             if (min_len as f64) / (max_len as f64) < CLONE_MIN_SIZE_RATIO {
@@ -801,12 +925,58 @@ pub fn cluster_clone_sources(
             let union_len = va.len() + vb.len() - inter;
             let jac = (inter as f64) / (union_len.max(1) as f64);
             if cont >= CLONE_MIN_CONTAINMENT && jac >= CLONE_MIN_JACCARD {
-                let ra = find(&mut uf, ka);
-                let rb = find(&mut uf, kb);
-                if ra != rb {
-                    // sorted_sets is ordered largest-first, so keep earlier root ra.
-                    uf.insert(rb, ra);
+                union_largest_first(&mut uf, ka, kb);
+            }
+        }
+    }
+
+    // Pass 2: directional asymmetric subset-clone absorption.
+    // A smaller feed attaches only to its largest qualifying superset; once absorbed,
+    // `find(kb) != kb` prevents it from bridging two unrelated larger roots together.
+    let by_npi: Vec<HashMap<u64, Vec<u64>>> = sorted_sets
+        .iter()
+        .map(|(_, pairs)| {
+            let mut m: HashMap<u64, Vec<u64>> = HashMap::new();
+            for &(npi, bh) in pairs {
+                m.entry(npi).or_default().push(bh);
+            }
+            m
+        })
+        .collect();
+    for i in 0..sorted_sets.len() {
+        let (ka, ref va) = sorted_sets[i];
+        if find(&mut uf, ka) != ka {
+            continue;
+        }
+        let da = &by_npi[i];
+        for j in (i + 1)..sorted_sets.len() {
+            let (kb, ref vb) = sorted_sets[j];
+            if find(&mut uf, kb) != kb {
+                continue;
+            }
+            let db = &by_npi[j];
+            let sm_tot = vb.len() as u128;
+            if sm_tot == 0 || vb.len() < CLONE_SUBSET_MIN_PAIRS || va.len() < vb.len() {
+                continue;
+            }
+            let mut shared_npis = 0usize;
+            let (mut inter, mut ca, mut cb) = (0u128, 0u128, 0u128);
+            for (npi, b_sm) in db {
+                if let Some(b_big) = da.get(npi) {
+                    shared_npis += 1;
+                    ca += b_big.len() as u128;
+                    cb += b_sm.len() as u128;
+                    inter += sorted_intersection_u64_len(b_big, b_sm) as u128;
                 }
+            }
+            if shared_npis < min_shared_npis || ca == 0 || cb == 0 {
+                continue;
+            }
+            let meets_global = inter * 100 >= CLONE_SUBSET_MIN_GLOBAL_CONT_PCT * sm_tot;
+            let meets_shared = inter * 100 >= CLONE_SUBSET_MIN_SHARED_CONT_PCT * cb;
+            let meets_big = inter * 100 >= CLONE_SUBSET_MIN_BIG_CONT_PCT * ca;
+            if meets_global && meets_shared && meets_big {
+                uf.insert(kb, ka);
             }
         }
     }
@@ -819,6 +989,172 @@ pub fn cluster_clone_sources(
         }
     }
     remapping
+}
+
+/// Cross-channel echo-family link edge meeting exact Ochiai `sim >= 0.85`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EchoFamilyEdge {
+    pub left_parent: u16,
+    pub right_parent: u16,
+    pub similarity: f64,
+    pub shared_npis: usize,
+}
+
+/// Build strict complete-linkage cross-channel echo families over post-clone-collapse
+/// non-anchor observations grouped by canonical `parent_id`.
+///
+/// Uses exact `u128` squared-Ochiai thresholds (`0.85^2 = 7225/10000` link edge,
+/// `0.65^2 = 4225/10000` complete-link check) and blocks merges whenever any
+/// cross-cluster pair is unmeasured (`shared_npis < min_shared_npis`) or below `0.65`.
+pub fn build_complete_link_echo_families(
+    non_anchor_by_parent: &HashMap<u16, Vec<(u64, u64)>>,
+    min_pairs: usize,
+    min_shared_npis: usize,
+) -> (HashMap<u16, u16>, Vec<EchoFamilyEdge>) {
+    let (family_of, edges, _blocked) = build_complete_link_echo_families_with_stats(
+        non_anchor_by_parent,
+        min_pairs,
+        min_shared_npis,
+    );
+    (family_of, edges)
+}
+
+/// Complete-linkage cross-channel echo-family clustering returning
+/// `(family_of, edges, blocked_missing_pair_merges)`.
+pub fn build_complete_link_echo_families_with_stats(
+    non_anchor_by_parent: &HashMap<u16, Vec<(u64, u64)>>,
+    min_pairs: usize,
+    min_shared_npis: usize,
+) -> (HashMap<u16, u16>, Vec<EchoFamilyEdge>, usize) {
+    let mut srcs: Vec<(u16, HashMap<u64, Vec<u64>>, usize)> = non_anchor_by_parent
+        .iter()
+        .filter_map(|(&pid, pairs)| {
+            let mut by_npi: HashMap<u64, Vec<u64>> = HashMap::new();
+            for &(npi, bh) in pairs {
+                by_npi.entry(npi).or_default().push(bh);
+            }
+            let mut total = 0usize;
+            for v in by_npi.values_mut() {
+                v.sort_unstable();
+                v.dedup();
+                total += v.len();
+            }
+            (total >= min_pairs).then_some((pid, by_npi, total))
+        })
+        .collect();
+    srcs.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    let k = srcs.len();
+    let idx_of: HashMap<u16, usize> = srcs
+        .iter()
+        .enumerate()
+        .map(|(i, &(pid, _, _))| (pid, i))
+        .collect();
+    // Pairwise cluster incompatibility state: 0 = compatible (sim >= 0.65),
+    // 1 = incompatible (unmeasured only), 2 = incompatible (measured < 0.65).
+    // Taking element-wise max on cluster merges preserves exact complete-link
+    // semantics in O(K^2 + E) total work instead of worst-case O(K^4).
+    let mut incompat = vec![1u8; k * k];
+    for i in 0..k {
+        incompat[i * k + i] = 0;
+    }
+    let mut edges: Vec<EchoFamilyEdge> = Vec::new();
+    for i in 0..k {
+        let (pa, ref da, _) = srcs[i];
+        for j in (i + 1)..k {
+            let (pb, ref db, _) = srcs[j];
+            let (small, large) = if da.len() <= db.len() {
+                (da, db)
+            } else {
+                (db, da)
+            };
+            let mut shared = 0usize;
+            let (mut inter, mut ca, mut cb) = (0u128, 0u128, 0u128);
+            for (npi, b1) in small {
+                if let Some(b2) = large.get(npi) {
+                    shared += 1;
+                    ca += b1.len() as u128;
+                    cb += b2.len() as u128;
+                    inter += sorted_intersection_u64_len(b1, b2) as u128;
+                }
+            }
+            if shared < min_shared_npis || ca == 0 || cb == 0 {
+                continue;
+            }
+            let lhs = inter * inter * ECHO_FAMILY_SIM_SQ_DEN;
+            let denom = ca * cb;
+            let status = if lhs >= ECHO_FAMILY_MIN_PAIR_SIM_SQ_NUM * denom {
+                0u8
+            } else {
+                2u8
+            };
+            incompat[i * k + j] = status;
+            incompat[j * k + i] = status;
+            if lhs >= ECHO_FAMILY_LINK_SIM_SQ_NUM * denom {
+                let (lo, hi) = if pa < pb { (pa, pb) } else { (pb, pa) };
+                let similarity = (inter as f64) / ((ca as f64) * (cb as f64)).sqrt();
+                edges.push(EchoFamilyEdge {
+                    left_parent: lo,
+                    right_parent: hi,
+                    similarity,
+                    shared_npis: shared,
+                });
+            }
+        }
+    }
+    edges.sort_by(|a, b| {
+        b.similarity
+            .total_cmp(&a.similarity)
+            .then_with(|| a.left_parent.cmp(&b.left_parent))
+            .then_with(|| a.right_parent.cmp(&b.right_parent))
+    });
+
+    let mut members: Vec<Vec<usize>> = (0..k).map(|i| vec![i]).collect();
+    let mut root_idx: Vec<usize> = (0..k).collect();
+    let mut blocked_missing_pair_merges = 0usize;
+    for edge in &edges {
+        let ra = root_idx[idx_of[&edge.left_parent]];
+        let rb = root_idx[idx_of[&edge.right_parent]];
+        if ra == rb {
+            continue;
+        }
+        match incompat[ra * k + rb] {
+            0 => {}
+            1 => {
+                blocked_missing_pair_merges += 1;
+                continue;
+            }
+            _ => continue,
+        }
+        let len_a = members[ra].len();
+        let len_b = members[rb].len();
+        let (keep, drop_idx) = if len_a > len_b || (len_a == len_b && srcs[ra].0 < srcs[rb].0) {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        for o in 0..k {
+            let merged = incompat[keep * k + o].max(incompat[drop_idx * k + o]);
+            incompat[keep * k + o] = merged;
+            incompat[o * k + keep] = merged;
+        }
+        incompat[keep * k + keep] = 0;
+        let moved = std::mem::take(&mut members[drop_idx]);
+        for m in moved {
+            root_idx[m] = keep;
+            members[keep].push(m);
+        }
+    }
+
+    let mut family_of: HashMap<u16, u16> = HashMap::with_capacity(non_anchor_by_parent.len());
+    for &pid in non_anchor_by_parent.keys() {
+        let fam = idx_of
+            .get(&pid)
+            .map(|&i| srcs[root_idx[i]].0)
+            .unwrap_or(pid);
+        family_of.insert(pid, fam);
+    }
+    (family_of, edges, blocked_missing_pair_merges)
 }
 
 /// Source channel and interned corporate-parent identifier pair.

@@ -6,6 +6,7 @@ pub mod address_corroboration;
 pub mod address_corroboration_parallel_io;
 pub mod address_corroboration_sites;
 pub mod address_corroboration_v10;
+pub mod address_corroboration_v11;
 pub mod address_corroboration_v8;
 pub mod address_corroboration_v9_suite;
 pub mod address_evidence_alias;
@@ -761,11 +762,191 @@ mod python_api {
         )
     }
 
+    #[pyfunction]
+    fn v11_score_npi_gls_json(payload_json: &str) -> PyResult<String> {
+        #[derive(serde::Deserialize)]
+        struct PyActivePayer {
+            channel: String,
+            parent_key: String,
+            family_key: String,
+            n_locs: u32,
+            p: f64,
+            q: f64,
+            llr_pos: f64,
+            llr_neg: f64,
+            #[serde(default)]
+            n_npis: u64,
+            #[serde(default)]
+            covered_states: Vec<String>,
+            #[serde(default)]
+            npi_states: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PyBuilding {
+            has_cms_doctors: bool,
+            has_pecos_ffs: bool,
+            eff_has_nppes_primary: bool,
+            has_recent_nppes_primary: bool,
+            has_street_row: bool,
+            state: Option<String>,
+            distance_to_anchor_miles: Option<f64>,
+            is_distance_anchor: bool,
+            moved_out_of_state: bool,
+            present_payer_indices: Vec<usize>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PyNpiInput {
+            buildings: Vec<PyBuilding>,
+            active_payers: Vec<PyActivePayer>,
+            n_doc_bldgs: u32,
+            n_pecos_bldgs: u32,
+            eff_has_pri_any: bool,
+            is_organization: bool,
+        }
+        #[derive(serde::Serialize)]
+        struct PyBuildingOut {
+            guard_logit: f64,
+            pre_suite_logit: f64,
+            eff_is_anchored: bool,
+            complete_debits: std::collections::BTreeMap<String, f64>,
+        }
+
+        let parsed: PyNpiInput = serde_json::from_str(payload_json)
+            .map_err(|err| PyValueError::new_err(format!("invalid V11 GLS input JSON: {err}")))?;
+        let parse_st = |s: Option<&str>| -> [u8; 2] {
+            let bytes = s.unwrap_or("").trim().as_bytes();
+            if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphabetic()
+            {
+                [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()]
+            } else {
+                [0, 0]
+            }
+        };
+
+        let mut fam_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
+        let mut active = Vec::with_capacity(parsed.active_payers.len());
+        let mut parent_names = Vec::with_capacity(parsed.active_payers.len());
+        let mut cov_by_idx: Vec<Vec<[u8; 2]>> = Vec::with_capacity(parsed.active_payers.len());
+        let mut npi_st_by_idx: Vec<Vec<[u8; 2]>> = Vec::with_capacity(parsed.active_payers.len());
+        for (idx, p) in parsed.active_payers.iter().enumerate() {
+            let pid = u16::try_from(idx)
+                .map_err(|_| PyValueError::new_err("too many active payers for V11 GLS helper"))?;
+            let next_fam = fam_ids.len() as u16;
+            let fam_id = *fam_ids.entry(p.family_key.clone()).or_insert(next_fam);
+            let rel = crate::address_corroboration::SourceReliability {
+                p: p.p,
+                q: p.q,
+                avg_locs_per_npi: 1.0,
+                n_npis: p.n_npis,
+                llr_pos: p.llr_pos,
+                llr_neg: p.llr_neg,
+            };
+            let ch = if p.channel.eq_ignore_ascii_case("m") {
+                b'm'
+            } else {
+                b'f'
+            };
+            active.push(crate::address_corroboration_v11::V11ActivePayer {
+                channel: ch,
+                parent_id: pid,
+                family_id: fam_id,
+                n_locs: p.n_locs.max(1),
+                rel,
+                is_informative: crate::address_corroboration_v11::is_informative_source(rel),
+            });
+            parent_names.push(p.parent_key.as_str());
+            cov_by_idx.push(
+                p.covered_states
+                    .iter()
+                    .map(|s| parse_st(Some(s)))
+                    .filter(|&st| st != [0, 0])
+                    .collect(),
+            );
+            npi_st_by_idx.push(
+                p.npi_states
+                    .iter()
+                    .map(|s| parse_st(Some(s)))
+                    .filter(|&st| st != [0, 0])
+                    .collect(),
+            );
+        }
+        let mut bldgs = Vec::with_capacity(parsed.buildings.len());
+        for b in &parsed.buildings {
+            let st = parse_st(b.state.as_deref());
+            if let Some(d) = b.distance_to_anchor_miles
+                && !d.is_finite()
+            {
+                return Err(PyValueError::new_err(
+                    "distance_to_anchor_miles must be finite",
+                ));
+            }
+            for &p_idx in &b.present_payer_indices {
+                if p_idx >= active.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "present_payer_indices element {p_idx} out of range for {} active payers",
+                        active.len()
+                    )));
+                }
+                if st != [0, 0] && !npi_st_by_idx[p_idx].contains(&st) {
+                    npi_st_by_idx[p_idx].push(st);
+                }
+            }
+            bldgs.push(crate::address_corroboration_v11::V11BuildingInput {
+                has_cms_doctors: b.has_cms_doctors,
+                has_pecos_ffs: b.has_pecos_ffs,
+                eff_has_nppes_primary: b.eff_has_nppes_primary,
+                has_recent_nppes_primary: b.has_recent_nppes_primary,
+                has_street_row: b.has_street_row,
+                state: st,
+                distance_to_anchor_miles: b.distance_to_anchor_miles,
+                is_distance_anchor: b.is_distance_anchor,
+                moved_out_of_state: b.moved_out_of_state,
+                present_payer_indices: b.present_payer_indices.clone(),
+            });
+        }
+        let scored = crate::address_corroboration_v11::score_npi_v11(
+            &bldgs,
+            &active,
+            parsed.n_doc_bldgs,
+            parsed.n_pecos_bldgs,
+            parsed.eff_has_pri_any,
+            parsed.is_organization,
+            |_ch, pid, st| {
+                let idx = pid as usize;
+                crate::address_corroboration::should_skip_regional_silence(
+                    st,
+                    &cov_by_idx[idx],
+                    active[idx].rel.n_npis,
+                    &npi_st_by_idx[idx],
+                )
+            },
+        );
+        let out: Vec<PyBuildingOut> = scored
+            .into_iter()
+            .map(|b| {
+                let mut debits = std::collections::BTreeMap::new();
+                for (_ch, pid, debit) in b.complete_debits {
+                    debits.insert(parent_names[pid as usize].to_owned(), debit);
+                }
+                PyBuildingOut {
+                    guard_logit: b.guard_logit,
+                    pre_suite_logit: b.pre_suite_logit,
+                    eff_is_anchored: b.eff_is_anchored,
+                    complete_debits: debits,
+                }
+            })
+            .collect();
+        serde_json::to_string(&out).map_err(|err| {
+            PyRuntimeError::new_err(format!("failed to serialize V11 output: {err}"))
+        })
+    }
+
     #[pymodule]
     fn ptg2_address_canon(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(v5_normalize_building_key, m)?)?;
         m.add_function(wrap_pyfunction!(v5_normalize_building_key_and_compat, m)?)?;
         m.add_function(wrap_pyfunction!(v5_normalize_payer_parent_key, m)?)?;
+        m.add_function(wrap_pyfunction!(v11_score_npi_gls_json, m)?)?;
         m.add_class::<crate::network_slice_hasher::NetworkSliceRefHasher>()?;
         m.add_class::<crate::network_validation_sample::NetworkValidationSampler>()?;
         m.add_function(wrap_pyfunction!(

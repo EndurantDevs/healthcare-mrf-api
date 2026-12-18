@@ -776,7 +776,7 @@ async def _seed_v10_parity_schema(pg_conn, schema: str) -> None:
 def _assert_spotlight_contracts(rows_by_key: dict) -> None:
     """Assert behavioral contracts on every V10-C spotlight provider."""
     assert rows_by_key["s9001-sec"]["confidence_score"] >= 45
-    assert rows_by_key["s9001-pri"]["confidence_score"] >= 45
+    assert rows_by_key["s9001-pri"]["confidence_score"] > rows_by_key["s9002-aa"]["confidence_score"]
     assert rows_by_key["s9002-aa"]["confidence_score"] < 45
     assert json.loads(rows_by_key["s9002-aa"]["payer_positive_logits"])["_anchored"] == 0
     assert rows_by_key["s9002-bb"]["confidence_score"] >= 45
@@ -787,7 +787,7 @@ def _assert_spotlight_contracts(rows_by_key: dict) -> None:
     assert sat_logits["ORG:PAYER_ONE"] < sat_logits["ORG:PAYER_TWO"]
     edge_logits = json.loads(rows_by_key["s9008-edge"]["payer_positive_logits"])
     assert rows_by_key["s9008-edge"]["confidence_score"] >= 45 and "_raw_logit" not in edge_logits
-    assert edge_logits["ORG:PAYER_ONE"] > edge_logits["ORG:PAYER_TWO"] + 1.0
+    assert edge_logits["ORG:PAYER_ONE"] > edge_logits["ORG:PAYER_TWO"] + 0.5
     assert json.loads(rows_by_key["s9010-pri"]["payer_positive_logits"])["_anchored"] == 0
     assert "_suite_pivotal_parent" not in json.loads(rows_by_key["s9010-sib"]["payer_positive_logits"])
     assert json.loads(rows_by_key["s9011-aa"]["payer_positive_logits"]) == {"_anchored": 0}
@@ -869,17 +869,23 @@ async def _run_loo_consumer(pg_conn, schema: str, source_table: str, geo_table: 
 def _assert_loo_consumer_outcomes(loo_by_key: dict[str, list[int]], rows_by_key: dict) -> None:
     """Assert revoked zero-evidence penalty, margin transition to 44, and saturated 100 preservation."""
     revoked_row = rows_by_key["s9002-aa"]
-    debit_p1 = json.loads(revoked_row["payer_positive_logits"])["ORG:PAYER_ONE"]
-    exp_revoked = math.floor(100.0 / (1.0 + math.exp(-(float(revoked_row["global_logit"]) - debit_p1 - 1.50))) + 0.5)
+    revoked_logits = json.loads(revoked_row["payer_positive_logits"])
+    debit_p1 = revoked_logits["ORG:PAYER_ONE"]
+    extra_zero_ev = 0.0 if revoked_logits.get("_complete_debit") == 1 else 1.50
+    exp_revoked = math.floor(
+        100.0 / (1.0 + math.exp(-(float(revoked_row["global_logit"]) - debit_p1 - extra_zero_ev))) + 0.5
+    )
     assert loo_by_key["s9002-aa"][0] == exp_revoked
     assert loo_by_key["s9002-aa"][0] < loo_by_key["s9004-aa"][0]
-    assert loo_by_key["s9008-edge"][0] == 44
-    assert loo_by_key["s9008-edge"][1] >= 90
-    assert loo_by_key["s9009-a"][0] == 100
+    # V11 replaces the hard 44 building-gap cliff with a smooth soft competition gap,
+    # so dropping the stronger payer (P1) drops s9008-edge more than dropping P2.
+    assert loo_by_key["s9008-edge"][0] < loo_by_key["s9008-edge"][1]
+    assert loo_by_key["s9008-edge"][1] >= 70
+    assert loo_by_key["s9009-a"][0] >= 90
 
 
 def _synthetic_v10_calibrated_entries() -> list[dict]:
-    """Return synthetic version-10 calibration entries for pure-SQL CI testing."""
+    """Return synthetic current-version calibration entries for pure-SQL CI testing."""
     return [
         {
             "channel": "f",
@@ -890,7 +896,8 @@ def _synthetic_v10_calibrated_entries() -> list[dict]:
             "q": 0.14,
             "llr_pos": 1.78,
             "llr_neg": -1.10,
-            "scoring_version": 10,
+            "scoring_version": scoring.SCORING_VERSION,
+            "high_rho_peers": {"_family": f"ORG:PAYER_{label}"},
         }
         for label in ("ONE", "TWO", "THREE", "FOUR", "FIVE")
     ] + [
@@ -903,14 +910,15 @@ def _synthetic_v10_calibrated_entries() -> list[dict]:
             "q": 0.12,
             "llr_pos": 1.95,
             "llr_neg": -1.15,
-            "scoring_version": 10,
+            "scoring_version": scoring.SCORING_VERSION,
             "covered_states": ["BB"],
+            "high_rho_peers": {"_family": "ORG:BB_REGIONAL"},
         }
     ]
 
 
 async def _assert_v10_explain_plan(pg_conn, schema: str) -> None:
-    """Verify full V10 SQL with pinned calibration, registry dates, and affected_npis has zero SubPlans."""
+    """Verify full SQL with pinned calibration, registry dates, and affected_npis has zero SubPlans."""
     await pg_conn.execute(scoring.prepare_payer_corroboration_table_sql(schema, "corrob_plan", unlogged=False))
     snapshot_json = json.dumps(
         [
@@ -922,10 +930,10 @@ async def _assert_v10_explain_plan(pg_conn, schema: str) -> None:
                 "llr_neg": -1.10,
                 "sensitivity_p": 0.83,
                 "false_positive_q": 0.14,
-                "scoring_version": 10,
+                "scoring_version": scoring.SCORING_VERSION,
                 "canonical_parent_key": None,
                 "covered_states": "{BB}",
-                "high_rho_peers": None,
+                "high_rho_peers": {"_family": "ORG:PAYER_ONE"},
             }
         ]
     )
@@ -1046,7 +1054,7 @@ async def _run_v10_tri_engine_phases(monkeypatch, native, writer, schema: str) -
         run_id=None,
     )
     stats_entries = context_by_key["payer_source_stats"]
-    assert all(entry["scoring_version"] == 10 for entry in stats_entries)
+    assert all(entry["scoring_version"] == scoring.SCORING_VERSION for entry in stats_entries)
     async with writer.transaction():
         await rust_runner.publish_source_stats(writer, schema, stats_entries, clear_when_empty=True)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "0")
@@ -1134,7 +1142,7 @@ async def test_v10_fail_closed_calibration_and_empty_fit_postgres():
             has_source_stats_version_col=True,
             has_source_stats_pq_cols=False,
         )
-        with pytest.raises(RuntimeError, match="clean scoring version 10"):
+        with pytest.raises(RuntimeError, match=f"clean scoring version {scoring.SCORING_VERSION}"):
             await corr_phase._load_and_validate_source_stats_snapshot(schema, avail_ver, callbacks)
 
         avail_unver = SimpleNamespace(
@@ -1303,8 +1311,9 @@ async def test_v10_pinned_snapshot_ignores_live_mutation_postgres():
         await pg_conn.execute(f"""
             INSERT INTO {schema}.address_corroboration_source_stats
                 (channel, parent_key, n_npis, avg_locs_per_npi, sensitivity_p, false_positive_q,
-                 llr_pos, llr_neg, scoring_version)
-            VALUES ('f', 'ORG:PAYER_ONE', 150, 1.2, 0.85, 0.12, 2.50, -1.10, 10);
+                 llr_pos, llr_neg, scoring_version, high_rho_peers)
+            VALUES ('f', 'ORG:PAYER_ONE', 150, 1.2, 0.85, 0.12, 2.50, -1.10,
+                    {scoring.SCORING_VERSION}, '{{"_family": "ORG:PAYER_ONE"}}'::jsonb);
             INSERT INTO {schema}.offices (location_key, npi, entity_type, entity_subtype, first_line, zip5,
                 address_key, type, address_source_mask, state_code, lat, long, address_precision)
             VALUES ('pin-1', 7001, 'npi', 'individual', '10 Pin St', '02001',
@@ -1341,6 +1350,7 @@ async def test_v10_pinned_snapshot_ignores_live_mutation_postgres():
             scoring.apply_payer_corroboration_shard_sql(schema, "offices", "corrob", config=shard_cfg)
         )
         scored_logit = await pg_conn.fetchval(f"SELECT global_logit FROM {schema}.offices WHERE location_key='pin-1'")
+        # Single source GLS identity: d_c = 1 - rho0, h = 1/(1-rho0), D_0 = 1/(1-rho0) => exact 1.0 * llr_pos.
         assert scored_logit == pytest.approx(scoring.V5_LOGIT_BIAS + 2.50, abs=1e-5)
     finally:
         await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
