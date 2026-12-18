@@ -565,6 +565,8 @@ async def _gather_and_drain(coroutines):
 
 
 async def _export_validated_snapshot(database: Any) -> str:
+    # Caller holds an active transaction; keep it alive while parallel geo-rewrite workers run.
+    await database.status(parallel_io._DISABLE_COORDINATOR_TIMEOUTS_SQL)
     snap_id = str(await database.scalar("SELECT pg_export_snapshot()") or "")
     if not parallel_io._SNAPSHOT_ID_RE.fullmatch(snap_id):
         raise RuntimeError(f"Unexpected PostgreSQL snapshot id: {snap_id!r}")
