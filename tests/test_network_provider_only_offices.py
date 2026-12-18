@@ -274,6 +274,58 @@ def test_mixed_po_bounded_custom_anti_join_and_evidence_probe():
     assert member_sql_no_proj is None and any("_po_pure_network_ids" in clause for clause in filters_no_proj)
 
 
+def test_combined_ordered_list_page_splits_arms_with_top_limit():
+    """Verify combined /npi/all page splits office and PO arms with per-arm ORDER BY + LIMIT."""
+    from api.network_provider_only_npi import combined_ordered_list_page_sql
+
+    mixed = _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True)
+    both = _po_scope(office_ids=(100, 300), pure_po_ids=(200,), mixed_ids=(300,), is_factored=True)
+
+    state_sql = combined_ordered_list_page_sql(
+        both, "(SELECT * FROM office_lookup)", ["c.type IN ('primary')", "state_name = :state"]
+    )
+    assert state_sql.count("ORDER BY npi LIMIT (CAST(:limit AS bigint) + CAST(:start AS bigint))") == 3
+    assert "_po_pure_network_ids" in state_sql and "_po_mixed_network_ids" in state_sql
+    assert "ORDER BY npi LIMIT :limit OFFSET :start" in state_sql and "_po_off_prefix_page" not in state_sql
+
+    prefix_sql = combined_ordered_list_page_sql(
+        mixed,
+        "(SELECT * FROM office_lookup)",
+        ["c.type IN ('primary')"],
+        office_prefix_membership_sql="EXISTS (SELECT 1 FROM office_dict WHERE location_key = office.location_key)",
+    )
+    assert "_po_off_prefix_page AS MATERIALIZED" in prefix_sql and "_po_off_prefix_filled" in prefix_sql
+
+    manifest = _compact_manifest()
+    with scope_module.network_address_read_scope(manifest, (300,), provider_only=mixed) as scope:
+        disc_rel = scope_module.scoped_discovery_address_relation_sql()
+        unfiltered = list_sql_module._provider_plain_network_page(
+            scope, {}, ["c.type IN ('primary')"], "mrf", 10, is_plain=True, address_source=(f"{disc_rel} as c", True)
+        )
+        assert unfiltered is not None
+        assert "_po_off_prefix_page" in unfiltered[2]("ignored") and "pn.npi" in unfiltered[3]
+        state_plan = list_sql_module._provider_plain_network_page(
+            scope,
+            {"state": "IL"},
+            ["c.type IN ('primary')", "state_name = :state"],
+            "mrf",
+            10,
+            is_plain=True,
+            address_source=(f"{disc_rel} as c", True),
+        )
+        assert state_plan is not None and "_po_off_prefix_page" not in state_plan[2]("ignored")
+        zip_plan = list_sql_module._provider_plain_network_page(
+            scope,
+            {"zip_code": "60601"},
+            ["c.type IN ('primary')"],
+            "mrf",
+            10,
+            is_plain=True,
+            address_source=(f"{disc_rel} as c", True),
+        )
+        assert zip_plan is None
+
+
 def test_scoped_public_base_statement_rewrites_unified_table_with_public_guard():
     po = _po_scope(pure_po_ids=(200,), with_custom=True)
     stmt = select(EntityAddressUnified.npi, EntityAddressUnified.address_key).where(EntityAddressUnified.npi == _NPI)

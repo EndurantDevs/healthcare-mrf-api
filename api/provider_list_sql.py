@@ -936,6 +936,19 @@ def _provider_plain_network_page(
     has_inferred_npi = True
     if isinstance(address_source, tuple):
         address_source, has_inferred_npi = address_source
+    if getattr(scope, "is_combined_provider_only", False):
+        from api.network_provider_only_npi import build_combined_list_plain_page
+
+        return build_combined_list_plain_page(
+            scope,
+            filters,
+            clauses,
+            schema,
+            page_end,
+            taxonomy_page=taxonomy_page,
+            address_source=address_source,
+            has_inferred_npi=has_inferred_npi,
+        )
     if getattr(scope, "has_provider_only", False):
         return None
     if scope is None or not scope.is_compact_network_selection or not scope.manifest.supports_location_lookup:

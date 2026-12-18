@@ -1021,6 +1021,18 @@ async def test_list_all_providers_count_state_zip_and_grouped_counts(po_pg):
             _NPI_MIXED_PO_ONLY,
             _NPI_MIXED_MANUAL_OFFICE,
         }
+        mixed_page2 = await _all(session, (_NET_MIXED,), {"limit": "1", "page": "2"})
+        assert [int(entry["npi"]) for entry in mixed_page2["rows"]] == [
+            sorted((_NPI_MIXED_HAS_OFFICE, _NPI_MIXED_PO_ONLY, _NPI_MIXED_MANUAL_OFFICE))[1]
+        ]
+        mixed_il = await _all(session, (_NET_MIXED,), {"state": "IL", "limit": "20"})
+        assert {int(entry["npi"]) for entry in mixed_il["rows"]} == {
+            _NPI_MIXED_HAS_OFFICE,
+            _NPI_MIXED_PO_ONLY,
+            _NPI_MIXED_MANUAL_OFFICE,
+        }
+        combined_il = await _all(session, (_NET_OFFICE, _NET_PURE_PO), {"state": "IL", "limit": "20"})
+        assert {int(entry["npi"]) for entry in combined_il["rows"]} == {_NPI_OFFICE_AND_PO, _NPI_PURE_PO}
         assert (await _all(session, (_NET_MIXED,), {"count_only": "1"}))["rows"] == 3
         assert (await _all(session, (_NET_MIXED,), {"count_only": "1", "min_address_score": "85"}))["rows"] == 0
 
