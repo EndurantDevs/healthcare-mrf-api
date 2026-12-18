@@ -47454,29 +47454,9 @@ async def _resume_partition_plan(
     checkpoint: dict[str, Any],
     start_hash: str,
 ) -> LastUpdatedPartitionResume:
-    checkpoint_resource_type = _last_updated_partition_checkpoint_resource_type(resource_type)
-    if _clean_text(checkpoint.get("start_url_hash")) != start_hash or not _has_matching_pagination_checkpoint_identity(
-        checkpoint, context
-    ):
-        raise RuntimeError("provider_directory_last_updated_partition_checkpoint_lineage_conflict")
-    previous_owner_run_id = _clean_text(checkpoint.get("owner_run_id"))
-    if previous_owner_run_id and previous_owner_run_id != context.owner_run_id:
-        await _adopt_pagination_checkpoint_owner(
-            context,
-            checkpoint_resource_type,
-            previous_owner_run_id,
-            checkpoint,
-            start_hash,
-        )
-    checkpoint_resume = _last_updated_partition_resume_from_checkpoint(
-        _clean_text(checkpoint.get("next_url")),
-        config,
-    )
-    return replace(
-        checkpoint_resume,
-        pages_processed=int(checkpoint.get("pages_processed") or 0),
-        rows_processed=int(checkpoint.get("rows_processed") or 0),
-    )
+    from process.provider_directory_partition_successor import resume_partition_plan
+
+    return await resume_partition_plan(sys.modules[__name__], context, resource_type, config, checkpoint, start_hash)
 
 
 async def _initialize_partition_plan(

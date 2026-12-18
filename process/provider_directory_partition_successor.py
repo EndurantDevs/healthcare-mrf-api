@@ -422,3 +422,85 @@ async def partition_checkpoint_renewals(checkpoints, identity, counts, source_id
     )
     renewals.extend(renewal for renewal in checked if renewal is not None)
     return renewals, companion_starts
+
+
+def _is_untouched_split_mismatch(directory, context, config, checkpoint, checkpoint_resume) -> bool:
+    """Return whether a direct retry adopted a zero-pass split_count_mismatch census."""
+    plan = checkpoint_resume.plan
+    census = checkpoint_resume.census
+    if (
+        not context.retry_of_run_id
+        or not context.lineage_verified
+        or directory._clean_text(checkpoint.get("state")) != directory.PAGINATION_CHECKPOINT_ACTIVE
+        or checkpoint.get("completed_at") is not None
+        or int(checkpoint.get("rows_processed") or 0) != 0
+        or directory._json_object(checkpoint.get("completeness_json")) != {}
+        or config.end is not None
+        or config.census_mode is not None
+        or config.versioned_search_limit is not None
+        or plan.status is not directory.PlanStatus.FAILED
+        or plan.failure is None
+        or plan.failure.code != "split_count_mismatch"
+        or any(window.passes for window in plan.windows.values())
+        or census.failure is not None
+        or census.ranged_root_post is not None
+        or census.unfiltered_post is not None
+    ):
+        return False
+    root_window = plan.windows.get("root")
+    return (
+        root_window is not None
+        and root_window.count is not None
+        and census.unfiltered_pre == census.ranged_root_pre == root_window.count
+    )
+
+
+async def renew_direct_retry_split_mismatch(directory, context, resource_type, config, checkpoint, checkpoint_resume):
+    """Renew an untouched split_count_mismatch census on verified direct retry."""
+    if not _is_untouched_split_mismatch(directory, context, config, checkpoint, checkpoint_resume):
+        return None
+    renewed_plan = directory._new_last_updated_partition_plan(config, canonical_api_base=context.canonical_api_base)
+    if renewed_plan.windows["root"].end <= checkpoint_resume.plan.windows["root"].end:
+        return None
+    proof_counts = await directory._legacy_partition_candidate_proof_counts(context, resource_type)
+    if proof_counts.staged_candidate_count or proof_counts.pass1_unique or proof_counts.pass2_unique:
+        return None
+    await directory._save_last_updated_partition_plan(
+        context,
+        resource_type,
+        config,
+        renewed_plan,
+        census=directory.LastUpdatedCompletenessCensus(),
+        pages_processed=0,
+        rows_processed=0,
+    )
+    return directory.LastUpdatedPartitionResume(plan=renewed_plan)
+
+
+async def resume_partition_plan(directory, context, resource_type, config, checkpoint, start_hash):
+    """Adopt a verified partition checkpoint and renew untouched split-mismatch censuses."""
+    checkpoint_resource_type = directory._last_updated_partition_checkpoint_resource_type(resource_type)
+    if directory._clean_text(checkpoint.get("start_url_hash")) != start_hash or not (
+        directory._has_matching_pagination_checkpoint_identity(checkpoint, context)
+    ):
+        raise RuntimeError("provider_directory_last_updated_partition_checkpoint_lineage_conflict")
+    previous_owner = directory._clean_text(checkpoint.get("owner_run_id"))
+    adopted = bool(previous_owner and previous_owner != context.owner_run_id)
+    if adopted:
+        await directory._adopt_pagination_checkpoint_owner(
+            context, checkpoint_resource_type, previous_owner, checkpoint, start_hash
+        )
+    checkpoint_resume = directory._last_updated_partition_resume_from_checkpoint(
+        directory._clean_text(checkpoint.get("next_url")), config
+    )
+    if adopted:
+        renewed = await renew_direct_retry_split_mismatch(
+            directory, context, resource_type, config, checkpoint, checkpoint_resume
+        )
+        if renewed is not None:
+            return renewed
+    return replace(
+        checkpoint_resume,
+        pages_processed=int(checkpoint.get("pages_processed") or 0),
+        rows_processed=int(checkpoint.get("rows_processed") or 0),
+    )
