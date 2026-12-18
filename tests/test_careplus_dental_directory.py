@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """CarePlus clinic roster reconciliation and prepared-source admission tests."""
 
+import importlib
 from collections import Counter
 from types import SimpleNamespace
 
@@ -286,6 +287,7 @@ async def test_capture_replays_the_same_run_and_persists_qualification(monkeypat
         assert list(first.iter_resources()) == list(second.iter_resources())
         assert second.proof["retained_raw_reused"] is True
         assert first.proof["capture_sha256"] == second.proof["capture_sha256"]
+        assert first.proof["capture_format_version"] == contract.CAPTURE_FORMAT_VERSION
         assert first.proof["clinician_profiles"] == {"total": 1, "with_verified_npi": 1, "without_npi": 0}
         assert first.proof["clinician_clinic_roles"] == {"total": 14, "with_verified_npi": 14, "without_npi": 0}
     assert calls == {"download": 1, "resolve": 1}
@@ -331,3 +333,7 @@ async def test_integration_copies_only_qualified_resources(monkeypatch):
     )
     assert import_summary[0] == [integration.SOURCE_ID]
     assert import_summary[2] == writes == count_by_family
+    assert integration.ADAPTER_ID == "careplus-dental-directory-html-v1"
+    directory_module = importlib.import_module("process.provider_directory_fhir")
+    endpoint = directory_module._provider_directory_api_endpoint_row(integration.source_row(None))
+    assert endpoint["endpoint_id"] == "c2174e9bbeefd34bf7528ee0eeb4fe5623b2602aec520d3d8a07cbac619e6951"

@@ -482,7 +482,9 @@ async def _read_shard(capture, session, url, state, plans, cancel_check):
         require(
             response.status == 200
             and response.content_type == "application/json"
-            and [response.content_length, response.headers.get("ETag"), response.headers.get("Last-Modified")] == state,
+            and response.content_length in (None, length)
+            and not response.headers.get("Content-Encoding")
+            and [response.headers.get("ETag"), response.headers.get("Last-Modified")] == [etag, modified],
             "publisher_shard_changed",
         )
         stream = _HashedStream(response.content, length)

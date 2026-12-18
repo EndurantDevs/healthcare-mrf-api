@@ -87,10 +87,10 @@ def test_rejects_untrusted_or_duplicate_issuer_shards():
 class _Response:
     status = 200
     content_type = "application/json"
-    headers = {"ETag": '"test-etag"'}
 
-    def __init__(self, body):
-        self.content_length = len(body)
+    def __init__(self, body, *, content_length="auto", headers=None):
+        self.content_length = len(body) if content_length == "auto" else content_length
+        self.headers = {"ETag": '"test-etag"'} if headers is None else dict(headers)
         self.content = self
         self._file = io.BytesIO(body)
 
@@ -189,6 +189,41 @@ async def test_other_year_only_declared_tier_succeeds():
     assert proof["tiers_by_plan"] == {_SHOP: ["PREFERRED"]}
     assert proof["declared_tiers_observed_only_in_other_years"] == {_SHOP: {"SITEOFSERVICE-FIREFLY": [2027]}}
     assert not any("firefly" in json.dumps(resource).lower() for resource in resources)
+
+
+@pytest.mark.asyncio
+async def test_shard_get_verifies_stream_size():
+    plans_by_id = cho._shop_plans([_plan(_SHOP, [2026, 2027])], {_SHOP})
+    provider_records = [
+        _test_provider("INDIVIDUAL", name={"first": "Test", "last": "Clinician"}, npi="1234567893"),
+        _test_provider("FACILITY", facility_name="Test Clinic"),
+    ]
+    body = json.dumps(provider_records).encode()
+    shard_metadata_values = [len(body), '"test-etag"', None]
+    with closing(sqlite3.connect(":memory:")) as database:
+        capture = cho.Capture(database)
+        for bad_response in (
+            _Response(body, content_length=len(body) + 1),
+            _Response(body, content_length=None, headers={"ETag": '"test-etag"', "Content-Encoding": "gzip"}),
+            _Response(body, content_length=None, headers={"ETag": '"other-etag"'}),
+        ):
+            with pytest.raises(ValueError, match="publisher_shard_changed"):
+                await cho._read_shard(capture, bad_response, _MUTABLE_ORIGIN, shard_metadata_values, plans_by_id, _nop)
+        with pytest.raises(ValueError, match="publisher_shard_incomplete"):
+            await cho._read_shard(
+                capture,
+                _Response(body, content_length=None),
+                _MUTABLE_ORIGIN,
+                [len(body) + 1, '"test-etag"', None],
+                plans_by_id,
+                _nop,
+            )
+        await cho._read_shard(
+            capture, _Response(body, content_length=None), _MUTABLE_ORIGIN, shard_metadata_values, plans_by_id, _nop
+        )
+        with database:
+            proof = capture.complete(plans_by_id, [_MUTABLE_ORIGIN])
+    assert proof["source_rows_scanned"] == 2
 
 
 @pytest.mark.asyncio
