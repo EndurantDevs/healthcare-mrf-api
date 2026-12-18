@@ -1101,54 +1101,59 @@ def _build_reference_accumulator(npis_a_tuple, npis_b_tuple) -> _HydrationAccumu
 @pytest.mark.asyncio
 async def test_streaming_builder_matches_batch_reference_across_bindings(monkeypatch):
     """Streaming per-code builder merges CPT/HCPCS aliases across bindings with exact parity."""
-    from collections import defaultdict
 
     from process import plan_cost_efficiency_build as build_mod
 
     selection, proj_by_ord, catalog, npis_a_tuple, npis_b_tuple = _multi_binding_stream_fixture()
     _patch_streaming_ptg_stubs(monkeypatch, proj_by_ord, npis_a_tuple, npis_b_tuple)
 
-    stream_strata, stream_rates_by_key, stream_valid_until = await build_mod._stream_benchmarks_and_provider_rates(
+    stream_strata, provider_spill, stream_valid_until = await build_mod._stream_benchmarks_and_provider_rates(
         object(),
         selection=selection,
         catalog=catalog,
         rates_as_of=date(2026, 9, 1),
         max_cached_provider_set_npis=40,
+        spill_bucket_count=4,
     )
-    assert stream_valid_until == date(2026, 10, 31)
-    assert all(not stratum.npi_rate_cents for _, stratum in stream_strata)
+    try:
+        assert stream_valid_until == date(2026, 10, 31)
+        assert all(not stratum.npi_rate_cents for _, stratum in stream_strata)
 
-    ref_strata, ref_rates, ref_valid_until = _build_benchmarks(
-        _build_reference_accumulator(npis_a_tuple, npis_b_tuple), catalog
-    )
-    assert build_mod._benchmark_copy_records(stream_strata) == build_mod._benchmark_copy_records(ref_strata)
-    assert stream_valid_until == ref_valid_until
+        ref_strata, ref_rates, ref_valid_until = _build_benchmarks(
+            _build_reference_accumulator(npis_a_tuple, npis_b_tuple), catalog
+        )
+        assert build_mod._benchmark_copy_records(stream_strata) == build_mod._benchmark_copy_records(ref_strata)
+        assert stream_valid_until == ref_valid_until
 
-    classes_by_npi: dict[int, list[str]] = defaultdict(list)
-    for npi, bclass in stream_rates_by_key:
-        classes_by_npi[npi].append(bclass)
-    for bclasses in classes_by_npi.values():
-        bclasses.sort()
-    assembly_ctx = build_mod._make_assembly_context(stream_strata, catalog)
-    spec_map = {npis_a_tuple[0]: "internal_medicine"}
-    claims_map = {npis_a_tuple[0]: [("99213", 400.0), ("99214", 600.0), ("99215", 300.0)]}
-    stream_rows = build_mod._assemble_provider_batch_from_arrays(
-        assembly_ctx,
-        batch_npis=sorted(classes_by_npi),
-        classes_by_npi=classes_by_npi,
-        provider_rates=stream_rates_by_key,
-        specialty_by_npi=spec_map,
-        claims_top12_by_npi=claims_map,
-    )
-    ref_rows = _assemble_provider_records(
-        strata=ref_strata,
-        provider_rates=ref_rates,
-        specialty_by_npi=spec_map,
-        claims_top12_by_npi=claims_map,
-        catalog=catalog,
-    )
-    assert stream_rows == ref_rows
-    assert not stream_rates_by_key
+        from process.provider_quality_parts.commercial_cost_spill import group_bucket_records
+
+        assembly_ctx = build_mod._make_assembly_context(stream_strata, catalog)
+        spec_map = {npis_a_tuple[0]: "internal_medicine"}
+        claims_map = {npis_a_tuple[0]: [("99213", 400.0), ("99214", 600.0), ("99215", 300.0)]}
+        stream_rows: list[tuple] = []
+        for _bucket_idx, bucket_records in provider_spill.iter_buckets():
+            ordered_npis, classes_by_npi, rates_by_key = group_bucket_records(bucket_records)
+            stream_rows.extend(
+                build_mod._assemble_provider_batch_from_lists(
+                    assembly_ctx,
+                    batch_npis=ordered_npis,
+                    classes_by_npi=classes_by_npi,
+                    provider_rates=rates_by_key,
+                    specialty_by_npi=spec_map,
+                    claims_top12_by_npi=claims_map,
+                )
+            )
+        stream_rows.sort(key=lambda row: (row[0], row[1]))
+        ref_rows = _assemble_provider_records(
+            strata=ref_strata,
+            provider_rates=ref_rates,
+            specialty_by_npi=spec_map,
+            claims_top12_by_npi=claims_map,
+            catalog=catalog,
+        )
+        assert stream_rows == ref_rows
+    finally:
+        provider_spill.cleanup()
 
 
 def test_provider_set_cache_enforces_strict_hard_npi_budget():
@@ -1168,11 +1173,12 @@ def test_provider_set_cache_enforces_strict_hard_npi_budget():
     assert cache.get(0, "ps_huge") is None
 
 
-def _make_streaming_copy_prepared():
-    """Return a minimal _PreparedGenerationData with 5 compact provider arrays for streaming COPY tests."""
-    from array import array
+def _make_streaming_copy_prepared(*, bucket_count: int = 2):
+    """Return a minimal _PreparedGenerationData backed by a real sharded spill for streaming COPY tests."""
+    import numpy as np
 
     from process import plan_cost_efficiency_build as build_mod
+    from process.provider_quality_parts.commercial_cost_spill import ShardedProviderRateSpill
 
     selection, _proj, catalog, _first, _second = _multi_binding_stream_fixture()
     stratum = build_mod.BenchmarkStratum(
@@ -1196,9 +1202,14 @@ def _make_streaming_copy_prepared():
         commercial_to_medicare_median=1.67,
         npi_rate_cents={},
     )
-    provider_rates_by_key = {
-        (1000000000 + offset, "professional"): (array("h", [0]), array("q", [10_000 + offset])) for offset in range(5)
-    }
+    spill = ShardedProviderRateSpill(bucket_count=bucket_count)
+    spill.append_code_arrays(
+        code_index=0,
+        billing_class="professional",
+        npis=np.array([1000000000 + offset for offset in range(5)], dtype=np.uint64),
+        rate_cents=np.array([10_000 + offset for offset in range(5)], dtype=np.uint32),
+    )
+    spill.finalize_writes()
     return build_mod._PreparedGenerationData(
         selection=selection,
         catalog=catalog,
@@ -1207,20 +1218,14 @@ def _make_streaming_copy_prepared():
         valid_until=None,
         strata=[(0, stratum)],
         benchmark_records=build_mod._benchmark_copy_records([(0, stratum)]),
-        provider_rates=provider_rates_by_key,
+        provider_spill=spill,
         eligible_benchmark_count=1,
-        provider_count=5,
     )
 
 
-@pytest.mark.asyncio
-async def test_streaming_copy_uses_single_repeatable_read_connection(monkeypatch):
-    """Streaming COPY uses one REPEATABLE READ connection, frees arrays, and sends list[int] to asyncpg."""
+def _install_streaming_copy_driver_fakes(monkeypatch, build_mod, token_values):
     from contextlib import asynccontextmanager
 
-    from process import plan_cost_efficiency_build as build_mod
-
-    prepared = _make_streaming_copy_prepared()
     copied_batches: list[list[tuple]] = []
     tx_isolations: list[str] = []
 
@@ -1229,6 +1234,13 @@ async def test_streaming_copy_uses_single_repeatable_read_connection(monkeypatch
         async def transaction(self, *, isolation: str):
             tx_isolations.append(isolation)
             yield self
+
+        async def fetchrow(self, sql_text, *_args):
+            if "reference_family_result_generation" in sql_text:
+                lineage, gen = token_values.pop(0)
+                return {"lineage_id": lineage, "local_generation": gen}
+            cnt, upd, prov_sum = token_values.pop(0)
+            return {"row_count": cnt, "max_updated_at": upd, "prov_sum": prov_sum}
 
         async def copy_records_to_table(self, table_name, *, schema_name, columns, records):
             assert table_name == "provider" and schema_name == "plan_cost_gen_0123456789abcdef0123"
@@ -1241,23 +1253,85 @@ async def test_streaming_copy_uses_single_repeatable_read_connection(monkeypatch
 
     async def _fake_meta(_driver, *, schema, npis, anchor_year):
         assert schema == "mrf" and anchor_year == 2024 and len(npis) <= 2
+        assert all(type(npi_val) is int for npi_val in npis)
         return {}, {}
 
     monkeypatch.setattr(build_mod, "COPY_BATCH_SIZE", 2)
     monkeypatch.setattr(build_mod.db, "acquire", _fake_acquire)
     monkeypatch.setattr(build_mod, "load_provider_metadata_on_driver", _fake_meta)
+    return copied_batches, tx_isolations
 
-    await build_mod._copy_provider_batches_streaming(
-        prepared, cfg=build_mod.BuildConfig(schema="mrf"), gen_schema="plan_cost_gen_0123456789abcdef0123"
-    )
-    assert tx_isolations == ["repeatable_read"]
-    assert [len(batch) for batch in copied_batches] == [2, 2, 1]
-    assert not prepared.provider_rates
-    assert all(
-        isinstance(copied_row[10], list) and isinstance(copied_row[11], list)
-        for batch in copied_batches
-        for copied_row in batch
-    )
+
+@pytest.mark.asyncio
+async def test_streaming_copy_uses_per_bucket_repeatable_read_and_token_guard(monkeypatch):
+    """Streaming COPY uses short per-bucket REPEATABLE READ txs, native Python ints, and detects mid-run swaps."""
+    from process import plan_cost_efficiency_build as build_mod
+
+    monkeypatch.delenv("HLTHPRT_PRICING_TAXONOMY_PUBLICATION_SCHEMA", raising=False)
+    token_values = [
+        ("lin-1", 2),
+        (100, None, 5000),
+        ("lin-1", 2),
+        (100, None, 5000),
+        ("lin-1", 2),
+        (100, None, 5000),
+    ]
+    copied_batches, tx_isolations = _install_streaming_copy_driver_fakes(monkeypatch, build_mod, token_values)
+    prepared = _make_streaming_copy_prepared(bucket_count=2)
+    prepared.expected_metadata_token = (("lin-1", 2), (100, None, 5000))
+    try:
+        copied_count = await build_mod._copy_provider_batches_streaming(
+            prepared, cfg=build_mod.BuildConfig(schema="mrf"), gen_schema="plan_cost_gen_0123456789abcdef0123"
+        )
+        assert copied_count == 5
+        assert tx_isolations == ["repeatable_read", "repeatable_read", "repeatable_read"]
+        assert sum(len(batch) for batch in copied_batches) == 5
+        assert all(
+            isinstance(copied_row[10], list)
+            and isinstance(copied_row[11], list)
+            and all(type(idx_val) is int for idx_val in copied_row[10])
+            and all(type(rate_val) is int for rate_val in copied_row[11])
+            for batch in copied_batches
+            for copied_row in batch
+        )
+    finally:
+        prepared.provider_spill.cleanup()
+
+    swapped = _make_streaming_copy_prepared(bucket_count=2)
+    swapped.expected_metadata_token = (("lin-1", 2), (100, None, 5000))
+    # Bucket 0 passes; bucket 1 sees an independent claims-pricing swap -> must fail closed!
+    token_values[:] = [("lin-1", 2), (100, None, 5000), ("lin-1", 2), (101, None, 5100)]
+    try:
+        with pytest.raises(RuntimeError, match="Provider-quality metadata changed"):
+            await build_mod._copy_provider_batches_streaming(
+                swapped, cfg=build_mod.BuildConfig(schema="mrf"), gen_schema="plan_cost_gen_0123456789abcdef0123"
+            )
+    finally:
+        swapped.provider_spill.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_quality_metadata_token_logical_input_revision(monkeypatch):
+    """read_quality_metadata_token uses logical input_revision when taxonomy publication schema is set."""
+    from process.provider_quality_parts.commercial_cost_spill import read_quality_metadata_token
+
+    monkeypatch.setenv("HLTHPRT_PRICING_TAXONOMY_PUBLICATION_SCHEMA", "pricing_taxonomy_publication")
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
+
+    class _LogicalDriver:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def fetchrow(self, sql: str, *_args):
+            self.queries.append(sql)
+            if "reference_family_result_generation" in sql:
+                return {"lineage_id": "lin-1", "local_generation": 2}
+            return {"input_revision": 7}
+
+    logical_driver = _LogicalDriver()
+    logical_token = await read_quality_metadata_token(logical_driver, schema="mrf", anchor_year=2023)
+    assert logical_token == (("lin-1", 2), ("input_revision", 7))
+    assert any("procedure_taxonomy_publication" in query for query in logical_driver.queries)
 
 
 @pytest.mark.asyncio
@@ -1435,6 +1509,8 @@ def _build_v4_fake_session(group_one_npis, group_two_npis):
     class _FakeV4Session:
         async def execute(self, stmt, params):
             sql_text = str(stmt)
+            if "ptg2_v3_price_attr" in sql_text:
+                return []
             if "provider_set_key" in sql_text:
                 return [
                     (pset_key, count_by_pset[pset_key]) for pset_key in params["pset_keys"] if pset_key in count_by_pset
@@ -1571,17 +1647,25 @@ async def test_v4_direct_streaming_exact_parity_empty_set_and_truncation(monkeyp
         specialty_top12={},
         global_core_top12=(("99213", 1e9),),
     )
-    strata, provider_rates, valid_until = await build_mod._stream_benchmarks_and_provider_rates(
-        fake_session, selection=selection, catalog=catalog, rates_as_of=date(2026, 9, 1)
+    strata, provider_spill, valid_until = await build_mod._stream_benchmarks_and_provider_rates(
+        fake_session, selection=selection, catalog=catalog, rates_as_of=date(2026, 9, 1), spill_bucket_count=4
     )
-    assert len(strata) == 1
-    code_idx, stratum = strata[0]
-    assert code_idx == 0 and stratum.code == "99213" and stratum.is_eligible is True
-    assert stratum.provider_set_n == 2
-    assert valid_until == date(2026, 11, 30)
-    code_indices_arr, rate_cents_arr = provider_rates[(group_two_npis[0], "professional")]
-    assert rate_cents_arr.typecode == "I"
-    assert list(code_indices_arr) == [0] and list(rate_cents_arr) == [11_000]
+    try:
+        from process.provider_quality_parts.commercial_cost_spill import group_bucket_records
+
+        assert len(strata) == 1
+        code_idx, stratum = strata[0]
+        assert code_idx == 0 and stratum.code == "99213" and stratum.is_eligible is True
+        assert stratum.provider_set_n == 2
+        assert valid_until == date(2026, 11, 30)
+        rates_by_key: dict[tuple[int, str], tuple[list[int], list[int]]] = {}
+        for _bucket_idx, bucket_records in provider_spill.iter_buckets():
+            _npis, _classes, bucket_map = group_bucket_records(bucket_records)
+            rates_by_key.update(bucket_map)
+        code_indices_list, rate_cents_list = rates_by_key[(group_two_npis[0], "professional")]
+        assert code_indices_list == [0] and rate_cents_list == [11_000]
+    finally:
+        provider_spill.cleanup()
 
 
 @pytest.mark.asyncio
@@ -1635,3 +1719,375 @@ async def test_v4_price_integrity_and_per_raw_variant_admission(monkeypatch):
     )
     variants, truncated = v4_mod._collect_binding_code_keys(fake_binding, max_occurrences=3)
     assert len(variants) == 2 and not truncated
+
+
+def test_price_attr_fast_filter_differential_parity_and_fail_closed():
+    """Single-load _PriceAttrFastFilter matches _version_three_price_payload + parse_comparable_commercial_atom."""
+    from types import SimpleNamespace
+
+    from api import ptg2_serving as serving
+    from process.provider_quality_parts.commercial_cost_scoring import parse_comparable_commercial_atom
+    from process.provider_quality_parts.commercial_cost_streaming import pack_comparable_atom
+    from process.provider_quality_parts.commercial_cost_v4_reader import build_price_attr_fast_filter
+    from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
+
+    values_by_key = {
+        ("negotiated_type", 1): "negotiated",
+        ("negotiated_type", 2): "fee schedule",
+        ("negotiated_type", 3): "percentage",
+        ("expiration_date", 10): "2026-12-31",
+        ("expiration_date", 11): "2026-06-01",
+        ("service_code", 20): ["11"],
+        ("service_code", 21): ["22"],
+        ("service_code", 22): ["21"],
+        ("service_code", 23): [],
+        ("billing_class", 30): "professional",
+        ("billing_class", 31): "institutional",
+        ("setting", 40): "outpatient",
+        ("setting", 41): "inpatient",
+        ("billing_code_modifier", 50): [],
+        ("billing_code_modifier", 51): ["26"],
+        ("additional_information", 60): None,
+    }
+    rates_as_of = date(2026, 9, 1)
+    for const_vals in ({}, {"billing_class": "professional", "setting": "outpatient"}):
+        fast = build_price_attr_fast_filter(
+            values_by_key=values_by_key, constant_values=const_vals, rates_as_of=rates_as_of
+        )
+        test_atoms = [
+            SimpleNamespace(negotiated_rate="125.50", attribute_keys=(1, 10, 20, 30, 40, 50, 60)),
+            SimpleNamespace(negotiated_rate="250.00", attribute_keys=(2, 10, 21, 30, None, None, None)),
+            SimpleNamespace(negotiated_rate="4500.00", attribute_keys=(1, 10, 23, 31, 40, 50, 60)),
+            SimpleNamespace(negotiated_rate="4500.00", attribute_keys=(1, 10, 22, 31, 40, 50, 60)),
+            SimpleNamespace(negotiated_rate="125.50", attribute_keys=(3, 10, 20, 30, 40, 50, 60)),
+            SimpleNamespace(negotiated_rate="125.50", attribute_keys=(1, 11, 20, 30, 40, 50, 60)),
+            SimpleNamespace(negotiated_rate="125.50", attribute_keys=(1, 10, 20, 30, 41, 50, 60)),
+            SimpleNamespace(negotiated_rate="125.50", attribute_keys=(1, 10, 20, 30, 40, 51, 60)),
+            SimpleNamespace(negotiated_rate="0.00", attribute_keys=(1, 10, 20, 30, 40, 50, 60)),
+        ]
+        for raw_atom in test_atoms:
+            atom_payload = serving._version_three_price_payload(raw_atom, values_by_key, const_vals)
+            ref_parsed = parse_comparable_commercial_atom(atom_payload, arrangement="ffs", rates_as_of=rates_as_of)
+            ref_packed = pack_comparable_atom(ref_parsed) if ref_parsed is not None else None
+            assert fast.parse_and_pack_atom(raw_atom) == ref_packed
+
+    fast_default = build_price_attr_fast_filter(
+        values_by_key=values_by_key, constant_values={}, rates_as_of=rates_as_of
+    )
+    # Fail closed on missing dictionary key even when another slot (modifier) would reject the atom!
+    with pytest.raises(PTG2ManifestArtifactError, match="dictionary key is missing"):
+        fast_default.parse_and_pack_atom(
+            SimpleNamespace(negotiated_rate="100.00", attribute_keys=(1, 10, 999, 30, 40, 51, 60))
+        )
+    with pytest.raises(PTG2ManifestArtifactError, match="invalid attribute-key count"):
+        fast_default.parse_and_pack_atom(SimpleNamespace(negotiated_rate="100.00", attribute_keys=(1, 10)))
+
+
+def _sample_rate_map_for_class(rate_hi: int) -> dict[int, list[int]]:
+    """Build deterministic multi-rate fixture covering 10-digit NPIs and single-rate wraparound."""
+    import random
+
+    rng = random.Random(42)
+    raw_by_npi: dict[int, list[int]] = {1000000001: [10_000], 9999999999: [20_000, 20_001]}
+    for offset in range(60):
+        raw_by_npi[1000000010 + offset] = [rng.randint(2_000, rate_hi) for _ in range(rng.randint(1, 7))]
+    return raw_by_npi
+
+
+def _assert_array_stratum_matches_dict_reference(bclass: str, ref_cents: int | None, rate_hi: int) -> None:
+    """Assert vectorized collector and array stratum selection match dict reference bit-for-bit."""
+    import numpy as np
+
+    from process.provider_quality_parts import commercial_cost_streaming as stream_mod
+    from process.provider_quality_parts.commercial_cost_scoring import (
+        compute_distinct_npi_median,
+        select_benchmark_stratum,
+        select_benchmark_stratum_arrays,
+    )
+
+    raw_by_npi = _sample_rate_map_for_class(rate_hi)
+    collector = stream_mod.CompactNpiRateCollector(bclass)
+    npis_by_rate: dict[int, list[int]] = {}
+    for npi_val, rate_list in raw_by_npi.items():
+        for rate_val in rate_list:
+            npis_by_rate.setdefault(rate_val, []).append(npi_val)
+    for rate_val, npi_list in npis_by_rate.items():
+        collector.add_npi_rate_batch(np.asarray(npi_list, dtype=np.uint64), rate_val)
+
+    ref_medians_by_npi = {
+        npi_val: med
+        for npi_val, rate_list in raw_by_npi.items()
+        if (med := compute_distinct_npi_median(rate_list, billing_class=bclass)) is not None
+    }
+    got_npis, got_meds = collector.finalize_arrays()
+    assert dict(zip(got_npis.tolist(), got_meds.tolist(), strict=True)) == ref_medians_by_npi
+
+    stratum_key = ("negotiated", "outpatient" if bclass == "institutional" else "office")
+    ref_stratum = select_benchmark_stratum(
+        code_system="CPT",
+        code="99213",
+        billing_class=bclass,
+        npi_medians_by_type={stratum_key: ref_medians_by_npi},
+        provider_sets_by_type={stratum_key: 7},
+        medicare_ref_cents=ref_cents,
+    )
+    got_stratum, win_npis, win_rates = select_benchmark_stratum_arrays(
+        code_system="CPT",
+        code="99213",
+        billing_class=bclass,
+        resolve_stratum_arrays=lambda sk: (got_npis, got_meds) if sk == stratum_key else None,
+        provider_sets_by_type={stratum_key: 7},
+        medicare_ref_cents=ref_cents,
+    )
+    assert ref_stratum is not None and got_stratum is not None
+    assert dict(zip(win_npis.tolist(), win_rates.tolist(), strict=True)) == dict(ref_stratum.npi_rate_cents)
+    assert (got_stratum.p10_cents, got_stratum.p50_cents, got_stratum.p90_cents, got_stratum.peer_n) == (
+        ref_stratum.p10_cents,
+        ref_stratum.p50_cents,
+        ref_stratum.p90_cents,
+        ref_stratum.peer_n,
+    )
+    assert (got_stratum.sanity_low_cents, got_stratum.sanity_high_cents) == (
+        ref_stratum.sanity_low_cents,
+        ref_stratum.sanity_high_cents,
+    )
+
+
+def test_numpy_collector_and_array_stratum_selection_differential_parity(monkeypatch):
+    """Vectorized uint64 collector and select_benchmark_stratum_arrays match dict reference exactly."""
+    from process.provider_quality_parts import commercial_cost_streaming as stream_mod
+
+    monkeypatch.setattr(stream_mod, "_COMPACT_PENDING_LIMIT", 50)
+    for bclass, ref_cents, rate_hi in (("professional", 12_000, 40_000), ("institutional", None, 50_000_000)):
+        _assert_array_stratum_matches_dict_reference(bclass, ref_cents, rate_hi)
+
+
+def test_sharded_spill_integrity_and_fail_closed_checks():
+    """ShardedProviderRateSpill validates record size, ascending code_index, and cleans up temp dir."""
+    import numpy as np
+
+    from process.provider_quality_parts.commercial_cost_spill import (
+        SPILL_RECORD_DTYPE,
+        ShardedProviderRateSpill,
+        group_bucket_records,
+    )
+
+    assert SPILL_RECORD_DTYPE.itemsize == 15
+    spill = ShardedProviderRateSpill(bucket_count=4)
+    root_path = spill.bucket_path(0).parent
+    try:
+        spill.append_code_arrays(
+            code_index=0,
+            billing_class="professional",
+            npis=np.array([1000000001, 1000000002], dtype=np.uint64),
+            rate_cents=np.array([10_000, 12_000], dtype=np.uint32),
+        )
+        spill.append_code_arrays(
+            code_index=1,
+            billing_class="professional",
+            npis=np.array([1000000001], dtype=np.uint64),
+            rate_cents=np.array([15_000], dtype=np.uint32),
+        )
+        spill.finalize_writes()
+        # Corrupt one bucket file by truncating 1 byte -> must fail closed!
+        target_path = spill.bucket_path(1)
+        raw_bucket_bytes = target_path.read_bytes()
+        target_path.write_bytes(raw_bucket_bytes[:-1])
+        with pytest.raises(RuntimeError, match="byte size mismatch"):
+            list(spill.iter_buckets())
+    finally:
+        spill.cleanup()
+    assert not root_path.exists()
+
+    dup_rec = np.zeros(2, dtype=SPILL_RECORD_DTYPE)
+    dup_rec["npi"] = [1000000001, 1000000001]
+    dup_rec["bclass"] = [0, 0]
+    dup_rec["code_index"] = [3, 3]
+    dup_rec["rate_cents"] = [10_000, 11_000]
+    with pytest.raises(RuntimeError, match="duplicate or non-ascending code_index"):
+        group_bucket_records(dup_rec)
+
+    zero_npi_rec = np.zeros(1, dtype=SPILL_RECORD_DTYPE)
+    zero_npi_rec["npi"] = [0]
+    zero_npi_rec["bclass"] = [0]
+    zero_npi_rec["code_index"] = [0]
+    zero_npi_rec["rate_cents"] = [10_000]
+    with pytest.raises(RuntimeError, match="nonpositive or out-of-range NPI"):
+        group_bucket_records(zero_npi_rec)
+
+    bad_rate_rec = np.zeros(1, dtype=SPILL_RECORD_DTYPE)
+    bad_rate_rec["npi"] = [1000000001]
+    bad_rate_rec["bclass"] = [0]
+    bad_rate_rec["code_index"] = [0]
+    bad_rate_rec["rate_cents"] = [50]
+    with pytest.raises(RuntimeError, match="outside bounds"):
+        group_bucket_records(bad_rate_rec)
+
+
+def test_flat_slab_caches_and_provider_count_store():
+    """Flat-slab GroupNpiCache / PsetGroupCache enforce snapshot eviction and mega-group skip."""
+    from process.provider_quality_parts.commercial_cost_streaming import GroupNpiCache, PsetGroupCache
+    from process.provider_quality_parts.commercial_cost_v4_reader import _SnapshotProviderCountStore
+
+    gcache = GroupNpiCache(max_total_keys=6, max_single_group_keys=4)
+    gcache.put("mrf", 1, 10, [0, 1, 2], True)
+    gcache.put("mrf", 2, 20, [3, 4, 5], True)
+    assert gcache.total_keys == 6
+    # Exceeding cap evicts oldest snapshot (1), keeping snapshot (2)
+    gcache.put("mrf", 2, 21, [6, 7], True)
+    assert gcache.get("mrf", 1, 10) is None
+    entry = gcache.get("mrf", 2, 21)
+    assert entry is not None and entry[0].tolist() == [6, 7] and entry[1] is True
+    # Mega-group > max_single_group_keys is skipped without evicting existing slabs
+    gcache.put("mrf", 2, 22, [1, 2, 3, 4, 5], True)
+    assert gcache.get("mrf", 2, 22) is None
+
+    pcache = PsetGroupCache(max_total_refs=4)
+    pcache.put("mrf", 1, 100, [1, 2])
+    pcache.put("mrf", 2, 200, [3, 4])
+    pcache.put("mrf", 2, 201, [5])
+    assert pcache.get("mrf", 1, 100) is None
+    assert pcache.get("mrf", 2, 201).tolist() == [5]
+
+    store = _SnapshotProviderCountStore()
+    store.set(5, 42)
+    store.set(25_000_000, 7)
+    assert store.get(5) == 42 and store.get(4) is None and store.get(25_000_000) == 7
+
+
+def test_v4_mixed_class_expansion_cap_and_bounded_gather(monkeypatch):
+    """Overflowing expansion cap preserves consumed budget, truncates both classes, and chunks large gathers."""
+    from collections import defaultdict
+
+    import numpy as np
+
+    from process.plan_cost_efficiency_build import _HydrationAccumulator
+    from process.provider_quality_parts import commercial_cost_v4_reader as v4_mod
+
+    monkeypatch.setattr(v4_mod, "_MAX_NPI_KEYS_PER_GATHER", 3)
+    chunks = list(
+        v4_mod._iter_bounded_npi_key_chunks(
+            [
+                np.array([0, 1], dtype=np.uint32),
+                np.array([2, 3, 4, 5], dtype=np.uint32),
+                np.array([6], dtype=np.uint32),
+            ]
+        )
+    )
+    assert [chunk.tolist() for chunk in chunks] == [[0, 1], [2, 3, 4], [5], [6]]
+
+    lookup = v4_mod.NpiScopeLookup(
+        dense_npis=np.array([1000000001, 1000000002, 1000000003, 1000000004], dtype=np.int64),
+        sparse_by_key=None,
+    )
+    acc = _HydrationAccumulator(rates_by_key=defaultdict(lambda: defaultdict(list)), psets_by_key=defaultdict(set))
+    v4_mod._apply_batched_atoms_to_collectors(
+        canon_key=("CPT", "99213"),
+        slices_by_atom={
+            ("institutional", "negotiated", "outpatient", 50_000): [np.array([0, 1], dtype=np.uint32)],
+            ("professional", "negotiated", "office", 10_000): [np.array([0, 1, 2], dtype=np.uint32)],
+        },
+        npi_lookup=lookup,
+        acc=acc,
+        max_code_rate_expansions=4,
+    )
+    assert acc.cleared_expansion_count == 5
+    assert ("CPT", "99213", "institutional") in (acc.truncated_keys or set())
+    assert ("CPT", "99213", "professional") in (acc.truncated_keys or set())
+    assert all(collector.upper_bound_count == 0 for collector in (acc.collectors_by_key or {}).values())
+
+
+def test_combined_v4_legacy_expansion_cap(monkeypatch):
+    """Combined V4 + legacy accumulation shares one exact distinct-pair cap without double-counting duplicates."""
+    from array import array
+    from collections import defaultdict
+
+    import numpy as np
+
+    from process import plan_cost_efficiency_build as build_mod
+    from process.provider_quality_parts import commercial_cost_v4_reader as v4_mod
+    from process.provider_quality_parts.commercial_cost_scoring import ComparableRateAtom
+
+    monkeypatch.setattr(build_mod, "MAX_CODE_RATE_EXPANSIONS", 3)
+    lookup = v4_mod.NpiScopeLookup(
+        dense_npis=np.array([1000000001, 1000000002, 1000000003, 1000000004], dtype=np.int64),
+        sparse_by_key=None,
+    )
+    acc = build_mod._HydrationAccumulator(
+        rates_by_key=defaultdict(lambda: defaultdict(list)), psets_by_key=defaultdict(set)
+    )
+    # V4 adds 3 distinct pairs (at exact cap=3 -> acc.expansion_count stays 0 on fast path).
+    v4_mod._apply_batched_atoms_to_collectors(
+        canon_key=("CPT", "99213"),
+        slices_by_atom={("professional", "negotiated", "office", 10_000): [np.array([0, 1, 2], dtype=np.uint32)]},
+        npi_lookup=lookup,
+        acc=acc,
+        max_code_rate_expansions=3,
+    )
+    assert not acc.truncated_keys
+    # Legacy adds a duplicate pair already held by V4 -> stays at 3, must NOT truncate!
+    atom = ComparableRateAtom("professional", "negotiated", "office", 10_000, date(2026, 12, 31))
+    build_mod._record_pset_atoms(
+        canon_system="CPT",
+        code="99213",
+        binding_ordinal=1,
+        ps_id="ps_dup",
+        parsed_atoms=[atom],
+        npis=array("q", [1000000001]),
+        acc=acc,
+    )
+    assert not acc.truncated_keys
+    # Legacy adds a 4th genuinely new pair -> exceeds cap=3 and truncates BOTH classes!
+    build_mod._record_pset_atoms(
+        canon_system="CPT",
+        code="99213",
+        binding_ordinal=1,
+        ps_id="ps_new",
+        parsed_atoms=[atom],
+        npis=array("q", [1000000004]),
+        acc=acc,
+    )
+    assert ("CPT", "99213", "professional") in (acc.truncated_keys or set())
+    assert ("CPT", "99213", "institutional") in (acc.truncated_keys or set())
+
+
+@pytest.mark.asyncio
+async def test_v4_group_member_lookup_splits_on_max_members_limit(monkeypatch):
+    """_fetch_group_npi_members_bounded bisects oversized group batches into singletons on limit exceeded."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from api.ptg2_v4_graph import V4GraphMemberLimitExceeded
+    from process.provider_quality_parts import commercial_cost_v4_reader as v4_mod
+
+    observed_calls: list[tuple[tuple[int, ...], int | None]] = []
+
+    async def _fake_lookup(_session, *, owner_keys, max_members=None, **_kwargs):
+        owner_key_list = list(owner_keys)
+        observed_calls.append((tuple(owner_key_list), max_members))
+        if len(owner_key_list) > 1 and max_members is not None:
+            raise V4GraphMemberLimitExceeded("too many members")
+        return {group_key: (group_key,) for group_key in owner_key_list}
+
+    monkeypatch.setattr(v4_mod, "lookup_v4_relation_members", _fake_lookup)
+    lookup = v4_mod.NpiScopeLookup(
+        dense_npis=np.array([1000000001, 1000000002, 1000000003], dtype=np.int64), sparse_by_key=None
+    )
+    caches = v4_mod.V4SharedCaches(limits=v4_mod.V4BuildLimits(100, 100, 100))
+    binding = SimpleNamespace(schema_name="mrf", snapshot_key=7)
+    resolved_by_group: dict[int, tuple[np.ndarray, bool]] = {}
+    await v4_mod._fetch_group_npi_members_bounded(
+        object(),
+        v4_binding=binding,
+        group_keys=[0, 1],
+        npi_lookup=lookup,
+        caches=caches,
+        resolved_by_group=resolved_by_group,
+    )
+    assert observed_calls == [((0, 1), v4_mod._MAX_NPI_KEYS_PER_GATHER), ((0,), None), ((1,), None)]
+    assert (
+        sorted(resolved_by_group) == [0, 1]
+        and resolved_by_group[1][0].tolist() == [1]
+        and resolved_by_group[1][1] is True
+    )
