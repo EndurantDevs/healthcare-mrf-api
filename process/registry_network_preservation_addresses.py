@@ -35,6 +35,23 @@ def _predecessor_address_relations(predecessor) -> list[str]:
     return address_relations
 
 
+async def _fetch_missing_preservation_keys(connection, cand_ns: str, base_rel: str) -> list[str]:
+    """Return candidate binding location_keys absent from the current base address heap."""
+    from process.network_phase_transactions import optional_build_settings_scope
+
+    async with optional_build_settings_scope(
+        connection, extra_settings=(("work_mem", "1GB"), ("enable_mergejoin", "off"))
+    ):
+        missing_rows = await connection.fetch(
+            f"""SELECT DISTINCT b.location_key
+            FROM ONLY {cand_ns}.provider_location_binding b
+            WHERE NOT EXISTS (
+                SELECT 1 FROM {base_rel} base WHERE base.location_key = b.location_key
+            )"""
+        )
+    return [entry["location_key"] for entry in missing_rows]
+
+
 async def fill_network_preservation_addresses(
     connection,
     copy_target,
@@ -62,15 +79,9 @@ async def fill_network_preservation_addresses(
     )
     cand_ns = _identifier(copy_target.schema_name)
     base_rel = _identifier(physical_base.schema_name) + "." + _identifier(physical_base.table_name)
-    missing_keys = await connection.fetch(
-        f"""SELECT DISTINCT b.location_key
-        FROM ONLY {cand_ns}.provider_location_binding b
-        LEFT JOIN {base_rel} base USING (location_key)
-        WHERE base.location_key IS NULL"""
-    )
-    if not missing_keys:
+    missing_key_list = await _fetch_missing_preservation_keys(connection, cand_ns, base_rel)
+    if not missing_key_list:
         return 0
-    missing_key_list = [entry["location_key"] for entry in missing_keys]
     await prepare_carrier_score_column(connection, "pg_temp.entity_address_unified")
     copied_total = 0
     for priority_rel in _predecessor_address_relations(predecessor):

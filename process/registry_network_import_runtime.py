@@ -95,8 +95,71 @@ async def _vacuum_freeze_target(connection, target):
         await _restore_vacuum_lock_timeout(connection, previous_setting)
 
 
+_VACUUM_PARALLEL_WORKERS = 3
+
+
+async def _ordered_vacuum_tables(connection, table_pairs):
+    """Order handoff tables largest-first via lock-free pg_class.relpages estimates."""
+    if not callable(getattr(connection, "fetch", None)):
+        return table_pairs
+    schema_names = [schema for schema, _table in table_pairs]
+    table_names = [table for _schema, table in table_pairs]
+    try:
+        size_rows = await connection.fetch(
+            "SELECT n.nspname AS schema_name, c.relname AS table_name, COALESCE(c.relpages, 0)::bigint AS rel_pages "
+            "FROM unnest($1::text[], $2::text[]) AS t(schema_name, table_name) "
+            "JOIN pg_catalog.pg_namespace AS n ON n.nspname = t.schema_name "
+            "JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = t.table_name",
+            schema_names,
+            table_names,
+        )
+    except Exception:
+        return table_pairs
+    pages_by_pair = {(entry["schema_name"], entry["table_name"]): int(entry["rel_pages"]) for entry in size_rows}
+    return sorted(table_pairs, key=lambda pair: (-pages_by_pair.get(pair, 0), pair))
+
+
+async def _vacuum_tables_parallel(connection, table_pairs, pool_factory):
+    """Run autocommit VACUUM FREEZE across a bounded worker queue and return frozen tables sorted."""
+    ordered_pairs = await _ordered_vacuum_tables(connection, table_pairs)
+    worker_count = min(_VACUUM_PARALLEL_WORKERS, len(ordered_pairs))
+    queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+    for pair in ordered_pairs:
+        queue.put_nowait(pair)
+    frozen_tables: list[tuple[str, str]] = []
+    processed_tables: list[tuple[str, str]] = []
+
+    async with pool_factory(max_workers=worker_count) as pool:
+
+        async def _worker():
+            async with pool.acquire() as worker_conn:
+                while True:
+                    try:
+                        pair = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    frozen_pair = await _vacuum_freeze_target(worker_conn, pair)
+                    if frozen_pair is not None:
+                        frozen_tables.append(frozen_pair)
+                    processed_tables.append(pair)
+
+        tasks: list[asyncio.Task[None]] = []
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(_worker()) for _ in range(worker_count)]
+        except* Exception as exc_group:
+            raise exc_group.exceptions[0] from None
+        for task in tasks:
+            task.result()
+    if len(processed_tables) != len(ordered_pairs):
+        raise RuntimeError(f"Parallel VACUUM queue processed {len(processed_tables)} of {len(ordered_pairs)} tables")
+    return tuple(sorted(frozen_tables))
+
+
 async def vacuum_freeze_handoff_tables(connection, handoff):
     """Freeze visibility maps and refresh planner stats on closed immutable tables before ownership transfer."""
+    from process.network_phase_transactions import current_worker_pool_factory
+
     if (
         connection is None
         or type(handoff) is not dict
@@ -108,19 +171,22 @@ async def vacuum_freeze_handoff_tables(connection, handoff):
     raw_tables = handoff.get("tables")
     if type(raw_tables) is not list:
         return ()
-    targets = sorted(
+    table_pairs = sorted(
         {
             (entry["schema"], entry["name"])
             for entry in raw_tables
             if type(entry) is dict and type(entry.get("schema")) is str and type(entry.get("name")) is str
         }
     )
-    frozen_targets = []
-    for target in targets:
-        frozen_target = await _vacuum_freeze_target(connection, target)
-        if frozen_target is not None:
-            frozen_targets.append(frozen_target)
-    return tuple(frozen_targets)
+    pool_factory = current_worker_pool_factory()
+    if pool_factory is not None and len(table_pairs) > 1:
+        return await _vacuum_tables_parallel(connection, table_pairs, pool_factory)
+    frozen_tables = []
+    for table_pair in table_pairs:
+        frozen_table = await _vacuum_freeze_target(connection, table_pair)
+        if frozen_table is not None:
+            frozen_tables.append(frozen_table)
+    return tuple(frozen_tables)
 
 
 async def freeze_network_import_preparation(freeze_preparation, handoff, preparation_roles):

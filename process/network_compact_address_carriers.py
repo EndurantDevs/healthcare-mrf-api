@@ -488,20 +488,27 @@ async def _materialize(connection, copy_target, physical, addresses, bindings, a
             approved.approved_revision,
         )
         await connection.execute(f"ANALYZE {namespace}.entity_address_unified")
-    conflict = await connection.fetchval(
-        f"""WITH expected AS ({bindings}) SELECT EXISTS(
-      SELECT FROM expected JOIN {namespace}.provider_location_binding actual
-      ON (actual.provider_system,actual.provider_id,actual.location_id)=(expected.provider_system,expected.provider_id,expected.location_id)
-        OR actual.location_key=expected.location_key
-      WHERE ((actual.provider_system,actual.provider_id,actual.location_id)=
-          (expected.provider_system,expected.provider_id,expected.location_id)
-        AND to_jsonb(actual) IS DISTINCT FROM to_jsonb(expected))
-      OR (actual.location_key=expected.location_key AND
-        ((actual.provider_system,actual.provider_id,actual.entity_type,actual.entity_id)
-          IS DISTINCT FROM (expected.provider_system,expected.provider_id,expected.entity_type,expected.entity_id)
-        OR (expected.provider_system='manual' AND actual.location_id<>expected.location_id))))""",
-        approved.approved_revision,
-    )
+    from process.network_phase_transactions import optional_build_settings_scope
+
+    async with optional_build_settings_scope(connection):
+        conflict = await connection.fetchval(
+            f"""WITH expected AS MATERIALIZED ({bindings})
+            SELECT EXISTS(
+              SELECT 1 FROM expected
+              JOIN {namespace}.provider_location_binding actual
+                ON (actual.provider_system,actual.provider_id,actual.location_id)=
+                   (expected.provider_system,expected.provider_id,expected.location_id)
+              WHERE to_jsonb(actual) IS DISTINCT FROM to_jsonb(expected)
+            ) OR EXISTS(
+              SELECT 1 FROM expected
+              JOIN {namespace}.provider_location_binding actual
+                ON actual.location_key=expected.location_key
+              WHERE (actual.provider_system,actual.provider_id,actual.entity_type,actual.entity_id)
+                  IS DISTINCT FROM (expected.provider_system,expected.provider_id,expected.entity_type,expected.entity_id)
+                OR (expected.provider_system='manual' AND actual.location_id<>expected.location_id)
+            )""",
+            approved.approved_revision,
+        )
     _require(conflict is False, "target_binding_conflict")
     await connection.execute(
         f"INSERT INTO {namespace}.provider_location_binding({_BINDINGS}) SELECT {_BINDINGS} FROM ({bindings}) expected ON CONFLICT DO NOTHING",
