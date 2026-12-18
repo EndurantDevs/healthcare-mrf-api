@@ -3442,6 +3442,56 @@ def test_migration_quoting_and_hospital_line2_sql():
     assert "h.address_line_2" in hosp_sql
 
 
+def test_v9_migration_guards_alias_generation_update_privilege():
+    """Verify V9 replay checks table existence and UPDATE privilege before bumping alias generation."""
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "20261217120000_replay_address_canon_v9_and_evidence_match_v2.py"
+    )
+    mig_spec = importlib.util.spec_from_file_location("_replay_v9_priv_mod", mig_path)
+    assert mig_spec and mig_spec.loader
+    migration = importlib.util.module_from_spec(mig_spec)
+    mig_spec.loader.exec_module(migration)
+
+    class _ScalarResult:
+        def __init__(self, value):
+            self._value = value
+
+        def scalar(self):
+            return self._value
+
+    class _RecordingBind:
+        def __init__(self, responses):
+            self._responses = iter(responses)
+            self.statements: list[str] = []
+
+        def exec_driver_sql(self, statement: str):
+            self.statements.append(statement)
+            return _ScalarResult(next(self._responses, None))
+
+    missing_bind = _RecordingBind([False])
+    migration._advance_alias_generation_if_present(missing_bind, "mrf")
+    assert len(missing_bind.statements) == 1
+    assert "to_regclass('\"mrf\".address_alias_state_v1') IS NOT NULL" in missing_bind.statements[0]
+
+    readonly_bind = _RecordingBind([True, False])
+    migration._advance_alias_generation_if_present(readonly_bind, "mrf")
+    assert len(readonly_bind.statements) == 2
+    assert (
+        "has_table_privilege(current_user, to_regclass('\"mrf\".address_alias_state_v1'), 'UPDATE')"
+        in readonly_bind.statements[1]
+    )
+
+    writable_bind = _RecordingBind([True, True, None])
+    migration._advance_alias_generation_if_present(writable_bind, "mrf")
+    assert len(writable_bind.statements) == 3
+    assert writable_bind.statements[2] == (
+        'UPDATE "mrf".address_alias_state_v1 SET generation = generation + 1, updated_at = NOW() WHERE singleton = true;'
+    )
+
+
 @pytest.mark.asyncio
 async def test_sql_parity_for_rm_hash_mile_road_and_interstate_hash_postgres():
     """Verify SQL parity for RM/#620, Mile Rd, PO Box prefix exclusions, and split-line building keys."""
