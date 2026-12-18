@@ -13,7 +13,7 @@ ENTRY_ID = "careplus-dental-provider-directory"
 ORG_NAME = "CarePlus Dental Plans"
 PREFIX = "careplus_dental_directory"
 URN = "careplus-dental"
-ADAPTER_ID = "careplus-dental-directory-html-v1"
+ADAPTER_ID = "careplus-dental-directory-html-v2"
 TRANSPORT = "careplus_dental_directory_html"
 COVERAGE_MODE = "wisconsin_individual_dental_associates_directory"
 ENDPOINT_SCOPE = "https://www.careplusdentalplans.com"
@@ -45,6 +45,7 @@ _SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 _HREF = r"""\bhref\s*=\s*["']([^"']+)["']"""
 _ANCHOR = re.compile(rf"<a\b[^>]*{_HREF}[^>]*>(.*?)</a>", re.IGNORECASE | re.DOTALL)
 _HEADING = re.compile(r"<(h[1-4])\b[^>]*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+_CARD_HEADING = re.compile(r"<h5\b[^>]*>(.*?)</h5>", re.IGNORECASE | re.DOTALL)
 _TAG = re.compile(r"<[^>]+>")
 _LINE_BREAK = re.compile(r"<br\s*/?>|</p>", re.IGNORECASE)
 _URL_HOSTS = frozenset({urlsplit(ENDPOINT_SCOPE).netloc, urlsplit(PRACTICE_SCOPE).netloc})
@@ -175,13 +176,21 @@ def parse_payer_clinic(page):
 
 
 def parse_practice_roster(page):
-    """Read only clinician profile links inside the practice's visible clinic roster."""
-    roster = sorted(
-        {
-            slug
-            for href, _ in _ANCHOR.findall(_section(page, "Meet Our Dentists"))
-            if (slug := _profile_slug(href, PRACTICE_SCOPE))
-        }
-    )
-    require(roster, "practice_roster_empty")
-    return roster
+    """Read clinician cards inside the practice's visible clinic roster."""
+    section = _section(page, "Meet Our Dentists")
+    provider_by_slug = {}
+    for href, inner in _ANCHOR.findall(section):
+        slug = _profile_slug(href, PRACTICE_SCOPE)
+        if not slug:
+            continue
+        card_headings = [clean_text(raw) for raw in _CARD_HEADING.findall(inner)]
+        require(bool(card_headings), "practice_roster_entry_invalid")
+        name = card_headings[0]
+        specialty = card_headings[1] if len(card_headings) > 1 else ""
+        require(
+            name and len(name) <= 200 and len(specialty) <= 200 and slug not in provider_by_slug,
+            "practice_roster_entry_invalid",
+        )
+        provider_by_slug[slug] = {"name": name, "specialty": specialty}
+    require(provider_by_slug, "practice_roster_empty")
+    return provider_by_slug

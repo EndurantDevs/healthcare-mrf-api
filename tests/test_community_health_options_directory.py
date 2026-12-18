@@ -57,10 +57,12 @@ def test_scope_uses_cms_shop_ids_and_requires_exact_payer_year():
     eligible = cho._shop_plan_ids(_cms_archive())
     assert eligible == {_SHOP}
     assert cho._shop_plans([_plan(_SHOP, [2026, 2027]), _plan(_INDIVIDUAL, [2027])], eligible) == {
-        _SHOP: ("Test Plan", {"STANDARD"}),
+        _SHOP: ("Test Plan", {"STANDARD"}, (2026, 2027)),
     }
     with pytest.raises(ValueError, match="publisher_shop_plan_conflict"):
         cho._shop_plans([_plan(_SHOP, [2027])], eligible)
+    with pytest.raises(ValueError, match="publisher_shop_plan_conflict"):
+        cho._shop_plans([_plan(_SHOP, [2026, "2027"])], eligible)
     with pytest.raises(ValueError, match="publisher_shop_plan_missing"):
         cho._shop_plans([_plan(_INDIVIDUAL, [2026])], eligible)
     assert cho._membership_edges(
@@ -132,11 +134,13 @@ async def test_ingest_tracks_scan_completion_exact_year_tier_and_references():
         await cho._read_shard(capture, _Response(body), _MUTABLE_ORIGIN, [len(body), '"test-etag"', None], plans, _nop)
         with pytest.raises(ValueError, match="shop_plan_network_tier_membership_missing"):
             with database:
-                capture.complete({_SHOP: ("Test Plan", {"PREFERRED"})}, [_MUTABLE_ORIGIN])
+                capture.complete({_SHOP: ("Test Plan", {"PREFERRED"}, (2026, 2027))}, [_MUTABLE_ORIGIN])
         with database:
             proof = capture.complete(plans, [_MUTABLE_ORIGIN])
         resources = list(capture.iter_resources())
     assert proof["cms_plan_ids"] == [_SHOP]
+    assert proof["capture_format_version"] == cho._CAPTURE_FORMAT_VERSION
+    assert proof["declared_tiers_observed_only_in_other_years"] == {}
     assert proof["source_rows_scanned"] == 3
     assert proof["tiers_by_plan"] == {_SHOP: ["NONPREFERRED", "STANDARD"]}
     assert proof["resource_counts"]["InsurancePlan"] == 1
@@ -147,6 +151,159 @@ async def test_ingest_tracks_scan_completion_exact_year_tier_and_references():
         assert all(reference["reference"] in locators for reference in resource.get("location", ()))
 
     _assert_parsed_memberships(resources)
+
+
+@pytest.mark.asyncio
+async def test_other_year_only_declared_tier_succeeds():
+    plans_by_id = cho._shop_plans([_plan(_SHOP, [2026, 2027], ("PREFERRED", "SITEOFSERVICE-FIREFLY"))], {_SHOP})
+    provider_records = [
+        _test_provider(
+            "INDIVIDUAL",
+            name={"first": "Test", "last": "Clinician"},
+            npi="1234567893",
+            plans=[_membership(_SHOP, [2026, 2027], "PREFERRED")],
+        ),
+        _test_provider(
+            "FACILITY",
+            facility_name="Test Clinic",
+            plans=[
+                _membership(_SHOP, [2026, 2027], "PREFERRED"),
+                _membership(_SHOP, [2027], "SITEOFSERVICE-FIREFLY"),
+            ],
+        ),
+    ]
+    body = json.dumps(provider_records).encode()
+    with closing(sqlite3.connect(":memory:")) as database:
+        capture = cho.Capture(database)
+        with pytest.raises(IncompleteJSONError):
+            await cho._read_shard(
+                capture, _Response(body[:-1]), _MUTABLE_ORIGIN, [len(body) - 1, '"test-etag"', None], plans_by_id, _nop
+            )
+        assert database.execute("SELECT count(*) FROM other_year_membership").fetchone()[0] == 0
+        await cho._read_shard(
+            capture, _Response(body), _MUTABLE_ORIGIN, [len(body), '"test-etag"', None], plans_by_id, _nop
+        )
+        with database:
+            proof = capture.complete(plans_by_id, [_MUTABLE_ORIGIN])
+        resources = list(capture.iter_resources())
+    assert proof["tiers_by_plan"] == {_SHOP: ["PREFERRED"]}
+    assert proof["declared_tiers_observed_only_in_other_years"] == {_SHOP: {"SITEOFSERVICE-FIREFLY": [2027]}}
+    assert not any("firefly" in json.dumps(resource).lower() for resource in resources)
+
+
+@pytest.mark.asyncio
+async def test_partial_drop_across_plans_fails():
+    plan_two = "33653ME0000003"
+    plans_by_id = cho._shop_plans(
+        [
+            _plan(_SHOP, [2026, 2027], ("PREFERRED", "SITEOFSERVICE-FIREFLY")),
+            _plan(plan_two, [2026, 2027], ("PREFERRED", "SITEOFSERVICE-FIREFLY")),
+        ],
+        {_SHOP, plan_two},
+    )
+    mixed_records = [
+        _test_provider(
+            "INDIVIDUAL",
+            name={"first": "Test", "last": "Clinician"},
+            npi="1234567893",
+            plans=[
+                _membership(_SHOP, [2026], "PREFERRED"),
+                _membership(_SHOP, [2027], "SITEOFSERVICE-FIREFLY"),
+                _membership(plan_two, [2026], "PREFERRED"),
+                _membership(plan_two, [2026], "SITEOFSERVICE-FIREFLY"),
+            ],
+        ),
+        _test_provider("FACILITY", facility_name="Test Clinic", plans=[_membership(_SHOP, [2026], "PREFERRED")]),
+    ]
+    mixed_body = json.dumps(mixed_records).encode()
+    with closing(sqlite3.connect(":memory:")) as database:
+        capture = cho.Capture(database)
+        await cho._read_shard(
+            capture, _Response(mixed_body), _MUTABLE_ORIGIN, [len(mixed_body), '"test-etag"', None], plans_by_id, _nop
+        )
+        with pytest.raises(ValueError, match="shop_plan_network_tier_membership_missing"):
+            with database:
+                capture.complete(plans_by_id, [_MUTABLE_ORIGIN])
+
+
+@pytest.mark.asyncio
+async def test_single_year_primary_and_undeclared_fail():
+    single_year_plans = cho._shop_plans([_plan(_SHOP, [2026], ("PREFERRED", "SITEOFSERVICE-FIREFLY"))], {_SHOP})
+    undeclared_only_plans = cho._shop_plans([_plan(_SHOP, [2026, 2027], ("SITEOFSERVICE-FIREFLY",))], {_SHOP})
+    primary_missing_plans = cho._shop_plans([_plan(_SHOP, [2026, 2027], ("PREFERRED", "SITEOFSERVICE-LABS"))], {_SHOP})
+    for bad_plans, extra_2026_tier, other_2027_tier in (
+        (single_year_plans, "PREFERRED", "SITEOFSERVICE-FIREFLY"),
+        (undeclared_only_plans, "NONPREFERRED", "SITEOFSERVICE-FIREFLY"),
+        (primary_missing_plans, "SITEOFSERVICE-LABS", "PREFERRED"),
+    ):
+        sample_records = [
+            _test_provider(
+                "INDIVIDUAL",
+                name={"first": "Test", "last": "Clinician"},
+                npi="1234567893",
+                plans=[_membership(_SHOP, [2026], extra_2026_tier), _membership(_SHOP, [2027], other_2027_tier)],
+            ),
+            _test_provider(
+                "FACILITY", facility_name="Test Clinic", plans=[_membership(_SHOP, [2026], extra_2026_tier)]
+            ),
+        ]
+        sample_body = json.dumps(sample_records).encode()
+        with closing(sqlite3.connect(":memory:")) as database:
+            capture = cho.Capture(database)
+            await cho._read_shard(
+                capture,
+                _Response(sample_body),
+                _MUTABLE_ORIGIN,
+                [len(sample_body), '"test-etag"', None],
+                bad_plans,
+                _nop,
+            )
+            with pytest.raises(ValueError, match="shop_plan_network_tier_membership_missing"):
+                with database:
+                    capture.complete(bad_plans, [_MUTABLE_ORIGIN])
+
+
+@pytest.mark.asyncio
+async def test_legacy_spool_and_invalid_provider_fail(monkeypatch, tmp_path):
+    plans_by_id = cho._shop_plans([_plan(_SHOP, [2026, 2027], ("PREFERRED", "SITEOFSERVICE-FIREFLY"))], {_SHOP})
+    invalid_provider_by_field = {
+        "type": "UNKNOWN",
+        "addresses": [],
+        "plans": [_membership(_SHOP, [2027], "SITEOFSERVICE-FIREFLY")],
+    }
+    body = json.dumps([invalid_provider_by_field]).encode()
+    with closing(sqlite3.connect(":memory:")) as database:
+        capture = cho.Capture(database)
+        with pytest.raises(ValueError, match="publisher_provider_type_invalid"):
+            await cho._read_shard(
+                capture, _Response(body), _MUTABLE_ORIGIN, [len(body), '"test-etag"', None], plans_by_id, _nop
+            )
+
+    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cho.tempfile, "gettempdir", lambda: "/nonexistent-temp-root")
+    spool_dir = tmp_path / cho.SOURCE_ID / "legacy-run"
+    spool_dir.mkdir(parents=True)
+    with closing(sqlite3.connect(spool_dir / "capture.sqlite")) as database:
+        cho.Capture(database)
+        with database:
+            database.execute("INSERT INTO completion VALUES (1, ?)", (json.dumps({"adapter_id": cho.ADAPTER_ID}),))
+    with pytest.raises(ValueError, match="capture_manifest_changed"):
+        async with cho.acquire_directory("legacy-run", progress=None, cancel_check=_nop, require_retained=True):
+            pytest.fail("legacy completion without capture_format_version should be rejected")
+
+    with closing(sqlite3.connect(":memory:")) as database:
+        bound = cho.Capture(database)
+        bound.bind({"index_digest": "a", "plan_digest": "b", "cms_digest": "c", "shards": {}})
+        with pytest.raises(ValueError, match="capture_manifest_changed"):
+            bound.bind(
+                {
+                    "capture_format_version": cho._CAPTURE_FORMAT_VERSION,
+                    "index_digest": "a",
+                    "plan_digest": "b",
+                    "cms_digest": "c",
+                    "shards": {},
+                }
+            )
 
 
 def _assert_parsed_memberships(resources):

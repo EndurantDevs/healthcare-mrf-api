@@ -42,6 +42,8 @@ RESOURCE_TYPES = (
     "PractitionerRole",
 )
 COVERAGE_MODE = "2026_cms_shop_publisher_directory"
+_CAPTURE_FORMAT_VERSION = 2
+_PRIMARY_TIERS = frozenset({"STANDARD", "PREFERRED"})
 _CMS_URL = "https://www.cms.gov/files/zip/mainesbepuf2026.zip"
 _YEAR = 2026
 _MAX_CAPTURE_BYTES = 4 * 1024**3
@@ -114,6 +116,7 @@ def _shop_plans(raw, eligible):
         years, name = row.get("years"), row.get("marketing_name")
         require(
             isinstance(years, list)
+            and all(type(year) is int for year in years)
             and _YEAR in years
             and isinstance(name, str)
             and bool(name.strip())
@@ -124,7 +127,7 @@ def _shop_plans(raw, eligible):
         require(isinstance(networks, list) and bool(networks), "shop_plan_networks_missing")
         tiers = {_tier(entry.get("network_tier")) for entry in networks if isinstance(entry, dict)}
         require(len(tiers) == len(networks), "shop_plan_networks_invalid")
-        plans_by_id[identifier] = (name.strip(), tiers)
+        plans_by_id[identifier] = (name.strip(), tiers, tuple(sorted(set(years))))
     require(plans_by_id.keys() == eligible, "publisher_shop_plan_missing")
     return plans_by_id
 
@@ -212,14 +215,49 @@ def _directory_entity(provider, kind, locations):
     }
 
 
-def _provider_resources(provider, edges):
-    """Project one provider's listed tier memberships at its supplied locations."""
+def _validated_provider_identity(provider):
+    """Validate provider type, addresses, and entity identity before trusting its memberships."""
     kind = provider.get("type")
     require(kind in {"INDIVIDUAL", "FACILITY"}, "publisher_provider_type_invalid")
     raw_addresses = provider.get("addresses")
     require(isinstance(raw_addresses, list), "publisher_addresses_invalid")
     locations = [location for entry in raw_addresses if (location := _location(entry)) is not None]
     entity = _directory_entity(provider, kind, locations)
+    return kind, locations, entity
+
+
+def _other_year_declared_edges(provider, plans_by_id):
+    """Record declared-tier memberships explicitly scoped to other years on multi-year plans."""
+    plans = provider.get("plans")
+    require(isinstance(plans, list), "publisher_memberships_invalid")
+    edges = set()
+    for plan in plans:
+        require(isinstance(plan, dict), "publisher_memberships_invalid")
+        identifier = plan.get("plan_id")
+        if identifier not in plans_by_id:
+            continue
+        years = plan.get("years")
+        require(isinstance(years, list) and all(type(year) is int for year in years), "membership_year_invalid")
+        if _YEAR in years:
+            continue
+        _, declared_tiers, declared_years = plans_by_id[identifier]
+        other_years = set(declared_years) - {_YEAR}
+        matching_years = [year for year in years if year in other_years]
+        if not matching_years:
+            continue
+        tier = _tier(plan.get("network_tier"))
+        if tier not in declared_tiers:
+            continue
+        for year in matching_years:
+            edges.add((identifier, tier, year))
+    if edges:
+        _validated_provider_identity(provider)
+    return sorted(edges)
+
+
+def _provider_resources(provider, edges):
+    """Project one provider's listed tier memberships at its supplied locations."""
+    kind, locations, entity = _validated_provider_identity(provider)
     yield entity
     membership_kind, provider_field = (
         ("OrganizationAffiliation", "participatingOrganization")
@@ -280,6 +318,9 @@ class Capture:
             CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS shard (url TEXT PRIMARY KEY, digest TEXT NOT NULL, scanned INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS membership (plan TEXT NOT NULL, tier TEXT NOT NULL, PRIMARY KEY(plan, tier));
+            CREATE TABLE IF NOT EXISTS other_year_membership (
+                plan TEXT NOT NULL, tier TEXT NOT NULL, year INTEGER NOT NULL, PRIMARY KEY(plan, tier, year)
+            );
             CREATE TABLE IF NOT EXISTS resource (
                 family TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(family, id)
             );
@@ -306,6 +347,35 @@ class Capture:
         for (payload,) in self.db.execute("SELECT payload FROM resource ORDER BY family, id"):
             yield json.loads(payload)
 
+    def _reconcile_plan_tiers(self, plans_by_id, edges_by_plan):
+        all_2026_tiers = {tier for tiers in edges_by_plan.values() for tier in tiers}
+        other_years_by_edge = {}
+        for plan, tier, year in self.db.execute(
+            "SELECT plan, tier, year FROM other_year_membership ORDER BY plan, tier, year"
+        ):
+            other_years_by_edge.setdefault((plan, tier), []).append(year)
+        other_year_only_by_plan = {}
+        for identifier, tiers in edges_by_plan.items():
+            _, declared_tiers, declared_years = plans_by_id[identifier]
+            observed_tiers = set(tiers)
+            require(
+                bool(declared_tiers & observed_tiers) and (declared_tiers & _PRIMARY_TIERS) <= observed_tiers,
+                "shop_plan_network_tier_membership_missing",
+            )
+            other_declared_years = set(declared_years) - {_YEAR}
+            for missing_tier in sorted(declared_tiers - observed_tiers):
+                supporting_years = [
+                    year
+                    for year in other_years_by_edge.get((identifier, missing_tier), ())
+                    if year in other_declared_years
+                ]
+                require(
+                    missing_tier not in all_2026_tiers and bool(supporting_years),
+                    "shop_plan_network_tier_membership_missing",
+                )
+                other_year_only_by_plan.setdefault(identifier, {})[missing_tier] = supporting_years
+        return other_year_only_by_plan
+
     def complete(self, plans, expected_shards):
         """Complete the capture only after every declared shard and plan tier is present."""
         shards = self.db.execute("SELECT url, digest, scanned FROM shard ORDER BY url").fetchall()
@@ -314,10 +384,10 @@ class Capture:
         for plan, tier in self.db.execute("SELECT plan, tier FROM membership ORDER BY plan, tier"):
             edges_by_plan[plan].append(tier)
         require(all(edges_by_plan.values()), "shop_plan_membership_missing")
+        other_year_only_by_plan = self._reconcile_plan_tiers(plans, edges_by_plan)
         self.append([{"resourceType": "Organization", "id": OWNER_ID, "name": ORG_NAME}])
         for identifier, tiers in edges_by_plan.items():
-            label, declared = plans[identifier]
-            require(declared <= set(tiers), "shop_plan_network_tier_membership_missing")
+            label = plans[identifier][0]
             self.append(_network_resource(identifier, label, tier) for tier in tiers)
             self.append(
                 [
@@ -339,6 +409,7 @@ class Capture:
         require(all(count_by_family[family] for family in RESOURCE_TYPES), "resource_family_missing")
         completion_by_field = {
             "adapter_id": ADAPTER_ID,
+            "capture_format_version": _CAPTURE_FORMAT_VERSION,
             "normalized_output_only": True,
             "coverage_scope": COVERAGE_MODE,
             "plan_year": _YEAR,
@@ -346,6 +417,7 @@ class Capture:
             "network_id": _NETWORK,
             "cms_plan_ids": sorted(plans),
             "tiers_by_plan": edges_by_plan,
+            "declared_tiers_observed_only_in_other_years": other_year_only_by_plan,
             "source_shards": len(shards),
             "source_rows_scanned": sum(scanned_count for _, _, scanned_count in shards),
             "source_shards_digest": hashlib.sha256(canonical_json(shards).encode()).hexdigest(),
@@ -414,14 +486,16 @@ async def _read_shard(capture, session, url, state, plans, cancel_check):
             "publisher_shard_changed",
         )
         stream = _HashedStream(response.content, length)
-        scanned, resources, memberships = 0, [], set()
+        scanned, resources, memberships, other_year_memberships = 0, [], set(), set()
         with capture.db:
-            async for row in ijson.items_async(stream, "item", use_float=True):
-                require(isinstance(row, dict), "publisher_provider_row_invalid")
+            async for provider_row in ijson.items_async(stream, "item", use_float=True):
+                require(isinstance(provider_row, dict), "publisher_provider_row_invalid")
                 scanned += 1
-                if edges := _membership_edges(row.get("plans"), plans):
+                if edges := _membership_edges(provider_row.get("plans"), plans):
                     memberships.update(edges)
-                    resources.extend(_provider_resources(row, edges))
+                    resources.extend(_provider_resources(provider_row, edges))
+                if other_edges := _other_year_declared_edges(provider_row, plans):
+                    other_year_memberships.update(other_edges)
                 if scanned % 256 == 0:
                     capture.append(resources)
                     resources.clear()
@@ -429,6 +503,9 @@ async def _read_shard(capture, session, url, state, plans, cancel_check):
             capture.append(resources)
             require(scanned > 0 and stream.size == length, "publisher_shard_incomplete")
             capture.db.executemany("INSERT OR IGNORE INTO membership VALUES (?, ?)", sorted(memberships))
+            capture.db.executemany(
+                "INSERT OR IGNORE INTO other_year_membership VALUES (?, ?, ?)", sorted(other_year_memberships)
+            )
             capture.db.execute("INSERT INTO shard VALUES (?, ?, ?)", (url, stream.digest.hexdigest(), scanned))
 
 
@@ -448,6 +525,7 @@ async def _capture_publisher_shards(capture, session, progress, cancel_check):
     state_by_url = await _shard_state(session, urls)
     capture.bind(
         {
+            "capture_format_version": _CAPTURE_FORMAT_VERSION,
             "index_digest": hashlib.sha256(index_raw).hexdigest(),
             "plan_digest": hashlib.sha256(plan_raw).hexdigest(),
             "cms_digest": hashlib.sha256(cms_raw).hexdigest(),
@@ -490,7 +568,12 @@ async def acquire_directory(root_run_id, *, progress, cancel_check, require_reta
         capture = Capture(database)
         completed = database.execute("SELECT proof FROM completion WHERE id = 1").fetchone()
         if completed:
-            yield capture, strict_json(completed[0])
+            proof = strict_json(completed[0])
+            require(
+                isinstance(proof, dict) and proof.get("capture_format_version") == _CAPTURE_FORMAT_VERSION,
+                "capture_manifest_changed",
+            )
+            yield capture, proof
             return
         require(
             not require_retained or database.execute("SELECT 1 FROM metadata WHERE id = 1").fetchone(),
