@@ -242,12 +242,15 @@ async def publish_context_source_stats(database, db_schema: str, context_by_key:
         await publish_source_stats(database, db_schema, source_stats, clear_when_empty=is_fitted)
 
 
+_MIN_ECHO_FAMILY_SCORING_VERSION = 11
+
+
 def _validate_source_stats_publish(
     db_schema: str,
     entries: list[dict],
     existing_columns: set[str],
 ) -> tuple[bool, bool, list[dict]]:
-    """Validate version consistency and V11 metadata column compatibility before publishing stats."""
+    """Validate version consistency and V11+ metadata column compatibility before publishing stats."""
     version = entries[0].get("scoring_version")
     if any(entry.get("scoring_version") != version for entry in entries):
         raise ValueError("Mixed scoring versions in fitted weights")
@@ -255,15 +258,23 @@ def _validate_source_stats_publish(
     has_v8_meta = {"canonical_parent_key", "covered_states", "high_rho_peers"}.issubset(existing_columns)
     if has_version_col and version is None:
         raise ValueError("Missing scoring version in fitted weights")
-    if has_version_col and version is not None and int(version) < scoring.SCORING_VERSION:
-        raise ValueError(
-            f"Refusing to publish stale scoring version {version} into versioned "
-            f'"{db_schema}".address_corroboration_source_stats requiring {scoring.SCORING_VERSION}'
-        )
-    if version is not None and int(version) >= scoring.SCORING_VERSION:
+    if version is not None and (isinstance(version, bool) or not isinstance(version, int)):
+        raise ValueError(f"Invalid scoring version {version!r} in fitted weights")
+    if has_version_col and version is not None:
+        if version < scoring.SCORING_VERSION:
+            raise ValueError(
+                f"Refusing to publish stale scoring version {version} into versioned "
+                f'"{db_schema}".address_corroboration_source_stats requiring {scoring.SCORING_VERSION}'
+            )
+        if version > scoring.SCORING_VERSION:
+            raise ValueError(
+                f"Refusing to publish unsupported scoring version {version} into versioned "
+                f'"{db_schema}".address_corroboration_source_stats requiring {scoring.SCORING_VERSION}'
+            )
+    if version is not None and version >= _MIN_ECHO_FAMILY_SCORING_VERSION:
         if not has_version_col:
             raise ValueError(
-                f'"{db_schema}".address_corroboration_source_stats lacks required scoring_version column for V11'
+                f'"{db_schema}".address_corroboration_source_stats lacks required scoring_version column for V{version}'
             )
         if not has_v8_meta:
             raise ValueError(

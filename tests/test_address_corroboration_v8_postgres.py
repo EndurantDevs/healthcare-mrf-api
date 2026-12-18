@@ -191,16 +191,21 @@ def test_v8_python_reference_fanout_escape_and_loo():
     """Verify extreme fan-out damping, org exemption, 3exact95 escape, and capped LOO."""
     rel = scoring.SourceReliability(p=0.82, q=0.20, avg_locs_per_npi=2.0, n_npis=500)
     ind_spray = scoring.score_address_corroboration(
-        fhir_parent_n_locs={"P1": 16}, options=scoring.CorroborationScoreOptions(fhir_reliability={"P1": rel})
+        fhir_parent_n_locs={"P1": 20}, options=scoring.CorroborationScoreOptions(fhir_reliability={"P1": rel})
     )
     org_spray = scoring.score_address_corroboration(
-        fhir_parent_n_locs={"P1": 16},
+        fhir_parent_n_locs={"P1": 20},
         anchor=scoring.AnchorEvidence(is_organization=True),
         options=scoring.CorroborationScoreOptions(fhir_reliability={"P1": rel}),
     )
     assert org_spray.global_logit - ind_spray.global_logit == pytest.approx(
-        rel.llr_pos * (1.0 - math.sqrt(10.0 / 16.0)), abs=1e-4
+        rel.llr_pos * (1.0 - (15.0 / 20.0) ** 0.25), abs=1e-4
     )
+    ind_dump = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"P1": 200}, options=scoring.CorroborationScoreOptions(fhir_reliability={"P1": rel})
+    )
+    assert ind_dump.global_logit == pytest.approx(scoring.V5_LOGIT_BIAS + rel.llr_pos * (25.0 / 200.0), abs=1e-4)
+    assert ind_dump.score < 45
     assert scoring.cap_below_best_office(
         4.5, 7.0, exact_anchor=False, payer_count=3, strongest_vote=1.4, exact_office_payer_count=3
     ) == pytest.approx(4.5)
