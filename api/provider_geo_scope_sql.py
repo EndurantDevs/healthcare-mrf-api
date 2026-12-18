@@ -18,6 +18,8 @@ _MIN_ADDRESS_SCORE = re.compile(r"(?<![\w.])a\.address_score >= (\d+)")
 # A wider radius holds more rows to scan, so it pays to look up more matched names instead.
 _NPI_LOOKUPS_PER_MILE = 2_000.0
 _MAX_NAME_LOOKUP_NPIS = 20_000
+# Beyond this local radius row count, a trigram scan on mrf.npi + hash join beats per-NPI PK probes.
+_LOCAL_PK_PROBE_MAX_ROWS = 20_000
 PROJECTED_TOTAL_SQL = (
     "COUNT(*) FILTER (WHERE NOT a.shares_identity) "
     "+ COUNT(DISTINCT (a.npi, a.address_key)) FILTER (WHERE a.shares_identity)"
@@ -401,8 +403,9 @@ def projected_full_join_eligible_cte(
 
 
 def _local_matched_ctes(nearby: Any, *, columns: str, predicates: str, gate_sql: str = "") -> str:
-    """Scan local projected rows in the radius, then check mrf.npi once per distinct local NPI by PK."""
-    return f"""local_rows AS MATERIALIZED (
+    """Scan local projected rows in the radius, then match NPIs by PK probes or trigram hash join."""
+    if not nearby.name_has_trigram:
+        return f"""local_rows AS MATERIALIZED (
     SELECT {columns}
       FROM {nearby.search_table_sql} AS a
      WHERE {gate_sql}{predicates}
@@ -416,6 +419,32 @@ local_matched AS MATERIALIZED (
           WHERE d.npi = u.npi{nearby.ilike_clause}
          OFFSET 0
      )
+)"""
+    return f"""local_rows AS MATERIALIZED (
+    SELECT {columns}
+      FROM {nearby.search_table_sql} AS a
+     WHERE {gate_sql}{predicates}
+),
+local_row_count AS MATERIALIZED (
+    SELECT COUNT(*) AS row_count FROM local_rows
+),
+local_matched AS MATERIALIZED (
+    SELECT u.npi
+      FROM (
+          SELECT DISTINCT npi
+            FROM local_rows
+           WHERE (SELECT row_count FROM local_row_count) <= {_LOCAL_PK_PROBE_MAX_ROWS}
+      ) AS u
+     WHERE EXISTS (
+         SELECT 1
+           FROM mrf.npi AS d
+          WHERE d.npi = u.npi{nearby.ilike_clause}
+         OFFSET 0
+     )
+    UNION ALL
+    SELECT d.npi
+      FROM mrf.npi AS d
+     WHERE (SELECT row_count FROM local_row_count) > {_LOCAL_PK_PROBE_MAX_ROWS}{nearby.ilike_clause}
 )"""
 
 
