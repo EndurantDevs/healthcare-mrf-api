@@ -765,11 +765,16 @@ def compute_commercial_cost_efficiency(
     rr_display = round(exact_rr, 6)
     conf = compute_commercial_confidence(inputs)
     baseline = extract_medicare_baseline(medicare_cost_efficiency)
+    split_version = (
+        str(medicare_cost_efficiency.get("model_version") or "").strip()
+        if isinstance(medicare_cost_efficiency, Mapping)
+        else ""
+    ) or SPLIT_MODEL_VERSION
     reasons = [str(reason) for reason in extra_reasons if reason]
     if inputs.codes_matched < 3 and "limited_commercial_code_basket" not in reasons:
         reasons.append("limited_commercial_code_basket")
     return {
-        "model_version": SPLIT_MODEL_VERSION,
+        "model_version": split_version,
         "source": "commercial_ptg",
         "score_0_100": score,
         "cost_level": level,

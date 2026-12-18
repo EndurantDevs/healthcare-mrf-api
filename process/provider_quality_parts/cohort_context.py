@@ -23,6 +23,7 @@ from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_BENCHMARK_MODE,
     PROVIDER_QUALITY_MODEL_VERSION,
     _benchmark_modes_for_materialization,
+    _validated_build_model_version,
 )
 from process.provider_quality_parts.model_helpers import (
     _first_existing_column,
@@ -532,10 +533,11 @@ async def _build_cohort_materialization_context(
         "run_id",
         "updated_at",
     ]
+    validated_model_version = _validated_build_model_version(PROVIDER_QUALITY_MODEL_VERSION)
     score_select_columns = [
         "c.npi",
         "c.year",
-        f"'{PROVIDER_QUALITY_MODEL_VERSION}'::varchar AS model_version",
+        f"'{validated_model_version}'::varchar AS model_version",
         "c.benchmark_mode::varchar AS benchmark_mode",
         "c.rr_overall::float8 AS risk_ratio_point",
         "c.ci75_low::float8",

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 
@@ -157,6 +158,102 @@ def estimated_benchmark_modes_for_profile(
         modes.append("state")
     modes.append("national")
     return modes
+
+
+def first_stored_model_version(score_rows: Sequence[Mapping[str, Any]]) -> str | None:
+    """Return the first non-empty stored model_version from a list of score rows."""
+    for entry in score_rows:
+        raw_version = str(entry.get("model_version") or "").strip()
+        if raw_version:
+            return raw_version
+    return None
+
+
+def resolve_unavailable_mode_and_geography(
+    profile: Mapping[str, Any] | None,
+    benchmark_mode: str | None,
+    selected_geo_label: Callable[[str, Any], str | None],
+) -> tuple[str, str | None]:
+    """Select fallback benchmark_mode and geography label for an unavailable provider response."""
+    selected_mode = benchmark_mode or (
+        "zip" if profile and profile.get("zip5") else "state" if profile and profile.get("state_key") else "national"
+    )
+    selected_geography = None
+    if profile is not None:
+        if selected_mode == "zip" and profile.get("zip5"):
+            selected_geography = selected_geo_label("zip", profile.get("zip5"))
+        elif profile.get("state_key"):
+            selected_geography = selected_geo_label("state", profile.get("state_key"))
+        elif profile.get("zip5"):
+            selected_geography = selected_geo_label("zip", profile.get("zip5"))
+    return selected_mode, selected_geography
+
+
+def is_live_mode_payload_available(payload: Mapping[str, Any] | None) -> bool:
+    """Return True when a live-computed provider quality mode payload carries a usable score."""
+    if not isinstance(payload, Mapping) or payload.get("score_0_100") is None:
+        return False
+    if str(payload.get("score_method") or "").strip().lower() == "unavailable":
+        return False
+    context = payload.get("cohort_context")
+    if not isinstance(context, Mapping):
+        return False
+    peer_raw = context.get("peer_count")
+    has_peer_count = peer_raw is not None and not isinstance(peer_raw, bool)
+    return (
+        context.get("selected_geography") not in (None, "")
+        or context.get("selected_cohort_level") not in (None, "")
+        or has_peer_count
+    )
+
+
+def format_live_variant_payload(
+    benchmark_mode: str,
+    mode_payload: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    as_float: Callable[[Any], float | None],
+) -> dict[str, Any]:
+    """Shape a live cohort variant entry from a scored candidate payload."""
+    return {
+        "benchmark_mode": benchmark_mode,
+        "tier": mode_payload.get("tier"),
+        "score_0_100": mode_payload.get("score_0_100"),
+        "overall": mode_payload.get("overall"),
+        "domains": mode_payload.get("domains"),
+        "clinical_quality": mode_payload.get("clinical_quality"),
+        "cost_efficiency": mode_payload.get("cost_efficiency"),
+        "curation_checks": mode_payload.get("curation_checks"),
+        "cohort_context": mode_payload.get("cohort_context") or {},
+        "strict_match": bool(candidate.get("specialty_match") and candidate.get("taxonomy_match")),
+        "procedure_match_ratio": as_float(candidate.get("procedure_match_ratio")),
+    }
+
+
+def estimated_quality_cohort_context(
+    profile: Mapping[str, Any],
+    cohort: Any,
+    peer_count: int,
+    selected_geo_label: Callable[[str, Any], str | None],
+) -> dict[str, Any]:
+    """Shape the peer-cohort evidence for one estimated score."""
+    geography_value = (
+        "US"
+        if cohort.mode == "national"
+        else (profile.get("zip5") if cohort.mode == "zip" else profile.get("state_key"))
+    )
+    return {
+        "selected_geography": selected_geo_label(
+            "national" if cohort.mode == "national" else cohort.mode,
+            geography_value,
+        ),
+        "selected_cohort_level": None,
+        "peer_count": peer_count,
+        "specialty_key": cohort.specialty_key,
+        "taxonomy_code": cohort.taxonomy_code,
+        "procedure_bucket": None,
+        "computed_live": False,
+        "procedure_match_threshold": None,
+    }
 
 
 def quality_peer_target_query_variants(select_sql: str, state_enabled: bool, zip_enabled: bool) -> tuple[str, str]:

@@ -24,10 +24,16 @@ from process.provider_quality_parts.scoring_math import (
     CONFIDENCE_RELIABILITY_FLOOR,
     CONFIDENCE_RELIABILITY_SCALE,
     CONFIDENCE_SE_SLOPE,
+    COST_BENE_DEFAULT_SD_V4,
     COST_BENE_DEFAULT_TAU_SQ,
+    COST_BENE_LOG_CAP_V4,
     COST_BENE_LOG_MAX,
     COST_BENE_LOG_MIN,
+    COST_BENE_MEASURE_ID_V4,
     COST_BENE_MIN_BENES,
+    COST_BENE_SD_CEIL,
+    COST_BENE_SD_FLOOR,
+    COST_BENE_TAU_SQ_V4,
     COST_BENE_VAR_FLOOR,
     COST_BENE_VAR_NUM,
     COST_INTRA_DOMAIN_CORR,
@@ -45,6 +51,7 @@ from process.provider_quality_parts.scoring_math import (
     COST_PROC_OE_MIN_BENES,
     COST_PROC_OE_MIN_SERVICE_SHARE,
     COST_PROC_OE_WEIGHT,
+    COST_SCALE_LOG_PER_SD,
     DEFAULT_COST_APPROP_CORR,
     HIGH_CONFIDENCE_BAND_MIN,
     HIGH_TIER_RR_MAX,
@@ -62,6 +69,7 @@ from process.provider_quality_parts.scoring_math import (
     QPP_LOW_VETO_ABS_MAX,
     QPP_LOW_VETO_MIN_TARGET,
     QPP_LOW_VETO_REL_RATIO,
+    QPP_MEASURE_ID_V4,
     QPP_SCALE_LOG_PER_SD,
     QPP_SD_FLOOR,
     QPP_TAU_SQ,
@@ -98,10 +106,14 @@ class _LooMomentSpec:
     p01_col: str | None
     p99_col: str | None
     default_tau_sq: float
+    emit_sd_eff: bool = False
+    sd_floor: float = COST_BENE_SD_FLOOR
+    sd_ceil: float = COST_BENE_SD_CEIL
+    default_sd: float = COST_BENE_DEFAULT_SD_V4
 
 
 def _loo_moment_expressions(spec: _LooMomentSpec, is_member_expr: str) -> str:
-    """Render exact winsorized LOO peer count, log-mean, and bounded log-variance SQL."""
+    """Render exact winsorized LOO peer count, log-mean, bounded tau^2, and optional unclamped LOO SD SQL."""
     remove_cond = f"({is_member_expr} AND {spec.self_log_col} IS NOT NULL)"
     if spec.p01_col and spec.p99_col:
         contrib = (
@@ -115,6 +127,18 @@ def _loo_moment_expressions(spec: _LooMomentSpec, is_member_expr: str) -> str:
     loo_n = f"GREATEST(0, COALESCE({spec.peer_n_col}, 0) - CASE WHEN {remove_cond} THEN 1 ELSE 0 END)"
     loo_sum = f"({spec.log_sum_col} - CASE WHEN {remove_cond} THEN ({contrib}) ELSE 0.0 END)"
     loo_sq = f"({spec.log_sq_sum_col} - CASE WHEN {remove_cond} THEN POWER(({contrib}), 2) ELSE 0.0 END)"
+    raw_var_expr = f"((({loo_sq}) - POWER(({loo_sum}), 2) / ({loo_n})::float8) / (({loo_n}) - 1)::float8)"
+    sd_eff_sql = ""
+    if spec.emit_sd_eff:
+        sd_eff_sql = f""",
+                CASE
+                    WHEN ({loo_n}) > 1 AND {spec.log_sum_col} IS NOT NULL AND {spec.log_sq_sum_col} IS NOT NULL
+                    THEN LEAST(
+                        {spec.sd_ceil},
+                        GREATEST({spec.sd_floor}, SQRT(GREATEST({raw_var_expr}, 0.0)))
+                    )::float8
+                    ELSE LEAST({spec.sd_ceil}, GREATEST({spec.sd_floor}, {spec.default_sd}))::float8
+                END AS {spec.prefix}_loo_sd_eff"""
     return f"""
                 ({loo_n})::int AS {spec.prefix}_loo_n,
                 CASE
@@ -128,11 +152,11 @@ def _loo_moment_expressions(spec: _LooMomentSpec, is_member_expr: str) -> str:
                         {LOO_TAU_SQ_MAX},
                         GREATEST(
                             {LOO_TAU_SQ_MIN},
-                            ((({loo_sq}) - POWER(({loo_sum}), 2) / ({loo_n})::float8) / (({loo_n}) - 1)::float8)
+                            {raw_var_expr}
                         )
                     )::float8
                     ELSE {spec.default_tau_sq}::float8
-                END AS {spec.prefix}_loo_tau_sq
+                END AS {spec.prefix}_loo_tau_sq{sd_eff_sql}
     """
 
 
@@ -352,6 +376,7 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                 u.qpp_evidence_n,
                 COALESCE(t.selected_ring, 0)::int AS selected_ring,
                 COALESCE({peer_peer_n_expr}, 0)::int AS selected_peer_n,
+                {cost_obs_log_expr} AS cost_obs_log,
                 {approp_loo_sql},
                 {cost_loo_sql},
                 {qpp_loo_sql}
@@ -484,55 +509,42 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                         c.approp_loo_n::float8,
                         c.effective_bene_n::float8,
                         'lower_is_better'::varchar,
-                        'claims_pricing_v3'::varchar
+                        'claims_pricing_v4'::varchar
                     ),
                     (
                         c.priority_rank = c.cost_rank AND c.is_cost_eligible,
-                        '{cost_secondary_measure_id}'::varchar,
+                        '{cost_measure_id_v4}'::varchar,
                         'cost'::varchar,
                         c.cost_med_per_bene::float8,
                         CASE WHEN c.is_cost_eligible THEN EXP(c.cost_loo_mean)::float8 ELSE NULL END,
                         CASE
                             WHEN c.is_cost_eligible
-                            THEN LEAST({cost_bene_log_max}, GREATEST({cost_bene_log_min}, LN(c.cost_med_per_bene) - c.cost_loo_mean))::float8
+                            THEN LEAST(
+                                {cost_bene_log_cap_v4},
+                                GREATEST(
+                                    -{cost_bene_log_cap_v4},
+                                    ((c.cost_obs_log - c.cost_loo_mean) / c.cost_loo_sd_eff) * {cost_scale_log_per_sd}
+                                )
+                            )::float8
                             ELSE NULL
                         END,
                         CASE
                             WHEN c.is_cost_eligible
-                            THEN (({cost_bene_var_num} / GREATEST(c.effective_bene_n, 1.0)) + {cost_bene_var_floor})::float8
+                            THEN (
+                                GREATEST({cost_bene_var_num} / GREATEST(c.effective_bene_n, 1.0), {cost_bene_var_floor})
+                                * POWER({cost_scale_log_per_sd} / c.cost_loo_sd_eff, 2)
+                            )::float8
                             ELSE NULL
                         END,
-                        c.cost_loo_tau_sq::float8,
+                        {cost_bene_tau_sq_v4}::float8,
                         c.cost_loo_n::float8,
                         c.effective_bene_n::float8,
                         'lower_is_better'::varchar,
-                        'claims_pricing_v3'::varchar
-                    ),
-                    (
-                        c.priority_rank = c.cost_rank AND c.is_cost_eligible AND c.is_cost_oe_eligible,
-                        'cost_proc_oe_v3'::varchar,
-                        'cost'::varchar,
-                        c.cost_proc_oe::float8,
-                        1.0::float8,
-                        CASE
-                            WHEN c.is_cost_eligible AND c.is_cost_oe_eligible
-                            THEN LEAST({cost_oe_log_max}, GREATEST({cost_oe_log_min}, LN(c.cost_proc_oe)))::float8
-                            ELSE NULL
-                        END,
-                        CASE
-                            WHEN c.is_cost_eligible AND c.is_cost_oe_eligible
-                            THEN (({cost_oe_var_num} / GREATEST(c.effective_bene_n, 1.0)) + {cost_oe_var_floor})::float8
-                            ELSE NULL
-                        END,
-                        {cost_oe_tau_sq}::float8,
-                        c.cost_loo_n::float8,
-                        c.effective_bene_n::float8,
-                        'lower_is_better'::varchar,
-                        'claims_pricing_v3'::varchar
+                        'claims_pricing_v4'::varchar
                     ),
                     (
                         c.priority_rank = c.qpp_rank AND c.is_qpp_eligible,
-                        'qpp_quality_score_v3'::varchar,
+                        '{qpp_measure_id_v4}'::varchar,
                         'effectiveness'::varchar,
                         c.qpp_quality_valid::float8,
                         c.qpp_loo_median::float8,
@@ -559,7 +571,7 @@ _PHASE5_MEASURE_SQL_TEMPLATE = """
                         c.qpp_loo_n::float8,
                         c.qpp_evidence_n::float8,
                         'higher_is_better'::varchar,
-                        'cms_qpp_v3'::varchar
+                        'cms_qpp_v4'::varchar
                     )
             ) AS m(
                 emit_row,
@@ -622,6 +634,10 @@ _PHASE5_STATIC_PARAMS: dict[str, Any] = {
     "approp_var_floor": APPROP_VAR_FLOOR,
     "cost_bene_log_max": COST_BENE_LOG_MAX,
     "cost_bene_log_min": COST_BENE_LOG_MIN,
+    "cost_bene_log_cap_v4": COST_BENE_LOG_CAP_V4,
+    "cost_scale_log_per_sd": COST_SCALE_LOG_PER_SD,
+    "cost_bene_tau_sq_v4": COST_BENE_TAU_SQ_V4,
+    "cost_measure_id_v4": COST_BENE_MEASURE_ID_V4,
     "cost_bene_var_num": COST_BENE_VAR_NUM,
     "cost_bene_var_floor": COST_BENE_VAR_FLOOR,
     "cost_oe_log_max": COST_OE_LOG_MAX,
@@ -632,6 +648,7 @@ _PHASE5_STATIC_PARAMS: dict[str, Any] = {
     "cost_proc_oe_min_benes": COST_PROC_OE_MIN_BENES,
     "cost_proc_oe_min_allowed_share": COST_PROC_OE_MIN_ALLOWED_SHARE,
     "cost_proc_oe_min_service_share": COST_PROC_OE_MIN_SERVICE_SHARE,
+    "qpp_measure_id_v4": QPP_MEASURE_ID_V4,
     "qpp_log_cap": QPP_LOG_CAP,
     "qpp_iqr_to_sd": QPP_IQR_TO_SD,
     "qpp_sd_floor": QPP_SD_FLOOR,
@@ -642,6 +659,18 @@ _PHASE5_STATIC_PARAMS: dict[str, Any] = {
     "qpp_var_conflict_add": QPP_VAR_CONFLICT_ADD,
     "qpp_tau_sq": QPP_TAU_SQ,
 }
+
+
+def _phase5_cost_obs_log_expr(has_loo_bounds: bool) -> str:
+    """Return winsorized log-cost observation SQL matching Phase 4 P01/P99 bounds."""
+    if not has_loo_bounds:
+        return "u.self_log_cost::float8"
+    return (
+        "(CASE WHEN t.cost_p01 IS NOT NULL AND t.cost_p99 IS NOT NULL AND t.cost_p01 <= t.cost_p99"
+        " AND u.self_log_cost IS NOT NULL"
+        " THEN LEAST(t.cost_p99, GREATEST(t.cost_p01, u.self_log_cost))"
+        " ELSE u.self_log_cost END)::float8"
+    )
 
 
 def _phase5_format_params(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -676,16 +705,13 @@ def _phase5_format_params(ctx: dict[str, Any]) -> dict[str, Any]:
         "t.cost_p01" if has_loo_bounds else None,
         "t.cost_p99" if has_loo_bounds else None,
         COST_BENE_DEFAULT_TAU_SQ,
+        emit_sd_eff=True,
     )
     return {
         **ctx,
         **_PHASE5_STATIC_PARAMS,
-        "feature_cost_expr": (
-            "f.cost_allowed_per_day" if ctx.get("feature_has_v31_cost_day") else "f.cost_med_per_bene"
-        ),
-        "cost_secondary_measure_id": (
-            "cost_allowed_per_day_v3" if ctx.get("feature_has_v31_cost_day") else "cost_allowed_per_bene_v3"
-        ),
+        "feature_cost_expr": "f.cost_med_per_bene",
+        "cost_obs_log_expr": _phase5_cost_obs_log_expr(has_loo_bounds),
         "shard_pred": _npi_shard_filter_sql(f"f.{ctx['feature_npi_col']}", use_npi_range=use_range),
         "qpp_attr_col": qpp_attr_col,
         "qpp_spread_col": "COALESCE(q.quality_score_spread, 0.0)::float8"

@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Pure split-pillar scoring math for Clinical Quality and Cost Efficiency (v3.2)."""
+"""Pure split-pillar scoring math for Clinical Quality and Cost Efficiency (v4.0 with v3.2 compat)."""
 
 from __future__ import annotations
 
@@ -17,19 +17,36 @@ from process.provider_quality_parts.scoring_math import (
     cost_level_from_rr,
     evaluate_tier_v3,
     is_low_qpp_high_tier_vetoed,
+    is_v4_model_version,
     logistic_score_from_rr,
     round_half_up_2,
 )
 
-SPLIT_MODEL_VERSION = "v3.2"
+SPLIT_MODEL_VERSION_V3 = "v3.2"
+SPLIT_MODEL_VERSION_V4 = "v4.0"
+SPLIT_MODEL_VERSION = SPLIT_MODEL_VERSION_V4
+
+MEDICARE_COST_BENCHMARK_METHOD_V3 = "medicare_cost_domain"
+MEDICARE_COST_BENCHMARK_METHOD_V4 = "medicare_peer_standardized_cost"
 
 CLINICAL_APPROP_WEIGHT = 0.5
 CLINICAL_APPROP_VAR_WEIGHT = CLINICAL_APPROP_WEIGHT * CLINICAL_APPROP_WEIGHT
-CLINICAL_COVERAGE_BOTH = 100.0
+CLINICAL_COVERAGE_FULL = 100.0
+CLINICAL_COVERAGE_BOTH = CLINICAL_COVERAGE_FULL
 CLINICAL_COVERAGE_EFF_ONLY = round_half_up_2(200.0 / 3.0)
 CLINICAL_COVERAGE_APP_ONLY = round_half_up_2(100.0 / 3.0)
 CLINICAL_APP_ONLY_LOW_APP_RR_MIN = 1.50
 CLINICAL_APP_ONLY_LOW_CI90_LOW_MIN = 1.15
+CLINICAL_SAFETY_CAP_APP_RR_MIN = 1.50
+CLINICAL_SAFETY_CAP_CI90_LOW_MIN = 1.15
+
+
+def split_version_for_model_version(model_version: Any) -> str:
+    """Resolve canonical split-pillar model_version matching the active score generation."""
+    if model_version is None or not str(model_version).strip():
+        return SPLIT_MODEL_VERSION
+    return SPLIT_MODEL_VERSION_V4 if is_v4_model_version(model_version) else SPLIT_MODEL_VERSION_V3
+
 
 CARE_COMPARE_STAR_MIN = 1.0
 CARE_COMPARE_STAR_MAX = 5.0
@@ -126,6 +143,18 @@ def format_utilization_screen(approp_domain: Mapping[str, Any] | None) -> dict[s
     }
 
 
+_UNAVAILABLE_CLINICAL_NULL_FIELDS: dict[str, Any] = {
+    "score_0_100": None,
+    "tier": None,
+    "borderline_status": None,
+    "confidence_0_100": None,
+    "confidence_band": None,
+    "risk_ratio_point": None,
+    "ci_90": None,
+    "low_qpp_veto": None,
+}
+
+
 def unavailable_clinical_quality(
     *,
     reasons: Sequence[str] = (),
@@ -134,21 +163,16 @@ def unavailable_clinical_quality(
     utilization_screen: dict[str, Any] | None = None,
     source: str = "unavailable",
     basis: str | None = None,
+    coverage_0_100: float | None = None,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
     """Return a canonical unavailable or unresolved clinical_quality object."""
     return {
-        "model_version": SPLIT_MODEL_VERSION,
+        "model_version": split_version,
         "source": source,
         "basis": basis,
-        "score_0_100": None,
-        "tier": None,
-        "borderline_status": None,
-        "confidence_0_100": None,
-        "confidence_band": None,
-        "data_coverage_0_100": None,
-        "risk_ratio_point": None,
-        "ci_90": None,
-        "low_qpp_veto": None,
+        **_UNAVAILABLE_CLINICAL_NULL_FIELDS,
+        "data_coverage_0_100": coverage_0_100,
         "facility": facility,
         "facilities": list(facilities),
         "utilization_screen": utilization_screen,
@@ -156,9 +180,78 @@ def unavailable_clinical_quality(
     }
 
 
+def _is_utilization_safety_cap_triggered(approp_domain: Mapping[str, Any] | None) -> bool:
+    """Return True when high-precision excess utilization warrants capping high clinical_quality tier."""
+    if not is_valid_domain_stats(approp_domain, require_non_negative_log_rr=True):
+        return False
+    assert approp_domain is not None
+    la = float(approp_domain["log_risk_ratio"])
+    va = max(float(approp_domain["log_variance"]), 1e-9)
+    ra = _domain_reliability(approp_domain)
+    app_se = math.sqrt(va)
+    app_rr = _safe_exp(la)
+    app_ci90_low = _safe_exp(la - Z_90 * app_se)
+    app_conf = compute_confidence_v3(app_se, ra, 1.0)
+    return (
+        app_rr >= CLINICAL_SAFETY_CAP_APP_RR_MIN
+        and app_ci90_low >= CLINICAL_SAFETY_CAP_CI90_LOW_MIN
+        and app_conf >= MIN_TIER_CONFIDENCE
+    )
+
+
+def _clinician_v4_qpp_payload(
+    eff_domain: Mapping[str, Any],
+    approp_domain: Mapping[str, Any] | None,
+    *,
+    utilization_screen: dict[str, Any] | None,
+    qpp_observed: Any,
+    qpp_target: Any,
+    reasons: list[str],
+    split_version: str,
+) -> dict[str, Any]:
+    le = float(eff_domain["log_risk_ratio"])
+    ve = max(float(eff_domain["log_variance"]), 1e-9)
+    re_val = _domain_reliability(eff_domain)
+    se = math.sqrt(ve)
+    rr = _safe_exp(le)
+    ci90_low, ci90_high = _ci_bounds(le, se)
+    conf = compute_confidence_v3(se, re_val, 1.0)
+    is_low_qpp_vetoed = is_low_qpp_high_tier_vetoed(qpp_observed, qpp_target)
+    tier_info = evaluate_tier_v3(rr, ci90_low, ci90_high, conf, low_qpp_veto=is_low_qpp_vetoed)
+    tier = tier_info["tier"] if conf >= MIN_TIER_CONFIDENCE else None
+    is_borderline = bool(tier_info["borderline_status"])
+    if conf < MIN_TIER_CONFIDENCE and "insufficient_confidence" not in reasons:
+        reasons.append("insufficient_confidence")
+    if tier == "high" and _is_utilization_safety_cap_triggered(approp_domain):
+        tier = "acceptable"
+        is_borderline = True
+        if "utilization_safety_cap" not in reasons:
+            reasons.append("utilization_safety_cap")
+    return {
+        "model_version": split_version,
+        "source": "clinician",
+        "basis": "effectiveness_only",
+        "score_0_100": logistic_score_from_rr(rr),
+        "tier": tier,
+        "borderline_status": is_borderline,
+        "confidence_0_100": conf,
+        "confidence_band": confidence_band_from_score(conf),
+        "data_coverage_0_100": CLINICAL_COVERAGE_FULL,
+        "risk_ratio_point": rr,
+        "ci_90": {"low": ci90_low, "high": ci90_high},
+        "low_qpp_veto": is_low_qpp_vetoed,
+        "facility": None,
+        "facilities": [],
+        "utilization_screen": utilization_screen,
+        "reasons": reasons,
+    }
+
+
 def _clinician_app_only_payload(
     approp_domain: Mapping[str, Any],
     reasons: list[str],
+    *,
+    split_version: str = SPLIT_MODEL_VERSION_V3,
 ) -> dict[str, Any]:
     la = float(approp_domain["log_risk_ratio"])
     va = float(approp_domain["log_variance"])
@@ -182,7 +275,7 @@ def _clinician_app_only_payload(
         app_rr >= CLINICAL_APP_ONLY_LOW_APP_RR_MIN or (rr >= LOW_TIER_RR_MIN and ci90_low > 1.0)
     )
     return {
-        "model_version": SPLIT_MODEL_VERSION,
+        "model_version": split_version,
         "source": "clinician",
         "basis": "appropriateness_only",
         "score_0_100": logistic_score_from_rr(rr),
@@ -208,6 +301,7 @@ def _clinician_with_eff_payload(
     qpp_observed: Any,
     qpp_target: Any,
     reasons: list[str],
+    split_version: str = SPLIT_MODEL_VERSION_V3,
 ) -> dict[str, Any]:
     le = float(eff_domain["log_risk_ratio"])
     ve = float(eff_domain["log_variance"])
@@ -238,7 +332,7 @@ def _clinician_with_eff_payload(
     if conf < MIN_TIER_CONFIDENCE and "insufficient_confidence" not in reasons:
         reasons.append("insufficient_confidence")
     return {
-        "model_version": SPLIT_MODEL_VERSION,
+        "model_version": split_version,
         "source": "clinician",
         "basis": basis,
         "score_0_100": logistic_score_from_rr(rr),
@@ -257,6 +351,44 @@ def _clinician_with_eff_payload(
     }
 
 
+def _clinician_v4_clinical_quality(
+    eff_row: Mapping[str, Any] | None,
+    app_row: Mapping[str, Any] | None,
+    appropriateness_domain: Mapping[str, Any] | None,
+    *,
+    qpp_observed: Any,
+    qpp_target: Any,
+    reasons: list[str],
+    split_version: str,
+) -> dict[str, Any]:
+    utilization_screen = format_utilization_screen(appropriateness_domain)
+    obs_num = _finite_float(qpp_observed)
+    tgt_num = _finite_float(qpp_target)
+    if eff_row is not None and (obs_num is None or tgt_num is None or tgt_num <= 0.0):
+        eff_row = None
+        missing_reason = "degenerate_qpp_target" if (tgt_num is not None and tgt_num <= 0.0) else "missing_qpp_target"
+        if missing_reason not in reasons:
+            reasons.append(missing_reason)
+    if eff_row is not None:
+        return _clinician_v4_qpp_payload(
+            eff_row,
+            app_row,
+            utilization_screen=utilization_screen,
+            qpp_observed=obs_num,
+            qpp_target=tgt_num,
+            reasons=reasons,
+            split_version=split_version,
+        )
+    if not reasons:
+        reasons.append("no_qpp_clinical_quality_data")
+    return unavailable_clinical_quality(
+        reasons=reasons,
+        utilization_screen=utilization_screen,
+        coverage_0_100=0.0,
+        split_version=split_version,
+    )
+
+
 def compute_clinician_clinical_quality(
     effectiveness_domain: Mapping[str, Any] | None,
     appropriateness_domain: Mapping[str, Any] | None,
@@ -264,8 +396,9 @@ def compute_clinician_clinical_quality(
     qpp_observed: Any = None,
     qpp_target: Any = None,
     extra_reasons: Sequence[str] = (),
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
-    """Compute independent clinician Clinical Quality using additive log-RR without clean-claims dilution."""
+    """Compute independent clinician Clinical Quality (v4.0 pure QPP + safety cap, or v3.2 compat)."""
     reasons = [str(reason) for reason in extra_reasons if reason]
     eff_row = effectiveness_domain if is_valid_domain_stats(effectiveness_domain) else None
     app_row = (
@@ -273,7 +406,6 @@ def compute_clinician_clinical_quality(
         if is_valid_domain_stats(appropriateness_domain, require_non_negative_log_rr=True)
         else None
     )
-
     eff_obs = qpp_observed if qpp_observed is not None else (eff_row.get("observed") if eff_row else None)
     eff_tgt = qpp_target if qpp_target is not None else (eff_row.get("target") if eff_row else None)
     tgt_num = _finite_float(eff_tgt)
@@ -281,7 +413,16 @@ def compute_clinician_clinical_quality(
         eff_row = None
         if "degenerate_qpp_target" not in reasons:
             reasons.append("degenerate_qpp_target")
-
+    if is_v4_model_version(split_version):
+        return _clinician_v4_clinical_quality(
+            eff_row,
+            app_row,
+            appropriateness_domain,
+            qpp_observed=eff_obs,
+            qpp_target=eff_tgt,
+            reasons=reasons,
+            split_version=split_version,
+        )
     if eff_row is not None:
         return _clinician_with_eff_payload(
             eff_row,
@@ -289,12 +430,13 @@ def compute_clinician_clinical_quality(
             qpp_observed=eff_obs,
             qpp_target=eff_tgt,
             reasons=reasons,
+            split_version=split_version,
         )
     if app_row is not None:
-        return _clinician_app_only_payload(app_row, reasons)
+        return _clinician_app_only_payload(app_row, reasons, split_version=split_version)
     if not reasons:
         reasons.append("no_clinical_quality_evidence")
-    return unavailable_clinical_quality(reasons=reasons)
+    return unavailable_clinical_quality(reasons=reasons, split_version=split_version)
 
 
 def care_compare_measure_family(
@@ -469,6 +611,8 @@ def _multi_facility_clinical_quality(
     linked_facilities: Sequence[Mapping[str, Any]],
     measures_by_ccn: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]] | None,
     utilization_screen: dict[str, Any] | None,
+    *,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
     summaries: list[dict[str, Any]] = []
     for facility_entry in linked_facilities:
@@ -500,53 +644,35 @@ def _multi_facility_clinical_quality(
         facilities=summaries,
         utilization_screen=utilization_screen,
         reasons=["ambiguous_facility"],
+        split_version=split_version,
     )
 
 
-def compute_care_compare_clinical_quality(
-    linked_facilities: Sequence[Mapping[str, Any]],
-    *,
-    measures_by_ccn: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]] | None = None,
-    utilization_screen: dict[str, Any] | None = None,
+def _single_facility_care_compare_payload(
+    facility_row: Mapping[str, Any],
+    measures_by_ccn: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]] | None,
+    utilization_screen: dict[str, Any] | None,
+    split_version: str,
 ) -> dict[str, Any]:
-    """Compute Type-2 facility Clinical Quality from CMS Care Compare stars and clinical outcomes."""
-    if not linked_facilities:
-        return unavailable_clinical_quality(
-            reasons=["no_facility_clinical_quality_data"],
-            utilization_screen=utilization_screen,
-        )
-    if len(linked_facilities) > 1:
-        return _multi_facility_clinical_quality(linked_facilities, measures_by_ccn, utilization_screen)
-
-    facility_row = linked_facilities[0]
     ftype = str(facility_row.get("facility_type") or "").strip().lower()
     ccn = str(facility_row.get("medicare_ccn") or "").strip()
-    facility_measures = (measures_by_ccn or {}).get((ftype, ccn), ())
-    outcome_summary = summarize_care_compare_outcomes(ftype, facility_measures)
+    outcome_summary = summarize_care_compare_outcomes(ftype, (measures_by_ccn or {}).get((ftype, ccn), ()))
     stars = _finite_float(facility_row.get("overall_star_rating"))
-    has_valid_stars = stars is not None and CARE_COMPARE_STAR_MIN <= stars <= CARE_COMPARE_STAR_MAX
-
-    if has_valid_stars:
-        assert stars is not None
+    if stars is not None and CARE_COMPARE_STAR_MIN <= stars <= CARE_COMPARE_STAR_MAX:
         score, tier, is_borderline, reasons = _score_starred_facility(stars, outcome_summary)
         rating_basis: str | None = "overall_stars"
         clinical_source = "cms_care_compare"
-        basis: str | None = "overall_stars"
     else:
         score, tier, is_borderline, reasons = _score_starless_facility(outcome_summary)
         rating_basis = "outcomes_only" if score is not None else None
         clinical_source = "cms_care_compare" if score is not None else "unavailable"
-        basis = "outcomes_only" if score is not None else None
-
     summary = format_care_compare_facility_summary(
-        facility_row,
-        outcome_summary=outcome_summary,
-        rating_basis=rating_basis,
+        facility_row, outcome_summary=outcome_summary, rating_basis=rating_basis
     )
     return {
-        "model_version": SPLIT_MODEL_VERSION,
+        "model_version": split_version,
         "source": clinical_source,
-        "basis": basis,
+        "basis": rating_basis,
         "score_0_100": score,
         "tier": tier,
         "borderline_status": is_borderline,
@@ -561,6 +687,29 @@ def compute_care_compare_clinical_quality(
         "utilization_screen": utilization_screen,
         "reasons": reasons,
     }
+
+
+def compute_care_compare_clinical_quality(
+    linked_facilities: Sequence[Mapping[str, Any]],
+    *,
+    measures_by_ccn: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]] | None = None,
+    utilization_screen: dict[str, Any] | None = None,
+    split_version: str = SPLIT_MODEL_VERSION,
+) -> dict[str, Any]:
+    """Compute Type-2 facility Clinical Quality from CMS Care Compare stars and clinical outcomes."""
+    if not linked_facilities:
+        return unavailable_clinical_quality(
+            reasons=["no_facility_clinical_quality_data"],
+            utilization_screen=utilization_screen,
+            split_version=split_version,
+        )
+    if len(linked_facilities) > 1:
+        return _multi_facility_clinical_quality(
+            linked_facilities, measures_by_ccn, utilization_screen, split_version=split_version
+        )
+    return _single_facility_care_compare_payload(
+        linked_facilities[0], measures_by_ccn, utilization_screen, split_version
+    )
 
 
 def _medicare_baseline_dict(
@@ -584,6 +733,7 @@ def unavailable_cost_efficiency(
     *,
     reasons: Sequence[str] = (),
     plan: dict[str, Any] | None = None,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
     """Return a canonical unavailable cost_efficiency object."""
     baseline_dict = _medicare_baseline_dict(
@@ -594,7 +744,7 @@ def unavailable_cost_efficiency(
         confidence_0_100=None,
     )
     return {
-        "model_version": SPLIT_MODEL_VERSION,
+        "model_version": split_version,
         "source": "unavailable",
         "score_0_100": None,
         "cost_level": None,
@@ -612,6 +762,8 @@ def unavailable_cost_efficiency(
 def _observed_medicare_cost_efficiency(
     cost_domain: Mapping[str, Any],
     reasons: list[str],
+    *,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
     log_rr = float(cost_domain["log_risk_ratio"])
     log_var = max(float(cost_domain["log_variance"]), 1e-9)
@@ -624,6 +776,9 @@ def _observed_medicare_cost_efficiency(
     score = logistic_score_from_rr(rr)
     level = cost_level_from_rr(rr)
     conf = compute_confidence_v3(se, rel, 1.0)
+    benchmark_method = (
+        MEDICARE_COST_BENCHMARK_METHOD_V4 if is_v4_model_version(split_version) else MEDICARE_COST_BENCHMARK_METHOD_V3
+    )
     baseline_dict = _medicare_baseline_dict(
         cost_source="medicare_claims",
         score_0_100=score,
@@ -632,7 +787,7 @@ def _observed_medicare_cost_efficiency(
         confidence_0_100=conf,
     )
     return {
-        "model_version": SPLIT_MODEL_VERSION,
+        "model_version": split_version,
         "source": "medicare_claims",
         "score_0_100": score,
         "cost_level": level,
@@ -640,7 +795,7 @@ def _observed_medicare_cost_efficiency(
         "ci_90": {"low": ci90_low, "high": ci90_high},
         "confidence_0_100": conf,
         "confidence_band": confidence_band_from_score(conf),
-        "benchmark_method": "medicare_cost_domain",
+        "benchmark_method": benchmark_method,
         "plan": None,
         "medicare_baseline": baseline_dict,
         "reasons": reasons,
@@ -651,6 +806,8 @@ def _peer_estimated_medicare_cost_efficiency(
     est_rr: float,
     peer_estimated_confidence: float | None,
     reasons: list[str],
+    *,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
     raw_conf = _finite_float(peer_estimated_confidence)
     conf = round_half_up_2(max(0.0, min(ESTIMATED_CONFIDENCE_CAP, raw_conf))) if raw_conf is not None else None
@@ -664,7 +821,7 @@ def _peer_estimated_medicare_cost_efficiency(
         confidence_0_100=conf,
     )
     return {
-        "model_version": SPLIT_MODEL_VERSION,
+        "model_version": split_version,
         "source": "peer_estimated",
         "score_0_100": score,
         "cost_level": level,
@@ -685,20 +842,23 @@ def compute_medicare_cost_efficiency(
     peer_estimated_rr: float | None = None,
     peer_estimated_confidence: float | None = None,
     extra_reasons: Sequence[str] = (),
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
     """Compute plan-agnostic Medicare Cost Efficiency from observed cost domain or cost peer estimate."""
     reasons = [str(reason) for reason in extra_reasons if reason]
     if is_valid_domain_stats(cost_domain):
         assert cost_domain is not None
-        return _observed_medicare_cost_efficiency(cost_domain, reasons)
+        return _observed_medicare_cost_efficiency(cost_domain, reasons, split_version=split_version)
 
     est_rr = _finite_float(peer_estimated_rr)
     if est_rr is not None and est_rr > 0.0:
-        return _peer_estimated_medicare_cost_efficiency(est_rr, peer_estimated_confidence, reasons)
+        return _peer_estimated_medicare_cost_efficiency(
+            est_rr, peer_estimated_confidence, reasons, split_version=split_version
+        )
 
     if not reasons:
         reasons.append("no_medicare_cost_evidence")
-    return unavailable_cost_efficiency(reasons=reasons)
+    return unavailable_cost_efficiency(reasons=reasons, split_version=split_version)
 
 
 def summarize_clinical_quality(clinical_quality: Mapping[str, Any] | None) -> dict[str, Any]:

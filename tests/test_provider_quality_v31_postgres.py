@@ -112,7 +112,7 @@ async def _insert_cardiology_pos_qpp(
             ),
             {"npi": npi, "pos": "F" if is_facility else "O", "srvcs": srvcs, "allow": med_allowed, "lk": idx * 2 + 1},
         )
-    qpp_val = 0.0 if is_vetoed else (35.0 + (idx % 10))
+    qpp_val = 5.0 if is_vetoed else (30.0 + (idx % 5))
     await session.execute(
         text(
             f"INSERT INTO {schema}.{raw_qpp_table} "
@@ -186,7 +186,7 @@ async def _assert_v31_feature_ols(session, feat_table: str) -> dict[int, dict]:
         (
             await session.execute(
                 text(
-                    f"SELECT npi, specialty_key, facility_service_share, cost_allowed_per_day, "
+                    f"SELECT npi, specialty_key, facility_service_share, cost_med_per_bene, cost_allowed_per_day, "
                     f"utilization_day_rate, cost_proc_oe, cost_matched_allowed_share, "
                     f"cost_matched_service_share, effective_bene_n "
                     f"FROM {feat_table} ORDER BY npi"
@@ -236,8 +236,8 @@ async def _assert_v31_live_python_parity(session, pt_table: str, feat_row_map: d
         "feature_specialty_key": "cardiology",
         "feature_taxonomy_code": "207rc0000x",
         "has_v3_feature_row": True,
-        "qpp_quality_score": 0.0,
-        "qpp_final_score": 0.0,
+        "qpp_quality_score": 5.0,
+        "qpp_final_score": 5.0,
         "qpp_attribution_type": "group",
         "qpp_quality_spread": 0.0,
         "qpp_reporting_row_count": 1,

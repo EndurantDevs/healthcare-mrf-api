@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Canonical v3.0 mathematical scoring kernel shared by SQL materialization and live APIs."""
+"""Canonical v4.0 mathematical scoring kernel shared by SQL materialization and live APIs."""
 
 from __future__ import annotations
 
@@ -10,10 +10,22 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 MODEL_VERSION_V3 = "v3.1"
+MODEL_VERSION_V4 = "v4.0"
 
-# Domain weights (Rx explicitly zero in v3.1; sum of active base weights = 1.00).
-WEIGHT_COST = 0.40
-WEIGHT_APPROPRIATENESS = 0.20
+# Frozen v3.1 domain weights retained for rolling-deploy compatibility against v3.1 generations.
+WEIGHT_COST_V3 = 0.40
+WEIGHT_APPROPRIATENESS_V3 = 0.20
+WEIGHT_EFFECTIVENESS_V3 = 0.40
+
+BASE_DOMAIN_WEIGHTS_V3: dict[str, float] = {
+    "cost": WEIGHT_COST_V3,
+    "appropriateness": WEIGHT_APPROPRIATENESS_V3,
+    "effectiveness": WEIGHT_EFFECTIVENESS_V3,
+}
+
+# Active v4.0 domain weights (Rx explicitly zero; preserves 60% claims / 40% QPP pillar split).
+WEIGHT_COST = 0.50
+WEIGHT_APPROPRIATENESS = 0.10
 WEIGHT_EFFECTIVENESS = 0.40
 WEIGHT_RX = 0.0
 
@@ -22,6 +34,12 @@ BASE_DOMAIN_WEIGHTS: dict[str, float] = {
     "appropriateness": WEIGHT_APPROPRIATENESS,
     "effectiveness": WEIGHT_EFFECTIVENESS,
 }
+
+
+def is_v4_model_version(model_version: Any) -> bool:
+    """Return True when a model version string targets the v4.x scoring kernel."""
+    return str(model_version or "").strip().lower().startswith("v4")
+
 
 # Logistic score and z-quantiles.
 LOGISTIC_K = 3.75
@@ -55,6 +73,17 @@ COST_BENE_VAR_NUM = 2.0
 COST_BENE_VAR_FLOOR = 0.0036
 COST_BENE_DEFAULT_TAU_SQ = 0.16
 
+# v4.0 peer-SD-calibrated Medicare cost constants:
+# COST_SCALE_LOG_PER_SD = ln(1.25) matches QPP_SCALE_LOG_PER_SD 1:1 and maps +/-1.0 SD
+# analytically to COST_LEVEL_1_MAX (0.80) and COST_LEVEL_4_MAX (1.25).
+COST_SCALE_LOG_PER_SD = math.log(1.25)
+COST_BENE_LOG_CAP_V4 = math.log(2.0)
+COST_BENE_SD_FLOOR = 0.25
+COST_BENE_SD_CEIL = 0.90
+COST_BENE_DEFAULT_SD_V4 = math.sqrt(COST_BENE_DEFAULT_TAU_SQ)
+COST_BENE_TAU_SQ_V4 = COST_SCALE_LOG_PER_SD * COST_SCALE_LOG_PER_SD
+COST_BENE_MEASURE_ID_V4 = "cost_med_per_bene_v4"
+
 COST_OE_LOG_MIN = math.log(0.4)
 COST_OE_LOG_MAX = math.log(2.5)
 COST_OE_VAR_NUM = 1.0
@@ -69,20 +98,39 @@ FACILITY_OLS_MIN_VAR = 0.01
 FACILITY_OLS_SLOPE_MIN = -2.0
 FACILITY_OLS_SLOPE_MAX = 2.0
 
+# v4.0 institutional/facility site-of-care cost proxy bounds:
+# Under CMS MPFS, facility professional fees are <= non-facility office fees, so cost-per-bene
+# OLS slopes are clamped to [-1.00, 0.00] to avoid absorbing inpatient acuity/case mix.
+# FACILITY_SITE_LOG_SURCHARGE = 0.35 (exp(0.35) ~= 1.42x) is a conservative site-of-care
+# institutional-fee proxy informed by MedPAC site-neutrality payment-differential analyses,
+# gated to mixed ambulatory/facility clinician specialties (mean share in [0.05, 0.90]) with
+# per-provider net adjustment exponent clamped to [-0.65, +0.65].
+FACILITY_OLS_COST_SLOPE_MIN_V4 = -1.00
+FACILITY_OLS_COST_SLOPE_MAX_V4 = 0.00
+FACILITY_SITE_LOG_SURCHARGE = 0.35
+FACILITY_SITE_MIN_MEAN_SHARE = 0.05
+FACILITY_SITE_MAX_MEAN_SHARE = 0.90
+FACILITY_NET_EXP_MIN = -0.65
+FACILITY_NET_EXP_MAX = 0.65
+
 QPP_LOW_VETO_MIN_TARGET = 30.0
 QPP_LOW_VETO_ABS_MAX = 25.0
 QPP_LOW_VETO_REL_RATIO = 0.25
 
 QPP_SCALE_LOG_PER_SD = math.log(1.25)
 QPP_LOG_CAP = math.log(2.0)
-QPP_SD_FLOOR = 20.0
+QPP_SD_FLOOR_V3 = 20.0
+QPP_SD_FLOOR = 12.0
 QPP_IQR_TO_SD = 1.349
 QPP_TAU_SQ = 0.04
 QPP_VAR_INDIVIDUAL = 0.008
-QPP_VAR_GROUP = 0.025
+QPP_VAR_GROUP_V3 = 0.025
+QPP_VAR_GROUP = 0.015
 QPP_VAR_CONFLICT_ADD = 0.020
 QPP_CONFLICT_SPREAD_THRESHOLD = 20.0
 QPP_APM_ZERO_FINAL_FLOOR = 60.0
+QPP_MEASURE_ID_V3 = "qpp_quality_score_v3"
+QPP_MEASURE_ID_V4 = "qpp_quality_score_v4"
 
 LOO_TAU_SQ_MIN = 0.01
 LOO_TAU_SQ_MAX = 0.36
@@ -248,6 +296,60 @@ def leave_one_out_log_stats(
     else:
         tau_sq = default_tau_sq
     return loo_n, loo_mean, tau_sq
+
+
+@dataclass(frozen=True)
+class LooSdBounds:
+    """Winsorization and SD bounds for leave-one-out log-cost dispersion."""
+
+    winsor_low: float | None = None
+    winsor_high: float | None = None
+    sd_floor: float = COST_BENE_SD_FLOOR
+    sd_ceil: float = COST_BENE_SD_CEIL
+
+
+def leave_one_out_log_sd(
+    peer_n: int,
+    log_sum: float | None,
+    log_sq_sum: float | None,
+    is_member: bool,
+    self_log: float | None,
+    default_sd: float = COST_BENE_DEFAULT_SD_V4,
+    *,
+    bounds: LooSdBounds | None = None,
+) -> tuple[int, float | None, float]:
+    """Compute exact leave-one-out peer count, log-mean, and unclamped winsorized LOO SD."""
+    cfg = bounds if bounds is not None else LooSdBounds()
+    if peer_n <= 0 or not _is_finite_number(log_sum) or not _is_finite_number(log_sq_sum):
+        return 0, None, default_sd
+    total_sum = float(log_sum)
+    total_sq = float(log_sq_sum)
+    should_remove = is_member and _is_finite_number(self_log)
+    if should_remove:
+        if peer_n <= 1:
+            return 0, None, default_sd
+        contributed = float(self_log)
+        if _is_finite_number(cfg.winsor_low) and _is_finite_number(cfg.winsor_high):
+            lo_bound = float(cfg.winsor_low)
+            hi_bound = float(cfg.winsor_high)
+            if lo_bound <= hi_bound:
+                contributed = max(lo_bound, min(hi_bound, contributed))
+        loo_n = peer_n - 1
+        loo_sum = total_sum - contributed
+        loo_sq_sum = total_sq - contributed * contributed
+    else:
+        loo_n = peer_n
+        loo_sum = total_sum
+        loo_sq_sum = total_sq
+    if loo_n <= 0:
+        return 0, None, default_sd
+    loo_mean = loo_sum / loo_n
+    if loo_n > 1:
+        raw_var = max(0.0, (loo_sq_sum - (loo_sum * loo_sum) / loo_n) / (loo_n - 1))
+        sd_eff = min(cfg.sd_ceil, max(cfg.sd_floor, math.sqrt(raw_var)))
+    else:
+        sd_eff = min(cfg.sd_ceil, max(cfg.sd_floor, default_sd))
+    return loo_n, loo_mean, sd_eff
 
 
 def _loo_single_quantile(
@@ -463,6 +565,58 @@ def compute_bene_cost_v3(
     )
 
 
+def compute_bene_cost_v4(
+    observed_med_per_bene: float | None,
+    effective_bene_n: float | None,
+    loo_peer_n: int,
+    loo_log_mean: float | None,
+    loo_sd_eff: float,
+    min_peer_n: int,
+    *,
+    measure_id: str = COST_BENE_MEASURE_ID_V4,
+    winsor_bounds: tuple[float | None, float | None] | None = None,
+) -> dict[str, Any] | None:
+    """Compute v4.0 peer-SD-calibrated HCC+site-adjusted Medicare allowed spend per beneficiary."""
+    if (
+        not _is_finite_number(observed_med_per_bene)
+        or float(observed_med_per_bene) <= 0.0
+        or not _is_finite_number(effective_bene_n)
+        or float(effective_bene_n) < COST_BENE_MIN_BENES
+        or loo_peer_n < min_peer_n
+        or not _is_finite_number(loo_log_mean)
+        or not _is_finite_number(loo_sd_eff)
+    ):
+        return None
+    obs = float(observed_med_per_bene)
+    benes = float(effective_bene_n)
+    target_log = float(loo_log_mean)
+    log_obs = math.log(obs)
+    if winsor_bounds is not None:
+        lo_raw, hi_raw = winsor_bounds
+        if _is_finite_number(lo_raw) and _is_finite_number(hi_raw):
+            lo_val, hi_val = float(lo_raw), float(hi_raw)
+            if lo_val <= hi_val:
+                log_obs = max(lo_val, min(hi_val, log_obs))
+    sd_eff = min(COST_BENE_SD_CEIL, max(COST_BENE_SD_FLOOR, float(loo_sd_eff)))
+    scale_ratio = COST_SCALE_LOG_PER_SD / sd_eff
+    raw_log_rr = max(
+        -COST_BENE_LOG_CAP_V4,
+        min(COST_BENE_LOG_CAP_V4, (log_obs - target_log) * scale_ratio),
+    )
+    sampling_var = max(COST_BENE_VAR_NUM / max(benes, 1.0), COST_BENE_VAR_FLOOR) * (scale_ratio * scale_ratio)
+    shrunk_log, post_var, reliability = empirical_bayes_shrink(
+        raw_log_rr,
+        sampling_var,
+        COST_BENE_TAU_SQ_V4,
+        loo_peer_n,
+    )
+    return _measure_payload(
+        measure_id,
+        "cost",
+        _MeasureEstimate(obs, math.exp(target_log), shrunk_log, post_var, reliability, benes, loo_peer_n),
+    )
+
+
 def compute_procedure_cost_v3(
     observed_proc_oe: float | None,
     effective_bene_n: float | None,
@@ -501,6 +655,27 @@ def compute_procedure_cost_v3(
     )
 
 
+@dataclass(frozen=True)
+class QppScoringParams:
+    """Version-specific QPP dispersion floor, group variance, and canonical measure ID."""
+
+    sd_floor: float = QPP_SD_FLOOR
+    var_group: float = QPP_VAR_GROUP
+    measure_id: str = QPP_MEASURE_ID_V4
+
+
+QPP_SCORING_PARAMS_V4 = QppScoringParams(
+    sd_floor=QPP_SD_FLOOR,
+    var_group=QPP_VAR_GROUP,
+    measure_id=QPP_MEASURE_ID_V4,
+)
+QPP_SCORING_PARAMS_V3 = QppScoringParams(
+    sd_floor=QPP_SD_FLOOR_V3,
+    var_group=QPP_VAR_GROUP_V3,
+    measure_id=QPP_MEASURE_ID_V3,
+)
+
+
 def compute_effectiveness_measure_v3(
     observed_qpp: float | None,
     attribution_type: str | None,
@@ -508,6 +683,8 @@ def compute_effectiveness_measure_v3(
     quality_score_spread: float | None,
     peer_distribution: QppPeerDistribution,
     reporting_row_count: int | None = None,
+    *,
+    scoring_params: QppScoringParams = QPP_SCORING_PARAMS_V4,
 ) -> dict[str, Any] | None:
     """Compute IQR-scaled QPP effectiveness measure with attribution-aware uncertainty."""
     if (
@@ -519,10 +696,10 @@ def compute_effectiveness_measure_v3(
     obs = float(observed_qpp)
     median = float(peer_distribution.median)
     iqr = float(peer_distribution.iqr) if _is_finite_number(peer_distribution.iqr) else 0.0
-    peer_sd = max(iqr / QPP_IQR_TO_SD, QPP_SD_FLOOR)
+    peer_sd = max(iqr / QPP_IQR_TO_SD, float(scoring_params.sd_floor))
     raw_log_rr = max(-QPP_LOG_CAP, min(QPP_LOG_CAP, ((median - obs) / peer_sd) * QPP_SCALE_LOG_PER_SD))
     attr_norm = str(attribution_type or "").strip().lower()
-    base_var = QPP_VAR_INDIVIDUAL if attr_norm == "individual" else QPP_VAR_GROUP
+    base_var = QPP_VAR_INDIVIDUAL if attr_norm == "individual" else float(scoring_params.var_group)
     has_conflict = (
         _is_finite_number(quality_score_spread) and float(quality_score_spread) > QPP_CONFLICT_SPREAD_THRESHOLD
     )
@@ -535,7 +712,7 @@ def compute_effectiveness_measure_v3(
     )
     provider_evidence = float(reporting_row_count) if reporting_row_count and reporting_row_count > 0 else 1.0
     return _measure_payload(
-        "qpp_quality_score_v3",
+        scoring_params.measure_id,
         "effectiveness",
         _MeasureEstimate(obs, median, shrunk_log, post_var, reliability, provider_evidence, peer_distribution.peer_n),
     )
@@ -669,9 +846,10 @@ def evaluate_tier_v3(
 
 def _collect_active_domains(
     domains_by_name: Mapping[str, Mapping[str, Any] | None],
+    domain_weights: Mapping[str, float] = BASE_DOMAIN_WEIGHTS,
 ) -> dict[str, Mapping[str, Any]]:
     active_by_domain: dict[str, Mapping[str, Any]] = {}
-    for domain_name in BASE_DOMAIN_WEIGHTS:
+    for domain_name in domain_weights:
         domain_row = domains_by_name.get(domain_name)
         if (
             domain_row is not None
@@ -686,9 +864,10 @@ def _collect_active_domains(
 def _composite_log_and_variance(
     active_by_domain: Mapping[str, Mapping[str, Any]],
     cov_cost_approp: float | None,
+    domain_weights: Mapping[str, float] = BASE_DOMAIN_WEIGHTS,
 ) -> tuple[float, float, float, float]:
-    active_weight_sum = sum(BASE_DOMAIN_WEIGHTS[name] for name in active_by_domain)
-    norm_weights_by_domain = {name: BASE_DOMAIN_WEIGHTS[name] / active_weight_sum for name in active_by_domain}
+    active_weight_sum = sum(domain_weights[name] for name in active_by_domain)
+    norm_weights_by_domain = {name: domain_weights[name] / active_weight_sum for name in active_by_domain}
     overall_log_rr = sum(
         norm_weights_by_domain[name] * float(domain_row["log_risk_ratio"])
         for name, domain_row in active_by_domain.items()
@@ -719,13 +898,14 @@ def _composite_log_and_variance(
 
 def _compute_claims_only_baseline(
     active_by_domain: Mapping[str, Mapping[str, Any]],
+    domain_weights: Mapping[str, float] = BASE_DOMAIN_WEIGHTS,
 ) -> tuple[float | None, float | None]:
     claims_domains = [name for name in ("cost", "appropriateness") if name in active_by_domain]
     if not claims_domains:
         return None, None
-    claims_weight_sum = sum(BASE_DOMAIN_WEIGHTS[name] for name in claims_domains)
+    claims_weight_sum = sum(domain_weights[name] for name in claims_domains)
     claims_log_rr = sum(
-        (BASE_DOMAIN_WEIGHTS[name] / claims_weight_sum) * float(active_by_domain[name]["log_risk_ratio"])
+        (domain_weights[name] / claims_weight_sum) * float(active_by_domain[name]["log_risk_ratio"])
         for name in claims_domains
     )
     claims_only_rr = math.exp(claims_log_rr)
@@ -763,14 +943,17 @@ def combine_domains_v3(
     *,
     cov_cost_approp: float | None = None,
     low_qpp_veto: bool | None = None,
+    domain_weights: Mapping[str, float] | None = None,
 ) -> dict[str, Any] | None:
-    """Combine active v3.1 domains using exact covariance variance w^T Sigma w and low-QPP veto."""
-    active_by_domain = _collect_active_domains(domains_by_name)
+    """Combine active domains using exact covariance variance w^T Sigma w and low-QPP veto."""
+    weights = domain_weights if domain_weights is not None else BASE_DOMAIN_WEIGHTS
+    active_by_domain = _collect_active_domains(domains_by_name, weights)
     if not active_by_domain:
         return None
     overall_log_rr, overall_var, active_weight_sum, mean_reliability = _composite_log_and_variance(
         active_by_domain,
         cov_cost_approp,
+        weights,
     )
     overall_se = math.sqrt(overall_var)
     rr_point = math.exp(overall_log_rr)
@@ -784,7 +967,7 @@ def combine_domains_v3(
         confidence_0_100,
         low_qpp_veto=_is_low_qpp_vetoed(active_by_domain, low_qpp_veto),
     )
-    claims_only_rr, claims_only_score = _compute_claims_only_baseline(active_by_domain)
+    claims_only_rr, claims_only_score = _compute_claims_only_baseline(active_by_domain, weights)
     cost_domain = active_by_domain.get("cost")
     has_claims = ("cost" in active_by_domain) or ("appropriateness" in active_by_domain)
     has_effect = "effectiveness" in active_by_domain
