@@ -132,6 +132,8 @@ class NearbySqlQuery:
     address_has_entity_type: bool = False
     address_has_inferred_npi: bool = False
     address_has_confidence_score: bool = True
+    combined_po_branch: NearbySqlQuery | None = None
+    po_spatial_scope: Any | None = None
 
     @property
     def search_extra_clause(self) -> str:
@@ -302,26 +304,33 @@ def _common_ctes(
     is_spatial_first = (
         plan_member_sql is None and import_context.require_match and not import_context.prepared.normalized_order_terms
     )
-    deferred_split = (
-        _deferred_import_provider_filter(nearby)
-        if import_context.require_match and not import_context.has_native_scope and plan_member_sql is None
-        else None
-    )
-    deferred_provider_sql = ""
-    if deferred_split is not None:
-        scoped_nearby, deferred_provider_sql = deferred_split
-        native_cte = _native_eligible_geo_cte(
-            scoped_nearby,
-            projected_plan_membership=None,
-            spatial_first=is_spatial_first,
-            defer_provider_checks=True,
-        )
-    else:
-        native_cte = _native_eligible_geo_cte(
+    if nearby.combined_po_branch is not None:
+        native_cte = _combined_eligible_geo_cte(
             nearby,
-            projected_plan_membership=None,
             spatial_first=is_spatial_first,
         )
+        deferred_provider_sql = ""
+    else:
+        deferred_split = (
+            _deferred_import_provider_filter(nearby)
+            if import_context.require_match and not import_context.has_native_scope and plan_member_sql is None
+            else None
+        )
+        deferred_provider_sql = ""
+        if deferred_split is not None:
+            scoped_nearby, deferred_provider_sql = deferred_split
+            native_cte = _native_eligible_geo_cte(
+                scoped_nearby,
+                projected_plan_membership=None,
+                spatial_first=is_spatial_first,
+                defer_provider_checks=True,
+            )
+        else:
+            native_cte = _native_eligible_geo_cte(
+                nearby,
+                projected_plan_membership=None,
+                spatial_first=is_spatial_first,
+            )
     materialize_relation = import_context.require_match or import_context.has_native_scope
     # Keep optional unscoped SQL inlineable, so the join can narrow the import.
     materialization = " MATERIALIZED" if materialize_relation else ""
@@ -993,6 +1002,115 @@ _NATIVE_NEARBY_COUNT_SOURCE_TEMPLATE = """
    {extra_clause}{ilike_clause}"""
 
 
+def _combined_po_geo_body(
+    po_branch: NearbySqlQuery,
+    row_keys: tuple[str, ...],
+    key_cols: str,
+    *,
+    spatial_first: bool = False,
+) -> str:
+    """Build the provider-only CTE body for combined office + PO geo search."""
+    po_spatial_scope = po_branch.po_spatial_scope
+    if po_spatial_scope is not None:
+        from api.network_provider_only_scope import spatial_eligible_po_npis_ctes_sql
+
+        po_base = replace(po_branch, combined_po_branch=None, po_spatial_scope=None, plan_member_sql=None)
+        po_inner = _native_eligible_geo_cte(po_base, spatial_first=spatial_first)
+        po_filter_ctes = spatial_eligible_po_npis_ctes_sql(
+            po_spatial_scope,
+            spatial_cte_name=_NATIVE_GEO_RELATION,
+            npi_column="npi_code",
+            output_cte_name="_po_eligible_spatial_npis",
+        )
+        prefixed_keys = ", ".join(f"_s._geo_address_{col}" for col in row_keys)
+        return (
+            f"WITH {po_inner},\n{po_filter_ctes}\n"
+            f"    SELECT _s.npi_code, _s.address_key, _s.cursor_distance_meters, "
+            f"{prefixed_keys}, 1 AS _geo_arm\n"
+            f"      FROM {_NATIVE_GEO_RELATION} AS _s\n"
+            "     WHERE _s.npi_code IN (SELECT npi FROM _po_eligible_spatial_npis)"
+        )
+    po_inner = _native_eligible_geo_cte(
+        replace(po_branch, combined_po_branch=None, po_spatial_scope=None),
+        spatial_first=spatial_first,
+    )
+    return (
+        f"WITH {po_inner}\n"
+        f"    SELECT npi_code, address_key, cursor_distance_meters, {key_cols}, 1 AS _geo_arm\n"
+        f"      FROM {_NATIVE_GEO_RELATION}"
+    )
+
+
+def _combined_eligible_geo_cte(
+    nearby: NearbySqlQuery,
+    *,
+    spatial_first: bool = False,
+) -> str:
+    """Combine explicit-office and provider-only public geo branches before deduping and paging."""
+    po_branch = nearby.combined_po_branch
+    if po_branch is None:
+        raise ValueError("combined_po_branch is required")
+    office_nearby = replace(nearby, combined_po_branch=None, po_spatial_scope=None)
+    row_keys = _address_row_key_columns(office_nearby.address_table_sql)
+    key_cols = ", ".join(f"_geo_address_{col}" for col in row_keys)
+    key_order = ", ".join(f"_geo_address_{col} ASC" for col in row_keys)
+    office_inner = _native_eligible_geo_cte(office_nearby, spatial_first=spatial_first)
+    po_body = _combined_po_geo_body(po_branch, row_keys, key_cols, spatial_first=spatial_first)
+    return f"""_office_eligible_geo AS MATERIALIZED (
+    WITH {office_inner}
+    SELECT npi_code, address_key, cursor_distance_meters, {key_cols}, 0 AS _geo_arm
+      FROM {_NATIVE_GEO_RELATION}
+),
+_po_eligible_geo AS MATERIALIZED (
+    {po_body}
+),
+{_NATIVE_GEO_RELATION} AS MATERIALIZED (
+    SELECT DISTINCT ON (npi_code, address_key)
+           npi_code,
+           address_key,
+           cursor_distance_meters,
+           {key_cols},
+           _geo_arm
+      FROM (
+          SELECT * FROM _office_eligible_geo
+          UNION ALL
+          SELECT * FROM _po_eligible_geo
+      ) AS _combined_geo
+     ORDER BY npi_code ASC,
+              address_key ASC,
+              _geo_arm ASC,
+              cursor_distance_meters ASC,
+              {key_order}
+)"""
+
+
+def _combined_nearby_page_sql(nearby: NearbySqlQuery, cursor_clause: str) -> str:
+    """Build one native first or cursor page over combined office and provider-only branches."""
+    eligible_cte = _combined_eligible_geo_cte(nearby, spatial_first=False)
+    total_select = (
+        f",\n       (SELECT COUNT(*) FROM {_NATIVE_GEO_RELATION}) AS _geo_total" if nearby.include_total else ""
+    )
+    page_geo_cte = f"""page_geo AS MATERIALIZED (
+    SELECT a.*,
+           ROW_NUMBER() OVER (ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.address_key ASC) AS _geo_page_position
+      FROM {_NATIVE_GEO_RELATION} AS a
+     WHERE TRUE{cursor_clause}
+     ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.address_key ASC
+     LIMIT :limit
+)"""
+    return f"""WITH {eligible_cte},
+{page_geo_cte},
+{_hydrated_geo_cte(None, nearby)}
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display{total_select}
+  FROM hydrated_geo
+  LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
+  LEFT JOIN mrf.nucc_taxonomy AS nucc
+    ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
+ ORDER BY hydrated_geo._geo_page_position ASC,
+          hydrated_geo.npi_code ASC,
+          hydrated_geo.address_key ASC"""
+
+
 def _native_cursor_page(nearby: NearbySqlQuery, cursor_clause: str, cursor_bounded: bool) -> str:
     """Dedupe eligible aliases before the cursor; a bounded disc keeps that cheap near the centre only."""
     edge_clause = f"\n       AND a.cursor_distance_meters <= {_PAGE_EDGE}" if cursor_bounded else ""
@@ -1105,6 +1223,8 @@ def build_native_nearby_sql(
 
     ``cursor_bounded`` dedupes only the disc within ``:page_edge_meters`` and returns the identities inside it.
     """
+    if nearby.combined_po_branch is not None:
+        return _combined_nearby_page_sql(nearby, cursor_clause)
     if nearby.search_table_sql and use_search_page and not cursor_clause:
         return _native_search_page(nearby)
     if cursor_clause:
@@ -1122,6 +1242,39 @@ def page_total(page_rows: Sequence[Any]) -> int | None:
     return None if total is None else int(total)
 
 
+async def _fetch_bounded_continuation_batch(
+    connection,
+    nearby: NearbySqlQuery,
+    cursor_clause: str,
+    batch_parameters_by_name: dict[str, Any],
+    page_options_by_name: Mapping[str, Any],
+) -> Sequence[Any] | None:
+    """Try bounded central-disc continuation reads before falling back to a full-radius scan."""
+    edge_sql = build_nearby_page_edge_sql(nearby, legacy_page_clauses=page_options_by_name.get("legacy_page_clauses"))
+    for _attempt in range(_BOUNDED_CONTINUATION_ATTEMPTS):
+        central_meters = BOUNDED_CONTINUATION_RADIUS_SHARE * float(batch_parameters_by_name["radius"]) * 1609.34
+        if batch_parameters_by_name["cursor_distance_meters"] > central_meters:
+            return None
+        async with nearest_first_pages(connection, True):
+            # Search past the central share so a batch that straddles it still finds its edge.
+            edge_rows = await connection.all(
+                text(edge_sql), page_edge_share=2 * BOUNDED_CONTINUATION_RADIUS_SHARE, **batch_parameters_by_name
+            )
+            if not edge_rows:
+                return None
+            page_edge_meters = float(edge_rows[0][0])
+            bounded_sql = build_native_nearby_sql(
+                nearby, cursor_clause=cursor_clause, cursor_bounded=True, **page_options_by_name
+            )
+            batch_rows = await connection.all(
+                text(bounded_sql), page_edge_meters=page_edge_meters, **batch_parameters_by_name
+            )
+        if batch_rows:
+            return batch_rows
+        batch_parameters_by_name.update(_PAST_EVERY_IDENTITY, cursor_distance_meters=page_edge_meters)
+    return None
+
+
 async def fetch_nearby_batch(
     connection,
     nearby: NearbySqlQuery,
@@ -1137,32 +1290,23 @@ async def fetch_nearby_batch(
     and for the first page, one read of the whole radius serves the batch.
     """
     batch_parameters_by_name = dict(parameters_by_name)
-    use_bounded_continuation = is_requested_continuation and not (
-        nearby.search_provider_facts and bool(nearby.ilike_clause)
+    use_bounded_continuation = (
+        is_requested_continuation
+        and nearby.combined_po_branch is None
+        and not (nearby.search_provider_facts and bool(nearby.ilike_clause))
     )
-    edge_sql = build_nearby_page_edge_sql(nearby, legacy_page_clauses=page_options_by_name.get("legacy_page_clauses"))
-    for _attempt in range(_BOUNDED_CONTINUATION_ATTEMPTS if use_bounded_continuation else 0):
-        central_meters = BOUNDED_CONTINUATION_RADIUS_SHARE * float(batch_parameters_by_name["radius"]) * 1609.34
-        if batch_parameters_by_name["cursor_distance_meters"] > central_meters:
-            break
-        async with nearest_first_pages(connection, True):
-            # Search past the central share so a batch that straddles it still finds its edge.
-            edge_rows = await connection.all(
-                text(edge_sql), page_edge_share=2 * BOUNDED_CONTINUATION_RADIUS_SHARE, **batch_parameters_by_name
-            )
-            if not edge_rows:
-                break
-            page_edge_meters = float(edge_rows[0][0])
-            bounded_sql = build_native_nearby_sql(
-                nearby, cursor_clause=cursor_clause, cursor_bounded=True, **page_options_by_name
-            )
-            batch_rows = await connection.all(
-                text(bounded_sql), page_edge_meters=page_edge_meters, **batch_parameters_by_name
-            )
-        if batch_rows:
-            return batch_rows
-        batch_parameters_by_name.update(_PAST_EVERY_IDENTITY, cursor_distance_meters=page_edge_meters)
-    if not cursor_clause and page_options_by_name.get("use_search_page") and nearby.search_table_sql:
+    if use_bounded_continuation:
+        bounded_rows = await _fetch_bounded_continuation_batch(
+            connection, nearby, cursor_clause, batch_parameters_by_name, page_options_by_name
+        )
+        if bounded_rows is not None:
+            return bounded_rows
+    if (
+        not cursor_clause
+        and nearby.combined_po_branch is None
+        and page_options_by_name.get("use_search_page")
+        and nearby.search_table_sql
+    ):
         uncounted_rows = await fetch_unscoped_name_page(
             connection,
             nearby,
@@ -1230,6 +1374,11 @@ def build_native_nearby_count_sql(
 ) -> str:
     """Build the exact native nearby count query from normalized fragments."""
 
+    if nearby.combined_po_branch is not None:
+        return (
+            f"WITH {_combined_eligible_geo_cte(nearby, spatial_first=True)}\n"
+            f"SELECT COUNT(*) AS total_count FROM {_NATIVE_GEO_RELATION};"
+        )
     if nearby.search_table_sql:
         return _search_nearby_count_sql(nearby, bbox_clause)
     plan_member_sql, filters = legacy_plan or (None, ())
@@ -1496,9 +1645,34 @@ SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display, geo_to
     )
 
 
+def _hydrated_address_lateral_sql(nearby: NearbySqlQuery, address_key_join: str) -> str:
+    """Build the lateral address hydration join for single or combined office/PO geo pages."""
+    if nearby.combined_po_branch is not None:
+        hydrate_npi = "COALESCE(a.npi, a.inferred_npi)" if nearby.address_has_inferred_npi else "a.npi"
+        return f"""      JOIN LATERAL (
+          SELECT a.*
+            FROM {nearby.address_table_sql} AS a
+           WHERE page_geo._geo_arm = 0
+             AND {hydrate_npi} = page_geo.npi_code{address_key_join}
+          UNION ALL
+          SELECT a.*
+            FROM {nearby.combined_po_branch.address_table_sql} AS a
+           WHERE page_geo._geo_arm = 1
+             AND {hydrate_npi} = page_geo.npi_code{address_key_join}
+          OFFSET 0
+      ) AS a ON TRUE"""
+    return f"""      JOIN LATERAL (
+          SELECT a.*
+            FROM {nearby.address_table_sql} AS a
+           WHERE a.npi = page_geo.npi_code{address_key_join}
+          OFFSET 0
+      ) AS a ON TRUE"""
+
+
 def _hydrated_geo_cte(
     import_context: ProviderImportQuery | None, nearby: NearbySqlQuery, *, include_position: bool = True
 ) -> str:
+    """Hydrate winning page_geo rows with full address and provider fields."""
     address_key_join = "".join(
         f"\n       AND a.{column} = page_geo._geo_address_{column}"
         for column in _address_row_key_columns(nearby.address_table_sql)
@@ -1519,6 +1693,7 @@ def _hydrated_geo_cte(
             ownership_parts.append("(a.npi IS NULL AND a.inferred_npi IS NOT NULL) AS _is_inferred_npi")
     ownership_columns = "".join(f",\n           {expr}" for expr in ownership_parts)
     position_column = ",\n           page_geo._geo_page_position" if include_position else ""
+    address_lateral = _hydrated_address_lateral_sql(nearby, address_key_join)
     return f"""hydrated_geo AS MATERIALIZED (
     SELECT page_geo.npi_code,
            ROUND(
@@ -1533,12 +1708,7 @@ def _hydrated_geo_cte(
            page_geo.cursor_distance_meters,
            a.*, d.*{ownership_columns}{import_columns}{position_column}
       FROM page_geo
-      JOIN LATERAL (
-          SELECT a.*
-            FROM {nearby.address_table_sql} AS a
-           WHERE a.npi = page_geo.npi_code{address_key_join}
-          OFFSET 0
-      ) AS a ON TRUE
+{address_lateral}
       JOIN mrf.npi AS d ON d.npi = page_geo.npi_code
 )"""
 

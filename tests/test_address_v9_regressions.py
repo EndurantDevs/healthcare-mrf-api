@@ -1077,7 +1077,8 @@ def test_api_ownership_alias_audit_and_loo_heap():
         "g", "mrf.entity_address_unified", has_inferred_npi=True
     )
     assert "facility_anchor" in guard_sql and "NOT EXISTS" in guard_sql
-    assert provider_geo_search.LAYOUT == 9
+    assert provider_geo_search.LAYOUT == 10
+    assert provider_geo_search.LAYOUT_WITH_FACILITY_OWNERSHIP == 9
     assert provider_geo_search.LAYOUT_WITH_PRICING_INDEXES == 8
     proj_sql = provider_geo_search._projection_sql("mrf", "load_tbl", "entity_address_unified")
     assert "has_npi_practice_row" in proj_sql and "a.lat IS NOT NULL" in proj_sql and "a.long IS NOT NULL" in proj_sql

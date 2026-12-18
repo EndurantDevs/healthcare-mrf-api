@@ -302,9 +302,10 @@ async def test_lookup_reports_member_indexes():
 
 @pytest.mark.provider_geo_search
 @pytest.mark.asyncio
-@pytest.mark.parametrize("layout", [3, 4, 5, 6, 7, 8, 9])
+@pytest.mark.parametrize("layout", [3, 4, 5, 6, 7, 8, 9, 10])
 async def test_layout_gates_pricing_and_nearby_capabilities(layout):
-    assert provider_geo_search.LAYOUT == 9
+    assert provider_geo_search.LAYOUT == 10
+    assert provider_geo_search.LAYOUT_WITH_FACILITY_OWNERSHIP == 9
     assert provider_geo_search.LAYOUT_WITH_PRICING_INDEXES == 8
     assert provider_geo_search.LAYOUT_WITH_SOURCE_COUNT == 7
     row = ("provider_geo_search_g8", layout, True, True, True, True, True, True, True, True)
@@ -317,6 +318,7 @@ async def test_layout_gates_pricing_and_nearby_capabilities(layout):
     assert search.has_source_count == (layout >= 7)
     assert search.has_zip_index == search.has_state_index == (layout >= 8)
     assert search.has_facility_ownership == (layout >= 9)
+    assert search.has_public_origin == (layout >= 10)
     assert (provider_geo_search_sql(search, "a.zip5 = :zip") is not None) == (layout >= 4)
 
 

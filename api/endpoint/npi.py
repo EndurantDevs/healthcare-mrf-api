@@ -32,6 +32,7 @@ from sqlalchemy.sql import literal_column, text, tuple_
 import api.plan_member_read as plan_member_read
 import api.plan_scope_selection as plan_scope_selection
 import api.provider_search_sql as provider_search_sql
+from api import network_provider_only_npi as po_npi
 from api import provider_detail_network_metadata
 from api.address_score_filter import (
     address_score_filter,
@@ -4648,7 +4649,7 @@ def _build_nearby_count_sql(
 _NEARBY_CURSOR_IGNORED_PARAMS = frozenset({"cursor", "include_total", "limit", "paginate"})
 
 
-def _nearby_cursor_scope(args: Mapping[str, Any]) -> str:
+def _nearby_cursor_scope(args: Mapping[str, Any], *, po_geo_source: str | None = None) -> str:
     values = plan_scope_selection.cursor_scope_arg_entries(args, _NEARBY_CURSOR_IGNORED_PARAMS)
     network_scope = current_network_address_scope()
     if network_scope is not None:
@@ -4656,6 +4657,7 @@ def _nearby_cursor_scope(args: Mapping[str, Any]) -> str:
         values.append(("network_access_scope_sha256", network_scope.access_scope_sha256 or ""))
         selection = network_scope.network_ids, network_scope.legacy_checksums, network_scope.excluded_network_ids
         values.append(("network_selection", selection))
+        po_npi.append_po_cursor_scope(values, network_scope, po_geo_source)
     serialized = json.dumps(values, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
@@ -7994,6 +7996,9 @@ async def list_providers(
     address_table_sql = await _address_serving_table_sql(address_required_columns, session=request_session)
     is_list_unified = _is_unified_address_table(address_table_sql)
     list_unified_cols = await _warm_unified_table_columns(is_list_unified, request_session)
+    address_table_sql = po_npi.resolve_list_po_address_table(
+        network_scope, address_table_sql, is_list_unified=is_list_unified, list_unified_cols=list_unified_cols
+    )
     has_v5_scores = has_list_implicit_v5_scores(is_list_unified, list_unified_cols, network_scope)
     active_min_score = min_score if (min_score and (score_explicit or has_v5_scores)) else 0
     overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
@@ -8024,6 +8029,7 @@ async def list_providers(
         request_session,
         plan_release_id_raw,
     )
+    plan_member_sql = po_npi.resolve_po_plan_member(network_scope, plan_member_sql)
 
     async def _list_unified_cols(is_unified: bool) -> set[str]:
         return await _warm_unified_table_columns(is_unified, request_session)
@@ -8094,6 +8100,9 @@ async def list_providers(
         if minimum:
             address_clauses.append(address_source_filter_sql("c", minimum, has_source_count=include_service_locations))
         if active_min_score:
+            ownership_table_sql = po_npi.list_po_ownership_table(
+                network_scope, address_table_sql, include_service_locations=include_service_locations
+            )
             address_clauses.append(
                 _list_address_score_filter_sql(
                     "c",
@@ -8101,7 +8110,7 @@ async def list_providers(
                     filters_by_name,
                     has_score_column=include_service_locations,
                     explicit=score_explicit,
-                    address_table_sql=address_table_sql if include_service_locations else None,
+                    address_table_sql=ownership_table_sql,
                     has_entity_type=has_etype,
                     has_inferred_npi=has_inferred,
                 )
@@ -8575,13 +8584,15 @@ async def list_providers(
 
     async def _count_rows(*, deadline=None):
         count_options = {"session": request_session, "deadline": deadline} if deadline is not None else {}
-        if not has_simple_filter and not has_insurance and not city and not state:
+        has_po_scope = bool(getattr(network_scope, "has_provider_only", False))
+        if not has_po_scope and not has_simple_filter and not has_insurance and not city and not state:
             return await _fast_primary_npi_count(**count_options)
         if is_count_only:
-            if has_insurance and not has_simple_filter:
+            if not has_po_scope and has_insurance and not has_simple_filter:
                 return await _fast_has_insurance_count(city, state, **count_options)
             if response_format == "all" or (
-                (minimum or active_min_score) and response_format in {"full_taxonomy", "classification"}
+                (minimum or active_min_score or network_scope is not None)
+                and response_format in {"full_taxonomy", "classification"}
             ):
                 return await run_phone_query(lambda: get_classification_count_map(filters_by_name))
             if response_format in {"full_taxonomy", "classification"}:
@@ -8945,6 +8956,14 @@ async def list_providers(
             selected_keys, fallback_predicate, wrap_page, hydration_source = network_page
             if fallback_predicate is not None:
                 eligible_address_clauses.append(fallback_predicate)
+        elif getattr(network_scope, "is_combined_provider_only", False):
+            hydration_source = po_npi.combined_list_hydration_source(
+                network_scope,
+                _runtime_db_schema(),
+                address_source,
+                address_table_sql,
+                has_inferred_npi=has_page_inferred,
+            )
         plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})" if plan_member_sql is not None else None
         sub_s_relevance_projection = ""
         result_order_sql = "ORDER BY sub_s.npi_code ASC"
@@ -10098,8 +10117,9 @@ async def get_near_npi(
         initial_cursor = None
     else:
         is_pagination_requested = include_total or is_paginate_requested or bool(cursor_raw)
-        cursor_scope = _nearby_cursor_scope(args)
-        initial_cursor = _decode_nearby_cursor(cursor_raw, cursor_scope) if cursor_raw else None
+        cursor_scope, initial_cursor = po_npi.initial_nearby_po_cursor(
+            args, cursor_raw, _nearby_cursor_scope, _decode_nearby_cursor
+        )
     zip_codes = []
     for zip_c in args.get("zip_codes", "").split(","):
         if not zip_c:
@@ -10224,15 +10244,21 @@ async def get_near_npi(
                     in_lat = float(coordinate_record[0])
                     in_long = float(coordinate_record[1])
 
-        address_table_sql = (
-            scoped_address_relation_sql(f"{_runtime_db_schema()}.entity_address_unified", location_lookup=True)
-            if current_network_address_scope() is not None and in_long is not None and in_lat is not None
-            else await _address_serving_table_sql(_public_address_serving_column_keys(), session=request_session)
+        active_network_scope = current_network_address_scope()
+        po_scope, is_pure_po_geo, is_combined_po_geo, address_table_sql = await po_npi.resolve_nearby_po_sources(
+            active_network_scope,
+            in_lat=in_lat,
+            in_long=in_long,
+            schema_name=_runtime_db_schema(),
+            default_address_sql=lambda: _address_serving_table_sql(
+                _public_address_serving_column_keys(), session=request_session
+            ),
         )
         plan_member_sql, plan_scope_parameters = await _plan_release_npi_scope(
             request_session,
             plan_release_id_raw,
         )
+        plan_member_sql = po_npi.resolve_po_plan_member(active_network_scope, plan_member_sql)
         provider_search = await request_geo_search(
             _provider_list_connection(db, import_context, request_session),
             address_table_sql,
@@ -10295,10 +10321,21 @@ async def get_near_npi(
             and (not unified_cols or "entity_type" in unified_cols or min_score <= 0)
         ):
             provider_search = None
+        if po_scope is not None and import_context is None:
+            cursor_scope = _nearby_cursor_scope(
+                args,
+                po_geo_source=provider_search.table_sql if provider_search is not None else po_scope.base_relation_sql,
+            )
+            initial_cursor = _decode_nearby_cursor(cursor_raw, cursor_scope) if cursor_raw else None
+        po_base_extra_filters = list(extra_filters) if is_combined_po_geo else None
+        po_base_plan_pos = plan_filter_position
+        plan_member_sql, office_provider_search = po_npi.prepare_nearby_po_filters(
+            po_scope, extra_filters, plan_member_sql, provider_search
+        )
         has_network_projection, has_provider_projection, source_shift = prepare_nearby_projection_filters(
             extra_filters,
             address_table_sql,
-            provider_search,
+            office_provider_search,
             {
                 "minimum": minimum,
                 "min_score": min_score,
@@ -10321,10 +10358,14 @@ async def get_near_npi(
                 is_unified_geo=is_unified_geo,
                 has_network_projection=has_network_projection,
                 has_scoped_scores=has_scoped_geo_search_address_scores() if has_network_projection else False,
-                active_network_scope=current_network_address_scope(),
+                active_network_scope=active_network_scope if has_network_projection else None,
                 has_provider_projection=has_provider_projection,
-                has_provider_scores=bool(provider_search is not None and provider_search.has_address_score),
-                has_facility_ownership=bool(provider_search is not None and provider_search.has_facility_ownership),
+                has_provider_scores=bool(
+                    office_provider_search is not None and office_provider_search.has_address_score
+                ),
+                has_facility_ownership=bool(
+                    office_provider_search is not None and office_provider_search.has_facility_ownership
+                ),
             ),
             unified_cols,
         )
@@ -10362,6 +10403,32 @@ async def get_near_npi(
             query_parameters_by_name["_resolved_taxonomy_int_codes"] = resolved_taxonomy[0]
             query_parameters_by_name["_resolved_taxonomy_codes"] = resolved_taxonomy[1]
         geo_precision_clause = _exact_geo_precision_clause(address_table_sql)
+        combined_po_branch = (
+            await po_npi.build_combined_po_branch(
+                po_npi.CombinedPoGeoContext(
+                    po_scope,
+                    po_base_extra_filters,
+                    po_base_plan_pos,
+                    provider_search,
+                    minimum,
+                    min_score,
+                    score_explicit,
+                    ilike_clause,
+                    taxonomy_conditions,
+                    bool(taxonomy_clauses),
+                    is_primary_only,
+                    resolved_taxonomy is not None,
+                    name_has_trigram,
+                    unified_cols,
+                ),
+                score_ctx_cls=_NearbyScoreFilterContext,
+                append_scores=_append_nearby_score_and_ownership_filters,
+                build_nearby_query=_nearby_sql_query,
+                exact_geo_precision=_exact_geo_precision_clause,
+            )
+            if is_combined_po_geo and po_base_extra_filters is not None
+            else None
+        )
         nearby_query = replace(
             _nearby_sql_query(
                 taxonomy_conditions,
@@ -10371,9 +10438,10 @@ async def get_near_npi(
                 primary_only=is_primary_only,
                 address_table_sql=address_table_sql,
                 geo_precision_clause=geo_precision_clause,
-                provider_search=provider_search,
+                provider_search=office_provider_search,
             ),
             plan_member_sql=plan_member_sql,
+            combined_po_branch=combined_po_branch,
             use_resolved_taxonomy_arrays=resolved_taxonomy is not None,
             name_has_trigram=name_has_trigram,
             include_total=include_total and is_pagination_requested,
@@ -10413,6 +10481,7 @@ async def get_near_npi(
             target_identities = limit + 1 if is_pagination_requested else limit
             first_page_search = (
                 bool(nearby_query.search_table_sql)
+                and nearby_query.combined_po_branch is None
                 and not (nearby_query.search_provider_facts and bool(nearby_query.ilike_clause))
                 if initial_cursor is None
                 else False
@@ -10437,7 +10506,11 @@ async def get_near_npi(
             if imported_statements is not None:
                 statement, parameters_by_name = imported_statements.count, imported_statements.parameters
             else:
-                legacy_plan = (plan_member_sql, extra_filters) if plan_member_sql and plan_scope_parameters else None
+                legacy_plan = (
+                    (plan_member_sql, extra_filters)
+                    if plan_member_sql and (plan_scope_parameters or is_pure_po_geo)
+                    else None
+                )
                 statement = text(build_native_nearby_count_sql(nearby_query, legacy_plan=legacy_plan))
                 parameters_by_name = query_parameters_by_name
             async with _provider_list_connection(db, import_context, request_session) as conn:
@@ -10451,7 +10524,9 @@ async def get_near_npi(
         if is_count_only:
             return response.json({"rows": await fetch_exact_total()}, default=str)
         # A total holds only for the plan snapshots, filter year and code mappings it was counted with.
-        counted_with = plan_scope_parameters, dynamic_code_parameters_by_name
+        counted_with = po_npi.append_po_counted_with(
+            (plan_scope_parameters, dynamic_code_parameters_by_name), po_scope, provider_search
+        )
         carried_total = carried_cursor_total(cursor_raw, counted_with) if initial_cursor is not None else None
 
         async def fetch_page_total(page_rows=()) -> int:
@@ -11832,6 +11907,15 @@ async def read_npi_detail(request, npi, *, native_args=None):
                     session=request_session,
                 )
             )
+        if not addresses and not has_authorized_address:
+            has_authorized_address = await po_npi.is_authorized_zero_address_po(
+                network_scope,
+                npi,
+                request_session,
+                is_profile_present=bool(has_provider_detail or profile_record),
+                address_key=address_key,
+                address_site_key=address_site_key,
+            )
         if (
             not addresses
             and (network_scope and network_scope.network_ids is not None or not (has_provider_detail or profile_record))
@@ -12078,49 +12162,17 @@ async def _fetch_npi_location_candidates_map(
     min_address_score_explicit: bool = False,
 ) -> dict[int, list[dict[str, Any]]]:
     """Read ranking fields for many providers in one address query."""
-    unique_npis = sorted({int(npi) for npi in npis})
-    if not unique_npis:
-        return {}
-    address_model = await _address_serving_model(
-        _public_address_serving_column_keys() - {"procedures_array", "medications_array"},
-        session=session,
+    return await po_npi.fetch_location_candidates_map(
+        npis,
+        {
+            "address_key": address_key,
+            "address_site_key": address_site_key,
+            "session": session,
+            "min_address_sources": min_address_sources,
+            "min_address_score": min_address_score,
+            "min_address_score_explicit": min_address_score_explicit,
+        },
     )
-    address_table = address_model.__table__
-    existing_columns = await _table_columns(address_model.__tablename__, session=session)
-    if not existing_columns:
-        existing_columns = _model_table_columns(address_model)
-    candidate_columns = [
-        address_table.c[column_name]
-        for column_name in NPI_LOCATION_CANDIDATE_COLUMNS
-        if column_name in existing_columns
-    ]
-    filters = _npi_batch_address_filters(
-        address_model, address_table, unique_npis, has_inferred_npi="inferred_npi" in existing_columns
-    )
-    if min_address_sources:
-        filters.append(address_source_filter(address_table, min_address_sources))
-    if min_address_score:
-        filters.append(
-            address_score_filter(
-                address_table,
-                min_address_score,
-                explicit=min_address_score_explicit,
-                allow_null=not min_address_score_explicit,
-            )
-        )
-    if address_key is not None:
-        filters.append(address_table.c.address_key == address_key)
-    if address_site_key is not None:
-        if address_model is not EntityAddressUnified or "premise_key" not in existing_columns:
-            return {}
-        filters.append(address_table.c.premise_key == address_site_key)
-    statement = (
-        select(*candidate_columns)
-        .where(*filters)
-        .where(_provider_detail_address_type_clause(address_model, address_table))
-    )
-    query_result = await _execute_stmt(statement, session=session)
-    return _group_npi_location_candidates(query_result, candidate_columns)
 
 
 async def _fetch_npi_location_candidates(
@@ -12143,61 +12195,7 @@ async def _fetch_npi_location_candidates(
     ).get(int(npi), [])
 
 
-def _address_hydration_columns(
-    address_model: Any,
-    address_table: Any,
-    existing_columns: set[str],
-    *,
-    include_sources: bool,
-    include_evidence: bool,
-    include_location_key: bool,
-) -> list[Any]:
-    allowed_columns = set(_model_table_columns(NPIAddress))
-    if address_model is EntityAddressUnified:
-        allowed_columns.update(PUBLIC_ADDRESS_ATTRIBUTION_COLUMNS)
-        allowed_columns.update(UNIFIED_HYDRATION_EXTRA_COLUMNS)
-    if include_sources or include_evidence:
-        allowed_columns.update(PUBLIC_ADDRESS_SOURCE_DEBUG_COLUMNS)
-    if include_evidence:
-        allowed_columns.update(PUBLIC_ADDRESS_EVIDENCE_DEBUG_COLUMNS)
-    if include_location_key:
-        allowed_columns.add("location_key")
-    return [
-        address_table.c[column.key]
-        for column in address_table.columns
-        if column.key in allowed_columns and column.key in existing_columns
-    ]
-
-
-def _address_identity_filter(
-    address_model: Any,
-    address_table: Any,
-    address_row_identities: Sequence[str] | None,
-) -> tuple[set[str], Any | None]:
-    selected_identity_set = {
-        str(identity) for identity in (address_row_identities or []) if str(identity or "").strip()
-    }
-    if address_row_identities is None:
-        return selected_identity_set, None
-    if address_model is EntityAddressUnified:
-        selected_keys = sorted(
-            identity.split(":", 1)[1] for identity in selected_identity_set if identity.startswith("location:")
-        )
-        return selected_identity_set, (
-            any_string_filter(address_table.c.location_key, selected_keys, "selected_location_keys")
-            if selected_keys
-            else false()
-        )
-    selected_checksums = sorted(
-        int(identity.rsplit(":", 1)[1])
-        for identity in selected_identity_set
-        if identity.startswith("legacy:") and identity.rsplit(":", 1)[1].lstrip("-").isdigit()
-    )
-    return selected_identity_set, (
-        any_bigint_filter(address_table.c.checksum, selected_checksums, "selected_checksums")
-        if selected_checksums
-        else false()
-    )
+_address_identity_filter = po_npi.address_identity_filter
 
 
 def _hydrate_address_query_rows(
@@ -12274,43 +12272,15 @@ async def _fetch_npi_address_rows_map(
     session: Any = None,
 ) -> dict[int, list[dict[str, Any]]]:
     """Hydrate selected address rows for many NPIs in one query."""
-    unique_npis = sorted({int(npi) for npi in npis})
-    if not unique_npis:
-        return {}
-    address_model = await _address_serving_model(
-        _public_address_serving_column_keys() - {"procedures_array", "medications_array"}, session=session
-    )
-    address_table = address_model.__table__
-    existing_columns = await _table_columns(address_model.__tablename__, session=session) or _model_table_columns(
-        address_model
-    )
-    selected_columns = _address_hydration_columns(
-        address_model,
-        address_table,
-        existing_columns,
-        include_sources=include_sources,
-        include_evidence=include_evidence,
-        include_location_key=address_row_identities is not None,
-    )
-    filters = _npi_batch_address_filters(
-        address_model, address_table, unique_npis, has_inferred_npi="inferred_npi" in existing_columns
-    )
-    if address_key is not None:
-        filters.append(address_table.c.address_key == address_key)
-    selected_identity_set, identity_filter = _address_identity_filter(
-        address_model, address_table, address_row_identities
-    )
-    if identity_filter is not None:
-        filters.append(identity_filter)
-    statement = (
-        select(*selected_columns)
-        .where(*filters)
-        .where(_provider_detail_address_type_clause(address_model, address_table))
-        .order_by(address_table.c.type, address_table.c.first_line, address_table.c.city_name)
-    )
-    query_result = await _execute_stmt(statement, session=session)
-    return _hydrate_address_query_rows_map(
-        query_result, selected_columns, selected_identity_set, preserve_entity_type=include_sources or include_evidence
+    return await po_npi.fetch_address_rows_map(
+        npis,
+        {
+            "include_sources": include_sources,
+            "include_evidence": include_evidence,
+            "address_key": address_key,
+            "address_row_identities": address_row_identities,
+            "session": session,
+        },
     )
 
 

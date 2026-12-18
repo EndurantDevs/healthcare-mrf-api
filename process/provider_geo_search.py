@@ -70,7 +70,9 @@ LAYOUT_WITH_SCORE = 5
 LAYOUT_WITH_ZIP_VALID = 6
 LAYOUT_WITH_SOURCE_COUNT = 7
 LAYOUT_WITH_PRICING_INDEXES = 8
-LAYOUT = 9
+LAYOUT_WITH_FACILITY_OWNERSHIP = 9
+LAYOUT_WITH_PUBLIC_ORIGIN = 10
+LAYOUT = 10
 # A generation without published origin (for example after a manual restore) has no usable identity.
 _GENERATION_KEY = (
     "CASE WHEN origin_lineage_id IS NOT NULL AND origin_generation IS NOT NULL THEN "
@@ -197,25 +199,31 @@ def _stage_tables(load_table: str) -> dict[str, str]:
     return {stage: f"{load_table}_{stage}" for stage in _STAGE_COLUMNS}
 
 
+def _address_type_predicate(uses_service_locations: bool, has_entity_type: bool) -> str:
+    """Build the SQL type filter for copied provider geo search address rows."""
+    types = _SERVICE_LOCATION_TYPES if uses_service_locations else _SERVICE_LOCATION_TYPES[:2]
+    type_list = ", ".join(f"'{address_type}'" for address_type in types)
+    if not uses_service_locations and has_entity_type:
+        extra_types = ", ".join(f"'{address_type}'" for address_type in _SERVICE_LOCATION_TYPES[2:])
+        return f"(a.type IN ({type_list}) OR (COALESCE(a.entity_type, 'npi') = 'npi' AND a.type IN ({extra_types})))"
+    return f"a.type IN ({type_list})"
+
+
 def _copy_plans(
     schema: str,
     load_table: str,
     *,
     uses_service_locations: bool,
     has_entity_type: bool = True,
+    has_row_origin: bool = False,
 ) -> list[tuple[str, str, str, CopyPace]]:
     """Return (live relation, alias, INSERT with a {block_range} placeholder, pace) for each copied input."""
-    types = _SERVICE_LOCATION_TYPES if uses_service_locations else _SERVICE_LOCATION_TYPES[:2]
-    type_list = ", ".join(f"'{address_type}'" for address_type in types)
-    if not uses_service_locations and has_entity_type:
-        extra_types = ", ".join(f"'{address_type}'" for address_type in _SERVICE_LOCATION_TYPES[2:])
-        type_predicate = (
-            f"(a.type IN ({type_list}) OR (COALESCE(a.entity_type, 'npi') = 'npi' AND a.type IN ({extra_types})))"
-        )
-    else:
-        type_predicate = f"a.type IN ({type_list})"
+    type_predicate = _address_type_predicate(uses_service_locations, has_entity_type)
     entity_type_expr = "a.entity_type" if has_entity_type else "'npi'::text"
     direct_npi_override = "\n        OR COALESCE(a.entity_type, 'npi') = 'npi'" if has_entity_type else ""
+    public_origin_clause = (
+        "\n   AND COALESCE(a.row_origin, 'base') IN ('base', 'ptg_overlay')" if has_row_origin else ""
+    )
     relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
     return [
         (
@@ -229,7 +237,7 @@ SELECT a.npi, a.address_key, a.location_key, {entity_type_expr}, a.lat, a.long, 
  WHERE {{block_range}}
    AND a.npi IS NOT NULL
    AND a.address_key IS NOT NULL
-   AND a.location_key IS NOT NULL
+   AND a.location_key IS NOT NULL{public_origin_clause}
    AND ((a.lat IS NOT NULL AND a.long IS NOT NULL AND COALESCE(a.address_precision, '') <> 'city_zip')
         OR COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) ~ '^[0-9]{{{{5}}}}$'{direct_npi_override})
    AND {type_predicate}""",
@@ -467,25 +475,42 @@ async def _copy_in_block_ranges(connection, template: str, alias: str, blocks: i
             await asyncio.sleep(pace.gap_seconds)
 
 
+_ADDRESS_COLUMN_PROBES = {
+    "entity_type": "attname = 'entity_type'",
+    "row_origin": "attname = 'row_origin'",
+}
+
+
+async def _has_address_column(connection, schema: str, column_name: str) -> bool:
+    """Check whether entity_address_unified exposes an active column by name."""
+    attname_predicate = _ADDRESS_COLUMN_PROBES[column_name]
+    return bool(
+        await connection.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute "
+            f"WHERE attrelid = to_regclass($1) AND {attname_predicate} AND attnum > 0 AND NOT attisdropped)",
+            storage_relation(schema, "entity_address_unified"),
+        )
+    )
+
+
 async def _load_rows(connection, schema: str, load_table: str, *, uses_service_locations: bool) -> None:
     """Copy the eligible live rows into unlogged stage tables in short statements."""
     for stage, name in _stage_tables(load_table).items():
         relation = storage_relation(schema, name)
         await connection.execute(f"DROP TABLE IF EXISTS {relation}")
         await connection.execute(f"CREATE UNLOGGED TABLE {relation} ({_STAGE_COLUMNS[stage]})")
-    has_entity_type = bool(
-        await connection.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM pg_attribute "
-            "WHERE attrelid = to_regclass($1) AND attname = 'entity_type' AND attnum > 0 AND NOT attisdropped)",
-            storage_relation(schema, "entity_address_unified"),
-        )
-    )
-    for source, alias, template, pace in _copy_plans(
-        schema, load_table, uses_service_locations=uses_service_locations, has_entity_type=has_entity_type
+    has_entity_type = await _has_address_column(connection, schema, "entity_type")
+    has_row_origin = await _has_address_column(connection, schema, "row_origin")
+    for source_table, alias, template, pace in _copy_plans(
+        schema,
+        load_table,
+        uses_service_locations=uses_service_locations,
+        has_entity_type=has_entity_type,
+        has_row_origin=has_row_origin,
     ):
         blocks = await connection.fetchval(
             "SELECT pg_relation_size(to_regclass($1)) / current_setting('block_size')::bigint",
-            storage_relation(schema, source),
+            storage_relation(schema, source_table),
         )
         await _copy_in_block_ranges(connection, template, alias, int(blocks or 0), pace)
     await _load_zcta_stage(connection, schema, load_table)

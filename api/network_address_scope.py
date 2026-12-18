@@ -3,11 +3,13 @@
 
 import hashlib
 import json
+import os
 import re
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
+from typing import Any
 from urllib.parse import parse_qs
 from uuid import UUID
 
@@ -45,6 +47,7 @@ class NetworkAddressReadScope:
     legacy_checksums: tuple[int, ...] | None = None
     flat_physical_table: object | None = None
     flat_physical_predicate: object | None = None
+    provider_only: Any = None
 
     @property
     def is_compact_network_selection(self) -> bool:
@@ -52,6 +55,30 @@ class NetworkAddressReadScope:
         return (
             self.network_ids is not None and self.legacy_checksums is None and self.manifest.compact_layout is not None
         )
+
+    @property
+    def has_provider_only(self) -> bool:
+        """Whether any selected canonical network has provider-only NPI evidence."""
+        return bool(self.provider_only is not None and self.provider_only.has_provider_only)
+
+    @property
+    def is_pure_provider_only(self) -> bool:
+        """Whether selected networks are exclusively provider-only (zero office edges)."""
+        return bool(self.provider_only is not None and self.provider_only.is_pure_provider_only)
+
+    @property
+    def is_combined_provider_only(self) -> bool:
+        """Whether selected networks combine office edges and provider-only NPIs."""
+        return bool(self.provider_only is not None and self.provider_only.is_combined)
+
+
+def _provider_only_of(scope):
+    return None if scope is None else getattr(scope, "provider_only", None)
+
+
+def current_network_provider_only_scope():
+    """Return the active provider-only scope classification when present."""
+    return _provider_only_of(_SCOPE.get())
 
 
 class _LegacyNetworkScopeMismatch(Forbidden):
@@ -157,6 +184,9 @@ def scoped_address_insurance_predicate():
     if scope is None or scope.legacy_checksums is not None:
         return "NOT (plans_network_array @@ '0'::query_int)"
     if scope.network_ids is not None:
+        if getattr(scope, "has_provider_only", False):
+            # Scoped PO/combined relations already enforce authorized canonical network membership.
+            return "TRUE"
         # The trusted scope already authorizes this exact approved selection.
         return "canonical_network_ids && CAST(:_canonical_network_ids AS INTEGER[])"
     return _visible_membership_predicate()
@@ -329,6 +359,7 @@ def network_address_read_scope(
     excluded_network_ids=None,
     organization_policy=None,
     legacy_checksums=None,
+    provider_only=None,
 ):
     """Keep SQL and hydration on the same pinned addresses and memberships."""
     _validate_network_scope_inputs(
@@ -344,6 +375,11 @@ def network_address_read_scope(
         or legacy_checksums != tuple(sorted(set(legacy_checksums)))
     ):
         raise ValueError("network_legacy_scope_invalid")
+    if provider_only is not None:
+        from api.network_provider_only_scope import NetworkProviderOnlyScope
+
+        if type(provider_only) is not NetworkProviderOnlyScope or network_ids is None or legacy_checksums is not None:
+            raise ValueError("network_provider_only_scope_invalid")
     predicate_sql = _default_address_predicate() if network_ids is None else None
     relation, flat_table, flat_pred = _build_address_relation(manifest, network_ids, predicate_sql, legacy_checksums)
     token = _SCOPE.set(
@@ -358,6 +394,7 @@ def network_address_read_scope(
             legacy_checksums,
             flat_table,
             flat_pred,
+            provider_only,
         )
     )
     try:
@@ -406,7 +443,7 @@ async def network_address_read_session_scope(
 
 @asynccontextmanager
 async def _bound_address_read_session_scope(
-    session, transaction, driver, manifest, approved_relation, network_ids, **scope_options
+    session, transaction, driver, manifest, approved_relation, network_ids, **scope_options_by_name
 ):
     """Keep filtering and legacy scope checks in the selected generation's transaction."""
     if session.get_transaction() is not transaction or transaction is None:
@@ -415,9 +452,25 @@ async def _bound_address_read_session_scope(
         )
     catalog_records = await effective_catalog_sql(driver, manifest, approved_relation.schema_name)
     networks = await effective_catalog_networks_sql(driver, manifest, approved_relation.schema_name)
+    provider_only = scope_options_by_name.get("provider_only")
+    if provider_only is None and network_ids is not None and scope_options_by_name.get("legacy_checksums") is None:
+        from api.network_provider_only_scope import resolve_network_provider_only_scope
+
+        runtime_schema = os.getenv("HLTHPRT_DB_SCHEMA") or os.getenv("DB_SCHEMA") or "mrf"
+        provider_only = await resolve_network_provider_only_scope(
+            driver,
+            manifest,
+            network_ids,
+            runtime_schema=runtime_schema,
+            networks_sql=networks,
+            approved_schema=approved_relation.schema_name,
+            excluded_network_ids=scope_options_by_name.get("excluded_network_ids"),
+        )
+        if provider_only is not None:
+            scope_options_by_name = {**scope_options_by_name, "provider_only": provider_only}
     with (
         effective_catalog_read_scope(catalog_records, networks),
-        network_address_read_scope(manifest, network_ids, **scope_options) as scope,
+        network_address_read_scope(manifest, network_ids, **scope_options_by_name) as scope,
     ):
         if scope.legacy_checksums is not None:
             await _require_legacy_mapping(driver, approved_relation, manifest, network_ids, scope.legacy_checksums)
@@ -505,13 +558,89 @@ def scoped_address_relation_sql(table_ref, *, location_lookup=False, zip_lookup=
     return relation
 
 
-def is_scoped_address_relation(table_ref):
-    """Recognize exactly the filtered relation bound in this request."""
+def _po_relation_cache(scope):
+    relation_by_key = getattr(scope, "_po_relation_cache", None)
+    if relation_by_key is None:
+        relation_by_key = {}
+        object.__setattr__(scope, "_po_relation_cache", relation_by_key)
+    return relation_by_key
+
+
+def scoped_public_base_address_relation_sql(*, columns=None):
+    """Return the pinned public-only base address relation for provider-only discovery."""
+    scope = _SCOPE.get()
+    po_scope = _provider_only_of(scope)
+    if scope is None or po_scope is None:
+        return None
+    cache = _po_relation_cache(scope)
+    key = ("public", tuple(columns) if columns is not None else None)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    from api.network_provider_only_scope import public_base_address_relation_sql
+
+    relation = public_base_address_relation_sql(po_scope, columns=columns)
+    cache[key] = relation
+    return relation
+
+
+def scoped_discovery_address_relation_sql(*, location_lookup=False, has_inferred_npi=True):
+    """Return the discovery address relation combining office edges and provider-only public offices."""
+    scope = _SCOPE.get()
+    po_scope = _provider_only_of(scope)
+    if scope is None or po_scope is None:
+        return scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=location_lookup)
+    if po_scope.is_pure_provider_only:
+        return scoped_public_base_address_relation_sql()
+    cache = _po_relation_cache(scope)
+    key = ("discovery", bool(location_lookup), bool(has_inferred_npi))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    from api.network_provider_only_scope import combined_discovery_address_relation_sql
+
+    office_relation = scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=location_lookup)
+    office_lookup_relation = (
+        office_relation
+        if location_lookup
+        else scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True)
+    )
+    relation = combined_discovery_address_relation_sql(
+        office_relation,
+        po_scope,
+        has_inferred_npi=has_inferred_npi,
+        office_lookup_relation_sql=office_lookup_relation,
+    )
+    cache[key] = relation
+    return relation
+
+
+def _is_office_scoped_address_relation(table_ref):
     scope = _SCOPE.get()
     return scope is not None and any(
         table_ref == scoped_address_relation_sql("mrf.entity_address_unified", **lookup)
         for lookup in ({}, {"location_lookup": True}, {"zip_lookup": True})
     )
+
+
+def is_scoped_address_relation(table_ref):
+    """Recognize exactly the filtered relation bound in this request."""
+    scope = _SCOPE.get()
+    if scope is None:
+        return False
+    if _is_office_scoped_address_relation(table_ref):
+        return True
+    po_scope = _provider_only_of(scope)
+    if po_scope is not None:
+        if table_ref == scoped_public_base_address_relation_sql():
+            return True
+        if po_scope.is_combined and any(
+            table_ref == scoped_discovery_address_relation_sql(location_lookup=loc, has_inferred_npi=inf)
+            for loc in (False, True)
+            for inf in (True, False)
+        ):
+            return True
+    return False
 
 
 def has_scoped_geo_search_address_scores() -> bool:
@@ -553,8 +682,12 @@ def scoped_geo_search_capabilities() -> dict[str, object]:
     capability_by_name: dict[str, object] = {}
     if layout.has_geo_search_address_scores:
         capability_by_name["search_has_network_scores"] = True
-        if scope.network_ids:
-            capability_by_name["search_network_ids"] = tuple(int(nid) for nid in scope.network_ids)
+        po_scope = _provider_only_of(scope)
+        office_ids = (
+            po_scope.office_network_ids if po_scope is not None and po_scope.office_network_ids else scope.network_ids
+        )
+        if office_ids:
+            capability_by_name["search_network_ids"] = tuple(int(nid) for nid in office_ids)
     if layout.has_geo_search_zip5_valid:
         capability_by_name["search_has_zip5_valid"] = True
     if layout.has_geo_search_provider_facts:
@@ -573,7 +706,7 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         or scope.legacy_checksums is not None
         or scope.manifest.compact_layout is None
         or scope.manifest.compact_layout.geo_search is None
-        or not is_scoped_address_relation(table_ref)
+        or not _is_office_scoped_address_relation(table_ref)
     ):
         return None
     from process.network_geo_search import (
@@ -604,9 +737,13 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
     relation = scope.manifest.compact_layout.geo_search
     if relation not in scope.manifest.candidate_relation_pins:
         raise ValueError("network_geo_search_pin_invalid")
+    po_scope = _provider_only_of(scope)
+    network_param = (
+        ":_po_office_network_ids" if po_scope is not None and po_scope.is_combined else ":_canonical_network_ids"
+    )
     return (
         f'(SELECT * FROM ONLY "{relation.schema_name}"."{relation.table_name}" '
-        "WHERE canonical_network_ids && CAST(:_canonical_network_ids AS INTEGER[]))"
+        f"WHERE canonical_network_ids && CAST({network_param} AS INTEGER[]))"
     )
 
 
@@ -618,43 +755,64 @@ def _is_reserved_parameter_equal(provided, expected):
     )
 
 
+def _validated_po_parameters(scope, parameters_by_name):
+    """Validate and return typed provider-only bind parameters for the active scope."""
+    from api.network_provider_only_scope import PO_RESERVED_PARAM_NAMES, provider_only_parameters
+
+    po_scope = _provider_only_of(scope)
+    po_parameters_by_name = provider_only_parameters(po_scope) if po_scope is not None else {}
+    for po_key in PO_RESERVED_PARAM_NAMES:
+        if po_key in parameters_by_name and (
+            po_key not in po_parameters_by_name
+            or not _is_reserved_parameter_equal(parameters_by_name[po_key], po_parameters_by_name[po_key])
+        ):
+            raise ValueError("network_address_reserved_parameter")
+    return po_parameters_by_name
+
+
 def scoped_address_parameters(parameters_by_name):
     """Supply the same typed selector to every count, page and raw hydration."""
     scope = _SCOPE.get()
     if scope is None:
         return dict(parameters_by_name)
-    legacy_parameters = (
+    legacy_parameters_by_name = (
         {"_legacy_network_checksums": list(scope.legacy_checksums)} if scope.legacy_checksums is not None else {}
     )
     if "_legacy_network_checksums" in parameters_by_name and (
-        "_legacy_network_checksums" not in legacy_parameters
+        "_legacy_network_checksums" not in legacy_parameters_by_name
         or not _is_reserved_parameter_equal(
-            parameters_by_name["_legacy_network_checksums"], legacy_parameters["_legacy_network_checksums"]
+            parameters_by_name["_legacy_network_checksums"], legacy_parameters_by_name["_legacy_network_checksums"]
         )
     ):
         raise ValueError("network_address_reserved_parameter")
     if scope.manifest.compact_layout is not None:
         from api.network_compact_address import compact_address_parameters
 
-        physical_parameters = compact_address_parameters(scope.manifest.compact_layout)
+        physical_parameters_by_name = compact_address_parameters(scope.manifest.compact_layout)
         if any(
             key.startswith("_compact_")
             and (
-                key not in physical_parameters
-                or not _is_reserved_parameter_equal(parameter_value, physical_parameters[key])
+                key not in physical_parameters_by_name
+                or not _is_reserved_parameter_equal(parameter_value, physical_parameters_by_name[key])
             )
             for key, parameter_value in parameters_by_name.items()
         ):
             raise ValueError("network_address_reserved_parameter")
-        parameters_by_name = {**parameters_by_name, **physical_parameters}
+        parameters_by_name = {**parameters_by_name, **physical_parameters_by_name}
     if scope.network_ids is None:
+        from api.network_provider_only_scope import PO_RESERVED_PARAM_NAMES
+
         reserved_by_name = {
             "_network_excluded_ids": list(scope.excluded_network_ids),
             "_network_approved_revision": scope.manifest.approved_custom_revision,
         }
-        if "_canonical_network_ids" in parameters_by_name or any(
-            key in parameters_by_name and not _is_reserved_parameter_equal(parameters_by_name[key], expected)
-            for key, expected in reserved_by_name.items()
+        if (
+            "_canonical_network_ids" in parameters_by_name
+            or any(po_key in parameters_by_name for po_key in PO_RESERVED_PARAM_NAMES)
+            or any(
+                key in parameters_by_name and not _is_reserved_parameter_equal(parameters_by_name[key], expected)
+                for key, expected in reserved_by_name.items()
+            )
         ):
             raise ValueError("network_address_reserved_parameter")
         return {**parameters_by_name, **reserved_by_name}
@@ -664,7 +822,13 @@ def scoped_address_parameters(parameters_by_name):
         scope.network_ids
     ):
         raise ValueError("network_address_reserved_parameter")
-    return {**parameters_by_name, "_canonical_network_ids": list(scope.network_ids), **legacy_parameters}
+    po_parameters_by_name = _validated_po_parameters(scope, parameters_by_name)
+    return {
+        **parameters_by_name,
+        "_canonical_network_ids": list(scope.network_ids),
+        **legacy_parameters_by_name,
+        **po_parameters_by_name,
+    }
 
 
 def _is_whole_table_selection(raw_column, original) -> bool:
@@ -733,10 +897,21 @@ def scoped_address_cache_key(cache_key):
             f"{cache_key}|network:{scope.manifest.manifest_sha256}:default:"
             f"{scope.manifest.approved_custom_revision}:{excluded_digest}:{scope.access_scope_sha256}"
         )
+    po_suffix = ""
+    po_scope = _provider_only_of(scope)
+    if po_scope is not None and po_scope.has_provider_only:
+        from api.network_provider_only_scope import PO_DISCOVERY_VERSION
+
+        po_suffix = (
+            f":{PO_DISCOVERY_VERSION}"
+            f":p={','.join(map(str, po_scope.pure_po_network_ids))}"
+            f":m={','.join(map(str, po_scope.mixed_network_ids))}"
+        )
     return (
         f"{cache_key}|network:{scope.manifest.manifest_sha256}:{','.join(map(str, scope.network_ids))}"
         f":{scope.access_scope_sha256 or ''}"
         + (f":checksums:{','.join(map(str, scope.legacy_checksums))}" if scope.legacy_checksums is not None else "")
+        + po_suffix
     )
 
 
@@ -794,8 +969,10 @@ def _request_selector(request, native_args):
             "attachment_id",
             "import_name",
             "healthporta_plan_id",
+            "healthporta_plan_ids",
             "plan_id",
             "plan_release_id",
+            "plan_release_ids",
             "plan_version_id",
         )
     ):

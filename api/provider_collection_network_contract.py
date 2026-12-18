@@ -34,6 +34,16 @@ _NETWORK_FIELDS = {
     "network_checksum",
     "checksum",
 }
+_PLAN_SELECTOR_FIELDS = frozenset(
+    {
+        "healthporta_plan_id",
+        "healthporta_plan_ids",
+        "plan_id",
+        "plan_release_id",
+        "plan_release_ids",
+        "plan_version_id",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -233,10 +243,17 @@ def parse_managed_collection_query(document):
         if "network_generation" in document
         else None
     )
+    selector = _selector(document["selector"]) if "selector" in document else None
+    if (
+        kind in {"list", "geo", "batch"}
+        and selector is not None
+        and any(field in native_by_name for field in _PLAN_SELECTOR_FIELDS)
+    ):
+        raise ValueError("managed_collection_query_invalid")
     return ProviderCollectionNetworkQuery(
         kind,
         tuple(sorted(native_by_name.items())),
         _native_batch(document["native_batch"]) if kind == "batch" else None,
-        _selector(document["selector"]) if "selector" in document else None,
+        selector,
         generation,
     )
