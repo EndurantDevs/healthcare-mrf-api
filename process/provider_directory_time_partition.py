@@ -583,7 +583,7 @@ class PartitionPlan:
         window = self._window(window_id)
         if (
             window.state is not WindowState.READY
-            or not window.count
+            or window.count is None
             or window.passes
             or window.end - window.start < 2 * self.config.minimum_width
         ):

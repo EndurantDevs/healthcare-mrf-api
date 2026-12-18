@@ -801,18 +801,164 @@ async def test_named_publication_refuses_duplicate_publisher_variable(named_fres
     assert not named_fresh.jobs
 
 
-@pytest.mark.parametrize("scope", ["retry", "explicit_root", "seed_only", "dataset_rehydrate_only", "rooted_graph"])
-async def test_named_publication_requires_a_fresh_acquisition(named_fresh, monkeypatch, scope):
+def _configure_named_retry(named_fresh, monkeypatch, root_id, *, allow_retries=True, include_lineage=True):
+    """Attach a completed named retry run and optional native ancestry rows."""
+    if allow_retries:
+        routes = json.loads(workers.os.environ[source.ROUTES_ENV])
+        routes[0]["allow_retained_retries"] = True
+        monkeypatch.setenv(source.ROUTES_ENV, json.dumps(routes))
+    named_fresh.recorded["retry_of_run_id"] = root_id
+    named_fresh.recorded["params"].update(
+        retry_of_run_id=root_id,
+        provider_directory_pagination_root_run_id=root_id,
+    )
+    document = _named_handoff()
+    document["identity"]["acquisition_root_run_id"] = root_id
+    named_fresh.recorded["metrics"]["source_candidate_handoffs"]["dataset"] = _receipt(document)
+    root_params_by_field = {
+        param_key: param_val
+        for param_key, param_val in named_fresh.recorded["params"].items()
+        if param_key not in {"retry_of_run_id", "provider_directory_pagination_root_run_id"}
+    }
+    root_by_field = {
+        "run_id": root_id,
+        "importer": source._IMPORTER,
+        "status": "failed",
+        "retry_of_run_id": None,
+        "params": root_params_by_field,
+        "started_at": datetime(2026, 1, 1, 0, tzinfo=UTC),
+        "finished_at": datetime(2026, 1, 1, 0, 30, tzinfo=UTC),
+        "phase_detail": "failed",
+        "cancel_signal": None,
+        "source_audit": None,
+        "source_http_proxy_binding": None,
+        "source_http_proxy_cooldowns": None,
+    }
+    leaf_by_field = {
+        **root_by_field,
+        "run_id": RUN_ID,
+        "status": "succeeded",
+        "retry_of_run_id": root_id,
+        "params": deepcopy(named_fresh.recorded["params"]),
+    }
+
+    async def read_native(_statement, **kwargs):
+        if "root" in kwargs:
+            return [deepcopy(root_by_field), deepcopy(leaf_by_field)] if include_lineage else []
+        return [deepcopy(named_fresh.recorded)]
+
+    named_fresh.native.all = AsyncMock(side_effect=read_native)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "retry",
+        "retry_without_flag",
+        "explicit_root",
+        "explicit_retry_root",
+        "seed_only",
+        "dataset_rehydrate_only",
+        "rooted_graph",
+    ],
+)
+async def test_named_publication_requires_an_admitted_route_scope(named_fresh, monkeypatch, scope):
+    root_id = "run_" + "e" * 32
     if scope == "retry":
-        named_fresh.recorded["retry_of_run_id"] = "run_" + "e" * 32
+        named_fresh.recorded["retry_of_run_id"] = root_id
+    elif scope == "retry_without_flag":
+        _configure_named_retry(named_fresh, monkeypatch, root_id, allow_retries=False)
     elif scope == "explicit_root":
         routes = json.loads(workers.os.environ[source.ROUTES_ENV])
         monkeypatch.setenv(source.ROUTES_ENV, json.dumps([*routes, {**routes[0], "root_run_id": RUN_ID}]))
+    elif scope == "explicit_retry_root":
+        routes = json.loads(workers.os.environ[source.ROUTES_ENV])
+        explicit_by_field = {**routes[0], "root_run_id": root_id}
+        routes[0]["allow_retained_retries"] = True
+        monkeypatch.setenv(source.ROUTES_ENV, json.dumps([*routes, explicit_by_field]))
+        _configure_named_retry(named_fresh, monkeypatch, root_id, allow_retries=False)
     else:
         named_fresh.recorded["params"][scope] = True
     with pytest.raises(ValueError, match="^fhir_source_publication_disabled$"):
         await publication.admit_launch(named_fresh.native, workers._AdmittedWorkerRequest(_request()))
     assert not named_fresh.jobs
+
+
+async def test_named_publication_admits_retained_retry_route_with_verified_ancestry(named_fresh, monkeypatch):
+    root_id = "run_" + "e" * 32
+    _configure_named_retry(named_fresh, monkeypatch, root_id)
+
+    launch_results = [await workers.guarded_ensure_worker(_request()) for _ in range(2)]
+    assert [launch_result["status"] for launch_result in launch_results] == ["started", "already_running"]
+    assert len(named_fresh.jobs) == 1
+    annotations_by_name = named_fresh.jobs[0]["metadata"]["annotations"]
+    assert annotations_by_name["healthporta.com/source-id"] == "example-source"
+    assert annotations_by_name["healthporta.com/source-endpoint-scope"] == "https://example.test/fhir"
+    assert annotations_by_name["healthporta.com/source-root-run-id"] == root_id
+    container = named_fresh.jobs[0]["spec"]["template"]["spec"]["containers"][0]
+    assert container["args"] == ["publish"]
+    environment_by_name = {entry["name"]: entry for entry in container["env"]}
+    assert environment_by_name["EDITION_DSN"]["valueFrom"]["secretKeyRef"] == {
+        "name": "synthetic-edition",
+        "key": "EDITION_DSN",
+    }
+
+
+async def test_named_publication_retry_rejects_broken_ancestry_and_malformed_launch(named_fresh, monkeypatch):
+    root_id = "run_" + "e" * 32
+    _configure_named_retry(named_fresh, monkeypatch, root_id, include_lineage=False)
+
+    assert (await workers.guarded_ensure_worker(_request()))["status"] == "failed"
+    assert not named_fresh.jobs
+
+    request = workers._AdmittedWorkerRequest(_request())
+    await publication.admit_launch(named_fresh.native, request)
+    spec = publication.selected_spec(SPEC, request)
+    assert source.authorized_fhir_source_worker_launch(spec, request) is request.fhir_source_launch
+    for bad_fields in (
+        {"root_run_id": RUN_ID},
+        {"retry_of_run_id": ""},
+        {"root_run_id": ""},
+        {"root_run_id": "invalid-root"},
+    ):
+        bad_request = workers._AdmittedWorkerRequest(_request())
+        bad_request.admitted_job = request.admitted_job
+        bad_request.fhir_source_launch = replace(request.fhir_source_launch, **bad_fields)
+        with pytest.raises(ValueError, match="^fhir_source_worker_admission_unavailable$"):
+            source.authorized_fhir_source_worker_launch(spec, bad_request)
+
+
+async def test_proxied_named_publication_retry_repeats_proxy_binding_and_root(named_fresh, monkeypatch):
+    root_id = "run_" + "e" * 32
+    _configure_named_retry(named_fresh, monkeypatch, root_id)
+    policy_by_field = {
+        "version": 1,
+        "revision": "synthetic-policy",
+        "sources": [{"source_id": "example-source", "endpoint_scope": "https://example.test/fhir", "use_proxy": True}],
+    }
+    monkeypatch.setenv(source.PROXY_POLICY_ENV, json.dumps(policy_by_field))
+    monkeypatch.setenv(source.PROXY_POOL_SECRET_ENV, "synthetic-proxy-pool")
+    monkeypatch.setenv(source.PROXY_POOL_REVISION_ENV, "synthetic-pool")
+    selectors = json.loads(workers.os.environ["HLTHPRT_WORKER_JOB_SECRET_ENV_JSON"])
+    pool_selector_by_field = {
+        "name": source.PROXY_POOL_ENV,
+        "key": source.PROXY_POOL_ENV,
+        "secretName": "synthetic-proxy-pool",
+        "sourceProxyPool": True,
+        "purposes": [source.PURPOSE],
+        "importers": [source._IMPORTER],
+        "workerClasses": [SPEC.worker_class],
+    }
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", json.dumps([*selectors, pool_selector_by_field]))
+
+    assert (await workers.guarded_ensure_worker(_request()))["status"] == "started"
+    job = named_fresh.jobs[0]
+    annotations_by_name = job["metadata"]["annotations"]
+    assert annotations_by_name["healthporta.com/source-root-run-id"] == root_id
+    assert annotations_by_name["healthporta.com/source-proxy-policy-revision"] == "synthetic-policy"
+    assert annotations_by_name["healthporta.com/source-proxy-pool-revision"] == "synthetic-pool"
+    environment_by_name = {entry["name"]: entry for entry in job["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert json.loads(environment_by_name[source.PROXY_COOLDOWNS_ENV]["value"])["cooldowns"] == []
 
 
 async def test_proxied_named_publication_repeats_the_acquisition_proxy_binding(named_fresh, monkeypatch):

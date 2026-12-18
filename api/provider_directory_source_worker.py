@@ -1018,7 +1018,19 @@ def authorized_fhir_source_worker_launch(spec, launch_request):
             ):
                 raise ValueError("fhir_source_worker_admission_unavailable")
             return launch
-        if launch.root_run_id or launch.retry_of_run_id or launch.edition_secret != configured_edition_secret():
+        has_retry_lineage = bool(launch.root_run_id or launch.retry_of_run_id)
+        if (
+            not launch.source_id
+            or not launch.endpoint_scope
+            or launch.edition_secret != configured_edition_secret()
+            or has_retry_lineage
+            and (
+                not re.fullmatch(r"run_[0-9a-f]{32}", launch.root_run_id)
+                or launch.root_run_id == launch.run_id
+                or not re.fullmatch(r"run_[0-9a-f]{32}", launch.retry_of_run_id)
+            )
+            or _configured_launch_route(launch)["root_run_id"] is not None
+        ):
             raise ValueError("fhir_source_worker_admission_unavailable")
     _require_proxy_launch(launch)
     return launch
@@ -1043,7 +1055,9 @@ def _require_proxy_launch(launch):
         raise ValueError("fhir_source_worker_admission_unavailable")
     if launch.pool_secret_name:
         _require_proxy_cooldowns(launch)
-        if not launch.root_run_id and launch.proxy_cooldowns_json != expected["proxy_cooldowns_json"]:
+        if (
+            not launch.root_run_id or type(launch) is FHIRSourcePublicationLaunch
+        ) and launch.proxy_cooldowns_json != expected["proxy_cooldowns_json"]:
             raise ValueError("fhir_source_worker_admission_unavailable")
     elif launch.proxy_cooldowns_json:
         raise ValueError("fhir_source_worker_admission_unavailable")

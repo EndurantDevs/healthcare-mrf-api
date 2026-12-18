@@ -165,9 +165,9 @@ def test_restore_rejects_contiguous_exact_split_with_wrong_midpoint():
         PartitionPlan.from_dict(checkpoint)
 
 
-@pytest.mark.parametrize("case", ["uncounted", "zero", "too_narrow", "pass_one", "complete", "split"])
+@pytest.mark.parametrize("case", ["uncounted", "too_narrow", "pass_one", "complete", "split"])
 def test_ineligible_acquisition_split_is_a_noop(case):
-    plan = _plan(0 if case == "zero" else 2, hours=1 if case == "too_narrow" else 8)
+    plan = _plan(2, hours=1 if case == "too_narrow" else 8)
     if case == "uncounted":
         plan = PartitionPlan.create(_instant(0), _instant(8), ceiling=8, minimum_width=HOUR)
     elif case == "pass_one":
@@ -181,6 +181,29 @@ def test_ineligible_acquisition_split_is_a_noop(case):
     assert plan.split_acquisition_window("root") is None
 
     assert plan.to_dict() == before
+
+
+def test_zero_count_ready_window_splits_and_enforces_exact_zero_child_sum():
+    plan = _plan(0, hours=8)
+
+    assert plan.split_acquisition_window("root") is plan.windows["root"]
+    assert plan.status is PlanStatus.COUNTING
+    assert plan.windows["root"].state is WindowState.SPLIT
+    assert plan.windows["root"].count == 0
+    assert PartitionPlan.from_dict(plan.to_dict()).to_dict() == plan.to_dict()
+
+    plan.observe_count("root.0", CountObservation.exact(0))
+    plan.observe_count("root.1", CountObservation.exact(0))
+    assert plan.failure is None
+    assert plan.status is PlanStatus.ACQUIRING
+    assert PartitionPlan.from_dict(plan.to_dict()).to_dict() == plan.to_dict()
+
+    drift_plan = _plan(0, hours=8)
+    assert drift_plan.split_acquisition_window("root") is drift_plan.windows["root"]
+    drift_plan.observe_count("root.0", CountObservation.exact(0))
+    drift_plan.observe_count("root.1", CountObservation.exact(1))
+    assert drift_plan.status is PlanStatus.FAILED
+    assert drift_plan.failure.code == "split_count_mismatch"
 
 
 def test_acquisition_split_accepts_exactly_two_minimum_widths():
