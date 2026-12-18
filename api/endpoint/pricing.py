@@ -46,13 +46,11 @@ from api.billing_search_cursor import (
 )
 from api.billing_search_cursor_keys import BillingSearchCursorKeyringError
 from api.billing_search_http import serve_billing_search_get
-from api.billing_search_transport_contract import BILLING_SEARCH_TRANSPORT_PATH
 from api.code_systems import INTERNAL_PROCEDURE_CODE_SYSTEM, INTERNAL_RX_CODE_SYSTEM
 from api.code_systems import default_request_code_system as _default_request_code_system
 from api.code_systems import reported_procedure_code_system as _reported_procedure_code_system
 from api.control_auth import require_control_auth
 from api.custom_import_provider_service_sql import (
-    ProviderServiceImportQuery,
     build_provider_service_claims_statements,
     provider_service_native_args,
     provider_service_zip_filter,
@@ -127,6 +125,10 @@ from api.provider_group_plan_network_read import (
     group_plan_member_queries,
     group_plan_release_bindings,
 )
+from api.provider_quality_commercial import (
+    resolve_commercial_requested_codes as _resolve_commercial_requested_codes,
+)
+from api.provider_quality_commercial import validate_score_plan_release_args as _validate_score_plan_release_args
 from api.provider_quality_scoring import (
     LiveScoreRequest,
     ObservedQualityRequest,
@@ -141,7 +143,6 @@ from api.provider_quality_scoring import (
     score_live_candidates_v3,
 )
 from api.provider_quality_scoring import min_peer_n_for_scope as _min_peer_n_for_scope
-from api.provider_quality_scoring import specialty_first_priority_rank as _specialty_first_priority_rank
 from api.provider_quality_split import (
     FallbackSplitRequest,
     SplitEnrichmentContext,
@@ -153,17 +154,19 @@ from api.provider_quality_split import (
 from api.provider_quality_split import (
     ProviderQualityResponseIdentity as _ProviderQualityResponseIdentity,
 )
+from api.provider_quality_split import ScoreResponseBuildSpec as _ScoreResponseBuildSpec
+from api.provider_quality_split import UnavailableScoreSpec as _UnavailableScoreSpec
 from api.provider_quality_split import (
-    build_provider_quality_response_payload as _build_provider_quality_response_payload,
+    build_unavailable_score_row_and_context as _build_unavailable_score_row_and_context,
+)
+from api.provider_quality_split import (
+    finalize_provider_quality_response_payload as _finalize_provider_quality_response_payload,
 )
 from api.provider_quality_values import as_bool as _as_bool
 from api.provider_quality_values import empty_domain_payload as _empty_domain_payload
 from api.provider_quality_values import estimated_benchmark_modes_for_profile as _estimated_benchmark_modes_for_profile
-from api.provider_quality_values import geography_priority_for_benchmark_mode as _geography_priority_for_benchmark_mode
 from api.provider_quality_values import (
     is_generic_procedure_bucket,
-    provider_class_bucket,
-    provider_class_from_bucket,
 )
 from api.provider_quality_values import is_value_match_or_generic as _is_value_match_or_generic
 from api.provider_quality_values import normalize_cohort_level as _normalize_cohort_level
@@ -197,7 +200,6 @@ from api.ptg2_audit_occurrences import audit_occurrences_payload
 from api.ptg2_candidate_audit import (
     PTG2_CANDIDATE_AUDIT_HEADER,
     attach_candidate_audit_access,
-    candidate_audit_access_from_args,
     candidate_audit_access_from_verified_request,
 )
 from api.ptg2_candidate_audit_batch import (
@@ -246,7 +248,7 @@ from api.ptg2_shared_blocks import (
     shared_block_read_once_scope,
 )
 from api.ptg2_snapshot import current_network_snapshots_for_plan, current_source_snapshot_id_for_plan
-from api.ptg2_tables import _safe_table_name, snapshot_serving_tables
+from api.ptg2_tables import snapshot_serving_tables
 from api.reader_metadata_cache import (
     PeerTargetCacheContext,
     clear_reader_metadata_cache,
@@ -7997,8 +7999,26 @@ async def get_pricing_provider_score(request, npi: str):
     )
     _validate_removed_variants_param(args.get("variants"), "variants")
     variants_scope = _parse_score_variants_scope(args.get("variants_scope"), "variants_scope")
+    plan_release_id = _validate_score_plan_release_args(args, raw_plan_release_id=args.get("plan_release_id"))
+    commercial_codes = (
+        await _resolve_commercial_requested_codes(
+            session, procedure_codes, procedure_code_system, schema=PRICING_SCHEMA
+        )
+        if plan_release_id and procedure_codes
+        else ()
+    )
     if provider_npi is None:
         raise InvalidUsage("Path parameter 'npi' must be provided")
+
+    def _score_identity(year_value: int, year_src: str) -> _ProviderQualityResponseIdentity:
+        return _ProviderQualityResponseIdentity(
+            provider_npi,
+            year_value,
+            year_src,
+            plan_release_id=plan_release_id,
+            requested_procedure_codes=commercial_codes,
+            schema=PRICING_SCHEMA,
+        )
 
     async def _fallback_response(
         *,
@@ -8036,13 +8056,16 @@ async def get_pricing_provider_score(request, npi: str):
                 ctx=_split_enrichment_context(),
             )
             return response.json(
-                _build_provider_quality_response_payload(
-                    identity=_ProviderQualityResponseIdentity(provider_npi, year_used, year_source_value),
-                    selected_payload=mode_doc,
-                    selected_mode=mode_name,
-                    scores_by_benchmark_mode=scores_by_benchmark_mode,
-                    benchmark_mode=requested_mode,
-                    restrict_available_to_selected=restrict_selected,
+                await _finalize_provider_quality_response_payload(
+                    session,
+                    identity=_score_identity(year_used, year_source_value),
+                    spec=_ScoreResponseBuildSpec(
+                        selected_payload=mode_doc,
+                        selected_mode=mode_name,
+                        scores_by_benchmark_mode=scores_by_benchmark_mode,
+                        benchmark_mode=requested_mode,
+                        restrict_available_to_selected=restrict_selected,
+                    ),
                 )
             )
 
@@ -8095,52 +8118,22 @@ async def get_pricing_provider_score(request, npi: str):
                 selected_geography = _selected_geography_label("state", profile.get("state_key"))
             elif profile.get("zip5"):
                 selected_geography = _selected_geography_label("zip", profile.get("zip5"))
+        unavailable_row, unavailable_context = _build_unavailable_score_row_and_context(
+            _UnavailableScoreSpec(
+                model_version=PROVIDER_QUALITY_MODEL_VERSION,
+                selected_mode=selected_mode,
+                profile=profile,
+                data_coverage=_estimated_data_coverage_score(profile or {}) if profile else None,
+                reasons=reasons,
+                selected_geography=selected_geography,
+                specialty_override=specialty_key,
+                taxonomy_override=taxonomy_code,
+            )
+        )
         selected_payload = _build_quality_mode_payload(
-            {
-                "model_version": PROVIDER_QUALITY_MODEL_VERSION,
-                "benchmark_mode": selected_mode,
-                "tier": None,
-                "borderline_status": None,
-                "score_0_100": None,
-                "estimated_cost_level": None,
-                "score_method": "unavailable",
-                "confidence_0_100": 0.0,
-                "confidence_band": "none",
-                "cost_source": "unavailable",
-                "data_coverage_0_100": _estimated_data_coverage_score(profile or {}) if profile else None,
-                "provider_class": (profile or {}).get("provider_class"),
-                "location_source": (profile or {}).get("location_source"),
-                "has_claims": False,
-                "has_qpp": False,
-                "has_rx": False,
-                "has_enrollment": (profile or {}).get("has_enrollment"),
-                "has_medicare_claims": (profile or {}).get("has_medicare_claims"),
-                "risk_ratio_point": None,
-                "ci75_low": None,
-                "ci75_high": None,
-                "ci90_low": None,
-                "ci90_high": None,
-                "low_score_threshold_failed": False,
-                "low_confidence_threshold_failed": False,
-                "high_score_threshold_passed": False,
-                "high_confidence_threshold_passed": False,
-                "unavailable_reasons": reasons,
-            },
+            unavailable_row,
             _empty_domain_payloads_by_name(),
-            cohort_context=(
-                {
-                    "selected_geography": selected_geography,
-                    "selected_cohort_level": None,
-                    "peer_count": None,
-                    "specialty_key": specialty_key or (profile or {}).get("specialty_key"),
-                    "taxonomy_code": taxonomy_code or (profile or {}).get("taxonomy_code"),
-                    "procedure_bucket": None,
-                    "computed_live": False,
-                    "procedure_match_threshold": None,
-                }
-                if profile is not None
-                else None
-            ),
+            cohort_context=unavailable_context,
         )
         return await _finish_fallback(
             selected_mode, selected_payload, requested_mode=benchmark_mode, restrict_selected=True
@@ -8272,15 +8265,18 @@ async def get_pricing_provider_score(request, npi: str):
             ctx=_split_enrichment_context(),
         )
         return response.json(
-            _build_provider_quality_response_payload(
-                identity=_ProviderQualityResponseIdentity(provider_npi, year, year_source),
-                selected_payload=selected_payload,
-                selected_mode=selected_mode,
-                scores_by_benchmark_mode=scores_by_benchmark_mode,
-                benchmark_mode=benchmark_mode,
-                restrict_available_to_selected=benchmark_mode is not None,
-                variants_scope=variants_scope,
-                variants_by_benchmark_mode=variants_by_benchmark_mode,
+            await _finalize_provider_quality_response_payload(
+                session,
+                identity=_score_identity(year, year_source),
+                spec=_ScoreResponseBuildSpec(
+                    selected_payload=selected_payload,
+                    selected_mode=selected_mode,
+                    scores_by_benchmark_mode=scores_by_benchmark_mode,
+                    benchmark_mode=benchmark_mode,
+                    restrict_available_to_selected=benchmark_mode is not None,
+                    variants_scope=variants_scope,
+                    variants_by_benchmark_mode=variants_by_benchmark_mode,
+                ),
             )
         )
 
@@ -8388,12 +8384,15 @@ async def get_pricing_provider_score(request, npi: str):
     )
 
     return response.json(
-        _build_provider_quality_response_payload(
-            identity=_ProviderQualityResponseIdentity(provider_npi, year, year_source),
-            selected_payload=selected_payload,
-            selected_mode=selected_mode,
-            scores_by_benchmark_mode=scores_by_benchmark_mode,
-            benchmark_mode=benchmark_mode,
+        await _finalize_provider_quality_response_payload(
+            session,
+            identity=_score_identity(year, year_source),
+            spec=_ScoreResponseBuildSpec(
+                selected_payload=selected_payload,
+                selected_mode=selected_mode,
+                scores_by_benchmark_mode=scores_by_benchmark_mode,
+                benchmark_mode=benchmark_mode,
+            ),
         )
     )
 

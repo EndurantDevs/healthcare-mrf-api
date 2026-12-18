@@ -1,0 +1,1397 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Offline builder for immutable per-plan commercial PTG cost-efficiency generations."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import logging
+import os
+import re
+import time
+import uuid
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import text
+
+from api import ptg2_serving as serving
+from api.plan_pricing_projection_source import BindingProjection, binding_projection
+from api.plan_release_serving import PlanReleaseServingSelection, PlanReleaseSnapshotBinding
+from api.plan_release_serving_resolution import (
+    PLAN_RELEASE_RESOLUTION_READY,
+    resolve_plan_release_serving_resolution,
+)
+from api.provider_quality_commercial import GENERATION_TABLE, POINTER_TABLE
+from db.connection import db
+from process.provider_quality_parts.commercial_cost_ddl import (
+    BENCHMARK_COLUMNS as _BENCHMARK_COLUMNS,
+)
+from process.provider_quality_parts.commercial_cost_ddl import (
+    PROVIDER_COLUMNS as _PROVIDER_COLUMNS,
+)
+from process.provider_quality_parts.commercial_cost_ddl import (
+    create_candidate_schema as _create_candidate_schema,
+)
+from process.provider_quality_parts.commercial_cost_ddl import (
+    grant_candidate_readonly_access as _grant_candidate_readonly_access,
+)
+from process.provider_quality_parts.commercial_cost_ddl import (
+    index_and_validate_candidate as _index_and_validate_candidate,
+)
+from process.provider_quality_parts.commercial_cost_scoring import (
+    ANCHOR_CATALOG_VERSION,
+    COMMERCIAL_MODEL_VERSION,
+    MIN_DEFAULT_BASKET_CODES,
+    MIN_DEFAULT_WEIGHT_COVERAGE,
+    MIN_PEER_N,
+    BenchmarkStratum,
+    CommercialBasketInputs,
+    aggregate_commercial_basket,
+    canonical_cpt_hcpcs_system,
+    compute_distinct_npi_median,
+    effective_commercial_as_of_date,
+    parse_comparable_commercial_atom,
+    release_month_as_of_date,
+    select_benchmark_stratum,
+)
+from process.ptg_parts.ptg2_manifest_artifacts import ManifestReadLimitError
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_ANCHOR_CODES = 800
+MAX_CODE_OCCURRENCES = 65_536
+MAX_PRICE_HYDRATION_ATOMS = 65_536
+MAX_PROVIDER_SET_NPIS = 250_000
+PROVIDER_SET_BATCH_SIZE = 20
+NPI_LOOKUP_BATCH_SIZE = 10_000
+COPY_BATCH_SIZE = 5_000
+POINTER_LOCK_TIMEOUT = "500ms"
+POINTER_LOCK_RETRIES = 5
+POINTER_LOCK_RETRY_DELAY = 0.25
+
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+_SAFE_GEN_SCHEMA_RE = re.compile(r"^plan_cost_gen_[0-9a-f]{16,32}$")
+_SENTINEL_EXPIRY = date(9999, 12, 31)
+
+
+@dataclass(frozen=True)
+class AnchorCatalog:
+    """Versioned Medicare anchor catalog and specialty top-12 spend weights."""
+
+    anchor_year: int
+    anchor_codes: tuple[str, ...]
+    medicare_ref_cents: Mapping[str, int]
+    national_spend: Mapping[str, float]
+    specialty_top12: Mapping[str, tuple[tuple[str, float], ...]]
+    global_core_top12: tuple[tuple[str, float], ...]
+
+
+@dataclass(frozen=True)
+class BuildConfig:
+    """Configuration options for one plan commercial cost-efficiency build."""
+
+    schema: str = "mrf"
+    max_anchor_codes: int = DEFAULT_MAX_ANCHOR_CODES
+    force_rebuild: bool = False
+    as_of_date: date | None = None
+
+
+@dataclass(frozen=True)
+class GenerationBuildReceipt:
+    """Public summary returned after building or reusing one plan cost generation."""
+
+    plan_release_id: str
+    serving_revision_id: str
+    binding_set_digest: str
+    generation_id: str
+    generation_schema: str
+    reused: bool
+    benchmark_code_count: int
+    eligible_benchmark_count: int
+    provider_count: int
+    build_seconds: float
+
+
+@dataclass
+class _HydrationAccumulator:
+    """Mutable per-release rate accumulator across bindings and anchor codes."""
+
+    rates_by_key: dict[tuple[str, str, str, str, str], dict[int, list[int]]]
+    psets_by_key: dict[tuple[str, str, str, str, str], set[tuple[int, str]]]
+    expiry_by_key: dict[tuple[str, str, str, str, str], date] | None = None
+    truncated_keys: set[tuple[str, str, str]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.expiry_by_key is None:
+            self.expiry_by_key = {}
+        if self.truncated_keys is None:
+            self.truncated_keys = set()
+
+
+def _default_schema() -> str:
+    runtime = os.environ.get("HLTHPRT_DB_SCHEMA")
+    legacy = os.environ.get("DB_SCHEMA")
+    if runtime and legacy and runtime != legacy:
+        raise RuntimeError("DB_SCHEMA and HLTHPRT_DB_SCHEMA must match")
+    resolved = runtime or legacy or "mrf"
+    if not _SAFE_IDENT_RE.fullmatch(resolved):
+        raise ValueError(f"Unsafe schema identifier: {resolved!r}")
+    return resolved
+
+
+def _quote(identifier: str) -> str:
+    if not _SAFE_IDENT_RE.fullmatch(identifier):
+        raise ValueError(f"Unsafe SQL identifier: {identifier!r}")
+    return f'"{identifier}"'
+
+
+def _qualified(schema: str, table: str) -> str:
+    return f"{_quote(schema)}.{_quote(table)}"
+
+
+def _cents_decimal(cents: int | None) -> Decimal | None:
+    if cents is None:
+        return None
+    return (Decimal(int(cents)) / Decimal(100)).quantize(Decimal("0.01"))
+
+
+def _is_lock_timeout_error(error: BaseException) -> bool:
+    for candidate in (error, getattr(error, "orig", None), getattr(error, "__cause__", None)):
+        if candidate is None:
+            continue
+        pgcode = getattr(candidate, "pgcode", None) or getattr(candidate, "sqlstate", None)
+        if pgcode == "55P03":
+            return True
+    return "lock timeout" in str(error).lower()
+
+
+async def _load_procedure_reference_tables(
+    session: Any,
+    schema: str,
+) -> tuple[dict[str, int], dict[str, float], list[tuple[str, float, int]]]:
+    """Load Medicare Part B reference fees and volume-ordered global procedure rows."""
+    proc_rows = (
+        (
+            await session.execute(
+                text(
+                    f"""
+                SELECT UPPER(BTRIM(reported_code)) AS code,
+                       avg_standardized_amount,
+                       COALESCE(total_allowed_amount, 0.0) AS spend,
+                       COALESCE(provider_count, 0) AS provider_count
+                FROM {_qualified(schema, "pricing_procedure")}
+                WHERE reported_code IS NOT NULL
+                  AND BTRIM(reported_code) <> ''
+                  AND avg_standardized_amount > 0
+                ORDER BY COALESCE(total_services, 0) DESC, reported_code
+                """
+                )
+            )
+        )
+        .mappings()
+        .all()
+    )
+
+    medicare_ref_cents_by_code: dict[str, int] = {}
+    national_spend_by_code: dict[str, float] = {}
+    global_ordered_codes: list[tuple[str, float, int]] = []
+    for proc_row in proc_rows:
+        code = str(proc_row["code"])
+        cents = int(round(Decimal(str(proc_row["avg_standardized_amount"])) * 100))
+        if cents <= 0:
+            continue
+        medicare_ref_cents_by_code[code] = cents
+        spend_val = max(float(proc_row["spend"] or 0.0), 1.0)
+        national_spend_by_code[code] = spend_val
+        global_ordered_codes.append((code, spend_val, int(proc_row["provider_count"] or 0)))
+    return medicare_ref_cents_by_code, national_spend_by_code, global_ordered_codes
+
+
+async def _load_specialty_top12_rows(session: Any, schema: str, anchor_year: int) -> list[Mapping[str, Any]]:
+    """Load top-12 Medicare spend procedure codes per cohort specialty."""
+    return list(
+        (
+            await session.execute(
+                text(
+                    f"""
+                    WITH spec_codes AS (
+                        SELECT s.cohort_specialty_key,
+                               UPPER(BTRIM(p.reported_code)) AS code,
+                               SUM(p.total_allowed_amount) AS spend,
+                               COUNT(DISTINCT p.npi) AS provs
+                        FROM {_qualified(schema, "pricing_provider_procedure")} AS p
+                        JOIN {_qualified(schema, "pricing_provider_quality_score")} AS s
+                          ON s.npi = p.npi
+                         AND s.year = p.year
+                         AND s.benchmark_mode = 'national'
+                        WHERE p.year = :anchor_year
+                          AND p.reported_code IS NOT NULL
+                          AND p.total_allowed_amount > 0
+                          AND s.cohort_specialty_key IS NOT NULL
+                          AND s.cohort_specialty_key <> ''
+                        GROUP BY s.cohort_specialty_key, UPPER(BTRIM(p.reported_code))
+                        HAVING COUNT(DISTINCT p.npi) >= 30
+                    ),
+                    ranked AS (
+                        SELECT cohort_specialty_key, code, spend,
+                               ROW_NUMBER() OVER (PARTITION BY cohort_specialty_key ORDER BY spend DESC, code) AS rn
+                        FROM spec_codes
+                    )
+                    SELECT cohort_specialty_key, code, spend
+                    FROM ranked
+                    WHERE rn <= 12
+                    ORDER BY cohort_specialty_key, rn
+                    """
+                ),
+                {"anchor_year": anchor_year},
+            )
+        )
+        .mappings()
+        .all()
+    )
+
+
+async def load_anchor_catalog(
+    session: Any,
+    *,
+    schema: str,
+    max_anchor_codes: int = DEFAULT_MAX_ANCHOR_CODES,
+) -> AnchorCatalog:
+    """Load Medicare anchor codes (specialty top-12 union + global core) and reference fees."""
+    year_result = await session.execute(
+        text(f"SELECT COALESCE(MAX(year), 2024) FROM {_qualified(schema, 'pricing_provider_quality_score')}")
+    )
+    anchor_year = int(year_result.scalar() or 2024)
+    medicare_ref_cents_by_code, national_spend_by_code, global_ordered_codes = await _load_procedure_reference_tables(
+        session, schema
+    )
+    spec_rows = await _load_specialty_top12_rows(session, schema, anchor_year)
+
+    specialty_buckets: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    selected_codes: list[str] = []
+    seen_codes: set[str] = set()
+    for spec_row in spec_rows:
+        code = str(spec_row["code"])
+        if code not in medicare_ref_cents_by_code:
+            continue
+        specialty_buckets[str(spec_row["cohort_specialty_key"])].append((code, float(spec_row["spend"] or 1.0)))
+        if code not in seen_codes:
+            seen_codes.add(code)
+            selected_codes.append(code)
+
+    for code, _spend, prov_cnt in global_ordered_codes:
+        if len(selected_codes) >= max_anchor_codes:
+            break
+        if prov_cnt >= 500 and code not in seen_codes:
+            seen_codes.add(code)
+            selected_codes.append(code)
+
+    global_core_top12_codes = tuple((code, spend) for code, spend, _ in global_ordered_codes[:12])
+    return AnchorCatalog(
+        anchor_year=anchor_year,
+        anchor_codes=tuple(selected_codes),
+        medicare_ref_cents=medicare_ref_cents_by_code,
+        national_spend=national_spend_by_code,
+        specialty_top12={spec: tuple(code_weights) for spec, code_weights in specialty_buckets.items()},
+        global_core_top12=global_core_top12_codes,
+    )
+
+
+async def _hydrate_price_keys_bounded(
+    session: Any,
+    serving_tables: Any,
+    price_keys: Sequence[int],
+) -> tuple[dict[int, list[dict[str, Any]]], bool]:
+    """Hydrate PTG2 v3 price atoms with adaptive splitting; report any dropped oversized keys."""
+    if not price_keys:
+        return {}, False
+    hydrated_by_key: dict[int, list[dict[str, Any]]] = {}
+    has_dropped_key = False
+    pending_batches: list[tuple[int, ...]] = [tuple(sorted(set(price_keys)))]
+    while pending_batches:
+        batch = pending_batches.pop()
+        try:
+            chunk = await serving._version_three_bounded_prices_by_key(
+                session,
+                serving_tables,
+                batch,
+                maximum_atom_count=MAX_PRICE_HYDRATION_ATOMS,
+            )
+            hydrated_by_key.update(chunk)
+        except ManifestReadLimitError:
+            if len(batch) <= 1:
+                has_dropped_key = True
+                continue
+            mid = len(batch) // 2
+            pending_batches.append(batch[mid:])
+            pending_batches.append(batch[:mid])
+    return hydrated_by_key, has_dropped_key
+
+
+async def _hydrate_missing_provider_sets(
+    session: Any,
+    serving_tables: Any,
+    provider_set_ids: set[str],
+    cache: dict[str, tuple[int, ...]],
+    oversized_ids: set[str],
+) -> None:
+    """Decode any uncached PTG2 provider sets once per binding and record oversized drops."""
+    missing_ids = sorted(ps_id for ps_id in provider_set_ids if ps_id not in cache)
+    if not missing_ids:
+        return
+    meta = await serving._provider_set_metadata_for_ids(session, serving_tables, tuple(missing_ids))
+    eligible_ids: list[str] = []
+    for ps_id in missing_ids:
+        entry = meta.get(ps_id)
+        if entry is not None and 0 < int(entry.provider_count) <= MAX_PROVIDER_SET_NPIS:
+            eligible_ids.append(ps_id)
+        else:
+            cache[ps_id] = ()
+            if entry is not None and int(entry.provider_count) > MAX_PROVIDER_SET_NPIS:
+                oversized_ids.add(ps_id)
+    for offset in range(0, len(eligible_ids), PROVIDER_SET_BATCH_SIZE):
+        pset_ids = tuple(eligible_ids[offset : offset + PROVIDER_SET_BATCH_SIZE])
+        max_count = max(int(meta[ps_id].provider_count) for ps_id in pset_ids)
+        fetched_by_set = await serving._provider_npis_for_sets(
+            session,
+            serving_tables,
+            pset_ids,
+            limit_per_set=max_count + 1,
+            use_prefix_cache=False,
+            use_hot_prefixes=False,
+        )
+        for ps_id in pset_ids:
+            cache[ps_id] = tuple(int(npi) for npi in (fetched_by_set.get(ps_id) or ()) if int(npi) > 0)
+
+
+def _extract_comparable_rows(
+    serving_rows: Sequence[Mapping[str, Any]],
+    prices_by_key: Mapping[int, Sequence[Mapping[str, Any]]],
+    rates_as_of: date,
+) -> tuple[list[tuple[str, list[Any]]], set[str]]:
+    """Filter raw hydrated PTG2 rows to comparable fixed-dollar rate atoms."""
+    comparable_rows: list[tuple[str, list[Any]]] = []
+    needed_pset_ids: set[str] = set()
+    for serving_row in serving_rows:
+        pkey = serving_row.get("price_key")
+        ps_id = serving._ptg2_manifest_id(serving_row.get("provider_set_global_id_128"))
+        if pkey is None or not ps_id:
+            continue
+        parsed_atoms = [
+            parsed
+            for atom in (prices_by_key.get(int(pkey)) or ())
+            if (
+                parsed := parse_comparable_commercial_atom(
+                    atom,
+                    arrangement=serving_row.get("negotiation_arrangement") or "ffs",
+                    rates_as_of=rates_as_of,
+                )
+            )
+            is not None
+        ]
+        if parsed_atoms:
+            comparable_rows.append((ps_id, parsed_atoms))
+            needed_pset_ids.add(ps_id)
+    return comparable_rows, needed_pset_ids
+
+
+def _record_comparable_atoms(
+    *,
+    code_identity: tuple[str, str],
+    binding_ordinal: int,
+    comparable_rows: Sequence[tuple[str, Sequence[Any]]],
+    provider_set_cache: Mapping[str, tuple[int, ...]],
+    oversized_pset_ids: set[str],
+    acc: _HydrationAccumulator,
+) -> None:
+    """Record comparable atom cents per NPI, track stratum expiry, and flag oversized drops."""
+    raw_system, code = code_identity
+    canon_system = canonical_cpt_hcpcs_system(code, raw_system)
+    assert acc.expiry_by_key is not None and acc.truncated_keys is not None
+    for ps_id, parsed_atoms in comparable_rows:
+        if ps_id in oversized_pset_ids:
+            for atom in parsed_atoms:
+                acc.truncated_keys.add((canon_system, code, atom.billing_class))
+            continue
+        npis = provider_set_cache.get(ps_id) or ()
+        if not npis:
+            continue
+        for atom in parsed_atoms:
+            key = (canon_system, code, atom.billing_class, atom.negotiated_type, atom.pos_context)
+            if atom.expiration_date != _SENTINEL_EXPIRY:
+                prev_exp = acc.expiry_by_key.get(key)
+                if prev_exp is None or atom.expiration_date < prev_exp:
+                    acc.expiry_by_key[key] = atom.expiration_date
+            npi_bucket = acc.rates_by_key[key]
+            acc.psets_by_key[key].add((binding_ordinal, ps_id))
+            for npi in npis:
+                npi_bucket[npi].append(atom.rate_cents)
+
+
+def _mark_code_truncated(acc: _HydrationAccumulator, canon_system: str, code: str) -> None:
+    assert acc.truncated_keys is not None
+    acc.truncated_keys.add((canon_system, code, "professional"))
+    acc.truncated_keys.add((canon_system, code, "institutional"))
+
+
+async def _accumulate_binding_code(
+    session: Any,
+    *,
+    bp: BindingProjection,
+    binding_ordinal: int,
+    code_identity: tuple[str, str],
+    rates_as_of: date,
+    provider_set_cache: dict[str, tuple[int, ...]],
+    oversized_pset_ids: set[str],
+    acc: _HydrationAccumulator,
+) -> None:
+    """Hydrate comparable FFS atoms and provider sets for one code inside one binding."""
+    raw_system, code = code_identity
+    canon_system = canonical_cpt_hcpcs_system(code, raw_system)
+    code_rows = bp.code_rows_by_identity.get(code_identity)
+    ffs_rows = [
+        code_row
+        for code_row in (code_rows or ())
+        if str(code_row.get("negotiation_arrangement") or "").strip().lower() == "ffs"
+    ]
+    declared = serving._declared_geo_rate_count(ffs_rows) if ffs_rows else 0
+    if declared <= 0:
+        return
+    if declared > MAX_CODE_OCCURRENCES:
+        _mark_code_truncated(acc, canon_system, code)
+        return
+    serving_rows = await serving._merge_manifest_code_variant_rows(
+        session,
+        bp.serving_tables,
+        code_rows=ffs_rows,
+        provider_set_keys=None,
+        source_trace_set_hash=None,
+        network_names=bp.serving_tables.network_names or [],
+        limit=MAX_CODE_OCCURRENCES + 1,
+        offset=0,
+    )
+    if not serving_rows:
+        return
+    if len(serving_rows) > MAX_CODE_OCCURRENCES:
+        _mark_code_truncated(acc, canon_system, code)
+        return
+    price_keys = [int(srow["price_key"]) for srow in serving_rows if srow.get("price_key") is not None]
+    prices_by_key, has_dropped_key = await _hydrate_price_keys_bounded(session, bp.serving_tables, price_keys)
+    if has_dropped_key:
+        _mark_code_truncated(acc, canon_system, code)
+    comparable_rows, needed_pset_ids = _extract_comparable_rows(serving_rows, prices_by_key, rates_as_of)
+    if not comparable_rows:
+        return
+    await _hydrate_missing_provider_sets(
+        session, bp.serving_tables, needed_pset_ids, provider_set_cache, oversized_pset_ids
+    )
+    _record_comparable_atoms(
+        code_identity=code_identity,
+        binding_ordinal=binding_ordinal,
+        comparable_rows=comparable_rows,
+        provider_set_cache=provider_set_cache,
+        oversized_pset_ids=oversized_pset_ids,
+        acc=acc,
+    )
+
+
+def _binding_dict(binding: PlanReleaseSnapshotBinding) -> dict[str, Any]:
+    return {
+        "ordinal": binding.binding_ordinal,
+        "binding_ordinal": binding.binding_ordinal,
+        "snapshot_id": binding.snapshot_id,
+        "source_key": binding.source_key,
+        "plan_id": binding.plan_id,
+        "market_type": binding.plan_market_type,
+        "plan_market_type": binding.plan_market_type,
+        "role": binding.role,
+    }
+
+
+def _matching_code_identities(
+    bp: BindingProjection,
+    anchor_code_set: set[str],
+) -> list[tuple[str, str]]:
+    identities: list[tuple[str, str]] = []
+    for code_system, code in bp.code_rows_by_identity:
+        if code_system in {"CPT", "HCPCS"} and code in anchor_code_set:
+            identities.append((code_system, code))
+    identities.sort()
+    return identities
+
+
+async def _hydrate_release_rates(
+    session: Any,
+    *,
+    selection: PlanReleaseServingSelection,
+    catalog: AnchorCatalog,
+    rates_as_of: date,
+) -> _HydrationAccumulator:
+    acc = _HydrationAccumulator(
+        rates_by_key=defaultdict(lambda: defaultdict(list)),
+        psets_by_key=defaultdict(set),
+    )
+    anchor_code_set = set(catalog.anchor_codes)
+    for binding in selection.in_network_bindings:
+        bp = await binding_projection(session, _binding_dict(binding))
+        provider_set_by_id: dict[str, tuple[int, ...]] = {}
+        oversized_pset_ids: set[str] = set()
+        for code_identity in _matching_code_identities(bp, anchor_code_set):
+            await _accumulate_binding_code(
+                session,
+                bp=bp,
+                binding_ordinal=binding.binding_ordinal,
+                code_identity=code_identity,
+                rates_as_of=rates_as_of,
+                provider_set_cache=provider_set_by_id,
+                oversized_pset_ids=oversized_pset_ids,
+                acc=acc,
+            )
+    return acc
+
+
+def _collect_stratum_medians(
+    acc: _HydrationAccumulator,
+    code_system: str,
+    code: str,
+    bclass: str,
+) -> tuple[dict[tuple[str, str], dict[int, int]], dict[tuple[str, str], int]]:
+    medians_by_stratum: dict[tuple[str, str], dict[int, int]] = {}
+    psets_by_stratum: dict[tuple[str, str], int] = {}
+    for key, raw_npi_map in acc.rates_by_key.items():
+        if key[0] != code_system or key[1] != code or key[2] != bclass:
+            continue
+        distinct_by_npi: dict[int, int] = {}
+        for npi, rates in raw_npi_map.items():
+            med_cents = compute_distinct_npi_median(rates, billing_class=bclass)
+            if med_cents is not None:
+                distinct_by_npi[npi] = med_cents
+        if distinct_by_npi:
+            stratum_key = (key[3], key[4])
+            medians_by_stratum[stratum_key] = distinct_by_npi
+            psets_by_stratum[stratum_key] = len(acc.psets_by_key.get(key) or ())
+    return medians_by_stratum, psets_by_stratum
+
+
+def _build_benchmarks(
+    acc: _HydrationAccumulator,
+    catalog: AnchorCatalog,
+) -> tuple[list[tuple[int, BenchmarkStratum]], dict[int, dict[str, dict[int, int]]], date | None]:
+    grouped_keys: set[tuple[str, str, str]] = {(cs, code, bclass) for cs, code, bclass, _, _ in acc.rates_by_key}
+    strata_list: list[tuple[int, BenchmarkStratum]] = []
+    provider_rates_by_npi: dict[int, dict[str, dict[int, int]]] = defaultdict(lambda: defaultdict(dict))
+    earliest_eligible_expiry: date | None = None
+    truncated_set = acc.truncated_keys or set()
+    expiry_map = acc.expiry_by_key or {}
+    for code_system, code, bclass in sorted(grouped_keys):
+        medians_by_stratum, psets_by_stratum = _collect_stratum_medians(acc, code_system, code, bclass)
+        stratum = select_benchmark_stratum(
+            code_system=code_system,
+            code=code,
+            billing_class=bclass,
+            npi_medians_by_type=medians_by_stratum,
+            provider_sets_by_type=psets_by_stratum,
+            medicare_ref_cents=catalog.medicare_ref_cents.get(code),
+            force_ineligible=(code_system, code, bclass) in truncated_set,
+        )
+        if stratum is None:
+            continue
+        code_index = len(strata_list)
+        strata_list.append((code_index, stratum))
+        if stratum.is_eligible:
+            exp_date = expiry_map.get(
+                (code_system, code, bclass, stratum.negotiated_type_used, stratum.pos_context_used)
+            )
+            if exp_date is not None and (earliest_eligible_expiry is None or exp_date < earliest_eligible_expiry):
+                earliest_eligible_expiry = exp_date
+        for npi, rate_cents in stratum.npi_rate_cents.items():
+            provider_rates_by_npi[npi][bclass][code_index] = rate_cents
+    return strata_list, provider_rates_by_npi, earliest_eligible_expiry
+
+
+async def _load_provider_anchor_metadata(
+    session: Any,
+    *,
+    schema: str,
+    npis: Sequence[int],
+    anchor_year: int,
+) -> tuple[dict[int, str], dict[int, list[tuple[str, float]]]]:
+    specialty_by_npi: dict[int, str] = {}
+    claims_top12_by_npi: dict[int, list[tuple[str, float]]] = defaultdict(list)
+    ordered_npis = sorted(set(npis))
+    for offset in range(0, len(ordered_npis), NPI_LOOKUP_BATCH_SIZE):
+        batch = ordered_npis[offset : offset + NPI_LOOKUP_BATCH_SIZE]
+        spec_res = await session.execute(
+            text(
+                f"""
+                SELECT npi, cohort_specialty_key
+                FROM {_qualified(schema, "pricing_provider_quality_score")}
+                WHERE year = :anchor_year
+                  AND benchmark_mode = 'national'
+                  AND npi = ANY(CAST(:npis AS bigint[]))
+                  AND cohort_specialty_key IS NOT NULL
+                """
+            ),
+            {"anchor_year": anchor_year, "npis": batch},
+        )
+        for spec_row in spec_res.mappings():
+            specialty_by_npi[int(spec_row["npi"])] = str(spec_row["cohort_specialty_key"])
+
+        claims_res = await session.execute(
+            text(
+                f"""
+                WITH ranked AS (
+                    SELECT npi,
+                           UPPER(BTRIM(reported_code)) AS code,
+                           SUM(total_allowed_amount) AS spend,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY npi ORDER BY SUM(total_allowed_amount) DESC, UPPER(BTRIM(reported_code))
+                           ) AS rn
+                    FROM {_qualified(schema, "pricing_provider_procedure")}
+                    WHERE year = :anchor_year
+                      AND npi = ANY(CAST(:npis AS bigint[]))
+                      AND reported_code IS NOT NULL
+                      AND total_allowed_amount > 0
+                    GROUP BY npi, UPPER(BTRIM(reported_code))
+                )
+                SELECT npi, code, spend
+                FROM ranked
+                WHERE rn <= 12
+                ORDER BY npi, rn
+                """
+            ),
+            {"anchor_year": anchor_year, "npis": batch},
+        )
+        for claim_row in claims_res.mappings():
+            claims_top12_by_npi[int(claim_row["npi"])].append(
+                (str(claim_row["code"]), float(claim_row["spend"] or 1.0))
+            )
+    return specialty_by_npi, claims_top12_by_npi
+
+
+def _select_provider_default_basket(
+    *,
+    billing_class: str,
+    rate_by_code: Mapping[tuple[str, str], int],
+    bench_by_class_code: Mapping[tuple[str, str, str], BenchmarkStratum],
+    provider_claims: Sequence[tuple[str, float]],
+    specialty_codes: Sequence[tuple[str, float]],
+    catalog: AnchorCatalog,
+) -> CommercialBasketInputs | None:
+    def _try_target(
+        target_codes: Sequence[tuple[str, float]],
+        basket_kind: str,
+    ) -> CommercialBasketInputs | None:
+        if not target_codes:
+            return None
+        entries: list[tuple[int, int, float, int]] = []
+        total_weight = sum(max(weight_val, 0.0) for _, weight_val in target_codes)
+        for code, weight_val in target_codes:
+            code_sys = canonical_cpt_hcpcs_system(code)
+            prov_c = rate_by_code.get((code_sys, code))
+            bench = bench_by_class_code.get((billing_class, code_sys, code))
+            if prov_c and bench and bench.is_eligible and bench.peer_n >= MIN_PEER_N and bench.p50_cents > 0:
+                entries.append((prov_c, bench.p50_cents, max(weight_val, 1.0), bench.peer_n))
+        return aggregate_commercial_basket(
+            entries,
+            basket_kind=basket_kind,
+            billing_class=billing_class,
+            codes_considered=len(target_codes),
+            total_target_weight=total_weight,
+        )
+
+    plan_commercial_codes = sorted(
+        (
+            (code, catalog.national_spend.get(code, 1.0))
+            for code_sys, code in rate_by_code
+            if (bench := bench_by_class_code.get((billing_class, code_sys, code))) is not None and bench.is_eligible
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )[:12]
+
+    candidates = [
+        _try_target(provider_claims, "provider_claims"),
+        _try_target(specialty_codes, "specialty_anchor"),
+        _try_target(plan_commercial_codes, "provider_commercial"),
+    ]
+    for candidate in candidates:
+        if (
+            candidate is not None
+            and candidate.codes_matched >= MIN_DEFAULT_BASKET_CODES
+            and candidate.weight_coverage >= MIN_DEFAULT_WEIGHT_COVERAGE
+        ):
+            return candidate
+    return None
+
+
+def _assemble_provider_records(
+    *,
+    strata: Sequence[tuple[int, BenchmarkStratum]],
+    provider_rates: Mapping[int, Mapping[str, Mapping[int, int]]],
+    specialty_by_npi: Mapping[int, str],
+    claims_top12_by_npi: Mapping[int, Sequence[tuple[str, float]]],
+    catalog: AnchorCatalog,
+) -> list[tuple[Any, ...]]:
+    bench_by_index = {idx: stratum for idx, stratum in strata}
+    bench_by_class_code = {
+        (stratum.billing_class, canonical_cpt_hcpcs_system(stratum.code, stratum.code_system), stratum.code): stratum
+        for _, stratum in strata
+    }
+    provider_records: list[tuple[Any, ...]] = []
+    for npi in sorted(provider_rates):
+        spec_key = specialty_by_npi.get(npi)
+        spec_codes = catalog.specialty_top12.get(spec_key, ()) if spec_key else ()
+        prov_claims = claims_top12_by_npi.get(npi, ())
+        for bclass in sorted(provider_rates[npi]):
+            idx_map = provider_rates[npi][bclass]
+            sorted_indices = sorted(idx_map)
+            sorted_rates = [int(idx_map[idx]) for idx in sorted_indices]
+            rate_by_code = {
+                (
+                    canonical_cpt_hcpcs_system(bench_by_index[idx].code, bench_by_index[idx].code_system),
+                    bench_by_index[idx].code,
+                ): int(idx_map[idx])
+                for idx in sorted_indices
+            }
+            basket = _select_provider_default_basket(
+                billing_class=bclass,
+                rate_by_code=rate_by_code,
+                bench_by_class_code=bench_by_class_code,
+                provider_claims=prov_claims,
+                specialty_codes=spec_codes,
+                catalog=catalog,
+            )
+            provider_records.append(
+                (
+                    int(npi),
+                    bclass,
+                    basket.basket_kind if basket else None,
+                    basket.log_rr if basket else None,
+                    basket.log_rr_mad if basket else None,
+                    basket.effective_code_n if basket else None,
+                    basket.weight_coverage if basket else None,
+                    basket.codes_considered if basket else 0,
+                    basket.codes_matched if basket else 0,
+                    basket.min_peer_n if basket else None,
+                    sorted_indices,
+                    sorted_rates,
+                )
+            )
+    return provider_records
+
+
+def _benchmark_copy_records(strata: Sequence[tuple[int, BenchmarkStratum]]) -> list[tuple[Any, ...]]:
+    return [
+        (
+            int(idx),
+            stratum.code_system,
+            stratum.code,
+            stratum.billing_class,
+            stratum.negotiated_type_used,
+            bool(stratum.is_eligible),
+            int(stratum.peer_n),
+            int(stratum.provider_set_n),
+            _cents_decimal(stratum.p10_cents),
+            _cents_decimal(stratum.p20_cents),
+            _cents_decimal(stratum.p40_cents),
+            _cents_decimal(stratum.p50_cents),
+            _cents_decimal(stratum.p60_cents),
+            _cents_decimal(stratum.p80_cents),
+            _cents_decimal(stratum.p90_cents),
+            _cents_decimal(stratum.medicare_ref_cents),
+            _cents_decimal(stratum.sanity_low_cents),
+            _cents_decimal(stratum.sanity_high_cents),
+            stratum.commercial_to_medicare_median,
+        )
+        for idx, stratum in strata
+    ]
+
+
+async def _copy_records_native(
+    *,
+    schema_name: str,
+    table_name: str,
+    columns: Sequence[str],
+    records: Sequence[tuple[Any, ...]],
+) -> None:
+    if not records:
+        return
+    async with db.acquire() as connection:
+        raw_conn = getattr(connection, "raw_connection", None)
+        driver = getattr(raw_conn, "driver_connection", raw_conn)
+        copy_fn = getattr(driver, "copy_records_to_table", None)
+        if not callable(copy_fn):
+            raise RuntimeError("Native COPY driver (copy_records_to_table) is required")
+        for offset in range(0, len(records), COPY_BATCH_SIZE):
+            await copy_fn(
+                table_name,
+                schema_name=schema_name,
+                columns=list(columns),
+                records=records[offset : offset + COPY_BATCH_SIZE],
+            )
+
+
+async def _copy_and_validate_candidate(
+    prepared: _PreparedGenerationData,
+    *,
+    cfg: BuildConfig,
+    gen_schema: str,
+) -> None:
+    await _copy_records_native(
+        schema_name=gen_schema, table_name="benchmark", columns=_BENCHMARK_COLUMNS, records=prepared.benchmark_records
+    )
+    await _copy_records_native(
+        schema_name=gen_schema, table_name="provider", columns=_PROVIDER_COLUMNS, records=prepared.provider_records
+    )
+    async with db.transaction() as val_session:
+        await _index_and_validate_candidate(val_session, gen_schema)
+        await _grant_candidate_readonly_access(val_session, cfg.schema, gen_schema)
+
+
+async def _mark_generation_ready(
+    session: Any,
+    *,
+    schema: str,
+    generation_id: str,
+    mark_ready_stats: Mapping[str, Any],
+) -> None:
+    """Update a candidate generation registry row from building to ready."""
+    await session.execute(
+        text(
+            f"""
+            UPDATE {_qualified(schema, GENERATION_TABLE)}
+            SET status = 'ready',
+                benchmark_code_count = :benchmark_code_count,
+                eligible_benchmark_count = :eligible_benchmark_count,
+                provider_count = :provider_count,
+                valid_until = :valid_until,
+                build_seconds = :build_seconds,
+                published_at = now()
+            WHERE generation_id = :generation_id
+            """
+        ),
+        {"generation_id": generation_id, **mark_ready_stats},
+    )
+
+
+async def _upsert_pointer_row(
+    session: Any,
+    *,
+    schema: str,
+    selection: PlanReleaseServingSelection,
+    generation_id: str,
+    generation_schema: str,
+) -> None:
+    """Atomically upsert the serving_revision_id pointer while preserving previous_generation_id."""
+    pointer_table = _qualified(schema, POINTER_TABLE)
+    await session.execute(
+        text(
+            f"""
+            INSERT INTO {pointer_table} (
+                serving_revision_id, plan_release_id, binding_set_digest,
+                generation_id, generation_schema, previous_generation_id, updated_at
+            ) VALUES (
+                :serving_revision_id, :plan_release_id, :binding_set_digest,
+                :generation_id, :generation_schema, NULL, now()
+            )
+            ON CONFLICT (serving_revision_id) DO UPDATE SET
+                plan_release_id = EXCLUDED.plan_release_id,
+                binding_set_digest = EXCLUDED.binding_set_digest,
+                previous_generation_id = CASE
+                    WHEN {pointer_table}.generation_id <> EXCLUDED.generation_id
+                    THEN {pointer_table}.generation_id
+                    ELSE {pointer_table}.previous_generation_id
+                END,
+                generation_id = EXCLUDED.generation_id,
+                generation_schema = EXCLUDED.generation_schema,
+                updated_at = now()
+            """
+        ),
+        {
+            "serving_revision_id": selection.serving_revision_id,
+            "plan_release_id": selection.plan_release_id,
+            "binding_set_digest": selection.binding_set_digest,
+            "generation_id": generation_id,
+            "generation_schema": generation_schema,
+        },
+    )
+
+
+async def _execute_pointer_switch_once(
+    *,
+    schema: str,
+    selection: PlanReleaseServingSelection,
+    generation_id: str,
+    generation_schema: str,
+    mark_ready_stats: Mapping[str, Any] | None,
+) -> None:
+    """Commit one bounded-lock-timeout generation readiness + pointer flip transaction."""
+    async with db.transaction() as session:
+        await session.execute(
+            text("SELECT set_config('lock_timeout', :timeout_val, true)"),
+            {"timeout_val": POINTER_LOCK_TIMEOUT},
+        )
+        if mark_ready_stats is not None:
+            await _mark_generation_ready(
+                session,
+                schema=schema,
+                generation_id=generation_id,
+                mark_ready_stats=mark_ready_stats,
+            )
+        await _upsert_pointer_row(
+            session,
+            schema=schema,
+            selection=selection,
+            generation_id=generation_id,
+            generation_schema=generation_schema,
+        )
+
+
+async def _upsert_pointer_with_retry(
+    *,
+    schema: str,
+    selection: PlanReleaseServingSelection,
+    generation_id: str,
+    generation_schema: str,
+    mark_ready_stats: Mapping[str, Any] | None = None,
+) -> None:
+    """Retry atomic generation pointer publication if a short lock timeout occurs."""
+    for attempt in range(1, POINTER_LOCK_RETRIES + 1):
+        try:
+            await _execute_pointer_switch_once(
+                schema=schema,
+                selection=selection,
+                generation_id=generation_id,
+                generation_schema=generation_schema,
+                mark_ready_stats=mark_ready_stats,
+            )
+            return
+        except Exception as error:
+            if not _is_lock_timeout_error(error) or attempt >= POINTER_LOCK_RETRIES:
+                raise
+            await asyncio.sleep(POINTER_LOCK_RETRY_DELAY)
+
+
+async def _find_reusable_generation(
+    session: Any,
+    *,
+    schema: str,
+    binding_set_digest: str,
+    anchor_year: int,
+    release_as_of: date,
+    effective_as_of: date,
+) -> Mapping[str, Any] | None:
+    query_result = await session.execute(
+        text(
+            f"""
+            SELECT generation_id, generation_schema, benchmark_code_count,
+                   eligible_benchmark_count, provider_count, build_seconds
+            FROM {_qualified(schema, GENERATION_TABLE)}
+            WHERE binding_set_digest = :binding_set_digest
+              AND model_version = :model_version
+              AND anchor_catalog_version = :anchor_catalog_version
+              AND anchor_year = :anchor_year
+              AND rates_as_of >= :release_as_of
+              AND rates_as_of <= :effective_as_of
+              AND status = 'ready'
+              AND eligible_benchmark_count > 0
+              AND (valid_until IS NULL OR valid_until >= :effective_as_of)
+            ORDER BY rates_as_of DESC, published_at DESC NULLS LAST
+            LIMIT 1
+            """
+        ),
+        {
+            "binding_set_digest": binding_set_digest,
+            "model_version": COMMERCIAL_MODEL_VERSION,
+            "anchor_catalog_version": ANCHOR_CATALOG_VERSION,
+            "anchor_year": anchor_year,
+            "release_as_of": release_as_of,
+            "effective_as_of": effective_as_of,
+        },
+    )
+    return query_result.mappings().one_or_none()
+
+
+@dataclass(frozen=True)
+class _PreparedGenerationData:
+    """Hydrated and assembled records ready to stream into an isolated candidate schema."""
+
+    selection: PlanReleaseServingSelection
+    anchor_year: int
+    rates_as_of: date
+    valid_until: date | None
+    benchmark_records: list[tuple[Any, ...]]
+    provider_records: list[tuple[Any, ...]]
+    eligible_benchmark_count: int
+
+
+async def _prepare_generation_data(
+    session: Any,
+    *,
+    selection: PlanReleaseServingSelection,
+    cfg: BuildConfig,
+    catalog: AnchorCatalog,
+    rates_as_of: date,
+) -> _PreparedGenerationData:
+    """Hydrate PTG2 release rates and assemble benchmark + provider COPY tuples."""
+    acc = await _hydrate_release_rates(
+        session,
+        selection=selection,
+        catalog=catalog,
+        rates_as_of=rates_as_of,
+    )
+    strata, provider_rates, valid_until = _build_benchmarks(acc, catalog)
+    specialty_by_npi, claims_top12_by_npi = await _load_provider_anchor_metadata(
+        session,
+        schema=cfg.schema,
+        npis=list(provider_rates.keys()),
+        anchor_year=catalog.anchor_year,
+    )
+    return _PreparedGenerationData(
+        selection=selection,
+        anchor_year=catalog.anchor_year,
+        rates_as_of=rates_as_of,
+        valid_until=valid_until,
+        benchmark_records=_benchmark_copy_records(strata),
+        provider_records=_assemble_provider_records(
+            strata=strata,
+            provider_rates=provider_rates,
+            specialty_by_npi=specialty_by_npi,
+            claims_top12_by_npi=claims_top12_by_npi,
+            catalog=catalog,
+        ),
+        eligible_benchmark_count=sum(1 for _, stratum in strata if stratum.is_eligible),
+    )
+
+
+async def _cleanup_failed_candidate(schema: str, gen_id: str, gen_schema: str) -> None:
+    """Safely remove an unreferenced building candidate row and drop its schema only if deleted."""
+    try:
+        async with db.transaction() as cleanup_session:
+            await cleanup_session.execute(
+                text("SELECT set_config('lock_timeout', :timeout_val, true)"),
+                {"timeout_val": POINTER_LOCK_TIMEOUT},
+            )
+            gen_table = _qualified(schema, GENERATION_TABLE)
+            ptr_table = _qualified(schema, POINTER_TABLE)
+            locked = (
+                await cleanup_session.execute(
+                    text(
+                        f"SELECT generation_id FROM {gen_table} "
+                        "WHERE generation_id = :generation_id AND generation_schema = :generation_schema "
+                        "AND status = 'building' FOR UPDATE"
+                    ),
+                    {"generation_id": gen_id, "generation_schema": gen_schema},
+                )
+            ).scalar_one_or_none()
+            if locked is None:
+                return
+            is_referenced = bool(
+                (
+                    await cleanup_session.execute(
+                        text(
+                            f"SELECT EXISTS (SELECT 1 FROM {ptr_table} "
+                            "WHERE generation_id = :generation_id OR previous_generation_id = :generation_id)"
+                        ),
+                        {"generation_id": gen_id},
+                    )
+                ).scalar_one()
+            )
+            if is_referenced:
+                return
+            deleted = (
+                await cleanup_session.execute(
+                    text(
+                        f"DELETE FROM {gen_table} "
+                        "WHERE generation_id = :generation_id AND generation_schema = :generation_schema "
+                        "AND status = 'building' RETURNING generation_id"
+                    ),
+                    {"generation_id": gen_id, "generation_schema": gen_schema},
+                )
+            ).scalar_one_or_none()
+            if deleted is not None:
+                await cleanup_session.execute(text(f"DROP SCHEMA IF EXISTS {_quote(gen_schema)} CASCADE"))
+    except Exception:
+        logger.exception("Failed cleaning up candidate schema %s", gen_schema)
+
+
+async def _register_building_generation(
+    *,
+    cfg: BuildConfig,
+    prepared: _PreparedGenerationData,
+    gen_id: str,
+    gen_schema: str,
+) -> None:
+    """Insert building generation metadata and create the isolated candidate schema."""
+    async with db.transaction() as ddl_session:
+        await ddl_session.execute(
+            text(
+                f"""
+                INSERT INTO {_qualified(cfg.schema, GENERATION_TABLE)} (
+                    generation_id, generation_schema, binding_set_digest,
+                    model_version, anchor_catalog_version, anchor_year,
+                    rates_as_of, status
+                ) VALUES (
+                    :generation_id, :generation_schema, :binding_set_digest,
+                    :model_version, :anchor_catalog_version, :anchor_year,
+                    :rates_as_of, 'building'
+                )
+                """
+            ),
+            {
+                "generation_id": gen_id,
+                "generation_schema": gen_schema,
+                "binding_set_digest": prepared.selection.binding_set_digest,
+                "model_version": COMMERCIAL_MODEL_VERSION,
+                "anchor_catalog_version": ANCHOR_CATALOG_VERSION,
+                "anchor_year": prepared.anchor_year,
+                "rates_as_of": prepared.rates_as_of,
+            },
+        )
+        await _create_candidate_schema(ddl_session, gen_schema)
+
+
+async def _publish_prepared_generation(
+    prepared: _PreparedGenerationData,
+    *,
+    cfg: BuildConfig,
+    started_at: float,
+) -> GenerationBuildReceipt:
+    """Create isolated schema, COPY rows, validate, grant read-only access, and flip pointer."""
+    selection = prepared.selection
+    digest_seed = (
+        f"{selection.binding_set_digest}:{COMMERCIAL_MODEL_VERSION}:{ANCHOR_CATALOG_VERSION}:{uuid.uuid4().hex[:12]}"
+    )
+    gen_id = hashlib.sha256(digest_seed.encode("ascii")).hexdigest()[:32]
+    gen_schema = f"plan_cost_gen_{gen_id[:20]}"
+    if not _SAFE_GEN_SCHEMA_RE.fullmatch(gen_schema):
+        raise ValueError(f"Invalid generation schema: {gen_schema!r}")
+
+    has_registered = False
+    try:
+        await _register_building_generation(cfg=cfg, prepared=prepared, gen_id=gen_id, gen_schema=gen_schema)
+        has_registered = True
+        await _copy_and_validate_candidate(prepared, cfg=cfg, gen_schema=gen_schema)
+
+        elapsed = round(time.perf_counter() - started_at, 3)
+        ready_stats_dict = {
+            "benchmark_code_count": len(prepared.benchmark_records),
+            "eligible_benchmark_count": prepared.eligible_benchmark_count,
+            "provider_count": len(prepared.provider_records),
+            "valid_until": prepared.valid_until,
+            "build_seconds": elapsed,
+        }
+        await _upsert_pointer_with_retry(
+            schema=cfg.schema,
+            selection=selection,
+            generation_id=gen_id,
+            generation_schema=gen_schema,
+            mark_ready_stats=ready_stats_dict,
+        )
+        return GenerationBuildReceipt(
+            plan_release_id=selection.plan_release_id,
+            serving_revision_id=selection.serving_revision_id,
+            binding_set_digest=selection.binding_set_digest,
+            generation_id=gen_id,
+            generation_schema=gen_schema,
+            reused=False,
+            benchmark_code_count=len(prepared.benchmark_records),
+            eligible_benchmark_count=prepared.eligible_benchmark_count,
+            provider_count=len(prepared.provider_records),
+            build_seconds=elapsed,
+        )
+    except Exception:
+        if has_registered:
+            await _cleanup_failed_candidate(cfg.schema, gen_id, gen_schema)
+        raise
+
+
+async def _try_reuse_existing_generation(
+    read_session: Any,
+    *,
+    cfg: BuildConfig,
+    selection: PlanReleaseServingSelection,
+    anchor_year: int,
+    release_as_of: date,
+    effective_as_of: date,
+    started_at: float,
+) -> GenerationBuildReceipt | None:
+    reusable = await _find_reusable_generation(
+        read_session,
+        schema=cfg.schema,
+        binding_set_digest=selection.binding_set_digest,
+        anchor_year=anchor_year,
+        release_as_of=release_as_of,
+        effective_as_of=effective_as_of,
+    )
+    if reusable is None:
+        return None
+    gen_id, gen_schema = str(reusable["generation_id"]), str(reusable["generation_schema"])
+    await _upsert_pointer_with_retry(
+        schema=cfg.schema, selection=selection, generation_id=gen_id, generation_schema=gen_schema
+    )
+    return GenerationBuildReceipt(
+        plan_release_id=selection.plan_release_id,
+        serving_revision_id=selection.serving_revision_id,
+        binding_set_digest=selection.binding_set_digest,
+        generation_id=gen_id,
+        generation_schema=gen_schema,
+        reused=True,
+        benchmark_code_count=int(reusable["benchmark_code_count"]),
+        eligible_benchmark_count=int(reusable["eligible_benchmark_count"]),
+        provider_count=int(reusable["provider_count"]),
+        build_seconds=round(time.perf_counter() - started_at, 3),
+    )
+
+
+async def _has_healthy_incumbent_pointer(
+    session: Any,
+    schema: str,
+    serving_revision_id: str,
+    effective_as_of: date,
+) -> bool:
+    result = await session.execute(
+        text(
+            f"SELECT EXISTS (SELECT 1 FROM {_qualified(schema, POINTER_TABLE)} AS p "
+            f"JOIN {_qualified(schema, GENERATION_TABLE)} AS g ON g.generation_id = p.generation_id "
+            "WHERE p.serving_revision_id = :serving_revision_id AND g.status = 'ready' "
+            "AND g.eligible_benchmark_count > 0 AND (g.valid_until IS NULL OR g.valid_until >= :effective_as_of))"
+        ),
+        {"serving_revision_id": serving_revision_id, "effective_as_of": effective_as_of},
+    )
+    return bool(result.scalar_one())
+
+
+async def build_plan_cost_efficiency_generation(
+    plan_release_id: str,
+    *,
+    config: BuildConfig | None = None,
+    catalog: AnchorCatalog | None = None,
+) -> GenerationBuildReceipt:
+    """Build (or reuse by binding_set_digest + anchor_year + unexpired cutoff) an immutable generation."""
+    cfg = config or BuildConfig(schema=_default_schema())
+    started_at = time.perf_counter()
+
+    async with db.session() as read_session:
+        resolution = await resolve_plan_release_serving_resolution(read_session, plan_release_id, projection_only=False)
+        if resolution.state != PLAN_RELEASE_RESOLUTION_READY or resolution.selection is None:
+            raise ValueError(f"Plan release {plan_release_id!r} is not ready (state={resolution.state})")
+        selection = resolution.selection
+        active_catalog = catalog or await load_anchor_catalog(
+            read_session, schema=cfg.schema, max_anchor_codes=cfg.max_anchor_codes
+        )
+        release_as_of = release_month_as_of_date(selection.release_month, selection.serving_revision_published_at)
+        effective_as_of = effective_commercial_as_of_date(
+            selection.release_month,
+            selection.serving_revision_published_at,
+            reference_date=cfg.as_of_date,
+        )
+
+        if not cfg.force_rebuild:
+            reused = await _try_reuse_existing_generation(
+                read_session,
+                cfg=cfg,
+                selection=selection,
+                anchor_year=active_catalog.anchor_year,
+                release_as_of=release_as_of,
+                effective_as_of=effective_as_of,
+                started_at=started_at,
+            )
+            if reused is not None:
+                return reused
+
+        prepared = await _prepare_generation_data(
+            read_session, selection=selection, cfg=cfg, catalog=active_catalog, rates_as_of=effective_as_of
+        )
+        if prepared.eligible_benchmark_count == 0 and await _has_healthy_incumbent_pointer(
+            read_session, cfg.schema, selection.serving_revision_id, effective_as_of
+        ):
+            raise ValueError(
+                f"Refusing to replace healthy incumbent generation for {selection.serving_revision_id!r} "
+                "with 0 eligible commercial benchmarks"
+            )
+    return await _publish_prepared_generation(prepared, cfg=cfg, started_at=started_at)
+
+
+async def build_all_current_releases(
+    *,
+    config: BuildConfig | None = None,
+    limit: int | None = None,
+) -> list[GenerationBuildReceipt]:
+    """Build or reuse commercial cost generations for current published plan releases."""
+    cfg = config or BuildConfig(schema=_default_schema())
+    async with db.session() as session:
+        catalog = await load_anchor_catalog(
+            session,
+            schema=cfg.schema,
+            max_anchor_codes=cfg.max_anchor_codes,
+        )
+        limit_sql = "LIMIT :limit" if limit is not None else ""
+        params = {"limit": int(limit)} if limit is not None else {}
+        rel_rows = (
+            (
+                await session.execute(
+                    text(
+                        f"""
+                    SELECT DISTINCT plan_release_id
+                    FROM {_qualified(cfg.schema, "plan_release_serving_revision")}
+                    WHERE is_current = true AND release_status = 'published'
+                    ORDER BY plan_release_id
+                    {limit_sql}
+                    """
+                    ),
+                    params,
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    receipts: list[GenerationBuildReceipt] = []
+    for rel_id in rel_rows:
+        receipt = await build_plan_cost_efficiency_generation(str(rel_id), config=cfg, catalog=catalog)
+        receipts.append(receipt)
+    return receipts
+
+
+async def _cli_main(args: argparse.Namespace) -> None:
+    await db.connect()
+    try:
+        cfg = BuildConfig(
+            schema=args.schema or _default_schema(),
+            max_anchor_codes=args.max_anchor_codes,
+            force_rebuild=args.force,
+        )
+        if args.plan_release_id:
+            receipt = await build_plan_cost_efficiency_generation(args.plan_release_id, config=cfg)
+            print(receipt)
+        else:
+            receipts = await build_all_current_releases(config=cfg, limit=args.limit)
+            print(f"Built/reused {len(receipts)} plan cost generations")
+    finally:
+        await db.disconnect()
+
+
+def main() -> None:
+    """CLI entrypoint for building commercial PTG cost-efficiency generations."""
+    parser = argparse.ArgumentParser(description="Build commercial PTG cost-efficiency generations.")
+    parser.add_argument("--plan-release-id", type=str, default=None)
+    parser.add_argument("--all-current", action="store_true")
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--max-anchor-codes", type=int, default=DEFAULT_MAX_ANCHOR_CODES)
+    parser.add_argument("--schema", type=str, default=None)
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+    if not args.plan_release_id and not args.all_current:
+        parser.error("Specify either --plan-release-id or --all-current")
+    asyncio.run(_cli_main(args))
+
+
+if __name__ == "__main__":
+    main()

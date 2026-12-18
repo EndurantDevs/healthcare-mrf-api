@@ -1,0 +1,929 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Unit and integration tests for Phase 2 commercial group-plan PTG cost efficiency."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+import pytest
+import sanic
+
+from api import provider_quality_commercial as commercial_api
+from api.plan_release_serving import PlanReleaseServingSelection, PlanReleaseSnapshotBinding
+from api.plan_release_serving_resolution import (
+    PLAN_RELEASE_RESOLUTION_NOT_FOUND,
+    PLAN_RELEASE_RESOLUTION_READY,
+    PLAN_RELEASE_RESOLUTION_UNAVAILABLE,
+    PlanReleaseServingResolution,
+)
+from process.plan_cost_efficiency_build import (
+    AnchorCatalog,
+    _assemble_provider_records,
+    _build_benchmarks,
+    _cleanup_failed_candidate,
+    _HydrationAccumulator,
+)
+from process.provider_quality_parts.commercial_cost_scoring import (
+    CONFIDENCE_CAP_ONE_CODE,
+    CONFIDENCE_CAP_TWO_CODES,
+    MIN_PEER_N,
+    aggregate_commercial_basket,
+    canonical_cpt_hcpcs_system,
+    cap_normalized_weights,
+    compute_commercial_cost_efficiency,
+    compute_distinct_npi_median,
+    parse_comparable_commercial_atom,
+    parse_iso_date,
+    release_month_as_of_date,
+    resolve_canonical_billing_class,
+    select_benchmark_stratum,
+)
+from process.provider_quality_parts.scoring_math import cost_level_from_rr, logistic_score_from_rr
+
+_SYNTHETIC_RELEASE_ID = "hprelease_01ABCDEFGHJKMNPQRSTVWXYZ01"
+_SYNTHETIC_SERVING_ID = "hpserve_01ABCDEFGHJKMNPQRSTVWXYZ01"
+_SYNTHETIC_PLAN_ID = "hpplan_01ABCDEFGHJKMNPQRSTVWXYZ01"
+_SYNTHETIC_VERSION_ID = "hpversion_01ABCDEFGHJKMNPQRSTVWXYZ01"
+_SYNTHETIC_SNAPSHOT_ID = "ptg2:202609:000000000001"
+
+
+def _make_selection(
+    release_id: str = _SYNTHETIC_RELEASE_ID,
+    serving_rev: str = _SYNTHETIC_SERVING_ID,
+    digest: str = "a" * 64,
+) -> PlanReleaseServingSelection:
+    return PlanReleaseServingSelection(
+        serving_revision_id=serving_rev,
+        plan_release_id=release_id,
+        healthporta_plan_id=_SYNTHETIC_PLAN_ID,
+        plan_version_id=_SYNTHETIC_VERSION_ID,
+        release_month="2026-09",
+        release_status="published",
+        binding_set_digest=digest,
+        bindings=(
+            PlanReleaseSnapshotBinding(
+                binding_ordinal=0,
+                snapshot_id=_SYNTHETIC_SNAPSHOT_ID,
+                source_key="synthetic_payer",
+                plan_id="100000001",
+                plan_market_type="group",
+                role="in_network",
+                required=True,
+            ),
+        ),
+    )
+
+
+class _FakeResult:
+    def __init__(self, rows: list[dict] | None = None, scalar_val=None):
+        self._rows = rows or []
+        self._scalar = scalar_val
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return list(self._rows)
+
+    def one_or_none(self):
+        return self._rows[0] if self._rows else None
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def scalar_one_or_none(self):
+        return self._scalar
+
+    def scalar(self):
+        return self._scalar
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _NestedCtx:
+    def __init__(self, session: _StubSession | None = None):
+        self._session = session
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if self._session is not None:
+            if exc_type is not None:
+                self._session.nested_rollbacks += 1
+            else:
+                self._session.nested_commits += 1
+        return False
+
+
+class _StubSession:
+    def __init__(self, handler):
+        self._handler = handler
+        self.calls: list[str] = []
+        self.nested_commits = 0
+        self.nested_rollbacks = 0
+
+    def begin_nested(self):
+        return _NestedCtx(self)
+
+    async def execute(self, stmt, params=None):
+        sql = str(stmt)
+        self.calls.append(sql)
+        return self._handler(sql, params or {})
+
+
+def test_parse_comparable_commercial_atom_filters_strictly():
+    as_of = date(2026, 9, 1)
+    valid_atom_map = {
+        "negotiated_rate": "123.45",
+        "negotiated_type": "negotiated",
+        "billing_class": "professional",
+        "billing_code_modifier": [],
+        "setting": "outpatient",
+        "expiration_date": "9999-12-31",
+    }
+    parsed = parse_comparable_commercial_atom(valid_atom_map, arrangement="FFS", rates_as_of=as_of)
+    assert parsed is not None
+    assert parsed.rate_cents == 12345
+    assert parsed.billing_class == "professional"
+    assert parsed.negotiated_type == "negotiated"
+
+    # Reject non-FFS, non-comparable types, modifiers, inpatient, expired, and sentinel overflows.
+    assert parse_comparable_commercial_atom(valid_atom_map, arrangement="bundle", rates_as_of=as_of) is None
+    for bad_patch in (
+        {"negotiated_type": "percentage"},
+        {"negotiated_type": "derived"},
+        {"negotiated_type": "per diem"},
+        {"billing_code_modifier": ["26"]},
+        {"billing_code_modifier": "TC"},
+        {"setting": "inpatient"},
+        {"expiration_date": "2026-08-31"},
+        {"expiration_date": ""},
+        {"negotiated_rate": "0"},
+        {"negotiated_rate": "-10"},
+        {"negotiated_rate": "99999999.99"},
+    ):
+        mutated_atom_map = {**valid_atom_map, **bad_patch}
+        assert parse_comparable_commercial_atom(mutated_atom_map, arrangement="FFS", rates_as_of=as_of) is None
+
+
+def test_release_month_as_of_date_is_deterministic():
+    assert release_month_as_of_date("2026-09") == date(2026, 9, 1)
+    assert release_month_as_of_date(None, "2026-10-15T00:00:00Z") == date(2026, 10, 15)
+    assert parse_iso_date("2026-09-01garbage") is None
+    with pytest.raises(ValueError, match="rates_as_of"):
+        release_month_as_of_date(None, None)
+
+
+def test_weight_cap_distinct_median_and_pos_comparability():
+    """Water-filling weight cap, distinct per-NPI medians, and professional POS separation hold."""
+    capped = cap_normalized_weights([980.0, 19.0, 1.0])
+    assert capped == pytest.approx([0.4, 0.4, 0.2], abs=1e-9)
+
+    assert compute_distinct_npi_median([10_000, 10_000, 20_000, 999_999_999], billing_class="professional") == 15_000
+    assert canonical_cpt_hcpcs_system("99213", "HCPCS") == "CPT"
+    assert canonical_cpt_hcpcs_system("G0438", "CPT") == "HCPCS"
+
+    as_of = date(2026, 9, 1)
+    base_atom_map = {
+        "negotiated_rate": "100.00",
+        "negotiated_type": "negotiated",
+        "billing_class": "professional",
+        "billing_code_modifier": [],
+        "setting": "both",
+        "expiration_date": "9999-12-31",
+    }
+    office_atom = parse_comparable_commercial_atom(
+        {**base_atom_map, "service_code": ["11", "22"]}, arrangement="ffs", rates_as_of=as_of
+    )
+    fac_atom = parse_comparable_commercial_atom(
+        {**base_atom_map, "service_code": ["22"]}, arrangement="ffs", rates_as_of=as_of
+    )
+    ed_atom = parse_comparable_commercial_atom(
+        {**base_atom_map, "service_code": ["23"]}, arrangement="ffs", rates_as_of=as_of
+    )
+    inp_atom = parse_comparable_commercial_atom(
+        {**base_atom_map, "service_code": ["21", "31"]}, arrangement="ffs", rates_as_of=as_of
+    )
+    assert office_atom is not None and office_atom.pos_context == "office"
+    assert fac_atom is not None and fac_atom.pos_context == "facility_outpatient"
+    assert ed_atom is None and inp_atom is None
+
+
+def test_select_benchmark_stratum_never_pools_negotiated_and_fee_schedule():
+    # 35 negotiated NPIs around $100 and 50 fee-schedule NPIs around $300: must pick pure negotiated.
+    neg_map = {1000 + i: 10_000 + i * 10 for i in range(35)}
+    fs_map = {2000 + i: 30_000 for i in range(50)}
+    stratum = select_benchmark_stratum(
+        code_system="CPT",
+        code="99213",
+        billing_class="professional",
+        npi_medians_by_type={"negotiated": neg_map, "fee schedule": fs_map},
+        provider_sets_by_type={"negotiated": 4, "fee schedule": 2},
+        medicare_ref_cents=6_000,
+    )
+    assert stratum is not None
+    assert stratum.negotiated_type_used == "negotiated"
+    assert stratum.is_eligible is True
+    assert stratum.peer_n == 35
+    assert 10_000 <= stratum.p50_cents <= 10_400
+
+    # If negotiated < 30 and fee schedule >= 30: must pick pure fee schedule (zero pooling).
+    small_neg_map = {1000 + i: 10_000 for i in range(10)}
+    stratum_fs = select_benchmark_stratum(
+        code_system="CPT",
+        code="99213",
+        billing_class="professional",
+        npi_medians_by_type={"negotiated": small_neg_map, "fee schedule": fs_map},
+        provider_sets_by_type={"negotiated": 1, "fee schedule": 3},
+        medicare_ref_cents=6_000,
+    )
+    assert stratum_fs is not None
+    assert stratum_fs.negotiated_type_used == "fee schedule"
+    assert stratum_fs.is_eligible is True
+    assert stratum_fs.peer_n == 50
+
+    # If both < 30: preserve stratum with is_eligible=False for insufficient_comparators distinction.
+    tiny = select_benchmark_stratum(
+        code_system="CPT",
+        code="99213",
+        billing_class="professional",
+        npi_medians_by_type={"negotiated": small_neg_map},
+        provider_sets_by_type={"negotiated": 1},
+        medicare_ref_cents=6_000,
+    )
+    assert tiny is not None
+    assert tiny.is_eligible is False
+    assert tiny.peer_n == 10
+
+
+def test_institutional_two_pass_corridor_preserves_high_hopd_rates():
+    # CPT 45378 colonoscopy PFS ~$186, HOPD facility fees legitimately $2,500-$4,500 (13x-24x PFS!).
+    # Plus bogus $20 and $400,000 outliers that Pass 2 [0.2*m0, 5*m0] must trim.
+    inst_map = {3000 + i: 300_000 + (i - 17) * 5_000 for i in range(35)}
+    inst_map[9991] = 2_000  # $20 bogus
+    inst_map[9992] = 40_000_000  # $400k bogus
+    stratum = select_benchmark_stratum(
+        code_system="CPT",
+        code="45378",
+        billing_class="institutional",
+        npi_medians_by_type={"negotiated": inst_map},
+        provider_sets_by_type={"negotiated": 12},
+        medicare_ref_cents=18_600,
+    )
+    assert stratum is not None
+    assert stratum.is_eligible is True
+    assert stratum.peer_n == 35
+    assert 9991 not in stratum.npi_rate_cents
+    assert 9992 not in stratum.npi_rate_cents
+    assert stratum.p50_cents == 300_000
+
+
+def test_resolve_canonical_billing_class_enforces_nppes_first_policy():
+    assert (
+        resolve_canonical_billing_class(
+            entity_type_code=1,
+            provider_class="clinician",
+            has_care_compare=False,
+            available_classes=("professional", "institutional"),
+        )
+        == "professional"
+    )
+    assert (
+        resolve_canonical_billing_class(
+            entity_type_code=1,
+            provider_class="clinician",
+            has_care_compare=False,
+            available_classes=("institutional",),
+        )
+        is None
+    )
+    # Type-2 hospital/facility NEVER falls back to professional clinic rows.
+    assert (
+        resolve_canonical_billing_class(
+            entity_type_code=2,
+            provider_class="facility",
+            has_care_compare=True,
+            available_classes=("professional",),
+        )
+        is None
+    )
+    assert (
+        resolve_canonical_billing_class(
+            entity_type_code=2,
+            provider_class="facility",
+            has_care_compare=True,
+            available_classes=("professional", "institutional"),
+        )
+        == "institutional"
+    )
+    # Non-facility Type-2 physician group prefers professional.
+    assert (
+        resolve_canonical_billing_class(
+            entity_type_code=2,
+            provider_class="organization",
+            has_care_compare=False,
+            available_classes=("professional", "institutional"),
+        )
+        == "professional"
+    )
+    # Unknown entity_type_code fails closed for non-clinicians.
+    assert (
+        resolve_canonical_billing_class(
+            entity_type_code=None,
+            provider_class=None,
+            has_care_compare=False,
+            available_classes=("professional", "institutional"),
+        )
+        is None
+    )
+
+
+def test_commercial_scoring_matches_phase1_logistic_kernel_and_caps():
+    medicare_ce_dict = {
+        "model_version": "v3.2",
+        "source": "medicare_claims",
+        "score_0_100": 52.0,
+        "cost_level": "$$$",
+        "risk_ratio_point": 0.98,
+        "confidence_0_100": 80.0,
+        "medicare_baseline": {
+            "source": "medicare_claims",
+            "score_0_100": 52.0,
+            "cost_level": "$$$",
+            "risk_ratio_point": 0.98,
+            "confidence_0_100": 80.0,
+        },
+    }
+    # 1-code basket at exact 0.75x peer median -> exact Phase 1 K=3.75 score and cap <= 40.
+    one_code = aggregate_commercial_basket(
+        [(7_500, 10_000, 1.0, 250)],
+        basket_kind="requested",
+        billing_class="professional",
+        codes_considered=1,
+    )
+    assert one_code is not None
+    scored_one = compute_commercial_cost_efficiency(
+        one_code,
+        release_month="2026-09",
+        medicare_cost_efficiency=medicare_ce_dict,
+    )
+    assert scored_one["source"] == "commercial_ptg"
+    assert scored_one["benchmark_method"] == "same_plan_peer_median"
+    assert scored_one["score_0_100"] == logistic_score_from_rr(0.75)
+    assert scored_one["cost_level"] == cost_level_from_rr(0.75) == "$"
+    assert scored_one["confidence_0_100"] <= CONFIDENCE_CAP_ONE_CODE
+    assert scored_one["plan"]["status"] == "scored"
+    assert scored_one["plan"]["basket_kind"] == "requested"
+    assert scored_one["medicare_baseline"] == medicare_ce_dict["medicare_baseline"]
+    assert "limited_commercial_code_basket" in scored_one["reasons"]
+
+    # 2-code basket capped <= 55.
+    two_code = aggregate_commercial_basket(
+        [(12_000, 10_000, 1.0, 300), (12_000, 10_000, 1.0, 300)],
+        basket_kind="provider_claims",
+        billing_class="professional",
+        codes_considered=4,
+    )
+    assert two_code is not None
+    scored_two = compute_commercial_cost_efficiency(
+        two_code,
+        release_month="2026-09",
+        medicare_cost_efficiency=medicare_ce_dict,
+    )
+    assert scored_two["confidence_0_100"] <= CONFIDENCE_CAP_TWO_CODES
+    assert scored_two["cost_level"] == "$$$$"
+
+
+def test_validate_score_plan_release_args_rejects_conflicts_and_code_overflow():
+    rel = _SYNTHETIC_RELEASE_ID
+    assert commercial_api.validate_score_plan_release_args({}) is None
+    assert commercial_api.validate_score_plan_release_args({"plan_release_id": rel}) == rel
+    with pytest.raises(sanic.exceptions.InvalidUsage):
+        commercial_api.validate_score_plan_release_args({"plan_release_id": "bad_id"})
+    for conflicting in ("snapshot_id", "source_key", "plan_id", "market_type", "plan_market_type"):
+        with pytest.raises(sanic.exceptions.InvalidUsage):
+            commercial_api.validate_score_plan_release_args({"plan_release_id": rel, conflicting: "x"})
+    with pytest.raises(sanic.exceptions.InvalidUsage):
+        commercial_api.normalize_requested_commercial_codes([f"99{i:03d}" for i in range(40)])
+
+
+_COMMERCIAL_BENCHMARK_ROWS = [
+    {
+        "code_index": 0,
+        "code_system": "CPT",
+        "code": "99213",
+        "billing_class": "professional",
+        "is_eligible": True,
+        "peer_n": 240,
+        "p50": Decimal("100.00"),
+    },
+    {
+        "code_index": 1,
+        "code_system": "CPT",
+        "code": "99214",
+        "billing_class": "professional",
+        "is_eligible": False,
+        "peer_n": 12,
+        "p50": Decimal("150.00"),
+    },
+]
+_COMMERCIAL_PROVIDER_ROWS = [
+    {
+        "npi": 1234567890,
+        "billing_class": "professional",
+        "basket_kind": "provider_claims",
+        "log_rr": -0.25,
+        "log_rr_mad": 0.05,
+        "effective_code_n": 8.0,
+        "weight_coverage": 0.85,
+        "codes_considered": 10,
+        "codes_matched": 8,
+        "min_peer_n": 240,
+        "code_indices": [0, 1],
+        "rate_cents": [8_000, 14_000],
+    }
+]
+
+
+def _make_commercial_stub_session(
+    selection: PlanReleaseServingSelection,
+    *,
+    valid_until: date | None = date(2099, 12, 31),
+) -> _StubSession:
+    """Build a stub SQL session serving pointer, benchmark, provider, and NPPES rows."""
+    pointer_rows = [
+        {
+            "generation_id": "gen_test_001",
+            "generation_schema": "plan_cost_gen_0123456789abcdef0123",
+            "binding_set_digest": selection.binding_set_digest,
+            "anchor_year": 2024,
+            "rates_as_of": date(2026, 9, 1),
+            "valid_until": valid_until,
+        }
+    ]
+
+    def _db_handler(sql: str, _params: dict):
+        if "current_setting('statement_timeout')" in sql:
+            return _FakeResult(scalar_val="30s")
+        if "plan_cost_efficiency_pointer" in sql:
+            return _FakeResult(pointer_rows)
+        if '."benchmark"' in sql:
+            return _FakeResult(_COMMERCIAL_BENCHMARK_ROWS)
+        if '."provider"' in sql:
+            return _FakeResult(_COMMERCIAL_PROVIDER_ROWS)
+        if '."npi"' in sql:
+            return _FakeResult(scalar_val=1)
+        if "code_crosswalk" in sql and "from_system" in sql and "to_system" in sql:
+            return _FakeResult([{"source_code": "HP99213", "target_system": "CPT", "target_code": "99213"}])
+        return _FakeResult()
+
+    return _StubSession(_db_handler)
+
+
+def _make_base_score_payload() -> dict:
+    zip_ce_dict = {
+        "model_version": "v3.2",
+        "source": "medicare_claims",
+        "score_0_100": 48.0,
+        "cost_level": "$$$",
+        "risk_ratio_point": 1.02,
+        "confidence_0_100": 70.0,
+        "medicare_baseline": {
+            "source": "medicare_claims",
+            "score_0_100": 48.0,
+            "cost_level": "$$$",
+            "risk_ratio_point": 1.02,
+            "confidence_0_100": 70.0,
+        },
+        "reasons": [],
+    }
+    nat_ce_dict = {
+        "model_version": "v3.2",
+        "source": "medicare_claims",
+        "score_0_100": 60.0,
+        "cost_level": "$$",
+        "risk_ratio_point": 0.90,
+        "confidence_0_100": 85.0,
+        "medicare_baseline": {
+            "source": "medicare_claims",
+            "score_0_100": 60.0,
+            "cost_level": "$$",
+            "risk_ratio_point": 0.90,
+            "confidence_0_100": 85.0,
+        },
+        "reasons": [],
+    }
+    return {
+        "npi": 1234567890,
+        "provider_class": "clinician",
+        "score_0_100": 71.0,
+        "estimated_cost_level": "$$$",
+        "cost_source": "medicare_claims",
+        "clinical_quality": {"source": "clinician", "score_0_100": 76.0, "tier": "high"},
+        "cost_efficiency": dict(zip_ce_dict),
+        "scores_by_benchmark_mode": {
+            "zip": {"cost_efficiency": dict(zip_ce_dict)},
+            "state": None,
+            "national": {"cost_efficiency": dict(nat_ce_dict)},
+        },
+        "variants_by_benchmark_mode": {
+            "zip": [{"cost_efficiency": dict(zip_ce_dict)}],
+            "state": [],
+            "national": [],
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_apply_commercial_overlay_default_and_requested_baskets(monkeypatch):
+    """Default anchor basket and requested-code overlay preserve baselines and reuse cached benchmarks."""
+    commercial_api.clear_benchmark_cache()
+    selection = _make_selection()
+
+    async def _ready_res(*_args, **_kwargs):
+        return PlanReleaseServingResolution(state=PLAN_RELEASE_RESOLUTION_READY, selection=selection)
+
+    monkeypatch.setattr(commercial_api, "resolve_plan_release_serving_resolution", _ready_res)
+    session = _make_commercial_stub_session(selection)
+
+    res_default = await commercial_api.apply_commercial_cost_overlay(
+        session,
+        _make_base_score_payload(),
+        request=commercial_api.CommercialOverlayRequest(
+            npi=1234567890,
+            plan_release_id=selection.plan_release_id,
+            requested_procedure_codes=(),
+            schema="mrf",
+        ),
+    )
+    assert res_default["resolved"] is True
+    assert res_default["plan_release_id"] == selection.plan_release_id
+    assert res_default["serving_revision_id"] == selection.serving_revision_id
+    assert res_default["estimated_cost_level"] == "$$$"
+    assert res_default["clinical_quality"]["score_0_100"] == 76.0
+    assert res_default["cost_efficiency"]["source"] == "commercial_ptg"
+    assert res_default["cost_efficiency"]["plan"]["status"] == "scored"
+    assert res_default["cost_efficiency"]["plan"]["basket_kind"] == "provider_claims"
+    assert res_default["cost_efficiency"]["medicare_baseline"]["score_0_100"] == 48.0
+    assert res_default["scores_by_benchmark_mode"]["national"]["cost_efficiency"]["source"] == "commercial_ptg"
+    assert (
+        res_default["scores_by_benchmark_mode"]["national"]["cost_efficiency"]["medicare_baseline"]["score_0_100"]
+        == 60.0
+    )
+    assert res_default["variants_by_benchmark_mode"]["zip"][0]["cost_efficiency"]["source"] == "commercial_ptg"
+    # Default anchor basket skips benchmark table lookup completely and restores statement_timeout.
+    assert sum(1 for sql_call in session.calls if '."benchmark"' in sql_call) == 0
+    assert any("prev_timeout" in sql_call for sql_call in session.calls)
+
+
+@pytest.mark.asyncio
+async def test_apply_commercial_overlay_requested_code_uses_benchmark_cache(monkeypatch):
+    """Explicit requested-code overlay loads benchmarks once and serves subsequent hits from cache."""
+    commercial_api.clear_benchmark_cache()
+    selection = _make_selection()
+
+    async def _ready_res(*_args, **_kwargs):
+        return PlanReleaseServingResolution(state=PLAN_RELEASE_RESOLUTION_READY, selection=selection)
+
+    monkeypatch.setattr(commercial_api, "resolve_plan_release_serving_resolution", _ready_res)
+    session = _make_commercial_stub_session(selection)
+    req = commercial_api.CommercialOverlayRequest(
+        npi=1234567890,
+        plan_release_id=selection.plan_release_id,
+        requested_procedure_codes=(("CPT", "99213"),),
+        schema="mrf",
+    )
+    res_req = await commercial_api.apply_commercial_cost_overlay(session, _make_base_score_payload(), request=req)
+    assert sum(1 for sql_call in session.calls if '."benchmark"' in sql_call) == 1
+    assert res_req["cost_efficiency"]["source"] == "commercial_ptg"
+    assert res_req["cost_efficiency"]["plan"]["basket_kind"] == "requested"
+    assert res_req["cost_efficiency"]["risk_ratio_point"] == pytest.approx(0.80, abs=1e-4)
+
+    await commercial_api.apply_commercial_cost_overlay(session, _make_base_score_payload(), request=req)
+    assert sum(1 for sql_call in session.calls if '."benchmark"' in sql_call) == 1
+
+
+@pytest.mark.asyncio
+async def test_apply_commercial_overlay_insufficient_and_missing_codes(monkeypatch):
+    """Ineligible and absent requested codes fall back cleanly to Medicare baseline."""
+    commercial_api.clear_benchmark_cache()
+    selection = _make_selection()
+
+    async def _ready_res(*_args, **_kwargs):
+        return PlanReleaseServingResolution(state=PLAN_RELEASE_RESOLUTION_READY, selection=selection)
+
+    monkeypatch.setattr(commercial_api, "resolve_plan_release_serving_resolution", _ready_res)
+    session = _make_commercial_stub_session(selection)
+
+    res_insuff = await commercial_api.apply_commercial_cost_overlay(
+        session,
+        _make_base_score_payload(),
+        request=commercial_api.CommercialOverlayRequest(
+            npi=1234567890,
+            plan_release_id=selection.plan_release_id,
+            requested_procedure_codes=("99214",),
+            schema="mrf",
+        ),
+    )
+    assert res_insuff["cost_efficiency"]["source"] == "medicare_claims"
+    assert res_insuff["cost_efficiency"]["plan"]["status"] == "insufficient_comparators"
+
+    res_missing = await commercial_api.apply_commercial_cost_overlay(
+        session,
+        _make_base_score_payload(),
+        request=commercial_api.CommercialOverlayRequest(
+            npi=1234567890,
+            plan_release_id=selection.plan_release_id,
+            requested_procedure_codes=("99999",),
+            schema="mrf",
+        ),
+    )
+    assert res_missing["cost_efficiency"]["source"] == "medicare_claims"
+    assert res_missing["cost_efficiency"]["plan"]["status"] == "no_requested_code_match"
+    assert "requested_codes_not_in_commercial_catalog" in res_missing["cost_efficiency"]["reasons"]
+
+
+@pytest.mark.asyncio
+async def test_apply_commercial_overlay_release_errors(monkeypatch):
+    """Missing and unavailable plan releases fail closed with 404 and 503."""
+    commercial_api.clear_benchmark_cache()
+    selection = _make_selection()
+
+    async def _not_found(*_args, **_kwargs):
+        return PlanReleaseServingResolution(state=PLAN_RELEASE_RESOLUTION_NOT_FOUND, selection=None)
+
+    monkeypatch.setattr(commercial_api, "resolve_plan_release_serving_resolution", _not_found)
+    with pytest.raises(sanic.exceptions.NotFound):
+        await commercial_api.apply_commercial_cost_overlay(
+            _StubSession(lambda *_: _FakeResult()),
+            {"cost_efficiency": None},
+            request=commercial_api.CommercialOverlayRequest(
+                npi=1, plan_release_id=selection.plan_release_id, requested_procedure_codes=(), schema="mrf"
+            ),
+        )
+
+    async def _unavail(*_args, **_kwargs):
+        return PlanReleaseServingResolution(state=PLAN_RELEASE_RESOLUTION_UNAVAILABLE, selection=None)
+
+    monkeypatch.setattr(commercial_api, "resolve_plan_release_serving_resolution", _unavail)
+    with pytest.raises(sanic.exceptions.ServiceUnavailable):
+        await commercial_api.apply_commercial_cost_overlay(
+            _StubSession(lambda *_: _FakeResult()),
+            {"cost_efficiency": None},
+            request=commercial_api.CommercialOverlayRequest(
+                npi=1, plan_release_id=selection.plan_release_id, requested_procedure_codes=(), schema="mrf"
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_apply_commercial_overlay_statement_timeout_falls_back(monkeypatch):
+    """PostgreSQL 57014 statement_timeout degrades gracefully to Medicare baseline with timeout status."""
+    commercial_api.clear_benchmark_cache()
+    selection = _make_selection()
+
+    async def _ready(*_args, **_kwargs):
+        return PlanReleaseServingResolution(state=PLAN_RELEASE_RESOLUTION_READY, selection=selection)
+
+    monkeypatch.setattr(commercial_api, "resolve_plan_release_serving_resolution", _ready)
+
+    class _TimeoutErr(RuntimeError):
+        pgcode = "57014"
+
+    def _raise_timeout(sql: str, _params: dict):
+        if "plan_cost_efficiency_pointer" in sql:
+            raise _TimeoutErr("canceling statement due to statement timeout")
+        return _FakeResult()
+
+    out = await commercial_api.apply_commercial_cost_overlay(
+        _StubSession(_raise_timeout),
+        {
+            "cost_efficiency": {
+                "model_version": "v3.2",
+                "source": "medicare_claims",
+                "score_0_100": 55.0,
+                "cost_level": "$$$",
+                "reasons": [],
+            }
+        },
+        request=commercial_api.CommercialOverlayRequest(
+            npi=1234567890,
+            plan_release_id=selection.plan_release_id,
+            requested_procedure_codes=(),
+            schema="mrf",
+        ),
+    )
+    assert out["cost_efficiency"]["source"] == "medicare_claims"
+    assert out["cost_efficiency"]["plan"]["status"] == "timeout"
+
+
+def test_offline_builder_assembly_builds_dense_indices_and_baskets():
+    """Offline builder assembles dense code indices, enforces truncation, and filters default baskets."""
+    acc = _HydrationAccumulator(rates_by_key={}, psets_by_key={})
+    for code in ("99213", "99214", "99215"):
+        key = ("CPT", code, "professional", "negotiated", "office")
+        acc.rates_by_key[key] = {1000000000 + i: [10_000 + i * 50] for i in range(MIN_PEER_N + 5)}
+        acc.psets_by_key[key] = {(0, f"ps_{code}")}
+    # Add a truncated code stratum that must be marked ineligible even with >= 30 peers.
+    trunc_key = ("CPT", "99212", "professional", "negotiated", "office")
+    acc.rates_by_key[trunc_key] = {1000000000 + i: [8_000 + i * 10] for i in range(MIN_PEER_N + 5)}
+    acc.psets_by_key[trunc_key] = {(0, "ps_99212")}
+    assert acc.truncated_keys is not None
+    acc.truncated_keys.add(("CPT", "99212", "professional"))
+
+    catalog = AnchorCatalog(
+        anchor_year=2024,
+        anchor_codes=("99212", "99213", "99214", "99215"),
+        medicare_ref_cents={"99212": 4_500, "99213": 6_000, "99214": 8_500, "99215": 11_000},
+        national_spend={"99212": 1e9, "99213": 5e9, "99214": 7e9, "99215": 2e9},
+        specialty_top12={"internal_medicine": (("99213", 100.0), ("99214", 200.0), ("99215", 50.0))},
+        global_core_top12=(("99214", 7e9), ("99213", 5e9)),
+    )
+    strata, provider_rates, _valid_until = _build_benchmarks(acc, catalog)
+    assert len(strata) == 4
+    by_code = {stratum.code: stratum for _, stratum in strata}
+    assert by_code["99212"].is_eligible is False
+    assert by_code["99213"].is_eligible is True
+    provider_rows = _assemble_provider_records(
+        strata=strata,
+        provider_rates=provider_rates,
+        specialty_by_npi={1000000000: "internal_medicine"},
+        claims_top12_by_npi={1000000000: [("99213", 500.0), ("99214", 800.0), ("99215", 200.0)]},
+        catalog=catalog,
+    )
+    assert len(provider_rows) == MIN_PEER_N + 5
+    first_row = provider_rows[0]
+    assert first_row[0] == 1000000000
+    assert first_row[1] == "professional"
+    assert first_row[2] == "provider_claims"
+    assert first_row[8] == 3  # codes_matched (truncated 99212 excluded)
+    assert first_row[10] == [0, 1, 2, 3]
+    assert len(first_row[11]) == 4
+
+
+@pytest.mark.asyncio
+async def test_resolve_commercial_requested_codes_respects_code_system_and_crosswalk():
+    """HP_PROCEDURE_CODE maps via code_crosswalk from_*/to_* columns while non-CPT systems stay isolated."""
+    session = _make_commercial_stub_session(_make_selection())
+    resolved_hp = await commercial_api.resolve_commercial_requested_codes(session, ["HP99213"], "HP_PROCEDURE_CODE")
+    assert resolved_hp == (("CPT", "99213"),)
+    xwalk_sqls = [sql for sql in session.calls if "code_crosswalk" in sql]
+    assert len(xwalk_sqls) == 1
+    assert "from_system" in xwalk_sqls[0] and "to_system" in xwalk_sqls[0]
+    assert "claims_code_crosswalk" not in xwalk_sqls[0]
+    resolved_drg = await commercial_api.resolve_commercial_requested_codes(session, ["470"], "MS-DRG")
+    assert resolved_drg == (("MS-DRG", "470"),)
+
+
+@pytest.mark.asyncio
+async def test_exec_optional_savepoint_rollback_and_errors():
+    """_exec_optional rolls back nested savepoint for 42P01/42703/3F000 and re-raises unexpected errors."""
+    from sqlalchemy import text
+
+    class _PgErr(RuntimeError):
+        def __init__(self, pgcode: str, msg: str):
+            super().__init__(msg)
+            self.pgcode = pgcode
+
+    for pgcode in ("42P01", "42703", "3F000"):
+        missing_session = _StubSession(lambda *_args, _code=pgcode: (_ for _ in ()).throw(_PgErr(_code, "missing")))
+        out = await commercial_api._exec_optional(missing_session, text("SELECT 1"))
+        assert out is None
+        assert missing_session.nested_rollbacks == 1
+        assert missing_session.nested_commits == 0
+
+    perm_session = _StubSession(lambda *_args: (_ for _ in ()).throw(_PgErr("42501", "permission denied")))
+    with pytest.raises(_PgErr, match="permission denied"):
+        await commercial_api._exec_optional(perm_session, text("SELECT 1"))
+    assert perm_session.nested_rollbacks == 1
+    assert perm_session.nested_commits == 0
+
+
+@pytest.mark.asyncio
+async def test_commercial_generation_expiry_serving_and_reuse(monkeypatch):
+    """Expired generations are rejected on serving dates past valid_until and skipped by builder reuse."""
+    commercial_api.clear_benchmark_cache()
+    selection = _make_selection()
+
+    async def _ready_res(*_args, **_kwargs):
+        return PlanReleaseServingResolution(state=PLAN_RELEASE_RESOLUTION_READY, selection=selection)
+
+    monkeypatch.setattr(commercial_api, "resolve_plan_release_serving_resolution", _ready_res)
+    session = _make_commercial_stub_session(selection, valid_until=date(2026, 11, 30))
+
+    res_valid = await commercial_api.apply_commercial_cost_overlay(
+        session,
+        _make_base_score_payload(),
+        request=commercial_api.CommercialOverlayRequest(
+            npi=1234567890,
+            plan_release_id=selection.plan_release_id,
+            requested_procedure_codes=(),
+            schema="mrf",
+            as_of_date=date(2026, 11, 30),
+        ),
+    )
+    assert res_valid["cost_efficiency"]["source"] == "commercial_ptg"
+
+    res_expired = await commercial_api.apply_commercial_cost_overlay(
+        session,
+        _make_base_score_payload(),
+        request=commercial_api.CommercialOverlayRequest(
+            npi=1234567890,
+            plan_release_id=selection.plan_release_id,
+            requested_procedure_codes=(),
+            schema="mrf",
+            as_of_date=date(2026, 12, 1),
+        ),
+    )
+    assert res_expired["cost_efficiency"]["source"] == "medicare_claims"
+    assert res_expired["cost_efficiency"]["plan"]["status"] == "not_ready"
+
+    from process.plan_cost_efficiency_build import _find_reusable_generation
+
+    captured_params: list[dict] = []
+
+    def _capture_reuse(sql: str, params: dict):
+        captured_params.append(dict(params))
+        assert "valid_until >= :effective_as_of" in sql
+        return _FakeResult()
+
+    await _find_reusable_generation(
+        _StubSession(_capture_reuse),
+        schema="mrf",
+        binding_set_digest=selection.binding_set_digest,
+        anchor_year=2024,
+        release_as_of=date(2026, 9, 1),
+        effective_as_of=date(2026, 12, 18),
+    )
+    assert captured_params[0]["release_as_of"] == date(2026, 9, 1)
+    assert captured_params[0]["effective_as_of"] == date(2026, 12, 18)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failed_candidate_never_drops_ready_generation(monkeypatch):
+    """Candidate cleanup must not drop schema when generation is no longer building."""
+    executed_sqls: list[str] = []
+
+    class _CleanupSession:
+        async def execute(self, stmt, _params=None):
+            sql = str(stmt)
+            executed_sqls.append(sql)
+            return _FakeResult(scalar_val=None)
+
+    class _TxCtx:
+        async def __aenter__(self):
+            return _CleanupSession()
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    from process import plan_cost_efficiency_build as build_mod
+
+    monkeypatch.setattr(build_mod.db, "transaction", lambda: _TxCtx())
+    await _cleanup_failed_candidate("mrf", "gen_live", "plan_cost_gen_0123456789abcdef0123")
+    assert not any("DROP SCHEMA" in sql for sql in executed_sqls)
+
+
+@pytest.mark.asyncio
+async def test_get_pricing_provider_score_endpoint_routes_plan_release_id(monkeypatch):
+    """Endpoint handler parses plan_release_id, applies overlay on fallback exit, and rejects conflicts."""
+    import json as _json
+    import types as _types
+
+    from api.endpoint import pricing as pricing_module
+
+    commercial_api.clear_benchmark_cache()
+    pricing_module.clear_pricing_catalog_cache()
+    selection = _make_selection()
+
+    async def _ready_res(*_args, **_kwargs):
+        return PlanReleaseServingResolution(state=PLAN_RELEASE_RESOLUTION_READY, selection=selection)
+
+    monkeypatch.setattr(commercial_api, "resolve_plan_release_serving_resolution", _ready_res)
+    session = _make_commercial_stub_session(selection)
+
+    req_bad = _types.SimpleNamespace(
+        args={"plan_release_id": selection.plan_release_id, "snapshot_id": "snap_1"},
+        ctx=_types.SimpleNamespace(sa_session=session),
+    )
+    with pytest.raises(sanic.exceptions.InvalidUsage):
+        await pricing_module.get_pricing_provider_score(req_bad, "1234567890")
+
+    req_ok = _types.SimpleNamespace(
+        args={"plan_release_id": selection.plan_release_id, "procedure_codes": "99213", "year": "2024"},
+        ctx=_types.SimpleNamespace(sa_session=session),
+    )
+    resp = await pricing_module.get_pricing_provider_score(req_ok, "1234567890")
+    assert resp.status == 200
+    body_map = _json.loads(resp.body)
+    assert body_map["resolved"] is True
+    assert body_map["plan_release_id"] == selection.plan_release_id
+    assert body_map["cost_efficiency"]["source"] == "commercial_ptg"
+    assert body_map["cost_efficiency"]["plan"]["basket_kind"] == "requested"
+    assert body_map["cost_efficiency"]["risk_ratio_point"] == pytest.approx(0.80, abs=1e-4)
