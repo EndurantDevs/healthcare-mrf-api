@@ -86,8 +86,8 @@ def test_clinician_clinical_quality_additive_combiner_no_clean_claims_dilution()
         "risk_ratio": 1.0,
     }
 
-    eff_only = split_scoring.compute_clinician_clinical_quality(eff_dict, None)
-    eff_plus_clean = split_scoring.compute_clinician_clinical_quality(eff_dict, clean_app_dict)
+    eff_only = split_scoring.compute_clinician_clinical_quality(eff_dict, None, split_version="v3.2")
+    eff_plus_clean = split_scoring.compute_clinician_clinical_quality(eff_dict, clean_app_dict, split_version="v3.2")
 
     assert eff_only["model_version"] == "v3.2"
     assert eff_only["source"] == "clinician"
@@ -102,10 +102,11 @@ def test_clinician_clinical_quality_additive_combiner_no_clean_claims_dilution()
 
 
 def test_clinician_clinical_quality_app_only_neutral_null_and_strict_low_gate():
-    """Appropriateness-only clinicians get tier=null when neutral/moderate and tier=low only on strict overuse."""
+    """Frozen v3.2 appropriateness-only clinicians get tier=null when neutral/moderate and tier=low only on strict overuse."""
     neutral = split_scoring.compute_clinician_clinical_quality(
         None,
         {"log_risk_ratio": 0.0, "log_variance": 0.01, "shrinkage_reliability": 0.90, "risk_ratio": 1.0},
+        split_version="v3.2",
     )
     assert neutral["basis"] == "appropriateness_only"
     assert neutral["score_0_100"] == pytest.approx(50.0)
@@ -116,6 +117,7 @@ def test_clinician_clinical_quality_app_only_neutral_null_and_strict_low_gate():
     moderate = split_scoring.compute_clinician_clinical_quality(
         None,
         {"log_risk_ratio": math.log(1.38), "log_variance": 0.01, "shrinkage_reliability": 0.90, "risk_ratio": 1.38},
+        split_version="v3.2",
     )
     assert moderate["tier"] is None
     assert moderate["score_0_100"] < 50.0
@@ -123,6 +125,7 @@ def test_clinician_clinical_quality_app_only_neutral_null_and_strict_low_gate():
     severe_low = split_scoring.compute_clinician_clinical_quality(
         None,
         {"log_risk_ratio": math.log(1.65), "log_variance": 0.008, "shrinkage_reliability": 0.92, "risk_ratio": 1.65},
+        split_version="v3.2",
     )
     assert severe_low["tier"] == "low"
     assert severe_low["borderline_status"] is False
@@ -131,6 +134,7 @@ def test_clinician_clinical_quality_app_only_neutral_null_and_strict_low_gate():
     severe_wide_ci = split_scoring.compute_clinician_clinical_quality(
         None,
         {"log_risk_ratio": math.log(1.52), "log_variance": 0.05, "shrinkage_reliability": 0.80, "risk_ratio": 1.52},
+        split_version="v3.2",
     )
     assert severe_wide_ci["ci_90"]["low"] < 1.15
     assert severe_wide_ci["tier"] is None

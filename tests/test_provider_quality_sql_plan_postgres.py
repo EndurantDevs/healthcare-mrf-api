@@ -207,7 +207,7 @@ async def _assert_adversarial_results(db_facade: _AsyncDbFacade, schema: str, ct
         await db_facade.all_dicts(
             f"SELECT pt.cov_cost_approp AS optimized_corr, "
             f"LEAST(0.8, GREATEST(0.0, COALESCE(CORR("
-            f"  LEAST(pt.cost_p99, GREATEST(pt.cost_p01, LN(f.cost_allowed_per_day))), "
+            f"  LEAST(pt.cost_p99, GREATEST(pt.cost_p01, LN(f.cost_med_per_bene))), "
             f"  LEAST(pt.approp_p99, GREATEST(pt.approp_p01, LN(f.utilization_day_rate)))"
             f"), {DEFAULT_COST_APPROP_CORR}))) AS direct_corr "
             f"FROM {schema}.{ctx['peer_target_table']} pt "
@@ -219,7 +219,7 @@ async def _assert_adversarial_results(db_facade: _AsyncDbFacade, schema: str, ct
             "  ON f.year = zr.year AND f.provider_class = zr.provider_class "
             " AND f.specialty_key = zr.specialty AND f.taxonomy_code = zr.taxonomy AND f.zip5 = zr.neighbor_zip5 "
             "WHERE pt.benchmark_mode = 'zip' AND pt.geography_scope = 'zip' AND pt.geography_value = 'zip:60601' "
-            "  AND f.cost_allowed_per_day > 0.0 AND f.utilization_day_rate > 0.0 AND f.effective_bene_n >= 11.0 "
+            "  AND f.cost_med_per_bene > 0.0 AND f.utilization_day_rate > 0.0 AND f.effective_bene_n >= 11.0 "
             "GROUP BY pt.cov_cost_approp"
         )
     )[0]

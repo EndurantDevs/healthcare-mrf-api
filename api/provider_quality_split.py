@@ -20,13 +20,22 @@ from api.provider_quality_scoring import (
     min_peer_n_for_scope,
 )
 from api.provider_quality_values import empty_domain_payload
-from process.provider_quality_parts.scoring_math import estimated_confidence_v3
+from process.provider_quality_parts.scoring_math import (
+    MODEL_VERSION_V3,
+    MODEL_VERSION_V4,
+    QPP_MEASURE_ID_V3,
+    QPP_MEASURE_ID_V4,
+    estimated_confidence_v3,
+    is_v4_model_version,
+)
 from process.provider_quality_parts.split_scoring import (
+    SPLIT_MODEL_VERSION,
     compute_care_compare_clinical_quality,
     compute_clinician_clinical_quality,
     compute_medicare_cost_efficiency,
     format_utilization_screen,
     is_valid_domain_stats,
+    split_version_for_model_version,
     summarize_clinical_quality,
     summarize_cost_efficiency,
     unavailable_clinical_quality,
@@ -42,7 +51,9 @@ QUALITY_MEASURE_TABLE_NAME = "pricing_provider_quality_measure"
 QUALITY_FEATURE_TABLE_NAME = "pricing_provider_quality_feature"
 QUALITY_PEER_TARGET_TABLE_NAME = "pricing_provider_quality_peer_target"
 QUALITY_DOMAIN_TABLE_NAME = "pricing_provider_quality_domain"
-QPP_QUALITY_MEASURE_ID = "qpp_quality_score_v3"
+QUALITY_RUN_TABLE_NAME = "pricing_quality_run"
+QPP_QUALITY_MEASURE_ID = QPP_MEASURE_ID_V3
+QPP_QUALITY_MEASURE_ID_V4 = QPP_MEASURE_ID_V4
 
 _BENCHMARK_MODE_ORDER = ("zip", "state", "national")
 _SCORE_VARIANTS_SCOPE_PROVIDER = "provider"
@@ -447,16 +458,72 @@ async def _load_care_compare_measures_by_ccn(
     return by_key
 
 
+def _qpp_measure_id_for_split_version(split_version: str) -> str:
+    return QPP_QUALITY_MEASURE_ID_V4 if is_v4_model_version(split_version) else QPP_QUALITY_MEASURE_ID
+
+
+async def resolve_active_quality_model_version(
+    session: Any,
+    *,
+    year: int,
+    ctx: SplitEnrichmentContext,
+    default_version: str = MODEL_VERSION_V4,
+) -> str:
+    """Resolve active published score model_version directly in the request's DB session (no TTL cache)."""
+    if await ctx.is_table_available(session, QUALITY_SCORE_TABLE_NAME):
+        score_rows = await _safe_fetchall(
+            session,
+            f"SELECT model_version FROM {ctx.schema}.{QUALITY_SCORE_TABLE_NAME} "
+            f"WHERE year = :year AND model_version IS NOT NULL LIMIT 1",
+            {"year": year},
+            ctx.row_to_dict,
+        )
+        if score_rows:
+            found_version = str(score_rows[0].get("model_version") or "").strip()
+            if found_version:
+                return found_version
+    if await ctx.is_table_available(session, QUALITY_MEASURE_TABLE_NAME):
+        measure_rows = await _safe_fetchall(
+            session,
+            f"SELECT source FROM {ctx.schema}.{QUALITY_MEASURE_TABLE_NAME} "
+            f"WHERE year = :year AND source IS NOT NULL LIMIT 1",
+            {"year": year},
+            ctx.row_to_dict,
+        )
+        if measure_rows:
+            src_lower = str(measure_rows[0].get("source") or "").strip().lower()
+            if src_lower.startswith(("claims_pricing_v4", "cms_qpp_v4")):
+                return MODEL_VERSION_V4
+            if src_lower.startswith(("claims_pricing_v3", "cms_qpp_v3")):
+                return MODEL_VERSION_V3
+    if await ctx.is_table_available(session, QUALITY_RUN_TABLE_NAME):
+        run_rows = await _safe_fetchall(
+            session,
+            f"SELECT model_version FROM {ctx.schema}.{QUALITY_RUN_TABLE_NAME} "
+            f"WHERE year = :year AND status = 'published' AND model_version IS NOT NULL "
+            f"ORDER BY finished_at DESC NULLS LAST, updated_at DESC NULLS LAST LIMIT 1",
+            {"year": year},
+            ctx.row_to_dict,
+        )
+        if run_rows:
+            found_run_version = str(run_rows[0].get("model_version") or "").strip()
+            if found_run_version:
+                return found_run_version
+    return default_version
+
+
 async def _load_qpp_measures_for_npi(
     session: Any,
     *,
     npi: int,
     year: int,
     ctx: SplitEnrichmentContext,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> tuple[dict[str, tuple[float | None, float | None]], bool]:
-    """Load canonical QPP effectiveness (observed, target) per benchmark_mode."""
+    """Load canonical QPP effectiveness (observed, target) per benchmark_mode for the active generation."""
     if not await ctx.is_table_available(session, QUALITY_MEASURE_TABLE_NAME):
         return {}, False
+    measure_id = _qpp_measure_id_for_split_version(split_version)
     sql_text = (
         f"SELECT benchmark_mode, observed, target "
         f"FROM {ctx.schema}.{QUALITY_MEASURE_TABLE_NAME} "
@@ -467,7 +534,7 @@ async def _load_qpp_measures_for_npi(
     measure_rows = await _safe_fetchall(
         session,
         sql_text,
-        {"npi": npi, "year": year, "measure_id": QPP_QUALITY_MEASURE_ID},
+        {"npi": npi, "year": year, "measure_id": measure_id},
         ctx.row_to_dict,
     )
     by_mode: dict[str, tuple[float | None, float | None]] = {}
@@ -625,6 +692,7 @@ async def resolve_facility_clinical_quality(
     provider_class: str | None,
     approp_domain: Mapping[str, Any] | None,
     ctx: SplitEnrichmentContext,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Resolve Care Compare clinical_quality strictly for NPPES-verified Type-2 non-clinician NPIs."""
     entity_by_npi = await _load_nppes_entity_types(session, (npi,), ctx)
@@ -640,7 +708,11 @@ async def resolve_facility_clinical_quality(
     if not is_facility_path:
         return False, None
     if fail_reason is not None:
-        return True, unavailable_clinical_quality(reasons=[fail_reason], utilization_screen=utilization_screen)
+        return True, unavailable_clinical_quality(
+            reasons=[fail_reason],
+            utilization_screen=utilization_screen,
+            split_version=split_version,
+        )
 
     ccn_pairs = [
         (str(entry.get("facility_type") or "").strip().lower(), str(entry.get("medicare_ccn") or "").strip())
@@ -652,6 +724,7 @@ async def resolve_facility_clinical_quality(
         linked,
         measures_by_ccn=measures_by_ccn,
         utilization_screen=utilization_screen,
+        split_version=split_version,
     )
 
 
@@ -680,6 +753,7 @@ class _CostEstimateScope:
     provider_class: str | None
     cached_profiles: list[dict[str, Any] | None]
     allow_estimated_fallback: bool = True
+    split_version: str = SPLIT_MODEL_VERSION
 
 
 async def _cost_efficiency_for_materialized_mode(
@@ -691,15 +765,17 @@ async def _cost_efficiency_for_materialized_mode(
     ctx: SplitEnrichmentContext,
 ) -> dict[str, Any]:
     if is_valid_domain_stats(cost_domain):
-        return compute_medicare_cost_efficiency(cost_domain)
+        return compute_medicare_cost_efficiency(cost_domain, split_version=scope.split_version)
     if (
         isinstance(cost_domain, Mapping)
         and cost_domain.get("log_variance") is None
         and _finite_float(cost_domain.get("risk_ratio")) is not None
     ):
-        return unavailable_cost_efficiency(reasons=["legacy_domain_stats_unavailable"])
+        return unavailable_cost_efficiency(
+            reasons=["legacy_domain_stats_unavailable"], split_version=scope.split_version
+        )
     if not scope.allow_estimated_fallback or _norm_class(scope.provider_class) == "facility":
-        return unavailable_cost_efficiency(reasons=["no_medicare_cost_evidence"])
+        return unavailable_cost_efficiency(reasons=["no_medicare_cost_evidence"], split_version=scope.split_version)
     if not scope.cached_profiles:
         scope.cached_profiles.append(
             await _load_feature_profile_for_cost_estimate(session, npi=scope.npi, year=scope.year, ctx=ctx)
@@ -714,8 +790,9 @@ async def _cost_efficiency_for_materialized_mode(
                 None,
                 peer_estimated_rr=est_rr,
                 peer_estimated_confidence=est_conf,
+                split_version=scope.split_version,
             )
-    return unavailable_cost_efficiency(reasons=["no_medicare_cost_evidence"])
+    return unavailable_cost_efficiency(reasons=["no_medicare_cost_evidence"], split_version=scope.split_version)
 
 
 def _clinical_for_materialized_mode(
@@ -724,6 +801,8 @@ def _clinical_for_materialized_mode(
     qpp_by_mode: Mapping[str, tuple[float | None, float | None]],
     is_facility_path: bool,
     facility_clinical: dict[str, Any] | None,
+    *,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
     mode_domains = raw_domains_by_mode.get(mode) or {}
     if is_facility_path and facility_clinical is not None:
@@ -735,6 +814,7 @@ def _clinical_for_materialized_mode(
         qpp_observed=qpp_obs,
         qpp_target=qpp_tgt,
         extra_reasons=qpp_reasons,
+        split_version=split_version,
     )
 
 
@@ -748,6 +828,7 @@ class _MaterializedSplitState:
     facility_clinical: dict[str, Any] | None
     cached_profiles: list[dict[str, Any] | None]
     ctx: SplitEnrichmentContext
+    split_version: str = SPLIT_MODEL_VERSION
 
 
 async def _enrich_single_materialized_mode(
@@ -763,6 +844,7 @@ async def _enrich_single_materialized_mode(
         state.qpp_by_mode,
         state.is_facility_path,
         state.facility_clinical,
+        split_version=state.split_version,
     )
     cost_efficiency = await _cost_efficiency_for_materialized_mode(
         session,
@@ -771,6 +853,7 @@ async def _enrich_single_materialized_mode(
             year=state.year,
             provider_class=mode_payload.get("provider_class"),
             cached_profiles=state.cached_profiles,
+            split_version=state.split_version,
         ),
         mode=mode,
         cost_domain=mode_domains.get("cost"),
@@ -791,15 +874,23 @@ async def enrich_materialized_score_modes(
     ctx: SplitEnrichmentContext,
 ) -> None:
     """Attach split clinical_quality and cost_efficiency to materialized /score mode payloads."""
+    split_version = split_version_for_model_version(selected_payload.get("model_version"))
     selected_approp = (raw_domains_by_mode.get(selected_mode) or {}).get("appropriateness")
     is_facility_path, facility_clinical = await resolve_facility_clinical_quality(
-        session, npi=npi, provider_class=selected_payload.get("provider_class"), approp_domain=selected_approp, ctx=ctx
+        session,
+        npi=npi,
+        provider_class=selected_payload.get("provider_class"),
+        approp_domain=selected_approp,
+        ctx=ctx,
+        split_version=split_version,
     )
     has_any_eff = (not is_facility_path) and any(
         (raw_domains_by_mode.get(mode) or {}).get("effectiveness") is not None for mode in ctx.benchmark_mode_order
     )
     if has_any_eff:
-        qpp_by_mode, _ = await _load_qpp_measures_for_npi(session, npi=npi, year=year, ctx=ctx)
+        qpp_by_mode, _ = await _load_qpp_measures_for_npi(
+            session, npi=npi, year=year, ctx=ctx, split_version=split_version
+        )
     else:
         qpp_by_mode = {}
     state = _MaterializedSplitState(
@@ -811,6 +902,7 @@ async def enrich_materialized_score_modes(
         facility_clinical=facility_clinical,
         cached_profiles=[],
         ctx=ctx,
+        split_version=split_version,
     )
     for mode in ctx.benchmark_mode_order:
         mode_payload = scores_by_benchmark_mode.get(mode)
@@ -825,7 +917,11 @@ async def enrich_materialized_score_modes(
         await _enrich_single_materialized_mode(session, state, selected_mode, selected_payload)
 
 
-def _cost_efficiency_from_estimated_mode(mode_payload: Mapping[str, Any]) -> dict[str, Any]:
+def _cost_efficiency_from_estimated_mode(
+    mode_payload: Mapping[str, Any],
+    *,
+    split_version: str = SPLIT_MODEL_VERSION,
+) -> dict[str, Any]:
     domains = mode_payload.get("domains") or {}
     cost_dom = domains.get("cost") if isinstance(domains, Mapping) else None
     cost_rr = _finite_float(cost_dom.get("risk_ratio_point")) if isinstance(cost_dom, Mapping) else None
@@ -834,8 +930,9 @@ def _cost_efficiency_from_estimated_mode(mode_payload: Mapping[str, Any]) -> dic
             None,
             peer_estimated_rr=cost_rr,
             peer_estimated_confidence=_finite_float(mode_payload.get("confidence_0_100")),
+            split_version=split_version,
         )
-    return unavailable_cost_efficiency(reasons=["no_medicare_cost_evidence"])
+    return unavailable_cost_efficiency(reasons=["no_medicare_cost_evidence"], split_version=split_version)
 
 
 def _collect_distinct_mode_payloads(
@@ -869,6 +966,8 @@ def _clinical_for_fallback_mode(
     mode_payload: Mapping[str, Any],
     is_facility_path: bool,
     facility_clinical: dict[str, Any] | None,
+    *,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> dict[str, Any]:
     if is_facility_path and facility_clinical is not None:
         return _copy_facility_clinical_with_screen(facility_clinical, _observed_approp_for_mode(mode_payload))
@@ -876,7 +975,9 @@ def _clinical_for_fallback_mode(
         return mode_payload["clinical_quality"]
     method = str(mode_payload.get("score_method") or "").strip().lower()
     reason = "estimated_peer_cohort_only" if method == "estimated" else "no_clinical_quality_evidence"
-    return unavailable_clinical_quality(reasons=[reason])
+    is_facility_class = _norm_class(mode_payload.get("provider_class")) == "facility"
+    coverage = 0.0 if is_v4_model_version(split_version) and not is_facility_path and not is_facility_class else None
+    return unavailable_clinical_quality(reasons=[reason], coverage_0_100=coverage, split_version=split_version)
 
 
 @dataclass(frozen=True)
@@ -890,6 +991,7 @@ class _FallbackEnrichmentState:
     peer_cost_by_mode: dict[str, dict[str, Any]]
     allow_estimated_fallback: bool
     ctx: SplitEnrichmentContext
+    split_version: str = SPLIT_MODEL_VERSION
 
 
 async def _resolve_fallback_cost_for_mode(
@@ -902,7 +1004,7 @@ async def _resolve_fallback_cost_for_mode(
     if isinstance(existing_cost, Mapping) and existing_cost.get("source") != "unavailable":
         return dict(existing_cost)
     if str(mode_payload.get("score_method") or "").strip().lower() == "estimated":
-        estimated_cost = _cost_efficiency_from_estimated_mode(mode_payload)
+        estimated_cost = _cost_efficiency_from_estimated_mode(mode_payload, split_version=state.split_version)
         if estimated_cost.get("source") != "unavailable":
             return estimated_cost
     if mode not in state.peer_cost_by_mode:
@@ -914,6 +1016,7 @@ async def _resolve_fallback_cost_for_mode(
                 provider_class=state.provider_class,
                 cached_profiles=state.cached_profiles,
                 allow_estimated_fallback=state.allow_estimated_fallback,
+                split_version=state.split_version,
             ),
             mode=mode,
             cost_domain=None,
@@ -934,6 +1037,7 @@ class FallbackSplitRequest:
     profile: Mapping[str, Any] | None = None
     allow_estimated_fallback: bool = True
     variants_by_benchmark_mode: Mapping[str, Sequence[dict[str, Any]]] | None = None
+    active_model_version: str | None = None
 
 
 async def _enrich_live_variants(
@@ -948,7 +1052,10 @@ async def _enrich_live_variants(
             if not isinstance(variant_entry, dict):
                 continue
             clinical_quality = _clinical_for_fallback_mode(
-                variant_entry, state.is_facility_path, state.facility_clinical
+                variant_entry,
+                state.is_facility_path,
+                state.facility_clinical,
+                split_version=state.split_version,
             )
             cost_efficiency = await _resolve_fallback_cost_for_mode(session, state, mode, variant_entry)
             _attach_split_fields_to_mode(variant_entry, clinical_quality, cost_efficiency)
@@ -961,6 +1068,12 @@ async def enrich_fallback_or_live_score_modes(
     ctx: SplitEnrichmentContext,
 ) -> None:
     """Attach Care Compare clinical_quality and Medicare cost_efficiency on fallback or live paths."""
+    resolved_model_version = (
+        request.active_model_version
+        or request.selected_payload.get("model_version")
+        or await resolve_active_quality_model_version(session, year=request.year, ctx=ctx)
+    )
+    split_version = split_version_for_model_version(resolved_model_version)
     provider_class = request.selected_payload.get("provider_class") or (request.profile or {}).get("provider_class")
     is_facility_path, facility_clinical = await resolve_facility_clinical_quality(
         session,
@@ -968,6 +1081,7 @@ async def enrich_fallback_or_live_score_modes(
         provider_class=provider_class,
         approp_domain=_observed_approp_for_mode(request.selected_payload),
         ctx=ctx,
+        split_version=split_version,
     )
     state = _FallbackEnrichmentState(
         npi=request.npi,
@@ -979,12 +1093,15 @@ async def enrich_fallback_or_live_score_modes(
         peer_cost_by_mode={},
         allow_estimated_fallback=request.allow_estimated_fallback,
         ctx=ctx,
+        split_version=split_version,
     )
     mode_entries = _collect_distinct_mode_payloads(
         request.selected_mode, request.selected_payload, request.scores_by_benchmark_mode, ctx.benchmark_mode_order
     )
     for mode, mode_payload in mode_entries:
-        clinical_quality = _clinical_for_fallback_mode(mode_payload, is_facility_path, facility_clinical)
+        clinical_quality = _clinical_for_fallback_mode(
+            mode_payload, is_facility_path, facility_clinical, split_version=split_version
+        )
         cost_efficiency = await _resolve_fallback_cost_for_mode(session, state, mode, mode_payload)
         _attach_split_fields_to_mode(mode_payload, clinical_quality, cost_efficiency)
     await _enrich_live_variants(session, state, request.variants_by_benchmark_mode)
@@ -996,19 +1113,24 @@ async def _load_batch_score_meta_for_list(
     npis: Sequence[int],
     year: int,
     ctx: SplitEnrichmentContext,
-) -> tuple[dict[int, str], dict[int, set[str]]]:
-    """Batch-load authoritative provider_class and available benchmark modes per NPI."""
+) -> tuple[dict[int, str], dict[int, set[str]], str | None]:
+    """Batch-load authoritative provider_class, available benchmark modes, and active model_version."""
     if not npis or not await ctx.is_table_available(session, QUALITY_SCORE_TABLE_NAME):
-        return {}, {}
+        return {}, {}, None
     sql_text = (
-        f"SELECT npi, benchmark_mode, provider_class, score_method, score_0_100 "
+        f"SELECT npi, benchmark_mode, provider_class, score_method, score_0_100, model_version "
         f"FROM {ctx.schema}.{QUALITY_SCORE_TABLE_NAME} "
         f"WHERE year = :year AND npi = ANY(CAST(:npis AS bigint[]))"
     )
     score_rows = await _safe_fetchall(session, sql_text, {"year": year, "npis": list(npis)}, ctx.row_to_dict)
     class_by_npi: dict[int, str] = {}
     modes_by_npi: dict[int, set[str]] = {}
+    detected_version: str | None = None
     for score_entry in score_rows:
+        if detected_version is None:
+            raw_ver = str(score_entry.get("model_version") or "").strip()
+            if raw_ver:
+                detected_version = raw_ver
         npi_val = _to_int(score_entry.get("npi"))
         if npi_val is None:
             continue
@@ -1019,7 +1141,7 @@ async def _load_batch_score_meta_for_list(
         method = str(score_entry.get("score_method") or "direct").strip().lower()
         if mode in _BENCHMARK_MODE_ORDER and score_entry.get("score_0_100") is not None and method != "unavailable":
             modes_by_npi.setdefault(npi_val, set()).add(mode)
-    return class_by_npi, modes_by_npi
+    return class_by_npi, modes_by_npi, detected_version
 
 
 async def _load_batch_domains_for_list(
@@ -1058,9 +1180,11 @@ async def _load_batch_qpp_measures_for_list(
     npis: Sequence[int],
     year: int,
     ctx: SplitEnrichmentContext,
+    split_version: str = SPLIT_MODEL_VERSION,
 ) -> tuple[dict[int, dict[str, tuple[float | None, float | None]]], bool]:
     if not npis or not await ctx.is_table_available(session, QUALITY_MEASURE_TABLE_NAME):
         return {}, False
+    measure_id = _qpp_measure_id_for_split_version(split_version)
     sql_text = (
         f"SELECT npi, benchmark_mode, observed, target "
         f"FROM {ctx.schema}.{QUALITY_MEASURE_TABLE_NAME} "
@@ -1071,7 +1195,7 @@ async def _load_batch_qpp_measures_for_list(
     measure_rows = await _safe_fetchall(
         session,
         sql_text,
-        {"year": year, "measure_id": QPP_QUALITY_MEASURE_ID, "npis": list(npis)},
+        {"year": year, "measure_id": measure_id, "npis": list(npis)},
         ctx.row_to_dict,
     )
     by_npi: dict[int, dict[str, tuple[float | None, float | None]]] = {}
@@ -1165,6 +1289,7 @@ class _ListSplitBatchData:
     links_by_npi: Mapping[int, Sequence[Mapping[str, Any]]]
     measures_by_ccn: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]]
     peer_cost_by_npi: Mapping[int, tuple[float | None, float | None]]
+    split_version: str = SPLIT_MODEL_VERSION
 
 
 def _summarize_list_entry_split_pillars(
@@ -1186,10 +1311,15 @@ def _summarize_list_entry_split_pillars(
     if is_facility_path:
         screen = format_utilization_screen(mode_domains.get("appropriateness"))
         clinical_full = (
-            unavailable_clinical_quality(reasons=[fail_reason], utilization_screen=screen)
+            unavailable_clinical_quality(
+                reasons=[fail_reason], utilization_screen=screen, split_version=batch_data.split_version
+            )
             if fail_reason is not None
             else compute_care_compare_clinical_quality(
-                linked, measures_by_ccn=batch_data.measures_by_ccn, utilization_screen=screen
+                linked,
+                measures_by_ccn=batch_data.measures_by_ccn,
+                utilization_screen=screen,
+                split_version=batch_data.split_version,
             )
         )
     else:
@@ -1202,10 +1332,16 @@ def _summarize_list_entry_split_pillars(
             qpp_observed=qpp_obs,
             qpp_target=qpp_tgt,
             extra_reasons=qpp_reasons,
+            split_version=batch_data.split_version,
         )
     cost_dom = mode_domains.get("cost")
     est_rr, est_conf = batch_data.peer_cost_by_npi.get(npi_val, (None, None))
-    cost_full = compute_medicare_cost_efficiency(cost_dom, peer_estimated_rr=est_rr, peer_estimated_confidence=est_conf)
+    cost_full = compute_medicare_cost_efficiency(
+        cost_dom,
+        peer_estimated_rr=est_rr,
+        peer_estimated_confidence=est_conf,
+        split_version=batch_data.split_version,
+    )
     entry["clinical_quality"] = summarize_clinical_quality(clinical_full)
     entry["cost_efficiency"] = summarize_cost_efficiency(cost_full)
 
@@ -1247,29 +1383,30 @@ async def _load_list_care_compare_batch(
     return links_by_npi, measures_by_ccn
 
 
-async def enrich_provider_list_split_pillars(
+def _clear_list_split_pillars(provider_items: list[dict[str, Any]]) -> None:
+    for entry in provider_items:
+        entry["clinical_quality"] = summarize_clinical_quality(None)
+        entry["cost_efficiency"] = summarize_cost_efficiency(None)
+
+
+async def _load_list_split_batch_data(
     session: Any,
     *,
-    provider_items: list[dict[str, Any]],
+    npis: list[int],
     year: int,
     benchmark_mode: str | None,
     ctx: SplitEnrichmentContext,
-) -> None:
-    """Batch-attach compact clinical_quality and cost_efficiency summaries onto provider list rows."""
-    if not provider_items:
-        return
-    npis = sorted({npi_val for entry in provider_items if (npi_val := _to_int(entry.get("npi"))) is not None})
-    if not npis:
-        return
-
-    class_by_npi, modes_by_npi = await _load_batch_score_meta_for_list(session, npis=npis, year=year, ctx=ctx)
+) -> _ListSplitBatchData | None:
+    """Batch-load domains, QPP measures, Care Compare links, and peer costs for provider list rows."""
+    class_by_npi, modes_by_npi, detected_version = await _load_batch_score_meta_for_list(
+        session, npis=npis, year=year, ctx=ctx
+    )
+    split_version = split_version_for_model_version(
+        detected_version or await resolve_active_quality_model_version(session, year=year, ctx=ctx)
+    )
     domains_by_npi = await _load_batch_domains_for_list(session, npis=npis, year=year, ctx=ctx)
     if not domains_by_npi and not await ctx.is_table_available(session, CARE_COMPARE_NPI_LINK_TABLE):
-        for entry in provider_items:
-            entry["clinical_quality"] = summarize_clinical_quality(None)
-            entry["cost_efficiency"] = summarize_cost_efficiency(None)
-        return
-
+        return None
     requested_mode = benchmark_mode if benchmark_mode in ctx.benchmark_mode_order else None
     mode_by_npi = {
         npi_val: _select_list_mode_for_npi(
@@ -1283,24 +1420,50 @@ async def enrich_provider_list_split_pillars(
         for npi_val, mode_map in domains_by_npi.items()
         if any("effectiveness" in mode_doms for mode_doms in mode_map.values())
     ]
-    qpp_by_npi, has_measure_table = await _load_batch_qpp_measures_for_list(session, npis=eff_npis, year=year, ctx=ctx)
+    qpp_by_npi, has_measure_table = await _load_batch_qpp_measures_for_list(
+        session, npis=eff_npis, year=year, ctx=ctx, split_version=split_version
+    )
     links_by_npi, measures_by_ccn = await _load_list_care_compare_batch(
         session, npis=npis, entity_by_npi=entity_by_npi, class_by_npi=class_by_npi, ctx=ctx
     )
-    cost_fallback_npis = _list_npis_needing_peer_cost(npis, mode_by_npi, domains_by_npi, class_by_npi)
     peer_cost_by_npi = await _load_batch_peer_costs_for_list(
-        session, npis=cost_fallback_npis, year=year, mode_by_npi=mode_by_npi, ctx=ctx
-    )
-    batch_data = _ListSplitBatchData(
+        session,
+        npis=_list_npis_needing_peer_cost(npis, mode_by_npi, domains_by_npi, class_by_npi),
+        year=year,
         mode_by_npi=mode_by_npi,
-        class_by_npi=class_by_npi,
-        domains_by_npi=domains_by_npi,
-        entity_by_npi=entity_by_npi,
-        qpp_by_npi=qpp_by_npi,
-        has_measure_table=has_measure_table,
-        links_by_npi=links_by_npi,
-        measures_by_ccn=measures_by_ccn,
-        peer_cost_by_npi=peer_cost_by_npi,
+        ctx=ctx,
     )
+    return _ListSplitBatchData(
+        mode_by_npi,
+        class_by_npi,
+        domains_by_npi,
+        entity_by_npi,
+        qpp_by_npi,
+        has_measure_table,
+        links_by_npi,
+        measures_by_ccn,
+        peer_cost_by_npi,
+        split_version,
+    )
+
+
+async def enrich_provider_list_split_pillars(
+    session: Any,
+    *,
+    provider_items: list[dict[str, Any]],
+    year: int,
+    benchmark_mode: str | None,
+    ctx: SplitEnrichmentContext,
+) -> None:
+    """Batch-attach compact clinical_quality and cost_efficiency summaries onto provider list rows."""
+    npis = sorted({npi_val for entry in provider_items if (npi_val := _to_int(entry.get("npi"))) is not None})
+    if not provider_items or not npis:
+        return
+    batch_data = await _load_list_split_batch_data(
+        session, npis=npis, year=year, benchmark_mode=benchmark_mode, ctx=ctx
+    )
+    if batch_data is None:
+        _clear_list_split_pillars(provider_items)
+        return
     for entry in provider_items:
         _summarize_list_entry_split_pillars(entry, batch_data)

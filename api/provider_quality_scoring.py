@@ -28,23 +28,32 @@ from process.provider_quality_parts.config import (
 )
 from process.provider_quality_parts.scoring_math import (
     APPROP_DEFAULT_TAU_SQ,
+    BASE_DOMAIN_WEIGHTS,
+    BASE_DOMAIN_WEIGHTS_V3,
+    COST_BENE_DEFAULT_SD_V4,
     COST_BENE_DEFAULT_TAU_SQ,
     DEFAULT_COST_APPROP_CORR,
     HCC_APPROP_BETA,
     HCC_COST_BETA,
     HCC_RISK_MAX,
     HCC_RISK_MIN,
-    MODEL_VERSION_V3,
+    MODEL_VERSION_V4,
     QPP_CONFLICT_SPREAD_THRESHOLD,
+    QPP_SCORING_PARAMS_V3,
+    QPP_SCORING_PARAMS_V4,
+    LooSdBounds,
     QppPeerDistribution,
     aggregate_domain_v3,
     combine_domains_v3,
     compute_appropriateness_measure_v3,
     compute_bene_cost_v3,
+    compute_bene_cost_v4,
     compute_effectiveness_measure_v3,
     compute_procedure_cost_v3,
     cost_level_from_rr,
     estimated_confidence_v3,
+    is_v4_model_version,
+    leave_one_out_log_sd,
     leave_one_out_log_stats,
     leave_one_out_qpp_quantiles,
     logistic_score_from_rr,
@@ -52,13 +61,14 @@ from process.provider_quality_parts.scoring_math import (
 from process.provider_quality_parts.split_scoring import (
     compute_clinician_clinical_quality,
     compute_medicare_cost_efficiency,
+    split_version_for_model_version,
     unavailable_clinical_quality,
 )
 
 
 @dataclass(frozen=True)
 class LiveScoreRequest:
-    """Parameters for live v3.0 candidate scoring."""
+    """Parameters for live candidate scoring (v4.0 with frozen v3.1 compatibility)."""
 
     benchmark_mode: str
     observed_by_field: dict[str, Any]
@@ -68,6 +78,7 @@ class LiveScoreRequest:
     procedure_match_threshold: float
     build_candidate_context: Callable[..., dict[str, Any]]
     build_mode_payload: Callable[..., dict[str, Any]]
+    model_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +106,7 @@ class PrecomputedEstimateRequest:
     specialty_key: str | None
     taxonomy_code: str | None
     provider_class: str | None
+    model_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -290,20 +302,96 @@ def _legacy_cost_target_inputs(
     return resolved_cost, resolved_benes, int(candidate.get("peer_count") or 0), loo_mean, COST_BENE_DEFAULT_TAU_SQ
 
 
-def _evaluate_cost_for_candidate(
+def _resolve_live_model_version(request: LiveScoreRequest) -> str:
+    if request.model_version and str(request.model_version).strip():
+        return str(request.model_version).strip()
+    return MODEL_VERSION_V4
+
+
+def _evaluate_cost_v4_for_candidate(
     observed_by_field: dict[str, Any],
     candidate: dict[str, Any],
     is_self_member: bool,
 ) -> list[dict[str, Any]]:
-    """Evaluate beneficiary and procedure O/E cost measures for one candidate peer cohort."""
     payload_lower = candidate["payload_lower"]
+    min_peer_n = int(candidate.get("min_peer_n") or min_peer_n_for_scope(candidate.get("geography_scope")))
+    eff_bene_n = _to_float(observed_by_field.get("effective_bene_n")) or _to_float(
+        observed_by_field.get("total_beneficiaries")
+    )
+    cost_val = _to_float(observed_by_field.get("cost_med_per_bene"))
+    self_log = math.log(cost_val) if (cost_val is not None and cost_val > 0.0) else None
+    peer_n_raw = _to_int(payload_lower.get("peer_n_cost"))
+    log_sum = _to_float(payload_lower.get("target_log_cost_sum"))
+    log_sq = _to_float(payload_lower.get("target_log_cost_sq_sum"))
+    if log_sum is None or peer_n_raw is None:
+        return []
+    cost_p01 = _to_float(payload_lower.get("cost_p01"))
+    cost_p99 = _to_float(payload_lower.get("cost_p99"))
+    loo_n, loo_mean, loo_sd_eff = leave_one_out_log_sd(
+        peer_n_raw,
+        log_sum,
+        log_sq,
+        is_self_member,
+        self_log,
+        COST_BENE_DEFAULT_SD_V4,
+        bounds=LooSdBounds(winsor_low=cost_p01, winsor_high=cost_p99),
+    )
+    bene_measure = compute_bene_cost_v4(
+        cost_val,
+        eff_bene_n,
+        loo_n,
+        loo_mean,
+        loo_sd_eff,
+        min_peer_n,
+        winsor_bounds=(cost_p01, cost_p99),
+    )
+    return [bene_measure] if bene_measure is not None else []
+
+
+def _resolve_v3_cost_loo_inputs(
+    observed_by_field: dict[str, Any],
+    candidate: dict[str, Any],
+    is_self_member: bool,
+    eff_bene_n: float | None,
+    cost_val: float | None,
+) -> tuple[float | None, float | None, int, float | None, float] | None:
+    """Resolve LOO cost moments or legacy target inputs for frozen v3.1 live scoring."""
+    payload_lower = candidate["payload_lower"]
+    peer_n_raw = _to_int(payload_lower.get("peer_n_cost"))
+    log_sum = _to_float(payload_lower.get("target_log_cost_sum"))
+    if log_sum is not None and peer_n_raw is not None:
+        self_log = math.log(cost_val) if (cost_val is not None and cost_val > 0.0) else None
+        loo_n, loo_mean, tau_sq = leave_one_out_log_stats(
+            peer_n_raw,
+            log_sum,
+            _to_float(payload_lower.get("target_log_cost_sq_sum")),
+            is_self_member,
+            self_log,
+            COST_BENE_DEFAULT_TAU_SQ,
+            winsor_low=_to_float(payload_lower.get("cost_p01")),
+            winsor_high=_to_float(payload_lower.get("cost_p99")),
+        )
+        return cost_val, eff_bene_n, loo_n, loo_mean, tau_sq
+    return _legacy_cost_target_inputs(observed_by_field, candidate, eff_bene_n, cost_val)
+
+
+def _evaluate_cost_v3_for_candidate(
+    observed_by_field: dict[str, Any],
+    candidate: dict[str, Any],
+    is_self_member: bool,
+    *,
+    allow_v31_cost_day: bool,
+) -> list[dict[str, Any]]:
+    """Evaluate frozen v3.1 cost-per-day and procedure O/E measures for one candidate cohort."""
     min_peer_n = int(candidate.get("min_peer_n") or min_peer_n_for_scope(candidate.get("geography_scope")))
     eff_bene_n = _to_float(observed_by_field.get("effective_bene_n")) or _to_float(
         observed_by_field.get("total_beneficiaries")
     )
     cost_per_day_val = _to_float(observed_by_field.get("cost_allowed_per_day"))
     has_v31_flag = observed_by_field.get("has_v31_cost_day_column")
-    is_v31_cost_day = bool(has_v31_flag) if has_v31_flag is not None else (cost_per_day_val is not None)
+    is_v31_cost_day = allow_v31_cost_day and (
+        bool(has_v31_flag) if has_v31_flag is not None else (cost_per_day_val is not None)
+    )
     cost_val = (
         cost_per_day_val
         if is_v31_cost_day
@@ -311,50 +399,49 @@ def _evaluate_cost_for_candidate(
             _to_float(observed_by_field.get("cost_med_per_bene")) or _to_float(observed_by_field.get("cost_adjusted"))
         )
     )
+    resolved = _resolve_v3_cost_loo_inputs(observed_by_field, candidate, is_self_member, eff_bene_n, cost_val)
+    if resolved is None:
+        return []
+    cost_val, eff_bene_n, loo_n, loo_mean, tau_sq = resolved
     cost_measure_id = "cost_allowed_per_day_v3" if is_v31_cost_day else "cost_allowed_per_bene_v3"
-    self_log = math.log(cost_val) if (cost_val is not None and cost_val > 0.0) else None
-    peer_n_raw = _to_int(payload_lower.get("peer_n_cost"))
-    log_sum = _to_float(payload_lower.get("target_log_cost_sum"))
-    log_sq = _to_float(payload_lower.get("target_log_cost_sq_sum"))
-    if log_sum is not None and peer_n_raw is not None:
-        loo_n, loo_mean, tau_sq = leave_one_out_log_stats(
-            peer_n_raw,
-            log_sum,
-            log_sq,
-            is_self_member,
-            self_log,
-            COST_BENE_DEFAULT_TAU_SQ,
-            winsor_low=_to_float(payload_lower.get("cost_p01")),
-            winsor_high=_to_float(payload_lower.get("cost_p99")),
-        )
-    else:
-        legacy_inputs = _legacy_cost_target_inputs(observed_by_field, candidate, eff_bene_n, cost_val)
-        if legacy_inputs is None:
-            return []
-        cost_val, eff_bene_n, loo_n, loo_mean, tau_sq = legacy_inputs
-    cost_measures: list[dict[str, Any]] = []
     bene_measure = compute_bene_cost_v3(
         cost_val, eff_bene_n, loo_n, loo_mean, tau_sq, min_peer_n, measure_id=cost_measure_id
     )
-    if bene_measure is not None:
-        cost_measures.append(bene_measure)
-        proc_measure = compute_procedure_cost_v3(
-            _to_float(observed_by_field.get("cost_proc_oe")),
-            eff_bene_n,
-            _to_float(observed_by_field.get("cost_matched_allowed_share")),
-            _to_float(observed_by_field.get("cost_matched_service_share")),
-            loo_n,
-            min_peer_n,
-        )
-        if proc_measure is not None:
-            cost_measures.append(proc_measure)
+    if bene_measure is None:
+        return []
+    cost_measures: list[dict[str, Any]] = [bene_measure]
+    proc_measure = compute_procedure_cost_v3(
+        _to_float(observed_by_field.get("cost_proc_oe")),
+        eff_bene_n,
+        _to_float(observed_by_field.get("cost_matched_allowed_share")),
+        _to_float(observed_by_field.get("cost_matched_service_share")),
+        loo_n,
+        min_peer_n,
+    )
+    if proc_measure is not None:
+        cost_measures.append(proc_measure)
     return cost_measures
+
+
+def _evaluate_cost_for_candidate(
+    observed_by_field: dict[str, Any],
+    candidate: dict[str, Any],
+    is_self_member: bool,
+    *,
+    use_v4: bool = True,
+) -> list[dict[str, Any]]:
+    """Evaluate cost measure(s) for one candidate peer cohort (v4.0 peer-SD or frozen v3.1)."""
+    if use_v4:
+        return _evaluate_cost_v4_for_candidate(observed_by_field, candidate, is_self_member)
+    return _evaluate_cost_v3_for_candidate(observed_by_field, candidate, is_self_member, allow_v31_cost_day=True)
 
 
 def _evaluate_effect_for_candidate(
     observed_by_field: dict[str, Any],
     candidate: dict[str, Any],
     is_self_member: bool,
+    *,
+    use_v4: bool = True,
 ) -> dict[str, Any] | None:
     payload_lower = candidate["payload_lower"]
     min_peer_n = int(candidate.get("min_peer_n") or min_peer_n_for_scope(candidate.get("geography_scope")))
@@ -394,6 +481,7 @@ def _evaluate_effect_for_candidate(
         _to_float(observed_by_field.get("qpp_quality_spread")),
         QppPeerDistribution(loo_median, loo_iqr, loo_n, min_peer_n),
         reporting_row_count=_to_int(observed_by_field.get("qpp_reporting_row_count")),
+        scoring_params=QPP_SCORING_PARAMS_V4 if use_v4 else QPP_SCORING_PARAMS_V3,
     )
 
 
@@ -412,8 +500,10 @@ def _format_public_domain(domain_by_field: dict[str, Any] | None) -> dict[str, A
 def _select_independent_domain_results(
     observed_by_field: dict[str, Any],
     candidates: list[dict[str, Any]],
+    *,
+    use_v4: bool = True,
 ) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, Any] | None]]:
-    """Select the highest-priority valid cohort independently for each v3.0 domain after LOO."""
+    """Select the highest-priority valid cohort independently for each domain after LOO."""
     domain_by_name: dict[str, dict[str, Any] | None] = {
         "cost": None,
         "appropriateness": None,
@@ -427,7 +517,7 @@ def _select_independent_domain_results(
     for candidate in candidates:
         is_member = _is_candidate_self_member(observed_by_field, candidate)
         if domain_by_name["cost"] is None:
-            cost_measures = _evaluate_cost_for_candidate(observed_by_field, candidate, is_member)
+            cost_measures = _evaluate_cost_for_candidate(observed_by_field, candidate, is_member, use_v4=use_v4)
             if cost_measures:
                 domain_by_name["cost"] = aggregate_domain_v3("cost", cost_measures)
                 winner_by_domain["cost"] = candidate
@@ -437,7 +527,7 @@ def _select_independent_domain_results(
                 domain_by_name["appropriateness"] = aggregate_domain_v3("appropriateness", [approp_measure])
                 winner_by_domain["appropriateness"] = candidate
         if domain_by_name["effectiveness"] is None:
-            effect_measure = _evaluate_effect_for_candidate(observed_by_field, candidate, is_member)
+            effect_measure = _evaluate_effect_for_candidate(observed_by_field, candidate, is_member, use_v4=use_v4)
             if effect_measure is not None:
                 domain_by_name["effectiveness"] = aggregate_domain_v3("effectiveness", [effect_measure])
                 winner_by_domain["effectiveness"] = candidate
@@ -457,9 +547,14 @@ def _resolve_cov_cost_approp(winner_by_domain: dict[str, dict[str, Any] | None])
     return raw_cov if raw_cov is not None else DEFAULT_COST_APPROP_CORR
 
 
-def _unavailable_score_map(benchmark_mode: str, observed_by_field: dict[str, Any]) -> dict[str, Any]:
+def _unavailable_score_map(
+    benchmark_mode: str,
+    observed_by_field: dict[str, Any],
+    *,
+    model_version: str = MODEL_VERSION_V4,
+) -> dict[str, Any]:
     return {
-        "model_version": MODEL_VERSION_V3,
+        "model_version": model_version,
         "benchmark_mode": benchmark_mode,
         "tier": None,
         "borderline_status": False,
@@ -493,9 +588,11 @@ def _combined_score_map(
     benchmark_mode: str,
     observed_by_field: dict[str, Any],
     combined_by_field: dict[str, Any],
+    *,
+    model_version: str = MODEL_VERSION_V4,
 ) -> dict[str, Any]:
     return {
-        "model_version": MODEL_VERSION_V3,
+        "model_version": model_version,
         "benchmark_mode": benchmark_mode,
         "tier": combined_by_field["tier"],
         "borderline_status": combined_by_field["borderline_status"],
@@ -531,6 +628,8 @@ def _resolve_live_clinical_effectiveness(
     observed_by_field: dict[str, Any],
     candidates: list[dict[str, Any]],
     domain_by_name: dict[str, dict[str, Any] | None],
+    *,
+    use_v4: bool = True,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Resolve clinical effectiveness domain while rejecting missing/nonpositive peer targets."""
     eff_domain = domain_by_name.get("effectiveness")
@@ -542,7 +641,7 @@ def _resolve_live_clinical_effectiveness(
         return eff_domain, []
     for candidate in candidates:
         is_member = _is_candidate_self_member(observed_by_field, candidate)
-        measure = _evaluate_effect_for_candidate(observed_by_field, candidate, is_member)
+        measure = _evaluate_effect_for_candidate(observed_by_field, candidate, is_member, use_v4=use_v4)
         if measure is None:
             continue
         fb_obs = _to_float(measure.get("observed"))
@@ -553,9 +652,12 @@ def _resolve_live_clinical_effectiveness(
 
 
 def score_live_candidates_v3(request: LiveScoreRequest) -> dict[str, Any]:
-    """Compute a live v3.0 quality mode payload with independent per-measure post-LOO selection."""
+    """Compute a live quality mode payload with full-kernel v4.0 / v3.1 generation isolation."""
     obs = request.observed_by_field
-    domain_by_name, winner_by_domain = _select_independent_domain_results(obs, request.candidates)
+    active_model_version = _resolve_live_model_version(request)
+    use_v4 = is_v4_model_version(active_model_version)
+    split_version = split_version_for_model_version(active_model_version)
+    domain_by_name, winner_by_domain = _select_independent_domain_results(obs, request.candidates, use_v4=use_v4)
     primary_winner = (
         winner_by_domain.get("cost")
         or winner_by_domain.get("appropriateness")
@@ -566,23 +668,27 @@ def score_live_candidates_v3(request: LiveScoreRequest) -> dict[str, Any]:
         primary_winner, request.specialty_key, request.taxonomy_code, request.procedure_match_threshold
     )["cohort_context"]
     cov_ca = _resolve_cov_cost_approp(winner_by_domain)
-    combined = combine_domains_v3(domain_by_name, cov_cost_approp=cov_ca)
-    clinical_eff, clinical_reasons = _resolve_live_clinical_effectiveness(obs, request.candidates, domain_by_name)
+    domain_weights = BASE_DOMAIN_WEIGHTS if use_v4 else BASE_DOMAIN_WEIGHTS_V3
+    combined = combine_domains_v3(domain_by_name, cov_cost_approp=cov_ca, domain_weights=domain_weights)
+    clinical_eff, clinical_reasons = _resolve_live_clinical_effectiveness(
+        obs, request.candidates, domain_by_name, use_v4=use_v4
+    )
     clinical_quality = compute_clinician_clinical_quality(
         clinical_eff,
         domain_by_name.get("appropriateness"),
         extra_reasons=clinical_reasons,
+        split_version=split_version,
     )
-    cost_efficiency = compute_medicare_cost_efficiency(domain_by_name.get("cost"))
+    cost_efficiency = compute_medicare_cost_efficiency(domain_by_name.get("cost"), split_version=split_version)
     public_domains_by_name = {
         "appropriateness": _format_public_domain(domain_by_name.get("appropriateness")),
         "effectiveness": _format_public_domain(domain_by_name.get("effectiveness")),
         "cost": _format_public_domain(domain_by_name.get("cost")),
     }
     score_by_field = (
-        _unavailable_score_map(request.benchmark_mode, obs)
+        _unavailable_score_map(request.benchmark_mode, obs, model_version=active_model_version)
         if combined is None
-        else _combined_score_map(request.benchmark_mode, obs, combined)
+        else _combined_score_map(request.benchmark_mode, obs, combined, model_version=active_model_version)
     )
     mode_payload = request.build_mode_payload(score_by_field, public_domains_by_name, cohort_context=cohort_context)
     mode_payload["clinical_quality"] = clinical_quality
@@ -829,10 +935,12 @@ def _estimated_score_fields(
     rr_point: float,
     cost_rr: float | None,
     data_coverage_fn: Callable[[dict[str, Any]], float],
+    *,
+    model_version: str = MODEL_VERSION_V4,
 ) -> dict[str, Any]:
     profile = request.profile_by_field
     return {
-        "model_version": MODEL_VERSION_V3,
+        "model_version": model_version,
         "benchmark_mode": request.mode,
         "tier": "acceptable",
         "borderline_status": False,
@@ -873,7 +981,20 @@ def _format_precomputed_estimate_document(
     scope = str(est_by_field.get("geography_scope") or request.mode)
     level = str(est_by_field.get("cohort_level") or "L2")
     cost_rr = _to_float(domain_payloads_by_name["cost"].get("risk_ratio_point"))
-    score_by_field = _estimated_score_fields(request, peer_count, rr_point, cost_rr, callbacks_by_name["data_coverage"])
+    active_model_version = (
+        str(request.model_version).strip()
+        if request.model_version and str(request.model_version).strip()
+        else MODEL_VERSION_V4
+    )
+    split_version = split_version_for_model_version(active_model_version)
+    score_by_field = _estimated_score_fields(
+        request,
+        peer_count,
+        rr_point,
+        cost_rr,
+        callbacks_by_name["data_coverage"],
+        model_version=active_model_version,
+    )
     mode_document = callbacks_by_name["build_mode_payload"](
         score_by_field,
         domain_payloads_by_name,
@@ -895,11 +1016,17 @@ def _format_precomputed_estimate_document(
         "p75": _to_float(est_by_field.get("est_rr_p75")),
         "p90": _to_float(est_by_field.get("est_rr_p90")),
     }
-    mode_document["clinical_quality"] = unavailable_clinical_quality(reasons=["estimated_peer_cohort_only"])
+    is_facility_class = str(request.profile_by_field.get("provider_class") or "").strip().lower() == "facility"
+    mode_document["clinical_quality"] = unavailable_clinical_quality(
+        reasons=["estimated_peer_cohort_only"],
+        coverage_0_100=0.0 if is_v4_model_version(split_version) and not is_facility_class else None,
+        split_version=split_version,
+    )
     mode_document["cost_efficiency"] = compute_medicare_cost_efficiency(
         None,
         peer_estimated_rr=cost_rr,
         peer_estimated_confidence=_to_float(score_by_field.get("confidence_0_100")),
+        split_version=split_version,
     )
     return mode_document
 

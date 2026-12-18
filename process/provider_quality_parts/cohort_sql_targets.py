@@ -592,7 +592,7 @@ _ZIP_QPP_STATS_TEMP_SQL_TEMPLATE = """
 def _provider_winsor_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
     """Materialize and analyze winsorized provider inputs once for Phase 4."""
     qpp_attr_col = "q.attribution_type" if ctx.get("qpp_has_attribution_cols") else "'unknown'::varchar"
-    feature_cost_expr = "f.cost_allowed_per_day" if ctx.get("feature_has_v31_cost_day") else "f.cost_med_per_bene"
+    feature_cost_expr = "f.cost_med_per_bene"
     create_sql = _PROVIDER_WINSOR_TEMP_SQL_TEMPLATE.format(
         schema=ctx["schema"],
         feature_table=ctx["feature_table"],
@@ -986,7 +986,7 @@ _PEER_TARGET_INSERT_SQL_TEMPLATE = """
                 c.qpp_q75_0,
                 c.qpp_q75_1,
                 c.qpp_q75_2,
-                'claims_pricing_v3'::varchar AS source,
+                'claims_pricing_v4'::varchar AS source,
                 NOW() AS updated_at
             FROM canonical_targets c
             JOIN mode_map m

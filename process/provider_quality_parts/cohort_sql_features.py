@@ -25,10 +25,17 @@ from process.provider_quality_parts.config import (
 )
 from process.provider_quality_parts.lifecycle import _npi_shard_filter_sql
 from process.provider_quality_parts.scoring_math import (
+    FACILITY_NET_EXP_MAX,
+    FACILITY_NET_EXP_MIN,
+    FACILITY_OLS_COST_SLOPE_MAX_V4,
+    FACILITY_OLS_COST_SLOPE_MIN_V4,
     FACILITY_OLS_MIN_N,
     FACILITY_OLS_MIN_VAR,
     FACILITY_OLS_SLOPE_MAX,
     FACILITY_OLS_SLOPE_MIN,
+    FACILITY_SITE_LOG_SURCHARGE,
+    FACILITY_SITE_MAX_MEAN_SHARE,
+    FACILITY_SITE_MIN_MEAN_SHARE,
     HCC_APPROP_BETA,
     HCC_COST_BETA,
     HCC_RISK_MAX,
@@ -645,11 +652,26 @@ _PROC_OE_CTES_TEMPLATE = """
             WHERE {years_filter_loc}
             GROUP BY l.npi, l.year
         ),
+        provider_specialty_lookup AS (
+            SELECT
+                pu.npi,
+                pu.year,
+                COALESCE(
+                    NULLIF(LOWER(BTRIM(COALESCE(p.provider_type, ''))), ''),
+                    NULLIF(LOWER(BTRIM(COALESCE(u.classification, ''))), ''),
+                    'unknown'
+                )::varchar AS specialty
+            FROM pg_temp.pq_p1_provider_universe pu
+            LEFT JOIN {schema}.{provider_table} p ON p.npi = pu.npi AND p.year = pu.year
+            LEFT JOIN taxonomy_ranked t ON t.npi = pu.npi
+            LEFT JOIN nucc_dedup u ON u.code_upper = t.taxonomy_code
+        ),
         non_drug_lines AS (
             SELECT
                 l.npi,
                 l.year,
                 ({provider_class_expr})::varchar(32) AS provider_class,
+                COALESCE(psl.specialty, 'unknown')::varchar AS specialty,
                 l.procedure_code,
                 CASE
                     WHEN UPPER(BTRIM(COALESCE(l.place_of_service, ''))) = 'F' THEN 'F'
@@ -665,6 +687,7 @@ _PROC_OE_CTES_TEMPLATE = """
             {proc_code_join}
             LEFT JOIN pg_temp.pq_p1_npi_base nb ON nb.npi = l.npi
             LEFT JOIN pg_temp.pq_p1_enrichment pe ON pe.npi = l.npi
+            LEFT JOIN provider_specialty_lookup psl ON psl.npi = l.npi AND psl.year = l.year
             WHERE {years_filter_loc}
               AND ({drug_cond})
               AND l.total_services IS NOT NULL
@@ -679,6 +702,7 @@ _PROC_OE_CTES_TEMPLATE = """
                 l.npi,
                 l.year,
                 ({provider_class_expr}),
+                COALESCE(psl.specialty, 'unknown'),
                 l.procedure_code,
                 CASE
                     WHEN UPPER(BTRIM(COALESCE(l.place_of_service, ''))) = 'F' THEN 'F'
@@ -692,36 +716,41 @@ _PROC_OE_CTES_TEMPLATE = """
                 npi,
                 year,
                 provider_class,
+                specialty,
                 procedure_code,
                 pos_key,
                 (SUM(line_allowed) / NULLIF(SUM(line_services), 0.0))::float8 AS unit_allowed
             FROM non_drug_lines
-            GROUP BY npi, year, provider_class, procedure_code, pos_key
+            GROUP BY npi, year, provider_class, specialty, procedure_code, pos_key
         ),
         proc_pos_state_bench AS (
             SELECT
                 year,
                 provider_class,
+                specialty,
                 procedure_code,
                 pos_key,
                 line_state,
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unit_allowed) AS bench_unit
             FROM non_drug_lines
             WHERE line_state IS NOT NULL
+              AND specialty <> 'unknown'
               AND unit_allowed IS NOT NULL AND unit_allowed > 0.0
-            GROUP BY year, provider_class, procedure_code, pos_key, line_state
+            GROUP BY year, provider_class, specialty, procedure_code, pos_key, line_state
             HAVING COUNT(*) >= {min_state_peer_n}
         ),
         proc_pos_nat_bench AS (
             SELECT
                 year,
                 provider_class,
+                specialty,
                 procedure_code,
                 pos_key,
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unit_allowed) AS bench_unit
             FROM non_drug_nat_provider_lines
-            WHERE unit_allowed IS NOT NULL AND unit_allowed > 0.0
-            GROUP BY year, provider_class, procedure_code, pos_key
+            WHERE specialty <> 'unknown'
+              AND unit_allowed IS NOT NULL AND unit_allowed > 0.0
+            GROUP BY year, provider_class, specialty, procedure_code, pos_key
             HAVING COUNT(*) >= {min_nat_peer_n}
         ),
         provider_proc_scored AS (
@@ -740,12 +769,14 @@ _PROC_OE_CTES_TEMPLATE = """
             LEFT JOIN proc_pos_state_bench sb
               ON sb.year = nl.year
              AND sb.provider_class = nl.provider_class
+             AND sb.specialty = nl.specialty
              AND sb.procedure_code = nl.procedure_code
              AND sb.pos_key = nl.pos_key
              AND sb.line_state = nl.line_state
             LEFT JOIN proc_pos_nat_bench nb
               ON nb.year = nl.year
              AND nb.provider_class = nl.provider_class
+             AND nb.specialty = nl.specialty
              AND nb.procedure_code = nl.procedure_code
              AND nb.pos_key = nl.pos_key
             GROUP BY nl.npi, nl.year
@@ -841,6 +872,7 @@ def _phase1_procedure_ctes(ctx: dict[str, Any]) -> str:
     proc_oe_ctes = _PROC_OE_CTES_TEMPLATE.format(
         schema=schema,
         table_name=PricingProviderProcedureLocation.__tablename__,
+        provider_table=PricingProvider.__tablename__,
         proc_code_join=proc_code_join,
         provider_class_expr=_provider_class_case_sql("COALESCE(nb.entity_type_code, 0)", "pe"),
         years_filter_loc=_years_filter_sql(ctx, "l.year"),
@@ -1229,7 +1261,18 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                       AND fo.mean_fac_cost_bene IS NOT NULL
                       AND fo.beta_cost_bene IS NOT NULL
                       AND fo.beta_cost_bene <> 'NaN'::float8
-                    THEN (fr.raw_cost_per_bene * EXP(-fo.beta_cost_bene * (fr.facility_service_share - fo.mean_fac_cost_bene)))::float8
+                    THEN (
+                        fr.raw_cost_per_bene * EXP(
+                            LEAST(
+                                {fac_net_exp_max},
+                                GREATEST(
+                                    {fac_net_exp_min},
+                                    (-fo.beta_cost_bene + COALESCE(fo.gamma_site_cost_bene, 0.0))
+                                    * (fr.facility_service_share - fo.mean_fac_cost_bene)
+                                )
+                            )
+                        )
+                    )::float8
                     ELSE fr.raw_cost_per_bene
                 END AS cost_med_per_bene,
                 CASE
@@ -1268,7 +1311,7 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                 fr.bene_avg_risk_score,
                 fr.facility_service_share,
                 fr.dual_eligible_share,
-                'claims_pricing_v3'::varchar AS source,
+                'claims_pricing_v4'::varchar AS source,
                 NOW() AS updated_at
             FROM feature_raw fr
             LEFT JOIN specialty_fac_ols fo
@@ -1300,8 +1343,33 @@ def _fac_ols_metric_sql(metric_col: str, suffix: str) -> str:
     )
 
 
+def _fac_ols_cost_bene_sql() -> str:
+    """Return v4.0 non-positive Part B facility OLS slope and gated institutional site-of-care proxy."""
+    valid_pred = (
+        "raw_cost_per_bene > 0.0 AND raw_cost_per_bene <> 'NaN'::float8 AND raw_cost_per_bene < 'Infinity'::float8 "
+        "AND facility_service_share IS NOT NULL AND facility_service_share <> 'NaN'::float8 "
+        "AND facility_service_share BETWEEN 0.0 AND 1.0"
+    )
+    return (
+        f"AVG(facility_service_share) FILTER (WHERE {valid_pred}) AS mean_fac_cost_bene, "
+        f"CASE WHEN COUNT(*) FILTER (WHERE {valid_pred}) >= {FACILITY_OLS_MIN_N} "
+        f"AND COALESCE(VAR_POP(facility_service_share) FILTER (WHERE {valid_pred}), 0.0) >= {FACILITY_OLS_MIN_VAR} "
+        f"THEN LEAST({FACILITY_OLS_COST_SLOPE_MAX_V4}, GREATEST({FACILITY_OLS_COST_SLOPE_MIN_V4}, "
+        f"(COVAR_POP(LN(raw_cost_per_bene), facility_service_share) FILTER (WHERE {valid_pred})) "
+        f"/ (VAR_POP(facility_service_share) FILTER (WHERE {valid_pred})))) "
+        f"ELSE 0.0 END::float8 AS beta_cost_bene, "
+        f"CASE WHEN provider_class = 'clinician' "
+        f"AND COUNT(*) FILTER (WHERE {valid_pred}) >= {FACILITY_OLS_MIN_N} "
+        f"AND COALESCE(VAR_POP(facility_service_share) FILTER (WHERE {valid_pred}), 0.0) >= {FACILITY_OLS_MIN_VAR} "
+        f"AND AVG(facility_service_share) FILTER (WHERE {valid_pred}) "
+        f"BETWEEN {FACILITY_SITE_MIN_MEAN_SHARE} AND {FACILITY_SITE_MAX_MEAN_SHARE} "
+        f"THEN {FACILITY_SITE_LOG_SURCHARGE}::float8 "
+        f"ELSE 0.0::float8 END AS gamma_site_cost_bene"
+    )
+
+
 def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> tuple[str, ...]:
-    """Build v3.0 provider quality features using analyzed temp tables and short-circuit drug checks."""
+    """Build v4.0 provider quality features with specialty-stratified O/E and site-of-care cost proxy."""
     med_exprs = _phase1_medical_expressions(ctx)
     insert_sql = _PHASE1_BUILD_FEATURES_TEMPLATE.format(
         schema=ctx["schema"],
@@ -1325,8 +1393,10 @@ def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> tuple[str, ...]:
         hcc_cost_beta=HCC_COST_BETA,
         hcc_approp_beta=HCC_APPROP_BETA,
         fac_ols_cost_day_sql=_fac_ols_metric_sql("raw_cost_per_day", "cost_day"),
-        fac_ols_cost_bene_sql=_fac_ols_metric_sql("raw_cost_per_bene", "cost_bene"),
+        fac_ols_cost_bene_sql=_fac_ols_cost_bene_sql(),
         fac_ols_util_sql=_fac_ols_metric_sql("raw_util_day_rate", "util"),
+        fac_net_exp_min=FACILITY_NET_EXP_MIN,
+        fac_net_exp_max=FACILITY_NET_EXP_MAX,
     )
     return (
         *_phase1_identity_temp_statements(ctx),

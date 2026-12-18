@@ -1240,7 +1240,7 @@ def test_round11_pricing_overrides_and_legacy_feature_fallback():
         feature_table_available=True,
     )
     legacy_target_by_field = {"peer_count": 120, "geography_scope": "national", "payload_lower": {"target_cost": 120.0}}
-    assert len(scoring._evaluate_cost_for_candidate(legacy_observed, legacy_target_by_field, False)) == 1
+    assert len(scoring._evaluate_cost_for_candidate(legacy_observed, legacy_target_by_field, False, use_v4=False)) == 1
 
 
 def test_round11_claims_unknown_amount_and_offline_migration(monkeypatch):

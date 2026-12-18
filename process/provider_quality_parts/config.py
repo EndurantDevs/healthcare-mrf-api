@@ -139,7 +139,18 @@ def _validated_subsecond_lock_timeout(raw_timeout: str, default: str = "200ms") 
     return f"{millis}ms"
 
 
-PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v3.1")).strip() or "v3.1"
+_BUILD_MODEL_VERSION_RE = re.compile(r"^v4\.\d+(?:\.\d+)?$")
+
+
+def _validated_build_model_version(raw_version: str | None) -> str:
+    """Validate that v4.0 SQL materialization uses a strict numeric v4.x model_version label."""
+    cleaned = str(raw_version or "v4.0").strip() or "v4.0"
+    if not _BUILD_MODEL_VERSION_RE.fullmatch(cleaned):
+        raise ValueError(f"Provider quality v4.0 materialization requires a v4.x model_version, got {cleaned!r}")
+    return cleaned
+
+
+PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v4.0")).strip() or "v4.0"
 PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS = _is_environment_enabled(
     "HLTHPRT_PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS",
     default=False,

@@ -321,7 +321,11 @@ def _patch_quality_tables(monkeypatch, *, include_peer_target: bool = False):
     async def is_table_available(_session, table_name):
         return table_name in available_tables
 
+    async def fake_resolve_active_model_version(_session, **_kwargs):
+        return pricing_module.PROVIDER_QUALITY_MODEL_VERSION
+
     monkeypatch.setattr(pricing_module, "_is_table_available", is_table_available)
+    monkeypatch.setattr(pricing_module, "resolve_active_quality_model_version", fake_resolve_active_model_version)
 
 
 def _empty_quality_cohort():

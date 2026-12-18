@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
 import json
+import math
 import os
 import types
 import uuid
@@ -1972,6 +1973,13 @@ def _live_override_cohort_row(**cohort_overrides):
         "target_cost": 400.0,
     }
     cohort_row_map.update(cohort_overrides)
+    peer_n = int(cohort_row_map["peer_count"])
+    log_target_cost = math.log(float(cohort_row_map["target_cost"]))
+    cohort_row_map.setdefault("peer_n_cost", peer_n)
+    cohort_row_map.setdefault("target_log_cost_sum", peer_n * log_target_cost)
+    cohort_row_map.setdefault("target_log_cost_sq_sum", peer_n * (log_target_cost**2 + 0.25))
+    cohort_row_map.setdefault("cost_p01", math.log(50.0))
+    cohort_row_map.setdefault("cost_p99", math.log(5000.0))
     return {"row_data": cohort_row_map}
 
 
@@ -1988,6 +1996,8 @@ def _live_override_results(*, cohort_rows, total_services=120.0, provider_type=N
     if provider_type is not None:
         provider_profile_map["provider_type"] = provider_type
     return [
+        FakeResult(scalar="mrf.pricing_provider_quality_score"),
+        FakeResult(rows=[{"model_version": "v4.0"}]),
         FakeResult(rows=[provider_profile_map]),
         FakeResult(scalar=None),
         FakeResult(scalar="mrf.pricing_qpp_provider"),

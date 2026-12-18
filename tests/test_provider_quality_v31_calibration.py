@@ -24,34 +24,18 @@ def _reset_pricing_catalog_cache():
 
 
 def test_v31_weights_deadband_and_weighted_cost_domain_aggregation():
-    """Verify v3.1 domain weights (0.40/0.20/0.40), ln(1.30) deadband, and 80/20 cost aggregation."""
-    assert scoring_math.MODEL_VERSION_V3 == "v3.1"
-    assert scoring_math.WEIGHT_COST == pytest.approx(0.40)
-    assert scoring_math.WEIGHT_APPROPRIATENESS == pytest.approx(0.20)
-    assert scoring_math.WEIGHT_EFFECTIVENESS == pytest.approx(0.40)
+    """Verify frozen v3.1 weights (0.40/0.20/0.40), v4.0 weights (0.50/0.10/0.40), deadband, and cost agg."""
+    assert (scoring_math.MODEL_VERSION_V3, scoring_math.MODEL_VERSION_V4) == ("v3.1", "v4.0")
+    assert scoring_math.BASE_DOMAIN_WEIGHTS_V3 == {"cost": 0.40, "appropriateness": 0.20, "effectiveness": 0.40}
+    assert scoring_math.BASE_DOMAIN_WEIGHTS == {"cost": 0.50, "appropriateness": 0.10, "effectiveness": 0.40}
     assert scoring_math.WEIGHT_RX == pytest.approx(0.0)
     assert scoring_math.APPROP_DEADBAND_RATIO == pytest.approx(1.30)
 
-    neutral_approp = scoring_math.compute_appropriateness_measure_v3(
-        observed_day_rate=1.29,
-        effective_bene_n=200.0,
-        loo_peer_n=100,
-        loo_log_mean=0.0,
-        loo_tau_sq=0.09,
-        min_peer_n=30,
-    )
-    assert neutral_approp is not None
-    assert neutral_approp["log_risk_ratio"] == pytest.approx(0.0)
+    neutral_approp = scoring_math.compute_appropriateness_measure_v3(1.29, 200.0, 100, 0.0, 0.09, 30)
+    assert neutral_approp is not None and neutral_approp["log_risk_ratio"] == pytest.approx(0.0)
     assert scoring_math.logistic_score_from_rr(neutral_approp["risk_ratio"]) == pytest.approx(50.0)
 
-    excess_approp = scoring_math.compute_appropriateness_measure_v3(
-        observed_day_rate=1.50,
-        effective_bene_n=200.0,
-        loo_peer_n=100,
-        loo_log_mean=0.0,
-        loo_tau_sq=0.09,
-        min_peer_n=30,
-    )
+    excess_approp = scoring_math.compute_appropriateness_measure_v3(1.50, 200.0, 100, 0.0, 0.09, 30)
     assert excess_approp is not None and excess_approp["log_risk_ratio"] > 0.0
 
     proc_measure_map = {
@@ -331,4 +315,4 @@ def test_v31_cost_column_avoids_per_bene_mixing():
             "target_log_cost_sq_sum": 2520.0,
         },
     }
-    assert _evaluate_cost_for_candidate(observed_map, candidate_map, is_self_member=False) == []
+    assert _evaluate_cost_for_candidate(observed_map, candidate_map, is_self_member=False, use_v4=False) == []

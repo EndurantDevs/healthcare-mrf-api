@@ -150,6 +150,7 @@ from api.provider_quality_split import (
     enrich_materialized_score_modes,
     enrich_provider_list_split_pillars,
     load_materialized_quality_domains,
+    resolve_active_quality_model_version,
 )
 from api.provider_quality_split import (
     ProviderQualityResponseIdentity as _ProviderQualityResponseIdentity,
@@ -166,8 +167,13 @@ from api.provider_quality_values import as_bool as _as_bool
 from api.provider_quality_values import empty_domain_payload as _empty_domain_payload
 from api.provider_quality_values import estimated_benchmark_modes_for_profile as _estimated_benchmark_modes_for_profile
 from api.provider_quality_values import (
+    estimated_quality_cohort_context,
+    first_stored_model_version,
+    format_live_variant_payload,
     is_generic_procedure_bucket,
+    resolve_unavailable_mode_and_geography,
 )
+from api.provider_quality_values import is_live_mode_payload_available as _is_live_mode_payload_available
 from api.provider_quality_values import is_value_match_or_generic as _is_value_match_or_generic
 from api.provider_quality_values import normalize_cohort_level as _normalize_cohort_level
 from api.provider_quality_values import normalize_peer_geography_scope as _normalize_peer_geography_scope
@@ -290,6 +296,7 @@ from db.procedure_taxonomy_signal_sql import (
 )
 from process.provider_quality_parts.scoring_math import (
     MODEL_VERSION_V3,
+    MODEL_VERSION_V4,
     cost_level_from_rr,
     estimated_confidence_v3,
     evaluate_tier_v3,
@@ -421,7 +428,7 @@ PROCEDURE_MATCH_THRESHOLD_DEFAULT = 0.30
 SCORE_VARIANTS_SCOPE_PROVIDER = "provider"
 SCORE_VARIANTS_SCOPE_VALUES = (SCORE_VARIANTS_SCOPE_PROVIDER,)
 PROVIDER_QUALITY_MODEL_VERSION = (
-    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", MODEL_VERSION_V3)).strip() or MODEL_VERSION_V3
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", MODEL_VERSION_V4)).strip() or MODEL_VERSION_V4
 )
 PROVIDER_QUALITY_MIN_ZIP_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_ZIP_MIN_PEER_N", "30")), 1)
 PROVIDER_QUALITY_MIN_STATE_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_MIN_STATE_PEER_N", "30")), 1)
@@ -3821,25 +3828,7 @@ def _estimated_quality_cohort_context(
     peer_count: int,
 ) -> dict[str, Any]:
     """Shape the peer-cohort evidence for one estimated score."""
-
-    geography_value = (
-        "US"
-        if cohort.mode == "national"
-        else (profile.get("zip5") if cohort.mode == "zip" else profile.get("state_key"))
-    )
-    return {
-        "selected_geography": _selected_geography_label(
-            "national" if cohort.mode == "national" else cohort.mode,
-            geography_value,
-        ),
-        "selected_cohort_level": None,
-        "peer_count": peer_count,
-        "specialty_key": cohort.specialty_key,
-        "taxonomy_code": cohort.taxonomy_code,
-        "procedure_bucket": None,
-        "computed_live": False,
-        "procedure_match_threshold": None,
-    }
+    return estimated_quality_cohort_context(profile, cohort, peer_count, _selected_geography_label)
 
 
 async def _load_precomputed_estimated_mode(
@@ -3849,6 +3838,7 @@ async def _load_precomputed_estimated_mode(
     year: int,
     mode: str,
     identity: _EstimatedQualityIdentity,
+    model_version: str | None = None,
 ) -> dict[str, Any] | None:
     """O(1) lookup against precomputed predictive cohort quantiles on peer_target."""
     return await load_precomputed_estimated_mode_v3(
@@ -3862,6 +3852,7 @@ async def _load_precomputed_estimated_mode(
             specialty_key=identity.specialty_key,
             taxonomy_code=identity.taxonomy_code,
             provider_class=identity.provider_class,
+            model_version=model_version,
         ),
         {
             "row_to_dict": _row_to_dict,
@@ -3921,6 +3912,7 @@ async def _load_estimated_quality_modes(
     benchmark_mode: str | None = None,
     taxonomy_code_override: str | None = None,
     specialty_key_override: str | None = None,
+    model_version: str | None = None,
 ) -> dict[str, dict[str, Any] | None]:
     """Try O(1) precomputed peer_target lookup first, probing v3 existence only on a miss."""
     scores_by_benchmark_mode: dict[str, dict[str, Any] | None] = dict.fromkeys(QUALITY_BENCHMARK_MODE_ORDER)
@@ -3933,7 +3925,12 @@ async def _load_estimated_quality_modes(
         has_precomputed_hit = False
         for mode in candidate_modes:
             precomputed = await _load_precomputed_estimated_mode(
-                session, profile=profile, year=year, mode=mode, identity=identity
+                session,
+                profile=profile,
+                year=year,
+                mode=mode,
+                identity=identity,
+                model_version=model_version,
             )
             if precomputed is not None:
                 scores_by_benchmark_mode[mode] = precomputed
@@ -4285,8 +4282,9 @@ def _build_live_mode_payload_for_candidate(
     procedure_match_threshold: float,
     selected_candidate: dict[str, Any] | None,
     qpp_candidate: dict[str, Any] | None = None,
+    model_version: str | None = None,
 ) -> dict[str, Any]:
-    """Build a live v3.0 quality-score payload for one explicit candidate."""
+    """Build a live quality-score payload for one explicit candidate."""
     candidate_list = [candidate for candidate in (selected_candidate, qpp_candidate) if candidate is not None]
     return score_live_candidates_v3(
         LiveScoreRequest(
@@ -4298,6 +4296,7 @@ def _build_live_mode_payload_for_candidate(
             procedure_match_threshold=procedure_match_threshold,
             build_candidate_context=_live_candidate_context,
             build_mode_payload=_build_quality_mode_payload,
+            model_version=model_version,
         )
     )
 
@@ -4311,6 +4310,7 @@ def _build_live_mode_payload(
     taxonomy_code: str | None,
     requested_procedure_codes: set[str],
     procedure_match_threshold: float,
+    model_version: str | None = None,
 ) -> dict[str, Any]:
     effective_specialty = specialty_key or observed_data.get("feature_specialty_key")
     effective_taxonomy = taxonomy_code or observed_data.get("feature_taxonomy_code")
@@ -4342,6 +4342,7 @@ def _build_live_mode_payload(
             procedure_match_threshold=procedure_match_threshold,
             build_candidate_context=_live_candidate_context,
             build_mode_payload=_build_quality_mode_payload,
+            model_version=model_version,
         )
     )
 
@@ -4354,6 +4355,7 @@ def _build_live_variant_payload(
     taxonomy_code: str | None,
     procedure_match_threshold: float,
     candidate: dict[str, Any],
+    model_version: str | None = None,
 ) -> dict[str, Any]:
     mode_payload = _build_live_mode_payload_for_candidate(
         benchmark_mode=benchmark_mode,
@@ -4362,40 +4364,9 @@ def _build_live_variant_payload(
         taxonomy_code=taxonomy_code,
         procedure_match_threshold=procedure_match_threshold,
         selected_candidate=candidate,
+        model_version=model_version,
     )
-    cohort_context = mode_payload.get("cohort_context") or {}
-    return {
-        "benchmark_mode": benchmark_mode,
-        "tier": mode_payload.get("tier"),
-        "score_0_100": mode_payload.get("score_0_100"),
-        "overall": mode_payload.get("overall"),
-        "domains": mode_payload.get("domains"),
-        "clinical_quality": mode_payload.get("clinical_quality"),
-        "cost_efficiency": mode_payload.get("cost_efficiency"),
-        "curation_checks": mode_payload.get("curation_checks"),
-        "cohort_context": cohort_context,
-        "strict_match": bool(candidate.get("specialty_match") and candidate.get("taxonomy_match")),
-        "procedure_match_ratio": _as_float(candidate.get("procedure_match_ratio")),
-    }
-
-
-def _is_live_mode_payload_available(payload: dict[str, Any] | None) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    if payload.get("score_0_100") is None:
-        return False
-    if str(payload.get("score_method") or "").strip().lower() == "unavailable":
-        return False
-    context = payload.get("cohort_context")
-    if not isinstance(context, dict):
-        return False
-    if context.get("selected_geography") not in (None, ""):
-        return True
-    if context.get("selected_cohort_level") not in (None, ""):
-        return True
-    if _as_int(context.get("peer_count")) is not None:
-        return True
-    return False
+    return format_live_variant_payload(benchmark_mode, mode_payload, candidate, _as_float)
 
 
 def _normalize_order(raw_order: Any):
@@ -8025,8 +7996,15 @@ async def get_pricing_provider_score(request, npi: str):
         year_used: int,
         year_source_value: str,
         allow_estimated_fallback: bool = True,
+        active_model_version: str | None = None,
     ):
         """Return a fallback provider quality response for the selected year and benchmark mode."""
+        resolved_model_version = active_model_version or await resolve_active_quality_model_version(
+            session,
+            year=year_used,
+            ctx=_split_enrichment_context(),
+            default_version=PROVIDER_QUALITY_MODEL_VERSION,
+        )
         profile = await _load_provider_quality_profile(session, npi=provider_npi, year=year_used)
         reasons = _provider_quality_unavailable_reasons(profile, benchmark_mode=benchmark_mode)
         if not allow_estimated_fallback:
@@ -8052,6 +8030,7 @@ async def get_pricing_provider_score(request, npi: str):
                     scores_by_benchmark_mode=scores_by_benchmark_mode,
                     profile=profile,
                     allow_estimated_fallback=allow_estimated_fallback,
+                    active_model_version=resolved_model_version,
                 ),
                 ctx=_split_enrichment_context(),
             )
@@ -8078,6 +8057,7 @@ async def get_pricing_provider_score(request, npi: str):
                     benchmark_mode=benchmark_mode,
                     taxonomy_code_override=taxonomy_code,
                     specialty_key_override=specialty_key,
+                    model_version=resolved_model_version,
                 )
             except sanic.exceptions.ServiceUnavailable:
                 raise
@@ -8103,24 +8083,12 @@ async def get_pricing_provider_score(request, npi: str):
             else:
                 reasons.append("no_matching_peer_cohort")
 
-        selected_mode = benchmark_mode or (
-            "zip"
-            if profile and profile.get("zip5")
-            else "state"
-            if profile and profile.get("state_key")
-            else "national"
+        selected_mode, selected_geography = resolve_unavailable_mode_and_geography(
+            profile, benchmark_mode, _selected_geography_label
         )
-        selected_geography = None
-        if profile is not None:
-            if selected_mode == "zip" and profile.get("zip5"):
-                selected_geography = _selected_geography_label("zip", profile.get("zip5"))
-            elif profile.get("state_key"):
-                selected_geography = _selected_geography_label("state", profile.get("state_key"))
-            elif profile.get("zip5"):
-                selected_geography = _selected_geography_label("zip", profile.get("zip5"))
         unavailable_row, unavailable_context = _build_unavailable_score_row_and_context(
             _UnavailableScoreSpec(
-                model_version=PROVIDER_QUALITY_MODEL_VERSION,
+                model_version=resolved_model_version,
                 selected_mode=selected_mode,
                 profile=profile,
                 data_coverage=_estimated_data_coverage_score(profile or {}) if profile else None,
@@ -8148,12 +8116,19 @@ async def get_pricing_provider_score(request, npi: str):
                 year, year_source = await _resolve_year(session, provider_table, year)
         else:
             year, year_source = await _resolve_year(session, provider_table, year)
+        active_model_version = await resolve_active_quality_model_version(
+            session,
+            year=year,
+            ctx=_split_enrichment_context(),
+            default_version=PROVIDER_QUALITY_MODEL_VERSION,
+        )
         observed_data = await _load_provider_quality_observed(session, npi=provider_npi, year=year)
         if observed_data is None:
             return await _fallback_response(
                 year_used=year,
                 year_source_value=year_source,
                 allow_estimated_fallback=not bool(procedure_codes),
+                active_model_version=active_model_version,
             )
 
         requested_procedure_codes = await _resolve_procedure_override_codes(
@@ -8184,6 +8159,7 @@ async def get_pricing_provider_score(request, npi: str):
                 taxonomy_code=taxonomy_code,
                 requested_procedure_codes=requested_procedure_codes,
                 procedure_match_threshold=procedure_match_threshold,
+                model_version=active_model_version,
             )
             if _is_live_mode_payload_available(mode_payload):
                 scores_by_benchmark_mode[mode] = mode_payload
@@ -8224,6 +8200,7 @@ async def get_pricing_provider_score(request, npi: str):
                         taxonomy_code=provider_taxonomy_code,
                         procedure_match_threshold=procedure_match_threshold,
                         candidate=candidate,
+                        model_version=active_model_version,
                     )
                     for candidate in mode_candidates
                 ]
@@ -8238,6 +8215,7 @@ async def get_pricing_provider_score(request, npi: str):
                     year_used=year,
                     year_source_value=year_source,
                     allow_estimated_fallback=should_allow_estimated_fallback,
+                    active_model_version=active_model_version,
                 )
         else:
             if not available_modes:
@@ -8245,6 +8223,7 @@ async def get_pricing_provider_score(request, npi: str):
                     year_used=year,
                     year_source_value=year_source,
                     allow_estimated_fallback=should_allow_estimated_fallback,
+                    active_model_version=active_model_version,
                 )
             selected_mode = available_modes[0]
             selected_payload = scores_by_benchmark_mode[selected_mode]
@@ -8261,6 +8240,7 @@ async def get_pricing_provider_score(request, npi: str):
                 profile=observed_data,
                 allow_estimated_fallback=should_allow_estimated_fallback,
                 variants_by_benchmark_mode=variants_by_benchmark_mode,
+                active_model_version=active_model_version,
             ),
             ctx=_split_enrichment_context(),
         )
@@ -8306,7 +8286,9 @@ async def get_pricing_provider_score(request, npi: str):
         and str(score_entry.get("score_method") or "direct").strip().lower() != "unavailable"
     ]
     if not usable_score_rows:
-        return await _fallback_response(year_used=year, year_source_value=year_source)
+        return await _fallback_response(
+            year_used=year, year_source_value=year_source, active_model_version=first_stored_model_version(score_rows)
+        )
 
     scores_by_mode_raw: dict[str, dict[str, Any]] = {}
     for score_entry in usable_score_rows:
@@ -8319,7 +8301,11 @@ async def get_pricing_provider_score(request, npi: str):
         score_data = scores_by_mode_raw.get(selected_mode)
         if score_data is None:
             if any(str(entry.get("benchmark_mode") or "").strip().lower() == selected_mode for entry in score_rows):
-                return await _fallback_response(year_used=year, year_source_value=year_source)
+                return await _fallback_response(
+                    year_used=year,
+                    year_source_value=year_source,
+                    active_model_version=first_stored_model_version(score_rows),
+                )
             raise sanic.exceptions.NotFound(f"Provider quality score not found for benchmark_mode='{selected_mode}'")
     else:
         selected_mode = None
