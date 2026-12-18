@@ -43,6 +43,22 @@ class _Phase:
 
 
 _PHASE: ContextVar[_Phase | None] = ContextVar("network_phase_transaction", default=None)
+_WORKER_POOL_FACTORY: ContextVar[object | None] = ContextVar("network_worker_pool_factory", default=None)
+
+
+@contextmanager
+def network_worker_pool_factory(factory):
+    """Bind a lazy on-demand worker pool factory for post-commit candidate DDL and scoring."""
+    token = _WORKER_POOL_FACTORY.set(factory)
+    try:
+        yield
+    finally:
+        _WORKER_POOL_FACTORY.reset(token)
+
+
+def current_worker_pool_factory():
+    """Return the active lazy worker pool factory, or None outside a configured worker."""
+    return _WORKER_POOL_FACTORY.get()
 
 
 def _now():
@@ -95,6 +111,16 @@ async def commit_phase(connection, *, after_seconds=0.0):
     phase.commits += 1
     for name, value in phase.build_settings:
         await connection.execute("SELECT set_config($1,$2,true)", name, value)
+
+
+async def commit_phase_delta(connection, *, after_seconds=0.0) -> int:
+    """Commit the active phase and return the number of phase commits performed (1 or 0)."""
+    phase = _phase(connection)
+    if phase is None:
+        return 0
+    commits_before = phase.commits
+    await commit_phase(connection, after_seconds=after_seconds)
+    return phase.commits - commits_before
 
 
 def _live_relation(descriptor):

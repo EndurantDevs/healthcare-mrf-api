@@ -102,19 +102,13 @@ def _loo_score_expr(credit_alias: str = "c", *, has_inline_logits: bool = False)
     return f"FLOOR(100.0 / (1.0 + exp(-GREATEST(-15.0, LEAST(15.0, {loo_logit})))) + 0.5)::int"
 
 
-def _loo_lateral_subquery_sql(
-    credit_table: str | None,
-    *,
-    has_inline_logits: bool = False,
-    has_priority_column: bool = False,
-) -> str:
-    loo_score_sql = _loo_score_expr("c", has_inline_logits=has_inline_logits)
+def _loo_credit_rows_sql(credit_table: str | None, *, has_inline_logits: bool) -> str:
+    """Build UNION ALL arms supplying per-parent positive logits from inline JSONB or legacy credit table."""
     arms = []
     if has_inline_logits:
         arms.append(
             "SELECT key AS parent_key, value::real AS pos_logit "
-            "FROM jsonb_each_text(a.payer_positive_logits) "
-            "WHERE left(key, 1) <> '_'"
+            "FROM jsonb_each_text(a.payer_positive_logits) WHERE left(key, 1) <> '_'"
         )
     if credit_table:
         legacy_only = " AND a.payer_positive_logits IS NULL" if has_inline_logits else ""
@@ -122,7 +116,18 @@ def _loo_lateral_subquery_sql(
             f"SELECT parent_key, pos_logit FROM {credit_table} legacy "
             "WHERE legacy.npi = COALESCE(a.npi, a.inferred_npi) AND legacy.building_key = a.building_key" + legacy_only
         )
-    credit_rows_sql = " UNION ALL ".join(arms)
+    return " UNION ALL ".join(arms)
+
+
+def _loo_lateral_subquery_sql(
+    credit_table: str | None,
+    *,
+    has_inline_logits: bool = False,
+    has_priority_column: bool = False,
+) -> str:
+    """Render the per-office lateral LOO score aggregation subquery with single-pass score evaluation."""
+    loo_score_sql = _loo_score_expr("c", has_inline_logits=has_inline_logits)
+    credit_rows_sql = _loo_credit_rows_sql(credit_table, has_inline_logits=has_inline_logits)
     priority_col = "pn.match_priority" if has_priority_column else "0"
     order_clause = (
         "ORDER BY m.match_priority ASC, cardinality(m.net_ids) ASC, m.loo_score ASC"
@@ -131,34 +136,26 @@ def _loo_lateral_subquery_sql(
     )
     return f"""(
         WITH matched AS MATERIALIZED (
-            SELECT
-                pn.net_ids,
-                {priority_col} AS match_priority,
-                LEAST(
-                    COALESCE(g.confidence_score, 100),
-                    LEAST(100, GREATEST(0,
-                        CASE
-                            WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0
-                            WHEN LOWER(COALESCE(g.address_precision, '')) = 'city_zip' THEN LEAST(10, {loo_score_sql})
-                            ELSE {loo_score_sql}
-                        END
-                    ))
-                )::smallint AS loo_score
+            SELECT pn.net_ids, {priority_col} AS match_priority,
+                LEAST(COALESCE(g.confidence_score, 100), LEAST(100, GREATEST(0, CASE
+                    WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0
+                    WHEN LOWER(COALESCE(g.address_precision, '')) = 'city_zip' THEN LEAST(10, {loo_score_sql})
+                    ELSE {loo_score_sql} END)))::smallint AS loo_score
               FROM ({credit_rows_sql}) AS c
               JOIN parent_nets AS pn ON pn.parent_key = c.parent_key
              WHERE g.canonical_network_ids && pn.net_ids
         )
-        SELECT
-            array_agg(sc.score ORDER BY u.ord) AS scores,
-            MAX(sc.score)::smallint AS max_score
-          FROM unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)
-          CROSS JOIN LATERAL (
-            SELECT COALESCE(
+        SELECT array_agg(sc.score ORDER BY sc.ord) AS scores, MAX(sc.score)::smallint AS max_score
+          FROM (
+            SELECT u.ord, COALESCE(
                 (SELECT m.loo_score FROM matched AS m WHERE u.network_id = ANY(m.net_ids) {order_clause} LIMIT 1),
                 LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint
             ) AS score
+              FROM unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)
+             WHERE EXISTS (SELECT 1 FROM matched)
+            OFFSET 0
           ) AS sc
-         WHERE EXISTS (SELECT 1 FROM matched)
+         HAVING COUNT(*) > 0
     )"""
 
 
@@ -289,6 +286,24 @@ def _loo_geo_select_expressions(columns: Sequence[str], enrichment_exprs: Mappin
     return ",\n        ".join(select_exprs)
 
 
+def _loo_address_join_sql(base_address_table: str, all_ids_sql: str, *, uses_carried_loo: bool) -> str:
+    """Build the LEFT JOIN clause supplying score-provenance address columns for inline LOO."""
+    from process.network_geo_search_parallel import carried_score_lateral_sql
+
+    if uses_carried_loo:
+        return carried_score_lateral_sql(all_ids_sql)
+    address_source = (
+        base_address_table if base_address_table.lstrip().startswith(("(", "ONLY ")) else f"ONLY {base_address_table}"
+    )
+    return (
+        f"LEFT JOIN {address_source} AS a\n"
+        "        ON a.location_key = g.location_key\n"
+        "       AND a.global_logit IS NOT NULL\n"
+        "       AND a.building_key IS NOT NULL\n"
+        f"       AND g.canonical_network_ids && {all_ids_sql}"
+    )
+
+
 def _render_loo_geo_insert_sql(
     target_table: str,
     staged_table: str,
@@ -296,6 +311,8 @@ def _render_loo_geo_insert_sql(
     columns: Sequence[str],
     plan: _LooScorePlan,
     enrichment: _GeoSearchEnrichmentInputs | None = None,
+    *,
+    uses_carried_loo: bool = False,
 ) -> str:
     """Render the ordered inline-LOO geo-search INSERT for a resolved score plan."""
     has_priority = bool(plan.fallback_networks_by_parent)
@@ -314,15 +331,8 @@ def _render_loo_geo_insert_sql(
     parent_cte_hdr = (
         "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
     )
-    cte_blocks = [
-        f"""{parent_cte_hdr} AS (
-        VALUES {parent_values_sql}
-    )""",
-        *enrichment_ctes,
-    ]
-    address_source = (
-        base_address_table if base_address_table.lstrip().startswith(("(", "ONLY ")) else f"ONLY {base_address_table}"
-    )
+    cte_blocks = [f"{parent_cte_hdr} AS (\n        VALUES {parent_values_sql}\n    )", *enrichment_ctes]
+    address_join_sql = _loo_address_join_sql(base_address_table, all_ids_sql, uses_carried_loo=uses_carried_loo)
     join_suffix = ("\n      " + "\n      ".join(enrichment_joins)) if enrichment_joins else ""
     return f"""
     WITH {", ".join(cte_blocks)}
@@ -330,11 +340,7 @@ def _render_loo_geo_insert_sql(
     SELECT
         {select_list}
       FROM {staged_table} AS g
-      LEFT JOIN {address_source} AS a
-        ON a.location_key = g.location_key
-       AND a.global_logit IS NOT NULL
-       AND a.building_key IS NOT NULL
-       AND g.canonical_network_ids && {all_ids_sql}
+      {address_join_sql}
       LEFT JOIN LATERAL {lateral_sql} AS loo ON a.location_key IS NOT NULL{join_suffix}
      ORDER BY (COALESCE(loo.max_score, g.max_network_score) >= {_DEFAULT_MIN_ADDRESS_SCORE}) DESC,
               public.ST_GeoHash(g.geo::public.geometry), g.location_key
@@ -866,22 +872,56 @@ def _plain_geo_insert_sql(
     """
 
 
-async def copy_geo_search_with_loo_scores(
+async def _execute_parallel_geo_ctas(
     connection,
     target_table: str,
     staged_table: str,
+    loo_scores_table: str | None,
+    public_columns: Sequence[str],
+    enrichment: _GeoSearchEnrichmentInputs,
+) -> str:
+    """Create the sorted final geo-search table via parallel Gather-Merge CTAS with exact schema verification."""
+    from process.network_geo_search_parallel import render_parallel_geo_ctas_sql, table_column_signature
+
+    expected_signature = await table_column_signature(connection, target_table)
+    ctas_sql = render_parallel_geo_ctas_sql(
+        target_table,
+        staged_table,
+        loo_scores_table,
+        public_columns,
+        enrichment,
+        default_min_score=_DEFAULT_MIN_ADDRESS_SCORE,
+    )
+    await connection.execute(f"DROP TABLE {target_table}")
+    status = await with_build_settings(connection, ctas_sql, extra_settings=(("work_mem", "1GB"),))
+    await connection.execute(
+        f"ALTER TABLE {target_table} "
+        "ALTER COLUMN canonical_network_ids SET NOT NULL, "
+        "ALTER COLUMN npi_exists SET NOT NULL, "
+        "ALTER COLUMN zip5_valid SET NOT NULL, "
+        "ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
+    )
+    actual_signature = await table_column_signature(connection, target_table)
+    if expected_signature and actual_signature != expected_signature:
+        raise ValueError("Network geo search parallel CTAS column signature differs")
+    row_count = int(status.removeprefix("SELECT "))
+    return f"INSERT 0 {row_count}"
+
+
+async def _resolve_staged_loo_context(
+    connection,
+    staged_table: str,
     layout: CompactNetworkLayout,
     *,
-    control_schema: str | None = None,
-) -> tuple[str, dict[str, object]]:
-    """Copy staged geo-search rows in score+GeoHash order, computing LOO scores and v3 facts inline."""
-    enrichment = await _resolve_enrichment_inputs(connection, layout.base)
-    npi_input_before = (
-        await _read_npi_generation_key(connection, enrichment.npi_generation_table)
-        if enrichment.has_provider_facts
-        else None
+    control_schema: str | None,
+) -> tuple[tuple[str, ...], bool, _LooScorePlan | None, str | None]:
+    from process.network_geo_search_parallel import (
+        LOO_CARRY_COLUMNS,
+        compute_parallel_loo_scores,
+        filter_public_staged_columns,
     )
-    extra_columns = ("entity_type_code", "primary_taxonomy_array", "npi_exists", "zip5_valid")
+    from process.network_phase_transactions import current_worker_pool_factory
+
     attribute_rows = await connection.fetch(
         """
         SELECT attname
@@ -893,28 +933,95 @@ async def copy_geo_search_with_loo_scores(
         """,
         staged_table,
     )
-    staged_columns = tuple(str(attribute_row["attname"]) for attribute_row in attribute_rows)
+    raw_staged_columns = tuple(str(attribute_row["attname"]) for attribute_row in attribute_rows)
+    has_carried_loo = set(LOO_CARRY_COLUMNS) <= set(raw_staged_columns)
+    staged_columns = filter_public_staged_columns(raw_staged_columns)
+    await connection.execute(f"ANALYZE {staged_table}")
+    loo_scores_table: str | None = None
+    pool_factory = current_worker_pool_factory()
+    if has_carried_loo and pool_factory is not None:
+        loo_plan, loo_scores_table = await compute_parallel_loo_scores(
+            connection,
+            layout.ref_map.schema_name,
+            staged_table,
+            layout,
+            control_schema=control_schema,
+            pool_factory=pool_factory,
+        )
+        if loo_scores_table is not None:
+            return staged_columns, has_carried_loo, loo_plan, loo_scores_table
     loo_plan = await _resolve_loo_score_plan(
         connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
     )
-    if loo_plan is None:
-        insert_sql = _plain_geo_insert_sql(target_table, staged_table, staged_columns, extra_columns, enrichment)
-    else:
-        insert_sql = _render_loo_geo_insert_sql(
-            target_table,
-            staged_table,
-            score_address_rows(layout),
-            (*staged_columns, *extra_columns),
-            loo_plan,
-            enrichment,
-        )
-    status = await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "2GB"),))
-    npi_input_after = (
+    return staged_columns, has_carried_loo, loo_plan, None
+
+
+async def _confirm_consistent_npi_input(
+    connection,
+    enrichment: _GeoSearchEnrichmentInputs,
+    npi_input_before: dict[str, object] | None,
+) -> dict[str, object] | None:
+    """Confirm npi_result_generation stayed unchanged across copy under a fresh phase snapshot."""
+    from process.network_phase_transactions import commit_phase_delta
+
+    if npi_input_before is None:
+        return None
+    await commit_phase_delta(connection)
+    npi_input_after = await _read_npi_generation_key(connection, enrichment.npi_generation_table)
+    return npi_input_before if npi_input_before == npi_input_after else None
+
+
+async def copy_geo_search_with_loo_scores(
+    connection,
+    target_table: str,
+    staged_table: str,
+    layout: CompactNetworkLayout,
+    *,
+    control_schema: str | None = None,
+) -> tuple[str, dict[str, object]]:
+    """Copy staged geo-search rows in score+GeoHash order, computing LOO scores and v3 facts inline."""
+    from process.network_geo_search_parallel import drop_table_best_effort
+    from process.network_phase_transactions import current_worker_pool_factory
+
+    extra_columns = ("entity_type_code", "primary_taxonomy_array", "npi_exists", "zip5_valid")
+    staged_columns, has_carried_loo, loo_plan, loo_scores_table = await _resolve_staged_loo_context(
+        connection, staged_table, layout, control_schema=control_schema
+    )
+    enrichment = await _resolve_enrichment_inputs(connection, layout.base)
+    npi_input_before = (
         await _read_npi_generation_key(connection, enrichment.npi_generation_table)
-        if npi_input_before is not None
+        if enrichment.has_provider_facts
         else None
     )
-    npi_input = npi_input_before if npi_input_before is not None and npi_input_before == npi_input_after else None
+    try:
+        if loo_plan is None or loo_scores_table is not None:
+            status = await _execute_parallel_geo_ctas(
+                connection,
+                target_table,
+                staged_table,
+                loo_scores_table,
+                (*staged_columns, *extra_columns),
+                enrichment,
+            )
+        else:
+            insert_sql = _render_loo_geo_insert_sql(
+                target_table,
+                staged_table,
+                score_address_rows(layout),
+                (*staged_columns, *extra_columns),
+                loo_plan,
+                enrichment,
+                uses_carried_loo=has_carried_loo,
+            )
+            status = await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "1GB"),))
+    except BaseException:
+        pool_factory = current_worker_pool_factory()
+        if loo_scores_table is not None and pool_factory is not None:
+            await drop_table_best_effort(pool_factory, loo_scores_table)
+        raise
+    if loo_scores_table is not None:
+        await connection.execute(f"DROP TABLE IF EXISTS {loo_scores_table}")
+    npi_input = await _confirm_consistent_npi_input(connection, enrichment, npi_input_before)
     return status, {
         "zip5_valid_populated": bool(enrichment.zcta_table),
         "provider_facts_populated": bool(enrichment.has_provider_facts and npi_input is not None),

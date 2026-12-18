@@ -82,6 +82,7 @@ _UNFINISHED_OUTPUTS = (
     "network_slice_ref_stage",
     "network_geo_search",
     "network_geo_search_staged",
+    "network_geo_search_loo_scores",
 )
 
 

@@ -229,7 +229,14 @@ async def materialize_factored_composition(connection, schema_name: str, source_
     source_mem_name, source_sets_name = source_stage.table_name, source_stage.factored_sets_table
     source_mem, source_sets = "pg_temp." + _identifier(source_mem_name), "pg_temp." + _identifier(source_sets_name)
 
-    async with build_settings_scope(connection, extra_settings=(("max_parallel_maintenance_workers", "4"),)):
+    async with build_settings_scope(
+        connection,
+        extra_settings=(
+            ("work_mem", "1GB"),
+            ("maintenance_work_mem", "4GB"),
+            ("max_parallel_maintenance_workers", "8"),
+        ),
+    ):
         await connection.execute(
             f"INSERT INTO {target_sets}(network_set_id,network_ids) "
             f"SELECT network_set_id,network_ids FROM {source_sets}"
@@ -271,15 +278,16 @@ async def verify_factored_retention_rows(connection, copy_target, candidate, rec
         if staged_rows != receipt["source_rows"]:
             raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
         return
-    counts = await connection.fetchrow(
-        f"""SELECT
-          (SELECT COALESCE(sum(membership_rows),0)::bigint FROM {mem_rel}) AS effective,
-          (SELECT count(*) FROM {suppressed_rel}) AS suppressed,
-          (SELECT count(*) FROM {added_rel}) AS added,
-          EXISTS(SELECT 1 FROM {mem_rel} m LEFT JOIN {sets_rel} s USING(network_set_id)
-            WHERE s.network_set_id IS NULL OR m.membership_rows % cardinality(s.network_ids) <> 0)
-            AS has_invalid_set"""
-    )
+    async with optional_build_settings_scope(connection):
+        counts = await connection.fetchrow(
+            f"""SELECT
+              (SELECT COALESCE(sum(membership_rows),0)::bigint FROM {mem_rel}) AS effective,
+              (SELECT count(*) FROM {suppressed_rel}) AS suppressed,
+              (SELECT count(*) FROM {added_rel}) AS added,
+              EXISTS(SELECT 1 FROM {mem_rel} m LEFT JOIN {sets_rel} s USING(network_set_id)
+                WHERE s.network_set_id IS NULL OR m.membership_rows % cardinality(s.network_ids) <> 0)
+                AS has_invalid_set"""
+        )
     if (
         counts["effective"],
         counts["suppressed"],
@@ -345,7 +353,7 @@ async def _count_factored_distinct_pairs(connection, schema: str):
     hasher_cls = _native_slice_hasher_cls()
     if hasher_cls is not None:
         hasher = hasher_cls()
-        async with optional_build_settings_scope(connection):
+        async with optional_build_settings_scope(connection, extra_settings=(("work_mem", "1GB"),)):
             await _stream_factored_into_hasher(connection, schema, hasher)
         distinct_memberships, matched_locations = await drain_operation(
             asyncio.to_thread(hasher.prepare_v2_factored), preserve_cancellation=True
@@ -390,7 +398,7 @@ async def prepare_factored_accounting_work(connection, schema: str, office_sourc
             ) addr_chk ON b.location_key IS NOT NULL"""
     )
     address_invalid_pred = "" if bindings_verified else " OR addr_chk.addr_matches <> 1"
-    async with optional_build_settings_scope(connection):
+    async with optional_build_settings_scope(connection, extra_settings=(("work_mem", "1GB"),)):
         binding_check = await connection.fetchrow(
             f"""SELECT
               COALESCE(sum(m.membership_rows),0)::bigint AS membership_rows,
@@ -519,7 +527,7 @@ async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: P
         if hasher_cls is None or not hasattr(connection, "copy_to_table"):
             return await _prepare_v2_slices_factored_sql(connection, copy_target)
         hasher = hasher_cls()
-        async with optional_build_settings_scope(connection):
+        async with optional_build_settings_scope(connection, extra_settings=(("work_mem", "1GB"),)):
             await _stream_factored_into_hasher(connection, schema, hasher)
         await drain_operation(asyncio.to_thread(hasher.prepare_v2_factored), preserve_cancellation=True)
     elif not hasattr(connection, "copy_to_table"):

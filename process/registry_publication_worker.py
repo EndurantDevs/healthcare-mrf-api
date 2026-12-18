@@ -7,7 +7,7 @@ import os
 import re
 import sys
 import traceback
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from uuid import UUID
 
@@ -378,6 +378,26 @@ async def _close_pool(pool):
         raise
 
 
+def _lazy_worker_pool_factory(url, sql_limits):
+    """Return an on-demand bounded pool factory with explicit SQL limit verification on every connection."""
+
+    @asynccontextmanager
+    async def open_worker_pool(max_workers: int = 4):
+        """Open a short-lived verified pool for post-commit parallel DDL or scoring and close on exit."""
+        bounded_workers = max(1, min(int(max_workers), 6))
+        options_by_name = _pool_options(url, bounded_workers, sql_limits)
+        if sql_limits is not None:
+            options_by_name["init"] = sql_limits.verify
+            options_by_name["setup"] = sql_limits.verify
+        pool = await asyncpg.create_pool(**options_by_name)
+        try:
+            yield _BoundedPool(pool, sql_limits.connect_timeout_seconds) if sql_limits is not None else pool
+        finally:
+            await _close_pool(pool)
+
+    return open_worker_pool
+
+
 def _summary(result_by_name):
     if result_by_name is None:
         return {"state": "no_work"}
@@ -733,14 +753,17 @@ async def run_registry_publication_worker(config, *, membership_refresh_request_
             if membership_refresh_request_id is not None:
                 async with lifecycle.acquire() as connection:
                     await _require_membership_refresh_request(connection, consumer, membership_refresh_request_id)
-            result_by_name = await consume_registry_publication_once(
-                lifecycle_pool=lifecycle,
-                execution_pool=execution,
-                authorize=authorize,
-                config=consumer,
-                initial_address_sources=config.initial_address_sources,
-                plan_metadata_client=plan_metadata_client,
-            )
+            from process.network_phase_transactions import network_worker_pool_factory
+
+            with network_worker_pool_factory(_lazy_worker_pool_factory(config.execution_url, config.sql_limits)):
+                result_by_name = await consume_registry_publication_once(
+                    lifecycle_pool=lifecycle,
+                    execution_pool=execution,
+                    authorize=authorize,
+                    config=consumer,
+                    initial_address_sources=config.initial_address_sources,
+                    plan_metadata_client=plan_metadata_client,
+                )
     return _summary(result_by_name)
 
 
