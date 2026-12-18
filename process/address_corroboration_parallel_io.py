@@ -44,9 +44,25 @@ _SCORE_COLUMNS = (
 _SCORED_UPDATE_COLUMN_SET = frozenset(_SCORE_COLUMNS[1:])
 _DEFAULT_EXPORT_MIN_PAGES = 8_192
 _DEFAULT_MAX_EXPORT_WORKERS = 8
+_DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS = 4
 _DEFAULT_MAX_APPLY_WORKERS = 8
 _LARGE_SCORE_LOAD_MIN_PAGES = 8_192
 _WORKER_LOCK_TIMEOUT = "30s"
+_DISABLE_COORDINATOR_TIMEOUTS_SQL = (
+    "SELECT set_config('idle_in_transaction_session_timeout', '0', true), "
+    "CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL "
+    "THEN set_config('transaction_timeout', '0', true) END"
+)
+
+
+def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, min(maximum, int(raw)))
+    except ValueError:
+        return default
 
 
 @dataclass(frozen=True)
@@ -71,6 +87,7 @@ class _ExportJob:
     output_path: Path
     query: str
     force_hash_join: bool = False
+    parallel_workers: int = 0
 
 
 @dataclass(frozen=True)
@@ -437,10 +454,22 @@ def _append_mrf_export_jobs(
 def _build_sharded_jobs(
     ctx: _ShardedJobContext,
     ranges_by_stream: dict[str, list[tuple[int | None, int | None]]],
+    *,
+    alias_parallel_workers: int | None = None,
 ) -> tuple[list[_ExportJob], CorroborationExportManifest]:
     """Assemble per-stream COPY export jobs and their corresponding manifest paths."""
     aliases_path = ctx.temp_dir / "aliases.tsv"
-    jobs: list[_ExportJob] = [_ExportJob("aliases", aliases_path, ctx.config.alias_query)]
+    if alias_parallel_workers is None:
+        alias_parallel_workers = _env_int(
+            "HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS",
+            _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS,
+            minimum=0,
+            maximum=8,
+        )
+    resolved_alias_workers = alias_parallel_workers if len(ranges_by_stream["stage"]) > 1 else 0
+    jobs: list[_ExportJob] = [
+        _ExportJob("aliases", aliases_path, ctx.config.alias_query, parallel_workers=resolved_alias_workers)
+    ]
     stage_paths = _append_stage_export_jobs(ctx, ranges_by_stream["stage"], jobs)
     fhir_sources_path, fhir_paths = _append_fhir_export_jobs(ctx, ranges_by_stream["fhir"], jobs)
     issuer_parents_path, mrf_paths = _append_mrf_export_jobs(ctx, ranges_by_stream["mrf"], jobs)
@@ -494,8 +523,10 @@ async def _run_snapshot_export_worker(
                 await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
                 await worker_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
                 await worker_conn.execute("SET LOCAL TIME ZONE 'UTC'")
-                await worker_conn.execute("SET LOCAL work_mem = '512MB'")
-                await worker_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                parallel_workers = max(0, min(8, int(job.parallel_workers)))
+                work_mem = "256MB" if parallel_workers > 0 else "512MB"
+                await worker_conn.execute(f"SET LOCAL work_mem = '{work_mem}'")
+                await worker_conn.execute(f"SET LOCAL max_parallel_workers_per_gather = {parallel_workers}")
                 return await _run_export_job(worker_conn, job)
 
 
@@ -557,15 +588,25 @@ async def export_corroboration_inputs_fast(
     temp_dir: Path,
 ) -> CorroborationExportManifest:
     """Export all corroboration TSV inputs under one MVCC snapshot, sharding giant heaps in parallel."""
-    requested_workers = max(
-        1, min(16, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", str(_DEFAULT_MAX_EXPORT_WORKERS))))
+    min_pages = _env_int(
+        "HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", _DEFAULT_EXPORT_MIN_PAGES, minimum=1, maximum=1_000_000_000
     )
-    min_pages = max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", str(_DEFAULT_EXPORT_MIN_PAGES))))
-    worker_budget = _pool_worker_budget(database, requested_workers)
+    alias_parallel_workers = _env_int(
+        "HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS",
+        _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS,
+        minimum=0,
+        maximum=8,
+    )
+    worker_budget = _pool_worker_budget(
+        database,
+        _env_int("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", _DEFAULT_MAX_EXPORT_WORKERS, minimum=1, maximum=16),
+    )
     use_parallel = config.affected_group_table is None and _can_use_parallel_pool(database) and worker_budget >= 2
 
     async with database.acquire_driver() as coord_conn:
         async with coord_conn.transaction(isolation="repeatable_read", readonly=True):
+            # Keep the snapshot/lock coordinator alive while parallel workers stream.
+            await coord_conn.execute(_DISABLE_COORDINATOR_TIMEOUTS_SQL)
             await coord_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
             await coord_conn.execute("SET LOCAL TIME ZONE 'UTC'")
             await coord_conn.execute("SET LOCAL work_mem = '512MB'")
@@ -585,7 +626,9 @@ async def export_corroboration_inputs_fast(
             ranges_by_stream = await _compute_export_shard_ranges(
                 coord_conn, db_schema, stage_table, config, min_pages=min_pages, worker_budget=worker_budget
             )
-            jobs, manifest = _build_sharded_jobs(job_ctx, ranges_by_stream)
+            jobs, manifest = _build_sharded_jobs(
+                job_ctx, ranges_by_stream, alias_parallel_workers=alias_parallel_workers
+            )
             semaphore = asyncio.Semaphore(worker_budget)
             async with asyncio.TaskGroup() as group:
                 tasks = [
@@ -809,6 +852,8 @@ async def _rewrite_fresh_stage_with_scores(
             created_tables.append(tables.compact_table)
         async with database.acquire_driver() as coord_conn:
             async with coord_conn.transaction():
+                # Keep the SHARE ROW EXCLUSIVE coordinator alive while parallel compact inserts run.
+                await coord_conn.execute(_DISABLE_COORDINATOR_TIMEOUTS_SQL)
                 await coord_conn.execute(f"LOCK TABLE {db_schema}.{stage_table} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
                 await _copy_stage_into_compact(
                     database,

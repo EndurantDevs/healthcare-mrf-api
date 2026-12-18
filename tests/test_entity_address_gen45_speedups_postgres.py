@@ -844,3 +844,175 @@ async def test_parallel_geo_rewrite_parity_and_rollback_with_postgis(monkeypatch
         assert context_by_key["geo_assurance_direct_logged"] is True
         assert await native._stage_table_persistence("mrf", _STAGE) == "p"
         assert await _read_rows(database, _STAGE) == expected
+
+
+def test_alias_export_job_enables_gather_parallelism_only_when_stage_sharded(monkeypatch, tmp_path: Path):
+    """Unsharded alias query enables Gather parallelism on large sharded stages while ctid shards stay at 0."""
+    from process import address_corroboration_scoring as scoring
+
+    monkeypatch.delenv("HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS", raising=False)
+    ctx = parallel_io._ShardedJobContext(
+        db_schema="mrf",
+        stage_table="stage_tbl",
+        config=_minimal_corroboration_config(is_fresh_stage=True),
+        overlay_config=scoring.FhirOverlayExportConfig(
+            has_dataset_table=False,
+            has_source_table=False,
+            has_overlay_premise_key=False,
+        ),
+        precompute=parallel_io._CoordinatorPrecompute(None, "integer", None),
+        temp_dir=tmp_path,
+    )
+    ranges_by_stream = {"stage": [(None, 10), (10, None)], "fhir": [(None, None)], "mrf": [(None, None)]}
+    jobs, _ = parallel_io._build_sharded_jobs(ctx, ranges_by_stream)
+    assert jobs[0].stream_name == "aliases" and jobs[0].parallel_workers == 4
+    assert all(job.parallel_workers == 0 for job in jobs[1:])
+
+    for raw_value, expected in (("", 4), ("not-an-int", 4), ("0", 0), ("99", 8)):
+        monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS", raw_value)
+        override_jobs, _ = parallel_io._build_sharded_jobs(ctx, ranges_by_stream)
+        assert override_jobs[0].parallel_workers == expected
+
+    monkeypatch.delenv("HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS", raising=False)
+    unsharded_jobs, _ = parallel_io._build_sharded_jobs(
+        ctx, {"stage": [(None, None)], "fhir": [(None, None)], "mrf": [(None, None)]}
+    )
+    assert all(job.parallel_workers == 0 for job in unsharded_jobs)
+
+
+def _install_tight_idle_timeout(database, monkeypatch) -> None:
+    """Wrap database.acquire_driver so every connection starts with an 80ms idle-in-transaction timeout."""
+    from contextlib import asynccontextmanager
+
+    orig_acquire = database.acquire_driver
+
+    @asynccontextmanager
+    async def _tight_idle_acquire():
+        async with orig_acquire() as conn:
+            await conn.execute("SET SESSION idle_in_transaction_session_timeout = '80ms'")
+            try:
+                yield conn
+            finally:
+                if not conn.is_closed():
+                    await conn.execute("RESET idle_in_transaction_session_timeout")
+
+    monkeypatch.setattr(database, "acquire_driver", _tight_idle_acquire)
+
+
+async def _verify_corroboration_idle_timeout(database, schema: str, tmp_path: Path, monkeypatch) -> None:
+    """Verify corroboration export and compact score rewrite coordinators survive beyond the 80ms timeout."""
+    from process import address_corroboration_scoring as scoring
+
+    seen_settings_by_stream: dict[str, list[tuple[str, str]]] = {}
+    compact_insert_calls: list[int] = []
+    orig_run_export = parallel_io._run_export_job
+    orig_insert_chunk = parallel_io._insert_compact_score_chunk
+
+    async def _slow_export(raw_conn, job):
+        gather = str(await raw_conn.fetchval("SHOW max_parallel_workers_per_gather"))
+        work_mem = str(await raw_conn.fetchval("SHOW work_mem"))
+        seen_settings_by_stream.setdefault(job.stream_name, []).append((gather, work_mem))
+        await raw_conn.execute("SELECT pg_sleep(0.22)")
+        return await orig_run_export(raw_conn, job)
+
+    async def _slow_insert_chunk(*args, **kwargs):
+        compact_insert_calls.append(1)
+        await asyncio.sleep(0.22)
+        return await orig_insert_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(parallel_io, "_run_export_job", _slow_export)
+    monkeypatch.setattr(parallel_io, "_insert_compact_score_chunk", _slow_insert_chunk)
+
+    overlay_cfg = scoring.FhirOverlayExportConfig(
+        has_dataset_table=False, has_source_table=False, has_overlay_premise_key=False
+    )
+    manifest = await parallel_io.export_corroboration_inputs_fast(
+        database, schema, "stage_idle", _minimal_corroboration_config(is_fresh_stage=True), overlay_cfg, tmp_path
+    )
+    assert manifest.stage_rows == 30
+    assert seen_settings_by_stream["aliases"] == [("4", "256MB")]
+    assert seen_settings_by_stream["stage"] and set(seen_settings_by_stream["stage"]) == {("0", "512MB")}
+
+    score_file = tmp_path / "scores_idle.tsv"
+    score_file.write_text("loc_1\tbldg_1\t0\t0\t0\t0\t0\tf\t\\N\t-0.5\t38\t1\t{}\n", encoding="utf-8")
+    await parallel_io.apply_scores_to_stage_fast(
+        database, schema, "stage_idle", (score_file,), expected_rows=1, is_fresh_stage=True
+    )
+    assert compact_insert_calls and await database.scalar(f"SELECT COUNT(*) FROM {schema}.stage_idle") == 30
+
+
+async def _verify_alias_and_geo_idle_timeout(database, schema: str, monkeypatch) -> None:
+    """Verify ctid alias validation and geo snapshot coordinators survive beyond the 80ms timeout."""
+    alias_shard_calls: list[int] = []
+    orig_alias_shard = post_stage_fast._run_alias_ctid_shard
+
+    async def _slow_alias_shard(*args, **kwargs):
+        alias_shard_calls.append(1)
+        await asyncio.sleep(0.22)
+        return await orig_alias_shard(*args, **kwargs)
+
+    monkeypatch.setattr(post_stage_fast, "_run_alias_ctid_shard", _slow_alias_shard)
+    assert await post_stage_fast._has_validated_alias_ctid(
+        native,
+        schema,
+        "raw_stage",
+        is_address_canon_available=False,
+        checksum_ranges=[(0, 30), (30, 61)],
+        concurrency=2,
+        context={},
+        run_id=None,
+    )
+    assert alias_shard_calls
+
+    async with database.transaction():
+        await database.status("SET LOCAL idle_in_transaction_session_timeout = '80ms'")
+        snap_id = await geo_rewrite._export_validated_snapshot(database)
+        assert parallel_io._SNAPSHOT_ID_RE.fullmatch(snap_id)
+        await asyncio.sleep(0.22)
+        assert await database.scalar("SELECT 1") == 1
+
+
+@pytest.mark.asyncio
+async def test_parallel_coordinators_survive_tight_idle_in_transaction_timeout(monkeypatch, tmp_path: Path):
+    """Snapshot and rewrite coordinators disable idle_in_transaction_session_timeout while workers run."""
+    database, schema = await _connect_local_db(monkeypatch)
+    monkeypatch.delenv("HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS", raising=False)
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_APPLY_WORKERS", "2")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_ALIAS_CTID_MIN_PAGES", "1")
+    try:
+        await _create_unified_stage_copies(database, schema, ("stage_idle",))
+        await database.status(f"ALTER TABLE {schema}.stage_idle ADD COLUMN IF NOT EXISTS payer_positive_logits jsonb")
+        await database.status(f"ALTER TABLE {schema}.stage_idle SET UNLOGGED")
+        await database.status(
+            f"""
+            INSERT INTO {schema}.stage_idle (
+                location_key, entity_type, entity_id, npi, address_key, premise_key,
+                type, checksum, first_line, city_name, state_code, zip5
+            )
+            SELECT 'loc_' || i, 'npi', (1000000000 + i)::text, 1000000000 + i,
+                   ('00000000-0000-0000-0000-' || lpad(i::text, 12, '0'))::uuid,
+                   ('00000000-0000-0000-0001-' || lpad(i::text, 12, '0'))::uuid,
+                   'practice', i, repeat('100 Main St ', 120) || i, 'Austin', 'TX', '78701'
+              FROM generate_series(1, 30) AS i
+            """
+        )
+        await _seed_alias_integrity_fixtures(database, schema)
+        await database.status(
+            f"INSERT INTO {schema}.address_archive_v2 VALUES ('00000000-0000-0000-0000-000000009999', 't', NULL)"
+        )
+        await database.status(
+            f"UPDATE {schema}.address_alias_v1 SET revoked_at = NULL "
+            "WHERE source_address_key = '00000000-0000-0000-0000-000000000005'"
+        )
+        await database.status(
+            f"UPDATE {schema}.raw_stage SET address_key = '00000000-0000-0000-0000-000000009999' "
+            "WHERE address_key = '00000000-0000-0000-0000-000000000005'"
+        )
+        _install_tight_idle_timeout(database, monkeypatch)
+        await _verify_corroboration_idle_timeout(database, schema, tmp_path, monkeypatch)
+        await _verify_alias_and_geo_idle_timeout(database, schema, monkeypatch)
+    finally:
+        await database.status(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await database.disconnect()

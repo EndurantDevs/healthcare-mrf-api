@@ -530,6 +530,8 @@ async def _has_validated_alias_ctid(
     alias_table = native.address_alias_sql.ADDRESS_ALIAS_TABLE
     async with native.db.acquire_driver() as coord_conn:
         async with coord_conn.transaction(isolation="repeatable_read", readonly=True):
+            # Keep the snapshot/lock coordinator alive while parallel ctid alias workers run.
+            await coord_conn.execute(parallel_io._DISABLE_COORDINATOR_TIMEOUTS_SQL)
             await coord_conn.execute(f"SET LOCAL lock_timeout = '{_POST_STAGE_LOCK_TIMEOUT}'")
             await coord_conn.execute(
                 f"LOCK TABLE {', '.join(_alias_lock_relations(native, db_schema, raw_table))} IN ACCESS SHARE MODE"
