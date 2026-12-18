@@ -631,3 +631,102 @@ def test_empty_cached_pages_require_search_semantics_or_exact_terminal_accountin
         )
         == expected_error
     )
+
+
+def _split_mismatch_checkpoint_fixture():
+    config = directory._build_partition_config(
+        {"start": "2024-01-01T00:00:00Z", "end": "resolved_now", "ceiling": 2, "minimum_width_seconds": 1}
+    )
+    prior_end = datetime.datetime(2024, 1, 2, tzinfo=datetime.UTC)
+    failed_plan = directory._new_last_updated_partition_plan(replace(config, end=prior_end))
+    failed_plan.observe_count("root", directory.CountObservation.exact(4))
+    failed_plan.observe_count("root.0", directory.CountObservation.exact(2))
+    failed_plan.observe_count("root.1", directory.CountObservation.exact(1))
+    assert failed_plan.failure is not None and failed_plan.failure.code == "split_count_mismatch"
+    start_hash = directory._last_updated_partition_start_hash("PractitionerRole", config)
+    checkpoint_by_field = {
+        "canonical_api_base": BASE,
+        "resource_type": "PractitionerRole:LastUpdatedPartition",
+        "start_url_hash": start_hash,
+        "owner_run_id": "run-parent",
+        "state": directory.PAGINATION_CHECKPOINT_ACTIVE,
+        "completed_at": None,
+        "pages_processed": 4,
+        "rows_processed": 0,
+        "completeness_json": {},
+        "next_url": directory._last_updated_partition_checkpoint_payload(
+            config,
+            failed_plan,
+            directory.LastUpdatedCompletenessCensus(unfiltered_pre=4, ranged_root_pre=4),
+        ),
+    }
+    return config, start_hash, prior_end, checkpoint_by_field
+
+
+@pytest.mark.asyncio
+async def test_direct_retry_renews_untouched_split_count_mismatch_partition_census(monkeypatch):
+    config, start_hash, prior_end, checkpoint_by_field = _split_mismatch_checkpoint_fixture()
+    context = directory.PaginationCheckpointContext(
+        canonical_api_base=BASE,
+        source_ids=[SOURCE_ID],
+        source_scope_hash="scope-hash",
+        acquisition_root_run_id="run-parent",
+        owner_run_id="run-retry",
+        retry_of_run_id="run-parent",
+        dataset_id="pdds-1",
+        lineage_verified=True,
+    )
+    adopt_mock = AsyncMock()
+    save_mock = AsyncMock()
+    zero_counts = directory.LastUpdatedPartitionProofCounts(0, 0, 0, 0, 0, 0)
+    monkeypatch.setattr(directory, "_has_matching_pagination_checkpoint_identity", lambda *_args: True)
+    monkeypatch.setattr(directory, "_adopt_pagination_checkpoint_owner", adopt_mock)
+    monkeypatch.setattr(directory, "_legacy_partition_candidate_proof_counts", AsyncMock(return_value=zero_counts))
+    monkeypatch.setattr(directory, "_save_last_updated_partition_plan", save_mock)
+
+    resumed_state = await directory._resume_partition_plan(
+        context, "PractitionerRole", config, checkpoint_by_field, start_hash
+    )
+
+    adopt_mock.assert_awaited_once()
+    save_mock.assert_awaited_once()
+    assert resumed_state.plan.status is directory.PlanStatus.COUNTING
+    assert resumed_state.plan.failure is None
+    assert resumed_state.plan.windows["root"].end > prior_end
+    assert (resumed_state.pages_processed, resumed_state.rows_processed) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejection_mode", ["same_owner", "staged_rows", "non_zero_rows"])
+async def test_direct_retry_refuses_split_mismatch_renewal_when_guard_fails(monkeypatch, rejection_mode):
+    config, start_hash, _prior_end, checkpoint_by_field = _split_mismatch_checkpoint_fixture()
+    if rejection_mode == "same_owner":
+        checkpoint_by_field["owner_run_id"] = "run-retry"
+    elif rejection_mode == "non_zero_rows":
+        checkpoint_by_field["rows_processed"] = 1
+    context = directory.PaginationCheckpointContext(
+        canonical_api_base=BASE,
+        source_ids=[SOURCE_ID],
+        source_scope_hash="scope-hash",
+        acquisition_root_run_id="run-parent",
+        owner_run_id="run-retry",
+        retry_of_run_id="run-parent",
+        dataset_id="pdds-1",
+        lineage_verified=True,
+    )
+    save_mock = AsyncMock()
+    staged_counts = directory.LastUpdatedPartitionProofCounts(
+        0, 1 if rejection_mode == "staged_rows" else 0, 0, 0, 0, 0
+    )
+    monkeypatch.setattr(directory, "_has_matching_pagination_checkpoint_identity", lambda *_args: True)
+    monkeypatch.setattr(directory, "_adopt_pagination_checkpoint_owner", AsyncMock())
+    monkeypatch.setattr(directory, "_legacy_partition_candidate_proof_counts", AsyncMock(return_value=staged_counts))
+    monkeypatch.setattr(directory, "_save_last_updated_partition_plan", save_mock)
+
+    resumed_state = await directory._resume_partition_plan(
+        context, "PractitionerRole", config, checkpoint_by_field, start_hash
+    )
+
+    save_mock.assert_not_awaited()
+    assert resumed_state.plan.status is directory.PlanStatus.FAILED
+    assert resumed_state.plan.failure is not None and resumed_state.plan.failure.code == "split_count_mismatch"

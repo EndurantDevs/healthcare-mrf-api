@@ -232,6 +232,24 @@ def _partition_audit_group(launch, ancestor_by_field, current_params, *, allow_p
     return group
 
 
+def _is_unserved_partition_resource(timings, resource_rows, resource_name):
+    """Allow an unserved resource omitted from scans only when untouched."""
+    timing = timings.get(resource_name)
+    if (
+        type(timing) is not dict
+        or timing.get("fetch_mode") != "not_started"
+        or timing.get("timing_scope") != "unavailable"
+        or timing.get("timing_available") is not False
+    ):
+        return False
+    if resource_rows is None:
+        return True
+    if type(resource_rows) is not dict:
+        return False
+    row_count = resource_rows.get(resource_name, 0)
+    return type(row_count) is int and row_count == 0
+
+
 def _is_partition_route_parent(launch, ancestor_by_field, current_params):
     """Admit strategy continuity; Source still verifies the full checkpoint and input proof."""
     from process.provider_directory_fhir import _selected_resources
@@ -246,9 +264,14 @@ def _is_partition_route_parent(launch, ancestor_by_field, current_params):
         or type(timings) is not dict
         or type(scans) is not dict
         or set(timings) != resources
-        or set(scans) != resources
+        or not scans
+        or not set(scans).issubset(resources)
         or any(type(timing) is not dict or type(timing.get("fetch_mode")) is not str for timing in timings.values())
     ):
+        return False
+    omitted_resources = resources - set(scans)
+    resource_rows = ancestor_by_field.get("source_audit", {}).get("resource_rows")
+    if any(not _is_unserved_partition_resource(timings, resource_rows, name) for name in omitted_resources):
         return False
     partitioned_resources = {
         name for name, timing in timings.items() if timing.get("fetch_mode") == "last_updated_partition"

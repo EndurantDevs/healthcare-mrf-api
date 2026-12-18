@@ -198,3 +198,52 @@ async def test_original_partition_retry_requires_the_stored_null_root_field(monk
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
     assert result["status"] == "failed"
     assert all(method == "GET" for method, _path, _body in calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [1, 2])
+async def test_stopped_partition_retry_admits_unserved_omitted_endpoint_resource(monkeypatch, depth):
+    lineage_records = partition_rows(depth)
+    source_audit = lineage_records[-2]["source_audit"]
+    active_group = source_audit["active_source_groups"][0]
+    active_group["resource_scans"].pop("Endpoint")
+    active_group["resource_fetch_timing"]["Endpoint"] = {
+        "fetch_mode": "not_started",
+        "timing_scope": "unavailable",
+        "timing_available": False,
+    }
+    source_audit["resource_rows"] = {"Endpoint": 0}
+    _connection, calls, _route = configured_launch(monkeypatch, lineage_records)
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "started"
+    assert sum(method == "POST" for method, _path, _body in calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint_timing", "resource_rows"),
+    [
+        (
+            {"fetch_mode": "checkpoint_complete", "timing_scope": "unavailable", "timing_available": False},
+            {"Endpoint": 0},
+        ),
+        (
+            {"fetch_mode": "not_started", "timing_scope": "paged_acquisition_loop", "timing_available": False},
+            {"Endpoint": 0},
+        ),
+        ({"fetch_mode": "not_started", "timing_scope": "unavailable", "timing_available": True}, {"Endpoint": 0}),
+        ({"fetch_mode": "not_started", "timing_scope": "unavailable", "timing_available": False}, {"Endpoint": 1}),
+        ({"fetch_mode": "not_started", "timing_scope": "unavailable", "timing_available": False}, {"Endpoint": True}),
+    ],
+)
+async def test_stopped_partition_retry_refuses_touched_omitted_resource(monkeypatch, endpoint_timing, resource_rows):
+    lineage_records = partition_rows(1)
+    source_audit = lineage_records[-2]["source_audit"]
+    active_group = source_audit["active_source_groups"][0]
+    active_group["resource_scans"].pop("Endpoint")
+    active_group["resource_fetch_timing"]["Endpoint"] = endpoint_timing
+    source_audit["resource_rows"] = resource_rows
+    _connection, calls, _route = configured_launch(monkeypatch, lineage_records)
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "failed"
+    assert all(method == "GET" for method, _path, _body in calls)
