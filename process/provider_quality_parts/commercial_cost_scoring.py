@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
+
+import numpy as np
 
 from process.provider_quality_parts.scoring_math import (
     confidence_band_from_score,
@@ -385,6 +387,145 @@ def _normalize_stratum_input_keys(
         else:
             normalized_by_key[(str(key), default_pos)] = val
     return normalized_by_key
+
+
+def _integer_median_sorted_array(ordered_rates: np.ndarray) -> int:
+    count = int(ordered_rates.size)
+    mid = count // 2
+    if count % 2 == 1:
+        return int(ordered_rates[mid])
+    return (int(ordered_rates[mid - 1]) + int(ordered_rates[mid]) + 1) // 2
+
+
+def _percentile_cents_sorted_array(ordered_rates: np.ndarray, quantile: float) -> int:
+    count = int(ordered_rates.size)
+    if count == 1:
+        return int(ordered_rates[0])
+    pos = max(0.0, min(1.0, quantile)) * (count - 1)
+    low_idx = math.floor(pos)
+    high_idx = math.ceil(pos)
+    if low_idx == high_idx:
+        return int(ordered_rates[low_idx])
+    weight = pos - low_idx
+    interp = int(ordered_rates[low_idx]) * (1.0 - weight) + int(ordered_rates[high_idx]) * weight
+    return int(math.floor(interp + 0.5))
+
+
+def _filter_stratum_corridor_arrays(
+    npis: np.ndarray,
+    rates: np.ndarray,
+    *,
+    billing_class: str,
+    medicare_ref_cents: int | None,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    if billing_class == "professional":
+        if medicare_ref_cents is not None and medicare_ref_cents > 0:
+            low_cents = max(PROF_MIN_CENTS, int(math.floor(medicare_ref_cents * PROF_MEDICARE_LOW_MULT + 0.5)))
+            high_cents = min(PROF_MAX_CENTS, int(math.floor(medicare_ref_cents * PROF_MEDICARE_HIGH_MULT + 0.5)))
+        else:
+            low_cents, high_cents = PROF_MIN_CENTS, PROF_MAX_CENTS
+        mask = (rates >= low_cents) & (rates <= high_cents)
+        return npis[mask], rates[mask], low_cents, high_cents
+
+    coarse_mask = (rates >= INST_MIN_CENTS) & (rates <= INST_MAX_CENTS)
+    coarse_npis = npis[coarse_mask]
+    coarse_rates = rates[coarse_mask]
+    if coarse_rates.size == 0:
+        return coarse_npis, coarse_rates, INST_MIN_CENTS, INST_MAX_CENTS
+    raw_median = _integer_median_sorted_array(np.sort(coarse_rates))
+    low_cents = max(INST_MIN_CENTS, int(math.floor(raw_median * INST_SELF_LOW_MULT + 0.5)))
+    high_cents = min(INST_MAX_CENTS, int(math.floor(raw_median * INST_SELF_HIGH_MULT + 0.5)))
+    mask = (coarse_rates >= low_cents) & (coarse_rates <= high_cents)
+    return coarse_npis[mask], coarse_rates[mask], low_cents, high_cents
+
+
+def _build_benchmark_stratum_from_sorted_rates(
+    *,
+    code_identity: tuple[str, str, str],
+    selected_key: tuple[str, str],
+    ordered_rates: np.ndarray,
+    corridor_bounds: tuple[int, int],
+    pset_count: int,
+    medicare_ref_cents: int | None,
+    force_ineligible: bool,
+) -> BenchmarkStratum:
+    code_system, code, billing_class = code_identity
+    selected_type, selected_pos = selected_key
+    low_c, high_c = corridor_bounds
+    peer_n = int(ordered_rates.size)
+    p50_c = _integer_median_sorted_array(ordered_rates)
+    comm_to_med = (
+        round_half_up_2(p50_c / medicare_ref_cents)
+        if medicare_ref_cents is not None and medicare_ref_cents > 0
+        else None
+    )
+    return BenchmarkStratum(
+        code_system=code_system,
+        code=code,
+        billing_class=billing_class,
+        negotiated_type_used=selected_type,
+        is_eligible=(peer_n >= MIN_PEER_N) and not force_ineligible,
+        peer_n=peer_n,
+        provider_set_n=pset_count,
+        p10_cents=_percentile_cents_sorted_array(ordered_rates, 0.10),
+        p20_cents=_percentile_cents_sorted_array(ordered_rates, 0.20),
+        p40_cents=_percentile_cents_sorted_array(ordered_rates, 0.40),
+        p50_cents=p50_c,
+        p60_cents=_percentile_cents_sorted_array(ordered_rates, 0.60),
+        p80_cents=_percentile_cents_sorted_array(ordered_rates, 0.80),
+        p90_cents=_percentile_cents_sorted_array(ordered_rates, 0.90),
+        medicare_ref_cents=medicare_ref_cents,
+        sanity_low_cents=low_c,
+        sanity_high_cents=high_c,
+        commercial_to_medicare_median=comm_to_med,
+        npi_rate_cents={},
+        pos_context_used=selected_pos,
+    )
+
+
+def select_benchmark_stratum_arrays(
+    *,
+    code_system: str,
+    code: str,
+    billing_class: str,
+    resolve_stratum_arrays: Callable[[tuple[str, str]], tuple[np.ndarray, np.ndarray] | None],
+    provider_sets_by_type: Mapping[tuple[str, str], int],
+    medicare_ref_cents: int | None,
+    force_ineligible: bool = False,
+) -> tuple[BenchmarkStratum | None, np.ndarray, np.ndarray]:
+    """Select one benchmark stratum directly from NumPy arrays without materializing Python NPI dicts."""
+    best_choice: tuple[tuple[str, str], np.ndarray, np.ndarray, int, int, int] | None = None
+    for stratum_key in _stratum_preference_order(billing_class):
+        resolved = resolve_stratum_arrays(stratum_key)
+        if resolved is None or resolved[0].size == 0:
+            continue
+        filt_npis, filt_rates, low_c, high_c = _filter_stratum_corridor_arrays(
+            resolved[0],
+            resolved[1],
+            billing_class=billing_class,
+            medicare_ref_cents=medicare_ref_cents,
+        )
+        if filt_npis.size == 0:
+            continue
+        pset_count = int(provider_sets_by_type.get(stratum_key, 0))
+        if int(filt_npis.size) >= MIN_PEER_N:
+            best_choice = (stratum_key, filt_npis, filt_rates, low_c, high_c, pset_count)
+            break
+        if best_choice is None or int(filt_npis.size) > int(best_choice[1].size):
+            best_choice = (stratum_key, filt_npis, filt_rates, low_c, high_c, pset_count)
+    if best_choice is None:
+        return None, np.empty(0, dtype=np.uint64), np.empty(0, dtype=np.uint32)
+    selected_key, win_npis, win_rates, low_c, high_c, pset_count = best_choice
+    stratum = _build_benchmark_stratum_from_sorted_rates(
+        code_identity=(code_system, code, billing_class),
+        selected_key=selected_key,
+        ordered_rates=np.sort(win_rates),
+        corridor_bounds=(low_c, high_c),
+        pset_count=pset_count,
+        medicare_ref_cents=medicare_ref_cents,
+        force_ineligible=force_ineligible,
+    )
+    return stratum, win_npis, win_rates
 
 
 def select_benchmark_stratum(

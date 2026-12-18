@@ -20,6 +20,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
+import numpy as np
 from sqlalchemy import text
 
 from api import ptg2_serving as serving
@@ -61,6 +62,14 @@ from process.provider_quality_parts.commercial_cost_scoring import (
     parse_comparable_commercial_atom,
     release_month_as_of_date,
     select_benchmark_stratum,
+    select_benchmark_stratum_arrays,
+)
+from process.provider_quality_parts.commercial_cost_spill import (
+    SPILL_BUCKET_COUNT,
+    ShardedProviderRateSpill,
+    group_bucket_records,
+    read_quality_metadata_token,
+    read_quality_metadata_token_on_session,
 )
 from process.provider_quality_parts.commercial_cost_streaming import (
     MAX_CACHED_PROVIDER_SET_NPIS,
@@ -73,6 +82,7 @@ from process.provider_quality_parts.commercial_cost_v4_reader import (
     V4BuildLimits,
     V4SharedCaches,
     accumulate_v4_binding_code,
+    enforce_code_expansion_cap,
     partition_v4_and_legacy_bindings,
 )
 from process.ptg_parts.ptg2_manifest_artifacts import ManifestReadLimitError
@@ -83,7 +93,7 @@ DEFAULT_MAX_ANCHOR_CODES = 800
 MAX_CODE_OCCURRENCES = 65_536
 MAX_PRICE_HYDRATION_ATOMS = 65_536
 MAX_PROVIDER_SET_NPIS = 250_000
-MAX_CODE_RATE_EXPANSIONS = 25_000_000
+MAX_CODE_RATE_EXPANSIONS = 64_000_000
 PROVIDER_SET_BATCH_SIZE = 20
 COPY_BATCH_SIZE = 5_000
 _MAX_SMALLINT_CODE_INDEX = 32_767
@@ -106,6 +116,7 @@ class AnchorCatalog:
     national_spend: Mapping[str, float]
     specialty_top12: Mapping[str, tuple[tuple[str, float], ...]]
     global_core_top12: tuple[tuple[str, float], ...]
+    metadata_token: tuple[Any, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +155,7 @@ class _HydrationAccumulator:
     truncated_keys: set[tuple[str, str, str]] | None = None
     collectors_by_key: dict[tuple[str, str, str, str, str], CompactNpiRateCollector] | None = None
     expansion_count: int = 0
+    cleared_expansion_count: int = 0
 
     def __post_init__(self) -> None:
         if self.expiry_by_key is None:
@@ -458,9 +470,13 @@ def _record_pset_atoms(
     npis: array,
     acc: _HydrationAccumulator,
 ) -> None:
-    """Record deduplicated atom cents via CompactNpiRateCollector under unified distinct-observation caps."""
+    """Record deduplicated atom cents via CompactNpiRateCollector under unified V4+legacy caps."""
     assert acc.expiry_by_key is not None and acc.truncated_keys is not None and acc.collectors_by_key is not None
     if not len(npis):
+        return
+    raw_npis = np.asarray(npis, dtype=np.int64)
+    positive_npis = raw_npis[raw_npis > 0].astype(np.uint64)
+    if positive_npis.size == 0:
         return
     for bclass, ntype, pos, rate_cents, exp_date in _dedupe_pset_atoms(parsed_atoms):
         if (canon_system, code, bclass) in acc.truncated_keys:
@@ -470,15 +486,14 @@ def _record_pset_atoms(
         if collector is None:
             collector = CompactNpiRateCollector(bclass)
             acc.collectors_by_key[key] = collector
-        is_truncated = False
-        for npi in npis:
-            if collector.add_rate(int(npi), rate_cents):
-                acc.expansion_count += 1
-                if acc.expansion_count > MAX_CODE_RATE_EXPANSIONS:
-                    acc.truncated_keys.add((canon_system, code, bclass))
-                    is_truncated = True
-                    break
-        if is_truncated:
+        collector.add_npi_rate_batch(positive_npis, rate_cents)
+        enforce_code_expansion_cap(
+            canon_system=canon_system,
+            code=code,
+            acc=acc,
+            max_code_rate_expansions=MAX_CODE_RATE_EXPANSIONS,
+        )
+        if (canon_system, code, bclass) in acc.truncated_keys:
             continue
         if exp_date != _SENTINEL_EXPIRY:
             prev_exp = acc.expiry_by_key.get(key)
@@ -739,23 +754,121 @@ def _finalize_canonical_code(
     return strata_list, earliest_expiry
 
 
-def _record_code_strata_into_arrays(
-    code_strata: Sequence[tuple[int, BenchmarkStratum]],
+def _resolve_stratum_arrays_from_acc(
+    acc: _HydrationAccumulator,
     *,
-    strata_list: list[tuple[int, BenchmarkStratum]],
-    provider_rates_by_key: dict[tuple[int, str], tuple[array, array]],
+    code_system: str,
+    code: str,
+    bclass: str,
+    stratum_key: tuple[str, str],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    full_key = (code_system, code, bclass, stratum_key[0], stratum_key[1])
+    collector = (acc.collectors_by_key or {}).pop(full_key, None)
+    raw_npi_map = acc.rates_by_key.pop(full_key, None)
+    if collector is not None:
+        for npi, rates in (raw_npi_map or {}).items():
+            for rate_cents in rates:
+                collector.add_rate(npi, rate_cents)
+        return collector.finalize_arrays()
+    if not raw_npi_map:
+        return None
+    medians_by_npi = _resolve_stratum_medians(None, raw_npi_map, bclass)
+    if not medians_by_npi:
+        return None
+    return (
+        np.fromiter(medians_by_npi.keys(), dtype=np.uint64, count=len(medians_by_npi)),
+        np.fromiter(medians_by_npi.values(), dtype=np.uint32, count=len(medians_by_npi)),
+    )
+
+
+def _clear_class_collectors(
+    collectors_by_key: dict[tuple[str, str, str, str, str], CompactNpiRateCollector],
+    *,
+    code_system: str,
+    code: str,
+    bclass: str,
 ) -> None:
-    """Append finalized stratum rates into compact arrays and strip per-NPI maps from BenchmarkStratum."""
-    for code_index, stratum in code_strata:
-        bclass = stratum.billing_class
-        for npi, rate_cents in stratum.npi_rate_cents.items():
-            pair = provider_rates_by_key.get((npi, bclass))
-            if pair is None:
-                pair = (array("h"), array("I"))
-                provider_rates_by_key[(npi, bclass)] = pair
-            pair[0].append(code_index)
-            pair[1].append(rate_cents)
-        strata_list.append((code_index, replace(stratum, npi_rate_cents={})))
+    leftover_keys = [
+        key for key in list(collectors_by_key) if key[0] == code_system and key[1] == code and key[2] == bclass
+    ]
+    for leftover_key in leftover_keys:
+        collectors_by_key.pop(leftover_key).clear()
+
+
+def _finalize_single_class_into_spill(
+    acc: _HydrationAccumulator,
+    *,
+    code_system: str,
+    code: str,
+    bclass: str,
+    catalog: AnchorCatalog,
+    strata_list: list[tuple[int, BenchmarkStratum]],
+    spill: ShardedProviderRateSpill,
+) -> date | None:
+    collectors_by_key = acc.collectors_by_key or {}
+    psets_by_stratum = {
+        (key[3], key[4]): len(acc.psets_by_key.get(key) or ())
+        for key in (*acc.rates_by_key.keys(), *collectors_by_key.keys())
+        if key[0] == code_system and key[1] == code and key[2] == bclass
+    }
+    stratum, win_npis, win_rates = select_benchmark_stratum_arrays(
+        code_system=code_system,
+        code=code,
+        billing_class=bclass,
+        resolve_stratum_arrays=lambda sk: _resolve_stratum_arrays_from_acc(
+            acc, code_system=code_system, code=code, bclass=bclass, stratum_key=sk
+        ),
+        provider_sets_by_type=psets_by_stratum,
+        medicare_ref_cents=catalog.medicare_ref_cents.get(code),
+        force_ineligible=(code_system, code, bclass) in (acc.truncated_keys or set()),
+    )
+    _clear_class_collectors(collectors_by_key, code_system=code_system, code=code, bclass=bclass)
+    if stratum is None:
+        return None
+    code_index = len(strata_list)
+    if code_index > _MAX_SMALLINT_CODE_INDEX:
+        raise ValueError(f"Benchmark code_index {code_index} exceeds smallint limit")
+    spill.append_code_arrays(code_index=code_index, billing_class=bclass, npis=win_npis, rate_cents=win_rates)
+    strata_list.append((code_index, stratum))
+    if not stratum.is_eligible:
+        return None
+    return (acc.expiry_by_key or {}).get(
+        (code_system, code, bclass, stratum.negotiated_type_used, stratum.pos_context_used)
+    )
+
+
+def _finalize_canonical_code_into_spill(
+    acc: _HydrationAccumulator,
+    *,
+    code_system: str,
+    code: str,
+    catalog: AnchorCatalog,
+    strata_list: list[tuple[int, BenchmarkStratum]],
+    spill: ShardedProviderRateSpill,
+) -> date | None:
+    """Select institutional/professional strata directly from NumPy arrays and spill winning rates."""
+    earliest_expiry: date | None = None
+    collectors_by_key = acc.collectors_by_key or {}
+    present_classes = sorted(
+        {
+            bclass
+            for cs, raw_code, bclass, _, _ in (*acc.rates_by_key.keys(), *collectors_by_key.keys())
+            if cs == code_system and raw_code == code
+        }
+    )
+    for bclass in present_classes:
+        exp_date = _finalize_single_class_into_spill(
+            acc,
+            code_system=code_system,
+            code=code,
+            bclass=bclass,
+            catalog=catalog,
+            strata_list=strata_list,
+            spill=spill,
+        )
+        if exp_date is not None and (earliest_expiry is None or exp_date < earliest_expiry):
+            earliest_expiry = exp_date
+    return earliest_expiry
 
 
 async def _hydrate_canonical_code_across_bindings(
@@ -790,6 +903,62 @@ async def _hydrate_canonical_code_across_bindings(
     return single_acc
 
 
+async def _release_read_transaction(session: Any, *, enabled: bool) -> None:
+    if not enabled:
+        return
+    rollback_fn = getattr(session, "rollback", None)
+    if callable(rollback_fn):
+        await rollback_fn()
+
+
+@dataclass(frozen=True)
+class _CodeStreamLoopOptions:
+    catalog: AnchorCatalog
+    rates_as_of: date
+    max_cached_provider_set_npis: int
+    should_release_tx: bool
+
+
+async def _stream_all_canonical_codes_into_spill(
+    session: Any,
+    *,
+    canonical_keys: Sequence[tuple[str, str]],
+    v4_payloads: Sequence[Any],
+    legacy_bindings: Sequence[PreparedBinding],
+    options: _CodeStreamLoopOptions,
+    spill: ShardedProviderRateSpill,
+) -> tuple[list[tuple[int, BenchmarkStratum]], date | None]:
+    v4_caches = V4SharedCaches(
+        limits=V4BuildLimits(MAX_CODE_OCCURRENCES, MAX_PROVIDER_SET_NPIS, MAX_CODE_RATE_EXPANSIONS)
+    )
+    pset_cache = ProviderSetCache(max_total_npis=options.max_cached_provider_set_npis)
+    strata_list: list[tuple[int, BenchmarkStratum]] = []
+    earliest_eligible_expiry: date | None = None
+    for code_idx, (canon_system, code) in enumerate(canonical_keys, start=1):
+        single_acc = await _hydrate_canonical_code_across_bindings(
+            session,
+            canon_key=(canon_system, code),
+            v4_payloads=v4_payloads,
+            legacy_bindings=legacy_bindings,
+            v4_caches=v4_caches,
+            pset_cache=pset_cache,
+            rates_as_of=options.rates_as_of,
+        )
+        code_expiry = _finalize_canonical_code_into_spill(
+            single_acc,
+            code_system=canon_system,
+            code=code,
+            catalog=options.catalog,
+            strata_list=strata_list,
+            spill=spill,
+        )
+        if code_expiry is not None and (earliest_eligible_expiry is None or code_expiry < earliest_eligible_expiry):
+            earliest_eligible_expiry = code_expiry
+        if code_idx % 32 == 0:
+            await _release_read_transaction(session, enabled=options.should_release_tx)
+    return strata_list, earliest_eligible_expiry
+
+
 async def _stream_benchmarks_and_provider_rates(
     session: Any,
     *,
@@ -798,50 +967,44 @@ async def _stream_benchmarks_and_provider_rates(
     rates_as_of: date,
     max_cached_provider_set_npis: int = MAX_CACHED_PROVIDER_SET_NPIS,
     session_factory: Any = None,
-) -> tuple[list[tuple[int, BenchmarkStratum]], dict[tuple[int, str], tuple[array, array]], date | None]:
-    """Hydrate and score one canonical anchor code at a time into compact per-(npi, bclass) arrays."""
-    prepared_bindings = await _prepare_release_bindings(
-        session, selection=selection, anchor_code_set=set(catalog.anchor_codes)
-    )
-    all_canonical_keys = sorted({key for pb in prepared_bindings for key in pb.ffs_rows_by_canonical})
-    v4_payloads, legacy_bindings = await partition_v4_and_legacy_bindings(
-        session,
-        prepared_bindings=prepared_bindings,
-        rates_as_of=rates_as_of,
-        max_occurrences=MAX_CODE_OCCURRENCES,
-        session_factory=session_factory,
-    )
-    v4_caches = V4SharedCaches(
-        limits=V4BuildLimits(MAX_CODE_OCCURRENCES, MAX_PROVIDER_SET_NPIS, MAX_CODE_RATE_EXPANSIONS)
-    )
-    pset_cache = ProviderSetCache(max_total_npis=max_cached_provider_set_npis)
-    strata_list: list[tuple[int, BenchmarkStratum]] = []
-    provider_rates_by_key: dict[tuple[int, str], tuple[array, array]] = {}
-    earliest_eligible_expiry: date | None = None
-
-    for canon_system, code in all_canonical_keys:
-        single_acc = await _hydrate_canonical_code_across_bindings(
+    spill_bucket_count: int = SPILL_BUCKET_COUNT,
+) -> tuple[list[tuple[int, BenchmarkStratum]], ShardedProviderRateSpill, date | None]:
+    """Hydrate and score one canonical anchor code at a time, spilling winning provider rates to disk."""
+    spill = ShardedProviderRateSpill(bucket_count=spill_bucket_count)
+    should_release_tx = session_factory is not None
+    try:
+        prepared_bindings = await _prepare_release_bindings(
+            session, selection=selection, anchor_code_set=set(catalog.anchor_codes)
+        )
+        await _release_read_transaction(session, enabled=should_release_tx)
+        all_canonical_keys = sorted({key for pb in prepared_bindings for key in pb.ffs_rows_by_canonical})
+        v4_payloads, legacy_bindings = await partition_v4_and_legacy_bindings(
             session,
-            canon_key=(canon_system, code),
+            prepared_bindings=prepared_bindings,
+            rates_as_of=rates_as_of,
+            max_occurrences=MAX_CODE_OCCURRENCES,
+            session_factory=session_factory,
+        )
+        await _release_read_transaction(session, enabled=should_release_tx)
+        strata_list, earliest_eligible_expiry = await _stream_all_canonical_codes_into_spill(
+            session,
+            canonical_keys=all_canonical_keys,
             v4_payloads=v4_payloads,
             legacy_bindings=legacy_bindings,
-            v4_caches=v4_caches,
-            pset_cache=pset_cache,
-            rates_as_of=rates_as_of,
+            options=_CodeStreamLoopOptions(
+                catalog=catalog,
+                rates_as_of=rates_as_of,
+                max_cached_provider_set_npis=max_cached_provider_set_npis,
+                should_release_tx=should_release_tx,
+            ),
+            spill=spill,
         )
-        code_strata, code_expiry = _finalize_canonical_code(
-            single_acc,
-            code_system=canon_system,
-            code=code,
-            catalog=catalog,
-            next_code_index=len(strata_list),
-        )
-        if code_expiry is not None and (earliest_eligible_expiry is None or code_expiry < earliest_eligible_expiry):
-            earliest_eligible_expiry = code_expiry
-        _record_code_strata_into_arrays(
-            code_strata, strata_list=strata_list, provider_rates_by_key=provider_rates_by_key
-        )
-    return strata_list, provider_rates_by_key, earliest_eligible_expiry
+        await _release_read_transaction(session, enabled=should_release_tx)
+        spill.finalize_writes()
+        return strata_list, spill, earliest_eligible_expiry
+    except BaseException:
+        spill.cleanup()
+        raise
 
 
 def _build_benchmarks(
@@ -1024,30 +1187,30 @@ def _assemble_provider_records(
     return provider_records
 
 
-def _assemble_provider_batch_from_arrays(
+def _assemble_provider_batch_from_lists(
     assembly_ctx: _ProviderAssemblyContext,
     *,
     batch_npis: Sequence[int],
     classes_by_npi: dict[int, list[str]],
-    provider_rates: dict[tuple[int, str], tuple[array, array]],
+    provider_rates: dict[tuple[int, str], tuple[list[int], list[int]]],
     specialty_by_npi: Mapping[int, str],
     claims_top12_by_npi: Mapping[int, Sequence[tuple[str, float]]],
 ) -> list[tuple[Any, ...]]:
-    """Convert one bounded NPI batch of compact (array('h'), array('q')) buffers into COPY tuples."""
+    """Convert one bounded NPI batch of native Python int lists into COPY tuples."""
     batch_records: list[tuple[Any, ...]] = []
     for npi in batch_npis:
         spec_key = specialty_by_npi.get(npi)
         spec_codes = assembly_ctx.catalog.specialty_top12.get(spec_key, ()) if spec_key else ()
         prov_claims = claims_top12_by_npi.get(npi, ())
         for bclass in classes_by_npi.pop(npi, ()):
-            idx_arr, rate_arr = provider_rates.pop((npi, bclass))
+            sorted_indices, sorted_rates = provider_rates.pop((npi, bclass))
             batch_records.append(
                 _build_single_provider_record(
                     assembly_ctx,
                     npi=npi,
                     bclass=bclass,
-                    sorted_indices=idx_arr.tolist(),
-                    sorted_rates=rate_arr.tolist(),
+                    sorted_indices=sorted_indices,
+                    sorted_rates=sorted_rates,
                     provider_claims=prov_claims,
                     specialty_codes=spec_codes,
                 )
@@ -1106,54 +1269,97 @@ async def _copy_records_native(
             )
 
 
+async def _copy_single_spill_bucket(
+    driver: Any,
+    copy_fn: Any,
+    *,
+    assembly_ctx: _ProviderAssemblyContext,
+    cfg: BuildConfig,
+    anchor_year: int,
+    gen_schema: str,
+    bucket_rows: np.ndarray,
+    expected_token: tuple[Any, ...] | None,
+) -> tuple[int, tuple[Any, ...] | None]:
+    """Copy one sharded spill bucket inside one short REPEATABLE READ transaction."""
+    ordered_npis, classes_by_npi, rates_by_key = group_bucket_records(bucket_rows)
+    if not ordered_npis:
+        return 0, expected_token
+    tx_factory = getattr(driver, "transaction", None)
+    tx_ctx = tx_factory(isolation="repeatable_read") if callable(tx_factory) else nullcontext()
+    copied_rows = 0
+    async with tx_ctx:
+        bucket_token = await read_quality_metadata_token(driver, schema=cfg.schema, anchor_year=anchor_year)
+        if expected_token is None:
+            expected_token = bucket_token
+        elif bucket_token is not None and bucket_token != expected_token:
+            raise RuntimeError("Provider-quality metadata changed during plan-cost COPY; retry build")
+        for offset in range(0, len(ordered_npis), COPY_BATCH_SIZE):
+            batch_npis = ordered_npis[offset : offset + COPY_BATCH_SIZE]
+            specialty_by_npi, claims_top12_by_npi = await load_provider_metadata_on_driver(
+                driver,
+                schema=cfg.schema,
+                npis=batch_npis,
+                anchor_year=anchor_year,
+            )
+            batch_records = _assemble_provider_batch_from_lists(
+                assembly_ctx,
+                batch_npis=batch_npis,
+                classes_by_npi=classes_by_npi,
+                provider_rates=rates_by_key,
+                specialty_by_npi=specialty_by_npi,
+                claims_top12_by_npi=claims_top12_by_npi,
+            )
+            if batch_records:
+                await copy_fn(
+                    "provider",
+                    schema_name=gen_schema,
+                    columns=list(_PROVIDER_COLUMNS),
+                    records=batch_records,
+                )
+                copied_rows += len(batch_records)
+    return copied_rows, expected_token
+
+
 async def _copy_provider_batches_streaming(
     prepared: _PreparedGenerationData,
     *,
     cfg: BuildConfig,
     gen_schema: str,
-) -> None:
-    """Load Medicare metadata and stream native COPY on one connection inside one REPEATABLE READ snapshot."""
-    if not prepared.provider_rates:
-        return
-    classes_by_npi: dict[int, list[str]] = defaultdict(list)
-    for npi, bclass in prepared.provider_rates:
-        classes_by_npi[npi].append(bclass)
-    for bclasses in classes_by_npi.values():
-        bclasses.sort()
-    ordered_npis = sorted(classes_by_npi)
+) -> int:
+    """Stream sharded spill buckets into native COPY using short per-bucket REPEATABLE READ transactions."""
+    if prepared.provider_spill.total_records == 0:
+        return 0
     assembly_ctx = _make_assembly_context(prepared.strata, prepared.catalog)
+    total_provider_rows = 0
+    expected_token: tuple[Any, ...] | None = prepared.expected_metadata_token
     async with db.acquire() as connection:
         raw_conn = getattr(connection, "raw_connection", None)
         driver = getattr(raw_conn, "driver_connection", raw_conn)
         copy_fn = getattr(driver, "copy_records_to_table", None)
         if not callable(copy_fn):
             raise RuntimeError("Native COPY driver (copy_records_to_table) is required")
-        tx_factory = getattr(driver, "transaction", None)
-        tx_ctx = tx_factory(isolation="repeatable_read") if callable(tx_factory) else nullcontext()
-        async with tx_ctx:
-            for offset in range(0, len(ordered_npis), COPY_BATCH_SIZE):
-                batch_npis = ordered_npis[offset : offset + COPY_BATCH_SIZE]
-                specialty_by_npi, claims_top12_by_npi = await load_provider_metadata_on_driver(
-                    driver,
-                    schema=cfg.schema,
-                    npis=batch_npis,
-                    anchor_year=prepared.anchor_year,
+        for _bucket_index, bucket_rows in prepared.provider_spill.iter_buckets():
+            copied_rows, expected_token = await _copy_single_spill_bucket(
+                driver,
+                copy_fn,
+                assembly_ctx=assembly_ctx,
+                cfg=cfg,
+                anchor_year=prepared.anchor_year,
+                gen_schema=gen_schema,
+                bucket_rows=bucket_rows,
+                expected_token=expected_token,
+            )
+            total_provider_rows += copied_rows
+        if expected_token is not None:
+            tx_factory = getattr(driver, "transaction", None)
+            tx_ctx = tx_factory(isolation="repeatable_read") if callable(tx_factory) else nullcontext()
+            async with tx_ctx:
+                final_token = await read_quality_metadata_token(
+                    driver, schema=cfg.schema, anchor_year=prepared.anchor_year
                 )
-                batch_records = _assemble_provider_batch_from_arrays(
-                    assembly_ctx,
-                    batch_npis=batch_npis,
-                    classes_by_npi=classes_by_npi,
-                    provider_rates=prepared.provider_rates,
-                    specialty_by_npi=specialty_by_npi,
-                    claims_top12_by_npi=claims_top12_by_npi,
-                )
-                if batch_records:
-                    await copy_fn(
-                        "provider",
-                        schema_name=gen_schema,
-                        columns=list(_PROVIDER_COLUMNS),
-                        records=batch_records,
-                    )
+            if final_token is not None and final_token != expected_token:
+                raise RuntimeError("Provider-quality metadata changed during plan-cost COPY; retry build")
+    return total_provider_rows
 
 
 async def _copy_and_validate_candidate(
@@ -1161,14 +1367,15 @@ async def _copy_and_validate_candidate(
     *,
     cfg: BuildConfig,
     gen_schema: str,
-) -> None:
+) -> int:
     await _copy_records_native(
         schema_name=gen_schema, table_name="benchmark", columns=_BENCHMARK_COLUMNS, records=prepared.benchmark_records
     )
-    await _copy_provider_batches_streaming(prepared, cfg=cfg, gen_schema=gen_schema)
+    actual_provider_rows = await _copy_provider_batches_streaming(prepared, cfg=cfg, gen_schema=gen_schema)
     async with db.transaction() as val_session:
-        await _index_and_validate_candidate(val_session, gen_schema, expected_provider_count=prepared.provider_count)
+        await _index_and_validate_candidate(val_session, gen_schema, expected_provider_count=actual_provider_rows)
         await _grant_candidate_readonly_access(val_session, cfg.schema, gen_schema)
+    return actual_provider_rows
 
 
 async def _mark_generation_ready(
@@ -1337,7 +1544,7 @@ async def _find_reusable_generation(
 
 @dataclass
 class _PreparedGenerationData:
-    """Compact hydrated benchmarks and per-(npi, bclass) arrays ready for batched COPY."""
+    """Compact hydrated benchmarks and sharded provider spill ready for batched COPY."""
 
     selection: PlanReleaseServingSelection
     catalog: AnchorCatalog
@@ -1346,9 +1553,9 @@ class _PreparedGenerationData:
     valid_until: date | None
     strata: list[tuple[int, BenchmarkStratum]]
     benchmark_records: list[tuple[Any, ...]]
-    provider_rates: dict[tuple[int, str], tuple[array, array]]
+    provider_spill: ShardedProviderRateSpill
     eligible_benchmark_count: int
-    provider_count: int
+    expected_metadata_token: tuple[Any, ...] | None = None
 
 
 async def _prepare_generation_data(
@@ -1357,9 +1564,10 @@ async def _prepare_generation_data(
     selection: PlanReleaseServingSelection,
     catalog: AnchorCatalog,
     rates_as_of: date,
+    expected_metadata_token: tuple[Any, ...] | None = None,
 ) -> _PreparedGenerationData:
-    """Hydrate PTG2 release rates code-by-code into compact arrays for streaming COPY."""
-    strata, provider_rates, valid_until = await _stream_benchmarks_and_provider_rates(
+    """Hydrate PTG2 release rates code-by-code into sharded temporary spill buckets for COPY."""
+    strata, provider_spill, valid_until = await _stream_benchmarks_and_provider_rates(
         session,
         selection=selection,
         catalog=catalog,
@@ -1374,9 +1582,9 @@ async def _prepare_generation_data(
         valid_until=valid_until,
         strata=strata,
         benchmark_records=_benchmark_copy_records(strata),
-        provider_rates=provider_rates,
+        provider_spill=provider_spill,
         eligible_benchmark_count=sum(1 for _, stratum in strata if stratum.is_eligible),
-        provider_count=len(provider_rates),
+        expected_metadata_token=expected_metadata_token,
     )
 
 
@@ -1467,6 +1675,29 @@ async def _register_building_generation(
         await _create_candidate_schema(ddl_session, gen_schema)
 
 
+def _cleanup_spill_safely(spill: ShardedProviderRateSpill) -> None:
+    """Remove temporary spill files without masking a committed receipt or original exception."""
+    try:
+        spill.cleanup()
+    except Exception:
+        logger.warning("Failed cleaning up temporary plan-cost spill directory", exc_info=True)
+
+
+async def _load_anchor_catalog_in_consistent_snapshot(
+    *,
+    schema: str,
+    max_anchor_codes: int,
+) -> AnchorCatalog:
+    """Read AnchorCatalog and swap-atomic metadata token from one REPEATABLE READ snapshot."""
+    async with db.transaction() as snap_session:
+        await snap_session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        loaded_catalog = await load_anchor_catalog(snap_session, schema=schema, max_anchor_codes=max_anchor_codes)
+        snapshot_token = await read_quality_metadata_token_on_session(
+            snap_session, schema=schema, anchor_year=loaded_catalog.anchor_year
+        )
+    return replace(loaded_catalog, metadata_token=snapshot_token)
+
+
 async def _publish_prepared_generation(
     prepared: _PreparedGenerationData,
     *,
@@ -1487,13 +1718,13 @@ async def _publish_prepared_generation(
     try:
         await _register_building_generation(cfg=cfg, prepared=prepared, gen_id=gen_id, gen_schema=gen_schema)
         has_registered = True
-        await _copy_and_validate_candidate(prepared, cfg=cfg, gen_schema=gen_schema)
+        actual_provider_rows = await _copy_and_validate_candidate(prepared, cfg=cfg, gen_schema=gen_schema)
 
         elapsed = round(time.perf_counter() - started_at, 3)
         ready_stats_dict = {
             "benchmark_code_count": len(prepared.benchmark_records),
             "eligible_benchmark_count": prepared.eligible_benchmark_count,
-            "provider_count": prepared.provider_count,
+            "provider_count": actual_provider_rows,
             "valid_until": prepared.valid_until,
             "build_seconds": elapsed,
         }
@@ -1513,13 +1744,15 @@ async def _publish_prepared_generation(
             reused=False,
             benchmark_code_count=len(prepared.benchmark_records),
             eligible_benchmark_count=prepared.eligible_benchmark_count,
-            provider_count=prepared.provider_count,
+            provider_count=actual_provider_rows,
             build_seconds=elapsed,
         )
     except Exception:
         if has_registered:
             await _cleanup_failed_candidate(cfg.schema, gen_id, gen_schema)
         raise
+    finally:
+        _cleanup_spill_safely(prepared.provider_spill)
 
 
 async def _try_reuse_existing_generation(
@@ -1578,31 +1811,41 @@ async def _has_healthy_incumbent_pointer(
     return bool(result.scalar_one())
 
 
-async def build_plan_cost_efficiency_generation(
+async def _resolve_consistent_catalog(
+    read_session: Any,
+    *,
+    cfg: BuildConfig,
+    supplied_catalog: AnchorCatalog | None,
+) -> AnchorCatalog:
+    if supplied_catalog is not None and supplied_catalog.metadata_token is not None:
+        current_token = await read_quality_metadata_token_on_session(
+            read_session, schema=cfg.schema, anchor_year=supplied_catalog.anchor_year
+        )
+        if current_token is None or current_token == supplied_catalog.metadata_token:
+            return supplied_catalog
+    return await _load_anchor_catalog_in_consistent_snapshot(schema=cfg.schema, max_anchor_codes=cfg.max_anchor_codes)
+
+
+async def _resolve_release_and_try_reuse(
     plan_release_id: str,
     *,
-    config: BuildConfig | None = None,
-    catalog: AnchorCatalog | None = None,
-) -> GenerationBuildReceipt:
-    """Build (or reuse by binding_set_digest + anchor_year + unexpired cutoff) an immutable generation."""
-    cfg = config or BuildConfig(schema=_default_schema())
-    started_at = time.perf_counter()
-
+    cfg: BuildConfig,
+    catalog: AnchorCatalog | None,
+    started_at: float,
+) -> tuple[PlanReleaseServingSelection, AnchorCatalog, date, tuple[Any, ...] | None, GenerationBuildReceipt | None]:
     async with db.session() as read_session:
         resolution = await resolve_plan_release_serving_resolution(read_session, plan_release_id, projection_only=False)
         if resolution.state != PLAN_RELEASE_RESOLUTION_READY or resolution.selection is None:
             raise ValueError(f"Plan release {plan_release_id!r} is not ready (state={resolution.state})")
         selection = resolution.selection
-        active_catalog = catalog or await load_anchor_catalog(
-            read_session, schema=cfg.schema, max_anchor_codes=cfg.max_anchor_codes
-        )
+        active_catalog = await _resolve_consistent_catalog(read_session, cfg=cfg, supplied_catalog=catalog)
         release_as_of = release_month_as_of_date(selection.release_month, selection.serving_revision_published_at)
         effective_as_of = effective_commercial_as_of_date(
             selection.release_month,
             selection.serving_revision_published_at,
             reference_date=cfg.as_of_date,
         )
-
+        reused = None
         if not cfg.force_rebuild:
             reused = await _try_reuse_existing_generation(
                 read_session,
@@ -1613,20 +1856,45 @@ async def build_plan_cost_efficiency_generation(
                 effective_as_of=effective_as_of,
                 started_at=started_at,
             )
-            if reused is not None:
-                return reused
+    return selection, active_catalog, effective_as_of, active_catalog.metadata_token, reused
 
+
+async def build_plan_cost_efficiency_generation(
+    plan_release_id: str,
+    *,
+    config: BuildConfig | None = None,
+    catalog: AnchorCatalog | None = None,
+) -> GenerationBuildReceipt:
+    """Build (or reuse by binding_set_digest + anchor_year + unexpired cutoff) an immutable generation."""
+    cfg = config or BuildConfig(schema=_default_schema())
+    started_at = time.perf_counter()
+    selection, active_catalog, effective_as_of, expected_metadata_token, reused = await _resolve_release_and_try_reuse(
+        plan_release_id, cfg=cfg, catalog=catalog, started_at=started_at
+    )
+    if reused is not None:
+        return reused
+
+    async with db.session() as hydrate_session:
         prepared = await _prepare_generation_data(
-            read_session, selection=selection, catalog=active_catalog, rates_as_of=effective_as_of
+            hydrate_session,
+            selection=selection,
+            catalog=active_catalog,
+            rates_as_of=effective_as_of,
+            expected_metadata_token=expected_metadata_token,
         )
-        if prepared.eligible_benchmark_count == 0 and await _has_healthy_incumbent_pointer(
-            read_session, cfg.schema, selection.serving_revision_id, effective_as_of
-        ):
-            raise ValueError(
-                f"Refusing to replace healthy incumbent generation for {selection.serving_revision_id!r} "
-                "with 0 eligible commercial benchmarks"
-            )
-    return await _publish_prepared_generation(prepared, cfg=cfg, started_at=started_at)
+    try:
+        if prepared.eligible_benchmark_count == 0:
+            async with db.session() as check_session:
+                if await _has_healthy_incumbent_pointer(
+                    check_session, cfg.schema, selection.serving_revision_id, effective_as_of
+                ):
+                    raise ValueError(
+                        f"Refusing to replace healthy incumbent generation for {selection.serving_revision_id!r} "
+                        "with 0 eligible commercial benchmarks"
+                    )
+        return await _publish_prepared_generation(prepared, cfg=cfg, started_at=started_at)
+    finally:
+        _cleanup_spill_safely(prepared.provider_spill)
 
 
 async def build_all_current_releases(
@@ -1636,12 +1904,10 @@ async def build_all_current_releases(
 ) -> list[GenerationBuildReceipt]:
     """Build or reuse commercial cost generations for current published plan releases."""
     cfg = config or BuildConfig(schema=_default_schema())
+    catalog = await _load_anchor_catalog_in_consistent_snapshot(
+        schema=cfg.schema, max_anchor_codes=cfg.max_anchor_codes
+    )
     async with db.session() as session:
-        catalog = await load_anchor_catalog(
-            session,
-            schema=cfg.schema,
-            max_anchor_codes=cfg.max_anchor_codes,
-        )
         limit_sql = "LIMIT :limit" if limit is not None else ""
         params = {"limit": int(limit)} if limit is not None else {}
         rel_rows = (
