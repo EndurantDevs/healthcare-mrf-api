@@ -1241,3 +1241,59 @@ async def test_null_confidence_score_ranks_below_zero_on_live_and_projected_read
         projected = await _answers(read, search, params_by_name, extra_clause="\n AND a.npi = 4")
         assert projected == live
         assert live[1][0][1][0] == "loc-4-zero"
+
+
+@pytest.mark.asyncio
+async def test_validate_projection_counts_rejects_corrupt_identities_and_locations(geo_db):
+    """Parallel GROUP BY validation catches duplicate/null location_key and mismatched shares_identity."""
+    conn = geo_db.connection
+    probe = "mrf.validation_probe"
+    await conn.execute(
+        f"CREATE TABLE {probe} (npi bigint, address_key uuid, location_key text, shares_identity boolean)"
+    )
+    addr_a, addr_b = UUID(int=1), UUID(int=2)
+    await conn.execute(
+        f"INSERT INTO {probe} VALUES ($1, $2, 'k1', false), ($3, $4, 'k2', true), ($3, $4, 'k3', true)",
+        10,
+        addr_a,
+        20,
+        addr_b,
+    )
+    valid = await builder._validate_projection_counts(conn, probe)
+    assert valid == {"row_count": 3, "identity_count": 2, "location_count": 3, "split_identity_count": 2}
+
+    # Corrupt shares_identity on single-row identity -> rejected.
+    await conn.execute(f"UPDATE {probe} SET shares_identity = true WHERE location_key = 'k1'")
+    with pytest.raises(builder.ProviderGeoSearchError, match="shared-identity flags"):
+        await builder._validate_projection_counts(conn, probe)
+    await conn.execute(f"UPDATE {probe} SET shares_identity = false WHERE location_key = 'k1'")
+
+    # Corrupt shares_identity on multi-row identity (NULL or false) -> rejected.
+    await conn.execute(f"UPDATE {probe} SET shares_identity = NULL WHERE location_key = 'k2'")
+    with pytest.raises(builder.ProviderGeoSearchError, match="shared-identity flags"):
+        await builder._validate_projection_counts(conn, probe)
+    await conn.execute(f"UPDATE {probe} SET shares_identity = true WHERE location_key = 'k2'")
+
+    # NULL location_key -> rejected (tested before duplicate case so both branches are independent).
+    await conn.execute(f"UPDATE {probe} SET location_key = NULL WHERE location_key = 'k1'")
+    with pytest.raises(builder.ProviderGeoSearchError, match="one row per location"):
+        await builder._validate_projection_counts(conn, probe)
+    await conn.execute(f"UPDATE {probe} SET location_key = 'k1' WHERE location_key IS NULL")
+
+    # Duplicate location_key -> rejected.
+    await conn.execute(f"UPDATE {probe} SET location_key = 'k2' WHERE location_key = 'k3'")
+    with pytest.raises(builder.ProviderGeoSearchError, match="one row per location"):
+        await builder._validate_projection_counts(conn, probe)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_zcta_stage_rows_never_multiply_projected_rows(geo_db):
+    """Deduplicated LEFT JOIN zcta_codes preserves exact row count even if stage contains duplicates."""
+    conn = geo_db.connection
+    await conn.execute("UPDATE mrf.entity_address_unified SET zip5 = '60601' WHERE location_key = 'loc-1-a'")
+    await builder._load_rows(conn, "mrf", "dup_zcta_load", uses_service_locations=True)
+    await conn.execute("INSERT INTO mrf.dup_zcta_load_zcta VALUES ('60601'), ('60601')")
+    await conn.execute(builder._projection_sql("mrf", "dup_zcta_load", "dup_zcta_out", uses_service_locations=True))
+    count = await conn.fetchval("SELECT count(*) FROM mrf.dup_zcta_out WHERE location_key = 'loc-1-a'")
+    is_valid = await conn.fetchval("SELECT zip5_valid FROM mrf.dup_zcta_out WHERE location_key = 'loc-1-a'")
+    assert count == 1 and is_valid is True

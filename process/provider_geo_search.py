@@ -25,8 +25,9 @@ from db.plan_release_storage import storage_identifier, storage_relation
 logger = logging.getLogger(__name__)
 
 _IndexDriver = Callable[[], AbstractAsyncContextManager[asyncpg.Connection]]
-_BUILD_MEMORY = "SET maintenance_work_mem = '2GB'; SET work_mem = '256MB'"
-_INDEX_MEMORY = "SET maintenance_work_mem = '1GB'; SET work_mem = '128MB'"
+_BUILD_MEMORY = "SET maintenance_work_mem = '2GB'; SET work_mem = '512MB'"
+_INDEX_MEMORY = "SET maintenance_work_mem = '2GB'; SET work_mem = '256MB'"
+_COVERING_INDEX_MEMORY = "SET maintenance_work_mem = '3GB'; SET work_mem = '256MB'"
 
 STATE_TABLE = "provider_geo_search_state"
 TABLE_PREFIX = "provider_geo_search_g"
@@ -319,6 +320,8 @@ WITH {eligible_sql}, primary_taxonomy AS (
      GROUP BY t.npi
 ), zcta_flag AS (
     SELECT EXISTS (SELECT 1 FROM {relation_by_stage["zcta"]}) AS has_zcta
+), zcta_codes AS (
+    SELECT DISTINCT zcta5ce FROM {relation_by_stage["zcta"]}
 ), placed AS (
     -- Keep one preferred row per score and source count so a lower-scoring or lower-count primary
     -- cannot hide an eligible practice. The reader applies both floors before ranking the office.
@@ -327,9 +330,7 @@ WITH {eligible_sql}, primary_taxonomy AS (
            e.{ENTITY_TYPE_COLUMN}, e.pricing_zip5,
            CASE WHEN e.pricing_zip5 IS NOT NULL THEN e.office_state END AS pricing_state,
            primary_taxonomy.codes AS primary_taxonomy_codes,
-           (e.zip5 IS NULL OR NOT zcta_flag.has_zcta OR EXISTS (
-               SELECT 1 FROM {relation_by_stage["zcta"]} AS z WHERE z.zcta5ce = e.zip5
-           )) AS {ZIP5_VALID_COLUMN},
+           (e.zip5 IS NULL OR NOT zcta_flag.has_zcta OR z.zcta5ce IS NOT NULL) AS {ZIP5_VALID_COLUMN},
            CASE WHEN e.has_point AND e.group_rank = 1 THEN
                public.Geography(public.ST_MakePoint(e.long::double precision, e.lat::double precision))
            END AS geo,
@@ -337,6 +338,7 @@ WITH {eligible_sql}, primary_taxonomy AS (
       FROM eligible AS e
       CROSS JOIN zcta_flag
       LEFT JOIN primary_taxonomy ON primary_taxonomy.npi = e.npi
+      LEFT JOIN zcta_codes AS z ON z.zcta5ce = e.zip5
      WHERE e.group_rank = 1
         OR (e.pricing_zip5 IS NOT NULL AND e.office_state IS NOT NULL AND e.office_state IS DISTINCT FROM e.preferred_state)
 )
@@ -514,6 +516,8 @@ async def _load_rows(connection, schema: str, load_table: str, *, uses_service_l
         )
         await _copy_in_block_ranges(connection, template, alias, int(blocks or 0), pace)
     await _load_zcta_stage(connection, schema, load_table)
+    for name in _stage_tables(load_table).values():
+        await connection.execute(f"ANALYZE {storage_relation(schema, name)}")
 
 
 async def _load_zcta_stage(connection, schema: str, load_table: str) -> None:
@@ -563,9 +567,9 @@ async def _index_projection(connection, table: str, relation: str, index_driver:
             await connection.execute(statement)
         return
 
-    # Split the memory settings while both sessions build. Drain both before validation or cleanup.
+    # Give the dominant covering GiST build a dedicated 3 GB buffer while the primary session builds the rest.
     async with index_driver() as other:
-        await other.execute("SET statement_timeout = 0; " + _INDEX_MEMORY)
+        await other.execute("SET statement_timeout = 0; " + _COVERING_INDEX_MEMORY)
         await connection.execute(_INDEX_MEMORY)
         async with asyncio.TaskGroup() as builds:
             auxiliary = builds.create_task(other.execute(covering))
@@ -574,6 +578,44 @@ async def _index_projection(connection, table: str, relation: str, index_driver:
         # TaskGroup allows a child to cancel itself. An incomplete index set must never publish.
         auxiliary.result()
     await connection.execute(_BUILD_MEMORY)
+
+
+async def _validate_projection_counts(connection, relation: str) -> dict[str, int]:
+    """Verify non-empty rows, unique non-null location_key, and exact shares_identity flags."""
+    counts = await connection.fetchrow(
+        f"""WITH identity_groups AS (
+            SELECT count(*) AS group_rows,
+                   (count(*) > 1 AND NOT COALESCE(bool_and(shares_identity IS TRUE), false))
+                   OR (count(*) = 1 AND COALESCE(bool_or(shares_identity IS DISTINCT FROM FALSE), false))
+                   AS has_flag_mismatch,
+                   COALESCE(bool_or(location_key IS NULL), false) AS has_null_location
+              FROM {relation}
+             GROUP BY npi, address_key
+        ), identity_summary AS (
+            SELECT COALESCE(sum(group_rows), 0)::bigint AS row_count,
+                   count(*)::bigint AS identity_count,
+                   COALESCE(bool_or(has_flag_mismatch), false) AS has_flag_mismatch,
+                   COALESCE(bool_or(has_null_location), false) AS has_null_location
+              FROM identity_groups
+        ), duplicate_location AS (
+            SELECT EXISTS (SELECT 1 FROM {relation} GROUP BY location_key HAVING count(*) > 1) AS has_duplicate
+        )
+        SELECT identity_summary.row_count,
+               identity_summary.identity_count,
+               CASE WHEN identity_summary.has_null_location OR duplicate_location.has_duplicate
+                    THEN identity_summary.row_count - 1
+                    ELSE identity_summary.row_count END AS location_count,
+               CASE WHEN identity_summary.has_flag_mismatch
+                    THEN identity_summary.identity_count + 1
+                    ELSE identity_summary.identity_count END AS split_identity_count
+          FROM identity_summary
+          CROSS JOIN duplicate_location"""
+    )
+    if counts["row_count"] == 0 or counts["location_count"] != counts["row_count"]:
+        raise ProviderGeoSearchError("projection rows must be non-empty with one row per location")
+    if counts["split_identity_count"] != counts["identity_count"]:
+        raise ProviderGeoSearchError("projection shared-identity flags do not match its rows")
+    return dict(counts)
 
 
 async def _finish_generation(
@@ -599,18 +641,9 @@ async def _finish_generation(
         await connection.execute(f"DROP TABLE {storage_relation(schema, name)}")
     await _index_projection(connection, table, relation, index_driver)
     await connection.execute(f"ANALYZE {relation}")
-    counts = await connection.fetchrow(
-        f"SELECT count(*) AS row_count, count(DISTINCT (npi, address_key)) AS identity_count, "
-        f"count(DISTINCT location_key) AS location_count, count(*) FILTER (WHERE NOT shares_identity) "
-        f"+ count(DISTINCT (npi, address_key)) FILTER (WHERE shares_identity) AS split_identity_count "
-        f"FROM {relation}"
-    )
-    if counts["row_count"] == 0 or counts["location_count"] != counts["row_count"]:
-        raise ProviderGeoSearchError("projection rows must be non-empty with one row per location")
-    if counts["split_identity_count"] != counts["identity_count"]:
-        raise ProviderGeoSearchError("projection shared-identity flags do not match its rows")
+    counts = await _validate_projection_counts(connection, relation)
     await _grant_address_readers(connection, schema, relation)
-    return dict(counts)
+    return counts
 
 
 async def _build_generation(

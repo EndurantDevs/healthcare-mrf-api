@@ -464,11 +464,12 @@ async def test_managed_build_uses_two_sessions_only_during_indexing(monkeypatch)
     assert sorted(primary.executed("CREATE INDEX") + auxiliary.executed("CREATE INDEX")) == sorted(
         serial.executed("CREATE INDEX")
     )
+    assert primary.executed("SET maintenance_work_mem = '2GB'")
+    assert auxiliary.executed("SET maintenance_work_mem = '3GB'")
     for driver in (primary, auxiliary):
-        assert driver.executed("SET maintenance_work_mem = '1GB'")
-        assert driver.executed("SET work_mem = '128MB'")
+        assert driver.executed("SET work_mem = '256MB'")
     assert auxiliary.executed("SET statement_timeout = 0")
-    assert len(primary.executed("SET maintenance_work_mem = '2GB'")) == 2
+    assert len(primary.executed("SET work_mem = '512MB'")) == 2
 
 
 @pytest.mark.asyncio
