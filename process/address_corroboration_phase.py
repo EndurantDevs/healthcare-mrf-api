@@ -18,6 +18,7 @@ from process import address_corroboration_rust_runner as payer_corroboration_rus
 from process import address_corroboration_scoring as payer_corroboration
 from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
+from process import entity_address_geo_rewrite as geo_rewrite
 from process import entity_address_ordinary_preparation as ordinary_preparation
 from process import entity_address_preparation_admission as preparation_admission
 from process import provider_directory_generic_source_policy as source_policy
@@ -952,6 +953,7 @@ async def _run_rust_corroboration(
         has_npi_registry_dates=getattr(availability, "has_npi_registry_dates", False),
         named_dataset_headers=getattr(availability, "named_dataset_headers", ()),
         shards=runtime.shards,
+        is_fresh_stage=geo_rewrite.is_fresh_stage(request.stage_table, request.context_by_key),
     )
     report_by_field = await payer_corroboration_rust.run_rust_payer_corroboration(
         rust_binary,

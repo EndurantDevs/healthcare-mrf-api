@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from db.connection import db
+from process import address_corroboration_parallel_io as parallel_io
 from process import address_corroboration_scoring as scoring
 from process import entity_address_candidate_preparation as candidate_preparation
 from process.ext.address_canon import CURRENT_ADDRESS_CANON_RULESET_VERSION
@@ -43,7 +45,7 @@ class RustScorerCommandConfig:
 
     stage_path: Path
     work_dir: Path
-    scores_out: Path
+    scores_out: Path | None = None
     fhir_path: Path | None = None
     fhir_sources_path: Path | None = None
     mrf_path: Path | None = None
@@ -59,6 +61,10 @@ class RustScorerCommandConfig:
     clone_min_pairs: int = 50
     em_iters: int = 4
     threads: int = 8
+    extra_stage_paths: tuple[Path, ...] = ()
+    extra_fhir_paths: tuple[Path, ...] = ()
+    extra_mrf_paths: tuple[Path, ...] = ()
+    scores_shards_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -89,20 +95,7 @@ class RustCorroborationConfig:
     shards: int = 64
     threads: int | None = None
     named_dataset_headers: tuple[scoring.EndpointDatasetHeader, ...] = ()
-
-
-@dataclass(frozen=True)
-class _RustWorkPaths:
-    stage_path: Path
-    fhir_path: Path | None
-    fhir_sources_path: Path | None
-    mrf_path: Path | None
-    issuer_parents_path: Path | None
-    hospitals_path: Path | None
-    aliases_path: Path
-    scores_out: Path
-    stats_out: Path
-    work_dir: Path
+    is_fresh_stage: bool = False
 
 
 def _coerce_semantic_date(raw_as_of: Any) -> date | None:
@@ -158,25 +151,34 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
         str(binary),
         "--stage",
         str(config.stage_path),
-        "--work-dir",
-        str(config.work_dir),
-        "--scores-out",
-        str(config.scores_out),
-        "--recent-cutoff",
-        recent_cutoff,
-        "--stale-primary-cutoff",
-        stale_cutoff,
-        "--shards",
-        str(max(1, int(config.shards))),
-        "--sample-mod",
-        str(max(1, int(config.sample_mod))),
-        "--clone-min-pairs",
-        str(max(1, int(config.clone_min_pairs))),
-        "--em-iters",
-        str(max(1, int(config.em_iters))),
-        "--threads",
-        str(max(1, int(config.threads))),
     ]
+    for extra_stage in config.extra_stage_paths:
+        command_args.extend(("--stage", str(extra_stage)))
+    command_args.extend(("--work-dir", str(config.work_dir)))
+    if config.scores_shards_dir is not None:
+        command_args.extend(("--scores-shards-dir", str(config.scores_shards_dir)))
+    elif config.scores_out is not None:
+        command_args.extend(("--scores-out", str(config.scores_out)))
+    else:
+        raise ValueError("RustScorerCommandConfig requires scores_out or scores_shards_dir")
+    command_args.extend(
+        (
+            "--recent-cutoff",
+            recent_cutoff,
+            "--stale-primary-cutoff",
+            stale_cutoff,
+            "--shards",
+            str(max(1, int(config.shards))),
+            "--sample-mod",
+            str(max(1, int(config.sample_mod))),
+            "--clone-min-pairs",
+            str(max(1, int(config.clone_min_pairs))),
+            "--em-iters",
+            str(max(1, int(config.em_iters))),
+            "--threads",
+            str(max(1, int(config.threads))),
+        )
+    )
     optional_flags = (
         ("--fhir", config.fhir_path),
         ("--fhir-sources", config.fhir_sources_path),
@@ -190,6 +192,10 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
     for flag, path in optional_flags:
         if path is not None:
             command_args.extend((flag, str(path)))
+    for extra_fhir in config.extra_fhir_paths:
+        command_args.extend(("--fhir", str(extra_fhir)))
+    for extra_mrf in config.extra_mrf_paths:
+        command_args.extend(("--mrf", str(extra_mrf)))
     return command_args
 
 
@@ -296,23 +302,6 @@ async def publish_source_stats(
     )
 
 
-def _build_work_paths(temp_dir: Path, config: RustCorroborationConfig) -> _RustWorkPaths:
-    return _RustWorkPaths(
-        stage_path=temp_dir / "stage.tsv",
-        fhir_path=(temp_dir / "fhir.tsv") if config.has_overlay else None,
-        fhir_sources_path=(temp_dir / "fhir_sources.tsv") if (config.has_overlay and config.has_source) else None,
-        mrf_path=(temp_dir / "mrf.tsv") if config.has_mrf_evidence else None,
-        issuer_parents_path=(
-            (temp_dir / "issuer_parents.tsv") if (config.has_mrf_evidence and config.has_registry) else None
-        ),
-        hospitals_path=(temp_dir / "hospitals.tsv") if config.has_hospital else None,
-        aliases_path=temp_dir / "aliases.tsv",
-        scores_out=temp_dir / "scores.tsv",
-        stats_out=temp_dir / "stats.json",
-        work_dir=temp_dir / "shards",
-    )
-
-
 def _fhir_overlay_export_config(config: RustCorroborationConfig) -> scoring.FhirOverlayExportConfig:
     return scoring.FhirOverlayExportConfig(
         has_dataset_table=config.has_dataset,
@@ -325,69 +314,6 @@ def _fhir_overlay_export_config(config: RustCorroborationConfig) -> scoring.Fhir
         has_second_line_column=config.has_overlay_second_line,
         named_dataset_headers=config.named_dataset_headers,
     )
-
-
-def _corroboration_export_specs(
-    db_schema: str,
-    stage_table: str,
-    config: RustCorroborationConfig,
-    paths: _RustWorkPaths,
-) -> list[tuple[Path | None, str]]:
-    """Build the ordered (output_path, SQL query) pairs exported for the Rust scorer."""
-    return [
-        (paths.aliases_path, config.alias_query),
-        (
-            paths.stage_path,
-            scoring.copy_stage_export_sql(
-                db_schema,
-                stage_table,
-                affected_group_table=config.affected_group_table,
-                has_entity_subtype_column=config.has_entity_subtype,
-                has_second_line_column=config.has_stage_second_line,
-                has_npi_registry_dates=config.has_npi_registry_dates,
-            ),
-        ),
-        (
-            paths.fhir_sources_path,
-            scoring.copy_fhir_sources_export_sql(
-                db_schema,
-                has_dataset_table=config.has_dataset,
-                has_eligible_column=config.has_eligible_column,
-                named_dataset_headers=config.named_dataset_headers,
-            ),
-        ),
-        (paths.fhir_path, scoring.fhir_overlay_export_sql(db_schema, _fhir_overlay_export_config(config))),
-        (paths.issuer_parents_path, scoring.copy_issuer_parents_export_sql(db_schema)),
-        (
-            paths.mrf_path,
-            scoring.copy_mrf_evidence_export_sql(
-                db_schema,
-                has_year_column=config.has_mrf_year,
-                affected_group_table=config.affected_group_table,
-                archive_table=config.archive_table,
-                has_second_line_column=config.has_mrf_second_line,
-            ),
-        ),
-        (
-            paths.hospitals_path,
-            f"SELECT address_line_1, {'address_line_2' if config.has_hospital_second_line else 'NULL::text'}, zip_code "
-            f"FROM {db_schema}.provider_enrollment_hospital "
-            "WHERE NULLIF(BTRIM(COALESCE(address_line_1, '')), '') IS NOT NULL",
-        ),
-    ]
-
-
-async def _export_corroboration_inputs(
-    raw_conn: Any,
-    db_schema: str,
-    stage_table: str,
-    config: RustCorroborationConfig,
-    paths: _RustWorkPaths,
-) -> None:
-    """Export all corroboration input TSV files via PostgreSQL COPY."""
-    for output_path, query in _corroboration_export_specs(db_schema, stage_table, config, paths):
-        if output_path is not None:
-            await _copy_query_to_file(raw_conn, query, output_path)
 
 
 async def _execute_rust_scorer(command_args: list[str]) -> bytes:
@@ -413,14 +339,14 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
 
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
-        f"{binary} must support address-corroboration/6. Rebuild the Rust scorer or set "
+        f"{binary} must support address-corroboration/7. Rebuild the Rust scorer or set "
         f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
     )
     try:
         stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
     except (OSError, RuntimeError, TimeoutError) as exc:
         raise RuntimeError(diagnostic) from exc
-    if stdout != b"address-corroboration/6\n":
+    if stdout != b"address-corroboration/7\n":
         raise RuntimeError(diagnostic)
 
 
@@ -471,23 +397,66 @@ async def _apply_scores_to_stage(
         )
 
 
-def _build_scorer_config(paths: _RustWorkPaths, config: RustCorroborationConfig) -> RustScorerCommandConfig:
-    worker_threads = config.threads or max(1, min(16, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_THREADS", "8"))))
+def _default_scorer_threads() -> int:
+    detected = max(8, min(16, os.cpu_count() or 8))
+    return max(1, min(16, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_THREADS", str(detected)))))
+
+
+def _require_export_accounting(report: dict[str, Any], manifest: parallel_io.CorroborationExportManifest) -> None:
+    """Verify PostgreSQL COPY export totals match the Rust scorer's observed input row counts."""
+    checks: list[tuple[str, int, int | None]] = [
+        ("stage", manifest.stage_rows, report.get("total_stage_rows_in")),
+        ("fhir", manifest.fhir_rows if manifest.fhir_rows is not None else -1, report.get("total_fhir_rows_in")),
+        ("mrf", manifest.mrf_rows if manifest.mrf_rows is not None else -1, report.get("total_mrf_rows_in")),
+    ]
+    for stream_name, exported_count, observed_raw in checks:
+        if exported_count < 0 or observed_raw is None:
+            continue
+        if int(observed_raw) != exported_count:
+            raise RuntimeError(
+                f"Corroboration {stream_name} export accounting mismatch: "
+                f"PostgreSQL exported {exported_count} rows, scorer ingested {observed_raw}."
+            )
+
+
+def _unlink_exported_inputs(manifest: parallel_io.CorroborationExportManifest) -> None:
+    """Release temporary export TSVs once Rust scoring completes and before PostgreSQL reload."""
+    all_inputs = (*manifest.stage_paths, *manifest.fhir_paths, *manifest.mrf_paths)
+    for file_path in all_inputs:
+        with contextlib.suppress(OSError):
+            file_path.unlink(missing_ok=True)
+
+
+def _build_scorer_config_from_manifest(
+    manifest: parallel_io.CorroborationExportManifest,
+    temp_dir: Path,
+    config: RustCorroborationConfig,
+    *,
+    use_sharded_scores: bool,
+) -> tuple[RustScorerCommandConfig, Path, Path | None, Path | None]:
+    worker_threads = config.threads or _default_scorer_threads()
     is_partial = bool(config.affected_group_table)
     sample_mod = 1 if is_partial else max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "100")))
     clone_min = 15 if is_partial else max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_CLONE_MIN_PAIRS", "50")))
     ref = _semantic_reference_date()
-    return RustScorerCommandConfig(
-        stage_path=paths.stage_path,
-        work_dir=paths.work_dir,
-        scores_out=paths.scores_out,
-        fhir_path=paths.fhir_path,
-        fhir_sources_path=paths.fhir_sources_path,
-        mrf_path=paths.mrf_path,
-        issuer_parents_path=paths.issuer_parents_path,
-        hospitals_path=paths.hospitals_path,
-        aliases_path=paths.aliases_path,
-        stats_out=paths.stats_out,
+    stats_out = temp_dir / "stats.json"
+    scores_shards_dir = (temp_dir / "scores_shards") if use_sharded_scores else None
+    scores_out = None if use_sharded_scores else (temp_dir / "scores.tsv")
+    cmd_config = RustScorerCommandConfig(
+        stage_path=manifest.stage_paths[0],
+        extra_stage_paths=manifest.stage_paths[1:],
+        work_dir=temp_dir / "shards",
+        scores_out=scores_out,
+        scores_shards_dir=scores_shards_dir,
+        fhir_path=manifest.fhir_paths[0] if manifest.fhir_paths else None,
+        extra_fhir_paths=manifest.fhir_paths[1:],
+        fhir_sources_path=manifest.fhir_sources_path,
+        mrf_path=manifest.mrf_paths[0] if manifest.mrf_paths else None,
+        extra_mrf_paths=manifest.mrf_paths[1:],
+        issuer_parents_path=manifest.issuer_parents_path,
+        hospitals_path=manifest.hospitals_path,
+        aliases_path=manifest.aliases_path,
+        stats_out=stats_out,
         recent_cutoff=_recent_cutoff_iso(ref),
         stale_primary_cutoff=_stale_primary_cutoff_iso(ref),
         shards=max(1, min(64, 8 if is_partial else config.shards)),
@@ -495,6 +464,7 @@ def _build_scorer_config(paths: _RustWorkPaths, config: RustCorroborationConfig)
         clone_min_pairs=clone_min,
         threads=worker_threads,
     )
+    return cmd_config, stats_out, scores_out, scores_shards_dir
 
 
 async def run_rust_payer_corroboration(
@@ -511,19 +481,38 @@ async def run_rust_payer_corroboration(
     await _require_scorer_protocol(binary)
     base_temp_dir = os.getenv("HLTHPRT_ADDRESS_CORROBORATION_TMPDIR") or None
     with tempfile.TemporaryDirectory(prefix="v5-corrob-", dir=base_temp_dir) as temp_dir_str:
-        paths = _build_work_paths(Path(temp_dir_str), config)
-        async with database.acquire_driver() as export_conn:
-            async with export_conn.transaction(isolation="repeatable_read", readonly=True):
-                await export_conn.execute("SET LOCAL TIME ZONE 'UTC'")
-                await _export_corroboration_inputs(export_conn, db_schema, stage_table, config, paths)
+        temp_dir = Path(temp_dir_str)
+        manifest = await parallel_io.export_corroboration_inputs_fast(
+            database,
+            db_schema,
+            stage_table,
+            config,
+            _fhir_overlay_export_config(config),
+            temp_dir,
+        )
+        use_sharded_scores = config.affected_group_table is None
+        cmd_config, stats_out, scores_out, scores_shards_dir = _build_scorer_config_from_manifest(
+            manifest, temp_dir, config, use_sharded_scores=use_sharded_scores
+        )
+        await _execute_rust_scorer(build_rust_scorer_command(binary, cmd_config))
 
-        command_args = build_rust_scorer_command(binary, _build_scorer_config(paths, config))
-        await _execute_rust_scorer(command_args)
-
-        report = json.loads(paths.stats_out.read_text(encoding="utf-8"))
+        report = json.loads(stats_out.read_text(encoding="utf-8"))
         _require_scoring_version(report, binary)
-        async with database.acquire_driver() as raw_conn:
-            await _apply_scores_to_stage(
-                raw_conn, db_schema, stage_table, paths.scores_out, expected_rows=report["total_stage_rows"]
-            )
+        _require_export_accounting(report, manifest)
+        _unlink_exported_inputs(manifest)
+
+        if scores_shards_dir is not None:
+            score_files: tuple[Path, ...] = tuple(sorted(scores_shards_dir.glob("scores_*.tsv")))
+        else:
+            assert scores_out is not None
+            score_files = (scores_out,)
+
+        await parallel_io.apply_scores_to_stage_fast(
+            database,
+            db_schema,
+            stage_table,
+            score_files,
+            expected_rows=int(report["total_stage_rows"]),
+            is_fresh_stage=config.is_fresh_stage,
+        )
         return report

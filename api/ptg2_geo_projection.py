@@ -369,14 +369,11 @@ def projection_state_available_sql(schema_name: str, *, dependency_bindings=None
           AND live.relkind='r' AND live.relpersistence='p' AND NOT live.relrowsecurity AND NOT live.relforcerowsecurity))"""
 
 
-def projection_evidence_ctes_sql(schema_name: str, stage_table: str, *, dependency_bindings=None) -> str:
-    """Build the admitted evidence keys, with address_source_mask bits, and the NPPES premises that anchor CMS rows."""
-
+def projection_evidence_select_sql(schema_name: str, *, dependency_bindings=None) -> str:
+    """Return the exact SELECT body for admitted NPPES, MRF, and CMS evidence bits."""
     schema_name = _sql_identifier(schema_name, field_name="address schema")
-    stage_table = _sql_identifier(stage_table, field_name="address stage")
     relation_sql = partial(projection_dependency_relation_sql, schema_name, dependency_bindings=dependency_bindings)
-    return f""" projection_evidence AS MATERIALIZED (
-        SELECT npi, address_key, BIT_OR(source_bit) AS source_bits
+    return f"""SELECT npi, address_key, BIT_OR(source_bit) AS source_bits
           FROM (
                 SELECT npi, address_key, 1 AS source_bit
                   FROM {relation_sql(f"{schema_name}.npi_address")}
@@ -393,11 +390,21 @@ def projection_evidence_ctes_sql(schema_name: str, stage_table: str, *, dependen
           ) AS evidence_keys
          WHERE npi IS NOT NULL
            AND address_key IS NOT NULL
-         GROUP BY npi, address_key
-    ), projection_nppes_anchors AS MATERIALIZED (
-        SELECT DISTINCT candidate.npi, candidate.premise_key
+         GROUP BY npi, address_key"""
+
+
+def projection_nppes_anchors_select_sql(
+    schema_name: str,
+    stage_table: str,
+    *,
+    evidence_relation: str = "projection_evidence",
+) -> str:
+    """Return the exact SELECT body for NPPES premises that anchor CMS rows."""
+    schema_name = _sql_identifier(schema_name, field_name="address schema")
+    stage_table = _sql_identifier(stage_table, field_name="address stage")
+    return f"""SELECT DISTINCT candidate.npi, candidate.premise_key
           FROM {schema_name}.{stage_table} AS candidate
-          JOIN projection_evidence AS anchor_source
+          JOIN {evidence_relation} AS anchor_source
             ON anchor_source.npi = candidate.npi
            AND anchor_source.address_key = candidate.address_key
            AND (anchor_source.source_bits & 1) <> 0
@@ -405,8 +412,18 @@ def projection_evidence_ctes_sql(schema_name: str, stage_table: str, *, dependen
            AND candidate.type IN ('primary', 'secondary', 'practice', 'site')
            AND candidate.premise_key IS NOT NULL
            AND candidate.npi IN (
-               SELECT npi FROM projection_evidence WHERE (source_bits & 4) <> 0
-           )
+               SELECT npi FROM {evidence_relation} WHERE (source_bits & 4) <> 0
+           )"""
+
+
+def projection_evidence_ctes_sql(schema_name: str, stage_table: str, *, dependency_bindings=None) -> str:
+    """Build the admitted evidence keys, with address_source_mask bits, and the NPPES premises that anchor CMS rows."""
+    evidence_select = projection_evidence_select_sql(schema_name, dependency_bindings=dependency_bindings)
+    anchors_select = projection_nppes_anchors_select_sql(schema_name, stage_table)
+    return f""" projection_evidence AS MATERIALIZED (
+        {evidence_select}
+    ), projection_nppes_anchors AS MATERIALIZED (
+        {anchors_select}
     )"""
 
 

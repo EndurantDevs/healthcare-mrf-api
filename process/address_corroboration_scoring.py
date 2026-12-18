@@ -466,6 +466,8 @@ class FhirOverlayExportConfig:
     has_dataset_acquisition_root: bool = False
     has_second_line_column: bool = False
     named_dataset_headers: tuple[EndpointDatasetHeader, ...] = ()
+    ctid_predicate: str | None = None
+    precomputed_superseded_sources: tuple[tuple[str, str, Any], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -484,6 +486,8 @@ class FhirCorroborationSqlConfig:
     has_dataset_acquisition_root: bool = False
     has_second_line_column: bool = False
     named_dataset_headers: tuple[EndpointDatasetHeader, ...] = ()
+    ctid_predicate: str | None = None
+    precomputed_superseded_sources: tuple[tuple[str, str, Any], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1385,6 +1389,7 @@ def copy_stage_export_sql(
     has_entity_subtype_column: bool = False,
     has_second_line_column: bool = False,
     has_npi_registry_dates: bool = False,
+    ctid_predicate: str | None = None,
 ) -> str:
     """SELECT used with PostgreSQL COPY TO STDOUT for the Rust V10 binary ``--stage`` input."""
     _validate_identifier(db_schema, "db_schema")
@@ -1401,6 +1406,7 @@ def copy_stage_export_sql(
         if has_npi_registry_dates
         else "NULL::text AS registry_activity_date"
     )
+    ctid_clause = f"\n       AND ({ctid_predicate})" if ctid_predicate else ""
     return f"""
     SELECT
         t.location_key,
@@ -1421,7 +1427,7 @@ def copy_stage_export_sql(
         {reg_col}
       FROM {db_schema}.{stage_table} AS t{aff}{npi_join}
      WHERE t.entity_type = 'npi'
-       AND {entity_npi} IS NOT NULL
+       AND {entity_npi} IS NOT NULL{ctid_clause}
     """
 
 
@@ -1483,6 +1489,104 @@ def copy_issuer_parents_export_sql(db_schema: str) -> str:
     """
 
 
+_SQL_SCALAR_TYPE_RE = re.compile(r"^[a-z][a-z0-9_ ]*(?:\([0-9]+\))?$")
+_INTEGER_SQL_TYPES = frozenset({"smallint", "int2", "integer", "int", "int4", "bigint", "int8"})
+
+
+def _validate_sql_scalar_type(sql_type: str) -> str:
+    cleaned = str(sql_type or "").strip().lower()
+    if not _SQL_SCALAR_TYPE_RE.fullmatch(cleaned):
+        raise ValueError(f"invalid SQL scalar type: {sql_type!r}")
+    return cleaned
+
+
+def _superseded_sources_select_sql(
+    db_schema: str,
+    *,
+    overlay_table: str,
+    ds_ref: str,
+    use_acquisition_root: bool,
+) -> str:
+    ds_run_expr = (
+        "COALESCE(ds.acquisition_root_run_id, ds.import_run_id)" if use_acquisition_root else "ds.import_run_id"
+    )
+    return f"""
+        SELECT DISTINCT
+            pds.source_id::text AS source_id,
+            {ds_run_expr}::text AS current_run_id,
+            ds.published_at AS published_at
+          FROM {db_schema}.provider_directory_source AS pds
+          JOIN {ds_ref} AS ds
+            ON ds.endpoint_id = pds.endpoint_id
+         WHERE COALESCE(ds.is_current, false) = true
+           AND ds.published_at IS NOT NULL
+           AND {ds_run_expr} IS NOT NULL
+           AND EXISTS (
+                SELECT 1
+                  FROM {db_schema}.provider_directory_source AS sib
+                  JOIN {db_schema}.{overlay_table} AS cur_ov
+                    ON cur_ov.source_id = sib.source_id
+                 WHERE sib.endpoint_id = pds.endpoint_id
+                   AND cur_ov.last_seen_run_id = {ds_run_expr}
+           )"""
+
+
+def _superseded_sources_not_exists_sql(*, has_overlay_published_at: bool) -> str:
+    published_at_guard = (
+        "\n               AND (overlay.published_at IS NULL OR overlay.published_at <= ds.published_at)"
+        if has_overlay_published_at
+        else ""
+    )
+    return f"""
+       AND NOT EXISTS (
+            SELECT 1
+              FROM superseded_sources AS ds
+             WHERE ds.source_id = overlay.source_id
+               AND overlay.last_seen_run_id IS DISTINCT FROM ds.current_run_id{published_at_guard}
+       )"""
+
+
+def _precomputed_superseded_sources_cte_sql(entries: Sequence[tuple[str, str, Any]]) -> str:
+    value_rows: list[str] = []
+    for source_id, current_run_id, published_at in entries:
+        src_sql = f"({_sql_safe_text_literal(str(source_id))})::text"
+        run_sql = f"({_sql_safe_text_literal(str(current_run_id))})::text"
+        pub_sql = f"{_sql_literal(_utc_naive_timestamp_iso(published_at))}::timestamp"
+        value_rows.append(f"({src_sql}, {run_sql}, {pub_sql})")
+    return (
+        "superseded_sources(source_id, current_run_id, published_at) AS MATERIALIZED (\n"
+        "        SELECT source_id, current_run_id, published_at\n"
+        "          FROM (VALUES\n            "
+        + ",\n            ".join(value_rows)
+        + "\n          ) AS pre(source_id, current_run_id, published_at)\n    )"
+    )
+
+
+def superseded_sources_query_sql(db_schema: str, config: FhirOverlayExportConfig) -> str | None:
+    """Return a standalone query materializing superseded overlay sources once on a coordinator."""
+    _validate_identifier(db_schema, "db_schema")
+    _validate_identifier(config.overlay_table, "overlay_table")
+    if not config.has_source_table or not (config.has_dataset_table or config.named_dataset_headers):
+        return None
+    cte_sql, ds_rel = _current_datasets_cte_sql(
+        db_schema,
+        _DatasetRelationSpec(
+            has_dataset_table=config.has_dataset_table,
+            has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+            named_dataset_headers=config.named_dataset_headers,
+            include_run_ids=True,
+        ),
+    )
+    cte_prefix = f"WITH {cte_sql}\n" if cte_sql else ""
+    body_sql = _superseded_sources_select_sql(
+        db_schema,
+        overlay_table=config.overlay_table,
+        ds_ref=ds_rel,
+        use_acquisition_root=config.has_dataset_acquisition_root or bool(cte_sql),
+    )
+    return f"{cte_prefix}{body_sql}"
+
+
 def _fhir_superseded_run_filter_sql(
     db_schema: str,
     *,
@@ -1527,10 +1631,83 @@ def _fhir_superseded_run_filter_sql(
        )"""
 
 
-def _mrf_year_clauses_sql(db_schema: str, *, has_year_column: bool) -> tuple[str, str, str]:
+def mrf_max_year_skip_scan_sql(db_schema: str) -> str:
+    """Return a backwards B-tree skip-scan computing global latest year per issuer_id."""
+    _validate_identifier(db_schema, "db_schema")
+    return f"""
+    WITH RECURSIVE issuer_max_year(issuer_id, max_year) AS (
+        (SELECT issuer_id, year AS max_year
+           FROM {db_schema}.mrf_address_evidence
+          WHERE issuer_id IS NOT NULL
+            AND year IS NOT NULL
+          ORDER BY issuer_id DESC, year DESC
+          LIMIT 1)
+        UNION ALL
+        SELECT next_row.issuer_id, next_row.max_year
+          FROM issuer_max_year AS prev
+          CROSS JOIN LATERAL (
+              SELECT m.issuer_id, m.year AS max_year
+                FROM {db_schema}.mrf_address_evidence AS m
+               WHERE m.issuer_id < prev.issuer_id
+                 AND m.year IS NOT NULL
+               ORDER BY m.issuer_id DESC, m.year DESC
+               LIMIT 1
+          ) AS next_row
+    )
+    SELECT issuer_id, max_year FROM issuer_max_year
+    """
+
+
+def mrf_issuer_max_year_grouped_sql(db_schema: str) -> str:
+    """Return the fallback GROUP BY query computing global latest year per issuer_id."""
+    _validate_identifier(db_schema, "db_schema")
+    return f"""
+    SELECT issuer_id, MAX(year) AS max_year
+      FROM {db_schema}.mrf_address_evidence
+     WHERE issuer_id IS NOT NULL
+       AND year IS NOT NULL
+     GROUP BY issuer_id
+    """
+
+
+def _precomputed_issuer_max_year_cte_sql(
+    entries: Sequence[tuple[Any, int]],
+    issuer_id_sql_type: str,
+) -> str:
+    safe_type = _validate_sql_scalar_type(issuer_id_sql_type)
+    if not entries:
+        return f"issuer_max_year AS (SELECT NULL::{safe_type} AS issuer_id, NULL::integer AS max_year WHERE FALSE)"
+    is_int_type = safe_type in _INTEGER_SQL_TYPES
+    value_rows: list[str] = []
+    for issuer_id, max_year in entries:
+        id_sql = (
+            f"{int(issuer_id)}::{safe_type}"
+            if is_int_type
+            else f"({_sql_safe_text_literal(str(issuer_id))})::{safe_type}"
+        )
+        value_rows.append(f"({id_sql}, {int(max_year)}::integer)")
+    return (
+        "issuer_max_year(issuer_id, max_year) AS MATERIALIZED (\n"
+        "        SELECT issuer_id, max_year\n"
+        "          FROM (VALUES\n            "
+        + ",\n            ".join(value_rows)
+        + "\n          ) AS pre(issuer_id, max_year)\n    )"
+    )
+
+
+def _mrf_year_clauses_sql(
+    db_schema: str,
+    *,
+    has_year_column: bool,
+    precomputed_issuer_max_years: Sequence[tuple[Any, int]] | None = None,
+    issuer_id_sql_type: str = "integer",
+) -> tuple[str, str, str]:
     if not has_year_column:
         return "", "", ""
-    year_cte = f"""
+    if precomputed_issuer_max_years is not None:
+        year_cte = _precomputed_issuer_max_year_cte_sql(precomputed_issuer_max_years, issuer_id_sql_type)
+    else:
+        year_cte = f"""
     issuer_max_year AS (
         SELECT issuer_id, MAX(year) AS max_year
           FROM {db_schema}.mrf_address_evidence
@@ -1549,9 +1726,13 @@ def fhir_overlay_export_sql(db_schema: str, config: FhirOverlayExportConfig) -> 
     aff = _affected_npi_join_sql(db_schema, config.affected_group_table, "aff", "overlay.npi")
     second_line_col = "overlay.second_line" if config.has_second_line_column else "NULL::text AS second_line"
     pk_expr = "overlay.premise_key" if config.has_overlay_premise_key else "NULL::uuid"
-    cte_prefix = ""
+    cte_parts: list[str] = []
     superseded = ""
-    if config.has_source_table:
+    if config.precomputed_superseded_sources is not None:
+        if config.precomputed_superseded_sources:
+            cte_parts.append(_precomputed_superseded_sources_cte_sql(config.precomputed_superseded_sources))
+            superseded = _superseded_sources_not_exists_sql(has_overlay_published_at=config.has_overlay_published_at)
+    elif config.has_source_table and (config.has_dataset_table or config.named_dataset_headers):
         cte_sql, ds_rel = _current_datasets_cte_sql(
             db_schema,
             _DatasetRelationSpec(
@@ -1562,15 +1743,17 @@ def fhir_overlay_export_sql(db_schema: str, config: FhirOverlayExportConfig) -> 
             ),
         )
         if cte_sql:
-            cte_prefix = f"\n    WITH {cte_sql}"
-        superseded = _fhir_superseded_run_filter_sql(
+            cte_parts.append(cte_sql)
+        sup_select = _superseded_sources_select_sql(
             db_schema,
-            has_dataset_table=config.has_dataset_table,
             overlay_table=config.overlay_table,
-            has_overlay_published_at=config.has_overlay_published_at,
-            has_dataset_acquisition_root=config.has_dataset_acquisition_root,
-            dataset_relation=(ds_rel if cte_sql else None),
+            ds_ref=ds_rel,
+            use_acquisition_root=config.has_dataset_acquisition_root or bool(cte_sql),
         )
+        cte_parts.append(f"superseded_sources AS MATERIALIZED ({sup_select}\n    )")
+        superseded = _superseded_sources_not_exists_sql(has_overlay_published_at=config.has_overlay_published_at)
+    cte_prefix = ("\n    WITH " + ",\n    ".join(cte_parts)) if cte_parts else ""
+    ctid_clause = f"\n       AND ({config.ctid_predicate})" if config.ctid_predicate else ""
     return f"""{cte_prefix}
     SELECT
         overlay.npi::bigint,
@@ -1581,7 +1764,7 @@ def fhir_overlay_export_sql(db_schema: str, config: FhirOverlayExportConfig) -> 
         overlay.address_key,
         overlay.source_id
       FROM {db_schema}.{config.overlay_table} AS overlay{aff}
-     WHERE overlay.npi IS NOT NULL{superseded}
+     WHERE overlay.npi IS NOT NULL{ctid_clause}{superseded}
     """
 
 
@@ -1618,12 +1801,20 @@ def copy_mrf_evidence_export_sql(
     affected_group_table: str | None = None,
     archive_table: str | None = None,
     has_second_line_column: bool = False,
+    ctid_predicate: str | None = None,
+    precomputed_issuer_max_years: Sequence[tuple[Any, int]] | None = None,
+    issuer_id_sql_type: str = "integer",
 ) -> str:
-    """SELECT for ``--mrf`` streaming input to the Rust V9 binary (latest active year per issuer)."""
+    """SELECT for ``--mrf`` streaming input to the Rust V10 binary (latest active year per issuer)."""
     _validate_identifier(db_schema, "db_schema")
     aff = _affected_npi_join_sql(db_schema, affected_group_table, "aff", "m.npi")
     second_line_col = "m.second_line" if has_second_line_column else "NULL::text AS second_line"
-    year_cte_body, year_join, year_pred = _mrf_year_clauses_sql(db_schema, has_year_column=has_year_column)
+    year_cte_body, year_join, year_pred = _mrf_year_clauses_sql(
+        db_schema,
+        has_year_column=has_year_column,
+        precomputed_issuer_max_years=precomputed_issuer_max_years,
+        issuer_id_sql_type=issuer_id_sql_type,
+    )
     year_cte = f"\n    WITH {year_cte_body.lstrip()}" if year_cte_body else ""
     if archive_table:
         _validate_identifier(archive_table, "archive_table")
@@ -1632,6 +1823,7 @@ def copy_mrf_evidence_export_sql(
     else:
         archive_join = ""
         premise_col = ""
+    ctid_clause = f"\n       AND ({ctid_predicate})" if ctid_predicate else ""
     return f"""{year_cte}
     SELECT
         m.npi::bigint,
@@ -1645,7 +1837,7 @@ def copy_mrf_evidence_export_sql(
       FROM {db_schema}.mrf_address_evidence AS m{aff}
       {year_join}{archive_join}
      WHERE m.npi IS NOT NULL
-       AND COALESCE(LOWER(m.type), '') <> 'mail'{year_pred}
+       AND COALESCE(LOWER(m.type), '') <> 'mail'{ctid_clause}{year_pred}
     """
 
 
