@@ -1169,14 +1169,18 @@ async def test_shared_price_card_from_published_unplaced_office(geo_db, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lookups_per_mile", [0.0, 1_000.0])
-async def test_unscoped_name_search_postgres_parity(geo_db, monkeypatch, lookups_per_mile):
-    """Tokenized, short, and uncounted unscoped name searches match live addresses on PostgreSQL."""
+@pytest.mark.parametrize(
+    ("lookups_per_mile", "local_pk_max_rows"),
+    [(0.0, 20_000), (0.0, 0), (1_000.0, 20_000)],
+)
+async def test_unscoped_name_search_postgres_parity(geo_db, monkeypatch, lookups_per_mile, local_pk_max_rows):
+    """Tokenized, short, dense-metro trigram, and uncounted unscoped name searches match live addresses."""
     from api import provider_geo_scope_sql
     from api.endpoint.npi import _nearby_name_filter_clause
     from api.provider_geo_sql import fetch_nearby_batch
 
     monkeypatch.setattr(provider_geo_scope_sql, "_NPI_LOOKUPS_PER_MILE", lookups_per_mile)
+    monkeypatch.setattr(provider_geo_scope_sql, "_LOCAL_PK_PROBE_MAX_ROWS", local_pk_max_rows)
     await geo_db.connection.execute("""
         UPDATE mrf.npi SET provider_first_name = 'David', provider_last_name = 'Adams' WHERE npi = 2;
         UPDATE mrf.npi SET provider_first_name = 'Adam', provider_last_name = 'David' WHERE npi = 4;

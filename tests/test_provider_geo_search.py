@@ -1023,3 +1023,38 @@ def test_legacy_geo_search_bypasses_zero_min_score():
 
     npi_src = (Path(__file__).resolve().parents[1] / "api/endpoint/npi.py").read_text(encoding="utf-8")
     assert 'and (not unified_cols or "entity_type" in unified_cols or min_score <= 0)' in npi_src
+
+
+def test_broad_trigram_name_search_switches_from_pk_probes_to_trigram_join():
+    """Guard dense-metro trigram queries against huge PK-probe loops while keeping non-trigram queries PK-only."""
+    ilike = "\n AND " + npi._name_like_clause("d", "q")
+    trigram_named = replace(
+        _nearby(extra_clause="\n AND a.confidence_score >= 45", ilike_clause=ilike),
+        search_has_address_score=True,
+        search_has_npi_index=True,
+        name_has_trigram=True,
+    )
+    for variant in (trigram_named, replace(trigram_named, use_taxonomy_filter=True)):
+        for sql in (
+            build_native_nearby_count_sql(variant),
+            build_native_nearby_sql(variant, use_search_page=True).split("hydrated_geo AS")[0],
+            build_native_nearby_sql(variant, cursor_clause="\n AND a.cursor_distance_meters > :cursor").split(
+                "hydrated_geo AS"
+            )[0],
+        ):
+            assert "local_row_count AS MATERIALIZED (" in sql
+            assert "(SELECT row_count FROM local_row_count) <= 20000" in sql
+            assert "(SELECT row_count FROM local_row_count) > 20000" in sql
+            local_matched_part = sql.split("local_matched AS MATERIALIZED (")[1]
+            assert "OFFSET 0" in local_matched_part
+            assert "FROM local_rows" in local_matched_part
+            assert "UNION ALL\n    SELECT d.npi\n      FROM mrf.npi AS d" in local_matched_part
+
+    short_named = replace(trigram_named, name_has_trigram=False)
+    for sql in (
+        build_native_nearby_count_sql(short_named),
+        build_native_nearby_sql(short_named, use_search_page=True).split("hydrated_geo AS")[0],
+    ):
+        assert "local_row_count AS MATERIALIZED (" not in sql
+        assert "UNION ALL\n    SELECT d.npi\n      FROM mrf.npi AS d" not in sql
+        assert "local_matched AS MATERIALIZED (" in sql
