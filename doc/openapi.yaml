@@ -6226,7 +6226,20 @@ paths:
           in: query
           schema:
             type: string
-          description: Comma-separated procedure codes used for cohort override matching.
+          description: >-
+            Comma-separated procedure codes used for cohort override matching and optional commercial plan cost
+            evaluation (at most 32 unique codes when combined with plan_release_id).
+        - name: plan_release_id
+          in: query
+          schema:
+            type: string
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}$'
+          description: |
+            Optional canonical group-plan serving release ID. When provided,
+            cost_efficiency uses the plan's precomputed commercial PTG rate
+            position as primary (retaining the Medicare baseline in
+            cost_efficiency.medicare_baseline) while clinical_quality and legacy
+            composite fields remain unchanged.
         - name: procedure_code_system
           in: query
           schema:

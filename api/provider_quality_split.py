@@ -97,6 +97,124 @@ class ProviderQualityResponseIdentity(NamedTuple):
     provider_npi: int
     year_used: int
     year_source: str
+    plan_release_id: str | None = None
+    requested_procedure_codes: tuple[tuple[str, str] | str, ...] = ()
+    schema: str = "mrf"
+
+
+@dataclass(frozen=True)
+class ScoreResponseBuildSpec:
+    """Bundled mode payloads and rendering flags for /pricing/providers/{npi}/score."""
+
+    selected_payload: dict[str, Any]
+    selected_mode: str
+    scores_by_benchmark_mode: dict[str, dict[str, Any] | None]
+    benchmark_mode: str | None
+    restrict_available_to_selected: bool = False
+    variants_scope: str | None = None
+    variants_by_benchmark_mode: dict[str, list[dict[str, Any]]] | None = None
+
+
+@dataclass(frozen=True)
+class UnavailableScoreSpec:
+    """Inputs for building an unavailable provider quality mode row and cohort context."""
+
+    model_version: str
+    selected_mode: str
+    profile: Mapping[str, Any] | None
+    data_coverage: float | None
+    reasons: list[str]
+    selected_geography: str | None
+    specialty_override: str | None
+    taxonomy_override: str | None
+
+
+def build_unavailable_score_row_and_context(
+    spec: UnavailableScoreSpec,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Build canonical unavailable score row and cohort_context dicts for fallback responses."""
+    profile_map = spec.profile or {}
+    score_row_dict = {
+        "model_version": spec.model_version,
+        "benchmark_mode": spec.selected_mode,
+        "tier": None,
+        "borderline_status": None,
+        "score_0_100": None,
+        "estimated_cost_level": None,
+        "score_method": "unavailable",
+        "confidence_0_100": 0.0,
+        "confidence_band": "none",
+        "cost_source": "unavailable",
+        "data_coverage_0_100": spec.data_coverage,
+        "provider_class": profile_map.get("provider_class"),
+        "location_source": profile_map.get("location_source"),
+        "has_claims": False,
+        "has_qpp": False,
+        "has_rx": False,
+        "has_enrollment": profile_map.get("has_enrollment"),
+        "has_medicare_claims": profile_map.get("has_medicare_claims"),
+        "risk_ratio_point": None,
+        "ci75_low": None,
+        "ci75_high": None,
+        "ci90_low": None,
+        "ci90_high": None,
+        "low_score_threshold_failed": False,
+        "low_confidence_threshold_failed": False,
+        "high_score_threshold_passed": False,
+        "high_confidence_threshold_passed": False,
+        "unavailable_reasons": spec.reasons,
+    }
+    cohort_context = (
+        {
+            "selected_geography": spec.selected_geography,
+            "selected_cohort_level": None,
+            "peer_count": None,
+            "specialty_key": spec.specialty_override or spec.profile.get("specialty_key"),
+            "taxonomy_code": spec.taxonomy_override or spec.profile.get("taxonomy_code"),
+            "procedure_bucket": None,
+            "computed_live": False,
+            "procedure_match_threshold": None,
+        }
+        if spec.profile is not None
+        else None
+    )
+    return score_row_dict, cohort_context
+
+
+async def finalize_provider_quality_response_payload(
+    session: Any,
+    *,
+    identity: ProviderQualityResponseIdentity,
+    spec: ScoreResponseBuildSpec,
+) -> dict[str, Any]:
+    """Assemble provider quality response and attach optional commercial PTG overlay."""
+    response_document = build_provider_quality_response_payload(
+        identity=identity,
+        selected_payload=spec.selected_payload,
+        selected_mode=spec.selected_mode,
+        scores_by_benchmark_mode=spec.scores_by_benchmark_mode,
+        benchmark_mode=spec.benchmark_mode,
+        restrict_available_to_selected=spec.restrict_available_to_selected,
+        variants_scope=spec.variants_scope,
+        variants_by_benchmark_mode=spec.variants_by_benchmark_mode,
+    )
+    if not identity.plan_release_id:
+        return response_document
+    from api.provider_quality_commercial import (
+        CommercialOverlayRequest,
+        apply_commercial_cost_overlay,
+    )
+
+    return await apply_commercial_cost_overlay(
+        session,
+        response_document,
+        request=CommercialOverlayRequest(
+            npi=identity.provider_npi,
+            plan_release_id=identity.plan_release_id,
+            requested_procedure_codes=identity.requested_procedure_codes,
+            schema=identity.schema,
+        ),
+    )
 
 
 def build_provider_quality_response_payload(

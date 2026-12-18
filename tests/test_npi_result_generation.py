@@ -206,6 +206,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261217130000_hospital_pricing_analytics_summary",
     "20261217120000_replay_address_canon_v9_and_evidence_match_v2",
     "20261217150000_cms_care_compare_ratings_and_outcomes",
+    "20261218010000_plan_cost_efficiency_generation",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",
