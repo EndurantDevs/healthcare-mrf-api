@@ -125,6 +125,8 @@ class ProviderQualityResponseIdentity(NamedTuple):
     plan_release_id: str | None = None
     requested_procedure_codes: tuple[tuple[str, str] | str, ...] = ()
     schema: str = "mrf"
+    episode_procedure_codes: tuple[str, ...] = ()
+    episode_procedure_code_system: str = "HP_PROCEDURE_CODE"
 
 
 @dataclass(frozen=True)
@@ -245,12 +247,23 @@ async def finalize_provider_quality_response_payload(
         variants_by_benchmark_mode=spec.variants_by_benchmark_mode,
     )
     if session is not None and is_v50_model_version(response_document.get("model_version")):
+        episode_codes: Sequence[tuple[str, str] | str] = identity.requested_procedure_codes
+        if not episode_codes and identity.episode_procedure_codes:
+            from api.provider_quality_commercial import resolve_commercial_requested_codes
+
+            episode_codes = await resolve_commercial_requested_codes(
+                session,
+                identity.episode_procedure_codes,
+                identity.episode_procedure_code_system,
+                schema=identity.schema,
+                enforce_limit=False,
+            )
         v50_extra = await load_v50_provider_enrichment(
             session,
             npi=identity.provider_npi,
             year=identity.year_used,
             schema=identity.schema,
-            requested_procedure_codes=identity.requested_procedure_codes,
+            requested_procedure_codes=episode_codes,
             is_table_available=lambda sess, tbl: _is_schema_table_available(sess, identity.schema, tbl),
             safe_fetchall=_safe_fetchall,
             row_to_dict=_default_row_to_dict,

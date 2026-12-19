@@ -181,8 +181,9 @@ def normalize_requested_commercial_codes(
     raw_codes: Sequence[tuple[str, str] | str],
     *,
     code_system: str = "CPT",
+    enforce_limit: bool = True,
 ) -> tuple[tuple[str, str], ...]:
-    """Normalize, deduplicate, and bound explicit procedure codes for commercial overlay."""
+    """Normalize, deduplicate, and optionally bound explicit procedure codes."""
     deduped_codes: list[tuple[str, str]] = []
     seen_codes: set[tuple[str, str]] = set()
     for raw_item in raw_codes:
@@ -195,31 +196,14 @@ def normalize_requested_commercial_codes(
             continue
         seen_codes.add(pair)
         deduped_codes.append(pair)
-    if len(deduped_codes) > MAX_REQUESTED_CODES:
+    if enforce_limit and len(deduped_codes) > MAX_REQUESTED_CODES:
         raise sanic.exceptions.InvalidUsage(
             f"Parameter 'procedure_codes' supports at most {MAX_REQUESTED_CODES} unique codes with 'plan_release_id'"
         )
     return tuple(deduped_codes)
 
 
-async def resolve_commercial_requested_codes(
-    session: Any,
-    procedure_codes: Sequence[str],
-    procedure_code_system: str,
-    *,
-    schema: str = "mrf",
-) -> tuple[tuple[str, str], ...]:
-    """Resolve procedure_codes respecting procedure_code_system, mapping HP_PROCEDURE_CODE via code_crosswalk."""
-    _ = schema
-    clean_codes = [str(code or "").strip().upper() for code in procedure_codes if str(code or "").strip()]
-    if not clean_codes:
-        return ()
-    norm_sys = str(procedure_code_system or "HP_PROCEDURE_CODE").strip().upper()
-    if norm_sys != "HP_PROCEDURE_CODE":
-        return normalize_requested_commercial_codes(clean_codes, code_system=norm_sys)
-
-    code_crosswalk_table = claims_dictionary_tables(session)[1]
-    upper_codes = tuple(clean_codes)
+def _build_hp_crosswalk_union(code_crosswalk_table: Any, upper_codes: tuple[str, ...]) -> Any:
     upper_targets = tuple(_CROSSWALK_SOURCE_SYSTEMS)
     forward_stmt = select(
         func.upper(code_crosswalk_table.c.from_code).label("source_code"),
@@ -243,8 +227,29 @@ async def resolve_commercial_requested_codes(
             func.upper(code_crosswalk_table.c.from_system).in_(upper_targets),
         )
     )
+    return union(forward_stmt, reverse_stmt)
+
+
+async def resolve_commercial_requested_codes(
+    session: Any,
+    procedure_codes: Sequence[str],
+    procedure_code_system: str,
+    *,
+    schema: str = "mrf",
+    enforce_limit: bool = True,
+) -> tuple[tuple[str, str], ...]:
+    """Resolve procedure_codes respecting procedure_code_system, mapping HP_PROCEDURE_CODE via code_crosswalk."""
+    _ = schema
+    clean_codes = [str(code or "").strip().upper() for code in procedure_codes if str(code or "").strip()]
+    if not clean_codes:
+        return ()
+    norm_sys = str(procedure_code_system or "HP_PROCEDURE_CODE").strip().upper()
+    if norm_sys != "HP_PROCEDURE_CODE":
+        return normalize_requested_commercial_codes(clean_codes, code_system=norm_sys, enforce_limit=enforce_limit)
+
+    code_crosswalk_table = claims_dictionary_tables(session)[1]
     mapped_by_input: dict[str, list[tuple[str, str]]] = {}
-    xwalk_result = await _exec_optional(session, union(forward_stmt, reverse_stmt))
+    xwalk_result = await _exec_optional(session, _build_hp_crosswalk_union(code_crosswalk_table, tuple(clean_codes)))
     if xwalk_result is not None:
         for xwalk_row in xwalk_result.mappings():
             src_code = str(xwalk_row["source_code"]).strip().upper()
@@ -261,7 +266,7 @@ async def resolve_commercial_requested_codes(
             resolved_pairs.append((canonical_cpt_hcpcs_system(code), code))
         else:
             resolved_pairs.append(("HP_PROCEDURE_CODE", code))
-    return normalize_requested_commercial_codes(resolved_pairs)
+    return normalize_requested_commercial_codes(resolved_pairs, enforce_limit=enforce_limit)
 
 
 def _is_missing_commercial_schema_error(error: BaseException) -> bool:

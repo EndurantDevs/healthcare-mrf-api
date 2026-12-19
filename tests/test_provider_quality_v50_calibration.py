@@ -813,3 +813,283 @@ def test_v50_live_ec480_zero_qpp_and_cov_parity() -> None:
     assert live_ec480_only_map["has_qpp"] is False
     live_zero_cov_map = _score_live_v50_national(obs_ec480_only_map, _national_l2_cov_candidate(0.0))
     assert live_ec480_only_map["ci90_high"] > live_zero_cov_map["ci90_high"]
+
+
+class _EpisodeStubResult:
+    def __init__(self, rows: list[dict[str, Any]] | None = None, scalar_value: Any = None) -> None:
+        self._rows = list(rows or [])
+        self._scalar_value = scalar_value
+
+    def scalar(self) -> Any:
+        return self._scalar_value
+
+    def mappings(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _EpisodeStubNested:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *_exc: object) -> bool:
+        return False
+
+
+def _make_episode_stub_session(*, xwalk_rows: list[dict[str, Any]] | None = None) -> Any:
+    from types import SimpleNamespace
+
+    sql_calls: list[str] = []
+    xwalk_entries = list(xwalk_rows or [])
+
+    async def _run_stub_query(statement: Any, _params: Any = None) -> _EpisodeStubResult:
+        sql_text = str(statement)
+        sql_calls.append(sql_text)
+        if "to_regclass" in sql_text:
+            return _EpisodeStubResult(scalar_value="mrf.pricing_provider_episode_profile")
+        if "code_crosswalk" in sql_text:
+            return _EpisodeStubResult(rows=xwalk_entries)
+        if "pricing_provider_episode_profile" in sql_text:
+            return _EpisodeStubResult(
+                rows=[
+                    {
+                        "episode_key": "knee_arthroplasty",
+                        "episode_label": "Elective Primary Knee Arthroplasty",
+                        "episode_category": "procedural",
+                        "attribution_scope": "individual",
+                        "cost_score_0_100": 51.72,
+                        "cost_level": "$$$",
+                        "cost_risk_ratio": 0.98,
+                        "cost_patient_count": 40,
+                        "complication_score_0_100": None,
+                        "complication_rate": None,
+                        "complication_patient_count": None,
+                        "cms_volume_count_display": "58",
+                        "cms_volume_percentile": 83.0,
+                        "partb_service_count": 49.0,
+                        "partb_non_facility_share": None,
+                        "org_pac_id": "1000000001",
+                        "org_member_count": 28,
+                        "performance_year": 2024,
+                    }
+                ]
+            )
+        return _EpisodeStubResult(rows=[])
+
+    return SimpleNamespace(begin_nested=_EpisodeStubNested, execute=_run_stub_query, sql_calls=sql_calls)
+
+
+def _base_v50_mode_payload() -> dict[str, Any]:
+    return {
+        "model_version": MODEL_VERSION_V50,
+        "tier": "acceptable",
+        "borderline_status": False,
+        "score_0_100": 51.25,
+        "estimated_cost_level": "$$$",
+        "score_method": "direct",
+        "confidence_0_100": 72.0,
+        "confidence_band": "medium",
+        "cost_source": "medicare_claims",
+        "data_coverage_0_100": 100.0,
+        "provider_class": "clinician",
+        "evidence_profile": "claims_only",
+        "unavailable_reasons": [],
+        "cost_efficiency": {
+            "model_version": MODEL_VERSION_V50,
+            "source": "medicare_claims",
+            "score_0_100": 51.25,
+            "cost_level": "$$$",
+        },
+        "domains": {},
+    }
+
+
+def _v50_score_spec() -> Any:
+    from api.provider_quality_split import ScoreResponseBuildSpec
+
+    payload = _base_v50_mode_payload()
+    return ScoreResponseBuildSpec(
+        selected_payload=payload,
+        selected_mode="zip",
+        scores_by_benchmark_mode={"zip": payload, "state": None, "national": None},
+        benchmark_mode="zip",
+    )
+
+
+@pytest.mark.asyncio
+async def test_v50_episode_code_matching_without_plan_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Episode matching resolves CPT and HP_PROCEDURE_CODE without plan_release_id and skips PTG overlay."""
+    import api.provider_quality_commercial as commercial_mod
+    from api.provider_quality_split import (
+        ProviderQualityResponseIdentity,
+        finalize_provider_quality_response_payload,
+    )
+
+    overlay_calls: list[str] = []
+
+    async def _fake_overlay(_session: Any, response_doc: dict[str, Any], *, request: Any) -> dict[str, Any]:
+        overlay_calls.append(request.plan_release_id)
+        return {**response_doc, "commercial_overlay_called": True}
+
+    monkeypatch.setattr(commercial_mod, "apply_commercial_cost_overlay", _fake_overlay)
+
+    doc_cpt = await finalize_provider_quality_response_payload(
+        _make_episode_stub_session(),
+        identity=ProviderQualityResponseIdentity(
+            1234567890,
+            2024,
+            "latest",
+            episode_procedure_codes=("27447",),
+            episode_procedure_code_system="HP_PROCEDURE_CODE",
+        ),
+        spec=_v50_score_spec(),
+    )
+    assert [ep["episode_key"] for ep in doc_cpt["matched_episode_profiles"]] == ["knee_arthroplasty"]
+    assert doc_cpt["matched_episode_profiles"][0]["matched_requested_code"] is True
+    assert doc_cpt["cost_efficiency"]["source"] == "medicare_claims"
+
+    sess_hp = _make_episode_stub_session(
+        xwalk_rows=[{"source_code": "HP27447", "target_system": "CPT", "target_code": "27447"}]
+    )
+    doc_hp = await finalize_provider_quality_response_payload(
+        sess_hp,
+        identity=ProviderQualityResponseIdentity(
+            1234567890,
+            2024,
+            "latest",
+            episode_procedure_codes=("HP27447",),
+            episode_procedure_code_system="HP_PROCEDURE_CODE",
+        ),
+        spec=_v50_score_spec(),
+    )
+    assert [ep["episode_key"] for ep in doc_hp["matched_episode_profiles"]] == ["knee_arthroplasty"]
+
+    many_codes = tuple(f"{99000 + idx}" for idx in range(commercial_mod.MAX_REQUESTED_CODES + 2)) + ("27447",)
+    doc_many = await finalize_provider_quality_response_payload(
+        _make_episode_stub_session(),
+        identity=ProviderQualityResponseIdentity(
+            1234567890, 2024, "latest", episode_procedure_codes=many_codes, episode_procedure_code_system="CPT"
+        ),
+        spec=_v50_score_spec(),
+    )
+    assert [ep["episode_key"] for ep in doc_many["matched_episode_profiles"]] == ["knee_arthroplasty"]
+    assert not overlay_calls
+
+
+@pytest.mark.asyncio
+async def test_v50_episode_code_matching_unmatched_absent_and_plan_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify unmatched/absent codes omit matched_episode_profiles while plan_release_id reuses resolved codes."""
+    import api.provider_quality_commercial as commercial_mod
+    from api.provider_quality_split import (
+        ProviderQualityResponseIdentity,
+        finalize_provider_quality_response_payload,
+    )
+
+    overlay_calls: list[str] = []
+
+    async def _fake_overlay(_session: Any, response_doc: dict[str, Any], *, request: Any) -> dict[str, Any]:
+        overlay_calls.append(request.plan_release_id)
+        return {**response_doc, "commercial_overlay_called": True}
+
+    monkeypatch.setattr(commercial_mod, "apply_commercial_cost_overlay", _fake_overlay)
+
+    sess_unmatched = _make_episode_stub_session()
+    doc_unmatched = await finalize_provider_quality_response_payload(
+        sess_unmatched,
+        identity=ProviderQualityResponseIdentity(
+            1234567890, 2024, "latest", episode_procedure_codes=("99999",), episode_procedure_code_system="CPT"
+        ),
+        spec=_v50_score_spec(),
+    )
+    assert "matched_episode_profiles" not in doc_unmatched
+    assert doc_unmatched["episode_profiles"][0]["matched_requested_code"] is False
+    assert not any("code_crosswalk" in sql for sql in sess_unmatched.sql_calls)
+
+    sess_absent = _make_episode_stub_session()
+    doc_absent = await finalize_provider_quality_response_payload(
+        sess_absent,
+        identity=ProviderQualityResponseIdentity(1234567890, 2024, "latest"),
+        spec=_v50_score_spec(),
+    )
+    assert "matched_episode_profiles" not in doc_absent
+    assert doc_absent["episode_profiles"][0]["matched_requested_code"] is False
+    assert not any("code_crosswalk" in sql for sql in sess_absent.sql_calls)
+
+    sess_plan = _make_episode_stub_session()
+    doc_plan = await finalize_provider_quality_response_payload(
+        sess_plan,
+        identity=ProviderQualityResponseIdentity(
+            1234567890,
+            2024,
+            "latest",
+            plan_release_id="hprelease_01ABCDEFGHJKMNPQRSTVWXYZ01",
+            requested_procedure_codes=(("CPT", "27447"),),
+            episode_procedure_codes=("27447",),
+            episode_procedure_code_system="HP_PROCEDURE_CODE",
+        ),
+        spec=_v50_score_spec(),
+    )
+    assert [ep["episode_key"] for ep in doc_plan["matched_episode_profiles"]] == ["knee_arthroplasty"]
+    assert not any("code_crosswalk" in sql for sql in sess_plan.sql_calls)
+    assert overlay_calls == ["hprelease_01ABCDEFGHJKMNPQRSTVWXYZ01"]
+    assert doc_plan["commercial_overlay_called"] is True
+
+
+@pytest.mark.asyncio
+async def test_pricing_score_endpoint_passes_episode_procedure_codes_without_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /pricing/providers/{npi}/score forwards procedure_codes for v5.0 episode matching even without a plan."""
+    from types import SimpleNamespace
+
+    import api.endpoint.pricing as pricing_ep
+
+    captured_identities: list[Any] = []
+
+    async def _fake_resolve_year(_session: Any, _year: Any) -> tuple[int, str]:
+        return 2024, "latest"
+
+    async def _fake_model_version(*_args: Any, **_kwargs: Any) -> str:
+        return MODEL_VERSION_V50
+
+    async def _fake_observed(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _fake_profile(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _fake_enrich(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _fake_finalize(_session: Any, *, identity: Any, spec: Any) -> dict[str, Any]:
+        captured_identities.append(identity)
+        return {"model_version": spec.selected_payload.get("model_version"), "npi": identity.provider_npi}
+
+    monkeypatch.setattr(pricing_ep, "_is_table_available", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr(pricing_ep, "_resolve_quality_year", _fake_resolve_year)
+    monkeypatch.setattr(pricing_ep, "resolve_active_quality_model_version", _fake_model_version)
+    monkeypatch.setattr(pricing_ep, "_load_provider_quality_observed", _fake_observed)
+    monkeypatch.setattr(pricing_ep, "_load_provider_quality_profile", _fake_profile)
+    monkeypatch.setattr(pricing_ep, "enrich_fallback_or_live_score_modes", _fake_enrich)
+    monkeypatch.setattr(pricing_ep, "_finalize_provider_quality_response_payload", _fake_finalize)
+
+    req = SimpleNamespace(
+        args={"procedure_codes": "27447", "procedure_code_system": "CPT"},
+        ctx=SimpleNamespace(sa_session=_make_episode_stub_session()),
+    )
+    resp = await pricing_ep.get_pricing_provider_score(req, "1234567890")
+    assert resp.status == 200
+    assert len(captured_identities) == 1
+    assert captured_identities[0].plan_release_id is None
+    assert captured_identities[0].requested_procedure_codes == ()
+    assert captured_identities[0].episode_procedure_codes == ("27447",)
+    assert captured_identities[0].episode_procedure_code_system == "CPT"
+
+
+async def _async_val(value: Any) -> Any:
+    return value
