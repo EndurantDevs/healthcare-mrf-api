@@ -389,6 +389,7 @@ async def capture_typed_source_graph(
             membership_as_of=membership_as_of,
             streamed=streamed,
         )
+        streamed = None
         await freeze_fhir_source_snapshot(
             writer, schema, namespace_owner=owner, reader_roles=readers, application_roles=readers
         )

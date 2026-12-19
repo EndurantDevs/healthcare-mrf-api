@@ -562,8 +562,36 @@ async def _has_staged_populated_scores(connection, staged_table: str, inserted: 
     )
 
 
+async def _populate_staged_rows(connection, copy_target, staged, layout):
+    """Populate staged rows via cutover-safe parallel ctid waves, falling back to paged inserts."""
+    from process import network_phase_transactions as phases
+    from process.network_geo_search_staged_parallel import populate_staged_geo_search_parallel
+
+    async with build_settings_scope(connection):
+        inserted = await populate_staged_geo_search_parallel(
+            connection,
+            copy_target.schema_name,
+            staged,
+            layout,
+            required_cols_sql=_REQUIRED_ADDRESS_COLUMNS,
+            display_cols=_LOCATION_COLUMNS,
+            staged_columns=_STAGED_COLUMNS,
+            geo_expr=_GEO,
+        )
+        if inserted is not None:
+            return inserted
+        pinned_base = await phases.phase_address_heap(connection, layout.base)
+        fallback_layout = replace_compact_layout_base(layout, pinned_base)
+        if len(fallback_layout.artifacts) == 1:
+            return await _insert_single_artifact_projection(
+                connection, copy_target.schema_name, staged, fallback_layout
+            )
+        return await _insert_projection(connection, staged, fallback_layout)
+
+
 async def _build_projection(connection, copy_target, layout, *, index_pool=None, control_schema=None):
     """Stage compact offices, compute sorted LOO projection, and build geo-search indexes."""
+    from process import network_phase_transactions as phases
     from process.registry_network_import_progress import network_publication_step
 
     await network_publication_step("Preparing geographic search")
@@ -583,9 +611,9 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     )
     staged_shape = f"AS {_with_optional_geo_search_columns(staged_shape_query)} WITH NO DATA"
     table_shape = f"AS {_with_optional_geo_search_columns(table_shape_query)} WITH NO DATA"
-    # Partial output of a build that failed after a phase commit is rebuilt from scratch.
     loo_scores = compact_identifier(copy_target.schema_name) + "." + compact_identifier(LOO_SCORES_TABLE)
-    await connection.execute(f"DROP TABLE IF EXISTS {staged},{table},{loo_scores}")
+    net_agg = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_net_agg")
+    await connection.execute(f"DROP TABLE IF EXISTS {staged},{table},{loo_scores},{net_agg}")
     await connection.execute(f"CREATE UNLOGGED TABLE {staged} {staged_shape}")
     await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {table_shape}")
     await connection.execute(
@@ -595,27 +623,21 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
         "ALTER COLUMN zip5_valid SET NOT NULL, "
         "ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
     )
-    async with build_settings_scope(connection):
-        if len(layout.artifacts) == 1:
-            inserted = await _insert_single_artifact_projection(connection, copy_target.schema_name, staged, layout)
-        else:
-            inserted = await _insert_projection(connection, staged, layout)
-    # Release long-held staged-insert address locks before the ordered copy and index builds.
+    inserted = await _populate_staged_rows(connection, copy_target, staged, layout)
     await commit_phase(connection)
-    from process import network_phase_transactions as phases
-
     current_base = await phases.phase_address_heap(connection, layout.base)
-    # Store neighbouring offices on the same heap pages and compute LOO scores and provider facts inline.
     copied_status, enrichment = await copy_geo_search_with_loo_scores(
-        connection, table, staged, replace_compact_layout_base(layout, current_base), control_schema=control_schema
+        connection,
+        table,
+        staged,
+        replace_compact_layout_base(layout, current_base),
+        control_schema=control_schema,
+        expected_staged_rows=inserted,
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
     has_populated_scores = await _has_staged_populated_scores(connection, staged, inserted)
     await connection.execute(f"DROP TABLE {staged}")
-    if index_pool is None:
-        await _build_geo_search_index(connection, table)
-    else:
-        await _build_geo_search_index(connection, table, index_pool=index_pool)
+    await _build_geo_search_index(connection, table, **({"index_pool": index_pool} if index_pool is not None else {}))
     return inserted, enrichment, has_populated_scores
 
 

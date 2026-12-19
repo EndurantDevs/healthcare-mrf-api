@@ -178,6 +178,16 @@ impl TypedHyperedgeMapper {
         feed_py_chunk(py, chunk, |bytes| self.feed_roles_factored_inner(bytes))
     }
 
+    fn feed_roles_factored_compact_copy_bytes(
+        &mut self,
+        py: Python<'_>,
+        chunk: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| {
+            self.feed_roles_factored_compact_inner(bytes)
+        })
+    }
+
     fn finish_roles_factored_chunk(&mut self) -> PyResult<()> {
         self.finish_roles_factored_chunk_inner()
             .map_err(PyValueError::new_err)

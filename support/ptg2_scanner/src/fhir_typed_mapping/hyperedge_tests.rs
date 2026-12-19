@@ -364,3 +364,158 @@ fn hyperedge_producer_and_mapper_preserve_counts_duplicates_and_bounded_batches(
     assert_eq!(mapper.totals.unmatched_office_pair_rows, 4);
     assert_eq!(mapper.totals.unmatched_office_reference_rows, 6);
 }
+
+#[test]
+fn factored_compact_3col_roles_matches_5col_roles_byte_for_byte() {
+    use super::factored_mapper::FactoredNetworkSetInterner;
+    use super::write_field;
+
+    let loc_a = [11u8; 16];
+    let loc_b = [12u8; 16];
+    let loc_c = [13u8; 16];
+    let addr = [14u8; 16];
+    let mut producer =
+        TypedHyperedgeProducer::new_inner("https://example.test/fhir/".to_owned(), false);
+    producer
+        .feed_subjects_bytes(&encode_subjects(&[
+            ("Practitioner", "prac-1", "1234567893"),
+            ("Organization", "org-1", "1000000004"),
+        ]))
+        .unwrap();
+    producer.finish_subjects_inner().unwrap();
+    producer
+        .feed_networks_bytes(&encode_networks(&["net-a", "net-b", "net-unapproved"]))
+        .unwrap();
+    producer.finish_networks_inner().unwrap();
+    producer
+        .feed_locations_bytes(&encode_locations(&[
+            ("loc-a", loc_a, addr, "v2|a|street"),
+            ("loc-b", loc_b, addr, "v2|b|street"),
+            ("loc-c", loc_c, addr, "v2|c|street"),
+        ]))
+        .unwrap();
+    producer.finish_locations_inner().unwrap();
+
+    let roles = encode_roles(&[
+        (
+            "OrganizationAffiliation",
+            "aff-1",
+            Some("1000000004"),
+            "Organization/org-1",
+            &["Organization/net-a"],
+            &["Location/loc-a"],
+        ),
+        (
+            "PractitionerRole",
+            "role-1",
+            None,
+            "Practitioner/prac-1",
+            &[
+                "Organization/net-a",
+                "Organization/net-b",
+                "Organization/net-unapproved",
+            ],
+            &["Location/loc-a", "Location/loc-b", "Location/loc-c"],
+        ),
+    ]);
+    producer.reset_chunk_inner();
+    producer.feed_roles_bytes(&roles).unwrap();
+    producer.finish_role_chunk_inner().unwrap();
+    producer.finalize_inner().unwrap();
+
+    let (nets_bytes, _) = producer.next_table_batch_bytes("networks", 100).unwrap();
+    let (locs_bytes, _) = producer.next_table_batch_bytes("locations", 100).unwrap();
+    let (nsets_bytes, _) = producer
+        .next_table_batch_bytes("network_sets", 100)
+        .unwrap();
+    let (lsets_bytes, _) = producer
+        .next_table_batch_bytes("location_sets", 100)
+        .unwrap();
+    let (roles_5col, _) = producer.next_table_batch_bytes("roles", 100).unwrap();
+
+    // Strip 5-col roles (provider_id, is_affiliation, resource_id, nsid, lsid) -> 3-col compact roles (provider_id, nsid, lsid).
+    let mut roles_3col = Vec::from(COPY_HEADER);
+    let mut pos = COPY_HEADER.len();
+    loop {
+        let ncols = i16::from_be_bytes([roles_5col[pos], roles_5col[pos + 1]]);
+        pos += 2;
+        if ncols == -1 {
+            break;
+        }
+        assert_eq!(ncols, 5);
+        let provider_id = require_non_null_field(&roles_5col, &mut pos)
+            .unwrap()
+            .unwrap();
+        let _is_aff = require_bool_field(&roles_5col, &mut pos).unwrap().unwrap();
+        let _rid = require_non_null_field(&roles_5col, &mut pos)
+            .unwrap()
+            .unwrap();
+        let nsid = require_i32_field(&roles_5col, &mut pos).unwrap().unwrap();
+        let lsid = require_i32_field(&roles_5col, &mut pos).unwrap().unwrap();
+        roles_3col.extend_from_slice(&3i16.to_be_bytes());
+        write_field(&mut roles_3col, provider_id);
+        write_field(&mut roles_3col, &nsid.to_be_bytes());
+        write_field(&mut roles_3col, &lsid.to_be_bytes());
+    }
+    roles_3col.extend_from_slice(&(-1i16).to_be_bytes());
+
+    let approved = encode_approved(&[("net-a", 10), ("net-a", 11), ("net-b", 20)]);
+    let offices = encode_office_bindings(&[
+        ("1000000004", loc_a),
+        ("1234567893", loc_a),
+        ("1234567893", loc_b),
+    ]);
+    let locs_3col = strip_locations_to_3cols(&locs_bytes);
+
+    let run_mapper = |compact: bool| {
+        let mut mapper = TypedHyperedgeMapper::new_inner("gen-1".to_owned());
+        mapper.feed_approved_inner(&approved).unwrap();
+        mapper.finish_approved_inner().unwrap();
+        mapper.feed_offices_inner(&offices).unwrap();
+        mapper.finish_offices_inner().unwrap();
+        mapper
+            .feed_dictionary_inner("networks", &nets_bytes)
+            .unwrap();
+        mapper
+            .feed_dictionary_inner("locations", &locs_3col)
+            .unwrap();
+        mapper
+            .feed_dictionary_inner("network_sets", &nsets_bytes)
+            .unwrap();
+        mapper
+            .feed_dictionary_inner("location_sets", &lsets_bytes)
+            .unwrap();
+        mapper.finish_dictionaries_inner().unwrap();
+        if compact {
+            for chunk in roles_3col.chunks(9) {
+                mapper.feed_roles_factored_compact_inner(chunk).unwrap();
+            }
+        } else {
+            for chunk in roles_5col.chunks(9) {
+                mapper.feed_roles_factored_inner(chunk).unwrap();
+            }
+        }
+        mapper.finish_roles_factored_chunk_inner().unwrap();
+        let mut interner = FactoredNetworkSetInterner::new_inner();
+        let count = mapper.finish_factored_inner(&mut interner).unwrap();
+        let mut chunks = Vec::new();
+        while let Some(c) = mapper.take_factored_office_copy_chunk_inner(256).unwrap() {
+            chunks.push(c);
+        }
+        (mapper.totals, count, chunks)
+    };
+
+    let (t5, c5, chunks5) = run_mapper(false);
+    let (t3, c3, chunks3) = run_mapper(true);
+    assert_eq!(c3, c5);
+    assert_eq!(t3.mapped_pair_rows, t5.mapped_pair_rows);
+    assert_eq!(t3.mapped_reference_rows, t5.mapped_reference_rows);
+    assert_eq!(t3.unapproved_pair_rows, t5.unapproved_pair_rows);
+    assert_eq!(t3.unapproved_reference_rows, t5.unapproved_reference_rows);
+    assert_eq!(t3.unmatched_office_pair_rows, t5.unmatched_office_pair_rows);
+    assert_eq!(
+        t3.unmatched_office_reference_rows,
+        t5.unmatched_office_reference_rows
+    );
+    assert_eq!(chunks3, chunks5);
+}

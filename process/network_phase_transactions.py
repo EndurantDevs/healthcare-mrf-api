@@ -107,10 +107,28 @@ async def commit_phase(connection, *, after_seconds=0.0):
     await phase.restart()
     phase.started = _now()
     phase.relation = None
-    phase.live_released_at = phase.started if is_live_released else None
+    if is_live_released:
+        phase.live_released_at = phase.started
+    elif phase.live_released_at is not None and phase.started >= phase.live_released_at + CUTOVER_GAP_SECONDS:
+        phase.live_released_at = None
     phase.commits += 1
     for name, value in phase.build_settings:
         await connection.execute("SELECT set_config($1,$2,true)", name, value)
+
+
+def can_commit_phase(connection) -> bool:
+    """Return True when this connection owns an unheld restartable phase transaction."""
+    phase = _phase(connection)
+    return phase is not None and not phase.held
+
+
+async def disable_coordinator_timeouts(connection) -> None:
+    """Disable transaction-local idle and total transaction timeouts on coordinator/worker snapshots."""
+    await connection.execute(
+        "SELECT set_config('idle_in_transaction_session_timeout', '0', true), "
+        "CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL "
+        "THEN set_config('transaction_timeout', '0', true) END"
+    )
 
 
 async def commit_phase_delta(connection, *, after_seconds=0.0) -> int:

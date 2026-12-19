@@ -34,6 +34,7 @@ from process.network_stats_sql import (
     BATCH_NETWORKS_STAGE,
     BATCH_OFFICES_STAGE,
     BATCH_STATES_STAGE,
+    DISTINCT_NPI_STAGE,
     NPI_STAGE,
     OFFICE_STAGE,
     PO_NPI_STAGE,
@@ -50,9 +51,11 @@ from process.network_stats_sql import (
     create_stats_tables_sql,
     fallback_dim_and_map_sql,
     invariant_anti_join_sql,
+    missing_fallback_taxonomy_codes_sql,
     nucc_dim_and_map_sql,
     office_stage_sql,
     office_stream_query_sql,
+    stats_index_plan,
 )
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
@@ -139,8 +142,27 @@ async def _populate_specialty_dimension(connection, schema_name: str, layout: Co
         await connection.execute(insert_tax)
         await connection.execute(insert_cls)
         await connection.execute(populate_map, list(PRIMARY_CARE_CODES))
-    insert_fallback, insert_fallback_map = fallback_dim_and_map_sql(schema_name, geo_table)
-    await connection.execute(insert_fallback)
+    _insert_fallback, insert_fallback_map = fallback_dim_and_map_sql(schema_name, geo_table)
+    # Run the heavy geo_search taxonomy scan as a parallel read-only SELECT instead of top-level INSERT.
+    missing_rows = await connection.fetch(missing_fallback_taxonomy_codes_sql(schema_name, geo_table))
+    if missing_rows:
+        dim_table = _qualified(schema_name, DIM_TABLE)
+        max_tax_id = int(
+            await connection.fetchval(
+                f"SELECT COALESCE(max(specialty_id), 0) FROM {dim_table} WHERE specialty_kind = 'taxonomy'"
+            )
+            or 0
+        )
+        fallback_records = [
+            (max_tax_id + offset, "taxonomy", str(code_int), f"Taxonomy {code_int}", code_int)
+            for offset, code_int in enumerate((int(entry["code_int"]) for entry in missing_rows), 1)
+        ]
+        await connection.copy_records_to_table(
+            DIM_TABLE,
+            schema_name=schema_name,
+            columns=("specialty_id", "specialty_kind", "specialty_key", "display_name", "taxonomy_int_code"),
+            records=fallback_records,
+        )
     await connection.execute(insert_fallback_map)
     await connection.execute(f"CREATE INDEX ON {tax_map} (int_code) WHERE int_code IS NOT NULL")
     await connection.execute(f"CREATE UNIQUE INDEX ON {tax_map} (code_key)")
@@ -177,6 +199,26 @@ async def _has_prepared_provider_only_stage(
     return has_provider_only
 
 
+def _npi_taxonomy_join_sql(
+    npi_tax_relation: str | None, distinct_npis: str, tax_map: str, *, should_index: bool
+) -> str:
+    """Build the optional NPI-to-specialty aggregation subquery (sorted DISTINCT in SQL mode)."""
+    if npi_tax_relation is None:
+        return ""
+    agg_expr = "array_agg(DISTINCT s.sid ORDER BY s.sid)" if should_index else "array_agg(s.sid)"
+    return (
+        f"LEFT JOIN ("
+        f"SELECT nt.npi, COALESCE({agg_expr}, '{{}}'::integer[]) AS npi_specialty_ids, "
+        f"COALESCE({agg_expr} FILTER (WHERE upper(btrim(COALESCE(nt.healthcare_provider_primary_taxonomy_switch, ''))) = 'Y'), "
+        f"'{{}}'::integer[]) AS primary_specialty_ids "
+        f"FROM ONLY {npi_tax_relation} nt "
+        f"JOIN {distinct_npis} d ON d.npi = nt.npi "
+        f"JOIN {tax_map} tm ON tm.code_key = btrim(nt.healthcare_provider_taxonomy_code) "
+        f"CROSS JOIN LATERAL unnest(tm.specialty_ids) AS s(sid) GROUP BY nt.npi"
+        f") nt_specs ON nt_specs.npi = d.npi"
+    )
+
+
 async def _build_npi_stage(
     connection,
     schema_name: str,
@@ -187,52 +229,38 @@ async def _build_npi_stage(
 ) -> None:
     """Stage entity types and primary/any specialty ID arrays per distinct NPI."""
     geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
-    po_stage = _qualified(schema_name, PO_NPI_STAGE)
+    distinct_npis = _qualified(schema_name, DISTINCT_NPI_STAGE)
     npi_stage = _qualified(schema_name, NPI_STAGE)
-    tax_map = _qualified(schema_name, TAX_MAP_STAGE)
     npi_relation = await _resolve_reference_relation(connection, layout, "npi")
     npi_tax_relation = await _resolve_reference_relation(connection, layout, "npi_taxonomy")
-    po_union = f"UNION SELECT npi FROM {po_stage}" if has_provider_only else ""
+    po_union = f"UNION SELECT npi FROM {_qualified(schema_name, PO_NPI_STAGE)}" if has_provider_only else ""
+    await connection.execute(f"DROP TABLE IF EXISTS {distinct_npis}")
+    await connection.execute(
+        f"CREATE UNLOGGED TABLE {distinct_npis} AS "
+        f"SELECT DISTINCT COALESCE(npi, inferred_npi) AS npi "
+        f"FROM ONLY {geo_table} WHERE COALESCE(npi, inferred_npi) IS NOT NULL {po_union}"
+    )
+    await connection.execute(f"ANALYZE {distinct_npis}")
     entity_join = f"LEFT JOIN ONLY {npi_relation} nr ON nr.npi = d.npi" if npi_relation is not None else ""
     entity_expr = (
         "CASE WHEN nr.entity_type_code IN (1, 2) THEN nr.entity_type_code::smallint ELSE 0::smallint END"
         if npi_relation is not None
         else "0::smallint"
     )
-    tax_cte = (
-        f""", npi_tax_specs AS (
-            SELECT nt.npi,
-                   COALESCE(array_agg(DISTINCT s.sid ORDER BY s.sid), '{{}}'::integer[]) AS npi_specialty_ids,
-                   COALESCE(
-                       array_agg(DISTINCT s.sid ORDER BY s.sid)
-                       FILTER (WHERE upper(btrim(COALESCE(nt.healthcare_provider_primary_taxonomy_switch, ''))) = 'Y'),
-                       '{{}}'::integer[]
-                   ) AS primary_specialty_ids
-            FROM ONLY {npi_tax_relation} nt
-            JOIN distinct_npis d ON d.npi = nt.npi
-            JOIN {tax_map} tm ON tm.code_key = btrim(nt.healthcare_provider_taxonomy_code)
-            CROSS JOIN LATERAL unnest(tm.specialty_ids) AS s(sid)
-            GROUP BY nt.npi
-        )"""
-        if npi_tax_relation is not None
-        else ""
+    tax_join = _npi_taxonomy_join_sql(
+        npi_tax_relation, distinct_npis, _qualified(schema_name, TAX_MAP_STAGE), should_index=should_index
     )
-    tax_join = "LEFT JOIN npi_tax_specs nt_specs ON nt_specs.npi = d.npi" if npi_tax_relation is not None else ""
     npi_specs_expr = "COALESCE(nt_specs.npi_specialty_ids, '{}'::integer[])" if npi_tax_relation else "'{}'::integer[]"
     prim_specs_expr = (
         "COALESCE(nt_specs.primary_specialty_ids, '{}'::integer[])" if npi_tax_relation else "'{}'::integer[]"
     )
     await connection.execute(
-        f"""CREATE UNLOGGED TABLE {npi_stage} AS
-            WITH distinct_npis AS (
-                SELECT DISTINCT COALESCE(npi, inferred_npi) AS npi
-                FROM ONLY {geo_table} WHERE COALESCE(npi, inferred_npi) IS NOT NULL
-                {po_union}
-            ){tax_cte}
-            SELECT d.npi, {entity_expr} AS entity_type,
-                   {npi_specs_expr} AS npi_specialty_ids, {prim_specs_expr} AS primary_specialty_ids
-            FROM distinct_npis d {entity_join} {tax_join}"""
+        f"CREATE UNLOGGED TABLE {npi_stage} AS "
+        f"SELECT d.npi, {entity_expr} AS entity_type, "
+        f"{npi_specs_expr} AS npi_specialty_ids, {prim_specs_expr} AS primary_specialty_ids "
+        f"FROM {distinct_npis} d {entity_join} {tax_join}"
     )
+    await connection.execute(f"DROP TABLE IF EXISTS {distinct_npis}")
     if should_index:
         await connection.execute(f"ALTER TABLE {npi_stage} ADD PRIMARY KEY (npi)")
         await connection.execute(f"ANALYZE {npi_stage}")
@@ -426,6 +454,10 @@ async def _aggregate_native_stats(
         outputs = await drain_operation(asyncio.to_thread(aggregator.finish), preserve_cancellation=True)
         await _copy_native_stats_outputs(connection, schema_name, outputs)
         return
+    if has_provider_only:
+        po_stage = _qualified(schema_name, PO_NPI_STAGE)
+        await connection.execute(f"CREATE INDEX IF NOT EXISTS _stats_po_net_idx ON {po_stage} (network_id)")
+        await connection.execute(f"ANALYZE {po_stage}")
     for net_range in batches:
         await _stream_native_batch_inputs(
             connection, schema_name, layout, aggregator, has_provider_only=has_provider_only, net_range=net_range
@@ -493,7 +525,7 @@ async def _load_network_edge_counts(connection, schema_name: str, *, has_provide
 async def _populate_network_batch(
     connection,
     schema_name: str,
-    sql_by_step: dict[str, str],
+    sql_by_step: dict[str, str | None],
     artifact_uuids: tuple[UUID, ...],
     min_net_id: int,
     max_net_id: int,
@@ -506,8 +538,9 @@ async def _populate_network_batch(
     batch_states = _qualified(schema_name, BATCH_STATES_STAGE)
     await connection.execute(f"TRUNCATE {batch_nets}, {batch_offices}, {batch_states}")
     await connection.execute(sql_by_step["insert_nets"], min_net_id, max_net_id)
-    if sql_by_step["insert_offices"] is not None:
-        await connection.execute(sql_by_step["insert_offices"], min_net_id, max_net_id, *artifact_uuids)
+    insert_offices_sql = sql_by_step["insert_offices"]
+    if insert_offices_sql is not None:
+        await connection.execute(insert_offices_sql, min_net_id, max_net_id, *artifact_uuids)
     await connection.execute(f"ANALYZE {batch_nets}, {batch_offices}")
     await connection.execute(sql_by_step["compute_states"])
     await connection.execute(sql_by_step["flush_states"])
@@ -601,9 +634,24 @@ async def _drop_stage_tables(connection, schema_name: str) -> None:
 
 
 async def _index_and_verify(connection, schema_name: str) -> dict[str, int]:
-    """Create serving indexes and verify all set-based anti-joins before sealing."""
-    for index_sql in create_stats_indexes_sql(schema_name):
-        await connection.execute(index_sql)
+    """Create serving indexes in parallel when phased and verify all set-based anti-joins before sealing."""
+    from process.network_geo_search_parallel import GeoIndexJob, parallel_index_job_count
+
+    index_specs, pk_attaches = stats_index_plan(schema_name)
+    jobs = tuple(
+        GeoIndexJob(
+            name=name,
+            statement=statement,
+            extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "3")),
+        )
+        for name, statement in index_specs
+    )
+    if await parallel_index_job_count(connection, jobs, max_workers=3):
+        for attach_sql in pk_attaches:
+            await connection.execute(attach_sql)
+    else:
+        for index_sql in create_stats_indexes_sql(schema_name):
+            await connection.execute(index_sql)
     for table_name in STATS_TABLE_ORDER:
         await connection.execute(f"ANALYZE {_qualified(schema_name, table_name)}")
     verification_json = await connection.fetchval(invariant_anti_join_sql(schema_name), schema_name)

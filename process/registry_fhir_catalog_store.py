@@ -355,6 +355,15 @@ async def has_discarded_fhir_catalog_candidate(connection, target, *, loader_rol
 discard_fhir_catalog_candidate = has_discarded_fhir_catalog_candidate
 
 
+async def _prepare_index_build_session(connection, namespace: str) -> None:
+    """Drop any leftover transient staging indexes and tune maintenance workers for final indexing."""
+    await connection.execute(
+        f"DROP INDEX IF EXISTS {namespace}._staging_rel_source_gen_idx,{namespace}._staging_rel_binding_idx"
+    )
+    await connection.execute("SET LOCAL maintenance_work_mem = '2GB'")
+    await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
+
+
 async def create_fhir_catalog_indexes(connection, target, *, loader_role, control_schema, trigram_schema="public"):
     """Prepare secondary indexes and statistics on the completed candidate."""
     namespace = _target(target)
@@ -362,12 +371,12 @@ async def create_fhir_catalog_indexes(connection, target, *, loader_role, contro
     trigram = storage_identifier(trigram_schema)
     async with connection.transaction():
         await _mutable(connection, target, loader_role, control_schema)
-        await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
-        count = 0
+        await _prepare_index_build_session(connection, namespace)
+        built_index_count = 0
         for table in sorted(PHYSICAL_TABLES):
             for statement in table_sql(namespace, table, trigram_schema=trigram)[1:]:
                 await connection.execute(statement)
-                count += 1
+                built_index_count += 1
             await connection.execute(f"ANALYZE {namespace}.{table}")
         # The document grouping sorts every edge once; keep it in memory instead of spilling.
         await connection.execute("SET LOCAL work_mem = '256MB'")
@@ -381,7 +390,7 @@ async def create_fhir_catalog_indexes(connection, target, *, loader_role, contro
         await connection.execute(
             f"ALTER TABLE {namespace}.{NETWORK_COMPANY_ROLLUP_TABLE} OWNER TO {storage_identifier(loader_role)}"
         )
-    return count
+    return built_index_count
 
 
 def _payload_size(value):

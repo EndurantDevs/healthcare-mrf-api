@@ -541,6 +541,18 @@ impl TypedPairMapper {
 
 impl TypedHyperedgeMapper {
     pub fn feed_roles_factored_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        self.feed_roles_factored_with_layout(chunk, false)
+    }
+
+    pub fn feed_roles_factored_compact_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        self.feed_roles_factored_with_layout(chunk, true)
+    }
+
+    fn feed_roles_factored_with_layout(
+        &mut self,
+        chunk: &[u8],
+        compact_columns: bool,
+    ) -> Result<(), &'static str> {
         if !self.dictionaries_ready {
             return Err("hyperedge dictionaries must be finished before feeding roles");
         }
@@ -562,22 +574,30 @@ impl TypedHyperedgeMapper {
         let totals = &mut self.totals;
         let ns_len = eval_net_sets.len();
         let ls_len = eval_loc_sets.len();
+        let expected_cols = if compact_columns { 3 } else { 5 };
+        let col_error = if compact_columns {
+            "expected 3 columns in compact factored source_roles COPY stream"
+        } else {
+            "expected 5 columns in source_roles COPY stream"
+        };
 
         let result = feed_copy_rows(
             &mut self.roles_stream,
             chunk,
-            5,
-            "expected 5 columns in source_roles COPY stream",
+            expected_cols,
+            col_error,
             |buf, pos| {
                 let Some(provider_id) = require_non_null_field(buf, pos)? else {
                     return Ok(false);
                 };
-                let Some(_is_affiliation) = require_bool_field(buf, pos)? else {
-                    return Ok(false);
-                };
-                let Some(_resource_id) = require_non_null_field(buf, pos)? else {
-                    return Ok(false);
-                };
+                if !compact_columns {
+                    let Some(_is_affiliation) = require_bool_field(buf, pos)? else {
+                        return Ok(false);
+                    };
+                    let Some(_resource_id) = require_non_null_field(buf, pos)? else {
+                        return Ok(false);
+                    };
+                }
                 let Some(net_set_id) = require_i32_field(buf, pos)? else {
                     return Ok(false);
                 };

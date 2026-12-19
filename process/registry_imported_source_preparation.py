@@ -4,6 +4,7 @@
 import asyncio
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from uuid import UUID
 
@@ -134,13 +135,157 @@ async def _prepare_recipe(connection, runtime, descriptor, observed_at):
     return recipe, True
 
 
-async def _prepare_native_recipes(capture_transaction, runtime, generation, previous):
+_CAPTURE_MEMORY_BUDGET = 100
+_ACA_BATCH_MEMORY_WEIGHT = 40
+_GIANT_CAPTURE_ROWS = 5_000_000
+_LARGE_CAPTURE_ROWS = 1_000_000
+_MEDIUM_CAPTURE_ROWS = 200_000
+
+
+def _capture_memory_weight(descriptor) -> int:
+    """Estimate relative capture peak-memory units so giant graphs and ACA batches never stack."""
+    size = _capture_size(descriptor)
+    if size >= _GIANT_CAPTURE_ROWS:
+        return 85
+    if size >= _LARGE_CAPTURE_ROWS:
+        return 45
+    if size >= _MEDIUM_CAPTURE_ROWS:
+        return 25
+    return 15
+
+
+class _BudgetAbortedError(Exception):
+    """Internal sentinel raised when the shared memory budget aborts pending reservations."""
+
+
+_CAPTURE_MEMORY_BUDGET_VAR: ContextVar[_WeightedMemoryBudget | None] = ContextVar(
+    "_capture_memory_budget", default=None
+)
+
+
+class _WeightedMemoryBudget:
+    """Atomic memory-weighted admission gate preventing multi-giant OOM without starving large jobs."""
+
+    def __init__(self, limit: int = _CAPTURE_MEMORY_BUDGET):
+        self.limit = max(1, int(limit))
+        self._in_use = 0
+        self._aborted = False
+        self._external_waiters: deque[object] = deque()
+        self._condition = asyncio.Condition()
+
+    def _effective_weight(self, weight: int) -> int:
+        return max(0, min(int(weight), self.limit))
+
+    @asynccontextmanager
+    async def reserve(self, weight: int):
+        """Atomically reserve weight units in FIFO order (oversize jobs run solo when idle)."""
+        effective = self._effective_weight(weight)
+        token = object()
+        is_acquired = False
+        async with self._condition:
+            self._external_waiters.append(token)
+            try:
+                while True:
+                    if self._aborted:
+                        raise _BudgetAbortedError()
+                    is_head = bool(self._external_waiters) and self._external_waiters[0] is token
+                    can_fit = (self._in_use + effective <= self.limit) or (self._in_use == 0)
+                    if is_head and can_fit:
+                        self._external_waiters.popleft()
+                        self._in_use += effective
+                        is_acquired = True
+                        self._condition.notify_all()
+                        break
+                    await self._condition.wait()
+            except BaseException:
+                if token in self._external_waiters:
+                    self._external_waiters.remove(token)
+                    self._condition.notify_all()
+                raise
+        try:
+            yield
+        finally:
+            if is_acquired:
+                await self.release(effective)
+
+    def _try_pop_admissible_locked(self, pending: deque, weight_fn):
+        if self._external_waiters:
+            return None, 0
+        if self._in_use == 0:
+            entry = pending.popleft()
+            reserved = self._effective_weight(weight_fn(entry[1]))
+            self._in_use += reserved
+            return entry, reserved
+        available = self.limit - self._in_use
+        for pos, entry in enumerate(pending):
+            reserved = self._effective_weight(weight_fn(entry[1]))
+            if reserved <= available:
+                del pending[pos]
+                self._in_use += reserved
+                return entry, reserved
+        return None, 0
+
+    async def pop_admissible(self, pending: deque, weight_fn):
+        """Pop the largest eligible pending entry that fits the budget and atomically reserve its weight."""
+        async with self._condition:
+            while pending and not self._aborted:
+                entry, reserved = self._try_pop_admissible_locked(pending, weight_fn)
+                if entry is not None:
+                    return entry, reserved
+                await self._condition.wait()
+            return None, 0
+
+    async def release(self, reserved: int) -> None:
+        """Return reserved memory units and wake any blocked FHIR or native capture waiters."""
+        async with self._condition:
+            self._in_use = max(0, self._in_use - reserved)
+            self._condition.notify_all()
+
+    async def abort(self, pending: deque | None = None) -> None:
+        """Stop further admission and wake all waiters immediately on failure or cancellation."""
+        async with self._condition:
+            self._aborted = True
+            if pending is not None:
+                pending.clear()
+            self._condition.notify_all()
+
+
+async def _prepare_aca_groups(
+    capture_transaction, aca_groups_by_edition, runtime, max_writers, memory_budget, prepared_by_index
+):
+    """Capture multi-descriptor ACA edition groups under the shared memory budget; return singleton leftovers."""
+    from process.registry_native_provider_source import prepare_aca_native_provider_batch
+
+    singleton_descriptors = []
+    for group_descriptors in aca_groups_by_edition.values():
+        if len(group_descriptors) == 1:
+            singleton_descriptors.append(group_descriptors[0])
+            continue
+        batch_options_by_name = {
+            "owner_role": runtime.capture_owner_role,
+            "runtime_roles": runtime.runtime_roles,
+            "max_writers": max_writers,
+        }
+        if memory_budget is not None:
+            async with memory_budget.reserve(_ACA_BATCH_MEMORY_WEIGHT):
+                batch_prepared = await prepare_aca_native_provider_batch(
+                    capture_transaction, group_descriptors, **batch_options_by_name
+                )
+        else:
+            batch_prepared = await prepare_aca_native_provider_batch(
+                capture_transaction, group_descriptors, **batch_options_by_name
+            )
+        prepared_by_index.update(batch_prepared)
+    return singleton_descriptors
+
+
+async def _prepare_native_recipes(capture_transaction, runtime, generation, previous, *, memory_budget=None):
+    """Reuse unchanged native captures and checkpoint changed ACA/PTG provider-fact editions."""
     from process.network_fhir_source_witness_contract import digest
     from process.registry_imported_source_inventory import current_imported_source_inventory
     from process.registry_native_network_catalog import native_catalog_descriptor
     from process.registry_native_provider_source import (
         PinnedNativeProviderMembershipSource,
-        prepare_aca_native_provider_batch,
         prepare_native_provider_recipe,
     )
 
@@ -171,18 +316,12 @@ async def _prepare_native_recipes(capture_transaction, runtime, generation, prev
             serial_descriptors.append((index, descriptor))
     exports = getattr(runtime, "capture_source_exports", ())
     max_writers = len(exports) if exports else 1
-    for group_descriptors in aca_groups_by_edition.values():
-        if len(group_descriptors) == 1:
-            serial_descriptors.append(group_descriptors[0])
-            continue
-        batch_prepared = await prepare_aca_native_provider_batch(
-            capture_transaction,
-            group_descriptors,
-            owner_role=runtime.capture_owner_role,
-            runtime_roles=runtime.runtime_roles,
-            max_writers=max_writers,
+    budget = memory_budget or _CAPTURE_MEMORY_BUDGET_VAR.get()
+    serial_descriptors.extend(
+        await _prepare_aca_groups(
+            capture_transaction, aca_groups_by_edition, runtime, max_writers, budget, prepared_by_index
         )
-        prepared_by_index.update(batch_prepared)
+    )
     for index, descriptor in serial_descriptors:
         async with capture_transaction() as connection:
             prepared_by_index[index] = await prepare_native_provider_recipe(
@@ -266,7 +405,64 @@ async def _cancel_capture_workers(workers):
     await asyncio.gather(*workers, return_exceptions=True)
 
 
-async def _prepare_fhir_recipes(capture_transaction, runtime, descriptors, observed_at, previous):
+def _is_instant_reusable_fhir(descriptor, observed_at, previous) -> bool:
+    """Return True when a descriptor can be reused without opening a capture transaction or Rust buffer."""
+    if is_delta_positive_catalog_descriptor(descriptor):
+        return False
+    matching_recipes = [recipe for recipe in previous if is_compatible_typed_recipe(recipe, descriptor, None)]
+    if len(matching_recipes) != 1:
+        return False
+    effective_date = current_imported_effective_date(observed_at[:10])
+    graph = matching_recipes[0].source_pin.capture["graph"]
+    return graph["origin"]["semantic_projection_as_of"] is not None or graph["membership_as_of"] == effective_date
+
+
+async def _next_fhir_descriptor(pending_descriptors, budget, weight_fn):
+    """Pop the next eligible FHIR descriptor and its reserved memory weight, or (None, 0)."""
+    if budget is not None:
+        return await budget.pop_admissible(pending_descriptors, weight_fn)
+    if not pending_descriptors:
+        return None, 0
+    return pending_descriptors.popleft(), 0
+
+
+async def _abort_fhir_queue(pending_descriptors, budget):
+    if budget is not None:
+        await budget.abort(pending_descriptors)
+    else:
+        pending_descriptors.clear()
+
+
+async def _run_fhir_capture_workers(exports, descriptor_count, capture_worker, pending_descriptors, budget):
+    """Run one or more FHIR capture workers and cancel/drain cleanly on failure."""
+    if len(exports) == 1:
+        await capture_worker(exports[0])
+        return
+    workers = [asyncio.create_task(capture_worker(source_export)) for source_export in exports[:descriptor_count]]
+    try:
+        await asyncio.gather(*(asyncio.shield(worker) for worker in workers))
+    except BaseException:
+        await _abort_fhir_queue(pending_descriptors, budget)
+        await drain_operation(_cancel_capture_workers(workers), preserve_cancellation=True)
+        raise
+
+
+def _choose_family_error(error: BaseException, workers) -> BaseException:
+    """Prefer the root worker exception over an internal memory-budget abort sentinel."""
+    if not isinstance(error, _BudgetAbortedError):
+        return error
+    for worker in workers:
+        if worker.cancelled():
+            continue
+        worker_error = worker.exception()
+        if worker_error is not None and not isinstance(worker_error, _BudgetAbortedError):
+            return worker_error
+    return error
+
+
+async def _prepare_fhir_recipes(
+    capture_transaction, runtime, descriptors, observed_at, previous, *, memory_budget=None
+):
     """Use one genuine export per worker and return recipes in the pinned inventory order."""
     eligible_descriptors = [descriptor for descriptor in descriptors if not is_practitioner_enrichment(descriptor)]
     progress = NETWORK_PROGRESS.get()
@@ -279,21 +475,33 @@ async def _prepare_fhir_recipes(capture_transaction, runtime, descriptors, obser
         indexed_descriptors.sort(key=lambda entry: _capture_size(entry[1]), reverse=True)
     pending_descriptors = deque(indexed_descriptors)
     recipes_by_index = {}
+    budget = (
+        (memory_budget or _CAPTURE_MEMORY_BUDGET_VAR.get() or _WeightedMemoryBudget()) if len(exports) > 1 else None
+    )
+    weight_fn = lambda desc: (
+        0 if _is_instant_reusable_fhir(desc, observed_at, previous) else _capture_memory_weight(desc)
+    )
 
     async def capture_worker(source_export):
-        """Take the next edition without yielding until it has been assigned to this worker."""
+        """Take the next memory-admissible edition and release its reservation after capture completes."""
         capture_runtime = replace(runtime, source_export=source_export)
-        while pending_descriptors:
-            index, descriptor = pending_descriptors.popleft()
+        while True:
+            entry, reserved = await _next_fhir_descriptor(pending_descriptors, budget, weight_fn)
+            if entry is None:
+                return
+            index, descriptor = entry
             try:
                 recipes_by_index[index] = await _capture_or_reuse_fhir(
                     capture_transaction, capture_runtime, descriptor, observed_at, previous
                 )
             except BaseException as error:
-                pending_descriptors.clear()
+                await _abort_fhir_queue(pending_descriptors, budget)
                 if progress is not None and isinstance(error, Exception):
                     progress.source_failed(index, descriptor, error)
                 raise
+            finally:
+                if budget is not None and reserved:
+                    await budget.release(reserved)
             if progress is not None:
                 if recipes_by_index[index][1]:
                     progress.committed += 1
@@ -301,22 +509,13 @@ async def _prepare_fhir_recipes(capture_transaction, runtime, descriptors, obser
                     progress.reused += 1
                 await progress.emit()
 
-    if len(exports) == 1:
-        await capture_worker(exports[0])
-    else:
-        workers = [
-            asyncio.create_task(capture_worker(source_export)) for source_export in exports[: len(indexed_descriptors)]
-        ]
-        try:
-            await asyncio.gather(*(asyncio.shield(worker) for worker in workers))
-        except BaseException:
-            pending_descriptors.clear()
-            await drain_operation(_cancel_capture_workers(workers), preserve_cancellation=True)
-            raise
+    await _run_fhir_capture_workers(exports, len(indexed_descriptors), capture_worker, pending_descriptors, budget)
     return tuple(recipes_by_index[index] for index in range(len(indexed_descriptors)))
 
 
 async def _prepare_source_families(capture_transaction, runtime, generation, descriptors, observed_at, previous):
+    memory_budget = _WeightedMemoryBudget()
+
     async def prepare_fhir(transaction):
         """Advance progress after every FHIR capture has finished."""
         result = await _prepare_fhir_recipes(transaction, runtime, descriptors, observed_at, previous)
@@ -337,17 +536,23 @@ async def _prepare_source_families(capture_transaction, runtime, generation, des
         async with slots, capture_transaction() as connection:
             yield connection
 
-    workers = (
-        asyncio.create_task(prepare_fhir(bounded_transaction)),
-        asyncio.create_task(_prepare_native_recipes(bounded_transaction, runtime, generation, previous)),
-    )
+    budget_token = _CAPTURE_MEMORY_BUDGET_VAR.set(memory_budget)
+    try:
+        workers = (
+            asyncio.create_task(prepare_fhir(bounded_transaction)),
+            asyncio.create_task(_prepare_native_recipes(bounded_transaction, runtime, generation, previous)),
+        )
+    finally:
+        _CAPTURE_MEMORY_BUDGET_VAR.reset(budget_token)
     try:
         return await asyncio.gather(*(asyncio.shield(worker) for worker in workers))
     except BaseException as error:
+        await memory_budget.abort()
         await drain_operation(_cancel_capture_workers(workers), preserve_cancellation=True)
-        if not workers[1].cancelled() and workers[1].exception() is error:
+        chosen = _choose_family_error(error, workers)
+        if not workers[1].cancelled() and workers[1].exception() is chosen:
             await network_import_stage("Native source preparation")
-        raise
+        raise chosen from None if chosen is not error else error
 
 
 async def prepare_imported_source_recipes(capture_transaction, *, request_id, envelope, source_runtime, control_schema):

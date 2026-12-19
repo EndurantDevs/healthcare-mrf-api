@@ -23,9 +23,11 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _REQUEST_PAGE_ROWS = 100_000
 _ADDRESS_SCAN_THRESHOLD = 1_000_000
-_ADDRESS_SCAN_CHUNK_BLOCKS = 262_144
-_ADDRESS_SCAN_PARTITION_ROWS = 4_000_000
+_ADDRESS_SCAN_CHUNK_BLOCKS = 1_048_576
+_ADDRESS_SCAN_PARTITION_ROWS = 12_000_000
+_LEGACY_SCAN_PARTITION_ROWS = 4_000_000
 _COPY_IN_CHUNK_BYTES = 4 * 1024 * 1024
+_VERIFIED_COPY_CHUNK_BYTES = 8 * 1024 * 1024
 _VERIFIED_COLUMNS = ("provider_id", "address_key", "location_key", "canonical_identity")
 
 
@@ -168,8 +170,8 @@ async def _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_c
     require(copied == "COPY " + str(accepted_count), "office_lookup_counts")
 
 
-async def _next_requested_page_bound(connection, requested, after, *, page_rows=None):
-    """Return the upper (provider_id, address_key) bound for the next keyset page, or None when done."""
+async def _next_requested_page_bound_with_count(connection, requested, after, *, page_rows=None):
+    """Return (upper_bound, scanned_count) for the next keyset page, or (None, 0) when done."""
     limit_rows = _REQUEST_PAGE_ROWS if page_rows is None else page_rows
     page_bounds = await connection.fetchrow(
         f"""WITH page AS MATERIALIZED (
@@ -183,18 +185,25 @@ async def _next_requested_page_bound(connection, requested, after, *, page_rows=
             ORDER BY provider_id DESC,address_key DESC LIMIT 1) last ON true""",
         *after,
     )
-    require(0 <= page_bounds["scanned"] <= limit_rows, "office_lookup_counts")
-    if not page_bounds["scanned"]:
+    scanned = int(page_bounds["scanned"])
+    require(0 <= scanned <= limit_rows, "office_lookup_counts")
+    if not scanned:
         require(
             page_bounds["last_provider"] is None and page_bounds["last_address"] is None,
             "office_lookup_cursor",
         )
-        return None
+        return None, 0
     following = page_bounds["last_provider"], page_bounds["last_address"]
     require(
         type(following[0]) is str and isinstance(following[1], UUID) and following > after,
         "office_lookup_cursor",
     )
+    return following, scanned
+
+
+async def _next_requested_page_bound(connection, requested, after, *, page_rows=None):
+    """Return the upper (provider_id, address_key) bound for the next keyset page, or None when done."""
+    following, _scanned = await _next_requested_page_bound_with_count(connection, requested, after, page_rows=page_rows)
     return following
 
 
@@ -246,7 +255,9 @@ async def _scan_address_partition(connection, address_source, ranges, address_co
         "AND (provider_id,address_key)<=($3::text,$4::uuid)) req "
         "ON a.address_key=req.address_key AND a.npi=btrim(req.provider_id)::bigint AND a.entity_id=req.provider_id"
     )
-    async with optional_build_settings_scope(connection, extra_settings=(("enable_nestloop", "off"),)):
+    async with optional_build_settings_scope(
+        connection, extra_settings=(("enable_nestloop", "off"), ("hash_mem_multiplier", "4.0"))
+    ):
         for start_block, end_block in ranges:
             address = await phase_source_sql(connection, address_source)
             if start_block is None:
@@ -270,6 +281,29 @@ async def _scan_address_partition(connection, address_source, ranges, address_co
                 await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
 
 
+async def _drain_verified_scan_matches(connection, verified_name, verifier, *, supports_chunked: bool) -> None:
+    """Drain finalized verified office matches in bounded COPY chunks (or single buffer on legacy builds)."""
+    if supports_chunked:
+        expected_verified = await drain_operation(asyncio.to_thread(verifier.finish_scan), preserve_cancellation=True)
+        copied_total = 0
+        while True:
+            copy_bytes, chunk_rows = await drain_operation(
+                asyncio.to_thread(verifier.take_scan_copy_chunk, _VERIFIED_COPY_CHUNK_BYTES),
+                preserve_cancellation=True,
+            )
+            if not chunk_rows:
+                break
+            await _copy_verified_bytes(connection, verified_name, copy_bytes, chunk_rows)
+            copy_bytes = None
+            copied_total += chunk_rows
+        require(copied_total == expected_verified, "office_lookup_counts")
+        return
+    copy_bytes, accepted_count = await drain_operation(
+        asyncio.to_thread(verifier.finish_scan_copy_bytes), preserve_cancellation=True
+    )
+    await _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_count)
+
+
 async def _verified_address_matches_scan(connection, address_source, requested, verified_name, verifier_cls):
     """Scan a large address heap in bounded Tid Range chunks across bounded requested-key partitions."""
     address_cols = ",".join(f"a.{field}::text" for field in ADDRESS_FIELDS)
@@ -283,13 +317,22 @@ async def _verified_address_matches_scan(connection, address_source, requested, 
             for start in range(0, total_blocks, _ADDRESS_SCAN_CHUNK_BLOCKS)
         ]
     )
+    supports_chunked = hasattr(verifier_cls, "finish_scan") and hasattr(verifier_cls, "take_scan_copy_chunk")
+    partition_rows = (
+        _ADDRESS_SCAN_PARTITION_ROWS
+        if supports_chunked
+        else min(_ADDRESS_SCAN_PARTITION_ROWS, _LEGACY_SCAN_PARTITION_ROWS)
+    )
     after = "", UUID(int=0)
-    while (
-        following := await _next_requested_page_bound(
-            connection, requested, after, page_rows=_ADDRESS_SCAN_PARTITION_ROWS
+    while True:
+        following, partition_count = await _next_requested_page_bound_with_count(
+            connection, requested, after, page_rows=partition_rows
         )
-    ) is not None:
+        if following is None:
+            return
         verifier = verifier_cls()
+        if hasattr(verifier, "reserve_requested"):
+            verifier.reserve_requested(partition_count)
         await copy_from_query_to_consumer(
             connection,
             f"SELECT provider_id::text,address_key::uuid FROM {requested} "
@@ -302,10 +345,7 @@ async def _verified_address_matches_scan(connection, address_source, requested, 
         await _scan_address_partition(
             connection, address_source, ranges, address_cols, verifier, requested, (*after, *following)
         )
-        copy_bytes, accepted_count = await drain_operation(
-            asyncio.to_thread(verifier.finish_scan_copy_bytes), preserve_cancellation=True
-        )
-        await _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_count)
+        await _drain_verified_scan_matches(connection, verified_name, verifier, supports_chunked=supports_chunked)
         after = following
 
 

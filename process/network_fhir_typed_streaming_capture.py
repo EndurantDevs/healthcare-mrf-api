@@ -328,6 +328,7 @@ async def _stream_with_compact_fallback(
     allow_compact_v2,
 ):
     capture = new_capture()
+    should_fallback_non_compact = False
     try:
         try:
             await _run_export_session(
@@ -340,6 +341,10 @@ async def _stream_with_compact_fallback(
                 allow_compact_v2=allow_compact_v2,
             )
         except _CompactV2Fallback:
+            should_fallback_non_compact = True
+        if should_fallback_non_compact:
+            # Drop the failed capture outside the exception handler so tracebacks cannot pin its memory.
+            capture = None
             capture = new_capture()
             await _run_export_session(
                 source_export,
@@ -446,6 +451,7 @@ async def _copy_streaming_table(connection, stage, capture, kind):
             ),
             preserve_cancellation=True,
         )
+        copy_bytes = None
         require(copied == "COPY " + str(row_count), "hyperedge_copy_count")
 
 

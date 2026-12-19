@@ -282,14 +282,18 @@ async def map_hyperedge_rows_native(connection, stage, mapping, bindings, argume
     return dict(mapper.totals())
 
 
-async def map_hyperedge_rows_factored_native(
-    connection, stage, mapping, bindings, arguments, mapper_cls, load_inputs_fn, interner
-):
-    """Map `v6`/`v7` role hyperedges into factored per-office network sets via Rust."""
-    mapper = mapper_cls(arguments[-1])
-    await load_inputs_fn(connection, mapping, bindings, arguments, mapper)
-    if mapper.approved_count() == 0 or (mapper.office_binding_count() == 0 and not mapper.has_duplicate_approved()):
-        return await unmatched_hyperedge_totals(connection, stage, mapper)
+def is_frozen_typed_capture_stage(stage) -> bool:
+    """Return True when stage reads from a named non-temporary frozen capture schema."""
+    from process.network_fhir_typed_capture import TypedGraphRead
+
+    if not isinstance(stage, TypedGraphRead):
+        return False
+    schema_name = getattr(stage.stage, "schema_name", "")
+    return isinstance(schema_name, str) and bool(schema_name) and not schema_name.startswith("pg_temp")
+
+
+async def stream_hyperedge_factored_inputs(connection, stage, mapper) -> None:
+    """Stream frozen dictionaries and roles into a prepared TypedHyperedgeMapper."""
     await _load_hyperedge_dictionaries(connection, stage, mapper)
 
     roles_relation = stage.relation("roles")
@@ -302,9 +306,13 @@ async def map_hyperedge_rows_factored_native(
             for start in range(0, total_blocks, _ROLE_TID_CHUNK_BLOCKS)
         ]
     )
-    select_cols = (
-        "provider_id::text,is_affiliation::boolean,resource_id::text,network_set_id::integer,location_set_id::integer"
-    )
+    use_compact = is_frozen_typed_capture_stage(stage) and hasattr(mapper, "feed_roles_factored_compact_copy_bytes")
+    if use_compact:
+        select_cols = "provider_id::text,network_set_id::integer,location_set_id::integer"
+        consume_roles = mapper.feed_roles_factored_compact_copy_bytes
+    else:
+        select_cols = "provider_id::text,is_affiliation::boolean,resource_id::text,network_set_id::integer,location_set_id::integer"
+        consume_roles = mapper.feed_roles_factored_copy_bytes
     for start_block, end_block in ranges:
         if start_block is None:
             tid_filter = ""
@@ -315,10 +323,26 @@ async def map_hyperedge_rows_factored_native(
         await copy_from_query_to_consumer(
             connection,
             f"SELECT {select_cols} FROM {roles_relation}{tid_filter}",
-            consume=mapper.feed_roles_factored_copy_bytes,
+            consume=consume_roles,
         )
         mapper.finish_roles_factored_chunk()
 
+
+async def has_streamed_frozen_graph_on_pool(pool, stage, mapper) -> bool:
+    """Stream one committed frozen hyperedge graph on an auxiliary read-only worker connection."""
+    from process.network_phase_transactions import disable_coordinator_timeouts
+
+    roles_relation = stage.relation("roles")
+    async with pool.acquire() as worker_conn, worker_conn.transaction(isolation="repeatable_read", readonly=True):
+        await disable_coordinator_timeouts(worker_conn)
+        if not await worker_conn.fetchval("SELECT to_regclass($1::text) IS NOT NULL", roles_relation):
+            return False
+        await stream_hyperedge_factored_inputs(worker_conn, stage, mapper)
+    return True
+
+
+async def finish_factored_hyperedge_mapper(connection, mapping, mapper, interner) -> dict:
+    """Finalize one populated TypedHyperedgeMapper in deterministic order and COPY into pg_temp."""
     office_count = await drain_operation(
         asyncio.to_thread(mapper.finish_factored, interner), preserve_cancellation=True
     )
@@ -334,9 +358,22 @@ async def map_hyperedge_rows_factored_native(
             ),
             preserve_cancellation=True,
         )
+        chunk = None
         copied_total += int(status.removeprefix("COPY "))
     require(copied_total == office_count, "mapping_counts")
     return dict(mapper.totals())
+
+
+async def map_hyperedge_rows_factored_native(
+    connection, stage, mapping, bindings, arguments, mapper_cls, load_inputs_fn, interner
+):
+    """Map `v6`/`v7` role hyperedges into factored per-office network sets via Rust."""
+    mapper = mapper_cls(arguments[-1])
+    await load_inputs_fn(connection, mapping, bindings, arguments, mapper)
+    if mapper.approved_count() == 0 or (mapper.office_binding_count() == 0 and not mapper.has_duplicate_approved()):
+        return await unmatched_hyperedge_totals(connection, stage, mapper)
+    await stream_hyperedge_factored_inputs(connection, stage, mapper)
+    return await finish_factored_hyperedge_mapper(connection, mapping, mapper, interner)
 
 
 _PAIR_COUNTERS = (

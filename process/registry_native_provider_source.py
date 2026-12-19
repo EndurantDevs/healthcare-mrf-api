@@ -4,20 +4,21 @@
 import asyncio
 import hashlib
 import importlib
-import io
 import json
+import os
 import re
 import struct
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
-from tempfile import SpooledTemporaryFile
+from tempfile import SpooledTemporaryFile, TemporaryFile
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4, uuid5
 
 from db.plan_release_storage import storage_identifier
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.network_fhir_source_witness_contract import digest
-from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
+from process.network_fhir_typed_office_lookup import copy_bytes_chunks, copy_from_query_to_consumer
 from process.network_phase_transactions import build_settings_scope, optional_build_settings_scope
 from process.provider_directory_profile import valid_npi_sql
 from process.registry_imported_catalog_bindings import (
@@ -288,8 +289,11 @@ async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_r
         f'CREATE TABLE {namespace}.provider_fact(source_key text COLLATE "C" NOT NULL,npi bigint NOT NULL)'
     )
     spool.seek(0)
-    status = await writer.copy_to_table(
-        "provider_fact", schema_name=spec.schema, columns=("source_key", "npi"), source=spool, format="binary"
+    status = await drain_operation(
+        writer.copy_to_table(
+            "provider_fact", schema_name=spec.schema, columns=("source_key", "npi"), source=spool, format="binary"
+        ),
+        preserve_cancellation=True,
     )
     if int(status.removeprefix("COPY ")) != provider_rows:
         raise ValueError("registry_native_provider_copy_changed")
@@ -385,16 +389,100 @@ def _native_extension_class(class_name):
     return getattr(native_module, class_name, None)
 
 
+class _OrderedFileSlotReader:
+    """Positional reader over one contiguous slot extent inside a shared temporary file."""
+
+    def __init__(self, shared_file, start, length):
+        self._file = shared_file
+        self._start = start
+        self._length = length
+        self._pos = 0
+        self._closed = False
+
+    def seek(self, offset):
+        """Rewind this positional slot reader back to byte offset 0."""
+        if self._closed or offset != 0:
+            raise ValueError("registry_native_provider_copy_changed")
+        self._pos = 0
+        return 0
+
+    def read(self, size=-1):
+        """Read framed PostgreSQL binary COPY bytes for this slot without altering shared file offset."""
+        if self._closed or self._file is None:
+            raise ValueError("registry_native_provider_copy_changed")
+        header_len = len(_COPY_HEADER)
+        body_end = header_len + self._length
+        total_len = body_end + len(_COPY_TRAILER)
+        if self._pos >= total_len or size == 0:
+            return b""
+        remaining = total_len - self._pos if size < 0 else min(size, total_len - self._pos)
+        out = bytearray()
+        fd = self._file.fileno()
+        while len(out) < remaining and self._pos < total_len:
+            want = remaining - len(out)
+            if self._pos < header_len:
+                take = min(want, header_len - self._pos)
+                out.extend(_COPY_HEADER[self._pos : self._pos + take])
+                self._pos += take
+            elif self._pos < body_end:
+                take = min(want, body_end - self._pos)
+                chunk = os.pread(fd, take, self._start + (self._pos - header_len))
+                if not chunk:
+                    raise ValueError("registry_native_provider_copy_changed")
+                out.extend(chunk)
+                self._pos += len(chunk)
+            else:
+                off = self._pos - body_end
+                take = min(want, len(_COPY_TRAILER) - off)
+                out.extend(_COPY_TRAILER[off : off + take])
+                self._pos += take
+        return bytes(out)
+
+    def close(self):
+        """Mark this slot reader closed and release its reference to the shared backing file."""
+        self._closed = True
+        self._file = None
+
+
+@dataclass
+class _OrderedSlotState:
+    start: int
+    length: int
+    has_started: bool
+    folded: Any
+    row_count: int
+    byte_count: int
+
+
 class _ACABinaryDemuxer:
     """Demultiplex a single 3-column binary COPY stream into per-slot 2-column provider_fact spools."""
 
-    def __init__(self, slot_count):
+    def __init__(self, slot_count, *, ordered=False):
         native_cls = _native_extension_class("AcaBinaryDemuxer")
         self._slot_count = slot_count
-        self._native = (
-            native_cls(slot_count, _MAX_CAPTURE_BYTES, _BATCH_SPOOL_MAX_BYTES) if native_cls is not None else None
-        )
-        self.spools = [] if self._native is not None else [_SlotBinarySpool() for _ in range(slot_count)]
+        self._ordered = bool(ordered)
+        self._native = None
+        if native_cls is not None:
+            try:
+                self._native = native_cls(slot_count, _MAX_CAPTURE_BYTES, _BATCH_SPOOL_MAX_BYTES, self._ordered)
+            except TypeError:
+                self._native = native_cls(slot_count, _MAX_CAPTURE_BYTES, _BATCH_SPOOL_MAX_BYTES)
+        self._shared_file = None
+        self._ordered_meta: list[_OrderedSlotState] | None = None
+        self._last_slot = None
+        self._ordered_file_len = 0
+        if self._native is not None:
+            self.spools = []
+        elif self._ordered and hasattr(os, "pread"):
+            self._shared_file = TemporaryFile()
+            self._ordered_meta = []
+            for _ in range(slot_count):
+                folded = hashlib.sha256((CONTRACT + ":binary:").encode())
+                folded.update(_COPY_HEADER)
+                self._ordered_meta.append(_OrderedSlotState(0, 0, False, folded, 0, len(_COPY_HEADER)))
+            self.spools = []
+        else:
+            self.spools = [_SlotBinarySpool() for _ in range(slot_count)]
         self._buffer = bytearray()
         self._is_header_done = False
         self._is_eof = False
@@ -409,6 +497,28 @@ class _ACABinaryDemuxer:
             raise ValueError("registry_native_provider_copy_changed")
         header_end = 19 + ext_len
         return header_end if len(data_view) >= header_end else None
+
+    def _append_ordered_tuple(self, slot_index, payload_view):
+        if self._last_slot is not None and slot_index < self._last_slot:
+            raise ValueError("registry_native_provider_copy_changed")
+        if self._ordered_meta is None or self._shared_file is None:
+            raise ValueError("registry_native_provider_copy_changed")
+        self._last_slot = slot_index
+        slot_state = self._ordered_meta[slot_index]
+        tuple_len = 2 + len(payload_view)
+        if slot_state.byte_count + tuple_len > _MAX_CAPTURE_BYTES:
+            raise ValueError("registry_native_provider_copy_bounds")
+        if not slot_state.has_started:
+            slot_state.start = self._ordered_file_len
+            slot_state.has_started = True
+        self._shared_file.write(b"\x00\x02")
+        self._shared_file.write(payload_view)
+        self._ordered_file_len += tuple_len
+        slot_state.length += tuple_len
+        slot_state.folded.update(b"\x00\x02")
+        slot_state.folded.update(payload_view)
+        slot_state.row_count += 1
+        slot_state.byte_count += tuple_len
 
     def _parse_buffer(self):
         pos = 0
@@ -431,7 +541,7 @@ class _ACABinaryDemuxer:
                 if total_len - pos < 14:
                     break
                 slot_len, slot_index, key_len = struct.unpack_from("!iii", data_view, pos + 2)
-                if slot_len != 4 or key_len < 0 or not 0 <= slot_index < len(self.spools):
+                if slot_len != 4 or key_len < 0 or not 0 <= slot_index < self._slot_count:
                     raise ValueError("registry_native_provider_copy_changed")
                 tuple_end = pos + 14 + key_len + 12
                 if total_len < tuple_end:
@@ -439,7 +549,10 @@ class _ACABinaryDemuxer:
                 (npi_len,) = struct.unpack_from("!i", data_view, pos + 14 + key_len)
                 if npi_len != 8:
                     raise ValueError("registry_native_provider_copy_changed")
-                self.spools[slot_index].append_tuple(data_view[pos + 10 : tuple_end])
+                if self._ordered_meta is not None:
+                    self._append_ordered_tuple(slot_index, data_view[pos + 10 : tuple_end])
+                else:
+                    self.spools[slot_index].append_tuple(data_view[pos + 10 : tuple_end])
                 pos = tuple_end
         if pos:
             del self._buffer[:pos]
@@ -462,6 +575,25 @@ class _ACABinaryDemuxer:
             return summaries
         if not self._is_eof or self._buffer:
             raise ValueError("registry_native_provider_copy_changed")
+        if self._ordered_meta is not None:
+            if self._shared_file is None:
+                raise ValueError("registry_native_provider_copy_changed")
+            self._shared_file.flush()
+            summaries = []
+            readers = []
+            for slot_state in self._ordered_meta:
+                if slot_state.byte_count + len(_COPY_TRAILER) > _MAX_CAPTURE_BYTES:
+                    raise ValueError("registry_native_provider_copy_bounds")
+                slot_state.folded.update(_COPY_TRAILER)
+                summaries.append((slot_state.row_count, slot_state.folded.hexdigest()))
+                readers.append(
+                    SimpleNamespace(
+                        spool=_OrderedFileSlotReader(self._shared_file, slot_state.start, slot_state.length)
+                    )
+                )
+            self.spools = readers
+            self._ordered_meta = None
+            return summaries
         return [slot_spool.finalize() for slot_spool in self.spools]
 
     def close_all(self):
@@ -471,8 +603,12 @@ class _ACABinaryDemuxer:
                 slot_holder.spool.close()
             self._native.close_all()
             return
-        for slot_spool in self.spools:
-            slot_spool.close()
+        for slot_holder in self.spools:
+            target = getattr(slot_holder, "spool", slot_holder)
+            target.close()
+        if self._shared_file is not None:
+            self._shared_file.close()
+            self._shared_file = None
 
 
 async def _stream_aca_batch(source_connection, missing_specs):
@@ -490,7 +626,7 @@ async def _stream_aca_batch(source_connection, missing_specs):
             checksums.append(definition["checksum"])
             source_keys.append(source_key)
             slot_indices.append(batch_slot)
-    demuxer = _ACABinaryDemuxer(len(missing_specs))
+    demuxer = _ACABinaryDemuxer(len(missing_specs), ordered=True)
     query = (
         'SELECT DISTINCT wanted.slot,wanted.source_key COLLATE "C" AS source_key,raw.npi FROM '
         + namespace
@@ -548,10 +684,14 @@ async def _commit_aca_batch_spools(
 
     async def commit_one(spec, slot_spool, summary):
         """Commit one demuxed ACA provider_fact schema under the writer concurrency bound."""
-        async with semaphore, capture_transaction() as writer:
-            prepared_by_index[spec.original_index] = await _commit_provider_fact_capture(
-                writer, spec, slot_spool.spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
-            )
+        try:
+            async with semaphore, capture_transaction() as writer:
+                prepared_by_index[spec.original_index] = await _commit_provider_fact_capture(
+                    writer, spec, slot_spool.spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
+                )
+        finally:
+            if slot_spool.spool is not None:
+                slot_spool.spool.close()
 
     if max_writers <= 1:
         for spec, slot_spool, summary in work_entries:
@@ -588,9 +728,10 @@ async def prepare_aca_native_provider_batch(
     prepared_by_index, missing_specs = await _load_existing_native_schemas(capture_transaction, specs)
     if not missing_specs:
         return prepared_by_index
-    async with native_imported_source_reader() as source_connection:
-        demuxer, summaries = await _stream_aca_batch(source_connection, missing_specs)
+    demuxer = None
     try:
+        async with native_imported_source_reader() as source_connection:
+            demuxer, summaries = await _stream_aca_batch(source_connection, missing_specs)
         work_entries = list(zip(missing_specs, demuxer.spools, summaries, strict=True))
         await _commit_aca_batch_spools(
             capture_transaction,
@@ -601,7 +742,8 @@ async def prepare_aca_native_provider_batch(
             max_writers=max_writers,
         )
     finally:
-        demuxer.close_all()
+        if demuxer is not None:
+            demuxer.close_all()
     return prepared_by_index
 
 
@@ -1015,26 +1157,38 @@ async def _copy_mapped_native_facts_rust(connection, relation, native_recipes, s
         )
         mapper.begin_stream()
         await copy_from_query_to_consumer(connection, union_sql, consume=mapper.feed_copy_bytes)
-        while True:
-            copy_bytes, batch_rows = await drain_operation(
-                asyncio.to_thread(mapper.drain_copy_batch, _FACT_DRAIN_BATCH_ROWS),
-                preserve_cancellation=True,
-            )
-            if not batch_rows:
-                break
-            with io.BytesIO(copy_bytes) as copy_stream:
+
+        async def _await_drain(task):
+            return await task
+
+        pending_drain = asyncio.create_task(asyncio.to_thread(mapper.drain_copy_batch, _FACT_DRAIN_BATCH_ROWS))
+        try:
+            while True:
+                current_task = pending_drain
+                pending_drain = None
+                copy_bytes, batch_rows = await drain_operation(_await_drain(current_task), preserve_cancellation=True)
+                if not batch_rows:
+                    break
+                pending_drain = asyncio.create_task(asyncio.to_thread(mapper.drain_copy_batch, _FACT_DRAIN_BATCH_ROWS))
                 status = await drain_operation(
                     connection.copy_to_table(
                         bare_table,
                         schema_name="pg_temp",
                         columns=_FACT_COPY_COLUMNS,
-                        source=copy_stream,
+                        source=copy_bytes_chunks(copy_bytes),
                         format="binary",
                     ),
                     preserve_cancellation=True,
                 )
-            if status != f"COPY {batch_rows}":
-                raise ValueError("registry_native_provider_copy_changed")
+                copy_bytes = None
+                if status != f"COPY {batch_rows}":
+                    raise ValueError("registry_native_provider_copy_changed")
+        finally:
+            if pending_drain is not None:
+                from contextlib import suppress
+
+                with suppress(BaseException):
+                    await drain_operation(_await_drain(pending_drain), preserve_cancellation=True)
 
 
 async def _insert_mapped_native_facts_sql(connection, relation, native_recipes, selected_triples):
