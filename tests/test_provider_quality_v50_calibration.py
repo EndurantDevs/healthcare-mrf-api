@@ -63,6 +63,7 @@ from process.provider_quality_parts.v50_catalog import (
     normalize_facility_affiliation_type,
     normalize_medicare_ccn,
     procedural_episode_case_sql,
+    procedural_episode_code_pairs,
 )
 from process.provider_quality_parts.v50_ingest import (
     _CmsFeedSpec,
@@ -370,6 +371,13 @@ def test_v50_catalog_mapping_and_facility_normalization() -> None:
     assert match_episode_keys_for_codes(["27447"]) == ["knee_arthroplasty"]
     assert match_episode_keys_for_codes(["66984"]) == ["cataract"]
     assert match_episode_keys_for_codes(["45378", "27130"]) == ["colonoscopy", "hip_arthroplasty"]
+    code_pair_map = dict(procedural_episode_code_pairs())
+    assert len(code_pair_map) == len(procedural_episode_code_pairs())
+    assert code_pair_map["27447"] == "knee_arthroplasty"
+    assert code_pair_map["G0105"] == "colonoscopy"
+    assert code_pair_map["G0121"] == "colonoscopy"
+    assert "44202" not in code_pair_map
+    assert "J3301" not in code_pair_map
     assert normalize_facility_affiliation_type("Hospital") == "hospital"
     assert normalize_facility_affiliation_type("Home health agency") == "home_health"
     assert normalize_facility_affiliation_type("Long-term care hospital") == "ltch"

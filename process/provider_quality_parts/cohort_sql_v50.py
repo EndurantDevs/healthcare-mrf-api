@@ -35,7 +35,7 @@ from process.provider_quality_parts.v50_catalog import (
     ORTHO_JOINT_SPECS,
     PCP_CHRONIC_SPECS,
     SUFFIX_TO_SPECS,
-    procedural_episode_case_sql,
+    procedural_episode_code_pairs,
     sql_string_set,
 )
 
@@ -250,8 +250,19 @@ _V50_FACILITY_AFFIL_INSERT_SQL = """
         WHERE affiliation_rank <= 5;
         """
 
-_V50_SHARED_BENCH_CTES_SQL = """
-        {own_partb_cte}
+_V50_SHARED_TEMP_TABLES: tuple[str, ...] = (
+    "pq_v50_code_map",
+    "pq_v50_own_partb_ep",
+    "pq_v50_feat_base",
+    "pq_v50_org_aco",
+    "pq_v50_org_cov",
+    "pq_v50_ec_bench",
+    "pq_v50_grp_bench",
+    "pq_v50_grp_clin_adj",
+    "pq_v50_grp_clin_bench",
+)
+
+_V50_SMALL_CATALOG_CTES_SQL = """
         episode_catalog(episode_key, episode_label, episode_category, measure_suffix, is_procedural, comp_ec_cd, comp_grp_cd) AS (
             VALUES
                 {episode_values}
@@ -263,23 +274,6 @@ _V50_SHARED_BENCH_CTES_SQL = """
         episode_util_map(episode_key, util_category, priority_rank) AS (
             VALUES
                 {episode_util_values}
-        ),
-        feat_base AS (
-            SELECT
-                f.npi::bigint AS npi,
-                f.year::int AS year,
-                LOWER(BTRIM(COALESCE(f.specialty_key, '')))::varchar(128) AS spec_key,
-                f.bene_avg_risk_score::float8 AS hcc,
-                f.dual_eligible_share::float8 AS dual_share,
-                s.svi_overall::float8 AS svi_overall,
-                {org_pac_col}::varchar(64) AS org_pac_id,
-                {aco_col}::varchar(64) AS aco_id,
-                {org_mem_col} AS org_member_count,
-                {org_src_col}::varchar(32) AS org_link_source
-            FROM {schema}.{feature_table} f
-            LEFT JOIN {schema}.{svi_table} s
-              ON s.zcta = f.zip5 AND s.year = f.year
-            WHERE f.year IN ({years_csv})
         ),
         util_by_ep AS (
             SELECT DISTINCT ON (m.entity_id, m.year, um.episode_key)
@@ -305,57 +299,97 @@ _V50_SHARED_BENCH_CTES_SQL = """
                 p.partb_non_facility_share,
                 u.count_display AS cms_volume_count_display,
                 u.util_percentile AS cms_volume_percentile
-            FROM own_partb_ep p
+            FROM pg_temp.pq_v50_own_partb_ep p
             FULL OUTER JOIN util_by_ep u
               ON u.npi = p.npi AND u.year = p.year AND u.episode_key = p.episode_key
-        ),
-        org_aco_lookup AS (
-            SELECT
-                year,
-                BTRIM(entity_id)::varchar(64) AS org_pac_id,
-                MIN(NULLIF(BTRIM(COALESCE(aco_id, '')), ''))::varchar(64) AS aco_id
-            FROM {schema}.{cms_table}
-            WHERE year IN ({years_csv})
-              AND entity_type IN ('grp', 'org_aco')
-              AND NULLIF(BTRIM(COALESCE(aco_id, '')), '') IS NOT NULL
-            GROUP BY year, BTRIM(entity_id)
-            HAVING COUNT(DISTINCT NULLIF(BTRIM(COALESCE(aco_id, '')), '')) = 1
-        ),
-        ec_bench AS (
+        )
+    """
+
+_V50_TEMP_FEAT_BASE_SQL = """
+        CREATE TEMP TABLE pq_v50_feat_base ON COMMIT DROP AS
+        SELECT
+            f.npi::bigint AS npi,
+            f.year::int AS year,
+            LOWER(BTRIM(COALESCE(f.specialty_key, '')))::varchar(128) AS spec_key,
+            f.bene_avg_risk_score::float8 AS hcc,
+            f.dual_eligible_share::float8 AS dual_share,
+            s.svi_overall::float8 AS svi_overall,
+            {org_pac_col}::varchar(64) AS org_pac_id,
+            {aco_col}::varchar(64) AS aco_id,
+            {org_mem_col} AS org_member_count,
+            {org_src_col}::varchar(32) AS org_link_source
+        FROM {schema}.{feature_table} f
+        LEFT JOIN {schema}.{svi_table} s
+          ON s.zcta = f.zip5 AND s.year = f.year
+        WHERE f.year IN ({years_csv});
+    """
+
+_V50_TEMP_ORG_ACO_SQL = """
+        CREATE TEMP TABLE pq_v50_org_aco ON COMMIT DROP AS
+        SELECT
+            year,
+            BTRIM(entity_id)::varchar(64) AS org_pac_id,
+            MIN(NULLIF(BTRIM(COALESCE(aco_id, '')), ''))::varchar(64) AS aco_id
+        FROM {schema}.{cms_table}
+        WHERE year IN ({years_csv})
+          AND entity_type IN ('grp', 'org_aco')
+          AND NULLIF(BTRIM(COALESCE(aco_id, '')), '') IS NOT NULL
+        GROUP BY year, BTRIM(entity_id)
+        HAVING COUNT(DISTINCT NULLIF(BTRIM(COALESCE(aco_id, '')), '')) = 1;
+    """
+
+_V50_TEMP_ORG_COV_SQL = """
+        CREATE TEMP TABLE pq_v50_org_cov ON COMMIT DROP AS
+        SELECT
+            year,
+            org_pac_id,
+            AVG(dual_share) FILTER (WHERE dual_share IS NOT NULL AND dual_share <> 'NaN'::float8)::float8 AS org_dual,
+            AVG(svi_overall) FILTER (WHERE svi_overall IS NOT NULL AND svi_overall <> 'NaN'::float8)::float8 AS org_svi,
+            AVG(hcc) FILTER (WHERE hcc IS NOT NULL AND hcc <> 'NaN'::float8)::float8 AS org_hcc
+        FROM pg_temp.pq_v50_feat_base
+        WHERE org_pac_id IS NOT NULL
+        GROUP BY year, org_pac_id;
+    """
+
+_V50_TEMP_EC_BENCH_SQL = """
+        CREATE TEMP TABLE pq_v50_ec_bench ON COMMIT DROP AS
+        SELECT
+            year,
+            measure_cd,
+            COUNT(*)::int AS unit_n,
+            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY metric_val)::float8 AS med_val,
+            GREATEST(
+                (
+                    PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY metric_val)
+                    - PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY metric_val)
+                ) / {QPP_IQR_TO_SD},
+                0.08 * ABS(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY metric_val)),
+                1e-6
+            )::float8 AS rsd_val
+        FROM (
             SELECT
                 year,
                 measure_cd,
-                COUNT(*)::int AS unit_n,
-                PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY metric_val)::float8 AS med_val,
-                GREATEST(
-                    (
-                        PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY metric_val)
-                        - PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY metric_val)
-                    ) / {QPP_IQR_TO_SD},
-                    0.08 * ABS(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY metric_val)),
-                    1e-6
-                )::float8 AS rsd_val
-            FROM (
-                SELECT
-                    year,
-                    measure_cd,
-                    CASE
-                        WHEN measure_cd LIKE 'COST_EC_%' AND prf_rate > 0.0 THEN LN(prf_rate::float8)
-                        WHEN measure_cd = 'MIPS_EC_480_overall' AND prf_rate >= 0.0 THEN prf_rate::float8
-                        ELSE NULL
-                    END AS metric_val
-                FROM {schema}.{cms_table}
-                WHERE year IN ({years_csv})
-                  AND entity_type = 'ec'
-                  AND collection_type = 'ADMIN'
-                  AND prf_rate IS NOT NULL
-                  AND prf_rate <> 'NaN'::float8
-            ) raw_ec
-            WHERE metric_val IS NOT NULL
-            GROUP BY year, measure_cd
-            HAVING COUNT(*) >= {ADMIN_MEASURE_MIN_UNITS_V50}
-        ),
-        grp_unit_raw AS (
+                CASE
+                    WHEN measure_cd LIKE 'COST_EC_%' AND prf_rate > 0.0 THEN LN(prf_rate::float8)
+                    WHEN measure_cd = 'MIPS_EC_480_overall' AND prf_rate >= 0.0 THEN prf_rate::float8
+                    ELSE NULL
+                END AS metric_val
+            FROM {schema}.{cms_table}
+            WHERE year IN ({years_csv})
+              AND entity_type = 'ec'
+              AND collection_type = 'ADMIN'
+              AND prf_rate IS NOT NULL
+              AND prf_rate <> 'NaN'::float8
+        ) raw_ec
+        WHERE metric_val IS NOT NULL
+        GROUP BY year, measure_cd
+        HAVING COUNT(*) >= {ADMIN_MEASURE_MIN_UNITS_V50};
+    """
+
+_V50_TEMP_GRP_BENCH_SQL = """
+        CREATE TEMP TABLE pq_v50_grp_bench ON COMMIT DROP AS
+        WITH grp_unit_raw AS (
             SELECT
                 m.year,
                 m.measure_cd,
@@ -369,7 +403,7 @@ _V50_SHARED_BENCH_CTES_SQL = """
                     END
                 )::float8 AS unit_val
             FROM {schema}.{cms_table} m
-            LEFT JOIN org_aco_lookup oa
+            LEFT JOIN pg_temp.pq_v50_org_aco oa
               ON oa.year = m.year AND oa.org_pac_id = BTRIM(m.entity_id)
             WHERE m.year IN ({years_csv})
               AND m.entity_type = 'grp'
@@ -381,38 +415,29 @@ _V50_SHARED_BENCH_CTES_SQL = """
                   OR (m.measure_cd IN ('MIPS_GRP_479_overall', 'MIPS_GRP_484_overall', 'MIPS_GRP_480_overall') AND m.prf_rate >= 0.0)
               )
             GROUP BY m.year, m.measure_cd, COALESCE('aco:' || oa.aco_id, 'org:' || BTRIM(m.entity_id))
-        ),
-        grp_bench AS (
-            SELECT
-                year,
-                measure_cd,
-                COUNT(*)::int AS unit_n,
-                PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY unit_val)::float8 AS med_val,
-                GREATEST(
-                    (
-                        PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY unit_val)
-                        - PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY unit_val)
-                    ) / {QPP_IQR_TO_SD},
-                    0.08 * ABS(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY unit_val)),
-                    1e-6
-                )::float8 AS rsd_val
-            FROM grp_unit_raw
-            WHERE unit_val IS NOT NULL
-            GROUP BY year, measure_cd
-            HAVING COUNT(*) >= {ADMIN_MEASURE_MIN_UNITS_V50}
-        ),
-        org_cov AS (
-            SELECT
-                year,
-                org_pac_id,
-                AVG(dual_share) FILTER (WHERE dual_share IS NOT NULL AND dual_share <> 'NaN'::float8)::float8 AS org_dual,
-                AVG(svi_overall) FILTER (WHERE svi_overall IS NOT NULL AND svi_overall <> 'NaN'::float8)::float8 AS org_svi,
-                AVG(hcc) FILTER (WHERE hcc IS NOT NULL AND hcc <> 'NaN'::float8)::float8 AS org_hcc
-            FROM feat_base
-            WHERE org_pac_id IS NOT NULL
-            GROUP BY year, org_pac_id
-        ),
-        optb_unit_pts AS (
+        )
+        SELECT
+            year,
+            measure_cd,
+            COUNT(*)::int AS unit_n,
+            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY unit_val)::float8 AS med_val,
+            GREATEST(
+                (
+                    PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY unit_val)
+                    - PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY unit_val)
+                ) / {QPP_IQR_TO_SD},
+                0.08 * ABS(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY unit_val)),
+                1e-6
+            )::float8 AS rsd_val
+        FROM grp_unit_raw
+        WHERE unit_val IS NOT NULL
+        GROUP BY year, measure_cd
+        HAVING COUNT(*) >= {ADMIN_MEASURE_MIN_UNITS_V50};
+    """
+
+_V50_TEMP_GRP_CLIN_ADJ_SQL = """
+        CREATE TEMP TABLE pq_v50_grp_clin_adj ON COMMIT DROP AS
+        WITH optb_unit_pts AS (
             SELECT
                 m.year,
                 m.measure_cd,
@@ -422,9 +447,9 @@ _V50_SHARED_BENCH_CTES_SQL = """
                 PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY oc.org_svi)::float8 AS x2_svi,
                 PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY oc.org_hcc)::float8 AS raw_hcc
             FROM {schema}.{cms_table} m
-            LEFT JOIN org_aco_lookup oa
+            LEFT JOIN pg_temp.pq_v50_org_aco oa
               ON oa.year = m.year AND oa.org_pac_id = BTRIM(m.entity_id)
-            JOIN org_cov oc
+            JOIN pg_temp.pq_v50_org_cov oc
               ON oc.year = m.year AND oc.org_pac_id = BTRIM(m.entity_id)
             WHERE m.year IN ({years_csv})
               AND m.entity_type = 'grp'
@@ -518,64 +543,64 @@ _V50_SHARED_BENCH_CTES_SQL = """
                     ELSE 0.0
                 END::float8 AS b_hcc
             FROM optb_cofactors
-        ),
-        grp_clin_adj_org AS (
-            SELECT
-                m.year,
-                m.measure_cd,
-                BTRIM(m.entity_id)::varchar(64) AS org_pac_id,
-                COALESCE('aco:' || oa.aco_id, 'org:' || BTRIM(m.entity_id)) AS unit_key,
-                m.prf_rate::float8 AS raw_rate,
-                m.patient_count,
-                CASE
-                    WHEN m.measure_cd IN ('MIPS_GRP_479_overall', 'MIPS_GRP_484_overall') AND os.b_dual IS NOT NULL
-                    THEN (
-                        m.prf_rate::float8
-                        - os.b_dual * COALESCE(oc.org_dual, os.med_dual)
-                        - os.b_svi * COALESCE(oc.org_svi, os.med_svi)
-                        - os.b_hcc * GREATEST(COALESCE(oc.org_hcc, os.med_hcc) - os.med_hcc, 0.0)
-                    )
-                    ELSE m.prf_rate::float8
-                END::float8 AS adj_rate
-            FROM {schema}.{cms_table} m
-            LEFT JOIN org_aco_lookup oa
-              ON oa.year = m.year AND oa.org_pac_id = BTRIM(m.entity_id)
-            LEFT JOIN org_cov oc
-              ON oc.year = m.year AND oc.org_pac_id = BTRIM(m.entity_id)
-            LEFT JOIN optb_slopes os
-              ON os.year = m.year AND os.measure_cd = m.measure_cd
-            WHERE m.year IN ({years_csv})
-              AND m.entity_type = 'grp'
-              AND m.collection_type = 'ADMIN'
-              AND m.measure_cd IN ('MIPS_GRP_479_overall', 'MIPS_GRP_484_overall', 'MIPS_GRP_480_overall')
-              AND m.prf_rate IS NOT NULL AND m.prf_rate <> 'NaN'::float8 AND m.prf_rate >= 0.0
-        ),
-        grp_clin_adj_bench AS (
+        )
+        SELECT
+            m.year,
+            m.measure_cd,
+            BTRIM(m.entity_id)::varchar(64) AS org_pac_id,
+            COALESCE('aco:' || oa.aco_id, 'org:' || BTRIM(m.entity_id)) AS unit_key,
+            m.prf_rate::float8 AS raw_rate,
+            m.patient_count,
+            CASE
+                WHEN m.measure_cd IN ('MIPS_GRP_479_overall', 'MIPS_GRP_484_overall') AND os.b_dual IS NOT NULL
+                THEN (
+                    m.prf_rate::float8
+                    - os.b_dual * COALESCE(oc.org_dual, os.med_dual)
+                    - os.b_svi * COALESCE(oc.org_svi, os.med_svi)
+                    - os.b_hcc * GREATEST(COALESCE(oc.org_hcc, os.med_hcc) - os.med_hcc, 0.0)
+                )
+                ELSE m.prf_rate::float8
+            END::float8 AS adj_rate
+        FROM {schema}.{cms_table} m
+        LEFT JOIN pg_temp.pq_v50_org_aco oa
+          ON oa.year = m.year AND oa.org_pac_id = BTRIM(m.entity_id)
+        LEFT JOIN pg_temp.pq_v50_org_cov oc
+          ON oc.year = m.year AND oc.org_pac_id = BTRIM(m.entity_id)
+        LEFT JOIN optb_slopes os
+          ON os.year = m.year AND os.measure_cd = m.measure_cd
+        WHERE m.year IN ({years_csv})
+          AND m.entity_type = 'grp'
+          AND m.collection_type = 'ADMIN'
+          AND m.measure_cd IN ('MIPS_GRP_479_overall', 'MIPS_GRP_484_overall', 'MIPS_GRP_480_overall')
+          AND m.prf_rate IS NOT NULL AND m.prf_rate <> 'NaN'::float8 AND m.prf_rate >= 0.0;
+    """
+
+_V50_TEMP_GRP_CLIN_BENCH_SQL = """
+        CREATE TEMP TABLE pq_v50_grp_clin_bench ON COMMIT DROP AS
+        SELECT
+            year,
+            measure_cd,
+            COUNT(*)::int AS unit_n,
+            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY unit_adj)::float8 AS med_val,
+            GREATEST(
+                (
+                    PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY unit_adj)
+                    - PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY unit_adj)
+                ) / {QPP_IQR_TO_SD},
+                0.08 * ABS(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY unit_adj)),
+                1e-6
+            )::float8 AS rsd_val
+        FROM (
             SELECT
                 year,
                 measure_cd,
-                COUNT(*)::int AS unit_n,
-                PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY unit_adj)::float8 AS med_val,
-                GREATEST(
-                    (
-                        PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY unit_adj)
-                        - PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY unit_adj)
-                    ) / {QPP_IQR_TO_SD},
-                    0.08 * ABS(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY unit_adj)),
-                    1e-6
-                )::float8 AS rsd_val
-            FROM (
-                SELECT
-                    year,
-                    measure_cd,
-                    unit_key,
-                    PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY adj_rate)::float8 AS unit_adj
-                FROM grp_clin_adj_org
-                GROUP BY year, measure_cd, unit_key
-            ) u_adj
-            GROUP BY year, measure_cd
-            HAVING COUNT(*) >= {ADMIN_MEASURE_MIN_UNITS_V50}
-        )
+                unit_key,
+                PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY adj_rate)::float8 AS unit_adj
+            FROM pg_temp.pq_v50_grp_clin_adj
+            GROUP BY year, measure_cd, unit_key
+        ) u_adj
+        GROUP BY year, measure_cd
+        HAVING COUNT(*) >= {ADMIN_MEASURE_MIN_UNITS_V50};
     """
 
 _V50_ADMIN_SIGNALS_CREATE_DDL = """
@@ -648,7 +673,7 @@ _V50_ADMIN_SIGNALS_INSERT_SQL = """
                     + ({QPP_TAU_SQ} / GREATEST(b.unit_n::float8, 1.0))
                 )::float8 AS tot_v
             FROM {schema}.{cms_table} m
-            JOIN ec_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
+            JOIN pg_temp.pq_v50_ec_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
             WHERE m.year IN ({years_csv})
               AND m.entity_type = 'ec'
               AND m.collection_type = 'ADMIN'
@@ -698,16 +723,16 @@ _V50_ADMIN_SIGNALS_INSERT_SQL = """
                     + {ADMIN_VAR_GROUP_ORG_SCALE_V50} * LN(1.0 + fb.org_member_count::float8 / {QPP_ORG_SIZE_VAR_PIVOT})
                     + ({QPP_TAU_SQ} / GREATEST(b.unit_n::float8, 1.0))
                 )::float8 AS tot_v
-            FROM feat_base fb
+            FROM pg_temp.pq_v50_feat_base fb
             JOIN {schema}.{cms_table} m
               ON m.year = fb.year AND m.entity_type = 'grp' AND BTRIM(m.entity_id) = fb.org_pac_id
              AND m.collection_type = 'ADMIN' AND m.measure_cd LIKE 'COST_GRP_%'
              AND m.prf_rate IS NOT NULL AND m.prf_rate > 0.0 AND m.prf_rate <> 'NaN'::float8
-            JOIN grp_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
+            JOIN pg_temp.pq_v50_grp_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
             JOIN suffix_spec_gate sg
               ON sg.measure_suffix = SUBSTRING(m.measure_cd FROM 10) AND sg.specialty_key = fb.spec_key
             LEFT JOIN episode_catalog ec ON ec.measure_suffix = SUBSTRING(m.measure_cd FROM 10)
-            LEFT JOIN own_partb_ep opb
+            LEFT JOIN pg_temp.pq_v50_own_partb_ep opb
               ON opb.npi = fb.npi AND opb.year = fb.year AND opb.episode_key = ec.episode_key
             LEFT JOIN ec_cost_scored dup
               ON dup.npi = fb.npi AND dup.year = fb.year AND dup.suffix = SUBSTRING(m.measure_cd FROM 10)
@@ -762,7 +787,7 @@ _V50_ADMIN_SIGNALS_INSERT_SQL = """
                         + ({QPP_TAU_SQ} / GREATEST(b.unit_n::float8, 1.0))
                     )::float8 AS tot_v
                 FROM {schema}.{cms_table} m
-                JOIN ec_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
+                JOIN pg_temp.pq_v50_ec_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
                 WHERE m.year IN ({years_csv})
                   AND m.entity_type = 'ec'
                   AND m.collection_type = 'ADMIN'
@@ -815,14 +840,14 @@ _V50_ADMIN_SIGNALS_INSERT_SQL = """
                     + {ADMIN_VAR_GROUP_ORG_SCALE_V50} * LN(1.0 + fb.org_member_count::float8 / {QPP_ORG_SIZE_VAR_PIVOT})
                     + ({QPP_TAU_SQ} / GREATEST(gb.unit_n::float8, 1.0))
                 )::float8 AS tot_v
-            FROM feat_base fb
-            JOIN grp_clin_adj_org ga
+            FROM pg_temp.pq_v50_feat_base fb
+            JOIN pg_temp.pq_v50_grp_clin_adj ga
               ON ga.year = fb.year AND ga.org_pac_id = fb.org_pac_id
-            JOIN grp_clin_adj_bench gb
+            JOIN pg_temp.pq_v50_grp_clin_bench gb
               ON gb.year = ga.year AND gb.measure_cd = ga.measure_cd
             LEFT JOIN ec_480_eb e480
               ON e480.npi = fb.npi AND e480.year = fb.year
-            LEFT JOIN own_partb_ep opb_j
+            LEFT JOIN pg_temp.pq_v50_own_partb_ep opb_j
               ON opb_j.npi = fb.npi AND opb_j.year = fb.year
              AND opb_j.episode_key IN ('knee_arthroplasty', 'hip_arthroplasty')
             WHERE fb.org_pac_id IS NOT NULL
@@ -910,7 +935,7 @@ _V50_EPISODE_PROFILES_INSERT_SQL = """
                 )::float8 AS cost_rr
             FROM {schema}.{cms_table} m
             JOIN episode_catalog cat ON m.measure_cd = 'COST_EC_' || cat.measure_suffix
-            JOIN ec_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
+            JOIN pg_temp.pq_v50_ec_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
             WHERE m.year IN ({years_csv})
               AND m.entity_type = 'ec' AND m.collection_type = 'ADMIN'
               AND m.entity_id ~ '^[0-9]{{10}}$'
@@ -939,14 +964,14 @@ _V50_EPISODE_PROFILES_INSERT_SQL = """
                     * LEAST({ADMIN_MEASURE_Z_CAP_V50}, GREATEST(-{ADMIN_MEASURE_Z_CAP_V50}, (LN(m.prf_rate::float8) - b.med_val) / b.rsd_val))
                     * {QPP_SCALE_LOG_PER_SD}
                 )::float8 AS cost_rr
-            FROM feat_base fb
+            FROM pg_temp.pq_v50_feat_base fb
             JOIN {schema}.{cms_table} m
               ON m.year = fb.year AND m.entity_type = 'grp' AND BTRIM(m.entity_id) = fb.org_pac_id
              AND m.collection_type = 'ADMIN' AND m.prf_rate IS NOT NULL AND m.prf_rate > 0.0 AND m.prf_rate <> 'NaN'::float8
             JOIN episode_catalog cat ON m.measure_cd = 'COST_GRP_' || cat.measure_suffix
-            JOIN grp_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
+            JOIN pg_temp.pq_v50_grp_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
             JOIN suffix_spec_gate sg ON sg.measure_suffix = cat.measure_suffix AND sg.specialty_key = fb.spec_key
-            LEFT JOIN own_partb_ep opb ON opb.npi = fb.npi AND opb.year = fb.year AND opb.episode_key = cat.episode_key
+            LEFT JOIN pg_temp.pq_v50_own_partb_ep opb ON opb.npi = fb.npi AND opb.year = fb.year AND opb.episode_key = cat.episode_key
             WHERE fb.org_pac_id IS NOT NULL
               AND fb.org_link_source = 'qpp_performance_year'
               AND (NOT cat.is_procedural OR opb.npi IS NOT NULL)
@@ -964,7 +989,7 @@ _V50_EPISODE_PROFILES_INSERT_SQL = """
                     * {QPP_SCALE_LOG_PER_SD}
                 )::float8 AS comp_rr
             FROM {schema}.{cms_table} m
-            JOIN ec_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
+            JOIN pg_temp.pq_v50_ec_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
             WHERE m.year IN ({years_csv})
               AND m.entity_type = 'ec' AND m.collection_type = 'ADMIN'
               AND m.measure_cd = 'MIPS_EC_480_overall'
@@ -993,12 +1018,12 @@ _V50_EPISODE_PROFILES_INSERT_SQL = """
                     * LEAST({ADMIN_MEASURE_Z_CAP_V50}, GREATEST(-{ADMIN_MEASURE_Z_CAP_V50}, (m.prf_rate::float8 - b.med_val) / b.rsd_val))
                     * {QPP_SCALE_LOG_PER_SD}
                 )::float8 AS comp_rr
-            FROM feat_base fb
+            FROM pg_temp.pq_v50_feat_base fb
             JOIN {schema}.{cms_table} m
               ON m.year = fb.year AND m.entity_type = 'grp' AND BTRIM(m.entity_id) = fb.org_pac_id
              AND m.collection_type = 'ADMIN' AND m.measure_cd = 'MIPS_GRP_480_overall'
              AND m.prf_rate IS NOT NULL AND m.prf_rate >= 0.0 AND m.prf_rate <> 'NaN'::float8
-            JOIN grp_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
+            JOIN pg_temp.pq_v50_grp_bench b ON b.year = m.year AND b.measure_cd = m.measure_cd
             WHERE fb.org_pac_id IS NOT NULL
               AND fb.org_link_source = 'qpp_performance_year'
         ),
@@ -1053,10 +1078,10 @@ _V50_EPISODE_PROFILES_INSERT_SQL = """
                 COALESCE(gic.org_member_count, fb.org_member_count) AS org_member_count
             FROM ep_keys ek
             JOIN episode_catalog cat ON cat.episode_key = ek.episode_key
-            LEFT JOIN feat_base fb ON fb.npi = ek.npi AND fb.year = ek.year
+            LEFT JOIN pg_temp.pq_v50_feat_base fb ON fb.npi = ek.npi AND fb.year = ek.year
             LEFT JOIN ec_ep_cost eic ON eic.npi = ek.npi AND eic.year = ek.year AND eic.episode_key = ek.episode_key
             LEFT JOIN grp_ep_cost gic ON gic.npi = ek.npi AND gic.year = ek.year AND gic.episode_key = ek.episode_key
-            LEFT JOIN own_partb_ep opb ON opb.npi = ek.npi AND opb.year = ek.year AND opb.episode_key = ek.episode_key
+            LEFT JOIN pg_temp.pq_v50_own_partb_ep opb ON opb.npi = ek.npi AND opb.year = ek.year AND opb.episode_key = ek.episode_key
             LEFT JOIN own_ep_vol ov ON ov.npi = ek.npi AND ov.year = ek.year AND ov.episode_key = ek.episode_key
             LEFT JOIN ec_comp ecomp ON ecomp.npi = ek.npi AND ecomp.year = ek.year AND ecomp.measure_cd = cat.comp_ec_cd
             LEFT JOIN grp_comp gcomp ON gcomp.npi = ek.npi AND gcomp.year = ek.year AND gcomp.measure_cd = cat.comp_grp_cd
@@ -1212,58 +1237,71 @@ def v50_materialize_facility_affiliations_sql(ctx: dict[str, Any], raw_affil_tab
     return (f"TRUNCATE TABLE {schema}.{affil_table};", insert_sql)
 
 
-def _own_partb_episode_cte_sql(ctx: dict[str, Any], years_csv: str) -> str:
+def _own_partb_episode_temp_sql(ctx: dict[str, Any], years_csv: str) -> tuple[str, ...]:
     if not (ctx.get("procedure_location_exists") and ctx.get("procedure_location_has_metrics")):
-        return """
-        own_partb_ep AS (
-            SELECT NULL::bigint AS npi, NULL::int AS year, NULL::varchar(48) AS episode_key,
-                   0.0::float8 AS partb_service_count, NULL::float8 AS partb_non_facility_share
-            WHERE FALSE
-        ),
-        """
+        return (
+            """
+            CREATE TEMP TABLE pq_v50_own_partb_ep (
+                npi BIGINT NOT NULL,
+                year INTEGER NOT NULL,
+                episode_key VARCHAR(48) NOT NULL,
+                partb_service_count DOUBLE PRECISION,
+                partb_non_facility_share DOUBLE PRECISION
+            ) ON COMMIT DROP;
+            """,
+        )
     code_col = (
         "UPPER(BTRIM(COALESCE(NULLIF(BTRIM(COALESCE(l.reported_code, '')), ''), l.procedure_code::text, '')))"
         if ctx.get("procedure_location_has_reported_code")
         else "UPPER(BTRIM(COALESCE(l.procedure_code::text, '')))"
     )
-    ep_case = procedural_episode_case_sql("ep_code")
-    return f"""
-        own_partb_lines AS (
-            SELECT
-                l.npi::bigint AS npi,
-                l.year::int AS year,
-                {code_col} AS ep_code,
-                COALESCE(l.total_services::float8, 0.0) AS srvcs,
-                UPPER(BTRIM(COALESCE(l.place_of_service, ''))) AS pos
-            FROM {ctx["schema"]}.{PricingProviderProcedureLocation.__tablename__} l
-            WHERE l.year IN ({years_csv})
-              AND l.total_services IS NOT NULL
-              AND l.total_services <> 'NaN'::float8
-              AND l.total_services > 0.0
-        ),
-        own_partb_ep AS (
-            SELECT
-                npi,
-                year,
-                ep_key::varchar(48) AS episode_key,
-                SUM(srvcs)::float8 AS partb_service_count,
-                CASE
-                    WHEN SUM(srvcs) > 0.0
-                    THEN (SUM(srvcs) FILTER (WHERE pos = 'O') / SUM(srvcs))::float8
-                    ELSE NULL
-                END AS partb_non_facility_share
-            FROM (
-                SELECT npi, year, srvcs, pos, ({ep_case}) AS ep_key
-                FROM own_partb_lines
-            ) mapped
-            WHERE ep_key IS NOT NULL
-            GROUP BY npi, year, ep_key
-        ),
+    code_values = ",\n                ".join(
+        f"({_sql_quote(code)}, {_sql_quote(ep_key)})" for code, ep_key in procedural_episode_code_pairs()
+    )
+    return (
         """
+        CREATE TEMP TABLE pq_v50_code_map (
+            ep_code VARCHAR(16) PRIMARY KEY,
+            episode_key VARCHAR(48) NOT NULL
+        ) ON COMMIT DROP;
+        """,
+        f"INSERT INTO pg_temp.pq_v50_code_map (ep_code, episode_key) VALUES\n                {code_values};",
+        "ANALYZE pg_temp.pq_v50_code_map;",
+        f"""
+        CREATE TEMP TABLE pq_v50_own_partb_ep ON COMMIT DROP AS
+        SELECT
+            l.npi::bigint AS npi,
+            l.year::int AS year,
+            cm.episode_key::varchar(48) AS episode_key,
+            SUM(COALESCE(l.total_services::float8, 0.0))::float8 AS partb_service_count,
+            CASE
+                WHEN SUM(COALESCE(l.total_services::float8, 0.0)) > 0.0
+                THEN (
+                    SUM(COALESCE(l.total_services::float8, 0.0))
+                    FILTER (WHERE UPPER(BTRIM(COALESCE(l.place_of_service, ''))) = 'O')
+                    / SUM(COALESCE(l.total_services::float8, 0.0))
+                )::float8
+                ELSE NULL
+            END AS partb_non_facility_share
+        FROM {ctx["schema"]}.{PricingProviderProcedureLocation.__tablename__} l
+        JOIN pg_temp.pq_v50_code_map cm
+          ON cm.ep_code = {code_col}
+        WHERE l.year IN ({years_csv})
+          AND l.total_services IS NOT NULL
+          AND l.total_services <> 'NaN'::float8
+          AND l.total_services > 0.0
+        GROUP BY l.npi, l.year, cm.episode_key;
+        """,
+        "ANALYZE pg_temp.pq_v50_own_partb_ep;",
+    )
 
 
-def _shared_v50_bench_ctes_sql(ctx: dict[str, Any], years_csv: str) -> str:
-    """Shared CTEs computing ACO-deduplicated benchmarks, Option B 3x3 OLS, and own-volume flags."""
+def v50_prepare_shared_temp_sql(ctx: dict[str, Any]) -> tuple[str, ...]:
+    """Build and ANALYZE transaction-scoped v5.0 shared temp tables once for signals and episodes."""
+    cms_table = ctx.get("cms_public_measure_table")
+    years_csv = ", ".join(str(int(yr)) for yr in sorted({int(year) for year in ctx.get("reporting_years") or ()}))
+    if not cms_table or not years_csv:
+        return ()
     org_pac_col = "f.resolved_org_pac_id" if ctx.get("feature_has_v50_org_cols") else "NULL::varchar(64)"
     aco_col = "f.resolved_aco_id" if ctx.get("feature_has_v50_org_cols") else "NULL::varchar(64)"
     org_mem_col = (
@@ -1272,25 +1310,53 @@ def _shared_v50_bench_ctes_sql(ctx: dict[str, Any], years_csv: str) -> str:
         else "1::int"
     )
     org_src_col = "f.org_link_source" if ctx.get("feature_has_v50_org_cols") else "NULL::varchar(32)"
-    return _V50_SHARED_BENCH_CTES_SQL.format(
-        own_partb_cte=_own_partb_episode_cte_sql(ctx, years_csv),
-        episode_values=_episode_values_sql(),
-        suffix_spec_values=_suffix_spec_values_sql(),
-        episode_util_values=_episode_util_values_sql(),
-        org_pac_col=org_pac_col,
-        aco_col=aco_col,
-        org_mem_col=org_mem_col,
-        org_src_col=org_src_col,
-        schema=ctx["schema"],
-        feature_table=ctx["feature_table"],
-        svi_table=ctx["svi_table"],
-        cms_table=ctx["cms_public_measure_table"],
-        years_csv=years_csv,
+    sql_param_map = {
+        "schema": ctx["schema"],
+        "feature_table": ctx["feature_table"],
+        "svi_table": ctx["svi_table"],
+        "cms_table": cms_table,
+        "years_csv": years_csv,
+        "org_pac_col": org_pac_col,
+        "aco_col": aco_col,
+        "org_mem_col": org_mem_col,
+        "org_src_col": org_src_col,
         **_V50_SQL_CONSTANTS,
+    }
+    drops = tuple(f"DROP TABLE IF EXISTS pg_temp.{tbl};" for tbl in reversed(_V50_SHARED_TEMP_TABLES))
+    return (
+        *drops,
+        *_own_partb_episode_temp_sql(ctx, years_csv),
+        _V50_TEMP_FEAT_BASE_SQL.format(**sql_param_map),
+        "ANALYZE pg_temp.pq_v50_feat_base;",
+        _V50_TEMP_ORG_ACO_SQL.format(**sql_param_map),
+        "ANALYZE pg_temp.pq_v50_org_aco;",
+        _V50_TEMP_ORG_COV_SQL.format(**sql_param_map),
+        "ANALYZE pg_temp.pq_v50_org_cov;",
+        _V50_TEMP_EC_BENCH_SQL.format(**sql_param_map),
+        "ANALYZE pg_temp.pq_v50_ec_bench;",
+        _V50_TEMP_GRP_BENCH_SQL.format(**sql_param_map),
+        "ANALYZE pg_temp.pq_v50_grp_bench;",
+        _V50_TEMP_GRP_CLIN_ADJ_SQL.format(**sql_param_map),
+        "ANALYZE pg_temp.pq_v50_grp_clin_adj;",
+        _V50_TEMP_GRP_CLIN_BENCH_SQL.format(**sql_param_map),
+        "ANALYZE pg_temp.pq_v50_grp_clin_bench;",
     )
 
 
-def v50_build_admin_signals_sql(ctx: dict[str, Any], signals_table: str) -> tuple[str, ...]:
+def _shared_v50_catalog_ctes_sql(ctx: dict[str, Any], years_csv: str) -> str:
+    return _V50_SMALL_CATALOG_CTES_SQL.format(
+        episode_values=_episode_values_sql(),
+        suffix_spec_values=_suffix_spec_values_sql(),
+        episode_util_values=_episode_util_values_sql(),
+        schema=ctx["schema"],
+        cms_table=ctx["cms_public_measure_table"],
+        years_csv=years_csv,
+    )
+
+
+def v50_build_admin_signals_sql(
+    ctx: dict[str, Any], signals_table: str, *, shared_temp_ready: bool = False
+) -> tuple[str, ...]:
     """Create and populate run-scoped v5.0 CMS ADMIN composite signal table (cost & clinical outcomes)."""
     schema = ctx["schema"]
     cms_table = ctx.get("cms_public_measure_table")
@@ -1299,20 +1365,21 @@ def v50_build_admin_signals_sql(ctx: dict[str, Any], signals_table: str) -> tupl
     create_ddl = _V50_ADMIN_SIGNALS_CREATE_DDL.format(schema=schema, signals_table=signals_table)
     if not cms_table or not years_csv:
         return (drop_ddl, create_ddl)
+    prep = () if shared_temp_ready else v50_prepare_shared_temp_sql(ctx)
     insert_sql = _V50_ADMIN_SIGNALS_INSERT_SQL.format(
         schema=schema,
         signals_table=signals_table,
-        shared_ctes=_shared_v50_bench_ctes_sql(ctx, years_csv),
+        shared_ctes=_shared_v50_catalog_ctes_sql(ctx, years_csv),
         cms_table=cms_table,
         years_csv=years_csv,
         pcp_sql=sql_string_set(PCP_CHRONIC_SPECS),
         ortho_sql=sql_string_set(ORTHO_JOINT_SPECS),
         **_V50_SQL_CONSTANTS,
     )
-    return (drop_ddl, create_ddl, insert_sql, f"ANALYZE {schema}.{signals_table};")
+    return (*prep, drop_ddl, create_ddl, insert_sql, f"ANALYZE {schema}.{signals_table};")
 
 
-def v50_materialize_episode_profiles_sql(ctx: dict[str, Any]) -> tuple[str, ...]:
+def v50_materialize_episode_profiles_sql(ctx: dict[str, Any], *, shared_temp_ready: bool = False) -> tuple[str, ...]:
     """Materialize canonical 20-episode profiles with mandatory procedural own-volume gate."""
     ep_table = ctx.get("episode_profile_table")
     cms_table = ctx.get("cms_public_measure_table")
@@ -1322,12 +1389,13 @@ def v50_materialize_episode_profiles_sql(ctx: dict[str, Any]) -> tuple[str, ...]
     years_csv = ", ".join(str(int(yr)) for yr in sorted({int(year) for year in ctx.get("reporting_years") or ()}))
     if not cms_table or not years_csv:
         return (f"TRUNCATE TABLE {schema}.{ep_table};",)
+    prep = () if shared_temp_ready else v50_prepare_shared_temp_sql(ctx)
     insert_sql = _V50_EPISODE_PROFILES_INSERT_SQL.format(
         schema=schema,
         ep_table=ep_table,
-        shared_ctes=_shared_v50_bench_ctes_sql(ctx, years_csv),
+        shared_ctes=_shared_v50_catalog_ctes_sql(ctx, years_csv),
         cms_table=cms_table,
         years_csv=years_csv,
         **_V50_SQL_CONSTANTS,
     )
-    return (f"TRUNCATE TABLE {schema}.{ep_table};", insert_sql, f"ANALYZE {schema}.{ep_table};")
+    return (*prep, f"TRUNCATE TABLE {schema}.{ep_table};", insert_sql, f"ANALYZE {schema}.{ep_table};")

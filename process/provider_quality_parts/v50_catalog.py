@@ -437,6 +437,27 @@ def sql_string_set(values: frozenset[str] | tuple[str, ...]) -> str:
     return ", ".join(_sql_quote(val) for val in sorted(values))
 
 
+def procedural_episode_code_pairs() -> tuple[tuple[str, str], ...]:
+    """Return deduplicated (code, episode_key) pairs matching procedural_episode_case_sql precedence."""
+    seen_codes: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+    for ep in EPISODE_DEFINITIONS:
+        if not ep.is_procedural:
+            continue
+        for code in sorted(ep.hcpcs_codes):
+            normalized = code.strip().upper()
+            if normalized and normalized not in seen_codes:
+                seen_codes.add(normalized)
+                pairs.append((normalized, ep.episode_key))
+        for lo, hi in ep.hcpcs_ranges:
+            for num in range(lo, hi + 1):
+                code = f"{num:05d}"
+                if code not in seen_codes:
+                    seen_codes.add(code)
+                    pairs.append((code, ep.episode_key))
+    return tuple(pairs)
+
+
 def procedural_episode_case_sql(code_col: str = "reported_code") -> str:
     """Render SQL CASE expression mapping Part B reported_code to one of the 14 procedural episode_keys."""
     branches: list[str] = []
