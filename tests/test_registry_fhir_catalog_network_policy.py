@@ -27,6 +27,8 @@ from process.registry_fhir_catalog_network_policy import (
         ("HTTPS://APICMS.HMHS.COM/fhir/v4/providers/HMNY", HIGHMARK_HYGIENE_KIND),
         ("https://apicms.hmhs.com/fhir/v4/providers/HMWV", HIGHMARK_HYGIENE_KIND),
         ("https://apicms.hmhs.com/fhir/v4/providers/BCBSDE", HIGHMARK_HYGIENE_KIND),
+        ("https://api.bluecrossmn.com/fhir/provider", HIGHMARK_HYGIENE_KIND),
+        ("HTTPS://API.BLUECROSSMN.COM/fhir/provider/", HIGHMARK_HYGIENE_KIND),
         ("https://eapics.ibx.com/provider/v1/fhir", IBX_HYGIENE_KIND),
         ("HTTPS://EAPICS.IBX.COM/provider/v1/fhir/", IBX_HYGIENE_KIND),
         ("https://mapd-apix.carefirst.com/extfhirproviderdir/v1", CAREFIRST_HYGIENE_KIND),
@@ -36,6 +38,7 @@ from process.registry_fhir_catalog_network_policy import (
         ("https://apicms.hmhs.com/fhir/v4/providers", None),
         ("https://fhir.example.test/provider-directory/v1", None),
         ("https://eapics.ibx.com/provider/v1/fhir/extra", None),
+        ("https://api.bluecrossmn.com/fhir/provider/extra", None),
         (None, None),
         ("   ", None),
     ],
@@ -62,9 +65,13 @@ def test_retained_or_non_dict_descriptors_skip_hygiene():
     carefirst_policy = automatic_network_hygiene_policy(
         {"profile": "published_normalized", "source_uri": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1"}
     )
+    bcbsmn_policy = automatic_network_hygiene_policy(
+        {"profile": "published_normalized", "source_uri": "https://api.bluecrossmn.com/fhir/provider"}
+    )
     assert highmark_policy in SUPPORTED_NETWORK_HYGIENE_POLICIES
     assert ibx_policy in SUPPORTED_NETWORK_HYGIENE_POLICIES
     assert carefirst_policy in SUPPORTED_NETWORK_HYGIENE_POLICIES
+    assert bcbsmn_policy == highmark_policy
     assert automatic_network_hygiene_policy(retained_by_field) is None
 
 
@@ -115,8 +122,14 @@ def test_hygiene_reprojected_generations_collects_matching_only():
                 "source_uri": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1",
             }
         ),
+        "e" * 64: SimpleNamespace(
+            descriptor={
+                "profile": "published_normalized",
+                "source_uri": "https://api.bluecrossmn.com/fhir/provider",
+            }
+        ),
         "c" * 64: SimpleNamespace(
             descriptor={"profile": "published_normalized", "source_uri": "https://fhir.example.test/v1"}
         ),
     }
-    assert hygiene_reprojected_generations(current_by_generation) == ("a" * 64, "b" * 64, "d" * 64)
+    assert hygiene_reprojected_generations(current_by_generation) == ("a" * 64, "b" * 64, "d" * 64, "e" * 64)
