@@ -17,9 +17,11 @@ class _TrackedTransaction:
 
     async def __aenter__(self):
         self.state["active"] = True
+        self.state["events"].append("begin")
 
-    async def __aexit__(self, *_args):
+    async def __aexit__(self, error_type, *_args):
         self.state["active"] = False
+        self.state["events"].append("rollback" if error_type else "commit")
 
 
 @pytest.mark.asyncio
@@ -62,7 +64,7 @@ async def test_partial_attribute_family_fails_before_cutover_or_generation(monke
 @pytest.fixture
 def cutover(monkeypatch):
     """Fake a complete staged family and record what happens inside its cutover transaction."""
-    state_by_field = {"active": False}
+    state_by_field = {"active": False, "events": []}
     generation_writes = []
     swaps = []
     monkeypatch.setattr(attributes, "_TABLE_STATE_BY_KEY", {"is_prepared": True})
@@ -75,16 +77,23 @@ def cutover(monkeypatch):
     monkeypatch.setattr(attributes, "_is_table_available", AsyncMock(return_value=True))
     monkeypatch.setattr(attributes, "_finalize_attribute_stage", AsyncMock())
 
+    async def status(statement):
+        assert state_by_field["active"] is True
+        state_by_field["events"].append(statement)
+
     async def swap(*_args):
         assert state_by_field["active"] is True
         swaps.append(_args)
+        state_by_field["events"].append(_args[1].__tablename__)
 
     async def write(*_args, **_kwargs):
         assert state_by_field["active"] is True
         generation_writes.append((_args, _kwargs))
+        state_by_field["events"].append("generation")
 
     monkeypatch.setattr(attributes, "_swap_attribute_stage", swap)
     monkeypatch.setattr(attributes, "publish_local_reference_family_generation", write)
+    monkeypatch.setattr(attributes.db, "status", status)
     monkeypatch.setattr(attributes.db, "transaction", lambda: _TrackedTransaction(state_by_field))
     monkeypatch.setattr(attributes, "print_time_info", lambda _start: None)
     monkeypatch.setattr(attributes, "rebuild_plan_search_summary", AsyncMock())
@@ -139,3 +148,30 @@ async def test_import_before_first_mrf_publication_skips_summary(cutover, monkey
 
     assert len(cutover.swaps) == 4
     attributes.rebuild_plan_search_summary.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_lock_timeout_rolls_back_and_retries_the_whole_cutover(cutover, monkeypatch):
+    swap = attributes._swap_attribute_stage
+    lock_timeout = RuntimeError("canceling statement due to lock timeout")
+    lock_timeout.sqlstate = "55P03"
+
+    async def time_out_on_second_table(*args):
+        await swap(*args)
+        if len(cutover.swaps) == 2:
+            raise lock_timeout
+
+    async def sleep(_seconds):
+        cutover.state["events"].append("sleep")
+
+    monkeypatch.setattr(attributes, "_swap_attribute_stage", time_out_on_second_table)
+    monkeypatch.setattr("process.mrf_publication_receipt.asyncio.sleep", sleep)
+
+    await attributes.finalize_attribute_tables(cutover.context)
+
+    opening_events = ["begin", "SET LOCAL lock_timeout = '100ms'", "plan_attributes_stage", "plan_prices_stage"]
+    assert cutover.state["events"] == [
+        *(*opening_events, "rollback", "sleep"),
+        *(*opening_events, "plan_rating_areas_stage", "plan_benefits_stage", "generation", "commit"),
+    ]
+    assert cutover.context["context"]["tables_prepared"] is False
