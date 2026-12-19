@@ -204,4 +204,5 @@ def _install_shutdown_database_fakes(monkeypatch):
     monkeypatch.setattr(process_attributes.db, "transaction", fake_transaction)
     time_mock = MagicMock()
     monkeypatch.setattr(process_attributes, "print_time_info", time_mock)
+    monkeypatch.setattr(process_attributes, "rebuild_plan_search_summary", AsyncMock())
     return status_mock, ddl_mock, time_mock

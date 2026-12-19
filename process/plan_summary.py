@@ -374,7 +374,8 @@ async def rebuild_plan_search_summary(test_mode: bool = False, *, publication=No
     benefit_subq = _build_benefit_summary_subquery()
     price_subq = _build_price_summary_subquery()
     schema = summary_table.schema or "public"
-    temp_name = f"{summary_table.name}_refresh"
+    # complete_publication reads "_refresh"; other callers stage apart so they cannot drop a finalizer's table.
+    temp_name = f"{summary_table.name}_{'refresh' if publication else 'rebuild'}"
     temp_metadata = MetaData()
     temp_table = summary_table.tometadata(temp_metadata, name=temp_name)
     temp_table.schema = schema
