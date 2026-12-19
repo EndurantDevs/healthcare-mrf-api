@@ -206,6 +206,23 @@ def test_zero_count_ready_window_splits_and_enforces_exact_zero_child_sum():
     assert drift_plan.failure.code == "split_count_mismatch"
 
 
+def test_zero_count_pass_one_window_can_split_without_weakening_completed_window():
+    plan = _plan(0, hours=8)
+    plan.record_pass("root", 1, [], complete=True)
+
+    assert plan.split_acquisition_window("root") is plan.windows["root"]
+    assert plan.status is PlanStatus.COUNTING
+    assert plan.windows["root"].state is WindowState.SPLIT
+    assert plan.windows["root"].passes == {}
+    assert PartitionPlan.from_dict(plan.to_dict()).to_dict() == plan.to_dict()
+
+    complete_plan = _plan(0, hours=8)
+    _complete(complete_plan, "root")
+    before = complete_plan.to_dict()
+    assert complete_plan.split_acquisition_window("root") is None
+    assert complete_plan.to_dict() == before
+
+
 def test_acquisition_split_accepts_exactly_two_minimum_widths():
     plan = _plan(1, hours=2)
 

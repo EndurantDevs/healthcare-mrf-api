@@ -584,11 +584,12 @@ class PartitionPlan:
         if (
             window.state is not WindowState.READY
             or window.count is None
-            or window.passes
+            or (window.passes and (window.count > 0 or set(window.passes) != {1}))
             or window.end - window.start < 2 * self.config.minimum_width
         ):
             return None
         self._require_active()
+        window.passes.clear()
         self._split_or_fail(window)
         return window
 
