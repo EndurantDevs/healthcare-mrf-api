@@ -1301,6 +1301,13 @@ async def get_price_plans_bulk(request):
     )
 
 
+def _path_plan_year(year):
+    """Return the plan year named by a URL path value; any other value names no plan."""
+    if not (year.isascii() and year.isdecimal() and len(year) == 4):
+        raise sanic.exceptions.NotFound
+    return int(year)
+
+
 @blueprint.get("/id/<plan_id>", name="get_plan_by_plan_id")
 @blueprint.get("/id/<plan_id>/<year>", name="get_plan_by_plan_id_and_year")
 @blueprint.get("/id/<plan_id>/<year>/<variant>", name="get_plan_variant_by_plan_id_and_year")
@@ -1310,7 +1317,7 @@ async def get_plan(request, plan_id, year=None, variant=None):
 
     stmt = select(plan_table).where(plan_table.c.plan_id == plan_id)
     if year:
-        stmt = stmt.where(plan_table.c.year == int(year))
+        stmt = stmt.where(plan_table.c.year == _path_plan_year(year))
     stmt = stmt.limit(1)
 
     plan_result = await session.execute(stmt)
