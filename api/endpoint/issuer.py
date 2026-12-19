@@ -260,6 +260,9 @@ async def get_issuer_data(request, issuer_id):
     if session is None:
         raise RuntimeError("SQLAlchemy session not available on request context")
 
+    # An issuer ID is a short number; any other path value names no issuer.
+    if not (issuer_id.isascii() and issuer_id.isdecimal() and len(issuer_id) <= 9):
+        raise sanic.exceptions.NotFound
     issuer_id = int(issuer_id)
 
     issuer_result = await session.execute(select(issuer_table).where(issuer_table.c.issuer_id == issuer_id))
