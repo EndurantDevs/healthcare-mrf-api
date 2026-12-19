@@ -344,3 +344,30 @@ async def test_empty_window_gateway_timeout_splits_and_completes_verified_zero_c
     assert result.fetch_diagnostic["verified"] is True
     assert len(data_requests) == 5
     assert data_requests.count(data_requests[0]) == 1
+
+
+@pytest.mark.asyncio
+async def test_empty_window_second_pass_timeout_splits_and_completes(monkeypatch, unit_source_factory):
+    data_requests = []
+
+    async def fetch(_source, url, *, timeout):
+        request = urllib.parse.urlsplit(url)
+        query = urllib.parse.parse_qs(request.query)
+        bounds = tuple(query.get("_lastUpdated", []))
+        if query.get("_summary") == ["count"]:
+            return 200, bundle([], total=0), None, 1
+        data_requests.append(bounds)
+        if bounds:
+            start = importer.parse_utc_instant(bounds[0][2:])
+            end = importer.parse_utc_instant(bounds[1][2:])
+            if end - start > timedelta(days=1) and data_requests.count(bounds) == 2:
+                return 504, None, None, 1
+        return 200, bundle([], total=0), None, 1
+
+    result, staged, written = await run_fetch(monkeypatch, directory_source(), fetch)
+
+    assert result.complete and result.rows_fetched == result.rows_written == 0
+    assert not staged and not written
+    assert result.fetch_diagnostic["verified"] is True
+    assert len(data_requests) == 6
+    assert data_requests.count(data_requests[0]) == 2
