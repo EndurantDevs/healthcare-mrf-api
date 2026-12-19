@@ -395,10 +395,13 @@ def _compare_live_vs_sql_for_npi(
         "feature_taxonomy_code": feature_row["taxonomy_code"].upper(),
         "total_rx_claims": 0.0,
         "qpp_quality_score": qpp_row["quality_score"] if qpp_row else None,
+        "qpp_cost_score": qpp_row.get("cost_score") if qpp_row else None,
         "qpp_final_score": qpp_row["final_score"] if qpp_row else None,
         "qpp_attribution_type": qpp_row["attribution_type"] if qpp_row else None,
         "qpp_quality_spread": qpp_row["quality_score_spread"] if qpp_row else 0.0,
         "qpp_reporting_row_count": qpp_row["reporting_row_count"] if qpp_row else None,
+        "qpp_org_pac_id": qpp_row.get("org_pac_id") if qpp_row else None,
+        "qpp_org_member_count": qpp_row.get("org_member_count") if qpp_row else None,
     }
     candidates = pricing_module._collect_peer_target_candidates(
         peer_rows,

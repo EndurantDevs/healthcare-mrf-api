@@ -143,6 +143,7 @@ from api.provider_quality_scoring import (
     score_live_candidates_v3,
 )
 from api.provider_quality_scoring import min_peer_n_for_scope as _min_peer_n_for_scope
+from api.provider_quality_scoring_v41 import normalize_qpp_score_payload
 from api.provider_quality_split import (
     FallbackSplitRequest,
     SplitEnrichmentContext,
@@ -296,7 +297,7 @@ from db.procedure_taxonomy_signal_sql import (
 )
 from process.provider_quality_parts.scoring_math import (
     MODEL_VERSION_V3,
-    MODEL_VERSION_V4,
+    MODEL_VERSION_V41,
     cost_level_from_rr,
     estimated_confidence_v3,
     evaluate_tier_v3,
@@ -428,7 +429,7 @@ PROCEDURE_MATCH_THRESHOLD_DEFAULT = 0.30
 SCORE_VARIANTS_SCOPE_PROVIDER = "provider"
 SCORE_VARIANTS_SCOPE_VALUES = (SCORE_VARIANTS_SCOPE_PROVIDER,)
 PROVIDER_QUALITY_MODEL_VERSION = (
-    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", MODEL_VERSION_V4)).strip() or MODEL_VERSION_V4
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", MODEL_VERSION_V41)).strip() or MODEL_VERSION_V41
 )
 PROVIDER_QUALITY_MIN_ZIP_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_ZIP_MIN_PEER_N", "30")), 1)
 PROVIDER_QUALITY_MIN_STATE_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_MIN_STATE_PEER_N", "30")), 1)
@@ -4005,15 +4006,7 @@ async def _load_provider_qpp_scores(
             qpp_row = qpp_result.first()
         if qpp_row is None:
             return {}
-        qpp_payload = _row_to_dict(qpp_row)
-        return {
-            "quality_score": _as_float(qpp_payload.get("quality_score")),
-            "cost_score": _as_float(qpp_payload.get("cost_score")),
-            "final_score": _as_float(qpp_payload.get("final_score")),
-            "attribution_type": str(qpp_payload.get("attribution_type") or "").strip().lower() or None,
-            "quality_score_spread": _as_float(qpp_payload.get("quality_score_spread")),
-            "reporting_row_count": _as_int(qpp_payload.get("reporting_row_count")),
-        }
+        return normalize_qpp_score_payload(_row_to_dict(qpp_row), as_float=_as_float, as_int=_as_int)
     except sanic.exceptions.ServiceUnavailable:
         raise
     except Exception as error:

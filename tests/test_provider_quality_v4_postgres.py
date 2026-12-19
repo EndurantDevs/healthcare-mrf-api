@@ -33,19 +33,20 @@ from process.provider_quality_parts import (
     model_helpers,
 )
 from process.provider_quality_parts.scoring_math import (
-    COST_BENE_MEASURE_ID_V4,
+    COST_BENE_MEASURE_ID_V41,
     COST_BENE_SD_CEIL,
     COST_BENE_SD_FLOOR,
     COST_SCALE_LOG_PER_SD,
-    FACILITY_NET_EXP_MAX,
-    FACILITY_NET_EXP_MIN,
+    FACILITY_NET_EXP_MAX_V41,
+    FACILITY_NET_EXP_MIN_V41,
     MODEL_VERSION_V3,
     MODEL_VERSION_V4,
-    QPP_MEASURE_ID_V4,
+    MODEL_VERSION_V41,
+    QPP_MEASURE_ID_V41,
 )
 from process.provider_quality_parts.split_scoring import (
     MEDICARE_COST_BENCHMARK_METHOD_V4,
-    SPLIT_MODEL_VERSION_V4,
+    SPLIT_MODEL_VERSION_V41,
 )
 from tests.test_provider_quality_math_postgres import (
     _AsyncDbFacade,
@@ -129,7 +130,7 @@ def _populate_primary_regimes(builder: _CohortRowBuilder) -> None:
                 tax_code="207RC0000X",
                 spec_name="Cardiology",
                 benes=450.0 if idx < 5 else 150.0,
-                srvcs_per_bene=5.5 if idx < 5 else (1.8 + 0.08 * (idx % 7)),
+                srvcs_per_bene=7.0 if idx == 0 else (5.5 if idx < 5 else (1.8 + 0.08 * (idx % 7))),
                 unit_price=(95.0 if is_fac else 320.0) * spread,
                 fac_share=1.0 if is_fac else 0.0,
                 qpp_val=96.0 if idx < 5 else (68.0 + (idx % 28)),
@@ -368,13 +369,13 @@ async def _run_v4_sql_pipeline(db_facade: _AsyncDbFacade, classes: dict, schema:
 
 
 async def _verify_v4_measure_hygiene(db_facade: _AsyncDbFacade, schema: str, ctx: dict) -> None:
-    """Assert v4.0 measure IDs and specialty-stratified cost_proc_oe for NP vs IM."""
+    """Assert active v4.1 measure IDs and specialty-stratified cost_proc_oe for NP vs IM."""
     measure_pairs = {
         (row["measure_id"], row["source"])
         for row in await db_facade.all_dicts(f"SELECT DISTINCT measure_id, source FROM {schema}.{ctx['measure_table']}")
     }
-    assert (COST_BENE_MEASURE_ID_V4, "claims_pricing_v4") in measure_pairs
-    assert (QPP_MEASURE_ID_V4, "cms_qpp_v4") in measure_pairs
+    assert (COST_BENE_MEASURE_ID_V41, "claims_pricing_v41") in measure_pairs
+    assert (QPP_MEASURE_ID_V41, "cms_qpp_v41") in measure_pairs
     assert all(
         mid not in {"cost_proc_oe_v3", "cost_allowed_per_day_v3", "qpp_quality_score_v3"} for mid, _ in measure_pairs
     )
@@ -396,8 +397,8 @@ async def _verify_v4_site_bounds(db_facade: _AsyncDbFacade, schema: str, ctx: di
         f"FROM {schema}.{ctx['feature_table']} f JOIN {schema}.pricing_provider p ON p.npi = f.npi AND p.year = f.year "
         f"WHERE f.npi IN (1000001020, 1000001021) ORDER BY f.npi"
     )
-    assert card_rows[0]["adj_ratio"] == pytest.approx(math.exp(1.35 * (0.0 - 130.0 / 275.0)), rel=1e-6)
-    assert card_rows[1]["adj_ratio"] == pytest.approx(math.exp(FACILITY_NET_EXP_MAX), rel=1e-6)
+    assert card_rows[0]["adj_ratio"] == pytest.approx(math.exp(1.55 * (0.0 - 130.0 / 275.0)), rel=1e-6)
+    assert card_rows[1]["adj_ratio"] == pytest.approx(math.exp(FACILITY_NET_EXP_MAX_V41), rel=1e-6)
     assert card_rows[1]["adj_ratio"] > card_rows[0]["adj_ratio"]
 
     card_ratio_rows = await db_facade.all_dicts(
@@ -406,7 +407,7 @@ async def _verify_v4_site_bounds(db_facade: _AsyncDbFacade, schema: str, ctx: di
         f"WHERE f.specialty_key = 'cardiology' AND f.facility_service_share IS NOT NULL"
     )
     assert all(
-        math.exp(FACILITY_NET_EXP_MIN) - 1e-6 <= entry["adj_ratio"] <= math.exp(FACILITY_NET_EXP_MAX) + 1e-6
+        math.exp(FACILITY_NET_EXP_MIN_V41) - 1e-6 <= entry["adj_ratio"] <= math.exp(FACILITY_NET_EXP_MAX_V41) + 1e-6
         for entry in card_ratio_rows
     )
 
@@ -474,7 +475,7 @@ def _assert_one_row_parity(
         else:
             assert live_dom["risk_ratio_point"] == pytest.approx(sql_dom["risk_ratio"], abs=1e-9)
             assert live_dom["score_0_100"] == pytest.approx(sql_dom["score_0_100"], abs=0.01)
-    assert sql_score["model_version"] == MODEL_VERSION_V4 and live_doc["model_version"] == MODEL_VERSION_V4
+    assert sql_score["model_version"] == MODEL_VERSION_V41 and live_doc["model_version"] == MODEL_VERSION_V41
     assert live_doc["risk_ratio_point"] == pytest.approx(sql_score["risk_ratio_point"], abs=1e-9)
     assert live_doc["score_0_100"] == pytest.approx(sql_score["score_0_100"], abs=0.01)
     assert live_doc["confidence_0_100"] == pytest.approx(sql_score["confidence_0_100"], abs=0.01)
@@ -494,10 +495,13 @@ def _build_live_observed_map(feat: dict[str, Any], qpp: dict[str, Any] | None) -
         "has_v3_feature_row": True,
         "total_rx_claims": 0.0,
         "qpp_quality_score": qpp["quality_score"] if qpp else None,
+        "qpp_cost_score": qpp.get("cost_score") if qpp else None,
         "qpp_final_score": qpp["final_score"] if qpp else None,
         "qpp_attribution_type": qpp["attribution_type"] if qpp else None,
         "qpp_quality_spread": qpp["quality_score_spread"] if qpp else 0.0,
         "qpp_reporting_row_count": qpp["reporting_row_count"] if qpp else None,
+        "qpp_org_pac_id": qpp.get("org_pac_id") if qpp else None,
+        "qpp_org_member_count": qpp.get("org_member_count") if qpp else None,
     }
 
 
@@ -539,7 +543,7 @@ def _verify_live_python_parity(
                 procedure_match_threshold=0.8,
                 build_candidate_context=lambda *_args: {"cohort_context": {}},
                 build_mode_payload=lambda s_map, doms, cohort_context=None: {**s_map, "domains": doms},
-                model_version=MODEL_VERSION_V4,
+                model_version=MODEL_VERSION_V41,
             )
         )
         _assert_one_row_parity(sql_score, live_doc, sql_domains_by_key)
@@ -547,8 +551,29 @@ def _verify_live_python_parity(
     assert checked >= 1900
 
 
+async def _enrich_one_mode(
+    session,
+    npi: int,
+    split_ctx: SplitEnrichmentContext,
+) -> dict[str, Any]:
+    """Load materialized domains for one NPI and enrich state mode under v4.1."""
+    _, raw_doms = await load_materialized_quality_domains(session, npi=npi, year=2024, ctx=split_ctx)
+    payload_map: dict[str, Any] = {"model_version": MODEL_VERSION_V41, "provider_class": "clinician"}
+    await enrich_materialized_score_modes(
+        session,
+        npi=npi,
+        year=2024,
+        selected_mode="state",
+        selected_payload=payload_map,
+        scores_by_benchmark_mode={"zip": None, "state": payload_map, "national": None},
+        raw_domains_by_mode=raw_doms,
+        ctx=split_ctx,
+    )
+    return payload_map
+
+
 async def _assert_materialized_split_enrichment(sessions, schema: str, ctx: dict, monkeypatch) -> None:
-    """Verify materialized split enrichment applies v4.0 pure-QPP and safety cap on real PG rows."""
+    """Verify materialized split enrichment applies v4.1 pure-QPP and 2.00/1.50 safety cap on real PG rows."""
     import api.provider_quality_split as split_mod
 
     monkeypatch.setattr(split_mod, "QUALITY_SCORE_TABLE_NAME", ctx["score_table"])
@@ -572,36 +597,18 @@ async def _assert_materialized_split_enrichment(sessions, schema: str, ctx: dict
         parse_specialty=lambda val: str(val).lower() if val else None,
     )
     async with sessions() as session:
-        _, raw_doms_cap = await load_materialized_quality_domains(session, npi=1000001000, year=2024, ctx=split_ctx)
-        sel_cap_map: dict[str, Any] = {"model_version": MODEL_VERSION_V4, "provider_class": "clinician"}
-        await enrich_materialized_score_modes(
-            session,
-            npi=1000001000,
-            year=2024,
-            selected_mode="state",
-            selected_payload=sel_cap_map,
-            scores_by_benchmark_mode={"zip": None, "state": sel_cap_map, "national": None},
-            raw_domains_by_mode=raw_doms_cap,
-            ctx=split_ctx,
-        )
-        assert sel_cap_map["clinical_quality"]["model_version"] == SPLIT_MODEL_VERSION_V4
+        sel_cap_map = await _enrich_one_mode(session, 1000001000, split_ctx)
+        assert sel_cap_map["clinical_quality"]["model_version"] == SPLIT_MODEL_VERSION_V41
         assert sel_cap_map["clinical_quality"]["basis"] == "effectiveness_only"
         assert sel_cap_map["clinical_quality"]["tier"] == "acceptable"
         assert "utilization_safety_cap" in sel_cap_map["clinical_quality"]["reasons"]
         assert sel_cap_map["cost_efficiency"]["benchmark_method"] == MEDICARE_COST_BENCHMARK_METHOD_V4
 
-        _, raw_doms_no_qpp = await load_materialized_quality_domains(session, npi=1000001960, year=2024, ctx=split_ctx)
-        sel_no_qpp_map: dict[str, Any] = {"model_version": MODEL_VERSION_V4, "provider_class": "clinician"}
-        await enrich_materialized_score_modes(
-            session,
-            npi=1000001960,
-            year=2024,
-            selected_mode="state",
-            selected_payload=sel_no_qpp_map,
-            scores_by_benchmark_mode={"zip": None, "state": sel_no_qpp_map, "national": None},
-            raw_domains_by_mode=raw_doms_no_qpp,
-            ctx=split_ctx,
-        )
+        sel_mod_map = await _enrich_one_mode(session, 1000001001, split_ctx)
+        assert sel_mod_map["clinical_quality"]["tier"] == "high"
+        assert "utilization_safety_cap" not in sel_mod_map["clinical_quality"]["reasons"]
+
+        sel_no_qpp_map = await _enrich_one_mode(session, 1000001960, split_ctx)
         assert sel_no_qpp_map["clinical_quality"]["source"] == "unavailable"
         assert sel_no_qpp_map["clinical_quality"]["data_coverage_0_100"] == pytest.approx(0.0)
         assert sel_no_qpp_map["clinical_quality"]["utilization_screen"] is not None
@@ -657,9 +664,9 @@ async def test_v4_1000_npi_golden_sql_vs_python_parity(monkeypatch):
 
 
 async def _assert_version_resolution_sequence(sessions, schema: str, ctx: SplitEnrichmentContext) -> None:
-    """Exercise fallback cascade and live atomic v3.1->v4.0 switch against PostgreSQL."""
+    """Exercise fallback cascade and live atomic v3.1->v4.0->v4.1 switch against PostgreSQL."""
     async with sessions() as session:
-        assert await resolve_active_quality_model_version(session, year=2024, ctx=ctx) == MODEL_VERSION_V4
+        assert await resolve_active_quality_model_version(session, year=2024, ctx=ctx) == MODEL_VERSION_V41
 
     async with sessions() as session, session.begin():
         await session.execute(
@@ -699,6 +706,14 @@ async def _assert_version_resolution_sequence(sessions, schema: str, ctx: SplitE
         )
     async with sessions() as session:
         assert await resolve_active_quality_model_version(session, year=2024, ctx=ctx) == MODEL_VERSION_V4
+
+    async with sessions() as session, session.begin():
+        await session.execute(
+            text(f'UPDATE "{schema}".pricing_provider_quality_score SET model_version = :v WHERE year = 2024'),
+            {"v": MODEL_VERSION_V41},
+        )
+    async with sessions() as session:
+        assert await resolve_active_quality_model_version(session, year=2024, ctx=ctx) == MODEL_VERSION_V41
 
 
 @pytest.mark.asyncio

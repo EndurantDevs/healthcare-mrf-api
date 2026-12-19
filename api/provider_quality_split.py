@@ -23,10 +23,13 @@ from api.provider_quality_values import empty_domain_payload
 from process.provider_quality_parts.scoring_math import (
     MODEL_VERSION_V3,
     MODEL_VERSION_V4,
+    MODEL_VERSION_V41,
     QPP_MEASURE_ID_V3,
     QPP_MEASURE_ID_V4,
+    QPP_MEASURE_ID_V41,
     estimated_confidence_v3,
     is_v4_model_version,
+    is_v41_model_version,
 )
 from process.provider_quality_parts.split_scoring import (
     SPLIT_MODEL_VERSION,
@@ -54,6 +57,7 @@ QUALITY_DOMAIN_TABLE_NAME = "pricing_provider_quality_domain"
 QUALITY_RUN_TABLE_NAME = "pricing_quality_run"
 QPP_QUALITY_MEASURE_ID = QPP_MEASURE_ID_V3
 QPP_QUALITY_MEASURE_ID_V4 = QPP_MEASURE_ID_V4
+QPP_QUALITY_MEASURE_ID_V41 = QPP_MEASURE_ID_V41
 
 _BENCHMARK_MODE_ORDER = ("zip", "state", "national")
 _SCORE_VARIANTS_SCOPE_PROVIDER = "provider"
@@ -459,6 +463,8 @@ async def _load_care_compare_measures_by_ccn(
 
 
 def _qpp_measure_id_for_split_version(split_version: str) -> str:
+    if is_v41_model_version(split_version):
+        return QPP_QUALITY_MEASURE_ID_V41
     return QPP_QUALITY_MEASURE_ID_V4 if is_v4_model_version(split_version) else QPP_QUALITY_MEASURE_ID
 
 
@@ -467,7 +473,7 @@ async def resolve_active_quality_model_version(
     *,
     year: int,
     ctx: SplitEnrichmentContext,
-    default_version: str = MODEL_VERSION_V4,
+    default_version: str = MODEL_VERSION_V41,
 ) -> str:
     """Resolve active published score model_version directly in the request's DB session (no TTL cache)."""
     if await ctx.is_table_available(session, QUALITY_SCORE_TABLE_NAME):
@@ -492,6 +498,8 @@ async def resolve_active_quality_model_version(
         )
         if measure_rows:
             src_lower = str(measure_rows[0].get("source") or "").strip().lower()
+            if src_lower.startswith(("claims_pricing_v41", "cms_qpp_v41")):
+                return MODEL_VERSION_V41
             if src_lower.startswith(("claims_pricing_v4", "cms_qpp_v4")):
                 return MODEL_VERSION_V4
             if src_lower.startswith(("claims_pricing_v3", "cms_qpp_v3")):

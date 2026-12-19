@@ -19,6 +19,7 @@ from db.models import (
     PricingProviderProcedureLocation,
     ProviderEnrichmentSummary,
 )
+from db.models.provider_profile import CMSDoctorGroupSite
 from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_BENCHMARK_MODE,
     PROVIDER_QUALITY_MODEL_VERSION,
@@ -73,6 +74,7 @@ async def _build_cohort_materialization_context(
     geo_zip_exists = await table_exists(schema, GeoZipLookup.__tablename__)
     procedure_table_exists = await table_exists(schema, PricingProviderProcedure.__tablename__)
     procedure_location_exists = await table_exists(schema, PricingProviderProcedureLocation.__tablename__)
+    dac_group_site_exists = await table_exists(schema, CMSDoctorGroupSite.__tablename__)
 
     pricing_provider_columns = (
         await table_columns(schema, PricingProvider.__tablename__)
@@ -169,6 +171,7 @@ async def _build_cohort_materialization_context(
             ("utilization_day_rate", "f.utilization_day_rate"),
             ("utilization_raw_day_rate", "f.utilization_raw_day_rate"),
             ("effective_bene_n", "f.effective_bene_n"),
+            ("cost_effective_bene_n", "f.cost_effective_bene_n"),
             ("bene_avg_risk_score", "f.bene_avg_risk_score"),
             ("facility_service_share", "f.facility_service_share"),
             ("dual_eligible_share", "f.dual_eligible_share"),
@@ -239,6 +242,17 @@ async def _build_cohort_materialization_context(
             ("qpp_q75_0", "t.qpp_q75_0"),
             ("qpp_q75_1", "t.qpp_q75_1"),
             ("qpp_q75_2", "t.qpp_q75_2"),
+            ("peer_n_qpp_cost", "t.peer_n_qpp_cost"),
+            ("target_qpp_cost_iqr", "t.target_qpp_cost_iqr"),
+            ("qpp_cost_q25_0", "t.qpp_cost_q25_0"),
+            ("qpp_cost_q25_1", "t.qpp_cost_q25_1"),
+            ("qpp_cost_q25_2", "t.qpp_cost_q25_2"),
+            ("qpp_cost_q50_0", "t.qpp_cost_q50_0"),
+            ("qpp_cost_q50_1", "t.qpp_cost_q50_1"),
+            ("qpp_cost_q50_2", "t.qpp_cost_q50_2"),
+            ("qpp_cost_q75_0", "t.qpp_cost_q75_0"),
+            ("qpp_cost_q75_1", "t.qpp_cost_q75_1"),
+            ("qpp_cost_q75_2", "t.qpp_cost_q75_2"),
             ("source", "t.source"),
             ("updated_at", "t.updated_at"),
         ),
@@ -645,10 +659,27 @@ async def _build_cohort_materialization_context(
             peer_target_columns
         ),
         "peer_target_has_qpp_order_cols": {"qpp_q50_0", "qpp_q50_1", "qpp_q50_2"}.issubset(peer_target_columns),
+        "peer_target_has_qpp_cost_order_cols": {
+            "peer_n_qpp_cost",
+            "target_qpp_cost_iqr",
+            "qpp_cost_q25_0",
+            "qpp_cost_q25_1",
+            "qpp_cost_q25_2",
+            "qpp_cost_q50_0",
+            "qpp_cost_q50_1",
+            "qpp_cost_q50_2",
+            "qpp_cost_q75_0",
+            "qpp_cost_q75_1",
+            "qpp_cost_q75_2",
+        }.issubset(peer_target_columns),
         "peer_target_has_est_cols": "est_rr_point" in peer_target_columns,
         "feature_has_v3_cols": "cost_med_per_bene" in feature_columns,
         "feature_has_v31_cost_day": "cost_allowed_per_day" in feature_columns,
+        "feature_has_v41_cost_bene": "cost_effective_bene_n" in feature_columns,
         "qpp_has_attribution_cols": "attribution_type" in qpp_stage_columns,
+        "qpp_has_org_cols": {"org_pac_id", "org_member_count"}.issubset(qpp_stage_columns),
+        "dac_group_site_exists": dac_group_site_exists,
+        "model_version": validated_model_version,
         "measure_has_v3_cols": "log_risk_ratio" in measure_columns,
         "domain_has_v3_cols": "log_risk_ratio" in domain_columns,
         "feature_insert_cols_sql": feature_insert_cols_sql,

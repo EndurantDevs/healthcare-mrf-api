@@ -18,6 +18,14 @@ from db.models import (
     PricingProviderProcedureLocation,
     ProviderEnrichmentSummary,
 )
+from process.provider_quality_parts.cohort_sql_v41 import (
+    _prior_year_universe_union_sql,
+    _qpp_dedup_org_ctes_sql,
+    _v41_cost_pool_ctes_sql,
+    _v41_loc_cte_sql,
+    _valid_qpp_cost_sql_v41,
+    _valid_qpp_quality_sql_v41,
+)
 from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_MIN_STATE_PEER_N,
     PROVIDER_QUALITY_NATIONAL_MIN_PEER_N,
@@ -25,8 +33,6 @@ from process.provider_quality_parts.config import (
 )
 from process.provider_quality_parts.lifecycle import _npi_shard_filter_sql
 from process.provider_quality_parts.scoring_math import (
-    FACILITY_NET_EXP_MAX,
-    FACILITY_NET_EXP_MIN,
     FACILITY_OLS_COST_SLOPE_MAX_V4,
     FACILITY_OLS_COST_SLOPE_MIN_V4,
     FACILITY_OLS_MIN_N,
@@ -103,13 +109,14 @@ _QPP_DEDUP_INSERT_SQL_TEMPLATE = """
             attribution_type,
             reporting_row_count,
             reporting_org_count,
-            quality_score_spread
+            quality_score_spread{org_insert_cols}
         )
         WITH normalized AS (
             SELECT
                 r.npi,
                 r.year,
                 ({track_case})::varchar(32) AS track,
+                NULLIF(BTRIM(COALESCE(r.org_pac_id, '')), '')::varchar(64) AS raw_org_pac_id,
                 CASE
                     WHEN NULLIF(BTRIM(COALESCE(r.org_pac_id, '')), '') IS NOT NULL
                         THEN BTRIM(r.org_pac_id)
@@ -124,21 +131,12 @@ _QPP_DEDUP_INSERT_SQL_TEMPLATE = """
                     )::varchar
                 END AS org_key,
                 CASE
-                    WHEN r.quality_score IS NOT NULL
-                     AND r.quality_score <> 'NaN'::float8
-                     AND r.quality_score BETWEEN 0.0 AND 100.0
-                     AND NOT (
-                         ({track_case}) = 'apm'
-                         AND r.quality_score = 0.0
-                         AND COALESCE(r.final_score, 0.0) >= {apm_floor}
-                     )
+                    WHEN {quality_valid_pred}
                     THEN r.quality_score::float8
                     ELSE NULL
                 END AS quality_valid,
                 CASE
-                    WHEN r.cost_score IS NOT NULL
-                     AND r.cost_score <> 'NaN'::float8
-                     AND r.cost_score BETWEEN 0.0 AND 100.0
+                    WHEN {cost_valid_pred}
                     THEN r.cost_score::float8
                     ELSE NULL
                 END AS cost_valid,
@@ -176,6 +174,7 @@ _QPP_DEDUP_INSERT_SQL_TEMPLATE = """
                 n.year,
                 n.track,
                 n.org_key,
+                n.raw_org_pac_id,
                 n.quality_valid,
                 n.cost_valid,
                 n.final_valid,
@@ -191,6 +190,7 @@ _QPP_DEDUP_INSERT_SQL_TEMPLATE = """
                 npi,
                 year,
                 org_key,
+                MIN(raw_org_pac_id) AS raw_org_pac_id,
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY quality_valid) AS org_quality_score,
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY cost_valid)
                     FILTER (WHERE cost_valid IS NOT NULL) AS org_cost_score,
@@ -247,7 +247,8 @@ _QPP_DEDUP_INSERT_SQL_TEMPLATE = """
                 n.npi,
                 n.year,
                 n.raw_json_text,
-                n.track AS fallback_track
+                n.track AS fallback_track,
+                n.raw_org_pac_id AS rep_org_pac_id
             FROM normalized n
             ORDER BY
                 n.npi,
@@ -259,12 +260,15 @@ _QPP_DEDUP_INSERT_SQL_TEMPLATE = """
                 n.org_key ASC,
                 COALESCE(n.cost_valid, -1.0) DESC,
                 COALESCE(n.raw_json_text, '') ASC
-        )
+        ){org_ctes_prefix}
         SELECT
             r.npi,
             r.year,
             sa.quality_score::float8,
-            COALESCE(sa.cost_score, r.fallback_cost_score)::float8,
+            CASE
+                WHEN sa.attribution_type = 'individual' THEN sa.cost_score
+                ELSE COALESCE(sa.cost_score, r.fallback_cost_score)
+            END::float8,
             CASE
                 WHEN sa.quality_score IS NULL THEN r.fallback_final_score
                 WHEN sa.attribution_type = 'apm'
@@ -279,31 +283,68 @@ _QPP_DEDUP_INSERT_SQL_TEMPLATE = """
             COALESCE(sa.attribution_type, rp.fallback_track, 'unknown')::varchar(32),
             r.reporting_row_count::int,
             COALESCE(sa.reporting_org_count, 0)::int,
-            COALESCE(sa.quality_score_spread, 0.0)::float8
+            COALESCE(sa.quality_score_spread, 0.0)::float8{org_select_cols}
         FROM npi_raw_summary r
         LEFT JOIN selected_agg sa
           ON sa.npi = r.npi AND sa.year = r.year
         LEFT JOIN rep_raw_payload rp
-          ON rp.npi = r.npi AND rp.year = r.year;
+          ON rp.npi = r.npi AND rp.year = r.year{org_joins};
     """
 
 
-def _qpp_dedup_insert_sql(schema: str, raw_table: str, qpp_table: str) -> str:
+def _qpp_dedup_insert_sql(
+    schema: str,
+    raw_table: str,
+    qpp_table: str,
+    *,
+    include_org_cols: bool = False,
+    dac_group_site_exists: bool = False,
+) -> str:
     """Render deterministic QPP deduplication INSERT SQL from raw staged rows."""
+    if include_org_cols:
+        org_ctes, org_joins, org_select_cols = _qpp_dedup_org_ctes_sql(schema, dac_group_site_exists)
+        org_ctes_prefix = ",\n        " + org_ctes.rstrip(", \n")
+        org_insert_cols = ",\n            org_pac_id,\n            org_member_count"
+    else:
+        org_ctes_prefix = ""
+        org_joins = ""
+        org_select_cols = ""
+        org_insert_cols = ""
     return _QPP_DEDUP_INSERT_SQL_TEMPLATE.format(
         schema=schema,
         raw_table=raw_table,
         qpp_table=qpp_table,
         track_case=_QPP_TRACK_CASE,
         apm_floor=QPP_APM_ZERO_FINAL_FLOOR,
+        quality_valid_pred=_valid_qpp_quality_sql_v41(
+            "r.quality_score", f"({_QPP_TRACK_CASE})", "r.final_score", "r.cost_score"
+        ),
+        cost_valid_pred=_valid_qpp_cost_sql_v41("r.cost_score"),
+        org_insert_cols=org_insert_cols,
+        org_ctes_prefix=org_ctes_prefix,
+        org_joins=org_joins,
+        org_select_cols=org_select_cols,
     )
 
 
-def _cohort_sql_deduplicate_qpp(schema: str, raw_table: str, qpp_table: str) -> tuple[str, str]:
+def _cohort_sql_deduplicate_qpp(
+    schema: str,
+    raw_table: str,
+    qpp_table: str,
+    *,
+    include_org_cols: bool = False,
+    dac_group_site_exists: bool = False,
+) -> tuple[str, str]:
     """Return a 2-statement tuple to atomically canonicalize raw QPP rows without chunk-order bias."""
     return (
         f"TRUNCATE TABLE {schema}.{qpp_table}",
-        _qpp_dedup_insert_sql(schema, raw_table, qpp_table),
+        _qpp_dedup_insert_sql(
+            schema,
+            raw_table,
+            qpp_table,
+            include_org_cols=include_org_cols,
+            dac_group_site_exists=dac_group_site_exists,
+        ),
     )
 
 
@@ -411,7 +452,7 @@ def _phase1_identity_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
         SELECT DISTINCT q.npi::bigint AS npi, q.year::int AS year
         FROM {schema}.{ctx["qpp_table"]} q
         WHERE {_years_filter_sql(ctx, "q.year")}
-          AND q.npi IS NOT NULL;
+          AND q.npi IS NOT NULL{_prior_year_universe_union_sql(ctx)};
     """
     active_sql = """
         CREATE TEMP TABLE pq_p1_active_npis ON COMMIT DROP AS
@@ -856,7 +897,7 @@ def _phase1_procedure_ctes(ctx: dict[str, Any]) -> str:
         else _EMPTY_PROC_COUNTS_CTE
     )
     if not (ctx["procedure_location_exists"] and ctx["procedure_location_has_metrics"]):
-        return proc_counts_cte + _EMPTY_PROC_OE_CTES
+        return proc_counts_cte + _EMPTY_PROC_OE_CTES + _v41_loc_cte_sql(ctx, "TRUE", "0.0", "")
     drug_cond, needs_proc_join = _phase1_non_drug_location_cond(ctx, has_proc_code)
     proc_code_join = (
         f"LEFT JOIN {schema}.{PricingProviderProcedure.__tablename__} pp"
@@ -881,7 +922,8 @@ def _phase1_procedure_ctes(ctx: dict[str, Any]) -> str:
         min_state_peer_n=PROVIDER_QUALITY_MIN_STATE_PEER_N,
         min_nat_peer_n=PROVIDER_QUALITY_NATIONAL_MIN_PEER_N,
     )
-    return proc_counts_cte + proc_oe_ctes
+    v41_loc_cte = _v41_loc_cte_sql(ctx, drug_cond, amount_expr, proc_code_join)
+    return proc_counts_cte + proc_oe_ctes + v41_loc_cte
 
 
 _MED_ALLOWED_STD_TEMPLATE = """
@@ -1041,15 +1083,24 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
         {identity_ctes}
         {address_ctes}
         {procedure_ctes}
+        {v41_cost_pool_ctes}
         provider_base AS (
             SELECT
                 pu.npi,
                 pu.year,
-                COALESCE(
-                    NULLIF(LOWER(BTRIM(COALESCE(p.provider_type, ''))), ''),
-                    NULLIF(LOWER(BTRIM(COALESCE(u.classification, ''))), ''),
-                    'unknown'
-                ) AS specialty,
+                CASE
+                    WHEN p.npi IS NOT NULL
+                    THEN COALESCE(
+                        NULLIF(LOWER(BTRIM(COALESCE(p.provider_type, ''))), ''),
+                        NULLIF(LOWER(BTRIM(COALESCE(u.classification, ''))), ''),
+                        'unknown'
+                    )
+                    ELSE COALESCE(
+                        NULLIF(v41p.prev_specialty, ''),
+                        NULLIF(LOWER(BTRIM(COALESCE(u.classification, ''))), ''),
+                        'unknown'
+                    )
+                END AS specialty,
                 COALESCE(NULLIF(LOWER(BTRIM(COALESCE(t.taxonomy_code, ''))), ''), 'unknown') AS taxonomy,
                 COALESCE(NULLIF(LOWER(BTRIM(COALESCE(u.classification, ''))), ''), 'unknown') AS classification,
                 ({provider_class_expr}) AS provider_class,
@@ -1057,7 +1108,7 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                     WHEN da.zip5 IS NOT NULL THEN da.zip5
                     WHEN ua.zip5 IS NOT NULL THEN ua.zip5
                     WHEN na.zip5 IS NOT NULL THEN na.zip5
-                    WHEN ({p_zip}) IS NOT NULL THEN ({p_zip})
+                    WHEN COALESCE(({p_zip}), v41p.prev_zip5) IS NOT NULL THEN COALESCE(({p_zip}), v41p.prev_zip5)
                     ELSE NULL
                 END AS zip5,
                 CASE
@@ -1065,25 +1116,28 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                     WHEN ua.zip5 IS NOT NULL THEN COALESCE(ua.state, zsl.state)
                     WHEN na.zip5 IS NOT NULL THEN COALESCE(na.state, zsl.state)
                     WHEN ({p_zip}) IS NOT NULL THEN COALESCE(({p_state}), zsl.state)
-                    ELSE COALESCE(da.state, ua.state, na.state, ({p_state}), pe.state)
+                    WHEN v41p.prev_zip5 IS NOT NULL THEN COALESCE(v41p.prev_state, zsl.state)
+                    ELSE COALESCE(da.state, ua.state, na.state, ({p_state}), v41p.prev_state, pe.state)
                 END AS state,
                 CASE
                     WHEN da.zip5 IS NOT NULL THEN 'doctor_clinician_address'
                     WHEN ua.zip5 IS NOT NULL THEN 'entity_address_unified'
                     WHEN na.zip5 IS NOT NULL THEN 'npi_address'
-                    WHEN ({p_zip}) IS NOT NULL THEN 'claims_pricing'
+                    WHEN COALESCE(({p_zip}), v41p.prev_zip5) IS NOT NULL THEN 'claims_pricing'
                     WHEN da.state IS NOT NULL THEN 'doctor_clinician_address'
                     WHEN ua.state IS NOT NULL THEN 'entity_address_unified'
                     WHEN na.state IS NOT NULL THEN 'npi_address'
-                    WHEN ({p_state}) IS NOT NULL THEN 'claims_pricing'
+                    WHEN COALESCE(({p_state}), v41p.prev_state) IS NOT NULL THEN 'claims_pricing'
                     WHEN pe.state IS NOT NULL THEN 'provider_enrichment'
-                    WHEN p.npi IS NOT NULL THEN 'claims_pricing'
+                    WHEN p.npi IS NOT NULL OR v41p.pooled_cost_med_per_bene IS NOT NULL THEN 'claims_pricing'
                     ELSE 'qpp_only'
                 END AS location_source,
                 COALESCE(pe.has_enrollment, FALSE) AS has_enrollment,
-                (p.npi IS NOT NULL) AS has_medicare_claims,
+                (p.npi IS NOT NULL OR v41p.pooled_cost_med_per_bene IS NOT NULL) AS has_medicare_claims,
                 COALESCE(pc.procedure_count, 0)::int AS procedure_count,
                 ({eff_benes_expr}) AS effective_bene_n,
+                v41p.cost_effective_bene_n AS cost_effective_bene_n,
+                v41p.pooled_cost_med_per_bene AS pooled_cost_med_per_bene,
                 ({med_allowed_expr}) AS med_allowed_total,
                 ({eff_day_services_expr}) AS eff_day_services,
                 ({hcc_raw_expr}) AS bene_avg_risk_score,
@@ -1103,7 +1157,8 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
             LEFT JOIN pg_temp.pq_p1_doctor_addr da ON da.npi = pu.npi
             LEFT JOIN pg_temp.pq_p1_unified_addr ua ON ua.npi = pu.npi
             LEFT JOIN pg_temp.pq_p1_npi_addr na ON na.npi = pu.npi
-            LEFT JOIN zip_state_lookup zsl ON zsl.zip5 = COALESCE(da.zip5, ua.zip5, na.zip5, ({p_zip}))
+            LEFT JOIN v41_cost_pooled v41p ON v41p.npi = pu.npi AND v41p.year = pu.year
+            LEFT JOIN zip_state_lookup zsl ON zsl.zip5 = COALESCE(da.zip5, ua.zip5, na.zip5, ({p_zip}), v41p.prev_zip5)
             LEFT JOIN procedure_counts pc ON pc.npi = pu.npi AND pc.year = pu.year
             LEFT JOIN provider_drug_lines pdl ON pdl.npi = pu.npi AND pdl.year = pu.year
             LEFT JOIN provider_proc_scored ps ON ps.npi = pu.npi AND ps.year = pu.year
@@ -1210,6 +1265,8 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                     ELSE NULL
                 END AS utilization_raw_day_rate,
                 pb.effective_bene_n::float8 AS effective_bene_n,
+                pb.cost_effective_bene_n::float8 AS cost_effective_bene_n,
+                pb.pooled_cost_med_per_bene::float8 AS pooled_cost_med_per_bene,
                 pb.bene_avg_risk_score::float8 AS bene_avg_risk_score,
                 CASE
                     WHEN pb.total_non_drug_services > 0.0
@@ -1250,31 +1307,7 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                 fr.has_medicare_claims,
                 fr.procedure_count,
                 fr.cost_proc_oe,
-                CASE
-                    WHEN fr.raw_cost_per_bene IS NULL
-                      OR fr.raw_cost_per_bene = 'NaN'::float8
-                      OR fr.raw_cost_per_bene = 'Infinity'::float8
-                    THEN NULL
-                    WHEN fr.facility_service_share IS NOT NULL
-                      AND fr.facility_service_share <> 'NaN'::float8
-                      AND fr.facility_service_share BETWEEN 0.0 AND 1.0
-                      AND fo.mean_fac_cost_bene IS NOT NULL
-                      AND fo.beta_cost_bene IS NOT NULL
-                      AND fo.beta_cost_bene <> 'NaN'::float8
-                    THEN (
-                        fr.raw_cost_per_bene * EXP(
-                            LEAST(
-                                {fac_net_exp_max},
-                                GREATEST(
-                                    {fac_net_exp_min},
-                                    (-fo.beta_cost_bene + COALESCE(fo.gamma_site_cost_bene, 0.0))
-                                    * (fr.facility_service_share - fo.mean_fac_cost_bene)
-                                )
-                            )
-                        )
-                    )::float8
-                    ELSE fr.raw_cost_per_bene
-                END AS cost_med_per_bene,
+                fr.pooled_cost_med_per_bene::float8 AS cost_med_per_bene,
                 CASE
                     WHEN fr.raw_cost_per_day IS NULL
                       OR fr.raw_cost_per_day = 'NaN'::float8
@@ -1308,10 +1341,11 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                 END AS utilization_day_rate,
                 fr.utilization_raw_day_rate,
                 fr.effective_bene_n,
+                COALESCE(fr.cost_effective_bene_n, fr.effective_bene_n)::float8 AS cost_effective_bene_n,
                 fr.bene_avg_risk_score,
                 fr.facility_service_share,
                 fr.dual_eligible_share,
-                'claims_pricing_v4'::varchar AS source,
+                'claims_pricing_v41'::varchar AS source,
                 NOW() AS updated_at
             FROM feature_raw fr
             LEFT JOIN specialty_fac_ols fo
@@ -1380,6 +1414,7 @@ def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> tuple[str, ...]:
         identity_ctes=_phase1_identity_ctes(ctx),
         address_ctes=_phase1_address_ctes(ctx),
         procedure_ctes=_phase1_procedure_ctes(ctx),
+        v41_cost_pool_ctes=_v41_cost_pool_ctes_sql(ctx),
         provider_class_expr=_provider_class_case_sql("COALESCE(nb.entity_type_code, 0)", "pe"),
         p_zip=_fast_zip5_expr("p.zip5"),
         p_state=_state_code_sql("p.state"),
@@ -1395,8 +1430,6 @@ def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> tuple[str, ...]:
         fac_ols_cost_day_sql=_fac_ols_metric_sql("raw_cost_per_day", "cost_day"),
         fac_ols_cost_bene_sql=_fac_ols_cost_bene_sql(),
         fac_ols_util_sql=_fac_ols_metric_sql("raw_util_day_rate", "util"),
-        fac_net_exp_min=FACILITY_NET_EXP_MIN,
-        fac_net_exp_max=FACILITY_NET_EXP_MAX,
     )
     return (
         *_phase1_identity_temp_statements(ctx),

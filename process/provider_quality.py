@@ -375,7 +375,21 @@ async def _deduplicate_qpp_stage_if_present(classes: dict[str, type], schema: st
     raw_count = _safe_int(await db.scalar(f"SELECT COUNT(*) FROM {schema}.{raw_table};"), 0)
     if raw_count <= 0:
         return
-    dedup_statements = _cohort_sql_deduplicate_qpp(schema, raw_table, qpp_model.__tablename__)
+    from db.models.provider_profile import CMSDoctorGroupSite
+
+    qpp_table_name = str(getattr(qpp_model, "__tablename__"))
+    qpp_cols = await _table_columns(schema, qpp_table_name)
+    include_org_cols = {"org_pac_id", "org_member_count"}.issubset(qpp_cols)
+    dac_group_site_exists = (
+        await _is_table_available(schema, CMSDoctorGroupSite.__tablename__) if include_org_cols else False
+    )
+    dedup_statements = _cohort_sql_deduplicate_qpp(
+        schema,
+        raw_table,
+        qpp_table_name,
+        include_org_cols=include_org_cols,
+        dac_group_site_exists=dac_group_site_exists,
+    )
     await _execute_shard_sql(dedup_statements)
     await db.status(f"ANALYZE {schema}.{qpp_model.__tablename__};")
 

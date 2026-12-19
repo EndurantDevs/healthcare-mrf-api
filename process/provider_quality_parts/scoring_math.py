@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -11,6 +12,8 @@ from typing import Any
 
 MODEL_VERSION_V3 = "v3.1"
 MODEL_VERSION_V4 = "v4.0"
+MODEL_VERSION_V41 = "v4.1"
+_SEMVER_KERNEL_RE = re.compile(r"^v(\d+)\.(\d+)(?:\.\d+)?$")
 
 # Frozen v3.1 domain weights retained for rolling-deploy compatibility against v3.1 generations.
 WEIGHT_COST_V3 = 0.40
@@ -36,9 +39,28 @@ BASE_DOMAIN_WEIGHTS: dict[str, float] = {
 }
 
 
+def resolve_scoring_kernel(model_version: Any) -> str:
+    """Resolve an explicit scoring kernel ('v3.1', 'v4.0', or 'v4.1') without prefix ambiguity."""
+    cleaned = str(model_version or "").strip().lower()
+    match = _SEMVER_KERNEL_RE.fullmatch(cleaned)
+    if not match:
+        return MODEL_VERSION_V3
+    major, minor = int(match.group(1)), int(match.group(2))
+    if major == 4 and minor >= 1:
+        return MODEL_VERSION_V41
+    if major == 4:
+        return MODEL_VERSION_V4
+    return MODEL_VERSION_V3
+
+
 def is_v4_model_version(model_version: Any) -> bool:
-    """Return True when a model version string targets the v4.x scoring kernel."""
-    return str(model_version or "").strip().lower().startswith("v4")
+    """Return True when a model version uses a v4.0+ scoring kernel (v4.0 or v4.1)."""
+    return resolve_scoring_kernel(model_version) in {MODEL_VERSION_V4, MODEL_VERSION_V41}
+
+
+def is_v41_model_version(model_version: Any) -> bool:
+    """Return True when a model version targets the v4.1+ scoring kernel."""
+    return resolve_scoring_kernel(model_version) == MODEL_VERSION_V41
 
 
 # Logistic score and z-quantiles.
@@ -83,6 +105,15 @@ COST_BENE_SD_CEIL = 0.90
 COST_BENE_DEFAULT_SD_V4 = math.sqrt(COST_BENE_DEFAULT_TAU_SQ)
 COST_BENE_TAU_SQ_V4 = COST_SCALE_LOG_PER_SD * COST_SCALE_LOG_PER_SD
 COST_BENE_MEASURE_ID_V4 = "cost_med_per_bene_v4"
+COST_BENE_MEASURE_ID_V41 = "cost_med_per_bene_v41"
+COST_QPP_MEASURE_ID_V41 = "cost_qpp_score_v41"
+COST_BENE_PRIOR_SCALE_V41 = 0.65
+COST_QPP_PRIOR_SCALE_V41 = 0.35
+COST_INTRA_DOMAIN_CORR_V41 = 0.35
+COST_POOL_PRIOR_WEIGHT = 0.50
+COST_POOL_PANEL_OVERLAP_WEIGHT = 0.35
+COST_POOL_CARRYFORWARD_MAX_BENES = 25.0
+PREV_CARVEOUT_FLOOR_SHARE = 0.50
 
 COST_OE_LOG_MIN = math.log(0.4)
 COST_OE_LOG_MAX = math.log(2.5)
@@ -108,10 +139,16 @@ FACILITY_OLS_SLOPE_MAX = 2.0
 FACILITY_OLS_COST_SLOPE_MIN_V4 = -1.00
 FACILITY_OLS_COST_SLOPE_MAX_V4 = 0.00
 FACILITY_SITE_LOG_SURCHARGE = 0.35
+FACILITY_SITE_LOG_SURCHARGE_V41 = 0.55
 FACILITY_SITE_MIN_MEAN_SHARE = 0.05
 FACILITY_SITE_MAX_MEAN_SHARE = 0.90
 FACILITY_NET_EXP_MIN = -0.65
 FACILITY_NET_EXP_MAX = 0.65
+FACILITY_NET_EXP_MIN_V41 = -0.75
+FACILITY_NET_EXP_MAX_V41 = 0.75
+INPT_EM_TAPER_START = 0.50
+INPT_EM_TAPER_END = 0.70
+INPT_EM_MIN_SERVICES = 20.0
 
 QPP_LOW_VETO_MIN_TARGET = 30.0
 QPP_LOW_VETO_ABS_MAX = 25.0
@@ -129,8 +166,13 @@ QPP_VAR_GROUP = 0.015
 QPP_VAR_CONFLICT_ADD = 0.020
 QPP_CONFLICT_SPREAD_THRESHOLD = 20.0
 QPP_APM_ZERO_FINAL_FLOOR = 60.0
+QPP_INDIVIDUAL_ZERO_FINAL_CEIL = 35.0
+QPP_ORG_SIZE_VAR_SCALE_QUAL = 0.015
+QPP_ORG_SIZE_VAR_SCALE_COST = 0.020
+QPP_ORG_SIZE_VAR_PIVOT = 25.0
 QPP_MEASURE_ID_V3 = "qpp_quality_score_v3"
 QPP_MEASURE_ID_V4 = "qpp_quality_score_v4"
+QPP_MEASURE_ID_V41 = "qpp_quality_score_v41"
 
 LOO_TAU_SQ_MIN = 0.01
 LOO_TAU_SQ_MAX = 0.36
@@ -142,6 +184,7 @@ HCC_RISK_MIN = 0.4
 HCC_RISK_MAX = 3.5
 HCC_APPROP_BETA = 0.40
 HCC_COST_BETA = 0.70
+HCC_COST_BETA_V41 = 0.65
 COST_PROC_OE_MIN_BENES = 30.0
 COST_PROC_OE_MIN_ALLOWED_SHARE = 0.60
 COST_PROC_OE_MIN_SERVICE_SHARE = 0.60
@@ -215,6 +258,65 @@ def is_valid_qpp_quality_score(
         if math.isfinite(f_val) and f_val >= QPP_APM_ZERO_FINAL_FLOOR:
             return False
     return True
+
+
+def _parse_optional_float(raw_value: Any) -> float | None:
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    try:
+        parsed = float(raw_value)
+    except TypeError, ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def is_valid_qpp_quality_v41(
+    quality_score: Any,
+    attribution_type: str | None = None,
+    final_score: Any = None,
+    cost_score: Any = None,
+) -> bool:
+    """Return True when QPP quality_score is valid in [0, 100] excluding v4.1 admin non-submission zeros."""
+    if not is_valid_qpp_quality_score(quality_score, attribution_type, final_score):
+        return False
+    q_val = _parse_optional_float(quality_score)
+    if q_val is None or q_val > 0.0:
+        return q_val is not None
+    f_val = _parse_optional_float(final_score)
+    if f_val is not None and f_val == 0.0:
+        return False
+    attr_norm = str(attribution_type or "").strip().lower()
+    c_val = _parse_optional_float(cost_score)
+    if attr_norm == "individual" and c_val is not None and c_val > 0.0:
+        if f_val is not None and f_val < QPP_INDIVIDUAL_ZERO_FINAL_CEIL:
+            return False
+    return True
+
+
+def is_valid_qpp_cost_v41(cost_score: Any) -> bool:
+    """Return True when QPP cost_score is a valid positive CMS MIPS cost category score in (0, 100]."""
+    c_val = _parse_optional_float(cost_score)
+    return c_val is not None and 0.0 < c_val <= 100.0
+
+
+def qpp_sampling_var_v41(
+    attribution_type: str | None,
+    org_member_count: int | float | None,
+    *,
+    org_var_scale: float,
+    quality_score_spread: float | None = None,
+) -> float:
+    """Compute attribution- and organization-size-aware QPP sampling variance for v4.1."""
+    attr_norm = str(attribution_type or "").strip().lower()
+    if attr_norm == "individual":
+        base_var = QPP_VAR_INDIVIDUAL
+    else:
+        parsed_org = _parse_optional_float(org_member_count)
+        org_size = max(parsed_org if parsed_org is not None else 1.0, 1.0)
+        base_var = QPP_VAR_GROUP + float(org_var_scale) * math.log1p(org_size / QPP_ORG_SIZE_VAR_PIVOT)
+    parsed_spread = _parse_optional_float(quality_score_spread)
+    has_conflict = parsed_spread is not None and parsed_spread > QPP_CONFLICT_SPREAD_THRESHOLD
+    return base_var + (QPP_VAR_CONFLICT_ADD if has_conflict else 0.0)
 
 
 def logistic_score_from_rr(risk_ratio: float | None) -> float | None:
@@ -664,6 +766,11 @@ class QppScoringParams:
     measure_id: str = QPP_MEASURE_ID_V4
 
 
+QPP_SCORING_PARAMS_V41 = QppScoringParams(
+    sd_floor=QPP_SD_FLOOR,
+    var_group=QPP_VAR_GROUP,
+    measure_id=QPP_MEASURE_ID_V41,
+)
 QPP_SCORING_PARAMS_V4 = QppScoringParams(
     sd_floor=QPP_SD_FLOOR,
     var_group=QPP_VAR_GROUP,
@@ -674,6 +781,92 @@ QPP_SCORING_PARAMS_V3 = QppScoringParams(
     var_group=QPP_VAR_GROUP_V3,
     measure_id=QPP_MEASURE_ID_V3,
 )
+
+
+def compute_effectiveness_measure_v41(
+    observed_qpp: float | None,
+    attribution_type: str | None,
+    final_score: float | None,
+    quality_score_spread: float | None,
+    peer_distribution: QppPeerDistribution,
+    *,
+    cost_score: float | None = None,
+    org_member_count: int | None = None,
+    reporting_row_count: int | None = None,
+) -> dict[str, Any] | None:
+    """Compute v4.1 org-deduplicated QPP effectiveness measure with admin-zero exclusion and org-size variance."""
+    obs = _parse_optional_float(observed_qpp)
+    median = _parse_optional_float(peer_distribution.median)
+    if (
+        obs is None
+        or median is None
+        or not is_valid_qpp_quality_v41(obs, attribution_type, final_score, cost_score)
+        or peer_distribution.peer_n < peer_distribution.min_peer_n
+    ):
+        return None
+    parsed_iqr = _parse_optional_float(peer_distribution.iqr)
+    iqr = parsed_iqr if parsed_iqr is not None else 0.0
+    peer_sd = max(iqr / QPP_IQR_TO_SD, QPP_SD_FLOOR)
+    raw_log_rr = max(-QPP_LOG_CAP, min(QPP_LOG_CAP, ((median - obs) / peer_sd) * QPP_SCALE_LOG_PER_SD))
+    sampling_var = qpp_sampling_var_v41(
+        attribution_type,
+        org_member_count,
+        org_var_scale=QPP_ORG_SIZE_VAR_SCALE_QUAL,
+        quality_score_spread=quality_score_spread,
+    )
+    shrunk_log, post_var, reliability = empirical_bayes_shrink(
+        raw_log_rr,
+        sampling_var,
+        QPP_TAU_SQ,
+        peer_distribution.peer_n,
+    )
+    provider_evidence = float(reporting_row_count) if reporting_row_count and reporting_row_count > 0 else 1.0
+    return _measure_payload(
+        QPP_MEASURE_ID_V41,
+        "effectiveness",
+        _MeasureEstimate(obs, median, shrunk_log, post_var, reliability, provider_evidence, peer_distribution.peer_n),
+    )
+
+
+def compute_qpp_cost_measure_v41(
+    observed_cost_score: float | None,
+    attribution_type: str | None,
+    peer_distribution: QppPeerDistribution,
+    *,
+    org_member_count: int | None = None,
+    reporting_row_count: int | None = None,
+) -> dict[str, Any] | None:
+    """Compute v4.1 CMS MIPS cost_score measure (higher CMS cost score = lower cost = negative log_rr)."""
+    obs = _parse_optional_float(observed_cost_score)
+    median = _parse_optional_float(peer_distribution.median)
+    if (
+        obs is None
+        or median is None
+        or not is_valid_qpp_cost_v41(obs)
+        or peer_distribution.peer_n < peer_distribution.min_peer_n
+    ):
+        return None
+    parsed_iqr = _parse_optional_float(peer_distribution.iqr)
+    iqr = parsed_iqr if parsed_iqr is not None else 0.0
+    peer_sd = max(iqr / QPP_IQR_TO_SD, QPP_SD_FLOOR)
+    raw_log_rr = max(-QPP_LOG_CAP, min(QPP_LOG_CAP, ((median - obs) / peer_sd) * QPP_SCALE_LOG_PER_SD))
+    sampling_var = qpp_sampling_var_v41(
+        attribution_type,
+        org_member_count,
+        org_var_scale=QPP_ORG_SIZE_VAR_SCALE_COST,
+    )
+    shrunk_log, post_var, reliability = empirical_bayes_shrink(
+        raw_log_rr,
+        sampling_var,
+        QPP_TAU_SQ,
+        peer_distribution.peer_n,
+    )
+    provider_evidence = float(reporting_row_count) if reporting_row_count and reporting_row_count > 0 else 1.0
+    return _measure_payload(
+        COST_QPP_MEASURE_ID_V41,
+        "cost",
+        _MeasureEstimate(obs, median, shrunk_log, post_var, reliability, provider_evidence, peer_distribution.peer_n),
+    )
 
 
 def compute_effectiveness_measure_v3(
@@ -718,6 +911,13 @@ def compute_effectiveness_measure_v3(
     )
 
 
+def _is_v41_cost_pair(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
+    return {first.get("measure_id"), second.get("measure_id")} == {
+        COST_BENE_MEASURE_ID_V41,
+        COST_QPP_MEASURE_ID_V41,
+    }
+
+
 def _pair_measure_weights(
     domain: str,
     first: Mapping[str, Any],
@@ -725,12 +925,46 @@ def _pair_measure_weights(
 ) -> tuple[float, float]:
     if domain != "cost":
         return 0.5, 0.5
-    raw_w1 = COST_PROC_OE_WEIGHT if first.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
-    raw_w2 = COST_PROC_OE_WEIGHT if second.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
+    if _is_v41_cost_pair(first, second):
+        scale_1 = (
+            COST_BENE_PRIOR_SCALE_V41
+            if first.get("measure_id") == COST_BENE_MEASURE_ID_V41
+            else COST_QPP_PRIOR_SCALE_V41
+        )
+        scale_2 = (
+            COST_BENE_PRIOR_SCALE_V41
+            if second.get("measure_id") == COST_BENE_MEASURE_ID_V41
+            else COST_QPP_PRIOR_SCALE_V41
+        )
+        raw_w1 = scale_1 / max(float(first["log_variance"]), 1e-6)
+        raw_w2 = scale_2 / max(float(second["log_variance"]), 1e-6)
+    else:
+        raw_w1 = COST_PROC_OE_WEIGHT if first.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
+        raw_w2 = COST_PROC_OE_WEIGHT if second.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
     weight_sum = raw_w1 + raw_w2
     if weight_sum <= 0.0:
         return 0.5, 0.5
     return raw_w1 / weight_sum, raw_w2 / weight_sum
+
+
+def _combine_pair_domain_measures(
+    domain: str,
+    first: Mapping[str, Any],
+    second: Mapping[str, Any],
+) -> tuple[float, float, float]:
+    w1, w2 = _pair_measure_weights(domain, first, second)
+    log_rr = w1 * float(first["log_risk_ratio"]) + w2 * float(second["log_risk_ratio"])
+    var_1, var_2 = float(first["log_variance"]), float(second["log_variance"])
+    corr = (
+        (COST_INTRA_DOMAIN_CORR_V41 if _is_v41_cost_pair(first, second) else COST_INTRA_DOMAIN_CORR)
+        if domain == "cost"
+        else 0.0
+    )
+    log_var = (w1 * w1) * var_1 + (w2 * w2) * var_2 + 2.0 * w1 * w2 * corr * math.sqrt(var_1 * var_2)
+    reliability = w1 * float(first.get("shrinkage_reliability") or 0.0) + w2 * float(
+        second.get("shrinkage_reliability") or 0.0
+    )
+    return log_rr, log_var, reliability
 
 
 def aggregate_domain_v3(
@@ -749,28 +983,15 @@ def aggregate_domain_v3(
         return None
     if len(valid_measures) > 2:
         raise ValueError(f"Unsupported measure count ({len(valid_measures)}) for domain '{domain}'.")
-    sole_observed = None
-    sole_target = None
+    sole_observed, sole_target = None, None
     if len(valid_measures) == 1:
         sole = valid_measures[0]
-        log_rr = float(sole["log_risk_ratio"])
-        log_var = float(sole["log_variance"])
+        log_rr, log_var = float(sole["log_risk_ratio"]), float(sole["log_variance"])
         reliability = float(sole.get("shrinkage_reliability") or 0.0)
-        sole_observed = sole.get("observed")
-        sole_target = sole.get("target")
+        sole_observed, sole_target = sole.get("observed"), sole.get("target")
     else:
-        first, second = valid_measures[0], valid_measures[1]
-        w1, w2 = _pair_measure_weights(domain, first, second)
-        log_rr = w1 * float(first["log_risk_ratio"]) + w2 * float(second["log_risk_ratio"])
-        var_1 = float(first["log_variance"])
-        var_2 = float(second["log_variance"])
-        corr = COST_INTRA_DOMAIN_CORR if domain == "cost" else 0.0
-        log_var = (w1 * w1) * var_1 + (w2 * w2) * var_2 + 2.0 * w1 * w2 * corr * math.sqrt(var_1 * var_2)
-        reliability = w1 * float(first.get("shrinkage_reliability") or 0.0) + w2 * float(
-            second.get("shrinkage_reliability") or 0.0
-        )
-    se = math.sqrt(max(log_var, 1e-9))
-    rr = math.exp(log_rr)
+        log_rr, log_var, reliability = _combine_pair_domain_measures(domain, valid_measures[0], valid_measures[1])
+    se, rr = math.sqrt(max(log_var, 1e-9)), math.exp(log_rr)
     evidence_n = max(float(measure.get("evidence_n") or 0.0) for measure in valid_measures)
     domain_summary_map: dict[str, Any] = {
         "domain": domain,
