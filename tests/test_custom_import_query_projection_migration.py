@@ -99,6 +99,7 @@ _NAMED_GENERATION_REVISIONS = (
     "20261217150000_cms_care_compare_ratings_and_outcomes",
     "20261218010000_plan_cost_efficiency_generation",
     "20261219020000_provider_quality_v41_qpp_org_and_cost_targets",
+    "20261219120000_provider_quality_v50_episodes_and_affiliations",
 )
 
 
@@ -171,7 +172,7 @@ def test_projection_migration_extends_the_single_installed_head():
     script = ScriptDirectory.from_config(config)
     module = migration()
     assert module.down_revision == "20261013010000_registry_custom_history_events"
-    assert script.get_heads() == ["20261219020000_provider_quality_v41_qpp_org_and_cost_targets"]
+    assert script.get_heads() == ["20261219120000_provider_quality_v50_episodes_and_affiliations"]
     assert (
         script.get_revision("20261119090000_cms_npd_typed_release").down_revision
         == "20261116090000_profile_capacity_logical_names"

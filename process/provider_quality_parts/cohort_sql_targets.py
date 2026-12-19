@@ -677,9 +677,10 @@ def _provider_winsor_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
         qpp_org_unit_expr=_qpp_org_unit_expr(
             f"f.{ctx['feature_npi_col']}",
             qpp_attr_col,
-            qpp_org_col,
+            f"COALESCE(f.resolved_org_pac_id, {qpp_org_col})" if ctx.get("feature_has_v50_org_cols") else qpp_org_col,
             "q.reporting_org_count" if ctx.get("qpp_has_attribution_cols") else None,
             "q.reporting_row_count" if ctx.get("qpp_has_attribution_cols") else None,
+            aco_id_expr="f.resolved_aco_id" if ctx.get("feature_has_v50_org_cols") else None,
         ),
     )
     return (

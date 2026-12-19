@@ -230,7 +230,7 @@ def test_measure_kernels_enforce_deadbands_gates_and_uncertainty():
     assert ind_qpp["shrinkage_reliability"] > grp_qpp["shrinkage_reliability"] > conflict_qpp["shrinkage_reliability"]
 
 
-def test_aggregate_domain_rejects_more_than_two_measures():
+def test_aggregate_domain_rejects_more_than_four_measures():
     bene_cost = compute_bene_cost_v3(450.0, 80.0, 60, math.log(500.0), 0.15, 30)
     proc_cost = compute_procedure_cost_v3(0.90, 80.0, 0.80, 0.80, 60, 30)
     assert bene_cost is not None and proc_cost is not None
@@ -238,10 +238,12 @@ def test_aggregate_domain_rejects_more_than_two_measures():
     assert aggregate_domain_v3("cost", []) is None
     single_dom = aggregate_domain_v3("cost", [bene_cost])
     dual_dom = aggregate_domain_v3("cost", [bene_cost, proc_cost])
-    assert single_dom is not None and dual_dom is not None
+    quad_dom = aggregate_domain_v3("cost", [bene_cost, proc_cost, bene_cost, proc_cost])
+    assert single_dom is not None and dual_dom is not None and quad_dom is not None
     assert dual_dom["log_variance"] < max(bene_cost["log_variance"], proc_cost["log_variance"])
+    assert quad_dom["measure_count"] == 4
     with pytest.raises(ValueError, match="Unsupported measure count"):
-        aggregate_domain_v3("cost", [bene_cost, proc_cost, bene_cost])
+        aggregate_domain_v3("cost", [bene_cost, proc_cost, bene_cost, proc_cost, bene_cost])
 
 
 def test_confidence_fixes_single_bene_paradox_and_qpp_only_inversion():
@@ -513,6 +515,7 @@ async def test_observed_loader_supports_qpp_only_provider_without_claims_row():
                     "taxonomy_code": "207R00000X",
                 }
             ),
+            _StaticResult([]),
         ]
     )
     observed_map = await load_provider_quality_observed_v3(

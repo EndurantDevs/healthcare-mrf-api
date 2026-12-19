@@ -126,6 +126,8 @@ async def _insert_quality_rows(session, schema):
     statements = (
         f'INSERT INTO "{schema}".pricing_qpp_provider (npi,year) VALUES (1000000001,2026)',
         f"INSERT INTO \"{schema}\".pricing_svi_zcta (zcta,year) VALUES ('10001',2026)",
+        f'INSERT INTO "{schema}".pricing_cms_public_measure '
+        "(entity_type,entity_id,measure_cd,year) VALUES ('ec','1000000001','COST_EC_TPCC_1_overall',2026)",
         f'INSERT INTO "{schema}".pricing_provider_quality_measure '
         "(npi,year,benchmark_mode,measure_id,domain) VALUES (1000000001,2026,'national','cost','cost')",
         f'INSERT INTO "{schema}".pricing_provider_quality_domain '
@@ -137,6 +139,10 @@ async def _insert_quality_rows(session, schema):
         f'INSERT INTO "{schema}".pricing_provider_quality_peer_target '
         "(year,benchmark_mode,geography_scope,geography_value,cohort_level,specialty_key,taxonomy_code,"
         "procedure_bucket) VALUES (2026,'national','country','US','all','all','all','all')",
+        f'INSERT INTO "{schema}".pricing_provider_episode_profile '
+        "(npi,year,episode_key,attribution_scope) VALUES (1000000001,2026,'knee_arthroplasty','individual')",
+        f'INSERT INTO "{schema}".pricing_provider_facility_affiliation '
+        "(npi,year,medicare_ccn,facility_type,affiliation_rank) VALUES (1000000001,2026,'140001','hospital',1)",
     )
     for statement in statements:
         await session.execute(text(statement))
@@ -180,7 +186,7 @@ async def _quality_database(monkeypatch, schema, *additional_schemas):
 
 @pytest.mark.asyncio
 async def test_quality_publish_generation_rolls_back_with_all_table_swaps(monkeypatch):
-    """Generation publication and all eight table swaps share one transaction."""
+    """Generation publication and all eleven table swaps share one transaction."""
 
     schema = "quality_publish_" + uuid4().hex
     async with _quality_database(monkeypatch, schema) as sessions:
@@ -340,7 +346,7 @@ async def _restore_and_validate_quality_archive(sessions, prepared, dataset_id, 
             .scalars()
             .all()
         )
-        assert len(indexes) == 39
+        assert len(indexes) == 47
         assert not any(index_name.endswith("_idx_primary") for index_name in indexes)
         assert len(indexes) == len(set(indexes))
         assert all(len(index_name) <= 63 for index_name in indexes)
@@ -417,7 +423,7 @@ async def _assert_quality_activation_cycle(sessions, schema, prepared, restored)
         transaction = await session.begin()
         await _activate_quality(session, restored, prepared.manifest, incumbent, owner_oid, receipt, source_generation)
         assert (
-            len(await _relation_oids(session, schema, generation.RELATION_NAMES_BY_IMPORTER["provider-quality"])) == 8
+            len(await _relation_oids(session, schema, generation.RELATION_NAMES_BY_IMPORTER["provider-quality"])) == 11
         )
         await transaction.rollback()
     async with sessions() as session, session.begin():
@@ -426,7 +432,7 @@ async def _assert_quality_activation_cycle(sessions, schema, prepared, restored)
         ) == tuple(relation_oid for _name, relation_oid in incumbent.relation_oids)
         await _activate_quality(session, restored, prepared.manifest, incumbent, owner_oid, receipt, source_generation)
         assert (
-            len(await _relation_oids(session, schema, generation.RELATION_NAMES_BY_IMPORTER["provider-quality"])) == 8
+            len(await _relation_oids(session, schema, generation.RELATION_NAMES_BY_IMPORTER["provider-quality"])) == 11
         )
 
 

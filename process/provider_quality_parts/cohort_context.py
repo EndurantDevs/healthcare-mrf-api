@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable
 
 from db.models import (
+    CMSCareCompareFacility,
     DoctorClinicianAddress,
     EntityAddressUnified,
     GeoZipLookup,
@@ -20,6 +21,7 @@ from db.models import (
     ProviderEnrichmentSummary,
 )
 from db.models.provider_profile import CMSDoctorGroupSite
+from process.provider_quality_parts.cohort_sql_v50 import provider_quality_v50_signals_table
 from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_BENCHMARK_MODE,
     PROVIDER_QUALITY_MODEL_VERSION,
@@ -41,6 +43,7 @@ from process.provider_quality_parts.table_helpers import (
     _table_columns,
     _zip_ring_table_name,
 )
+from process.provider_quality_parts.v50_ingest import _provider_quality_facility_affil_raw_table
 
 
 async def _build_cohort_materialization_context(
@@ -59,12 +62,26 @@ async def _build_cohort_materialization_context(
     feature_table = classes["PricingProviderQualityFeature"].__tablename__
     lsh_table = classes["PricingProviderQualityProcedureLSH"].__tablename__
     peer_target_table = classes["PricingProviderQualityPeerTarget"].__tablename__
+    cms_public_measure_cls = classes.get("PricingCmsPublicMeasure")
+    episode_profile_cls = classes.get("PricingProviderEpisodeProfile")
+    facility_affiliation_cls = classes.get("PricingProviderFacilityAffiliation")
+    cms_public_measure_table = cms_public_measure_cls.__tablename__ if cms_public_measure_cls is not None else None
+    episode_profile_table = episode_profile_cls.__tablename__ if episode_profile_cls is not None else None
+    facility_affiliation_table = (
+        facility_affiliation_cls.__tablename__ if facility_affiliation_cls is not None else None
+    )
+    v50_signals_table = provider_quality_v50_signals_table(classes)
     rx_table = PricingProviderPrescription.__tablename__
     rx_agg_table = qpp_table.replace("pricing_qpp_provider_", "pricing_provider_quality_rx_agg_", 1)
+    facility_affil_raw_table = _provider_quality_facility_affil_raw_table(classes)
 
     rx_table_exists = await table_exists(schema, rx_table)
     rx_agg_table_exists = await table_exists(schema, rx_agg_table)
+    v50_signals_table_exists = await table_exists(schema, v50_signals_table)
+    facility_affil_raw_table_exists = await table_exists(schema, facility_affil_raw_table)
     npi_table_exists = await table_exists(schema, NPIData.__tablename__)
+    npi_columns = await table_columns(schema, NPIData.__tablename__) if npi_table_exists else set()
+    care_compare_facility_exists = await table_exists(schema, CMSCareCompareFacility.__tablename__)
     taxonomy_table_exists = await table_exists(schema, NPIDataTaxonomy.__tablename__)
     nucc_table_exists = await table_exists(schema, NUCCTaxonomy.__tablename__)
     provider_enrichment_exists = await table_exists(schema, ProviderEnrichmentSummary.__tablename__)
@@ -175,6 +192,11 @@ async def _build_cohort_materialization_context(
             ("bene_avg_risk_score", "f.bene_avg_risk_score"),
             ("facility_service_share", "f.facility_service_share"),
             ("dual_eligible_share", "f.dual_eligible_share"),
+            ("is_prior_year_carry_forward", "f.is_prior_year_carry_forward"),
+            ("resolved_org_pac_id", "f.resolved_org_pac_id"),
+            ("resolved_aco_id", "f.resolved_aco_id"),
+            ("resolved_org_member_count", "f.resolved_org_member_count"),
+            ("org_link_source", "f.org_link_source"),
             ("source", "f.source"),
             ("updated_at", "f.updated_at"),
         ),
@@ -355,6 +377,8 @@ async def _build_cohort_materialization_context(
             ("log_variance", "s.log_variance::float8"),
             ("shrinkage_reliability", "s.shrinkage_reliability::float8"),
             ("measure_peer_n", "ROUND(s.measure_peer_n)::int"),
+            ("attribution_scope", "s.attribution_scope::varchar(32)"),
+            ("raw_cms_rate", "s.raw_cms_rate::float8"),
         ),
     )
     measure_insert_columns = [
@@ -635,6 +659,14 @@ async def _build_cohort_materialization_context(
         "feature_table": feature_table,
         "lsh_table": lsh_table,
         "peer_target_table": peer_target_table,
+        "cms_public_measure_table": cms_public_measure_table,
+        "episode_profile_table": episode_profile_table,
+        "facility_affiliation_table": facility_affiliation_table,
+        "v50_signals_table": v50_signals_table,
+        "v50_signals_table_exists": v50_signals_table_exists,
+        "facility_affil_raw_table": facility_affil_raw_table,
+        "facility_affil_raw_table_exists": facility_affil_raw_table_exists,
+        "care_compare_facility_exists": care_compare_facility_exists,
         "zip_ring_table": _zip_ring_table_name(peer_target_table),
         "rx_agg_table": rx_agg_table,
         "rx_table": rx_table,
@@ -676,6 +708,16 @@ async def _build_cohort_materialization_context(
         "feature_has_v3_cols": "cost_med_per_bene" in feature_columns,
         "feature_has_v31_cost_day": "cost_allowed_per_day" in feature_columns,
         "feature_has_v41_cost_bene": "cost_effective_bene_n" in feature_columns,
+        "feature_has_carry_forward_col": "is_prior_year_carry_forward" in feature_columns,
+        "feature_has_v50_org_cols": {
+            "resolved_org_pac_id",
+            "resolved_aco_id",
+            "resolved_org_member_count",
+            "org_link_source",
+        }.issubset(feature_columns),
+        "measure_has_v50_cols": {"attribution_scope", "raw_cms_rate"}.issubset(measure_columns),
+        "npi_table_has_deactivation_date": "npi_deactivation_date" in npi_columns,
+        "npi_table_has_reactivation_date": "npi_reactivation_date" in npi_columns,
         "qpp_has_attribution_cols": "attribution_type" in qpp_stage_columns,
         "qpp_has_org_cols": {"org_pac_id", "org_member_count"}.issubset(qpp_stage_columns),
         "dac_group_site_exists": dac_group_site_exists,

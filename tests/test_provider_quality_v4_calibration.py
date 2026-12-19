@@ -170,10 +170,10 @@ def test_leave_one_out_log_sd_bounds_and_unclamped_variance():
     loo_n_small, _, sd_small = leave_one_out_log_sd(1, 5.0, 25.0, False, None, COST_BENE_DEFAULT_SD_V4)
     assert loo_n_small == 1 and sd_small == pytest.approx(COST_BENE_DEFAULT_SD_V4, abs=1e-12)
 
-    assert _validated_build_model_version("v4.1") == "v4.1"
-    assert _validated_build_model_version("v4.1.1") == "v4.1.1"
-    for invalid_ver in ("v3.1", "v4.0", "v4.0'; DROP TABLE x;--", "v4.1a", "V4.1"):
-        with pytest.raises(ValueError, match="v4.1"):
+    assert _validated_build_model_version("v5.0") == "v5.0"
+    assert _validated_build_model_version("v5.0.1") == "v5.0.1"
+    for invalid_ver in ("v3.1", "v4.0", "v4.1", "v5.0'; DROP TABLE x;--", "v5.0a", "V5.0"):
+        with pytest.raises(ValueError, match="v5.0"):
             _validated_build_model_version(invalid_ver)
 
 

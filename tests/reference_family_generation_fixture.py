@@ -66,6 +66,12 @@ async def install_named_generation(connection, schema: str) -> None:
         migration.upgrade()
 
     await connection.run_sync(apply)
+    pq_v50_path = _MIGRATION_PATH.with_name("20261219120000_provider_quality_v50_episodes_and_affiliations.py")
+    pq_v50_spec = importlib.util.spec_from_file_location("pq_v50_named_generation_fixture_migration", pq_v50_path)
+    assert pq_v50_spec is not None and pq_v50_spec.loader is not None
+    pq_v50_migration = importlib.util.module_from_spec(pq_v50_spec)
+    pq_v50_spec.loader.exec_module(pq_v50_migration)
+    await connection.execute(text(pq_v50_migration._upgrade_generation_shape_sql(schema)))
 
 
 async def install_source_generation_guards_from_dsn(dsn: str, schema: str) -> None:

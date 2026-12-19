@@ -139,7 +139,9 @@ class _PublishDatabase:
 def _publish_classes():
     live_classes = []
     stage_classes_by_name = {}
-    for ordinal, name in enumerate(("Qpp", "Svi", "Measure", "Domain", "Score", "Feature")):
+    for ordinal, name in enumerate(
+        ("Qpp", "Svi", "CmsPublic", "Measure", "Domain", "Score", "Episode", "Affiliation", "Feature")
+    ):
         live_class = type(
             f"Live{name}",
             (),
@@ -386,9 +388,12 @@ def _patch_publish_models(monkeypatch, live_classes):
     model_names = (
         "PricingQppProvider",
         "PricingSviZcta",
+        "PricingCmsPublicMeasure",
         "PricingProviderQualityMeasure",
         "PricingProviderQualityDomain",
         "PricingProviderQualityScore",
+        "PricingProviderEpisodeProfile",
+        "PricingProviderFacilityAffiliation",
     )
     for model_name, live_class in zip(
         model_names,
@@ -469,7 +474,7 @@ async def test_publish_renames_all_tables_and_indexes(monkeypatch) -> None:
     assert "ALTER INDEX IF EXISTS mrf.stage_0_idx_primary" in statements
     assert "archived_live_0_npi" in statements
     assert "live_0_year_idx" in statements
-    assert (f"ALTER INDEX IF EXISTS mrf.{staged_feature_primary} RENAME TO live_5_idx_primary") in statements
+    assert (f"ALTER INDEX IF EXISTS mrf.{staged_feature_primary} RENAME TO live_8_idx_primary") in statements
     assert (f"ALTER INDEX IF EXISTS mrf.{staged_feature_index} RENAME TO quality_feature_lookup_idx") in statements
     mark.assert_awaited_once_with("mrf", database.status, "pricing_provider_quality_feature")
     assert statements.endswith("MARK TAXONOMY INPUT CHANGE IN mrf")

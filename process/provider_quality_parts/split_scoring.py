@@ -5,18 +5,22 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from process.provider_quality_parts.scoring_math import (
     ESTIMATED_CONFIDENCE_CAP,
+    GROUP_CLINICAL_CONFIDENCE_CAP_V50,
     LOW_TIER_RR_MIN,
     MIN_TIER_CONFIDENCE,
+    MODEL_VERSION_UNSUPPORTED,
     Z_90,
     compute_confidence_v3,
     confidence_band_from_score,
     cost_level_from_rr,
     evaluate_tier_v3,
     is_low_qpp_high_tier_vetoed,
+    is_supported_model_version,
     is_v4_model_version,
     is_v41_model_version,
     logistic_score_from_rr,
@@ -27,7 +31,8 @@ from process.provider_quality_parts.scoring_math import (
 SPLIT_MODEL_VERSION_V3 = "v3.2"
 SPLIT_MODEL_VERSION_V4 = "v4.0"
 SPLIT_MODEL_VERSION_V41 = "v4.1"
-SPLIT_MODEL_VERSION = SPLIT_MODEL_VERSION_V41
+SPLIT_MODEL_VERSION_V50 = "v5.0"
+SPLIT_MODEL_VERSION = SPLIT_MODEL_VERSION_V50
 
 MEDICARE_COST_BENCHMARK_METHOD_V3 = "medicare_cost_domain"
 MEDICARE_COST_BENCHMARK_METHOD_V4 = "medicare_peer_standardized_cost"
@@ -51,11 +56,15 @@ def split_version_for_model_version(model_version: Any) -> str:
     if model_version is None or not str(model_version).strip():
         return SPLIT_MODEL_VERSION
     kernel = resolve_scoring_kernel(model_version)
+    if kernel == "v5.0":
+        return SPLIT_MODEL_VERSION_V50
     if kernel == "v4.1":
         return SPLIT_MODEL_VERSION_V41
     if kernel == "v4.0":
         return SPLIT_MODEL_VERSION_V4
-    return SPLIT_MODEL_VERSION_V3
+    if kernel == "v3.1":
+        return SPLIT_MODEL_VERSION_V3
+    return MODEL_VERSION_UNSUPPORTED
 
 
 CARE_COMPARE_STAR_MIN = 1.0
@@ -212,6 +221,16 @@ def _is_utilization_safety_cap_triggered(
     return app_rr >= rr_min and app_ci90_low >= ci90_min and app_conf >= MIN_TIER_CONFIDENCE
 
 
+@dataclass(frozen=True)
+class ClinicalOutcomeOptions:
+    """Optional v5.0 clinical outcome overrides (basis, attribution scope, group fallback, veto flag)."""
+
+    basis_override: str | None = None
+    attribution_scope: str | None = None
+    group_clinical_measure: Mapping[str, Any] | None = None
+    allow_qpp_veto: bool = True
+
+
 def _clinician_v4_qpp_payload(
     eff_domain: Mapping[str, Any],
     approp_domain: Mapping[str, Any] | None,
@@ -221,7 +240,9 @@ def _clinician_v4_qpp_payload(
     qpp_target: Any,
     reasons: list[str],
     split_version: str,
+    options: ClinicalOutcomeOptions | None = None,
 ) -> dict[str, Any]:
+    opts = options or ClinicalOutcomeOptions()
     le = float(eff_domain["log_risk_ratio"])
     ve = max(float(eff_domain["log_variance"]), 1e-9)
     re_val = _domain_reliability(eff_domain)
@@ -229,7 +250,7 @@ def _clinician_v4_qpp_payload(
     rr = _safe_exp(le)
     ci90_low, ci90_high = _ci_bounds(le, se)
     conf = compute_confidence_v3(se, re_val, 1.0)
-    is_low_qpp_vetoed = is_low_qpp_high_tier_vetoed(qpp_observed, qpp_target)
+    is_low_qpp_vetoed = is_low_qpp_high_tier_vetoed(qpp_observed, qpp_target) if opts.allow_qpp_veto else False
     tier_info = evaluate_tier_v3(rr, ci90_low, ci90_high, conf, low_qpp_veto=is_low_qpp_vetoed)
     tier = tier_info["tier"] if conf >= MIN_TIER_CONFIDENCE else None
     is_borderline = bool(tier_info["borderline_status"])
@@ -240,10 +261,10 @@ def _clinician_v4_qpp_payload(
         is_borderline = True
         if "utilization_safety_cap" not in reasons:
             reasons.append("utilization_safety_cap")
-    return {
+    card_map: dict[str, Any] = {
         "model_version": split_version,
         "source": "clinician",
-        "basis": "effectiveness_only",
+        "basis": opts.basis_override or "effectiveness_only",
         "score_0_100": logistic_score_from_rr(rr),
         "tier": tier,
         "borderline_status": is_borderline,
@@ -258,6 +279,56 @@ def _clinician_v4_qpp_payload(
         "utilization_screen": utilization_screen,
         "reasons": reasons,
     }
+    if opts.attribution_scope is not None:
+        card_map["attribution_scope"] = opts.attribution_scope
+    return card_map
+
+
+def compute_group_clinical_outcomes_v50(
+    group_measure: Mapping[str, Any],
+    *,
+    utilization_screen: dict[str, Any] | None = None,
+    extra_reasons: Sequence[str] = (),
+    split_version: str = SPLIT_MODEL_VERSION_V50,
+) -> dict[str, Any]:
+    """Build v5.0 group-only clinical outcomes payload (strictly tier=None, confidence < 55.0)."""
+    reasons = [str(reason) for reason in extra_reasons if reason]
+    if "group_practice_clinical_outcomes_only" not in reasons:
+        reasons.append("group_practice_clinical_outcomes_only")
+    le = float(group_measure["log_risk_ratio"])
+    ve = max(float(group_measure["log_variance"]), 1e-9)
+    rel = _domain_reliability(group_measure)
+    se = math.sqrt(ve)
+    rr = _safe_exp(le)
+    ci90_low, ci90_high = _ci_bounds(le, se)
+    raw_conf = compute_confidence_v3(se, rel, 1.0)
+    capped_conf = round_half_up_2(min(raw_conf, GROUP_CLINICAL_CONFIDENCE_CAP_V50))
+    card_map: dict[str, Any] = {
+        "model_version": split_version,
+        "source": "clinician",
+        "basis": "group_clinical_outcomes",
+        "attribution_scope": "group_practice",
+        "score_0_100": logistic_score_from_rr(rr),
+        "tier": None,
+        "borderline_status": False,
+        "confidence_0_100": capped_conf,
+        "confidence_band": confidence_band_from_score(capped_conf),
+        "data_coverage_0_100": CLINICAL_COVERAGE_EFF_ONLY,
+        "risk_ratio_point": rr,
+        "ci_90": {"low": ci90_low, "high": ci90_high},
+        "low_qpp_veto": False,
+        "facility": None,
+        "facilities": [],
+        "utilization_screen": utilization_screen,
+        "reasons": reasons,
+    }
+    raw_rate = _finite_float(group_measure.get("raw_cms_rate"))
+    adj_rate = _finite_float(group_measure.get("observed"))
+    if raw_rate is not None:
+        card_map["raw_cms_rate"] = raw_rate
+    if adj_rate is not None:
+        card_map["adjusted_cms_rate"] = adj_rate
+    return card_map
 
 
 def _clinician_app_only_payload(
@@ -373,10 +444,28 @@ def _clinician_v4_clinical_quality(
     qpp_target: Any,
     reasons: list[str],
     split_version: str,
+    options: ClinicalOutcomeOptions | None = None,
 ) -> dict[str, Any]:
+    """Compute v4/v5 clinician Clinical Quality payload with strict group-outcomes isolation."""
+    opts = options or ClinicalOutcomeOptions()
     utilization_screen = format_utilization_screen(appropriateness_domain)
-    obs_num = _finite_float(qpp_observed)
-    tgt_num = _finite_float(qpp_target)
+    if eff_row is not None and opts.basis_override == "clinical_outcomes":
+        indiv_opts = ClinicalOutcomeOptions(
+            basis_override="clinical_outcomes",
+            attribution_scope=opts.attribution_scope or "individual",
+            allow_qpp_veto=False,
+        )
+        return _clinician_v4_qpp_payload(
+            eff_row,
+            app_row,
+            utilization_screen=utilization_screen,
+            qpp_observed=None,
+            qpp_target=None,
+            reasons=reasons,
+            split_version=split_version,
+            options=indiv_opts,
+        )
+    obs_num, tgt_num = _finite_float(qpp_observed), _finite_float(qpp_target)
     if eff_row is not None and (obs_num is None or tgt_num is None or tgt_num <= 0.0):
         eff_row = None
         missing_reason = "degenerate_qpp_target" if (tgt_num is not None and tgt_num <= 0.0) else "missing_qpp_target"
@@ -391,14 +480,20 @@ def _clinician_v4_clinical_quality(
             qpp_target=tgt_num,
             reasons=reasons,
             split_version=split_version,
+            options=opts,
+        )
+    if is_valid_domain_stats(opts.group_clinical_measure):
+        assert opts.group_clinical_measure is not None
+        return compute_group_clinical_outcomes_v50(
+            opts.group_clinical_measure,
+            utilization_screen=utilization_screen,
+            extra_reasons=reasons,
+            split_version=split_version,
         )
     if not reasons:
         reasons.append("no_qpp_clinical_quality_data")
     return unavailable_clinical_quality(
-        reasons=reasons,
-        utilization_screen=utilization_screen,
-        coverage_0_100=0.0,
-        split_version=split_version,
+        reasons=reasons, utilization_screen=utilization_screen, coverage_0_100=0.0, split_version=split_version
     )
 
 
@@ -410,9 +505,15 @@ def compute_clinician_clinical_quality(
     qpp_target: Any = None,
     extra_reasons: Sequence[str] = (),
     split_version: str = SPLIT_MODEL_VERSION,
+    options: ClinicalOutcomeOptions | None = None,
 ) -> dict[str, Any]:
-    """Compute independent clinician Clinical Quality (v4.0 pure QPP + safety cap, or v3.2 compat)."""
+    """Compute independent clinician Clinical Quality (v4/v5 QPP+outcomes or v3.2 compat; fail-closed on unknown)."""
+    opts = options or ClinicalOutcomeOptions()
     reasons = [str(reason) for reason in extra_reasons if reason]
+    if not is_supported_model_version(split_version):
+        if "unsupported_model_version" not in reasons:
+            reasons.append("unsupported_model_version")
+        return unavailable_clinical_quality(reasons=reasons, split_version=split_version)
     eff_row = effectiveness_domain if is_valid_domain_stats(effectiveness_domain) else None
     app_row = (
         appropriateness_domain
@@ -422,7 +523,7 @@ def compute_clinician_clinical_quality(
     eff_obs = qpp_observed if qpp_observed is not None else (eff_row.get("observed") if eff_row else None)
     eff_tgt = qpp_target if qpp_target is not None else (eff_row.get("target") if eff_row else None)
     tgt_num = _finite_float(eff_tgt)
-    if eff_row is not None and tgt_num is not None and tgt_num <= 0.0:
+    if eff_row is not None and opts.basis_override != "clinical_outcomes" and tgt_num is not None and tgt_num <= 0.0:
         eff_row = None
         if "degenerate_qpp_target" not in reasons:
             reasons.append("degenerate_qpp_target")
@@ -435,6 +536,7 @@ def compute_clinician_clinical_quality(
             qpp_target=eff_tgt,
             reasons=reasons,
             split_version=split_version,
+            options=opts,
         )
     if eff_row is not None:
         return _clinician_with_eff_payload(
@@ -859,6 +961,10 @@ def compute_medicare_cost_efficiency(
 ) -> dict[str, Any]:
     """Compute plan-agnostic Medicare Cost Efficiency from observed cost domain or cost peer estimate."""
     reasons = [str(reason) for reason in extra_reasons if reason]
+    if not is_supported_model_version(split_version):
+        if "unsupported_model_version" not in reasons:
+            reasons.append("unsupported_model_version")
+        return unavailable_cost_efficiency(reasons=reasons, split_version=split_version)
     if is_valid_domain_stats(cost_domain):
         assert cost_domain is not None
         return _observed_medicare_cost_efficiency(cost_domain, reasons, split_version=split_version)

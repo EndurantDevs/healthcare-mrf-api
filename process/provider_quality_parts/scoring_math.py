@@ -13,6 +13,8 @@ from typing import Any
 MODEL_VERSION_V3 = "v3.1"
 MODEL_VERSION_V4 = "v4.0"
 MODEL_VERSION_V41 = "v4.1"
+MODEL_VERSION_V50 = "v5.0"
+MODEL_VERSION_UNSUPPORTED = "unsupported"
 _SEMVER_KERNEL_RE = re.compile(r"^v(\d+)\.(\d+)(?:\.\d+)?$")
 
 # Frozen v3.1 domain weights retained for rolling-deploy compatibility against v3.1 generations.
@@ -40,27 +42,43 @@ BASE_DOMAIN_WEIGHTS: dict[str, float] = {
 
 
 def resolve_scoring_kernel(model_version: Any) -> str:
-    """Resolve an explicit scoring kernel ('v3.1', 'v4.0', or 'v4.1') without prefix ambiguity."""
+    """Resolve an explicit scoring kernel ('v3.1', 'v4.0', 'v4.1', 'v5.0') or 'unsupported'."""
     cleaned = str(model_version or "").strip().lower()
+    if not cleaned:
+        return MODEL_VERSION_V3
     match = _SEMVER_KERNEL_RE.fullmatch(cleaned)
     if not match:
-        return MODEL_VERSION_V3
+        return MODEL_VERSION_UNSUPPORTED
     major, minor = int(match.group(1)), int(match.group(2))
-    if major == 4 and minor >= 1:
+    if major == 5 and minor == 0:
+        return MODEL_VERSION_V50
+    if major == 4 and minor == 1:
         return MODEL_VERSION_V41
-    if major == 4:
+    if major == 4 and minor == 0:
         return MODEL_VERSION_V4
-    return MODEL_VERSION_V3
+    if major in {2, 3}:
+        return MODEL_VERSION_V3
+    return MODEL_VERSION_UNSUPPORTED
+
+
+def is_supported_model_version(model_version: Any) -> bool:
+    """Return True when a model version maps to an explicitly supported scoring kernel."""
+    return resolve_scoring_kernel(model_version) != MODEL_VERSION_UNSUPPORTED
 
 
 def is_v4_model_version(model_version: Any) -> bool:
-    """Return True when a model version uses a v4.0+ scoring kernel (v4.0 or v4.1)."""
-    return resolve_scoring_kernel(model_version) in {MODEL_VERSION_V4, MODEL_VERSION_V41}
+    """Return True when a model version uses a v4.0+ scoring kernel (v4.0, v4.1, or v5.0)."""
+    return resolve_scoring_kernel(model_version) in {MODEL_VERSION_V4, MODEL_VERSION_V41, MODEL_VERSION_V50}
 
 
 def is_v41_model_version(model_version: Any) -> bool:
-    """Return True when a model version targets the v4.1+ scoring kernel."""
-    return resolve_scoring_kernel(model_version) == MODEL_VERSION_V41
+    """Return True when a model version targets the v4.1+ scoring kernel (v4.1 or v5.0)."""
+    return resolve_scoring_kernel(model_version) in {MODEL_VERSION_V41, MODEL_VERSION_V50}
+
+
+def is_v50_model_version(model_version: Any) -> bool:
+    """Return True when a model version targets the v5.0 scoring kernel."""
+    return resolve_scoring_kernel(model_version) == MODEL_VERSION_V50
 
 
 # Logistic score and z-quantiles.
@@ -106,10 +124,30 @@ COST_BENE_DEFAULT_SD_V4 = math.sqrt(COST_BENE_DEFAULT_TAU_SQ)
 COST_BENE_TAU_SQ_V4 = COST_SCALE_LOG_PER_SD * COST_SCALE_LOG_PER_SD
 COST_BENE_MEASURE_ID_V4 = "cost_med_per_bene_v4"
 COST_BENE_MEASURE_ID_V41 = "cost_med_per_bene_v41"
+COST_BENE_MEASURE_ID_V50 = "cost_med_per_bene_v50"
 COST_QPP_MEASURE_ID_V41 = "cost_qpp_score_v41"
+COST_QPP_MEASURE_ID_V50 = "cost_qpp_score_v50"
+COST_ADMIN_EC_MEASURE_ID_V50 = "cost_admin_ec_v50"
+COST_ADMIN_GRP_MEASURE_ID_V50 = "cost_admin_grp_v50"
 COST_BENE_PRIOR_SCALE_V41 = 0.65
 COST_QPP_PRIOR_SCALE_V41 = 0.35
+COST_BENE_PRIOR_SCALE_V50 = 0.65
+COST_ADMIN_EC_PRIOR_SCALE_V50 = 0.50
+COST_ADMIN_GRP_PRIOR_SCALE_V50 = 0.30
+COST_QPP_PRIOR_SCALE_V50_WITH_ADMIN = 0.15
+COST_QPP_PRIOR_SCALE_V50_ALONE = 0.35
 COST_INTRA_DOMAIN_CORR_V41 = 0.35
+COST_INTRA_DOMAIN_CORR_V50 = 0.35
+ADMIN_MEASURE_Z_CAP_V50 = 3.5
+ADMIN_MEASURE_MIN_UNITS_V50 = 20
+ADMIN_VAR_BASE_INDIV_V50 = 0.008
+ADMIN_VAR_COUNT_NUM_V50 = 0.35
+ADMIN_VAR_COUNT_FLOOR_V50 = 15.0
+ADMIN_VAR_GROUP_BASE_ADD_V50 = 0.015
+ADMIN_VAR_GROUP_ORG_SCALE_V50 = 0.025
+ADMIN_EC_COMPOSITE_VAR_FLOOR_V50 = 0.008
+ADMIN_GRP_COMPOSITE_VAR_FLOOR_V50 = 0.015
+GROUP_CLINICAL_CONFIDENCE_CAP_V50 = 54.99
 COST_POOL_PRIOR_WEIGHT = 0.50
 COST_POOL_PANEL_OVERLAP_WEIGHT = 0.35
 COST_POOL_CARRYFORWARD_MAX_BENES = 25.0
@@ -173,6 +211,9 @@ QPP_ORG_SIZE_VAR_PIVOT = 25.0
 QPP_MEASURE_ID_V3 = "qpp_quality_score_v3"
 QPP_MEASURE_ID_V4 = "qpp_quality_score_v4"
 QPP_MEASURE_ID_V41 = "qpp_quality_score_v41"
+QPP_MEASURE_ID_V50 = "qpp_quality_score_v50"
+CLIN_EC_480_MEASURE_ID_V50 = "clin_ec_480_v50"
+CLIN_GRP_ADMIN_MEASURE_ID_V50 = "clin_grp_admin_v50"
 
 LOO_TAU_SQ_MIN = 0.01
 LOO_TAU_SQ_MAX = 0.36
@@ -911,6 +952,18 @@ def compute_effectiveness_measure_v3(
     )
 
 
+_V50_COST_MEASURE_IDS = frozenset(
+    {
+        COST_BENE_MEASURE_ID_V50,
+        COST_ADMIN_EC_MEASURE_ID_V50,
+        COST_ADMIN_GRP_MEASURE_ID_V50,
+        COST_QPP_MEASURE_ID_V50,
+    }
+)
+_ADMIN_COST_MEASURE_IDS_V50 = frozenset({COST_ADMIN_EC_MEASURE_ID_V50, COST_ADMIN_GRP_MEASURE_ID_V50})
+_QPP_EFF_MEASURE_IDS = frozenset({QPP_MEASURE_ID_V3, QPP_MEASURE_ID_V4, QPP_MEASURE_ID_V41, QPP_MEASURE_ID_V50})
+
+
 def _is_v41_cost_pair(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
     return {first.get("measure_id"), second.get("measure_id")} == {
         COST_BENE_MEASURE_ID_V41,
@@ -918,51 +971,61 @@ def _is_v41_cost_pair(first: Mapping[str, Any], second: Mapping[str, Any]) -> bo
     }
 
 
-def _pair_measure_weights(
-    domain: str,
-    first: Mapping[str, Any],
-    second: Mapping[str, Any],
-) -> tuple[float, float]:
-    if domain != "cost":
-        return 0.5, 0.5
-    if _is_v41_cost_pair(first, second):
-        scale_1 = (
-            COST_BENE_PRIOR_SCALE_V41
-            if first.get("measure_id") == COST_BENE_MEASURE_ID_V41
-            else COST_QPP_PRIOR_SCALE_V41
-        )
-        scale_2 = (
-            COST_BENE_PRIOR_SCALE_V41
-            if second.get("measure_id") == COST_BENE_MEASURE_ID_V41
-            else COST_QPP_PRIOR_SCALE_V41
-        )
-        raw_w1 = scale_1 / max(float(first["log_variance"]), 1e-6)
-        raw_w2 = scale_2 / max(float(second["log_variance"]), 1e-6)
-    else:
-        raw_w1 = COST_PROC_OE_WEIGHT if first.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
-        raw_w2 = COST_PROC_OE_WEIGHT if second.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
-    weight_sum = raw_w1 + raw_w2
-    if weight_sum <= 0.0:
-        return 0.5, 0.5
-    return raw_w1 / weight_sum, raw_w2 / weight_sum
+def _v50_cost_measure_raw_weight(measure: Mapping[str, Any], *, has_admin_cost: bool) -> float:
+    mid = measure.get("measure_id")
+    var = max(float(measure["log_variance"]), 1e-6)
+    if mid == COST_BENE_MEASURE_ID_V50:
+        return COST_BENE_PRIOR_SCALE_V50 / var
+    if mid == COST_ADMIN_EC_MEASURE_ID_V50:
+        return COST_ADMIN_EC_PRIOR_SCALE_V50 / var
+    if mid == COST_ADMIN_GRP_MEASURE_ID_V50:
+        return COST_ADMIN_GRP_PRIOR_SCALE_V50 / var
+    if mid == COST_QPP_MEASURE_ID_V50:
+        scale = COST_QPP_PRIOR_SCALE_V50_WITH_ADMIN if has_admin_cost else COST_QPP_PRIOR_SCALE_V50_ALONE
+        return scale / var
+    return COST_BENE_PRIOR_SCALE_V41 / var if mid == COST_BENE_MEASURE_ID_V41 else COST_QPP_PRIOR_SCALE_V41 / var
 
 
-def _combine_pair_domain_measures(
+def _combine_multi_domain_measures(
     domain: str,
-    first: Mapping[str, Any],
-    second: Mapping[str, Any],
+    measures: Sequence[Mapping[str, Any]],
 ) -> tuple[float, float, float]:
-    w1, w2 = _pair_measure_weights(domain, first, second)
-    log_rr = w1 * float(first["log_risk_ratio"]) + w2 * float(second["log_risk_ratio"])
-    var_1, var_2 = float(first["log_variance"]), float(second["log_variance"])
-    corr = (
-        (COST_INTRA_DOMAIN_CORR_V41 if _is_v41_cost_pair(first, second) else COST_INTRA_DOMAIN_CORR)
-        if domain == "cost"
-        else 0.0
+    measure_ids = {measure.get("measure_id") for measure in measures}
+    if domain == "cost":
+        is_v50 = any(mid in _V50_COST_MEASURE_IDS for mid in measure_ids)
+        is_v41 = (len(measures) == 2) and _is_v41_cost_pair(measures[0], measures[1])
+        has_admin = bool(measure_ids.intersection(_ADMIN_COST_MEASURE_IDS_V50))
+        if is_v50 or is_v41:
+            raw_weights = [_v50_cost_measure_raw_weight(measure, has_admin_cost=has_admin) for measure in measures]
+            corr = COST_INTRA_DOMAIN_CORR_V50
+        else:
+            raw_weights = [
+                COST_PROC_OE_WEIGHT if measure.get("measure_id") == "cost_proc_oe_v3" else COST_PER_DAY_WEIGHT
+                for measure in measures
+            ]
+            corr = COST_INTRA_DOMAIN_CORR
+    else:
+        raw_weights = [1.0 / max(float(measure["log_variance"]), 1e-6) for measure in measures]
+        corr = 0.0
+    weight_sum = sum(raw_weights)
+    norm_weights = (
+        [weight / weight_sum for weight in raw_weights] if weight_sum > 0.0 else [1.0 / len(measures)] * len(measures)
     )
-    log_var = (w1 * w1) * var_1 + (w2 * w2) * var_2 + 2.0 * w1 * w2 * corr * math.sqrt(var_1 * var_2)
-    reliability = w1 * float(first.get("shrinkage_reliability") or 0.0) + w2 * float(
-        second.get("shrinkage_reliability") or 0.0
+    log_rr = sum(
+        weight * float(measure["log_risk_ratio"]) for weight, measure in zip(norm_weights, measures, strict=True)
+    )
+    indep_var = sum(
+        (weight * weight) * float(measure["log_variance"])
+        for weight, measure in zip(norm_weights, measures, strict=True)
+    )
+    sum_w_sd = sum(
+        weight * math.sqrt(float(measure["log_variance"]))
+        for weight, measure in zip(norm_weights, measures, strict=True)
+    )
+    log_var = max((1.0 - corr) * indep_var + corr * (sum_w_sd * sum_w_sd), 1e-9)
+    reliability = sum(
+        weight * float(measure.get("shrinkage_reliability") or 0.0)
+        for weight, measure in zip(norm_weights, measures, strict=True)
     )
     return log_rr, log_var, reliability
 
@@ -971,7 +1034,7 @@ def aggregate_domain_v3(
     domain: str,
     measures: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any] | None:
-    """Aggregate 1 or 2 measures within a domain on the log-risk scale with weighted correlated variance."""
+    """Aggregate 1..4 measures within a domain on the log-risk scale with exact correlated variance."""
     valid_measures = [
         measure
         for measure in measures
@@ -981,7 +1044,7 @@ def aggregate_domain_v3(
     ]
     if not valid_measures:
         return None
-    if len(valid_measures) > 2:
+    if len(valid_measures) > 4:
         raise ValueError(f"Unsupported measure count ({len(valid_measures)}) for domain '{domain}'.")
     sole_observed, sole_target = None, None
     if len(valid_measures) == 1:
@@ -990,7 +1053,13 @@ def aggregate_domain_v3(
         reliability = float(sole.get("shrinkage_reliability") or 0.0)
         sole_observed, sole_target = sole.get("observed"), sole.get("target")
     else:
-        log_rr, log_var, reliability = _combine_pair_domain_measures(domain, valid_measures[0], valid_measures[1])
+        log_rr, log_var, reliability = _combine_multi_domain_measures(domain, valid_measures)
+        if domain == "effectiveness":
+            qpp_entry = next(
+                (measure for measure in valid_measures if measure.get("measure_id") in _QPP_EFF_MEASURE_IDS), None
+            )
+            if qpp_entry is not None:
+                sole_observed, sole_target = qpp_entry.get("observed"), qpp_entry.get("target")
     se, rr = math.sqrt(max(log_var, 1e-9)), math.exp(log_rr)
     evidence_n = max(float(measure.get("evidence_n") or 0.0) for measure in valid_measures)
     domain_summary_map: dict[str, Any] = {

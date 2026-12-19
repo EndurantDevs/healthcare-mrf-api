@@ -16,6 +16,7 @@ from api.provider_quality_scoring_v41 import (
     pooled_cost_bene_or_default,
     select_v41_domain_results,
 )
+from api.provider_quality_scoring_v50 import select_v50_domain_results
 from api.provider_quality_values import (
     empty_domain_payload,
     geography_priority_for_benchmark_mode,
@@ -43,6 +44,7 @@ from process.provider_quality_parts.scoring_math import (
     HCC_RISK_MAX,
     HCC_RISK_MIN,
     MODEL_VERSION_V41,
+    MODEL_VERSION_V50,
     QPP_CONFLICT_SPREAD_THRESHOLD,
     QPP_SCORING_PARAMS_V3,
     QPP_SCORING_PARAMS_V4,
@@ -57,18 +59,22 @@ from process.provider_quality_parts.scoring_math import (
     compute_procedure_cost_v3,
     cost_level_from_rr,
     estimated_confidence_v3,
+    is_supported_model_version,
     is_v4_model_version,
     is_v41_model_version,
+    is_v50_model_version,
     leave_one_out_log_sd,
     leave_one_out_log_stats,
     leave_one_out_qpp_quantiles,
     logistic_score_from_rr,
 )
 from process.provider_quality_parts.split_scoring import (
+    ClinicalOutcomeOptions,
     compute_clinician_clinical_quality,
     compute_medicare_cost_efficiency,
     split_version_for_model_version,
     unavailable_clinical_quality,
+    unavailable_cost_efficiency,
 )
 
 
@@ -554,6 +560,8 @@ def _resolve_cov_cost_approp(winner_by_domain: dict[str, dict[str, Any] | None])
     if _cohort_key(cost_winner) != _cohort_key(approp_winner):
         return DEFAULT_COST_APPROP_CORR
     raw_cov = _to_float((cost_winner.get("payload_lower") or {}).get("cov_cost_approp"))
+    if raw_cov is None:
+        raw_cov = _to_float((approp_winner.get("payload_lower") or {}).get("cov_cost_approp"))
     return raw_cov if raw_cov is not None else DEFAULT_COST_APPROP_CORR
 
 
@@ -597,6 +605,7 @@ def _combined_score_map(
     combined_by_field: dict[str, Any],
     *,
     model_version: str = MODEL_VERSION_V41,
+    has_qpp_override: bool | None = None,
 ) -> dict[str, Any]:
     return {
         "model_version": model_version,
@@ -624,7 +633,7 @@ def _combined_score_map(
         "provider_class": observed_by_field.get("provider_class"),
         "location_source": observed_by_field.get("location_source"),
         "has_claims": combined_by_field["has_claims"],
-        "has_qpp": combined_by_field["has_qpp"],
+        "has_qpp": combined_by_field["has_qpp"] if has_qpp_override is None else has_qpp_override,
         "has_rx": (_to_float(observed_by_field.get("total_rx_claims")) or 0.0) > 0.0,
         "has_enrollment": observed_by_field.get("has_enrollment"),
         "has_medicare_claims": observed_by_field.get("has_medicare_claims"),
@@ -638,14 +647,15 @@ def _resolve_live_clinical_effectiveness(
     *,
     use_v4: bool = True,
     use_v41: bool = False,
-) -> tuple[dict[str, Any] | None, list[str]]:
-    """Resolve clinical effectiveness domain while rejecting missing/nonpositive peer targets."""
+    ec_480_measure: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, list[str], bool]:
+    """Resolve clinical effectiveness domain while rejecting nonpositive QPP targets and retaining EC 480."""
     eff_domain = domain_by_name.get("effectiveness")
     if eff_domain is None:
-        return None, []
+        return None, [], False
     obs_val, tgt = _to_float(eff_domain.get("observed")), _to_float(eff_domain.get("target"))
     if obs_val is not None and tgt is not None and tgt > 0.0:
-        return eff_domain, []
+        return eff_domain, [], False
     for candidate in candidates:
         is_member = _is_candidate_self_member(observed_by_field, candidate)
         measure = (
@@ -657,18 +667,135 @@ def _resolve_live_clinical_effectiveness(
             continue
         fb_obs, fb_tgt = _to_float(measure.get("observed")), _to_float(measure.get("target"))
         if fb_obs is not None and fb_tgt is not None and fb_tgt > 0.0:
-            return aggregate_domain_v3("effectiveness", [measure]), ["degenerate_qpp_target_fallback"]
-    return None, ["degenerate_qpp_target"]
+            eff_measures = [measure, ec_480_measure] if ec_480_measure is not None else [measure]
+            return aggregate_domain_v3("effectiveness", eff_measures), ["degenerate_qpp_target_fallback"], False
+    if ec_480_measure is not None:
+        return aggregate_domain_v3("effectiveness", [ec_480_measure]), ["degenerate_qpp_target"], True
+    return None, ["degenerate_qpp_target"], False
+
+
+def _score_live_unsupported_version(
+    request: LiveScoreRequest,
+    obs: dict[str, Any],
+    active_model_version: str,
+    split_version: str,
+) -> dict[str, Any]:
+    empty_domains_map = {name: empty_domain_payload() for name in ("appropriateness", "effectiveness", "cost")}
+    cohort_context = request.build_candidate_context(
+        request.candidates[0] if request.candidates else None,
+        request.specialty_key,
+        request.taxonomy_code,
+        request.procedure_match_threshold,
+    )["cohort_context"]
+    score_by_field = _unavailable_score_map(request.benchmark_mode, obs, model_version=active_model_version)
+    score_by_field["unavailable_reasons"] = ["unsupported_model_version"]
+    mode_payload = request.build_mode_payload(score_by_field, empty_domains_map, cohort_context=cohort_context)
+    mode_payload["clinical_quality"] = unavailable_clinical_quality(
+        reasons=["unsupported_model_version"], split_version=split_version
+    )
+    mode_payload["cost_efficiency"] = unavailable_cost_efficiency(
+        reasons=["unsupported_model_version"], split_version=split_version
+    )
+    return mode_payload
+
+
+def _compute_live_clinical_quality(
+    request: LiveScoreRequest,
+    obs: dict[str, Any],
+    domain_by_name: dict[str, dict[str, Any] | None],
+    *,
+    split_version: str,
+    use_v4: bool,
+    use_v41: bool,
+    v50_clin_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if v50_clin_meta is not None and not v50_clin_meta.get("has_qpp") and v50_clin_meta.get("has_clin_ec_480"):
+        return compute_clinician_clinical_quality(
+            domain_by_name.get("effectiveness"),
+            domain_by_name.get("appropriateness"),
+            split_version=split_version,
+            options=ClinicalOutcomeOptions(
+                basis_override="clinical_outcomes",
+                attribution_scope="individual",
+                allow_qpp_veto=False,
+            ),
+        )
+    ec_480_measure = v50_clin_meta.get("ec_480_measure") if v50_clin_meta else None
+    clinical_eff, clinical_reasons, ec480_only_fallback = _resolve_live_clinical_effectiveness(
+        obs,
+        request.candidates,
+        domain_by_name,
+        use_v4=use_v4,
+        use_v41=use_v41,
+        ec_480_measure=ec_480_measure,
+    )
+    if ec480_only_fallback:
+        return compute_clinician_clinical_quality(
+            clinical_eff,
+            domain_by_name.get("appropriateness"),
+            extra_reasons=clinical_reasons,
+            split_version=split_version,
+            options=ClinicalOutcomeOptions(
+                basis_override="clinical_outcomes",
+                attribution_scope="individual",
+                allow_qpp_veto=False,
+            ),
+        )
+    v50_opts = (
+        ClinicalOutcomeOptions(
+            attribution_scope=v50_clin_meta.get("attribution_scope"),
+            group_clinical_measure=v50_clin_meta.get("group_clinical_measure"),
+        )
+        if v50_clin_meta
+        else None
+    )
+    return compute_clinician_clinical_quality(
+        clinical_eff,
+        domain_by_name.get("appropriateness"),
+        extra_reasons=clinical_reasons,
+        split_version=split_version,
+        options=v50_opts,
+    )
+
+
+def _build_live_score_map(
+    request: LiveScoreRequest,
+    obs: dict[str, Any],
+    combined: dict[str, Any] | None,
+    *,
+    active_model_version: str,
+    v50_clin_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if combined is None:
+        return _unavailable_score_map(request.benchmark_mode, obs, model_version=active_model_version)
+    has_qpp_override = None if v50_clin_meta is None else bool(v50_clin_meta.get("has_qpp"))
+    return _combined_score_map(
+        request.benchmark_mode, obs, combined, model_version=active_model_version, has_qpp_override=has_qpp_override
+    )
 
 
 def score_live_candidates_v3(request: LiveScoreRequest) -> dict[str, Any]:
-    """Compute a live quality mode payload with full-kernel v4.1 / v4.0 / v3.1 generation isolation."""
+    """Compute a live quality mode payload with full-kernel v5.0 / v4.1 / v4.0 / v3.1 isolation."""
     obs, active_model_version = request.observed_by_field, _resolve_live_model_version(request)
-    use_v4, use_v41 = is_v4_model_version(active_model_version), is_v41_model_version(active_model_version)
     split_version = split_version_for_model_version(active_model_version)
-    domain_by_name, winner_by_domain = _select_independent_domain_results(
-        obs, request.candidates, use_v4=use_v4, use_v41=use_v41
-    )
+    if not is_supported_model_version(active_model_version):
+        return _score_live_unsupported_version(request, obs, active_model_version, split_version)
+
+    use_v4 = is_v4_model_version(active_model_version)
+    use_v41 = is_v41_model_version(active_model_version)
+    v50_clin_meta: dict[str, Any] | None = None
+    if is_v50_model_version(active_model_version):
+        domain_by_name, winner_by_domain, v50_clin_meta = select_v50_domain_results(
+            obs,
+            request.candidates,
+            is_member_fn=_is_candidate_self_member,
+            min_peer_fn=_candidate_min_peer_n,
+            approp_fn=_evaluate_approp_for_candidate,
+        )
+    else:
+        domain_by_name, winner_by_domain = _select_independent_domain_results(
+            obs, request.candidates, use_v4=use_v4, use_v41=use_v41
+        )
     primary_winner = (
         winner_by_domain.get("cost")
         or winner_by_domain.get("appropriateness")
@@ -678,28 +805,27 @@ def score_live_candidates_v3(request: LiveScoreRequest) -> dict[str, Any]:
     cohort_context = request.build_candidate_context(
         primary_winner, request.specialty_key, request.taxonomy_code, request.procedure_match_threshold
     )["cohort_context"]
-    cov_ca = _resolve_cov_cost_approp(winner_by_domain)
-    domain_weights = BASE_DOMAIN_WEIGHTS if use_v4 else BASE_DOMAIN_WEIGHTS_V3
-    combined = combine_domains_v3(domain_by_name, cov_cost_approp=cov_ca, domain_weights=domain_weights)
-    clinical_eff, clinical_reasons = _resolve_live_clinical_effectiveness(
-        obs, request.candidates, domain_by_name, use_v4=use_v4, use_v41=use_v41
+    combined = combine_domains_v3(
+        domain_by_name,
+        cov_cost_approp=_resolve_cov_cost_approp(winner_by_domain),
+        low_qpp_veto=False if (v50_clin_meta is not None and not v50_clin_meta.get("has_qpp")) else None,
+        domain_weights=BASE_DOMAIN_WEIGHTS if use_v4 else BASE_DOMAIN_WEIGHTS_V3,
     )
-    clinical_quality = compute_clinician_clinical_quality(
-        clinical_eff,
-        domain_by_name.get("appropriateness"),
-        extra_reasons=clinical_reasons,
+    clinical_quality = _compute_live_clinical_quality(
+        request,
+        obs,
+        domain_by_name,
         split_version=split_version,
+        use_v4=use_v4,
+        use_v41=use_v41,
+        v50_clin_meta=v50_clin_meta,
     )
     cost_efficiency = compute_medicare_cost_efficiency(domain_by_name.get("cost"), split_version=split_version)
     public_domains_by_name = {
-        "appropriateness": _format_public_domain(domain_by_name.get("appropriateness")),
-        "effectiveness": _format_public_domain(domain_by_name.get("effectiveness")),
-        "cost": _format_public_domain(domain_by_name.get("cost")),
+        name: _format_public_domain(domain_by_name.get(name)) for name in ("appropriateness", "effectiveness", "cost")
     }
-    score_by_field = (
-        _unavailable_score_map(request.benchmark_mode, obs, model_version=active_model_version)
-        if combined is None
-        else _combined_score_map(request.benchmark_mode, obs, combined, model_version=active_model_version)
+    score_by_field = _build_live_score_map(
+        request, obs, combined, active_model_version=active_model_version, v50_clin_meta=v50_clin_meta
     )
     mode_payload = request.build_mode_payload(score_by_field, public_domains_by_name, cohort_context=cohort_context)
     mode_payload["clinical_quality"] = clinical_quality
@@ -1307,6 +1433,16 @@ def _apply_v31_cost_day_flag(observed_map: dict[str, Any], has_v31_cost_day: boo
     return observed_map
 
 
+def _v50_feature_org_fields(feature_map: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "resolved_org_pac_id": feature_map.get("resolved_org_pac_id"),
+        "resolved_aco_id": feature_map.get("resolved_aco_id"),
+        "resolved_org_member_count": _to_int(feature_map.get("resolved_org_member_count")),
+        "org_link_source": feature_map.get("org_link_source"),
+        "is_prior_year_carry_forward": feature_map.get("is_prior_year_carry_forward"),
+    }
+
+
 def _assemble_observed_quality_map(
     request: ObservedQualityRequest,
     provider_by_field: dict[str, Any],
@@ -1362,6 +1498,7 @@ def _assemble_observed_quality_map(
         "qpp_reporting_row_count": _to_int(qpp_by_field.get("reporting_row_count")),
         "qpp_org_pac_id": qpp_by_field.get("org_pac_id"),
         "qpp_org_member_count": _to_int(qpp_by_field.get("org_member_count")),
+        **_v50_feature_org_fields(feature_map),
         "qpp_conflict_flag": bool(qpp_spread is not None and qpp_spread > QPP_CONFLICT_SPREAD_THRESHOLD),
         "rx_claim_rate": (total_rx_claims / total_rx_beneficiaries) if total_rx_beneficiaries > 0 else None,
     }
@@ -1541,6 +1678,42 @@ async def _load_optional_feature_row(
         return True, None, False
 
 
+async def _load_optional_v50_admin_measures(
+    session,
+    request: ObservedQualityRequest,
+    callbacks_by_name: dict[str, Callable[..., Any]],
+) -> dict[str, dict[str, Any]]:
+    """Load pre-shrunk v5.0 CMS ADMIN measures persisted by materialization (rolling-safe on pre-v5 schemas).
+
+    Note: ``cost_admin_grp_v50`` is intentionally persisted only when the provider has a materialized
+    individual anchor (zero-leak contract); live override scoring reuses persisted pre-shrunk rows
+    without running live national CMS table scans.
+    """
+    if not await callbacks_by_name["is_table_available"](session, "pricing_provider_quality_measure"):
+        return {}
+    sql_text = (
+        f"SELECT DISTINCT ON (measure_id) measure_id, domain, observed, target, "
+        f"log_risk_ratio, log_variance, shrinkage_reliability, risk_ratio, "
+        f"ci75_low, ci75_high, ci90_low, ci90_high, evidence_n, measure_peer_n, raw_cms_rate "
+        f"FROM {request.schema}.pricing_provider_quality_measure "
+        f"WHERE npi = :npi AND year = :year "
+        f"  AND measure_id IN ('cost_admin_ec_v50', 'cost_admin_grp_v50', 'clin_ec_480_v50', 'clin_grp_admin_v50') "
+        f"ORDER BY measure_id ASC, benchmark_mode ASC"
+    )
+    try:
+        async with _optional_query_savepoint(session):
+            query_result = await session.execute(text(sql_text), {"npi": request.npi, "year": request.year})
+            raw_rows = query_result.all() if hasattr(query_result, "all") else list(query_result)
+            measure_rows = [callbacks_by_name["row_to_dict"](row_entry) for row_entry in raw_rows]
+    except sanic.exceptions.ServiceUnavailable:
+        raise
+    except Exception as error:
+        if _is_missing_schema_object_error(error):
+            return {}
+        raise
+    return {str(row_entry["measure_id"]): row_entry for row_entry in measure_rows if row_entry.get("measure_id")}
+
+
 async def load_provider_quality_observed_v3(
     session,
     request: ObservedQualityRequest,
@@ -1560,11 +1733,13 @@ async def load_provider_quality_observed_v3(
         session, request, callbacks_by_name
     )
     qpp_by_field = await callbacks_by_name["load_qpp_scores"](session, npi=request.npi, year=request.year)
+    v50_admin_measures = await _load_optional_v50_admin_measures(session, request, callbacks_by_name)
     if (
         provider_row is None
         and feature_by_field is None
         and qpp_by_field.get("quality_score") is None
         and qpp_by_field.get("cost_score") is None
+        and not v50_admin_measures
     ):
         return None
     provider_by_field = callbacks_by_name["row_to_dict"](provider_row) if provider_row is not None else {}
@@ -1584,4 +1759,6 @@ async def load_provider_quality_observed_v3(
         is_drug_only=is_drug_only,
         feature_table_available=feature_table_available,
     )
+    if v50_admin_measures:
+        observed_map["v50_admin_measures"] = v50_admin_measures
     return _apply_v31_cost_day_flag(observed_map, has_v31_cost_day)

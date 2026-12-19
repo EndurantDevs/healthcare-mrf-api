@@ -17,7 +17,7 @@ from db.models.company_registry import CompanyRegistry
 ROOT = Path(__file__).parents[1]
 REVISION = "20261012010000_company_registry_name_origin"
 PREDECESSOR = "20261011010000_company_registry_group_assertions"
-CURRENT_HEAD = "20261219020000_provider_quality_v41_qpp_org_and_cost_targets"
+CURRENT_HEAD = "20261219120000_provider_quality_v50_episodes_and_affiliations"
 _ORIGIN_UPGRADE_REVISIONS = [
     REVISION,
     "20261013010000_registry_custom_history_events",
@@ -119,6 +119,7 @@ _ORIGIN_UPGRADE_REVISIONS = [
     "20261217120000_replay_address_canon_v9_and_evidence_match_v2",
     "20261217150000_cms_care_compare_ratings_and_outcomes",
     "20261218010000_plan_cost_efficiency_generation",
+    "20261219020000_provider_quality_v41_qpp_org_and_cost_targets",
     CURRENT_HEAD,
 ]
 

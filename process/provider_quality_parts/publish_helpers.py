@@ -12,6 +12,9 @@ from typing import Any
 
 from db.connection import db
 from db.models import (
+    PricingCmsPublicMeasure,
+    PricingProviderEpisodeProfile,
+    PricingProviderFacilityAffiliation,
     PricingProviderQualityDomain,
     PricingProviderQualityFeature,
     PricingProviderQualityMeasure,
@@ -49,10 +52,13 @@ def _published_models() -> tuple[type, ...]:
     return (
         PricingQppProvider,
         PricingSviZcta,
+        PricingCmsPublicMeasure,
         PricingProviderQualityMeasure,
         PricingProviderQualityDomain,
         PricingProviderQualityScore,
         *_cohort_model_classes(),
+        PricingProviderEpisodeProfile,
+        PricingProviderFacilityAffiliation,
     )
 
 

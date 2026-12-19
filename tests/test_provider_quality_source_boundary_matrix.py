@@ -171,7 +171,7 @@ async def test_prepare_tables_obeys_deferred_index_policy(monkeypatch) -> None:
     class _Model:
         __table__ = object()
 
-    model_classes = [type(f"Model{index}", (_Model,), {}) for index in range(6)]
+    model_classes = [type(f"Model{index}", (_Model,), {}) for index in range(9)]
     stage_class_by_model = {
         model_class: type(
             f"Stage{index}",
@@ -180,25 +180,8 @@ async def test_prepare_tables_obeys_deferred_index_policy(monkeypatch) -> None:
         )
         for index, model_class in enumerate(model_classes)
     }
-    monkeypatch.setattr(provider_quality, "PricingQppProvider", model_classes[0])
-    monkeypatch.setattr(provider_quality, "PricingSviZcta", model_classes[1])
-    monkeypatch.setattr(
-        provider_quality,
-        "PricingProviderQualityMeasure",
-        model_classes[2],
-    )
-    monkeypatch.setattr(
-        provider_quality,
-        "PricingProviderQualityDomain",
-        model_classes[3],
-    )
-    monkeypatch.setattr(
-        provider_quality,
-        "PricingProviderQualityScore",
-        model_classes[4],
-    )
+    monkeypatch.setattr(provider_quality, "_serving_model_classes", lambda: tuple(model_classes))
     monkeypatch.setattr(provider_quality, "PricingQualityRun", model_classes[0])
-    monkeypatch.setattr(provider_quality, "_cohort_model_classes", lambda: (model_classes[5],))
     monkeypatch.setattr(provider_quality, "get_import_schema", lambda *_args: "mrf")
     monkeypatch.setattr(
         provider_quality,

@@ -598,16 +598,7 @@ _SPECS = {
         ),
         ReferenceFamilySpec(
             "provider-quality",
-            (
-                models.PricingQppProvider,
-                models.PricingSviZcta,
-                models.PricingProviderQualityMeasure,
-                models.PricingProviderQualityDomain,
-                models.PricingProviderQualityScore,
-                models.PricingProviderQualityFeature,
-                models.PricingProviderQualityProcedureLSH,
-                models.PricingProviderQualityPeerTarget,
-            ),
+            models.PROVIDER_QUALITY_FAMILY_MODELS,
         ),
     )
 }

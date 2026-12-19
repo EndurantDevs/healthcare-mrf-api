@@ -215,12 +215,15 @@ def test_closed_relation_families_are_ordered_and_distinct():
         "provider-quality": (
             "pricing_qpp_provider",
             "pricing_svi_zcta",
+            "pricing_cms_public_measure",
             "pricing_provider_quality_measure",
             "pricing_provider_quality_domain",
             "pricing_provider_quality_score",
             "pricing_provider_quality_feature",
             "pricing_provider_quality_procedure_lsh",
             "pricing_provider_quality_peer_target",
+            "pricing_provider_episode_profile",
+            "pricing_provider_facility_affiliation",
         ),
     }
     assert all(len(names) == len(set(names)) for names in generation.RELATION_NAMES_BY_IMPORTER.values())

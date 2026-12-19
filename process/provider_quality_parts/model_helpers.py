@@ -7,6 +7,9 @@ from typing import Any
 
 import db.models as db_models
 from db.models import (
+    PricingCmsPublicMeasure,
+    PricingProviderEpisodeProfile,
+    PricingProviderFacilityAffiliation,
     PricingProviderQualityDomain,
     PricingProviderQualityMeasure,
     PricingProviderQualityScore,
@@ -115,18 +118,23 @@ def _optional_column_pairs(
     return pairs
 
 
+def _serving_model_classes() -> tuple[type, ...]:
+    """Return the canonical ordered serving models for provider-quality staging and preparation."""
+    return (
+        PricingQppProvider,
+        PricingSviZcta,
+        PricingCmsPublicMeasure,
+        PricingProviderQualityMeasure,
+        PricingProviderQualityDomain,
+        PricingProviderQualityScore,
+        *_cohort_model_classes(),
+        PricingProviderEpisodeProfile,
+        PricingProviderFacilityAffiliation,
+    )
+
+
 def _staging_classes(stage_suffix: str, schema: str) -> dict[str, type]:
-    return {
-        cls.__name__: make_class(cls, stage_suffix, schema_override=schema)
-        for cls in (
-            PricingQppProvider,
-            PricingSviZcta,
-            PricingProviderQualityMeasure,
-            PricingProviderQualityDomain,
-            PricingProviderQualityScore,
-            *_cohort_model_classes(),
-        )
-    }
+    return {cls.__name__: make_class(cls, stage_suffix, schema_override=schema) for cls in _serving_model_classes()}
 
 
 def _chunk_job_id(run_id: str, dataset_key: str, source_index: int, reporting_year: int, chunk_index: int) -> str:

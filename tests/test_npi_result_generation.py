@@ -208,6 +208,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261217150000_cms_care_compare_ratings_and_outcomes",
     "20261218010000_plan_cost_efficiency_generation",
     "20261219020000_provider_quality_v41_qpp_org_and_cost_targets",
+    "20261219120000_provider_quality_v50_episodes_and_affiliations",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",
