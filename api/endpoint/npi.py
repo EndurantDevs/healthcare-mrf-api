@@ -12690,49 +12690,18 @@ async def _provider_directory_address_overlay_serving_identity(
     *,
     session: Any = None,
 ) -> str:
-    """Return both address-serving relation identities used by response caches."""
-    overlay_table_ref = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    unified_table_ref = _schema_cache_key(EntityAddressUnified.__tablename__)
-    identity_result = await _execute_stmt(
-        text(
-            "SELECT "
-            "to_regclass(:overlay_table_ref)::oid::bigint "
-            "AS overlay_target_oid, "
-            "to_regclass(:unified_table_ref)::oid::bigint "
-            "AS unified_target_oid;"
-        ),
+    """Return logical publication identities for both address-serving families used by caches."""
+    from api.provider_directory_overlay_identity import read_address_overlay_serving_identity
+    from api.provider_profile_snapshot import snapshot_relation_available
+
+    return await read_address_overlay_serving_identity(
+        execute_stmt=_execute_stmt,
+        schema_cache_key=_schema_cache_key,
+        overlay_artifact_name=PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
+        overlay_available=snapshot_relation_available(_schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)),
+        unified_available=snapshot_relation_available(_schema_cache_key(EntityAddressUnified.__tablename__)),
         session=session,
-        params={
-            "overlay_table_ref": overlay_table_ref,
-            "unified_table_ref": unified_table_ref,
-        },
     )
-    identity_row = identity_result.first()
-    if identity_row is None:
-        raise RuntimeError("address_serving_identity_missing")
-
-    def _serialize_relation_oid(raw_oid: Any, relation_name: str) -> str:
-        if raw_oid is None:
-            return "absent"
-        if isinstance(raw_oid, bool):
-            raise RuntimeError(f"{relation_name}_identity_invalid")
-        try:
-            normalized_oid = int(raw_oid)
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError(f"{relation_name}_identity_invalid") from exc
-        if normalized_oid < 1:
-            raise RuntimeError(f"{relation_name}_identity_invalid")
-        return f"oid:{normalized_oid}"
-
-    overlay_identity = _serialize_relation_oid(
-        identity_row.overlay_target_oid,
-        "provider_directory_address_overlay",
-    )
-    unified_identity = _serialize_relation_oid(
-        identity_row.unified_target_oid,
-        "entity_address_unified",
-    )
-    return f"overlay:{overlay_identity}|unified:{unified_identity}"
 
 
 def _overlay_coordinate_sql(overlay_columns: set[str]) -> tuple[str, str, str]:
@@ -12910,12 +12879,14 @@ def _location_status_query(
     editions=(),
     *,
     has_member_record_ids: bool = True,
+    prune_source_ids: bool = False,
 ) -> Any:
     return location_status_query(
         schema,
         overlay_table_sql,
         editions,
         has_member_record_ids=has_member_record_ids,
+        prune_source_ids=prune_source_ids,
     )
 
 

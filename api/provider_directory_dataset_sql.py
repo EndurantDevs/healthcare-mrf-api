@@ -408,7 +408,7 @@ _LOCATION_STATUS_SQL = """
                    TRUE AS is_overlay_match
               FROM {overlay_table_sql} AS overlay{member_unnest_join}
              WHERE overlay.source_record_id = ANY(:source_record_ids)
-               AND overlay.resource_type = 'PractitionerRole'
+               AND overlay.resource_type = 'PractitionerRole'{source_prune_sql}
         ), matched_overlays AS MATERIALIZED (
             SELECT representative_record_id, source_record_id, source_id, resource_id,
                    location_resource_id, last_seen_run_id, is_overlay_match
@@ -542,6 +542,7 @@ def location_status_query(
     editions=(),
     *,
     has_member_record_ids: bool = True,
+    prune_source_ids: bool = False,
 ):
     """Resolve office status from the selected immutable directory resources."""
     if has_member_record_ids:
@@ -556,6 +557,7 @@ def location_status_query(
         matched_resource_id_expr = "overlay.resource_id"
         member_unnest_join = ""
         member_direct_union_sql = ""
+    source_prune_sql = "\n               AND overlay.source_id = ANY(:overlay_source_ids)" if prune_source_ids else ""
     query = _LOCATION_STATUS_SQL.format(
         current_dataset_ctes_sql=directory_current_dataset_ctes_sql(schema),
         overlay_table_sql=overlay_table_sql,
@@ -563,6 +565,7 @@ def location_status_query(
         matched_resource_id_expr=matched_resource_id_expr,
         member_unnest_join=member_unnest_join,
         member_direct_union_sql=member_direct_union_sql,
+        source_prune_sql=source_prune_sql,
         schema=schema,
         role_table_sql=f"{schema}.provider_directory_practitioner_role",
         resource_table_sql=f"{schema}.provider_directory_dataset_resource",

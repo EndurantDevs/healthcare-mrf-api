@@ -268,12 +268,16 @@ async def _inventory_relation_names(session, schema, table_names, *, locked_name
         locked_names = await lock_reader_relations(session, ((schema, name) for name in table_names))
     result = await session.execute(text(_SNAPSHOT_RELATIONS_SQL), {"schema": schema, "names": list(table_names)})
     relations_by_name = {}
-    for name, present, kind, direct, partition_root in result.all():
+    for name, present, kind, direct, partition_root, overlay_partition_root in result.all():
         qualified = f"{schema}.{name}"
         if bool(present) != (locked_names.get(qualified) is not None):
             raise _SnapshotSetupChanged("Provider data changed during the read; retry the request.")
         if present and not (kind == "r" and direct is True):
-            if name not in _DIRECTORY_PARTITION_ROOTS or kind != "p" or partition_root is not True:
+            is_allowed_dataset_root = name in _DIRECTORY_PARTITION_ROOTS and kind == "p" and partition_root is True
+            is_allowed_overlay_root = (
+                name in _OVERLAY_PARTITION_ROOTS and kind == "p" and overlay_partition_root is True
+            )
+            if not (is_allowed_dataset_root or is_allowed_overlay_root):
                 raise ServiceUnavailable("Provider data is temporarily unavailable.")
         relations_by_name[qualified] = bool(present and locked_names.get(qualified) is not False)
     if set(relations_by_name) != {f"{schema}.{name}" for name in table_names}:
@@ -291,7 +295,16 @@ _SNAPSHOT_RELATIONS_SQL = """SELECT name, c.relname IS NOT NULL AS present, c.re
         WHERE i.inhparent=c.oid AND (leaf.relkind<>'r' OR NOT leaf.relispartition OR leaf.relpersistence<>'p'
           OR leaf.relnamespace<>c.relnamespace
           OR EXISTS(SELECT FROM pg_catalog.pg_inherits other WHERE other.inhparent=leaf.oid
-            OR (other.inhrelid=leaf.oid AND other.inhparent<>c.oid)))) AS directory_partition_root
+            OR (other.inhrelid=leaf.oid AND other.inhparent<>c.oid)))) AS directory_partition_root,
+    c.relkind='p' AND c.relpersistence='p' AND NOT c.relispartition
+      AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhrelid=c.oid)
+      AND EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhparent=c.oid)
+      AND pg_catalog.pg_get_partkeydef(c.oid)='LIST (source_id)'
+      AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class leaf ON leaf.oid=i.inhrelid
+        WHERE i.inhparent=c.oid AND (leaf.relkind<>'r' OR NOT leaf.relispartition OR leaf.relpersistence<>'p'
+          OR leaf.relnamespace<>c.relnamespace
+          OR EXISTS(SELECT FROM pg_catalog.pg_inherits other WHERE other.inhparent=leaf.oid
+            OR (other.inhrelid=leaf.oid AND other.inhparent<>c.oid)))) AS overlay_partition_root
     FROM unnest(CAST(:names AS text[])) AS names(name)
     LEFT JOIN pg_catalog.pg_namespace n ON n.nspname=:schema
     LEFT JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=name"""
@@ -303,6 +316,7 @@ _DIRECTORY_PARTITION_ROOTS = (
     "provider_directory_dataset_network_plan",
     "provider_directory_dataset_resource",
 )
+_OVERLAY_PARTITION_ROOTS = ("provider_directory_address_overlay",)
 
 
 class _SnapshotSetupChanged(ServiceUnavailable):
@@ -503,7 +517,10 @@ async def lock_optional_reader_relations(session, relation_names, *, nowait=Fals
     pending = [relation_names] if relation_names else []
     while pending:
         batch = pending.pop()
-        qualified_names = ", ".join(f'"{schema}"."{name}"' for schema, name in batch)
+        qualified_names = ", ".join(
+            f'ONLY "{schema}"."{name}"' if name in _OVERLAY_PARTITION_ROOTS else f'"{schema}"."{name}"'
+            for schema, name in batch
+        )
         try:
             async with session.begin_nested():
                 await session.execute(

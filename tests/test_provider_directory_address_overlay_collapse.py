@@ -176,9 +176,14 @@ async def test_overlay_schema_repair_retries_short_lock_timeout(monkeypatch):
         for suffix in directory.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES
         if suffix not in {"npi_premise_key_idx", "source_run_resource_idx"}
     ]
+    expected_indexes = [
+        directory._address_overlay_index_name(directory.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, suffix)
+        for suffix in directory.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES
+        if suffix not in {"npi_premise_key_idx", "source_run_resource_idx"}
+    ]
     fake_db = SimpleNamespace(
         engine=object(),
-        first=AsyncMock(return_value=(columns, indexes)),
+        first=AsyncMock(side_effect=[(columns, indexes), (columns, expected_indexes)]),
         status=fake_status,
         transaction=fake_transaction,
         _transaction_binding=lambda: None,
@@ -311,7 +316,7 @@ async def test_expand_member_record_ids_expands_roles_and_affiliations_for_evide
         session=None,
     )
 
-    assert executed_params == [{"source_record_ids": sorted([role_rep, aff_rep])}]
+    assert executed_params == [{"source_record_ids": sorted([role_rep, aff_rep]), "overlay_source_ids": [source_id]}]
     assert addresses[0]["source_record_ids"] == [
         "nppes:1000000001:practice",
         role_rep,

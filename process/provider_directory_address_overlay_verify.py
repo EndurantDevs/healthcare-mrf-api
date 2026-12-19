@@ -520,6 +520,23 @@ async def _restore_overlay_alias_generation(fhir: Any, schema: str, generation: 
     )
 
 
+async def _touch_overlay_alias_artifact_timestamp(fhir: Any, schema: str) -> None:
+    """Bump updated_at during rollback when no prior generation was captured to invalidate caches."""
+    from process.ext import address_alias_sql
+
+    if not await fhir._is_table_present(schema, address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE):
+        return
+    receipt_ref = fhir._qt(schema, address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE)
+    await fhir.db.status(
+        f"""
+        UPDATE {receipt_ref}
+           SET updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+         WHERE artifact_name = :artifact_name;
+        """,
+        artifact_name=fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
+    )
+
+
 async def rollback_address_overlay_stage(
     fhir: Any,
     schema: str,
@@ -547,6 +564,8 @@ async def rollback_address_overlay_stage(
                 await rename_overlay_indexes(fhir, schema, rollback_relation, target_relation)
                 if restore_alias_generation is not None:
                     await _restore_overlay_alias_generation(fhir, schema, restore_alias_generation)
+                else:
+                    await _touch_overlay_alias_artifact_timestamp(fhir, schema)
             await fhir._drop_address_overlay_stage_best_effort(failed_ref)
             return
         except Exception as exc:
@@ -597,19 +616,38 @@ async def preserve_overlay_stage_grants(
 
 
 async def relation_storage_bytes(fhir: Any, table_ref: str) -> dict[str, int]:
-    """Measure heap, index, and total relation bytes for an overlay relation."""
-    row = await fhir.db.first(
-        "SELECT pg_relation_size(CAST(:rel AS regclass))::bigint, "
-        "pg_indexes_size(CAST(:rel AS regclass))::bigint, "
-        "pg_total_relation_size(CAST(:rel AS regclass))::bigint;",
+    """Measure heap, index, and total relation bytes for a heap or partitioned overlay."""
+    size_row = await fhir.db.first(
+        "SELECT "
+        "COALESCE("
+        "  (SELECT SUM(pg_relation_size(pt.relid))"
+        "     FROM pg_catalog.pg_partition_tree(CAST(:rel AS regclass)) AS pt"
+        "    WHERE pt.isleaf),"
+        "  pg_relation_size(CAST(:rel AS regclass)),"
+        "  0"
+        ")::bigint, "
+        "COALESCE("
+        "  (SELECT SUM(pg_indexes_size(pt.relid))"
+        "     FROM pg_catalog.pg_partition_tree(CAST(:rel AS regclass)) AS pt"
+        "    WHERE pt.isleaf),"
+        "  pg_indexes_size(CAST(:rel AS regclass)),"
+        "  0"
+        ")::bigint, "
+        "COALESCE("
+        "  (SELECT SUM(pg_total_relation_size(pt.relid))"
+        "     FROM pg_catalog.pg_partition_tree(CAST(:rel AS regclass)) AS pt"
+        "    WHERE pt.isleaf),"
+        "  pg_total_relation_size(CAST(:rel AS regclass)),"
+        "  0"
+        ")::bigint;",
         rel=table_ref,
     )
-    if row is None:
+    if size_row is None:
         return {"table_bytes": 0, "indexes_bytes": 0, "total_bytes": 0}
     return {
-        "table_bytes": int(row[0] or 0),
-        "indexes_bytes": int(row[1] or 0),
-        "total_bytes": int(row[2] or 0),
+        "table_bytes": int(size_row[0] or 0),
+        "indexes_bytes": int(size_row[1] or 0),
+        "total_bytes": int(size_row[2] or 0),
     }
 
 

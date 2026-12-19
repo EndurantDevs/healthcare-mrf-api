@@ -31,8 +31,26 @@ _TARGET_READS_SQL = _READS_SQL.replace("c.oid=$1::oid", "c.oid=to_regclass($1::t
 )
 
 
+_PARTITION_ALLOWED_TARGETS = frozenset({"provider_directory_address_overlay"})
+
+
+async def _clear_partition_leaf_reads(connection, stage_ref):
+    """Clear direct read grants on every leaf heap of a partitioned candidate."""
+    leaf_rows = await connection.fetch(
+        "SELECT format('%I.%I', n.nspname, c.relname) AS leaf_relation "
+        "FROM pg_catalog.pg_partition_tree(to_regclass($1::text)) AS pt "
+        "JOIN pg_catalog.pg_class AS c ON c.oid = pt.relid "
+        "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
+        "WHERE pt.level > 0 AND c.relkind IN ('r', 'p') "
+        "ORDER BY n.nspname, c.relname",
+        stage_ref,
+    )
+    for leaf_row in leaf_rows:
+        await _clear_read_grants(connection, leaf_row["leaf_relation"])
+
+
 async def preserve_publication_reads(connection, *, schema, live_table, stage_table, stage_schema=None):
-    """Replay only SELECT/MAINTAIN while both exact heaps remain locked in this transaction."""
+    """Replay only SELECT/MAINTAIN while both exact heaps (or allowed partitioned overlay) remain locked."""
     storage_identifier(schema)
     storage_identifier(live_table)
     storage_identifier(stage_table)
@@ -48,6 +66,8 @@ async def preserve_publication_reads(connection, *, schema, live_table, stage_ta
             )
     if not connection.is_in_transaction() or live_table == stage_table:
         raise RuntimeError("publication_read_access_transaction_required")
+    is_partitioned_allowed = live_table in _PARTITION_ALLOWED_TARGETS
+    allowed_kinds = ("r", "p") if is_partitioned_allowed else ("r",)
     names = [live_table, stage_table]
     before_relations = [dict(entry) for entry in await connection.fetch(_RELATIONS_SQL, schema, names)]
     by_name = {entry["name"]: entry for entry in before_relations}
@@ -55,7 +75,7 @@ async def preserve_publication_reads(connection, *, schema, live_table, stage_ta
         raise RuntimeError("publication_read_access_relations_changed")
     for entry in before_relations:
         if entry["oid"] is not None and (
-            entry["relkind"] != "r"
+            entry["relkind"] not in allowed_kinds
             or entry["relpersistence"] != "p"
             or entry["relrowsecurity"]
             or entry["relforcerowsecurity"]
@@ -70,7 +90,7 @@ async def preserve_publication_reads(connection, *, schema, live_table, stage_ta
         or any(
             entry["oid"] is not None
             and (
-                entry["relkind"] != "r"
+                entry["relkind"] not in allowed_kinds
                 or entry["relpersistence"] != "p"
                 or entry["relrowsecurity"]
                 or entry["relforcerowsecurity"]
@@ -81,7 +101,10 @@ async def preserve_publication_reads(connection, *, schema, live_table, stage_ta
         raise RuntimeError("publication_read_access_relations_changed")
     prior = locked_by_name[live_table]
     grants = await connection.fetch(_READS_SQL, prior["oid"]) if prior["oid"] is not None else ()
-    await _replay_reads(connection, storage_relation(schema, stage_table), prior["relowner"], grants)
+    stage_ref = storage_relation(schema, stage_table)
+    if locked_by_name[stage_table]["relkind"] == "p":
+        await _clear_partition_leaf_reads(connection, stage_ref)
+    await _replay_reads(connection, stage_ref, prior["relowner"], grants)
 
 
 async def _preserve_cross_schema_reads(connection, *, schema, live_table, stage_schema, stage_table):

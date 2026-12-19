@@ -64,17 +64,45 @@ async def ordinary(database):
     return binding.session, driver, None
 
 
-def _require_heap(native, owner=None):
+def _require_heap(native, owner=None, *, is_partitioned_overlay_allowed: bool = False):
     topology = native["topology"]
+    is_valid_kind = topology["kind"] == "r" and not topology["children"]
+    is_valid_partitioned_overlay = (
+        is_partitioned_overlay_allowed
+        and topology["kind"] == "p"
+        and topology["children"] > 0
+        and topology["parents"] == 0
+        and not topology["partition"]
+    )
     require(
-        topology["kind"] == "r"
+        (is_valid_kind or is_valid_partitioned_overlay)
         and topology["persistence"] == "p"
-        and not any(topology[key] for key in ("partition", "rls", "force_rls", "parents", "children", "hooks", "rules"))
+        and not any(topology[key] for key in ("partition", "rls", "force_rls", "parents", "hooks", "rules"))
         and bool(native["columns"])
         and all(index["valid"] and index["ready"] and index["live"] for index in native["indexes"])
         and all(constraint["validated"] for constraint in native["constraints"]),
         "native_heap_changed",
     )
+
+
+async def _require_partitioned_leaves_logged(driver, schema, relname):
+    is_valid = await driver.fetchval(
+        "SELECT EXISTS("
+        "  SELECT FROM pg_catalog.pg_class AS root "
+        "   WHERE root.oid = to_regclass($1) AND root.relkind = 'p' AND NOT root.relispartition "
+        "     AND pg_catalog.pg_get_partkeydef(root.oid) = 'LIST (source_id)'"
+        ") AND COALESCE(("
+        "  SELECT bool_and(pt.level = 1 AND pt.isleaf AND c.relkind = 'r' AND c.relpersistence = 'p' "
+        "                  AND c.relnamespace = n.oid) "
+        "    FROM pg_catalog.pg_partition_tree(to_regclass($1)) AS pt "
+        "    JOIN pg_catalog.pg_class AS c ON c.oid = pt.relid "
+        "    JOIN pg_catalog.pg_namespace AS n ON n.nspname = $2 "
+        "   WHERE pt.level > 0"
+        "), false)",
+        qualified(schema, relname),
+        schema,
+    )
+    require(is_valid is True, "native_heap_changed")
 
 
 async def catalog(database, schema, names):
@@ -88,9 +116,15 @@ async def catalog(database, schema, names):
     catalog_by_name = {}
     for row in rows:
         catalog_by_field = {"schema": schema, **portable_catalog_payload(row)}
-        _require_heap(catalog_by_field)
-        await driver.execute(f"SELECT 1 FROM {qualified(schema, catalog_by_field['relname'])} LIMIT 0")
-        catalog_by_name[catalog_by_field["relname"]] = catalog_by_field
+        relname = catalog_by_field["relname"]
+        is_partitioned_allowed = relname == ROOTS[0] or relname.startswith(
+            ("pdsrv_r_", "provider_directory_address_overlay")
+        )
+        _require_heap(catalog_by_field, is_partitioned_overlay_allowed=is_partitioned_allowed)
+        if catalog_by_field["topology"]["kind"] == "p":
+            await _require_partitioned_leaves_logged(driver, schema, relname)
+        await driver.execute(f"SELECT 1 FROM {qualified(schema, relname)} LIMIT 0")
+        catalog_by_name[relname] = catalog_by_field
     return catalog_by_name
 
 
@@ -129,8 +163,21 @@ async def prepare_relation(database, schema, name):
     await _require_freeze(driver, schema, name)
     captured = await relation(database, schema, name)
     sizes = await driver.fetchrow(
-        "SELECT pg_catalog.pg_relation_size(to_regclass($1))::bigint AS heap_bytes,"
-        "pg_catalog.pg_total_relation_size(to_regclass($1))::bigint AS total_bytes",
+        "SELECT "
+        "COALESCE("
+        "  (SELECT SUM(pg_catalog.pg_relation_size(pt.relid))"
+        "     FROM pg_catalog.pg_partition_tree(to_regclass($1)) AS pt"
+        "    WHERE pt.isleaf),"
+        "  pg_catalog.pg_relation_size(to_regclass($1)),"
+        "  0"
+        ")::bigint AS heap_bytes, "
+        "COALESCE("
+        "  (SELECT SUM(pg_catalog.pg_total_relation_size(pt.relid))"
+        "     FROM pg_catalog.pg_partition_tree(to_regclass($1)) AS pt"
+        "    WHERE pt.isleaf),"
+        "  pg_catalog.pg_total_relation_size(to_regclass($1)),"
+        "  0"
+        ")::bigint AS total_bytes",
         qualified(schema, name),
     )
     return PreparedRelation(

@@ -18,6 +18,8 @@ from process import provider_directory_address_overlay_verify as overlay_verify
 from process import provider_directory_overlay_compact_staging as compact_staging
 
 DEFAULT_ROLE_MIN_PAGES = 16_384
+DEFAULT_ROLE_SCOPED_SMALL_MAX_ROWS = 250_000
+DEFAULT_ROLE_PROGRESS_THROTTLE_SECONDS = 30.0
 ROLE_CTID_MAX_CHUNK_PAGES = 100_000
 ROLE_CTID_MIN_CHUNK_PAGES = 8_192
 DEFAULT_SELECTIVE_LOC_MAX_ROWS = 100_000
@@ -200,7 +202,63 @@ def _is_parallel_role_enabled(fhir: Any) -> bool:
     return overlay_keys._native_location_batch(fhir) is not None and not _is_admitted_overlay_build(fhir)
 
 
-async def inspect_parallel_role_plan(fhir: Any, schema: str) -> ParallelRolePlan | None:
+async def _estimate_scoped_role_rows(
+    fhir: Any,
+    role_relation: str,
+    source_ids: list[str] | tuple[str, ...],
+    *,
+    limit: int = DEFAULT_ROLE_SCOPED_SMALL_MAX_ROWS,
+) -> int | None:
+    """Count scoped PractitionerRole rows up to limit via a leading source_id btree index."""
+    if not source_ids or limit <= 0:
+        return None
+    estimate_sql = (
+        "SELECT CASE WHEN EXISTS ("
+        "  SELECT 1"
+        "    FROM pg_catalog.pg_index AS idx"
+        "    JOIN pg_catalog.pg_class AS ic ON ic.oid = idx.indexrelid"
+        "    JOIN pg_catalog.pg_am AS am ON am.oid = ic.relam"
+        "    JOIN pg_catalog.pg_attribute AS att"
+        "      ON att.attrelid = idx.indrelid AND att.attnum = idx.indkey[0]"
+        "   WHERE idx.indrelid = to_regclass(:rel)"
+        "     AND idx.indisvalid"
+        "     AND idx.indisready"
+        "     AND idx.indpred IS NULL"
+        "     AND idx.indexprs IS NULL"
+        "     AND am.amname = 'btree'"
+        "     AND att.attname = 'source_id'"
+        ") THEN ("
+        "  SELECT count(*) FROM ("
+        f"    SELECT 1 FROM {role_relation}"
+        "     WHERE source_id = ANY(CAST(:source_ids AS varchar[]))"
+        "     LIMIT :row_limit"
+        "  ) AS scoped_role_sample"
+        ") ELSE NULL END;"
+    )
+    has_outer_tx = hasattr(fhir.db, "_transaction_binding") and fhir.db._transaction_binding() is not None
+    try:
+        if has_outer_tx:
+            async with fhir.db.transaction():
+                estimated_row_count = await fhir.db.scalar(
+                    estimate_sql, rel=role_relation, source_ids=list(source_ids), row_limit=int(limit)
+                )
+        else:
+            estimated_row_count = await fhir.db.scalar(
+                estimate_sql, rel=role_relation, source_ids=list(source_ids), row_limit=int(limit)
+            )
+    except Exception:
+        return None
+    if isinstance(estimated_row_count, (int, float)) and not isinstance(estimated_row_count, bool):
+        return int(estimated_row_count) if estimated_row_count >= 0 else None
+    return None
+
+
+async def inspect_parallel_role_plan(
+    fhir: Any,
+    schema: str,
+    *,
+    source_ids: list[str] | tuple[str, ...] = (),
+) -> ParallelRolePlan | None:
     """Return an execution plan when PractitionerRole qualifies for parallel hash-partitioned insert."""
     if not _is_parallel_role_enabled(fhir) or getattr(fhir.db, "engine", None) is None:
         return None
@@ -217,6 +275,24 @@ async def inspect_parallel_role_plan(fhir: Any, schema: str) -> ParallelRolePlan
     partition_sizing_pages = max(heap_pages, loc_pages)
     has_outer_tx = hasattr(fhir.db, "_transaction_binding") and fhir.db._transaction_binding() is not None
     concurrency = 1 if has_outer_tx else compact_staging.staging_concurrency(fhir)
+    scoped_small_max = _env_non_negative_int(
+        "HLTHPRT_OVERLAY_ROLE_SCOPED_SMALL_MAX_ROWS", DEFAULT_ROLE_SCOPED_SMALL_MAX_ROWS
+    )
+    estimated_rows = (
+        await _estimate_scoped_role_rows(fhir, role_relation, source_ids, limit=scoped_small_max)
+        if source_ids and scoped_small_max > 0 and not _is_staged_role_override(fhir)
+        else None
+    )
+    if estimated_rows is not None and estimated_rows < scoped_small_max:
+        return ParallelRolePlan(
+            heap_pages=heap_pages,
+            concurrency=concurrency,
+            partition_count=8,
+            ctid_predicates=("",),
+            work_mem=configured_role_work_mem(),
+            use_separate_transactions=not has_outer_tx,
+            final_partition_count=8,
+        )
     return ParallelRolePlan(
         heap_pages=heap_pages,
         concurrency=concurrency,
@@ -292,28 +368,160 @@ async def _execute_worker_statement(
     return await _run_body()
 
 
-async def _run_bounded(work_coros: list[Any], concurrency: int) -> list[int]:
-    """Execute worker coroutines with bounded concurrency and shield sibling drain on cancellation."""
-    if concurrency <= 1:
-        counts: list[int] = []
-        for work_coro in work_coros:
-            counts.append(await work_coro())
-        return counts
-    semaphore = asyncio.Semaphore(concurrency)
+def _format_progress_tick(
+    progress_stage: str,
+    completed: int,
+    total: int,
+    rows_done: int,
+    started: float,
+    progress_unit: str,
+) -> str:
+    elapsed = time.monotonic() - started
+    if rows_done > 0:
+        return f"{progress_stage} {completed}/{total} {progress_unit} rows={rows_done} seconds={elapsed:.0f}"
+    return f"{progress_stage} {completed}/{total} {progress_unit} seconds={elapsed:.0f}"
 
-    async def _guarded(work_coro: Any) -> int:
-        async with semaphore:
-            return await work_coro()
 
-    tasks = [asyncio.create_task(_guarded(work_coro)) for work_coro in work_coros]
+async def _emit_progress_tick(
+    tick_lock: asyncio.Lock,
+    message: str,
+) -> None:
+    if tick_lock.locked():
+        return
+    async with tick_lock:
+        try:
+            await overlay_keys.report_step(message)
+        except Exception:
+            return
+
+
+@dataclass
+class _BoundedProgressTracker:
+    """Mutable progress state for bounded worker execution without nonlocal closures."""
+
+    progress_stage: str | None
+    progress_unit: str
+    total: int
+    throttle_seconds: float
+    started: float
+    last_tick: float
+    tick_lock: asyncio.Lock
+    completed: int = 0
+    rows_done: int = 0
+
+    def record(self, worker_value: Any) -> None:
+        """Advance completed job and row counters after one worker finishes."""
+        self.completed += 1
+        if isinstance(worker_value, int) and not isinstance(worker_value, bool):
+            self.rows_done += worker_value
+
+    async def maybe_tick(self, *, is_forced: bool = False) -> None:
+        """Emit one throttled progress observation when the interval has elapsed."""
+        if not self.progress_stage or self.total == 0:
+            return
+        if not is_forced and self.completed >= self.total:
+            return
+        now = time.monotonic()
+        if not is_forced and (now - self.last_tick) < self.throttle_seconds:
+            return
+        if self.tick_lock.locked():
+            return
+        self.last_tick = now
+        message = _format_progress_tick(
+            self.progress_stage,
+            self.completed,
+            self.total,
+            self.rows_done,
+            self.started,
+            self.progress_unit,
+        )
+        await _emit_progress_tick(self.tick_lock, message)
+
+    async def heartbeat_loop(self) -> None:
+        """Periodically emit progress ticks while long-running worker tasks execute."""
+        interval = max(1.0, float(self.throttle_seconds))
+        while True:
+            await asyncio.sleep(interval)
+            await self.maybe_tick()
+
+
+async def _run_sequential_jobs(work_coros: list[Any], tracker: _BoundedProgressTracker) -> list[Any]:
+    worker_values: list[Any] = []
+    for work_coro in work_coros:
+        worker_value = await work_coro()
+        worker_values.append(worker_value)
+        tracker.record(worker_value)
+        await tracker.maybe_tick()
+    return worker_values
+
+
+async def _run_bounded(
+    work_coros: list[Any],
+    concurrency: int,
+    *,
+    progress_stage: str | None = None,
+    progress_unit: str = "chunks",
+    throttle_seconds: float = DEFAULT_ROLE_PROGRESS_THROTTLE_SECONDS,
+    heartbeat_enabled: bool = False,
+) -> list[Any]:
+    """Execute worker coroutines with bounded concurrency, throttled progress, and shielded drain."""
+    started = time.monotonic()
+    tracker = _BoundedProgressTracker(
+        progress_stage=progress_stage,
+        progress_unit=progress_unit,
+        total=len(work_coros),
+        throttle_seconds=throttle_seconds,
+        started=started,
+        last_tick=started,
+        tick_lock=asyncio.Lock(),
+    )
+    heartbeat_task = (
+        asyncio.create_task(tracker.heartbeat_loop())
+        if progress_stage and heartbeat_enabled and tracker.total > 0
+        else None
+    )
     try:
-        return list(await asyncio.gather(*tasks))
-    except BaseException:
-        for task in tasks:
-            if not task.done() and not task.cancelling():
-                task.cancel()
-        await overlay_verify.drain_overlay_cleanup(asyncio.gather(*tasks, return_exceptions=True))
-        raise
+        if concurrency <= 1:
+            return await _run_sequential_jobs(work_coros, tracker)
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async def _guarded(work_coro: Any) -> Any:
+            async with semaphore:
+                worker_value = await work_coro()
+            tracker.record(worker_value)
+            await tracker.maybe_tick()
+            return worker_value
+
+        tasks = [asyncio.create_task(_guarded(work_coro)) for work_coro in work_coros]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await overlay_verify.drain_overlay_cleanup(asyncio.gather(*tasks, return_exceptions=True))
+            raise
+    finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            await _drain_and_reraise_cancel(asyncio.gather(heartbeat_task, return_exceptions=True))
+
+
+async def _run_role_stage_jobs(
+    jobs: list[Any],
+    plan: ParallelRolePlan,
+    progress_stage: str,
+    progress_unit: str,
+) -> int:
+    return sum(
+        await _run_bounded(
+            jobs,
+            plan.concurrency,
+            progress_stage=progress_stage,
+            progress_unit=progress_unit,
+            heartbeat_enabled=plan.use_separate_transactions,
+        )
+    )
 
 
 def _build_role_context(
@@ -364,7 +572,15 @@ async def _partition_stage0_source(
         )
         for ctid_predicate in predicates
     ]
-    return sum(await _run_bounded(jobs, plan.concurrency))
+    return sum(
+        await _run_bounded(
+            jobs,
+            plan.concurrency,
+            progress_stage=f"practitioner_role stage0 {alias}",
+            progress_unit="chunks",
+            heartbeat_enabled=plan.use_separate_transactions,
+        )
+    )
 
 
 async def _run_stage0_partition_locations(
@@ -446,7 +662,7 @@ async def _run_stage0_selective_locations(
         )
         for part_idx, role_ref in enumerate(role_scratch.child_refs)
     ]
-    loc_total = sum(await _run_bounded(loc_jobs, plan.concurrency))
+    loc_total = await _run_role_stage_jobs(loc_jobs, plan, "practitioner_role stage0 locations", "partitions")
     keyed_total = 0
     if keyed_scratch is not None:
         key_jobs = [
@@ -463,7 +679,7 @@ async def _run_stage0_selective_locations(
             )
             for part_idx, role_ref in enumerate(role_scratch.child_refs)
         ]
-        keyed_total = sum(await _run_bounded(key_jobs, plan.concurrency))
+        keyed_total = await _run_role_stage_jobs(key_jobs, plan, "practitioner_role stage0 keys", "partitions")
     await overlay_keys.report_step(
         f"practitioner_role stage0 mode=selective locations={loc_total} keys={keyed_total} "
         f"partitions={plan.partition_count} seconds={time.monotonic() - started:.0f}"
@@ -495,7 +711,15 @@ async def _run_stage1_map(
         )
         for ctid_predicate in plan.ctid_predicates
     ]
-    stage1_total = sum(await _run_bounded(stage1_jobs, plan.concurrency))
+    stage1_total = sum(
+        await _run_bounded(
+            stage1_jobs,
+            plan.concurrency,
+            progress_stage="practitioner_role stage1",
+            progress_unit="chunks",
+            heartbeat_enabled=plan.use_separate_transactions,
+        )
+    )
     await overlay_keys.report_step(
         f"practitioner_role stage1 chunks={len(plan.ctid_predicates)} "
         f"rows={stage1_total} seconds={time.monotonic() - started:.0f}"
@@ -542,7 +766,15 @@ async def _run_stage2a_join(
                 truncate_refs=ar,
             )
         )
-    joined_total = sum(await _run_bounded(jobs, plan.concurrency))
+    joined_total = sum(
+        await _run_bounded(
+            jobs,
+            plan.concurrency,
+            progress_stage="practitioner_role stage2a",
+            progress_unit="partitions",
+            heartbeat_enabled=plan.use_separate_transactions,
+        )
+    )
     await overlay_keys.report_step(
         f"practitioner_role stage2a partitions={plan.partition_count} "
         f"rows={joined_total} seconds={time.monotonic() - started:.0f}"
@@ -581,7 +813,15 @@ async def _run_stage2b_reduce(
         )
         for child_ref in final_scratch.child_refs
     ]
-    inserted_total = sum(await _run_bounded(stage2b_jobs, plan.concurrency))
+    inserted_total = sum(
+        await _run_bounded(
+            stage2b_jobs,
+            plan.concurrency,
+            progress_stage="practitioner_role stage2b",
+            progress_unit="partitions",
+            heartbeat_enabled=plan.use_separate_transactions,
+        )
+    )
     await overlay_keys.report_step(
         f"practitioner_role stage2b partitions={plan.final_partition_count} "
         f"rows={inserted_total} seconds={time.monotonic() - started:.0f}"
@@ -768,7 +1008,7 @@ async def insert_practitioner_role_parallel(
     location_key_table: str | None,
 ) -> int | None:
     """Insert collapsed PractitionerRole rows via bounded hash-partitioned parallel map-reduce."""
-    plan = await inspect_parallel_role_plan(fhir, schema)
+    plan = await inspect_parallel_role_plan(fhir, schema, source_ids=source_ids)
     if plan is None:
         return None
     run_context = _ParallelRunContext(

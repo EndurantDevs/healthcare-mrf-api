@@ -303,7 +303,10 @@ async def test_location_status_lookup_normalizes_rows_and_empty_input(monkeypatc
     status_call = execute_stmt.await_args
     assert status_call.kwargs["session"] is status_session
     assert status_call.kwargs["session"] is not request_session
-    assert status_call.kwargs["params"] == {"source_record_ids": [role_a, role_b]}
+    assert status_call.kwargs["params"] == {
+        "source_record_ids": [role_a, role_b],
+        "overlay_source_ids": ["source-a", "source-b"],
+    }
     _assert_location_status_sql_contract(str(status_call.args[0]))
 
 

@@ -23,6 +23,7 @@ from api.provider_profile_snapshot import provider_directory_read_snapshot, prov
 from api.reader_metadata_cache import reader_metadata_get, reader_metadata_set
 from process.provider_directory_address_overlay_collapse import (
     OVERLAY_MEMBER_COLUMN,
+    extract_fhir_record_source_ids,
     member_array_sql,
     member_resource_id_sql,
 )
@@ -536,13 +537,13 @@ async def fetch_location_statuses_with_fallback(
                 editions = runner.prune_editions(
                     await runner.resolve_editions(status_session, schema), normalized_record_ids
                 )
-                status_query = (
-                    runner.build_status_query(schema, overlay_table_sql, editions=editions)
-                    if try_member_ids
-                    else runner.build_status_query(
-                        schema, overlay_table_sql, editions=editions, has_member_record_ids=False
-                    )
-                )
+                can_prune_sources = extract_fhir_record_source_ids(normalized_record_ids) is not None
+                status_options_by_name: dict[str, Any] = {"editions": editions}
+                if not try_member_ids:
+                    status_options_by_name["has_member_record_ids"] = False
+                if can_prune_sources:
+                    status_options_by_name["prune_source_ids"] = True
+                status_query = runner.build_status_query(schema, overlay_table_sql, **status_options_by_name)
                 return await read_office_statuses(
                     runner.execute_stmt, status_session, status_query, normalized_record_ids, offices
                 )
@@ -557,13 +558,18 @@ def _member_expansion_sql(
     overlay_table_sql: str,
     schema: str | None,
     editions: Sequence[Any],
+    *,
+    prune_source_ids: bool = False,
 ) -> str:
     """Build the PK lookup expanding collapsed members filtered to current dataset resources."""
+    source_filter = "AND overlay.source_id = ANY(:overlay_source_ids) " if prune_source_ids else ""
     if not schema:
+        plain_source_filter = "AND source_id = ANY(:overlay_source_ids) " if prune_source_ids else ""
         return (
             f"SELECT source_record_id, {OVERLAY_MEMBER_COLUMN} "
             f"FROM {overlay_table_sql} "
             f"WHERE source_record_id = ANY(:source_record_ids) "
+            f"{plain_source_filter}"
             f"AND {OVERLAY_MEMBER_COLUMN} IS NOT NULL"
         )
     member_res_expr = member_resource_id_sql("matched", "member.source_record_id")
@@ -573,6 +579,7 @@ def _member_expansion_sql(
         f"overlay.resource_type, overlay.resource_id, overlay.{OVERLAY_MEMBER_COLUMN} "
         f"FROM {overlay_table_sql} AS overlay "
         "WHERE overlay.source_record_id = ANY(:source_record_ids) "
+        f"{source_filter}"
         f"AND overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL"
         ") "
         "SELECT matched.source_record_id, "
@@ -640,14 +647,26 @@ async def expand_member_record_ids(
     fhir_record_ids = collect_fhir_record_ids(addresses)
     if not fhir_record_ids:
         return {}
-    statement = text(_member_expansion_sql(overlay_table_sql, schema, editions))
+    sorted_record_ids = sorted(fhir_record_ids)
+    overlay_source_ids = extract_fhir_record_source_ids(sorted_record_ids)
+    params_by_name: dict[str, Any] = {"source_record_ids": sorted_record_ids}
+    if overlay_source_ids is not None:
+        params_by_name["overlay_source_ids"] = list(overlay_source_ids)
+    statement = text(
+        _member_expansion_sql(
+            overlay_table_sql,
+            schema,
+            editions,
+            prune_source_ids=overlay_source_ids is not None,
+        )
+    )
     use_savepoint = session is not None and callable(getattr(session, "begin_nested", None))
     try:
         async with provider_read_savepoint(session) if use_savepoint else contextlib.nullcontext():
             lookup_result = await execute_stmt(
                 statement,
                 session=session,
-                params={"source_record_ids": sorted(fhir_record_ids)},
+                params=params_by_name,
             )
     except sanic.exceptions.ServiceUnavailable:
         raise

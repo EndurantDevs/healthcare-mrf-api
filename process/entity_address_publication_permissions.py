@@ -59,10 +59,45 @@ async def _owned_sequences(session, relation):
     )
 
 
+async def _partition_leaf_relations(session, relation):
+    """Return qualified leaf heap names when ``relation`` is a partitioned table."""
+    relkinds = (
+        (
+            await session.execute(
+                text("SELECT relkind::text FROM pg_catalog.pg_class WHERE oid=to_regclass(:relation)"),
+                {"relation": relation},
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if relkinds != ["p"]:
+        return ()
+    return (
+        (
+            await session.execute(
+                text(
+                    "SELECT format('%I.%I', n.nspname, c.relname) "
+                    "FROM pg_catalog.pg_partition_tree(to_regclass(:relation)) AS pt "
+                    "JOIN pg_catalog.pg_class AS c ON c.oid=pt.relid "
+                    "JOIN pg_catalog.pg_namespace AS n ON n.oid=c.relnamespace "
+                    "WHERE pt.level>0 AND c.relkind IN ('r','p') "
+                    "ORDER BY n.nspname, c.relname"
+                ),
+                {"relation": relation},
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
 async def make_relation_read_only(session, schema, table):
-    """Revoke ordinary writes without requiring transfer to another owning role."""
+    """Revoke ordinary writes on the relation and any child partitions without changing ownership."""
     _transaction(session)
     relation = storage_relation(schema, table)
-    await _revoke_mutation(session, relation, include_owner=True)
-    for sequence in await _owned_sequences(session, relation):
-        await _revoke_mutation(session, sequence, sequence=True, include_owner=True)
+    targets = (relation, *await _partition_leaf_relations(session, relation))
+    for target in targets:
+        await _revoke_mutation(session, target, include_owner=True)
+        for sequence in await _owned_sequences(session, target):
+            await _revoke_mutation(session, sequence, sequence=True, include_owner=True)

@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tests.provider_profile_snapshot_test_support import stub_provider_profile_snapshot as stub_provider_profile_snapshot
-
 from api.endpoint import npi as npi_module
+from tests.provider_profile_snapshot_test_support import (
+    stub_provider_profile_snapshot as stub_provider_profile_snapshot,
+)
 
 
 def test_npi_detail_cache_key_tracks_exact_address_key():
@@ -22,9 +23,7 @@ def test_npi_detail_cache_key_tracks_exact_address_key():
         "lookup_stored_geocode": False,
     }
 
-    unfiltered_key = npi_module._npi_detail_cache_key(
-        npi_module._NpiDetailCacheIdentity(**common_options_by_name)
-    )
+    unfiltered_key = npi_module._npi_detail_cache_key(npi_module._NpiDetailCacheIdentity(**common_options_by_name))
     exact_address_key = npi_module._npi_detail_cache_key(
         npi_module._NpiDetailCacheIdentity(
             **common_options_by_name,
@@ -37,23 +36,26 @@ def test_npi_detail_cache_key_tracks_exact_address_key():
 
 def test_overlay_query_types_optional_address_key_as_uuid():
     """Give PostgreSQL a stable type for nullable exact-address parameters."""
-    sql = npi_module._provider_directory_overlay_query_sql(
-        {"lat", "long", "address_key"}
-    )
+    sql = npi_module._provider_directory_overlay_query_sql({"lat", "long", "address_key"})
 
     assert sql.count("CAST(:address_key AS uuid)") == 2
     assert ":address_key IS NULL" not in sql
 
 
 @pytest.mark.asyncio
-async def test_address_overlay_serving_identity_uses_current_relation_oid(
+async def test_address_overlay_serving_identity_uses_logical_generations(
     monkeypatch,
 ):
-    """Bind response caching to both uncached address-serving relations."""
+    """Bind response caching to logical overlay and unified publication revisions."""
 
     class Row:
-        overlay_target_oid = 424242
-        unified_target_oid = 434343
+        overlay_generation = 334
+        overlay_updated_at = "2026-12-19T21:10:15.283243Z"
+        unified_lineage_id = "cc3dec1d-aa61-4db8-a0ec-e84aa490becb"
+        unified_generation = 46
+        unified_origin_lineage_id = None
+        unified_origin_generation = None
+        unified_published_at = None
 
     class Result:
         def first(self):
@@ -64,15 +66,15 @@ async def test_address_overlay_serving_identity_uses_current_relation_oid(
 
     assert (
         await npi_module._provider_directory_address_overlay_serving_identity()
-        == "overlay:oid:424242|unified:oid:434343"
+        == "overlay:gen:334:at:2026-12-19T21:10:15.283243Z"
+        "|unified:lin:cc3dec1d-aa61-4db8-a0ec-e84aa490becb:gen:46"
     )
-    assert (
-        "to_regclass(:overlay_table_ref)::oid::bigint"
-        in str(execute.await_args.args[0])
-    )
+    query_sql = str(execute.await_args.args[0])
+    assert "address_alias_artifact_state_v1" in query_sql
+    assert "entity_address_result_generation" in query_sql
+    assert "to_regclass" not in query_sql
     assert execute.await_args.kwargs["params"] == {
-        "overlay_table_ref": "mrf.provider_directory_address_overlay",
-        "unified_table_ref": "mrf.entity_address_unified",
+        "overlay_artifact_name": "provider_directory_address_overlay",
     }
 
 
@@ -168,15 +170,9 @@ def _install_exact_address_mocks(
     """Install deterministic NPI detail dependencies and return call spies."""
     detail_payload_map, overlay_payload_list = _address_key_detail_payloads(address_key)
     if candidate_address:
-        overlay_payload_list[0]["address_status"] = (
-            "payer_directory_candidate"
-        )
-    build_details = AsyncMock(
-        side_effect=[deepcopy(detail_payload_map), deepcopy(detail_payload_map)]
-    )
-    fetch_overlay = AsyncMock(
-        side_effect=[deepcopy(overlay_payload_list), deepcopy(overlay_payload_list)]
-    )
+        overlay_payload_list[0]["address_status"] = "payer_directory_candidate"
+    build_details = AsyncMock(side_effect=[deepcopy(detail_payload_map), deepcopy(detail_payload_map)])
+    fetch_overlay = AsyncMock(side_effect=[deepcopy(overlay_payload_list), deepcopy(overlay_payload_list)])
     monkeypatch.setattr(npi_module, "_build_npi_details", build_details)
     monkeypatch.setattr(
         npi_module,
@@ -218,9 +214,7 @@ async def test_get_npi_address_key_returns_exact_address_with_typed_evidence(
         monkeypatch,
         address_key,
     )
-    default_addresses, exact_addresses = await _get_default_and_exact_address_lists(
-        address_key
-    )
+    default_addresses, exact_addresses = await _get_default_and_exact_address_lists(address_key)
 
     assert [address["address_key"] for address in default_addresses] == [
         "00000000-0000-0000-0000-000000000001",
@@ -228,10 +222,7 @@ async def test_get_npi_address_key_returns_exact_address_with_typed_evidence(
         "00000000-0000-0000-0000-000000000003",
     ]
     assert [address["address_key"] for address in exact_addresses] == [address_key]
-    assert all(
-        "address_status" not in address
-        for address in default_addresses
-    )
+    assert all("address_status" not in address for address in default_addresses)
     assert exact_addresses[0]["provider_directory_sources"][0]["practitioner_roles"] == [
         {"resource_type": "PractitionerRole", "resource_id": "role-1"}
     ]
@@ -270,13 +261,7 @@ async def test_get_npi_preserves_uhc_candidate_status_after_address_dedup(
         "1518379601",
     )
     address_list = json.loads(operation_result.body)["address_list"]
-    candidate_address = next(
-        address
-        for address in address_list
-        if address["address_key"] == address_key
-    )
+    candidate_address = next(address for address in address_list if address["address_key"] == address_key)
 
-    assert candidate_address["address_status"] == (
-        "payer_directory_candidate"
-    )
+    assert candidate_address["address_status"] == ("payer_directory_candidate")
     assert "source_record_ids" not in candidate_address

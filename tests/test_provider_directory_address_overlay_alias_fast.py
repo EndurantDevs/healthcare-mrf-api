@@ -228,7 +228,7 @@ async def test_create_overlay_indexes_guards_and_parallel_fanout(monkeypatch):
     fhir_tx = _fake_fhir(db_tx)
     parallel_calls: list[int] = []
 
-    async def _fake_bounded(factories, concurrency):
+    async def _fake_bounded(factories, concurrency, **_kwargs):
         parallel_calls.append(concurrency)
         return [await factory() for factory in factories]
 

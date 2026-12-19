@@ -10751,8 +10751,24 @@ def _stub_staged_publish_db(
         status_calls.append((sql_text, params))
         return next((value for marker, value in status_responses.items() if marker in sql_text), "OK")
 
+    seen_overlay_catalog_checks: list[bool] = []
+
     async def fake_first(sql, **_params):
-        return ([], []) if "ARRAY(SELECT attname::text FROM pg_catalog.pg_attribute" in str(sql) else None
+        if "ARRAY(SELECT attname::text FROM pg_catalog.pg_attribute" not in str(sql):
+            return None
+        if not seen_overlay_catalog_checks:
+            seen_overlay_catalog_checks.append(True)
+            return ([], [])
+        return (
+            list(importer._provider_directory_address_overlay_columns()),
+            [
+                importer._address_overlay_index_name(importer.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, suffix)
+                for suffix in importer.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES
+            ],
+            "r",
+            None,
+            False,
+        )
 
     monkeypatch.setattr(importer.db, "status", fake_status)
     monkeypatch.setattr(importer.db, "scalar", _artifact_publish_scalar(row_count))
@@ -29212,6 +29228,7 @@ async def test_address_overlay_orphan_stage_cleanup_removes_only_valid_orphans(m
     owner_call, catalog_call = catalog_query.await_args_list
     owner_sql = str(owner_call.args[0])
     assert 'FROM "mrf"."import_run"' in owner_sql
+    assert "status NOT IN ('succeeded', 'failed', 'canceled')" in owner_sql
     assert "finished_at <= now() - make_interval" in owner_sql
     assert owner_call.kwargs == {
         "minimum_age_seconds": (importer.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_MIN_AGE_SECONDS),
@@ -29219,11 +29236,11 @@ async def test_address_overlay_orphan_stage_cleanup_removes_only_valid_orphans(m
     }
     catalog_sql = str(catalog_call.args[0])
     assert "pg_catalog.pg_class" in catalog_sql
-    assert "LIMIT :cleanup_limit" in catalog_sql
+    assert "LIMIT :scan_limit" in catalog_sql
     assert catalog_call.kwargs == {
         "schema_name": "mrf",
         "stage_name_pattern": "provider\\_directory\\_address\\_overlay\\_stage\\_%",
-        "cleanup_limit": importer.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_LIMIT,
+        "scan_limit": importer.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CATALOG_SCAN_LIMIT,
     }
     status.assert_awaited_once_with(f'DROP TABLE IF EXISTS "mrf"."{stages_by_status["orphan"]}";')
     assert stages_by_status["current"] not in str(status.await_args.args[0])
@@ -29250,7 +29267,25 @@ async def test_address_overlay_orphan_cleanup_fails_closed_without_run_ownership
 @pytest.mark.asyncio
 async def test_address_overlay_live_ensure_does_not_build_scope_index(monkeypatch):
     status = AsyncMock()
-    monkeypatch.setattr(importer.db, "first", AsyncMock(return_value=(["source_record_id"], [])))
+    monkeypatch.setattr(
+        importer.db,
+        "first",
+        AsyncMock(
+            side_effect=[
+                (["source_record_id"], []),
+                (
+                    list(importer._provider_directory_address_overlay_columns()),
+                    [
+                        importer._address_overlay_index_name(importer.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, suffix)
+                        for suffix in importer.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES
+                    ],
+                    "r",
+                    None,
+                    False,
+                ),
+            ]
+        ),
+    )
     monkeypatch.setattr(importer.db, "status", status)
 
     await importer._ensure_provider_directory_address_overlay_table("mrf")
