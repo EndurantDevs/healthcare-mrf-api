@@ -1,17 +1,40 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Join Trinity Health Michigan provider pages into Plan-Net resources that name no insurance network."""
+"""Join the provider pages of one health system into Plan-Net resources that name no insurance network."""
 
 from __future__ import annotations
 
 import re
 from collections import Counter
+from typing import NamedTuple
 
 from process.provider_roster_directory_normalization import _NPI, _id, _organization, _reference, _resource
-from process.trinity_health_michigan_directory_contract import ORG_NAME, RESOURCE_TYPES, URN
 
-HEALTH_SYSTEM_ID = f"{URN}-health-system"
-
+# A box is where mail goes: never an office, and not the suite of the street address it is printed with.
+PO_BOX = re.compile(r"P\.?\s*O\.?\s*Box\b", re.I)
 _SUFFIXES = frozenset({"JR", "SR", "II", "III", "IV", "V"})
+
+
+class Office(NamedTuple):
+    """One office of one clinician, as printed on the provider page."""
+
+    name: str
+    street: str
+    suite: str
+    city: str
+    state: str
+    zip_code: str
+    phone: str
+
+
+class Profile(NamedTuple):
+    """One provider page. Entries without a complete street address are counted, not kept."""
+
+    npi: str
+    name: str
+    specialties: tuple[str, ...]
+    offices: tuple[Office, ...]
+    unusable_offices: int
+    sex: str = ""
 
 
 def parse_person_name(listed_name):
@@ -36,15 +59,17 @@ def _telecom(phones):
     return {"telecom": contacts} if contacts else {}
 
 
-def _specialty(label):
+def _specialty(urn, label):
     # A nurse practitioner can be listed under Family Medicine, so a label is not a physician taxonomy code.
-    return {"coding": [{"system": f"urn:{URN}:specialty", "code": label, "display": label}], "text": label}
+    return {"coding": [{"system": f"urn:{urn}:specialty", "code": label, "display": label}], "text": label}
 
 
 class _Directory:
     """Clinicians by NPI and offices by name and address, merged across pages."""
 
-    def __init__(self, profiles):
+    def __init__(self, contract, profiles):
+        self._contract = contract
+        self._health_system_id = f"{contract.URN}-health-system"
         self.sites = set()
         self.names_by_npi = {}
         self.specialties_by_npi = {}
@@ -61,18 +86,18 @@ class _Directory:
         """Yield each resource once, grouped by family."""
         for site in sorted(self.sites):
             yield self._location(site)
-        yield _organization(HEALTH_SYSTEM_ID, ORG_NAME, "prvgrp")
+        yield _organization(self._health_system_id, self._contract.ORG_NAME, "prvgrp")
         practices = sorted({site.name for site in self.sites if site.name})
         for practice in practices:
             yield _organization(
-                _id("practice", practice), practice, "prvgrp", partOf=_reference("Organization", HEALTH_SYSTEM_ID)
+                _id("practice", practice), practice, "prvgrp", partOf=_reference("Organization", self._health_system_id)
             )
         for practice in practices:
             yield _resource(
                 "OrganizationAffiliation",
                 _id("affiliation", practice),
                 active=True,
-                organization=_reference("Organization", HEALTH_SYSTEM_ID),
+                organization=_reference("Organization", self._health_system_id),
                 participatingOrganization=_reference("Organization", _id("practice", practice)),
                 location=[
                     _reference("Location", _id("site", *site)) for site in sorted(self.sites) if site.name == practice
@@ -116,20 +141,20 @@ class _Directory:
             _id("role", npi, *site),
             active=True,
             practitioner=_reference("Practitioner", f"npi-{npi}"),
-            organization=_reference("Organization", practice or HEALTH_SYSTEM_ID),
+            organization=_reference("Organization", practice or self._health_system_id),
             location=[_reference("Location", _id("site", *site))],
-            specialty=[_specialty(label) for label in sorted(self.specialties_by_npi[npi])],
+            specialty=[_specialty(self._contract.URN, label) for label in sorted(self.specialties_by_npi[npi])],
             **_telecom(phones),
         )
 
 
-def normalize(profiles):
+def normalize(contract, profiles):
     """Return the resources of every page that names a clinician and an office, with the counts of the rest."""
     used_profiles = [profile for profile in profiles if profile.npi and profile.name and profile.offices]
-    resources = list(_Directory(used_profiles).resources())
+    resources = list(_Directory(contract, used_profiles).resources())
     counts = Counter(resource["resourceType"] for resource in resources)
     return resources, {
-        "resource_counts": {family: counts[family] for family in RESOURCE_TYPES},
+        "resource_counts": {family: counts[family] for family in contract.RESOURCE_TYPES},
         "profiles_used": len(used_profiles),
         "profiles_without_npi": sum(not profile.npi for profile in profiles),
         "profiles_without_office": sum(not profile.offices for profile in profiles),

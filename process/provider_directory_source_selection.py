@@ -25,6 +25,7 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
+from process import henry_ford_directory_integration as henry_ford_directory
 from process import hps_directory_integration as hps_directory
 from process import motivhealth_directory_integration as motivhealth_directory
 from process import mpcn_directory_integration as mpcn_directory
@@ -916,6 +917,7 @@ LOCATOR_ADAPTERS = (
     zelis_directory,
     ohio_health_choice_directory,
     trinity_health_michigan_directory,
+    henry_ford_directory,
     *ROSTER_ADAPTERS,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
