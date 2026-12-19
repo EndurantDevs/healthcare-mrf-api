@@ -850,3 +850,103 @@ async def test_v50_alembic_migration_upgrade_downgrade_and_offline_sql(monkeypat
         async with engine.begin() as cleanup_conn:
             await cleanup_conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
+
+
+async def _seed_deferred_generation_trigger_schema(conn, schema: str, v4_check: str, v4_relations: list[str]) -> None:
+    await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    await conn.execute(
+        text(
+            f'CREATE TABLE "{schema}"."reference_family_result_generation" ('
+            "importer_id text PRIMARY KEY, "
+            "local_lineage_id uuid NOT NULL, "
+            "local_generation bigint NOT NULL, "
+            "origin_lineage_id uuid, "
+            "origin_generation bigint, "
+            "published_at timestamptz, "
+            "source_revision_tracked boolean NOT NULL DEFAULT false, "
+            "serving_schema varchar(63), "
+            "serving_relation_names text[], "
+            f"CONSTRAINT reference_family_result_generation_shape_check CHECK ({v4_check}))"
+        )
+    )
+    await conn.execute(
+        text(
+            f'CREATE FUNCTION "{schema}".cms_serving_doctors_transition() RETURNS trigger '
+            "LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$"
+        )
+    )
+    await conn.execute(
+        text(
+            "CREATE CONSTRAINT TRIGGER cms_serving_doctors_transition "
+            f'AFTER INSERT OR UPDATE OR DELETE ON "{schema}"."reference_family_result_generation" '
+            f'DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "{schema}".cms_serving_doctors_transition()'
+        )
+    )
+    lineage = str(uuid4())
+    await conn.execute(
+        text(
+            f'INSERT INTO "{schema}"."reference_family_result_generation" '
+            "(importer_id, local_lineage_id, local_generation, origin_lineage_id, origin_generation, "
+            "published_at, serving_schema, serving_relation_names) "
+            "VALUES ('provider-quality', CAST(:lin AS uuid), 4, CAST(:lin AS uuid), 4, NOW(), :s, CAST(:rel AS text[]))"
+        ),
+        {"lin": lineage, "s": schema, "rel": v4_relations},
+    )
+
+
+@pytest.mark.asyncio
+async def test_v50_alembic_migration_flushes_deferred_generation_trigger(monkeypatch) -> None:
+    """Verify v5.0 migration flushes deferred constraint triggers before re-adding shape check."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    schema = f"pq_v50_trg_{uuid4().hex[:8]}"
+    mig_mod = _load_v50_migration()
+    v4_check = mig_mod._shape_check_expression(mig_mod._PROVIDER_QUALITY_V4_RELATIONS)
+    v4_relations = list(mig_mod._PROVIDER_QUALITY_V4_RELATIONS)
+    v5_relations = list(mig_mod._PROVIDER_QUALITY_V5_RELATIONS)
+    engine = create_async_engine(_database_url())
+    try:
+        async with engine.begin() as conn:
+            await _seed_deferred_generation_trigger_schema(conn, schema, v4_check, v4_relations)
+
+        monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema)
+        monkeypatch.delenv("DB_SCHEMA", raising=False)
+
+        def _run_upgrade(sync_conn) -> None:
+            ctx = MigrationContext.configure(connection=sync_conn, opts={"output_buffer": io.StringIO()})
+            mig_mod.op = Operations(ctx)
+            mig_mod.upgrade()
+
+        async with engine.connect() as conn:
+            autocommit_conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            await autocommit_conn.run_sync(_run_upgrade)
+            await autocommit_conn.run_sync(_run_upgrade)
+
+        async with engine.begin() as conn:
+            generation_row = (
+                await conn.execute(
+                    text(
+                        "SELECT local_generation, origin_generation, serving_relation_names "
+                        f'FROM "{schema}"."reference_family_result_generation" WHERE importer_id = :imp'
+                    ),
+                    {"imp": "provider-quality"},
+                )
+            ).one()
+            assert generation_row.local_generation == 5
+            assert generation_row.origin_generation == 5
+            assert list(generation_row.serving_relation_names) == v5_relations
+            con_row = (
+                await conn.execute(
+                    text(
+                        "SELECT condeferrable, condeferred FROM pg_catalog.pg_constraint "
+                        f'WHERE conrelid = \'"{schema}"."reference_family_result_generation"\'::regclass '
+                        "AND conname = 'cms_serving_doctors_transition' AND contype = 't'"
+                    )
+                )
+            ).one()
+            assert con_row.condeferrable is True and con_row.condeferred is True
+    finally:
+        async with engine.begin() as cleanup_conn:
+            await cleanup_conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()
