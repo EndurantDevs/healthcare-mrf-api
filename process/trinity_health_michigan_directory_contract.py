@@ -6,8 +6,8 @@ from __future__ import annotations
 import html
 import json
 import re
-from typing import NamedTuple
 
+from process.health_system_directory_normalization import PO_BOX, Office, Profile
 from process.provider_directory_projection_fhir_values import is_valid_npi
 
 OWNER_ID = "trinity-health-michigan"
@@ -36,7 +36,6 @@ _OFFICE_NAME = re.compile(r"<h4>(.*?)</h4>", re.S)
 _ADDRESS = re.compile(r"<address>(.*?)</address>", re.S)
 _PHONE = re.compile(r'href="tel:([^"]*)"')
 _CITY_LINE = re.compile(r"(.+?),\s*([A-Z]{2})\s+(\d{5})(?:[- ]?\d{4})?")
-_PO_BOX = re.compile(r"P\.?\s*O\.?\s*Box\b", re.I)
 # The site prints numbers such as 1000000020 for clinicians without an NPI. They pass the check
 # digit, but no NPI in NPPES (9.9 million in December 2026) has a digit four times in a row.
 _PLACEHOLDER_NPI = re.compile(r"(\d)\1{3}")
@@ -50,28 +49,6 @@ def require(condition, code):
     """Raise a source-scoped failure code."""
     if not condition:
         raise TrinityHealthMichiganDirectoryError(f"{PREFIX}_{code}")
-
-
-class Office(NamedTuple):
-    """One office of one clinician, as printed on the provider page."""
-
-    name: str
-    street: str
-    suite: str
-    city: str
-    state: str
-    zip_code: str
-    phone: str
-
-
-class Profile(NamedTuple):
-    """One provider page. Entries without a complete street address are counted, not kept."""
-
-    npi: str
-    name: str
-    specialties: tuple[str, ...]
-    offices: tuple[Office, ...]
-    unusable_offices: int
 
 
 def provider_url(slug):
@@ -114,12 +91,12 @@ def _office(markup):
     name, address, phone = _OFFICE_NAME.search(block), _ADDRESS.search(block), _PHONE.search(block)
     lines = [line for part in re.split(r"<br\s*/?>", address[1]) if (line := _text(part))] if address else []
     place = _CITY_LINE.fullmatch(lines[-1]) if len(lines) > 1 else None
-    if place is None or _PO_BOX.match(lines[0]):
+    if place is None or PO_BOX.match(lines[0]):
         return None
     return Office(
         _text(name[1]) if name else "",
         lines[0],
-        " ".join(lines[1:-1]),
+        " ".join(line for line in lines[1:-1] if not PO_BOX.match(line)),
         *place.groups(),
         html.unescape(phone[1]).strip() if phone else "",
     )

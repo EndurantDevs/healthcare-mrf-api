@@ -16,6 +16,7 @@ from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
 from process import first_health_directory_capture as first_health
 from process import guardian_directory_capture as guardian
+from process import henry_ford_directory_capture as henry_ford
 from process import hps_directory_capture as hps
 from process import motivhealth_directory_capture as motivhealth
 from process import mpcn_directory_capture as mpcn
@@ -86,6 +87,7 @@ def retry_locator(checkpoint):
         zelis,
         ohio_health_choice,
         trinity_health_michigan,
+        henry_ford,
         *ROSTER_ADAPTERS,
     ):
         if (

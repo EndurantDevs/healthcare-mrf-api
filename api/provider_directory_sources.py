@@ -26,6 +26,7 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
+from process import henry_ford_directory_integration as henry_ford_directory
 from process import hps_directory_integration as hps_directory
 from process import motivhealth_directory_integration as motivhealth_directory
 from process import mpcn_directory_integration as mpcn_directory
@@ -401,6 +402,13 @@ _LOCATOR_SOURCE_SPECS = (
         "trinity-health-michigan",
         "Trinity Health Michigan",
         "Health system directory of clinicians and their offices. It states no insurance network membership.",
+    ),
+    (
+        henry_ford_directory,
+        "henry-ford-health",
+        "Henry Ford Health",
+        "Health system directory of clinicians and their offices. It states no insurance network membership. "
+        "The pages print no NPI, so clinicians are matched to NPPES by name and office.",
     ),
 )
 

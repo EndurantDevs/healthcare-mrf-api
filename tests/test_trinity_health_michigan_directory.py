@@ -8,11 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from process import trinity_health_michigan_directory_capture as capture_module
+from process import health_system_directory_capture as capture_module
+from process import trinity_health_michigan_directory_capture as trinity_capture
 from process import trinity_health_michigan_directory_contract as contract
 from process import trinity_health_michigan_directory_integration as integration
 from process.ext.source_http_proxy import SourceProxyError, SourceProxyUnavailable
-from process.trinity_health_michigan_directory_normalization import normalize, parse_person_name
+from process.health_system_directory_normalization import Office, normalize, parse_person_name
 
 NPI_A, NPI_B, NPI_C, NPI_D = "1234567893", "1003000126", "1234506784", "1357924681"
 SourceError = contract.TrinityHealthMichiganDirectoryError
@@ -129,7 +130,7 @@ def publisher(monkeypatch):
 
 
 def _acquire(tmp_path, *, binding=None, pause=_ignore, **options):
-    return capture_module.acquire_directory(
+    return trinity_capture.acquire_directory(
         capture_module.CapturePlan(tmp_path, 10_000.0),
         "run-1",
         binding or _Binding(),
@@ -141,7 +142,7 @@ def _acquire(tmp_path, *, binding=None, pause=_ignore, **options):
 
 
 async def _prepare(capture, proof):
-    await capture_module.prepare_capture(None, capture, proof, progress=_ignore, cancel_check=_ignore)
+    await trinity_capture.prepare_capture(None, capture, proof, progress=_ignore, cancel_check=_ignore)
     return list(capture.iter_resources())
 
 
@@ -149,14 +150,15 @@ def test_page_gives_the_clinician_and_every_street_office():
     """Keep each office with its own phone, and count entries that are not a street office."""
     mailing = ("Example Billing", ["PO Box 10", "Exampleville, MI 48000"], "")
     unfinished = ("Example South", ["9 Test St"], "")
-    profile = contract.parse_profile(_page(offices=(MAIN_OFFICE, mailing, unfinished, NORTH_OFFICE)))
+    boxed = ("Example West", ["12 Test St", "PO Box 10", "Exampleville, MI 48000"], "")
+    profile = contract.parse_profile(_page(offices=(MAIN_OFFICE, mailing, unfinished, NORTH_OFFICE, boxed)))
     assert (profile.npi, profile.name, profile.specialties) == (NPI_A, "Alex Q Example, MD", ("Family Medicine",))
     assert profile.offices == (
-        contract.Office(
-            "Example Clinic & Lab", "100 Test St", "Ste 5", "Exampleville", "MI", "48000", "(555) 555-0100"
-        ),
+        Office("Example Clinic & Lab", "100 Test St", "Ste 5", "Exampleville", "MI", "48000", "(555) 555-0100"),
         # The call button below the last office does not say which office it reaches.
-        contract.Office("Example North", "O'Test Rd 7", "", "Sampleton", "MI", "48001", ""),
+        Office("Example North", "O'Test Rd 7", "", "Sampleton", "MI", "48001", ""),
+        # The box printed below a street address is not a suite.
+        Office("Example West", "12 Test St", "", "Exampleville", "MI", "48000", ""),
     )
     assert profile.unusable_offices == 2
     assert contract.parse_profile(_page(offices=(NORTH_OFFICE,))).offices[0].phone == "(555) 555-0199"
@@ -215,7 +217,7 @@ def test_pages_join_into_resources_without_a_network():
         _page(None, "Robin Test, PT"),
         _page(NPI_B, "Casey Sample, NP", ()),
     ]
-    resources, facts_by_name = normalize([contract.parse_profile(page) for page in pages])
+    resources, facts_by_name = normalize(contract, [contract.parse_profile(page) for page in pages])
     assert facts_by_name["resource_counts"] == {
         "Location": 2,
         "Organization": 3,

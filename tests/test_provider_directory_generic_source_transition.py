@@ -26,6 +26,7 @@ from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
 from process import first_health_directory_capture as first_health
 from process import guardian_directory_capture as guardian
+from process import henry_ford_directory_capture as henry_ford
 from process import hps_directory_capture as hps
 from process import motivhealth_directory_capture as motivhealth
 from process import mpcn_directory_capture as mpcn
@@ -2118,6 +2119,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         zelis,
         ohio_health_choice,
         trinity_health_michigan,
+        henry_ford,
     ],
     ids=[
         "generic",
@@ -2155,6 +2157,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "zelis",
         "ohio_health_choice",
         "trinity_health_michigan",
+        "henry_ford",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):

@@ -42,8 +42,9 @@ practitioner can be listed under a physician specialty.
 
 The source does not import:
 
-- clinicians without a valid NPI, mostly physical therapists and trainers, about 5% of the pages;
+- clinicians whose page prints no valid NPI and who have no clear match in NPPES by name and office;
 - clinicians without an office, about 4% of the pages;
-- post office boxes, because they are mailing addresses.
+- post office boxes, because they are mailing addresses. A box printed below a street address
+  is left out and the street address is kept.
 
 The run proof counts each of these groups.
