@@ -32,6 +32,7 @@ from process.ext.utils import (
     push_objects,
     return_checksum,
 )
+from process.mrf_publication_receipt import retry_mrf_publication_lock
 from process.plan_summary import rebuild_plan_search_summary
 from process.redis_config import build_redis_settings
 from process.reference_family_result_generation import (
@@ -307,6 +308,20 @@ async def _swap_attribute_stage(cls, table_model, db_schema: str) -> None:
         )
 
 
+async def _publish_attribute_family(processing_classes, table_models, db_schema: str) -> None:
+    """Swap the staged family and record its generation atomically, with short lock waits."""
+
+    async with db.transaction():
+        await db.status("SET LOCAL lock_timeout = '100ms'")
+        for cls, table_model in zip(processing_classes, table_models, strict=True):
+            await _swap_attribute_stage(cls, table_model, db_schema)
+        await publish_local_reference_family_generation(
+            db,
+            importer_id="plan-attributes",
+            schema_name=db_schema,
+        )
+
+
 async def finalize_attribute_tables(ctx):
     """Finalize staged attribute tables after worker shutdown."""
 
@@ -334,14 +349,7 @@ async def finalize_attribute_tables(ctx):
         raise RuntimeError("Required plan attribute stages are missing: " + ", ".join(missing_tables))
     for cls, table_model in zip(processing_classes, table_models, strict=True):
         await _finalize_attribute_stage(cls, table_model, db_schema)
-    async with db.transaction():
-        for cls, table_model in zip(processing_classes, table_models, strict=True):
-            await _swap_attribute_stage(cls, table_model, db_schema)
-        await publish_local_reference_family_generation(
-            db,
-            importer_id="plan-attributes",
-            schema_name=db_schema,
-        )
+    await retry_mrf_publication_lock(_publish_attribute_family, processing_classes, table_models, db_schema)
     context["tables_prepared"] = False
     _TABLE_STATE_BY_KEY["is_prepared"] = False
     if await _is_table_available(db_schema, "plan"):
