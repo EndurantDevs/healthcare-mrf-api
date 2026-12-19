@@ -274,6 +274,68 @@ async def _optional_npi_ranges(
     return [*issued, (_ISSUED_NPI_END, ranges[-1][1])]
 
 
+async def _overlay_ctid_ranges(
+    native,
+    db_schema: str,
+    table_name: str,
+    shards: int,
+) -> list[tuple[int, int | None]]:
+    """Partition a heap into disjoint block ranges via pg_relation_size (AccessShareLock only)."""
+    from db.plan_release_storage import storage_relation
+
+    if shards <= 1:
+        return []
+    resolved_table = native.candidate_preparation.table_name(table_name)
+    size_record = await native.preparation_admission.read_first(
+        native.db,
+        "SELECT (pg_relation_size(to_regclass(:rel)) / current_setting('block_size')::bigint)::bigint AS pages",
+        rel=storage_relation(db_schema, resolved_table),
+    )
+    if not size_record:
+        return []
+    pages = int(size_record._mapping.get("pages") or 0)
+    if pages <= 0:
+        return []
+    effective_shards = min(shards, pages)
+    if effective_shards <= 1:
+        return []
+    step = pages // effective_shards
+    remainder = pages % effective_shards
+    ranges: list[tuple[int, int | None]] = []
+    start = 0
+    for idx in range(effective_shards):
+        width = step + (1 if idx < remainder else 0)
+        end = None if idx == effective_shards - 1 else start + width
+        ranges.append((start, end))
+        start += width
+    return ranges
+
+
+async def _expand_ctid_overlay_selects(
+    native,
+    db_schema: str,
+    source_selects: list[str],
+    available_relation_map: dict[str, bool],
+    source_table_shards: int,
+) -> tuple[list[str], bool]:
+    """Expand scoped full-refresh overlay queries into disjoint Tid Range Scan shards."""
+    ctid_marker = native.candidate_preparation.FULL_OVERLAY_CTID_MARKER
+    uses_ctid_overlay = any(ctid_marker in select_sql for select_sql in source_selects)
+    if not uses_ctid_overlay:
+        return source_selects, False
+    overlay_ctid_ranges = (
+        await _overlay_ctid_ranges(native, db_schema, "provider_directory_address_overlay", source_table_shards)
+        if available_relation_map.get("provider_directory_address_overlay", False)
+        else []
+    )
+    expanded_selects = [
+        sharded_select
+        for select_sql in source_selects
+        for sharded_select in partial_projection.expand_overlay_ctid_shards(select_sql, overlay_ctid_ranges)
+    ]
+    return expanded_selects, True
+
+
 async def _full_source_shards(
     native,
     db_schema: str,
@@ -282,13 +344,18 @@ async def _full_source_shards(
     *,
     source_table_shards: int,
 ) -> list[str]:
-    """Shard full-refresh NPI-backed source queries across each table's NPI bounds."""
-    has_overlay_index = available_relation_map.get(
-        "provider_directory_address_overlay", False
-    ) and await partial_projection._has_npi_index(native, db_schema)
+    """Shard full-refresh NPI-backed source queries across each table's NPI bounds or overlay ctid ranges."""
+    expanded_selects, uses_ctid_overlay = await _expand_ctid_overlay_selects(
+        native, db_schema, source_selects, available_relation_map, source_table_shards
+    )
+    has_overlay_index = (
+        not uses_ctid_overlay
+        and available_relation_map.get("provider_directory_address_overlay", False)
+        and await partial_projection._has_npi_index(native, db_schema)
+    )
     return native._shard_source_selects(
         db_schema,
-        source_selects,
+        expanded_selects,
         npi_address_ranges=await _optional_npi_ranges(
             native,
             db_schema,

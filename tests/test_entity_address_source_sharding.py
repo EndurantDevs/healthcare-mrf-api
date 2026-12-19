@@ -301,3 +301,131 @@ async def test_optional_npi_ranges_keep_shards_on_issued_npis(monkeypatch):
     issued_only = native._integer_ranges(1003000126, 1992999031, 4)
     monkeypatch.setattr(native, "_npi_table_ranges", AsyncMock(return_value=issued_only))
     assert await source_sharding._optional_npi_ranges(native, "mrf", "overlay", 4, is_enabled=True) == issued_only
+
+
+def test_scoped_full_overlay_source_sql_routes_each_dataset_to_single_table():
+    """Scoped full overlay emits inline VALUES, lazy CASE dispatch, and per-shard distinct-NPI context."""
+    preparation = native.candidate_preparation
+    available_relation_map = {
+        "npi": True,
+        "npi_address": True,
+        "provider_directory_source": True,
+        "provider_directory_endpoint_dataset": True,
+        "provider_directory_dataset_resource": True,
+        "provider_directory_address_overlay": True,
+        "provider_directory_address_overlay.member_record_ids": True,
+    }
+    empty_sql = preparation.scoped_full_overlay_source_sql(native, "mrf", available_relation_map, ())
+    assert "WHERE FALSE" in empty_sql
+    assert native._uses_provider_directory_overlay("mrf", [empty_sql]) is True
+
+    single_scope = (
+        preparation.ActiveOverlayScopeRow("src_a", "ds_1", "run-:foo", "mrf"),
+        preparation.ActiveOverlayScopeRow("src_b", "ds_2", "run_2", "mrf"),
+    )
+    single_sql = preparation.scoped_full_overlay_source_sql(native, "mrf", available_relation_map, single_scope)
+    assert "VALUES" in single_sql
+    assert "('run-' || chr(58) || 'foo')::varchar" in single_sql
+    assert "(CASE " not in single_sql
+    assert 'FROM "mrf"."provider_directory_dataset_resource" AS dataset_resource' in single_sql
+    assert "overlay.member_record_ids IS NOT NULL" in single_sql
+    assert "shard_npis AS MATERIALIZED" in single_sql
+    assert "shard_npi_context AS MATERIALIZED" in single_sql
+    assert "JOIN shard_npi_context AS ctx" in single_sql
+    assert "LEFT JOIN shard_npi_context AS ctx" not in single_sql
+    assert "FROM mrf.provider_directory_address_overlay AS overlay" in single_sql
+    assert native._uses_provider_directory_overlay("mrf", [single_sql]) is True
+    assert single_sql.index("overlay.npi BETWEEN 1000000000 AND 9999999999") < single_sql.index(
+        '"mrf"."provider_directory_dataset_resource"'
+    )
+
+    multi_scope = (
+        preparation.ActiveOverlayScopeRow("src_a", "ds_1", "run_1", "mrf"),
+        preparation.ActiveOverlayScopeRow("src_a2", "ds_1b", "run_1b", "mrf"),
+        preparation.ActiveOverlayScopeRow("src_b", "ds_2", "run_2", "EditionB"),
+        preparation.ActiveOverlayScopeRow("src_c", "ds_3", "run_3", "edition_c"),
+        preparation.ActiveOverlayScopeRow("src_d", "ds_4", "run_4", "edition_c"),
+    )
+    multi_sql = preparation.scoped_full_overlay_source_sql(
+        native, "mrf", available_relation_map, multi_scope, has_member_record_ids=False
+    )
+    assert "(CASE " in multi_sql
+    assert (
+        'WHEN scope.dataset_id = \'ds_2\' THEN EXISTS (SELECT 1 FROM "EditionB"."provider_directory_dataset_resource"'
+        in multi_sql
+    )
+    assert (
+        "WHEN scope.dataset_id IN ('ds_3', 'ds_4') THEN EXISTS (SELECT 1 FROM \"edition_c\".\"provider_directory_dataset_resource\""
+        in multi_sql
+    )
+    assert 'ELSE EXISTS (SELECT 1 FROM "mrf"."provider_directory_dataset_resource"' in multi_sql
+    assert "WHEN scope.dataset_id = 'ds_1b'" not in multi_sql
+    assert "member_record_ids" not in multi_sql
+
+
+def test_expand_overlay_ctid_shards_ignores_marker_inside_string_literal():
+    """Literal marker text inside a quoted ID must never be mutated into a shard predicate."""
+    marker = native.candidate_preparation.FULL_OVERLAY_CTID_MARKER
+    sql_with_literal = f"VALUES ('{marker}')"
+    assert partial_projection.expand_overlay_ctid_shards(sql_with_literal, [(0, 1), (1, None)]) == [sql_with_literal]
+
+
+@pytest.mark.asyncio
+async def test_scoped_full_overlay_uses_disjoint_ctid_shards_without_npi_index(monkeypatch):
+    """Scoped full-refresh overlay splits by disjoint ctid block ranges with an open-ended tail shard."""
+    preparation = native.candidate_preparation
+    available_relation_map = {
+        "npi": False,
+        "npi_address": False,
+        "provider_directory_source": True,
+        "provider_directory_endpoint_dataset": True,
+        "provider_directory_dataset_resource": True,
+        "provider_directory_address_overlay": True,
+        "provider_directory_address_overlay.member_record_ids": True,
+    }
+    scope = (preparation.ActiveOverlayScopeRow("src_a", "ds_1", "run_1", "edition_a"),)
+    with preparation.bind_active_overlay_scope(scope):
+        unsharded = native._provider_directory_partial_overlay_source_select("mrf", available_relation_map)
+    assert preparation.FULL_OVERLAY_CTID_MARKER in unsharded
+
+    index_check = AsyncMock(return_value=False)
+    monkeypatch.setattr(partial_projection, "_has_npi_index", index_check)
+    monkeypatch.setattr(
+        native.preparation_admission,
+        "read_first",
+        AsyncMock(return_value=type("Row", (), {"_mapping": {"pages": 10}})()),
+    )
+    shards = await source_sharding.maybe_shard_source_selects(
+        native,
+        "mrf",
+        [unsharded],
+        available_relation_map,
+        source_table_shards=3,
+        test_limit_per_source=None,
+        partial_source_refresh=False,
+        affected_group_table=None,
+    )
+    index_check.assert_not_called()
+    assert len(shards) == 3
+    assert "AND overlay.ctid >= '(0,0)'::tid AND overlay.ctid < '(4,0)'::tid" in shards[0]
+    assert "AND overlay.ctid >= '(4,0)'::tid AND overlay.ctid < '(7,0)'::tid" in shards[1]
+    assert "AND overlay.ctid >= '(7,0)'::tid" in shards[2]
+    assert "AND overlay.ctid <" not in shards[2]
+    assert all(preparation.FULL_OVERLAY_CTID_MARKER not in shard for shard in shards)
+    assert all("AS overlay_rows WHERE" not in shard for shard in shards)
+
+    monkeypatch.setattr(
+        native.preparation_admission,
+        "read_first",
+        AsyncMock(return_value=type("Row", (), {"_mapping": {"pages": 2}})()),
+    )
+    capped = await source_sharding._overlay_ctid_ranges(native, "mrf", "provider_directory_address_overlay", 8)
+    assert capped == [(0, 1), (1, None)]
+
+    monkeypatch.setattr(
+        native.preparation_admission,
+        "read_first",
+        AsyncMock(return_value=type("Row", (), {"_mapping": {"pages": 0}})()),
+    )
+    empty = await source_sharding._overlay_ctid_ranges(native, "mrf", "provider_directory_address_overlay", 4)
+    assert empty == []
