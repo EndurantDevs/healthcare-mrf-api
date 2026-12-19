@@ -450,6 +450,29 @@ def _full_overlay_shards(select_sql, npi_ranges):
     ]
 
 
+def expand_overlay_ctid_shards(
+    select_sql: str,
+    ctid_ranges: list[tuple[int, int | None]],
+) -> list[str]:
+    """Split a scoped full-refresh overlay query into disjoint Tid Range Scan shards."""
+    line_marker = candidate_preparation._FULL_OVERLAY_CTID_LINE
+    if not ctid_ranges or line_marker not in select_sql:
+        return [select_sql]
+    if select_sql.count(line_marker) != 1:
+        return [select_sql]
+    sharded_selects: list[str] = []
+    for start_block, end_block in ctid_ranges:
+        if end_block is None:
+            predicate = f"\n               AND overlay.ctid >= '({start_block},0)'::tid\n"
+        else:
+            predicate = (
+                f"\n               AND overlay.ctid >= '({start_block},0)'::tid"
+                f" AND overlay.ctid < '({end_block},0)'::tid\n"
+            )
+        sharded_selects.append(select_sql.replace(line_marker, predicate, 1))
+    return sharded_selects
+
+
 def expand_overlay_shards(select_sql: str, npi_ranges: list[tuple[int, int]]) -> list[str]:
     """Split a cached or uncached Provider Directory overlay query across disjoint NPI ranges."""
     if not npi_ranges:

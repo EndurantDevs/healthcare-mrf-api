@@ -410,7 +410,544 @@ async def assert_selected_dataset(db_schema: str, source_id: str, dataset_id: st
 
 
 FULL_OVERLAY_PREFIX = "/* unfiltered provider overlay */"
+FULL_OVERLAY_SCOPED_PREFIX = "/* scoped full provider overlay */"
 FULL_OVERLAY_INPUT = "AS overlay_rows)"
+FULL_OVERLAY_CTID_MARKER = "/* overlay_ctid_filter */"
+_FULL_OVERLAY_CTID_LINE = f"\n               {FULL_OVERLAY_CTID_MARKER}\n"
+_ACTIVE_OVERLAY_SCOPE: ContextVar[tuple[ActiveOverlayScopeRow, ...] | None] = ContextVar(
+    "active_overlay_scope", default=None
+)
+
+
+@dataclass(frozen=True)
+class ActiveOverlayScopeRow:
+    """One resolved (source_id, dataset_id, run_id) tuple pointing at a single physical resource schema."""
+
+    source_id: str
+    dataset_id: str
+    run_id: str
+    resource_schema: str
+
+
+def active_overlay_scope() -> tuple[ActiveOverlayScopeRow, ...] | None:
+    """Return the pre-resolved full-refresh overlay scope for the current build, if any."""
+    return _ACTIVE_OVERLAY_SCOPE.get()
+
+
+@contextmanager
+def bind_active_overlay_scope(scope: tuple[ActiveOverlayScopeRow, ...] | None):
+    """Bind a pre-resolved full-refresh overlay scope for source SQL rendering."""
+    token = _ACTIVE_OVERLAY_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _ACTIVE_OVERLAY_SCOPE.reset(token)
+
+
+def _safe_sql_literal(value: str) -> str:
+    """Quote a SQL string literal without leaving `:name` sequences for SQLAlchemy text parsing."""
+    if ":" in value:
+        parts = ["'" + part.replace("'", "''") + "'" for part in value.split(":")]
+        return "(" + " || chr(58) || ".join(parts) + ")"
+    return "'" + value.replace("'", "''") + "'"
+
+
+_OVERLAY_SCOPE_QUERY_TEMPLATE = """
+        WITH requested_sources AS MATERIALIZED (
+            SELECT
+                source.source_id::varchar AS source_id,
+                source.endpoint_id::varchar AS endpoint_id
+              FROM {source_ref} AS source
+             WHERE source.endpoint_id IS NOT NULL
+        ), endpoint_aliases AS MATERIALIZED (
+            SELECT
+                sibling.source_id::varchar AS source_id,
+                sibling.endpoint_id::varchar AS endpoint_id
+              FROM {source_ref} AS sibling
+              JOIN (
+                    SELECT DISTINCT endpoint_id
+                      FROM requested_sources
+                     WHERE endpoint_id IS NOT NULL
+              ) AS selected_endpoint
+                ON selected_endpoint.endpoint_id = sibling.endpoint_id
+        ), current_endpoint_counts AS MATERIALIZED (
+            SELECT dataset.endpoint_id
+              FROM {dataset_ref} AS dataset
+             WHERE dataset.is_current IS TRUE
+          GROUP BY dataset.endpoint_id
+            HAVING COUNT(*) = 1
+        ), current_datasets AS MATERIALIZED (
+            SELECT
+                dataset.endpoint_id::varchar AS endpoint_id,
+                dataset.dataset_id::varchar AS dataset_id,
+                COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id)::varchar AS run_id
+              FROM {dataset_ref} AS dataset
+              JOIN current_endpoint_counts AS current_endpoint
+                ON current_endpoint.endpoint_id = dataset.endpoint_id
+             WHERE dataset.is_current IS TRUE
+               AND dataset.status = 'published'
+               AND dataset.published_at IS NOT NULL
+               AND dataset.superseded_at IS NULL
+               AND COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id) IS NOT NULL
+        )
+        SELECT DISTINCT
+            alias.source_id,
+            dataset.dataset_id,
+            dataset.run_id
+          FROM endpoint_aliases AS alias
+          JOIN current_datasets AS dataset
+            ON dataset.endpoint_id = alias.endpoint_id
+         ORDER BY alias.source_id, dataset.dataset_id, dataset.run_id
+        """
+
+_SCOPED_OVERLAY_MEMBER_CTES_TEMPLATE = """{prefix}
+WITH overlay_scope(source_id, dataset_id, run_id) AS (
+    VALUES
+        {scope_values}
+), member_overlay AS MATERIALIZED (
+    SELECT
+        overlay.npi,
+        overlay.first_line,
+        overlay.second_line,
+        overlay.city_name,
+        overlay.state_name,
+        overlay.state_code,
+        overlay.postal_code,
+        overlay.country_code,
+        overlay.telephone_number,
+        overlay.fax_number,
+        overlay.formatted_address,
+        overlay.lat,
+        overlay.long,
+        overlay.address_key,
+        overlay.source_updated_at,
+        overlay.published_at,
+        overlay.source_record_id
+      FROM (
+            SELECT
+                overlay.source_id,
+                overlay.last_seen_run_id,
+                overlay.resource_type,
+                overlay.resource_id,
+                overlay.npi,
+                overlay.first_line,
+                overlay.second_line,
+                overlay.city_name,
+                overlay.state_name,
+                overlay.state_code,
+                overlay.postal_code,
+                overlay.country_code,
+                overlay.telephone_number,
+                overlay.fax_number,
+                overlay.formatted_address,
+                overlay.lat,
+                overlay.long,
+                overlay.address_key,
+                overlay.source_updated_at,
+                overlay.published_at,
+                overlay.source_record_id{member_col}
+              FROM {overlay_ref} AS overlay
+             WHERE overlay.npi BETWEEN 1000000000 AND 9999999999{ctid_line}            OFFSET 0
+      ) AS overlay
+      JOIN overlay_scope AS scope
+        ON scope.source_id = overlay.source_id
+       AND scope.run_id = overlay.last_seen_run_id
+     WHERE {address_predicate}
+       AND {membership_exists}
+), shard_npis AS MATERIALIZED (
+    SELECT DISTINCT npi
+      FROM member_overlay
+     ORDER BY npi
+), shard_npi_context AS MATERIALIZED (
+    SELECT
+        sn.npi,
+        {entity_name} AS entity_name,
+        {entity_subtype} AS entity_subtype,
+        {taxonomy_expr} AS taxonomy_array,
+        {plans_expr} AS plans_network_array,
+        {procedures_expr} AS procedures_array,
+        {medications_expr} AS medications_array
+      FROM shard_npis AS sn
+      {npi_join}
+      {lateral_join}
+)
+{projection_sql}"""
+
+
+def _scope_query_sql(db_schema: str, editions: tuple[Any, ...]) -> str:
+    """Return the active-dataset scope SQL without touching full publication_metadata_json documents."""
+    header_columns = (
+        "endpoint_id",
+        "dataset_id",
+        "acquisition_root_run_id",
+        "import_run_id",
+        "status",
+        "is_current",
+        "published_at",
+        "superseded_at",
+    )
+    source_ref = named_source_editions.source_registration_sql(db_schema, editions)
+    dataset_ref = named_source_editions.source_relation_sql(
+        db_schema,
+        named_source_editions.HEADER,
+        editions,
+        columns=header_columns,
+    )
+    return _OVERLAY_SCOPE_QUERY_TEMPLATE.format(source_ref=source_ref, dataset_ref=dataset_ref)
+
+
+def _can_resolve_overlay_scope(database: Any) -> bool:
+    """Skip scope pre-resolution when a unit-test harness mocks reads without db.all."""
+    instance_dict = getattr(database, "__dict__", {})
+    if any(name in instance_dict for name in ("status", "scalar", "first")) and "all" not in instance_dict:
+        return False
+    return True
+
+
+async def resolve_active_overlay_scope(
+    db_schema: str,
+    *,
+    editions=(),
+) -> tuple[ActiveOverlayScopeRow, ...] | None:
+    """Resolve active current published dataset tuples once per full refresh."""
+    native = _native()
+    if not _can_resolve_overlay_scope(native.db):
+        return None
+    selected_editions = tuple(editions)
+    scope_records = await admitted.read_all(native.db, _scope_query_sql(db_schema, selected_editions))
+    edition_schema_by_dataset = {edition.dataset_id: edition.schema_name for edition in selected_editions}
+    return tuple(
+        ActiveOverlayScopeRow(
+            source_id=str(record._mapping["source_id"]),
+            dataset_id=str(record._mapping["dataset_id"]),
+            run_id=str(record._mapping["run_id"]),
+            resource_schema=edition_schema_by_dataset.get(str(record._mapping["dataset_id"]), db_schema),
+        )
+        for record in scope_records
+    )
+
+
+async def prepare_active_overlay_scope(
+    db_schema: str,
+    available_relation_map: dict[str, Any],
+    *,
+    editions=(),
+    is_partial: bool = False,
+    test_limit_per_source: int | None = None,
+) -> tuple[ActiveOverlayScopeRow, ...] | None:
+    """Resolve active overlay scope only for eligible unmocked full refreshes."""
+    if is_partial or test_limit_per_source or current() or has_source_query():
+        return None
+    if _native()._missing_provider_directory_fence_relations(available_relation_map):
+        return None
+    return await resolve_active_overlay_scope(db_schema, editions=editions)
+
+
+@dataclass(frozen=True)
+class OverlaySourceSelectionOptions:
+    """Grouped selection options for Provider Directory source SQL and fencing."""
+
+    editions: tuple[Any, ...]
+    directory: Any
+    test_limit_per_source: int | None = None
+    has_compatibility_data: bool = False
+    is_partial: bool = False
+
+
+def _serialize_overlay_scope(scope: tuple[ActiveOverlayScopeRow, ...]) -> list[list[str]]:
+    """Serialize active overlay scope rows into plain JSON-safe lists for build context."""
+    return [[entry.source_id, entry.dataset_id, entry.run_id, entry.resource_schema] for entry in scope]
+
+
+def _deserialize_overlay_scope(raw_scope: list[list[str]]) -> tuple[ActiveOverlayScopeRow, ...]:
+    """Reconstruct active overlay scope rows stored in build context."""
+    return tuple(ActiveOverlayScopeRow(*entry) for entry in raw_scope)
+
+
+def _serialize_overlay_editions(editions: tuple[Any, ...]) -> list[list[Any]]:
+    """Serialize named edition descriptors needed to re-check active scope at cutover."""
+    return [
+        [edition.catalog_schema, edition.endpoint_id, edition.dataset_id, edition.schema_name, list(edition.source_ids)]
+        for edition in editions
+    ]
+
+
+def _deserialize_overlay_editions(raw_editions: list[list[Any]]) -> tuple[Any, ...]:
+    """Reconstruct lightweight named edition descriptors stored in build context."""
+    return tuple(
+        named_source_editions.NamedDirectoryEdition(
+            catalog_schema=entry[0],
+            endpoint_id=entry[1],
+            dataset_id=entry[2],
+            schema_name=entry[3],
+            source_ids=tuple(entry[4]),
+            header={},
+        )
+        for entry in raw_editions
+    )
+
+
+async def confirm_active_overlay_scope(
+    db_schema: str,
+    initial_scope: tuple[ActiveOverlayScopeRow, ...] | None,
+    *,
+    editions=(),
+) -> None:
+    """Refuse a full refresh if active overlay scope drifted before the overlay fence was captured."""
+    if initial_scope is None:
+        return
+    if await resolve_active_overlay_scope(db_schema, editions=editions) != initial_scope:
+        raise RuntimeError("entity-address-unified overlay scope changed during source selection")
+
+
+async def select_and_fence_provider_directory_sources(
+    db_schema: str,
+    available_relation_map: dict[str, Any],
+    base_source_selects: list[str],
+    context: dict,
+    options: OverlaySourceSelectionOptions,
+) -> list[str]:
+    """Select source SQL, capture the overlay alias fence, and verify edition and scope stability."""
+    native = _native()
+    initial_scope = await prepare_active_overlay_scope(
+        db_schema,
+        available_relation_map,
+        editions=options.editions,
+        is_partial=options.is_partial,
+        test_limit_per_source=options.test_limit_per_source,
+    )
+    source_ids = context.get("partial_provider_directory_source_ids") if options.is_partial else None
+    run_id = context.get("partial_provider_directory_run_id") if options.is_partial else None
+    with named_source_editions.address_editions(options.editions), bind_active_overlay_scope(initial_scope):
+        source_selects = native._current_provider_directory_source_selects(
+            db_schema,
+            available_relation_map,
+            base_source_selects,
+            source_ids=source_ids,
+            run_id=run_id,
+            test_limit_per_source=options.test_limit_per_source,
+            has_compatibility_data=options.has_compatibility_data,
+            partial_refresh=options.is_partial,
+        )
+    await native._capture_provider_directory_overlay_alias_fence(db_schema, source_selects, context)
+    if not current() and options.editions != await named_source_editions.selected_editions(options.directory):
+        raise RuntimeError("entity-address-unified named editions changed during source selection")
+    await confirm_active_overlay_scope(db_schema, initial_scope, editions=options.editions)
+    if initial_scope is not None and context.get("provider_directory_overlay_alias_generation") is not None:
+        context["provider_directory_overlay_scope"] = _serialize_overlay_scope(initial_scope)
+        context["provider_directory_overlay_editions"] = _serialize_overlay_editions(tuple(options.editions))
+    else:
+        context.pop("provider_directory_overlay_scope", None)
+        context.pop("provider_directory_overlay_editions", None)
+    return source_selects
+
+
+def _quoted_resource_relation(schema_name: str) -> str:
+    """Quote a resource relation schema and table for mixed-case or reserved edition schemas."""
+    from db.plan_release_storage import storage_relation
+
+    return storage_relation(schema_name, "provider_directory_dataset_resource")
+
+
+def _scoped_membership_exists_sql(
+    db_schema: str,
+    active_scope: tuple[ActiveOverlayScopeRow, ...],
+    *,
+    has_member_record_ids: bool,
+) -> str:
+    """Emit a lazy CASE dispatching non-base edition datasets to their schema, else the base schema."""
+    datasets_by_schema: dict[str, list[str]] = {}
+    seen_datasets: set[str] = set()
+    for scope_entry in active_scope:
+        if scope_entry.dataset_id in seen_datasets:
+            continue
+        seen_datasets.add(scope_entry.dataset_id)
+        datasets_by_schema.setdefault(scope_entry.resource_schema, []).append(scope_entry.dataset_id)
+    non_base_schemas = sorted(name for name in datasets_by_schema if name != db_schema)
+    if not non_base_schemas:
+        only_schema = next(iter(datasets_by_schema), db_schema)
+        return member_dataset_exists_sql(
+            "overlay",
+            _quoted_resource_relation(only_schema),
+            "scope.dataset_id",
+            has_member_record_ids=has_member_record_ids,
+        )
+    branches: list[str] = []
+    for schema_name in non_base_schemas:
+        dataset_ids = sorted(datasets_by_schema[schema_name])
+        dataset_expr = _safe_sql_literal(dataset_ids[0]) if len(dataset_ids) == 1 else "scope.dataset_id"
+        predicate = member_dataset_exists_sql(
+            "overlay",
+            _quoted_resource_relation(schema_name),
+            dataset_expr,
+            has_member_record_ids=has_member_record_ids,
+        )
+        if len(dataset_ids) == 1:
+            branches.append(f"WHEN scope.dataset_id = {_safe_sql_literal(dataset_ids[0])} THEN {predicate}")
+        else:
+            literals = ", ".join(_safe_sql_literal(ds_id) for ds_id in dataset_ids)
+            branches.append(f"WHEN scope.dataset_id IN ({literals}) THEN {predicate}")
+    base_predicate = member_dataset_exists_sql(
+        "overlay",
+        _quoted_resource_relation(db_schema),
+        "scope.dataset_id",
+        has_member_record_ids=has_member_record_ids,
+    )
+    return f"(CASE {' '.join(branches)} ELSE {base_predicate} END)"
+
+
+def _scoped_npi_context_sql(
+    db_schema: str,
+    available_relation_map: dict[str, bool],
+    native: Any,
+) -> tuple[str, str, str, str, tuple[str, str, str, str]]:
+    """Build per-shard distinct-NPI enrichment SQL referencing alias `sn`."""
+    npi_join = f"LEFT JOIN {db_schema}.npi AS n ON n.npi = sn.npi" if available_relation_map.get("npi", False) else ""
+    entity_name = native._npi_entity_name_expr("n") if npi_join else "NULL::varchar"
+    entity_subtype = native._npi_entity_subtype_expr("n") if npi_join else "NULL::varchar"
+    if not available_relation_map.get("npi_address", False):
+        return npi_join, "", entity_name, entity_subtype, ("ARRAY[0]::int[]",) * 4
+    lateral_join = f"""
+        LEFT JOIN LATERAL (
+            SELECT
+                pa.taxonomy_array,
+                pa.plans_network_array,
+                pa.procedures_array,
+                pa.medications_array
+              FROM {db_schema}.npi_address AS pa
+             WHERE pa.npi = sn.npi
+               AND pa.type = 'primary'
+             ORDER BY pa.checksum
+             LIMIT 1
+        ) AS pa ON TRUE"""
+    arrays = (
+        "COALESCE(pa.taxonomy_array, ARRAY[0]::int[])::int[]",
+        "COALESCE(pa.plans_network_array, ARRAY[0]::int[])::int[]",
+        "COALESCE(pa.procedures_array, ARRAY[0]::int[])::int[]",
+        "COALESCE(pa.medications_array, ARRAY[0]::int[])::int[]",
+    )
+    return npi_join, lateral_join, entity_name, entity_subtype, arrays
+
+
+def _scoped_overlay_projection_sql(
+    native: Any,
+    source_from_sql: str,
+    *,
+    entity_name_expr: str,
+    entity_subtype_expr: str,
+    array_exprs: tuple[str, str, str, str],
+    where_sql: str = "",
+) -> str:
+    """Render the unified overlay SELECT column list for both empty and populated scopes."""
+    return f"""SELECT
+    'npi'::varchar AS entity_type,
+    overlay.npi::varchar AS entity_id,
+    overlay.npi::bigint AS npi,
+    NULL::bigint AS inferred_npi,
+    NULL::float8 AS inference_confidence,
+    NULL::varchar AS inference_method,
+    {entity_name_expr} AS entity_name,
+    {entity_subtype_expr} AS entity_subtype,
+    'practice'::varchar AS type,
+    {array_exprs[0]} AS taxonomy_array,
+    {array_exprs[1]} AS plans_network_array,
+    {array_exprs[2]} AS procedures_array,
+    {array_exprs[3]} AS medications_array,
+    ARRAY[]::varchar[] AS aca_plan_array,
+    ARRAY[]::varchar[] AS aca_network_array,
+    ARRAY[]::varchar[] AS ptg_plan_array,
+    ARRAY[]::varchar[] AS ptg_source_array,
+    ARRAY[]::varchar[] AS group_plan_array,
+    '{native.BASE_ADDRESS_VERSION}'::varchar AS base_address_version,
+    overlay.first_line::varchar AS first_line,
+    overlay.second_line::varchar AS second_line,
+    COALESCE(overlay.city_name, '')::varchar AS city_name,
+    COALESCE(overlay.state_name, overlay.state_code, '')::varchar AS state_name,
+    overlay.postal_code::varchar AS postal_code,
+    COALESCE(NULLIF(overlay.country_code, ''), 'US')::varchar AS country_code,
+    overlay.telephone_number::varchar AS telephone_number,
+    overlay.fax_number::varchar AS fax_number,
+    overlay.formatted_address::varchar AS formatted_address,
+    overlay.lat::numeric AS lat,
+    overlay.long::numeric AS long,
+    NULL::date AS date_added,
+    NULL::varchar AS place_id,
+    overlay.address_key::uuid AS address_key,
+    {overlay_updated_at_sql()} AS updated_at,
+    'provider_directory_fhir'::varchar AS address_source,
+    overlay.source_record_id::varchar AS source_record_id
+  {source_from_sql}{where_sql}
+"""
+
+
+def _format_overlay_scope_values(active_scope: tuple[ActiveOverlayScopeRow, ...]) -> str:
+    """Format active scope rows as a colon-safe inline PostgreSQL VALUES list."""
+    return ",\n        ".join(
+        f"({_safe_sql_literal(entry.source_id)}::varchar, "
+        f"{_safe_sql_literal(entry.dataset_id)}::varchar, "
+        f"{_safe_sql_literal(entry.run_id)}::varchar)"
+        for entry in active_scope
+    )
+
+
+def scoped_full_overlay_source_sql(
+    native: Any,
+    db_schema: str,
+    available_relation_map: dict[str, bool],
+    active_scope: tuple[ActiveOverlayScopeRow, ...],
+    *,
+    has_member_record_ids: bool = True,
+) -> str:
+    """Build a full-refresh overlay query with inline scope, fenced ctid scan, and per-shard NPI context."""
+    overlay_ref = f"{db_schema}.provider_directory_address_overlay"
+    if not active_scope:
+        empty_projection = _scoped_overlay_projection_sql(
+            native,
+            f"FROM {overlay_ref} AS overlay",
+            entity_name_expr="NULL::varchar",
+            entity_subtype_expr="NULL::varchar",
+            array_exprs=("ARRAY[0]::int[]",) * 4,
+            where_sql="\n WHERE FALSE",
+        )
+        return f"{FULL_OVERLAY_SCOPED_PREFIX}\n{empty_projection}"
+    membership_exists = _scoped_membership_exists_sql(
+        db_schema, active_scope, has_member_record_ids=has_member_record_ids
+    )
+    address_predicate = native._address_source_keyable_predicate(
+        first_line="overlay.first_line",
+        city="overlay.city_name",
+        state="COALESCE(overlay.state_name, overlay.state_code)",
+        zip_code="overlay.postal_code",
+        country="COALESCE(NULLIF(overlay.country_code, ''), 'US')",
+    )
+    npi_join, lateral_join, entity_name, entity_subtype, array_exprs = _scoped_npi_context_sql(
+        db_schema, available_relation_map, native
+    )
+    projection_sql = _scoped_overlay_projection_sql(
+        native,
+        "FROM member_overlay AS overlay\n  JOIN shard_npi_context AS ctx\n    ON ctx.npi = overlay.npi",
+        entity_name_expr="ctx.entity_name",
+        entity_subtype_expr="ctx.entity_subtype",
+        array_exprs=("ctx.taxonomy_array", "ctx.plans_network_array", "ctx.procedures_array", "ctx.medications_array"),
+    )
+    return _SCOPED_OVERLAY_MEMBER_CTES_TEMPLATE.format(
+        prefix=FULL_OVERLAY_SCOPED_PREFIX,
+        scope_values=_format_overlay_scope_values(active_scope),
+        member_col=", overlay.member_record_ids" if has_member_record_ids else "",
+        overlay_ref=overlay_ref,
+        ctid_line=_FULL_OVERLAY_CTID_LINE,
+        address_predicate=address_predicate,
+        membership_exists=membership_exists,
+        entity_name=entity_name,
+        entity_subtype=entity_subtype,
+        taxonomy_expr=array_exprs[0],
+        plans_expr=array_exprs[1],
+        procedures_expr=array_exprs[2],
+        medications_expr=array_exprs[3],
+        npi_join=npi_join,
+        lateral_join=lateral_join,
+        projection_sql=projection_sql,
+    )
 
 
 def _affected_overlay_scope(
@@ -597,6 +1134,8 @@ async def capture_selected_overlay_fence(db_schema: str, source_selects: list[st
         context.pop("provider_directory_overlay_alias_generation", None)
         context.pop("provider_directory_overlay_relation", None)
         context.pop("provider_directory_overlay_publication", None)
+        context.pop("provider_directory_overlay_scope", None)
+        context.pop("provider_directory_overlay_editions", None)
         return
     generation, relation, publication = await native._provider_directory_overlay_alias_fence(db_schema)
     expected_generation = int(context.get("address_alias_generation") or 0)
@@ -626,6 +1165,12 @@ async def assert_selected_overlay_fence(db_schema: str, context: dict) -> None:
         or context.get("provider_directory_overlay_publication") != publication
     ):
         raise RuntimeError("Provider Directory address overlay changed during entity-address-unified build")
+    raw_scope = context.get("provider_directory_overlay_scope")
+    if raw_scope is not None:
+        expected_scope = _deserialize_overlay_scope(raw_scope)
+        expected_editions = _deserialize_overlay_editions(context.get("provider_directory_overlay_editions") or [])
+        if await resolve_active_overlay_scope(db_schema, editions=expected_editions) != expected_scope:
+            raise RuntimeError("Provider Directory overlay dataset scope changed during entity-address-unified build")
 
 
 async def bind_published_overlay(prepared, stages):

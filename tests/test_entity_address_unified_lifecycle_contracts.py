@@ -531,3 +531,40 @@ async def test_named_edition_switch_before_the_overlay_fence_refuses_the_build(m
             {"import_date": "20260724", "context": {"control_run_id": "synthetic-control-run"}},
             {"publish": False, "limit_per_source": 0},
         )
+
+
+@pytest.mark.asyncio
+async def test_legacy_overlay_scope_switch_before_fence_refuses_the_build(monkeypatch):
+    _configure_materialization_harness(monkeypatch)
+    preparation = entity_address.candidate_preparation
+    before = (preparation.ActiveOverlayScopeRow("src_a", "ds_1", "run_1", "mrf"),)
+    after = (preparation.ActiveOverlayScopeRow("src_a", "ds_2", "run_2", "mrf"),)
+    monkeypatch.setattr(preparation, "resolve_active_overlay_scope", AsyncMock(side_effect=[before, after]))
+
+    with pytest.raises(RuntimeError, match="overlay scope changed during source selection"):
+        await entity_address.process_data(
+            {"import_date": "20260724", "context": {"control_run_id": "synthetic-control-run"}},
+            {"publish": False, "limit_per_source": 0},
+        )
+
+
+@pytest.mark.asyncio
+async def test_legacy_overlay_scope_switch_before_cutover_refuses_publication(monkeypatch):
+    preparation = entity_address.candidate_preparation
+    before = (preparation.ActiveOverlayScopeRow("src_a", "ds_1", "run_1", "mrf"),)
+    after = (preparation.ActiveOverlayScopeRow("src_a", "ds_2", "run_2", "mrf"),)
+    monkeypatch.setattr(
+        entity_address,
+        "_provider_directory_overlay_alias_fence",
+        AsyncMock(return_value=(3, ("mrf", "provider_directory_address_overlay"), "pub-1")),
+    )
+    monkeypatch.setattr(preparation, "resolve_active_overlay_scope", AsyncMock(return_value=after))
+    cutover_context_by_field = {
+        "provider_directory_overlay_alias_generation": 3,
+        "provider_directory_overlay_relation": ("mrf", "provider_directory_address_overlay"),
+        "provider_directory_overlay_publication": "pub-1",
+        "provider_directory_overlay_scope": preparation._serialize_overlay_scope(before),
+        "provider_directory_overlay_editions": [],
+    }
+    with pytest.raises(RuntimeError, match="overlay dataset scope changed during entity-address-unified build"):
+        await preparation.assert_selected_overlay_fence("mrf", cutover_context_by_field)

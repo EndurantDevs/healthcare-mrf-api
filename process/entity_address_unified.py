@@ -4040,7 +4040,12 @@ def _provider_directory_partial_overlay_source_select(
     affected_group_table: str | None = None,
 ) -> str:
     """Project only current, dataset-member Provider Directory overlay rows."""
-
+    scoped = candidate_preparation.active_overlay_scope()
+    if scoped is not None and not source_ids and not run_id and not affected_group_table:
+        has_members = bool(available.get("provider_directory_address_overlay.member_record_ids", True))
+        return candidate_preparation.scoped_full_overlay_source_sql(
+            importlib.import_module(__name__), db_schema, available, scoped, has_member_record_ids=has_members
+        )
     cached = partial_projection.cached_overlay_source(
         importlib.import_module(__name__),
         db_schema,
@@ -11241,25 +11246,16 @@ async def process_entity_address_unified_data(ctx, task=None):
         test_limit_per_source=test_limit_per_source,
         is_address_canon_available=is_address_canon_available,
     )
-    with named_source_editions.address_editions(editions):
-        source_selects = _current_provider_directory_source_selects(
-            db_schema,
-            available_relation_map,
-            base_source_selects,
-            source_ids=(provider_directory_source_ids if is_partial_provider_directory_refresh else None),
-            run_id=(provider_directory_run_id if is_partial_provider_directory_refresh else None),
-            test_limit_per_source=test_limit_per_source,
-            has_compatibility_data=has_compatibility_data,
-            partial_refresh=is_partial_provider_directory_refresh,
-        )
-    await _capture_provider_directory_overlay_alias_fence(
-        db_schema,
-        source_selects,
-        context,
+    selection_options = candidate_preparation.OverlaySourceSelectionOptions(
+        editions=editions,
+        directory=directory,
+        test_limit_per_source=test_limit_per_source,
+        has_compatibility_data=has_compatibility_data,
+        is_partial=is_partial_provider_directory_refresh,
     )
-    # An overlay republished after a later switch would not match these editions; the fence covers later changes.
-    if not candidate_preparation.current() and editions != await named_source_editions.selected_editions(directory):
-        raise RuntimeError("entity-address-unified named editions changed during source selection")
+    source_selects = await candidate_preparation.select_and_fence_provider_directory_sources(
+        db_schema, available_relation_map, base_source_selects, context, selection_options
+    )
     affected_group_table: str | None = None
     if is_partial_provider_directory_refresh:
         if not await _has_table(db_schema, EntityAddressUnified.__main_table__):
