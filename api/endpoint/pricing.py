@@ -7946,11 +7946,9 @@ async def get_pricing_provider_score(request, npi: str):
     year = _parse_int(args.get("year"), "year", minimum=2013)
     benchmark_mode = _parse_benchmark_mode(args.get("benchmark_mode"), "benchmark_mode")
     specialty_key = _parse_specialty_key(args.get("specialty"))
-    taxonomy_code_raw = str(args.get("taxonomy_code", "")).strip()
-    taxonomy_code = taxonomy_code_raw.upper() if taxonomy_code_raw else None
-    procedure_codes_raw = args.get("procedure_codes")
+    taxonomy_code = str(args.get("taxonomy_code", "")).strip().upper() or None
     procedure_codes = _parse_code_list_query_param(args, "procedure_codes")
-    if not procedure_codes and procedure_codes_raw not in (None, ""):
+    if not procedure_codes and (procedure_codes_raw := args.get("procedure_codes")) not in (None, ""):
         procedure_codes = _parse_code_list_query_param({"procedure_codes": procedure_codes_raw}, "procedure_codes")
     procedure_code_system = _parse_procedure_override_code_system(
         args.get("procedure_code_system"),
@@ -7974,15 +7972,16 @@ async def get_pricing_provider_score(request, npi: str):
     if provider_npi is None:
         raise InvalidUsage("Path parameter 'npi' must be provided")
 
-    def _score_identity(year_value: int, year_src: str) -> _ProviderQualityResponseIdentity:
-        return _ProviderQualityResponseIdentity(
-            provider_npi,
-            year_value,
-            year_src,
-            plan_release_id=plan_release_id,
-            requested_procedure_codes=commercial_codes,
-            schema=PRICING_SCHEMA,
-        )
+    base_identity = _ProviderQualityResponseIdentity(
+        provider_npi,
+        0,
+        "",
+        plan_release_id,
+        commercial_codes,
+        PRICING_SCHEMA,
+        tuple(procedure_codes),
+        procedure_code_system,
+    )
 
     async def _fallback_response(
         *,
@@ -8030,7 +8029,7 @@ async def get_pricing_provider_score(request, npi: str):
             return response.json(
                 await _finalize_provider_quality_response_payload(
                     session,
-                    identity=_score_identity(year_used, year_source_value),
+                    identity=base_identity._replace(year_used=year_used, year_source=year_source_value),
                     spec=_ScoreResponseBuildSpec(
                         selected_payload=mode_doc,
                         selected_mode=mode_name,
@@ -8240,7 +8239,7 @@ async def get_pricing_provider_score(request, npi: str):
         return response.json(
             await _finalize_provider_quality_response_payload(
                 session,
-                identity=_score_identity(year, year_source),
+                identity=base_identity._replace(year_used=year, year_source=year_source),
                 spec=_ScoreResponseBuildSpec(
                     selected_payload=selected_payload,
                     selected_mode=selected_mode,
@@ -8365,7 +8364,7 @@ async def get_pricing_provider_score(request, npi: str):
     return response.json(
         await _finalize_provider_quality_response_payload(
             session,
-            identity=_score_identity(year, year_source),
+            identity=base_identity._replace(year_used=year, year_source=year_source),
             spec=_ScoreResponseBuildSpec(
                 selected_payload=selected_payload,
                 selected_mode=selected_mode,
