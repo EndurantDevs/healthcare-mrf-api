@@ -416,6 +416,22 @@ async def _seed_special_v50_cases(session, schema: str, classes: dict[str, type]
     )
 
 
+async def _exec_v50_enrichment_sql(
+    db_facade: _AsyncDbFacade, ctx: dict[str, Any], classes: dict[str, type], raw_affil: str
+) -> None:
+    await _exec_phase_sql(db_facade, cohort_sql_v50.v50_materialize_facility_affiliations_sql(ctx, raw_affil))
+    signals_table = cohort_sql_v50.provider_quality_v50_signals_table(classes)
+    await _exec_phase_sql(
+        db_facade,
+        (
+            *cohort_sql_v50.v50_prepare_shared_temp_sql(ctx),
+            *cohort_sql_v50.v50_build_admin_signals_sql(ctx, signals_table, shared_temp_ready=True),
+            *cohort_sql_v50.v50_materialize_episode_profiles_sql(ctx, shared_temp_ready=True),
+        ),
+    )
+    ctx.update({"v50_signals_table": signals_table, "v50_signals_table_exists": True})
+
+
 async def _run_v50_pipeline(
     db_facade: _AsyncDbFacade,
     classes: dict[str, type],
@@ -461,12 +477,7 @@ async def _run_v50_pipeline(
     )
     await _exec_phase_sql(db_facade, cohort_sql_features._cohort_sql_phase_1_build_features(ctx))
     await _exec_phase_sql(db_facade, cohort_sql_targets._cohort_sql_phase_4_peer_targets(ctx))
-    await _exec_phase_sql(db_facade, cohort_sql_v50.v50_materialize_facility_affiliations_sql(ctx, raw_affil))
-    signals_table = cohort_sql_v50.provider_quality_v50_signals_table(classes)
-    await _exec_phase_sql(db_facade, cohort_sql_v50.v50_build_admin_signals_sql(ctx, signals_table))
-    ctx["v50_signals_table"] = signals_table
-    ctx["v50_signals_table_exists"] = True
-    await _exec_phase_sql(db_facade, cohort_sql_v50.v50_materialize_episode_profiles_sql(ctx))
+    await _exec_v50_enrichment_sql(db_facade, ctx, classes, raw_affil)
 
     shard_param_map = {"year": 2024, "npi_lower": 3000000000, "npi_upper": 3000001000}
     await _exec_phase_sql(db_facade, cohort_sql_scoring._cohort_sql_phase_5_measure_shard(ctx), **shard_param_map)

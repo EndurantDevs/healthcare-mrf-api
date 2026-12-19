@@ -76,6 +76,7 @@ from process.provider_quality_parts.cohort_sql_v50 import (
     v50_build_admin_signals_sql,
     v50_materialize_episode_profiles_sql,
     v50_materialize_facility_affiliations_sql,
+    v50_prepare_shared_temp_sql,
 )
 from process.provider_quality_parts.config import (
     COHORT_MODEL_CLASS_NAMES,
@@ -449,15 +450,17 @@ async def _materialize_v50_enrichment(
         await _execute_shard_sql(affil_stmts)
         await _analyze_or_index_stage_model(classes, schema, "PricingProviderFacilityAffiliation")
     signals_table = provider_quality_v50_signals_table(classes)
-    sig_stmts = v50_build_admin_signals_sql(ctx, signals_table)
-    if sig_stmts:
-        await _execute_shard_sql(sig_stmts)
-        ctx["v50_signals_table"] = signals_table
-        ctx["v50_signals_table_exists"] = True
-    ep_stmts = v50_materialize_episode_profiles_sql(ctx)
-    if ep_stmts:
-        await _execute_shard_sql(ep_stmts)
-        await _analyze_or_index_stage_model(classes, schema, "PricingProviderEpisodeProfile")
+    prep_stmts = v50_prepare_shared_temp_sql(ctx)
+    sig_stmts = v50_build_admin_signals_sql(ctx, signals_table, shared_temp_ready=bool(prep_stmts))
+    ep_stmts = v50_materialize_episode_profiles_sql(ctx, shared_temp_ready=bool(prep_stmts))
+    combined_stmts = (*prep_stmts, *sig_stmts, *ep_stmts)
+    if combined_stmts:
+        await _execute_shard_sql(combined_stmts)
+        if sig_stmts:
+            ctx["v50_signals_table"] = signals_table
+            ctx["v50_signals_table_exists"] = True
+        if ep_stmts:
+            await _analyze_or_index_stage_model(classes, schema, "PricingProviderEpisodeProfile")
 
 
 async def _ensure_provider_quality_rx_agg_table(classes: dict[str, type], schema: str, years: tuple[int, ...]) -> None:
