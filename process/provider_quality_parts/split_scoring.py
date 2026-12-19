@@ -18,13 +18,16 @@ from process.provider_quality_parts.scoring_math import (
     evaluate_tier_v3,
     is_low_qpp_high_tier_vetoed,
     is_v4_model_version,
+    is_v41_model_version,
     logistic_score_from_rr,
+    resolve_scoring_kernel,
     round_half_up_2,
 )
 
 SPLIT_MODEL_VERSION_V3 = "v3.2"
 SPLIT_MODEL_VERSION_V4 = "v4.0"
-SPLIT_MODEL_VERSION = SPLIT_MODEL_VERSION_V4
+SPLIT_MODEL_VERSION_V41 = "v4.1"
+SPLIT_MODEL_VERSION = SPLIT_MODEL_VERSION_V41
 
 MEDICARE_COST_BENCHMARK_METHOD_V3 = "medicare_cost_domain"
 MEDICARE_COST_BENCHMARK_METHOD_V4 = "medicare_peer_standardized_cost"
@@ -39,13 +42,20 @@ CLINICAL_APP_ONLY_LOW_APP_RR_MIN = 1.50
 CLINICAL_APP_ONLY_LOW_CI90_LOW_MIN = 1.15
 CLINICAL_SAFETY_CAP_APP_RR_MIN = 1.50
 CLINICAL_SAFETY_CAP_CI90_LOW_MIN = 1.15
+CLINICAL_SAFETY_CAP_APP_RR_MIN_V41 = 2.00
+CLINICAL_SAFETY_CAP_CI90_LOW_MIN_V41 = 1.50
 
 
 def split_version_for_model_version(model_version: Any) -> str:
     """Resolve canonical split-pillar model_version matching the active score generation."""
     if model_version is None or not str(model_version).strip():
         return SPLIT_MODEL_VERSION
-    return SPLIT_MODEL_VERSION_V4 if is_v4_model_version(model_version) else SPLIT_MODEL_VERSION_V3
+    kernel = resolve_scoring_kernel(model_version)
+    if kernel == "v4.1":
+        return SPLIT_MODEL_VERSION_V41
+    if kernel == "v4.0":
+        return SPLIT_MODEL_VERSION_V4
+    return SPLIT_MODEL_VERSION_V3
 
 
 CARE_COMPARE_STAR_MIN = 1.0
@@ -180,7 +190,11 @@ def unavailable_clinical_quality(
     }
 
 
-def _is_utilization_safety_cap_triggered(approp_domain: Mapping[str, Any] | None) -> bool:
+def _is_utilization_safety_cap_triggered(
+    approp_domain: Mapping[str, Any] | None,
+    *,
+    split_version: str = SPLIT_MODEL_VERSION,
+) -> bool:
     """Return True when high-precision excess utilization warrants capping high clinical_quality tier."""
     if not is_valid_domain_stats(approp_domain, require_non_negative_log_rr=True):
         return False
@@ -192,11 +206,10 @@ def _is_utilization_safety_cap_triggered(approp_domain: Mapping[str, Any] | None
     app_rr = _safe_exp(la)
     app_ci90_low = _safe_exp(la - Z_90 * app_se)
     app_conf = compute_confidence_v3(app_se, ra, 1.0)
-    return (
-        app_rr >= CLINICAL_SAFETY_CAP_APP_RR_MIN
-        and app_ci90_low >= CLINICAL_SAFETY_CAP_CI90_LOW_MIN
-        and app_conf >= MIN_TIER_CONFIDENCE
-    )
+    use_v41_cap = is_v41_model_version(split_version)
+    rr_min = CLINICAL_SAFETY_CAP_APP_RR_MIN_V41 if use_v41_cap else CLINICAL_SAFETY_CAP_APP_RR_MIN
+    ci90_min = CLINICAL_SAFETY_CAP_CI90_LOW_MIN_V41 if use_v41_cap else CLINICAL_SAFETY_CAP_CI90_LOW_MIN
+    return app_rr >= rr_min and app_ci90_low >= ci90_min and app_conf >= MIN_TIER_CONFIDENCE
 
 
 def _clinician_v4_qpp_payload(
@@ -222,7 +235,7 @@ def _clinician_v4_qpp_payload(
     is_borderline = bool(tier_info["borderline_status"])
     if conf < MIN_TIER_CONFIDENCE and "insufficient_confidence" not in reasons:
         reasons.append("insufficient_confidence")
-    if tier == "high" and _is_utilization_safety_cap_triggered(approp_domain):
+    if tier == "high" and _is_utilization_safety_cap_triggered(approp_domain, split_version=split_version):
         tier = "acceptable"
         is_borderline = True
         if "utilization_safety_cap" not in reasons:

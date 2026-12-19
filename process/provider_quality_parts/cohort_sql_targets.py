@@ -7,8 +7,13 @@ from typing import Any
 
 from db.models import GeoZipLookup
 from process.provider_quality_parts.cohort_sql_features import (
-    _valid_qpp_quality_sql,
     _years_filter_sql,
+)
+from process.provider_quality_parts.cohort_sql_v41 import (
+    _qpp_cost_quantile_agg_sql,
+    _qpp_org_unit_expr,
+    _valid_qpp_cost_sql_v41,
+    _valid_qpp_quality_sql_v41,
 )
 from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_MIN_STATE_PEER_N,
@@ -94,14 +99,16 @@ _PROVIDER_WINSOR_TEMP_SQL_TEMPLATE = """
                      AND ({feature_cost_expr}) <> 'NaN'::float8
                      AND ({feature_cost_expr}) > 0.0
                      AND ({feature_cost_expr}) < 'Infinity'::float8
-                     AND f.effective_bene_n IS NOT NULL
-                     AND f.effective_bene_n <> 'NaN'::float8
-                     AND f.effective_bene_n >= {cost_bene_min_benes}
-                     AND f.effective_bene_n < 'Infinity'::float8
+                     AND ({feature_cost_bene_expr}) IS NOT NULL
+                     AND ({feature_cost_bene_expr}) <> 'NaN'::float8
+                     AND ({feature_cost_bene_expr}) >= {cost_bene_min_benes}
+                     AND ({feature_cost_bene_expr}) < 'Infinity'::float8
                     THEN LN(({feature_cost_expr})::float8)
                     ELSE NULL
                 END::float8 AS log_cost,
-                CASE WHEN {qpp_valid_pred} THEN q.quality_score::float8 ELSE NULL END::float8 AS qpp_quality_valid
+                CASE WHEN {qpp_valid_pred} THEN q.quality_score::float8 ELSE NULL END::float8 AS qpp_quality_valid,
+                CASE WHEN {qpp_cost_valid_pred} THEN q.cost_score::float8 ELSE NULL END::float8 AS qpp_cost_valid,
+                {qpp_org_unit_expr} AS qpp_org_unit
             FROM {schema}.{feature_table} f
             LEFT JOIN {schema}.{qpp_table} q
               ON q.npi = f.{feature_npi_col}
@@ -152,6 +159,8 @@ _PROVIDER_WINSOR_TEMP_SQL_TEMPLATE = """
                 ELSE p.log_cost
             END::float8 AS w_log_cost,
             p.qpp_quality_valid,
+            p.qpp_cost_valid,
+            p.qpp_org_unit,
             b.cost_p01,
             b.cost_p99,
             b.approp_p01,
@@ -555,17 +564,11 @@ _ZIP_BASE_STATS_TEMP_SQL_TEMPLATE = """
 
 _ZIP_QPP_STATS_TEMP_SQL_TEMPLATE = """
         CREATE TEMP TABLE pq_p4_zip_qpp_stats ON COMMIT DROP AS
-        WITH zip_qpp_ranked AS (
-            SELECT
+        WITH zip_qpp_org AS (
+            SELECT DISTINCT
                 zb.anchor_id,
-                q.qpp_quality_valid,
-                ROW_NUMBER() OVER (
-                    PARTITION BY zb.anchor_id
-                    ORDER BY q.qpp_quality_valid ASC, q.npi ASC
-                )::int AS qpp_rn,
-                COUNT(*) OVER (
-                    PARTITION BY zb.anchor_id
-                )::int AS qpp_cnt
+                q.qpp_org_unit,
+                q.qpp_quality_valid::float8 AS org_qpp_val
             FROM {schema}.{zip_ring_table} zr
             JOIN pg_temp.pq_p4_zip_base_stats zb
               ON zb.year = zr.year
@@ -579,20 +582,81 @@ _ZIP_QPP_STATS_TEMP_SQL_TEMPLATE = """
              AND q.specialty = zr.specialty
              AND q.taxonomy = zr.taxonomy
              AND q.zip5 = zr.neighbor_zip5
+            WHERE q.qpp_quality_valid IS NOT NULL
+        ),
+        zip_qpp_ranked AS (
+            SELECT
+                anchor_id,
+                org_qpp_val AS qpp_quality_valid,
+                ROW_NUMBER() OVER (PARTITION BY anchor_id ORDER BY org_qpp_val ASC, qpp_org_unit ASC)::int AS qpp_rn,
+                COUNT(*) OVER (PARTITION BY anchor_id)::int AS qpp_cnt
+            FROM zip_qpp_org
+        ),
+        zip_qpp_qual_agg AS (
+            SELECT anchor_id, COUNT(*)::int AS peer_n_effectiveness, {qpp_agg}
+            FROM zip_qpp_ranked
+            GROUP BY anchor_id
+        ),
+        zip_qpp_cost_org AS (
+            SELECT DISTINCT
+                zb.anchor_id,
+                q.qpp_org_unit,
+                q.qpp_cost_valid::float8 AS org_qpp_cost
+            FROM {schema}.{zip_ring_table} zr
+            JOIN pg_temp.pq_p4_zip_base_stats zb
+              ON zb.year = zr.year
+             AND zb.provider_class = zr.provider_class
+             AND zb.specialty = zr.specialty
+             AND zb.taxonomy = zr.taxonomy
+             AND zb.anchor_zip5 = zr.anchor_zip5
+            JOIN pg_temp.pq_p4_pw_qpp q
+              ON q.year = zr.year
+             AND q.provider_class = zr.provider_class
+             AND q.specialty = zr.specialty
+             AND q.taxonomy = zr.taxonomy
+             AND q.zip5 = zr.neighbor_zip5
+            WHERE q.qpp_cost_valid IS NOT NULL
+        ),
+        zip_qpp_cost_ranked AS (
+            SELECT
+                anchor_id,
+                org_qpp_cost AS qpp_cost_valid,
+                ROW_NUMBER() OVER (PARTITION BY anchor_id ORDER BY org_qpp_cost ASC, qpp_org_unit ASC)::int AS qpp_cost_rn,
+                COUNT(*) OVER (PARTITION BY anchor_id)::int AS qpp_cost_cnt
+            FROM zip_qpp_cost_org
+        ),
+        zip_qpp_cost_agg AS (
+            SELECT anchor_id, COUNT(*)::int AS peer_n_qpp_cost, {qpp_cost_agg}
+            FROM zip_qpp_cost_ranked
+            GROUP BY anchor_id
         )
         SELECT
-            anchor_id,
-            COUNT(*)::int AS peer_n_effectiveness,
-            {qpp_agg}
-        FROM zip_qpp_ranked
-        GROUP BY anchor_id;
+            COALESCE(qa.anchor_id, qc.anchor_id)::int AS anchor_id,
+            COALESCE(qa.peer_n_effectiveness, 0)::int AS peer_n_effectiveness,
+            qa.qpp_q25, qa.qpp_q50, qa.qpp_q75,
+            qa.qpp_q25_0, qa.qpp_q25_1, qa.qpp_q25_2,
+            qa.qpp_q50_0, qa.qpp_q50_1, qa.qpp_q50_2,
+            qa.qpp_q75_0, qa.qpp_q75_1, qa.qpp_q75_2,
+            COALESCE(qc.peer_n_qpp_cost, 0)::int AS peer_n_qpp_cost,
+            qc.qpp_cost_q25, qc.qpp_cost_q50, qc.qpp_cost_q75,
+            qc.qpp_cost_q25_0, qc.qpp_cost_q25_1, qc.qpp_cost_q25_2,
+            qc.qpp_cost_q50_0, qc.qpp_cost_q50_1, qc.qpp_cost_q50_2,
+            qc.qpp_cost_q75_0, qc.qpp_cost_q75_1, qc.qpp_cost_q75_2
+        FROM zip_qpp_qual_agg qa
+        FULL OUTER JOIN zip_qpp_cost_agg qc ON qc.anchor_id = qa.anchor_id;
     """
 
 
 def _provider_winsor_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
     """Materialize and analyze winsorized provider inputs once for Phase 4."""
     qpp_attr_col = "q.attribution_type" if ctx.get("qpp_has_attribution_cols") else "'unknown'::varchar"
+    qpp_org_col = "q.org_pac_id" if ctx.get("qpp_has_org_cols") else "NULL::varchar"
     feature_cost_expr = "f.cost_med_per_bene"
+    feature_cost_bene_expr = (
+        "COALESCE(f.cost_effective_bene_n, f.effective_bene_n)"
+        if ctx.get("feature_has_v41_cost_bene")
+        else "f.effective_bene_n"
+    )
     create_sql = _PROVIDER_WINSOR_TEMP_SQL_TEMPLATE.format(
         schema=ctx["schema"],
         feature_table=ctx["feature_table"],
@@ -605,9 +669,18 @@ def _provider_winsor_temp_statements(ctx: dict[str, Any]) -> tuple[str, ...]:
         feature_state_expr=ctx["feature_state_expr"],
         feature_zip_expr=ctx["feature_zip_expr"],
         feature_cost_expr=feature_cost_expr,
+        feature_cost_bene_expr=feature_cost_bene_expr,
         years_filter=_years_filter_sql(ctx, f"f.{ctx['feature_year_col']}"),
         cost_bene_min_benes=COST_BENE_MIN_BENES,
-        qpp_valid_pred=_valid_qpp_quality_sql("q.quality_score", qpp_attr_col, "q.final_score"),
+        qpp_valid_pred=_valid_qpp_quality_sql_v41("q.quality_score", qpp_attr_col, "q.final_score", "q.cost_score"),
+        qpp_cost_valid_pred=_valid_qpp_cost_sql_v41("q.cost_score"),
+        qpp_org_unit_expr=_qpp_org_unit_expr(
+            f"f.{ctx['feature_npi_col']}",
+            qpp_attr_col,
+            qpp_org_col,
+            "q.reporting_org_count" if ctx.get("qpp_has_attribution_cols") else None,
+            "q.reporting_row_count" if ctx.get("qpp_has_attribution_cols") else None,
+        ),
     )
     return (
         "DROP TABLE IF EXISTS pg_temp.pq_p4_provider_winsor;",
@@ -635,13 +708,14 @@ def _zip_ring_build_sql(ctx: dict[str, Any]) -> tuple[str, ...]:
         "max_cost_approp_corr": MAX_COST_APPROP_CORR,
         "default_cost_approp_corr": DEFAULT_COST_APPROP_CORR,
         "qpp_agg": _qpp_quantile_agg_sql("qpp_quality_valid", "qpp_rn", "qpp_cnt"),
+        "qpp_cost_agg": _qpp_cost_quantile_agg_sql("qpp_cost_valid", "qpp_cost_rn", "qpp_cost_cnt"),
     }
     index_name = _index_name_for_table(zip_ring_table, f"{zip_ring_table}_lookup_idx")
     pw_qpp_sql = """
         CREATE TEMP TABLE pq_p4_pw_qpp ON COMMIT DROP AS
-        SELECT year, provider_class, specialty, taxonomy, zip5, npi, qpp_quality_valid
+        SELECT year, provider_class, specialty, taxonomy, zip5, npi, qpp_org_unit, qpp_quality_valid, qpp_cost_valid
         FROM pg_temp.pq_p4_provider_winsor
-        WHERE qpp_quality_valid IS NOT NULL
+        WHERE (qpp_quality_valid IS NOT NULL OR qpp_cost_valid IS NOT NULL)
           AND zip5 IS NOT NULL;
     """
     return (
@@ -688,7 +762,7 @@ def _state_nat_cohort_expansion_sql(benchmark_modes: tuple[str, ...]) -> str:
                     ('state:' || state)::varchar AS geography_value,
                     'L1'::varchar AS cohort_level, specialty, taxonomy,
                     ('class:' || provider_class)::varchar AS procedure_bucket,
-                    npi, w_log_approp, w_log_cost, qpp_quality_valid,
+                    npi, qpp_org_unit, w_log_approp, w_log_cost, qpp_quality_valid, qpp_cost_valid,
                     cost_p01, cost_p99, approp_p01, approp_p99
                 FROM pg_temp.pq_p4_provider_winsor
                 WHERE state IS NOT NULL AND specialty <> 'unknown' AND taxonomy <> 'unknown'
@@ -699,7 +773,7 @@ def _state_nat_cohort_expansion_sql(benchmark_modes: tuple[str, ...]) -> str:
                     ('state:' || state)::varchar AS geography_value,
                     'L2'::varchar AS cohort_level, specialty, 'all'::varchar AS taxonomy,
                     ('class:' || provider_class)::varchar AS procedure_bucket,
-                    npi, w_log_approp, w_log_cost, qpp_quality_valid,
+                    npi, qpp_org_unit, w_log_approp, w_log_cost, qpp_quality_valid, qpp_cost_valid,
                     cost_p01, cost_p99, approp_p01, approp_p99
                 FROM pg_temp.pq_p4_provider_winsor
                 WHERE state IS NOT NULL AND specialty <> 'unknown'
@@ -714,7 +788,7 @@ def _state_nat_cohort_expansion_sql(benchmark_modes: tuple[str, ...]) -> str:
                 'national'::varchar AS geography_value,
                 'L1'::varchar AS cohort_level, specialty, taxonomy,
                 ('class:' || provider_class)::varchar AS procedure_bucket,
-                npi, w_log_approp, w_log_cost, qpp_quality_valid,
+                npi, qpp_org_unit, w_log_approp, w_log_cost, qpp_quality_valid, qpp_cost_valid,
                 cost_p01, cost_p99, approp_p01, approp_p99
             FROM pg_temp.pq_p4_provider_winsor
             WHERE specialty <> 'unknown' AND taxonomy <> 'unknown'
@@ -725,7 +799,7 @@ def _state_nat_cohort_expansion_sql(benchmark_modes: tuple[str, ...]) -> str:
                 'national'::varchar AS geography_value,
                 'L2'::varchar AS cohort_level, specialty, 'all'::varchar AS taxonomy,
                 ('class:' || provider_class)::varchar AS procedure_bucket,
-                npi, w_log_approp, w_log_cost, qpp_quality_valid,
+                npi, qpp_org_unit, w_log_approp, w_log_cost, qpp_quality_valid, qpp_cost_valid,
                 cost_p01, cost_p99, approp_p01, approp_p99
             FROM pg_temp.pq_p4_provider_winsor
             WHERE specialty <> 'unknown'
@@ -758,7 +832,11 @@ _EMPTY_ZIP_TARGETS_CTE = """
                 NULL::float8 AS approp_p01, NULL::float8 AS approp_p99,
                 NULL::float8 AS qpp_q25_0, NULL::float8 AS qpp_q25_1, NULL::float8 AS qpp_q25_2,
                 NULL::float8 AS qpp_q50_0, NULL::float8 AS qpp_q50_1, NULL::float8 AS qpp_q50_2,
-                NULL::float8 AS qpp_q75_0, NULL::float8 AS qpp_q75_1, NULL::float8 AS qpp_q75_2
+                NULL::float8 AS qpp_q75_0, NULL::float8 AS qpp_q75_1, NULL::float8 AS qpp_q75_2,
+                NULL::int AS peer_n_qpp_cost, NULL::float8 AS target_qpp_cost_iqr,
+                NULL::float8 AS qpp_cost_q25_0, NULL::float8 AS qpp_cost_q25_1, NULL::float8 AS qpp_cost_q25_2,
+                NULL::float8 AS qpp_cost_q50_0, NULL::float8 AS qpp_cost_q50_1, NULL::float8 AS qpp_cost_q50_2,
+                NULL::float8 AS qpp_cost_q75_0, NULL::float8 AS qpp_cost_q75_1, NULL::float8 AS qpp_cost_q75_2
             WHERE FALSE
         ),
         """
@@ -786,7 +864,7 @@ _ZIP_MEMBERS_CTE_TEMPLATE = """
                     THEN EXP(zb.target_log_cost_sum / zb.peer_n_cost)::float8
                     ELSE NULL END AS target_cost,
                 zq.qpp_q50::float8 AS target_effectiveness,
-                NULL::float8 AS target_qpp_cost,
+                zq.qpp_cost_q50::float8 AS target_qpp_cost,
                 NULL::float8 AS target_rx_appropriateness,
                 zb.target_log_appropriateness_sum,
                 zb.target_log_appropriateness_sq_sum,
@@ -806,7 +884,12 @@ _ZIP_MEMBERS_CTE_TEMPLATE = """
                 zq.qpp_q50_2,
                 zq.qpp_q75_0,
                 zq.qpp_q75_1,
-                zq.qpp_q75_2
+                zq.qpp_q75_2,
+                COALESCE(zq.peer_n_qpp_cost, 0)::int AS peer_n_qpp_cost,
+                GREATEST(0.0, COALESCE(zq.qpp_cost_q75 - zq.qpp_cost_q25, 0.0))::float8 AS target_qpp_cost_iqr,
+                zq.qpp_cost_q25_0, zq.qpp_cost_q25_1, zq.qpp_cost_q25_2,
+                zq.qpp_cost_q50_0, zq.qpp_cost_q50_1, zq.qpp_cost_q50_2,
+                zq.qpp_cost_q75_0, zq.qpp_cost_q75_1, zq.qpp_cost_q75_2
             FROM pg_temp.pq_p4_zip_base_stats zb
             LEFT JOIN pg_temp.pq_p4_zip_qpp_stats zq
               ON zq.anchor_id = zb.anchor_id
@@ -828,6 +911,14 @@ _PEER_TARGET_INSERT_SQL_TEMPLATE = """
         state_nat_expanded AS (
             {state_nat_union}
         ),
+        state_nat_qpp_org AS (
+            SELECT DISTINCT
+                year, provider_class, geography_scope, geography_value,
+                cohort_level, specialty, taxonomy, procedure_bucket, qpp_org_unit,
+                qpp_quality_valid::float8 AS qpp_quality_valid
+            FROM state_nat_expanded
+            WHERE qpp_quality_valid IS NOT NULL
+        ),
         state_nat_qpp_ranked AS (
             SELECT
                 year, provider_class, geography_scope, geography_value,
@@ -836,14 +927,13 @@ _PEER_TARGET_INSERT_SQL_TEMPLATE = """
                 ROW_NUMBER() OVER (
                     PARTITION BY year, provider_class, geography_scope, geography_value,
                                  cohort_level, specialty, taxonomy, procedure_bucket
-                    ORDER BY qpp_quality_valid ASC, npi ASC
+                    ORDER BY qpp_quality_valid ASC, qpp_org_unit ASC
                 )::int AS qpp_rn,
                 COUNT(*) OVER (
                     PARTITION BY year, provider_class, geography_scope, geography_value,
                                  cohort_level, specialty, taxonomy, procedure_bucket
                 )::int AS qpp_cnt
-            FROM state_nat_expanded
-            WHERE qpp_quality_valid IS NOT NULL
+            FROM state_nat_qpp_org
         ),
         state_nat_qpp_stats AS MATERIALIZED (
             SELECT
@@ -852,6 +942,41 @@ _PEER_TARGET_INSERT_SQL_TEMPLATE = """
                 COUNT(*)::int AS peer_n_effectiveness,
                 {qpp_agg}
             FROM state_nat_qpp_ranked
+            GROUP BY
+                year, provider_class, geography_scope, geography_value,
+                cohort_level, specialty, taxonomy, procedure_bucket
+        ),
+        state_nat_qpp_cost_org AS (
+            SELECT DISTINCT
+                year, provider_class, geography_scope, geography_value,
+                cohort_level, specialty, taxonomy, procedure_bucket, qpp_org_unit,
+                qpp_cost_valid::float8 AS qpp_cost_valid
+            FROM state_nat_expanded
+            WHERE qpp_cost_valid IS NOT NULL
+        ),
+        state_nat_qpp_cost_ranked AS (
+            SELECT
+                year, provider_class, geography_scope, geography_value,
+                cohort_level, specialty, taxonomy, procedure_bucket,
+                qpp_cost_valid,
+                ROW_NUMBER() OVER (
+                    PARTITION BY year, provider_class, geography_scope, geography_value,
+                                 cohort_level, specialty, taxonomy, procedure_bucket
+                    ORDER BY qpp_cost_valid ASC, qpp_org_unit ASC
+                )::int AS qpp_cost_rn,
+                COUNT(*) OVER (
+                    PARTITION BY year, provider_class, geography_scope, geography_value,
+                                 cohort_level, specialty, taxonomy, procedure_bucket
+                )::int AS qpp_cost_cnt
+            FROM state_nat_qpp_cost_org
+        ),
+        state_nat_qpp_cost_stats AS MATERIALIZED (
+            SELECT
+                year, provider_class, geography_scope, geography_value,
+                cohort_level, specialty, taxonomy, procedure_bucket,
+                COUNT(*)::int AS peer_n_qpp_cost,
+                {qpp_cost_agg}
+            FROM state_nat_qpp_cost_ranked
             GROUP BY
                 year, provider_class, geography_scope, geography_value,
                 cohort_level, specialty, taxonomy, procedure_bucket
@@ -899,7 +1024,7 @@ _PEER_TARGET_INSERT_SQL_TEMPLATE = """
                     THEN EXP(sb.target_log_cost_sum / sb.peer_n_cost)::float8
                     ELSE NULL END AS target_cost,
                 sq.qpp_q50::float8 AS target_effectiveness,
-                NULL::float8 AS target_qpp_cost,
+                sqc.qpp_cost_q50::float8 AS target_qpp_cost,
                 NULL::float8 AS target_rx_appropriateness,
                 sb.target_log_appropriateness_sum,
                 sb.target_log_appropriateness_sq_sum,
@@ -919,7 +1044,12 @@ _PEER_TARGET_INSERT_SQL_TEMPLATE = """
                 sq.qpp_q50_2,
                 sq.qpp_q75_0,
                 sq.qpp_q75_1,
-                sq.qpp_q75_2
+                sq.qpp_q75_2,
+                COALESCE(sqc.peer_n_qpp_cost, 0)::int AS peer_n_qpp_cost,
+                GREATEST(0.0, COALESCE(sqc.qpp_cost_q75 - sqc.qpp_cost_q25, 0.0))::float8 AS target_qpp_cost_iqr,
+                sqc.qpp_cost_q25_0, sqc.qpp_cost_q25_1, sqc.qpp_cost_q25_2,
+                sqc.qpp_cost_q50_0, sqc.qpp_cost_q50_1, sqc.qpp_cost_q50_2,
+                sqc.qpp_cost_q75_0, sqc.qpp_cost_q75_1, sqc.qpp_cost_q75_2
             FROM state_nat_base sb
             LEFT JOIN state_nat_qpp_stats sq
               ON sq.year = sb.year
@@ -930,6 +1060,15 @@ _PEER_TARGET_INSERT_SQL_TEMPLATE = """
              AND sq.specialty = sb.specialty
              AND sq.taxonomy = sb.taxonomy
              AND sq.procedure_bucket = sb.procedure_bucket
+            LEFT JOIN state_nat_qpp_cost_stats sqc
+              ON sqc.year = sb.year
+             AND sqc.provider_class = sb.provider_class
+             AND sqc.geography_scope = sb.geography_scope
+             AND sqc.geography_value = sb.geography_value
+             AND sqc.cohort_level = sb.cohort_level
+             AND sqc.specialty = sb.specialty
+             AND sqc.taxonomy = sb.taxonomy
+             AND sqc.procedure_bucket = sb.procedure_bucket
         ),
         canonical_targets AS (
             SELECT * FROM zip_targets
@@ -986,7 +1125,12 @@ _PEER_TARGET_INSERT_SQL_TEMPLATE = """
                 c.qpp_q75_0,
                 c.qpp_q75_1,
                 c.qpp_q75_2,
-                'claims_pricing_v4'::varchar AS source,
+                c.peer_n_qpp_cost,
+                c.target_qpp_cost_iqr,
+                c.qpp_cost_q25_0, c.qpp_cost_q25_1, c.qpp_cost_q25_2,
+                c.qpp_cost_q50_0, c.qpp_cost_q50_1, c.qpp_cost_q50_2,
+                c.qpp_cost_q75_0, c.qpp_cost_q75_1, c.qpp_cost_q75_2,
+                'claims_pricing_v41'::varchar AS source,
                 NOW() AS updated_at
             FROM canonical_targets c
             JOIN mode_map m
@@ -1009,6 +1153,7 @@ def _peer_target_insert_sql(ctx: dict[str, Any]) -> str:
         zip_members_cte=_zip_members_cte_sql(ctx),
         state_nat_union=_state_nat_cohort_expansion_sql(tuple(ctx["benchmark_modes"])),
         qpp_agg=_qpp_quantile_agg_sql("qpp_quality_valid", "qpp_rn", "qpp_cnt"),
+        qpp_cost_agg=_qpp_cost_quantile_agg_sql("qpp_cost_valid", "qpp_cost_rn", "qpp_cost_cnt"),
         corr_sql=_safe_corr_sql("w_log_cost", "w_log_approp"),
         benchmark_mode_list_sql=ctx["benchmark_mode_list_sql"],
     )

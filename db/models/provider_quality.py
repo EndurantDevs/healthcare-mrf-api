@@ -47,6 +47,8 @@ class PricingQppProvider(Base, JSONOutputMixin):
     reporting_row_count = Column(Integer)
     reporting_org_count = Column(Integer)
     quality_score_spread = Column(Float)
+    org_pac_id = Column(String(64))
+    org_member_count = Column(Integer)
 
 
 class PricingSviZcta(Base, JSONOutputMixin):
@@ -122,6 +124,7 @@ class PricingProviderQualityFeature(Base, JSONOutputMixin):
     facility_service_share = Column(Float)
     dual_eligible_share = Column(Float)
     cost_allowed_per_day = Column(Float)
+    cost_effective_bene_n = Column(Float)
 
 
 class PricingProviderQualityProcedureLSH(Base, JSONOutputMixin):
@@ -232,6 +235,17 @@ class PricingProviderQualityPeerTarget(Base, JSONOutputMixin):
     qpp_q75_0 = Column(Float)
     qpp_q75_1 = Column(Float)
     qpp_q75_2 = Column(Float)
+    peer_n_qpp_cost = Column(Integer)
+    target_qpp_cost_iqr = Column(Float)
+    qpp_cost_q25_0 = Column(Float)
+    qpp_cost_q25_1 = Column(Float)
+    qpp_cost_q25_2 = Column(Float)
+    qpp_cost_q50_0 = Column(Float)
+    qpp_cost_q50_1 = Column(Float)
+    qpp_cost_q50_2 = Column(Float)
+    qpp_cost_q75_0 = Column(Float)
+    qpp_cost_q75_1 = Column(Float)
+    qpp_cost_q75_2 = Column(Float)
 
 
 class PricingProviderQualityMeasure(Base, JSONOutputMixin):

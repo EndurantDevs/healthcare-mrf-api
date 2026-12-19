@@ -188,7 +188,7 @@ async def _assert_v31_feature_ols(session, feat_table: str) -> dict[int, dict]:
                 text(
                     f"SELECT npi, specialty_key, facility_service_share, cost_med_per_bene, cost_allowed_per_day, "
                     f"utilization_day_rate, cost_proc_oe, cost_matched_allowed_share, "
-                    f"cost_matched_service_share, effective_bene_n "
+                    f"cost_matched_service_share, effective_bene_n, cost_effective_bene_n "
                     f"FROM {feat_table} ORDER BY npi"
                 )
             )
@@ -237,6 +237,7 @@ async def _assert_v31_live_python_parity(session, pt_table: str, feat_row_map: d
         "feature_taxonomy_code": "207rc0000x",
         "has_v3_feature_row": True,
         "qpp_quality_score": 5.0,
+        "qpp_cost_score": 80.0,
         "qpp_final_score": 5.0,
         "qpp_attribution_type": "group",
         "qpp_quality_spread": 0.0,
