@@ -32,6 +32,7 @@ from process.ext.utils import (
     push_objects,
     return_checksum,
 )
+from process.plan_summary import rebuild_plan_search_summary
 from process.redis_config import build_redis_settings
 from process.reference_family_result_generation import (
     publish_local_reference_family_generation,
@@ -343,6 +344,11 @@ async def finalize_attribute_tables(ctx):
         )
     context["tables_prepared"] = False
     _TABLE_STATE_BY_KEY["is_prepared"] = False
+    if await _is_table_available(db_schema, "plan"):
+        # The mrf receipt stays untouched: it records its own finalizer's build, and accepted ACA captures match it.
+        await rebuild_plan_search_summary(test_mode=test_mode)
+    else:
+        print("Skipping plan search summary refresh; the mrf import has not published the plan table.")
     print_time_info(context["start"])
 
 

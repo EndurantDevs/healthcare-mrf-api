@@ -68,6 +68,7 @@ def publication_boundary(monkeypatch):
 @pytest.mark.parametrize("completed", [False, True])
 async def test_read_grants_replay_on_same_native_transaction_before_swap(publication_boundary, monkeypatch, completed):
     context = publication_boundary
+    stage_name = "plan_search_summary_refresh" if completed else "plan_search_summary_rebuild"
 
     async def preserve(connection, **names):
         assert connection is context.native and connection.is_in_transaction()
@@ -75,7 +76,7 @@ async def test_read_grants_replay_on_same_native_transaction_before_swap(publica
         assert len(context.statements) == 6
         assert context.statements[0].startswith("INSERT INTO")
         assert context.statements[1].startswith("SELECT count")
-        assert all("plan_search_summary_refresh" in sql for sql in context.statements[2:])
+        assert all(stage_name in sql for sql in context.statements[2:])
         assert sum(sql.startswith("CREATE INDEX") for sql in context.statements) == 3
         assert context.statements[5].startswith("ANALYZE ")
         assert not any("IF NOT EXISTS" in sql for sql in context.statements[2:])
@@ -83,7 +84,7 @@ async def test_read_grants_replay_on_same_native_transaction_before_swap(publica
         assert names == dict(
             schema=summary.summary_table.schema or "public",
             live_table="plan_search_summary",
-            stage_table="plan_search_summary_refresh",
+            stage_table=stage_name,
         )
         assert summary.complete_publication.await_count == int(completed)
         context.events.append("preserve")
@@ -145,17 +146,17 @@ async def test_missing_first_live_heap_uses_existing_native_preserver(publicatio
             relrowsecurity=False,
             relforcerowsecurity=False,
         )
-        for name, oid in (("plan_search_summary", None), ("plan_search_summary_refresh", 42))
+        for name, oid in (("plan_search_summary", None), ("plan_search_summary_rebuild", 42))
     ]
     context.native.fetch = AsyncMock(side_effect=[relations, relations, []])
     context.native.execute = AsyncMock()
     monkeypatch.setattr(summary, "preserve_publication_reads", access.preserve_publication_reads)
     assert await summary.rebuild_plan_search_summary() == 3
     context.native.execute.assert_awaited_once_with(
-        f'LOCK TABLE "{schema}"."plan_search_summary_refresh" IN ACCESS SHARE MODE NOWAIT'
+        f'LOCK TABLE "{schema}"."plan_search_summary_rebuild" IN ACCESS SHARE MODE NOWAIT'
     )
     assert context.native.fetch.await_count == 3 and context.events == ["begin", "commit"]
-    assert context.native.fetch.await_args_list[2].args[1:] == (f'"{schema}"."plan_search_summary_refresh"',)
+    assert context.native.fetch.await_args_list[2].args[1:] == (f'"{schema}"."plan_search_summary_rebuild"',)
 
 
 @pytest.mark.asyncio
@@ -260,7 +261,7 @@ async def test_two_successive_stages_keep_private_indexes_and_canonical_names(
         assert await summary.rebuild_plan_search_summary() == 3
         statements = context.statements[start:]
         creates = [sql for sql in statements if sql.startswith("CREATE INDEX")]
-        assert len(creates) == 3 and all('ON "mrf"."plan_search_summary_refresh"' in sql for sql in creates)
+        assert len(creates) == 3 and all('ON "mrf"."plan_search_summary_rebuild"' in sql for sql in creates)
         first_swap = next(index for index, sql in enumerate(statements) if sql.startswith("DROP"))
         assert all(not sql.startswith(("CREATE INDEX", "ANALYZE")) for sql in statements[first_swap:])
         assert names.indexes == {

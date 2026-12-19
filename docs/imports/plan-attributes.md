@@ -27,7 +27,12 @@ python main.py worker process.Attributes --burst
 - `plan_prices`
 - `plan_rating_areas`
 - `plan_benefits`
+- `plan_search_summary` (refreshed from the published tables)
 
 ## Notes
 - This import focuses on plan metadata and rating information, not provider benchmarking.
 - The worker shutdown phase performs the publish/swap behavior; there is no separate `finish plan-attributes` command.
+- After the swap it rebuilds `plan_search_summary`, which `/plan/search` reads. A failed rebuild fails the run, but the
+  swapped tables stay live; run `python main.py manage rebuild-plan-summary` to retry only the rebuild, adding `--test`
+  if the import ran with `--test`. The rebuild is skipped while the `plan` table does not exist, because the `mrf`
+  import builds the summary when it publishes.
