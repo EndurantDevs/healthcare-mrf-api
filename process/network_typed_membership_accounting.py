@@ -81,6 +81,12 @@ async def _audit_statements(connection, bindings, addresses):
 
 async def _audit_bindings_by_location_key(connection, bindings, addresses, repin=None):
     """Group aliases in location_key order so address probes are sequential and check 1:1 multiplicity."""
+    from process.network_binding_audit_parallel import audit_bindings_parallel_ctid
+
+    parallel_result = await audit_bindings_parallel_ctid(connection, bindings, addresses, repin)
+    if parallel_result is not None:
+        return parallel_result
+    await connection.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
     statements = await _audit_statements(connection, bindings, addresses)
     after, total_orphans, has_duplicates = None, 0, False
     while True:
@@ -92,6 +98,7 @@ async def _audit_bindings_by_location_key(connection, bindings, addresses, repin
         after = page_summary["last_key"]
         if repin is not None and (rotated := await repin()) is not None:
             # A prepared plan would look the old name up again and read the new edition.
+            await connection.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
             statements = await _audit_statements(connection, bindings, rotated)
 
 

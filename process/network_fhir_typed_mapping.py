@@ -521,7 +521,8 @@ async def _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pai
         if bindings.count > 0:
             await copy_from_query_to_consumer(
                 connection,
-                f"SELECT source_key::text,network_id::integer FROM {bindings.relation} WHERE source_generation=$1::text",
+                f"SELECT source_key::text,network_id::integer FROM {bindings.relation} WHERE source_generation=$1::text "
+                'ORDER BY source_key COLLATE "C",network_id',
                 generation,
                 consume=pair_mapper.feed_approved_copy_bytes,
             )
@@ -534,7 +535,7 @@ async def _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pai
             connection,
             "SELECT source_key::text,network_id::integer FROM "
             + _mapping_binding_rows(bindings)
-            + f" b WHERE b.source_generation={generation_param}",
+            + f' b WHERE b.source_generation={generation_param} ORDER BY b.source_key COLLATE "C",b.network_id',
             *arguments,
             consume=pair_mapper.feed_approved_copy_bytes,
         )
@@ -543,7 +544,8 @@ async def _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pai
 
     await copy_from_query_to_consumer(
         connection,
-        f"SELECT provider_id::text,location_id::uuid FROM {mapping.relation('bindings')} WHERE provider_system='npi'",
+        f"SELECT provider_id::text,location_id::uuid FROM {mapping.relation('bindings')} "
+        "WHERE provider_system='npi' ORDER BY provider_id COLLATE \"C\",location_id",
         consume=pair_mapper.feed_office_bindings_copy_bytes,
     )
     pair_mapper.finish_office_bindings()
@@ -1004,17 +1006,10 @@ async def _prepare_mapping_offices(
     return mapping, approval, generation, arguments, bindings
 
 
-async def _finish_mapping(connection, prepared, address_source, matches, control_schema, *, factored_interner=None):
+async def _finalize_mapping_record(connection, prepared, totals, address_source, *, has_membership_stage):
+    """Map provider-only rows, verify counters, build mapping metadata, and release office staging."""
     mapping, approval, generation, arguments, bindings = prepared
     stage, approved_source = mapping.source_stage, approval.approved_source
-    await _match_offices(connection, mapping, address_source, matches)
-    if (
-        not isinstance(matches, VerifiedOfficeMatches)
-        and phase_address_descriptor(connection, address_source) is not None
-    ):
-        # Pair and provider mapping read no addresses; a large graph must not hold their locks.
-        await commit_phase(connection)
-    totals = await _map_pair_rows(connection, stage, mapping, bindings, arguments, factored_interner=factored_interner)
     await _map_provider_rows(connection, stage, mapping, bindings, arguments)
     if isinstance(bindings, _PreparedBindingRows) and is_phase_pinned(connection):
         await connection.execute("DROP TABLE IF EXISTS " + bindings.relation)
@@ -1031,15 +1026,158 @@ async def _finish_mapping(connection, prepared, address_source, matches, control
     mapping.metadata["counters"]["strict_pair_rows"] = mapping.metadata["counters"].pop("pair_rows")
     mapping.metadata["mapping_sha256"] = digest(mapping.metadata)
     mapping.require_ready()
+    if has_membership_stage:
+        # Truncate in the allocating savepoint to release the relation's storage now.
+        await connection.execute("TRUNCATE " + mapping.relation("offices"))
     return mapping
+
+
+async def _finish_mapping(connection, prepared, address_source, matches, control_schema, *, factored_interner=None):
+    mapping, approval, generation, arguments, bindings = prepared
+    stage = mapping.source_stage
+    await _match_offices(connection, mapping, address_source, matches)
+    if (
+        not isinstance(matches, VerifiedOfficeMatches)
+        and phase_address_descriptor(connection, address_source) is not None
+    ):
+        # Pair and provider mapping read no addresses; a large graph must not hold their locks.
+        await commit_phase(connection)
+    totals = await _map_pair_rows(connection, stage, mapping, bindings, arguments, factored_interner=factored_interner)
+    return await _finalize_mapping_record(connection, prepared, totals, address_source, has_membership_stage=False)
+
+
+_FROZEN_FACT_READERS = 2
+
+
+async def _cancel_and_drain_prefetch(in_flight_by_index):
+    """Cancel outstanding frozen-graph prefetch tasks and wait for full unwind before teardown."""
+    pending_tasks = [entry[0] for entry in in_flight_by_index.values() if entry[0] is not None]
+    for task in pending_tasks:
+        if not task.done():
+            task.cancel()
+    if pending_tasks:
+
+        async def _gather_pending():
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+        await drain_operation(_gather_pending(), preserve_cancellation=True)
+
+
+async def _admit_pipelined_graph(connection, pool, selected, address_source, matches, mapper_cls):
+    """Match offices on coordinator and launch frozen-graph streaming on an auxiliary reader."""
+    from process.network_fhir_typed_hyperedge_mapping import (
+        has_streamed_frozen_graph_on_pool,
+        is_frozen_typed_capture_stage,
+    )
+
+    mapping, _approval, _generation, arguments, bindings = selected
+    stage = mapping.source_stage
+    await _match_offices(connection, mapping, address_source, matches)
+    stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
+    if "roles" not in stage_names or not is_frozen_typed_capture_stage(stage):
+        return None, None, selected
+    mapper = mapper_cls(arguments[-1])
+    await _load_pair_mapper_inputs(connection, mapping, bindings, arguments, mapper)
+    if mapper.approved_count() == 0 or (mapper.office_binding_count() == 0 and not mapper.has_duplicate_approved()):
+        return None, mapper, selected
+    task = asyncio.create_task(has_streamed_frozen_graph_on_pool(pool, stage, mapper))
+    return task, mapper, selected
+
+
+async def _drain_pipelined_graph(connection, entry, factored_interner):
+    """Await one prefetched graph mapper in recipe order and finalize its factored memberships."""
+    from process.network_fhir_typed_hyperedge_mapping import (
+        finish_factored_hyperedge_mapper,
+        stream_hyperedge_factored_inputs,
+        unmatched_hyperedge_totals,
+    )
+
+    task, mapper, selected = entry
+    mapping, _approval, _generation, arguments, bindings = selected
+    stage = mapping.source_stage
+    if task is not None:
+
+        async def _await_stream():
+            return await task
+
+        is_streamed = await drain_operation(_await_stream(), preserve_cancellation=True)
+        if not is_streamed:
+            await stream_hyperedge_factored_inputs(connection, stage, mapper)
+        return await finish_factored_hyperedge_mapper(connection, mapping, mapper, factored_interner)
+    if mapper is not None:
+        return await unmatched_hyperedge_totals(connection, stage, mapper)
+    return await _map_pair_rows(connection, stage, mapping, bindings, arguments, factored_interner=factored_interner)
+
+
+async def _finish_mapping_batch_pipelined(
+    connection,
+    prepared_mappings,
+    address_source,
+    matches,
+    *,
+    has_membership_stage,
+    factored_interner,
+    pool_factory,
+    mapper_cls,
+):
+    """Overlap frozen hyperedge reads across 2 workers while draining interning in exact recipe order."""
+    from process.network_phase_transactions import disable_coordinator_timeouts
+
+    await disable_coordinator_timeouts(connection)
+    mappings = []
+    in_flight_by_index = {}
+    next_submit = 0
+    async with pool_factory(max_workers=_FROZEN_FACT_READERS) as pool:
+        try:
+            for drain_idx in range(len(prepared_mappings)):
+                while next_submit < len(prepared_mappings) and len(in_flight_by_index) < _FROZEN_FACT_READERS:
+                    in_flight_by_index[next_submit] = await _admit_pipelined_graph(
+                        connection, pool, prepared_mappings[next_submit], address_source, matches, mapper_cls
+                    )
+                    next_submit += 1
+                entry = in_flight_by_index.pop(drain_idx)
+                totals = await _drain_pipelined_graph(connection, entry, factored_interner)
+                mapped = await _finalize_mapping_record(
+                    connection, entry[2], totals, address_source, has_membership_stage=has_membership_stage
+                )
+                entry = None
+                mappings.append(mapped)
+                await network_source_mapped()
+        except BaseException:
+            await _cancel_and_drain_prefetch(in_flight_by_index)
+            raise
+    return mappings
 
 
 async def _finish_mapping_batch(
     connection, prepared_mappings, address_source, matches, control_schema, *, has_membership_stage, factored_interner
 ):
+    from process.network_phase_transactions import current_worker_pool_factory
+
     if isinstance(matches, VerifiedOfficeMatches) and phase_address_descriptor(connection, address_source) is not None:
         # Batch verification already finished reading the address heap; release its locks before per-graph work.
         await commit_phase(connection)
+    pool_factory = current_worker_pool_factory()
+    mapper_cls = _native_mapping_class("TypedHyperedgeMapper") if factored_interner is not None else None
+    if (
+        factored_interner is not None
+        and isinstance(matches, VerifiedOfficeMatches)
+        and isinstance(connection, asyncpg.Connection)
+        and pool_factory is not None
+        and mapper_cls is not None
+        and hasattr(mapper_cls, "finish_factored")
+        and len(prepared_mappings) > 1
+    ):
+        return await _finish_mapping_batch_pipelined(
+            connection,
+            prepared_mappings,
+            address_source,
+            matches,
+            has_membership_stage=has_membership_stage,
+            factored_interner=factored_interner,
+            pool_factory=pool_factory,
+            mapper_cls=mapper_cls,
+        )
     mappings = []
     for selected in prepared_mappings:
         mapped = await _finish_mapping(

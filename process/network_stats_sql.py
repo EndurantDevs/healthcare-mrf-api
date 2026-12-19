@@ -45,6 +45,7 @@ def verified_address_score_predicate(
 
 
 PO_NPI_STAGE = "_stats_provider_only_npis"
+DISTINCT_NPI_STAGE = "_stats_distinct_npis"
 NPI_STAGE = "_stats_npi_stage"
 OFFICE_STAGE = "_stats_office_stage"
 BATCH_NETWORKS_STAGE = "_stats_batch_networks"
@@ -54,6 +55,7 @@ BATCH_STATES_STAGE = "_stats_batch_states"
 STAGE_TABLES = (
     TAX_MAP_STAGE,
     PO_NPI_STAGE,
+    DISTINCT_NPI_STAGE,
     NPI_STAGE,
     OFFICE_STAGE,
     BATCH_NETWORKS_STAGE,
@@ -540,6 +542,36 @@ def create_stats_tables_sql(schema_name: str) -> tuple[str, ...]:
     return tuple(template.format(rel=f"{ns}.{compact_identifier(name)}") for name, template in _TABLE_DDL_TEMPLATES)
 
 
+_STATS_INDEX_SPECS = (
+    (STATE_SPECIALTY_TABLE, f"{STATE_SPECIALTY_TABLE}_pkey", "UNIQUE INDEX", "(network_id, state_code, specialty_id)"),
+    (STATE_SPECIALTY_TABLE, f"{STATE_SPECIALTY_TABLE}_lookup_idx", "INDEX", "(state_code, specialty_id, network_id)"),
+    (SPECIALTY_TABLE, f"{SPECIALTY_TABLE}_pkey", "UNIQUE INDEX", "(network_id, specialty_id)"),
+    (SPECIALTY_TABLE, f"{SPECIALTY_TABLE}_id_idx", "INDEX", "(specialty_id, network_id)"),
+    (STATE_TABLE, f"{STATE_TABLE}_pkey", "UNIQUE INDEX", "(network_id, state_code)"),
+    (STATE_TABLE, f"{STATE_TABLE}_code_idx", "INDEX", "(state_code, network_id)"),
+    (SUMMARY_TABLE, f"{SUMMARY_TABLE}_pkey", "UNIQUE INDEX", "(network_id)"),
+    (SUMMARY_TABLE, f"{SUMMARY_TABLE}_states_gin_idx", "INDEX", "USING gin (states)"),
+    (SUMMARY_TABLE, f"{SUMMARY_TABLE}_core_states_gin_idx", "INDEX", "USING gin (core_states)"),
+    (DIM_TABLE, f"{DIM_TABLE}_pkey", "UNIQUE INDEX", "(specialty_id)"),
+    (DIM_TABLE, f"{DIM_TABLE}_key_idx", "UNIQUE INDEX", "(specialty_kind, specialty_key)"),
+)
+_STATS_PK_TABLES = (DIM_TABLE, SUMMARY_TABLE, STATE_TABLE, SPECIALTY_TABLE, STATE_SPECIALTY_TABLE)
+
+
+def stats_index_plan(schema_name: str) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+    """Return LPT-ordered (index_name, create_index_sql) specs and matching ADD PRIMARY KEY statements."""
+    ns = compact_identifier(schema_name)
+    index_specs = tuple(
+        (index_name, f"CREATE {kind} {index_name} ON {ns}.{compact_identifier(table)} {definition}")
+        for table, index_name, kind, definition in _STATS_INDEX_SPECS
+    )
+    pk_attaches = tuple(
+        f"ALTER TABLE {ns}.{compact_identifier(table)} ADD PRIMARY KEY USING INDEX {table}_pkey"
+        for table in _STATS_PK_TABLES
+    )
+    return index_specs, pk_attaches
+
+
 def create_stats_indexes_sql(schema_name: str) -> tuple[str, ...]:
     """DDL statements adding primary keys and secondary btree indexes after bulk population."""
     ns = compact_identifier(schema_name)
@@ -573,6 +605,21 @@ def nucc_dim_and_map_sql(schema_name: str, nucc_relation: str) -> tuple[str, str
         _NUCC_INSERT_CLS_SQL.format(dim=dim, nucc=nucc_relation),
         _NUCC_POPULATE_MAP_SQL.format(dim=dim, tax_map=tax_map, nucc=nucc_relation),
     )
+
+
+def missing_fallback_taxonomy_codes_sql(schema_name: str, geo_table: str) -> str:
+    """Read-only parallel SELECT finding taxonomy integer codes absent from specialty_dim."""
+    ns = compact_identifier(schema_name)
+    dim = f"{ns}.{compact_identifier(DIM_TABLE)}"
+    return f"""SELECT DISTINCT code_int
+        FROM ONLY {geo_table} g
+        CROSS JOIN LATERAL unnest(g.taxonomy_array) AS u(code_int)
+        WHERE code_int IS NOT NULL AND code_int <> 0
+          AND NOT EXISTS (
+              SELECT 1 FROM {dim} existing
+              WHERE existing.specialty_kind = 'taxonomy' AND existing.taxonomy_int_code = code_int
+          )
+        ORDER BY code_int"""
 
 
 def fallback_dim_and_map_sql(schema_name: str, geo_table: str) -> tuple[str, str]:

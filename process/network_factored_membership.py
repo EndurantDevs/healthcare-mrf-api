@@ -353,7 +353,9 @@ async def _count_factored_distinct_pairs(connection, schema: str):
     hasher_cls = _native_slice_hasher_cls()
     if hasher_cls is not None:
         hasher = hasher_cls()
-        async with optional_build_settings_scope(connection, extra_settings=(("work_mem", "1GB"),)):
+        async with optional_build_settings_scope(
+            connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+        ):
             await _stream_factored_into_hasher(connection, schema, hasher)
         distinct_memberships, matched_locations = await drain_operation(
             asyncio.to_thread(hasher.prepare_v2_factored), preserve_cancellation=True
@@ -398,7 +400,9 @@ async def prepare_factored_accounting_work(connection, schema: str, office_sourc
             ) addr_chk ON b.location_key IS NOT NULL"""
     )
     address_invalid_pred = "" if bindings_verified else " OR addr_chk.addr_matches <> 1"
-    async with optional_build_settings_scope(connection, extra_settings=(("work_mem", "1GB"),)):
+    async with optional_build_settings_scope(
+        connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+    ):
         binding_check = await connection.fetchrow(
             f"""SELECT
               COALESCE(sum(m.membership_rows),0)::bigint AS membership_rows,
@@ -431,7 +435,29 @@ async def prepare_factored_accounting_work(connection, schema: str, office_sourc
 async def factored_native_accounting(connection, schema: str, control_schema: str, candidate_id: str):
     """Verify every distinct canonical network_id in `network_set_dict` against registry identities."""
     qualified_control = _identifier(control_schema)
-    async with build_settings_scope(connection):
+    async with build_settings_scope(connection, extra_settings=(("hash_mem_multiplier", "4.0"),)):
+        has_unknown_networks = await connection.fetchval(
+            f"""SELECT EXISTS(
+              SELECT 1
+              FROM {schema}.{FACTORED_SET_DICT_TABLE} s
+              CROSS JOIN LATERAL unnest(s.network_ids) AS net(network_id)
+              LEFT JOIN {qualified_control}.network_registry_identity id ON id.network_id=net.network_id
+              WHERE id.network_id IS NULL
+            )"""
+        )
+        if not has_unknown_networks:
+            return await connection.fetchrow(
+                f"""SELECT
+                  COALESCE(sum(m.membership_rows),0)::bigint AS raw_rows,
+                  0::bigint AS unknown_network_rows,
+                  (SELECT COALESCE(sum(row_count),0)::bigint FROM {qualified_control}.network_membership_batch WHERE candidate_id=$1)
+                    AS batch_rows,
+                  (SELECT count(*)::bigint FROM {qualified_control}.network_membership_batch WHERE candidate_id=$1)
+                    AS batch_count
+                FROM {schema}.{FACTORED_MEMBERSHIP_TABLE} m
+                JOIN {schema}.{FACTORED_SET_DICT_TABLE} s USING (network_set_id)""",
+                UUID(candidate_id),
+            )
         return await connection.fetchrow(
             f"""WITH bad_sets AS (
               SELECT s.network_set_id,count(*)::bigint AS bad_nets
@@ -518,22 +544,8 @@ async def _prepare_v2_slices_factored_sql(connection, copy_target) -> tuple[int,
     return total_slices, int(total_edges)
 
 
-async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: PreparedFactoredSlices | None = None):
-    """Compile v2 `network_office_dict` + `network_slice_ref` one hash bucket at a time."""
-    schema = _identifier(copy_target.schema_name)
-    hasher = prepared_slices.accumulator if prepared_slices is not None else None
-    if hasher is None:
-        hasher_cls = _native_slice_hasher_cls()
-        if hasher_cls is None or not hasattr(connection, "copy_to_table"):
-            return await _prepare_v2_slices_factored_sql(connection, copy_target)
-        hasher = hasher_cls()
-        async with optional_build_settings_scope(connection, extra_settings=(("work_mem", "1GB"),)):
-            await _stream_factored_into_hasher(connection, schema, hasher)
-        await drain_operation(asyncio.to_thread(hasher.prepare_v2_factored), preserve_cancellation=True)
-    elif not hasattr(connection, "copy_to_table"):
-        return await _prepare_v2_slices_factored_sql(connection, copy_target)
-
-    candidate_uuid = UUID(copy_target.candidate_id)
+async def _copy_v2_bucket_chunks(connection, schema_name: str, dict_chunks, ref_chunks) -> int:
+    """Copy one compiled v2 bucket's dictionary and slice-ref binary chunks into candidate tables."""
     dict_columns = ("office_id", "location_key", "network_ids")
     ref_columns = (
         "network_id",
@@ -544,30 +556,74 @@ async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: P
         "content_sha256",
         "office_ids",
     )
+    for chunk in dict_chunks:
+        await _copy_binary_blob(connection, schema_name, "network_office_dict", dict_columns, chunk)
+    copied_slices = 0
+    for chunk in ref_chunks:
+        copied_slices += await _copy_binary_blob(connection, schema_name, "network_slice_ref", ref_columns, chunk)
+    return copied_slices
+
+
+async def _prepare_v2_hasher(connection, schema: str, prepared_slices: PreparedFactoredSlices | None):
+    """Return a ready native v2 slice hasher, or None to use the SQL fallback."""
+    hasher = prepared_slices.accumulator if prepared_slices is not None else None
+    if not hasattr(connection, "copy_to_table"):
+        return None
+    if hasher is not None:
+        return hasher
+    hasher_cls = _native_slice_hasher_cls()
+    if hasher_cls is None:
+        return None
+    hasher = hasher_cls()
+    async with optional_build_settings_scope(
+        connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+    ):
+        await _stream_factored_into_hasher(connection, schema, hasher)
+    await drain_operation(asyncio.to_thread(hasher.prepare_v2_factored), preserve_cancellation=True)
+    return hasher
+
+
+async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: PreparedFactoredSlices | None = None):
+    """Compile v2 `network_office_dict` + `network_slice_ref` one hash bucket at a time."""
+    from contextlib import suppress
+
+    schema = _identifier(copy_target.schema_name)
+    hasher = await _prepare_v2_hasher(connection, schema, prepared_slices)
+    if hasher is None:
+        return await _prepare_v2_slices_factored_sql(connection, copy_target)
+
+    candidate_bytes = UUID(copy_target.candidate_id).bytes
     total_slices = 0
     total_edges = 0
     copied_slices = 0
+    pending_compile = None
+
+    def _start_compile(idx: int):
+        return asyncio.create_task(
+            asyncio.to_thread(hasher.compile_v2_bucket, idx, _DOMAIN, candidate_bytes, _V2_COPY_CHUNK_BYTES)
+        )
+
+    async def _await_compile(task):
+        return await task
+
     try:
+        if _V2_BUCKET_COUNT > 0:
+            pending_compile = _start_compile(0)
         for bucket_idx in range(_V2_BUCKET_COUNT):
+            current_task = pending_compile
+            pending_compile = None
             dict_chunks, ref_chunks, bucket_slices, bucket_edges = await drain_operation(
-                asyncio.to_thread(
-                    hasher.compile_v2_bucket,
-                    bucket_idx,
-                    _DOMAIN,
-                    candidate_uuid.bytes,
-                    _V2_COPY_CHUNK_BYTES,
-                ),
-                preserve_cancellation=True,
+                _await_compile(current_task), preserve_cancellation=True
             )
-            for chunk in dict_chunks:
-                await _copy_binary_blob(connection, copy_target.schema_name, "network_office_dict", dict_columns, chunk)
-            for chunk in ref_chunks:
-                copied_slices += await _copy_binary_blob(
-                    connection, copy_target.schema_name, "network_slice_ref", ref_columns, chunk
-                )
+            if bucket_idx + 1 < _V2_BUCKET_COUNT:
+                pending_compile = _start_compile(bucket_idx + 1)
+            copied_slices += await _copy_v2_bucket_chunks(connection, copy_target.schema_name, dict_chunks, ref_chunks)
             total_slices += int(bucket_slices)
             total_edges += int(bucket_edges)
     finally:
+        if pending_compile is not None:
+            with suppress(BaseException):
+                await drain_operation(_await_compile(pending_compile), preserve_cancellation=True)
         hasher.release_v2_factored()
     if copied_slices != total_slices:
         from process.network_membership_slices import NetworkMembershipSliceError

@@ -267,7 +267,7 @@ _SET_SQL = """WITH vector AS (
  ) m
  LEFT JOIN {namespace}.registry_fhir_catalog_source s ON s.source_generation=m.matched_generation
  LEFT JOIN vector v ON v.source_generation=m.matched_generation
-), relationship_bindings AS NOT MATERIALIZED (
+), relationship_bindings AS MATERIALIZED (
  SELECT metadata_generation,network_id,binding_id,source_id,matched_generation,is_native,is_product,is_tier,is_carried_prior,
    document_json->>'source_key' AS source_key,document_json->'source_scope'->>'insurance_plan_id' AS insurance_plan_id
  FROM source_bindings
@@ -278,13 +278,9 @@ SELECT EXISTS(SELECT FROM {namespace}.registry_fhir_catalog_network n
  WHERE i.network_id IS NULL OR n.metadata_generation<>$1
    OR n.archived IS DISTINCT FROM coalesce((a.record_json->>'archived')::boolean,false))
 OR EXISTS(SELECT FROM {namespace}.registry_fhir_catalog_relationship r
- LEFT JOIN LATERAL (
-   SELECT candidate.* FROM relationship_bindings candidate
-   WHERE candidate.metadata_generation=r.metadata_generation AND candidate.binding_id=r.binding_id
-     AND candidate.network_id=r.network_id AND candidate.source_id=r.source_id
-   -- Probe one binding key so a batched hash cannot spill the wide relationship input.
-   OFFSET 0
- ) b ON true
+ LEFT JOIN relationship_bindings b
+   ON b.metadata_generation=r.metadata_generation AND b.binding_id=r.binding_id
+  AND b.network_id=r.network_id AND b.source_id=r.source_id
  WHERE NOT coalesce((SELECT true FROM {namespace}.registry_fhir_catalog_network n
    WHERE n.metadata_generation=r.metadata_generation AND n.network_id=r.network_id LIMIT 1),false)
    OR r.metadata_generation<>$1
@@ -443,6 +439,8 @@ async def _validate_sets(
 ):
     control = storage_identifier(control_schema)
     carried_binding_expr, carried_relationship_invalid_expr = _carried_catalog_expressions(namespace, prior_namespace)
+    if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
+        await connection.execute("SET LOCAL work_mem = '256MB'")
     invalid = await connection.fetchval(
         _SET_SQL.format(
             namespace=namespace,

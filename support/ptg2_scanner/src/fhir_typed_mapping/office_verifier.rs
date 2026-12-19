@@ -42,15 +42,18 @@ struct CandidateAddressRow {
     fields: [AddressFieldSpan; 6],
 }
 
-struct VerifiedMatchPayload {
-    location_key: Box<[u8]>,
-    canonical_identity: Box<[u8]>,
+#[derive(Clone, Copy)]
+struct VerifiedSpan {
+    loc_off: u64,
+    loc_len: u32,
+    ident_off: u64,
+    ident_len: u32,
 }
 
 enum RequestedSlotState {
     Empty,
     PendingChunk,
-    Verified(Box<VerifiedMatchPayload>),
+    Verified(VerifiedSpan),
     RejectedSingle,
     Ambiguous,
 }
@@ -73,6 +76,25 @@ impl RequestedOfficeIndex {
         Self {
             heads: vec![EMPTY_SLOT; 1024],
             next: Vec::new(),
+        }
+    }
+
+    fn reserve(&mut self, expected_slots: usize) {
+        if expected_slots == 0 {
+            return;
+        }
+        self.next.reserve(expected_slots);
+        if !self.next.is_empty() {
+            return;
+        }
+        let target_buckets = expected_slots
+            .saturating_mul(10)
+            .div_ceil(7)
+            .max(1024)
+            .checked_next_power_of_two()
+            .unwrap_or(1 << 28);
+        if target_buckets > self.heads.len() {
+            self.heads = vec![EMPTY_SLOT; target_buckets];
         }
     }
 
@@ -222,11 +244,15 @@ pub struct TypedOfficeMatchVerifier {
     scan_stream: CopyStreamState,
     scan_chunk_open: bool,
     scan_failed: bool,
+    scan_finalized: bool,
     requested_arena: Vec<u8>,
     requested_slots: Vec<RequestedOfficeSlot>,
     requested_index: RequestedOfficeIndex,
     scan_arena: Vec<u8>,
     scan_rows: Vec<(usize, CandidateAddressRow)>,
+    verified_arena: Vec<u8>,
+    export_indices: Vec<u32>,
+    export_cursor: usize,
 }
 
 impl Default for TypedOfficeMatchVerifier {
@@ -245,12 +271,27 @@ impl TypedOfficeMatchVerifier {
             scan_stream: CopyStreamState::default(),
             scan_chunk_open: false,
             scan_failed: false,
+            scan_finalized: false,
             requested_arena: Vec::new(),
             requested_slots: Vec::new(),
             requested_index: RequestedOfficeIndex::new(),
             scan_arena: Vec::new(),
             scan_rows: Vec::new(),
+            verified_arena: Vec::new(),
+            export_indices: Vec::new(),
+            export_cursor: 0,
         }
+    }
+
+    pub fn reserve_requested_inner(&mut self, count: usize) -> Result<(), &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
+        let capped = count.min(32_000_000);
+        self.requested_slots.reserve(capped);
+        self.requested_arena.reserve(capped.saturating_mul(10));
+        self.requested_index.reserve(capped);
+        Ok(())
     }
 
     pub fn reset_page_inner(&mut self) {
@@ -366,6 +407,9 @@ impl TypedOfficeMatchVerifier {
     }
 
     pub fn feed_requested_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
         let arena = &mut self.requested_arena;
         let slots = &mut self.requested_slots;
         let index = &mut self.requested_index;
@@ -431,6 +475,9 @@ impl TypedOfficeMatchVerifier {
     }
 
     pub fn reset_scan_chunk_inner(&mut self) -> Result<(), &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
         if self.scan_chunk_open {
             self.scan_failed = true;
             return Err("previous address scan chunk was not finished");
@@ -442,6 +489,9 @@ impl TypedOfficeMatchVerifier {
     }
 
     pub fn feed_address_scan_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
         if self.scan_failed {
             return Err("address scan failed on an earlier chunk");
         }
@@ -557,6 +607,9 @@ impl TypedOfficeMatchVerifier {
     }
 
     pub fn finish_scan_chunk_inner(&mut self) -> Result<(), &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
         if self.scan_failed {
             return Err("address scan failed on an earlier chunk");
         }
@@ -566,7 +619,7 @@ impl TypedOfficeMatchVerifier {
         }
         let scan_arena = &self.scan_arena;
         let slots = &self.requested_slots;
-        let resolved: Vec<(usize, Option<Box<VerifiedMatchPayload>>)> = self
+        let resolved: Vec<_> = self
             .scan_rows
             .par_iter()
             .filter_map(|&(slot_idx, candidate)| {
@@ -587,23 +640,32 @@ impl TypedOfficeMatchVerifier {
                     .and_then(parse_uuid_str)
                     .filter(|&parsed| parsed == candidate.address_key)
                     .and(canonical.identity_key)
-                    .map(|identity| {
-                        let loc_start = candidate.location_off as usize;
-                        let loc_end = loc_start + candidate.location_len as usize;
-                        Box::new(VerifiedMatchPayload {
-                            location_key: scan_arena[loc_start..loc_end]
-                                .to_vec()
-                                .into_boxed_slice(),
-                            canonical_identity: identity.into_bytes().into_boxed_slice(),
-                        })
-                    });
+                    .map(|identity| (candidate.location_off, candidate.location_len, identity));
                 Some((slot_idx, payload))
             })
             .collect();
 
         for (slot_idx, maybe_payload) in resolved {
             self.requested_slots[slot_idx].state = match maybe_payload {
-                Some(payload) => RequestedSlotState::Verified(payload),
+                Some((loc_start, loc_len, identity)) => {
+                    let loc_bytes =
+                        &self.scan_arena[loc_start as usize..loc_start as usize + loc_len as usize];
+                    let loc_off = u64::try_from(self.verified_arena.len())
+                        .map_err(|_| "verified arena capacity exceeded")?;
+                    self.verified_arena.extend_from_slice(loc_bytes);
+                    let ident_bytes = identity.as_bytes();
+                    let ident_off = u64::try_from(self.verified_arena.len())
+                        .map_err(|_| "verified arena capacity exceeded")?;
+                    let ident_len = u32::try_from(ident_bytes.len())
+                        .map_err(|_| "canonical_identity length overflow")?;
+                    self.verified_arena.extend_from_slice(ident_bytes);
+                    RequestedSlotState::Verified(VerifiedSpan {
+                        loc_off,
+                        loc_len,
+                        ident_off,
+                        ident_len,
+                    })
+                }
                 None => RequestedSlotState::RejectedSingle,
             };
         }
@@ -613,7 +675,20 @@ impl TypedOfficeMatchVerifier {
         Ok(())
     }
 
-    pub fn finish_scan_copy_bytes_inner(&mut self) -> Result<(Vec<u8>, usize), &'static str> {
+    fn release_scan_export_storage(&mut self) {
+        self.export_indices = Vec::new();
+        self.export_cursor = 0;
+        self.requested_slots = Vec::new();
+        self.requested_arena = Vec::new();
+        self.verified_arena = Vec::new();
+        self.scan_rows = Vec::new();
+        self.scan_arena = Vec::new();
+    }
+
+    pub fn finish_scan_inner(&mut self) -> Result<usize, &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
         self.requested_stream.require_complete()?;
         if self.scan_failed || self.scan_stream.is_failed() {
             return Err("address scan failed on an earlier chunk");
@@ -623,22 +698,22 @@ impl TypedOfficeMatchVerifier {
         }
         self.requested_index.heads = Vec::new();
         self.requested_index.next = Vec::new();
+        self.scan_rows = Vec::new();
+        self.scan_arena = Vec::new();
         let req_arena = &self.requested_arena;
         let slots = &self.requested_slots;
-        let mut verified_indices: Vec<usize> = slots
+        let mut verified_indices: Vec<u32> = slots
             .iter()
             .enumerate()
             .filter_map(|(idx, slot)| {
-                matches!(slot.state, RequestedSlotState::Verified(_)).then_some(idx)
+                matches!(slot.state, RequestedSlotState::Verified(_)).then_some(idx as u32)
             })
             .collect();
-
-        let (out, accepted_count) = if verified_indices.is_empty() {
-            (Vec::new(), 0)
-        } else {
+        let verified_count = verified_indices.len();
+        if verified_count > 1 {
             verified_indices.par_sort_unstable_by(|&left, &right| {
-                let l_slot = &slots[left];
-                let r_slot = &slots[right];
+                let l_slot = &slots[left as usize];
+                let r_slot = &slots[right as usize];
                 let l_prov = &req_arena[l_slot.provider_off as usize
                     ..l_slot.provider_off as usize + l_slot.provider_len as usize];
                 let r_prov = &req_arena[r_slot.provider_off as usize
@@ -647,29 +722,82 @@ impl TypedOfficeMatchVerifier {
                     .cmp(r_prov)
                     .then_with(|| l_slot.address_key.cmp(&r_slot.address_key))
             });
-            let mut buf = Vec::with_capacity(COPY_HEADER.len() + verified_indices.len() * 144 + 2);
-            buf.extend_from_slice(COPY_HEADER);
-            for &idx in &verified_indices {
-                let slot = &slots[idx];
-                if let RequestedSlotState::Verified(payload) = &slot.state {
-                    let provider = &req_arena[slot.provider_off as usize
-                        ..slot.provider_off as usize + slot.provider_len as usize];
-                    buf.extend_from_slice(&4i16.to_be_bytes());
-                    write_field(&mut buf, provider);
-                    write_field(&mut buf, &slot.address_key);
-                    write_field(&mut buf, &payload.location_key);
-                    write_field(&mut buf, &payload.canonical_identity);
-                }
-            }
-            buf.extend_from_slice(&(-1i16).to_be_bytes());
-            (buf, verified_indices.len())
-        };
+        }
+        self.scan_finalized = true;
+        self.export_indices = verified_indices;
+        self.export_cursor = 0;
+        if verified_count == 0 {
+            self.release_scan_export_storage();
+        }
+        Ok(verified_count)
+    }
 
-        self.requested_slots.clear();
-        self.requested_arena.clear();
-        self.scan_rows.clear();
-        self.scan_arena.clear();
-        Ok((out, accepted_count))
+    pub fn take_scan_copy_chunk_inner(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, usize), &'static str> {
+        if !self.scan_finalized {
+            return Err("address scan must be finalized before taking COPY chunks");
+        }
+        if self.export_cursor >= self.export_indices.len() {
+            self.release_scan_export_storage();
+            return Ok((Vec::new(), 0));
+        }
+        let budget = max_bytes.max(1);
+        let remaining = self.export_indices.len() - self.export_cursor;
+        let est_cap = if max_bytes == usize::MAX {
+            COPY_HEADER
+                .len()
+                .saturating_add(remaining.saturating_mul(144))
+                .saturating_add(2)
+        } else {
+            COPY_HEADER
+                .len()
+                .saturating_add(remaining.saturating_mul(144).min(budget))
+                .saturating_add(256)
+        };
+        let mut buf = Vec::with_capacity(est_cap);
+        buf.extend_from_slice(COPY_HEADER);
+        let req_arena = &self.requested_arena;
+        let verified_arena = &self.verified_arena;
+        let slots = &self.requested_slots;
+        let mut emitted = 0usize;
+        while self.export_cursor < self.export_indices.len() {
+            if emitted > 0 && buf.len() >= budget {
+                break;
+            }
+            let slot_idx = self.export_indices[self.export_cursor] as usize;
+            self.export_cursor += 1;
+            let slot = &slots[slot_idx];
+            if let RequestedSlotState::Verified(span) = slot.state {
+                let provider = &req_arena[slot.provider_off as usize
+                    ..slot.provider_off as usize + slot.provider_len as usize];
+                let loc_start = span.loc_off as usize;
+                let location_key = &verified_arena[loc_start..loc_start + span.loc_len as usize];
+                let ident_start = span.ident_off as usize;
+                let canonical_identity =
+                    &verified_arena[ident_start..ident_start + span.ident_len as usize];
+                buf.extend_from_slice(&4i16.to_be_bytes());
+                write_field(&mut buf, provider);
+                write_field(&mut buf, &slot.address_key);
+                write_field(&mut buf, location_key);
+                write_field(&mut buf, canonical_identity);
+                emitted += 1;
+            }
+        }
+        buf.extend_from_slice(&(-1i16).to_be_bytes());
+        if self.export_cursor >= self.export_indices.len() {
+            self.release_scan_export_storage();
+        }
+        Ok((buf, emitted))
+    }
+
+    pub fn finish_scan_copy_bytes_inner(&mut self) -> Result<(Vec<u8>, usize), &'static str> {
+        let verified_count = self.finish_scan_inner()?;
+        if verified_count == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        self.take_scan_copy_chunk_inner(usize::MAX)
     }
 }
 
@@ -679,6 +807,11 @@ impl TypedOfficeMatchVerifier {
     #[new]
     fn py_new() -> Self {
         Self::new_inner()
+    }
+
+    fn reserve_requested(&mut self, count: usize) -> pyo3::PyResult<()> {
+        self.reserve_requested_inner(count)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
     fn reset_page(&mut self) {
@@ -736,6 +869,23 @@ impl TypedOfficeMatchVerifier {
     fn finish_scan_chunk(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
         py.detach(|| self.finish_scan_chunk_inner())
             .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn finish_scan(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<usize> {
+        py.detach(|| self.finish_scan_inner())
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (max_bytes=8 * 1024 * 1024))]
+    fn take_scan_copy_chunk<'py>(
+        &mut self,
+        py: pyo3::Python<'py>,
+        max_bytes: usize,
+    ) -> pyo3::PyResult<(pyo3::Py<pyo3::types::PyBytes>, usize)> {
+        let (bytes, count) = py
+            .detach(|| self.take_scan_copy_chunk_inner(max_bytes))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok((pyo3::types::PyBytes::new(py, &bytes).unbind(), count))
     }
 
     fn finish_scan_copy_bytes<'py>(

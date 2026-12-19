@@ -156,3 +156,86 @@ fn spools_pending_facts_and_drains_in_bounded_batches() {
     assert_eq!(batches, 2);
     assert!(!mapper.has_pending_inner());
 }
+
+#[test]
+fn ordered_single_file_demuxer_matches_interleaved_and_concurrent_reads() {
+    let entries = [
+        (1, "ACA/101/a", 1234567893),
+        (1, "ACA/101/b", 1245319599),
+        (3, "ACA/303/c", 1679576722),
+        (4, "ACA/404/d", 1000000004),
+        (4, "ACA/404/e", 1999999984),
+    ];
+    let stream = encode_three_col_stream(&entries);
+
+    let mut interleaved = AcaBinaryDemuxer::new_inner_with_mode(6, 1024 * 1024, 64, false).unwrap();
+    let mut ordered = AcaBinaryDemuxer::new_inner_with_mode(6, 1024 * 1024, 64, true).unwrap();
+    for chunk in stream.chunks(7) {
+        interleaved.feed_bytes_inner(chunk).unwrap();
+        ordered.feed_bytes_inner(chunk).unwrap();
+    }
+    let inter_summaries = interleaved.finish_inner().unwrap();
+    let ord_summaries = ordered.finish_inner().unwrap();
+    assert_eq!(ord_summaries, inter_summaries);
+    assert_eq!(
+        ord_summaries.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        vec![0, 2, 0, 1, 2, 0]
+    );
+
+    let mut expected_bytes = Vec::with_capacity(6);
+    for slot in 0..6 {
+        let mut r = interleaved.take_slot_reader_inner(slot).unwrap();
+        expected_bytes.push(r.read_all_inner().unwrap());
+    }
+
+    let mut ord_readers: Vec<_> = (0..6)
+        .map(|slot| ordered.take_slot_reader_inner(slot).unwrap())
+        .collect();
+    let concurrent_bytes: Vec<Vec<u8>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ord_readers
+            .iter_mut()
+            .map(|reader| {
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let part = reader.read_chunk_inner(13).unwrap();
+                        if part.is_empty() {
+                            break;
+                        }
+                        out.extend_from_slice(&part);
+                    }
+                    // Exercise rewind via reset_inner and verify exact second read.
+                    reader.reset_inner().unwrap();
+                    let second = reader.read_all_inner().unwrap();
+                    assert_eq!(second, out);
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(concurrent_bytes, expected_bytes);
+
+    // Zero-slot ordered demuxer succeeds on empty stream.
+    let mut empty_demux = AcaBinaryDemuxer::new_inner_with_mode(0, 1024, 64, true).unwrap();
+    empty_demux
+        .feed_bytes_inner(&encode_three_col_stream(&[]))
+        .unwrap();
+    assert!(empty_demux.finish_inner().unwrap().is_empty());
+
+    // Out-of-order slot must be rejected in ordered mode on Unix where single-file spool is active.
+    #[cfg(unix)]
+    {
+        let bad_stream =
+            encode_three_col_stream(&[(2, "ACA/2/a", 1234567893), (1, "ACA/1/b", 1245319599)]);
+        let mut bad_demux =
+            AcaBinaryDemuxer::new_inner_with_mode(3, 1024 * 1024, 64, true).unwrap();
+        assert!(bad_demux.feed_bytes_inner(&bad_stream).is_err());
+    }
+
+    // Per-slot max_capture_bytes cap must still be enforced in ordered mode.
+    let mut capped_demux = AcaBinaryDemuxer::new_inner_with_mode(2, 30, 16, true).unwrap();
+    let capped_stream =
+        encode_three_col_stream(&[(0, "ACA/100/very_long_key_exceeding_cap", 1234567893)]);
+    assert!(capped_demux.feed_bytes_inner(&capped_stream).is_err());
+}

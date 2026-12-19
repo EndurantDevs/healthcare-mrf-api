@@ -8,6 +8,7 @@ import contextlib
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
 from process.network_phase_transactions import (
@@ -15,6 +16,7 @@ from process.network_phase_transactions import (
     commit_phase,
     commit_phase_delta,
     current_worker_pool_factory,
+    disable_coordinator_timeouts,
 )
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
@@ -48,7 +50,7 @@ _LOO_SOURCE_CASTS: tuple[tuple[str, str, str], ...] = (
     ("_loo_payer_positive_logits", "payer_positive_logits", "jsonb"),
 )
 _MIN_PARALLEL_LOO_PAGES = 64
-_LOO_WORKER_COUNT = 4
+_LOO_WORKER_COUNT = 6
 _INDEX_WORKER_COUNT = 3
 _SNAPSHOT_ID_RE = re.compile(r"^[0-9A-Fa-f-]+$")
 
@@ -266,32 +268,47 @@ async def drop_table_best_effort(pool_factory, qualified_table: str) -> None:
 
 async def _run_loo_worker_queue(
     pool,
-    statements: Sequence[str],
+    shard_statements: Sequence[str | tuple[str, str]],
     *,
     worker_count: int,
     snapshot_id: str | None,
-) -> None:
-    """Execute disjoint ctid LOO shard inserts across a fixed worker queue with completion verification."""
-    queue: asyncio.Queue[str] = asyncio.Queue()
-    for statement in statements:
-        queue.put_nowait(statement)
-    completed_shards: list[int] = []
+    staged_table: str | None = None,
+) -> tuple[int, int]:
+    """Execute disjoint ctid LOO shard inserts across a fixed worker queue with coverage accounting."""
+    queue: asyncio.Queue[tuple[int, str, str]] = asyncio.Queue()
+    for idx, entry in enumerate(shard_statements):
+        ctid_clause, statement = entry if isinstance(entry, tuple) else ("", entry)
+        queue.put_nowait((idx, ctid_clause, statement))
+    scanned_counts: list[int | None] = [None] * len(shard_statements)
+    inserted_counts: list[int | None] = [None] * len(shard_statements)
 
     async def _worker() -> None:
         async with pool.acquire() as worker_conn:
             while True:
                 try:
-                    statement = queue.get_nowait()
+                    shard_idx, ctid_clause, statement = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
                 async with worker_conn.transaction(isolation="repeatable_read"):
                     if snapshot_id is not None:
                         await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
+                    await disable_coordinator_timeouts(worker_conn)
                     await worker_conn.execute("SET LOCAL work_mem = '512MB'")
                     await worker_conn.execute("SET LOCAL jit = off")
                     await worker_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
-                    await worker_conn.execute(statement)
-                completed_shards.append(1)
+                    scanned = 0
+                    if staged_table is not None:
+                        where_ctid = f" WHERE {ctid_clause}" if ctid_clause else ""
+                        scanned = int(
+                            await worker_conn.fetchval(
+                                f"SELECT count(*)::bigint FROM ONLY {staged_table} AS g{where_ctid}"
+                            )
+                            or 0
+                        )
+                    status = await worker_conn.execute(statement)
+                scanned_counts[shard_idx] = scanned
+                tail = status.rsplit(" ", 1)[-1] if isinstance(status, str) else ""
+                inserted_counts[shard_idx] = int(tail) if tail.isdigit() else 0
 
     tasks: list[asyncio.Task[None]] = []
     try:
@@ -301,8 +318,11 @@ async def _run_loo_worker_queue(
         raise exc_group.exceptions[0] from None
     for task in tasks:
         task.result()
-    if len(completed_shards) != len(statements):
-        raise RuntimeError(f"Parallel LOO queue finished {len(completed_shards)} of {len(statements)} shards")
+    if any(count is None for count in scanned_counts) or any(count is None for count in inserted_counts):
+        raise RuntimeError("Parallel LOO queue ended with incomplete shard accounting")
+    total_scanned = sum(int(count) for count in scanned_counts if count is not None)
+    total_inserted = sum(int(count) for count in inserted_counts if count is not None)
+    return total_scanned, total_inserted
 
 
 def _build_loo_shard_statements(
@@ -312,7 +332,7 @@ def _build_loo_shard_statements(
     *,
     total_pages: int,
     worker_count: int,
-) -> list[str]:
+) -> list[tuple[str, str]]:
     from process.network_geo_search_loo import _loo_lateral_subquery_sql, _parent_nets_cte_and_all_ids
 
     has_priority = bool(loo_plan.fallback_networks_by_parent)
@@ -328,18 +348,59 @@ def _build_loo_shard_statements(
         has_inline_logits=loo_plan.has_inline_logits,
         has_priority_column=has_priority,
     )
-    return [
-        _loo_shard_insert_sql(
-            loo_table,
-            staged_table,
-            parent_cte_hdr,
-            parent_values_sql,
-            all_ids_sql,
-            lateral_sql,
-            _ctid_predicate("g", start_page, end_page),
+    specs: list[tuple[str, str]] = []
+    for start_page, end_page in _ctid_page_ranges(total_pages, worker_count * 4):
+        ctid_clause = _ctid_predicate("g", start_page, end_page)
+        specs.append(
+            (
+                ctid_clause,
+                _loo_shard_insert_sql(
+                    loo_table,
+                    staged_table,
+                    parent_cte_hdr,
+                    parent_values_sql,
+                    all_ids_sql,
+                    lateral_sql,
+                    ctid_clause,
+                ),
+            )
         )
-        for start_page, end_page in _ctid_page_ranges(total_pages, worker_count * 4)
-    ]
+    return specs
+
+
+async def _verify_and_analyze_loo_scores(
+    connection,
+    loo_table: str,
+    *,
+    total_scanned: int,
+    expected_staged_rows: int,
+    total_inserted: int,
+) -> None:
+    """Confirm complete input shard coverage and output row count after coordinator snapshot refresh."""
+    await commit_phase(connection)
+    actual_loo_rows = int(await connection.fetchval(f"SELECT count(*)::bigint FROM ONLY {loo_table}") or 0)
+    if total_scanned != expected_staged_rows or total_inserted != actual_loo_rows:
+        await connection.execute(f"DROP TABLE IF EXISTS {loo_table}")
+        raise RuntimeError(
+            f"Parallel LOO coverage mismatch: scanned {total_scanned}/{expected_staged_rows}, "
+            f"inserted {total_inserted}/{actual_loo_rows}"
+        )
+    await connection.execute(f"ANALYZE {loo_table}")
+
+
+async def _create_parallel_loo_table(connection, schema_name: str) -> str | None:
+    """Create and commit the unlogged parallel LOO scratch table, or return None if phase commit is blocked."""
+    loo_table = compact_identifier(schema_name) + "." + compact_identifier(LOO_SCORES_TABLE)
+    await connection.execute(f"DROP TABLE IF EXISTS {loo_table}")
+    await connection.execute(
+        f"CREATE UNLOGGED TABLE {loo_table} ("
+        "location_key text NOT NULL, network_scores smallint[] NOT NULL, max_network_score smallint NOT NULL"
+        ") WITH (autovacuum_enabled = false)"
+    )
+    if not await commit_phase_delta(connection):
+        await connection.execute(f"DROP TABLE IF EXISTS {loo_table}")
+        return None
+    return loo_table
 
 
 async def compute_parallel_loo_scores(
@@ -350,52 +411,57 @@ async def compute_parallel_loo_scores(
     *,
     control_schema: str | None,
     pool_factory,
-) -> tuple[object | None, str | None]:
+    expected_staged_rows: int | None = None,
+) -> tuple[Any, str | None]:
     """Compute sparse per-location LOO scores in parallel under one consistent transaction snapshot."""
     from process.network_geo_search_loo import _resolve_loo_score_plan
 
     total_pages = await _heap_page_count(connection, staged_table)
     if total_pages < _MIN_PARALLEL_LOO_PAGES:
         return None, None
-    loo_table = compact_identifier(schema_name) + "." + compact_identifier(LOO_SCORES_TABLE)
-    await connection.execute(f"DROP TABLE IF EXISTS {loo_table}")
-    await connection.execute(
-        f"CREATE UNLOGGED TABLE {loo_table} ("
-        "location_key text NOT NULL, "
-        "network_scores smallint[] NOT NULL, "
-        "max_network_score smallint NOT NULL"
-        ") WITH (autovacuum_enabled = false)"
-    )
-    if not await commit_phase_delta(connection):
-        await connection.execute(f"DROP TABLE IF EXISTS {loo_table}")
+    loo_table = await _create_parallel_loo_table(connection, schema_name)
+    if loo_table is None:
         return None, None
-    # Prevent idle_in_transaction_session_timeout from terminating coordinator while parallel workers run.
-    await connection.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
-    # Resolve mutable scoring inputs and export the legacy snapshot inside the exact same transaction.
-    loo_plan = await _resolve_loo_score_plan(
-        connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
-    )
-    if loo_plan is None:
-        await drop_table_best_effort(pool_factory, loo_table)
-        return None, None
-    worker_count = min(_LOO_WORKER_COUNT, max(1, total_pages // 16))
-    statements = _build_loo_shard_statements(
-        loo_table, staged_table, loo_plan, total_pages=total_pages, worker_count=worker_count
-    )
+    await disable_coordinator_timeouts(connection)
     try:
+        loo_plan = await _resolve_loo_score_plan(
+            connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
+        )
+        if loo_plan is None:
+            await drop_table_best_effort(pool_factory, loo_table)
+            return None, None
+        staged_rows = (
+            expected_staged_rows
+            if expected_staged_rows is not None
+            else int(await connection.fetchval(f"SELECT count(*)::bigint FROM ONLY {staged_table}") or 0)
+        )
+        worker_count = min(_LOO_WORKER_COUNT, max(1, total_pages // 16))
+        shard_specs = _build_loo_shard_statements(
+            loo_table, staged_table, loo_plan, total_pages=total_pages, worker_count=worker_count
+        )
         snapshot_id = await _export_repeatable_snapshot_id(connection, loo_plan.credit_table)
     except BaseException:
         await drop_table_best_effort(pool_factory, loo_table)
         raise
     async with pool_factory(max_workers=worker_count) as pool:
         try:
-            await _run_loo_worker_queue(pool, statements, worker_count=worker_count, snapshot_id=snapshot_id)
+            total_scanned, total_inserted = await _run_loo_worker_queue(
+                pool,
+                shard_specs,
+                worker_count=worker_count,
+                snapshot_id=snapshot_id,
+                staged_table=staged_table,
+            )
         except BaseException:
             await _drop_table_via_pool(pool, loo_table)
             raise
-    # Restart the REPEATABLE READ coordinator transaction so it sees all committed LOO worker rows.
-    await commit_phase(connection)
-    await connection.execute(f"ANALYZE {loo_table}")
+    await _verify_and_analyze_loo_scores(
+        connection,
+        loo_table,
+        total_scanned=total_scanned,
+        expected_staged_rows=staged_rows,
+        total_inserted=total_inserted,
+    )
     return loo_plan, loo_table
 
 
@@ -524,7 +590,11 @@ def lpt_geo_index_jobs(
             f"{gist_base},taxonomy_array public.gist__intbig_ops) WHERE {predicate} AND max_network_score >= {default_min_score}",
             (("maintenance_work_mem", "2GB"),),
         ),
-        (network_index, "USING gin (canonical_network_ids public.gin__int_ops)", (("maintenance_work_mem", "2GB"),)),
+        (
+            network_index,
+            "USING gin (canonical_network_ids public.gin__int_ops)",
+            (("maintenance_work_mem", "2GB"), ("max_parallel_maintenance_workers", "3")),
+        ),
         (
             default_score_index,
             f"{gist_base}) WHERE {predicate} AND max_network_score >= {default_min_score}",
@@ -563,6 +633,7 @@ async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: i
                 except asyncio.QueueEmpty:
                     return
                 async with worker_conn.transaction():
+                    await disable_coordinator_timeouts(worker_conn)
                     async with build_settings_scope(worker_conn, extra_settings=job.extra_settings):
                         await worker_conn.execute(job.statement)
                 completed_jobs.append(job.name)
@@ -579,6 +650,34 @@ async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: i
         raise RuntimeError(f"Parallel index queue built {len(completed_jobs)} of {len(jobs)} indexes")
 
 
+async def parallel_index_job_count(
+    connection,
+    jobs: Sequence[GeoIndexJob],
+    *,
+    max_workers: int = _INDEX_WORKER_COUNT,
+    index_pool=None,
+) -> int:
+    """Publish committed tables and execute index jobs across parallel workers; return built count."""
+    if not jobs:
+        return 0
+    pool_factory = current_worker_pool_factory() if index_pool is None else None
+    if index_pool is None and pool_factory is None:
+        return 0
+    if not await commit_phase_delta(connection):
+        return 0
+    await disable_coordinator_timeouts(connection)
+    worker_count = max(1, min(int(max_workers), len(jobs)))
+    if index_pool is not None:
+        await _run_index_queue(index_pool, jobs, worker_count=worker_count)
+    else:
+        assert pool_factory is not None
+        async with pool_factory(max_workers=worker_count) as pool:
+            await _run_index_queue(pool, jobs, worker_count=worker_count)
+    # Refresh the REPEATABLE READ coordinator snapshot so pg_index sees all newly built indexes.
+    await commit_phase(connection)
+    return len(jobs)
+
+
 async def build_geo_search_indexes_parallel(
     connection,
     qualified_table: str,
@@ -588,21 +687,11 @@ async def build_geo_search_indexes_parallel(
     index_pool=None,
 ) -> int:
     """Build geo-search indexes in parallel when a phase commit publishes the table; return built count."""
-    pool_factory = current_worker_pool_factory() if index_pool is None else None
-    if index_pool is None and pool_factory is None:
+    built_count = await parallel_index_job_count(
+        connection, jobs, max_workers=_INDEX_WORKER_COUNT, index_pool=index_pool
+    )
+    if not built_count:
         return 0
-    if not await commit_phase_delta(connection):
-        return 0
-    # Prevent idle_in_transaction_session_timeout from terminating coordinator while index workers build.
-    await connection.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
-    worker_count = min(_INDEX_WORKER_COUNT, len(jobs))
-    if index_pool is not None:
-        await _run_index_queue(index_pool, jobs, worker_count=worker_count)
-    else:
-        async with pool_factory(max_workers=worker_count) as pool:
-            await _run_index_queue(pool, jobs, worker_count=worker_count)
-    # Refresh the REPEATABLE READ coordinator snapshot so pg_index sees all newly built indexes.
-    await commit_phase(connection)
     await connection.execute(f"ALTER TABLE {qualified_table} ADD PRIMARY KEY USING INDEX {table_name}_pkey")
     await connection.execute(f"ANALYZE {qualified_table}")
-    return len(jobs)
+    return built_count

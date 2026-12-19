@@ -649,14 +649,32 @@ impl StreamingTypedHyperedgeCapture {
             return Err("resource_order");
         }
 
+        self.compact_v2.clear_dictionaries();
+        let _ = std::mem::take(&mut self.practitioners);
+        let _ = std::mem::take(&mut self.organizations);
+        let _ = std::mem::take(&mut self.networks);
+
         let (raw_to_canon_net, canon_networks) =
             TypedHyperedgeProducer::canonicalize_keys(&self.raw_net_keys)?;
+        let _ = std::mem::take(&mut self.raw_net_ids);
+        let _ = std::mem::take(&mut self.raw_net_keys);
+
         let (raw_to_canon_loc, canon_locations) =
             TypedHyperedgeProducer::canonicalize_keys(&self.raw_loc_keys)?;
+        let _ = std::mem::take(&mut self.raw_loc_ids);
+        let _ = std::mem::take(&mut self.raw_loc_keys);
+
         let (raw_to_canon_net_set, canon_net_sets) =
             TypedHyperedgeProducer::canonicalize_sets(&self.raw_net_set_list, &raw_to_canon_net)?;
+        let _ = std::mem::take(&mut self.raw_net_sets);
+        let _ = std::mem::take(&mut self.raw_net_set_list);
+        drop(raw_to_canon_net);
+
         let (raw_to_canon_loc_set, canon_loc_sets) =
             TypedHyperedgeProducer::canonicalize_sets(&self.raw_loc_set_list, &raw_to_canon_loc)?;
+        let _ = std::mem::take(&mut self.raw_loc_sets);
+        let _ = std::mem::take(&mut self.raw_loc_set_list);
+        drop(raw_to_canon_loc);
 
         let mut pair_rows = 0i64;
         let mut reference_rows = 0i64;
@@ -681,6 +699,9 @@ impl StreamingTypedHyperedgeCapture {
                 .checked_add(role_refs)
                 .ok_or("reference_rows sum overflow")?;
         }
+        drop(raw_to_canon_net_set);
+        drop(raw_to_canon_loc_set);
+
         let arena = &self.accepted_arena;
         self.accepted_roles.par_sort_unstable_by(|a, b| {
             a.npi
@@ -722,24 +743,10 @@ impl StreamingTypedHyperedgeCapture {
         });
 
         let mut canon_period_bounds: Vec<(Option<String>, Option<String>)> =
-            self.period_bounds_set.drain().collect();
+            std::mem::take(&mut self.period_bounds_set)
+                .into_iter()
+                .collect();
         canon_period_bounds.sort_unstable();
-
-        self.compact_v2.clear_dictionaries();
-        self.practitioners.clear();
-        self.practitioners.shrink_to_fit();
-        self.organizations.clear();
-        self.organizations.shrink_to_fit();
-        self.networks.clear();
-        self.networks.shrink_to_fit();
-        self.raw_net_ids.clear();
-        self.raw_net_keys.clear();
-        self.raw_loc_ids.clear();
-        self.raw_loc_keys.clear();
-        self.raw_net_sets.clear();
-        self.raw_net_set_list.clear();
-        self.raw_loc_sets.clear();
-        self.raw_loc_set_list.clear();
 
         self.canon_networks = canon_networks;
         self.canon_locations = canon_locations;

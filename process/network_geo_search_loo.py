@@ -918,6 +918,7 @@ async def _resolve_staged_loo_context(
     layout: CompactNetworkLayout,
     *,
     control_schema: str | None,
+    expected_staged_rows: int | None = None,
 ) -> tuple[tuple[str, ...], bool, _LooScorePlan | None, str | None]:
     from process.network_geo_search_parallel import (
         LOO_CARRY_COLUMNS,
@@ -951,6 +952,7 @@ async def _resolve_staged_loo_context(
             layout,
             control_schema=control_schema,
             pool_factory=pool_factory,
+            expected_staged_rows=expected_staged_rows,
         )
         if loo_scores_table is not None:
             return staged_columns, has_carried_loo, loo_plan, loo_scores_table
@@ -982,6 +984,7 @@ async def copy_geo_search_with_loo_scores(
     layout: CompactNetworkLayout,
     *,
     control_schema: str | None = None,
+    expected_staged_rows: int | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Copy staged geo-search rows in score+GeoHash order, computing LOO scores and v3 facts inline."""
     from process.network_geo_search_parallel import drop_table_best_effort
@@ -989,7 +992,7 @@ async def copy_geo_search_with_loo_scores(
 
     extra_columns = ("entity_type_code", "primary_taxonomy_array", "npi_exists", "zip5_valid")
     staged_columns, has_carried_loo, loo_plan, loo_scores_table = await _resolve_staged_loo_context(
-        connection, staged_table, layout, control_schema=control_schema
+        connection, staged_table, layout, control_schema=control_schema, expected_staged_rows=expected_staged_rows
     )
     enrichment = await _resolve_enrichment_inputs(connection, layout.base)
     npi_input_before = (

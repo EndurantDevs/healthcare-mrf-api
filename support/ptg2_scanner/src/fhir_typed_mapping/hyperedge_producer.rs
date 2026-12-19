@@ -709,6 +709,19 @@ impl TypedHyperedgeProducer {
         cursor: &mut usize,
         total_len: usize,
         limit: usize,
+        write_row: F,
+    ) -> Result<(Vec<u8>, usize), &'static str>
+    where
+        F: FnMut(usize, &mut Vec<u8>) -> Result<(), &'static str>,
+    {
+        Self::emit_batch_budgeted(cursor, total_len, limit, MAX_BATCH_BYTES, write_row)
+    }
+
+    pub(super) fn emit_batch_budgeted<F>(
+        cursor: &mut usize,
+        total_len: usize,
+        limit: usize,
+        max_bytes: usize,
         mut write_row: F,
     ) -> Result<(Vec<u8>, usize), &'static str>
     where
@@ -717,15 +730,15 @@ impl TypedHyperedgeProducer {
         if *cursor >= total_len {
             return Ok((Vec::new(), 0));
         }
+        let budget = max_bytes.max(1);
         let remaining = total_len - *cursor;
         let cap_rows = remaining.min(limit);
-        let mut out = Vec::with_capacity(
-            COPY_HEADER.len() + cap_rows.saturating_mul(64).min(MAX_BATCH_BYTES) + 2,
-        );
+        let mut out =
+            Vec::with_capacity(COPY_HEADER.len() + cap_rows.saturating_mul(64).min(budget) + 2);
         out.extend_from_slice(COPY_HEADER);
         let mut emitted = 0usize;
         while *cursor < total_len && emitted < limit {
-            if emitted > 0 && out.len() >= MAX_BATCH_BYTES {
+            if emitted > 0 && out.len() >= budget {
                 break;
             }
             write_row(*cursor, &mut out)?;

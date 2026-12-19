@@ -356,19 +356,36 @@ async def _office_relation(connection, copy_target, address_source, office_sourc
 
 async def _finish_slice_relations(connection, copy_target, work_table, *, typed=False, independent=False):
     """Index and analyze only the completed candidate before recording its relations."""
+    from process.network_geo_search_parallel import GeoIndexJob, parallel_index_job_count
     from process.network_phase_transactions import build_settings_scope
 
     schema = _identifier(copy_target.schema_name)
-    extra = (("max_parallel_maintenance_workers", "4"),) if independent or not typed else ()
-    async with build_settings_scope(connection, extra_settings=extra):
-        if independent:
-            await connection.execute(f"ALTER TABLE {schema}.network_office_dict ADD PRIMARY KEY (office_id)")
-            await connection.execute(
-                f"CREATE UNIQUE INDEX network_office_dict_location_idx ON {schema}.network_office_dict(location_key)"
-            )
+    if independent:
+        dict_table = f"{schema}.network_office_dict"
+        index_settings = (("maintenance_work_mem", "2GB"), ("max_parallel_maintenance_workers", "4"))
+        dict_jobs = (
+            GeoIndexJob(
+                name="network_office_dict_pkey",
+                statement=f"CREATE UNIQUE INDEX network_office_dict_pkey ON {dict_table} (office_id)",
+                extra_settings=index_settings,
+            ),
+            GeoIndexJob(
+                name="network_office_dict_location_idx",
+                statement=f"CREATE UNIQUE INDEX network_office_dict_location_idx ON {dict_table} (location_key)",
+                extra_settings=index_settings,
+            ),
+        )
+        if not await parallel_index_job_count(connection, dict_jobs, max_workers=2):
+            async with build_settings_scope(connection, extra_settings=(("max_parallel_maintenance_workers", "4"),)):
+                for job in dict_jobs:
+                    await connection.execute(job.statement)
+        await connection.execute(f"ALTER TABLE {dict_table} ADD PRIMARY KEY USING INDEX network_office_dict_pkey")
+        async with build_settings_scope(connection):
             await connection.execute(f"ANALYZE {schema}.network_slice_ref")
-            await connection.execute(f"ANALYZE {schema}.network_office_dict")
-        else:
+            await connection.execute(f"ANALYZE {dict_table}")
+    else:
+        extra = (("max_parallel_maintenance_workers", "4"),) if not typed else ()
+        async with build_settings_scope(connection, extra_settings=extra):
             if not typed:
                 await connection.execute(
                     f"CREATE INDEX IF NOT EXISTS network_slice_ref_slice_lookup_idx ON {schema}.network_slice_ref "
@@ -503,9 +520,10 @@ async def _prepare_slices(
 ):
     """Prepare one complete immutable slice payload and its named accounting."""
     from process.network_factored_membership import PreparedFactoredSlices
+    from process.network_phase_transactions import phase_savepoint
 
     schema = _identifier(copy_target.schema_name)
-    async with connection.transaction():
+    async with phase_savepoint(connection):
         candidate = await _lock_candidate(connection, copy_target, address_source, control_schema)
         is_independent = is_independent_network_candidate(candidate)
         if is_independent and (previous is not None or affected is not None):

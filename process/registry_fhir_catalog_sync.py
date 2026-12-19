@@ -6,10 +6,11 @@ import json
 from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timezone
 from functools import partial
 from time import perf_counter
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -987,6 +988,97 @@ async def _prepare_catalog_candidate_base(
     return accounting_by_phase
 
 
+@asynccontextmanager
+async def _transient_relationship_staging_indexes(loader, schema_name: str, *, is_incremental: bool):
+    """Create and clean up temporary staging indexes on carried relationships before final indexing."""
+    from contextlib import suppress
+
+    if not is_incremental:
+        yield
+        return
+    namespace = storage_identifier(schema_name)
+    async with loader.transaction():
+        await loader.execute(
+            f"CREATE INDEX IF NOT EXISTS _staging_rel_source_gen_idx "
+            f"ON {namespace}.registry_fhir_catalog_relationship (source_generation)"
+        )
+        await loader.execute(
+            f"CREATE INDEX IF NOT EXISTS _staging_rel_binding_idx "
+            f"ON {namespace}.registry_fhir_catalog_relationship (binding_id) WHERE binding_id IS NOT NULL"
+        )
+    drop_sql = f"DROP INDEX IF EXISTS {namespace}._staging_rel_source_gen_idx,{namespace}._staging_rel_binding_idx"
+    has_failed = False
+    try:
+        yield
+    except BaseException:
+        has_failed = True
+        raise
+    finally:
+        if has_failed:
+            with suppress(Exception):
+                async with loader.transaction():
+                    await loader.execute(drop_sql)
+        else:
+            async with loader.transaction():
+                await loader.execute(drop_sql)
+
+
+@dataclass(frozen=True)
+class _CatalogCandidateWriteSpec:
+    config: Any
+    loader: Any
+    source_reads: Any
+    copy_target: Any
+    snapshot: dict
+    previous: Any
+    current_by_generation: dict
+    options_by_name: dict
+    source_companies_only: bool
+
+
+async def _project_catalog_candidate_writes(spec: _CatalogCandidateWriteSpec, accounting_by_phase: dict) -> None:
+    """Run manual, source, carried-relationship, and product projections inside staging scopes."""
+    async with AsyncExitStack() as writes:
+        await writes.enter_async_context(
+            _transient_relationship_staging_indexes(
+                spec.loader, spec.copy_target.schema_name, is_incremental=bool(spec.previous)
+            )
+        )
+        await writes.enter_async_context(fhir_catalog_copy_landings(spec.loader, spec.copy_target))
+        writes.enter_context(_AUTOMATIC_NETWORKS_REMAINING.set(AUTOMATIC_NETWORKS_PER_CATALOG))
+        writes.enter_context(_catalog_projection_inputs(spec.loader, spec.copy_target, spec.previous, spec.snapshot))
+        accounting_by_phase["manual"] = await project_manual_fhir_catalog(
+            spec.loader, spec.copy_target, spec.snapshot, **spec.options_by_name
+        )
+        writes.enter_context(extraction_transform(spec.snapshot["projector_version"]))
+        accounting_by_phase["sources"] = await _project_catalog_sources(
+            spec.config,
+            spec.loader,
+            spec.source_reads,
+            spec.copy_target,
+            spec.snapshot,
+            spec.previous,
+            spec.current_by_generation,
+            **({"source_companies_only": True} if spec.source_companies_only else {}),
+        )
+        accounting_by_phase["carried_relationships"] = await refresh_carried_fhir_catalog_relationships(
+            spec.loader,
+            spec.copy_target,
+            spec.snapshot,
+            current_generations=tuple(spec.current_by_generation),
+            grant=spec.config.grant,
+            loader_role=spec.config.loader_role,
+        )
+        accounting_by_phase["products"] = await project_reviewed_fhir_catalog_products(
+            spec.loader,
+            spec.copy_target,
+            spec.snapshot,
+            grant=spec.config.grant,
+            loader_role=spec.config.loader_role,
+            source_generations=tuple(spec.current_by_generation),
+        )
+
+
 async def _build_source_catalog_candidate(
     config, loader, source_reads, copy_target, snapshot, previous, current_by_generation, *, source_companies_only=False
 ):
@@ -1001,40 +1093,18 @@ async def _build_source_catalog_candidate(
         options_by_name,
         source_companies_only=source_companies_only,
     )
-    async with AsyncExitStack() as writes:
-        await writes.enter_async_context(fhir_catalog_copy_landings(loader, copy_target))
-        writes.enter_context(_AUTOMATIC_NETWORKS_REMAINING.set(AUTOMATIC_NETWORKS_PER_CATALOG))
-        writes.enter_context(_catalog_projection_inputs(loader, copy_target, previous, snapshot))
-        accounting_by_phase["manual"] = await project_manual_fhir_catalog(
-            loader, copy_target, snapshot, **options_by_name
-        )
-        writes.enter_context(extraction_transform(snapshot["projector_version"]))
-        accounting_by_phase["sources"] = await _project_catalog_sources(
-            config,
-            loader,
-            source_reads,
-            copy_target,
-            snapshot,
-            previous,
-            current_by_generation,
-            **({"source_companies_only": True} if source_companies_only else {}),
-        )
-        accounting_by_phase["carried_relationships"] = await refresh_carried_fhir_catalog_relationships(
-            loader,
-            copy_target,
-            snapshot,
-            current_generations=tuple(current_by_generation),
-            grant=config.grant,
-            loader_role=config.loader_role,
-        )
-        accounting_by_phase["products"] = await project_reviewed_fhir_catalog_products(
-            loader,
-            copy_target,
-            snapshot,
-            grant=config.grant,
-            loader_role=config.loader_role,
-            source_generations=tuple(current_by_generation),
-        )
+    write_spec = _CatalogCandidateWriteSpec(
+        config=config,
+        loader=loader,
+        source_reads=source_reads,
+        copy_target=copy_target,
+        snapshot=snapshot,
+        previous=previous,
+        current_by_generation=current_by_generation,
+        options_by_name=options_by_name,
+        source_companies_only=source_companies_only,
+    )
+    await _project_catalog_candidate_writes(write_spec, accounting_by_phase)
     await _finalize_source_catalog_candidate(
         loader,
         copy_target,

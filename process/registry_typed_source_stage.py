@@ -103,16 +103,26 @@ async def _bindings(connection, names):
             for source_relation in names:
                 await connection.execute(f"INSERT INTO {stage_relation} SELECT {columns} FROM {source_relation}")
                 await connection.execute("TRUNCATE " + source_relation)
+            await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
             has_collision = await connection.fetchval(
-                f"SELECT EXISTS(SELECT 1 FROM {stage_relation} "
-                "GROUP BY provider_system,provider_id,location_id "
-                "HAVING min(location_key)<>max(location_key) "
-                "OR min(entity_type)<>max(entity_type) "
-                "OR min(entity_id)<>max(entity_id))"
+                f"""WITH grouped AS (
+                    SELECT provider_system,provider_id,location_id,
+                           min(location_key) AS min_lk,max(location_key) AS max_lk,
+                           min(entity_type) AS min_et,max(entity_type) AS max_et,
+                           min(entity_id) AS min_ei,max(entity_id) AS max_ei
+                    FROM {stage_relation}
+                    GROUP BY provider_system,provider_id,location_id
+                ), inserted AS (
+                    INSERT INTO {target_relation} ({columns})
+                    SELECT provider_system,provider_id,location_id,min_lk::varchar(64),min_et,min_ei
+                    FROM grouped
+                    WHERE min_lk=max_lk AND min_et=max_et AND min_ei=max_ei
+                )
+                SELECT EXISTS(
+                    SELECT 1 FROM grouped WHERE min_lk<>max_lk OR min_et<>max_et OR min_ei<>max_ei
+                )"""
             )
             require(not has_collision, "office_collision")
-            await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
-            await connection.execute(f"INSERT INTO {target_relation} SELECT DISTINCT {columns} FROM {stage_relation}")
             await connection.execute(
                 f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
             )

@@ -259,3 +259,83 @@ fn raw_address_sha256_matches_pg_jsonb_build_array() {
     write_hex_digest(&mut expected_hex, &expected);
     assert_eq!(hex, expected_hex);
 }
+
+#[test]
+fn streaming_capture_auto_releases_tables_on_eof_and_is_idempotent() {
+    let mut expected = BTreeMap::new();
+    expected.insert("Location".to_string(), 1);
+    expected.insert("Organization".to_string(), 1);
+    expected.insert("Practitioner".to_string(), 1);
+    expected.insert("PractitionerRole".to_string(), 2);
+
+    let mut cap = StreamingTypedHyperedgeCapture::new_inner(StreamingCaptureConfig {
+        dataset_id: "dataset-1".to_string(),
+        source_id: "source-eof".to_string(),
+        source_uri_base: "https://example.org/fhir".to_string(),
+        as_of_iso: "2026-06-15".to_string(),
+        expected_counts: expected,
+        completion_v3: false,
+        plan_tiers: false,
+        cell_policy: TypedCellPolicy::default(),
+        max_page_bytes: 8 * 1024 * 1024,
+    })
+    .expect("construct capture");
+
+    let org_payload = format!(r#"{{"active":true,"npi":"{VALID_NPI_1}"}}"#);
+    let loc_payload = r#"{"status":"active","first_line":"100 Main St","city_name":"Boston","state_name":"MA","postal_code":"02110","country_code":"US"}"#;
+    let prac_payload = format!(r#"{{"active":true,"npi":"{VALID_NPI_2}"}}"#);
+    let role_payload = r#"{"active":true,"practitioner_ref":"Practitioner/prac-1","network_refs":["Organization/net-1"],"location_refs":["Location/loc-1"],"period_start":"2026-01-01","period_end":"2026-12-31"}"#;
+    let po_role_payload = r#"{"active":true,"practitioner_ref":"Practitioner/prac-1","network_refs":["Organization/net-1"],"location_refs":[]}"#;
+
+    let rows = vec![
+        make_row("Location", "loc-1", HASH_B, loc_payload),
+        make_row("Organization", "net-1", HASH_A, &org_payload),
+        make_row("Practitioner", "prac-1", HASH_C, &prac_payload),
+        make_row("PractitionerRole", "role-1", HASH_A, role_payload),
+        make_row("PractitionerRole", "role-2", HASH_B, po_role_payload),
+    ];
+    cap.feed_witness_rows(&rows, None).unwrap();
+    let counts = cap.finalize_inner().unwrap();
+    assert_eq!(counts.pair_rows, 1);
+    assert_eq!(cap.provider_only_roles.len(), 1);
+    assert_eq!(cap.canon_period_bounds.len(), 1);
+
+    for table in [
+        "networks",
+        "locations",
+        "network_sets",
+        "location_sets",
+        "roles",
+        "provider_only_roles",
+        "period_bounds",
+        "organizations",
+    ] {
+        let mut drained_rows = 0usize;
+        loop {
+            let (bytes, count) = cap.next_table_batch_bytes(table, 1).unwrap();
+            if count == 0 {
+                assert!(bytes.is_empty());
+                break;
+            }
+            drained_rows += count;
+        }
+        // Repeated call after EOF auto-release must remain empty and succeed.
+        assert_eq!(
+            cap.next_table_batch_bytes(table, 10).unwrap(),
+            (Vec::new(), 0)
+        );
+        assert!(drained_rows >= 1, "expected rows in {table}");
+    }
+    // Verify backing allocations were actually deallocated on EOF.
+    assert_eq!(cap.canon_networks.capacity(), 0);
+    assert_eq!(cap.canon_locations.capacity(), 0);
+    assert_eq!(cap.locations.capacity(), 0);
+    assert_eq!(cap.canon_net_sets.capacity(), 0);
+    assert_eq!(cap.canon_loc_sets.capacity(), 0);
+    assert_eq!(cap.accepted_roles.capacity(), 0);
+    assert_eq!(cap.accepted_arena.capacity(), 0);
+    assert_eq!(cap.provider_only_roles.capacity(), 0);
+    assert_eq!(cap.provider_only_arena.capacity(), 0);
+    assert_eq!(cap.canon_period_bounds.capacity(), 0);
+    assert_eq!(cap.org_coverage.capacity(), 0);
+}

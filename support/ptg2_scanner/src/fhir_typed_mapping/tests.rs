@@ -635,3 +635,155 @@ fn pair_producer_streams_single_high_fanout_role_in_bounded_batches() {
     }
     assert_eq!(all_decoded, expected);
 }
+
+#[test]
+fn office_verifier_chunked_scan_matches_single_buffer_and_handles_edge_cases() {
+    let canonical = canonicalize_address(
+        Some("123 Example St"),
+        None,
+        Some("Boston"),
+        Some("MA"),
+        Some("02110"),
+        Some("US"),
+    );
+    let real_uuid = parse_uuid_str(canonical.address_key.as_deref().unwrap()).unwrap();
+    let other_uuid = [0x22u8; 16];
+    let make_scan = |rows: &[(&str, i64, [u8; 16], &str, &str)]| {
+        let mut buf = Vec::from(COPY_HEADER);
+        for &(prov, npi, akey, lkey, street) in rows {
+            buf.extend_from_slice(&10i16.to_be_bytes());
+            write_field(&mut buf, prov.as_bytes());
+            write_field(&mut buf, &npi.to_be_bytes());
+            write_field(&mut buf, &akey);
+            write_field(&mut buf, lkey.as_bytes());
+            write_opt_field(&mut buf, Some(street.as_bytes()));
+            write_opt_field(&mut buf, None);
+            write_opt_field(&mut buf, Some(b"Boston"));
+            write_opt_field(&mut buf, Some(b"MA"));
+            write_opt_field(&mut buf, Some(b"02110"));
+            write_opt_field(&mut buf, Some(b"US"));
+        }
+        buf.extend_from_slice(&(-1i16).to_be_bytes());
+        buf
+    };
+    let mut req_real = Vec::from(COPY_HEADER);
+    for (prov, akey) in [
+        ("1234567893", real_uuid),
+        ("1245319599", real_uuid),
+        ("1999999984", real_uuid),  // late duplicate -> rejected
+        ("1679576722", real_uuid),  // rejected-first duplicate -> rejected
+        ("1000000004", other_uuid), // never matched
+    ] {
+        req_real.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut req_real, prov.as_bytes());
+        write_field(&mut req_real, &akey);
+    }
+    req_real.extend_from_slice(&(-1i16).to_be_bytes());
+
+    let scan_chunk = make_scan(&[
+        (
+            "1234567893",
+            1234567893,
+            real_uuid,
+            "loc-1",
+            "123 Example St",
+        ),
+        (
+            "1245319599",
+            1245319599,
+            real_uuid,
+            "loc-2",
+            "123 Example St",
+        ),
+        (
+            "1999999984",
+            1999999984,
+            real_uuid,
+            "loc-dup-1",
+            "123 Example St",
+        ),
+        (
+            "1999999984",
+            1999999984,
+            real_uuid,
+            "loc-dup-2",
+            "123 Example St",
+        ),
+        (
+            "1679576722",
+            1679576722,
+            real_uuid,
+            "loc-rej-1",
+            "999 Different Rd",
+        ),
+        (
+            "1679576722",
+            1679576722,
+            real_uuid,
+            "loc-rej-2",
+            "123 Example St",
+        ),
+    ]);
+
+    let run_single = || {
+        let mut v = TypedOfficeMatchVerifier::new_inner();
+        v.reserve_requested_inner(5).unwrap();
+        v.feed_requested_inner(&req_real).unwrap();
+        v.finish_requested_inner().unwrap();
+        v.reset_scan_chunk_inner().unwrap();
+        v.feed_address_scan_inner(&scan_chunk).unwrap();
+        v.finish_scan_chunk_inner().unwrap();
+        v.finish_scan_copy_bytes_inner().unwrap()
+    };
+    let (single_bytes, single_count) = run_single();
+    assert_eq!(single_count, 2);
+
+    let mut chunked = TypedOfficeMatchVerifier::new_inner();
+    chunked.reserve_requested_inner(5).unwrap();
+    chunked.feed_requested_inner(&req_real).unwrap();
+    chunked.finish_requested_inner().unwrap();
+    // Taking chunks before finish_scan_inner must fail.
+    assert!(chunked.take_scan_copy_chunk_inner(64).is_err());
+    chunked.reset_scan_chunk_inner().unwrap();
+    chunked.feed_address_scan_inner(&scan_chunk).unwrap();
+    chunked.finish_scan_chunk_inner().unwrap();
+    assert_eq!(chunked.finish_scan_inner().unwrap(), 2);
+
+    let mut chunk_rows = Vec::new();
+    let mut chunk_count = 0usize;
+    loop {
+        // Tiny budget forces 1 row per chunk even when single row exceeds budget.
+        let (bytes, count) = chunked.take_scan_copy_chunk_inner(1).unwrap();
+        if count == 0 {
+            assert!(bytes.is_empty());
+            break;
+        }
+        assert_eq!(count, 1);
+        chunk_count += 1;
+        // Strip COPY header/trailer to verify raw tuple concatenation matches single-shot!
+        assert!(bytes.starts_with(COPY_HEADER));
+        assert!(bytes.ends_with(&(-1i16).to_be_bytes()));
+        chunk_rows.extend_from_slice(&bytes[COPY_HEADER.len()..bytes.len() - 2]);
+    }
+    assert_eq!(chunk_count, 2);
+    assert_eq!(
+        chunk_rows,
+        &single_bytes[COPY_HEADER.len()..single_bytes.len() - 2]
+    );
+    // Repeated EOF call after arena release stays clean and empty.
+    assert_eq!(
+        chunked.take_scan_copy_chunk_inner(1024).unwrap(),
+        (Vec::new(), 0)
+    );
+
+    // Empty match set finalizes to 0 and returns empty chunk immediately.
+    let mut empty_v = TypedOfficeMatchVerifier::new_inner();
+    let empty_stream = [COPY_HEADER, &(-1i16).to_be_bytes()].concat();
+    empty_v.feed_requested_inner(&empty_stream).unwrap();
+    empty_v.finish_requested_inner().unwrap();
+    assert_eq!(empty_v.finish_scan_inner().unwrap(), 0);
+    assert_eq!(
+        empty_v.take_scan_copy_chunk_inner(1024).unwrap(),
+        (Vec::new(), 0)
+    );
+}
