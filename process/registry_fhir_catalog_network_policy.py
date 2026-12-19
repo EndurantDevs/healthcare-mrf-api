@@ -3,6 +3,7 @@
 
 from urllib.parse import urlsplit
 
+from process.provider_directory_bcbs_minnesota import API_BASE as BCBS_MINNESOTA_API_BASE
 from process.provider_directory_carefirst import EGWP as CAREFIRST_EGWP
 from process.provider_directory_carefirst import MAPD as CAREFIRST_MAPD
 from process.provider_directory_highmark import API_ROOT as HIGHMARK_API_ROOT
@@ -20,6 +21,7 @@ SUPPORTED_NETWORK_HYGIENE_POLICIES = frozenset(
     }
 )
 _HIGHMARK_FEED_PREFIX = HIGHMARK_API_ROOT.rstrip("/") + "/"
+_BCBS_MINNESOTA_FEED_URI = BCBS_MINNESOTA_API_BASE.rstrip("/").lower()
 _IBX_FEED_URI = "https://eapics.ibx.com/provider/v1/fhir"
 _CAREFIRST_INVERTED_FEED_URIS = frozenset(
     {
@@ -54,7 +56,7 @@ def automatic_network_hygiene_kind(descriptor):
     normalized_uri = _normalized_feed_uri(descriptor)
     if normalized_uri is None:
         return None
-    if normalized_uri.startswith(_HIGHMARK_FEED_PREFIX):
+    if normalized_uri.startswith(_HIGHMARK_FEED_PREFIX) or normalized_uri == _BCBS_MINNESOTA_FEED_URI:
         return HIGHMARK_HYGIENE_KIND
     if normalized_uri == _IBX_FEED_URI:
         return IBX_HYGIENE_KIND
