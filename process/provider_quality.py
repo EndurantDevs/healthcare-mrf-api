@@ -34,7 +34,10 @@ from db.models import (
     NPIData,
     NPIDataTaxonomy,
     NUCCTaxonomy,
+    PricingCmsPublicMeasure,
     PricingProvider,
+    PricingProviderEpisodeProfile,
+    PricingProviderFacilityAffiliation,
     PricingProviderPrescription,
     PricingProviderQualityDomain,
     PricingProviderQualityMeasure,
@@ -67,6 +70,12 @@ from process.provider_quality_parts.cohort_sql import (
     _cohort_sql_phase_7_score_shard,
     _cohort_sql_shard_delete,
     _precompute_peer_estimates_sql,
+)
+from process.provider_quality_parts.cohort_sql_v50 import (
+    provider_quality_v50_signals_table,
+    v50_build_admin_signals_sql,
+    v50_materialize_episode_profiles_sql,
+    v50_materialize_facility_affiliations_sql,
 )
 from process.provider_quality_parts.config import (
     COHORT_MODEL_CLASS_NAMES,
@@ -181,6 +190,7 @@ from process.provider_quality_parts.model_helpers import (
     _model_columns,
     _optional_column_pairs,
     _resolve_optional_model,
+    _serving_model_classes,
     _staging_classes,
 )
 from process.provider_quality_parts.normalize import (
@@ -240,6 +250,13 @@ from process.provider_quality_parts.table_helpers import (
     _row_value,
     _table_columns,
     _zip_ring_table_name,
+)
+from process.provider_quality_parts.v50_ingest import (
+    V50_DATASET_KEYS,
+    _provider_quality_facility_affil_raw_table,
+    ensure_facility_affil_raw_table,
+    load_v50_chunk_into_stage,
+    resolve_v50_cms_sources,
 )
 from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
@@ -400,12 +417,47 @@ async def _cleanup_temp_tables(classes: dict[str, type], schema: str) -> None:
         _provider_quality_rx_agg_table(classes),
         _provider_quality_qpp_raw_table(classes),
         _provider_quality_zip_ring_table(classes),
+        _provider_quality_facility_affil_raw_table(classes),
+        provider_quality_v50_signals_table(classes),
     ):
-        if helper_table and helper_table not in {"pricing_provider_quality_rx_agg", "pricing_qpp_provider_raw"}:
+        if helper_table and helper_table not in {
+            "pricing_provider_quality_rx_agg",
+            "pricing_qpp_provider_raw",
+            "pricing_facility_affil_raw",
+            "pricing_pq_v50_signals",
+        }:
             try:
                 await db.status(f"DROP TABLE IF EXISTS {schema}.{helper_table};")
             except Exception as exc:
                 logger.warning("Failed to drop temporary table %s.%s: %r", schema, helper_table, exc)
+
+
+async def _materialize_v50_enrichment(
+    classes: dict[str, type],
+    schema: str,
+    ctx: dict[str, Any],
+) -> None:
+    """Materialize v5.0 facility affiliations, CMS ADMIN composite signals, and 20-episode profiles."""
+    if not ctx.get("schema") or not any(
+        ctx.get(key) for key in ("cms_public_measure_table", "facility_affiliation_table", "episode_profile_table")
+    ):
+        return
+    await _analyze_or_index_stage_model(classes, schema, "PricingCmsPublicMeasure")
+    raw_affil_table = ctx.get("facility_affil_raw_table") if ctx.get("facility_affil_raw_table_exists") else None
+    affil_stmts = v50_materialize_facility_affiliations_sql(ctx, raw_affil_table)
+    if affil_stmts:
+        await _execute_shard_sql(affil_stmts)
+        await _analyze_or_index_stage_model(classes, schema, "PricingProviderFacilityAffiliation")
+    signals_table = provider_quality_v50_signals_table(classes)
+    sig_stmts = v50_build_admin_signals_sql(ctx, signals_table)
+    if sig_stmts:
+        await _execute_shard_sql(sig_stmts)
+        ctx["v50_signals_table"] = signals_table
+        ctx["v50_signals_table_exists"] = True
+    ep_stmts = v50_materialize_episode_profiles_sql(ctx)
+    if ep_stmts:
+        await _execute_shard_sql(ep_stmts)
+        await _analyze_or_index_stage_model(classes, schema, "PricingProviderEpisodeProfile")
 
 
 async def _ensure_provider_quality_rx_agg_table(classes: dict[str, type], schema: str, years: tuple[int, ...]) -> None:
@@ -456,14 +508,7 @@ async def _prepare_tables(stage_suffix: str, test_mode: bool) -> tuple[dict[str,
     db_schema = get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", test_mode)
     await db.status(f"CREATE SCHEMA IF NOT EXISTS {db_schema};")
     staging_model_by_name: dict[str, type] = {}
-    staging_models = (
-        PricingQppProvider,
-        PricingSviZcta,
-        PricingProviderQualityMeasure,
-        PricingProviderQualityDomain,
-        PricingProviderQualityScore,
-        *_cohort_model_classes(),
-    )
+    staging_models = _serving_model_classes()
 
     for model_class in staging_models:
         staged_model = make_class(model_class, stage_suffix, schema_override=db_schema)
@@ -477,6 +522,10 @@ async def _prepare_tables(stage_suffix: str, test_mode: bool) -> tuple[dict[str,
     raw_qpp_table = _provider_quality_qpp_raw_table(staging_model_by_name)
     await db.status(f"DROP TABLE IF EXISTS {db_schema}.{raw_qpp_table};")
     await _ensure_qpp_raw_table(staging_model_by_name, db_schema)
+
+    raw_affil_table = _provider_quality_facility_affil_raw_table(staging_model_by_name)
+    await db.status(f"DROP TABLE IF EXISTS {db_schema}.{raw_affil_table};")
+    await ensure_facility_affil_raw_table(staging_model_by_name, db_schema)
 
     for model_class in (*staging_models, PricingQualityRun):
         await db.create_table(model_class.__table__, checkfirst=True)
@@ -654,63 +703,70 @@ def _resolve_sources(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]
     return source_specs_by_dataset
 
 
+async def _resolve_qpp_year_spec(
+    year: int, explicit_by_year: dict[int, str], seen_qpp_urls: set[str]
+) -> dict[str, Any] | None:
+    if year in explicit_by_year:
+        explicit_url = explicit_by_year[year]
+        if explicit_url and explicit_url not in seen_qpp_urls:
+            seen_qpp_urls.add(explicit_url)
+            return {
+                "url": explicit_url,
+                "reporting_year": year,
+                "dataset_title": "QPP Provider Performance",
+                "resolution": "per_year_override",
+            }
+        return None
+    metastore_url, detected_py = await _fetch_qpp_metastore_url(year)
+    if metastore_url and metastore_url not in seen_qpp_urls:
+        seen_qpp_urls.add(metastore_url)
+        return {
+            "url": metastore_url,
+            "reporting_year": year,
+            "performance_year": detected_py or year,
+            "dataset_id": QPP_DATASET_ID,
+            "dataset_title": "QPP Provider Performance",
+            "resolution": "cms_metastore",
+        }
+    fallback_url = _qpp_url_for_year(year)
+    if fallback_url and fallback_url not in seen_qpp_urls:
+        seen_qpp_urls.add(fallback_url)
+        return {
+            "url": fallback_url,
+            "reporting_year": year,
+            "dataset_title": "QPP Provider Performance",
+            "resolution": "template_fallback",
+        }
+    return None
+
+
 async def _resolve_sources_async(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]:
     """Resolve QPP (preferring per-year JSON, then live CMS metastore, then template) and SVI."""
     source_specs_by_dataset = _resolve_sources(test_mode=test_mode)
     explicit_by_year = _qpp_urls_by_year_map()
-    years = list(PROVIDER_QUALITY_YEAR_WINDOW)
-    if test_mode and years:
-        years = [max(years)]
+    years = (
+        [max(PROVIDER_QUALITY_YEAR_WINDOW)]
+        if (test_mode and PROVIDER_QUALITY_YEAR_WINDOW)
+        else list(PROVIDER_QUALITY_YEAR_WINDOW)
+    )
 
     resolved_qpp_specs: list[dict[str, Any]] = []
     seen_qpp_urls: set[str] = set()
     missing_qpp_years: list[int] = []
     for year in years:
-        if year in explicit_by_year:
-            explicit_url = explicit_by_year[year]
-            if explicit_url and explicit_url not in seen_qpp_urls:
-                seen_qpp_urls.add(explicit_url)
-                resolved_qpp_specs.append(
-                    {
-                        "url": explicit_url,
-                        "reporting_year": year,
-                        "dataset_title": "QPP Provider Performance",
-                        "resolution": "per_year_override",
-                    }
-                )
-            else:
-                missing_qpp_years.append(year)
-            continue
-        metastore_url, detected_py = await _fetch_qpp_metastore_url(year)
-        if metastore_url and metastore_url not in seen_qpp_urls:
-            seen_qpp_urls.add(metastore_url)
-            resolved_qpp_specs.append(
-                {
-                    "url": metastore_url,
-                    "reporting_year": year,
-                    "performance_year": detected_py or year,
-                    "dataset_id": QPP_DATASET_ID,
-                    "dataset_title": "QPP Provider Performance",
-                    "resolution": "cms_metastore",
-                }
-            )
-            continue
-        fallback_url = _qpp_url_for_year(year)
-        if fallback_url and fallback_url not in seen_qpp_urls:
-            seen_qpp_urls.add(fallback_url)
-            resolved_qpp_specs.append(
-                {
-                    "url": fallback_url,
-                    "reporting_year": year,
-                    "dataset_title": "QPP Provider Performance",
-                    "resolution": "template_fallback",
-                }
-            )
-            continue
-        missing_qpp_years.append(year)
+        qpp_spec = await _resolve_qpp_year_spec(year, explicit_by_year, seen_qpp_urls)
+        if qpp_spec is not None:
+            resolved_qpp_specs.append(qpp_spec)
+        else:
+            missing_qpp_years.append(year)
     if missing_qpp_years and _should_fail_on_source_error(test_mode):
         raise RuntimeError(f"Failed to resolve distinct QPP source URLs for reporting year(s) {missing_qpp_years}.")
     source_specs_by_dataset["qpp_provider"] = resolved_qpp_specs
+    source_specs_by_dataset.update(
+        await resolve_v50_cms_sources(
+            years, py_extractor=_extract_metastore_py_year, fail_on_source_error=_should_fail_on_source_error(test_mode)
+        )
+    )
     return source_specs_by_dataset
 
 
@@ -1221,6 +1277,7 @@ async def _materialize_quality_rows_cohort(
     await db.status(f"ANALYZE {schema}.{ctx['feature_table']};")
     await _execute_shard_sql(_cohort_sql_phase_4_peer_targets(ctx))
     await db.status(f"ANALYZE {schema}.{ctx['peer_target_table']};")
+    await _materialize_v50_enrichment(classes, schema, ctx)
 
     for year in years:
         shard_parameter_map = {"year": year, "shard_id": 0, "shard_count": 1}
@@ -2216,6 +2273,7 @@ async def _materialize_quality_rows_sharded(
         logger.info("provider quality materialize phase start run_id=%s phase=%s", run_id, phase)
         await _execute_shard_sql(_cohort_sql_phase_4_peer_targets(context))
         await _analyze_or_index_stage_model(classes, schema, "PricingProviderQualityPeerTarget")
+        await _materialize_v50_enrichment(classes, schema, context)
         npi_ranges_by_year = await _compute_npi_shard_ranges(
             schema, context["feature_table"], years, PROVIDER_QUALITY_MEASURE_SHARDS
         )
@@ -2556,6 +2614,40 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
     }
 
 
+async def _load_raw_qpp_chunk_attempt(
+    chunk_path: str,
+    chunk_id: str,
+    raw_table: str,
+    schema: str,
+    year: int,
+    test_mode: bool,
+) -> None:
+    attempt_chunk_id = f"__attempt:{secrets.token_hex(8)}:{chunk_id}"[:128]
+    stale_attempt_pattern = f"__attempt:%:{chunk_id}"
+    raw_cls = _qpp_raw_stage_model(raw_table, schema)
+    try:
+        await _load_qpp_rows(
+            chunk_path, raw_cls, year, test_mode=test_mode, is_raw_append=True, chunk_id=attempt_chunk_id
+        )
+        async with db.transaction():
+            await db.status(
+                f"DELETE FROM {schema}.{raw_table} "
+                f"WHERE chunk_id = :chunk_id "
+                f"OR (chunk_id LIKE :stale_pattern AND chunk_id <> :attempt_id)",
+                chunk_id=chunk_id,
+                stale_pattern=stale_attempt_pattern,
+                attempt_id=attempt_chunk_id,
+            )
+            await db.status(
+                f"UPDATE {schema}.{raw_table} SET chunk_id = :chunk_id WHERE chunk_id = :attempt_id",
+                chunk_id=chunk_id,
+                attempt_id=attempt_chunk_id,
+            )
+    except Exception:
+        await db.status(f"DELETE FROM {schema}.{raw_table} WHERE chunk_id = :attempt_id", attempt_id=attempt_chunk_id)
+        raise
+
+
 async def _load_quality_chunk_into_stage(
     *,
     dataset_key: str,
@@ -2567,37 +2659,13 @@ async def _load_quality_chunk_into_stage(
     test_mode: bool,
     release_year: int | None,
 ) -> None:
+    """Dispatch one provider-quality source chunk into its target staging table."""
     if dataset_key == "qpp_provider":
         qpp_stage_model = classes["PricingQppProvider"]
         raw_table = _provider_quality_qpp_raw_table(classes)
         is_staged_qpp = getattr(qpp_stage_model, "__tablename__", "").startswith("pricing_qpp_provider_")
         if is_staged_qpp and await _is_table_available(schema, raw_table):
-            attempt_chunk_id = f"__attempt:{secrets.token_hex(8)}:{chunk_id}"[:128]
-            stale_attempt_pattern = f"__attempt:%:{chunk_id}"
-            raw_cls = _qpp_raw_stage_model(raw_table, schema)
-            try:
-                await _load_qpp_rows(
-                    chunk_path, raw_cls, year, test_mode=test_mode, is_raw_append=True, chunk_id=attempt_chunk_id
-                )
-                async with db.transaction():
-                    await db.status(
-                        f"DELETE FROM {schema}.{raw_table} "
-                        f"WHERE chunk_id = :chunk_id "
-                        f"OR (chunk_id LIKE :stale_pattern AND chunk_id <> :attempt_id)",
-                        chunk_id=chunk_id,
-                        stale_pattern=stale_attempt_pattern,
-                        attempt_id=attempt_chunk_id,
-                    )
-                    await db.status(
-                        f"UPDATE {schema}.{raw_table} SET chunk_id = :chunk_id WHERE chunk_id = :attempt_id",
-                        chunk_id=chunk_id,
-                        attempt_id=attempt_chunk_id,
-                    )
-            except Exception:
-                await db.status(
-                    f"DELETE FROM {schema}.{raw_table} WHERE chunk_id = :attempt_id", attempt_id=attempt_chunk_id
-                )
-                raise
+            await _load_raw_qpp_chunk_attempt(chunk_path, chunk_id, raw_table, schema, year, test_mode)
         else:
             await _load_qpp_rows(chunk_path, qpp_stage_model, year, test_mode=test_mode)
     elif dataset_key == "svi_zcta":
@@ -2607,6 +2675,16 @@ async def _load_quality_chunk_into_stage(
             )
         else:
             await _load_svi_rows(chunk_path, classes["PricingSviZcta"], year, test_mode=test_mode)
+    elif dataset_key in V50_DATASET_KEYS:
+        await load_v50_chunk_into_stage(
+            dataset_key=dataset_key,
+            chunk_id=chunk_id,
+            chunk_path=chunk_path,
+            classes=classes,
+            schema=schema,
+            year=year,
+            test_mode=test_mode,
+        )
     else:
         raise RuntimeError(f"Unsupported dataset_key for chunk processing: {dataset_key}")
 

@@ -130,22 +130,29 @@ def _run_v41_live_score(candidate_map: dict[str, Any], observed_map: dict[str, A
 
 
 def test_v41_kernel_and_split_version_dispatch() -> None:
-    """Explicit kernel resolution isolates v3.1, v4.0, and v4.1 and rejects stale build overrides."""
+    """Explicit kernel resolution isolates v3.1, v4.0, v4.1, and v5.0 and fails closed on unknown versions."""
+    from process.provider_quality_parts.scoring_math import MODEL_VERSION_UNSUPPORTED, MODEL_VERSION_V50
+    from process.provider_quality_parts.split_scoring import SPLIT_MODEL_VERSION_V50
+
     assert resolve_scoring_kernel(MODEL_VERSION_V3) == MODEL_VERSION_V3
     assert resolve_scoring_kernel(MODEL_VERSION_V4) == MODEL_VERSION_V4
     assert resolve_scoring_kernel(MODEL_VERSION_V41) == MODEL_VERSION_V41
     assert resolve_scoring_kernel("v4.1.2") == MODEL_VERSION_V41
-    assert resolve_scoring_kernel("v4.1-rc1") == MODEL_VERSION_V3
-    assert resolve_scoring_kernel("v5.0") == MODEL_VERSION_V3
+    assert resolve_scoring_kernel("v4.1-rc1") == MODEL_VERSION_UNSUPPORTED
+    assert resolve_scoring_kernel("v5.0") == MODEL_VERSION_V50
+    assert resolve_scoring_kernel("v6.0") == MODEL_VERSION_UNSUPPORTED
     assert is_v41_model_version(MODEL_VERSION_V41) is True
     assert is_v41_model_version(MODEL_VERSION_V4) is False
     assert is_v4_model_version(MODEL_VERSION_V41) is True
     assert split_version_for_model_version(MODEL_VERSION_V3) == SPLIT_MODEL_VERSION_V3
     assert split_version_for_model_version(MODEL_VERSION_V4) == SPLIT_MODEL_VERSION_V4
     assert split_version_for_model_version(MODEL_VERSION_V41) == SPLIT_MODEL_VERSION_V41
-    assert _validated_build_model_version(MODEL_VERSION_V41) == MODEL_VERSION_V41
-    with pytest.raises(ValueError, match="v4.1"):
+    assert split_version_for_model_version(MODEL_VERSION_V50) == SPLIT_MODEL_VERSION_V50
+    assert _validated_build_model_version(MODEL_VERSION_V50) == MODEL_VERSION_V50
+    with pytest.raises(ValueError, match="v5.0"):
         _validated_build_model_version(MODEL_VERSION_V4)
+    with pytest.raises(ValueError, match="v5.0"):
+        _validated_build_model_version(MODEL_VERSION_V41)
 
 
 def test_v41_qpp_admin_zero_and_cost_filters() -> None:

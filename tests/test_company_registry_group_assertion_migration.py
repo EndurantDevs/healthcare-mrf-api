@@ -29,9 +29,13 @@ def _migration(revision=REVISION):
     return migration
 
 
-_INVENTORY_HEAD = "20261219020000_provider_quality_v41_qpp_org_and_cost_targets"
+_INVENTORY_HEAD = "20261219120000_provider_quality_v50_episodes_and_affiliations"
 _INVENTORY_HEAD_LINEAGE_PAIRS = (
-    (_INVENTORY_HEAD, "20261218010000_plan_cost_efficiency_generation"),
+    (_INVENTORY_HEAD, "20261219020000_provider_quality_v41_qpp_org_and_cost_targets"),
+    (
+        "20261219020000_provider_quality_v41_qpp_org_and_cost_targets",
+        "20261218010000_plan_cost_efficiency_generation",
+    ),
     (
         "20261218010000_plan_cost_efficiency_generation",
         "20261217150000_cms_care_compare_ratings_and_outcomes",
@@ -408,7 +412,7 @@ def test_native_fixture_head_checks_preserve_history_without_database_work():
     from tests.test_provider_directory_profile_capacity_adoption_postgres import _assert_registry_migration_lineage
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert _assert_registry_migration_lineage() == {"20261219020000_provider_quality_v41_qpp_org_and_cost_targets"}
+    assert _assert_registry_migration_lineage() == {"20261219120000_provider_quality_v50_episodes_and_affiliations"}
     assert _assert_address_migration_chain(script) is None
 
 

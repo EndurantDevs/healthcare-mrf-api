@@ -47,7 +47,7 @@ def test_companion_migration_matches_models_without_runtime_imports(monkeypatch)
 
 def test_companion_migration_keeps_prior_head_and_refuses_destructive_downgrade():
     scripts = ScriptDirectory(str(ROOT / "alembic"))
-    assert scripts.get_heads() == ["20261219020000_provider_quality_v41_qpp_org_and_cost_targets"]
+    assert scripts.get_heads() == ["20261219120000_provider_quality_v50_episodes_and_affiliations"]
     assert (
         scripts.get_revision("20261123182000_custom_import_root_boolean_index").down_revision
         == "20261121050000_custom_import_rooted_text"

@@ -125,6 +125,11 @@ class PricingProviderQualityFeature(Base, JSONOutputMixin):
     dual_eligible_share = Column(Float)
     cost_allowed_per_day = Column(Float)
     cost_effective_bene_n = Column(Float)
+    is_prior_year_carry_forward = Column(Boolean)
+    resolved_org_pac_id = Column(String(64))
+    resolved_aco_id = Column(String(64))
+    resolved_org_member_count = Column(Integer)
+    org_link_source = Column(String(32))
 
 
 class PricingProviderQualityProcedureLSH(Base, JSONOutputMixin):
@@ -327,6 +332,8 @@ class PricingProviderQualityMeasure(Base, JSONOutputMixin):
     log_variance = Column(Float)
     shrinkage_reliability = Column(Float)
     measure_peer_n = Column(Integer)
+    attribution_scope = Column(String(32))
+    raw_cms_rate = Column(Float)
 
 
 class PricingProviderQualityDomain(Base, JSONOutputMixin):
@@ -456,6 +463,115 @@ class PricingProviderQualityScore(Base, JSONOutputMixin):
     qpp_conflict_flag = Column(Boolean)
 
 
+class PricingCmsPublicMeasure(Base, JSONOutputMixin):
+    __tablename__ = "pricing_cms_public_measure"
+    __main_table__ = __tablename__
+    __runtime_schema_sync__ = False
+    __table_args__ = (
+        PrimaryKeyConstraint("entity_type", "entity_id", "measure_cd", "year"),
+        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+    )
+    __my_index_elements__ = ["entity_type", "entity_id", "measure_cd", "year"]
+    __my_additional_indexes__ = [
+        {
+            "index_elements": ("year", "entity_type", "measure_cd"),
+            "name": "pricing_cms_public_measure_year_type_code_idx",
+        },
+        {
+            "index_elements": ("year", "entity_type", "entity_id"),
+            "name": "pricing_cms_public_measure_year_type_entity_idx",
+        },
+    ]
+
+    entity_type = Column(String(16), nullable=False)
+    entity_id = Column(String(64), nullable=False)
+    measure_cd = Column(String(128), nullable=False)
+    year = Column(Integer, nullable=False)
+    collection_type = Column(String(32))
+    prf_rate = Column(Float)
+    patient_count = Column(Integer)
+    invs_msr = Column(Boolean)
+    aco_id = Column(String(64))
+    count_display = Column(String(32))
+    source = Column(String(128))
+    updated_at = Column(DateTime)
+
+
+class PricingProviderEpisodeProfile(Base, JSONOutputMixin):
+    __tablename__ = "pricing_provider_episode_profile"
+    __main_table__ = __tablename__
+    __runtime_schema_sync__ = False
+    __table_args__ = (
+        PrimaryKeyConstraint("npi", "year", "episode_key"),
+        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+    )
+    __my_index_elements__ = ["npi", "year", "episode_key"]
+    __my_additional_indexes__ = [
+        {
+            "index_elements": ("year", "episode_key", "attribution_scope"),
+            "name": "pricing_provider_episode_profile_year_ep_scope_idx",
+        },
+        {
+            "index_elements": ("year", "npi"),
+            "name": "pricing_provider_episode_profile_year_npi_idx",
+        },
+    ]
+
+    npi = Column(BigInteger, nullable=False)
+    year = Column(Integer, nullable=False)
+    episode_key = Column(String(48), nullable=False)
+    episode_label = Column(String(128))
+    episode_category = Column(String(32))
+    attribution_scope = Column(String(32), nullable=False)
+    cost_score_0_100 = Column(Float)
+    cost_level = Column(String(5))
+    cost_risk_ratio = Column(Float)
+    cost_patient_count = Column(Integer)
+    complication_score_0_100 = Column(Float)
+    complication_rate = Column(Float)
+    complication_patient_count = Column(Integer)
+    cms_volume_count_display = Column(String(32))
+    cms_volume_percentile = Column(Float)
+    partb_service_count = Column(Float)
+    partb_non_facility_share = Column(Float)
+    org_pac_id = Column(String(64))
+    org_member_count = Column(Integer)
+    performance_year = Column(Integer)
+    updated_at = Column(DateTime)
+
+
+class PricingProviderFacilityAffiliation(Base, JSONOutputMixin):
+    __tablename__ = "pricing_provider_facility_affiliation"
+    __main_table__ = __tablename__
+    __runtime_schema_sync__ = False
+    __table_args__ = (
+        PrimaryKeyConstraint("npi", "year", "medicare_ccn", "facility_type"),
+        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+    )
+    __my_index_elements__ = ["npi", "year", "medicare_ccn", "facility_type"]
+    __my_additional_indexes__ = [
+        {
+            "index_elements": ("year", "npi", "affiliation_rank"),
+            "name": "pricing_provider_facility_affil_year_npi_rank_idx",
+        },
+    ]
+
+    npi = Column(BigInteger, nullable=False)
+    year = Column(Integer, nullable=False)
+    medicare_ccn = Column(String(16), nullable=False)
+    facility_type = Column(String(32), nullable=False)
+    affiliation_rank = Column(Integer, nullable=False)
+    facility_name = Column(String(256))
+    city = Column(String(128))
+    state = Column(String(2))
+    overall_star_rating = Column(Float)
+    measures_better = Column(Integer)
+    measures_same = Column(Integer)
+    measures_worse = Column(Integer)
+    source = Column(String(128))
+    updated_at = Column(DateTime)
+
+
 class PricingQualityRun(Base, JSONOutputMixin):
     __tablename__ = "pricing_quality_run"
     __main_table__ = __tablename__
@@ -490,7 +606,26 @@ class PricingQualityRun(Base, JSONOutputMixin):
     published_years = Column(String(64))
 
 
+PROVIDER_QUALITY_FAMILY_MODELS = (
+    PricingQppProvider,
+    PricingSviZcta,
+    PricingCmsPublicMeasure,
+    PricingProviderQualityMeasure,
+    PricingProviderQualityDomain,
+    PricingProviderQualityScore,
+    PricingProviderQualityFeature,
+    PricingProviderQualityProcedureLSH,
+    PricingProviderQualityPeerTarget,
+    PricingProviderEpisodeProfile,
+    PricingProviderFacilityAffiliation,
+)
+
+
 __all__ = [
+    "PROVIDER_QUALITY_FAMILY_MODELS",
+    "PricingCmsPublicMeasure",
+    "PricingProviderEpisodeProfile",
+    "PricingProviderFacilityAffiliation",
     "PricingProviderQualityDomain",
     "PricingProviderQualityFeature",
     "PricingProviderQualityMeasure",

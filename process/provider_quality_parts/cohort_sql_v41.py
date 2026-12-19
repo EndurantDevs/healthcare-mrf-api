@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from db.models import PricingProvider, PricingProviderProcedureLocation
+from db.models import NPIData, PricingProvider, PricingProviderProcedureLocation
 from db.models.provider_profile import CMSDoctorGroupSite
 from process.provider_quality_parts.config import PROVIDER_QUALITY_YEAR_WINDOW
 from process.provider_quality_parts.scoring_math import (
@@ -89,8 +89,9 @@ def _qpp_org_unit_expr(
     org_pac_expr: str,
     org_cnt_expr: str | None = None,
     row_cnt_expr: str | None = None,
+    aco_id_expr: str | None = None,
 ) -> str:
-    """Return canonical org-dedup unit key (1 per individual/multi-org NPI, 1 per org_pac_id for single-org groups)."""
+    """Return canonical ACO/org-dedup unit key (1 per individual/multi-org NPI, 1 per ACO or org for groups)."""
     single_org_cond = ""
     if org_cnt_expr and row_cnt_expr:
         single_org_cond = (
@@ -99,8 +100,17 @@ def _qpp_org_unit_expr(
         )
     elif org_cnt_expr:
         single_org_cond = f" AND COALESCE({org_cnt_expr}, 1) <= 1"
+    aco_branch = (
+        f"WHEN LOWER(BTRIM(COALESCE({attr_expr}, ''))) LIKE '%apm%'"
+        f"{single_org_cond}"
+        f" AND NULLIF(BTRIM(COALESCE({aco_id_expr}, '')), '') IS NOT NULL"
+        f" THEN 'aco:' || BTRIM({aco_id_expr}) "
+        if aco_id_expr
+        else ""
+    )
     return (
-        f"(CASE WHEN LOWER(BTRIM(COALESCE({attr_expr}, ''))) <> 'individual'"
+        f"(CASE {aco_branch}"
+        f"WHEN LOWER(BTRIM(COALESCE({attr_expr}, ''))) <> 'individual'"
         f"{single_org_cond}"
         f" AND NULLIF(BTRIM(COALESCE({org_pac_expr}, '')), '') IS NOT NULL"
         f" THEN 'org:' || BTRIM({org_pac_expr})"
@@ -155,6 +165,19 @@ def _prior_year_universe_union_sql(ctx: dict[str, Any]) -> str:
         if ctx.get("pricing_provider_has_med_cols")
         else "COALESCE(p.total_beneficiaries, 0.0)"
     )
+    deact_guard = (
+        "nd.npi_deactivation_date IS NOT NULL "
+        "AND (nd.npi_reactivation_date IS NULL OR nd.npi_reactivation_date < nd.npi_deactivation_date)"
+        if ctx.get("npi_table_has_reactivation_date")
+        else "nd.npi_deactivation_date IS NOT NULL"
+    )
+    deact_pred = (
+        f"\n          AND NOT EXISTS ("
+        f"SELECT 1 FROM {ctx['schema']}.{NPIData.__tablename__} nd "
+        f"WHERE nd.npi = p.npi AND {deact_guard})"
+        if ctx.get("npi_table_has_deactivation_date")
+        else ""
+    )
     return (
         f"\n        UNION\n"
         f"        SELECT DISTINCT p.npi::bigint AS npi, (p.year + 1)::int AS year\n"
@@ -162,6 +185,7 @@ def _prior_year_universe_union_sql(ctx: dict[str, Any]) -> str:
         f"        WHERE p.year IN ({prior_csv})\n"
         f"          AND p.npi IS NOT NULL\n"
         f"          AND {bene_col} >= {COST_BENE_MIN_BENES}"
+        f"{deact_pred}"
     )
 
 
@@ -534,6 +558,7 @@ _V41_COST_POOL_TEMPLATE = """
                 prev.specialty AS prev_specialty,
                 prev.prov_state AS prev_state,
                 prev.prov_zip5 AS prev_zip5,
+                COALESCE(({npi_deact_expr}), FALSE)::boolean AS is_npi_deactivated,
                 CASE
                     WHEN prev.cost_adj IS NOT NULL AND prev.cost_adj <> 'NaN'::float8 AND prev.cost_adj > 0.0
                      AND prev.cost_adj < 'Infinity'::float8 AND prev.eff_bene >= {min_benes}
@@ -565,6 +590,7 @@ _V41_COST_POOL_TEMPLATE = """
             FROM pg_temp.pq_p1_provider_universe pu
             LEFT JOIN v41_yearly_adj curr ON curr.npi = pu.npi AND curr.year = pu.year
             LEFT JOIN v41_yearly_adj prev ON prev.npi = pu.npi AND prev.year = (pu.year - 1)
+            {npi_deact_join}
             LEFT JOIN v41_spec_year_moments sc
               ON sc.year = pu.year
              AND sc.provider_class = COALESCE(curr.provider_class, prev.provider_class)
@@ -586,7 +612,8 @@ _V41_COST_POOL_TEMPLATE = """
                     THEN EXP((prec_curr * LN(curr_cost) + prec_prev * aligned_prev_log) / (prec_curr + prec_prev))::float8
                     WHEN curr_cost IS NOT NULL AND curr_cost > 0.0 AND curr_bene >= {min_benes}
                     THEN curr_cost::float8
-                    WHEN aligned_prev_log IS NOT NULL
+                    WHEN NOT is_npi_deactivated
+                     AND aligned_prev_log IS NOT NULL
                      AND LEAST(prev_bene * {overlap_wt}, {cf_max_benes}) >= {min_benes}
                     THEN EXP(aligned_prev_log)::float8
                     WHEN curr_cost IS NOT NULL AND curr_cost > 0.0
@@ -598,45 +625,74 @@ _V41_COST_POOL_TEMPLATE = """
                     THEN (curr_bene + {overlap_wt} * prev_bene)::float8
                     WHEN curr_cost IS NOT NULL AND curr_cost > 0.0 AND curr_bene >= {min_benes}
                     THEN curr_bene::float8
-                    WHEN aligned_prev_log IS NOT NULL
+                    WHEN NOT is_npi_deactivated
+                     AND aligned_prev_log IS NOT NULL
                      AND LEAST(prev_bene * {overlap_wt}, {cf_max_benes}) >= {min_benes}
                     THEN LEAST(prev_bene * {overlap_wt}, {cf_max_benes})::float8
                     WHEN curr_cost IS NOT NULL AND curr_cost > 0.0
                     THEN curr_bene::float8
                     ELSE NULL
-                END AS cost_effective_bene_n
+                END AS cost_effective_bene_n,
+                CASE
+                    WHEN prec_curr > 0.0 AND prec_prev > 0.0 AND aligned_prev_log IS NOT NULL
+                    THEN FALSE
+                    WHEN curr_cost IS NOT NULL AND curr_cost > 0.0 AND curr_bene >= {min_benes}
+                    THEN FALSE
+                    WHEN NOT COALESCE(is_npi_deactivated, FALSE)
+                     AND aligned_prev_log IS NOT NULL
+                     AND LEAST(prev_bene * {overlap_wt}, {cf_max_benes}) >= {min_benes}
+                    THEN TRUE
+                    ELSE FALSE
+                END::boolean AS is_prior_year_carry_forward
             FROM v41_cost_pooled_prep
         ),
         """
 
 
+_V41_OLS_VALID_SQL = (
+    "raw_cost_per_bene > 0.0 AND raw_cost_per_bene <> 'NaN'::float8 AND raw_cost_per_bene < 'Infinity'::float8 "
+    "AND fac_share IS NOT NULL AND fac_share <> 'NaN'::float8 AND fac_share BETWEEN 0.0 AND 1.0"
+)
+_V41_P_ZIP_EXPR = (
+    "CASE WHEN p.zip5 ~ '^[0-9]{5}' THEN LEFT(p.zip5, 5)"
+    " ELSE CASE WHEN LENGTH(REGEXP_REPLACE(COALESCE(p.zip5, ''), '[^0-9]', '', 'g')) >= 5"
+    " THEN LEFT(REGEXP_REPLACE(COALESCE(p.zip5, ''), '[^0-9]', '', 'g'), 5) ELSE NULL END END"
+)
+_V41_USES_STD_EXPR = (
+    "p.med_tot_standardized_amount IS NOT NULL AND p.med_tot_standardized_amount::float8 <> 'NaN'::float8"
+    " AND p.med_tot_standardized_amount::float8 > 0.0 AND p.med_tot_standardized_amount::float8 < 'Infinity'::float8"
+)
+
+
+def _v41_npi_deact_sql(ctx: dict[str, Any]) -> tuple[str, str]:
+    if not ctx.get("npi_table_has_deactivation_date"):
+        return "", "FALSE"
+    join_sql = f"LEFT JOIN {ctx['schema']}.{NPIData.__tablename__} nd ON nd.npi = pu.npi"
+    if ctx.get("npi_table_has_reactivation_date"):
+        expr = (
+            "(nd.npi_deactivation_date IS NOT NULL "
+            "AND (nd.npi_reactivation_date IS NULL OR nd.npi_reactivation_date < nd.npi_deactivation_date))"
+        )
+        return join_sql, expr
+    return join_sql, "nd.npi_deactivation_date IS NOT NULL"
+
+
 def _v41_cost_pool_ctes_sql(ctx: dict[str, Any]) -> str:
     """Render Phase 1 v4.1 year-aligned 2-year EB cost pooling CTEs."""
     med_allowed, eff_benes, hcc_expr = _v41_yearly_med_exprs(ctx)
-    ols_valid = (
-        "raw_cost_per_bene > 0.0 AND raw_cost_per_bene <> 'NaN'::float8 AND raw_cost_per_bene < 'Infinity'::float8 "
-        "AND fac_share IS NOT NULL AND fac_share <> 'NaN'::float8 AND fac_share BETWEEN 0.0 AND 1.0"
-    )
-    p_zip_expr = (
-        "CASE WHEN p.zip5 ~ '^[0-9]{5}' THEN LEFT(p.zip5, 5)"
-        " ELSE CASE WHEN LENGTH(REGEXP_REPLACE(COALESCE(p.zip5, ''), '[^0-9]', '', 'g')) >= 5"
-        " THEN LEFT(REGEXP_REPLACE(COALESCE(p.zip5, ''), '[^0-9]', '', 'g'), 5) ELSE NULL END END"
-    )
-    uses_std_expr = (
-        "p.med_tot_standardized_amount IS NOT NULL AND p.med_tot_standardized_amount::float8 <> 'NaN'::float8"
-        " AND p.med_tot_standardized_amount::float8 > 0.0 AND p.med_tot_standardized_amount::float8 < 'Infinity'::float8"
-        if (ctx.get("pricing_provider_has_med_cols") and ctx.get("pricing_provider_has_std_col"))
-        else "FALSE"
-    )
+    has_std = bool(ctx.get("pricing_provider_has_med_cols") and ctx.get("pricing_provider_has_std_col"))
+    npi_deact_join, npi_deact_expr = _v41_npi_deact_sql(ctx)
     return _V41_COST_POOL_TEMPLATE.format(
         schema=ctx["schema"],
         provider_table=PricingProvider.__tablename__,
+        npi_deact_join=npi_deact_join,
+        npi_deact_expr=npi_deact_expr,
         provider_class_expr=_provider_class_case_sql("COALESCE(nb.entity_type_code, 0)", "pe"),
         p_state_expr=_state_code_sql("p.state"),
-        p_zip_expr=p_zip_expr,
+        p_zip_expr=_V41_P_ZIP_EXPR,
         eff_benes_expr=eff_benes,
         med_allowed_expr=med_allowed,
-        uses_std_expr=uses_std_expr,
+        uses_std_expr=_V41_USES_STD_EXPR if has_std else "FALSE",
         hcc_expr=hcc_expr,
         pool_years_filter=_pool_years_filter_sql(ctx, "p.year"),
         inpt_min_srvcs=INPT_EM_MIN_SERVICES,
@@ -646,7 +702,7 @@ def _v41_cost_pool_ctes_sql(ctx: dict[str, Any]) -> str:
         hcc_min=HCC_RISK_MIN,
         hcc_max=HCC_RISK_MAX,
         hcc_beta_v41=HCC_COST_BETA_V41,
-        ols_valid=ols_valid,
+        ols_valid=_V41_OLS_VALID_SQL,
         ols_min_n=FACILITY_OLS_MIN_N,
         ols_min_var=FACILITY_OLS_MIN_VAR,
         ols_slope_min=FACILITY_OLS_COST_SLOPE_MIN_V4,

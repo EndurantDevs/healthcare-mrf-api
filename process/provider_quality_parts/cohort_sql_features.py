@@ -26,6 +26,7 @@ from process.provider_quality_parts.cohort_sql_v41 import (
     _valid_qpp_cost_sql_v41,
     _valid_qpp_quality_sql_v41,
 )
+from process.provider_quality_parts.cohort_sql_v50 import v50_resolve_feature_orgs_sql
 from process.provider_quality_parts.config import (
     PROVIDER_QUALITY_MIN_STATE_PEER_N,
     PROVIDER_QUALITY_NATIONAL_MIN_PEER_N,
@@ -1138,6 +1139,7 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                 ({eff_benes_expr}) AS effective_bene_n,
                 v41p.cost_effective_bene_n AS cost_effective_bene_n,
                 v41p.pooled_cost_med_per_bene AS pooled_cost_med_per_bene,
+                COALESCE(v41p.is_prior_year_carry_forward, FALSE)::boolean AS is_prior_year_carry_forward,
                 ({med_allowed_expr}) AS med_allowed_total,
                 ({eff_day_services_expr}) AS eff_day_services,
                 ({hcc_raw_expr}) AS bene_avg_risk_score,
@@ -1267,6 +1269,7 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                 pb.effective_bene_n::float8 AS effective_bene_n,
                 pb.cost_effective_bene_n::float8 AS cost_effective_bene_n,
                 pb.pooled_cost_med_per_bene::float8 AS pooled_cost_med_per_bene,
+                pb.is_prior_year_carry_forward::boolean AS is_prior_year_carry_forward,
                 pb.bene_avg_risk_score::float8 AS bene_avg_risk_score,
                 CASE
                     WHEN pb.total_non_drug_services > 0.0
@@ -1345,7 +1348,12 @@ _PHASE1_BUILD_FEATURES_TEMPLATE = """
                 fr.bene_avg_risk_score,
                 fr.facility_service_share,
                 fr.dual_eligible_share,
-                'claims_pricing_v41'::varchar AS source,
+                fr.is_prior_year_carry_forward,
+                NULL::varchar(64) AS resolved_org_pac_id,
+                NULL::varchar(64) AS resolved_aco_id,
+                NULL::int AS resolved_org_member_count,
+                NULL::varchar(32) AS org_link_source,
+                'claims_pricing_v50'::varchar AS source,
                 NOW() AS updated_at
             FROM feature_raw fr
             LEFT JOIN specialty_fac_ols fo
@@ -1431,11 +1439,15 @@ def _cohort_sql_phase_1_build_features(ctx: dict[str, Any]) -> tuple[str, ...]:
         fac_ols_cost_bene_sql=_fac_ols_cost_bene_sql(),
         fac_ols_util_sql=_fac_ols_metric_sql("raw_util_day_rate", "util"),
     )
-    return (
+    resolve_orgs_sql = v50_resolve_feature_orgs_sql(ctx)
+    statements: list[str] = [
         *_phase1_identity_temp_statements(ctx),
         *_phase1_address_temp_statements(ctx),
         insert_sql,
-    )
+    ]
+    if resolve_orgs_sql:
+        statements.append(resolve_orgs_sql)
+    return tuple(statements)
 
 
 def _cohort_sql_phase_2_lsh_shard(ctx: dict[str, Any]) -> str:

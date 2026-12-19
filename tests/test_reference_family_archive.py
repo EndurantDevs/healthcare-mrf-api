@@ -202,12 +202,15 @@ def test_registry_is_closed_to_exact_ordered_replacement_families():
     assert quality.table_names == (
         "pricing_qpp_provider",
         "pricing_svi_zcta",
+        "pricing_cms_public_measure",
         "pricing_provider_quality_measure",
         "pricing_provider_quality_domain",
         "pricing_provider_quality_score",
         "pricing_provider_quality_feature",
         "pricing_provider_quality_procedure_lsh",
         "pricing_provider_quality_peer_target",
+        "pricing_provider_episode_profile",
+        "pricing_provider_facility_affiliation",
     )
     assert quality.dependencies == ()
     assert "pricing_quality_run" not in quality.table_names
@@ -1122,7 +1125,7 @@ def test_provider_quality_archive_index_names_reuse_collision_safe_staging_ident
             names.append(expected)
             raw_names.append(raw_name)
 
-    assert len(names) == 31
+    assert len(names) == 36
     assert len(names) == len(set(names))
     assert all(len(name) <= 63 for name in names)
     long_names = [name for name in raw_names if len(name) > 63]

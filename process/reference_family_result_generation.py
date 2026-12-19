@@ -57,12 +57,15 @@ RELATION_NAMES_BY_IMPORTER = {
     "provider-quality": (
         "pricing_qpp_provider",
         "pricing_svi_zcta",
+        "pricing_cms_public_measure",
         "pricing_provider_quality_measure",
         "pricing_provider_quality_domain",
         "pricing_provider_quality_score",
         "pricing_provider_quality_feature",
         "pricing_provider_quality_procedure_lsh",
         "pricing_provider_quality_peer_target",
+        "pricing_provider_episode_profile",
+        "pricing_provider_facility_affiliation",
     ),
 }
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")

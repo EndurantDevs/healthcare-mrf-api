@@ -10,6 +10,26 @@ from dataclasses import dataclass
 QPP_CSV_URL_TEMPLATE = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URL", "")).strip()
 QPP_CSV_URLS_JSON = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URLS_JSON", "")).strip()
 QPP_DATASET_ID = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_DATASET_ID", "a174-a962")).strip() or "a174-a962"
+EC_PUBLIC_DATASET_ID = (
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_EC_PUBLIC_DATASET_ID", "7d6a-e7a6")).strip() or "7d6a-e7a6"
+)
+GRP_PUBLIC_DATASET_ID = (
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_GRP_PUBLIC_DATASET_ID", "0ba7-2cb0")).strip() or "0ba7-2cb0"
+)
+UTILIZATION_DATASET_ID = (
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_UTILIZATION_DATASET_ID", "n0yb-util")).strip() or "n0yb-util"
+)
+FACILITY_AFFIL_DATASET_ID = (
+    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_FACILITY_AFFIL_DATASET_ID", "27ea-46a8")).strip() or "27ea-46a8"
+)
+EC_PUBLIC_CSV_URL = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_EC_PUBLIC_CSV_URL", "")).strip()
+EC_PUBLIC_CSV_URLS_JSON = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_EC_PUBLIC_CSV_URLS_JSON", "")).strip()
+EC_PUBLIC_CSV_YEAR = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_EC_PUBLIC_CSV_YEAR", "")).strip()
+GRP_PUBLIC_CSV_URL = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_GRP_PUBLIC_CSV_URL", "")).strip()
+GRP_PUBLIC_CSV_URLS_JSON = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_GRP_PUBLIC_CSV_URLS_JSON", "")).strip()
+GRP_PUBLIC_CSV_YEAR = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_GRP_PUBLIC_CSV_YEAR", "")).strip()
+UTILIZATION_CSV_URL = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_UTILIZATION_CSV_URL", "")).strip()
+FACILITY_AFFIL_CSV_URL = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_FACILITY_AFFIL_CSV_URL", "")).strip()
 QPP_METASTORE_DATASET_URL = "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items/{dataset_id}"
 SVI_CSV_URL_TEMPLATE = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_SVI_CSV_URL", "")).strip()
 SVI_RELEASE_YEAR = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_SVI_RELEASE_YEAR", "2022")), 2010)
@@ -118,7 +138,7 @@ PROVIDER_QUALITY_MARK_DONE_RETRY_MAX_SECONDS = max(
     PROVIDER_QUALITY_MARK_DONE_RETRY_BASE_SECONDS,
 )
 
-PROVIDER_QUALITY_MIN_YEAR = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_MIN_YEAR", "2023")), 2013)
+PROVIDER_QUALITY_MIN_YEAR = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_MIN_YEAR", "2024")), 2013)
 PROVIDER_QUALITY_MAX_YEAR = max(
     int(os.getenv("HLTHPRT_PROVIDER_QUALITY_MAX_YEAR", str(PROVIDER_QUALITY_MIN_YEAR))),
     PROVIDER_QUALITY_MIN_YEAR,
@@ -139,18 +159,18 @@ def _validated_subsecond_lock_timeout(raw_timeout: str, default: str = "200ms") 
     return f"{millis}ms"
 
 
-_BUILD_MODEL_VERSION_RE = re.compile(r"^v4\.1(?:\.\d+)?$")
+_BUILD_MODEL_VERSION_RE = re.compile(r"^v5\.0(?:\.\d+)?$")
 
 
 def _validated_build_model_version(raw_version: str | None) -> str:
-    """Validate that SQL materialization uses a strict numeric v4.1 (or v4.1.x) model_version label."""
-    cleaned = str(raw_version or "v4.1").strip() or "v4.1"
+    """Validate that SQL materialization uses a strict numeric v5.0 (or v5.0.x) model_version label."""
+    cleaned = str(raw_version or "v5.0").strip() or "v5.0"
     if not _BUILD_MODEL_VERSION_RE.fullmatch(cleaned):
-        raise ValueError(f"Provider quality SQL materialization requires a v4.1 model_version, got {cleaned!r}")
+        raise ValueError(f"Provider quality SQL materialization requires a v5.0 model_version, got {cleaned!r}")
     return cleaned
 
 
-PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v4.1")).strip() or "v4.1"
+PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v5.0")).strip() or "v5.0"
 PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS = _is_environment_enabled(
     "HLTHPRT_PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS",
     default=False,
@@ -315,6 +335,26 @@ DATASETS = (
             "svi_minority",
             "svi_housing",
         ),
+    ),
+    DatasetConfig(
+        "cms_ec_public",
+        PROVIDER_QUALITY_TEST_QPP_ROWS,
+        ("NPI", "measure_cd", "invs_msr", "prf_rate", "patient_count", "collection_type"),
+    ),
+    DatasetConfig(
+        "cms_grp_public",
+        PROVIDER_QUALITY_TEST_QPP_ROWS,
+        ("org_PAC_ID", "ACO_ID_1", "measure_cd", "invs_msr", "prf_rate", "patient_count", "collection_type"),
+    ),
+    DatasetConfig(
+        "cms_utilization",
+        PROVIDER_QUALITY_TEST_QPP_ROWS,
+        ("NPI", "Procedure_Category", "Count", "Percentile"),
+    ),
+    DatasetConfig(
+        "cms_facility_affiliation",
+        PROVIDER_QUALITY_TEST_QPP_ROWS,
+        ("NPI", "facility_type", "Facility Affiliations Certification Number"),
     ),
 )
 DATASET_BY_KEY = {dataset.key: dataset for dataset in DATASETS}

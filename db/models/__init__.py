@@ -39,6 +39,7 @@ from db.models.provider_directory_uhc_flex_practitioner import *
 from db.models.provider_directory_uhc_flex_practitioner_publication import *
 from db.models.provider_directory_uhc_flex_practitioner_twin import *
 from db.models.provider_profile import *
+from db.models.provider_quality import *
 from db.models.ptg_code_dict import (
     PTG2CodeDict as PTG2CodeDict,
 )

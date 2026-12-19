@@ -646,8 +646,8 @@ def test_live_scoring_rejects_degenerate_qpp_target():
     assert "degenerate_qpp_target_fallback" in mode_payload["clinical_quality"]["reasons"]
 
 
-def _provider_list_handlers() -> list[tuple[str, Any]]:
-    domain_rows = [
+def _provider_list_domain_rows() -> list[dict[str, Any]]:
+    return [
         {
             "npi": 1003000126,
             "benchmark_mode": "national",
@@ -673,6 +673,9 @@ def _provider_list_handlers() -> list[tuple[str, Any]]:
             "evidence_n": 100.0,
         },
     ]
+
+
+def _provider_list_handlers() -> list[tuple[str, Any]]:
     link_rows = [
         {
             **_facility_dict(
@@ -688,14 +691,21 @@ def _provider_list_handlers() -> list[tuple[str, Any]]:
         {"npi": 1999999999, "provider_name": "Hospital One", "total_allowed_amount": 15000.0},
     ]
     entity_rows = [{"npi": 1003000126, "entity_type_code": 1}, {"npi": 1999999999, "entity_type_code": 2}]
+    measure_rows = [
+        {
+            "npi": 1003000126,
+            "benchmark_mode": "national",
+            "measure_id": "qpp_quality_score_v50",
+            "domain": "effectiveness",
+            "observed": 95.0,
+            "target": 75.0,
+        }
+    ]
     return [
         ("SELECT count", FakeResult(scalar=2)),
         ("FROM mrf.pricing_provider_quality_score", FakeResult(rows=[])),
-        ("FROM mrf.pricing_provider_quality_domain", FakeResult(rows=domain_rows)),
-        (
-            "FROM mrf.pricing_provider_quality_measure",
-            FakeResult(rows=[{"npi": 1003000126, "benchmark_mode": "national", "observed": 95.0, "target": 75.0}]),
-        ),
+        ("FROM mrf.pricing_provider_quality_domain", FakeResult(rows=_provider_list_domain_rows())),
+        ("FROM mrf.pricing_provider_quality_measure", FakeResult(rows=measure_rows)),
         ("FROM mrf.pricing_provider", FakeResult(rows=provider_rows)),
         ("to_regclass", lambda _s, p: FakeResult(scalar=p.get("name") or "mrf.ok")),
         ("SELECT npi, entity_type_code FROM mrf.npi", FakeResult(rows=entity_rows)),

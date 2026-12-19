@@ -15643,6 +15643,22 @@ components:
           $ref: '#/components/schemas/ProviderClinicalQuality'
         cost_efficiency:
           $ref: '#/components/schemas/ProviderCostEfficiency'
+        data_recency:
+          type: string
+          nullable: true
+          enum: [current_year, prior_year_carry_forward, null]
+        episode_profiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderEpisodeProfile'
+        matched_episode_profiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderEpisodeProfile'
+        affiliated_facilities:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderAffiliatedFacility'
         cohort_context:
           $ref: '#/components/schemas/PricingProviderScoreCohortContext'
           nullable: true
@@ -15890,6 +15906,105 @@ components:
         source_modified:
           type: string
           nullable: true
+    ProviderEpisodeProfile:
+      type: object
+      required: [episode_key, attribution_scope, matched_requested_code]
+      properties:
+        episode_key:
+          type: string
+        episode_label:
+          type: string
+          nullable: true
+        episode_category:
+          type: string
+          nullable: true
+          enum: [procedural, chronic, acute, primary_care, null]
+        attribution_scope:
+          type: string
+          enum: [individual, group_practice, experience_only]
+        cost_score_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        cost_level:
+          type: string
+          nullable: true
+          enum: ['$', '$$', '$$$', '$$$$', '$$$$$', null]
+        cost_risk_ratio:
+          type: number
+          nullable: true
+        cost_patient_count:
+          type: integer
+          nullable: true
+        complication_score_0_100:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        complication_rate:
+          type: number
+          nullable: true
+        complication_patient_count:
+          type: integer
+          nullable: true
+        cms_volume_count_display:
+          type: string
+          nullable: true
+        cms_volume_percentile:
+          type: number
+          nullable: true
+        partb_service_count:
+          type: number
+          nullable: true
+        partb_non_facility_share:
+          type: number
+          nullable: true
+          description: Share of Part B episode services performed in non-facility (place of service 'O') settings.
+        org_pac_id:
+          type: string
+          nullable: true
+        org_member_count:
+          type: integer
+          nullable: true
+        performance_year:
+          type: integer
+          nullable: true
+        matched_requested_code:
+          type: boolean
+    ProviderAffiliatedFacility:
+      type: object
+      properties:
+        medicare_ccn:
+          type: string
+          nullable: true
+        facility_name:
+          type: string
+          nullable: true
+        facility_type:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        state:
+          type: string
+          nullable: true
+        overall_star_rating:
+          type: number
+          nullable: true
+        measures_better:
+          type: integer
+          nullable: true
+        measures_same:
+          type: integer
+          nullable: true
+        measures_worse:
+          type: integer
+          nullable: true
+        affiliation_rank:
+          type: integer
+          nullable: true
     ProviderClinicalQuality:
       type: object
       nullable: true
@@ -15907,10 +16022,22 @@ components:
             - effectiveness_and_appropriateness
             - effectiveness_only
             - appropriateness_only
+            - clinical_outcomes
+            - group_clinical_outcomes
             - overall_stars
             - outcomes_only
             - multiple_facilities
             - null
+        attribution_scope:
+          type: string
+          nullable: true
+          enum: [individual, group_practice, facility, null]
+        raw_cms_rate:
+          type: number
+          nullable: true
+        adjusted_cms_rate:
+          type: number
+          nullable: true
         score_0_100:
           type: number
           minimum: 0

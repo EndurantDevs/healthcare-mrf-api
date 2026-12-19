@@ -30,12 +30,12 @@ from process.provider_quality_parts import (
     model_helpers,
 )
 from process.provider_quality_parts.scoring_math import (
-    COST_BENE_MEASURE_ID_V41,
+    COST_BENE_MEASURE_ID_V50,
     COST_POOL_CARRYFORWARD_MAX_BENES,
     COST_POOL_PANEL_OVERLAP_WEIGHT,
-    COST_QPP_MEASURE_ID_V41,
-    MODEL_VERSION_V41,
-    QPP_MEASURE_ID_V41,
+    COST_QPP_MEASURE_ID_V50,
+    MODEL_VERSION_V50,
+    QPP_MEASURE_ID_V50,
 )
 from tests.test_provider_quality_math_postgres import (
     _AsyncDbFacade,
@@ -356,14 +356,14 @@ async def _assert_v41_qpp_and_safeguards(db_facade: _AsyncDbFacade, schema: str,
         await db_facade.all_dicts(
             f"SELECT target FROM {schema}.{ctx['measure_table']} "
             "WHERE npi = 2000000308 AND benchmark_mode = 'state' AND measure_id = :mid",
-            mid=QPP_MEASURE_ID_V41,
+            mid=QPP_MEASURE_ID_V50,
         )
     )[0]
     het_high_row = (
         await db_facade.all_dicts(
             f"SELECT target FROM {schema}.{ctx['measure_table']} "
             "WHERE npi = 2000000309 AND benchmark_mode = 'state' AND measure_id = :mid",
-            mid=QPP_MEASURE_ID_V41,
+            mid=QPP_MEASURE_ID_V50,
         )
     )[0]
     # Exact brute-force LOO medians over the 40 distinct org-score votes:
@@ -383,14 +383,14 @@ async def _assert_v41_qpp_and_safeguards(db_facade: _AsyncDbFacade, schema: str,
     ):
         measures_by_npi.setdefault(int(meas_row["npi"]), set()).add(meas_row["measure_id"])
 
-    assert COST_QPP_MEASURE_ID_V41 not in measures_by_npi.get(2000000303, set())
-    assert QPP_MEASURE_ID_V41 in measures_by_npi.get(2000000303, set())
-    assert COST_QPP_MEASURE_ID_V41 in measures_by_npi.get(2000000304, set())
-    assert QPP_MEASURE_ID_V41 in measures_by_npi.get(2000000304, set())
-    assert COST_BENE_MEASURE_ID_V41 in measures_by_npi.get(2000000100, set())
-    assert COST_QPP_MEASURE_ID_V41 in measures_by_npi.get(2000000100, set())
-    assert QPP_MEASURE_ID_V41 not in measures_by_npi.get(2000000301, set())
-    assert QPP_MEASURE_ID_V41 not in measures_by_npi.get(2000000302, set())
+    assert COST_QPP_MEASURE_ID_V50 not in measures_by_npi.get(2000000303, set())
+    assert QPP_MEASURE_ID_V50 in measures_by_npi.get(2000000303, set())
+    assert COST_QPP_MEASURE_ID_V50 in measures_by_npi.get(2000000304, set())
+    assert QPP_MEASURE_ID_V50 in measures_by_npi.get(2000000304, set())
+    assert COST_BENE_MEASURE_ID_V50 in measures_by_npi.get(2000000100, set())
+    assert COST_QPP_MEASURE_ID_V50 in measures_by_npi.get(2000000100, set())
+    assert QPP_MEASURE_ID_V50 not in measures_by_npi.get(2000000301, set())
+    assert QPP_MEASURE_ID_V50 not in measures_by_npi.get(2000000302, set())
     return qpp_by_npi
 
 
@@ -442,10 +442,10 @@ def _assert_v41_live_parity(
                 procedure_match_threshold=0.8,
                 build_candidate_context=lambda *_args: {"cohort_context": {}},
                 build_mode_payload=lambda s_map, doms, cohort_context=None: {**s_map, "domains": doms},
-                model_version=MODEL_VERSION_V41,
+                model_version=MODEL_VERSION_V50,
             )
         )
-        assert live["model_version"] == MODEL_VERSION_V41
+        assert live["model_version"] == MODEL_VERSION_V50
         assert live["risk_ratio_point"] == pytest.approx(score["risk_ratio_point"], abs=1e-6)
         assert live["score_0_100"] == pytest.approx(score["score_0_100"], abs=0.01)
         assert live["confidence_0_100"] == pytest.approx(score["confidence_0_100"], abs=0.01)
