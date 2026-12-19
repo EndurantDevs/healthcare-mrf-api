@@ -556,7 +556,7 @@ async def create_overlay_indexes(
         and not role_parallel._is_admitted_overlay_build(fhir)
     )
     concurrency = configured_stage_index_concurrency(fhir) if can_parallelize else 1
-    if concurrency <= 1:
+    if not can_parallelize:
         for statement in statements:
             await fhir.db.status(statement)
         return
@@ -570,4 +570,10 @@ async def create_overlay_indexes(
         (lambda stmt=stmt: _run_stage_index_statement(fhir, stmt, maintenance_workers=maintenance_workers))
         for stmt in statements
     ]
-    await role_parallel._run_bounded(factories, concurrency=concurrency)
+    await role_parallel._run_bounded(
+        factories,
+        concurrency=concurrency,
+        progress_stage="building indexes",
+        progress_unit="indexes",
+        heartbeat_enabled=True,
+    )

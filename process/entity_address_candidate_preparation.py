@@ -1102,9 +1102,41 @@ async def _assert_staged_overlay(db_schema: str, inputs: ProviderDirectoryAddres
     native = _native()
     if await native._address_alias_generation(db_schema) != inputs.address_alias_generation:
         raise RuntimeError("entity-address preparation address aliases changed")
+    directory = importlib.import_module("process.provider_directory_fhir")
+    expected_indexes = [
+        directory._address_overlay_index_name(inputs.overlay_table, suffix)
+        for suffix in directory.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES
+        if suffix not in {"npi_premise_key_idx", "source_run_resource_idx"}
+    ]
     exists = await _preparation_scalar(
-        "SELECT EXISTS(SELECT FROM pg_class WHERE oid=to_regclass(:relation) AND relkind='r')",
+        "SELECT EXISTS("
+        "  SELECT FROM pg_catalog.pg_class AS c"
+        "    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
+        "   WHERE c.oid = to_regclass(:relation)"
+        "     AND c.relpersistence = 'p'"
+        "     AND ("
+        "       c.relkind = 'r'"
+        "       OR ("
+        "         c.relkind = 'p' AND NOT c.relispartition"
+        "         AND pg_catalog.pg_get_partkeydef(c.oid) = 'LIST (source_id)'"
+        "         AND COALESCE(("
+        "           SELECT bool_and(pt.level = 1 AND pt.isleaf AND lc.relkind = 'r' AND lc.relpersistence = 'p' AND lc.relnamespace = n.oid)"
+        "             FROM pg_catalog.pg_partition_tree(c.oid) AS pt"
+        "             JOIN pg_catalog.pg_class AS lc ON lc.oid = pt.relid"
+        "            WHERE pt.level > 0"
+        "         ), false)"
+        "         AND ARRAY(SELECT req FROM unnest(CAST(:expected_indexes AS text[])) AS req"
+        "                    WHERE req NOT IN ("
+        "                      SELECT ic.relname::text"
+        "                        FROM pg_catalog.pg_index AS i"
+        "                        JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid"
+        "                       WHERE i.indrelid = c.oid AND i.indisvalid AND i.indisready AND i.indislive"
+        "                    )) = ARRAY[]::text[]"
+        "       )"
+        "     )"
+        ")",
         relation=f"{_identifier(db_schema)}.{_identifier(inputs.overlay_table)}",
+        expected_indexes=expected_indexes,
     )
     if not exists:
         raise RuntimeError("entity-address preparation overlay changed")

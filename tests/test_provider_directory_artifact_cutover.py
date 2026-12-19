@@ -180,6 +180,22 @@ def _install_cutover_db(
     monkeypatch.setattr(importer.db, "status", status)
     monkeypatch.setattr(importer.db, "scalar", scalar)
     monkeypatch.setattr(importer.db, "transaction", lambda: _FakeTransaction(events))
+    monkeypatch.setattr(importer.db, "engine", object(), raising=False)
+    monkeypatch.setattr(importer.db, "_transaction_binding", lambda: None, raising=False)
+    return events
+
+
+def _cutover_events_before_cleanup(events: list[str]) -> list[str]:
+    """Return events recorded before the bounded best-effort stage-drop transaction."""
+    for index, event in enumerate(events):
+        if (
+            event == "SET LOCAL lock_timeout = '500ms';"
+            and index > 0
+            and events[index - 1] == "transaction-enter"
+            and index + 1 < len(events)
+            and events[index + 1].startswith("DROP TABLE IF EXISTS")
+        ):
+            return events[: index - 1]
     return events
 
 
@@ -219,7 +235,9 @@ async def test_artifact_cutover_rejects_unlogged_stage_and_cleans_it_up(monkeypa
             rename_stage_indexes=AsyncMock(),
         )
 
-    assert not any(event == "transaction-enter" for event in events)
+    pre_cleanup_events = _cutover_events_before_cleanup(events)
+    assert not any(event == "transaction-enter" for event in pre_cleanup_events)
+    assert "SET LOCAL lock_timeout = '500ms';" in events
     assert any('DROP TABLE IF EXISTS "mrf"."overlay_stage"' in event for event in events)
 
 
@@ -269,11 +287,13 @@ async def test_artifact_cutover_retries_advisory_conflicts_then_cleans_stage(mon
             rename_stage_indexes=AsyncMock(),
         )
 
+    pre_cleanup_events = _cutover_events_before_cleanup(events)
     assert sleep.await_count == 2
-    assert events.count("transaction-rollback") == 3
-    assert events.count("transaction-commit") == 0
-    assert sum("pg_try_advisory_xact_lock" in event for event in events) == 3
-    assert not any("ACCESS EXCLUSIVE MODE NOWAIT" in event for event in events)
+    assert pre_cleanup_events.count("transaction-rollback") == 3
+    assert pre_cleanup_events.count("transaction-commit") == 0
+    assert sum("pg_try_advisory_xact_lock" in event for event in pre_cleanup_events) == 3
+    assert not any("ACCESS EXCLUSIVE MODE NOWAIT" in event for event in pre_cleanup_events)
+    assert "SET LOCAL lock_timeout = '500ms';" in events
     assert any('DROP TABLE IF EXISTS "mrf"."overlay_stage"' in event for event in events)
 
 
@@ -298,9 +318,11 @@ async def test_artifact_cutover_does_not_retry_non_lock_failure(monkeypatch):
             rename_stage_indexes=AsyncMock(),
         )
 
+    pre_cleanup_events = _cutover_events_before_cleanup(events)
     assert attempt_count_by_lock["target_lock"] == 1
-    assert events.count("transaction-rollback") == 1
-    assert events.count("transaction-commit") == 0
+    assert pre_cleanup_events.count("transaction-rollback") == 1
+    assert pre_cleanup_events.count("transaction-commit") == 0
+    assert "SET LOCAL lock_timeout = '500ms';" in events
     sleep.assert_not_awaited()
 
 

@@ -274,27 +274,8 @@ async def _optional_npi_ranges(
     return [*issued, (_ISSUED_NPI_END, ranges[-1][1])]
 
 
-async def _overlay_ctid_ranges(
-    native,
-    db_schema: str,
-    table_name: str,
-    shards: int,
-) -> list[tuple[int, int | None]]:
-    """Partition a heap into disjoint block ranges via pg_relation_size (AccessShareLock only)."""
-    from db.plan_release_storage import storage_relation
-
-    if shards <= 1:
-        return []
-    resolved_table = native.candidate_preparation.table_name(table_name)
-    size_record = await native.preparation_admission.read_first(
-        native.db,
-        "SELECT (pg_relation_size(to_regclass(:rel)) / current_setting('block_size')::bigint)::bigint AS pages",
-        rel=storage_relation(db_schema, resolved_table),
-    )
-    if not size_record:
-        return []
-    pages = int(size_record._mapping.get("pages") or 0)
-    if pages <= 0:
+def _ctid_block_ranges(pages: int, shards: int) -> list[tuple[int, int | None]]:
+    if pages <= 0 or shards <= 1:
         return []
     effective_shards = min(shards, pages)
     if effective_shards <= 1:
@@ -311,6 +292,71 @@ async def _overlay_ctid_ranges(
     return ranges
 
 
+async def _overlay_leaf_ctid_plans(
+    native,
+    db_schema: str,
+    table_name: str,
+    shards: int,
+) -> list[tuple[int | None, str | None, list[tuple[int, int | None]]]]:
+    """Return disjoint (leaf_oid, partition_constraint, block_ranges) plans for heap or partitioned overlays."""
+    from db.plan_release_storage import storage_relation
+
+    if shards <= 1:
+        return []
+    resolved_table = native.candidate_preparation.table_name(table_name)
+    rel_ref = storage_relation(db_schema, resolved_table)
+    size_record = await native.preparation_admission.read_first(
+        native.db,
+        "SELECT c.relkind::text AS relkind, "
+        "(pg_relation_size(c.oid) / current_setting('block_size')::bigint)::bigint AS pages "
+        "FROM pg_catalog.pg_class AS c WHERE c.oid = to_regclass(:rel)",
+        rel=rel_ref,
+    )
+    if not size_record:
+        return []
+    relkind = size_record._mapping.get("relkind")
+    if relkind == "p":
+        leaf_records = await native.preparation_admission.read_all(
+            native.db,
+            "SELECT pt.relid::bigint AS leaf_oid, "
+            "(pg_relation_size(pt.relid) / current_setting('block_size')::bigint)::bigint AS pages, "
+            "pg_catalog.pg_get_partition_constraintdef(pt.relid) AS partition_constraint "
+            "FROM pg_catalog.pg_partition_tree(to_regclass(:rel)) AS pt "
+            "JOIN pg_catalog.pg_class AS lc ON lc.oid = pt.relid "
+            "WHERE pt.isleaf AND lc.relkind = 'r' ORDER BY pt.relid",
+            rel=rel_ref,
+        )
+        total_pages = sum(int(rec[1] or 0) for rec in leaf_records)
+        if total_pages <= 0:
+            return []
+        plans: list[tuple[int | None, str | None, list[tuple[int, int | None]]]] = []
+        for rec in leaf_records:
+            leaf_oid = int(rec[0])
+            leaf_pages = int(rec[1] or 0)
+            if leaf_pages <= 0:
+                continue
+            leaf_constraint = str(rec[2]).strip() if len(rec) > 2 and rec[2] else None
+            leaf_shards = max(1, round(shards * leaf_pages / total_pages))
+            plans.append((leaf_oid, leaf_constraint, _ctid_block_ranges(leaf_pages, leaf_shards)))
+        return plans
+    pages = int(size_record._mapping.get("pages") or 0)
+    ranges = _ctid_block_ranges(pages, shards)
+    return [(None, None, ranges)] if ranges else []
+
+
+async def _overlay_ctid_ranges(
+    native,
+    db_schema: str,
+    table_name: str,
+    shards: int,
+) -> list[tuple[int, int | None]]:
+    """Partition a heap into disjoint block ranges via pg_relation_size (AccessShareLock only)."""
+    plans = await _overlay_leaf_ctid_plans(native, db_schema, table_name, shards)
+    if len(plans) == 1 and plans[0][0] is None:
+        return plans[0][2]
+    return []
+
+
 async def _expand_ctid_overlay_selects(
     native,
     db_schema: str,
@@ -323,16 +369,27 @@ async def _expand_ctid_overlay_selects(
     uses_ctid_overlay = any(ctid_marker in select_sql for select_sql in source_selects)
     if not uses_ctid_overlay:
         return source_selects, False
-    overlay_ctid_ranges = (
-        await _overlay_ctid_ranges(native, db_schema, "provider_directory_address_overlay", source_table_shards)
+    leaf_plans = (
+        await _overlay_leaf_ctid_plans(native, db_schema, "provider_directory_address_overlay", source_table_shards)
         if available_relation_map.get("provider_directory_address_overlay", False)
         else []
     )
-    expanded_selects = [
-        sharded_select
-        for select_sql in source_selects
-        for sharded_select in partial_projection.expand_overlay_ctid_shards(select_sql, overlay_ctid_ranges)
-    ]
+    if not leaf_plans:
+        return source_selects, True
+    expanded_selects: list[str] = []
+    for select_sql in source_selects:
+        if ctid_marker not in select_sql or select_sql.count(ctid_marker) != 1:
+            expanded_selects.append(select_sql)
+            continue
+        for leaf_oid, leaf_constraint, ctid_ranges in leaf_plans:
+            expanded_selects.extend(
+                partial_projection.expand_overlay_ctid_shards(
+                    select_sql,
+                    ctid_ranges,
+                    leaf_oid=leaf_oid,
+                    partition_constraint=leaf_constraint,
+                )
+            )
     return expanded_selects, True
 
 

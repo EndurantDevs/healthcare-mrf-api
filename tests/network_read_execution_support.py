@@ -31,7 +31,7 @@ def provider_snapshot_setup_result(statement, parameters, available_relations):
         return SimpleNamespace(all=lambda: [])
     if sql == _SNAPSHOT_RELATIONS_SQL:
         rows = [
-            (name, f"{parameters['schema']}.{name}" in available_relations, "r", True, False)
+            (name, f"{parameters['schema']}.{name}" in available_relations, "r", True, False, False)
             for name in parameters["names"]
         ]
         return SimpleNamespace(all=lambda: rows)

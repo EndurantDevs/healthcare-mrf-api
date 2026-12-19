@@ -2,6 +2,7 @@
 
 """Read a partial refresh's current overlay once before NPI enrichment."""
 
+import re
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -450,17 +451,56 @@ def _full_overlay_shards(select_sql, npi_ranges):
     ]
 
 
+_SQL_SINGLE_QUOTED_LITERAL = re.compile(r"'(?:''|[^'])*'")
+
+
+def _sanitize_partition_constraint_sql(constraint_sql: str) -> str:
+    """Escape colons inside single-quoted literals while leaving type casts intact."""
+
+    def _replace_literal(match: re.Match[str]) -> str:
+        raw_literal = match.group(0)
+        if ":" not in raw_literal:
+            return raw_literal
+        decoded = raw_literal[1:-1].replace("''", "'")
+        return candidate_preparation._safe_sql_literal(decoded)
+
+    return _SQL_SINGLE_QUOTED_LITERAL.sub(_replace_literal, constraint_sql)
+
+
 def expand_overlay_ctid_shards(
     select_sql: str,
     ctid_ranges: list[tuple[int, int | None]],
+    *,
+    leaf_oid: int | None = None,
+    partition_constraint: str | None = None,
 ) -> list[str]:
     """Split a scoped full-refresh overlay query into disjoint Tid Range Scan shards."""
     line_marker = candidate_preparation._FULL_OVERLAY_CTID_LINE
-    if not ctid_ranges or line_marker not in select_sql:
+    if line_marker not in select_sql or select_sql.count(line_marker) != 1:
         return [select_sql]
-    if select_sql.count(line_marker) != 1:
+    if leaf_oid is not None:
+        leaf_clauses = [f"AND overlay.tableoid = {int(leaf_oid)}::oid"]
+        trimmed_constraint = partition_constraint.strip() if partition_constraint else ""
+        if trimmed_constraint:
+            leaf_clauses.append(f"AND ({_sanitize_partition_constraint_sql(trimmed_constraint)})")
+        leaf_predicate = " ".join(leaf_clauses)
+        if not ctid_ranges:
+            return [select_sql.replace(line_marker, f"\n               {leaf_predicate}\n", 1)]
+        sharded_selects: list[str] = []
+        for start_block, end_block in ctid_ranges:
+            if end_block is None:
+                predicate = f"\n               {leaf_predicate} AND overlay.ctid >= '({start_block},0)'::tid\n"
+            else:
+                predicate = (
+                    f"\n               {leaf_predicate}"
+                    f" AND overlay.ctid >= '({start_block},0)'::tid"
+                    f" AND overlay.ctid < '({end_block},0)'::tid\n"
+                )
+            sharded_selects.append(select_sql.replace(line_marker, predicate, 1))
+        return sharded_selects
+    if not ctid_ranges:
         return [select_sql]
-    sharded_selects: list[str] = []
+    sharded_selects = []
     for start_block, end_block in ctid_ranges:
         if end_block is None:
             predicate = f"\n               AND overlay.ctid >= '({start_block},0)'::tid\n"

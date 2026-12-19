@@ -90,7 +90,17 @@ async def read_office_statuses(execute_stmt, session, query, record_ids, offices
 
     async def lookup(ids):
         """Use the same edition selection and session for every batch."""
-        lookup_result = await execute_stmt(query, session=session, params={"source_record_ids": ids})
+        params_by_name = {"source_record_ids": ids}
+        if ":overlay_source_ids" in str(query):
+            if not ids:
+                return {}
+            from process.provider_directory_address_overlay_collapse import extract_fhir_record_source_ids
+
+            source_ids = extract_fhir_record_source_ids(ids)
+            if source_ids is None:
+                raise ValueError("overlay_source_ids_unavailable")
+            params_by_name["overlay_source_ids"] = list(source_ids)
+        lookup_result = await execute_stmt(query, session=session, params=params_by_name)
         batch_status_by_id, batch_members_by_rep = _status_and_members_from_result(lookup_result)
         _merge_member_maps(collected_members_by_rep, batch_members_by_rep)
         return batch_status_by_id

@@ -50,7 +50,9 @@ async def measure_inventory(admission, fhir, schema, names, *, observers=None):
             raise RuntimeError("provider_directory_nonprofile_relation_changed")
         catalog_records = await database.all(
             "SELECT requested.relation_ref, "
-            "pg_total_relation_size(relation.oid)::bigint AS total_bytes, "
+            "COALESCE((SELECT SUM(pg_total_relation_size(pt.relid)) "
+            "          FROM pg_catalog.pg_partition_tree(relation.oid) AS pt "
+            "          WHERE pt.isleaf), pg_total_relation_size(relation.oid))::bigint AS total_bytes, "
             "relation.relpersistence::text AS persistence "
             "FROM unnest(CAST(:relation_refs AS text[])) AS requested(relation_ref) "
             "JOIN pg_class AS relation ON relation.oid=to_regclass(requested.relation_ref);",

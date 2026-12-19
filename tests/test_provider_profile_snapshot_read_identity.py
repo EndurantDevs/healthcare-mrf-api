@@ -44,7 +44,7 @@ class _Session:
         if parameters is not None:
             if self.appearing is not None:
                 self.installed.add(self.appearing)
-            rows = [(name, name in self.installed, "r", True, False) for name in parameters["names"]]
+            rows = [(name, name in self.installed, "r", True, False, False) for name in parameters["names"]]
             return SimpleNamespace(all=lambda: rows)
         return SimpleNamespace(all=lambda: [])
 
@@ -156,10 +156,15 @@ async def test_named_lock_contention_and_cancellation_propagate(failure):
     assert caught.value is error and session.execute.await_count == 3
 
 
-@pytest.mark.parametrize("kind,direct,root", [("v", True, False), ("r", False, False), ("p", False, True)])
-async def test_installed_unsupported_layout_is_refused(kind, direct, root):
+@pytest.mark.parametrize(
+    "kind,direct,root,overlay_root",
+    [("v", True, False, False), ("r", False, False, False), ("p", False, True, False), ("p", False, False, True)],
+)
+async def test_installed_unsupported_layout_is_refused(kind, direct, root, overlay_root):
     session = _Session(installed=("npi",))
-    session.execute = AsyncMock(return_value=SimpleNamespace(all=lambda: [("npi", True, kind, direct, root)]))
+    session.execute = AsyncMock(
+        return_value=SimpleNamespace(all=lambda: [("npi", True, kind, direct, root, overlay_root)])
+    )
     with pytest.raises(snapshots.ServiceUnavailable):
         await snapshots._inventory_relation_names(
             session, "published", ("npi",), locked_names={"published.npi": "published.npi"}
@@ -179,5 +184,7 @@ async def test_profile_snapshot_excludes_build_only_evidence_table():
     session = _Session(installed=installed_names)
     locked_by_name = await snapshots.lock_reader_relations(session, snapshot_names)
     assert all(locked_by_name[f"published.{name}"] == f"published.{name}" for name in installed_names)
-    assert sum(sql.startswith("LOCK TABLE") for sql in session.statements) == 1
+    lock_statements = [sql for sql in session.statements if sql.startswith("LOCK TABLE")]
+    assert len(lock_statements) == 1
+    assert 'ONLY "published"."provider_directory_address_overlay"' in lock_statements[0]
     assert session.rollbacks == 0

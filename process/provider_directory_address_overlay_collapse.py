@@ -5,6 +5,21 @@
 from __future__ import annotations
 
 OVERLAY_MEMBER_COLUMN = "member_record_ids"
+FHIR_RECORD_PREFIX = "provider_directory_fhir:"
+
+
+def extract_fhir_record_source_ids(record_ids) -> tuple[str, ...] | None:
+    """Return sorted unique source IDs when every record ID encodes a FHIR source ID."""
+    source_ids: set[str] = set()
+    for record_id in record_ids:
+        if not isinstance(record_id, str) or not record_id.startswith(FHIR_RECORD_PREFIX):
+            return None
+        parts = record_id.split(":", 3)
+        if len(parts) < 4 or not parts[2]:
+            return None
+        source_ids.add(parts[2])
+    return tuple(sorted(source_ids)) if source_ids else None
+
 
 OVERLAY_CONTENT_KEY_COLUMNS = (
     "source_id",

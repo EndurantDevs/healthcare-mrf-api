@@ -194,7 +194,7 @@ async def test_standalone_status_reads_pointer_header_and_payload_inside_owned_s
 
     async def fetch(_statement, *, session=None, params=None):
         assert session is owned_session and session.active
-        assert params == {"source_record_ids": [record_id]}
+        assert params == {"source_record_ids": [record_id], "overlay_source_ids": ["synthetic"]}
         events.append("payload")
         return SimpleNamespace(all=lambda: [{"source_record_id": record_id, "location_status": "active"}])
 

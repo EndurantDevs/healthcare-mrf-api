@@ -596,7 +596,8 @@ async def _swap_and_verify_overlay_stage(
     swap_ctx: _OverlaySwapContext,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Atomically swap retaining a rollback copy, verify live parity, then drop rollback."""
-    rollback_relation = _overlay_rollback_table_name(fhir, swap_ctx.run_id)
+    owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or swap_ctx.run_id
+    rollback_relation = _overlay_rollback_table_name(fhir, owner_run_id)
     rollback_ref = fhir._qt(swap_ctx.schema, rollback_relation)
     incumbent_alias_generation = await overlay_verify.capture_incumbent_alias_generation(fhir, swap_ctx.schema)
     fenced_with_rollback = replace(swap_ctx.build_fence, rollback_relation=rollback_relation)
@@ -995,7 +996,8 @@ async def compact_provider_directory_address_overlay(
             fhir, schema, target_ref
         )
         build_fence = replace(build_fence, alias_generation=alias_generation)
-        stage_table = fhir._address_overlay_stage_table_name(run_id)
+        owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or run_id
+        stage_table = fhir._address_overlay_stage_table_name(owner_run_id)
         stage_ref = fhir._qt(schema, stage_table)
         orphan_cleanup = await fhir._cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
         try:
@@ -1066,7 +1068,8 @@ async def rekey_provider_directory_address_overlay(
         schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
     ) as build_fence:
         build_fence = replace(build_fence, alias_generation=await fhir._address_alias_generation(schema))
-        stage_table = fhir._address_overlay_stage_table_name(run_id)
+        owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or run_id
+        stage_table = fhir._address_overlay_stage_table_name(owner_run_id)
         stage_ref = fhir._qt(schema, stage_table)
         orphan_cleanup = await fhir._cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
         baseline = await overlay_verify.capture_overlay_integrity_baseline(fhir, target_ref)

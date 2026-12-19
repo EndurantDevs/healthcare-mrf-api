@@ -268,7 +268,9 @@ def test_directory_role_acceptance_alias_is_bidirectional():
 async def test_location_status_failure_is_visible_when_fail_closed(monkeypatch):
     """Required location-status queries must propagate storage failures."""
     original = RuntimeError("query unavailable")
-    status_query = npi_module._location_status_query("mrf", "mrf.provider_directory_address_overlay")
+    status_query = npi_module._location_status_query(
+        "mrf", "mrf.provider_directory_address_overlay", prune_source_ids=True
+    )
     reached_status_queries = []
 
     async def execute(statement, _params=None):

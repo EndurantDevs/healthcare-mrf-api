@@ -8332,9 +8332,12 @@ async def _provider_directory_relation_attribute(
 
 
 async def _assert_provider_directory_logged_relation(schema: str, relation: str) -> None:
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
     persistence = await _provider_directory_relation_attribute(schema, relation, "relpersistence")
     if persistence != "p":
         raise RuntimeError(f"Provider Directory artifact relation {schema}.{relation} is not LOGGED: {persistence!r}")
+    await overlay_stage_ops.assert_partitioned_relation_logged(sys.modules[__name__], schema, relation)
 
 
 def _is_provider_directory_artifact_cutover_retryable(exc: Exception) -> bool:
@@ -8410,12 +8413,18 @@ def _provider_directory_prepared_stage_relations(
 async def _install_provider_directory_prepared_stage(
     stage: ProviderDirectoryPreparedArtifactStage,
 ) -> None:
-    await serving_recovery.retain_overlay(sys.modules[__name__], stage)
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
     schema, stage_ref, target_ref = (
         stage.schema,
         _qt(stage.schema, stage.stage_table),
         _qt(stage.schema, stage.target_relation),
     )
+    incumbent_kind = await _provider_directory_relation_attribute(schema, stage.target_relation, "relkind")
+    await overlay_stage_ops.assert_overlay_stage_kind_compatible(
+        sys.modules[__name__], schema, stage.target_relation, stage.stage_table, incumbent_kind
+    )
+    await serving_recovery.retain_overlay(sys.modules[__name__], stage)
     rollback_name = getattr(stage.build_fence, "rollback_relation", None)
     old_relation = rollback_name or f"{stage.target_relation}_old"
     target_kind = await _provider_directory_relation_attribute(schema, stage.target_relation, "relkind")
@@ -11865,8 +11874,10 @@ async def _cutover_provider_directory_artifact_stage(
     """Promote a prepared stage without ever changing a live table's persistence."""
 
     stage_ref = _qt(schema, stage_table)
+    is_promotion_started = False
     try:
         await _prepare_provider_directory_artifact_stage(schema, stage_table)
+        is_promotion_started = True
         await _retry_provider_directory_artifact_promotion(
             schema,
             stage_table,
@@ -11875,11 +11886,11 @@ async def _cutover_provider_directory_artifact_stage(
             build_fence,
         )
         await _assert_provider_directory_logged_relation(schema, target_relation)
-    except Exception:
-        try:
-            await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
-        except Exception:
-            LOGGER.warning("Failed to clean Provider Directory artifact stage %s", stage_ref, exc_info=True)
+    except BaseException as exc:
+        if not is_promotion_started or isinstance(exc, Exception):
+            from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+            await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(sys.modules[__name__], stage_ref)
         raise
 
 
@@ -68234,7 +68245,8 @@ def _scope_source_rows(
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE = "provider_directory_address_overlay"
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX = "provider_directory_address_overlay_stage"
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_LIMIT = 16
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_HISTORY_LIMIT = 4096
+PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CATALOG_SCAN_LIMIT = 512
+PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_HISTORY_LIMIT = 16384
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_MIN_AGE_SECONDS = 6 * 60 * 60
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_TOKEN_LENGTH = 12
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_LEGACY_IDENTIFIER_HEX_LENGTH = 16
@@ -68308,8 +68320,11 @@ async def _record_address_alias_artifact_generation(
 
 
 def _address_overlay_stage_table_name(run_id: str | None = None) -> str:
-    if run_id:
-        owner_token = _address_overlay_stage_owner_token(run_id)
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+    owner_run_id = overlay_stage_ops.resolve_overlay_stage_owner_run_id(sys.modules[__name__], run_id)
+    if owner_run_id:
+        owner_token = _address_overlay_stage_owner_token(owner_run_id)
         nonce = os.urandom(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_NONCE_HEX_LENGTH // 2).hex()
         digest = f"{owner_token}{nonce}"
     else:
@@ -69691,7 +69706,13 @@ async def _swap_address_overlay_stage(
     build_fence: ProviderDirectoryArtifactBuildFence | None = None,
 ) -> None:
     del stage_ref, target_ref
-    await overlay_keys.report_step("promoting stage")
+    try:
+        await overlay_keys.report_step("promoting stage")
+    except BaseException:
+        from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+        await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(sys.modules[__name__], _qt(schema, stage_table))
+        raise
     await _cutover_provider_directory_artifact_stage(
         schema=schema,
         stage_table=stage_table,
@@ -70026,14 +70047,9 @@ def _address_overlay_publish_result(
 
 
 async def _drop_address_overlay_stage_best_effort(stage_ref: str) -> None:
-    try:
-        await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
-    except Exception:  # pragma: no cover - cleanup best effort
-        LOGGER.warning(
-            "Failed to clean Provider Directory address overlay stage %s",
-            stage_ref,
-            exc_info=True,
-        )
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+    await overlay_stage_ops.drop_address_overlay_stage_best_effort(sys.modules[__name__], stage_ref)
 
 
 def _address_overlay_stage_cleanup_counts() -> dict[str, int]:
@@ -70054,59 +70070,16 @@ async def _address_overlay_stage_owners(
     schema: str,
 ) -> dict[str, list[tuple[str, bool]]] | None:
     """Map stage owner tokens to run status and age-qualified terminal state."""
-    try:
-        owner_rows = await db.all(
-            f"""
-            SELECT run_id,
-                   status,
-                   status IN ('succeeded', 'failed', 'canceled')
-                   AND finished_at IS NOT NULL
-                   AND finished_at <= now() - make_interval(secs => :minimum_age_seconds)
-                       AS cleanup_eligible
-              FROM {_qt(schema, "import_run")}
-             WHERE importer IN ('provider-directory-fhir', 'entity-address-unified')
-             ORDER BY created_at DESC
-             LIMIT :owner_history_limit;
-            """,
-            minimum_age_seconds=(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_MIN_AGE_SECONDS),
-            owner_history_limit=(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_HISTORY_LIMIT),
-        )
-    except Exception:
-        LOGGER.warning(
-            "Skipped Provider Directory overlay orphan cleanup because run ownership could not be resolved",
-            exc_info=True,
-        )
-        return None
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
 
-    owners_by_stage_token: dict[str, list[tuple[str, bool]]] = {}
-    for owner_row in owner_rows:
-        owner_run_id = _clean_text(owner_row[0] if owner_row else None)
-        owner_status = _clean_text(owner_row[1] if owner_row else None) or ""
-        if not owner_run_id:
-            continue
-        owner_stage_token = _address_overlay_stage_owner_token(owner_run_id)
-        owners_by_stage_token.setdefault(owner_stage_token, []).append((owner_status, bool(owner_row[2])))
-    return owners_by_stage_token
+    return await overlay_stage_ops.fetch_address_overlay_stage_owners(sys.modules[__name__], schema)
 
 
 async def _address_overlay_stage_catalog_rows(schema: str) -> list[Any]:
     """List a bounded set of syntactically eligible overlay stage relations."""
-    stage_name_pattern = PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX.replace("_", r"\_") + r"\_%"
-    return await db.all(
-        """
-        SELECT cls.relname
-          FROM pg_catalog.pg_class AS cls
-          JOIN pg_catalog.pg_namespace AS ns ON ns.oid = cls.relnamespace
-         WHERE ns.nspname = :schema_name
-           AND cls.relkind IN ('r', 'p') AND NOT cls.relispartition
-           AND cls.relname LIKE :stage_name_pattern ESCAPE '\\'
-         ORDER BY cls.relname
-         LIMIT :cleanup_limit;
-        """,
-        schema_name=schema,
-        stage_name_pattern=stage_name_pattern,
-        cleanup_limit=PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_LIMIT,
-    )
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+    return await overlay_stage_ops.fetch_address_overlay_stage_catalog_rows(sys.modules[__name__], schema)
 
 
 def _address_overlay_stage_retention_status(
@@ -70138,33 +70111,11 @@ async def _cleanup_orphan_address_overlay_stages(
     current_stage_table: str,
 ) -> dict[str, int]:
     """Drop only old stages owned by terminal Provider Directory runs."""
-    if not _is_address_overlay_stage_table_name(current_stage_table):
-        raise ValueError(f"invalid Provider Directory address overlay stage: {current_stage_table!r}")
-    cleanup_counts_by_status = _address_overlay_stage_cleanup_counts()
-    owners_by_stage_token = await _address_overlay_stage_owners(schema)
-    if owners_by_stage_token is None:
-        cleanup_counts_by_status["ownership_unavailable"] = 1
-        return cleanup_counts_by_status
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
 
-    stage_name_rows = await _address_overlay_stage_catalog_rows(schema)
-    for stage_name_row in stage_name_rows:
-        table_name = _clean_text(stage_name_row[0] if stage_name_row else None)
-        cleanup_counts_by_status["scanned"] += 1
-        retention_status = _address_overlay_stage_retention_status(
-            table_name,
-            current_stage_table,
-            owners_by_stage_token,
-        )
-        if retention_status:
-            cleanup_counts_by_status[retention_status] += 1
-        if retention_status == "rejected":
-            LOGGER.warning("Rejected invalid Provider Directory address overlay stage from catalog")
-        if retention_status:
-            continue
-        assert table_name is not None
-        await db.status(f"DROP TABLE IF EXISTS {_qt(schema, table_name)};")
-        cleanup_counts_by_status["removed"] += 1
-    return cleanup_counts_by_status
+    return await overlay_stage_ops.cleanup_orphan_address_overlay_stages(
+        sys.modules[__name__], schema, current_stage_table=current_stage_table
+    )
 
 
 async def _prepared_address_overlay_result(
@@ -70210,10 +70161,15 @@ async def _build_provider_directory_address_overlay_stage(
     defer_cutover: bool,
 ) -> Any:
     """Build and either defer or immediately promote one overlay stage."""
-    stage_table = _address_overlay_stage_table_name(run_id)
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+    stage_table = _address_overlay_stage_table_name(
+        overlay_stage_ops.resolve_overlay_stage_owner_run_id(sys.modules[__name__], run_id)
+    )
     stage_ref = _qt(schema, stage_table)
     orphan_stage_cleanup = await _cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
     is_stage_created = False
+    is_cutover_started = False
     try:
         from process import provider_directory_cms_preparation as preparation
 
@@ -70244,17 +70200,12 @@ async def _build_provider_directory_address_overlay_stage(
                 publish_metrics,
                 build_fence,
             )
-        await _swap_address_overlay_stage(
-            schema,
-            stage_table,
-            stage_ref,
-            target_ref,
-            build_fence,
-        )
+        is_cutover_started = True
+        await _swap_address_overlay_stage(schema, stage_table, stage_ref, target_ref, build_fence)
         return publish_metrics
-    except Exception:
-        if is_stage_created:
-            await _drop_address_overlay_stage_best_effort(stage_ref)
+    except BaseException:
+        if is_stage_created and not is_cutover_started:
+            await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(sys.modules[__name__], stage_ref)
         raise
 
 
