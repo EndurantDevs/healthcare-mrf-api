@@ -380,8 +380,8 @@ async def test_get_all_q_filter(monkeypatch):
     assert len(data_calls) == 1
     data_sql, data_params = data_calls[0]
     assert "b.npi" in data_sql
-    assert data_params["name_like_0_0"] == "%cvs%"
-    assert data_params["name_like_0_1"] == "%pharmacy%"
+    assert data_params["q_o0"] == "%cvs%" and data_params["q_o0_w0"] == "cvs"
+    assert data_params["q_o1"] == "%pharmacy%" and data_params["q_o1_w0"] == "pharmacy"
     assert data_params["limit"] > 0  # limit expanded from 0
 
 
@@ -420,10 +420,11 @@ async def test_get_all_q_alias_matches_provider_name(monkeypatch):
     resp = await get_all(request)
     response_body = json.loads(resp.body)
     assert response_body["total"] == 5
-    assert conn.last_params["name_like_0_0"] == "%ryan%"
-    assert conn.last_params["name_like_0_1"] == "%james%"
-    assert conn.last_params["name_like_0_2"] == "%pasiewicz%"
-    assert "filtered_npi AS MATERIALIZED" in conn.last_sql
+    page_sql, page_params = next((sql, params) for sql, params in conn.sql_calls if "page_npis AS" in sql)
+    assert page_params["q_mf"] == "ryan%"
+    assert page_params["q_mm"] == "james%"
+    assert page_params["q_ml"] == ["pasiewicz%", "% pasiewicz%", "%-pasiewicz%"]
+    assert "filtered_npi AS MATERIALIZED" in page_sql
 
 
 @pytest.mark.asyncio
@@ -503,11 +504,13 @@ async def test_get_all_broad_q_explicit_include_total_still_skips_slow_count(mon
     resp = await get_all(request)
     response_body = json.loads(resp.body)
 
-    assert conn.calls == 1
+    assert not any("COUNT(DISTINCT" in sql for sql, _ in conn.sql_calls)
+    page_sql, page_params = next((sql, params) for sql, params in conn.sql_calls if "page_npis AS" in sql)
+    assert "b.npi" in page_sql
     assert response_body["total"] == 0
     assert response_body["total_source"] == "estimated_timeout_floor"
-    assert "name_like_0" in conn.last_params
-    assert conn.last_params["name_like_0"] == "%silver%"
+    assert page_params["q_f"] == "silver%"
+    assert page_params["q_l"] == ["silver%", "% silver%", "%-silver%"]
 
 
 @pytest.mark.asyncio
@@ -1300,9 +1303,10 @@ async def test_named_organization_zip_page_uses_same_office_filters(monkeypatch,
         )
         assert "COALESCE(c.npi, c.inferred_npi) AS npi" in page
         assert (
-            "LIKE :name_like_0" in page and "b.entity_type_code = :entity_type_code AND b.npi = z.npi OFFSET 0" in page
+            "LIKE ANY(CAST(:q_l AS text[]))" in page
+            and "b.entity_type_code = :entity_type_code AND b.npi = z.npi OFFSET 0" in page
         )
-        assert (params["name_like_0"], params["start"], params["limit"]) == ("%clinic%", 5, 6)
+        assert (params["q_f"], params["start"], params["limit"]) == ("clinic%", 5, 6)
 
 
 @pytest.mark.asyncio
@@ -2059,16 +2063,16 @@ async def test_get_all_punctuation_only_name_filters_fail_closed(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("view", "state", "limit", "start", "ranked_first"),
+    ("view", "state", "limit", "start", "is_card"),
     [
         pytest.param("", None, 10, 0, False, id="full-view"),
         pytest.param("card", None, 5, 0, True, id="first-card-page"),
         pytest.param("card", None, 50, 50, True, id="second-card-page"),
-        pytest.param("card", "IL", 10, 0, False, id="filtered-card"),
+        pytest.param("card", "IL", 10, 0, True, id="filtered-card"),
     ],
 )
 async def test_get_all_relevance_order_is_additive_and_stably_tied_by_npi(
-    monkeypatch, view, state, limit, start, ranked_first
+    monkeypatch, view, state, limit, start, is_card
 ):
     conn = RecordingConnection()
     monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(conn))
@@ -2091,21 +2095,19 @@ async def test_get_all_relevance_order_is_additive_and_stably_tied_by_npi(
     page_sql, page_params = next(
         (sql_text, params) for sql_text, params in conn.sql_calls if "page_npis AS" in sql_text
     )
-    assert "similarity(" in page_sql and ", :relevance_q) AS relevance_score" in page_sql
+    assert "WITH tiered_pool AS (" in page_sql
+    assert "AS relevance_score" in page_sql
     assert re.search(r"ORDER BY relevance_score DESC, npi ASC\s+LIMIT :limit OFFSET :start", page_sql)
     assert "ORDER BY sub_s._search_relevance DESC, sub_s.npi_code ASC" in page_sql
-    assert "JOIN LATERAL (" in page_sql and "COUNT(*) OVER () AS provider_address_total" in page_sql
-    assert ("MAX(fn.relevance_score)" in page_sql) is not ranked_first
-    if ranked_first:
-        assert re.search(
-            r"FROM filtered_npi AS ranked\s+ORDER BY ranked.relevance_score DESC, ranked.npi ASC"
-            r"\s+OFFSET 0\s+\) AS fn\s+WHERE EXISTS",
-            page_sql,
-        )
-        assert re.search(r"COALESCE\(c.npi, c.inferred_npi\) = fn.npi AND c.type[^\n]+\s+OFFSET 0", page_sql)
+    assert "JOIN LATERAL (" in page_sql
+    if is_card:
+        assert "1 AS provider_address_total" in page_sql
+        assert "LIMIT 1" in page_sql
     else:
-        assert "FROM filtered_npi AS ranked" not in page_sql
+        assert "COUNT(*) OVER () AS provider_address_total" in page_sql
     assert page_params["relevance_q"] == "smith adam"
+    assert page_params["_tr_2fe"] == "adam"
+    assert page_params["_tr_2le"] == "smith"
     assert (page_params["limit"], page_params["start"]) == (limit, start)
 
 

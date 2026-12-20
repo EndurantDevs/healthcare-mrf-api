@@ -701,6 +701,7 @@ _UNSUPPORTED_COUNT_FILTER_KEYS = (
     "organization_name",
     "entity_type_code",
     "names_like",
+    "parsed_q",
     "plan_release_id",
     "zip_code",
     "phone_digits",
@@ -1066,9 +1067,13 @@ def _provider_registry_page_cte(
         and not has_additional_constraints
         and not any(filters.get(key) for key in _OTHER_ZIP_PAGE_FILTERS)
     )
+    has_single_name_query = parameters.keys() in (
+        {"entity_type_code", "name_like_0"},
+        {"entity_type_code", "q_l", "q_f", "q_o"},
+    )
     if (
         narrow_zip_search
-        and parameters.keys() == {"entity_type_code", "name_like_0"}
+        and has_single_name_query
         and projection == "b.npi"
         and filters.get("city")
         and filters.get("state")

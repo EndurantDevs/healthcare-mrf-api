@@ -1528,11 +1528,13 @@ async def test_get_near_npi_applies_name_before_knn_limit(monkeypatch):
 
     assert len(json.loads(response.body)) == 1
     sql = captured_query_map["sql"]
-    name_predicate = npi_module._name_like_clause("d", "q")
-    assert name_predicate in sql
-    assert sql.index(name_predicate) < sql.index("ORDER BY Geography(")
-    assert sql.index(name_predicate) < sql.index("LIMIT :limit")
-    assert captured_query_map["params"]["q"] == "%clinic%"
+    name_predicate, expected_params, _ = npi_module._nearby_name_filter_clause("d", "Clinic", "q")
+    expected_predicate = name_predicate.strip()
+    assert expected_predicate in sql
+    assert sql.index(expected_predicate) < sql.index("ORDER BY Geography(")
+    assert sql.index(expected_predicate) < sql.index("LIMIT :limit")
+    assert captured_query_map["params"]["q_f"] == expected_params["q_f"]
+    assert captured_query_map["params"]["q_o"] == expected_params["q_o"]
 
 
 def _near_provider_record(npi, address_key, distance, **fields):
