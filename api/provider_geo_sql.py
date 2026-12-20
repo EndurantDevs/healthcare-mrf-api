@@ -146,6 +146,7 @@ class NearbySqlQuery:
     address_has_confidence_score: bool = True
     combined_po_branch: NearbySqlQuery | None = None
     po_spatial_scope: Any | None = None
+    count_distinct_npis: bool = False
 
     @property
     def search_extra_clause(self) -> str:

@@ -866,13 +866,29 @@ async def get_domain_serving_epoch(session: Any, domain: str) -> str:
         return await _load_domain_serving_epoch(session, domain, db_schema, relation_by_key, cache_key, ttl)
 
 
+_CODE_EPOCH_ENV = "HLTHPRT_RUNTIME_IMAGE_IDENTITY"
+
+
+def _serving_code_epoch() -> str | None:
+    """Return an opaque digest of the deployed API release identity for read-cache busting."""
+
+    raw_identity = str(os.getenv(_CODE_EPOCH_ENV) or "").strip()
+    if not raw_identity:
+        return None
+    return hashlib.sha256(f"code_epoch:{raw_identity}".encode("utf-8")).hexdigest()[:16]
+
+
 def serving_epochs_payload(epochs: Mapping[str, str]) -> dict[str, Any]:
     """Build the versioned JSON payload returned by GET /api/v1/serving-epochs."""
 
-    return {
+    payload: dict[str, Any] = {
         "version": SERVING_EPOCHS_VERSION,
         "epochs": {domain: epochs[domain] for domain in SERVING_EPOCH_DOMAINS},
     }
+    code_epoch = _serving_code_epoch()
+    if code_epoch is not None:
+        payload["code_epoch"] = code_epoch
+    return payload
 
 
 def clear_serving_epochs_cache() -> None:
