@@ -909,12 +909,12 @@ def test_nearby_name_query_validation():
             npi._nearby_name_filter_clause("d", bad_query)
 
     short_clause, short_params, short_trgm = npi._nearby_name_filter_clause("d", "St ")
-    assert short_params == {"q": "%st%"} and short_trgm is False
-    assert "LIKE :q)" in short_clause
+    assert short_params == {"q_l": "st%", "q_f": "st%", "q_o": ["st%", "% st%"]} and short_trgm is False
+    assert "LIKE :q_l)" in short_clause
 
     multi_clause, multi_params, multi_trgm = npi._nearby_name_filter_clause("d", "David %a_")
-    assert multi_params == {"q_0": "%david%", "q_1": "% a%"} and multi_trgm is True
-    assert "LIKE :q_0)" in multi_clause and "(' ' || " in multi_clause and "LIKE :q_1)" in multi_clause
+    assert multi_params["q_f0"] == "david%" and multi_params["q_l0"] == "a" and multi_trgm is True
+    assert "LIKE :q_f0)" in multi_clause and "LEFT(" in multi_clause and "= :q_l0)" in multi_clause
 
     list_clause, list_params = npi._names_like_filter_clause("d", ["David a"])
     assert list_params == {"name_like_0_0": "%david%", "name_like_0_1": "% a%"}

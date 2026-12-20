@@ -48,4 +48,7 @@ async def test_near_query_matches_lowered_native_name_expression(near_snapshot, 
     result = await npi.get_near_npi(request)
     assert json.loads(result.body)["total_count"] == 1
     assert near_snapshot.query_parameters
-    assert all(parameters["q"] == "%office%" for parameters in near_snapshot.query_parameters)
+    assert all(
+        parameters["q_f"] == "office%" and parameters["q_l"] == ["office%", "% office%", "%-office%"]
+        for parameters in near_snapshot.query_parameters
+    )

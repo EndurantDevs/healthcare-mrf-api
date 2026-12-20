@@ -31,6 +31,7 @@ from sqlalchemy.sql import literal_column, text, tuple_
 
 import api.plan_member_read as plan_member_read
 import api.plan_scope_selection as plan_scope_selection
+import api.provider_autocomplete_sql as provider_autocomplete_sql
 import api.provider_search_sql as provider_search_sql
 from api import network_provider_only_npi as po_npi
 from api import provider_detail_network_metadata
@@ -170,6 +171,16 @@ from api.npi_detail_cache_identity import NpiDetailCacheIdentity as _NpiDetailCa
 from api.npi_detail_cache_identity import directory_overlay_cache_identity
 from api.npi_detail_cache_identity import npi_detail_cache_key as _format_npi_detail_cache_key
 from api.npi_native_cache_identity import npi_canonical_publication_identity
+from api.provider_autocomplete_sql import (
+    _append_unique_search_taxonomy,
+    _provider_card_from_mapping,
+    _provider_card_primary_specialty,
+    _provider_card_primary_taxonomy_display,
+    _provider_card_taxonomy_code,
+    _provider_card_taxonomy_display,
+    _provider_card_zip5,
+    _provider_display_name_from_mapping,
+)
 from api.provider_demographic_filters import normalize_provider_sex_code
 from api.provider_detail_sql import (
     _npi_detail_address_filters,
@@ -294,21 +305,13 @@ from api.provider_name_search_sql import (
     NAME_LIKE_TEMPLATE,
     ORGANIZATION_LIKE_TEMPLATE,
 )
-from api.provider_name_search_sql import (
-    name_like_clause as _name_like_clause,
-)
-from api.provider_name_search_sql import (
-    name_search_tokens as _name_search_tokens,
-)
-from api.provider_name_search_sql import (
-    names_like_filter_clause as _build_names_like_filter_clause,
-)
-from api.provider_name_search_sql import (
-    nearby_name_filter_clause as _nearby_name_filter_clause,
-)
-from api.provider_name_search_sql import (
-    validate_name_query_tokens as _validate_name_query_tokens,
-)
+from api.provider_name_search_sql import name_like_clause as _name_like_clause
+from api.provider_name_search_sql import name_search_tokens as _name_search_tokens
+from api.provider_name_search_sql import names_like_filter_clause as _build_names_like_filter_clause
+from api.provider_name_search_sql import nearby_name_filter_clause as _nearby_name_filter_clause
+from api.provider_name_search_sql import parse_provider_query as _parse_provider_query
+from api.provider_name_search_sql import parsed_query_filter_clause as _parsed_query_filter_clause
+from api.provider_name_search_sql import validate_name_query_tokens as _validate_name_query_tokens
 from api.provider_office_status import MIN_BATCH_ROLES, collect_status_members, read_office_statuses
 from api.provider_profile import (
     _without_uncounted_postal_addresses,
@@ -762,112 +765,6 @@ def _normalize_ccn_filter(raw_value: Any) -> Optional[str]:
     if not re.fullmatch(r"[A-Z0-9-]+", normalized):
         raise sanic.exceptions.InvalidUsage("Parameter 'ccn' must be alphanumeric")
     return normalized
-
-
-def _provider_display_name_from_mapping(mapping: Mapping[str, Any]) -> str:
-    entity_code = str(mapping.get("entity_type_code") or "").strip()
-    first_name = str(mapping.get("provider_first_name") or "").strip()
-    last_name = str(mapping.get("provider_last_name") or "").strip()
-    organization_name = str(mapping.get("provider_organization_name") or "").strip()
-    if entity_code == "1":
-        personal = " ".join(part for part in [first_name, last_name] if part).strip()
-        if personal:
-            return personal
-    if organization_name:
-        return organization_name
-    fallback = " ".join(part for part in [first_name, last_name] if part).strip()
-    return fallback or "Unknown"
-
-
-def _provider_card_taxonomy_code(taxonomy_entry: Mapping[str, Any]) -> Any:
-    return taxonomy_entry.get("taxonomy_code") or taxonomy_entry.get("healthcare_provider_taxonomy_code")
-
-
-def _provider_card_taxonomy_display(taxonomy_entry: Mapping[str, Any]) -> Any:
-    return taxonomy_entry.get("display") or taxonomy_entry.get("display_name")
-
-
-def _provider_card_primary_taxonomy_display(
-    taxonomy_entry: Mapping[str, Any],
-) -> Any:
-    nested_taxonomy = taxonomy_entry.get("nucc_taxonomy")
-    nested_display = nested_taxonomy.get("display_name") if isinstance(nested_taxonomy, Mapping) else None
-    return _provider_card_taxonomy_display(taxonomy_entry) or nested_display
-
-
-def _provider_card_primary_specialty(taxonomy_list: Any) -> dict[str, Any]:
-    """Prefer a primary entry; break ties by taxonomy code, then display text."""
-
-    taxonomy_entries = [
-        dict(taxonomy_entry) for taxonomy_entry in (taxonomy_list or []) if isinstance(taxonomy_entry, Mapping)
-    ]
-    taxonomy_entries.sort(
-        key=lambda entry: (
-            str(_provider_card_taxonomy_code(entry) or ""),
-            str(_provider_card_primary_taxonomy_display(entry) or ""),
-        )
-    )
-    primary_taxonomy = next(
-        (
-            taxonomy_entry
-            for taxonomy_entry in taxonomy_entries
-            if taxonomy_entry.get("primary") is True
-            or str(taxonomy_entry.get("healthcare_provider_primary_taxonomy_switch") or "").upper() == "Y"
-        ),
-        taxonomy_entries[0] if taxonomy_entries else {},
-    )
-    taxonomy_code = _provider_card_taxonomy_code(primary_taxonomy)
-    taxonomy_display = _provider_card_primary_taxonomy_display(primary_taxonomy)
-    if taxonomy_code and not taxonomy_display:
-        taxonomy_display = next(
-            (
-                _provider_card_taxonomy_display(taxonomy_entry)
-                for taxonomy_entry in taxonomy_entries
-                if _provider_card_taxonomy_code(taxonomy_entry) == taxonomy_code
-                and _provider_card_taxonomy_display(taxonomy_entry)
-            ),
-            None,
-        )
-    return {
-        "taxonomy_code": taxonomy_code,
-        "display": taxonomy_display,
-    }
-
-
-def _provider_card_zip5(raw_postal_code: Any) -> Optional[str]:
-    """Return a schema-valid ZIP5 from a ZIP5 or ZIP+4 value."""
-
-    if raw_postal_code in (None, ""):
-        return None
-    match = re.fullmatch(r"\s*(\d{5})(?:-?\d{4})?\s*", str(raw_postal_code))
-    return match.group(1) if match else None
-
-
-def _provider_card_from_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
-    """Project one provider result into the compact doctor-search card shape."""
-
-    entity_type_code = mapping.get("entity_type_code")
-    try:
-        entity_type_code = int(entity_type_code)
-    except TypeError, ValueError:
-        entity_type_code = None
-    postal_code = mapping.get("zip5") or mapping.get("postal_code")
-    provider_card_by_field = {
-        "npi": mapping.get("npi") or mapping.get("npi_code"),
-        "display_name": _provider_display_name_from_mapping(mapping),
-        "entity_type": _entity_kind_from_code(entity_type_code),
-        "credential": mapping.get("provider_credential_text"),
-        "primary_specialty": _provider_card_primary_specialty(mapping.get("taxonomy_list")),
-        "city": mapping.get("city") or mapping.get("city_name"),
-        "state": (mapping.get("state") or mapping.get("state_code") or mapping.get("state_name")),
-        "zip5": _provider_card_zip5(postal_code),
-    }
-    distance_miles = mapping.get("distance_miles")
-    if distance_miles is None:
-        distance_miles = mapping.get("distance")
-    if distance_miles is not None:
-        provider_card_by_field["distance_miles"] = distance_miles
-    return provider_card_by_field
 
 
 ENABLE_NPI_SCHEMA_CACHE = _is_environment_flag_enabled(
@@ -5851,15 +5748,25 @@ def _build_npi_where_clause(
     last_name: Optional[str],
     organization_name: Optional[str],
     entity_type_code: Optional[int],
+    *,
+    parsed_q: Any = None,
 ) -> tuple[str, dict]:
-    prefix = alias
-    if prefix and not prefix.endswith("."):
-        prefix = f"{prefix}."
-    name_clause, name_parameters = _names_like_filter_clause(alias, names_like) if names_like else ("", {})
+    prefix = alias if not alias or alias.endswith(".") else f"{alias}."
+    name_clauses: list[str] = []
+    name_params_by_name: dict[str, Any] = {}
+    if parsed_q is not None and parsed_q.exact_npi is None and parsed_q.tokens:
+        q_clause, q_params = _parsed_query_filter_clause(alias, parsed_q, "q")
+        name_clauses.append(q_clause)
+        name_params_by_name.update(q_params)
+    if names_like:
+        legacy_clause, legacy_params = _names_like_filter_clause(alias, names_like)
+        if legacy_clause:
+            name_clauses.append(legacy_clause)
+            name_params_by_name.update(legacy_params)
     return provider_search_sql.build_provider_name_where(
         prefix=prefix,
-        name_clause=name_clause,
-        name_parameters=name_parameters,
+        name_clause=" AND ".join(name_clauses),
+        name_parameters=name_params_by_name,
         first_name=first_name,
         last_name=last_name,
         organization_name=organization_name,
@@ -7530,31 +7437,6 @@ def _merge_search_provider_mapping(
         _append_unique_search_taxonomy(provider_by_field, taxonomy_by_field)
 
 
-def _append_unique_search_taxonomy(
-    provider_by_field: dict[str, Any],
-    taxonomy_by_field: Mapping[str, Any],
-) -> None:
-    """Append one public taxonomy after null-normalized deduplication."""
-
-    taxonomy_by_field = {key: field_value for key, field_value in taxonomy_by_field.items() if field_value is not None}
-    if not taxonomy_by_field:
-        return
-    taxonomy_identity_parts = tuple(
-        sorted(
-            (
-                key,
-                json.dumps(field_value, sort_keys=True, default=str),
-            )
-            for key, field_value in taxonomy_by_field.items()
-        )
-    )
-    taxonomy_identities = provider_by_field.setdefault("_taxonomy_identities", set())
-    if taxonomy_identity_parts in taxonomy_identities:
-        return
-    taxonomy_identities.add(taxonomy_identity_parts)
-    provider_by_field["taxonomy_list"].append(taxonomy_by_field)
-
-
 @blueprint.get("/all")
 @canonical_network_read
 @provider_directory_snapshot_read
@@ -7644,14 +7526,18 @@ async def list_providers(
     if _is_truthy_arg(args.get("debug"), default=False):
         include_sources = True
         include_evidence = True
-    q_value = str(args.get("q") or "").strip().lower()
+    q_raw = str(args.get("q") or "").strip()
+    parsed_q = _parse_provider_query(q_raw) if q_raw else None
+    is_npi_in_q = bool(parsed_q is not None and parsed_q.exact_npi is not None)
     order_by = str(args.get("order_by") or "npi").strip().lower()
     if order_by not in {"npi", "relevance"}:
         raise sanic.exceptions.InvalidUsage("order_by must be one of: npi, relevance")
-    q_tokens = _validate_name_query_tokens(q_value, "q") if q_value else ()
-    relevance_q = " ".join(q_tokens)
-    if order_by == "relevance" and not relevance_q:
+    q_tokens = _validate_name_query_tokens(q_raw, "q") if q_raw and not is_npi_in_q else ()
+    relevance_q = " ".join(parsed_q.tokens if parsed_q and parsed_q.tokens else q_tokens)
+    if order_by == "relevance" and not q_raw:
         raise sanic.exceptions.InvalidUsage("order_by=relevance requires q")
+    if is_npi_in_q and order_by == "relevance":
+        order_by = "npi"
     include_total_raw = args.get("include_total")
     include_total = _is_truthy_arg(
         include_total_raw,
@@ -7671,12 +7557,8 @@ async def list_providers(
     is_sitemap_limit_mode = view_mode == "sitemap" and str(classification or "").strip().lower() == "pharmacy"
     if is_sitemap_limit_mode:
         classification = "Pharmacy"
-    name_like_values: list[str] = []
-    if q_value:
-        name_like_values.append(q_value)
-    for legacy_name_filter in legacy_name_like:
-        if legacy_name_filter not in name_like_values:
-            name_like_values.append(legacy_name_filter)
+    name_like_values: list[str] = list(dict.fromkeys(legacy_name_like))
+    active_parsed_q = None if is_npi_in_q else parsed_q
     pagination = parse_pagination(
         args,
         default_limit=50,
@@ -7838,7 +7720,7 @@ async def list_providers(
     )
     address_key = _normalize_address_key(address_key_raw)
     address_site_key = _normalize_uuid_key(address_site_key_raw, PUBLIC_ADDRESS_SITE_KEY)
-    exact_npi = _normalize_exact_npi(npi_raw)
+    exact_npi = provider_autocomplete_sql.resolve_npi_in_query(parsed_q, _normalize_exact_npi(npi_raw))
     entity_type_code: Optional[int] = None
     if entity_type_code_raw not in (None, ""):
         try:
@@ -7872,6 +7754,7 @@ async def list_providers(
         "plan_release_id": str(plan_release_id_raw or "").strip() or None,
         "plan_network": plan_network_ids,
         "names_like": name_like_values,
+        "parsed_q": active_parsed_q,
         "codes": codes,
         "has_insurance": has_insurance,
         "city": city,
@@ -7917,6 +7800,7 @@ async def list_providers(
                 "provider_sex_code",
                 "plan_network",
                 "names_like",
+                "parsed_q",
                 "codes",
                 "response_format",
                 "procedure_internal_codes",
@@ -7925,11 +7809,12 @@ async def list_providers(
             )
         )
     )
+    has_name_search_filter = bool(name_like_values or active_parsed_q)
     plain_name_search = (
         current_network_address_scope() is None
         and import_context is None
         and native_npis is None
-        and bool(name_like_values)
+        and has_name_search_filter
         and not any(
             [
                 classification,
@@ -7964,7 +7849,7 @@ async def list_providers(
         and bool(
             include_total
             and order_by == "npi"
-            and name_like_values
+            and has_name_search_filter
             and codes
             and not phone_digits
             and not any((classification, specialization, section, display_name))
@@ -7979,7 +7864,7 @@ async def list_providers(
         network_scope, address_table_sql, is_list_unified=is_list_unified, list_unified_cols=list_unified_cols
     )
     has_v5_scores = has_list_implicit_v5_scores(is_list_unified, list_unified_cols, network_scope)
-    active_min_score = min_score if (min_score and (score_explicit or has_v5_scores)) else 0
+    active_min_score = min_score if (min_score and (score_explicit or (has_v5_scores and not is_npi_in_q))) else 0
     overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
     phone_filter_by_name, run_phone_query = make_list_phone_filter(
         {
@@ -8051,6 +7936,7 @@ async def list_providers(
             last_name,
             organization_name,
             entity_type_code,
+            parsed_q=filters_by_name.get("parsed_q"),
         )
         use_taxonomy_filter = bool(taxonomy_filters)
         use_location_first_taxonomy = provider_search_sql.is_location_first_taxonomy_filter(
@@ -8389,6 +8275,7 @@ async def list_providers(
             last_name,
             organization_name,
             entity_type_code,
+            parsed_q=filters_by_name.get("parsed_q"),
         )
 
         address_clauses = [
@@ -8680,6 +8567,7 @@ async def list_providers(
             last_name,
             organization_name,
             entity_type_code,
+            parsed_q=filters_by_name.get("parsed_q"),
         )
         taxonomy_clauses = provider_search_sql.provider_taxonomy_clauses(filters_by_name)
         address_clauses = [
@@ -8831,11 +8719,31 @@ async def list_providers(
             )
         filtered_npi_cte = None
         taxonomy_matched_npi_cte = None
+        page_parsed_q = filters_by_name.get("parsed_q")
+        is_fast_card_mode = view_mode == "card" and page_import_context is None
         use_bounded_broad_name_page = (
             page_import_context is None and native_npis is None and plain_name_search and order_by == "npi"
         )
+        use_tiered_relevance = provider_autocomplete_sql.can_use_tiered_relevance(
+            order_by=order_by,
+            parsed_query=page_parsed_q,
+            has_legacy_name_like=bool(name_like_values),
+            start=start,
+            limit=limit,
+            has_disqualifying_scope=provider_autocomplete_sql.has_tiered_disqualifying_filters(
+                filters_by_name,
+                has_other_scope=bool(
+                    page_import_context is not None
+                    or native_npis is not None
+                    or use_taxonomy_filter
+                    or plan_member_sql is not None
+                    or dynamic_code_parameters
+                    or getattr(network_scope, "is_combined_provider_only", False)
+                ),
+            ),
+        )
         use_name_relevance_exists = is_ordinary_provider_query and broad_name_total_deferred and view_mode == "card"
-        if npi_where:
+        if npi_where and not use_tiered_relevance:
             filtered_npi_projection = "b.npi"
             if order_by == "relevance":
                 name_expression = NAME_LIKE_TEMPLATE.format(alias="b.")
@@ -8898,7 +8806,11 @@ async def list_providers(
                 f"    {phone_candidates_join}"
             )
         elif npi_where:
-            if use_bounded_broad_name_page or (order_by == "relevance" and use_name_relevance_exists):
+            if (
+                use_bounded_broad_name_page
+                or use_tiered_relevance
+                or (order_by == "relevance" and use_name_relevance_exists)
+            ):
                 address_source = f"{address_table_sql} as c"
             else:
                 address_source = (
@@ -8948,7 +8860,25 @@ async def list_providers(
         plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})" if plan_member_sql is not None else None
         sub_s_relevance_projection = ""
         result_order_sql = "ORDER BY sub_s.npi_code ASC"
-        if order_by == "relevance":
+        tiered_params_by_name: dict[str, Any] = {}
+        if use_tiered_relevance:
+            eligible_npis_sql, tiered_params_by_name = provider_autocomplete_sql.build_tiered_relevance_page_sql(
+                provider_autocomplete_sql.TieredRelevanceContext(
+                    parsed_query=page_parsed_q,
+                    address_table_sql=address_table_sql,
+                    provider_npi_sql=provider_npi_sql,
+                    address_clauses=tuple(eligible_address_clauses),
+                    entity_type_code=entity_type_code,
+                    is_unified_search=is_unified_search,
+                    available_columns=frozenset(available_unified_columns),
+                    start=start,
+                    limit=limit,
+                )
+            )
+            page_order_sql = "ORDER BY relevance_score DESC, npi ASC"
+            sub_s_relevance_projection = ", pn.relevance_score AS _search_relevance"
+            result_order_sql = "ORDER BY sub_s._search_relevance DESC, sub_s.npi_code ASC"
+        elif order_by == "relevance":
             eligible_npis_sql = provider_search_sql.relevance_page_sql(
                 address_source, provider_npi_sql, eligible_address_clauses, name_only=use_name_relevance_exists
             )
@@ -9007,6 +8937,13 @@ async def list_providers(
             if use_import_order:
                 sub_s_page_position_projection = ", pn._provider_page_position AS _provider_page_position"
                 result_order_sql = "ORDER BY sub_s._provider_page_position ASC, sub_s.npi_code ASC"
+        lateral_order_sql = (
+            provider_autocomplete_sql.card_address_order_clause("c", address_table_sql, available_unified_columns)
+            if is_fast_card_mode
+            else _primary_address_order_clause("c", address_table_sql)
+        )
+        lateral_total_expr = "1" if is_fast_card_mode else "COUNT(*) OVER ()"
+        lateral_limit_sql = "\n                   LIMIT 1" if is_fast_card_mode else ""
         provider_page_query = _provider_list_statement(
             f"""
         {_sql_with_prefix_ctes(selected_keys, phone_candidates_cte, filtered_npi_cte, taxonomy_matched_npi_cte, native_eligible_cte, import_relation_cte, imported_count_ctes)}page_npis AS (
@@ -9018,11 +8955,11 @@ async def list_providers(
          LEFT JOIN mrf.npi AS b ON b.npi = pn.npi
               JOIN LATERAL (
                   SELECT {candidate_projection},
-                         COUNT(*) OVER () AS provider_address_total
+                         {lateral_total_expr} AS provider_address_total
                     FROM {hydration_source}
                    WHERE {" and ".join(hydration_clauses)}
                      AND {provider_npi_sql} = pn.npi
-                   ORDER BY {_primary_address_order_clause("c", address_table_sql)}
+                   ORDER BY {lateral_order_sql}{lateral_limit_sql}
               ) AS g ON TRUE
         )
 
@@ -9054,6 +8991,7 @@ async def list_providers(
             "npi_filter": exact_npi,
             "provider_sex_code": provider_sex_code,
             **npi_params,
+            **tiered_params_by_name,
             **dynamic_code_parameters,
             **taxonomy_parameters_by_name,
             **plan_scope_parameters,
@@ -9061,15 +8999,24 @@ async def list_providers(
         if order_by == "relevance":
             query_parameters_by_name["relevance_q"] = relevance_q
         if phone_candidates_cte and page_import_context is None and native_npis is None:
-            query_parameters_by_name["candidate_limit"] = _provider_list_phone_candidate_limit(
-                limit,
-                start,
-            )
+            query_parameters_by_name["candidate_limit"] = _provider_list_phone_candidate_limit(limit, start)
         query_parameters_by_name = _provider_list_parameters(
             query_parameters_by_name,
             page_import_context,
             native_npis=native_npis,
         )
+
+        def _build_location(row_mapping: Mapping[str, Any]) -> dict[str, Any]:
+            return _build_search_location_from_mapping(
+                row_mapping,
+                address_column_keys=address_column_keys,
+                excluded_columns=PUBLIC_ADDRESS_EXCLUDED_COLUMNS,
+                attribution_columns=PUBLIC_ADDRESS_ATTRIBUTION_COLUMNS,
+                is_unified=is_unified_search,
+                attach_site_key=_attach_public_address_site_key,
+                add_contact_fields=_add_canonical_contact_fields_to_address,
+            )
+
         async with _provider_list_connection(db, page_import_context, request_session, native_npis=native_npis) as conn:
             if resolve_taxonomy_id:
                 taxonomy_rows = await conn.all(
@@ -9080,57 +9027,57 @@ async def list_providers(
                 provider_page_query = provider_page_query.bindparams(
                     bindparam("taxonomy_id", type_=Integer(), literal_execute=True)
                 )
-            rows_iter = await conn.all(
-                provider_page_query,
-                **query_parameters_by_name,
+            rows_iter = await conn.all(provider_page_query, **query_parameters_by_name)
+            provider_total = provider_autocomplete_sql.ingest_search_provider_rows(
+                rows_iter,
+                providers_by_npi,
+                search_row_column_names=search_row_column_names,
+                address_table_sql=address_table_sql,
+                new_provider_fn=_new_provider_from_search_mapping,
+                build_location_fn=_build_location,
+                merge_provider_fn=_merge_search_provider_mapping,
             )
-            for provider_record in rows_iter:
-                # Prefer key-based extraction so schema drift in upstream tables
-                # (for example missing optional array columns) does not break
-                # positional offsets and crash /npi/all.
-                row_mapping = getattr(provider_record, "_mapping", None)
-                if row_mapping is None:
-                    row_mapping = {
-                        column_name: provider_record[index]
-                        for index, column_name in enumerate(search_row_column_names)
-                        if index < len(provider_record)
-                    }
-                if row_mapping is not None:
-                    if provider_total is None and row_mapping.get("_provider_total") is not None:
-                        provider_total = int(row_mapping["_provider_total"])
-                    npi_value = (
-                        row_mapping.get("npi_code")
-                        or row_mapping.get("npi")
-                        or row_mapping.get("npi_1")
-                        or row_mapping.get("npi_2")
-                    )
-                    if npi_value is None:
-                        continue
-
-                    provider_by_field = providers_by_npi.get(npi_value)
-                    if provider_by_field is None:
-                        provider_by_field = _new_provider_from_search_mapping(
-                            row_mapping,
-                            npi_value,
-                            address_table_sql,
-                        )
-
-                    address_candidate = _build_search_location_from_mapping(
-                        row_mapping,
-                        address_column_keys=address_column_keys,
-                        excluded_columns=PUBLIC_ADDRESS_EXCLUDED_COLUMNS,
-                        attribution_columns=PUBLIC_ADDRESS_ATTRIBUTION_COLUMNS,
-                        is_unified=is_unified_search,
-                        attach_site_key=_attach_public_address_site_key,
-                        add_contact_fields=_add_canonical_contact_fields_to_address,
-                    )
-                    _merge_search_provider_mapping(
-                        provider_by_field,
-                        row_mapping,
-                        address_candidate,
-                    )
-                    providers_by_npi[npi_value] = provider_by_field
-                    continue
+        await provider_autocomplete_sql.maybe_append_list_fallbacks(
+            provider_autocomplete_sql.ListFallbackHydration(
+                db,
+                request_session,
+                address_table_sql,
+                provider_npi_sql,
+                search_npi_projection,
+                search_npi_column_names,
+                candidate_projection,
+                hydration_source,
+                tuple(hydration_clauses),
+                lateral_order_sql,
+                search_row_column_names,
+                is_fast_card_mode,
+                _new_provider_from_search_mapping,
+                _build_location,
+                _merge_search_provider_mapping,
+                _provider_list_connection,
+            ),
+            providers_by_npi,
+            filters_by_name=filters_by_name,
+            query_params_by_name=query_parameters_by_name,
+            eligible_address_clauses=eligible_address_clauses,
+            page_window=(start, limit),
+            fallback_flags=(
+                bool(
+                    page_import_context is None
+                    and native_npis is None
+                    and not use_taxonomy_filter
+                    and not phone_candidates_cte
+                    and not name_like_values
+                    and not getattr(network_scope, "is_combined_provider_only", False)
+                ),
+                provider_autocomplete_sql.is_unscoped_exact_npi_query(
+                    filters_by_name,
+                    is_npi_in_q=is_npi_in_q,
+                    is_ordinary_provider_query=is_ordinary_provider_query,
+                    has_explicit_score=bool(score_explicit and min_score),
+                ),
+            ),
+        )
 
         provider_results = list(providers_by_npi.values())
 
@@ -9193,7 +9140,10 @@ async def list_providers(
                 [],
             )
         ]
-        if (
+        if is_fast_card_mode:
+            taxonomy_records = await _fetch_search_taxonomy_records()
+            summary_map = {}
+        elif (
             page_import_context is not None
             or native_npis is not None
             or current_network_address_scope() is not None
@@ -9255,7 +9205,8 @@ async def list_providers(
             )
         active_list_scope = current_network_address_scope()
         can_collapse_sites = (
-            not filters_by_name.get("address_key")
+            not is_fast_card_mode
+            and not filters_by_name.get("address_key")
             and not filters_by_name.get(PUBLIC_ADDRESS_SITE_KEY)
             and not getattr(active_list_scope, "has_provider_only", False)
         )
@@ -9284,7 +9235,7 @@ async def list_providers(
             provider_result["_selected_locations"] = ranked_locations[:NPI_SEARCH_ADDRESS_DEFAULT_LIMIT]
             provider_result["_selected_location_total"] = address_total
 
-        selected_location_keys = collect_list_selected_location_keys(provider_results)
+        selected_location_keys = [] if is_fast_card_mode else collect_list_selected_location_keys(provider_results)
         hydrated_by_location_key: dict[str, dict[str, Any]] = {}
         if is_unified_search and selected_location_keys:
             try:
@@ -9356,7 +9307,7 @@ async def list_providers(
                 locations = merge_hydrated_list_locations(
                     selected_locations,
                     hydrated_by_location_key,
-                    require_complete_alias_hydration=is_unified_search,
+                    require_complete_alias_hydration=is_unified_search and not is_fast_card_mode,
                 )
             except CollapsedAliasHydrationError as exc:
                 raise sanic.exceptions.ServiceUnavailable("provider location hydration is unavailable") from exc
@@ -9450,6 +9401,7 @@ async def list_providers(
                 provider_sex_code,
                 plan_network_ids,
                 name_like_values,
+                active_parsed_q,
                 codes,
                 response_format,
                 procedure_internal_codes,
@@ -9480,20 +9432,33 @@ async def list_providers(
                 else "native batch provider count is required"
             )
     else:
+        can_run_list_fallbacks = bool(active_parsed_q and not name_like_values)
+
+        def _run_page_query():
+            return provider_autocomplete_sql.collect_list_results_with_fallbacks(
+                get_results,
+                start=start,
+                limit=limit,
+                filters_by_name=filters_by_name,
+                can_run_fallbacks=can_run_list_fallbacks,
+            )
+
         if current_network_address_scope() is not None or request_session is not None:
             raw_total = await _count_with_timeout()
-            result_payload = await run_phone_query(lambda: get_results(start, limit, filters_by_name))
+            result_payload = await run_phone_query(_run_page_query)
         else:
             raw_total, result_payload = await gather_reader_calls(
                 db,
                 _count_with_timeout(),
-                run_phone_query(lambda: get_results(start, limit, filters_by_name)),
+                run_phone_query(_run_page_query),
             )
         result_rows, inline_total, summary_map = result_payload
         if inline_total is not None:
             raw_total = inline_total
         elif inline_name_taxonomy_total:
             raw_total = await _count_with_timeout(allow_inline_total=False)
+        if raw_total is not None and raw_total < len(result_rows):
+            raw_total = len(result_rows)
     if is_pharmacy_sitemap_request and not use_sitemap_fast_path:
         result_rows = _project_sitemap_provider_rows(result_rows)
     if include_total and raw_total is not None:
@@ -10067,9 +10032,14 @@ async def get_near_npi(
     if _extract_name_filters(request, args=args):
         raise sanic.exceptions.InvalidUsage("name_like is no longer supported on /npi/near/; use q")
     name_query = str(args.get("q") or "").strip()
-    ilike_clause, name_parameters, name_has_trigram = (
-        _nearby_name_filter_clause("d", name_query, "q") if name_query else ("", {}, True)
-    )
+    parsed_near_q = _parse_provider_query(name_query) if name_query else None
+    near_exact_npi = parsed_near_q.exact_npi if parsed_near_q is not None else None
+    if name_query and near_exact_npi is None:
+        ilike_clause, name_parameters, name_has_trigram = _nearby_name_filter_clause("d", name_query, "q")
+    elif near_exact_npi is not None:
+        ilike_clause, name_parameters, name_has_trigram = "", {"q_npi": near_exact_npi}, True
+    else:
+        ilike_clause, name_parameters, name_has_trigram = "", {}, True
     try:
         exclude_npi = int(args.get("exclude_npi", 0))
         limit = int(args.get("limit", 5))
@@ -10246,6 +10216,8 @@ async def get_near_npi(
             extra_filters.append("1=0")
         if exclude_npi:
             extra_filters.append("a.npi <> :exclude_npi")
+        if near_exact_npi is not None:
+            extra_filters.append("a.npi = :q_npi")
         if plan_network_ids:
             extra_filters.append("a.plans_network_array && (:plan_network_array)")
         if entity_type_code is not None:
@@ -10451,27 +10423,47 @@ async def get_near_npi(
             if imported_statements is not None:
                 return await _fetch_imported_geo_page(db, import_context, request_session, imported_statements)
             target_identities = limit + 1 if is_pagination_requested else limit
-            first_page_search = (
-                bool(nearby_query.search_table_sql)
-                and nearby_query.combined_po_branch is None
-                and not (nearby_query.search_provider_facts and bool(nearby_query.ilike_clause))
-                if initial_cursor is None
-                else False
-            )
-            async with (
-                _provider_list_connection(db, import_context, request_session) as conn,
-                nearest_first_pages(conn, first_page_search),
-            ):
-                return await collect_nearby_page_rows(
-                    conn,
-                    nearby_query,
-                    query_parameters_by_name,
-                    initial_cursor,
-                    target_identities,
-                    {"use_search_page": use_search_page, "legacy_page_clauses": legacy_page_clauses},
-                    _nearby_cursor_filter,
-                    fetch_nearby_batch,
+
+            async def _fetch_page(conn, active_query, active_params):
+                first_page_search = (
+                    bool(active_query.search_table_sql)
+                    and active_query.combined_po_branch is None
+                    and not (active_query.search_provider_facts and bool(active_query.ilike_clause))
+                    if initial_cursor is None
+                    else False
                 )
+                async with nearest_first_pages(conn, first_page_search):
+                    return await collect_nearby_page_rows(
+                        conn,
+                        active_query,
+                        active_params,
+                        initial_cursor,
+                        target_identities,
+                        {"use_search_page": use_search_page, "legacy_page_clauses": legacy_page_clauses},
+                        _nearby_cursor_filter,
+                        fetch_nearby_batch,
+                    )
+
+            return await provider_autocomplete_sql.fetch_nearby_rows_with_fallbacks(
+                provider_autocomplete_sql.NearbyFallbackContext(
+                    database=db,
+                    request_session=request_session,
+                    nearby_query=nearby_query,
+                    query_params_by_name=query_parameters_by_name,
+                    parsed_query=parsed_near_q,
+                    limit=limit,
+                    fetch_page_fn=_fetch_page,
+                    can_run_fallbacks=bool(
+                        parsed_near_q is not None
+                        and near_exact_npi is None
+                        and not cursor_raw
+                        and not is_count_only
+                        and not include_total
+                        and nearby_query.combined_po_branch is None
+                    ),
+                    list_connection_fn=_provider_list_connection,
+                )
+            )
 
         async def fetch_exact_total() -> int:
             """Count exact provider-address matches without the page limit."""
