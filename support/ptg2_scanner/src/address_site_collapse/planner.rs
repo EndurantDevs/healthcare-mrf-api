@@ -226,7 +226,7 @@ fn can_merge_status(target_rank: u8, source_rank: u8) -> bool {
     if target_rank == 2 || source_rank == 2 {
         target_rank == source_rank
     } else {
-        target_rank <= source_rank
+        true
     }
 }
 
@@ -276,8 +276,8 @@ fn is_qualifier_compatible(first: &ParsedRow, second: &ParsedRow) -> bool {
 struct WinnerSortKey<'a> {
     uncalibrated: u8,
     neg_score: i64,
-    status_rank: u8,
     neg_completeness: i64,
+    status_rank: u8,
     hygiene_penalty: i64,
     has_hyphen_tenant: u8,
     is_padded: u8,
@@ -299,8 +299,8 @@ fn winner_sort_key(parsed: &ParsedRow) -> WinnerSortKey<'_> {
     WinnerSortKey {
         uncalibrated: u8::from(!parsed.is_calibrated),
         neg_score: -parsed.calibrated_score.unwrap_or(-1),
-        status_rank: parsed.status_rank,
         neg_completeness: -unit_completeness_tier(parsed.is_bare, &parsed.sig),
+        status_rank: parsed.status_rank,
         hygiene_penalty: parsed.sig.hygiene_penalty,
         has_hyphen_tenant: u8::from(primary_val.contains('-')),
         is_padded: u8::from(is_padded),

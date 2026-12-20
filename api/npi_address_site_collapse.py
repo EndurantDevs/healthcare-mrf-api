@@ -423,8 +423,8 @@ def _winner_sort_key(parsed: _ParsedRow) -> tuple[Any, ...]:
     return (
         0 if parsed.is_calibrated else 1,
         -(parsed.calibrated_score if parsed.calibrated_score is not None else -1),
-        _STATUS_RANK[parsed.status],
         -_unit_completeness_tier(parsed.is_bare, sig),
+        _STATUS_RANK[parsed.status],
         sig.hygiene_penalty,
         0 if "-" not in primary_tenant_val else 1,
         1 if is_padded else 0,
@@ -780,7 +780,7 @@ def _build_pass1_clusters(
 
 
 def _split_status_mixed_alias_clusters(clusters: list[list[_ParsedRow]]) -> list[list[_ParsedRow]]:
-    """Keep active and unknown members separate when the best unit spelling would lose active status."""
+    """Keep incompatible status groups isolated while allowing active/unknown promotion."""
     refined_clusters: list[list[_ParsedRow]] = []
     for cluster in clusters:
         if len(cluster) <= 1:

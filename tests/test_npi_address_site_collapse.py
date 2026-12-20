@@ -274,18 +274,39 @@ def test_collapse_preserves_distinct_calibrated_scores_without_score_loss():
     assert merged_map == {}
 
 
-def test_collapse_never_merges_active_bare_into_inactive_or_unknown_suite():
+def test_collapse_isolates_inactive_and_promotes_active_when_folding_unknown_suite():
     inactive_suite = _row(AK_1A, SITE_1, "600 Cedar Ave", "Suite 100", score=90, status="inactive")
     active_bare = _row(SITE_1, SITE_1, "600 Cedar Ave", "", score=90, status="active")
+    unknown_bare = _row(SITE_1, SITE_1, "600 Cedar Ave", "", score=90, status="unknown")
 
     collapsed, merged_map = collapse_same_site_addresses([inactive_suite, active_bare], npi=NPI_SYNTH)
     assert {office["address_key"] for office in collapsed} == {AK_1A, SITE_1}
     assert merged_map == {}
 
-    unknown_suite = _row(AK_1A, SITE_1, "600 Cedar Ave", "Suite 100", score=90, status="unknown")
-    collapsed_u, merged_u = collapse_same_site_addresses([unknown_suite, active_bare], npi=NPI_SYNTH)
-    assert {office["address_key"] for office in collapsed_u} == {AK_1A, SITE_1}
-    assert merged_u == {}
+    collapsed_inact_u, merged_inact_u = collapse_same_site_addresses([inactive_suite, unknown_bare], npi=NPI_SYNTH)
+    assert {office["address_key"] for office in collapsed_inact_u} == {AK_1A, SITE_1}
+    assert merged_inact_u == {}
+
+    unknown_suite = _row(AK_1A, SITE_1, "600 Cedar Ave # 40", "", score=98, status="unknown")
+    active_bare_98 = _row(SITE_1, SITE_1, "600 Cedar Ave", "", score=98, status="active")
+    collapsed_u, merged_u = collapse_same_site_addresses([active_bare_98, unknown_suite], npi=NPI_SYNTH)
+    assert [office["address_key"] for office in collapsed_u] == [AK_1A]
+    assert collapsed_u[0]["location_status"] == "active"
+    assert merged_u == {(NPI_SYNTH, AK_1A): (AK_1A, SITE_1)}
+
+    unknown_alias = _row(AK_1B, SITE_1, "600 Cedar Ave", "Suite 100", score=90, status="unknown")
+    active_alias = _row(AK_1A, SITE_1, "600 Cedar Ave", "Ste 100", score=90, status="active")
+    collapsed_a, merged_a = collapse_same_site_addresses([unknown_alias, active_alias], npi=NPI_SYNTH)
+    assert [office["address_key"] for office in collapsed_a] == [AK_1A]
+    assert collapsed_a[0]["location_status"] == "active"
+    assert merged_a == {(NPI_SYNTH, AK_1A): (AK_1A, AK_1B)}
+
+    unknown_bare_90 = _row(SITE_1, SITE_1, "600 Cedar Ave", "", score=90, status="unknown")
+    active_placeholder = _row(AK_1A, SITE_1, "600 Cedar Ave", "Suite TBD", score=90, status="active")
+    collapsed_p, merged_p = collapse_same_site_addresses([active_placeholder, unknown_bare_90], npi=NPI_SYNTH)
+    assert [office["address_key"] for office in collapsed_p] == [SITE_1]
+    assert collapsed_p[0]["location_status"] == "active"
+    assert merged_p == {(NPI_SYNTH, SITE_1): (SITE_1, AK_1A)}
 
 
 def test_collapse_penalizes_duplicate_tokens_and_placeholder_units():

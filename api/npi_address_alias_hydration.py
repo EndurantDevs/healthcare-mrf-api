@@ -138,6 +138,10 @@ def _merge_alias_hydrated_evidence(target_by_field: dict[str, Any], alias_row: M
     ):
         target_by_field["lat"] = alias_row["lat"]
         target_by_field["long"] = alias_row["long"]
+    target_status = str(target_by_field.get("location_status") or "").strip().lower()
+    alias_status = str(alias_row.get("location_status") or "").strip().lower()
+    if alias_status == "active" and target_status in ("", "unknown"):
+        target_by_field["location_status"] = "active"
 
 
 def _is_hydrated_key_compatible(selected_address_key: str, hydrated_location: Mapping[str, Any]) -> bool:
@@ -707,10 +711,10 @@ STATUS_RANK = {"active": 0, "unknown": 1, "inactive": 2}
 
 
 def can_merge_status(target_status: str, source_status: str) -> bool:
-    """Allow inactive only with inactive, and never demote an active row into unknown."""
+    """Allow inactive only with inactive; active and unknown merge cleanly because active is promoted."""
     if target_status == "inactive" or source_status == "inactive":
         return target_status == source_status
-    return STATUS_RANK[target_status] <= STATUS_RANK[source_status]
+    return True
 
 
 def can_symmetrically_merge_status(first_status: str, second_status: str) -> bool:

@@ -241,3 +241,54 @@ fn aggregates_row_container_residue_independently_of_variant_order() {
     let plan = plan_same_site_collapse(&[group], true);
     assert_eq!(plan, vec![vec![vec![0], vec![1], vec![2]]]);
 }
+
+#[test]
+fn merges_active_bare_with_unknown_suite_and_keeps_inactive_isolated() {
+    let site = "00000000-0000-0000-0000-000000000001";
+    let ak_suite = "00000000-0000-0000-0000-000000000002";
+
+    let mut unknown_suite = sample_row(0, ak_suite, site, "600 Cedar Ave", "Suite 100", 90);
+    unknown_suite.status_rank = 1;
+    let mut active_bare = sample_row(1, site, site, "600 Cedar Ave", "", 90);
+    active_bare.status_rank = 0;
+
+    let merged_plan = plan_same_site_collapse(
+        &[SiteCollapseGroupInput {
+            visible_rows: vec![unknown_suite, active_bare.clone()],
+            extra_ambiguity_rows: Vec::new(),
+        }],
+        true,
+    );
+    assert_eq!(merged_plan, vec![vec![vec![0, 1]]]);
+
+    let mut inactive_suite = sample_row(0, ak_suite, site, "600 Cedar Ave", "Suite 100", 90);
+    inactive_suite.status_rank = 2;
+    let isolated_plan = plan_same_site_collapse(
+        &[SiteCollapseGroupInput {
+            visible_rows: vec![inactive_suite, active_bare],
+            extra_ambiguity_rows: Vec::new(),
+        }],
+        true,
+    );
+    assert_eq!(isolated_plan, vec![vec![vec![0], vec![1]]]);
+
+    let mut active_ste = sample_row(0, ak_suite, site, "600 Cedar Ave", "Ste 100", 90);
+    active_ste.status_rank = 0;
+    let mut unknown_suite_alias = sample_row(
+        1,
+        "00000000-0000-0000-0000-000000000003",
+        site,
+        "600 Cedar Ave",
+        "Suite 100",
+        90,
+    );
+    unknown_suite_alias.status_rank = 1;
+    let alias_plan = plan_same_site_collapse(
+        &[SiteCollapseGroupInput {
+            visible_rows: vec![unknown_suite_alias, active_ste],
+            extra_ambiguity_rows: Vec::new(),
+        }],
+        true,
+    );
+    assert_eq!(alias_plan, vec![vec![vec![0, 1]]]);
+}
