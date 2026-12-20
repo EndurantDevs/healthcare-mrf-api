@@ -5086,7 +5086,7 @@ paths:
                       maximum: 1000
                     - type: string
                       enum: [all]
-                  default: 5
+                  default: 10
                 address_offset:
                   type: integer
                   minimum: 0
@@ -5276,9 +5276,14 @@ paths:
             default: flat
           description: |
             Select the address response shape. The default flat mode preserves
-            address_list. Premise mode groups only by exact stored premise keys,
-            preserves unit-level members, limits address_limit to 1 through 5,
-            and cannot be combined with address_key or address_site_key.
+            address_list and collapses proven equivalent same-site variants and
+            unambiguous 1:1 bare/floor rows while unioning network memberships
+            and preserving calibrated scores (address_total reflects the
+            collapsed list; address_key and address_site_key selectors remain
+            uncollapsed so folded members stay reachable). Premise mode groups
+            only by exact stored premise keys, preserves unit-level members,
+            limits address_limit to 1 through 10, and cannot be combined with
+            address_key or address_site_key.
         - name: force_address_update
           in: query
           schema:
@@ -5343,9 +5348,10 @@ paths:
           schema:
             type: string
           description: |
-            Flat mode limits address_list rows and accepts all, 0, or -1 for an
-            unbounded response. Premise mode limits groups, defaults to 5, and
-            accepts only integers from 1 through 5.
+            Flat mode limits address_list rows (defaulting to 200 on this
+            endpoint) and accepts all, 0, or -1 for an unbounded response.
+            Premise mode limits groups, defaults to 10, and accepts only
+            integers from 1 through 10.
         - name: address_offset
           in: query
           schema:
@@ -11633,7 +11639,7 @@ components:
       additionalProperties: false
       required: [npi]
       description: Normalized string options. address_limit all or 0 returns all ranked addresses and forbids address_offset.
-        Premise grouping forbids either address UUID and requires a finite address_limit from 1 through 5. Optional
+        Premise grouping forbids either address UUID and requires a finite address_limit from 1 through 10. Optional
         network_generation is a positive canonical int64 decimal string.
       properties:
         min_address_sources: {type: string, pattern: '^(0|[1-9][0-9]{0,9})$', description: Inclusive minimum stored address-source count up to 2147483647.}
@@ -11665,7 +11671,7 @@ components:
           type: string
           enum: [flat, premise]
           default: flat
-        address_limit: {type: string, pattern: '^(all|0|[1-9][0-9]{0,2}|1000)$', default: '5'}
+        address_limit: {type: string, pattern: '^(all|0|[1-9][0-9]{0,2}|1000)$', default: '10'}
         address_offset: {type: string, pattern: '^(0|[1-9][0-9]{0,5}|1000000)$'}
     RegistryManagedNativeString:
       type: string
@@ -12178,8 +12184,8 @@ components:
       additionalProperties: false
       required: [npis]
       description: Between 1 and 100 distinct normalized 10-digit NPIs. Numeric strings are normalized before uniqueness
-        checking. address_limit defaults to 5; 0 or all means all. Premise grouping limits finite addresses to 1 through
-        5. Native query source/evidence flags must agree with these booleans.
+        checking. address_limit defaults to 10; 0 or all means all. Premise grouping limits finite addresses to 1 through
+        10. Native query source/evidence flags must agree with these booleans.
       properties:
         min_address_sources: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
         min_address_score: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
@@ -20314,7 +20320,7 @@ components:
         limit:
           type: integer
           minimum: 1
-          maximum: 5
+          maximum: 10
         offset:
           type: integer
           minimum: 0

@@ -17,7 +17,7 @@ KEY = "11111111-1111-4111-8111-111111111111"
 def test_generic_native_npi_and_default_detail_window_are_preserved(npi):
     query = parse_managed_detail_query({"npi": npi})
     assert query.npi == npi and query.include == ()
-    assert dict(query.native_args) == {"address_limit": "5"}
+    assert dict(query.native_args) == {"address_limit": "10"}
     assert query.selector is None and query.network_generation is None
 
 
@@ -63,11 +63,12 @@ def test_existing_all_locations_alias_is_normalized_without_a_window(limit):
     [
         {"address_grouping": "premise"},
         {"address_grouping": "premise", "address_limit": "1", "address_offset": "1000000"},
+        {"address_grouping": "premise", "address_limit": "10", "address_offset": "0"},
     ],
 )
 def test_premise_defaults_and_bounded_windows_remain_available(options):
     query = parse_managed_detail_query({"npi": NPI} | options)
-    assert dict(query.native_args) == {"address_limit": "5"} | options
+    assert dict(query.native_args) == {"address_limit": "10"} | options
 
 
 @pytest.mark.parametrize(
@@ -77,7 +78,7 @@ def test_premise_defaults_and_bounded_windows_remain_available(options):
         {"address_limit": "0", "address_offset": "1"},
         {"address_grouping": "premise", "address_key": KEY},
         {"address_grouping": "premise", "address_site_key": KEY},
-        {"address_grouping": "premise", "address_limit": "6"},
+        {"address_grouping": "premise", "address_limit": "11"},
         {"address_grouping": "premise", "address_limit": "all"},
         {"address_grouping": "premise", "address_limit": "0"},
     ],

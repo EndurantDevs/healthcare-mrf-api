@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any
 
 from sanic import response
-from sanic.exceptions import Forbidden, InvalidUsage
+from sanic.exceptions import Forbidden, InvalidUsage, ServiceUnavailable
 from sanic.request.parameters import RequestParameters
 from sqlalchemy import String, column, select, text, values
 
@@ -21,6 +22,12 @@ from api.address_score_filter import (
 from api.address_source_filter import filter_address_source_rows, parse_min_address_sources
 from api.endpoint import npi
 from api.endpoint.pagination import parse_pagination
+from api.npi_address_alias_hydration import CollapsedAliasHydrationError
+from api.npi_address_site_collapse import (
+    can_fold_site_specificity,
+    collapse_same_site_addresses,
+    extract_merged_office_address_keys,
+)
 from api.plan_release_read_boundary import PLAN_RELEASE_READ_BOUNDARY_HEADER
 from api.plan_scope_selection import (
     ALL_PLAN_SCOPE_PARAM_NAMES,
@@ -52,11 +59,17 @@ _CONTROL_KEYS = (
 )
 
 
+_BATCH_PRE_SCORE_ADDRESSES: ContextVar[dict[int, list[dict[str, Any]]] | None] = ContextVar(
+    "_BATCH_PRE_SCORE_ADDRESSES", default=None
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _NativeBatchState:
     details: dict
     addresses: dict
     address_members: frozenset = frozenset()
+    pre_score_addresses: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +102,7 @@ def _build_batch_filter_options(
     address_key: str | None = None,
     address_site_key: str | None = None,
 ) -> BatchAddressFilterOptions | None:
-    if not minimum and not min_score:
+    if not minimum and not min_score and not address_key and not address_site_key:
         return None
     score_filter = (
         AddressScoreFilterOptions(min_address_score=min_score, is_explicit=is_score_explicit, is_strict=is_strict_score)
@@ -99,10 +112,43 @@ def _build_batch_filter_options(
     return BatchAddressFilterOptions(
         min_address_sources=minimum,
         source_members=member_npis,
-        address_key=address_key if minimum else None,
-        address_site_key=address_site_key if minimum else None,
+        address_key=address_key,
+        address_site_key=address_site_key,
         score_filter=score_filter,
     )
+
+
+def _apply_optional_batch_selectors(
+    addresses_by_npi: dict[int, list[dict[str, Any]]],
+    address_key: str | None,
+    address_site_key: str | None,
+    *,
+    public_only: bool = False,
+) -> dict[int, list[dict[str, Any]]]:
+    """Narrow batch address candidates when an exact key, site key, or source floor is active."""
+    if not (addresses_by_npi and (address_key or address_site_key or public_only)):
+        return addresses_by_npi
+    return _select_batch_address_rows(addresses_by_npi, address_key, address_site_key, public_only=public_only)
+
+
+def _dedupe_public_batch_addresses_map(
+    npis: Sequence[int],
+    base_addresses_by_npi: Mapping[int, Sequence[dict[str, Any]]],
+    overlay_addresses_by_npi: Mapping[int, Sequence[dict[str, Any]]],
+) -> dict[int, list[dict[str, Any]]]:
+    """Deduplicate public street-level base and overlay addresses per NPI."""
+    include_overlays = npi.current_network_address_scope() is None
+    return {
+        provider_npi: npi._dedupe_addresses_by_key(
+            [
+                address
+                for address in list(base_addresses_by_npi.get(provider_npi, []))
+                + (list(overlay_addresses_by_npi.get(provider_npi, [])) if include_overlays else [])
+                if npi._is_public_street_level_address(address)
+            ]
+        )
+        for provider_npi in npis
+    }
 
 
 async def rank_batch_addresses(
@@ -117,20 +163,23 @@ async def rank_batch_addresses(
     min_address_sources = options.min_address_sources
     source_members = options.source_members
     score_filter = options.score_filter
-    base_addresses_by_npi = await npi._fetch_npi_location_candidates_map(npis, session=session)
-    if min_address_sources:
-        base_addresses_by_npi = _select_batch_address_rows(
-            base_addresses_by_npi, options.address_key, options.address_site_key, public_only=True
-        )
+    base_addresses_by_npi = _apply_optional_batch_selectors(
+        await npi._fetch_npi_location_candidates_map(npis, session=session),
+        options.address_key,
+        options.address_site_key,
+        public_only=bool(min_address_sources),
+    )
     base_addresses_by_npi = npi.filter_address_source_rows(
         base_addresses_by_npi,
         min_address_sources,
         member_npis=source_members if min_address_sources else None,
     )
-    overlay_addresses_by_npi = (
+    overlay_addresses_by_npi = _apply_optional_batch_selectors(
         {}
         if npi.current_network_address_scope() is not None or min_address_sources
-        else await npi._fetch_provider_directory_address_overlay_map(npis, session=session)
+        else await npi._fetch_provider_directory_address_overlay_map(npis, session=session),
+        options.address_key,
+        options.address_site_key,
     )
     await npi._apply_location_statuses(
         [address for provider_npi in npis for address in base_addresses_by_npi.get(provider_npi, [])],
@@ -138,19 +187,12 @@ async def rank_batch_addresses(
         use_request_session=use_request_session,
         fail_closed=fail_closed,
     )
-    deduped_addresses_by_npi: dict[int, list[dict[str, Any]]] = {}
-    for provider_npi in npis:
-        addresses = [
-            address
-            for address in list(base_addresses_by_npi.get(provider_npi, []))
-            + (
-                list(overlay_addresses_by_npi.get(provider_npi, []))
-                if npi.current_network_address_scope() is None
-                else []
-            )
-            if npi._is_public_street_level_address(address)
-        ]
-        deduped_addresses_by_npi[provider_npi] = npi._dedupe_addresses_by_key(addresses)
+    deduped_addresses_by_npi = _dedupe_public_batch_addresses_map(npis, base_addresses_by_npi, overlay_addresses_by_npi)
+    pre_score_sink = _BATCH_PRE_SCORE_ADDRESSES.get()
+    if pre_score_sink is not None:
+        pre_score_sink.update(
+            {identity: list(deduped_rows) for identity, deduped_rows in deduped_addresses_by_npi.items()}
+        )
     if score_filter is not None and score_filter.min_address_score is not None and score_filter.min_address_score > 0:
         deduped_addresses_by_npi = filter_address_score_rows(
             deduped_addresses_by_npi,
@@ -196,10 +238,13 @@ async def hydrate_batch_addresses(
             address_row_identities=selected_identity_list,
             session=session,
         )
-    for provider_npi in npis:
-        selected_addresses_by_npi[provider_npi] = npi._merge_hydrated_location_candidates(
-            selected_addresses_by_npi[provider_npi], hydrated_by_npi.get(provider_npi, [])
-        )
+    try:
+        for provider_npi in npis:
+            selected_addresses_by_npi[provider_npi] = npi._merge_hydrated_location_candidates(
+                selected_addresses_by_npi[provider_npi], hydrated_by_npi.get(provider_npi, [])
+            )
+    except CollapsedAliasHydrationError as exc:
+        raise ServiceUnavailable("collapsed address hydration is unavailable") from exc
     selected_addresses = [address for provider_npi in npis for address in selected_addresses_by_npi[provider_npi]]
     if selected_addresses and (include_sources or include_evidence):
         await npi._attach_selected_address_source_details(
@@ -328,7 +373,7 @@ def _batch_shape_params(batch_params, native_args):
         options_by_field.update(include_sources=True, include_evidence=True)
     if native_args.get("address_grouping", "flat").strip().lower() == npi.ADDRESS_GROUPING_PREMISE:
         if not 1 <= options_by_field["address_limit"] <= npi.NPI_DETAIL_ADDRESS_GROUP_MAX_LIMIT:
-            raise InvalidUsage("premise address_limit must be between 1 and 5")
+            raise InvalidUsage(f"premise address_limit must be between 1 and {npi.NPI_DETAIL_ADDRESS_GROUP_MAX_LIMIT}")
     for name in ("include_sources", "include_evidence"):
         if name in native_args and npi._is_truthy_arg(native_args.get(name), default=False) != batch_params[name]:
             raise InvalidUsage("native batch source options must agree")
@@ -351,9 +396,7 @@ async def read_native_batch(
         )
     state = await _prepare_native_batch(params["npis"], native_args, session, import_context=import_context)
     state = _filter_batch_address_state(state, native_args)
-    requires_selected_address = bool(
-        params.get("min_address_sources") and (native_args.get("address_key") or native_args.get("address_site_key"))
-    )
+    requires_selected_address = bool(native_args.get("address_key") or native_args.get("address_site_key"))
     found_npis = [
         identity
         for identity in params["npis"]
@@ -434,6 +477,19 @@ async def _verified_po_batch_members(npis, details, session, *, has_locator: boo
     return {identity for identity in po_npis if details.get(identity) is not None}
 
 
+async def _rank_batch_capturing_pre_score(
+    npis: Sequence[int], **rank_kwargs_by_name: Any
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, list[dict[str, Any]]]]:
+    """Rank batch addresses while capturing pre-score-filter candidates for site ambiguity checks."""
+    pre_score_by_npi: dict[int, list[dict[str, Any]]] = {}
+    pre_score_token = _BATCH_PRE_SCORE_ADDRESSES.set(pre_score_by_npi)
+    try:
+        ranked_by_npi = await npi._rank_npi_batch_addresses(npis, **rank_kwargs_by_name)
+    finally:
+        _BATCH_PRE_SCORE_ADDRESSES.reset(pre_score_token)
+    return ranked_by_npi, pre_score_by_npi
+
+
 async def _prepare_native_batch(npis, native_args, session, *, import_context=None):
     """Fetch provider identity details and initial ranked addresses for native batch."""
     details = await npi._build_npi_identity_details_map(npis, session=session)
@@ -454,16 +510,16 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
             address_site_key=native_args.get("address_site_key"),
         )
         batch_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
-        ranked = await npi._rank_npi_batch_addresses(
+        ranked, pre_score_by_npi = await _rank_batch_capturing_pre_score(
             npis,
             session=session,
             use_request_session=session is not None,
             fail_closed=has_import_context,
             **batch_kwargs_by_name,
         )
-        return _NativeBatchState(details, ranked, frozenset(member_npis))
+        return _NativeBatchState(details, ranked, frozenset(member_npis), pre_score_by_npi)
     base = await npi._fetch_npi_location_candidates_map(npis, session=session)
-    if minimum:
+    if minimum or native_args.get("address_key") or native_args.get("address_site_key"):
         base = _select_batch_address_rows(base, native_args.get("address_key"), native_args.get("address_site_key"))
     base = filter_address_source_rows(base, minimum, member_npis=member_npis if minimum else None)
     overlays = (
@@ -471,6 +527,10 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
         if npi.current_network_address_scope() is not None or minimum
         else await npi._fetch_provider_directory_address_overlay_map(npis, session=session)
     )
+    if overlays and (native_args.get("address_key") or native_args.get("address_site_key")):
+        overlays = _select_batch_address_rows(
+            overlays, native_args.get("address_key"), native_args.get("address_site_key")
+        )
     await npi._apply_location_statuses(
         [address for identity in npis for address in base.get(identity, ())],
         session=session,
@@ -481,12 +541,13 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
         identity: npi._dedupe_addresses_by_key(list(base.get(identity, ())) + list(overlays.get(identity, ())))
         for identity in npis
     }
+    pre_score_by_npi = {identity: list(deduped_rows) for identity, deduped_rows in deduped_by_npi.items()}
     if min_score:
         deduped_by_npi = filter_address_score_rows(
             deduped_by_npi, min_score, explicit=is_score_explicit, strict=is_strict_score, member_npis=member_npis
         )
     addresses_by_npi = {identity: npi._rank_provider_locations(deduped_by_npi.get(identity, ())) for identity in npis}
-    return _NativeBatchState(details, addresses_by_npi, frozenset(member_npis))
+    return _NativeBatchState(details, addresses_by_npi, frozenset(member_npis), pre_score_by_npi)
 
 
 def _select_batch_address_rows(addresses_by_npi, address_key=None, site_key=None, *, public_only=False):
@@ -537,7 +598,7 @@ def _filter_batch_address_state(state, native_args):
         else frozenset(dropped_score_npis)
     )
     members = state.address_members | pass_members
-    return _NativeBatchState(state.details, filtered, members)
+    return _NativeBatchState(state.details, filtered, members, state.pre_score_addresses or selected)
 
 
 def _batch_eligibility_args(native_args, requested_count):
@@ -598,9 +659,7 @@ async def _batch_eligible_npis(
         found_npis = [identity for identity in found_npis if identity == exact_npi]
     if not found_npis:
         return []
-    local_keys = _CONTROL_KEYS | (
-        {"address_key", "address_site_key"} if parse_min_address_sources(native_args) else set()
-    )
+    local_keys = _CONTROL_KEYS | {"address_key", "address_site_key"}
     remaining_keys = set(native_args) - local_keys - {"npi"}
     if _uses_plan_batch_fast_path(remaining_keys, native_args, import_context, native_scope_preparer, session):
         plan_selector = native_args.get("plan_release_id") or native_args.get("healthporta_plan_id")
@@ -661,10 +720,37 @@ async def _imported_batch_npis(context, found, session):
 
 def _batch_address_selection(npis, state, params, native_args):
     is_premise_grouping = native_args.get("address_grouping", "flat").strip().lower() == npi.ADDRESS_GROUPING_PREMISE
+    scope = npi.current_network_address_scope()
+    can_collapse = (
+        not is_premise_grouping
+        and not native_args.get("address_key")
+        and not native_args.get("address_site_key")
+        and not getattr(scope, "has_provider_only", False)
+    )
+    has_insurance_filter = bool(
+        native_args.get("has_insurance")
+        or native_args.get("plan_network")
+        or native_args.get("healthporta_plan_id")
+        or native_args.get("plan_release_id")
+    )
+    can_fold_specificity = can_fold_site_specificity(
+        scope,
+        min_address_sources=parse_min_address_sources(native_args),
+        has_insurance_filter=has_insurance_filter,
+    )
     groups_by_npi = {}
     addresses_by_npi = {}
+    ranked_by_npi = {}
     for identity in npis:
         ranked = state.addresses[identity]
+        if can_collapse:
+            ranked, _ = collapse_same_site_addresses(
+                ranked,
+                npi=identity,
+                allow_specificity_fold=can_fold_specificity,
+                ambiguity_rows=state.pre_score_addresses.get(identity),
+            )
+        ranked_by_npi[identity] = ranked
         if is_premise_grouping:
             complete = npi._group_provider_locations_by_premise(ranked)
             selected = complete[params["address_offset"] : params["address_offset"] + params["address_limit"]]
@@ -678,13 +764,25 @@ def _batch_address_selection(npis, state, params, native_args):
                 if params["address_limit"]
                 else ranked
             )
-    return addresses_by_npi, groups_by_npi
+    return addresses_by_npi, groups_by_npi, ranked_by_npi
+
+
+def _collect_batch_merged_office_keys(
+    npis: Sequence[int],
+    selected_addresses_by_npi: Mapping[int, Sequence[Mapping[str, Any]]],
+) -> dict[tuple[int, str], tuple[str, ...]]:
+    merged_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
+    for identity in npis:
+        merged_by_office.update(
+            extract_merged_office_address_keys(selected_addresses_by_npi.get(identity, ()), default_npi=identity)
+        )
+    return merged_by_office
 
 
 async def _hydrate_native_batch(npis, state, params, native_args, session, *, witness_rows=None):
     if not npis:
         return []
-    selected, groups = _batch_address_selection(npis, state, params, native_args)
+    selected, groups, ranked_by_npi = _batch_address_selection(npis, state, params, native_args)
     hydrated = await npi._hydrate_npi_batch_addresses(
         npis,
         selected,
@@ -694,6 +792,7 @@ async def _hydrate_native_batch(npis, state, params, native_args, session, *, wi
         include_evidence=params["include_evidence"],
         session=session,
     )
+    merged_keys = _collect_batch_merged_office_keys(npis, hydrated)
     names = await npi._fetch_other_names_map(npis, session=session)
     include_chain = npi._include_chain_provider_enrichment(native_args.get("show"))
     enrichment = await npi._fetch_provider_enrichment_summary_map(npis, include_chain=include_chain, session=session)
@@ -702,7 +801,7 @@ async def _hydrate_native_batch(npis, state, params, native_args, session, *, wi
         provider_item, was_found = npi._npi_batch_provider_result(
             identity,
             state.details.get(identity),
-            state.addresses[identity],
+            ranked_by_npi[identity],
             hydrated[identity],
             names.get(identity, ()),
             enrichment.get(identity),
@@ -726,18 +825,23 @@ async def _hydrate_native_batch(npis, state, params, native_args, session, *, wi
             )
         provider_items.append(provider_item)
     if native_args.get("view") != "card":
-        await _project_batch_provider_metadata(provider_items, params, session)
+        await _project_batch_provider_metadata(provider_items, params, session, merged_keys=merged_keys)
     return provider_items
 
 
-async def _project_batch_provider_metadata(items, params, session):
+async def _project_batch_provider_metadata(items, params, session, *, merged_keys=None):
     """Project successful providers once without changing per-item absence or legacy reads."""
     successful_items = [item for item in items if item["status"] == 200]
+    project_options_by_name: dict[str, Any] = {
+        "session": session,
+        "include_sources": params["include_sources"],
+        "include_evidence": params["include_evidence"],
+    }
+    if merged_keys:
+        project_options_by_name["merged_address_keys_by_office"] = merged_keys
     provider_rows = await npi._project_provider_network_metadata(
         [item["provider"] for item in successful_items],
-        session=session,
-        include_sources=params["include_sources"],
-        include_evidence=params["include_evidence"],
+        **project_options_by_name,
     )
     for item_by_field, provider_by_field in zip(successful_items, provider_rows, strict=True):
         item_by_field["provider"] = provider_by_field
@@ -852,6 +956,29 @@ def normalize_native_batch_request(raw_body: Any) -> dict[str, Any]:
     }
 
 
+def _collapse_batch_ranked_map(
+    npis: Sequence[int],
+    ranked_addresses_by_npi: dict[int, list[dict[str, Any]]],
+    *,
+    min_address_sources: int = 0,
+    pre_score_by_npi: Mapping[int, Sequence[dict[str, Any]]] | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Collapse flat batch addresses per site unless provider-only scope requires raw offices."""
+    scope = npi.current_network_address_scope()
+    if getattr(scope, "has_provider_only", False):
+        return ranked_addresses_by_npi
+    can_fold_specificity = can_fold_site_specificity(scope, min_address_sources=min_address_sources)
+    return {
+        identity: collapse_same_site_addresses(
+            ranked_addresses_by_npi[identity],
+            npi=identity,
+            allow_specificity_fold=can_fold_specificity,
+            ambiguity_rows=pre_score_by_npi.get(identity) if pre_score_by_npi else None,
+        )[0]
+        for identity in npis
+    }
+
+
 async def build_native_batch_payload(
     batch_params: Mapping[str, Any],
     *,
@@ -862,15 +989,17 @@ async def build_native_batch_payload(
     minimum = batch_params.get("min_address_sources", 0)
     min_score, is_score_explicit = parse_min_address_score_with_flag(batch_params)
     is_strict_score = bool(batch_params.get("strict_address_score", False))
-    member_npis: set[int] = set()
     detail_by_npi = await npi._build_npi_identity_details_map(npis, session=session)
-    member_npis.update(await _verified_po_batch_members(npis, detail_by_npi, session))
+    member_npis = set(await _verified_po_batch_members(npis, detail_by_npi, session))
     filter_options = _build_batch_filter_options(
         minimum, min_score, member_npis, is_score_explicit=is_score_explicit, is_strict_score=is_strict_score
     )
     rank_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
-    ranked_addresses_by_npi = await npi._rank_npi_batch_addresses(
+    ranked_raw_by_npi, pre_score_by_npi = await _rank_batch_capturing_pre_score(
         npis, session=session, use_request_session=session is not None, **rank_kwargs_by_name
+    )
+    ranked_addresses_by_npi = _collapse_batch_ranked_map(
+        npis, ranked_raw_by_npi, min_address_sources=minimum, pre_score_by_npi=pre_score_by_npi
     )
     selected_addresses_by_npi = await npi._hydrate_npi_batch_addresses(
         npis,
@@ -881,6 +1010,7 @@ async def build_native_batch_payload(
         include_evidence=bool(batch_params["include_evidence"]),
         session=session,
     )
+    merged_keys = _collect_batch_merged_office_keys(npis, selected_addresses_by_npi)
     other_names_by_npi = await npi._fetch_other_names_map(npis, session=session)
     enrichment_by_npi = await npi._fetch_provider_enrichment_summary_map(npis, session=session)
     response_items: list[dict[str, Any]] = []
@@ -898,15 +1028,10 @@ async def build_native_batch_payload(
         )
         response_items.append(provider_result_map)
         found_count += int(was_found)
-    await _project_batch_provider_metadata(response_items, batch_params, session)
+    await _project_batch_provider_metadata(response_items, batch_params, session, merged_keys=merged_keys)
     if minimum:
         response_items = npi._without_uncounted_postal_addresses(response_items)
-    return {
-        "items": response_items,
-        "requested": len(npis),
-        "found": found_count,
-        "not_found": len(npis) - found_count,
-    }
+    return {"items": response_items, "requested": len(npis), "found": found_count, "not_found": len(npis) - found_count}
 
 
 def _strip_batch_body_selectors(raw_body: Any) -> Any:

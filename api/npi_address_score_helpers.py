@@ -20,6 +20,23 @@ from api.address_score_filter import (
     parse_min_address_score_with_flag,
 )
 from api.address_source_filter import parse_min_address_sources
+from api.npi_address_alias_hydration import (
+    ALIAS_IDENTITY_TARGETS_FIELD,
+    ALIAS_ROW_IDENTITIES_FIELD,
+    DEDUPED_LINE_VARIANTS_FIELD,
+    MERGED_ADDRESS_KEYS_FIELD,
+    PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY,
+    CollapsedAliasHydrationError,
+    _is_alias_row_compatible,
+    _is_hydrated_key_compatible,
+    _json_merge_identity_marker,
+    _merge_alias_hydrated_evidence,
+    _merge_unique_list_values,
+    _preserve_collapsed_counts,
+    merge_collapsed_alias_hydrations,
+    record_deduped_line_variants,
+    verify_list_hydrated_rows,
+)
 from process.address_corroboration_scoring import confidence_tier_for_score
 
 _NPI_LOGGER = logging.getLogger("api.endpoint.npi")
@@ -27,7 +44,6 @@ _NPI_LOGGER = logging.getLogger("api.endpoint.npi")
 PUBLIC_ADDRESS_SITE_KEY = "address_site_key"
 PUBLIC_ADDRESS_SCORE_KEY = "address_score"
 PUBLIC_ADDRESS_SCORE_TIER_KEY = "address_score_tier"
-PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY = "provider_directory_sources"
 UHC_PROVIDER_FILE_ADDRESS_STATUS = "payer_directory_candidate"
 
 _INTEGER_SCORE_FIELDS = (
@@ -175,34 +191,6 @@ def _address_type_rank(address: Mapping[str, Any]) -> int:
         "secondary": 3,
         "mail": 4,
     }.get(str(address.get("type") or "").strip().lower(), 9)
-
-
-def _json_merge_identity_marker(raw_value: Any) -> str:
-    if type(raw_value) is str:
-        return json.encoder.encode_basestring_ascii(raw_value)
-    if type(raw_value) is bool:
-        return "true" if raw_value else "false"
-    if type(raw_value) is int:
-        return str(raw_value)
-    return json.dumps(raw_value, sort_keys=True, default=str)
-
-
-def _merge_unique_list_values(first: Any, second: Any) -> list[Any]:
-    merged_values: list[Any] = []
-    seen_markers: set[str] = set()
-    for raw_group in (first, second):
-        if raw_group is None:
-            continue
-        candidates = raw_group if isinstance(raw_group, list) else [raw_group]
-        for entry in candidates:
-            if entry in (None, ""):
-                continue
-            marker = _json_merge_identity_marker(entry)
-            if marker in seen_markers:
-                continue
-            seen_markers.add(marker)
-            merged_values.append(entry)
-    return merged_values
 
 
 def _merge_address_lists(base: dict[str, Any], duplicate: Mapping[str, Any]) -> None:
@@ -367,6 +355,7 @@ def _merge_address_score_fields(base: dict[str, Any], duplicate: Mapping[str, An
 
 def _merge_duplicate_address(base: dict[str, Any], duplicate: Mapping[str, Any]) -> None:
     """Merge corroborating rows without crossing canonical location identities."""
+    record_deduped_line_variants(base, duplicate)
     _merge_address_lists(base, duplicate)
     _fill_address_scalars(base, duplicate)
     if duplicate.get("address_status") == UHC_PROVIDER_FILE_ADDRESS_STATUS:
@@ -1095,12 +1084,15 @@ def _group_npi_location_candidates(
 def _selected_base_identity_list(
     selected_locations: Sequence[Mapping[str, Any]],
 ) -> list[str]:
-    """Return stable base-row identities for a selected location page."""
+    """Return stable base and alias row identities for a selected location page."""
     return sorted(
         {
             str(identity_value)
             for location_map in selected_locations
-            for identity_value in (location_map.get("_base_row_identities") or [])
+            for identity_value in (
+                list(location_map.get("_base_row_identities") or [])
+                + list(location_map.get(ALIAS_ROW_IDENTITIES_FIELD) or [])
+            )
             if identity_value not in (None, "")
         }
     )
@@ -1120,24 +1112,41 @@ def _merge_hydrated_location_candidates(
     merged_locations: list[dict[str, Any]] = []
     for selected_location in selected_locations:
         merged_location_map = dict(selected_location)
+        selected_address_key = _normalized_address_identity(selected_location.get("address_key"))
         identity_list = sorted(
             str(identity_value)
             for identity_value in (selected_location.get("_base_row_identities") or [])
             if identity_value not in (None, "")
         )
+        has_collapsed_aliases = bool(
+            selected_location.get(ALIAS_ROW_IDENTITIES_FIELD)
+            or len(selected_location.get("_merged_address_keys") or ()) > 1
+        )
+        raw_winner_npi = selected_location.get("npi")
+        if raw_winner_npi is None:
+            raw_winner_npi = selected_location.get("inferred_npi")
+        winner_target = (int(raw_winner_npi) if raw_winner_npi not in (None, "") else None, selected_address_key)
+        compatible_hydrated_rows: list[Mapping[str, Any]] = []
         for identity_value in identity_list:
             hydrated_location = hydrated_by_identity.get(identity_value)
-            if hydrated_location is not None:
+            if has_collapsed_aliases and (
+                hydrated_location is None or not _is_alias_row_compatible(hydrated_location, winner_target)
+            ):
+                raise CollapsedAliasHydrationError(f"missing or incompatible winner hydration row: {identity_value}")
+            if hydrated_location is not None and _is_hydrated_key_compatible(selected_address_key, hydrated_location):
                 _merge_duplicate_address(merged_location_map, hydrated_location)
-        primary_identity = _base_address_row_identity(selected_location)
-        if not primary_identity and len(identity_list) == 1:
-            primary_identity = identity_list[0]
+                compatible_hydrated_rows.append(hydrated_location)
+        if has_collapsed_aliases:
+            _preserve_collapsed_counts(merged_location_map, selected_location, compatible_hydrated_rows)
+        primary_identity = _base_address_row_identity(selected_location) or (
+            identity_list[0] if len(identity_list) == 1 else ""
+        )
         primary_hydrated_location = hydrated_by_identity.get(primary_identity)
-        if primary_hydrated_location is not None:
-            _fill_hydrated_identity_scalars(
-                merged_location_map,
-                primary_hydrated_location,
-            )
+        if primary_hydrated_location is not None and _is_hydrated_key_compatible(
+            selected_address_key, primary_hydrated_location
+        ):
+            _fill_hydrated_identity_scalars(merged_location_map, primary_hydrated_location)
+        merge_collapsed_alias_hydrations(merged_location_map, selected_location, hydrated_by_identity)
         merged_locations.append(merged_location_map)
     return merged_locations
 
@@ -1155,6 +1164,9 @@ def _strip_public_address_debug_fields(
     for key in excluded_columns:
         address.pop(key, None)
     address.pop("_base_row_identities", None)
+    address.pop(ALIAS_ROW_IDENTITIES_FIELD, None)
+    address.pop(ALIAS_IDENTITY_TARGETS_FIELD, None)
+    address.pop(DEDUPED_LINE_VARIANTS_FIELD, None)
     if not (include_sources or include_evidence):
         for key in source_debug_only_columns:
             address.pop(key, None)
@@ -1425,3 +1437,41 @@ def _project_sitemap_provider_rows(rows: Sequence[Any]) -> list[dict[str, Any]]:
             }
         )
     return projected_rows
+
+
+def merge_hydrated_list_locations(
+    selected_locations: Sequence[dict[str, Any]],
+    hydrated_by_location_key: Mapping[str, dict[str, Any]],
+    *,
+    require_complete_alias_hydration: bool = True,
+) -> list[dict[str, Any]]:
+    """Merge same-key hydrated rows and fail-closed verified alias evidence into selected list locations."""
+    locations: list[dict[str, Any]] = []
+    for selected_location in selected_locations:
+        has_collapsed_aliases = bool(
+            selected_location.get(ALIAS_ROW_IDENTITIES_FIELD)
+            or len(selected_location.get(MERGED_ADDRESS_KEYS_FIELD) or ()) > 1
+        )
+        hydrated_locations, hydrated_alias_rows = verify_list_hydrated_rows(
+            selected_location,
+            hydrated_by_location_key,
+            has_collapsed_aliases=has_collapsed_aliases,
+            require_complete_alias_hydration=require_complete_alias_hydration,
+        )
+        if not hydrated_locations and not hydrated_alias_rows:
+            locations.append(selected_location)
+            continue
+        merged_location_map = dict(selected_location)
+        selected_address_key = _normalized_address_identity(selected_location.get("address_key"))
+        compatible_hydrated_rows: list[Mapping[str, Any]] = []
+        for hydrated_location in hydrated_locations:
+            if _is_hydrated_key_compatible(selected_address_key, hydrated_location):
+                _merge_duplicate_address(merged_location_map, hydrated_location)
+                compatible_hydrated_rows.append(hydrated_location)
+        if has_collapsed_aliases:
+            _preserve_collapsed_counts(merged_location_map, selected_location, compatible_hydrated_rows)
+        for alias_location in hydrated_alias_rows:
+            _merge_alias_hydrated_evidence(merged_location_map, alias_location)
+        merged_location_map["location_status"] = selected_location.get("location_status", "unknown")
+        locations.append(merged_location_map)
+    return locations

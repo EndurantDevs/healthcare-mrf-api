@@ -139,7 +139,7 @@ async def test_default_snapshot_preserves_known_zero_office_identity(detail_boun
     assert len(boundary.state.snapshots) == 1 and not boundary.state.active
     request, npi, args, scope = boundary.state.seen[0]
     assert request is boundary.request and npi == NPI
-    assert args == {"address_limit": "5", "sync_geocode": "false", "lookup_stored_geocode": "false"}
+    assert args == {"address_limit": "10", "sync_geocode": "false", "lookup_stored_geocode": "false"}
     assert scope.network_ids is None and scope.excluded_network_ids == (7,) and scope.access_scope_sha256 == DIGEST
     assert dict(boundary.request.args) == original_args_by_name
     assert current_network_address_scope() is None

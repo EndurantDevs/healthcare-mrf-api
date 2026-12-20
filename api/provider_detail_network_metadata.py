@@ -16,6 +16,11 @@ from api.network_address_scope import (
     scoped_address_parameters,
     scoped_address_relation_sql,
 )
+from api.npi_address_site_collapse import (
+    bind_merged_office_address_keys,
+    current_merged_office_address_keys,
+    rollup_merged_office_memberships,
+)
 from db.registry_schema import registry_schema
 from process.network_address_projection import _identifier
 from process.network_serving_read import PinnedNetworkServingManifest
@@ -292,11 +297,14 @@ async def _read_memberships(session, manifest, copies_by_office, scope, include_
     return memberships_by_office
 
 
-async def _verify_selected_po_metadata(session, scope, provider_rows, memberships_by_office):
-    """Fail closed if any unmatched selected office or addressless PO provider lacks verified PO provenance."""
+async def _verify_selected_po_metadata(
+    session, scope, provider_rows, memberships_by_office, *, active_merged_by_office=None
+):
+    """Fail closed if any unmatched selected office (including collapsed aliases) or addressless PO provider lacks verified PO provenance."""
     unmatched_offices: list[tuple[int, str, str | None]] = []
     zero_address_npis: list[int] = []
     is_selected = True
+    merged_lookup = active_merged_by_office or {}
     for provider_by_field in provider_rows:
         provider_npi = provider_by_field["npi"]
         addresses = _addresses(provider_by_field)
@@ -305,11 +313,15 @@ async def _verify_selected_po_metadata(session, scope, provider_rows, membership
             continue
         for address in addresses:
             address_key = _address_key(address, selected=is_selected)
-            if address_key is None or memberships_by_office.get((provider_npi, address_key)):
+            if address_key is None:
                 continue
+            member_keys = merged_lookup.get((provider_npi, address_key), (address_key,))
             raw_loc = address.get("location_key")
             loc_key = raw_loc.strip() if isinstance(raw_loc, str) and raw_loc.strip() else None
-            unmatched_offices.append((provider_npi, address_key, loc_key))
+            for member_key in member_keys:
+                if memberships_by_office.get((provider_npi, member_key)):
+                    continue
+                unmatched_offices.append((provider_npi, member_key, loc_key if member_key == address_key else None))
     if unmatched_offices:
         if not getattr(scope, "has_provider_only", False):
             raise _unavailable()
@@ -324,7 +336,79 @@ async def _verify_selected_po_metadata(session, scope, provider_rows, membership
             raise _unavailable()
 
 
-async def project_managed_collection_metadata(session, manifest, provider_rows, *, include_sources, include_evidence):
+def _expanded_office_keys(copies_by_office, merged_by_office):
+    if not merged_by_office:
+        if len(copies_by_office) > MAX_MEMBERSHIP_FACTS:
+            raise RegistryNetworkCatalogError("registry_network_catalog_response_bounds")
+        return copies_by_office, {}
+    expanded_copies_by_office = {}
+    active_merged_by_office = {}
+    for office_key, copies in copies_by_office.items():
+        provider_npi, winner_key = office_key
+        expanded_copies_by_office[office_key] = copies
+        raw_merged_keys = merged_by_office.get(office_key)
+        if raw_merged_keys and len(raw_merged_keys) > 1:
+            validated_keys = tuple(
+                dict.fromkeys(
+                    [winner_key]
+                    + [_address_key({"address_key": alias_key}, selected=True) for alias_key in raw_merged_keys]
+                )
+            )
+            if len(validated_keys) > 1:
+                active_merged_by_office[office_key] = validated_keys
+                for alias_key in validated_keys[1:]:
+                    expanded_copies_by_office[(provider_npi, alias_key)] = expanded_copies_by_office.get(
+                        (provider_npi, alias_key), 1
+                    )
+        if len(expanded_copies_by_office) > MAX_MEMBERSHIP_FACTS:
+            raise RegistryNetworkCatalogError("registry_network_catalog_response_bounds")
+    return expanded_copies_by_office, active_merged_by_office
+
+
+async def _read_projected_memberships(
+    session,
+    manifest,
+    provider_rows,
+    copies_by_office,
+    scope,
+    *,
+    include_evidence,
+    merged_address_keys_by_office,
+):
+    merged_by_office = (
+        merged_address_keys_by_office
+        if merged_address_keys_by_office is not None
+        else current_merged_office_address_keys()
+    )
+    if getattr(scope, "is_pure_provider_only", False):
+        if scope.network_ids is not None and scope.legacy_checksums is None:
+            _, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office)
+            await _verify_selected_po_metadata(
+                session, scope, provider_rows, {}, active_merged_by_office=active_merged_by_office
+            )
+        return {}
+    query_copies_by_office, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office)
+    raw_memberships = await _read_memberships(session, manifest, query_copies_by_office, scope, include_evidence)
+    if scope.network_ids is not None and scope.legacy_checksums is None:
+        await _verify_selected_po_metadata(
+            session, scope, provider_rows, raw_memberships, active_merged_by_office=active_merged_by_office
+        )
+    if not active_merged_by_office:
+        return raw_memberships
+    return rollup_merged_office_memberships(
+        raw_memberships, copies_by_office, active_merged_by_office, include_evidence=include_evidence
+    )
+
+
+async def project_managed_collection_metadata(
+    session,
+    manifest,
+    provider_rows,
+    *,
+    include_sources,
+    include_evidence,
+    merged_address_keys_by_office=None,
+):
     """Use the caller's verified snapshot and row scope; never infer by address alone."""
     scope = current_network_address_scope()
     if (
@@ -339,12 +423,15 @@ async def project_managed_collection_metadata(session, manifest, provider_rows, 
     ):
         raise _unavailable()
     copies_by_office, address_count = _office_copies(provider_rows, scope)
-    if getattr(scope, "is_pure_provider_only", False):
-        memberships_by_office = {}
-    else:
-        memberships_by_office = await _read_memberships(session, manifest, copies_by_office, scope, include_evidence)
-    if scope.network_ids is not None and scope.legacy_checksums is None:
-        await _verify_selected_po_metadata(session, scope, provider_rows, memberships_by_office)
+    memberships_by_office = await _read_projected_memberships(
+        session,
+        manifest,
+        provider_rows,
+        copies_by_office,
+        scope,
+        include_evidence=include_evidence,
+        merged_address_keys_by_office=merged_address_keys_by_office,
+    )
     membership_count = 0
     metadata_bytes = 2 + 4 * address_count
     for office_key, copies in copies_by_office.items():
@@ -372,7 +459,14 @@ async def project_managed_collection_metadata(session, manifest, provider_rows, 
 
 
 async def project_managed_detail_metadata(
-    session, manifest, npi, detail_by_field, *, include_sources, include_evidence
+    session,
+    manifest,
+    npi,
+    detail_by_field,
+    *,
+    include_sources,
+    include_evidence,
+    merged_address_keys_by_office=None,
 ):
     """Keep the detail contract while sharing the collection's exact office projection."""
     if (
@@ -385,19 +479,36 @@ async def project_managed_detail_metadata(
         raise _unavailable()
     return (
         await project_managed_collection_metadata(
-            session, manifest, [detail_by_field], include_sources=include_sources, include_evidence=include_evidence
+            session,
+            manifest,
+            [detail_by_field],
+            include_sources=include_sources,
+            include_evidence=include_evidence,
+            merged_address_keys_by_office=merged_address_keys_by_office,
         )
     )[0]
 
 
-async def project_provider_network_metadata(provider_rows, *, session, include_sources=False, include_evidence=False):
+async def project_provider_network_metadata(
+    provider_rows,
+    *,
+    session,
+    include_sources=False,
+    include_evidence=False,
+    merged_address_keys_by_office=None,
+):
     """Replace managed associations once for the complete returned page."""
     scope = current_network_address_scope()
     if scope is None or scope.access_scope_sha256 is None:
         return provider_rows
     try:
         return await project_managed_collection_metadata(
-            session, scope.manifest, provider_rows, include_sources=include_sources, include_evidence=include_evidence
+            session,
+            scope.manifest,
+            provider_rows,
+            include_sources=include_sources,
+            include_evidence=include_evidence,
+            merged_address_keys_by_office=merged_address_keys_by_office,
         )
     except RegistryNetworkCatalogError as error:
         from sanic.exceptions import ServiceUnavailable
@@ -457,40 +568,41 @@ async def _project_direct_detail_response(request, npi, session):
 
     from api.endpoint import npi as provider
 
-    http_response = await provider.read_npi_detail(request, npi)
-    scope = current_network_address_scope()
-    if scope is None or scope.access_scope_sha256 is None or http_response.status >= 400:
+    with bind_merged_office_address_keys():
+        http_response = await provider.read_npi_detail(request, npi)
+        scope = current_network_address_scope()
+        if scope is None or scope.access_scope_sha256 is None or http_response.status >= 400:
+            return http_response
+        try:
+            detail_by_field = _closed_json(http_response.body, MAX_METADATA_BYTES)
+            if (
+                type(detail_by_field) is not dict
+                or type(detail_by_field.get("npi")) is not int
+                or detail_by_field["npi"] != int(npi)
+            ):
+                raise _unavailable()
+            is_debug_enabled = provider._is_truthy_arg(request.args.get("debug"), default=False)
+            projected_rows = await project_provider_network_metadata(
+                [detail_by_field],
+                session=session,
+                include_sources=is_debug_enabled
+                or provider._is_truthy_arg(request.args.get("include_sources"), default=False),
+                include_evidence=is_debug_enabled
+                or provider._is_truthy_arg(request.args.get("include_evidence"), default=False),
+            )
+            response_body = json.dumps(
+                projected_rows[0], ensure_ascii=False, allow_nan=False, default=str, separators=(",", ":")
+            ).encode("utf-8")
+            if len(response_body) > MAX_METADATA_BYTES:
+                raise _unavailable()
+        except (ValueError, TypeError, UnicodeError) as error:
+            raise ServiceUnavailable(
+                "Canonical network data is unavailable.", headers={"Cache-Control": "private, no-store"}
+            ) from error
+        http_response.body = response_body
+        if "Content-Length" in http_response.headers:
+            http_response.headers["Content-Length"] = str(len(response_body))
         return http_response
-    try:
-        detail_by_field = _closed_json(http_response.body, MAX_METADATA_BYTES)
-        if (
-            type(detail_by_field) is not dict
-            or type(detail_by_field.get("npi")) is not int
-            or detail_by_field["npi"] != int(npi)
-        ):
-            raise _unavailable()
-        is_debug_enabled = provider._is_truthy_arg(request.args.get("debug"), default=False)
-        projected_rows = await project_provider_network_metadata(
-            [detail_by_field],
-            session=session,
-            include_sources=is_debug_enabled
-            or provider._is_truthy_arg(request.args.get("include_sources"), default=False),
-            include_evidence=is_debug_enabled
-            or provider._is_truthy_arg(request.args.get("include_evidence"), default=False),
-        )
-        response_body = json.dumps(
-            projected_rows[0], ensure_ascii=False, allow_nan=False, default=str, separators=(",", ":")
-        ).encode("utf-8")
-        if len(response_body) > MAX_METADATA_BYTES:
-            raise _unavailable()
-    except (ValueError, TypeError, UnicodeError) as error:
-        raise ServiceUnavailable(
-            "Canonical network data is unavailable.", headers={"Cache-Control": "private, no-store"}
-        ) from error
-    http_response.body = response_body
-    if "Content-Length" in http_response.headers:
-        http_response.headers["Content-Length"] = str(len(response_body))
-    return http_response
 
 
 async def attach_provider_source_details(addresses, *, include_sources, include_role_evidence=False, session=None):

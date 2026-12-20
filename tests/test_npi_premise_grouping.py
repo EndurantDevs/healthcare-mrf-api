@@ -2,18 +2,19 @@
 
 """Exact premise-grouping contracts for provider detail addresses."""
 
-from copy import deepcopy
 import json
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-
-from tests.provider_profile_snapshot_test_support import stub_provider_profile_snapshot as stub_provider_profile_snapshot
 import sanic.exceptions
 import yaml
 
 from api.endpoint import npi as npi_module
+from tests.provider_profile_snapshot_test_support import (
+    stub_provider_profile_snapshot as stub_provider_profile_snapshot,
+)
 from tests.test_npi_location_paging import (
     ADDRESS_A,
     ADDRESS_B,
@@ -24,7 +25,6 @@ from tests.test_npi_location_paging import (
     _install_route_mocks,
     _overlay_payload,
 )
-
 
 SITE_B = "10000000-0000-0000-0000-000000000002"
 
@@ -212,9 +212,7 @@ async def test_flat_site_continuation_returns_members_after_group_preview(monkey
     operation_response = await npi_module.get_npi(request, "1234567890")
     response_map = json.loads(operation_response.body)
 
-    assert [member["address_key"] for member in response_map["address_list"]] == [
-        member_rows[5]["address_key"]
-    ]
+    assert [member["address_key"] for member in response_map["address_list"]] == [member_rows[5]["address_key"]]
     assert response_map["address_pagination"] == {
         "limit": 5,
         "offset": 5,
@@ -264,9 +262,9 @@ async def test_premise_group_pagination_is_truthful_at_and_beyond_end(monkeypatc
     ("parameter_map", "message"),
     [
         ({"address_grouping": "fuzzy"}, "address_grouping"),
-        ({"address_grouping": "premise", "address_limit": "all"}, "between 1 and 5"),
-        ({"address_grouping": "premise", "address_limit": "0"}, "between 1 and 5"),
-        ({"address_grouping": "premise", "address_limit": "6"}, "between 1 and 5"),
+        ({"address_grouping": "premise", "address_limit": "all"}, "between 1 and 10"),
+        ({"address_grouping": "premise", "address_limit": "0"}, "between 1 and 10"),
+        ({"address_grouping": "premise", "address_limit": "11"}, "between 1 and 10"),
         ({"address_grouping": "premise", "address_key": ADDRESS_A}, "not supported"),
         ({"address_grouping": "premise", "address_site_key": SITE_A}, "not supported"),
     ],
@@ -291,20 +289,14 @@ async def test_flat_site_filter_selects_members_without_changing_shape(monkeypat
     operation_response = await npi_module.get_npi(request, "1234567890")
     response_map = json.loads(operation_response.body)
 
-    assert [member["address_key"] for member in response_map["address_list"]] == [
-        ADDRESS_A
-    ]
+    assert [member["address_key"] for member in response_map["address_list"]] == [ADDRESS_A]
     assert "address_groups" not in response_map
     assert route_calls["candidates"][0]["address_site_key"] == SITE_A
 
 
 def test_overlay_query_uses_only_materialized_premise_key():
-    current_sql = npi_module._provider_directory_overlay_query_sql(
-        {"lat", "long", "premise_key"}
-    )
-    compatibility_sql = npi_module._provider_directory_overlay_query_sql(
-        {"lat", "long"}
-    )
+    current_sql = npi_module._provider_directory_overlay_query_sql({"lat", "long", "premise_key"})
+    compatibility_sql = npi_module._provider_directory_overlay_query_sql({"lat", "long"})
 
     assert "overlay.premise_key = CAST(:address_site_key AS uuid)" in current_sql
     assert "premise_key," in current_sql
@@ -316,9 +308,7 @@ def test_overlay_query_uses_only_materialized_premise_key():
 def test_backend_openapi_documents_premise_grouping_and_continuation():
     document = yaml.safe_load(Path("doc/openapi.yaml").read_text(encoding="utf-8"))
     operation = document["paths"]["/npi/id/{npi}"]["get"]
-    parameter_by_name = {
-        parameter["name"]: parameter for parameter in operation["parameters"]
-    }
+    parameter_by_name = {parameter["name"]: parameter for parameter in operation["parameters"]}
     grouping_parameter = parameter_by_name["address_grouping"]
     site_parameter = parameter_by_name["address_site_key"]
 
@@ -332,7 +322,7 @@ def test_backend_openapi_documents_premise_grouping_and_continuation():
     pagination = group_schema["properties"]["member_pagination"]
     assert "flat mode" in pagination["description"]
     assert "next_offset" in pagination["description"]
-    assert schemas["NpiAddressGroupPagination"]["properties"]["limit"]["maximum"] == 5
+    assert schemas["NpiAddressGroupPagination"]["properties"]["limit"]["maximum"] == 10
 
 
 def test_detail_cache_key_separates_flat_site_and_premise_windows():
@@ -345,9 +335,7 @@ def test_detail_cache_key_separates_flat_site_and_premise_windows():
         "lookup_stored_geocode": False,
     }
 
-    flat_key = npi_module._npi_detail_cache_key(
-        npi_module._NpiDetailCacheIdentity(**cache_key_option_map)
-    )
+    flat_key = npi_module._npi_detail_cache_key(npi_module._NpiDetailCacheIdentity(**cache_key_option_map))
     site_key = npi_module._npi_detail_cache_key(
         npi_module._NpiDetailCacheIdentity(
             **cache_key_option_map,

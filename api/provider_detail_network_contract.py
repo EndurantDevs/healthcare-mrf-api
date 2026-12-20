@@ -70,7 +70,7 @@ def _native_args(document):
     grouping = args_by_name.get("address_grouping", "flat")
     if type(grouping) is not str or grouping not in {"flat", "premise"}:
         raise ValueError("managed_detail_query_invalid")
-    limit = args_by_name.get("address_limit", "5")
+    limit = args_by_name.get("address_limit", "10")
     if type(limit) is not str:
         raise ValueError("managed_detail_query_invalid")
     if limit != "all":
@@ -83,7 +83,7 @@ def _native_args(document):
         if limit == "all":
             raise ValueError("managed_detail_query_invalid")
     if grouping == "premise" and (
-        any(name in args_by_name for name in _UUID_FIELDS) or limit == "all" or int(limit) > 5
+        any(name in args_by_name for name in _UUID_FIELDS) or limit == "all" or int(limit) > 10
     ):
         raise ValueError("managed_detail_query_invalid")
     return tuple(sorted(args_by_name.items()))

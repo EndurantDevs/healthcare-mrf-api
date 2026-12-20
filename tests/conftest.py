@@ -42,15 +42,20 @@ def skip_cms_directory_profile_read(monkeypatch):
 @pytest.fixture(autouse=True)
 def clear_npi_detail_response_cache():
     # Unrelated tests should not load the endpoint just to clear an empty cache.
+    def _clear_module(module):
+        module._NPI_DETAIL_RESPONSE_CACHE.clear()
+        if hasattr(module, "_NPI_DETAIL_RESPONSE_CACHE_MERGED"):
+            module._NPI_DETAIL_RESPONSE_CACHE_MERGED.clear()
+
     npi_module = sys.modules.get("api.endpoint.npi")
     if npi_module is not None:
-        npi_module._NPI_DETAIL_RESPONSE_CACHE.clear()
+        _clear_module(npi_module)
     yield
     if npi_module is not None:
-        npi_module._NPI_DETAIL_RESPONSE_CACHE.clear()
+        _clear_module(npi_module)
     current_module = sys.modules.get("api.endpoint.npi")
     if current_module is not None and current_module is not npi_module:
-        current_module._NPI_DETAIL_RESPONSE_CACHE.clear()
+        _clear_module(current_module)
 
 
 @pytest.fixture(autouse=True)
