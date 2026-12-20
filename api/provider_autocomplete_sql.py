@@ -821,14 +821,18 @@ def _append_capped_nearby_fuzzy_entries(
     limit: int,
 ) -> list[Any]:
     combined_entries = list(strict_entries)
+    seen_npis = {identity[0] for identity in strict_identities}
     added_identities: set[tuple[int, str]] = set()
     for entry in fuzzy_entries:
         identity = _nearby_entry_identity(entry)
         if identity is None or identity in strict_identities:
             continue
         if identity not in added_identities:
+            if identity[0] in seen_npis:
+                continue
             if len(strict_identities) + len(added_identities) >= limit:
                 break
+            seen_npis.add(identity[0])
             added_identities.add(identity)
         combined_entries.append(entry)
     return combined_entries
@@ -866,6 +870,7 @@ async def fetch_nearby_fuzzy_rows(
         ilike_clause=f"\n            AND {fuzzy_where}",
         name_has_trigram=True,
         include_total=False,
+        count_distinct_npis=True,
     )
     merged_params_by_name = {**context.query_params_by_name, **fuzzy_params_by_name}
     try:

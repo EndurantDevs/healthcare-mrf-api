@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import re
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from sqlalchemy import text
@@ -338,6 +338,20 @@ def _batch_row_limit(
     )
 
 
+def _nearby_batch_progress(
+    batch_rows: list[object],
+    nearby_query: Any,
+    *,
+    is_office_identity: bool,
+) -> tuple[set[tuple[int, str] | int], tuple[float, int, str] | None]:
+    from api.provider_geo_sql import nearby_batch_identities
+
+    batch_identities, last_cursor = nearby_batch_identities(batch_rows, use_office_identity=is_office_identity)
+    if getattr(nearby_query, "count_distinct_npis", False):
+        return {identity[0] for identity in batch_identities}, last_cursor
+    return set(batch_identities), last_cursor
+
+
 async def collect_nearby_page_rows(
     connection,
     nearby_query,
@@ -349,10 +363,6 @@ async def collect_nearby_page_rows(
     fetch_batch_fn,
 ) -> list[object]:
     """Collect enough KNN rows for one page with adaptive batch sizing on projected tables."""
-    from dataclasses import replace
-
-    from api.provider_geo_sql import nearby_batch_identities
-
     use_search_page = bool(options_by_name["use_search_page"])
     is_projected_search = bool(use_search_page and nearby_query.search_table_sql)
     is_office_identity = bool(getattr(nearby_query, "use_office_identity", False))
@@ -366,8 +376,8 @@ async def collect_nearby_page_rows(
     query_for_batch = nearby_query if use_search_page else replace(nearby_query, search_table_sql=None)
     batch_cursor = initial_cursor
     collected_rows: list[object] = []
-    collected_identities: set[tuple[int, str]] = set()
-    for batch_number in range(100):
+    collected_identities: set[tuple[int, str] | int] = set()
+    for batch_number in range(6 if getattr(nearby_query, "count_distinct_npis", False) else 100):
         remaining_identities = max(target_identities - len(collected_identities), 1)
         batch_limit = _batch_row_limit(
             is_combined_po=is_combined_po,
@@ -390,7 +400,9 @@ async def collect_nearby_page_rows(
         if not batch_rows:
             break
         collected_rows.extend(batch_rows)
-        batch_identities, last_cursor = nearby_batch_identities(batch_rows, use_office_identity=is_office_identity)
+        batch_identities, last_cursor = _nearby_batch_progress(
+            batch_rows, nearby_query, is_office_identity=is_office_identity
+        )
         collected_identities.update(batch_identities)
         if is_combined_po or len(collected_identities) >= target_identities:
             break

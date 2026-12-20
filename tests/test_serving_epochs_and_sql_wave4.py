@@ -342,6 +342,24 @@ async def test_serving_epochs_endpoint_headers_and_unavailable():
     assert err_resp.headers["cache-control"] == "no-store"
 
 
+def test_serving_epochs_payload_code_epoch(monkeypatch):
+    base_epochs = serving_epochs.compute_domain_epochs(_baseline_raw_inputs())
+    monkeypatch.delenv("HLTHPRT_RUNTIME_IMAGE_IDENTITY", raising=False)
+    unset_payload = serving_epochs.serving_epochs_payload(base_epochs)
+    assert "code_epoch" not in unset_payload
+
+    monkeypatch.setenv("HLTHPRT_RUNTIME_IMAGE_IDENTITY", "registry.example/app@sha256:" + ("a" * 64))
+    first_payload = serving_epochs.serving_epochs_payload(base_epochs)
+    assert _HEX16_RE.fullmatch(first_payload["code_epoch"])
+    assert "registry.example" not in json.dumps(first_payload)
+    assert first_payload["epochs"] == unset_payload["epochs"]
+
+    monkeypatch.setenv("HLTHPRT_RUNTIME_IMAGE_IDENTITY", "registry.example/app@sha256:" + ("b" * 64))
+    second_payload = serving_epochs.serving_epochs_payload(base_epochs)
+    assert _HEX16_RE.fullmatch(second_payload["code_epoch"])
+    assert second_payload["code_epoch"] != first_payload["code_epoch"]
+
+
 def test_organization_cache_ttl_and_snapshot_key(monkeypatch):
     monkeypatch.delenv("HLTHPRT_REGISTRY_ORGANIZATION_CACHE_TTL_SECONDS", raising=False)
     assert org_read._organization_cache_ttl() == 21600.0

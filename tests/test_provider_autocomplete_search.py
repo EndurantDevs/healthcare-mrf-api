@@ -548,6 +548,7 @@ def _sample_nearby_entry(npi_number: int, addr_suffix: str) -> _RowAdapter:
             "postal_code": "06511",
             "distance_miles": 2.4,
             "distance": 2.4,
+            "cursor_distance_meters": 3862.4,
             "_cursor_distance_meters": 3862.4,
             "_cursor_npi": npi_number,
             "_cursor_address_key": f"00000000-0000-4000-8000-0000000000{addr_suffix}",
@@ -670,3 +671,75 @@ async def test_get_near_npi_exact_npi_in_q_filters_by_npi(monkeypatch):
     assert nearby_query.ilike_clause == ""
     assert "a.npi = :q_npi" in nearby_query.extra_clause
     assert query_params["q_npi"] == 1234567890
+
+
+def test_nearby_fuzzy_entries_deduplicate_by_npi():
+    strict_entries = [_sample_nearby_entry(1111111111, "01")]
+    strict_identities = provider_autocomplete_sql._nearby_identities(strict_entries)
+    fuzzy_entries = [
+        _sample_nearby_entry(1111111111, "02"),
+        _sample_nearby_entry(2222222222, "01"),
+        _sample_nearby_entry(2222222222, "01"),
+        _sample_nearby_entry(2222222222, "02"),
+        _sample_nearby_entry(2222222222, "03"),
+        _sample_nearby_entry(3333333333, "01"),
+        _sample_nearby_entry(4444444444, "01"),
+    ]
+    combined = provider_autocomplete_sql._append_capped_nearby_fuzzy_entries(
+        strict_entries,
+        fuzzy_entries,
+        strict_identities=strict_identities,
+        limit=3,
+    )
+    kept_pairs = [(entry._mapping["npi_code"], entry._mapping["address_key"][-2:]) for entry in combined]
+    assert kept_pairs == [
+        (1111111111, "01"),
+        (2222222222, "01"),
+        (2222222222, "01"),
+        (3333333333, "01"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_collect_nearby_page_rows_counts_distinct_npis():
+    """Verify distinct-NPI mode continues fetching past one multi-office NPI while strict mode stops."""
+    from dataclasses import replace
+
+    paged_batches = [
+        [
+            _sample_nearby_entry(1111111111, "01"),
+            _sample_nearby_entry(1111111111, "02"),
+            _sample_nearby_entry(1111111111, "03"),
+        ],
+        [_sample_nearby_entry(2222222222, "01"), _sample_nearby_entry(3333333333, "01")],
+    ]
+    call_indices: list[int] = []
+
+    async def fake_fetch_batch(_conn, _query, _cursor_clause, _params, _opts, **_kwargs):
+        batch_index = len(call_indices)
+        call_indices.append(batch_index)
+        return paged_batches[batch_index] if batch_index < len(paged_batches) else []
+
+    base_query = npi_module.NearbySqlQuery(
+        taxonomy_conditions="1=1",
+        extra_clause="",
+        ilike_clause="",
+        use_taxonomy_filter=False,
+        primary_only=True,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause="",
+        geo_type_clause="a.type IN ('primary')",
+    )
+    strict_entries = await npi_module.collect_nearby_page_rows(
+        None, base_query, {}, None, 3, {"use_search_page": False}, lambda _c: ("", {}), fake_fetch_batch
+    )
+    assert len(call_indices) == 1
+    assert len(strict_entries) == 3
+
+    call_indices.clear()
+    fuzzy_query = replace(base_query, count_distinct_npis=True)
+    fuzzy_entries = await npi_module.collect_nearby_page_rows(
+        None, fuzzy_query, {}, None, 3, {"use_search_page": False}, lambda _c: ("", {}), fake_fetch_batch
+    )
+    assert len(call_indices) == 2
+    assert {entry._mapping["npi_code"] for entry in fuzzy_entries} == {1111111111, 2222222222, 3333333333}
