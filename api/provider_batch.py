@@ -15,9 +15,11 @@ from sanic.request.parameters import RequestParameters
 from sqlalchemy import String, column, select, text, values
 
 from api.address_score_filter import (
+    apply_score_fallback_meta,
     filter_address_score_rows,
     is_strict_address_score,
     parse_min_address_score_with_flag,
+    with_score_fallback_header,
 )
 from api.address_source_filter import filter_address_source_rows, parse_min_address_sources
 from api.endpoint import npi
@@ -62,6 +64,9 @@ _CONTROL_KEYS = (
 _BATCH_PRE_SCORE_ADDRESSES: ContextVar[dict[int, list[dict[str, Any]]] | None] = ContextVar(
     "_BATCH_PRE_SCORE_ADDRESSES", default=None
 )
+_BATCH_SCORE_FALLBACK_FLOORS: ContextVar[dict[int, int] | None] = ContextVar(
+    "_BATCH_SCORE_FALLBACK_FLOORS", default=None
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +75,7 @@ class _NativeBatchState:
     addresses: dict
     address_members: frozenset = frozenset()
     pre_score_addresses: dict = field(default_factory=dict)
+    score_fallback_floors: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +206,7 @@ async def rank_batch_addresses(
             explicit=score_filter.is_explicit,
             strict=score_filter.is_strict,
             member_npis=source_members,
+            fallback_floors_by_npi=_BATCH_SCORE_FALLBACK_FLOORS.get(),
         )
     return {
         provider_npi: npi._rank_provider_locations(deduped_addresses_by_npi.get(provider_npi, ()))
@@ -479,45 +486,55 @@ async def _verified_po_batch_members(npis, details, session, *, has_locator: boo
 
 async def _rank_batch_capturing_pre_score(
     npis: Sequence[int], **rank_kwargs_by_name: Any
-) -> tuple[dict[int, list[dict[str, Any]]], dict[int, list[dict[str, Any]]]]:
-    """Rank batch addresses while capturing pre-score-filter candidates for site ambiguity checks."""
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, list[dict[str, Any]]], dict[int, int]]:
+    """Rank batch addresses while capturing pre-score candidates and applied fallback floors."""
     pre_score_by_npi: dict[int, list[dict[str, Any]]] = {}
+    fallback_floors_by_npi: dict[int, int] = {}
     pre_score_token = _BATCH_PRE_SCORE_ADDRESSES.set(pre_score_by_npi)
+    fallback_token = _BATCH_SCORE_FALLBACK_FLOORS.set(fallback_floors_by_npi)
     try:
         ranked_by_npi = await npi._rank_npi_batch_addresses(npis, **rank_kwargs_by_name)
     finally:
+        _BATCH_SCORE_FALLBACK_FLOORS.reset(fallback_token)
         _BATCH_PRE_SCORE_ADDRESSES.reset(pre_score_token)
-    return ranked_by_npi, pre_score_by_npi
+    return ranked_by_npi, pre_score_by_npi, fallback_floors_by_npi
 
 
-async def _prepare_native_batch(npis, native_args, session, *, import_context=None):
-    """Fetch provider identity details and initial ranked addresses for native batch."""
-    details = await npi._build_npi_identity_details_map(npis, session=session)
-    has_import_context = import_context is not None
+def _apply_extra_info_score_filter(
+    npis: Sequence[int],
+    deduped_by_npi: dict[int, list[dict[str, Any]]],
+    min_score: int,
+    *,
+    is_score_explicit: bool,
+    is_strict_score: bool,
+    member_npis: set[int],
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, int]]:
+    fallback_floors_by_npi: dict[int, int] = {}
+    if min_score:
+        deduped_by_npi = filter_address_score_rows(
+            deduped_by_npi,
+            min_score,
+            explicit=is_score_explicit,
+            strict=is_strict_score,
+            member_npis=member_npis,
+            fallback_floors_by_npi=fallback_floors_by_npi,
+        )
+    ranked_by_npi = {identity: npi._rank_provider_locations(deduped_by_npi.get(identity, ())) for identity in npis}
+    return ranked_by_npi, fallback_floors_by_npi
+
+
+async def _prepare_extra_info_batch(
+    npis: Sequence[int],
+    details: dict[int, Any],
+    native_args: Any,
+    session: Any,
+    *,
+    has_import_context: bool,
+    member_npis: set[int],
+) -> _NativeBatchState:
     minimum = parse_min_address_sources(native_args)
     min_score, is_score_explicit = parse_min_address_score_with_flag(native_args)
     is_strict_score = is_strict_address_score(native_args)
-    has_locator = bool(native_args.get("address_key") or native_args.get("address_site_key"))
-    member_npis: set[int] = await _verified_po_batch_members(npis, details, session, has_locator=has_locator)
-    if not npi._is_truthy_arg(native_args.get("extra_info"), default=False):
-        filter_options = _build_batch_filter_options(
-            minimum,
-            min_score,
-            member_npis,
-            is_score_explicit=is_score_explicit,
-            is_strict_score=is_strict_score,
-            address_key=native_args.get("address_key"),
-            address_site_key=native_args.get("address_site_key"),
-        )
-        batch_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
-        ranked, pre_score_by_npi = await _rank_batch_capturing_pre_score(
-            npis,
-            session=session,
-            use_request_session=session is not None,
-            fail_closed=has_import_context,
-            **batch_kwargs_by_name,
-        )
-        return _NativeBatchState(details, ranked, frozenset(member_npis), pre_score_by_npi)
     base = await npi._fetch_npi_location_candidates_map(npis, session=session)
     if minimum or native_args.get("address_key") or native_args.get("address_site_key"):
         base = _select_batch_address_rows(base, native_args.get("address_key"), native_args.get("address_site_key"))
@@ -542,12 +559,50 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
         for identity in npis
     }
     pre_score_by_npi = {identity: list(deduped_rows) for identity, deduped_rows in deduped_by_npi.items()}
-    if min_score:
-        deduped_by_npi = filter_address_score_rows(
-            deduped_by_npi, min_score, explicit=is_score_explicit, strict=is_strict_score, member_npis=member_npis
+    addresses_by_npi, fallback_floors_by_npi = _apply_extra_info_score_filter(
+        npis,
+        deduped_by_npi,
+        min_score,
+        is_score_explicit=is_score_explicit,
+        is_strict_score=is_strict_score,
+        member_npis=member_npis,
+    )
+    return _NativeBatchState(
+        details, addresses_by_npi, frozenset(member_npis), pre_score_by_npi, fallback_floors_by_npi
+    )
+
+
+async def _prepare_native_batch(npis, native_args, session, *, import_context=None):
+    """Fetch provider identity details and initial ranked addresses for native batch."""
+    details = await npi._build_npi_identity_details_map(npis, session=session)
+    has_import_context = import_context is not None
+    has_locator = bool(native_args.get("address_key") or native_args.get("address_site_key"))
+    member_npis: set[int] = await _verified_po_batch_members(npis, details, session, has_locator=has_locator)
+    if npi._is_truthy_arg(native_args.get("extra_info"), default=False):
+        return await _prepare_extra_info_batch(
+            npis, details, native_args, session, has_import_context=has_import_context, member_npis=member_npis
         )
-    addresses_by_npi = {identity: npi._rank_provider_locations(deduped_by_npi.get(identity, ())) for identity in npis}
-    return _NativeBatchState(details, addresses_by_npi, frozenset(member_npis), pre_score_by_npi)
+    minimum = parse_min_address_sources(native_args)
+    min_score, is_score_explicit = parse_min_address_score_with_flag(native_args)
+    is_strict_score = is_strict_address_score(native_args)
+    filter_options = _build_batch_filter_options(
+        minimum,
+        min_score,
+        member_npis,
+        is_score_explicit=is_score_explicit,
+        is_strict_score=is_strict_score,
+        address_key=native_args.get("address_key"),
+        address_site_key=native_args.get("address_site_key"),
+    )
+    batch_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
+    ranked, pre_score_by_npi, fallback_floors_by_npi = await _rank_batch_capturing_pre_score(
+        npis,
+        session=session,
+        use_request_session=session is not None,
+        fail_closed=has_import_context,
+        **batch_kwargs_by_name,
+    )
+    return _NativeBatchState(details, ranked, frozenset(member_npis), pre_score_by_npi, fallback_floors_by_npi)
 
 
 def _select_batch_address_rows(addresses_by_npi, address_key=None, site_key=None, *, public_only=False):
@@ -584,6 +639,7 @@ def _filter_batch_address_state(state, native_args):
     )
     filtered = filter_address_source_rows(selected, minimum)
     dropped_score_npis: set[int] = set()
+    pass_fallback_floors_by_npi: dict[int, int] = {}
     if min_score:
         filtered = filter_address_score_rows(
             filtered,
@@ -591,14 +647,21 @@ def _filter_batch_address_state(state, native_args):
             explicit=is_score_explicit,
             strict=is_strict_score,
             member_npis=dropped_score_npis,
+            fallback_floors_by_npi=pass_fallback_floors_by_npi,
         )
+    combined_floors_by_npi = {**state.score_fallback_floors, **pass_fallback_floors_by_npi}
+    merged_fallback_floors_by_npi = {
+        identity: floor for identity, floor in combined_floors_by_npi.items() if filtered.get(identity)
+    }
     pass_members = (
         frozenset(identity for identity, addresses in selected.items() if addresses)
         if (minimum or (min_score and is_score_explicit))
         else frozenset(dropped_score_npis)
     )
     members = state.address_members | pass_members
-    return _NativeBatchState(state.details, filtered, members, state.pre_score_addresses or selected)
+    return _NativeBatchState(
+        state.details, filtered, members, state.pre_score_addresses or selected, merged_fallback_floors_by_npi
+    )
 
 
 def _batch_eligibility_args(native_args, requested_count):
@@ -818,13 +881,16 @@ async def _hydrate_native_batch(npis, state, params, native_args, session, *, wi
         )
         if identity in groups:
             _apply_premise_groups(provider_by_field, groups[identity], hydrated[identity], params)
+        apply_score_fallback_meta(provider_by_field, state.score_fallback_floors.get(identity))
         if native_args.get("view") == "card":
             first_address = hydrated[identity][0] if hydrated[identity] else {}
-            provider_item["provider"] = (
+            card_by_field = (
                 dict(witness_rows[identity])
                 if witness_rows and identity in witness_rows
                 else npi._provider_card_from_mapping({**provider_by_field, **first_address, "npi": identity})
             )
+            apply_score_fallback_meta(card_by_field, state.score_fallback_floors.get(identity))
+            provider_item["provider"] = card_by_field
         provider_items.append(provider_item)
     if native_args.get("view") != "card":
         await _project_batch_provider_metadata(provider_items, params, session, merged_keys=merged_keys)
@@ -1004,7 +1070,7 @@ async def build_native_batch_payload(
         minimum, min_score, member_npis, is_score_explicit=is_score_explicit, is_strict_score=is_strict_score
     )
     rank_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
-    ranked_raw_by_npi, pre_score_by_npi = await _rank_batch_capturing_pre_score(
+    ranked_raw_by_npi, pre_score_by_npi, fallback_floors_by_npi = await _rank_batch_capturing_pre_score(
         npis, session=session, use_request_session=session is not None, **rank_kwargs_by_name
     )
     ranked_addresses_by_npi = _collapse_batch_ranked_map(
@@ -1035,12 +1101,22 @@ async def build_native_batch_payload(
             batch_params,
             **({"authorized_without_addresses": True} if identity in member_npis else {}),
         )
+        if was_found:
+            apply_score_fallback_meta(provider_result_map["provider"], fallback_floors_by_npi.get(identity))
         response_items.append(provider_result_map)
         found_count += int(was_found)
     await _project_batch_provider_metadata(response_items, batch_params, session, merged_keys=merged_keys)
     if minimum:
         response_items = npi._without_uncounted_postal_addresses(response_items)
     return {"items": response_items, "requested": len(npis), "found": found_count, "not_found": len(npis) - found_count}
+
+
+def _has_batch_score_fallback(batch_payload: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(entry.get("provider"), Mapping) and entry["provider"].get("address_score_fallback_applied") is True
+        for entry in (batch_payload.get("items") or ())
+        if isinstance(entry, Mapping)
+    )
 
 
 def _strip_batch_body_selectors(raw_body: Any) -> Any:
@@ -1091,7 +1167,10 @@ async def serve_native_batch(request, *, session=None):
         "max_batch_size": npi.NPI_BATCH_MAX_SIZE,
         "view": "summary",
     }
-    headers_by_name = {"Cache-Control": "private, no-store"} if plan_scope is not None else None
+    headers_by_name = with_score_fallback_header(
+        {"Cache-Control": "private, no-store"} if plan_scope is not None else None,
+        is_fallback_applied=_has_batch_score_fallback(batch_payload),
+    )
     return response.json(batch_payload, default=str, headers=headers_by_name)
 
 

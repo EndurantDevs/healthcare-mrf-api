@@ -15,8 +15,10 @@ so PostgreSQL uses the partial GiST index ``WHERE address_score >= 45``.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from sanic.exceptions import InvalidUsage
@@ -24,6 +26,7 @@ from sqlalchemy import SmallInteger, false, literal_column, true
 
 ADDRESS_SCORE_FILTER_HEADER = "X-HealthPorta-Address-Score-Filter"
 ADDRESS_SCORE_FILTER_CONTRACT = "v1"
+ADDRESS_SCORE_FALLBACK_HEADER = "X-HealthPorta-Address-Score-Fallback"
 
 DEFAULT_MIN_ADDRESS_SCORE = 45
 DEFAULT_HYBRID_FALLBACK_SCORE = 20
@@ -200,6 +203,42 @@ def extract_address_score(address: Mapping[str, Any]) -> int | None:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class AddressScoreFilterResult:
+    """Filtered addresses plus hybrid-fallback metadata for direct provider lookups."""
+
+    addresses: list[dict[str, Any]]
+    fallback_applied: bool
+    effective_min_address_score: int
+
+
+def filter_address_score_with_meta(
+    addresses: Sequence[dict[str, Any]],
+    minimum: int,
+    *,
+    explicit: bool = False,
+    fallback_floor: int | None = None,
+    strict: bool = False,
+) -> AddressScoreFilterResult:
+    """Filter one NPI's addresses and report whether hybrid fallback relaxed the threshold."""
+    validated = parse_min_address_score({"min_address_score": minimum}, use_default=False)
+    if not validated or not addresses:
+        return AddressScoreFilterResult(list(addresses), False, validated)
+    scored_pairs = [(addr, extract_address_score(addr)) for addr in addresses]
+    if not explicit and all(score is None for _, score in scored_pairs):
+        return AddressScoreFilterResult(list(addresses), False, validated)
+    kept_items = [addr for addr, score in scored_pairs if score is not None and score >= validated]
+    if kept_items or explicit or strict:
+        return AddressScoreFilterResult(kept_items, False, validated)
+    floor = default_hybrid_fallback_score() if fallback_floor is None else max(0, int(fallback_floor))
+    if floor <= 0 or floor >= validated:
+        return AddressScoreFilterResult(kept_items, False, validated)
+    fallback_items = [addr for addr, score in scored_pairs if score is not None and score >= floor]
+    if fallback_items:
+        return AddressScoreFilterResult(fallback_items, True, floor)
+    return AddressScoreFilterResult([], False, validated)
+
+
 def filter_address_score_list(
     addresses: Sequence[dict[str, Any]],
     minimum: int,
@@ -209,19 +248,13 @@ def filter_address_score_list(
     strict: bool = False,
 ) -> list[dict[str, Any]]:
     """Filter one NPI's address list, preserving legacy unscored rows during default rollout."""
-    validated = parse_min_address_score({"min_address_score": minimum}, use_default=False)
-    if not validated or not addresses:
-        return list(addresses)
-    scored_pairs = [(addr, extract_address_score(addr)) for addr in addresses]
-    if not explicit and all(score is None for _, score in scored_pairs):
-        return list(addresses)
-    kept_items = [addr for addr, score in scored_pairs if score is not None and score >= validated]
-    if kept_items or explicit or strict:
-        return kept_items
-    floor = default_hybrid_fallback_score() if fallback_floor is None else max(0, int(fallback_floor))
-    if floor <= 0 or floor >= validated:
-        return kept_items
-    return [addr for addr, score in scored_pairs if score is not None and score >= floor]
+    return filter_address_score_with_meta(
+        addresses,
+        minimum,
+        explicit=explicit,
+        fallback_floor=fallback_floor,
+        strict=strict,
+    ).addresses
 
 
 def filter_address_score_rows(
@@ -232,21 +265,73 @@ def filter_address_score_rows(
     fallback_floor: int | None = None,
     strict: bool = False,
     member_npis: set[Any] | None = None,
+    fallback_floors_by_npi: dict[Any, int] | None = None,
 ) -> dict[Any, list[dict[str, Any]]]:
-    """Filter per-NPI address rows, recording membership only when filtering actually activates."""
+    """Filter per-NPI address rows, recording membership and applied fallback floors."""
     validated = parse_min_address_score({"min_address_score": minimum}, use_default=False)
     if not validated:
         return {npi: list(addresses) for npi, addresses in addresses_by_npi.items()}
     filtered_by_key: dict[Any, list[dict[str, Any]]] = {}
     for npi, addresses in addresses_by_npi.items():
-        kept_items = filter_address_score_list(
+        score_outcome = filter_address_score_with_meta(
             addresses,
             validated,
             explicit=explicit,
             fallback_floor=fallback_floor,
             strict=strict,
         )
+        kept_items = score_outcome.addresses
         if member_npis is not None and addresses and (explicit or len(kept_items) < len(addresses)):
             member_npis.add(npi)
+        if fallback_floors_by_npi is not None and score_outcome.fallback_applied:
+            fallback_floors_by_npi[npi] = score_outcome.effective_min_address_score
         filtered_by_key[npi] = kept_items
     return filtered_by_key
+
+
+def apply_detail_score_filter(
+    addresses: Sequence[dict[str, Any]],
+    minimum: int,
+    *,
+    explicit: bool = False,
+    strict: bool = False,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Filter detail addresses and return ``(addresses, applied_fallback_floor)``."""
+    if not minimum:
+        return list(addresses), None
+    score_outcome = filter_address_score_with_meta(addresses, minimum, explicit=explicit, strict=strict)
+    return score_outcome.addresses, (
+        score_outcome.effective_min_address_score if score_outcome.fallback_applied else None
+    )
+
+
+def has_score_fallback_flag(response_body: bytes) -> bool:
+    """Return True when a serialized provider detail JSON body applied score fallback."""
+    if b'"address_score_fallback_applied":true' not in response_body:
+        return False
+    try:
+        decoded_by_field = json.loads(response_body)
+    except ValueError, TypeError:
+        return False
+    return isinstance(decoded_by_field, Mapping) and decoded_by_field.get("address_score_fallback_applied") is True
+
+
+def apply_score_fallback_meta(provider_by_field: dict[str, Any], effective_floor: int | None) -> None:
+    """Attach backwards-compatible fallback metadata when hybrid score relaxation triggered."""
+    if effective_floor is None:
+        return
+    provider_by_field["address_score_fallback_applied"] = True
+    provider_by_field["effective_min_address_score"] = int(effective_floor)
+
+
+def with_score_fallback_header(
+    headers_by_name: Mapping[str, str] | None,
+    *,
+    is_fallback_applied: bool,
+) -> dict[str, str] | None:
+    """Add ``X-HealthPorta-Address-Score-Fallback: true`` only when hybrid fallback applied."""
+    if not is_fallback_applied:
+        return dict(headers_by_name) if headers_by_name is not None else None
+    merged_by_name = dict(headers_by_name or {})
+    merged_by_name[ADDRESS_SCORE_FALLBACK_HEADER] = "true"
+    return merged_by_name

@@ -96,10 +96,21 @@ def _member_count_cache_set(bind_id: int | None, scope_table: str, snapshot_key:
         _PLAN_MEMBER_COUNT_CACHE.popitem(last=False)
 
 
-def detail_cache_hit_response(cached_body: bytes, plan_release_id: str | None):
-    """Return a cached provider detail response while preserving plan-scoped no-store headers."""
-    headers = dict(_HEADERS) if plan_release_id is not None else None
-    return response.raw(cached_body, content_type="application/json", headers=headers)
+def detail_cache_hit_response(
+    cached_body: bytes,
+    plan_release_id: str | None,
+    *,
+    is_fallback_applied: bool | None = None,
+):
+    """Return a provider detail JSON response preserving no-store and score-fallback headers."""
+    from api.address_score_filter import has_score_fallback_flag, with_score_fallback_header
+
+    has_fallback = has_score_fallback_flag(cached_body) if is_fallback_applied is None else is_fallback_applied
+    headers_by_name = with_score_fallback_header(
+        dict(_HEADERS) if plan_release_id is not None else None,
+        is_fallback_applied=has_fallback,
+    )
+    return response.raw(cached_body, content_type="application/json", headers=headers_by_name)
 
 
 def _is_unfiltered_plan_page(query: PlanMemberQuery) -> bool:
