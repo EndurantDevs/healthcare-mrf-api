@@ -31,6 +31,33 @@ def _selector(directory, db_schema, run_id, source_ids, seen_table):
     return {"run_id": run_id, "source_ids": sorted(set(cleaned)) or None}
 
 
+def npi_repaired_column_expressions(directory, target_name, *, source_alias="i", json_columns=frozenset()):
+    """Return typed SELECT expressions applying NPI repair and optional JSON-null normalization."""
+    expressions = []
+    for column in output_models()[target_name].__table__.columns:
+        column_name = str(column.name)
+        quoted = directory._q(column_name)
+        if column_name == "npi":
+            expression = (
+                f"CASE WHEN {source_alias}.repair_eligible THEN {source_alias}.resource_id::bigint "
+                f"ELSE {source_alias}.npi END"
+            )
+        elif column_name == "updated_at":
+            expression = (
+                f"CASE WHEN {source_alias}.repair_eligible THEN CAST(:update_timestamp AS timestamp) "
+                f"ELSE {source_alias}.updated_at END"
+            )
+        else:
+            column_ref = f"{source_alias}.{quoted}"
+            expression = (
+                f"CASE WHEN jsonb_typeof({column_ref}::jsonb) = 'null' THEN NULL ELSE {column_ref} END"
+                if column_name in json_columns
+                else column_ref
+            )
+        expressions.append(f"{expression} AS {quoted}")
+    return expressions
+
+
 def npi_projection(directory, target_name, selector):
     """Keep the old native predicate and a complete expected tuple for set parity."""
     require_output(target_name in TARGETS, "npi_target_invalid")
@@ -44,16 +71,7 @@ def npi_projection(directory, target_name, selector):
         params_by_name["run_id"] = selector["run_id"]
     relation = storage_relation(directory._schema(), target_name)
     prefix = f"WITH inputs AS (SELECT r.*,COALESCE(({' AND '.join(conditions)}),FALSE) AS repair_eligible FROM {relation} r) "
-    columns = []
-    for column in output_models()[target_name].__table__.columns:
-        name = str(column.name)
-        if name == "npi":
-            expression = "CASE WHEN i.repair_eligible THEN i.resource_id::bigint ELSE i.npi END"
-        elif name == "updated_at":
-            expression = "CASE WHEN i.repair_eligible THEN CAST(:update_timestamp AS timestamp) ELSE i.updated_at END"
-        else:
-            expression = "i." + directory._q(name)
-        columns.append(expression + " AS " + directory._q(name))
+    columns = npi_repaired_column_expressions(directory, target_name)
     return (
         prefix + "SELECT * FROM inputs",
         prefix + "SELECT " + ",".join(columns) + " FROM inputs i",
