@@ -33,9 +33,52 @@ STALE_PRIMARY_REVOKE_ONE_PAYER_MIN_MED_PAYERS = v10.STALE_PRIMARY_REVOKE_ONE_PAY
 STALE_PRIMARY_REVOKE_MIN_CONTRADICTING = v10.STALE_PRIMARY_REVOKE_MIN_CONTRADICTING
 STALE_PRIMARY_REVOKE_LOCAL_ZERO_MIN_CONTRADICTING = v10.STALE_PRIMARY_REVOKE_LOCAL_ZERO_MIN_CONTRADICTING
 STALE_PRIMARY_REVOKE_FAR_MILES = v10.STALE_PRIMARY_REVOKE_FAR_MILES
+STALE_DOC_REVOKE_MIN_MILES = v8_sql.V13_STALE_DOC_REVOKE_MIN_MILES
+STALE_DOC_REVOKE_FRESH_MONTHS = v8_sql.V13_STALE_DOC_REVOKE_FRESH_MONTHS
+STALE_DOC_REVOKE_ESTABLISHED_MONTHS = v8_sql.V13_STALE_DOC_REVOKE_ESTABLISHED_MONTHS
+STALE_DOC_REVOKE_ESTABLISHED_MAX_EXCESS_FAMILIES = v8_sql.V13_STALE_DOC_REVOKE_ESTABLISHED_MAX_EXCESS_FAMILIES
+PN_SATURATION_THRESHOLD = v8_sql.V13_PN_SATURATION_THRESHOLD
+PN_SATURATION_SLOPE = v8_sql.V13_PN_SATURATION_SLOPE
+ZERO_WINNER_LOGIT_THRESHOLD = v8_sql.V13_ZERO_WINNER_LOGIT_THRESHOLD
+ZERO_WINNER_MIN_POS_FAMILIES = v8_sql.V13_ZERO_WINNER_MIN_POS_FAMILIES
+ZERO_WINNER_MIN_ANCHORED_POS_FAMILIES = v8_sql.V13_ZERO_WINNER_MIN_ANCHORED_POS_FAMILIES
+ZERO_WINNER_PN_DAMP = v8_sql.V13_ZERO_WINNER_PN_DAMP
 GEO_NEAR_MILES = v10.GEO_NEAR_MILES
 validate_iso_date_literal = v10.validate_iso_date_literal
 quantize_f32_for_storage = v10.quantize_f32_for_storage
+
+
+def saturate_negative_llr_py(pn: float) -> float:
+    """Smoothly saturate extreme absent-payer negative LLR (``pn < -2.2``)."""
+    if pn < PN_SATURATION_THRESHOLD:
+        return PN_SATURATION_THRESHOLD + PN_SATURATION_SLOPE * (pn - PN_SATURATION_THRESHOLD)
+    return pn
+
+
+def _saturate_pn_sql(pn_expr: str) -> str:
+    thr = f"({PN_SATURATION_THRESHOLD:.4f})::double precision"
+    slope = f"({PN_SATURATION_SLOPE:.4f})::double precision"
+    return f"CASE WHEN ({pn_expr}) < {thr} THEN {thr} + {slope} * (({pn_expr}) - {thr}) ELSE ({pn_expr}) END"
+
+
+def _zero_winner_relief_py(
+    *,
+    npi_zero_winner_eligible: bool,
+    has_street_row: bool,
+    eff_is_anchored: bool,
+    pos_family_count: int,
+    pp: float,
+    pn_eff: float,
+    waived_abs_anchor: float,
+) -> float:
+    if not npi_zero_winner_eligible or not has_street_row:
+        return 0.0
+    qualifies = (pos_family_count >= ZERO_WINNER_MIN_POS_FAMILIES and (pp + pn_eff) > 0.0) or (
+        eff_is_anchored and pos_family_count >= ZERO_WINNER_MIN_ANCHORED_POS_FAMILIES
+    )
+    if qualifies:
+        return waived_abs_anchor + max(0.0, -ZERO_WINNER_PN_DAMP * pn_eff)
+    return 0.0
 
 
 def gls_family_denom(n_c: int) -> float:
@@ -89,14 +132,14 @@ def active_and_stage_payer_ctes_sql() -> str:
     return """
     npi_active_payers AS MATERIALIZED (
         SELECT DISTINCT ON (u.npi, u.ch, u.parent_key)
-               u.npi, u.ch, u.parent_key, u.family_key,
+               u.npi, u.ch, u.parent_key, u.family_key, u.n_locs,
                (u.raw_llr_pos > 0.0::double precision) AS is_informative,
                u.neg_logit, u.covered_states, u.source_n_npis
           FROM (
-              SELECT npi, 'f'::char(1) AS ch, parent_key, family_key, raw_llr_pos, neg_logit, covered_states, source_n_npis
+              SELECT npi, 'f'::char(1) AS ch, parent_key, family_key, n_locs, raw_llr_pos, neg_logit, covered_states, source_n_npis
                 FROM fhir_weighted
               UNION ALL
-              SELECT npi, 'm'::char(1) AS ch, parent_key, family_key, raw_llr_pos, neg_logit, covered_states, source_n_npis
+              SELECT npi, 'm'::char(1) AS ch, parent_key, family_key, n_locs, raw_llr_pos, neg_logit, covered_states, source_n_npis
                 FROM mrf_weighted
           ) AS u
          ORDER BY u.npi, u.ch, u.parent_key
@@ -299,8 +342,110 @@ def _revoke_contradiction_ctes_sql() -> str:
     ),"""
 
 
-def _revoke_eval_and_mode_ctes_sql() -> str:
-    """Build final ``npi_revoke_eval`` and ``npi_anchor_mode`` CTEs."""
+def _stale_doc_reg_and_tax_sql(db_schema: str, consts: v8_sql.V8ScoreConstants) -> str:
+    """Build ``npi_reg_v13`` and ``npi_tax_v13`` CTEs for V13 stale-doc revocation."""
+    min_families = v8_sql.V8_ANCHOR_CORROBORATION_MIN_PAYERS
+    recent_iso = validate_iso_date_literal(consts.recent_cutoff_iso, "recent_cutoff_iso")
+    recent_12m_iso = validate_iso_date_literal(consts.recent_12m_cutoff_iso, "recent_12m_cutoff_iso")
+    recent_6m_iso = validate_iso_date_literal(consts.recent_6m_cutoff_iso, "recent_6m_cutoff_iso")
+    recent_expr = (
+        f"DATE '{recent_iso}'" if recent_iso else f"(CURRENT_DATE - INTERVAL '{consts.recent_months} months')::date"
+    )
+    recent_12m_expr = f"DATE '{recent_12m_iso}'" if recent_12m_iso else f"({recent_expr} + INTERVAL '12 months')::date"
+    recent_6m_expr = f"DATE '{recent_6m_iso}'" if recent_6m_iso else f"({recent_expr} + INTERVAL '18 months')::date"
+    reg_date_expr = "GREATEST(n.last_update_date, n.certification_date)"
+    return f"""
+    npi_reg_v13 AS MATERIALIZED (
+        SELECT ps.npi,
+               (({reg_date_expr}) >= {recent_12m_expr}) IS TRUE AS has_recent_12m,
+               (({reg_date_expr}) >= {recent_6m_expr}) IS TRUE AS has_recent_6m
+          FROM npi_primary_summary AS ps
+          JOIN {db_schema}.npi AS n ON n.npi = ps.npi
+          LEFT JOIN npi_revoke_eval AS re ON re.npi = ps.npi
+         WHERE NOT ps.is_org
+           AND ps.has_pri_geo
+           AND ps.has_doc_geo
+           AND ps.best_pri_families >= {min_families}
+           AND NOT COALESCE(re.revoke_stale_pri, false)
+           AND (({reg_date_expr}) >= {recent_12m_expr}) IS TRUE
+    ),
+    npi_tax_v13 AS MATERIALIZED (
+        SELECT t.npi,
+               bool_or(BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, '')) LIKE '2084P%'
+                    OR BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, '')) LIKE '2085%') AS is_telehealth_spec,
+               ARRAY_AGG(DISTINCT UPPER(BTRIM(t.provider_license_number_state_code))::varchar(2))
+                   FILTER (
+                       WHERE UPPER(BTRIM(COALESCE(t.healthcare_provider_primary_taxonomy_switch, ''))) = 'Y'
+                         AND UPPER(BTRIM(COALESCE(t.provider_license_number_state_code, ''))) ~ '^[A-Z][A-Z]$'
+                   ) AS pri_lic_states
+          FROM npi_reg_v13 AS nr
+          JOIN {db_schema}.npi_taxonomy AS t ON t.npi = nr.npi
+         GROUP BY t.npi
+    ),"""
+
+
+def _stale_doc_revocation_ctes_sql(
+    db_schema: str,
+    consts: v8_sql.V8ScoreConstants,
+    *,
+    has_npi_registry_dates: bool,
+    has_npi_taxonomy_table: bool,
+) -> str:
+    """Build V13 symmetric distant stale-``cms_doctors`` revocation CTEs (``C1_pl_6m_OR_12m_exc1``)."""
+    if not (has_npi_registry_dates and has_npi_taxonomy_table):
+        return """
+    v13_revoked_doc_buildings AS (
+        SELECT NULL::bigint AS npi, NULL::varchar(128) AS building_key WHERE FALSE
+    ),"""
+    dist_dp = v10._haversine_expr("sb.lat", "sb.lon", "p.lat", "p.lon")
+    reg_and_tax = _stale_doc_reg_and_tax_sql(db_schema, consts)
+    return f"""{reg_and_tax}
+    v13_pri_sites AS MATERIALIZED (
+        SELECT sb.npi, sb.bldg_state, sb.lat, sb.lon
+          FROM stage_buildings_raw AS sb
+          JOIN npi_reg_v13 AS nr ON nr.npi = sb.npi
+         WHERE sb.has_nppes_primary
+    ),
+    v13_pri_summary AS MATERIALIZED (
+        SELECT ps.npi,
+               ARRAY_AGG(DISTINCT ps.bldg_state) FILTER (WHERE ps.bldg_state IS NOT NULL) AS pri_states
+          FROM v13_pri_sites AS ps
+         GROUP BY ps.npi
+    ),
+    v13_doc_pri_dist AS (
+        SELECT sb.npi, sb.building_key,
+               MIN({dist_dp}) AS min_dist_to_pri
+          FROM stage_buildings_raw AS sb
+          JOIN v13_pri_sites AS p ON p.npi = sb.npi
+         WHERE sb.has_cms_doctors
+           AND NOT sb.has_nppes_primary
+           AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL
+           AND p.lat IS NOT NULL AND p.lon IS NOT NULL
+         GROUP BY sb.npi, sb.building_key
+    ),
+    v13_revoked_doc_buildings AS MATERIALIZED (
+        SELECT sb.npi, sb.building_key
+          FROM stage_buildings_raw AS sb
+          JOIN npi_primary_summary AS ps ON ps.npi = sb.npi
+          JOIN npi_reg_v13 AS nr ON nr.npi = sb.npi
+          JOIN npi_tax_v13 AS nt ON nt.npi = sb.npi
+          JOIN v13_pri_summary AS vps ON vps.npi = sb.npi
+          JOIN v13_doc_pri_dist AS dpd ON dpd.npi = sb.npi AND dpd.building_key = sb.building_key
+          JOIN bldg_payer_counts AS bpc ON bpc.npi = sb.npi AND bpc.building_key = sb.building_key
+         WHERE sb.has_cms_doctors
+           AND NOT sb.has_nppes_primary
+           AND NOT COALESCE(nt.is_telehealth_spec, false)
+           AND nt.pri_lic_states IS NOT NULL
+           AND vps.pri_states IS NOT NULL
+           AND (vps.pri_states && nt.pri_lic_states)
+           AND (sb.bldg_state IS NULL OR (NOT (sb.bldg_state = ANY(vps.pri_states)) AND NOT (sb.bldg_state = ANY(nt.pri_lic_states))))
+           AND dpd.min_dist_to_pri >= {STALE_DOC_REVOKE_MIN_MILES:.1f}::double precision
+           AND (nr.has_recent_6m OR bpc.positive_family_count <= ps.best_pri_families + {STALE_DOC_REVOKE_ESTABLISHED_MAX_EXCESS_FAMILIES})
+    ),"""
+
+
+def _npi_revoke_eval_cte_sql() -> str:
+    """Build the ``npi_revoke_eval`` CTE for stale primary address revocation."""
     return f"""
     npi_revoke_eval AS MATERIALIZED (
         SELECT rms.npi,
@@ -322,48 +467,115 @@ def _revoke_eval_and_mode_ctes_sql() -> str:
                     )
                END AS revoke_stale_pri
           FROM revoke_med_stats AS rms
+    ),"""
+
+
+def _revoke_eval_and_mode_ctes_sql(
+    db_schema: str,
+    consts: v8_sql.V8ScoreConstants,
+    *,
+    has_npi_registry_dates: bool,
+    has_npi_taxonomy_table: bool,
+) -> str:
+    """Build final ``npi_revoke_eval``, V13 stale-doc revocation, and ``npi_anchor_mode`` CTEs."""
+    min_families = v8_sql.V8_ANCHOR_CORROBORATION_MIN_PAYERS
+    stale_doc_ctes = _stale_doc_revocation_ctes_sql(
+        db_schema,
+        consts,
+        has_npi_registry_dates=has_npi_registry_dates,
+        has_npi_taxonomy_table=has_npi_taxonomy_table,
+    )
+    return f"""{_npi_revoke_eval_cte_sql()}{stale_doc_ctes}
+    stage_buildings_eff AS MATERIALIZED (
+        SELECT sb.*,
+               (sb.has_cms_doctors AND rdb.npi IS NULL) AS eff_has_cms_doctors
+          FROM stage_buildings_raw AS sb
+          LEFT JOIN v13_revoked_doc_buildings AS rdb
+            ON rdb.npi = sb.npi AND rdb.building_key = sb.building_key
+    ),
+    npi_eff_doc_summary AS MATERIALIZED (
+        SELECT sbe.npi,
+               COUNT(*) FILTER (WHERE sbe.eff_has_cms_doctors)::int AS eff_n_doc_bldgs,
+               bool_or(sbe.eff_has_cms_doctors AND sbe.lat IS NOT NULL AND sbe.lon IS NOT NULL) AS eff_has_doc_geo,
+               bool_or(sbe.eff_has_cms_doctors AND sbe.lat IS NOT NULL AND sbe.lon IS NOT NULL AND bpc.positive_family_count >= {min_families}) AS eff_has_corr_doc_geo,
+               bool_or(sbe.eff_has_cms_doctors AND bpc.positive_family_count >= {min_families}) AS eff_has_corr_doc_any
+          FROM stage_buildings_eff AS sbe
+          JOIN bldg_payer_counts AS bpc ON bpc.npi = sbe.npi AND bpc.building_key = sbe.building_key
+         GROUP BY sbe.npi
     ),
     npi_anchor_mode AS MATERIALIZED (
-        SELECT ps.*,
+        SELECT ps.npi,
+               ps.n_stage_bldgs,
+               eds.eff_n_doc_bldgs AS n_doc_bldgs,
+               ps.n_pecos_bldgs,
+               ps.has_pri_any,
+               ps.has_pri_geo,
+               ps.has_recent_pri_any,
+               ps.any_pri_has_med,
+               ps.best_pri_families,
+               eds.eff_has_doc_geo AS has_doc_geo,
+               eds.eff_has_corr_doc_geo AS has_corr_doc_geo,
+               ps.has_corr_pecos_geo,
+               eds.eff_has_corr_doc_any AS has_corr_doc_any,
+               ps.has_corr_pecos_any,
+               ps.is_org,
                COALESCE(re.revoke_stale_pri, false) AS revoke_stale_pri,
                COALESCE(re.revoke_stale_pri, false) AS drop_stale_pri,
                (ps.has_pri_any AND NOT COALESCE(re.revoke_stale_pri, false)) AS eff_has_pri_any
           FROM npi_primary_summary AS ps
+          JOIN npi_eff_doc_summary AS eds ON eds.npi = ps.npi
           LEFT JOIN npi_revoke_eval AS re ON re.npi = ps.npi
     ),"""
 
 
-def _revoke_sites_and_stats_ctes_sql() -> str:
+def _revoke_sites_and_stats_ctes_sql(
+    db_schema: str,
+    consts: v8_sql.V8ScoreConstants,
+    *,
+    has_npi_registry_dates: bool,
+    has_npi_taxonomy_table: bool,
+) -> str:
     """Set-based family-level revocation sites, distances, disjoint states, and contradicting families."""
-    return _revoke_sites_ctes_sql() + _revoke_contradiction_ctes_sql() + _revoke_eval_and_mode_ctes_sql()
+    return (
+        _revoke_sites_ctes_sql()
+        + _revoke_contradiction_ctes_sql()
+        + _revoke_eval_and_mode_ctes_sql(
+            db_schema,
+            consts,
+            has_npi_registry_dates=has_npi_registry_dates,
+            has_npi_taxonomy_table=has_npi_taxonomy_table,
+        )
+    )
 
 
 def _anchor_geos_and_distances_sql(consts: v8_sql.V8ScoreConstants, haversine_sql: str) -> str:
     """Build ``office_anchors``, ``anchor_geos``, and ``building_distances`` CTEs."""
     min_families = v8_sql.V8_ANCHOR_CORROBORATION_MIN_PAYERS
-    anchor_bits = consts.cms_bit | v8_sql.V8_PECOS_SOURCE_BIT
     return f"""
     office_anchors AS MATERIALIZED (
         SELECT DISTINCT sr.npi, sr.building_key, sr.street_address_key
           FROM stage_rows AS sr
           LEFT JOIN npi_anchor_mode AS am ON am.npi = sr.npi
+          LEFT JOIN v13_revoked_doc_buildings AS rdb
+            ON rdb.npi = sr.npi AND rdb.building_key = sr.building_key
          WHERE NOT sr.is_mail AND sr.street_address_key IS NOT NULL
-           AND ((sr.address_source_mask & {anchor_bits}) <> 0
+           AND ((sr.address_source_mask & {v8_sql.V8_PECOS_SOURCE_BIT}) <> 0
+                OR ((sr.address_source_mask & {consts.cms_bit}) <> 0 AND rdb.npi IS NULL)
                 OR ((sr.address_source_mask & {consts.nppes_bit}) <> 0
                     AND LOWER(sr.type) = 'primary'
                     AND NOT COALESCE(am.revoke_stale_pri, false)))
     ),
     anchor_geos AS (
         SELECT s.npi, s.lat AS alat, s.lon AS alon
-          FROM stage_buildings_raw AS s
+          FROM stage_buildings_eff AS s
           JOIN bldg_payer_counts AS bpc ON bpc.npi = s.npi AND bpc.building_key = s.building_key
           JOIN npi_anchor_mode AS am ON am.npi = s.npi
          WHERE s.lat IS NOT NULL AND s.lon IS NOT NULL
            AND (
-                (am.drop_stale_pri AND am.has_corr_doc_geo AND s.has_cms_doctors AND bpc.positive_family_count >= {min_families})
+                (am.drop_stale_pri AND am.has_corr_doc_geo AND s.eff_has_cms_doctors AND bpc.positive_family_count >= {min_families})
                 OR (am.drop_stale_pri AND NOT am.has_corr_doc_geo AND am.has_corr_pecos_geo AND s.has_pecos_ffs AND bpc.positive_family_count >= {min_families})
-                OR (NOT am.drop_stale_pri AND am.has_pri_geo AND (s.has_nppes_primary OR (s.has_cms_doctors AND bpc.positive_family_count >= {min_families})))
-                OR (NOT am.drop_stale_pri AND NOT am.has_pri_geo AND am.has_doc_geo AND s.has_cms_doctors)
+                OR (NOT am.drop_stale_pri AND am.has_pri_geo AND (s.has_nppes_primary OR (s.eff_has_cms_doctors AND bpc.positive_family_count >= {min_families})))
+                OR (NOT am.drop_stale_pri AND NOT am.has_pri_geo AND am.has_doc_geo AND s.eff_has_cms_doctors)
                 OR (NOT am.drop_stale_pri AND NOT am.has_pri_geo AND NOT am.has_doc_geo AND s.has_pecos_ffs)
            )
     ),
@@ -385,19 +597,19 @@ def _stage_buildings_and_states_sql() -> str:
             sb.*,
             (sb.has_nppes_primary AND NOT COALESCE(am.revoke_stale_pri, false)) AS eff_has_nppes_primary,
             CASE WHEN COALESCE(am.drop_stale_pri, false) AND COALESCE(am.has_corr_doc_geo, false)
-                      THEN (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_family_count >= {min_families})
+                      THEN (sb.eff_has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_family_count >= {min_families})
                  WHEN COALESCE(am.drop_stale_pri, false) AND COALESCE(am.has_corr_pecos_geo, false)
                       THEN (sb.has_pecos_ffs AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_family_count >= {min_families})
                  WHEN COALESCE(am.drop_stale_pri, false)
                       THEN false
                  WHEN COALESCE(am.has_pri_geo, false)
-                      THEN (sb.has_nppes_primary OR (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_family_count >= {min_families}))
+                      THEN (sb.has_nppes_primary OR (sb.eff_has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL AND bpc.positive_family_count >= {min_families}))
                  WHEN COALESCE(am.has_doc_geo, false)
-                      THEN (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL)
+                      THEN (sb.eff_has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL)
                  ELSE (sb.has_pecos_ffs AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL)
             END AS is_anchor,
             bd.min_dist_mi
-          FROM stage_buildings_raw AS sb
+          FROM stage_buildings_eff AS sb
           LEFT JOIN bldg_payer_counts AS bpc ON bpc.npi = sb.npi AND bpc.building_key = sb.building_key
           LEFT JOIN npi_anchor_mode AS am ON am.npi = sb.npi
           LEFT JOIN building_distances AS bd ON bd.npi = sb.npi AND bd.building_key = sb.building_key
@@ -417,7 +629,7 @@ def _stage_buildings_and_states_sql() -> str:
                     WHERE sb.bldg_state IS NOT NULL
                       AND COALESCE(am.drop_stale_pri, false)
                       AND bpc.positive_family_count >= {min_families}
-                      AND CASE WHEN COALESCE(am.has_corr_doc_any, false) THEN sb.has_cms_doctors ELSE sb.has_pecos_ffs END
+                      AND CASE WHEN COALESCE(am.has_corr_doc_any, false) THEN sb.eff_has_cms_doctors ELSE sb.has_pecos_ffs END
                 )
             ) AS primary_states
           FROM stage_buildings AS sb
@@ -438,9 +650,10 @@ def revocation_and_anchors_ctes_sql(
     haversine_sql: str,
     *,
     has_npi_registry_dates: bool = False,
+    has_npi_taxonomy_table: bool = False,
     stale_cutoff_iso: str | None = None,
 ) -> str:
-    """Build V11 family-based revocation, post-revocation ``office_anchors``, and anchor distances."""
+    """Build V13 family-based primary & stale-doc revocation, ``office_anchors``, and anchor distances."""
     return (
         _npi_primary_summary_cte_sql()
         + _revoke_candidate_npis_cte_sql(
@@ -449,7 +662,12 @@ def revocation_and_anchors_ctes_sql(
             has_npi_registry_dates=has_npi_registry_dates,
             stale_cutoff_iso=stale_cutoff_iso,
         )
-        + _revoke_sites_and_stats_ctes_sql()
+        + _revoke_sites_and_stats_ctes_sql(
+            db_schema,
+            consts,
+            has_npi_registry_dates=has_npi_registry_dates,
+            has_npi_taxonomy_table=has_npi_taxonomy_table,
+        )
         + _post_revocation_anchor_ctes_sql(consts, haversine_sql)
     )
 
@@ -457,7 +675,7 @@ def revocation_and_anchors_ctes_sql(
 def _base_no_zero_ev_sql(geo_logit_sql: str, consts: v8_sql.V8ScoreConstants) -> str:
     return (
         f"({consts.bias:.4f}::double precision "
-        f"+ CASE WHEN sb.has_cms_doctors THEN {consts.w_doc:.4f}::double precision / power(GREATEST(1, am.n_doc_bldgs)::double precision, {consts.doc_exp:.2f}) "
+        f"+ CASE WHEN sb.eff_has_cms_doctors THEN {consts.w_doc:.4f}::double precision / power(GREATEST(1, am.n_doc_bldgs)::double precision, {consts.doc_exp:.2f}) "
         f"+ CASE WHEN sb.has_pecos_ffs THEN {v8_sql.V8_W_PECOS_FFS_CO_BONUS:.4f}::double precision ELSE 0.0::double precision END "
         f"WHEN sb.has_pecos_ffs THEN {v8_sql.V8_W_PECOS_FFS:.4f}::double precision / power(GREATEST(1, am.n_pecos_bldgs)::double precision, {v8_sql.V8_PECOS_FANOUT_EXP:.2f}) "
         f"WHEN COALESCE(am.n_doc_bldgs, 0) > 0 THEN ({consts.w_doc_abs:.4f})::double precision ELSE 0.0::double precision END "
@@ -468,14 +686,21 @@ def _base_no_zero_ev_sql(geo_logit_sql: str, consts: v8_sql.V8ScoreConstants) ->
 
 
 def _gls_family_totals_ctes_sql() -> str:
-    """Build eligible-payer, family GLS, and per-building GLS total CTEs."""
+    """Build eligible-payer, split pos/neg family GLS, and per-building GLS total CTEs."""
     skip_pred = v10._regional_skip_join_pred_sql("sb.bldg_state", "ap", "ps")
     dc_expr = _d_c_sql("COUNT(*)")
+    free_locs = v8_sql.V8_EXTREME_FANOUT_FREE_LOCS
     return f"""
+    npi_fanout_flags AS MATERIALIZED (
+        SELECT npi, bool_or(is_informative AND n_locs > {free_locs}) AS has_high_fanout
+          FROM npi_active_payers
+         GROUP BY npi
+    ),
     bldg_elig_payers AS MATERIALIZED (
         SELECT sb.npi, sb.building_key, ap.ch, ap.parent_key, ap.family_key,
                (sp.npi IS NOT NULL) AS is_present,
-               COALESCE(sp.pos_logit, ap.neg_logit)::double precision AS e_j
+               CASE WHEN sp.npi IS NOT NULL THEN sp.pos_logit::double precision ELSE 0.0::double precision END AS e_pos,
+               CASE WHEN sp.npi IS NULL THEN ap.neg_logit::double precision ELSE 0.0::double precision END AS e_neg
           FROM stage_buildings_raw AS sb
           JOIN npi_active_payers AS ap ON ap.npi = sb.npi AND ap.is_informative
           LEFT JOIN stage_payer_presence AS sp
@@ -489,7 +714,9 @@ def _gls_family_totals_ctes_sql() -> str:
     bldg_family_gls AS MATERIALIZED (
         SELECT npi, building_key, family_key,
                COUNT(*)::int AS n_c,
-               SUM(e_j)::double precision AS s_c,
+               COUNT(*) FILTER (WHERE is_present)::int AS n_pres_c,
+               SUM(e_pos)::double precision AS s_pos_c,
+               SUM(e_neg)::double precision AS s_neg_c,
                ({dc_expr}) AS d_c
           FROM bldg_elig_payers
          GROUP BY npi, building_key, family_key
@@ -497,43 +724,92 @@ def _gls_family_totals_ctes_sql() -> str:
     bldg_gls_totals AS MATERIALIZED (
         SELECT npi, building_key,
                SUM(n_c::double precision / d_c)::double precision AS h_sum,
-               SUM(s_c / d_c)::double precision AS num_sum
+               SUM(s_pos_c / d_c)::double precision AS num_pos_sum,
+               SUM(s_neg_c / d_c)::double precision AS num_neg_sum,
+               COUNT(*) FILTER (WHERE n_pres_c > 0)::int AS pos_family_count
           FROM bldg_family_gls
          GROUP BY npi, building_key
     ),"""
 
 
-def _gls_base_and_raw_ctes_sql(geo_logit_sql: str, consts: v8_sql.V8ScoreConstants) -> str:
-    """Build ``bldg_v11_base``, ``bldg_with_best``, and ``bldg_raw`` pre-suite CTEs."""
+def _gls_initial_cte_sql(geo_logit_sql: str, consts: v8_sql.V8ScoreConstants) -> str:
+    """Build ``bldg_v11_initial`` CTE with V13 M1 negative-LLR saturation."""
     base_no_zev = _base_no_zero_ev_sql(geo_logit_sql, consts)
+    waived_abs_expr = (
+        f"(CASE WHEN NOT sb.eff_has_nppes_primary AND COALESCE(am.eff_has_pri_any, false) "
+        f"THEN ({-consts.w_pri_abs:.4f})::double precision ELSE 0.0::double precision END "
+        f"+ CASE WHEN NOT sb.eff_has_cms_doctors AND NOT sb.has_pecos_ffs AND COALESCE(am.n_doc_bldgs, 0) > 0 "
+        f"THEN ({-consts.w_doc_abs:.4f})::double precision ELSE 0.0::double precision END)"
+    )
+    pp_expr = (
+        f"CASE WHEN COALESCE(bgt.h_sum, 0.0::double precision) > 0.0::double precision "
+        f"THEN bgt.num_pos_sum / (1.0::double precision + {GLS_RHO0:.4f}::double precision * bgt.h_sum) "
+        "ELSE 0.0::double precision END"
+    )
+    pn_raw_expr = (
+        f"CASE WHEN COALESCE(bgt.h_sum, 0.0::double precision) > 0.0::double precision "
+        f"THEN bgt.num_neg_sum / (1.0::double precision + {GLS_RHO0:.4f}::double precision * bgt.h_sum) "
+        "ELSE 0.0::double precision END"
+    )
+    pn_eff_expr = _saturate_pn_sql(pn_raw_expr)
+    return f"""
+    bldg_v11_initial AS MATERIALIZED (
+        SELECT sb.npi, sb.building_key, sb.bldg_state, sb.has_street_row, sb.has_nppes_primary,
+               COALESCE(am.is_org, false) AS is_org,
+               COALESCE(nff.has_high_fanout, false) AS has_high_fanout,
+               COALESCE(am.n_stage_bldgs, 0)::int AS n_stage_bldgs,
+               (sb.eff_has_cms_doctors OR sb.eff_has_nppes_primary OR sb.has_pecos_ffs) AS eff_is_anchored,
+               (NOT (sb.eff_has_cms_doctors OR sb.eff_has_nppes_primary OR sb.has_pecos_ffs)
+                AND (sb.has_nppes_primary OR sb.has_cms_doctors)) AS emit_unanchored_zero,
+               bpc.distinct_fhir_payer_count, bpc.distinct_mrf_only_payer_count, bpc.distinct_payer_count,
+               bpc.present_informative_count, bpc.fhir_payer_credit, bpc.mrf_only_payer_credit,
+               bpc.min_payer_npi_location_count,
+               COALESCE(bgt.pos_family_count, 0)::int AS pos_family_count,
+               ({base_no_zev}) AS base_no_zero_ev,
+               ({waived_abs_expr}) AS waived_abs_anchor,
+               ({pp_expr}) AS pp,
+               ({pn_eff_expr}) AS pn_eff,
+               (({base_no_zev})
+                + CASE WHEN bpc.present_informative_count = 0
+                        AND NOT (sb.eff_has_cms_doctors OR sb.eff_has_nppes_primary OR sb.has_pecos_ffs)
+                       THEN ({consts.zero_ev:.4f})::double precision ELSE 0.0::double precision END
+                + ({pp_expr}) + ({pn_eff_expr})) AS initial_guard_logit
+          FROM stage_buildings AS sb
+          JOIN npi_anchor_mode AS am ON am.npi = sb.npi
+          JOIN bldg_payer_counts AS bpc ON bpc.npi = sb.npi AND bpc.building_key = sb.building_key
+          LEFT JOIN npi_fanout_flags AS nff ON nff.npi = sb.npi
+          LEFT JOIN npi_primary_states AS nps ON nps.npi = sb.npi
+          LEFT JOIN bldg_gls_totals AS bgt ON bgt.npi = sb.npi AND bgt.building_key = sb.building_key
+    ),"""
+
+
+def _gls_base_and_raw_ctes_sql(geo_logit_sql: str, consts: v8_sql.V8ScoreConstants) -> str:
+    """Build V13 ``bldg_v11_initial``, ``bldg_v11_base`` (M1 + M3), ``bldg_with_best``, and ``bldg_raw`` CTEs."""
+    relief_expr = (
+        f"CASE WHEN w.npi_zero_winner_eligible AND w.has_street_row AND ("
+        f"(w.pos_family_count >= {ZERO_WINNER_MIN_POS_FAMILIES} AND (w.pp + w.pn_eff) > 0.0::double precision) "
+        f"OR (w.eff_is_anchored AND w.pos_family_count >= {ZERO_WINNER_MIN_ANCHORED_POS_FAMILIES})"
+        f") THEN w.waived_abs_anchor + GREATEST(0.0::double precision, ({-ZERO_WINNER_PN_DAMP:.4f})::double precision * w.pn_eff) "
+        "ELSE 0.0::double precision END"
+    )
     pre_suite_expr = _clamp_logit_sql(
         f"b.guard_logit - CASE WHEN b.apply_gap "
         f"THEN {COMPETITION_GAMMA:.4f}::double precision * GREATEST(0.0::double precision, b.best_guard_logit - b.guard_logit - {COMPETITION_M0:.4f}::double precision) "
         "ELSE 0.0::double precision END",
         consts.logit_clamp,
     )
-    return f"""
+    return f"""{_gls_initial_cte_sql(geo_logit_sql, consts)}
+    bldg_v11_win AS (
+        SELECT init.*,
+               (MAX(init.initial_guard_logit) FILTER (WHERE init.has_street_row) OVER (PARTITION BY init.npi) IS NOT NULL
+                AND MAX(init.initial_guard_logit) FILTER (WHERE init.has_street_row) OVER (PARTITION BY init.npi) < ({ZERO_WINNER_LOGIT_THRESHOLD:.4f})::double precision
+                AND (init.is_org OR NOT init.has_high_fanout)) AS npi_zero_winner_eligible
+          FROM bldg_v11_initial AS init
+    ),
     bldg_v11_base AS MATERIALIZED (
-        SELECT sb.npi, sb.building_key, sb.bldg_state, sb.has_street_row, sb.has_nppes_primary,
-               COALESCE(am.is_org, false) AS is_org,
-               COALESCE(am.n_stage_bldgs, 0)::int AS n_stage_bldgs,
-               (sb.has_cms_doctors OR sb.eff_has_nppes_primary OR sb.has_pecos_ffs) AS eff_is_anchored,
-               (NOT (sb.has_cms_doctors OR sb.eff_has_nppes_primary OR sb.has_pecos_ffs) AND sb.has_nppes_primary) AS emit_unanchored_zero,
-               bpc.distinct_fhir_payer_count, bpc.distinct_mrf_only_payer_count, bpc.distinct_payer_count,
-               bpc.present_informative_count, bpc.fhir_payer_credit, bpc.mrf_only_payer_credit,
-               bpc.min_payer_npi_location_count, ({base_no_zev}) AS base_no_zero_ev,
-               (({base_no_zev})
-                + CASE WHEN bpc.present_informative_count = 0
-                        AND NOT (sb.has_cms_doctors OR sb.eff_has_nppes_primary OR sb.has_pecos_ffs)
-                       THEN ({consts.zero_ev:.4f})::double precision ELSE 0.0::double precision END
-                + CASE WHEN COALESCE(bgt.h_sum, 0.0::double precision) > 0.0::double precision
-                       THEN bgt.num_sum / (1.0::double precision + {GLS_RHO0:.4f}::double precision * bgt.h_sum)
-                       ELSE 0.0::double precision END) AS guard_logit
-          FROM stage_buildings AS sb
-          JOIN npi_anchor_mode AS am ON am.npi = sb.npi
-          JOIN bldg_payer_counts AS bpc ON bpc.npi = sb.npi AND bpc.building_key = sb.building_key
-          LEFT JOIN npi_primary_states AS nps ON nps.npi = sb.npi
-          LEFT JOIN bldg_gls_totals AS bgt ON bgt.npi = sb.npi AND bgt.building_key = sb.building_key
+        SELECT w.*,
+               (w.initial_guard_logit + ({relief_expr})) AS guard_logit
+          FROM bldg_v11_win AS w
     ),
     bldg_with_best AS (
         SELECT base.*,
@@ -548,20 +824,27 @@ def _gls_base_and_raw_ctes_sql(geo_logit_sql: str, consts: v8_sql.V8ScoreConstan
     ),"""
 
 
-def _gls_loo_guard_ctes_sql(consts: v8_sql.V8ScoreConstants) -> str:
-    """Build O(1) Sherman-Morrison per-payer leave-one-out guard CTEs."""
+def _gls_loo_wo_cte_sql(consts: v8_sql.V8ScoreConstants) -> str:
+    """Build ``bldg_guard_wo_elig`` CTE with O(1) Sherman-Morrison V13 M1 + M3 relief."""
     dc_wo_expr = _d_c_sql("bfg.n_c - 1")
     h_wo_expr = (
         "CASE WHEN bfg.n_c <= 1 THEN GREATEST(0.0::double precision, bgt.h_sum - 1.0::double precision / bfg.d_c) "
         f"ELSE GREATEST(0.0::double precision, bgt.h_sum - bfg.n_c::double precision / bfg.d_c + (bfg.n_c - 1)::double precision / ({dc_wo_expr})) END"
     )
-    num_wo_expr = (
-        "CASE WHEN bfg.n_c <= 1 THEN bgt.num_sum - bfg.s_c / bfg.d_c "
-        f"ELSE bgt.num_sum - bfg.s_c / bfg.d_c + (bfg.s_c - bep.e_j) / ({dc_wo_expr}) END"
+    num_pos_wo_expr = (
+        "CASE WHEN bfg.n_c <= 1 THEN bgt.num_pos_sum - bfg.s_pos_c / bfg.d_c "
+        f"ELSE bgt.num_pos_sum - bfg.s_pos_c / bfg.d_c + (bfg.s_pos_c - bep.e_pos) / ({dc_wo_expr}) END"
     )
-    z_pay_wo_expr = (
-        f"CASE WHEN ({h_wo_expr}) > 0.0::double precision "
-        f"THEN ({num_wo_expr}) / (1.0::double precision + {GLS_RHO0:.4f}::double precision * ({h_wo_expr})) "
+    num_neg_wo_expr = (
+        "CASE WHEN bfg.n_c <= 1 THEN bgt.num_neg_sum - bfg.s_neg_c / bfg.d_c "
+        f"ELSE bgt.num_neg_sum - bfg.s_neg_c / bfg.d_c + (bfg.s_neg_c - bep.e_neg) / ({dc_wo_expr}) END"
+    )
+    pn_eff_wo_expr = _saturate_pn_sql("wo_pn.pn_wo")
+    relief_wo_expr = (
+        f"CASE WHEN br.npi_zero_winner_eligible AND br.has_street_row AND ("
+        f"(wo_pn.pos_fams_wo >= {ZERO_WINNER_MIN_POS_FAMILIES} AND (wo_pn.pp_wo + ({pn_eff_wo_expr})) > 0.0::double precision) "
+        f"OR (br.eff_is_anchored AND wo_pn.pos_fams_wo >= {ZERO_WINNER_MIN_ANCHORED_POS_FAMILIES})"
+        f") THEN br.waived_abs_anchor + GREATEST(0.0::double precision, ({-ZERO_WINNER_PN_DAMP:.4f})::double precision * ({pn_eff_wo_expr})) "
         "ELSE 0.0::double precision END"
     )
     return f"""
@@ -571,14 +854,35 @@ def _gls_loo_guard_ctes_sql(consts: v8_sql.V8ScoreConstants) -> str:
                 + CASE WHEN (br.present_informative_count - CASE WHEN bep.is_present THEN 1 ELSE 0 END) = 0
                         AND NOT br.eff_is_anchored
                        THEN ({consts.zero_ev:.4f})::double precision ELSE 0.0::double precision END
-                + ({z_pay_wo_expr})) AS guard_wo
+                + wo_pn.pp_wo
+                + ({pn_eff_wo_expr})
+                + ({relief_wo_expr})) AS guard_wo
           FROM bldg_elig_payers AS bep
           JOIN bldg_raw AS br ON br.npi = bep.npi AND br.building_key = bep.building_key
           JOIN bldg_gls_totals AS bgt ON bgt.npi = bep.npi AND bgt.building_key = bep.building_key
           JOIN bldg_family_gls AS bfg
             ON bfg.npi = bep.npi AND bfg.building_key = bep.building_key AND bfg.family_key = bep.family_key
+          CROSS JOIN LATERAL (
+              SELECT ({h_wo_expr}) AS h_wo,
+                     ({num_pos_wo_expr}) AS num_pos_wo,
+                     ({num_neg_wo_expr}) AS num_neg_wo
+          ) AS wo_raw
+          CROSS JOIN LATERAL (
+              SELECT CASE WHEN wo_raw.h_wo > 0.0::double precision
+                          THEN wo_raw.num_pos_wo / (1.0::double precision + {GLS_RHO0:.4f}::double precision * wo_raw.h_wo)
+                          ELSE 0.0::double precision END AS pp_wo,
+                     CASE WHEN wo_raw.h_wo > 0.0::double precision
+                          THEN wo_raw.num_neg_wo / (1.0::double precision + {GLS_RHO0:.4f}::double precision * wo_raw.h_wo)
+                          ELSE 0.0::double precision END AS pn_wo,
+                     GREATEST(0, br.pos_family_count - CASE WHEN bep.is_present AND bfg.n_pres_c <= 1 THEN 1 ELSE 0 END)::int AS pos_fams_wo
+          ) AS wo_pn
          WHERE bep.is_present OR (br.apply_gap AND br.has_street_row)
-    ),
+    ),"""
+
+
+def _gls_loo_guard_ctes_sql(consts: v8_sql.V8ScoreConstants) -> str:
+    """Build O(1) Sherman-Morrison per-payer leave-one-out guard CTEs with V13 M1 + M3."""
+    return f"""{_gls_loo_wo_cte_sql(consts)}
     best_guard_wo_payer AS MATERIALIZED (
         SELECT cand.npi, cand.ch, cand.parent_key,
                MAX(COALESCE(bgw.guard_wo, ob.guard_logit))::double precision AS best_guard_wo_p
@@ -868,9 +1172,16 @@ class _BuildingGlsState:
     bldg: PyV11BuildingInput
     present_indices: frozenset[int]
     e_by_payer: dict[int, float]
-    fam_sum_by_key: dict[str, float]
-    num: float
+    fam_pos_by_key: dict[str, float]
+    fam_neg_by_key: dict[str, float]
+    fam_pres_by_key: dict[str, int]
+    num_pos: float
+    num_neg: float
+    pp: float
+    pn_eff: float
+    pos_family_count: int
     base_no_zev: float
+    waived_abs_anchor: float
     eff_anc: bool
     n_pres_inf: int
     guard: float
@@ -935,6 +1246,48 @@ def _build_state_gls_map(
     return gls_by_state
 
 
+def _accumulate_building_evidence(
+    present_indices: frozenset[int],
+    active_payers: Sequence[PyV11ActivePayer],
+    eligible_indices: Sequence[int],
+    is_organization: bool,
+) -> tuple[dict[int, float], dict[str, float], dict[str, float], dict[str, int], int]:
+    """Accumulate per-payer and per-family positive/negative LLR evidence for one building."""
+    fam_pos_by_key: dict[str, float] = defaultdict(float)
+    fam_neg_by_key: dict[str, float] = defaultdict(float)
+    fam_pres_by_key: dict[str, int] = defaultdict(int)
+    e_by_payer: dict[int, float] = {}
+    n_pres_inf = 0
+    for idx in eligible_indices:
+        payer = active_payers[idx]
+        if idx in present_indices:
+            n_pres_inf += 1
+            ej_val = payer.llr_pos * _extreme_fanout_mult(payer.n_locs, is_organization)
+            e_by_payer[idx] = ej_val
+            fam_pos_by_key[payer.family_key] += ej_val
+            fam_pres_by_key[payer.family_key] += 1
+        else:
+            ej_val = payer.llr_neg
+            e_by_payer[idx] = ej_val
+            fam_neg_by_key[payer.family_key] += ej_val
+    return e_by_payer, dict(fam_pos_by_key), dict(fam_neg_by_key), dict(fam_pres_by_key), n_pres_inf
+
+
+def _compute_gls_evidence_terms(
+    fam_pos_by_key: Mapping[str, float],
+    fam_neg_by_key: Mapping[str, float],
+    count_by_family: Mapping[str, int],
+    h_sum: float,
+) -> tuple[float, float, float, float]:
+    """Return ``(num_pos, num_neg, pp, pn_eff)`` from per-family LLR sums."""
+    num_pos = sum(fam_pos_by_key.get(fam_key, 0.0) / gls_family_denom(nc) for fam_key, nc in count_by_family.items())
+    num_neg = sum(fam_neg_by_key.get(fam_key, 0.0) / gls_family_denom(nc) for fam_key, nc in count_by_family.items())
+    if h_sum <= 0.0:
+        return num_pos, num_neg, 0.0, 0.0
+    denom = 1.0 + GLS_RHO0 * h_sum
+    return num_pos, num_neg, num_pos / denom, saturate_negative_llr_py(num_neg / denom)
+
+
 def _evaluate_building_gls_state(
     bldg: PyV11BuildingInput,
     active_payers: Sequence[PyV11ActivePayer],
@@ -945,23 +1298,13 @@ def _evaluate_building_gls_state(
     eff_has_pri_any: bool,
     is_organization: bool,
 ) -> _BuildingGlsState:
-    """Evaluate one building's Two-Level GLS guard logit and cached family sums."""
+    """Evaluate one building's V13 Two-Level GLS initial guard logit and cached family sums."""
     eligible_indices, count_by_family, h_sum = state_entry
     present_indices = frozenset(bldg.present_payer_indices)
-    fam_sum_by_key: dict[str, float] = defaultdict(float)
-    e_by_payer: dict[int, float] = {}
-    n_pres_inf = 0
-    for idx in eligible_indices:
-        payer = active_payers[idx]
-        if idx in present_indices:
-            n_pres_inf += 1
-            ej_val = payer.llr_pos * _extreme_fanout_mult(payer.n_locs, is_organization)
-        else:
-            ej_val = payer.llr_neg
-        e_by_payer[idx] = ej_val
-        fam_sum_by_key[payer.family_key] += ej_val
-    num = sum(fam_sum_by_key[fam_key] / gls_family_denom(nc) for fam_key, nc in count_by_family.items())
-    z_pay = (num / (1.0 + GLS_RHO0 * h_sum)) if h_sum > 0.0 else 0.0
+    e_by_payer, fam_pos_by_key, fam_neg_by_key, fam_pres_by_key, n_pres_inf = _accumulate_building_evidence(
+        present_indices, active_payers, eligible_indices, is_organization
+    )
+    num_pos, num_neg, pp, pn_eff = _compute_gls_evidence_terms(fam_pos_by_key, fam_neg_by_key, count_by_family, h_sum)
     base_no_zev = _base_no_zero_ev_py(
         bldg,
         n_doc_bldgs=n_doc_bldgs,
@@ -969,18 +1312,51 @@ def _evaluate_building_gls_state(
         eff_has_pri_any=eff_has_pri_any,
         is_organization=is_organization,
     )
+    waived_abs_anchor = (0.25 if (not bldg.eff_has_nppes_primary and eff_has_pri_any) else 0.0) + (
+        0.30 if (not bldg.has_cms_doctors and not bldg.has_pecos_ffs and n_doc_bldgs > 0) else 0.0
+    )
     eff_anc = bldg.has_cms_doctors or bldg.has_pecos_ffs or bldg.eff_has_nppes_primary
-    zero_ev = -1.50 if (n_pres_inf == 0 and not eff_anc) else 0.0
     return _BuildingGlsState(
         bldg=bldg,
         present_indices=present_indices,
         e_by_payer=e_by_payer,
-        fam_sum_by_key=dict(fam_sum_by_key),
-        num=num,
+        fam_pos_by_key=fam_pos_by_key,
+        fam_neg_by_key=fam_neg_by_key,
+        fam_pres_by_key=fam_pres_by_key,
+        num_pos=num_pos,
+        num_neg=num_neg,
+        pp=pp,
+        pn_eff=pn_eff,
+        pos_family_count=len(fam_pres_by_key),
         base_no_zev=base_no_zev,
+        waived_abs_anchor=waived_abs_anchor,
         eff_anc=eff_anc,
         n_pres_inf=n_pres_inf,
-        guard=base_no_zev + zero_ev + z_pay,
+        guard=base_no_zev + (-1.50 if (n_pres_inf == 0 and not eff_anc) else 0.0) + pp + pn_eff,
+    )
+
+
+def _gls_totals_without_payer(
+    state: _BuildingGlsState,
+    p_idx: int,
+    fam: str,
+    nc: int,
+    h_sum: float,
+) -> tuple[float, float, float]:
+    """Compute Sherman-Morrison ``(h_wo, num_pos_wo, num_neg_wo)`` after removing one payer."""
+    dc = gls_family_denom(nc)
+    s_pos = state.fam_pos_by_key.get(fam, 0.0)
+    s_neg = state.fam_neg_by_key.get(fam, 0.0)
+    if nc <= 1:
+        return max(0.0, h_sum - 1.0 / dc), state.num_pos - s_pos / dc, state.num_neg - s_neg / dc
+    dc_wo = gls_family_denom(nc - 1)
+    is_pres = p_idx in state.present_indices
+    e_pos_p = state.e_by_payer[p_idx] if is_pres else 0.0
+    e_neg_p = 0.0 if is_pres else state.e_by_payer[p_idx]
+    return (
+        max(0.0, h_sum - nc / dc + (nc - 1) / dc_wo),
+        state.num_pos - s_pos / dc + (s_pos - e_pos_p) / dc_wo,
+        state.num_neg - s_neg / dc + (s_neg - e_neg_p) / dc_wo,
     )
 
 
@@ -989,26 +1365,32 @@ def _guard_without_payer(
     p_idx: int,
     active_payers: Sequence[PyV11ActivePayer],
     gls_by_state: Mapping[str | None, tuple[list[int], dict[str, int], float]],
+    *,
+    npi_zero_winner_eligible: bool,
 ) -> float:
-    """Compute exact Sherman-Morrison guard logit after removing ``p_idx``."""
+    """Compute exact Sherman-Morrison V13 guard logit after removing ``p_idx``."""
     if p_idx not in state.e_by_payer:
         return state.guard
     _, count_by_family, h_sum = gls_by_state[_normalize_state_code(state.bldg.state)]
     fam = active_payers[p_idx].family_key
-    nc = count_by_family[fam]
-    dc = gls_family_denom(nc)
-    sc = state.fam_sum_by_key[fam]
-    if nc <= 1:
-        h_wo = max(0.0, h_sum - 1.0 / dc)
-        num_wo = state.num - sc / dc
-    else:
-        dc_wo = gls_family_denom(nc - 1)
-        h_wo = max(0.0, h_sum - nc / dc + (nc - 1) / dc_wo)
-        num_wo = state.num - sc / dc + (sc - state.e_by_payer[p_idx]) / dc_wo
-    z_wo = (num_wo / (1.0 + GLS_RHO0 * h_wo)) if h_wo > 0.0 else 0.0
-    rem_pres = state.n_pres_inf - (1 if p_idx in state.present_indices else 0)
+    is_pres = p_idx in state.present_indices
+    h_wo, num_pos_wo, num_neg_wo = _gls_totals_without_payer(state, p_idx, fam, count_by_family[fam], h_sum)
+    denom_wo = 1.0 + GLS_RHO0 * h_wo
+    pp_wo, pn_wo = (num_pos_wo / denom_wo, num_neg_wo / denom_wo) if h_wo > 0.0 else (0.0, 0.0)
+    pn_eff_wo = saturate_negative_llr_py(pn_wo)
+    rem_pres = state.n_pres_inf - (1 if is_pres else 0)
     zev_wo = -1.50 if (rem_pres == 0 and not state.eff_anc) else 0.0
-    return state.base_no_zev + zev_wo + z_wo
+    pos_fams_wo = max(0, state.pos_family_count - (1 if is_pres and state.fam_pres_by_key.get(fam, 0) <= 1 else 0))
+    relief_wo = _zero_winner_relief_py(
+        npi_zero_winner_eligible=npi_zero_winner_eligible,
+        has_street_row=state.bldg.has_street_row,
+        eff_is_anchored=state.eff_anc,
+        pos_family_count=pos_fams_wo,
+        pp=pp_wo,
+        pn_eff=pn_eff_wo,
+        waived_abs_anchor=state.waived_abs_anchor,
+    )
+    return state.base_no_zev + zev_wo + pp_wo + pn_eff_wo + relief_wo
 
 
 def _compute_building_complete_debits(
@@ -1019,6 +1401,7 @@ def _compute_building_complete_debits(
     gls_by_state: Mapping[str | None, tuple[list[int], dict[str, int], float]],
     *,
     apply_gap: bool,
+    npi_zero_winner_eligible: bool,
     best_wo_by_payer: dict[int, float],
 ) -> dict[str, float]:
     """Compute per-payer complete monotonic LOO debits for one building."""
@@ -1029,12 +1412,16 @@ def _compute_building_complete_debits(
         if not payer.is_informative:
             debit_by_parent[payer.parent_key] = 0.0
             continue
-        g_wo = _guard_without_payer(state, p_idx, active_payers, gls_by_state)
+        g_wo = _guard_without_payer(
+            state, p_idx, active_payers, gls_by_state, npi_zero_winner_eligible=npi_zero_winner_eligible
+        )
         gap_wo = 0.0
         if apply_gap:
             if p_idx not in best_wo_by_payer:
                 street_vals = [
-                    _guard_without_payer(other, p_idx, active_payers, gls_by_state)
+                    _guard_without_payer(
+                        other, p_idx, active_payers, gls_by_state, npi_zero_winner_eligible=npi_zero_winner_eligible
+                    )
                     for other in states
                     if other.bldg.has_street_row
                 ]
@@ -1078,6 +1465,71 @@ def _validate_v11_py_inputs(
                 raise ValueError(f"present_payer_indices element {p_idx} out of range for {payer_count} active payers")
 
 
+def _apply_zero_winner_relief_states(
+    initial_states: Sequence[_BuildingGlsState],
+    enriched_payers: Sequence[PyV11ActivePayer],
+    *,
+    is_organization: bool,
+) -> tuple[list[_BuildingGlsState], bool]:
+    """Apply V13 M3 fragmented-consensus relief when an eligible NPI has no initial winner."""
+    initial_street_guards = [st.guard for st in initial_states if st.bldg.has_street_row]
+    initial_best = max(initial_street_guards) if initial_street_guards else float("-inf")
+    non_high_fanout_npi = is_organization or all(
+        (not payer.is_informative) or payer.n_locs <= v8_sql.V8_EXTREME_FANOUT_FREE_LOCS for payer in enriched_payers
+    )
+    npi_zero_winner_eligible = (
+        math.isfinite(initial_best) and initial_best < ZERO_WINNER_LOGIT_THRESHOLD and non_high_fanout_npi
+    )
+    if not npi_zero_winner_eligible:
+        return list(initial_states), False
+    relieved_states = [
+        _BuildingGlsState(
+            bldg=st.bldg,
+            present_indices=st.present_indices,
+            e_by_payer=st.e_by_payer,
+            fam_pos_by_key=st.fam_pos_by_key,
+            fam_neg_by_key=st.fam_neg_by_key,
+            fam_pres_by_key=st.fam_pres_by_key,
+            num_pos=st.num_pos,
+            num_neg=st.num_neg,
+            pp=st.pp,
+            pn_eff=st.pn_eff,
+            pos_family_count=st.pos_family_count,
+            base_no_zev=st.base_no_zev,
+            waived_abs_anchor=st.waived_abs_anchor,
+            eff_anc=st.eff_anc,
+            n_pres_inf=st.n_pres_inf,
+            guard=st.guard
+            + _zero_winner_relief_py(
+                npi_zero_winner_eligible=True,
+                has_street_row=st.bldg.has_street_row,
+                eff_is_anchored=st.eff_anc,
+                pos_family_count=st.pos_family_count,
+                pp=st.pp,
+                pn_eff=st.pn_eff,
+                waived_abs_anchor=st.waived_abs_anchor,
+            ),
+        )
+        for st in initial_states
+    ]
+    return relieved_states, True
+
+
+def _apply_competition_gap_logits(
+    states: Sequence[_BuildingGlsState], *, apply_gap: bool, best_guard: float
+) -> list[float]:
+    return [
+        max(
+            -15.0,
+            min(
+                15.0,
+                st.guard - (COMPETITION_GAMMA * max(0.0, best_guard - st.guard - COMPETITION_M0) if apply_gap else 0.0),
+            ),
+        )
+        for st in states
+    ]
+
+
 def score_npi_v11_py(
     buildings: Sequence[PyV11BuildingInput],
     active_payers: Sequence[PyV11ActivePayer],
@@ -1088,13 +1540,13 @@ def score_npi_v11_py(
     is_organization: bool,
     is_regionally_skipped: Callable[[PyV11ActivePayer, str | None], bool] = _should_skip_regional,
 ) -> list[PyV11BuildingOutput]:
-    """Pure-Python reference oracle for V11 Two-Level GLS scoring and O(1) Sherman-Morrison LOO."""
+    """Pure-Python reference oracle for V13 Two-Level GLS scoring and O(1) Sherman-Morrison LOO."""
     _validate_v11_py_inputs(buildings, active_payers, n_doc_bldgs=n_doc_bldgs, n_pecos_bldgs=n_pecos_bldgs)
     if not buildings:
         return []
     enriched_payers = _enrich_payers_with_present_states(buildings, active_payers)
     gls_by_state = _build_state_gls_map(buildings, enriched_payers, is_regionally_skipped)
-    states = [
+    initial_states = [
         _evaluate_building_gls_state(
             bldg,
             enriched_payers,
@@ -1106,19 +1558,13 @@ def score_npi_v11_py(
         )
         for bldg in buildings
     ]
+    states, npi_zero_winner_eligible = _apply_zero_winner_relief_states(
+        initial_states, enriched_payers, is_organization=is_organization
+    )
     street_guards = [st.guard for st in states if st.bldg.has_street_row]
     best_guard = max(street_guards) if street_guards else float("-inf")
     apply_gap = (not is_organization) and len(buildings) >= 2 and math.isfinite(best_guard)
-    pre_suite_logits = [
-        max(
-            -15.0,
-            min(
-                15.0,
-                st.guard - (COMPETITION_GAMMA * max(0.0, best_guard - st.guard - COMPETITION_M0) if apply_gap else 0.0),
-            ),
-        )
-        for st in states
-    ]
+    pre_suite_logits = _apply_competition_gap_logits(states, apply_gap=apply_gap, best_guard=best_guard)
     best_wo_by_payer: dict[int, float] = {}
     return [
         PyV11BuildingOutput(
@@ -1132,6 +1578,7 @@ def score_npi_v11_py(
                 enriched_payers,
                 gls_by_state,
                 apply_gap=apply_gap,
+                npi_zero_winner_eligible=npi_zero_winner_eligible,
                 best_wo_by_payer=best_wo_by_payer,
             ),
         )
@@ -1378,3 +1825,59 @@ def should_revoke_primary_v11(
     return _should_revoke_one_pri(
         pri_buildings, med_buildings, pri_states, pri_present_families, family_by_parent, is_regionally_skipped
     )
+
+
+@dataclass(frozen=True)
+class PyV13StaleDocBuilding:
+    """Per-building metadata for V13 symmetric distant stale-``cms_doctors`` revocation."""
+
+    has_pri: bool
+    has_doc: bool
+    geo: tuple[float, float] | None
+    state: str | None
+    positive_family_count: int
+
+
+def evaluate_stale_doc_revocation_py(
+    buildings: Sequence[PyV13StaleDocBuilding],
+    *,
+    is_organization: bool = False,
+    revoke_stale_pri: bool = False,
+    is_telehealth_specialty: bool = False,
+    has_recent_registry_6m: bool = False,
+    has_recent_registry_12m: bool = False,
+    primary_license_states: Sequence[str] = (),
+) -> list[bool]:
+    """Pure-Python V13 stale-``cms_doctors`` revocation (``C1_pl_6m_OR_12m_exc1``) matching Rust and SQL."""
+    revoked = [False] * len(buildings)
+    lic_states = {code for raw in primary_license_states if (code := _normalize_state_code(raw)) is not None}
+    if is_organization or revoke_stale_pri or is_telehealth_specialty or not has_recent_registry_12m or not lic_states:
+        return revoked
+    pri_geos: list[tuple[float, float]] = []
+    pri_states: set[str] = set()
+    best_pri_fams = 0
+    for bldg in buildings:
+        if not bldg.has_pri:
+            continue
+        if (geo := v10._normalize_geo_py(bldg.geo)) is not None:
+            pri_geos.append(geo)
+        if (st := _normalize_state_code(bldg.state)) is not None:
+            pri_states.add(st)
+        best_pri_fams = max(best_pri_fams, int(bldg.positive_family_count))
+    if not pri_geos or best_pri_fams < v8_sql.V8_ANCHOR_CORROBORATION_MIN_PAYERS or not (pri_states & lic_states):
+        return revoked
+    max_established = best_pri_fams + STALE_DOC_REVOKE_ESTABLISHED_MAX_EXCESS_FAMILIES
+    for idx, bldg in enumerate(buildings):
+        if not bldg.has_doc or bldg.has_pri:
+            continue
+        if (geo := v10._normalize_geo_py(bldg.geo)) is None:
+            continue
+        st = _normalize_state_code(bldg.state)
+        if st is not None and (st in pri_states or st in lic_states):
+            continue
+        min_dist = min(v10._haversine_py(geo, pg) for pg in pri_geos)
+        if min_dist < STALE_DOC_REVOKE_MIN_MILES:
+            continue
+        if has_recent_registry_6m or int(bldg.positive_family_count) <= max_established:
+            revoked[idx] = True
+    return revoked

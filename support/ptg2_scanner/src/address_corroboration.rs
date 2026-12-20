@@ -17,7 +17,7 @@ pub use crate::address_corroboration_sites::{
     site_key_for_resolved_sig, subpremise_conflicts, subtract_calendar_months, SubpremiseParts,
 };
 
-pub const SCORING_VERSION: u32 = 12;
+pub const SCORING_VERSION: u32 = 13;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
@@ -42,6 +42,38 @@ pub const GLS_RHO1: f64 = 0.50;
 pub const COMPETITION_GAMMA: f64 = 0.50;
 pub const COMPETITION_M0: f64 = 1.25;
 pub const DEFAULT_EM_ITERS: usize = 10;
+
+// V13 symmetric distant stale-cms_doctors revocation, negative-LLR saturation,
+// and zero-winner fragmented-consensus relief constants.
+pub const STALE_DOC_REVOKE_MIN_MILES: f64 = 150.0;
+pub const STALE_DOC_REVOKE_FRESH_MONTHS: u32 = 6;
+pub const STALE_DOC_REVOKE_ESTABLISHED_MONTHS: u32 = 12;
+pub const STALE_DOC_REVOKE_ESTABLISHED_MAX_EXCESS_FAMILIES: u32 = 1;
+pub const PN_SATURATION_THRESHOLD: f64 = -2.2;
+pub const PN_SATURATION_SLOPE: f64 = 0.35;
+pub const ZERO_WINNER_LOGIT_THRESHOLD: f64 = -0.20;
+pub const ZERO_WINNER_MIN_POS_FAMILIES: u32 = 3;
+pub const ZERO_WINNER_MIN_ANCHORED_POS_FAMILIES: u32 = 2;
+pub const ZERO_WINNER_PN_DAMP: f64 = 0.25;
+
+/// Smoothly saturate extreme absent-payer negative LLR (`pn < -2.2`) so fragmented
+/// multi-office payer disagreement cannot overwhelm strong positive evidence.
+#[inline]
+pub fn saturate_negative_llr(pn: f64) -> f64 {
+    if pn < PN_SATURATION_THRESHOLD {
+        PN_SATURATION_THRESHOLD + PN_SATURATION_SLOPE * (pn - PN_SATURATION_THRESHOLD)
+    } else {
+        pn
+    }
+}
+
+/// True when an NUCC taxonomy code belongs to a high-telehealth multi-state specialty
+/// (Psychiatry `2084P*` or Radiology `2085*`) exempt from distant stale-`cms_doctors` revocation.
+#[inline]
+pub fn is_telehealth_taxonomy_code(code: &str) -> bool {
+    let trimmed = code.trim();
+    trimmed.starts_with("2084P") || trimmed.starts_with("2085")
+}
 
 // A source's fitted evidence counts in full, for a listing and for silence, so
 // this bias puts address_score = 45 at one unit of net evidence.

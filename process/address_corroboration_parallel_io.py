@@ -79,6 +79,7 @@ class CorroborationExportManifest:
     stage_rows: int
     fhir_rows: int | None
     mrf_rows: int | None
+    npi_taxonomy_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -338,6 +339,8 @@ def _export_lock_relations(db_schema: str, stage_table: str, config: Any) -> lis
         relations.add(f'"{db_schema}".provider_enrollment_hospital')
     if config.has_npi_registry_dates:
         relations.add(f'"{db_schema}".npi')
+    if getattr(config, "has_npi_taxonomy", False):
+        relations.add(f'"{db_schema}".npi_taxonomy')
     if "address_alias_v1" in str(getattr(config, "alias_query", "") or ""):
         relations.add(f'"{db_schema}".address_alias_v1')
     return sorted(relations)
@@ -518,6 +521,41 @@ def _append_mrf_export_jobs(
     return issuer_parents_path, tuple(mrf_paths)
 
 
+def _append_optional_export_jobs(
+    ctx: _ShardedJobContext,
+    jobs: list[_ExportJob],
+    resolved_alias_workers: int,
+) -> tuple[Path | None, Path | None]:
+    """Append optional hospital and NPI taxonomy COPY export jobs."""
+    hospitals_path: Path | None = None
+    if ctx.config.has_hospital:
+        hospitals_path = ctx.temp_dir / "hospitals.tsv"
+        hosp_l2 = "address_line_2" if ctx.config.has_hospital_second_line else "NULL::text"
+        jobs.append(
+            _ExportJob(
+                "hospitals",
+                hospitals_path,
+                f"SELECT address_line_1, {hosp_l2}, zip_code FROM {ctx.db_schema}.provider_enrollment_hospital "
+                "WHERE NULLIF(BTRIM(COALESCE(address_line_1, '')), '') IS NOT NULL",
+            )
+        )
+    npi_taxonomy_path: Path | None = None
+    if getattr(ctx.config, "has_npi_taxonomy", False):
+        npi_taxonomy_path = ctx.temp_dir / "npi_taxonomy.tsv"
+        jobs.append(
+            _ExportJob(
+                "npi_taxonomy",
+                npi_taxonomy_path,
+                scoring.copy_npi_taxonomy_export_sql(
+                    ctx.db_schema,
+                    affected_group_table=ctx.config.affected_group_table,
+                ),
+                parallel_workers=resolved_alias_workers,
+            )
+        )
+    return hospitals_path, npi_taxonomy_path
+
+
 def _build_sharded_jobs(
     ctx: _ShardedJobContext,
     ranges_by_stream: dict[str, list[tuple[int | None, int | None]]],
@@ -543,18 +581,7 @@ def _build_sharded_jobs(
         ctx, ranges_by_stream["fhir"], jobs, fhir_predicates=fhir_predicates
     )
     issuer_parents_path, mrf_paths = _append_mrf_export_jobs(ctx, ranges_by_stream["mrf"], jobs)
-    hospitals_path: Path | None = None
-    if ctx.config.has_hospital:
-        hospitals_path = ctx.temp_dir / "hospitals.tsv"
-        hosp_l2 = "address_line_2" if ctx.config.has_hospital_second_line else "NULL::text"
-        jobs.append(
-            _ExportJob(
-                "hospitals",
-                hospitals_path,
-                f"SELECT address_line_1, {hosp_l2}, zip_code FROM {ctx.db_schema}.provider_enrollment_hospital "
-                "WHERE NULLIF(BTRIM(COALESCE(address_line_1, '')), '') IS NOT NULL",
-            )
-        )
+    hospitals_path, npi_taxonomy_path = _append_optional_export_jobs(ctx, jobs, resolved_alias_workers)
     manifest = CorroborationExportManifest(
         stage_paths=stage_paths,
         fhir_paths=fhir_paths,
@@ -566,6 +593,7 @@ def _build_sharded_jobs(
         stage_rows=0,
         fhir_rows=0 if ctx.config.has_overlay else None,
         mrf_rows=0 if ctx.config.has_mrf_evidence else None,
+        npi_taxonomy_path=npi_taxonomy_path,
     )
     return jobs, manifest
 
@@ -618,6 +646,7 @@ def _finalize_manifest_counts(
         stage_rows=by_stream.get("stage", 0),
         fhir_rows=by_stream.get("fhir", 0) if manifest.fhir_rows is not None else None,
         mrf_rows=by_stream.get("mrf", 0) if manifest.mrf_rows is not None else None,
+        npi_taxonomy_path=manifest.npi_taxonomy_path,
     )
 
 

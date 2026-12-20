@@ -7,10 +7,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::address_corroboration::{
     best_street_office_logit, extreme_fanout_multiplier, geo_distance_logit, haversine_miles,
-    SourceReliability, ANCHOR_CORROBORATION_MIN_PAYERS, COMPETITION_GAMMA, COMPETITION_M0,
-    DOC_FANOUT_EXP, GEO_NEAR_MILES, GLS_RHO0, GLS_RHO1, LOGIT_CLAMP, PECOS_FANOUT_EXP,
-    V5_LOGIT_BIAS, W_CMS_DOCTORS, W_CMS_DOCTORS_ABSENT, W_NPPES_PRIMARY, W_NPPES_PRIMARY_ABSENT,
-    W_PECOS_FFS, W_PECOS_FFS_CO_BONUS, W_RECENT_PRIMARY_HERE, ZERO_EVIDENCE_PENALTY,
+    saturate_negative_llr, SourceReliability, ANCHOR_CORROBORATION_MIN_PAYERS, COMPETITION_GAMMA,
+    COMPETITION_M0, DOC_FANOUT_EXP, EXTREME_FANOUT_FREE_LOCS, GEO_NEAR_MILES, GLS_RHO0, GLS_RHO1,
+    LOGIT_CLAMP, PECOS_FANOUT_EXP, STALE_DOC_REVOKE_ESTABLISHED_MAX_EXCESS_FAMILIES,
+    STALE_DOC_REVOKE_MIN_MILES, V5_LOGIT_BIAS, W_CMS_DOCTORS, W_CMS_DOCTORS_ABSENT,
+    W_NPPES_PRIMARY, W_NPPES_PRIMARY_ABSENT, W_PECOS_FFS, W_PECOS_FFS_CO_BONUS,
+    W_RECENT_PRIMARY_HERE, ZERO_EVIDENCE_PENALTY, ZERO_WINNER_LOGIT_THRESHOLD,
+    ZERO_WINNER_MIN_ANCHORED_POS_FAMILIES, ZERO_WINNER_MIN_POS_FAMILIES, ZERO_WINNER_PN_DAMP,
 };
 use crate::address_corroboration_v10::{
     STALE_PRIMARY_REVOKE_FAR_MILES, STALE_PRIMARY_REVOKE_LOCAL_ZERO_MIN_CONTRADICTING,
@@ -301,6 +304,98 @@ where
         .all(|fam| med_doc_positive_families.contains(fam))
 }
 
+/// Per-building metadata used by V13 symmetric distant stale-`cms_doctors` revocation.
+#[derive(Debug, Clone)]
+pub struct V13StaleDocBuildingMeta {
+    pub has_pri: bool,
+    pub has_doc: bool,
+    pub geo: Option<(f64, f64)>,
+    pub state: [u8; 2],
+    pub positive_family_count: u32,
+}
+
+/// NPI-level inputs for V13 symmetric distant stale-`cms_doctors` revocation.
+pub struct V13RevokeStaleDocInput<'a> {
+    pub buildings: &'a [V13StaleDocBuildingMeta],
+    pub is_organization: bool,
+    pub revoke_stale_pri: bool,
+    pub is_telehealth_specialty: bool,
+    pub has_recent_registry_6m: bool,
+    pub has_recent_registry_12m: bool,
+    pub primary_license_states: &'a [[u8; 2]],
+}
+
+/// Evaluate per-building V13 stale-`cms_doctors` revocation (`C1_pl_6m_OR_12m_exc1`).
+///
+/// Returns a vector parallel to `input.buildings` where `true` means that building's
+/// `cms_doctors` anchor is revoked as a stale prior practice site because the clinician's
+/// NPPES primary was recently updated, matches their primary-taxonomy state license,
+/// is corroborated by at least two distinct payer families, and the distant `cms_doctors`
+/// site sits at least 150 miles away in a non-primary, non-licensed state.
+pub fn evaluate_stale_doc_revocation_v13(input: &V13RevokeStaleDocInput<'_>) -> Vec<bool> {
+    let mut revoked = vec![false; input.buildings.len()];
+    if input.is_organization
+        || input.revoke_stale_pri
+        || input.is_telehealth_specialty
+        || !input.has_recent_registry_12m
+        || input.primary_license_states.is_empty()
+    {
+        return revoked;
+    }
+
+    let mut pri_geos: Vec<(f64, f64)> = Vec::new();
+    let mut pri_states: Vec<[u8; 2]> = Vec::new();
+    let mut best_pri_families = 0u32;
+    for b in input.buildings {
+        if !b.has_pri {
+            continue;
+        }
+        if let Some(g) = b.geo {
+            pri_geos.push(g);
+        }
+        if b.state != [0, 0] && !pri_states.contains(&b.state) {
+            pri_states.push(b.state);
+        }
+        best_pri_families = best_pri_families.max(b.positive_family_count);
+    }
+    if pri_geos.is_empty() || best_pri_families < ANCHOR_CORROBORATION_MIN_PAYERS {
+        return revoked;
+    }
+    let pri_matches_license = pri_states
+        .iter()
+        .any(|st| input.primary_license_states.contains(st));
+    if !pri_matches_license {
+        return revoked;
+    }
+
+    let max_established_families =
+        best_pri_families.saturating_add(STALE_DOC_REVOKE_ESTABLISHED_MAX_EXCESS_FAMILIES);
+    for (idx, b) in input.buildings.iter().enumerate() {
+        if !b.has_doc || b.has_pri {
+            continue;
+        }
+        let Some((lat, lon)) = b.geo else {
+            continue;
+        };
+        if b.state != [0, 0]
+            && (pri_states.contains(&b.state) || input.primary_license_states.contains(&b.state))
+        {
+            continue;
+        }
+        let min_dist = pri_geos
+            .iter()
+            .map(|&(pla, plo)| haversine_miles(lat, lon, pla, plo))
+            .fold(f64::INFINITY, f64::min);
+        if min_dist < STALE_DOC_REVOKE_MIN_MILES {
+            continue;
+        }
+        if input.has_recent_registry_6m || b.positive_family_count <= max_established_families {
+            revoked[idx] = true;
+        }
+    }
+    revoked
+}
+
 /// Per-building inputs for V11 Two-Level GLS scoring and O(1) Sherman-Morrison LOO.
 #[derive(Debug, Clone)]
 pub struct V11BuildingInput {
@@ -338,16 +433,46 @@ struct StateGlsSummary {
 
 struct BldgGlsState {
     base_no_zero_ev: f64,
+    waived_abs_anchor: f64,
+    has_street_row: bool,
     eff_is_anchored: bool,
     n_present_informative_elig: u32,
+    pos_family_count: u32,
     state_idx: usize,
     guard_logit: f64,
-    num: f64,
-    family_s: HashMap<u16, f64>,
+    pp: f64,
+    pn_eff: f64,
+    num_pos: f64,
+    num_neg: f64,
+    family_s_pos: HashMap<u16, f64>,
+    family_s_neg: HashMap<u16, f64>,
+    family_present_count: HashMap<u16, u32>,
     /// Per active payer index present-flag (for O(1) counterfactual lookup).
     present_mask: Vec<bool>,
     /// Evidence term `e_j` per active payer index in `A_i(b)` (0.0 if ineligible).
     e_by_payer: Vec<f64>,
+}
+
+#[inline]
+fn zero_winner_relief(
+    npi_zero_winner_eligible: bool,
+    has_street_row: bool,
+    eff_is_anchored: bool,
+    pos_family_count: u32,
+    pp: f64,
+    pn_eff: f64,
+    waived_abs_anchor: f64,
+) -> f64 {
+    if !npi_zero_winner_eligible || !has_street_row {
+        return 0.0;
+    }
+    let qualifies = (pos_family_count >= ZERO_WINNER_MIN_POS_FAMILIES && (pp + pn_eff) > 0.0)
+        || (eff_is_anchored && pos_family_count >= ZERO_WINNER_MIN_ANCHORED_POS_FAMILIES);
+    if qualifies {
+        waived_abs_anchor + (-ZERO_WINNER_PN_DAMP * pn_eff).max(0.0)
+    } else {
+        0.0
+    }
 }
 
 fn compute_base_no_zero_ev(
@@ -396,6 +521,7 @@ fn guard_without_payer(
     state_gls: &StateGlsSummary,
     p_idx: usize,
     payer: &V11ActivePayer,
+    npi_zero_winner_eligible: bool,
 ) -> f64 {
     if !state_gls.eligible_mask[p_idx] {
         return b_state.guard_logit;
@@ -406,37 +532,62 @@ fn guard_without_payer(
         return b_state.guard_logit;
     }
     let d_c = gls_family_denom(n_c);
-    let s_c = b_state.family_s.get(&fam).copied().unwrap_or(0.0);
+    let s_pos_c = b_state.family_s_pos.get(&fam).copied().unwrap_or(0.0);
+    let s_neg_c = b_state.family_s_neg.get(&fam).copied().unwrap_or(0.0);
+    let is_pres = b_state.present_mask[p_idx];
     let e_p = b_state.e_by_payer[p_idx];
     // Explicit singleton branch guarantees zero floating-point residue when removing a lone family member.
-    let (h_wo, num_wo) = if n_c <= 1 {
+    let (h_wo, num_pos_wo, num_neg_wo) = if n_c <= 1 {
         (
             (state_gls.h_sum - 1.0 / d_c).max(0.0),
-            b_state.num - s_c / d_c,
+            b_state.num_pos - s_pos_c / d_c,
+            b_state.num_neg - s_neg_c / d_c,
         )
     } else {
         let d_c_wo = gls_family_denom(n_c - 1);
         let h = (state_gls.h_sum - f64::from(n_c) / d_c + f64::from(n_c - 1) / d_c_wo).max(0.0);
-        let num = b_state.num - s_c / d_c + (s_c - e_p) / d_c_wo;
-        (h, num)
+        let e_pos_p = if is_pres { e_p } else { 0.0 };
+        let e_neg_p = if is_pres { 0.0 } else { e_p };
+        let n_pos = b_state.num_pos - s_pos_c / d_c + (s_pos_c - e_pos_p) / d_c_wo;
+        let n_neg = b_state.num_neg - s_neg_c / d_c + (s_neg_c - e_neg_p) / d_c_wo;
+        (h, n_pos, n_neg)
     };
-    let z_pay_wo = if h_wo > 0.0 {
-        num_wo / (1.0 + GLS_RHO0 * h_wo)
+    let (pp_wo, pn_wo) = if h_wo > 0.0 {
+        let denom_wo = 1.0 + GLS_RHO0 * h_wo;
+        (num_pos_wo / denom_wo, num_neg_wo / denom_wo)
     } else {
-        0.0
+        (0.0, 0.0)
     };
+    let pn_eff_wo = saturate_negative_llr(pn_wo);
+    let z_pay_wo = pp_wo + pn_eff_wo;
     let rem_pres = b_state
         .n_present_informative_elig
-        .saturating_sub(u32::from(b_state.present_mask[p_idx]));
+        .saturating_sub(u32::from(is_pres));
     let zero_ev = if rem_pres == 0 && !b_state.eff_is_anchored {
         ZERO_EVIDENCE_PENALTY
     } else {
         0.0
     };
-    b_state.base_no_zero_ev + zero_ev + z_pay_wo
+    let pos_fams_wo =
+        if is_pres && b_state.family_present_count.get(&fam).copied().unwrap_or(0) <= 1 {
+            b_state.pos_family_count.saturating_sub(1)
+        } else {
+            b_state.pos_family_count
+        };
+    let relief_wo = zero_winner_relief(
+        npi_zero_winner_eligible,
+        b_state.has_street_row,
+        b_state.eff_is_anchored,
+        pos_fams_wo,
+        pp_wo,
+        pn_eff_wo,
+        b_state.waived_abs_anchor,
+    );
+    b_state.base_no_zero_ev + zero_ev + z_pay_wo + relief_wo
 }
 
-/// Score all non-mail stage buildings for one NPI using V11 Two-Level GLS (`GLS-B`),
+/// Score all non-mail stage buildings for one NPI using V13 Two-Level GLS (`GLS-B`)
+/// with negative-LLR saturation (`M1`), zero-winner fragmented-consensus relief (`M3`),
 /// continuous soft competition gap, and exact O(1) Sherman-Morrison monotonic LOO debits.
 pub fn score_npi_v11<F>(
     buildings: &[V11BuildingInput],
@@ -489,7 +640,7 @@ where
         });
     }
 
-    // 2. Compute per-building guard_logit = base_b + z_pay(b) via exact 1' R^{-1} e.
+    // 2. Compute per-building guard_logit = base_b + pp + saturate_negative_llr(pn) via exact 1' R^{-1} e.
     let mut b_states: Vec<BldgGlsState> = Vec::with_capacity(buildings.len());
     for b in buildings {
         let state_idx = state_to_idx[&b.state];
@@ -501,29 +652,47 @@ where
             }
         }
         let mut e_by_payer = vec![0.0_f64; n_payers];
-        let mut family_s: HashMap<u16, f64> = HashMap::with_capacity(state_gls.family_counts.len());
+        let fam_cap = state_gls.family_counts.len();
+        let mut family_s_pos: HashMap<u16, f64> = HashMap::with_capacity(fam_cap);
+        let mut family_s_neg: HashMap<u16, f64> = HashMap::with_capacity(fam_cap);
+        let mut family_present_count: HashMap<u16, u32> = HashMap::with_capacity(fam_cap);
         let mut n_present_informative_elig = 0u32;
         for &p_idx in &state_gls.eligible_indices {
             let p = &active_payers[p_idx];
-            let ej = if present_mask[p_idx] {
+            if present_mask[p_idx] {
                 n_present_informative_elig += 1;
-                p.rel.llr_pos * extreme_fanout_multiplier(p.n_locs, is_organization)
+                let ej = p.rel.llr_pos * extreme_fanout_multiplier(p.n_locs, is_organization);
+                e_by_payer[p_idx] = ej;
+                *family_s_pos.entry(p.family_id).or_insert(0.0) += ej;
+                *family_present_count.entry(p.family_id).or_insert(0) += 1;
             } else {
-                p.rel.llr_neg
-            };
-            e_by_payer[p_idx] = ej;
-            *family_s.entry(p.family_id).or_insert(0.0) += ej;
+                let ej = p.rel.llr_neg;
+                e_by_payer[p_idx] = ej;
+                *family_s_neg.entry(p.family_id).or_insert(0.0) += ej;
+            }
         }
-        let num: f64 = state_gls
+        let pos_family_count = family_present_count.len() as u32;
+        let num_pos: f64 = state_gls
             .family_counts
             .iter()
-            .map(|(&fam, &nc)| family_s.get(&fam).copied().unwrap_or(0.0) / gls_family_denom(nc))
+            .map(|(&fam, &nc)| {
+                family_s_pos.get(&fam).copied().unwrap_or(0.0) / gls_family_denom(nc)
+            })
             .sum();
-        let z_pay = if state_gls.h_sum > 0.0 {
-            num / state_gls.denom
+        let num_neg: f64 = state_gls
+            .family_counts
+            .iter()
+            .map(|(&fam, &nc)| {
+                family_s_neg.get(&fam).copied().unwrap_or(0.0) / gls_family_denom(nc)
+            })
+            .sum();
+        let (pp, pn) = if state_gls.h_sum > 0.0 {
+            (num_pos / state_gls.denom, num_neg / state_gls.denom)
         } else {
-            0.0
+            (0.0, 0.0)
         };
+        let pn_eff = saturate_negative_llr(pn);
+        let z_pay = pp + pn_eff;
         let base_no_zero_ev = compute_base_no_zero_ev(
             b,
             n_doc_bldgs,
@@ -531,6 +700,15 @@ where
             eff_has_pri_any,
             is_organization,
         );
+        let waived_abs_anchor = (if !b.eff_has_nppes_primary && eff_has_pri_any {
+            -W_NPPES_PRIMARY_ABSENT
+        } else {
+            0.0
+        }) + (if !b.has_cms_doctors && !b.has_pecos_ffs && n_doc_bldgs > 0 {
+            -W_CMS_DOCTORS_ABSENT
+        } else {
+            0.0
+        });
         let eff_is_anchored = b.has_cms_doctors || b.has_pecos_ffs || b.eff_has_nppes_primary;
         let zero_ev = if n_present_informative_elig == 0 && !eff_is_anchored {
             ZERO_EVIDENCE_PENALTY
@@ -540,15 +718,52 @@ where
         let guard_logit = base_no_zero_ev + zero_ev + z_pay;
         b_states.push(BldgGlsState {
             base_no_zero_ev,
+            waived_abs_anchor,
+            has_street_row: b.has_street_row,
             eff_is_anchored,
             n_present_informative_elig,
+            pos_family_count,
             state_idx,
             guard_logit,
-            num,
-            family_s,
+            pp,
+            pn_eff,
+            num_pos,
+            num_neg,
+            family_s_pos,
+            family_s_neg,
+            family_present_count,
             present_mask,
             e_by_payer,
         });
+    }
+
+    // 2b. V13 M3 zero-winner fragmented-consensus relief (strictly non-high-fanout NPIs where no
+    //     street building clears score 45 prior to relief).
+    let initial_best = best_street_office_logit(
+        b_states
+            .iter()
+            .map(|s| s.guard_logit)
+            .zip(buildings.iter().map(|b| b.has_street_row)),
+    );
+    let non_high_fanout_npi = is_organization
+        || active_payers
+            .iter()
+            .all(|p| !p.is_informative || p.n_locs <= EXTREME_FANOUT_FREE_LOCS);
+    let npi_zero_winner_eligible = initial_best.is_finite()
+        && initial_best < ZERO_WINNER_LOGIT_THRESHOLD
+        && non_high_fanout_npi;
+    if npi_zero_winner_eligible {
+        for s in &mut b_states {
+            s.guard_logit += zero_winner_relief(
+                true,
+                s.has_street_row,
+                s.eff_is_anchored,
+                s.pos_family_count,
+                s.pp,
+                s.pn_eff,
+                s.waived_abs_anchor,
+            );
+        }
     }
 
     // 3. Apply continuous soft competition gap across street buildings for non-org multi-site NPIs.
@@ -585,7 +800,8 @@ where
             let debit = if !payer.is_informative {
                 0.0
             } else {
-                let g_wo = guard_without_payer(s, state_gls, p_idx, payer);
+                let g_wo =
+                    guard_without_payer(s, state_gls, p_idx, payer, npi_zero_winner_eligible);
                 let best_wo = if apply_gap {
                     if let Some(cached) = best_wo_cache[p_idx] {
                         cached
@@ -599,6 +815,7 @@ where
                                         &state_summaries[bs.state_idx],
                                         p_idx,
                                         payer,
+                                        npi_zero_winner_eligible,
                                     )
                                 })
                                 .zip(buildings.iter().map(|ob| ob.has_street_row)),
@@ -1756,5 +1973,230 @@ mod tests {
         assert_eq!(blocked, 1);
         assert_eq!(fam[&0], fam[&1]);
         assert_ne!(fam[&2], fam[&0]);
+    }
+
+    #[test]
+    fn v13_stale_doc_revocation_enforces_distance_license_telehealth_and_6m_vs_12m_gates() {
+        let pri_new = V13StaleDocBuildingMeta {
+            has_pri: true,
+            has_doc: false,
+            geo: Some((30.2672, -97.7431)), // Austin, TX
+            state: *b"TX",
+            positive_family_count: 3,
+        };
+        let doc_old_far = V13StaleDocBuildingMeta {
+            has_pri: false,
+            has_doc: true,
+            geo: Some((40.7128, -74.0060)), // New York, NY (> 1500 miles)
+            state: *b"NY",
+            positive_family_count: 6, // exceeds pri by 3 (> 1): only revocable in <= 6m window
+        };
+        let doc_old_near = V13StaleDocBuildingMeta {
+            has_pri: false,
+            has_doc: true,
+            geo: Some((29.4241, -98.4936)), // San Antonio, TX (~75 miles, same state)
+            state: *b"TX",
+            positive_family_count: 2,
+        };
+        let doc_border_near = V13StaleDocBuildingMeta {
+            has_pri: false,
+            has_doc: true,
+            geo: Some((30.9, -96.5)), // ~80 miles (< 150 miles), different state
+            state: *b"LA",
+            positive_family_count: 2,
+        };
+
+        // 1. Fresh <= 6m update + TX primary license revokes distant NY cms_doctors even with 6 families.
+        let res_6m = evaluate_stale_doc_revocation_v13(&V13RevokeStaleDocInput {
+            buildings: &[
+                pri_new.clone(),
+                doc_old_far.clone(),
+                doc_old_near.clone(),
+                doc_border_near.clone(),
+            ],
+            is_organization: false,
+            revoke_stale_pri: false,
+            is_telehealth_specialty: false,
+            has_recent_registry_6m: true,
+            has_recent_registry_12m: true,
+            primary_license_states: &[*b"TX"],
+        });
+        assert_eq!(res_6m, vec![false, true, false, false]);
+
+        // 2. 6-12m window blocks revocation when distant doc has 6 families vs pri 3 (excess 3 > 1).
+        let res_12m_blocked = evaluate_stale_doc_revocation_v13(&V13RevokeStaleDocInput {
+            buildings: &[pri_new.clone(), doc_old_far.clone()],
+            is_organization: false,
+            revoke_stale_pri: false,
+            is_telehealth_specialty: false,
+            has_recent_registry_6m: false,
+            has_recent_registry_12m: true,
+            primary_license_states: &[*b"TX"],
+        });
+        assert_eq!(res_12m_blocked, vec![false, false]);
+
+        // 3. 6-12m window allows revocation when distant doc has <= pri + 1 families (4 <= 3 + 1).
+        let doc_old_4f = V13StaleDocBuildingMeta {
+            positive_family_count: 4,
+            ..doc_old_far.clone()
+        };
+        let res_12m_ok = evaluate_stale_doc_revocation_v13(&V13RevokeStaleDocInput {
+            buildings: &[pri_new.clone(), doc_old_4f.clone()],
+            is_organization: false,
+            revoke_stale_pri: false,
+            is_telehealth_specialty: false,
+            has_recent_registry_6m: false,
+            has_recent_registry_12m: true,
+            primary_license_states: &[*b"TX"],
+        });
+        assert_eq!(res_12m_ok, vec![false, true]);
+
+        // 4. Telehealth specialty (psychiatry/radiology), org, missing license, or NY license all guard against revocation.
+        for (is_org, is_tele, lics) in [
+            (true, false, &[*b"TX"][..]),
+            (false, true, &[*b"TX"][..]),
+            (false, false, &[][..]),
+            (false, false, &[*b"TX", *b"NY"][..]),
+        ] {
+            let res = evaluate_stale_doc_revocation_v13(&V13RevokeStaleDocInput {
+                buildings: &[pri_new.clone(), doc_old_4f.clone()],
+                is_organization: is_org,
+                revoke_stale_pri: false,
+                is_telehealth_specialty: is_tele,
+                has_recent_registry_6m: true,
+                has_recent_registry_12m: true,
+                primary_license_states: lics,
+            });
+            assert_eq!(res, vec![false, false]);
+        }
+    }
+
+    #[test]
+    fn v13_m1_negative_llr_saturation_and_m3_zero_winner_relief_with_exact_loo() {
+        let rel = mk_rel(0.78, 0.17);
+        // Verify M1 saturation activates cleanly when pn < -2.2.
+        assert!((saturate_negative_llr(-1.5) - (-1.5)).abs() < 1e-12);
+        assert!((saturate_negative_llr(-3.2) - (-2.55)).abs() < 1e-12);
+
+        // 9 independent informative payers fragmented across 3 buildings so no building clears 45 pre-relief
+        // (and removing any single payer keeps initial_best < -0.20 so naive recomputation matches O(1) LOO):
+        // b0 (4 families unanchored), b1 (2 families anchored by recent pri, pn < -2.2 saturates),
+        // b2 (1 family unanchored, stays < 20).
+        let active: Vec<V11ActivePayer> = (0..9u16)
+            .map(|i| V11ActivePayer {
+                channel: b'f',
+                parent_id: i,
+                family_id: i,
+                n_locs: 1,
+                rel,
+                is_informative: true,
+            })
+            .collect();
+
+        let bldgs = vec![
+            // b0: 4 positive families, unanchored, 5 absent payers -> fragmented consensus (recovers >=45 post M3)
+            V11BuildingInput {
+                has_cms_doctors: false,
+                has_pecos_ffs: false,
+                eff_has_nppes_primary: false,
+                has_recent_nppes_primary: false,
+                has_street_row: true,
+                state: *b"CA",
+                distance_to_anchor_miles: Some(5.0),
+                is_distance_anchor: false,
+                moved_out_of_state: false,
+                present_payer_indices: vec![0, 1, 2, 3],
+            },
+            // b1: 2 positive families, anchored by recent NPPES primary, 7 absent payers (pn < -2.2 -> M1 + M3) -> recovers >=45
+            V11BuildingInput {
+                has_cms_doctors: false,
+                has_pecos_ffs: false,
+                eff_has_nppes_primary: true,
+                has_recent_nppes_primary: true,
+                has_street_row: true,
+                state: *b"CA",
+                distance_to_anchor_miles: Some(0.0),
+                is_distance_anchor: true,
+                moved_out_of_state: false,
+                present_payer_indices: vec![4, 5],
+            },
+            // b2: 1 positive family, unanchored -> must NOT qualify for M3 relief!
+            V11BuildingInput {
+                has_cms_doctors: false,
+                has_pecos_ffs: false,
+                eff_has_nppes_primary: false,
+                has_recent_nppes_primary: false,
+                has_street_row: true,
+                state: *b"CA",
+                distance_to_anchor_miles: Some(10.0),
+                is_distance_anchor: false,
+                moved_out_of_state: false,
+                present_payer_indices: vec![6],
+            },
+        ];
+
+        let out = score_npi_v11(&bldgs, &active, 0, 0, true, false, |_, _, _| false);
+        assert!(
+            score_from_logit(out[0].pre_suite_logit) >= 45,
+            "4-family fragmented-consensus office should recover >=45: {}",
+            score_from_logit(out[0].pre_suite_logit)
+        );
+        assert!(
+            score_from_logit(out[1].pre_suite_logit) >= 45,
+            "anchored 2-family fragmented-consensus office should recover >=45: {}",
+            score_from_logit(out[1].pre_suite_logit)
+        );
+        assert!(
+            score_from_logit(out[2].pre_suite_logit) < 20,
+            "1-family unanchored office must not be lifted: {}",
+            score_from_logit(out[2].pre_suite_logit)
+        );
+
+        // Every LOO debit must be non-negative and match removing the payer when NPI stays zero-winner.
+        for (bi, out_b) in out.iter().enumerate() {
+            for &(ch, pid, debit) in &out_b.complete_debits {
+                assert!(debit >= 0.0, "negative debit b={bi} pid={pid}: {debit}");
+                let p_idx = active
+                    .iter()
+                    .position(|p| p.channel == ch && p.parent_id == pid)
+                    .unwrap();
+                let mut sub_active = Vec::new();
+                let mut remap = HashMap::new();
+                for (i, &ap) in active.iter().enumerate() {
+                    if i == p_idx {
+                        continue;
+                    }
+                    remap.insert(i, sub_active.len());
+                    sub_active.push(ap);
+                }
+                let sub_bldgs: Vec<V11BuildingInput> = bldgs
+                    .iter()
+                    .map(|b| V11BuildingInput {
+                        present_payer_indices: b
+                            .present_payer_indices
+                            .iter()
+                            .filter_map(|i| remap.get(i).copied())
+                            .collect(),
+                        ..b.clone()
+                    })
+                    .collect();
+                let naive =
+                    score_npi_v11(&sub_bldgs, &sub_active, 0, 0, true, false, |_, _, _| false);
+                let expected = (out_b.pre_suite_logit - naive[bi].pre_suite_logit).max(0.0);
+                assert!(
+                    (debit - expected).abs() < 1e-11,
+                    "M1+M3 LOO mismatch b={bi} pid={pid}: got={debit} expected={expected}"
+                );
+            }
+        }
+
+        // High-fanout individual NPI (n_locs=20 > 15) must NEVER trigger M3 relief!
+        let mut active_hf = active.clone();
+        active_hf[4].n_locs = 20;
+        let out_hf = score_npi_v11(&bldgs, &active_hf, 0, 0, true, false, |_, _, _| false);
+        assert!(
+            out_hf[1].guard_logit < out[1].guard_logit - 0.1,
+            "high-fanout guard did not suppress M3 relief"
+        );
     }
 }

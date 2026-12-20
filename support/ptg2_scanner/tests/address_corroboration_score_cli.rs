@@ -357,7 +357,7 @@ fn v10_cli_saturated_guard_debit_and_cutoff_ordering() {
 }
 
 #[test]
-fn v12_cli_stats_emit_scoring_version_12_echo_families_and_subset_clone_collapse() {
+fn v13_cli_stats_emit_scoring_version_13_echo_families_and_subset_clone_collapse() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut stage = String::new();
@@ -440,7 +440,7 @@ fn v12_cli_stats_emit_scoring_version_12_echo_families_and_subset_clone_collapse
     );
     let stats: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(root.join("stats.json")).unwrap()).unwrap();
-    assert_eq!(stats["scoring_version"], 12);
+    assert_eq!(stats["scoring_version"], 13);
     let merges = stats["clone_merges"].as_array().unwrap();
     assert!(
         merges.iter().any(|m| {
@@ -474,4 +474,127 @@ fn v12_cli_stats_emit_scoring_version_12_echo_families_and_subset_clone_collapse
     let echo_fam = fam_by_parent["HOST:echoa.example.org"];
     assert_eq!(fam_by_parent["HOST:echob.example.org"], echo_fam);
     assert_ne!(fam_by_parent["HOST:indep.example.org"], echo_fam);
+}
+
+#[test]
+fn v13_cli_revokes_distant_stale_cms_doctors_and_protects_telehealth() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut stage = String::new();
+    let mut fhir = String::new();
+    let mut sources = String::new();
+    for (sid, org, host) in [
+        ("s1", "Plan One", "https://one.example.org/fhir"),
+        ("s2", "Plan Two", "https://two.example.org/fhir"),
+        ("s3", "Plan Three", "https://three.example.org/fhir"),
+        ("s4", "Plan Four", "https://four.example.org/fhir"),
+    ] {
+        writeln!(sources, "{sid}\t{org}\t{host}\t2026-01-01\tt").unwrap();
+    }
+    // Seed 20 calibration NPIs so EM learns clean high sensitivity for s1..s4.
+    for n in 1..=20u64 {
+        let pri_st = format!("{n} Calibration Way");
+        let noise_st = format!("{n} Old Noise Rd");
+        writeln!(
+            stage,
+            "cal_{n}_p\t{n}\t{pri_st}\t\\N\t78701\t\\N\t00000000-0000-0000-0003-{n:012}\tprimary\t5\t2025-01-01\tTX\t30.26\t-97.74\tstreet\tindividual\t2025-01-01"
+        )
+        .unwrap();
+        writeln!(
+            stage,
+            "cal_{n}_n\t{n}\t{noise_st}\t\\N\t78701\t\\N\t00000000-0000-0000-0004-{n:012}\tpractice\t0\t\\N\tTX\t30.27\t-97.75\tstreet\tindividual\t2025-01-01"
+        )
+        .unwrap();
+        for sid in ["s1", "s2", "s3", "s4"] {
+            writeln!(fhir, "{n}\t{pri_st}\t\\N\t78701\t\\N\t\\N\t{sid}").unwrap();
+        }
+    }
+    // NPI 1001: recently relocated clinician (TX primary + TX license, <=6m update, stale NY cms_doctors >1500mi away).
+    // NPI 1002: identical setup EXCEPT telehealth psychiatry taxonomy (is_telehealth_spec=t) -> must NOT revoke NY cms_doctors.
+    for npi in [1001u64, 1002u64] {
+        writeln!(
+            stage,
+            "{npi}_pri\t{npi}\t100 Congress Ave\t\\N\t78701\t\\N\t00000000-0000-0000-0001-{npi:012}\tprimary\t1\t2026-08-01\tTX\t30.2672\t-97.7431\tstreet\tindividual\t2026-08-01"
+        )
+        .unwrap();
+        writeln!(
+            stage,
+            "{npi}_doc\t{npi}\t500 Fifth Ave\t\\N\t10110\t\\N\t00000000-0000-0000-0002-{npi:012}\tpractice\t4\t2021-01-01\tNY\t40.7536\t-73.9832\tstreet\tindividual\t2026-08-01"
+        )
+        .unwrap();
+        for sid in ["s1", "s2"] {
+            writeln!(fhir, "{npi}\t100 Congress Ave\t\\N\t78701\t\\N\t\\N\t{sid}").unwrap();
+        }
+        for sid in ["s3", "s4"] {
+            writeln!(fhir, "{npi}\t500 Fifth Ave\t\\N\t10110\t\\N\t\\N\t{sid}").unwrap();
+        }
+    }
+    let tax = "1001\tf\tTX\n1002\tt\tTX\n";
+    fs::write(root.join("stage"), stage).unwrap();
+    fs::write(root.join("sources"), sources).unwrap();
+    fs::write(root.join("fhir"), fhir).unwrap();
+    fs::write(root.join("tax"), tax).unwrap();
+
+    let ok = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--npi-taxonomy",
+            "tax",
+            "--recent-cutoff",
+            "2024-10-01",
+            "--stale-primary-cutoff",
+            "2021-10-01",
+            "--recent-12m-cutoff",
+            "2025-10-01",
+            "--recent-6m-cutoff",
+            "2026-04-01",
+            "--scores-out",
+            "scores",
+            "--work-dir",
+            "work",
+            "--shards",
+            "2",
+            "--sample-mod",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let scores_txt = fs::read_to_string(root.join("scores")).unwrap();
+    let mut by_lk = std::collections::HashMap::new();
+    for line in scores_txt.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        by_lk.insert(
+            cols[0].to_owned(),
+            (
+                cols[10].parse::<i16>().unwrap(),
+                serde_json::from_str::<serde_json::Value>(cols[12]).unwrap(),
+            ),
+        );
+    }
+    let (sc_1001_doc, json_1001_doc) = &by_lk["1001_doc"];
+    let (sc_1002_doc, json_1002_doc) = &by_lk["1002_doc"];
+    assert_eq!(
+        json_1001_doc["_anchored"], 0,
+        "revoked cms_doctors must emit _anchored: 0"
+    );
+    assert_eq!(
+        json_1002_doc["_anchored"], 1,
+        "telehealth specialist must keep cms_doctors _anchored: 1"
+    );
+    assert!(
+        *sc_1001_doc < 45 && *sc_1002_doc >= 45,
+        "expected relocated non-telehealth stale doc < 45 (got {sc_1001_doc}) and telehealth doc >= 45 (got {sc_1002_doc})"
+    );
 }
