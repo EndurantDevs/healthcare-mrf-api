@@ -4,17 +4,21 @@
 import asyncio
 import hashlib
 import logging
+import time
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from uuid import uuid4
 
+from db.plan_release_storage import storage_relation
 from process import provider_directory_anthem as anthem
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_cigna as cigna
+from process import provider_directory_compact_edition as compact_edition
 from process import provider_directory_excellus as excellus
 from process import provider_directory_generic_source_policy as source
 from process import provider_directory_network_snapshot_scope as network_scope
+from process import provider_directory_output_npi_backfill as npi_backfill
 from process import provider_directory_overlay_compact_staging as overlay_staging
 from process import provider_directory_profile_source_inputs as inputs
 from process import provider_directory_published_replacement_inputs as serving_inputs
@@ -699,16 +703,35 @@ async def _catalog(directory, name):
 async def _insert_projection(directory, model, name, repair_inputs, expected, params_by_name, kind, enrichment):
     """Fill one ordinary private heap in the database from its exact expected projection."""
     names = [directory._q(str(column.name)) for column in model.__table__.columns]
-    json_names = {directory._q(name) for name in directory._json_columns(model.__table__)}
-    # The transported copy stored an explicit JSON null as SQL NULL; readers expand these columns as arrays.
-    values = ",".join(
-        f"CASE WHEN jsonb_typeof({name}::jsonb) = 'null' THEN NULL ELSE {name} END" if name in json_names else name
-        for name in names
-    )
+    raw_json_names = frozenset(directory._json_columns(model.__table__))
+    json_names = {directory._q(col_name) for col_name in raw_json_names}
     relation = directory._unscoped_qt(directory._schema(), name)
+    if kind == "npi_single_pass":
+        repaired_expressions = npi_backfill.npi_repaired_column_expressions(
+            directory, model.__tablename__, source_alias="i", json_columns=raw_json_names
+        )
+        changed = await directory.db.scalar(
+            f"WITH repair_rows AS MATERIALIZED ({repair_inputs}), "
+            f"inserted AS (INSERT INTO {relation} ({','.join(names)}) "
+            f"SELECT {','.join(repaired_expressions)} FROM repair_rows AS i) "
+            "SELECT COALESCE(count(*) FILTER (WHERE repair_eligible), 0)::bigint FROM repair_rows",
+            **params_by_name,
+        )
+        enrichment["metrics"]["resource_id_npis_backfilled"][directory.RESOURCE_TYPES_BY_MODEL[model]] += int(
+            changed or 0
+        )
+        return
+    # The transported copy stored an explicit JSON null as SQL NULL; readers expand these columns as arrays.
+    value_expressions = ",".join(
+        f"CASE WHEN jsonb_typeof({col_name}::jsonb) = 'null' THEN NULL ELSE {col_name} END"
+        if col_name in json_names
+        else col_name
+        for col_name in names
+    )
     # The rows never leave PostgreSQL, so there is no read transport to bound and no copy to re-verify.
     await directory.db.status(
-        f"INSERT INTO {relation} ({','.join(names)}) SELECT {values} FROM ({expected}) expected_rows", **params_by_name
+        f"INSERT INTO {relation} ({','.join(names)}) SELECT {value_expressions} FROM ({expected}) expected_rows",
+        **params_by_name,
     )
     if kind == "npi":
         changed = await directory.db.scalar(
@@ -762,16 +785,41 @@ async def _copy(
     return total
 
 
-def _resource_projection(directory, admission, model, dataset, *, storage_plan=None, ctid_predicate=""):
+def _resource_projection(
+    directory,
+    admission,
+    model,
+    dataset,
+    *,
+    storage_plan=None,
+    ctid_predicate="",
+    chunk_slice=None,
+):
     """Return one dataset's input, expected rows, parameters and repair kind for a typed heap."""
+    active_slice = (
+        chunk_slice if chunk_slice is not None else overlay_staging.OverlayChunkSlice(ctid_predicate=ctid_predicate)
+    )
+    is_compact_v2 = bool(storage_plan is not None and storage_plan.is_compact_v2)
     if admission.factory is None:
-        if storage_plan is not None and storage_plan.is_compact_v2:
+        min_param = overlay_staging.CHUNK_RESOURCE_ID_MIN_PARAM if active_slice.resource_id_min is not None else None
+        max_param = overlay_staging.CHUNK_RESOURCE_ID_MAX_PARAM if active_slice.resource_id_max is not None else None
+        if is_compact_v2:
             statement = overlay_staging.compact_v2_overlay_select_sql(
-                directory, model, directory._schema(), dataset, ctid_predicate=ctid_predicate
+                directory,
+                model,
+                directory._schema(),
+                dataset,
+                ctid_predicate=active_slice.ctid_predicate,
+                resource_id_min_param=min_param,
+                resource_id_max_param=max_param,
             )
         else:
             statement = overlay_staging.overlay_ordinary_resource_select_sql(
-                directory, model, directory._schema(), dataset, ctid_predicate=ctid_predicate
+                directory,
+                model,
+                directory._schema(),
+                dataset,
+                ctid_predicate=active_slice.ctid_predicate,
             )
         params_by_name = dict(
             source_ids=[dataset.source_id],
@@ -779,24 +827,53 @@ def _resource_projection(directory, admission, model, dataset, *, storage_plan=N
             evidence_run_ids=[dataset.evidence_run_id],
             resource_type=directory.RESOURCE_TYPES_BY_MODEL[model],
         )
+        if is_compact_v2 and min_param is not None:
+            params_by_name[min_param] = active_slice.resource_id_min
+        if is_compact_v2 and max_param is not None:
+            params_by_name[max_param] = active_slice.resource_id_max
     else:
         statement, params_by_name = typed_input_projection(
             directory, model, dataset, inputs.binding(directory, dataset)
         )
-    return _loading_projection(directory, model.__tablename__, statement, params_by_name, admission.prepared)[:4]
+    repair_inputs, expected, bound_params, kind = _loading_projection(
+        directory, model.__tablename__, statement, params_by_name, admission.prepared
+    )[:4]
+    if admission.factory is None and is_compact_v2 and kind == "npi":
+        kind = "npi_single_pass"
+    return repair_inputs, expected, bound_params, kind
 
 
 async def _inserted_work_items(session, directory, admission, model, schema, datasets, concurrency):
-    """Resolve compact-v2 layouts and optional ctid chunks for ordinary overlay staging."""
+    """Resolve compact-v2 layouts and CTID or sparse keyset chunks for ordinary overlay staging."""
+    scoped_plan_cache = admission.prepared.setdefault("_overlay_storage_plans_by_scope", {})
     plan_cache = admission.prepared.setdefault("overlay_storage_plans", {})
+    strategy_by_model = admission.prepared.setdefault("overlay_staging_strategies", {})
+    resource_type = directory.RESOURCE_TYPES_BY_MODEL[model]
     work_items = []
+    strategies: set[str] = set()
     for dataset in datasets:
-        plan = plan_cache.get(dataset.dataset_id)
+        storage_schema = getattr(dataset, "storage_schema", None)
+        cache_key = (storage_schema, dataset.dataset_id)
+        plan = scoped_plan_cache.get(cache_key)
         if plan is None:
             plan = await overlay_staging.inspect_dataset_storage(session, directory, schema, dataset)
+            scoped_plan_cache[cache_key] = plan
             plan_cache[dataset.dataset_id] = plan
-        predicates = overlay_staging.ctid_predicates_for_pages(plan.heap_pages, concurrency=concurrency)
-        for ctid_predicate in predicates:
+        if plan.is_compact_v2 and overlay_staging.should_use_sparse_keyset_chunks(plan, resource_type):
+            aliases_ref = storage_relation(storage_schema, compact_edition.OUTPUT_ALIASES)
+            slices = await overlay_staging.sparse_resource_id_slices(
+                session, aliases_ref, dataset.dataset_id, resource_type
+            )
+            strategies.add("compact_v2_keyset")
+        elif plan.is_compact_v2:
+            predicates = overlay_staging.compact_ctid_predicates(plan.heap_pages)
+            slices = tuple(overlay_staging.OverlayChunkSlice(ctid_predicate=pred) for pred in predicates)
+            strategies.add("compact_v2_ctid")
+        else:
+            predicates = overlay_staging.ctid_predicates_for_pages(plan.heap_pages, concurrency=concurrency)
+            slices = tuple(overlay_staging.OverlayChunkSlice(ctid_predicate=pred) for pred in predicates)
+            strategies.add("ordinary_ctid")
+        for chunk_slice in slices:
             work_items.append(
                 _resource_projection(
                     directory,
@@ -804,9 +881,11 @@ async def _inserted_work_items(session, directory, admission, model, schema, dat
                     model,
                     dataset,
                     storage_plan=plan,
-                    ctid_predicate=ctid_predicate,
+                    chunk_slice=chunk_slice,
                 )
             )
+    if strategies:
+        strategy_by_model[model.__tablename__] = "+".join(sorted(strategies))
     return work_items
 
 
@@ -838,6 +917,23 @@ async def _populate_copied_model(session, directory, admission, model, schema, n
         await _verify_set_parity(session, expected, directory._unscoped_qt(schema, name), params_by_name)
 
 
+async def _run_parallel_inserted_model(directory, admission, model, schema, name, work_items, concurrency) -> int:
+    """Insert staged overlay chunks across bounded workers, finalize indexes, and return worker count."""
+    effective_workers = min(max(1, concurrency), len(work_items))
+    await overlay_staging.run_parallel_inserts(
+        directory,
+        work_items,
+        model=model,
+        name=name,
+        enrichment=admission.prepared,
+        insert_fn=_insert_projection,
+        concurrency=effective_workers,
+    )
+    async with directory.db.transaction():
+        await _finalize_overlay_inserted_model(directory, model, schema, name)
+    return effective_workers
+
+
 async def _prepare_model(directory, admission, model, name, created_by_relation):
     """Prepare indexes before validating every expected tuple in one private heap."""
     schema, datasets = directory._schema(), admission.fence.datasets
@@ -855,6 +951,8 @@ async def _prepare_model(directory, admission, model, name, created_by_relation)
     )
     concurrency = overlay_staging.staging_concurrency(directory) if can_parallelize else 1
     parallel_work_items = None
+    started_at = time.monotonic()
+    chunk_count = 0
     async with directory.db.transaction() as session:
         require_output(await _catalog(directory, name) is None, "rest_artifact_stage_exists")
         await directory._create_provider_directory_artifact_scope_layout(
@@ -871,6 +969,7 @@ async def _prepare_model(directory, admission, model, name, created_by_relation)
             if is_selected
             else []
         )
+        chunk_count = len(work_items)
         if can_parallelize and concurrency > 1 and len(work_items) > 1 and hasattr(session, "execute"):
             parallel_work_items = work_items
         else:
@@ -879,18 +978,27 @@ async def _prepare_model(directory, admission, model, name, created_by_relation)
                     directory, model, name, statement, expected, params_by_name, kind, admission.prepared
                 )
             await _finalize_overlay_inserted_model(directory, model, schema, name)
-            return
-    await overlay_staging.run_parallel_inserts(
-        directory,
-        parallel_work_items,
-        model=model,
-        name=name,
-        enrichment=admission.prepared,
-        insert_fn=_insert_projection,
-        concurrency=concurrency,
+    if parallel_work_items is None:
+        _record_overlay_staging_timing(admission, model.__tablename__, started_at, chunk_count, 1)
+        return
+    effective_workers = await _run_parallel_inserted_model(
+        directory, admission, model, schema, name, parallel_work_items, concurrency
     )
-    async with directory.db.transaction():
-        await _finalize_overlay_inserted_model(directory, model, schema, name)
+    _record_overlay_staging_timing(admission, model.__tablename__, started_at, chunk_count, effective_workers)
+
+
+def _record_overlay_staging_timing(admission, table_name, started_at, chunk_count, effective_concurrency):
+    elapsed_seconds = round(time.monotonic() - started_at, 3)
+    admission.prepared.setdefault("overlay_staging_seconds", {})[table_name] = elapsed_seconds
+    strategy = admission.prepared.get("overlay_staging_strategies", {}).get(table_name, "none")
+    logging.getLogger(__name__).info(
+        "Overlay staging complete: table=%s strategy=%s chunks=%d concurrency=%d seconds=%.3f",
+        table_name,
+        strategy,
+        chunk_count,
+        effective_concurrency,
+        elapsed_seconds,
+    )
 
 
 async def _prepare(directory, admission, relation_by_table, created_by_relation):
