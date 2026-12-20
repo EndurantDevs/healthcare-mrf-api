@@ -283,13 +283,14 @@ async def test_estimate_scoped_role_rows_uses_bounded_index_probe_and_savepoint(
 
     async def fake_scalar(sql: str, **kwargs):
         events.append((sql, kwargs))
-        return 42
+        return True if "SELECT EXISTS (" in sql else 42
 
     fake_fhir = SimpleNamespace(
         db=SimpleNamespace(
             _transaction_binding=lambda: object(),
             transaction=tx,
             scalar=fake_scalar,
+            status=AsyncMock(),
         )
     )
     estimate = await role_parallel._estimate_scoped_role_rows(
@@ -298,13 +299,13 @@ async def test_estimate_scoped_role_rows_uses_bounded_index_probe_and_savepoint(
     assert estimate == 42
     assert events[0][0] == "savepoint_enter"
     assert events[-1][0] == "savepoint_exit"
-    probe_sql, probe_kwargs = events[1]
-    assert "pg_stats" not in probe_sql
-    assert "LIMIT :row_limit" in probe_sql
-    assert "idx.indkey[0]" in probe_sql
-    assert "att.attname = 'source_id'" in probe_sql
-    assert probe_kwargs["row_limit"] == 250_000
-    assert probe_kwargs["source_ids"] == ["new_unstats_source"]
+    index_probe_sql = events[1][0]
+    assert "idx.indkey[0]" in index_probe_sql
+    assert "att.attname = 'source_id'" in index_probe_sql
+    sample_probe_sql, sample_kwargs = next((sql, kw) for sql, kw in events if "LIMIT :row_limit" in sql)
+    assert "pg_stats" not in sample_probe_sql
+    assert sample_kwargs["row_limit"] == 250_000
+    assert sample_kwargs["source_ids"] == ["new_unstats_source"]
     assert (
         await role_parallel._estimate_scoped_role_rows(
             fake_fhir, "mrf.provider_directory_practitioner_role", ["src-1"], limit=0
@@ -312,10 +313,10 @@ async def test_estimate_scoped_role_rows_uses_bounded_index_probe_and_savepoint(
         is None
     )
 
-    async def fake_no_index(_sql: str, **_kwargs):
-        return None
+    async def is_index_missing(_sql: str, **_kwargs):
+        return False
 
-    fake_fhir.db.scalar = fake_no_index
+    fake_fhir.db.scalar = is_index_missing
     assert (
         await role_parallel._estimate_scoped_role_rows(
             fake_fhir, "mrf.provider_directory_practitioner_role", ["src-1"], limit=250_000
@@ -737,7 +738,11 @@ def test_serving_recovery_require_heap_allows_partitioned_overlay():
 
 def test_snapshot_sql_allows_overlay_list_source_id_and_locks_only():
     assert "LIST (source_id)" in snapshot._SNAPSHOT_RELATIONS_SQL
-    assert "EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhparent=c.oid)" in snapshot._SNAPSHOT_RELATIONS_SQL
+    overlay_section = snapshot._SNAPSHOT_RELATIONS_SQL.split("pg_catalog.pg_get_partkeydef(c.oid)='LIST (source_id)'")[
+        1
+    ]
+    assert "AS overlay_partition_root" in overlay_section
+    assert "EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhparent=c.oid)" not in overlay_section
     assert "provider_directory_address_overlay" in snapshot._OVERLAY_PARTITION_ROOTS
 
 
@@ -820,9 +825,103 @@ async def test_read_office_statuses_handles_empty_and_rejects_unprunable_ids():
         await read_office_statuses(execute_mock, None, "SELECT :overlay_source_ids", ["legacy:1"], [])
 
 
+def _expected_partition_catalog_rows():
+    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+
+    return [
+        (
+            f"i{position}",
+            signature[0],
+            signature[1],
+            signature[2],
+            signature[3],
+            True,
+            True,
+            True,
+            signature[4],
+            signature[5],
+            list(signature[6]),
+            list(signature[7]),
+            list(signature[8]),
+            list(signature[9]),
+            signature[10],
+            signature[11],
+        )
+        for position, signature in enumerate(
+            sorted(overlay_partitioning.expected_partition_index_signatures(), key=str)
+        )
+    ]
+
+
+def _index_catalog_row(index_name, is_unique, num_cols, columns, opclasses, collations, predicate):
+    return (
+        index_name,
+        "btree",
+        is_unique,
+        False,
+        False,
+        True,
+        True,
+        True,
+        num_cols,
+        num_cols,
+        columns,
+        opclasses,
+        collations,
+        [0] * num_cols,
+        predicate,
+        None,
+    )
+
+
+def _invalid_partition_index_mutations(valid_rows):
+    """Build mutated catalog index row sets that must fail structural signature validation."""
+
+    def replace_matching(column_list, new_tuple):
+        return [new_tuple if entry[10] == column_list else entry for entry in valid_rows]
+
+    source_cols = ["source_record_id", "source_id"]
+    return (
+        replace_matching(
+            source_cols,
+            _index_catalog_row(
+                "i0",
+                True,
+                3,
+                [*source_cols, "npi"],
+                ["text_ops", "text_ops", "int8_ops"],
+                ["default", "default", ""],
+                None,
+            ),
+        ),
+        replace_matching(
+            ["phone_number", "npi"],
+            _index_catalog_row(
+                "i3",
+                False,
+                2,
+                ["phone_number", "npi"],
+                ["text_ops", "int8_ops"],
+                ["default", ""],
+                "(phone_number IS NOT NULL)",
+            ),
+        ),
+        replace_matching(
+            ["npi"],
+            _index_catalog_row("i4", False, 1, ["npi"], ["uuid_ops"], [""], None),
+        ),
+        replace_matching(
+            source_cols,
+            _index_catalog_row(
+                "i0", True, 2, source_cols, ["text_ops", "text_ops"], ["default", "default"], "(source_id IS NOT NULL)"
+            ),
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_ensure_address_overlay_accepts_semantic_partitioned_indexes():
-    """Partitioned overlay validation requires exact unique key columns and non-partial uniqueness."""
+    """Partitioned overlay validation requires exact canonical 7-index structural signatures."""
     catalog_row = (
         [
             "lat",
@@ -838,12 +937,7 @@ async def test_ensure_address_overlay_accepts_semantic_partitioned_indexes():
         "LIST (source_id)",
         True,
     )
-    base_indexes = [
-        (False, False, True, True, ["npi"]),
-        (False, False, True, True, ["address_key"]),
-        (False, False, True, True, ["source_id"]),
-        (False, False, False, True, ["phone_number", "npi"]),
-    ]
+    valid_rows = _expected_partition_catalog_rows()
 
     def make_dir(index_rows):
         return SimpleNamespace(
@@ -857,23 +951,16 @@ async def test_ensure_address_overlay_accepts_semantic_partitioned_indexes():
             address_overlay_member_column_sql=lambda s: "",
             _create_provider_directory_address_overlay_indexes=AsyncMock(),
             db=SimpleNamespace(
-                first=AsyncMock(return_value=catalog_row),
-                all=AsyncMock(return_value=index_rows),
-                status=AsyncMock(),
+                first=AsyncMock(return_value=catalog_row), all=AsyncMock(return_value=index_rows), status=AsyncMock()
             ),
         )
 
-    valid_dir = make_dir([(True, False, True, True, ["source_record_id", "source_id"]), *base_indexes])
+    valid_dir = make_dir(valid_rows)
     await overlay_schema.ensure_address_overlay_table(valid_dir, "mrf")
     valid_dir.db.status.assert_not_awaited()
-
-    extra_col_dir = make_dir([(True, False, True, True, ["source_record_id", "source_id", "npi"]), *base_indexes])
-    with pytest.raises(RuntimeError, match="missing required indexes"):
-        await overlay_schema.ensure_address_overlay_table(extra_col_dir, "mrf")
-
-    partial_unique_dir = make_dir([(True, False, False, True, ["source_record_id", "source_id"]), *base_indexes])
-    with pytest.raises(RuntimeError, match="missing required indexes"):
-        await overlay_schema.ensure_address_overlay_table(partial_unique_dir, "mrf")
+    for mutated_rows in _invalid_partition_index_mutations(valid_rows):
+        with pytest.raises(RuntimeError, match="missing required indexes"):
+            await overlay_schema.ensure_address_overlay_table(make_dir(mutated_rows), "mrf")
 
 
 @pytest.mark.asyncio

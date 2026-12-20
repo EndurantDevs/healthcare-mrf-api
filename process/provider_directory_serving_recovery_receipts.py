@@ -70,7 +70,6 @@ def _require_heap(native, owner=None, *, is_partitioned_overlay_allowed: bool = 
     is_valid_partitioned_overlay = (
         is_partitioned_overlay_allowed
         and topology["kind"] == "p"
-        and topology["children"] > 0
         and topology["parents"] == 0
         and not topology["partition"]
     )
@@ -98,7 +97,7 @@ async def _require_partitioned_leaves_logged(driver, schema, relname):
         "    JOIN pg_catalog.pg_class AS c ON c.oid = pt.relid "
         "    JOIN pg_catalog.pg_namespace AS n ON n.nspname = $2 "
         "   WHERE pt.level > 0"
-        "), false)",
+        "), true)",
         qualified(schema, relname),
         schema,
     )
@@ -512,12 +511,89 @@ async def retain(database, schema, expected, *, generation, phase="forward"):
     return {"schema": schema, "relation": name}
 
 
+_OVERLAY_INDEX_SUFFIX_BY_SIGNATURE = {
+    ("btree", True, False, True, ("source_record_id",), None, None): "pkey",
+    ("btree", True, False, False, ("source_record_id", "source_id"), None, None): "source_record_idx",
+    ("btree", True, False, False, ("source_record_id",), None, None): "source_record_idx",
+    (
+        "btree",
+        False,
+        False,
+        False,
+        ("source_id", "last_seen_run_id", "resource_type", "resource_id"),
+        None,
+        None,
+    ): "source_run_resource_idx",
+    (
+        "btree",
+        False,
+        False,
+        False,
+        ("npi", "premise_key"),
+        "(premise_key IS NOT NULL)",
+        None,
+    ): "npi_premise_key_idx",
+    (
+        "btree",
+        False,
+        False,
+        False,
+        ("phone_number", "npi"),
+        "((phone_number IS NOT NULL) AND ((phone_number)::text <> ''::text))",
+        None,
+    ): "phone_idx",
+    ("btree", False, False, False, ("npi",), None, None): "npi_idx",
+    ("btree", False, False, False, ("address_key",), None, None): "address_key_idx",
+    ("btree", False, False, False, ("source_id",), None, None): "source_idx",
+}
+
+
+async def _restore_overlay_index_names(database, schema, target_relname):
+    """Restore canonical parent index names matched by structural catalog signature."""
+    _session, driver, _actor = await ordinary(database)
+    actual_rows = await driver.fetch(
+        "SELECT c.relname::text AS relname, am.amname::text AS method, i.indisunique, "
+        "i.indisexclusion, i.indisprimary, pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate, "
+        "pg_catalog.pg_get_expr(i.indexprs, i.indrelid) AS expression, "
+        "ARRAY(SELECT a.attname::text FROM unnest(i.indkey::smallint[]) WITH ORDINALITY x(num, pos) "
+        "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = x.num "
+        "ORDER BY x.pos) AS keys "
+        "FROM pg_catalog.pg_index i "
+        "JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_catalog.pg_am am ON am.oid = c.relam "
+        "WHERE i.indrelid = to_regclass($1) ORDER BY c.relname",
+        qualified(schema, target_relname),
+    )
+    for index_row in actual_rows:
+        current_name = str(index_row["relname"])
+        if not current_name.startswith("pdsrv_i_"):
+            continue
+        signature = (
+            str(index_row["method"]),
+            bool(index_row["indisunique"]),
+            bool(index_row["indisexclusion"]),
+            bool(index_row["indisprimary"]),
+            tuple(str(column_name) for column_name in (index_row["keys"] or ())),
+            str(index_row["predicate"]) if index_row["predicate"] is not None else None,
+            str(index_row["expression"]) if index_row["expression"] is not None else None,
+        )
+        suffix = _OVERLAY_INDEX_SUFFIX_BY_SIGNATURE.get(signature)
+        if suffix is None:
+            continue
+        canonical_name = f"{target_relname}_{suffix}"
+        if current_name != canonical_name:
+            await rename(database, schema, current_name, canonical_name, index=True)
+
+
 async def restore(database, schema, expected, *, prepared):
-    """Restore validated old data by the prepared retained qualified name."""
+    """Restore validated old data and canonical parent index names by structural signature."""
     retained = decoded(prepared.receipt_json)["native"]["relname"]
     actual = await recheck_prepared(database, prepared, retained)
     require_relation(expected, actual, renamed=True)
-    await rename(database, schema, retained, expected["native"]["relname"])
+    target_relname = expected["native"]["relname"]
+    await rename(database, schema, retained, target_relname)
+    if target_relname == ROOTS[0]:
+        await _restore_overlay_index_names(database, schema, target_relname)
 
 
 def has_same_relation(expected, actual):

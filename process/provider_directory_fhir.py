@@ -7670,6 +7670,7 @@ def provider_directory_address_corroboration_sql(
     *,
     view_name: str = PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW,
     has_member_record_ids: bool = True,
+    scoped_sources: bool = False,
 ) -> str:
     """Build a view that corroborates role-bound Provider Directory addresses.
 
@@ -7683,12 +7684,14 @@ def provider_directory_address_corroboration_sql(
     view_ref = _qt(schema, view_name)
     plan_ref_resource_id_expr = _sql_reference_resource_id("plan_ref.value", "InsurancePlan")
     network_ref_resource_id_expr = _sql_reference_resource_id("network_ref.value", "Organization")
+    source_filter_sql = " AND overlay.source_id = ANY(CAST(:source_ids AS varchar[]))" if scoped_sources else ""
     return _render_provider_directory_sql(
         "provider_directory_address_corroboration.sql",
         {
             "VIEW_REF": view_ref,
             "ADDRESS_OVERLAY_REF": _qt(schema, PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
             "OVERLAY_MEMBER_ARRAY_SQL": overlay_schema.corroboration_member_array_sql(has_member_record_ids),
+            "OVERLAY_SOURCE_FILTER_SQL": source_filter_sql,
             "PRACTITIONER_ROLE_REF": _qt(schema, "provider_directory_practitioner_role"),
             "PRACTITIONER_REF": _qt(schema, "provider_directory_practitioner"),
             "LOCATION_REF": _qt(schema, "provider_directory_location"),
@@ -7711,12 +7714,16 @@ async def publish_provider_directory_address_corroboration_view(db_schema: str |
 
 
 def provider_directory_address_corroboration_select_sql(
-    db_schema: str | None = None, *, has_member_record_ids: bool = True
+    db_schema: str | None = None,
+    *,
+    has_member_record_ids: bool = True,
+    scoped_sources: bool = False,
 ) -> str:
     """Build SQL for provider directory address corroboration select."""
-    return overlay_schema.corroboration_select_sql(
-        sys.modules[__name__], db_schema, has_member_record_ids=has_member_record_ids
-    )
+    options_by_name: dict[str, bool] = {"has_member_record_ids": has_member_record_ids}
+    if scoped_sources:
+        options_by_name["scoped_sources"] = True
+    return overlay_schema.corroboration_select_sql(sys.modules[__name__], db_schema, **options_by_name)
 
 
 def _drop_address_corroboration_sql(schema: str, relation: str) -> str:
@@ -7826,6 +7833,8 @@ class ProviderDirectoryPreparedArtifactStage:
     retain_on_failed_bundle: bool = False
     resume_checkpoint: tuple[str, str] | None = None
     profile_initial_build: Any = None
+    partition_swap_plan: Any = None
+    retired_overlay_relation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -7959,12 +7968,25 @@ class ProviderDirectoryArtifactBundle:
                 schema,
                 build_id,
             )
+        overlay_stages = [
+            stage
+            for stage in self.stages
+            if getattr(stage, "partition_swap_plan", None) is not None
+            or getattr(stage, "retired_overlay_relation", None) is not None
+            or stage.target_relation == PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
+        ]
+        if overlay_stages:
+            from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+            await overlay_cutover.cleanup_bundle_swap_stages(sys.modules[__name__], overlay_stages)
         return len(self.stages) + int(self.profile_delta is not None)
 
     async def cleanup(self) -> None:
         """Remove every stage name that was not consumed by promotion."""
         for stage in reversed(self.stages):
             if self.promoted and stage.profile_initial_build is not None:
+                continue
+            if self.promoted and getattr(stage, "partition_swap_plan", None) is not None:
                 continue
             if stage.retain_on_failed_bundle and not self.promoted:
                 continue
@@ -8179,25 +8201,9 @@ async def _is_provider_directory_artifact_promotion_committed(
 
 async def _match_provider_directory_artifact_promotion(identities, dataset_fence):
     """Match all components inside the caller-owned coherent readback scope."""
-    from process.provider_directory_artifact_bundle_preparation import artifact_publication
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
 
-    if not identities or any(identity.publication_revision is None for identity in identities):
-        return False
-    for identity in identities:
-        stage = identity.stage
-        await _lock_provider_directory_artifact_live_tables(stage.schema, (stage.target_relation,), read_only=True)
-        publication = await artifact_publication(sys.modules[__name__], stage.schema, stage.target_relation)
-        stages_absent = await db.scalar(
-            "SELECT to_regclass(:stage) IS NULL AND to_regclass(:old) IS NULL",
-            stage=_qt(stage.schema, stage.stage_table),
-            old=_qt(stage.schema, f"{stage.target_relation}_old"),
-        )
-        persistence = await _provider_directory_relation_attribute(
-            stage.schema, stage.target_relation, "relpersistence"
-        )
-        if publication != (True, identity.publication_revision) or not stages_absent or persistence != "p":
-            return False
-    return dataset_fence is None or await _is_provider_directory_dataset_cutover_committed(dataset_fence)
+    return await overlay_cutover.is_artifact_promotion_matching(sys.modules[__name__], identities, dataset_fence)
 
 
 async def _is_provider_directory_dataset_cutover_committed(
@@ -8358,18 +8364,21 @@ async def _lock_provider_directory_artifact_tables(
     read_only: bool = False,
 ) -> None:
     for relation in relations:
-        if await _provider_directory_relation_attribute(schema, relation, "relkind") in {"r", "p"}:
+        relkind = await _provider_directory_relation_attribute(schema, relation, "relkind")
+        if relkind in {"r", "p"}:
             mode = "ACCESS SHARE" if read_only else "ACCESS EXCLUSIVE"
-            await db.status(f"LOCK TABLE {_qt(schema, relation)} IN {mode} MODE NOWAIT;")
+            only_prefix = "ONLY " if relkind == "p" else ""
+            await db.status(f"LOCK TABLE {only_prefix}{_qt(schema, relation)} IN {mode} MODE NOWAIT;")
 
 
 async def _prepare_provider_directory_artifact_stage(schema: str, stage_table: str) -> None:
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
     from process.provider_directory_artifact_bundle_preparation import freeze_artifact_stage
     from process.provider_directory_cms_preparation import active_nonprofile_sql_transaction, check_stage_logging
 
     await check_stage_logging(sys.modules[__name__], schema, stage_table)
     async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-        await db.status(f"ALTER TABLE {_qt(schema, stage_table)} SET LOGGED;")
+        await overlay_cutover.set_stage_logged_for_kind(sys.modules[__name__], schema, stage_table)
         await _assert_provider_directory_logged_relation(schema, stage_table)
         await freeze_artifact_stage(sys.modules[__name__], schema, stage_table)
 
@@ -8405,16 +8414,25 @@ async def _assert_provider_directory_artifact_build_fence(stage: ProviderDirecto
 
 def _provider_directory_prepared_stage_relations(
     stage: ProviderDirectoryPreparedArtifactStage,
-) -> tuple[str, str, str]:
-    rollback_name = getattr(stage.build_fence, "rollback_relation", None)
-    return (stage.stage_table, stage.target_relation, rollback_name or f"{stage.target_relation}_old")
+) -> tuple[str, ...]:
+    plan = getattr(stage, "partition_swap_plan", None)
+    if plan is not None:
+        return (*plan.candidate_relations, stage.target_relation)
+    retired_name = getattr(stage.build_fence, "rollback_relation", None) or getattr(
+        stage, "retired_overlay_relation", None
+    )
+    return (stage.stage_table, stage.target_relation, retired_name or f"{stage.target_relation}_old")
 
 
 async def _install_provider_directory_prepared_stage(
     stage: ProviderDirectoryPreparedArtifactStage,
 ) -> None:
+    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
     from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
 
+    if getattr(stage, "partition_swap_plan", None) is not None:
+        await overlay_partitioning.install_partition_swap_stage(sys.modules[__name__], stage)
+        return
     schema, stage_ref, target_ref = (
         stage.schema,
         _qt(stage.schema, stage.stage_table),
@@ -8426,15 +8444,20 @@ async def _install_provider_directory_prepared_stage(
     )
     await serving_recovery.retain_overlay(sys.modules[__name__], stage)
     rollback_name = getattr(stage.build_fence, "rollback_relation", None)
-    old_relation = rollback_name or f"{stage.target_relation}_old"
+    retired_name = rollback_name or getattr(stage, "retired_overlay_relation", None)
+    old_relation = retired_name or f"{stage.target_relation}_old"
     target_kind = await _provider_directory_relation_attribute(schema, stage.target_relation, "relkind")
-    await db.status(_drop_address_corroboration_sql(schema, old_relation))
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+    await overlay_cutover.prepare_retired_stage_slot(
+        sys.modules[__name__], schema, old_relation, has_retired_name=bool(retired_name)
+    )
     if target_kind in {"r", "p"}:
         await db.status(f"ALTER TABLE {target_ref} RENAME TO {_q(old_relation)};")
-        if rollback_name and stage.target_relation == PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE:
-            from process.provider_directory_address_overlay_verify import rename_overlay_indexes
-
-            await rename_overlay_indexes(sys.modules[__name__], schema, stage.target_relation, old_relation)
+        if retired_name:
+            await overlay_cutover.rename_retired_target_indexes(
+                sys.modules[__name__], schema, stage.target_relation, old_relation
+            )
     elif target_kind in {"v", "m"}:
         await db.status(_drop_address_corroboration_sql(schema, stage.target_relation))
     elif target_kind is not None:
@@ -8448,7 +8471,12 @@ async def _finish_provider_directory_prepared_stage(
     from process.provider_directory_published_source_replacement import require_retained_output
 
     await require_retained_output(sys.modules[__name__], stage)
-    if not getattr(stage.build_fence, "rollback_relation", None):
+    if getattr(stage, "partition_swap_plan", None) is not None:
+        await _assert_provider_directory_logged_relation(stage.schema, stage.target_relation)
+        return
+    if not getattr(stage.build_fence, "rollback_relation", None) and not getattr(
+        stage, "retired_overlay_relation", None
+    ):
         await db.status(_drop_address_corroboration_sql(stage.schema, f"{stage.target_relation}_old"))
     await stage.rename_stage_indexes(stage.schema, stage.stage_table)
     await _assert_provider_directory_logged_relation(stage.schema, stage.target_relation)
@@ -8791,14 +8819,28 @@ async def _promote_provider_directory_artifact_stage_transaction(
     build_fence: ProviderDirectoryArtifactBuildFence | None,
     cutover_timeout: asyncio.Timeout | None = None,
     promotion_identities: tuple[ProviderDirectoryArtifactPromotionIdentity, ...] = (),
+    partition_swap_plan: Any = None,
 ) -> None:
     """Run only the bounded metadata swap inside one database transaction."""
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+
+    retired_overlay_relation = next(
+        (
+            getattr(identity.stage, "retired_overlay_relation", None)
+            for identity in promotion_identities
+            if getattr(identity.stage, "retired_overlay_relation", None)
+        ),
+        None,
+    )
     prepared_stage = ProviderDirectoryPreparedArtifactStage(
         schema=schema,
         stage_table=stage_table,
         target_relation=target_relation,
         rename_stage_indexes=rename_stage_indexes,
         build_fence=build_fence,
+        partition_swap_plan=partition_swap_plan,
+        retired_overlay_relation=retired_overlay_relation,
     )
     async with profile_artifact_custody.cutover_transaction(sys.modules[__name__], "stage", prepared_stage):
         await db.status(f"SET LOCAL lock_timeout = '{PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_LOCK_TIMEOUT}';")
@@ -8808,18 +8850,17 @@ async def _promote_provider_directory_artifact_stage_transaction(
         await _verify_active_profile_selection_at_cutover()
         active_fence = _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.get()
         if active_fence is not None:
-            await _lock_artifact_cutover_fence(
-                active_fence,
-            )
-        _tighten_provider_directory_artifact_cutover_timeout(
-            cutover_timeout,
-            active_fence,
-        )
+            await _lock_artifact_cutover_fence(active_fence)
+        _tighten_provider_directory_artifact_cutover_timeout(cutover_timeout, active_fence)
         await _assert_provider_directory_artifact_build_fence(prepared_stage)
-        await _lock_provider_directory_artifact_tables(
-            schema,
-            _provider_directory_prepared_stage_relations(prepared_stage),
-        )
+        if partition_swap_plan is not None:
+            await overlay_partitioning.lock_partition_swap_relations_nowait(
+                db.status, sys.modules[__name__], schema, target_relation, partition_swap_plan
+            )
+        else:
+            await _lock_provider_directory_artifact_tables(
+                schema, _provider_directory_prepared_stage_relations(prepared_stage)
+            )
         await _observe_provider_directory_artifact_promotion_revisions(promotion_identities, before=True)
         await _install_provider_directory_prepared_stage(prepared_stage)
         await _finish_provider_directory_prepared_stage(prepared_stage)
@@ -8827,6 +8868,7 @@ async def _promote_provider_directory_artifact_stage_transaction(
         if active_fence is not None:
             await _promote_provider_directory_artifact_datasets(active_fence)
         await _observe_provider_directory_artifact_promotion_revisions(promotion_identities)
+        overlay_cutover.record_promoted_overlay_revision(sys.modules[__name__], promotion_identities)
 
 
 def _provider_directory_profile_delta_stage_identities(
@@ -11534,10 +11576,13 @@ async def _apply_locked_provider_directory_artifact_bundle(
             profile_delta,
             pending_commit_items=len(relation_names) + (len(active_fence.datasets) if active_fence else 0),
         )
+        await _finalize_provider_directory_profile_delta_scratch(profile_delta)
     initial_cutover = await profile_initial.prepare_cutover(sys.modules[__name__], ordered_stages, active_fence)
     await profile_initial.arm_cutover(sys.modules[__name__], initial_cutover, cutover_timeout, active_fence)
-    await _lock_provider_directory_artifact_live_tables(
-        schema, live_names.union(publication.extra_live_relations), **publication.lock_options
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+    await overlay_cutover.lock_bundle_live_and_swap_relations(
+        sys.modules[__name__], ordered_stages, schema, live_names, publication
     )
     await _observe_provider_directory_artifact_promotion_revisions(publication.promotion_identities, before=True)
     if publication.before_swaps is not None:
@@ -11553,9 +11598,8 @@ async def _apply_locked_provider_directory_artifact_bundle(
 
 
 async def _finish_provider_directory_artifact_delta_cutover(profile_delta, applied_rows):
-    """Complete delta accounting and cleanup before binding publication's committed-state expectation."""
+    """Complete delta accounting before binding publication's committed-state expectation."""
     capacity_forecast = await _finish_provider_directory_profile_delta(profile_delta, applied_rows)
-    await _finalize_provider_directory_profile_delta_scratch(profile_delta)
     if capacity_forecast is not None:
         await _validate_profile_delta_total_wal(_provider_directory_profile_capacity_admission(), capacity_forecast)
     return capacity_forecast
@@ -11626,6 +11670,9 @@ async def _promote_provider_directory_artifact_bundle_transaction(
         if capacity_forecast is not None:
             await _validate_profile_delta_total_wal(_provider_directory_profile_capacity_admission(), capacity_forecast)
         await _observe_provider_directory_artifact_promotion_revisions(promotion_identities)
+        from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+        overlay_cutover.record_promoted_overlay_revision(sys.modules[__name__], promotion_identities)
 
 
 async def _is_artifact_bundle_promotion_committed(
@@ -11745,6 +11792,16 @@ async def _retry_provider_directory_artifact_bundle_promotion(
     profile_delta: ProviderDirectoryPreparedProfileDelta | None = None,
 ) -> None:
     """Retry transient lock conflicts without rebuilding immutable stages."""
+    if _provider_directory_profile_capacity_admission() is None and any(
+        getattr(stage, "partition_swap_plan", None) is not None for stage in stages
+    ):
+        from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+        delta_args_by_name = {} if profile_delta is None else {"profile_delta": profile_delta}
+        await overlay_cutover.retry_promotion_if_swap(
+            sys.modules[__name__], lambda: _promote_provider_directory_artifact_bundle(stages, **delta_args_by_name)
+        )
+        return
     for attempt_index in range(PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS):
         try:
             if profile_delta is None:
@@ -11780,6 +11837,11 @@ async def _remove_provider_directory_artifact_stage(
 
     if await is_stage_cleanup_handled(sys.modules[__name__], stage):
         return
+    if getattr(stage, "partition_swap_plan", None) is not None:
+        from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+        await overlay_cutover.drop_removed_stage(sys.modules[__name__], stage)
+        return
     stage_ref = _qt(stage.schema, stage.stage_table)
     try:
         await _provider_directory_profile_capacity_status(f"DROP TABLE IF EXISTS {stage_ref};")
@@ -11797,6 +11859,9 @@ async def _promote_provider_directory_artifact_stage(
     target_relation: str,
     rename_stage_indexes: Callable[[str, str], Awaitable[None]],
     build_fence: ProviderDirectoryArtifactBuildFence | None = None,
+    *,
+    partition_swap_plan: Any = None,
+    retired_overlay_relation: str | None = None,
 ) -> None:
     """Apply a hard wall-clock deadline to the live artifact cutover."""
 
@@ -11806,6 +11871,8 @@ async def _promote_provider_directory_artifact_stage(
         target_relation=target_relation,
         rename_stage_indexes=rename_stage_indexes,
         build_fence=build_fence,
+        partition_swap_plan=partition_swap_plan,
+        retired_overlay_relation=retired_overlay_relation,
     )
     promotion_identities = await _capture_provider_directory_artifact_promotion_identities((stage,))
     dataset_fence = _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.get()
@@ -11815,6 +11882,9 @@ async def _promote_provider_directory_artifact_stage(
                 dataset_fence,
             )
         ) as cutover_timeout:
+            tx_options_by_name: dict[str, Any] = {"promotion_identities": promotion_identities}
+            if partition_swap_plan is not None:
+                tx_options_by_name["partition_swap_plan"] = partition_swap_plan
             await _promote_provider_directory_artifact_stage_transaction(
                 schema,
                 stage_table,
@@ -11822,16 +11892,19 @@ async def _promote_provider_directory_artifact_stage(
                 rename_stage_indexes,
                 build_fence,
                 cutover_timeout,
-                promotion_identities=promotion_identities,
+                **tx_options_by_name,
             )
-    except TimeoutError:
+    except Exception as promotion_error:
+        if not isinstance(promotion_error, TimeoutError) and partition_swap_plan is None:
+            raise
         if await _is_provider_directory_artifact_promotion_committed(
             promotion_identities,
             dataset_fence,
         ):
             LOGGER.warning(
-                "Provider Directory artifact cutover timed out after commit; "
+                "Provider Directory artifact cutover acknowledgement was lost after commit (%s); "
                 "verified promoted target by exact logical revision: %s",
+                type(promotion_error).__name__,
                 target_relation,
             )
             return
@@ -11844,7 +11917,30 @@ async def _retry_provider_directory_artifact_promotion(
     target_relation: str,
     rename_stage_indexes: Callable[[str, str], Awaitable[None]],
     build_fence: ProviderDirectoryArtifactBuildFence | None,
+    *,
+    partition_swap_plan: Any = None,
+    retired_overlay_relation: str | None = None,
 ) -> None:
+    promo_options_by_name: dict[str, Any] = {}
+    if partition_swap_plan is not None:
+        promo_options_by_name["partition_swap_plan"] = partition_swap_plan
+    if retired_overlay_relation is not None:
+        promo_options_by_name["retired_overlay_relation"] = retired_overlay_relation
+    if partition_swap_plan is not None:
+        from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+        await overlay_cutover.retry_promotion_if_swap(
+            sys.modules[__name__],
+            lambda: _promote_provider_directory_artifact_stage(
+                schema,
+                stage_table,
+                target_relation,
+                rename_stage_indexes,
+                build_fence,
+                **promo_options_by_name,
+            ),
+        )
+        return
     for attempt_index in range(PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS):
         try:
             await _promote_provider_directory_artifact_stage(
@@ -11853,6 +11949,7 @@ async def _retry_provider_directory_artifact_promotion(
                 target_relation,
                 rename_stage_indexes,
                 build_fence,
+                **promo_options_by_name,
             )
             return
         except Exception as exc:
@@ -11870,28 +11967,20 @@ async def _cutover_provider_directory_artifact_stage(
     target_relation: str,
     rename_stage_indexes: Callable[[str, str], Awaitable[None]],
     build_fence: ProviderDirectoryArtifactBuildFence | None = None,
+    partition_swap_plan: Any = None,
 ) -> None:
     """Promote a prepared stage without ever changing a live table's persistence."""
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
 
-    stage_ref = _qt(schema, stage_table)
-    is_promotion_started = False
-    try:
-        await _prepare_provider_directory_artifact_stage(schema, stage_table)
-        is_promotion_started = True
-        await _retry_provider_directory_artifact_promotion(
-            schema,
-            stage_table,
-            target_relation,
-            rename_stage_indexes,
-            build_fence,
-        )
-        await _assert_provider_directory_logged_relation(schema, target_relation)
-    except BaseException as exc:
-        if not is_promotion_started or isinstance(exc, Exception):
-            from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-            await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(sys.modules[__name__], stage_ref)
-        raise
+    await overlay_cutover.run_cutover_with_cleanup(
+        sys.modules[__name__],
+        schema,
+        stage_table,
+        target_relation,
+        rename_stage_indexes,
+        build_fence,
+        partition_swap_plan=partition_swap_plan,
+    )
 
 
 async def _swap_address_corroboration_stage(
@@ -11917,14 +12006,16 @@ async def _populate_address_corroboration_stage(
     target_ref: str,
     select_sql: str,
     source_ids: list[str],
+    *,
+    target_kind: str | None = "",
 ) -> int:
     """Create a stage while retaining corroboration outside a source scope."""
-    target_kind = await _provider_directory_relation_attribute(
-        schema,
-        PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW,
-        "relkind",
+    resolved_kind = (
+        await _provider_directory_relation_attribute(schema, PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW, "relkind")
+        if target_kind == ""
+        else target_kind
     )
-    if source_ids and target_kind is not None:
+    if source_ids and resolved_kind is not None:
         await db.status(
             f"""
             CREATE UNLOGGED TABLE {stage_ref} AS
@@ -11939,7 +12030,7 @@ async def _populate_address_corroboration_stage(
             source_ids=source_ids,
         )
         copied_existing = int(await db.scalar(f"SELECT COUNT(*) FROM {stage_ref};") or 0)
-        await db.status(f"INSERT INTO {stage_ref}\n{select_sql};")
+        await db.status(f"INSERT INTO {stage_ref}\n{select_sql};", source_ids=source_ids)
         return copied_existing
     await db.status(f"CREATE UNLOGGED TABLE {stage_ref} AS\n{select_sql};")
     return 0
@@ -11960,8 +12051,7 @@ def _address_corroboration_publication_metrics(
         "network_catalog": network_catalog_metrics,
     }
     if source_ids:
-        metrics_by_field["copied_existing"] = copied_existing
-        metrics_by_field["source_ids"] = source_ids
+        metrics_by_field["copied_existing"], metrics_by_field["source_ids"] = copied_existing, source_ids
     return metrics_by_field
 
 
@@ -11977,8 +12067,7 @@ async def _address_corroboration_network_metrics(
         return metrics_override
     if refresh_network_catalog:
         return await publish_provider_directory_network_catalog(
-            schema,
-            **({"source_ids": source_ids} if source_ids else {}),
+            schema, **({"source_ids": source_ids} if source_ids else {})
         )
     return await _ensure_provider_directory_network_catalog_populated(schema)
 
@@ -11990,6 +12079,8 @@ async def _prepared_address_corroboration_result(
     build_fence: ProviderDirectoryArtifactBuildFence,
 ) -> tuple[dict[str, Any], ProviderDirectoryPreparedArtifactStage]:
     """Mark a corroboration stage logged and package it for bundle cutover."""
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
     await _prepare_provider_directory_artifact_stage(schema, stage_table)
     return (
         publish_metrics,
@@ -11999,6 +12090,9 @@ async def _prepared_address_corroboration_result(
             target_relation=PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW,
             rename_stage_indexes=_rename_address_corroboration_stage_indexes,
             build_fence=build_fence,
+            retired_overlay_relation=None
+            if getattr(build_fence, "rollback_relation", None) is not None
+            else overlay_stage_ops.sibling_overlay_stage_table_name(sys.modules[__name__], stage_table),
         ),
     )
 
@@ -12008,11 +12102,7 @@ async def _best_effort_drop_address_corroboration_stage(stage_ref: str) -> None:
     try:
         await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
     except Exception:
-        LOGGER.warning(
-            "Failed to clean provider directory address stage table %s",
-            stage_ref,
-            exc_info=True,
-        )
+        LOGGER.warning("Failed to clean provider directory address stage table %s", stage_ref, exc_info=True)
 
 
 async def _capture_address_corroboration_fence(
@@ -12032,28 +12122,19 @@ async def _build_address_corroboration_stage(
     select_sql: str,
     source_ids: list[str],
     network_catalog_metrics: dict[str, Any],
+    *,
+    target_kind: str | None = "",
 ) -> dict[str, Any]:
     """Populate and index a corroboration stage, returning publish metrics."""
     await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
     copied_existing = await _populate_address_corroboration_stage(
-        schema,
-        stage_ref,
-        target_ref,
-        select_sql,
-        source_ids,
+        schema, stage_ref, target_ref, select_sql, source_ids, target_kind=target_kind
     )
     row_count = int(await db.scalar(f"SELECT COUNT(*) FROM {stage_ref};") or 0)
-    await _create_provider_directory_address_corroboration_indexes(
-        schema,
-        stage_table,
-    )
+    await _create_provider_directory_address_corroboration_indexes(schema, stage_table)
     await db.status(f"ANALYZE {stage_ref};")
     return _address_corroboration_publication_metrics(
-        target_ref,
-        row_count,
-        network_catalog_metrics,
-        source_ids,
-        copied_existing,
+        target_ref, row_count, network_catalog_metrics, source_ids, copied_existing
     )
 
 
@@ -12069,6 +12150,12 @@ async def publish_provider_directory_address_corroboration_table(
     schema = db_schema or _schema()
     relation = PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW
     effective_source_ids = _clean_source_id_list(source_ids)
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+    target_kind = await _provider_directory_relation_attribute(schema, relation, "relkind")
+    overlay_cutover.ensure_corroboration_compatible_with_bundle(
+        sys.modules[__name__], effective_source_ids, target_kind=target_kind
+    )
     network_catalog_metrics = await _address_corroboration_network_metrics(
         schema,
         effective_source_ids,
@@ -12076,17 +12163,12 @@ async def publish_provider_directory_address_corroboration_table(
         metrics_override=network_catalog_metrics_override,
     )
     async with _provider_directory_artifact_build_guard(schema, relation) as build_fence:
-        build_fence = await _capture_address_corroboration_fence(
-            schema,
-            relation,
-            effective_source_ids,
-            build_fence,
-        )
+        build_fence = await _capture_address_corroboration_fence(schema, relation, effective_source_ids, build_fence)
         stage_table = _stage_table_name()
-        stage_ref = _qt(schema, stage_table)
-        target_ref = _qt(schema, relation)
-        has_member_ids = await overlay_schema.has_overlay_member_column(sys.modules[__name__], schema)
-        select_sql = provider_directory_address_corroboration_select_sql(schema, has_member_record_ids=has_member_ids)
+        stage_ref, target_ref = _qt(schema, stage_table), _qt(schema, relation)
+        target_kind, select_sql = await overlay_cutover.resolve_locked_corroboration_plan(
+            sys.modules[__name__], schema, relation, effective_source_ids
+        )
         try:
             publish_result = await _build_address_corroboration_stage(
                 schema,
@@ -12096,21 +12178,11 @@ async def publish_provider_directory_address_corroboration_table(
                 select_sql,
                 effective_source_ids,
                 network_catalog_metrics,
+                target_kind=target_kind,
             )
             if defer_cutover:
-                return await _prepared_address_corroboration_result(
-                    schema,
-                    stage_table,
-                    publish_result,
-                    build_fence,
-                )
-            await _swap_address_corroboration_stage(
-                schema,
-                stage_table,
-                stage_ref,
-                relation,
-                build_fence,
-            )
+                return await _prepared_address_corroboration_result(schema, stage_table, publish_result, build_fence)
+            await _swap_address_corroboration_stage(schema, stage_table, stage_ref, relation, build_fence)
             await db.status(f"ANALYZE {_qt(schema, relation)};")
             return publish_result
         except Exception:
@@ -24917,7 +24989,7 @@ _PROFILE_CAPACITY_NUMERIC_RELATION_SQL = """SELECT c.oid::bigint AS relation_oid
                   (SELECT count(*) FROM pg_rewrite r WHERE r.ev_class=c.oid) AS rule_count,
                   (SELECT count(*) FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid) AS inheritance_count
              FROM pg_class AS c JOIN pg_namespace AS n ON n.oid=c.relnamespace
-             JOIN pg_am AS am ON am.oid=c.relam LEFT JOIN pg_class t ON t.oid=c.reltoastrelid
+             LEFT JOIN pg_am AS am ON am.oid=c.relam LEFT JOIN pg_class t ON t.oid=c.reltoastrelid
              LEFT JOIN pg_am tam ON tam.oid=t.relam WHERE c.oid=CAST(:relation_oid AS oid)"""
 
 
@@ -69704,21 +69776,31 @@ async def _swap_address_overlay_stage(
     stage_ref: str,
     target_ref: str,
     build_fence: ProviderDirectoryArtifactBuildFence | None = None,
+    *,
+    partition_swap_plan: Any = None,
 ) -> None:
     del stage_ref, target_ref
     try:
         await overlay_keys.report_step("promoting stage")
     except BaseException:
+        from process import provider_directory_address_overlay_cutover as overlay_cutover
         from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
 
-        await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(sys.modules[__name__], _qt(schema, stage_table))
+        if partition_swap_plan is not None:
+            await overlay_cutover.cleanup_stage_candidates(sys.modules[__name__], schema, partition_swap_plan)
+        else:
+            await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(sys.modules[__name__], _qt(schema, stage_table))
         raise
+    cutover_options_by_name: dict[str, Any] = {}
+    if partition_swap_plan is not None:
+        cutover_options_by_name["partition_swap_plan"] = partition_swap_plan
     await _cutover_provider_directory_artifact_stage(
         schema=schema,
         stage_table=stage_table,
         target_relation=PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
         rename_stage_indexes=_rename_address_overlay_stage_indexes,
         build_fence=build_fence,
+        **cutover_options_by_name,
     )
 
 
@@ -69853,37 +69935,9 @@ async def _backfill_address_overlay_stage_premise_keys(
     stage_ref: str,
 ) -> int:
     """Replace staged premise keys with the current unmerged archive value."""
-    if not await _is_table_present(schema, "address_archive_v2"):
-        return _coerce_rowcount(
-            await db.status(
-                f"""
-                UPDATE {stage_ref}
-                   SET premise_key = NULL
-                 WHERE premise_key IS NOT NULL;
-                """
-            )
-        )
-    archive_ref = _qt(schema, "address_archive_v2")
-    return _coerce_rowcount(
-        await db.status(
-            f"""
-            WITH desired_premise AS MATERIALIZED (
-                SELECT stage_source.ctid AS stage_row_id,
-                       archive.premise_key
-                  FROM {stage_ref} AS stage_source
-                  LEFT JOIN {archive_ref} AS archive
-                    ON archive.address_key = stage_source.address_key
-                   AND archive.merged_into IS NULL
-                 WHERE stage_source.address_key IS NOT NULL
-            )
-            UPDATE {stage_ref} AS stage_row
-               SET premise_key = desired_premise.premise_key
-              FROM desired_premise
-             WHERE desired_premise.stage_row_id = stage_row.ctid
-               AND stage_row.premise_key IS DISTINCT FROM desired_premise.premise_key;
-            """
-        )
-    )
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+    return await overlay_stage_ops.backfill_stage_premise_keys(sys.modules[__name__], schema, stage_ref)
 
 
 async def _backfill_address_overlay_stage_formatted_addresses(
@@ -69958,40 +70012,11 @@ async def _dedupe_address_overlay_stage(
     source_ids: list[str] | tuple[str, ...] | None = None,
     resource_types: list[str] | tuple[str, ...] | None = None,
 ) -> int:
-    where_clauses: list[str] = []
-    query_param_dict: dict[str, Any] = {}
-    cleaned_source_ids = _clean_source_id_list(source_ids)
-    if cleaned_source_ids:
-        where_clauses.append("source_id = ANY(CAST(:dedupe_source_ids AS varchar[]))")
-        query_param_dict["dedupe_source_ids"] = cleaned_source_ids
-    cleaned_resource_types = [
-        resource_type
-        for resource_type in (_clean_text(resource_type) for resource_type in (resource_types or ()))
-        if resource_type
-    ]
-    if cleaned_resource_types:
-        where_clauses.append("resource_type = ANY(CAST(:dedupe_resource_types AS varchar[]))")
-        query_param_dict["dedupe_resource_types"] = cleaned_resource_types
-    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-    return _coerce_rowcount(
-        await db.status(
-            f"""
-            DELETE FROM {stage_ref} AS stage_row
-             USING (
-                    SELECT
-                        ctid,
-                        row_number() OVER (
-                            PARTITION BY source_record_id
-                            ORDER BY {ADDRESS_OVERLAY_DUPLICATE_ORDER}
-                        ) AS duplicate_rank
-                      FROM {stage_ref}
-                     {where_sql}
-                  ) AS ranked
-             WHERE stage_row.ctid = ranked.ctid
-               AND ranked.duplicate_rank > 1;
-            """,
-            **query_param_dict,
-        )
+    """Remove lower-ranked duplicate source_record_id rows from an overlay stage."""
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+    return await overlay_stage_ops.dedupe_stage_rows(
+        sys.modules[__name__], stage_ref, source_ids=source_ids, resource_types=resource_types
     )
 
 
@@ -70027,22 +70052,17 @@ def _address_overlay_publish_result(
         "archive_coordinate_backfill_rows": stage_metric_dict.get("archive_coordinate_backfill_rows", 0),
         "duplicates_removed": stage_metric_dict["duplicates_removed"],
         "copied_existing": stage_metric_dict["copied_existing"],
-        "orphan_stage_cleanup": stage_metric_dict.get(
-            "orphan_stage_cleanup",
-            {
-                "scanned": 0,
-                "removed": 0,
-                "current_stage_retained": 0,
-                "active_stage_retained": 0,
-                "recent_stage_retained": 0,
-                "unowned_stage_retained": 0,
-                "ambiguous_owner_retained": 0,
-                "ownership_unavailable": 0,
-                "rejected": 0,
-            },
-        ),
+        "orphan_stage_cleanup": stage_metric_dict.get("orphan_stage_cleanup", _address_overlay_stage_cleanup_counts()),
         "source_ids": source_ids,
         "relation": target_ref,
+        **(
+            {
+                "swap_stage_rows": stage_metric_dict["swap_stage_rows"],
+                "estimated_untouched_rows": stage_metric_dict.get("estimated_untouched_rows", 0),
+            }
+            if "swap_stage_rows" in stage_metric_dict
+            else {}
+        ),
     }
 
 
@@ -70125,7 +70145,14 @@ async def _prepared_address_overlay_result(
     build_fence: ProviderDirectoryArtifactBuildFence,
 ) -> tuple[dict[str, Any], ProviderDirectoryPreparedArtifactStage]:
     """Mark an overlay stage logged and package it for bundle cutover."""
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
     await _prepare_provider_directory_artifact_stage(schema, stage_table)
+    retired_relation = (
+        None
+        if getattr(build_fence, "rollback_relation", None) is not None
+        else overlay_stage_ops.sibling_overlay_stage_table_name(sys.modules[__name__], stage_table)
+    )
     return (
         publish_metrics,
         ProviderDirectoryPreparedArtifactStage(
@@ -70134,6 +70161,7 @@ async def _prepared_address_overlay_result(
             target_relation=PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
             rename_stage_indexes=_rename_address_overlay_stage_indexes,
             build_fence=build_fence,
+            retired_overlay_relation=retired_relation,
         ),
     )
 
@@ -70159,54 +70187,23 @@ async def _build_provider_directory_address_overlay_stage(
     target_ref: str,
     build_fence: ProviderDirectoryArtifactBuildFence,
     defer_cutover: bool,
+    *,
+    artifact_generation: int | None = None,
 ) -> Any:
     """Build and either defer or immediately promote one overlay stage."""
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
 
-    stage_table = _address_overlay_stage_table_name(
-        overlay_stage_ops.resolve_overlay_stage_owner_run_id(sys.modules[__name__], run_id)
+    build_request = overlay_cutover.OverlayStageBuildRequest(
+        schema=schema,
+        run_id=run_id,
+        source_ids=source_ids,
+        components=components,
+        target_ref=target_ref,
+        build_fence=build_fence,
+        defer_cutover=defer_cutover,
+        artifact_generation=artifact_generation,
     )
-    stage_ref = _qt(schema, stage_table)
-    orphan_stage_cleanup = await _cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
-    is_stage_created = False
-    is_cutover_started = False
-    try:
-        from process import provider_directory_cms_preparation as preparation
-
-        async with preparation.active_nonprofile_sql_transaction(sys.modules[__name__]):
-            storage = preparation.stage_table_storage(sys.modules[__name__])
-            await db.status(f"CREATE {storage}TABLE {stage_ref} (LIKE {target_ref} INCLUDING DEFAULTS);")
-            await preparation.capture_nonprofile_stage(sys.modules[__name__], schema, stage_table)
-            is_stage_created = True
-        stage_metrics = await _populate_address_overlay_stage(
-            schema,
-            stage_table,
-            stage_ref,
-            run_id,
-            source_ids,
-            _address_overlay_query_params(run_id, source_ids),
-            components=_clean_address_overlay_components(components),
-        )
-        stage_metrics["orphan_stage_cleanup"] = orphan_stage_cleanup
-        publish_metrics = _address_overlay_publish_result(
-            stage_metrics,
-            source_ids=source_ids,
-            target_ref=target_ref,
-        )
-        if defer_cutover:
-            return await _prepared_address_overlay_result(
-                schema,
-                stage_table,
-                publish_metrics,
-                build_fence,
-            )
-        is_cutover_started = True
-        await _swap_address_overlay_stage(schema, stage_table, stage_ref, target_ref, build_fence)
-        return publish_metrics
-    except BaseException:
-        if is_stage_created and not is_cutover_started:
-            await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(sys.modules[__name__], stage_ref)
-        raise
+    return await overlay_cutover.build_address_overlay_stage(sys.modules[__name__], build_request)
 
 
 async def publish_provider_directory_address_overlay(
@@ -70257,6 +70254,7 @@ async def publish_provider_directory_address_overlay(
             target_ref,
             build_fence,
             defer_cutover,
+            artifact_generation=artifact_generation,
         )
 
 

@@ -32,7 +32,7 @@
          CROSS JOIN LATERAL unnest({{OVERLAY_MEMBER_ARRAY_SQL}}) AS member(source_record_id)
          WHERE overlay.npi IS NOT NULL
            AND overlay.address_key IS NOT NULL
-           AND overlay.resource_type IN ('PractitionerRole', 'OrganizationAffiliation')
+           AND overlay.resource_type IN ('PractitionerRole', 'OrganizationAffiliation'){{OVERLAY_SOURCE_FILTER_SQL}}
     ),
     practitioner_matches AS (
         SELECT

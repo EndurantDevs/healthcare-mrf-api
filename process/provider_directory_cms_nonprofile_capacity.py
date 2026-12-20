@@ -800,6 +800,9 @@ class _CapacityProducer:
         if native_layout.is_scope_relation(self.fhir, relation.relation):
             return await native_layout.capture_scope_layout(self.fhir, relation, **arguments)
         selected_database = self.fhir.db if database is None else database
+        return await self._capture_default_or_overlay_stage_layout(relation, selected_database, arguments)
+
+    async def _capture_default_or_overlay_stage_layout(self, relation: OwnedRelation, selected_database, arguments):
         from db.plan_release_storage import storage_relation
 
         oid = await selected_database.scalar(
@@ -807,6 +810,17 @@ class _CapacityProducer:
         )
         if oid is None:
             raise _error("relation_changed")
+        is_overlay_stage_fn = getattr(self.fhir, "_is_address_overlay_stage_table_name", None)
+        if callable(is_overlay_stage_fn) and is_overlay_stage_fn(relation.relation):
+            relkind = await selected_database.scalar(
+                "SELECT c.relkind::text FROM pg_catalog.pg_class AS c WHERE c.oid = CAST(:oid AS oid)", oid=oid
+            )
+            if relkind == "p":
+                from process.provider_directory_relation_validation import capture_partitioned_overlay_stage_layout
+
+                return await capture_partitioned_overlay_stage_layout(
+                    self.fhir, relation, oid, database=selected_database
+                )
         return await self.fhir._provider_directory_profile_capacity_relation_layout(
             oid, expected_persistence=relation.persistence, **arguments
         )

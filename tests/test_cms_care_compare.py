@@ -58,7 +58,7 @@ def test_migration_is_single_head_with_no_foreign_keys_and_bounded_downgrade(mon
     assert mod.down_revision == "20261217120000_replay_address_canon_v9_and_evidence_match_v2"
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert script.get_heads() == ["20261219120000_provider_quality_v50_episodes_and_affiliations"]
+    assert script.get_heads() == ["20261220030000_grant_address_alias_artifact_state_reader"]
 
     executed_statements: list[str] = []
     fake_op = SimpleNamespace(

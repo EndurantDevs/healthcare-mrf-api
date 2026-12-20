@@ -150,19 +150,26 @@ def _is_admitted_overlay_build(fhir: Any) -> bool:
 
 
 async def _relation_heap_pages(fhir: Any, relation_ref: str) -> int | None:
-    """Return heap page count for a plain table reference, or None for subqueries/views."""
+    """Return heap page count for a plain table or partitioned root, or None for subqueries/views."""
     if not relation_ref or relation_ref.lstrip().startswith("("):
         return None
     meta_row = await fhir.db.first(
         """
         SELECT cls.relkind::text,
-               (pg_catalog.pg_relation_size(cls.oid) / current_setting('block_size')::bigint)::bigint
+               CASE
+                 WHEN cls.relkind = 'p' THEN COALESCE((
+                     SELECT SUM(pg_catalog.pg_relation_size(pt.relid)) / current_setting('block_size')::bigint
+                       FROM pg_catalog.pg_partition_tree(cls.oid) AS pt
+                      WHERE pt.isleaf
+                 ), 0)::bigint
+                 ELSE (pg_catalog.pg_relation_size(cls.oid) / current_setting('block_size')::bigint)::bigint
+               END
           FROM pg_catalog.pg_class AS cls
          WHERE cls.oid = to_regclass(:relation_ref)
         """,
         relation_ref=relation_ref,
     )
-    if meta_row is None or meta_row[0] != "r" or meta_row[1] is None:
+    if meta_row is None or meta_row[0] not in {"r", "p"} or meta_row[1] is None:
         return None
     return int(meta_row[1])
 
@@ -202,6 +209,68 @@ def _is_parallel_role_enabled(fhir: Any) -> bool:
     return overlay_keys._native_location_batch(fhir) is not None and not _is_admitted_overlay_build(fhir)
 
 
+async def _sample_scoped_role_rows(
+    database: Any,
+    sample_sql: str,
+    source_ids: list[str],
+    row_limit: int,
+    *,
+    preserve_outer_settings: bool,
+) -> Any:
+    """Execute bounded index-only probe with transaction-local planner guards."""
+    from process.entity_address_cutover_contract import preserve_transaction_sql_settings
+    from process.entity_address_unified import _sql_literal
+
+    if preserve_outer_settings:
+        async with preserve_transaction_sql_settings(
+            database, ("enable_seqscan", "enable_bitmapscan", "statement_timeout"), _sql_literal
+        ):
+            await database.status("SET LOCAL enable_seqscan = off;")
+            await database.status("SET LOCAL enable_bitmapscan = off;")
+            await database.status("SET LOCAL statement_timeout = '5000ms';")
+            return await database.scalar(sample_sql, source_ids=source_ids, row_limit=row_limit)
+    await database.status("SET LOCAL enable_seqscan = off;")
+    await database.status("SET LOCAL enable_bitmapscan = off;")
+    await database.status("SET LOCAL statement_timeout = '5000ms';")
+    return await database.scalar(sample_sql, source_ids=source_ids, row_limit=row_limit)
+
+
+async def _run_scoped_role_probe(
+    database: Any,
+    role_relation: str,
+    source_ids: list[str],
+    row_limit: int,
+    *,
+    preserve_outer_settings: bool,
+) -> Any:
+    """Guard on a leading source_id btree index before executing the bounded probe."""
+    has_index_sql = (
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM pg_catalog.pg_index AS idx"
+        "    JOIN pg_catalog.pg_class AS ic ON ic.oid = idx.indexrelid"
+        "    JOIN pg_catalog.pg_am AS am ON am.oid = ic.relam"
+        "    JOIN pg_catalog.pg_attribute AS att"
+        "      ON att.attrelid = idx.indrelid AND att.attnum = idx.indkey[0]"
+        "   WHERE idx.indrelid = to_regclass(:rel)"
+        "     AND idx.indisvalid AND idx.indisready"
+        "     AND idx.indpred IS NULL AND idx.indexprs IS NULL"
+        "     AND am.amname = 'btree' AND att.attname = 'source_id'"
+        ");"
+    )
+    sample_sql = (
+        f"SELECT count(*) FROM (SELECT 1 FROM {role_relation}"
+        " WHERE source_id = ANY(CAST(:source_ids AS varchar[]))"
+        " LIMIT :row_limit) AS scoped_role_sample;"
+    )
+    if not await database.scalar(has_index_sql, rel=role_relation):
+        return None
+    if hasattr(database, "status"):
+        return await _sample_scoped_role_rows(
+            database, sample_sql, source_ids, row_limit, preserve_outer_settings=preserve_outer_settings
+        )
+    return await database.scalar(sample_sql, rel=role_relation, source_ids=source_ids, row_limit=row_limit)
+
+
 async def _estimate_scoped_role_rows(
     fhir: Any,
     role_relation: str,
@@ -212,39 +281,17 @@ async def _estimate_scoped_role_rows(
     """Count scoped PractitionerRole rows up to limit via a leading source_id btree index."""
     if not source_ids or limit <= 0:
         return None
-    estimate_sql = (
-        "SELECT CASE WHEN EXISTS ("
-        "  SELECT 1"
-        "    FROM pg_catalog.pg_index AS idx"
-        "    JOIN pg_catalog.pg_class AS ic ON ic.oid = idx.indexrelid"
-        "    JOIN pg_catalog.pg_am AS am ON am.oid = ic.relam"
-        "    JOIN pg_catalog.pg_attribute AS att"
-        "      ON att.attrelid = idx.indrelid AND att.attnum = idx.indkey[0]"
-        "   WHERE idx.indrelid = to_regclass(:rel)"
-        "     AND idx.indisvalid"
-        "     AND idx.indisready"
-        "     AND idx.indpred IS NULL"
-        "     AND idx.indexprs IS NULL"
-        "     AND am.amname = 'btree'"
-        "     AND att.attname = 'source_id'"
-        ") THEN ("
-        "  SELECT count(*) FROM ("
-        f"    SELECT 1 FROM {role_relation}"
-        "     WHERE source_id = ANY(CAST(:source_ids AS varchar[]))"
-        "     LIMIT :row_limit"
-        "  ) AS scoped_role_sample"
-        ") ELSE NULL END;"
-    )
     has_outer_tx = hasattr(fhir.db, "_transaction_binding") and fhir.db._transaction_binding() is not None
+    can_open_tx = has_outer_tx or (hasattr(fhir.db, "transaction") and getattr(fhir.db, "engine", None) is not None)
     try:
-        if has_outer_tx:
+        if can_open_tx:
             async with fhir.db.transaction():
-                estimated_row_count = await fhir.db.scalar(
-                    estimate_sql, rel=role_relation, source_ids=list(source_ids), row_limit=int(limit)
+                estimated_row_count = await _run_scoped_role_probe(
+                    fhir.db, role_relation, list(source_ids), int(limit), preserve_outer_settings=has_outer_tx
                 )
         else:
-            estimated_row_count = await fhir.db.scalar(
-                estimate_sql, rel=role_relation, source_ids=list(source_ids), row_limit=int(limit)
+            estimated_row_count = await _run_scoped_role_probe(
+                fhir.db, role_relation, list(source_ids), int(limit), preserve_outer_settings=False
             )
     except Exception:
         return None

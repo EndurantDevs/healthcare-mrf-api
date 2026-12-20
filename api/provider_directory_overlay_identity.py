@@ -69,33 +69,30 @@ async def read_address_overlay_serving_identity(
     overlay_artifact_name: str,
     overlay_available: bool | None = None,
     unified_available: bool | None = None,
+    overlay_state_available: bool | None = None,
     session: Any = None,
-) -> str:
+) -> str | None:
     """Return logical publication identities for both address-serving families used by caches."""
+    if overlay_state_available is False:
+        return None
     overlay_state_ref = schema_cache_key("address_alias_artifact_state_v1")
     unified_state_ref = schema_cache_key("entity_address_result_generation")
     identity_result = await execute_stmt(
         text(
             "SELECT "
             "overlay_state.generation AS overlay_generation, "
-            "to_char(overlay_state.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') "
-            "AS overlay_updated_at, "
+            "to_char(overlay_state.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS overlay_updated_at, "
             "unified_state.local_lineage_id::text AS unified_lineage_id, "
             "unified_state.local_generation AS unified_generation, "
             "unified_state.origin_lineage_id::text AS unified_origin_lineage_id, "
             "unified_state.origin_generation AS unified_origin_generation, "
-            "to_char(unified_state.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') "
-            "AS unified_published_at "
+            "to_char(unified_state.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS unified_published_at "
             "FROM (SELECT 1) AS anchor "
-            f"LEFT JOIN {overlay_state_ref} AS overlay_state "
-            "ON overlay_state.artifact_name = :overlay_artifact_name "
-            f"LEFT JOIN {unified_state_ref} AS unified_state "
-            "ON unified_state.singleton IS TRUE;"
+            f"LEFT JOIN {overlay_state_ref} AS overlay_state ON overlay_state.artifact_name = :overlay_artifact_name "
+            f"LEFT JOIN {unified_state_ref} AS unified_state ON unified_state.singleton IS TRUE;"
         ),
         session=session,
-        params={
-            "overlay_artifact_name": overlay_artifact_name,
-        },
+        params={"overlay_artifact_name": overlay_artifact_name},
     )
     identity_row = identity_result.first()
     if identity_row is None:
@@ -106,6 +103,8 @@ async def read_address_overlay_serving_identity(
         if overlay_available is False
         else _format_overlay_identity(identity_row.overlay_generation, identity_row.overlay_updated_at)
     )
+    if overlay_available is True and identity_row.overlay_generation is None:
+        return None
     unified_identity = (
         "absent"
         if unified_available is False

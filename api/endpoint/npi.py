@@ -11727,7 +11727,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
                         if canonical_publication_identity is not None
                         else None
                     )
-                is_response_cache_enabled = canonical_publication_identity is not None
+                is_response_cache_enabled = bool(canonical_publication_identity and address_overlay_serving_identity)
             except sanic.exceptions.ServiceUnavailable:
                 raise
             except Exception as exc:
@@ -12682,10 +12682,7 @@ async def _npi_count_cache_identity(address_model: Any, *, session=None) -> str 
     return f"{publication_identity}|address:oid:{relation_oid}"
 
 
-async def _provider_directory_address_overlay_serving_identity(
-    *,
-    session: Any = None,
-) -> str:
+async def _provider_directory_address_overlay_serving_identity(*, session: Any = None) -> str | None:
     """Return logical publication identities for both address-serving families used by caches."""
     from api.provider_directory_overlay_identity import read_address_overlay_serving_identity
     from api.provider_profile_snapshot import snapshot_relation_available
@@ -12696,6 +12693,7 @@ async def _provider_directory_address_overlay_serving_identity(
         overlay_artifact_name=PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
         overlay_available=snapshot_relation_available(_schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)),
         unified_available=snapshot_relation_available(_schema_cache_key(EntityAddressUnified.__tablename__)),
+        overlay_state_available=snapshot_relation_available(_schema_cache_key("address_alias_artifact_state_v1")),
         session=session,
     )
 

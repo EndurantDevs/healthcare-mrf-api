@@ -122,6 +122,7 @@ _CANDIDATE_CTAS_TEMPLATE = """
                 COALESCE(stage_row.country_code, 'US') AS norm_country_code,
                 active.target_address_key,
                 active.alias_kind,
+                array_agg(stage_row.tableoid) AS row_tableoids,
                 array_agg(stage_row.ctid) AS row_tids,
                 count(*)::bigint AS row_count
               FROM {stage_ref} AS stage_row
@@ -148,6 +149,7 @@ _CANDIDATE_CTAS_TEMPLATE = """
             staged.state_name,
             staged.postal_code,
             staged.norm_country_code,
+            staged.row_tableoids,
             staged.row_tids,
             staged.row_count,
             staged.alias_kind,
@@ -189,6 +191,7 @@ _VALIDATED_CTAS_TEMPLATE = """
             SELECT
                 cand.cand_id,
                 cand.source_address_key,
+                cand.row_tableoids,
                 cand.row_tids,
                 cand.row_count,
                 cand.address_key,
@@ -216,6 +219,7 @@ _VALIDATED_CTAS_TEMPLATE = """
         SELECT
             cand.cand_id,
             cand.source_address_key,
+            cand.row_tableoids,
             cand.row_tids,
             cand.row_count,
             cand.address_key,
@@ -229,6 +233,7 @@ _VALIDATED_CTAS_TEMPLATE = """
             SELECT DISTINCT ON (matched.cand_id)
                 matched.cand_id,
                 matched.source_address_key,
+                matched.row_tableoids,
                 matched.row_tids,
                 matched.row_count,
                 matched.address_key,
@@ -261,6 +266,7 @@ def _tid_update_sql(stage_ref: str, validated_ref: str, assignments: str) -> str
            SET {assignments}
           FROM (
               SELECT
+                  expanded.target_tableoid,
                   expanded.target_tid,
                   expanded.source_address_key,
                   expanded.address_key,
@@ -269,6 +275,7 @@ def _tid_update_sql(stage_ref: str, validated_ref: str, assignments: str) -> str
                   expanded.long
                 FROM (
                     SELECT
+                        unnest(validated.row_tableoids) AS target_tableoid,
                         unnest(validated.row_tids) AS target_tid,
                         validated.source_address_key,
                         validated.address_key,
@@ -277,9 +284,10 @@ def _tid_update_sql(stage_ref: str, validated_ref: str, assignments: str) -> str
                         validated.long
                       FROM {validated_ref} AS validated
                 ) AS expanded
-               ORDER BY expanded.target_tid
+               ORDER BY expanded.target_tableoid, expanded.target_tid
           ) AS target
-         WHERE stage_row.ctid = target.target_tid
+         WHERE stage_row.tableoid = target.target_tableoid
+           AND stage_row.ctid = target.target_tid
            AND stage_row.address_key = target.source_address_key;
     """
 
@@ -482,8 +490,13 @@ def overlay_index_statements(
     *,
     include_premise_index: bool = False,
     include_scope_index: bool = False,
+    is_partitioned: bool = False,
 ) -> list[str]:
     """Return overlay CREATE INDEX statements ordered largest-first for concurrent scheduling."""
+    if is_partitioned:
+        from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+
+        return overlay_partitioning.overlay_partition_index_statements(fhir, schema, table_name, if_not_exists=True)
     table_ref = fhir._qt(schema, table_name)
     statements = [
         f"CREATE UNIQUE INDEX IF NOT EXISTS {fhir._q(fhir._address_overlay_index_name(table_name, 'source_record_idx'))} "
@@ -539,6 +552,7 @@ async def create_overlay_indexes(
     include_premise_index: bool = False,
     include_scope_index: bool = False,
     parallel: bool = False,
+    is_partitioned: bool = False,
 ) -> None:
     """Create overlay indexes sequentially on live tables or bounded-parallel on private stages."""
     statements = overlay_index_statements(
@@ -547,9 +561,11 @@ async def create_overlay_indexes(
         table_name,
         include_premise_index=include_premise_index,
         include_scope_index=include_scope_index,
+        is_partitioned=is_partitioned,
     )
     can_parallelize = (
         parallel
+        and not is_partitioned
         and table_name != fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
         and _uses_real_database(fhir)
         and not _has_outer_transaction(fhir)

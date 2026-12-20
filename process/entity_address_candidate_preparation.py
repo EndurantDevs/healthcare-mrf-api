@@ -1124,7 +1124,7 @@ async def _assert_staged_overlay(db_schema: str, inputs: ProviderDirectoryAddres
         "             FROM pg_catalog.pg_partition_tree(c.oid) AS pt"
         "             JOIN pg_catalog.pg_class AS lc ON lc.oid = pt.relid"
         "            WHERE pt.level > 0"
-        "         ), false)"
+        "         ), true)"
         "         AND ARRAY(SELECT req FROM unnest(CAST(:expected_indexes AS text[])) AS req"
         "                    WHERE req NOT IN ("
         "                      SELECT ic.relname::text"

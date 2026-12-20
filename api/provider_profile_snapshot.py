@@ -108,6 +108,7 @@ _COMMON_TABLES = (
     address_generation.TABLE_NAME,
     _CMS_RECEIPT_TABLE,
     "address_alias_state_v1",
+    "address_alias_artifact_state_v1",
     "entity_address_geo_assurance_state",
 )
 _GEO_TABLES = tuple(
@@ -298,7 +299,6 @@ _SNAPSHOT_RELATIONS_SQL = """SELECT name, c.relname IS NOT NULL AS present, c.re
             OR (other.inhrelid=leaf.oid AND other.inhparent<>c.oid)))) AS directory_partition_root,
     c.relkind='p' AND c.relpersistence='p' AND NOT c.relispartition
       AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhrelid=c.oid)
-      AND EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhparent=c.oid)
       AND pg_catalog.pg_get_partkeydef(c.oid)='LIST (source_id)'
       AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class leaf ON leaf.oid=i.inhrelid
         WHERE i.inhparent=c.oid AND (leaf.relkind<>'r' OR NOT leaf.relispartition OR leaf.relpersistence<>'p'
@@ -529,7 +529,10 @@ async def lock_optional_reader_relations(session, relation_names, *, nowait=Fals
         except DBAPIError as error:
             state = postgres_sqlstate(error)
             is_missing = state in {"42P01", "3F000"}
-            if not is_missing and not (state == "42501" and any(name == "npi_result_generation" for _, name in batch)):
+            is_optional_denied = state == "42501" and any(
+                name in {"npi_result_generation", "address_alias_artifact_state_v1"} for _, name in batch
+            )
+            if not is_missing and not is_optional_denied:
                 raise
             if len(batch) == 1:
                 schema, name = batch[0]

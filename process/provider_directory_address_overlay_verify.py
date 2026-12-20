@@ -436,6 +436,38 @@ def _collapsed_sample_query_sql(live_ref: str, rollback_ref: str, *, rollback_ha
     """
 
 
+def _singleton_sample_query_sql(live_ref: str, rollback_ref: str) -> str:
+    return f"""
+    WITH sampled_live AS MATERIALIZED (
+        SELECT live.*
+          FROM {live_ref} AS live
+         WHERE live.{OVERLAY_MEMBER_COLUMN} IS NULL
+         ORDER BY live.source_record_id
+         LIMIT :sample_limit
+    ), joined AS (
+        SELECT
+            live.source_record_id,
+            (rb.source_record_id IS NULL OR live.npi IS DISTINCT FROM rb.npi
+             OR live.address_key IS DISTINCT FROM rb.address_key
+             OR live.premise_key IS DISTINCT FROM rb.premise_key
+             OR live.source_id IS DISTINCT FROM rb.source_id
+             OR live.last_seen_run_id IS DISTINCT FROM rb.last_seen_run_id
+             OR live.resource_type IS DISTINCT FROM rb.resource_type
+             OR live.resource_id IS DISTINCT FROM rb.resource_id
+             OR live.phone_number IS DISTINCT FROM rb.phone_number
+             OR live.lat IS DISTINCT FROM rb.lat OR live.long IS DISTINCT FROM rb.long
+             OR live.formatted_address IS DISTINCT FROM rb.formatted_address) AS member_mismatch,
+            live.source_updated_at IS DISTINCT FROM rb.source_updated_at AS ts_mismatch
+          FROM sampled_live AS live
+          LEFT JOIN {rollback_ref} AS rb ON rb.source_record_id = live.source_record_id
+    )
+    SELECT
+        (SELECT COUNT(*)::bigint FROM sampled_live),
+        (SELECT COUNT(*) FILTER (WHERE member_mismatch)::bigint FROM joined),
+        (SELECT COUNT(*) FILTER (WHERE ts_mismatch)::bigint FROM joined);
+    """
+
+
 async def verify_collapsed_sample_against_rollback(
     fhir: Any,
     live_ref: str,
@@ -453,6 +485,14 @@ async def verify_collapsed_sample_against_rollback(
     sampled_members = int(sample_summary[1] or 0) if sample_summary else 0
     member_mismatches = int(sample_summary[2] or 0) if sample_summary else 0
     timestamp_mismatches = int(sample_summary[3] or 0) if sample_summary else 0
+    sampled_singletons = 0
+    if sampled_groups == 0:
+        singleton_summary = await _run_parallel_first(
+            fhir, _singleton_sample_query_sql(live_ref, rollback_ref), sample_limit=int(sample_limit)
+        )
+        sampled_singletons = int(singleton_summary[0] or 0) if singleton_summary else 0
+        member_mismatches = int(singleton_summary[1] or 0) if singleton_summary else 0
+        timestamp_mismatches = int(singleton_summary[2] or 0) if singleton_summary else 0
     if member_mismatches or timestamp_mismatches:
         raise RuntimeError(
             "address_overlay_post_swap_sample_mismatch: "
@@ -461,6 +501,7 @@ async def verify_collapsed_sample_against_rollback(
     return {
         "sampled_collapsed_groups": sampled_groups,
         "sampled_expanded_members": sampled_members,
+        "sampled_singleton_rows": sampled_singletons,
         "member_mismatches": member_mismatches,
         "timestamp_mismatches": timestamp_mismatches,
     }
@@ -481,16 +522,19 @@ async def rename_overlay_indexes(fhir: Any, schema: str, from_table: str, to_tab
 async def drain_overlay_cleanup(awaitable: Any) -> Any:
     """Finish rollback or stage cleanup even when the calling task is cancelled."""
     cleanup_task = asyncio.ensure_future(awaitable)
-    is_cancelled = False
-    try:
-        while True:
-            try:
-                return await asyncio.shield(cleanup_task)
-            except asyncio.CancelledError:
-                is_cancelled = True
-    finally:
-        if is_cancelled and cleanup_task.done() and not cleanup_task.cancelled():
-            cleanup_task.exception()
+    cancelled_error: asyncio.CancelledError | None = None
+    outcome: Any = None
+    while True:
+        try:
+            outcome = await asyncio.shield(cleanup_task)
+            break
+        except asyncio.CancelledError as exc:
+            cancelled_error = exc
+            if cleanup_task.done():
+                break
+    if cancelled_error is not None:
+        raise cancelled_error
+    return outcome
 
 
 async def capture_incumbent_alias_generation(fhir: Any, schema: str) -> int | None:
@@ -537,12 +581,37 @@ async def _touch_overlay_alias_artifact_timestamp(fhir: Any, schema: str) -> Non
     )
 
 
+async def _assert_expected_publication_revision(
+    fhir: Any,
+    schema: str,
+    target_relation: str,
+    expected_revision: tuple[int, str] | None,
+    *,
+    require_revision: bool = False,
+) -> None:
+    """Refuse automatic rollback if another publish advanced the overlay after this swap."""
+    if expected_revision is None:
+        if require_revision:
+            raise RuntimeError(f"address_overlay_rollback_refused_revision_unknown:target={target_relation}")
+        return
+    from process.provider_directory_artifact_bundle_preparation import address_overlay_publication
+
+    observed = await address_overlay_publication(fhir, schema, lock=True)
+    if observed != expected_revision:
+        raise RuntimeError(
+            f"address_overlay_rollback_refused_revision_changed:"
+            f"expected={expected_revision}:observed={observed}:target={target_relation}"
+        )
+
+
 async def rollback_address_overlay_stage(
     fhir: Any,
     schema: str,
     rollback_relation: str,
     *,
     restore_alias_generation: int | None = None,
+    expected_publication_revision: tuple[int, str] | None = None,
+    require_revision: bool = False,
 ) -> None:
     """Atomically restore the retained rollback overlay copy and receipt generation on failure."""
     failed_relation = fhir._bounded_identifier(f"{rollback_relation}_failed")
@@ -558,6 +627,13 @@ async def rollback_address_overlay_stage(
                 )
                 await fhir._acquire_provider_directory_artifact_target_lock(schema, target_relation)
                 await fhir._lock_provider_directory_artifact_tables(schema, (target_relation, rollback_relation))
+                await _assert_expected_publication_revision(
+                    fhir,
+                    schema,
+                    target_relation,
+                    expected_publication_revision,
+                    require_revision=require_revision,
+                )
                 await fhir.db.status(f"ALTER TABLE {target_ref} RENAME TO {fhir._q(failed_relation)};")
                 await rename_overlay_indexes(fhir, schema, target_relation, failed_relation)
                 await fhir.db.status(f"ALTER TABLE {rollback_ref} RENAME TO {fhir._q(target_relation)};")

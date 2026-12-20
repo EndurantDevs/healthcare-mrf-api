@@ -416,6 +416,7 @@ _OVERLAY_ALIAS_REWRITE_EVIDENCE_TEMPLATE = """
                     COALESCE(stage_row.country_code, 'US') AS country_code,
                     active.target_address_key,
                     active.alias_kind,
+                    array_agg(stage_row.tableoid) AS row_tableoids,
                     array_agg(stage_row.ctid) AS row_tids
                   FROM {stage_ref} AS stage_row
                   JOIN {aliases} AS active
@@ -434,6 +435,7 @@ _OVERLAY_ALIAS_REWRITE_EVIDENCE_TEMPLATE = """
             ), validated_matches AS MATERIALIZED (
                 SELECT
                     staged.source_address_key,
+                    staged.row_tableoids,
                     staged.row_tids,
                     target.address_key,
                     target.premise_key,
@@ -446,6 +448,7 @@ _OVERLAY_ALIAS_REWRITE_EVIDENCE_TEMPLATE = """
                  WHERE {reval}
             ), target_rows AS (
                 SELECT
+                    expanded.target_tableoid,
                     expanded.target_tid,
                     expanded.source_address_key,
                     expanded.address_key,
@@ -454,6 +457,7 @@ _OVERLAY_ALIAS_REWRITE_EVIDENCE_TEMPLATE = """
                     expanded.long
                   FROM (
                       SELECT
+                          unnest(validated.row_tableoids) AS target_tableoid,
                           unnest(validated.row_tids) AS target_tid,
                           validated.source_address_key,
                           validated.address_key,
@@ -462,12 +466,13 @@ _OVERLAY_ALIAS_REWRITE_EVIDENCE_TEMPLATE = """
                           validated.long
                         FROM validated_matches AS validated
                   ) AS expanded
-                 ORDER BY expanded.target_tid
+                 ORDER BY expanded.target_tableoid, expanded.target_tid
             )
             UPDATE {stage_ref} AS stage_row
                SET {assignments}
               FROM target_rows AS target
-             WHERE stage_row.ctid = target.target_tid
+             WHERE stage_row.tableoid = target.target_tableoid
+               AND stage_row.ctid = target.target_tid
                AND stage_row.address_key = target.source_address_key;
             """
 

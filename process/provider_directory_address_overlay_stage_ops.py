@@ -4,12 +4,30 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 
 def resolve_overlay_stage_owner_run_id(fhir: Any, run_id: str | None) -> str | None:
     """Prefer the active build scope's control run ID over a scoped query run ID."""
     return fhir._clean_text(fhir.overlay_keys._BUILD_SCOPE.get()[0]) or fhir._clean_text(run_id)
+
+
+def sibling_overlay_stage_table_name(fhir: Any, stage_table: str) -> str:
+    """Generate a distinct overlay stage name preserving any 12-hex owner prefix on stage_table."""
+    owner_run_id = resolve_overlay_stage_owner_run_id(fhir, None)
+    if owner_run_id:
+        return fhir._address_overlay_stage_table_name(owner_run_id)
+    if fhir._is_address_overlay_stage_table_name(stage_table):
+        stage_suffix = stage_table.rsplit("_", 1)[-1]
+        if len(stage_suffix) == fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_IDENTIFIER_HEX_LENGTH:
+            owner_token = stage_suffix[: fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_TOKEN_LENGTH]
+            nonce_bytes = fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_NONCE_HEX_LENGTH // 2
+            while True:
+                candidate = f"{fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX}_{owner_token}{os.urandom(nonce_bytes).hex()}"
+                if candidate != stage_table:
+                    return candidate
+    return fhir._address_overlay_stage_table_name(None)
 
 
 async def assert_partitioned_relation_logged(fhir: Any, schema: str, relation: str) -> None:
@@ -212,11 +230,93 @@ async def cleanup_orphan_address_overlay_stages(
     return cleanup_counts_by_status
 
 
-async def drain_overlay_stage_drop_on_cancel(fhir: Any, stage_ref: str) -> None:
-    """Shield best-effort stage drop outside a transaction, or run directly when transaction-bound."""
+async def drain_overlay_cleanup_if_unbound(fhir: Any, awaitable: Any) -> Any:
+    """Shield a cleanup sequence outside a transaction, or run directly when transaction-bound."""
     if hasattr(fhir.db, "_transaction_binding") and fhir.db._transaction_binding() is not None:
-        await fhir._drop_address_overlay_stage_best_effort(stage_ref)
-        return
+        return await awaitable
     from process import provider_directory_address_overlay_verify as overlay_verify
 
-    await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
+    return await overlay_verify.drain_overlay_cleanup(awaitable)
+
+
+async def drain_overlay_stage_drop_on_cancel(fhir: Any, stage_ref: str) -> None:
+    """Shield best-effort stage drop outside a transaction, or run directly when transaction-bound."""
+    await drain_overlay_cleanup_if_unbound(fhir, fhir._drop_address_overlay_stage_best_effort(stage_ref))
+
+
+async def backfill_stage_premise_keys(fhir: Any, schema: str, stage_ref: str) -> int:
+    """Replace staged premise keys with the current unmerged archive value across partitions."""
+    if not await fhir._is_table_present(schema, "address_archive_v2"):
+        return fhir._coerce_rowcount(
+            await fhir.db.status(f"UPDATE {stage_ref} SET premise_key = NULL WHERE premise_key IS NOT NULL;")
+        )
+    archive_ref = fhir._qt(schema, "address_archive_v2")
+    return fhir._coerce_rowcount(
+        await fhir.db.status(
+            f"""
+            WITH desired_premise AS MATERIALIZED (
+                SELECT stage_source.tableoid AS stage_tableoid,
+                       stage_source.ctid AS stage_row_id,
+                       archive.premise_key
+                  FROM {stage_ref} AS stage_source
+                  LEFT JOIN {archive_ref} AS archive
+                    ON archive.address_key = stage_source.address_key
+                   AND archive.merged_into IS NULL
+                 WHERE stage_source.address_key IS NOT NULL
+            )
+            UPDATE {stage_ref} AS stage_row
+               SET premise_key = desired_premise.premise_key
+              FROM desired_premise
+             WHERE desired_premise.stage_tableoid = stage_row.tableoid
+               AND desired_premise.stage_row_id = stage_row.ctid
+               AND stage_row.premise_key IS DISTINCT FROM desired_premise.premise_key;
+            """
+        )
+    )
+
+
+async def dedupe_stage_rows(
+    fhir: Any,
+    stage_ref: str,
+    *,
+    source_ids: list[str] | tuple[str, ...] | None = None,
+    resource_types: list[str] | tuple[str, ...] | None = None,
+) -> int:
+    """Delete lower-ranked duplicate source_record_id rows safely across partitioned leaves."""
+    where_clauses: list[str] = []
+    query_param_dict: dict[str, Any] = {}
+    cleaned_source_ids = fhir._clean_source_id_list(source_ids)
+    if cleaned_source_ids:
+        where_clauses.append("source_id = ANY(CAST(:dedupe_source_ids AS varchar[]))")
+        query_param_dict["dedupe_source_ids"] = cleaned_source_ids
+    cleaned_resource_types = [
+        resource_type
+        for resource_type in (fhir._clean_text(entry) for entry in (resource_types or ()))
+        if resource_type
+    ]
+    if cleaned_resource_types:
+        where_clauses.append("resource_type = ANY(CAST(:dedupe_resource_types AS varchar[]))")
+        query_param_dict["dedupe_resource_types"] = cleaned_resource_types
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    return fhir._coerce_rowcount(
+        await fhir.db.status(
+            f"""
+            DELETE FROM {stage_ref} AS stage_row
+             USING (
+                    SELECT
+                        tableoid,
+                        ctid,
+                        row_number() OVER (
+                            PARTITION BY source_record_id
+                            ORDER BY {fhir.ADDRESS_OVERLAY_DUPLICATE_ORDER}
+                        ) AS duplicate_rank
+                      FROM {stage_ref}
+                     {where_sql}
+                  ) AS ranked
+             WHERE stage_row.tableoid = ranked.tableoid
+               AND stage_row.ctid = ranked.ctid
+               AND ranked.duplicate_rank > 1;
+            """,
+            **query_param_dict,
+        )
+    )

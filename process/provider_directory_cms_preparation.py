@@ -1213,11 +1213,26 @@ async def _prepared_manifest_catalog(fhir, relations):
         )
         for relation in selected_relations:
             observed = identities.get(relation["relation"])
-            if observed is None or observed[1] != "r" or observed[2] not in {"u", "p"}:
+            allowed_kinds = (
+                {"r", "p"} if relation.get("target") == fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE else {"r"}
+            )
+            if observed is None or observed[1] not in allowed_kinds or observed[2] not in {"u", "p"}:
                 raise RuntimeError("provider_directory_prepared_manifest_ownership_changed")
-            if relation.get("role") in {"profile", "serving_stage", "native_stage"} and observed[2] != "p":
+            effective_persistence = observed[2]
+            if observed[1] == "p":
+                has_unlogged_leaf = await fhir.db.scalar(
+                    "SELECT EXISTS ("
+                    "  SELECT 1 FROM pg_catalog.pg_partition_tree(to_regclass(:rel)) AS pt "
+                    "  JOIN pg_catalog.pg_class AS lc ON lc.oid = pt.relid "
+                    "  WHERE pt.isleaf AND lc.relpersistence = 'u'"
+                    ");",
+                    rel=fhir._unscoped_qt(schema, relation["relation"]),
+                )
+                if has_unlogged_leaf:
+                    effective_persistence = "u"
+            if relation.get("role") in {"profile", "serving_stage", "native_stage"} and effective_persistence != "p":
                 raise RuntimeError("provider_directory_prepared_manifest_stage_not_logged")
-            relation["persistence"] = observed[2]
+            relation["persistence"] = effective_persistence
             native_oid = await fhir.db.scalar(
                 "SELECT to_regclass(:relation_ref)::oid::bigint",
                 relation_ref=fhir._unscoped_qt(schema, relation["relation"]),

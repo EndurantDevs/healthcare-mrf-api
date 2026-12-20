@@ -275,6 +275,7 @@ async def test_address_overlay_build_defers_and_cleans_failed_stage(monkeypatch)
         AsyncMock(return_value=fhir._address_overlay_stage_cleanup_counts()),
     )
     monkeypatch.setattr(fhir.db, "status", AsyncMock(return_value="CREATE TABLE"))
+    monkeypatch.setattr(fhir, "_provider_directory_relation_attribute", AsyncMock(return_value="r"))
     monkeypatch.setattr(
         fhir,
         "_populate_address_overlay_stage",
