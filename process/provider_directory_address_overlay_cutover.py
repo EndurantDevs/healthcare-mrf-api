@@ -549,6 +549,38 @@ async def set_stage_logged_for_kind(fhir: Any, schema: str, stage_table: str) ->
     await fhir.db.status(f"ALTER TABLE {fhir._qt(schema, stage_table)} SET LOGGED;")
 
 
+def has_partition_swap_stage(stages: Sequence[Any]) -> bool:
+    """Return True when any stage in the bundle promotes via a partition-swap plan."""
+    return any(getattr(stage, "partition_swap_plan", None) is not None for stage in stages)
+
+
+def bundle_statement_timeout(stages: Sequence[Any], default_timeout: str) -> str:
+    """Select the statement timeout appropriate for ordinary or partition-swap bundles."""
+    if has_partition_swap_stage(stages):
+        return overlay_partitioning.OVERLAY_SWAP_CUTOVER_STATEMENT_TIMEOUT
+    return default_timeout
+
+
+def partition_swap_cutover_timeout_seconds(stages: Sequence[Any], base_timeout: float) -> float:
+    """Scale cutover wall timeout by swapped leaf count while keeping non-swap bundles unchanged."""
+    slot_count = sum(
+        len(plan.slots) for stage in stages if (plan := getattr(stage, "partition_swap_plan", None)) is not None
+    )
+    if slot_count <= 0:
+        return base_timeout
+    scaled = base_timeout + overlay_partitioning.OVERLAY_SWAP_CUTOVER_PER_SLOT_SECONDS * slot_count
+    return max(base_timeout, min(overlay_partitioning.OVERLAY_SWAP_CUTOVER_MAX_TIMEOUT_SECONDS, scaled))
+
+
+def reschedule_cutover_timeout(cutover_timeout: asyncio.Timeout, stages: Sequence[Any], base_timeout: float) -> None:
+    """Tighten an outer cutover timeout to the effective scaled budget."""
+    effective_timeout = partition_swap_cutover_timeout_seconds(stages, base_timeout)
+    current_deadline = cutover_timeout.when()
+    live_deadline = asyncio.get_running_loop().time() + effective_timeout
+    if current_deadline is None or live_deadline < current_deadline:
+        cutover_timeout.reschedule(live_deadline)
+
+
 async def retry_promotion_if_swap(
     fhir: Any,
     operation: Callable[[], Awaitable[Any]],

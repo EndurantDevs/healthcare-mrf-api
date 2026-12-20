@@ -7,6 +7,7 @@ import datetime
 import importlib
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -233,6 +234,25 @@ async def test_artifact_empty_scope_and_eligible_selection_boundaries():
     empty_fence = fhir.ProviderDirectoryArtifactDatasetFence(())
     executor = SimpleNamespace(all=AsyncMock())
     assert await fhir._artifact_eligible_validated_ids(empty_fence, executor) == {}
+
+
+@pytest.mark.asyncio
+async def test_artifact_scope_resource_rows_prunes_by_dataset_id(monkeypatch):
+    captured_by_field: dict[str, Any] = {}
+
+    async def fake_all(sql: str, **params: Any):
+        captured_by_field["sql"] = sql
+        captured_by_field["params"] = params
+        return []
+
+    monkeypatch.setattr(fhir.db, "all", fake_all)
+    pairs = [("ds_a", "Location"), ("ds_b", "Organization")]
+    assert await fhir._artifact_scope_resource_rows(pairs) == []
+    assert "WHERE resource.dataset_id = ANY(CAST(:dataset_ids AS varchar[]))" in captured_by_field["sql"]
+    assert captured_by_field["params"] == {
+        "dataset_ids": ["ds_a", "ds_b"],
+        "resource_types": ["Location", "Organization"],
+    }
 
 
 def test_endpoint_and_pagination_identity_helpers_fail_closed():

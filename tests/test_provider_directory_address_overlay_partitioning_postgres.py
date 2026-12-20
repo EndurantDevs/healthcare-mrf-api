@@ -735,3 +735,72 @@ async def test_admitted_partitioned_rebuild_retires_heap_and_defers_log(patched_
     assert [step for step, _name in events] == ["register_external", "capture", "assert_ready", "retire_external"]
     assert await mod._provider_directory_relation_attribute(schema, prepared_stage.stage_table, "relkind") == "p"
     await _assert_partitioned_stage_layout_checks(mod, db, schema, prepared_stage.stage_table)
+
+
+async def _seed_three_leaf_bucket_sources(mod, db: Database, schema: str) -> tuple[list[str], list[str]]:
+    sources_by_bucket: dict[int, list[str]] = {idx: [] for idx in range(12)}
+    for idx in range(60):
+        candidate = f"src_p_{idx:03d}"
+        sources_by_bucket[part.overlay_hash_bucket(candidate)].append(candidate)
+    touched_sources = [sources_by_bucket[0][0], sources_by_bucket[1][0], sources_by_bucket[2][0]]
+    untouched_sources = [
+        sources_by_bucket[0][1],
+        sources_by_bucket[1][1],
+        sources_by_bucket[2][1],
+        sources_by_bucket[3][0],
+    ]
+    seed_specs = [
+        (0, sorted((touched_sources[0], untouched_sources[0]))),
+        (1, sorted((touched_sources[1], untouched_sources[1]))),
+        (2, sorted((touched_sources[2], untouched_sources[2]))),
+        (3, (untouched_sources[3],)),
+    ]
+    for bucket_idx, bounds in seed_specs:
+        leaf_name = part.make_bucket_leaf_name(bucket_idx, 0, "seed3")
+        seed_rows = [_overlay_row(src, "Organization", f"old_{src}", 1000000001, _ADDR_1) for src in bounds]
+        await part._rehearse_and_attach_leaf(
+            mod,
+            schema,
+            _OVERLAY_TABLE,
+            leaf_name,
+            bounds,
+            lambda ref, batch=seed_rows: _insert_overlay_rows(db, ref, batch),
+        )
+    return touched_sources, untouched_sources
+
+
+async def test_parallel_three_leaf_scoped_swap_pre_detaches_and_analyzes_parent(patched_fhir, monkeypatch):
+    """Build 3 replacement leaves concurrently with pre-detachment, parallel indexes, and ANALYZE ONLY."""
+    mod, db, _test_url, schema, _reader_role, _admin_conn = patched_fhir
+    table_ref = await _create_partitioned_parent(mod, db, schema, _OVERLAY_TABLE)
+    touched_sources, untouched_sources = await _seed_three_leaf_bucket_sources(mod, db, schema)
+    delta_rows = [_overlay_row(src, "PractitionerRole", f"new_{src}", 2000000001, _ADDR_2) for src in touched_sources]
+    await _seed_partial_swap_mocks(monkeypatch, mod, db, delta_rows)
+    stage_metrics, swap_plan = await part.build_scoped_partition_swap_stage(
+        mod,
+        schema,
+        owner_run_id="run_par3",
+        run_id="run_par3",
+        source_ids=touched_sources,
+        query_params={"source_ids": touched_sources},
+        components=list(mod.ADDRESS_OVERLAY_COMPONENTS),
+    )
+    assert swap_plan.leaves_pre_detached is True
+    assert len(swap_plan.slots) == 3
+    assert stage_metrics["copied_existing"] == 3 and stage_metrics["swap_stage_rows"] == 6
+    cand_ref = mod._qt(schema, swap_plan.candidate_parent)
+    assert int(await db.scalar(f"SELECT count(*) FROM pg_inherits WHERE inhparent = to_regclass('{cand_ref}');")) == 0
+    await mod._swap_address_overlay_stage(
+        schema, swap_plan.candidate_parent, cand_ref, table_ref, None, partition_swap_plan=swap_plan
+    )
+    assert await part.post_commit_partition_swap_cleanup(mod, schema, _OVERLAY_TABLE, swap_plan) == {
+        "removed": 3,
+        "busy": 0,
+    }
+    assert await db.scalar("SELECT to_regclass(:rel);", rel=cand_ref) is None
+    expected_ids = sorted([f"new_{src}" for src in touched_sources] + [f"old_{src}" for src in untouched_sources])
+    assert sorted(entry[0] for entry in await db.all(f"SELECT resource_id FROM {table_ref};")) == expected_ids
+    for leaf in await part.read_live_overlay_partition_catalog(mod, schema, _OVERLAY_TABLE):
+        await part.assert_leaf_indexes_match_parent(mod, schema, _OVERLAY_TABLE, leaf.leaf_name)
+    stat_count_sql = "SELECT count(*) FROM pg_stats WHERE schemaname = :schema AND tablename = :tbl;"
+    assert int(await db.scalar(stat_count_sql, schema=schema, tbl=_OVERLAY_TABLE) or 0) > 0
