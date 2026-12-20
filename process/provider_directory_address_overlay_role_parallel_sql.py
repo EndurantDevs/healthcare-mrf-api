@@ -274,16 +274,20 @@ WITH raw_slice AS MATERIALIZED (
         role.last_seen_run_id::varchar AS last_seen_run_id,
         role.resource_id::varchar AS resource_id,
         role.npi AS role_npi,
-        NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '') AS prac_res_id,
-        role.location_refs,
+        prac_ref.prac_res_id,
+        COALESCE(role.location_refs::jsonb, '[]'::jsonb) AS loc_j,
         role.healthcare_service_refs,
-        {role_phone_expr} AS role_phone,
-        {role_fax_expr} AS role_fax,
+        {role_telecom_pair_expr} AS role_telecom_pair,
+        NULLIF(split_part(role.source_id || ':' || role.resource_id, ':', 2), '')
+            IS DISTINCT FROM role.resource_id AS needs_singleton_guard,
         role.updated_at AS role_updated_at
       FROM {practitioner_role_table} AS role
+      CROSS JOIN LATERAL (
+          SELECT NULLIF(split_part(role.practitioner_ref, '/', -1), '') AS prac_res_id
+      ) AS prac_ref
      WHERE role.active IS DISTINCT FROM false
        AND (role.source_id <> 'cms-npd' OR role.practitioner_ref ~ '^Practitioner/[A-Za-z0-9.-]{{1,64}}$')
-       AND NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '') IS NOT NULL
+       AND prac_ref.prac_res_id IS NOT NULL
        {ctid_clause}{component_scope}
 ),
 distinct_pracs AS MATERIALIZED (
@@ -296,8 +300,7 @@ prac_lookup AS MATERIALIZED (
         practitioner.resource_id::varchar AS prac_res_id,
         practitioner.npi AS prac_npi,
         practitioner.updated_at AS prac_updated_at,
-        {prac_phone_expr} AS prac_phone,
-        {prac_fax_expr} AS prac_fax
+        {prac_telecom_pair_expr} AS prac_telecom_pair
       FROM distinct_pracs AS dp
       JOIN {practitioner_table} AS practitioner
         ON practitioner.source_id = dp.source_id
@@ -310,12 +313,12 @@ expanded AS (
         role.last_seen_run_id,
         COALESCE(prac.prac_npi, role.role_npi)::bigint AS npi,
         lref.loc_res_id::varchar AS loc_res_id,
-        role.role_phone,
-        role.role_fax,
-        prac.prac_phone,
-        prac.prac_fax,
+        role.role_telecom_pair[1] AS role_phone,
+        role.role_telecom_pair[2] AS role_fax,
+        prac.prac_telecom_pair[1] AS prac_phone,
+        prac.prac_telecom_pair[2] AS prac_fax,
         CASE
-            WHEN NULLIF(split_part({member_id_expr}, ':', 4), '') IS DISTINCT FROM role.resource_id
+            WHEN role.needs_singleton_guard
             THEN {member_id_expr}::varchar
             ELSE ''::varchar
         END AS singleton_guard,
@@ -327,11 +330,7 @@ expanded AS (
         ON prac.source_id = role.source_id
        AND prac.prac_res_id = role.prac_res_id
       CROSS JOIN LATERAL (
-          SELECT DISTINCT NULLIF(regexp_replace(location_ref.value, '^.*/', ''), '') AS loc_res_id
-            FROM (
-                {component_role_location_refs_sql}
-            ) AS location_ref(value)
-           WHERE (role.source_id <> 'cms-npd' OR location_ref.value ~ '^Location/[A-Za-z0-9.-]{{1,64}}$')
+          {stage1_location_refs_sql}
       ) AS lref
      WHERE COALESCE(prac.prac_npi, role.role_npi) BETWEEN 1000000000 AND 9999999999
        AND lref.loc_res_id IS NOT NULL
@@ -469,11 +468,10 @@ SELECT
 """.strip()
 
 _STAGE2B_SELECT_SQL_TEMPLATE = """
-WITH grouped AS (
+WITH sorted_in AS NOT MATERIALIZED (
     SELECT
         loc_joined.source_id,
         loc_joined.last_seen_run_id,
-        'PractitionerRole'::varchar AS resource_type,
         loc_joined.npi,
         loc_joined.address_key,
         loc_joined.first_line,
@@ -489,56 +487,84 @@ WITH grouped AS (
         loc_joined.fax_number_digits,
         loc_joined.lat,
         loc_joined.long,
-        'street'::varchar AS address_precision,
-        MAX(loc_joined.source_updated_at) AS source_updated_at,
-        jsonb_agg(jsonb_build_array(loc_joined.loc_res_id, to_jsonb(loc_joined.role_ids))) AS member_chunks
+        loc_joined.singleton_guard,
+        loc_joined.loc_res_id,
+        loc_joined.role_ids,
+        loc_joined.source_updated_at
       FROM {final_child_ref} AS loc_joined
-     GROUP BY {group_by_columns}
+     ORDER BY {group_by_columns}
+    OFFSET 0
+),
+collapsed AS (
+    SELECT
+        s.source_id,
+        s.last_seen_run_id,
+        s.npi,
+        s.address_key,
+        s.first_line,
+        s.second_line,
+        s.city_name,
+        s.state_name,
+        s.state_code,
+        s.postal_code,
+        s.country_code,
+        s.telephone_number,
+        s.fax_number,
+        s.phone_number,
+        s.fax_number_digits,
+        s.lat,
+        s.long,
+        s.singleton_guard,
+        MAX(s.source_updated_at) AS source_updated_at,
+        ARRAY_AGG(DISTINCT m.member_id ORDER BY m.member_id) AS all_members,
+        (ARRAY_AGG(
+            role_elem.role_id
+            ORDER BY s.source_updated_at DESC NULLS LAST, role_elem.role_id ASC
+        ) FILTER (WHERE s.singleton_guard <> ''))[1] AS fallback_role_id
+      FROM sorted_in AS s
+      CROSS JOIN LATERAL unnest(s.role_ids) AS role_elem(role_id)
+      CROSS JOIN LATERAL (
+          SELECT (
+              'provider_directory_fhir:practitioner_role:' || s.source_id || ':' ||
+              role_elem.role_id || ':' || s.loc_res_id
+          )::varchar AS member_id
+      ) AS m
+     GROUP BY {collapsed_group_by_columns}
 )
 SELECT
-    members.source_record_id,
-    grouped.source_id,
-    grouped.last_seen_run_id,
-    grouped.resource_type,
-    members.resource_id,
-    grouped.npi,
-    grouped.address_key,
-    grouped.first_line,
-    grouped.second_line,
-    grouped.city_name,
-    grouped.state_name,
-    grouped.state_code,
-    grouped.postal_code,
-    grouped.country_code,
-    grouped.telephone_number,
-    grouped.fax_number,
-    grouped.phone_number,
-    grouped.fax_number_digits,
-    grouped.lat,
-    grouped.long,
-    grouped.address_precision,
-    grouped.source_updated_at,
+    collapsed.all_members[1]::varchar AS source_record_id,
+    collapsed.source_id,
+    collapsed.last_seen_run_id,
+    'PractitionerRole'::varchar AS resource_type,
+    CASE
+        WHEN collapsed.singleton_guard = ''
+        THEN NULLIF(split_part(collapsed.all_members[1], ':', 4), '')::varchar
+        ELSE collapsed.fallback_role_id::varchar
+    END AS resource_id,
+    collapsed.npi,
+    collapsed.address_key,
+    collapsed.first_line,
+    collapsed.second_line,
+    collapsed.city_name,
+    collapsed.state_name,
+    collapsed.state_code,
+    collapsed.postal_code,
+    collapsed.country_code,
+    collapsed.telephone_number,
+    collapsed.fax_number,
+    collapsed.phone_number,
+    collapsed.fax_number_digits,
+    collapsed.lat,
+    collapsed.long,
+    'street'::varchar AS address_precision,
+    collapsed.source_updated_at,
     {published_at_expr} AS published_at,
-    members.{member_column}
-  FROM grouped
-  CROSS JOIN LATERAL (
-      SELECT
-          MIN(member_row.member_id)::varchar AS source_record_id,
-          (MIN(ARRAY[member_row.member_id, member_row.role_id]))[2]::varchar AS resource_id,
-          CASE
-              WHEN COUNT(DISTINCT member_row.member_id) > 1
-              THEN ARRAY_AGG(DISTINCT member_row.member_id ORDER BY member_row.member_id)::varchar[]
-              ELSE NULL::varchar[]
-          END AS {member_column}
-        FROM (
-            SELECT
-                ('provider_directory_fhir:practitioner_role:' || grouped.source_id || ':' ||
-                    role_elem.role_id || ':' || (chunk.value->>0))::varchar AS member_id,
-                role_elem.role_id::varchar AS role_id
-              FROM jsonb_array_elements(grouped.member_chunks) AS chunk(value)
-              CROSS JOIN LATERAL jsonb_array_elements_text(chunk.value->1) AS role_elem(role_id)
-        ) AS member_row
-  ) AS members
+    CASE
+        WHEN cardinality(collapsed.all_members) > 1
+        THEN collapsed.all_members::varchar[]
+        ELSE NULL::varchar[]
+    END AS {member_column}
+  FROM collapsed
 """.strip()
 
 
@@ -560,6 +586,12 @@ def address_key_hash_part_expr(address_key_expr: str, partition_count: int) -> s
     return f"(uuid_hash_extended({address_key_expr}, 0) & {mask})::smallint"
 
 
+def final_reduce_hash_part_expr(address_key_expr: str, npi_expr: str, partition_count: int) -> str:
+    """Return a balanced (address_key, npi) hash bucket expression in [0, partition_count)."""
+    mask = _partition_mask(partition_count)
+    return f"((uuid_hash_extended({address_key_expr}, 0) # hashint8extended({npi_expr}, 0)) & {mask})::smallint"
+
+
 def telecom_lookup_sql(column_expr: str, system: str) -> str:
     """Extract the first non-blank phone or fax value only when a JSON array is non-empty."""
     return (
@@ -573,6 +605,62 @@ def telecom_lookup_sql(column_expr: str, system: str) -> str:
         "AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL "
         "LIMIT 1"
         ") END"
+    )
+
+
+def telecom_pair_sql(column_expr: str) -> str:
+    """Extract first non-blank [phone, fax] values with one JSON cast and short-circuited NULL handling."""
+    return (
+        f"CASE WHEN {column_expr} IS NOT NULL THEN ("
+        "SELECT ARRAY["
+        "(SELECT telecom.value->>'value' "
+        "FROM jsonb_array_elements(tj.j) AS telecom(value) "
+        "WHERE telecom.value->>'system' = 'phone' "
+        "AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL "
+        "LIMIT 1), "
+        "(SELECT telecom.value->>'value' "
+        "FROM jsonb_array_elements(tj.j) AS telecom(value) "
+        "WHERE telecom.value->>'system' = 'fax' "
+        "AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL "
+        "LIMIT 1)"
+        "] "
+        f"FROM (SELECT {column_expr}::jsonb AS j OFFSET 0) AS tj "
+        "WHERE CASE WHEN jsonb_typeof(tj.j) = 'array' "
+        "THEN jsonb_array_length(tj.j) > 0 ELSE FALSE END"
+        ") END"
+    )
+
+
+def stage1_location_refs_sql(healthcare_service_table: str) -> str:
+    """Return Stage 1 LATERAL SQL expanding direct locations before guarded HealthcareService fallback."""
+    has_direct_expr = (
+        "CASE WHEN jsonb_typeof(role.loc_j) = 'array' THEN jsonb_array_length(role.loc_j) > 0 ELSE FALSE END"
+    )
+    return (
+        "SELECT NULLIF(split_part(location_ref.value, '/', -1), '') AS loc_res_id\n"
+        "            FROM (\n"
+        "                SELECT direct_location_ref.value\n"
+        "                  FROM jsonb_array_elements_text(role.loc_j) AS direct_location_ref(value)\n"
+        "                UNION ALL\n"
+        "                SELECT service_location_ref.value\n"
+        "                  FROM jsonb_array_elements_text(\n"
+        "                      CASE\n"
+        f"                          WHEN {has_direct_expr}\n"
+        "                          THEN '[]'::jsonb\n"
+        "                          ELSE COALESCE(role.healthcare_service_refs::jsonb, '[]'::jsonb)\n"
+        "                      END\n"
+        "                  ) AS service_ref(value)\n"
+        f"                  JOIN {healthcare_service_table} AS healthcare_service\n"
+        "                    ON healthcare_service.source_id = role.source_id\n"
+        "                   AND (role.source_id <> 'cms-npd' "
+        "OR service_ref.value ~ '^HealthcareService/[A-Za-z0-9.-]{1,64}$')\n"
+        "                   AND healthcare_service.resource_id = NULLIF(split_part(service_ref.value, '/', -1), '')\n"
+        "                  JOIN LATERAL jsonb_array_elements_text(\n"
+        "                      COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)\n"
+        "                  ) AS service_location_ref(value) ON TRUE\n"
+        f"                 WHERE NOT ({has_direct_expr})\n"
+        "            ) AS location_ref(value)\n"
+        "           WHERE (role.source_id <> 'cms-npd' OR location_ref.value ~ '^Location/[A-Za-z0-9.-]{1,64}$')"
     )
 
 
@@ -680,10 +768,9 @@ def build_stage1_insert_sql(
         partition_table_ref=partition_table_ref,
         loc_part_expr=location_hash_part_expr("source_id", "loc_res_id", partition_count),
         ctid_clause=ctid_clause,
-        role_phone_expr=telecom_lookup_sql("role.telecom", "phone"),
-        role_fax_expr=telecom_lookup_sql("role.telecom", "fax"),
-        prac_phone_expr=telecom_lookup_sql("practitioner.telecom", "phone"),
-        prac_fax_expr=telecom_lookup_sql("practitioner.telecom", "fax"),
+        role_telecom_pair_expr=telecom_pair_sql("role.telecom"),
+        prac_telecom_pair_expr=telecom_pair_sql("practitioner.telecom"),
+        stage1_location_refs_sql=stage1_location_refs_sql(context_by_name["healthcare_service_table"]),
         member_id_expr=member_id_expr,
     )
 
@@ -698,7 +785,7 @@ def build_stage2a_join_sql(
     final_parent_ref: str,
     final_partition_count: int,
 ) -> str:
-    """Build one Stage 2A partition-local Hash Join routing joined rows by address_key partition."""
+    """Build one Stage 2A partition-local Hash Join routing joined rows by (address_key, npi) partition."""
     role_contact_sql = fhir._contact_pair_sql_context(
         "role", "part_row.role_phone", "part_row.role_fax", "loc.country_code"
     )
@@ -713,7 +800,7 @@ def build_stage2a_join_sql(
         "loc_child_ref": loc_child_ref,
         "keyed_child_ref": keyed_child_ref or _EMPTY_KEYED_PARTITION_SQL,
         "final_parent_ref": final_parent_ref,
-        "final_part_expr": address_key_hash_part_expr("loc.address_key", final_partition_count),
+        "final_part_expr": final_reduce_hash_part_expr("loc.address_key", "part_row.npi", final_partition_count),
     }
     return _STAGE2A_JOIN_SQL_TEMPLATE.format(**render_by_name)
 
@@ -725,7 +812,7 @@ def build_stage2_select_sql(
     child_partition_ref: str,
     bind_published_at: bool = False,
 ) -> str:
-    """Build the Stage 2B final collapse SELECT for one address_key hash partition."""
+    """Build the Stage 2B final collapse SELECT for one (address_key, npi) hash partition."""
     del fhir, context_by_name
     remaining_columns = [
         col
@@ -734,10 +821,12 @@ def build_stage2_select_sql(
     ]
     ordered_columns = (*_FINAL_LEADING_GROUP_COLUMNS, *remaining_columns, "singleton_guard")
     group_by_columns = ", ".join(f"loc_joined.{col}" for col in ordered_columns)
+    collapsed_group_by_columns = ", ".join(f"s.{col}" for col in ordered_columns)
     published_at_expr = "CAST(:published_at AS timestamp without time zone)" if bind_published_at else "now()"
     return _STAGE2B_SELECT_SQL_TEMPLATE.format(
         final_child_ref=child_partition_ref,
         group_by_columns=group_by_columns,
+        collapsed_group_by_columns=collapsed_group_by_columns,
         member_column=overlay_collapse.OVERLAY_MEMBER_COLUMN,
         published_at_expr=published_at_expr,
     )
