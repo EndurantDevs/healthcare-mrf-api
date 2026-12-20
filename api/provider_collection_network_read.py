@@ -93,6 +93,8 @@ def _validated_inputs(query):
             query_by_field["native_batch"] = query.native_batch.document()
         if query.network_generation is not None:
             query_by_field["network_generation"] = str(query.network_generation)
+        if query.office_only:
+            query_by_field["office_only"] = True
         if query.selector is not None:
             if type(query.selector) is tuple:
                 namespace, selected = "canonical", list(query.selector)
@@ -228,6 +230,7 @@ async def read_managed_provider_collection(
                 excluded_network_ids=excluded_network_ids,
                 access_scope_sha256=access_scope_sha256,
                 organization_policy=organization_policy,
+                office_only=query.office_only,
             ) as manifest:
                 with _request_reader(request, session):
                     document = await _collection_data(request, query, session, native_args, batch_params)

@@ -62,6 +62,8 @@ def _native_args(query):
     query_by_field = {"npi": query.npi, "include": list(query.include), **args_by_name}
     if query.network_generation is not None:
         query_by_field["network_generation"] = str(query.network_generation)
+    if query.office_only:
+        query_by_field["office_only"] = True
     if query.selector is not None:
         if type(query.selector) is tuple:
             namespace, values = "canonical", list(query.selector)
@@ -194,7 +196,14 @@ def _bounded_result(manifest, data_by_kind):
 
 @asynccontextmanager
 async def managed_provider_network_read_scope(
-    session, *, selector, network_generation, excluded_network_ids, access_scope_sha256, organization_policy=None
+    session,
+    *,
+    selector,
+    network_generation,
+    excluded_network_ids,
+    access_scope_sha256,
+    organization_policy=None,
+    office_only=False,
 ):
     """Pin and authorize one collection or detail in the existing Reader snapshot."""
     exclusions = _exclusions(excluded_network_ids)
@@ -212,6 +221,8 @@ async def managed_provider_network_read_scope(
         scope_options = {"excluded_network_ids": exclusions} if network_ids is None else {}
         if type(selector) is RegistryNetworkCatalogLegacyBatchSelector and selector.namespace == "checksum_network":
             scope_options["legacy_checksums"] = tuple(sorted(int(checksum) for checksum in selector.values))
+        if office_only:
+            scope_options["office_only"] = True
         async with _bound_address_read_session_scope(
             session,
             transaction,
@@ -239,6 +250,7 @@ async def managed_provider_detail_read_scope(
         excluded_network_ids=excluded_network_ids,
         access_scope_sha256=access_scope_sha256,
         organization_policy=organization_policy,
+        office_only=query.office_only,
     ) as manifest:
         yield manifest
 

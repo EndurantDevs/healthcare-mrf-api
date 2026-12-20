@@ -10042,6 +10042,84 @@ paths:
           $ref: '#/components/responses/RegistryNetworkCatalogUnavailable'
         '404':
           $ref: '#/components/responses/RegistryNetworkCatalogNotFound'
+  /registry/serving/companies/top-networks:
+    post:
+      operationId: readRegistryCompanyTopNetworks
+      summary: Read top active office-backed networks for one visible company
+      description: Requires trusted control authentication and a complete v2 access policy.
+        Query strings, duplicate or unknown JSON fields and v1 policy are refused. Company
+        and network exclusions apply before filtering and ranking. Only active, office-backed
+        canonical networks are returned, ordered deterministically by office NPI coverage.
+      security:
+      - RegistryControlBearer: []
+      - RegistryControlHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/RegistryCatalogPolicyEnvelopeV2'
+              - type: object
+                properties:
+                  query:
+                    $ref: '#/components/schemas/RegistryCompanyTopNetworksQuery'
+      responses:
+        '200':
+          description: Ranked office-backed canonical networks for one visible company.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/DirectoryCacheControl'}
+            X-Network-Generation: {$ref: '#/components/headers/RegistryNetworkGeneration'}
+            X-Network-Access-Scope: {$ref: '#/components/headers/RegistryNetworkAccessScope'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegistryCompanyTopNetworksResponse'}
+        '400':
+          $ref: '#/components/responses/RegistryNetworkCatalogInvalid'
+        '403':
+          $ref: '#/components/responses/RegistryNetworkCatalogForbidden'
+        '404':
+          $ref: '#/components/responses/RegistryNetworkCatalogNotFound'
+        '503':
+          $ref: '#/components/responses/RegistryNetworkCatalogUnavailable'
+  /registry/serving/providers/network-membership:
+    post:
+      operationId: readRegistryProviderNetworkMembership
+      summary: Check participating canonical network membership for one provider NPI
+      description: Requires trusted control authentication and a complete v2 access policy.
+        Query strings, duplicate or unknown JSON fields and v1 policy are refused. Evaluates
+        a bounded set of canonical network IDs against one pinned serving generation and returns
+        the active permitted network IDs where the NPI has at least one participating office.
+      security:
+      - RegistryControlBearer: []
+      - RegistryControlHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/RegistryCatalogPolicyEnvelopeV2'
+              - type: object
+                properties:
+                  query:
+                    $ref: '#/components/schemas/RegistryProviderNetworkMembershipQuery'
+      responses:
+        '200':
+          description: Active permitted canonical network IDs with participating offices for the NPI.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/DirectoryCacheControl'}
+            X-Network-Generation: {$ref: '#/components/headers/RegistryNetworkGeneration'}
+            X-Network-Access-Scope: {$ref: '#/components/headers/RegistryNetworkAccessScope'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegistryProviderNetworkMembershipResponse'}
+        '400':
+          $ref: '#/components/responses/RegistryNetworkCatalogInvalid'
+        '403':
+          $ref: '#/components/responses/RegistryNetworkCatalogForbidden'
+        '503':
+          $ref: '#/components/responses/RegistryNetworkCatalogUnavailable'
   /registry/serving/catalog:
     post:
       operationId: listRegistryNetworkCatalog
@@ -11149,6 +11227,154 @@ components:
           pattern: ^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
         network_generation:
           $ref: '#/components/schemas/RegistryNetworkCatalogGeneration'
+    RegistryCompanyTopNetworksQuery:
+      type: object
+      additionalProperties: false
+      required:
+      - company_id
+      properties:
+        company_id:
+          type: string
+          format: uuid
+          pattern: ^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+        benefit_domain:
+          type: string
+          nullable: true
+          enum:
+          - medical
+          - dental
+          - vision
+        state:
+          oneOf:
+          - type: string
+          - type: array
+            maxItems: 60
+            uniqueItems: true
+            items:
+              type: string
+              pattern: ^[A-Z0-9]{2,8}$
+        exclude_medicare_medicaid:
+          type: boolean
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+        network_generation:
+          $ref: '#/components/schemas/RegistryNetworkCatalogGeneration'
+    RegistryCompanyTopNetworkItem:
+      type: object
+      additionalProperties: false
+      required:
+      - network_id
+      - display_name
+      - benefit_codes
+      - office_npi_count
+      - unique_location_count
+      - state_count
+      - states
+      - suggested_for_plan_ids
+      properties:
+        network_id:
+          type: integer
+          minimum: 1
+        display_name:
+          type: string
+        benefit_codes:
+          type: array
+          items:
+            type: string
+        office_npi_count:
+          type: integer
+          minimum: 0
+        unique_location_count:
+          type: integer
+          minimum: 0
+        state_count:
+          type: integer
+          minimum: 0
+        states:
+          type: array
+          items:
+            type: string
+        suggested_for_plan_ids:
+          type: array
+          items:
+            type: string
+    RegistryCompanyTopNetworksResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - generation
+      - approved_custom_revision
+      - company_id
+      - benefit_domain
+      - total_candidates
+      - items
+      properties:
+        generation:
+          $ref: '#/components/schemas/RegistryNetworkCatalogGeneration'
+        approved_custom_revision:
+          type: string
+          pattern: ^[0-9]+$
+        company_id:
+          type: string
+          format: uuid
+        benefit_domain:
+          type: string
+          nullable: true
+        total_candidates:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RegistryCompanyTopNetworkItem'
+    RegistryProviderNetworkMembershipQuery:
+      type: object
+      additionalProperties: false
+      required:
+      - npi
+      - network_ids
+      properties:
+        npi:
+          type: string
+          pattern: ^[0-9]{10}$
+        network_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 1
+            maximum: 2147483647
+        office_only:
+          type: boolean
+          default: true
+        network_generation:
+          $ref: '#/components/schemas/RegistryNetworkCatalogGeneration'
+    RegistryProviderNetworkMembershipResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - generation
+      - approved_custom_revision
+      - npi
+      - matched_network_ids
+      properties:
+        generation:
+          $ref: '#/components/schemas/RegistryNetworkCatalogGeneration'
+        approved_custom_revision:
+          type: string
+          pattern: ^[0-9]+$
+        npi:
+          type: string
+          pattern: ^[0-9]{10}$
+        matched_network_ids:
+          type: array
+          items:
+            type: integer
+            minimum: 1
     RegistryOrganizationAssertionProvenance:
       type: object
       additionalProperties: false

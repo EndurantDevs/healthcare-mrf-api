@@ -452,8 +452,16 @@ async def _bound_address_read_session_scope(
         )
     catalog_records = await effective_catalog_sql(driver, manifest, approved_relation.schema_name)
     networks = await effective_catalog_networks_sql(driver, manifest, approved_relation.schema_name)
-    provider_only = scope_options_by_name.get("provider_only")
-    if provider_only is None and network_ids is not None and scope_options_by_name.get("legacy_checksums") is None:
+    office_only = bool(scope_options_by_name.pop("office_only", False))
+    provider_only = None if office_only else scope_options_by_name.get("provider_only")
+    if office_only:
+        scope_options_by_name = {**scope_options_by_name, "provider_only": None}
+    if (
+        not office_only
+        and provider_only is None
+        and network_ids is not None
+        and scope_options_by_name.get("legacy_checksums") is None
+    ):
         from api.network_provider_only_scope import resolve_network_provider_only_scope
 
         runtime_schema = os.getenv("HLTHPRT_DB_SCHEMA") or os.getenv("DB_SCHEMA") or "mrf"
@@ -1006,6 +1014,19 @@ def _request_legacy_checksums(request, args):
     return checksums
 
 
+def _is_office_only_request(request) -> bool:
+    """Require strict office-only membership when explicitly requested by the trusted gateway."""
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    raw_office_only = headers.get("X-Network-Office-Only")
+    if raw_office_only is None:
+        return False
+    if raw_office_only == "true" and len(headers.getall("X-Network-Office-Only")) == 1:
+        return True
+    raise ValueError("network_office_only_invalid")
+
+
 def _network_scope_claim(request, args):
     """Validate the complete trusted selector before opening a Reader or reading storage."""
     from api.control_auth import require_control_auth
@@ -1018,6 +1039,7 @@ def _network_scope_claim(request, args):
             raise ValueError("network_access_scope_invalid")
         network_ids = parse_canonical_network_ids(args["network_ids"])
         legacy_checksums = _request_legacy_checksums(request, args)
+        _is_office_only_request(request)
         generation = args.get("network_generation")
         if generation is not None:
             if (
@@ -1042,6 +1064,10 @@ async def _pin_network_scope(request, args):
     from api.network_serving_read_context import bind_network_request_reader
 
     network_ids, access_scope_sha256, legacy_checksums, generation = _network_scope_claim(request, args)
+    try:
+        is_office_only = _is_office_only_request(request)
+    except ValueError as error:
+        raise InvalidUsage("Canonical network selector is invalid.") from error
     session = await bind_network_request_reader(request)
     await session.execute(text("SET LOCAL lock_timeout='1s'"))
     transaction = session.get_transaction()
@@ -1069,6 +1095,7 @@ async def _pin_network_scope(request, args):
             network_ids,
             access_scope_sha256=access_scope_sha256,
             legacy_checksums=legacy_checksums,
+            office_only=is_office_only,
         ) as scope:
             yield scope
 

@@ -23,7 +23,7 @@ _NATIVE_FIELDS = {
     "min_address_score",
     "strict_address_score",
 }
-_FIELDS = {"npi", "include", "selector", "network_generation", *_NATIVE_FIELDS}
+_FIELDS = {"npi", "include", "selector", "network_generation", "office_only", *_NATIVE_FIELDS}
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class ProviderDetailNetworkQuery:
     native_args: tuple[tuple[str, str], ...]
     selector: tuple[int, ...] | RegistryNetworkCatalogLegacyBatchSelector | None
     network_generation: int | None
+    office_only: bool = False
 
 
 def _decimal(value, maximum, *, minimum=0):
@@ -120,7 +121,7 @@ def parse_managed_detail_query(document):
     includes = document.get("include", [])
     if type(includes) is not list or len(includes) > 2:
         raise ValueError("managed_detail_query_invalid")
-    if any(type(value) is not str or value not in {"taxonomy", "plans"} for value in includes):
+    if any(type(include_name) is not str or include_name not in {"taxonomy", "plans"} for include_name in includes):
         raise ValueError("managed_detail_query_invalid")
     if len(set(includes)) != len(includes):
         raise ValueError("managed_detail_query_invalid")
@@ -129,10 +130,15 @@ def parse_managed_detail_query(document):
         if "network_generation" in document
         else None
     )
+    selector = _selector(document["selector"]) if "selector" in document else None
+    office_only = document.get("office_only", False)
+    if type(office_only) is not bool or (office_only and selector is None):
+        raise ValueError("managed_detail_query_invalid")
     return ProviderDetailNetworkQuery(
         npi,
         tuple(sorted(includes)),
         _native_args(document),
-        _selector(document["selector"]) if "selector" in document else None,
+        selector,
         generation,
+        office_only=office_only,
     )
