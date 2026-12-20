@@ -156,7 +156,7 @@ from process.ext.address_format import (
     ADDRESS_FORMAT_VERSION,
 )
 from process.ext.contact_canon import canonicalize_batch as canonicalize_contact_batch
-from process.ext.utils import ensure_database
+from process.ext.utils import ensure_database, is_matching_host
 from process.provider_directory_address_overlay_components import (
     ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES,
     ADDRESS_OVERLAY_COMPONENT_SCOPE_TYPES,
@@ -5435,8 +5435,8 @@ def _amerihealth_caritas_provider_directory_override(seed_row_by_field: dict[str
         _is_amerihealth_caritas_provider_api_base(api_base)
         or "amerihealth caritas" in org_name
         or api_host in {"apps.availity.com", "fhir.amerihealthcaritas.com"}
-        or "amerihealthcaritas.com" in portal_url
-        or "amerihealthcaritas.com" in source_url
+        or is_matching_host(portal_url, "amerihealthcaritas.com")
+        or is_matching_host(source_url, "amerihealthcaritas.com")
     )
     if not should_override or source_selection.subject_token_fhir.is_api_base(api_base):
         return None

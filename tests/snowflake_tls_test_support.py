@@ -187,11 +187,13 @@ def local_connector_endpoint(tmp_path, *, revocation):
             )
         )
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert_file, key_file)
         with _server(context) as endpoint:
             yield SimpleNamespace(
                 url=f"https://127.0.0.1:{endpoint.server_port}",
                 trust_file=root_file,
+                tls_minimum_version=context.minimum_version,
                 requests=endpoint.requests,
                 revocation_requests=distribution.requests,
             )

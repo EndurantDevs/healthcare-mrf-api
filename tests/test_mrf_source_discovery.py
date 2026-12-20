@@ -10,6 +10,7 @@ import types
 import zipfile
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -332,8 +333,8 @@ def test_source_config_loads_cloud_listing_resolvers():
     assert config["platform_resolvers"]["ghcscw_azure_mrf_listing"]["type"] == "azure_mrf_listing"
     assert config["platform_resolvers"]["pacificsource_azure_mrf_listing"]["type"] == "azure_mrf_listing"
     assert (
-        "w2bipdmrfsa.blob.core.windows.net"
-        in config["platform_resolvers"]["pacificsource_azure_mrf_listing"]["listing_urls"][0]
+        urlsplit(config["platform_resolvers"]["pacificsource_azure_mrf_listing"]["listing_urls"][0]).hostname
+        == "w2bipdmrfsa.blob.core.windows.net"
     )
     assert config["platform_resolvers"]["triples_mtt_api"]["type"] == "triples_mtt_api"
     assert config["platform_resolvers"]["triples_mtt_api"]["latest_month_only"] is True
