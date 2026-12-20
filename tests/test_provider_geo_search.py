@@ -185,6 +185,7 @@ def test_nearby_query_prefers_the_network_projection(monkeypatch):
         "search_has_address_score": False,
         "search_has_npi_index": False,
         "search_has_zip5_valid": False,
+        "search_has_office_key": False,
     }
     assert nearby_search_fields(None, _PROJECTION) == {
         "search_table_sql": _PROJECTION.table_sql,
@@ -193,6 +194,7 @@ def test_nearby_query_prefers_the_network_projection(monkeypatch):
         "search_has_address_score": False,
         "search_has_npi_index": False,
         "search_has_zip5_valid": False,
+        "search_has_office_key": False,
     }
     assert nearby_search_fields(None, typed, "AND a.entity_type_code = :type") == {
         "search_table_sql": typed.table_sql,
@@ -201,6 +203,7 @@ def test_nearby_query_prefers_the_network_projection(monkeypatch):
         "search_has_address_score": False,
         "search_has_npi_index": False,
         "search_has_zip5_valid": False,
+        "search_has_office_key": False,
     }
     assert nearby_search_fields(None, typed, "AND a.procedures_array && :codes") == {"search_table_sql": None}
     monkeypatch.setattr(npi, "scoped_geo_search_relation_sql", lambda *_args: None)

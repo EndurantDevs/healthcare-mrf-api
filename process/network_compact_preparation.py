@@ -84,6 +84,8 @@ _UNFINISHED_OUTPUTS = (
     "network_geo_search_staged",
     "network_geo_search_net_agg",
     "network_geo_search_loo_scores",
+    "network_geo_search_office_map",
+    "network_geo_search_office_candidates",
     "_binding_audit_targets",
     "_binding_audit_hits",
 )
@@ -186,6 +188,11 @@ async def _serving_readiness_document(
     scope, artifact, search_outputs, physical = readiness_inputs
     edge_artifacts, geo_search, network_stats = search_outputs
     has_typed_memberships = is_typed_candidate(candidate)
+    has_office_key = False
+    if geo_search is not None and geo_search.get("scores_populated") is not False:
+        from process.network_geo_search_office import has_validated_geo_search_office_columns
+
+        has_office_key = await has_validated_geo_search_office_columns(connection, copy_target.schema_name)
     return {
         "component": COMPONENT,
         "readiness_revision": 1,
@@ -203,7 +210,16 @@ async def _serving_readiness_document(
         ),
         **({"slice_contract_version": 2, "office_dict_network_ids": True} if slice_version == 2 else {}),
         **({"slice_ref_revision": 2} if has_typed_memberships else {}),
-        **({"geo_search": geo_search, "city_search": True, "network_search": True} if geo_search is not None else {}),
+        **(
+            {
+                "geo_search": geo_search,
+                "city_search": True,
+                "network_search": True,
+                **({"geo_search_office_key": True} if has_office_key else {}),
+            }
+            if geo_search is not None
+            else {}
+        ),
         **({"network_stats": network_stats} if network_stats is not None else {}),
         **await independent_network_storage_metadata(connection, candidate, physical, control_schema=control_schema),
     }

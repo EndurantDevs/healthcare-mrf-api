@@ -102,6 +102,8 @@ class _Connection:
         self.statements.append((sql, args))
         if "aclexplode" in sql:
             return [{"grantee": '"reader"'}]
+        if "_office_candidates" in sql:
+            return []
         return self.answers.get("retired", [])
 
     def is_in_transaction(self):
@@ -139,50 +141,7 @@ def _find_statement_index(statements: list[str], prefix: str) -> int:
     return next(idx for idx, sql in enumerate(statements) if sql.startswith(prefix))
 
 
-@pytest.mark.asyncio
-async def test_build_indexes_and_analyzes_before_switching_the_pointer():
-    """Verify staged load, zip5_valid materialization, indexes, ANALYZE, and atomic pointer switch."""
-    connection = _Connection(generation=3, retired=[{"generation": 1, "table_name": "provider_geo_search_g1"}])
-    published = await builder.rebuild_provider_geo_search(connection, uses_service_locations=False)
-    assert published == {
-        "status": "published",
-        "generation": 3,
-        "table": "mrf.provider_geo_search_g3",
-        "include_service_locations": False,
-    }
-    executed_statements = [sql for sql, _args in connection.statements]
-    load = _find_statement_index(executed_statements, 'INSERT INTO "mrf"."provider_geo_search_g3_load_addresses"')
-    build = _find_statement_index(executed_statements, 'CREATE TABLE "mrf"."provider_geo_search_g3" AS')
-    geo_index = executed_statements.index(
-        'CREATE INDEX provider_geo_search_g3_geo ON "mrf"."provider_geo_search_g3" USING gist (geo) INCLUDE (address_score)'
-    )
-    geo_def45_index = executed_statements.index(
-        'CREATE INDEX provider_geo_search_g3_geo_def45 ON "mrf"."provider_geo_search_g3" USING gist (geo) WHERE address_score >= 45'
-    )
-    analyze = executed_statements.index('ANALYZE "mrf"."provider_geo_search_g3"')
-    switch = executed_statements.index(
-        'UPDATE "mrf"."provider_geo_search_state" SET is_current = false WHERE is_current'
-    )
-    assert load < build < geo_index < geo_def45_index < analyze < switch
-    assert "a.type IN ('primary', 'secondary')" in executed_statements[load]
-    assert "a.ctid >= '(0,0)'::tid AND a.ctid < '(1,0)'::tid" in executed_statements[load]
-    assert connection.executed(
-        'CREATE UNLOGGED TABLE "mrf"."provider_geo_search_g3_load_npis" (npi bigint NOT NULL, entity_type_code integer)'
-    )
-    npi_copy = connection.executed('INSERT INTO "mrf"."provider_geo_search_g3_load_npis"')
-    assert len(npi_copy) == 1 and 'SELECT d.npi, d.entity_type_code FROM "mrf"."npi" AS d' in npi_copy[0]
-    assert 'JOIN "mrf"."provider_geo_search_g3_load_npis" AS d ON d.npi = a.npi' in executed_statements[build]
-    assert "e.entity_type_code" in executed_statements[build] and "AS zip5_valid" in executed_statements[build]
-    assert "e.source_count" in executed_statements[build]
-    assert "a.source_count" in executed_statements[build]
-    assert connection.executed(
-        'ALTER TABLE "mrf"."provider_geo_search_g3" ALTER COLUMN zip5_valid SET NOT NULL, '
-        "ALTER COLUMN source_count SET NOT NULL"
-    )
-    assert "ORDER BY COALESCE(address_score >= 45, false) DESC," in executed_statements[build]
-    assert "a.confidence_score::smallint" in executed_statements[load]
-    assert "public.ST_GeoHash(" in executed_statements[build]
-    assert "entity_address_unified" not in executed_statements[build]
+def _assert_build_publication_metadata(connection: _Connection, executed_statements: list[str], load: int) -> None:
     assert executed_statements[load - 3 : load] == [
         "SET LOCAL lock_timeout = '1s'",
         "SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))",
@@ -199,6 +158,55 @@ async def test_build_indexes_and_analyzes_before_switching_the_pointer():
     )
     assert insert == (3, "provider_geo_search_g3", '["a", 1]', '["n", 1]', False, 4, True, builder.LAYOUT)
     assert not connection.executed("ADD COLUMN layout")
+
+
+@pytest.mark.asyncio
+async def test_build_indexes_and_analyzes_before_switching_the_pointer():
+    """Verify staged load, zip5_valid materialization, indexes, ANALYZE, and atomic pointer switch."""
+    connection = _Connection(generation=3, retired=[{"generation": 1, "table_name": "provider_geo_search_g1"}])
+    published = await builder.rebuild_provider_geo_search(connection, uses_service_locations=False)
+    assert published == {
+        "status": "published",
+        "generation": 3,
+        "table": "mrf.provider_geo_search_g3",
+        "include_service_locations": False,
+    }
+    executed_statements = [sql for sql, _args in connection.statements]
+    load = _find_statement_index(executed_statements, 'INSERT INTO "mrf"."provider_geo_search_g3_load_addresses"')
+    eligible = _find_statement_index(
+        executed_statements, 'CREATE UNLOGGED TABLE "mrf"."provider_geo_search_g3_load_eligible"'
+    )
+    build = _find_statement_index(executed_statements, 'CREATE TABLE "mrf"."provider_geo_search_g3" AS')
+    geo_index = executed_statements.index(
+        'CREATE INDEX provider_geo_search_g3_geo ON "mrf"."provider_geo_search_g3" USING gist (geo) INCLUDE (address_score)'
+    )
+    geo_def45_index = executed_statements.index(
+        'CREATE INDEX provider_geo_search_g3_geo_def45 ON "mrf"."provider_geo_search_g3" USING gist (geo) WHERE address_score >= 45'
+    )
+    analyze = executed_statements.index('ANALYZE "mrf"."provider_geo_search_g3"')
+    switch = executed_statements.index(
+        'UPDATE "mrf"."provider_geo_search_state" SET is_current = false WHERE is_current'
+    )
+    assert load < eligible < build < geo_index < geo_def45_index < analyze < switch
+    assert "a.type IN ('primary', 'secondary')" in executed_statements[load]
+    assert "a.ctid >= '(0,0)'::tid AND a.ctid < '(1,0)'::tid" in executed_statements[load]
+    assert connection.executed(
+        'CREATE UNLOGGED TABLE "mrf"."provider_geo_search_g3_load_npis" (npi bigint NOT NULL, entity_type_code integer)'
+    )
+    npi_copy = connection.executed('INSERT INTO "mrf"."provider_geo_search_g3_load_npis"')
+    assert len(npi_copy) == 1 and 'SELECT d.npi, d.entity_type_code FROM "mrf"."npi" AS d' in npi_copy[0]
+    assert 'JOIN "mrf"."provider_geo_search_g3_load_npis" AS d ON d.npi = a.npi' in executed_statements[eligible]
+    assert "e.entity_type_code" in executed_statements[build] and "AS zip5_valid" in executed_statements[build]
+    assert "e.source_count" in executed_statements[build] and "a.source_count" in executed_statements[eligible]
+    assert connection.executed(
+        'ALTER TABLE "mrf"."provider_geo_search_g3" ALTER COLUMN zip5_valid SET NOT NULL, '
+        "ALTER COLUMN source_count SET NOT NULL"
+    )
+    assert "ORDER BY COALESCE(address_score >= 45, false) DESC," in executed_statements[build]
+    assert "a.confidence_score::smallint" in executed_statements[load]
+    assert "public.ST_GeoHash(" in executed_statements[build]
+    assert "entity_address_unified" not in executed_statements[build]
+    _assert_build_publication_metadata(connection, executed_statements, load)
 
 
 def test_pricing_office_projection_keeps_point_rank():
@@ -223,8 +231,8 @@ async def test_build_covers_npi_lookups_without_heap_reads():
     executed_statements = [sql for sql, _args in connection.statements]
     npi_index = executed_statements.index(
         'CREATE INDEX provider_geo_search_g3_npi_def45 ON "mrf"."provider_geo_search_g3" (npi) INCLUDE (geo, '
-        "address_key, location_key, type, zip5, state_name, lat, long, address_precision, shares_identity, "
-        "entity_type_code, address_score) WHERE address_score >= 45"
+        "address_key, location_key, type, zip5, zip5_valid, state_name, lat, long, address_precision, shares_identity, "
+        "entity_type_code, address_score, office_key, shares_office) WHERE address_score >= 45"
     )
     vacuum = executed_statements.index('VACUUM "mrf"."provider_geo_search_g3"')
     assert vacuum < npi_index < executed_statements.index('ANALYZE "mrf"."provider_geo_search_g3"')
@@ -481,7 +489,7 @@ async def test_index_failure_drains_both_sessions_before_cleanup(monkeypatch, fa
 
     class Primary(_Connection):
         async def execute(self, sql, *args):
-            if sql.startswith("CREATE INDEX"):
+            if sql.startswith("CREATE INDEX provider_geo_search_g"):
                 await started.wait()
                 if failure == "primary":
                     raise RuntimeError("index error")

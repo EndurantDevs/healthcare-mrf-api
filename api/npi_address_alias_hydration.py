@@ -19,6 +19,10 @@ _MERGED_OFFICE_ADDRESS_KEYS: ContextVar[dict[tuple[int, str], tuple[str, ...]] |
     "merged_office_address_keys",
     default=None,
 )
+_MERGED_OFFICE_LOCATION_KEYS: ContextVar[dict[tuple[int, str], tuple[str, ...]] | None] = ContextVar(
+    "merged_office_location_keys",
+    default=None,
+)
 
 
 class CollapsedAliasHydrationError(RuntimeError):
@@ -481,6 +485,34 @@ def record_merged_office_address_keys(mapping: Mapping[tuple[int, str], tuple[st
     for office_key, address_keys in mapping.items():
         if len(address_keys) > 1:
             current[office_key] = tuple(address_keys)
+
+
+@contextlib.contextmanager
+def bind_merged_office_location_keys() -> Generator[dict[tuple[int, str], tuple[str, ...]]]:
+    """Bind an isolated per-request mapping from (npi, address_key) to eligible physical location_keys."""
+    locations_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
+    token = _MERGED_OFFICE_LOCATION_KEYS.set(locations_by_office)
+    try:
+        yield locations_by_office
+    finally:
+        _MERGED_OFFICE_LOCATION_KEYS.reset(token)
+
+
+def current_merged_office_location_keys() -> dict[tuple[int, str], tuple[str, ...]]:
+    """Return active request-scoped physical location_key restrictions, or an empty dict."""
+    current = _MERGED_OFFICE_LOCATION_KEYS.get()
+    return current if current is not None else {}
+
+
+def record_merged_office_location_keys(mapping: Mapping[tuple[int, str], tuple[str, ...]]) -> None:
+    """Record eligible physical location_keys for nearby collapsed offices in the active request context."""
+    current = _MERGED_OFFICE_LOCATION_KEYS.get()
+    if current is None or not mapping:
+        return
+    for office_key, location_keys in mapping.items():
+        clean_location_keys = tuple(dict.fromkeys(str(lk).strip() for lk in location_keys if str(lk or "").strip()))
+        if clean_location_keys:
+            current[office_key] = clean_location_keys
 
 
 def snapshot_merged_office_address_keys(

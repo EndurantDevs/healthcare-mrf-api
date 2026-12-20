@@ -37,6 +37,7 @@ from process.provider_geo_search import (
     geo_address_score_column_available,
     geo_entity_type_column_available,
     geo_npi_index_available,
+    geo_office_key_columns_available,
     geo_source_count_column_available,
     geo_zip5_valid_column_available,
     input_keys_sql,
@@ -69,6 +70,7 @@ class ProviderGeoSearch:
     has_source_count: bool = False
     has_zip_index: bool = False
     has_state_index: bool = False
+    has_office_key: bool = False
 
     @property
     def has_facility_ownership(self) -> bool:
@@ -107,6 +109,7 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
         has_source_count=is_available(7, LAYOUT_WITH_SOURCE_COUNT),
         has_zip_index=is_available(8, LAYOUT_WITH_PRICING_INDEXES),
         has_state_index=is_available(9, LAYOUT_WITH_PRICING_INDEXES),
+        has_office_key=is_available(10, LAYOUT_WITH_PUBLIC_ORIGIN),
     )
 
 
@@ -149,7 +152,9 @@ async def current_provider_geo_search(
                        {geo_zip5_valid_column_available(relation)} AS has_zip5_valid,
                        {geo_source_count_column_available(relation)} AS has_source_count,
                        {geo_npi_index_available(relation, ZIP_INDEX_SUFFIX)} AS has_zip_index,
-                       {geo_npi_index_available(relation, STATE_INDEX_SUFFIX)} AS has_state_index
+                       {geo_npi_index_available(relation, STATE_INDEX_SUFFIX)} AS has_state_index,
+                       ((s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql}))
+                        AND {geo_office_key_columns_available(relation)}) AS has_office_key
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),
@@ -296,11 +301,41 @@ async def resolve_nearby_taxonomy_arrays(
     return int_codes, codes
 
 
-def nearby_candidate_limit(target_identities: int, *, is_projected_search: bool, is_continuation: bool) -> int:
+def nearby_candidate_limit(
+    target_identities: int,
+    *,
+    is_projected_search: bool,
+    is_continuation: bool,
+    is_office_identity: bool = False,
+) -> int:
     """Choose the initial candidate limit without over-hydrating projected geo pages."""
     if is_projected_search:
+        if is_office_identity:
+            return target_identities + min(max(target_identities // 4, 6), 24)
         return target_identities + min(max(target_identities // 10, 4), 16)
     return max((target_identities + 1) * 4, 16)
+
+
+def _batch_row_limit(
+    *,
+    is_combined_po: bool,
+    is_projected_search: bool,
+    is_office_identity: bool,
+    target_identities: int,
+    remaining_identities: int,
+    candidate_limit: int,
+    batch_number: int,
+) -> int:
+    if is_combined_po:
+        return target_identities
+    if batch_number == 0 or not is_projected_search:
+        return candidate_limit
+    return nearby_candidate_limit(
+        remaining_identities,
+        is_projected_search=True,
+        is_continuation=True,
+        is_office_identity=is_office_identity,
+    )
 
 
 async def collect_nearby_page_rows(
@@ -320,10 +355,12 @@ async def collect_nearby_page_rows(
 
     use_search_page = bool(options_by_name["use_search_page"])
     is_projected_search = bool(use_search_page and nearby_query.search_table_sql)
+    is_office_identity = bool(getattr(nearby_query, "use_office_identity", False))
     candidate_limit = nearby_candidate_limit(
         target_identities,
         is_projected_search=is_projected_search,
         is_continuation=initial_cursor is not None,
+        is_office_identity=is_office_identity,
     )
     is_combined_po = getattr(nearby_query, "combined_po_branch", None) is not None
     query_for_batch = nearby_query if use_search_page else replace(nearby_query, search_table_sql=None)
@@ -332,12 +369,14 @@ async def collect_nearby_page_rows(
     collected_identities: set[tuple[int, str]] = set()
     for batch_number in range(100):
         remaining_identities = max(target_identities - len(collected_identities), 1)
-        batch_limit = (
-            target_identities
-            if is_combined_po
-            else candidate_limit
-            if batch_number == 0 or not is_projected_search
-            else nearby_candidate_limit(remaining_identities, is_projected_search=True, is_continuation=True)
+        batch_limit = _batch_row_limit(
+            is_combined_po=is_combined_po,
+            is_projected_search=is_projected_search,
+            is_office_identity=is_office_identity,
+            target_identities=target_identities,
+            remaining_identities=remaining_identities,
+            candidate_limit=candidate_limit,
+            batch_number=batch_number,
         )
         cursor_clause, cursor_parameters_by_name = cursor_filter_fn(batch_cursor)
         batch_rows = await fetch_batch_fn(
@@ -351,7 +390,7 @@ async def collect_nearby_page_rows(
         if not batch_rows:
             break
         collected_rows.extend(batch_rows)
-        batch_identities, last_cursor = nearby_batch_identities(batch_rows)
+        batch_identities, last_cursor = nearby_batch_identities(batch_rows, use_office_identity=is_office_identity)
         collected_identities.update(batch_identities)
         if is_combined_po or len(collected_identities) >= target_identities:
             break
@@ -381,6 +420,7 @@ def nearby_search_fields(
         "search_has_address_score": search.has_address_score,
         "search_has_npi_index": search.has_npi_index,
         "search_has_zip5_valid": search.has_zip5_valid,
+        "search_has_office_key": search.has_office_key,
     }
 
 

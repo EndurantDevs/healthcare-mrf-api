@@ -176,7 +176,8 @@ async def test_bounded_search_matches_full_compact_rows_and_custom_precedence(se
         "COALESCE(a.confidence_score,0)::smallint AS max_network_score,"
         "array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(a.canonical_network_ids)]) AS network_scores,"
         "NULL::integer AS entity_type_code,NULL::integer[] AS primary_taxonomy_array,"
-        "false AS npi_exists,true AS zip5_valid "
+        "false AS npi_exists,true AS zip5_valid,"
+        "a.address_key AS office_key,false AS shares_office,NULL::text[] AS office_location_keys "
         f"FROM {relation} a WHERE cardinality(a.canonical_network_ids)>0 ORDER BY a.location_key",
         *arguments,
     )
@@ -186,7 +187,7 @@ async def test_bounded_search_matches_full_compact_rows_and_custom_precedence(se
     assert actual == expected and descriptor["row_count"] == len(expected) == 2
     assert actual[0]["lat"] == 70 and actual[0]["state_name"] == "BB"
     assert actual[0]["canonical_network_ids"] == [7, 42]
-    assert len(actual[0]) == len(search._LOCATION_COLUMNS) + 8
+    assert len(actual[0]) == len(search._LOCATION_COLUMNS) + 11
     candidate = _candidate(db.search_target, db.second_layout, descriptor)
     assert search.geo_search_receipt(candidate) == descriptor
     assert search.geo_search_relation(candidate) == CompactAddressRelation(db.search_target.schema_name, search.TABLE)

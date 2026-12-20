@@ -21,6 +21,14 @@ from dataclasses import dataclass
 import asyncpg
 
 from db.plan_release_storage import storage_identifier, storage_relation
+from process.geo_search_office_key import (
+    OFFICE_KEY_COLUMN,
+    OFFICE_KEY_MIN_SCORE,
+    OFFICE_LOCATION_KEYS_COLUMN,
+    SHARES_OFFICE_COLUMN,
+    create_office_map_table_sql,
+    stream_plan_office_map_from_candidates,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +173,24 @@ def geo_source_count_column_available(relation: str) -> str:
     )
 
 
+def geo_office_key_columns_available(relation: str) -> str:
+    """Check that the projection exposes NOT NULL office_key, shares_office, and office_location_keys."""
+    return (
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        f"WHERE attrelid = {relation} AND attname = '{OFFICE_KEY_COLUMN}' "
+        "AND attnum > 0 AND NOT attisdropped AND attnotnull "
+        "AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype) "
+        "AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        f"WHERE attrelid = {relation} AND attname = '{SHARES_OFFICE_COLUMN}' "
+        "AND attnum > 0 AND NOT attisdropped AND attnotnull "
+        "AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype) "
+        "AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        f"WHERE attrelid = {relation} AND attname = '{OFFICE_LOCATION_KEYS_COLUMN}' "
+        "AND attnum > 0 AND NOT attisdropped "
+        "AND atttypid = 'text[]'::pg_catalog.regtype)"
+    )
+
+
 def geo_npi_index_available(relation: str, suffix: str = NPI_INDEX_SUFFIX) -> str:
     """Check that the current generation has a valid lookup index with the expected keys."""
     key_by_suffix = {ZIP_INDEX_SUFFIX: "pricing_zip5", STATE_INDEX_SUFFIX: "pricing_state"}
@@ -185,11 +211,25 @@ def _state(schema: str) -> str:
     return storage_relation(schema, STATE_TABLE)
 
 
+_OPTIONAL_OFFICE_ADDRESS_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("premise_key", "NULL::uuid"),
+    ("first_line", "NULL::text"),
+    ("second_line", "NULL::text"),
+    ("formatted_address", "NULL::text"),
+    ("distinct_payer_count", "0::integer"),
+    ("distinct_fhir_payer_count", "0::integer"),
+    ("source_record_ids", "0::integer"),
+    ("is_pmb", "false::boolean"),
+    ("inferred_npi", "false::boolean"),
+)
 _STAGE_COLUMNS = {
     "addresses": "npi bigint NOT NULL, address_key uuid NOT NULL, location_key text NOT NULL, "
     "entity_type text, lat numeric(11,8), long numeric(11,8), state_name text, state_code text, type text NOT NULL, "
     f"address_precision text, taxonomy_array integer[], zip5 text, postal_code text, "
-    f"{ADDRESS_SCORE_COLUMN} smallint, {SOURCE_COUNT_COLUMN} integer NOT NULL",
+    f"{ADDRESS_SCORE_COLUMN} smallint, {SOURCE_COUNT_COLUMN} integer NOT NULL, "
+    "premise_key uuid, first_line text, second_line text, formatted_address text, "
+    "distinct_payer_count integer, distinct_fhir_payer_count integer, srid_count integer, "
+    "is_pmb boolean, is_inferred_npi boolean",
     "npis": f"npi bigint NOT NULL, {ENTITY_TYPE_COLUMN} integer",
     "primary": "npi bigint NOT NULL, code text NOT NULL",
     "zcta": "zcta5ce text NOT NULL",
@@ -200,14 +240,87 @@ def _stage_tables(load_table: str) -> dict[str, str]:
     return {stage: f"{load_table}_{stage}" for stage in _STAGE_COLUMNS}
 
 
+def _office_stage_tables(load_table: str) -> dict[str, str]:
+    return {
+        "eligible": f"{load_table}_eligible",
+        "office_map": f"{load_table}_office_map",
+        "office_candidates": f"{load_table}_office_candidates",
+    }
+
+
+def _all_stage_table_names(load_table: str) -> tuple[str, ...]:
+    return (*_stage_tables(load_table).values(), *_office_stage_tables(load_table).values())
+
+
 def _address_type_predicate(uses_service_locations: bool, has_entity_type: bool) -> str:
     """Build the SQL type filter for copied provider geo search address rows."""
     types = _SERVICE_LOCATION_TYPES if uses_service_locations else _SERVICE_LOCATION_TYPES[:2]
     type_list = ", ".join(f"'{address_type}'" for address_type in types)
     if not uses_service_locations and has_entity_type:
         extra_types = ", ".join(f"'{address_type}'" for address_type in _SERVICE_LOCATION_TYPES[2:])
-        return f"(a.type IN ({type_list}) OR (COALESCE(a.entity_type, 'npi') = 'npi' AND a.type IN ({extra_types})))"
+        return (
+            f"(a.type IN ({type_list}) "
+            f"OR (COALESCE(a.entity_type, 'npi') IN ('npi', 'facility_anchor') AND a.type IN ({extra_types})))"
+        )
     return f"a.type IN ({type_list})"
+
+
+_OPTIONAL_OFFICE_COLUMN_SQL: dict[str, str] = {
+    "source_record_ids": "COALESCE(cardinality(a.source_record_ids), 0)::integer",
+    "is_pmb": "COALESCE(a.is_pmb, false)::boolean",
+    "inferred_npi": "(a.npi IS NULL AND a.inferred_npi IS NOT NULL)::boolean",
+}
+
+
+def _optional_office_select_sql(available_office_cols: frozenset[str] | None) -> str:
+    office_col_set = (
+        frozenset(col for col, _default in _OPTIONAL_OFFICE_ADDRESS_COLUMNS)
+        if available_office_cols is None
+        else available_office_cols
+    )
+    return ", ".join(
+        _OPTIONAL_OFFICE_COLUMN_SQL.get(col, f"a.{col}") if col in office_col_set else default_sql
+        for col, default_sql in _OPTIONAL_OFFICE_ADDRESS_COLUMNS
+    )
+
+
+def _addresses_copy_plan_sql(
+    schema: str,
+    target_relation: str,
+    *,
+    uses_service_locations: bool,
+    has_entity_type: bool,
+    has_row_origin: bool,
+    available_office_cols: frozenset[str] | None,
+) -> str:
+    type_predicate = _address_type_predicate(uses_service_locations, has_entity_type)
+    entity_type_expr = "a.entity_type" if has_entity_type else "'npi'::text"
+    has_inferred_npi = available_office_cols is None or "inferred_npi" in available_office_cols
+    npi_select = "COALESCE(a.npi, a.inferred_npi)" if has_inferred_npi else "a.npi"
+    npi_predicate = "(a.npi IS NOT NULL OR a.inferred_npi IS NOT NULL)" if has_inferred_npi else "a.npi IS NOT NULL"
+    direct_npi_override = (
+        "\n        OR COALESCE(a.entity_type, 'npi') = 'npi'"
+        "\n        OR (a.entity_type = 'facility_anchor' "
+        "AND LOWER(BTRIM(COALESCE(a.address_precision, 'street'))) = 'street')"
+        if has_entity_type
+        else ""
+    )
+    public_origin_clause = (
+        "\n   AND COALESCE(a.row_origin, 'base') IN ('base', 'ptg_overlay')" if has_row_origin else ""
+    )
+    office_exprs = _optional_office_select_sql(available_office_cols)
+    return f"""INSERT INTO {target_relation}
+SELECT {npi_select}, a.address_key, a.location_key, {entity_type_expr}, a.lat, a.long, a.state_name, a.state_code, a.type,
+       a.address_precision, a.taxonomy_array, a.zip5, a.postal_code, a.confidence_score::smallint,
+       COALESCE(a.source_count, 0)::integer, {office_exprs}
+  FROM {storage_relation(schema, "entity_address_unified")} AS a
+ WHERE {{block_range}}
+   AND {npi_predicate}
+   AND a.address_key IS NOT NULL
+   AND a.location_key IS NOT NULL{public_origin_clause}
+   AND ((a.lat IS NOT NULL AND a.long IS NOT NULL AND COALESCE(a.address_precision, '') <> 'city_zip')
+        OR COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) ~ '^[0-9]{{{{5}}}}$'{direct_npi_override})
+   AND {type_predicate}"""
 
 
 def _copy_plans(
@@ -217,33 +330,20 @@ def _copy_plans(
     uses_service_locations: bool,
     has_entity_type: bool = True,
     has_row_origin: bool = False,
+    available_office_cols: frozenset[str] | None = None,
 ) -> list[tuple[str, str, str, CopyPace]]:
     """Return (live relation, alias, INSERT with a {block_range} placeholder, pace) for each copied input."""
-    type_predicate = _address_type_predicate(uses_service_locations, has_entity_type)
-    entity_type_expr = "a.entity_type" if has_entity_type else "'npi'::text"
-    direct_npi_override = "\n        OR COALESCE(a.entity_type, 'npi') = 'npi'" if has_entity_type else ""
-    public_origin_clause = (
-        "\n   AND COALESCE(a.row_origin, 'base') IN ('base', 'ptg_overlay')" if has_row_origin else ""
-    )
     relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
+    addresses_sql = _addresses_copy_plan_sql(
+        schema,
+        relation_by_stage["addresses"],
+        uses_service_locations=uses_service_locations,
+        has_entity_type=has_entity_type,
+        has_row_origin=has_row_origin,
+        available_office_cols=available_office_cols,
+    )
     return [
-        (
-            "entity_address_unified",
-            "a",
-            f"""INSERT INTO {relation_by_stage["addresses"]}
-SELECT a.npi, a.address_key, a.location_key, {entity_type_expr}, a.lat, a.long, a.state_name, a.state_code, a.type,
-       a.address_precision, a.taxonomy_array, a.zip5, a.postal_code, a.confidence_score::smallint,
-       COALESCE(a.source_count, 0)::integer
-  FROM {storage_relation(schema, "entity_address_unified")} AS a
- WHERE {{block_range}}
-   AND a.npi IS NOT NULL
-   AND a.address_key IS NOT NULL
-   AND a.location_key IS NOT NULL{public_origin_clause}
-   AND ((a.lat IS NOT NULL AND a.long IS NOT NULL AND COALESCE(a.address_precision, '') <> 'city_zip')
-        OR COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) ~ '^[0-9]{{{{5}}}}$'{direct_npi_override})
-   AND {type_predicate}""",
-            address_copy_pace(schema),
-        ),
+        ("entity_address_unified", "a", addresses_sql, address_copy_pace(schema)),
         (
             "npi",
             "d",
@@ -292,6 +392,7 @@ def _eligible_offices_sql(addresses: str, npis: str, *, uses_service_locations: 
            END AS office_state
       FROM {addresses} AS a
       LEFT JOIN {npis} AS d ON d.npi = a.npi
+     WHERE NOT COALESCE(a.is_inferred_npi, false)
 ), eligible AS (
     SELECT a.*, CASE WHEN a.effective_zip ~ '^[0-9]{{5}}$' THEN a.effective_zip END AS pricing_zip5,
            row_number() OVER office AS group_rank,
@@ -307,14 +408,41 @@ def _eligible_offices_sql(addresses: str, npis: str, *, uses_service_locations: 
 )"""
 
 
-def _projection_sql(schema: str, load_table: str, table: str, *, uses_service_locations: bool = True) -> str:
-    """Build the projection from the staged copies only; no live relation is read."""
-    relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
+def _eligible_source_parts(
+    relation_by_stage: dict[str, str],
+    *,
+    uses_service_locations: bool,
+    eligible_relation: str | None,
+) -> tuple[str, str, str]:
+    if eligible_relation is not None:
+        return "", f"{eligible_relation} AS e", ""
     eligible_sql = _eligible_offices_sql(
         relation_by_stage["addresses"], relation_by_stage["npis"], uses_service_locations=uses_service_locations
     )
+    eligible_filter = (
+        "\n     WHERE e.group_rank = 1"
+        "\n        OR (e.pricing_zip5 IS NOT NULL AND e.office_state IS NOT NULL "
+        "AND e.office_state IS DISTINCT FROM e.preferred_state)"
+    )
+    return f"{eligible_sql}, ", "eligible AS e", eligible_filter
+
+
+def _projection_sql(
+    schema: str,
+    load_table: str,
+    table: str,
+    *,
+    uses_service_locations: bool = True,
+    eligible_relation: str | None = None,
+) -> str:
+    """Build the projection from the staged copies only; no live relation is read."""
+    relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
+    office_map = storage_relation(schema, _office_stage_tables(load_table)["office_map"])
+    eligible_cte_prefix, eligible_source, eligible_filter = _eligible_source_parts(
+        relation_by_stage, uses_service_locations=uses_service_locations, eligible_relation=eligible_relation
+    )
     return f"""CREATE TABLE {storage_relation(schema, table)} AS
-WITH {eligible_sql}, primary_taxonomy AS (
+WITH {eligible_cte_prefix}primary_taxonomy AS (
     SELECT t.npi, array_agg(DISTINCT t.code ORDER BY t.code) AS codes
       FROM {relation_by_stage["primary"]} AS t
      GROUP BY t.npi
@@ -334,13 +462,16 @@ WITH {eligible_sql}, primary_taxonomy AS (
            CASE WHEN e.has_point AND e.group_rank = 1 THEN
                public.Geography(public.ST_MakePoint(e.long::double precision, e.lat::double precision))
            END AS geo,
-           count(*) OVER (PARTITION BY e.npi, e.address_key) > 1 AS shares_identity
-      FROM eligible AS e
+           count(*) OVER (PARTITION BY e.npi, e.address_key) > 1 AS shares_identity,
+           COALESCE(om.{OFFICE_KEY_COLUMN}, e.address_key) AS {OFFICE_KEY_COLUMN},
+           (om.npi IS NOT NULL OR count(*) OVER (PARTITION BY e.npi, e.address_key) > 1)
+               AS {SHARES_OFFICE_COLUMN},
+           om.{OFFICE_LOCATION_KEYS_COLUMN}
+      FROM {eligible_source}
       CROSS JOIN zcta_flag
       LEFT JOIN primary_taxonomy ON primary_taxonomy.npi = e.npi
       LEFT JOIN zcta_codes AS z ON z.zcta5ce = e.zip5
-     WHERE e.group_rank = 1
-        OR (e.pricing_zip5 IS NOT NULL AND e.office_state IS NOT NULL AND e.office_state IS DISTINCT FROM e.preferred_state)
+      LEFT JOIN {office_map} AS om ON om.npi = e.npi AND om.address_key = e.address_key{eligible_filter}
 )
 SELECT * FROM placed
  ORDER BY COALESCE({ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}, false) DESC,
@@ -404,6 +535,7 @@ async def _is_current(connection, schema: str, *, uses_service_locations: bool) 
                    AND {geo_entity_type_column_available(current_relation)}
                    AND {geo_zip5_valid_column_available(current_relation)}
                    AND {geo_source_count_column_available(current_relation)}
+                   AND {geo_office_key_columns_available(current_relation)}
                    AND {geo_npi_index_available(current_relation, ZIP_INDEX_SUFFIX)}
                    AND {geo_npi_index_available(current_relation, STATE_INDEX_SUFFIX)})""",
             uses_service_locations,
@@ -495,20 +627,37 @@ async def _has_address_column(connection, schema: str, column_name: str) -> bool
     )
 
 
-async def _load_rows(connection, schema: str, load_table: str, *, uses_service_locations: bool) -> None:
+async def _available_optional_office_columns(connection, schema: str) -> frozenset[str]:
+    """Probe which optional office-collapse columns exist on entity_address_unified."""
+    names = [col for col, _default in _OPTIONAL_OFFICE_ADDRESS_COLUMNS]
+    rows = await connection.fetch(
+        "SELECT attname FROM pg_attribute "
+        "WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped AND attname = ANY($2::text[])",
+        storage_relation(schema, "entity_address_unified"),
+        names,
+    )
+    return frozenset(str(row["attname"]) for row in rows if "attname" in row)
+
+
+async def _load_rows(connection, schema: str, load_table: str, *, uses_service_locations: bool) -> frozenset[str]:
     """Copy the eligible live rows into unlogged stage tables in short statements."""
     for stage, name in _stage_tables(load_table).items():
         relation = storage_relation(schema, name)
         await connection.execute(f"DROP TABLE IF EXISTS {relation}")
         await connection.execute(f"CREATE UNLOGGED TABLE {relation} ({_STAGE_COLUMNS[stage]})")
+    office_map = storage_relation(schema, _office_stage_tables(load_table)["office_map"])
+    await connection.execute(f"DROP TABLE IF EXISTS {office_map}")
+    await connection.execute(create_office_map_table_sql(office_map))
     has_entity_type = await _has_address_column(connection, schema, "entity_type")
     has_row_origin = await _has_address_column(connection, schema, "row_origin")
+    available_office_cols = await _available_optional_office_columns(connection, schema)
     for source_table, alias, template, pace in _copy_plans(
         schema,
         load_table,
         uses_service_locations=uses_service_locations,
         has_entity_type=has_entity_type,
         has_row_origin=has_row_origin,
+        available_office_cols=available_office_cols,
     ):
         blocks = await connection.fetchval(
             "SELECT pg_relation_size(to_regclass($1)) / current_setting('block_size')::bigint",
@@ -518,6 +667,7 @@ async def _load_rows(connection, schema: str, load_table: str, *, uses_service_l
     await _load_zcta_stage(connection, schema, load_table)
     for name in _stage_tables(load_table).values():
         await connection.execute(f"ANALYZE {storage_relation(schema, name)}")
+    return available_office_cols
 
 
 async def _load_zcta_stage(connection, schema: str, load_table: str) -> None:
@@ -554,8 +704,9 @@ async def _index_projection(connection, table: str, relation: str, index_driver:
         f"USING gist (geo, taxonomy_array public.gist__intbig_ops) "
         f"WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}",
         f"CREATE INDEX {table}{NPI_INDEX_SUFFIX} ON {relation} (npi) INCLUDE (geo, address_key, location_key, type, "
-        f"zip5, state_name, lat, long, address_precision, shares_identity, {ENTITY_TYPE_COLUMN}, "
-        f"{ADDRESS_SCORE_COLUMN}) WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}",
+        f"zip5, {ZIP5_VALID_COLUMN}, state_name, lat, long, address_precision, shares_identity, {ENTITY_TYPE_COLUMN}, "
+        f"{ADDRESS_SCORE_COLUMN}, {OFFICE_KEY_COLUMN}, {SHARES_OFFICE_COLUMN}) "
+        f"WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}",
     ]
     for suffix, key in ((ZIP_INDEX_SUFFIX, "pricing_zip5"), (STATE_INDEX_SUFFIX, "pricing_state")):
         remaining_statements.append(
@@ -580,23 +731,171 @@ async def _index_projection(connection, table: str, relation: str, index_driver:
     await connection.execute(_BUILD_MEMORY)
 
 
-async def _validate_projection_counts(connection, relation: str) -> dict[str, int]:
-    """Verify non-empty rows, unique non-null location_key, and exact shares_identity flags."""
-    counts = await connection.fetchrow(
-        f"""WITH identity_groups AS (
+async def _populate_eligible_stage(
+    connection,
+    schema: str,
+    load_table: str,
+    *,
+    uses_service_locations: bool = True,
+) -> str:
+    """Materialize the filtered eligible-office window once for both office planning and final projection."""
+    relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
+    eligible_relation = storage_relation(schema, _office_stage_tables(load_table)["eligible"])
+    eligible_sql = _eligible_offices_sql(
+        relation_by_stage["addresses"], relation_by_stage["npis"], uses_service_locations=uses_service_locations
+    )
+    await connection.execute(f"DROP TABLE IF EXISTS {eligible_relation}")
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {eligible_relation} WITH (autovacuum_enabled = false) AS
+WITH {eligible_sql}
+SELECT e.npi, e.address_key, e.location_key, e.entity_type, e.lat, e.long, e.state_name, e.type,
+       e.address_precision, e.taxonomy_array, e.zip5, e.postal_code, e.{ADDRESS_SCORE_COLUMN},
+       e.{SOURCE_COUNT_COLUMN}, e.{ENTITY_TYPE_COLUMN}, e.pricing_zip5, e.office_state,
+       e.preferred_state, e.has_point, e.group_rank
+  FROM eligible AS e
+ WHERE e.group_rank = 1
+    OR (e.pricing_zip5 IS NOT NULL AND e.office_state IS NOT NULL AND e.office_state IS DISTINCT FROM e.preferred_state)"""
+    )
+    return eligible_relation
+
+
+def _pgs_office_candidates_ctas_sql(
+    candidates: str,
+    addresses_relation: str,
+    eligible_cte_prefix: str,
+    eligible_source: str,
+) -> str:
+    return f"""CREATE UNLOGGED TABLE {candidates} WITH (autovacuum_enabled = false) AS
+WITH {eligible_cte_prefix}conflicting_aks AS MATERIALIZED (
+    SELECT a.npi, a.address_key
+      FROM {addresses_relation} AS a
+     GROUP BY a.npi, a.address_key
+    HAVING count(DISTINCT a.premise_key) > 1 OR bool_or(a.premise_key IS NULL)
+), visible_serving AS (
+    SELECT DISTINCT e.location_key
+      FROM {eligible_source}
+     WHERE e.group_rank = 1
+       AND e.{ADDRESS_SCORE_COLUMN} >= {OFFICE_KEY_MIN_SCORE}
+       AND e.has_point
+       AND LOWER(BTRIM(COALESCE(e.address_precision, 'street'))) = 'street'
+       AND LOWER(BTRIM(COALESCE(e.type, ''))) <> 'mail'
+       AND LOWER(BTRIM(COALESCE(e.entity_type, 'npi'))) <> 'facility_anchor'
+       AND NOT EXISTS (
+           SELECT 1 FROM conflicting_aks AS ck WHERE ck.npi = e.npi AND ck.address_key = e.address_key
+       )
+), candidate_sites AS MATERIALIZED (
+    SELECT a.npi, a.premise_key
+      FROM {addresses_relation} AS a
+      JOIN visible_serving AS v ON v.location_key = a.location_key
+     WHERE a.premise_key IS NOT NULL
+     GROUP BY a.npi, a.premise_key
+    HAVING count(DISTINCT a.address_key) > 1
+)
+SELECT a.npi, a.premise_key, a.address_key, a.location_key, a.entity_type, a.type,
+       a.address_precision, a.first_line, a.second_line, a.formatted_address,
+       a.{ADDRESS_SCORE_COLUMN}, a.{SOURCE_COUNT_COLUMN}, a.distinct_payer_count,
+       a.distinct_fhir_payer_count, a.srid_count, a.is_pmb, a.is_inferred_npi,
+       (ck.npi IS NOT NULL) AS has_conflicting_premise,
+       (v.location_key IS NOT NULL) AS is_visible_eligible
+  FROM {addresses_relation} AS a
+  JOIN candidate_sites AS cs ON cs.npi = a.npi AND cs.premise_key = a.premise_key
+  LEFT JOIN conflicting_aks AS ck ON ck.npi = a.npi AND ck.address_key = a.address_key
+  LEFT JOIN visible_serving AS v ON v.location_key = a.location_key"""
+
+
+async def _expand_pgs_office_location_keys(connection, office_map: str, eligible_relation: str) -> None:
+    await connection.execute(
+        f"""WITH expanded AS (
+            SELECT om.npi, om.office_key, array_agg(DISTINCT e.location_key ORDER BY e.location_key) AS all_location_keys
+              FROM {office_map} AS om
+              JOIN {eligible_relation} AS e ON e.npi = om.npi AND e.address_key = om.address_key
+             GROUP BY om.npi, om.office_key
+        )
+        UPDATE {office_map} AS om
+           SET office_location_keys = ex.all_location_keys
+          FROM expanded AS ex
+         WHERE om.npi = ex.npi AND om.office_key = ex.office_key"""
+    )
+
+
+async def _populate_office_map(
+    connection,
+    schema: str,
+    load_table: str,
+    *,
+    uses_service_locations: bool = True,
+    eligible_relation: str | None = None,
+    can_plan_same_site: bool = True,
+) -> None:
+    """Plan sparse office_key groups from staged multi-row >=45 sites via Rust + binary COPY."""
+    relation_by_stage = {stage: storage_relation(schema, name) for stage, name in _stage_tables(load_table).items()}
+    office_tables = _office_stage_tables(load_table)
+    office_map_name = office_tables["office_map"]
+    office_map = storage_relation(schema, office_map_name)
+    candidates = storage_relation(schema, office_tables["office_candidates"])
+    await connection.execute(f"DROP TABLE IF EXISTS {office_map}, {candidates}")
+    await connection.execute(create_office_map_table_sql(office_map))
+    if can_plan_same_site:
+        eligible_cte_prefix, eligible_source, _filter = _eligible_source_parts(
+            relation_by_stage, uses_service_locations=uses_service_locations, eligible_relation=eligible_relation
+        )
+        await connection.execute(
+            _pgs_office_candidates_ctas_sql(
+                candidates, relation_by_stage["addresses"], eligible_cte_prefix, eligible_source
+            )
+        )
+        await connection.execute(f"CREATE INDEX ON {candidates} (npi, premise_key, address_key, location_key)")
+        await stream_plan_office_map_from_candidates(
+            connection,
+            schema_name=schema,
+            office_map_table_name=office_map_name,
+            candidates_relation=candidates,
+            projection_name="provider_geo_search",
+        )
+        await connection.execute(f"DROP TABLE IF EXISTS {candidates}")
+    await connection.execute(f"CREATE UNIQUE INDEX ON {office_map} (npi, address_key)")
+    if can_plan_same_site and eligible_relation is not None:
+        await _expand_pgs_office_location_keys(connection, office_map, eligible_relation)
+    await connection.execute(f"ANALYZE {office_map}")
+
+
+def _projection_count_validation_sql(relation: str, *, has_office_cols: bool) -> str:
+    office_identity_select = (
+        f",\n                   COALESCE(bool_or({OFFICE_KEY_COLUMN} IS NULL), false) AS has_null_office,"
+        f"\n                   (count(DISTINCT {OFFICE_KEY_COLUMN}) > 1) AS has_split_office_mapping"
+        if has_office_cols
+        else ",\n                   false AS has_null_office,\n                   false AS has_split_office_mapping"
+    )
+    office_groups_cte = (
+        f"""office_groups AS (
+            SELECT (count(*) > 1 AND NOT COALESCE(bool_and({SHARES_OFFICE_COLUMN} IS TRUE), false))
+                   OR (count(*) = 1 AND COALESCE(bool_or({SHARES_OFFICE_COLUMN} IS DISTINCT FROM FALSE), false))
+                   AS has_office_flag_mismatch
+              FROM {relation}
+             GROUP BY npi, {OFFICE_KEY_COLUMN}
+        ), """
+        if has_office_cols
+        else "office_groups AS (SELECT false AS has_office_flag_mismatch), "
+    )
+    return f"""WITH identity_groups AS (
             SELECT count(*) AS group_rows,
                    (count(*) > 1 AND NOT COALESCE(bool_and(shares_identity IS TRUE), false))
                    OR (count(*) = 1 AND COALESCE(bool_or(shares_identity IS DISTINCT FROM FALSE), false))
                    AS has_flag_mismatch,
-                   COALESCE(bool_or(location_key IS NULL), false) AS has_null_location
+                   COALESCE(bool_or(location_key IS NULL), false) AS has_null_location{office_identity_select}
               FROM {relation}
              GROUP BY npi, address_key
-        ), identity_summary AS (
+        ), {office_groups_cte}identity_summary AS (
             SELECT COALESCE(sum(group_rows), 0)::bigint AS row_count,
                    count(*)::bigint AS identity_count,
                    COALESCE(bool_or(has_flag_mismatch), false) AS has_flag_mismatch,
-                   COALESCE(bool_or(has_null_location), false) AS has_null_location
+                   COALESCE(bool_or(has_null_location), false) AS has_null_location,
+                   COALESCE(bool_or(has_null_office), false) AS has_null_office,
+                   COALESCE(bool_or(has_split_office_mapping), false) AS has_split_office_mapping
               FROM identity_groups
+        ), office_summary AS (
+            SELECT COALESCE(bool_or(has_office_flag_mismatch), false) AS has_office_flag_mismatch
+              FROM office_groups
         ), duplicate_location AS (
             SELECT EXISTS (SELECT 1 FROM {relation} GROUP BY location_key HAVING count(*) > 1) AS has_duplicate
         )
@@ -607,15 +906,41 @@ async def _validate_projection_counts(connection, relation: str) -> dict[str, in
                     ELSE identity_summary.row_count END AS location_count,
                CASE WHEN identity_summary.has_flag_mismatch
                     THEN identity_summary.identity_count + 1
-                    ELSE identity_summary.identity_count END AS split_identity_count
+                    ELSE identity_summary.identity_count END AS split_identity_count,
+               (identity_summary.has_null_office
+                OR identity_summary.has_split_office_mapping
+                OR office_summary.has_office_flag_mismatch) AS has_office_mismatch
           FROM identity_summary
+          CROSS JOIN office_summary
           CROSS JOIN duplicate_location"""
-    )
+
+
+async def _validate_projection_counts(
+    connection, relation: str, *, has_office_cols: bool | None = None
+) -> dict[str, int]:
+    """Verify non-empty rows, unique location_key, exact shares_identity/shares_office, and office_key invariants."""
+    if has_office_cols is None:
+        has_office_cols = bool(
+            await connection.fetchval(
+                "SELECT count(*) = 2 FROM pg_attribute "
+                "WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped "
+                f"AND attname IN ('{OFFICE_KEY_COLUMN}', '{SHARES_OFFICE_COLUMN}')",
+                relation,
+            )
+        )
+    counts = await connection.fetchrow(_projection_count_validation_sql(relation, has_office_cols=has_office_cols))
     if counts["row_count"] == 0 or counts["location_count"] != counts["row_count"]:
         raise ProviderGeoSearchError("projection rows must be non-empty with one row per location")
     if counts["split_identity_count"] != counts["identity_count"]:
         raise ProviderGeoSearchError("projection shared-identity flags do not match its rows")
-    return dict(counts)
+    if counts.get("has_office_mismatch"):
+        raise ProviderGeoSearchError("projection office_key or shares_office flags do not match its rows")
+    return {
+        "row_count": counts["row_count"],
+        "identity_count": counts["identity_count"],
+        "location_count": counts["location_count"],
+        "split_identity_count": counts["split_identity_count"],
+    }
 
 
 async def _finish_generation(
@@ -626,22 +951,44 @@ async def _finish_generation(
     index_driver: _IndexDriver | None,
     *,
     uses_service_locations: bool = True,
+    can_plan_same_site: bool = True,
 ) -> dict[str, int]:
     """Build, order, index, analyze and validate the unpublished table; no live relation is read here."""
     relation = storage_relation(schema, table)
     await connection.execute(f"DROP TABLE IF EXISTS {relation}")
-    await connection.execute(_projection_sql(schema, load_table, table, uses_service_locations=uses_service_locations))
+    eligible_relation = await _populate_eligible_stage(
+        connection, schema, load_table, uses_service_locations=uses_service_locations
+    )
+    await _populate_office_map(
+        connection,
+        schema,
+        load_table,
+        uses_service_locations=uses_service_locations,
+        eligible_relation=eligible_relation,
+        can_plan_same_site=can_plan_same_site,
+    )
+    await connection.execute(
+        _projection_sql(
+            schema,
+            load_table,
+            table,
+            uses_service_locations=uses_service_locations,
+            eligible_relation=eligible_relation,
+        )
+    )
     await connection.execute(
         f"ALTER TABLE {relation} ALTER COLUMN {ZIP5_VALID_COLUMN} SET NOT NULL, "
-        f"ALTER COLUMN {SOURCE_COUNT_COLUMN} SET NOT NULL"
+        f"ALTER COLUMN {SOURCE_COUNT_COLUMN} SET NOT NULL, "
+        f"ALTER COLUMN {OFFICE_KEY_COLUMN} SET NOT NULL, "
+        f"ALTER COLUMN {SHARES_OFFICE_COLUMN} SET NOT NULL"
     )
     # Index-only lookups need the visibility map from the first read, not from the first autovacuum.
     await connection.execute(f"VACUUM {relation}")
-    for name in _stage_tables(load_table).values():
-        await connection.execute(f"DROP TABLE {storage_relation(schema, name)}")
+    for name in _all_stage_table_names(load_table):
+        await connection.execute(f"DROP TABLE IF EXISTS {storage_relation(schema, name)}")
     await _index_projection(connection, table, relation, index_driver)
     await connection.execute(f"ANALYZE {relation}")
-    counts = await _validate_projection_counts(connection, relation)
+    counts = await _validate_projection_counts(connection, relation, has_office_cols=True)
     await _grant_address_readers(connection, schema, relation)
     return counts
 
@@ -662,12 +1009,23 @@ async def _build_generation(
         captured = await _captured_inputs(connection, schema)
         if None in captured:
             raise ProviderGeoSearchError("address and NPI generations must be published before the projection")
-        await _load_rows(connection, schema, load_table, uses_service_locations=uses_service_locations)
+        available_office_cols = await _load_rows(
+            connection, schema, load_table, uses_service_locations=uses_service_locations
+        )
         if await _captured_inputs(connection, schema) != captured:
-            await _drop_unpublished(connection, schema, tuple(_stage_tables(load_table).values()))
+            await _drop_unpublished(connection, schema, _all_stage_table_names(load_table))
             return None
+        can_plan_same_site = (
+            available_office_cols is None or {"premise_key", "first_line", "second_line"} <= available_office_cols
+        )
         counts = await _finish_generation(
-            connection, schema, load_table, table, index_driver, uses_service_locations=uses_service_locations
+            connection,
+            schema,
+            load_table,
+            table,
+            index_driver,
+            uses_service_locations=uses_service_locations,
+            can_plan_same_site=can_plan_same_site,
         )
         await connection.execute(
             f"""INSERT INTO {state} (generation, table_name, address_input, npi_input, include_service_locations,
@@ -682,7 +1040,7 @@ async def _build_generation(
             LAYOUT,
         )
     except BaseException:
-        await _drop_unpublished(connection, schema, (*_stage_tables(load_table).values(), table))
+        await _drop_unpublished(connection, schema, (*_all_stage_table_names(load_table), table))
         raise
     finally:
         await connection.execute("RESET statement_timeout; RESET maintenance_work_mem; RESET work_mem")

@@ -10,6 +10,15 @@ from typing import Any
 
 from sqlalchemy import text
 
+from api.provider_geo_office import (
+    OfficeEligibleCteSpec,
+    nearby_identity_column,
+    nearby_office_member_tie_order,
+    nearby_office_page_columns,
+    nearby_projected_total_sql,
+    nearby_shares_column,
+    render_office_eligible_cte_sql,
+)
 from process.provider_geo_search import DEFAULT_MIN_ADDRESS_SCORE
 
 _PROVIDER_COLUMN = re.compile(r"(?<![\w.])d\s*\.")
@@ -34,6 +43,7 @@ _NPI_INDEX_COVERED_COLUMNS = frozenset(
         "location_key",
         "type",
         "zip5",
+        "zip5_valid",
         "state_name",
         "lat",
         "long",
@@ -41,6 +51,8 @@ _NPI_INDEX_COVERED_COLUMNS = frozenset(
         "shares_identity",
         "entity_type_code",
         "address_score",
+        "office_key",
+        "shares_office",
     }
 )
 
@@ -189,6 +201,10 @@ def _radius_rows_sql(nearby: Any, scope_name: str, columns: str, source_sql: str
              WHERE EXISTS (SELECT 1 FROM {scope_name})
                AND {predicates}"""
     # OFFSET 0 keeps the radius out of the lookup, so the planner cannot scan the radius once per provider.
+    lateral_cols = ", ".join(
+        f"a.{col}"
+        for col in dict.fromkeys(col.lower() for col in _SEARCH_ADDRESS_COLUMN.findall(f"{columns} {predicates}"))
+    )
     return f"""SELECT {columns}
               FROM {source_sql}
              WHERE (SELECT COUNT(*) FROM {scope_name}) > :radius * {_NPI_LOOKUPS_PER_MILE}
@@ -197,7 +213,7 @@ def _radius_rows_sql(nearby: Any, scope_name: str, columns: str, source_sql: str
             SELECT {columns}
               FROM {scope_name} AS named
              CROSS JOIN LATERAL (
-                SELECT *
+                SELECT {lateral_cols}
                   FROM {source_sql}
                  WHERE a.npi = named.npi
                    AND a.address_score >= {DEFAULT_MIN_ADDRESS_SCORE}
@@ -256,15 +272,17 @@ def projected_full_join_count_sql(
     )
     predicates = search_geo_predicates(scoped_nearby, taxonomy_where) + ("\n   " + bbox_clause if bbox_clause else "")
     needs_location_key = _needs_deferred_location_key(deferred_exists)
+    id_col = nearby_identity_column(nearby)
+    shares_col = nearby_shares_column(nearby)
     local_cols = (
-        "local_a.npi, local_a.address_key, local_a.shares_identity, local_a.location_key"
+        f"local_a.npi, local_a.{id_col}, local_a.{shares_col}, local_a.location_key"
         if needs_location_key
-        else "local_a.npi, local_a.address_key, local_a.shares_identity"
+        else f"local_a.npi, local_a.{id_col}, local_a.{shares_col}"
     )
     inner_cols = (
-        "a.npi, a.address_key, a.shares_identity, a.location_key"
+        f"a.npi, a.{id_col}, a.{shares_col}, a.location_key"
         if needs_location_key
-        else "a.npi, a.address_key, a.shares_identity"
+        else f"a.npi, a.{id_col}, a.{shares_col}"
     )
     join_sql = search_npi_source(scoped_nearby)[1]
     if needs_location_key and scope_name == "plan_members" and nearby.plan_member_sql:
@@ -308,8 +326,14 @@ def projected_full_join_page_sql(
     scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
     predicates = search_geo_predicates(scoped_nearby, taxonomy_where)
     score_col = ", a.address_score" if nearby.search_has_address_score else ""
-    page_columns = f"a.npi, a.address_key, a.location_key, a.type, a.geo, a.shares_identity{score_col}"
+    id_col = nearby_identity_column(nearby)
+    shares_col = nearby_shares_column(nearby)
+    office_cols = ", a.office_key" if getattr(nearby, "use_office_identity", False) else ""
+    page_columns = f"a.npi, a.address_key, a.location_key, a.type, a.geo, a.{shares_col}{score_col}{office_cols}"
+    office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
+    office_page_cols = nearby_office_page_columns(nearby, alias="a")
     score_order = "a.address_score DESC NULLS LAST,\n              " if nearby.search_has_address_score else ""
+    total_sql = nearby_projected_total_sql(nearby)
     radius_rows = _radius_rows_sql(nearby, scope_name, page_columns, f"{nearby.search_table_sql} AS a", predicates)
     return f"""WITH {scope_cte},
 named_geo AS MATERIALIZED (
@@ -331,22 +355,28 @@ page_geo AS MATERIALIZED (
            ROW_NUMBER() OVER () AS _geo_page_position
       FROM (
           SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
-                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters{office_page_cols}
             FROM named_geo AS a
            ORDER BY a.geo <-> {_GEO_CENTER},
-                    a.npi, a.address_key,
-                    {score_order}CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END,
+                    a.npi, a.{id_col},
+                    {office_tie_order}{score_order}CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END,
                     a.location_key
            LIMIT :limit
       ) AS pg_rows
 ),
 {hydrated_geo_cte(None, nearby, include_position=True)}
 SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display,
-       (SELECT {PROJECTED_TOTAL_SQL} FROM named_geo AS a) AS _geo_total
+       (SELECT {total_sql} FROM named_geo AS a) AS _geo_total
   FROM hydrated_geo
   LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
   LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
  ORDER BY hydrated_geo._geo_page_position ASC, hydrated_geo.npi_code ASC, hydrated_geo.address_key ASC;"""
+
+
+def _eligible_projected_columns(nearby: Any, row_keys: tuple[str, ...]) -> tuple[str, ...]:
+    score_cols = ("address_score",) if nearby.search_has_address_score else ()
+    office_cols = ("office_key", "shares_office") if getattr(nearby, "use_office_identity", False) else ()
+    return tuple(dict.fromkeys(("npi", "address_key", "geo", "type", *score_cols, *office_cols, *row_keys)))
 
 
 def projected_full_join_eligible_cte(
@@ -362,43 +392,47 @@ def projected_full_join_eligible_cte(
 ) -> str:
     """Build the eligible-geo CTE with a hash-forced FULL JOIN on provider_geo_search."""
     scope_cte, scope_name, deferred_exists = scope
-    address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
-    score_cols = ("address_score",) if nearby.search_has_address_score else ()
-    projected_columns = tuple(dict.fromkeys(("npi", "address_key", "geo", "type", *score_cols, *row_keys)))
-    score_order = "a.address_score DESC NULLS LAST,\n              " if nearby.search_has_address_score else ""
+    projected_columns = _eligible_projected_columns(nearby, row_keys)
     local_columns = ", ".join(f"a.{column}" for column in projected_columns)
     joined_columns = ", ".join(f"local_a.{column}" for column in projected_columns)
     predicates = f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){filters}"
     radius_rows = _radius_rows_sql(nearby, scope_name, local_columns, geo_source, predicates)
+    joined_from = (
+        f"(\n          SELECT {joined_columns}, {scope_name}.npi AS _scope_npi\n"
+        f"            FROM (\n            {radius_rows}\n            ) AS local_a\n"
+        f"       FULL JOIN {scope_name}\n              ON {scope_name}.npi = local_a.npi\n"
+        "          OFFSET 0\n      ) AS a"
+    )
+    where_sql = f"a.npi IS NOT NULL\n       AND a._scope_npi IS NOT NULL{deferred_exists}"
+    office_page_cols = nearby_office_page_columns(nearby, alias="a")
+    if getattr(nearby, "use_office_identity", False):
+        return render_office_eligible_cte_sql(
+            OfficeEligibleCteSpec(
+                f"{scope_cte},\n",
+                relation_name,
+                "a.npi",
+                "a.geo",
+                _GEO_CENTER,
+                joined_from,
+                where_sql,
+                row_keys,
+                office_page_cols,
+                "a.address_score" if nearby.search_has_address_score else None,
+                "a.address_score" if nearby.search_has_address_score else None,
+            )
+        )
+    address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
+    id_col = nearby_identity_column(nearby)
+    score_order = "a.address_score DESC NULLS LAST,\n              " if nearby.search_has_address_score else ""
     return f"""{scope_cte},
 {relation_name} AS MATERIALIZED (
-    SELECT DISTINCT ON (a.npi, a.address_key)
-           a.npi AS npi_code,
-           a.address_key,
-           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters,
-           {address_key_columns}
-      FROM (
-          SELECT {joined_columns}, {scope_name}.npi AS _scope_npi
-            FROM (
-            {radius_rows}
-            ) AS local_a
-       FULL JOIN {scope_name}
-              ON {scope_name}.npi = local_a.npi
-          OFFSET 0
-      ) AS a
-     WHERE a.npi IS NOT NULL
-       AND a._scope_npi IS NOT NULL{deferred_exists}
-     ORDER BY a.npi ASC,
-              a.address_key ASC,
-              a.geo <-> {_GEO_CENTER} ASC,
-              {score_order}CASE a.type
-                  WHEN 'primary' THEN 0
-                  WHEN 'practice' THEN 1
-                  WHEN 'site' THEN 2
-                  WHEN 'secondary' THEN 3
-                  ELSE 9
-              END ASC,
-              {tiebreaker}
+    SELECT DISTINCT ON (a.npi, a.{id_col})
+           a.npi AS npi_code, a.address_key, a.geo <-> {_GEO_CENTER} AS cursor_distance_meters,
+           {address_key_columns}{office_page_cols}
+      FROM {joined_from}
+     WHERE {where_sql}
+     ORDER BY a.npi ASC, a.{id_col} ASC, a.geo <-> {_GEO_CENTER} ASC,
+              {nearby_office_member_tie_order(nearby, alias="a")}{score_order}{_TYPE_ORDER.format(alias="a")} ASC, {tiebreaker}
 )"""
 
 
@@ -470,6 +504,8 @@ def _npi_lookup_predicates(
 ) -> str:
     """Prefer zip5 over uncovered zip5_valid in npi_def45 lookups so heap fetches stay at zero."""
     if search_geo_predicates is None or not scoped_nearby.search_has_zip5_valid:
+        return predicates
+    if getattr(scoped_nearby, "use_office_identity", False):
         return predicates
     if _SEARCH_ADDRESS_COLUMN.findall(scoped_nearby.search_extra_clause):
         extra_columns = {col.lower() for col in _SEARCH_ADDRESS_COLUMN.findall(scoped_nearby.search_extra_clause)}
@@ -602,10 +638,12 @@ def projected_unscoped_name_count_sql(
         bbox_clause=bbox_clause,
         search_geo_predicates=search_geo_predicates,
     )
+    id_col = nearby_identity_column(nearby)
+    shares_col = nearby_shares_column(nearby)
     inner_cols = (
-        "a.npi, a.address_key, a.shares_identity, a.location_key"
+        f"a.npi, a.{id_col}, a.{shares_col}, a.location_key"
         if _needs_deferred_location_key(deferred_exists)
-        else "a.npi, a.address_key, a.shares_identity"
+        else f"a.npi, a.{id_col}, a.{shares_col}"
     )
     ctes, from_sql = _unscoped_name_source_ctes(
         nearby,
@@ -619,6 +657,18 @@ def projected_unscoped_name_count_sql(
 SELECT {total_expr} AS total_count
   FROM {from_sql}
  WHERE TRUE{deferred_exists};"""
+
+
+def _projected_name_page_spec(nearby: Any) -> tuple[str, str, str, str, str, str]:
+    score_col = ", a.address_score" if nearby.search_has_address_score else ""
+    id_col = nearby_identity_column(nearby)
+    shares_col = nearby_shares_column(nearby)
+    office_cols = ", a.office_key" if getattr(nearby, "use_office_identity", False) else ""
+    page_columns = f"a.npi, a.address_key, a.location_key, a.type, a.geo, a.{shares_col}{score_col}{office_cols}"
+    office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
+    office_page_cols = nearby_office_page_columns(nearby, alias="a")
+    score_order = "a.address_score DESC NULLS LAST,\n                    " if nearby.search_has_address_score else ""
+    return id_col, page_columns, office_tie_order, office_page_cols, score_order, nearby_projected_total_sql(nearby)
 
 
 def projected_unscoped_name_page_sql(
@@ -639,9 +689,7 @@ def projected_unscoped_name_page_sql(
         taxonomy_where=taxonomy_where,
         search_geo_predicates=search_geo_predicates,
     )
-    score_col = ", a.address_score" if nearby.search_has_address_score else ""
-    page_columns = f"a.npi, a.address_key, a.location_key, a.type, a.geo, a.shares_identity{score_col}"
-    score_order = "a.address_score DESC NULLS LAST,\n                    " if nearby.search_has_address_score else ""
+    id_col, page_columns, office_tie_order, office_page_cols, score_order, total_sql = _projected_name_page_spec(nearby)
     ctes, from_sql = _unscoped_name_source_ctes(
         nearby,
         columns=page_columns,
@@ -661,18 +709,18 @@ page_geo AS MATERIALIZED (
            ROW_NUMBER() OVER () AS _geo_page_position
       FROM (
           SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
-                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters{office_page_cols}
             FROM named_geo AS a
            ORDER BY a.geo <-> {_GEO_CENTER},
-                    a.npi, a.address_key,
-                    {score_order}{_TYPE_ORDER.format(alias="a")},
+                    a.npi, a.{id_col},
+                    {office_tie_order}{score_order}{_TYPE_ORDER.format(alias="a")},
                     a.location_key
            LIMIT :limit
       ) AS pg_rows
 ),
 {hydrated_geo_cte(None, nearby, include_position=True)}
 SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display,
-       (SELECT {PROJECTED_TOTAL_SQL} FROM named_geo AS a) AS _geo_total
+       (SELECT {total_sql} FROM named_geo AS a) AS _geo_total
   FROM hydrated_geo
   LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
   LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
@@ -691,13 +739,16 @@ def projected_knn_name_page_sql(
     local_extra, deferred_exists, _use_capped_probe = scope
     scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
     predicates = search_geo_predicates(scoped_nearby, taxonomy_where)
+    id_col = nearby_identity_column(nearby)
+    office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
+    office_page_cols = nearby_office_page_columns(nearby, alias="a")
     score_order = "a.address_score DESC NULLS LAST,\n                    " if nearby.search_has_address_score else ""
     return f"""WITH page_geo AS MATERIALIZED (
     SELECT pg_rows.*,
            ROW_NUMBER() OVER () AS _geo_page_position
       FROM (
           SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
-                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters{office_page_cols}
             FROM {nearby.search_table_sql} AS a
            WHERE {predicates}
              AND EXISTS (
@@ -707,8 +758,8 @@ def projected_knn_name_page_sql(
                  OFFSET 0
              ){deferred_exists}
            ORDER BY a.geo <-> {_GEO_CENTER},
-                    a.npi, a.address_key,
-                    {score_order}{_TYPE_ORDER.format(alias="a")},
+                    a.npi, a.{id_col},
+                    {office_tie_order}{score_order}{_TYPE_ORDER.format(alias="a")},
                     a.location_key
            LIMIT :limit
       ) AS pg_rows
@@ -740,7 +791,11 @@ def projected_probed_name_page_sql(
         search_geo_predicates=search_geo_predicates,
     )
     score_col = ", a.address_score" if nearby.search_has_address_score else ""
-    page_columns = f"a.npi, a.address_key, a.location_key, a.type, a.geo{score_col}"
+    id_col = nearby_identity_column(nearby)
+    office_cols = ", a.office_key, a.shares_office" if getattr(nearby, "use_office_identity", False) else ""
+    page_columns = f"a.npi, a.address_key, a.location_key, a.type, a.geo{score_col}{office_cols}"
+    office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
+    office_page_cols = nearby_office_page_columns(nearby, alias="a")
     score_order = "a.address_score DESC NULLS LAST,\n                    " if nearby.search_has_address_score else ""
     lookup_projection = _npi_lookup_projection(page_columns, lookup_predicates, deferred_exists)
     return f"""WITH page_geo AS MATERIALIZED (
@@ -748,7 +803,7 @@ def projected_probed_name_page_sql(
            ROW_NUMBER() OVER () AS _geo_page_position
       FROM (
           SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
-                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters{office_page_cols}
             FROM UNNEST(CAST(:_probe_matched_npis AS bigint[])) AS named(npi)
            CROSS JOIN LATERAL (
               SELECT {lookup_projection}
@@ -759,8 +814,8 @@ def projected_probed_name_page_sql(
            ) AS a
            WHERE {lookup_predicates}{deferred_exists}
            ORDER BY a.geo <-> {_GEO_CENTER},
-                    a.npi, a.address_key,
-                    {score_order}{_TYPE_ORDER.format(alias="a")},
+                    a.npi, a.{id_col},
+                    {office_tie_order}{score_order}{_TYPE_ORDER.format(alias="a")},
                     a.location_key
            LIMIT :limit
       ) AS pg_rows
@@ -786,35 +841,44 @@ def projected_unscoped_name_eligible_cte(
 ) -> str:
     """Build the eligible-geo CTE for unscoped name-filtered cursor and imported geo queries."""
     _local_extra, deferred_exists, use_capped_probe = scope
-    address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
-    score_cols = ("address_score",) if nearby.search_has_address_score else ()
-    projected_columns = tuple(dict.fromkeys(("npi", "address_key", "geo", "type", *score_cols, *row_keys)))
-    score_order = "a.address_score DESC NULLS LAST,\n              " if nearby.search_has_address_score else ""
-    local_columns = ", ".join(f"a.{column}" for column in projected_columns)
-    predicates = f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){filters}"
-    lookup_predicates = f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){lookup_filters}"
+    local_columns = ", ".join(f"a.{column}" for column in _eligible_projected_columns(nearby, row_keys))
     ctes, from_sql = _unscoped_name_source_ctes(
         nearby,
         columns=local_columns,
-        predicates=predicates,
-        lookup_predicates=lookup_predicates,
+        predicates=f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){filters}",
+        lookup_predicates=f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){lookup_filters}",
         deferred_exists=deferred_exists,
         use_capped_probe=use_capped_probe,
     )
+    office_page_cols = nearby_office_page_columns(nearby, alias="a")
+    if getattr(nearby, "use_office_identity", False):
+        return render_office_eligible_cte_sql(
+            OfficeEligibleCteSpec(
+                f"{ctes},\n",
+                relation_name,
+                "a.npi",
+                "a.geo",
+                _GEO_CENTER,
+                from_sql,
+                f"TRUE{deferred_exists}",
+                row_keys,
+                office_page_cols,
+                "a.address_score" if nearby.search_has_address_score else None,
+                "a.address_score" if nearby.search_has_address_score else None,
+            )
+        )
+    address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
+    id_col = nearby_identity_column(nearby)
+    score_order = "a.address_score DESC NULLS LAST,\n              " if nearby.search_has_address_score else ""
     return f"""{ctes},
 {relation_name} AS MATERIALIZED (
-    SELECT DISTINCT ON (a.npi, a.address_key)
-           a.npi AS npi_code,
-           a.address_key,
-           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters,
-           {address_key_columns}
+    SELECT DISTINCT ON (a.npi, a.{id_col})
+           a.npi AS npi_code, a.address_key, a.geo <-> {_GEO_CENTER} AS cursor_distance_meters,
+           {address_key_columns}{office_page_cols}
       FROM {from_sql}
      WHERE TRUE{deferred_exists}
-     ORDER BY a.npi ASC,
-              a.address_key ASC,
-              a.geo <-> {_GEO_CENTER} ASC,
-              {score_order}{_TYPE_ORDER.format(alias="a")} ASC,
-              {tiebreaker}
+     ORDER BY a.npi ASC, a.{id_col} ASC, a.geo <-> {_GEO_CENTER} ASC,
+              {nearby_office_member_tie_order(nearby, alias="a")}{score_order}{_TYPE_ORDER.format(alias="a")} ASC, {tiebreaker}
 )"""
 
 
