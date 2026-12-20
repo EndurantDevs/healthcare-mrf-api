@@ -1237,7 +1237,8 @@ def merge_sig_qualifiers(base_sig: UnitSignature, extra_sigs: Sequence[UnitSigna
         distinct_residues.add(extra.residue)
         has_conflicting_residue = has_conflicting_residue or extra.has_conflicting_residue
     has_conflicting_residue = has_conflicting_residue or len(distinct_residues) > 1
-    merged_residue = base_sig.residue or next((toks for toks in distinct_residues if toks), ())
+    non_empty_residues = [toks for toks in distinct_residues if toks]
+    merged_residue = base_sig.residue or (min(non_empty_residues) if non_empty_residues else ())
     merged = UnitSignature(
         raw_unit=base_sig.raw_unit,
         containers=base_sig.containers,

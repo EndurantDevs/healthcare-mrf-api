@@ -325,7 +325,7 @@ fn absorb_pobox_hash(text: &str) -> String {
     out
 }
 
-pub(super) fn dir_word_to_letter(word: &str) -> Option<&'static str> {
+pub(crate) fn dir_word_to_letter(word: &str) -> Option<&'static str> {
     match word {
         "north" | "n" => Some("n"),
         "south" | "s" => Some("s"),
@@ -388,7 +388,7 @@ pub(super) fn strip_unit_leading_zeros(cleaned: &str) -> String {
     }
 }
 
-pub(super) fn floor_value_norm_v7(value: &str) -> Option<String> {
+pub(crate) fn floor_value_norm_v7(value: &str) -> Option<String> {
     let folded = fold_address_text(value);
     let trimmed = folded.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -514,7 +514,7 @@ pub(super) fn floor_list_norm_v7(value: &str) -> Option<String> {
     Some(norms.join("-"))
 }
 
-pub(super) fn wing_value_norm_v7(value: &str) -> Option<String> {
+pub(crate) fn wing_value_norm_v7(value: &str) -> Option<String> {
     let folded = fold_address_text(value);
     let trimmed = folded.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {

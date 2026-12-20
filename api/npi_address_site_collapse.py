@@ -7,10 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from api.npi_address_alias_hydration import (
-    DEDUPED_LINE_VARIANTS_FIELD,
-    _canonical_uuid,
-)
+from api.npi_address_alias_hydration import DEDUPED_LINE_VARIANTS_FIELD
 from api.npi_address_alias_hydration import MERGED_ADDRESS_KEYS_FIELD as MERGED_ADDRESS_KEYS_FIELD
 from api.npi_address_alias_hydration import STATUS_RANK as _STATUS_RANK
 from api.npi_address_alias_hydration import apply_collapsed_mrf_source_details as apply_collapsed_mrf_source_details
@@ -41,9 +38,15 @@ from api.npi_address_score_helpers import (
     _is_facility_completeness_row,
     _is_public_street_level_address,
     _merge_alias_hydrated_evidence,
-    _rank_provider_locations,
 )
 from api.npi_address_score_helpers import merge_hydrated_list_locations as merge_hydrated_list_locations
+from api.npi_address_site_collapse_native import (
+    SiteIdentityEntry,
+    fast_canonical_uuid,
+    merge_ranked_collapsed_rows,
+    partition_multi_site_candidates,
+    plan_multi_site_groups,
+)
 from api.npi_address_unit_signature import LEADING_ZERO_VALUE_RE as _LEADING_ZERO_VALUE_RE
 from api.npi_address_unit_signature import PLACEHOLDER_UNIT_VALUES as _PLACEHOLDER_UNIT_VALUES
 from api.npi_address_unit_signature import ROMAN_TO_ARABIC as _ROMAN_TO_ARABIC
@@ -143,7 +146,12 @@ def _row_score_int(row: Mapping[str, Any]) -> int | None:
     return int(round(float(score))) if score is not None else None
 
 
-def _site_collapse_identity(row: Any, *, include_facility: bool = False) -> tuple[str, str] | None:
+def _site_collapse_identity(
+    row: Any,
+    *,
+    include_facility: bool = False,
+    known_site_key: str | None = None,
+) -> tuple[str, str] | None:
     if not isinstance(row, dict):
         return None
     if str(row.get("type") or "").strip().lower() == "mail":
@@ -154,13 +162,15 @@ def _site_collapse_identity(row: Any, *, include_facility: bool = False) -> tupl
         return None
     if row.get("_address_site_key_status") == "conflicting":
         return None
-    address_key = _canonical_uuid(row.get("address_key"))
+    address_key = fast_canonical_uuid(row.get("address_key"))
     if not address_key:
         return None
+    if known_site_key is not None:
+        return (address_key, known_site_key) if known_site_key else None
     site_keys = _address_site_keys(row)
     if len(site_keys) != 1:
         return None
-    site_key = _canonical_uuid(site_keys[0])
+    site_key = fast_canonical_uuid(site_keys[0])
     return (address_key, site_key) if site_key else None
 
 
@@ -442,7 +452,9 @@ class _NegativeIndexAccum:
     observed_tenants: frozenset[str]
 
 
-def _record_negative_sig_evidence(sig: _UnitSignature, accum: _NegativeIndexAccum) -> None:
+def _record_negative_sig_evidence(
+    sig: _UnitSignature, accum: _NegativeIndexAccum, *, force_container_residue: bool = False
+) -> None:
     if sig.has_pmb:
         return
     ckey = _norm_containers(sig)
@@ -451,7 +463,7 @@ def _record_negative_sig_evidence(sig: _UnitSignature, accum: _NegativeIndexAccu
     tenants = (*sig.tenants, *sig.unparsed_tenants) if sig.unparsed_tenants else sig.tenants
     if not tenants:
         return
-    has_container_residue = _has_container_residue(sig)
+    has_container_residue = force_container_residue or _has_container_residue(sig)
     single_raw = tenants[0][1] if len(tenants) == 1 else ""
     if (
         len(tenants) == 1
@@ -570,9 +582,10 @@ def _build_site_alias_index(
     all_parsed_rows = [*visible_parsed_rows, *extra_parsed_rows] if extra_parsed_rows else visible_parsed_rows
     accum = _new_negative_index_accum(all_parsed_rows)
     for parsed in all_parsed_rows:
+        row_has_c_residue = any(_has_container_residue(vs) for vs in parsed.variant_sigs if not vs.has_pmb)
         negative_sigs = parsed.variant_sigs if len(parsed.variant_sigs) == 1 else (*parsed.variant_sigs, parsed.sig)
         for variant_sig in negative_sigs:
-            _record_negative_sig_evidence(variant_sig, accum)
+            _record_negative_sig_evidence(variant_sig, accum, force_container_residue=row_has_c_residue)
     positive_tenants, positive_pairs, container_sets_by_pair = _index_visible_positive_suppliers(visible_parsed_rows)
     return _SiteAliasIndex(
         positive_tenants_by_key=positive_tenants,
@@ -1131,17 +1144,6 @@ def _fold_pass2_subsumptions(
     return [cluster for idx, cluster in enumerate(clusters) if idx not in state.absorbed_indices]
 
 
-def _merge_collapsed_cluster(
-    cluster: list[_ParsedRow], *, default_npi: int | None = None
-) -> tuple[dict[str, Any], tuple[str, ...]]:
-    if len(cluster) == 1:
-        return cluster[0].row, (cluster[0].address_key,)
-    ordered_members = sorted(cluster, key=_winner_sort_key)
-    return _merge_ordered_collapsed_members(
-        [(member.row, member.address_key) for member in ordered_members], default_npi=default_npi
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class _SiteFilterContext:
     parsed_rows: list[_ParsedRow]
@@ -1413,15 +1415,14 @@ def _site_pre_filter_context(
     )
 
 
-def _collapse_site_group(
-    site_group: Sequence[tuple[int, dict[str, Any], str, str]],
+def _plan_site_group_python(
+    site_group: Sequence[SiteIdentityEntry],
     *,
-    default_npi: int | None,
     allow_specificity_fold: bool,
-    extra_ambiguity_group: Sequence[tuple[int, dict[str, Any], str, str]] = (),
-) -> tuple[list[dict[str, Any]], dict[tuple[int, str], tuple[str, ...]]]:
+    extra_ambiguity_group: Sequence[SiteIdentityEntry] = (),
+) -> list[list[int]]:
     if len(site_group) == 1:
-        return [site_group[0][1]], {}
+        return [[site_group[0][0]]]
     parsed_rows = [_parse_site_row(idx, address_row, ak, sk) for idx, address_row, ak, sk in site_group]
     site_ctx = _site_pre_filter_context(
         parsed_rows, extra_ambiguity_group, allow_sibling_rewrites=allow_specificity_fold
@@ -1429,17 +1430,36 @@ def _collapse_site_group(
     clusters = _build_pass1_clusters(site_ctx, allow_sibling_rewrites=allow_specificity_fold)
     if allow_specificity_fold and not site_ctx.is_site_ambiguous:
         clusters = _fold_pass2_subsumptions(clusters, site_ctx)
-    group_rows: list[dict[str, Any]] = []
+    return [
+        [member.index for member in (cluster if len(cluster) == 1 else sorted(cluster, key=_winner_sort_key))]
+        for cluster in clusters
+    ]
+
+
+def _merge_planned_sites(
+    site_entries: Sequence[tuple[str, list[SiteIdentityEntry]]],
+    planned_by_site: Sequence[Sequence[Sequence[int]]],
+    *,
+    default_npi: int | None,
+) -> tuple[list[dict[str, Any]], dict[tuple[int, str], tuple[str, ...]], set[int]]:
+    merged_locations: list[dict[str, Any]] = []
     merged_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
-    for cluster in clusters:
-        merged_row, merged_keys = _merge_collapsed_cluster(cluster, default_npi=default_npi)
-        group_rows.append(merged_row)
-        if len(merged_keys) <= 1:
-            continue
-        resolved_npi = _resolved_row_npi(merged_row, default_npi)
-        if resolved_npi is not None:
-            merged_by_office[(resolved_npi, merged_keys[0])] = merged_keys
-    return group_rows, merged_by_office
+    collapsed_indices: set[int] = set()
+    for (_, site_group), site_clusters in zip(site_entries, planned_by_site, strict=True):
+        entry_by_index = {entry[0]: entry for entry in site_group}
+        for member_indices in site_clusters:
+            if len(member_indices) <= 1:
+                continue
+            collapsed_indices.update(member_indices)
+            ordered_members = [(entry_by_index[idx][1], entry_by_index[idx][2]) for idx in member_indices]
+            merged_location, merged_keys = _merge_ordered_collapsed_members(ordered_members, default_npi=default_npi)
+            merged_locations.append(merged_location)
+            if len(merged_keys) <= 1:
+                continue
+            resolved_npi = _resolved_row_npi(merged_location, default_npi)
+            if resolved_npi is not None:
+                merged_by_office[(resolved_npi, merged_keys[0])] = merged_keys
+    return merged_locations, merged_by_office, collapsed_indices
 
 
 def collapse_same_site_addresses(
@@ -1448,47 +1468,32 @@ def collapse_same_site_addresses(
     npi: int | None = None,
     allow_specificity_fold: bool = True,
     ambiguity_rows: Sequence[dict[str, Any]] | None = None,
+    is_ranked: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[tuple[int, str], tuple[str, ...]]]:
     """Collapse proven equivalent offices and optional 1:1 bare/floor rows at the same site key."""
     if len(addresses) <= 1:
         return list(addresses), {}
 
-    eligible_by_site: dict[str, list[tuple[int, dict[str, Any], str, str]]] = {}
-    passthrough_rows: list[dict[str, Any]] = []
-    facility_entries: list[tuple[int, dict[str, Any], str, str]] = []
-    for index, address_row in enumerate(addresses):
-        identity = _site_collapse_identity(address_row)
-        if identity is None:
-            passthrough_rows.append(address_row)
-            if fac_id := _site_collapse_identity(address_row, include_facility=True):
-                facility_entries.append((index, address_row, fac_id[0], fac_id[1]))
-            continue
-        eligible_by_site.setdefault(identity[1], []).append((index, address_row, identity[0], identity[1]))
-
-    if not any(len(group) > 1 for group in eligible_by_site.values()):
+    eligible_by_site, ambiguity_by_site = partition_multi_site_candidates(
+        addresses, ambiguity_rows, _site_collapse_identity
+    )
+    if not eligible_by_site:
         return list(addresses), {}
 
-    ambiguity_by_site: dict[str, list[tuple[int, dict[str, Any], str, str]]] = {}
-    for entry in facility_entries:
-        if len(eligible_by_site.get(entry[3], ())) > 1:
-            ambiguity_by_site.setdefault(entry[3], []).append(entry)
-    for index, address_row in enumerate(ambiguity_rows or ()):
-        identity = _site_collapse_identity(address_row, include_facility=True)
-        if identity is not None and len(eligible_by_site.get(identity[1], ())) > 1:
-            ambiguity_by_site.setdefault(identity[1], []).append((index, address_row, identity[0], identity[1]))
+    site_entries = list(eligible_by_site.items())
+    planned_by_site = plan_multi_site_groups(
+        site_entries,
+        ambiguity_by_site,
+        allow_specificity_fold=allow_specificity_fold,
+        python_site_planner=_plan_site_group_python,
+    )
+    if not any(len(cluster) > 1 for site_clusters in planned_by_site for cluster in site_clusters):
+        return list(addresses), {}
 
-    collapsed_rows: list[dict[str, Any]] = list(passthrough_rows)
-    merged_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
-    for site_key, site_group in eligible_by_site.items():
-        group_rows, group_merged = _collapse_site_group(
-            site_group,
-            default_npi=npi,
-            allow_specificity_fold=allow_specificity_fold,
-            extra_ambiguity_group=ambiguity_by_site.get(site_key, ()),
-        )
-        collapsed_rows.extend(group_rows)
-        merged_by_office.update(group_merged)
-
+    merged_locations, merged_by_office, collapsed_indices = _merge_planned_sites(
+        site_entries, planned_by_site, default_npi=npi
+    )
     if not merged_by_office:
         return list(addresses), {}
-    return _rank_provider_locations(collapsed_rows), merged_by_office
+    unchanged_locations = [location for idx, location in enumerate(addresses) if idx not in collapsed_indices]
+    return merge_ranked_collapsed_rows(unchanged_locations, merged_locations, is_ranked=is_ranked), merged_by_office

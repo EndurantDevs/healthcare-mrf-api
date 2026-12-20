@@ -10,6 +10,7 @@ pub mod address_corroboration_v11;
 pub mod address_corroboration_v8;
 pub mod address_corroboration_v9_suite;
 pub mod address_evidence_alias;
+pub mod address_site_collapse;
 pub mod admission_copy_stream;
 pub mod canonical_network_values;
 pub mod cms_mlr_registry;
@@ -159,6 +160,7 @@ mod python_api {
     include!("python_provider_directory_rows.rs");
     include!("python_provider_directory_proof.rs");
     include!("python_address_batch.rs");
+    include!("python_address_site_collapse.rs");
     include!("python_retained_fhir_capture.rs");
     include!("python_fhir_witness_page.rs");
 
@@ -1013,6 +1015,9 @@ mod python_api {
         m.add_function(wrap_pyfunction!(prepare_address_batch, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_address_batch_json, m)?)?;
         m.add_function(wrap_pyfunction!(format_address_batch, m)?)?;
+        m.add_function(wrap_pyfunction!(address_site_collapse_version, m)?)?;
+        m.add_function(wrap_pyfunction!(parse_unit_signature_v1, m)?)?;
+        m.add_function(wrap_pyfunction!(plan_same_site_collapse_v1, m)?)?;
         m.add_function(wrap_pyfunction!(canonicalize_location_batch, m)?)?;
         m.add_function(wrap_pyfunction!(canonicalize_contact_batch, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_entity_address_rows, m)?)?;
@@ -1231,6 +1236,9 @@ mod python_api {
                 assert!(module.hasattr("canonicalize_batch").unwrap());
                 assert!(module.hasattr("canonicalize_location_batch").unwrap());
                 assert!(module.hasattr("canonicalize_contact_batch").unwrap());
+                assert!(module.hasattr("address_site_collapse_version").unwrap());
+                assert!(module.hasattr("parse_unit_signature_v1").unwrap());
+                assert!(module.hasattr("plan_same_site_collapse_v1").unwrap());
                 assert!(module.hasattr("custom_import_source_documents_v1").unwrap());
                 assert!(module.hasattr("custom_import_source_columns_v1").unwrap());
                 assert!(module

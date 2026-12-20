@@ -16,8 +16,9 @@ pub mod display;
 mod v7;
 
 pub(crate) use v7::{
-    can_peel_rm_prefix, fold_address_text, is_compound_route_slash_prefix,
-    is_guarded_route_hash_prefix, is_guarded_route_matcher_prefix,
+    can_peel_rm_prefix, dir_word_to_letter, floor_value_norm_v7, fold_address_text,
+    is_compound_route_slash_prefix, is_guarded_route_hash_prefix, is_guarded_route_matcher_prefix,
+    wing_value_norm_v7,
 };
 
 const PUB28_SOURCE: &str = include_str!("../../../process/ext/address_pub28.py");
@@ -905,6 +906,20 @@ fn line_pair(l1: String, l2: String) -> (String, String) {
         Some(units_only) => (l1, units_only),
         None => (l1, l2),
     }
+}
+
+pub(crate) fn street_suffix_contains(word: &str) -> bool {
+    tables().suffix.contains_key(word)
+}
+
+pub(crate) fn premise_unit_decision(line1: Option<&str>, line2: Option<&str>) -> (String, String) {
+    let decision = unit_decision(line1, line2);
+    if decision.unit.is_empty()
+        && let Some(inline) = inline_trailing_unit_decision(&decision.street_text, true)
+    {
+        return (inline.unit, inline.street_text);
+    }
+    (decision.unit, decision.street_text)
 }
 
 fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
