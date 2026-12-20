@@ -1143,6 +1143,33 @@ async def _prepare_optional_office_map(
     return layout, office_map_table, loo_scores_table
 
 
+async def _cleanup_geo_search_scratch_tables(
+    connection,
+    schema_name: str,
+    *,
+    has_office_target: bool,
+) -> None:
+    """Drop LOO and office staging tables on the rolled-back coordinator while it holds the candidate lock."""
+    from contextlib import suppress
+
+    from process.network_geo_search_office import OFFICE_STAGE_TABLES
+    from process.network_geo_search_parallel import LOO_SCORES_TABLE
+
+    is_closed = hasattr(connection, "is_closed") and connection.is_closed()
+    in_tx = hasattr(connection, "is_in_transaction") and connection.is_in_transaction()
+    if is_closed or in_tx:
+        # Coordinator loss releases the session advisory lock; defer cleanup to the next locked startup.
+        return
+    scratch_names = (LOO_SCORES_TABLE, *(OFFICE_STAGE_TABLES if has_office_target else ()))
+    qualified_sql = ", ".join(
+        compact_identifier(schema_name) + "." + compact_identifier(name) for name in scratch_names
+    )
+    with suppress(Exception):
+        async with connection.transaction():
+            await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(f"DROP TABLE IF EXISTS {qualified_sql}")
+
+
 async def copy_geo_search_with_loo_scores(
     connection,
     target_table: str,
@@ -1155,10 +1182,14 @@ async def copy_geo_search_with_loo_scores(
     """Copy staged geo-search rows in score+GeoHash order, computing LOO scores, office keys, and v3 facts inline."""
     from process import network_phase_transactions as phases
     from process.network_compact_layout import replace_compact_layout_base
-    from process.network_geo_search_parallel import drop_table_best_effort
-    from process.network_phase_transactions import current_worker_pool_factory
 
     extra_columns, has_office_target = await _resolve_target_extra_columns(connection, target_table)
+    schema_name = layout.ref_map.schema_name
+
+    async def _drop_scratch_after_rollback() -> None:
+        await _cleanup_geo_search_scratch_tables(connection, schema_name, has_office_target=has_office_target)
+
+    phases.register_phase_rollback_cleanup(connection, _drop_scratch_after_rollback)
     loo_context = await _resolve_staged_loo_context(
         connection, staged_table, layout, control_schema=control_schema, expected_staged_rows=expected_staged_rows
     )
@@ -1171,28 +1202,21 @@ async def copy_geo_search_with_loo_scores(
         if enrichment.has_provider_facts
         else None
     )
-    office_map_table: str | None = None
-    try:
-        layout, office_map_table, loo_scores_table = await _prepare_optional_office_map(
-            connection, layout, staged_table, has_office_target=has_office_target, loo_context=loo_context
-        )
-        copy_spec = _GeoTargetCopySpec(
-            target_table,
-            staged_table,
-            layout,
-            (*staged_columns, *extra_columns),
-            loo_plan,
-            loo_scores_table,
-            enrichment,
-            has_carried_loo,
-            office_map_table,
-        )
-        status = await _materialize_geo_search_target(connection, copy_spec)
-    except BaseException:
-        pool_factory = current_worker_pool_factory()
-        if loo_scores_table is not None and pool_factory is not None:
-            await drop_table_best_effort(pool_factory, loo_scores_table)
-        raise
+    layout, office_map_table, loo_scores_table = await _prepare_optional_office_map(
+        connection, layout, staged_table, has_office_target=has_office_target, loo_context=loo_context
+    )
+    copy_spec = _GeoTargetCopySpec(
+        target_table,
+        staged_table,
+        layout,
+        (*staged_columns, *extra_columns),
+        loo_plan,
+        loo_scores_table,
+        enrichment,
+        has_carried_loo,
+        office_map_table,
+    )
+    status = await _materialize_geo_search_target(connection, copy_spec)
     for scratch_table in (office_map_table, loo_scores_table):
         if scratch_table is not None:
             await connection.execute(f"DROP TABLE IF EXISTS {scratch_table}")

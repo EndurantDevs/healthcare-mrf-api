@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from process.network_address_projection import _identifier
-from process.network_phase_transactions import restartable_phase
+from process.network_phase_transactions import owned_phase_lifecycle
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 
@@ -146,12 +146,8 @@ async def _phased_approval_session(sessions, connection):
             await session.commit()
             await session.execute(text("SHOW transaction_isolation"))
 
-        try:
-            with restartable_phase(driver, restart):
-                yield session
-        except BaseException:
-            await session.rollback()
-            raise
+        async with owned_phase_lifecycle(driver, restart, session.rollback):
+            yield session
         await session.commit()
 
 

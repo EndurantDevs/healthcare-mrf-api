@@ -71,6 +71,8 @@ class _Connection:
             return self.answers.get("has_row_origin", True)
         if "to_regclass('tiger.zcta5')" in sql:
             return self.answers.get("has_zcta", True)
+        if "_office_raw_sites" in sql:
+            return self.answers.get("has_raw_sites", 1)
         if "SELECT EXISTS" in sql:
             return self._next("is_current")
         if "pg_try_advisory_xact_lock_shared(hashtextextended" in sql:

@@ -10,9 +10,10 @@ request is a no-op and its single transaction is unchanged.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import asyncpg
 
@@ -40,6 +41,7 @@ class _Phase:
     relation: object | None = None
     live_released_at: float | None = None
     build_settings: tuple[tuple[str, str], ...] = ()
+    rollback_cleanups: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
 
 
 _PHASE: ContextVar[_Phase | None] = ContextVar("network_phase_transaction", default=None)
@@ -120,6 +122,13 @@ def can_commit_phase(connection) -> bool:
     """Return True when this connection owns an unheld restartable phase transaction."""
     phase = _phase(connection)
     return phase is not None and not phase.held
+
+
+def register_phase_rollback_cleanup(connection, cleanup) -> None:
+    """Register an async best-effort cleanup callback to run after phased_transaction rolls back."""
+    phase = _phase(connection)
+    if phase is not None:
+        phase.rollback_cleanups.append(cleanup)
 
 
 async def disable_coordinator_timeouts(connection) -> None:
@@ -213,6 +222,36 @@ async def _repin(connection, descriptor):
         await asyncio.sleep(_REPIN_RETRY_SECONDS)
 
 
+async def rollback_phase_and_run_cleanups(
+    rollback_action: Callable[[], Awaitable[object]],
+    rollback_cleanups: list[Callable[[], Awaitable[None]]],
+) -> None:
+    """Shield coordinator rollback and post-rollback cleanups together against cancellation."""
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
+    async def _finish() -> None:
+        await rollback_action()
+        for cleanup in reversed(rollback_cleanups):
+            with suppress(Exception):
+                await cleanup()
+
+    await drain_operation(_finish(), preserve_cancellation=True)
+
+
+@asynccontextmanager
+async def owned_phase_lifecycle(driver, restart, rollback_action):
+    """Enter a restartable phase and run rollback + registered cleanups shielded on any failure."""
+    rollback_cleanups: list[Callable[[], Awaitable[None]]] = []
+    try:
+        with restartable_phase(driver, restart):
+            phase = _phase(driver)
+            rollback_cleanups = phase.rollback_cleanups if phase is not None else []
+            yield
+    except BaseException:
+        await rollback_phase_and_run_cleanups(rollback_action, rollback_cleanups)
+        raise
+
+
 @asynccontextmanager
 async def phased_transaction(connection, *, isolation="repeatable_read"):
     """Own a restartable top-level asyncpg transaction."""
@@ -227,13 +266,13 @@ async def phased_transaction(connection, *, isolation="repeatable_read"):
         transactions.append(connection.transaction(isolation=isolation))
         await transactions[-1].start()
 
-    try:
-        with restartable_phase(connection, restart):
-            yield
-    except BaseException:
-        if connection.is_in_transaction():
+    async def _rollback_current() -> None:
+        is_closed = hasattr(connection, "is_closed") and connection.is_closed()
+        if not is_closed and connection.is_in_transaction():
             await transactions[-1].rollback()
-        raise
+
+    async with owned_phase_lifecycle(connection, restart, _rollback_current):
+        yield
     await transactions[-1].commit()
 
 
