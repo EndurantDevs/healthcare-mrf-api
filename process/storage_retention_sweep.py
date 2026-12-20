@@ -21,7 +21,11 @@ from process.network_generation_retirement import (
     NetworkGenerationRetirementError,
     retire_superseded_network_generations,
 )
-from process.registry_fhir_catalog_retention import STALE_AFTER, retire_unpublished_fhir_catalog_candidates
+from process.registry_fhir_catalog_retention import (
+    STALE_AFTER,
+    SUPERSEDED_AFTER,
+    retire_unpublished_fhir_catalog_candidates,
+)
 from process.registry_publication_consumer import _REJECT_CANDIDATES_SQL
 from process.registry_source_inventory_contract import RegistrySourceInventoryError
 
@@ -793,7 +797,7 @@ async def run_storage_retention_sweep(
     try:
         report_by_step: dict[str, Any] = {}
         report_by_step["expired_publication_requests"] = await _sweep_expired_publication_requests(
-            connection, resolved_control, stale_after, should_execute=should_execute
+            connection, resolved_control, min(stale_after, SUPERSEDED_AFTER), should_execute=should_execute
         )
         report_by_step["unpublished_fhir_catalogs"] = await _sweep_unpublished_catalogs(
             connection, resolved_control, stale_after, should_execute=should_execute
@@ -856,7 +860,8 @@ def sweep_cli_entrypoint(argv: list[str] | None = None) -> None:
         "--stale-hours",
         type=int,
         default=DEFAULT_STALE_HOURS,
-        help="minimum age in hours before unpublished catalogs or superseded directory editions are retired",
+        help="minimum age in hours before unpublished catalogs or superseded directory editions are retired; "
+        "publication requests and catalogs prepared for an older serving head wait at most one hour",
     )
     parser.add_argument(
         "--drain-seconds",

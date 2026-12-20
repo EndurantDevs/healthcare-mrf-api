@@ -6,6 +6,7 @@ import runpy
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -14,8 +15,10 @@ from sqlalchemy.exc import DBAPIError
 
 from alembic import migration, operations
 from db.models import CodeCatalog, CodeCrosswalk, PricingProcedure
+from process import reference_family_archive as native
 from process import scoped_catalog_named_storage as storage
 from process import shared_catalog_writer_handoff as handoffs
+from process import shared_catalog_writer_publication as writer_publication
 from process import shared_catalog_writer_stage as stage
 from process.ext.utils import make_class
 from process.scoped_catalog_named_cutover import rollback
@@ -127,7 +130,6 @@ async def _prepare(actors, schema, run_id, importer, stages, source_schema):
 async def _replay_source_finalizer(monkeypatch, actors, importer, handoff):
     """Retry the real finalizer after its input manifest has been cleaned."""
     from importlib import import_module
-    from unittest.mock import AsyncMock
 
     if importer == "clinical-reference":
         return
@@ -235,6 +237,45 @@ async def _verify_rollback(actors, settings, run_id, monkeypatch):
         assert await reader.scalar(text(f'SELECT count(*) FROM "{schema}".code_catalog')) == 1
 
 
+async def _publish_drug_claims(actors, settings):
+    """Publish one more complete run and name the copy it retained."""
+    importer, run_id = "drug-claims", "run_" + uuid4().hex
+    source_schema, suffix = stage.working_schema(importer, run_id), uuid4().hex[:8]
+    async with actors.builder.begin() as writer:
+        await writer.execute(text(f'CREATE SCHEMA "{source_schema}"'))
+    stages_by_model = {
+        model: make_class(model, suffix, schema_override=source_schema) for model in stage.companion_models(importer)
+    }
+    await _seed_input(actors, importer, source_schema, stages_by_model)
+    await _create_run(actors, settings.schema, run_id, importer)
+
+    async def materialize(session, target):
+        await session.execute(
+            text(
+                f'INSERT INTO "{target}".code_catalog (code_system,code,source) '
+                "VALUES ('HP_RX','RX1','cms_partd_provider_drug')"
+            )
+        )
+        return {"import_id": "sample"}
+
+    database = SimpleNamespace(transaction=actors.builder.begin)
+    pending = await stage.prepare_source(
+        database, settings.schema, run_id, {importer}, stages_by_model, materialize, source_schema=source_schema
+    )
+    attempt = _attempt(pending[handoffs.METRIC])
+    assert (await run_publisher(settings, attempt))["status"] == "succeeded"
+    return attempt, native.reference_family_predecessor_schema(handoffs.dataset_id(importer, run_id))
+
+
+async def _existing_schemas(actors, *names):
+    async with actors.publisher.begin() as session:
+        found = await session.execute(
+            text("SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname=ANY(CAST(:names AS text[]))"),
+            {"names": list(names)},
+        )
+        return set(found.scalars())
+
+
 async def _writer_epochs(actors, importer):
     """Read the advertised and domain-specific keys through the ordinary reader."""
     from api.serving_epochs import get_domain_serving_epoch, get_serving_epochs
@@ -289,6 +330,36 @@ class TestCatalogWriters:
             await _verify_rollback(actors, settings, run_id, monkeypatch)
             restored = await _writer_epochs(actors, importer)
             assert all(restored[domain] != digest for domain, digest in published.items())
+
+    @pytest.mark.asyncio
+    async def test_publication_drops_only_copies_a_newer_run_replaced(self, monkeypatch):
+        """A reader or a failure delays the cleanup; the newest copy stays restorable and unnamed ones are kept."""
+        async with _resources(monkeypatch, separate_writer_owners=True) as (actors, base_settings):
+            settings = replace(base_settings, companion_owner=actors.roles["companion_owner"])
+            monkeypatch.setenv("HLTHPRT_SHARED_CATALOG_INPUT_OWNER", actors.roles["input_owner"])
+            await _install_slot(actors, settings.schema)
+            unnamed = native.reference_family_predecessor_schema(uuid4())
+            async with actors.engine.begin() as connection:
+                await connection.execute(text(f'CREATE SCHEMA "{unnamed}" AUTHORIZATION "{actors.roles["owner"]}"'))
+            try:
+                _, first = await _publish_drug_claims(actors, settings)
+                assert await _existing_schemas(actors, first, unnamed) == {first, unnamed}
+                async with actors.builder.begin() as reader:
+                    assert await reader.scalar(text(f'SELECT count(*) FROM "{first}".code_catalog')) == 1
+                    attempt, second = await _publish_drug_claims(actors, settings)
+                    assert await _existing_schemas(actors, first, second) == {first, second}
+                with monkeypatch.context() as patch:
+                    patch.setattr(writer_publication, "drop_replaced_copies", AsyncMock(side_effect=OSError("lost")))
+                    assert (await run_publisher(settings, attempt))["replayed"]
+                assert await _existing_schemas(actors, first) == {first}
+                assert (await run_publisher(settings, attempt))["replayed"]
+                assert await _existing_schemas(actors, first, second, unnamed) == {second, unnamed}
+                async with actors.publisher.begin() as session:
+                    run = await handoffs.current_run(session, settings.schema, attempt.run_id)
+                    await rollback(session, run["metrics"]["scoped_catalog_publication"], settings)
+            finally:
+                async with actors.engine.begin() as connection:
+                    await connection.execute(text(f'DROP SCHEMA IF EXISTS "{unnamed}" CASCADE'))
 
     @pytest.mark.asyncio
     async def test_partial_split_cannot_publish_shared_tables(self, monkeypatch):

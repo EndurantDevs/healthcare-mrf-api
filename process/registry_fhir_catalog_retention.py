@@ -3,7 +3,10 @@
 
 A candidate refused at validation is abandoned; one left by a killed run stays handed off, frozen
 or validated with no live claim. Either way its storage schema and preparation records remain until
-this sweep drops them. Staging runs in one transaction, so a run killed while staging leaves nothing.
+this sweep drops them. One built to follow a catalog that no longer serves waits only
+``SUPERSEDED_AFTER``: it also blocks retirement of the network generation it follows.
+
+Staging runs in one transaction, so a run killed while staging leaves nothing.
 A kill just after the staging commit and before the checkpoint, or between the checkpoint and the
 admission, leaves a schema or a snapshot row without a preparation record; the sweep skips those.
 
@@ -30,6 +33,8 @@ import asyncpg
 from db.plan_release_storage import storage_identifier
 
 STALE_AFTER = timedelta(hours=48)
+# Publication compares the expected serving head, so work prepared for an older head cannot finish.
+SUPERSEDED_AFTER = timedelta(hours=1)
 LOCK_TIMEOUT = "5s"
 # A busy, timed-out or externally referenced candidate is retried on the next run.
 _DEFERRED = (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError, asyncpg.DependentObjectsStillExistError)
@@ -42,8 +47,14 @@ class _CandidateChangedError(Exception):
 def _eligible(control):
     """Unpublished catalog preparations of one control schema that no run or reader can still use."""
     schema = "'fhir_catalog_'||replace(p.preparation_id::text,'-','')"
+    superseded = f"""EXISTS(SELECT FROM {control}.registry_fhir_catalog_snapshot s
+   JOIN {control}.network_serving_control c ON c.id=1 WHERE s.schema_name={schema}
+    AND s.custody_json->'preparation' ? 'previous_metadata_generation'
+    AND s.custody_json#>>'{{preparation,previous_metadata_generation}}' IS DISTINCT FROM c.metadata_generation)"""
+    superseded_after = f"least($2::interval,interval '{int(SUPERSEDED_AFTER.total_seconds())} seconds')"
     return f"""p.importer_id='catalog' AND p.node_id=$1 AND p.state<>'published'
- AND (p.state='abandoned' OR (p.updated_at<clock_timestamp()-$2::interval
+ AND (p.state='abandoned' OR (p.updated_at<clock_timestamp()
+   -CASE WHEN {superseded} THEN {superseded_after} ELSE $2::interval END
   AND (p.claim_expires_at IS NULL OR p.claim_expires_at<=clock_timestamp())
   AND NOT EXISTS(SELECT FROM {control}.registry_publication_request q
    WHERE q.state='queued' OR q.state='running' AND q.lease_expires_at>clock_timestamp())))
