@@ -155,6 +155,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261218010000_plan_cost_efficiency_generation",
     "20261219020000_provider_quality_v41_qpp_org_and_cost_targets",
     "20261219120000_provider_quality_v50_episodes_and_affiliations",
+    "20261220030000_grant_address_alias_artifact_state_reader",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

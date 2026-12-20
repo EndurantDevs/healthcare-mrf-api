@@ -234,17 +234,20 @@ async def test_rename_setup_retries_only_a_fresh_owned_snapshot(monkeypatch):
             sessions.append(session)
             if len(sessions) != 1:
                 return await lock_relations(session, selected_names)
-            first_name = (schema, "address_alias_state_v1")
+            first_name = (schema, "address_alias_artifact_state_v1")
             assert selected_names[0] == first_name
             first_lock_by_name = await lock_relations(session, (first_name,))
-            assert first_lock_by_name[f"{schema}.address_alias_state_v1"] is None
+            assert first_lock_by_name[f"{schema}.address_alias_artifact_state_v1"] is None
+            alias_idx = selected_names.index((schema, "address_alias_state_v1"))
+            alias_lock_by_name = await lock_relations(session, selected_names[1 : alias_idx + 1])
+            assert alias_lock_by_name[f"{schema}.address_alias_state_v1"] is None
             await publish_family(database, schema)
             alias_state = AddressAliasStateV1.__table__.to_metadata(MetaData(), schema=schema)
             async with database.engine.begin() as connection:
                 await connection.run_sync(alias_state.create)
             await grant_profile_reader(database, schema, ("address_alias_state_v1",))
-            remaining_locks = await lock_relations(session, selected_names[1:])
-            return {**first_lock_by_name, **remaining_locks}
+            remaining_locks = await lock_relations(session, selected_names[alias_idx + 1 :])
+            return {**first_lock_by_name, **alias_lock_by_name, **remaining_locks}
 
         monkeypatch.setattr(snapshot, "lock_reader_relations", rotate_during_lock)
         async with snapshot.provider_profile_read_snapshot(database, schema) as session:

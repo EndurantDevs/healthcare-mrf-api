@@ -74,6 +74,8 @@ current_provider_directory_runs AS MATERIALIZED (
            overlay.resource_type, overlay.resource_id{member_column_sql}
       FROM {schema}.provider_directory_address_overlay AS overlay
      WHERE overlay.phone_number = :phone_digits
+       AND overlay.phone_number IS NOT NULL
+       AND overlay.phone_number <> ''
        AND overlay.npi IS NOT NULL
        AND overlay.address_key IS NOT NULL
 )

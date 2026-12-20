@@ -371,10 +371,72 @@ def _append_stage_export_jobs(
     return tuple(stage_paths)
 
 
+async def _partition_leaf_export_predicates(
+    raw_conn: Any,
+    db_schema: str,
+    table_name: str,
+    max_workers: int,
+) -> list[str]:
+    """Bin-pack partitioned overlay leaves by byte size into partition-prunable predicates."""
+    from process.provider_directory_address_overlay_partitioning import (
+        format_list_bound_values_sql,
+        parse_list_partition_bound,
+    )
+
+    leaf_rows = await raw_conn.fetch(
+        """
+        SELECT pt.relid::oid::bigint AS leaf_oid,
+               GREATEST(1, pg_relation_size(pt.relid))::bigint AS leaf_bytes,
+               pg_catalog.pg_get_expr(lc.relpartbound, lc.oid) AS bound_expr
+          FROM pg_catalog.pg_class AS parent
+          JOIN pg_catalog.pg_namespace AS ns ON ns.oid = parent.relnamespace
+          JOIN pg_catalog.pg_partition_tree(parent.oid) AS pt ON pt.isleaf
+          JOIN pg_catalog.pg_class AS lc ON lc.oid = pt.relid
+         WHERE ns.nspname = $1 AND parent.relname = $2 AND parent.relkind = 'p'
+         ORDER BY leaf_bytes DESC, leaf_oid;
+        """,
+        db_schema,
+        table_name,
+    )
+    if not leaf_rows:
+        return []
+    bucket_count = max(1, min(int(max_workers), len(leaf_rows)))
+    leaf_bins: list[list[tuple[int, tuple[str, ...] | None]]] = [[] for _ in range(bucket_count)]
+    totals = [0] * bucket_count
+    for leaf_entry in leaf_rows:
+        chosen_bucket = min(range(bucket_count), key=lambda idx: totals[idx])
+        parsed_bounds: tuple[str, ...] | None = None
+        if leaf_entry["bound_expr"]:
+            try:
+                parsed_bounds = parse_list_partition_bound(str(leaf_entry["bound_expr"]))
+            except ValueError:
+                parsed_bounds = None
+        leaf_bins[chosen_bucket].append((int(leaf_entry["leaf_oid"]), parsed_bounds))
+        totals[chosen_bucket] += int(leaf_entry["leaf_bytes"] or 1)
+    predicates: list[str] = []
+    for entries in leaf_bins:
+        if not entries:
+            continue
+        if all(bound_values is not None for _oid, bound_values in entries):
+            merged_sources = sorted({src for _oid, bound_values in entries if bound_values for src in bound_values})
+            bound_sql = format_list_bound_values_sql(merged_sources) if len(merged_sources) <= 100 else None
+            if bound_sql is None:
+                quoted = ", ".join("'" + src.replace("'", "''") + "'" for src in merged_sources)
+                predicates.append(f"overlay.source_id = ANY(ARRAY[{quoted}]::varchar[])")
+            else:
+                predicates.append(f"overlay.source_id = ANY(ARRAY[{bound_sql}]::varchar[])")
+        else:
+            oid_list = ",".join(str(oid) for oid, _bound_values in sorted(entries))
+            predicates.append(f"overlay.tableoid = ANY(ARRAY[{oid_list}]::oid[])")
+    return predicates
+
+
 def _append_fhir_export_jobs(
     ctx: _ShardedJobContext,
     page_ranges: Sequence[tuple[int | None, int | None]],
     jobs: list[_ExportJob],
+    *,
+    fhir_predicates: Sequence[str] | None = None,
 ) -> tuple[Path | None, tuple[Path, ...]]:
     if not ctx.config.has_overlay:
         return None, ()
@@ -393,9 +455,14 @@ def _append_fhir_export_jobs(
                 ),
             )
         )
+    predicates = (
+        list(fhir_predicates)
+        if fhir_predicates
+        else [ctid_predicate_sql("overlay", start_p, end_p) for start_p, end_p in page_ranges]
+    )
     fhir_paths: list[Path] = []
-    for idx, (start_p, end_p) in enumerate(page_ranges):
-        out_path = ctx.temp_dir / (f"fhir_{idx:02d}.tsv" if len(page_ranges) > 1 else "fhir.tsv")
+    for idx, predicate_sql in enumerate(predicates):
+        out_path = ctx.temp_dir / (f"fhir_{idx:02d}.tsv" if len(predicates) > 1 else "fhir.tsv")
         fhir_paths.append(out_path)
         part_cfg = scoring.FhirOverlayExportConfig(
             has_dataset_table=ctx.overlay_config.has_dataset_table,
@@ -407,7 +474,7 @@ def _append_fhir_export_jobs(
             has_dataset_acquisition_root=ctx.overlay_config.has_dataset_acquisition_root,
             has_second_line_column=ctx.overlay_config.has_second_line_column,
             named_dataset_headers=ctx.overlay_config.named_dataset_headers,
-            ctid_predicate=ctid_predicate_sql("overlay", start_p, end_p),
+            ctid_predicate=predicate_sql,
             precomputed_superseded_sources=ctx.precompute.superseded_sources,
         )
         jobs.append(_ExportJob("fhir", out_path, scoring.fhir_overlay_export_sql(ctx.db_schema, part_cfg)))
@@ -456,6 +523,7 @@ def _build_sharded_jobs(
     ranges_by_stream: dict[str, list[tuple[int | None, int | None]]],
     *,
     alias_parallel_workers: int | None = None,
+    fhir_predicates: Sequence[str] | None = None,
 ) -> tuple[list[_ExportJob], CorroborationExportManifest]:
     """Assemble per-stream COPY export jobs and their corresponding manifest paths."""
     aliases_path = ctx.temp_dir / "aliases.tsv"
@@ -471,7 +539,9 @@ def _build_sharded_jobs(
         _ExportJob("aliases", aliases_path, ctx.config.alias_query, parallel_workers=resolved_alias_workers)
     ]
     stage_paths = _append_stage_export_jobs(ctx, ranges_by_stream["stage"], jobs)
-    fhir_sources_path, fhir_paths = _append_fhir_export_jobs(ctx, ranges_by_stream["fhir"], jobs)
+    fhir_sources_path, fhir_paths = _append_fhir_export_jobs(
+        ctx, ranges_by_stream["fhir"], jobs, fhir_predicates=fhir_predicates
+    )
     issuer_parents_path, mrf_paths = _append_mrf_export_jobs(ctx, ranges_by_stream["mrf"], jobs)
     hospitals_path: Path | None = None
     if ctx.config.has_hospital:
@@ -579,6 +649,44 @@ async def _compute_export_shard_ranges(
     return ranges_by_stream
 
 
+async def _run_parallel_export_jobs(
+    database: Any,
+    coord_conn: Any,
+    job_ctx: _ShardedJobContext,
+    *,
+    min_pages: int,
+    worker_budget: int,
+    alias_parallel_workers: int,
+) -> CorroborationExportManifest:
+    """Export snapshot-synchronized sharded streams across bounded worker connections."""
+    snapshot_id = str(await coord_conn.fetchval("SELECT pg_export_snapshot()") or "")
+    if not _SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+        raise RuntimeError(f"Invalid PostgreSQL exported snapshot identifier: {snapshot_id!r}")
+    ranges_by_stream = await _compute_export_shard_ranges(
+        coord_conn,
+        job_ctx.db_schema,
+        job_ctx.stage_table,
+        job_ctx.config,
+        min_pages=min_pages,
+        worker_budget=worker_budget,
+    )
+    fhir_predicates: list[str] | None = None
+    if job_ctx.config.has_overlay:
+        fhir_predicates = (
+            await _partition_leaf_export_predicates(
+                coord_conn, job_ctx.db_schema, job_ctx.config.overlay_table, min(4, worker_budget)
+            )
+            or None
+        )
+    jobs, manifest = _build_sharded_jobs(
+        job_ctx, ranges_by_stream, alias_parallel_workers=alias_parallel_workers, fhir_predicates=fhir_predicates
+    )
+    semaphore = asyncio.Semaphore(worker_budget)
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(_run_snapshot_export_worker(database, semaphore, snapshot_id, job)) for job in jobs]
+    return _finalize_manifest_counts(manifest, [task.result() for task in tasks])
+
+
 async def export_corroboration_inputs_fast(
     database: Any,
     db_schema: str,
@@ -620,22 +728,14 @@ async def export_corroboration_inputs_fast(
                 jobs, manifest = _build_sharded_jobs(job_ctx, default_ranges_by_stream)
                 counts = [await _run_export_job(coord_conn, job) for job in jobs]
                 return _finalize_manifest_counts(manifest, counts)
-            snapshot_id = str(await coord_conn.fetchval("SELECT pg_export_snapshot()") or "")
-            if not _SNAPSHOT_ID_RE.fullmatch(snapshot_id):
-                raise RuntimeError(f"Invalid PostgreSQL exported snapshot identifier: {snapshot_id!r}")
-            ranges_by_stream = await _compute_export_shard_ranges(
-                coord_conn, db_schema, stage_table, config, min_pages=min_pages, worker_budget=worker_budget
+            return await _run_parallel_export_jobs(
+                database,
+                coord_conn,
+                job_ctx,
+                min_pages=min_pages,
+                worker_budget=worker_budget,
+                alias_parallel_workers=alias_parallel_workers,
             )
-            jobs, manifest = _build_sharded_jobs(
-                job_ctx, ranges_by_stream, alias_parallel_workers=alias_parallel_workers
-            )
-            semaphore = asyncio.Semaphore(worker_budget)
-            async with asyncio.TaskGroup() as group:
-                tasks = [
-                    group.create_task(_run_snapshot_export_worker(database, semaphore, snapshot_id, job))
-                    for job in jobs
-                ]
-            return _finalize_manifest_counts(manifest, [task.result() for task in tasks])
 
 
 async def _stage_rewrite_columns(raw_conn: Any, db_schema: str, stage_table: str) -> tuple[str, ...] | None:

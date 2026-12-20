@@ -549,6 +549,7 @@ class _OverlaySwapContext:
     baseline: overlay_verify.OverlayIntegrityBaseline
     strict_content: bool
     run_id: str | None
+    run_sample_check: bool = False
 
 
 async def _recover_after_swap_failure(
@@ -556,6 +557,9 @@ async def _recover_after_swap_failure(
     swap_ctx: _OverlaySwapContext,
     rollback_relation: str,
     incumbent_alias_generation: int | None,
+    *,
+    expected_publication_revision: tuple[int, str] | None = None,
+    require_revision: bool = False,
 ) -> None:
     """Restore the incumbent if cutover committed, or drop the unpromoted stage otherwise."""
     if await fhir._is_table_present(swap_ctx.schema, rollback_relation):
@@ -564,6 +568,8 @@ async def _recover_after_swap_failure(
             swap_ctx.schema,
             rollback_relation,
             restore_alias_generation=incumbent_alias_generation,
+            expected_publication_revision=expected_publication_revision,
+            require_revision=require_revision,
         )
     else:
         await fhir._drop_address_overlay_stage_best_effort(swap_ctx.stage_ref)
@@ -574,10 +580,17 @@ async def _drop_rollback_best_effort(
     rollback_relation: str,
     rollback_ref: str,
 ) -> tuple[float, dict[str, Any]]:
-    """Drop the retained rollback table after verified live promotion without failing publication."""
+    """Drop the retained rollback table after verified live promotion without blocking readers."""
+    from process import provider_directory_address_overlay_schema as overlay_schema
+
     cleanup_started = time.monotonic()
     try:
-        await fhir.db.status(f"DROP TABLE IF EXISTS {rollback_ref};")
+        if overlay_schema._has_transactional_alter_support(fhir.db):
+            async with fhir.db.transaction():
+                await fhir.db.status("SET LOCAL lock_timeout = '250ms';")
+                await fhir.db.status(f"DROP TABLE IF EXISTS {rollback_ref};")
+        else:
+            await fhir.db.status(f"DROP TABLE IF EXISTS {rollback_ref};")
     except Exception as exc:
         LOGGER.warning(
             "Verified address overlay promotion succeeded, but dropping rollback table %s failed: %s",
@@ -594,22 +607,26 @@ async def _drop_rollback_best_effort(
 async def _swap_and_verify_overlay_stage(
     fhir: Any,
     swap_ctx: _OverlaySwapContext,
+    *,
+    retain_rollback: bool = False,
 ) -> tuple[dict[str, Any], dict[str, float]]:
-    """Atomically swap retaining a rollback copy, verify live parity, then drop rollback."""
+    """Atomically swap retaining a rollback copy, verify live parity, then optionally drop rollback."""
+    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+
     owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or swap_ctx.run_id
     rollback_relation = _overlay_rollback_table_name(fhir, owner_run_id)
     rollback_ref = fhir._qt(swap_ctx.schema, rollback_relation)
     incumbent_alias_generation = await overlay_verify.capture_incumbent_alias_generation(fhir, swap_ctx.schema)
     fenced_with_rollback = replace(swap_ctx.build_fence, rollback_relation=rollback_relation)
+    require_revision = overlay_alias_fast._uses_real_database(fhir)
+    captured_revisions: list[tuple[int, str]] = []
     cutover_started = time.monotonic()
     try:
-        await fhir._swap_address_overlay_stage(
-            swap_ctx.schema,
-            swap_ctx.stage_table,
-            swap_ctx.stage_ref,
-            swap_ctx.target_ref,
-            fenced_with_rollback,
-        )
+        with overlay_cutover.capture_overlay_promotion_revisions() as captured_revisions:
+            await fhir._swap_address_overlay_stage(
+                swap_ctx.schema, swap_ctx.stage_table, swap_ctx.stage_ref, swap_ctx.target_ref, fenced_with_rollback
+            )
         cutover_seconds = round(time.monotonic() - cutover_started, 3)
         verify_started = time.monotonic()
         post_swap_report = await overlay_verify.verify_post_swap_against_rollback(
@@ -619,15 +636,27 @@ async def _swap_and_verify_overlay_stage(
             rollback_relation,
             swap_ctx.baseline,
             strict_content=swap_ctx.strict_content,
-            run_sample_check=not swap_ctx.strict_content,
+            run_sample_check=swap_ctx.run_sample_check or not swap_ctx.strict_content,
         )
     except BaseException:
+        expected_revision = captured_revisions[-1] if captured_revisions else None
         await overlay_verify.drain_overlay_cleanup(
-            _recover_after_swap_failure(fhir, swap_ctx, rollback_relation, incumbent_alias_generation)
+            _recover_after_swap_failure(
+                fhir,
+                swap_ctx,
+                rollback_relation,
+                incumbent_alias_generation,
+                expected_publication_revision=expected_revision,
+                require_revision=require_revision,
+            )
         )
         raise
     post_swap_seconds = round(time.monotonic() - verify_started, 3)
-    cleanup_seconds, cleanup_note_by_key = await _drop_rollback_best_effort(fhir, rollback_relation, rollback_ref)
+    if retain_rollback:
+        cleanup_seconds = 0.0
+        cleanup_note_by_key: dict[str, Any] = {"retained_rollback_relation": rollback_relation}
+    else:
+        cleanup_seconds, cleanup_note_by_key = await _drop_rollback_best_effort(fhir, rollback_relation, rollback_ref)
     final_report_by_key = {**post_swap_report, **cleanup_note_by_key} if cleanup_note_by_key else post_swap_report
     return final_report_by_key, {
         "cutover_seconds": cutover_seconds,
@@ -709,34 +738,41 @@ async def _build_rekey_stage_rows(
     cancel_check: Any,
 ) -> tuple[int, float, str, int, dict[str, Any], dict[str, Any], dict[str, Any]]:
     started = time.monotonic()
-    async with (
-        overlay_batch.archive_scope(fhir, schema),
-        _rekey_batch_scope(fhir, schema, run_id, target_ref, cancel_check) as relation,
-    ):
-        if cancel_check is not None:
-            await cancel_check()
-        create_sql = rekey_stage_create_sql(
-            fhir,
-            schema,
-            stage_ref,
-            target_ref,
-            batch_relation=relation,
-            archive_refs=overlay_batch._ARCHIVE.get(),
-            has_existing_members=has_existing_members,
-        )
-        rekeyed_rows = await _create_rekey_stage_ctas(fhir, stage_ref, create_sql)
-        rekey_seconds = round(time.monotonic() - started, 3)
-        materializer = "rust" if relation is not None else "sql"
-        await fhir.overlay_keys.report_step(
-            f"rekeyed overlay seconds={rekey_seconds:.0f} materializer={materializer} "
-            f"existing_members={int(has_existing_members)}"
-        )
-        if cancel_check is not None:
-            await cancel_check()
-        countries_normalized = await fhir._normalize_address_overlay_stage_countries(stage_ref)
-        alias_metrics = await fhir._materialize_address_overlay_aliases(schema, stage_ref)
-        archive_missing = await overlay_archive.archive_missing(fhir, schema, stage_ref)
-        hydrate_metrics = await fhir._hydrate_address_overlay_stage_from_archive(schema, stage_ref, source_ids=None)
+    is_ctas_created = False
+    try:
+        async with (
+            overlay_batch.archive_scope(fhir, schema),
+            _rekey_batch_scope(fhir, schema, run_id, target_ref, cancel_check) as relation,
+        ):
+            if cancel_check is not None:
+                await cancel_check()
+            create_sql = rekey_stage_create_sql(
+                fhir,
+                schema,
+                stage_ref,
+                target_ref,
+                batch_relation=relation,
+                archive_refs=overlay_batch._ARCHIVE.get(),
+                has_existing_members=has_existing_members,
+            )
+            rekeyed_rows = await _create_rekey_stage_ctas(fhir, stage_ref, create_sql)
+            is_ctas_created = True
+            rekey_seconds = round(time.monotonic() - started, 3)
+            materializer = "rust" if relation is not None else "sql"
+            await fhir.overlay_keys.report_step(
+                f"rekeyed overlay seconds={rekey_seconds:.0f} materializer={materializer} "
+                f"existing_members={int(has_existing_members)}"
+            )
+            if cancel_check is not None:
+                await cancel_check()
+            countries_normalized = await fhir._normalize_address_overlay_stage_countries(stage_ref)
+            alias_metrics = await fhir._materialize_address_overlay_aliases(schema, stage_ref)
+            archive_missing = await overlay_archive.archive_missing(fhir, schema, stage_ref)
+            hydrate_metrics = await fhir._hydrate_address_overlay_stage_from_archive(schema, stage_ref, source_ids=None)
+    except BaseException:
+        if is_ctas_created:
+            await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
+        raise
     return (
         rekeyed_rows,
         rekey_seconds,
@@ -777,18 +813,22 @@ async def _populate_rekey_stage(
         run_id=run_id,
         cancel_check=cancel_check,
     )
-    if cancel_check is not None:
-        await cancel_check()
-    await overlay_verify.preserve_overlay_stage_grants(
-        fhir, schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, stage_table
-    )
-    stage_counts, verification = await _verify_rekey_stage_before_index(fhir, stage_ref, baseline)
-    await fhir.overlay_keys.report_step(
-        f"verified overlay rows={stage_counts.stage_rows} collapsed_groups={stage_counts.collapsed_groups} "
-        f"expanded_member_rows={stage_counts.expanded_member_rows}"
-    )
-    await fhir._create_address_overlay_stage_indexes(schema, stage_table)
-    await fhir.db.status(f"ANALYZE {stage_ref};")
+    try:
+        if cancel_check is not None:
+            await cancel_check()
+        await overlay_verify.preserve_overlay_stage_grants(
+            fhir, schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, stage_table
+        )
+        stage_counts, verification = await _verify_rekey_stage_before_index(fhir, stage_ref, baseline)
+        await fhir.overlay_keys.report_step(
+            f"verified overlay rows={stage_counts.stage_rows} collapsed_groups={stage_counts.collapsed_groups} "
+            f"expanded_member_rows={stage_counts.expanded_member_rows}"
+        )
+        await fhir._create_address_overlay_stage_indexes(schema, stage_table)
+        await fhir.db.status(f"ANALYZE {stage_ref};")
+    except BaseException:
+        await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
+        raise
     metrics_by_name = _rekey_stage_metrics_by_name(
         stage_counts=stage_counts,
         rekeyed_rows=rekeyed_rows or stage_counts.stage_rows,
@@ -861,6 +901,67 @@ async def _index_and_verify_compact_sample(
     return index_seconds, analyze_seconds, round(time.monotonic() - sample_started, 3), sample_check_by_key
 
 
+@dataclass(frozen=True)
+class _CompactStageVerifyContext:
+    schema: str
+    stage_table: str
+    stage_ref: str
+    target_ref: str
+    baseline: overlay_verify.OverlayIntegrityBaseline
+    compacted_rows: int
+    ctas_seconds: float
+    alias_generation: int
+    cancel_check: Any
+
+
+async def _verify_and_index_compact_stage(
+    fhir: Any,
+    verify_ctx: _CompactStageVerifyContext,
+) -> tuple[dict[str, Any], dict[str, float]]:
+    await overlay_verify.preserve_overlay_stage_grants(
+        fhir, verify_ctx.schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, verify_ctx.stage_table
+    )
+    await fhir.overlay_keys.report_step(
+        f"compacted overlay ctas seconds={verify_ctx.ctas_seconds:.0f} rows={verify_ctx.compacted_rows} "
+        f"existing_members={int(verify_ctx.baseline.has_existing_members)}"
+    )
+    if verify_ctx.cancel_check is not None:
+        await verify_ctx.cancel_check()
+    verify_started = time.monotonic()
+    candidate, verification = await overlay_verify.verify_overlay_stage_lossless(
+        fhir, verify_ctx.stage_ref, verify_ctx.baseline, strict_content=True
+    )
+    verify_seconds = round(time.monotonic() - verify_started, 3)
+    await fhir.overlay_keys.report_step(
+        f"verified compact stage seconds={verify_seconds:.0f} rows={candidate.row_count} "
+        f"collapsed_groups={candidate.collapsed_groups} expanded_member_rows={candidate.expanded_member_count}"
+    )
+    if verify_ctx.cancel_check is not None:
+        await verify_ctx.cancel_check()
+    index_seconds, analyze_seconds, sample_seconds, sample_check_by_key = await _index_and_verify_compact_sample(
+        fhir,
+        verify_ctx.schema,
+        verify_ctx.stage_table,
+        verify_ctx.stage_ref,
+        verify_ctx.target_ref,
+        has_existing_members=verify_ctx.baseline.has_existing_members,
+    )
+    stage_metric_by_name = _compact_stage_metric_by_name(
+        candidate=candidate,
+        compacted_rows=verify_ctx.compacted_rows,
+        ctas_seconds=verify_ctx.ctas_seconds,
+        alias_generation=verify_ctx.alias_generation,
+        verification={**verification, "pre_cutover_sample_check": sample_check_by_key},
+    )
+    return stage_metric_by_name, {
+        "ctas_seconds": verify_ctx.ctas_seconds,
+        "verify_stage_seconds": verify_seconds,
+        "index_seconds": index_seconds,
+        "analyze_seconds": analyze_seconds,
+        "sample_verify_seconds": sample_seconds,
+    }
+
+
 async def _populate_compact_stage(
     fhir: Any,
     schema: str,
@@ -878,49 +979,22 @@ async def _populate_compact_stage(
         fhir, stage_ref, target_ref, has_existing_members=baseline.has_existing_members
     )
     compacted_rows = await _create_rekey_stage_ctas(fhir, stage_ref, create_sql)
-    ctas_seconds = round(time.monotonic() - ctas_started, 3)
-    await overlay_verify.preserve_overlay_stage_grants(
-        fhir, schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, stage_table
-    )
-    await fhir.overlay_keys.report_step(
-        f"compacted overlay ctas seconds={ctas_seconds:.0f} rows={compacted_rows} "
-        f"existing_members={int(baseline.has_existing_members)}"
-    )
-    if cancel_check is not None:
-        await cancel_check()
-    verify_started = time.monotonic()
-    candidate, verification = await overlay_verify.verify_overlay_stage_lossless(
-        fhir, stage_ref, baseline, strict_content=True
-    )
-    verify_seconds = round(time.monotonic() - verify_started, 3)
-    await fhir.overlay_keys.report_step(
-        f"verified compact stage seconds={verify_seconds:.0f} rows={candidate.row_count} "
-        f"collapsed_groups={candidate.collapsed_groups} expanded_member_rows={candidate.expanded_member_count}"
-    )
-    if cancel_check is not None:
-        await cancel_check()
-    index_seconds, analyze_seconds, sample_seconds, sample_check_by_key = await _index_and_verify_compact_sample(
-        fhir,
-        schema,
-        stage_table,
-        stage_ref,
-        target_ref,
-        has_existing_members=baseline.has_existing_members,
-    )
-    stage_metric_by_name = _compact_stage_metric_by_name(
-        candidate=candidate,
-        compacted_rows=compacted_rows,
-        ctas_seconds=ctas_seconds,
-        alias_generation=alias_generation,
-        verification={**verification, "pre_cutover_sample_check": sample_check_by_key},
-    )
-    return stage_metric_by_name, {
-        "ctas_seconds": ctas_seconds,
-        "verify_stage_seconds": verify_seconds,
-        "index_seconds": index_seconds,
-        "analyze_seconds": analyze_seconds,
-        "sample_verify_seconds": sample_seconds,
-    }
+    try:
+        verify_ctx = _CompactStageVerifyContext(
+            schema,
+            stage_table,
+            stage_ref,
+            target_ref,
+            baseline,
+            compacted_rows,
+            round(time.monotonic() - ctas_started, 3),
+            alias_generation,
+            cancel_check,
+        )
+        return await _verify_and_index_compact_stage(fhir, verify_ctx)
+    except BaseException:
+        await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
+        raise
 
 
 def _assemble_overlay_publish_metrics(
@@ -975,6 +1049,111 @@ async def _prepare_compact_baseline(
     return alias_generation, baseline, incumbent_storage, baseline_seconds
 
 
+async def _maybe_partition_heap_stage(
+    fhir: Any,
+    schema: str,
+    stage_table: str,
+    stage_ref: str,
+    *,
+    owner_run_id: str | None,
+    max_workers: int = 2,
+) -> tuple[str, str]:
+    """Convert a completed heap stage to a full partitioned stage when live overlay is partitioned."""
+    target_kind = await fhir._provider_directory_relation_attribute(
+        schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, "relkind"
+    )
+    if target_kind != "p":
+        return stage_table, stage_ref
+    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
+
+    part_table = fhir._address_overlay_stage_table_name(owner_run_id)
+    part_ref = fhir._qt(schema, part_table)
+    is_part_created = False
+    try:
+        await overlay_partitioning.build_full_partitioned_overlay_stage(
+            fhir,
+            schema,
+            stage_ref,
+            stage_table=part_table,
+            options=overlay_partitioning.FullPartitionStageOptions(
+                max_workers=max_workers, unlogged_load=True, owner_run_id=owner_run_id
+            ),
+        )
+        is_part_created = True
+        await overlay_verify.preserve_overlay_stage_grants(
+            fhir, schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, part_table
+        )
+        await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(fhir, stage_ref)
+    except BaseException:
+        if is_part_created:
+            await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(fhir, part_ref)
+        raise
+    return part_table, part_ref
+
+
+@dataclass(frozen=True)
+class _CompactOverlayContext:
+    schema: str
+    target_ref: str
+    build_fence: Any
+    alias_generation: int
+    baseline: overlay_verify.OverlayIntegrityBaseline
+    incumbent_storage: dict[str, int]
+    baseline_seconds: float
+    total_started: float
+    run_id: str | None
+    cancel_check: Any
+
+
+async def _run_compact_stage_and_swap(fhir: Any, ctx: _CompactOverlayContext) -> dict[str, Any]:
+    """Build, optionally partition, swap, and assemble metrics for compaction."""
+    owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or ctx.run_id
+    stage_table = fhir._address_overlay_stage_table_name(owner_run_id)
+    stage_ref = fhir._qt(ctx.schema, stage_table)
+    orphan_cleanup = await fhir._cleanup_orphan_address_overlay_stages(ctx.schema, current_stage_table=stage_table)
+    is_stage_created = False
+    try:
+        stage_metrics, build_timings = await _populate_compact_stage(
+            fhir,
+            ctx.schema,
+            stage_table,
+            stage_ref,
+            ctx.target_ref,
+            baseline=ctx.baseline,
+            alias_generation=ctx.alias_generation,
+            cancel_check=ctx.cancel_check,
+        )
+        is_stage_created = True
+        stage_table, stage_ref = await _maybe_partition_heap_stage(
+            fhir, ctx.schema, stage_table, stage_ref, owner_run_id=owner_run_id
+        )
+        stage_storage = await overlay_verify.relation_storage_bytes(fhir, stage_ref)
+        stage_metrics["orphan_stage_cleanup"] = orphan_cleanup
+        swap_ctx = _OverlaySwapContext(
+            ctx.schema, stage_table, stage_ref, ctx.target_ref, ctx.build_fence, ctx.baseline, True, ctx.run_id
+        )
+        post_swap_report, swap_timings = await _swap_and_verify_overlay_stage(fhir, swap_ctx)
+        return _assemble_overlay_publish_metrics(
+            fhir,
+            operation=OVERLAY_COMPACT_TARGET,
+            target_ref=ctx.target_ref,
+            stage_metric_by_name=stage_metrics,
+            post_swap_report=post_swap_report,
+            phase_second_by_name={
+                "baseline_seconds": ctx.baseline_seconds,
+                **build_timings,
+                **swap_timings,
+                "total_seconds": round(time.monotonic() - ctx.total_started, 3),
+            },
+            extra_by_name={"storage_bytes": {"incumbent": ctx.incumbent_storage, "compacted": stage_storage}},
+        )
+    except BaseException:
+        if is_stage_created:
+            await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
+        raise
+
+
 async def compact_provider_directory_address_overlay(
     fhir: Any,
     db_schema: str | None = None,
@@ -995,45 +1174,21 @@ async def compact_provider_directory_address_overlay(
         alias_generation, baseline, incumbent_storage, baseline_seconds = await _prepare_compact_baseline(
             fhir, schema, target_ref
         )
-        build_fence = replace(build_fence, alias_generation=alias_generation)
-        owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or run_id
-        stage_table = fhir._address_overlay_stage_table_name(owner_run_id)
-        stage_ref = fhir._qt(schema, stage_table)
-        orphan_cleanup = await fhir._cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
-        try:
-            stage_metric_by_name, build_timing_by_phase = await _populate_compact_stage(
-                fhir,
-                schema,
-                stage_table,
-                stage_ref,
-                target_ref,
-                baseline=baseline,
-                alias_generation=alias_generation,
-                cancel_check=cancel_check,
-            )
-            stage_storage = await overlay_verify.relation_storage_bytes(fhir, stage_ref)
-            stage_metric_by_name["orphan_stage_cleanup"] = orphan_cleanup
-            swap_ctx = _OverlaySwapContext(
-                schema, stage_table, stage_ref, target_ref, build_fence, baseline, True, run_id
-            )
-            post_swap_report, swap_timing_by_phase = await _swap_and_verify_overlay_stage(fhir, swap_ctx)
-            return _assemble_overlay_publish_metrics(
-                fhir,
-                operation=OVERLAY_COMPACT_TARGET,
+        return await _run_compact_stage_and_swap(
+            fhir,
+            _CompactOverlayContext(
+                schema=schema,
                 target_ref=target_ref,
-                stage_metric_by_name=stage_metric_by_name,
-                post_swap_report=post_swap_report,
-                phase_second_by_name={
-                    "baseline_seconds": baseline_seconds,
-                    **build_timing_by_phase,
-                    **swap_timing_by_phase,
-                    "total_seconds": round(time.monotonic() - total_started, 3),
-                },
-                extra_by_name={"storage_bytes": {"incumbent": incumbent_storage, "compacted": stage_storage}},
-            )
-        except BaseException:
-            await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
-            raise
+                build_fence=replace(build_fence, alias_generation=alias_generation),
+                alias_generation=alias_generation,
+                baseline=baseline,
+                incumbent_storage=incumbent_storage,
+                baseline_seconds=baseline_seconds,
+                total_started=total_started,
+                run_id=run_id,
+                cancel_check=cancel_check,
+            ),
+        )
 
 
 async def _promote_rekey_stage(
@@ -1046,6 +1201,55 @@ async def _promote_rekey_stage(
         swap_ctx.schema, swap_ctx.stage_table, swap_ctx.stage_ref, swap_ctx.target_ref, swap_ctx.build_fence
     )
     return {"skipped": True, "reason": "null_incumbent_address_keys_present"}, {}
+
+
+async def _run_rekey_stage_and_swap(
+    fhir: Any,
+    schema: str,
+    target_ref: str,
+    build_fence: Any,
+    *,
+    owner_run_id: str | None,
+    run_id: str | None,
+    total_started: float,
+    cancel_check: Any,
+) -> dict[str, Any]:
+    stage_table = fhir._address_overlay_stage_table_name(owner_run_id)
+    stage_ref = fhir._qt(schema, stage_table)
+    orphan_cleanup = await fhir._cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
+    baseline = await overlay_verify.capture_overlay_integrity_baseline(fhir, target_ref)
+    is_stage_created = False
+    try:
+        stage_metric_by_name, materializer = await _populate_rekey_stage(
+            fhir,
+            schema,
+            stage_table,
+            stage_ref,
+            target_ref,
+            baseline=baseline,
+            run_id=run_id,
+            cancel_check=cancel_check,
+        )
+        is_stage_created = True
+        stage_table, stage_ref = await _maybe_partition_heap_stage(
+            fhir, schema, stage_table, stage_ref, owner_run_id=owner_run_id
+        )
+        stage_metric_by_name["orphan_stage_cleanup"] = orphan_cleanup
+        swap_ctx = _OverlaySwapContext(schema, stage_table, stage_ref, target_ref, build_fence, baseline, False, run_id)
+        post_swap_report, swap_timing_by_phase = await _promote_rekey_stage(fhir, swap_ctx)
+        return _assemble_overlay_publish_metrics(
+            fhir,
+            operation=OVERLAY_REKEY_TARGET,
+            target_ref=target_ref,
+            stage_metric_by_name=stage_metric_by_name,
+            post_swap_report=post_swap_report,
+            phase_second_by_name={**swap_timing_by_phase, "total_seconds": round(time.monotonic() - total_started, 3)},
+            extra_by_name={"rekey_materializer": materializer},
+        )
+    except BaseException:
+        if is_stage_created:
+            await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
+        raise
 
 
 async def rekey_provider_directory_address_overlay(
@@ -1069,41 +1273,235 @@ async def rekey_provider_directory_address_overlay(
     ) as build_fence:
         build_fence = replace(build_fence, alias_generation=await fhir._address_alias_generation(schema))
         owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or run_id
+        return await _run_rekey_stage_and_swap(
+            fhir,
+            schema,
+            target_ref,
+            build_fence,
+            owner_run_id=owner_run_id,
+            run_id=run_id,
+            total_started=total_started,
+            cancel_check=cancel_check,
+        )
+
+
+async def _fetch_source_member_counts(fhir: Any, relation_ref: str) -> dict[str, tuple[int, int]]:
+    """Fetch (row_count, expanded_member_count) per source_id."""
+    query_rows = await fhir.db.all(
+        f"SELECT source_id, count(*)::bigint, "
+        f"COALESCE(sum(COALESCE(cardinality({OVERLAY_MEMBER_COLUMN}), 1)), 0)::bigint "
+        f"FROM {relation_ref} GROUP BY source_id ORDER BY source_id;"
+    )
+    return {str(entry[0]): (int(entry[1]), int(entry[2])) for entry in query_rows}
+
+
+async def _assert_partition_migration_parity(fhir: Any, source_ref: str, candidate_ref: str) -> dict[str, Any]:
+    """Prove exact per-source/total/member counts and zero duplicates before migration cutover."""
+    incumbent_counts = await _fetch_source_member_counts(fhir, source_ref)
+    candidate_counts = await _fetch_source_member_counts(fhir, candidate_ref)
+    if incumbent_counts != candidate_counts:
+        raise RuntimeError("address_overlay_partition_source_counts_mismatch")
+    duplicate_row = await fhir.db.first(
+        f"SELECT source_record_id FROM {candidate_ref} GROUP BY source_record_id HAVING count(*) > 1 LIMIT 1;"
+    )
+    if duplicate_row is not None:
+        raise RuntimeError(f"address_overlay_partition_duplicate_source_record_id:{duplicate_row[0]}")
+    return {
+        "sources": len(candidate_counts),
+        "rows": sum(pair[0] for pair in candidate_counts.values()),
+        "expanded_members": sum(pair[1] for pair in candidate_counts.values()),
+    }
+
+
+@dataclass(frozen=True)
+class _PartitionMigrationContext:
+    schema: str
+    target_table: str
+    target_ref: str
+    stage_table: str
+    stage_ref: str
+    build_fence: Any
+    alias_generation: int
+    baseline: overlay_verify.OverlayIntegrityBaseline
+    incumbent_storage: dict[str, int]
+    baseline_seconds: float
+    total_started: float
+    orphan_cleanup: dict[str, int]
+    retain_rollback: bool
+    max_workers: int
+    run_id: str | None
+
+
+async def _validate_partition_migration_stage(
+    fhir: Any,
+    context: _PartitionMigrationContext,
+) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+    """Verify grammar, canonical indexes, source parity, losslessness, and grants before cutover."""
+    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+
+    await overlay_partitioning.assert_stage_source_record_id_grammar(fhir, context.stage_ref)
+    if not await overlay_partitioning.has_exact_partitioned_overlay_indexes(fhir, context.stage_ref):
+        raise RuntimeError(f"address_overlay_partition_indexes_invalid:{context.stage_ref}")
+    parity_summary = await _assert_partition_migration_parity(fhir, context.target_ref, context.stage_ref)
+    candidate, verification = await overlay_verify.verify_overlay_stage_lossless(
+        fhir, context.stage_ref, context.baseline, strict_content=True
+    )
+    await overlay_verify.preserve_overlay_stage_grants(fhir, context.schema, context.target_table, context.stage_table)
+    return candidate, verification, parity_summary
+
+
+@dataclass(frozen=True)
+class _PartitionMigrationReport:
+    candidate: Any
+    verification: dict[str, Any]
+    parity_summary: dict[str, Any]
+    build_seconds: float
+    stage_storage: dict[str, int]
+    post_swap_report: dict[str, Any]
+    swap_timings: dict[str, float]
+    partition_count: int
+
+
+def _partition_migration_metrics(
+    fhir: Any,
+    context: _PartitionMigrationContext,
+    report: _PartitionMigrationReport,
+) -> dict[str, Any]:
+    stage_metrics = _compact_stage_metric_by_name(
+        candidate=report.candidate,
+        compacted_rows=report.candidate.row_count,
+        ctas_seconds=report.build_seconds,
+        alias_generation=context.alias_generation,
+        verification={**report.verification, "partition_parity": report.parity_summary},
+    )
+    stage_metrics["orphan_stage_cleanup"] = context.orphan_cleanup
+    return _assemble_overlay_publish_metrics(
+        fhir,
+        operation="address_overlay_partition_migration",
+        target_ref=context.target_ref,
+        stage_metric_by_name=stage_metrics,
+        post_swap_report=report.post_swap_report,
+        phase_second_by_name={
+            "baseline_seconds": context.baseline_seconds,
+            "build_partitioned_seconds": report.build_seconds,
+            **report.swap_timings,
+            "total_seconds": round(time.monotonic() - context.total_started, 3),
+        },
+        extra_by_name={
+            "partition_count": report.partition_count,
+            "storage_bytes": {"incumbent": context.incumbent_storage, "partitioned": report.stage_storage},
+        },
+    )
+
+
+async def _execute_partition_migration(
+    fhir: Any,
+    context: _PartitionMigrationContext,
+    cancel_check: Any,
+) -> dict[str, Any]:
+    """Build, validate, promote, and report metrics for heap-to-partitioned migration."""
+    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+
+    build_started = time.monotonic()
+    is_stage_created = False
+    try:
+        if cancel_check is not None:
+            await cancel_check()
+        partition_specs = await overlay_partitioning.build_full_partitioned_overlay_stage(
+            fhir,
+            context.schema,
+            context.target_ref,
+            stage_table=context.stage_table,
+            options=overlay_partitioning.FullPartitionStageOptions(
+                max_workers=context.max_workers, unlogged_load=True, owner_run_id=context.run_id
+            ),
+        )
+        is_stage_created = True
+        candidate, verification, parity_summary = await _validate_partition_migration_stage(fhir, context)
+        build_seconds = round(time.monotonic() - build_started, 3)
+        stage_storage = await overlay_verify.relation_storage_bytes(fhir, context.stage_ref)
+        if cancel_check is not None:
+            await cancel_check()
+        swap_ctx = _OverlaySwapContext(
+            context.schema,
+            context.stage_table,
+            context.stage_ref,
+            context.target_ref,
+            context.build_fence,
+            context.baseline,
+            True,
+            context.run_id,
+            run_sample_check=True,
+        )
+        post_swap_report, swap_timings = await _swap_and_verify_overlay_stage(
+            fhir, swap_ctx, retain_rollback=context.retain_rollback
+        )
+        await overlay_partitioning.reset_partition_leaves_autovacuum(
+            fhir, context.schema, [spec.leaf_name for spec in partition_specs]
+        )
+        report = _PartitionMigrationReport(
+            candidate,
+            verification,
+            parity_summary,
+            build_seconds,
+            stage_storage,
+            post_swap_report,
+            swap_timings,
+            len(partition_specs),
+        )
+        return _partition_migration_metrics(fhir, context, report)
+    except BaseException:
+        if is_stage_created:
+            await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(context.stage_ref))
+        raise
+
+
+async def partition_provider_directory_address_overlay(
+    fhir: Any,
+    db_schema: str | None = None,
+    *,
+    retain_rollback: bool = True,
+    max_workers: int = 2,
+    run_id: str | None = None,
+    cancel_check: Any = None,
+) -> dict[str, Any]:
+    """Online lossless migration from heap overlay (relkind='r') to LIST (source_id) partitioned root."""
+    total_started = time.monotonic()
+    schema = db_schema if db_schema is not None else fhir._schema()
+    target_table = fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
+    if not await fhir._is_table_present(schema, target_table):
+        return {"skipped": True, "reason": "provider_directory_address_overlay_unavailable"}
+    await fhir._ensure_provider_directory_address_overlay_table(schema)
+    target_ref = fhir._qt(schema, target_table)
+    if await fhir._provider_directory_relation_attribute(schema, target_table, "relkind") == "p":
+        return {"skipped": True, "reason": "already_partitioned", "relation": target_ref}
+    async with fhir._provider_directory_artifact_build_guard(schema, target_table) as build_fence:
+        if await fhir._provider_directory_relation_attribute(schema, target_table, "relkind") == "p":
+            return {"skipped": True, "reason": "already_partitioned", "relation": target_ref}
+        alias_generation, baseline, incumbent_storage, baseline_seconds = await _prepare_compact_baseline(
+            fhir, schema, target_ref
+        )
+        owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or run_id
         stage_table = fhir._address_overlay_stage_table_name(owner_run_id)
-        stage_ref = fhir._qt(schema, stage_table)
         orphan_cleanup = await fhir._cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
-        baseline = await overlay_verify.capture_overlay_integrity_baseline(fhir, target_ref)
-        try:
-            stage_metric_by_name, materializer = await _populate_rekey_stage(
-                fhir,
-                schema,
-                stage_table,
-                stage_ref,
-                target_ref,
-                baseline=baseline,
-                run_id=run_id,
-                cancel_check=cancel_check,
-            )
-            stage_metric_by_name["orphan_stage_cleanup"] = orphan_cleanup
-            swap_ctx = _OverlaySwapContext(
-                schema, stage_table, stage_ref, target_ref, build_fence, baseline, False, run_id
-            )
-            post_swap_report, swap_timing_by_phase = await _promote_rekey_stage(fhir, swap_ctx)
-            return _assemble_overlay_publish_metrics(
-                fhir,
-                operation=OVERLAY_REKEY_TARGET,
-                target_ref=target_ref,
-                stage_metric_by_name=stage_metric_by_name,
-                post_swap_report=post_swap_report,
-                phase_second_by_name={
-                    **swap_timing_by_phase,
-                    "total_seconds": round(time.monotonic() - total_started, 3),
-                },
-                extra_by_name={"rekey_materializer": materializer},
-            )
-        except BaseException:
-            await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
-            raise
+        context = _PartitionMigrationContext(
+            schema=schema,
+            target_table=target_table,
+            target_ref=target_ref,
+            stage_table=stage_table,
+            stage_ref=fhir._qt(schema, stage_table),
+            build_fence=replace(build_fence, alias_generation=alias_generation),
+            alias_generation=alias_generation,
+            baseline=baseline,
+            incumbent_storage=incumbent_storage,
+            baseline_seconds=baseline_seconds,
+            total_started=total_started,
+            orphan_cleanup=orphan_cleanup,
+            retain_rollback=retain_rollback,
+            max_workers=max_workers,
+            run_id=run_id,
+        )
+        return await _execute_partition_migration(fhir, context, cancel_check)
 
 
 async def maybe_rekey(

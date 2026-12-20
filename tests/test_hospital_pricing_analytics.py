@@ -111,7 +111,7 @@ def test_migration_sql_grants_mirroring_and_lock_timeout(monkeypatch):
     assert module.down_revision == "20261217120000_provider_quality_v31_calibration_and_partial_idx"
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert script.get_heads() == ["20261219120000_provider_quality_v50_episodes_and_affiliations"]
+    assert script.get_heads() == ["20261220030000_grant_address_alias_artifact_state_reader"]
 
     executed_statements: list[str] = []
     fake_op = SimpleNamespace(

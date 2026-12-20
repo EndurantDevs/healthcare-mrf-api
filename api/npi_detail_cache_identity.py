@@ -31,7 +31,7 @@ class NpiDetailCacheIdentity:
 
 def directory_overlay_cache_identity(overlay_identity, editions=()):
     """Keep responses from different immutable directory editions distinct."""
-    if not editions:
+    if overlay_identity is None or not editions:
         return overlay_identity
     return (
         overlay_identity

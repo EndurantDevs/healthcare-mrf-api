@@ -60,13 +60,20 @@ def corroboration_member_array_sql(has_member_record_ids: bool = True) -> str:
     return member_array_sql("overlay") if has_member_record_ids else "ARRAY[overlay.source_record_id]"
 
 
-def corroboration_select_sql(directory, db_schema: str | None = None, *, has_member_record_ids: bool = True) -> str:
+def corroboration_select_sql(
+    directory,
+    db_schema: str | None = None,
+    *,
+    has_member_record_ids: bool = True,
+    scoped_sources: bool = False,
+) -> str:
     """Extract the SELECT body from the corroboration view SQL."""
-    sql = (
-        directory.provider_directory_address_corroboration_sql(db_schema)
-        if has_member_record_ids
-        else directory.provider_directory_address_corroboration_sql(db_schema, has_member_record_ids=False)
-    )
+    options_by_name: dict[str, bool] = {}
+    if not has_member_record_ids:
+        options_by_name["has_member_record_ids"] = False
+    if scoped_sources:
+        options_by_name["scoped_sources"] = True
+    sql = directory.provider_directory_address_corroboration_sql(db_schema, **options_by_name)
     marker = " AS\n"
     if marker not in sql:
         raise ValueError("Provider Directory PTG corroboration SQL does not contain view AS marker")
@@ -162,62 +169,13 @@ async def _fetch_overlay_catalog_state(directory, relation_ref: str):
                      FROM pg_catalog.pg_class c
                     WHERE c.oid=to_regclass(:relation) AND c.relkind='p' AND NOT c.relispartition),
                   (SELECT COALESCE(bool_and(pt.level = 1 AND pt.isleaf AND lc.relkind = 'r'
-                                            AND lc.relpersistence = 'p' AND lc.relnamespace = c.relnamespace), false)
+                                            AND lc.relpersistence = 'p' AND lc.relnamespace = c.relnamespace), true)
                      FROM pg_catalog.pg_class c
                      LEFT JOIN pg_catalog.pg_partition_tree(c.oid) pt ON pt.level > 0
                      LEFT JOIN pg_catalog.pg_class lc ON lc.oid = pt.relid
                     WHERE c.oid=to_regclass(:relation) AND c.relkind='p' AND NOT c.relispartition)""",
         relation=relation_ref,
     )
-
-
-async def _has_semantic_partitioned_overlay_indexes(directory, relation_ref: str) -> bool:
-    """Return True when a partitioned overlay has valid/live indexes covering all required key shapes."""
-    index_rows = await directory.db.all(
-        "SELECT i.indisunique, i.indisexclusion, i.indpred IS NULL, i.indexprs IS NULL, "
-        "ARRAY("
-        "  SELECT att.attname::text "
-        "    FROM unnest(i.indkey) WITH ORDINALITY AS key_col(attnum, ordinal) "
-        "    JOIN pg_catalog.pg_attribute AS att "
-        "      ON att.attrelid = i.indrelid AND att.attnum = key_col.attnum "
-        "   WHERE key_col.ordinal <= i.indnkeyatts "
-        "   ORDER BY key_col.ordinal"
-        ") "
-        "FROM pg_catalog.pg_index AS i "
-        "WHERE i.indrelid = to_regclass(:relation) AND i.indisvalid AND i.indisready AND i.indislive",
-        relation=relation_ref,
-    )
-    if not index_rows:
-        return False
-    has_unique = False
-    has_npi = False
-    has_address_key = False
-    has_source_id = False
-    has_phone = False
-    for index_row in index_rows:
-        is_unique, is_exclusion, is_full, is_column, raw_key_cols = index_row
-        key_cols = [str(col) for col in (raw_key_cols or ())]
-        if (
-            is_unique
-            and not is_exclusion
-            and is_full
-            and is_column
-            and (
-                key_cols == ["source_record_id"]
-                or (len(key_cols) == 2 and set(key_cols) == {"source_record_id", "source_id"})
-            )
-        ):
-            has_unique = True
-        if is_full and is_column and key_cols:
-            if key_cols[0] == "npi":
-                has_npi = True
-            if key_cols[0] == "address_key":
-                has_address_key = True
-            if key_cols[0] == "source_id":
-                has_source_id = True
-        if is_column and key_cols and key_cols[0] == "phone_number":
-            has_phone = True
-    return has_unique and has_npi and has_address_key and has_source_id and has_phone
 
 
 async def ensure_address_overlay_table(directory, schema):
@@ -261,14 +219,15 @@ async def ensure_address_overlay_table(directory, schema):
                     f"partitioned {schema}.{table} is missing required columns: {sorted(required - column_names)}"
                 )
             await _apply_compatibility_alter(directory, statement(schema))
+    if is_partitioned:
+        from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+
+        if not await overlay_partitioning.has_exact_partitioned_overlay_indexes(directory, relation_ref):
+            raise RuntimeError(
+                f"partitioned {schema}.{table} is missing required indexes: {sorted(expected_indexes - set(indexes))}"
+            )
+        return
     if not expected_indexes <= set(indexes):
-        if is_partitioned:
-            if not await _has_semantic_partitioned_overlay_indexes(directory, relation_ref):
-                raise RuntimeError(
-                    f"partitioned {schema}.{table} is missing required indexes: "
-                    f"{sorted(expected_indexes - set(indexes))}"
-                )
-            return
         await directory._create_provider_directory_address_overlay_indexes(schema, table, include_premise_index=False)
         refreshed_row = await _fetch_overlay_catalog_state(directory, relation_ref)
         refreshed_indexes = set(refreshed_row[1]) if refreshed_row is not None else set()

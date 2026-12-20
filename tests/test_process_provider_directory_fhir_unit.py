@@ -29488,9 +29488,10 @@ def _assert_overlay_staged_swap_sql(status_calls):
     assert 'FROM "mrf"."address_archive_v2" AS archive' in joined_sql
     assert f'ALTER TABLE "mrf"."{stage_table}" RENAME TO "provider_directory_address_overlay"' in joined_sql
     assert (
-        'ALTER TABLE "mrf"."provider_directory_address_overlay" RENAME TO "provider_directory_address_overlay_old"'
+        'ALTER TABLE "mrf"."provider_directory_address_overlay" RENAME TO "provider_directory_address_overlay_stage_'
         in joined_sql
     )
+    assert 'DROP TABLE IF EXISTS "mrf"."provider_directory_address_overlay_old"' not in joined_sql
     assert (
         f'ALTER INDEX IF EXISTS "mrf"."{stage_source_record_idx}" '
         'RENAME TO "provider_directory_address_overlay_source_record_idx"'

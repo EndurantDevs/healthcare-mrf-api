@@ -38,14 +38,23 @@ async def address_overlay_publication(fhir, schema, *, lock=False):
 
 async def freeze_artifact_stage(fhir, schema, stage_table):
     """Close candidate writes before it can be handed to another build or publisher."""
+    import asyncio
+
     from sqlalchemy import text
 
     from process.entity_address_publication_permissions import make_relation_read_only
 
-    async with fhir.db.transaction() as session:
-        await session.execute(text("SET LOCAL lock_timeout='100ms'"))
-        await session.execute(text(f"LOCK TABLE {fhir._qt(schema, stage_table)} IN SHARE ROW EXCLUSIVE MODE"))
-        await make_relation_read_only(session, schema, stage_table)
+    for attempt in range(3):
+        try:
+            async with fhir.db.transaction() as session:
+                await session.execute(text("SET LOCAL lock_timeout='100ms'"))
+                await session.execute(text(f"LOCK TABLE {fhir._qt(schema, stage_table)} IN SHARE ROW EXCLUSIVE MODE"))
+                await make_relation_read_only(session, schema, stage_table)
+            return
+        except Exception as exc:
+            if attempt >= 2 or not fhir._is_provider_directory_artifact_cutover_retryable(exc):
+                raise
+            await asyncio.sleep(0.05)
 
 
 async def assert_artifact_build_fence(fhir, stage):

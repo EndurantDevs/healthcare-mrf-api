@@ -53,7 +53,11 @@ async def measure_inventory(admission, fhir, schema, names, *, observers=None):
             "COALESCE((SELECT SUM(pg_total_relation_size(pt.relid)) "
             "          FROM pg_catalog.pg_partition_tree(relation.oid) AS pt "
             "          WHERE pt.isleaf), pg_total_relation_size(relation.oid))::bigint AS total_bytes, "
-            "relation.relpersistence::text AS persistence "
+            "CASE WHEN relation.relkind = 'p' AND EXISTS ("
+            "  SELECT 1 FROM pg_catalog.pg_partition_tree(relation.oid) AS pt "
+            "  JOIN pg_catalog.pg_class AS lc ON lc.oid = pt.relid "
+            "  WHERE pt.isleaf AND lc.relpersistence = 'u'"
+            ") THEN 'u' ELSE relation.relpersistence::text END AS persistence "
             "FROM unnest(CAST(:relation_refs AS text[])) AS requested(relation_ref) "
             "JOIN pg_class AS relation ON relation.oid=to_regclass(requested.relation_ref);",
             relation_refs=list(coordinate_by_ref),

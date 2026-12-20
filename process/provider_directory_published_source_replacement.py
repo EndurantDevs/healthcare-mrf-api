@@ -324,7 +324,10 @@ async def require_retained_output(directory, stage):
     if scope is None:
         return
     selected(directory, scope.fence)
-    old = directory._unscoped_qt(stage.schema, stage.target_relation + "_old")
+    retired_name = getattr(stage.build_fence, "rollback_relation", None) or getattr(
+        stage, "retired_overlay_relation", None
+    )
+    old = directory._unscoped_qt(stage.schema, retired_name or (stage.target_relation + "_old"))
     _require(
         directory,
         stage.schema == scope.schema

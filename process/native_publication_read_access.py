@@ -119,14 +119,16 @@ async def _preserve_cross_schema_reads(connection, *, schema, live_table, stage_
     prior = by_identity[schema, live_table]
     if stage["oid"] is None:
         raise RuntimeError("publication_read_access_relations_changed")
+    is_partition_allowed = live_table in _PARTITION_ALLOWED_TARGETS
+    allowed_kinds = ("r", "p") if is_partition_allowed else ("r",)
     for entry in before_relations:
         if entry["oid"] is not None and (
-            entry["relkind"] != "r"
+            entry["relkind"] not in allowed_kinds
             or entry["relpersistence"] != "p"
             or entry["relrowsecurity"]
             or entry["relforcerowsecurity"]
             or entry["relispartition"]
-            or entry["inherited"]
+            or (entry["inherited"] and not (is_partition_allowed and entry["relkind"] == "p"))
         ):
             raise RuntimeError("publication_read_access_custody_changed")
     await connection.execute(f"LOCK TABLE {storage_relation(stage_schema, stage_table)} IN ACCESS SHARE MODE NOWAIT")
@@ -142,12 +144,12 @@ async def _preserve_cross_schema_reads(connection, *, schema, live_table, stage_
         or any(
             entry["oid"] is not None
             and (
-                entry["relkind"] != "r"
+                entry["relkind"] not in allowed_kinds
                 or entry["relpersistence"] != "p"
                 or entry["relrowsecurity"]
                 or entry["relforcerowsecurity"]
                 or entry["relispartition"]
-                or entry["inherited"]
+                or (entry["inherited"] and not (is_partition_allowed and entry["relkind"] == "p"))
             )
             for entry in locked_by_identity.values()
         )
@@ -155,7 +157,10 @@ async def _preserve_cross_schema_reads(connection, *, schema, live_table, stage_
         raise RuntimeError("publication_read_access_relations_changed")
     prior = locked_by_identity[schema, live_table]
     grants = await connection.fetch(_READS_SQL, prior["oid"]) if prior["oid"] is not None else ()
-    await _replay_reads(connection, storage_relation(stage_schema, stage_table), prior["relowner"], grants)
+    stage_ref = storage_relation(stage_schema, stage_table)
+    if locked_by_identity[stage_schema, stage_table]["relkind"] == "p":
+        await _clear_partition_leaf_reads(connection, stage_ref)
+    await _replay_reads(connection, stage_ref, prior["relowner"], grants)
 
 
 async def _clear_read_grants(connection, target):
