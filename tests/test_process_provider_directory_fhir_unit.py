@@ -29174,6 +29174,21 @@ def test_address_overlay_affiliation_keeps_location_lookup_correlated():
     assert "location.status IS NULL OR lower(location.status) <> 'inactive'" in compact_sql
 
 
+def test_affiliation_uses_key_scalar_subquery():
+    sql = importer._address_overlay_component_insert_sql(
+        "mrf",
+        "provider_directory_address_overlay_stage_test",
+        component="organization_affiliation",
+        run_id="run_1",
+        source_ids=["source_a"],
+    )
+    compact_sql = " ".join(sql.split())
+    assert "ELSE (SELECT keyed.address_key FROM" in compact_sql
+    assert "LIMIT 1) END::varchar AS address_key" in compact_sql
+    assert "LEFT JOIN" not in compact_sql.split("AS keyed", 1)[0].rsplit("JOIN", 1)[-1]
+    assert "AS keyed ON" not in compact_sql
+
+
 def test_address_overlay_stage_index_names_are_hash_safe():
     stage_table = importer._address_overlay_stage_table_name("run_1")
     index_name = importer._address_overlay_index_name(stage_table, "source_record_idx")
@@ -29483,7 +29498,7 @@ def _assert_overlay_staged_swap_sql(status_calls):
     assert "WHERE premise_key IS NOT NULL" in joined_sql
     assert 'FROM "mrf"."provider_directory_address_overlay"' in joined_sql
     assert "WHERE NOT (source_id = ANY(CAST(:source_ids AS varchar[])))" in joined_sql
-    assert "PARTITION BY source_record_id" in joined_sql
+    assert "PARTITION BY stage_source.source_record_id" in joined_sql
     assert "duplicate_rank > 1" in joined_sql
     assert 'FROM "mrf"."address_archive_v2" AS archive' in joined_sql
     assert f'ALTER TABLE "mrf"."{stage_table}" RENAME TO "provider_directory_address_overlay"' in joined_sql

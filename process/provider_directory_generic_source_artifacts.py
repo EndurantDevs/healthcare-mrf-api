@@ -497,7 +497,16 @@ async def publish_bundle(directory, fence, request, *, artifact_resource_types, 
             fence, request, artifact_resource_types=artifact_resource_types, resource_fence=resource_fence
         ) as (bundle, metrics):
             recovery.attach_overlay_stage(directory, bundle)
-            promoted = await bundle.promote()
+            import time
+
+            from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+
+            swap_started = time.monotonic()
+            with overlay_partitioning.capture_partition_swap_timings() as swap_timings:
+                promoted = await bundle.promote()
+            overlay_partitioning.record_partition_swap_timings(
+                metrics.get("address_overlay"), swap_timings, swap_started, time.monotonic()
+            )
             selected = current(directory)
             if selected is not None and selected.recovery is not None:
                 metrics["serving_recovery"] = {

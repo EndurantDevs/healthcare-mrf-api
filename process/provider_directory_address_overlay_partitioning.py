@@ -8,7 +8,10 @@ import hashlib
 import logging
 import os
 import random
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -17,6 +20,7 @@ LOGGER = logging.getLogger(__name__)
 OVERLAY_ELEPHANT_MIN_ROWS = 1_500_000
 OVERLAY_HASH_BUCKET_COUNT = 12
 OVERLAY_MAX_SOURCES_PER_LEAF = 100
+OVERLAY_SCOPED_DELTA_INDEX_MIN_ROWS = 10_000
 OVERLAY_PARTITION_KEY_DEF = "LIST (source_id)"
 OVERLAY_DETACH_DROP_LOCK_TIMEOUT = "250ms"
 OVERLAY_SWAP_RETRY_BUDGET_SECONDS = 60.0
@@ -27,6 +31,64 @@ OVERLAY_LEAF_INDEX_MAX_WORKERS = 4
 OVERLAY_SWAP_CUTOVER_STATEMENT_TIMEOUT = "2500ms"
 OVERLAY_SWAP_CUTOVER_PER_SLOT_SECONDS = 1.5
 OVERLAY_SWAP_CUTOVER_MAX_TIMEOUT_SECONDS = 15.0
+
+_SWAP_CUTOVER_TIMINGS: ContextVar[dict[str, float] | None] = ContextVar("_SWAP_CUTOVER_TIMINGS", default=None)
+
+
+@contextmanager
+def capture_partition_swap_timings() -> Iterator[dict[str, float]]:
+    """Capture monotonic lock and install timings for a partition-swap cutover."""
+    timings_by_stage: dict[str, float] = {}
+    reset_token = _SWAP_CUTOVER_TIMINGS.set(timings_by_stage)
+    try:
+        yield timings_by_stage
+    finally:
+        _SWAP_CUTOVER_TIMINGS.reset(reset_token)
+
+
+def reset_partition_swap_attempt_timings() -> None:
+    """Clear per-attempt timing keys at the start of a cutover transaction."""
+    timings_by_stage = _SWAP_CUTOVER_TIMINGS.get()
+    if timings_by_stage is not None:
+        timings_by_stage.pop("live_lock_started", None)
+        timings_by_stage.pop("live_lock_released", None)
+        timings_by_stage.pop("install_seconds", None)
+
+
+def record_partition_swap_lock_released() -> None:
+    """Stamp transaction exit for the active partition-swap attempt and track max hold."""
+    timings_by_stage = _SWAP_CUTOVER_TIMINGS.get()
+    if timings_by_stage is None or "live_lock_started" not in timings_by_stage:
+        return
+    released = time.monotonic()
+    timings_by_stage["live_lock_released"] = released
+    hold_seconds = max(0.0, released - timings_by_stage["live_lock_started"])
+    timings_by_stage["max_lock_hold_seconds"] = max(timings_by_stage.get("max_lock_hold_seconds", 0.0), hold_seconds)
+
+
+def record_partition_swap_timings(
+    publish_metrics: dict[str, Any] | None,
+    timings_by_stage: Mapping[str, float],
+    swap_started: float,
+    swap_ended: float,
+) -> None:
+    """Attach cutover duration and transaction lock-hold telemetry to overlay metrics."""
+    if not isinstance(publish_metrics, dict) or (
+        "live_lock_started" not in timings_by_stage and "install_seconds" not in timings_by_stage
+    ):
+        return
+    publish_metrics["cutover_seconds"] = round(max(0.0, swap_ended - swap_started), 4)
+    if "live_lock_started" in timings_by_stage:
+        released = timings_by_stage.get("live_lock_released", swap_ended)
+        publish_metrics["cutover_lock_hold_seconds"] = round(
+            max(0.0, released - timings_by_stage["live_lock_started"]), 4
+        )
+    if "max_lock_hold_seconds" in timings_by_stage:
+        publish_metrics["cutover_max_lock_hold_seconds"] = round(timings_by_stage["max_lock_hold_seconds"], 4)
+    if "install_seconds" in timings_by_stage:
+        publish_metrics["cutover_install_seconds"] = timings_by_stage["install_seconds"]
+    if timings_by_stage.get("lock_attempt_count"):
+        publish_metrics["cutover_lock_attempts"] = int(timings_by_stage["lock_attempt_count"])
 
 
 def _scoped_swap_max_workers() -> int:
@@ -1095,7 +1157,12 @@ async def _populate_replacement_leaf(
 ) -> tuple[int, int]:
     """Copy retained rows from the single incumbent leaf and insert scoped delta rows."""
     copied_existing = 0
-    if slot["old_leaf"]:
+    is_fully_replaced = (
+        refresh_types is None
+        and bool(slot.get("old_bound_values"))
+        and set(slot["old_bound_values"]).issubset(scoped_sources)
+    )
+    if slot["old_leaf"] and not is_fully_replaced:
         old_ref = fhir._qt(schema, slot["old_leaf"])
         if refresh_types:
             predicate = (
@@ -1379,6 +1446,26 @@ async def _finalize_scoped_swap_plan(
     return swap_plan
 
 
+async def _index_scoped_delta_if_needed(
+    fhir: Any,
+    delta_table: str,
+    delta_ref: str,
+    slots_by_key: Mapping[str, Mapping[str, Any]],
+    stage_metrics: dict[str, Any],
+) -> str | None:
+    """Index delta_ref(source_id) when multiple replacement leaves will read a sizable delta."""
+    delta_slot_count = sum(1 for slot in slots_by_key.values() if slot.get("delta_sources"))
+    delta_rows = max(0, int(stage_metrics.get("inserted") or 0) - int(stage_metrics.get("duplicates_removed") or 0))
+    if delta_slot_count < 2 or delta_rows < OVERLAY_SCOPED_DELTA_INDEX_MIN_ROWS:
+        stage_metrics["delta_source_indexed"] = False
+        return None
+    index_name = fhir._bounded_identifier(f"{delta_table}_source_idx")
+    await fhir.db.status(f"CREATE INDEX {fhir._q(index_name)} ON {delta_ref} (source_id);")
+    await fhir.db.status(f"ANALYZE {delta_ref};")
+    stage_metrics["delta_source_indexed"] = True
+    return index_name
+
+
 async def _init_scoped_swap_inputs(
     fhir: Any,
     schema: str,
@@ -1424,6 +1511,7 @@ async def build_scoped_partition_swap_stage(
         slots_by_key, refresh_types = await _plan_scoped_slots_from_delta(
             fhir, schema, live_partitions, delta_ref, source_ids, components, owner_run_id
         )
+        await _index_scoped_delta_if_needed(fhir, delta_table, delta_ref, slots_by_key, stage_metrics)
         await fhir.db.status(create_partitioned_overlay_parent_sql(schema, candidate_parent, fhir))
         creation_flags[1] = True
         build_ctx = _ScopedSwapSlotBuildContext(owner_run_id, candidate_parent, delta_ref, source_ids, refresh_types)
@@ -1465,13 +1553,19 @@ async def lock_partition_swap_relations_nowait(
     """Lock candidate relations, then ONLY parent and touched incumbent leaves using NOWAIT."""
     for candidate_rel in plan.candidate_relations:
         await execute_sql(f"LOCK TABLE ONLY {fhir._qt(schema, candidate_rel)} IN ACCESS EXCLUSIVE MODE NOWAIT;")
+    timings_by_stage = _SWAP_CUTOVER_TIMINGS.get()
+    if timings_by_stage is not None:
+        timings_by_stage["lock_attempt_count"] = timings_by_stage.get("lock_attempt_count", 0.0) + 1.0
     await execute_sql(f"LOCK TABLE ONLY {fhir._qt(schema, target_relation)} IN ACCESS EXCLUSIVE MODE NOWAIT;")
+    if timings_by_stage is not None:
+        timings_by_stage["live_lock_started"] = time.monotonic()
     for old_leaf in plan.incumbent_leaves:
         await execute_sql(f"LOCK TABLE ONLY {fhir._qt(schema, old_leaf)} IN ACCESS EXCLUSIVE MODE NOWAIT;")
 
 
 async def install_partition_swap_stage(fhir: Any, stage: Any) -> None:
     """Atomically detach old leaves and attach pre-validated replacement leaves under NOWAIT."""
+    install_started = time.monotonic()
     plan: OverlayPartitionSwapPlan = stage.partition_swap_plan
     schema = stage.schema
     target_table = stage.target_relation
@@ -1506,6 +1600,17 @@ async def install_partition_swap_stage(fhir: Any, stage: Any) -> None:
     if not await has_exact_partitioned_overlay_indexes(fhir, target_ref):
         raise RuntimeError(f"overlay_post_swap_indexes_invalid:{target_table}")
     await fhir.db.status(f"DROP TABLE {candidate_ref};")
+    install_seconds = round(time.monotonic() - install_started, 4)
+    timings = _SWAP_CUTOVER_TIMINGS.get()
+    if timings is not None:
+        timings["install_seconds"] = install_seconds
+    LOGGER.info(
+        "Installed overlay partition swap for %s.%s slots=%d install_seconds=%.4f",
+        schema,
+        target_table,
+        len(plan.slots),
+        install_seconds,
+    )
 
 
 async def post_commit_partition_swap_cleanup(
