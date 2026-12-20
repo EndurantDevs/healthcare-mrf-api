@@ -22,6 +22,24 @@ OVERLAY_DETACH_DROP_LOCK_TIMEOUT = "250ms"
 OVERLAY_SWAP_RETRY_BUDGET_SECONDS = 60.0
 OVERLAY_SWAP_RETRY_BASE_SECONDS = 0.05
 OVERLAY_SWAP_RETRY_MAX_SECONDS = 1.0
+OVERLAY_SCOPED_SWAP_MAX_WORKERS = 3
+OVERLAY_LEAF_INDEX_MAX_WORKERS = 4
+OVERLAY_SWAP_CUTOVER_STATEMENT_TIMEOUT = "2500ms"
+OVERLAY_SWAP_CUTOVER_PER_SLOT_SECONDS = 1.5
+OVERLAY_SWAP_CUTOVER_MAX_TIMEOUT_SECONDS = 15.0
+
+
+def _scoped_swap_max_workers() -> int:
+    """Resolve bounded leaf-build concurrency for scoped partition swaps."""
+    raw = os.getenv("HLTHPRT_OVERLAY_SWAP_MAX_WORKERS", "").strip()
+    if not raw:
+        return OVERLAY_SCOPED_SWAP_MAX_WORKERS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return OVERLAY_SCOPED_SWAP_MAX_WORKERS
+    return max(1, min(parsed, 4))
+
 
 OVERLAY_PARTITION_INDEX_SUFFIXES: tuple[str, ...] = (
     "source_record_idx",
@@ -110,6 +128,7 @@ class OverlayPartitionSwapPlan:
     delta_stage_dropped: bool = True
     extra_cleanup_relations: tuple[str, ...] = field(default_factory=tuple)
     scoped_sources: tuple[str, ...] = field(default_factory=tuple)
+    leaves_pre_detached: bool = False
 
     @property
     def candidate_relations(self) -> tuple[str, ...]:
@@ -856,6 +875,53 @@ class _LeafRehearsalOptions:
     defer_set_logged: bool = False
     created_leaves: list[str] | None = None
     final_leaf_name: str | None = None
+    detach_after_rehearsal: bool = False
+    rehearsal_lock: asyncio.Lock | None = None
+    index_semaphore: asyncio.Semaphore | None = None
+
+
+async def _create_leaf_indexes(
+    fhir: Any,
+    schema: str,
+    leaf_table: str,
+    *,
+    index_semaphore: asyncio.Semaphore | None = None,
+) -> None:
+    statements = overlay_partition_index_statements(fhir, schema, leaf_table, if_not_exists=False)
+    if index_semaphore is None or _should_build_leaves_sequentially(fhir, 2):
+        for stmt in statements:
+            await fhir.db.status(stmt)
+        return
+
+    async def _run_index(stmt: str) -> None:
+        async with index_semaphore:
+            await fhir.db.status(stmt)
+
+    async with asyncio.TaskGroup() as group:
+        for stmt in statements:
+            group.create_task(_run_index(stmt))
+
+
+async def _attach_rehearsed_leaf(
+    fhir: Any,
+    parent_ref: str,
+    leaf_ref: str,
+    validated_bounds: Sequence[str],
+    opts: _LeafRehearsalOptions,
+) -> None:
+    bound_sql = format_list_bound_values_sql(validated_bounds)
+
+    async def _run_attach() -> None:
+        await fhir.db.status(f"ALTER TABLE {parent_ref} ATTACH PARTITION {leaf_ref} FOR VALUES IN ({bound_sql});")
+        await _assert_single_leaf_index_count(fhir, leaf_ref)
+        if opts.detach_after_rehearsal:
+            await fhir.db.status(f"ALTER TABLE {parent_ref} DETACH PARTITION {leaf_ref};")
+
+    if opts.rehearsal_lock is not None:
+        async with opts.rehearsal_lock:
+            await _run_attach()
+        return
+    await _run_attach()
 
 
 async def _rehearse_and_attach_leaf(
@@ -883,17 +949,14 @@ async def _rehearse_and_attach_leaf(
     if opts.unlogged_load and not opts.defer_set_logged:
         await fhir.db.status(f"ALTER TABLE {leaf_ref} SET LOGGED;")
     await _add_and_validate_leaf_check(fhir, schema, leaf_table, validated_bounds)
-    for stmt in overlay_partition_index_statements(fhir, schema, leaf_table, if_not_exists=False):
-        await fhir.db.status(stmt)
+    await _create_leaf_indexes(fhir, schema, leaf_table, index_semaphore=opts.index_semaphore)
     await assert_leaf_indexes_match_parent(fhir, schema, parent_table, leaf_table)
     await fhir.db.status(f"ANALYZE {leaf_ref};")
     from process import provider_directory_address_overlay_schema as overlay_schema
 
     if overlay_schema._has_transactional_alter_support(fhir.db):
         await _freeze_leaf_writes(fhir, schema, leaf_table)
-    bound_sql = format_list_bound_values_sql(validated_bounds)
-    await fhir.db.status(f"ALTER TABLE {parent_ref} ATTACH PARTITION {leaf_ref} FOR VALUES IN ({bound_sql});")
-    await _assert_single_leaf_index_count(fhir, leaf_ref)
+    await _attach_rehearsed_leaf(fhir, parent_ref, leaf_ref, validated_bounds, opts)
     if opts.final_leaf_name and opts.final_leaf_name != leaf_table:
         await fhir.db.status(f"ALTER TABLE {leaf_ref} RENAME TO {fhir._q(opts.final_leaf_name)};")
 
@@ -1029,7 +1092,7 @@ async def _populate_replacement_leaf(
     columns_sql: str,
     scoped_sources: Sequence[str],
     refresh_types: Sequence[str] | None,
-) -> int:
+) -> tuple[int, int]:
     """Copy retained rows from the single incumbent leaf and insert scoped delta rows."""
     copied_existing = 0
     if slot["old_leaf"]:
@@ -1052,15 +1115,18 @@ async def _populate_replacement_leaf(
                 **query_params_by_name,
             )
         )
+    inserted_delta = 0
     delta_sources = sorted(slot["delta_sources"])
     if delta_sources:
-        await fhir.db.status(
-            f"INSERT INTO {leaf_ref} ({columns_sql}) "
-            f"SELECT {columns_sql} FROM {delta_ref} "
-            "WHERE source_id = ANY(CAST(:delta_sources AS varchar[]));",
-            delta_sources=delta_sources,
+        inserted_delta = fhir._coerce_rowcount(
+            await fhir.db.status(
+                f"INSERT INTO {leaf_ref} ({columns_sql}) "
+                f"SELECT {columns_sql} FROM {delta_ref} "
+                "WHERE source_id = ANY(CAST(:delta_sources AS varchar[]));",
+                delta_sources=delta_sources,
+            )
         )
-    return copied_existing
+    return copied_existing, inserted_delta
 
 
 @dataclass(frozen=True)
@@ -1072,65 +1138,116 @@ class _ScopedSwapSlotBuildContext:
     refresh_types: Sequence[str] | None
 
 
+@dataclass(frozen=True)
+class _SlotBuildRuntime:
+    columns_sql: str
+    generation_suffix: str
+    rehearsal_lock: asyncio.Lock
+    index_semaphore: asyncio.Semaphore | None
+
+
+def _scoped_leaf_rehearsal_options(created_leaf_names: list[str], runtime: _SlotBuildRuntime) -> _LeafRehearsalOptions:
+    return _LeafRehearsalOptions(
+        unlogged_load=False,
+        created_leaves=created_leaf_names,
+        detach_after_rehearsal=True,
+        rehearsal_lock=runtime.rehearsal_lock,
+        index_semaphore=runtime.index_semaphore,
+    )
+
+
+async def _build_one_scoped_slot(
+    fhir: Any,
+    schema: str,
+    slot_data: Mapping[str, Any],
+    build_ctx: _ScopedSwapSlotBuildContext,
+    created_leaf_names: list[str],
+    runtime: _SlotBuildRuntime,
+) -> tuple[OverlayPartitionSwapSlot, int, int]:
+    """Build, index, analyze, rehearse-attach, and pre-detach one replacement leaf."""
+    old_leaf = slot_data["old_leaf"]
+    old_bounds = tuple(slot_data["old_bound_values"])
+    keep_sources = tuple(sorted(slot_data["keep_sources"]))
+    detached_name = fhir._address_overlay_stage_table_name(build_ctx.owner_run_id) if old_leaf else None
+    if not keep_sources:
+        return (
+            OverlayPartitionSwapSlot(slot_data["slot_label"], old_leaf, old_bounds, None, (), None, detached_name),
+            0,
+            0,
+        )
+    new_leaf = fhir._address_overlay_stage_table_name(build_ctx.owner_run_id)
+    row_totals = [0, 0]
+
+    async def _fill_slot(leaf_ref: str) -> None:
+        copied_count, inserted_delta = await _populate_replacement_leaf(
+            fhir,
+            schema,
+            leaf_ref,
+            slot_data,
+            build_ctx.delta_ref,
+            runtime.columns_sql,
+            build_ctx.source_ids,
+            build_ctx.refresh_types,
+        )
+        row_totals[0], row_totals[1] = copied_count, inserted_delta
+
+    await _rehearse_and_attach_leaf(
+        fhir,
+        schema,
+        build_ctx.candidate_parent,
+        new_leaf,
+        keep_sources,
+        _fill_slot,
+        leaf_options=_scoped_leaf_rehearsal_options(created_leaf_names, runtime),
+    )
+    final_name = _final_leaf_name_for_slot(slot_data, runtime.generation_suffix)
+    slot = OverlayPartitionSwapSlot(
+        slot_data["slot_label"], old_leaf, old_bounds, new_leaf, keep_sources, final_name, detached_name
+    )
+    return slot, row_totals[0], row_totals[0] + row_totals[1]
+
+
 async def _build_scoped_swap_slots(
     fhir: Any,
     schema: str,
     slots_by_key: Mapping[str, Mapping[str, Any]],
     build_ctx: _ScopedSwapSlotBuildContext,
     created_leaf_names: list[str],
-) -> tuple[list[OverlayPartitionSwapSlot], int]:
+) -> tuple[list[OverlayPartitionSwapSlot], int, int]:
     """Build and rehearse-attach every replacement leaf for a scoped swap plan."""
-    columns_sql = ", ".join(fhir._provider_directory_address_overlay_columns())
-    generation_suffix = _generation_token()
-    planned_slots: list[OverlayPartitionSwapSlot] = []
-    copied_counts: list[int] = []
-    for slot_data in slots_by_key.values():
-        old_leaf = slot_data["old_leaf"]
-        old_bounds = tuple(slot_data["old_bound_values"])
-        keep_sources = tuple(sorted(slot_data["keep_sources"]))
-        detached_name = fhir._address_overlay_stage_table_name(build_ctx.owner_run_id) if old_leaf else None
-        if not keep_sources:
-            planned_slots.append(
-                OverlayPartitionSwapSlot(slot_data["slot_label"], old_leaf, old_bounds, None, (), None, detached_name)
+    is_sequential = _should_build_leaves_sequentially(fhir, 2)
+    runtime = _SlotBuildRuntime(
+        columns_sql=", ".join(fhir._provider_directory_address_overlay_columns()),
+        generation_suffix=_generation_token(),
+        rehearsal_lock=asyncio.Lock(),
+        index_semaphore=None if is_sequential else asyncio.Semaphore(OVERLAY_LEAF_INDEX_MAX_WORKERS),
+    )
+    slot_entries = list(slots_by_key.values())
+    slot_outcomes: list[tuple[OverlayPartitionSwapSlot, int, int] | None] = [None] * len(slot_entries)
+    max_workers = _scoped_swap_max_workers()
+    if len(slot_entries) <= 1 or _should_build_leaves_sequentially(fhir, max_workers):
+        for idx, slot_data in enumerate(slot_entries):
+            slot_outcomes[idx] = await _build_one_scoped_slot(
+                fhir, schema, slot_data, build_ctx, created_leaf_names, runtime
             )
-            continue
-        new_leaf = fhir._address_overlay_stage_table_name(build_ctx.owner_run_id)
+    else:
+        leaf_semaphore = asyncio.Semaphore(max_workers)
 
-        async def _fill_slot(leaf_ref: str, current_slot=slot_data) -> None:
-            copied_counts.append(
-                await _populate_replacement_leaf(
-                    fhir,
-                    schema,
-                    leaf_ref,
-                    current_slot,
-                    build_ctx.delta_ref,
-                    columns_sql,
-                    build_ctx.source_ids,
-                    build_ctx.refresh_types,
+        async def _run_slot(idx: int, slot_data: Mapping[str, Any]) -> None:
+            async with leaf_semaphore:
+                slot_outcomes[idx] = await _build_one_scoped_slot(
+                    fhir, schema, slot_data, build_ctx, created_leaf_names, runtime
                 )
-            )
 
-        await _rehearse_and_attach_leaf(
-            fhir,
-            schema,
-            build_ctx.candidate_parent,
-            new_leaf,
-            keep_sources,
-            _fill_slot,
-            leaf_options=_LeafRehearsalOptions(unlogged_load=False, created_leaves=created_leaf_names),
-        )
-        planned_slots.append(
-            OverlayPartitionSwapSlot(
-                slot_data["slot_label"],
-                old_leaf,
-                old_bounds,
-                new_leaf,
-                keep_sources,
-                _final_leaf_name_for_slot(slot_data, generation_suffix),
-                detached_name,
-            )
-        )
-    return planned_slots, sum(copied_counts)
+        async with asyncio.TaskGroup() as group:
+            for idx, slot_data in enumerate(slot_entries):
+                group.create_task(_run_slot(idx, slot_data))
+    completed_outcomes = [outcome for outcome in slot_outcomes if outcome is not None]
+    return (
+        [outcome[0] for outcome in completed_outcomes],
+        sum(outcome[1] for outcome in completed_outcomes),
+        sum(outcome[2] for outcome in completed_outcomes),
+    )
 
 
 async def _estimate_untouched_live_rows(
@@ -1166,16 +1283,10 @@ async def _prepare_scoped_swap_parent_and_slots(
     build_ctx: _ScopedSwapSlotBuildContext,
     created_leaf_names: list[str],
 ) -> tuple[list[OverlayPartitionSwapSlot], int, int]:
-    """Create candidate parent indexes, build replacement leaves, and ANALYZE the candidate."""
-    candidate_parent_ref = fhir._qt(schema, candidate_parent)
+    """Create candidate parent indexes and build pre-detached replacement leaves."""
     for statement in overlay_partition_index_statements(fhir, schema, candidate_parent, if_not_exists=False):
         await fhir.db.status(statement)
-    planned_slots, total_copied = await _build_scoped_swap_slots(
-        fhir, schema, slots_by_key, build_ctx, created_leaf_names
-    )
-    await fhir.db.status(f"ANALYZE {candidate_parent_ref};")
-    swap_rows = int(await fhir.db.scalar(f"SELECT count(*)::bigint FROM {candidate_parent_ref};") or 0)
-    return planned_slots, total_copied, swap_rows
+    return await _build_scoped_swap_slots(fhir, schema, slots_by_key, build_ctx, created_leaf_names)
 
 
 async def _plan_scoped_slots_from_delta(
@@ -1260,6 +1371,7 @@ async def _finalize_scoped_swap_plan(
         tuple(finalize_ctx.planned_slots),
         finalize_ctx.build_ctx.owner_run_id,
         scoped_sources=tuple(sorted(set(finalize_ctx.build_ctx.source_ids))),
+        leaves_pre_detached=True,
     )
     if not swap_plan.expected_post_swap_bounds:
         LOGGER.warning("Scoped overlay partition swap will leave an empty partitioned root")
@@ -1381,7 +1493,8 @@ async def install_partition_swap_stage(fhir: Any, stage: Any) -> None:
                 await fhir.db.status(f"ALTER TABLE {old_ref} RENAME TO {fhir._q(slot.detached_cleanup_name)};")
         if slot.new_leaf and slot.final_leaf_name:
             new_ref = fhir._qt(schema, slot.new_leaf)
-            await fhir.db.status(f"ALTER TABLE {candidate_ref} DETACH PARTITION {new_ref};")
+            if not plan.leaves_pre_detached:
+                await fhir.db.status(f"ALTER TABLE {candidate_ref} DETACH PARTITION {new_ref};")
             bound_sql = format_list_bound_values_sql(slot.new_bound_values)
             await fhir.db.status(f"ALTER TABLE {target_ref} ATTACH PARTITION {new_ref} FOR VALUES IN ({bound_sql});")
             await fhir.db.status(f"ALTER TABLE {new_ref} RENAME TO {fhir._q(slot.final_leaf_name)};")
@@ -1403,7 +1516,7 @@ async def post_commit_partition_swap_cleanup(
 ) -> dict[str, int]:
     """Refresh parent statistics, re-enable autovacuum, and drop detached leaves safely."""
     try:
-        await fhir.db.status(f"ANALYZE {fhir._qt(schema, target_table)};")
+        await fhir.db.status(f"ANALYZE ONLY {fhir._qt(schema, target_table)};")
     except Exception:
         LOGGER.warning("Post-swap ANALYZE failed for %s.%s", schema, target_table, exc_info=True)
     promoted_leaves = [slot.final_leaf_name for slot in plan.slots if slot.final_leaf_name]
@@ -1453,13 +1566,20 @@ class FullPartitionStageOptions:
     defer_set_logged: bool = False
 
 
+@dataclass(frozen=True)
+class _FullLeafBuildTarget:
+    schema: str
+    stage_table: str
+    source_table_ref: str
+    columns_sql: str
+    rehearsal_lock: asyncio.Lock | None = None
+    index_semaphore: asyncio.Semaphore | None = None
+
+
 async def _populate_full_leaf(
     fhir: Any,
-    schema: str,
-    stage_table: str,
-    source_table_ref: str,
+    target_ctx: _FullLeafBuildTarget,
     spec: OverlayPartitionSpec,
-    columns_sql: str,
     opts: FullPartitionStageOptions,
     created_leaves: list[str],
 ) -> None:
@@ -1471,14 +1591,14 @@ async def _populate_full_leaf(
             return
         bound_sql = format_list_bound_values_sql(spec.bound_values)
         await fhir.db.status(
-            f"INSERT INTO {target_leaf_ref} ({columns_sql}) "
-            f"SELECT {columns_sql} FROM {source_table_ref} WHERE source_id IN ({bound_sql});"
+            f"INSERT INTO {target_leaf_ref} ({target_ctx.columns_sql}) "
+            f"SELECT {target_ctx.columns_sql} FROM {target_ctx.source_table_ref} WHERE source_id IN ({bound_sql});"
         )
 
     await _rehearse_and_attach_leaf(
         fhir,
-        schema,
-        stage_table,
+        target_ctx.schema,
+        target_ctx.stage_table,
         temp_leaf_name,
         spec.bound_values,
         _fill_leaf,
@@ -1487,6 +1607,8 @@ async def _populate_full_leaf(
             defer_set_logged=opts.defer_set_logged,
             created_leaves=created_leaves,
             final_leaf_name=spec.leaf_name,
+            rehearsal_lock=target_ctx.rehearsal_lock,
+            index_semaphore=target_ctx.index_semaphore,
         ),
     )
 
@@ -1497,7 +1619,9 @@ def _should_build_leaves_sequentially(fhir: Any, max_workers: int) -> bool:
     if max_workers <= 1 or cms_prep._ACTIVE.get() is not None:
         return True
     binding_fn = getattr(getattr(fhir, "db", None), "_transaction_binding", None)
-    return bool(callable(binding_fn) and binding_fn() is not None)
+    if not callable(binding_fn):
+        return True
+    return binding_fn() is not None
 
 
 async def build_full_partitioned_overlay_stage(
@@ -1535,7 +1659,7 @@ async def build_full_partitioned_overlay_stage(
             fhir, schema, stage_table, source_table_ref, specs, columns_sql, opts, created_leaves
         )
         async with cms_prep.active_nonprofile_sql_transaction(fhir):
-            await fhir.db.status(f"ANALYZE {parent_ref};")
+            await fhir.db.status(f"ANALYZE ONLY {parent_ref};")
     except BaseException:
 
         async def _cleanup_full_build() -> None:
@@ -1561,20 +1685,25 @@ async def _build_all_full_leaves(
 ) -> None:
     from process import provider_directory_cms_preparation as cms_prep
 
+    is_sequential_index = _should_build_leaves_sequentially(fhir, 2)
+    target_ctx = _FullLeafBuildTarget(
+        schema=schema,
+        stage_table=stage_table,
+        source_table_ref=source_table_ref,
+        columns_sql=columns_sql,
+        rehearsal_lock=asyncio.Lock(),
+        index_semaphore=None if is_sequential_index else asyncio.Semaphore(OVERLAY_LEAF_INDEX_MAX_WORKERS),
+    )
     if _should_build_leaves_sequentially(fhir, opts.max_workers):
         for spec in specs:
             async with cms_prep.active_nonprofile_sql_transaction(fhir):
-                await _populate_full_leaf(
-                    fhir, schema, stage_table, source_table_ref, spec, columns_sql, opts, created_leaves
-                )
+                await _populate_full_leaf(fhir, target_ctx, spec, opts, created_leaves)
         return
     semaphore = asyncio.Semaphore(max(1, min(int(opts.max_workers), 4)))
 
     async def _build_with_limit(spec: OverlayPartitionSpec) -> None:
         async with semaphore:
-            await _populate_full_leaf(
-                fhir, schema, stage_table, source_table_ref, spec, columns_sql, opts, created_leaves
-            )
+            await _populate_full_leaf(fhir, target_ctx, spec, opts, created_leaves)
 
     async with asyncio.TaskGroup() as group:
         for spec in specs:

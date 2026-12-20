@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from process import provider_directory_address_overlay_cutover as overlay_cutover
 from process import provider_directory_address_overlay_partitioning as part
 from process import provider_directory_address_overlay_schema as overlay_schema
 
@@ -1208,3 +1209,205 @@ async def test_cleanup_sequences_defer_cancellation_until_all_owned_relations_dr
         allow_finish.clear()
         await _cancel_during_parent_drop(coro_factory(), parent_started, allow_finish)
         assert dropped_items == expected_items
+
+
+def test_partition_swap_cutover_timeout_scales_and_preserves_non_swap():
+    non_swap_stage = SimpleNamespace(partition_swap_plan=None)
+    assert overlay_cutover.partition_swap_cutover_timeout_seconds([non_swap_stage], 2.0) == 2.0
+    assert overlay_cutover.partition_swap_cutover_timeout_seconds([], 2.0) == 2.0
+
+    def _swap_stage(slot_count: int):
+        slots = tuple(
+            part.OverlayPartitionSwapSlot(f"b{i:02d}", f"o{i}", (f"s{i}",), f"n{i}", (f"s{i}",), f"f{i}", f"d{i}")
+            for i in range(slot_count)
+        )
+        return SimpleNamespace(partition_swap_plan=part.OverlayPartitionSwapPlan("cand", (), slots))
+
+    assert overlay_cutover.partition_swap_cutover_timeout_seconds([_swap_stage(1)], 2.0) == 3.5
+    assert overlay_cutover.partition_swap_cutover_timeout_seconds([_swap_stage(3)], 2.0) == 6.5
+    assert overlay_cutover.partition_swap_cutover_timeout_seconds([_swap_stage(20)], 2.0) == 15.0
+
+
+def test_bundle_context_and_tighten_timeout_scale_for_partition_swap():
+    plain_stage = fhir.ProviderDirectoryPreparedArtifactStage(
+        schema="mrf",
+        stage_table="stage_plain",
+        target_relation="target_plain",
+        rename_stage_indexes=AsyncMock(),
+    )
+    _, _, plain_lock, plain_stmt = fhir._provider_directory_artifact_bundle_context((plain_stage,), None)
+    assert (plain_lock, plain_stmt) == ("500ms", "1000ms")
+
+    slots = tuple(
+        part.OverlayPartitionSwapSlot(f"b{i:02d}", f"o{i}", (f"s{i}",), f"n{i}", (f"s{i}",), f"f{i}", f"d{i}")
+        for i in range(3)
+    )
+    swap_plan = part.OverlayPartitionSwapPlan("cand_parent", (), slots, leaves_pre_detached=True)
+    swap_stage = fhir.ProviderDirectoryPreparedArtifactStage(
+        schema="mrf",
+        stage_table="cand_parent",
+        target_relation=fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
+        rename_stage_indexes=AsyncMock(),
+        partition_swap_plan=swap_plan,
+    )
+    _, _, swap_lock, swap_stmt = fhir._provider_directory_artifact_bundle_context((swap_stage,), None)
+    assert (swap_lock, swap_stmt) == ("500ms", part.OVERLAY_SWAP_CUTOVER_STATEMENT_TIMEOUT)
+
+
+@pytest.mark.asyncio
+async def test_tighten_cutover_timeout_keeps_scaled_partition_swap_budget():
+    slots = tuple(
+        part.OverlayPartitionSwapSlot(f"b{i:02d}", f"o{i}", (f"s{i}",), f"n{i}", (f"s{i}",), f"f{i}", f"d{i}")
+        for i in range(3)
+    )
+    swap_plan = part.OverlayPartitionSwapPlan("cand_parent", (), slots, leaves_pre_detached=True)
+    swap_stage = fhir.ProviderDirectoryPreparedArtifactStage(
+        schema="mrf",
+        stage_table="cand_parent",
+        target_relation=fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
+        rename_stage_indexes=AsyncMock(),
+        partition_swap_plan=swap_plan,
+    )
+    loop = asyncio.get_running_loop()
+    async with asyncio.timeout(30.0) as cutover_timeout:
+        fhir._tighten_provider_directory_artifact_cutover_timeout(cutover_timeout, None, stages=(swap_stage,))
+        deadline = cutover_timeout.when()
+        assert deadline is not None
+        remaining = deadline - loop.time()
+        assert 5.5 <= remaining <= 7.0
+
+
+@pytest.mark.asyncio
+async def test_install_swap_skips_candidate_detach_when_pre_detached(monkeypatch):
+    def _make_fake_fhir(statements: list[str]):
+        async def fake_status(sql: str, **_kwargs: Any) -> str:
+            statements.append(sql)
+            return "OK"
+
+        return SimpleNamespace(
+            db=SimpleNamespace(status=fake_status),
+            _qt=lambda s, t: f'"{s}"."{t}"',
+            _q=lambda ident: f'"{ident}"',
+            ProviderDirectoryArtifactBuildStale=RuntimeError,
+        )
+
+    pre_bound = (part.OverlayLivePartition("old_leaf", "FOR VALUES IN ('s1')", ("s1",), "r", "p"),)
+    post_bound = (part.OverlayLivePartition("new_leaf", "FOR VALUES IN ('s1')", ("s1",), "r", "p"),)
+    for pre_detached in (True, False):
+        statements: list[str] = []
+        catalog_calls = [pre_bound, post_bound]
+        monkeypatch.setattr(
+            part, "read_live_overlay_partition_catalog", AsyncMock(side_effect=lambda *_args: catalog_calls.pop(0))
+        )
+        monkeypatch.setattr(part, "has_exact_partitioned_overlay_indexes", AsyncMock(return_value=True))
+        plan = part.OverlayPartitionSwapPlan(
+            "cand_parent",
+            (("old_leaf", ("s1",)),),
+            (part.OverlayPartitionSwapSlot("b00", "old_leaf", ("s1",), "cand_leaf", ("s1",), "new_leaf", "det_leaf"),),
+            leaves_pre_detached=pre_detached,
+        )
+        stage = SimpleNamespace(
+            schema="mrf", target_relation="provider_directory_address_overlay", partition_swap_plan=plan
+        )
+        await part.install_partition_swap_stage(_make_fake_fhir(statements), stage)
+        cand_detaches = [stmt for stmt in statements if 'ALTER TABLE "mrf"."cand_parent" DETACH PARTITION' in stmt]
+        assert len(cand_detaches) == (0 if pre_detached else 1)
+
+
+@pytest.mark.asyncio
+async def test_post_commit_cleanup_runs_analyze_only(monkeypatch):
+    statements: list[str] = []
+
+    async def fake_status(sql: str, **_kwargs: Any) -> str:
+        statements.append(sql)
+        return "OK"
+
+    monkeypatch.setattr(part, "reset_partition_leaves_autovacuum", AsyncMock())
+    monkeypatch.setattr(part, "_drop_detached_leaf_atomically", AsyncMock(return_value="removed"))
+    fake_fhir = SimpleNamespace(db=SimpleNamespace(status=fake_status), _qt=lambda s, t: f'"{s}"."{t}"')
+    plan = part.OverlayPartitionSwapPlan(
+        "cand_parent",
+        (),
+        (part.OverlayPartitionSwapSlot("b00", "old_leaf", ("s1",), "cand_leaf", ("s1",), "new_leaf", "det_leaf"),),
+        leaves_pre_detached=True,
+    )
+    await part.post_commit_partition_swap_cleanup(fake_fhir, "mrf", "provider_directory_address_overlay", plan)
+    assert statements == ['ANALYZE ONLY "mrf"."provider_directory_address_overlay";']
+
+
+@pytest.mark.asyncio
+async def test_rehearse_and_attach_leaf_detaches_after_verification(monkeypatch):
+    statements: list[str] = []
+
+    async def fake_status(sql: str, **_kwargs: Any) -> str:
+        statements.append(sql)
+        return "OK"
+
+    monkeypatch.setattr(part, "assert_leaf_indexes_match_parent", AsyncMock())
+    monkeypatch.setattr(part, "_assert_single_leaf_index_count", AsyncMock())
+    fake_fhir = SimpleNamespace(
+        db=SimpleNamespace(status=fake_status),
+        _qt=lambda s, t: f'"{s}"."{t}"',
+        _q=lambda ident: f'"{ident}"',
+        _bounded_identifier=lambda name: name,
+        _address_overlay_index_name=lambda tbl, sfx: f"{tbl}_{sfx}",
+    )
+    await part._rehearse_and_attach_leaf(
+        fake_fhir,
+        "mrf",
+        "cand_parent",
+        "cand_leaf",
+        ("s1",),
+        AsyncMock(),
+        leaf_options=part._LeafRehearsalOptions(detach_after_rehearsal=True, rehearsal_lock=asyncio.Lock()),
+    )
+    attach_idx = next(i for i, sql in enumerate(statements) if "ATTACH PARTITION" in sql)
+    detach_idx = next(i for i, sql in enumerate(statements) if "DETACH PARTITION" in sql)
+    assert attach_idx < detach_idx
+
+
+@pytest.mark.asyncio
+async def test_build_scoped_swap_slots_row_accounting_and_detach_only(monkeypatch):
+    async def fake_status(sql: str, **_kwargs: Any) -> str:
+        return "INSERT 0 5" if "old_leaf_a" in sql else "INSERT 0 2"
+
+    async def fake_rehearse(*args: Any, **_kwargs: Any) -> None:
+        await args[5]('"mrf"."new_l"')
+
+    monkeypatch.setattr(part, "_rehearse_and_attach_leaf", fake_rehearse)
+    names = iter(["det_a", "new_a", "det_b"])
+    fake_fhir = SimpleNamespace(
+        db=SimpleNamespace(status=fake_status),
+        _qt=lambda s, t: f'"{s}"."{t}"',
+        _provider_directory_address_overlay_columns=lambda: ("source_id",),
+        _address_overlay_stage_table_name=lambda _run_id=None: next(names),
+        _coerce_rowcount=lambda res: int(str(res).split()[-1]),
+    )
+    slots_by_key = {
+        "b00": {
+            "slot_label": "b00",
+            "old_leaf": "old_leaf_a",
+            "old_bound_values": ("s1", "s2"),
+            "keep_sources": {"s1", "s2"},
+            "delta_sources": {"s1"},
+            "is_elephant": False,
+            "bucket": 0,
+            "chunk_idx": 0,
+        },
+        "b01": {
+            "slot_label": "b01",
+            "old_leaf": "old_leaf_b",
+            "old_bound_values": ("s3",),
+            "keep_sources": set(),
+            "delta_sources": set(),
+            "is_elephant": False,
+            "bucket": 1,
+            "chunk_idx": 0,
+        },
+    }
+    build_ctx = part._ScopedSwapSlotBuildContext("run_x", "cand_parent", '"mrf"."delta"', ["s1", "s3"], None)
+    planned, copied, swap_rows = await part._build_scoped_swap_slots(fake_fhir, "mrf", slots_by_key, build_ctx, [])
+    assert len(planned) == 2
+    assert planned[0].new_leaf == "new_a"
+    assert planned[1].new_leaf is None and planned[1].detached_cleanup_name == "det_b"
+    assert copied == 5 and swap_rows == 7

@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, NamedTuple, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence, cast
 
 import aiohttp
 import asyncpg
@@ -11417,40 +11417,47 @@ def _provider_directory_artifact_bundle_context(
             PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_LOCK_TIMEOUT,
             PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_STATEMENT_TIMEOUT,
         )
-    return (
-        next(iter(schemas)),
-        relation_names,
-        PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_LOCK_TIMEOUT,
-        PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_STATEMENT_TIMEOUT,
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+    stmt_timeout = overlay_cutover.bundle_statement_timeout(
+        ordered_stages, PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_STATEMENT_TIMEOUT
     )
+    return next(iter(schemas)), relation_names, PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_LOCK_TIMEOUT, stmt_timeout
 
 
 def _provider_directory_artifact_transaction_timeout_seconds(
     dataset_fence: ProviderDirectoryArtifactDatasetFence | None,
     *,
     profile_delta: ProviderDirectoryPreparedProfileDelta | None = None,
+    stages: Sequence[ProviderDirectoryPreparedArtifactStage] = (),
 ) -> float:
     """Return the outer wall for one exact publication transaction."""
     if profile_delta is not None:
         return PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_TIMEOUT_SECONDS
     if dataset_fence is not None and dataset_fence.should_select_validated_candidates:
         return PROVIDER_DIRECTORY_ARTIFACT_CANDIDATE_TRANSACTION_TIMEOUT_SECONDS
-    return serving_recovery.preparation_timeout(
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+    base = serving_recovery.preparation_timeout(
         sys.modules[__name__], PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_TRANSACTION_TIMEOUT_SECONDS
     )
+    return overlay_cutover.partition_swap_cutover_timeout_seconds(stages, base)
 
 
 def _tighten_provider_directory_artifact_cutover_timeout(
     cutover_timeout: asyncio.Timeout | None,
     dataset_fence: ProviderDirectoryArtifactDatasetFence | None = None,
+    *,
+    stages: Sequence[ProviderDirectoryPreparedArtifactStage] = (),
 ) -> None:
     """Restore the short wall unless a validated candidate must publish."""
     if cutover_timeout is None or dataset_fence is not None and dataset_fence.should_select_validated_candidates:
         return
-    current_deadline = cutover_timeout.when()
-    live_deadline = asyncio.get_running_loop().time() + PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_TRANSACTION_TIMEOUT_SECONDS
-    if current_deadline is None or live_deadline < current_deadline:
-        cutover_timeout.reschedule(live_deadline)
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+    overlay_cutover.reschedule_cutover_timeout(
+        cutover_timeout, stages, PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_TRANSACTION_TIMEOUT_SECONDS
+    )
 
 
 async def _configure_provider_directory_artifact_promotion(
@@ -11562,7 +11569,7 @@ async def _apply_locked_provider_directory_artifact_bundle(
         async with _profile_capacity_mutation_window(None):
             await _lock_artifact_cutover_fence(active_fence, profile_delta=profile_delta)
     if profile_delta is None and profile_initial.build_from_stages(sys.modules[__name__], ordered_stages) is None:
-        _tighten_provider_directory_artifact_cutover_timeout(cutover_timeout, active_fence)
+        _tighten_provider_directory_artifact_cutover_timeout(cutover_timeout, active_fence, stages=ordered_stages)
     await serving_recovery.before_overlay(sys.modules[__name__])
     for stage in ordered_stages:
         await _assert_provider_directory_artifact_build_fence(stage)
@@ -11752,7 +11759,9 @@ async def _promote_provider_directory_artifact_bundle(
         transaction_timeout_seconds = await profile_initial.preparation_timeout_seconds(
             sys.modules[__name__],
             stages,
-            _provider_directory_artifact_transaction_timeout_seconds(dataset_fence, profile_delta=profile_delta),
+            _provider_directory_artifact_transaction_timeout_seconds(
+                dataset_fence, profile_delta=profile_delta, stages=stages
+            ),
         )
         async with asyncio.timeout(transaction_timeout_seconds) as cutover_timeout:
             await _promote_provider_directory_artifact_bundle_transaction(
@@ -18301,21 +18310,11 @@ async def _artifact_scope_resource_rows(
         return []
     return await db.all(
         f"""
-        WITH selected(dataset_id, resource_type) AS (
-            SELECT *
-              FROM unnest(
-                    CAST(:dataset_ids AS varchar[]),
-                    CAST(:resource_types AS varchar[])
-              )
-        )
-        SELECT resource.dataset_id,
-               resource.resource_type,
-               COUNT(*)::bigint AS resource_rows
-          FROM {_qt(_schema(), ProviderDirectoryDatasetResource.__tablename__)}
-               AS resource
-          JOIN selected
-            ON selected.dataset_id = resource.dataset_id
-           AND selected.resource_type = resource.resource_type
+        WITH selected(dataset_id, resource_type) AS (SELECT * FROM unnest(CAST(:dataset_ids AS varchar[]), CAST(:resource_types AS varchar[])))
+        SELECT resource.dataset_id, resource.resource_type, COUNT(*)::bigint AS resource_rows
+          FROM {_qt(_schema(), ProviderDirectoryDatasetResource.__tablename__)} AS resource
+          JOIN selected ON selected.dataset_id = resource.dataset_id AND selected.resource_type = resource.resource_type
+         WHERE resource.dataset_id = ANY(CAST(:dataset_ids AS varchar[]))
          GROUP BY resource.dataset_id, resource.resource_type
          ORDER BY resource.dataset_id, resource.resource_type;
         """,
