@@ -28,6 +28,12 @@ _WORK_MEM_RE = re.compile(r"^[1-9][0-9]{0,5}(?:kB|MB|GB)$")
 _ROLE_TABLE_NAME = "provider_directory_practitioner_role"
 _LOCATION_TABLE_NAME = "provider_directory_location"
 _ROLE_UNIQUE_KEY_COLUMNS = frozenset({"source_id", "resource_id"})
+_STAGE1_PLANNER_SETTINGS = ("SET LOCAL enable_mergejoin = off;",)
+_STAGE2B_PLANNER_SETTINGS = ("SET LOCAL enable_hashagg = off;",)
+_PLANNER_GUC_BY_SETTING = {
+    "SET LOCAL enable_mergejoin = off;": "enable_mergejoin",
+    "SET LOCAL enable_hashagg = off;": "enable_hashagg",
+}
 
 build_stage1_insert_sql = role_sql.build_stage1_insert_sql
 build_stage2_select_sql = role_sql.build_stage2_select_sql
@@ -89,9 +95,9 @@ def partition_count_for_pages(heap_pages: int) -> int:
 
 
 def final_partition_count_for_pages(heap_pages: int) -> int:
-    """Select address_key reduce partition count so Stage 2B collapse and lookups stay cache-local."""
+    """Select (address_key, npi) reduce partition count so Stage 2B collapse stays inside work_mem."""
     if heap_pages >= 1_000_000:
-        return 64
+        return 128
     if heap_pages >= 100_000:
         return 16
     return 8
@@ -387,6 +393,39 @@ async def _create_partitioned_table(
     return _PartitionedScratch(parent_ref=parent_ref, child_refs=child_refs)
 
 
+def _validated_planner_gucs(planner_settings: tuple[str, ...]) -> tuple[str, ...]:
+    gucs: list[str] = []
+    for setting_sql in planner_settings:
+        guc_name = _PLANNER_GUC_BY_SETTING.get(setting_sql)
+        if guc_name is None:
+            raise ValueError(f"Unsupported planner setting: {setting_sql!r}")
+        gucs.append(guc_name)
+    return tuple(gucs)
+
+
+async def _execute_worker_body(
+    fhir: Any,
+    sql_text: str,
+    query_param_dict: dict[str, Any],
+    *,
+    plan: ParallelRolePlan,
+    analyze_refs: tuple[str, ...],
+    truncate_refs: tuple[str, ...],
+    planner_settings: tuple[str, ...],
+) -> int:
+    await fhir.db.status(f"SET LOCAL work_mem = '{plan.work_mem}';")
+    if plan.concurrency > 1:
+        await fhir.db.status("SET LOCAL max_parallel_workers_per_gather = 0;")
+    for setting_sql in planner_settings:
+        await fhir.db.status(setting_sql)
+    for analyze_ref in analyze_refs:
+        await fhir.db.status(f"ANALYZE {analyze_ref};")
+    inserted_count = fhir._coerce_rowcount(await fhir.db.status(sql_text, **query_param_dict))
+    if truncate_refs:
+        await fhir.db.status(f"TRUNCATE {', '.join(truncate_refs)};")
+    return inserted_count
+
+
 async def _execute_worker_statement(
     fhir: Any,
     sql_text: str,
@@ -395,24 +434,36 @@ async def _execute_worker_statement(
     plan: ParallelRolePlan,
     analyze_refs: tuple[str, ...] = (),
     truncate_refs: tuple[str, ...] = (),
+    planner_settings: tuple[str, ...] = (),
 ) -> int:
-    """Run one worker statement with scoped memory, optional ANALYZE, and optional partition TRUNCATE."""
-
-    async def _run_body() -> int:
-        await fhir.db.status(f"SET LOCAL work_mem = '{plan.work_mem}';")
-        if plan.concurrency > 1:
-            await fhir.db.status("SET LOCAL max_parallel_workers_per_gather = 0;")
-        for analyze_ref in analyze_refs:
-            await fhir.db.status(f"ANALYZE {analyze_ref};")
-        inserted_count = fhir._coerce_rowcount(await fhir.db.status(sql_text, **query_param_dict))
-        if truncate_refs:
-            await fhir.db.status(f"TRUNCATE {', '.join(truncate_refs)};")
-        return inserted_count
-
+    """Run one worker statement with scoped memory, allowlisted planner guards, ANALYZE, and TRUNCATE."""
+    planner_gucs = _validated_planner_gucs(planner_settings)
     if plan.use_separate_transactions:
         async with fhir.db.transaction():
-            return await _run_body()
-    return await _run_body()
+            return await _execute_worker_body(
+                fhir,
+                sql_text,
+                query_param_dict,
+                plan=plan,
+                analyze_refs=analyze_refs,
+                truncate_refs=truncate_refs,
+                planner_settings=planner_settings,
+            )
+    preserved_gucs = ("work_mem", "max_parallel_workers_per_gather") if plan.concurrency > 1 else ("work_mem",)
+    preserved_gucs = (*preserved_gucs, *planner_gucs)
+    from process.entity_address_cutover_contract import preserve_transaction_sql_settings
+    from process.entity_address_unified import _sql_literal
+
+    async with preserve_transaction_sql_settings(fhir.db, preserved_gucs, _sql_literal):
+        return await _execute_worker_body(
+            fhir,
+            sql_text,
+            query_param_dict,
+            plan=plan,
+            analyze_refs=analyze_refs,
+            truncate_refs=truncate_refs,
+            planner_settings=planner_settings,
+        )
 
 
 def _format_progress_tick(
@@ -734,6 +785,35 @@ async def _run_stage0_selective_locations(
     return loc_total, keyed_total
 
 
+async def _run_role_stage_with_timing(
+    jobs: list[Any],
+    plan: ParallelRolePlan,
+    progress_stage: str,
+    progress_unit: str,
+) -> tuple[int, float]:
+    """Execute one role stage via _run_bounded and return (total_rows, max_worker_seconds)."""
+    worker_durations: list[float] = []
+
+    async def _timed_job(job_fn: Any) -> Any:
+        job_started = time.monotonic()
+        try:
+            return await job_fn()
+        finally:
+            worker_durations.append(time.monotonic() - job_started)
+
+    timed_jobs = [lambda job_fn=job_fn: _timed_job(job_fn) for job_fn in jobs]
+    total_rows = sum(
+        await _run_bounded(
+            timed_jobs,
+            plan.concurrency,
+            progress_stage=progress_stage,
+            progress_unit=progress_unit,
+            heartbeat_enabled=plan.use_separate_transactions,
+        )
+    )
+    return total_rows, max(worker_durations, default=0.0)
+
+
 async def _run_stage1_map(
     fhir: Any,
     context_by_name: dict[str, str],
@@ -755,21 +835,20 @@ async def _run_stage1_map(
             ),
             query_param_dict,
             plan=plan,
+            planner_settings=_STAGE1_PLANNER_SETTINGS,
         )
         for ctid_predicate in plan.ctid_predicates
     ]
-    stage1_total = sum(
-        await _run_bounded(
-            stage1_jobs,
-            plan.concurrency,
-            progress_stage="practitioner_role stage1",
-            progress_unit="chunks",
-            heartbeat_enabled=plan.use_separate_transactions,
-        )
+    stage1_total, max_worker_seconds = await _run_role_stage_with_timing(
+        stage1_jobs,
+        plan,
+        "practitioner_role stage1",
+        "chunks",
     )
     await overlay_keys.report_step(
         f"practitioner_role stage1 chunks={len(plan.ctid_predicates)} "
-        f"rows={stage1_total} seconds={time.monotonic() - started:.0f}"
+        f"rows={stage1_total} seconds={time.monotonic() - started:.0f} "
+        f"max_worker_seconds={max_worker_seconds:.1f}"
     )
     return stage1_total
 
@@ -784,7 +863,7 @@ async def _run_stage2a_join(
     final_scratch: _PartitionedScratch,
     plan: ParallelRolePlan,
 ) -> int:
-    """Hash-join each location partition locally and route joined rows by address_key partition."""
+    """Hash-join each location partition locally and route joined rows by (address_key, npi) partition."""
     started = time.monotonic()
     jobs = []
     for part_idx, role_child_ref in enumerate(role_scratch.child_refs):
@@ -813,18 +892,16 @@ async def _run_stage2a_join(
                 truncate_refs=ar,
             )
         )
-    joined_total = sum(
-        await _run_bounded(
-            jobs,
-            plan.concurrency,
-            progress_stage="practitioner_role stage2a",
-            progress_unit="partitions",
-            heartbeat_enabled=plan.use_separate_transactions,
-        )
+    joined_total, max_worker_seconds = await _run_role_stage_with_timing(
+        jobs,
+        plan,
+        "practitioner_role stage2a",
+        "partitions",
     )
     await overlay_keys.report_step(
         f"practitioner_role stage2a partitions={plan.partition_count} "
-        f"rows={joined_total} seconds={time.monotonic() - started:.0f}"
+        f"rows={joined_total} seconds={time.monotonic() - started:.0f} "
+        f"max_worker_seconds={max_worker_seconds:.1f}"
     )
     return joined_total
 
@@ -836,7 +913,7 @@ async def _run_stage2b_reduce(
     final_scratch: _PartitionedScratch,
     plan: ParallelRolePlan,
 ) -> int:
-    """Collapse each address_key partition, attach archive/address fields, and insert into stage."""
+    """Collapse each (address_key, npi) partition, attach archive/address fields, and insert into stage."""
     started = time.monotonic()
     published_at = await fhir.db.scalar("SELECT now()::timestamp without time zone;")
     reduce_param_by_name = {"published_at": published_at}
@@ -857,21 +934,20 @@ async def _run_stage2b_reduce(
             plan=plan,
             analyze_refs=(child_ref,),
             truncate_refs=(child_ref,),
+            planner_settings=_STAGE2B_PLANNER_SETTINGS,
         )
         for child_ref in final_scratch.child_refs
     ]
-    inserted_total = sum(
-        await _run_bounded(
-            stage2b_jobs,
-            plan.concurrency,
-            progress_stage="practitioner_role stage2b",
-            progress_unit="partitions",
-            heartbeat_enabled=plan.use_separate_transactions,
-        )
+    inserted_total, max_worker_seconds = await _run_role_stage_with_timing(
+        stage2b_jobs,
+        plan,
+        "practitioner_role stage2b",
+        "partitions",
     )
     await overlay_keys.report_step(
         f"practitioner_role stage2b partitions={plan.final_partition_count} "
-        f"rows={inserted_total} seconds={time.monotonic() - started:.0f}"
+        f"rows={inserted_total} seconds={time.monotonic() - started:.0f} "
+        f"max_worker_seconds={max_worker_seconds:.1f}"
     )
     return inserted_total
 

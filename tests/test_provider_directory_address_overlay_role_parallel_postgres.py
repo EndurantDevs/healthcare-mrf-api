@@ -357,7 +357,7 @@ def test_partition_count_and_work_mem_validation(monkeypatch):
     assert role_parallel.partition_count_for_pages(2_000_000) == 64
     assert role_parallel.final_partition_count_for_pages(50_000) == 8
     assert role_parallel.final_partition_count_for_pages(250_000) == 16
-    assert role_parallel.final_partition_count_for_pages(2_000_000) == 64
+    assert role_parallel.final_partition_count_for_pages(2_000_000) == 128
     monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_WORK_MEM", "512MB")
     assert role_parallel.configured_role_work_mem() == "512MB"
     monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_WORK_MEM", "512MB; DROP TABLE users")
@@ -522,6 +522,7 @@ async def test_parallel_role_insert_matches_single_statement_bit_for_bit(monkeyp
         )
 
         monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", "0")
+        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_SCOPED_SMALL_MAX_ROWS", "0")
         monkeypatch.setenv("HLTHPRT_OVERLAY_STAGING_CONCURRENCY", "4")
         if overlay_keys._native_location_batch(fhir) is None:
             monkeypatch.setattr(role_parallel, "_is_parallel_role_enabled", lambda _fhir: True)
