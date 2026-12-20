@@ -1226,3 +1226,75 @@ async def test_sweep_expired_publication_requests_unblocks_retirement(compact_pu
         fixture.connection, keep_recent=1, control_schema=fixture.control_schema, execute=True
     )
     assert gen_report["state"] == "retired" and gen_report["generation_ids"] == [first.generation_id]
+
+
+async def _draft_catalog(fixture, manifest, generation, predecessor):
+    """Leave one prepared catalog that was built to follow ``predecessor`` and never published."""
+    schema = await _catalog(fixture, manifest, generation, published=False)
+    await fixture.connection.execute(
+        f'UPDATE "{fixture.control_schema}".registry_fhir_catalog_snapshot SET custody_json='
+        "jsonb_build_object('preparation',jsonb_build_object('previous_metadata_generation',$2::text)) "
+        "WHERE schema_name=$1",
+        schema,
+        predecessor,
+    )
+    await fixture.connection.execute(
+        "INSERT INTO hp_snapshot_retention.preparation(preparation_id,node_id,importer_id,dataset_key,run_id,"
+        "generation_id,publication_fence,admission_sha256,admission) "
+        "VALUES($1,$2,'catalog','catalog',$3,$4,$5,$6,'{}')",
+        UUID(schema.removeprefix("fhir_catalog_")),
+        fixture.control_schema,
+        schema,
+        uuid4(),
+        uuid4(),
+        "d" * 64,
+    )
+    return schema
+
+
+async def test_sweep_retires_generation_held_by_superseded_work(compact_publication_db):
+    """A dead publication and its catalog stop holding a replaced generation after an hour, not two days."""
+    from process.registry_record_store import RegistryActor
+
+    fixture = compact_publication_db
+    connection, control = fixture.connection, f'"{fixture.control_schema}"'
+    first = await _generation(fixture, 0)
+    first_catalog = await _catalog(fixture, first, "a" * 64)
+    request_id = await _enqueue_and_claim_reactivation(
+        fixture, RegistryActor("platform_admin", uuid4(), "system"), first.generation_id, first.generation_id, "dead"
+    )
+    current = await _generation(fixture, first.generation_id, networks=(88, 42))
+    current_catalog = await _catalog(fixture, current, "b" * 64)
+    await connection.execute(f"UPDATE {control}.network_serving_control SET metadata_generation=$1", "b" * 64)
+    replaced_draft = await _draft_catalog(fixture, first, "c" * 64, "a" * 64)
+    current_draft = await _draft_catalog(fixture, current, "e" * 64, "b" * 64)
+
+    async def sweep_after(age):
+        await connection.execute(
+            f"UPDATE {control}.registry_publication_request SET lease_expires_at=clock_timestamp()-$1::interval", age
+        )
+        await connection.execute(
+            "UPDATE hp_snapshot_retention.preparation SET updated_at=clock_timestamp()-$1::interval "
+            "WHERE node_id=$2 AND importer_id='catalog'",
+            age,
+            fixture.control_schema,
+        )
+        report = await retention_sweep.run_storage_retention_sweep(
+            connection, control_schema=fixture.control_schema, keep_recent=1, drain_seconds=0, should_execute=True
+        )
+        return report["steps"]
+
+    early = await sweep_after(timedelta(minutes=30))
+    assert early["expired_publication_requests"]["request_ids"] == []
+    assert early["unpublished_fhir_catalogs"]["schemas"] == []
+    assert early["network_generations"]["state"] == "deferred"
+
+    late = await sweep_after(timedelta(hours=2))
+    assert late["expired_publication_requests"]["request_ids"] == [request_id]
+    assert late["unpublished_fhir_catalogs"]["schemas"] == [replaced_draft]
+    assert late["network_generations"]["generation_ids"] == [first.generation_id]
+    remaining = await connection.fetch(
+        "SELECT nspname FROM pg_namespace WHERE nspname=ANY($1::text[])",
+        [first.schema_name, first_catalog, replaced_draft, current.schema_name, current_catalog, current_draft],
+    )
+    assert {entry["nspname"] for entry in remaining} == {current.schema_name, current_catalog, current_draft}

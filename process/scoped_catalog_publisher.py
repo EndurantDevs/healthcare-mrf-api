@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -17,6 +18,8 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 PREFIX = "HLTHPRT_SCOPED_CATALOG_PUBLISHER_"
+CLEANUP_SECONDS = 30
+logger = logging.getLogger(__name__)
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 
 
@@ -140,9 +143,24 @@ async def run_publisher(settings, attempt):
                             native.native_copy_projection, settings.max_copy_bytes, settings.timeout_seconds
                         ),
                     )
-            return result
+        await _drop_replaced_copies(engine, settings.schema)
+        return result
     finally:
         await engine.dispose()
+
+
+async def _drop_replaced_copies(engine, schema):
+    """Free older retained copies after the commit; a failure never changes the publication result."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from process.shared_catalog_writer_publication import drop_replaced_copies
+
+    try:
+        async with asyncio.timeout(CLEANUP_SECONDS), AsyncSession(engine) as session:
+            await drop_replaced_copies(session, schema)
+    except Exception as error:
+        sqlstate = getattr(getattr(error, "orig", None), "sqlstate", None)
+        logger.warning("replaced catalog copies were not cleaned up: %s %s", type(error).__name__, sqlstate)
 
 
 def main(arguments=None):

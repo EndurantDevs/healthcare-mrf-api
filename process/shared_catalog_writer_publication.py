@@ -1,10 +1,12 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Publish prepared source dictionaries and companion tables in a single transaction."""
 
+import logging
 from dataclasses import replace
 from uuid import uuid4
 
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from db.connection import db
 from db.models import CodeCatalog, CodeCrosswalk
@@ -16,6 +18,7 @@ from process import shared_catalog_writer_handoff as handoffs
 from process import shared_catalog_writer_stage as stage
 
 CLAIMS = {"claims-pricing", "claims-procedures"}
+logger = logging.getLogger(__name__)
 
 
 async def _merge_drug_input(session, input_schema, target_schema):
@@ -271,6 +274,37 @@ async def complete_writer_handoff(session, run, handoff, settings, *, source_cop
         raise ValueError("catalog writer is not pending")
     await _prepare_writer(session, current, handoff, settings, source_copy)
     return {"run_id": run["run_id"], "status": "succeeded", "replayed": False}
+
+
+async def drop_replaced_copies(session, live):
+    """Drop retained copies of publications that a newer one replaced; rollback_writer already refuses them."""
+    async with session.begin():
+        replaced = await session.execute(
+            text(
+                "SELECT DISTINCT n.nspname FROM (SELECT importer,metrics::jsonb->'scoped_catalog_publication' receipt "
+                f"FROM {storage.qualified(live, 'import_run')} WHERE status='succeeded' "
+                "AND importer=ANY(CAST(:importers AS text[]))) run "
+                f"JOIN {storage.qualified(live, 'catalog_writer_generation')} slot ON slot.importer="
+                "CASE run.importer WHEN 'claims-procedures' THEN 'claims-pricing' ELSE run.importer END "
+                "JOIN pg_catalog.pg_namespace n ON n.nspname=run.receipt->>'retained_schema' "
+                "WHERE n.nspname ~ '^reference_family_predecessor_[0-9a-f]{32}$' "
+                "AND run.receipt->>'generation' IS DISTINCT FROM slot.generation::text ORDER BY n.nspname"
+            ),
+            {"importers": sorted(handoffs.IMPORTERS)},
+        )
+        schemas = replaced.scalars().all()
+    for schema in schemas:
+        try:
+            async with session.begin():
+                await session.execute(text("SET LOCAL lock_timeout='500ms'"))
+                tables = await session.execute(
+                    text("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=:schema ORDER BY tablename"),
+                    {"schema": schema},
+                )
+                await _drop_input(session, schema, tables.scalars().all())
+        except DBAPIError as error:
+            # A copy that is still being read stays until the next publication.
+            logger.warning("kept replaced catalog copy %s: %s", schema, getattr(error.orig, "sqlstate", None))
 
 
 async def rollback_writer(session, receipt, settings):
