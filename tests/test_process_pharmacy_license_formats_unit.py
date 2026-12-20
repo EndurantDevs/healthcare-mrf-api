@@ -1,12 +1,15 @@
-import importlib
 import datetime
+import importlib
 import io
 import zipfile
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 import pytest
 
 pharmacy_license = importlib.import_module("process.pharmacy_license")
+
+
 def test_create_aspnet_adapter_spec_for_supported_state():
     source = pharmacy_license.StateSource(
         state_code="NJ",
@@ -17,7 +20,7 @@ def test_create_aspnet_adapter_spec_for_supported_state():
     spec = pharmacy_license._create_aspnet_adapter_spec(source)
 
     assert spec is not None
-    assert "newjersey.mylicense.com" in spec.search_url
+    assert urlsplit(spec.search_url).hostname == "newjersey.mylicense.com"
 
 
 def test_to_date_supports_us_date_formats():
@@ -201,10 +204,7 @@ def test_identifier_and_source_normalizers_cover_supported_edge_cases():
     assert pharmacy_license._normalize_city_for_match("  New-York  ") == "new york"
     assert pharmacy_license._normalize_name_for_match(None) is None
     assert pharmacy_license._normalize_name_for_match("Acme Pharmacy, Inc.") == "acmepharmacyinc"
-    assert (
-        pharmacy_license._normalize_name_for_match("Acme Pharmacy, Inc.", loose=True)
-        == "acmepharmacy"
-    )
+    assert pharmacy_license._normalize_name_for_match("Acme Pharmacy, Inc.", loose=True) == "acmepharmacy"
     assert pharmacy_license._iter_name_variants_for_match(None) == []
     assert pharmacy_license._unique_mapping({"A": {1}, "B": {2, 3}}) == {"A": 1}
     assert pharmacy_license._state_code_for_name("  New   York ") == "NY"
@@ -253,34 +253,46 @@ def test_state_npi_resolver_uses_each_partd_name_fallback_level():
         partd_name_fallback_enabled=True,
     )
 
-    assert resolver.resolve(
-        license_number="MA-PH-1",
-        entity_name=None,
-        dba_name=None,
-        city=None,
-        zip_code=None,
-    ) == 1111111111
-    assert resolver.resolve(
-        license_number=None,
-        entity_name="City RX",
-        dba_name=None,
-        city="Boston",
-        zip_code=None,
-    ) == 2222222222
-    assert resolver.resolve(
-        license_number=None,
-        entity_name="Name RX",
-        dba_name=None,
-        city=None,
-        zip_code=None,
-    ) == 3333333333
-    assert resolver.resolve(
-        license_number=None,
-        entity_name="Missing RX",
-        dba_name=None,
-        city=None,
-        zip_code=None,
-    ) is None
+    assert (
+        resolver.resolve(
+            license_number="MA-PH-1",
+            entity_name=None,
+            dba_name=None,
+            city=None,
+            zip_code=None,
+        )
+        == 1111111111
+    )
+    assert (
+        resolver.resolve(
+            license_number=None,
+            entity_name="City RX",
+            dba_name=None,
+            city="Boston",
+            zip_code=None,
+        )
+        == 2222222222
+    )
+    assert (
+        resolver.resolve(
+            license_number=None,
+            entity_name="Name RX",
+            dba_name=None,
+            city=None,
+            zip_code=None,
+        )
+        == 3333333333
+    )
+    assert (
+        resolver.resolve(
+            license_number=None,
+            entity_name="Missing RX",
+            dba_name=None,
+            city=None,
+            zip_code=None,
+        )
+        is None
+    )
     assert resolver.stats == {"license": 1, "name_city": 1, "name": 1}
 
 
@@ -310,10 +322,13 @@ def test_aspnet_form_helpers_cover_empty_and_fallback_paths():
     assert pharmacy_license._extract_select_options(page_html, "missing") == []
     assert pharmacy_license._pick_pharmacy_option([]) is None
     assert pharmacy_license._pick_pharmacy_option(options) == "PH"
-    assert pharmacy_license._pick_pharmacy_option(
-        [("TECH", "Pharmacy Technician"), ("RX", "Retail Pharmacy")],
-        prefer_facility=True,
-    ) == "RX"
+    assert (
+        pharmacy_license._pick_pharmacy_option(
+            [("TECH", "Pharmacy Technician"), ("RX", "Retail Pharmacy")],
+            prefer_facility=True,
+        )
+        == "RX"
+    )
     assert pharmacy_license._pick_pharmacy_option([("GRAD", "Graduate Pharmacist")]) == "GRAD"
     assert pharmacy_license._pick_pharmacy_option([("MD", "Physician")]) is None
     assert pharmacy_license._pick_exact_option(options, "") is None
@@ -322,14 +337,17 @@ def test_aspnet_form_helpers_cover_empty_and_fallback_paths():
     assert pharmacy_license._extract_form_action("<div />", "https://example.com/search") == (
         "https://example.com/search"
     )
-    assert pharmacy_license._extract_form_action(
-        "<form action='results.aspx'>",
-        "https://example.com/search",
-    ) == "https://example.com/results.aspx"
+    assert (
+        pharmacy_license._extract_form_action(
+            "<form action='results.aspx'>",
+            "https://example.com/search",
+        )
+        == "https://example.com/results.aspx"
+    )
     assert pharmacy_license._hydrate_row_with_address_parts({"Name": "A"}) == {"Name": "A"}
-    assert pharmacy_license._hydrate_row_with_address_parts(
-        {"Address": "not a city-state-zip"}
-    ) == {"Address": "not a city-state-zip"}
+    assert pharmacy_license._hydrate_row_with_address_parts({"Address": "not a city-state-zip"}) == {
+        "Address": "not a city-state-zip"
+    }
     assert pharmacy_license._hydrate_row_with_address_parts(
         {"Address": "Boston MA 02108", "City": "Boston", "State": "MA"}
     ) == {"Address": "Boston MA 02108", "City": "Boston", "State": "MA"}

@@ -57,7 +57,7 @@ from db.models import (
     MRFUrlObservation,
     db,
 )
-from process.ext.utils import ensure_database, push_objects
+from process.ext.utils import ensure_database, is_matching_host, normalized_url_hostname, push_objects
 from process.import_status_events import (
     enqueue_status_event,
     flush_terminal_status_event,
@@ -1172,7 +1172,7 @@ def classify_hosting_platform(url: str | None) -> str | None:
         return "ebms_caa_directory"
     if host == "data.sccgov.org" and path == "/data.json":
         return "socrata_data_json_mrf_catalog"
-    if host.endswith("sapphiremrfhub.com"):
+    if is_matching_host(host, "sapphiremrfhub.com"):
         return "sapphire"
     if host == "mrf.healthsparq.com" and path.endswith("/latest_metadata.json"):
         return "healthsparq_direct_metadata"
@@ -1472,7 +1472,7 @@ def classify_hosting_platform(url: str | None) -> str | None:
         return "html_delegated_mrf_links"
     if host == "www.myhealthbenefits.com" and path.startswith("/myhealthbenefits/home/mrfs"):
         return "html_mrf_with_healthcarebluebook"
-    if host.endswith("lucenthealth.com") and path.startswith("/transparency-in-coverage"):
+    if is_matching_host(host, "lucenthealth.com") and path.startswith("/transparency-in-coverage"):
         return "html_mrf_with_healthcarebluebook"
     if host in {"hpitpa.com", "www.hpitpa.com"} and "transparency-in-coverage-machine-readable-files" in path:
         return "html_mrf_with_healthcarebluebook"
@@ -1511,25 +1511,23 @@ def classify_hosting_platform(url: str | None) -> str | None:
         return "bcbsmn_monthly_toc"
     if host in {"www.upmchealthplan.com", "upmchealthplan.com"} and "transparency-in-coverage/mrf" in path:
         return "upmc_monthly_toc"
-    if host.endswith("cigna.com") and ("machine-readable" in path or "/static/mrf/" in path):
+    if is_matching_host(host, "cigna.com") and ("machine-readable" in path or "/static/mrf/" in path):
         return "cigna_static_mrf_lookup"
-    if "healthsparq.com" in host:
+    if is_matching_host(host, "healthsparq.com"):
         return "healthsparq"
-    if "sapphiremrfhub.com" in host:
-        return "sapphire"
     if path.endswith("_directory.json") and any(token in path for token in ("mrf", "tcr", "toc", "aso")):
         return "json_mrf_directory_links"
-    if "health1.aetna.com" in host or "health1.firsthealth.com" in host or "health1.meritain.com" in host:
+    if is_matching_host(host, "health1.aetna.com", "health1.firsthealth.com", "health1.meritain.com"):
         return "aetna_health1"
-    if "mrfdata.hmhs.com" in host:
+    if is_matching_host(host, "mrfdata.hmhs.com"):
         return "highmark_hmhs"
     if "asomrf" in raw:
         return "bcbs_asomrf"
     if _is_direct_toc_url(raw):
         return "direct_toc"
-    if "changehealthcare.com" in host:
+    if is_matching_host(host, "changehealthcare.com"):
         return "change_healthcare"
-    if "amazonaws.com" in host or ".s3." in host:
+    if is_matching_host(host, "amazonaws.com") or ".s3." in normalized_url_hostname(host):
         return "s3"
     return "custom" if host else None
 
@@ -6996,7 +6994,7 @@ def _html_mrf_directory_urls(html_text: str, *, base_url: str) -> list[str]:
         text = f"{path} {_clean_text(candidate.get('label'))}".lower().replace("_", "-")
         if host == "github.com" and path.startswith("/cmsgov/price-transparency-guide"):
             continue
-        if host.endswith("cms.gov") and "price-transparency" in path:
+        if is_matching_host(host, "cms.gov") and "price-transparency" in path:
             continue
         is_azure_html_mrf_listing = (
             host.endswith(".blob.core.windows.net")
@@ -8255,14 +8253,13 @@ def _cmstic_brand_from_url(url: str) -> str | None:
 
 
 def _cmstic_brand_candidates_from_url(url: str, resolver: dict[str, Any]) -> list[str]:
-    parsed = urlsplit(str(url or ""))
-    host = parsed.netloc.lower()
+    host = normalized_url_hostname(url)
     brand = _cmstic_brand_from_url(url)
     if brand:
         return [brand]
     configured = resolver.get("default_brands_by_host")
     configured = configured if isinstance(configured, dict) else {}
-    brands = configured.get(host) or configured.get(host.lstrip("www."))
+    brands = configured.get(host) or configured.get(host.removeprefix("www."))
     if isinstance(brands, str):
         brands = [brands]
     if isinstance(brands, list):
@@ -8275,11 +8272,11 @@ def _cmstic_brand_candidates_from_url(url: str, resolver: dict[str, Any]) -> lis
                 deduped_brands.append(item)
         if deduped_brands:
             return deduped_brands
-    if "amerihealthnj.com" in host:
+    if is_matching_host(host, "amerihealthnj.com"):
         return ["ahnj", "ahnjhmo"]
-    if "amerihealth.com" in host:
+    if is_matching_host(host, "amerihealth.com"):
         return ["ahpa"]
-    if "ibx.com" in host:
+    if is_matching_host(host, "ibx.com"):
         return ["qcc"]
     return []
 
@@ -9019,7 +9016,7 @@ def _is_html_mrf_toc_url(url: str | None, label: str | None = None) -> bool:
         return True
     if path.endswith((".json", ".json.gz")):
         return _is_html_json_mrf_toc(path, text)
-    if "sapphiremrfhub.com" in host and "/tocs/" in path:
+    if is_matching_host(host, "sapphiremrfhub.com") and "/tocs/" in path:
         return True
     if "name=table-of-contents" in query and "ext=json" in query:
         return True
@@ -10103,7 +10100,8 @@ def _anthem_status_urls_from_script(script_text: str) -> list[str]:
     return [
         url
         for url in _embedded_http_urls(script_text)
-        if urlsplit(url).netloc.endswith("amazonaws.com") and urlsplit(url).path.endswith("/status.json")
+        if is_matching_host(url, "amazonaws.com", require_clean_http=True)
+        and urlsplit(url).path.endswith("/status.json")
     ]
 
 
@@ -13257,7 +13255,7 @@ def _is_direct_toc_url(url: str | None) -> bool:
         return True
     if path.endswith((".json", ".json.gz")) and (_mrf_file_type_from_text(url) == "table-of-contents"):
         return True
-    if "sapphiremrfhub.com" in host and "/tocs/" in path:
+    if is_matching_host(host, "sapphiremrfhub.com") and "/tocs/" in path:
         return True
     if "name=table-of-contents" in query and "ext=json" in query:
         return True
@@ -13273,8 +13271,8 @@ async def _resolve_uhc_blob_listing(
     resolver: dict[str, Any],
     session: aiohttp.ClientSession,
 ) -> list[CrawlTarget]:
-    host = _domain(url) or ""
-    configured_paths = resolver.get("optum_path_templates") if "optum.com" in host else resolver.get("path_templates")
+    path_key = "optum_path_templates" if is_matching_host(url, "optum.com") else "path_templates"
+    configured_paths = resolver.get(path_key)
     paths = [str(path) for path in configured_paths or () if str(path).strip()]
     target_query = _source_target_payer_query(source_row)
     max_targets = _as_int(resolver.get("max_targets"))

@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import datetime
+from urllib.parse import urlsplit
+
 import pytest
 
 from process.provider_directory_fhir_census_binding import (
@@ -22,10 +24,7 @@ from process.provider_directory_fhir_census_contract import (
     validate_current_version_census_runtime,
 )
 
-
-EXACT_STRATEGY = (
-    ProviderDirectoryFHIRAcquisitionStrategy.CUTOFF_BOUNDED_CURRENT_VERSION_CENSUS.value
-)
+EXACT_STRATEGY = ProviderDirectoryFHIRAcquisitionStrategy.CUTOFF_BOUNDED_CURRENT_VERSION_CENSUS.value
 CUTOFF = "2026-08-01T12:00:00.000000Z"
 RESOURCE_TYPES = ("Organization", "Practitioner")
 
@@ -58,25 +57,13 @@ def _source_record():
         "metadata_json": {
             "provider_directory_manual_only": True,
             CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD: EXACT_STRATEGY,
-            CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD: (
-                CURRENT_VERSION_CENSUS_SMILE_CONTINUATION_STRATEGY
-            ),
+            CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD: (CURRENT_VERSION_CENSUS_SMILE_CONTINUATION_STRATEGY),
             "provider_directory_supported_resources": list(RESOURCE_TYPES),
-            "provider_directory_fully_enumerable_resources": list(
-                RESOURCE_TYPES
-            ),
-            "provider_directory_expected_nonempty_resources": [
-                "Organization"
-            ],
+            "provider_directory_fully_enumerable_resources": list(RESOURCE_TYPES),
+            "provider_directory_expected_nonempty_resources": ["Organization"],
             CURRENT_VERSION_CENSUS_START_URLS_FIELD: {
-                "Organization": (
-                    "https://directory.example.test/fhir/Organization?"
-                    "status=active"
-                ),
-                "Practitioner": (
-                    "https://directory.example.test/fhir/Practitioner?"
-                    "active=true"
-                ),
+                "Organization": ("https://directory.example.test/fhir/Organization?status=active"),
+                "Practitioner": ("https://directory.example.test/fhir/Practitioner?active=true"),
             },
         },
     }
@@ -88,9 +75,7 @@ def _bind_source_record(source_record):
 
 def _bound_contract(start_url_map):
     source_record = _source_record()
-    source_record["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD] = (
-        start_url_map
-    )
+    source_record["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD] = start_url_map
     return _bind_source_record(source_record)
 
 
@@ -153,9 +138,7 @@ def test_canonical_base_requires_unambiguous_public_https_host(invalid_base):
     ),
 )
 def test_reviewed_start_url_uses_same_public_https_rules(invalid_start_url):
-    start_url_map = dict(
-        _source_record()["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD]
-    )
+    start_url_map = dict(_source_record()["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD])
     start_url_map["Organization"] = invalid_start_url
 
     with pytest.raises(ValueError, match="base_url_invalid"):
@@ -163,17 +146,20 @@ def test_reviewed_start_url_uses_same_public_https_rules(invalid_start_url):
 
 
 def test_reviewed_start_url_allows_explicit_default_https_port():
-    start_url_map = dict(
-        _source_record()["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD]
-    )
-    start_url_map["Organization"] = (
-        "https://directory.example.test:443/fhir/Organization?status=active"
-    )
+    start_url_map = dict(_source_record()["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD])
+    start_url_map["Organization"] = "https://directory.example.test:443/fhir/Organization?status=active"
 
-    assert _bound_contract(start_url_map).start_url(
-        "Organization",
-        100,
-    ).startswith("https://directory.example.test:443/")
+    parsed_start_url = urlsplit(
+        _bound_contract(start_url_map).start_url(
+            "Organization",
+            100,
+        )
+    )
+    assert (parsed_start_url.scheme, parsed_start_url.netloc, parsed_start_url.path) == (
+        "https",
+        "directory.example.test:443",
+        "/fhir/Organization",
+    )
 
 
 @pytest.mark.parametrize(
@@ -185,9 +171,7 @@ def test_reviewed_start_url_allows_explicit_default_https_port():
     ),
 )
 def test_reviewed_start_url_rejects_inherited_cutoff(last_updated_filter):
-    start_url_map = dict(
-        _source_record()["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD]
-    )
+    start_url_map = dict(_source_record()["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD])
     start_url_map["Organization"] += f"&{last_updated_filter}"
 
     with pytest.raises(ValueError, match="contains_last_updated"):
@@ -195,9 +179,7 @@ def test_reviewed_start_url_rejects_inherited_cutoff(last_updated_filter):
 
 
 def test_request_accepts_json_resource_vector():
-    assert _request(resources='["Organization"]'.strip()).resources == (
-        "Organization",
-    )
+    assert _request(resources='["Organization"]'.strip()).resources == ("Organization",)
 
 
 @pytest.mark.parametrize(
@@ -218,10 +200,13 @@ def test_request_rejects_malformed_required_fields(task_override, error):
 
 
 def test_configured_request_is_absent_without_census_fields():
-    assert current_version_census_request(
-        {"provider_directory_acquisition_strategy": "configured"},
-        allowed_resources=RESOURCE_TYPES,
-    ) is None
+    assert (
+        current_version_census_request(
+            {"provider_directory_acquisition_strategy": "configured"},
+            allowed_resources=RESOURCE_TYPES,
+        )
+        is None
+    )
 
 
 def test_request_rejects_naive_validation_clock():
@@ -345,9 +330,7 @@ def test_reviewed_start_url_map_rejects_unbound_or_ambiguous_shapes(
     error,
 ):
     source_record = _source_record()
-    source_record["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD] = (
-        start_url_map
-    )
+    source_record["metadata_json"][CURRENT_VERSION_CENSUS_START_URLS_FIELD] = start_url_map
 
     with pytest.raises(ValueError, match=error):
         _bind_source_record(source_record)

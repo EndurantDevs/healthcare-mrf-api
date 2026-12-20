@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from random import choice
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 import aiohttp
 import humanize
@@ -39,6 +39,54 @@ HTTP_CHUNK_SIZE = 1024 * 1024
 PARALLEL_DOWNLOAD_THRESHOLD_BYTES = int(os.getenv("HLTHPRT_PARALLEL_DOWNLOAD_THRESHOLD_BYTES", str(100 * 1024 * 1024)))
 PARALLEL_DOWNLOAD_WORKERS = max(int(os.getenv("HLTHPRT_PARALLEL_DOWNLOAD_WORKERS", "8")), 2)
 DEFAULT_PARALLEL_DOWNLOAD_DISABLED_HOSTS = "www22.elevancehealth.com"
+
+
+def normalized_url_hostname(host_or_url: str | None) -> str:
+    """Extract a normalized lowercase hostname from an HTTP(S) URL or netloc."""
+    raw_target = str(host_or_url or "").strip()
+    if not raw_target:
+        return ""
+    if "://" in raw_target or raw_target.startswith("//"):
+        candidate = raw_target
+    elif "@" in raw_target and ":" in raw_target.split("@", 1)[0]:
+        return ""
+    else:
+        candidate = f"//{raw_target}"
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+    except ValueError:
+        return ""
+    if parsed.scheme and parsed.scheme.lower() not in {"http", "https"}:
+        return ""
+    return (hostname or "").lower().rstrip(".")
+
+
+def is_matching_host(
+    host_or_url: str | None,
+    *allowed_domains: str,
+    require_clean_http: bool = False,
+) -> bool:
+    """Return whether a URL or netloc matches any allowed domain or its subdomains."""
+    if require_clean_http:
+        raw_target = str(host_or_url or "").strip()
+        try:
+            parsed = urlsplit(raw_target)
+            _ = parsed.port
+            hostname = (parsed.hostname or "").lower().rstrip(".")
+        except ValueError:
+            return False
+        if parsed.scheme.lower() not in {"http", "https"} or parsed.username is not None or parsed.password is not None:
+            return False
+    else:
+        hostname = normalized_url_hostname(host_or_url)
+    if not hostname:
+        return False
+    for domain_name in allowed_domains:
+        normalized_domain = domain_name.lower().strip(".")
+        if normalized_domain and (hostname == normalized_domain or hostname.endswith(f".{normalized_domain}")):
+            return True
+    return False
 
 
 def _parse_size_bytes(raw_value: str, default_bytes: int) -> int:
@@ -1137,8 +1185,10 @@ async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int
                         )
                     return
                 except ValueError as exc:
-                    print(f"INPUT arr: {obj_list}")
-                    print(exc)
+                    print(
+                        f"copy_records_to_table rejected {len(obj_list)} row(s) "
+                        f"for {cls.__tablename__}: {type(exc).__name__}"
+                    )
                 except (UndefinedTableError, SQLAlchemyError, InterfaceError) as err:
                     if _is_missing_table_error(err):
                         return await _retry_after_missing_table(err)
@@ -1233,8 +1283,9 @@ async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int
                     records=_iter_copy_records(obj_list, column_list),
                 )
         except ValueError as exc:
-            print(f"INPUT arr: {obj_list}")
-            print(exc)
+            print(
+                f"copy_records_to_table rejected {len(obj_list)} row(s) for {cls.__tablename__}: {type(exc).__name__}"
+            )
         except UndefinedTableError as err:
             return await _retry_after_missing_table(err)
         except (
