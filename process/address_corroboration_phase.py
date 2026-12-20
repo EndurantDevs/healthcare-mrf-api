@@ -100,6 +100,7 @@ class _CorroborationAvailability:
     has_hospital_second_line_col: bool
     has_npi_registry_dates: bool
     has_addr_canon_function: bool
+    has_npi_taxonomy_table: bool = False
     named_dataset_headers: tuple[payer_corroboration.EndpointDatasetHeader, ...] = ()
 
 
@@ -448,6 +449,50 @@ async def _has_npi_registry_dates(db_schema: str, callbacks: PayerCorroborationC
         and await callbacks.has_table_column(db_schema, "npi", "npi")
         and await callbacks.has_table_column(db_schema, "npi", "last_update_date")
         and await callbacks.has_table_column(db_schema, "npi", "certification_date")
+    )
+
+
+async def _has_npi_taxonomy_table(db_schema: str, callbacks: PayerCorroborationCallbacks) -> bool:
+    """Verify current_user can SELECT V13 taxonomy/license columns from ``npi_taxonomy``."""
+    priv_sql = (
+        "SELECT CASE WHEN to_regclass(:relation) IS NULL THEN 'missing' "
+        "WHEN (SELECT COUNT(*) = 4 FROM pg_catalog.pg_attribute "
+        "       WHERE attrelid = to_regclass(:relation) "
+        "         AND attname IN ('npi', 'healthcare_provider_taxonomy_code', "
+        "                         'healthcare_provider_primary_taxonomy_switch', "
+        "                         'provider_license_number_state_code') "
+        "         AND NOT attisdropped) "
+        "THEN (CASE WHEN (SELECT bool_and(has_column_privilege(current_user, attrelid, attname, 'SELECT')) "
+        "                  FROM pg_catalog.pg_attribute "
+        "                 WHERE attrelid = to_regclass(:relation) "
+        "                   AND attname IN ('npi', 'healthcare_provider_taxonomy_code', "
+        "                                   'healthcare_provider_primary_taxonomy_switch', "
+        "                                   'provider_license_number_state_code') "
+        "                   AND NOT attisdropped) "
+        "      THEN 'readable' ELSE 'unreadable' END) "
+        "ELSE 'missing_columns' END;"
+    )
+    relation = f'"{db_schema}"."npi_taxonomy"'
+    state: Any = None
+    if preparation_admission._ADMISSION.get() is not None:
+        state = await preparation_admission.read_scalar(callbacks.database, priv_sql, relation=relation)
+    elif callable(getattr(callbacks.database, "scalar", None)):
+        state = await callbacks.database.scalar(priv_sql, relation=relation)
+    if state == "readable":
+        return True
+    if state == "unreadable":
+        raise RuntimeError(
+            "V13 payer corroboration cannot read taxonomy/license columns from "
+            f'"{db_schema}".npi_taxonomy; grant SELECT privilege on those columns before running corroboration.'
+        )
+    if state in ("missing", "missing_columns"):
+        return False
+    return (
+        await callbacks.has_table(db_schema, "npi_taxonomy")
+        and await callbacks.has_table_column(db_schema, "npi_taxonomy", "npi")
+        and await callbacks.has_table_column(db_schema, "npi_taxonomy", "healthcare_provider_taxonomy_code")
+        and await callbacks.has_table_column(db_schema, "npi_taxonomy", "healthcare_provider_primary_taxonomy_switch")
+        and await callbacks.has_table_column(db_schema, "npi_taxonomy", "provider_license_number_state_code")
     )
 
 
@@ -844,6 +889,7 @@ async def _resolve_corroboration_availability(
         has_mrf_second_line_col=mrf_l2,
         has_hospital_second_line_col=hospital_l2,
         has_npi_registry_dates=await _has_npi_registry_dates(db_schema, callbacks),
+        has_npi_taxonomy_table=await _has_npi_taxonomy_table(db_schema, callbacks),
         has_addr_canon_function=await _has_addr_canon_function(db_schema, callbacks),
         named_dataset_headers=await _resolve_named_headers(request, has_source, callbacks),
     )
@@ -974,6 +1020,7 @@ async def _run_rust_corroboration(
         has_mrf_second_line=getattr(availability, "has_mrf_second_line_col", False),
         has_hospital_second_line=getattr(availability, "has_hospital_second_line_col", False),
         has_npi_registry_dates=getattr(availability, "has_npi_registry_dates", False),
+        has_npi_taxonomy=getattr(availability, "has_npi_taxonomy_table", False),
         named_dataset_headers=getattr(availability, "named_dataset_headers", ()),
         shards=runtime.shards,
         is_fresh_stage=geo_rewrite.is_fresh_stage(request.stage_table, request.context_by_key),
@@ -1133,6 +1180,14 @@ async def _prepare_hospital_buildings(
     return hospital_table
 
 
+@dataclass(frozen=True)
+class _CorroborationDateCutoffs:
+    recent_cutoff_iso: str
+    stale_primary_cutoff_iso: str
+    recent_12m_cutoff_iso: str | None = None
+    recent_6m_cutoff_iso: str | None = None
+
+
 def _build_shard_sql_config(
     request: PayerCorroborationRequest,
     availability: _CorroborationAvailability,
@@ -1140,8 +1195,7 @@ def _build_shard_sql_config(
     hospital_table: str | None,
     remainder: int,
     *,
-    recent_cutoff_iso: str,
-    stale_primary_cutoff_iso: str,
+    date_cutoffs: _CorroborationDateCutoffs,
     source_stats_snapshot_json: str | None = None,
 ) -> payer_corroboration.ShardCorroborationSqlConfig:
     """Assemble the SQL shard configuration for one corroboration remainder."""
@@ -1161,8 +1215,11 @@ def _build_shard_sql_config(
         affected_group_table=request.affected_group_table,
         has_second_line_column=getattr(availability, "has_stage_second_line_col", False),
         has_npi_registry_dates=getattr(availability, "has_npi_registry_dates", False),
-        recent_cutoff_iso=recent_cutoff_iso,
-        stale_primary_cutoff_iso=stale_primary_cutoff_iso,
+        has_npi_taxonomy_table=getattr(availability, "has_npi_taxonomy_table", False),
+        recent_cutoff_iso=date_cutoffs.recent_cutoff_iso,
+        stale_primary_cutoff_iso=date_cutoffs.stale_primary_cutoff_iso,
+        recent_12m_cutoff_iso=date_cutoffs.recent_12m_cutoff_iso,
+        recent_6m_cutoff_iso=date_cutoffs.recent_6m_cutoff_iso,
         source_stats_snapshot_json=source_stats_snapshot_json,
     )
 
@@ -1197,8 +1254,12 @@ async def _apply_corroboration_shards(
 ) -> None:
     """Analyze the staged address table and apply SQL corroboration across all shards."""
     ref_date = payer_corroboration_rust._semantic_reference_date()
-    recent_cutoff_iso = payer_corroboration_rust._recent_cutoff_iso(ref_date)
-    stale_primary_cutoff_iso = payer_corroboration_rust._stale_primary_cutoff_iso(ref_date)
+    date_cutoffs = _CorroborationDateCutoffs(
+        recent_cutoff_iso=payer_corroboration_rust._recent_cutoff_iso(ref_date),
+        stale_primary_cutoff_iso=payer_corroboration_rust._stale_primary_cutoff_iso(ref_date),
+        recent_12m_cutoff_iso=payer_corroboration_rust._recent_12m_cutoff_iso(ref_date),
+        recent_6m_cutoff_iso=payer_corroboration_rust._recent_6m_cutoff_iso(ref_date),
+    )
 
     async def _apply_shard(remainder: int) -> None:
         shard_config = _build_shard_sql_config(
@@ -1207,8 +1268,7 @@ async def _apply_corroboration_shards(
             runtime,
             hospital_table,
             remainder,
-            recent_cutoff_iso=recent_cutoff_iso,
-            stale_primary_cutoff_iso=stale_primary_cutoff_iso,
+            date_cutoffs=date_cutoffs,
             source_stats_snapshot_json=source_stats_snapshot_json,
         )
         await callbacks.run_sql_phase(

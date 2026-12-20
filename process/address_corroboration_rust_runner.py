@@ -52,10 +52,13 @@ class RustScorerCommandConfig:
     issuer_parents_path: Path | None = None
     hospitals_path: Path | None = None
     aliases_path: Path | None = None
+    npi_taxonomy_path: Path | None = None
     credits_out: Path | None = None
     stats_out: Path | None = None
     recent_cutoff: str | None = None
     stale_primary_cutoff: str | None = None
+    recent_12m_cutoff: str | None = None
+    recent_6m_cutoff: str | None = None
     shards: int = 64
     sample_mod: int = 100
     clone_min_pairs: int = 50
@@ -92,6 +95,7 @@ class RustCorroborationConfig:
     has_mrf_second_line: bool = False
     has_hospital_second_line: bool = False
     has_npi_registry_dates: bool = False
+    has_npi_taxonomy: bool = False
     shards: int = 64
     threads: int | None = None
     named_dataset_headers: tuple[scoring.EndpointDatasetHeader, ...] = ()
@@ -138,8 +142,17 @@ def _stale_primary_cutoff_iso(reference: date | None = None) -> str:
     return scoring.subtract_calendar_months(ref, scoring.STALE_PRIMARY_LOOKBACK_MONTHS).isoformat()
 
 
-def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> list[str]:
-    """Construct exact CLI arguments for ``address_corroboration_score``."""
+def _recent_12m_cutoff_iso(reference: date | None = None) -> str:
+    ref = _semantic_reference_date(reference)
+    return scoring.subtract_calendar_months(ref, scoring.STALE_DOC_REVOKE_ESTABLISHED_MONTHS).isoformat()
+
+
+def _recent_6m_cutoff_iso(reference: date | None = None) -> str:
+    ref = _semantic_reference_date(reference)
+    return scoring.subtract_calendar_months(ref, scoring.STALE_DOC_REVOKE_FRESH_MONTHS).isoformat()
+
+
+def _resolve_rust_date_cutoffs(config: RustScorerCommandConfig) -> tuple[str, str, str | None, str | None]:
     ref = _semantic_reference_date()
     recent_cutoff = config.recent_cutoff or _recent_cutoff_iso(ref)
     stale_cutoff = config.stale_primary_cutoff or (
@@ -147,6 +160,14 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
         if config.recent_cutoff
         else _stale_primary_cutoff_iso(ref)
     )
+    recent_12m_cutoff = config.recent_12m_cutoff or (None if config.recent_cutoff else _recent_12m_cutoff_iso(ref))
+    recent_6m_cutoff = config.recent_6m_cutoff or (None if config.recent_cutoff else _recent_6m_cutoff_iso(ref))
+    return recent_cutoff, stale_cutoff, recent_12m_cutoff, recent_6m_cutoff
+
+
+def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> list[str]:
+    """Construct exact CLI arguments for ``address_corroboration_score``."""
+    recent_cutoff, stale_cutoff, recent_12m_cutoff, recent_6m_cutoff = _resolve_rust_date_cutoffs(config)
     command_args = [
         str(binary),
         "--stage",
@@ -180,6 +201,8 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
         )
     )
     optional_flags = (
+        ("--recent-12m-cutoff", recent_12m_cutoff),
+        ("--recent-6m-cutoff", recent_6m_cutoff),
         ("--fhir", config.fhir_path),
         ("--fhir-sources", config.fhir_sources_path),
         ("--mrf", config.mrf_path),
@@ -187,11 +210,12 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
         ("--hospitals", config.hospitals_path),
         ("--credits-out", config.credits_out),
         ("--office-aliases", config.aliases_path),
+        ("--npi-taxonomy", config.npi_taxonomy_path),
         ("--stats-out", config.stats_out),
     )
-    for flag, path in optional_flags:
-        if path is not None:
-            command_args.extend((flag, str(path)))
+    for flag, flag_value in optional_flags:
+        if flag_value is not None:
+            command_args.extend((flag, str(flag_value)))
     for extra_fhir in config.extra_fhir_paths:
         command_args.extend(("--fhir", str(extra_fhir)))
     for extra_mrf in config.extra_mrf_paths:
@@ -383,14 +407,14 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
 
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
-        f"{binary} must support address-corroboration/7. Rebuild the Rust scorer or set "
+        f"{binary} must support address-corroboration/8. Rebuild the Rust scorer or set "
         f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
     )
     try:
         stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
     except (OSError, RuntimeError, TimeoutError) as exc:
         raise RuntimeError(diagnostic) from exc
-    if stdout != b"address-corroboration/7\n":
+    if stdout != b"address-corroboration/8\n":
         raise RuntimeError(diagnostic)
 
 
@@ -466,6 +490,8 @@ def _require_export_accounting(report: dict[str, Any], manifest: parallel_io.Cor
 def _unlink_exported_inputs(manifest: parallel_io.CorroborationExportManifest) -> None:
     """Release temporary export TSVs once Rust scoring completes and before PostgreSQL reload."""
     all_inputs = (*manifest.stage_paths, *manifest.fhir_paths, *manifest.mrf_paths)
+    if manifest.npi_taxonomy_path is not None:
+        all_inputs = (*all_inputs, manifest.npi_taxonomy_path)
     for file_path in all_inputs:
         with contextlib.suppress(OSError):
             file_path.unlink(missing_ok=True)
@@ -500,9 +526,12 @@ def _build_scorer_config_from_manifest(
         issuer_parents_path=manifest.issuer_parents_path,
         hospitals_path=manifest.hospitals_path,
         aliases_path=manifest.aliases_path,
+        npi_taxonomy_path=manifest.npi_taxonomy_path,
         stats_out=stats_out,
         recent_cutoff=_recent_cutoff_iso(ref),
         stale_primary_cutoff=_stale_primary_cutoff_iso(ref),
+        recent_12m_cutoff=_recent_12m_cutoff_iso(ref),
+        recent_6m_cutoff=_recent_6m_cutoff_iso(ref),
         shards=max(1, min(64, 8 if is_partial else config.shards)),
         sample_mod=sample_mod,
         clone_min_pairs=clone_min,

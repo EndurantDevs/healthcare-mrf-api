@@ -98,10 +98,15 @@ from process.address_corroboration_v11 import (
     COMPETITION_M0,
     GLS_RHO0,
     GLS_RHO1,
+    STALE_DOC_REVOKE_ESTABLISHED_MONTHS,
+    STALE_DOC_REVOKE_FRESH_MONTHS,
     PyV11ActivePayer,
     PyV11BuildingInput,
     PyV11BuildingOutput,
+    PyV13StaleDocBuilding,
+    evaluate_stale_doc_revocation_py,
     gls_family_denom,
+    saturate_negative_llr_py,
     score_npi_v11_native,
     score_npi_v11_py,
     should_revoke_primary_v11,
@@ -540,8 +545,11 @@ class ShardCorroborationSqlConfig:
     has_payer_logits_column: bool = False
     has_second_line_column: bool = False
     has_npi_registry_dates: bool = False
+    has_npi_taxonomy_table: bool = False
     recent_cutoff_iso: str | None = None
     stale_primary_cutoff_iso: str | None = None
+    recent_12m_cutoff_iso: str | None = None
+    recent_6m_cutoff_iso: str | None = None
     source_stats_snapshot_json: str | None = None
 
 
@@ -1449,6 +1457,42 @@ def copy_stage_export_sql(
     """
 
 
+def copy_npi_taxonomy_export_sql(
+    db_schema: str,
+    *,
+    affected_group_table: str | None = None,
+) -> str:
+    """SELECT used with PostgreSQL COPY TO STDOUT for the Rust V13 ``--npi-taxonomy`` input."""
+    _validate_identifier(db_schema, "db_schema")
+    aff = _affected_npi_join_sql(db_schema, affected_group_table, "aff", "t.npi")
+    return f"""
+    SELECT
+        t.npi::bigint AS npi,
+        bool_or(
+            BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, '')) LIKE '2084P%'
+            OR BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, '')) LIKE '2085%'
+        ) AS is_telehealth_spec,
+        string_agg(
+            DISTINCT UPPER(BTRIM(t.provider_license_number_state_code)),
+            ',' ORDER BY UPPER(BTRIM(t.provider_license_number_state_code))
+        ) FILTER (
+            WHERE UPPER(BTRIM(COALESCE(t.healthcare_provider_primary_taxonomy_switch, ''))) = 'Y'
+              AND UPPER(BTRIM(COALESCE(t.provider_license_number_state_code, ''))) ~ '^[A-Z][A-Z]$'
+        ) AS pri_lic_states_csv
+      FROM {db_schema}.npi_taxonomy AS t{aff}
+     WHERE t.npi IS NOT NULL
+     GROUP BY t.npi
+    HAVING bool_or(
+               BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, '')) LIKE '2084P%'
+               OR BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, '')) LIKE '2085%'
+           )
+        OR COUNT(*) FILTER (
+               WHERE UPPER(BTRIM(COALESCE(t.healthcare_provider_primary_taxonomy_switch, ''))) = 'Y'
+                 AND UPPER(BTRIM(COALESCE(t.provider_license_number_state_code, ''))) ~ '^[A-Z][A-Z]$'
+           ) > 0
+    """
+
+
 def copy_fhir_sources_export_sql(
     db_schema: str,
     *,
@@ -2275,6 +2319,8 @@ def _v8_score_constants(
     *,
     recent_cutoff_iso: str | None = None,
     stale_primary_cutoff_iso: str | None = None,
+    recent_12m_cutoff_iso: str | None = None,
+    recent_6m_cutoff_iso: str | None = None,
 ) -> v8_sql.V8ScoreConstants:
     return v8_sql.V8ScoreConstants(
         bias=V5_LOGIT_BIAS,
@@ -2299,6 +2345,8 @@ def _v8_score_constants(
         scoring_version=SCORING_VERSION,
         recent_cutoff_iso=recent_cutoff_iso,
         stale_primary_cutoff_iso=stale_primary_cutoff_iso,
+        recent_12m_cutoff_iso=recent_12m_cutoff_iso,
+        recent_6m_cutoff_iso=recent_6m_cutoff_iso,
         default_f_p=quantize_f32_for_storage(DEFAULT_FHIR_RELIABILITY.p),
         default_f_q=quantize_f32_for_storage(DEFAULT_FHIR_RELIABILITY.q),
         default_m_p=quantize_f32_for_storage(DEFAULT_MRF_RELIABILITY.p),
@@ -2506,6 +2554,7 @@ def _shard_scoring_ctes_sql(
             consts,
             haversine_sql,
             has_npi_registry_dates=config.has_npi_registry_dates,
+            has_npi_taxonomy_table=config.has_npi_taxonomy_table,
             stale_cutoff_iso=consts.stale_primary_cutoff_iso,
         ),
         v9.suite_conflict_ctes_sql(),
@@ -2545,9 +2594,13 @@ def apply_payer_corroboration_shard_sql(
     _validate_identifier(corrob_table, "corrob_table")
     v10.validate_iso_date_literal(config.recent_cutoff_iso, "recent_cutoff_iso")
     v10.validate_iso_date_literal(config.stale_primary_cutoff_iso, "stale_primary_cutoff_iso")
+    v10.validate_iso_date_literal(config.recent_12m_cutoff_iso, "recent_12m_cutoff_iso")
+    v10.validate_iso_date_literal(config.recent_6m_cutoff_iso, "recent_6m_cutoff_iso")
     consts = _v8_score_constants(
         recent_cutoff_iso=config.recent_cutoff_iso,
         stale_primary_cutoff_iso=config.stale_primary_cutoff_iso,
+        recent_12m_cutoff_iso=config.recent_12m_cutoff_iso,
+        recent_6m_cutoff_iso=config.recent_6m_cutoff_iso,
     )
     stats_by_key = _build_shard_stats_by_key(db_schema, config, consts)
     _, geo_logit_sql = _shard_geo_logit_sql()

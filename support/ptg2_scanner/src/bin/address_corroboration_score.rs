@@ -39,8 +39,9 @@ use ptg2_scanner::address_corroboration_parallel_io::{
 };
 use ptg2_scanner::address_corroboration_v10::quantize_reliability_for_storage;
 use ptg2_scanner::address_corroboration_v11::{
-    evaluate_stale_primary_revocation_v11, is_informative_source, score_npi_v11, V11ActivePayer,
-    V11BuildingInput, V11RevokeBuildingMeta, V11RevokeStalePrimaryInput,
+    evaluate_stale_doc_revocation_v13, evaluate_stale_primary_revocation_v11,
+    is_informative_source, score_npi_v11, V11ActivePayer, V11BuildingInput, V11RevokeBuildingMeta,
+    V11RevokeStalePrimaryInput, V13RevokeStaleDocInput, V13StaleDocBuildingMeta,
 };
 use ptg2_scanner::address_corroboration_v8::{
     ceil_conservative_debit_6, compute_covered_states, format_covered_states,
@@ -51,7 +52,7 @@ use ptg2_scanner::address_corroboration_v9_suite::{
     CompatSigInterner, SiteOfficeSupport, SuiteConflictDecision,
 };
 
-const COPY_PROTOCOL: &str = "address-corroboration/7";
+const COPY_PROTOCOL: &str = "address-corroboration/8";
 const MIN_PARALLEL_INGEST_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const LOCAL_SHARD_FLUSH_BYTES: usize = 128 * 1024;
 
@@ -67,6 +68,8 @@ const FLAG_IS_PECOS_FFS: u16 = 1 << 8;
 const FLAG_IS_ORG: u16 = 1 << 9;
 const FLAG_RECENT_REGISTRY: u16 = 1 << 10;
 const FLAG_STALE_60M_REGISTRY: u16 = 1 << 11;
+const FLAG_RECENT_REGISTRY_6M: u16 = 1 << 12;
+const FLAG_RECENT_REGISTRY_12M: u16 = 1 << 13;
 
 const NPPES_SOURCE_BIT: i64 = 1;
 const CMS_DOCTORS_SOURCE_BIT: i64 = 4;
@@ -80,6 +83,7 @@ struct Args {
     issuer_parents: Option<PathBuf>,
     hospitals: Option<PathBuf>,
     office_aliases: Option<PathBuf>,
+    npi_taxonomy: Option<PathBuf>,
     work_dir: PathBuf,
     scores_out: Option<PathBuf>,
     scores_shards_dir: Option<PathBuf>,
@@ -87,6 +91,8 @@ struct Args {
     stats_out: Option<PathBuf>,
     recent_cutoff: String,        // YYYY-MM-DD (reference - 24 months)
     stale_primary_cutoff: String, // YYYY-MM-DD (reference - 60 months)
+    recent_12m_cutoff: String,    // YYYY-MM-DD (reference - 12 months)
+    recent_6m_cutoff: String,     // YYYY-MM-DD (reference - 6 months)
     shards: usize,
     sample_mod: u64,
     clone_min_pairs: usize,
@@ -152,10 +158,27 @@ fn parse_iso_ymd(iso: &str) -> Option<(i32, u32, u32)> {
     Some((y, m, d))
 }
 
+fn add_calendar_months(year: i32, month: u32, day: u32, months: u32) -> (i32, u32, u32) {
+    let total_months = i64::from(year) * 12 + i64::from(month - 1) + i64::from(months);
+    let target_year = total_months.div_euclid(12) as i32;
+    let target_month = (total_months.rem_euclid(12) + 1) as u32;
+    let max_day = days_in_calendar_month(target_year, target_month);
+    (target_year, target_month, day.min(max_day))
+}
+
+fn derive_added_months_cutoff(base_iso: &str, months: u32) -> Result<String, String> {
+    let (y, m, d) = parse_iso_ymd(base_iso)
+        .ok_or_else(|| format!("invalid --recent-cutoff ISO date: {base_iso}"))?;
+    let (ty, tm, td) = add_calendar_months(y, m, d, months);
+    Ok(format!("{ty:04}-{tm:02}-{td:02}"))
+}
+
 fn resolve_cutoff_dates(
     recent_cutoff: String,
     stale_primary_cutoff: Option<String>,
-) -> Result<(String, String), String> {
+    recent_12m_cutoff: Option<String>,
+    recent_6m_cutoff: Option<String>,
+) -> Result<(String, String, String, String), String> {
     if parse_iso_ymd(&recent_cutoff).is_none() {
         return Err(format!("invalid --recent-cutoff ISO date: {recent_cutoff}"));
     }
@@ -167,12 +190,43 @@ fn resolve_cutoff_dates(
         }
         None => derive_stale_primary_cutoff(&recent_cutoff)?,
     };
+    let resolved_12m_cutoff = match recent_12m_cutoff {
+        Some(raw) => {
+            parse_iso_ymd(&raw)
+                .ok_or_else(|| format!("invalid --recent-12m-cutoff ISO date: {raw}"))?;
+            raw
+        }
+        None => derive_added_months_cutoff(&recent_cutoff, 12)?,
+    };
+    let resolved_6m_cutoff = match recent_6m_cutoff {
+        Some(raw) => {
+            parse_iso_ymd(&raw)
+                .ok_or_else(|| format!("invalid --recent-6m-cutoff ISO date: {raw}"))?;
+            raw
+        }
+        None => derive_added_months_cutoff(&recent_cutoff, 18)?,
+    };
     if resolved_stale_cutoff >= recent_cutoff {
         return Err(format!(
             "--stale-primary-cutoff ({resolved_stale_cutoff}) must be earlier than --recent-cutoff ({recent_cutoff})"
         ));
     }
-    Ok((recent_cutoff, resolved_stale_cutoff))
+    if recent_cutoff >= resolved_12m_cutoff {
+        return Err(format!(
+            "--recent-cutoff ({recent_cutoff}) must be earlier than --recent-12m-cutoff ({resolved_12m_cutoff})"
+        ));
+    }
+    if resolved_12m_cutoff >= resolved_6m_cutoff {
+        return Err(format!(
+            "--recent-12m-cutoff ({resolved_12m_cutoff}) must be earlier than --recent-6m-cutoff ({resolved_6m_cutoff})"
+        ));
+    }
+    Ok((
+        recent_cutoff,
+        resolved_stale_cutoff,
+        resolved_12m_cutoff,
+        resolved_6m_cutoff,
+    ))
 }
 
 /// Accumulate per-payer inverse-fanout credits in deterministic ascending `(credit, parent_key)`
@@ -246,6 +300,7 @@ fn parse_args() -> Result<Args, String> {
     let mut issuer_parents = None;
     let mut hospitals = None;
     let mut office_aliases = None;
+    let mut npi_taxonomy = None;
     let mut work_dir = None;
     let mut scores_out = None;
     let mut scores_shards_dir = None;
@@ -253,6 +308,8 @@ fn parse_args() -> Result<Args, String> {
     let mut stats_out = None;
     let mut recent_cutoff = default_recent_cutoff_iso();
     let mut stale_primary_cutoff: Option<String> = None;
+    let mut recent_12m_cutoff: Option<String> = None;
+    let mut recent_6m_cutoff: Option<String> = None;
     let mut shards = 64usize;
     let mut sample_mod = 100u64;
     let mut clone_min_pairs = 50usize;
@@ -271,6 +328,7 @@ fn parse_args() -> Result<Args, String> {
             "--issuer-parents" => issuer_parents = Some(PathBuf::from(next_val()?)),
             "--hospitals" => hospitals = Some(PathBuf::from(next_val()?)),
             "--office-aliases" => office_aliases = Some(PathBuf::from(next_val()?)),
+            "--npi-taxonomy" => npi_taxonomy = Some(PathBuf::from(next_val()?)),
             "--work-dir" => work_dir = Some(PathBuf::from(next_val()?)),
             "--scores-out" => scores_out = Some(PathBuf::from(next_val()?)),
             "--scores-shards-dir" => scores_shards_dir = Some(PathBuf::from(next_val()?)),
@@ -278,6 +336,8 @@ fn parse_args() -> Result<Args, String> {
             "--stats-out" => stats_out = Some(PathBuf::from(next_val()?)),
             "--recent-cutoff" => recent_cutoff = next_val()?,
             "--stale-primary-cutoff" => stale_primary_cutoff = Some(next_val()?),
+            "--recent-12m-cutoff" => recent_12m_cutoff = Some(next_val()?),
+            "--recent-6m-cutoff" => recent_6m_cutoff = Some(next_val()?),
             "--shards" => {
                 shards = next_val()?
                     .parse::<usize>()
@@ -309,14 +369,19 @@ fn parse_args() -> Result<Args, String> {
             }
             "--keep-work" => keep_work = true,
             "--help" | "-h" => {
-                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 10] [--threads 8]".to_owned());
+                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--npi-taxonomy PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--recent-12m-cutoff YYYY-MM-DD] [--recent-6m-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 10] [--threads 8]".to_owned());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
 
-    let (recent_cutoff, resolved_stale_cutoff) =
-        resolve_cutoff_dates(recent_cutoff, stale_primary_cutoff)?;
+    let (recent_cutoff, resolved_stale_cutoff, resolved_12m_cutoff, resolved_6m_cutoff) =
+        resolve_cutoff_dates(
+            recent_cutoff,
+            stale_primary_cutoff,
+            recent_12m_cutoff,
+            recent_6m_cutoff,
+        )?;
     if stage.is_empty() {
         return Err("--stage is required".to_owned());
     }
@@ -332,6 +397,7 @@ fn parse_args() -> Result<Args, String> {
         issuer_parents,
         hospitals,
         office_aliases,
+        npi_taxonomy,
         work_dir: work_dir.ok_or("--work-dir is required")?,
         scores_out,
         scores_shards_dir,
@@ -339,6 +405,8 @@ fn parse_args() -> Result<Args, String> {
         stats_out,
         recent_cutoff,
         stale_primary_cutoff: resolved_stale_cutoff,
+        recent_12m_cutoff: resolved_12m_cutoff,
+        recent_6m_cutoff: resolved_6m_cutoff,
         shards,
         sample_mod,
         clone_min_pairs,
@@ -649,6 +717,80 @@ fn read_payer_shard(path: &Path) -> io::Result<Vec<PayerRec>> {
         });
     }
     Ok(out)
+}
+
+const TAX_HEADER_LEN: usize = 10;
+
+/// Compact per-NPI taxonomy/primary-license shard record for V13 stale-`cms_doctors` revocation.
+struct TaxRec {
+    npi: u64,
+    is_telehealth: bool,
+    pri_lic_states: Vec<[u8; 2]>,
+}
+
+fn write_tax_rec<W: Write>(
+    w: &mut W,
+    npi: u64,
+    is_telehealth: bool,
+    pri_lic_states: &[[u8; 2]],
+) -> io::Result<()> {
+    let n_lic = pri_lic_states.len().min(u8::MAX as usize);
+    let mut hdr = [0u8; TAX_HEADER_LEN];
+    hdr[0..8].copy_from_slice(&npi.to_le_bytes());
+    hdr[8] = u8::from(is_telehealth);
+    hdr[9] = n_lic as u8;
+    w.write_all(&hdr)?;
+    for st in &pri_lic_states[..n_lic] {
+        w.write_all(st)?;
+    }
+    Ok(())
+}
+
+fn read_tax_shard(path: &Path) -> io::Result<Vec<TaxRec>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len() as usize;
+    let mut r = BufReader::with_capacity(256 * 1024, file);
+    let mut out = Vec::with_capacity(len / (TAX_HEADER_LEN + 2));
+    let mut hdr = [0u8; TAX_HEADER_LEN];
+    loop {
+        match r.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        let npi = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let is_telehealth = hdr[8] != 0;
+        let n_lic = hdr[9] as usize;
+        let mut pri_lic_states = Vec::with_capacity(n_lic);
+        for _ in 0..n_lic {
+            let mut st = [0u8; 2];
+            r.read_exact(&mut st)?;
+            pri_lic_states.push(st);
+        }
+        out.push(TaxRec {
+            npi,
+            is_telehealth,
+            pri_lic_states,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_pri_lic_states_csv(raw: &str, out: &mut Vec<[u8; 2]>) {
+    out.clear();
+    for tok in raw.split(',') {
+        let sb = tok.trim().as_bytes();
+        if sb.len() == 2 && sb[0].is_ascii_alphabetic() && sb[1].is_ascii_alphabetic() {
+            let st = [sb[0].to_ascii_uppercase(), sb[1].to_ascii_uppercase()];
+            if !out.contains(&st) {
+                out.push(st);
+            }
+        }
+    }
 }
 
 /// Load `fhir_sources.tsv`: `source_id \t org_name \t api_base \t published_at \t corroboration_eligible`
@@ -1237,6 +1379,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let cutoff = args.recent_cutoff.as_str();
     let stale_cutoff = args.stale_primary_cutoff.as_str();
+    let cutoff_12m = args.recent_12m_cutoff.as_str();
+    let cutoff_6m = args.recent_6m_cutoff.as_str();
     let stage_accs: Result<Vec<StageChunkAcc>, io::Error> = stage_chunks
         .par_iter()
         .map(|chunk| {
@@ -1340,17 +1484,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .then(|| pg_field_fast(cols[15]))
                     .flatten()
                     .unwrap_or("");
-                let (is_recent_reg, is_stale_60m_reg) = if !reg_date.is_empty() {
-                    if parse_iso_ymd(reg_date).is_none() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid registry_activity_date in stage TSV: {reg_date}"),
-                        ));
-                    }
-                    (reg_date >= cutoff, reg_date <= stale_cutoff)
-                } else {
-                    (false, false)
-                };
+                let (is_recent_reg, is_stale_60m_reg, is_recent_12m_reg, is_recent_6m_reg) =
+                    if !reg_date.is_empty() {
+                        if parse_iso_ymd(reg_date).is_none() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid registry_activity_date in stage TSV: {reg_date}"),
+                            ));
+                        }
+                        (
+                            reg_date >= cutoff,
+                            reg_date <= stale_cutoff,
+                            reg_date >= cutoff_12m,
+                            reg_date >= cutoff_6m,
+                        )
+                    } else {
+                        (false, false, false, false)
+                    };
 
                 let is_nppes = (mask & NPPES_SOURCE_BIT) != 0;
                 let is_primary = !is_mail && typ.eq_ignore_ascii_case("primary") && is_nppes;
@@ -1386,6 +1536,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if is_stale_60m_reg {
                     flags |= FLAG_STALE_60M_REGISTRY;
+                }
+                if is_recent_12m_reg {
+                    flags |= FLAG_RECENT_REGISTRY_12M;
+                }
+                if is_recent_6m_reg {
+                    flags |= FLAG_RECENT_REGISTRY_6M;
                 }
                 if prec.eq_ignore_ascii_case("unknown") {
                     flags |= FLAG_PREC_UNKNOWN;
@@ -1463,6 +1619,68 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         stage_rows_mailbox,
         sample_stage_raw.len()
     );
+
+    // 1b. Optionally partition NPI taxonomy & primary-license TSV into K binary shards for V13 C1.
+    // Expected TSV (3 cols): 0:npi, 1:is_telehealth_spec ('t'/'f'), 2:pri_lic_states_csv
+    if let Some(ref tax_path) = args.npi_taxonomy {
+        let tax_paths: Vec<PathBuf> = (0..args.shards)
+            .map(|s| shard_path(&args.work_dir, "tax", s))
+            .collect();
+        let tax_pool = ShardFilePool::create(&tax_paths)?;
+        let tax_chunks = plan_tsv_chunks(
+            std::slice::from_ref(tax_path),
+            target_ingest_chunks,
+            MIN_PARALLEL_INGEST_CHUNK_BYTES,
+        )?;
+        let tax_counts: Result<Vec<u64>, io::Error> = tax_chunks
+            .par_iter()
+            .map(|chunk| {
+                let mut local_bufs = LocalShardBuffers::new(args.shards, LOCAL_SHARD_FLUSH_BYTES);
+                let mut parsed_states: Vec<[u8; 2]> = Vec::new();
+                let mut accepted = 0u64;
+                for_each_tsv_line(chunk, |line| {
+                    let (cols, col_count) = split_tsv_fixed::<3>(line);
+                    if col_count < 2 {
+                        return Ok(());
+                    }
+                    let Some(npi) = pg_field_fast(cols[0]).and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        return Ok(());
+                    };
+                    let is_telehealth = pg_field_fast(cols[1])
+                        .is_some_and(|v| matches!(v, "t" | "true" | "TRUE" | "1"));
+                    parsed_states.clear();
+                    if col_count >= 3
+                        && let Some(raw_states) = pg_unescape_cow(cols[2])
+                    {
+                        parse_pri_lic_states_csv(raw_states.as_ref(), &mut parsed_states);
+                    }
+                    if !is_telehealth && parsed_states.is_empty() {
+                        return Ok(());
+                    }
+                    let sh = (npi as usize) % args.shards;
+                    write_tax_rec(
+                        local_bufs.buffer_mut(sh),
+                        npi,
+                        is_telehealth,
+                        &parsed_states,
+                    )?;
+                    local_bufs.maybe_flush(sh, &tax_pool)?;
+                    accepted += 1;
+                    Ok(())
+                })?;
+                local_bufs.flush_all(&tax_pool)?;
+                Ok(accepted)
+            })
+            .collect();
+        tax_pool.flush_all()?;
+        let tax_total: u64 = tax_counts?.into_iter().sum();
+        eprintln!(
+            "[{:.1}s] partitioned {} npi_taxonomy rows",
+            t0.elapsed().as_secs_f64(),
+            tax_total
+        );
+    }
 
     // 2. Partition FHIR & MRF payer pairs into K binary shards & gather raw sample pairs in parallel.
     let payer_paths: Vec<PathBuf> = (0..args.shards)
@@ -2075,6 +2293,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             let mut prows = read_payer_shard(&shard_path(&args.work_dir, "payer", sh))?;
+            let mut trows = if args.npi_taxonomy.is_some() {
+                read_tax_shard(&shard_path(&args.work_dir, "tax", sh))?
+            } else {
+                Vec::new()
+            };
             for p in &mut prows {
                 p.parent_id = parent_remap[p.parent_id as usize];
                 if p.channel == b'f' {
@@ -2102,6 +2325,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .then_with(|| a.compat_sig_id.cmp(&b.compat_sig_id))
                     .then_with(|| a.office_key.cmp(&b.office_key))
             });
+            trows.sort_unstable_by_key(|t| t.npi);
 
             let mut out_scores = Vec::<u8>::with_capacity(1024 * 1024);
             let mut out_credits = Vec::<u8>::with_capacity(512 * 1024);
@@ -2110,8 +2334,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut credit_rows = 0u64;
 
             let mut confirmed_offices: HashSet<(u64, [u8; 16])> = HashSet::new();
+            let mut npi_pri_lic_states: Vec<[u8; 2]> = Vec::new();
             let mut si = 0usize;
             let mut pi = 0usize;
+            let mut ti = 0usize;
             while si < srows.len() {
                 let npi = srows[si].npi;
                 let s_start = si;
@@ -2127,6 +2353,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     pi += 1;
                 }
                 let npi_payer = &mut prows[p_start..pi];
+                while ti < trows.len() && trows[ti].npi < npi {
+                    ti += 1;
+                }
+                let mut is_telehealth_spec = false;
+                npi_pri_lic_states.clear();
+                while ti < trows.len() && trows[ti].npi == npi {
+                    is_telehealth_spec |= trows[ti].is_telehealth;
+                    for &st in &trows[ti].pri_lic_states {
+                        if !npi_pri_lic_states.contains(&st) {
+                            npi_pri_lic_states.push(st);
+                        }
+                    }
+                    ti += 1;
+                }
 
                 // Resolve site-compatibility splits before grouping, fanout, and exact-office support.
                 resolve_npi_sites(npi_stage, npi_payer, &compat_interner);
@@ -2144,7 +2384,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 });
 
                 // Exact office anchors are strictly scoped to (resolved_site_hash, office_key).
-                // Primary office anchors are added only after family-based stale-primary revocation.
+                // Primary and CMS Doctors office anchors are added only after revocation evaluation.
                 confirmed_offices.clear();
                 let is_org = npi_stage
                     .iter()
@@ -2155,6 +2395,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let is_stale_60m_registry = npi_stage
                     .iter()
                     .any(|r| (r.flags & FLAG_STALE_60M_REGISTRY) != 0);
+                let has_recent_registry_12m = npi_stage
+                    .iter()
+                    .any(|r| (r.flags & FLAG_RECENT_REGISTRY_12M) != 0);
+                let has_recent_registry_6m = npi_stage
+                    .iter()
+                    .any(|r| (r.flags & FLAG_RECENT_REGISTRY_6M) != 0);
                 // Build per-site summary for non-mail stage rows.
                 struct BldgMeta<'a> {
                     bh: u64,
@@ -2171,7 +2417,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut bmetas: Vec<BldgMeta<'_>> = Vec::new();
                 let mut primary_states: Vec<[u8; 2]> = Vec::new();
-                let mut n_doc_bldgs = 0u32;
                 let mut n_pecos_bldgs = 0u32;
                 let mut has_pri_any = false;
 
@@ -2195,7 +2440,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 bk = r.building_key.as_str();
                             }
                             any_non_mail = true;
-                            if r.flags & (FLAG_IS_CMS_DOC | FLAG_IS_PECOS_FFS) != 0
+                            if (r.flags & FLAG_IS_PECOS_FFS) != 0
                                 && let Some(key) = r.office_key
                             {
                                 confirmed_offices.insert((bh, key));
@@ -2226,9 +2471,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         bi += 1;
                     }
                     if any_non_mail {
-                        if has_doc {
-                            n_doc_bldgs += 1;
-                        }
                         if has_pecos {
                             n_pecos_bldgs += 1;
                         }
@@ -2467,13 +2709,59 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         is_regionally_skipped,
                     )
                 };
-                if !revoke_stale_pri {
-                    for r in npi_stage.iter() {
-                        if (r.flags & FLAG_IS_MAIL) == 0
-                            && (r.flags & FLAG_IS_PRIMARY) != 0
+                let stale_doc_flags = if is_org
+                    || revoke_stale_pri
+                    || is_telehealth_spec
+                    || !has_recent_registry_12m
+                    || npi_pri_lic_states.is_empty()
+                    || !has_pri_any
+                {
+                    vec![false; bmetas.len()]
+                } else {
+                    let doc_metas: Vec<V13StaleDocBuildingMeta> = bmetas
+                        .iter()
+                        .enumerate()
+                        .map(|(i, bm)| V13StaleDocBuildingMeta {
+                            has_pri: bm.has_pri,
+                            has_doc: bm.has_doc,
+                            geo: bm.geo,
+                            state: bm.state,
+                            positive_family_count: baggs[i].positive_family_count,
+                        })
+                        .collect();
+                    evaluate_stale_doc_revocation_v13(&V13RevokeStaleDocInput {
+                        buildings: &doc_metas,
+                        is_organization: is_org,
+                        revoke_stale_pri,
+                        is_telehealth_specialty: is_telehealth_spec,
+                        has_recent_registry_6m,
+                        has_recent_registry_12m,
+                        primary_license_states: &npi_pri_lic_states,
+                    })
+                };
+                let eff_has_doc: Vec<bool> = bmetas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, bm)| bm.has_doc && !stale_doc_flags[i])
+                    .collect();
+                let eff_n_doc_bldgs: u32 = eff_has_doc.iter().filter(|&&x| x).count() as u32;
+
+                for (i, bm) in bmetas.iter().enumerate() {
+                    let allow_doc = eff_has_doc[i];
+                    let allow_pri = !revoke_stale_pri;
+                    if !allow_doc && !allow_pri {
+                        continue;
+                    }
+                    for r in &npi_stage[bm.stage_start..bm.stage_end] {
+                        if (r.flags & FLAG_IS_MAIL) != 0 {
+                            continue;
+                        }
+                        let is_confirmed = (allow_pri && (r.flags & FLAG_IS_PRIMARY) != 0)
+                            || (allow_doc && (r.flags & FLAG_IS_CMS_DOC) != 0);
+                        if is_confirmed
                             && let Some(key) = r.office_key
                         {
-                            confirmed_offices.insert((r.bldg_hash, key));
+                            confirmed_offices.insert((bm.bh, key));
                         }
                     }
                 }
@@ -2485,7 +2773,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|(i, bm)| DistanceAnchorCandidate {
                         has_pri: bm.has_pri,
                         has_recent_pri: bm.has_recent_pri,
-                        has_doc: bm.has_doc,
+                        has_doc: eff_has_doc[i],
                         has_pecos: bm.has_pecos,
                         positive_payer_count: baggs[i].positive_family_count,
                         geo: bm.geo,
@@ -2501,8 +2789,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if states.is_empty() {
-                        let has_corr_doc = bmetas.iter().enumerate().any(|(i, bm)| {
-                            bm.has_doc
+                        let has_corr_doc = bmetas.iter().enumerate().any(|(i, _)| {
+                            eff_has_doc[i]
                                 && baggs[i].positive_family_count
                                     >= ANCHOR_CORROBORATION_MIN_PAYERS
                         });
@@ -2510,7 +2798,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let qual = baggs[i].positive_family_count
                                 >= ANCHOR_CORROBORATION_MIN_PAYERS
                                 && if has_corr_doc {
-                                    bm.has_doc
+                                    eff_has_doc[i]
                                 } else {
                                     bm.has_pecos
                                 };
@@ -2547,7 +2835,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             && !active_anchor_states.is_empty()
                             && !active_anchor_states.contains(&bm.state);
                         V11BuildingInput {
-                            has_cms_doctors: bm.has_doc,
+                            has_cms_doctors: eff_has_doc[i],
                             has_pecos_ffs: bm.has_pecos,
                             eff_has_nppes_primary: bm.has_pri && !revoke_stale_pri,
                             has_recent_nppes_primary: bm.has_recent_pri,
@@ -2564,7 +2852,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let b_scores = score_npi_v11(
                     &v11_inputs,
                     &active_payers,
-                    n_doc_bldgs,
+                    eff_n_doc_bldgs,
                     n_pecos_bldgs,
                     eff_has_pri_any,
                     is_org,
@@ -2672,7 +2960,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 (r.flags & FLAG_PREC_CITY_ZIP) != 0,
                             );
                             let is_anchored = bscore.eff_is_anchored;
-                            let emit_unanchored_zero = !is_anchored && bm.has_pri;
+                            let emit_unanchored_zero = !is_anchored && (bm.has_pri || bm.has_doc);
                             let capped_raw =
                                 (logit < bscore.pre_suite_logit).then_some(bscore.pre_suite_logit);
                             let logits_json = serialize_row_payer_logits_with_flags(
@@ -2931,6 +3219,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         for sh in 0..args.shards {
             let _ = fs::remove_file(shard_path(&args.work_dir, "stage", sh));
             let _ = fs::remove_file(shard_path(&args.work_dir, "payer", sh));
+            let _ = fs::remove_file(shard_path(&args.work_dir, "tax", sh));
         }
     }
 
@@ -3048,21 +3337,51 @@ mod copy_escape_tests {
             format_credit_2_pg(sum_credits_ascending(&mut reverse)),
             "9.73"
         );
-        // Cutoff ordering guard rejects stale >= recent for explicit inputs and accepts derived.
+        // Cutoff ordering guard rejects stale >= recent or inverted 12m/6m cutoffs.
         assert_eq!(
-            resolve_cutoff_dates("2024-12-17".to_owned(), None).expect("derived"),
-            ("2024-12-17".to_owned(), "2021-12-17".to_owned())
+            resolve_cutoff_dates("2024-12-17".to_owned(), None, None, None).expect("derived"),
+            (
+                "2024-12-17".to_owned(),
+                "2021-12-17".to_owned(),
+                "2025-12-17".to_owned(),
+                "2026-06-17".to_owned(),
+            )
         );
         assert_eq!(
-            resolve_cutoff_dates("2024-12-17".to_owned(), Some("2021-12-17".to_owned()))
-                .expect("explicit valid"),
-            ("2024-12-17".to_owned(), "2021-12-17".to_owned())
+            resolve_cutoff_dates(
+                "2024-12-17".to_owned(),
+                Some("2021-12-17".to_owned()),
+                Some("2025-12-17".to_owned()),
+                Some("2026-06-17".to_owned()),
+            )
+            .expect("explicit valid"),
+            (
+                "2024-12-17".to_owned(),
+                "2021-12-17".to_owned(),
+                "2025-12-17".to_owned(),
+                "2026-06-17".to_owned(),
+            )
         );
-        assert!(
-            resolve_cutoff_dates("2024-12-17".to_owned(), Some("2024-12-17".to_owned())).is_err()
-        );
-        assert!(
-            resolve_cutoff_dates("2024-12-17".to_owned(), Some("2025-01-01".to_owned())).is_err()
-        );
+        assert!(resolve_cutoff_dates(
+            "2024-12-17".to_owned(),
+            Some("2024-12-17".to_owned()),
+            None,
+            None,
+        )
+        .is_err());
+        assert!(resolve_cutoff_dates(
+            "2024-12-17".to_owned(),
+            Some("2025-01-01".to_owned()),
+            None,
+            None,
+        )
+        .is_err());
+        assert!(resolve_cutoff_dates(
+            "2024-12-17".to_owned(),
+            None,
+            Some("2026-06-17".to_owned()),
+            Some("2025-12-17".to_owned()),
+        )
+        .is_err());
     }
 }
