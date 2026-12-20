@@ -86,6 +86,13 @@ _UNFINISHED_OUTPUTS = (
     "network_geo_search_loo_scores",
     "network_geo_search_office_map",
     "network_geo_search_office_candidates",
+    "network_geo_search_office_visible",
+    "network_geo_search_office_raw_sites",
+    "network_geo_search_office_site_rows",
+    "network_geo_search_office_cand_aks",
+    "network_geo_search_office_conflicts",
+    "network_geo_search_office_unmapped",
+    "network_geo_search_office_expanded",
     "_binding_audit_targets",
     "_binding_audit_hits",
 )

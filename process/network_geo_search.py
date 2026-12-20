@@ -23,9 +23,8 @@ from process.network_geo_search_loo import (
     network_loo_scores_update_sql as network_loo_scores_update_sql,
 )
 from process.network_geo_search_office import (
-    OFFICE_CANDIDATES_TABLE,
     OFFICE_KEY_COLUMNS,
-    OFFICE_MAP_TABLE,
+    OFFICE_STAGE_TABLES,
 )
 from process.network_geo_search_parallel import (
     LOO_CARRY_COLUMNS,
@@ -628,11 +627,10 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     table_shape = f"AS {_with_optional_geo_search_columns(table_shape_query)} WITH NO DATA"
     loo_scores = compact_identifier(copy_target.schema_name) + "." + compact_identifier(LOO_SCORES_TABLE)
     net_agg = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_net_agg")
-    office_map = compact_identifier(copy_target.schema_name) + "." + compact_identifier(OFFICE_MAP_TABLE)
-    office_candidates = compact_identifier(copy_target.schema_name) + "." + compact_identifier(OFFICE_CANDIDATES_TABLE)
-    await connection.execute(
-        f"DROP TABLE IF EXISTS {staged},{table},{loo_scores},{net_agg},{office_map},{office_candidates}"
+    office_stages = ",".join(
+        compact_identifier(copy_target.schema_name) + "." + compact_identifier(name) for name in OFFICE_STAGE_TABLES
     )
+    await connection.execute(f"DROP TABLE IF EXISTS {staged},{table},{loo_scores},{net_agg},{office_stages}")
     await connection.execute(f"CREATE UNLOGGED TABLE {staged} {staged_shape}")
     await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {table_shape}")
     await connection.execute(

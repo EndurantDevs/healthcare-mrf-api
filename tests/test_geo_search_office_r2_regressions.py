@@ -914,3 +914,226 @@ def test_office_unscoped_name_keeps_zip5_valid():
     assert eligible_sql is not None
     assert "tiger.zcta5" not in page_sql and "a.zip5_valid" in page_sql
     assert "tiger.zcta5" not in eligible_sql and "a.zip5_valid" in eligible_sql
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+async def test_staged_office_candidates_cleanup_restores_nestloop_and_validates_split_office():
+    """Staged PGS/NGS office planning leaves zero intermediate tables, restores enable_nestloop, and catches splits."""
+    from process import network_compact_preparation as compact_prep
+    from process import network_geo_search_office as ngs_office_mod
+    from process import provider_geo_search as pgs_mod
+
+    assert set(ngs_office_mod.OFFICE_STAGE_TABLES) <= set(compact_prep._UNFINISHED_OUTPUTS)
+    val_sql = pgs_mod._projection_count_validation_sql('"mrf"."provider_geo_search_g1"', has_office_cols=True)
+    assert "count(DISTINCT office_key)" not in val_sql
+    assert 'min(office_key::text COLLATE "C") <> max(office_key::text COLLATE "C")' in val_sql
+
+    admin_conn, db_name, test_dsn, _sa_url = await _connect_test_db()
+    conn = await asyncpg.connect(test_dsn)
+    try:
+        lineage = str(uuid4())
+        await conn.execute(_PG_SCHEMA_SQL)
+        await conn.execute(
+            "INSERT INTO mrf.entity_address_result_generation VALUES ($1::uuid, 1, $1::uuid, 1)", lineage
+        )
+        await conn.execute("INSERT INTO mrf.npi_result_generation VALUES ($1::uuid, 1, $1::uuid, 1, now())", lineage)
+        pk, ak_bare, ak_ste = _uuid(1901), _uuid(1902), _uuid(1903)
+        await conn.executemany(
+            """INSERT INTO mrf.entity_address_unified (
+                location_key, npi, address_key, premise_key, entity_type, lat, long, state_name, type,
+                first_line, second_line, confidence_score, source_count, taxonomy_array, zip5, address_precision
+            ) VALUES ($1,$2,$3,$4,'npi',$5,$6,'IL','primary',$7,$8,92,4,ARRAY[101],'60601','street')""",
+            [
+                ("lk-bare", 19001, ak_bare, pk, 41.8781, -87.6298, "100 Main St", ""),
+                ("lk-ste", 19001, ak_ste, pk, 41.8781, -87.6298, "100 Main St", "Suite 100"),
+            ],
+        )
+        await conn.execute("INSERT INTO mrf.npi (npi, entity_type_code) VALUES (19001, 1)")
+        rebuild_outcome = await pgs_mod.rebuild_provider_geo_search(conn, schema="mrf", force=True)
+        assert rebuild_outcome["status"] == "published"
+        assert await conn.fetchval("SHOW enable_nestloop") == "on"
+        leftover = await conn.fetch(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'mrf' AND tablename LIKE '%_office_%'"
+        )
+        assert leftover == []
+        await conn.execute(
+            'UPDATE "mrf"."provider_geo_search_g1" SET shares_identity = true WHERE location_key = \'lk-ste\''
+        )
+        await conn.execute(
+            'INSERT INTO "mrf"."provider_geo_search_g1" '
+            "(location_key, npi, address_key, lat, long, state_name, type, address_precision, "
+            "taxonomy_array, zip5, address_score, source_count, entity_type_code, zip5_valid, "
+            "geo, shares_identity, office_key, shares_office) "
+            "SELECT 'lk-split', npi, address_key, lat, long, state_name, type, address_precision, "
+            "taxonomy_array, zip5, address_score, source_count, entity_type_code, zip5_valid, "
+            'geo, true, $1::uuid, false FROM "mrf"."provider_geo_search_g1" WHERE location_key = \'lk-ste\'',
+            _uuid(1999),
+        )
+        with pytest.raises(pgs_mod.ProviderGeoSearchError, match="office_key"):
+            await pgs_mod._validate_projection_counts(conn, '"mrf"."provider_geo_search_g1"', has_office_cols=True)
+    finally:
+        await conn.close()
+        await _drop_test_db(admin_conn, db_name)
+        await admin_conn.close()
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+async def test_pgs_midstage_failure_preserves_nestloop_and_cleans_intermediates(monkeypatch):
+    """PGS mid-stage failure preserves caller enable_nestloop, cleans all stages, and empty sites short-circuit."""
+    admin_conn, db_name, test_dsn, _sa_url = await _connect_test_db()
+    conn = await asyncpg.connect(test_dsn)
+    try:
+        lineage = str(uuid4())
+        await conn.execute(_PG_SCHEMA_SQL)
+        await conn.execute(
+            "INSERT INTO mrf.entity_address_result_generation VALUES ($1::uuid, 1, $1::uuid, 1)", lineage
+        )
+        await conn.execute("INSERT INTO mrf.npi_result_generation VALUES ($1::uuid, 1, $1::uuid, 1, now())", lineage)
+        pk, ak_bare, ak_ste = _uuid(1911), _uuid(1912), _uuid(1913)
+        await conn.execute(
+            """INSERT INTO mrf.entity_address_unified (
+                location_key, npi, address_key, premise_key, entity_type, lat, long, state_name, type,
+                first_line, second_line, confidence_score, source_count, taxonomy_array, zip5, address_precision
+            ) VALUES ('lk-only',19002,$1,$2,'npi',41.8781,-87.6298,'IL','primary','100 Solo St','',92,4,ARRAY[101],'60601','street')""",
+            ak_bare,
+            pk,
+        )
+        await conn.execute("INSERT INTO mrf.npi (npi, entity_type_code) VALUES (19002, 1)")
+
+        async def _unexpected_stage(*_args, **_kwargs):
+            raise AssertionError("empty raw_sites must short-circuit before source stages")
+
+        monkeypatch.setattr(pgs_builder, "_build_pgs_site_and_conflict_stages", _unexpected_stage)
+        short_circuit_outcome = await pgs_builder.rebuild_provider_geo_search(conn, schema="mrf", force=True)
+        assert short_circuit_outcome["status"] == "published"
+
+        await conn.execute(
+            """INSERT INTO mrf.entity_address_unified (
+                location_key, npi, address_key, premise_key, entity_type, lat, long, state_name, type,
+                first_line, second_line, confidence_score, source_count, taxonomy_array, zip5, address_precision
+            ) VALUES ('lk-ste2',19002,$1,$2,'npi',41.8781,-87.6298,'IL','primary','100 Solo St','Suite 2',92,4,ARRAY[101],'60601','street')""",
+            ak_ste,
+            pk,
+        )
+
+        async def _boom(*_args, **_kwargs):
+            raise RuntimeError("injected pgs stage failure")
+
+        monkeypatch.setattr(pgs_builder, "_build_pgs_site_and_conflict_stages", _boom)
+        await conn.execute("SET enable_nestloop = off")
+        with pytest.raises(RuntimeError, match="injected pgs stage failure"):
+            await pgs_builder.rebuild_provider_geo_search(conn, schema="mrf", force=True)
+        assert await conn.fetchval("SHOW enable_nestloop") == "off"
+        leftover = await conn.fetch(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'mrf' AND tablename LIKE '%_load%'"
+        )
+        assert leftover == []
+    finally:
+        await conn.close()
+        await _drop_test_db(admin_conn, db_name)
+        await admin_conn.close()
+
+
+def _make_worker_pool_factory(test_dsn: str):
+    """Build a real asyncpg worker pool factory matching production network_worker_pool_factory."""
+
+    @asynccontextmanager
+    async def _worker_pool_factory(*, max_workers: int = 1):
+        worker_pool = await asyncpg.create_pool(test_dsn, min_size=1, max_size=max(1, max_workers))
+        try:
+            yield worker_pool
+        finally:
+            await worker_pool.close()
+
+    return _worker_pool_factory
+
+
+async def _fetch_leftover_scratch_tables(conn, schema_name: str, scratch_table_names: list[str]):
+    return await conn.fetch(
+        "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename = ANY($2::text[])",
+        schema_name,
+        scratch_table_names,
+    )
+
+
+async def _verify_post_commit_cleanup_paths(monkeypatch, conn, engine, copy_target, layout, pool_factory) -> None:
+    """Verify post-commit failure cleans all 9 office stages + LOO on both phased_transaction and PTG approval session."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from process.network_geo_search_parallel import LOO_SCORES_TABLE
+    from process.network_phase_transactions import network_worker_pool_factory, phased_transaction
+    from process.registry_company_approval_fence import _phased_approval_session
+
+    cand_schema = copy_target.schema_name
+    scratch_table_names = [*ngs_office.OFFICE_STAGE_TABLES, LOO_SCORES_TABLE]
+
+    async def _boom_after(*_args, **_kwargs):
+        raise RuntimeError("injected post-commit failure")
+
+    real_build_office_map = ngs_office.build_network_geo_office_map
+
+    async def _build_with_inline_loo(conn_arg, schema_arg, *args, **kwargs):
+        await conn_arg.execute(f'CREATE UNLOGGED TABLE "{schema_arg}"."{LOO_SCORES_TABLE}" (location_key text)')
+        return await real_build_office_map(conn_arg, schema_arg, *args, **kwargs)
+
+    with monkeypatch.context() as post_patch:
+        post_patch.setattr(ngs_office, "build_network_geo_office_map", _build_with_inline_loo)
+        post_patch.setattr(ngs_office, "stream_plan_office_map_from_candidates", _boom_after)
+        with network_worker_pool_factory(pool_factory), pytest.raises(RuntimeError, match="post-commit"):
+            async with phased_transaction(conn):
+                await ngs.prepare_network_geo_search(conn, copy_target, layout)
+        assert await _fetch_leftover_scratch_tables(conn, cand_schema, scratch_table_names) == []
+
+        sessions = async_sessionmaker(expire_on_commit=False)
+        async with engine.connect() as sa_conn:
+            await sa_conn.execution_options(isolation_level="REPEATABLE READ")
+            with network_worker_pool_factory(pool_factory), pytest.raises(RuntimeError, match="post-commit"):
+                async with _phased_approval_session(sessions, sa_conn) as session:
+                    raw_driver = (await (await session.connection()).get_raw_connection()).driver_connection
+                    await ngs.prepare_network_geo_search(raw_driver, copy_target, layout)
+    assert await _fetch_leftover_scratch_tables(conn, cand_schema, scratch_table_names) == []
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+async def test_ngs_phased_failure_before_and_after_commit_leaves_zero_intermediates(monkeypatch):
+    """NGS phased failures before or after commit_phase clean all 9 office stages and LOO without self-locking."""
+    from process.network_geo_search_parallel import LOO_SCORES_TABLE
+    from process.network_phase_transactions import network_worker_pool_factory, phased_transaction
+
+    admin_conn, db_name, test_dsn, sa_url = await _connect_test_db()
+    conn = await asyncpg.connect(test_dsn)
+    engine = create_async_engine(sa_url)
+    try:
+        cand_id = uuid4()
+        cand_schema = f"network_candidate_{cand_id.hex}"
+        await _create_ngs_candidate_tables(conn, cand_schema)
+        await _seed_ngs_r2_cases(conn, cand_id, cand_schema)
+        layout = CompactNetworkLayout(
+            CompactAddressRelation(cand_schema, "network_slice_ref"),
+            CompactAddressRelation("mrf", "entity_address_unified"),
+            (CompactEdgeArtifact(str(cand_id), cand_schema),),
+            custom=CompactAddressRelation(cand_schema, "custom_addresses"),
+        )
+        copy_target = MembershipCopyTarget(str(uuid4()), str(uuid4()), str(uuid4()), str(cand_id), cand_schema)
+        scratch_table_names = [*ngs_office.OFFICE_STAGE_TABLES, LOO_SCORES_TABLE]
+        pool_factory = _make_worker_pool_factory(test_dsn)
+
+        async def _boom_before(*_args, **_kwargs):
+            raise RuntimeError("injected pre-commit failure")
+
+        with monkeypatch.context() as pre_patch:
+            pre_patch.setattr(ngs_office, "_materialize_office_source_stages", _boom_before)
+            with network_worker_pool_factory(pool_factory), pytest.raises(RuntimeError, match="pre-commit"):
+                async with phased_transaction(conn):
+                    await ngs.prepare_network_geo_search(conn, copy_target, layout)
+        assert await _fetch_leftover_scratch_tables(conn, cand_schema, scratch_table_names) == []
+
+        await _verify_post_commit_cleanup_paths(monkeypatch, conn, engine, copy_target, layout, pool_factory)
+    finally:
+        await engine.dispose()
+        await conn.close()
+        await _drop_test_db(admin_conn, db_name)
+        await admin_conn.close()
