@@ -92,7 +92,7 @@ async def staged_location_keys(
         )
         # The affiliation insert probes one Location at a time inside a lateral subquery.
         await fhir.db.status(
-            f"CREATE INDEX {fhir._q(fhir._bounded_identifier(key_table + '_key_idx'))} "
+            f"CREATE UNIQUE INDEX {fhir._q(fhir._bounded_identifier(key_table + '_key_idx'))} "
             f"ON {key_ref} (source_id, resource_id);"
         )
         await fhir.db.status(f"ANALYZE {key_ref};")

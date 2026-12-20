@@ -1411,3 +1411,200 @@ async def test_build_scoped_swap_slots_row_accounting_and_detach_only(monkeypatc
     assert planned[0].new_leaf == "new_a"
     assert planned[1].new_leaf is None and planned[1].detached_cleanup_name == "det_b"
     assert copied == 5 and swap_rows == 7
+
+
+@pytest.mark.parametrize(
+    ("source_id", "expected_bucket"),
+    [("a", 2), ("b", 6), ("cms-npd", 10), ("Ä", 8)],
+)
+def test_overlay_hash_bucket_golden_vectors(source_id: str, expected_bucket: int):
+    assert part.overlay_hash_bucket(source_id) == expected_bucket
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("old_bounds", "scoped_sources", "refresh_types", "expect_copy"),
+    [
+        (("s1",), ["s1"], None, False),
+        (("s1", "s2"), ["s1"], None, True),
+        (("s1",), ["s1"], ["Location"], True),
+        ((), ["s1"], None, True),
+    ],
+)
+async def test_populate_leaf_skip_full_replacement(
+    old_bounds: tuple[str, ...],
+    scoped_sources: list[str],
+    refresh_types: list[str] | None,
+    expect_copy: bool,
+):
+    executed_statements: list[str] = []
+
+    async def fake_status(sql: str, **_kwargs: Any) -> str:
+        executed_statements.append(sql)
+        return "INSERT 0 5" if "old_leaf" in sql else "INSERT 0 2"
+
+    fake_fhir = SimpleNamespace(
+        db=SimpleNamespace(status=fake_status),
+        _qt=lambda s, t: f'"{s}"."{t}"',
+        _coerce_rowcount=lambda res: int(str(res).split()[-1]),
+    )
+    slot_by_field = {"old_leaf": "old_leaf", "old_bound_values": old_bounds, "delta_sources": {"s1"}}
+    copied, inserted = await part._populate_replacement_leaf(
+        fake_fhir, "mrf", '"mrf"."new_leaf"', slot_by_field, '"mrf"."delta"', "source_id", scoped_sources, refresh_types
+    )
+    assert any("old_leaf" in sql for sql in executed_statements) is expect_copy
+    assert copied == (5 if expect_copy else 0)
+    assert inserted == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("slot_count", "delta_rows", "expect_indexed"),
+    [(2, 10_000, True), (2, 9_999, False), (1, 50_000, False)],
+)
+async def test_index_scoped_delta_thresholds(slot_count: int, delta_rows: int, expect_indexed: bool):
+    executed_statements: list[str] = []
+
+    async def fake_status(sql: str) -> str:
+        executed_statements.append(sql)
+        return "OK"
+
+    fake_fhir = SimpleNamespace(
+        db=SimpleNamespace(status=fake_status),
+        _q=lambda ident: f'"{ident}"',
+        _bounded_identifier=lambda name: name[:63],
+    )
+    slots_by_key = {f"k{idx}": {"delta_sources": {f"s{idx}"}} for idx in range(slot_count)}
+    metrics_by_name: dict[str, Any] = {"inserted": delta_rows}
+    index_name = await part._index_scoped_delta_if_needed(
+        fake_fhir, "delta_t", '"mrf"."delta_t"', slots_by_key, metrics_by_name
+    )
+    assert (index_name is not None) is expect_indexed
+    assert metrics_by_name["delta_source_indexed"] is expect_indexed
+    if expect_indexed:
+        assert executed_statements == [
+            'CREATE INDEX "delta_t_source_idx" ON "mrf"."delta_t" (source_id);',
+            'ANALYZE "mrf"."delta_t";',
+        ]
+    else:
+        assert executed_statements == []
+
+
+@pytest.mark.asyncio
+async def test_dedupe_and_premise_sql_shape():
+    from process import provider_directory_address_overlay_stage_ops as stage_ops
+
+    executed_statements: list[str] = []
+
+    async def fake_status(sql: str, **_kwargs: Any) -> str:
+        executed_statements.append(sql)
+        return "DELETE 0"
+
+    fake_fhir = SimpleNamespace(
+        db=SimpleNamespace(status=fake_status),
+        _clean_source_id_list=lambda values: list(values or ()),
+        _clean_text=lambda value: str(value).strip() if value else "",
+        _coerce_rowcount=lambda _res: 0,
+        _is_table_present=AsyncMock(return_value=True),
+        _qt=lambda s, t: f'"{s}"."{t}"',
+        ADDRESS_OVERLAY_DUPLICATE_ORDER="source_updated_at DESC NULLS LAST, published_at DESC, npi, address_key",
+    )
+    await stage_ops.dedupe_stage_rows(fake_fhir, '"mrf"."stage_t"', source_ids=["s1"], resource_types=["Location"])
+    dedupe_sql = executed_statements[0]
+    assert "WITH dup_keys AS MATERIALIZED" in dedupe_sql
+    assert "HAVING count(*) > 1" in dedupe_sql
+    assert dedupe_sql.count("source_id = ANY(CAST(:dedupe_source_ids AS varchar[]))") == 2
+    assert dedupe_sql.count("resource_type = ANY(CAST(:dedupe_resource_types AS varchar[]))") == 2
+
+    await stage_ops.backfill_stage_premise_keys(fake_fhir, "mrf", '"mrf"."stage_t"')
+    premise_cte = executed_statements[1].split("UPDATE ", 1)[0]
+    assert "stage_source.premise_key IS DISTINCT FROM archive.premise_key" in premise_cte
+
+
+@pytest.mark.asyncio
+async def test_swap_build_records_cutover_timings(monkeypatch):
+    swap_plan = part.OverlayPartitionSwapPlan("cand_parent", (), (), owner_run_id="run_t")
+    monkeypatch.setattr(part, "build_scoped_partition_swap_stage", AsyncMock(return_value=({"inserted": 1}, swap_plan)))
+    monkeypatch.setattr(part, "post_commit_partition_swap_cleanup", AsyncMock(return_value={"removed": 0, "busy": 0}))
+
+    async def fake_swap(*_args: Any, **_kwargs: Any) -> None:
+        timings = part._SWAP_CUTOVER_TIMINGS.get()
+        assert timings is not None
+        timings["live_lock_started"] = 10.0
+        timings["install_seconds"] = 0.25
+
+    clock_values = iter([9.5, 10.4])
+    monkeypatch.setattr(overlay_cutover, "time", SimpleNamespace(monotonic=lambda: next(clock_values)))
+    fake_fhir = SimpleNamespace(
+        PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE="provider_directory_address_overlay",
+        _address_overlay_query_params=lambda _run_id, _sources: {},
+        _address_overlay_publish_result=lambda metrics, **_kw: dict(metrics),
+        _swap_address_overlay_stage=fake_swap,
+        _qt=lambda s, t: f'"{s}"."{t}"',
+    )
+    req = overlay_cutover._ScopedOverlayBuildRequest(
+        schema="mrf",
+        owner_run_id="run_t",
+        run_id="run_t",
+        source_ids=["s1"],
+        components=["organization"],
+        target_ref='"mrf"."provider_directory_address_overlay"',
+        build_fence=None,
+        defer_cutover=False,
+        orphan_stage_cleanup={},
+    )
+    metrics_out = await overlay_cutover._run_scoped_partition_swap_build(fake_fhir, req)
+    assert metrics_out["cutover_seconds"] == pytest.approx(0.9)
+    assert metrics_out["cutover_lock_hold_seconds"] == pytest.approx(0.4)
+    assert metrics_out["cutover_install_seconds"] == 0.25
+
+
+@pytest.mark.asyncio
+async def test_swap_timings_retry_and_publish_metrics(monkeypatch):
+    clock_values = iter([10.0, 10.6, 11.2, 11.3, 12.0])
+    monkeypatch.setattr(part, "time", SimpleNamespace(monotonic=lambda: next(clock_values)))
+    plan = part.OverlayPartitionSwapPlan("cand_p", (), (), owner_run_id="run_t")
+    lock_attempts: list[int] = []
+
+    async def flaky_lock(sql: str) -> None:
+        if "provider_directory_address_overlay" in sql:
+            lock_attempts.append(1)
+            if len(lock_attempts) == 1:
+                raise RuntimeError("55P03")
+
+    fake_fhir = SimpleNamespace(_qt=lambda s, t: f'"{s}"."{t}"')
+    with part.capture_partition_swap_timings() as timings_by_stage:
+        part.reset_partition_swap_attempt_timings()
+        with pytest.raises(RuntimeError, match="55P03"):
+            await part.lock_partition_swap_relations_nowait(
+                flaky_lock, fake_fhir, "mrf", "provider_directory_address_overlay", plan
+            )
+        assert "live_lock_started" not in timings_by_stage
+        part.record_partition_swap_lock_released()
+        part.reset_partition_swap_attempt_timings()
+        await part.lock_partition_swap_relations_nowait(
+            flaky_lock, fake_fhir, "mrf", "provider_directory_address_overlay", plan
+        )
+        timings_by_stage["install_seconds"] = 0.08
+        part.record_partition_swap_lock_released()
+        timings_by_stage["max_lock_hold_seconds"] = max(timings_by_stage["max_lock_hold_seconds"], 0.6)
+    metrics_by_name: dict[str, Any] = {}
+    part.record_partition_swap_timings(metrics_by_name, timings_by_stage, 9.8, next(clock_values))
+    assert metrics_by_name["cutover_lock_hold_seconds"] == pytest.approx(0.6)
+    assert metrics_by_name["cutover_max_lock_hold_seconds"] == pytest.approx(0.6)
+    assert metrics_by_name["cutover_lock_attempts"] == 2
+    assert metrics_by_name["cutover_install_seconds"] == 0.08
+    published = fhir._address_overlay_publish_result(
+        {
+            "stage_rows": 10,
+            "inserted": 10,
+            "inserted_by_component": {},
+            "duplicates_removed": 0,
+            "copied_existing": 0,
+            "swap_stage_rows": 10,
+            "delta_source_indexed": True,
+        },
+        source_ids=["src_a"],
+        target_ref='"mrf"."provider_directory_address_overlay"',
+    )
+    assert published["delta_source_indexed"] is True

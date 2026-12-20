@@ -804,3 +804,135 @@ async def test_parallel_three_leaf_scoped_swap_pre_detaches_and_analyzes_parent(
         await part.assert_leaf_indexes_match_parent(mod, schema, _OVERLAY_TABLE, leaf.leaf_name)
     stat_count_sql = "SELECT count(*) FROM pg_stats WHERE schemaname = :schema AND tablename = :tbl;"
     assert int(await db.scalar(stat_count_sql, schema=schema, tbl=_OVERLAY_TABLE) or 0) > 0
+
+
+async def _seed_wave1_leaves(mod, db: Database, schema: str) -> tuple[str, str, str]:
+    el_src = "src_elephant_w1"
+    b_src_a, b_src_b = "src_b_a_w1", "src_b_b_w1"
+    await part._rehearse_and_attach_leaf(
+        mod,
+        schema,
+        _OVERLAY_TABLE,
+        part.make_elephant_leaf_name(el_src, "w1s"),
+        (el_src,),
+        lambda ref: _insert_overlay_rows(
+            db, ref, [_overlay_row(el_src, "Organization", "el_old", 1000000001, _ADDR_1)]
+        ),
+    )
+    bucket_leaf = part.make_bucket_leaf_name(part.overlay_hash_bucket(b_src_a), 0, "w1s")
+    await part._rehearse_and_attach_leaf(
+        mod,
+        schema,
+        _OVERLAY_TABLE,
+        bucket_leaf,
+        sorted((b_src_a, b_src_b)),
+        lambda ref: _insert_overlay_rows(
+            db,
+            ref,
+            [
+                _overlay_row(b_src_a, "Organization", "ba_old", 1000000002, _ADDR_1),
+                _overlay_row(b_src_b, "Organization", "bb_old", 1000000003, _ADDR_1),
+            ],
+        ),
+    )
+    return el_src, b_src_a, b_src_b
+
+
+async def _verify_dedupe_and_premise_pg(mod, db: Database, schema: str) -> None:
+    d_parent = "wave1_dedupe_stage"
+    d_ref = mod._qt(schema, d_parent)
+    await db.status(part.create_partitioned_overlay_parent_sql(schema, d_parent, mod))
+    for src, row_overrides in (
+        (
+            "src_a",
+            [
+                {"run_id": "run_1", "premise_key": _PREMISE_1, "source_updated_at": datetime(2026, 12, 3, 0, 0, 0)},
+                {"run_id": "run_0", "premise_key": None, "source_updated_at": datetime(2026, 12, 1, 0, 0, 0)},
+            ],
+        ),
+        (
+            "src_b",
+            [
+                {"run_id": "run_1", "premise_key": _PREMISE_2, "source_updated_at": datetime(2026, 12, 1, 0, 0, 0)},
+                {"run_id": "run_2", "premise_key": None, "source_updated_at": datetime(2026, 12, 2, 0, 0, 0)},
+            ],
+        ),
+    ):
+        leaf_ref = mod._qt(schema, f"d_leaf_{src}")
+        await db.status(part.create_overlay_leaf_like_sql(mod, schema, f"d_leaf_{src}", d_parent))
+        leaf_rows = [
+            _overlay_row(
+                src,
+                "Organization",
+                "shared_org",
+                1000000001,
+                _ADDR_1,
+                overrides=override_fields,
+            )
+            for override_fields in row_overrides
+        ]
+        for row_data, override_fields in zip(leaf_rows, row_overrides, strict=True):
+            row_data["source_record_id"] = "shared_key"
+            row_data["source_updated_at"] = override_fields["source_updated_at"]
+        await _insert_overlay_rows(db, leaf_ref, leaf_rows)
+        await db.status(f"ALTER TABLE {d_ref} ATTACH PARTITION {leaf_ref} FOR VALUES IN ('{src}');")
+    assert await overlay_stage_ops.dedupe_stage_rows(mod, d_ref, source_ids=["src_a"]) == 1
+    assert int(await db.scalar(f"SELECT count(*) FROM {d_ref} WHERE source_id = 'src_b';") or 0) == 2
+    assert await overlay_stage_ops.dedupe_stage_rows(mod, d_ref) == 2
+    assert await overlay_stage_ops.dedupe_stage_rows(mod, d_ref) == 0
+    survivor = await db.first(f"SELECT source_id, last_seen_run_id, premise_key::text FROM {d_ref};")
+    assert tuple(survivor) == ("src_a", "run_1", _PREMISE_1)
+    await db.status(
+        f'INSERT INTO "{schema}".address_archive_v2 (address_key, premise_key, merged_into) '
+        f"VALUES ('{_ADDR_1}', '{_PREMISE_1}', NULL) ON CONFLICT (address_key) DO UPDATE SET premise_key = '{_PREMISE_1}', merged_into = NULL;"
+    )
+    assert await overlay_stage_ops.backfill_stage_premise_keys(mod, schema, d_ref) == 0
+    await db.status(
+        f"UPDATE \"{schema}\".address_archive_v2 SET premise_key = '{_PREMISE_2}' WHERE address_key = '{_ADDR_1}';"
+    )
+    assert await overlay_stage_ops.backfill_stage_premise_keys(mod, schema, d_ref) == 1
+    assert await overlay_stage_ops.backfill_stage_premise_keys(mod, schema, d_ref) == 0
+    await db.status(
+        f"UPDATE \"{schema}\".address_archive_v2 SET merged_into = '{_ADDR_2}' WHERE address_key = '{_ADDR_1}';"
+    )
+    assert await overlay_stage_ops.backfill_stage_premise_keys(mod, schema, d_ref) == 1
+    assert all(premise_row[0] is None for premise_row in await db.all(f"SELECT premise_key FROM {d_ref};"))
+
+
+async def test_wave1_full_replace_delta_index_dedupe_premise(patched_fhir, monkeypatch):
+    """Verify D1 skip, D2 delta index, D3 scoped/cross-leaf dedupe, and D4 premise backfill."""
+    mod, db, _test_url, schema, _reader_role, _admin_conn = patched_fhir
+    table_ref = await _create_partitioned_parent(mod, db, schema, _OVERLAY_TABLE)
+    el_src, b_src_a, b_src_b = await _seed_wave1_leaves(mod, db, schema)
+    monkeypatch.setattr(part, "OVERLAY_SCOPED_DELTA_INDEX_MIN_ROWS", 1)
+    delta_rows = [
+        _overlay_row(el_src, "PractitionerRole", "el_new", 2000000001, _ADDR_2),
+        _overlay_row(b_src_a, "PractitionerRole", "ba_new", 2000000002, _ADDR_2),
+    ]
+    await _seed_partial_swap_mocks(monkeypatch, mod, db, delta_rows)
+    stage_metrics, swap_plan = await part.build_scoped_partition_swap_stage(
+        mod,
+        schema,
+        owner_run_id="run_w1",
+        run_id="run_w1",
+        source_ids=[el_src, b_src_a],
+        query_params={"source_ids": [el_src, b_src_a]},
+        components=list(mod.ADDRESS_OVERLAY_COMPONENTS),
+    )
+    assert stage_metrics["delta_source_indexed"] is True
+    assert stage_metrics["copied_existing"] == 1
+    assert stage_metrics["swap_stage_rows"] == 3
+    cand_ref = mod._qt(schema, swap_plan.candidate_parent)
+    await mod._swap_address_overlay_stage(
+        schema, swap_plan.candidate_parent, cand_ref, table_ref, None, partition_swap_plan=swap_plan
+    )
+    assert await part.post_commit_partition_swap_cleanup(mod, schema, _OVERLAY_TABLE, swap_plan) == {
+        "removed": 2,
+        "busy": 0,
+    }
+    assert sorted(entry[0] for entry in await db.all(f"SELECT resource_id FROM {table_ref};")) == [
+        "ba_new",
+        "bb_old",
+        "el_new",
+    ]
+    await _verify_dedupe_and_premise_pg(mod, db, schema)

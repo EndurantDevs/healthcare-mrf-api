@@ -263,6 +263,7 @@ async def backfill_stage_premise_keys(fhir: Any, schema: str, stage_ref: str) ->
                     ON archive.address_key = stage_source.address_key
                    AND archive.merged_into IS NULL
                  WHERE stage_source.address_key IS NOT NULL
+                   AND stage_source.premise_key IS DISTINCT FROM archive.premise_key
             )
             UPDATE {stage_ref} AS stage_row
                SET premise_key = desired_premise.premise_key
@@ -301,18 +302,28 @@ async def dedupe_stage_rows(
     return fhir._coerce_rowcount(
         await fhir.db.status(
             f"""
+            WITH dup_keys AS MATERIALIZED (
+                SELECT source_record_id AS dup_source_record_id
+                  FROM {stage_ref}
+                 {where_sql}
+                 GROUP BY source_record_id
+                HAVING count(*) > 1
+            ),
+            ranked AS (
+                SELECT
+                    stage_source.tableoid,
+                    stage_source.ctid,
+                    row_number() OVER (
+                        PARTITION BY stage_source.source_record_id
+                        ORDER BY {fhir.ADDRESS_OVERLAY_DUPLICATE_ORDER}
+                    ) AS duplicate_rank
+                  FROM {stage_ref} AS stage_source
+                  JOIN dup_keys
+                    ON dup_keys.dup_source_record_id = stage_source.source_record_id
+                 {where_sql}
+            )
             DELETE FROM {stage_ref} AS stage_row
-             USING (
-                    SELECT
-                        tableoid,
-                        ctid,
-                        row_number() OVER (
-                            PARTITION BY source_record_id
-                            ORDER BY {fhir.ADDRESS_OVERLAY_DUPLICATE_ORDER}
-                        ) AS duplicate_rank
-                      FROM {stage_ref}
-                     {where_sql}
-                  ) AS ranked
+             USING ranked
              WHERE stage_row.tableoid = ranked.tableoid
                AND stage_row.ctid = ranked.ctid
                AND ranked.duplicate_rank > 1;

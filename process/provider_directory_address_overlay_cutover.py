@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -120,14 +121,17 @@ async def _run_scoped_partition_swap_build(fhir: Any, request: _ScopedOverlayBui
         except BaseException:
             await cleanup_stage_candidates(fhir, request.schema, swap_plan)
             raise
-    await fhir._swap_address_overlay_stage(
-        request.schema,
-        swap_plan.candidate_parent,
-        fhir._qt(request.schema, swap_plan.candidate_parent),
-        request.target_ref,
-        request.build_fence,
-        partition_swap_plan=swap_plan,
-    )
+    swap_started = time.monotonic()
+    with overlay_partitioning.capture_partition_swap_timings() as swap_timings:
+        await fhir._swap_address_overlay_stage(
+            request.schema,
+            swap_plan.candidate_parent,
+            fhir._qt(request.schema, swap_plan.candidate_parent),
+            request.target_ref,
+            request.build_fence,
+            partition_swap_plan=swap_plan,
+        )
+    overlay_partitioning.record_partition_swap_timings(publish_metrics, swap_timings, swap_started, time.monotonic())
     publish_metrics["partition_swap_cleanup"] = await overlay_partitioning.post_commit_partition_swap_cleanup(
         fhir, request.schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, swap_plan
     )

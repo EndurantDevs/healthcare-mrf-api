@@ -69517,9 +69517,11 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                   WITH direct_locations AS MATERIALIZED (
                       SELECT
                           location.resource_id::varchar AS resource_id,
-                          -- Without a staged key this is NULL and the enclosing select calls addr_key_v1.
+                          -- Scalar subquery keeps PG on an index probe instead of a repeated hash join.
                           CASE WHEN location.address_key ~* '{uuid_re}' THEN location.address_key
-                               ELSE keyed.address_key END::varchar AS address_key,
+                               ELSE (SELECT keyed.address_key FROM {location_key_table} AS keyed
+                                      WHERE keyed.source_id = location.source_id AND keyed.resource_id = location.resource_id
+                                        {location_key_row_version} AND keyed.address_key ~* '{uuid_re}' ORDER BY keyed.address_key::uuid LIMIT 1) END::varchar AS address_key,
                           location.first_line::varchar AS first_line,
                           location.second_line::varchar AS second_line,
                           location.city_name::varchar AS city_name,
@@ -69544,9 +69546,6 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                                 regexp_replace(location_ref.value, '^.*/', ''),
                                 ''
                              )
-                        LEFT JOIN {location_key_table} AS keyed
-                          ON keyed.source_id = location.source_id AND keyed.resource_id = location.resource_id
-                         {location_key_row_version}
                        WHERE (location.status IS NULL OR lower(location.status) <> 'inactive')
                          AND NULLIF(TRIM(location.first_line), '') IS NOT NULL
                          AND NULLIF(TRIM(location.city_name), '') IS NOT NULL
@@ -70058,6 +70057,7 @@ def _address_overlay_publish_result(
             {
                 "swap_stage_rows": stage_metric_dict["swap_stage_rows"],
                 "estimated_untouched_rows": stage_metric_dict.get("estimated_untouched_rows", 0),
+                "delta_source_indexed": stage_metric_dict.get("delta_source_indexed", False),
             }
             if "swap_stage_rows" in stage_metric_dict
             else {}

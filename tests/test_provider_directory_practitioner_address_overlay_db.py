@@ -1074,3 +1074,199 @@ async def test_payer_corroboration_anchor_distance_matches_correlated_reference(
     )
 
     await test_set_based_anchor_distance_matches_correlated_reference(monkeypatch)
+
+
+async def _create_affiliation_parity_schema(database: Database, schema_name: str) -> str:
+    """Create schema tables for organization_affiliation parity and plan tests."""
+    await _install_canonical_functions(database, schema_name)
+    await _create_fixture_tables(database, schema_name, "aff_new")
+    await database.status(importer.provider_directory_address_overlay_table_sql(schema_name, "aff_old"))
+    await _seed_cms_role_location_rows(database, schema_name)
+    await database.status(
+        f'CREATE TABLE "{schema_name}"."provider_directory_organization" ('
+        "source_id varchar, resource_id varchar, npi bigint, active boolean, "
+        "address_json jsonb, telecom jsonb, updated_at timestamp)"
+    )
+    await database.status(
+        f'CREATE TABLE "{schema_name}"."provider_directory_organization_affiliation" ('
+        "source_id varchar, resource_id varchar, active boolean, organization_ref varchar, "
+        "participating_organization_ref varchar, location_refs jsonb, healthcare_service_refs jsonb, "
+        "telecom jsonb, last_seen_run_id varchar, updated_at timestamp)"
+    )
+    key_table = f'"{schema_name}"."loc_keys_tmp"'
+    await database.status(
+        f"CREATE UNLOGGED TABLE {key_table} ("
+        "source_id varchar NOT NULL, resource_id varchar NOT NULL, "
+        "address_key text, row_version text NOT NULL)"
+    )
+    return key_table
+
+
+async def _seed_affiliation_parity_rows(database: Database, schema_name: str) -> tuple[str, str]:
+    """Seed edge-case affiliation, location, organization, and keyed-location rows."""
+    key_table = await _create_affiliation_parity_schema(database, schema_name)
+    org_addr = json.dumps(
+        [{"line": ["99 Fallback St"], "city": "Austin", "state": "TX", "postalCode": "78702", "country": "US"}]
+    )
+    await database.status(
+        f'INSERT INTO "{schema_name}"."provider_directory_organization" VALUES '
+        f"('src-p', 'org-1', 1234567890, true, CAST(:addr AS jsonb), '[]'::jsonb, now()),"
+        f"('src-p', 'org-2', 1234567891, true, CAST(:addr AS jsonb), '[]'::jsonb, now()),"
+        "('cms-npd', 'org-cms', 1234567892, true, '[]'::jsonb, '[]'::jsonb, now())",
+        addr=org_addr,
+    )
+    await database.status(
+        f'INSERT INTO "{schema_name}"."provider_directory_healthcare_service" VALUES '
+        "('src-p', 'svc-p', '[\"Location/loc-svc\"]'::jsonb)"
+    )
+    await database.status(
+        f'INSERT INTO "{schema_name}"."provider_directory_location" '
+        "(source_id, resource_id, mode, status, addresses, address_key, first_line, city_name, state_name, "
+        "state_code, postal_code, country_code, telephone_number, fax_number, phone_number, fax_number_digits) VALUES "
+        "('src-p', 'loc-uuid', 'instance', 'active', '[]'::jsonb, '11111111-1111-1111-1111-111111111111', '1 UUID Way', 'Austin', 'TX', 'TX', '78701', 'US', '(512) 555-0101', '(512) 555-0102', '5125550101', '5125550102'),"
+        "('src-p', 'loc-keyed', 'instance', 'active', '[]'::jsonb, NULL, '2 Keyed Way', 'Austin', 'TX', 'TX', '78701', 'US', '(512) 555-0103', NULL, NULL, NULL),"
+        "('src-p', 'loc-stale', 'instance', 'active', '[]'::jsonb, NULL, '3 Stale Way', 'Austin', 'TX', 'TX', '78701', 'US', NULL, NULL, NULL, NULL),"
+        "('src-p', 'loc-miss', 'instance', 'active', '[]'::jsonb, NULL, '4 Miss Way', 'Austin', 'TX', 'TX', '78701', 'US', NULL, NULL, NULL, NULL),"
+        "('src-p', 'loc-dup', 'instance', 'active', '[]'::jsonb, NULL, '7 Dup Way', 'Austin', 'TX', 'TX', '78701', 'US', NULL, NULL, NULL, NULL),"
+        "('src-p', 'loc-svc', 'instance', 'active', '[]'::jsonb, NULL, '5 Svc Way', 'Austin', 'TX', 'TX', '78701', 'US', NULL, NULL, NULL, NULL),"
+        "('src-p', 'loc-inact', 'instance', 'inactive', '[]'::jsonb, NULL, '6 Off Way', 'Austin', 'TX', 'TX', '78701', 'US', NULL, NULL, NULL, NULL)"
+    )
+    keyed_xmin = await database.scalar(
+        f'SELECT xmin::text FROM "{schema_name}"."provider_directory_location" '
+        "WHERE source_id = 'src-p' AND resource_id = 'loc-keyed'"
+    )
+    dup_xmin = await database.scalar(
+        f'SELECT xmin::text FROM "{schema_name}"."provider_directory_location" '
+        "WHERE source_id = 'src-p' AND resource_id = 'loc-dup'"
+    )
+    await database.status(
+        f"INSERT INTO {key_table} VALUES "
+        "('src-p', 'loc-keyed', '22222222-2222-2222-2222-222222222222', :kxmin),"
+        "('src-p', 'loc-dup', NULL, :dxmin),"
+        "('src-p', 'loc-dup', 'not-a-uuid', :dxmin),"
+        "('src-p', 'loc-dup', '66666666-6666-6666-6666-666666666666', :dxmin),"
+        "('src-p', 'loc-dup', '55555555-5555-5555-5555-555555555555', :dxmin),"
+        "('src-p', 'loc-stale', '33333333-3333-3333-3333-333333333333', '0')",
+        kxmin=str(keyed_xmin),
+        dxmin=str(dup_xmin),
+    )
+    await database.status(
+        f'INSERT INTO "{schema_name}"."provider_directory_organization_affiliation" VALUES '
+        '(\'src-p\', \'aff-dual\', true, \'Organization/org-1\', \'Organization/org-2\', \'["Location/loc-uuid","Location/loc-keyed","Location/loc-stale","Location/loc-miss","Location/loc-dup"]\'::jsonb, \'["HealthcareService/svc-p"]\'::jsonb, \'[{"system":"phone","value":"(512) 555-9999"},{"system":"fax","value":"(512) 555-8888"}]\'::jsonb, \'run-1\', now()),'
+        "('src-p', 'aff-inact', true, 'Organization/org-1', NULL, '[\"Location/loc-inact\"]'::jsonb, '[\"HealthcareService/svc-p\"]'::jsonb, '[]'::jsonb, 'run-1', now()),"
+        "('src-p', 'aff-svc', true, 'Organization/org-1', NULL, '[]'::jsonb, '[\"HealthcareService/svc-p\"]'::jsonb, '[]'::jsonb, 'run-1', now()),"
+        "('cms-npd', 'aff-cms', true, 'Organization/org-cms', NULL, '[\"Location/kind\",\"Location/postal\",\"Location/physical\"]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'run-1', now())"
+    )
+    await database.status(f"CREATE INDEX loc_keys_tmp_idx ON {key_table} (source_id, resource_id);")
+    await database.status(f"ANALYZE {key_table};")
+    return "loc_keys_tmp", key_table
+
+
+def _collect_plan_nodes(node: dict) -> list[dict]:
+    nodes = [node]
+    for child in node.get("Plans") or ():
+        nodes.extend(_collect_plan_nodes(child))
+    return nodes
+
+
+def _legacy_join_affiliation_sql(new_sql: str, key_table_expr: str, row_version_sql: str) -> str:
+    uuid_re = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    scalar_case = (
+        "ELSE (SELECT keyed.address_key FROM "
+        f"{key_table_expr} AS keyed\n"
+        "                                      WHERE keyed.source_id = location.source_id AND keyed.resource_id = location.resource_id\n"
+        f"                                        {row_version_sql} AND keyed.address_key ~* '{uuid_re}' ORDER BY keyed.address_key::uuid LIMIT 1) END::varchar AS address_key,"
+    )
+    assert scalar_case in new_sql
+    legacy_sql = new_sql.replace(scalar_case, "ELSE keyed.address_key END::varchar AS address_key,", 1)
+    target = "                       WHERE (location.status IS NULL OR lower(location.status) <> 'inactive')"
+    legacy_join = (
+        f"                        LEFT JOIN {key_table_expr} AS keyed\n"
+        "                          ON keyed.source_id = location.source_id AND keyed.resource_id = location.resource_id\n"
+        f"                         {row_version_sql}\n"
+    )
+    assert target in legacy_sql
+    return legacy_sql.replace(target, legacy_join + target, 1)
+
+
+@pytest.mark.asyncio
+async def test_affiliation_scalar_parity_and_plan(monkeypatch):
+    """Verify exact bidirectional parity and indexed SubPlan lookup for affiliation keys."""
+    from process import provider_directory_address_overlay_keys as overlay_keys
+
+    async with _temporary_schema(monkeypatch) as (database, schema_name):
+        key_name, key_table = await _seed_affiliation_parity_rows(database, schema_name)
+        cols = [col for col in importer._provider_directory_address_overlay_columns() if col != "published_at"]
+        col_list = ", ".join(cols)
+        for use_real_keys in (True, False):
+            await database.status(f'TRUNCATE "{schema_name}"."aff_new", "{schema_name}"."aff_old";')
+            key_arg = key_name if use_real_keys else None
+            new_sql = importer._address_overlay_component_insert_sql(
+                schema_name,
+                "aff_new",
+                component="organization_affiliation",
+                source_ids=["src-p", "cms-npd"],
+                location_key_table=key_arg,
+            )
+            key_expr = key_table if use_real_keys else overlay_keys.EMPTY_LOCATION_KEYS_SQL
+            rv_sql = "AND keyed.row_version = location.xmin::text" if use_real_keys else ""
+            old_sql = _legacy_join_affiliation_sql(new_sql, key_expr, rv_sql).replace(
+                f'"{schema_name}"."aff_new"', f'"{schema_name}"."aff_old"', 1
+            )
+            new_count = await database.status(new_sql, source_ids=["src-p", "cms-npd"])
+            old_count = await database.status(old_sql, source_ids=["src-p", "cms-npd"])
+            assert new_count == old_count and new_count > 0
+            diff_a = await database.all(
+                f'SELECT {col_list} FROM "{schema_name}"."aff_new" '
+                f'EXCEPT ALL SELECT {col_list} FROM "{schema_name}"."aff_old";'
+            )
+            diff_b = await database.all(
+                f'SELECT {col_list} FROM "{schema_name}"."aff_old" '
+                f'EXCEPT ALL SELECT {col_list} FROM "{schema_name}"."aff_new";'
+            )
+            assert diff_a == [] and diff_b == []
+            if use_real_keys:
+                keyed_addr = await database.scalar(
+                    f'SELECT address_key::text FROM "{schema_name}"."aff_new" WHERE first_line = \'2 Keyed Way\';'
+                )
+                stale_addr = await database.scalar(
+                    f'SELECT address_key::text FROM "{schema_name}"."aff_new" WHERE first_line = \'3 Stale Way\';'
+                )
+                dup_addr = await database.scalar(
+                    f'SELECT address_key::text FROM "{schema_name}"."aff_new" WHERE first_line = \'7 Dup Way\';'
+                )
+                assert keyed_addr == "22222222-2222-2222-2222-222222222222"
+                assert stale_addr != "33333333-3333-3333-3333-333333333333"
+                assert dup_addr == "55555555-5555-5555-5555-555555555555"
+        await _assert_affiliation_key_subplan(database, schema_name, key_name, key_table)
+
+
+async def _assert_affiliation_key_subplan(database: Database, schema_name: str, key_name: str, key_table: str) -> None:
+    """Assert affiliation EXPLAIN probes keyed locations via an indexed SubPlan, not a hash join."""
+    await database.status(
+        f"INSERT INTO {key_table} SELECT 'src-fill', 'fill-' || g, "
+        "'44444444-4444-4444-4444-444444444444', '1' FROM generate_series(1, 500) AS g;"
+    )
+    await database.status(f"ANALYZE {key_table};")
+    explain_sql = importer._address_overlay_component_insert_sql(
+        schema_name,
+        "aff_new",
+        component="organization_affiliation",
+        source_ids=["src-p", "cms-npd"],
+        location_key_table=key_name,
+    )
+    plan_json = await database.scalar(f"EXPLAIN (FORMAT JSON) {explain_sql}", source_ids=["src-p", "cms-npd"])
+    nodes = _collect_plan_nodes(plan_json[0]["Plan"])
+    key_rel_nodes = [node for node in nodes if node.get("Relation Name") == key_name]
+    assert key_rel_nodes
+    assert all("Index" in str(node.get("Node Type", "")) for node in key_rel_nodes)
+    hash_nodes = [node for node in nodes if node.get("Node Type") in {"Hash", "Hash Join", "Hash Right Join"}]
+    assert all(
+        desc.get("Relation Name") != key_name for hash_node in hash_nodes for desc in _collect_plan_nodes(hash_node)
+    )
+    subplan_nodes = [node for node in nodes if node.get("Parent Relationship") == "SubPlan"]
+    assert any(
+        desc.get("Relation Name") == key_name and "Index" in str(desc.get("Node Type", ""))
+        for subplan_node in subplan_nodes
+        for desc in _collect_plan_nodes(subplan_node)
+    )
