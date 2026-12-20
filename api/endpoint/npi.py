@@ -9274,6 +9274,7 @@ async def list_providers(
                     ranked_locations,
                     npi=provider_result.get("npi"),
                     allow_specificity_fold=can_fold_list_specificity,
+                    is_ranked=True,
                 )
             candidates_are_complete = bool(provider_result.pop("_address_candidates_complete", False))
             raw_address_total = int(provider_result.pop("_address_total", 0) or 0)
@@ -11853,15 +11854,10 @@ async def read_npi_detail(request, npi, *, native_args=None):
         if not include_extra_info:
             addresses = [address for address in addresses if _is_public_street_level_address(address)]
         addresses = _rank_provider_locations(_dedupe_addresses_by_key(addresses))
-        pre_score_addresses = list(addresses)
+        pre_score_addresses = addresses
         had_pre_score_addresses = bool(addresses)
         if min_score:
-            addresses = filter_address_score_list(
-                addresses,
-                min_score,
-                explicit=score_explicit,
-                strict=is_strict_score,
-            )
+            addresses = filter_address_score_list(addresses, min_score, explicit=score_explicit, strict=is_strict_score)
         if (
             address_grouping == ADDRESS_GROUPING_FLAT
             and address_key is None
@@ -11873,6 +11869,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
                 npi=npi,
                 allow_specificity_fold=can_fold_site_specificity(network_scope, min_address_sources=minimum),
                 ambiguity_rows=pre_score_addresses,
+                is_ranked=True,
             )
         has_authorized_address = had_pre_score_addresses and bool(min_score) and not addresses
         if (

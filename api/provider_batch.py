@@ -744,11 +744,13 @@ def _batch_address_selection(npis, state, params, native_args):
     for identity in npis:
         ranked = state.addresses[identity]
         if can_collapse:
+            pre_score_rows = state.pre_score_addresses.get(identity)
             ranked, _ = collapse_same_site_addresses(
                 ranked,
                 npi=identity,
                 allow_specificity_fold=can_fold_specificity,
-                ambiguity_rows=state.pre_score_addresses.get(identity),
+                ambiguity_rows=pre_score_rows if pre_score_rows and len(pre_score_rows) != len(ranked) else None,
+                is_ranked=True,
             )
         ranked_by_npi[identity] = ranked
         if is_premise_grouping:
@@ -973,7 +975,14 @@ def _collapse_batch_ranked_map(
             ranked_addresses_by_npi[identity],
             npi=identity,
             allow_specificity_fold=can_fold_specificity,
-            ambiguity_rows=pre_score_by_npi.get(identity) if pre_score_by_npi else None,
+            ambiguity_rows=(
+                pre_score_rows
+                if pre_score_by_npi
+                and (pre_score_rows := pre_score_by_npi.get(identity))
+                and len(pre_score_rows) != len(ranked_addresses_by_npi[identity])
+                else None
+            ),
+            is_ranked=True,
         )[0]
         for identity in npis
     }
