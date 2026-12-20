@@ -26,6 +26,7 @@ from api.provider_profile_network_contract import parse_managed_profile_query
 from api.provider_profile_network_read import read_managed_provider_profile
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.registry_catalog_policy import POLICY_V2, RegistryOrganizationVisibility
+from process.registry_company_top_networks import parse_company_top_networks_query, read_company_top_networks
 from process.registry_fhir_catalog_read import read_fhir_catalog
 from process.registry_network_catalog_read import (
     MAX_EXCLUSIONS,
@@ -39,6 +40,10 @@ from process.registry_network_catalog_read import (
     read_registry_network_catalog,
     read_registry_network_catalog_detail,
     resolve_registry_network_catalog_legacy,
+)
+from process.registry_provider_network_membership import (
+    parse_provider_network_membership_query,
+    read_provider_network_membership,
 )
 from process.registry_provider_plan_read import RegistryProviderPlansQuery, read_registry_provider_plans
 from process.registry_serving_organization_read import (
@@ -57,7 +62,9 @@ _CATALOG_PATHS = {
     "/api/v1/registry/serving/catalog/stats",
     "/api/v1/registry/serving/organizations",
     "/api/v1/registry/serving/organizations/detail",
+    "/api/v1/registry/serving/companies/top-networks",
     "/api/v1/registry/serving/providers/plans",
+    "/api/v1/registry/serving/providers/network-membership",
     "/api/v1/registry/serving/providers/profile",
     "/api/v1/registry/serving/providers/detail",
     "/api/v1/registry/serving/providers/collection",
@@ -245,6 +252,8 @@ def _provider_selector(query_by_field, kind):
     """Preserve each provider read's closed query contract."""
     if kind == "provider-plans":
         return _provider_plans_selector(query_by_field)
+    if kind == "provider-network-membership":
+        return parse_provider_network_membership_query(query_by_field)
     if kind == "provider-profile":
         return parse_managed_profile_query(query_by_field), None
     if kind == "provider-detail":
@@ -290,6 +299,8 @@ def _query_selector(query_by_field, kind, *, default_include_freshness: bool = F
         )
     if kind == "autocomplete":
         return _autocomplete_selector(query_by_field)
+    if kind == "company-top-networks":
+        return parse_company_top_networks_query(query_by_field)
     if kind.startswith("provider-"):
         return _provider_selector(query_by_field, kind)
     if kind.startswith("organization"):
@@ -348,7 +359,9 @@ def _parameters(request, kind):
         }
     elif kind.startswith("organization") or kind in {
         "autocomplete",
+        "company-top-networks",
         "provider-plans",
+        "provider-network-membership",
         "provider-profile",
         "provider-detail",
         "provider-collection",
@@ -406,8 +419,16 @@ async def _read_catalog_page(driver, kind, selector, generation, excluded, optio
         return await read_registry_network_autocomplete(
             driver, selector, excluded_network_ids=excluded, manifest=manifest
         )
+    if kind == "company-top-networks":
+        return await read_company_top_networks(
+            driver, selector, excluded_network_ids=excluded, manifest=manifest, **options
+        )
     if kind == "provider-plans":
         return await read_registry_provider_plans(driver, selector, excluded_network_ids=excluded, manifest=manifest)
+    if kind == "provider-network-membership":
+        return await read_provider_network_membership(
+            driver, selector, excluded_network_ids=excluded, manifest=manifest
+        )
     if kind.startswith("organization"):
         return await read_registry_serving_organizations(
             driver, RegistryOrganizationCatalogQuery(**selector, generation_id=generation), manifest=manifest, **options
@@ -623,10 +644,22 @@ async def organization_catalog_detail(request):
     return await _catalog_response(request, "organization-detail")
 
 
+@blueprint.post("/companies/top-networks")
+async def company_top_networks(request):
+    """Return top active office-backed canonical networks for one visible company."""
+    return await _catalog_response(request, "company-top-networks")
+
+
 @blueprint.post("/providers/plans")
 async def provider_plans(request):
     """Read source-qualified plans at authorized exact provider offices."""
     return await _catalog_response(request, "provider-plans")
+
+
+@blueprint.post("/providers/network-membership")
+async def provider_network_membership(request):
+    """Return canonical networks from a bounded set where an NPI has at least one participating office."""
+    return await _catalog_response(request, "provider-network-membership")
 
 
 @blueprint.post("/providers/profile")

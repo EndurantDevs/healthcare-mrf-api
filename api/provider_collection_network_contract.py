@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 MAX_COLLECTION_QUERY_BYTES = 1024 * 1024
 MAX_NATIVE_QUERY_BYTES = 16 * 1024
-_FIELDS = {"kind", "native_query", "native_batch", "selector", "network_generation"}
+_FIELDS = {"kind", "native_query", "native_batch", "selector", "network_generation", "office_only"}
 _SERVICE_NATIVE_FIELDS = frozenset(
     "billing_code_modifier city classification code code_system cursor expand_codes include_allowed_amounts "
     "include_code_details include_debug include_details include_evidence include_legacy_fields include_providers "
@@ -80,6 +80,7 @@ class ProviderCollectionNetworkQuery:
     native_batch: ProviderCollectionNativeBatch | None
     selector: tuple[int, ...] | RegistryNetworkCatalogLegacyBatchSelector | None
     network_generation: int | None
+    office_only: bool = False
 
 
 def _native_document(kind, document):
@@ -198,6 +199,20 @@ def _native_batch(document):
     )
 
 
+def _validate_pharmacy_native_query(kind, native_by_name):
+    """Validate pharmacy market or provider identity before managed collection execution."""
+    from api.endpoint import reports
+
+    identity = native_by_name.get("market_id" if kind == "pharmacy-market" else "npi", "")
+    try:
+        if kind == "pharmacy-context":
+            reports._parse_npi(identity)
+        elif not reports._MARKET_ID_PATTERN.fullmatch(identity):
+            raise ValueError("managed_collection_query_invalid")
+    except InvalidUsage as error:
+        raise ValueError("managed_collection_query_invalid") from error
+
+
 def parse_managed_collection_query(document):
     """Close the wire shape while preserving native paging, counts and formats."""
     if type(document) is not dict or not {"kind", "native_query"} <= set(document) <= _FIELDS:
@@ -216,16 +231,7 @@ def parse_managed_collection_query(document):
         raise ValueError("managed_collection_query_invalid")
     native_by_name = _native_document(kind, document["native_query"])
     if kind in {"pharmacy-market", "pharmacy-context"}:
-        from api.endpoint import reports
-
-        identity = native_by_name.get("market_id" if kind == "pharmacy-market" else "npi", "")
-        try:
-            if kind == "pharmacy-context":
-                reports._parse_npi(identity)
-            elif not reports._MARKET_ID_PATTERN.fullmatch(identity):
-                raise ValueError("managed_collection_query_invalid")
-        except InvalidUsage as error:
-            raise ValueError("managed_collection_query_invalid") from error
+        _validate_pharmacy_native_query(kind, native_by_name)
     if kind == "by-service":
         _validate_service_native_query(native_by_name)
     elif kind in {"group-plan", "billing-search"}:
@@ -244,6 +250,9 @@ def parse_managed_collection_query(document):
         else None
     )
     selector = _selector(document["selector"]) if "selector" in document else None
+    office_only = document.get("office_only", False)
+    if type(office_only) is not bool or (office_only and selector is None):
+        raise ValueError("managed_collection_query_invalid")
     if (
         kind in {"list", "geo", "batch"}
         and selector is not None
@@ -256,4 +265,5 @@ def parse_managed_collection_query(document):
         _native_batch(document["native_batch"]) if kind == "batch" else None,
         selector,
         generation,
+        office_only=office_only,
     )
