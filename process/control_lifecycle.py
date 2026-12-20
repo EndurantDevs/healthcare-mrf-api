@@ -24,6 +24,7 @@ from sqlalchemy import func, or_, select, text, update
 
 from db.models import ImportRun, db
 from process.control_cancel import ImportCancelledError, _where_control_attempt, _where_newer_control_attempt_claim
+from process.import_free_space import run_above_free_space_floor
 from process.import_status_events import (
     bind_status_event_loop,
     flush_terminal_status_event,
@@ -369,12 +370,15 @@ async def control_single_job_start(
 
             await bind_claimed_cms_registry_source_runtime(ctx, control_task_by_field, target_task_by_field)
         module = import_module(target_module)
-        target_result = await _invoke_control_target(
-            module,
-            target_function=target_function,
-            call_style=call_style,
-            control_context=ctx,
-            target_task_by_field=target_task_by_field,
+        target_result = await run_above_free_space_floor(
+            importer,
+            lambda: _invoke_control_target(
+                module,
+                target_function=target_function,
+                call_style=call_style,
+                control_context=ctx,
+                target_task_by_field=target_task_by_field,
+            ),
         )
         if run_shutdown:
             shutdown = getattr(module, "shutdown", None)
