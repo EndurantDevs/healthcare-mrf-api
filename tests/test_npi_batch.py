@@ -438,7 +438,7 @@ def test_openapi_documents_npi_batch_contract():
 def test_batch_request_requires_unique_10_digit_npis_and_caps_at_100(monkeypatch):
     normalized = npi_module._normalize_npi_batch_request({"npis": [str(1_000_000_000 + index) for index in range(100)]})
     assert len(normalized["npis"]) == 100
-    assert normalized["address_limit"] == 5
+    assert normalized["address_limit"] == 10
 
     for invalid_request_body, message in (
         ({"npis": []}, "between 1 and 100"),
@@ -743,11 +743,11 @@ def test_batch_source_controls_must_agree_before_reading(field, batch_value):
     assert provider_batch._batch_shape_params(params, agreeing)[field] is batch_value
 
 
-@pytest.mark.parametrize("address_limit", [0, "all", 6, 20, 1000])
+@pytest.mark.parametrize("address_limit", [0, "all", 11, 20, 1000])
 def test_batch_premise_limit_cannot_exceed_existing_group_bound(address_limit):
     params = npi_module._normalize_npi_batch_request({"npis": [9000000000], "address_limit": address_limit})
     args = provider_batch.parse_native_batch_query({"address_grouping": "premise"})
-    with pytest.raises(InvalidUsage, match="premise address_limit must be between 1 and 5"):
+    with pytest.raises(InvalidUsage, match="premise address_limit must be between 1 and 10"):
         provider_batch._batch_shape_params(params, args)
 
 
@@ -851,7 +851,7 @@ async def test_selected_native_batch_identity_must_still_be_available_at_hydrati
         )
 
 
-@pytest.mark.parametrize("address_limit", [1, 5])
+@pytest.mark.parametrize("address_limit", [1, 5, 10])
 def test_batch_premise_accepts_both_existing_group_limit_boundaries(address_limit):
     params = npi_module._normalize_npi_batch_request({"npis": [9000000000], "address_limit": address_limit})
     args = provider_batch.parse_native_batch_query({"address_grouping": "premise"})

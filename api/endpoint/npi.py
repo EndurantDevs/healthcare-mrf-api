@@ -87,6 +87,8 @@ from api.network_address_scope import (
 )
 from api.network_read_execution import qualified_relation_sql
 from api.npi_address_score_helpers import (
+    ALIAS_IDENTITY_TARGETS_FIELD,
+    ALIAS_ROW_IDENTITIES_FIELD,
     HYDRATED_IDENTITY_SCALAR_FIELDS,
     PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY,
     PUBLIC_ADDRESS_SCORE_KEY,
@@ -94,6 +96,7 @@ from api.npi_address_score_helpers import (
     PUBLIC_ADDRESS_SITE_KEY,
     UHC_PROVIDER_FILE_ADDRESS_STATUS,
     UNIFIED_HYDRATION_EXTRA_COLUMNS,
+    CollapsedAliasHydrationError,
     _address_freshness_timestamp,
     _address_key_and_site_key,
     _address_number,
@@ -145,6 +148,23 @@ from api.npi_address_score_helpers import (
 )
 from api.npi_address_score_helpers import (
     _hydrate_address_query_rows_map as _hydrate_address_query_rows_map_helper,
+)
+from api.npi_address_site_collapse import (
+    MERGED_ADDRESS_KEYS_FIELD,
+    apply_collapsed_mrf_source_details,
+    bind_merged_office_address_keys,
+    build_mrf_source_detail,
+    can_fold_site_specificity,
+    collapse_same_site_addresses,
+    collect_list_selected_location_keys,
+    extract_merged_office_address_keys,
+    group_mrf_source_details_by_pair,
+    merge_hydrated_list_locations,
+    mrf_source_address_pairs,
+    mrf_source_pair,
+    record_merged_office_address_keys,
+    restore_merged_office_address_keys,
+    sync_detail_cache_merged_entry,
 )
 from api.npi_detail_cache_identity import NpiDetailCacheIdentity as _NpiDetailCacheIdentity
 from api.npi_detail_cache_identity import directory_overlay_cache_identity
@@ -408,6 +428,10 @@ PUBLIC_ADDRESS_EXCLUDED_COLUMNS = {
     "_score_conflict",
     "_score_winner_identity",
     "_score_winner_type_rank",
+    MERGED_ADDRESS_KEYS_FIELD,
+    ALIAS_ROW_IDENTITIES_FIELD,
+    ALIAS_IDENTITY_TARGETS_FIELD,
+    "_deduped_line_variants",
 }
 PUBLIC_NPI_EXCLUDED_COLUMNS = {
     "employer_identification_number",
@@ -913,6 +937,7 @@ _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS = max(
 )
 _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS = max(int(os.getenv("HLTHPRT_NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS", "4096")), 0)
 _NPI_DETAIL_RESPONSE_CACHE: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+_NPI_DETAIL_RESPONSE_CACHE_MERGED: dict[str, tuple[tuple[int, str, tuple[str, ...]], ...]] = {}
 _TAXONOMY_CODES_CACHE_TTL_SECONDS = 600.0
 _CLASSIFICATION_TAXONOMY_CODES_CACHE: dict[str, tuple[float, list[str]]] = {}
 _CLASSIFICATION_NPI_CACHE_TTL_SECONDS = 600.0
@@ -1244,10 +1269,10 @@ PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE = "provider_directory_
 NPI_DETAIL_ADDRESS_DEFAULT_LIMIT = 200
 NPI_DETAIL_ADDRESS_MAX_LIMIT = 1000
 NPI_BATCH_MAX_SIZE = 100
-NPI_BATCH_ADDRESS_DEFAULT_LIMIT = 5
+NPI_BATCH_ADDRESS_DEFAULT_LIMIT = 10
 NPI_BATCH_ADDRESS_MAX_LIMIT = NPI_DETAIL_ADDRESS_MAX_LIMIT
-NPI_DETAIL_ADDRESS_GROUP_DEFAULT_LIMIT = 5
-NPI_DETAIL_ADDRESS_GROUP_MAX_LIMIT = 5
+NPI_DETAIL_ADDRESS_GROUP_DEFAULT_LIMIT = 10
+NPI_DETAIL_ADDRESS_GROUP_MAX_LIMIT = 10
 NPI_DETAIL_ADDRESS_GROUP_MEMBER_LIMIT = 5
 NPI_SEARCH_ADDRESS_DEFAULT_LIMIT = 3
 ADDRESS_GROUPING_FLAT = "flat"
@@ -1282,18 +1307,28 @@ def _npi_detail_response_cache_get(cache_key: str) -> bytes | None:
     cached_at, payload = entry
     if (time.monotonic() - cached_at) > _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS:
         _NPI_DETAIL_RESPONSE_CACHE.pop(cache_key, None)
+        _NPI_DETAIL_RESPONSE_CACHE_MERGED.pop(cache_key, None)
         return None
     _NPI_DETAIL_RESPONSE_CACHE.move_to_end(cache_key)
+    restore_merged_office_address_keys(_NPI_DETAIL_RESPONSE_CACHE_MERGED.get(cache_key))
     return payload
 
 
-def _npi_detail_response_cache_set(cache_key: str, payload: bytes) -> bytes:
+def _npi_detail_response_cache_set(
+    cache_key: str,
+    payload: bytes,
+    merged_keys: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
+) -> bytes:
     if _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS <= 0 or _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS <= 0:
         return payload
+    sync_detail_cache_merged_entry(
+        _NPI_DETAIL_RESPONSE_CACHE_MERGED, _NPI_DETAIL_RESPONSE_CACHE, cache_key, merged_keys
+    )
     _NPI_DETAIL_RESPONSE_CACHE[cache_key] = (time.monotonic(), payload)
     _NPI_DETAIL_RESPONSE_CACHE.move_to_end(cache_key)
     while len(_NPI_DETAIL_RESPONSE_CACHE) > _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS:
-        _NPI_DETAIL_RESPONSE_CACHE.popitem(last=False)
+        evicted_key, _ = _NPI_DETAIL_RESPONSE_CACHE.popitem(last=False)
+        _NPI_DETAIL_RESPONSE_CACHE_MERGED.pop(evicted_key, None)
     return payload
 
 
@@ -3976,25 +4011,9 @@ def _public_mrf_source_url(value: Any) -> str | None:
     return source_url
 
 
-def _mrf_source_address_pairs(
-    addresses: Sequence[Any],
-) -> list[tuple[int, str]]:
-    """Return exact selected MRF-backed address identities."""
-    pairs: set[tuple[int, str]] = set()
-    for address in addresses:
-        if not isinstance(address, Mapping):
-            continue
-        if "mrf" not in _json_array_value(address.get("address_sources")):
-            continue
-        address_key = _normalized_address_identity(address.get("address_key"))
-        npi_value = address.get("npi") or address.get("inferred_npi")
-        if not address_key or npi_value in (None, ""):
-            continue
-        try:
-            pairs.add((int(npi_value), address_key))
-        except TypeError, ValueError:
-            continue
-    return sorted(pairs)
+def _mrf_source_address_pairs(addresses: Sequence[Any]) -> list[tuple[int, str]]:
+    """Return exact and site-collapsed MRF-backed address identities."""
+    return mrf_source_address_pairs(addresses, json_array_value=_json_array_value)
 
 
 _MRF_SOURCE_DETAILS_QUERY = """
@@ -4036,49 +4055,12 @@ _MRF_SOURCE_DETAILS_QUERY = """
 """
 
 
-def _mrf_source_pair(source_row: Mapping[str, Any]) -> tuple[int, str] | None:
-    """Return one valid evidence address identity."""
-    address_key = _normalized_address_identity(source_row.get("address_key"))
-    if not address_key:
-        return None
-    npi_value = source_row.get("npi") or source_row.get("inferred_npi")
-    try:
-        return int(npi_value), address_key
-    except TypeError, ValueError:
-        return None
+_mrf_source_pair = mrf_source_pair
 
 
 def _mrf_source_detail(source_row: Mapping[str, Any]) -> dict[str, Any] | None:
     """Build one public issuer-level MRF source detail."""
-    issuer_name = str(source_row.get("issuer_name") or "").strip()
-    if not issuer_name:
-        return None
-    issuer_ids: list[int] = []
-    for raw_issuer_id in source_row.get("issuer_ids") or []:
-        try:
-            issuer_ids.append(int(raw_issuer_id))
-        except TypeError, ValueError:
-            continue
-    issuer_ids = sorted(set(issuer_ids))
-    if len(issuer_ids) == 1:
-        source_name = f"{issuer_name} (issuer {issuer_ids[0]})"
-    elif issuer_ids:
-        source_name = f"{issuer_name} (issuers {', '.join(map(str, issuer_ids))})"
-    else:
-        source_name = issuer_name
-    return {
-        "source": "mrf",
-        "issuer_name": issuer_name,
-        "source_name": source_name,
-        "issuer_ids": issuer_ids,
-        "source_urls": sorted(
-            {
-                public_url
-                for source_url in (source_row.get("source_urls") or [])
-                if (public_url := _public_mrf_source_url(source_url))
-            }
-        ),
-    }
+    return build_mrf_source_detail(source_row, public_url_filter=_public_mrf_source_url)
 
 
 def _mrf_source_details_by_pair(
@@ -4086,39 +4068,36 @@ def _mrf_source_details_by_pair(
     selected_pairs: set[tuple[int, str]],
 ) -> dict[tuple[int, str], list[dict[str, Any]]]:
     """Group valid source details by exact selected address."""
-    details_by_pair: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
-    for result_row in source_rows:
-        source_row = getattr(result_row, "_mapping", result_row)
-        source_pair = _mrf_source_pair(source_row)
-        if source_pair not in selected_pairs:
-            continue
-        source_detail = _mrf_source_detail(source_row)
-        if source_detail:
-            details_by_pair[source_pair].append(source_detail)
-    return details_by_pair
+    return group_mrf_source_details_by_pair(source_rows, selected_pairs, public_url_filter=_public_mrf_source_url)
 
 
 def _apply_mrf_source_details(
     addresses: Sequence[Any],
     details_by_pair: Mapping[tuple[int, str], list[dict[str, Any]]],
 ) -> None:
-    """Attach grouped source details to their exact address rows."""
-    for address in addresses:
-        if not isinstance(address, dict):
-            continue
-        source_pair = _mrf_source_pair(address)
-        source_details = details_by_pair.get(source_pair) if source_pair else None
-        if not source_details:
-            continue
-        sorted_source_details = sorted(
-            source_details,
-            key=lambda source: (
-                str(source["source_name"]).casefold(),
-                tuple(source["issuer_ids"]),
-            ),
+    """Attach grouped source details to their exact or collapsed address rows."""
+    apply_collapsed_mrf_source_details(
+        addresses, details_by_pair, detail_key=MRF_SOURCE_DETAIL_KEY, count_key=MRF_SOURCE_COUNT_KEY
+    )
+
+
+async def _attach_list_address_source_details(
+    targets: Sequence[Any],
+    merged_keys_by_office: Mapping[tuple[int, str], tuple[str, ...]],
+    *,
+    include_sources: bool,
+    include_role_evidence: bool,
+    session: Any,
+) -> None:
+    """Attach source details for finalized list rows while preserving collapsed alias provenance."""
+    with bind_merged_office_address_keys():
+        record_merged_office_address_keys(merged_keys_by_office)
+        await _attach_selected_address_source_details(
+            targets,
+            include_sources=include_sources,
+            include_role_evidence=include_role_evidence,
+            session=session,
         )
-        address[MRF_SOURCE_DETAIL_KEY] = sorted_source_details
-        address[MRF_SOURCE_COUNT_KEY] = len(sorted_source_details)
 
 
 async def _attach_mrf_source_details(
@@ -8662,6 +8641,8 @@ async def list_providers(
             rows_iter = await conn.all(query, page_npis=page_npis)
         return _project_sitemap_provider_rows(rows_iter)
 
+    list_merged_keys_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
+
     async def get_results(start, limit, filters_by_name):
         """Return one provider result page for normalized search filters."""
         page_import_context = import_context
@@ -9272,10 +9253,28 @@ async def list_providers(
                 provider_by_field,
                 taxonomy_by_field,
             )
+        active_list_scope = current_network_address_scope()
+        can_collapse_sites = (
+            not filters_by_name.get("address_key")
+            and not filters_by_name.get(PUBLIC_ADDRESS_SITE_KEY)
+            and not getattr(active_list_scope, "has_provider_only", False)
+        )
+        narrowed_flags = (has_insurance, plan_network_ids, plan_release_id_raw, phone_digits, active_min_score)
+        can_fold_list_specificity = can_fold_site_specificity(
+            active_list_scope,
+            min_address_sources=minimum,
+            has_insurance_filter=any((*narrowed_flags, use_taxonomy_filter, dynamic_code_parameters, city)),
+        )
         for provider_result in provider_results:
             provider_result["do_business_as"] = provider_result.get("do_business_as") or []
             address_candidates = provider_result.pop("_address_candidates", [])
             ranked_locations = _rank_provider_locations(_dedupe_addresses_by_key(address_candidates))
+            if can_collapse_sites:
+                ranked_locations, _ = collapse_same_site_addresses(
+                    ranked_locations,
+                    npi=provider_result.get("npi"),
+                    allow_specificity_fold=can_fold_list_specificity,
+                )
             candidates_are_complete = bool(provider_result.pop("_address_candidates_complete", False))
             raw_address_total = int(provider_result.pop("_address_total", 0) or 0)
             address_total = (
@@ -9284,22 +9283,7 @@ async def list_providers(
             provider_result["_selected_locations"] = ranked_locations[:NPI_SEARCH_ADDRESS_DEFAULT_LIMIT]
             provider_result["_selected_location_total"] = address_total
 
-        selected_location_keys = sorted(
-            {
-                identity.removeprefix("location:")
-                for provider_result in provider_results
-                for location in provider_result.get("_selected_locations", [])
-                for identity in (
-                    list(location.get("_base_row_identities") or [])
-                    + (
-                        [f"location:{location.get('location_key')}"]
-                        if location.get("location_key") not in (None, "")
-                        else []
-                    )
-                )
-                if str(identity).startswith("location:") and identity.removeprefix("location:")
-            }
-        )
+        selected_location_keys = collect_list_selected_location_keys(provider_results)
         hydrated_by_location_key: dict[str, dict[str, Any]] = {}
         if is_unified_search and selected_location_keys:
             try:
@@ -9354,49 +9338,30 @@ async def list_providers(
             except Exception as exc:
                 if page_import_context is not None:
                     raise
+                if any(
+                    location.get(ALIAS_ROW_IDENTITIES_FIELD)
+                    for provider_result in provider_results
+                    for location in provider_result.get("_selected_locations", ())
+                ):
+                    raise sanic.exceptions.ServiceUnavailable("provider location hydration is unavailable") from exc
                 logger.warning(
                     "NPI search location hydration failed; returning ranked candidates (%s)",
                     exc,
                 )
 
         for provider_result in provider_results:
-            selected_locations = provider_result.pop(
-                "_selected_locations",
-                [],
-            )
-            locations: list[dict[str, Any]] = []
-            for selected_location in selected_locations:
-                selected_identity_keys = {
-                    str(identity).removeprefix("location:")
-                    for identity in (
-                        list(selected_location.get("_base_row_identities") or [])
-                        + (
-                            [f"location:{selected_location.get('location_key')}"]
-                            if selected_location.get("location_key") not in (None, "")
-                            else []
-                        )
-                    )
-                    if str(identity).startswith("location:")
-                }
-                hydrated_locations = [
-                    hydrated_by_location_key[location_key]
-                    for location_key in sorted(selected_identity_keys)
-                    if location_key in hydrated_by_location_key
-                ]
-                if not hydrated_locations:
-                    locations.append(selected_location)
-                    continue
-                merged_location_map = dict(selected_location)
-                for hydrated_location in hydrated_locations:
-                    _merge_duplicate_address(
-                        merged_location_map,
-                        hydrated_location,
-                    )
-                merged_location_map["location_status"] = selected_location.get(
-                    "location_status",
-                    "unknown",
+            selected_locations = provider_result.pop("_selected_locations", [])
+            try:
+                locations = merge_hydrated_list_locations(
+                    selected_locations,
+                    hydrated_by_location_key,
+                    require_complete_alias_hydration=is_unified_search,
                 )
-                locations.append(merged_location_map)
+            except CollapsedAliasHydrationError as exc:
+                raise sanic.exceptions.ServiceUnavailable("provider location hydration is unavailable") from exc
+            list_merged_keys_by_office.update(
+                extract_merged_office_address_keys(locations, default_npi=provider_result.get("npi"))
+            )
             finalized_locations = [
                 _finalize_public_provider_address(
                     dict(location_map),
@@ -9563,9 +9528,14 @@ async def list_providers(
                     _without_uncounted_postal_addresses(summary) if minimum else summary
                 )
     if view_mode != "card":
-        result_rows = await _project_provider_network_metadata(
-            result_rows, session=request_session, include_sources=include_sources, include_evidence=include_evidence
-        )
+        project_options_by_name: dict[str, Any] = {
+            "session": request_session,
+            "include_sources": include_sources,
+            "include_evidence": include_evidence,
+        }
+        if list_merged_keys_by_office:
+            project_options_by_name["merged_address_keys_by_office"] = list_merged_keys_by_office
+        result_rows = await _project_provider_network_metadata(result_rows, **project_options_by_name)
     if view_mode != "card" and (include_sources or include_evidence):
         source_detail_targets = list(result_rows)
         source_detail_targets.extend(
@@ -9575,8 +9545,9 @@ async def list_providers(
             for location in (provider_result.get("address_list") or [])
             if isinstance(location, dict)
         )
-        await _attach_selected_address_source_details(
+        await _attach_list_address_source_details(
             source_detail_targets,
+            list_merged_keys_by_office,
             include_sources=include_sources,
             include_role_evidence=include_evidence,
             session=request_session,
@@ -11236,17 +11207,20 @@ async def read_npi_detail(request, npi, *, native_args=None):
     # 1k+ addresses; address_limit=all (or 0) opts out and returns the full list.
     raw_address_limit = args.get("address_limit")
     if address_grouping == ADDRESS_GROUPING_PREMISE:
+        premise_limit_error = (
+            f"address_limit must be between 1 and {NPI_DETAIL_ADDRESS_GROUP_MAX_LIMIT} for premise grouping"
+        )
         normalized_group_limit = str(raw_address_limit or "").strip().lower()
         if normalized_group_limit in ("all", "0", "-1"):
-            raise sanic.exceptions.InvalidUsage("address_limit must be between 1 and 5 for premise grouping")
+            raise sanic.exceptions.InvalidUsage(premise_limit_error)
         try:
             address_limit = (
                 NPI_DETAIL_ADDRESS_GROUP_DEFAULT_LIMIT if not normalized_group_limit else int(normalized_group_limit)
             )
         except (TypeError, ValueError) as exc:
-            raise sanic.exceptions.InvalidUsage("address_limit must be between 1 and 5 for premise grouping") from exc
+            raise sanic.exceptions.InvalidUsage(premise_limit_error) from exc
         if not 1 <= address_limit <= NPI_DETAIL_ADDRESS_GROUP_MAX_LIMIT:
-            raise sanic.exceptions.InvalidUsage("address_limit must be between 1 and 5 for premise grouping")
+            raise sanic.exceptions.InvalidUsage(premise_limit_error)
     elif raw_address_limit is None or str(raw_address_limit).strip() == "":
         address_limit = NPI_DETAIL_ADDRESS_DEFAULT_LIMIT
     elif str(raw_address_limit).strip().lower() in ("all", "0", "-1"):
@@ -11879,6 +11853,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
         if not include_extra_info:
             addresses = [address for address in addresses if _is_public_street_level_address(address)]
         addresses = _rank_provider_locations(_dedupe_addresses_by_key(addresses))
+        pre_score_addresses = list(addresses)
         had_pre_score_addresses = bool(addresses)
         if min_score:
             addresses = filter_address_score_list(
@@ -11886,6 +11861,18 @@ async def read_npi_detail(request, npi, *, native_args=None):
                 min_score,
                 explicit=score_explicit,
                 strict=is_strict_score,
+            )
+        if (
+            address_grouping == ADDRESS_GROUPING_FLAT
+            and address_key is None
+            and address_site_key is None
+            and not getattr(network_scope, "has_provider_only", False)
+        ):
+            addresses, _ = collapse_same_site_addresses(
+                addresses,
+                npi=npi,
+                allow_specificity_fold=can_fold_site_specificity(network_scope, min_address_sources=minimum),
+                ambiguity_rows=pre_score_addresses,
             )
         has_authorized_address = had_pre_score_addresses and bool(min_score) and not addresses
         if (
@@ -11937,6 +11924,12 @@ async def read_npi_detail(request, npi, *, native_args=None):
             selected_candidates = addresses
             if address_limit is not None:
                 selected_candidates = selected_candidates[address_offset : address_offset + address_limit]
+        page_merged_keys = (
+            extract_merged_office_address_keys(selected_candidates, default_npi=npi)
+            if address_grouping == ADDRESS_GROUPING_FLAT and selected_candidates
+            else {}
+        )
+        record_merged_office_address_keys(page_merged_keys)
         addresses = await _hydrate_selected_provider_locations(
             npi,
             selected_candidates,
@@ -12102,7 +12095,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
         force_address_update=should_force_address_update,
         sync_geocode=should_sync_geocode,
     ):
-        _npi_detail_response_cache_set(cache_key, response_body)
+        _npi_detail_response_cache_set(cache_key, response_body, page_merged_keys)
     response_headers = {"Cache-Control": "private, no-store"} if plan_release_id is not None else None
     return response.raw(response_body, content_type="application/json", headers=response_headers)
 
@@ -12256,10 +12249,13 @@ async def _hydrate_selected_provider_locations(
             address_row_identities=identity_list,
             session=session,
         )
-    return _merge_hydrated_location_candidates(
-        selected_locations,
-        hydrated_locations,
-    )
+    try:
+        return _merge_hydrated_location_candidates(
+            selected_locations,
+            hydrated_locations,
+        )
+    except CollapsedAliasHydrationError as exc:
+        raise sanic.exceptions.ServiceUnavailable("collapsed address hydration is unavailable") from exc
 
 
 async def _fetch_npi_address_rows_map(

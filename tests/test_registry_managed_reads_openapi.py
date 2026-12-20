@@ -65,8 +65,8 @@ def test_detail_query_matches_closed_parser_fields(schemas):
         "min_address_sources",
     }
     assert query["properties"]["include"]["uniqueItems"] is True
-    assert query["properties"]["address_limit"]["default"] == "5"
-    assert "from 1 through 5" in query["description"]
+    assert query["properties"]["address_limit"]["default"] == "10"
+    assert "from 1 through 10" in query["description"]
 
 
 @pytest.mark.parametrize("native_absence", [False, True])

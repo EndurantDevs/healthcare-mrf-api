@@ -1166,13 +1166,13 @@ async def test_canonical_detail_cannot_mutate_geocode_even_with_debug(monkeypatc
     lookup.assert_not_awaited()
 
 
-@pytest.mark.parametrize("limit", ["invalid", "1.5", "all", "0", "-1", "6"])
+@pytest.mark.parametrize("limit", ["invalid", "1.5", "all", "0", "-1", "11"])
 async def test_network_detail_premise_paging_rejects_unbounded_or_invalid_limits(monkeypatch, published_entry, limit):
     lookup = AsyncMock(side_effect=AssertionError("invalid page reached storage"))
     monkeypatch.setattr(npi_module, "_execute_stmt", lookup)
     request = SimpleNamespace(args={"address_grouping": "premise", "address_limit": limit}, app=SimpleNamespace())
     manifest, _approved, _relation = _decode_published_pin(published_entry, "registry_control")
-    with network_address_read_scope(manifest, (42,)), pytest.raises(InvalidUsage, match="between 1 and 5"):
+    with network_address_read_scope(manifest, (42,)), pytest.raises(InvalidUsage, match="between 1 and 10"):
         await npi_module.read_npi_detail(request, "1000000004")
     lookup.assert_not_awaited()
 

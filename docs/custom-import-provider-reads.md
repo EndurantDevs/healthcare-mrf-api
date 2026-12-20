@@ -232,10 +232,11 @@ hydration, finality, or a limit fails.
 `POST /api/v1/extensions/custom-import/providers/batch` uses the same signed
 provider-v2 body plus `native_batch`. This object has exactly `npis`,
 `address_limit`, `address_offset`, `include_sources`, and `include_evidence`.
-NPIs are 1–100 unique normalized ten-digit strings. Flat address pages retain
-the native 1–20 limit and offset bound; premise grouping returns 1–5 groups
-with at most five members per group. Normalized list eligibility and shaping
-options live in `native_query`, independently of the import selectors.
+NPIs are 1–100 unique normalized ten-digit strings. Flat address pages default
+to 10 and retain the native 1–1000 limit and offset bound; premise grouping
+returns 1–10 groups (default 10) with at most five members per group. Normalized
+list eligibility and shaping options live in `native_query`, independently of
+the import selectors.
 
 One query is prepared for all requested identities. Native eligibility and
 imported membership/order cover that complete finite set before successful

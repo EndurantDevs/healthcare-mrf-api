@@ -129,7 +129,7 @@ async def test_native_batch_selector_precedes_source_membership(
         assert provider["npi"] == identity
         assert len(provider["address_list"]) == provider["address_pagination"]["total"] == address_count
     candidates.assert_awaited_once()
-    assert provider_search.await_count == int(minimum == 0 and matching)
+    assert provider_search.await_count == 0
 
 
 @pytest.mark.asyncio
@@ -143,7 +143,7 @@ async def test_native_batch_missing_selector_keeps_profile_identity_absent(monke
     payload = await _read_address_only_batch(identity, minimum, native=True, **{selector: ADDRESS_B})
     assert (payload["found"], payload["not_found"]) == (0, 1)
     assert payload["items"][0]["status"] == 404
-    assert provider_search.await_count == int(not minimum)
+    assert provider_search.await_count == 0
     npi._fetch_npi_location_candidates_map.assert_awaited_once()
 
 

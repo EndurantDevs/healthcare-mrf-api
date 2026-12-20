@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from api.network_address_scope import _bound_address_read_session_scope, current_network_address_scope
 from api.network_read_execution import _read_driver
 from api.network_serving_api_read import api_catalog_read_snapshot
+from api.npi_address_site_collapse import bind_merged_office_address_keys
 from api.provider_detail_network_contract import ProviderDetailNetworkQuery, parse_managed_detail_query
 from api.provider_profile_snapshot import provider_profile_read_snapshot
 from db.registry_schema import registry_schema
@@ -121,22 +122,23 @@ async def _detail_data(request, query, session, manifest, native_args):
     from api.endpoint import npi as provider
     from api.provider_detail_network_metadata import project_managed_detail_metadata
 
-    try:
-        native_response = await provider.read_npi_detail(request, query.npi, native_args=native_args)
-        detail_by_field = _detail_document(native_response, query.npi)
-    except SanicException as error:
-        if error.status_code == 404:
-            raise ManagedProviderDetailAbsent(manifest, query.npi) from error
-        raise
-    is_debug_enabled = native_args.get("debug") == "true"
-    detail_by_field = await project_managed_detail_metadata(
-        session,
-        manifest,
-        query.npi,
-        detail_by_field,
-        include_sources=is_debug_enabled or native_args.get("include_sources") == "true",
-        include_evidence=is_debug_enabled or native_args.get("include_evidence") == "true",
-    )
+    with bind_merged_office_address_keys():
+        try:
+            native_response = await provider.read_npi_detail(request, query.npi, native_args=native_args)
+            detail_by_field = _detail_document(native_response, query.npi)
+        except SanicException as error:
+            if error.status_code == 404:
+                raise ManagedProviderDetailAbsent(manifest, query.npi) from error
+            raise
+        is_debug_enabled = native_args.get("debug") == "true"
+        detail_by_field = await project_managed_detail_metadata(
+            session,
+            manifest,
+            query.npi,
+            detail_by_field,
+            include_sources=is_debug_enabled or native_args.get("include_sources") == "true",
+            include_evidence=is_debug_enabled or native_args.get("include_evidence") == "true",
+        )
     if (
         type(detail_by_field) is not dict
         or type(detail_by_field.get("npi")) is not int
