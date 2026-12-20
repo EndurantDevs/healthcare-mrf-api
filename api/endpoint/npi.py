@@ -10459,7 +10459,6 @@ async def get_near_npi(
                         and near_exact_npi is None
                         and not cursor_raw
                         and not is_count_only
-                        and not include_total
                         and nearby_query.combined_po_branch is None
                     ),
                     list_connection_fn=_provider_list_connection,
@@ -10602,6 +10601,7 @@ async def get_near_npi(
             providers_by_identity[identity] = provider_by_field
 
         all_provider_results = list(providers_by_identity.values())
+        total_count = provider_autocomplete_sql.adjusted_nearby_total(total_count, len(all_provider_results))
         has_more = is_pagination_requested and len(all_provider_results) > limit
         provider_results = all_provider_results[:limit]
         next_cursor = None

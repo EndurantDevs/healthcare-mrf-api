@@ -614,9 +614,10 @@ async def _session_trgm_read_scope(
     *,
     similarity_threshold: float,
     timeout_ms: int,
+    list_connection_fn: Callable[..., Any] = _provider_list_connection,
 ):
     async with provider_read_savepoint(request_session):
-        async with _provider_list_connection(database, None, request_session) as connection:
+        async with list_connection_fn(database, None, request_session) as connection:
             previous_pair = await _apply_local_trgm_settings(
                 connection,
                 similarity_threshold=similarity_threshold,
@@ -640,6 +641,7 @@ async def bounded_trgm_read_scope(
     *,
     similarity_threshold: float,
     timeout_ms: int = _FUZZY_DEFAULT_TIMEOUT_MS,
+    list_connection_fn: Callable[..., Any] = _provider_list_connection,
 ):
     """Run one bounded pg_trgm read inside a savepoint or transaction without leaking settings."""
 
@@ -649,11 +651,12 @@ async def bounded_trgm_read_scope(
             request_session,
             similarity_threshold=similarity_threshold,
             timeout_ms=timeout_ms,
+            list_connection_fn=list_connection_fn,
         ) as connection:
             yield connection
         return
 
-    async with database.acquire() as connection:
+    async with list_connection_fn(database, None, None) as connection:
         transaction_factory = getattr(connection, "transaction", None)
         async with transaction_factory() if callable(transaction_factory) else contextlib.nullcontext():
             await _apply_local_trgm_settings(
@@ -698,10 +701,36 @@ def _build_fuzzy_fallback_sql(
     """
 
 
+def should_run_stage2_fuzzy(
+    parsed_query: ParsedProviderQuery | None,
+    strict_count: int,
+    limit: int,
+) -> bool:
+    """Return whether Stage-2 pg_trgm fuzzy fallback should run after strict matching."""
+
+    if parsed_query is None or parsed_query.exact_npi is not None:
+        return False
+    if limit <= 0 or strict_count >= limit:
+        return False
+    if len(parsed_query.tokens) >= 2:
+        return strict_count == 0
+    return True
+
+
+def adjusted_nearby_total(total_count: int | None, returned_count: int) -> int | None:
+    """Ensure an inline geo total is never lower than fallback-enriched page results."""
+
+    if total_count is None:
+        return None
+    return max(total_count, returned_count)
+
+
 async def fetch_fuzzy_fallback_npis(
     database: Any,
     request_session: Any,
     context: FuzzyFallbackContext,
+    *,
+    list_connection_fn: Callable[..., Any] = _provider_list_connection,
 ) -> list[int]:
     """Return up to context.limit fuzzy-matched NPIs within a strict statement timeout."""
 
@@ -727,6 +756,7 @@ async def fetch_fuzzy_fallback_npis(
                 request_session,
                 similarity_threshold=threshold,
                 timeout_ms=context.timeout_ms,
+                list_connection_fn=list_connection_fn,
             ) as connection:
                 matched_entries = await connection.all(text(query_sql), **params_by_name)
     except sanic.exceptions.ServiceUnavailable:
@@ -747,6 +777,7 @@ async def fetch_exact_npi_base_rows(
     exact_npi: int,
     search_npi_projection: str,
     entity_type_code: int | None,
+    list_connection_fn: Callable[..., Any] = _provider_list_connection,
 ) -> list[Any]:
     """Load one base mrf.npi row when an unscoped exact-NPI query has no service-address rows."""
 
@@ -758,60 +789,49 @@ async def fetch_exact_npi_base_rows(
     params_by_name: dict[str, Any] = {"npi_filter": exact_npi}
     if entity_type_code is not None:
         params_by_name["entity_type_code"] = entity_type_code
-    async with _provider_list_connection(database, None, request_session) as connection:
+    async with list_connection_fn(database, None, request_session) as connection:
         return list(await connection.all(statement, **params_by_name))
 
 
-async def fetch_nearby_fuzzy_rows(
-    database: Any,
-    request_session: Any,
-    *,
-    nearby_query: Any,
-    query_params_by_name: Mapping[str, Any],
-    parsed_query: ParsedProviderQuery,
-    fetch_page_fn: Callable[[Any, Any, Mapping[str, Any]], Awaitable[Sequence[Any]]],
-    timeout_ms: int = _FUZZY_DEFAULT_TIMEOUT_MS,
-) -> list[Any]:
-    """Run a bounded Stage-2 fuzzy fallback for nearby search within the active geo and network filters."""
-
-    fuzzy_spec = fuzzy_name_filter_clause("d", parsed_query, base_param="_q_fuzzy")
-    if fuzzy_spec is None:
-        return []
-    fuzzy_where, fuzzy_params_by_name, threshold, _score_sql = fuzzy_spec
-    fuzzy_query = replace(
-        nearby_query,
-        ilike_clause=f"\n            AND {fuzzy_where}",
-        name_has_trigram=True,
-        include_total=False,
-    )
-    merged_params_by_name = {**query_params_by_name, **fuzzy_params_by_name}
-    try:
-        async with asyncio.timeout((timeout_ms / 1000.0) + 0.15):
-            async with bounded_trgm_read_scope(
-                database,
-                request_session,
-                similarity_threshold=threshold,
-                timeout_ms=timeout_ms,
-            ) as connection:
-                return list(await fetch_page_fn(connection, fuzzy_query, merged_params_by_name))
-    except sanic.exceptions.ServiceUnavailable:
-        raise
-    except Exception as exc:
-        logger.debug("Bounded nearby fuzzy fallback skipped: %s", exc)
-        return []
+def _nearby_entry_identity(entry: Any) -> tuple[int, str] | None:
+    mapping = getattr(entry, "_mapping", None)
+    if mapping is None:
+        return None
+    npi_value = mapping.get("npi_code") or mapping.get("npi") or mapping.get("npi_1") or mapping.get("npi_2")
+    address_key = mapping.get("address_key")
+    if npi_value is None or address_key is None:
+        return None
+    return (int(npi_value), str(address_key).lower())
 
 
-def _nearby_identity_count(matched_entries: Sequence[Any]) -> int:
+def _nearby_identities(matched_entries: Sequence[Any]) -> set[tuple[int, str]]:
     identities: set[tuple[int, str]] = set()
     for entry in matched_entries:
-        mapping = getattr(entry, "_mapping", None)
-        if mapping is None:
+        identity = _nearby_entry_identity(entry)
+        if identity is not None:
+            identities.add(identity)
+    return identities
+
+
+def _append_capped_nearby_fuzzy_entries(
+    strict_entries: Sequence[Any],
+    fuzzy_entries: Sequence[Any],
+    *,
+    strict_identities: set[tuple[int, str]],
+    limit: int,
+) -> list[Any]:
+    combined_entries = list(strict_entries)
+    added_identities: set[tuple[int, str]] = set()
+    for entry in fuzzy_entries:
+        identity = _nearby_entry_identity(entry)
+        if identity is None or identity in strict_identities:
             continue
-        npi_value = mapping.get("npi_code") or mapping.get("npi") or mapping.get("npi_1") or mapping.get("npi_2")
-        address_key = mapping.get("address_key")
-        if npi_value is not None and address_key is not None:
-            identities.add((int(npi_value), str(address_key).lower()))
-    return len(identities)
+        if identity not in added_identities:
+            if len(strict_identities) + len(added_identities) >= limit:
+                break
+            added_identities.add(identity)
+        combined_entries.append(entry)
+    return combined_entries
 
 
 @dataclass(frozen=True, slots=True)
@@ -827,6 +847,42 @@ class NearbyFallbackContext:
     fetch_page_fn: Callable[[Any, Any, Mapping[str, Any]], Awaitable[Sequence[Any]]]
     can_run_fallbacks: bool
     list_connection_fn: Callable[..., Any] = _provider_list_connection
+
+
+async def fetch_nearby_fuzzy_rows(
+    context: NearbyFallbackContext,
+    parsed_query: ParsedProviderQuery,
+    *,
+    timeout_ms: int = _FUZZY_DEFAULT_TIMEOUT_MS,
+) -> list[Any]:
+    """Run a bounded Stage-2 fuzzy fallback for nearby search within the active geo and network filters."""
+
+    fuzzy_spec = fuzzy_name_filter_clause("d", parsed_query, base_param="_q_fuzzy")
+    if fuzzy_spec is None:
+        return []
+    fuzzy_where, fuzzy_params_by_name, threshold, _score_sql = fuzzy_spec
+    fuzzy_query = replace(
+        context.nearby_query,
+        ilike_clause=f"\n            AND {fuzzy_where}",
+        name_has_trigram=True,
+        include_total=False,
+    )
+    merged_params_by_name = {**context.query_params_by_name, **fuzzy_params_by_name}
+    try:
+        async with asyncio.timeout((timeout_ms / 1000.0) + 0.15):
+            async with bounded_trgm_read_scope(
+                context.database,
+                context.request_session,
+                similarity_threshold=threshold,
+                timeout_ms=timeout_ms,
+                list_connection_fn=context.list_connection_fn,
+            ) as connection:
+                return list(await context.fetch_page_fn(connection, fuzzy_query, merged_params_by_name))
+    except sanic.exceptions.ServiceUnavailable:
+        raise
+    except Exception as exc:
+        logger.debug("Bounded nearby fuzzy fallback skipped: %s", exc)
+        return []
 
 
 async def _try_nearby_parsed_fallbacks(context: NearbyFallbackContext) -> tuple[list[Any], ParsedProviderQuery]:
@@ -869,7 +925,8 @@ async def fetch_nearby_rows_with_fallbacks(context: NearbyFallbackContext) -> li
     active_parsed = parsed_query
     if not strict_entries:
         strict_entries, active_parsed = await _try_nearby_parsed_fallbacks(context)
-    if _nearby_identity_count(strict_entries) >= context.limit:
+    strict_identities = _nearby_identities(strict_entries)
+    if not should_run_stage2_fuzzy(active_parsed, len(strict_identities), context.limit):
         return strict_entries
 
     fuzzy_candidate_query = (
@@ -884,15 +941,13 @@ async def fetch_nearby_rows_with_fallbacks(context: NearbyFallbackContext) -> li
             active_parsed,
         )
     )
-    fuzzy_entries = await fetch_nearby_fuzzy_rows(
-        context.database,
-        context.request_session,
-        nearby_query=context.nearby_query,
-        query_params_by_name=context.query_params_by_name,
-        parsed_query=fuzzy_candidate_query,
-        fetch_page_fn=context.fetch_page_fn,
+    fuzzy_entries = await fetch_nearby_fuzzy_rows(context, fuzzy_candidate_query)
+    return _append_capped_nearby_fuzzy_entries(
+        strict_entries,
+        fuzzy_entries,
+        strict_identities=strict_identities,
+        limit=context.limit,
     )
-    return [*strict_entries, *fuzzy_entries]
 
 
 def ingest_search_provider_rows(
@@ -965,7 +1020,12 @@ async def append_list_fuzzy_rows(
 ) -> None:
     """Append bounded fuzzy fallback providers into providers_by_npi in similarity order."""
 
-    fuzzy_npis = await fetch_fuzzy_fallback_npis(hydration.database, hydration.request_session, fallback_context)
+    fuzzy_npis = await fetch_fuzzy_fallback_npis(
+        hydration.database,
+        hydration.request_session,
+        fallback_context,
+        list_connection_fn=hydration.list_connection_fn,
+    )
     if not fuzzy_npis:
         return
     fuzzy_hydration_sql = build_fuzzy_hydration_sql(
@@ -1009,6 +1069,7 @@ async def append_exact_npi_base_row(
         exact_npi=exact_npi,
         search_npi_projection=hydration.search_npi_projection,
         entity_type_code=entity_type_code,
+        list_connection_fn=hydration.list_connection_fn,
     )
     ingest_search_provider_rows(
         base_entries,
@@ -1103,7 +1164,11 @@ async def maybe_append_list_fallbacks(
         return
     page_parsed_q = filters_by_name.get("parsed_q")
     entity_type_code = filters_by_name.get("entity_type_code")
-    if can_run_fuzzy and page_parsed_q is not None and len(providers_by_npi) < limit:
+    if (
+        can_run_fuzzy
+        and page_parsed_q is not None
+        and should_run_stage2_fuzzy(page_parsed_q, len(providers_by_npi), limit)
+    ):
         await append_list_fuzzy_rows(
             hydration,
             providers_by_npi,

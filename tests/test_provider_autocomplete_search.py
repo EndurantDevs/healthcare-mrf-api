@@ -475,9 +475,141 @@ async def test_nearby_rows_with_fallbacks_appends_fuzzy_and_handles_npi_in_q():
             can_run_fallbacks=True,
         )
     )
-    assert len(combined) == 3
+    assert len(combined) == 2
     assert any("% :_q_fuzzy" in clause for clause in seen_ilikes)
     assert any("set_config('pg_trgm.similarity_threshold'" in sql for sql, _ in conn.recorded_calls)
+
+
+def test_should_run_stage2_fuzzy_policy():
+    single_token = parse_provider_query("kellerk")
+    two_tokens = parse_provider_query("jordan keller")
+    exact_npi = parse_provider_query("1234567890")
+
+    assert provider_autocomplete_sql.should_run_stage2_fuzzy(single_token, 0, 5) is True
+    assert provider_autocomplete_sql.should_run_stage2_fuzzy(single_token, 1, 5) is True
+    assert provider_autocomplete_sql.should_run_stage2_fuzzy(single_token, 5, 5) is False
+    assert provider_autocomplete_sql.should_run_stage2_fuzzy(two_tokens, 0, 5) is True
+    assert provider_autocomplete_sql.should_run_stage2_fuzzy(two_tokens, 1, 5) is False
+    assert provider_autocomplete_sql.should_run_stage2_fuzzy(exact_npi, 0, 5) is False
+    assert provider_autocomplete_sql.adjusted_nearby_total(None, 3) is None
+    assert provider_autocomplete_sql.adjusted_nearby_total(0, 3) == 3
+    assert provider_autocomplete_sql.adjusted_nearby_total(9, 3) == 9
+
+
+@pytest.mark.asyncio
+async def test_get_all_two_token_strict_hit_skips_fuzzy(monkeypatch):
+    def strict_responder(sql_text, _params):
+        if "page_npis AS" in sql_text:
+            return [_RowAdapter(_sample_provider_mapping(1111111111, first_name="JORDAN", last_name="KELLER"))]
+        return []
+
+    strict_conn = _ScriptedConnection(strict_responder)
+    monkeypatch.setattr(npi_module.db, "acquire", lambda: _FakeAcquire(strict_conn))
+    monkeypatch.setattr(npi_module, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+
+    strict_resp = await npi_module.get_all(
+        types.SimpleNamespace(args={"q": "Jordan Keller", "order_by": "relevance", "view": "card", "limit": "5"})
+    )
+    assert [entry["npi"] for entry in json.loads(strict_resp.body)["rows"]] == [1111111111]
+    assert not any("WITH fuzzy_candidates AS" in sql for sql, _ in strict_conn.recorded_calls)
+
+    def typo_responder(sql_text, _params):
+        if "current_setting(" in sql_text:
+            return [("0.3", "0")]
+        if "set_config(" in sql_text:
+            return [("0.45", "100ms")]
+        if "WITH fuzzy_candidates AS" in sql_text:
+            return [(2222222222,)]
+        if "UNNEST(CAST(:_fuzzy_npis" in sql_text:
+            return [_RowAdapter(_sample_provider_mapping(2222222222, first_name="JORDAN", last_name="KELLER"))]
+        return []
+
+    typo_conn = _ScriptedConnection(typo_responder)
+    monkeypatch.setattr(npi_module.db, "acquire", lambda: _FakeAcquire(typo_conn))
+    typo_resp = await npi_module.get_all(
+        types.SimpleNamespace(args={"q": "Jordan Kellerk", "order_by": "relevance", "view": "card", "limit": "5"})
+    )
+    assert [entry["npi"] for entry in json.loads(typo_resp.body)["rows"]] == [2222222222]
+    assert any("WITH fuzzy_candidates AS" in sql for sql, _ in typo_conn.recorded_calls)
+
+
+def _sample_nearby_entry(npi_number: int, addr_suffix: str) -> _RowAdapter:
+    return _RowAdapter(
+        {
+            "npi_code": npi_number,
+            "npi": npi_number,
+            "address_key": f"00000000-0000-4000-8000-0000000000{addr_suffix}",
+            "entity_type_code": 1,
+            "provider_first_name": "JORDAN",
+            "provider_last_name": "KELLER",
+            "provider_credential_text": "M.D.",
+            "city_name": "NEW HAVEN",
+            "state_name": "CT",
+            "postal_code": "06511",
+            "distance_miles": 2.4,
+            "distance": 2.4,
+            "_cursor_distance_meters": 3862.4,
+            "_cursor_npi": npi_number,
+            "_cursor_address_key": f"00000000-0000-4000-8000-0000000000{addr_suffix}",
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_near_npi_include_total_runs_fuzzy_fallback(monkeypatch):
+    """Verify include_total=1 nearby queries still run Stage-2 fuzzy fallback and adjust total_count."""
+    seen_ilikes: list[str] = []
+
+    async def fake_collect(_conn, nearby_query, _query_params, _cursor, _target, _opts, _cursor_filter, _fetch_batch):
+        seen_ilikes.append(nearby_query.ilike_clause)
+        if "% :_q_fuzzy" in nearby_query.ilike_clause:
+            return [
+                _sample_nearby_entry(1111111111, "01"),
+                _sample_nearby_entry(2222222222, "02"),
+                _sample_nearby_entry(3333333333, "03"),
+            ]
+        return []
+
+    @asynccontextmanager
+    async def fake_geo_snapshot(_db, _schema):
+        yield None
+
+    def count_and_trgm_responder(sql_text, _params):
+        if "current_setting(" in sql_text:
+            return [("0.3", "0")]
+        if "total_count" in sql_text or "COUNT(" in sql_text:
+            return [_RowAdapter({"total_count": 0})]
+        return []
+
+    conn = _ScriptedConnection(count_and_trgm_responder)
+
+    @asynccontextmanager
+    async def fake_list_connection(_database, _import_context, _request_session, **_kwargs):
+        yield conn
+
+    monkeypatch.setattr(npi_module, "_provider_list_connection", fake_list_connection)
+    monkeypatch.setattr(npi_module, "provider_geo_read_snapshot", fake_geo_snapshot)
+    monkeypatch.setattr(npi_module, "request_geo_search", AsyncMock(return_value=None))
+    monkeypatch.setattr(npi_module, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+    monkeypatch.setattr(npi_module, "_warm_unified_table_columns", AsyncMock(return_value=set()))
+    monkeypatch.setattr(npi_module, "collect_nearby_page_rows", fake_collect)
+
+    args_by_name = {
+        "q": "kellerk",
+        "lat": "41.3083",
+        "long": "-72.9279",
+        "radius": "25",
+        "limit": "2",
+        "include_total": "1",
+        "view": "card",
+    }
+    resp = await npi_module.get_near_npi(types.SimpleNamespace(args=args_by_name))
+    body = json.loads(resp.body)
+    assert [entry["npi"] for entry in body["items"]] == [1111111111, 2222222222]
+    assert body["total_count"] == 2
+    assert body["has_more"] is False
+    assert body["next_cursor"] is None
+    assert any("% :_q_fuzzy" in clause for clause in seen_ilikes)
 
 
 @pytest.mark.asyncio
