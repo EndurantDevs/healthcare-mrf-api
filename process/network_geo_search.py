@@ -22,12 +22,19 @@ from process.network_geo_search_loo import (
 from process.network_geo_search_loo import (
     network_loo_scores_update_sql as network_loo_scores_update_sql,
 )
+from process.network_geo_search_office import (
+    OFFICE_CANDIDATES_TABLE,
+    OFFICE_KEY_COLUMNS,
+    OFFICE_MAP_TABLE,
+)
 from process.network_geo_search_parallel import (
     LOO_CARRY_COLUMNS,
     LOO_SCORES_TABLE,
+    OFFICE_STAGED_CARRY_COLUMNS,
     build_geo_search_indexes_parallel,
     loo_carry_shape_select_sql,
     lpt_geo_index_jobs,
+    office_carry_shape_select_sql,
     office_page_arms_with_loo_sql,
 )
 from process.network_index_catalog import index_catalog_statement
@@ -81,8 +88,8 @@ _LOCATION_COLUMNS = (*_REQUIRED_LOCATION_COLUMNS, *_OPTIONAL_LOCATION_COLUMNS)
 _REQUIRED_ADDRESS_COLUMNS = ",".join("a." + compact_identifier(name) for name in _REQUIRED_LOCATION_COLUMNS)
 _ADDRESS_COLUMNS = _REQUIRED_ADDRESS_COLUMNS + ",county_fips::text AS county_fips,source_count::integer AS source_count"
 _PUBLIC_STAGED_COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids", "max_network_score", "network_scores")
-_STAGED_COLUMNS = (*_PUBLIC_STAGED_COLUMNS, *LOO_CARRY_COLUMNS)
-_COLUMNS = (*_PUBLIC_STAGED_COLUMNS, *PROVIDER_FACT_COLUMNS, ZIP5_VALID_COLUMN)
+_STAGED_COLUMNS = (*_PUBLIC_STAGED_COLUMNS, *LOO_CARRY_COLUMNS, *OFFICE_STAGED_CARRY_COLUMNS)
+_COLUMNS = (*_PUBLIC_STAGED_COLUMNS, *PROVIDER_FACT_COLUMNS, ZIP5_VALID_COLUMN, *OFFICE_KEY_COLUMNS)
 _CITY_INDEX = TABLE + "_city_page"
 _NETWORK_INDEX = TABLE + "_networks"
 _DEFAULT_SCORE_INDEX = TABLE + "_gn_def45"
@@ -373,7 +380,10 @@ def _office_page_arms(layout):
 
 def _batch_ctes(layout, *, has_after=False):
     """Read one ordered key range across the selected edge artifacts."""
-    columns = ",".join("a." + compact_identifier(name) for name in (*_LOCATION_COLUMNS, *LOO_CARRY_COLUMNS))
+    columns = ",".join(
+        "a." + compact_identifier(name)
+        for name in (*_LOCATION_COLUMNS, *LOO_CARRY_COLUMNS, *OFFICE_STAGED_CARRY_COLUMNS)
+    )
     keyset_predicate = "edge.location_key>$1::text" if has_after else "$1::text IS NULL"
     range_predicate = (
         f"{keyset_predicate} AND edge.location_key<=bounds.last_key"
@@ -455,7 +465,10 @@ def _single_artifact_page_sql(
     target_table, net_agg_table, layout, *, has_after=False, networks_column="canonical_network_ids"
 ):
     """Project one ordered batch of pre-aggregated location network arrays against pinned addresses."""
-    columns = ",".join("a." + compact_identifier(name) for name in (*_LOCATION_COLUMNS, *LOO_CARRY_COLUMNS))
+    columns = ",".join(
+        "a." + compact_identifier(name)
+        for name in (*_LOCATION_COLUMNS, *LOO_CARRY_COLUMNS, *OFFICE_STAGED_CARRY_COLUMNS)
+    )
     target_columns = ",".join(compact_identifier(name) for name in _STAGED_COLUMNS)
     key_predicate = "location_key>$1::text" if has_after else "$1::text IS NULL"
     office_arms = _office_page_arms(layout)
@@ -599,21 +612,27 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     staged = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_staged")
     staged_shape_query = (
         f"SELECT {_ADDRESS_COLUMNS},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids,"
-        f"0::smallint AS max_network_score,ARRAY[]::smallint[] AS network_scores,{loo_carry_shape_select_sql()} "
+        f"0::smallint AS max_network_score,ARRAY[]::smallint[] AS network_scores,{loo_carry_shape_select_sql()},"
+        f"{office_carry_shape_select_sql()} "
         f"FROM ONLY {_qualified(layout.base)} a"
     )
     table_shape_query = (
         f"SELECT {_ADDRESS_COLUMNS},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids,"
         "0::smallint AS max_network_score,ARRAY[]::smallint[] AS network_scores,"
         "NULL::integer AS entity_type_code,NULL::integer[] AS primary_taxonomy_array,"
-        "false AS npi_exists,true AS zip5_valid "
+        "false AS npi_exists,true AS zip5_valid,"
+        "NULL::uuid AS office_key,false AS shares_office,NULL::text[] AS office_location_keys "
         f"FROM ONLY {_qualified(layout.base)} a"
     )
     staged_shape = f"AS {_with_optional_geo_search_columns(staged_shape_query)} WITH NO DATA"
     table_shape = f"AS {_with_optional_geo_search_columns(table_shape_query)} WITH NO DATA"
     loo_scores = compact_identifier(copy_target.schema_name) + "." + compact_identifier(LOO_SCORES_TABLE)
     net_agg = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_net_agg")
-    await connection.execute(f"DROP TABLE IF EXISTS {staged},{table},{loo_scores},{net_agg}")
+    office_map = compact_identifier(copy_target.schema_name) + "." + compact_identifier(OFFICE_MAP_TABLE)
+    office_candidates = compact_identifier(copy_target.schema_name) + "." + compact_identifier(OFFICE_CANDIDATES_TABLE)
+    await connection.execute(
+        f"DROP TABLE IF EXISTS {staged},{table},{loo_scores},{net_agg},{office_map},{office_candidates}"
+    )
     await connection.execute(f"CREATE UNLOGGED TABLE {staged} {staged_shape}")
     await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {table_shape}")
     await connection.execute(
@@ -621,6 +640,8 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
         "ALTER COLUMN canonical_network_ids SET NOT NULL, "
         "ALTER COLUMN npi_exists SET NOT NULL, "
         "ALTER COLUMN zip5_valid SET NOT NULL, "
+        "ALTER COLUMN shares_office SET NOT NULL, "
+        "ADD CHECK(address_key IS NULL OR office_key IS NOT NULL), "
         "ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
     )
     inserted = await _populate_staged_rows(connection, copy_target, staged, layout)

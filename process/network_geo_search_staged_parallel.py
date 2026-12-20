@@ -21,6 +21,7 @@ from process.network_ctid_waves import (
 from process.network_geo_search_parallel import (
     _LOO_SOURCE_CASTS,
     LOO_CARRY_COLUMNS,
+    OFFICE_STAGED_CARRY_COLUMNS,
     _scoped_address_arm_sql,
     _scoped_base_score_fallback_sql,
     _with_optional_score_defaults,
@@ -109,9 +110,13 @@ def _base_wave_shard_insert_sql(spec: _StagedProjectionSpec, resolved_base_sql: 
         if spec.custom_rel is not None
         else ""
     )
+    has_office_carry = OFFICE_STAGED_CARRY_COLUMNS[0] in spec.staged_columns
+    office_inner = (
+        f",premise_key::uuid AS {compact_identifier(OFFICE_STAGED_CARRY_COLUMNS[0])}" if has_office_carry else ""
+    )
     inner = (
         f"SELECT {spec.required_cols_sql},county_fips::text AS county_fips,source_count::integer AS source_count,"
-        f"{loo_selects},n.{spec.networks_col} AS canonical_network_ids "
+        f"{loo_selects}{office_inner},n.{spec.networks_col} AS canonical_network_ids "
         f"FROM ONLY {resolved_base_sql} a "
         f"CROSS JOIN LATERAL ("
         f"SELECT n.{spec.networks_col} FROM {spec.net_source} n WHERE n.location_key = a.location_key OFFSET 0"
@@ -121,7 +126,8 @@ def _base_wave_shard_insert_sql(spec: _StagedProjectionSpec, resolved_base_sql: 
     arm_sql = _with_optional_score_defaults(inner, include_display_optionals=True)
     target_cols = ",".join(compact_identifier(col) for col in spec.staged_columns)
     display_select = ",".join(f"a.{compact_identifier(col)}" for col in spec.display_cols)
-    loo_carry_select = ",".join(f"a.{compact_identifier(col)}" for col in LOO_CARRY_COLUMNS)
+    carry_cols = (*LOO_CARRY_COLUMNS, *(OFFICE_STAGED_CARRY_COLUMNS if has_office_carry else ()))
+    loo_carry_select = ",".join(f"a.{compact_identifier(col)}" for col in carry_cols)
     return (
         f"INSERT INTO {spec.staged_table} ({target_cols}) "
         f"SELECT {display_select},{spec.geo_expr} AS geo,a.canonical_network_ids,"
@@ -143,13 +149,20 @@ def _custom_pass_insert_sql(spec: _StagedProjectionSpec, custom_rel: str, resolv
         f"ELSE sb.{compact_identifier(src_col)} END AS {compact_identifier(carry_col)}"
         for carry_col, src_col, _pg_type in _LOO_SOURCE_CASTS
     )
+    has_office_carry = OFFICE_STAGED_CARRY_COLUMNS[0] in spec.staged_columns
+    office_select = (
+        f",COALESCE(c.{compact_identifier(OFFICE_STAGED_CARRY_COLUMNS[0])},sb.premise_key)::uuid "
+        f"AS {compact_identifier(OFFICE_STAGED_CARRY_COLUMNS[0])}"
+        if has_office_carry
+        else ""
+    )
     custom_geo = spec.geo_expr.replace("a.lat", "c.lat").replace("a.long", "c.long")
     return (
         f"INSERT INTO {spec.staged_table} ({target_cols}) "
         f"SELECT {display_select},{custom_geo} AS geo,n.{spec.networks_col} AS canonical_network_ids,"
         "COALESCE(c.confidence_score,0)::smallint AS max_network_score,"
         f"array_fill(COALESCE(c.confidence_score,0)::smallint,ARRAY[cardinality(n.{spec.networks_col})]) AS network_scores,"
-        f"{loo_select} "
+        f"{loo_select}{office_select} "
         f"FROM ({custom_raw}) c "
         f"JOIN {spec.net_source} n ON n.location_key = c.location_key "
         f"LEFT JOIN LATERAL ({base_fallback}) sb ON true"

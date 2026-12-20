@@ -79,7 +79,8 @@ async def test_sparse_selected_edges_match_full_rows_with_missing_and_manual_add
         "COALESCE(a.confidence_score,0)::smallint AS max_network_score,"
         "array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(a.canonical_network_ids)]) AS network_scores,"
         "NULL::integer AS entity_type_code,NULL::integer[] AS primary_taxonomy_array,"
-        "false AS npi_exists,true AS zip5_valid "
+        "false AS npi_exists,true AS zip5_valid,"
+        "a.address_key AS office_key,false AS shares_office,NULL::text[] AS office_location_keys "
         f"FROM {relation} a WHERE cardinality(a.canonical_network_ids)>0 ORDER BY a.location_key",
         *arguments,
     )

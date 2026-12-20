@@ -189,6 +189,7 @@ async def test_projection_answers_exactly_like_the_address_table(geo_db):
             has_source_count=True,
             has_zip_index=True,
             has_state_index=True,
+            has_office_key=True,
         )
         shared_rows = await geo_db.connection.fetch(
             "SELECT npi, state_name FROM mrf.provider_geo_search_g1 WHERE shares_identity ORDER BY state_name"
@@ -311,6 +312,7 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
             has_address_score=True,
             has_zip5_valid=True,
             has_source_count=True,
+            has_office_key=True,
         )
         expected = await _answers(read, None, parameters_by_name, **options_by_name)
         assert 0 < expected[0] == len(expected[1])
@@ -331,6 +333,7 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
             has_source_count=True,
             has_zip_index=True,
             has_state_index=True,
+            has_office_key=True,
         )
         assert await _answers(read, successor, parameters_by_name, **options_by_name) == expected
 

@@ -798,7 +798,7 @@ def _nearby_entry_identity(entry: Any) -> tuple[int, str] | None:
     if mapping is None:
         return None
     npi_value = mapping.get("npi_code") or mapping.get("npi") or mapping.get("npi_1") or mapping.get("npi_2")
-    address_key = mapping.get("address_key")
+    address_key = mapping.get("_geo_office_key") or mapping.get("address_key")
     if npi_value is None or address_key is None:
         return None
     return (int(npi_value), str(address_key).lower())

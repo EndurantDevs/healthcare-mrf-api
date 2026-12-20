@@ -35,6 +35,7 @@ import api.provider_autocomplete_sql as provider_autocomplete_sql
 import api.provider_search_sql as provider_search_sql
 from api import network_provider_only_npi as po_npi
 from api import provider_detail_network_metadata
+from api import provider_geo_office as geo_office
 from api.address_score_filter import (
     address_score_filter,
     address_score_filter_sql,
@@ -4526,7 +4527,13 @@ def _build_nearby_count_sql(
 _NEARBY_CURSOR_IGNORED_PARAMS = frozenset({"cursor", "include_total", "limit", "paginate"})
 
 
-def _nearby_cursor_scope(args: Mapping[str, Any], *, po_geo_source: str | None = None) -> str:
+def _nearby_cursor_scope(
+    args: Mapping[str, Any],
+    *,
+    po_geo_source: str | None = None,
+    use_office_identity: bool = False,
+    office_geo_source: str | None = None,
+) -> str:
     values = plan_scope_selection.cursor_scope_arg_entries(args, _NEARBY_CURSOR_IGNORED_PARAMS)
     network_scope = current_network_address_scope()
     if network_scope is not None:
@@ -4535,24 +4542,25 @@ def _nearby_cursor_scope(args: Mapping[str, Any], *, po_geo_source: str | None =
         selection = network_scope.network_ids, network_scope.legacy_checksums, network_scope.excluded_network_ids
         values.append(("network_selection", selection))
         po_npi.append_po_cursor_scope(values, network_scope, po_geo_source)
+    geo_office.append_office_cursor_scope(values, use_office_identity=use_office_identity, geo_source=office_geo_source)
     serialized = json.dumps(values, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def _nearby_cursor_filter(
-    cursor: tuple[float, int, str] | None,
+    cursor: tuple[float, int, str] | None, *, key_column: str = "address_key"
 ) -> tuple[str, dict[str, Any]]:
     """Return the KNN keyset predicate and parameters for one geo batch."""
 
     if cursor is None:
         return "", {}
     cursor_clause = dedent(
-        """
+        f"""
 
            AND (
                a.cursor_distance_meters,
                a.npi_code,
-               a.address_key
+               a.{key_column}
            ) > (
                CAST(:cursor_distance_meters AS double precision),
                CAST(:cursor_npi AS bigint),
@@ -4560,12 +4568,11 @@ def _nearby_cursor_filter(
            )
         """
     ).rstrip()
-    parameters_by_name = {
+    return cursor_clause, {
         "cursor_distance_meters": cursor[0],
         "cursor_npi": cursor[1],
         "cursor_address_key": cursor[2],
     }
-    return cursor_clause, parameters_by_name
 
 
 def _exact_geo_precision_clause(address_table_sql: str) -> str:
@@ -10060,8 +10067,10 @@ async def get_near_npi(
         initial_cursor = None
     else:
         is_pagination_requested = include_total or is_paginate_requested or bool(cursor_raw)
-        cursor_scope, initial_cursor = po_npi.initial_nearby_po_cursor(
-            args, cursor_raw, _nearby_cursor_scope, _decode_nearby_cursor
+        cursor_scope, initial_cursor = (
+            (None, None)
+            if geo_office.should_defer_office_cursor(min_score)
+            else po_npi.initial_nearby_po_cursor(args, cursor_raw, _nearby_cursor_scope, _decode_nearby_cursor)
         )
     zip_codes = []
     for zip_c in args.get("zip_codes", "").split(","):
@@ -10149,6 +10158,8 @@ async def get_near_npi(
             or (requested_medication_codes and not medication_internal_codes)
         )
         if unresolved_code_filter and import_context is None:
+            if cursor_raw and cursor_scope is None:
+                raise sanic.exceptions.InvalidUsage("cursor is invalid or does not match the current geo filters")
             if is_count_only:
                 return response.json({"rows": 0}, default=str)
             if is_pagination_requested:
@@ -10266,12 +10277,6 @@ async def get_near_npi(
             and (not unified_cols or "entity_type" in unified_cols or min_score <= 0)
         ):
             provider_search = None
-        if po_scope is not None and import_context is None:
-            cursor_scope = _nearby_cursor_scope(
-                args,
-                po_geo_source=provider_search.table_sql if provider_search is not None else po_scope.base_relation_sql,
-            )
-            initial_cursor = _decode_nearby_cursor(cursor_raw, cursor_scope) if cursor_raw else None
         po_base_extra_filters = list(extra_filters) if is_combined_po_geo else None
         po_base_plan_pos = plan_filter_position
         plan_member_sql, office_provider_search = po_npi.prepare_nearby_po_filters(
@@ -10374,23 +10379,36 @@ async def get_near_npi(
             if is_combined_po_geo and po_base_extra_filters is not None
             else None
         )
-        nearby_query = replace(
-            _nearby_sql_query(
-                taxonomy_conditions,
-                extra_clause,
-                ilike_clause,
-                use_taxonomy_filter=bool(taxonomy_clauses),
-                primary_only=is_primary_only,
-                address_table_sql=address_table_sql,
-                geo_precision_clause=geo_precision_clause,
-                provider_search=office_provider_search,
+        nearby_query = geo_office.apply_geo_office_identity(
+            replace(
+                _nearby_sql_query(
+                    taxonomy_conditions,
+                    extra_clause,
+                    ilike_clause,
+                    use_taxonomy_filter=bool(taxonomy_clauses),
+                    primary_only=is_primary_only,
+                    address_table_sql=address_table_sql,
+                    geo_precision_clause=geo_precision_clause,
+                    provider_search=office_provider_search,
+                ),
+                plan_member_sql=plan_member_sql,
+                combined_po_branch=combined_po_branch,
+                use_resolved_taxonomy_arrays=resolved_taxonomy is not None,
+                name_has_trigram=name_has_trigram,
+                include_total=include_total and is_pagination_requested,
             ),
-            plan_member_sql=plan_member_sql,
-            combined_po_branch=combined_po_branch,
-            use_resolved_taxonomy_arrays=resolved_taxonomy is not None,
-            name_has_trigram=name_has_trigram,
-            include_total=include_total and is_pagination_requested,
+            min_score=min_score,
         )
+        if import_context is None and (po_scope is not None or geo_office.should_defer_office_cursor(min_score)):
+            cursor_scope, initial_cursor = geo_office.resolve_deferred_nearby_cursor(
+                args,
+                cursor_raw,
+                po_scope=po_scope,
+                provider_search=provider_search,
+                nearby_query=nearby_query,
+                build_scope=_nearby_cursor_scope,
+                decode_cursor=_decode_nearby_cursor,
+            )
         use_search_page = is_pagination_requested or bool(taxonomy_clauses) or bool(nearby_query.search_table_sql)
         imported_statements = None
         if import_context is not None:
@@ -10409,6 +10427,7 @@ async def get_near_npi(
                 limit=limit,
                 geo_precision_clause=geo_precision_clause,
                 geo_type_clause=geo_type_clause,
+                **geo_office.imported_office_cursor_args(nearby_query),
             )
             imported_statements = build_imported_geo_statements(
                 import_context,
@@ -10433,6 +10452,11 @@ async def get_near_npi(
                     if initial_cursor is None
                     else False
                 )
+                cursor_filter_cb = (
+                    (lambda cur: _nearby_cursor_filter(cur, key_column=geo_office.nearby_cursor_key_column(True)))
+                    if active_query.use_office_identity
+                    else _nearby_cursor_filter
+                )
                 async with nearest_first_pages(conn, first_page_search):
                     return await collect_nearby_page_rows(
                         conn,
@@ -10441,7 +10465,7 @@ async def get_near_npi(
                         initial_cursor,
                         target_identities,
                         {"use_search_page": use_search_page, "legacy_page_clauses": legacy_page_clauses},
-                        _nearby_cursor_filter,
+                        cursor_filter_cb,
                         fetch_nearby_batch,
                     )
 
@@ -10488,8 +10512,11 @@ async def get_near_npi(
         if is_count_only:
             return response.json({"rows": await fetch_exact_total()}, default=str)
         # A total holds only for the plan snapshots, filter year and code mappings it was counted with.
-        counted_with = po_npi.append_po_counted_with(
-            (plan_scope_parameters, dynamic_code_parameters_by_name), po_scope, provider_search
+        counted_with = (
+            *po_npi.append_po_counted_with(
+                (plan_scope_parameters, dynamic_code_parameters_by_name), po_scope, provider_search
+            ),
+            *geo_office.office_counted_with_suffix(nearby_query.use_office_identity, nearby_query.search_table_sql),
         )
         carried_total = carried_cursor_total(cursor_raw, counted_with) if initial_cursor is not None else None
 
@@ -10514,40 +10541,13 @@ async def get_near_npi(
         for provider_record in res_q:
             row_mapping = getattr(provider_record, "_mapping", None)
             if row_mapping is not None:
-                row_dict = dict(row_mapping)
-                npi_value = (
-                    row_dict.get("npi_code") or row_dict.get("npi") or row_dict.get("npi_1") or row_dict.get("npi_2")
+                geo_office.accumulate_near_mapping_row(
+                    providers_by_identity,
+                    dict(row_mapping),
+                    nearby_query=nearby_query,
+                    populate_row=_populate_near_provider_mapping,
+                    taxonomy_columns=NPIDataTaxonomy.__table__.columns,
                 )
-                if npi_value is None:
-                    continue
-
-                npi_value = int(npi_value)
-                address_key_value = row_dict.get("address_key")
-                if address_key_value is None:
-                    continue
-                identity = (npi_value, str(address_key_value).lower())
-                is_new_identity = identity not in providers_by_identity
-                provider_by_field = providers_by_identity.get(identity, {"taxonomy_list": []})
-                if is_new_identity:
-                    _populate_near_provider_mapping(
-                        provider_by_field,
-                        row_dict,
-                        npi_value,
-                        address_key_value,
-                        address_table_sql,
-                    )
-
-                taxonomy_by_field = {
-                    column.key: row_dict[column.key]
-                    for column in NPIDataTaxonomy.__table__.columns
-                    if column.key not in ("npi", "checksum") and column.key in row_dict
-                }
-                if taxonomy_by_field and row_dict.get("taxonomy_display") is not None:
-                    taxonomy_by_field["display"] = row_dict.get("taxonomy_display")
-                if taxonomy_by_field and taxonomy_by_field not in provider_by_field["taxonomy_list"]:
-                    provider_by_field["taxonomy_list"].append(taxonomy_by_field)
-
-                providers_by_identity[identity] = provider_by_field
                 continue
 
             # Fallback for positional row types. Keep this defensive to avoid crashes
@@ -10604,40 +10604,32 @@ async def get_near_npi(
         total_count = provider_autocomplete_sql.adjusted_nearby_total(total_count, len(all_provider_results))
         has_more = is_pagination_requested and len(all_provider_results) > limit
         provider_results = all_provider_results[:limit]
-        next_cursor = None
-        next_import_anchor_parts = None
-        if has_more and provider_results:
-            final_result = provider_results[-1]
-            distance_value = final_result.get("_cursor_distance_meters")
-            npi_value = final_result.get("_cursor_npi")
-            address_key_value = final_result.get("_cursor_address_key")
-            if imported_statements is not None:
-                try:
-                    next_import_anchor_parts = [
-                        str(int(npi_value)),
-                        str(uuid.UUID(str(address_key_value))),
-                    ]
-                except (TypeError, ValueError) as exc:
-                    raise RuntimeError("custom-import geo page identity is unavailable") from exc
-            elif distance_value is not None and npi_value is not None and address_key_value:
-                counted = (int(total_count), counted_with) if include_total and total_count is not None else None
-                next_cursor = _encode_nearby_cursor(
-                    cursor_scope,
-                    float(distance_value),
-                    int(npi_value),
-                    str(address_key_value),
-                    counted,
-                )
-        for provider_result in provider_results:
-            if isinstance(provider_result, dict):
-                provider_result.pop("_cursor_distance_meters", None)
-                provider_result.pop("_cursor_npi", None)
-                provider_result.pop("_cursor_address_key", None)
-                _add_canonical_contact_fields_to_address(provider_result)
+        office_hydration = await geo_office.prepare_near_office_page_hydration(
+            provider_results,
+            nearby=nearby_query,
+            query_parameters_by_name=query_parameters_by_name,
+            connection_factory=lambda: _provider_list_connection(db, import_context, request_session),
+            populate_row=_populate_near_provider_mapping,
+            view_mode=view_mode,
+        )
+        next_cursor, next_import_anchor_parts = geo_office.build_near_next_cursor(
+            provider_results,
+            has_more=has_more,
+            use_office_identity=nearby_query.use_office_identity,
+            is_imported=imported_statements is not None,
+            cursor_state=(cursor_scope, include_total, total_count, counted_with),
+            encode_cursor=_encode_nearby_cursor,
+        )
+        geo_office.strip_near_cursor_and_office_fields(provider_results, _add_canonical_contact_fields_to_address)
         if view_mode != "card":
-            provider_results = await _project_provider_network_metadata(
-                provider_results, session=request_session, include_sources=False, include_evidence=False
+            provider_results = await geo_office.project_near_provider_network_metadata(
+                provider_results,
+                hydration_plan=office_hydration,
+                project_metadata=_project_provider_network_metadata,
+                session=request_session,
             )
+        else:
+            geo_office.strip_internal_geo_office_fields(provider_results)
         _redact_internal_address_fields(provider_results)
         if view_mode == "card":
             provider_results = [_provider_card_from_mapping(provider_result) for provider_result in provider_results]

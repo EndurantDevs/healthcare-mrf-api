@@ -150,6 +150,11 @@ def _bind_layout_extensions(layout, schema, serving, search, *, geo_search_npi_c
         object.__setattr__(layout, "_network_search", serving.get("network_search") is True)
         object.__setattr__(
             layout,
+            "_geo_search_has_office_key",
+            serving.get("geo_search_office_key") is True,
+        )
+        object.__setattr__(
+            layout,
             "_geo_search_has_address_scores",
             search.get("contract") in (GEO_SEARCH_V2_CONTRACT, GEO_SEARCH_V3_CONTRACT)
             and search.get("scores_populated", True) is True,

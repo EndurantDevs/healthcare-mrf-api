@@ -3,6 +3,7 @@
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from uuid import UUID
 
@@ -16,6 +17,7 @@ from api.network_address_scope import (
     scoped_address_parameters,
     scoped_address_relation_sql,
 )
+from api.npi_address_alias_hydration import current_merged_office_location_keys
 from api.npi_address_site_collapse import (
     bind_merged_office_address_keys,
     current_merged_office_address_keys,
@@ -135,6 +137,47 @@ _FACTORED_READ_SQL = _READ_SQL.replace(
 )
 
 
+def _with_location_key_scope(template_sql: str) -> str:
+    """Restrict requested_offices membership expansion and preserve physical location_key provenance."""
+    scoped = (
+        template_sql.replace(
+            "SELECT * FROM unnest(CAST(:metadata_npis AS bigint[]),CAST(:metadata_address_keys AS uuid[]))\n"
+            " AS requested(npi,address_key)",
+            "SELECT * FROM unnest(CAST(:metadata_npis AS bigint[]),CAST(:metadata_address_keys AS uuid[]),"
+            "CAST(:metadata_location_keys AS text[]))\n"
+            " AS requested(npi,address_key,location_key)",
+            1,
+        )
+        .replace(
+            "SELECT DISTINCT requested.npi,address.address_key,binding.provider_system,binding.provider_id,binding.location_id",
+            "SELECT DISTINCT requested.npi,address.address_key,address.location_key,"
+            "binding.provider_system,binding.provider_id,binding.location_id",
+            1,
+        )
+        .replace(
+            "AND coalesce(address.npi,address.inferred_npi)=requested.npi",
+            "AND coalesce(address.npi,address.inferred_npi)=requested.npi\n"
+            "    AND (requested.location_key IS NULL OR address.location_key=requested.location_key)",
+            1,
+        )
+    )
+    if "SELECT DISTINCT office.npi,office.address_key::text AS address_key,member.network_id," in scoped:
+        return scoped.replace(
+            "SELECT DISTINCT office.npi,office.address_key::text AS address_key,member.network_id,",
+            "SELECT DISTINCT office.npi,office.address_key::text AS address_key,office.location_key,member.network_id,",
+            1,
+        )
+    return scoped.replace(
+        "SELECT DISTINCT office.npi,office.address_key::text AS address_key,net.network_id,",
+        "SELECT DISTINCT office.npi,office.address_key::text AS address_key,office.location_key,net.network_id,",
+        1,
+    )
+
+
+_LOCATION_SCOPED_READ_SQL = _with_location_key_scope(_READ_SQL)
+_LOCATION_SCOPED_FACTORED_READ_SQL = _with_location_key_scope(_FACTORED_READ_SQL)
+
+
 def _unavailable():
     return RegistryNetworkCatalogError("registry_network_catalog_source_unavailable")
 
@@ -179,7 +222,7 @@ def _bounded_text(value):
     )
 
 
-def _membership_map(document, office_keys, scope, include_evidence):
+def _parse_membership_facts(document, office_keys, scope, include_evidence, *, expect_location_key: bool = False):
     if type(document) is not str or len(document.encode("utf-8")) > MAX_METADATA_BYTES:
         raise _unavailable()
     try:
@@ -188,9 +231,11 @@ def _membership_map(document, office_keys, scope, include_evidence):
         raise _unavailable() from error
     if type(fact_rows) is not list or len(fact_rows) > MAX_MEMBERSHIP_FACTS:
         raise _unavailable()
+    expected_fields = (_FACT_FIELDS | {"location_key"}) if expect_location_key else _FACT_FIELDS
     evidence_ids_by_office_and_membership = {}
+    matched_locations: set[tuple[int, str, str]] = set()
     for fact_by_field in fact_rows:
-        if type(fact_by_field) is not dict or set(fact_by_field) != _FACT_FIELDS:
+        if type(fact_by_field) is not dict or set(fact_by_field) != expected_fields:
             raise _unavailable()
         network_id = fact_by_field["network_id"]
         npi = fact_by_field["npi"]
@@ -211,6 +256,11 @@ def _membership_map(document, office_keys, scope, include_evidence):
             and fact_by_field["provider_id"] != f"{npi:010d}"
         ):
             raise _unavailable()
+        if expect_location_key:
+            loc_key = fact_by_field["location_key"]
+            if not _bounded_text(loc_key):
+                raise _unavailable()
+            matched_locations.add((npi, address_key, loc_key))
         _address_key({"address_key": fact_by_field["location_id"]}, selected=True)
         membership_values = tuple(
             fact_by_field[field] for field in ("network_id", "provider_system", "provider_id", "location_id")
@@ -219,7 +269,7 @@ def _membership_map(document, office_keys, scope, include_evidence):
             membership_values, set()
         )
         evidence_ids.add(fact_by_field["evidence_id"])
-    return {
+    memberships_by_office = {
         office_key: [
             dict(zip(("network_id", "provider_system", "provider_id", "location_id"), membership_values, strict=True))
             | ({"evidence_ids": sorted(evidence_ids)} if include_evidence else {})
@@ -227,6 +277,12 @@ def _membership_map(document, office_keys, scope, include_evidence):
         ]
         for office_key, evidence_ids_by_membership in evidence_ids_by_office_and_membership.items()
     }
+    return memberships_by_office, (matched_locations if expect_location_key else None)
+
+
+def _membership_map(document, office_keys, scope, include_evidence):
+    memberships_by_office, _matched = _parse_membership_facts(document, office_keys, scope, include_evidence)
+    return memberships_by_office
 
 
 def _office_copies(provider_rows, scope):
@@ -255,56 +311,143 @@ def _office_copies(provider_rows, scope):
     return copies_by_office, address_count
 
 
-async def _read_memberships(session, manifest, copies_by_office, scope, include_evidence):
+def _membership_request_arrays(ordered_office_keys, allowed_location_keys_by_office):
+    """Build parallel (npis, address_keys, location_keys_or_none) binds for membership reads."""
+    if not allowed_location_keys_by_office:
+        return [npi for npi, _ in ordered_office_keys], [ak for _, ak in ordered_office_keys], None
+    req_npis = []
+    req_aks = []
+    req_lks = []
+    for npi, address_key in ordered_office_keys:
+        allowed_lks = allowed_location_keys_by_office.get((npi, address_key))
+        if allowed_lks:
+            for location_key in allowed_lks:
+                req_npis.append(npi)
+                req_aks.append(address_key)
+                req_lks.append(location_key)
+        else:
+            req_npis.append(npi)
+            req_aks.append(address_key)
+            req_lks.append(None)
+    return req_npis, req_aks, req_lks
+
+
+def _membership_read_statement(manifest, scope, *, has_location_scope: bool) -> str:
+    """Build the SQL query reading bounded membership facts for requested offices."""
+    networks = current_catalog_networks_sql()
+    fact_rows = (
+        _PINNED_FACT_ROWS.format(networks=networks)
+        if networks is not None
+        else _APPROVED_FACT_ROWS.format(control=_identifier(registry_schema()))
+    )
+    office_columns = ("npi", "inferred_npi", "address_key", "location_key", "entity_type", "entity_id")
+    if scope.legacy_checksums is not None:
+        office_columns += ("plans_network_array",)
+    if has_location_scope:
+        read_template = (
+            _LOCATION_SCOPED_FACTORED_READ_SQL if manifest.is_factored_membership else _LOCATION_SCOPED_READ_SQL
+        )
+    else:
+        read_template = _FACTORED_READ_SQL if manifest.is_factored_membership else _READ_SQL
+    return read_template.format(
+        addresses=scoped_address_relation_sql(
+            "mrf.entity_address_unified", location_lookup=True, columns=office_columns
+        ),
+        candidate=_identifier(manifest.schema_name),
+        fact_rows=fact_rows,
+    )
+
+
+async def _read_memberships(
+    session,
+    manifest,
+    copies_by_office,
+    scope,
+    include_evidence,
+    *,
+    allowed_location_keys_by_office=None,
+    return_matched_locations: bool = False,
+):
+    """Query bounded membership facts and optionally return exact matched (npi, address_key, location_key) triples."""
     memberships_by_office = {}
+    matched_locations: set[tuple[int, str, str]] | None = None
     if copies_by_office:
         ordered_office_keys = sorted(copies_by_office)
-        parameters_by_name = scoped_address_parameters(
-            {
-                "metadata_npis": [npi for npi, _ in ordered_office_keys],
-                "metadata_address_keys": [address_key for _, address_key in ordered_office_keys],
-                "metadata_revision": manifest.approved_custom_revision,
-                "metadata_excluded": list(scope.excluded_network_ids or ()),
-                "metadata_selected": list(scope.network_ids) if scope.network_ids is not None else None,
-                "metadata_fact_limit": MAX_MEMBERSHIP_FACTS + 1,
-                "metadata_max_facts": MAX_MEMBERSHIP_FACTS,
-                "metadata_max_bytes": MAX_METADATA_BYTES,
-            }
+        req_npis, req_aks, req_lks = _membership_request_arrays(ordered_office_keys, allowed_location_keys_by_office)
+        raw_params_by_name = {
+            "metadata_npis": req_npis,
+            "metadata_address_keys": req_aks,
+            "metadata_revision": manifest.approved_custom_revision,
+            "metadata_excluded": list(scope.excluded_network_ids or ()),
+            "metadata_selected": list(scope.network_ids) if scope.network_ids is not None else None,
+            "metadata_fact_limit": MAX_MEMBERSHIP_FACTS + 1,
+            "metadata_max_facts": MAX_MEMBERSHIP_FACTS,
+            "metadata_max_bytes": MAX_METADATA_BYTES,
+        }
+        if req_lks is not None:
+            raw_params_by_name["metadata_location_keys"] = req_lks
+        statement = _membership_read_statement(manifest, scope, has_location_scope=req_lks is not None)
+        summary_by_field = (
+            (await session.execute(text(statement), scoped_address_parameters(raw_params_by_name)))
+            .mappings()
+            .one_or_none()
         )
-        networks = current_catalog_networks_sql()
-        fact_rows = (
-            _PINNED_FACT_ROWS.format(networks=networks)
-            if networks is not None
-            else _APPROVED_FACT_ROWS.format(control=_identifier(registry_schema()))
-        )
-        office_columns = ("npi", "inferred_npi", "address_key", "location_key", "entity_type", "entity_id")
-        if scope.legacy_checksums is not None:
-            office_columns += ("plans_network_array",)
-        read_template = _FACTORED_READ_SQL if manifest.is_factored_membership else _READ_SQL
-        statement = read_template.format(
-            addresses=scoped_address_relation_sql(
-                "mrf.entity_address_unified", location_lookup=True, columns=office_columns
-            ),
-            candidate=_identifier(manifest.schema_name),
-            fact_rows=fact_rows,
-        )
-        summary_by_field = (await session.execute(text(statement), parameters_by_name)).mappings().one_or_none()
         if summary_by_field is None or summary_by_field["bounded"] is not True:
             raise RegistryNetworkCatalogError("registry_network_catalog_response_bounds")
-        memberships_by_office = _membership_map(
-            summary_by_field["facts_json"], copies_by_office, scope, include_evidence
+        memberships_by_office, matched_locations = _parse_membership_facts(
+            summary_by_field["facts_json"],
+            copies_by_office,
+            scope,
+            include_evidence,
+            expect_location_key=req_lks is not None,
         )
+    if return_matched_locations:
+        return memberships_by_office, matched_locations
     return memberships_by_office
 
 
+def _append_unmatched_member_entries(
+    unmatched_offices: list[tuple[int, str, str | None]],
+    provider_npi: int,
+    address_key: str,
+    loc_key: str | None,
+    *,
+    member_keys: Sequence[str],
+    memberships_by_office: Mapping[tuple[int, str], object],
+    location_lookup: Mapping[tuple[int, str], Sequence[str]],
+    matched_locations: set[tuple[int, str, str]] | None = None,
+) -> None:
+    for member_key in member_keys:
+        member_locs = location_lookup.get((provider_npi, member_key))
+        if member_locs and matched_locations is not None:
+            for allowed_loc in member_locs:
+                if (provider_npi, member_key, allowed_loc) not in matched_locations:
+                    unmatched_offices.append((provider_npi, member_key, allowed_loc))
+            continue
+        if memberships_by_office.get((provider_npi, member_key)):
+            continue
+        if member_locs:
+            unmatched_offices.extend((provider_npi, member_key, allowed_loc) for allowed_loc in member_locs)
+        else:
+            unmatched_offices.append((provider_npi, member_key, loc_key if member_key == address_key else None))
+
+
 async def _verify_selected_po_metadata(
-    session, scope, provider_rows, memberships_by_office, *, active_merged_by_office=None
+    session,
+    scope,
+    provider_rows,
+    memberships_by_office,
+    *,
+    active_merged_by_office=None,
+    allowed_location_keys_by_office=None,
+    matched_locations=None,
 ):
     """Fail closed if any unmatched selected office (including collapsed aliases) or addressless PO provider lacks verified PO provenance."""
     unmatched_offices: list[tuple[int, str, str | None]] = []
     zero_address_npis: list[int] = []
     is_selected = True
     merged_lookup = active_merged_by_office or {}
+    location_lookup = allowed_location_keys_by_office or {}
     for provider_by_field in provider_rows:
         provider_npi = provider_by_field["npi"]
         addresses = _addresses(provider_by_field)
@@ -318,10 +461,16 @@ async def _verify_selected_po_metadata(
             member_keys = merged_lookup.get((provider_npi, address_key), (address_key,))
             raw_loc = address.get("location_key")
             loc_key = raw_loc.strip() if isinstance(raw_loc, str) and raw_loc.strip() else None
-            for member_key in member_keys:
-                if memberships_by_office.get((provider_npi, member_key)):
-                    continue
-                unmatched_offices.append((provider_npi, member_key, loc_key if member_key == address_key else None))
+            _append_unmatched_member_entries(
+                unmatched_offices,
+                provider_npi,
+                address_key,
+                loc_key,
+                member_keys=member_keys,
+                memberships_by_office=memberships_by_office,
+                location_lookup=location_lookup,
+                matched_locations=matched_locations,
+            )
     if unmatched_offices:
         if not getattr(scope, "has_provider_only", False):
             raise _unavailable()
@@ -380,18 +529,42 @@ async def _read_projected_memberships(
         if merged_address_keys_by_office is not None
         else current_merged_office_address_keys()
     )
+    allowed_location_keys_by_office = current_merged_office_location_keys() or None
     if getattr(scope, "is_pure_provider_only", False):
         if scope.network_ids is not None and scope.legacy_checksums is None:
             _, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office)
             await _verify_selected_po_metadata(
-                session, scope, provider_rows, {}, active_merged_by_office=active_merged_by_office
+                session,
+                scope,
+                provider_rows,
+                {},
+                active_merged_by_office=active_merged_by_office,
+                allowed_location_keys_by_office=allowed_location_keys_by_office,
             )
         return {}
     query_copies_by_office, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office)
-    raw_memberships = await _read_memberships(session, manifest, query_copies_by_office, scope, include_evidence)
+    if allowed_location_keys_by_office:
+        raw_memberships, matched_locations = await _read_memberships(
+            session,
+            manifest,
+            query_copies_by_office,
+            scope,
+            include_evidence,
+            allowed_location_keys_by_office=allowed_location_keys_by_office,
+            return_matched_locations=True,
+        )
+    else:
+        raw_memberships = await _read_memberships(session, manifest, query_copies_by_office, scope, include_evidence)
+        matched_locations = None
     if scope.network_ids is not None and scope.legacy_checksums is None:
         await _verify_selected_po_metadata(
-            session, scope, provider_rows, raw_memberships, active_merged_by_office=active_merged_by_office
+            session,
+            scope,
+            provider_rows,
+            raw_memberships,
+            active_merged_by_office=active_merged_by_office,
+            allowed_location_keys_by_office=allowed_location_keys_by_office,
+            matched_locations=matched_locations,
         )
     if not active_merged_by_office:
         return raw_memberships

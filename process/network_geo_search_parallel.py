@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,12 +32,16 @@ LOO_CARRY_COLUMNS: tuple[str, ...] = (
     "_loo_payer_positive_logits",
 )
 _LOO_CARRY_COLUMN_SET = frozenset(LOO_CARRY_COLUMNS)
+OFFICE_STAGED_CARRY_COLUMNS: tuple[str, ...] = ("_office_premise_key",)
+_ALL_PRIVATE_STAGED_COLUMNS = frozenset((*LOO_CARRY_COLUMNS, *OFFICE_STAGED_CARRY_COLUMNS))
 _LOO_CARRY_DEFAULTS = (
     ("address_source_mask", "NULL::bigint"),
     ("global_logit", "NULL::real"),
     ("building_key", "NULL::varchar(128)"),
     ("distinct_payer_count", "0::integer"),
     ("payer_positive_logits", "NULL::jsonb"),
+    ("premise_key", "NULL::uuid"),
+    ("row_origin", "'base'::text"),
 )
 _LOO_SOURCE_CASTS: tuple[tuple[str, str, str], ...] = (
     ("_loo_npi", "npi", "bigint"),
@@ -75,14 +79,19 @@ def loo_carry_shape_select_sql() -> str:
     )
 
 
+def office_carry_shape_select_sql() -> str:
+    """Return typed NULL projection for private office_key staging carry columns on staged."""
+    return "NULL::uuid AS " + compact_identifier("_office_premise_key")
+
+
 def is_loo_carry_column(column_name: str) -> bool:
     """Return True when column_name is an internal LOO staging carry column."""
     return column_name in _LOO_CARRY_COLUMN_SET
 
 
 def filter_public_staged_columns(staged_columns: Sequence[str]) -> tuple[str, ...]:
-    """Strip internal LOO carry columns when projecting staged rows into network_geo_search."""
-    return tuple(col for col in staged_columns if col not in _LOO_CARRY_COLUMN_SET)
+    """Strip internal LOO and office-planning carry columns when projecting staged rows into network_geo_search."""
+    return tuple(col for col in staged_columns if col not in _ALL_PRIVATE_STAGED_COLUMNS)
 
 
 def _with_optional_score_defaults(inner_sql: str, *, include_display_optionals: bool) -> str:
@@ -106,7 +115,8 @@ def _scoped_address_arm_sql(relation_sql: str, required_cols_sql: str, where_sql
     )
     inner = (
         f"SELECT {required_cols_sql},county_fips::text AS county_fips,source_count::integer AS source_count,"
-        f"{loo_selects} FROM ONLY {relation_sql} a WHERE {where_sql}"
+        f"{loo_selects},premise_key::uuid AS {compact_identifier('_office_premise_key')} "
+        f"FROM ONLY {relation_sql} a WHERE {where_sql}"
     )
     return _with_optional_score_defaults(inner, include_display_optionals=True)
 
@@ -119,8 +129,11 @@ def _scoped_base_score_fallback_sql(base_relation_sql: str) -> str:
         for _carry, src_col, pg_type in _LOO_SOURCE_CASTS
     )
     inner = (
-        f"SELECT {score_cols} FROM ONLY {base_relation_sql} s "
-        "WHERE c._loo_payer_positive_logits IS NULL AND s.location_key=c.location_key LIMIT 1"
+        f"SELECT {score_cols},"
+        "CASE WHEN COALESCE(row_origin, 'base') <> 'network_custom' THEN premise_key::uuid END AS premise_key "
+        f"FROM ONLY {base_relation_sql} s "
+        "WHERE (c._loo_payer_positive_logits IS NULL OR c._office_premise_key IS NULL) "
+        "AND s.location_key=c.location_key LIMIT 1"
     )
     return _with_optional_score_defaults(inner, include_display_optionals=False)
 
@@ -151,7 +164,10 @@ def office_page_arms_with_loo_sql(
         for carry_col, src_col, _pg_type in _LOO_SOURCE_CASTS
     )
     custom_arm = (
-        f"SELECT {display_select},{loo_select} FROM ({custom_raw}) c LEFT JOIN LATERAL ({base_fallback}) sb ON true"
+        f"SELECT {display_select},{loo_select},"
+        f"COALESCE(c.{compact_identifier('_office_premise_key')},sb.premise_key)::uuid "
+        f"AS {compact_identifier('_office_premise_key')} "
+        f"FROM ({custom_raw}) c LEFT JOIN LATERAL ({base_fallback}) sb ON true"
     )
     return f"({base_arm} OFFSET 0) UNION ALL ({custom_arm} OFFSET 0)"
 
@@ -502,6 +518,32 @@ def _parallel_enrichment_joins_and_exprs(enrichment) -> tuple[list[str], dict[st
     return joins, expr_by_col
 
 
+def _parallel_ctas_column_expr(
+    col: str,
+    *,
+    loo_scores_table: str | None,
+    office_exprs: Mapping[str, str],
+    expr_by_col: Mapping[str, str],
+) -> str:
+    if col == "max_network_score":
+        return (
+            "COALESCE(lo.max_network_score, g.max_network_score)::smallint AS max_network_score"
+            if loo_scores_table
+            else "g.max_network_score::smallint AS max_network_score"
+        )
+    if col == "network_scores":
+        return (
+            "COALESCE(lo.network_scores, g.network_scores)::smallint[] AS network_scores"
+            if loo_scores_table
+            else "g.network_scores::smallint[] AS network_scores"
+        )
+    if col in office_exprs:
+        return office_exprs[col]
+    if col in expr_by_col:
+        return expr_by_col[col]
+    return f"g.{compact_identifier(col)}"
+
+
 def render_parallel_geo_ctas_sql(
     target_table: str,
     staged_table: str,
@@ -510,32 +552,26 @@ def render_parallel_geo_ctas_sql(
     enrichment,
     *,
     default_min_score: int = 45,
+    office_map_table: str | None = None,
 ) -> str:
-    """Render a parallel-safe Gather-Merge CTAS joining staged, precomputed LOO scores, and enrichment."""
+    """Render a parallel-safe Gather-Merge CTAS joining staged, precomputed LOO scores, office map, and enrichment."""
+    from process.network_geo_search_office import office_map_select_expressions
+
     enrichment_joins, expr_by_col = _parallel_enrichment_joins_and_exprs(enrichment)
-    select_exprs: list[str] = []
-    for col in public_columns:
-        ident = compact_identifier(col)
-        if col == "max_network_score":
-            expr = (
-                "COALESCE(lo.max_network_score, g.max_network_score)::smallint AS max_network_score"
-                if loo_scores_table
-                else "g.max_network_score::smallint AS max_network_score"
-            )
-            select_exprs.append(expr)
-        elif col == "network_scores":
-            expr = (
-                "COALESCE(lo.network_scores, g.network_scores)::smallint[] AS network_scores"
-                if loo_scores_table
-                else "g.network_scores::smallint[] AS network_scores"
-            )
-            select_exprs.append(expr)
-        elif col in expr_by_col:
-            select_exprs.append(expr_by_col[col])
-        else:
-            select_exprs.append(f"g.{ident}")
+    office_exprs = office_map_select_expressions(office_map_table)
+    select_exprs = [
+        _parallel_ctas_column_expr(
+            col, loo_scores_table=loo_scores_table, office_exprs=office_exprs, expr_by_col=expr_by_col
+        )
+        for col in public_columns
+    ]
     loo_join = (
         f"\n      LEFT JOIN {loo_scores_table} AS lo ON lo.location_key = g.location_key" if loo_scores_table else ""
+    )
+    office_join = (
+        f"\n      LEFT JOIN {office_map_table} AS om ON om.npi = g.npi AND om.address_key = g.address_key"
+        if office_map_table
+        else ""
     )
     join_suffix = ("\n      " + "\n      ".join(enrichment_joins)) if enrichment_joins else ""
     order_score = "COALESCE(lo.max_network_score, g.max_network_score)" if loo_scores_table else "g.max_network_score"
@@ -543,7 +579,7 @@ def render_parallel_geo_ctas_sql(
     CREATE TABLE {target_table} WITH (autovacuum_enabled = false) AS
     SELECT
         {",\n        ".join(select_exprs)}
-      FROM {staged_table} AS g{loo_join}{join_suffix}
+      FROM {staged_table} AS g{loo_join}{office_join}{join_suffix}
      ORDER BY ({order_score} >= {int(default_min_score)}) DESC,
               public.ST_GeoHash(g.geo::public.geometry), g.location_key
     """

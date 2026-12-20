@@ -694,6 +694,8 @@ def scoped_geo_search_capabilities() -> dict[str, object]:
         capability_by_name["search_has_entity_type_code"] = True
         capability_by_name["search_has_primary_taxonomy_array"] = True
         capability_by_name["search_has_npi_exists"] = True
+    if layout.has_geo_search_office_key and layout.has_geo_search_address_scores:
+        capability_by_name["search_has_office_key"] = True
     return capability_by_name
 
 
@@ -711,6 +713,7 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         return None
     from process.network_geo_search import (
         LEGACY_SEARCH_COLUMNS,
+        OFFICE_KEY_COLUMNS,
         PROVIDER_FACT_COLUMNS,
         SCORE_SEARCH_COLUMNS,
         SOURCE_COUNT_COLUMN,
@@ -732,6 +735,8 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         allowed_columns.update(PROVIDER_FACT_COLUMNS)
     if scope.manifest.compact_layout.has_geo_search_source_count:
         allowed_columns.add(SOURCE_COUNT_COLUMN)
+    if scope.manifest.compact_layout.has_geo_search_office_key:
+        allowed_columns.update(OFFICE_KEY_COLUMNS)
     if not used_columns <= allowed_columns:
         return None
     relation = scope.manifest.compact_layout.geo_search

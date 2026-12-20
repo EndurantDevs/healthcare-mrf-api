@@ -14,6 +14,16 @@ from sanic.exceptions import InvalidUsage
 from sqlalchemy import BigInteger, bindparam, column, select, table, text
 
 from api.custom_import_provider_sql import ProviderImportQuery
+from api.provider_geo_office import (
+    OfficeEligibleCteSpec,
+    nearby_cursor_key_column,
+    nearby_hydrated_office_columns,
+    nearby_identity_column,
+    nearby_office_member_tie_order,
+    nearby_office_page_columns,
+    nearby_projected_total_sql,
+    render_office_eligible_cte_sql,
+)
 from api.provider_geo_scope_sql import (
     PROJECTED_TOTAL_SQL,
     fetch_unscoped_name_page,
@@ -125,6 +135,8 @@ class NearbySqlQuery:
     search_has_zip5_valid: bool = False
     search_has_primary_taxonomy_array: bool = False
     search_has_npi_exists: bool = False
+    search_has_office_key: bool = False
+    use_office_identity: bool = False
     use_resolved_taxonomy_arrays: bool = False
     plan_member_sql: str | None = None
     name_has_trigram: bool = True
@@ -237,7 +249,7 @@ def build_imported_geo_statements(
         )
         return ImportedGeoStatements(count=count, page=page, anchor=None, parameters=parameters_by_name)
 
-    anchor_ctes = _anchor_ctes()
+    anchor_ctes = _anchor_ctes(imported_query.nearby)
     anchor = _statement(
         f"WITH {common_ctes},\n{anchor_ctes}\nSELECT COUNT(*) AS anchor_count\n  FROM cursor_anchor_rows",
         import_context,
@@ -436,10 +448,11 @@ def build_nearby_page_edge_sql(nearby: NearbySqlQuery, *, legacy_page_clauses: t
             npi_column, geo_source, filters = _native_geo_source(nearby)
             scope_prefix = ""
     distance = f"{_nearby_geography(nearby)} <-> {_GEO_CENTER}"
+    id_col = nearby_identity_column(nearby)
     return f"""{scope_prefix}SELECT {distance} AS page_edge_meters
   FROM {geo_source}
  WHERE ST_DWithin({_nearby_geography(nearby)}, {_GEO_CENTER}, {_GEO_RADIUS} * :page_edge_share){filters}
-   AND ({distance}, {npi_column}, a.address_key) > (
+   AND ({distance}, {npi_column}, a.{id_col}) > (
        CAST(:cursor_distance_meters AS double precision),
        CAST(:cursor_npi AS bigint),
        CAST(:cursor_address_key AS uuid))
@@ -456,8 +469,13 @@ def _projected_eligible_geo_cte(
         local_extra, _deferred_exists, _use_capped_probe = unscoped
         scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
         _npi_column, _geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
-        lookup_nearby = replace(scoped_nearby, search_has_zip5_valid=False)
-        _lookup_npi_col, _lookup_source, lookup_filters = _native_geo_source(lookup_nearby, spatial_first=spatial_first)
+        if nearby.use_office_identity:
+            lookup_filters = filters
+        else:
+            lookup_nearby = replace(scoped_nearby, search_has_zip5_valid=False)
+            _lookup_npi_col, _lookup_source, lookup_filters = _native_geo_source(
+                lookup_nearby, spatial_first=spatial_first
+            )
         return projected_unscoped_name_eligible_cte(
             nearby,
             unscoped,
@@ -547,9 +565,15 @@ def _distinct_npi_verified_geo_cte(nearby: NearbySqlQuery, *, spatial_first: boo
         relation_name="spatial_eligible_geo",
     )
     primary_check = _primary_taxonomy_exists_sql(nearby, npi_expr="u.npi_code") if can_defer_primary else ""
+    office_joined = (
+        ("joined._geo_office_key", "joined._geo_shares_office", "joined._geo_public_distance_meters")
+        if nearby.use_office_identity
+        else ()
+    )
     row_projection = ", ".join(
         ("joined.npi_code", "joined.address_key", "joined.cursor_distance_meters")
         + tuple(f"joined._geo_address_{col}" for col in _address_row_key_columns(nearby.address_table_sql))
+        + office_joined
     )
     if nearby.ilike_clause:
         verified_cte = _full_join_verified_geo_sql(
@@ -608,8 +632,10 @@ def _native_eligible_geo_cte(
             raise ValueError("plan membership prefilter requires a provider geo projection")
         row_keys = _address_row_key_columns(nearby.address_table_sql)
         score_cols = ("address_score",) if nearby.search_has_address_score else ()
+        office_cols = ("office_key", "shares_office") if nearby.use_office_identity else ()
         columns = ", ".join(
-            f"a.{column}" for column in dict.fromkeys(("npi", "address_key", "geo", "type", *score_cols, *row_keys))
+            f"a.{column}"
+            for column in dict.fromkeys(("npi", "address_key", "geo", "type", *score_cols, *office_cols, *row_keys))
         )
         # Use PostGIS's index bound, then check exact distance only for plan members.
         preceding_ctes = f"""plan_member_npis AS MATERIALIZED ({projected_plan_membership}),
@@ -631,29 +657,47 @@ bounding_members AS MATERIALIZED (
     )
 
 
+def nearby_calibrated_score_expr_sql(nearby: NearbySqlQuery, *, alias: str = "a") -> str | None:
+    """Return the calibrated public address score SQL expression for projected geo-search rows."""
+    if not nearby.search_table_sql:
+        return None
+    if nearby.search_has_address_score:
+        return f"{alias}.address_score"
+    if nearby.search_has_network_scores:
+        return f"{alias}.confidence_score"
+    return None
+
+
+def nearby_effective_score_expr_sql(nearby: NearbySqlQuery, *, alias: str = "a") -> str | None:
+    """Return the effective request-scoped score SQL expression for projected geo-search rows."""
+    if not nearby.search_table_sql:
+        return None
+    if nearby.search_has_address_score:
+        return f"{alias}.address_score"
+    if nearby.search_has_network_scores:
+        ids = [int(nid) for nid in nearby.search_network_ids if int(nid) > 0]
+        if len(ids) == 1:
+            nid = ids[0]
+            return (
+                f"COALESCE({alias}.network_scores[public.idx({alias}.canonical_network_ids, {nid})], "
+                f"{alias}.confidence_score)"
+            )
+        if len(ids) > 1:
+            terms = ", ".join(
+                f"COALESCE({alias}.network_scores[public.idx({alias}.canonical_network_ids, {nid})], -1)" for nid in ids
+            )
+            return f"GREATEST({terms})"
+        return f"{alias}.max_network_score"
+    return None
+
+
 def _nearby_effective_score_order_sql(nearby: NearbySqlQuery, *, alias: str = "a") -> str:
     """Break duplicate `(npi, address_key)` ties by effective score without altering outer keyset order."""
     from api.provider_list_sql import _is_unified_address_table
 
     if nearby.search_table_sql:
-        if nearby.search_has_address_score:
-            return f"{alias}.address_score DESC NULLS LAST,\n              "
-        if nearby.search_has_network_scores:
-            ids = [int(nid) for nid in nearby.search_network_ids if int(nid) > 0]
-            if len(ids) == 1:
-                nid = ids[0]
-                return (
-                    f"COALESCE({alias}.network_scores[public.idx({alias}.canonical_network_ids, {nid})], "
-                    f"{alias}.confidence_score) DESC NULLS LAST,\n              "
-                )
-            if len(ids) > 1:
-                terms = ", ".join(
-                    f"COALESCE({alias}.network_scores[public.idx({alias}.canonical_network_ids, {nid})], -1)"
-                    for nid in ids
-                )
-                return f"GREATEST({terms}) DESC NULLS LAST,\n              "
-            return f"{alias}.max_network_score DESC NULLS LAST,\n              "
-        return ""
+        score_expr = nearby_effective_score_expr_sql(nearby, alias=alias)
+        return f"{score_expr} DESC NULLS LAST,\n              " if score_expr else ""
     if _is_unified_address_table(nearby.address_table_sql):
         parts: list[str] = []
         if nearby.address_has_entity_type:
@@ -678,19 +722,38 @@ def _eligible_geo_cte_sql(
     row_keys = _address_row_key_columns(nearby.address_table_sql)
     address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
     geography = _nearby_geography(nearby)
+    id_col = nearby_identity_column(nearby)
+    office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
+    office_page_cols = nearby_office_page_columns(nearby, alias="a")
     score_order = _nearby_effective_score_order_sql(nearby)
+    if nearby.use_office_identity:
+        return render_office_eligible_cte_sql(
+            OfficeEligibleCteSpec(
+                preceding_ctes=preceding_ctes,
+                relation_name=relation_name,
+                npi_column=npi_column,
+                geography=geography,
+                geo_center=_GEO_CENTER,
+                from_sql=geo_source,
+                where_sql=f"ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}",
+                row_keys=row_keys,
+                office_page_cols=office_page_cols,
+                score_expr=nearby_effective_score_expr_sql(nearby, alias="a"),
+                calibrated_score_expr=nearby_calibrated_score_expr_sql(nearby, alias="a"),
+            )
+        )
     return f"""{preceding_ctes}{relation_name} AS MATERIALIZED (
-    SELECT DISTINCT ON ({npi_column}, a.address_key)
+    SELECT DISTINCT ON ({npi_column}, a.{id_col})
            {npi_column} AS npi_code,
            a.address_key,
            {geography} <-> {_GEO_CENTER} AS cursor_distance_meters,
-           {address_key_columns}
+           {address_key_columns}{office_page_cols}
       FROM {geo_source}
      WHERE ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}
      ORDER BY {npi_column} ASC,
-              a.address_key ASC,
+              a.{id_col} ASC,
               {geography} <-> {_GEO_CENTER} ASC,
-              {score_order}CASE a.type
+              {office_tie_order}{score_order}CASE a.type
                   WHEN 'primary' THEN 0
                   WHEN 'practice' THEN 1
                   WHEN 'site' THEN 2
@@ -836,6 +899,8 @@ def nearby_row_tiebreaker(address_table_sql: str, *, alias: str = "a") -> str:
 
 def nearby_batch_identities(
     batch_rows: Sequence[Any],
+    *,
+    use_office_identity: bool = False,
 ) -> tuple[set[tuple[int, str]], tuple[float, int, str] | None]:
     """Return page identities and the final native KNN cursor from one batch."""
 
@@ -846,16 +911,20 @@ def nearby_batch_identities(
         if row_mapping is None:
             continue
         npi_value = row_mapping.get("npi_code") or row_mapping.get("npi")
-        address_key_value = row_mapping.get("address_key")
+        key_value = (
+            row_mapping.get("_geo_office_key") or row_mapping.get("address_key")
+            if use_office_identity
+            else row_mapping.get("address_key")
+        )
         distance_value = row_mapping.get("cursor_distance_meters")
-        if npi_value is None or address_key_value is None:
+        if npi_value is None or key_value is None:
             continue
-        batch_identities.add((int(npi_value), str(address_key_value).lower()))
+        batch_identities.add((int(npi_value), str(key_value).lower()))
         if distance_value is not None:
             last_cursor = (
                 float(distance_value),
                 int(npi_value),
-                str(address_key_value),
+                str(key_value),
             )
     return batch_identities, last_cursor
 
@@ -1122,6 +1191,7 @@ def _native_cursor_page(nearby: NearbySqlQuery, cursor_clause: str, cursor_bound
     ):
         extra_src = nearby.search_extra_clause if on_search else nearby.extra_clause
         split = _split_provider_filters(extra_src, nearby.ilike_clause)
+    cursor_key_col = nearby_cursor_key_column(nearby.use_office_identity)
     if split is not None:
         a_extra, provider_predicates = split
         can_defer_primary = (
@@ -1138,12 +1208,12 @@ def _native_cursor_page(nearby: NearbySqlQuery, cursor_clause: str, cursor_bound
         primary_check = _primary_taxonomy_exists_sql(nearby, npi_expr="ordered.npi_code") if can_defer_primary else ""
         page_geo_cte = f"""page_geo AS MATERIALIZED (
     SELECT ordered.*,
-           ROW_NUMBER() OVER (ORDER BY ordered.cursor_distance_meters ASC, ordered.npi_code ASC, ordered.address_key ASC) AS _geo_page_position
+           ROW_NUMBER() OVER (ORDER BY ordered.cursor_distance_meters ASC, ordered.npi_code ASC, ordered.{cursor_key_col} ASC) AS _geo_page_position
       FROM (
           SELECT a.*
             FROM {_NATIVE_GEO_RELATION} AS a
            WHERE TRUE{cursor_clause}{edge_clause}
-           ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.address_key ASC
+           ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.{cursor_key_col} ASC
            OFFSET 0
       ) AS ordered
      WHERE {_provider_exists_sql("ordered.npi_code", provider_predicates)}{primary_check}
@@ -1153,15 +1223,15 @@ def _native_cursor_page(nearby: NearbySqlQuery, cursor_clause: str, cursor_bound
         eligible_cte = _native_eligible_geo_cte(nearby, cursor_bounded=cursor_bounded)
         page_geo_cte = f"""page_geo AS MATERIALIZED (
     SELECT a.*,
-           ROW_NUMBER() OVER (ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.address_key ASC) AS _geo_page_position
+           ROW_NUMBER() OVER (ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.{cursor_key_col} ASC) AS _geo_page_position
       FROM {_NATIVE_GEO_RELATION} AS a
      WHERE TRUE{cursor_clause}{edge_clause}
-     ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.address_key ASC
+     ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.{cursor_key_col} ASC
      LIMIT :limit
 )"""
     return f"""WITH {eligible_cte},
 {page_geo_cte},
-{_hydrated_geo_cte(None, nearby)}
+{_hydrated_geo_cte(None, nearby, use_office_public_distance=True)}
 SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
   FROM hydrated_geo
   LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
@@ -1332,11 +1402,12 @@ def _deferred_nearby_count_sql(
     plan_member_sql: str | None = None,
 ) -> str:
     """Count exact office identities with at most one provider and primary-taxonomy probe per NPI."""
+    id_col = nearby_identity_column(nearby)
     primary_check = _primary_taxonomy_exists_sql(nearby, npi_expr="nearby_npis.npi") if defer_primary else ""
     plan_check = f"nearby_npis.npi IN ({plan_member_sql})\n   AND " if plan_member_sql is not None else ""
     provider_check = _provider_exists_sql("nearby_npis.npi", provider_predicates)
     return f"""WITH nearby_npis AS MATERIALIZED (
-    SELECT a.npi, COUNT(DISTINCT a.address_key) AS office_count
+    SELECT a.npi, COUNT(DISTINCT a.{id_col}) AS office_count
       FROM {source_table_sql} AS a
      WHERE {predicates}
      GROUP BY a.npi
@@ -1439,7 +1510,10 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
                 defer_primary=can_defer_primary,
             )
     taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
-    total = PROJECTED_TOTAL_SQL if nearby.search_provider_facts else "COUNT(DISTINCT (a.npi, a.address_key))"
+    if nearby.use_office_identity:
+        total = nearby_projected_total_sql(nearby)
+    else:
+        total = PROJECTED_TOTAL_SQL if nearby.search_provider_facts else "COUNT(DISTINCT (a.npi, a.address_key))"
     unscoped = unscoped_name_scope(nearby)
     if unscoped is not None:
         return projected_unscoped_name_count_sql(
@@ -1565,18 +1639,21 @@ def _native_search_page(nearby: NearbySqlQuery) -> str:
             hydrated_geo_cte=_hydrated_geo_cte,
         )
     scope_prefix, npi_column, npi_join, predicates = _native_search_page_source(nearby, taxonomy_where, scope)
+    id_col = nearby_identity_column(nearby)
+    office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
+    office_page_cols = nearby_office_page_columns(nearby, alias="a")
     score_order = _nearby_effective_score_order_sql(nearby, alias="a")
     return f"""WITH {scope_prefix}page_geo AS MATERIALIZED (
     SELECT pg_rows.*,
            ROW_NUMBER() OVER () AS _geo_page_position
       FROM (
           SELECT {npi_column} AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
-                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters{office_page_cols}
             FROM {nearby.search_table_sql} AS a{npi_join}
            WHERE {predicates}
            ORDER BY a.geo <-> {_GEO_CENTER},
-                    a.npi, a.address_key,
-                    {score_order}CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END,
+                    a.npi, a.{id_col},
+                    {office_tie_order}{score_order}CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END,
                     a.location_key
            LIMIT :limit
       ) AS pg_rows
@@ -1589,7 +1666,7 @@ SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
  ORDER BY hydrated_geo._geo_page_position ASC, hydrated_geo.npi_code ASC, hydrated_geo.address_key ASC;"""
 
 
-def _anchor_ctes() -> str:
+def _anchor_ctes(_nearby: NearbySqlQuery | None = None) -> str:
     return (
         "cursor_anchor_rows AS MATERIALIZED (\n"
         "    SELECT *\n"
@@ -1608,10 +1685,13 @@ def _page_statement(
     has_anchor: bool,
     include_total: bool = True,
 ):
-    order_clause = _order_clause(import_context, "selected_geo")
-    page_order_clause = _order_clause(import_context, "page_rows")
+    key_col = nearby_cursor_key_column(nearby.use_office_identity)
+    order_clause = _order_clause(import_context, "selected_geo", key_column=key_col)
+    page_order_clause = _order_clause(import_context, "page_rows", key_column=key_col)
     anchor_join = "\n      CROSS JOIN cursor_anchor" if has_anchor else ""
-    keyset_clause = _keyset_clause(import_context, "selected_geo", "cursor_anchor") if has_anchor else ""
+    keyset_clause = (
+        _keyset_clause(import_context, "selected_geo", "cursor_anchor", key_column=key_col) if has_anchor else ""
+    )
     anchor_count = ", (SELECT COUNT(*) FROM cursor_anchor_rows) AS _geo_anchor_count" if has_anchor else ""
     geo_totals_sql = (
         f"SELECT COUNT(*) AS _geo_total{anchor_count} FROM selected_geo"
@@ -1631,7 +1711,7 @@ page_geo AS MATERIALIZED (
            LIMIT :{_PAGE_LIMIT_PARAMETER}
       ) AS page_rows
 ),
-{_hydrated_geo_cte(import_context, nearby)}
+{_hydrated_geo_cte(import_context, nearby, use_office_public_distance=True)}
 SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display, geo_totals.*
   FROM geo_totals
   LEFT JOIN hydrated_geo ON TRUE
@@ -1670,7 +1750,11 @@ def _hydrated_address_lateral_sql(nearby: NearbySqlQuery, address_key_join: str)
 
 
 def _hydrated_geo_cte(
-    import_context: ProviderImportQuery | None, nearby: NearbySqlQuery, *, include_position: bool = True
+    import_context: ProviderImportQuery | None,
+    nearby: NearbySqlQuery,
+    *,
+    include_position: bool = True,
+    use_office_public_distance: bool = False,
 ) -> str:
     """Hydrate winning page_geo rows with full address and provider fields."""
     address_key_join = "".join(
@@ -1692,31 +1776,39 @@ def _hydrated_geo_cte(
         if nearby.address_has_inferred_npi:
             ownership_parts.append("(a.npi IS NULL AND a.inferred_npi IS NOT NULL) AS _is_inferred_npi")
     ownership_columns = "".join(f",\n           {expr}" for expr in ownership_parts)
+    office_columns = nearby_hydrated_office_columns(nearby)
     position_column = ",\n           page_geo._geo_page_position" if include_position else ""
     address_lateral = _hydrated_address_lateral_sql(nearby, address_key_join)
+    distance_expr = (
+        "ROUND(CAST(page_geo._geo_public_distance_meters / 1609.34 AS NUMERIC), 2) AS distance"
+        if nearby.use_office_identity and use_office_public_distance
+        else (
+            "ROUND(\n"
+            "               CAST(\n"
+            "                   ST_Distance(\n"
+            "                       Geography(ST_MakePoint((a.long)::double precision, (a.lat)::double precision)),\n"
+            "                       Geography(ST_MakePoint(CAST(:in_long AS double precision), CAST(:in_lat AS double precision)))\n"
+            "                   ) / 1609.34 AS NUMERIC\n"
+            "               ),\n"
+            "               2\n"
+            "           ) AS distance"
+        )
+    )
     return f"""hydrated_geo AS MATERIALIZED (
     SELECT page_geo.npi_code,
-           ROUND(
-               CAST(
-                   ST_Distance(
-                       Geography(ST_MakePoint((a.long)::double precision, (a.lat)::double precision)),
-                       Geography(ST_MakePoint(CAST(:in_long AS double precision), CAST(:in_lat AS double precision)))
-                   ) / 1609.34 AS NUMERIC
-               ),
-               2
-           ) AS distance,
+           {distance_expr},
            page_geo.cursor_distance_meters,
-           a.*, d.*{ownership_columns}{import_columns}{position_column}
+           a.*, d.*{ownership_columns}{office_columns}{import_columns}{position_column}
       FROM page_geo
 {address_lateral}
       JOIN mrf.npi AS d ON d.npi = page_geo.npi_code
 )"""
 
 
-def _order_clause(import_context: ProviderImportQuery, alias: str) -> str:
+def _order_clause(import_context: ProviderImportQuery, alias: str, *, key_column: str = "address_key") -> str:
     order_terms = import_context.prepared.normalized_order_terms
     if not order_terms:
-        return f"{alias}.cursor_distance_meters ASC, {alias}.npi_code ASC, {alias}.address_key ASC"
+        return f"{alias}.cursor_distance_meters ASC, {alias}.npi_code ASC, {alias}.{key_column} ASC"
     terms = [f"({alias}._custom_import_entity_value IS NULL) ASC"]
     terms.extend(
         f"{alias}.sort_{ordinal} {term.direction.upper()} NULLS LAST" for ordinal, term in enumerate(order_terms)
@@ -1725,7 +1817,7 @@ def _order_clause(import_context: ProviderImportQuery, alias: str) -> str:
         (
             f"{alias}.cursor_distance_meters ASC",
             f"{alias}.npi_code ASC",
-            f"{alias}.address_key ASC",
+            f"{alias}.{key_column} ASC",
         )
     )
     return ", ".join(terms)
@@ -1735,13 +1827,15 @@ def _keyset_clause(
     import_context: ProviderImportQuery,
     candidate_alias: str,
     anchor_alias: str,
+    *,
+    key_column: str = "address_key",
 ) -> str:
     order_terms = import_context.prepared.normalized_order_terms
     if not order_terms:
         order_components = [
             (f"{candidate_alias}.cursor_distance_meters", f"{anchor_alias}.cursor_distance_meters", "asc", False),
             (f"{candidate_alias}.npi_code", f"{anchor_alias}.npi_code", "asc", False),
-            (f"{candidate_alias}.address_key", f"{anchor_alias}.address_key", "asc", False),
+            (f"{candidate_alias}.{key_column}", f"{anchor_alias}.{key_column}", "asc", False),
         ]
     else:
         order_components = [
@@ -1762,7 +1856,7 @@ def _keyset_clause(
             ),
             (f"{candidate_alias}.cursor_distance_meters", f"{anchor_alias}.cursor_distance_meters", "asc", False),
             (f"{candidate_alias}.npi_code", f"{anchor_alias}.npi_code", "asc", False),
-            (f"{candidate_alias}.address_key", f"{anchor_alias}.address_key", "asc", False),
+            (f"{candidate_alias}.{key_column}", f"{anchor_alias}.{key_column}", "asc", False),
         ]
     prefixes: list[str] = []
     later_clauses: list[str] = []

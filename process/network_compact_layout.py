@@ -125,6 +125,11 @@ class CompactNetworkLayout:
         return bool(self.geo_search is not None and getattr(self, "_geo_search_has_source_count", False))
 
     @property
+    def has_geo_search_office_key(self) -> bool:
+        """Report whether the bound network_geo_search table exposes office_key collapse columns."""
+        return bool(self.geo_search is not None and getattr(self, "_geo_search_has_office_key", False))
+
+    @property
     def city_search(self):
         """Use the location columns only when the candidate published them."""
         return self.geo_search if getattr(self, "_city_search", False) else None
@@ -260,6 +265,7 @@ def replace_compact_layout_base(layout, base):
         "_geo_search_has_zip5_valid",
         "_geo_search_has_provider_facts",
         "_geo_search_has_source_count",
+        "_geo_search_has_office_key",
         "_city_search",
         "_network_search",
         "_network_stats_schema",
@@ -294,6 +300,11 @@ def bind_compact_geo_search_candidate(layout, candidate, *, geo_search_npi_curre
             validation = json.loads(validation)
         object.__setattr__(bound, "_city_search", validation["serving_readiness"].get("city_search") is True)
         object.__setattr__(bound, "_network_search", validation["serving_readiness"].get("network_search") is True)
+        object.__setattr__(
+            bound,
+            "_geo_search_has_office_key",
+            validation["serving_readiness"].get("geo_search_office_key") is True,
+        )
         object.__setattr__(
             bound,
             "_geo_search_has_address_scores",
