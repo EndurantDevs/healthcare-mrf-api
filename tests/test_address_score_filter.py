@@ -9,6 +9,7 @@ from sanic.request.parameters import RequestParameters
 from sqlalchemy import Column, MetaData, SmallInteger, String, Table
 
 from api.address_score_filter import (
+    ADDRESS_SCORE_FALLBACK_HEADER,
     ADDRESS_SCORE_FILTER_CONTRACT,
     ADDRESS_SCORE_FILTER_HEADER,
     DEFAULT_HYBRID_FALLBACK_SCORE,
@@ -16,14 +17,17 @@ from api.address_score_filter import (
     acknowledge_address_score_filter,
     address_score_filter,
     address_score_filter_sql,
+    apply_score_fallback_meta,
     default_hybrid_fallback_score,
     default_min_address_score,
     filter_address_score_list,
     filter_address_score_rows,
+    filter_address_score_with_meta,
     is_strict_address_score,
     network_geo_score_filter_sql,
     parse_min_address_score,
     parse_min_address_score_with_flag,
+    with_score_fallback_header,
 )
 from api.provider_geo_search import ProviderGeoSearch, nearby_search_fields, provider_geo_search_sql
 from api.provider_geo_sql import NearbySqlQuery
@@ -377,3 +381,232 @@ def test_provider_batch_filter_preserves_second_pass_members():
     filtered = _filter_batch_address_state(state, RequestParameters({"min_address_score": ["80"]}))
     assert filtered.address_members == frozenset({1003000001, 1003000002})
     assert filtered.addresses[1003000002] == []
+
+
+def test_filter_address_score_with_meta_reports_fallback_and_headers():
+    mid_items = [{"first_line": "MID", "address_score": 32}, {"first_line": "LOW", "address_score": 12}]
+    high_items = [{"first_line": "HIGH", "address_score": 88}, {"first_line": "MID", "address_score": 32}]
+    below_floor_items = [{"first_line": "LOW", "address_score": 12}]
+    unscored_items = [{"first_line": "UNSCORED"}]
+
+    mid_outcome = filter_address_score_with_meta(mid_items, 45, explicit=False)
+    assert mid_outcome.fallback_applied is True
+    assert mid_outcome.effective_min_address_score == 20
+    assert [entry["first_line"] for entry in mid_outcome.addresses] == ["MID"]
+
+    high_outcome = filter_address_score_with_meta(high_items, 45, explicit=False)
+    assert high_outcome.fallback_applied is False
+    assert high_outcome.effective_min_address_score == 45
+    assert [entry["first_line"] for entry in high_outcome.addresses] == ["HIGH"]
+
+    for candidate_items, kwargs_by_name, expected_min in (
+        (below_floor_items, {"explicit": False}, 45),
+        (mid_items, {"explicit": True}, 45),
+        (mid_items, {"explicit": False, "strict": True}, 45),
+        (unscored_items, {"explicit": False}, 45),
+        (mid_items, {"explicit": True}, 0),
+    ):
+        outcome = filter_address_score_with_meta(candidate_items, expected_min, **kwargs_by_name)
+        assert outcome.fallback_applied is False
+        assert outcome.effective_min_address_score == expected_min
+
+    floors_by_npi: dict[int, int] = {}
+    filtered_by_npi = filter_address_score_rows(
+        {1004000001: mid_items, 1004000002: high_items, 1004000003: below_floor_items},
+        45,
+        explicit=False,
+        fallback_floors_by_npi=floors_by_npi,
+    )
+    assert floors_by_npi == {1004000001: 20}
+    assert len(filtered_by_npi[1004000001]) == 1
+
+    provider_by_field: dict[str, object] = {"npi": 1004000001}
+    apply_score_fallback_meta(provider_by_field, None)
+    assert "address_score_fallback_applied" not in provider_by_field
+    apply_score_fallback_meta(provider_by_field, 20)
+    assert provider_by_field["address_score_fallback_applied"] is True
+    assert provider_by_field["effective_min_address_score"] == 20
+
+    assert with_score_fallback_header(None, is_fallback_applied=False) is None
+    assert with_score_fallback_header(None, is_fallback_applied=True) == {ADDRESS_SCORE_FALLBACK_HEADER: "true"}
+    assert with_score_fallback_header({"Cache-Control": "private, no-store"}, is_fallback_applied=True) == {
+        "Cache-Control": "private, no-store",
+        ADDRESS_SCORE_FALLBACK_HEADER: "true",
+    }
+
+
+def _patch_detail_fallback_deps(monkeypatch, npi_module, candidates_by_npi):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    @asynccontextmanager
+    async def _fake_snapshot(*_args, **_kwargs):
+        yield None
+
+    async def _fetch_candidates(provider_npi, **_kwargs):
+        return [dict(addr) for addr in candidates_by_npi.get(int(provider_npi), ())]
+
+    async def _hydrate(_provider_npi, selected, **_kwargs):
+        return [dict(addr) for addr in selected]
+
+    monkeypatch.setattr(npi_module, "provider_profile_read_snapshot", _fake_snapshot)
+    monkeypatch.setattr(npi_module, "provider_read_savepoint", _fake_snapshot)
+    monkeypatch.setattr(npi_module, "_named_directory_editions", AsyncMock(return_value={}))
+    monkeypatch.setattr(npi_module, "_fetch_provider_directory_profile_map", AsyncMock(return_value={}))
+    monkeypatch.setattr(npi_module, "_fetch_provider_directory_address_overlay", AsyncMock(return_value=[]))
+    monkeypatch.setattr(npi_module, "_fetch_provider_directory_address_overlay_map", AsyncMock(return_value={}))
+    monkeypatch.setattr(npi_module, "_build_npi_details", AsyncMock(side_effect=lambda *_a, **_kw: {"npi": 1004000011}))
+    monkeypatch.setattr(npi_module, "_fetch_npi_location_candidates", _fetch_candidates)
+    monkeypatch.setattr(npi_module, "_apply_location_statuses", AsyncMock())
+    monkeypatch.setattr(npi_module, "_hydrate_selected_provider_locations", _hydrate)
+    monkeypatch.setattr(npi_module, "_fetch_other_names", AsyncMock(return_value=[]))
+    monkeypatch.setattr(npi_module, "_fetch_provider_enrichment_summary_detail", AsyncMock(return_value=None))
+
+
+@pytest.mark.asyncio
+async def test_npi_detail_fallback_meta_and_cache_header(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from api.endpoint import npi as npi_module
+
+    mid_addr_by_field = {
+        "first_line": "200 Oak Ave",
+        "city_name": "Austin",
+        "state_code": "TX",
+        "postal_code": "78701",
+        "address_precision": "street",
+        "address_key": "00000000-0000-0000-0000-000000000001",
+        "confidence_score": 32,
+    }
+    high_addr_by_field = {**mid_addr_by_field, "first_line": "100 Main St", "confidence_score": 88}
+    _patch_detail_fallback_deps(monkeypatch, npi_module, {1004000011: [mid_addr_by_field]})
+    monkeypatch.setattr(npi_module, "_NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS", 60)
+    monkeypatch.setattr(npi_module, "_NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS", 16)
+    npi_module._NPI_DETAIL_RESPONSE_CACHE.clear()
+    npi_module._NPI_DETAIL_RESPONSE_CACHE_MERGED.clear()
+
+    req = SimpleNamespace(
+        args=RequestParameters({"sync_geocode": ["0"], "lookup_stored_geocode": ["0"]}),
+        app=SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
+        ctx=SimpleNamespace(),
+    )
+    fresh_resp = await npi_module.read_npi_detail(req, 1004000011)
+    fresh_body = json.loads(fresh_resp.body)
+    assert fresh_body["address_score_fallback_applied"] is True
+    assert fresh_body["effective_min_address_score"] == 20
+    assert fresh_resp.headers[ADDRESS_SCORE_FALLBACK_HEADER] == "true"
+
+    cached_resp = await npi_module.read_npi_detail(req, 1004000011)
+    assert cached_resp.headers[ADDRESS_SCORE_FALLBACK_HEADER] == "true"
+    assert json.loads(cached_resp.body)["address_score_fallback_applied"] is True
+
+    strict_req = SimpleNamespace(
+        args=RequestParameters({"sync_geocode": ["0"], "lookup_stored_geocode": ["0"], "strict_address_score": ["1"]}),
+        app=SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
+        ctx=SimpleNamespace(),
+    )
+    strict_resp = await npi_module.read_npi_detail(strict_req, 1004000011)
+    strict_body = json.loads(strict_resp.body)
+    assert strict_body["address_list"] == []
+    assert "address_score_fallback_applied" not in strict_body
+    assert ADDRESS_SCORE_FALLBACK_HEADER not in strict_resp.headers
+
+    _patch_detail_fallback_deps(monkeypatch, npi_module, {1004000011: [high_addr_by_field, mid_addr_by_field]})
+    npi_module._NPI_DETAIL_RESPONSE_CACHE.clear()
+    normal_resp = await npi_module.read_npi_detail(req, 1004000011)
+    normal_body = json.loads(normal_resp.body)
+    assert "address_score_fallback_applied" not in normal_body
+    assert ADDRESS_SCORE_FALLBACK_HEADER not in normal_resp.headers
+
+
+def _patch_batch_fallback_deps(monkeypatch, npi_module, batch_module, candidates_by_npi):
+    from unittest.mock import AsyncMock
+
+    async def _fetch_map(npis, **_kwargs):
+        return {identity: [dict(addr) for addr in candidates_by_npi.get(identity, ())] for identity in npis}
+
+    async def _hydrate_map(npis, ranked_by_npi, **_kwargs):
+        return {identity: [dict(addr) for addr in ranked_by_npi.get(identity, ())] for identity in npis}
+
+    monkeypatch.setattr(
+        npi_module,
+        "_build_npi_identity_details_map",
+        AsyncMock(side_effect=lambda npis, **_kw: {n: {"npi": n} for n in npis}),
+    )
+    monkeypatch.setattr(npi_module, "_fetch_npi_location_candidates_map", _fetch_map)
+    monkeypatch.setattr(npi_module, "_fetch_provider_directory_address_overlay_map", AsyncMock(return_value={}))
+    monkeypatch.setattr(npi_module, "_apply_location_statuses", AsyncMock())
+    monkeypatch.setattr(npi_module, "_hydrate_npi_batch_addresses", _hydrate_map)
+    monkeypatch.setattr(npi_module, "_fetch_other_names_map", AsyncMock(return_value={}))
+    monkeypatch.setattr(npi_module, "_fetch_provider_enrichment_summary_map", AsyncMock(return_value={}))
+    monkeypatch.setattr(batch_module, "_project_batch_provider_metadata", AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_batch_endpoint_surfaces_fallback_meta_and_header(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from api import provider_batch as batch_module
+    from api.endpoint import npi as npi_module
+
+    base_addr_by_field = {
+        "city_name": "Austin",
+        "state_code": "TX",
+        "postal_code": "78701",
+        "address_precision": "street",
+    }
+    candidates_by_npi = {
+        1004000021: [
+            {
+                **base_addr_by_field,
+                "first_line": "300 Pine St",
+                "address_key": "00000000-0000-0000-0000-000000000021",
+                "confidence_score": 30,
+            }
+        ],
+        1004000022: [
+            {
+                **base_addr_by_field,
+                "first_line": "400 Cedar St",
+                "address_key": "00000000-0000-0000-0000-000000000022",
+                "confidence_score": 85,
+            }
+        ],
+    }
+    _patch_batch_fallback_deps(monkeypatch, npi_module, batch_module, candidates_by_npi)
+
+    mixed_req = SimpleNamespace(json={"npis": [1004000021, 1004000022]}, args=RequestParameters(), headers={})
+    mixed_resp = await batch_module.serve_native_batch.__wrapped__(mixed_req)
+    mixed_body = json.loads(mixed_resp.body)
+    by_npi = {entry["npi"]: entry["provider"] for entry in mixed_body["items"]}
+    assert by_npi[1004000021]["address_score_fallback_applied"] is True
+    assert by_npi[1004000021]["effective_min_address_score"] == 20
+    assert "address_score_fallback_applied" not in by_npi[1004000022]
+    assert mixed_resp.headers[ADDRESS_SCORE_FALLBACK_HEADER] == "true"
+
+    normal_req = SimpleNamespace(json={"npis": [1004000022]}, args=RequestParameters(), headers={})
+    normal_resp = await batch_module.serve_native_batch.__wrapped__(normal_req)
+    assert ADDRESS_SCORE_FALLBACK_HEADER not in normal_resp.headers
+
+
+def test_filter_batch_address_state_tracks_and_clears_fallback_floors():
+    from api.provider_batch import _filter_batch_address_state, _NativeBatchState
+
+    fallback_addr_by_field = {
+        "first_line": "10 Main St",
+        "address_score": 30,
+        "address_key": "00000000-0000-0000-0000-000000000031",
+    }
+    state = _NativeBatchState(
+        details={1004000031: {}},
+        addresses={1004000031: [fallback_addr_by_field]},
+    )
+    kept = _filter_batch_address_state(state, RequestParameters({}))
+    assert kept.score_fallback_floors == {1004000031: 20}
+    cleared = _filter_batch_address_state(
+        kept,
+        RequestParameters({"address_key": ["00000000-0000-0000-0000-000000000099"]}),
+    )
+    assert cleared.score_fallback_floors == {}

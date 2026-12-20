@@ -37,7 +37,8 @@ from api import provider_detail_network_metadata
 from api.address_score_filter import (
     address_score_filter,
     address_score_filter_sql,
-    filter_address_score_list,
+    apply_detail_score_filter,
+    apply_score_fallback_meta,
     is_strict_address_score,
     parse_min_address_score_with_flag,
 )
@@ -11856,8 +11857,9 @@ async def read_npi_detail(request, npi, *, native_args=None):
         addresses = _rank_provider_locations(_dedupe_addresses_by_key(addresses))
         pre_score_addresses = addresses
         had_pre_score_addresses = bool(addresses)
-        if min_score:
-            addresses = filter_address_score_list(addresses, min_score, explicit=score_explicit, strict=is_strict_score)
+        addresses, score_fallback_floor = apply_detail_score_filter(
+            addresses, min_score, explicit=score_explicit, strict=is_strict_score
+        )
         if (
             address_grouping == ADDRESS_GROUPING_FLAT
             and address_key is None
@@ -12081,20 +12083,18 @@ async def read_npi_detail(request, npi, *, native_args=None):
 
     if minimum:
         provider_detail_by_field = _without_uncounted_postal_addresses(provider_detail_by_field)
+    apply_score_fallback_meta(provider_detail_by_field, score_fallback_floor)
     _redact_internal_address_fields(provider_detail_by_field, derive_scores=False)
-    response_body = json.dumps(
-        provider_detail_by_field,
-        default=str,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    response_body = json.dumps(provider_detail_by_field, default=str, separators=(",", ":")).encode("utf-8")
     if is_response_cache_enabled and _is_npi_detail_response_cacheable(
         provider_detail_by_field,
         force_address_update=should_force_address_update,
         sync_geocode=should_sync_geocode,
     ):
         _npi_detail_response_cache_set(cache_key, response_body, page_merged_keys)
-    response_headers = {"Cache-Control": "private, no-store"} if plan_release_id is not None else None
-    return response.raw(response_body, content_type="application/json", headers=response_headers)
+    return plan_member_read.detail_cache_hit_response(
+        response_body, plan_release_id, is_fallback_applied=bool(score_fallback_floor)
+    )
 
 
 NPI_LOCATION_CANDIDATE_COLUMNS = (
