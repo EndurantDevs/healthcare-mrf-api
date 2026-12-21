@@ -552,23 +552,24 @@ async def verify_sql_settings(database) -> None:
         raise RuntimeError("entity-address admitted executing-session settings changed")
 
 
-async def tuned_status(statement: str, **params) -> int | None:
+async def tuned_status(statement: str, *, statement_settings: tuple = (), **params) -> int | None:
     """Reuse native statement execution under the shared admitted worker bound."""
     async with _worker_slot():
         await check_owned_storage()
-        return await _execute_tuned_status(statement, **params)
+        return await _execute_tuned_status(statement, statement_settings=statement_settings, **params)
 
 
-async def _execute_tuned_status(statement, **params):
+async def _execute_tuned_status(statement, *, statement_settings=(), **params):
     """Preserve legacy savepoint tuning and verify admitted settings before executing SQL."""
     native, database = _native(), _native().db
+    settings = list({**dict(native._entity_address_sql_settings()), **dict(statement_settings)}.items())
     scope = _ADMISSION.get()
     if scope is not None and scope.source_preparation is not None:
         async with source_preparation.preparation_transaction(database, scope):
             await _apply_owned_temp_entry(database, True)
             async with native.entity_address_tuned_transaction(
                 database,
-                native._entity_address_sql_settings(),
+                settings,
                 native._sql_literal,
                 native.logger,
                 **_admitted_temp_options(),
@@ -576,7 +577,6 @@ async def _execute_tuned_status(statement, **params):
                 await verify_sql_settings(database)
                 await lock_owned_relations(database)
                 return native._coerce_rowcount(await database.status(statement, **params))
-    settings = native._entity_address_sql_settings()
     transaction_binding = getattr(database, "_transaction_binding", None)
     if callable(transaction_binding) and transaction_binding() is not None:
         async with native.entity_address_tuned_transaction(

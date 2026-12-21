@@ -10,6 +10,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from db.plan_release_storage import storage_identifier, storage_relation
@@ -1243,6 +1244,11 @@ async def _run_corroboration_shard_batches(
             await apply_shard(remainder)
 
 
+# The planner has no statistics for the scorer's CTEs, expects one row and nests loops over them. Dozens of its
+# sorts and hashes hold work_mem at once in every concurrent shard, so more only costs memory.
+_SHARD_STATEMENT_SETTINGS = (("enable_nestloop", "off"), ("work_mem", "16MB"))
+
+
 async def _apply_corroboration_shards(
     request: PayerCorroborationRequest,
     callbacks: PayerCorroborationCallbacks,
@@ -1283,6 +1289,7 @@ async def _apply_corroboration_shards(
             total=runtime.shards,
             message=f"applying payer corroboration shard {remainder + 1}/{runtime.shards}",
             emit_start=True,
+            execute=partial(preparation_admission.tuned_status, statement_settings=_SHARD_STATEMENT_SETTINGS),
         )
 
     # The stage table has autovacuum off; without statistics a small refresh plans each shard for one row.

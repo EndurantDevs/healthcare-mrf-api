@@ -19,6 +19,7 @@ import pytest
 from process import address_corroboration_phase as corr_phase
 from process import address_corroboration_rust_runner as rust_runner
 from process import address_corroboration_scoring as scoring
+from process import address_corroboration_v8_sql as v8_sql
 from process import address_corroboration_v10 as v10
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_native_publication as native_pub
@@ -1037,6 +1038,104 @@ async def test_v10_sql_execution_explain_and_loo_postgres(monkeypatch):
         await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         await pg_conn.close()
         await writer.disconnect()
+
+
+_CLONED_OFFICE_COLUMNS = (
+    "entity_type, entity_subtype, first_line, zip5, address_key, type, address_source_mask, date_added, "
+    "state_code, lat, long, address_precision"
+)
+
+
+async def _repeat_partial_providers(pg_conn, schema: str, copies: int) -> None:
+    """Repeat every affected provider with its offices, payer rows and registry dates under new NPIs."""
+    step, clones = 100_000, f"generate_series(1, {copies - 1}) AS n"
+    await pg_conn.execute(f"""
+        INSERT INTO {schema}.offices_partial (location_key, npi, {_CLONED_OFFICE_COLUMNS})
+        SELECT location_key || '-' || n, npi + n * {step}, {_CLONED_OFFICE_COLUMNS}
+          FROM {schema}.offices_partial, {clones} WHERE location_key LIKE 's90%';
+        INSERT INTO {schema}.provider_directory_address_overlay (npi, first_line, postal_code, source_id, address_key)
+        SELECT npi + n * {step}, first_line, postal_code, source_id, address_key
+          FROM {schema}.provider_directory_address_overlay, {clones} WHERE npi BETWEEN 9001 AND 9015;
+        INSERT INTO {schema}.mrf_address_evidence (npi, first_line, postal_code, issuer_id, issuer_name, address_key)
+        SELECT npi + n * {step}, first_line, postal_code, issuer_id, issuer_name, address_key
+          FROM {schema}.mrf_address_evidence, {clones} WHERE npi BETWEEN 9001 AND 9015;
+        INSERT INTO {schema}.npi
+        SELECT npi + n * {step}, last_update_date, certification_date
+          FROM {schema}.npi, {clones} WHERE npi BETWEEN 9001 AND 9015;
+        INSERT INTO {schema}.affected_npis SELECT entity_npi + n * {step} FROM {schema}.affected_npis, {clones};
+    """)
+
+
+@pytest.mark.asyncio
+async def test_partial_scoring_stays_fast_with_many_providers_postgres(monkeypatch):
+    """Nested loops over the scorer's CTEs take minutes for a few thousand offices; each shard needs seconds."""
+    dsn, schema = _dsn(), f"v10_scale_{uuid4().hex[:10]}"
+    writer = database_for_dsn(dsn)
+    native = importlib.import_module("process.entity_address_unified")
+    monkeypatch.setattr(native, "db", writer)
+    monkeypatch.setattr(rust_runner, "_semantic_reference_date", lambda _ref=None: _PINNED_AS_OF)
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "0")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "1")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STATEMENT_TIMEOUT", "45s")
+    copies = 25
+    pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await _seed_v10_parity_schema(pg_conn, schema)
+        await _repeat_partial_providers(pg_conn, schema, copies)
+        async with writer.transaction():
+            nestloop_before = await writer.scalar("SELECT current_setting('enable_nestloop')")
+            await rust_runner.publish_source_stats(writer, schema, _synthetic_v10_calibrated_entries())
+            await native._run_payer_corroboration_phase(
+                schema,
+                "offices_partial",
+                context={},
+                affected_group_table="affected_npis",
+                available={"provider_directory_address_overlay": True, "provider_directory_source": True, "npi": True},
+                is_address_canon_available=False,
+                run_id=None,
+            )
+            assert await writer.scalar("SELECT current_setting('enable_nestloop')") == nestloop_before
+        uneven = await pg_conn.fetch(f"""
+            SELECT split_part(location_key, '-', 1) || '-' || split_part(location_key, '-', 2) AS office,
+                   count(*) AS offices, count(DISTINCT (confidence_score, payer_positive_logits)) AS outcomes
+              FROM {schema}.offices_partial WHERE location_key LIKE 's90%'
+             GROUP BY 1 HAVING count(*) <> {copies} OR count(DISTINCT (confidence_score, payer_positive_logits)) <> 1
+        """)
+        assert uneven == []
+    finally:
+        await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await pg_conn.close()
+        await writer.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_stage_rows_reuse_compiled_address_patterns_postgres():
+    """Building keys and unit parsing overflow the session's pattern cache together: ten times slower than apart."""
+    schema, offices = f"v10_keys_{uuid4().hex[:10]}", 8000
+    pg_conn = await asyncpg.connect(_dsn().replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await _create_v10_schema_tables(pg_conn, schema)
+        await pg_conn.execute(f"""
+            INSERT INTO {schema}.offices (location_key, npi, entity_type, first_line, zip5, type, address_precision)
+            SELECT n::text, n, 'npi', format(shapes[n % 4 + 1], n, n % 400 + 1), '10001', 'practice', 'street'
+              FROM generate_series(1, {offices}) AS n, (SELECT ARRAY[
+                   '%s N MAIN ST STE %s', '%s W 12TH AVE # %s', '%s STATE HIGHWAY 9 BLDG %s', '%s-10 QUEENS BLVD FL %s'
+              ] AS shapes) AS s;
+            ANALYZE {schema}.offices;
+            SET max_parallel_workers_per_gather = 0;  -- the scorer's UPDATE never runs in parallel
+            SET statement_timeout = '10s';
+        """)
+        stage_rows_sql = v8_sql.stage_rows_cte_sql(
+            schema, "offices", "true", ("", "computed.building_key"), has_entity_subtype_column=True
+        )
+        counts = await pg_conn.fetchrow(
+            stage_rows_sql.rstrip().removesuffix(",")
+            + " SELECT count(*), count(DISTINCT base_building_key) FROM stage_rows_raw"
+        )
+        assert tuple(counts) == (offices, offices)
+    finally:
+        await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await pg_conn.close()
 
 
 async def _run_v10_tri_engine_phases(monkeypatch, native, writer, schema: str) -> None:

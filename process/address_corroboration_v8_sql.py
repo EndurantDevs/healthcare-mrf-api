@@ -179,14 +179,20 @@ def _fanout_mult_sql(n_locs_expr: str) -> str:
     )
 
 
-def _stage_rows_joins_and_exprs(
-    db_schema: str,
+def _stage_rows_keyed_cte_sql(
+    stage_relation: str,
+    row_predicate: str,
     *,
+    has_entity_subtype_column: bool,
     has_second_line_column: bool,
-) -> tuple[str, str, str, str, str, str]:
-    second_line_expr = "t.second_line" if has_second_line_column else "NULL::text"
+) -> str:
+    """Build every building key before ``stage_rows_raw`` starts parsing units.
+
+    A session caches 32 compiled patterns. Building keys and unit parsing fit separately but not together, so
+    without the sort both run, and recompile their patterns, for each row.
+    """
     bldg_joins: list[str] = []
-    stage_bldg_expr, stage_compat_expr = building_key_and_compat_sql(
+    bldg_expr, compat_expr = building_key_and_compat_sql(
         "t.first_line",
         "COALESCE(NULLIF(t.zip5, ''), t.postal_code)",
         "COALESCE(t.premise_key, t.address_key)",
@@ -194,19 +200,21 @@ def _stage_rows_joins_and_exprs(
         lateral_joins=bldg_joins,
         alias_prefix="stgbk",
     )
-    canon_lateral, unit_norm_expr, is_mailbox_expr = v9.stage_canon_lateral_sql(
-        db_schema,
-        "t.first_line",
-        second_line_expr,
+    optional_columns = (", t.entity_subtype" if has_entity_subtype_column else "") + (
+        ", t.second_line" if has_second_line_column else ""
     )
-    return (
-        "\n          ".join(bldg_joins),
-        stage_bldg_expr,
-        stage_compat_expr,
-        canon_lateral,
-        unit_norm_expr,
-        is_mailbox_expr,
-    )
+    bldg_joins_sql = "\n          ".join(bldg_joins)
+    return f"""
+    WITH stage_rows_keyed AS MATERIALIZED (
+        SELECT t.location_key, t.npi, t.inferred_npi, t.first_line, t.type, t.address_precision, t.address_key,
+               t.address_source_mask, t.date_added, t.state_code, t.state_name, t.lat, t.long{optional_columns},
+               computed.building_key, computed.compat_sig
+          FROM {stage_relation} AS t
+          {bldg_joins_sql}
+          CROSS JOIN LATERAL (SELECT {bldg_expr} AS building_key, {compat_expr} AS compat_sig) AS computed
+         WHERE {row_predicate}
+         ORDER BY computed.building_key
+    ),"""
 
 
 def stage_rows_cte_sql(
@@ -221,11 +229,14 @@ def stage_rows_cte_sql(
     """Build the V9 ``stage_rows_raw`` CTE with V4 building keys, compat_sig, and unit_norm."""
     entity_npi = "COALESCE(t.npi, t.inferred_npi)"
     alias_join, alias_key = alias_clause
-    bldg_joins_sql, stage_bldg_expr, stage_compat_expr, canon_lateral, unit_norm_expr, is_mailbox_expr = (
-        _stage_rows_joins_and_exprs(
-            db_schema,
-            has_second_line_column=has_second_line_column,
-        )
+    keyed_cte_sql = _stage_rows_keyed_cte_sql(
+        f"{db_schema}.{stage_table}",
+        f"t.entity_type = 'npi' AND {entity_npi} IS NOT NULL AND {shard_predicate}",
+        has_entity_subtype_column=has_entity_subtype_column,
+        has_second_line_column=has_second_line_column,
+    )
+    canon_lateral, unit_norm_expr, is_mailbox_expr = v9.stage_canon_lateral_sql(
+        db_schema, "t.first_line", "t.second_line" if has_second_line_column else "NULL::text"
     )
     is_mail_expr = f"(COALESCE(LOWER(t.type), '') = 'mail' OR ({is_mailbox_expr}))"
     compat_after_alias = alias_compat_sig_sql("computed.compat_sig", "computed.building_key", alias_key)
@@ -235,8 +246,8 @@ def stage_rows_cte_sql(
         if has_entity_subtype_column
         else "false"
     )
-    return f"""
-    WITH stage_rows_raw AS MATERIALIZED (
+    return f"""{keyed_cte_sql}
+    stage_rows_raw AS MATERIALIZED (
         SELECT
             t.location_key,
             {entity_npi}::bigint AS npi,
@@ -248,14 +259,11 @@ def stage_rows_cte_sql(
             (LOWER(COALESCE(t.address_precision, '')) NOT IN ('unknown', 'city_zip')) AS is_street_precision,
             {org_expr} AS is_org, t.type, t.address_source_mask, t.date_added,
             {state_expr}::varchar(2) AS norm_state, t.lat::double precision AS lat, t.long::double precision AS lon
-          FROM {db_schema}.{stage_table} AS t
-          {bldg_joins_sql}
-          CROSS JOIN LATERAL (SELECT {stage_bldg_expr} AS building_key, {stage_compat_expr} AS compat_sig) AS computed
+          FROM stage_rows_keyed AS t
+          CROSS JOIN LATERAL (SELECT t.building_key, t.compat_sig) AS computed
           {canon_lateral}
           {alias_join}
-         WHERE t.entity_type = 'npi' AND {entity_npi} IS NOT NULL
-           AND (computed.building_key IS NOT NULL OR LOWER(COALESCE(t.type, '')) = 'mail' OR ({is_mailbox_expr}))
-           AND {shard_predicate}
+         WHERE computed.building_key IS NOT NULL OR LOWER(COALESCE(t.type, '')) = 'mail' OR ({is_mailbox_expr})
     ),"""
 
 
