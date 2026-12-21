@@ -82,6 +82,7 @@ from process.cms_star_ratings import process_data as process_cms_star_ratings_da
 from process.cms_star_ratings import shutdown as cms_star_ratings_shutdown
 from process.cms_star_ratings import startup as cms_star_ratings_startup
 from process.code_sets import main as initiate_code_sets
+from process.connecticut_profile import connecticut_dcp_profile
 from process.control_lifecycle import (
     _flush_terminal_status_events,
     mark_control_run,
@@ -225,6 +226,7 @@ from process.serialization import deserialize_job, serialize_job
 from process.tennessee_profile import tennessee_tdh_profile
 from process.terminology_synonyms import main as initiate_terminology_synonyms
 from process.texas_profile import texas_tmb_profile
+from process.washington_profile import washington_doh_profile
 
 control_single_job_start = arq_func(_control_single_job_start, max_tries=1)
 
@@ -864,6 +866,30 @@ class TexasTMBProfile:
     max_jobs = 1
     queue_read_limit = 1
     queue_name = "arq:TexasTMBProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class WashingtonDOHProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:WashingtonDOHProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class ConnecticutDCPProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:ConnecticutDCPProfile"
     job_timeout = 24 * 60 * 60
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
@@ -2300,6 +2326,8 @@ process_group.add_command(rhode_island_doh_profile, name="rhode-island-doh-profi
 process_group.add_command(new_york_nypp_profile, name="new-york-nypp-profile")
 process_group.add_command(illinois_idfpr_profile, name="illinois-idfpr-profile")
 process_group.add_command(texas_tmb_profile, name="texas-tmb-profile")
+process_group.add_command(washington_doh_profile, name="washington-doh-profile")
+process_group.add_command(connecticut_dcp_profile, name="connecticut-dcp-profile")
 process_group.add_command(places_zcta, name="places-zcta")
 process_group.add_command(provider_enrichment, name="provider-enrichment")
 process_group.add_command(lodes, name="lodes")

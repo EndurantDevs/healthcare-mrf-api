@@ -63,7 +63,7 @@ def _artifact_row(run, artifact_id):
 
 def seed_fact_descriptor(importer):
     """Return the synthetic seed (category, fact_type, display) for one state-profile importer."""
-    if archive.SOURCES[importer][0] == "texas-tmb":
+    if archive.SOURCES[importer][0] in {"texas-tmb", "washington-doh", "connecticut-dcp"}:
         return ("licenses", "state_licensure_record", "Synthetic license")
     return ("education", "education_history", "Synthetic school")
 
@@ -191,6 +191,8 @@ _RETAINED_CATEGORIES_BY_JURISDICTION = {
     "NY": ["education", "training", "certifications"],
     "IL": ["education", "training", "certifications", "privileges", "languages", "licenses"],
     "TX": ["licenses", "locations", "regulatory_actions"],
+    "WA": ["licenses", "regulatory_actions"],
+    "CT": ["licenses", "locations", "regulatory_actions"],
 }
 _RETAINED_AGENCY_BY_JURISDICTION = {
     "MA": "Massachusetts Board of Registration in Medicine",
@@ -200,6 +202,8 @@ _RETAINED_AGENCY_BY_JURISDICTION = {
     "NY": "New York State Department of Health",
     "IL": "Illinois Department of Financial and Professional Regulation",
     "TX": "Texas Medical Board",
+    "WA": "Washington State Department of Health",
+    "CT": "Connecticut Department of Public Health",
 }
 _RETAINED_COVERAGE_BY_JURISDICTION = {
     "TN": "regular_md_do_all_ranks_statuses_locations",
@@ -207,6 +211,8 @@ _RETAINED_COVERAGE_BY_JURISDICTION = {
     "NY": "supported_nppes_derived_ny_physician_license_roots",
     "IL": "active_illinois_036_physicians_and_surgeons",
     "TX": "active_texas_physicians_and_pit_permits",
+    "WA": "active_washington_physicians_and_limited_training_licenses",
+    "CT": "active_connecticut_physicians_and_resident_physicians",
 }
 
 

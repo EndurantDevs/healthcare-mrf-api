@@ -344,8 +344,45 @@ def index_candidates_by_license(
     return candidates_by_license
 
 
-def _norm_name(value: str) -> str:
-    return " ".join(value.split()).casefold()
+_NAME_SPLIT_RE = re.compile(r"[\s-]+")
+_ISO_PREFIX_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})")
+_MDY_DATE_RE = re.compile(r"([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})")
+
+
+def clean_roster_text(raw_value: Any) -> str:
+    """Collapse internal whitespace and coerce missing values to an empty string."""
+    return " ".join(str(raw_value or "").split())
+
+
+def parse_iso_or_mdy_date(raw_value: Any) -> str | None:
+    """Parse an ISO-8601 prefix or MM/DD/YYYY date string into YYYY-MM-DD."""
+    text_value = clean_roster_text(raw_value)
+    if not text_value:
+        return None
+    iso_match = _ISO_PREFIX_RE.match(text_value)
+    if iso_match:
+        iso_date = iso_match.group(1)
+        try:
+            return datetime.strptime(iso_date, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+    mdy_match = _MDY_DATE_RE.fullmatch(text_value)
+    if mdy_match:
+        month, day, year = int(mdy_match.group(1)), int(mdy_match.group(2)), int(mdy_match.group(3))
+        try:
+            return datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+    return None
+
+
+def _norm_name(text_value: str) -> str:
+    return " ".join(text_value.split()).casefold()
+
+
+def _split_name_words(text_value: str) -> list[str]:
+    cleaned = _NAME_SPLIT_RE.split(str(text_value or "").replace(",", " ").casefold())
+    return [part.strip(".,") for part in cleaned if part.strip(".,")]
 
 
 def _name_tokens(first: str, middle: str) -> list[str]:
@@ -370,28 +407,68 @@ def _is_suffix_compatible(roster_identity: Mapping[str, Any], candidate: Mapping
     return True
 
 
-def _is_matching_candidate(roster_identity: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
-    if (
-        set(candidate) != REGISTRY_COLUMNS
-        or type(candidate.get("npi")) is not int
-        or not is_valid_npi(candidate["npi"])
-        or type(candidate.get("joined_npi")) is not int
-        or candidate["joined_npi"] != candidate["npi"]
-        or type(candidate.get("taxonomy_occurrence_checksum")) is not int
-        or type(candidate.get("entity_type_code")) is not int
-        or candidate["entity_type_code"] != 1
-        or not isinstance(candidate.get("taxonomy"), str)
-        or not candidate["taxonomy"].strip()
-        or candidate.get("joined_taxonomy_code") != candidate["taxonomy"]
-    ):
+def _has_valid_candidate_envelope(candidate: Mapping[str, Any]) -> bool:
+    return (
+        set(candidate) == REGISTRY_COLUMNS
+        and type(candidate.get("npi")) is int
+        and is_valid_npi(candidate["npi"])
+        and type(candidate.get("joined_npi")) is int
+        and candidate["joined_npi"] == candidate["npi"]
+        and type(candidate.get("taxonomy_occurrence_checksum")) is int
+        and type(candidate.get("entity_type_code")) is int
+        and candidate["entity_type_code"] == 1
+        and isinstance(candidate.get("taxonomy"), str)
+        and bool(candidate["taxonomy"].strip())
+        and candidate.get("joined_taxonomy_code") == candidate["taxonomy"]
+    )
+
+
+def _match_full_name_suffix(remaining_tokens: list[str], last_tokens: list[str]) -> list[str] | None:
+    if len(remaining_tokens) >= len(last_tokens) and remaining_tokens[-len(last_tokens) :] == last_tokens:
+        return remaining_tokens[: -len(last_tokens)]
+    if len(last_tokens) > 1 and remaining_tokens and remaining_tokens[-1] == "".join(last_tokens):
+        return remaining_tokens[:-1]
+    if len(last_tokens) == 1:
+        target_last = last_tokens[0]
+        for start_index in range(len(remaining_tokens)):
+            if "".join(remaining_tokens[start_index:]) == target_last:
+                return remaining_tokens[:start_index]
+    return None
+
+
+def _is_full_name_candidate_match(
+    full_name_tokens: list[str],
+    reg_first: str,
+    reg_middle: str,
+    reg_last: str,
+) -> bool:
+    first_tokens = _split_name_words(reg_first)
+    last_tokens = _split_name_words(reg_last)
+    if not full_name_tokens or not first_tokens or not last_tokens:
         return False
-    if not _is_suffix_compatible(roster_identity, candidate):
+    if full_name_tokens[0] != first_tokens[0]:
+        return False
+    roster_middle = _match_full_name_suffix(full_name_tokens[1:], last_tokens)
+    if roster_middle is None:
+        return False
+    reg_middle_tokens = first_tokens[1:] + _split_name_words(reg_middle)
+    if not roster_middle or not reg_middle_tokens:
+        return True
+    return all(_is_token_compatible(left, right) for left, right in zip(roster_middle, reg_middle_tokens, strict=False))
+
+
+def _is_matching_candidate(roster_identity: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
+    if not _has_valid_candidate_envelope(candidate) or not _is_suffix_compatible(roster_identity, candidate):
         return False
     reg_first = candidate.get("first_name")
     reg_last = candidate.get("last_name")
     reg_middle = candidate.get("middle_name") or ""
     if not isinstance(reg_first, str) or not isinstance(reg_last, str) or not isinstance(reg_middle, str):
         return False
+    raw_full_tokens = roster_identity.get("full_name_tokens")
+    if isinstance(raw_full_tokens, (list, tuple)):
+        normalized_tokens = [tok for tok in (_norm_name(str(item)).strip(".,") for item in raw_full_tokens) if tok]
+        return _is_full_name_candidate_match(normalized_tokens, reg_first, reg_middle, reg_last)
     if _norm_name(str(roster_identity.get("last_name") or "")) != _norm_name(reg_last):
         return False
     roster_tokens = _name_tokens(str(roster_identity.get("first_name") or ""), str(roster_identity.get("middle") or ""))
@@ -404,6 +481,22 @@ def _is_matching_candidate(roster_identity: Mapping[str, Any], candidate: Mappin
     return all(_is_token_compatible(left, right) for left, right in zip(roster_mid, reg_mid, strict=False))
 
 
+def _is_source_name_incomplete(roster_identity: Mapping[str, Any]) -> bool:
+    raw_full_tokens = roster_identity.get("full_name_tokens")
+    if isinstance(raw_full_tokens, (list, tuple)):
+        if len(raw_full_tokens) < 2:
+            return True
+        first_has_word = any(len(part) > 1 for part in re.findall(r"[^\W\d_]+", str(raw_full_tokens[0] or "")))
+        tail_has_word = any(
+            len(part) > 1 for token in raw_full_tokens[1:] for part in re.findall(r"[^\W\d_]+", str(token or ""))
+        )
+        return not (first_has_word and tail_has_word)
+    return any(
+        not any(len(part) > 1 for part in re.findall(r"[^\W\d_]+", str(roster_identity.get(field) or "")))
+        for field in ("first_name", "last_name")
+    )
+
+
 def decide_socrata_npi_binding(
     roster_identity: Mapping[str, Any],
     license_number: str,
@@ -413,6 +506,7 @@ def decide_socrata_npi_binding(
     normalize_license_fn: Callable[[Any], str | None],
     allowed_groupings: frozenset[str],
     snapshot_sha256: str,
+    method_name: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically bind one state board license and legal name against state NPPES rows."""
     candidate_list = list(candidates)
@@ -422,10 +516,11 @@ def decide_socrata_npi_binding(
         if cand.get("license_state") == state_code
         and normalize_license_fn(cand.get("license_number")) == license_number
         and cand.get("entity_type_code") == 1
+        and cand.get("taxonomy_grouping") in allowed_groupings
     ]
     exact_candidates = [candidate_list[idx] for idx in exact_indexes]
     decision_by_field = {
-        "method": f"exact_{state_code.lower()}_license_name_components",
+        "method": method_name or f"exact_{state_code.lower()}_license_name_components",
         "status": "unmatched",
         "npi": None,
         "snapshot_sha256": snapshot_sha256,
@@ -434,14 +529,9 @@ def decide_socrata_npi_binding(
     }
     if not exact_candidates:
         return decision_by_field
-    if any(
-        not any(len(part) > 1 for part in re.findall(r"[^\W\d_]+", str(roster_identity.get(field) or "")))
-        for field in ("first_name", "last_name")
-    ):
+    if _is_source_name_incomplete(roster_identity):
         return {**decision_by_field, "status": "identity_conflict", "reason": "source_name_incomplete"}
-    if not all(_is_matching_candidate(roster_identity, cand) for cand in exact_candidates) or not any(
-        cand.get("taxonomy_grouping") in allowed_groupings for cand in exact_candidates
-    ):
+    if not all(_is_matching_candidate(roster_identity, cand) for cand in exact_candidates):
         return {**decision_by_field, "status": "identity_conflict", "reason": "registry_identity_conflict"}
     npis = {cand["npi"] for cand in exact_candidates}
     if len(npis) != 1:
