@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +19,12 @@ from process.provider_directory_address_overlay_collapse import (
 LOGGER = logging.getLogger(__name__)
 _VERIFY_PARALLEL_SETTINGS = ("SET LOCAL max_parallel_workers_per_gather = 8;",)
 _NULL_SENTINEL = "'<NULL>'"
+DEFAULT_VERIFY_MAX_WORKERS = 2
+MAX_VERIFY_MAX_WORKERS = 4
+DEFAULT_VERIFY_GATHER_WORKERS = 4
+MAX_VERIFY_GATHER_WORKERS = 8
+DIGEST_MODE_SEEDED = "seeded"
+DIGEST_MODE_LEGACY = "exact_legacy"
 
 
 @dataclass(frozen=True)
@@ -43,6 +50,45 @@ class OverlayIntegrityBaseline:
     identity_mapping_digest: OverlayIntegrityDigest
     full_content_digest: OverlayIntegrityDigest
     max_source_updated_at: str | None
+    is_structurally_valid: bool | None = None
+    digest_mode: str = DIGEST_MODE_SEEDED
+    non_canonical_source_id_rows: int = 0
+
+
+@dataclass(frozen=True)
+class _CombinedVerifyCounters:
+    invalid_cardinality_rows: int
+    bad_array_shape_rows: int
+    representative_mismatch_rows: int
+    rep_split_mismatch_rows: int
+    null_member_elems: int
+    non_strict_pairs: int
+    elem_split_mismatch: int
+
+    def has_digest_fallback_anomaly(self) -> bool:
+        """Return True when malformed arrays or splits require exact legacy baseline hashing."""
+        return bool(
+            self.bad_array_shape_rows
+            or self.null_member_elems
+            or self.rep_split_mismatch_rows
+            or self.elem_split_mismatch
+        )
+
+    def has_structural_anomaly(self) -> bool:
+        """Return True when any fast-path structural check detected an invariant violation."""
+        return bool(
+            self.invalid_cardinality_rows
+            or self.bad_array_shape_rows
+            or self.representative_mismatch_rows
+            or self.rep_split_mismatch_rows
+            or self.null_member_elems
+            or self.non_strict_pairs
+            or self.elem_split_mismatch
+        )
+
+    def is_valid(self) -> bool:
+        """Return True when every fast-path structural invariant passed with zero anomalies."""
+        return not self.has_structural_anomaly()
 
 
 @dataclass(frozen=True)
@@ -116,6 +162,88 @@ def _full_content_payload_sql(alias: str, member_id_expr: str, resource_id_expr:
     return f"concat_ws(chr(31), {', '.join(fields)})"
 
 
+def _row_resource_tag_sql(alias: str) -> tuple[str, str]:
+    mismatch = f"NULLIF(split_part({alias}.source_record_id, ':', 4), '') IS DISTINCT FROM {alias}.resource_id"
+    tag_kind = f"CASE WHEN {mismatch} THEN 'E' ELSE 'D' END"
+    tag_res = f"CASE WHEN {mismatch} THEN ({alias}.resource_id)::text ELSE NULL END"
+    return tag_kind, tag_res
+
+
+def _seeded_identity_row_json_sql(alias: str) -> str:
+    tag_kind, tag_res = _row_resource_tag_sql(alias)
+    fields = (
+        f"({alias}.npi)::text",
+        f"({alias}.source_id)::text",
+        f"({alias}.last_seen_run_id)::text",
+        f"({alias}.resource_type)::text",
+        tag_kind,
+        tag_res,
+    )
+    return f"jsonb_build_array({', '.join(fields)})::text"
+
+
+def _seeded_content_row_json_sql(alias: str) -> str:
+    tag_kind, tag_res = _row_resource_tag_sql(alias)
+    fields = (
+        f"({alias}.source_id)::text",
+        f"({alias}.last_seen_run_id)::text",
+        f"({alias}.resource_type)::text",
+        f"({alias}.npi)::text",
+        f"({alias}.address_key)::text",
+        f"({alias}.premise_key)::text",
+        f"({alias}.first_line)::text",
+        f"({alias}.second_line)::text",
+        f"({alias}.city_name)::text",
+        f"({alias}.state_name)::text",
+        f"({alias}.state_code)::text",
+        f"({alias}.postal_code)::text",
+        f"({alias}.country_code)::text",
+        f"({alias}.telephone_number)::text",
+        f"({alias}.fax_number)::text",
+        f"({alias}.phone_number)::text",
+        f"({alias}.fax_number_digits)::text",
+        f"(trim_scale({alias}.lat))::text",
+        f"(trim_scale({alias}.long))::text",
+        f"({alias}.formatted_address)::text",
+        f"({alias}.formatted_address_version)::text",
+        f"({alias}.formatted_address_source)::text",
+        f"({alias}.address_precision)::text",
+        tag_kind,
+        tag_res,
+    )
+    return f"jsonb_build_array({', '.join(fields)})::text"
+
+
+def _seeded_row_hash_lateral_sql(alias: str) -> str:
+    id_json = _seeded_identity_row_json_sql(alias)
+    content_json = _seeded_content_row_json_sql(alias)
+    return (
+        "CROSS JOIN LATERAL unnest("
+        f"ARRAY[hashtextextended({id_json}, 0)], "
+        f"ARRAY[hashtextextended({id_json}, 1)], "
+        f"ARRAY[hashtextextended({content_json}, 0)], "
+        f"ARRAY[hashtextextended({content_json}, 1)]"
+        ") AS rc(id0, id1, c0, c1)"
+    )
+
+
+def _seeded_digest_select_columns(member_id_expr: str) -> str:
+    return (
+        f"COALESCE(SUM(hashtextextended({member_id_expr}, 0)), 0)::text, "
+        f"COALESCE(SUM(hashtextextended({member_id_expr}, 1)), 0)::text, "
+        f"COALESCE(BIT_XOR(hashtextextended({member_id_expr}, 0)), 0)::bigint, "
+        f"COALESCE(BIT_XOR(hashtextextended({member_id_expr}, 1)), 0)::bigint, "
+        f"COALESCE(SUM(hashtextextended({member_id_expr}, rc.id0)), 0)::text, "
+        f"COALESCE(SUM(hashtextextended({member_id_expr}, rc.id1)), 0)::text, "
+        f"COALESCE(BIT_XOR(hashtextextended({member_id_expr}, rc.id0)), 0)::bigint, "
+        f"COALESCE(BIT_XOR(hashtextextended({member_id_expr}, rc.id1)), 0)::bigint, "
+        f"COALESCE(SUM(hashtextextended({member_id_expr}, rc.c0)), 0)::text, "
+        f"COALESCE(SUM(hashtextextended({member_id_expr}, rc.c1)), 0)::text, "
+        f"COALESCE(BIT_XOR(hashtextextended({member_id_expr}, rc.c0)), 0)::bigint, "
+        f"COALESCE(BIT_XOR(hashtextextended({member_id_expr}, rc.c1)), 0)::bigint"
+    )
+
+
 def _digest_select_columns(member_id_expr: str, identity_payload: str, content_payload: str) -> str:
     return (
         f"COALESCE(SUM(hashtextextended({member_id_expr}, 0)::numeric), 0)::text, "
@@ -134,12 +262,9 @@ def _digest_select_columns(member_id_expr: str, identity_payload: str, content_p
 
 
 def _singleton_baseline_sql(table_ref: str) -> str:
-    """Single-scan parallel accounting when assuming singleton rows (also proves has_existing_members)."""
-    member_id = "overlay.source_record_id"
-    resource_id = "overlay.resource_id"
-    identity_payload = _identity_mapping_payload_sql("overlay", member_id, resource_id)
-    content_payload = _full_content_payload_sql("overlay", member_id, resource_id)
-    digests = _digest_select_columns(member_id, identity_payload, content_payload)
+    """Single-scan parallel accounting when assuming singleton rows using seeded compositional hashes."""
+    digests = _seeded_digest_select_columns("overlay.source_record_id")
+    rc_lateral = _seeded_row_hash_lateral_sql("overlay")
     return (
         "SELECT "
         "COUNT(*)::bigint, "
@@ -148,13 +273,69 @@ def _singleton_baseline_sql(table_ref: str) -> str:
         f"COALESCE(BOOL_OR(overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL), FALSE), "
         "COUNT(*) FILTER (WHERE overlay.address_key IS NULL)::bigint, "
         f"{digests}, "
-        "MAX(overlay.source_updated_at)::text "
-        f"FROM {table_ref} AS overlay;"
+        "MAX(overlay.source_updated_at), "
+        "MAX(overlay.source_updated_at)::text, "
+        "COUNT(*) FILTER (WHERE split_part(overlay.source_record_id, ':', 3) IS DISTINCT FROM overlay.source_id)::bigint "
+        f"FROM {table_ref} AS overlay {rc_lateral};"
     )
 
 
-def _expanded_baseline_sql(table_ref: str) -> str:
-    """Single-scan parallel accounting expanding member_record_ids across all rows."""
+def _fast_structural_exprs_sql(alias: str) -> tuple[str, str]:
+    member_col = f"{alias}.{OVERLAY_MEMBER_COLUMN}"
+    shape_ok = f"array_ndims({member_col}) = 1 AND array_lower({member_col}, 1) = 1"
+    row_exprs = (
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {member_col} IS NOT NULL AND cardinality({member_col}) < 2)::bigint, "
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {member_col} IS NOT NULL AND ({shape_ok}) IS NOT TRUE)::bigint, "
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {member_col} IS NOT NULL AND {alias}.source_record_id IS DISTINCT FROM {member_col}[1])::bigint, "
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {member_col} IS NOT NULL AND NULLIF(split_part({alias}.source_record_id, ':', 4), '') IS DISTINCT FROM {alias}.resource_id)::bigint"
+    )
+    elem_exprs = (
+        f"COUNT(*) FILTER (WHERE {member_col} IS NOT NULL AND u.m IS NULL)::bigint, "
+        f"COUNT(*) FILTER (WHERE {member_col} IS NOT NULL AND {shape_ok} AND u.ord < cardinality({member_col}) AND (u.m IS NULL OR u.next_m IS NULL OR u.m >= u.next_m))::bigint, "
+        f"COUNT(*) FILTER (WHERE {member_col} IS NOT NULL AND NULLIF(split_part(u.m, ':', 4), '') IS NULL)::bigint"
+    )
+    return row_exprs, elem_exprs
+
+
+def _member_pair_unnest_sql(alias: str) -> str:
+    member_col = f"{alias}.{OVERLAY_MEMBER_COLUMN}"
+    shape_ok = f"{member_col} IS NOT NULL AND array_ndims({member_col}) = 1 AND array_lower({member_col}, 1) = 1"
+    second_arg = f"CASE WHEN {shape_ok} THEN {member_col}[2:] ELSE ARRAY[]::varchar[] END"
+    return f"CROSS JOIN LATERAL unnest({member_array_sql(alias)}, {second_arg}) WITH ORDINALITY AS u(m, next_m, ord)"
+
+
+def _combined_expanded_verify_sql(table_ref: str) -> str:
+    """Single parallel scan computing summary, hardened structural checks, and seeded digests."""
+    row_struct, elem_struct = _fast_structural_exprs_sql("overlay")
+    rc_lateral = _seeded_row_hash_lateral_sql("overlay")
+    pair_unnest = _member_pair_unnest_sql("overlay")
+    digests = _seeded_digest_select_columns("u.m")
+    return (
+        "SELECT "
+        "COUNT(*) FILTER (WHERE u.ord = 1)::bigint, "
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL)::bigint, "
+        "COUNT(*)::bigint, "
+        f"COALESCE(BOOL_OR(u.ord = 1 AND overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL), FALSE), "
+        "COUNT(*) FILTER (WHERE u.ord = 1 AND overlay.address_key IS NULL)::bigint, "
+        f"{row_struct}, "
+        f"{elem_struct}, "
+        f"{digests}, "
+        "MAX(overlay.source_updated_at), "
+        "MAX(overlay.source_updated_at)::text, "
+        "COUNT(*) FILTER (WHERE u.ord = 1 AND split_part(overlay.source_record_id, ':', 3) IS DISTINCT FROM overlay.source_id)::bigint "
+        f"FROM {table_ref} AS overlay {rc_lateral} {pair_unnest};"
+    )
+
+
+def _fast_structural_checks_sql(table_ref: str) -> str:
+    """Parallel single-scan structural check falling back to exact checks only on anomaly."""
+    row_struct, elem_struct = _fast_structural_exprs_sql("overlay")
+    pair_unnest = _member_pair_unnest_sql("overlay")
+    return f"SELECT {row_struct}, {elem_struct} FROM {table_ref} AS overlay {pair_unnest};"
+
+
+def _legacy_expanded_baseline_sql(table_ref: str) -> str:
+    """Single-scan parallel accounting expanding member_record_ids with legacy per-member payloads."""
     member_id = "member.member_record_id"
     resource_id = member_resource_id_sql("overlay", member_id)
     identity_payload = _identity_mapping_payload_sql("overlay", member_id, resource_id)
@@ -164,10 +345,14 @@ def _expanded_baseline_sql(table_ref: str) -> str:
         "SELECT "
         "COUNT(*)::bigint, "
         f"{digests}, "
+        "MAX(overlay.source_updated_at), "
         "MAX(overlay.source_updated_at)::text "
         f"FROM {table_ref} AS overlay "
         f"CROSS JOIN LATERAL unnest({member_array_sql('overlay')}) AS member(member_record_id);"
     )
+
+
+_expanded_baseline_sql = _legacy_expanded_baseline_sql
 
 
 def _row_summary_sql(table_ref: str) -> str:
@@ -177,7 +362,8 @@ def _row_summary_sql(table_ref: str) -> str:
         f"COUNT(*) FILTER (WHERE overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL)::bigint, "
         f"COALESCE(SUM(COALESCE(cardinality(overlay.{OVERLAY_MEMBER_COLUMN}), 1)), 0)::bigint, "
         f"COALESCE(BOOL_OR(overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL), FALSE), "
-        "COUNT(*) FILTER (WHERE overlay.address_key IS NULL)::bigint "
+        "COUNT(*) FILTER (WHERE overlay.address_key IS NULL)::bigint, "
+        "COUNT(*) FILTER (WHERE split_part(overlay.source_record_id, ':', 3) IS DISTINCT FROM overlay.source_id)::bigint "
         f"FROM {table_ref} AS overlay;"
     )
 
@@ -219,20 +405,333 @@ def _structural_checks_sql(stage_ref: str) -> str:
     """
 
 
-def _parse_digest(row: Any, offset: int) -> OverlayIntegrityDigest:
+def _parse_digest(record: Any, offset: int) -> OverlayIntegrityDigest:
     return OverlayIntegrityDigest(
-        sum1=str(row[offset]),
-        sum2=str(row[offset + 1]),
-        xor1=int(row[offset + 2]),
-        xor2=int(row[offset + 3]),
+        sum1=str(record[offset]),
+        sum2=str(record[offset + 1]),
+        xor1=int(record[offset + 2]),
+        xor2=int(record[offset + 3]),
     )
 
 
-async def _run_parallel_first(fhir: Any, query_sql: str, **params: Any) -> Any:
+def _merge_digests(digests: list[OverlayIntegrityDigest]) -> OverlayIntegrityDigest:
+    sum1 = sum(int(entry.sum1) for entry in digests)
+    sum2 = sum(int(entry.sum2) for entry in digests)
+    xor1 = 0
+    xor2 = 0
+    for entry in digests:
+        xor1 ^= entry.xor1
+        xor2 ^= entry.xor2
+    return OverlayIntegrityDigest(sum1=str(sum1), sum2=str(sum2), xor1=xor1, xor2=xor2)
+
+
+def _pick_max_timestamp_text(pairs: list[tuple[Any, str | None]]) -> tuple[Any, str | None]:
+    best_raw: Any = None
+    best_text: str | None = None
+    for raw_ts, text_ts in pairs:
+        if raw_ts is None:
+            continue
+        if best_raw is None or raw_ts > best_raw:
+            best_raw = raw_ts
+            best_text = text_ts
+    return best_raw, best_text
+
+
+def _env_bounded_int(env_name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = (os.getenv(env_name) or "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _available_pool_worker_capacity(fhir: Any) -> int | None:
+    """Return bounded worker connection budget reserving two slots for lock and heartbeats."""
+    engine = getattr(getattr(fhir, "db", None), "engine", None)
+    if engine is None:
+        return None
+    pool = getattr(engine, "pool", None)
+    pool_size_fn = getattr(pool, "size", None)
+    if not callable(pool_size_fn):
+        return 1
+    try:
+        pool_size = int(pool_size_fn())
+        max_overflow = max(0, int(getattr(pool, "_max_overflow", 0)))
+    except TypeError, ValueError:
+        return 1
+    total_capacity = pool_size + max_overflow
+    if total_capacity <= 2:
+        return 1
+    return max(1, total_capacity - 2)
+
+
+def _verify_worker_limits(fhir: Any = None) -> tuple[int, int]:
+    max_workers = _env_bounded_int(
+        "HLTHPRT_OVERLAY_VERIFY_MAX_WORKERS",
+        DEFAULT_VERIFY_MAX_WORKERS,
+        minimum=1,
+        maximum=MAX_VERIFY_MAX_WORKERS,
+    )
+    if fhir is not None:
+        available = _available_pool_worker_capacity(fhir)
+        if available is not None:
+            max_workers = min(max_workers, available)
+    gather_workers = _env_bounded_int(
+        "HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS",
+        DEFAULT_VERIFY_GATHER_WORKERS,
+        minimum=1,
+        maximum=MAX_VERIFY_GATHER_WORKERS,
+    )
+    return max_workers, gather_workers
+
+
+async def _run_parallel_first(fhir: Any, query_sql: str, *, gather_workers: int | None = None, **params: Any) -> Any:
+    settings = (
+        (f"SET LOCAL max_parallel_workers_per_gather = {gather_workers};",)
+        if gather_workers is not None
+        else _VERIFY_PARALLEL_SETTINGS
+    )
     async with fhir.db.transaction():
-        for setting in _VERIFY_PARALLEL_SETTINGS:
+        for setting in settings:
             await fhir.db.status(setting)
         return await fhir.db.first(query_sql, **params)
+
+
+async def _resolve_parallel_verify_leaves(fhir: Any, table_ref: str) -> list[str] | None:
+    """Return size-descending leaf references for parallel per-leaf verification, or None."""
+    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
+    from process import provider_directory_address_overlay_role_parallel as role_parallel
+
+    if (
+        not overlay_alias_fast._uses_real_database(fhir)
+        or overlay_alias_fast._has_outer_transaction(fhir)
+        or role_parallel._is_admitted_overlay_build(fhir)
+    ):
+        return None
+    relkind = await fhir.db.scalar(
+        "SELECT c.relkind::text FROM pg_catalog.pg_class AS c WHERE c.oid = to_regclass(:rel);",
+        rel=table_ref,
+    )
+    if relkind != "p":
+        return None
+    leaf_entries = await fhir.db.all(
+        """
+        SELECT format('%I.%I', n.nspname, c.relname)::text AS leaf_ref,
+               has_table_privilege(current_user, c.oid, 'SELECT') AS can_select
+          FROM pg_catalog.pg_partition_tree(to_regclass(:rel)) AS pt
+          JOIN pg_catalog.pg_class AS c ON c.oid = pt.relid
+          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE pt.isleaf
+         ORDER BY pg_total_relation_size(c.oid) DESC, c.relname ASC;
+        """,
+        rel=table_ref,
+    )
+    if not leaf_entries:
+        return []
+    if len(leaf_entries) < 2 or any(not bool(entry[1]) for entry in leaf_entries):
+        return None
+    return [str(entry[0]) for entry in leaf_entries]
+
+
+async def _run_on_target_or_leaves(
+    fhir: Any,
+    table_ref: str,
+    query_fn: Any,
+) -> list[Any]:
+    leaves = await _resolve_parallel_verify_leaves(fhir, table_ref)
+    if leaves is not None and not leaves:
+        return []
+    if leaves is None:
+        return [await query_fn(table_ref, None)]
+    max_workers, gather_workers = _verify_worker_limits(fhir)
+    semaphore = asyncio.Semaphore(max_workers)
+    outcomes: list[Any] = [None] * len(leaves)
+    tasks: list[asyncio.Task[Any]] = []
+
+    async def _run_leaf(idx: int, leaf_ref: str) -> None:
+        async with semaphore:
+            outcomes[idx] = await query_fn(leaf_ref, gather_workers)
+
+    async with asyncio.TaskGroup() as group:
+        for idx, leaf_ref in enumerate(leaves):
+            tasks.append(group.create_task(_run_leaf(idx, leaf_ref)))
+    if any(task.cancelled() for task in tasks):
+        raise asyncio.CancelledError(f"overlay_verify_leaf_cancelled:{table_ref}")
+    if any(outcome is None for outcome in outcomes):
+        raise RuntimeError(f"overlay_verify_incomplete_leaf_results:{table_ref}")
+    return outcomes
+
+
+def _parse_combined_counters(record: Any, offset: int) -> _CombinedVerifyCounters:
+    return _CombinedVerifyCounters(
+        invalid_cardinality_rows=int(record[offset] or 0),
+        bad_array_shape_rows=int(record[offset + 1] or 0),
+        representative_mismatch_rows=int(record[offset + 2] or 0),
+        rep_split_mismatch_rows=int(record[offset + 3] or 0),
+        null_member_elems=int(record[offset + 4] or 0),
+        non_strict_pairs=int(record[offset + 5] or 0),
+        elem_split_mismatch=int(record[offset + 6] or 0),
+    )
+
+
+def _merge_combined_counters(counters_list: list[_CombinedVerifyCounters]) -> _CombinedVerifyCounters:
+    return _CombinedVerifyCounters(
+        invalid_cardinality_rows=sum(entry.invalid_cardinality_rows for entry in counters_list),
+        bad_array_shape_rows=sum(entry.bad_array_shape_rows for entry in counters_list),
+        representative_mismatch_rows=sum(entry.representative_mismatch_rows for entry in counters_list),
+        rep_split_mismatch_rows=sum(entry.rep_split_mismatch_rows for entry in counters_list),
+        null_member_elems=sum(entry.null_member_elems for entry in counters_list),
+        non_strict_pairs=sum(entry.non_strict_pairs for entry in counters_list),
+        elem_split_mismatch=sum(entry.elem_split_mismatch for entry in counters_list),
+    )
+
+
+def _parse_singleton_baseline(
+    record: Any, *, digest_mode: str = DIGEST_MODE_SEEDED
+) -> tuple[OverlayIntegrityBaseline, Any]:
+    baseline = OverlayIntegrityBaseline(
+        row_count=int(record[0] or 0),
+        collapsed_groups=int(record[1] or 0),
+        expanded_member_count=int(record[2] or 0),
+        has_existing_members=bool(record[3]),
+        null_address_key_count=int(record[4] or 0),
+        member_id_digest=_parse_digest(record, 5),
+        identity_mapping_digest=_parse_digest(record, 9),
+        full_content_digest=_parse_digest(record, 13),
+        max_source_updated_at=record[18],
+        is_structurally_valid=True,
+        digest_mode=digest_mode,
+        non_canonical_source_id_rows=int(record[19] or 0) if len(record) > 19 else 0,
+    )
+    return baseline, record[17]
+
+
+def _merge_baselines(
+    baseline_pairs: list[tuple[OverlayIntegrityBaseline, Any]],
+    *,
+    is_structurally_valid: bool | None,
+    digest_mode: str,
+) -> OverlayIntegrityBaseline:
+    if not baseline_pairs:
+        return _empty_baseline(digest_mode=digest_mode)
+    baselines = [pair[0] for pair in baseline_pairs]
+    _, max_ts_text = _pick_max_timestamp_text([(pair[1], pair[0].max_source_updated_at) for pair in baseline_pairs])
+    return OverlayIntegrityBaseline(
+        row_count=sum(entry.row_count for entry in baselines),
+        collapsed_groups=sum(entry.collapsed_groups for entry in baselines),
+        expanded_member_count=sum(entry.expanded_member_count for entry in baselines),
+        has_existing_members=any(entry.has_existing_members for entry in baselines),
+        null_address_key_count=sum(entry.null_address_key_count for entry in baselines),
+        member_id_digest=_merge_digests([entry.member_id_digest for entry in baselines]),
+        identity_mapping_digest=_merge_digests([entry.identity_mapping_digest for entry in baselines]),
+        full_content_digest=_merge_digests([entry.full_content_digest for entry in baselines]),
+        max_source_updated_at=max_ts_text,
+        is_structurally_valid=is_structurally_valid,
+        digest_mode=digest_mode,
+        non_canonical_source_id_rows=sum(entry.non_canonical_source_id_rows for entry in baselines),
+    )
+
+
+def _require_complete_leaf_outputs(leaf_outputs: list[Any], table_ref: str) -> None:
+    if any(entry is None for entry in leaf_outputs):
+        raise RuntimeError(f"overlay_verify_incomplete_leaf_results:{table_ref}")
+
+
+async def _capture_singleton_baseline(fhir: Any, table_ref: str) -> OverlayIntegrityBaseline:
+    async def _query(rel_ref: str, gather_workers: int | None) -> Any:
+        return await _run_parallel_first(fhir, _singleton_baseline_sql(rel_ref), gather_workers=gather_workers)
+
+    leaf_outputs = await _run_on_target_or_leaves(fhir, table_ref, _query)
+    _require_complete_leaf_outputs(leaf_outputs, table_ref)
+    parsed_baselines = [_parse_singleton_baseline(entry) for entry in leaf_outputs if entry is not None]
+    if not parsed_baselines:
+        return _empty_baseline()
+    return _merge_baselines(parsed_baselines, is_structurally_valid=True, digest_mode=DIGEST_MODE_SEEDED)
+
+
+async def _capture_combined_scan(fhir: Any, table_ref: str) -> tuple[OverlayIntegrityBaseline, _CombinedVerifyCounters]:
+    async def _query(rel_ref: str, gather_workers: int | None) -> Any:
+        return await _run_parallel_first(fhir, _combined_expanded_verify_sql(rel_ref), gather_workers=gather_workers)
+
+    leaf_outputs = await _run_on_target_or_leaves(fhir, table_ref, _query)
+    _require_complete_leaf_outputs(leaf_outputs, table_ref)
+    parsed_pairs: list[tuple[OverlayIntegrityBaseline, Any]] = []
+    counters_list: list[_CombinedVerifyCounters] = []
+    for entry in leaf_outputs:
+        if entry is None:
+            continue
+        counters = _parse_combined_counters(entry, 5)
+        counters_list.append(counters)
+        baseline = OverlayIntegrityBaseline(
+            row_count=int(entry[0] or 0),
+            collapsed_groups=int(entry[1] or 0),
+            expanded_member_count=int(entry[2] or 0),
+            has_existing_members=bool(entry[3]),
+            null_address_key_count=int(entry[4] or 0),
+            member_id_digest=_parse_digest(entry, 12),
+            identity_mapping_digest=_parse_digest(entry, 16),
+            full_content_digest=_parse_digest(entry, 20),
+            max_source_updated_at=entry[25],
+            is_structurally_valid=counters.is_valid(),
+            digest_mode=DIGEST_MODE_SEEDED,
+            non_canonical_source_id_rows=int(entry[26] or 0) if len(entry) > 26 else 0,
+        )
+        parsed_pairs.append((baseline, entry[24]))
+    merged_counters = _merge_combined_counters(counters_list)
+    merged_baseline = _merge_baselines(
+        parsed_pairs,
+        is_structurally_valid=merged_counters.is_valid(),
+        digest_mode=DIGEST_MODE_SEEDED,
+    )
+    return merged_baseline, merged_counters
+
+
+async def _capture_legacy_baseline(fhir: Any, table_ref: str) -> OverlayIntegrityBaseline:
+    async def _query_summary(rel_ref: str, gather_workers: int | None) -> Any:
+        return await _run_parallel_first(fhir, _row_summary_sql(rel_ref), gather_workers=gather_workers)
+
+    async def _query_expanded(rel_ref: str, gather_workers: int | None) -> Any:
+        return await _run_parallel_first(fhir, _legacy_expanded_baseline_sql(rel_ref), gather_workers=gather_workers)
+
+    summary_outputs = await _run_on_target_or_leaves(fhir, table_ref, _query_summary)
+    _require_complete_leaf_outputs(summary_outputs, table_ref)
+    expanded_outputs = await _run_on_target_or_leaves(fhir, table_ref, _query_expanded)
+    _require_complete_leaf_outputs(expanded_outputs, table_ref)
+    valid_summaries = [entry for entry in summary_outputs if entry is not None]
+    valid_expanded_rows = [entry for entry in expanded_outputs if entry is not None]
+    if not valid_summaries or not valid_expanded_rows:
+        return _empty_baseline(digest_mode=DIGEST_MODE_LEGACY)
+    _, max_ts_text = _pick_max_timestamp_text([(entry[13], entry[14]) for entry in valid_expanded_rows])
+    return OverlayIntegrityBaseline(
+        row_count=sum(int(entry[0] or 0) for entry in valid_summaries),
+        collapsed_groups=sum(int(entry[1] or 0) for entry in valid_summaries),
+        expanded_member_count=sum(int(entry[0] or 0) for entry in valid_expanded_rows),
+        has_existing_members=any(bool(entry[3]) for entry in valid_summaries),
+        null_address_key_count=sum(int(entry[4] or 0) for entry in valid_summaries),
+        member_id_digest=_merge_digests([_parse_digest(entry, 1) for entry in valid_expanded_rows]),
+        identity_mapping_digest=_merge_digests([_parse_digest(entry, 5) for entry in valid_expanded_rows]),
+        full_content_digest=_merge_digests([_parse_digest(entry, 9) for entry in valid_expanded_rows]),
+        max_source_updated_at=max_ts_text,
+        is_structurally_valid=None,
+        digest_mode=DIGEST_MODE_LEGACY,
+        non_canonical_source_id_rows=sum(int(entry[5] or 0) if len(entry) > 5 else 0 for entry in valid_summaries),
+    )
+
+
+async def _run_exact_structural_checks(fhir: Any, stage_ref: str) -> OverlayStageStructuralChecks:
+    rec = await _run_parallel_first(fhir, _structural_checks_sql(stage_ref))
+    if rec is None:
+        return OverlayStageStructuralChecks(0, 0, 0, 0, 0)
+    return OverlayStageStructuralChecks(
+        invalid_cardinality_rows=int(rec[0] or 0),
+        representative_mismatch_rows=int(rec[1] or 0),
+        duplicate_member_rows=int(rec[2] or 0),
+        unsorted_member_rows=int(rec[3] or 0),
+        split_mismatch_collapsed_rows=int(rec[4] or 0),
+    )
 
 
 async def capture_overlay_integrity_baseline(
@@ -240,43 +739,31 @@ async def capture_overlay_integrity_baseline(
     table_ref: str,
     *,
     assume_singleton_first: bool = True,
+    digest_mode: str = DIGEST_MODE_SEEDED,
 ) -> OverlayIntegrityBaseline:
     """Compute exact row counts, member counts, and 128-bit multiset digests in parallel."""
+    if digest_mode == DIGEST_MODE_LEGACY:
+        return await _capture_legacy_baseline(fhir, table_ref)
     if assume_singleton_first:
-        baseline_record = await _run_parallel_first(fhir, _singleton_baseline_sql(table_ref))
-        if baseline_record is None:
-            return _empty_baseline()
-        has_existing_members = bool(baseline_record[3])
-        if not has_existing_members:
-            return OverlayIntegrityBaseline(
-                row_count=int(baseline_record[0] or 0),
-                collapsed_groups=int(baseline_record[1] or 0),
-                expanded_member_count=int(baseline_record[2] or 0),
-                has_existing_members=False,
-                null_address_key_count=int(baseline_record[4] or 0),
-                member_id_digest=_parse_digest(baseline_record, 5),
-                identity_mapping_digest=_parse_digest(baseline_record, 9),
-                full_content_digest=_parse_digest(baseline_record, 13),
-                max_source_updated_at=baseline_record[17],
+        has_members = bool(
+            await fhir.db.scalar(
+                f"SELECT EXISTS (SELECT 1 FROM {table_ref} WHERE {OVERLAY_MEMBER_COLUMN} IS NOT NULL LIMIT 1);"
             )
-    summary_record = await _run_parallel_first(fhir, _row_summary_sql(table_ref))
-    expanded_record = await _run_parallel_first(fhir, _expanded_baseline_sql(table_ref))
-    if summary_record is None or expanded_record is None:
-        return _empty_baseline()
-    return OverlayIntegrityBaseline(
-        row_count=int(summary_record[0] or 0),
-        collapsed_groups=int(summary_record[1] or 0),
-        expanded_member_count=int(expanded_record[0] or 0),
-        has_existing_members=bool(summary_record[3]),
-        null_address_key_count=int(summary_record[4] or 0),
-        member_id_digest=_parse_digest(expanded_record, 1),
-        identity_mapping_digest=_parse_digest(expanded_record, 5),
-        full_content_digest=_parse_digest(expanded_record, 9),
-        max_source_updated_at=expanded_record[13],
-    )
+        )
+        if not has_members:
+            singleton_baseline = await _capture_singleton_baseline(fhir, table_ref)
+            if not singleton_baseline.has_existing_members:
+                return singleton_baseline
+    baseline, counters = await _capture_combined_scan(fhir, table_ref)
+    if counters.has_digest_fallback_anomaly():
+        fallback = await _capture_legacy_baseline(fhir, table_ref)
+        return OverlayIntegrityBaseline(
+            **{**fallback.__dict__, "is_structurally_valid": False, "digest_mode": DIGEST_MODE_LEGACY}
+        )
+    return baseline
 
 
-def _empty_baseline() -> OverlayIntegrityBaseline:
+def _empty_baseline(*, digest_mode: str = DIGEST_MODE_SEEDED) -> OverlayIntegrityBaseline:
     zero = OverlayIntegrityDigest(sum1="0", sum2="0", xor1=0, xor2=0)
     return OverlayIntegrityBaseline(
         row_count=0,
@@ -288,21 +775,26 @@ def _empty_baseline() -> OverlayIntegrityBaseline:
         identity_mapping_digest=zero,
         full_content_digest=zero,
         max_source_updated_at=None,
+        is_structurally_valid=True,
+        digest_mode=digest_mode,
     )
 
 
 async def check_overlay_stage_structure(fhir: Any, stage_ref: str) -> OverlayStageStructuralChecks:
-    """Check collapsed member array structural invariants across the candidate stage."""
-    row = await _run_parallel_first(fhir, _structural_checks_sql(stage_ref))
-    if row is None:
+    """Check collapsed member array structural invariants with parallel fast-path validation."""
+
+    async def _query(rel_ref: str, gather_workers: int | None) -> Any:
+        return await _run_parallel_first(fhir, _fast_structural_checks_sql(rel_ref), gather_workers=gather_workers)
+
+    records = await _run_on_target_or_leaves(fhir, stage_ref, _query)
+    _require_complete_leaf_outputs(records, stage_ref)
+    counters_list = [_parse_combined_counters(rec, 0) for rec in records if rec is not None]
+    if not counters_list:
         return OverlayStageStructuralChecks(0, 0, 0, 0, 0)
-    return OverlayStageStructuralChecks(
-        invalid_cardinality_rows=int(row[0] or 0),
-        representative_mismatch_rows=int(row[1] or 0),
-        duplicate_member_rows=int(row[2] or 0),
-        unsorted_member_rows=int(row[3] or 0),
-        split_mismatch_collapsed_rows=int(row[4] or 0),
-    )
+    merged = _merge_combined_counters(counters_list)
+    if not merged.has_structural_anomaly():
+        return OverlayStageStructuralChecks(0, 0, 0, 0, 0)
+    return await _run_exact_structural_checks(fhir, stage_ref)
 
 
 def _compare_baselines(
@@ -312,6 +804,8 @@ def _compare_baselines(
     strict_content: bool,
 ) -> list[str]:
     mismatches: list[str] = []
+    if candidate.digest_mode != expected.digest_mode:
+        mismatches.append(f"digest_mode_mismatch candidate={candidate.digest_mode} expected={expected.digest_mode}")
     if candidate.null_address_key_count != 0:
         mismatches.append(f"null_address_key_count={candidate.null_address_key_count}")
     if candidate.expanded_member_count != expected.expanded_member_count:
@@ -341,13 +835,23 @@ async def verify_overlay_stage_lossless(
     strict_content: bool,
 ) -> tuple[OverlayIntegrityBaseline, dict[str, Any]]:
     """Exhaustively prove structural and multiset parity before indexing or swapping."""
-    structure = await check_overlay_stage_structure(fhir, stage_ref)
-    violations = structure.violations()
-    candidate = await capture_overlay_integrity_baseline(
-        fhir,
-        stage_ref,
-        assume_singleton_first=False,
-    )
+    if baseline.digest_mode == DIGEST_MODE_SEEDED:
+        candidate, counters = await _capture_combined_scan(fhir, stage_ref)
+        structure = (
+            await _run_exact_structural_checks(fhir, stage_ref)
+            if counters.has_structural_anomaly()
+            else OverlayStageStructuralChecks(0, 0, 0, 0, 0)
+        )
+        violations = structure.violations()
+    else:
+        structure = await check_overlay_stage_structure(fhir, stage_ref)
+        violations = structure.violations()
+        candidate = await capture_overlay_integrity_baseline(
+            fhir,
+            stage_ref,
+            assume_singleton_first=False,
+            digest_mode=baseline.digest_mode,
+        )
     violations.extend(_compare_baselines(candidate, baseline, strict_content=strict_content))
     if violations:
         raise RuntimeError("address_overlay_lossless_verification_failed: " + "; ".join(violations))
