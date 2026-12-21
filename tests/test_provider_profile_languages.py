@@ -13,10 +13,7 @@ from process.florida_mqa_profile import PROFILE_SCHEMA_VERSION, STANDARD_CATEGOR
 
 
 def _state_profile(language: str | None) -> dict:
-    categories_by_name = {
-        category: {"availability": "unavailable", "items": []}
-        for category in STANDARD_CATEGORIES
-    }
+    categories_by_name = {category: {"availability": "unavailable", "items": []} for category in STANDARD_CATEGORIES}
     categories_by_name["languages"] = {
         "availability": "available" if language else "not_reported",
         "items": (
@@ -113,9 +110,7 @@ def _assert_canonical_french(profile_by_field: dict) -> dict:
     language_group_by_field = profile_by_field["categories"]["languages"]
     assert language_group_by_field["total"] == 2
     french_fact_by_field = next(
-        language_fact
-        for language_fact in language_group_by_field["items"]
-        if language_fact["display"] == "French (fr)"
+        language_fact for language_fact in language_group_by_field["items"] if language_fact["display"] == "French (fr)"
     )
     assert french_fact_by_field["type"] == "language"
     assert french_fact_by_field["value"] == {
@@ -142,13 +137,9 @@ def _assert_canonical_french(profile_by_field: dict) -> dict:
         if assertion_by_field["source_kind"] == "state_regulator"
     )
     assert french_fact_by_field["assertion_type"] == "self_reported"
-    assert french_fact_by_field["verification_status"] == (
-        "not_independently_verified"
-    )
+    assert french_fact_by_field["verification_status"] == ("not_independently_verified")
     assert state_assertion_by_field["assertion_type"] == "self_reported"
-    assert state_assertion_by_field["verification_status"] == (
-        "not_independently_verified"
-    )
+    assert state_assertion_by_field["verification_status"] == ("not_independently_verified")
     return french_fact_by_field
 
 
@@ -169,10 +160,7 @@ def test_language_composer_semantically_deduplicates_source_shapes():
         requested_categories=["languages"],
     )
     assert (
-        french_fact_by_field["item_id"]
-        == state_only_profile_by_field["categories"]["languages"]["items"][0][
-            "item_id"
-        ]
+        french_fact_by_field["item_id"] == state_only_profile_by_field["categories"]["languages"]["items"][0]["item_id"]
     )
 
 
@@ -227,16 +215,19 @@ def test_language_normalizer_rejects_malformed_or_untrusted_codes():
         ("https://codes.example.invalid/language", "qz"),
     )
     for code_system, language_code in rejected_codes:
-        assert normalize_language_value(
-            {
-                "codes": [
-                    {
-                        "system": code_system,
-                        "code": language_code,
-                    }
-                ]
-            }
-        ) is None
+        assert (
+            normalize_language_value(
+                {
+                    "codes": [
+                        {
+                            "system": code_system,
+                            "code": language_code,
+                        }
+                    ]
+                }
+            )
+            is None
+        )
 
 
 def test_language_normalizer_marks_incompatible_source_representations():
@@ -262,15 +253,9 @@ def test_language_normalizer_marks_incompatible_source_representations():
         }
     )
 
-    assert conflicting_codes_by_field["normalization_warning"] == (
-        "multiple_source_language_codes"
-    )
-    assert conflicting_labels_by_field["normalization_warning"] == (
-        "multiple_source_language_codes"
-    )
-    assert mixed_conflict_by_field["normalization_warning"] == (
-        "multiple_source_language_codes"
-    )
+    assert conflicting_codes_by_field["normalization_warning"] == ("multiple_source_language_codes")
+    assert conflicting_labels_by_field["normalization_warning"] == ("multiple_source_language_codes")
+    assert mixed_conflict_by_field["normalization_warning"] == ("multiple_source_language_codes")
 
 
 def test_language_composer_keeps_ambiguous_labels_as_readable_text():
@@ -281,9 +266,7 @@ def test_language_composer_keeps_ambiguous_labels_as_readable_text():
             "facts": {
                 "language": {
                     "items": [
-                        _fhir_language_fact(
-                            {"text": "  cape   verdean creole  "}
-                        ),
+                        _fhir_language_fact({"text": "  cape   verdean creole  "}),
                     ]
                 }
             },
@@ -327,9 +310,7 @@ def test_language_code_wins_a_source_code_display_conflict_without_hiding_it():
 
     language_fact_by_field = profile_by_field["categories"]["languages"]["items"][0]
     assert language_fact_by_field["display"] == "French (fr)"
-    assert language_fact_by_field["value"]["normalization_warning"] == (
-        "source_code_display_mismatch"
-    )
+    assert language_fact_by_field["value"]["normalization_warning"] == ("source_code_display_mismatch")
 
 
 def test_language_evidence_retains_each_raw_semantic_variant():
@@ -368,9 +349,7 @@ def test_language_evidence_retains_each_raw_semantic_variant():
         page_category="languages",
     )
 
-    raw_language_facts = evidence_by_field["sources"]["provider_directory_fhir"]["facts"][
-        "language"
-    ]["items"]
+    raw_language_facts = evidence_by_field["sources"]["provider_directory_fhir"]["facts"]["language"]["items"]
     assert [language_fact["value"] for language_fact in raw_language_facts] == [
         {"text": "French"},
         {
@@ -390,19 +369,13 @@ def test_empty_language_assertion_does_not_turn_unknown_into_available():
         1000000004,
         state_projection={"profile": _state_profile(None)},
         fhir_profile={
-            "facts": {
-                "language": {
-                    "items": [{"value": {}, "source_ids": ["directory-one"]}]
-                }
-            },
+            "facts": {"language": {"items": [{"value": {}, "source_ids": ["directory-one"]}]}},
             "sources": [],
         },
         requested_categories=["languages"],
     )
 
-    assert profile_by_field["categories"]["languages"]["availability"] == (
-        "not_reported"
-    )
+    assert profile_by_field["categories"]["languages"]["availability"] == ("not_reported")
     assert profile_by_field["categories"]["languages"]["items"] == []
 
 
@@ -415,9 +388,7 @@ def test_nonpositive_state_language_becomes_not_reported():
             requested_categories=["languages"],
         )
 
-        assert profile_by_field["categories"]["languages"]["availability"] == (
-            "not_reported"
-        )
+        assert profile_by_field["categories"]["languages"]["availability"] == ("not_reported")
         assert profile_by_field["categories"]["languages"]["items"] == []
 
 
@@ -437,9 +408,7 @@ def test_fhir_coverage_without_language_is_not_reported():
         requested_categories=["languages"],
     )
 
-    assert profile_by_field["categories"]["languages"]["availability"] == (
-        "not_reported"
-    )
+    assert profile_by_field["categories"]["languages"]["availability"] == ("not_reported")
     assert profile_by_field["categories"]["languages"]["items"] == []
 
 
@@ -456,21 +425,55 @@ def test_language_assertion_count_uses_distinct_fhir_resource_evidence():
         requested_categories=["languages"],
     )
 
-    assert (
-        profile_by_field["categories"]["languages"]["items"][0][
-            "assertion_count"
-        ]
-        == 3
-    )
+    assert profile_by_field["categories"]["languages"]["items"][0]["assertion_count"] == 3
 
 
 def test_compact_fhir_projection_carries_resource_evidence_count():
     aggregate_sql = (
-        Path(__file__).parents[1]
-        / "process"
-        / "sql"
-        / "provider_directory_profile_aggregate.sql"
+        Path(__file__).parents[1] / "process" / "sql" / "provider_directory_profile_aggregate.sql"
     ).read_text()
     compact_projection = aggregate_sql.split("AS compact_items", 1)[0]
 
     assert "'evidence_count', evidence_count" in compact_projection
+
+
+def test_language_normalizer_and_merger_cover_castilian_asl_fro_and_region_folding():
+    assert normalize_language_value({"text": "Castilian"})[0] == ("code", "es")
+    assert normalize_language_value({"text": "American Sign Language"})[0] == ("code", "ase")
+    assert normalize_language_value({"codes": [{"code": "FRO", "display": "French"}]})[0] == ("code", "fr")
+    assert normalize_language_value({"codes": [{"code": "iw"}]})[0] == ("code", "he")
+
+    profile = compose_provider_profile(
+        1000000004,
+        state_projection=None,
+        fhir_profile={
+            "generation_id": "gen-region",
+            "facts": {
+                "language": {
+                    "items": [
+                        _fhir_language_fact(
+                            {"codes": [{"system": "urn:ietf:bcp:47", "code": "en-US", "display": "English"}]},
+                            source_id="dir-a",
+                        ),
+                        _fhir_language_fact(
+                            {"codes": [{"system": "urn:ietf:bcp:47", "code": "en", "display": "English"}]},
+                            source_id="dir-b",
+                        ),
+                        _fhir_language_fact(
+                            {"codes": [{"system": "urn:ietf:bcp:47", "code": "es-MX", "display": "Spanish"}]},
+                            source_id="dir-a",
+                        ),
+                        _fhir_language_fact({"text": "Castilian"}, source_id="dir-b"),
+                    ]
+                }
+            },
+            "sources": [
+                {"source_id": "dir-a", "endpoint_id": "ep-a"},
+                {"source_id": "dir-b", "endpoint_id": "ep-b"},
+            ],
+        },
+        requested_categories=["languages"],
+    )
+    language_items = profile["categories"]["languages"]["items"]
+    assert [language_item["display"] for language_item in language_items] == ["English (en)", "Spanish (es)"]
+    assert all(language_item["independent_source_count"] == 2 for language_item in language_items)

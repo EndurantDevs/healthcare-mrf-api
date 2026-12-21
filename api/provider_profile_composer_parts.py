@@ -9,7 +9,7 @@ import hashlib
 import json
 from typing import Any, Iterable, Mapping
 
-from api.provider_language import language_identity
+from api.provider_language import fold_language_region_identity, language_identity
 from api.provider_language_merge import fhir_support_count
 from api.provider_profile_display import display_value
 from api.provider_profile_public_facts import (
@@ -28,10 +28,7 @@ def _empty_profile(npi: int) -> dict[str, Any]:
         "schema_version": PROFILE_SCHEMA_VERSION,
         "npi": npi,
         "generation_id": None,
-        "categories": {
-            category: {"availability": "unavailable", "items": []}
-            for category in STANDARD_CATEGORIES
-        },
+        "categories": {category: {"availability": "unavailable", "items": []} for category in STANDARD_CATEGORIES},
         "sources": [],
         "important_context": [],
     }
@@ -41,9 +38,7 @@ def _canonical_item_key(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
     return (
         str(item.get("type") or ""),
         str(item.get("display") or ""),
-        json.dumps(
-            item.get("value"), sort_keys=True, default=str, separators=(",", ":")
-        ),
+        json.dumps(item.get("value"), sort_keys=True, default=str, separators=(",", ":")),
         str(item.get("logical_fact_key") or item.get("source_ids") or ""),
     )
 
@@ -51,7 +46,7 @@ def _canonical_item_key(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
 def _stable_item_id(npi: int, category: str, item: Mapping[str, Any]) -> str:
     stable_value: Any = item.get("value")
     if category == "languages" and str(item.get("type")) == "language":
-        stable_value = language_identity(stable_value)
+        stable_value = fold_language_region_identity(language_identity(stable_value))
     if category == "education" and str(item.get("type")) == "education_history":
         stable_value = item.get("logical_fact_key") or stable_value
     if category == "training" and (item.get("sensitive") or not item.get("public_default")):
@@ -71,12 +66,10 @@ def _source_generation_ids(
     fhir_profile: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Return stable generation identities for each composed source."""
-    state_generation_id = (
-        state_projection.get("generation_id") if state_projection else None
-    ) or (state_profile.get("generation_id") if state_profile else None)
-    fhir_generation_id = (
-        fhir_profile.get("generation_id") if isinstance(fhir_profile, Mapping) else None
+    state_generation_id = (state_projection.get("generation_id") if state_projection else None) or (
+        state_profile.get("generation_id") if state_profile else None
     )
+    fhir_generation_id = fhir_profile.get("generation_id") if isinstance(fhir_profile, Mapping) else None
     if not fhir_generation_id and isinstance(fhir_profile, Mapping):
         serialized_profile = json.dumps(
             fhir_profile,
@@ -84,19 +77,16 @@ def _source_generation_ids(
             default=str,
             separators=(",", ":"),
         )
-        fhir_generation_id = (
-            "content:" + hashlib.sha256(serialized_profile.encode()).hexdigest()
-        )
+        fhir_generation_id = "content:" + hashlib.sha256(serialized_profile.encode()).hexdigest()
     projection_generations = state_projection.get("source_generations") if state_projection else None
     source_generation_ids_by_key = (
-        dict(projection_generations) if isinstance(projection_generations, Mapping)
+        dict(projection_generations)
+        if isinstance(projection_generations, Mapping)
         else {"state_regulator": state_generation_id}
     )
     source_generation_ids_by_key["provider_directory_fhir"] = fhir_generation_id
     return {
-        source_key: generation_id
-        for source_key, generation_id in source_generation_ids_by_key.items()
-        if generation_id
+        source_key: generation_id for source_key, generation_id in source_generation_ids_by_key.items() if generation_id
     }
 
 
@@ -123,11 +113,7 @@ def _initialize_composed_profile(
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Create the mutable profile envelope and source generation fence."""
     state_profile = state_projection.get("profile") if state_projection else None
-    profile = (
-        copy.deepcopy(state_profile)
-        if isinstance(state_profile, Mapping)
-        else _empty_profile(npi)
-    )
+    profile = copy.deepcopy(state_profile) if isinstance(state_profile, Mapping) else _empty_profile(npi)
     normalize_projected_state_facts(profile)
     profile["schema_version"] = PROFILE_SCHEMA_VERSION
     profile["npi"] = npi
@@ -142,9 +128,7 @@ def _initialize_composed_profile(
     categories = profile.setdefault("categories", {})
     for category in STANDARD_CATEGORIES:
         categories.setdefault(category, {"availability": "unavailable", "items": []})
-    language_availability = str(
-        categories["languages"].get("availability") or "unavailable"
-    )
+    language_availability = str(categories["languages"].get("availability") or "unavailable")
     if (
         isinstance(fhir_profile, Mapping)
         and isinstance(fhir_profile.get("facts"), Mapping)
@@ -164,17 +148,13 @@ def _existing_items_by_fhir_key(
 ) -> dict[tuple[str, str], Any]:
     """Index existing state facts and mark their retained source kind."""
     existing_items_by_key = {
-        _fhir_fact_item_key(
-            profile_item.get("type"), profile_item.get("value")
-        ): profile_item
+        _fhir_fact_item_key(profile_item.get("type"), profile_item.get("value")): profile_item
         for profile_item in publication_target.get("items", [])
         if isinstance(profile_item, Mapping)
     }
     for existing_item in existing_items_by_key.values():
         if existing_item.get("source_record_id") and "cms_doctors" not in existing_item.get("source_kinds", []):
-            existing_item["source_kinds"] = sorted(
-                {*existing_item.get("source_kinds", []), "state_regulator"}
-            )
+            existing_item["source_kinds"] = sorted({*existing_item.get("source_kinds", []), "state_regulator"})
     return existing_items_by_key
 
 
@@ -183,9 +163,7 @@ def _merge_existing_fhir_item(
     profile_item: Mapping[str, Any],
 ) -> None:
     """Attach one FHIR assertion to its equal existing profile fact."""
-    has_existing_fhir = "provider_directory_fhir" in existing_item.get(
-        "source_kinds", []
-    )
+    has_existing_fhir = "provider_directory_fhir" in existing_item.get("source_kinds", [])
     existing_support_count = max(
         int(existing_item.get("assertion_count") or 0),
         len(existing_item.get("source_record_ids") or []),
@@ -197,7 +175,8 @@ def _merge_existing_fhir_item(
                 "source_kind": source_kind,
                 "assertion_type": existing_item.get("assertion_type"),
                 "verification_status": existing_item.get("verification_status"),
-            } for source_kind in existing_item.get("source_kinds") or ["state_regulator"]
+            }
+            for source_kind in existing_item.get("source_kinds") or ["state_regulator"]
         ]
     fhir_assertion_by_field = {
         "source_kind": "provider_directory_fhir",
@@ -212,12 +191,8 @@ def _merge_existing_fhir_item(
         if has_existing_fhir
         else existing_support_count + fhir_support_total
     )
-    existing_item["source_kinds"] = sorted(
-        {*existing_item.get("source_kinds", []), "provider_directory_fhir"}
-    )
-    existing_item["source_ids"] = sorted(
-        {*existing_item.get("source_ids", []), *profile_item.get("source_ids", [])}
-    )
+    existing_item["source_kinds"] = sorted({*existing_item.get("source_kinds", []), "provider_directory_fhir"})
+    existing_item["source_ids"] = sorted({*existing_item.get("source_ids", []), *profile_item.get("source_ids", [])})
     for count_field in ("source_count", "independent_source_count"):
         if profile_item.get(count_field) is not None:
             existing_item[count_field] = int(profile_item[count_field]) + 1
@@ -262,9 +237,9 @@ def _merge_fhir_fact_group(
     if fact_group.get("_total_unknown"):
         publication_target["_source_total_unknown"] = True
     else:
-        publication_target["_source_reported_total"] = int(
-            publication_target.get("_source_reported_total", 0)
-        ) + int(fact_group.get("total") or len(profile_items))
+        publication_target["_source_reported_total"] = int(publication_target.get("_source_reported_total", 0)) + int(
+            fact_group.get("total") or len(profile_items)
+        )
     publication_target["_source_materialized_count"] = int(
         publication_target.get("_source_materialized_count", 0)
     ) + len(profile_items)
@@ -292,9 +267,7 @@ def _merge_fhir_profile_facts(
     fhir_profile: Mapping[str, Any] | None,
 ) -> None:
     """Merge every supported FHIR fact group into its public category."""
-    fhir_facts = (
-        fhir_profile.get("facts", {}) if isinstance(fhir_profile, Mapping) else {}
-    )
+    fhir_facts = fhir_profile.get("facts", {}) if isinstance(fhir_profile, Mapping) else {}
     if not isinstance(fhir_facts, Mapping):
         return
     for fact_type, fact_group in fhir_facts.items():
@@ -304,26 +277,24 @@ def _merge_fhir_profile_facts(
         profile_items = group.get("items", [])
         if not isinstance(profile_items, list):
             continue
-        if normalized_fact_type not in {
-            "qualification",
-            "taxonomy_qualification",
-            "qualification_detail",
-        } or not profile_items:
+        if (
+            normalized_fact_type
+            not in {
+                "qualification",
+                "taxonomy_qualification",
+                "qualification_detail",
+            }
+            or not profile_items
+        ):
             _merge_fhir_fact_group(categories[category], fact_type, group, profile_items)
             continue
         profile_items_by_public_fact: dict[tuple[str, str], list[Any]] = {}
         for profile_item in profile_items:
-            fact_value = (
-                profile_item.get("value")
-                if isinstance(profile_item, Mapping)
-                else None
-            )
+            fact_value = profile_item.get("value") if isinstance(profile_item, Mapping) else None
             public_fact = _public_fhir_fact(normalized_fact_type, fact_value)
             profile_items_by_public_fact.setdefault(public_fact, []).append(profile_item)
         source_total = int(group.get("total") or len(profile_items))
-        is_partition_complete = (
-            not group.get("truncated") and source_total == len(profile_items)
-        )
+        is_partition_complete = not group.get("truncated") and source_total == len(profile_items)
         for (
             public_fact_type,
             public_category,
@@ -380,11 +351,7 @@ def _fhir_source_rows(
     """Yield only mapping-shaped FHIR source descriptors."""
     if not isinstance(fhir_profile, Mapping):
         return ()
-    return (
-        profile_source
-        for profile_source in fhir_profile.get("sources", [])
-        if isinstance(profile_source, Mapping)
-    )
+    return (profile_source for profile_source in fhir_profile.get("sources", []) if isinstance(profile_source, Mapping))
 
 
 def _finalize_category_group(
@@ -406,9 +373,7 @@ def _finalize_category_group(
     normalized_items = []
     for profile_item in group["items"]:
         normalized_item_by_field = dict(profile_item)
-        normalized_item_by_field["item_id"] = _stable_item_id(
-            npi, category, normalized_item_by_field
-        )
+        normalized_item_by_field["item_id"] = _stable_item_id(npi, category, normalized_item_by_field)
         normalized_items.append(normalized_item_by_field)
     group["items"] = sorted(normalized_items, key=_canonical_item_key)
     group["total"] = len(group["items"])
@@ -418,12 +383,10 @@ def _finalize_category_group(
     source_total_unknown = bool(group.pop("_source_total_unknown", False))
     source_materialized_count = int(group.pop("_source_materialized_count", 0))
     has_unmaterialized_items = (
-        source_reported_total is not None
-        and int(source_reported_total) > source_materialized_count
+        source_reported_total is not None and int(source_reported_total) > source_materialized_count
     )
     if not source_total_unknown and (
-        has_unmaterialized_items
-        or (source_reported_total is not None and group["truncated"])
+        has_unmaterialized_items or (source_reported_total is not None and group["truncated"])
     ):
         group["source_reported_total"] = int(source_reported_total)
 
@@ -437,11 +400,7 @@ def _finalize_profile_categories(
 ) -> None:
     """Select requested categories and finalize every retained group."""
     requested_items = set(requested_categories or STANDARD_CATEGORIES)
-    profile["categories"] = {
-        category: group
-        for category, group in categories.items()
-        if category in requested_items
-    }
+    profile["categories"] = {category: group for category, group in categories.items() if category in requested_items}
     for category, group in profile["categories"].items():
         _finalize_category_group(npi, category, group, include_sensitive)
 

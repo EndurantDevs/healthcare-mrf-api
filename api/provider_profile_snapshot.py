@@ -61,6 +61,7 @@ _PROFILE_TABLES = (
     "provider_profile_source_publication",
     "provider_profile_import_run",
     "provider_profile_fact",
+    "pricing_provider_facility_affiliation",
 )
 _DIRECTORY_TABLES = (
     "provider_directory_address_overlay",
@@ -530,7 +531,9 @@ async def lock_optional_reader_relations(session, relation_names, *, nowait=Fals
             state = postgres_sqlstate(error)
             is_missing = state in {"42P01", "3F000"}
             is_optional_denied = state == "42501" and any(
-                name in {"npi_result_generation", "address_alias_artifact_state_v1"} for _, name in batch
+                name
+                in {"npi_result_generation", "address_alias_artifact_state_v1", "pricing_provider_facility_affiliation"}
+                for _, name in batch
             )
             if not is_missing and not is_optional_denied:
                 raise

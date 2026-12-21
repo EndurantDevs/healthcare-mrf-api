@@ -21,6 +21,7 @@ _FHIR_CATEGORY_BY_FACT = {
     "qualification": "certifications",
     "qualification_detail": "certifications",
     "credential": "certifications",
+    "license": "licenses",
     "specialty": "specialties",
     "role": "services",
     "role_identifier": "services",
@@ -28,7 +29,9 @@ _FHIR_CATEGORY_BY_FACT = {
     "service": "services",
     "organization": "organizations",
     "affiliation": "affiliations",
+    "facility_affiliation": "affiliations",
     "plan_membership": "network_participation",
+    "medicare_enrollment": "network_participation",
     "new_patient_acceptance": "accepting_patients",
     "telehealth": "telehealth",
     "accepting_medicaid": "network_participation",
@@ -42,9 +45,7 @@ _PROFESSIONAL_SUMMARY_FACT_TYPES = {
             "specialty_certification",
         }
     ),
-    "specialties": frozenset(
-        {"area_of_expertise", "specialty", "taxonomy_qualification"}
-    ),
+    "specialties": frozenset({"area_of_expertise", "specialty", "taxonomy_qualification"}),
     "education": frozenset({"education_history", "other_health_degree"}),
     "professional_experience": frozenset({"practice_start", "years_of_practice"}),
     "languages": frozenset({"language"}),
@@ -57,11 +58,7 @@ def _public_fhir_fact(fact_type: str, value: Any) -> tuple[str, str]:
     if not isinstance(value, Mapping):
         return fact_type, category
     coding = value.get("coding")
-    if (
-        fact_type == "qualification"
-        and isinstance(coding, Mapping)
-        and coding.get("text") == "Expertise"
-    ):
+    if fact_type == "qualification" and isinstance(coding, Mapping) and coding.get("text") == "Expertise":
         return "area_of_expertise", "specialties"
     if (
         fact_type == "taxonomy_qualification"
@@ -95,14 +92,8 @@ def _professional_summary_item(
             or fact_type not in _PROFESSIONAL_SUMMARY_FACT_TYPES[category]
             or profile_item.get("sensitive") is True
             or profile_item.get("public_default") is False
-            or any(
-                spelling in f"{fact_type} {display}".casefold()
-                for spelling in ("license", "licence")
-            )
-            or (
-                isinstance(fact_value, Mapping)
-                and license_number(fact_value) is not None
-            )
+            or any(spelling in f"{fact_type} {display}".casefold() for spelling in ("license", "licence"))
+            or (isinstance(fact_value, Mapping) and license_number(fact_value) is not None)
         ):
             continue
         return profile_item
@@ -129,49 +120,28 @@ def _professional_summary(
 ) -> dict[str, Any] | None:
     """Generate cautious prose only for a complete, unpaged public profile."""
     categories = profile.get("categories")
-    if (
-        page_category is not None
-        or not isinstance(categories, Mapping)
-        or set(categories) != set(STANDARD_CATEGORIES)
-    ):
+    if page_category is not None or not isinstance(categories, Mapping) or set(categories) != set(STANDARD_CATEGORIES):
         return None
     selected_items = [
         (category, profile_item)
         for category in _PROFESSIONAL_SUMMARY_FACT_TYPES
-        if (
-            profile_item := _professional_summary_item(category, categories)
-        )
-        is not None
+        if (profile_item := _professional_summary_item(category, categories)) is not None
     ]
     details = [
-        str(profile_item["display"]).strip()
-        for category, profile_item in selected_items
-        if category != "identity"
+        str(profile_item["display"]).strip() for category, profile_item in selected_items if category != "identity"
     ]
     if not details:
         return None
     identity_item = next(
-        (
-            profile_item
-            for category, profile_item in selected_items
-            if category == "identity"
-        ),
+        (profile_item for category, profile_item in selected_items if category == "identity"),
         None,
     )
-    subject = (
-        f" list {_professional_summary_name(identity_item)} and"
-        if identity_item is not None
-        else ""
-    )
+    subject = f" list {_professional_summary_name(identity_item)} and" if identity_item is not None else ""
     return {
         "label": "Generated professional summary",
-        "text": (
-            f"Public source records{subject} report these professional details: "
-            f"{'; '.join(details)}."
-        ),
+        "text": (f"Public source records{subject} report these professional details: {'; '.join(details)}."),
         "authorship": "generated_from_structured_source_data",
         "basis": [
-            {"category": category, "item_id": str(profile_item["item_id"])}
-            for category, profile_item in selected_items
+            {"category": category, "item_id": str(profile_item["item_id"])} for category, profile_item in selected_items
         ],
     }

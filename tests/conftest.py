@@ -37,6 +37,7 @@ def skip_cms_directory_profile_read(monkeypatch):
             return None
 
         monkeypatch.setattr(profile_module, "fetch_cms_npd_projection", no_directory_projection)
+        monkeypatch.setattr(profile_module, "fetch_cms_facility_affiliation_projection", no_directory_projection)
 
 
 @pytest.fixture(autouse=True)

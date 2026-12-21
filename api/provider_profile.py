@@ -31,6 +31,9 @@ from api.provider_profile_composer_parts import (
     _merge_fhir_profile_facts,
     _paginate_profile_category,
 )
+from api.provider_profile_facility_affiliation import (
+    fetch_cms_facility_affiliation_projection,
+)
 from api.provider_profile_public_facts import (
     _professional_summary,
     _public_fhir_fact,
@@ -86,6 +89,7 @@ async def fetch_provider_profile_projection(npi: int, *, include_cms_directory: 
         projection = merge_state_profile_projection(npi, projection, state_projection)
     if include_cms_directory:
         projection = merge_state_profile_projection(npi, projection, await fetch_cms_npd_projection(npi))
+    projection = merge_state_profile_projection(npi, projection, await fetch_cms_facility_affiliation_projection(npi))
     return projection
 
 
@@ -111,7 +115,17 @@ def compose_provider_profile(
     _merge_fhir_profile_facts(categories, fhir_profile)
     _append_fhir_sources(profile, fhir_profile)
     canonicalize_education_category(categories["education"])
-    for category in ("training", "specialties", "services", "certifications"):
+    for category in (
+        "training",
+        "specialties",
+        "services",
+        "certifications",
+        "licenses",
+        "privileges",
+        "organizations",
+        "affiliations",
+        "demographics",
+    ):
         canonicalize_exact_category(categories[category])
     canonicalize_language_category(
         categories["languages"],

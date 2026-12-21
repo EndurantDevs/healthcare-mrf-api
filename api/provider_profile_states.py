@@ -116,8 +116,13 @@ SOURCE_CONTEXT = {
         "Coverage follows supported NPPES-derived license roots."
     ),
     "cms-npd": (
-        "CMS National Provider Directory roles, locations, endpoints, plans and networks are directory-reported. "
-        "Inactive and ended roles are omitted; participation and patient acceptance are not independently verified."
+        "CMS National Provider Directory roles, locations, endpoints, plans, networks, credentials and licenses are "
+        "directory-reported. Inactive and ended roles are omitted; participation and patient acceptance are not "
+        "independently verified."
+    ),
+    "cms-facility-affiliation": (
+        "CMS Medicare facility affiliations are derived from Medicare claims and enrollment filings and reflect "
+        "historical billing relationships, not guaranteed current hospital admitting privileges."
     ),
 }
 

@@ -15,6 +15,7 @@ _NEW_PATIENT_LABELS = {
     "newpatient": "Accepting new patients",
     "accepting": "Accepting new patients",
     "existptonly": "Existing patients only",
+    "existptfam": "Existing patients and family only",
     "existing": "Existing patients only",
     "nopt": "Not accepting new patients",
     "notaccepting": "Not accepting new patients",
@@ -69,13 +70,7 @@ def _code_label(value: Any) -> str:
 
 def _labels_from_codes(value: Any) -> list[str]:
     values = value if isinstance(value, list) else [value]
-    return list(
-        dict.fromkeys(
-            label
-            for label in (_code_label(item) for item in values)
-            if label
-        )
-    )
+    return list(dict.fromkeys(label for label in (_code_label(item) for item in values) if label))
 
 
 def _joined_code_labels(value: Any) -> str:
@@ -114,20 +109,25 @@ def _qualification_display(value: Mapping[str, Any]) -> str:
     coding = _joined_code_labels(value.get("coding"))
     if coding:
         return coding
+    code_codes = _joined_code_labels(value.get("code_codes"))
+    if code_codes:
+        return code_codes
+    code_text = _text(value.get("code_text"))
+    if code_text:
+        return code_text
     issuer = _text(value.get("issuer_display"))
     return f"Qualification issued by {issuer}" if issuer else ""
 
 
 def license_number(value: Mapping[str, Any]) -> str | None:
-    """Return an exact LN identifier value without guessing from other fields."""
+    """Return an exact LN or SL identifier value without guessing from other fields."""
     for identifier in value.get("identifiers") or []:
         if not isinstance(identifier, Mapping):
             continue
         if any(
             isinstance(coding, Mapping)
-            and coding.get("system")
-            == "http://terminology.hl7.org/CodeSystem/v2-0203"
-            and coding.get("code") == "LN"
+            and coding.get("system") == "http://terminology.hl7.org/CodeSystem/v2-0203"
+            and coding.get("code") in {"LN", "SL"}
             for coding in identifier.get("type_codes") or []
         ):
             return _text(identifier.get("value"))
@@ -138,6 +138,10 @@ def _license_display(value: Mapping[str, Any]) -> str:
     number = license_number(value)
     if number is not None:
         return f"License number: {number}" if number else "License"
+    direct_number = _text(value.get("license_number"))
+    if direct_number:
+        state = _text(value.get("state"))
+        return f"{state} license: {direct_number}" if state else f"License number: {direct_number}"
     return ""
 
 
@@ -153,16 +157,36 @@ def _acceptance_display(value: Any) -> str:
     return "; ".join(dict.fromkeys(labels))
 
 
+def _has_supported_telehealth(raw_telehealth: Any) -> bool:
+    if not raw_telehealth:
+        return False
+    entries = raw_telehealth if isinstance(raw_telehealth, list) else [raw_telehealth]
+    for entry in entries:
+        if isinstance(entry, bool):
+            if entry:
+                return True
+            continue
+        if isinstance(entry, Mapping):
+            supported = entry.get("supported")
+            available = entry.get("available")
+            if supported is False or available is False:
+                continue
+            if supported is True or available is True or _code_label(entry) or entry.get("virtual_modalities"):
+                return True
+            continue
+        if _text(entry):
+            return True
+    return False
+
+
 def _role_context_display(value: Mapping[str, Any]) -> str:
     parts = _labels_from_codes(value.get("specialty_codes"))
     if not parts:
         parts = _labels_from_codes(value.get("role_codes"))
-    acceptance = _acceptance_display(
-        value.get("new_patient_acceptance") or value.get("accepting_patients")
-    )
+    acceptance = _acceptance_display(value.get("new_patient_acceptance") or value.get("accepting_patients"))
     if acceptance:
         parts.append(acceptance)
-    if value.get("telehealth"):
+    if _has_supported_telehealth(value.get("telehealth")):
         parts.append("Telehealth available")
     if value.get("accepting_medicaid") is True:
         parts.append("Accepting Medicaid")
@@ -170,7 +194,7 @@ def _role_context_display(value: Mapping[str, Any]) -> str:
 
 
 def _boolean_display(fact_type: str, value: Mapping[str, Any]) -> str:
-    for field_name in ("accepted", "available", "enabled", "reported"):
+    for field_name in ("accepted", "available", "enabled", "reported", "supported", "enrolled"):
         if isinstance(value.get(field_name), bool):
             answer = "Yes" if value[field_name] else "No"
             return f"{_human_label(fact_type)}: {answer}"
@@ -207,48 +231,24 @@ def _organization_display(value: Mapping[str, Any]) -> str:
     if context_parts:
         return f"{name} — {'; '.join(context_parts)}"
     code = _text(value.get("code"))
-    return (
-        f"{name} ({code})"
-        if code and name.casefold() != code.casefold()
-        else name
-    )
+    return f"{name} ({code})" if code and name.casefold() != code.casefold() else name
 
 
 def _plan_membership_display(
     membership_by_field: Mapping[str, Any],
 ) -> str:
     organization = membership_by_field.get("participating_organization")
-    organization_name = (
-        _direct_label(organization)
-        if isinstance(organization, Mapping)
-        else ""
-    )
+    organization_name = _direct_label(organization) if isinstance(organization, Mapping) else ""
     plan_scope = membership_by_field.get("plan_scope")
-    plan_id = (
-        _text(plan_scope.get("plan_id"))
-        if isinstance(plan_scope, Mapping)
-        else ""
-    )
-    plan_year = (
-        _text(plan_scope.get("plan_year"))
-        if isinstance(plan_scope, Mapping)
-        else ""
-    )
+    plan_id = _text(plan_scope.get("plan_id")) if isinstance(plan_scope, Mapping) else ""
+    plan_year = _text(plan_scope.get("plan_year")) if isinstance(plan_scope, Mapping) else ""
     plan_label = plan_id
     if plan_label and plan_year:
         plan_label = f"{plan_label} ({plan_year})"
     if not plan_label:
-        plan_label = _list_summary(
-            membership_by_field.get("insurance_plan_refs") or []
-        )
-    subject = " for ".join(
-        part for part in (organization_name, plan_label) if part
-    )
-    prefix = (
-        f"Payer-reported plan membership: {subject}"
-        if subject
-        else "Payer-reported plan membership"
-    )
+        plan_label = _list_summary(membership_by_field.get("insurance_plan_refs") or [])
+    subject = " for ".join(part for part in (organization_name, plan_label) if part)
+    prefix = f"Payer-reported plan membership: {subject}" if subject else "Payer-reported plan membership"
     if membership_by_field.get("ownership_status") == "not_asserted":
         return f"{prefix}; ownership not asserted"
     return prefix
@@ -273,10 +273,7 @@ def _mapping_summary(value: Mapping[str, Any]) -> str:
 
 
 def _list_summary(value: list[Any]) -> str:
-    labels = [
-        _code_label(item) if isinstance(item, Mapping) else _text(item)
-        for item in value
-    ]
+    labels = [_code_label(item) if isinstance(item, Mapping) else _text(item) for item in value]
     return "; ".join(dict.fromkeys(label for label in labels if label))
 
 

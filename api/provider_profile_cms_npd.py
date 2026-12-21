@@ -25,9 +25,19 @@ SOURCE_KIND = "cms_npd"
 # An optional source must not take the whole profile down.
 _MISSING_RELATION_STATES = frozenset({"42P01", "3F000", "42501"})
 
-# Driven by the practitioner_role (practitioner_npi) index; every nested lookup is a primary-key probe.
+# Driven by practitioner_pkey and practitioner_role (practitioner_npi); every nested lookup is a PK probe.
 _ROLE_SQL = """
-WITH role AS (
+WITH pract AS (
+  SELECT p.npi, p.gender, p.credentials[1:{n}] AS credentials,
+    p.taxonomy_codes[1:{n}] AS taxonomy_codes,
+    p.license_states[1:{n}] AS license_states,
+    p.license_numbers[1:{n}] AS license_numbers,
+    p.license_codes[1:{n}] AS license_codes,
+    p.medicare_enrolled
+  FROM {s}.practitioner p
+  WHERE p.npi = :npi AND p.active IS NOT FALSE
+),
+role AS (
   SELECT r.id, r.organization_id, r.new_patients, r.specialty_codes[1:{n}] AS specialty_codes,
     r.location_ids[1:{n}] AS location_ids, r.endpoint_ids[1:{n}] AS endpoint_ids,
     r.insurance_plan_ids[1:{n}] AS plan_ids,
@@ -53,8 +63,16 @@ SELECT r.id::text AS role_id, r.new_patients, r.specialty_codes,
        AND (p.period_end IS NULL OR p.period_end >= CURRENT_DATE)) AS plans,
   (SELECT jsonb_agg(n.name ORDER BY ref.ord)
      FROM unnest(r.network_ids) WITH ORDINALITY ref(id, ord) JOIN {s}.organization n ON n.id = ref.id
-     WHERE n.name IS NOT NULL) AS networks
-FROM role r LEFT JOIN {s}.organization o ON o.id = r.organization_id
+     WHERE n.name IS NOT NULL) AS networks,
+  pr.gender AS practitioner_gender, pr.credentials AS practitioner_credentials,
+  pr.taxonomy_codes AS practitioner_taxonomy_codes,
+  pr.license_states AS practitioner_license_states,
+  pr.license_numbers AS practitioner_license_numbers,
+  pr.license_codes AS practitioner_license_codes,
+  pr.medicare_enrolled AS practitioner_medicare_enrolled
+FROM pract pr
+FULL OUTER JOIN role r ON TRUE
+LEFT JOIN {s}.organization o ON o.id = r.organization_id
 ORDER BY r.id
 """
 
@@ -129,8 +147,73 @@ def _role_facts(role):
         yield "plan_membership", {"network": {"name": network}}, f"Listed network: {network}"
 
 
+def _practitioner_facts(practitioner_row):
+    """Yield typed CMS NPD practitioner-level facts (gender, credentials, licenses, taxonomy, Medicare)."""
+    gender = str(practitioner_row.get("practitioner_gender") or "").strip()
+    if gender:
+        yield "administrative_gender", {"gender": gender}, gender.title()
+    for credential in practitioner_row.get("practitioner_credentials") or []:
+        credential_text = str(credential or "").strip()
+        if credential_text:
+            yield "credential", credential_text, f"Reported credential: {credential_text}"
+    license_states = list(practitioner_row.get("practitioner_license_states") or [])
+    license_numbers = list(practitioner_row.get("practitioner_license_numbers") or [])
+    license_codes = list(practitioner_row.get("practitioner_license_codes") or [])
+    for idx, raw_license_number in enumerate(license_numbers):
+        license_num = str(raw_license_number or "").strip()
+        if not license_num:
+            continue
+        state_code = str(license_states[idx] or "").strip() if idx < len(license_states) else ""
+        taxonomy_code = str(license_codes[idx] or "").strip() if idx < len(license_codes) else ""
+        license_by_field = {"license_number": license_num}
+        if state_code:
+            license_by_field["state"] = state_code
+        if taxonomy_code:
+            license_by_field["taxonomy_code"] = taxonomy_code
+        yield "license", license_by_field, display_value("license", license_by_field)
+    for raw_taxonomy in practitioner_row.get("practitioner_taxonomy_codes") or []:
+        taxonomy_code = str(raw_taxonomy or "").strip()
+        if taxonomy_code:
+            yield "specialty", {"code": taxonomy_code}, display_value("specialty", {"code": taxonomy_code})
+    if practitioner_row.get("practitioner_medicare_enrolled") is True:
+        enrollment_by_field = {"enrolled": True}
+        yield "medicare_enrollment", enrollment_by_field, display_value("medicare_enrollment", enrollment_by_field)
+
+
+def _merge_directory_facts(items_by_key, record_id, emitted_facts):
+    """Deduplicate identical directory facts and append supporting source record IDs."""
+    for fact_type, fact_value, display in emitted_facts:
+        fact_key = (fact_type, json.dumps(fact_value, sort_keys=True))
+        if fact_key in items_by_key:
+            existing_record_ids = items_by_key[fact_key]["source_record_ids"]
+            if record_id not in existing_record_ids:
+                existing_record_ids.append(record_id)
+                items_by_key[fact_key]["assertion_count"] += 1
+            continue
+        items_by_key[fact_key] = _fact(fact_type, fact_value, display, record_id)
+
+
+def _collect_practitioner_facts(npi, release_id, published_at, practitioner_row, items_by_key, evidence_records):
+    """Append practitioner-level facts and one Practitioner evidence record when present."""
+    practitioner_facts = list(_practitioner_facts(practitioner_row))
+    if not practitioner_facts:
+        return
+    pract_record_id = f"{SOURCE}:{release_id}:Practitioner/{npi}"
+    evidence_records.append(
+        {
+            "source_record_id": pract_record_id,
+            "source_key": SOURCE,
+            "resource_type": "Practitioner",
+            "resource_id": str(npi),
+            "release_id": release_id,
+            "published_at": published_at,
+        }
+    )
+    _merge_directory_facts(items_by_key, pract_record_id, practitioner_facts)
+
+
 def cms_npd_projection(npi, release, role_rows):
-    """Shape the roles like an additional state projection so the existing merge carries them."""
+    """Shape practitioner and role rows like an additional state projection so the existing merge carries them."""
     if not role_rows:
         return None
     release_id = release["release_id"]
@@ -138,6 +221,8 @@ def cms_npd_projection(npi, release, role_rows):
     items_by_key = {}
     evidence_records = []
     for role in role_rows:
+        if role.get("role_id") is None:
+            continue
         record_id = f"{SOURCE}:{release_id}:PractitionerRole/{role['role_id']}"
         evidence_records.append(
             {
@@ -149,13 +234,10 @@ def cms_npd_projection(npi, release, role_rows):
                 "published_at": published_at,
             }
         )
-        for fact_type, fact_value, display in _role_facts(role):
-            key = (fact_type, json.dumps(fact_value, sort_keys=True))
-            if key in items_by_key:
-                items_by_key[key]["source_record_ids"].append(record_id)
-                items_by_key[key]["assertion_count"] += 1
-                continue
-            items_by_key[key] = _fact(fact_type, fact_value, display, record_id)
+        _merge_directory_facts(items_by_key, record_id, _role_facts(role))
+    _collect_practitioner_facts(npi, release_id, published_at, role_rows[0], items_by_key, evidence_records)
+    if not items_by_key:
+        return None
     categories_by_name = {}
     for profile_item in items_by_key.values():
         group = categories_by_name.setdefault(
