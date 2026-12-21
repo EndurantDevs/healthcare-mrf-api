@@ -27,6 +27,8 @@ async def test_profile_source_catalog_identifies_only_registered_profile_importe
         "texas-tmb-profile": {"source_key": "texas-tmb", "display_name": "Texas Medical Board"},
         "washington-doh-profile": {"source_key": "washington-doh", "display_name": "Washington DOH"},
         "connecticut-dcp-profile": {"source_key": "connecticut-dcp", "display_name": "Connecticut DPH/DCP"},
+        "colorado-dora-profile": {"source_key": "colorado-dora", "display_name": "Colorado DORA"},
+        "virginia-bom-profile": {"source_key": "virginia-bom", "display_name": "Virginia Board of Medicine"},
     }
     assert all(
         entry["enqueue_adapter"] == "arq_single_job" for entry in entries if entry["name"] in profile_by_importer

@@ -18,6 +18,8 @@ PROFILE_SOURCES: dict[str, dict[str, str]] = {
     "texas-tmb-profile": {"source_key": "texas-tmb", "display_name": "Texas Medical Board"},
     "washington-doh-profile": {"source_key": "washington-doh", "display_name": "Washington DOH"},
     "connecticut-dcp-profile": {"source_key": "connecticut-dcp", "display_name": "Connecticut DPH/DCP"},
+    "colorado-dora-profile": {"source_key": "colorado-dora", "display_name": "Colorado DORA"},
+    "virginia-bom-profile": {"source_key": "virginia-bom", "display_name": "Virginia Board of Medicine"},
 }
 
 STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
@@ -91,6 +93,20 @@ STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "target_module": "process.connecticut_profile",
         "target_function": "import_profiles",
     },
+    "colorado-dora-profile": {
+        "queue": "arq:ColoradoDORAProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.colorado_profile",
+        "target_function": "import_profiles",
+    },
+    "virginia-bom-profile": {
+        "queue": "arq:VirginiaBOMProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.virginia_profile",
+        "target_function": "import_profiles",
+    },
 }
 
 STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
@@ -104,6 +120,8 @@ STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
         "texas-tmb-profile",
         "washington-doh-profile",
         "connecticut-dcp-profile",
+        "colorado-dora-profile",
+        "virginia-bom-profile",
     }
 )
 

@@ -33,6 +33,8 @@ ILLINOIS_SOURCE_KEY = "illinois-idfpr"
 TEXAS_SOURCE_KEY = "texas-tmb"
 WASHINGTON_SOURCE_KEY = "washington-doh"
 CONNECTICUT_SOURCE_KEY = "connecticut-dcp"
+COLORADO_SOURCE_KEY = "colorado-dora"
+VIRGINIA_SOURCE_KEY = "virginia-bom"
 STATE_SOURCE_KEYS = (
     MASSACHUSETTS_SOURCE_KEY,
     KENTUCKY_SOURCE_KEY,
@@ -44,6 +46,8 @@ STATE_SOURCE_KEYS = (
     TEXAS_SOURCE_KEY,
     WASHINGTON_SOURCE_KEY,
     CONNECTICUT_SOURCE_KEY,
+    COLORADO_SOURCE_KEY,
+    VIRGINIA_SOURCE_KEY,
 )
 SOURCE_FIELDS = (
     "source_key",
@@ -60,6 +64,8 @@ ILLINOIS_SCHEMA_VERSION = "il-idfpr-profile/v1"
 TEXAS_SCHEMA_VERSION = "tx-tmb-profile/v1"
 WASHINGTON_SCHEMA_VERSION = "wa-doh-profile/v1"
 CONNECTICUT_SCHEMA_VERSION = "ct-dcp-profile/v1"
+COLORADO_SCHEMA_VERSION = "co-dora-profile/v1"
+VIRGINIA_SCHEMA_VERSION = "va-bom-profile/v1"
 NEW_YORK_SOURCES = {
     NYPP_SOURCE_KEY: {
         "schema_version": "ny-nypp-education/v1",
@@ -128,6 +134,27 @@ STATE_FACT_TYPES = {
             ("regulatory_actions", "disciplinary_action"),
         }
     ),
+    COLORADO_SOURCE_KEY: frozenset(
+        {
+            ("licenses", "state_licensure_record"),
+            ("specialties", "specialty"),
+            ("regulatory_actions", "disciplinary_action"),
+        }
+    ),
+    VIRGINIA_SOURCE_KEY: frozenset(
+        {
+            ("licenses", "state_licensure_record"),
+            ("education", "education_history"),
+            ("training", "postgraduate_training"),
+            ("certifications", "board_certification"),
+            ("privileges", "staff_privilege"),
+            ("specialties", "specialty"),
+            ("professional_experience", "years_of_practice"),
+            ("academic_appointments", "faculty_appointment"),
+            ("publications", "publication"),
+            ("regulatory_actions", "disciplinary_action"),
+        }
+    ),
     **{source_key: frozenset(source["fact_types"].items()) for source_key, source in NEW_YORK_SOURCES.items()},
 }
 SOURCE_CONTEXT = {
@@ -176,6 +203,16 @@ SOURCE_CONTEXT = {
         "Connecticut physician and resident license registration details and practice addresses are source-reported "
         "from State of Connecticut public credential records. Board certifications, hospital privileges and clinical "
         "experience are not inferred."
+    ),
+    COLORADO_SOURCE_KEY: (
+        "Colorado physician, compact, and training license registration details and self-reported specialties are "
+        "source-reported from Colorado DORA public credential records. Board certifications, hospital privileges "
+        "and clinical experience are not inferred."
+    ),
+    VIRGINIA_SOURCE_KEY: (
+        "Virginia Board of Medicine license details are board-maintained; medical education, postgraduate training, "
+        "board certifications, hospital affiliations, clinical practice years, academic appointments and publications "
+        "are licensee self-reported as of their section update dates and are not independently verified by the Board."
     ),
     "cms-npd": (
         "CMS National Provider Directory roles, locations, endpoints, plans, networks, credentials and licenses are "
@@ -314,6 +351,8 @@ def _validate_state_fact(npi: int, generation_id: str, source_key: str, fact: Ma
         TEXAS_SOURCE_KEY: _validate_texas_fact,
         WASHINGTON_SOURCE_KEY: _validate_washington_fact,
         CONNECTICUT_SOURCE_KEY: _validate_connecticut_fact,
+        COLORADO_SOURCE_KEY: _validate_colorado_fact,
+        VIRGINIA_SOURCE_KEY: _validate_virginia_fact,
     }
     validator = validator_by_source.get(source_key)
     if validator is not None:
@@ -334,6 +373,8 @@ def _validate_state_publication(fact_rows: list[Mapping], descriptor: Mapping, c
         TEXAS_SOURCE_KEY: _validate_texas_publication,
         WASHINGTON_SOURCE_KEY: _validate_washington_publication,
         CONNECTICUT_SOURCE_KEY: _validate_connecticut_publication,
+        COLORADO_SOURCE_KEY: _validate_colorado_publication,
+        VIRGINIA_SOURCE_KEY: _validate_virginia_publication,
     }
     validator = validator_by_source.get(source_key)
     if validator is not None:
@@ -610,6 +651,71 @@ def _validate_connecticut_fact(npi: int, generation_id: str, fact: Mapping) -> N
         schema_version=CONNECTICUT_SCHEMA_VERSION,
         agency="Connecticut Department of Public Health",
         jurisdiction="CT",
+    )
+
+
+def _validate_colorado_publication(fact_rows: list[Mapping], descriptor: Mapping, categories: list) -> None:
+    """Bind Colorado publications to their declared active physician, compact, and training scope."""
+    _validate_socrata_state_publication(
+        fact_rows,
+        descriptor,
+        categories,
+        source_key=COLORADO_SOURCE_KEY,
+        schema_version=COLORADO_SCHEMA_VERSION,
+        agency="Colorado Department of Regulatory Agencies",
+        jurisdiction="CO",
+        allowed_categories={"licenses", "specialties", "regulatory_actions"},
+    )
+
+
+def _validate_colorado_fact(npi: int, generation_id: str, fact: Mapping) -> None:
+    """Keep each public Colorado fact attached to its provider and published generation."""
+    _validate_socrata_state_fact(
+        npi,
+        generation_id,
+        fact,
+        source_key=COLORADO_SOURCE_KEY,
+        schema_version=COLORADO_SCHEMA_VERSION,
+        agency="Colorado Department of Regulatory Agencies",
+        jurisdiction="CO",
+    )
+
+
+def _validate_virginia_publication(fact_rows: list[Mapping], descriptor: Mapping, categories: list) -> None:
+    """Bind Virginia publications to their declared Board of Medicine physician scope."""
+    _validate_socrata_state_publication(
+        fact_rows,
+        descriptor,
+        categories,
+        source_key=VIRGINIA_SOURCE_KEY,
+        schema_version=VIRGINIA_SCHEMA_VERSION,
+        agency="Virginia Board of Medicine",
+        jurisdiction="VA",
+        allowed_categories={
+            "licenses",
+            "education",
+            "training",
+            "certifications",
+            "privileges",
+            "specialties",
+            "professional_experience",
+            "academic_appointments",
+            "publications",
+            "regulatory_actions",
+        },
+    )
+
+
+def _validate_virginia_fact(npi: int, generation_id: str, fact: Mapping) -> None:
+    """Keep each public Virginia fact attached to its provider and published generation."""
+    _validate_socrata_state_fact(
+        npi,
+        generation_id,
+        fact,
+        source_key=VIRGINIA_SOURCE_KEY,
+        schema_version=VIRGINIA_SCHEMA_VERSION,
+        agency="Virginia Board of Medicine",
+        jurisdiction="VA",
     )
 
 
