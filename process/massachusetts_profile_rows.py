@@ -11,18 +11,29 @@ import re
 import unicodedata
 from datetime import date, datetime
 
+from process.massachusetts_profile_extra_rows import extract_language_facts, extract_privilege_facts
 from process.provider_directory_profile import is_valid_npi
 
 SOURCE_KEY = "massachusetts-borim"
 SCHEMA_VERSION = "ma-borim-profile/v1"
 LEGACY_CATEGORIES = ("education", "training")
-PROFILE_CATEGORIES = (*LEGACY_CATEGORIES, "certifications", "specialties")
-EDUCATION_DISPLAY_FIELDS = ("institution", "program_type", "specialty", "graduation_date", "attendance_start", "attendance_end")
+LEGACY_PORTFOLIO_CATEGORIES = (*LEGACY_CATEGORIES, "certifications", "specialties")
+PROFILE_CATEGORIES = (*LEGACY_PORTFOLIO_CATEGORIES, "privileges", "languages")
+EDUCATION_DISPLAY_FIELDS = (
+    "institution",
+    "program_type",
+    "specialty",
+    "graduation_date",
+    "attendance_start",
+    "attendance_end",
+)
 FACT_FORMAT_BY_CATEGORY = {
     "education": ("education_history", "educationAndTrainings.education", EDUCATION_DISPLAY_FIELDS),
     "training": ("postgraduate_training", "educationAndTrainings.trainings[{index}]", EDUCATION_DISPLAY_FIELDS),
     "certifications": ("board_certification", "boardCertifications.{index}", ("certifying_board",)),
     "specialties": ("specialty", "specialties[{index}]", ("text",)),
+    "privileges": ("staff_privilege", "hospitalAffiliations[{index}]", ("institution",)),
+    "languages": ("language", "availableTranslationServices[{index}]", ("language",)),
 }
 
 
@@ -48,16 +59,16 @@ def _names_match(profile, candidate, *, initials):
     if not first or not last or last != other_last:
         return False
     return first == other_first or (
-        initials and bool(other_first) and min(len(first), len(other_first)) == 1
-        and first[0] == other_first[0]
+        initials and bool(other_first) and min(len(first), len(other_first)) == 1 and first[0] == other_first[0]
     )
 
 
 def _match(profile, license_number, candidates):
-    eligible_candidates = [candidate for candidate in candidates if (
-        str(candidate.get("license_number") or "").strip() == license_number
-        and is_valid_npi(candidate.get("npi"))
-    )]
+    eligible_candidates = [
+        candidate
+        for candidate in candidates
+        if (str(candidate.get("license_number") or "").strip() == license_number and is_valid_npi(candidate.get("npi")))
+    ]
     source_npi = profile.get("npiNumber")
     evidence_by_field = {
         "method": "exact_ma_full_license_npi_name",
@@ -69,13 +80,18 @@ def _match(profile, license_number, candidates):
     if source_npi not in (None, ""):
         if not is_valid_npi(source_npi):
             return None, "identity_conflict", {**evidence_by_field, "reason": "invalid_source_npi"}
-        matching_candidates = [candidate for candidate in eligible_candidates if int(candidate["npi"]) == int(source_npi)]
-        if not matching_candidates or not all(_names_match(profile, candidate, initials=True) for candidate in matching_candidates):
+        matching_candidates = [
+            candidate for candidate in eligible_candidates if int(candidate["npi"]) == int(source_npi)
+        ]
+        if not matching_candidates or not all(
+            _names_match(profile, candidate, initials=True) for candidate in matching_candidates
+        ):
             return None, "identity_conflict", {**evidence_by_field, "reason": "source_npi_identity_conflict"}
         return int(source_npi), "deterministic", evidence_by_field
     evidence_by_field["method"] = "exact_ma_full_license_name"
-    matching_npis = {int(candidate["npi"]) for candidate in eligible_candidates
-                     if _names_match(profile, candidate, initials=False)}
+    matching_npis = {
+        int(candidate["npi"]) for candidate in eligible_candidates if _names_match(profile, candidate, initials=False)
+    }
     if len(matching_npis) == 1:
         return matching_npis.pop(), "deterministic", evidence_by_field
     status = "ambiguous" if matching_npis else "identity_conflict" if eligible_candidates else "unmatched"
@@ -95,7 +111,10 @@ def _source_date(raw, field, observed_on):
             parsed, precision = date(int(date_text), 1, 1), "year"
         elif re.fullmatch(r"[0-9]{4}-[0-9]{2}", date_text):
             parsed, precision = date.fromisoformat(date_text + "-01"), "month"
-        elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?", date_text):
+        elif re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?",
+            date_text,
+        ):
             parsed = datetime.fromisoformat(date_text).date()
             precision, normalized = "day", parsed.isoformat()
     except ValueError:
@@ -133,8 +152,12 @@ def _fact(source_record, evidence, category, value_by_field, raw_fields, index, 
         "availability": "available",
         "assertion_type": "self_reported",
         "verification_status": "not_independently_verified",
-        "effective_start": value_by_field.get("attendance_start") if value_by_field.get("attendance_start_precision") != "source" else None,
-        "effective_end": value_by_field.get("attendance_end") if value_by_field.get("attendance_end_precision") != "source" else None,
+        "effective_start": value_by_field.get("attendance_start")
+        if value_by_field.get("attendance_start_precision") != "source"
+        else None,
+        "effective_end": value_by_field.get("attendance_end")
+        if value_by_field.get("attendance_end_precision") != "source"
+        else None,
         "source_json": {
             **evidence,
             "source_key": SOURCE_KEY,
@@ -155,8 +178,11 @@ def _fact(source_record, evidence, category, value_by_field, raw_fields, index, 
 def _parser_evidence(profile, license_number, candidates, evidence):
     if not isinstance(profile, dict) or not profile:
         raise ValueError("massachusetts_profile_object_required")
-    if (not isinstance(profile.get("licenseNumber"), str) or not profile["licenseNumber"].strip()
-            or type(profile.get("licenseMetaId")) is not int):
+    if (
+        not isinstance(profile.get("licenseNumber"), str)
+        or not profile["licenseNumber"].strip()
+        or type(profile.get("licenseMetaId")) is not int
+    ):
         raise ValueError("massachusetts_profile_identity_schema_invalid")
     if not isinstance(license_number, str) or not re.fullmatch(r"[0-9]+", license_number):
         raise ValueError("massachusetts_profile_numeric_license_required")
@@ -214,25 +240,42 @@ def _training_facts(trainings, source_record, evidence, observed_on):
     for index, training in enumerate(trainings):
         value_by_field, flags = _training_value(training, observed_on)
         if value_by_field:
-            facts.append(_fact(
-                source_record, evidence, "training", value_by_field,
-                {key: training.get(key) for key in ("location", "programType", "specialty", "startDate", "endDate")},
-                index, flags,
-            ))
+            facts.append(
+                _fact(
+                    source_record,
+                    evidence,
+                    "training",
+                    value_by_field,
+                    {
+                        key: training.get(key)
+                        for key in ("location", "programType", "specialty", "startDate", "endDate")
+                    },
+                    index,
+                    flags,
+                )
+            )
     return facts
 
 
 def _training_value(training, observed_on):
-    value_by_field = {field: _text(training.get(source_field)) for field, source_field in (
-        ("institution", "location"), ("program_type", "programType"), ("specialty", "specialty"),
-    ) if _text(training.get(source_field))}
+    value_by_field = {
+        field: _text(training.get(source_field))
+        for field, source_field in (
+            ("institution", "location"),
+            ("program_type", "programType"),
+            ("specialty", "specialty"),
+        )
+        if _text(training.get(source_field))
+    }
     flags = []
     for field, source_field in (("attendance_start", "startDate"), ("attendance_end", "endDate")):
         date_fields, date_flags = _source_date(training.get(source_field), field, observed_on)
         value_by_field.update(date_fields)
         flags.extend(date_flags)
-    if (value_by_field.get("attendance_start_precision") == value_by_field.get("attendance_end_precision") == "day"
-            and value_by_field["attendance_start"] > value_by_field["attendance_end"]):
+    if (
+        value_by_field.get("attendance_start_precision") == value_by_field.get("attendance_end_precision") == "day"
+        and value_by_field["attendance_start"] > value_by_field["attendance_end"]
+    ):
         flags.append("training_period_reversed")
     return value_by_field, flags
 
@@ -241,7 +284,9 @@ def _visible_facts(profile, source_record, evidence):
     section = profile.get("educationAndTrainings")
     if section is None:
         return []
-    if not isinstance(section, dict) or (section.get("education") is not None and not isinstance(section["education"], dict)):
+    if not isinstance(section, dict) or (
+        section.get("education") is not None and not isinstance(section["education"], dict)
+    ):
         raise ValueError("massachusetts_profile_education_schema_invalid")
     education = section.get("education") or {}
     institution = _text(education.get("name"))
@@ -252,12 +297,21 @@ def _visible_facts(profile, source_record, evidence):
     observed_on = datetime.fromisoformat(evidence["downloaded_at"]).date()
     value_by_field, flags = _source_date(education.get("graduationDate"), "graduation_date", observed_on)
     value_by_field["institution"] = institution
-    facts = [_fact(source_record, evidence, "education", value_by_field,
-                   {key: education.get(key) for key in ("name", "graduationDate")}, 0, flags)]
+    facts = [
+        _fact(
+            source_record,
+            evidence,
+            "education",
+            value_by_field,
+            {key: education.get(key) for key in ("name", "graduationDate")},
+            0,
+            flags,
+        )
+    ]
     facts.extend(_training_facts(section.get("trainings"), source_record, evidence, observed_on))
-    source_record["normalized_payload"]["quality_flags"] = sorted({
-        flag for fact in facts for flag in fact["source_json"]["quality_flags"]
-    })
+    source_record["normalized_payload"]["quality_flags"] = sorted(
+        {flag for fact in facts for flag in fact["source_json"]["quality_flags"]}
+    )
     return facts
 
 
@@ -287,25 +341,45 @@ def _certification_facts(profile, source_record, evidence):
             if not board_name:
                 raise ValueError("massachusetts_profile_certification_board_missing")
             value_by_field = {
-                "certifying_board": board_name, "board_family": family,
+                "certifying_board": board_name,
+                "board_family": family,
                 "specialties": _reported_specialties(board.get("specialties")),
                 "subspecialties": _reported_specialties(board.get("subspecialties")),
             }
-            facts.append(_fact(
-                source_record, evidence, "certifications", value_by_field,
-                {key: board.get(key) for key in ("boardName", "specialties", "subspecialties")}, f"{family}[{index}]", [],
-            ))
+            facts.append(
+                _fact(
+                    source_record,
+                    evidence,
+                    "certifications",
+                    value_by_field,
+                    {key: board.get(key) for key in ("boardName", "specialties", "subspecialties")},
+                    f"{family}[{index}]",
+                    [],
+                )
+            )
     return facts
 
 
-def _portfolio_facts(profile, source_record, evidence):
+def _portfolio_facts(profile, source_record, evidence, categories):
     facts = _certification_facts(profile, source_record, evidence)
     for index, specialty in enumerate(_reported_specialties(profile.get("specialties"))):
-        facts.append(_fact(
-            source_record, evidence, "specialties", {"text": specialty}, profile["specialties"][index], index, [],
-        ))
+        facts.append(
+            _fact(
+                source_record,
+                evidence,
+                "specialties",
+                {"text": specialty},
+                profile["specialties"][index],
+                index,
+                [],
+            )
+        )
+    if "privileges" in categories:
+        facts.extend(extract_privilege_facts(profile, source_record, evidence, _fact))
+    if "languages" in categories:
+        facts.extend(extract_language_facts(profile, source_record, evidence, _fact))
     if facts and source_record["normalized_payload"]["visibility"] == "education_section_hidden":
-        # The public board and specialty sections have no school-name gate.
+        # The public board, specialty, privilege, and language sections have no school-name gate.
         source_record["normalized_payload"].update(visibility="public", education_visibility="education_section_hidden")
     return facts
 
@@ -322,7 +396,15 @@ def parse_profile(profile, *, license_number, candidates, evidence, categories=L
     yield no facts. The frozen category scope preserves legacy resume behavior.
     The caller owns acquisition, persistence and publication.
     """
-    if categories not in (LEGACY_CATEGORIES, PROFILE_CATEGORIES, list(LEGACY_CATEGORIES), list(PROFILE_CATEGORIES)):
+    valid_scopes = (
+        LEGACY_CATEGORIES,
+        LEGACY_PORTFOLIO_CATEGORIES,
+        PROFILE_CATEGORIES,
+        list(LEGACY_CATEGORIES),
+        list(LEGACY_PORTFOLIO_CATEGORIES),
+        list(PROFILE_CATEGORIES),
+    )
+    if categories not in valid_scopes:
         raise ValueError("massachusetts_profile_categories_invalid")
     evidence_by_field = _parser_evidence(profile, license_number, candidates, evidence)
     source_record = _retained_record(profile, license_number, evidence_by_field)
@@ -332,5 +414,5 @@ def parse_profile(profile, *, license_number, candidates, evidence, categories=L
     source_record.update(matched_npi=npi, match_status=status, match_evidence=match_evidence)
     facts = _visible_facts(profile, source_record, evidence_by_field)
     if "certifications" in categories:
-        facts.extend(_portfolio_facts(profile, source_record, evidence_by_field))
+        facts.extend(_portfolio_facts(profile, source_record, evidence_by_field, categories))
     return source_record, facts

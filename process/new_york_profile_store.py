@@ -381,10 +381,10 @@ def _validate_nysed_receipt(support, run_id, license_number):
         "fact_count",
     }
     _require(
-        outcome in {"acquired", "held", "invalid"}
+        outcome in {"acquired", "held", "invalid", "unavailable"}
         and set(receipt)
         == fields
-        | ({"reason"} if outcome in {"held", "invalid"} else set())
+        | ({"reason"} if outcome in {"held", "invalid", "unavailable"} else set())
         | ({"timeout_retries"} if "timeout_retries" in receipt else set())
         and receipt["schema_version"] == nysed.SCHEMA_VERSION
         and type(receipt["fact_count"]) is int
@@ -408,6 +408,13 @@ def _validate_nysed_receipt(support, run_id, license_number):
             and receipt["fact_count"] == 0
             and support["source_identity"] is None,
             "nysed_invalid_invalid",
+        )
+    elif outcome == "unavailable":
+        _require(
+            receipt["reason"] == "nysed_temporarily_unavailable"
+            and receipt["fact_count"] == 0
+            and support["source_identity"] is None,
+            "nysed_unavailable_invalid",
         )
     else:
         _require(receipt["fact_count"] > 0, "nysed_fact_count_invalid")
@@ -1008,7 +1015,10 @@ class NewYorkProfileStore(SourceProfileStore):
             "bundle_contract" not in manifest or manifest["bundle_contract"] == WITNESS_CONTRACT,
             "bundle_contract_invalid",
         )
-        _require(manifest["max_providers"] is None and manifest["resume_from"] is None, "complete_cohort_required")
+        _require(
+            manifest["max_providers"] is None and (manifest["resume_from"] is None or _sha(manifest["resume_from"])),
+            "complete_cohort_required",
+        )
         _require(
             isinstance(manifest["control_run_id"], str) and manifest["control_run_id"].strip(), "managed_run_required"
         )
@@ -1147,6 +1157,12 @@ class NewYorkProfileStore(SourceProfileStore):
             or metrics.get("invalid_nysed_supports", 0)
             != sum(
                 support["receipt"]["outcome"] == "invalid"
+                for support in counts["bundle_metrics"]["nysed_support"].values()
+            )
+            or type(metrics.get("unavailable_nysed_supports", 0)) is not int
+            or metrics.get("unavailable_nysed_supports", 0)
+            != sum(
+                support["receipt"]["outcome"] == "unavailable"
                 for support in counts["bundle_metrics"]["nysed_support"].values()
             )
             or any(

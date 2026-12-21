@@ -26,6 +26,9 @@ from process.massachusetts_profile_rows import (
     LEGACY_CATEGORIES as LEGACY_CATEGORIES,
 )
 from process.massachusetts_profile_rows import (
+    LEGACY_PORTFOLIO_CATEGORIES as LEGACY_PORTFOLIO_CATEGORIES,
+)
+from process.massachusetts_profile_rows import (
     PROFILE_CATEGORIES as PROFILE_CATEGORIES,
 )
 from process.massachusetts_profile_rows import (
@@ -56,7 +59,11 @@ class MassachusettsProfileStore(SourceProfileStore):
     """Accept historical education runs and the expanded BORIM portfolio."""
 
     def _has_valid_categories(self, categories):
-        return categories in (list(LEGACY_CATEGORIES), list(PROFILE_CATEGORIES))
+        return categories in (
+            list(LEGACY_CATEGORIES),
+            list(LEGACY_PORTFOLIO_CATEGORIES),
+            list(PROFILE_CATEGORIES),
+        )
 
     def _manifest(self, run_by_field):
         manifest = super()._manifest(run_by_field)
@@ -67,7 +74,7 @@ class MassachusettsProfileStore(SourceProfileStore):
             if (
                 manifest["resume_from"] is not None
                 or parent_id != manifest["expected_current_run_id"]
-                or manifest["categories"] != list(PROFILE_CATEGORIES)
+                or manifest["categories"] not in (list(LEGACY_PORTFOLIO_CATEGORIES), list(PROFILE_CATEGORIES))
                 or not isinstance(lineage, dict)
                 or set(lineage) != {"source_run_id", "artifact_id", "manifest_sha256", "response_envelopes_sha256"}
                 or lineage["source_run_id"] != parent_id
