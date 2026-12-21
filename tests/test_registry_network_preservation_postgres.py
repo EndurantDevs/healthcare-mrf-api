@@ -1002,6 +1002,263 @@ async def test_catalog_disappeared_network_preservation_and_validation_gate():
         await connection.close()
 
 
+async def _seed_carried_prior_network(
+    connection,
+    schema_name: str,
+    metadata_gen: str,
+    net_id: int,
+    source_gen: str,
+    source_id: str,
+    coords_by_field: dict,
+    company_id: UUID,
+) -> tuple[UUID, str]:
+    bind_id = uuid4()
+    rel_id = hashlib.sha256(f"rel-carried-{net_id}".encode()).hexdigest()
+    await connection.execute(
+        f"INSERT INTO \"{schema_name}\".registry_fhir_catalog_network VALUES ($1, $2, $3, '[]'::jsonb, false, 1, ARRAY[]::text[], $4)",
+        metadata_gen,
+        net_id,
+        f"Carried Plan {net_id}",
+        f"carried plan {net_id}",
+    )
+    doc_by_field = {
+        **coords_by_field,
+        "source_id": source_id,
+        "source_key": str(net_id),
+        "source_scope": {"organization_id": str(net_id), "source_generation": source_gen},
+        "status": "last_good",
+        "accepted_at": "2026-01-01T00:00:00+00:00",
+        "evidence_sha256": "b" * 64,
+        "evidence_id": f"{source_gen}:Organization/{net_id}",
+    }
+    await connection.execute(
+        f'INSERT INTO "{schema_name}".registry_fhir_catalog_binding VALUES ($1, $2, $3, $4, $5::jsonb)',
+        metadata_gen,
+        net_id,
+        bind_id,
+        source_id,
+        json.dumps(doc_by_field),
+    )
+    await connection.execute(
+        f'INSERT INTO "{schema_name}".registry_fhir_catalog_relationship '
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'acme', 'plan', $8::jsonb)",
+        metadata_gen,
+        rel_id,
+        net_id,
+        source_id,
+        source_gen,
+        bind_id,
+        company_id,
+        json.dumps({"kind": "company", "company_id": str(company_id)}),
+    )
+    return bind_id, rel_id
+
+
+async def _copy_catalog_tables(connection, prev_schema: str, cand_schema: str, cand_gen: str) -> None:
+    await connection.execute(
+        f'INSERT INTO "{cand_schema}".registry_fhir_catalog_source SELECT * FROM "{prev_schema}".registry_fhir_catalog_source'
+    )
+    await connection.execute(
+        f'INSERT INTO "{cand_schema}".registry_fhir_catalog_observation SELECT * FROM "{prev_schema}".registry_fhir_catalog_observation'
+    )
+    await connection.execute(
+        f'INSERT INTO "{cand_schema}".registry_fhir_catalog_network '
+        "(metadata_generation, network_id, display_name, aliases, archived, revision, benefit_codes, search_name) "
+        f'SELECT $1, network_id, display_name, aliases, archived, revision, benefit_codes, search_name FROM "{prev_schema}".registry_fhir_catalog_network',
+        cand_gen,
+    )
+    await connection.execute(
+        f'INSERT INTO "{cand_schema}".registry_fhir_catalog_binding '
+        "(metadata_generation, network_id, binding_id, source_id, document_json) "
+        f'SELECT $1, network_id, binding_id, source_id, document_json FROM "{prev_schema}".registry_fhir_catalog_binding',
+        cand_gen,
+    )
+    await connection.execute(
+        f'INSERT INTO "{cand_schema}".registry_fhir_catalog_relationship '
+        "(metadata_generation, relationship_id, network_id, source_id, source_generation, binding_id, company_id, group_id, company_search, plan_search, document_json) "
+        f'SELECT $1, relationship_id, network_id, source_id, source_generation, binding_id, company_id, group_id, company_search, plan_search, document_json FROM "{prev_schema}".registry_fhir_catalog_relationship',
+        cand_gen,
+    )
+
+
+async def _seed_recovered_catalog_network(
+    connection, cand_schema: str, cand_gen: str, recovered_src: str, coords_by_field: dict
+) -> None:
+    """Project a freshly recovered current network and source into the candidate catalog."""
+    recovered_coords_by_field = {**coords_by_field, "source_id": "src-rec"}
+    await connection.execute(
+        f'INSERT INTO "{cand_schema}".registry_fhir_catalog_source '
+        "VALUES ($1, 'src-rec', $2::jsonb, 'published_normalized', 1, 1, $3)",
+        recovered_src,
+        json.dumps(
+            {
+                "complete": True,
+                "profile": "published_normalized",
+                "source_aliases": ["src-rec"],
+                "coordinates": recovered_coords_by_field,
+            }
+        ),
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    await connection.execute(
+        f"INSERT INTO \"{cand_schema}\".registry_fhir_catalog_network VALUES ($1, 401, 'Recovered Plan', '[]'::jsonb, false, 1, ARRAY[]::text[], 'recovered plan')",
+        cand_gen,
+    )
+    await connection.execute(
+        f"INSERT INTO \"{cand_schema}\".registry_fhir_catalog_binding VALUES ($1, 401, $2, 'src-rec', $3::jsonb)",
+        cand_gen,
+        uuid4(),
+        json.dumps(
+            {
+                **recovered_coords_by_field,
+                "source_key": "401",
+                "source_scope": {"organization_id": "401"},
+                "status": "current",
+                "accepted_at": "2026-01-01T00:00:00+00:00",
+                "evidence_sha256": "d" * 64,
+                "evidence_id": f"{recovered_src}:Organization/401",
+            }
+        ),
+    )
+    await connection.execute(
+        f'INSERT INTO "{cand_schema}".registry_fhir_catalog_observation '
+        "VALUES ($1, 'Organization', '401', 'organization', 0, $2::jsonb)",
+        recovered_src,
+        json.dumps({"id": "401", "source_hash": "d" * 64}),
+    )
+
+
+async def _assert_recovered_catalog_state(
+    connection,
+    schemas: tuple[str, str, str],
+    gens: tuple[str, str],
+    source_vector: list[dict],
+) -> None:
+    """Assert recovered current rows, re-preserved disappeared rows, and validation pass."""
+    control_schema, prev_schema, cand_schema = schemas
+    prev_gen, cand_gen = gens
+    network_rows = await connection.fetch(
+        f'SELECT network_id FROM "{cand_schema}".registry_fhir_catalog_network ORDER BY network_id'
+    )
+    assert [entry["network_id"] for entry in network_rows] == [401, 402, 405]
+    status_rows = await connection.fetch(
+        f"SELECT document_json->>'status' AS status FROM \"{cand_schema}\".registry_fhir_catalog_binding WHERE network_id = 401"
+    )
+    assert [entry["status"] for entry in status_rows] == ["current"]
+    inputs_map = {
+        "metadata_approved_revision": 1,
+        "source_vector_json": source_vector,
+        "mapping_sha256": "f" * 64,
+        "imported_source_inventory": {"token": "e" * 64},
+    }
+    prior_ns = await catalog_validation._resolve_prior_catalog_namespace(
+        connection,
+        f'"{control_schema}"',
+        {
+            "metadata_generation": cand_gen,
+            "custody_json": {"preparation": {"previous_metadata_generation": prev_gen}},
+        },
+        inputs_map,
+    )
+    assert prior_ns == f'"{prev_schema}"'
+    await catalog_validation._validate_sets(
+        connection, f'"{cand_schema}"', cand_gen, inputs_map, control_schema, prior_namespace=prior_ns
+    )
+
+
+async def _setup_carried_recovery_schemas(
+    connection,
+    schemas: tuple[str, str, str],
+    gens: tuple[str, str, str, str, str, str],
+    coords_by_field: dict,
+) -> None:
+    """Populate control, predecessor, and copied candidate schemas with carried-prior networks."""
+    control_schema, prev_schema, cand_schema = schemas
+    prev_gen, cand_gen, surviving_src, recovered_old_src, still_missing_src, retired_src = gens
+    await _create_control_schema(connection, control_schema)
+    await _create_catalog_tables(connection, prev_schema)
+    await _create_catalog_tables(connection, cand_schema)
+    await connection.execute(
+        f'INSERT INTO "{control_schema}".registry_fhir_catalog_snapshot(metadata_generation, schema_name, published_at) VALUES ($1, $2, now())',
+        prev_gen,
+        prev_schema,
+    )
+    await connection.execute(
+        f'INSERT INTO "{control_schema}".network_registry_identity VALUES (401), (402), (405), (406)'
+    )
+    company_id = uuid4()
+    await _seed_candidate_catalog(connection, prev_schema, prev_gen, surviving_src, uuid4(), coords_by_field)
+    for net_id, src_gen, src_id in (
+        (401, recovered_old_src, "src-rec"),
+        (405, still_missing_src, "src-miss"),
+        (406, retired_src, "src-ret"),
+    ):
+        await _seed_carried_prior_network(
+            connection, prev_schema, prev_gen, net_id, src_gen, src_id, coords_by_field, company_id
+        )
+    await _copy_catalog_tables(connection, prev_schema, cand_schema, cand_gen)
+
+
+@pytest.mark.asyncio
+async def test_catalog_carried_network_recovery_and_continued_preservation():
+    """Retire carried-prior rows before projecting recovered networks and re-preserving missing ones."""
+    from process.registry_imported_catalog_preparation import retire_replaced_catalog_sources
+
+    suffix = uuid4().hex[:10]
+    schemas = (f"pres_rec_ctrl_{suffix}", f"pres_rec_prev_{suffix}", f"pres_rec_cand_{suffix}")
+    control_schema, prev_schema, cand_schema = schemas
+    prev_gen, cand_gen = "1" * 64, "2" * 64
+    surviving_src, recovered_old_src, recovered_new_src = "3" * 64, "4" * 64, "5" * 64
+    still_missing_src, retired_src = "6" * 64, "7" * 64
+    coords_by_field = {
+        "source_system": "fhir",
+        "source_id": "src-a",
+        "dataset_schema": "s",
+        "dataset_id": "d",
+        "producer_id": "p",
+        "edition_id": "e",
+    }
+    connection = await asyncpg.connect(_test_dsn())
+    try:
+        await _setup_carried_recovery_schemas(
+            connection,
+            schemas,
+            (prev_gen, cand_gen, surviving_src, recovered_old_src, still_missing_src, retired_src),
+            coords_by_field,
+        )
+        source_entries = [
+            {"source_id": "src-a", "source_generation": surviving_src, "status": "current"},
+            {"source_id": "src-rec", "source_generation": recovered_new_src, "status": "current"},
+        ]
+        snapshot_by_field = {
+            "metadata_generation": cand_gen,
+            "metadata_approved_revision": 1,
+            "source_vector_json": source_entries,
+        }
+        previous_by_field = {
+            "metadata_generation": prev_gen,
+            "schema_name": prev_schema,
+            "source_vector_json": [{"source_id": "src-a", "source_generation": surviving_src, "status": "current"}],
+        }
+        await retire_replaced_catalog_sources(
+            connection, SimpleNamespace(schema_name=cand_schema), snapshot_by_field, previous_by_field, control_schema
+        )
+        await _seed_recovered_catalog_network(connection, cand_schema, cand_gen, recovered_new_src, coords_by_field)
+        summary_by_kind = await preserve_disappeared_catalog_networks(
+            connection,
+            SimpleNamespace(schema_name=cand_schema),
+            snapshot_by_field,
+            previous_by_field,
+            control_schema=control_schema,
+            policy=NetworkPreservationPolicy(retired_network_ids=frozenset({406})),
+        )
+        assert summary_by_kind == {"preserved_networks": 1, "preserved_bindings": 1, "preserved_relationships": 1}
+        await _assert_recovered_catalog_state(connection, schemas, (prev_gen, cand_gen), source_entries)
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{cand_schema}", "{prev_schema}", "{control_schema}" CASCADE')
+        await connection.close()
+
+
 def _build_synthetic_scale_offices(base_key: str):
     prev_offices, stats_entries = [], []
     for net_id in range(1, 201):

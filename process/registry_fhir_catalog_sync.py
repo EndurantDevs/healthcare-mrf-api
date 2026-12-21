@@ -984,7 +984,14 @@ async def _prepare_catalog_candidate_base(
         await create_fhir_catalog_candidate(loader, copy_target, **options_by_name)
     from process.registry_imported_catalog_preparation import retire_replaced_catalog_sources
 
-    await retire_replaced_catalog_sources(loader, copy_target, snapshot, previous, options_by_name["control_schema"])
+    await retire_replaced_catalog_sources(
+        loader,
+        copy_target,
+        snapshot,
+        previous,
+        options_by_name["control_schema"],
+        source_companies_only=source_companies_only,
+    )
     return accounting_by_phase
 
 
