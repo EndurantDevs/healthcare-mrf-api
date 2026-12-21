@@ -291,8 +291,11 @@ def _typed_overlay_select_sql(
     premise_expr: str,
     lat_expr: str,
     long_expr: str,
+    exclude_null_address_key: bool = True,
+    published_at_fallback_sql: str = "now()",
 ) -> str:
     """Emit exact overlay column order and PostgreSQL types for CTAS and INSERT targets."""
+    where_clause = " WHERE stage_row.address_key IS NOT NULL" if exclude_null_address_key else ""
     return (
         "SELECT "
         "stage_row.source_record_id::varchar AS source_record_id, "
@@ -321,10 +324,10 @@ def _typed_overlay_select_sql(
         "stage_row.formatted_address_source::varchar(32) AS formatted_address_source, "
         "COALESCE(stage_row.address_precision, 'street')::varchar(32) AS address_precision, "
         "stage_row.source_updated_at::timestamp AS source_updated_at, "
-        "COALESCE(stage_row.published_at, now())::timestamp AS published_at, "
+        f"COALESCE(stage_row.published_at, {published_at_fallback_sql})::timestamp AS published_at, "
         f"stage_row.{OVERLAY_MEMBER_COLUMN}::varchar[] AS {OVERLAY_MEMBER_COLUMN} "
-        f"FROM ({collapsed_select_sql}) AS stage_row {archive_join_sql} "
-        "WHERE stage_row.address_key IS NOT NULL"
+        f"FROM ({collapsed_select_sql}) AS stage_row {archive_join_sql}"
+        f"{where_clause}"
     )
 
 
@@ -550,6 +553,8 @@ class _OverlaySwapContext:
     strict_content: bool
     run_id: str | None
     run_sample_check: bool = False
+    expected_candidate: overlay_verify.OverlayIntegrityBaseline | None = None
+    require_incumbent_alias_generation: bool = False
 
 
 async def _recover_after_swap_failure(
@@ -608,6 +613,42 @@ async def _drop_rollback_best_effort(
     return round(time.monotonic() - cleanup_started, 3), {}
 
 
+async def _execute_swap_and_verify(
+    fhir: Any,
+    swap_ctx: _OverlaySwapContext,
+    rollback_relation: str,
+    captured_revisions: list[tuple[int, str]],
+) -> tuple[dict[str, Any], float, float]:
+    from process import provider_directory_address_overlay_cutover as overlay_cutover
+
+    cutover_started = time.monotonic()
+    with overlay_cutover.capture_overlay_promotion_revisions() as captured_revisions_local:
+        captured_revisions[:] = []
+        try:
+            await fhir._swap_address_overlay_stage(
+                swap_ctx.schema,
+                swap_ctx.stage_table,
+                swap_ctx.stage_ref,
+                swap_ctx.target_ref,
+                replace(swap_ctx.build_fence, rollback_relation=rollback_relation),
+            )
+        finally:
+            captured_revisions.extend(captured_revisions_local)
+    cutover_seconds = round(time.monotonic() - cutover_started, 3)
+    verify_started = time.monotonic()
+    post_swap_report = await overlay_verify.verify_post_swap_against_rollback(
+        fhir,
+        swap_ctx.schema,
+        fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
+        rollback_relation,
+        swap_ctx.baseline,
+        strict_content=swap_ctx.strict_content,
+        run_sample_check=swap_ctx.run_sample_check or not swap_ctx.strict_content,
+        expected_candidate=swap_ctx.expected_candidate,
+    )
+    return post_swap_report, cutover_seconds, round(time.monotonic() - verify_started, 3)
+
+
 async def _swap_and_verify_overlay_stage(
     fhir: Any,
     swap_ctx: _OverlaySwapContext,
@@ -616,7 +657,7 @@ async def _swap_and_verify_overlay_stage(
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Atomically swap retaining a rollback copy, verify live parity, then optionally drop rollback."""
     from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
+    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
 
     owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or swap_ctx.run_id
     rollback_relation = _overlay_rollback_table_name(fhir, owner_run_id)
@@ -625,30 +666,16 @@ async def _swap_and_verify_overlay_stage(
     incumbent_alias_generation: int | None = None
     captured_revisions: list[tuple[int, str]] = []
     try:
-        incumbent_alias_generation = await overlay_verify.capture_incumbent_alias_generation(fhir, swap_ctx.schema)
-        cutover_started = time.monotonic()
-        with overlay_cutover.capture_overlay_promotion_revisions() as captured_revisions:
-            await fhir._swap_address_overlay_stage(
-                swap_ctx.schema,
-                swap_ctx.stage_table,
-                swap_ctx.stage_ref,
-                swap_ctx.target_ref,
-                replace(swap_ctx.build_fence, rollback_relation=rollback_relation),
-            )
-        cutover_seconds = round(time.monotonic() - cutover_started, 3)
-        verify_started = time.monotonic()
-        post_swap_report = await overlay_verify.verify_post_swap_against_rollback(
-            fhir,
-            swap_ctx.schema,
-            fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
-            rollback_relation,
-            swap_ctx.baseline,
-            strict_content=swap_ctx.strict_content,
-            run_sample_check=swap_ctx.run_sample_check or not swap_ctx.strict_content,
+        incumbent_alias_generation = await overlay_verify.capture_incumbent_alias_generation(
+            fhir, swap_ctx.schema, required=swap_ctx.require_incumbent_alias_generation and require_revision
+        )
+        post_swap_report, cutover_seconds, post_swap_seconds = await _execute_swap_and_verify(
+            fhir, swap_ctx, rollback_relation, captured_revisions
         )
     except BaseException:
         expected_revision = captured_revisions[-1] if captured_revisions else None
-        await overlay_verify.drain_overlay_cleanup(
+        await overlay_stage_ops.drain_overlay_cleanup_if_unbound(
+            fhir,
             _recover_after_swap_failure(
                 fhir,
                 swap_ctx,
@@ -656,10 +683,9 @@ async def _swap_and_verify_overlay_stage(
                 incumbent_alias_generation,
                 expected_publication_revision=expected_revision,
                 require_revision=require_revision,
-            )
+            ),
         )
         raise
-    post_swap_seconds = round(time.monotonic() - verify_started, 3)
     cleanup_seconds, cleanup_note_by_key = await _drop_rollback_best_effort(
         fhir, rollback_relation, rollback_ref, retain_rollback=retain_rollback
     )
@@ -1167,6 +1193,17 @@ async def _promote_rekey_stage(
     return {"skipped": True, "reason": "null_incumbent_address_keys_present"}, {}
 
 
+@dataclass(frozen=True)
+class _RekeyOverlayContext:
+    schema: str
+    target_ref: str
+    build_fence: Any
+    owner_run_id: str | None
+    run_id: str | None
+    total_started: float
+    cancel_check: Any
+
+
 async def _run_rekey_stage_and_swap(
     fhir: Any,
     schema: str,
@@ -1178,42 +1215,11 @@ async def _run_rekey_stage_and_swap(
     total_started: float,
     cancel_check: Any,
 ) -> dict[str, Any]:
-    stage_table = fhir._address_overlay_stage_table_name(owner_run_id)
-    stage_ref = fhir._qt(schema, stage_table)
-    orphan_cleanup = await fhir._cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
-    baseline = await overlay_verify.capture_overlay_integrity_baseline(fhir, target_ref)
-    is_stage_created = False
-    try:
-        stage_metric_by_name, materializer = await _populate_rekey_stage(
-            fhir,
-            schema,
-            stage_table,
-            stage_ref,
-            target_ref,
-            baseline=baseline,
-            run_id=run_id,
-            cancel_check=cancel_check,
-        )
-        is_stage_created = True
-        stage_table, stage_ref = await _maybe_partition_heap_stage(
-            fhir, schema, stage_table, stage_ref, owner_run_id=owner_run_id
-        )
-        stage_metric_by_name["orphan_stage_cleanup"] = orphan_cleanup
-        swap_ctx = _OverlaySwapContext(schema, stage_table, stage_ref, target_ref, build_fence, baseline, False, run_id)
-        post_swap_report, swap_timing_by_phase = await _promote_rekey_stage(fhir, swap_ctx)
-        return _assemble_overlay_publish_metrics(
-            fhir,
-            operation=OVERLAY_REKEY_TARGET,
-            target_ref=target_ref,
-            stage_metric_by_name=stage_metric_by_name,
-            post_swap_report=post_swap_report,
-            phase_second_by_name={**swap_timing_by_phase, "total_seconds": round(time.monotonic() - total_started, 3)},
-            extra_by_name={"rekey_materializer": materializer},
-        )
-    except BaseException:
-        if is_stage_created:
-            await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
-        raise
+    """Dispatch rekeying to the direct partitioned builder or legacy heap path."""
+    from process import provider_directory_address_overlay_rekey_native as overlay_rekey_native
+
+    ctx = _RekeyOverlayContext(schema, target_ref, build_fence, owner_run_id, run_id, total_started, cancel_check)
+    return await overlay_rekey_native.run_rekey_stage_and_swap(fhir, ctx)
 
 
 async def rekey_provider_directory_address_overlay(

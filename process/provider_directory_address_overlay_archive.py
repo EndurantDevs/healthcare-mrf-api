@@ -51,6 +51,23 @@ def missing_addresses_sql(stage_ref, archive_ref, missing_ref):
     """
 
 
+async def _stage_missing_addresses(fhir, stage_ref, archive_ref, missing_ref):
+    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
+    from process import provider_directory_address_overlay_role_parallel as role_parallel
+
+    statement = missing_addresses_sql(stage_ref, archive_ref, missing_ref)
+    if (
+        overlay_alias_fast._uses_real_database(fhir)
+        and not overlay_alias_fast._has_outer_transaction(fhir)
+        and not role_parallel._is_admitted_overlay_build(fhir)
+    ):
+        async with fhir.db.transaction():
+            await fhir.db.status("SET LOCAL work_mem = '512MB';")
+            await fhir.db.status("SET LOCAL max_parallel_workers_per_gather = 8;")
+            return fhir._coerce_rowcount(await fhir.db.status(statement))
+    return fhir._coerce_rowcount(await fhir.db.status(statement))
+
+
 async def archive_missing(fhir, schema, stage_ref):
     """Add the stage's keyed addresses the archive lacks, for every source in the stage."""
     if not _is_archive_writable(fhir) or not await fhir._is_table_present(schema, ARCHIVE_TABLE):
@@ -59,9 +76,7 @@ async def archive_missing(fhir, schema, stage_ref):
     missing_table = fhir._address_overlay_stage_table_name(fhir.overlay_keys._BUILD_SCOPE.get()[0])
     missing_ref = fhir._unscoped_qt(schema, missing_table)
     try:
-        staged = fhir._coerce_rowcount(
-            await fhir.db.status(missing_addresses_sql(stage_ref, fhir._qt(schema, ARCHIVE_TABLE), missing_ref))
-        )
+        staged = await _stage_missing_addresses(fhir, stage_ref, fhir._qt(schema, ARCHIVE_TABLE), missing_ref)
         if not staged:
             return {"staged": 0, "inserted": 0}
         # The dataset fence is held as on the Location archive path: a moved dataset gets no archive rows from this build.

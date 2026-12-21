@@ -411,32 +411,63 @@ def create_overlay_leaf_like_sql(
     )
 
 
+def overlay_partition_index_statements_by_role(
+    fhir: Any,
+    schema: str,
+    table_name: str,
+    *,
+    if_not_exists: bool = False,
+    only: bool = False,
+) -> dict[str, str]:
+    """Generate the exact 7 canonical partition-compatible overlay indexes keyed by role suffix."""
+    table_ref = fhir._qt(schema, table_name)
+    target_clause = f"ONLY {table_ref}" if only else table_ref
+    guard = "IF NOT EXISTS " if if_not_exists else ""
+    quote_ident = fhir._q
+    index_name = fhir._address_overlay_index_name
+    return {
+        "source_record_idx": (
+            f"CREATE UNIQUE INDEX {guard}{quote_ident(index_name(table_name, 'source_record_idx'))} "
+            f"ON {target_clause} (source_record_id, source_id);"
+        ),
+        "source_run_resource_idx": (
+            f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'source_run_resource_idx'))} "
+            f"ON {target_clause} (source_id, last_seen_run_id, resource_type, resource_id);"
+        ),
+        "npi_premise_key_idx": (
+            f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'npi_premise_key_idx'))} "
+            f"ON {target_clause} (npi, premise_key) WHERE premise_key IS NOT NULL;"
+        ),
+        "phone_idx": (
+            f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'phone_idx'))} "
+            f"ON {target_clause} (phone_number, npi) "
+            f"WHERE phone_number IS NOT NULL AND phone_number::text <> ''::text;"
+        ),
+        "npi_idx": f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'npi_idx'))} ON {target_clause} (npi);",
+        "address_key_idx": (
+            f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'address_key_idx'))} "
+            f"ON {target_clause} (address_key);"
+        ),
+        "source_idx": (
+            f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'source_idx'))} ON {target_clause} (source_id);"
+        ),
+    }
+
+
 def overlay_partition_index_statements(
     fhir: Any,
     schema: str,
     table_name: str,
     *,
     if_not_exists: bool = False,
+    only: bool = False,
 ) -> list[str]:
     """Generate the exact 7 canonical partition-compatible overlay indexes."""
-    table_ref = fhir._qt(schema, table_name)
-    guard = "IF NOT EXISTS " if if_not_exists else ""
-    quote_ident = fhir._q
-    index_name = fhir._address_overlay_index_name
-    return [
-        f"CREATE UNIQUE INDEX {guard}{quote_ident(index_name(table_name, 'source_record_idx'))} "
-        f"ON {table_ref} (source_record_id, source_id);",
-        f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'source_run_resource_idx'))} "
-        f"ON {table_ref} (source_id, last_seen_run_id, resource_type, resource_id);",
-        f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'npi_premise_key_idx'))} "
-        f"ON {table_ref} (npi, premise_key) WHERE premise_key IS NOT NULL;",
-        f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'phone_idx'))} "
-        f"ON {table_ref} (phone_number, npi) "
-        f"WHERE phone_number IS NOT NULL AND phone_number::text <> ''::text;",
-        f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'npi_idx'))} ON {table_ref} (npi);",
-        f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'address_key_idx'))} ON {table_ref} (address_key);",
-        f"CREATE INDEX {guard}{quote_ident(index_name(table_name, 'source_idx'))} ON {table_ref} (source_id);",
-    ]
+    return list(
+        overlay_partition_index_statements_by_role(
+            fhir, schema, table_name, if_not_exists=if_not_exists, only=only
+        ).values()
+    )
 
 
 _INDEX_CATALOG_SQL = """

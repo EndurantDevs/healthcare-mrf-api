@@ -575,7 +575,7 @@ async def remaining_build_seconds(fhir: Any, admission: NonprofileAdmission) -> 
 
 
 @asynccontextmanager
-async def nonprofile_sql_transaction(fhir: Any, admission: NonprofileAdmission):
+async def nonprofile_sql_transaction(fhir: Any, admission: NonprofileAdmission, *, use_repeatable_read: bool = False):
     """Clamp and verify the actual backend used by every admitted full-artifact statement."""
     native = importlib.import_module("process.entity_address_unified")
 
@@ -591,9 +591,25 @@ async def nonprofile_sql_transaction(fhir: Any, admission: NonprofileAdmission):
         ("statement_timeout", f"{timeout_ms}ms"),
         ("lock_timeout", f"{timeout_ms}ms"),
     )
-    async with native.entity_address_tuned_transaction(
-        fhir.db, settings, native._sql_literal, native.logger, temp_file_limit_bytes=limit
-    ):
+    tuned_tx = (
+        native.entity_address_tuned_transaction(
+            fhir.db,
+            settings,
+            native._sql_literal,
+            native.logger,
+            temp_file_limit_bytes=limit,
+            use_repeatable_read=True,
+        )
+        if use_repeatable_read
+        else native.entity_address_tuned_transaction(
+            fhir.db,
+            settings,
+            native._sql_literal,
+            native.logger,
+            temp_file_limit_bytes=limit,
+        )
+    )
+    async with tuned_tx:
         valid = await fhir.db.scalar(
             "SELECT current_setting('temp_file_limit') <> '-1' "
             "AND pg_size_bytes(current_setting('temp_file_limit'))=:limit "
@@ -612,11 +628,14 @@ async def nonprofile_sql_transaction(fhir: Any, admission: NonprofileAdmission):
 
 
 @asynccontextmanager
-async def active_nonprofile_sql_transaction(fhir: Any):
+async def active_nonprofile_sql_transaction(fhir: Any, *, use_repeatable_read: bool = False):
     """Bound a complete CMS worker query group; preserve ordinary import behavior."""
     admission = _ACTIVE.get()
     if admission is None or fhir._PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.get() is not None:
         yield
+    elif use_repeatable_read:
+        async with nonprofile_sql_transaction(fhir, admission, use_repeatable_read=True):
+            yield
     else:
         async with nonprofile_sql_transaction(fhir, admission):
             yield

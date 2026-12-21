@@ -1003,7 +1003,7 @@ async def test_compact_rekey_precreate_safe_and_migration_rechecks_guard(monkeyp
         _address_overlay_stage_table_name=lambda _owner=None: "stage_precreate",
         _cleanup_orphan_address_overlay_stages=AsyncMock(return_value={}),
         _drop_address_overlay_stage_best_effort=AsyncMock(),
-        _provider_directory_relation_attribute=AsyncMock(side_effect=["r", "p"]),
+        _provider_directory_relation_attribute=AsyncMock(side_effect=["r", "r", "p"]),
     )
     baseline = SimpleNamespace(has_existing_members=True, null_address_key_count=0)
     monkeypatch.setattr(
