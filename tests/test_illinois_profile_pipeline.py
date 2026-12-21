@@ -20,7 +20,8 @@ from api.provider_profile_states import (
 )
 from process import control_lifecycle
 from process import source_profile_result_archive as archive
-from process.illinois_profile_binding import bind_illinois_provider
+from process.illinois_profile import _dedupe_eligible_by_license, _index_candidates_by_license
+from process.illinois_profile_binding import bind_illinois_provider, decide_registry_binding, normalize_il_license
 from process.illinois_profile_roster import (
     PHYSICIAN_DESCRIPTION,
     build_roster_index,
@@ -238,3 +239,88 @@ def test_illinois_control_and_worker_registration():
     assert archive.SOURCES["illinois-idfpr-profile"] == ("illinois-idfpr", SCHEMA_VERSION, "IL")
     assert ILLINOIS_SOURCE_KEY in STATE_SOURCE_KEYS
     assert escape("x") == "x"
+
+
+def test_illinois_license_normalization_and_valid_binding():
+    """Verify IL 036 license normalization, middle-name compatibility, and Type-2 filtering."""
+    assert normalize_il_license("036-000007") == "036000007"
+    assert normalize_il_license("036.000007") == "036000007"
+    assert normalize_il_license("36000007") == "036000007"
+    assert normalize_il_license("36-000007") == "036000007"
+    assert normalize_il_license("125000007") is None
+
+    roster_by_field = {"first_name": "ALEX MORGAN", "middle": "", "last_name": "EXAMPLE", "suffix": "MD"}
+    candidates = [
+        _registry_candidate(license_number="036-000007", first_name="Alex", middle_name="M", suffix=""),
+        _registry_candidate(
+            license_number="036-000007",
+            taxonomy_occurrence_checksum=102,
+            first_name="Alex",
+            middle_name="",
+            taxonomy="390200000X",
+            joined_taxonomy_code="390200000X",
+            taxonomy_grouping="Student, Health Care",
+        ),
+        _registry_candidate(
+            npi=1000000012,
+            joined_npi=1000000012,
+            entity_type_code=2,
+            first_name=None,
+            middle_name=None,
+            last_name=None,
+        ),
+    ]
+    decision = decide_registry_binding(roster_by_field, "036000007", candidates, snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA)
+    assert decision["status"] == "deterministic"
+    assert decision["npi"] == SYNTHETIC_NPI
+
+
+def test_illinois_binding_rejects_conflicts_and_non_physicians():
+    """Verify conflicting middle tokens, non-physician taxonomies, and org-only rows do not bind."""
+    roster_by_field = {"first_name": "ALEX MORGAN", "middle": "", "last_name": "EXAMPLE", "suffix": "MD"}
+    conflict = decide_registry_binding(
+        roster_by_field,
+        "036000007",
+        [_registry_candidate(first_name="Alex", middle_name="R")],
+        snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA,
+    )
+    assert conflict["status"] == "identity_conflict"
+
+    multi_middle_conflict = decide_registry_binding(
+        {"first_name": "ALEX", "middle": "MORGAN R", "last_name": "EXAMPLE", "suffix": "MD"},
+        "036000007",
+        [_registry_candidate(first_name="Alex", middle_name="Morgan T")],
+        snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA,
+    )
+    assert multi_middle_conflict["status"] == "identity_conflict"
+
+    non_md = decide_registry_binding(
+        roster_by_field,
+        "036000007",
+        [_registry_candidate(taxonomy_grouping="Other Service Providers")],
+        snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA,
+    )
+    assert non_md["status"] == "identity_conflict"
+
+    org_only = decide_registry_binding(
+        roster_by_field,
+        "036000007",
+        [_registry_candidate(entity_type_code=2, first_name=None, last_name=None)],
+        snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA,
+    )
+    assert org_only["status"] == "unmatched"
+
+
+def test_illinois_roster_dedup_and_normalized_candidate_index():
+    """Verify duplicate Socrata rows per 036 license collapse cleanly and index normalizes hyphenated licenses."""
+    row_a = _roster_row(lastmodifieddate="06/01/2026")
+    row_b = _roster_row(lastmodifieddate="06/02/2026")
+    roster = parse_roster([row_a, row_b], evidence=_roster_evidence())
+    assert len(roster["records"]) == 2
+    deduped = _dedupe_eligible_by_license(roster["records"])
+    assert len(deduped) == 1
+    assert len(deduped[0]["originals"]) == 2
+
+    indexed = _index_candidates_by_license({"registry_rows": [_registry_candidate(license_number="036-000007")]})
+    assert "036000007" in indexed
+    assert len(indexed["036000007"]) == 1
