@@ -31,6 +31,10 @@ from api.provider_profile_composer_parts import (
     _merge_fhir_profile_facts,
     _paginate_profile_category,
 )
+from api.provider_profile_enrichment import (
+    fetch_nationwide_enrichment_projections,
+    merge_nationwide_enrichment_projections,
+)
 from api.provider_profile_facility_affiliation import (
     fetch_cms_facility_affiliation_projection,
 )
@@ -90,6 +94,11 @@ async def fetch_provider_profile_projection(npi: int, *, include_cms_directory: 
     if include_cms_directory:
         projection = merge_state_profile_projection(npi, projection, await fetch_cms_npd_projection(npi))
     projection = merge_state_profile_projection(npi, projection, await fetch_cms_facility_affiliation_projection(npi))
+    projection = merge_nationwide_enrichment_projections(
+        npi,
+        projection,
+        await fetch_nationwide_enrichment_projections(npi),
+    )
     return projection
 
 
@@ -125,6 +134,8 @@ def compose_provider_profile(
         "organizations",
         "affiliations",
         "demographics",
+        "network_participation",
+        "program_reports",
     ):
         canonicalize_exact_category(categories[category])
     canonicalize_language_category(
