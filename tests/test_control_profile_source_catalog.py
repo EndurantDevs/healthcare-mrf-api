@@ -24,6 +24,7 @@ async def test_profile_source_catalog_identifies_only_registered_profile_importe
         "rhode-island-doh-profile": {"source_key": "rhode-island-doh", "display_name": "Rhode Island DOH"},
         "new-york-nypp-profile": {"source_key": "new-york-nypp", "display_name": "New York Physician Profile"},
         "illinois-idfpr-profile": {"source_key": "illinois-idfpr", "display_name": "Illinois IDFPR"},
+        "texas-tmb-profile": {"source_key": "texas-tmb", "display_name": "Texas Medical Board"},
     }
     assert all(
         entry["enqueue_adapter"] == "arq_single_job" for entry in entries if entry["name"] in profile_by_importer
