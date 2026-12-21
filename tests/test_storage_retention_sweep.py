@@ -774,3 +774,32 @@ async def test_unreadable_candidate_defers_generations_and_keeps_sweeping(monkey
     assert report["steps"]["network_generations"] == {"state": "deferred", "reason": "candidate_unreadable"}
     assert report["steps"]["openaddresses_old_table"]["tables"] == ["openaddresses_geocode_old"]
     assert any("unreadable candidate" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_sweep_wires_provider_geo_search_generations_step(monkeypatch):
+    """Scheduled sweep passes data_schema, should_execute, and hold_build_lock to geo-search retirement."""
+    geo_step_mock = AsyncMock(
+        return_value={
+            "state": "retired",
+            "tables": ["provider_geo_search_g50"],
+            "deferred": ["provider_geo_search_g51"],
+        }
+    )
+    monkeypatch.setattr(sweep, "retire_superseded_network_generations", AsyncMock(return_value={"state": "noop"}))
+    monkeypatch.setattr(
+        sweep, "retire_unpublished_fhir_catalog_candidates", AsyncMock(return_value={"state": "retired", "schemas": []})
+    )
+    monkeypatch.setattr(sweep, "retire_provider_geo_search_generations", geo_step_mock)
+    connection = _FakeConnection(existing_relations=_full_relations())
+
+    report_by_field = await sweep.run_storage_retention_sweep(
+        connection, data_schema="mrf", control_schema="registry", keep_recent=1, should_execute=True
+    )
+
+    assert report_by_field["steps"]["provider_geo_search_generations"] == {
+        "state": "retired",
+        "tables": ["provider_geo_search_g50"],
+        "deferred": ["provider_geo_search_g51"],
+    }
+    geo_step_mock.assert_awaited_once_with(connection, schema="mrf", should_execute=True)
