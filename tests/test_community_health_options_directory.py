@@ -315,7 +315,7 @@ async def test_legacy_spool_and_invalid_provider_fail(monkeypatch, tmp_path):
             )
 
     monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", str(tmp_path))
-    monkeypatch.setattr(cho.tempfile, "gettempdir", lambda: "/nonexistent-temp-root")
+    monkeypatch.setattr(cho.publisher.tempfile, "gettempdir", lambda: "/nonexistent-temp-root")
     spool_dir = tmp_path / cho.SOURCE_ID / "legacy-run"
     spool_dir.mkdir(parents=True)
     with closing(sqlite3.connect(spool_dir / "capture.sqlite")) as database:
@@ -399,7 +399,7 @@ async def test_import_uses_candidate_writer_only_after_completed_capture(monkeyp
         return len(data)
 
     monkeypatch.setattr(cho, "acquire_directory", acquire)
-    monkeypatch.setattr(integration.source_policy, "is_source_storage_required", lambda: False)
+    monkeypatch.setattr(cho.publisher.source_policy, "is_source_storage_required", lambda: False)
     import_result = await integration.import_group(
         directory, source_by_field, run_id="run", persist=persist, progress_callback=None, cancel_check=_nop
     )
