@@ -475,3 +475,84 @@ def test_composer_serves_uhc_organization_membership_and_exact_lineage():
             "api_base": "https://providermrf.uhc.com",
         }
     ]
+
+
+def _dedup_fhir_profile() -> dict:
+    return {
+        "generation_id": "fhir-gen-dedup",
+        "sources": [{"source_id": "payer-a"}, {"source_id": "payer-b"}, {"source_id": "payer-c"}],
+        "facts": {
+            "language": {
+                "items": [
+                    {"value": {"text": "Eng"}, "source_ids": ["payer-a"]},
+                    {"value": {"codes": [{"code": "en", "display": "English"}]}, "source_ids": ["payer-b"]},
+                ],
+                "total": 2,
+            },
+            "new_patient_acceptance": {
+                "items": [
+                    {
+                        "value": {"code": "newpt", "from_network_ref": "Organization/net-1"},
+                        "source_ids": ["payer-a"],
+                        "source_count": 1,
+                        "independent_source_count": 1,
+                    },
+                    {
+                        "value": {"code": "newpt", "from_network_ref": "Organization/net-2"},
+                        "source_ids": ["payer-b"],
+                        "source_count": 1,
+                        "independent_source_count": 1,
+                    },
+                    {
+                        "value": {"code": "newpt", "from_network_ref": "Organization/net-3"},
+                        "source_ids": ["payer-c"],
+                        "source_count": 1,
+                        "independent_source_count": 1,
+                    },
+                ],
+                "total": 3,
+            },
+        },
+    }
+
+
+def test_composer_deduplicates_new_patient_acceptance_and_merges_iso3_language_labels():
+    """Collapse per-network new_patient_acceptance duplicates and merge ISO-3 text language labels."""
+    from api.provider_profile import compose_provider_profile_evidence
+    from process.provider_directory_profile_fast_extract import extract_role_facts
+
+    fhir_profile_by_field = _dedup_fhir_profile()
+    composed = compose_provider_profile(1000000491, state_projection=None, fhir_profile=fhir_profile_by_field)
+    assert composed is not None
+    assert [language_item["display"] for language_item in composed["categories"]["languages"]["items"]] == [
+        "English (en)"
+    ]
+    acceptance_items = composed["categories"]["accepting_patients"]["items"]
+    assert [acceptance_item["display"] for acceptance_item in acceptance_items] == ["Accepting new patients"]
+    assert acceptance_items[0]["value"] == {"code": "newpt"}
+    assert acceptance_items[0]["source_ids"] == ["payer-a", "payer-b", "payer-c"]
+    assert acceptance_items[0]["source_count"] == 3
+    assert acceptance_items[0]["independent_source_count"] == 3
+    assert acceptance_items[0]["assertion_count"] == 3
+
+    evidence = compose_provider_profile_evidence(
+        provider_profile=composed,
+        state_projection=None,
+        fhir_evidence={"facts": fhir_profile_by_field["facts"]},
+    )
+    assert evidence is not None
+    assert len(evidence["sources"]["provider_directory_fhir"]["facts"]["new_patient_acceptance"]["items"]) == 3
+
+    extracted_role_facts = extract_role_facts(
+        {
+            "active": True,
+            "new_patient_acceptance": [
+                {"code": "newpt", "from_network_ref": "Organization/net-1"},
+                {"code": "newpt", "from_network_ref": "Organization/net-2"},
+            ],
+        },
+        {},
+        "2026-12-21",
+    )
+    assert len({fact_key for _, fact_key, _ in extracted_role_facts}) == 1
+    assert extracted_role_facts[0][2] == {"code": "newpt"}

@@ -250,6 +250,74 @@ _CODE_ALIASES = {
     "zho": "zh",
     "zul": "zu",
 }
+_LABEL_CODE_ALIASES = frozenset(
+    {
+        "afr",
+        "alb",
+        "amh",
+        "ara",
+        "bos",
+        "bul",
+        "ces",
+        "chi",
+        "cmn",
+        "cze",
+        "deu",
+        "dut",
+        "ell",
+        "eng",
+        "engl",
+        "est",
+        "fas",
+        "fil",
+        "fra",
+        "fre",
+        "fren",
+        "geo",
+        "ger",
+        "germ",
+        "gre",
+        "guj",
+        "hat",
+        "heb",
+        "hin",
+        "hrv",
+        "hun",
+        "hye",
+        "ita",
+        "ital",
+        "jpn",
+        "kan",
+        "kat",
+        "khm",
+        "kor",
+        "lav",
+        "nld",
+        "por",
+        "ron",
+        "rus",
+        "russ",
+        "slk",
+        "slv",
+        "som",
+        "spa",
+        "span",
+        "sqi",
+        "srp",
+        "swa",
+        "swe",
+        "tam",
+        "tel",
+        "tgl",
+        "tha",
+        "tur",
+        "ukr",
+        "urd",
+        "vie",
+        "yue",
+        "zho",
+    }
+)
 _HISTORICAL_FRENCH_CODES = frozenset({"fro", "frm"})
 _UNKNOWN_CODE_KEYS = {
     "n a",
@@ -376,7 +444,17 @@ def _labels(value: Any) -> list[str]:
 
 
 def _matched_labels(labels: list[str]) -> list[tuple[str, str]]:
-    return [_LANGUAGE_BY_LABEL[label_key] for label in labels if (label_key := _label_key(label)) in _LANGUAGE_BY_LABEL]
+    matched_languages: list[tuple[str, str]] = []
+    for label in labels:
+        label_key = _label_key(label)
+        if label_key in _LANGUAGE_BY_LABEL:
+            matched_languages.append(_LANGUAGE_BY_LABEL[label_key])
+        elif label_key in _LABEL_CODE_ALIASES:
+            alias_code = _CODE_ALIASES[label_key]
+            display = _DISPLAY_BY_CODE.get(alias_code)
+            if display:
+                matched_languages.append((alias_code, display))
+    return matched_languages
 
 
 def _matched_codes(

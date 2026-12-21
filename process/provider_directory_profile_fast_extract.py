@@ -454,12 +454,19 @@ def _extract_mapping_list_facts(fact_type: str, raw_entries: Any) -> list[tuple[
     if not isinstance(raw_entries, list):
         return []
     extracted_facts: list[tuple[str, str, dict[str, Any]]] = []
+    should_strip_refs = fact_type == "new_patient_acceptance"
     for raw_entry in raw_entries:
         if not isinstance(raw_entry, Mapping) or not raw_entry:
             continue
         cleaned_by_field = {
-            field_name: field_value for field_name, field_value in raw_entry.items() if field_value is not None
+            field_name: field_value
+            for field_name, field_value in raw_entry.items()
+            if field_value is not None and not (should_strip_refs and str(field_name).endswith(("_ref", "_refs")))
         }
+        if not cleaned_by_field and should_strip_refs:
+            cleaned_by_field = {
+                field_name: field_value for field_name, field_value in raw_entry.items() if field_value is not None
+            }
         if cleaned_by_field:
             extracted_facts.append((fact_type, fact_key_hex(compact_json(cleaned_by_field)), cleaned_by_field))
     return extracted_facts
