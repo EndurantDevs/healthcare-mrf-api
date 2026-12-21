@@ -22,10 +22,50 @@ from process.massachusetts_profile_rows import _hash
 from process.provider_directory_profile import is_valid_npi
 
 _LICENSE_RE = re.compile(r"036[0-9]{6}")
+_IL_LICENSE_NORMALIZE_RE = re.compile(r"0?36[-.\s]?([0-9]{6})")
+_GENERATIONAL_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
+_ALLOWED_SUFFIXES = frozenset({"", "md", "do", "phd", "mph"} | _GENERATIONAL_SUFFIXES)
+
+
+def normalize_il_license(value: Any) -> str | None:
+    """Normalize observed Illinois 036 physician license variants to canonical 9-digit form."""
+    if not isinstance(value, str):
+        return None
+    match = _IL_LICENSE_NORMALIZE_RE.fullmatch(value.strip())
+    return f"036{match.group(1)}" if match else None
 
 
 def _norm_name(value: str) -> str:
     return " ".join(value.split()).casefold()
+
+
+def _name_tokens(first: str, middle: str) -> list[str]:
+    combined = f"{first} {middle}"
+    return [tok.strip(".,") for tok in combined.casefold().split() if tok.strip(".,")]
+
+
+def _is_token_compatible(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if len(left) == 1 and right.startswith(left):
+        return True
+    return len(right) == 1 and left.startswith(right)
+
+
+def _is_middle_tokens_compatible(roster_mid: list[str], reg_mid: list[str]) -> bool:
+    if not roster_mid or not reg_mid:
+        return True
+    return all(_is_token_compatible(left, right) for left, right in zip(roster_mid, reg_mid, strict=False))
+
+
+def _is_suffix_compatible(roster_identity: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
+    reg_suffix = _norm_name(candidate.get("suffix") or "").strip(".")
+    if reg_suffix not in _ALLOWED_SUFFIXES:
+        return False
+    roster_suffix = _norm_name(str(roster_identity.get("suffix") or "")).strip(".")
+    if roster_suffix in _GENERATIONAL_SUFFIXES and reg_suffix in _GENERATIONAL_SUFFIXES:
+        return roster_suffix == reg_suffix
+    return True
 
 
 def _is_matching_candidate(roster_identity: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
@@ -41,24 +81,25 @@ def _is_matching_candidate(roster_identity: Mapping[str, Any], candidate: Mappin
         or not isinstance(candidate.get("taxonomy"), str)
         or not candidate["taxonomy"].strip()
         or candidate.get("joined_taxonomy_code") != candidate["taxonomy"]
-        or candidate.get("taxonomy_grouping") != "Allopathic & Osteopathic Physicians"
     ):
         return False
-    if _norm_name(candidate.get("suffix") or "") not in {"", "md", "do"}:
+    if not _is_suffix_compatible(roster_identity, candidate):
         return False
-    for roster_field, registry_field in (
-        ("first_name", "first_name"),
-        ("middle", "middle_name"),
-        ("last_name", "last_name"),
-    ):
-        reg_value = candidate.get(registry_field)
-        if reg_value is None and registry_field == "middle_name":
-            reg_value = ""
-        if not isinstance(reg_value, str):
-            return False
-        if _norm_name(str(roster_identity.get(roster_field) or "")) != _norm_name(reg_value):
-            return False
-    return True
+    reg_first = candidate.get("first_name")
+    reg_last = candidate.get("last_name")
+    reg_middle = candidate.get("middle_name") or ""
+    if not isinstance(reg_first, str) or not isinstance(reg_last, str) or not isinstance(reg_middle, str):
+        return False
+    if _norm_name(str(roster_identity.get("last_name") or "")) != _norm_name(reg_last):
+        return False
+    roster_tokens = _name_tokens(
+        str(roster_identity.get("first_name") or ""),
+        str(roster_identity.get("middle") or ""),
+    )
+    reg_tokens = _name_tokens(reg_first, reg_middle)
+    if not roster_tokens or not reg_tokens or roster_tokens[0] != reg_tokens[0]:
+        return False
+    return _is_middle_tokens_compatible(roster_tokens[1:], reg_tokens[1:])
 
 
 def decide_registry_binding(
@@ -68,13 +109,15 @@ def decide_registry_binding(
     *,
     snapshot_sha256: str,
 ) -> dict[str, Any]:
-    """Bind one exact Illinois 036 license and legal name against IL registry occurrences."""
+    """Bind one Illinois 036 license and legal name against individual IL registry occurrences."""
     if not _LICENSE_RE.fullmatch(license_number):
         raise ValueError("illinois_binding_license_invalid")
     exact_indexes = [
         idx
         for idx, cand in enumerate(candidates)
-        if cand.get("license_state") == "IL" and (cand.get("license_number") or "").strip() == license_number
+        if cand.get("license_state") == "IL"
+        and normalize_il_license(cand.get("license_number")) == license_number
+        and cand.get("entity_type_code") == 1
     ]
     exact_candidates = [candidates[idx] for idx in exact_indexes]
     decision_by_field = {
@@ -92,7 +135,9 @@ def decide_registry_binding(
         for field in ("first_name", "last_name")
     ):
         return {**decision_by_field, "status": "identity_conflict", "reason": "source_name_incomplete"}
-    if not all(_is_matching_candidate(roster_identity, cand) for cand in exact_candidates):
+    if not all(_is_matching_candidate(roster_identity, cand) for cand in exact_candidates) or not any(
+        cand.get("taxonomy_grouping") == "Allopathic & Osteopathic Physicians" for cand in exact_candidates
+    ):
         return {**decision_by_field, "status": "identity_conflict", "reason": "registry_identity_conflict"}
     npis = {cand["npi"] for cand in exact_candidates}
     if len(npis) != 1:
@@ -214,7 +259,8 @@ def bind_illinois_provider(
             roster_index=roster_index,
             tab_captures=tab_captures,
         )
+    deduped_facts = list({fact["fact_id"]: fact for fact in facts}.values())
     source_record_by_field["normalized_payload"]["quality_flags"] = sorted(
-        {flag for fact in facts for flag in fact["source_json"].get("quality_flags", ())}
+        {flag for fact in deduped_facts for flag in fact["source_json"].get("quality_flags", ())}
     )
-    return source_record_by_field, facts
+    return source_record_by_field, deduped_facts

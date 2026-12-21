@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
 import os
 from collections import defaultdict
@@ -27,7 +29,7 @@ from process import illinois_profile_acquisition as acquisition
 from process import illinois_profile_registry as registry
 from process.control_cancel import raise_if_cancelled
 from process.florida_mqa_profile import _upsert_rows
-from process.illinois_profile_binding import bind_illinois_provider
+from process.illinois_profile_binding import bind_illinois_provider, normalize_il_license
 from process.illinois_profile_roster import build_roster_index
 from process.illinois_profile_rows import SCHEMA_VERSION, SOURCE_KEY
 from process.illinois_profile_store import CATEGORIES, COVERAGE_SCOPE, IMPORTER, completion, store
@@ -135,13 +137,32 @@ async def _persist_batch(source_records: list[dict[str, Any]], retained_facts: l
             await _upsert_rows(ProviderProfileFact, retained_facts, "fact_id")
 
 
+_TAB_FETCH_CONCURRENCY = 8
+
+
 def _index_candidates_by_license(snapshot: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     candidates_by_license: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for registry_row in snapshot["registry_rows"]:
-        lic = (registry_row.get("license_number") or "").strip()
+        lic = normalize_il_license(registry_row.get("license_number"))
         if lic:
             candidates_by_license[lic].append(registry_row)
     return candidates_by_license
+
+
+def _dedupe_eligible_by_license(roster_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse duplicate Socrata rows for the same active 036 license into one canonical record."""
+    merged_by_license: dict[str, dict[str, Any]] = {}
+    for candidate in sorted(
+        (rec for rec in roster_records if rec["status"] == "eligible"),
+        key=lambda rec: (rec["identity"]["license_number"], rec["row_sha256"]),
+    ):
+        license_number = candidate["identity"]["license_number"]
+        existing = merged_by_license.get(license_number)
+        if existing is None:
+            merged_by_license[license_number] = copy.deepcopy(candidate)
+        else:
+            existing["originals"].extend(copy.deepcopy(candidate["originals"]))
+    return list(merged_by_license.values())
 
 
 async def _capture_provider_tabs(
@@ -171,6 +192,56 @@ async def _capture_provider_tabs(
     )
 
 
+async def _fetch_chunk_tabs(
+    ctx: dict[str, Any],
+    task: dict[str, Any],
+    session: aiohttp.ClientSession,
+    plan: _RunPlan,
+    chunk_items: list[tuple[int, dict[str, Any]]],
+    *,
+    run_id: str,
+) -> list[dict[str, tuple[str, dict[str, Any]]]]:
+    if plan.skip_profile_tabs:
+        return [{} for _ in chunk_items]
+    semaphore = asyncio.Semaphore(_TAB_FETCH_CONCURRENCY)
+
+    async def _bounded_capture(index: int, roster_record: dict[str, Any]) -> dict[str, tuple[str, dict[str, Any]]]:
+        async with semaphore:
+            await raise_if_cancelled(ctx, task)
+            return await _capture_provider_tabs(session, plan, roster_record, run_id=run_id, index=index)
+
+    return list(await asyncio.gather(*(_bounded_capture(idx, rec) for idx, rec in chunk_items)))
+
+
+def _bind_chunk(
+    chunk_items: list[tuple[int, dict[str, Any]]],
+    chunk_captures: list[dict[str, tuple[str, dict[str, Any]]]],
+    *,
+    plan: _RunPlan,
+    candidates_by_license: dict[str, list[dict[str, Any]]],
+    snapshot_sha256: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    source_records: list[dict[str, Any]] = []
+    retained_facts: list[dict[str, Any]] = []
+    tabs_fetched = 0
+    for (index, roster_record), captures_by_tab in zip(chunk_items, chunk_captures, strict=True):
+        if captures_by_tab:
+            tabs_fetched += 1
+        license_number = roster_record["identity"]["license_number"]
+        source_record, facts = bind_illinois_provider(
+            roster_record,
+            roster_index=plan.roster_index,
+            candidates=candidates_by_license.get(license_number, []),
+            snapshot_sha256=snapshot_sha256,
+            roster_evidence=plan.roster_evidence,
+            row_number=index,
+            tab_captures=captures_by_tab,
+        )
+        source_records.append(source_record)
+        retained_facts.extend(facts)
+    return source_records, retained_facts, tabs_fetched
+
+
 async def _run_claimed(
     ctx: dict[str, Any],
     task: dict[str, Any],
@@ -179,36 +250,33 @@ async def _run_claimed(
 ) -> dict[str, Any]:
     """Acquire optional profile tabs, bind each physician, persist batches, and complete the run."""
     candidates_by_license = _index_candidates_by_license(plan.snapshot)
-    source_records: list[dict[str, Any]] = []
-    retained_facts: list[dict[str, Any]] = []
+    snapshot_sha256 = run_by_field["source_manifest"]["snapshot_sha256"]
     total_facts = 0
     tabs_fetched = 0
+    total_records = len(plan.eligible_records)
     timeout = aiohttp.ClientTimeout(total=60, connect=20, sock_read=30)
     async with aiohttp.ClientSession(timeout=timeout, headers=acquisition._HEADERS) as session:
-        for index, roster_record in enumerate(plan.eligible_records, 1):
+        for batch_start in range(0, total_records, 250):
             await raise_if_cancelled(ctx, task)
-            license_number = roster_record["identity"]["license_number"]
-            captures_by_tab = await _capture_provider_tabs(
-                session, plan, roster_record, run_id=run_by_field["run_id"], index=index
+            chunk_items = [
+                (batch_start + offset + 1, rec)
+                for offset, rec in enumerate(plan.eligible_records[batch_start : batch_start + 250])
+            ]
+            chunk_captures = await _fetch_chunk_tabs(
+                ctx, task, session, plan, chunk_items, run_id=run_by_field["run_id"]
             )
-            if captures_by_tab:
-                tabs_fetched += 1
-            source_record, facts = bind_illinois_provider(
-                roster_record,
-                roster_index=plan.roster_index,
-                candidates=candidates_by_license.get(license_number, []),
-                snapshot_sha256=run_by_field["source_manifest"]["snapshot_sha256"],
-                roster_evidence=plan.roster_evidence,
-                row_number=index,
-                tab_captures=captures_by_tab,
+            source_records, retained_facts, chunk_tabs = _bind_chunk(
+                chunk_items,
+                chunk_captures,
+                plan=plan,
+                candidates_by_license=candidates_by_license,
+                snapshot_sha256=snapshot_sha256,
             )
-            source_records.append(source_record)
-            retained_facts.extend(facts)
-            total_facts += len(facts)
-            if len(source_records) == 250 or index == len(plan.eligible_records):
-                await _persist_batch(source_records, retained_facts)
-                source_records, retained_facts = [], []
-                _progress(task, "retaining", index, len(plan.eligible_records))
+            tabs_fetched += chunk_tabs
+            total_facts += len(retained_facts)
+            await raise_if_cancelled(ctx, task)
+            await _persist_batch(source_records, retained_facts)
+            _progress(task, "retaining", batch_start + len(chunk_items), total_records)
     metrics_by_name = {
         "acquisition_complete": True,
         "responses": len(plan.eligible_records),
@@ -273,10 +341,7 @@ async def _prepare_run(
     write_new_json(directory / "snapshot.json", snapshot)
 
     roster, roster_evidence = await acquisition.acquire_roster(directory, run_id=run_id, artifact_id=artifact_id)
-    eligible_records = sorted(
-        (candidate for candidate in roster["records"] if candidate["status"] == "eligible"),
-        key=lambda candidate: candidate["identity"]["license_number"],
-    )
+    eligible_records = _dedupe_eligible_by_license(roster["records"])
     selected_records = (
         eligible_records[: params.max_providers] if params.max_providers is not None else eligible_records
     )

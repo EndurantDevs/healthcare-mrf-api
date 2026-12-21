@@ -24,7 +24,7 @@ from process.massachusetts_profile_acquisition import encoded_json, write_new_js
 ROSTER_URL = "https://data.illinois.gov/resource/pzzh-kp68.csv"
 PROFILE_START_URL = "https://idfprapps.illinois.gov/applications/professionprofile/default.aspx"
 PROFILE_DETAIL_URL = "https://idfprapps.illinois.gov/Applications/ProfessionProfile/ProfileDetails.aspx"
-REQUEST_INTERVAL_SECONDS = 0.5
+REQUEST_INTERVAL_SECONDS = 0.1
 MAX_ROSTER_BYTES = 128 * 1024 * 1024
 MAX_HTML_BYTES = 1_000_000
 _HIDDEN_INPUT_RE = re.compile(r'<input[^>]+name="([^"]+)"[^>]*value="([^"]*)"')
@@ -166,14 +166,28 @@ async def acquire_provider_tabs(
     row_number: int,
 ) -> dict[str, tuple[str, dict[str, Any]]]:
     """Acquire and retain Tab 1, Tab 3, and Tab 4 HTML for one active Illinois physician."""
+    first_name = str(raw_roster_row.get("first_name") or "").strip()
+    last_name = str(raw_roster_row.get("last_name") or "").strip()
+    city = str(raw_roster_row.get("city") or "").strip()
+    issue_date_mdy = str(raw_roster_row.get("original_issue_date") or "").strip()
     captured = await _fetch_provider_tabs_once(
         session,
-        first_name=str(raw_roster_row.get("first_name") or "").strip(),
-        last_name=str(raw_roster_row.get("last_name") or "").strip(),
-        city=str(raw_roster_row.get("city") or "").strip(),
+        first_name=first_name,
+        last_name=last_name,
+        city=city,
         target_display_name=display_name,
-        target_issue_date_mdy=str(raw_roster_row.get("original_issue_date") or "").strip(),
+        target_issue_date_mdy=issue_date_mdy,
     )
+    if not captured and city:
+        first_token = first_name.split()[0] if first_name else ""
+        captured = await _fetch_provider_tabs_once(
+            session,
+            first_name=first_token,
+            last_name=last_name,
+            city="",
+            target_display_name=display_name,
+            target_issue_date_mdy=issue_date_mdy,
+        )
     await asyncio.sleep(REQUEST_INTERVAL_SECONDS)
     if not captured:
         return {}
