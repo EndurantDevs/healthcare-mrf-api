@@ -86,7 +86,19 @@ def _sessions(cases, directory):
     return sessions
 
 
+def _assert_completed_metrics(run, artifacts, bundle, metrics):
+    if run["source_manifest"].get("bundle_contract") == worker.WITNESS_CONTRACT:
+        assert {key: value for key, value in bundle["acquisition"].items() if key != "nysed_support"} == {
+            key: value for key, value in metrics.items() if key != "bundle"
+        }
+        assert metrics["bundle"] == profile_store.bundle_reference(artifacts[0])
+        return
+    assert "bundle" not in metrics and metrics == bundle["acquisition"]
+
+
 def _install_store(monkeypatch, state):
+    """Install synthetic store, database, and completion hooks for managed NYPP tests."""
+
     async def claim(run):
         profile_store.store._manifest(run)
         state.run = copy.deepcopy(run)
@@ -113,10 +125,7 @@ def _install_store(monkeypatch, state):
         assert state.claimed and not state.failed
         artifacts = [row for model, rows, _ in state.writes if model == worker.ProviderProfileArtifact for row in rows]
         bundle = profile_store.store._bundle(run, artifacts)
-        assert {key: value for key, value in bundle["acquisition"].items() if key != "nysed_support"} == {
-            key: value for key, value in metrics.items() if key != "bundle"
-        }
-        assert metrics["bundle"] == profile_store.bundle_reference(artifacts[0])
+        _assert_completed_metrics(run, artifacts, bundle, metrics)
         state.published = run["run_id"]
         return {"published": True, **metrics}
 
@@ -165,6 +174,9 @@ def managed_case(tmp_path, monkeypatch):
     monkeypatch.setenv("HLTHPRT_NYPP_MAX_RETAINED_BYTES", str(1024**3))
     monkeypatch.setenv("HLTHPRT_NYPP_DEADLINE_SECONDS", "120")
     monkeypatch.setenv("HLTHPRT_NYPP_MAX_BUNDLE_BYTES", str(512 * 1024 * 1024))
+    role_policy = tmp_path.resolve() / "role-policy.json"
+    role_policy.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv(worker.ROLE_POLICY_ENVIRONMENT, str(role_policy))
     monkeypatch.setattr(worker, "ensure_tables", AsyncMock())
     monkeypatch.setattr(worker, "load_role_policy", lambda: {})
     monkeypatch.setattr(worker, "enqueue_live_progress", lambda **kwargs: None)
@@ -601,3 +613,30 @@ async def test_bundle_budget_holds_before_adding_metadata_or_publishing(managed_
         await worker.import_profiles({}, TASK)
     assert state.failed and not state.published and not state.writes
     assert not (state.directory / "manifest.json").exists()
+
+
+async def test_ordinary_mode_persists_records_without_mounted_role_policy(managed_case, tmp_path, monkeypatch):
+    state = managed_case(_cases())
+    monkeypatch.setenv(worker.ROLE_POLICY_ENVIRONMENT, str(tmp_path / "missing-role-policy.json"))
+    monkeypatch.setattr(
+        worker,
+        "load_role_policy",
+        lambda: pytest.fail("ordinary mode must not require mounted role policy"),
+    )
+    persisted_records, persisted_facts = [], []
+
+    async def capture_flush(records, facts):
+        persisted_records.extend(records)
+        persisted_facts.extend(facts)
+        records.clear()
+        facts.clear()
+
+    monkeypatch.setattr(worker.resilience, "flush_ordinary_records", capture_flush)
+    result = await worker.import_profiles({}, TASK)
+    assert result["acquired_profiles"] == 4 and result["held_attempts"] == 2
+    assert "bundle_contract" not in state.run["source_manifest"]
+    manifest = state.writes[0][1][0]["metadata_json"]
+    assert "bundle_contract" not in manifest
+    assert "bundle" not in result
+    assert "nysed_support" in result
+    assert len(persisted_records) == 4 and len(persisted_facts) == 4

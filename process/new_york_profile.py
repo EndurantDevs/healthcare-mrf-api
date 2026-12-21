@@ -46,7 +46,7 @@ from process.new_york_profile_store import (
     witnessed_profile,
 )
 from process.provider_profile_source_store import _now, ensure_tables
-from process.source_profile_result_pins import load_role_policy
+from process.source_profile_result_pins import ROLE_POLICY_ENVIRONMENT, load_role_policy
 
 logger = logging.getLogger(__name__)
 NYSED_FILES = {
@@ -230,9 +230,15 @@ async def _capture_inputs(ctx, task, directory, budget, prior_dir=None):
     return snapshot_pin, row_count, cohort
 
 
-def _run_row(task, snapshot_pin, row_count, cohort, previous, *, resume_from=None):
+def has_mounted_role_policy() -> bool:
+    """Return whether an independent role-policy file is mounted for witness publication."""
+    configured_path = os.getenv(ROLE_POLICY_ENVIRONMENT, "").strip()
+    return bool(configured_path) and Path(configured_path).is_file()
+
+
+def _run_row(task, snapshot_pin, row_count, cohort, previous, *, resume_from=None, is_witnessed=True):
     manifest_by_field = {
-        "bundle_contract": WITNESS_CONTRACT,
+        **({"bundle_contract": WITNESS_CONTRACT} if is_witnessed else {}),
         "control_run_id": task["run_id"],
         "expected_current_run_id": previous,
         "max_providers": None,
@@ -371,8 +377,9 @@ async def _acquire_profile(ctx, task, root, directory, run_id, loaded, api_key, 
 
 
 def _artifact(run, cohort, profiles, metrics_by_field, directory, budget):
+    is_witnessed = run["source_manifest"].get("bundle_contract") == WITNESS_CONTRACT
     bundle_by_field = {
-        "bundle_contract": WITNESS_CONTRACT,
+        **({"bundle_contract": WITNESS_CONTRACT} if is_witnessed else {}),
         "schema_version": SCHEMA_VERSION,
         "run_id": run["run_id"],
         "source_manifest": run["source_manifest"],
@@ -425,12 +432,7 @@ def _append_profile(profiles, metrics_by_field, license_number, descriptor, supp
     metrics_by_field.update(counts_by_field)
 
 
-async def _run_claimed(ctx, task, run, cohort, directory, api_key, budget):
-    _progress(task, "retaining", 0, len(cohort["roots"]))
-    (directory / "profiles").mkdir(mode=0o700)
-    (directory / "nysed").mkdir(mode=0o700)
-    loaded = RegistrySnapshot(directory / "snapshot.json", snapshot_sha256=run["source_manifest"]["snapshot_sha256"])
-    profiles_by_license = {}
+def _initial_metrics(run, cohort, profiles_by_license, budget, *, is_witnessed):
     metrics_by_field = {
         "acquisition_complete": False,
         "transport_failures": 0,
@@ -444,7 +446,7 @@ async def _run_claimed(ctx, task, run, cohort, directory, api_key, budget):
     }
     budget["bundle_bytes"] = _json_size(
         {
-            "bundle_contract": WITNESS_CONTRACT,
+            **({"bundle_contract": WITNESS_CONTRACT} if is_witnessed else {}),
             "schema_version": SCHEMA_VERSION,
             "run_id": run["run_id"],
             "source_manifest": run["source_manifest"],
@@ -454,19 +456,32 @@ async def _run_claimed(ctx, task, run, cohort, directory, api_key, budget):
         },
         budget["max_bundle_bytes"],
     )
+    return metrics_by_field
+
+
+async def _run_claimed(ctx, task, run, cohort, directory, api_key, budget):
+    """Acquire or reuse every cohort profile, persist ordinary rows when unwitnessed, and publish."""
+    _progress(task, "retaining", 0, len(cohort["roots"]))
+    (directory / "profiles").mkdir(mode=0o700)
+    (directory / "nysed").mkdir(mode=0o700)
+    is_witnessed = run["source_manifest"].get("bundle_contract") == WITNESS_CONTRACT
+    loaded = RegistrySnapshot(directory / "snapshot.json", snapshot_sha256=run["source_manifest"]["snapshot_sha256"])
+    profiles_by_license, pending_records, pending_facts = {}, [], []
+    metrics_by_field = _initial_metrics(run, cohort, profiles_by_license, budget, is_witnessed=is_witnessed)
     for index, root in enumerate(cohort["roots"], 1):
         (descriptor, source_record, captured_facts), support = await _acquire_profile(
             ctx, task, root, directory, run["run_id"], loaded, api_key, budget
         )
-        _append_profile(
-            profiles_by_license,
-            metrics_by_field,
-            root["license_number"],
-            witnessed_profile(descriptor, source_record, captured_facts),
-            support,
-            budget,
-        )
+        profile_entry = witnessed_profile(descriptor, source_record, captured_facts) if is_witnessed else descriptor
+        _append_profile(profiles_by_license, metrics_by_field, root["license_number"], profile_entry, support, budget)
+        if not is_witnessed and source_record is not None:
+            pending_records.append(source_record)
+            pending_facts.extend(captured_facts)
+            if len(pending_records) >= resilience.ORDINARY_PERSIST_BATCH_SIZE:
+                await resilience.flush_ordinary_records(pending_records, pending_facts)
         _progress(task, "retaining", index, len(cohort["roots"]))
+    if not is_witnessed:
+        await resilience.flush_ordinary_records(pending_records, pending_facts)
     del loaded
     metrics_by_field["acquisition_complete"] = True
     budget["bundle_bytes"] -= 1  # Canonical JSON changes false to true.
@@ -481,15 +496,20 @@ async def _run_claimed(ctx, task, run, cohort, directory, api_key, budget):
     )
     await store.update_run(run["run_id"], {"status": "validating", "metrics": _aggregate_metrics(metrics_by_field)})
     await _checkpoint(ctx, task, budget)
-    return await completion.complete_run(
-        ctx, task, run, {**_aggregate_metrics(metrics_by_field), "bundle": bundle_reference(artifact)}
+    completion_metrics = (
+        {**_aggregate_metrics(metrics_by_field), "bundle": bundle_reference(artifact)}
+        if is_witnessed
+        else metrics_by_field
     )
+    return await completion.complete_run(ctx, task, run, completion_metrics)
 
 
 async def import_profiles(ctx, task):
     """Claim before HTTP and publish only after the complete supported cohort is retained."""
     artifact_root, api_key, budget = _parameters(task)
-    load_role_policy()
+    is_witnessed = has_mounted_role_policy()
+    if is_witnessed:
+        load_role_policy()
     await raise_if_cancelled(ctx, task)
     artifact_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = artifact_root / _hash([SOURCE_KEY, task["run_id"]])
@@ -513,6 +533,7 @@ async def import_profiles(ctx, task):
                 cohort,
                 publication["current_run_id"] if publication else None,
                 resume_from=resume_from,
+                is_witnessed=is_witnessed,
             )
             await _checkpoint(ctx, task, budget)
             await store.claim_run(run)

@@ -100,10 +100,22 @@ def _digest(value):
 
 
 async def is_native_handoff_required(session, schema):
-    """An installed protected family must not return to an ordinary pointer writer."""
+    """Require native handoff only when protected preparations exist for source-profile importers."""
     native._require_transaction(session)
-    return (
+    has_ledger = (
         await session.scalar(text("SELECT to_regclass('hp_snapshot_retention.reference_preparation') IS NOT NULL"))
+        is True
+    )
+    if not has_ledger:
+        return False
+    return (
+        await session.scalar(
+            text(
+                "SELECT EXISTS(SELECT 1 FROM hp_snapshot_retention.reference_preparation "
+                "WHERE importer_id = ANY(CAST(:importers AS text[])))"
+            ),
+            {"importers": list(SOURCES)},
+        )
         is True
     )
 

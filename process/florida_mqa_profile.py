@@ -3621,21 +3621,17 @@ async def _copy_upsert_chunk_on_connection(
     )
 
 
-async def _copy_upsert_chunk(
-    model: Any,
-    rows: list[dict[str, Any]],
-    key: str,
-) -> None:
-    async with db.acquire() as connection:
-        try:
-            await _copy_upsert_chunk_on_connection(
-                connection,
-                model,
-                rows,
-                key,
-            )
-        except NotImplementedError as exc:
-            raise _CopyUpsertUnavailable(str(exc)) from exc
+async def _copy_upsert_chunk(model: Any, rows: list[dict[str, Any]], key: str) -> None:
+    from process.provider_profile_copy_upsert import copy_upsert_chunk
+
+    await copy_upsert_chunk(
+        db,
+        model,
+        rows,
+        key,
+        copy_on_connection=_copy_upsert_chunk_on_connection,
+        unavailable_error=_CopyUpsertUnavailable,
+    )
 
 
 async def _upsert_rows_values(
