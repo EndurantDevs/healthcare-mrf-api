@@ -40,6 +40,12 @@ from api.cigna_collection_worker import (
     recheck_collection_replay,
     require_collection_request_match,
 )
+from api.control_imports_profiles import PROFILE_SOURCES as _PROFILE_SOURCES
+from api.control_imports_profiles import (
+    STATE_PROFILE_CANCELABLE_IMPORTERS,
+    STATE_PROFILE_JOB_ADAPTERS,
+    STATE_PROFILE_PROVIDER_IMPORTERS,
+)
 from api.control_plan_pricing_em_attribution import (
     ADAPTER as EM_ATTRIBUTION_ADAPTER,
 )
@@ -176,15 +182,6 @@ from process.uhc_provider_file_admission import (
 )
 
 ENGINE_NAME = "healthcare-mrf-api"
-_PROFILE_SOURCES = {
-    "cms-doctors": {"source_key": "cms-doctors", "display_name": "CMS Doctors & Clinicians"},
-    "florida-mqa-profile": {"source_key": "florida-mqa", "display_name": "Florida MQA"},
-    "massachusetts-borim-profile": {"source_key": "massachusetts-borim", "display_name": "Massachusetts BORIM"},
-    "kentucky-kbml-profile": {"source_key": "kentucky-kbml", "display_name": "Kentucky KBML"},
-    "tennessee-tdh-profile": {"source_key": "tennessee-tdh", "display_name": "Tennessee TDH"},
-    "rhode-island-doh-profile": {"source_key": "rhode-island-doh", "display_name": "Rhode Island DOH"},
-    "new-york-nypp-profile": {"source_key": "new-york-nypp", "display_name": "New York Physician Profile"},
-}
 ACTIVE_STATUSES = {"queued", "starting", "running", "finalizing", "canceling"}
 TERMINAL_STATUSES = {"succeeded", "failed", "canceled", "dead_letter"}
 ALL_STATUS_IDEMPOTENCY_IMPORTERS = frozenset(
@@ -518,48 +515,7 @@ _SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "run_shutdown": True,
         "job_prefix": "provider_directory_start",
     },
-    "florida-mqa-profile": {
-        "queue": "arq:FloridaMQAProfile",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "process.florida_mqa_profile",
-        "target_function": "process_data",
-    },
-    "massachusetts-borim-profile": {
-        "queue": "arq:MassachusettsBORIMProfile",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.massachusetts_profile",
-        "target_function": "import_profiles",
-    },
-    "kentucky-kbml-profile": {
-        "queue": "arq:KentuckyKBMLProfile",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.kentucky_profile",
-        "target_function": "import_profiles",
-    },
-    "tennessee-tdh-profile": {
-        "queue": "arq:TennesseeTDHProfile",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.tennessee_profile",
-        "target_function": "import_profiles",
-    },
-    "rhode-island-doh-profile": {
-        "queue": "arq:RhodeIslandDOHProfile",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.rhode_island_profile",
-        "target_function": "import_profiles",
-    },
-    "new-york-nypp-profile": {
-        "queue": "arq:NewYorkNYPPProfile",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.new_york_profile",
-        "target_function": "import_profiles",
-    },
+    **STATE_PROFILE_JOB_ADAPTERS,
     "entity-address-unified": {
         "queue": "arq:EntityAddressUnified",
         "function": "control_single_job_start",
@@ -679,11 +635,7 @@ _CANCELABLE_IMPORTERS = {
     "registry-cms-source-worker",
     "registry-source-check",
     "registry-fhir-catalog-sync",
-    "new-york-nypp-profile",
-    "tennessee-tdh-profile",
-    "rhode-island-doh-profile",
-    "massachusetts-borim-profile",
-    "kentucky-kbml-profile",
+    *STATE_PROFILE_CANCELABLE_IMPORTERS,
     "ptg",
     "ptg-candidate-audit",
     "npi",
@@ -1037,12 +989,7 @@ def _importer_family(importer: str) -> str:
         "provider-quality",
         "provider-enrichment",
         "provider-directory-fhir",
-        "florida-mqa-profile",
-        "massachusetts-borim-profile",
-        "kentucky-kbml-profile",
-        "tennessee-tdh-profile",
-        "rhode-island-doh-profile",
-        "new-york-nypp-profile",
+        *STATE_PROFILE_PROVIDER_IMPORTERS,
         "entity-address-unified",
         "cms-doctors",
         "cms-npd",

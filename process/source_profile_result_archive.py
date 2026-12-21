@@ -35,6 +35,7 @@ SOURCES = {
     "tennessee-tdh-profile": ("tennessee-tdh", "tn-tdh-profile/v1", "TN"),
     "rhode-island-doh-profile": ("rhode-island-doh", "ri-doh-profile/v1", "RI"),
     "new-york-nypp-profile": ("new-york-nypp", "ny-nypp-education/v1", "NY"),
+    "illinois-idfpr-profile": ("illinois-idfpr", "il-idfpr-profile/v1", "IL"),
     PROJECTION_IMPORTER: ("florida-mqa", "provider-profile/v1", "FL"),
 }
 MODELS = (
@@ -448,6 +449,7 @@ def _native_completion(importer_id):
         "tennessee-tdh-profile": ("tennessee_profile_store", "completion"),
         "rhode-island-doh-profile": ("rhode_island_profile_store", "completion"),
         "new-york-nypp-profile": ("new_york_profile_store", "completion"),
+        "illinois-idfpr-profile": ("illinois_profile_store", "completion"),
     }
     _require(importer_id in binding_by_importer, "source native completion is unsupported")
     module, name = binding_by_importer[importer_id]
