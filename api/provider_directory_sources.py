@@ -33,6 +33,7 @@ from process import mpcn_directory_integration as mpcn_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
 from process import ohio_health_choice_directory_integration as ohio_health_choice_directory
+from process import ohio_ppo_connect_directory_integration as ohio_ppo_connect_directory
 from process import parkview_signature_care_directory_integration as parkview_signature_care_directory
 from process import phpkc_directory_integration as phpkc_directory
 from process import prime_health_services_directory_integration as prime_health_services_directory
@@ -396,6 +397,13 @@ _LOCATOR_SOURCE_SPECS = (
         "Ohio Health Choice",
         "Ohio PPO directory for Preferred Health Choice, SummaCare, Summa Health 100, and NWOHP Choice. "
         "Membership comes from complete public network exports.",
+    ),
+    (
+        ohio_ppo_connect_directory,
+        "ohio-ppo-connect",
+        "Ohio PPO Connect",
+        "Ohio PPO Connect provider and facility directory from complete paginated public search results. "
+        "The pages print no NPI, so clinicians are matched to NPPES by name and office.",
     ),
     (
         trinity_health_michigan_directory,
