@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
 import asyncio
+import datetime as dt
 import importlib
 import importlib.util
 import io
@@ -2824,7 +2825,7 @@ def _provider_retry_request(run_id, lineage="outer"):
     return request_payload_map
 
 
-def _install_provider_admission_stubs(monkeypatch, active_runs, *, idempotency_run=None):
+def _install_provider_admission_stubs(monkeypatch, active_runs, *, idempotency_run=None, active_address_runs=()):
     database = _ProviderAdmissionDb()
 
     async def active_idempotency(connection, importer, _idempotency_key):
@@ -2834,8 +2835,7 @@ def _install_provider_admission_stubs(monkeypatch, active_runs, *, idempotency_r
 
     async def active_importers(connection, importer):
         assert connection is database
-        assert importer == "provider-directory-fhir"
-        return active_runs
+        return {"provider-directory-fhir": active_runs, "entity-address-unified": list(active_address_runs)}[importer]
 
     monkeypatch.setattr(control_imports, "db", database)
     monkeypatch.setattr(control_imports, "_active_idempotency_run", active_idempotency)
@@ -3834,6 +3834,83 @@ async def test_create_import_run_blocks_third_provider_directory_acquisition(mon
 
     assert created is False
     assert row == active_runs[0]
+
+
+def _address_build_run(heartbeat_age=dt.timedelta(0)):
+    heartbeat_at = dt.datetime.now(dt.timezone.utc) - heartbeat_age
+    return {
+        "run_id": "run_address_build",
+        "status": "running",
+        "importer": "entity-address-unified",
+        "heartbeat_at": heartbeat_at.isoformat().replace("+00:00", "Z"),
+        "params": {},
+    }
+
+
+async def _submit_import(monkeypatch, importer, params_by_name):
+    """Submit one import and return the replied run id plus whether it reached the queue."""
+    enqueue = AsyncMock(return_value={"status": "queued"})
+    monkeypatch.setattr(control_imports, "_enqueue_import_start", enqueue)
+    monkeypatch.setattr(control_imports, "find_earliest_active_run_by_importer", AsyncMock(return_value=None))
+    run, created = await create_import_run({"importer": importer, "params": params_by_name})
+    assert enqueue.await_count == int(created)
+    return run["run_id"], created
+
+
+_ACQUISITION_PARAMS = _provider_directory_acquisition_params("pdfhir_one", "https://one.example.org/fhir")
+_OVERLAY_WRITER_PARAMS = [
+    pytest.param(_provider_directory_artifact_params("pdfhir_one"), id="publish"),
+    pytest.param(_provider_directory_recovery_params("pdfhir_one"), id="recovery"),
+    pytest.param({**_ACQUISITION_PARAMS, "publish_after_acquisition": True}, id="publish-after-acquisition"),
+    pytest.param({}, id="defaults"),
+]
+_OVERLAY_NEUTRAL_PARAMS = [
+    pytest.param(_ACQUISITION_PARAMS, id="acquisition"),
+    pytest.param(_provider_directory_seed_params("pdfhir_one"), id="seed"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("directory_params", _OVERLAY_WRITER_PARAMS)
+async def test_overlay_writer_and_address_build_exclude_each_other(monkeypatch, directory_params):
+    database = _install_provider_admission_stubs(monkeypatch, [], active_address_runs=[_address_build_run()])
+    assert await _submit_import(monkeypatch, "provider-directory-fhir", directory_params) == (
+        "run_address_build",
+        False,
+    )
+    directory_lock = database.events[1][2]
+
+    directory_run_map = {**_provider_directory_artifact_run("run_publish", "pdfhir_one"), "params": directory_params}
+    database = _install_provider_admission_stubs(monkeypatch, [directory_run_map])
+    assert await _submit_import(monkeypatch, "entity-address-unified", {}) == ("run_publish", False)
+    assert [event[0] for event in database.events] == ["acquire", "scalar", "commit"]
+    assert database.events[1][2] == directory_lock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("directory_params", _OVERLAY_NEUTRAL_PARAMS)
+async def test_overlay_neutral_directory_run_and_address_build_may_overlap(monkeypatch, directory_params):
+    _install_provider_admission_stubs(monkeypatch, [], active_address_runs=[_address_build_run()])
+    assert (await _submit_import(monkeypatch, "provider-directory-fhir", directory_params))[1] is True
+
+    directory_run_map = {**_provider_directory_artifact_run("run_directory", "pdfhir_one"), "params": directory_params}
+    _install_provider_admission_stubs(monkeypatch, [directory_run_map])
+    assert (await _submit_import(monkeypatch, "entity-address-unified", {}))[1] is True
+
+
+@pytest.mark.asyncio
+async def test_overlay_exclusion_ignores_runs_without_a_recent_heartbeat(monkeypatch):
+    stale_address_run_map = _address_build_run(heartbeat_age=dt.timedelta(minutes=16))
+    _install_provider_admission_stubs(monkeypatch, [], active_address_runs=[stale_address_run_map])
+    publish_params = _provider_directory_artifact_params("pdfhir_one")
+    assert (await _submit_import(monkeypatch, "provider-directory-fhir", publish_params))[1] is True
+
+    stale_publish_run_map = {
+        **_provider_directory_artifact_run("run_publish", "pdfhir_one"),
+        "heartbeat_at": stale_address_run_map["heartbeat_at"],
+    }
+    _install_provider_admission_stubs(monkeypatch, [stale_publish_run_map])
+    assert (await _submit_import(monkeypatch, "entity-address-unified", {}))[1] is True
 
 
 def test_provider_directory_capacity_override_allows_third_disjoint_acquisition(monkeypatch):
