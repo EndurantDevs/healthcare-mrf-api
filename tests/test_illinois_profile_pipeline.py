@@ -324,3 +324,41 @@ def test_illinois_roster_dedup_and_normalized_candidate_index():
     indexed = _index_candidates_by_license({"registry_rows": [_registry_candidate(license_number="036-000007")]})
     assert "036000007" in indexed
     assert len(indexed["036000007"]) == 1
+
+
+def test_bind_illinois_provider_isolates_tab_parse_error():
+    """Verify an unrecognized header span on Tab 3 records parse_error without dropping Tab 1/4 or license facts."""
+    roster_ev = _roster_evidence()
+    roster = parse_roster([_roster_row()], evidence=roster_ev)
+    tab1_html, tab4_html = _tab1_html(), _tab4_html()
+    bad_tab3_html = "<html><body><form><table><tr><td>malformed</td></tr></table></form></body></html>"
+    base_evidence_by_field = {
+        **evidence_for(bad_tab3_html),
+        "run_id": roster_ev["run_id"],
+        "artifact_id": roster_ev["artifact_id"],
+    }
+    tab1_evidence_by_field = {
+        **base_evidence_by_field,
+        "content_sha256": hashlib.sha256(tab1_html.encode()).hexdigest(),
+    }
+    tab4_evidence_by_field = {
+        **base_evidence_by_field,
+        "content_sha256": hashlib.sha256(tab4_html.encode()).hexdigest(),
+    }
+
+    bound_record, facts = bind_illinois_provider(
+        roster["records"][0],
+        roster_index=build_roster_index(roster),
+        candidates=[_registry_candidate()],
+        snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA,
+        roster_evidence=roster_ev,
+        row_number=1,
+        tab_captures={
+            "tab1": (tab1_html, tab1_evidence_by_field),
+            "tab3": (bad_tab3_html, base_evidence_by_field),
+            "tab4": (tab4_html, tab4_evidence_by_field),
+        },
+    )
+    assert bound_record["match_status"] == "deterministic"
+    assert bound_record["match_evidence"]["tab_bridges"]["tab3"]["status"] == "parse_error"
+    assert {fact["category"] for fact in facts} == {"licenses", "languages", "privileges", "certifications"}
