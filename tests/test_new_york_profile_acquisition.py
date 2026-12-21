@@ -14,27 +14,72 @@ from process import new_york_profile_retained as retained
 
 
 def _search(total=1, **overrides):
-    return {"status": 200, "backend": "synthetic", "error": None, "errorMessage": None,
-            "data": {"pageNumber": 1, "numberOfResults": total, "physicians": [
-                {"physicianID": "91001", "physicianFirstName": "Alex", "physicianLastName": "Example",
-                 "statusCode": "A", "terminationCode": "", "terminationText": "", "dataMessage": "",
-                 "medicalPractice": [], "practiceLocations": [], **overrides} for _ in range(min(10, total))]}}
+    return {
+        "status": 200,
+        "backend": "synthetic",
+        "error": None,
+        "errorMessage": None,
+        "data": {
+            "pageNumber": 1,
+            "numberOfResults": total,
+            "physicians": [
+                {
+                    "physicianID": "91001",
+                    "physicianFirstName": "Alex",
+                    "physicianLastName": "Example",
+                    "statusCode": "A",
+                    "terminationCode": "",
+                    "terminationText": "",
+                    "dataMessage": "",
+                    "medicalPractice": [],
+                    "practiceLocations": [],
+                    **overrides,
+                }
+                for _ in range(min(10, total))
+            ],
+        },
+    }
 
 
 def _education(license_number="654321", **identity):
-    return {"status": 200, "backend": "synthetic", "error": None, "errorMessage": None, "data": {
-        "physicianId": "91001", "phyInfo": {
-            "physicianID": 91001, "firstName": "Alex", "middleName": "", "lastName": "Example", "suffix": "",
-            "licenseNumber": license_number, "licenseDate": "", "nationalProviderId": "1000000004",
-            "lastUpdated": "", **identity,
+    return {
+        "status": 200,
+        "backend": "synthetic",
+        "error": None,
+        "errorMessage": None,
+        "data": {
+            "physicianId": "91001",
+            "phyInfo": {
+                "physicianID": 91001,
+                "firstName": "Alex",
+                "middleName": "",
+                "lastName": "Example",
+                "suffix": "",
+                "licenseNumber": license_number,
+                "licenseDate": "",
+                "nationalProviderId": "1000000004",
+                "lastUpdated": "",
+                **identity,
+            },
+            "medSchools": [{"schoolName": "Example Medical School", "gradDate": "2001"}],
+            "gmeSchools": [],
+            "boardCertification": [],
         },
-        "medSchools": [{"schoolName": "Example Medical School", "gradDate": "2001"}],
-        "gmeSchools": [], "boardCertification": [],
-    }}
+    }
 
 
 class SourceResponse:
-    def __init__(self, value=None, *, body=None, status=200, url=None, content_type="application/json", encoding=None, chunks=None):
+    def __init__(
+        self,
+        value=None,
+        *,
+        body=None,
+        status=200,
+        url=None,
+        content_type="application/json",
+        encoding=None,
+        chunks=None,
+    ):
         self.status, self.url = status, url
         self.headers = {"Content-Type": content_type} if content_type is not None else {}
         if encoding is not None:
@@ -99,6 +144,7 @@ def source_session(monkeypatch, tmp_path):
         monkeypatch.setattr(acquisition.aiohttp, "ClientSession", create)
         monkeypatch.setattr(acquisition, "REQUEST_INTERVAL_SECONDS", 0)
         return session
+
     return install
 
 
@@ -107,24 +153,32 @@ def _artifact(session, name):
 
 
 async def _acquire(session, license_number="654321", **options):
-    return await acquisition.acquire_license(license_number, session.destination, run_id=options.pop("run_id", "synthetic-run"), **options)
+    return await acquisition.acquire_license(
+        license_number, session.destination, run_id=options.pop("run_id", "synthetic-run"), **options
+    )
 
 
 @pytest.mark.parametrize("license_number", ["654321", "000123"])
 async def test_exact_license_acquisition_retains_requests_bytes_and_unbound_facts(source_session, license_number):
     search, education = SourceResponse(_search()), SourceResponse(_education(license_number))
     session = source_session(search, education)
-    result = await _acquire(session, license_number)
-    assert result["outcome"] == "acquired" and result["identity_review_required"] is False
-    assert len(result["facts"]) == 1 and result["source_record"]["matched_npi"] is None
-    assert result["facts"][0]["npi"] is None and result["facts"][0]["published_at"] is None
+    acquired_profile = await _acquire(session, license_number)
+    assert acquired_profile["outcome"] == "acquired" and acquired_profile["identity_review_required"] is False
+    assert len(acquired_profile["facts"]) == 1 and acquired_profile["source_record"]["matched_npi"] is None
+    assert acquired_profile["facts"][0]["npi"] is None and acquired_profile["facts"][0]["published_at"] is None
     assert [(method, url) for method, url, _ in session.requests] == [
-        ("POST", acquisition.SEARCH_URL), ("GET", acquisition.PROFILE_URL + "91001?sections=EDUCATIONALL&physicianId=91001")]
+        ("POST", acquisition.SEARCH_URL),
+        ("GET", acquisition.PROFILE_URL + "91001?sections=EDUCATIONALL&physicianId=91001"),
+    ]
     assert json.loads(session.requests[0][2]["data"]) == acquisition._search_fields(license_number)
-    assert all(options["allow_redirects"] is False and options["headers"]["Accept-Encoding"] == "identity"
-               for _, _, options in session.requests)
+    assert all(
+        options["allow_redirects"] is False and options["headers"]["Accept-Encoding"] == "identity"
+        for _, _, options in session.requests
+    )
     assert session.options["trust_env"] is False and session.options["auto_decompress"] is False
-    assert session.options["timeout"].total == 60 and isinstance(session.options["cookie_jar"], acquisition.aiohttp.DummyCookieJar)
+    assert session.options["timeout"].total == 60 and isinstance(
+        session.options["cookie_jar"], acquisition.aiohttp.DummyCookieJar
+    )
     assert session.closed and _artifact(session, "result.json")["fact_count"] == 1
     for stage, response in (("search", search), ("education", education)):
         evidence = _artifact(session, f"{stage}.response.json")
@@ -133,21 +187,33 @@ async def test_exact_license_acquisition_retains_requests_bytes_and_unbound_fact
         assert evidence["content_sha256"] == hashlib.sha256(response.body).hexdigest()
         assert evidence["request_sha256"] == hashlib.sha256(acquisition.encoded_json(request)).hexdigest()
         assert evidence["complete"] is True and evidence["received_bytes"] == len(response.body)
-    assert result["source_record"]["match_evidence"]["license_search"]["content_sha256"] == hashlib.sha256(search.body).hexdigest()
+    assert (
+        acquired_profile["source_record"]["match_evidence"]["license_search"]["content_sha256"]
+        == hashlib.sha256(search.body).hexdigest()
+    )
 
 
 @pytest.mark.parametrize("total,has_null_physicians", [(0, False), (0, True), (2, False), (11, False)])
-async def test_non_singleton_search_is_held_without_fetch_or_empty_publication(source_session, total, has_null_physicians):
+async def test_non_singleton_search_is_held_without_fetch_or_empty_publication(
+    source_session, total, has_null_physicians
+):
     response = _search(total)
     if has_null_physicians:
         response["data"]["physicians"] = None
     session = source_session(SourceResponse(response))
     result = await _acquire(session)
-    assert result == {"outcome": "held", "reason": "search_not_singleton", "reported_total": total,
-                      "source_record": None, "facts": []}
+    assert result == {
+        "outcome": "held",
+        "reason": "search_not_singleton",
+        "reported_total": total,
+        "source_record": None,
+        "facts": [],
+    }
     assert len(session.requests) == 1 and _artifact(session, "result.json")["outcome"] == "held"
     assert not (session.destination / "education.request.json").exists()
-    assert base64.b64decode(_artifact(session, "search.response.json")["body_base64"]) == acquisition.encoded_json(response)
+    assert base64.b64decode(_artifact(session, "search.response.json")["body_base64"]) == acquisition.encoded_json(
+        response
+    )
 
 
 async def test_missing_physicians_cannot_become_a_completed_empty_search(source_session):
@@ -160,7 +226,9 @@ async def test_missing_physicians_cannot_become_a_completed_empty_search(source_
 
 
 async def test_disagreeing_search_header_names_remain_unbound_and_explicit(source_session):
-    session = source_session(SourceResponse(_search(physicianFirstName="Example", physicianLastName="Alex")), SourceResponse(_education()))
+    session = source_session(
+        SourceResponse(_search(physicianFirstName="Example", physicianLastName="Alex")), SourceResponse(_education())
+    )
     result = await _acquire(session)
     record = result["source_record"]
     assert result["outcome"] == "acquired" and result["identity_review_required"] is True
@@ -187,8 +255,10 @@ async def test_invalid_run_stops_before_directory_or_transport(source_session):
     assert session.requests == [] and not session.destination.exists()
 
 
-@pytest.mark.parametrize("body", [b"", b"\xff", b"{}", b'{"status":200,"status":400}',
-                                 b'{"status":200,"data":NaN}', b'<html>Access denied</html>'])
+@pytest.mark.parametrize(
+    "body",
+    [b"", b"\xff", b"{}", b'{"status":200,"status":400}', b'{"status":200,"data":NaN}', b"<html>Access denied</html>"],
+)
 async def test_invalid_json_retains_exact_body_and_fails_without_retry(source_session, body):
     session = source_session(SourceResponse(body=body))
     with pytest.raises((ValueError, RuntimeError)):
@@ -197,8 +267,16 @@ async def test_invalid_json_retains_exact_body_and_fails_without_retry(source_se
     assert base64.b64decode(_artifact(session, "search.response.json")["body_base64"]) == body
 
 
-@pytest.mark.parametrize("changes", [{"status": 400}, {"status": True}, {"error": ["No search criteria provided"]},
-                                   {"errorMessage": "Source failure"}, {"data": None}])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": 400},
+        {"status": True},
+        {"error": ["No search criteria provided"]},
+        {"errorMessage": "Source failure"},
+        {"data": None},
+    ],
+)
 async def test_json_failure_never_becomes_completed_empty_search(source_session, changes):
     session = source_session(SourceResponse({**_search(), **changes}))
     with pytest.raises(ValueError, match="search_(unsuccessful|incomplete)"):
@@ -206,14 +284,24 @@ async def test_json_failure_never_becomes_completed_empty_search(source_session,
     assert len(session.requests) == 1 and _artifact(session, "result.json")["outcome"] == "failed"
 
 
-@pytest.mark.parametrize("changes", [{"pageNumber": True}, {"pageNumber": 2}, {"numberOfResults": True},
-                                   {"numberOfResults": -1}, {"numberOfResults": 2}, {"physicians": []}, {"physicians": None},
-                                   {"numberOfResults": 0, "physicians": None, "pageNumber": True},
-                                   {"numberOfResults": 0, "physicians": None, "pageNumber": 2},
-                                   {"numberOfResults": False, "physicians": None},
-                                   {"numberOfResults": "0", "physicians": None},
-                                   {"numberOfResults": -1, "physicians": None},
-                                   {"numberOfResults": 0, "physicians": {}}])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"pageNumber": True},
+        {"pageNumber": 2},
+        {"numberOfResults": True},
+        {"numberOfResults": -1},
+        {"numberOfResults": 2},
+        {"physicians": []},
+        {"physicians": None},
+        {"numberOfResults": 0, "physicians": None, "pageNumber": True},
+        {"numberOfResults": 0, "physicians": None, "pageNumber": 2},
+        {"numberOfResults": False, "physicians": None},
+        {"numberOfResults": "0", "physicians": None},
+        {"numberOfResults": -1, "physicians": None},
+        {"numberOfResults": 0, "physicians": {}},
+    ],
+)
 async def test_inconsistent_counts_and_pages_are_failures(source_session, changes):
     response = _search()
     response["data"].update(changes)
@@ -223,8 +311,17 @@ async def test_inconsistent_counts_and_pages_are_failures(source_session, change
     assert len(session.requests) == 1
 
 
-@pytest.mark.parametrize("identity", [{"physicianID": 91001}, {"physicianID": "../1"}, {"physicianID": "0"},
-                                    {"physicianFirstName": None}, {"statusCode": None}, {"practiceLocations": None}])
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"physicianID": 91001},
+        {"physicianID": "../1"},
+        {"physicianID": "0"},
+        {"physicianFirstName": None},
+        {"statusCode": None},
+        {"practiceLocations": None},
+    ],
+)
 async def test_invalid_search_identity_cannot_form_profile_url(source_session, identity):
     session = source_session(SourceResponse(_search(**identity)))
     with pytest.raises(ValueError, match="search_identity_invalid"):
@@ -242,10 +339,19 @@ async def test_education_identity_drift_is_retained_and_failed(source_session, i
     assert base64.b64decode(_artifact(session, "education.response.json")["body_base64"]) == response.body
 
 
-@pytest.mark.parametrize("options,reason", [({"status": 302}, "http_failure"), ({"status": 403}, "http_failure"),
-    ({"status": 429}, "http_failure"), ({"status": 500}, "http_failure"), ({"content_type": None}, "headers_ambiguous"),
-    ({"content_type": "text/html"}, "content_type_invalid"), ({"encoding": "gzip"}, "content_encoding_invalid"),
-    ({"url": "https://example.test/other"}, "response_url_changed")])
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        ({"status": 302}, "http_failure"),
+        ({"status": 403}, "http_failure"),
+        ({"status": 429}, "http_failure"),
+        ({"status": 500}, "http_failure"),
+        ({"content_type": None}, "headers_ambiguous"),
+        ({"content_type": "text/html"}, "content_type_invalid"),
+        ({"encoding": "gzip"}, "content_encoding_invalid"),
+        ({"url": "https://example.test/other"}, "response_url_changed"),
+    ],
+)
 async def test_transport_envelope_failure_retains_body_without_redirect_or_retry(source_session, options, reason):
     session = source_session(SourceResponse(_search(), **options))
     with pytest.raises(ValueError, match=reason):
@@ -254,10 +360,15 @@ async def test_transport_envelope_failure_retains_body_without_redirect_or_retry
 
 
 @pytest.mark.parametrize("stage", ["search", "education"])
-@pytest.mark.parametrize("duplicate", [
-    ("content-type", "text/plain"), ("Content-Type", "application/json"),
-    ("content-encoding", "gzip"), ("Content-Encoding", "identity"),
-])
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        ("content-type", "text/plain"),
+        ("Content-Type", "application/json"),
+        ("content-encoding", "gzip"),
+        ("Content-Encoding", "identity"),
+    ],
+)
 async def test_duplicate_headers_fail_with_replayable_failure_evidence(source_session, stage, duplicate):
     responses = [SourceResponse(_search()), SourceResponse(_education())]
     response = responses[0 if stage == "search" else 1]
@@ -351,16 +462,73 @@ async def test_exclusive_request_collision_stops_before_dispatch(source_session,
     assert session.requests == [] and (session.destination / "search.request.json").read_bytes() == b"collision"
 
 
-@pytest.mark.parametrize("identity", [
-    {"physicianFirstName": ""}, {"physicianLastName": ""},
-    {"physicianFirstName": " ", "physicianLastName": " "},
-])
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"physicianFirstName": ""},
+        {"physicianLastName": ""},
+        {"physicianFirstName": " ", "physicianLastName": " "},
+    ],
+)
 async def test_blank_search_names_are_retained_without_profile_fetch(source_session, identity):
     response = SourceResponse(_search(**identity))
     session = source_session(response)
     result = await _acquire(session)
-    assert result == {"outcome": "held", "reason": "search_identity_incomplete", "reported_total": 1,
-                      "source_record": None, "facts": []}
+    assert result == {
+        "outcome": "held",
+        "reason": "search_identity_incomplete",
+        "reported_total": 1,
+        "source_record": None,
+        "facts": [],
+    }
     assert len(session.requests) == 1
     assert {path.name for path in session.destination.iterdir()} == set(retained.HELD_FILES)
     assert base64.b64decode(_artifact(session, "search.response.json")["body_base64"]) == response.body
+
+
+def _empty_stub_response(physician_id: str = "91001") -> dict:
+    stub_by_field = _education()
+    data_by_field = stub_by_field["data"]
+    data_by_field["physicianId"] = physician_id
+    data_by_field["phyInfo"] = {
+        **data_by_field["phyInfo"],
+        "physicianID": 0,
+        "firstName": "",
+        "middleName": "",
+        "lastName": "",
+        "suffix": "",
+        "licenseNumber": "",
+        "licenseDate": "",
+        "nationalProviderId": "",
+        "lastUpdated": "",
+    }
+    data_by_field["medSchools"] = []
+    data_by_field["gmeSchools"] = []
+    data_by_field["boardCertification"] = []
+    data_by_field["boardSubcertifications"] = []
+    data_by_field["profMember"] = []
+    return stub_by_field
+
+
+async def test_empty_education_profile_stub_is_retained_as_held(source_session):
+    """Hold a zeroed HTTP 200 education stub while retaining all six capture artifacts."""
+    session = source_session(SourceResponse(_search()), SourceResponse(_empty_stub_response()))
+    result = await _acquire(session)
+    assert result == {
+        "outcome": "held",
+        "reason": acquisition.EMPTY_PROFILE_HELD_REASON,
+        "reported_total": 1,
+        "source_record": None,
+        "facts": [],
+    }
+    assert len(session.requests) == 2
+    assert {path.name for path in session.destination.iterdir()} == set(retained.HELD_EDUCATION_FILES)
+
+
+async def test_partial_zeroed_education_profile_still_fails_identity_mismatch(source_session):
+    """Reject a zeroed physicianID stub when licenseNumber or education sections are still populated."""
+    partial_stub = _empty_stub_response()
+    partial_stub["data"]["phyInfo"]["licenseNumber"] = "654321"
+    session = source_session(SourceResponse(_search()), SourceResponse(partial_stub))
+    with pytest.raises(ValueError, match="identity_mismatch"):
+        await _acquire(session)

@@ -258,7 +258,9 @@ def try_reuse_nypp_capture(
     if not prior_result or prior_result.get("outcome") not in {"acquired", "held"}:
         return None
     outcome = prior_result["outcome"]
-    expected_files = tuple(HELD_FILES) if outcome == "held" else tuple(name for name, _ in ACQUISITION_FILES)
+    prior_reason = prior_result.get("reason")
+    has_education = outcome == "acquired" or prior_reason == acquisition.EMPTY_PROFILE_HELD_REASON
+    expected_files = tuple(name for name, _ in ACQUISITION_FILES) if has_education else tuple(HELD_FILES)
     if {path.name for path in prior_license_dir.iterdir()} != set(expected_files):
         return None
     prior_manifest = _read_json_if_file(prior_license_dir / "manifest.json", HELD_FILES["manifest.json"])
@@ -284,7 +286,7 @@ def try_reuse_nypp_capture(
             read_held_acquisition(destination, manifest_sha256=manifest_sha, acquisition_sha256=acq_sha)
         else:
             read_acquisition(destination, manifest_sha256=manifest_sha)
-        return {"outcome": outcome}
+        return {"outcome": outcome, "reason": prior_reason}
     except Exception:
         shutil.rmtree(destination, ignore_errors=True)
         return None

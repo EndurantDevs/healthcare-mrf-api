@@ -349,7 +349,10 @@ async def _acquire_profile(ctx, task, root, directory, run_id, loaded, api_key, 
     finally:
         _account_capture(destination, budget)
     _check_resources(budget)
-    limits = HELD_FILES if acquired["outcome"] == "held" else dict(ACQUISITION_FILES)
+    has_education_files = (
+        acquired["outcome"] == "acquired" or acquired.get("reason") == acquisition.EMPTY_PROFILE_HELD_REASON
+    )
+    limits = dict(ACQUISITION_FILES) if has_education_files else HELD_FILES
     hashes_by_name = _capture_inventory(destination, limits)
     manifest_by_field = _read_artifact(destination / "manifest.json", HELD_FILES["manifest.json"])
     binding_options_by_field = {
