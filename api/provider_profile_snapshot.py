@@ -62,6 +62,27 @@ _PROFILE_TABLES = (
     "provider_profile_import_run",
     "provider_profile_fact",
     "pricing_provider_facility_affiliation",
+    "cms_care_compare_facility",
+    "cms_care_compare_npi_link",
+    "pricing_provider",
+    "pricing_provider_prescription",
+    "pricing_provider_procedure",
+    "pricing_qpp_provider",
+    "provider_enrichment_summary",
+)
+_OPTIONAL_DENIED_TABLES = frozenset(
+    {
+        "address_alias_artifact_state_v1",
+        "cms_care_compare_facility",
+        "cms_care_compare_npi_link",
+        "npi_result_generation",
+        "pricing_provider",
+        "pricing_provider_facility_affiliation",
+        "pricing_provider_prescription",
+        "pricing_provider_procedure",
+        "pricing_qpp_provider",
+        "provider_enrichment_summary",
+    }
 )
 _DIRECTORY_TABLES = (
     "provider_directory_address_overlay",
@@ -530,11 +551,7 @@ async def lock_optional_reader_relations(session, relation_names, *, nowait=Fals
         except DBAPIError as error:
             state = postgres_sqlstate(error)
             is_missing = state in {"42P01", "3F000"}
-            is_optional_denied = state == "42501" and any(
-                name
-                in {"npi_result_generation", "address_alias_artifact_state_v1", "pricing_provider_facility_affiliation"}
-                for _, name in batch
-            )
+            is_optional_denied = state == "42501" and any(name in _OPTIONAL_DENIED_TABLES for _, name in batch)
             if not is_missing and not is_optional_denied:
                 raise
             if len(batch) == 1:

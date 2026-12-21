@@ -160,8 +160,9 @@ def _existing_items_by_fhir_key(
         if isinstance(profile_item, Mapping)
     }
     for existing_item in existing_items_by_key.values():
-        if existing_item.get("source_record_id") and "cms_doctors" not in existing_item.get("source_kinds", []):
-            existing_item["source_kinds"] = sorted({*existing_item.get("source_kinds", []), "state_regulator"})
+        existing_kinds = set(existing_item.get("source_kinds") or ())
+        if existing_item.get("source_record_id") and not (existing_kinds - {"provider_directory_fhir"}):
+            existing_item["source_kinds"] = sorted(existing_kinds | {"state_regulator"})
     return existing_items_by_key
 
 

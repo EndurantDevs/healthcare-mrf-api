@@ -36,8 +36,12 @@ def skip_cms_directory_profile_read(monkeypatch):
         async def no_directory_projection(npi):
             return None
 
+        async def no_enrichment_projections(npi):
+            return []
+
         monkeypatch.setattr(profile_module, "fetch_cms_npd_projection", no_directory_projection)
         monkeypatch.setattr(profile_module, "fetch_cms_facility_affiliation_projection", no_directory_projection)
+        monkeypatch.setattr(profile_module, "fetch_nationwide_enrichment_projections", no_enrichment_projections)
 
 
 @pytest.fixture(autouse=True)
