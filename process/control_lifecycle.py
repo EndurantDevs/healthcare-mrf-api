@@ -54,6 +54,7 @@ _SOURCE_PROFILE_IMPORTERS_BY_MODULE = {
     "process.tennessee_profile": "tennessee-tdh-profile",
     "process.rhode_island_profile": "rhode-island-doh-profile",
     "process.new_york_profile": "new-york-nypp-profile",
+    "process.illinois_profile": "illinois-idfpr-profile",
     "process.florida_mqa_profile": "florida-mqa-profile",
 }
 _HANDOFF_MODULES = {
@@ -108,6 +109,7 @@ def _committed_target_result(
             "process.tennessee_profile",
             "process.rhode_island_profile",
             "process.new_york_profile",
+            "process.illinois_profile",
         }
         or not isinstance(context, dict)
         or context.get("control_run_terminal_committed") is not True

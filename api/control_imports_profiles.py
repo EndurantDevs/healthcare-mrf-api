@@ -1,0 +1,83 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+
+"""Shared control-plane registry constants for provider profile importers."""
+
+from __future__ import annotations
+
+from typing import Any
+
+PROFILE_SOURCES: dict[str, dict[str, str]] = {
+    "cms-doctors": {"source_key": "cms-doctors", "display_name": "CMS Doctors & Clinicians"},
+    "florida-mqa-profile": {"source_key": "florida-mqa", "display_name": "Florida MQA"},
+    "massachusetts-borim-profile": {"source_key": "massachusetts-borim", "display_name": "Massachusetts BORIM"},
+    "kentucky-kbml-profile": {"source_key": "kentucky-kbml", "display_name": "Kentucky KBML"},
+    "tennessee-tdh-profile": {"source_key": "tennessee-tdh", "display_name": "Tennessee TDH"},
+    "rhode-island-doh-profile": {"source_key": "rhode-island-doh", "display_name": "Rhode Island DOH"},
+    "new-york-nypp-profile": {"source_key": "new-york-nypp", "display_name": "New York Physician Profile"},
+    "illinois-idfpr-profile": {"source_key": "illinois-idfpr", "display_name": "Illinois IDFPR"},
+}
+
+STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
+    "florida-mqa-profile": {
+        "queue": "arq:FloridaMQAProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped_kwargs",
+        "target_module": "process.florida_mqa_profile",
+        "target_function": "process_data",
+    },
+    "massachusetts-borim-profile": {
+        "queue": "arq:MassachusettsBORIMProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.massachusetts_profile",
+        "target_function": "import_profiles",
+    },
+    "kentucky-kbml-profile": {
+        "queue": "arq:KentuckyKBMLProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.kentucky_profile",
+        "target_function": "import_profiles",
+    },
+    "tennessee-tdh-profile": {
+        "queue": "arq:TennesseeTDHProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.tennessee_profile",
+        "target_function": "import_profiles",
+    },
+    "rhode-island-doh-profile": {
+        "queue": "arq:RhodeIslandDOHProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.rhode_island_profile",
+        "target_function": "import_profiles",
+    },
+    "new-york-nypp-profile": {
+        "queue": "arq:NewYorkNYPPProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.new_york_profile",
+        "target_function": "import_profiles",
+    },
+    "illinois-idfpr-profile": {
+        "queue": "arq:IllinoisIDFPRProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.illinois_profile",
+        "target_function": "import_profiles",
+    },
+}
+
+STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
+    {
+        "new-york-nypp-profile",
+        "tennessee-tdh-profile",
+        "rhode-island-doh-profile",
+        "massachusetts-borim-profile",
+        "kentucky-kbml-profile",
+        "illinois-idfpr-profile",
+    }
+)
+
+STATE_PROFILE_PROVIDER_IMPORTERS: frozenset[str] = frozenset(STATE_PROFILE_JOB_ADAPTERS)

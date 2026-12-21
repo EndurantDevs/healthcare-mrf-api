@@ -130,6 +130,7 @@ _START_WORKERS: tuple[WorkerSpec, ...] = (
     WorkerSpec("arq:TennesseeTDHProfile", "process.TennesseeTDHProfile", ("tennessee-tdh-profile",)),
     WorkerSpec("arq:RhodeIslandDOHProfile", "process.RhodeIslandDOHProfile", ("rhode-island-doh-profile",)),
     WorkerSpec("arq:NewYorkNYPPProfile", "process.NewYorkNYPPProfile", ("new-york-nypp-profile",)),
+    WorkerSpec("arq:IllinoisIDFPRProfile", "process.IllinoisIDFPRProfile", ("illinois-idfpr-profile",)),
     WorkerSpec("arq:PartDFormularyNetwork", "process.PartDFormularyNetwork", ("partd-formulary-network",)),
     WorkerSpec("arq:PharmacyLicense", "process.PharmacyLicense", ("pharmacy-license",)),
     WorkerSpec("arq:PlacesZcta", "process.PlacesZcta", ("places-zcta",)),
@@ -1887,6 +1888,7 @@ def _worker_job_resources(spec: WorkerSpec, payload_by_field: dict[str, Any] | N
         "process.MassachusettsBORIMProfile",
         "process.KentuckyKBMLProfile",
         "process.RhodeIslandDOHProfile",
+        "process.IllinoisIDFPRProfile",
     }:
         return {"requests": {"cpu": "500m", "memory": "512Mi"}, "limits": {"cpu": "4", "memory": "4Gi"}}
     requests_dict = {

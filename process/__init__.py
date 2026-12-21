@@ -106,6 +106,7 @@ from process.geo_census_import import geo_census_lookup
 from process.geo_import import geo_lookup
 from process.hospital_prices import main as initiate_hospital_prices
 from process.hospital_prices import process_data as process_hospital_prices_data
+from process.illinois_profile import illinois_idfpr_profile
 from process.initial import finish_main as finish_mrf
 from process.initial import main as initiate_mrf
 from process.initial import (
@@ -839,6 +840,18 @@ class NewYorkNYPPProfile:
     queue_read_limit = 1
     queue_name = "arq:NewYorkNYPPProfile"
     job_timeout = max(_worker_int_env("HLTHPRT_NYPP_DEADLINE_SECONDS", 0) + 300, 24 * 60 * 60)
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class IllinoisIDFPRProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:IllinoisIDFPRProfile"
+    job_timeout = 24 * 60 * 60
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
     job_deserializer = deserialize_job
@@ -2272,6 +2285,7 @@ process_group.add_command(kentucky_kbml_profile, name="kentucky-kbml-profile")
 process_group.add_command(tennessee_tdh_profile, name="tennessee-tdh-profile")
 process_group.add_command(rhode_island_doh_profile, name="rhode-island-doh-profile")
 process_group.add_command(new_york_nypp_profile, name="new-york-nypp-profile")
+process_group.add_command(illinois_idfpr_profile, name="illinois-idfpr-profile")
 process_group.add_command(places_zcta, name="places-zcta")
 process_group.add_command(provider_enrichment, name="provider-enrichment")
 process_group.add_command(lodes, name="lodes")

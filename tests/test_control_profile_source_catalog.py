@@ -23,9 +23,14 @@ async def test_profile_source_catalog_identifies_only_registered_profile_importe
         "tennessee-tdh-profile": {"source_key": "tennessee-tdh", "display_name": "Tennessee TDH"},
         "rhode-island-doh-profile": {"source_key": "rhode-island-doh", "display_name": "Rhode Island DOH"},
         "new-york-nypp-profile": {"source_key": "new-york-nypp", "display_name": "New York Physician Profile"},
+        "illinois-idfpr-profile": {"source_key": "illinois-idfpr", "display_name": "Illinois IDFPR"},
     }
-    assert all(entry["enqueue_adapter"] == "arq_single_job" for entry in entries if entry["name"] in profile_by_importer)
-    assert all("profile_source" not in entry for entry in entries if entry["name"] in {"npi", "provider-directory-fhir", "ptg"})
+    assert all(
+        entry["enqueue_adapter"] == "arq_single_job" for entry in entries if entry["name"] in profile_by_importer
+    )
+    assert all(
+        "profile_source" not in entry for entry in entries if entry["name"] in {"npi", "provider-directory-fhir", "ptg"}
+    )
 
 
 def test_profile_source_descriptions_are_fresh_for_each_catalog_request():

@@ -185,6 +185,7 @@ def retained_run(importer_id, run_id=None):
         "TN": ["education", "training", "specialties"],
         "RI": ["education", "specialties", "privileges"],
         "NY": ["education", "training", "certifications"],
+        "IL": ["education", "training", "certifications", "privileges", "languages", "licenses"],
     }[jurisdiction]
     agency = {
         "MA": "Massachusetts Board of Registration in Medicine",
@@ -192,11 +193,13 @@ def retained_run(importer_id, run_id=None):
         "TN": "Tennessee Department of Health",
         "RI": "Rhode Island Department of Health",
         "NY": "New York State Department of Health",
+        "IL": "Illinois Department of Financial and Professional Regulation",
     }[jurisdiction]
     coverage = {
         "TN": "regular_md_do_all_ranks_statuses_locations",
         "RI": "active_md_do_excluding_limited_volunteer",
         "NY": "supported_nppes_derived_ny_physician_license_roots",
+        "IL": "active_illinois_036_physicians_and_surgeons",
     }.get(jurisdiction, "synthetic_registry_cohort")
     return {
         "run_id": run_id or uuid4().hex,
