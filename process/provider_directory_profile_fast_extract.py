@@ -12,6 +12,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+try:
+    import meteorjson as orjson
+except ImportError:
+    orjson = None
+
 from api.provider_language import (
     BCP47_SYSTEM,
     display_for_language_code,
@@ -119,9 +124,24 @@ def fact_key_hex(text_value: str) -> str:
     return hashlib.sha256(text_value.encode("utf-8")).hexdigest()[:32]
 
 
+def fast_json_loads(raw_text: str | bytes) -> Any:
+    """Decode JSON text with meteorjson when available, falling back to stdlib json."""
+    if orjson is None:
+        return json.loads(raw_text)
+    try:
+        return orjson.loads(raw_text)
+    except ValueError, TypeError:
+        return json.loads(raw_text)
+
+
 def compact_json(json_value: Any) -> str:
     """Serialize a JSON value deterministically without whitespace."""
-    return json.dumps(json_value, sort_keys=True, default=str, separators=(",", ":"))
+    if orjson is None:
+        return json.dumps(json_value, sort_keys=True, default=str, separators=(",", ":"))
+    try:
+        return orjson.dumps(json_value, default=str, option=orjson.OPT_SORT_KEYS).decode("utf-8")
+    except TypeError, ValueError:
+        return json.dumps(json_value, sort_keys=True, default=str, separators=(",", ":"))
 
 
 def clean_str(raw_value: Any) -> str | None:
