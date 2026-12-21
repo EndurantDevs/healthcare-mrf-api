@@ -447,10 +447,14 @@ async def rewrite_address_overlay_alias_rows(
     archive: str,
     *,
     schema: str | None = None,
+    defer_archive_fields: bool = False,
 ) -> tuple[int, int]:
     """Rewrite active source keys and return materialized and residual counts."""
     resolved_schema = schema or aliases.split(".", 1)[0].strip('"')
-    assignments = ", ".join(f"{col} = {expr}" for col, expr in fhir.address_overlay_alias_columns().items())
+    if defer_archive_fields:
+        assignments = "address_key = target.address_key"
+    else:
+        assignments = ", ".join(f"{col} = {expr}" for col, expr in fhir.address_overlay_alias_columns().items())
     fn_sig = f'"{resolved_schema}".{address_alias_sql.EVIDENCE_MATCH_FN_SIGNATURE}'
     has_match_fn = bool(await fhir.db.scalar("SELECT to_regprocedure(:fn_sig) IS NOT NULL;", fn_sig=fn_sig))
     if await _should_use_parallel_alias_rewrite(fhir, stage_ref, has_match_fn=has_match_fn):

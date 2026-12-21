@@ -106,11 +106,19 @@ async def entity_address_tuned_transaction(
     logger,
     *,
     temp_file_limit_bytes: int | None = None,
+    use_repeatable_read: bool = False,
 ):
     """Apply statement tuning without leaking it into a borrowed transaction."""
 
     if temp_file_limit_bytes is not None:
-        async with _admitted_temp_transaction(database, settings, quote_literal, logger, temp_file_limit_bytes):
+        async with _admitted_temp_transaction(
+            database,
+            settings,
+            quote_literal,
+            logger,
+            temp_file_limit_bytes,
+            use_repeatable_read=use_repeatable_read,
+        ):
             yield
         return
 
@@ -133,7 +141,15 @@ async def entity_address_tuned_transaction(
 
 
 @asynccontextmanager
-async def _admitted_temp_transaction(database, settings, quote_literal, logger, limit_bytes):
+async def _admitted_temp_transaction(
+    database,
+    settings,
+    quote_literal,
+    logger,
+    limit_bytes,
+    *,
+    use_repeatable_read: bool = False,
+):
     """Keep an explicit admitted cap on its owner's backend without direct SET rights."""
     from process.provider_directory_profile_temp_limit import apply_temp_file_limit, require_temp_file_limit_capability
 
@@ -154,6 +170,8 @@ async def _admitted_temp_transaction(database, settings, quote_literal, logger, 
     previous = None
     other_settings = [(name, setting_value) for name, setting_value in settings if name != "temp_file_limit"]
     async with database.transaction():
+        if use_repeatable_read and not is_borrowed_transaction:
+            await database.status("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
         mode = await require_temp_file_limit_capability(database)
         if is_borrowed_transaction:
             previous = await database.scalar("SELECT pg_size_bytes(current_setting('temp_file_limit'))::bigint")

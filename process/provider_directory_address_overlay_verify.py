@@ -448,22 +448,30 @@ def _env_bounded_int(env_name: str, default: int, *, minimum: int, maximum: int)
     return max(minimum, min(maximum, parsed))
 
 
-def _available_pool_worker_capacity(fhir: Any) -> int | None:
-    """Return bounded worker connection budget reserving two slots for lock and heartbeats."""
+def _raw_pool_total_capacity(fhir: Any) -> int | None:
+    """Return configured pool_size + max_overflow without clamping, or None if unavailable."""
     engine = getattr(getattr(fhir, "db", None), "engine", None)
     if engine is None:
         return None
     pool = getattr(engine, "pool", None)
     pool_size_fn = getattr(pool, "size", None)
     if not callable(pool_size_fn):
-        return 1
+        return None
     try:
         pool_size = int(pool_size_fn())
         max_overflow = max(0, int(getattr(pool, "_max_overflow", 0)))
     except TypeError, ValueError:
-        return 1
-    total_capacity = pool_size + max_overflow
-    if total_capacity <= 2:
+        return None
+    return pool_size + max_overflow
+
+
+def _available_pool_worker_capacity(fhir: Any) -> int | None:
+    """Return bounded worker connection budget reserving two slots for lock and heartbeats."""
+    engine = getattr(getattr(fhir, "db", None), "engine", None)
+    if engine is None:
+        return None
+    total_capacity = _raw_pool_total_capacity(fhir)
+    if total_capacity is None or total_capacity <= 2:
         return 1
     return max(1, total_capacity - 2)
 
@@ -1041,8 +1049,14 @@ async def drain_overlay_cleanup(awaitable: Any) -> Any:
     return outcome
 
 
-async def capture_incumbent_alias_generation(fhir: Any, schema: str) -> int | None:
+async def capture_incumbent_alias_generation(fhir: Any, schema: str, *, required: bool = False) -> int | None:
     """Read the incumbent overlay alias generation before cutover for atomic rollback."""
+    if required:
+        from process.ext import address_alias_sql
+
+        if not await fhir._is_table_present(schema, address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE):
+            return None
+        return int(await fhir._address_alias_artifact_generation(schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE))
     try:
         return int(await fhir._address_alias_artifact_generation(schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE))
     except Exception:
@@ -1231,6 +1245,9 @@ async def relation_storage_bytes(fhir: Any, table_ref: str) -> dict[str, int]:
     }
 
 
+_POST_SWAP_SAMPLE_LIMIT = 200
+
+
 async def verify_post_swap_against_rollback(
     fhir: Any,
     schema: str,
@@ -1239,8 +1256,8 @@ async def verify_post_swap_against_rollback(
     baseline: OverlayIntegrityBaseline,
     *,
     strict_content: bool,
-    sample_limit: int = 200,
     run_sample_check: bool = True,
+    expected_candidate: OverlayIntegrityBaseline | None = None,
 ) -> dict[str, Any]:
     """Verify the newly published live overlay against its retained rollback copy."""
     live_ref = fhir._qt(schema, target_relation)
@@ -1251,12 +1268,25 @@ async def verify_post_swap_against_rollback(
     missing_grantees = sorted(rollback_grantees - live_grantees)
     if missing_grantees:
         raise RuntimeError(f"address_overlay_post_swap_missing_select_grants: {','.join(missing_grantees)}")
-    _live_baseline, verification = await verify_overlay_stage_lossless(
+    live_baseline, verification = await verify_overlay_stage_lossless(
         fhir,
         live_ref,
         baseline,
         strict_content=strict_content,
     )
+    if expected_candidate is not None:
+        cand_mismatches = _compare_baselines(live_baseline, expected_candidate, strict_content=True)
+        if live_baseline.row_count != expected_candidate.row_count:
+            cand_mismatches.append(
+                f"candidate_row_count live={live_baseline.row_count} expected={expected_candidate.row_count}"
+            )
+        if live_baseline.collapsed_groups != expected_candidate.collapsed_groups:
+            cand_mismatches.append(
+                f"candidate_collapsed_groups live={live_baseline.collapsed_groups} "
+                f"expected={expected_candidate.collapsed_groups}"
+            )
+        if cand_mismatches:
+            raise RuntimeError("address_overlay_post_swap_candidate_mismatch: " + "; ".join(cand_mismatches))
     if not strict_content:
         sample_check_by_key: dict[str, Any] = {"skipped": True, "reason": "non_strict_rekey"}
     elif not run_sample_check:
@@ -1267,10 +1297,11 @@ async def verify_post_swap_against_rollback(
             live_ref,
             rollback_ref,
             rollback_has_existing_members=baseline.has_existing_members,
-            sample_limit=sample_limit,
+            sample_limit=_POST_SWAP_SAMPLE_LIMIT,
         )
     return {
         **verification,
+        "candidate_content_verified": expected_candidate is not None,
         "select_grantees_preserved": sorted(live_grantees),
         "sample_check": sample_check_by_key,
     }

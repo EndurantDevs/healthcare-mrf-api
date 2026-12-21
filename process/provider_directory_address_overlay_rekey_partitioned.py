@@ -367,13 +367,17 @@ async def _create_leaf_indexes_bounded(
     state: _CompactBuildState,
     temp_leaf_name: str,
 ) -> None:
+    from process import provider_directory_cms_preparation as cms_prep
+
     statements = overlay_partitioning.overlay_partition_index_statements(
         fhir, state.schema, temp_leaf_name, if_not_exists=False
     )
+    is_admitted = role_parallel._is_admitted_overlay_build(fhir)
     if state.index_semaphore is None or overlay_partitioning._should_build_leaves_sequentially(fhir, 2):
         for statement in statements:
-            async with fhir.db.transaction():
-                await fhir.db.status(f"SET LOCAL max_parallel_maintenance_workers = {state.config.index_workers};")
+            async with cms_prep.active_nonprofile_sql_transaction(fhir), fhir.db.transaction():
+                if not is_admitted:
+                    await fhir.db.status(f"SET LOCAL max_parallel_maintenance_workers = {state.config.index_workers};")
                 await fhir.db.status(statement)
         return
 
@@ -381,7 +385,8 @@ async def _create_leaf_indexes_bounded(
         assert state.index_semaphore is not None
         async with state.index_semaphore:
             async with fhir.db.transaction():
-                await fhir.db.status(f"SET LOCAL max_parallel_maintenance_workers = {state.config.index_workers};")
+                if not is_admitted:
+                    await fhir.db.status(f"SET LOCAL max_parallel_maintenance_workers = {state.config.index_workers};")
                 await fhir.db.status(statement)
 
     tasks: list[asyncio.Task[Any]] = []
