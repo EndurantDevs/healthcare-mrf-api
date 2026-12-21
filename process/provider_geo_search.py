@@ -15,7 +15,7 @@ import os
 import re
 import time
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 
 import asyncpg
@@ -43,6 +43,8 @@ _COVERING_INDEX_MEMORY = (
 )
 
 STATE_TABLE = "provider_geo_search_state"
+LINEAGE_TABLE = "provider_geo_search_lineage"
+HOLD_TABLE = "provider_geo_search_hold"
 TABLE_PREFIX = "provider_geo_search_g"
 TABLE_NAME_PATTERN = re.compile(r"provider_geo_search_g[1-9][0-9]{0,17}\Z")
 LEGACY_SEARCH_COLUMNS = frozenset(
@@ -96,6 +98,18 @@ _GENERATION_KEY = (
 BUILD_LOCK_ID = 7_310_427_651_118_003_201
 # Readers hold it shared for their transaction; retiring a table takes it exclusively first.
 RETIRE_LOCK_ID = 7_310_427_651_118_003_202
+# Serializes maintenance sweeps without triggering the reader-facing BUILD_LOCK_ID rebuild signal.
+SWEEP_LOCK_ID = 7_310_427_651_118_003_203
+_RETIRE_LOCK_ATTEMPTS = 5
+_RETIRE_RETRY_DELAY_SECONDS = 0.05
+_BUILD_LOCK_HELD_SQL = (
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks AS held "
+    "WHERE held.locktype = 'advisory' AND held.granted AND held.objsubid = 1 "
+    "AND held.pid <> pg_backend_pid() "
+    f"AND held.classid = CAST('{BUILD_LOCK_ID >> 32}' AS oid) "
+    f"AND held.objid = CAST('{BUILD_LOCK_ID & 0xFFFFFFFF}' AS oid) "
+    "AND held.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()))"
+)
 _BUILD_ATTEMPTS = 3
 _BATCH_START_BLOCKS = 256
 _BATCH_MAX_BLOCKS = 65_536
@@ -214,6 +228,14 @@ def geo_npi_index_available(relation: str, suffix: str = NPI_INDEX_SUFFIX) -> st
 
 def _state(schema: str) -> str:
     return storage_relation(schema, STATE_TABLE)
+
+
+def _lineage(schema: str) -> str:
+    return storage_relation(schema, LINEAGE_TABLE)
+
+
+def _hold(schema: str) -> str:
+    return storage_relation(schema, HOLD_TABLE)
 
 
 _OPTIONAL_OFFICE_ADDRESS_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -516,8 +538,26 @@ async def _ensure_state_table(connection, schema: str) -> None:
             await connection.execute("SET LOCAL lock_timeout = '5s'")
             await connection.execute(f"ALTER TABLE {state} ADD COLUMN layout integer NOT NULL DEFAULT 1")
     await connection.execute(
+        f"""CREATE TABLE IF NOT EXISTS {_lineage(schema)} (
+            generation bigint PRIMARY KEY CHECK (generation > 0),
+            previous_generation bigint CHECK (previous_generation IS NULL OR previous_generation > 0),
+            recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        )"""
+    )
+    await connection.execute(
+        f"""CREATE TABLE IF NOT EXISTS {_hold(schema)} (
+            hold_key text PRIMARY KEY,
+            generation bigint NOT NULL CHECK (generation > 0),
+            updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        )"""
+    )
+    await connection.execute(
         f"CREATE UNIQUE INDEX IF NOT EXISTS {STATE_TABLE}_current ON {state} (is_current) WHERE is_current"
     )
+
+
+async def _has_relation(connection, relation: str) -> bool:
+    return bool(await connection.fetchval("SELECT pg_catalog.to_regclass($1) IS NOT NULL", relation))
 
 
 async def _grant_address_readers(connection, schema: str, relation: str) -> None:
@@ -1190,10 +1230,19 @@ async def _has_published(connection, schema: str, generation: int) -> bool:
         )
         if not is_fresh:
             return False
+        prior_generation = await connection.fetchval(f"SELECT generation FROM {state} WHERE is_current FOR UPDATE")
         await connection.execute(f"UPDATE {state} SET is_current = false WHERE is_current")
         await connection.execute(
             f"UPDATE {state} SET is_current = true, published_at = clock_timestamp() WHERE generation = $1",
             generation,
+        )
+        await connection.execute(
+            f"INSERT INTO {_lineage(schema)} (generation, previous_generation, recorded_at) "
+            "VALUES ($1, $2, clock_timestamp()) "
+            "ON CONFLICT (generation) DO UPDATE SET previous_generation = EXCLUDED.previous_generation, "
+            "recorded_at = clock_timestamp()",
+            generation,
+            prior_generation,
         )
     return True
 
@@ -1214,18 +1263,174 @@ async def _drop_generation(connection, schema: str, generation: int, table: str)
         logger.warning("Could not drop provider geo search generation %s: %s", generation, error)
 
 
-async def _drop_retired(connection, schema: str) -> None:
-    """Keep the current generation and the newest earlier published one for rollback."""
-    state = _state(schema)
-    retired = await connection.fetch(
-        f"""SELECT generation, table_name FROM {state}
-             WHERE NOT is_current
-               AND generation IS DISTINCT FROM (
-                   SELECT max(generation) FROM {state} WHERE published_at IS NOT NULL AND NOT is_current)
-             ORDER BY generation"""
+_RETIRE_QUIET_ERRORS = (
+    asyncpg.LockNotAvailableError,
+    asyncpg.QueryCanceledError,
+)
+
+
+def _retirable_generations_sql(
+    state: str,
+    *,
+    lineage_table: str | None = None,
+    hold_table: str | None = None,
+) -> str:
+    """Select retired or abandoned generations below current while keeping rollback targets, holds, and high-water IDs."""
+    cur_gen = f"COALESCE((SELECT max(generation) FROM {state} WHERE is_current), 0)"
+    newest_overall = (
+        f"(SELECT generation FROM {state} WHERE published_at IS NOT NULL AND NOT is_current "
+        "AND pg_catalog.to_regclass(format('%I.%I', $1::text, table_name)) IS NOT NULL "
+        "ORDER BY published_at DESC, generation DESC LIMIT 1)"
     )
-    for row in retired:
-        await _drop_generation(connection, schema, row["generation"], row["table_name"])
+    newest_below = (
+        f"(SELECT generation FROM {state} WHERE published_at IS NOT NULL AND NOT is_current "
+        f"AND generation < {cur_gen} "
+        "AND pg_catalog.to_regclass(format('%I.%I', $1::text, table_name)) IS NOT NULL "
+        "ORDER BY published_at DESC, generation DESC LIMIT 1)"
+    )
+    if lineage_table is None or hold_table is None:
+        # Before destination-local lineage/hold tracking exists, reclaim only abandoned unpublished builds.
+        return f"""SELECT s.generation, s.table_name FROM {state} AS s
+                 WHERE $1::text IS NOT NULL
+                   AND NOT s.is_current AND s.generation < {cur_gen} AND s.published_at IS NULL
+                 ORDER BY s.generation"""
+    cur_prev = f"(SELECT l.previous_generation FROM {lineage_table} AS l WHERE l.generation = {cur_gen})"
+    # Retire published rows only once both current and its rollback target(s) have destination-local lineage rows.
+    lineage_ready = (
+        f"EXISTS (SELECT 1 FROM {lineage_table} AS lc WHERE lc.generation = {cur_gen}) "
+        f"AND NOT EXISTS (SELECT 1 FROM {state} AS p WHERE p.published_at IS NOT NULL AND NOT p.is_current "
+        f"AND p.generation = {cur_prev} "
+        f"AND NOT EXISTS (SELECT 1 FROM {lineage_table} AS lp WHERE lp.generation = p.generation)) "
+        f"AND NOT EXISTS (SELECT 1 FROM {state} AS r WHERE r.generation = {newest_below} "
+        f"AND NOT EXISTS (SELECT 1 FROM {lineage_table} AS lr WHERE lr.generation = r.generation))"
+    )
+    return f"""SELECT s.generation, s.table_name FROM {state} AS s
+             WHERE NOT s.is_current
+               AND s.generation < {cur_gen}
+               AND (s.published_at IS NULL OR ({lineage_ready}))
+               AND s.generation IS DISTINCT FROM {cur_prev}
+               AND NOT EXISTS (SELECT 1 FROM {hold_table} AS h WHERE h.generation = s.generation)
+               AND s.generation IS DISTINCT FROM {newest_overall}
+               AND s.generation IS DISTINCT FROM {newest_below}
+             ORDER BY s.generation"""
+
+
+async def _fetch_retirable_generations(connection, state_table: str, schema: str) -> list[object]:
+    """Read retirable generations inside a lock-bounded transaction so DDL on state never stalls discovery."""
+    lineage_table, hold_table = _lineage(schema), _hold(schema)
+    async with connection.transaction():
+        await connection.execute("SET LOCAL lock_timeout = '500ms'")
+        active_lineage = lineage_table if await _has_relation(connection, lineage_table) else None
+        active_hold = hold_table if await _has_relation(connection, hold_table) else None
+        query_sql = _retirable_generations_sql(state_table, lineage_table=active_lineage, hold_table=active_hold)
+        return await connection.fetch(query_sql, schema)
+
+
+async def _attempt_drop_retired_generation(connection, schema: str, generation: int, table: str) -> str:
+    """Attempt one non-blocking retirement transaction; return 'dropped', 'busy', or 'deferred'."""
+    if not TABLE_NAME_PATTERN.fullmatch(table):
+        logger.warning("Deferred retirement drop of invalid provider geo search table %r", table)
+        return "deferred"
+    relation = storage_relation(schema, table)
+    state_table, lineage_table, hold_table = _state(schema), _lineage(schema), _hold(schema)
+    try:
+        async with connection.transaction():
+            await connection.execute("SET LOCAL lock_timeout = '500ms'")
+            if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", RETIRE_LOCK_ID):
+                return "busy"
+            await connection.fetchval(f"SELECT generation FROM {state_table} WHERE is_current FOR SHARE NOWAIT")
+            active_lineage = lineage_table if await _has_relation(connection, lineage_table) else None
+            active_hold = hold_table if await _has_relation(connection, hold_table) else None
+            eligible_sql = _retirable_generations_sql(state_table, lineage_table=active_lineage, hold_table=active_hold)
+            is_still_eligible = await connection.fetchval(
+                f"SELECT 1 FROM ({eligible_sql}) AS eligible WHERE eligible.generation = $2",
+                schema,
+                generation,
+            )
+            if is_still_eligible is None:
+                return "deferred"
+            is_retirable = await connection.fetchval(
+                f"SELECT 1 FROM {state_table} WHERE generation = $1 AND NOT is_current FOR UPDATE NOWAIT",
+                generation,
+            )
+            if is_retirable is None:
+                return "deferred"
+            if await connection.fetchval("SELECT pg_catalog.to_regclass($1) IS NOT NULL", relation):
+                await connection.execute(f"LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE NOWAIT")
+                await connection.execute(f"DROP TABLE {relation} RESTRICT")
+            await connection.execute(f"DELETE FROM {state_table} WHERE generation = $1 AND NOT is_current", generation)
+            if active_lineage is not None:
+                await connection.execute(f"DELETE FROM {active_lineage} WHERE generation = $1", generation)
+    except _RETIRE_QUIET_ERRORS:
+        return "deferred"
+    except Exception as error:
+        logger.warning("Deferred retirement drop of provider geo search generation %s: %s", generation, error)
+        return "deferred"
+    return "dropped"
+
+
+async def _has_dropped_retired_generation(connection, schema: str, generation: int, table: str) -> bool:
+    """Drop one retired projection non-blockingly with short lock-free retries on RETIRE_LOCK_ID."""
+    for attempt in range(_RETIRE_LOCK_ATTEMPTS):
+        outcome = await _attempt_drop_retired_generation(connection, schema, generation, table)
+        if outcome == "dropped":
+            return True
+        if outcome != "busy" or attempt + 1 >= _RETIRE_LOCK_ATTEMPTS:
+            return False
+        await asyncio.sleep(_RETIRE_RETRY_DELAY_SECONDS)
+    return False
+
+
+async def retire_provider_geo_search_generations(
+    connection,
+    *,
+    schema: str = "mrf",
+    should_execute: bool = True,
+) -> dict[str, object]:
+    """Retire superseded provider_geo_search generations without acquiring BUILD_LOCK_ID or blocking readers."""
+    storage_identifier(schema)
+    state_table = _state(schema)
+    if await connection.fetchval("SELECT pg_catalog.to_regclass($1) IS NOT NULL", state_table) is not True:
+        return {"state": "skipped", "reason": "state_table_missing", "tables": []}
+    if not should_execute:
+        try:
+            listed_rows = await _fetch_retirable_generations(connection, state_table, schema)
+        except Exception as error:
+            logger.warning("Deferred provider geo search retirement listing: %s", error)
+            return {"state": "deferred", "reason": "query_failed", "tables": []}
+        return {"state": "listed", "tables": [str(entry["table_name"]) for entry in listed_rows]}
+    if not await connection.fetchval("SELECT pg_try_advisory_lock($1)", SWEEP_LOCK_ID):
+        return {"state": "deferred", "reason": "sweep_lock_busy", "tables": []}
+    try:
+        if await connection.fetchval(_BUILD_LOCK_HELD_SQL) is True:
+            return {"state": "deferred", "reason": "build_in_progress", "tables": []}
+        try:
+            retired_rows = await _fetch_retirable_generations(connection, state_table, schema)
+        except Exception as error:
+            logger.warning("Deferred provider geo search retirement query: %s", error)
+            return {"state": "deferred", "reason": "query_failed", "tables": []}
+        dropped_tables: list[str] = []
+        deferred_tables: list[str] = []
+        for entry in retired_rows:
+            table_name = str(entry["table_name"])
+            is_dropped = await _has_dropped_retired_generation(connection, schema, int(entry["generation"]), table_name)
+            (dropped_tables if is_dropped else deferred_tables).append(table_name)
+        return {"state": "retired", "tables": dropped_tables, "deferred": deferred_tables}
+    finally:
+        with suppress(Exception):
+            await connection.execute("SELECT pg_advisory_unlock($1)", SWEEP_LOCK_ID)
+
+
+async def _drop_retired(connection, schema: str) -> None:
+    """Keep the current generation, usable rollback targets, and the high-water generation."""
+    state_table = _state(schema)
+    try:
+        retired_rows = await _fetch_retirable_generations(connection, state_table, schema)
+    except Exception as error:  # Retention must never fail a published rebuild.
+        logger.warning("Could not query retired provider geo search generations: %s", error)
+        return
+    for entry in retired_rows:
+        await _has_dropped_retired_generation(connection, schema, int(entry["generation"]), str(entry["table_name"]))
 
 
 async def rebuild_provider_geo_search(
@@ -1270,6 +1475,8 @@ async def _rebuild_locked(
 ):
     await _ensure_state_table(connection, schema)
     await _grant_address_readers(connection, schema, _state(schema))
+    await _grant_address_readers(connection, schema, _lineage(schema))
+    await _grant_address_readers(connection, schema, _hold(schema))
     # Retired here, never right after a publish: a read that picked a generation just before the switch
     # still finds its table, since anything dropped stopped serving at least one publish earlier.
     await _drop_retired(connection, schema)
@@ -1301,23 +1508,56 @@ async def _rebuild_locked(
     raise ProviderGeoSearchError("projection inputs kept changing during the build")
 
 
+async def _resolve_rollback_target_tx(connection, schema: str, state: str, current: int) -> int:
+    """Resolve an unambiguous rollback target using verified local lineage or fail closed when ambiguous."""
+    lineage = _lineage(schema)
+    recorded_prev = (
+        await connection.fetchval(f"SELECT previous_generation FROM {lineage} WHERE generation = $1", current)
+        if await _has_relation(connection, lineage)
+        else None
+    )
+    if recorded_prev is not None:
+        previous = await connection.fetchval(
+            f"""SELECT generation FROM {state}
+                 WHERE generation = $2 AND published_at IS NOT NULL AND NOT is_current
+                   AND to_regclass(format('%I.%I', $1::text, table_name)) IS NOT NULL""",
+            schema,
+            recorded_prev,
+        )
+        if previous is not None:
+            return int(previous)
+    candidate_rows = await connection.fetch(
+        f"""SELECT generation FROM {state}
+             WHERE published_at IS NOT NULL AND NOT is_current
+               AND to_regclass(format('%I.%I', $1::text, table_name)) IS NOT NULL
+             ORDER BY published_at DESC, generation DESC
+             LIMIT 2""",
+        schema,
+    )
+    if not candidate_rows:
+        raise ProviderGeoSearchError("no earlier provider geo search generation to roll back to")
+    if len(candidate_rows) > 1:
+        raise ProviderGeoSearchError(
+            "ambiguous provider geo search rollback target without verified destination-local lineage"
+        )
+    return int(candidate_rows[0]["generation"])
+
+
 async def rollback_provider_geo_search(connection, *, schema: str = "mrf") -> dict[str, object]:
-    """Point readers back at the newest earlier published generation that still exists."""
+    """Point readers back at the verified local predecessor, or fail closed if multiple predecessors exist."""
     state = _state(schema)
     await connection.execute("SELECT pg_advisory_lock($1)", BUILD_LOCK_ID)
     try:
         async with connection.transaction():
             current = await connection.fetchval(f"SELECT generation FROM {state} WHERE is_current FOR UPDATE")
-            previous = await connection.fetchval(
-                f"""SELECT max(generation) FROM {state}
-                     WHERE published_at IS NOT NULL AND NOT is_current
-                       AND to_regclass(format('%I.%I', $1::text, table_name)) IS NOT NULL""",
-                schema,
-            )
-            if current is None or previous is None:
+            if current is None:
                 raise ProviderGeoSearchError("no earlier provider geo search generation to roll back to")
+            previous = await _resolve_rollback_target_tx(connection, schema, state, int(current))
             await connection.execute(f"UPDATE {state} SET is_current = false WHERE is_current")
-            await connection.execute(f"UPDATE {state} SET is_current = true WHERE generation = $1", previous)
+            await connection.execute(
+                f"UPDATE {state} SET is_current = true, published_at = clock_timestamp() WHERE generation = $1",
+                previous,
+            )
         return {"status": "rolled_back", "from": current, "to": previous}
     finally:
         await connection.execute("SELECT pg_advisory_unlock($1)", BUILD_LOCK_ID)

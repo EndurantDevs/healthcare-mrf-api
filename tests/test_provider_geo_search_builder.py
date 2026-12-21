@@ -73,6 +73,8 @@ class _Connection:
             return self.answers.get("has_zcta", True)
         if "_office_raw_sites" in sql:
             return self.answers.get("has_raw_sites", 1)
+        if "pg_locks" in sql and "locktype = 'advisory'" in sql:
+            return self.answers.get("build_in_progress", False)
         if "SELECT EXISTS" in sql:
             return self._next("is_current")
         if "pg_try_advisory_xact_lock_shared(hashtextextended" in sql:
@@ -81,10 +83,24 @@ class _Connection:
             return self.answers.get("blocks", 1)
         if "pg_try_advisory_lock" in sql:
             return self.answers.get("lock_free", True)
+        if "pg_try_advisory_xact_lock($1)" in sql:
+            return self.answers.get("retire_lock_free", True)
+        if "WHERE is_current FOR SHARE NOWAIT" in sql:
+            return self.answers.get("current_generation", 3)
+        if "AS eligible WHERE eligible.generation = $2" in sql:
+            return self.answers.get("still_eligible", 1)
+        if "FOR UPDATE NOWAIT" in sql:
+            return self.answers.get("retirable_row", 1)
+        if "pg_catalog.to_regclass($1) IS NOT NULL" in sql:
+            if args and ("provider_geo_search_hold" in str(args[0]) or "provider_geo_search_lineage" in str(args[0])):
+                return self.answers.get("has_tracking_tables", True)
+            return self.answers.get("relation_exists", True)
         if "COALESCE(max(generation), 0) + 1" in sql:
             return self.answers["generation"]
         if "FOR UPDATE" in sql and "address_input" in sql:
             return self._next("fresh")
+        if "FROM" in sql and "provider_geo_search_lineage" in sql and "previous_generation" in sql:
+            return self.answers.get("recorded_previous")
         if "WHERE is_current FOR UPDATE" in sql:
             return self.answers.get("current")
         if "published_at IS NOT NULL AND NOT is_current" in sql:
@@ -106,6 +122,11 @@ class _Connection:
             return [{"grantee": '"reader"'}]
         if "_office_candidates" in sql:
             return []
+        if "published_at IS NOT NULL AND NOT is_current" in sql and "LIMIT 2" in sql:
+            if "rollback_candidates" in self.answers:
+                return [{"generation": gen} for gen in self.answers["rollback_candidates"]]
+            prev = self.answers.get("previous")
+            return [{"generation": prev}] if prev is not None else []
         return self.answers.get("retired", [])
 
     def is_in_transaction(self):
@@ -150,9 +171,10 @@ def _assert_build_publication_metadata(connection: _Connection, executed_stateme
         "SET LOCAL statement_timeout = '15ms'",
     ]
     assert connection.executed('GRANT SELECT ON "mrf"."provider_geo_search_g3" TO "reader"')
-    assert connection.executed('DROP TABLE IF EXISTS "mrf"."provider_geo_search_g1"')
-    assert not connection.executed('DROP TABLE IF EXISTS "mrf"."provider_geo_search_g2"')
-    assert connection.executed("SELECT pg_advisory_xact_lock($1)")
+    assert connection.executed('LOCK TABLE "mrf"."provider_geo_search_g1" IN ACCESS EXCLUSIVE MODE NOWAIT')
+    assert connection.executed('DROP TABLE "mrf"."provider_geo_search_g1" RESTRICT')
+    assert not connection.executed('DROP TABLE "mrf"."provider_geo_search_g2"')
+    assert connection.executed("SELECT pg_try_advisory_xact_lock($1)")
     insert = next(
         args
         for sql, args in connection.statements
@@ -443,9 +465,59 @@ async def test_busy_retired_tables_are_kept_for_the_next_build(caplog):
 async def test_rollback_points_back_at_the_previous_generation():
     connection = _Connection(current=5, previous=4)
     assert await builder.rollback_provider_geo_search(connection) == {"status": "rolled_back", "from": 5, "to": 4}
-    assert connection.executed("SET is_current = true WHERE generation = $1")
+    assert connection.executed("SET is_current = true, published_at = clock_timestamp() WHERE generation = $1")
     with pytest.raises(builder.ProviderGeoSearchError, match="no earlier"):
         await builder.rollback_provider_geo_search(_Connection(current=5, previous=None))
+    with pytest.raises(builder.ProviderGeoSearchError, match="ambiguous"):
+        await builder.rollback_provider_geo_search(_Connection(current=5, rollback_candidates=[4, 3]))
+
+
+@pytest.mark.asyncio
+async def test_retire_provider_geo_search_generations_unit_paths(monkeypatch):
+    """Verify skip, lock-free dry-run, sweep-lock/build deferral, busy-pin deferral, and bad-table isolation."""
+    monkeypatch.setattr(builder, "_RETIRE_RETRY_DELAY_SECONDS", 0.0)
+    missing = _Connection(relation_exists=False)
+    assert await builder.retire_provider_geo_search_generations(missing, should_execute=True) == {
+        "state": "skipped",
+        "reason": "state_table_missing",
+        "tables": [],
+    }
+    busy_sweep = _Connection(lock_free=False)
+    assert await builder.retire_provider_geo_search_generations(busy_sweep, should_execute=True) == {
+        "state": "deferred",
+        "reason": "sweep_lock_busy",
+        "tables": [],
+    }
+    build_running = _Connection(build_in_progress=True)
+    assert await builder.retire_provider_geo_search_generations(build_running, should_execute=True) == {
+        "state": "deferred",
+        "reason": "build_in_progress",
+        "tables": [],
+    }
+    dry = _Connection(retired=[{"generation": 1, "table_name": "provider_geo_search_g1"}])
+    assert await builder.retire_provider_geo_search_generations(dry, should_execute=False) == {
+        "state": "listed",
+        "tables": ["provider_geo_search_g1"],
+    }
+    assert not dry.executed("pg_try_advisory_lock")
+    assert dry.executed("SET LOCAL lock_timeout = '500ms'")
+    assert not dry.executed("DROP TABLE")
+    busy_retire = _Connection(
+        retired=[
+            {"generation": 1, "table_name": "provider_geo_search_g1"},
+            {"generation": 2, "table_name": "bad_table_name"},
+        ],
+        retire_lock_free=False,
+    )
+    assert await builder.retire_provider_geo_search_generations(busy_retire, should_execute=True) == {
+        "state": "retired",
+        "tables": [],
+        "deferred": ["provider_geo_search_g1", "bad_table_name"],
+    }
+    assert not busy_retire.executed("DROP TABLE")
+    assert not any(
+        args == (builder.BUILD_LOCK_ID,) for sql, args in busy_retire.statements if "pg_try_advisory_lock" in sql
+    )
 
 
 @pytest.mark.asyncio

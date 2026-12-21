@@ -421,3 +421,231 @@ async def test_stale_request_rejects_only_its_own_unfinished_build():
     finally:
         await connection.execute(f'DROP SCHEMA IF EXISTS "{control}" CASCADE')
         await connection.close()
+
+
+async def _seed_geo_search_generation(
+    connection: asyncpg.Connection,
+    data_schema: str,
+    generation: int,
+    *,
+    age_hours: int | None,
+    is_current: bool,
+    previous_generation: int | None = None,
+    record_lineage: bool = True,
+) -> None:
+    await connection.execute(f'CREATE TABLE "{data_schema}".provider_geo_search_g{generation} (id integer)')
+    if is_current:
+        await connection.execute(
+            f'UPDATE "{data_schema}".provider_geo_search_state SET is_current = false WHERE is_current'
+        )
+    published_sql = "NULL" if age_hours is None else "clock_timestamp() - $4::interval"
+    params = (
+        (generation, f"provider_geo_search_g{generation}", is_current)
+        if age_hours is None
+        else (generation, f"provider_geo_search_g{generation}", is_current, timedelta(hours=age_hours))
+    )
+    await connection.execute(
+        f'INSERT INTO "{data_schema}".provider_geo_search_state '
+        "(generation, table_name, address_input, npi_input, include_service_locations, row_count, identity_unique, "
+        "published_at, is_current) "
+        f"VALUES ($1, $2, '[]', '[]', true, 1, true, {published_sql}, $3)",
+        *params,
+    )
+    if record_lineage and age_hours is not None:
+        await connection.execute(
+            f'INSERT INTO "{data_schema}".provider_geo_search_lineage (generation, previous_generation) '
+            "VALUES ($1, $2) ON CONFLICT (generation) DO UPDATE SET previous_generation = EXCLUDED.previous_generation",
+            generation,
+            previous_generation,
+        )
+
+
+async def _run_geo_sweep_step(
+    connection: asyncpg.Connection,
+    data_schema: str,
+    control_schema: str,
+    *,
+    should_execute: bool,
+) -> dict[str, object]:
+    report_by_field = await run_storage_retention_sweep(
+        connection,
+        data_schema=data_schema,
+        control_schema=control_schema,
+        keep_recent=1,
+        should_execute=should_execute,
+    )
+    return report_by_field["steps"]["provider_geo_search_generations"]
+
+
+async def _seed_geo_search_fixture(connection: asyncpg.Connection, data_schema: str, control_schema: str) -> None:
+    from process import provider_geo_search as geo_builder
+
+    await _seed_control_tables(connection, control_schema)
+    await connection.execute(f'CREATE SCHEMA "{data_schema}"')
+    await geo_builder._ensure_state_table(connection, data_schema)
+    for generation, age_hours, is_current, prev_gen in (
+        (9, None, False, None),
+        (10, 3, False, None),
+        (11, 2, False, 10),
+        (12, 1, True, 11),
+    ):
+        await _seed_geo_search_generation(
+            connection,
+            data_schema,
+            generation,
+            age_hours=age_hours,
+            is_current=is_current,
+            previous_generation=prev_gen,
+        )
+
+
+@pytest.mark.asyncio
+async def test_storage_retention_sweep_retires_geo_search_preserving_rollback_and_high_water():
+    """Verify sweep reclaims retired/abandoned geo tables, protects both rollback slots & high-water ID, and skips BUILD_LOCK_ID."""
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN")
+    if not dsn:
+        pytest.skip("NETWORK_REGISTRY_TEST_DSN must explicitly select an isolated database")
+    pg_url = dsn.replace("postgresql+asyncpg://", "postgresql://")
+    connection, locker = await asyncpg.connect(pg_url), await asyncpg.connect(pg_url)
+    data_schema, control_schema = "retention_geo_data_" + uuid4().hex, "retention_geo_ctrl_" + uuid4().hex
+    try:
+        from process import provider_geo_search as geo_builder
+
+        await _seed_geo_search_fixture(connection, data_schema, control_schema)
+        assert await geo_builder.rollback_provider_geo_search(connection, schema=data_schema) == {
+            "status": "rolled_back",
+            "from": 12,
+            "to": 11,
+        }
+        await locker.execute("SELECT pg_advisory_lock($1)", geo_builder.BUILD_LOCK_ID)
+        try:
+            assert await _run_geo_sweep_step(connection, data_schema, control_schema, should_execute=True) == {
+                "state": "deferred",
+                "reason": "build_in_progress",
+                "tables": [],
+            }
+        finally:
+            await locker.execute("SELECT pg_advisory_unlock($1)", geo_builder.BUILD_LOCK_ID)
+        assert await _run_geo_sweep_step(connection, data_schema, control_schema, should_execute=True) == {
+            "state": "retired",
+            "tables": ["provider_geo_search_g9"],
+            "deferred": [],
+        }
+        await _seed_geo_search_generation(
+            connection, data_schema, 13, age_hours=0, is_current=True, previous_generation=11
+        )
+        async with locker.transaction():
+            await locker.execute(f'LOCK TABLE "{data_schema}".provider_geo_search_g12 IN ACCESS SHARE MODE')
+            locked_step = await _run_geo_sweep_step(connection, data_schema, control_schema, should_execute=True)
+        assert locked_step == {
+            "state": "retired",
+            "tables": ["provider_geo_search_g10"],
+            "deferred": ["provider_geo_search_g12"],
+        }
+        assert await _run_geo_sweep_step(connection, data_schema, control_schema, should_execute=False) == {
+            "state": "listed",
+            "tables": ["provider_geo_search_g12"],
+        }
+        assert await _run_geo_sweep_step(connection, data_schema, control_schema, should_execute=True) == {
+            "state": "retired",
+            "tables": ["provider_geo_search_g12"],
+            "deferred": [],
+        }
+        remaining_rows = await connection.fetch(
+            f'SELECT generation, is_current FROM "{data_schema}".provider_geo_search_state ORDER BY generation'
+        )
+        assert [(entry["generation"], entry["is_current"]) for entry in remaining_rows] == [(11, False), (13, True)]
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{data_schema}" CASCADE')
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{control_schema}" CASCADE')
+        await locker.close()
+        await connection.close()
+
+
+async def _seed_pre_upgrade_geo_fixture(connection: asyncpg.Connection, data_schema: str, control_schema: str) -> None:
+    from process import provider_geo_search as geo_builder
+
+    await _seed_control_tables(connection, control_schema)
+    await connection.execute(f'CREATE SCHEMA "{data_schema}"')
+    await geo_builder._ensure_state_table(connection, data_schema)
+    # Pre-upgrade / legacy-writer rows G10, G11, G12 have no destination-local lineage rows yet.
+    for generation, age_hours, is_current in (
+        (8, 5, False),
+        (9, None, False),
+        (10, 4, False),
+        (11, 2, False),
+        (12, 1, True),
+    ):
+        await _seed_geo_search_generation(
+            connection, data_schema, generation, age_hours=age_hours, is_current=is_current, record_lineage=False
+        )
+
+
+async def _assert_missing_tracking_fallback(
+    connection: asyncpg.Connection, data_schema: str, control_schema: str
+) -> None:
+    from process import provider_geo_search as geo_builder
+
+    await connection.execute(
+        f'DROP TABLE "{data_schema}".provider_geo_search_lineage, "{data_schema}".provider_geo_search_hold'
+    )
+    assert await _run_geo_sweep_step(connection, data_schema, control_schema, should_execute=True) == {
+        "state": "retired",
+        "tables": ["provider_geo_search_g9"],
+        "deferred": [],
+    }
+    with pytest.raises(geo_builder.ProviderGeoSearchError, match="ambiguous"):
+        await geo_builder.rollback_provider_geo_search(connection, schema=data_schema)
+    await geo_builder._ensure_state_table(connection, data_schema)
+
+
+@pytest.mark.asyncio
+async def test_geo_sweep_protects_pre_upgrade_rollback_target():
+    """Untracked predecessor defers published retirement; holds and local lineage keep stacked rollbacks safe."""
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN")
+    if not dsn:
+        pytest.skip("NETWORK_REGISTRY_TEST_DSN must explicitly select an isolated database")
+    connection = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"))
+    data_schema, control_schema = "retention_geo_pre_" + uuid4().hex, "retention_geo_pre_ctrl_" + uuid4().hex
+    try:
+        from process import provider_geo_search as geo_builder
+
+        await _seed_pre_upgrade_geo_fixture(connection, data_schema, control_schema)
+        await _assert_missing_tracking_fallback(connection, data_schema, control_schema)
+        await _seed_geo_search_generation(
+            connection, data_schema, 13, age_hours=0, is_current=True, previous_generation=12, record_lineage=True
+        )
+        assert await _run_geo_sweep_step(connection, data_schema, control_schema, should_execute=True) == {
+            "state": "retired",
+            "tables": [],
+            "deferred": [],
+        }
+        await connection.execute(
+            f'INSERT INTO "{data_schema}".provider_geo_search_lineage (generation, previous_generation) VALUES (12, 10)'
+        )
+        await connection.execute(
+            f'INSERT INTO "{data_schema}".provider_geo_search_hold (hold_key, generation) VALUES ($1, $2)',
+            "external_rollback",
+            10,
+        )
+        assert await _run_geo_sweep_step(connection, data_schema, control_schema, should_execute=True) == {
+            "state": "retired",
+            "tables": ["provider_geo_search_g8", "provider_geo_search_g11"],
+            "deferred": [],
+        }
+        assert await geo_builder.rollback_provider_geo_search(connection, schema=data_schema) == {
+            "status": "rolled_back",
+            "from": 13,
+            "to": 12,
+        }
+        assert await geo_builder.rollback_provider_geo_search(connection, schema=data_schema) == {
+            "status": "rolled_back",
+            "from": 12,
+            "to": 10,
+        }
+        with pytest.raises(geo_builder.ProviderGeoSearchError, match="ambiguous"):
+            await geo_builder.rollback_provider_geo_search(connection, schema=data_schema)
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{data_schema}" CASCADE')
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{control_schema}" CASCADE')
+        await connection.close()

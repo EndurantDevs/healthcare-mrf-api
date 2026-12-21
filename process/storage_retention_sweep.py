@@ -21,6 +21,7 @@ from process.network_generation_retirement import (
     NetworkGenerationRetirementError,
     retire_superseded_network_generations,
 )
+from process.provider_geo_search import retire_provider_geo_search_generations
 from process.registry_fhir_catalog_retention import (
     STALE_AFTER,
     SUPERSEDED_AFTER,
@@ -810,6 +811,9 @@ async def run_storage_retention_sweep(
         )
         report_by_step["openaddresses_old_table"] = await _sweep_openaddresses_old(
             connection, data_schema, should_execute=should_execute
+        )
+        report_by_step["provider_geo_search_generations"] = await retire_provider_geo_search_generations(
+            connection, schema=data_schema, should_execute=should_execute
         )
         report_by_step.update(
             await _sweep_reference_steps(
