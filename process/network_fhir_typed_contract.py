@@ -48,6 +48,7 @@ PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset(
         "pdfhir_5c4da9c19d969edfdebc9ce1",  # capital-blue-cross-chip
         "pdfhir_a756316e811afc3e5c1b9330",  # capital-blue-cross-medicare
         "pdfhir_8ee2865f928f1d67b8a86090",  # contra-costa
+        "pdfhir_287210a4716c9d90be9b1e3d",  # essence-healthcare
         "pdfhir_dcb52e671b18d291de4e7c8e",  # globalhealth
         "pdfhir_3adba7f987062cfaa732e8e5",  # hamaspik
         "pdfhir_dbb43447f924f1262efe89d8",  # healthteam-advantage

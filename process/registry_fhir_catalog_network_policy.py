@@ -13,11 +13,13 @@ AUTOMATIC_NETWORK_HYGIENE_VERSION = "fhir-automatic-org-hygiene-v1"
 HIGHMARK_HYGIENE_KIND = "highmark_hmhs_v1"
 IBX_HYGIENE_KIND = "ibx_pharmacy_tier_v1"
 CAREFIRST_HYGIENE_KIND = "carefirst_inverted_network_v1"
+ESSENCE_HYGIENE_KIND = "essence_declared_network_v1"
 SUPPORTED_NETWORK_HYGIENE_POLICIES = frozenset(
     {
         f"{AUTOMATIC_NETWORK_HYGIENE_VERSION}:{HIGHMARK_HYGIENE_KIND}",
         f"{AUTOMATIC_NETWORK_HYGIENE_VERSION}:{IBX_HYGIENE_KIND}",
         f"{AUTOMATIC_NETWORK_HYGIENE_VERSION}:{CAREFIRST_HYGIENE_KIND}",
+        f"{AUTOMATIC_NETWORK_HYGIENE_VERSION}:{ESSENCE_HYGIENE_KIND}",
     }
 )
 _HIGHMARK_FEED_PREFIX = HIGHMARK_API_ROOT.rstrip("/") + "/"
@@ -60,6 +62,8 @@ def automatic_network_hygiene_kind(descriptor):
         return HIGHMARK_HYGIENE_KIND
     if normalized_uri == _IBX_FEED_URI:
         return IBX_HYGIENE_KIND
+    if normalized_uri == "https://data.healthlx.com:8004/LMRS":
+        return ESSENCE_HYGIENE_KIND
     if normalized_uri in _CAREFIRST_INVERTED_FEED_URIS:
         return CAREFIRST_HYGIENE_KIND
     return None
@@ -74,8 +78,8 @@ def automatic_network_hygiene_policy(descriptor):
 
 
 def uses_network_targets_table(hygiene_kind):
-    """Highmark and inverted-network CareFirst LOBs rely strictly on canonical declared networks."""
-    return hygiene_kind not in {HIGHMARK_HYGIENE_KIND, CAREFIRST_HYGIENE_KIND}
+    """Only collect additional reference targets when the feed accepts undeclared networks."""
+    return hygiene_kind not in {HIGHMARK_HYGIENE_KIND, CAREFIRST_HYGIENE_KIND, ESSENCE_HYGIENE_KIND}
 
 
 def automatic_network_organizations_sql(namespace, hygiene_kind=None):
@@ -84,6 +88,9 @@ def automatic_network_organizations_sql(namespace, hygiene_kind=None):
         f"FROM {namespace}.registry_fhir_catalog_observation o "
         "WHERE o.source_generation=$1 AND o.resource_type='Organization' AND o.observation_kind='organization' "
     )
+    if hygiene_kind == ESSENCE_HYGIENE_KIND:
+        # Roles and affiliations can also reference unnamed, untyped Organizations.
+        return base_query + "AND o.document_json->'declared_network'='true'::jsonb"
     if hygiene_kind == HIGHMARK_HYGIENE_KIND:
         return (
             base_query

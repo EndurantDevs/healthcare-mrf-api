@@ -8,6 +8,7 @@ import pytest
 from process.registry_fhir_catalog_network_policy import (
     AUTOMATIC_NETWORK_HYGIENE_VERSION,
     CAREFIRST_HYGIENE_KIND,
+    ESSENCE_HYGIENE_KIND,
     HIGHMARK_HYGIENE_KIND,
     IBX_HYGIENE_KIND,
     SUPPORTED_NETWORK_HYGIENE_POLICIES,
@@ -33,6 +34,9 @@ from process.registry_fhir_catalog_network_policy import (
         ("HTTPS://EAPICS.IBX.COM/provider/v1/fhir/", IBX_HYGIENE_KIND),
         ("https://mapd-apix.carefirst.com/extfhirproviderdir/v1", CAREFIRST_HYGIENE_KIND),
         ("HTTPS://EGWP-APIX.CAREFIRST.COM/extfhirproviderdir/v1/", CAREFIRST_HYGIENE_KIND),
+        ("HTTPS://DATA.HEALTHLX.COM:8004/LMRS/", ESSENCE_HYGIENE_KIND),
+        ("https://data.healthlx.com:8004/SIMPRA", None),
+        ("https://data.healthlx.com:8004/LMRS/other", None),
         ("https://dsnp-apix.carefirst.com/extfhirproviderdir/v1", None),
         ("https://chpmd-apix.carefirst.com/extfhirproviderdir/v1", None),
         ("https://apicms.hmhs.com/fhir/v4/providers", None),
@@ -73,6 +77,15 @@ def test_retained_or_non_dict_descriptors_skip_hygiene():
     assert carefirst_policy in SUPPORTED_NETWORK_HYGIENE_POLICIES
     assert bcbsmn_policy == highmark_policy
     assert automatic_network_hygiene_policy(retained_by_field) is None
+
+
+def test_essence_lists_only_declared_networks():
+    descriptor_by_field = {"profile": "published_normalized", "source_uri": "https://data.healthlx.com:8004/LMRS"}
+    assert automatic_network_hygiene_policy(descriptor_by_field) in SUPPORTED_NETWORK_HYGIENE_POLICIES
+    assert uses_network_targets_table(ESSENCE_HYGIENE_KIND) is False
+    query = automatic_network_organizations_sql('"cat"', ESSENCE_HYGIENE_KIND)
+    assert "declared_network'='true'::jsonb" in query
+    assert "fhir_catalog_network_targets" not in query
 
 
 def test_network_targets_table_usage_by_hygiene_kind():

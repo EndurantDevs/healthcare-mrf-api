@@ -45,6 +45,7 @@ _EXPECTED_ENTRIES_BY_SOURCE_ID = {
     "pdfhir_d38e59588eed5cbec316a79e": "communitycare-ok-marketplace",
     "pdfhir_eb2c57e06146a8b4b3ed4edd": "communitycare-ok-medicare",
     "pdfhir_8ee2865f928f1d67b8a86090": "contra-costa",
+    "pdfhir_287210a4716c9d90be9b1e3d": "essence-healthcare",
     "pdfhir_dcb52e671b18d291de4e7c8e": "globalhealth",
     "pdfhir_3adba7f987062cfaa732e8e5": "hamaspik",
     "pdfhir_dbb43447f924f1262efe89d8": "healthteam-advantage",

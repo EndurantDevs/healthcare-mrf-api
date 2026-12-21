@@ -114,6 +114,7 @@ THE_HEALTH_PLAN_RESOURCES = (
     "Practitioner",
     "PractitionerRole",
 )
+ESSENCE_HEALTHCARE_API_BASE = "https://data.healthlx.com:8004/LMRS"
 FALLON_HEALTH_API_BASE = "https://gateway.1up.health/v1/fallon-health/r4/public"
 VIVA_HEALTH_API_BASE = "https://gateway.1up.health/v1/viva/r4/public"
 VNS_HEALTH_API_BASE = "https://api.vnshealthfhir.com/r4/public"
@@ -243,6 +244,7 @@ def full_refresh_page_counts(directory):
         countycare.API_BASE: countycare.PAGE_COUNT,
         mclaren.API_BASE: mclaren.PAGE_COUNT,
         empower.API_BASE: empower.PAGE_COUNT,
+        ESSENCE_HEALTHCARE_API_BASE: 250,
         excellus.API_BASE: excellus.PAGE_COUNT,
         FALLON_HEALTH_API_BASE: 100,
         hmsa.API_BASE: hmsa.PAGE_COUNT,

@@ -33,6 +33,7 @@ async def _dead_tail(database):
 
 
 async def _signed_failed_initial(database, monkeypatch, *, fault=None):
+    common._wait_for_cleanup_catalogs(database, monkeypatch)
     names, _target = await common._seed_initial_cleanup(database, legacy=True)
     await _dead_tail(database)
     async with database.transaction():

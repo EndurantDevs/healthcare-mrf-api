@@ -1882,6 +1882,17 @@ opaque-cursor census reconciliation across its seven populated collections
 `InsurancePlan` carry native Plan-Net network references to a typed
 `plannet-Network` Organization, so no source-specific normalization is applied.
 
+The public Essence Healthcare (`essence-healthcare`) HealthLX directory uses the
+six Plan-Net collections in profile `A6`. The shared importer requests up to
+250 rows per page, checkpoints the server's `_getpages` links at the `LMRS`
+base and reconciles each collection with its pre- and post-scan counts.
+`InsurancePlan.network`, the `PractitionerRole` network-reference extension and
+`OrganizationAffiliation.network` point to network Organizations. Affiliations
+use the primary `organization` when `participatingOrganization` is absent.
+The catalog lists only Organizations declared as networks by this directory.
+Other Organization references remain in the source records. Use each plan's
+`period` to determine which year its network references cover.
+
 The Providence Health Plan (`providence-health-plan`) public PH TECH HAPI FHIR
 R4 directory uses gzipped 1000-row pages across its eight declared collections
 (`R8`), server-issued root-path `_getpages` continuations with durable

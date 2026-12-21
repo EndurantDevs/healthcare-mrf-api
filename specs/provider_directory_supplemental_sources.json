@@ -1004,6 +1004,61 @@
     }
   },
   {
+    "id": "essence-healthcare-provider-directory",
+    "org_name": "Essence Healthcare",
+    "plan_name": "Essence Healthcare Provider Directory",
+    "api_base": "https://data.healthlx.com:8004/LMRS",
+    "fhir_version": "4.0.1",
+    "source": "healthporta-reviewed-provider-directory-candidate",
+    "source_url": "https://essencehealthcare.healthlx.com/developers",
+    "requires_registration": false,
+    "auth_type": "none",
+    "last_validated_status": "valid",
+    "source_detail": "Essence Healthcare official public Provider Directory FHIR API",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://data.healthlx.com:8004/LMRS",
+      "provider_directory_confirmed_metadata_url": "https://data.healthlx.com:8004/LMRS/metadata",
+      "provider_directory_confirmed_catalog_url": "https://essencehealthcare.healthlx.com/developers",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 250,
+        "Location": 250,
+        "Organization": 250,
+        "OrganizationAffiliation": 250,
+        "Practitioner": 250,
+        "PractitionerRole": 250
+      },
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_opaque_cursor_census": true,
+      "provider_directory_request_interval_seconds": 0.1,
+      "provider_directory_resource_scan_concurrency": 2
+    }
+  },
+  {
     "id": "selecthealth-provider-directory",
     "org_name": "SelectHealth",
     "plan_name": null,
