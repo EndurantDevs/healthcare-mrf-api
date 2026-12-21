@@ -25,6 +25,7 @@ from tests.source_profile_archive_support import (
     _seed,
     _seed_rows,
     native_source_copy,
+    seed_fact_descriptor,
 )
 
 
@@ -305,7 +306,8 @@ async def _assert_api_generation(case, expected_run):
             )
         )
     assert {record["fact_id"] for record in records} == expected_ids
-    assert projection["categories"]["education"]["items"][0]["display"] == "Synthetic school"
+    expected_category, _, expected_display = seed_fact_descriptor(case.importer)
+    assert projection["categories"][expected_category]["items"][0]["display"] == expected_display
     return projection
 
 
@@ -604,7 +606,8 @@ async def _assert_reference_free_read(case, monkeypatch):
             if projection["source"]["source_key"] == archive.SOURCES[case.importer][0]
         )
         assert restored["generation_id"] == case.incoming
-        assert restored["categories"]["education"]["items"][0]["display"] == "Synthetic school"
+        expected_category, _, expected_display = seed_fact_descriptor(case.importer)
+        assert restored["categories"][expected_category]["items"][0]["display"] == expected_display
         assert restored["source"]["registry_generation"] == "d" * 64
 
 

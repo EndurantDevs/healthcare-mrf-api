@@ -61,9 +61,17 @@ def _artifact_row(run, artifact_id):
     }
 
 
+def seed_fact_descriptor(importer):
+    """Return the synthetic seed (category, fact_type, display) for one state-profile importer."""
+    if archive.SOURCES[importer][0] == "texas-tmb":
+        return ("licenses", "state_licensure_record", "Synthetic license")
+    return ("education", "education_history", "Synthetic school")
+
+
 def _seed_rows(importer):
     run = retained_run(importer)
     source_key, version, _ = archive.SOURCES[importer]
+    fact_category, fact_type, fact_display = seed_fact_descriptor(importer)
     artifact_id = uuid4().hex * 2
     record_id = uuid4().hex * 2
     fact_id = uuid4().hex * 2
@@ -88,9 +96,9 @@ def _seed_rows(importer):
             "source_record_id": record_id,
             "npi": 1234567890,
             "logical_fact_key": "c" * 64,
-            "category": "education",
-            "fact_type": "education_history",
-            "display": "Synthetic school",
+            "category": fact_category,
+            "fact_type": fact_type,
+            "display": fact_display,
             "value_json": {},
             "availability": "available",
             "assertion_type": "reported",
@@ -175,32 +183,41 @@ async def _drop_family(session, schema):
     await session.execute(text(f'DROP SCHEMA "{schema}" RESTRICT'))
 
 
+_RETAINED_CATEGORIES_BY_JURISDICTION = {
+    "MA": ["education", "training"],
+    "KY": ["education"],
+    "TN": ["education", "training", "specialties"],
+    "RI": ["education", "specialties", "privileges"],
+    "NY": ["education", "training", "certifications"],
+    "IL": ["education", "training", "certifications", "privileges", "languages", "licenses"],
+    "TX": ["licenses", "locations", "regulatory_actions"],
+}
+_RETAINED_AGENCY_BY_JURISDICTION = {
+    "MA": "Massachusetts Board of Registration in Medicine",
+    "KY": "Kentucky Board of Medical Licensure",
+    "TN": "Tennessee Department of Health",
+    "RI": "Rhode Island Department of Health",
+    "NY": "New York State Department of Health",
+    "IL": "Illinois Department of Financial and Professional Regulation",
+    "TX": "Texas Medical Board",
+}
+_RETAINED_COVERAGE_BY_JURISDICTION = {
+    "TN": "regular_md_do_all_ranks_statuses_locations",
+    "RI": "active_md_do_excluding_limited_volunteer",
+    "NY": "supported_nppes_derived_ny_physician_license_roots",
+    "IL": "active_illinois_036_physicians_and_surgeons",
+    "TX": "active_texas_physicians_and_pit_permits",
+}
+
+
 def retained_run(importer_id, run_id=None):
+    """Build a synthetic completed state-profile run payload for archive tests."""
     if importer_id == archive.PROJECTION_IMPORTER:
         return florida_run(run_id)
     source_key, version, jurisdiction = archive.SOURCES[importer_id]
-    categories = {
-        "MA": ["education", "training"],
-        "KY": ["education"],
-        "TN": ["education", "training", "specialties"],
-        "RI": ["education", "specialties", "privileges"],
-        "NY": ["education", "training", "certifications"],
-        "IL": ["education", "training", "certifications", "privileges", "languages", "licenses"],
-    }[jurisdiction]
-    agency = {
-        "MA": "Massachusetts Board of Registration in Medicine",
-        "KY": "Kentucky Board of Medical Licensure",
-        "TN": "Tennessee Department of Health",
-        "RI": "Rhode Island Department of Health",
-        "NY": "New York State Department of Health",
-        "IL": "Illinois Department of Financial and Professional Regulation",
-    }[jurisdiction]
-    coverage = {
-        "TN": "regular_md_do_all_ranks_statuses_locations",
-        "RI": "active_md_do_excluding_limited_volunteer",
-        "NY": "supported_nppes_derived_ny_physician_license_roots",
-        "IL": "active_illinois_036_physicians_and_surgeons",
-    }.get(jurisdiction, "synthetic_registry_cohort")
+    categories = _RETAINED_CATEGORIES_BY_JURISDICTION[jurisdiction]
+    agency = _RETAINED_AGENCY_BY_JURISDICTION[jurisdiction]
+    coverage = _RETAINED_COVERAGE_BY_JURISDICTION.get(jurisdiction, "synthetic_registry_cohort")
     return {
         "run_id": run_id or uuid4().hex,
         "source_key": source_key,

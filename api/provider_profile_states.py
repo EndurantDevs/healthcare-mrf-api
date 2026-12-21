@@ -30,6 +30,7 @@ RI_SOURCE_KEY = "rhode-island-doh"
 NYPP_SOURCE_KEY = "new-york-nypp"
 NYSED_SOURCE_KEY = "new-york-nysed"
 ILLINOIS_SOURCE_KEY = "illinois-idfpr"
+TEXAS_SOURCE_KEY = "texas-tmb"
 STATE_SOURCE_KEYS = (
     MASSACHUSETTS_SOURCE_KEY,
     KENTUCKY_SOURCE_KEY,
@@ -38,6 +39,7 @@ STATE_SOURCE_KEYS = (
     NYPP_SOURCE_KEY,
     NYSED_SOURCE_KEY,
     ILLINOIS_SOURCE_KEY,
+    TEXAS_SOURCE_KEY,
 )
 SOURCE_FIELDS = (
     "source_key",
@@ -51,6 +53,7 @@ KENTUCKY_SCHEMA_VERSION = "ky-kbml-profile/v1"
 TN_SCHEMA_VERSION = "tn-tdh-profile/v1"
 RI_SCHEMA_VERSION = "ri-doh-profile/v1"
 ILLINOIS_SCHEMA_VERSION = "il-idfpr-profile/v1"
+TEXAS_SCHEMA_VERSION = "tx-tmb-profile/v1"
 NEW_YORK_SOURCES = {
     NYPP_SOURCE_KEY: {
         "schema_version": "ny-nypp-education/v1",
@@ -99,6 +102,13 @@ STATE_FACT_TYPES = {
             ("licenses", "state_licensure_record"),
         }
     ),
+    TEXAS_SOURCE_KEY: frozenset(
+        {
+            ("licenses", "state_licensure_record"),
+            ("locations", "provider_address"),
+            ("regulatory_actions", "disciplinary_action"),
+        }
+    ),
     **{source_key: frozenset(source["fact_types"].items()) for source_key, source in NEW_YORK_SOURCES.items()},
 }
 SOURCE_CONTEXT = {
@@ -132,6 +142,11 @@ SOURCE_CONTEXT = {
         "Illinois physician licensing, medical education, postgraduate training, board certifications, "
         "hospital affiliations and spoken languages are source-reported from IDFPR public records. "
         "Missing dates do not establish current enrollment, completion, privileges or certification validity."
+    ),
+    TEXAS_SOURCE_KEY: (
+        "Texas physician and physician-in-training license registration details and practice locations are "
+        "source-reported from Texas Medical Board public records. Board certifications, training details, "
+        "hospital privileges and clinical experience are not inferred."
     ),
     "cms-npd": (
         "CMS National Provider Directory roles, locations, endpoints, plans, networks, credentials and licenses are "
@@ -261,14 +276,17 @@ def _validate_state_fact(npi: int, generation_id: str, source_key: str, fact: Ma
         raise RuntimeError("state_profile_source_mismatch")
     if source_key in NEW_YORK_SOURCES:
         _validate_new_york_fact(npi, generation_id, fact, source_key)
-    if source_key == KENTUCKY_SOURCE_KEY:
-        _validate_kentucky_fact(npi, generation_id, fact)
-    elif source_key == TN_SOURCE_KEY:
-        _validate_tennessee_fact(npi, generation_id, fact)
-    elif source_key == RI_SOURCE_KEY:
-        _validate_rhode_island_fact(npi, generation_id, fact)
-    elif source_key == ILLINOIS_SOURCE_KEY:
-        _validate_illinois_fact(npi, generation_id, fact)
+        return
+    validator_by_source = {
+        KENTUCKY_SOURCE_KEY: _validate_kentucky_fact,
+        TN_SOURCE_KEY: _validate_tennessee_fact,
+        RI_SOURCE_KEY: _validate_rhode_island_fact,
+        ILLINOIS_SOURCE_KEY: _validate_illinois_fact,
+        TEXAS_SOURCE_KEY: _validate_texas_fact,
+    }
+    validator = validator_by_source.get(source_key)
+    if validator is not None:
+        validator(npi, generation_id, fact)
 
 
 def _validate_state_publication(fact_rows: list[Mapping], descriptor: Mapping, categories: list) -> None:
@@ -282,6 +300,7 @@ def _validate_state_publication(fact_rows: list[Mapping], descriptor: Mapping, c
         TN_SOURCE_KEY: _validate_tennessee_publication,
         RI_SOURCE_KEY: _validate_rhode_island_publication,
         ILLINOIS_SOURCE_KEY: _validate_illinois_publication,
+        TEXAS_SOURCE_KEY: _validate_texas_publication,
     }
     validator = validator_by_source.get(source_key)
     if validator is not None:
@@ -425,6 +444,41 @@ def _validate_illinois_fact(npi: int, generation_id: str, fact: Mapping) -> None
         or evidence.get("run_id") != generation_id
         or evidence.get("agency") != "Illinois Department of Financial and Professional Regulation"
         or evidence.get("jurisdiction") != "IL"
+    ):
+        raise RuntimeError("state_profile_source_mismatch")
+
+
+def _validate_texas_publication(fact_rows: list[Mapping], descriptor: Mapping, categories: list) -> None:
+    """Bind Texas TMB publications to their declared active-physician and PIT scope."""
+    allowed_categories = {"licenses", "locations", "regulatory_actions"}
+    if not categories or not set(categories) <= allowed_categories:
+        raise RuntimeError("state_profile_categories_invalid")
+    snapshot_sha256 = fact_rows[0]["source_manifest"].get("snapshot_sha256")
+    if (
+        descriptor.get("agency") != "Texas Medical Board"
+        or descriptor.get("jurisdiction") != "TX"
+        or not isinstance(snapshot_sha256, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", snapshot_sha256)
+        or descriptor.get("registry_generation") != snapshot_sha256
+        or any(fact_row.get("publication_source_key") != TEXAS_SOURCE_KEY for fact_row in fact_rows)
+        or any(fact_row.get("run_schema_version") != TEXAS_SCHEMA_VERSION for fact_row in fact_rows)
+        or any(fact_row.get("run_jurisdiction") != "TX" for fact_row in fact_rows)
+    ):
+        raise RuntimeError("state_profile_source_mismatch")
+
+
+def _validate_texas_fact(npi: int, generation_id: str, fact: Mapping) -> None:
+    """Keep each public Texas fact attached to its provider and published generation."""
+    if (fact["category"], fact["fact_type"]) not in STATE_FACT_TYPES[TEXAS_SOURCE_KEY]:
+        raise RuntimeError("state_profile_categories_invalid")
+    if fact["run_id"] != generation_id or fact["npi"] != npi:
+        raise RuntimeError("state_profile_publication_invalid")
+    evidence = fact["source_json"]
+    if (
+        evidence.get("schema_version") != TEXAS_SCHEMA_VERSION
+        or evidence.get("run_id") != generation_id
+        or evidence.get("agency") != "Texas Medical Board"
+        or evidence.get("jurisdiction") != "TX"
     ):
         raise RuntimeError("state_profile_source_mismatch")
 
