@@ -138,6 +138,10 @@ ROSTER_ADAPTERS = (
     _rate_file_adapter("sentara-commercial", "Sentara Health Plans", "https://www.sentarahealthplans.com"),
     _rate_file_adapter("hmsa", "Hawaii Medical Service Association", "https://hmsa.com"),
     _rate_file_adapter("magnacare", "MagnaCare", "https://www.magnacare.com"),
+    _rate_file_adapter("bcbs-il", "Blue Cross and Blue Shield of Illinois", "https://www.bcbsil.com"),
+    _rate_file_adapter("uhc-commercial", "UnitedHealthcare", "https://www.uhc.com"),
+    _rate_file_adapter("healthsmart", "HealthSmart", "https://www.healthsmart.com"),
+    _rate_file_adapter("multiplan-healtheos", "MultiPlan", "https://www.multiplan.com"),
 )
 
 
