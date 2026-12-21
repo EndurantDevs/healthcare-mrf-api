@@ -26,6 +26,11 @@ RESPONSE_SCHEMA = "ma-borim-public-response/v1"
 MAX_PROFILE_BYTES = 1024 * 1024
 MAX_ACQUISITION_BYTES = 1024 * 1024 * 1024
 REQUEST_INTERVAL_SECONDS = 0.5
+REQUEST_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "User-Agent": "Mozilla/5.0 (compatible; HealthPorta/1.0; +https://healthporta.com)",
+}
 LICENSE_PATTERN = re.compile(r"[0-9]{1,10}", flags=re.ASCII)
 
 
@@ -88,10 +93,12 @@ async def capture_registry_cohort(schema: str) -> dict:
         raise ValueError("massachusetts_profile_schema_invalid")
     async with db.transaction():
         await db.status("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        relations = await db.all(text(
-            "SELECT name, to_regclass(name)::oid::bigint AS oid FROM unnest(CAST(:names AS text[])) name"
-        ), names=[f"{schema}.{name}" for name in ("npi", "npi_taxonomy", "nucc_taxonomy")])
-        source_rows = await db.all(text(f"""
+        relations = await db.all(
+            text("SELECT name, to_regclass(name)::oid::bigint AS oid FROM unnest(CAST(:names AS text[])) name"),
+            names=[f"{schema}.{name}" for name in ("npi", "npi_taxonomy", "nucc_taxonomy")],
+        )
+        source_rows = await db.all(
+            text(f"""
             SELECT t.npi, t.provider_license_number AS license_number,
                    t.healthcare_provider_taxonomy_code AS taxonomy,
                    n.provider_first_name AS first_name, n.provider_last_name AS last_name
@@ -101,7 +108,8 @@ async def capture_registry_cohort(schema: str) -> dict:
              WHERE t.provider_license_number_state_code = 'MA'
                AND n.entity_type_code = 1
                AND u.grouping = 'Allopathic & Osteopathic Physicians'
-        """))
+        """)
+        )
     return build_cohort(
         [dict(row._mapping) for row in source_rows],
         {row._mapping["name"]: row._mapping["oid"] for row in relations},
@@ -198,7 +206,12 @@ async def acquire_profiles(roots: list[dict], destination: Path, progress, *, re
     reused_count = 0
     last_request_started = 0.0
     response_hash = hashlib.sha256()
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=60),
+        headers=REQUEST_HEADERS,
+    ) as session:
+        if type(getattr(session, "_retry_connection", None)) is bool:
+            session._retry_connection = False
         for index, root in enumerate(roots, 1):
             await progress(index - 1, len(roots))
             license_number = root["license_number"]
@@ -209,7 +222,9 @@ async def acquire_profiles(roots: list[dict], destination: Path, progress, *, re
                 response = read_response(old_path, license_number)
                 reused_count += 1
             else:
-                await asyncio.sleep(max(0.0, REQUEST_INTERVAL_SECONDS - (asyncio.get_running_loop().time() - last_request_started)))
+                await asyncio.sleep(
+                    max(0.0, REQUEST_INTERVAL_SECONDS - (asyncio.get_running_loop().time() - last_request_started))
+                )
                 last_request_started = asyncio.get_running_loop().time()
                 response = await fetch_profile(session, license_number)
             total_bytes += len(response["body_text"].encode("utf-8"))
@@ -218,4 +233,9 @@ async def acquire_profiles(roots: list[dict], destination: Path, progress, *, re
             write_new_json(destination / f"{license_number}.json", response)
             response_hash.update(encoded_json([license_number, response["content_sha256"], response["downloaded_at"]]))
             await progress(index, len(roots))
-    return {"responses": len(roots), "response_bytes": total_bytes, "reused_responses": reused_count, "responses_sha256": response_hash.hexdigest()}
+    return {
+        "responses": len(roots),
+        "response_bytes": total_bytes,
+        "reused_responses": reused_count,
+        "responses_sha256": response_hash.hexdigest(),
+    }

@@ -21,10 +21,10 @@ from sqlalchemy import JSON, literal
 
 from db.models import ProviderProfileArtifact, db
 from process import new_york_nysed_profile as nysed
-from process import new_york_nysed_profile_acquisition as nysed_acquisition
 from process import new_york_nysed_profile_retries as nysed_retries
 from process import new_york_profile_acquisition as acquisition
 from process import new_york_profile_registry as registry
+from process import new_york_profile_resilience as resilience
 from process.control_cancel import raise_if_cancelled
 from process.kentucky_profile_acquisition import _read_artifact, _reject_symlinks
 from process.live_progress import enqueue_live_progress
@@ -79,11 +79,10 @@ def _artifact_root():
 def _parameters(task):
     _require(isinstance(task.get("run_id"), str) and task["run_id"].strip(), "managed_run_required")
     _require(
-        all(
-            task.get(key) is None for key in ("max_providers", "resume_from", "sources", "professions", "license_types")
-        ),
+        all(task.get(key) is None for key in ("max_providers", "sources", "professions", "license_types")),
         "complete_cohort_required",
     )
+    resume_from = resilience.validate_resume_from(task.get("resume_from"))
     api_key = os.getenv("HLTHPRT_NYSED_PUBLIC_API_KEY", "")
     _require(isinstance(api_key, str) and re.fullmatch(r"[!-~]{1,512}", api_key), "public_header_invalid")
     _require(api_key not in task["run_id"], "public_header_overlaps_identity")
@@ -108,6 +107,7 @@ def _parameters(task):
             "max_bundle_bytes": limits_by_field["max_bundle_bytes"],
             "retained_bytes": 0,
             "deadline": time.monotonic() + limits_by_field["seconds"],
+            "resume_from": resume_from,
         },
     )
 
@@ -209,13 +209,17 @@ def _progress(task, phase, done, total):
     )
 
 
-async def _capture_inputs(ctx, task, directory, budget):
+async def _capture_inputs(ctx, task, directory, budget, prior_dir=None):
     async def progress(done, total):
         """Check cancellation and budgets at each registry capture checkpoint."""
         await _checkpoint(ctx, task, budget)
         _progress(task, "registry snapshot", done, total)
 
     _check_resources(budget, MAX_SNAPSHOT_BYTES, 2)
+    if prior_dir is not None:
+        snapshot_pin, row_count, cohort = resilience.copy_resumed_inputs(prior_dir, directory, budget, _write_json)
+        await _checkpoint(ctx, task, budget)
+        return snapshot_pin, row_count, cohort
     snapshot = await registry.capture_registry_snapshot(progress)
     snapshot_pin, _ = _write_json(directory / "snapshot.json", snapshot, budget)
     row_count = snapshot["row_count"]
@@ -226,13 +230,13 @@ async def _capture_inputs(ctx, task, directory, budget):
     return snapshot_pin, row_count, cohort
 
 
-def _run_row(task, snapshot_pin, row_count, cohort, previous):
+def _run_row(task, snapshot_pin, row_count, cohort, previous, *, resume_from=None):
     manifest_by_field = {
         "bundle_contract": WITNESS_CONTRACT,
         "control_run_id": task["run_id"],
         "expected_current_run_id": previous,
         "max_providers": None,
-        "resume_from": None,
+        "resume_from": resume_from,
         "categories": list(CATEGORIES),
         "snapshot_sha256": snapshot_pin,
         "snapshot_row_count": row_count,
@@ -272,13 +276,14 @@ async def _acquire_support(ctx, task, license_number, directory, run_id, api_key
         len(NYSED_FILES) + extra_files + 2,
     )
     try:
-        await nysed_acquisition.acquire_license(
-            license_number,
-            directory,
-            run_id=run_id,
-            api_key=api_key,
-            checkpoint=partial(_checkpoint, ctx, task, budget),
-        )
+        if not resilience.has_reused_nysed_capture(budget.get("prior_dir"), license_number, directory, run_id):
+            await resilience.acquire_nysed_with_resilience(
+                license_number,
+                directory,
+                run_id=run_id,
+                api_key=api_key,
+                checkpoint=partial(_checkpoint, ctx, task, budget),
+            )
     finally:
         _account_capture(directory, budget)
     _check_resources(budget)
@@ -287,29 +292,30 @@ async def _acquire_support(ctx, task, license_number, directory, run_id, api_key
     limits_by_file = {**NYSED_FILES, **nysed_retries.timeout_files(receipt, manifest_by_field)}
     hashes_by_name = _capture_inventory(directory, limits_by_file)
     receipt_pin = _hash(receipt)
-    reader = {
-        "acquired": nysed.read_acquisition,
-        "held": nysed.read_held_acquisition,
-        "invalid": nysed.read_invalid_acquisition,
-    }.get(receipt.get("outcome"))
-    _require(reader is not None, "support_outcome_invalid")
-    replayed = reader(directory, receipt_sha256=receipt_pin)
-    _require(
-        manifest_by_field["run_id"] == run_id and manifest_by_field["license_number"] == license_number,
-        "support_identity_changed",
-    )
     identity_by_field = None
-    if replayed["source_record"] is not None:
-        source_record = replayed["source_record"]
-        evidence = replayed["facts"][0]["source_json"]
-        identity_by_field = {
-            "source_record_id": source_record["record_id"],
-            "artifact_id": source_record["artifact_id"],
-            **{key: evidence[key] for key in ("source_key", "source_url", "content_sha256", "downloaded_at")},
-            "profession_code": source_record["profession_code"],
-            "license_number": source_record["license_number"],
-            "legal_name": source_record["raw_payload"]["name"]["value"],
-        }
+    if receipt.get("outcome") != "unavailable":
+        reader = {
+            "acquired": nysed.read_acquisition,
+            "held": nysed.read_held_acquisition,
+            "invalid": nysed.read_invalid_acquisition,
+        }.get(receipt.get("outcome"))
+        _require(reader is not None, "support_outcome_invalid")
+        replayed = reader(directory, receipt_sha256=receipt_pin)
+        _require(
+            manifest_by_field["run_id"] == run_id and manifest_by_field["license_number"] == license_number,
+            "support_identity_changed",
+        )
+        if replayed["source_record"] is not None:
+            source_record = replayed["source_record"]
+            evidence = replayed["facts"][0]["source_json"]
+            identity_by_field = {
+                "source_record_id": source_record["record_id"],
+                "artifact_id": source_record["artifact_id"],
+                **{key: evidence[key] for key in ("source_key", "source_url", "content_sha256", "downloaded_at")},
+                "profession_code": source_record["profession_code"],
+                "license_number": source_record["license_number"],
+                "legal_name": source_record["raw_payload"]["name"]["value"],
+            }
     await _checkpoint(ctx, task, budget)
     return {
         "capture_manifest": manifest_by_field,
@@ -326,7 +332,14 @@ async def _acquire_profile(ctx, task, root, directory, run_id, loaded, api_key, 
     destination = directory / "profiles" / license_number
     _check_resources(budget, sum(limit for _, limit in ACQUISITION_FILES), len(ACQUISITION_FILES) + 2)
     try:
-        acquired = await acquisition.acquire_license(license_number, destination, run_id=run_id)
+        acquired = resilience.try_reuse_nypp_capture(budget.get("prior_dir"), license_number, destination, run_id)
+        if acquired is None:
+            acquired = await resilience.acquire_nypp_with_retry(
+                license_number,
+                destination,
+                run_id=run_id,
+                checkpoint=partial(_checkpoint, ctx, task, budget),
+            )
     finally:
         _account_capture(destination, budget)
     _check_resources(budget)
@@ -397,6 +410,8 @@ def _append_profile(profiles, metrics_by_field, license_number, descriptor, supp
     counts_by_field["facts"] += len(descriptor["facts"])
     if support is not None and support["receipt"]["outcome"] == "invalid":
         counts_by_field["invalid_nysed_supports"] += 1
+    if support is not None and support["receipt"]["outcome"] == "unavailable":
+        counts_by_field["unavailable_nysed_supports"] = counts_by_field.get("unavailable_nysed_supports", 0) + 1
     growth = len(encoded_json(counts_by_field)) - len(encoded_json(_aggregate_metrics(metrics_by_field)))
     growth += _json_size({license_number: descriptor}, budget["max_bundle_bytes"]) - 2 + (2 if profiles else 0)
     if support is not None:
@@ -487,9 +502,17 @@ async def import_profiles(ctx, task):
             await ensure_tables()
             await completion.reconcile_failed_control_runs()
             publication = await store.read_publication()
-            snapshot_pin, row_count, cohort = await _capture_inputs(ctx, task, directory, budget)
+            resume_from = budget.get("resume_from")
+            prior_dir = resilience.resolve_resume_directory(artifact_root, resume_from)
+            budget["prior_dir"] = prior_dir
+            snapshot_pin, row_count, cohort = await _capture_inputs(ctx, task, directory, budget, prior_dir=prior_dir)
             run = _run_row(
-                task, snapshot_pin, row_count, cohort, publication["current_run_id"] if publication else None
+                task,
+                snapshot_pin,
+                row_count,
+                cohort,
+                publication["current_run_id"] if publication else None,
+                resume_from=resume_from,
             )
             await _checkpoint(ctx, task, budget)
             await store.claim_run(run)

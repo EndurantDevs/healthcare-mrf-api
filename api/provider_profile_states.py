@@ -263,7 +263,7 @@ def _validate_state_publication(fact_rows: list[Mapping], descriptor: Mapping, c
         _validate_tennessee_publication(fact_rows, descriptor, categories)
     elif source_key == RI_SOURCE_KEY:
         _validate_rhode_island_publication(fact_rows, descriptor, categories)
-    elif not set(categories) <= {"education", "training", "certifications", "specialties"}:
+    elif not set(categories) <= {"education", "training", "certifications", "specialties", "privileges", "languages"}:
         raise RuntimeError("state_profile_categories_invalid")
 
 

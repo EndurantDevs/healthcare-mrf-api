@@ -72,7 +72,7 @@ def test_adapter_does_not_add_a_provider_limit_or_partial_source_selection():
     [
         {"max_providers": 100},
         {"max_providers": 0},
-        {"resume_from": "a" * 64},
+        {"resume_from": "not-a-hex-run-id"},
         {"sources": ["education"]},
         {"sources": []},
         {"professions": ["060"]},
