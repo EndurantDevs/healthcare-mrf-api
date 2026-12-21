@@ -13,6 +13,7 @@ import pytest
 
 from process import network_fhir_typed_source as typed_source
 from process import registry_imported_source_reuse as reuse
+from process.clover_health_directory_integration import CLOVER_ADAPTERS
 from process.network_fhir_source_witness_contract import digest, source_origin
 from process.network_fhir_typed_contract import (
     AFFILIATION_SUBJECT_POLICY,
@@ -29,6 +30,8 @@ from tests.test_registry_typed_source_recipe import _recipe
 _PROFILE_SOURCES_PATH = Path(__file__).resolve().parents[1] / "specs" / "provider_directory_profile_sources.json"
 
 _EXPECTED_ENTRIES_BY_SOURCE_ID = {
+    "clover-health-2026": "clover-health-2026-provider-directory",
+    "clover-health-2027": "clover-health-2027-provider-directory",
     "pdfhir_1eed5b7129942590a5c9b5cb": "advanced-health",
     "pdfhir_d09f9fa3d4c8e3ecee8c907b": "anthem-provider-directory",
     "pdfhir_298c025806d67f633c4b3ff8": "bcbs-louisiana",
@@ -153,7 +156,9 @@ def _rebound_recipe(source_id, *, policy_value=None):
 
 def test_primary_organization_affiliation_allowlist_matches_verified_spec_entries():
     assert PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS == frozenset(_EXPECTED_ENTRIES_BY_SOURCE_ID)
-    spec_entries = _profile_entries_by_source_id()
+    spec_entries = _profile_entries_by_source_id() | {
+        adapter.SOURCE_ID: adapter.ENTRY_ID for adapter in CLOVER_ADAPTERS
+    }
     for source_id, expected_entry_id in _EXPECTED_ENTRIES_BY_SOURCE_ID.items():
         assert uses_primary_organization_affiliation(source_id) is True
         assert spec_entries[source_id] == expected_entry_id

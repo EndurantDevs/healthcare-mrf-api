@@ -99,6 +99,7 @@ from process import vision_care_direct_directory_integration as vision_care_dire
 from process import vsp_directory_integration as vsp_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
 from process import zelis_directory_integration as zelis_directory
+from process.clover_health_directory_integration import CLOVER_ADAPTERS
 from process.provider_roster_directory_integration import ROSTER_ADAPTERS
 
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
@@ -721,6 +722,7 @@ def requires_verified_session(directory, source_record):
         or united_concordia_dental_directory.is_source(source_record)
         or principal_directory.is_source(source_record)
         or careplus_dental_directory.is_source(source_record)
+        or any(adapter.is_source(source_record) for adapter in CLOVER_ADAPTERS)
         or community_health_options_directory.is_source(source_record)
         or nysdoh_pnds_directory.is_source(source_record)
         or cec_vision_directory.is_source(source_record)
@@ -889,6 +891,7 @@ LOCATOR_ADAPTERS = (
     beam_directory,
     ameritas_directory,
     careplus_dental_directory,
+    *CLOVER_ADAPTERS,
     community_health_options_directory,
     davis_vision_directory,
     sunlife_dental_directory,

@@ -4,21 +4,15 @@
 import asyncio
 import csv
 import hashlib
-import inspect
 import io
-import json
-import os
 import re
-import sqlite3
-import tempfile
 import zipfile
-from contextlib import asynccontextmanager, closing
-from pathlib import Path
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
-import aiohttp
 import ijson
 
+from process import provider_directory_publisher_shards as publisher
 from process.provider_directory_projection_fhir_values import is_valid_npi
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_http import strict_json
@@ -46,7 +40,6 @@ _CAPTURE_FORMAT_VERSION = 2
 _PRIMARY_TIERS = frozenset({"STANDARD", "PREFERRED"})
 _CMS_URL = "https://www.cms.gov/files/zip/mainesbepuf2026.zip"
 _YEAR = 2026
-_MAX_CAPTURE_BYTES = 4 * 1024**3
 _PLAN_END = "2026-12-31"
 _ISSUER = "33653"
 _MARKET = "SHOP (Small Group)"
@@ -309,31 +302,17 @@ def _network_resource(identifier, label, tier):
     }
 
 
-class Capture:
-    """Keep completed shards and deterministic projection in a private local spool."""
+class Capture(publisher.ShardCapture):
+    """Keep the plan membership evidence alongside the shared resource spool."""
 
     def __init__(self, database):
-        self.db = database
+        super().__init__(database, require)
         self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS shard (url TEXT PRIMARY KEY, digest TEXT NOT NULL, scanned INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS membership (plan TEXT NOT NULL, tier TEXT NOT NULL, PRIMARY KEY(plan, tier));
             CREATE TABLE IF NOT EXISTS other_year_membership (
                 plan TEXT NOT NULL, tier TEXT NOT NULL, year INTEGER NOT NULL, PRIMARY KEY(plan, tier, year)
             );
-            CREATE TABLE IF NOT EXISTS resource (
-                family TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(family, id)
-            );
-            CREATE TABLE IF NOT EXISTS completion (id INTEGER PRIMARY KEY CHECK(id = 1), proof TEXT NOT NULL);
         """)
-
-    def bind(self, manifest):
-        """Refuse to resume captured rows against changed upstream inputs."""
-        serialized = canonical_json(manifest)
-        with self.db:
-            self.db.execute("INSERT OR IGNORE INTO metadata VALUES (1, ?)", (serialized,))
-            actual = self.db.execute("SELECT value FROM metadata WHERE id = 1").fetchone()[0]
-            require(actual == serialized, "capture_manifest_changed")
 
     def append(self, resources):
         """Stage projected resources within the caller's shard transaction."""
@@ -341,11 +320,6 @@ class Capture:
             "INSERT OR IGNORE INTO resource VALUES (?, ?, ?)",
             ((row["resourceType"], row["id"], canonical_json(row)) for row in resources),
         )
-
-    def iter_resources(self):
-        """Stream projected resources in stable family and identifier order."""
-        for (payload,) in self.db.execute("SELECT payload FROM resource ORDER BY family, id"):
-            yield json.loads(payload)
 
     def _reconcile_plan_tiers(self, plans_by_id, edges_by_plan):
         all_2026_tiers = {tier for tiers in edges_by_plan.values() for tier in tiers}
@@ -427,67 +401,9 @@ class Capture:
         return completion_by_field
 
 
-class _HashedStream:
-    def __init__(self, reader, limit):
-        self.reader = reader
-        self.limit = limit
-        self.size = 0
-        self.digest = hashlib.sha256()
-
-    async def read(self, size):
-        """Read and hash up to the configured response byte limit."""
-        block = await self.reader.read(size)
-        self.size += len(block)
-        require(self.size <= self.limit, "publisher_body_exceeds_expected_size")
-        self.digest.update(block)
-        return block
-
-
-async def _body(session, url, limit):
-    async with session.get(url, allow_redirects=False) as response:
-        require(response.status == 200, "metadata_download_failed")
-        stream = _HashedStream(response.content, limit)
-        chunks = []
-        while block := await stream.read(65536):
-            chunks.append(block)
-        return b"".join(chunks)
-
-
-async def _shard_state(session, urls):
-    state_by_url = {}
-    for url in urls:
-        async with session.head(url, allow_redirects=False) as response:
-            length = response.content_length
-            etag = response.headers.get("ETag")
-            modified = response.headers.get("Last-Modified")
-            require(
-                response.status == 200
-                and response.content_type == "application/json"
-                and isinstance(length, int)
-                and 0 < length <= 512 * 1024 * 1024
-                and (etag or modified),
-                "publisher_shard_metadata_invalid",
-            )
-            state_by_url[url] = [length, etag, modified]
-    require(sum(state[0] for state in state_by_url.values()) <= _MAX_CAPTURE_BYTES, "publisher_capture_size_exceeded")
-    return state_by_url
-
-
 async def _read_shard(capture, session, url, state, plans, cancel_check):
-    length, etag, modified = state
-    require_headers = {"If-Match": etag} if etag and not etag.startswith("W/") else {}
-    if not require_headers and modified:
-        require_headers["If-Unmodified-Since"] = modified
-    async with session.get(url, headers=require_headers, allow_redirects=False) as response:
-        require(
-            response.status == 200
-            and response.content_type == "application/json"
-            and response.content_length in (None, length)
-            and not response.headers.get("Content-Encoding")
-            and [response.headers.get("ETag"), response.headers.get("Last-Modified")] == [etag, modified],
-            "publisher_shard_changed",
-        )
-        stream = _HashedStream(response.content, length)
+    length = state[0]
+    async with publisher.open_shard(session, url, state, require) as stream:
         scanned, resources, memberships, other_year_memberships = 0, [], set(), set()
         with capture.db:
             async for provider_row in ijson.items_async(stream, "item", use_float=True):
@@ -514,17 +430,17 @@ async def _read_shard(capture, session, url, state, plans, cancel_check):
 async def _capture_publisher_shards(capture, session, progress, cancel_check):
     await cancel_check()
     index_raw, cms_raw = await asyncio.gather(
-        _body(session, _INDEX_URL, 128 * 1024),
-        _body(session, _CMS_URL, 16 * 1024 * 1024),
+        publisher.body(session, _INDEX_URL, 128 * 1024, require),
+        publisher.body(session, _CMS_URL, 16 * 1024 * 1024, require),
     )
     index = strict_json(index_raw)
     require(isinstance(index, dict), "publisher_index_invalid")
     plan_urls = _publisher_urls(index.get("plan_urls"))
     require(len(plan_urls) == 1, "publisher_plan_index_changed")
     urls = _publisher_urls(index.get("provider_urls"))
-    plan_raw = await _body(session, plan_urls[0], 1024 * 1024)
+    plan_raw = await publisher.body(session, plan_urls[0], 1024 * 1024, require)
     plans_by_id = _shop_plans(strict_json(plan_raw), _shop_plan_ids(cms_raw))
-    state_by_url = await _shard_state(session, urls)
+    state_by_url = await publisher.shard_state(session, urls, require)
     capture.bind(
         {
             "capture_format_version": _CAPTURE_FORMAT_VERSION,
@@ -534,59 +450,26 @@ async def _capture_publisher_shards(capture, session, progress, cancel_check):
             "shards": state_by_url,
         }
     )
-    committed_urls = {url for (url,) in capture.db.execute("SELECT url FROM shard")}
-    for position, url in enumerate(urls, 1):
-        await cancel_check()
-        if url not in committed_urls:
-            await _read_shard(capture, session, url, state_by_url[url], plans_by_id, cancel_check)
-        if progress is not None:
-            event = progress({"phase": "capture_source_shards", "total": len(urls), "done": position})
-            if inspect.isawaitable(event):
-                await event
-    require(await _shard_state(session, urls) == state_by_url, "publisher_shard_changed")
-    require(await _body(session, _INDEX_URL, 128 * 1024) == index_raw, "publisher_index_changed")
-    require(await _body(session, plan_urls[0], 1024 * 1024) == plan_raw, "publisher_plans_changed")
+
+    async def read_shard(url, state):
+        """Project one file against the pinned plan roster."""
+        await _read_shard(capture, session, url, state, plans_by_id, cancel_check)
+
+    await publisher.capture_shards(capture, session, state_by_url, read_shard, progress, cancel_check)
+    require(await publisher.body(session, _INDEX_URL, 128 * 1024, require) == index_raw, "publisher_index_changed")
+    require(await publisher.body(session, plan_urls[0], 1024 * 1024, require) == plan_raw, "publisher_plans_changed")
     return plans_by_id, urls
 
 
 @asynccontextmanager
 async def acquire_directory(root_run_id, *, progress, cancel_check, require_retained):
     """Open or finish this run's immutable, complete local capture before candidate writes."""
-    require(
-        re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", str(root_run_id)) and root_run_id not in {".", ".."},
-        "capture_root_invalid",
-    )
-    configured = Path(os.environ.get("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", ""))
-    root = configured.resolve()
-    require(
-        configured.is_absolute()
-        and root != Path("/")
-        and not root.is_relative_to(Path(tempfile.gettempdir()).resolve()),
-        "artifact_root_invalid",
-    )
-    run_dir = root / SOURCE_ID / str(root_run_id)
-    run_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
-    with closing(sqlite3.connect(run_dir / "capture.sqlite")) as database:
-        capture = Capture(database)
-        completed = database.execute("SELECT proof FROM completion WHERE id = 1").fetchone()
-        if completed:
-            proof = strict_json(completed[0])
-            require(
-                isinstance(proof, dict) and proof.get("capture_format_version") == _CAPTURE_FORMAT_VERSION,
-                "capture_manifest_changed",
-            )
-            yield capture, proof
-            return
-        require(
-            not require_retained or database.execute("SELECT 1 FROM metadata WHERE id = 1").fetchone(),
-            "retained_capture_required",
-        )
-        async with aiohttp.ClientSession(
-            headers={"Accept-Encoding": "identity"},
-            auto_decompress=False,
-            timeout=aiohttp.ClientTimeout(total=600, sock_connect=25, sock_read=90),
-        ) as session:
-            plans_by_id, urls = await _capture_publisher_shards(capture, session, progress, cancel_check)
-        with database:
-            proof = capture.complete(plans_by_id, urls)
+    with publisher.retained_capture(
+        SOURCE_ID, root_run_id, Capture, require, version=_CAPTURE_FORMAT_VERSION, require_retained=require_retained
+    ) as (capture, proof):
+        if proof is None:
+            async with publisher.session() as session:
+                plans_by_id, urls = await _capture_publisher_shards(capture, session, progress, cancel_check)
+            with capture.db:
+                proof = capture.complete(plans_by_id, urls)
         yield capture, proof

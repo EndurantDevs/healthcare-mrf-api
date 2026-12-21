@@ -42,6 +42,7 @@ from process import vba_vision_directory_capture as vba_vision
 from process import vision_care_direct_directory_capture as vision_care_direct
 from process import willamette_dental_directory_capture as willamette_dental
 from process import zelis_directory_capture as zelis
+from process.clover_health_directory_integration import CLOVER_ADAPTERS
 from process.provider_directory_fetch_types import empty_capture_retry_matches
 from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
 from process.provider_directory_source_storage_binding import require_storage_schema
@@ -59,6 +60,7 @@ def retry_locator(checkpoint):
         beam,
         ameritas,
         careplus_dental,
+        *CLOVER_ADAPTERS,
         community_health_options,
         davis_vision,
         sunlife_dental,

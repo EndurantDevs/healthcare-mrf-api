@@ -52,6 +52,7 @@ from process import vba_vision_directory_integration as vba_vision_directory
 from process import vision_care_direct_directory_integration as vision_care_direct_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
 from process import zelis_directory_integration as zelis_directory
+from process.clover_health_directory_integration import CLOVER_ADAPTERS
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
 from process.delta_dental_directory_json import SOURCE_ID as DELTA_DENTAL_SOURCE_ID
 from process.provider_directory_publication_catalog_authority import (
@@ -423,10 +424,11 @@ _LOCATOR_SOURCE_SPECS = (
 
 def _append_locator_sources(catalog_items):
     """Expose search directories only when their named routes are available."""
-    roster_specs = (
-        (adapter, adapter.OWNER_ID, adapter.ORG_NAME, adapter.COVERAGE_WARNING) for adapter in ROSTER_ADAPTERS
+    named_specs = (
+        (adapter, adapter.OWNER_ID, adapter.ORG_NAME, adapter.COVERAGE_WARNING)
+        for adapter in (*CLOVER_ADAPTERS, *ROSTER_ADAPTERS)
     )
-    for adapter, owner, name, warning in (*_LOCATOR_SOURCE_SPECS, *roster_specs):
+    for adapter, owner, name, warning in (*_LOCATOR_SOURCE_SPECS, *named_specs):
         if has_fresh_source_route(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE):
             catalog_entry_map = {
                 "entry_id": adapter.ENTRY_ID,
