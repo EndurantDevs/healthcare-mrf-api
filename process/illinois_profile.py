@@ -9,6 +9,7 @@ import copy
 import logging
 import os
 from collections import defaultdict
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,11 @@ from process import illinois_profile_acquisition as acquisition
 from process import illinois_profile_registry as registry
 from process.control_cancel import raise_if_cancelled
 from process.florida_mqa_profile import _upsert_rows
-from process.illinois_profile_binding import bind_illinois_provider, normalize_il_license
+from process.illinois_profile_binding import (
+    bind_illinois_provider,
+    decide_registry_binding,
+    normalize_il_license,
+)
 from process.illinois_profile_roster import build_roster_index
 from process.illinois_profile_rows import SCHEMA_VERSION, SOURCE_KEY
 from process.illinois_profile_store import CATEGORIES, COVERAGE_SCOPE, IMPORTER, completion, store
@@ -48,6 +53,7 @@ class _RunParams:
     max_providers: int | None
     resume_from: str | None
     skip_profile_tabs: bool
+    matched_only_tabs: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,8 @@ class _RunPlan:
     roster_evidence: dict[str, Any]
     snapshot: dict[str, Any]
     skip_profile_tabs: bool
+    matched_only_tabs: bool = False
+    tab_eligible_licenses: frozenset[str] | None = None
 
 
 def _parse_params(task: dict[str, Any]) -> _RunParams:
@@ -70,7 +78,12 @@ def _parse_params(task: dict[str, Any]) -> _RunParams:
     resume_from = task.get("resume_from")
     if resume_from is not None and (not isinstance(resume_from, str) or not resume_from.strip()):
         raise ValueError("illinois_profile_resume_invalid")
-    return _RunParams(max_providers, resume_from, bool(task.get("skip_profile_tabs", False)))
+    return _RunParams(
+        max_providers,
+        resume_from,
+        bool(task.get("skip_profile_tabs", False)),
+        bool(task.get("matched_only_tabs", False)),
+    )
 
 
 def _artifact_root() -> Path:
@@ -165,6 +178,26 @@ def _dedupe_eligible_by_license(roster_records: list[dict[str, Any]]) -> list[di
     return list(merged_by_license.values())
 
 
+def _matched_tab_licenses(
+    records: list[dict[str, Any]],
+    candidates_by_license: dict[str, list[dict[str, Any]]],
+    snapshot_sha256: str,
+) -> frozenset[str]:
+    matched_licenses: set[str] = set()
+    for roster_record in records:
+        identity = roster_record["identity"]
+        license_number = identity["license_number"]
+        decision = decide_registry_binding(
+            identity,
+            license_number,
+            candidates_by_license.get(license_number, []),
+            snapshot_sha256=snapshot_sha256,
+        )
+        if decision["npi"] is not None:
+            matched_licenses.add(license_number)
+    return frozenset(matched_licenses)
+
+
 async def _capture_provider_tabs(
     session: aiohttp.ClientSession,
     plan: _RunPlan,
@@ -176,6 +209,8 @@ async def _capture_provider_tabs(
     if plan.skip_profile_tabs:
         return {}
     license_number = roster_record["identity"]["license_number"]
+    if plan.tab_eligible_licenses is not None and license_number not in plan.tab_eligible_licenses:
+        return {}
     if plan.resume_dir is not None:
         reused_by_tab = acquisition.load_retained_tabs(plan.resume_dir / "tabs" / license_number)
         if reused_by_tab:
@@ -195,7 +230,7 @@ async def _capture_provider_tabs(
 async def _fetch_chunk_tabs(
     ctx: dict[str, Any],
     task: dict[str, Any],
-    session: aiohttp.ClientSession,
+    session_pool: asyncio.Queue[aiohttp.ClientSession],
     plan: _RunPlan,
     chunk_items: list[tuple[int, dict[str, Any]]],
     *,
@@ -203,12 +238,17 @@ async def _fetch_chunk_tabs(
 ) -> list[dict[str, tuple[str, dict[str, Any]]]]:
     if plan.skip_profile_tabs:
         return [{} for _ in chunk_items]
-    semaphore = asyncio.Semaphore(_TAB_FETCH_CONCURRENCY)
 
     async def _bounded_capture(index: int, roster_record: dict[str, Any]) -> dict[str, tuple[str, dict[str, Any]]]:
-        async with semaphore:
+        license_number = roster_record["identity"]["license_number"]
+        if plan.tab_eligible_licenses is not None and license_number not in plan.tab_eligible_licenses:
+            return {}
+        session = await session_pool.get()
+        try:
             await raise_if_cancelled(ctx, task)
             return await _capture_provider_tabs(session, plan, roster_record, run_id=run_id, index=index)
+        finally:
+            session_pool.put_nowait(session)
 
     return list(await asyncio.gather(*(_bounded_capture(idx, rec) for idx, rec in chunk_items)))
 
@@ -242,6 +282,21 @@ def _bind_chunk(
     return source_records, retained_facts, tabs_fetched
 
 
+async def _open_session_pool(
+    stack: AsyncExitStack,
+    plan: _RunPlan,
+) -> asyncio.Queue[aiohttp.ClientSession]:
+    session_pool: asyncio.Queue[aiohttp.ClientSession] = asyncio.Queue()
+    if plan.skip_profile_tabs:
+        return session_pool
+    timeout = aiohttp.ClientTimeout(total=60, connect=20, sock_read=30)
+    for _ in range(_TAB_FETCH_CONCURRENCY):
+        session_pool.put_nowait(
+            await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout, headers=acquisition._HEADERS))
+        )
+    return session_pool
+
+
 async def _run_claimed(
     ctx: dict[str, Any],
     task: dict[str, Any],
@@ -254,8 +309,8 @@ async def _run_claimed(
     total_facts = 0
     tabs_fetched = 0
     total_records = len(plan.eligible_records)
-    timeout = aiohttp.ClientTimeout(total=60, connect=20, sock_read=30)
-    async with aiohttp.ClientSession(timeout=timeout, headers=acquisition._HEADERS) as session:
+    async with AsyncExitStack() as stack:
+        session_pool = await _open_session_pool(stack, plan)
         for batch_start in range(0, total_records, 250):
             await raise_if_cancelled(ctx, task)
             chunk_items = [
@@ -263,7 +318,7 @@ async def _run_claimed(
                 for offset, rec in enumerate(plan.eligible_records[batch_start : batch_start + 250])
             ]
             chunk_captures = await _fetch_chunk_tabs(
-                ctx, task, session, plan, chunk_items, run_id=run_by_field["run_id"]
+                ctx, task, session_pool, plan, chunk_items, run_id=run_by_field["run_id"]
             )
             source_records, retained_facts, chunk_tabs = _bind_chunk(
                 chunk_items,
@@ -283,6 +338,7 @@ async def _run_claimed(
         "tabs_fetched": tabs_fetched,
         "facts": total_facts,
         "skip_profile_tabs": plan.skip_profile_tabs,
+        "matched_only_tabs": plan.matched_only_tabs,
     }
     artifact = acquisition.artifact_payload(
         run_id=run_by_field["run_id"],
@@ -355,6 +411,11 @@ async def _prepare_run(
         requested_licenses=len(selected_records),
         expected_current_run_id=publication["current_run_id"] if publication else None,
     )
+    tab_eligible_licenses = (
+        _matched_tab_licenses(selected_records, _index_candidates_by_license(snapshot), snapshot_sha256)
+        if params.matched_only_tabs and not params.skip_profile_tabs
+        else None
+    )
     plan = _RunPlan(
         directory=directory,
         resume_dir=(artifact_root / params.resume_from) if params.resume_from else None,
@@ -363,6 +424,8 @@ async def _prepare_run(
         roster_evidence=roster_evidence,
         snapshot=snapshot,
         skip_profile_tabs=params.skip_profile_tabs,
+        matched_only_tabs=params.matched_only_tabs,
+        tab_eligible_licenses=tab_eligible_licenses,
     )
     return _build_run_record(run_id, manifest), plan
 

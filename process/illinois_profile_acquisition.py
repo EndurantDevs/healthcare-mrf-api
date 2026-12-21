@@ -9,6 +9,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,10 +22,24 @@ from process.illinois_profile_roster import PHYSICIAN_DESCRIPTION, SOURCE_KEY, p
 from process.kentucky_profile_acquisition import _reject_symlinks
 from process.massachusetts_profile_acquisition import encoded_json, write_new_json
 
+logger = logging.getLogger(__name__)
+
 ROSTER_URL = "https://data.illinois.gov/resource/pzzh-kp68.csv"
 PROFILE_START_URL = "https://idfprapps.illinois.gov/applications/professionprofile/default.aspx"
 PROFILE_DETAIL_URL = "https://idfprapps.illinois.gov/Applications/ProfessionProfile/ProfileDetails.aspx"
 REQUEST_INTERVAL_SECONDS = 0.1
+TAB_FETCH_MAX_ATTEMPTS = 3
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429})
+
+
+class _TransientTabFetchError(RuntimeError):
+    """Signal a retryable HTTP failure during IDFPR profile tab acquisition."""
+
+
+def _is_transient_http_status(status: int) -> bool:
+    return status in _TRANSIENT_HTTP_STATUSES or status >= 500
+
+
 MAX_ROSTER_BYTES = 128 * 1024 * 1024
 MAX_HTML_BYTES = 1_000_000
 _HIDDEN_INPUT_RE = re.compile(r'<input[^>]+name="([^"]+)"[^>]*value="([^"]*)"')
@@ -106,6 +121,8 @@ async def _fetch_secondary_tabs(
         tab_form["__EVENTARGUMENT"] = tab_arg
         async with session.post(current_url, data=tab_form, allow_redirects=True) as tab_resp:
             if tab_resp.status != 200:
+                if _is_transient_http_status(tab_resp.status):
+                    raise _TransientTabFetchError(f"illinois_profile_tab_{tab_key}_http_{tab_resp.status}")
                 continue
             current_url = str(tab_resp.url)
             current_html = await tab_resp.text(errors="replace")
@@ -122,8 +139,13 @@ async def _fetch_provider_tabs_once(
     target_display_name: str,
     target_issue_date_mdy: str,
 ) -> dict[str, tuple[str, str]] | None:
+    cookie_jar = getattr(session, "cookie_jar", None)
+    if cookie_jar is not None:
+        cookie_jar.clear()
     async with session.get(PROFILE_START_URL, allow_redirects=True) as start_resp:
         if start_resp.status != 200:
+            if _is_transient_http_status(start_resp.status):
+                raise _TransientTabFetchError(f"illinois_profile_start_http_{start_resp.status}")
             return None
         search_url, start_html = str(start_resp.url), await start_resp.text(errors="replace")
     form = _hidden_fields(start_html)
@@ -134,6 +156,8 @@ async def _fetch_provider_tabs_once(
     form["ctl00$ctl00$MainContent$MainContentContainer$Search"] = "Search"
     async with session.post(search_url, data=form, allow_redirects=True) as res_resp:
         if res_resp.status != 200:
+            if _is_transient_http_status(res_resp.status):
+                raise _TransientTabFetchError(f"illinois_profile_search_http_{res_resp.status}")
             return None
         results_url, results_html = str(res_resp.url), await res_resp.text(errors="replace")
     select_args = _result_select_args(results_html)
@@ -146,11 +170,44 @@ async def _fetch_provider_tabs_once(
         select_form["__EVENTARGUMENT"] = select_arg
         async with session.post(results_url, data=select_form, allow_redirects=True) as tab1_resp:
             if tab1_resp.status != 200:
+                if _is_transient_http_status(tab1_resp.status):
+                    raise _TransientTabFetchError(f"illinois_profile_select_http_{tab1_resp.status}")
                 continue
             detail_url, tab1_html = str(tab1_resp.url), await tab1_resp.text(errors="replace")
         if target_issue_date_mdy not in tab1_html or target_name_fold not in " ".join(tab1_html.split()).casefold():
             continue
         return await _fetch_secondary_tabs(session, detail_url, tab1_html)
+    return None
+
+
+async def _fetch_provider_tabs_with_retry(
+    session: aiohttp.ClientSession,
+    *,
+    first_name: str,
+    last_name: str,
+    city: str,
+    target_display_name: str,
+    target_issue_date_mdy: str,
+) -> dict[str, tuple[str, str]] | None:
+    for attempt in range(1, TAB_FETCH_MAX_ATTEMPTS + 1):
+        try:
+            return await _fetch_provider_tabs_once(
+                session,
+                first_name=first_name,
+                last_name=last_name,
+                city=city,
+                target_display_name=target_display_name,
+                target_issue_date_mdy=target_issue_date_mdy,
+            )
+        except (aiohttp.ClientError, TimeoutError, _TransientTabFetchError) as exc:
+            if attempt >= TAB_FETCH_MAX_ATTEMPTS:
+                logger.warning(
+                    "Illinois profile tab fetch failed after %d attempts: %s",
+                    attempt,
+                    type(exc).__name__,
+                )
+                return None
+            await asyncio.sleep(0.5 * attempt)
     return None
 
 
@@ -170,7 +227,7 @@ async def acquire_provider_tabs(
     last_name = str(raw_roster_row.get("last_name") or "").strip()
     city = str(raw_roster_row.get("city") or "").strip()
     issue_date_mdy = str(raw_roster_row.get("original_issue_date") or "").strip()
-    captured = await _fetch_provider_tabs_once(
+    captured = await _fetch_provider_tabs_with_retry(
         session,
         first_name=first_name,
         last_name=last_name,
@@ -178,9 +235,9 @@ async def acquire_provider_tabs(
         target_display_name=display_name,
         target_issue_date_mdy=issue_date_mdy,
     )
-    if not captured and city:
+    if not captured and (city or len(first_name.split()) > 1):
         first_token = first_name.split()[0] if first_name else ""
-        captured = await _fetch_provider_tabs_once(
+        captured = await _fetch_provider_tabs_with_retry(
             session,
             first_name=first_token,
             last_name=last_name,

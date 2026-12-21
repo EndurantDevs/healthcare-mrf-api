@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -19,7 +20,17 @@ _HOSPITAL_PLACEHOLDERS = frozenset(
         "out of state hospital",
         "no hospital affiliation",
         "no hospital affiliations",
+        "no current hospital affiliation",
+        "no current hospital affiliations",
+        "no hospital privileges",
+        "no privileges",
         "none at this time",
+        "none currently",
+        "not applicable",
+        "retired",
+        "retired from practice",
+        "retired from active practice",
+        "not currently practicing",
     }
 )
 _LANGUAGE_PLACEHOLDERS = frozenset(
@@ -27,9 +38,27 @@ _LANGUAGE_PLACEHOLDERS = frozenset(
         "not reported",
         "none reported",
         "none",
+        "no",
+        "yes",
+        "nil",
         "n/a",
         "na",
+        "n.a.",
+        "n.a",
+        "not applicable",
+        "not available",
+        "unknown",
+        "unspecified",
+        "declined",
+        "refused",
         "other",
+        "english only",
+        "none - english only",
+        "no other",
+        "no other languages",
+        "none other than english",
+        "no languages",
+        "none spoken",
         "upon request",
         "trans. service",
         "trans service",
@@ -54,7 +83,9 @@ _LANGUAGE_NON_NAME_SUBSTRINGS = (
     "not reported",
     "none reported",
 )
+_LANGUAGE_ACRONYM_RE = re.compile(r"\b(Asl)\b")
 _LANGUAGE_TOKEN_ALIASES = {
+    "asl": "American Sign Language",
     "chinese - mandarin": "Mandarin Chinese",
     "chinese - cantonese": "Cantonese",
     "cape verdian": "Cape Verdean Creole",
@@ -89,7 +120,11 @@ def _normalize_language_token(token: str) -> str | None:
         return None
     if any(marker in folded for marker in _LANGUAGE_NON_NAME_SUBSTRINGS):
         return None
-    return _LANGUAGE_TOKEN_ALIASES.get(folded, token)
+    if folded in _LANGUAGE_TOKEN_ALIASES:
+        return _LANGUAGE_TOKEN_ALIASES[folded]
+    if token.isupper() or token.islower() or (token[0].islower() and token[1:].isupper()):
+        return _LANGUAGE_ACRONYM_RE.sub(lambda match: match.group(1).upper(), token.title())
+    return token
 
 
 def extract_privilege_facts(

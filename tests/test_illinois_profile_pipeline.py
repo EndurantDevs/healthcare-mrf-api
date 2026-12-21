@@ -4,10 +4,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import Mapping
 from datetime import datetime
 from html import escape
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
 
 import process
 from api import control_imports, control_workers
@@ -19,8 +24,9 @@ from api.provider_profile_states import (
     merge_state_profile_projection,
 )
 from process import control_lifecycle
+from process import illinois_profile as il_profile
 from process import source_profile_result_archive as archive
-from process.illinois_profile import _dedupe_eligible_by_license, _index_candidates_by_license
+from process.illinois_profile import _dedupe_eligible_by_license, _index_candidates_by_license, _matched_tab_licenses
 from process.illinois_profile_binding import bind_illinois_provider, decide_registry_binding, normalize_il_license
 from process.illinois_profile_roster import (
     PHYSICIAN_DESCRIPTION,
@@ -362,3 +368,174 @@ def test_bind_illinois_provider_isolates_tab_parse_error():
     assert bound_record["match_status"] == "deterministic"
     assert bound_record["match_evidence"]["tab_bridges"]["tab3"]["status"] == "parse_error"
     assert {fact["category"] for fact in facts} == {"licenses", "languages", "privileges", "certifications"}
+
+
+def test_tab1_filters_noisy_language_and_retired_hospital_placeholders():
+    """Verify Illinois Tab 1 drops non-language answers and retired hospital notices while fixing casing."""
+    tab1 = extract_practice_tab(
+        _tab1_html(
+            languages="No, English Only, sPANISH, ASL, AMERICAN SIGN LANGUAGE (ASL), Spanish - no other languages",
+            hospital="Retired from active practice",
+        )
+    )
+    assert [item["language"] for item in tab1["languages"]] == [
+        "Spanish",
+        "American Sign Language",
+        "American Sign Language (ASL)",
+        "Spanish - no other languages",
+    ]
+    assert tab1["privileges"] == []
+
+
+def _matched_tabs_plan(tmp_path: Path) -> tuple[il_profile._RunPlan, list[tuple[int, dict[str, Any]]]]:
+    roster_ev = _roster_evidence()
+    roster = parse_roster(
+        [
+            _roster_row(license_number="036000007"),
+            _roster_row(license_number="036000008", first_name="JORDAN", last_name="SAMPLE"),
+            _roster_row(license_number="036000009", first_name="TAYLOR", last_name="UNMATCHED"),
+        ],
+        evidence=roster_ev,
+    )
+    eligible_records = _dedupe_eligible_by_license(roster["records"])
+    candidates_by_license = _index_candidates_by_license(
+        {
+            "registry_rows": [
+                _registry_candidate(license_number="036000007"),
+                _registry_candidate(
+                    npi=1000000012,
+                    joined_npi=1000000012,
+                    license_number="036000008",
+                    first_name="Jordan",
+                    middle_name="Morgan",
+                    last_name="Sample",
+                ),
+            ]
+        }
+    )
+    eligible_licenses = _matched_tab_licenses(eligible_records, candidates_by_license, SYNTHETIC_SNAPSHOT_SHA)
+    assert eligible_licenses == frozenset({"036000007", "036000008"})
+    plan = il_profile._RunPlan(
+        directory=tmp_path,
+        resume_dir=None,
+        eligible_records=eligible_records,
+        roster_index=build_roster_index(roster),
+        roster_evidence=roster_ev,
+        snapshot={"registry_rows": []},
+        skip_profile_tabs=False,
+        matched_only_tabs=True,
+        tab_eligible_licenses=eligible_licenses,
+    )
+    return plan, [(idx + 1, rec) for idx, rec in enumerate(eligible_records)]
+
+
+@pytest.mark.asyncio
+async def test_fetch_chunk_tabs_isolates_sessions_and_respects_matched_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Verify concurrent tab fetches never share one session simultaneously and matched_only_tabs skips unmatched."""
+    plan, chunk_items = _matched_tabs_plan(tmp_path)
+    active_sessions: set[str] = set()
+    captured_licenses: list[str] = []
+
+    async def _fake_acquire(session: Any, destination: Path, **kwargs: Any) -> dict[str, tuple[str, dict[str, Any]]]:
+        del destination
+        assert session not in active_sessions
+        active_sessions.add(session)
+        try:
+            await asyncio.sleep(0.01)
+            captured_licenses.append(kwargs["license_number"])
+            return {"tab1": ("<html></html>", {"session": session})}
+        finally:
+            active_sessions.remove(session)
+
+    async def _noop_cancel(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(il_profile.acquisition, "acquire_provider_tabs", _fake_acquire)
+    monkeypatch.setattr(il_profile, "raise_if_cancelled", _noop_cancel)
+
+    session_pool: asyncio.Queue[Any] = asyncio.Queue()
+    session_pool.put_nowait("session-1")
+    session_pool.put_nowait("session-2")
+    captured_tabs = await il_profile._fetch_chunk_tabs(
+        {}, {"run_id": "test-run"}, session_pool, plan, chunk_items, run_id="r1"
+    )
+    assert sorted(captured_licenses) == ["036000007", "036000008"]
+    assert captured_tabs[0] and captured_tabs[1]
+    assert captured_tabs[2] == {}
+    assert session_pool.qsize() == 2
+
+
+class _FakeHttpResponse:
+    def __init__(self, status: int, text: str = "", url: str = "https://example.invalid/profile") -> None:
+        self.status = status
+        self._text = text
+        self.url = url
+
+    async def __aenter__(self) -> _FakeHttpResponse:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    async def text(self, **_kwargs: Any) -> str:
+        return self._text
+
+
+class _FakeCookieJar:
+    def __init__(self) -> None:
+        self.clears = 0
+
+    def clear(self) -> None:
+        self.clears += 1
+
+
+class _FakeStatusSession:
+    def __init__(self, statuses: list[int]) -> None:
+        self._statuses = list(statuses)
+        self.calls = 0
+        self.cookie_jar = _FakeCookieJar()
+
+    def get(self, url: str, **_kwargs: Any) -> _FakeHttpResponse:
+        self.calls += 1
+        return _FakeHttpResponse(self._statuses.pop(0), url=url)
+
+
+@pytest.mark.asyncio
+async def test_fetch_provider_tabs_retries_503_and_stops_on_404(monkeypatch: pytest.MonkeyPatch):
+    """Verify transient 503 responses retry up to the bound while ordinary 404 responses do not retry."""
+
+    async def _fast_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(il_profile.acquisition.asyncio, "sleep", _fast_sleep)
+
+    transient_session = _FakeStatusSession([503, 503, 503])
+    assert (
+        await il_profile.acquisition._fetch_provider_tabs_with_retry(
+            cast(Any, transient_session),
+            first_name="ALEX",
+            last_name="EXAMPLE",
+            city="CHICAGO",
+            target_display_name="ALEX EXAMPLE",
+            target_issue_date_mdy="04/28/2001",
+        )
+        is None
+    )
+    assert transient_session.calls == il_profile.acquisition.TAB_FETCH_MAX_ATTEMPTS
+    assert transient_session.cookie_jar.clears == il_profile.acquisition.TAB_FETCH_MAX_ATTEMPTS
+
+    not_found_session = _FakeStatusSession([404])
+    assert (
+        await il_profile.acquisition._fetch_provider_tabs_with_retry(
+            cast(Any, not_found_session),
+            first_name="ALEX",
+            last_name="EXAMPLE",
+            city="CHICAGO",
+            target_display_name="ALEX EXAMPLE",
+            target_issue_date_mdy="04/28/2001",
+        )
+        is None
+    )
+    assert not_found_session.calls == 1
