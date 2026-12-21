@@ -1871,6 +1871,15 @@ NUCC taxonomy codings that place the 10-character NUCC code in `display` and an
 internal integer in `code` are normalized before parsing so downstream
 projection extracts the standard taxonomy code.
 
+The American Health Advantage (`american-health-advantage`) public Plan-Net
+FHIR R4 directory uses the six populated collections in `A6`. The importer
+preserves same-collection `ct` links, checkpoints 500-row pages and reconciles
+`_summary=count` before and after each scan. `HealthcareService` and `Endpoint`
+returned empty search sets during qualification. Medical plans, practitioner
+roles and organization affiliations identify networks through native Plan-Net
+references. A pharmacy plan without a network reference stays unlinked even
+when its identifiers match those of a medical plan.
+
 The Patrius Health (`patrius-health`) public Plan-Net FHIR R4 directory uses
 500-row pages across its eight declared collections (`R8`), same-collection
 byte-preserved `ct` continuations with durable checkpoints, shared 0.05-second

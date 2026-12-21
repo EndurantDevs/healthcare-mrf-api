@@ -39,6 +39,7 @@ from process import prime_health_services_directory_integration as prime_health_
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_allcare as allcare
 from process import provider_directory_alliant as alliant
+from process import provider_directory_american_health_advantage as american_health_advantage
 from process import provider_directory_bcbs_idaho as bcbs_idaho
 from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_ma as bcbs_ma
@@ -162,6 +163,7 @@ BCBS_CHECKPOINT_API_BASES = (
     "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
     uphp.API_BASE,
     nhpri.API_BASE,
+    american_health_advantage.API_BASE,
     patrius_health.API_BASE,
     providence_health_plan.API_BASE,
     healthpartners.API_BASE,
@@ -257,6 +259,7 @@ def full_refresh_page_counts(directory):
         VNS_HEALTH_API_BASE: 100,
         uphp.API_BASE: uphp.PAGE_COUNT,
         nhpri.API_BASE: nhpri.PAGE_COUNT,
+        american_health_advantage.API_BASE: american_health_advantage.PAGE_COUNT,
         patrius_health.API_BASE: patrius_health.PAGE_COUNT,
         providence_health_plan.API_BASE: providence_health_plan.PAGE_COUNT,
         healthpartners.API_BASE: healthpartners.PAGE_COUNT,
@@ -316,6 +319,7 @@ def resource_timeout_mins(directory):
             (directory.selecthealth.API_BASE, resource_type): directory.selecthealth.REQUEST_TIMEOUT_SECONDS
             for resource_type in directory.selecthealth.RESOURCES
         },
+        **_module_timeout_mins(american_health_advantage),
         **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower, healthpartners),
         **_module_timeout_mins(
             summacare, sentara_avmed, paramount, blue_kc, patrius_health, bcbs_idaho, centene, providence_health_plan
@@ -929,7 +933,8 @@ LOCATOR_ADAPTERS = (
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
-ROSTER_SOURCE_IDS = frozenset(adapter.SOURCE_ID for adapter in ROSTER_ADAPTERS)
+# Explicit-only feeds outside the acquisition manifest are absent from general refreshes.
+RETAINED_SOURCE_IDS = frozenset(adapter.SOURCE_ID for adapter in (*ROSTER_ADAPTERS, *CLOVER_ADAPTERS))
 
 
 def search_directory_adapter(source_record):
@@ -1888,15 +1893,19 @@ def read_retest_results(
 
 def acquisition_blocked_reason(directory, source_record, requested_resource_types):
     """Return the catalog safety reason that forbids generic resource import."""
-    coverage_issue = directory.acquisition_coverage_blocked_reason(
-        directory._clean_text(source_record.get("source_id")),
-        directory._canonical_base(source_record.get("api_base")),
-        directory._canonical_base(source_record.get("canonical_api_base")),
-    )
+    source_id = directory._clean_text(source_record.get("source_id"))
+    api_base = directory._canonical_base(source_record.get("api_base"))
+    canonical_base = directory._canonical_base(source_record.get("canonical_api_base"))
+    coverage_issue = directory.acquisition_coverage_blocked_reason(source_id, api_base, canonical_base)
     if coverage_issue is not None:
         return coverage_issue
     validation_status = (directory._clean_text(source_record.get("last_validated_status")) or "").lower()
-    if validation_status == "shared_backend_unverified":
+    # A successful capability probe also matches the legacy credentialed workbook row.
+    # Only the reviewed public identity can start a resource scan on this base.
+    if validation_status == "shared_backend_unverified" or (
+        american_health_advantage.API_BASE in (api_base, canonical_base)
+        and source_id != american_health_advantage.SOURCE_ID
+    ):
         return "shared_backend_unverified"
     has_partition_opt_in = directory._has_partition_configs_for_resources(
         source_record,
