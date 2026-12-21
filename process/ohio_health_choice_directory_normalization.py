@@ -130,10 +130,10 @@ class DirectoryRoster:
             )
 
 
-def _specialties(labels):
+def _specialties(labels, urn=URN):
     concepts = []
     for label in sorted(labels):
-        codings = [{"system": f"urn:{URN}:specialty", "code": label, "display": label}]
+        codings = [{"system": f"urn:{urn}:specialty", "code": label, "display": label}]
         if nucc := _NUCC_BY_LABEL.get(label):
             codings.insert(0, {"system": _NUCC, "code": nucc[0], "display": nucc[1]})
         concepts.append({"coding": codings, "text": label})
@@ -152,8 +152,11 @@ def _network_references(network_ids):
 class NormalizedDirectory:
     """Countable resources that are built only while the candidate writer reads them."""
 
-    def __init__(self, roster, npi_by_clinician_office):
+    def __init__(self, roster, npi_by_clinician_office, *, org_name=ORG_NAME, networks=NETWORKS, urn=URN):
         self._roster = roster
+        self._org_name = org_name
+        self._networks = networks
+        self._urn = urn
         self._practitioners = {}
         self._roles = {}
         self._used_sites = {site_id for _name, site_id in roster.networks_by_facility}
@@ -177,7 +180,7 @@ class NormalizedDirectory:
                 RESOURCE_TYPES,
                 (
                     len(self._used_sites),
-                    1 + len(NETWORKS) + facility_count,
+                    1 + len(self._networks) + facility_count,
                     facility_count,
                     len(self._practitioners),
                     len(self._roles),
@@ -200,7 +203,7 @@ class NormalizedDirectory:
                 active=True,
                 practitioner=_reference("Practitioner", practitioner_id),
                 location=[_reference("Location", site_id)],
-                specialty=_specialties(specialties),
+                specialty=_specialties(specialties, self._urn),
                 extension=[
                     {"url": _PLANNET + "network-reference", "valueReference": network}
                     for network in _network_references(network_ids)
@@ -225,14 +228,14 @@ class NormalizedDirectory:
             )
 
     def _organizations(self):
-        payer = _organization("payer", ORG_NAME, "payer")
+        payer = _organization("payer", self._org_name, "payer")
         yield payer
-        for network in NETWORKS:
+        for network in self._networks:
             yield _organization(
                 _id("network", network.network_id),
                 network.name,
                 "ntwk",
-                identifier=[{"system": f"urn:{URN}:network-id", "value": network.network_id}],
+                identifier=[{"system": f"urn:{self._urn}:network-id", "value": network.network_id}],
                 partOf=_reference("Organization", payer["id"]),
             )
         for facility, (_networks, _specialty, phones) in sorted(self._roster.networks_by_facility.items()):
@@ -248,7 +251,7 @@ class NormalizedDirectory:
                 participatingOrganization=_reference("Organization", _id("facility", *facility)),
                 location=[_reference("Location", facility[1])],
                 network=_network_references(network_ids),
-                specialty=_specialties(specialties),
+                specialty=_specialties(specialties, self._urn),
                 **_phones(phones),
             )
 

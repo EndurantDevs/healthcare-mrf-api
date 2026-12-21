@@ -32,6 +32,7 @@ from process import mpcn_directory_integration as mpcn_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
 from process import ohio_health_choice_directory_integration as ohio_health_choice_directory
+from process import ohio_ppo_connect_directory_integration as ohio_ppo_connect_directory
 from process import parkview_signature_care_directory_integration as parkview_signature_care_directory
 from process import phpkc_directory_integration as phpkc_directory
 from process import prime_health_services_directory_integration as prime_health_services_directory
@@ -916,6 +917,7 @@ LOCATOR_ADAPTERS = (
     apn_namci_directory,
     zelis_directory,
     ohio_health_choice_directory,
+    ohio_ppo_connect_directory,
     trinity_health_michigan_directory,
     henry_ford_directory,
     *ROSTER_ADAPTERS,
