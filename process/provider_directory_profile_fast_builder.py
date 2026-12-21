@@ -31,6 +31,7 @@ from process.provider_directory_profile_fast_extract import (
     clean_str,
     extract_practitioner_facts,
     extract_role_facts,
+    fast_json_dumps,
     fast_json_loads,
     normalize_fhir_ref,
     parse_fhir_observed_at,
@@ -45,16 +46,19 @@ from process.provider_directory_profile_fast_workers import (
 LOGGER = logging.getLogger(__name__)
 
 PROFILE_REBUILD_TARGET = "profile_rebuild"
-PROFILE_FAST_STRATEGY_VERSION = "fast-edition-hash32-v1"
+PROFILE_FAST_STRATEGY_VERSION = "fast-edition-hash32-v2"
 BUCKET_COUNT = 32
 DEFAULT_EDITION_WORKERS = 4
 DEFAULT_BUCKET_WORKERS = 4
 ORDINARY_CTID_CHUNK_PAGES = 16_384
-MAX_EDITION_FACT_CACHE = 250_000
+MAX_EDITION_FACT_CACHE = 1_500_000
+MAX_VALUE_INTERN_CACHE = 250_000
 COPY_BATCH_ROWS = 20_000
 CUTOVER_LOCK_TIMEOUT = "250ms"
 CUTOVER_MAX_ATTEMPTS = 10
 EXCLUDED_SOURCE_IDS = frozenset({"cms-npd"})
+_RESOURCE_TYPE_TO_CODE = {"Practitioner": 0, "PractitionerRole": 1}
+_CODE_TO_RESOURCE_TYPE = ("Practitioner", "PractitionerRole")
 
 _EXPECTED_STATIC_PARAMS: dict[str, Any] = {
     "publish_artifacts_only": True,
@@ -108,7 +112,8 @@ class _EditionScanContext:
     profile_as_of: str
     schema: str
     bucket_names: list[str]
-    facts_by_key: dict[tuple[int, str, str], tuple[dict[str, Any], str, str, int, datetime | None]]
+    facts_by_key: dict[tuple[int, str, str], tuple[str, int, str, int, datetime | None]]
+    interned_value_json: dict[str, str]
 
 
 def _is_nonempty_text(raw_value: Any) -> bool:
@@ -320,11 +325,11 @@ async def _create_bucket_tables(conn: asyncpg.Connection, schema: str, stage_pre
             f"""
             CREATE UNLOGGED TABLE {rel} (
                 npi bigint NOT NULL,
-                fact_type varchar(32) NOT NULL,
-                fact_key varchar(64) NOT NULL,
-                value_json jsonb NOT NULL,
+                fact_type varchar(32) COLLATE "C" NOT NULL,
+                fact_key varchar(64) COLLATE "C" NOT NULL,
+                value_json text NOT NULL,
                 edition_idx smallint NOT NULL,
-                resource_type varchar(32) NOT NULL,
+                resource_type smallint NOT NULL,
                 resource_id varchar(256) NOT NULL,
                 evidence_count integer NOT NULL,
                 observed_at timestamp without time zone
@@ -352,15 +357,15 @@ async def _flush_edition_facts(
     bucket_row_groups: list[list[tuple[Any, ...]]] = [[] for _ in range(BUCKET_COUNT)]
     flushed_total = 0
     for (npi, fact_type, fact_key), stored_tuple in scan_ctx.facts_by_key.items():
-        value_by_field, resource_type, resource_id, evidence_count, observed_at = stored_tuple
+        value_json, resource_type_code, resource_id, evidence_count, observed_at = stored_tuple
         bucket_row_groups[npi % BUCKET_COUNT].append(
             (
                 npi,
                 fact_type,
                 fact_key,
-                json.dumps(value_by_field, separators=(",", ":")),
+                value_json,
                 scan_ctx.edition.edition_idx,
-                resource_type,
+                resource_type_code,
                 resource_id,
                 evidence_count,
                 observed_at,
@@ -380,34 +385,48 @@ async def _flush_edition_facts(
     return flushed_total
 
 
+def _intern_value_json(interned_value_json: dict[str, str], value_by_field: dict[str, Any]) -> str:
+    serialized = fast_json_dumps(value_by_field)
+    cached = interned_value_json.get(serialized)
+    if cached is not None:
+        return cached
+    if len(interned_value_json) < MAX_VALUE_INTERN_CACHE:
+        interned_value_json[serialized] = serialized
+    return serialized
+
+
 def _accumulate_fact(
-    facts_by_key: dict[tuple[int, str, str], tuple[dict[str, Any], str, str, int, datetime | None]],
+    scan_ctx: _EditionScanContext,
     staged_fact: _StagedFact,
 ) -> None:
     dedup_key = (staged_fact.npi, staged_fact.fact_type, staged_fact.fact_key)
-    previous = facts_by_key.get(dedup_key)
+    rtype_code = _RESOURCE_TYPE_TO_CODE[staged_fact.resource_type]
+    previous = scan_ctx.facts_by_key.get(dedup_key)
     if previous is None:
-        facts_by_key[dedup_key] = (
-            staged_fact.value_by_field,
-            staged_fact.resource_type,
+        scan_ctx.facts_by_key[dedup_key] = (
+            _intern_value_json(scan_ctx.interned_value_json, staged_fact.value_by_field),
+            rtype_code,
             staged_fact.resource_id,
             staged_fact.count_delta,
             staged_fact.observed_at,
         )
         return
-    prev_value, prev_rtype, prev_rid, prev_count, prev_obs = previous
-    prev_rank = (prev_obs is not None, prev_obs or datetime.min, prev_rtype, prev_rid)
-    new_rank = (
-        staged_fact.observed_at is not None,
-        staged_fact.observed_at or datetime.min,
-        staged_fact.resource_type,
-        staged_fact.resource_id,
-    )
-    if new_rank[:2] > prev_rank[:2] or (new_rank[:2] == prev_rank[:2] and new_rank[2:] < prev_rank[2:]):
-        best_rtype, best_rid, best_obs = staged_fact.resource_type, staged_fact.resource_id, staged_fact.observed_at
+    prev_value_json, prev_rtype_code, prev_rid, prev_count, prev_obs = previous
+    prev_obs_rank = (prev_obs is not None, prev_obs or datetime.min)
+    new_obs_rank = (staged_fact.observed_at is not None, staged_fact.observed_at or datetime.min)
+    if new_obs_rank > prev_obs_rank or (
+        new_obs_rank == prev_obs_rank and (rtype_code, staged_fact.resource_id) < (prev_rtype_code, prev_rid)
+    ):
+        best_rtype_code, best_rid, best_obs = rtype_code, staged_fact.resource_id, staged_fact.observed_at
     else:
-        best_rtype, best_rid, best_obs = prev_rtype, prev_rid, prev_obs
-    facts_by_key[dedup_key] = (prev_value, best_rtype, best_rid, prev_count + staged_fact.count_delta, best_obs)
+        best_rtype_code, best_rid, best_obs = prev_rtype_code, prev_rid, prev_obs
+    scan_ctx.facts_by_key[dedup_key] = (
+        prev_value_json,
+        best_rtype_code,
+        best_rid,
+        prev_count + staged_fact.count_delta,
+        best_obs,
+    )
 
 
 async def _ordinary_ctid_ranges(conn: asyncpg.Connection, rel: str) -> list[tuple[int, int | None]]:
@@ -463,7 +482,7 @@ def _ingest_practitioner_payload(
     observed_at = parse_fhir_observed_at(payload_by_field, scan_ctx.edition.published_at)
     for fact_type, fact_key, value_by_field in extract_practitioner_facts(payload_by_field, scan_ctx.profile_as_of):
         _accumulate_fact(
-            scan_ctx.facts_by_key,
+            scan_ctx,
             _StagedFact(npi, fact_type, fact_key, value_by_field, "Practitioner", resource_id, 1, observed_at),
         )
 
@@ -475,40 +494,41 @@ async def _scan_compact_v2_practitioners(
 ) -> tuple[int, int]:
     aliases_rel = storage_relation(scan_ctx.edition.schema_name, compact_edition.OUTPUT_ALIASES)
     shared_rel = storage_relation(scan_ctx.edition.schema_name, compact_edition.SHARED_BODIES)
-    sql = f"""
-        WITH prac_aliases AS (
-            SELECT resource_id, npi_text, shared_block_ordinal, shared_body_ordinal
-              FROM {aliases_rel}
-             WHERE dataset_id = $1 AND resource_type = 'Practitioner'
-        ), sb_blocks AS (
-            SELECT shared_block_ordinal, array_agg(DISTINCT shared_body_ordinal) AS needed_ords
-              FROM prac_aliases
-             GROUP BY shared_block_ordinal
-        ), sb_slots AS (
-            SELECT sb.shared_block_ordinal, (e.ord - 1)::smallint AS shared_body_ordinal, e.body_text
-              FROM sb_blocks blk
-              JOIN {shared_rel} sb
-                ON sb.dataset_id = $1 AND sb.shared_block_ordinal = blk.shared_block_ordinal
-              CROSS JOIN LATERAL unnest(sb.bodies) WITH ORDINALITY AS e(body_text, ord)
-             WHERE e.body_text IS NOT NULL AND (e.ord - 1) = ANY(blk.needed_ords)
-        )
-        SELECT a.resource_id, a.npi_text, s.body_text
-          FROM prac_aliases a
-          JOIN sb_slots s
-            ON s.shared_block_ordinal = a.shared_block_ordinal
-           AND s.shared_body_ordinal = a.shared_body_ordinal
-    """
     rows_seen = 0
     flushed_facts = 0
-    async with conn.transaction():
-        async for prac_row in conn.cursor(sql, scan_ctx.edition.dataset_id, prefetch=5000):
-            rows_seen += 1
-            payload_by_field = fast_json_loads(prac_row["body_text"])
-            _ingest_practitioner_payload(
-                scan_ctx, prac_npi_by_id, str(prac_row["resource_id"]), payload_by_field, prac_row["npi_text"]
+    for start_page, end_page in await _ordinary_ctid_ranges(conn, aliases_rel):
+        ctid_sql = _ctid_predicate("", start_page, end_page)
+        sql = f"""
+            WITH block_pracs AS (
+                SELECT shared_block_ordinal,
+                       array_agg(shared_body_ordinal) AS body_ords,
+                       array_agg(resource_id) AS res_ids,
+                       array_agg(npi_text) AS npi_texts
+                  FROM {aliases_rel}
+                 WHERE dataset_id = $1 AND resource_type = 'Practitioner' AND {ctid_sql}
+                 GROUP BY shared_block_ordinal
             )
-            if len(scan_ctx.facts_by_key) >= MAX_EDITION_FACT_CACHE:
-                flushed_facts += await _flush_edition_facts(conn, scan_ctx)
+            SELECT matched.resource_id, matched.npi_text, matched.body_text
+              FROM block_pracs bp
+              JOIN {shared_rel} sb
+                ON sb.dataset_id = $1 AND sb.shared_block_ordinal = bp.shared_block_ordinal
+              CROSS JOIN LATERAL (
+                  SELECT u.resource_id, u.npi_text, e.body_text
+                    FROM unnest(sb.bodies) WITH ORDINALITY AS e(body_text, ord)
+                    JOIN unnest(bp.body_ords, bp.res_ids, bp.npi_texts) AS u(body_ord, resource_id, npi_text)
+                      ON (e.ord - 1)::smallint = u.body_ord
+                   WHERE e.body_text IS NOT NULL
+              ) AS matched
+        """
+        async with conn.transaction():
+            async for prac_row in conn.cursor(sql, scan_ctx.edition.dataset_id, prefetch=5000):
+                rows_seen += 1
+                payload_by_field = fast_json_loads(prac_row["body_text"])
+                _ingest_practitioner_payload(
+                    scan_ctx, prac_npi_by_id, str(prac_row["resource_id"]), payload_by_field, prac_row["npi_text"]
+                )
+                if len(scan_ctx.facts_by_key) >= MAX_EDITION_FACT_CACHE:
+                    flushed_facts += await _flush_edition_facts(conn, scan_ctx)
     return rows_seen, flushed_facts
 
 
@@ -558,39 +578,39 @@ async def _load_compact_v2_organizations(
     org_by_id: dict[str, tuple[str, Any, Any]] = {}
     aliases_rel = storage_relation(edition.schema_name, compact_edition.OUTPUT_ALIASES)
     shared_rel = storage_relation(edition.schema_name, compact_edition.SHARED_BODIES)
-    sql = f"""
-        WITH org_aliases AS (
-            SELECT resource_id, shared_block_ordinal, shared_body_ordinal
-              FROM {aliases_rel}
-             WHERE dataset_id = $1 AND resource_type = 'Organization'
-        ), sb_blocks AS (
-            SELECT shared_block_ordinal, array_agg(DISTINCT shared_body_ordinal) AS needed_ords
-              FROM org_aliases
-             GROUP BY shared_block_ordinal
-        ), sb_slots AS (
-            SELECT sb.shared_block_ordinal, (e.ord - 1)::smallint AS shared_body_ordinal, e.body_text
-              FROM sb_blocks blk
+    for start_page, end_page in await _ordinary_ctid_ranges(conn, aliases_rel):
+        ctid_sql = _ctid_predicate("", start_page, end_page)
+        sql = f"""
+            WITH block_orgs AS (
+                SELECT shared_block_ordinal,
+                       array_agg(shared_body_ordinal) AS body_ords,
+                       array_agg(resource_id) AS res_ids
+                  FROM {aliases_rel}
+                 WHERE dataset_id = $1 AND resource_type = 'Organization' AND {ctid_sql}
+                 GROUP BY shared_block_ordinal
+            )
+            SELECT matched.resource_id, matched.body_text
+              FROM block_orgs bo
               JOIN {shared_rel} sb
-                ON sb.dataset_id = $1 AND sb.shared_block_ordinal = blk.shared_block_ordinal
-              CROSS JOIN LATERAL unnest(sb.bodies) WITH ORDINALITY AS e(body_text, ord)
-             WHERE e.body_text IS NOT NULL AND (e.ord - 1) = ANY(blk.needed_ords)
-        )
-        SELECT a.resource_id, s.body_text
-          FROM org_aliases a
-          JOIN sb_slots s
-            ON s.shared_block_ordinal = a.shared_block_ordinal
-           AND s.shared_body_ordinal = a.shared_body_ordinal
-    """
-    async with conn.transaction():
-        async for org_row in conn.cursor(sql, edition.dataset_id, prefetch=5000):
-            payload_by_field = fast_json_loads(org_row["body_text"])
-            org_name = clean_str(payload_by_field.get("name"))
-            if org_name and payload_by_field.get("tin_status") != "unavailable_from_uhc_source":
-                org_by_id[str(org_row["resource_id"])] = (
-                    org_name,
-                    payload_by_field.get("active"),
-                    payload_by_field.get("type_codes"),
-                )
+                ON sb.dataset_id = $1 AND sb.shared_block_ordinal = bo.shared_block_ordinal
+              CROSS JOIN LATERAL (
+                  SELECT u.resource_id, e.body_text
+                    FROM unnest(sb.bodies) WITH ORDINALITY AS e(body_text, ord)
+                    JOIN unnest(bo.body_ords, bo.res_ids) AS u(body_ord, resource_id)
+                      ON (e.ord - 1)::smallint = u.body_ord
+                   WHERE e.body_text IS NOT NULL
+              ) AS matched
+        """
+        async with conn.transaction():
+            async for org_row in conn.cursor(sql, edition.dataset_id, prefetch=5000):
+                payload_by_field = fast_json_loads(org_row["body_text"])
+                org_name = clean_str(payload_by_field.get("name"))
+                if org_name and payload_by_field.get("tin_status") != "unavailable_from_uhc_source":
+                    org_by_id[str(org_row["resource_id"])] = (
+                        org_name,
+                        payload_by_field.get("active"),
+                        payload_by_field.get("type_codes"),
+                    )
     return org_by_id
 
 
@@ -647,7 +667,7 @@ def _ingest_role_payload(
     observed_at = parse_fhir_observed_at(payload_by_field, scan_ctx.edition.published_at)
     for fact_type, fact_key, value_by_field in extract_role_facts(payload_by_field, org_by_id, scan_ctx.profile_as_of):
         _accumulate_fact(
-            scan_ctx.facts_by_key,
+            scan_ctx,
             _StagedFact(
                 npi, fact_type, fact_key, value_by_field, "PractitionerRole", resource_id, role_count, observed_at
             ),
@@ -662,45 +682,53 @@ async def _scan_compact_v2_roles(
 ) -> tuple[int, int]:
     aliases_rel = storage_relation(scan_ctx.edition.schema_name, compact_edition.OUTPUT_ALIASES)
     shared_rel = storage_relation(scan_ctx.edition.schema_name, compact_edition.SHARED_BODIES)
-    sql = f"""
-        WITH role_groups AS (
-            SELECT shared_block_ordinal, shared_body_ordinal,
-                   count(*)::integer AS role_count,
-                   min(resource_id COLLATE "C") AS rep_resource_id
-              FROM {aliases_rel}
-             WHERE dataset_id = $1 AND resource_type = 'PractitionerRole'
-             GROUP BY shared_block_ordinal, shared_body_ordinal
-        ), sb_blocks AS (
-            SELECT shared_block_ordinal, array_agg(shared_body_ordinal) AS needed_ords
-              FROM role_groups
-             GROUP BY shared_block_ordinal
-        )
-        SELECT rg.rep_resource_id, rg.role_count, e.body_text
-          FROM sb_blocks blk
-          JOIN {shared_rel} sb
-            ON sb.dataset_id = $1 AND sb.shared_block_ordinal = blk.shared_block_ordinal
-          CROSS JOIN LATERAL unnest(sb.bodies) WITH ORDINALITY AS e(body_text, ord)
-          JOIN role_groups rg
-            ON rg.shared_block_ordinal = blk.shared_block_ordinal
-           AND rg.shared_body_ordinal = (e.ord - 1)::smallint
-         WHERE e.body_text IS NOT NULL
-    """
     rows_seen = 0
     flushed_facts = 0
-    async with conn.transaction():
-        async for role_row in conn.cursor(sql, scan_ctx.edition.dataset_id, prefetch=5000):
-            role_count = int(role_row["role_count"] or 1)
-            rows_seen += role_count
-            _ingest_role_payload(
-                scan_ctx,
-                prac_npi_by_id,
-                org_by_id,
-                str(role_row["rep_resource_id"]),
-                role_count,
-                fast_json_loads(role_row["body_text"]),
+    for start_page, end_page in await _ordinary_ctid_ranges(conn, aliases_rel):
+        ctid_sql = _ctid_predicate("", start_page, end_page)
+        sql = f"""
+            WITH block_roles AS (
+                SELECT shared_block_ordinal,
+                       array_agg(shared_body_ordinal) AS body_ords,
+                       array_agg(role_count) AS role_counts,
+                       array_agg(rep_resource_id) AS rep_ids
+                  FROM (
+                      SELECT shared_block_ordinal,
+                             shared_body_ordinal,
+                             count(*)::integer AS role_count,
+                             min(resource_id COLLATE "C") AS rep_resource_id
+                        FROM {aliases_rel}
+                       WHERE dataset_id = $1 AND resource_type = 'PractitionerRole' AND {ctid_sql}
+                       GROUP BY shared_block_ordinal, shared_body_ordinal
+                  ) AS role_groups
+                 GROUP BY shared_block_ordinal
             )
-            if len(scan_ctx.facts_by_key) >= MAX_EDITION_FACT_CACHE:
-                flushed_facts += await _flush_edition_facts(conn, scan_ctx)
+            SELECT matched.rep_resource_id, matched.role_count, matched.body_text
+              FROM block_roles br
+              JOIN {shared_rel} sb
+                ON sb.dataset_id = $1 AND sb.shared_block_ordinal = br.shared_block_ordinal
+              CROSS JOIN LATERAL (
+                  SELECT u.rep_resource_id, u.role_count, e.body_text
+                    FROM unnest(sb.bodies) WITH ORDINALITY AS e(body_text, ord)
+                    JOIN unnest(br.body_ords, br.role_counts, br.rep_ids) AS u(body_ord, role_count, rep_resource_id)
+                      ON (e.ord - 1)::smallint = u.body_ord
+                   WHERE e.body_text IS NOT NULL
+              ) AS matched
+        """
+        async with conn.transaction():
+            async for role_row in conn.cursor(sql, scan_ctx.edition.dataset_id, prefetch=5000):
+                role_count = int(role_row["role_count"] or 1)
+                rows_seen += role_count
+                _ingest_role_payload(
+                    scan_ctx,
+                    prac_npi_by_id,
+                    org_by_id,
+                    str(role_row["rep_resource_id"]),
+                    role_count,
+                    fast_json_loads(role_row["body_text"]),
+                )
+                if len(scan_ctx.facts_by_key) >= MAX_EDITION_FACT_CACHE:
+                    flushed_facts += await _flush_edition_facts(conn, scan_ctx)
     return rows_seen, flushed_facts
 
 
@@ -766,15 +794,18 @@ async def _process_one_edition_on_conn(
     bucket_names: list[str],
 ) -> dict[str, int]:
     """Scan Practitioner, Organization, and PractitionerRole rows on one connection."""
-    scan_ctx = _EditionScanContext(edition, profile_as_of, schema, bucket_names, {})
-    await conn.execute("SET work_mem = '128MB'")
+    scan_ctx = _EditionScanContext(edition, profile_as_of, schema, bucket_names, {}, {})
+    await conn.execute("SET work_mem = '256MB'")
     prac_npi_by_id, prac_rows, flushed_prac = await _scan_edition_practitioners(conn, scan_ctx)
+    flushed_prac += await _flush_edition_facts(conn, scan_ctx)
+    scan_ctx.interned_value_json.clear()
     org_by_id = await _load_edition_organizations(conn, edition)
     role_scanner = _scan_compact_v2_roles if edition.is_compact_v2 else _scan_ordinary_roles
     role_rows, flushed_roles = await role_scanner(conn, scan_ctx, prac_npi_by_id, org_by_id)
     prac_npi_by_id.clear()
     org_by_id.clear()
     flushed_tail = await _flush_edition_facts(conn, scan_ctx)
+    scan_ctx.interned_value_json.clear()
     return {
         "practitioner_rows": prac_rows,
         "role_rows": role_rows,
@@ -833,7 +864,7 @@ def _staged_fact_tuple(staged_row: Any) -> tuple[str, str, dict[str, Any], int, 
         str(staged_row["fact_key"]),
         fast_json_loads(staged_row["value_json"]),
         int(staged_row["edition_idx"]),
-        str(staged_row["resource_type"]),
+        _CODE_TO_RESOURCE_TYPE[int(staged_row["resource_type"])],
         str(staged_row["resource_id"]),
         int(staged_row["evidence_count"]),
         staged_row["observed_at"],
@@ -875,12 +906,14 @@ async def _reduce_one_bucket_on_conns(
     """Aggregate one NPI-hash bucket using caller-provided read and write connections."""
     bucket_rel = _qual(spec.db_schema, bucket_table)
     sql = (
-        f"SELECT npi, fact_type, fact_key, value_json::text, edition_idx, "
+        f"SELECT npi, fact_type, fact_key, value_json, edition_idx, "
         f"resource_type, resource_id, evidence_count, observed_at "
-        f"FROM {bucket_rel} ORDER BY npi, fact_type, fact_key"
+        f'FROM {bucket_rel} ORDER BY npi, fact_type COLLATE "C", fact_key COLLATE "C"'
     )
-    await read_conn.execute("SET work_mem = '256MB'")
-    return await _stream_bucket_to_stage(read_conn, write_conn, sql, spec)
+    await read_conn.execute("SET work_mem = '512MB'")
+    written_rows = await _stream_bucket_to_stage(read_conn, write_conn, sql, spec)
+    await write_conn.execute(f"DROP TABLE IF EXISTS {bucket_rel}")
+    return written_rows
 
 
 async def _reduce_one_bucket(

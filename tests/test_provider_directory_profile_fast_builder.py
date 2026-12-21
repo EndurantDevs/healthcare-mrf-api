@@ -30,6 +30,7 @@ from process.provider_directory_profile_fast_extract import (
     assemble_npi_profile_row,
     extract_practitioner_facts,
     extract_role_facts,
+    fast_json_dumps,
     normalize_fhir_ref,
     parse_valid_npi,
 )
@@ -213,6 +214,46 @@ def test_assemble_npi_profile_row_merges_multi_alias_and_counts_evidence():
     assert len(ev_item["evidence"]) == 3
 
 
+def test_accumulate_fact_interns_serialized_values_and_preserves_tie_breaking():
+    """Verify interned JSON storage, exact distinct values, and chunk-invariant accumulation."""
+    edition = EditionMetadata(0, "ep-1", "ds-1", "ed_1", ("src-a",), (), None, True)
+    scan_ctx = fast_builder._EditionScanContext(edition, "2026-12-21", "mrf", [], {}, {})
+    earlier = datetime(2026, 12, 1, 0, 0, 0)
+    later = datetime(2026, 12, 20, 0, 0, 0)
+    shared_value_by_field = {"code": "newpt"}
+    assert json.loads(fast_json_dumps(shared_value_by_field)) == shared_value_by_field
+
+    fast_builder._accumulate_fact(
+        scan_ctx,
+        fast_builder._StagedFact(
+            VALID_NPI, "new_patient_acceptance", "k1", shared_value_by_field, "PractitionerRole", "r-2", 2, earlier
+        ),
+    )
+    fast_builder._accumulate_fact(
+        scan_ctx,
+        fast_builder._StagedFact(
+            VALID_NPI, "new_patient_acceptance", "k1", {"code": "newpt"}, "PractitionerRole", "r-1", 3, earlier
+        ),
+    )
+    fast_builder._accumulate_fact(
+        scan_ctx,
+        fast_builder._StagedFact(
+            VALID_NPI, "new_patient_acceptance", "k1", {"code": "newpt"}, "PractitionerRole", "r-9", 4, later
+        ),
+    )
+    fast_builder._accumulate_fact(
+        scan_ctx,
+        fast_builder._StagedFact(
+            1000000012, "new_patient_acceptance", "k1", {"code": "newpt"}, "PractitionerRole", "r-3", 1, earlier
+        ),
+    )
+    first_stored = scan_ctx.facts_by_key[(VALID_NPI, "new_patient_acceptance", "k1")]
+    second_stored = scan_ctx.facts_by_key[(1000000012, "new_patient_acceptance", "k1")]
+    assert first_stored[0] is second_stored[0]
+    assert first_stored[1:] == (1, "r-9", 9, later)
+    assert second_stored[1:] == (1, "r-3", 1, earlier)
+
+
 async def _seed_control_tables(conn: asyncpg.Connection, control_schema: str, ids_by_name: dict[str, str]) -> None:
     await conn.execute(f"CREATE SCHEMA IF NOT EXISTS {named_edition.POINTER_SCHEMA}")
     await conn.execute(
@@ -373,7 +414,15 @@ async def _seed_compact_v2_edition(conn: asyncpg.Connection, ids_by_name: dict[s
     )
     bodies = [
         json.dumps({"npi": str(VALID_NPI), "active": True, "communication_codes": [{"display": "Castilian"}]}),
-        json.dumps({"active": True, "practitioner_ref": "Practitioner/v2-prac-1", "accepting_medicaid": True}),
+        json.dumps(
+            {
+                "active": True,
+                "practitioner_ref": "Practitioner/v2-prac-1",
+                "organization_ref": "Organization/v2-org-1",
+                "accepting_medicaid": True,
+            }
+        ),
+        json.dumps({"name": "Compact V2 Medical Group", "active": True, "type_codes": [{"code": "prov"}]}),
     ]
     await conn.execute(
         f'INSERT INTO "{v2_schema}".{compact_edition.SHARED_BODIES} VALUES ($1, 0, $2::text[])',
@@ -384,6 +433,8 @@ async def _seed_compact_v2_edition(conn: asyncpg.Connection, ids_by_name: dict[s
         f"""
         INSERT INTO "{v2_schema}".{compact_edition.OUTPUT_ALIASES} VALUES
         ($1, 'Practitioner', 'v2-prac-1', $2, 0, 0),
+        ($1, 'Practitioner', 'v2-prac-2', $2, 0, 0),
+        ($1, 'Organization', 'v2-org-1', NULL, 0, 2),
         ($1, 'PractitionerRole', 'v2-role-1', NULL, 0, 1),
         ($1, 'PractitionerRole', 'v2-role-2', NULL, 0, 1)
         """,
@@ -398,6 +449,7 @@ async def _assert_rebuilt_profile_and_api_query(
     control_schema: str,
     first_metrics: dict,
 ) -> None:
+    """Assert rebuilt profile metadata, composed facts, and serving query output."""
     serving_row = await conn.fetchrow(
         f'SELECT * FROM "{control_schema}".provider_directory_profile_serving_generation WHERE singleton_key = $1',
         "global",
@@ -421,7 +473,8 @@ async def _assert_rebuilt_profile_and_api_query(
         "Spanish (es)",
     ]
     assert composed["categories"]["telehealth"]["items"][0]["display"] == "Telehealth: Yes"
-    assert composed["categories"]["organizations"]["items"][0]["display"] == "Example Clinic"
+    org_names = sorted(org_item["display"] for org_item in composed["categories"]["organizations"]["items"])
+    assert org_names == ["Compact V2 Medical Group", "Example Clinic"]
     assert prof_by_field["facts"]["accepting_medicaid"]["items"][0]["evidence_count"] == 2
 
     api_sql = npi_endpoint.PROVIDER_DIRECTORY_PROFILE_SERVING_QUERY_TEMPLATE.format(
@@ -431,21 +484,13 @@ async def _assert_rebuilt_profile_and_api_query(
         serving_targets_select="targets_json",
         canonical_targets_sql=PROFILE_CANONICAL_TARGETS_SQL,
     )
+    query_params_by_name = {
+        "npis": [VALID_NPI],
+        "profile_table_ref": f"{control_schema}.provider_directory_profile",
+        "evidence_table_ref": f"{control_schema}.provider_directory_profile_evidence",
+    }
     async with sessions() as session:
-        api_rows = (
-            (
-                await session.execute(
-                    sa_text(api_sql),
-                    {
-                        "npis": [VALID_NPI],
-                        "profile_table_ref": f"{control_schema}.provider_directory_profile",
-                        "evidence_table_ref": f"{control_schema}.provider_directory_profile_evidence",
-                    },
-                )
-            )
-            .mappings()
-            .all()
-        )
+        api_rows = (await session.execute(sa_text(api_sql), query_params_by_name)).mappings().all()
     assert len(api_rows) == 1
     assert api_rows[0]["serving_generation_key"] == "global"
     assert api_rows[0]["generation_id"] == first_metrics["generation_id"]
@@ -541,10 +586,19 @@ async def test_fast_profile_rebuild_postgres_ordinary_and_compact_v2(monkeypatch
                 first_metrics["editions_processed"],
                 first_metrics["profile_rows"],
                 first_metrics["language_rows"],
+                first_metrics["strategy_version"],
             ) == (
                 2,
                 1,
                 1,
+                fast_builder.PROFILE_FAST_STRATEGY_VERSION,
+            )
+            assert (
+                await conn.fetchval(
+                    "SELECT count(*) FROM pg_tables WHERE schemaname = $1 AND tablename LIKE 'pd_prof_bkt_%'",
+                    control_schema,
+                )
+                == 0
             )
             await _assert_rebuilt_profile_and_api_query(conn, sessions, control_schema, first_metrics)
             await _assert_second_rebuild_advances_generation(conn, control_schema, db_dsn, suffix)

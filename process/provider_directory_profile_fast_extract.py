@@ -134,6 +134,16 @@ def fast_json_loads(raw_text: str | bytes) -> Any:
         return json.loads(raw_text)
 
 
+def fast_json_dumps(json_value: Any) -> str:
+    """Serialize a JSON value without key sorting using meteorjson when available."""
+    if orjson is None:
+        return json.dumps(json_value, default=str, separators=(",", ":"))
+    try:
+        return orjson.dumps(json_value, default=str).decode("utf-8")
+    except TypeError, ValueError:
+        return json.dumps(json_value, default=str, separators=(",", ":"))
+
+
 def compact_json(json_value: Any) -> str:
     """Serialize a JSON value deterministically without whitespace."""
     if orjson is None:
@@ -660,8 +670,8 @@ def assemble_npi_profile_row(
     }
     return (
         npi,
-        json.dumps({**envelope_by_field, "facts": profile_facts_by_type}, separators=(",", ":")),
-        json.dumps({**envelope_by_field, "facts": evidence_facts_by_type}, separators=(",", ":")),
+        fast_json_dumps({**envelope_by_field, "facts": profile_facts_by_type}),
+        fast_json_dumps({**envelope_by_field, "facts": evidence_facts_by_type}),
         sorted_source_ids,
         sorted_endpoint_ids,
         sorted_dataset_ids,
