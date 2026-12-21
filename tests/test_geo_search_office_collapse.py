@@ -785,3 +785,112 @@ async def test_ngs_office_collapse_isolates_networks():
     finally:
         await engine.dispose()
         await _drop_test_db(admin_conn, db_name)
+
+
+def _geo_office_hydration_fixture() -> tuple[
+    str,
+    str,
+    str,
+    geo_office.EligibleOfficeSibling,
+    geo_office.EligibleOfficeSibling,
+    geo_office.OfficeSiblingResolution,
+]:
+    ak_winner = _uuid(101)
+    ak_bare = _uuid(102)
+    ak_single = _uuid(103)
+    best_collapsed = geo_office.EligibleOfficeSibling(
+        npi=1001,
+        office_key=ak_winner,
+        address_key=ak_winner,
+        location_key="loc-suite",
+        row_type="practice",
+        distance_meters=12.0,
+        effective_score=100,
+        calibrated_score=100,
+    )
+    best_single = geo_office.EligibleOfficeSibling(
+        npi=1002,
+        office_key=ak_single,
+        address_key=ak_single,
+        location_key="loc-single",
+        row_type="practice",
+        distance_meters=20.0,
+        effective_score=95,
+        calibrated_score=95,
+    )
+    resolution = geo_office.OfficeSiblingResolution(
+        best_by_office={(1001, ak_winner): best_collapsed, (1002, ak_single): best_single},
+        eligible_aks_by_office={(1001, ak_winner): (ak_winner, ak_bare), (1002, ak_single): (ak_single,)},
+        eligible_lks_by_office={(1001, ak_winner): ("loc-suite", "loc-bare"), (1002, ak_single): ("loc-single",)},
+        eligible_lks_by_office_ak={
+            (1001, ak_winner): ("loc-suite",),
+            (1001, ak_bare): ("loc-bare",),
+            (1002, ak_single): ("loc-single",),
+        },
+    )
+    return ak_winner, ak_bare, ak_single, best_collapsed, best_single, resolution
+
+
+def test_office_hydration_exposes_merged_keys_and_max_counts():
+    """Expose merged_address_keys on collapsed office.v1 geo rows and retain highest sibling counts."""
+    ak_winner, ak_bare, ak_single, best_collapsed, best_single, resolution = _geo_office_hydration_fixture()
+    collapsed_by_field = {
+        "npi": 1001,
+        "address_key": ak_winner,
+        "source_count": 1,
+        "independent_source_count": 1,
+        "multi_source_confirmed": False,
+        "address_sources": ["payer_fhir"],
+    }
+    singleton_by_field = {
+        "npi": 1002,
+        "address_key": ak_single,
+        "source_count": 2,
+        "independent_source_count": 2,
+        "multi_source_confirmed": True,
+    }
+    bare_sibling_by_field = {
+        "npi": 1001,
+        "address_key": ak_bare,
+        "source_count": 5,
+        "independent_source_count": 5,
+        "multi_source_confirmed": True,
+        "address_sources": ["nppes", "pecos", "payer_fhir"],
+    }
+    plan = geo_office._apply_page_office_hydration(
+        [
+            (collapsed_by_field, (1001, ak_winner), best_collapsed, "loc-suite"),
+            (singleton_by_field, (1002, ak_single), best_single, "loc-single"),
+        ],
+        resolution,
+        {(1001, "loc-bare"): bare_sibling_by_field},
+        address_table_sql="mrf.entity_address_unified",
+        populate_row=lambda *args: None,
+        is_managed_scope=False,
+        is_unmanaged_full=True,
+    )
+    assert plan.merged_keys_by_office == {}
+    assert collapsed_by_field["merged_address_keys"] == [ak_winner, ak_bare]
+    assert (
+        collapsed_by_field["source_count"],
+        collapsed_by_field["independent_source_count"],
+        collapsed_by_field["multi_source_confirmed"],
+    ) == (5, 5, True)
+    assert "merged_address_keys" not in singleton_by_field
+
+
+def test_managed_office_hydration_exposes_merged_keys():
+    """Attach merged_address_keys alongside managed office rollup bounds."""
+    ak_winner, ak_bare, _ak_single, best_collapsed, _best_single, resolution = _geo_office_hydration_fixture()
+    managed_by_field = {"npi": 1001, "address_key": ak_winner}
+    managed_plan = geo_office._apply_page_office_hydration(
+        [(managed_by_field, (1001, ak_winner), best_collapsed, "loc-suite")],
+        resolution,
+        {},
+        address_table_sql="mrf.entity_address_unified",
+        populate_row=lambda *args: None,
+        is_managed_scope=True,
+        is_unmanaged_full=False,
+    )
+    assert managed_by_field["merged_address_keys"] == [ak_winner, ak_bare]
+    assert managed_plan.merged_keys_by_office == {(1001, ak_winner): (ak_winner, ak_bare)}

@@ -15,6 +15,8 @@ from api.network_address_scope import current_network_address_scope
 from api.npi_address_alias_hydration import (
     _FAX_TUPLE_FIELDS,
     _PHONE_TUPLE_FIELDS,
+    PUBLIC_MERGED_ADDRESS_KEYS_FIELD,
+    _merge_collapsed_source_counts,
     _merge_contact_tuple,
     _merge_unique_list_values,
     bind_merged_office_location_keys,
@@ -521,6 +523,7 @@ def _merge_unmanaged_sibling_associations(target_by_field: dict[str, Any], sibli
                 target_by_field[field_name] = union_values
     _merge_contact_tuple(target_by_field, sibling_row, _PHONE_TUPLE_FIELDS)
     _merge_contact_tuple(target_by_field, sibling_row, _FAX_TUPLE_FIELDS)
+    _merge_collapsed_source_counts(target_by_field, sibling_row)
 
 
 async def _fetch_hydrated_address_rows(
@@ -705,11 +708,15 @@ def _apply_page_office_hydration(
             for sib_lk in resolution.eligible_lks_by_office.get(office_id, ()):
                 if sib_lk != displayed_lk and (sib_row := hydrated_by_key.get((office_id[0], sib_lk))):
                     _merge_unmanaged_sibling_associations(provider_row, sib_row)
+        final_shown_ak = fast_canonical_uuid(provider_row.get("address_key")) or best.address_key
+        eligible_aks = resolution.eligible_aks_by_office.get(office_id, ())
+        other_aks = [ak for ak in eligible_aks if ak != final_shown_ak]
+        if final_shown_ak and other_aks:
+            provider_row[PUBLIC_MERGED_ADDRESS_KEYS_FIELD] = [final_shown_ak, *other_aks]
+        else:
+            provider_row.pop(PUBLIC_MERGED_ADDRESS_KEYS_FIELD, None)
         if is_managed_scope:
-            final_shown_ak = fast_canonical_uuid(provider_row.get("address_key")) or best.address_key
-            eligible_aks = resolution.eligible_aks_by_office.get(office_id, ())
-            other_aks = [ak for ak in eligible_aks if ak != final_shown_ak]
-            if other_aks:
+            if final_shown_ak and other_aks:
                 merged_keys_by_office[(office_id[0], final_shown_ak)] = (final_shown_ak, *other_aks)
             for member_ak in (final_shown_ak, *other_aks):
                 if allowed := resolution.eligible_lks_by_office_ak.get((office_id[0], member_ak)):

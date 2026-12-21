@@ -26,6 +26,7 @@ from api.npi_address_alias_hydration import (
     DEDUPED_LINE_VARIANTS_FIELD,
     MERGED_ADDRESS_KEYS_FIELD,
     PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY,
+    PUBLIC_MERGED_ADDRESS_KEYS_FIELD,
     CollapsedAliasHydrationError,
     _is_alias_row_compatible,
     _is_hydrated_key_compatible,
@@ -33,6 +34,7 @@ from api.npi_address_alias_hydration import (
     _merge_alias_hydrated_evidence,
     _merge_unique_list_values,
     _preserve_collapsed_counts,
+    attach_public_merged_address_keys,
     merge_collapsed_alias_hydrations,
     record_deduped_line_variants,
     verify_list_hydrated_rows,
@@ -1038,6 +1040,7 @@ _ROOT_WINNER_SYNC_FIELDS = (
     "confidence_score",
     "confidence_tier",
     PUBLIC_ADDRESS_SITE_KEY,
+    PUBLIC_MERGED_ADDRESS_KEYS_FIELD,
     PUBLIC_ADDRESS_SCORE_KEY,
     PUBLIC_ADDRESS_SCORE_TIER_KEY,
 )
@@ -1161,6 +1164,7 @@ def _strip_public_address_debug_fields(
     include_evidence: bool,
 ) -> None:
     """Remove internal and opt-in debug columns according to the request's include flags."""
+    attach_public_merged_address_keys(address, address)
     for key in excluded_columns:
         address.pop(key, None)
     address.pop("_base_row_identities", None)
