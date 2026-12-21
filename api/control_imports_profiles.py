@@ -16,6 +16,8 @@ PROFILE_SOURCES: dict[str, dict[str, str]] = {
     "new-york-nypp-profile": {"source_key": "new-york-nypp", "display_name": "New York Physician Profile"},
     "illinois-idfpr-profile": {"source_key": "illinois-idfpr", "display_name": "Illinois IDFPR"},
     "texas-tmb-profile": {"source_key": "texas-tmb", "display_name": "Texas Medical Board"},
+    "washington-doh-profile": {"source_key": "washington-doh", "display_name": "Washington DOH"},
+    "connecticut-dcp-profile": {"source_key": "connecticut-dcp", "display_name": "Connecticut DPH/DCP"},
 }
 
 STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
@@ -75,6 +77,20 @@ STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "target_module": "process.texas_profile",
         "target_function": "import_profiles",
     },
+    "washington-doh-profile": {
+        "queue": "arq:WashingtonDOHProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.washington_profile",
+        "target_function": "import_profiles",
+    },
+    "connecticut-dcp-profile": {
+        "queue": "arq:ConnecticutDCPProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.connecticut_profile",
+        "target_function": "import_profiles",
+    },
 }
 
 STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
@@ -86,6 +102,8 @@ STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
         "kentucky-kbml-profile",
         "illinois-idfpr-profile",
         "texas-tmb-profile",
+        "washington-doh-profile",
+        "connecticut-dcp-profile",
     }
 )
 

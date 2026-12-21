@@ -389,6 +389,44 @@ def test_texas_binding_rejects_suffix_conflict_and_ambiguous_npis():
     assert ambiguous_rec["matched_npi"] is None
 
 
+def test_texas_binding_ignores_cross_board_non_physician_license_collisions():
+    """Verify unrelated non-physician boards sharing a license number do not block physician binding."""
+    evidence = _roster_evidence()
+    md_record = parse_texas_roster([_tx_row(license_number="48893")], evidence=evidence)[0]
+    physician_candidate = _tx_candidate(license_number="48893")
+    pharmacist_candidate = _tx_candidate(
+        npi=SYNTHETIC_PIT_NPI,
+        joined_npi=SYNTHETIC_PIT_NPI,
+        license_number="48893",
+        first_name="Jordan",
+        middle_name="",
+        last_name="Unrelated",
+        suffix="",
+        taxonomy="183500000X",
+        joined_taxonomy_code="183500000X",
+        taxonomy_grouping="Pharmacy Service Providers",
+    )
+    matched_rec, _ = bind_texas_provider(
+        md_record,
+        candidates=[pharmacist_candidate, physician_candidate],
+        snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA,
+        roster_evidence=evidence,
+        row_number=1,
+    )
+    assert matched_rec["match_status"] == "deterministic"
+    assert matched_rec["matched_npi"] == SYNTHETIC_NPI
+
+    only_pharmacist_rec, _ = bind_texas_provider(
+        md_record,
+        candidates=[pharmacist_candidate],
+        snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA,
+        roster_evidence=evidence,
+        row_number=2,
+    )
+    assert only_pharmacist_rec["match_status"] == "unmatched"
+    assert only_pharmacist_rec["matched_npi"] is None
+
+
 def test_texas_control_worker_archive_and_cli_registration():
     """Verify control-plane, worker-spec, lifecycle, archive, serving, and CLI wiring."""
     assert "texas-tmb-profile" in control_imports._PROFILE_SOURCES

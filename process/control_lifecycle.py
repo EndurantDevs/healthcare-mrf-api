@@ -56,6 +56,8 @@ _SOURCE_PROFILE_IMPORTERS_BY_MODULE = {
     "process.new_york_profile": "new-york-nypp-profile",
     "process.illinois_profile": "illinois-idfpr-profile",
     "process.texas_profile": "texas-tmb-profile",
+    "process.washington_profile": "washington-doh-profile",
+    "process.connecticut_profile": "connecticut-dcp-profile",
     "process.florida_mqa_profile": "florida-mqa-profile",
 }
 _HANDOFF_MODULES = {
