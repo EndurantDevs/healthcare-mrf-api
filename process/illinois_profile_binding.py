@@ -174,6 +174,60 @@ def _rebind_education_facts(
     return rebound_facts
 
 
+def _attach_education_tab(
+    source_record_by_field: dict[str, Any],
+    facts: list[dict[str, Any]],
+    roster_index: Mapping[str, Any],
+    tab_capture: tuple[str, Mapping[str, Any]],
+) -> None:
+    edu_html, edu_evidence = tab_capture
+    try:
+        edu_rec, edu_facts = parse_education_tab(edu_html, evidence=edu_evidence)
+    except ValueError as exc:
+        source_record_by_field["match_evidence"]["tab_bridges"]["tab3"] = {
+            "status": "parse_error",
+            "license_number": None,
+            "reason": str(exc),
+        }
+        return
+    bridge3 = match_profile_indexed(edu_rec["normalized_payload"]["profile_identity"], roster_index)
+    source_record_by_field["match_evidence"]["tab_bridges"]["tab3"] = {
+        "status": bridge3["status"],
+        "license_number": bridge3["license_number"],
+    }
+    if bridge3["status"] == "matched" and bridge3["license_number"] == source_record_by_field["license_number"]:
+        source_record_by_field["raw_payload"]["tabs"]["tab3"] = edu_rec["raw_payload"]["profile"]
+        facts.extend(_rebind_education_facts(source_record_by_field, edu_facts))
+
+
+def _attach_detail_tab(
+    source_record_by_field: dict[str, Any],
+    facts: list[dict[str, Any]],
+    roster_index: Mapping[str, Any],
+    tab_key: str,
+    tab_capture: tuple[str, Mapping[str, Any]],
+) -> None:
+    parser_fn = parse_practice_tab if tab_key == "tab1" else parse_certification_tab
+    tab_html, tab_evidence = tab_capture
+    try:
+        parsed_tab, tab_facts = parser_fn(tab_html, source_record=source_record_by_field, evidence=tab_evidence)
+    except ValueError as exc:
+        source_record_by_field["match_evidence"]["tab_bridges"][tab_key] = {
+            "status": "parse_error",
+            "license_number": None,
+            "reason": str(exc),
+        }
+        return
+    bridge = match_profile_indexed(parsed_tab["identity"], roster_index)
+    source_record_by_field["match_evidence"]["tab_bridges"][tab_key] = {
+        "status": bridge["status"],
+        "license_number": bridge["license_number"],
+    }
+    if bridge["status"] == "matched" and bridge["license_number"] == source_record_by_field["license_number"]:
+        source_record_by_field["raw_payload"]["tabs"][tab_key] = parsed_tab
+        facts.extend(tab_facts)
+
+
 def _attach_tab_captures(
     source_record_by_field: dict[str, Any],
     facts: list[dict[str, Any]],
@@ -182,30 +236,12 @@ def _attach_tab_captures(
     roster_index: Mapping[str, Any],
     tab_captures: Mapping[str, tuple[str, Mapping[str, Any]]],
 ) -> None:
+    del license_number
     if "tab3" in tab_captures:
-        edu_html, edu_evidence = tab_captures["tab3"]
-        edu_rec, edu_facts = parse_education_tab(edu_html, evidence=edu_evidence)
-        bridge3 = match_profile_indexed(edu_rec["normalized_payload"]["profile_identity"], roster_index)
-        source_record_by_field["match_evidence"]["tab_bridges"]["tab3"] = {
-            "status": bridge3["status"],
-            "license_number": bridge3["license_number"],
-        }
-        if bridge3["status"] == "matched" and bridge3["license_number"] == license_number:
-            source_record_by_field["raw_payload"]["tabs"]["tab3"] = edu_rec["raw_payload"]["profile"]
-            facts.extend(_rebind_education_facts(source_record_by_field, edu_facts))
-    for tab_key, parser_fn in (("tab1", parse_practice_tab), ("tab4", parse_certification_tab)):
-        if tab_key not in tab_captures:
-            continue
-        tab_html, tab_evidence = tab_captures[tab_key]
-        parsed_tab, tab_facts = parser_fn(tab_html, source_record=source_record_by_field, evidence=tab_evidence)
-        bridge = match_profile_indexed(parsed_tab["identity"], roster_index)
-        source_record_by_field["match_evidence"]["tab_bridges"][tab_key] = {
-            "status": bridge["status"],
-            "license_number": bridge["license_number"],
-        }
-        if bridge["status"] == "matched" and bridge["license_number"] == license_number:
-            source_record_by_field["raw_payload"]["tabs"][tab_key] = parsed_tab
-            facts.extend(tab_facts)
+        _attach_education_tab(source_record_by_field, facts, roster_index, tab_captures["tab3"])
+    for tab_key in ("tab1", "tab4"):
+        if tab_key in tab_captures:
+            _attach_detail_tab(source_record_by_field, facts, roster_index, tab_key, tab_captures[tab_key])
 
 
 def bind_illinois_provider(
