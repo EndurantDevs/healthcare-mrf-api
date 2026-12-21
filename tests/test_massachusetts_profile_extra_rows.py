@@ -16,12 +16,12 @@ def test_privileges_and_languages_filter_placeholders_and_normalize_tokens():
     profile_by_field = {
         **PORTFOLIO,
         "hospitalAffiliations": (
-            "Not Reported, Example General Hospital, Private Office, "
+            "Not Reported, Example General Hospital, Private Office, Retired from active practice, "
             "Example General Hospital, Out of State Hospital, Bay Medical Center"
         ),
         "availableTranslationServices": (
-            "Translation service offered through hospital, Trans. Service, Spanish, "
-            "Chinese - Mandarin, Cape Verdian, Haitian, Creole, Sign Language, Upon Request"
+            "Translation service offered through hospital, Trans. Service, No, English Only, sPANISH, "
+            "Chinese - Mandarin, Cape Verdian, Haitian, Creole, ASL, Sign Language, Upon Request"
         ),
     }
     source_record, parsed_facts = parse(copy.deepcopy(profile_by_field), categories=rows.PROFILE_CATEGORIES)
