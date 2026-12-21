@@ -32,6 +32,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 
 from api import control_failed_worker_arq as failed_worker_arq
+from api import control_overlay_admission as overlay_admission
 from api import plan_pricing_build_admission as factor_admission
 from api import provider_directory_cms_registry_stop as cms_registry_stop
 from api.care_compare_serving import CMS_STAR_RATINGS_CONTROL_ADAPTER
@@ -2725,12 +2726,14 @@ _PROVIDER_DIRECTORY_ADMISSION_LOCK_KEY = "import-run-admission:provider-director
 _HOSPITAL_PRICE_ADMISSION_LOCK_KEY = "import-run-admission:hospital-prices"
 _MAX_PER_HOSPITAL_ADMISSION_LOCKS = 64
 _NPI_ADMISSION_LOCK_KEY = "import-run-admission:npi"
-_PROVIDER_DIRECTORY_ACQUISITION = "acquisition"
-_PROVIDER_DIRECTORY_SCOPED_ARTIFACT = "scoped_artifact"
-_PROVIDER_DIRECTORY_SCOPED_RELATION_ARTIFACT = "scoped_relation_artifact"
-_PROVIDER_DIRECTORY_SCOPED_SEED = "scoped_seed"
-_PROVIDER_DIRECTORY_GLOBAL_PROFILE = "global_profile"
-_PROVIDER_DIRECTORY_EXCLUSIVE = "exclusive"
+_ENTITY_ADDRESS_IMPORTER = overlay_admission.ENTITY_ADDRESS_IMPORTER
+_OVERLAY_BLOCKER_STALE_AFTER = overlay_admission.OVERLAY_BLOCKER_STALE_AFTER
+_PROVIDER_DIRECTORY_ACQUISITION = overlay_admission.PROVIDER_DIRECTORY_ACQUISITION
+_PROVIDER_DIRECTORY_SCOPED_ARTIFACT = overlay_admission.PROVIDER_DIRECTORY_SCOPED_ARTIFACT
+_PROVIDER_DIRECTORY_SCOPED_RELATION_ARTIFACT = overlay_admission.PROVIDER_DIRECTORY_SCOPED_RELATION_ARTIFACT
+_PROVIDER_DIRECTORY_SCOPED_SEED = overlay_admission.PROVIDER_DIRECTORY_SCOPED_SEED
+_PROVIDER_DIRECTORY_GLOBAL_PROFILE = overlay_admission.PROVIDER_DIRECTORY_GLOBAL_PROFILE
+_PROVIDER_DIRECTORY_EXCLUSIVE = overlay_admission.PROVIDER_DIRECTORY_EXCLUSIVE
 _PROVIDER_DIRECTORY_RELATION_ARTIFACT_TARGETS = frozenset(
     {
         "dataset_network_plan",
@@ -3039,75 +3042,8 @@ def _reject_control_current_version_census(
         raise ValueError("provider_directory_current_version_census_control_api_disabled")
 
 
-def _classified_provider_directory_runs(
-    active_runs: list[dict[str, Any]],
-) -> tuple[
-    dict[str, Any] | None,
-    list[
-        tuple[
-            dict[str, Any],
-            tuple[str, frozenset[str], str | None],
-        ]
-    ],
-]:
-    classified_runs = []
-    for active_run in active_runs:
-        active_params = active_run.get("params")
-        if not isinstance(active_params, dict):
-            return active_run, []
-        active_metrics = active_run.get("metrics")
-        if not isinstance(active_metrics, dict):
-            active_metrics = None
-        operation = _provider_directory_operation(
-            active_params,
-            active_metrics,
-        )
-        if operation[0] == _PROVIDER_DIRECTORY_EXCLUSIVE:
-            return active_run, []
-        classified_runs.append((active_run, operation))
-    return None, classified_runs
-
-
-def _has_provider_directory_operation_conflict(
-    requested_operation: tuple[str, frozenset[str], str | None],
-    active_operation: tuple[str, frozenset[str], str | None],
-) -> bool:
-    requested_kind, requested_source_ids, requested_endpoint = requested_operation
-    active_kind, active_source_ids, active_endpoint = active_operation
-    if requested_endpoint is not None and requested_endpoint == active_endpoint:
-        return True
-    scoped_artifact_kinds = {
-        _PROVIDER_DIRECTORY_SCOPED_ARTIFACT,
-        _PROVIDER_DIRECTORY_SCOPED_RELATION_ARTIFACT,
-    }
-    profile_conflict_kinds = {
-        _PROVIDER_DIRECTORY_GLOBAL_PROFILE,
-        *scoped_artifact_kinds,
-        _PROVIDER_DIRECTORY_SCOPED_SEED,
-    }
-    if "profile_rebuild" in (requested_kind, active_kind):
-        return {requested_kind, active_kind} <= {"profile_rebuild", _PROVIDER_DIRECTORY_GLOBAL_PROFILE}
-    if requested_kind == _PROVIDER_DIRECTORY_GLOBAL_PROFILE:
-        return active_kind in profile_conflict_kinds
-    if active_kind == _PROVIDER_DIRECTORY_GLOBAL_PROFILE:
-        return requested_kind in {
-            *scoped_artifact_kinds,
-            _PROVIDER_DIRECTORY_SCOPED_SEED,
-        }
-    if requested_kind == _PROVIDER_DIRECTORY_SCOPED_RELATION_ARTIFACT:
-        return active_kind == _PROVIDER_DIRECTORY_SCOPED_ARTIFACT or not requested_source_ids.isdisjoint(
-            active_source_ids
-        )
-    if requested_kind == _PROVIDER_DIRECTORY_SCOPED_ARTIFACT:
-        return active_kind in scoped_artifact_kinds or not requested_source_ids.isdisjoint(active_source_ids)
-    if requested_kind == _PROVIDER_DIRECTORY_SCOPED_SEED:
-        return not requested_source_ids.isdisjoint(active_source_ids)
-    if active_kind in {
-        *scoped_artifact_kinds,
-        _PROVIDER_DIRECTORY_SCOPED_SEED,
-    }:
-        return not requested_source_ids.isdisjoint(active_source_ids)
-    return not requested_source_ids.isdisjoint(active_source_ids) or requested_endpoint == active_endpoint
+_has_provider_directory_operation_conflict = overlay_admission.has_provider_directory_operation_conflict
+_provider_directory_max_active = overlay_admission.provider_directory_max_active
 
 
 def _provider_directory_blocking_run(
@@ -3115,46 +3051,24 @@ def _provider_directory_blocking_run(
     active_runs: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Return the first active run that conflicts with the requested operation."""
-    if not active_runs:
-        return None
-    requested_kind, requested_source_ids, requested_endpoint = _provider_directory_operation(params)
-    if requested_kind == _PROVIDER_DIRECTORY_EXCLUSIVE:
-        return active_runs[0]
-    blocking_run, classified_active_runs = _classified_provider_directory_runs(active_runs)
-    if blocking_run is not None:
-        return blocking_run
-    active_acquisitions = [
-        (active_run, operation)
-        for active_run, operation in classified_active_runs
-        if operation[0] == _PROVIDER_DIRECTORY_ACQUISITION
-    ]
-    if (
-        requested_kind == _PROVIDER_DIRECTORY_ACQUISITION
-        and len(active_acquisitions) >= _provider_directory_max_active()
-    ):
-        return active_acquisitions[0][0]
-
-    requested_operation = (
-        requested_kind,
-        requested_source_ids,
-        requested_endpoint,
+    return overlay_admission.provider_directory_blocking_run(
+        params,
+        active_runs,
+        classify_operation=_provider_directory_operation,
+        max_active=_provider_directory_max_active,
     )
-    for active_run, active_operation in classified_active_runs:
-        if _has_provider_directory_operation_conflict(
-            requested_operation,
-            active_operation,
-        ):
-            return active_run
-    return None
 
 
-def _provider_directory_max_active() -> int:
-    raw_limit = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_MAX_ACTIVE", "").strip()
-    try:
-        configured_limit = int(raw_limit) if raw_limit else None
-    except ValueError:
-        configured_limit = None
-    return configured_limit if configured_limit is not None and configured_limit > 0 else 2
+def _can_replace_address_overlay(params: Any) -> bool:
+    return overlay_admission.can_replace_address_overlay(params, _provider_directory_operation)
+
+
+def _first_live_run(active_runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return overlay_admission.first_live_run(
+        active_runs,
+        oldest_heartbeat=utc_now() - _OVERLAY_BLOCKER_STALE_AFTER,
+        parse_timestamp=_required_reconciliation_timestamp,
+    )
 
 
 def _is_parallel_active_importer_run_allowed(
@@ -3276,10 +3190,24 @@ async def _admit_provider_directory_run(import_row: dict[str, Any]) -> dict[str,
         await _require_provider_directory_retained_reset_policy(connection, import_row)
         active_runs = await _active_importer_runs(connection, "provider-directory-fhir")
         blocking_run = _provider_directory_blocking_run(import_row["params"], active_runs)
+        if blocking_run is None and _can_replace_address_overlay(import_row["params"]):
+            blocking_run = _first_live_run(await _active_importer_runs(connection, _ENTITY_ADDRESS_IMPORTER))
         if blocking_run:
             return blocking_run
         await connection.status(insert(ImportRun).values(**import_row))
     return None
+
+
+async def _admit_entity_address_run(import_row: dict[str, Any]) -> dict[str, Any] | None:
+    return await overlay_admission.admit_entity_address_run(
+        import_row,
+        database=db,
+        lock_key=_PROVIDER_DIRECTORY_ADMISSION_LOCK_KEY,
+        active_importer_runs=_active_importer_runs,
+        classify_operation=_provider_directory_operation,
+        oldest_heartbeat=utc_now() - _OVERLAY_BLOCKER_STALE_AFTER,
+        parse_timestamp=_required_reconciliation_timestamp,
+    )
 
 
 async def _admit_hospital_price_run(
@@ -3513,6 +3441,8 @@ async def _admit_import_row(
     pricing_admission.require_pricing_admission(import_run_values_by_name)
     if importer == "plan-pricing-projection":
         return await factor_admission.admit_projection_build(import_run_values_by_name, ACTIVE_STATUSES)
+    if importer == _ENTITY_ADDRESS_IMPORTER:
+        return await _admit_entity_address_run(import_run_values_by_name)
     await db.execute(insert(ImportRun).values(**import_run_values_by_name))
     return None
 
