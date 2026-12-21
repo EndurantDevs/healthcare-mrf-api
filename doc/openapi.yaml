@@ -5277,8 +5277,11 @@ paths:
           description: |
             Select the address response shape. The default flat mode preserves
             address_list and collapses proven equivalent same-site variants and
-            unambiguous 1:1 bare/floor rows while unioning network memberships
-            and preserving calibrated scores (address_total reflects the
+            unambiguous 1:1 bare/floor rows while unioning network memberships,
+            preserving calibrated scores and the highest stored source counts
+            across collapsed members, and exposing merged_address_keys on
+            collapsed rows so callers can match network-scoped or geo address
+            keys back to the collapsed office (address_total reflects the
             collapsed list; address_key and address_site_key selectors remain
             uncollapsed so folded members stay reachable). Premise mode groups
             only by exact stored premise keys, preserves unit-level members,
@@ -20446,6 +20449,18 @@ components:
           format: uuid
           nullable: true
           description: Canonical address-site key for matching rows at the same premise/building.
+        merged_address_keys:
+          type: array
+          minItems: 2
+          uniqueItems: true
+          description: |
+            Present only on collapsed flat rows representing two or more
+            canonical address keys at the same site. Starts with the displayed
+            address_key followed by all absorbed member address keys, enabling
+            exact joins against network-scoped or geo responses.
+          items:
+            type: string
+            format: uuid
         telephone_number:
           type: string
         fax_number:

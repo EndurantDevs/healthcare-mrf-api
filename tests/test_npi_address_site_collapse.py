@@ -123,7 +123,7 @@ def test_collapse_merges_guarded_hyphen_alias_and_bare_preferring_clean_corrobor
     assert winner["address_key"] == AK_1A
     assert winner["second_line"] == "Suite 321"
     assert winner["address_score"] == 98
-    assert winner["source_count"] == 1
+    assert winner["source_count"] == 2
     assert winner["independent_source_count"] == 1
     assert winner["multi_source_confirmed"] is False
     assert winner[MERGED_ADDRESS_KEYS_FIELD] == (AK_1A, AK_1B, SITE_1)
@@ -397,6 +397,7 @@ def test_unscoped_hydration_preserves_alias_networks_contact_and_exact_winner_so
         1,
         False,
     )
+    assert finalized["merged_address_keys"] == [AK_1A, SITE_1]
     assert ALIAS_ROW_IDENTITIES_FIELD not in finalized and MERGED_ADDRESS_KEYS_FIELD not in finalized
 
 
@@ -580,6 +581,7 @@ async def test_detail_flat_collapses_hits_warm_cache_and_restores_context_for_me
     assert detail_by_field["address_pagination"]["total"] == 1
     assert len(detail_by_field["address_list"]) == 1
     assert detail_by_field["address_list"][0]["address_key"] == AK_1A
+    assert detail_by_field["address_list"][0]["merged_address_keys"] == [AK_1A, AK_1B, SITE_1]
     assert MERGED_ADDRESS_KEYS_FIELD not in detail_by_field["address_list"][0]
     assert cold_map == {(NPI_SYNTH, AK_1A): (AK_1A, AK_1B, SITE_1)}
     assert fetch_candidates.await_count == 1
@@ -590,7 +592,9 @@ async def test_detail_flat_collapses_hits_warm_cache_and_restores_context_for_me
         response_warm = await npi_module.get_npi(_detail_request(limit=None), str(NPI_SYNTH))
         warm_map = dict(current_merged_office_address_keys())
     assert fetch_candidates.await_count == 1
-    assert json.loads(response_warm.body)["address_list"][0]["address_key"] == AK_1A
+    warm_office = json.loads(response_warm.body)["address_list"][0]
+    assert warm_office["address_key"] == AK_1A
+    assert warm_office["merged_address_keys"] == [AK_1A, AK_1B, SITE_1]
     assert warm_map == cold_map
 
 
@@ -610,16 +614,19 @@ async def test_detail_skips_site_collapse_for_premise_and_selectors(monkeypatch)
     premise_payload = json.loads((await npi_module.get_npi(premise_req, str(NPI_SYNTH))).body)
     assert premise_payload["address_group_pagination"]["limit"] == 10
     assert premise_payload["address_groups"][0]["member_pagination"]["total"] == 2
+    assert all("merged_address_keys" not in member for member in premise_payload["address_groups"][0]["members"])
 
     site_req = _detail_request(limit="10")
     site_req.args["address_site_key"] = SITE_1
     site_payload = json.loads((await npi_module.get_npi(site_req, str(NPI_SYNTH))).body)
     assert len(site_payload["address_list"]) == 2
+    assert all("merged_address_keys" not in office for office in site_payload["address_list"])
 
     key_req = _detail_request(limit="10")
     key_req.args["address_key"] = SITE_1
     key_payload = json.loads((await npi_module.get_npi(key_req, str(NPI_SYNTH))).body)
     assert [office["address_key"] for office in key_payload["address_list"]] == [SITE_1]
+    assert "merged_address_keys" not in key_payload["address_list"][0]
 
 
 @pytest.mark.asyncio
@@ -703,6 +710,7 @@ async def test_batch_flat_collapses_and_passes_merged_keys_to_network_projection
     assert provider_by_field["address_pagination"]["limit"] == 10
     assert provider_by_field["address_pagination"]["total"] == 1
     assert [office["address_key"] for office in provider_by_field["address_list"]] == [AK_1A]
+    assert provider_by_field["address_list"][0]["merged_address_keys"] == [AK_1A, AK_1B, SITE_1]
     assert MERGED_ADDRESS_KEYS_FIELD not in provider_by_field["address_list"][0]
     assert captured_options_by_name["merged_address_keys_by_office"] == {(NPI_SYNTH, AK_1A): (AK_1A, AK_1B, SITE_1)}
 
@@ -1420,3 +1428,98 @@ async def test_pure_provider_only_verifies_collapsed_aliases(monkeypatch):
             include_evidence=False,
             merged_address_keys_by_office=merged_by_office,
         )
+
+
+def _five_source_bare_collapse_fixture() -> tuple[list[dict], list[dict]]:
+    suite_by_field = _row(
+        AK_1A,
+        SITE_1,
+        "100 Harbor Way # A101",
+        "",
+        score=100,
+        status="unknown",
+        extra={
+            "source_count": 1,
+            "independent_source_count": 1,
+            "multi_source_confirmed": False,
+            "address_sources": ["payer_fhir"],
+            "location_key": AK_1A,
+        },
+    )
+    bare_by_field = _row(
+        SITE_1,
+        SITE_1,
+        "100 Harbor Way",
+        "",
+        score=100,
+        status="active",
+        extra={
+            "source_count": 5,
+            "independent_source_count": 5,
+            "multi_source_confirmed": True,
+            "address_sources": ["nppes", "pecos", "payer_fhir", "mrf", "state"],
+            "location_key": SITE_1,
+        },
+    )
+    singleton_by_field = _row(
+        AK_2A,
+        SITE_2,
+        "200 Meadow Ave",
+        "",
+        score=80,
+        status="active",
+        extra={"source_count": 2, "independent_source_count": 2, "multi_source_confirmed": True, "location_key": AK_2A},
+    )
+    source_rows = [suite_by_field, bare_by_field, singleton_by_field]
+    collapsed_rows, _ = collapse_same_site_addresses([bare_by_field, suite_by_field, singleton_by_field], npi=NPI_SYNTH)
+    return source_rows, collapsed_rows
+
+
+def test_collapsed_detail_keeps_merged_keys_and_max_counts():
+    """Preserve highest corroboration counts and expose merged_address_keys on collapsed detail rows."""
+    source_rows, collapsed_rows = _five_source_bare_collapse_fixture()
+    assert [office["address_key"] for office in collapsed_rows] == [AK_1A, AK_2A]
+    assert collapsed_rows[0]["location_status"] == "active"
+    assert (
+        collapsed_rows[0]["source_count"],
+        collapsed_rows[0]["independent_source_count"],
+        collapsed_rows[0]["multi_source_confirmed"],
+    ) == (5, 5, True)
+
+    hydrated_rows = _merge_hydrated_location_candidates(collapsed_rows, source_rows)
+    finalized_rows = [
+        npi_module._finalize_public_provider_address(dict(entry), include_sources=False, include_evidence=False)
+        for entry in hydrated_rows
+    ]
+    assert finalized_rows[0]["merged_address_keys"] == [AK_1A, SITE_1]
+    assert (
+        finalized_rows[0]["source_count"],
+        finalized_rows[0]["independent_source_count"],
+        finalized_rows[0]["multi_source_confirmed"],
+    ) == (5, 5, True)
+    assert "merged_address_keys" not in finalized_rows[1]
+
+
+def test_collapsed_list_keeps_merged_keys_and_syncs_root():
+    """Preserve merged_address_keys and max counts through list hydration and root winner sync."""
+    source_rows, collapsed_rows = _five_source_bare_collapse_fixture()
+    hydrated_by_key = {entry["location_key"]: entry for entry in source_rows}
+    hydrated_rows = merge_hydrated_list_locations(collapsed_rows, hydrated_by_key)
+    finalized_rows = [
+        npi_module._finalize_public_provider_address(dict(entry), include_sources=False, include_evidence=False)
+        for entry in hydrated_rows
+    ]
+    provider_by_field = {"npi": NPI_SYNTH, "address_list": finalized_rows}
+    npi_module._sync_root_winner_address_fields(provider_by_field, finalized_rows[0])
+    npi_module._redact_internal_address_fields(provider_by_field, derive_scores=False)
+    assert provider_by_field["merged_address_keys"] == [AK_1A, SITE_1]
+    assert provider_by_field["address_list"][0]["merged_address_keys"] == [AK_1A, SITE_1]
+    assert "merged_address_keys" not in provider_by_field["address_list"][1]
+    assert (
+        provider_by_field["source_count"],
+        provider_by_field["independent_source_count"],
+        provider_by_field["multi_source_confirmed"],
+    ) == (5, 5, True)
+
+    npi_module._sync_root_winner_address_fields(provider_by_field, finalized_rows[1])
+    assert "merged_address_keys" not in provider_by_field

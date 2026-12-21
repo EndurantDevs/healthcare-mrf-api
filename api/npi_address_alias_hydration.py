@@ -12,6 +12,7 @@ from uuid import UUID
 
 PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY = "provider_directory_sources"
 MERGED_ADDRESS_KEYS_FIELD = "_merged_address_keys"
+PUBLIC_MERGED_ADDRESS_KEYS_FIELD = "merged_address_keys"
 ALIAS_ROW_IDENTITIES_FIELD = "_alias_row_identities"
 ALIAS_IDENTITY_TARGETS_FIELD = "_alias_identity_targets"
 DEDUPED_LINE_VARIANTS_FIELD = "_deduped_line_variants"
@@ -122,6 +123,20 @@ def _merge_unique_list_values(first: Any, second: Any) -> list[Any]:
     return merged_values
 
 
+def _merge_collapsed_source_counts(target_by_field: dict[str, Any], source_row: Mapping[str, Any]) -> None:
+    """Preserve the highest stored source-confirmation counts across collapsed members without summing."""
+    for field_name in ("source_count", "independent_source_count"):
+        source_count = source_row.get(field_name)
+        if source_count is not None and not isinstance(source_count, bool):
+            target_count = target_by_field.get(field_name)
+            base_count = int(target_count) if target_count is not None and not isinstance(target_count, bool) else 0
+            target_by_field[field_name] = max(base_count, int(source_count))
+    if source_row.get("multi_source_confirmed") is True:
+        target_by_field["multi_source_confirmed"] = True
+    elif "multi_source_confirmed" not in target_by_field and "multi_source_confirmed" in source_row:
+        target_by_field["multi_source_confirmed"] = bool(source_row["multi_source_confirmed"])
+
+
 def _merge_alias_hydrated_evidence(target_by_field: dict[str, Any], alias_row: Mapping[str, Any]) -> None:
     """Union permitted association arrays and compatible contact/geo fields from an alias row only."""
     for field_name in _ALIAS_HYDRATION_ARRAY_FIELDS:
@@ -142,6 +157,7 @@ def _merge_alias_hydrated_evidence(target_by_field: dict[str, Any], alias_row: M
     alias_status = str(alias_row.get("location_status") or "").strip().lower()
     if alias_status == "active" and target_status in ("", "unknown"):
         target_by_field["location_status"] = "active"
+    _merge_collapsed_source_counts(target_by_field, alias_row)
 
 
 def _is_hydrated_key_compatible(selected_address_key: str, hydrated_location: Mapping[str, Any]) -> bool:
@@ -180,12 +196,12 @@ def _preserve_collapsed_counts(
     selected_by_field: Mapping[str, Any],
     compatible_rows: Sequence[Mapping[str, Any]],
 ) -> None:
-    """Keep a collapsed winner's stored source counts instead of inflating from alias sources."""
+    """Keep the highest stored source counts across collapsed members without inflating from unioned arrays."""
     for field_name in ("source_count", "independent_source_count"):
         counts = [
             int(entry[field_name])
             for entry in (selected_by_field, *compatible_rows)
-            if entry.get(field_name) is not None
+            if entry.get(field_name) is not None and not isinstance(entry[field_name], bool)
         ]
         if counts:
             merged_by_field[field_name] = max(counts)
@@ -568,6 +584,24 @@ def extract_merged_office_address_keys(
         if len(clean_keys) > 1 and clean_keys[0] == winner_key:
             merged_by_office[(provider_npi, winner_key)] = clean_keys
     return merged_by_office
+
+
+def attach_public_merged_address_keys(target: dict[str, Any], source: Mapping[str, Any]) -> None:
+    """Expose canonical collapsed address keys when two or more keys merged into one flat row."""
+    raw_keys = source.get(MERGED_ADDRESS_KEYS_FIELD)
+    if raw_keys is None:
+        raw_keys = source.get(PUBLIC_MERGED_ADDRESS_KEYS_FIELD)
+    if not isinstance(raw_keys, (list, tuple)) or len(raw_keys) <= 1:
+        target.pop(PUBLIC_MERGED_ADDRESS_KEYS_FIELD, None)
+        return
+    winner_key = _canonical_uuid(target.get("address_key") or source.get("address_key"))
+    clean_keys = list(
+        dict.fromkeys(([winner_key] if winner_key else []) + [key for raw in raw_keys if (key := _canonical_uuid(raw))])
+    )
+    if len(clean_keys) > 1:
+        target[PUBLIC_MERGED_ADDRESS_KEYS_FIELD] = clean_keys
+    else:
+        target.pop(PUBLIC_MERGED_ADDRESS_KEYS_FIELD, None)
 
 
 def merged_address_keys_for_row(
