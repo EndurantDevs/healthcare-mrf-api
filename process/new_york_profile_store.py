@@ -18,7 +18,7 @@ from process import new_york_nysed_profile as nysed
 from process import new_york_nysed_profile_retries as nysed_retries
 from process import provider_profile_source_store as shared
 from process.massachusetts_profile_acquisition import encoded_json
-from process.new_york_profile_acquisition import _held_search_reason
+from process.new_york_profile_acquisition import EMPTY_PROFILE_HELD_REASON, _held_search_reason
 from process.new_york_profile_binding import ACQUISITION_FILES, CORROBORATED_METHOD, QUERY_SHA256
 from process.new_york_profile_registry import REGISTRY_PRECONDITIONS
 from process.new_york_profile_retained import HELD_FILES, _validated_manifest
@@ -97,13 +97,13 @@ def validate_bundle_reference(value, run_id):
     return value
 
 
-def _capture_descriptor(run_id, license_number, capture_manifest, file_sha256, *, is_held):
+def _capture_descriptor(run_id, license_number, capture_manifest, file_sha256, *, is_held, has_education=False):
     _validated_manifest(capture_manifest, _hash(capture_manifest))
     _require(
         capture_manifest["run_id"] == run_id and capture_manifest["license_number"] == license_number,
         "capture_identity_changed",
     )
-    expected_files = set(HELD_FILES) if is_held else {name for name, _ in ACQUISITION_FILES}
+    expected_files = {name for name, _ in ACQUISITION_FILES} if (not is_held or has_education) else set(HELD_FILES)
     _require(
         isinstance(file_sha256, dict)
         and set(file_sha256) == expected_files
@@ -119,6 +119,14 @@ def _capture_descriptor(run_id, license_number, capture_manifest, file_sha256, *
     }
 
 
+def _is_valid_held_reason(reason, total, *, has_education):
+    if type(total) is not int or total < 0:
+        return False
+    if has_education:
+        return reason == EMPTY_PROFILE_HELD_REASON and total == 1
+    return reason == _held_search_reason(total)
+
+
 def prepare_profile(run_id, root, bound_result, *, capture_manifest, file_sha256):
     """Remap only bundle references after pinned replay; keep original capture IDs.
 
@@ -128,7 +136,15 @@ def prepare_profile(run_id, root, bound_result, *, capture_manifest, file_sha256
     store._run_id(run_id)
     license_number = root["license_number"]
     source_record = bound_result["source_record"]
-    capture = _capture_descriptor(run_id, license_number, capture_manifest, file_sha256, is_held=source_record is None)
+    has_education = source_record is None and bound_result.get("reason") == EMPTY_PROFILE_HELD_REASON
+    capture = _capture_descriptor(
+        run_id,
+        license_number,
+        capture_manifest,
+        file_sha256,
+        is_held=source_record is None,
+        has_education=has_education,
+    )
     descriptor_by_field = {
         **capture,
         "acquisition_outcome": "held" if source_record is None else "acquired",
@@ -142,17 +158,17 @@ def prepare_profile(run_id, root, bound_result, *, capture_manifest, file_sha256
     }
     if source_record is None:
         total = bound_result.get("reported_total")
+        reason = bound_result.get("reason")
         _require(
             bound_result
             == {
                 "outcome": "held",
-                "reason": _held_search_reason(total),
+                "reason": reason,
                 "reported_total": total,
                 "source_record": None,
                 "facts": [],
             }
-            and type(total) is int
-            and total >= 0,
+            and _is_valid_held_reason(reason, total, has_education=has_education),
             "held_attempt_invalid",
         )
         descriptor_by_field["reported_total"] = total
@@ -249,7 +265,40 @@ def _cohort_roots(cohort, manifest):
     return by_license
 
 
+def _validate_held_descriptor(descriptor_by_field, *, has_education):
+    _require(
+        descriptor_by_field["binding_outcome"] is None
+        and _is_valid_held_reason(
+            descriptor_by_field["reason"],
+            descriptor_by_field["reported_total"],
+            has_education=has_education,
+        )
+        and descriptor_by_field["capture_artifact_id"] is None
+        and descriptor_by_field["record_id"] is None
+        and descriptor_by_field["record_sha256"] is None
+        and descriptor_by_field["facts"] == {},
+        "held_descriptor_invalid",
+    )
+
+
+def _validate_acquired_descriptor(descriptor_by_field, run_id, license_number):
+    _require(
+        descriptor_by_field["acquisition_outcome"] == "acquired"
+        and descriptor_by_field["binding_outcome"] in {"accepted", "held"}
+        and isinstance(descriptor_by_field["reason"], str)
+        and descriptor_by_field["reason"].strip()
+        and descriptor_by_field["reported_total"] is None
+        and _sha(descriptor_by_field["capture_artifact_id"])
+        and descriptor_by_field["record_id"] == _hash([run_id, SOURCE_KEY + ":" + license_number])
+        and _sha(descriptor_by_field["record_sha256"])
+        and isinstance(descriptor_by_field["facts"], dict)
+        and all(_sha(fact_id) and _sha(digest) for fact_id, digest in descriptor_by_field["facts"].items()),
+        "acquired_descriptor_invalid",
+    )
+
+
 def _validate_descriptor(descriptor_by_field, run_id, license_number, *, witnessed=False):
+    """Validate one held or acquired profile capture descriptor against its run identity."""
     _require(
         isinstance(descriptor_by_field, dict)
         and set(descriptor_by_field)
@@ -271,6 +320,7 @@ def _validate_descriptor(descriptor_by_field, run_id, license_number, *, witness
         "attempt_descriptor_invalid",
     )
     is_held = descriptor_by_field["acquisition_outcome"] == "held"
+    has_education = is_held and descriptor_by_field.get("reason") == EMPTY_PROFILE_HELD_REASON
     if witnessed:
         _require_witness_values(descriptor_by_field, is_held)
     capture = _capture_descriptor(
@@ -279,34 +329,13 @@ def _validate_descriptor(descriptor_by_field, run_id, license_number, *, witness
         descriptor_by_field["capture_manifest"],
         descriptor_by_field["file_sha256"],
         is_held=is_held,
+        has_education=has_education,
     )
     _require(all(descriptor_by_field[key] == content for key, content in capture.items()), "attempt_capture_changed")
     if is_held:
-        _require(
-            descriptor_by_field["binding_outcome"] is None
-            and descriptor_by_field["reason"] == _held_search_reason(descriptor_by_field["reported_total"])
-            and type(descriptor_by_field["reported_total"]) is int
-            and descriptor_by_field["reported_total"] >= 0
-            and descriptor_by_field["capture_artifact_id"] is None
-            and descriptor_by_field["record_id"] is None
-            and descriptor_by_field["record_sha256"] is None
-            and descriptor_by_field["facts"] == {},
-            "held_descriptor_invalid",
-        )
+        _validate_held_descriptor(descriptor_by_field, has_education=has_education)
     else:
-        _require(
-            descriptor_by_field["acquisition_outcome"] == "acquired"
-            and descriptor_by_field["binding_outcome"] in {"accepted", "held"}
-            and isinstance(descriptor_by_field["reason"], str)
-            and descriptor_by_field["reason"].strip()
-            and descriptor_by_field["reported_total"] is None
-            and _sha(descriptor_by_field["capture_artifact_id"])
-            and descriptor_by_field["record_id"] == _hash([run_id, SOURCE_KEY + ":" + license_number])
-            and _sha(descriptor_by_field["record_sha256"])
-            and isinstance(descriptor_by_field["facts"], dict)
-            and all(_sha(fact_id) and _sha(digest) for fact_id, digest in descriptor_by_field["facts"].items()),
-            "acquired_descriptor_invalid",
-        )
+        _validate_acquired_descriptor(descriptor_by_field, run_id, license_number)
 
 
 def _require_witness_values(descriptor, is_held):

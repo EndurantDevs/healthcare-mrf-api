@@ -14,6 +14,7 @@ from pathlib import Path
 from process.kentucky_profile_acquisition import _read_artifact, _reject_symlinks
 from process.new_york_profile_acquisition import (
     ACQUISITION_SCHEMA,
+    EMPTY_PROFILE_HELD_REASON,
     MAX_PROFILE_BYTES,
     PROFILE_URL,
     SEARCH_URL,
@@ -27,6 +28,7 @@ from process.new_york_profile_acquisition import (
     _validated_headers,
     encoded_json,
 )
+from process.new_york_profile_rows import _validated_evidence, is_empty_profile_stub
 from process.provider_directory_projection_json import decoded_json_object
 
 MAX_METADATA_BYTES = 64 * 1024
@@ -36,6 +38,11 @@ HELD_FILES = {
     "result.json": MAX_METADATA_BYTES,
     "search.request.json": MAX_METADATA_BYTES,
     "search.response.json": MAX_RESPONSE_ENVELOPE_BYTES,
+}
+HELD_EDUCATION_FILES = {
+    **HELD_FILES,
+    "education.request.json": MAX_METADATA_BYTES,
+    "education.response.json": MAX_RESPONSE_ENVELOPE_BYTES,
 }
 
 
@@ -130,14 +137,26 @@ def _validated_response(request_by_field, response_by_field, expected_request):
     return _response_body(response_by_field), response_by_field
 
 
-def _held_files(destination):
+def _held_file_limits(destination: Path) -> dict[str, int]:
+    _reject_symlinks(destination)
+    _require(destination.is_dir(), "held_inventory_invalid")
+    entry_names = {path.name for path in destination.iterdir()}
+    if entry_names == set(HELD_FILES):
+        return HELD_FILES
+    if entry_names == set(HELD_EDUCATION_FILES):
+        return HELD_EDUCATION_FILES
+    raise ValueError("new_york_acquisition_held_inventory_invalid")
+
+
+def _held_files(destination, *, file_limits=None):
+    selected_limits = _held_file_limits(destination) if file_limits is None else file_limits
     _reject_symlinks(destination)
     _require(
-        destination.is_dir() and {path.name for path in destination.iterdir()} == set(HELD_FILES),
+        destination.is_dir() and {path.name for path in destination.iterdir()} == set(selected_limits),
         "held_inventory_invalid",
     )
     contents_by_name = {}
-    for name, byte_limit in HELD_FILES.items():
+    for name, byte_limit in selected_limits.items():
         path = destination / name
         _reject_symlinks(path)
         _require(path.is_file() and path.stat().st_size <= byte_limit, "held_artifact_invalid")
@@ -148,40 +167,77 @@ def _held_files(destination):
     digest = hashlib.sha256(
         encoded_json({name: hashlib.sha256(content).hexdigest() for name, content in contents_by_name.items()})
     ).hexdigest()
-    return contents_by_name, digest
+    return contents_by_name, digest, selected_limits
 
 
 def held_acquisition_content_sha256(destination: Path) -> str:
-    """Pin the four actual files independently at trusted capture time."""
+    """Pin the held capture files independently at trusted capture time."""
     return _held_files(destination)[1]
 
 
+def _replay_held_education_stub(manifest_by_field, artifacts_by_name, search_response, physician):
+    physician_id = physician["physicianID"]
+    source_url = PROFILE_URL + physician_id + f"?sections=EDUCATIONALL&physicianId={physician_id}"
+    edu_request = _request("GET", source_url, manifest_by_field["session_id"])
+    edu_body, edu_response = _validated_response(
+        artifacts_by_name["education.request.json"], artifacts_by_name["education.response.json"], edu_request
+    )
+    _require(
+        _utc_timestamp(manifest_by_field["started_at"])
+        <= _utc_timestamp(search_response["downloaded_at"])
+        <= _utc_timestamp(edu_response["downloaded_at"]),
+        "chronology_invalid",
+    )
+    evidence_by_field = {
+        "run_id": manifest_by_field["run_id"],
+        "artifact_id": hashlib.sha256(encoded_json(edu_response)).hexdigest(),
+        "source_url": edu_response["source_url"],
+        "downloaded_at": edu_response["downloaded_at"],
+        "content_sha256": edu_response["content_sha256"],
+        "row_number": 1,
+    }
+    _validated_evidence(edu_body, manifest_by_field["license_number"], physician_id, evidence_by_field)
+    _require(is_empty_profile_stub(edu_body, physician_id=physician_id), "held_search_singleton")
+    return {"outcome": "held", "reason": EMPTY_PROFILE_HELD_REASON, "reported_total": 1, "fact_count": 0}
+
+
 def read_held_acquisition(destination: Path, *, manifest_sha256: str, acquisition_sha256: str) -> dict:
-    """Replay a pinned held search, never a complete physician inventory."""
+    """Replay a pinned held search or verified empty education stub, never a complete physician profile."""
     _require(
         isinstance(acquisition_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", acquisition_sha256),
         "acquisition_pin_invalid",
     )
-    contents_by_name, digest = _held_files(destination)
+    contents_by_name, digest, selected_limits = _held_files(destination)
     _require(digest == acquisition_sha256, "acquisition_changed")
     artifacts_by_name = {name: decoded_json_object(content) for name, content in contents_by_name.items()}
     manifest_by_field = _validated_manifest(artifacts_by_name["manifest.json"], manifest_sha256)
-    request = _request(
+    search_request = _request(
         "POST", SEARCH_URL, manifest_by_field["session_id"], _search_fields(manifest_by_field["license_number"])
     )
-    body, response = _validated_response(
-        artifacts_by_name["search.request.json"], artifacts_by_name["search.response.json"], request
+    search_body, search_response = _validated_response(
+        artifacts_by_name["search.request.json"], artifacts_by_name["search.response.json"], search_request
     )
-    physician, total = _search_result(body)
-    _require(physician is None, "held_search_singleton")
-    _require(
-        _utc_timestamp(manifest_by_field["started_at"]) <= _utc_timestamp(response["downloaded_at"]),
-        "chronology_invalid",
-    )
-    summary_by_field = {"outcome": "held", "reason": _held_search_reason(total), "reported_total": total, "fact_count": 0}
+    physician, total = _search_result(search_body)
+    if physician is None:
+        _require(selected_limits is HELD_FILES, "held_inventory_invalid")
+        _require(
+            _utc_timestamp(manifest_by_field["started_at"]) <= _utc_timestamp(search_response["downloaded_at"]),
+            "chronology_invalid",
+        )
+        summary_by_field = {
+            "outcome": "held",
+            "reason": _held_search_reason(total),
+            "reported_total": total,
+            "fact_count": 0,
+        }
+    else:
+        _require(selected_limits is HELD_EDUCATION_FILES, "held_search_singleton")
+        summary_by_field = _replay_held_education_stub(manifest_by_field, artifacts_by_name, search_response, physician)
     _require(encoded_json(artifacts_by_name["result.json"]) == encoded_json(summary_by_field), "result_changed")
-    _require(held_acquisition_content_sha256(destination) == acquisition_sha256, "acquisition_changed")
-    return {key: value for key, value in summary_by_field.items() if key != "fact_count"} | {
+    _require(_held_files(destination, file_limits=selected_limits)[1] == acquisition_sha256, "acquisition_changed")
+    return {
+        field_name: field_value for field_name, field_value in summary_by_field.items() if field_name != "fact_count"
+    } | {
         "source_record": None,
         "facts": [],
     }

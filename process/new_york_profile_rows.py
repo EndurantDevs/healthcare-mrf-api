@@ -84,7 +84,19 @@ def _validated_evidence(body, license_number, physician_id, evidence):
     return {field: evidence[field] for field in fields}, observed_at.date()
 
 
-def _validated_profile(body, license_number, physician_id):
+_IDENTITY_TEXT_FIELDS = (
+    "firstName",
+    "middleName",
+    "lastName",
+    "suffix",
+    "licenseNumber",
+    "licenseDate",
+    "nationalProviderId",
+    "lastUpdated",
+)
+
+
+def _validated_profile_envelope(body, physician_id):
     response_by_field = decoded_json_object(body)
     _require(
         {"status", "error", "errorMessage", "data"} <= response_by_field.keys()
@@ -100,21 +112,39 @@ def _validated_profile(body, license_number, physician_id):
         "profile_id_mismatch",
     )
     identity_by_field = profile_by_field.get("phyInfo")
-    text_fields = (
-        "firstName",
-        "middleName",
-        "lastName",
-        "suffix",
-        "licenseNumber",
-        "licenseDate",
-        "nationalProviderId",
-        "lastUpdated",
-    )
     _require(
         isinstance(identity_by_field, dict)
-        and all(isinstance(identity_by_field.get(field), str) for field in text_fields),
+        and all(isinstance(identity_by_field.get(field), str) for field in _IDENTITY_TEXT_FIELDS),
         "identity_schema_invalid",
     )
+    return response_by_field, profile_by_field, identity_by_field
+
+
+def is_empty_profile_stub(body, *, physician_id):
+    """Return True only for a valid HTTP 200 zeroed empty NYPP profile stub."""
+    try:
+        _, profile_by_field, identity_by_field = _validated_profile_envelope(body, physician_id)
+    except ValueError:
+        return False
+    if (
+        type(identity_by_field.get("physicianID")) is not int
+        or identity_by_field["physicianID"] != 0
+        or identity_by_field["firstName"].strip()
+        or identity_by_field["lastName"].strip()
+        or identity_by_field["licenseNumber"] != ""
+    ):
+        return False
+    if any(profile_by_field.get(section) != [] for section in SECTIONS):
+        return False
+    for optional_section in (SUBCERT_SECTION, "profMember"):
+        section_rows = profile_by_field.get(optional_section)
+        if section_rows is not None and section_rows != []:
+            return False
+    return True
+
+
+def _validated_profile(body, license_number, physician_id):
+    response_by_field, profile_by_field, identity_by_field = _validated_profile_envelope(body, physician_id)
     _require(
         identity_by_field["firstName"].strip()
         and identity_by_field["lastName"].strip()

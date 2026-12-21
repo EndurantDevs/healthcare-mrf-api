@@ -133,3 +133,43 @@ async def test_resume_from_reuses_retained_captures_without_http(managed_case):
     assert second_completed["responses"] == len(first_cases)
     assert second_completed["acquired_profiles"] == first_completed["acquired_profiles"]
     assert not second_state.failed
+
+
+async def test_empty_education_stub_completes_managed_cohort_and_resumes_without_http(managed_case):
+    """An empty zeroed NYPP education stub is held cleanly in managed runs and reused on resume_from."""
+    from tests.test_new_york_profile_acquisition import _empty_stub_response, _search
+
+    first_cases = _cases()[:2]
+    first_state = managed_case(first_cases)
+    # Replace the second license's NYPP session with singleton search + zeroed empty education stub.
+    first_state.pending.pop()  # drop second NYSED session (unused when held)
+    first_state.pending.pop()  # drop second NYPP session
+    second_license = first_cases[1]["license"]
+    stub_payload = _empty_stub_response(physician_id="9000002")
+    first_state.pending.append(
+        NyppSession(
+            [
+                NyppResponse(_search(physicianID="9000002")),
+                NyppResponse(stub_payload),
+            ],
+            first_state.directory / "profiles" / second_license,
+        )
+    )
+
+    first_completed = await worker.import_profiles({}, TASK)
+    assert first_completed["published"] is True
+    assert first_completed["acquired_profiles"] == 1
+    assert first_completed["held_attempts"] == 1
+    prior_run_id = first_state.run["run_id"]
+    artifact_root = first_state.directory.parent
+
+    resume_task_by_field = {**TASK, "run_id": "synthetic-control-resume-stub", "resume_from": prior_run_id}
+    resume_state = managed_case([])
+    resume_state.writes.clear()
+    resume_state.directory = artifact_root / worker._hash([worker.SOURCE_KEY, resume_task_by_field["run_id"]])
+    resume_state.pending.clear()
+    resume_completed = await worker.import_profiles({}, resume_task_by_field)
+    assert resume_completed["published"] is True
+    assert resume_completed["acquired_profiles"] == 1
+    assert resume_completed["held_attempts"] == 1
+    assert not resume_state.failed

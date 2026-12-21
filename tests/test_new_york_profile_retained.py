@@ -306,7 +306,9 @@ def _held_pins(destination):
 
 
 @pytest.mark.parametrize("total,has_null_physicians", [(0, False), (0, True), (2, False), (11, False)])
-async def test_held_replay_matches_actual_acquisition_without_profile_or_inventory_claim(source_session, total, has_null_physicians):
+async def test_held_replay_matches_actual_acquisition_without_profile_or_inventory_claim(
+    source_session, total, has_null_physicians
+):
     response = _search(total)
     if has_null_physicians:
         response["data"]["physicians"] = None
@@ -337,9 +339,15 @@ async def test_failed_empty_search_receipt_cannot_be_reclassified_as_held(source
     response["data"]["physicians"] = None
     session = source_session(SourceResponse(response))
     await _acquire(session)
-    (session.destination / "result.json").write_bytes(encoded_json({
-        "outcome": "failed", "error_type": "ValueError", "reason": "new_york_acquisition_search_incomplete",
-    }))
+    (session.destination / "result.json").write_bytes(
+        encoded_json(
+            {
+                "outcome": "failed",
+                "error_type": "ValueError",
+                "reason": "new_york_acquisition_search_incomplete",
+            }
+        )
+    )
     original_by_name = {path.name: path.read_bytes() for path in session.destination.iterdir()}
     with pytest.raises(ValueError, match="result_changed"):
         retained.read_held_acquisition(session.destination, **_held_pins(session.destination))
@@ -475,4 +483,22 @@ async def test_incomplete_identity_replay_requires_exact_held_reason(source_sess
     assert retained.read_held_acquisition(session.destination, **_held_pins(session.destination)) == acquired
     _change(session.destination, "result.json", reason="search_not_singleton")
     with pytest.raises(ValueError, match="result_changed"):
+        retained.read_held_acquisition(session.destination, **_held_pins(session.destination))
+
+
+async def test_empty_education_stub_replays_as_held_and_rejects_tampering(source_session):
+    """Verify 6-file empty education stub replays cleanly and rejects tampered result or non-empty body."""
+    from tests.test_new_york_profile_acquisition import _empty_stub_response
+
+    session = source_session(SourceResponse(_search()), SourceResponse(_empty_stub_response()))
+    acquired = await _acquire(session)
+    assert retained.read_held_acquisition(session.destination, **_held_pins(session.destination)) == acquired
+
+    _change(session.destination, "result.json", reason="search_identity_incomplete")
+    with pytest.raises(ValueError, match="result_changed"):
+        retained.read_held_acquisition(session.destination, **_held_pins(session.destination))
+
+    _change(session.destination, "result.json", reason="education_profile_empty")
+    _body(session.destination, "education", _education())
+    with pytest.raises(ValueError, match="held_search_singleton"):
         retained.read_held_acquisition(session.destination, **_held_pins(session.destination))
