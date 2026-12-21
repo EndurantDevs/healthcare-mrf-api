@@ -332,3 +332,25 @@ def has_reused_nysed_capture(
     except Exception:
         shutil.rmtree(destination, ignore_errors=True)
         return False
+
+
+ORDINARY_PERSIST_BATCH_SIZE = 250
+
+
+async def flush_ordinary_records(
+    pending_records: list[dict[str, Any]],
+    pending_facts: list[dict[str, Any]],
+) -> None:
+    """Persist one bounded batch of ordinary-mode NYPP source records and facts atomically."""
+    if not pending_records and not pending_facts:
+        return
+    from db.models import ProviderProfileFact, ProviderProfileSourceRecord, db
+    from process.florida_mqa_profile import _upsert_rows
+
+    async with db.transaction():
+        if pending_records:
+            await _upsert_rows(ProviderProfileSourceRecord, pending_records, "record_id")
+        if pending_facts:
+            await _upsert_rows(ProviderProfileFact, pending_facts, "fact_id")
+    pending_records.clear()
+    pending_facts.clear()
