@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from datetime import datetime
 from uuid import uuid4
 
@@ -32,10 +33,48 @@ from process.provider_directory_profile_fast_extract import (
     normalize_fhir_ref,
     parse_valid_npi,
 )
+from process.provider_directory_profile_fast_workers import run_tasks_in_process_pool
 from tests.provider_directory_entities_postgres_support import directory_database
 
 VALID_NPI = 1000000004
 INVALID_NPI = 9999999999
+
+
+def _sleep_and_report_pid(pid_file: str, wait_for_file: str | None, duration_s: float) -> int:
+    with open(pid_file, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+    if wait_for_file is not None:
+        deadline = time.monotonic() + 15.0
+        while not os.path.exists(wait_for_file) and time.monotonic() < deadline:
+            time.sleep(0.02)
+    time.sleep(duration_s)
+    return os.getpid()
+
+
+@pytest.mark.asyncio
+async def test_run_tasks_in_process_pool_terminates_active_workers_on_error(tmp_path):
+    """Verify exceptional cleanup terminates and joins active spawn workers promptly."""
+    pid_file = str(tmp_path / "worker.pid")
+    cancel_times: list[float] = []
+
+    async def fail_on_first_completion() -> None:
+        cancel_times.append(time.monotonic())
+        if len(cancel_times) >= 3:
+            raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        await run_tasks_in_process_pool(
+            2,
+            _sleep_and_report_pid,
+            [(str(tmp_path / "fast.pid"), pid_file, 0.02), (pid_file, None, 60.0)],
+            cancel_check=fail_on_first_completion,
+        )
+    cleanup_elapsed_s = time.monotonic() - cancel_times[-1]
+    assert cleanup_elapsed_s < 10.0
+    assert os.path.exists(pid_file)
+    worker_pid = int(open(pid_file, encoding="utf-8").read().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(worker_pid, 0)
 
 
 def test_profile_rebuild_contract_and_concurrency_isolation():
@@ -452,6 +491,25 @@ async def _assert_second_rebuild_advances_generation(
     assert await conn.fetchval(f'SELECT count(*) FROM "{control_schema}".provider_directory_profile_prev') == 1
 
 
+async def _run_first_rebuild_and_check_progress(control_schema: str, db_dsn: str, suffix: str) -> dict:
+    progress_events: list[tuple[str, dict]] = []
+
+    async def record_progress(message: str, details: dict) -> None:
+        progress_events.append((message, details))
+
+    first_metrics = await fast_builder.rebuild_provider_directory_profile_fast(
+        control_schema,
+        dsn=db_dsn,
+        run_id=f"test-{suffix}",
+        edition_workers=2,
+        bucket_workers=2,
+        progress_callback=record_progress,
+    )
+    assert any(details.get("editions_done") == 2 for _, details in progress_events)
+    assert any(details.get("buckets_done") == fast_builder.BUCKET_COUNT for _, details in progress_events)
+    return first_metrics
+
+
 @pytest.mark.asyncio
 async def test_fast_profile_rebuild_postgres_ordinary_and_compact_v2(monkeypatch):
     """Run end-to-end PostgreSQL fast rebuild over ordinary + compact-v2 editions and verify serving query and rollback."""
@@ -478,9 +536,7 @@ async def test_fast_profile_rebuild_postgres_ordinary_and_compact_v2(monkeypatch
         )
         try:
             await _seed_and_register_editions(conn, control_schema, ids_by_name)
-            first_metrics = await fast_builder.rebuild_provider_directory_profile_fast(
-                control_schema, dsn=db_dsn, run_id=f"test-{suffix}", edition_workers=2, bucket_workers=2
-            )
+            first_metrics = await _run_first_rebuild_and_check_progress(control_schema, db_dsn, suffix)
             assert (
                 first_metrics["editions_processed"],
                 first_metrics["profile_rows"],

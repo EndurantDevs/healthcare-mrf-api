@@ -31,9 +31,15 @@ from process.provider_directory_profile_fast_extract import (
     clean_str,
     extract_practitioner_facts,
     extract_role_facts,
+    fast_json_loads,
     normalize_fhir_ref,
     parse_fhir_observed_at,
     parse_valid_npi,
+)
+from process.provider_directory_profile_fast_workers import (
+    _bucket_worker_entry,
+    _edition_worker_entry,
+    run_tasks_in_process_pool,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -41,8 +47,8 @@ LOGGER = logging.getLogger(__name__)
 PROFILE_REBUILD_TARGET = "profile_rebuild"
 PROFILE_FAST_STRATEGY_VERSION = "fast-edition-hash32-v1"
 BUCKET_COUNT = 32
-DEFAULT_EDITION_WORKERS = 6
-DEFAULT_BUCKET_WORKERS = 6
+DEFAULT_EDITION_WORKERS = 4
+DEFAULT_BUCKET_WORKERS = 4
 ORDINARY_CTID_CHUNK_PAGES = 16_384
 MAX_EDITION_FACT_CACHE = 250_000
 COPY_BATCH_ROWS = 20_000
@@ -497,7 +503,7 @@ async def _scan_compact_v2_practitioners(
     async with conn.transaction():
         async for prac_row in conn.cursor(sql, scan_ctx.edition.dataset_id, prefetch=5000):
             rows_seen += 1
-            payload_by_field = json.loads(prac_row["body_text"])
+            payload_by_field = fast_json_loads(prac_row["body_text"])
             _ingest_practitioner_payload(
                 scan_ctx, prac_npi_by_id, str(prac_row["resource_id"]), payload_by_field, prac_row["npi_text"]
             )
@@ -524,7 +530,7 @@ async def _scan_ordinary_practitioners(
             async for prac_row in conn.cursor(sql, scan_ctx.edition.dataset_id, prefetch=5000):
                 rows_seen += 1
                 raw_payload = prac_row["payload_json"]
-                payload_by_field = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+                payload_by_field = fast_json_loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
                 if isinstance(payload_by_field, dict):
                     _ingest_practitioner_payload(
                         scan_ctx, prac_npi_by_id, str(prac_row["resource_id"]), payload_by_field
@@ -577,7 +583,7 @@ async def _load_compact_v2_organizations(
     """
     async with conn.transaction():
         async for org_row in conn.cursor(sql, edition.dataset_id, prefetch=5000):
-            payload_by_field = json.loads(org_row["body_text"])
+            payload_by_field = fast_json_loads(org_row["body_text"])
             org_name = clean_str(payload_by_field.get("name"))
             if org_name and payload_by_field.get("tin_status") != "unavailable_from_uhc_source":
                 org_by_id[str(org_row["resource_id"])] = (
@@ -606,7 +612,7 @@ async def _load_ordinary_organizations(
             org_name = clean_str(org_row["name"])
             if org_name and org_row["tin_status"] != "unavailable_from_uhc_source":
                 raw_types = org_row["type_codes"]
-                org_types = json.loads(raw_types) if isinstance(raw_types, str) else raw_types
+                org_types = fast_json_loads(raw_types) if isinstance(raw_types, str) else raw_types
                 org_by_id[str(org_row["resource_id"])] = (
                     org_name,
                     _parse_optional_bool(org_row["active_text"]),
@@ -660,7 +666,7 @@ async def _scan_compact_v2_roles(
         WITH role_groups AS (
             SELECT shared_block_ordinal, shared_body_ordinal,
                    count(*)::integer AS role_count,
-                   min(resource_id) AS rep_resource_id
+                   min(resource_id COLLATE "C") AS rep_resource_id
               FROM {aliases_rel}
              WHERE dataset_id = $1 AND resource_type = 'PractitionerRole'
              GROUP BY shared_block_ordinal, shared_body_ordinal
@@ -691,7 +697,7 @@ async def _scan_compact_v2_roles(
                 org_by_id,
                 str(role_row["rep_resource_id"]),
                 role_count,
-                json.loads(role_row["body_text"]),
+                fast_json_loads(role_row["body_text"]),
             )
             if len(scan_ctx.facts_by_key) >= MAX_EDITION_FACT_CACHE:
                 flushed_facts += await _flush_edition_facts(conn, scan_ctx)
@@ -710,38 +716,70 @@ async def _scan_ordinary_roles(
     for start_page, end_page in await _ordinary_ctid_ranges(conn, res_rel):
         ctid_sql = _ctid_predicate("resource", start_page, end_page)
         sql = f"""
-            SELECT resource.resource_id,
-                   jsonb_build_object(
-                       'npi', p.j -> 'npi', 'active', p.j -> 'active',
-                       'period_start', p.j -> 'period_start', 'period_end', p.j -> 'period_end',
-                       'practitioner_ref', p.j -> 'practitioner_ref', 'organization_ref', p.j -> 'organization_ref',
-                       'specialty_codes', p.j -> 'specialty_codes', 'code_codes', p.j -> 'code_codes',
-                       'new_patient_acceptance', p.j -> 'new_patient_acceptance',
-                       'accepting_patients', p.j -> 'accepting_patients',
-                       'telehealth', p.j -> 'telehealth', 'accepting_medicaid', p.j -> 'accepting_medicaid',
-                       'fhir_meta', p.j -> 'fhir_meta'
-                   )::text AS role_json
-              FROM {res_rel} AS resource
-              JOIN LATERAL (SELECT resource.payload_json::jsonb AS j OFFSET 0) AS p ON TRUE
-             WHERE resource.dataset_id = $1
-               AND resource.resource_type = 'PractitionerRole'
-               AND {ctid_sql}
-               AND LOWER(COALESCE(p.j ->> 'active', 'true')) <> 'false'
+            WITH projected AS (
+                SELECT resource.resource_id,
+                       jsonb_build_object(
+                           'npi', p.j -> 'npi', 'active', p.j -> 'active',
+                           'period_start', p.j -> 'period_start', 'period_end', p.j -> 'period_end',
+                           'practitioner_ref', p.j -> 'practitioner_ref', 'organization_ref', p.j -> 'organization_ref',
+                           'specialty_codes', p.j -> 'specialty_codes', 'code_codes', p.j -> 'code_codes',
+                           'new_patient_acceptance', p.j -> 'new_patient_acceptance',
+                           'accepting_patients', p.j -> 'accepting_patients',
+                           'telehealth', p.j -> 'telehealth', 'accepting_medicaid', p.j -> 'accepting_medicaid',
+                           'fhir_meta', p.j -> 'fhir_meta'
+                       )::text AS role_json
+                  FROM {res_rel} AS resource
+                  JOIN LATERAL (SELECT resource.payload_json::jsonb AS j OFFSET 0) AS p ON TRUE
+                 WHERE resource.dataset_id = $1
+                   AND resource.resource_type = 'PractitionerRole'
+                   AND {ctid_sql}
+                   AND LOWER(COALESCE(p.j ->> 'active', 'true')) <> 'false'
+            )
+            SELECT min(resource_id COLLATE "C") AS rep_resource_id,
+                   count(*)::integer AS role_count,
+                   role_json
+              FROM projected
+             GROUP BY role_json
         """
         async with conn.transaction():
             async for role_row in conn.cursor(sql, scan_ctx.edition.dataset_id, prefetch=5000):
-                rows_seen += 1
+                role_count = int(role_row["role_count"] or 1)
+                rows_seen += role_count
                 _ingest_role_payload(
                     scan_ctx,
                     prac_npi_by_id,
                     org_by_id,
-                    str(role_row["resource_id"]),
-                    1,
-                    json.loads(role_row["role_json"]),
+                    str(role_row["rep_resource_id"]),
+                    role_count,
+                    fast_json_loads(role_row["role_json"]),
                 )
                 if len(scan_ctx.facts_by_key) >= MAX_EDITION_FACT_CACHE:
                     flushed_facts += await _flush_edition_facts(conn, scan_ctx)
     return rows_seen, flushed_facts
+
+
+async def _process_one_edition_on_conn(
+    conn: asyncpg.Connection,
+    edition: EditionMetadata,
+    profile_as_of: str,
+    schema: str,
+    bucket_names: list[str],
+) -> dict[str, int]:
+    """Scan Practitioner, Organization, and PractitionerRole rows on one connection."""
+    scan_ctx = _EditionScanContext(edition, profile_as_of, schema, bucket_names, {})
+    await conn.execute("SET work_mem = '128MB'")
+    prac_npi_by_id, prac_rows, flushed_prac = await _scan_edition_practitioners(conn, scan_ctx)
+    org_by_id = await _load_edition_organizations(conn, edition)
+    role_scanner = _scan_compact_v2_roles if edition.is_compact_v2 else _scan_ordinary_roles
+    role_rows, flushed_roles = await role_scanner(conn, scan_ctx, prac_npi_by_id, org_by_id)
+    prac_npi_by_id.clear()
+    org_by_id.clear()
+    flushed_tail = await _flush_edition_facts(conn, scan_ctx)
+    return {
+        "practitioner_rows": prac_rows,
+        "role_rows": role_rows,
+        "staged_fact_rows": flushed_prac + flushed_roles + flushed_tail,
+    }
 
 
 async def _process_one_edition(
@@ -755,19 +793,8 @@ async def _process_one_edition(
     """Scan Practitioner, Organization, and PractitionerRole rows in one edition into hash buckets."""
     if cancel_check is not None:
         await cancel_check()
-    scan_ctx = _EditionScanContext(edition, profile_as_of, schema, bucket_names, {})
     async with pool.acquire() as conn:
-        await conn.execute("SET work_mem = '128MB'")
-        prac_npi_by_id, prac_rows, flushed_prac = await _scan_edition_practitioners(conn, scan_ctx)
-        org_by_id = await _load_edition_organizations(conn, edition)
-        role_scanner = _scan_compact_v2_roles if edition.is_compact_v2 else _scan_ordinary_roles
-        role_rows, flushed_roles = await role_scanner(conn, scan_ctx, prac_npi_by_id, org_by_id)
-        flushed_tail = await _flush_edition_facts(conn, scan_ctx)
-    return {
-        "practitioner_rows": prac_rows,
-        "role_rows": role_rows,
-        "staged_fact_rows": flushed_prac + flushed_roles + flushed_tail,
-    }
+        return await _process_one_edition_on_conn(conn, edition, profile_as_of, schema, bucket_names)
 
 
 async def _flush_profile_batch(
@@ -804,7 +831,7 @@ def _staged_fact_tuple(staged_row: Any) -> tuple[str, str, dict[str, Any], int, 
     return (
         str(staged_row["fact_type"]),
         str(staged_row["fact_key"]),
-        json.loads(staged_row["value_json"]),
+        fast_json_loads(staged_row["value_json"]),
         int(staged_row["edition_idx"]),
         str(staged_row["resource_type"]),
         str(staged_row["resource_id"]),
@@ -839,6 +866,23 @@ async def _stream_bucket_to_stage(
     return written_total + await _flush_profile_batch(write_conn, spec.db_schema, spec.stage_table, profile_rows)
 
 
+async def _reduce_one_bucket_on_conns(
+    read_conn: asyncpg.Connection,
+    write_conn: asyncpg.Connection,
+    bucket_table: str,
+    spec: _ReduceSpec,
+) -> int:
+    """Aggregate one NPI-hash bucket using caller-provided read and write connections."""
+    bucket_rel = _qual(spec.db_schema, bucket_table)
+    sql = (
+        f"SELECT npi, fact_type, fact_key, value_json::text, edition_idx, "
+        f"resource_type, resource_id, evidence_count, observed_at "
+        f"FROM {bucket_rel} ORDER BY npi, fact_type, fact_key"
+    )
+    await read_conn.execute("SET work_mem = '256MB'")
+    return await _stream_bucket_to_stage(read_conn, write_conn, sql, spec)
+
+
 async def _reduce_one_bucket(
     pool: asyncpg.Pool,
     bucket_table: str,
@@ -848,15 +892,8 @@ async def _reduce_one_bucket(
     """Aggregate one NPI-hash bucket into compact profile_json and evidence_json rows."""
     if cancel_check is not None:
         await cancel_check()
-    bucket_rel = _qual(spec.db_schema, bucket_table)
-    sql = (
-        f"SELECT npi, fact_type, fact_key, value_json::text, edition_idx, "
-        f"resource_type, resource_id, evidence_count, observed_at "
-        f"FROM {bucket_rel} ORDER BY npi, fact_type, fact_key"
-    )
     async with pool.acquire() as read_conn, pool.acquire() as write_conn:
-        await read_conn.execute("SET work_mem = '256MB'")
-        return await _stream_bucket_to_stage(read_conn, write_conn, sql, spec)
+        return await _reduce_one_bucket_on_conns(read_conn, write_conn, bucket_table, spec)
 
 
 async def _create_profile_stage_table(conn: asyncpg.Connection, schema: str, stage_table: str) -> None:
@@ -1054,36 +1091,86 @@ async def _atomic_cutover(
             await asyncio.sleep(0.2 * attempt)
 
 
+@dataclass(frozen=True)
+class _RebuildHooks:
+    pool_kwargs: dict[str, Any]
+    edition_workers: int
+    bucket_workers: int
+    cancel_check: Callable[[], Awaitable[None]] | None
+    progress_callback: Callable[[str, dict[str, Any]], Awaitable[None]] | None
+
+
+async def _report_edition_done(
+    edition: EditionMetadata,
+    done_count: int,
+    total_editions: int,
+    edition_counts: dict[str, int],
+    progress_callback: Callable[[str, dict[str, Any]], Awaitable[None]] | None,
+) -> None:
+    LOGGER.info(
+        "profile_rebuild extracted edition %d/%d (%s, compact=%s): prac=%d role=%d facts=%d",
+        done_count,
+        total_editions,
+        edition.schema_name,
+        edition.is_compact_v2,
+        edition_counts["practitioner_rows"],
+        edition_counts["role_rows"],
+        edition_counts["staged_fact_rows"],
+    )
+    if progress_callback is not None:
+        await progress_callback(
+            f"extracted {done_count}/{total_editions} directory editions",
+            {
+                "done": done_count,
+                "total": total_editions,
+                "editions_done": done_count,
+                "editions_total": total_editions,
+            },
+        )
+
+
 async def _extract_all_editions(
     pool: asyncpg.Pool,
     editions: list[EditionMetadata],
     profile_as_of: str,
-    db_schema: str,
-    bucket_names: list[str],
-    edition_workers: int,
-    cancel_check: Callable[[], Awaitable[None]] | None,
-    progress_callback: Callable[[str, dict[str, Any]], Awaitable[None]] | None,
+    reduce_spec: _ReduceSpec,
+    hooks: _RebuildHooks,
 ) -> dict[str, int]:
     """Run bounded-parallel extraction across all current editions and aggregate counts."""
-    semaphore = asyncio.Semaphore(max(1, edition_workers))
+    total_editions = len(editions)
     completed_counts = [0]
+    if hooks.progress_callback is not None:
+        await hooks.progress_callback(
+            f"extracting 0/{total_editions} directory editions",
+            {"done": 0, "total": total_editions, "editions_done": 0, "editions_total": total_editions},
+        )
 
-    async def _run_edition(edition: EditionMetadata) -> dict[str, int]:
-        async with semaphore:
+    async def _on_done(item_idx: int, edition_counts: dict[str, int]) -> None:
+        completed_counts[0] += 1
+        await _report_edition_done(
+            editions[item_idx], completed_counts[0], total_editions, edition_counts, hooks.progress_callback
+        )
+
+    if hooks.edition_workers > 1 and total_editions > 1:
+        work_items = [
+            (hooks.pool_kwargs, edition, profile_as_of, reduce_spec.db_schema, reduce_spec.bucket_names)
+            for edition in editions
+        ]
+        edition_results = await run_tasks_in_process_pool(
+            min(hooks.edition_workers, total_editions),
+            _edition_worker_entry,
+            work_items,
+            cancel_check=hooks.cancel_check,
+            on_item_complete=_on_done,
+        )
+    else:
+        edition_results = []
+        for idx, edition in enumerate(editions):
             edition_counts = await _process_one_edition(
-                pool, edition, profile_as_of, db_schema, bucket_names, cancel_check
+                pool, edition, profile_as_of, reduce_spec.db_schema, reduce_spec.bucket_names, hooks.cancel_check
             )
-            completed_counts[0] += 1
-            if progress_callback is not None and (
-                completed_counts[0] % 15 == 0 or completed_counts[0] == len(editions)
-            ):
-                await progress_callback(
-                    f"extracted {completed_counts[0]}/{len(editions)} directory editions",
-                    {"editions_done": completed_counts[0], "editions_total": len(editions)},
-                )
-            return edition_counts
-
-    edition_results = await asyncio.gather(*(_run_edition(edition) for edition in editions))
+            edition_results.append(edition_counts)
+            await _on_done(idx, edition_counts)
     return {
         "practitioner_rows": sum(counts["practitioner_rows"] for counts in edition_results),
         "role_rows": sum(counts["role_rows"] for counts in edition_results),
@@ -1094,17 +1181,52 @@ async def _extract_all_editions(
 async def _reduce_all_buckets(
     pool: asyncpg.Pool,
     spec: _ReduceSpec,
-    bucket_workers: int,
-    cancel_check: Callable[[], Awaitable[None]] | None,
+    hooks: _RebuildHooks,
 ) -> int:
     """Run bounded-parallel reduction over all 32 NPI-hash buckets into the logged stage table."""
-    semaphore = asyncio.Semaphore(max(1, bucket_workers))
+    completed_counts = [0]
+    if hooks.progress_callback is not None:
+        await hooks.progress_callback(
+            f"reducing 0/{BUCKET_COUNT} profile buckets",
+            {"done": 0, "total": BUCKET_COUNT, "buckets_done": 0, "buckets_total": BUCKET_COUNT},
+        )
 
-    async def _run_bucket(bucket_idx: int) -> int:
-        async with semaphore:
-            return await _reduce_one_bucket(pool, spec.bucket_names[bucket_idx], spec, cancel_check)
+    async def _record_bucket_done(bucket_idx: int, written_rows: int) -> None:
+        completed_counts[0] += 1
+        done_count = completed_counts[0]
+        LOGGER.info(
+            "profile_rebuild reduced bucket %d/%d (b%02d): npis=%d",
+            done_count,
+            BUCKET_COUNT,
+            bucket_idx,
+            written_rows,
+        )
+        if hooks.progress_callback is not None:
+            await hooks.progress_callback(
+                f"reduced {done_count}/{BUCKET_COUNT} profile buckets",
+                {
+                    "done": done_count,
+                    "total": BUCKET_COUNT,
+                    "buckets_done": done_count,
+                    "buckets_total": BUCKET_COUNT,
+                },
+            )
 
-    bucket_counts = await asyncio.gather(*(_run_bucket(idx) for idx in range(BUCKET_COUNT)))
+    if hooks.bucket_workers > 1:
+        work_items = [(hooks.pool_kwargs, spec.bucket_names[idx], spec) for idx in range(BUCKET_COUNT)]
+        bucket_counts = await run_tasks_in_process_pool(
+            min(hooks.bucket_workers, BUCKET_COUNT),
+            _bucket_worker_entry,
+            work_items,
+            cancel_check=hooks.cancel_check,
+            on_item_complete=_record_bucket_done,
+        )
+    else:
+        bucket_counts = []
+        for idx in range(BUCKET_COUNT):
+            written_rows = await _reduce_one_bucket(pool, spec.bucket_names[idx], spec, hooks.cancel_check)
+            bucket_counts.append(written_rows)
+            await _record_bucket_done(idx, written_rows)
     return sum(bucket_counts)
 
 
@@ -1134,30 +1256,18 @@ async def _execute_rebuild_phases(
     editions: list[EditionMetadata],
     reduce_spec: _ReduceSpec,
     now_utc: datetime,
-    worker_counts: tuple[int, int],
-    cancel_check: Callable[[], Awaitable[None]] | None,
-    progress_callback: Callable[[str, dict[str, Any]], Awaitable[None]] | None,
+    hooks: _RebuildHooks,
 ) -> dict[str, Any]:
     started = time.monotonic()
     profile_as_of = now_utc.strftime("%Y-%m-%d")
-    edition_workers, bucket_workers = worker_counts
-    extract_counts_by_name = await _extract_all_editions(
-        pool,
-        editions,
-        profile_as_of,
-        reduce_spec.db_schema,
-        reduce_spec.bucket_names,
-        edition_workers,
-        cancel_check,
-        progress_callback,
-    )
+    extract_counts_by_name = await _extract_all_editions(pool, editions, profile_as_of, reduce_spec, hooks)
     phase1_seconds = round(time.monotonic() - started, 2)
     phase2_started = time.monotonic()
-    bucket_rows_written = await _reduce_all_buckets(pool, reduce_spec, bucket_workers, cancel_check)
+    bucket_rows_written = await _reduce_all_buckets(pool, reduce_spec, hooks)
     phase2_seconds = round(time.monotonic() - phase2_started, 2)
     phase3_started = time.monotonic()
     verified_by_name = await _finalize_and_swap_stage(
-        pool, reduce_spec, editions, profile_as_of, now_utc, cancel_check=cancel_check
+        pool, reduce_spec, editions, profile_as_of, now_utc, cancel_check=hooks.cancel_check
     )
     return {
         "generation_id": reduce_spec.generation_id,
@@ -1188,9 +1298,8 @@ async def rebuild_provider_directory_profile_fast(
     now_utc = datetime.now(timezone.utc)
     gen_hex = hashlib.sha256(f"{run_id or os.getpid()}:{time.time_ns()}".encode("utf-8")).hexdigest()[:32]
     stage_table = f"{profile_artifact.PROFILE_STAGE_PREFIX}_{gen_hex[:16]}"
-    pool = await asyncpg.create_pool(
-        **_asyncpg_pool_kwargs(dsn), min_size=2, max_size=max(edition_workers + 2, bucket_workers * 2 + 2)
-    )
+    pool_kwargs = _asyncpg_pool_kwargs(dsn)
+    pool = await asyncpg.create_pool(**pool_kwargs, min_size=2, max_size=4)
     bucket_names: list[str] = []
     has_swapped = False
     try:
@@ -1208,9 +1317,8 @@ async def rebuild_provider_directory_profile_fast(
             f"pdprofile_{gen_hex}",
             now_utc.replace(tzinfo=None),
         )
-        metrics_by_name = await _execute_rebuild_phases(
-            pool, editions, reduce_spec, now_utc, (edition_workers, bucket_workers), cancel_check, progress_callback
-        )
+        hooks = _RebuildHooks(pool_kwargs, edition_workers, bucket_workers, cancel_check, progress_callback)
+        metrics_by_name = await _execute_rebuild_phases(pool, editions, reduce_spec, now_utc, hooks)
         has_swapped = True
         return metrics_by_name
     finally:
@@ -1252,8 +1360,8 @@ async def maybe_rebuild_profile(
             run_id,
             phase="provider-directory rebuilding profiles",
             details=details,
-            done=details.get("editions_done", 0),
-            total=details.get("editions_total", 1),
+            done=details.get("done", details.get("editions_done", 0)),
+            total=details.get("total", details.get("editions_total", 1)),
             message=message,
             metrics=publish_metrics_by_name,
         )
