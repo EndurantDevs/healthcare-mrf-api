@@ -322,3 +322,78 @@ async def test_legacy_non_typed_stage_is_skipped_without_queries():
         control_schema="registry",
     )
     assert after is legacy_stage
+
+
+class _RetireStubConnection:
+    def __init__(self, carried_generations: tuple[str, ...]):
+        self.carried_generations = carried_generations
+        self.fetch_calls: list[tuple[str, tuple]] = []
+        self.execute_calls: list[tuple[str, tuple]] = []
+
+    async def fetch(self, sql: str, *args):
+        self.fetch_calls.append((sql, args))
+        if "SELECT DISTINCT generation FROM" in sql:
+            return [{"generation": generation} for generation in self.carried_generations]
+        return [{"network_id": 401}]
+
+    async def execute(self, sql: str, *args):
+        self.execute_calls.append((sql, args))
+        return "DELETE 1"
+
+
+@pytest.mark.asyncio
+async def test_retire_replaced_catalog_sources_retires_carried_prior_generations():
+    from types import SimpleNamespace
+
+    from process.registry_imported_catalog_preparation import retire_replaced_catalog_sources
+
+    surviving_gen, carried_gen = "a" * 64, "b" * 64
+    connection = _RetireStubConnection((carried_gen,))
+    snapshot_by_field = {
+        "metadata_approved_revision": 7,
+        "source_vector_json": [{"source_generation": surviving_gen}],
+    }
+    previous_by_field = {"source_vector_json": [{"source_generation": surviving_gen}]}
+
+    await retire_replaced_catalog_sources(
+        connection,
+        SimpleNamespace(schema_name="fhir_catalog_" + "1" * 32),
+        snapshot_by_field,
+        previous_by_field,
+        "registry",
+    )
+
+    assert len(connection.fetch_calls) == 2
+    assert "NOT (document_json->'source_scope' ? 'insurance_plan_id')" in connection.fetch_calls[0][0]
+    assert connection.fetch_calls[0][1] == ([surviving_gen],)
+    assert connection.fetch_calls[1][1] == ([carried_gen],)
+    rel_delete_sql, rel_delete_args = connection.execute_calls[0]
+    assert "source_id<>'registry-manual'" in rel_delete_sql
+    assert rel_delete_args == ([carried_gen],)
+
+
+@pytest.mark.asyncio
+async def test_retire_skips_carried_prior_when_source_companies_only():
+    from types import SimpleNamespace
+
+    from process.registry_imported_catalog_preparation import retire_replaced_catalog_sources
+
+    surviving_gen, carried_gen = "a" * 64, "b" * 64
+    connection = _RetireStubConnection((carried_gen,))
+    snapshot_by_field = {
+        "metadata_approved_revision": 7,
+        "source_vector_json": [{"source_generation": surviving_gen}],
+    }
+    previous_by_field = {"source_vector_json": [{"source_generation": surviving_gen}]}
+
+    await retire_replaced_catalog_sources(
+        connection,
+        SimpleNamespace(schema_name="fhir_catalog_" + "2" * 32),
+        snapshot_by_field,
+        previous_by_field,
+        "registry",
+        source_companies_only=True,
+    )
+
+    assert connection.fetch_calls == []
+    assert connection.execute_calls == []

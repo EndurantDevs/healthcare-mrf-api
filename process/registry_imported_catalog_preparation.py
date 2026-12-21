@@ -136,7 +136,8 @@ async def retire_catalog_source_rows(connection, relations, generations, *, cont
         list(generations),
     )
     await connection.execute(
-        f"DELETE FROM {relations['relationship']} WHERE source_generation=ANY($1::text[])", list(generations)
+        f"DELETE FROM {relations['relationship']} WHERE source_id<>'registry-manual' AND source_generation=ANY($1::text[])",
+        list(generations),
     )
     await connection.execute(
         f"DELETE FROM {relations['network']} network WHERE network_id=ANY($1::integer[]) "
@@ -149,7 +150,32 @@ async def retire_catalog_source_rows(connection, relations, generations, *, cont
     )
 
 
-async def retire_replaced_catalog_sources(connection, copy_target, snapshot, previous, control_schema):
+async def _carried_prior_generations(connection, namespace: str, surviving_generations: set[str]) -> list[str]:
+    """Return preserved last_good source generations absent from the selected source vector."""
+    rows = await connection.fetch(
+        f"""SELECT DISTINCT generation FROM (
+            SELECT coalesce(
+                nullif(document_json->'source_scope'->>'source_generation', ''),
+                nullif(split_part(document_json->>'evidence_id', ':', 1), '')
+            ) AS generation
+            FROM {namespace}.registry_fhir_catalog_binding
+            WHERE NOT (document_json->'source_scope' ? 'insurance_plan_id')
+            UNION
+            SELECT source_generation AS generation
+            FROM {namespace}.registry_fhir_catalog_relationship
+            WHERE source_id <> 'registry-manual'
+        ) carried
+        WHERE generation IS NOT NULL
+          AND NOT (generation = ANY($1::text[]))
+        ORDER BY generation""",
+        sorted(surviving_generations),
+    )
+    return [row["generation"] for row in rows]
+
+
+async def retire_replaced_catalog_sources(
+    connection, copy_target, snapshot, previous, control_schema, *, source_companies_only: bool = False
+):
     """Remove replaced source data from the isolated candidate before projecting new rows."""
     if previous is None:
         return
@@ -159,9 +185,12 @@ async def retire_replaced_catalog_sources(connection, copy_target, snapshot, pre
         for entry in previous["source_vector_json"]
         if entry["source_generation"] not in surviving_generations
     ]
+    namespace = storage_identifier(copy_target.schema_name)
+    if not source_companies_only:
+        carried = await _carried_prior_generations(connection, namespace, surviving_generations)
+        generations = list(dict.fromkeys((*generations, *carried)))
     if not generations:
         return
-    namespace = storage_identifier(copy_target.schema_name)
     relations_by_kind = {
         kind: namespace + ".registry_fhir_catalog_" + kind for kind in ("network", "binding", "relationship")
     }
