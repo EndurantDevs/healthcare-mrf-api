@@ -579,8 +579,12 @@ async def _drop_rollback_best_effort(
     fhir: Any,
     rollback_relation: str,
     rollback_ref: str,
+    *,
+    retain_rollback: bool = False,
 ) -> tuple[float, dict[str, Any]]:
     """Drop the retained rollback table after verified live promotion without blocking readers."""
+    if retain_rollback:
+        return 0.0, {"retained_rollback_relation": rollback_relation}
     from process import provider_directory_address_overlay_schema as overlay_schema
 
     cleanup_started = time.monotonic()
@@ -617,15 +621,19 @@ async def _swap_and_verify_overlay_stage(
     owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or swap_ctx.run_id
     rollback_relation = _overlay_rollback_table_name(fhir, owner_run_id)
     rollback_ref = fhir._qt(swap_ctx.schema, rollback_relation)
-    incumbent_alias_generation = await overlay_verify.capture_incumbent_alias_generation(fhir, swap_ctx.schema)
-    fenced_with_rollback = replace(swap_ctx.build_fence, rollback_relation=rollback_relation)
     require_revision = overlay_alias_fast._uses_real_database(fhir)
+    incumbent_alias_generation: int | None = None
     captured_revisions: list[tuple[int, str]] = []
-    cutover_started = time.monotonic()
     try:
+        incumbent_alias_generation = await overlay_verify.capture_incumbent_alias_generation(fhir, swap_ctx.schema)
+        cutover_started = time.monotonic()
         with overlay_cutover.capture_overlay_promotion_revisions() as captured_revisions:
             await fhir._swap_address_overlay_stage(
-                swap_ctx.schema, swap_ctx.stage_table, swap_ctx.stage_ref, swap_ctx.target_ref, fenced_with_rollback
+                swap_ctx.schema,
+                swap_ctx.stage_table,
+                swap_ctx.stage_ref,
+                swap_ctx.target_ref,
+                replace(swap_ctx.build_fence, rollback_relation=rollback_relation),
             )
         cutover_seconds = round(time.monotonic() - cutover_started, 3)
         verify_started = time.monotonic()
@@ -652,13 +660,10 @@ async def _swap_and_verify_overlay_stage(
         )
         raise
     post_swap_seconds = round(time.monotonic() - verify_started, 3)
-    if retain_rollback:
-        cleanup_seconds = 0.0
-        cleanup_note_by_key: dict[str, Any] = {"retained_rollback_relation": rollback_relation}
-    else:
-        cleanup_seconds, cleanup_note_by_key = await _drop_rollback_best_effort(fhir, rollback_relation, rollback_ref)
-    final_report_by_key = {**post_swap_report, **cleanup_note_by_key} if cleanup_note_by_key else post_swap_report
-    return final_report_by_key, {
+    cleanup_seconds, cleanup_note_by_key = await _drop_rollback_best_effort(
+        fhir, rollback_relation, rollback_ref, retain_rollback=retain_rollback
+    )
+    return {**post_swap_report, **cleanup_note_by_key}, {
         "cutover_seconds": cutover_seconds,
         "post_swap_verify_seconds": post_swap_seconds,
         "cleanup_rollback_seconds": cleanup_seconds,
@@ -1107,51 +1112,10 @@ class _CompactOverlayContext:
 
 
 async def _run_compact_stage_and_swap(fhir: Any, ctx: _CompactOverlayContext) -> dict[str, Any]:
-    """Build, optionally partition, swap, and assemble metrics for compaction."""
-    owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or ctx.run_id
-    stage_table = fhir._address_overlay_stage_table_name(owner_run_id)
-    stage_ref = fhir._qt(ctx.schema, stage_table)
-    orphan_cleanup = await fhir._cleanup_orphan_address_overlay_stages(ctx.schema, current_stage_table=stage_table)
-    is_stage_created = False
-    try:
-        stage_metrics, build_timings = await _populate_compact_stage(
-            fhir,
-            ctx.schema,
-            stage_table,
-            stage_ref,
-            ctx.target_ref,
-            baseline=ctx.baseline,
-            alias_generation=ctx.alias_generation,
-            cancel_check=ctx.cancel_check,
-        )
-        is_stage_created = True
-        stage_table, stage_ref = await _maybe_partition_heap_stage(
-            fhir, ctx.schema, stage_table, stage_ref, owner_run_id=owner_run_id
-        )
-        stage_storage = await overlay_verify.relation_storage_bytes(fhir, stage_ref)
-        stage_metrics["orphan_stage_cleanup"] = orphan_cleanup
-        swap_ctx = _OverlaySwapContext(
-            ctx.schema, stage_table, stage_ref, ctx.target_ref, ctx.build_fence, ctx.baseline, True, ctx.run_id
-        )
-        post_swap_report, swap_timings = await _swap_and_verify_overlay_stage(fhir, swap_ctx)
-        return _assemble_overlay_publish_metrics(
-            fhir,
-            operation=OVERLAY_COMPACT_TARGET,
-            target_ref=ctx.target_ref,
-            stage_metric_by_name=stage_metrics,
-            post_swap_report=post_swap_report,
-            phase_second_by_name={
-                "baseline_seconds": ctx.baseline_seconds,
-                **build_timings,
-                **swap_timings,
-                "total_seconds": round(time.monotonic() - ctx.total_started, 3),
-            },
-            extra_by_name={"storage_bytes": {"incumbent": ctx.incumbent_storage, "compacted": stage_storage}},
-        )
-    except BaseException:
-        if is_stage_created:
-            await overlay_verify.drain_overlay_cleanup(fhir._drop_address_overlay_stage_best_effort(stage_ref))
-        raise
+    """Dispatch compaction to the direct partitioned builder or legacy heap path."""
+    from process import provider_directory_address_overlay_rekey_partitioned as overlay_rekey_part
+
+    return await overlay_rekey_part.run_compact_stage_and_swap(fhir, ctx)
 
 
 async def compact_provider_directory_address_overlay(

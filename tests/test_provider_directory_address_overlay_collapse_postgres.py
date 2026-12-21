@@ -919,17 +919,12 @@ async def test_pure_compaction_colon_guard_and_rollback_postgres(monkeypatch):
         await _seed_compaction_fixture_rows(database, schema)
 
         original_verify_post_swap = overlay_verify.verify_post_swap_against_rollback
-
         receipt_table = fhir.address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE
 
-        async def _bump_receipt_then_fail(*_args, **_kwargs):
-            await database.status(
-                f"UPDATE {schema}.{receipt_table} SET generation = 99 "
-                "WHERE artifact_name = 'provider_directory_address_overlay'"
-            )
+        async def _fail_without_revision_bump(*_args, **_kwargs):
             raise RuntimeError("simulated_post_swap_failure")
 
-        monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", _bump_receipt_then_fail)
+        monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", _fail_without_revision_bump)
         with pytest.raises(RuntimeError, match="simulated_post_swap_failure"):
             await overlay_rekey.compact_provider_directory_address_overlay(fhir, schema, run_id="run_rb_test")
         assert int(await database.scalar(f"SELECT COUNT(*) FROM {schema}.provider_directory_address_overlay")) == 6
@@ -955,6 +950,32 @@ async def test_pure_compaction_colon_guard_and_rollback_postgres(monkeypatch):
             fhir, schema, run_id="run_compact_ok"
         )
         await _assert_compacted_overlay_state(database, schema, compact_metrics)
+
+
+@pytest.mark.asyncio
+async def test_pure_compaction_refuses_rollback_after_revision_advance_postgres(monkeypatch):
+    """Automatic rollback refuses to overwrite a newer overlay when the receipt revision advanced post-cutover."""
+    async with _delta_database(monkeypatch) as (database, schema):
+        monkeypatch.setattr(fhir, "db", database)
+        await _seed_compaction_fixture_rows(database, schema)
+        receipt_table = fhir.address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE
+
+        async def _bump_receipt_then_fail(*_args, **_kwargs):
+            await database.status(
+                f"UPDATE {schema}.{receipt_table} SET generation = 99 "
+                "WHERE artifact_name = 'provider_directory_address_overlay'"
+            )
+            raise RuntimeError("simulated_post_swap_failure")
+
+        monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", _bump_receipt_then_fail)
+        with pytest.raises(RuntimeError, match="address_overlay_rollback_refused_revision_changed"):
+            await overlay_rekey.compact_provider_directory_address_overlay(fhir, schema, run_id="run_rb_refuse")
+        assert int(await database.scalar(f"SELECT COUNT(*) FROM {schema}.provider_directory_address_overlay")) == 4
+        observed_gen = await database.scalar(
+            f"SELECT generation FROM {schema}.{receipt_table} "
+            "WHERE artifact_name = 'provider_directory_address_overlay'"
+        )
+        assert int(observed_gen) == 99
 
 
 async def _seed_union_membership_fixture(database, schema: str) -> tuple[str, str]:
