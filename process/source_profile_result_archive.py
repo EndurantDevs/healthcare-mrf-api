@@ -39,6 +39,8 @@ SOURCES = {
     "texas-tmb-profile": ("texas-tmb", "tx-tmb-profile/v1", "TX"),
     "washington-doh-profile": ("washington-doh", "wa-doh-profile/v1", "WA"),
     "connecticut-dcp-profile": ("connecticut-dcp", "ct-dcp-profile/v1", "CT"),
+    "colorado-dora-profile": ("colorado-dora", "co-dora-profile/v1", "CO"),
+    "virginia-bom-profile": ("virginia-bom", "va-bom-profile/v1", "VA"),
     PROJECTION_IMPORTER: ("florida-mqa", "provider-profile/v1", "FL"),
 }
 MODELS = (
@@ -456,6 +458,8 @@ def _native_completion(importer_id):
         "texas-tmb-profile": ("texas_profile_store", "completion"),
         "washington-doh-profile": ("washington_profile_store", "completion"),
         "connecticut-dcp-profile": ("connecticut_profile_store", "completion"),
+        "colorado-dora-profile": ("colorado_profile_store", "completion"),
+        "virginia-bom-profile": ("virginia_profile_store", "completion"),
     }
     _require(importer_id in binding_by_importer, "source native completion is unsupported")
     module, name = binding_by_importer[importer_id]

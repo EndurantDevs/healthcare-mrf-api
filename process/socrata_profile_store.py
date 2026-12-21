@@ -66,6 +66,8 @@ class SocrataStoreConfig:
     fact_rules: tuple[SocrataFactRule, ...]
     license_sql_pattern: str
     min_first_publish_records: int
+    received_profile_sql: str | None = None
+    guarded_public_sql: str = "f.category = 'licenses' AND f.fact_type = 'state_licensure_record'"
 
 
 def _is_sha256(candidate: object) -> bool:
@@ -128,6 +130,8 @@ class SocrataProfileStore(SourceProfileStore):
             raise ValueError(f"{prefix}_managed_run_required")
         if manifest["expected_current_run_id"] is not None:
             self._run_id(manifest["expected_current_run_id"])
+        if manifest["resume_from"] is not None:
+            self._run_id(manifest["resume_from"])
         expected_source_by_field = {
             "source_key": self._config.source_key,
             "source_kind": "state_regulator",
@@ -216,16 +220,20 @@ def build_socrata_store_and_completion(
     config: SocrataStoreConfig,
 ) -> tuple[SocrataProfileStore, SourceProfileCompletion]:
     """Construct the store and managed completion controller for one Socrata state board source."""
+    received_profile_sql = (
+        config.received_profile_sql
+        or """normalized_payload->>'visibility' = 'public'
+        AND json_typeof(raw_payload->'roster_occurrences') = 'array'
+        AND json_array_length(raw_payload->'roster_occurrences') > 0"""
+    )
     policy = ProfileSourcePolicy(
         source_key=config.source_key,
         schema_version=config.schema_version,
         jurisdiction=config.jurisdiction,
         categories=config.categories,
         error_prefix=config.error_prefix,
-        received_profile_sql="""normalized_payload->>'visibility' = 'public'
-        AND json_typeof(raw_payload->'roster_occurrences') = 'array'
-        AND json_array_length(raw_payload->'roster_occurrences') > 0""",
-        guarded_public_sql="f.category = 'licenses' AND f.fact_type = 'state_licensure_record'",
+        received_profile_sql=received_profile_sql,
+        guarded_public_sql=config.guarded_public_sql,
         invalid_fact_sql=_build_invalid_fact_sql(config),
     )
     source_store = SocrataProfileStore(policy, config)

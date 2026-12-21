@@ -63,7 +63,13 @@ def _artifact_row(run, artifact_id):
 
 def seed_fact_descriptor(importer):
     """Return the synthetic seed (category, fact_type, display) for one state-profile importer."""
-    if archive.SOURCES[importer][0] in {"texas-tmb", "washington-doh", "connecticut-dcp"}:
+    if archive.SOURCES[importer][0] in {
+        "texas-tmb",
+        "washington-doh",
+        "connecticut-dcp",
+        "colorado-dora",
+        "virginia-bom",
+    }:
         return ("licenses", "state_licensure_record", "Synthetic license")
     return ("education", "education_history", "Synthetic school")
 
@@ -193,6 +199,19 @@ _RETAINED_CATEGORIES_BY_JURISDICTION = {
     "TX": ["licenses", "locations", "regulatory_actions"],
     "WA": ["licenses", "regulatory_actions"],
     "CT": ["licenses", "locations", "regulatory_actions"],
+    "CO": ["licenses", "specialties", "regulatory_actions"],
+    "VA": [
+        "licenses",
+        "education",
+        "training",
+        "certifications",
+        "privileges",
+        "specialties",
+        "professional_experience",
+        "academic_appointments",
+        "publications",
+        "regulatory_actions",
+    ],
 }
 _RETAINED_AGENCY_BY_JURISDICTION = {
     "MA": "Massachusetts Board of Registration in Medicine",
@@ -204,6 +223,8 @@ _RETAINED_AGENCY_BY_JURISDICTION = {
     "TX": "Texas Medical Board",
     "WA": "Washington State Department of Health",
     "CT": "Connecticut Department of Public Health",
+    "CO": "Colorado Department of Regulatory Agencies",
+    "VA": "Virginia Board of Medicine",
 }
 _RETAINED_COVERAGE_BY_JURISDICTION = {
     "TN": "regular_md_do_all_ranks_statuses_locations",
@@ -213,6 +234,8 @@ _RETAINED_COVERAGE_BY_JURISDICTION = {
     "TX": "active_texas_physicians_and_pit_permits",
     "WA": "active_washington_physicians_and_limited_training_licenses",
     "CT": "active_connecticut_physicians_and_resident_physicians",
+    "CO": "active_colorado_physicians_compact_and_training_licenses",
+    "VA": "nppes_va_md_do_physician_profiles",
 }
 
 
