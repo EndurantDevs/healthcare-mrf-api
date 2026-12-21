@@ -16,6 +16,11 @@ The files are public, need no account, and change monthly.
 | | Sentara Plus (PPO) | `Sentara-Health-Plans_OHIC_in-network-rates` |
 | `hmsa-roster-directory` | HMSA HMO | `in-network-file-hmo` |
 | `magnacare-roster-directory` | MagnaCare PPO | `MagnaCarePPO_in-network` |
+| `bcbs-il-roster-directory` | BCBS IL Blue Advantage HMO | `Blue-Cross-and-Blue-Shield-of-Illinois_Blue-Advantage-HMO_in-network-rates` |
+| `uhc-commercial-roster-directory` | UHC Heritage Plus | `UnitedHealthcare-Plan-of-the-River-Valley--Inc-_Insurer_PS1-77_EL_in-network-rates` |
+| | UHC NHP HMO | `Neighborhood-Health-Partnership--Inc_Insurer_HM1-41_V1_in-network-rates` and `OPH-195_in-network-rates` |
+| `healthsmart-roster-directory` | HealthSmart Preferred | `HealthSmart-Preferred-Care-II-LP_HealthSmart-Preferred-SmartNET_in-network-rates` |
+| `multiplan-healtheos-roster-directory` | MultiPlan HealthEOS | `MPI_HEOS_innetworkrates_PRAC` and `MPI_HEOS_innetworkrates_FAC` |
 
 Start from the publisher's current monthly index where one exists, and use the
 file that the index assigns to the plans of the network. Do not reuse last
@@ -34,6 +39,18 @@ month's file name.
 - **MagnaCare.** Some rates reference provider groups that the file does not
   define. Count them for each release, review them, and pass the number with
   `--undefined-groups`. Their providers are unknown and are not members.
+- **BCBS IL.** Use the base `Blue-Advantage-HMO_in-network-rates.json.gz` file
+  from the current monthly BCBS IL index, not the employer-specific variants.
+- **UHC commercial.** UHC Heritage Plus uses the River Valley `PS1-77_EL`
+  in-network file. UHC NHP HMO combines the Neighborhood Health Partnership
+  `HM1-41_V1` medical file and `OPH-195` Optum Physical Health file via
+  repeated `--members`.
+- **HealthSmart.** Use the `HealthSmart-Preferred-SmartNET` in-network archive
+  from the current HealthSmart index for HealthSmart Preferred.
+- **MultiPlan HealthEOS.** The published `MultiPlan_HealthEOS` zip archive
+  contains separate practitioner (`PRAC`) and facility (`FAC`) JSON members;
+  extract each member to gzip, run `process.tic_network_roster` on both, and
+  combine them via repeated `--members`.
 
 ## Coverage limits
 
