@@ -760,6 +760,12 @@ def _is_ordinary_overlay_launch(params_by_name):
     if not isinstance(params_by_name, dict):
         return False
     artifact_target = params_by_name.get("publish_artifacts_targets")
+    if artifact_target == "profile_rebuild":
+        from process.provider_directory_profile_fast_builder import is_ordinary_profile_rebuild_request
+
+        if not is_ordinary_profile_rebuild_request(params_by_name):
+            raise ValueError("fhir_source_worker_admission_unavailable")
+        return True
     if type(artifact_target) is str and artifact_target in {"address_overlay_rekey", "address_overlay_compact"}:
         from process.provider_directory_address_overlay_rekey import is_ordinary_overlay_rekey_request
 

@@ -9,7 +9,13 @@ import json
 from collections.abc import Iterable, Mapping, MutableMapping
 from typing import Any
 
-from api.provider_language import language_identity, normalize_language_value
+from api.provider_language import (
+    BCP47_SYSTEM,
+    display_for_language_code,
+    fold_language_region_identity,
+    language_identity,
+    normalize_language_value,
+)
 from api.provider_profile_display import display_value
 
 LanguageEntry = tuple[Mapping[str, Any], dict[str, Any]]
@@ -30,9 +36,7 @@ def fhir_support_count(fhir_fact: Mapping[str, Any]) -> int:
 def evidence_value_key(fact_type: str, fact_value: Any) -> str:
     """Return an evidence filter key aligned with public language identity."""
     comparable_value = (
-        language_identity(fact_value)
-        if fact_type == "language"
-        else fact_value
+        fold_language_region_identity(language_identity(fact_value)) if fact_type == "language" else fact_value
     )
     return json.dumps(
         comparable_value,
@@ -57,9 +61,8 @@ def _entries_by_identity(
         if normalized_language is None:
             continue
         identity, canonical_language_by_field = normalized_language
-        entries_by_identity.setdefault(identity, []).append(
-            (language_fact, canonical_language_by_field)
-        )
+        merged_identity = fold_language_region_identity(identity) or identity
+        entries_by_identity.setdefault(merged_identity, []).append((language_fact, canonical_language_by_field))
     return entries_by_identity
 
 
@@ -74,11 +77,30 @@ def _endpoint_by_source_id(
 
 
 def _canonical_language_by_field(entries: list[LanguageEntry]) -> dict[str, Any]:
-    canonical_language_by_field = dict(entries[0][1])
-    if any(
-        language_by_field.get("preferred") is True
+    codes = {
+        str(language_by_field["codes"][0]["code"])
         for _fact, language_by_field in entries
-    ):
+        if isinstance(language_by_field.get("codes"), list)
+        and language_by_field["codes"]
+        and isinstance(language_by_field["codes"][0], Mapping)
+        and language_by_field["codes"][0].get("code")
+    }
+    if len(codes) > 1:
+        folded = fold_language_region_identity(("code", min(codes)))
+        canonical_code = folded[1] if folded is not None else min(codes)
+        canonical_display = display_for_language_code(canonical_code) or canonical_code
+        canonical_language_by_field: dict[str, Any] = {
+            "codes": [
+                {
+                    "system": BCP47_SYSTEM,
+                    "code": canonical_code,
+                    "display": canonical_display,
+                }
+            ]
+        }
+    else:
+        canonical_language_by_field = dict(entries[0][1])
+    if any(language_by_field.get("preferred") is True for _fact, language_by_field in entries):
         canonical_language_by_field["preferred"] = True
     warnings = {
         str(language_by_field.get("normalization_warning"))
@@ -86,13 +108,9 @@ def _canonical_language_by_field(entries: list[LanguageEntry]) -> dict[str, Any]
         if language_by_field.get("normalization_warning")
     }
     if "multiple_source_language_codes" in warnings:
-        canonical_language_by_field["normalization_warning"] = (
-            "multiple_source_language_codes"
-        )
+        canonical_language_by_field["normalization_warning"] = "multiple_source_language_codes"
     elif warnings:
-        canonical_language_by_field["normalization_warning"] = (
-            "source_code_display_mismatch"
-        )
+        canonical_language_by_field["normalization_warning"] = "source_code_display_mismatch"
     return canonical_language_by_field
 
 
@@ -101,8 +119,7 @@ def _base_language_fact(entries: list[LanguageEntry]) -> Mapping[str, Any]:
     return min(
         language_facts,
         key=lambda language_fact: (
-            "state_regulator"
-            not in _string_values(language_fact.get("source_kinds")),
+            "state_regulator" not in _string_values(language_fact.get("source_kinds")),
             json.dumps(
                 language_fact,
                 sort_keys=True,
@@ -142,20 +159,10 @@ def _provenance_sets(
     language_facts: Iterable[Mapping[str, Any]],
 ) -> tuple[set[str], set[str], set[str]]:
     facts = list(language_facts)
-    source_kinds = set().union(
-        *(_string_values(fact.get("source_kinds")) for fact in facts)
-    )
-    source_ids = set().union(
-        *(_string_values(fact.get("source_ids")) for fact in facts)
-    )
-    source_record_ids = set().union(
-        *(_string_values(fact.get("source_record_ids")) for fact in facts)
-    )
-    source_record_ids.update(
-        str(fact.get("source_record_id"))
-        for fact in facts
-        if fact.get("source_record_id")
-    )
+    source_kinds = set().union(*(_string_values(fact.get("source_kinds")) for fact in facts))
+    source_ids = set().union(*(_string_values(fact.get("source_ids")) for fact in facts))
+    source_record_ids = set().union(*(_string_values(fact.get("source_record_ids")) for fact in facts))
+    source_record_ids.update(str(fact.get("source_record_id")) for fact in facts if fact.get("source_record_id"))
     return source_kinds, source_ids, source_record_ids
 
 
@@ -190,21 +197,12 @@ def _independent_source_count(
     endpoint_by_source_id: Mapping[str, str],
     state_source_count: int,
 ) -> int:
-    endpoint_ids = {
-        endpoint_by_source_id[source_id]
-        for source_id in source_ids
-        if source_id in endpoint_by_source_id
-    }
+    endpoint_ids = {endpoint_by_source_id[source_id] for source_id in source_ids if source_id in endpoint_by_source_id}
     fhir_independent_floor = max(
-        (
-            int(fact.get("independent_source_count") or 0)
-            for fact in fhir_facts
-        ),
+        (int(fact.get("independent_source_count") or 0) for fact in fhir_facts),
         default=0,
     )
-    return state_source_count + (
-        max(len(endpoint_ids), fhir_independent_floor, 1) if fhir_facts else 0
-    )
+    return state_source_count + (max(len(endpoint_ids), fhir_independent_floor, 1) if fhir_facts else 0)
 
 
 def _support_counts(
@@ -214,44 +212,29 @@ def _support_counts(
     endpoint_by_source_id: Mapping[str, str],
 ) -> tuple[int, int, int]:
     """Count record support, logical feeds, and independent source systems."""
-    state_facts = [
-        fact
-        for fact in language_facts
-        if "state_regulator" in _string_values(fact.get("source_kinds"))
-    ]
+    state_facts = [fact for fact in language_facts if "state_regulator" in _string_values(fact.get("source_kinds"))]
     fhir_facts = [
-        fact
-        for fact in language_facts
-        if "provider_directory_fhir"
-        in _string_values(fact.get("source_kinds"))
+        fact for fact in language_facts if "provider_directory_fhir" in _string_values(fact.get("source_kinds"))
     ]
     state_source_count = 1 if state_facts else 0
     state_support_floor = max(
         (int(fact.get("assertion_count") or 1) for fact in state_facts),
         default=0,
     )
-    state_support = (
-        max(len(source_record_ids), state_support_floor) if state_facts else 0
-    )
+    state_support = max(len(source_record_ids), state_support_floor) if state_facts else 0
     fhir_support_floor = max(
-        (
-            max(int(fact.get("assertion_count") or 0), fhir_support_count(fact))
-            for fact in fhir_facts
-        ),
+        (max(int(fact.get("assertion_count") or 0), fhir_support_count(fact)) for fact in fhir_facts),
         default=0,
     )
     assertion_count = max(
-        state_support
-        + (max(len(source_ids), fhir_support_floor) if fhir_facts else 0),
+        state_support + (max(len(source_ids), fhir_support_floor) if fhir_facts else 0),
         1,
     )
     fhir_source_floor = max(
         (int(fact.get("source_count") or 0) for fact in fhir_facts),
         default=0,
     )
-    source_count = state_source_count + (
-        max(len(source_ids), fhir_source_floor, 1) if fhir_facts else 0
-    )
+    source_count = state_source_count + (max(len(source_ids), fhir_source_floor, 1) if fhir_facts else 0)
     independent_source_count = _independent_source_count(
         fhir_facts,
         source_ids,
@@ -306,10 +289,7 @@ def canonical_language_items(
 ) -> list[dict[str, Any]]:
     """Semantically merge state and FHIR representations of each language."""
     endpoint_index = _endpoint_by_source_id(fhir_source_rows)
-    return [
-        _merged_language_fact(entries, endpoint_index)
-        for entries in _entries_by_identity(language_facts).values()
-    ]
+    return [_merged_language_fact(entries, endpoint_index) for entries in _entries_by_identity(language_facts).values()]
 
 
 def canonicalize_language_category(
@@ -320,19 +300,13 @@ def canonicalize_language_category(
 ) -> None:
     """Replace raw language facts with canonical items and preserve null state."""
     language_facts = [
-        language_fact
-        for language_fact in language_group.get("items", [])
-        if isinstance(language_fact, Mapping)
+        language_fact for language_fact in language_group.get("items", []) if isinstance(language_fact, Mapping)
     ]
     language_group["items"] = canonical_language_items(
         language_facts,
         fhir_source_rows=fhir_source_rows,
     )
     empty_availability = (
-        "not_reported"
-        if fallback_availability in {"available", "not_reported"}
-        else fallback_availability
+        "not_reported" if fallback_availability in {"available", "not_reported"} else fallback_availability
     )
-    language_group["availability"] = (
-        "available" if language_group["items"] else empty_availability
-    )
+    language_group["availability"] = "available" if language_group["items"] else empty_availability

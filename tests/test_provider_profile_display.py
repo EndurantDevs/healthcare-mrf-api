@@ -154,6 +154,51 @@ from api.provider_profile_display import display_value
         ),
         (
             "new_patient_acceptance",
+            {"code": "existptfam"},
+            "Existing patients and family only",
+        ),
+        ("telehealth", {"supported": True}, "Telehealth: Yes"),
+        ("telehealth", {"supported": False}, "Telehealth: No"),
+        (
+            "role_context",
+            {
+                "role_codes": [{"code": "pcp", "display": "Primary care"}],
+                "telehealth": [{"supported": False}],
+            },
+            "Primary care (pcp)",
+        ),
+        (
+            "qualification_detail",
+            {
+                "code_codes": [{"code": "207L00000X", "display": "Anesthesiology"}],
+                "issuer_display": "CMS",
+            },
+            "Anesthesiology (207L00000X)",
+        ),
+        (
+            "license",
+            {
+                "identifiers": [
+                    {
+                        "type_codes": [
+                            {
+                                "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                                "code": "SL",
+                            }
+                        ],
+                        "value": "EX-900001",
+                    }
+                ]
+            },
+            "License number: EX-900001",
+        ),
+        (
+            "license",
+            {"state": "EX", "license_number": "EX-900002"},
+            "EX license: EX-900002",
+        ),
+        (
+            "new_patient_acceptance",
             {"code": "nopt"},
             "Not accepting new patients",
         ),
@@ -177,27 +222,19 @@ from api.provider_profile_display import display_value
                 "address_status": "payer_directory_candidate",
                 "tin_status": "unavailable_from_uhc_source",
             },
-            (
-                "Example UHC Facility — payer-directory candidate location; "
-                "TIN unavailable from UHC source"
-            ),
+            ("Example UHC Facility — payer-directory candidate location; TIN unavailable from UHC source"),
         ),
         (
             "plan_membership",
             {
-                "participating_organization": {
-                    "name": "Example UHC Facility"
-                },
+                "participating_organization": {"name": "Example UHC Facility"},
                 "plan_scope": {
                     "plan_id": "12345IL0010001",
                     "plan_year": 2026,
                 },
                 "ownership_status": "not_asserted",
             },
-            (
-                "Payer-reported plan membership: Example UHC Facility for "
-                "12345IL0010001 (2026); ownership not asserted"
-            ),
+            ("Payer-reported plan membership: Example UHC Facility for 12345IL0010001 (2026); ownership not asserted"),
         ),
         (
             "plan_membership",
@@ -261,9 +298,7 @@ def _structured_fhir_profile_by_key():
     }
     language_value_by_key = {"codes": [{"code": "fr", "display": "French"}]}
     role_value_by_key = {
-        "specialty_codes": [
-            {"code": "208600000X", "display": "Surgery Physician"}
-        ],
+        "specialty_codes": [{"code": "208600000X", "display": "Surgery Physician"}],
         "accepting_patients": [{"code": "newpt"}],
     }
     return {
@@ -290,17 +325,12 @@ def test_composer_formats_fhir_facts_for_people():
     expected_displays_by_category = {
         "certifications": ["Doctor of Medicine (MD)"],
         "languages": ["French (fr)"],
-        "services": [
-            "Surgery Physician (208600000X) — Accepting new patients"
-        ],
+        "services": ["Surgery Physician (208600000X) — Accepting new patients"],
     }
     for category, displays in expected_displays_by_category.items():
         profile_items = profile["categories"][category]["items"]
         assert [profile_item["display"] for profile_item in profile_items] == displays
-        assert all(
-            not profile_item["display"].startswith(("{", "["))
-            for profile_item in profile_items
-        )
+        assert all(not profile_item["display"].startswith(("{", "[")) for profile_item in profile_items)
 
 
 def test_composer_preserves_values_and_stable_item_ids():
@@ -325,8 +355,9 @@ def test_composer_preserves_values_and_stable_item_ids():
             profile_item["item_id"] for profile_item in repeated_profile_items
         ]
     fhir_facts_by_type = fhir_profile_by_key["facts"]
-    assert profile["categories"]["certifications"]["items"][0]["value"] == (
-        fhir_facts_by_type["credential"]["items"][0]["value"]
+    assert (
+        profile["categories"]["certifications"]["items"][0]["value"]
+        == (fhir_facts_by_type["credential"]["items"][0]["value"])
     )
     assert profile["categories"]["languages"]["items"][0]["value"] == {
         "codes": [
@@ -337,8 +368,9 @@ def test_composer_preserves_values_and_stable_item_ids():
             }
         ]
     }
-    assert profile["categories"]["services"]["items"][0]["value"] == (
-        fhir_facts_by_type["role_context"]["items"][0]["value"]
+    assert (
+        profile["categories"]["services"]["items"][0]["value"]
+        == (fhir_facts_by_type["role_context"]["items"][0]["value"])
     )
 
 
@@ -391,9 +423,7 @@ def _uhc_membership_value_by_field(source_lineage_by_field):
 
 def _uhc_profile_by_field():
     organization_value_by_field = _uhc_organization_value_by_field()
-    membership_value_by_field = _uhc_membership_value_by_field(
-        organization_value_by_field["source_lineage"]
-    )
+    membership_value_by_field = _uhc_membership_value_by_field(organization_value_by_field["source_lineage"])
     return {
         "generation_id": "fhir-generation",
         "sources": [
@@ -429,14 +459,9 @@ def test_composer_serves_uhc_organization_membership_and_exact_lineage():
 
     assert composed is not None
     organization_item = composed["categories"]["organizations"]["items"][0]
-    membership_item = composed["categories"]["network_participation"][
-        "items"
-    ][0]
+    membership_item = composed["categories"]["network_participation"]["items"][0]
     assert organization_item["value"]["tax_id"] is None
-    assert (
-        organization_item["value"]["tin_status"]
-        == "unavailable_from_uhc_source"
-    )
+    assert organization_item["value"]["tin_status"] == "unavailable_from_uhc_source"
     assert membership_item["type"] == "plan_membership"
     assert membership_item["value"]["ownership_status"] == "not_asserted"
     assert composed["sources"] == [

@@ -2964,15 +2964,15 @@ def _provider_directory_operation(
     metrics: dict[str, Any] | None = None,
 ) -> tuple[str, frozenset[str], str | None]:
     from api.provider_directory_sources import delta_directory_operation
-    from process.provider_directory_address_overlay_rekey import is_ordinary_overlay_rekey_request
+    from process.provider_directory_profile_fast_builder import ordinary_rebuild_or_rekey_operation
     from process.provider_directory_serving_recovery import is_recovery_request
 
     if (delta_operation := delta_directory_operation(params, _is_current_version_census_control)) is not None:
         return delta_operation
     if is_recovery_request("provider-directory-fhir", params):
         return _PROVIDER_DIRECTORY_SCOPED_ARTIFACT, _provider_directory_source_ids(params["source_ids"]), None
-    if is_ordinary_overlay_rekey_request(params):
-        return _PROVIDER_DIRECTORY_SCOPED_ARTIFACT, frozenset(), None
+    if (ordinary_op := ordinary_rebuild_or_rekey_operation(params, _PROVIDER_DIRECTORY_SCOPED_ARTIFACT)) is not None:
+        return ordinary_op
     if _is_current_version_census_control(params):
         return _PROVIDER_DIRECTORY_EXCLUSIVE, frozenset(), None
     if any(
@@ -3075,6 +3075,8 @@ def _has_provider_directory_operation_conflict(
         *scoped_artifact_kinds,
         _PROVIDER_DIRECTORY_SCOPED_SEED,
     }
+    if "profile_rebuild" in (requested_kind, active_kind):
+        return {requested_kind, active_kind} <= {"profile_rebuild", _PROVIDER_DIRECTORY_GLOBAL_PROFILE}
     if requested_kind == _PROVIDER_DIRECTORY_GLOBAL_PROFILE:
         return active_kind in profile_conflict_kinds
     if active_kind == _PROVIDER_DIRECTORY_GLOBAL_PROFILE:

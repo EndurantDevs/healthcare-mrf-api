@@ -219,3 +219,32 @@ async def test_postal_filter(monkeypatch):
     profile = profile_api.compose_source_filtered_profile(NPI, 2, state_projection=projection, fhir_profile=None)
     contact = next(item for item in profile["categories"]["contact"]["items"] if item["type"] == "contact")
     assert "address" not in contact["value"] and contact["value"]["value"] == "555-0100"
+
+
+def test_practitioner_fields_and_zero_role_practitioner():
+    practitioner_by_col = {
+        "role_id": None,
+        "new_patients": None,
+        "specialty_codes": None,
+        "organization_name": None,
+        "organization_npi": None,
+        "locations": None,
+        "endpoints": None,
+        "plans": None,
+        "networks": None,
+        "practitioner_gender": "female",
+        "practitioner_credentials": ["DO"],
+        "practitioner_taxonomy_codes": ["208100000X"],
+        "practitioner_license_states": ["EX", "EY"],
+        "practitioner_license_numbers": ["EX-100001", "EY-200002"],
+        "practitioner_license_codes": ["208100000X", "208100000X"],
+        "practitioner_medicare_enrolled": True,
+    }
+    projection = cms_npd.cms_npd_projection(NPI, _release(), [practitioner_by_col])
+    assert projection is not None
+    assert _items(projection, "demographics")[0]["display"] == "Female"
+    assert _items(projection, "certifications")[0]["display"] == "Reported credential: DO"
+    license_displays = [item["display"] for item in _items(projection, "licenses")]
+    assert license_displays == ["EX license: EX-100001", "EY license: EY-200002"]
+    assert _items(projection, "network_participation")[0]["display"] == "Medicare enrollment: Yes"
+    assert projection["evidence"]["records"][0]["resource_type"] == "Practitioner"
