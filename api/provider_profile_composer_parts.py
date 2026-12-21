@@ -11,7 +11,7 @@ from typing import Any, Iterable, Mapping
 
 from api.provider_language import fold_language_region_identity, language_identity
 from api.provider_language_merge import fhir_support_count
-from api.provider_profile_display import display_value
+from api.provider_profile_display import canonical_acceptance_value, display_value
 from api.provider_profile_public_facts import (
     _FHIR_CATEGORY_BY_FACT,
     _public_fhir_fact,
@@ -138,9 +138,16 @@ def _initialize_composed_profile(
     return profile, categories, language_availability
 
 
+def _canonical_fhir_value(fact_type: object, field_value: Any) -> Any:
+    if str(fact_type) == "new_patient_acceptance":
+        return canonical_acceptance_value(field_value)
+    return field_value
+
+
 def _fhir_fact_item_key(fact_type: object, field_value: Any) -> tuple[str, str]:
     """Build the equality key used for cross-source fact merging."""
-    return str(fact_type), json.dumps(field_value, sort_keys=True, default=str)
+    canonical_value = _canonical_fhir_value(fact_type, field_value)
+    return str(fact_type), json.dumps(canonical_value, sort_keys=True, default=str)
 
 
 def _existing_items_by_fhir_key(
@@ -156,6 +163,39 @@ def _existing_items_by_fhir_key(
         if existing_item.get("source_record_id") and "cms_doctors" not in existing_item.get("source_kinds", []):
             existing_item["source_kinds"] = sorted({*existing_item.get("source_kinds", []), "state_regulator"})
     return existing_items_by_key
+
+
+def _update_merged_fhir_counts(
+    existing_item: dict[str, Any],
+    profile_item: Mapping[str, Any],
+    *,
+    has_existing_fhir: bool,
+    existing_support_count: int,
+    non_fhir_source_count: int,
+    merged_source_ids: list[Any],
+) -> None:
+    fhir_support_total = fhir_support_count(profile_item)
+    if has_existing_fhir:
+        existing_item["assertion_count"] = max(
+            existing_support_count,
+            fhir_support_total,
+            len(merged_source_ids) + non_fhir_source_count,
+        )
+        for count_field in ("source_count", "independent_source_count"):
+            if profile_item.get(count_field) is not None or existing_item.get(count_field) is not None:
+                existing_count = int(existing_item.get(count_field) or 0)
+                incoming_count = int(profile_item.get(count_field) or 0) + non_fhir_source_count
+                existing_item[count_field] = max(
+                    existing_count,
+                    incoming_count,
+                    len(merged_source_ids) + non_fhir_source_count,
+                )
+        return
+    existing_item["assertion_count"] = existing_support_count + fhir_support_total
+    non_fhir_increment = max(non_fhir_source_count, 1)
+    for count_field in ("source_count", "independent_source_count"):
+        if profile_item.get(count_field) is not None:
+            existing_item[count_field] = int(profile_item[count_field]) + non_fhir_increment
 
 
 def _merge_existing_fhir_item(
@@ -185,17 +225,20 @@ def _merge_existing_fhir_item(
     }
     if fhir_assertion_by_field not in existing_item["assertions"]:
         existing_item["assertions"].append(fhir_assertion_by_field)
-    fhir_support_total = fhir_support_count(profile_item)
-    existing_item["assertion_count"] = (
-        max(existing_support_count, fhir_support_total)
-        if has_existing_fhir
-        else existing_support_count + fhir_support_total
+    non_fhir_source_count = len(
+        [kind for kind in existing_item.get("source_kinds", []) if kind != "provider_directory_fhir"]
     )
+    merged_source_ids = sorted({*existing_item.get("source_ids", []), *profile_item.get("source_ids", [])})
     existing_item["source_kinds"] = sorted({*existing_item.get("source_kinds", []), "provider_directory_fhir"})
-    existing_item["source_ids"] = sorted({*existing_item.get("source_ids", []), *profile_item.get("source_ids", [])})
-    for count_field in ("source_count", "independent_source_count"):
-        if profile_item.get(count_field) is not None:
-            existing_item[count_field] = int(profile_item[count_field]) + 1
+    existing_item["source_ids"] = merged_source_ids
+    _update_merged_fhir_counts(
+        existing_item,
+        profile_item,
+        has_existing_fhir=has_existing_fhir,
+        existing_support_count=existing_support_count,
+        non_fhir_source_count=non_fhir_source_count,
+        merged_source_ids=merged_source_ids,
+    )
 
 
 def _new_fhir_profile_item(
@@ -203,7 +246,7 @@ def _new_fhir_profile_item(
     profile_item: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Normalize one FHIR-only assertion into the public profile shape."""
-    field_value = profile_item.get("value")
+    field_value = _canonical_fhir_value(fact_type, profile_item.get("value"))
     return {
         "type": str(fact_type),
         "display": display_value(str(fact_type), field_value),

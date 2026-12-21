@@ -145,6 +145,18 @@ def _license_display(value: Mapping[str, Any]) -> str:
     return ""
 
 
+def canonical_acceptance_value(value: Any) -> Any:
+    """Strip per-network reference keys from new_patient_acceptance values when other fields exist."""
+    if not isinstance(value, Mapping):
+        return value
+    stripped_by_field = {
+        field_name: field_value
+        for field_name, field_value in value.items()
+        if not str(field_name).endswith(_REFERENCE_SUFFIXES)
+    }
+    return stripped_by_field if stripped_by_field else value
+
+
 def _acceptance_display(value: Any) -> str:
     codes = _labels_from_codes(value)
     labels = [

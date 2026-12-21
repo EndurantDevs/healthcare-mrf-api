@@ -16,7 +16,7 @@ from api.provider_language import (
     language_identity,
     normalize_language_value,
 )
-from api.provider_profile_display import display_value
+from api.provider_profile_display import canonical_acceptance_value, display_value
 
 LanguageEntry = tuple[Mapping[str, Any], dict[str, Any]]
 
@@ -34,10 +34,13 @@ def fhir_support_count(fhir_fact: Mapping[str, Any]) -> int:
 
 
 def evidence_value_key(fact_type: str, fact_value: Any) -> str:
-    """Return an evidence filter key aligned with public language identity."""
-    comparable_value = (
-        fold_language_region_identity(language_identity(fact_value)) if fact_type == "language" else fact_value
-    )
+    """Return an evidence filter key aligned with public language and acceptance identity."""
+    if fact_type == "language":
+        comparable_value: Any = fold_language_region_identity(language_identity(fact_value))
+    elif fact_type == "new_patient_acceptance":
+        comparable_value = canonical_acceptance_value(fact_value)
+    else:
+        comparable_value = fact_value
     return json.dumps(
         comparable_value,
         sort_keys=True,
