@@ -480,21 +480,24 @@ async def test_native_inventory_scope_state_oid_snapshot_and_first_row_bounds(in
 @pytest.mark.asyncio
 async def test_retained_fhir_profile_sources_sql_extracts_typed_source_aliases_postgres(inventory_db, monkeypatch):
     from process import registry_source_recipe_store as recipes
+    from process.network_compact_layout import CompactAddressRelation
     from process.network_serving_read import PinnedNetworkServingManifest
     from tests.test_registry_typed_source_recipe import _recipe as _typed_fhir_recipe
 
     context = inventory_db
     typed_recipe = _typed_fhir_recipe()
+    contribution, derivation = _metadata(typed_recipe)
     entry = make_source_inventory_entry(
         1,
         typed_recipe,
-        contribution=typed_contribution_summary(typed_recipe, (42,), 1),
+        contribution=contribution,
+        office_derivation=derivation,
     )
     entries = (entry,)
     copy_target = await _new_target(
         context,
         entries,
-        source_contributions=contribution_summary_v3(source_inventory_root(entries), (entry.contribution_summary,)),
+        source_contributions=typed_contribution_summary(source_inventory_root(entries), (contribution,)),
     )
     await _write(context, copy_target, entries)
     async with context.fixture.connection.transaction(isolation="repeatable_read"):
@@ -505,17 +508,23 @@ async def test_retained_fhir_profile_sources_sql_extracts_typed_source_aliases_p
         )
         await context.fixture.connection.execute(
             f'UPDATE "{context.fixture.control_schema}".network_membership_candidate '
-            "SET state='published' WHERE candidate_id=$1::uuid",
+            "SET state='published', index_ready=TRUE WHERE candidate_id=$1::uuid",
+            copy_target.candidate_id,
+        )
+        source_generations_raw = await context.fixture.connection.fetchval(
+            f'SELECT source_generations::text FROM "{context.fixture.control_schema}".network_membership_candidate '
+            "WHERE candidate_id=$1::uuid",
             copy_target.candidate_id,
         )
     pinned = PinnedNetworkServingManifest(
         generation_id=1,
-        schema_name=copy_target.schema_name,
         candidate_id=copy_target.candidate_id,
+        schema_name=copy_target.schema_name,
         schema_revision=1,
-        source_generations={},
+        source_generations=json.loads(source_generations_raw),
         approved_custom_revision=0,
         manifest_sha256="a" * 64,
+        address_relation=CompactAddressRelation(copy_target.schema_name, "entity_address_unified"),
     )
     monkeypatch.setattr(recipes, "resolve_network_serving_manifest", AsyncMock(return_value=pinned))
     async with context.coverage_reader.transaction(isolation="repeatable_read", readonly=True):

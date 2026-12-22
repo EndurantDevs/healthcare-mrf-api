@@ -187,7 +187,7 @@ def test_restore_migration_is_single_alembic_head() -> None:
     script_dir = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
     migration = _load_migration("ptg_restore_head_check")
     assert migration.revision == "20261216220000_restore_ptg_code_uniqueness_and_graph_lookup"
-    assert script_dir.get_heads() == ["20261220030000_grant_address_alias_artifact_state_reader"]
+    assert script_dir.get_heads() == ["20261222180000_grant_terminology_and_places_reader"]
     assert (
         script_dir.get_revision("20261217120000_replay_address_canon_v9_and_evidence_match_v2").down_revision
         == "20261217130000_hospital_pricing_analytics_summary"
