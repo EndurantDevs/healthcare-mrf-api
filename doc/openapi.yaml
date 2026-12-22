@@ -5322,8 +5322,11 @@ paths:
           in: query
           schema:
             type: boolean
-            default: true
-          description: Include the deduplicated insurer Provider Directory profile when available
+            default: false
+          description: >
+            Include the legacy raw Provider Directory profile when available
+            (opt-in; prefer GET /npi/id/{npi}/profile for the categorized
+            cross-source provider profile)
         - name: extra_info
           in: query
           schema:
@@ -20121,9 +20124,10 @@ components:
             $ref: '#/components/schemas/NpiOtherName'
         provider_directory_profile:
           $ref: '#/components/schemas/ProviderDirectoryProfile'
+          description: Legacy raw Provider Directory profile, returned only when include_profile is true
         provider_directory_profile_evidence:
           $ref: '#/components/schemas/ProviderDirectoryProfileEvidence'
-          description: Per-fact source evidence, returned only when include_evidence is true
+          description: Per-fact source evidence, returned only when include_profile and include_evidence are true
       additionalProperties: true
     ProviderDirectoryProfile:
       type: object

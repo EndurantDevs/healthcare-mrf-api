@@ -189,6 +189,7 @@ async def test_plain_and_native_batches_share_scoped_metadata_projection(
     """The public body shape must not bypass the existing exact-office metadata projection."""
     context = native_network_batch
     context.retained["plans_network_array"] = [-17]
+    context.retained["aca_network_array"] = ["net-17"]
     context.hydration.return_value = {context.member: [deepcopy(context.retained)]}
     monkeypatch.setattr(npi, "_attach_selected_address_source_details", AsyncMock())
 
@@ -202,6 +203,7 @@ async def test_plain_and_native_batches_share_scoped_metadata_projection(
         for provider in projected:
             for office in provider["address_list"]:
                 office.pop("plans_network_array", None)
+                office.pop("aca_network_array", None)
                 office["network_memberships"] = [{"network_id": 42, "location_id": context.retained["address_key"]}]
         return projected
 
@@ -221,12 +223,13 @@ async def test_plain_and_native_batches_share_scoped_metadata_projection(
     if scoped:
         context.bind_reader.assert_awaited_once()
         projection.assert_awaited_once()
-        assert "plans_network_array" not in office
+        assert "plans_network_array" not in office and "aca_network_array" not in office
         assert office["network_memberships"] == [{"network_id": 42, "location_id": context.retained["address_key"]}]
         assert reply.headers["X-Network-Generation"] == "12"
     else:
         context.bind_reader.assert_not_awaited()
-        assert office["plans_network_array"] == [-17] and "network_memberships" not in office
+        assert "plans_network_array" not in office
+        assert office["aca_network_array"] == ["net-17"] and "network_memberships" not in office
         assert "X-Network-Generation" not in reply.headers
 
 

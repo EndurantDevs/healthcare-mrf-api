@@ -2202,7 +2202,7 @@ async def test_get_npi_cache_rolls_from_profile_fallback_to_adopted_singleton(
         build_details,
     )
     request = types.SimpleNamespace(
-        args={},
+        args={"include_profile": "true"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
 
@@ -2660,7 +2660,7 @@ async def test_canonical_stored_geocode_never_persists(monkeypatch, with_profile
         CompactAddressRelation("network_candidate_" + candidate_id.hex, "entity_address_unified"),
     )
     app = _NpiEndpointTestApp({"NPI_API_UPDATE_GEOCODE": True}, close_tasks=True)
-    request = types.SimpleNamespace(args={"lookup_stored_geocode": "1"}, app=app)
+    request = types.SimpleNamespace(args={"lookup_stored_geocode": "1", "include_profile": "true"}, app=app)
     with network_address_read_scope(manifest, (42,)):
         response = await npi_module.get_npi(request, "1518379601")
     response_body = json.loads(response.body)

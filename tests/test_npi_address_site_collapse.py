@@ -390,7 +390,7 @@ def test_unscoped_hydration_preserves_alias_networks_contact_and_exact_winner_so
     (merged,) = _merge_hydrated_location_candidates(collapsed, [winner_hydrated, alias_hydrated])
     finalized = npi_module._finalize_public_provider_address(merged, include_sources=False, include_evidence=False)
     assert finalized["aca_network_array"] == [42, 84]
-    assert finalized["plans_network_array"] == [99]
+    assert "plans_network_array" not in finalized
     assert finalized["telephone_number"] == "512-555-0100"
     assert (finalized["source_count"], finalized["independent_source_count"], finalized["multi_source_confirmed"]) == (
         1,

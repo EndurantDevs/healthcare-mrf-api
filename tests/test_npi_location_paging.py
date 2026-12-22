@@ -551,14 +551,16 @@ async def test_internal_detail_empty_args_ignore_browser_values(monkeypatch):
 
     profile_read = AsyncMock(return_value=None)
     monkeypatch.setattr(provider_profile_network_read, "read_detail_directory_profile", profile_read)
-    request = _real_detail_request({"address_grouping": "invalid", "address_limit": "1", "debug": "true"})
+    request = _real_detail_request(
+        {"address_grouping": "invalid", "address_limit": "1", "debug": "true", "include_profile": "true"}
+    )
     original_args = deepcopy(dict(request.args))
     operation_response = await npi_module.read_npi_detail(request, "1234567890", native_args=MappingProxyType({}))
     payload = json.loads(operation_response.body)
     assert payload["address_pagination"]["limit"] == npi_module.NPI_DETAIL_ADDRESS_DEFAULT_LIMIT
     assert [address["address_key"] for address in payload["address_list"]] == [ADDRESS_A, ADDRESS_C, ADDRESS_B]
     assert "include_evidence" not in route_calls["build"][0]
-    profile_read.assert_awaited_once_with(None, 1234567890, include_evidence=False)
+    profile_read.assert_not_awaited()
     assert dict(request.args) == original_args
 
 

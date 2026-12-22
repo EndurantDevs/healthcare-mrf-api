@@ -16,7 +16,7 @@ class NpiDetailCacheIdentity:
     lookup_stored_geocode: bool
     include_sources: bool = False
     include_evidence: bool = False
-    include_profile: bool = True
+    include_profile: bool = False
     profile_generation: str | None = None
     profile_serving_identity: str | None = None
     address_overlay_serving_identity: str | None = None
