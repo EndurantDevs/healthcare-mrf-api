@@ -29,6 +29,8 @@ async def test_profile_source_catalog_identifies_only_registered_profile_importe
         "connecticut-dcp-profile": {"source_key": "connecticut-dcp", "display_name": "Connecticut DPH/DCP"},
         "colorado-dora-profile": {"source_key": "colorado-dora", "display_name": "Colorado DORA"},
         "virginia-bom-profile": {"source_key": "virginia-bom", "display_name": "Virginia Board of Medicine"},
+        "new-jersey-njhcp-profile": {"source_key": "new-jersey-njhcp", "display_name": "New Jersey NJHCP"},
+        "maryland-mbp-profile": {"source_key": "maryland-mbp", "display_name": "Maryland Board of Physicians"},
     }
     assert all(
         entry["enqueue_adapter"] == "arq_single_job" for entry in entries if entry["name"] in profile_by_importer

@@ -20,6 +20,8 @@ PROFILE_SOURCES: dict[str, dict[str, str]] = {
     "connecticut-dcp-profile": {"source_key": "connecticut-dcp", "display_name": "Connecticut DPH/DCP"},
     "colorado-dora-profile": {"source_key": "colorado-dora", "display_name": "Colorado DORA"},
     "virginia-bom-profile": {"source_key": "virginia-bom", "display_name": "Virginia Board of Medicine"},
+    "new-jersey-njhcp-profile": {"source_key": "new-jersey-njhcp", "display_name": "New Jersey NJHCP"},
+    "maryland-mbp-profile": {"source_key": "maryland-mbp", "display_name": "Maryland Board of Physicians"},
 }
 
 STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
@@ -107,6 +109,20 @@ STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "target_module": "process.virginia_profile",
         "target_function": "import_profiles",
     },
+    "new-jersey-njhcp-profile": {
+        "queue": "arq:NewJerseyNJHCPProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.new_jersey_profile",
+        "target_function": "import_profiles",
+    },
+    "maryland-mbp-profile": {
+        "queue": "arq:MarylandMBPProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.maryland_profile",
+        "target_function": "import_profiles",
+    },
 }
 
 STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
@@ -122,6 +138,8 @@ STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
         "connecticut-dcp-profile",
         "colorado-dora-profile",
         "virginia-bom-profile",
+        "new-jersey-njhcp-profile",
+        "maryland-mbp-profile",
     }
 )
 
