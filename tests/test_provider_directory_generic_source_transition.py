@@ -51,6 +51,7 @@ from process import trinity_health_michigan_directory_capture as trinity_health_
 from process import truassure_dental_directory_capture as truassure_dental
 from process import uha_directory_capture as uha
 from process import unum_vision_directory_capture as unum_vision
+from process import valenz_health_directory_capture as valenz_health
 from process import vba_vision_directory_capture as vba_vision
 from process import vision_care_direct_directory_capture as vision_care_direct
 from process import willamette_dental_directory_capture as willamette_dental
@@ -2122,6 +2123,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         ohio_ppo_connect,
         trinity_health_michigan,
         henry_ford,
+        valenz_health,
     ],
     ids=[
         "generic",
@@ -2161,6 +2163,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "ohio_ppo_connect",
         "trinity_health_michigan",
         "henry_ford",
+        "valenz_health",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):

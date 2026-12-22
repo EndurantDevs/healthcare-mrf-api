@@ -95,6 +95,7 @@ from process import truassure_dental_directory_integration as truassure_dental_d
 from process import uha_directory_integration as uha_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
+from process import valenz_health_directory_integration as valenz_health_directory
 from process import vba_vision_directory_integration as vba_vision_directory
 from process import vision_care_direct_directory_integration as vision_care_direct_directory
 from process import vsp_directory_integration as vsp_directory
@@ -929,6 +930,7 @@ LOCATOR_ADAPTERS = (
     ohio_ppo_connect_directory,
     trinity_health_michigan_directory,
     henry_ford_directory,
+    valenz_health_directory,
     *ROSTER_ADAPTERS,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
