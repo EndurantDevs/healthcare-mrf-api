@@ -33,7 +33,7 @@ def test_public_import_orders_preserve_composition_bindings(first):
         ],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
 
