@@ -322,6 +322,11 @@ from api.provider_profile import (
     compose_source_filtered_profile,
     fetch_provider_profile_projection,
 )
+from api.provider_profile_composer_parts import (
+    profile_query_flags,
+    project_lean_provider_profile,
+    warm_profile_specialty_cache,
+)
 from api.provider_profile_snapshot import (
     PROFILE_CANONICAL_TARGETS_SQL,
     profile_serving_targets_sql,
@@ -10682,6 +10687,9 @@ class _ProviderProfileQuery:
     min_address_sources: int = 0
     min_address_score: int = 0
     strict_address_score: bool = False
+    include_sources: bool = False
+    debug: bool = False
+    has_explicit_category_filter: bool = False
 
 
 class _ProviderProfileQueryError(ValueError):
@@ -10782,56 +10790,30 @@ def _provider_profile_requested_categories(
     return requested_categories
 
 
-def _provider_profile_query_from_args(
-    request_args: Any,
-) -> _ProviderProfileQuery:
-    page_category = _normalize_text_filter(
-        request_args.get("category"),
-        param_name="category",
-        max_length=64,
-    )
-    requested_generation_id = _provider_profile_generation_id(
-        request_args,
-    )
+def _provider_profile_query_from_args(request_args: Any) -> _ProviderProfileQuery:
+    page_category = _normalize_text_filter(request_args.get("category"), param_name="category", max_length=64)
+    requested_generation_id = _provider_profile_generation_id(request_args)
     raw_categories = request_args.get("categories")
-    _assert_provider_profile_query_scope(
-        request_args,
-        page_category,
-        requested_generation_id,
-        raw_categories,
+    _assert_provider_profile_query_scope(request_args, page_category, requested_generation_id, raw_categories)
+    include_evidence, include_sources, is_debug, has_explicit_category_filter = profile_query_flags(
+        request_args, page_category, raw_categories, _is_truthy_arg
     )
     return _ProviderProfileQuery(
         min_address_sources=parse_min_address_sources(request_args),
         min_address_score=parse_min_address_score_with_flag(request_args)[0],
         strict_address_score=is_strict_address_score(request_args),
-        include_evidence=_is_truthy_arg(
-            request_args.get("include_evidence"),
-            default=False,
-        ),
-        include_sensitive=_is_truthy_arg(
-            request_args.get("include_sensitive"),
-            default=False,
-        ),
+        include_evidence=include_evidence,
+        include_sources=include_sources,
+        debug=is_debug,
+        has_explicit_category_filter=has_explicit_category_filter,
+        include_sensitive=_is_truthy_arg(request_args.get("include_sensitive"), default=False),
         page_category=page_category,
         requested_generation_id=requested_generation_id,
-        page_limit=_parse_bounded_int(
-            request_args.get("limit"),
-            param_name="limit",
-            default=25,
-            minimum=1,
-            maximum=50,
-        ),
+        page_limit=_parse_bounded_int(request_args.get("limit"), param_name="limit", default=25, minimum=1, maximum=50),
         page_offset=_parse_bounded_int(
-            request_args.get("offset"),
-            param_name="offset",
-            default=0,
-            minimum=0,
-            maximum=1_000_000,
+            request_args.get("offset"), param_name="offset", default=0, minimum=0, maximum=1_000_000
         ),
-        requested_categories=_provider_profile_requested_categories(
-            raw_categories,
-            page_category,
-        ),
+        requested_categories=_provider_profile_requested_categories(raw_categories, page_category),
     )
 
 
@@ -10890,10 +10872,12 @@ def _provider_profile_response_by_key(
     profile_by_key: dict[str, Any],
     query: _ProviderProfileQuery,
 ) -> dict[str, Any]:
-    response_by_key: dict[str, Any] = {
-        "npi": normalized_npi,
-        "provider_profile": profile_by_key,
-    }
+    returned_profile_by_key = (
+        profile_by_key
+        if query.include_sources
+        else project_lean_provider_profile(profile_by_key, preserve_empty_categories=query.has_explicit_category_filter)
+    )
+    response_by_key: dict[str, Any] = {"npi": normalized_npi, "provider_profile": returned_profile_by_key}
     if not query.include_evidence:
         return response_by_key
     evidence_by_key = compose_provider_profile_evidence(
@@ -10927,7 +10911,8 @@ async def get_provider_profile(request, npi):
     except _ProviderProfileQueryError as exc:
         return response.json(exc.response_by_key, status=exc.status)
     normalized_npi = int(npi)
-    async with provider_profile_read_snapshot(db, _runtime_db_schema()):
+    async with provider_profile_read_snapshot(db, _runtime_db_schema()) as session:
+        await warm_profile_specialty_cache(session)
         state_projection = await fetch_provider_profile_projection(normalized_npi)
         fhir_profile_map = await _fetch_provider_directory_profile_map(
             [normalized_npi],

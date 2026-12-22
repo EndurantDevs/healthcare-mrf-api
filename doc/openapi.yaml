@@ -4911,12 +4911,24 @@ paths:
             type: string
             pattern: '^[0-9a-f]{64}$'
           description: First-page generation pin; valid only with `category`.
+        - name: include_sources
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: Include full per-item provenance assertions, source descriptors, and source generations.
         - name: include_evidence
           in: query
           schema:
             type: boolean
             default: false
-          description: Include source evidence for only the returned facts.
+          description: Include source evidence for only the returned facts; implies `include_sources=true`.
+        - name: debug
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: Convenience flag equivalent to `include_sources=true` and `include_evidence=true`.
         - name: include_sensitive
           in: query
           schema:
@@ -12634,6 +12646,12 @@ components:
           type: string
           pattern: ^[12][0-9]{9}$
         include_evidence:
+          type: string
+          enum: ['true', 'false']
+        include_sources:
+          type: string
+          enum: ['true', 'false']
+        debug:
           type: string
           enum: ['true', 'false']
         include_sensitive:
@@ -20695,6 +20713,7 @@ components:
         - prescribing_authorizations
         - pharmacy_relationships
         - program_reports
+        - clinical_trials
     ProviderLanguageValue:
       type: object
       description: |
@@ -20897,16 +20916,9 @@ components:
     ProviderProfileFact:
       type: object
       required:
-        - item_id
         - type
         - display
         - value
-        - assertion_type
-        - verification_status
-        - sensitive
-        - public_default
-        - source_kinds
-        - assertion_count
       properties:
         item_id:
           type: string
@@ -21086,7 +21098,7 @@ components:
       additionalProperties: false
     ProviderProfessionalSummary:
       type: object
-      required: [label, text, authorship, basis]
+      required: [text]
       properties:
         label:
           type: string
@@ -21121,9 +21133,7 @@ components:
         - composer_version
         - npi
         - generation_id
-        - source_generations
         - categories
-        - sources
       properties:
         schema_version:
           type: string

@@ -468,9 +468,9 @@ def test_cms_credentials_preserve_fhir_issuer_period_and_source_generation_fence
     assert next(fact for fact in facts if fact["type"] == "qualification_detail")["value"] == qualification_by_field
     assert profile["categories"]["licenses"]["items"] == []
     assert profile["source_generations"]["cms_doctors"] == CMS_GENERATION
-    assert profile["composer_version"] == "provider-profile-composer/v13"
+    assert profile["composer_version"] == "provider-profile-composer/v14"
     current_generation = profile["generation_id"]
-    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v12")
+    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v13")
     previous_profile = profile_api.compose_provider_profile(
         NPI, state_projection=projection, fhir_profile=fhir_by_field
     )
@@ -487,12 +487,12 @@ async def test_cms_composer_change_rejects_previous_page_for_identical_source(mo
     )
     monkeypatch.setattr(npi_api, "fetch_provider_profile_projection", AsyncMock(return_value=projection))
     monkeypatch.setattr(npi_api, "_fetch_provider_directory_profile_map", AsyncMock(return_value={}))
-    request = SimpleNamespace(args={"category": "certifications", "limit": "1"})
-    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v12")
+    request = SimpleNamespace(args={"category": "certifications", "limit": "1", "include_sources": "true"})
+    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v13")
     previous = await npi_api.get_provider_profile(request, str(NPI))
     previous_profile = json.loads(previous.body)["provider_profile"]
     assert previous.status == 200
-    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v13")
+    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v14")
     current = await npi_api.get_provider_profile(request, str(NPI))
     current_profile = json.loads(current.body)["provider_profile"]
     assert current.status == 200

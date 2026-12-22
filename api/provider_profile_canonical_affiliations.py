@@ -331,6 +331,112 @@ def _academic_corroborated_fields(facts: list[dict[str, Any]]) -> list[str]:
     return corroborated_fields
 
 
+def _organization_profile(fact_value: Mapping[str, Any]) -> dict[str, Any] | None:
+    name = normalize_facility_name(
+        fact_value.get("name") or fact_value.get("organization_name") or fact_value.get("text")
+    )
+    if name is None:
+        return None
+    raw_npi = fact_value.get("npi")
+    npi = compact_text(str(raw_npi)) if raw_npi not in (None, "") and not isinstance(raw_npi, bool) else None
+    raw_tax_id = fact_value.get("tax_id")
+    tax_id = (
+        compact_text(str(raw_tax_id)) if raw_tax_id not in (None, "") and not isinstance(raw_tax_id, bool) else None
+    )
+    tin_status = compact_text(fact_value.get("tin_status")) or None
+    address_status = compact_text(fact_value.get("address_status")) or None
+    city, state = extract_location_parts(fact_value)
+    return {
+        "name": name,
+        "npi": npi,
+        "tax_id": tax_id,
+        "tin_status": tin_status,
+        "address_status": address_status,
+        "city": city,
+        "state": state,
+    }
+
+
+def _is_organization_compatible(left_fact: Mapping[str, Any], right_fact: Mapping[str, Any]) -> bool:
+    if visibility_key(left_fact) != visibility_key(right_fact):
+        return False
+    left_profile = _organization_profile(left_fact["value"])
+    right_profile = _organization_profile(right_fact["value"])
+    if left_profile is None or right_profile is None:
+        return False
+    if left_profile["name"] != right_profile["name"]:
+        return False
+    if left_profile["tin_status"] != right_profile["tin_status"]:
+        return False
+    if left_profile["address_status"] != right_profile["address_status"]:
+        return False
+    for field_name in ("npi", "tax_id", "city", "state"):
+        left_val, right_val = left_profile[field_name], right_profile[field_name]
+        if left_val is not None and right_val is not None and left_val != right_val:
+            return False
+    return True
+
+
+def _organization_core(fact: Mapping[str, Any]) -> tuple[Any, ...] | None:
+    profile = _organization_profile(fact["value"])
+    if profile is None:
+        return None
+    return (
+        profile["name"],
+        profile["npi"],
+        profile["tax_id"],
+        profile["tin_status"],
+        profile["address_status"],
+        profile["city"],
+        profile["state"],
+    )
+
+
+def _organization_corroborated_fields(facts: list[dict[str, Any]]) -> list[str]:
+    profiles = [_organization_profile(fact["value"]) for fact in facts]
+    if any(profile is None for profile in profiles):
+        return []
+    corroborated_fields = ["name"]
+    npis = {profile["npi"] for profile in profiles if profile is not None}
+    if None not in npis and len(npis) == 1:
+        corroborated_fields.append("npi")
+    return corroborated_fields
+
+
+def _copy_missing_organization_identifiers(merged_value: dict[str, Any], facts: list[dict[str, Any]]) -> None:
+    is_uhc_tin_unavailable = merged_value.get("tin_status") == "unavailable_from_uhc_source"
+    for field_name in ("npi", "tax_id"):
+        if (field_name == "tax_id" and is_uhc_tin_unavailable) or merged_value.get(field_name) not in (None, ""):
+            continue
+        for member_fact in facts:
+            member_value = member_fact.get("value")
+            if not isinstance(member_value, Mapping):
+                continue
+            candidate = member_value.get(field_name)
+            if candidate not in (None, "") and not isinstance(candidate, bool):
+                merged_value[field_name] = candidate
+                break
+
+
+def _finalize_merged_organization(merged_fact: dict[str, Any], facts: list[dict[str, Any]]) -> None:
+    merged_value = merged_fact.get("value")
+    if isinstance(merged_value, dict):
+        _copy_missing_organization_identifiers(merged_value, facts)
+    current_display = str(merged_fact.get("display") or "").strip()
+    if not current_display or not current_display.isupper():
+        return
+    mixed_displays = sorted(
+        {
+            str(fact.get("display") or "").strip()
+            for fact in facts
+            if str(fact.get("display") or "").strip() and not str(fact.get("display") or "").strip().isupper()
+        },
+        key=lambda display_text: (len(display_text), display_text),
+    )
+    if mixed_displays:
+        merged_fact["display"] = mixed_displays[0]
+
+
 _PRIVILEGES_POLICY = CanonicalPolicy(
     domain_tag="privilege/v1",
     eligible_types=frozenset({"staff_privilege"}),
@@ -345,6 +451,15 @@ _AFFILIATIONS_POLICY = CanonicalPolicy(
     core_identity=_affiliation_core,
     corroborated_fields=_affiliation_corroborated_fields,
     prefer_key=_affiliation_preference_key,
+)
+_ORGANIZATIONS_POLICY = CanonicalPolicy(
+    domain_tag="organization/v1",
+    eligible_types=frozenset({"organization"}),
+    is_compatible=_is_organization_compatible,
+    core_identity=_organization_core,
+    corroborated_fields=_organization_corroborated_fields,
+    post_merge=_finalize_merged_organization,
+    collapse_other_exact=True,
 )
 _NETWORK_ENROLLMENT_POLICY = CanonicalPolicy(
     domain_tag="network_enrollment/v1",
@@ -381,6 +496,15 @@ def canonicalize_affiliations_category(
 ) -> None:
     """Semantically canonicalize facility and professional affiliations with CCN fences."""
     canonicalize_semantic_category(category_group, _AFFILIATIONS_POLICY, fhir_source_rows=fhir_source_rows)
+
+
+def canonicalize_organizations_category(
+    category_group: MutableMapping[str, Any],
+    *,
+    fhir_source_rows: Iterable[Mapping[str, Any]] = (),
+) -> None:
+    """Case-insensitively canonicalize organizations while fencing NPI, TIN, and location status."""
+    canonicalize_semantic_category(category_group, _ORGANIZATIONS_POLICY, fhir_source_rows=fhir_source_rows)
 
 
 def canonicalize_network_participation_category(

@@ -12,6 +12,24 @@ from db.models import NUCCTaxonomy, TerminologySynonym
 SpecialtyEntries = dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
 SpecialtyKeyVariants = Callable[[str], tuple[str, ...]]
 
+_NUCC_LABEL_BY_CODE: dict[str, str] = {}
+
+
+def _formatted_nucc_label(classification: str, specialization: str, display_name: str) -> str:
+    if display_name:
+        return display_name
+    if classification and specialization:
+        return f"{classification} — {specialization}"
+    return classification or specialization
+
+
+def nucc_label_for_code(code: str) -> str | None:
+    """Return the cached human-readable NUCC label for a 10-character taxonomy code."""
+    normalized_code = str(code or "").strip().upper()
+    if not normalized_code:
+        return None
+    return _NUCC_LABEL_BY_CODE.get(normalized_code)
+
 
 def _index_entry(
     entries_by_variant: SpecialtyEntries,
@@ -42,6 +60,7 @@ async def _load_nucc_entries(session, key_variants: SpecialtyKeyVariants) -> Spe
     base_codes_by_classification: dict[str, list[str]] = {}
     codes_by_specialization: dict[str, list[str]] = {}
     codes_by_display: dict[str, list[str]] = {}
+    labels_by_code: dict[str, str] = {}
     for nucc_mapping in nucc_result.mappings():
         code = str(nucc_mapping.get("code") or "").strip().upper()
         if not code:
@@ -49,6 +68,9 @@ async def _load_nucc_entries(session, key_variants: SpecialtyKeyVariants) -> Spe
         classification = str(nucc_mapping.get("classification") or "").strip()
         specialization = str(nucc_mapping.get("specialization") or "").strip()
         display_name = str(nucc_mapping.get("display_name") or "").strip()
+        nucc_label = _formatted_nucc_label(classification, specialization, display_name)
+        if nucc_label:
+            labels_by_code[code] = nucc_label
         if classification:
             codes_by_classification.setdefault(classification, []).append(code)
             if not specialization:
@@ -57,6 +79,9 @@ async def _load_nucc_entries(session, key_variants: SpecialtyKeyVariants) -> Spe
             codes_by_specialization.setdefault(specialization, []).append(code)
         if display_name:
             codes_by_display.setdefault(display_name, []).append(code)
+    if labels_by_code:
+        _NUCC_LABEL_BY_CODE.clear()
+        _NUCC_LABEL_BY_CODE.update(labels_by_code)
 
     entries_by_variant: SpecialtyEntries = {}
     # Order matters: display names are the most specific, then specializations;
@@ -140,7 +165,7 @@ def _synonym_code(mapping) -> str:
         return ""
     try:
         return str((json.loads(metadata_raw) or {}).get("nucc_code") or "").strip().upper()
-    except (AttributeError, TypeError, ValueError):
+    except AttributeError, TypeError, ValueError:
         return ""
 
 
@@ -163,10 +188,7 @@ async def _load_synonym_codes(
             synonym_table.c.term_key.in_(variants),
         )
     )
-    return _sorted_codes([
-        _synonym_code(synonym_mapping)
-        for synonym_mapping in synonym_result.mappings()
-    ])
+    return _sorted_codes([_synonym_code(synonym_mapping) for synonym_mapping in synonym_result.mappings()])
 
 
 async def _load_matching_nucc_mappings(
@@ -209,10 +231,7 @@ def _matching_nucc_mappings(
 def _codes_from_nucc_mappings(
     nucc_mappings: list[Mapping[str, object]],
 ) -> tuple[str, ...]:
-    return _sorted_codes([
-        str(nucc_mapping.get("code") or "").strip().upper()
-        for nucc_mapping in nucc_mappings
-    ])
+    return _sorted_codes([str(nucc_mapping.get("code") or "").strip().upper() for nucc_mapping in nucc_mappings])
 
 
 def _resolve_nucc_entry(
@@ -227,11 +246,13 @@ def _resolve_nucc_entry(
     )
     if classification_mappings:
         all_codes = _codes_from_nucc_mappings(classification_mappings)
-        base_codes = _codes_from_nucc_mappings([
-            nucc_mapping
-            for nucc_mapping in classification_mappings
-            if not str(nucc_mapping.get("specialization") or "").strip()
-        ])
+        base_codes = _codes_from_nucc_mappings(
+            [
+                nucc_mapping
+                for nucc_mapping in classification_mappings
+                if not str(nucc_mapping.get("specialization") or "").strip()
+            ]
+        )
         return all_codes, base_codes or all_codes
 
     specialization_mappings = _matching_nucc_mappings(
@@ -277,5 +298,7 @@ async def load_dynamic_specialty_entry(
 
 def _normalized_term_value(value: object) -> str:
     return " ".join(
-        "".join(character if character.isalnum() and character.isascii() else " " for character in str(value or "").lower()).split()
+        "".join(
+            character if character.isalnum() and character.isascii() else " " for character in str(value or "").lower()
+        ).split()
     )

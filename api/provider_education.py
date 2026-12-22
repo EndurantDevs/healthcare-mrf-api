@@ -7,27 +7,207 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping, MutableMapping
 from datetime import date
+from typing import Any
 
 from api.provider_language_merge import _apply_provenance, _provenance_sets
+from api.provider_profile_canonical_core import normalize_state_code
 
 _INSTITUTION_ALIASES = {"eastern va med schl": "eastern virginia medical school"}
+_TRAILING_LOCATION_RE = re.compile(
+    r"(?:,\s*|\s+-\s+)([A-Za-z][A-Za-z .'-]{1,40}?)(?:,\s*|\s+)([A-Za-z]{2})\s*$",
+    re.IGNORECASE,
+)
+_POSSESSIVE_RE = re.compile(r"(?:'|\u2019)s\b")
+_PUNCTUATION_RE = re.compile(r"[.,\-/]+")
+_PARENT_UNIVERSITY_ELLIPSIS_RE = re.compile(
+    r"^(.+?)\s+university\s+(college|school)\s+of\s+((?:osteopathic\s+|podiatric\s+|dental\s+)?medicine)$"
+)
+_US_STATE_NAME_BY_CODE: dict[str, str] = {
+    "AL": "alabama",
+    "AK": "alaska",
+    "AZ": "arizona",
+    "AR": "arkansas",
+    "CA": "california",
+    "CO": "colorado",
+    "CT": "connecticut",
+    "DE": "delaware",
+    "DC": "district of columbia",
+    "FL": "florida",
+    "GA": "georgia",
+    "HI": "hawaii",
+    "ID": "idaho",
+    "IL": "illinois",
+    "IN": "indiana",
+    "IA": "iowa",
+    "KS": "kansas",
+    "KY": "kentucky",
+    "LA": "louisiana",
+    "ME": "maine",
+    "MD": "maryland",
+    "MA": "massachusetts",
+    "MI": "michigan",
+    "MN": "minnesota",
+    "MS": "mississippi",
+    "MO": "missouri",
+    "MT": "montana",
+    "NE": "nebraska",
+    "NV": "nevada",
+    "NH": "new hampshire",
+    "NJ": "new jersey",
+    "NM": "new mexico",
+    "NY": "new york",
+    "NC": "north carolina",
+    "ND": "north dakota",
+    "OH": "ohio",
+    "OK": "oklahoma",
+    "OR": "oregon",
+    "PA": "pennsylvania",
+    "PR": "puerto rico",
+    "RI": "rhode island",
+    "SC": "south carolina",
+    "SD": "south dakota",
+    "TN": "tennessee",
+    "TX": "texas",
+    "UT": "utah",
+    "VT": "vermont",
+    "VA": "virginia",
+    "WA": "washington",
+    "WV": "west virginia",
+    "WI": "wisconsin",
+    "WY": "wyoming",
+}
+_ELLIPSIS_BLOCKED_PREFIXES = frozenset(
+    {
+        "the",
+        *_US_STATE_NAME_BY_CODE.values(),
+        "albany",
+        "atlanta",
+        "austin",
+        "baltimore",
+        "boston",
+        "buffalo",
+        "charleston",
+        "chicago",
+        "cincinnati",
+        "cleveland",
+        "columbus",
+        "dallas",
+        "denver",
+        "detroit",
+        "houston",
+        "los angeles",
+        "louisville",
+        "memphis",
+        "miami",
+        "minneapolis",
+        "nashville",
+        "new orleans",
+        "norfolk",
+        "philadelphia",
+        "pittsburgh",
+        "portland",
+        "richmond",
+        "san diego",
+        "san francisco",
+        "seattle",
+        "stony brook",
+    }
+)
+_SCHOOL_TOKEN_BY_ABBREV: dict[str, str] = {
+    "univ": "university",
+    "univer": "university",
+    "coll": "college",
+    "col": "college",
+    "sch": "school",
+    "schl": "school",
+    "osteo": "osteopathic",
+    "pod": "podiatric",
+    "hlth": "health",
+    "sci": "sciences",
+    "scis": "sciences",
+    "ctr": "center",
+    "cntr": "center",
+}
+_MEDICINE_PRECEDING_TOKENS = frozenset({"of", "osteopathic", "podiatric", "dental", "veterinary", "clinical"})
+_STATE_EXPANSION_PRECEDING_TOKENS = frozenset({"of", "eastern", "western", "northern", "southern", "central"})
+_PLACEHOLDER_SCHOOLS = frozenset({"", "other", "unknown", "n/a", "n a", "na", "not reported"})
 
 
 def _text_key(value: object) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(value)).casefold().split())
 
 
+def _expand_school_tokens(raw_tokens: list[str]) -> list[str]:
+    expanded_tokens: list[str] = []
+    for token in raw_tokens:
+        prev_token = expanded_tokens[-1] if expanded_tokens else ""
+        if prev_token == "nova" and token == "se":
+            expanded_tokens.append("southeastern")
+            continue
+        if token == "med":
+            expanded_tokens.append("medicine" if prev_token in _MEDICINE_PRECEDING_TOKENS else "medical")
+            continue
+        upper_token = token.upper()
+        if prev_token in _STATE_EXPANSION_PRECEDING_TOKENS and upper_token in _US_STATE_NAME_BY_CODE:
+            expanded_tokens.extend(_US_STATE_NAME_BY_CODE[upper_token].split())
+            continue
+        expanded_tokens.append(_SCHOOL_TOKEN_BY_ABBREV.get(token, token))
+    return expanded_tokens
+
+
+def _normalize_school(raw_school: object) -> tuple[str | None, str | None]:
+    """Normalize a medical school name and return (normalized_name, extracted_state_code)."""
+    if not isinstance(raw_school, str):
+        return None, None
+    cleaned = unicodedata.normalize("NFKC", raw_school).strip()
+    if not cleaned:
+        return None, None
+    extracted_state: str | None = None
+    location_match = _TRAILING_LOCATION_RE.search(cleaned)
+    if location_match is not None:
+        candidate_state = location_match.group(2).upper()
+        if candidate_state in _US_STATE_NAME_BY_CODE:
+            extracted_state = candidate_state
+            cleaned = cleaned[: location_match.start()].strip()
+    if _text_key(cleaned) in _PLACEHOLDER_SCHOOLS:
+        return None, extracted_state
+    decomposed = unicodedata.normalize("NFKD", cleaned.casefold())
+    without_marks = "".join(char for char in decomposed if not unicodedata.combining(char))
+    without_possessive = _POSSESSIVE_RE.sub("", without_marks).replace("&", " and ")
+    spaced = " ".join(_PUNCTUATION_RE.sub(" ", without_possessive).split())
+    if spaced in _PLACEHOLDER_SCHOOLS:
+        return None, extracted_state
+    aliased = _INSTITUTION_ALIASES.get(spaced, spaced)
+    normalized = " ".join(_expand_school_tokens(aliased.split()))
+    if normalized in _PLACEHOLDER_SCHOOLS:
+        return None, extracted_state
+    ellipsis_match = _PARENT_UNIVERSITY_ELLIPSIS_RE.fullmatch(normalized)
+    if ellipsis_match is not None:
+        prefix_name = ellipsis_match.group(1).strip()
+        if prefix_name and prefix_name not in _ELLIPSIS_BLOCKED_PREFIXES:
+            normalized = f"{prefix_name} {ellipsis_match.group(2)} of {ellipsis_match.group(3)}"
+    return normalized, extracted_state
+
+
 def _institution_key(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    normalized = _text_key(value)
-    if normalized in {"", "other", "unknown", "n/a", "not reported"}:
-        return None
-    return _INSTITUTION_ALIASES.get(normalized, normalized)
+    normalized_school, _extracted_state = _normalize_school(value)
+    return normalized_school
+
+
+def _school_state(fact_value: Mapping) -> str | None:
+    _normalized_school, extracted_state = _normalize_school(
+        fact_value.get("institution") or fact_value.get("school_name")
+    )
+    if extracted_state is not None:
+        return extracted_state
+    return normalize_state_code(
+        fact_value.get("state") or fact_value.get("school_state") or fact_value.get("institution_state")
+    )
 
 
 def _date_year(value: Mapping) -> int | None:
@@ -78,9 +258,14 @@ def _value_key(value: Mapping) -> str:
         for field, field_value in value.items()
         if field not in {"jurisdiction", "as_of", "source_path", "school_name"}
     }
-    institution = _institution_key(value.get("institution") or value.get("school_name"))
+    institution, extracted_state = _normalize_school(value.get("institution") or value.get("school_name"))
     if institution:
         comparable_value_by_field["institution"] = institution
+    school_state = extracted_state or normalize_state_code(
+        value.get("state") or value.get("school_state") or value.get("institution_state")
+    )
+    if school_state is not None:
+        comparable_value_by_field["_school_state"] = school_state
     return json.dumps(comparable_value_by_field, sort_keys=True, default=str, separators=(",", ":"))
 
 
@@ -91,6 +276,9 @@ def _is_compatible(left: Mapping, right: Mapping) -> bool:
     left_value, right_value = left["value"], right["value"]
     core = _education_core(left_value)
     if core is None or core != _education_core(right_value):
+        return False
+    left_state, right_state = _school_state(left_value), _school_state(right_value)
+    if left_state is not None and right_state is not None and left_state != right_state:
         return False
     left_date, right_date = left_value.get("graduation_date"), right_value.get("graduation_date")
     if (
@@ -213,7 +401,8 @@ def _merged_fact(facts: list[dict], core_count: int) -> dict:
     preferred = _preferred_fact(facts)
     merged = copy.deepcopy(preferred)
     source_kinds, source_ids, record_ids = _provenance_sets(facts)
-    _apply_provenance(merged, facts, source_kinds, source_ids, record_ids)
+    provenance_facts: list[Mapping[str, Any]] = list(facts)
+    _apply_provenance(merged, provenance_facts, source_kinds, source_ids, record_ids)
     if merged.get("assertions"):
         merged["assertions"].sort(key=lambda assertion: json.dumps(assertion, sort_keys=True))
     merged["assertion_count"] = max(

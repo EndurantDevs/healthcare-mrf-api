@@ -95,9 +95,11 @@ ROUTE_QUERY_PARAM_ADDITIONS = {
     ("get", "/npi/id/{npi}/profile"): {
         "categories",
         "category",
+        "debug",
         "generation_id",
         "include_evidence",
         "include_sensitive",
+        "include_sources",
         "limit",
         "min_address_score",
         "offset",

@@ -435,18 +435,19 @@ def test_academic_appointments_guard_conflicting_ranks_states_and_bridges():
     assert len(_compose_category("academic_appointments", [va_state_explicit, other_state])) == 2
 
 
-def test_composer_version_v13_preserves_standard_categories_and_fences_generation(monkeypatch):
+def test_composer_version_v14_preserves_standard_categories_and_fences_generation(monkeypatch):
     projection = _state_projection(
         "specialties",
         [_state_fact("specialty", {"text": "Internal Medicine"}, source_id="state-a", record_id="a:1")],
     )
     current = compose_provider_profile(SYNTHETIC_NPI, state_projection=projection, fhir_profile=None)
     assert current is not None
-    assert current["composer_version"] == "provider-profile-composer/v13"
+    assert current["composer_version"] == "provider-profile-composer/v14"
     assert set(current["categories"].keys()) == set(STANDARD_CATEGORIES)
-    assert len(current["categories"]) == len(STANDARD_CATEGORIES) == 30
+    assert len(current["categories"]) == len(STANDARD_CATEGORIES) == 31
+    assert "clinical_trials" in current["categories"]
     with monkeypatch.context() as previous_ctx:
-        previous_ctx.setattr(composer_parts, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v12")
+        previous_ctx.setattr(composer_parts, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v13")
         previous = compose_provider_profile(SYNTHETIC_NPI, state_projection=projection, fhir_profile=None)
     assert previous is not None
     assert previous["generation_id"] != current["generation_id"]

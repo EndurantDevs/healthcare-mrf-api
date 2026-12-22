@@ -127,7 +127,13 @@ class SpecialtyResolutionCache:
             if not self.is_stale:
                 return
             try:
-                dynamic_entries = await self._load_dynamic_entries(session)
+                in_transaction_fn = getattr(session, "in_transaction", None)
+                is_in_transaction = bool(in_transaction_fn()) if callable(in_transaction_fn) else False
+                if is_in_transaction and hasattr(session, "begin_nested"):
+                    async with session.begin_nested():
+                        dynamic_entries = await self._load_dynamic_entries(session)
+                else:
+                    dynamic_entries = await self._load_dynamic_entries(session)
             except Exception:
                 logger.warning("specialty resolution cache refresh failed; keeping current tier", exc_info=True)
                 # Retry well before the full TTL so one transient DB error does

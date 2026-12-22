@@ -306,7 +306,9 @@ async def test_legacy_education_without_native_ledger_remains_available(monkeypa
             npi=NPI,
             **{**education_by_field, "source_json": json.dumps(education_by_field["source_json"])},
         )
-        result = await npi.get_provider_profile(SimpleNamespace(args={"category": "education"}), str(NPI))
+        result = await npi.get_provider_profile(
+            SimpleNamespace(args={"category": "education", "include_sources": "true"}), str(NPI)
+        )
         assert result.status == 200
         profile = json.loads(result.body)["provider_profile"]
         assert profile["source_generations"] == {"cms_doctors": education_by_field["generation_id"]}

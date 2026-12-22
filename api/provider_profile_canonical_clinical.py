@@ -12,16 +12,28 @@ from api.provider_profile_canonical_core import (
     CanonicalPolicy,
     canonicalize_semantic_category,
     compact_text,
+    default_preference_key,
     extract_year,
     folded_alnum_text,
     is_placeholder_text,
     normalize_facility_name,
     visibility_key,
 )
+from api.provider_specialty_cache_entries import nucc_label_for_code
 
 _PRACTITIONER_PREFIX_RE = re.compile(r"^\s*practitioner\s*[-:\u2013\u2014]\s*", re.IGNORECASE)
 _NUCC_CODE_RE = re.compile(r"^[0-9A-Z]{10}$")
 _PECOS_CODE_RE = re.compile(r"^[0-9A-Z]{2}(?:-[0-9A-Z]{2})?$")
+_LEADING_STAR_RE = re.compile(r"^\*+\s*")
+_DISPLAY_ABMS_ABBREV_RE = re.compile(
+    r"^(?:am(?:er)?\.?\s+b(?:(?:oa)?r)?d\.?\s+of|american\s+b(?:r|o)?d\.?\s+of)\s+",
+    re.IGNORECASE,
+)
+_DISPLAY_AOA_ABBREV_RE = re.compile(
+    r"^(?:am(?:er(?:ican)?)?\.?\s+osteo(?:pathic)?\.?\s+b(?:(?:oa)?r)?d\.?\s+of|aoa\s+b(?:(?:oa)?r)?d\.?\s+of|aob\s+of)\s+",
+    re.IGNORECASE,
+)
+_TRAILING_PAREN_CODE_RE = re.compile(r"^(?P<label>.+?)\s*\((?P<code>[^()]+)\)\s*$")
 _ABMS_BOARD_PREFIX_RE = re.compile(
     r"^\s*(?:abms\s*[-:/]?\s*)?am(?:er(?:ican)?)?\.?\s+b(?:(?:oa)?r)?d\.?\s+of\s+",
     re.IGNORECASE,
@@ -72,6 +84,74 @@ _CERT_STATUS_BY_KEY: dict[str, str] = {
     "revoked": "revoked",
     "lapsed": "expired",
 }
+_DEGREE_BY_KEY: dict[str, tuple[str, str]] = {
+    "md": ("MD", "Doctor of Medicine"),
+    "doctor of medicine": ("MD", "Doctor of Medicine"),
+    "medical doctor": ("MD", "Doctor of Medicine"),
+    "do": ("DO", "Doctor of Osteopathic Medicine"),
+    "doctor of osteopathic medicine": ("DO", "Doctor of Osteopathic Medicine"),
+    "osteopathic physician": ("DO", "Doctor of Osteopathic Medicine"),
+    "np": ("NP", "Nurse Practitioner"),
+    "nurse practitioner": ("NP", "Nurse Practitioner"),
+    "pa": ("PA", "Physician Assistant"),
+    "pa c": ("PA-C", "Physician Assistant"),
+    "pac": ("PA-C", "Physician Assistant"),
+    "physician assistant": ("PA", "Physician Assistant"),
+    "aprn": ("APRN", "Advanced Practice Registered Nurse"),
+    "advanced practice registered nurse": ("APRN", "Advanced Practice Registered Nurse"),
+    "dnp": ("DNP", "Doctor of Nursing Practice"),
+    "doctor of nursing practice": ("DNP", "Doctor of Nursing Practice"),
+    "dpm": ("DPM", "Doctor of Podiatric Medicine"),
+    "doctor of podiatric medicine": ("DPM", "Doctor of Podiatric Medicine"),
+    "dds": ("DDS", "Doctor of Dental Surgery"),
+    "doctor of dental surgery": ("DDS", "Doctor of Dental Surgery"),
+    "dmd": ("DMD", "Doctor of Dental Medicine"),
+    "doctor of dental medicine": ("DMD", "Doctor of Dental Medicine"),
+    "od": ("OD", "Doctor of Optometry"),
+    "doctor of optometry": ("OD", "Doctor of Optometry"),
+    "dc": ("DC", "Doctor of Chiropractic"),
+    "doctor of chiropractic": ("DC", "Doctor of Chiropractic"),
+    "pharmd": ("PharmD", "Doctor of Pharmacy"),
+    "pharm d": ("PharmD", "Doctor of Pharmacy"),
+    "doctor of pharmacy": ("PharmD", "Doctor of Pharmacy"),
+    "phd": ("PhD", "Doctor of Philosophy"),
+    "ph d": ("PhD", "Doctor of Philosophy"),
+    "doctor of philosophy": ("PhD", "Doctor of Philosophy"),
+    "psyd": ("PsyD", "Doctor of Psychology"),
+    "psy d": ("PsyD", "Doctor of Psychology"),
+    "doctor of psychology": ("PsyD", "Doctor of Psychology"),
+    "dpt": ("DPT", "Doctor of Physical Therapy"),
+    "doctor of physical therapy": ("DPT", "Doctor of Physical Therapy"),
+    "crna": ("CRNA", "Certified Registered Nurse Anesthetist"),
+    "cnm": ("CNM", "Certified Nurse Midwife"),
+    "lcsw": ("LCSW", "Licensed Clinical Social Worker"),
+    "lmft": ("LMFT", "Licensed Marriage and Family Therapist"),
+    "lpc": ("LPC", "Licensed Professional Counselor"),
+    "mph": ("MPH", "Master of Public Health"),
+    "mbbs": ("MBBS", "Bachelor of Medicine, Bachelor of Surgery"),
+}
+_GENDER_CANONICAL_BY_KEY: dict[str, str] = {
+    "m": "male",
+    "male": "male",
+    "f": "female",
+    "female": "female",
+    "o": "other",
+    "other": "other",
+    "nonbinary": "other",
+    "non binary": "other",
+    "u": "unknown",
+    "unk": "unknown",
+    "unknown": "unknown",
+    "unspecified": "unknown",
+    "not reported": "unknown",
+}
+_GENDER_DISPLAY_BY_CODE: dict[str, str] = {
+    "male": "Male",
+    "female": "Female",
+    "other": "Other",
+    "unknown": "Unknown",
+}
+_CONCRETE_GENDERS = frozenset({"male", "female", "other"})
 
 
 def normalize_specialty_label(raw_label: Any) -> str | None:
@@ -115,6 +195,10 @@ def _specialty_label_and_codes(fact_value: Mapping[str, Any]) -> tuple[str | Non
             nucc_code = raw_code
         elif "pecos" in system or "medicare" in system or _PECOS_CODE_RE.fullmatch(raw_code):
             pecos_code = raw_code
+    if nucc_code and (label is None or label.upper() == nucc_code):
+        resolved_nucc_label = nucc_label_for_code(nucc_code)
+        if resolved_nucc_label:
+            label = normalize_specialty_label(resolved_nucc_label)
     return label, nucc_code, pecos_code
 
 
@@ -506,6 +590,200 @@ def _training_corroborated_fields(facts: list[dict[str, Any]]) -> list[str]:
     return corroborated_fields
 
 
+def _clean_board_display_text(raw_display: str) -> str:
+    cleaned = _LEADING_STAR_RE.sub("", raw_display).strip()
+    if _DISPLAY_AOA_ABBREV_RE.match(cleaned):
+        return _DISPLAY_AOA_ABBREV_RE.sub("American Osteopathic Board of ", cleaned)
+    if _DISPLAY_ABMS_ABBREV_RE.match(cleaned):
+        return _DISPLAY_ABMS_ABBREV_RE.sub("American Board of ", cleaned)
+    return cleaned
+
+
+def _clean_certification_board_presentation(fact: dict[str, Any]) -> None:
+    raw_display = fact.get("display")
+    if isinstance(raw_display, str) and raw_display.strip():
+        fact["display"] = _clean_board_display_text(raw_display)
+    fact_value = fact.get("value")
+    if not isinstance(fact_value, dict):
+        return
+    for field_name in ("certifying_board", "board_name", "board", "name"):
+        field_val = fact_value.get(field_name)
+        if isinstance(field_val, str) and field_val.lstrip().startswith("*"):
+            fact_value[field_name] = _LEADING_STAR_RE.sub("", field_val).strip()
+
+
+def _canonical_degree_pair(raw_text: Any) -> tuple[str, str] | None:
+    cleaned = compact_text(raw_text)
+    if not cleaned or is_placeholder_text(cleaned):
+        return None
+    paren_match = _TRAILING_PAREN_CODE_RE.fullmatch(cleaned)
+    candidates = [cleaned]
+    if paren_match is not None:
+        candidates.extend([paren_match.group("code"), paren_match.group("label")])
+    for candidate in candidates:
+        folded = folded_alnum_text(candidate)
+        if not folded:
+            continue
+        compact_key = folded.replace(" ", "")
+        for lookup_key in (folded, compact_key):
+            matched_degree = _DEGREE_BY_KEY.get(lookup_key)
+            if matched_degree is not None:
+                return matched_degree
+    return None
+
+
+def _credential_entry_tokens(raw_entry: Any) -> tuple[str | None, str | None] | None:
+    if isinstance(raw_entry, str):
+        degree_pair = _canonical_degree_pair(raw_entry)
+        if degree_pair is not None:
+            return degree_pair[0], degree_pair[1].casefold()
+        folded = folded_alnum_text(raw_entry)
+        return (None, folded) if folded and not is_placeholder_text(folded) else None
+    if not isinstance(raw_entry, Mapping):
+        return None
+    raw_code = compact_text(raw_entry.get("code"))
+    raw_label = compact_text(raw_entry.get("display") or raw_entry.get("text"))
+    for candidate in (raw_code, raw_label):
+        degree_pair = _canonical_degree_pair(candidate)
+        if degree_pair is not None:
+            return degree_pair[0], degree_pair[1].casefold()
+    folded_code = folded_alnum_text(raw_code).replace(" ", "").upper() or None
+    folded_label = folded_alnum_text(raw_label) or None
+    if folded_code is None and folded_label is None:
+        return None
+    return folded_code, folded_label
+
+
+def _credential_profile(fact_value: Any) -> dict[str, Any] | None:
+    if isinstance(fact_value, str):
+        token_pair = _credential_entry_tokens(fact_value)
+        if token_pair is None:
+            return None
+        return {
+            "code": token_pair[0],
+            "label": token_pair[1],
+            "issuer": None,
+            "period_start": None,
+            "period_end": None,
+        }
+    if not isinstance(fact_value, Mapping):
+        return None
+    raw_entries: list[Any] = []
+    for field_name in ("coding", "code_codes"):
+        raw_field = fact_value.get(field_name)
+        if isinstance(raw_field, list):
+            raw_entries.extend(raw_field)
+        elif raw_field not in (None, ""):
+            raw_entries.append(raw_field)
+    if not raw_entries and fact_value.get("code_text"):
+        raw_entries.append(fact_value["code_text"])
+    if not raw_entries:
+        return None
+    parsed_pairs = [token_pair for entry in raw_entries if (token_pair := _credential_entry_tokens(entry)) is not None]
+    distinct_pairs = list(dict.fromkeys(parsed_pairs))
+    if len(distinct_pairs) != 1:
+        return None
+    issuer = folded_alnum_text(fact_value.get("issuer_display") or fact_value.get("issuer")) or None
+    period_start = compact_text(fact_value.get("period_start")) or None
+    period_end = compact_text(fact_value.get("period_end")) or None
+    return {
+        "code": distinct_pairs[0][0],
+        "label": distinct_pairs[0][1],
+        "issuer": issuer,
+        "period_start": period_start,
+        "period_end": period_end,
+    }
+
+
+def _is_credential_compatible(left_fact: Mapping[str, Any], right_fact: Mapping[str, Any]) -> bool:
+    if visibility_key(left_fact) != visibility_key(right_fact):
+        return False
+    left_profile = _credential_profile(left_fact["value"])
+    right_profile = _credential_profile(right_fact["value"])
+    if left_profile is None or right_profile is None:
+        return False
+    if left_profile["code"] != right_profile["code"] or left_profile["label"] != right_profile["label"]:
+        return False
+    for field_name in ("issuer", "period_start", "period_end"):
+        if left_profile[field_name] != right_profile[field_name]:
+            return False
+    return True
+
+
+def _credential_core(fact: Mapping[str, Any]) -> tuple[Any, ...] | None:
+    profile = _credential_profile(fact["value"])
+    if profile is None:
+        return None
+    return (profile["code"], profile["label"], profile["issuer"], profile["period_start"], profile["period_end"])
+
+
+def _credential_corroborated_fields(facts: list[dict[str, Any]]) -> list[str]:
+    profiles = [_credential_profile(fact["value"]) for fact in facts]
+    if any(profile is None for profile in profiles):
+        return []
+    return ["credential"]
+
+
+def _credential_preference_key(fact: Mapping[str, Any]) -> tuple[Any, ...]:
+    display_text = str(fact.get("display") or "").strip()
+    has_rich_mixed_display = (
+        bool(display_text)
+        and not display_text.isupper()
+        and not display_text.startswith("Reported credential:")
+        and "(" in display_text
+    )
+    is_not_credential_type = fact.get("type") != "credential"
+    return (not has_rich_mixed_display, is_not_credential_type, *default_preference_key(fact))
+
+
+def _canonical_gender(fact_value: Any) -> str | None:
+    if isinstance(fact_value, str):
+        return _GENDER_CANONICAL_BY_KEY.get(folded_alnum_text(fact_value))
+    if not isinstance(fact_value, Mapping):
+        return None
+    for field_name in ("code", "gender", "sex", "value"):
+        raw_val = fact_value.get(field_name)
+        if isinstance(raw_val, str) and raw_val.strip():
+            canonical = _GENDER_CANONICAL_BY_KEY.get(folded_alnum_text(raw_val))
+            if canonical is not None:
+                return canonical
+    return None
+
+
+def _is_gender_compatible(left_fact: Mapping[str, Any], right_fact: Mapping[str, Any]) -> bool:
+    if visibility_key(left_fact) != visibility_key(right_fact):
+        return False
+    left_gender = _canonical_gender(left_fact["value"])
+    right_gender = _canonical_gender(right_fact["value"])
+    return left_gender is not None and left_gender == right_gender
+
+
+def _gender_core(fact: Mapping[str, Any]) -> str | None:
+    return _canonical_gender(fact["value"])
+
+
+def _gender_corroborated_fields(facts: list[dict[str, Any]]) -> list[str]:
+    genders = {_canonical_gender(fact["value"]) for fact in facts}
+    if len(genders) == 1 and next(iter(genders)) in _CONCRETE_GENDERS:
+        return ["gender"]
+    return []
+
+
+def _enrich_specialty_nucc_display(fact: dict[str, Any]) -> None:
+    raw_display = str(fact.get("display") or "").strip()
+    if raw_display and _NUCC_CODE_RE.fullmatch(raw_display.upper()) is None:
+        return
+    fact_value = fact.get("value")
+    if not isinstance(fact_value, Mapping):
+        return
+    _label, nucc_code, _pecos = _specialty_label_and_codes(fact_value)
+    if not nucc_code:
+        return
+    resolved_label = nucc_label_for_code(nucc_code)
+    if resolved_label:
+        fact["display"] = f"{resolved_label} ({nucc_code})"
+
+
 _SPECIALTIES_POLICY = CanonicalPolicy(
     domain_tag="specialty/v1",
     eligible_types=frozenset({"specialty", "medicare_specialty"}),
@@ -520,6 +798,17 @@ _CERTIFICATIONS_POLICY = CanonicalPolicy(
     is_compatible=_is_certification_compatible,
     core_identity=_certification_core,
     corroborated_fields=_certification_corroborated_fields,
+    collapse_other_exact=False,
+)
+_CREDENTIALS_POLICY = CanonicalPolicy(
+    domain_tag="credential/v1",
+    eligible_types=frozenset({"credential", "qualification", "qualification_detail"}),
+    is_compatible=_is_credential_compatible,
+    core_identity=_credential_core,
+    corroborated_fields=_credential_corroborated_fields,
+    prefer_key=_credential_preference_key,
+    collapse_other_exact=False,
+    allow_scalar_values=True,
 )
 _TRAINING_POLICY = CanonicalPolicy(
     domain_tag="training/v1",
@@ -527,6 +816,15 @@ _TRAINING_POLICY = CanonicalPolicy(
     is_compatible=_is_training_compatible,
     core_identity=_training_core,
     corroborated_fields=_training_corroborated_fields,
+)
+_DEMOGRAPHICS_POLICY = CanonicalPolicy(
+    domain_tag="demographics/v1",
+    eligible_types=frozenset({"administrative_gender"}),
+    is_compatible=_is_gender_compatible,
+    core_identity=_gender_core,
+    corroborated_fields=_gender_corroborated_fields,
+    collapse_other_exact=True,
+    allow_scalar_values=True,
 )
 
 
@@ -537,6 +835,9 @@ def canonicalize_specialties_category(
 ) -> None:
     """Semantically canonicalize specialties across state boards, PECOS, and FHIR."""
     canonicalize_semantic_category(category_group, _SPECIALTIES_POLICY, fhir_source_rows=fhir_source_rows)
+    for profile_item in category_group.get("items", []):
+        if isinstance(profile_item, dict):
+            _enrich_specialty_nucc_display(profile_item)
 
 
 def canonicalize_certifications_category(
@@ -544,8 +845,36 @@ def canonicalize_certifications_category(
     *,
     fhir_source_rows: Iterable[Mapping[str, Any]] = (),
 ) -> None:
-    """Semantically canonicalize board certifications with ABMS/AOA and subcert fences."""
-    canonicalize_semantic_category(category_group, _CERTIFICATIONS_POLICY, fhir_source_rows=fhir_source_rows)
+    """Semantically canonicalize board certifications and degree credentials."""
+    from api.provider_profile_states import canonicalize_exact_category
+
+    fhir_rows = list(fhir_source_rows)
+    board_items: list[Any] = []
+    credential_items: list[Any] = []
+    other_items: list[Any] = []
+    for raw_fact in category_group.get("items", []):
+        fact_type = raw_fact.get("type") if isinstance(raw_fact, Mapping) else None
+        if fact_type in _CERTIFICATIONS_POLICY.eligible_types:
+            board_items.append(raw_fact)
+        elif fact_type in _CREDENTIALS_POLICY.eligible_types:
+            credential_items.append(raw_fact)
+        else:
+            other_items.append(raw_fact)
+    board_group_by_key: dict[str, Any] = {"items": board_items}
+    credential_group_by_key: dict[str, Any] = {"items": credential_items}
+    other_group_by_key: dict[str, Any] = {"items": other_items}
+    canonicalize_semantic_category(board_group_by_key, _CERTIFICATIONS_POLICY, fhir_source_rows=fhir_rows)
+    canonicalize_semantic_category(credential_group_by_key, _CREDENTIALS_POLICY, fhir_source_rows=fhir_rows)
+    if other_group_by_key["items"]:
+        canonicalize_exact_category(other_group_by_key)
+    for board_fact in board_group_by_key["items"]:
+        if isinstance(board_fact, dict):
+            _clean_certification_board_presentation(board_fact)
+    category_group["items"] = [
+        *other_group_by_key["items"],
+        *credential_group_by_key["items"],
+        *board_group_by_key["items"],
+    ]
 
 
 def canonicalize_training_category(
@@ -555,3 +884,36 @@ def canonicalize_training_category(
 ) -> None:
     """Semantically canonicalize postgraduate training with closed-clique compatibility."""
     canonicalize_semantic_category(category_group, _TRAINING_POLICY, fhir_source_rows=fhir_source_rows)
+
+
+def canonicalize_demographics_category(
+    category_group: MutableMapping[str, Any],
+    *,
+    fhir_source_rows: Iterable[Mapping[str, Any]] = (),
+) -> None:
+    """Merge corroborated gender assertions, clean display labels, and suppress unknown when known."""
+    raw_items = list(category_group.get("items", []))
+    concrete_visibilities = {
+        visibility_key(fact)
+        for fact in raw_items
+        if isinstance(fact, Mapping)
+        and fact.get("type") == "administrative_gender"
+        and _canonical_gender(fact.get("value")) in _CONCRETE_GENDERS
+    }
+    if concrete_visibilities:
+        category_group["items"] = [
+            fact
+            for fact in raw_items
+            if not (
+                isinstance(fact, Mapping)
+                and fact.get("type") == "administrative_gender"
+                and _canonical_gender(fact.get("value")) == "unknown"
+                and visibility_key(fact) in concrete_visibilities
+            )
+        ]
+    canonicalize_semantic_category(category_group, _DEMOGRAPHICS_POLICY, fhir_source_rows=fhir_source_rows)
+    for profile_item in category_group.get("items", []):
+        if isinstance(profile_item, dict) and profile_item.get("type") == "administrative_gender":
+            gender_code = _canonical_gender(profile_item.get("value"))
+            if gender_code is not None:
+                profile_item["display"] = _GENDER_DISPLAY_BY_CODE[gender_code]

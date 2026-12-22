@@ -11,7 +11,11 @@ from typing import Any, Iterable, Mapping
 
 from api.provider_language import fold_language_region_identity, language_identity
 from api.provider_language_merge import fhir_support_count
-from api.provider_profile_display import canonical_acceptance_value, display_value
+from api.provider_profile_display import (
+    canonical_acceptance_value,
+    display_value,
+    is_meaningful_contact_value,
+)
 from api.provider_profile_public_facts import (
     _FHIR_CATEGORY_BY_FACT,
     _public_fhir_fact,
@@ -19,7 +23,17 @@ from api.provider_profile_public_facts import (
 from process.florida_mqa_profile import PROFILE_SCHEMA_VERSION, STANDARD_CATEGORIES
 from process.provider_profile_reported_range import normalize_projected_state_facts
 
-PROFILE_COMPOSER_VERSION = "provider-profile-composer/v13"
+PROFILE_COMPOSER_VERSION = "provider-profile-composer/v14"
+
+_LEAN_PROFILE_TOP_KEYS = (
+    "schema_version",
+    "composer_version",
+    "npi",
+    "generation_id",
+    "profile_as_of",
+    "category_pagination",
+)
+_LEAN_ITEM_KEYS = ("type", "display", "value")
 
 
 def _empty_profile(npi: int) -> dict[str, Any]:
@@ -219,7 +233,7 @@ def _merge_existing_fhir_item(
             }
             for source_kind in existing_item.get("source_kinds") or ["state_regulator"]
         ]
-    fhir_assertion_by_field = {
+    fhir_assertion_by_field: dict[str, Any] = {
         "source_kind": "provider_directory_fhir",
         "assertion_type": "provider_directory_reported",
         "verification_status": "payer_directory_source",
@@ -278,20 +292,30 @@ def _merge_fhir_fact_group(
     profile_items: list[Any],
 ) -> None:
     """Merge one materialized FHIR fact group into a profile category."""
+    effective_items = profile_items
+    dropped_count = 0
+    if str(fact_type) == "contact":
+        effective_items = [
+            profile_item
+            for profile_item in profile_items
+            if isinstance(profile_item, Mapping) and is_meaningful_contact_value(profile_item.get("value"))
+        ]
+        dropped_count = len(profile_items) - len(effective_items)
     if fact_group.get("_total_unknown"):
         publication_target["_source_total_unknown"] = True
     else:
-        publication_target["_source_reported_total"] = int(publication_target.get("_source_reported_total", 0)) + int(
-            fact_group.get("total") or len(profile_items)
+        reported_total = max(0, int(fact_group.get("total") or len(profile_items)) - dropped_count)
+        publication_target["_source_reported_total"] = (
+            int(publication_target.get("_source_reported_total", 0)) + reported_total
         )
     publication_target["_source_materialized_count"] = int(
         publication_target.get("_source_materialized_count", 0)
-    ) + len(profile_items)
+    ) + len(effective_items)
     publication_target["_source_truncated"] = bool(
         publication_target.get("_source_truncated") or fact_group.get("truncated")
     )
     existing_items_by_key = _existing_items_by_fhir_key(publication_target)
-    for profile_item in profile_items:
+    for profile_item in effective_items:
         if not isinstance(profile_item, Mapping):
             continue
         item_key = _fhir_fact_item_key(fact_type, profile_item.get("value"))
@@ -483,3 +507,67 @@ def _deduplicate_profile_sources(profile: dict[str, Any]) -> None:
             if isinstance(profile_source, Mapping)
         }.values()
     )
+
+
+def _lean_profile_item(raw_item: Any) -> Any:
+    if not isinstance(raw_item, Mapping):
+        return raw_item
+    lean_item_by_field = {field_name: raw_item[field_name] for field_name in _LEAN_ITEM_KEYS if field_name in raw_item}
+    effective_period = raw_item.get("effective_period")
+    if effective_period:
+        lean_item_by_field["effective_period"] = effective_period
+    return lean_item_by_field
+
+
+def project_lean_provider_profile(
+    profile_by_key: Mapping[str, Any],
+    *,
+    preserve_empty_categories: bool,
+) -> dict[str, Any]:
+    """Project a full composed profile into the lean default HTTP response shape."""
+    raw_categories = profile_by_key.get("categories")
+    if not isinstance(raw_categories, Mapping):
+        return dict(profile_by_key)
+    lean_profile_by_key: dict[str, Any] = {
+        field_name: profile_by_key[field_name] for field_name in _LEAN_PROFILE_TOP_KEYS if field_name in profile_by_key
+    }
+    raw_summary = profile_by_key.get("professional_summary")
+    if isinstance(raw_summary, Mapping) and "text" in raw_summary:
+        lean_profile_by_key["professional_summary"] = {"text": raw_summary["text"]}
+    lean_categories_by_name: dict[str, Any] = {}
+    for category_name, raw_group in raw_categories.items():
+        if not isinstance(raw_group, Mapping):
+            lean_categories_by_name[category_name] = raw_group
+            continue
+        raw_items = raw_group.get("items")
+        group_items = raw_items if isinstance(raw_items, list) else []
+        if not preserve_empty_categories and raw_group.get("availability") == "unavailable" and not group_items:
+            continue
+        lean_group_by_field = dict(raw_group)
+        lean_group_by_field["items"] = [_lean_profile_item(profile_item) for profile_item in group_items]
+        lean_categories_by_name[category_name] = lean_group_by_field
+    lean_profile_by_key["categories"] = lean_categories_by_name
+    return lean_profile_by_key
+
+
+def profile_query_flags(
+    request_args: Mapping[str, Any],
+    page_category: str | None,
+    raw_categories: Any,
+    is_truthy: Any,
+) -> tuple[bool, bool, bool, bool]:
+    """Return (include_evidence, include_sources, is_debug, has_explicit_category_filter)."""
+    is_debug = bool(is_truthy(request_args.get("debug"), default=False))
+    include_evidence = is_debug or bool(is_truthy(request_args.get("include_evidence"), default=False))
+    include_sources = include_evidence or bool(is_truthy(request_args.get("include_sources"), default=False))
+    has_explicit_category_filter = bool(page_category or (str(raw_categories).strip() if raw_categories else ""))
+    return include_evidence, include_sources, is_debug, has_explicit_category_filter
+
+
+async def warm_profile_specialty_cache(session: Any) -> None:
+    """Fail-open warm of the shared NUCC specialty label cache when a DB session is present."""
+    if session is None or not hasattr(session, "execute"):
+        return
+    from api.provider_specialty_filters import ensure_specialty_resolution_cache
+
+    await ensure_specialty_resolution_cache(session)

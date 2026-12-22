@@ -279,10 +279,10 @@ def _profile_read_refs():
 def test_profile_select_renderers_preserve_writer_and_count_sql_bytes():
     """Adding read paths must not alter immutable artifact writer SQL."""
     sql_by_digest = {
-        "d882c8e83af13f17027ea596634e274c8b46d700eceed53eb4a48d6b05be9650": (
+        "64a08d9bacbf00e2da76165c2b78fe1442213602c74bd43b9747404067f7f67f": (
             profile.profile_evidence_insert_sql(target_ref='"fixture"."evidence"', **_profile_read_refs())
         ),
-        "ecd84ebc67eb5af0ecc4f53463492eae3ede96a12f4b7b1a2bd7d16219fc898d": (
+        "633a7d445901642a934c9442bd9378c898059b150ed5cdb52438365229b8d37b": (
             profile.profile_evidence_count_sql(target_ref='"fixture"."evidence"', **_profile_read_refs())
         ),
         "00d17df1c04f588f56e90c10d17d195852d1b5a981edfdc23d0333b8329961ff": (

@@ -84,6 +84,52 @@ async def test_managed_profile_preserves_independent_education_and_one_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_managed_profile_lean_default_and_include_sources_debug_flags(profile_read):
+    """Managed profile returns lean default and restores provenance/evidence on opt-in flags."""
+    lean_selector = parse_managed_profile_query({"npi": "1000000491"})
+    lean_page = await reader.read_managed_provider_profile(
+        lean_selector, excluded_network_ids=(), access_scope_sha256="d" * 64
+    )
+    lean_profile = lean_page["provider_profile"]
+    assert "sources" not in lean_profile and "source_generations" not in lean_profile
+    assert "provider_profile_evidence" not in lean_page
+    assert "honors" not in lean_profile["categories"]
+    lean_edu_item = lean_profile["categories"]["education"]["items"][0]
+    assert set(lean_edu_item) == {"type", "display", "value"}
+
+    profile_read.clear()
+    sources_selector = parse_managed_profile_query({"npi": "1000000491", "include_sources": "true"})
+    sources_page = await reader.read_managed_provider_profile(
+        sources_selector, excluded_network_ids=(), access_scope_sha256="d" * 64
+    )
+    assert "source_generations" in sources_page["provider_profile"]
+    assert "provider_profile_evidence" not in sources_page
+    assert "item_id" in sources_page["provider_profile"]["categories"]["education"]["items"][0]
+
+    profile_read.clear()
+    evidence_selector = parse_managed_profile_query({"npi": "1000000491", "include_evidence": "true"})
+    evidence_page = await reader.read_managed_provider_profile(
+        evidence_selector, excluded_network_ids=(), access_scope_sha256="d" * 64
+    )
+    assert "source_generations" in evidence_page["provider_profile"]
+    assert "provider_profile_evidence" in evidence_page
+
+    profile_read.clear()
+    debug_selector = parse_managed_profile_query({"npi": "1000000491", "debug": "true"})
+    debug_page = await reader.read_managed_provider_profile(
+        debug_selector, excluded_network_ids=(), access_scope_sha256="d" * 64
+    )
+    assert "source_generations" in debug_page["provider_profile"]
+    assert "provider_profile_evidence" in debug_page
+    assert (
+        lean_profile["generation_id"]
+        == sources_page["provider_profile"]["generation_id"]
+        == evidence_page["provider_profile"]["generation_id"]
+        == debug_page["provider_profile"]["generation_id"]
+    )
+
+
+@pytest.mark.asyncio
 async def test_managed_profile_changed_policy_refuses_old_category_continuation(profile_read):
     selector = parse_managed_profile_query({"npi": "1000000491", "category": "education", "limit": "1"})
     first = await reader.read_managed_provider_profile(selector, excluded_network_ids=(), access_scope_sha256="d" * 64)
