@@ -103,6 +103,21 @@ def test_declarative_recipes_match_registered_rate_file_adapters(tmp_path):
     selected = select_rate_files_for_recipe(recipe, [file_a])
     assert list(selected.values()) == [file_a]
 
+    hs_recipe = TIC_ROSTER_RECIPES_BY_SOURCE_ID["healthsmart-roster-directory"]
+    assert tuple(net.network_id for net in hs_recipe.networks) == (
+        "healthsmart-preferred",
+        "healthsmart-physician-ancillary-only",
+    )
+    hs_pref = (
+        tmp_path
+        / "2026-11-02_HealthSmart-Preferred-Care-II-LP_HealthSmart-Preferred-SmartNET_in-network-rates.json.zip"
+    )
+    hs_pa = (
+        tmp_path
+        / "2026-11-02_HealthSmart-Preferred-Care-II-LP_HealthSmart-Physician-Ancillary-Only_in-network-rates.json.zip"
+    )
+    assert set(select_rate_files_for_recipe(hs_recipe, [hs_pref, hs_pa]).values()) == {hs_pref, hs_pa}
+
 
 @pytest.mark.asyncio
 async def test_resolve_active_nppes_identities_excludes_deactivated_and_never_reads_addresses():
