@@ -1385,9 +1385,12 @@ async def test_acquire_open_payments_csvs_retries_transient_http_and_stream_erro
     sample_csv_bytes = _sample_research_csv_2025().encode("utf-8")
     metastore_bytes = json.dumps(_sample_metastore_items()).encode("utf-8")
 
+    captured_session_headers: list[dict[str, str]] = []
+
     class _RetryingSession:
-        def __init__(self, **_kwargs) -> None:
+        def __init__(self, **kwargs) -> None:
             self.closed = False
+            captured_session_headers.append(dict(kwargs.get("headers") or {}))
 
         async def __aenter__(self):
             return self
@@ -1416,6 +1419,7 @@ async def test_acquire_open_payments_csvs_retries_transient_http_and_stream_erro
         artifact_id="c" * 64,
         max_program_years=1,
     )
+    assert captured_session_headers == [{"Accept": "application/json"}]
     assert metastore_attempts[0] == 2
     assert csv_attempts[0] == 3
     assert len(acquired_files) == 1

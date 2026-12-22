@@ -53,7 +53,6 @@ _TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _OPEN_PAYMENTS_MAX_ATTEMPTS = 3
 _OPEN_PAYMENTS_TRANSIENT_STATUSES = _TRANSIENT_HTTP_STATUSES | {408}
 
-_STANDARD_HTTP_USER_AGENT = "Mozilla/5.0"
 _RESEARCH_TITLE_RE = re.compile(r"^(20\d{2})\s+Research Payment Data$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 
@@ -438,7 +437,7 @@ async def acquire_open_payments_csvs(
 ) -> tuple[list[AcquiredCsvFile], dict[str, Any]]:
     """Resolve and stream multi-year Open Payments Research CSVs with resume verification."""
     timeout = aiohttp.ClientTimeout(total=1800, connect=30, sock_read=120)
-    headers_by_name = {"User-Agent": _STANDARD_HTTP_USER_AGENT, "Accept": "application/json"}
+    headers_by_name = {"Accept": "application/json"}
     async with aiohttp.ClientSession(timeout=timeout, headers=headers_by_name) as session:
         metastore_bytes = await _fetch_metastore_bytes(session, metastore_url, checkpoint)
         entries = resolve_open_payments_datasets(
@@ -690,7 +689,7 @@ async def fetch_clinical_trials_batches(
     semaphore = asyncio.Semaphore(max(1, concurrency))
     pacer = _AsyncRequestPacer(request_interval_seconds)
     timeout = aiohttp.ClientTimeout(total=120, connect=20, sock_read=60)
-    headers_by_name = {"User-Agent": _STANDARD_HTTP_USER_AGENT, "Accept": "application/json"}
+    headers_by_name = {"Accept": "application/json"}
     async with aiohttp.ClientSession(timeout=timeout, headers=headers_by_name) as session:
         tasks = [
             _fetch_one_ctgov_batch(session, semaphore, pacer, batch_idx, batch_ncts, config)
