@@ -46,6 +46,7 @@ _SCORED_UPDATE_COLUMN_SET = frozenset(_SCORE_COLUMNS[1:])
 _DEFAULT_EXPORT_MIN_PAGES = 8_192
 _DEFAULT_MAX_EXPORT_WORKERS = 8
 _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS = 4
+_DEFAULT_PARTIAL_MRF_SHARD_MIN_NPIS = 2_000
 _DEFAULT_MAX_APPLY_WORKERS = 8
 _LARGE_SCORE_LOAD_MIN_PAGES = 8_192
 _WORKER_LOCK_TIMEOUT = "30s"
@@ -89,6 +90,7 @@ class _ExportJob:
     output_path: Path
     query: str
     force_hash_join: bool = False
+    prefer_index_scan: bool = False
     parallel_workers: int = 0
 
 
@@ -97,6 +99,8 @@ class _CoordinatorPrecompute:
     issuer_max_years: tuple[tuple[Any, int], ...] | None
     issuer_id_sql_type: str
     superseded_sources: tuple[tuple[str, str, Any], ...] | None
+    mrf_force_hash_join: bool | None = None
+    mrf_prefer_index_scan: bool = False
 
 
 @dataclass(frozen=True)
@@ -266,6 +270,34 @@ async def _has_mrf_issuer_year_btree_index(raw_conn: Any, db_schema: str) -> boo
     )
 
 
+async def _has_mrf_npi_btree_index(raw_conn: Any, db_schema: str) -> bool:
+    return bool(
+        await raw_conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_index AS ix
+                  JOIN pg_catalog.pg_class AS tbl ON tbl.oid = ix.indrelid
+                  JOIN pg_catalog.pg_namespace AS ns ON ns.oid = tbl.relnamespace
+                  JOIN pg_catalog.pg_class AS idx ON idx.oid = ix.indexrelid
+                  JOIN pg_catalog.pg_am AS am ON am.oid = idx.relam
+                  JOIN pg_catalog.pg_attribute AS a0
+                    ON a0.attrelid = tbl.oid AND a0.attnum = ix.indkey[0]
+                 WHERE ns.nspname = $1
+                   AND tbl.relname = 'mrf_address_evidence'
+                   AND am.amname = 'btree'
+                   AND ix.indisvalid IS TRUE
+                   AND ix.indisready IS TRUE
+                   AND ix.indpred IS NULL
+                   AND ix.indnkeyatts >= 1
+                   AND a0.attname = 'npi'
+            )
+            """,
+            db_schema,
+        )
+    )
+
+
 async def _column_sql_type(raw_conn: Any, db_schema: str, table_name: str, column_name: str) -> str:
     resolved = await raw_conn.fetchval(
         """
@@ -281,6 +313,51 @@ async def _column_sql_type(raw_conn: Any, db_schema: str, table_name: str, colum
         column_name,
     )
     return str(resolved or "integer")
+
+
+async def _has_at_least_distinct_affected_npis(
+    raw_conn: Any,
+    db_schema: str,
+    affected_group_table: str,
+    *,
+    min_npis: int,
+) -> bool:
+    """Return True when ``affected_group_table`` has at least ``min_npis`` distinct non-NULL NPIs."""
+    scoring._validate_identifier(db_schema, "db_schema")
+    scoring._validate_identifier(affected_group_table, "affected_group_table")
+    offset = max(0, int(min_npis) - 1)
+    probe = await raw_conn.fetchval(
+        f'SELECT DISTINCT entity_npi FROM "{db_schema}"."{affected_group_table}" '
+        "WHERE entity_npi IS NOT NULL ORDER BY entity_npi LIMIT 1 OFFSET $1",
+        offset,
+    )
+    return probe is not None
+
+
+async def _resolve_mrf_export_strategy(
+    coord_conn: Any,
+    db_schema: str,
+    config: Any,
+    *,
+    min_pages: int,
+    shard_min_npis: int,
+) -> tuple[int, bool, bool]:
+    """Return ``(mrf_pages, force_hash_join, prefer_index_scan)`` for full or partial MRF export."""
+    if not config.has_mrf_evidence:
+        return 0, False, False
+    mrf_pages = await _heap_page_count(coord_conn, db_schema, "mrf_address_evidence")
+    if config.affected_group_table is None:
+        return mrf_pages, True, False
+    is_broad_partial = await _has_at_least_distinct_affected_npis(
+        coord_conn, db_schema, config.affected_group_table, min_npis=shard_min_npis
+    )
+    if is_broad_partial:
+        return mrf_pages, True, False
+    if mrf_pages < min_pages:
+        return mrf_pages, False, False
+    if await _has_mrf_npi_btree_index(coord_conn, db_schema):
+        return mrf_pages, False, True
+    return mrf_pages, True, False
 
 
 async def _precompute_coordinator_metadata(
@@ -563,8 +640,6 @@ def _append_mrf_export_jobs(
     ctx: _ShardedJobContext,
     page_ranges: Sequence[tuple[int | None, int | None]],
     jobs: list[_ExportJob],
-    *,
-    mrf_parallel_workers: int = 0,
 ) -> tuple[Path | None, tuple[Path, ...]]:
     if not ctx.config.has_mrf_evidence:
         return None, ()
@@ -574,6 +649,12 @@ def _append_mrf_export_jobs(
         jobs.append(
             _ExportJob("issuer_parents", issuer_parents_path, scoring.copy_issuer_parents_export_sql(ctx.db_schema))
         )
+    force_hash_join = (
+        ctx.precompute.mrf_force_hash_join
+        if ctx.precompute.mrf_force_hash_join is not None
+        else (ctx.config.affected_group_table is None)
+    )
+    prefer_index_scan = False if force_hash_join else ctx.precompute.mrf_prefer_index_scan
     mrf_paths: list[Path] = []
     for idx, (start_p, end_p) in enumerate(page_ranges):
         out_path = ctx.temp_dir / (f"mrf_{idx:02d}.tsv" if len(page_ranges) > 1 else "mrf.tsv")
@@ -592,8 +673,8 @@ def _append_mrf_export_jobs(
                     precomputed_issuer_max_years=ctx.precompute.issuer_max_years,
                     issuer_id_sql_type=ctx.precompute.issuer_id_sql_type,
                 ),
-                force_hash_join=ctx.config.affected_group_table is None,
-                parallel_workers=mrf_parallel_workers if len(page_ranges) == 1 else 0,
+                force_hash_join=force_hash_join,
+                prefer_index_scan=prefer_index_scan,
             )
         )
     return issuer_parents_path, tuple(mrf_paths)
@@ -658,10 +739,7 @@ def _build_sharded_jobs(
     fhir_sources_path, fhir_paths = _append_fhir_export_jobs(
         ctx, ranges_by_stream["fhir"], jobs, fhir_predicates=fhir_predicates
     )
-    mrf_workers = resolved_alias_workers if ctx.config.affected_group_table is not None else 0
-    issuer_parents_path, mrf_paths = _append_mrf_export_jobs(
-        ctx, ranges_by_stream["mrf"], jobs, mrf_parallel_workers=mrf_workers
-    )
+    issuer_parents_path, mrf_paths = _append_mrf_export_jobs(ctx, ranges_by_stream["mrf"], jobs)
     hospitals_path, npi_taxonomy_path = _append_optional_export_jobs(ctx, jobs, resolved_alias_workers)
     manifest = CorroborationExportManifest(
         stage_paths=stage_paths,
@@ -683,10 +761,14 @@ async def _run_export_job(raw_conn: Any, job: _ExportJob) -> tuple[str, int]:
     if job.force_hash_join:
         await raw_conn.execute("SET LOCAL enable_mergejoin = off")
         await raw_conn.execute("SET LOCAL enable_nestloop = off")
+    elif job.prefer_index_scan:
+        await raw_conn.execute("SET LOCAL enable_seqscan = off")
     status = await raw_conn.copy_from_query(job.query, output=str(job.output_path), format="text")
     if job.force_hash_join:
         await raw_conn.execute("SET LOCAL enable_mergejoin TO DEFAULT")
         await raw_conn.execute("SET LOCAL enable_nestloop TO DEFAULT")
+    elif job.prefer_index_scan:
+        await raw_conn.execute("SET LOCAL enable_seqscan TO DEFAULT")
     return job.stream_name, parse_copy_count(status)
 
 
@@ -739,6 +821,8 @@ async def _compute_export_shard_ranges(
     *,
     min_pages: int,
     worker_budget: int,
+    mrf_pages: int | None = None,
+    shard_mrf: bool | None = None,
 ) -> dict[str, list[tuple[int | None, int | None]]]:
     ranges_by_stream: dict[str, list[tuple[int | None, int | None]]] = {
         "stage": [(None, None)],
@@ -748,16 +832,19 @@ async def _compute_export_shard_ranges(
     stage_pages = await _heap_page_count(coord_conn, db_schema, stage_table)
     if stage_pages >= min_pages:
         ranges_by_stream["stage"] = ctid_page_ranges(stage_pages, min(4, worker_budget))
-    if config.affected_group_table is not None:
-        return ranges_by_stream
-    if config.has_overlay:
+    if config.affected_group_table is None and config.has_overlay:
         fhir_pages = await _heap_page_count(coord_conn, db_schema, config.overlay_table)
         if fhir_pages >= min_pages:
             ranges_by_stream["fhir"] = ctid_page_ranges(fhir_pages, min(4, worker_budget))
-    if config.has_mrf_evidence:
-        mrf_pages = await _heap_page_count(coord_conn, db_schema, "mrf_address_evidence")
-        if mrf_pages >= min_pages:
-            ranges_by_stream["mrf"] = ctid_page_ranges(mrf_pages, min(6, worker_budget))
+    should_shard_mrf = (config.affected_group_table is None) if shard_mrf is None else shard_mrf
+    if config.has_mrf_evidence and should_shard_mrf:
+        resolved_mrf_pages = (
+            mrf_pages
+            if mrf_pages is not None
+            else await _heap_page_count(coord_conn, db_schema, "mrf_address_evidence")
+        )
+        if resolved_mrf_pages >= min_pages:
+            ranges_by_stream["mrf"] = ctid_page_ranges(resolved_mrf_pages, min(6, worker_budget))
     return ranges_by_stream
 
 
@@ -769,6 +856,7 @@ async def _run_parallel_export_jobs(
     min_pages: int,
     worker_budget: int,
     alias_parallel_workers: int,
+    mrf_pages: int,
 ) -> CorroborationExportManifest:
     """Export snapshot-synchronized sharded streams across bounded worker connections."""
     snapshot_id = str(await coord_conn.fetchval("SELECT pg_export_snapshot()") or "")
@@ -781,6 +869,8 @@ async def _run_parallel_export_jobs(
         job_ctx.config,
         min_pages=min_pages,
         worker_budget=worker_budget,
+        mrf_pages=mrf_pages,
+        shard_mrf=job_ctx.precompute.mrf_force_hash_join,
     )
     fhir_predicates: list[str] | None = None
     should_shard_fhir = job_ctx.config.has_overlay and (
@@ -804,15 +894,34 @@ async def _run_parallel_export_jobs(
     return _finalize_manifest_counts(manifest, [task.result() for task in tasks])
 
 
-async def export_corroboration_inputs_fast(
-    database: Any,
+async def _prepare_export_job_context(
+    coord_conn: Any,
     db_schema: str,
     stage_table: str,
     config: Any,
     overlay_config: scoring.FhirOverlayExportConfig,
     temp_dir: Path,
-) -> CorroborationExportManifest:
-    """Export all corroboration TSV inputs under one MVCC snapshot, sharding giant heaps in parallel."""
+    *,
+    min_pages: int,
+    shard_min_npis: int,
+) -> tuple[_ShardedJobContext, int]:
+    """Precompute metadata and MRF sharding strategy under the active coordinator snapshot."""
+    base_precompute = await _precompute_coordinator_metadata(coord_conn, db_schema, config, overlay_config)
+    mrf_pages, mrf_force_hash_join, mrf_prefer_index_scan = await _resolve_mrf_export_strategy(
+        coord_conn, db_schema, config, min_pages=min_pages, shard_min_npis=shard_min_npis
+    )
+    precompute = _CoordinatorPrecompute(
+        issuer_max_years=base_precompute.issuer_max_years,
+        issuer_id_sql_type=base_precompute.issuer_id_sql_type,
+        superseded_sources=base_precompute.superseded_sources,
+        mrf_force_hash_join=mrf_force_hash_join,
+        mrf_prefer_index_scan=mrf_prefer_index_scan,
+    )
+    return _ShardedJobContext(db_schema, stage_table, config, overlay_config, precompute, temp_dir), mrf_pages
+
+
+def _read_export_env_settings(database: Any) -> tuple[int, int, int, int]:
+    """Read bounded export sharding and concurrency settings from environment variables."""
     min_pages = _env_int(
         "HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", _DEFAULT_EXPORT_MIN_PAGES, minimum=1, maximum=1_000_000_000
     )
@@ -822,10 +931,29 @@ async def export_corroboration_inputs_fast(
         minimum=0,
         maximum=8,
     )
+    shard_min_npis = _env_int(
+        "HLTHPRT_ADDRESS_CORROBORATION_PARTIAL_MRF_SHARD_MIN_NPIS",
+        _DEFAULT_PARTIAL_MRF_SHARD_MIN_NPIS,
+        minimum=1,
+        maximum=10_000_000,
+    )
     worker_budget = _pool_worker_budget(
         database,
         _env_int("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", _DEFAULT_MAX_EXPORT_WORKERS, minimum=1, maximum=16),
     )
+    return min_pages, alias_parallel_workers, shard_min_npis, worker_budget
+
+
+async def export_corroboration_inputs_fast(
+    database: Any,
+    db_schema: str,
+    stage_table: str,
+    config: Any,
+    overlay_config: scoring.FhirOverlayExportConfig,
+    temp_dir: Path,
+) -> CorroborationExportManifest:
+    """Export all corroboration TSV inputs under one MVCC snapshot, sharding giant heaps in parallel."""
+    min_pages, alias_parallel_workers, shard_min_npis, worker_budget = _read_export_env_settings(database)
 
     async with AsyncExitStack() as lock_stack:
         coord_conn = await lock_stack.enter_async_context(database.acquire_driver())
@@ -842,9 +970,18 @@ async def export_corroboration_inputs_fast(
             await _acquire_export_access_share_locks(
                 coord_conn, db_schema, stage_table, config, extra_table_locks=extra_table_locks
             )
-            precompute = await _precompute_coordinator_metadata(coord_conn, db_schema, config, overlay_config)
-            job_ctx = _ShardedJobContext(db_schema, stage_table, config, overlay_config, precompute, temp_dir)
+            job_ctx, mrf_pages = await _prepare_export_job_context(
+                coord_conn,
+                db_schema,
+                stage_table,
+                config,
+                overlay_config,
+                temp_dir,
+                min_pages=min_pages,
+                shard_min_npis=shard_min_npis,
+            )
             if not use_parallel:
+                await coord_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
                 default_ranges_by_stream = {"stage": [(None, None)], "fhir": [(None, None)], "mrf": [(None, None)]}
                 jobs, manifest = _build_sharded_jobs(job_ctx, default_ranges_by_stream)
                 counts = [await _run_export_job(coord_conn, job) for job in jobs]
@@ -856,6 +993,7 @@ async def export_corroboration_inputs_fast(
                 min_pages=min_pages,
                 worker_budget=worker_budget,
                 alias_parallel_workers=alias_parallel_workers,
+                mrf_pages=mrf_pages,
             )
 
 
