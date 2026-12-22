@@ -55,6 +55,7 @@ class RustScorerCommandConfig:
     npi_taxonomy_path: Path | None = None
     credits_out: Path | None = None
     stats_out: Path | None = None
+    stats_in: Path | None = None
     recent_cutoff: str | None = None
     stale_primary_cutoff: str | None = None
     recent_12m_cutoff: str | None = None
@@ -100,6 +101,7 @@ class RustCorroborationConfig:
     threads: int | None = None
     named_dataset_headers: tuple[scoring.EndpointDatasetHeader, ...] = ()
     is_fresh_stage: bool = False
+    source_stats_snapshot_json: str | None = None
 
 
 def _coerce_semantic_date(raw_as_of: Any) -> date | None:
@@ -212,6 +214,7 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
         ("--office-aliases", config.aliases_path),
         ("--npi-taxonomy", config.npi_taxonomy_path),
         ("--stats-out", config.stats_out),
+        ("--stats-in", config.stats_in),
     )
     for flag, flag_value in optional_flags:
         if flag_value is not None:
@@ -262,6 +265,10 @@ async def publish_context_source_stats(database, db_schema: str, context_by_key:
     """Publish calibration weights from cutover context, clearing only on an authoritative full fit."""
     source_stats = context_by_key.get("payer_source_stats")
     is_fitted = context_by_key.get("payer_source_stats_fitted") is True
+    if context_by_key.get("refresh_mode") == "provider-directory-partial":
+        if source_stats is not None or is_fitted:
+            raise RuntimeError("Partial refresh must never publish or overwrite corroboration calibration stats.")
+        return
     if source_stats is not None and (source_stats or is_fitted):
         await publish_source_stats(database, db_schema, source_stats, clear_when_empty=is_fitted)
 
@@ -407,19 +414,27 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
 
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
-        f"{binary} must support address-corroboration/8. Rebuild the Rust scorer or set "
+        f"{binary} must support address-corroboration/9. Rebuild the Rust scorer or set "
         f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
     )
     try:
         stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
     except (OSError, RuntimeError, TimeoutError) as exc:
         raise RuntimeError(diagnostic) from exc
-    if stdout != b"address-corroboration/8\n":
+    if stdout != b"address-corroboration/9\n":
         raise RuntimeError(diagnostic)
 
 
-def _require_scoring_version(report: dict[str, Any], binary: Path) -> None:
-    """Refuse scores written by a scorer built for another formula, identity, or canon ruleset."""
+def _require_nonneg_int_field(report: dict[str, Any], field_name: str, context: str) -> int:
+    """Return a validated nonnegative integer field from the scorer report or fail closed."""
+    val = report.get(field_name)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise RuntimeError(f"{context} missing or invalid nonnegative integer field {field_name!r}: {val!r}.")
+    return val
+
+
+def _require_scoring_version(report: dict[str, Any], binary: Path, *, expected_mode: str | None = None) -> None:
+    """Refuse scores written by a scorer built for another formula, identity, mode, or canon ruleset."""
     checks = (
         ("scoring_version", scoring.SCORING_VERSION),
         ("building_identity_version", scoring.BUILDING_IDENTITY_VERSION),
@@ -432,13 +447,16 @@ def _require_scoring_version(report: dict[str, Any], binary: Path) -> None:
                 f"{binary} wrote {field_name} {found}, expected {expected}. Rebuild the Rust scorer "
                 f"or set {scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
             )
-    total_in = report.get("total_stage_rows_in")
-    if total_in is not None:
-        accounted = int(report.get("total_stage_rows", 0)) + int(report.get("stage_rows_skipped", 0))
-        if accounted != int(total_in):
-            raise RuntimeError(
-                f"{binary} stage row accounting mismatch: {accounted} accounted != {total_in} input rows."
-            )
+    if expected_mode is not None and report.get("calibration_mode") != expected_mode:
+        raise RuntimeError(
+            f"{binary} wrote calibration_mode {report.get('calibration_mode')!r}, expected {expected_mode!r}."
+        )
+    total_in = _require_nonneg_int_field(report, "total_stage_rows_in", str(binary))
+    total_out = _require_nonneg_int_field(report, "total_stage_rows", str(binary))
+    total_skipped = _require_nonneg_int_field(report, "stage_rows_skipped", str(binary))
+    accounted = total_out + total_skipped
+    if accounted != total_in:
+        raise RuntimeError(f"{binary} stage row accounting mismatch: {accounted} accounted != {total_in} input rows.")
 
 
 async def _apply_scores_to_stage(
@@ -471,19 +489,20 @@ def _default_scorer_threads() -> int:
 
 
 def _require_export_accounting(report: dict[str, Any], manifest: parallel_io.CorroborationExportManifest) -> None:
-    """Verify PostgreSQL COPY export totals match the Rust scorer's observed input row counts."""
-    checks: list[tuple[str, int, int | None]] = [
-        ("stage", manifest.stage_rows, report.get("total_stage_rows_in")),
-        ("fhir", manifest.fhir_rows if manifest.fhir_rows is not None else -1, report.get("total_fhir_rows_in")),
-        ("mrf", manifest.mrf_rows if manifest.mrf_rows is not None else -1, report.get("total_mrf_rows_in")),
+    """Verify PostgreSQL COPY export totals match the Rust scorer's required input row counts."""
+    checks: list[tuple[str, str, int | None]] = [
+        ("stage", "total_stage_rows_in", manifest.stage_rows),
+        ("fhir", "total_fhir_rows_in", manifest.fhir_rows),
+        ("mrf", "total_mrf_rows_in", manifest.mrf_rows),
     ]
-    for stream_name, exported_count, observed_raw in checks:
-        if exported_count < 0 or observed_raw is None:
+    for stream_name, field_name, exported_count in checks:
+        if exported_count is None:
             continue
-        if int(observed_raw) != exported_count:
+        observed = _require_nonneg_int_field(report, field_name, f"Corroboration {stream_name} export accounting")
+        if observed != exported_count:
             raise RuntimeError(
                 f"Corroboration {stream_name} export accounting mismatch: "
-                f"PostgreSQL exported {exported_count} rows, scorer ingested {observed_raw}."
+                f"PostgreSQL exported {exported_count} rows, scorer ingested {observed}."
             )
 
 
@@ -503,15 +522,17 @@ def _build_scorer_config_from_manifest(
     config: RustCorroborationConfig,
     *,
     use_sharded_scores: bool,
+    stats_in_path: Path | None = None,
 ) -> tuple[RustScorerCommandConfig, Path, Path | None, Path | None]:
     worker_threads = config.threads or _default_scorer_threads()
     is_partial = bool(config.affected_group_table)
-    sample_mod = 1 if is_partial else max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "100")))
-    clone_min = 15 if is_partial else max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_CLONE_MIN_PAIRS", "50")))
+    sample_mod = max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "100")))
+    clone_min = max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_CLONE_MIN_PAIRS", "50")))
     ref = _semantic_reference_date()
     stats_out = temp_dir / "stats.json"
     scores_shards_dir = (temp_dir / "scores_shards") if use_sharded_scores else None
     scores_out = None if use_sharded_scores else (temp_dir / "scores.tsv")
+    shards = max(1, min(64, max(16, worker_threads) if is_partial else config.shards))
     cmd_config = RustScorerCommandConfig(
         stage_path=manifest.stage_paths[0],
         extra_stage_paths=manifest.stage_paths[1:],
@@ -528,11 +549,12 @@ def _build_scorer_config_from_manifest(
         aliases_path=manifest.aliases_path,
         npi_taxonomy_path=manifest.npi_taxonomy_path,
         stats_out=stats_out,
+        stats_in=stats_in_path,
         recent_cutoff=_recent_cutoff_iso(ref),
         stale_primary_cutoff=_stale_primary_cutoff_iso(ref),
         recent_12m_cutoff=_recent_12m_cutoff_iso(ref),
         recent_6m_cutoff=_recent_6m_cutoff_iso(ref),
-        shards=max(1, min(64, 8 if is_partial else config.shards)),
+        shards=shards,
         sample_mod=sample_mod,
         clone_min_pairs=clone_min,
         threads=worker_threads,
@@ -552,13 +574,19 @@ async def run_rust_payer_corroboration(
     *,
     database: Any | None = None,
 ) -> dict[str, Any]:
-    """Score and update the caller's full candidate using its own database pool."""
+    """Score and update the caller's candidate using its database pool and optional pinned calibration."""
     if database is None:
         database = db
+    if config.affected_group_table is not None and config.source_stats_snapshot_json is None:
+        raise RuntimeError("Partial Rust corroboration requires an explicit pinned source_stats_snapshot_json.")
     await _require_scorer_protocol(binary)
     base_temp_dir = os.getenv("HLTHPRT_ADDRESS_CORROBORATION_TMPDIR") or None
     with tempfile.TemporaryDirectory(prefix="v5-corrob-", dir=base_temp_dir) as temp_dir_str:
         temp_dir = Path(temp_dir_str)
+        stats_in_path: Path | None = None
+        if config.source_stats_snapshot_json is not None:
+            stats_in_path = temp_dir / "stats_in.json"
+            await asyncio.to_thread(stats_in_path.write_text, config.source_stats_snapshot_json, "utf-8")
         manifest = await parallel_io.export_corroboration_inputs_fast(
             database,
             db_schema,
@@ -567,14 +595,18 @@ async def run_rust_payer_corroboration(
             _fhir_overlay_export_config(config),
             temp_dir,
         )
-        use_sharded_scores = config.affected_group_table is None
         cmd_config, stats_out, scores_out, scores_shards_dir = _build_scorer_config_from_manifest(
-            manifest, temp_dir, config, use_sharded_scores=use_sharded_scores
+            manifest,
+            temp_dir,
+            config,
+            use_sharded_scores=True,
+            stats_in_path=stats_in_path,
         )
         await _execute_rust_scorer(build_rust_scorer_command(binary, cmd_config))
 
         report = await asyncio.to_thread(_load_stats_report_sync, stats_out)
-        _require_scoring_version(report, binary)
+        expected_mode = "pinned" if stats_in_path is not None else "fitted"
+        _require_scoring_version(report, binary, expected_mode=expected_mode)
         _require_export_accounting(report, manifest)
         _unlink_exported_inputs(manifest)
 
@@ -591,5 +623,6 @@ async def run_rust_payer_corroboration(
             score_files,
             expected_rows=int(report["total_stage_rows"]),
             is_fresh_stage=config.is_fresh_stage,
+            affected_group_table=config.affected_group_table,
         )
         return report

@@ -517,7 +517,7 @@ def fhir_weighting_ctes_sql(
         ver_filter = f" AND scoring_version = {int(scoring_version)}" if has_version_column else ""
         parent_fam_cte = f"""
     parent_echo_families AS MATERIALIZED (
-        SELECT parent_key, MIN(NULLIF(high_rho_peers->>'_family', '')) AS family_key
+        SELECT parent_key, MIN(NULLIF(high_rho_peers->>'_family', '') COLLATE "C") AS family_key
           FROM {stats_rel}
          WHERE canonical_parent_key IS NULL
            AND NULLIF(high_rho_peers->>'_family', '') IS NOT NULL{ver_filter}

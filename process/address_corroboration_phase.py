@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -343,12 +345,104 @@ def _source_stats_snapshot_sql(db_schema: str, availability: _CorroborationAvail
     )
 
 
+_STATE_CODE_RE = re.compile(r"^[A-Z]{2}$")
+
+
+def _validate_covered_states_value(covered_states: Any, parent_key: str) -> None:
+    """Validate optional PostgreSQL text-array or JSON-list state codes."""
+    if covered_states is None:
+        return
+    if isinstance(covered_states, str):
+        if not (covered_states.startswith("{") and covered_states.endswith("}")):
+            raise RuntimeError(f"Invalid covered_states array literal {covered_states!r} for {parent_key!r}.")
+        inner = covered_states[1:-1]
+        tokens = (
+            []
+            if not inner
+            else [tok[1:-1] if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"' else tok for tok in inner.split(",")]
+        )
+    elif isinstance(covered_states, list):
+        tokens = covered_states
+    else:
+        raise RuntimeError(f"Invalid covered_states value {covered_states!r} for {parent_key!r}.")
+    for token in tokens:
+        if not isinstance(token, str) or not _STATE_CODE_RE.fullmatch(token):
+            raise RuntimeError(f"Invalid covered_states element {token!r} for {parent_key!r}.")
+
+
+def _validate_numeric_stat_fields(entry: dict[str, Any], parent_key: str, *, is_root: bool) -> None:
+    """Validate finiteness, required root numerics, and sign/probability bounds on calibration columns."""
+    n_npis = entry.get("n_npis")
+    if is_root and n_npis is None:
+        raise RuntimeError(f"Missing n_npis for root {parent_key!r} in calibration snapshot.")
+    if n_npis is not None and (isinstance(n_npis, bool) or not isinstance(n_npis, int) or n_npis < 0):
+        raise RuntimeError(f"Invalid n_npis {n_npis!r} for {parent_key!r} in calibration snapshot.")
+    for field_name in ("llr_pos", "llr_neg", "sensitivity_p", "false_positive_q"):
+        val = entry.get(field_name)
+        if val is None:
+            if is_root and field_name in ("llr_pos", "llr_neg"):
+                raise RuntimeError(f"Missing {field_name} for root {parent_key!r} in calibration snapshot.")
+            continue
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise RuntimeError(f"Invalid non-finite {field_name} {val!r} for {parent_key!r} in calibration snapshot.")
+    if entry.get("llr_pos") is not None and float(entry["llr_pos"]) < 0.0:
+        raise RuntimeError(f"Negative llr_pos {entry['llr_pos']!r} for {parent_key!r} in calibration snapshot.")
+    if entry.get("llr_neg") is not None and float(entry["llr_neg"]) > 0.0:
+        raise RuntimeError(f"Positive llr_neg {entry['llr_neg']!r} for {parent_key!r} in calibration snapshot.")
+    for prob_field in ("sensitivity_p", "false_positive_q"):
+        prob_val = entry.get(prob_field)
+        if prob_val is not None and not (0.0 <= float(prob_val) <= 1.0):
+            raise RuntimeError(f"Out-of-range {prob_field} {prob_val!r} for {parent_key!r} in calibration snapshot.")
+
+
+def _validate_stat_entry_and_collect_roots(
+    db_schema: str,
+    stat_entries: list[dict[str, Any]],
+) -> tuple[set[tuple[str, str]], dict[str, str]]:
+    """Validate per-row calibration metadata and collect root keys and echo families."""
+    seen_keys: set[tuple[str, str]] = set()
+    root_keys: set[tuple[str, str]] = set()
+    root_family_by_parent: dict[str, str] = {}
+    for entry in stat_entries:
+        channel = entry.get("channel")
+        parent_key = entry.get("parent_key")
+        if channel not in ("f", "m"):
+            raise RuntimeError(f"Invalid calibration channel {channel!r} in {db_schema}.")
+        if not isinstance(parent_key, str) or not parent_key.strip() or len(parent_key) > 128:
+            raise RuntimeError(f"Invalid calibration parent_key {parent_key!r} in {db_schema}.")
+        if (channel, parent_key) in seen_keys:
+            raise RuntimeError(f"Duplicate calibration entry ({channel!r}, {parent_key!r}) in {db_schema}.")
+        seen_keys.add((channel, parent_key))
+        peers = entry.get("high_rho_peers")
+        family_key = peers.get("_family") if isinstance(peers, dict) else None
+        if not isinstance(family_key, str) or not family_key.strip() or len(family_key) > 128:
+            raise RuntimeError(
+                f"SQL corroboration requires V11 echo-family metadata ('_family') in "
+                f'"{db_schema}".address_corroboration_source_stats.high_rho_peers; '
+                f"got invalid payload for {parent_key!r}."
+            )
+        canon = entry.get("canonical_parent_key")
+        _validate_numeric_stat_fields(entry, parent_key, is_root=(canon is None))
+        _validate_covered_states_value(entry.get("covered_states"), parent_key)
+        if canon is None:
+            root_keys.add((channel, parent_key))
+            existing_fam = root_family_by_parent.get(parent_key)
+            if existing_fam is not None and existing_fam != family_key:
+                raise RuntimeError(
+                    f"Cross-channel _family mismatch for {parent_key!r}: {existing_fam!r} vs {family_key!r}."
+                )
+            root_family_by_parent[parent_key] = family_key
+        elif not isinstance(canon, str) or not canon.strip() or len(canon) > 128 or canon == parent_key:
+            raise RuntimeError(f"Invalid canonical_parent_key {canon!r} for {parent_key!r} in {db_schema}.")
+    return root_keys, root_family_by_parent
+
+
 def _validate_source_stats_entries(
     db_schema: str,
     stat_entries: list[dict[str, Any]],
     availability: _CorroborationAvailability,
 ) -> None:
-    """Validate version and V11 echo-family metadata on populated calibration snapshot rows."""
+    """Validate version, clones, states, and V11 echo-family metadata on calibration snapshot rows."""
     version = payer_corroboration.SCORING_VERSION
     has_ver = getattr(availability, "has_source_stats_version_col", False)
     if not has_ver and stat_entries:
@@ -368,13 +462,13 @@ def _validate_source_stats_entries(
             f"SQL corroboration requires V11 echo-family metadata columns ('high_rho_peers') on "
             f'"{db_schema}".address_corroboration_source_stats.'
         )
+    root_keys, _ = _validate_stat_entry_and_collect_roots(db_schema, stat_entries)
     for entry in stat_entries:
-        peers = entry.get("high_rho_peers")
-        if not isinstance(peers, dict) or not isinstance(peers.get("_family"), str) or not peers["_family"].strip():
+        canon = entry.get("canonical_parent_key")
+        if canon is not None and (entry["channel"], canon) not in root_keys:
             raise RuntimeError(
-                f"SQL corroboration requires V11 echo-family metadata ('_family') in "
-                f'"{db_schema}".address_corroboration_source_stats.high_rho_peers; '
-                f"got invalid payload for {entry.get('parent_key')!r}."
+                f"Calibration clone target ({entry['channel']!r}, {canon!r}) for {entry['parent_key']!r} "
+                f"is missing or not a root row in {db_schema}."
             )
 
 
@@ -896,26 +990,48 @@ async def _resolve_corroboration_availability(
     )
 
 
+def _has_isolated_rust_context(database: Any) -> bool:
+    """Return True when corroboration runs outside managed preparation, source-policy, or bound sessions."""
+    return (
+        preparation_admission._ADMISSION.get() is None
+        and ordinary_preparation.current() is None
+        and candidate_preparation.current() is None
+        and not candidate_preparation.has_source_query()
+        and source_policy._FACTORY.get() is None
+        and source_policy._PUBLISHER.get() is None
+        and all(
+            callable(getattr(database, attr, None))
+            for attr in ("_transaction_binding", "_reader_binding", "acquire_driver")
+        )
+        and database._transaction_binding() is None
+        and database._reader_binding() is None
+    )
+
+
 def _resolve_rust_binary(
     callbacks: PayerCorroborationCallbacks,
     availability: _CorroborationAvailability,
     affected_group_table: str | None,
 ) -> Any:
-    # Partial refreshes need the published calibration. The standalone scorer fits its
-    # own sample and uses an independent writer, a file spool and session-local scratch.
-    if (
-        affected_group_table is not None
-        or preparation_admission._ADMISSION.get() is not None
-        or ordinary_preparation.current() is not None
-        or callbacks.database._transaction_binding() is not None
-    ):
+    # Standalone full and partial refreshes can stream via the Rust scorer (partial uses
+    # pinned published calibration via --stats-in). Managed preparations and bound sessions
+    # remain on SQL so all scratch stays inside their caller-owned scope.
+    if not _has_isolated_rust_context(callbacks.database):
         return None
     is_rust_enabled = (
         callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", True)
         and availability.has_global_logit_col
         and availability.has_building_key_col
     )
-    return payer_corroboration.resolve_rust_scorer_binary() if is_rust_enabled else None
+    if not is_rust_enabled:
+        return None
+    binary = payer_corroboration.resolve_rust_scorer_binary()
+    if binary is None and affected_group_table is not None:
+        logger.warning(
+            "Partial payer corroboration requested Rust scoring but %s binary is unavailable; falling back to SQL.",
+            payer_corroboration.RUST_SCORER_BIN_NAME,
+        )
+    return binary
 
 
 def _office_alias_query(request: PayerCorroborationRequest, availability: _CorroborationAvailability) -> str:
@@ -991,15 +1107,15 @@ def _build_source_stats_entries(report_by_field: dict[str, Any]) -> list[dict[st
     return entries
 
 
-async def _run_rust_corroboration(
-    rust_binary: Any,
+def _build_rust_corroboration_config(
     request: PayerCorroborationRequest,
-    callbacks: PayerCorroborationCallbacks,
     availability: _CorroborationAvailability,
     runtime: _CorroborationRuntime,
-) -> None:
-    started = time.monotonic()
-    rust_config = payer_corroboration_rust.RustCorroborationConfig(
+    *,
+    source_stats_snapshot_json: str | None,
+) -> payer_corroboration_rust.RustCorroborationConfig:
+    """Build the Rust corroboration runner configuration from detected schema capabilities."""
+    return payer_corroboration_rust.RustCorroborationConfig(
         has_overlay=availability.has_overlay,
         has_source=availability.has_source,
         has_dataset=availability.has_dataset,
@@ -1025,6 +1141,38 @@ async def _run_rust_corroboration(
         named_dataset_headers=getattr(availability, "named_dataset_headers", ()),
         shards=runtime.shards,
         is_fresh_stage=geo_rewrite.is_fresh_stage(request.stage_table, request.context_by_key),
+        source_stats_snapshot_json=source_stats_snapshot_json,
+    )
+
+
+async def _run_rust_corroboration(
+    rust_binary: Any,
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+    availability: _CorroborationAvailability,
+    runtime: _CorroborationRuntime,
+    *,
+    source_stats_snapshot_json: str | None = None,
+) -> None:
+    """Analyze the stage table, invoke the Rust corroboration scorer, and record timings/stats."""
+    started = time.monotonic()
+    await callbacks.run_sql_phase(
+        f"ANALYZE {request.db_schema}.{request.stage_table};",
+        context=request.context_by_key,
+        run_id=request.run_id,
+        phase="entity-address-unified analyzing corroboration stage",
+        unit="tables",
+        done=0,
+        total=1,
+        message="analyzing staged addresses before payer corroboration",
+        emit_start=True,
+        emit_done=True,
+    )
+    rust_config = _build_rust_corroboration_config(
+        request,
+        availability,
+        runtime,
+        source_stats_snapshot_json=source_stats_snapshot_json,
     )
     report_by_field = await payer_corroboration_rust.run_rust_payer_corroboration(
         rust_binary,
@@ -1033,7 +1181,11 @@ async def _run_rust_corroboration(
         rust_config,
         database=callbacks.database,
     )
-    if availability.has_source_stats_table and request.affected_group_table is None:
+    if (
+        availability.has_source_stats_table
+        and request.affected_group_table is None
+        and source_stats_snapshot_json is None
+    ):
         # A separate publisher may finish the handoff after the scorer has changed.
         request.context_by_key["payer_source_stats"] = _build_source_stats_entries(report_by_field)
         request.context_by_key["payer_source_stats_fitted"] = True
@@ -1361,16 +1513,31 @@ async def run_payer_corroboration_phase(
             "grant SELECT privilege before running payer corroboration."
         )
     rust_binary = _resolve_rust_binary(callbacks, availability, request.affected_group_table)
+    is_partial = request.affected_group_table is not None
     stats_snapshot_json: str | None = None
-    if rust_binary is None:
+    if rust_binary is None or is_partial:
         stats_snapshot_json = await _load_and_validate_source_stats_snapshot(request.db_schema, availability, callbacks)
+        if rust_binary is not None and is_partial and stats_snapshot_json is None:
+            if availability.has_source_stats_table:
+                raise RuntimeError(
+                    f'Partial Rust corroboration failed to snapshot "{request.db_schema}".'
+                    "address_corroboration_source_stats."
+                )
+            stats_snapshot_json = "[]"
     # The weights belong to this address snapshot, including after a partial refresh or rollback.
     if not await callbacks.has_table_column(request.db_schema, request.stage_table, "payer_positive_logits"):
         await preparation_admission.stage_status(
             f"ALTER TABLE {request.db_schema}.{request.stage_table} ADD COLUMN payer_positive_logits jsonb"
         )
     if rust_binary is not None:
-        await _run_rust_corroboration(rust_binary, request, callbacks, availability, runtime)
+        await _run_rust_corroboration(
+            rust_binary,
+            request,
+            callbacks,
+            availability,
+            runtime,
+            source_stats_snapshot_json=stats_snapshot_json,
+        )
         return
 
     async with _office_alias_table(request, availability, runtime):
