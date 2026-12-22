@@ -717,3 +717,232 @@ async def test_non_canonical_source_record_id_uniqueness_gate(patched_fhir):
         await rekey_part._assert_global_source_record_uniqueness(
             mod, parent_ref, dup_baseline.non_canonical_source_id_rows
         )
+
+
+def _walk_plan_nodes(node: dict) -> list[dict]:
+    nodes = [node]
+    for child in node.get("Plans") or ():
+        nodes.extend(_walk_plan_nodes(child))
+    return nodes
+
+
+def _assert_scalarized_verify_plan(label: str, plan_root: dict) -> None:
+    plan_nodes = _walk_plan_nodes(plan_root)
+    agg_nodes = [node for node in plan_nodes if node.get("Node Type") == "Aggregate"]
+    assert agg_nodes, f"{label} missing Aggregate node: {plan_nodes}"
+    for agg in agg_nodes:
+        output_exprs = agg.get("Output") or ()
+        assert output_exprs, f"{label} empty Aggregate Output: {agg}"
+        assert "member_record_ids" not in " ".join(str(expr) for expr in output_exprs), agg
+        assert "member_record_ids" not in str(agg.get("Filter") or ""), agg
+
+    func_scans = [node for node in plan_nodes if node.get("Node Type") == "Function Scan"]
+    assert len(func_scans) == 2, f"{label} expected 2 unflattened Function Scan nodes: {func_scans}"
+    meta_scan = next((fn for fn in func_scans if fn.get("Alias") in {"rc", "am"}), None)
+    expand_scan = next((fn for fn in func_scans if fn.get("Alias") == "u"), None)
+    assert meta_scan is not None and expand_scan is not None, func_scans
+    assert "member_record_ids" not in str(meta_scan.get("Filter") or ""), meta_scan
+    assert "member_record_ids" not in str(expand_scan.get("Filter") or ""), expand_scan
+    assert any("shape_ok" in str(call) for call in (expand_scan.get("Function Call") or ())) or "shape_ok" in str(
+        expand_scan.get("Function Call") or ""
+    ), expand_scan
+
+    outer_joins = [
+        node
+        for node in plan_nodes
+        if node.get("Node Type") == "Nested Loop"
+        and any(child.get("Alias") == "u" for child in (node.get("Plans") or ()))
+    ]
+    assert outer_joins, f"{label} missing Nested Loop over member expansion u: {plan_nodes}"
+    for join_node in outer_joins:
+        assert "member_record_ids" not in " ".join(str(expr) for expr in (join_node.get("Output") or ())), join_node
+        assert "member_record_ids" not in str(join_node.get("Filter") or ""), join_node
+
+
+def _assert_hashed_rollback_sample_plan(plan_root: dict) -> None:
+    rb_matched_roots = [node for node in _walk_plan_nodes(plan_root) if node.get("Subplan Name") == "CTE rb_matched"]
+    assert len(rb_matched_roots) == 1, plan_root
+    rb_nodes = _walk_plan_nodes(rb_matched_roots[0])
+    assert not any(
+        "rb_member.member_record_id" in str(node.get("Filter") or "") and "= ANY (" in str(node.get("Filter") or "")
+        for node in rb_nodes
+    ), rb_nodes
+    has_hashed_join = any(
+        node.get("Node Type") == "Hash Join"
+        and "rb_member.member_record_id" in str(node.get("Hash Cond") or "")
+        and "live_expanded" in str(node.get("Hash Cond") or "")
+        and "member_record_id" in str(node.get("Hash Cond") or "")
+        for node in rb_nodes
+    )
+    scans_live_members = any(
+        node.get("CTE Name") == "live_expanded"
+        and any("member_record_id" in str(col) for col in (node.get("Output") or ()))
+        for node in rb_nodes
+    )
+    has_hashed_subplan = scans_live_members and any(
+        "hashed SubPlan" in str(node.get("Filter") or "")
+        and "rb_member.member_record_id" in str(node.get("Filter") or "")
+        for node in rb_nodes
+    )
+    assert has_hashed_join or has_hashed_subplan, rb_nodes
+
+
+async def test_expanded_verify_plans_avoid_post_unnest_member_array_access(patched_fhir):
+    """Combined verify, fast structural, and rollback sample plans avoid quadratic array work."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    table_ref = mod._qt(schema, "plan_verify_ovl")
+    await db.status(mod.provider_directory_address_overlay_table_sql(schema, "plan_verify_ovl"))
+    members = [f"provider_directory_fhir:practitioner_role:src_a:role_{idx:05d}:loc_1" for idx in range(1, 2001)]
+    await _insert_rows(
+        db,
+        table_ref,
+        [
+            _make_row(
+                "src_a",
+                "PractitionerRole",
+                "role_00001",
+                1001,
+                _ADDR_1,
+                overrides={"source_record_id": members[0], "member_record_ids": members},
+            ),
+            _make_row("src_a", "Organization", "org_solo", 1002, _ADDR_2),
+        ],
+    )
+    await db.status(f"ANALYZE {table_ref};")
+
+    for label, sql in (
+        ("combined_verify", overlay_verify._combined_expanded_verify_sql(table_ref)),
+        ("fast_structural", overlay_verify._fast_structural_checks_sql(table_ref)),
+    ):
+        plan_json = await db.scalar(f"EXPLAIN (VERBOSE, FORMAT JSON, COSTS OFF) {sql}")
+        _assert_scalarized_verify_plan(label, plan_json[0]["Plan"])
+
+    baseline = await overlay_verify.capture_overlay_integrity_baseline(mod, table_ref, assume_singleton_first=False)
+    assert (baseline.row_count, baseline.collapsed_groups, baseline.expanded_member_count) == (2, 1, 2001)
+    assert baseline.is_structurally_valid is True
+    assert baseline.digest_mode == overlay_verify.DIGEST_MODE_SEEDED
+    checks = await overlay_verify.check_overlay_stage_structure(mod, table_ref)
+    assert checks == overlay_verify.OverlayStageStructuralChecks(0, 0, 0, 0, 0)
+    assert checks == await overlay_verify._run_exact_structural_checks(mod, table_ref)
+
+    sample_sql = overlay_verify._collapsed_sample_query_sql(table_ref, table_ref, rollback_has_existing_members=True)
+    sample_plan = await db.scalar(f"EXPLAIN (VERBOSE, FORMAT JSON, COSTS OFF) {sample_sql}", sample_limit=200)
+    _assert_hashed_rollback_sample_plan(sample_plan[0]["Plan"])
+    sample_report = await overlay_verify.verify_collapsed_sample_against_rollback(
+        mod, table_ref, table_ref, rollback_has_existing_members=True, sample_limit=200
+    )
+    assert sample_report["sampled_collapsed_groups"] == 1
+    assert sample_report["sampled_expanded_members"] == 2000
+    assert sample_report["member_mismatches"] == 0
+    assert sample_report["timestamp_mismatches"] == 0
+
+
+_RAW_COUNTER_EDGE_CASES = (
+    (
+        "valid",
+        "p:t:s1:r1:l",
+        "r1",
+        "ARRAY['p:t:s1:r1:l','p:t:s1:r2:l']::varchar[]",
+        overlay_verify._CombinedVerifyCounters(0, 0, 0, 0, 0, 0, 0),
+        overlay_verify.DIGEST_MODE_SEEDED,
+    ),
+    (
+        "empty_arr",
+        "p:t:s1:r1:l",
+        "r1",
+        "ARRAY[]::varchar[]",
+        overlay_verify._CombinedVerifyCounters(1, 1, 1, 0, 0, 0, 0),
+        overlay_verify.DIGEST_MODE_LEGACY,
+    ),
+    (
+        "array_null",
+        "p:t:s1:r1:l",
+        "r1",
+        "ARRAY[NULL]::varchar[]",
+        overlay_verify._CombinedVerifyCounters(1, 0, 1, 0, 1, 0, 1),
+        overlay_verify.DIGEST_MODE_LEGACY,
+    ),
+    (
+        "null_first",
+        "p:t:s1:r1:l",
+        "r1",
+        "ARRAY[NULL,'p:t:s1:r1:l']::varchar[]",
+        overlay_verify._CombinedVerifyCounters(0, 0, 1, 0, 1, 1, 1),
+        overlay_verify.DIGEST_MODE_LEGACY,
+    ),
+    (
+        "null_last",
+        "p:t:s1:r1:l",
+        "r1",
+        "ARRAY['p:t:s1:r1:l',NULL]::varchar[]",
+        overlay_verify._CombinedVerifyCounters(0, 0, 0, 0, 1, 1, 1),
+        overlay_verify.DIGEST_MODE_LEGACY,
+    ),
+    (
+        "rep_split_only",
+        "p:t:s1:r1:l",
+        "other_res",
+        "ARRAY['p:t:s1:r1:l','p:t:s1:r2:l']::varchar[]",
+        overlay_verify._CombinedVerifyCounters(0, 0, 0, 1, 0, 0, 0),
+        overlay_verify.DIGEST_MODE_LEGACY,
+    ),
+    (
+        "bad_rep_only",
+        "p:t:s1:r1:l",
+        "r1",
+        "ARRAY['p:t:s1:r0:l','p:t:s1:r1:l']::varchar[]",
+        overlay_verify._CombinedVerifyCounters(0, 0, 1, 0, 0, 0, 0),
+        overlay_verify.DIGEST_MODE_SEEDED,
+    ),
+    (
+        "two_to_three",
+        "p:t:s1:r1:l",
+        "r1",
+        "'[2:3]={p:t:s1:r1:l,p:t:s1:r2:l}'::varchar[]",
+        overlay_verify._CombinedVerifyCounters(0, 1, 1, 0, 0, 0, 0),
+        overlay_verify.DIGEST_MODE_LEGACY,
+    ),
+    (
+        "zero_based_rep_matches_subscript_one",
+        "p:t:s1:r1:l",
+        "r1",
+        "'[0:1]={p:t:s1:r0:l,p:t:s1:r1:l}'::varchar[]",
+        overlay_verify._CombinedVerifyCounters(0, 1, 0, 0, 0, 0, 0),
+        overlay_verify.DIGEST_MODE_LEGACY,
+    ),
+    (
+        "two_dim",
+        "p:t:s1:r1:l",
+        "r1",
+        "ARRAY[['p:t:s1:r1:l','p:t:s1:r2:l'],['p:t:s1:r3:l','p:t:s1:r4:l']]::varchar[]",
+        overlay_verify._CombinedVerifyCounters(0, 1, 1, 0, 0, 0, 0),
+        overlay_verify.DIGEST_MODE_LEGACY,
+    ),
+)
+
+
+async def test_expanded_verify_raw_counters_and_digest_mode_on_edge_arrays(patched_fhir):
+    """Both scalarized SQL builders report exact raw counters and digest-mode selection on edge array shapes."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    table_ref = mod._qt(schema, "raw_counter_ovl")
+    await db.status(mod.provider_directory_address_overlay_table_sql(schema, "raw_counter_ovl"))
+
+    for label, src_rec_id, res_id, array_sql, expected_counters, expected_mode in _RAW_COUNTER_EDGE_CASES:
+        await db.status(f"TRUNCATE TABLE {table_ref};")
+        await db.status(
+            f"INSERT INTO {table_ref} (source_record_id, source_id, resource_type, resource_id, npi, address_key, member_record_ids) "
+            f"VALUES (:src_rec_id, 's1', 'PractitionerRole', :res_id, 1, '{_ADDR_1}'::uuid, {array_sql});",
+            src_rec_id=src_rec_id,
+            res_id=res_id,
+        )
+        fast_rec = await db.first(overlay_verify._fast_structural_checks_sql(table_ref))
+        fast_counters = overlay_verify._parse_combined_counters(fast_rec, 0)
+        combined_rec = await db.first(overlay_verify._combined_expanded_verify_sql(table_ref))
+        combined_counters = overlay_verify._parse_combined_counters(combined_rec, 5)
+        assert fast_counters == expected_counters, f"{label} fast={fast_counters} expected={expected_counters}"
+        assert combined_counters == expected_counters, (
+            f"{label} combined={combined_counters} expected={expected_counters}"
+        )
+        baseline = await overlay_verify.capture_overlay_integrity_baseline(mod, table_ref, assume_singleton_first=False)
+        assert baseline.digest_mode == expected_mode, f"{label} mode={baseline.digest_mode} expected={expected_mode}"
+        assert baseline.is_structurally_valid is (label == "valid"), label
