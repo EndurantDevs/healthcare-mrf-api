@@ -29,6 +29,8 @@ _FHIR_CATEGORY_BY_FACT = {
     "role_context": "services",
     "service": "services",
     "medicare_part_b_procedure": "services",
+    "cms_procedure_utilization": "services",
+    "cms_order_and_referring_eligibility": "prescribing_authorizations",
     "organization": "organizations",
     "affiliation": "affiliations",
     "facility_affiliation": "affiliations",

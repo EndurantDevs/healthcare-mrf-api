@@ -505,6 +505,33 @@ def test_v50_util_and_affiliation_parsers() -> None:
     assert util_row["prf_rate"] == 92.0
     assert util_row["count_display"] == "250"
 
+    assert (
+        parse_utilization_row(
+            {
+                "NPI": "1234567893",
+                "Procedure_Category": "Knee replacement",
+                "Count": "250",
+                "Percentile": "92",
+                "Profile_Display_Indicator": "N",
+            },
+            reporting_year=2024,
+        )
+        is None
+    )
+    assert (
+        parse_utilization_row(
+            {
+                "NPI": "1234567893",
+                "Procedure_Category": "Knee replacement",
+                "Count": "1-10",
+                "Percentile": "",
+                "Profile_Display_Indicator": " Y ",
+            },
+            reporting_year=2024,
+        )
+        is not None
+    )
+
     aff_row = parse_facility_affiliation_row(
         {"NPI": "1234567890", "facility_type": "Hospital", "Facility Affiliations Certification Number": "10001"},
         reporting_year=2024,

@@ -78,6 +78,7 @@ from process.cms_npd_typed_worker import main as initiate_cms_npd
 from process.cms_npd_typed_worker import process_data as process_cms_npd_data
 from process.cms_npd_typed_worker import shutdown as cms_npd_shutdown
 from process.cms_npd_typed_worker import startup as cms_npd_startup
+from process.cms_order_referring import cms_order_referring_profile
 from process.cms_star_ratings import main as initiate_cms_star_ratings
 from process.cms_star_ratings import process_data as process_cms_star_ratings_data
 from process.cms_star_ratings import shutdown as cms_star_ratings_shutdown
@@ -968,6 +969,18 @@ class DelawareDPRProfile:
     max_jobs = 1
     queue_read_limit = 1
     queue_name = "arq:DelawareDPRProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class CMSOrderReferring:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:CMSOrderReferring"
     job_timeout = 24 * 60 * 60
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
@@ -2412,6 +2425,7 @@ process_group.add_command(new_jersey_njhcp_profile, name="new-jersey-njhcp-profi
 process_group.add_command(maryland_mbp_profile, name="maryland-mbp-profile")
 process_group.add_command(alabama_albme_profile, name="alabama-albme-profile")
 process_group.add_command(delaware_dpr_profile, name="delaware-dpr-profile")
+process_group.add_command(cms_order_referring_profile, name="cms-order-referring")
 process_group.add_command(places_zcta, name="places-zcta")
 process_group.add_command(provider_enrichment, name="provider-enrichment")
 process_group.add_command(lodes, name="lodes")

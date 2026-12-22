@@ -45,8 +45,19 @@ SOURCES = {
     "maryland-mbp-profile": ("maryland-mbp", "md-mbp-profile/v1", "MD"),
     "alabama-albme-profile": ("alabama-albme", "al-albme-profile/v1", "AL"),
     "delaware-dpr-profile": ("delaware-dpr", "de-dpr-profile/v1", "DE"),
+    "cms-order-referring": ("cms-order-referring", "cms-order-referring/v1", "US"),
     PROJECTION_IMPORTER: ("florida-mqa", "provider-profile/v1", "FL"),
 }
+SOURCE_KINDS = {
+    "cms-order-referring": "cms_order_referring",
+}
+
+
+def source_kind_for(importer_id: str) -> str:
+    """Return the canonical source_kind for one registered profile archive importer."""
+    return SOURCE_KINDS.get(importer_id, "state_regulator")
+
+
 MODELS = (
     models.ProviderProfileImportRun,
     models.ProviderProfileArtifact,
@@ -468,6 +479,7 @@ def _native_completion(importer_id):
         "maryland-mbp-profile": ("maryland_profile_store", "completion"),
         "alabama-albme-profile": ("alabama_profile_store", "completion"),
         "delaware-dpr-profile": ("delaware_profile_store", "completion"),
+        "cms-order-referring": ("cms_order_referring_store", "completion"),
     }
     _require(importer_id in binding_by_importer, "source native completion is unsupported")
     module, name = binding_by_importer[importer_id]
@@ -1368,7 +1380,7 @@ def _validate_run(importer_id, run):
     _require(
         isinstance(descriptor, Mapping)
         and (descriptor.get("source_key"), descriptor.get("source_kind"), descriptor.get("jurisdiction"))
-        == (source_key, "state_regulator", jurisdiction),
+        == (source_key, source_kind_for(importer_id), jurisdiction),
         "retained source descriptor differs",
     )
     _validate_serving_scope(run)
@@ -1390,18 +1402,18 @@ def _validate_serving_scope(run):
         "retained serving descriptor differs",
     )
     try:
-        _validate_state_publication(
-            [
-                {
-                    "source_manifest": manifest,
-                    "publication_source_key": run["source_key"],
-                    "run_schema_version": run["schema_version"],
-                    "run_jurisdiction": run["jurisdiction"],
-                }
-            ],
-            descriptor,
-            manifest["categories"],
-        )
+        publication_by_field = {
+            "source_manifest": manifest,
+            "publication_source_key": run["source_key"],
+            "run_schema_version": run["schema_version"],
+            "run_jurisdiction": run["jurisdiction"],
+        }
+        if run["source_key"] == SOURCES["cms-order-referring"][0]:
+            from api.provider_profile_cms_order_referring import validate_cms_order_referring_publication
+
+            validate_cms_order_referring_publication([publication_by_field], descriptor, manifest["categories"])
+        else:
+            _validate_state_publication([publication_by_field], descriptor, manifest["categories"])
         if run["source_key"] == SOURCES["massachusetts-borim-profile"][0]:
             _require(
                 descriptor["agency"] == "Massachusetts Board of Registration in Medicine",
@@ -1489,11 +1501,14 @@ async def _require_fact_types(session, facts, importer_id, run_id):
     from process.massachusetts_profile_rows import FACT_FORMAT_BY_CATEGORY
 
     source_key = SOURCES[importer_id][0]
-    pairs = (
-        tuple((category, shape[0]) for category, shape in FACT_FORMAT_BY_CATEGORY.items())
-        if source_key == serving.MASSACHUSETTS_SOURCE_KEY
-        else tuple(sorted(serving.STATE_FACT_TYPES[source_key]))
-    )
+    if source_key == SOURCES["cms-order-referring"][0]:
+        from process.cms_order_referring_rows import CATEGORIES, FACT_TYPE
+
+        pairs: tuple[tuple[str, str], ...] = ((CATEGORIES[0], FACT_TYPE),)
+    elif source_key == serving.MASSACHUSETTS_SOURCE_KEY:
+        pairs = tuple((category, shape[0]) for category, shape in FACT_FORMAT_BY_CATEGORY.items())
+    else:
+        pairs = tuple(sorted(serving.STATE_FACT_TYPES[source_key]))
     parameters_by_field = {"run_id": run_id}
     values = []
     for index, (category, fact_type) in enumerate(pairs):

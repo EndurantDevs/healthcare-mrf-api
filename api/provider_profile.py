@@ -32,6 +32,12 @@ from api.provider_profile_cms import (
     merge_cms_education_projection,
 )
 from api.provider_profile_cms_npd import fetch_cms_npd_projection
+from api.provider_profile_cms_order_referring import (
+    fetch_cms_order_referring_projection,
+)
+from api.provider_profile_cms_utilization import (
+    fetch_cms_utilization_projection,
+)
 from api.provider_profile_composer_parts import (
     PROFILE_COMPOSER_VERSION,
     _append_fhir_sources,
@@ -110,6 +116,8 @@ async def fetch_provider_profile_projection(npi: int, *, include_cms_directory: 
         projection,
         await fetch_nationwide_enrichment_projections(npi),
     )
+    projection = merge_state_profile_projection(npi, projection, await fetch_cms_utilization_projection(npi))
+    projection = merge_state_profile_projection(npi, projection, await fetch_cms_order_referring_projection(npi))
     return projection
 
 

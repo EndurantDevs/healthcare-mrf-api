@@ -88,6 +88,7 @@ class ProfileSourcePolicy:
     received_profile_sql: str
     invalid_fact_sql: str = "FALSE"
     guarded_public_sql: str = "TRUE"
+    source_kind: str = "state_regulator"
 
 
 @dataclass(frozen=True)
@@ -166,7 +167,7 @@ class SourceProfileStore:
         if (
             not isinstance(descriptor, dict)
             or descriptor.get("source_key") != self.policy.source_key
-            or descriptor.get("source_kind") != "state_regulator"
+            or descriptor.get("source_kind") != self.policy.source_kind
             or descriptor.get("jurisdiction") != self.policy.jurisdiction
         ):
             raise ValueError(f"{self.policy.error_prefix}_manifest_source_invalid")

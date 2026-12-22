@@ -14,6 +14,7 @@ from sqlalchemy import insert, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from api import provider_profile_cms_order_referring as order_referring_serving
 from api import provider_profile_states as serving
 from db import models
 from db.connection import Database
@@ -597,14 +598,21 @@ async def _assert_pointer_fences(case, validation):
 
 async def _assert_reference_free_read(case, monkeypatch):
     with monkeypatch.context() as patch:
-        patch.setattr(serving, "db", Database(engine=case.engine, session_factory=case.sessions))
+        database = Database(engine=case.engine, session_factory=case.sessions)
+        patch.setattr(serving, "db", database)
+        patch.setattr(order_referring_serving, "db", database)
         patch.setattr(serving.ProviderProfileSourcePublication.__table__, "schema", case.destination_schema)
-        projections = await serving.fetch_additional_state_profile_projections(1234567890)
-        restored = next(
-            projection
-            for projection in projections
-            if projection["source"]["source_key"] == archive.SOURCES[case.importer][0]
-        )
+        if case.importer == "cms-order-referring":
+            restored = await order_referring_serving.fetch_cms_order_referring_projection(1234567890)
+            assert restored is not None
+            assert restored["source"]["source_key"] == archive.SOURCES[case.importer][0]
+        else:
+            projections = await serving.fetch_additional_state_profile_projections(1234567890)
+            restored = next(
+                projection
+                for projection in projections
+                if projection["source"]["source_key"] == archive.SOURCES[case.importer][0]
+            )
         assert restored["generation_id"] == case.incoming
         expected_category, _, expected_display = seed_fact_descriptor(case.importer)
         assert restored["categories"][expected_category]["items"][0]["display"] == expected_display

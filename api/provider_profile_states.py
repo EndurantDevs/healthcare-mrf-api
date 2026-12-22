@@ -988,7 +988,8 @@ def merge_state_profile_projection(
             group["availability"] = source_group["availability"]
     profile.setdefault("sources", []).append(copy.deepcopy(state_projection["source"]))
     source_key = state_projection["source"]["source_key"]
-    profile.setdefault("important_context", []).append(SOURCE_CONTEXT[source_key])
+    context_note = state_projection.get("important_context") or SOURCE_CONTEXT[source_key]
+    profile.setdefault("important_context", []).append(context_note)
     if source_key == MASSACHUSETTS_SOURCE_KEY and any(
         state_projection["categories"][category]["items"] for category in ("certifications", "specialties")
     ):

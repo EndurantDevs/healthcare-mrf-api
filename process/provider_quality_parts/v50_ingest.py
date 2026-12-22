@@ -525,6 +525,8 @@ def parse_grp_public_measure_rows(raw_row: Mapping[str, Any], reporting_year: in
 def parse_utilization_row(raw_row: Mapping[str, Any], reporting_year: int) -> dict[str, Any] | None:
     """Parse one CMS n0yb-util Utilization.csv row into PricingCmsPublicMeasure (entity_type='util')."""
     row = _strip_csv_row(raw_row)
+    if row.get("Profile_Display_Indicator", "").upper() == "N":
+        return None
     npi = _to_npi(row.get("NPI"))
     category = row.get("Procedure_Category", "")[:128]
     if npi is None or not category:

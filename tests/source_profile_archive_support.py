@@ -63,6 +63,8 @@ def _artifact_row(run, artifact_id):
 
 def seed_fact_descriptor(importer):
     """Return the synthetic seed (category, fact_type, display) for one state-profile importer."""
+    if archive.SOURCES[importer][0] == "cms-order-referring":
+        return ("prescribing_authorizations", "cms_order_and_referring_eligibility", "Synthetic Medicare eligibility")
     if archive.SOURCES[importer][0] in {
         "texas-tmb",
         "washington-doh",
@@ -239,6 +241,7 @@ _RETAINED_CATEGORIES_BY_JURISDICTION = {
     ],
     "AL": ["licenses", "education", "specialties", "regulatory_actions"],
     "DE": ["licenses", "locations", "regulatory_actions"],
+    "US": ["prescribing_authorizations"],
 }
 _RETAINED_AGENCY_BY_JURISDICTION = {
     "MA": "Massachusetts Board of Registration in Medicine",
@@ -256,6 +259,7 @@ _RETAINED_AGENCY_BY_JURISDICTION = {
     "MD": "Maryland Board of Physicians",
     "AL": "Alabama Board of Medical Examiners and Medical Licensure Commission",
     "DE": "Delaware Division of Professional Regulation",
+    "US": "Centers for Medicare & Medicaid Services",
 }
 _RETAINED_COVERAGE_BY_JURISDICTION = {
     "TN": "regular_md_do_all_ranks_statuses_locations",
@@ -271,6 +275,7 @@ _RETAINED_COVERAGE_BY_JURISDICTION = {
     "MD": "nppes_md_md_do_physician_profiles",
     "AL": "active_alabama_md_do_and_limited_physician_licenses",
     "DE": "active_delaware_physicians_and_acgme_training_licenses",
+    "US": "nationwide_medicare_ffs_order_and_referring_eligibility",
 }
 
 
@@ -291,7 +296,7 @@ def retained_run(importer_id, run_id=None):
         "source_manifest": {
             "source": {
                 "source_key": source_key,
-                "source_kind": "state_regulator",
+                "source_kind": archive.source_kind_for(importer_id),
                 "jurisdiction": jurisdiction,
                 "agency": agency,
                 "coverage_scope": coverage,
