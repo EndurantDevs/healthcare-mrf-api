@@ -456,3 +456,49 @@ async def test_edge_guards_and_load_plan(publisher, tmp_path, monkeypatch):
 
     with pytest.raises(SourceProxyError, match="authenticated_proxy_required"):
         await _acquire(tmp_path / "bad-proxy", _BadBinding()).__aenter__()
+
+
+def test_blank_provider_name_falls_back_to_location_name_as_facility():
+    fallback_response_by_field = {
+        "data": [
+            _provider(
+                3001,
+                PHYSICIAN_TYPE,
+                " ",
+                "(501) 555-0100",
+                [],
+                [_loc(40, "SAMPLE SURGERY CENTER", "100 Center Ave, Little Rock, AR 72201", 34.74, -92.28, 1)],
+            ),
+        ],
+        "locationsNumber": 1,
+        "totalLength": 1,
+        "totalProviders": 1,
+    }
+    page = parse_search_page(
+        json.dumps(fallback_response_by_field).encode(), fallback_state="AR", known_network_ids=frozenset({"1", "2"})
+    )
+    assert len(page.providers) == 1
+    provider = page.providers[0]
+    assert provider.provider_id == "3001"
+    assert provider.provider_type == FACILITY_TYPE
+    assert provider.name == "SAMPLE SURGERY CENTER"
+
+    blank_both_by_field = {
+        "data": [
+            _provider(
+                3002,
+                PHYSICIAN_TYPE,
+                " ",
+                "",
+                [],
+                [_loc(41, " ", "100 Center Ave, Little Rock, AR 72201", 34.74, -92.28, 1)],
+            ),
+        ],
+        "locationsNumber": 1,
+        "totalLength": 1,
+        "totalProviders": 1,
+    }
+    with pytest.raises(ValenzHealthDirectoryError, match="provider_fields_invalid"):
+        parse_search_page(
+            json.dumps(blank_both_by_field).encode(), fallback_state="AR", known_network_ids=frozenset({"1", "2"})
+        )
