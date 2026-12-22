@@ -17,8 +17,10 @@ from process import (
     colorado_profile_store,
     connecticut_profile_store,
     delaware_profile_store,
+    kansas_profile_store,
     maryland_profile_store,
     new_jersey_profile_store,
+    oregon_profile_store,
     texas_profile_store,
     virginia_profile_store,
     washington_profile_store,
@@ -39,8 +41,10 @@ _SOCRATA_STORES: tuple[tuple[str, SocrataProfileStore], ...] = (
     ("colorado", colorado_profile_store.store),
     ("connecticut", connecticut_profile_store.store),
     ("delaware", delaware_profile_store.store),
+    ("kansas", kansas_profile_store.store),
     ("maryland", maryland_profile_store.store),
     ("new_jersey", new_jersey_profile_store.store),
+    ("oregon", oregon_profile_store.store),
     ("texas", texas_profile_store.store),
     ("virginia", virginia_profile_store.store),
     ("washington", washington_profile_store.store),
@@ -75,6 +79,8 @@ def test_cms_order_referring_bind_params() -> None:
     [
         (alabama_profile_store.store, r"^(?:MD|DO|L)\.[0-9]{1,6}[A-Z]{0,2}$", "alabama-albme:"),
         (delaware_profile_store.store, r"^(?:C12|C[127NVLT])-[0-9A-Z]{5,9}$", "delaware-dpr:"),
+        (oregon_profile_store.store, r"^(?:MD|DO)[1-9][0-9]{0,7}$", "oregon-omb:"),
+        (kansas_profile_store.store, r"^0[45]-[0-9]{5,7}$", "kansas-ksbha:"),
     ],
 )
 async def test_retained_counts_binds_regex(

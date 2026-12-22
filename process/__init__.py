@@ -124,6 +124,7 @@ from process.initial import (
 )
 from process.initial import shutdown as shutdown_mrf
 from process.initial import startup as initial_startup
+from process.kansas_profile import kansas_ksbha_profile
 from process.kentucky_profile import kentucky_kbml_profile
 from process.lodes import main as initiate_lodes
 from process.lodes import process_data as process_lodes_data
@@ -154,6 +155,7 @@ from process.openaddresses import main as initiate_openaddresses
 from process.openaddresses import process_data as process_openaddresses_data
 from process.openaddresses import shutdown as openaddresses_shutdown
 from process.openaddresses import startup as openaddresses_startup
+from process.oregon_profile import oregon_omb_profile
 from process.partd_formulary_network import (
     finish_main as finish_partd_formulary_network,
 )
@@ -969,6 +971,30 @@ class DelawareDPRProfile:
     max_jobs = 1
     queue_read_limit = 1
     queue_name = "arq:DelawareDPRProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class OregonOMBProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:OregonOMBProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class KansasKSBHAProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:KansasKSBHAProfile"
     job_timeout = 24 * 60 * 60
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
@@ -2425,6 +2451,8 @@ process_group.add_command(new_jersey_njhcp_profile, name="new-jersey-njhcp-profi
 process_group.add_command(maryland_mbp_profile, name="maryland-mbp-profile")
 process_group.add_command(alabama_albme_profile, name="alabama-albme-profile")
 process_group.add_command(delaware_dpr_profile, name="delaware-dpr-profile")
+process_group.add_command(oregon_omb_profile, name="oregon-omb-profile")
+process_group.add_command(kansas_ksbha_profile, name="kansas-ksbha-profile")
 process_group.add_command(cms_order_referring_profile, name="cms-order-referring")
 process_group.add_command(places_zcta, name="places-zcta")
 process_group.add_command(provider_enrichment, name="provider-enrichment")

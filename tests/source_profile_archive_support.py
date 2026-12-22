@@ -75,6 +75,8 @@ def seed_fact_descriptor(importer):
         "maryland-mbp",
         "alabama-albme",
         "delaware-dpr",
+        "oregon-omb",
+        "kansas-ksbha",
     }:
         return ("licenses", "state_licensure_record", "Synthetic license")
     return ("education", "education_history", "Synthetic school")
@@ -241,6 +243,17 @@ _RETAINED_CATEGORIES_BY_JURISDICTION = {
     ],
     "AL": ["licenses", "education", "specialties", "regulatory_actions"],
     "DE": ["licenses", "locations", "regulatory_actions"],
+    "OR": [
+        "licenses",
+        "demographics",
+        "locations",
+        "education",
+        "training",
+        "specialties",
+        "languages",
+        "regulatory_actions",
+    ],
+    "KS": ["licenses", "locations", "education", "specialties", "regulatory_actions"],
     "US": ["prescribing_authorizations"],
 }
 _RETAINED_AGENCY_BY_JURISDICTION = {
@@ -259,6 +272,8 @@ _RETAINED_AGENCY_BY_JURISDICTION = {
     "MD": "Maryland Board of Physicians",
     "AL": "Alabama Board of Medical Examiners and Medical Licensure Commission",
     "DE": "Delaware Division of Professional Regulation",
+    "OR": "Oregon Medical Board",
+    "KS": "Kansas State Board of Healing Arts",
     "US": "Centers for Medicare & Medicaid Services",
 }
 _RETAINED_COVERAGE_BY_JURISDICTION = {
@@ -275,6 +290,8 @@ _RETAINED_COVERAGE_BY_JURISDICTION = {
     "MD": "nppes_md_md_do_physician_profiles",
     "AL": "active_alabama_md_do_and_limited_physician_licenses",
     "DE": "active_delaware_physicians_and_acgme_training_licenses",
+    "OR": "nppes_or_md_do_physician_profiles",
+    "KS": "nppes_ks_md_do_physician_profiles",
     "US": "nationwide_medicare_ffs_order_and_referring_eligibility",
 }
 

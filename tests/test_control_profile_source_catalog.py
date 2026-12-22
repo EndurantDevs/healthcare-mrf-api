@@ -34,6 +34,8 @@ async def test_profile_source_catalog_identifies_only_registered_profile_importe
         "maryland-mbp-profile": {"source_key": "maryland-mbp", "display_name": "Maryland Board of Physicians"},
         "alabama-albme-profile": {"source_key": "alabama-albme", "display_name": "Alabama ALBME"},
         "delaware-dpr-profile": {"source_key": "delaware-dpr", "display_name": "Delaware DPR"},
+        "oregon-omb-profile": {"source_key": "oregon-omb", "display_name": "Oregon OMB"},
+        "kansas-ksbha-profile": {"source_key": "kansas-ksbha", "display_name": "Kansas KSBHA"},
     }
     assert all(
         entry["enqueue_adapter"] == "arq_single_job" for entry in entries if entry["name"] in profile_by_importer
