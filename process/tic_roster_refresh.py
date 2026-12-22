@@ -168,7 +168,7 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
         source_id="bcbs-il-roster-directory",
         networks=(
             TicNetworkRecipe(
-                "bcbs-il-blue-advantage-hmo",
+                "blue-advantage-hmo",
                 "BCBS IL Blue Advantage HMO",
                 (
                     TicRateFileRule(

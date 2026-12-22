@@ -224,7 +224,7 @@ async def test_stage_tic_roster_release_publishes_healthy_and_holds_anomalies(tm
         source_id="bcbs-il-roster-directory",
         networks=(
             TicNetworkRecipe(
-                "bcbs-il-blue-advantage-hmo",
+                "blue-advantage-hmo",
                 "BCBS IL Blue Advantage HMO",
                 (TicRateFileRule(file_pattern=r"sample-rates\.json\.gz$"),),
             ),
