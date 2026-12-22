@@ -25,6 +25,8 @@ PROFILE_SOURCES: dict[str, dict[str, str]] = {
     "maryland-mbp-profile": {"source_key": "maryland-mbp", "display_name": "Maryland Board of Physicians"},
     "alabama-albme-profile": {"source_key": "alabama-albme", "display_name": "Alabama ALBME"},
     "delaware-dpr-profile": {"source_key": "delaware-dpr", "display_name": "Delaware DPR"},
+    "oregon-omb-profile": {"source_key": "oregon-omb", "display_name": "Oregon OMB"},
+    "kansas-ksbha-profile": {"source_key": "kansas-ksbha", "display_name": "Kansas KSBHA"},
 }
 
 STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
@@ -140,6 +142,20 @@ STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "target_module": "process.delaware_profile",
         "target_function": "import_profiles",
     },
+    "oregon-omb-profile": {
+        "queue": "arq:OregonOMBProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.oregon_profile",
+        "target_function": "import_profiles",
+    },
+    "kansas-ksbha-profile": {
+        "queue": "arq:KansasKSBHAProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.kansas_profile",
+        "target_function": "import_profiles",
+    },
     "cms-order-referring": {
         "queue": "arq:CMSOrderReferring",
         "function": "control_single_job_start",
@@ -166,6 +182,8 @@ STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
         "maryland-mbp-profile",
         "alabama-albme-profile",
         "delaware-dpr-profile",
+        "oregon-omb-profile",
+        "kansas-ksbha-profile",
         "cms-order-referring",
     }
 )

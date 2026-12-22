@@ -39,6 +39,8 @@ NEW_JERSEY_SOURCE_KEY = "new-jersey-njhcp"
 MARYLAND_SOURCE_KEY = "maryland-mbp"
 ALABAMA_SOURCE_KEY = "alabama-albme"
 DELAWARE_SOURCE_KEY = "delaware-dpr"
+OREGON_SOURCE_KEY = "oregon-omb"
+KANSAS_SOURCE_KEY = "kansas-ksbha"
 STATE_SOURCE_KEYS = (
     MASSACHUSETTS_SOURCE_KEY,
     KENTUCKY_SOURCE_KEY,
@@ -56,6 +58,8 @@ STATE_SOURCE_KEYS = (
     MARYLAND_SOURCE_KEY,
     ALABAMA_SOURCE_KEY,
     DELAWARE_SOURCE_KEY,
+    OREGON_SOURCE_KEY,
+    KANSAS_SOURCE_KEY,
 )
 SOURCE_FIELDS = (
     "source_key",
@@ -78,6 +82,8 @@ NEW_JERSEY_SCHEMA_VERSION = "nj-njhcp-profile/v1"
 MARYLAND_SCHEMA_VERSION = "md-mbp-profile/v1"
 ALABAMA_SCHEMA_VERSION = "al-albme-profile/v1"
 DELAWARE_SCHEMA_VERSION = "de-dpr-profile/v1"
+OREGON_SCHEMA_VERSION = "oregon-omb/v1"
+KANSAS_SCHEMA_VERSION = "kansas-ksbha/v1"
 NEW_YORK_SOURCES = {
     NYPP_SOURCE_KEY: {
         "schema_version": "ny-nypp-education/v1",
@@ -208,6 +214,28 @@ STATE_FACT_TYPES = {
             ("regulatory_actions", "disciplinary_action"),
         }
     ),
+    OREGON_SOURCE_KEY: frozenset(
+        {
+            ("licenses", "state_licensure_record"),
+            ("demographics", "administrative_gender"),
+            ("locations", "provider_address"),
+            ("education", "education_history"),
+            ("training", "postgraduate_training"),
+            ("specialties", "specialty"),
+            ("languages", "language"),
+            ("regulatory_actions", "disciplinary_action"),
+        }
+    ),
+    KANSAS_SOURCE_KEY: frozenset(
+        {
+            ("licenses", "state_licensure_record"),
+            ("licenses", "secondary_state_license"),
+            ("locations", "provider_address"),
+            ("education", "education_history"),
+            ("specialties", "specialty"),
+            ("regulatory_actions", "disciplinary_action"),
+        }
+    ),
     **{source_key: frozenset(source["fact_types"].items()) for source_key, source in NEW_YORK_SOURCES.items()},
 }
 SOURCE_CONTEXT = {
@@ -286,6 +314,16 @@ SOURCE_CONTEXT = {
         "Delaware physician and ACGME training license registration details and practice locations are "
         "source-reported from Delaware Division of Professional Regulation public credential records. "
         "Board certifications, hospital privileges and clinical experience are not inferred."
+    ),
+    OREGON_SOURCE_KEY: (
+        "Oregon Medical Board license details, medical education and postgraduate training are primary-source "
+        "verified by the Board; specialties and spoken languages are licensee self-reported and do not establish "
+        "specialty board certification or current hospital privileges."
+    ),
+    KANSAS_SOURCE_KEY: (
+        "Kansas State Board of Healing Arts license details and medical education come from public KSBHA records; "
+        "practice specialties are self-reported and not independently verified by the Board. Board certifications, "
+        "postgraduate training and hospital privileges are not inferred."
     ),
     "cms-npd": (
         "CMS National Provider Directory roles, locations, endpoints, plans, networks, credentials and licenses are "
@@ -430,6 +468,8 @@ def _validate_state_fact(npi: int, generation_id: str, source_key: str, fact: Ma
         MARYLAND_SOURCE_KEY: _validate_maryland_fact,
         ALABAMA_SOURCE_KEY: _validate_alabama_fact,
         DELAWARE_SOURCE_KEY: _validate_delaware_fact,
+        OREGON_SOURCE_KEY: _validate_oregon_fact,
+        KANSAS_SOURCE_KEY: _validate_kansas_fact,
     }
     validator = validator_by_source.get(source_key)
     if validator is not None:
@@ -456,6 +496,8 @@ def _validate_state_publication(fact_rows: list[Mapping], descriptor: Mapping, c
         MARYLAND_SOURCE_KEY: _validate_maryland_publication,
         ALABAMA_SOURCE_KEY: _validate_alabama_publication,
         DELAWARE_SOURCE_KEY: _validate_delaware_publication,
+        OREGON_SOURCE_KEY: _validate_oregon_publication,
+        KANSAS_SOURCE_KEY: _validate_kansas_publication,
     }
     validator = validator_by_source.get(source_key)
     if validator is not None:
@@ -924,6 +966,69 @@ def _validate_delaware_fact(npi: int, generation_id: str, fact: Mapping) -> None
         schema_version=DELAWARE_SCHEMA_VERSION,
         agency="Delaware Division of Professional Regulation",
         jurisdiction="DE",
+    )
+
+
+def _validate_oregon_publication(fact_rows: list[Mapping], descriptor: Mapping, categories: list) -> None:
+    """Bind Oregon OMB publications to their declared physician verification scope."""
+    _validate_socrata_state_publication(
+        fact_rows,
+        descriptor,
+        categories,
+        source_key=OREGON_SOURCE_KEY,
+        schema_version=OREGON_SCHEMA_VERSION,
+        agency="Oregon Medical Board",
+        jurisdiction="OR",
+        allowed_categories={
+            "licenses",
+            "demographics",
+            "locations",
+            "education",
+            "training",
+            "specialties",
+            "languages",
+            "regulatory_actions",
+        },
+    )
+
+
+def _validate_oregon_fact(npi: int, generation_id: str, fact: Mapping) -> None:
+    """Keep each public Oregon fact attached to its provider and published generation."""
+    _validate_socrata_state_fact(
+        npi,
+        generation_id,
+        fact,
+        source_key=OREGON_SOURCE_KEY,
+        schema_version=OREGON_SCHEMA_VERSION,
+        agency="Oregon Medical Board",
+        jurisdiction="OR",
+    )
+
+
+def _validate_kansas_publication(fact_rows: list[Mapping], descriptor: Mapping, categories: list) -> None:
+    """Bind Kansas KSBHA publications to their declared physician profile scope."""
+    _validate_socrata_state_publication(
+        fact_rows,
+        descriptor,
+        categories,
+        source_key=KANSAS_SOURCE_KEY,
+        schema_version=KANSAS_SCHEMA_VERSION,
+        agency="Kansas State Board of Healing Arts",
+        jurisdiction="KS",
+        allowed_categories={"licenses", "locations", "education", "specialties", "regulatory_actions"},
+    )
+
+
+def _validate_kansas_fact(npi: int, generation_id: str, fact: Mapping) -> None:
+    """Keep each public Kansas fact attached to its provider and published generation."""
+    _validate_socrata_state_fact(
+        npi,
+        generation_id,
+        fact,
+        source_key=KANSAS_SOURCE_KEY,
+        schema_version=KANSAS_SCHEMA_VERSION,
+        agency="Kansas State Board of Healing Arts",
+        jurisdiction="KS",
     )
 
 

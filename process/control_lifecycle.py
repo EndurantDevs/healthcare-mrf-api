@@ -65,6 +65,8 @@ _SOURCE_PROFILE_IMPORTERS_BY_MODULE = {
     "process.maryland_profile": "maryland-mbp-profile",
     "process.alabama_profile": "alabama-albme-profile",
     "process.delaware_profile": "delaware-dpr-profile",
+    "process.oregon_profile": "oregon-omb-profile",
+    "process.kansas_profile": "kansas-ksbha-profile",
     "process.cms_order_referring": "cms-order-referring",
     "process.florida_mqa_profile": "florida-mqa-profile",
 }

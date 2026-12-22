@@ -45,6 +45,8 @@ SOURCES = {
     "maryland-mbp-profile": ("maryland-mbp", "md-mbp-profile/v1", "MD"),
     "alabama-albme-profile": ("alabama-albme", "al-albme-profile/v1", "AL"),
     "delaware-dpr-profile": ("delaware-dpr", "de-dpr-profile/v1", "DE"),
+    "oregon-omb-profile": ("oregon-omb", "oregon-omb/v1", "OR"),
+    "kansas-ksbha-profile": ("kansas-ksbha", "kansas-ksbha/v1", "KS"),
     "cms-order-referring": ("cms-order-referring", "cms-order-referring/v1", "US"),
     PROJECTION_IMPORTER: ("florida-mqa", "provider-profile/v1", "FL"),
 }
@@ -479,6 +481,8 @@ def _native_completion(importer_id):
         "maryland-mbp-profile": ("maryland_profile_store", "completion"),
         "alabama-albme-profile": ("alabama_profile_store", "completion"),
         "delaware-dpr-profile": ("delaware_profile_store", "completion"),
+        "oregon-omb-profile": ("oregon_profile_store", "completion"),
+        "kansas-ksbha-profile": ("kansas_profile_store", "completion"),
         "cms-order-referring": ("cms_order_referring_store", "completion"),
     }
     _require(importer_id in binding_by_importer, "source native completion is unsupported")
