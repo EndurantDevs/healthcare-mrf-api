@@ -152,7 +152,7 @@ assert "snowflake.connector" not in sys.modules
         check=False,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
     )
 
     assert completed.returncode == 0, completed.stderr

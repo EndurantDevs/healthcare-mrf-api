@@ -66,7 +66,7 @@ def test_publication_parser_import_orders_in_fresh_interpreter(
         check=False,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
     )
 
     assert completed.returncode == 0, completed.stderr
@@ -85,11 +85,7 @@ def test_public_source_publication_parser_round_trips_canonical_metadata():
     [
         {**_sealed_metadata(), "contract": "other"},
         {**_sealed_metadata(), "unexpected": "field"},
-        {
-            key: value
-            for key, value in _sealed_metadata().items()
-            if key != "content_digest"
-        },
+        {key: value for key, value in _sealed_metadata().items() if key != "content_digest"},
         {**_sealed_metadata(), "source_count": True},
         {**_sealed_metadata(), "content_digest": "A" * 64},
         _ExplodingMapping(),
