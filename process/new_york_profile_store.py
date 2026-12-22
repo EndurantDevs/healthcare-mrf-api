@@ -838,23 +838,47 @@ def _legacy_witness_rows(scratch_table, kind):
     from process.source_profile_result_archive import _table
 
     artifact = _table("pg_temp", scratch_table)
-    expected = (
-        "SELECT descriptor->>'record_id' AS identity,descriptor->>'record_sha256' AS digest,"
-        "descriptor,snapshot,support,license FROM profiles WHERE descriptor->>'record_id' IS NOT NULL"
-        if kind == "records"
-        else "SELECT f.key AS identity,f.value AS digest FROM profiles "
-        "CROSS JOIN LATERAL json_each_text(descriptor->'facts') f"
+    bundle_head = (
+        "bundle_doc AS MATERIALIZED (SELECT a.canonical::json AS doc FROM transferred a WHERE a.category='bundle'),"
+        "bundle_sections AS MATERIALIZED (SELECT s.key,s.value FROM bundle_doc b "
+        "CROSS JOIN LATERAL json_each(CASE WHEN json_typeof(b.doc)='object' THEN b.doc END) s),"
     )
+    if kind == "records":
+        bundle_ctes = (
+            bundle_head + "snapshot_row AS MATERIALIZED (SELECT b.value->'snapshot_sha256' AS snapshot "
+            "FROM bundle_sections b WHERE b.key='source_manifest'),"
+            "supports AS MATERIALIZED (SELECT s.key AS license,s.value AS support FROM bundle_sections b "
+            "CROSS JOIN LATERAL json_each("
+            "CASE WHEN json_typeof(b.value->'nysed_support')='object' THEN b.value->'nysed_support' END) s "
+            "WHERE b.key='acquisition'),"
+            "profiles AS MATERIALIZED (SELECT snap.snapshot,sup.support,p.key AS license,p.value AS descriptor "
+            "FROM bundle_sections b "
+            "CROSS JOIN LATERAL json_each(CASE WHEN json_typeof(b.value)='object' THEN b.value END) p "
+            "LEFT JOIN snapshot_row snap ON TRUE LEFT JOIN supports sup ON sup.license=p.key "
+            "WHERE b.key='profiles'),"
+        )
+        expected = (
+            "SELECT descriptor->>'record_id' AS identity,descriptor->>'record_sha256' AS digest,"
+            "descriptor,snapshot,support,license FROM profiles WHERE descriptor->>'record_id' IS NOT NULL"
+        )
+    else:
+        bundle_ctes = (
+            bundle_head
+            + "profiles AS MATERIALIZED (SELECT p.key AS license,p.value AS descriptor FROM bundle_sections b "
+            "CROSS JOIN LATERAL json_each(CASE WHEN json_typeof(b.value)='object' THEN b.value END) p "
+            "WHERE b.key='profiles'),"
+        )
+        expected = (
+            "SELECT f.key AS identity,f.value AS digest FROM profiles "
+            "CROSS JOIN LATERAL json_each_text(descriptor->'facts') f"
+        )
     key = "record_id" if kind == "records" else "fact_id"
     return (
         f"WITH transferred AS MATERIALIZED (SELECT category,file_name,"
         f"string_agg(source_url,'' ORDER BY header::text::bigint) AS canonical FROM {artifact} "
         f"WHERE category IN ('bundle','{kind}','{kind}_fields') GROUP BY category,file_name),"
-        "profiles AS MATERIALIZED (SELECT a.canonical::json->'source_manifest'->'snapshot_sha256' AS snapshot,"
-        "a.canonical::json->'acquisition'->'nysed_support'->p.key AS support,"
-        "p.key AS license,p.value AS descriptor FROM transferred a "
-        "CROSS JOIN LATERAL json_each(CASE WHEN a.category='bundle' THEN a.canonical::json->'profiles' END) p),"
-        f"expected AS MATERIALIZED ({expected}),witness AS MATERIALIZED (SELECT fields.canonical::json AS value,"
+        + bundle_ctes
+        + f"expected AS MATERIALIZED ({expected}),witness AS MATERIALIZED (SELECT fields.canonical::json AS value,"
         f"fields.canonical::json->>'{key}' AS identity,actual.canonical FROM transferred actual "
         f"JOIN transferred fields USING(file_name) WHERE actual.category='{kind}' AND fields.category='{kind}_fields') "
     )
