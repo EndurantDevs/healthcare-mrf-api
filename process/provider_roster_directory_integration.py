@@ -65,6 +65,7 @@ class _RosterAdapter:
     ENDPOINT_SCOPE: str
     COVERAGE_MODE: str = "authorized_provider_site_network_roster"
     COVERAGE_WARNING: str = "Membership comes from complete authorized provider-site rosters."
+    CORROBORATION_ELIGIBLE: bool = True
     PREFIX: ClassVar[str] = "provider_roster"
     ADAPTER_ID: ClassVar[str] = "provider-roster-directory-csv-v1"
     TRANSPORT: ClassVar[str] = "authorized_provider_roster_csv"
@@ -125,6 +126,7 @@ def _rate_file_adapter(owner_id, name, endpoint_scope):
         COVERAGE_WARNING=(
             "Provider-level membership comes from the published in-network rate file, which lists no service locations."
         ),
+        CORROBORATION_ELIGIBLE=False,
     )
 
 

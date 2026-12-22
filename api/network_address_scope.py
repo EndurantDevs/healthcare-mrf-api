@@ -574,20 +574,24 @@ def _po_relation_cache(scope):
     return relation_by_key
 
 
-def scoped_public_base_address_relation_sql(*, columns=None):
+def scoped_public_base_address_relation_sql(*, columns=None, include_payer_logits=False):
     """Return the pinned public-only base address relation for provider-only discovery."""
     scope = _SCOPE.get()
     po_scope = _provider_only_of(scope)
     if scope is None or po_scope is None:
         return None
     cache = _po_relation_cache(scope)
-    key = ("public", tuple(columns) if columns is not None else None)
+    key = ("public", tuple(columns) if columns is not None else None, bool(include_payer_logits))
     cached = cache.get(key)
     if cached is not None:
         return cached
     from api.network_provider_only_scope import public_base_address_relation_sql
 
-    relation = public_base_address_relation_sql(po_scope, columns=columns)
+    relation = public_base_address_relation_sql(
+        po_scope,
+        columns=columns,
+        include_payer_logits=bool(include_payer_logits),
+    )
     cache[key] = relation
     return relation
 
@@ -640,7 +644,9 @@ def is_scoped_address_relation(table_ref):
         return True
     po_scope = _provider_only_of(scope)
     if po_scope is not None:
-        if table_ref == scoped_public_base_address_relation_sql():
+        if table_ref == scoped_public_base_address_relation_sql() or table_ref == (
+            scoped_public_base_address_relation_sql(include_payer_logits=True)
+        ):
             return True
         if po_scope.is_combined and any(
             table_ref == scoped_discovery_address_relation_sql(location_lookup=loc, has_inferred_npi=inf)
@@ -761,11 +767,13 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
 
 
 def _is_reserved_parameter_equal(provided, expected):
-    return (
-        type(provided) is type(expected)
-        and provided == expected
-        and (type(expected) is not list or all(type(network_id) is int for network_id in provided))
-    )
+    if type(provided) is not type(expected) or provided != expected:
+        return False
+    if type(expected) is list:
+        return all(
+            type(item) is type(exp) and type(item) in (int, str) for item, exp in zip(provided, expected, strict=True)
+        )
+    return True
 
 
 def _validated_po_parameters(scope, parameters_by_name):
@@ -919,6 +927,7 @@ def scoped_address_cache_key(cache_key):
             f":{PO_DISCOVERY_VERSION}"
             f":p={','.join(map(str, po_scope.pure_po_network_ids))}"
             f":m={','.join(map(str, po_scope.mixed_network_ids))}"
+            f":pol={po_scope.location_policy.fingerprint()}"
         )
     return (
         f"{cache_key}|network:{scope.manifest.manifest_sha256}:{','.join(map(str, scope.network_ids))}"

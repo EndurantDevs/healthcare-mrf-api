@@ -3,12 +3,19 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import text
 
+from api.network_provider_only_location_policy import (
+    DEFAULT_PROVIDER_ONLY_LOCATION_POLICY,
+    ProviderOnlyLocationPolicy,
+    combine_provider_only_location_policies,
+    lookup_provider_only_location_policy,
+)
 from process.network_address_projection import _identifier
 from process.network_compact_layout import (
     OPTIONAL_ADDRESS_COLUMN_DEFAULTS,
@@ -17,12 +24,16 @@ from process.network_compact_layout import (
 )
 from process.network_provider_only_projection import TABLE_NAME as PROVIDER_ONLY_EVIDENCE_TABLE
 
-PO_DISCOVERY_VERSION = "po-v1"
-PO_RESERVED_PARAM_NAMES = frozenset({"_po_pure_network_ids", "_po_mixed_network_ids", "_po_office_network_ids"})
+PO_DISCOVERY_VERSION = "po-v2"
+PO_RESERVED_PARAM_NAMES = frozenset(
+    {"_po_pure_network_ids", "_po_mixed_network_ids", "_po_office_network_ids", "_po_service_area_states"}
+)
 _PUBLIC_ROW_ORIGINS_SQL = "('base','ptg_overlay')"
 _NPI_REGEX_SQL = "'^[0-9]{10}$'"
 _OPTIONAL_ADDRESS_COLUMN_NAMES = frozenset(name for name, _ in OPTIONAL_ADDRESS_COLUMN_DEFAULTS)
 _POINT_CACHE_KEY = "_po_point_membership_cache"
+_CATALOG_GENERATION_RE = re.compile(r"^[0-9a-f]{64}$")
+_CATALOG_SCHEMA_RE = re.compile(r"^fhir_catalog_[0-9a-f]{32}$")
 
 
 @dataclass(frozen=True)
@@ -40,6 +51,7 @@ class NetworkProviderOnlyScope:
     is_factored_membership: bool = True
     uses_live_base: bool = False
     has_inferred_npi: bool = True
+    location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
 
     def __post_init__(self) -> None:
         compact_identifier(self.schema_name)
@@ -188,11 +200,71 @@ def _active_catalog_predicate_sql(
     return "TRUE", []
 
 
+async def _resolve_po_location_policy(
+    driver: Any,
+    manifest: Any,
+    approved_schema: str | None,
+    po_network_ids: Sequence[int],
+) -> ProviderOnlyLocationPolicy:
+    """Resolve deterministic per-network location policies from the pinned FHIR catalog snapshot."""
+    if not po_network_ids or not isinstance(approved_schema, str) or not callable(getattr(driver, "fetchrow", None)):
+        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+    source_generations = getattr(manifest, "source_generations", None)
+    catalog_gen = source_generations.get("fhir_catalog") if isinstance(source_generations, Mapping) else None
+    if not isinstance(catalog_gen, str) or _CATALOG_GENERATION_RE.fullmatch(catalog_gen) is None:
+        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+
+    snapshot_regclass = _qualified_regclass_name(approved_schema, "registry_fhir_catalog_snapshot")
+    snapshot_ok = await driver.fetchval(
+        "SELECT to_regclass($1) IS NOT NULL AND COALESCE(has_table_privilege(to_regclass($1), 'SELECT'), false)",
+        snapshot_regclass,
+    )
+    if not snapshot_ok:
+        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+    snapshot_row = await driver.fetchrow(
+        f"SELECT schema_name FROM ONLY {compact_identifier(approved_schema)}.registry_fhir_catalog_snapshot "
+        "WHERE metadata_generation = $1 AND published_at IS NOT NULL",
+        catalog_gen,
+    )
+    catalog_schema = snapshot_row["schema_name"] if snapshot_row else None
+    if not isinstance(catalog_schema, str) or _CATALOG_SCHEMA_RE.fullmatch(catalog_schema) is None:
+        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+
+    binding_regclass = _qualified_regclass_name(catalog_schema, "registry_fhir_catalog_binding")
+    binding_ok = await driver.fetchval(
+        "SELECT to_regclass($1) IS NOT NULL AND COALESCE(has_table_privilege(to_regclass($1), 'SELECT'), false)",
+        binding_regclass,
+    )
+    if not binding_ok:
+        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+    binding_rows = await driver.fetch(
+        "SELECT network_id, source_id, document_json->>'source_key' AS source_key "
+        f"FROM ONLY {compact_identifier(catalog_schema)}.registry_fhir_catalog_binding "
+        "WHERE metadata_generation = $1 AND network_id = ANY($2::integer[])",
+        catalog_gen,
+        [int(nid) for nid in po_network_ids],
+    )
+    policies_by_network: dict[int, list[ProviderOnlyLocationPolicy]] = {}
+    for binding_row in binding_rows:
+        policy = lookup_provider_only_location_policy(binding_row["source_id"], binding_row["source_key"])
+        if policy is not None:
+            policies_by_network.setdefault(int(binding_row["network_id"]), []).append(policy)
+    per_network_policies = [
+        combine_provider_only_location_policies(policies_by_network[int(nid)])
+        if int(nid) in policies_by_network
+        else DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+        for nid in po_network_ids
+    ]
+    return combine_provider_only_location_policies(per_network_policies)
+
+
 def _build_po_scope_from_entries(
     manifest: Any,
     layout: Any,
     classification_entries: Sequence[Mapping[str, Any]],
     runtime_schema: str,
+    *,
+    location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY,
 ) -> NetworkProviderOnlyScope | None:
     """Build NetworkProviderOnlyScope from classified per-network office/PO rows."""
     office_ids = [int(entry["network_id"]) for entry in classification_entries if bool(entry["has_office"])]
@@ -223,6 +295,7 @@ def _build_po_scope_from_entries(
             layout.base.schema_name == runtime_schema and layout.base.table_name == "entity_address_unified"
         ),
         has_inferred_npi=(address_cols is None or "inferred_npi" in address_cols),
+        location_policy=location_policy,
     )
 
 
@@ -277,16 +350,27 @@ async def resolve_network_provider_only_scope(
         list(network_ids),
         *extra_params,
     )
-    return _build_po_scope_from_entries(manifest, layout, classification_entries, runtime_schema)
+    po_network_ids = sorted(int(entry["network_id"]) for entry in classification_entries if bool(entry["has_po"]))
+    location_policy = (
+        await _resolve_po_location_policy(driver, manifest, approved_schema, po_network_ids)
+        if po_network_ids
+        else DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+    )
+    return _build_po_scope_from_entries(
+        manifest, layout, classification_entries, runtime_schema, location_policy=location_policy
+    )
 
 
-def provider_only_parameters(po_scope: NetworkProviderOnlyScope) -> dict[str, list[int]]:
+def provider_only_parameters(po_scope: NetworkProviderOnlyScope) -> dict[str, list[Any]]:
     """Return reserved typed binds for provider-only membership SQL fragments."""
-    return {
+    params_by_name: dict[str, list[Any]] = {
         "_po_pure_network_ids": list(po_scope.pure_po_network_ids),
         "_po_mixed_network_ids": list(po_scope.mixed_network_ids),
         "_po_office_network_ids": list(po_scope.office_network_ids),
     }
+    if po_scope.location_policy.service_area_states:
+        params_by_name["_po_service_area_states"] = sorted(po_scope.location_policy.service_area_states)
+    return params_by_name
 
 
 def custom_shadow_exclusion_sql(po_scope: NetworkProviderOnlyScope, alias: str) -> str:
@@ -303,12 +387,20 @@ def public_base_address_relation_sql(
     po_scope: NetworkProviderOnlyScope,
     *,
     columns: Sequence[str] | None = None,
+    include_payer_logits: bool = False,
 ) -> str:
     """Return the pinned public-only base address subquery matching EntityAddressUnified columns."""
     from db.models import EntityAddressUnified
 
-    requested = tuple(col.name for col in EntityAddressUnified.__table__.columns) if columns is None else tuple(columns)
-    physical_names = tuple(name for name in requested if name != "canonical_network_ids")
+    if columns is None:
+        requested_columns = tuple(col.name for col in EntityAddressUnified.__table__.columns)
+        if include_payer_logits and "payer_positive_logits" not in requested_columns:
+            requested_columns = (*requested_columns, "payer_positive_logits")
+    else:
+        requested_columns = tuple(columns)
+        if include_payer_logits and "payer_positive_logits" not in requested_columns:
+            requested_columns = (*requested_columns, "payer_positive_logits")
+    physical_names = tuple(name for name in requested_columns if name != "canonical_network_ids")
     # Leave optional columns unqualified so with_optional_address_columns resolves the heap first
     # and falls back to typed defaults on older base heaps that predate those columns.
     physical_cols = ",".join(
@@ -321,14 +413,14 @@ def public_base_address_relation_sql(
         "WHERE _po_base.row_origin <> 'network_custom' "
         f"AND _po_base.row_origin IN {_PUBLIC_ROW_ORIGINS_SQL}{shadow_guard}"
     )
-    normalized = with_optional_address_columns(inner, requested)
-    if "canonical_network_ids" not in requested:
+    normalized = with_optional_address_columns(inner, requested_columns)
+    if "canonical_network_ids" not in requested_columns:
         return f"({normalized})"
     projected = ",".join(
         "'{}'::integer[] AS \"canonical_network_ids\""
         if name == "canonical_network_ids"
         else f"_po_pub.{compact_identifier(name)}"
-        for name in requested
+        for name in requested_columns
     )
     return f"(SELECT {projected} FROM ({normalized}) _po_pub)"
 
@@ -1121,9 +1213,15 @@ async def has_verified_provider_only_offices(
     return int(verified_office_count or 0) == len(unique_offices)
 
 
-def scoped_public_base_statement(statement: Any, po_scope: NetworkProviderOnlyScope) -> Any:
+def scoped_public_base_statement(
+    statement: Any,
+    po_scope: NetworkProviderOnlyScope,
+    *,
+    include_payer_logits: bool = False,
+) -> Any:
     """Replace EntityAddressUnified in a SQLAlchemy SELECT with the pinned public base relation."""
     from sqlalchemy import column
+    from sqlalchemy.dialects.postgresql import JSONB
     from sqlalchemy.sql import visitors
 
     from db.models import EntityAddressUnified
@@ -1138,8 +1236,14 @@ def scoped_public_base_statement(statement: Any, po_scope: NetworkProviderOnlySc
                 seen_set.add(element_key)
                 seen_keys.append(element_key)
     requested = tuple(seen_keys) if seen_keys else tuple(col.name for col in original.columns)
-    relation_sql = public_base_address_relation_sql(po_scope, columns=requested)
+    relation_sql = public_base_address_relation_sql(
+        po_scope,
+        columns=requested,
+        include_payer_logits=include_payer_logits,
+    )
     sa_columns = [column(original.c[key].name, original.c[key].type) for key in requested]
+    if include_payer_logits and "payer_positive_logits" not in requested:
+        sa_columns.append(column("payer_positive_logits", JSONB))
     public_relation = text(relation_sql[1:-1]).columns(*sa_columns).subquery("entity_address_unified")
 
     def _replace_address(element: Any) -> Any:
@@ -1150,7 +1254,10 @@ def scoped_public_base_statement(statement: Any, po_scope: NetworkProviderOnlySc
         return None
 
     traverse_fn: Any = visitors.replacement_traverse
-    return traverse_fn(statement, {}, _replace_address)
+    rewritten = traverse_fn(statement, {}, _replace_address)
+    if include_payer_logits and "payer_positive_logits" not in requested:
+        rewritten = rewritten.add_columns(public_relation.c.payer_positive_logits)
+    return rewritten
 
 
 def merge_address_rows_by_location(

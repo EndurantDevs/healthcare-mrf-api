@@ -617,6 +617,46 @@ async def record_source_update_check_timestamp(
         return
 
 
+async def sync_source_corroboration_eligibility(
+    database: Any,
+    schema_name: str,
+    source_rows: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> None:
+    """Persist optional corroboration_eligible flags when the column exists on provider_directory_source."""
+    ids_by_flag: dict[bool, list[str]] = {False: [], True: []}
+    for source_by_field in source_rows or ():
+        if "corroboration_eligible" not in source_by_field:
+            continue
+        source_id = str(source_by_field.get("source_id") or "").strip()
+        if source_id:
+            ids_by_flag[bool(source_by_field["corroboration_eligible"])].append(source_id)
+    if not (ids_by_flag[False] or ids_by_flag[True]) or not is_safe_identifier(schema_name):
+        return
+    if not (hasattr(database, "all") and hasattr(database, "status") and hasattr(database, "transaction")):
+        return
+    column_records = await database.all(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = :schema_name AND table_name = 'provider_directory_source' "
+        "AND column_name = 'corroboration_eligible'",
+        schema_name=schema_name,
+    )
+    if not column_records:
+        return
+    async with database.transaction():
+        await database.status("SET LOCAL lock_timeout = '500ms'")
+        for is_eligible, source_ids in ids_by_flag.items():
+            if not source_ids:
+                continue
+            await database.status(
+                f'UPDATE "{schema_name}"."provider_directory_source" '
+                "SET corroboration_eligible = :eligible "
+                "WHERE source_id = ANY(CAST(:source_ids AS varchar[])) "
+                "AND corroboration_eligible IS DISTINCT FROM :eligible",
+                eligible=is_eligible,
+                source_ids=sorted(set(source_ids)),
+            )
+
+
 def is_safe_identifier(name: str) -> bool:
     """Verify a safe PostgreSQL identifier."""
     return bool(name) and len(name) <= 63 and name.replace("_", "").isalnum() and not name[0].isdigit()

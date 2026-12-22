@@ -24,6 +24,7 @@ from api.address_score_filter import (
 from api.address_source_filter import filter_address_source_rows, parse_min_address_sources
 from api.endpoint import npi
 from api.endpoint.pagination import parse_pagination
+from api.network_provider_only_location_policy import qualify_provider_only_addresses
 from api.npi_address_alias_hydration import CollapsedAliasHydrationError
 from api.npi_address_site_collapse import (
     can_fold_site_specificity,
@@ -76,6 +77,7 @@ class _NativeBatchState:
     address_members: frozenset = frozenset()
     pre_score_addresses: dict = field(default_factory=dict)
     score_fallback_floors: dict[int, int] = field(default_factory=dict)
+    is_po_qualified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +405,7 @@ async def read_native_batch(
         )
     state = await _prepare_native_batch(params["npis"], native_args, session, import_context=import_context)
     state = _filter_batch_address_state(state, native_args)
+    state = _qualify_native_batch_po_state(state, native_args)
     requires_selected_address = bool(native_args.get("address_key") or native_args.get("address_site_key"))
     found_npis = [
         identity
@@ -664,6 +667,48 @@ def _filter_batch_address_state(state, native_args):
     )
 
 
+def _qualify_native_batch_po_state(state: _NativeBatchState, native_args) -> _NativeBatchState:
+    """Apply provider-only location qualification before native batch eligibility and pagination."""
+    scope = npi.current_network_address_scope()
+    if not getattr(scope, "has_provider_only", False) or state.is_po_qualified:
+        return state
+    is_premise_grouping = native_args.get("address_grouping", "flat").strip().lower() == npi.ADDRESS_GROUPING_PREMISE
+    requires_selected_address = bool(native_args.get("address_key") or native_args.get("address_site_key"))
+    can_collapse_batch = not is_premise_grouping and not requires_selected_address
+    min_score, is_score_explicit = parse_min_address_score_with_flag(native_args)
+    qualified_by_npi: dict[int, list[dict[str, Any]]] = {}
+    fallback_floors_by_npi: dict[int, int] = {}
+    for identity, addresses in state.addresses.items():
+        floor = state.score_fallback_floors.get(identity)
+        effective_min = floor if floor is not None else min_score
+        qualified = qualify_provider_only_addresses(
+            addresses,
+            pre_score_addresses=state.pre_score_addresses.get(identity),
+            policy=scope.provider_only.location_policy,
+            is_pure_provider_only=scope.is_pure_provider_only,
+            min_score=effective_min,
+            score_explicit=is_score_explicit,
+            npi=identity,
+            allow_premise_collapse=can_collapse_batch,
+        )
+        qualified_by_npi[identity] = qualified
+        if qualified and floor is not None:
+            fallback_floors_by_npi[identity] = floor
+    members = (
+        frozenset(identity for identity in state.address_members if qualified_by_npi.get(identity))
+        if requires_selected_address
+        else state.address_members
+    )
+    return _NativeBatchState(
+        state.details,
+        qualified_by_npi,
+        members,
+        state.pre_score_addresses,
+        fallback_floors_by_npi,
+        is_po_qualified=True,
+    )
+
+
 def _batch_eligibility_args(native_args, requested_count):
     """Search the full finite batch before applying caller pagination."""
     args = RequestParameters(
@@ -781,40 +826,81 @@ async def _imported_batch_npis(context, found, session):
     return [int(value) for value in result.scalars().all()]
 
 
+def _qualify_batch_npi_addresses(
+    identity: int,
+    ranked: list[dict[str, Any]],
+    pre_score_rows: Sequence[dict[str, Any]] | None,
+    scope: Any,
+    *,
+    options_by_name: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Qualify provider-only batch addresses or collapse same-site office variants for one NPI."""
+    if options_by_name["has_po_scope"]:
+        if options_by_name.get("is_po_qualified"):
+            return ranked
+        fallback_floors = options_by_name.get("fallback_floors_by_npi") or {}
+        floor = fallback_floors.get(identity)
+        effective_min = floor if floor is not None else int(options_by_name["min_score"])
+        return qualify_provider_only_addresses(
+            ranked,
+            pre_score_addresses=pre_score_rows,
+            policy=scope.provider_only.location_policy,
+            is_pure_provider_only=scope.is_pure_provider_only,
+            min_score=effective_min,
+            score_explicit=bool(options_by_name["is_score_explicit"]),
+            npi=identity,
+            allow_premise_collapse=bool(options_by_name["can_collapse_batch"]),
+        )
+    if not options_by_name["can_collapse"]:
+        return ranked
+    collapsed, _ = collapse_same_site_addresses(
+        ranked,
+        npi=identity,
+        allow_specificity_fold=bool(options_by_name["can_fold_specificity"]),
+        ambiguity_rows=pre_score_rows if pre_score_rows and len(pre_score_rows) != len(ranked) else None,
+        is_ranked=True,
+    )
+    return collapsed
+
+
 def _batch_address_selection(npis, state, params, native_args):
+    """Select and qualify ranked batch addresses per NPI for flat or premise-grouped responses."""
     is_premise_grouping = native_args.get("address_grouping", "flat").strip().lower() == npi.ADDRESS_GROUPING_PREMISE
     scope = npi.current_network_address_scope()
-    can_collapse = (
-        not is_premise_grouping
-        and not native_args.get("address_key")
-        and not native_args.get("address_site_key")
-        and not getattr(scope, "has_provider_only", False)
+    has_po_scope = bool(getattr(scope, "has_provider_only", False))
+    can_collapse_batch = (
+        not is_premise_grouping and not native_args.get("address_key") and not native_args.get("address_site_key")
     )
+    min_score, is_score_explicit = parse_min_address_score_with_flag(native_args)
     has_insurance_filter = bool(
         native_args.get("has_insurance")
         or native_args.get("plan_network")
         or native_args.get("healthporta_plan_id")
         or native_args.get("plan_release_id")
     )
-    can_fold_specificity = can_fold_site_specificity(
-        scope,
-        min_address_sources=parse_min_address_sources(native_args),
-        has_insurance_filter=has_insurance_filter,
-    )
-    groups_by_npi = {}
-    addresses_by_npi = {}
-    ranked_by_npi = {}
+    options_by_name = {
+        "has_po_scope": has_po_scope,
+        "is_po_qualified": bool(getattr(state, "is_po_qualified", False)),
+        "fallback_floors_by_npi": state.score_fallback_floors,
+        "can_collapse_batch": can_collapse_batch,
+        "can_collapse": can_collapse_batch and not has_po_scope,
+        "min_score": min_score,
+        "is_score_explicit": is_score_explicit,
+        "can_fold_specificity": can_fold_site_specificity(
+            scope,
+            min_address_sources=parse_min_address_sources(native_args),
+            has_insurance_filter=has_insurance_filter,
+        ),
+    }
+    groups_by_npi, addresses_by_npi, ranked_by_npi = {}, {}, {}
     for identity in npis:
-        ranked = state.addresses[identity]
-        if can_collapse:
-            pre_score_rows = state.pre_score_addresses.get(identity)
-            ranked, _ = collapse_same_site_addresses(
-                ranked,
-                npi=identity,
-                allow_specificity_fold=can_fold_specificity,
-                ambiguity_rows=pre_score_rows if pre_score_rows and len(pre_score_rows) != len(ranked) else None,
-                is_ranked=True,
-            )
+        ranked = _qualify_batch_npi_addresses(
+            identity,
+            state.addresses[identity],
+            state.pre_score_addresses.get(identity),
+            scope,
+            options_by_name=options_by_name,
+        )
         ranked_by_npi[identity] = ranked
         if is_premise_grouping:
             complete = npi._group_provider_locations_by_premise(ranked)
@@ -881,7 +967,9 @@ async def _hydrate_native_batch(npis, state, params, native_args, session, *, wi
         )
         if identity in groups:
             _apply_premise_groups(provider_by_field, groups[identity], hydrated[identity], params)
-        apply_score_fallback_meta(provider_by_field, state.score_fallback_floors.get(identity))
+        apply_score_fallback_meta(
+            provider_by_field, state.score_fallback_floors.get(identity) if ranked_by_npi[identity] else None
+        )
         if native_args.get("view") == "card":
             first_address = hydrated[identity][0] if hydrated[identity] else {}
             card_by_field = (
@@ -1029,12 +1117,28 @@ def _collapse_batch_ranked_map(
     ranked_addresses_by_npi: dict[int, list[dict[str, Any]]],
     *,
     min_address_sources: int = 0,
+    min_address_score: int = 45,
+    is_score_explicit: bool = False,
     pre_score_by_npi: Mapping[int, Sequence[dict[str, Any]]] | None = None,
+    fallback_floors_by_npi: Mapping[int, int] | None = None,
 ) -> dict[int, list[dict[str, Any]]]:
-    """Collapse flat batch addresses per site unless provider-only scope requires raw offices."""
+    """Collapse flat batch addresses per site, applying location qualification for provider-only scopes."""
     scope = npi.current_network_address_scope()
     if getattr(scope, "has_provider_only", False):
-        return ranked_addresses_by_npi
+        floors_map = fallback_floors_by_npi or {}
+        return {
+            identity: qualify_provider_only_addresses(
+                ranked_addresses_by_npi[identity],
+                pre_score_addresses=pre_score_by_npi.get(identity) if pre_score_by_npi else None,
+                policy=scope.provider_only.location_policy,
+                is_pure_provider_only=scope.is_pure_provider_only,
+                min_score=(floor if (floor := floors_map.get(identity)) is not None else min_address_score),
+                score_explicit=is_score_explicit,
+                npi=identity,
+                allow_premise_collapse=True,
+            )
+            for identity in npis
+        }
     can_fold_specificity = can_fold_site_specificity(scope, min_address_sources=min_address_sources)
     return {
         identity: collapse_same_site_addresses(
@@ -1052,6 +1156,36 @@ def _collapse_batch_ranked_map(
         )[0]
         for identity in npis
     }
+
+
+def _assemble_batch_items(
+    npis: Sequence[int],
+    batch_params: Mapping[str, Any],
+    maps_by_npi: tuple[Mapping[int, Any], Mapping[int, Any], Mapping[int, Any], Mapping[int, Any], Mapping[int, Any]],
+    member_npis: set[int],
+    fallback_floors_by_npi: Mapping[int, int],
+) -> tuple[list[dict[str, Any]], int]:
+    detail_by_npi, ranked_by_npi, selected_by_npi, other_names_by_npi, enrichment_by_npi = maps_by_npi
+    response_items: list[dict[str, Any]] = []
+    found_count = 0
+    for identity in npis:
+        member_kwargs = {"authorized_without_addresses": True} if identity in member_npis else {}
+        provider_result_map, was_found = npi._npi_batch_provider_result(
+            identity,
+            detail_by_npi.get(identity),
+            ranked_by_npi[identity],
+            selected_by_npi[identity],
+            other_names_by_npi.get(identity, []),
+            enrichment_by_npi.get(identity),
+            batch_params,
+            **member_kwargs,
+        )
+        if was_found:
+            applied_floor = fallback_floors_by_npi.get(identity) if ranked_by_npi[identity] else None
+            apply_score_fallback_meta(provider_result_map["provider"], applied_floor)
+        response_items.append(provider_result_map)
+        found_count += int(was_found)
+    return response_items, found_count
 
 
 async def build_native_batch_payload(
@@ -1074,7 +1208,13 @@ async def build_native_batch_payload(
         npis, session=session, use_request_session=session is not None, **rank_kwargs_by_name
     )
     ranked_addresses_by_npi = _collapse_batch_ranked_map(
-        npis, ranked_raw_by_npi, min_address_sources=minimum, pre_score_by_npi=pre_score_by_npi
+        npis,
+        ranked_raw_by_npi,
+        min_address_sources=minimum,
+        min_address_score=min_score,
+        is_score_explicit=is_score_explicit,
+        pre_score_by_npi=pre_score_by_npi,
+        fallback_floors_by_npi=fallback_floors_by_npi,
     )
     selected_addresses_by_npi = await npi._hydrate_npi_batch_addresses(
         npis,
@@ -1088,23 +1228,13 @@ async def build_native_batch_payload(
     merged_keys = _collect_batch_merged_office_keys(npis, selected_addresses_by_npi)
     other_names_by_npi = await npi._fetch_other_names_map(npis, session=session)
     enrichment_by_npi = await npi._fetch_provider_enrichment_summary_map(npis, session=session)
-    response_items: list[dict[str, Any]] = []
-    found_count = 0
-    for identity in npis:
-        provider_result_map, was_found = npi._npi_batch_provider_result(
-            identity,
-            detail_by_npi.get(identity),
-            ranked_addresses_by_npi[identity],
-            selected_addresses_by_npi[identity],
-            other_names_by_npi.get(identity, []),
-            enrichment_by_npi.get(identity),
-            batch_params,
-            **({"authorized_without_addresses": True} if identity in member_npis else {}),
-        )
-        if was_found:
-            apply_score_fallback_meta(provider_result_map["provider"], fallback_floors_by_npi.get(identity))
-        response_items.append(provider_result_map)
-        found_count += int(was_found)
+    response_items, found_count = _assemble_batch_items(
+        npis,
+        batch_params,
+        (detail_by_npi, ranked_addresses_by_npi, selected_addresses_by_npi, other_names_by_npi, enrichment_by_npi),
+        member_npis,
+        fallback_floors_by_npi,
+    )
     await _project_batch_provider_metadata(response_items, batch_params, session, merged_keys=merged_keys)
     if minimum:
         response_items = npi._without_uncounted_postal_addresses(response_items)

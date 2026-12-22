@@ -88,6 +88,7 @@ from api.network_address_scope import (
     scoped_geo_search_capabilities,
     scoped_geo_search_relation_sql,
 )
+from api.network_provider_only_location_policy import PO_FALLBACK_ROW_FLAG
 from api.network_read_execution import qualified_relation_sql
 from api.npi_address_score_helpers import (
     ALIAS_IDENTITY_TARGETS_FIELD,
@@ -157,8 +158,6 @@ from api.npi_address_site_collapse import (
     apply_collapsed_mrf_source_details,
     bind_merged_office_address_keys,
     build_mrf_source_detail,
-    can_fold_site_specificity,
-    collapse_same_site_addresses,
     collect_list_selected_location_keys,
     extract_merged_office_address_keys,
     group_mrf_source_details_by_pair,
@@ -431,6 +430,8 @@ PUBLIC_ADDRESS_EXCLUDED_COLUMNS = {
     "premise_key",
     "building_key",
     "global_logit",
+    "payer_positive_logits",
+    PO_FALLBACK_ROW_FLAG,
     "_address_site_keys",
     "_address_site_key_status",
     "_has_missing_collapsed_member",
@@ -7896,9 +7897,15 @@ async def list_providers(
         resolve_columns=resolve_cached_table_columns,
         session=request_session,
     )
-    if active_min_score:
+    if active_min_score or (score_explicit and min_score == 0):
         filters_by_name["min_address_score"] = active_min_score
         has_simple_filter = True
+
+    def _append_po_state(clauses: list[str], cols: set[str] | frozenset[str] | None) -> None:
+        po_npi.append_list_po_service_area(
+            clauses, network_scope, min_score=min_score, score_explicit=score_explicit, available_columns=cols
+        )
+
     _, indexed_address_sql = _provider_indexed_location_address(
         network_scope, address_table_sql, _runtime_db_schema(), zip_code, city and state
     )
@@ -8010,6 +8017,7 @@ async def list_providers(
             address_clauses.append("city_name = :city")
         if state:
             address_clauses.append("state_name = :state")
+        _append_po_state(address_clauses, await _list_unified_cols(include_service_locations))
         if zip_code:
             address_clauses.append(_address_zip5_filter("c", address_table_sql))
         if phone_digits:
@@ -8328,6 +8336,7 @@ async def list_providers(
             address_clauses.append("city_name = :city")
         if state:
             address_clauses.append("state_name = :state")
+        _append_po_state(address_clauses, await _list_unified_cols(include_service_locations))
         if zip_code:
             address_clauses.append(_address_zip5_filter("c", address_table_sql))
         if phone_digits:
@@ -8651,6 +8660,7 @@ async def list_providers(
             address_clauses.append("city_name = :city")
         if state:
             address_clauses.append("state_name = :state")
+        _append_po_state(address_clauses, available_unified_columns)
         if zip_code:
             address_clauses.append(_address_zip5_filter("c", address_table_sql))
         if phone_digits:
@@ -8692,15 +8702,11 @@ async def list_providers(
         eligible_address_clauses = list(address_clauses)
         if import_match_clause is not None:
             eligible_address_clauses.append(import_match_clause)
-        lightweight_candidate_columns = tuple(
-            dict.fromkeys(
-                NPI_LOCATION_CANDIDATE_COLUMNS
-                + (
-                    "entity_name",
-                    "source_record_ids",
-                    "address_sources",
-                )
-            )
+        lightweight_candidate_columns = po_npi.list_candidate_columns(
+            NPI_LOCATION_CANDIDATE_COLUMNS,
+            network_scope,
+            is_unified_search=is_unified_search,
+            available_columns=available_unified_columns,
         )
         if is_unified_search:
             candidate_projection, projected_candidate_names = _unified_list_candidate_projection(
@@ -8734,7 +8740,7 @@ async def list_providers(
         filtered_npi_cte = None
         taxonomy_matched_npi_cte = None
         page_parsed_q = filters_by_name.get("parsed_q")
-        is_fast_card_mode = view_mode == "card" and page_import_context is None
+        is_fast_card_mode = po_npi.is_fast_list_card_mode(view_mode, page_import_context, network_scope)
         use_bounded_broad_name_page = (
             page_import_context is None and native_npis is None and plain_name_search and order_by == "npi"
         )
@@ -9218,36 +9224,22 @@ async def list_providers(
                 taxonomy_by_field,
             )
         active_list_scope = current_network_address_scope()
-        can_collapse_sites = (
-            not is_fast_card_mode
-            and not filters_by_name.get("address_key")
-            and not filters_by_name.get(PUBLIC_ADDRESS_SITE_KEY)
-            and not getattr(active_list_scope, "has_provider_only", False)
-        )
         narrowed_flags = (has_insurance, plan_network_ids, plan_release_id_raw, phone_digits, active_min_score)
-        can_fold_list_specificity = can_fold_site_specificity(
+        await po_npi.finalize_list_page_candidates(
+            provider_results,
             active_list_scope,
-            min_address_sources=minimum,
-            has_insurance_filter=any((*narrowed_flags, use_taxonomy_filter, dynamic_code_parameters, city)),
+            filters_by_name,
+            session_and_cols=(request_session, available_unified_columns),
+            score_and_mode=(
+                minimum,
+                active_min_score or min_score,
+                score_explicit,
+                is_fast_card_mode,
+                any((*narrowed_flags, use_taxonomy_filter, dynamic_code_parameters, city)),
+                NPI_SEARCH_ADDRESS_DEFAULT_LIMIT,
+            ),
+            rank_candidates=lambda candidates: _rank_provider_locations(_dedupe_addresses_by_key(candidates)),
         )
-        for provider_result in provider_results:
-            provider_result["do_business_as"] = provider_result.get("do_business_as") or []
-            address_candidates = provider_result.pop("_address_candidates", [])
-            ranked_locations = _rank_provider_locations(_dedupe_addresses_by_key(address_candidates))
-            if can_collapse_sites:
-                ranked_locations, _ = collapse_same_site_addresses(
-                    ranked_locations,
-                    npi=provider_result.get("npi"),
-                    allow_specificity_fold=can_fold_list_specificity,
-                    is_ranked=True,
-                )
-            candidates_are_complete = bool(provider_result.pop("_address_candidates_complete", False))
-            raw_address_total = int(provider_result.pop("_address_total", 0) or 0)
-            address_total = (
-                len(ranked_locations) if candidates_are_complete else max(raw_address_total, len(ranked_locations))
-            )
-            provider_result["_selected_locations"] = ranked_locations[:NPI_SEARCH_ADDRESS_DEFAULT_LIMIT]
-            provider_result["_selected_location_total"] = address_total
 
         selected_location_keys = [] if is_fast_card_mode else collect_list_selected_location_keys(provider_results)
         hydrated_by_location_key: dict[str, dict[str, Any]] = {}
@@ -9346,8 +9338,7 @@ async def list_providers(
                 "has_more": address_total > len(finalized_locations),
             }
             provider_result.pop("_taxonomy_identities", None)
-            if finalized_locations:
-                _sync_root_winner_address_fields(provider_result, finalized_locations[0])
+            po_npi.sync_list_root_address(provider_result, finalized_locations, address_column_keys, active_list_scope)
             provider_result["location_status"] = (
                 finalized_locations[0].get("location_status", "unknown") if finalized_locations else "unknown"
             )
@@ -10286,7 +10277,7 @@ async def get_near_npi(
         po_base_extra_filters = list(extra_filters) if is_combined_po_geo else None
         po_base_plan_pos = plan_filter_position
         plan_member_sql, office_provider_search = po_npi.prepare_nearby_po_filters(
-            po_scope, extra_filters, plan_member_sql, provider_search
+            po_scope, extra_filters, plan_member_sql, provider_search, score_filter=(min_score, score_explicit)
         )
         has_network_projection, has_provider_projection, source_shift = prepare_nearby_projection_filters(
             extra_filters,
@@ -11828,19 +11819,16 @@ async def read_npi_detail(request, npi, *, native_args=None):
         addresses, score_fallback_floor = apply_detail_score_filter(
             addresses, min_score, explicit=score_explicit, strict=is_strict_score
         )
-        if (
-            address_grouping == ADDRESS_GROUPING_FLAT
-            and address_key is None
-            and address_site_key is None
-            and not getattr(network_scope, "has_provider_only", False)
-        ):
-            addresses, _ = collapse_same_site_addresses(
-                addresses,
-                npi=npi,
-                allow_specificity_fold=can_fold_site_specificity(network_scope, min_address_sources=minimum),
-                ambiguity_rows=pre_score_addresses,
-                is_ranked=True,
-            )
+        po_detail_flags = (
+            address_grouping == ADDRESS_GROUPING_FLAT and address_key is None and address_site_key is None,
+            min_score,
+            score_explicit,
+            minimum,
+            score_fallback_floor,
+        )
+        addresses, score_fallback_floor = po_npi.finalize_detail_locations(
+            addresses, pre_score_addresses, network_scope, npi, detail_flags=po_detail_flags
+        )
         has_authorized_address = had_pre_score_addresses and bool(min_score) and not addresses
         if (
             minimum

@@ -355,6 +355,34 @@ def _merge_address_score_fields(base: dict[str, Any], duplicate: Mapping[str, An
         base["is_hospital_facility"] = bool(base.get("is_hospital_facility") or duplicate.get("is_hospital_facility"))
 
 
+def _merge_positive_logit_value(existing: Any, incoming: Any) -> Any:
+    """Merge payer corroboration evidence without letting zero overwrite positive Boolean evidence."""
+    is_inc_num = isinstance(incoming, (int, float)) and not isinstance(incoming, bool)
+    is_ex_num = isinstance(existing, (int, float)) and not isinstance(existing, bool)
+    if is_inc_num and is_ex_num:
+        return max(float(existing), float(incoming))
+    if incoming is True:
+        return existing if (is_ex_num and float(existing) > 0.0) else True
+    if existing is True:
+        return incoming if (is_inc_num and float(incoming) > 0.0) else True
+    if existing is None:
+        return incoming
+    return incoming if (is_inc_num and float(incoming) > 0.0) else existing
+
+
+def _merge_payer_positive_logits(base: dict[str, Any], duplicate: Mapping[str, Any]) -> None:
+    """Union positive payer corroboration weights across merged rows sharing an address_key."""
+    dup_logits_by_payer = duplicate.get("payer_positive_logits")
+    if isinstance(dup_logits_by_payer, Mapping) and dup_logits_by_payer:
+        base_logits = base.get("payer_positive_logits")
+        merged_by_payer = dict(base_logits) if isinstance(base_logits, Mapping) else {}
+        for payer_key, logit_val in dup_logits_by_payer.items():
+            merged_by_payer[payer_key] = _merge_positive_logit_value(merged_by_payer.get(payer_key), logit_val)
+        base["payer_positive_logits"] = merged_by_payer
+    if "_po_fallback_row" in base or "_po_fallback_row" in duplicate:
+        base["_po_fallback_row"] = bool(base.get("_po_fallback_row") and duplicate.get("_po_fallback_row"))
+
+
 def _merge_duplicate_address(base: dict[str, Any], duplicate: Mapping[str, Any]) -> None:
     """Merge corroborating rows without crossing canonical location identities."""
     record_deduped_line_variants(base, duplicate)
@@ -396,6 +424,7 @@ def _merge_duplicate_address(base: dict[str, Any], duplicate: Mapping[str, Any])
             or len(merged_sources) > 1
         )
     _merge_address_score_fields(base, duplicate)
+    _merge_payer_positive_logits(base, duplicate)
 
 
 def _has_contact_value(raw_value: Any) -> bool:
@@ -1059,6 +1088,30 @@ def _sync_root_winner_address_fields(provider_result: dict[str, Any], winner: Ma
         provider_result["entity_type"] = provider_entity_type
 
 
+_ROOT_EMPTY_CLEAR_EXTRA_FIELDS = (
+    "address_key",
+    "formatted_address",
+    "phone",
+    "fax",
+    "phone_numbers",
+    "fax_numbers",
+    "telephone_number",
+    "fax_number",
+    "address_status",
+    "payer_positive_logits",
+)
+
+
+def _clear_root_address_fields(
+    provider_result: dict[str, Any],
+    address_column_keys: Sequence[str],
+) -> None:
+    """Clear stale root address and attribution fields when qualification removes every location."""
+    for field_name in (*address_column_keys, *_ROOT_WINNER_SYNC_FIELDS, *_ROOT_EMPTY_CLEAR_EXTRA_FIELDS):
+        if field_name not in {"npi", "entity_type"}:
+            provider_result.pop(field_name, None)
+
+
 def _group_npi_location_candidates(
     query_result: Any,
     candidate_columns: Sequence[Any],
@@ -1068,6 +1121,8 @@ def _group_npi_location_candidates(
     for address_record in query_result.all():
         row_mapping = getattr(address_record, "_mapping", address_record)
         candidate_map = {column.key: row_mapping[column.key] for column in candidate_columns}
+        if "payer_positive_logits" in row_mapping and "payer_positive_logits" not in candidate_map:
+            candidate_map["payer_positive_logits"] = row_mapping["payer_positive_logits"]
         raw_npi = candidate_map.get("npi")
         raw_inferred_npi = candidate_map.get("inferred_npi")
         provider_npi = raw_npi or raw_inferred_npi
@@ -1275,7 +1330,13 @@ def _attach_unified_score_internals(
     if source_mapping.get("global_logit") is not None:
         target_by_field["global_logit"] = source_mapping.get("global_logit")
     if include_evidence_fields:
-        for score_key in ("fhir_payer_credit", "mrf_only_payer_credit", "min_payer_npi_location_count", "building_key"):
+        for score_key in (
+            "fhir_payer_credit",
+            "mrf_only_payer_credit",
+            "min_payer_npi_location_count",
+            "building_key",
+            "payer_positive_logits",
+        ):
             if source_mapping.get(score_key) is not None:
                 target_by_field[score_key] = source_mapping.get(score_key)
 
