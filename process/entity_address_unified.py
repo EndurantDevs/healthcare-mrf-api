@@ -93,7 +93,11 @@ from process.entity_address_dependency_bindings import (
 from process.entity_address_dependency_bindings import (
     validate_schema_name as _validate_schema_name,
 )
+from process.entity_address_replacement import ReplacementComposeRequest as _ReplacementComposeRequest
 from process.entity_address_replacement import address_copy_columns as _entity_address_column_names
+from process.entity_address_replacement import (
+    compose_replacement_stage_rows as _compose_provider_directory_replacement_stage_rows,
+)
 from process.entity_address_replacement import copy_stage_entity_rows_sql as _copy_stage_entity_rows_sql
 from process.entity_address_replacement import (
     copy_unaffected_rows_by_location_sql as _copy_unaffected_rows_by_location_sql,
@@ -101,6 +105,7 @@ from process.entity_address_replacement import (
 from process.entity_address_replacement import (
     create_replacement_stage_sql as _create_provider_directory_replacement_stage_sql,
 )
+from process.entity_address_replacement import read_live_generation_token as _read_live_generation_token
 from process.entity_address_search_index_sql import partial_scope_index_sql
 from process.entity_address_serving_receipt import ordinary_address_receipt_callbacks
 from process.ext import address_alias_sql
@@ -12316,6 +12321,7 @@ async def process_entity_address_unified_data(ctx, task=None):
             emit_done=True,
         )
         await preparation_admission.stage_status(_disable_autovacuum_sql(db_schema, replacement_stage_table))
+        expected_live_generation = await _read_live_generation_token(db, db_schema)
         affected_live_location_table = _affected_live_location_table(stage_table)
         context["partial_provider_directory_affected_live_location_table"] = affected_live_location_table
         await preparation_admission.create_stage_sql(
@@ -12384,50 +12390,42 @@ async def process_entity_address_unified_data(ctx, task=None):
             await preparation_admission.stage_status(
                 f"ALTER TABLE {db_schema}.{replacement_stage_table} ADD COLUMN payer_positive_logits jsonb"
             )
-        copied_rows = await _run_sql_phase(
-            _copy_unaffected_rows_by_location_sql(
-                db_schema,
+        copied_rows, affected_stage_rows = await _compose_provider_directory_replacement_stage_rows(
+            importlib.import_module(__name__),
+            _ReplacementComposeRequest(
+                db_schema=db_schema,
                 live_table=EntityAddressUnified.__main_table__,
-                target_stage_table=replacement_stage_table,
+                stage_table=stage_table,
+                replacement_stage_table=replacement_stage_table,
                 affected_location_table=affected_live_location_table,
-                include_payer_logits=live_has_logits,
+                affected_live_locations=affected_live_locations,
+                has_live_logits=live_has_logits,
+                has_stage_logits=stage_has_logits,
+                expected_live_generation=expected_live_generation,
             ),
             context=context,
             run_id=run_id,
-            phase="entity-address-unified copying unaffected live rows",
-            unit="rows",
-            done=0,
-            total=1,
-            pct=90,
-            message="copying unaffected live rows into replacement stage",
-            emit_start=True,
-            emit_done=True,
         )
         context["partial_provider_directory_unaffected_live_rows_copied"] = int(copied_rows or 0)
-        affected_stage_rows = await _run_sql_phase(
-            _copy_stage_entity_rows_sql(
-                db_schema,
-                source_stage_table=stage_table,
-                include_payer_logits=stage_has_logits,
-                target_stage_table=replacement_stage_table,
-            ),
-            context=context,
-            run_id=run_id,
-            phase="entity-address-unified copying affected stage rows",
-            unit="rows",
-            done=0,
-            total=1,
-            pct=90,
-            message="copying affected Provider Directory rows into replacement stage",
-            emit_start=True,
-            emit_done=True,
-        )
         context["partial_provider_directory_affected_stage_rows_copied"] = int(affected_stage_rows or 0)
         context["partial_provider_directory_replacement_rows"] = int(copied_rows or 0) + int(affected_stage_rows or 0)
         await preparation_admission.replace_compacted_stage(db_schema, stage_table, replacement_stage_table, context)
         context["stage_indexes_prepared"] = False
         context["partial_provider_directory_replacement_stage_indexes_invalidated"] = True
         await _ensure_stage_primary_key(stage_cls, db_schema, context=context)
+        await _run_sql_phase(
+            f"ANALYZE {db_schema}.{stage_table};",
+            context=context,
+            run_id=run_id,
+            phase="entity-address-unified analyzing Provider Directory replacement stage",
+            unit="tables",
+            done=0,
+            total=1,
+            pct=90,
+            message="analyzing Provider Directory replacement stage",
+            emit_start=True,
+            emit_done=True,
+        )
         await preparation_admission.drop_stage(
             db_schema,
             affected_group_table,
