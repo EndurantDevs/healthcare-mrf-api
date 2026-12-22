@@ -28,6 +28,7 @@ from process.valenz_health_directory_contract import (
 from process.valenz_health_directory_normalization import (
     NormalizedValenzDirectory,
     ValenzDirectoryRoster,
+    parse_valenz_person_name,
 )
 
 NPI = "1234567893"
@@ -502,3 +503,31 @@ def test_blank_provider_name_falls_back_to_location_name_as_facility():
         parse_search_page(
             json.dumps(blank_both_by_field).encode(), fallback_state="AR", known_network_ids=frozenset({"1", "2"})
         )
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "expected_family", "expected_given", "expected_suffix", "expected_creds"),
+    [
+        ("ALEX Q EXAMPLE, MD", "EXAMPLE", ["ALEX", "Q"], [], ["MD"]),
+        ("MATTHEW LONG PA", "LONG", ["MATTHEW"], [], ["PA"]),
+        ("JOHN LIPPMAN MD", "LIPPMAN", ["JOHN"], [], ["MD"]),
+        ("SARAH JONES FNP C", "JONES", ["SARAH"], [], ["FNP C"]),
+        ("EMILY STONE PSY D", "STONE", ["EMILY"], [], ["PSY D"]),
+        ("ROBERT MILLER JR PA", "MILLER", ["ROBERT"], ["JR"], ["PA"]),
+        ("UNKNOWN ALICE CARTER MD", "CARTER", ["ALICE"], [], ["MD"]),
+        ("KARA VAN KLEY NP", "VAN KLEY", ["KARA"], [], ["NP"]),
+        ("MARIA DE LA O MD", "DE LA O", ["MARIA"], [], ["MD"]),
+        ("BRIAN MC CORMACK DO", "MC CORMACK", ["BRIAN"], [], ["DO"]),
+        # Two-token names that collide with credentials must remain intact.
+        ("JOHN DO", "DO", ["JOHN"], [], []),
+        ("PA XIONG", "XIONG", ["PA"], [], []),
+    ],
+)
+def test_parse_valenz_person_name_handles_inline_credentials_and_particles(
+    raw_name, expected_family, expected_given, expected_suffix, expected_creds
+):
+    name_by_field, credentials = parse_valenz_person_name(raw_name)
+    assert name_by_field["family"] == expected_family
+    assert name_by_field["given"] == expected_given
+    assert name_by_field.get("suffix", []) == expected_suffix
+    assert credentials == expected_creds

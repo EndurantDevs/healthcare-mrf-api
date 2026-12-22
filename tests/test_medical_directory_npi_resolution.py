@@ -17,7 +17,16 @@ from process.medical_directory_npi_resolution import (
 )
 
 
-def _person(npi: str, last: str, first: str, middle: str = "", sex: str = "", phones: tuple[str, ...] = ()):
+def _person(
+    npi: str,
+    last: str,
+    first: str,
+    middle: str = "",
+    sex: str = "",
+    phones: tuple[str, ...] = (),
+    states: tuple[str, ...] = (),
+    zips: tuple[str, ...] = (),
+):
     return {
         "npi": npi,
         "provider_last_name": last,
@@ -28,6 +37,8 @@ def _person(npi: str, last: str, first: str, middle: str = "", sex: str = "", ph
         "provider_other_middle_name": None,
         "provider_sex_code": sex,
         "phones": phones,
+        "states": states,
+        "zips": zips,
     }
 
 
@@ -177,5 +188,157 @@ async def test_load_reference_index_from_db_fails_closed_when_tables_missing(mon
         assert index["cands_by_ak"] == {}
         assert index["cands_by_pk"] == {}
         assert index["cands_by_zip_last"] == {}
+    finally:
+        med_npi._FACTORY.reset(token)
+
+
+def test_cross_zip_phone_and_compound_zip_tiers():
+    """Verify cross-ZIP phone tie-breaking and compound ZIP surname recovery."""
+    offices_by_id = {
+        "off-phone": {"Address1": "", "City": "Dallas", "State": "TX", "Zip": "75312", "ContactPhone": "662-842-1758"},
+        "off-comp": {"Address1": "", "City": "Jackson", "State": "MS", "Zip": "39216", "ContactPhone": ""},
+    }
+    keys_by_office = {office_id: (None, None) for office_id in offices_by_id}
+    ref_index = empty_reference_index()
+    ref_index["cands_by_name_last"]["LOCKBOX"].extend(
+        [
+            _person(
+                "1111111112", "LOCKBOX", "CLAIRE", "", "F", phones=("6628421758",), states=("MS",), zips=("38801",)
+            ),
+            _person(
+                "1111111120", "LOCKBOX", "CLAIRE", "", "F", phones=("2145550199",), states=("TX",), zips=("75201",)
+            ),
+        ]
+    )
+    ref_index["cands_by_zip_tok"][("39216", "GARCIA")].append(
+        _person("1222222229", "GARCIA-LOPEZ", "MARIA", "", "F", states=("MS",), zips=("39216",))
+    )
+    ref_index["cands_by_name_last"]["LOPEZ"].extend(
+        [
+            _person("1222222237", "LOPEZ", "MARIA", "GARCIA", "F", states=("MS",), zips=("39201",)),
+            _person("1222222245", "LOPEZ", "MARIA", "GARCIA", "F", states=("MS",), zips=("39202",)),
+        ]
+    )
+    entries = (
+        ("off-phone", "p-phone", "TX", {"ProviderLastName": "Lockbox", "ProviderFirstName": "Claire"}),
+        ("off-comp", "p-comp", "MS", {"ProviderLastName": "Lopez", "ProviderFirstName": "Maria Garcia"}),
+    )
+    resolved = resolve_clinicians_from_reference_index(offices_by_id, entries, keys_by_office, ref_index)
+    by_pair = {(oid, pid): (npi, tier) for oid, pid, npi, tier in resolved}
+    assert by_pair[("off-phone", "p-phone")] == ("1111111112", "tier_2a_phone")
+    assert by_pair[("off-comp", "p-comp")] == ("1222222229", "tier_2b_compound_zip5")
+
+
+def test_state_national_and_cross_state_provider_id_tiers():
+    """Verify state-unique, guarded national-unique, and cross-state provider ID propagation."""
+    offices_by_id = {
+        "off-state": {"Address1": "", "City": "Birmingham", "State": "AL", "Zip": "35246", "ContactPhone": ""},
+        "off-state-ambig": {"Address1": "", "City": "Atlanta", "State": "GA", "Zip": "30301", "ContactPhone": ""},
+        "off-nat": {"Address1": "", "City": "Dallas", "State": "TX", "Zip": "75312", "ContactPhone": ""},
+        "off-nat-short": {"Address1": "", "City": "Dallas", "State": "TX", "Zip": "75312", "ContactPhone": ""},
+        "off-cross-state": {"Address1": "", "City": "Memphis", "State": "TN", "Zip": "38103", "ContactPhone": ""},
+    }
+    keys_by_office = {office_id: (None, None) for office_id in offices_by_id}
+    ref_index = empty_reference_index()
+    ref_index["cands_by_name_last"]["UNIQUEAL"].extend(
+        [
+            _person("1333333334", "UNIQUEAL", "DAVID", "", "M", states=("AL",), zips=("35801",)),
+            _person("1333333342", "UNIQUEAL", "DAVID", "", "M", states=("NY",), zips=("10001",)),
+        ]
+    )
+    ref_index["cands_by_name_last"]["COMMONGA"].extend(
+        [
+            _person("1444444449", "COMMONGA", "MICHAEL", "", "M", states=("GA",), zips=("30305",)),
+            _person("1444444456", "COMMONGA", "MICHAEL", "", "M", states=("GA",), zips=("30309",)),
+        ]
+    )
+    ref_index["cands_by_name_last"]["RAREONLY"].append(
+        _person("1555555551", "RAREONLY", "NATHAN", "", "M", states=("CA",), zips=("90210",))
+    )
+    ref_index["cands_by_name_last"]["INITIALONLY"].append(
+        _person("1666666666", "INITIALONLY", "NATHAN", "", "M", states=("CA",), zips=("90210",))
+    )
+    entries = (
+        ("off-state", "p-state", "AL", {"ProviderLastName": "Uniqueal", "ProviderFirstName": "David"}),
+        ("off-cross-state", "p-state", "TN", {"ProviderLastName": "Uniqueal", "ProviderFirstName": "David"}),
+        ("off-state-ambig", "p-ambig", "GA", {"ProviderLastName": "Commonga", "ProviderFirstName": "Michael"}),
+        ("off-nat", "p-nat", "TX", {"ProviderLastName": "Rareonly", "ProviderFirstName": "Nathan"}),
+        ("off-nat-short", "p-short", "TX", {"ProviderLastName": "Initialonly", "ProviderFirstName": "N"}),
+    )
+    resolved = resolve_clinicians_from_reference_index(offices_by_id, entries, keys_by_office, ref_index)
+    by_pair = {(oid, pid): (npi, tier) for oid, pid, npi, tier in resolved}
+    assert by_pair[("off-state", "p-state")] == ("1333333334", "tier_3_state_unique")
+    assert by_pair[("off-cross-state", "p-state")] == ("1333333334", "tier_4_provider_id")
+    assert by_pair[("off-state-ambig", "p-ambig")] == (None, "ambiguous")
+    assert by_pair[("off-nat", "p-nat")] == ("1555555551", "tier_3b_national_unique")
+    assert by_pair[("off-nat-short", "p-short")] == (None, "unmatched")
+
+
+class _ZipThenFallbackDriver:
+    """Fake asyncpg driver returning same-ZIP primary/alternate competitors and surname fallback rows."""
+
+    def __init__(self, has_tables: bool = True):
+        self._has_tables = has_tables
+        self.queries: list[str] = []
+
+    async def fetchval(self, _sql: str, *_args):
+        return self._has_tables
+
+    async def fetch(self, sql: str, *args):
+        self.queries.append(sql)
+        if "WHERE u.zip5 = ANY" in sql:
+            return [
+                {"zip5": "35246", "npi": "1333333334", "phones": []},
+                {"zip5": "35246", "npi": "1333333342", "phones": []},
+            ]
+        if "WHERE n.npi = ANY" in sql:
+            return [
+                _person("1333333334", "GARCIA LOPEZ", "JANE", sex="F"),
+                {**_person("1333333342", "JONES", "JANE", sex="F"), "provider_other_last_name": "GARCIA-LOPEZ"},
+            ]
+        if "lower(coalesce(n.provider_last_name" in sql:
+            assert "unique-al" in args[0]
+            return [_person("1555555551", "UNIQUE-AL", "DAVID", sex="M")]
+        if "WHERE u.npi = ANY" in sql:
+            return [{"npi": "1555555551", "states": ["AL"], "zips": ["35801"], "phones": ["2565550100"]}]
+        return []
+
+
+@pytest.mark.asyncio
+async def test_load_reference_index_runs_zip_before_surname_fallback(monkeypatch):
+    """Verify ZIP scan preserves alternate/hyphenated competitors before surname fallback runs."""
+
+    @asynccontextmanager
+    async def _fake_tx(_db, **_kwargs):
+        yield object()
+
+    async def _noop_cancel():
+        return None
+
+    fake_driver = _ZipThenFallbackDriver()
+    fake_dir = SimpleNamespace(db=object(), _schema=lambda: "public")
+    offices_by_id = {
+        "off-zip": {"Address1": "", "City": "Birmingham", "State": "AL", "Zip": "35246", "ContactPhone": ""},
+        "off-miss": {"Address1": "", "City": "Birmingham", "State": "AL", "Zip": "35283", "ContactPhone": ""},
+    }
+    keys_by_office = {"off-zip": (None, None), "off-miss": (None, None)}
+    entries = (
+        ("off-zip", "p-zip", "AL", {"ProviderLastName": "Garcia Lopez", "ProviderFirstName": "Jane"}),
+        ("off-miss", "p-miss", "AL", {"ProviderLastName": "Unique Al", "ProviderFirstName": "David"}),
+    )
+
+    token = med_npi._FACTORY.set(object())
+    try:
+        monkeypatch.setattr(med_npi, "source_readonly_transaction", _fake_tx)
+
+        async def _get_driver(_session):
+            return fake_driver
+
+        monkeypatch.setattr(med_npi, "_copy_driver", _get_driver)
+        ref_index = await load_reference_index_from_db(fake_dir, offices_by_id, entries, keys_by_office, _noop_cancel)
+        resolved = resolve_clinicians_from_reference_index(offices_by_id, entries, keys_by_office, ref_index)
+        by_pair = {(oid, pid): (npi, tier) for oid, pid, npi, tier in resolved}
+        assert by_pair[("off-zip", "p-zip")] == (None, "ambiguous")
+        assert by_pair[("off-miss", "p-miss")] == ("1555555551", "tier_3_state_unique")
     finally:
         med_npi._FACTORY.reset(token)

@@ -11,8 +11,12 @@ from typing import Any
 from db.plan_release_storage import storage_identifier, storage_relation
 from process.clinician_name_matching import (
     classify_clinician_name,
+    clean_name_tokens,
+    clean_surname_tokens,
+    compound_lookup_tokens,
     is_sibling_middle_compatible,
     is_surname_group_compatible,
+    meaningful_surname_tokens,
     prepare_clinician_name,
     select_office_clinician,
     select_unique_with_sex_tiebreak,
@@ -29,6 +33,7 @@ _TOLL_FREE_PREFIXES = frozenset({"800", "888", "877", "866", "855", "844", "833"
 _ADDRESS_BATCH_SIZE = 2000
 _ZIP_BATCH_SIZE = 500
 _NPI_BATCH_SIZE = 2000
+_SURNAME_BATCH_SIZE = 200
 _CREDENTIAL_SUFFIX_RE = re.compile(
     r"(?:,?\s*\b(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|P\.?A\.?(?:-?C)?|D\.?P\.?M\.?|D\.?C\.?|O\.?D\.?|"
     r"D\.?D\.?S\.?|D\.?M\.?D\.?|P\.?H\.?D\.?|P\.?S\.?Y\.?D\.?|L\.?C\.?S\.?W\.?|L\.?P\.?C\.?|"
@@ -53,6 +58,14 @@ _DIRECT_OFFICE_TIERS = frozenset(
         "tier_1b_premise_key",
         "tier_1a_compound_last",
         "tier_1b_compound_last",
+    }
+)
+_PROVIDER_ID_ANCHOR_TIERS = _DIRECT_OFFICE_TIERS | frozenset(
+    {
+        "tier_2a_phone",
+        "tier_2b_zip5",
+        "tier_2b_compound_zip5",
+        "tier_3_state_unique",
     }
 )
 
@@ -140,33 +153,128 @@ def _address_key_pool(
     return pool
 
 
-def _match_zip_tiers(office_by_field: dict[str, Any], name, sex: str, index_by_kind: dict[str, Any]):
-    zip5 = re.sub(r"\D", "", _trimmed_field(office_by_field, "Zip"))[:5]
+def _merge_exact_candidates(
+    zip5: str,
+    name,
+    index_by_kind: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    zip_exact_by_npi: dict[str, dict[str, Any]] = {}
+    all_exact_by_npi: dict[str, dict[str, Any]] = {}
+    if zip5:
+        for cand in index_by_kind["cands_by_zip_last"].get((zip5, name.surname), ()):
+            if classify_clinician_name(name, cand, context="exact"):
+                zip_exact_by_npi[cand["npi"]] = cand
+                all_exact_by_npi[cand["npi"]] = cand
+    for cand in index_by_kind.get("cands_by_name_last", {}).get(name.surname, ()):
+        if not classify_clinician_name(name, cand, context="exact"):
+            continue
+        all_exact_by_npi.setdefault(cand["npi"], cand)
+        if zip5 and zip5 in (cand.get("zips") or ()):
+            zip_exact_by_npi.setdefault(cand["npi"], cand)
+    return list(zip_exact_by_npi.values()), list(all_exact_by_npi.values())
+
+
+def _match_compound_zip_tier(zip5: str, name, sex: str, index_by_kind: dict[str, Any]):
     if not zip5:
         return None, "unmatched", None
-    exact_cands = [
-        cand
-        for cand in index_by_kind["cands_by_zip_last"].get((zip5, name.surname), ())
-        if classify_clinician_name(name, cand, context="exact")
-    ]
-    if not exact_cands:
+    toks = compound_lookup_tokens(name.surname_tokens, name.given_tokens)
+    if not toks:
         return None, "unmatched", None
-    cand_by_npi = _candidate_by_npi(exact_cands)
-    phone10 = _clean_phone10(_trimmed_field(office_by_field, "ContactPhone"))
-    if phone10:
-        npi, is_ambig = select_unique_with_sex_tiebreak(
-            exact_cands, lambda cand: phone10 in (cand.get("phones") or ()), sex
-        )
+    zip_tok_index = index_by_kind.get("cands_by_zip_tok", {})
+    tok_by_npi = _candidate_by_npi(
+        [
+            cand
+            for tok in toks
+            for cand in zip_tok_index.get((zip5, tok), ())
+            if classify_clinician_name(name, cand, context="zip")
+        ]
+    )
+    if not tok_by_npi:
+        return None, "unmatched", None
+    npi, is_ambig = select_unique_with_sex_tiebreak(list(tok_by_npi.values()), lambda _cand: True, sex)
+    if npi is not None:
+        return npi, "tier_2b_compound_zip5", tok_by_npi[npi]
+    if is_ambig:
+        return None, "ambiguous", None
+    return None, "unmatched", None
+
+
+def _has_exact_national_first_name(name, cand: dict[str, Any]) -> bool:
+    if len(name.surname) < 3 or not name.given_tokens or len(name.given_tokens[0]) < 3:
+        return False
+    first_token = name.given_tokens[0]
+    for first_col in ("provider_first_name", "provider_other_first_name"):
+        cand_tokens = clean_name_tokens(cand.get(first_col))
+        if cand_tokens and cand_tokens[0] == first_token:
+            return True
+    return False
+
+
+def _match_phone_tier(
+    phone10: str,
+    sex: str,
+    zip_exact_cands: list[dict[str, Any]],
+    all_exact_cands: list[dict[str, Any]],
+):
+    if not phone10:
+        return None, "unmatched", None
+    for pool in (zip_exact_cands, all_exact_cands):
+        if not pool:
+            continue
+        cand_by_npi = _candidate_by_npi(pool)
+        npi, is_ambig = select_unique_with_sex_tiebreak(pool, lambda cand: phone10 in (cand.get("phones") or ()), sex)
         if npi is not None:
             return npi, "tier_2a_phone", cand_by_npi[npi]
         if is_ambig:
             return None, "ambiguous", None
-    npi, is_ambig = select_unique_with_sex_tiebreak(exact_cands, lambda _cand: True, sex)
-    if npi is not None:
-        return npi, "tier_2b_zip5", cand_by_npi[npi]
-    if is_ambig:
-        return None, "ambiguous", None
     return None, "unmatched", None
+
+
+def _match_state_and_national_tiers(
+    state: str,
+    name,
+    sex: str,
+    all_exact_cands: list[dict[str, Any]],
+):
+    if not all_exact_cands:
+        return None, "unmatched", None
+    if state:
+        state_cands = [cand for cand in all_exact_cands if state in (cand.get("states") or ())]
+        if state_cands:
+            state_by_npi = _candidate_by_npi(state_cands)
+            npi, is_ambig = select_unique_with_sex_tiebreak(state_cands, lambda _cand: True, sex)
+            if npi is not None:
+                return npi, "tier_3_state_unique", state_by_npi[npi]
+            if is_ambig:
+                return None, "ambiguous", None
+            return None, "unmatched", None
+    if len(all_exact_cands) == 1 and _has_exact_national_first_name(name, all_exact_cands[0]):
+        chosen = all_exact_cands[0]
+        cand_sex = (chosen.get("provider_sex_code") or "").strip().upper()
+        if not sex or not cand_sex or cand_sex == sex:
+            return chosen["npi"], "tier_3b_national_unique", chosen
+    return None, "unmatched", None
+
+
+def _match_zip_tiers(office_by_field: dict[str, Any], name, sex: str, index_by_kind: dict[str, Any]):
+    zip5 = re.sub(r"\D", "", _trimmed_field(office_by_field, "Zip"))[:5]
+    state = _trimmed_field(office_by_field, "State").upper()
+    zip_exact_cands, all_exact_cands = _merge_exact_candidates(zip5, name, index_by_kind)
+    phone10 = _clean_phone10(_trimmed_field(office_by_field, "ContactPhone"))
+    npi, tier, cand = _match_phone_tier(phone10, sex, zip_exact_cands, all_exact_cands)
+    if npi is not None or tier == "ambiguous":
+        return npi, tier, cand
+    if zip_exact_cands:
+        cand_by_npi = _candidate_by_npi(zip_exact_cands)
+        npi, is_ambig = select_unique_with_sex_tiebreak(zip_exact_cands, lambda _cand: True, sex)
+        if npi is not None:
+            return npi, "tier_2b_zip5", cand_by_npi[npi]
+        if is_ambig:
+            return None, "ambiguous", None
+    npi, tier, cand = _match_compound_zip_tier(zip5, name, sex, index_by_kind)
+    if npi is not None or tier == "ambiguous":
+        return npi, tier, cand
+    return _match_state_and_national_tiers(state, name, sex, all_exact_cands)
 
 
 def _match_clinician_entry(
@@ -199,29 +307,34 @@ def _propagate_provider_id_anchors(clinician_entries, parsed_by_pair, provisiona
     names_by_key = defaultdict(list)
     anchors_by_key = defaultdict(set)
     assigned_by_key = defaultdict(set)
-    for office_id, provider_id, state, _clinician in clinician_entries:
+    for office_id, provider_id, _state, _clinician in clinician_entries:
         pair = (office_id, provider_id)
-        key = (state, provider_id)
+        key = provider_id
         names_by_key[key].append(parsed_by_pair[pair])
         npi, tier, _cand = provisional_by_pair[pair]
         if tier == "unmatched":
             pending_by_key[key].append(pair)
         elif npi:
             assigned_by_key[key].add(npi)
-            if tier in _DIRECT_OFFICE_TIERS:
+            if tier in _PROVIDER_ID_ANCHOR_TIERS:
                 anchors_by_key[key].add(npi)
     for key, pairs in pending_by_key.items():
         anchor_npis = anchors_by_key.get(key)
         assigned_npis = assigned_by_key.get(key)
-        if not anchor_npis or len(assigned_npis) != 1 or not is_surname_group_compatible(names_by_key[key]):
+        if (
+            not anchor_npis
+            or not assigned_npis
+            or len(assigned_npis) != 1
+            or not is_surname_group_compatible(names_by_key[key])
+        ):
             continue
         chosen_npi = next(iter(anchor_npis))
         for pair in pairs:
             provisional_by_pair[pair] = (chosen_npi, "tier_4_provider_id", None)
 
 
-def _has_compatible_anchor_middles(sibling_evidence) -> bool:
-    middles = (middle for _, middle, _ in sibling_evidence if middle)
+def _has_compatible_anchor_middles(sibling_evidence: set[tuple[str, tuple[str, ...], bool]]) -> bool:
+    middles: list[tuple[str, ...]] = [middle for _, middle, _ in sibling_evidence if middle]
     for position in zip_longest(*middles, fillvalue=""):
         tokens = {token for token in position if token}
         if len({token[0] for token in tokens}) > 1 or sum(len(token) > 1 for token in tokens) > 1:
@@ -306,6 +419,8 @@ def empty_reference_index() -> dict[str, Any]:
         "cands_by_ak": defaultdict(list),
         "cands_by_pk": defaultdict(list),
         "cands_by_zip_last": defaultdict(list),
+        "cands_by_zip_tok": defaultdict(list),
+        "cands_by_name_last": defaultdict(list),
     }
 
 
@@ -440,21 +555,155 @@ async def _query_address_and_premise_candidates(
     return _filter_unmatched_after_pk(after_ak_entries, keys_by_office, index_by_kind)
 
 
-def _index_zip_batch_candidates(fetched, surnames_by_zip, npi_cache_by_id, index_by_kind) -> None:
+def _surname_query_forms(unmatched_entries) -> tuple[dict[str, list[Any]], list[str]]:
+    names_by_norm_last: dict[str, list[Any]] = defaultdict(list)
+    query_terms: set[str] = set()
+    for _office_id, _pid, _st, clinician_by_field in unmatched_entries:
+        name = prepare_medical_clinician_name(clinician_by_field)
+        if not name.surname:
+            continue
+        names_by_norm_last[name.surname].append(name)
+        query_terms.add(name.surname.lower())
+        spaced = " ".join(name.surname_tokens).lower()
+        if spaced:
+            query_terms.add(spaced)
+        if len(name.surname_tokens) > 1:
+            query_terms.add("-".join(name.surname_tokens).lower())
+        raw_last = _strip_medical_credentials(_trimmed_field(clinician_by_field, "ProviderLastName")).lower()
+        if raw_last:
+            query_terms.add(raw_last)
+    return names_by_norm_last, sorted(query_terms)
+
+
+async def _enrich_candidates_with_unified_locations(
+    driver,
+    schema: str,
+    survivors_by_npi: dict[str, dict[str, Any]],
+    cancel_check,
+) -> dict[str, dict[str, Any]]:
+    if not survivors_by_npi:
+        return {}
+    unified_rel = storage_relation(schema, "entity_address_unified")
+    loc_sql = (
+        f"SELECT u.npi::text AS npi, "
+        f"array_agg(DISTINCT upper(btrim(u.state_code))) FILTER (WHERE u.state_code IS NOT NULL) AS states, "
+        f"array_agg(DISTINCT u.zip5) FILTER (WHERE u.zip5 IS NOT NULL) AS zips, "
+        f"array_agg(DISTINCT right(regexp_replace(coalesce(u.phone_number, ''), '\\D', '', 'g'), 10)) "
+        f"FILTER (WHERE length(regexp_replace(coalesce(u.phone_number, ''), '\\D', '', 'g')) >= 10) AS phones "
+        f"FROM {unified_rel} u "
+        f"WHERE u.npi = ANY($1::bigint[]) "
+        f"GROUP BY u.npi"
+    )
+    enriched_by_npi: dict[str, dict[str, Any]] = {
+        npi: {**cand, "states": (), "zips": (), "phones": ()} for npi, cand in survivors_by_npi.items()
+    }
+    npi_ints = sorted(int(npi) for npi in survivors_by_npi)
+    for batch in batched(npi_ints, _NPI_BATCH_SIZE):
+        await cancel_check()
+        for rec in await driver.fetch(loc_sql, list(batch)):
+            npi_val = rec["npi"]
+            if npi_val in enriched_by_npi:
+                enriched_by_npi[npi_val] = {
+                    **survivors_by_npi[npi_val],
+                    "states": tuple(rec["states"] or ()),
+                    "zips": tuple(rec["zips"] or ()),
+                    "phones": tuple(rec["phones"] or ()),
+                }
+    return enriched_by_npi
+
+
+def _filter_unmatched_after_zip(
+    offices_by_id: dict[str, dict[str, Any]],
+    unmatched_entries,
+    index_by_kind: dict[str, Any],
+) -> list[tuple[str, str, str, dict[str, Any]]]:
+    remaining_entries: list[tuple[str, str, str, dict[str, Any]]] = []
+    for entry in unmatched_entries:
+        office_id, _pid, _st, clinician_by_field = entry
+        name = prepare_medical_clinician_name(clinician_by_field)
+        sex = _trimmed_field(clinician_by_field, "ProviderSex").upper()
+        sex_filter = sex if sex in {"M", "F"} else ""
+        _npi, tier, _cand = _match_zip_tiers(offices_by_id[office_id], name, sex_filter, index_by_kind)
+        if tier == "unmatched":
+            remaining_entries.append(entry)
+    return remaining_entries
+
+
+async def _query_name_fallback_candidates(
+    driver,
+    schema: str,
+    after_zip_entries,
+    index_by_kind: dict[str, Any],
+    npi_cache_by_id: dict[str, dict[str, Any] | None],
+    cancel_check,
+) -> None:
+    names_by_norm_last, query_terms = _surname_query_forms(after_zip_entries)
+    if not query_terms:
+        return
+    surname_sql = (
+        f"SELECT {_NPI_PERSON_COLUMNS} FROM {storage_relation(schema, 'npi')} n "
+        f"WHERE {_ACTIVE_TYPE1_SQL} AND lower(coalesce(n.provider_last_name, '')) = ANY($1::text[])"
+    )
+    survivors_by_npi: dict[str, dict[str, Any]] = {}
+    surnames_by_npi: dict[str, set[str]] = defaultdict(set)
+    for term_batch in batched(query_terms, _SURNAME_BATCH_SIZE):
+        await cancel_check()
+        for rec in await driver.fetch(surname_sql, list(term_batch)):
+            cand_by_field = dict(rec)
+            npi_val = cand_by_field["npi"]
+            npi_cache_by_id.setdefault(npi_val, cand_by_field)
+            norm_last = prepare_clinician_name(cand_by_field.get("provider_last_name") or "", "").surname
+            query_names = names_by_norm_last.get(norm_last)
+            if query_names and any(
+                classify_clinician_name(qname, cand_by_field, context="exact") for qname in query_names
+            ):
+                survivors_by_npi[npi_val] = cand_by_field
+                surnames_by_npi[npi_val].add(norm_last)
+    enriched_by_npi = await _enrich_candidates_with_unified_locations(driver, schema, survivors_by_npi, cancel_check)
+    for npi_val, enriched_by_field in enriched_by_npi.items():
+        for norm_last in surnames_by_npi[npi_val]:
+            index_by_kind["cands_by_name_last"][norm_last].append(enriched_by_field)
+
+
+def _index_zip_batch_candidates(
+    fetched,
+    surnames_by_zip,
+    tokens_by_zip,
+    npi_cache_by_id,
+    index_by_kind,
+) -> None:
+    seen_zip_keys: set[tuple[str, str, str]] = {
+        (zip5, surname, cand["npi"])
+        for (zip5, surname), cands in index_by_kind["cands_by_zip_last"].items()
+        for cand in cands
+    }
     for rec in fetched:
         zip5 = rec["zip5"]
         cand = npi_cache_by_id.get(rec["npi"])
         if not zip5 or cand is None:
             continue
         wanted_surnames = surnames_by_zip[zip5]
-        enriched_by_field = {**cand, "phones": rec["phones"] or ()}
+        wanted_tokens = tokens_by_zip.get(zip5, set())
+        enriched_by_field = {**cand, "phones": tuple(rec["phones"] or ())}
         for surname_field in ("provider_last_name", "provider_other_last_name"):
             raw_last = cand.get(surname_field)
             if not raw_last:
                 continue
             norm_last = prepare_clinician_name(raw_last, "").surname
-            if norm_last in wanted_surnames:
+            key = (zip5, norm_last, cand["npi"])
+            if norm_last in wanted_surnames and key not in seen_zip_keys:
+                seen_zip_keys.add(key)
                 index_by_kind["cands_by_zip_last"][(zip5, norm_last)].append(enriched_by_field)
+        if wanted_tokens:
+            cand_toks: set[str] = set()
+            for last_col, mid_col in (
+                ("provider_last_name", "provider_middle_name"),
+                ("provider_other_last_name", "provider_other_middle_name"),
+            ):
+                cand_toks.update(meaningful_surname_tokens(clean_surname_tokens(cand.get(last_col))))
+                cand_toks.update(tok for tok in clean_name_tokens(cand.get(mid_col)) if len(tok) >= 3)
+            for tok in cand_toks & wanted_tokens:
+                index_by_kind["cands_by_zip_tok"][(zip5, tok)].append(enriched_by_field)
 
 
 async def _query_zip_candidates(
@@ -467,11 +716,13 @@ async def _query_zip_candidates(
     cancel_check,
 ) -> None:
     surnames_by_zip: dict[str, set[str]] = defaultdict(set)
+    tokens_by_zip: dict[str, set[str]] = defaultdict(set)
     for office_id, _pid, _st, clinician_by_field in unmatched_entries:
         zip5 = re.sub(r"\D", "", _trimmed_field(offices_by_id[office_id], "Zip"))[:5]
         name = prepare_medical_clinician_name(clinician_by_field)
         if zip5 and name.surname:
             surnames_by_zip[zip5].add(name.surname)
+            tokens_by_zip[zip5].update(compound_lookup_tokens(name.surname_tokens, name.given_tokens))
     if not surnames_by_zip:
         return
     unified_rel = storage_relation(schema, "entity_address_unified")
@@ -488,7 +739,7 @@ async def _query_zip_candidates(
         fetched = await driver.fetch(zip_sql, list(zip_batch))
         batch_npis = sorted({int(rec["npi"]) for rec in fetched if rec["npi"]})
         await _fetch_active_type1_npis(driver, schema, batch_npis, npi_cache_by_id, cancel_check)
-        _index_zip_batch_candidates(fetched, surnames_by_zip, npi_cache_by_id, index_by_kind)
+        _index_zip_batch_candidates(fetched, surnames_by_zip, tokens_by_zip, npi_cache_by_id, index_by_kind)
 
 
 async def load_reference_index_from_db(
@@ -520,5 +771,9 @@ async def load_reference_index_from_db(
         )
         await _query_zip_candidates(
             driver, schema, offices_by_id, unmatched_entries, index_by_kind, npi_cache_by_id, cancel_check
+        )
+        after_zip_entries = _filter_unmatched_after_zip(offices_by_id, unmatched_entries, index_by_kind)
+        await _query_name_fallback_candidates(
+            driver, schema, after_zip_entries, index_by_kind, npi_cache_by_id, cancel_check
         )
     return index_by_kind
