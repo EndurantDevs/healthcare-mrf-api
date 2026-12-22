@@ -4,11 +4,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
+import pytest
+
 from api.provider_profile_states import NEW_JERSEY_SOURCE_KEY, _state_projection
-from process.http_profile_acquisition import build_http_license_cohort, build_response_envelope
+from process.http_profile_acquisition import (
+    _TransientHttpProfileError,
+    build_http_license_cohort,
+    build_response_envelope,
+)
 from process.massachusetts_profile import _hash
 from process.new_jersey_profile_parser import parse_nj_profile_html, parse_nj_search_results
 from process.new_jersey_profile_rows import (
@@ -16,9 +22,12 @@ from process.new_jersey_profile_rows import (
     COVERAGE_SCOPE,
     DISPATCH_URL,
     NEW_JERSEY_ACQUISITION_CONFIG,
+    PORTAL_URL,
     SCHEMA_VERSION,
     SOURCE_KEY,
+    _search_queries_for_root,
     bind_new_jersey_provider,
+    make_nj_profile_fetcher,
     normalize_nj_physician_license,
 )
 from process.new_jersey_profile_store import CATEGORIES
@@ -241,3 +250,174 @@ def test_bind_new_jersey_provider_holds_npi_mismatch_and_suppresses_suspended() 
     )
     assert rec_susp["matched_npi"] == 1234567893
     assert all(fact["category"] == "regulatory_actions" and fact["public_default"] is False for fact in facts_susp)
+
+
+class _FakeStreamBody:
+    def __init__(self, raw_bytes: bytes) -> None:
+        self._raw_bytes = raw_bytes
+
+    async def iter_chunked(self, _chunk_size: int) -> AsyncIterator[bytes]:
+        if self._raw_bytes:
+            yield self._raw_bytes
+
+
+class _FakeNjResponse:
+    def __init__(self, status: int, body: bytes, *, url: str = DISPATCH_URL) -> None:
+        self.status = status
+        self.url = url
+        self.headers = {"Content-Type": "text/html; charset=utf-8"}
+        self.content = _FakeStreamBody(body)
+
+    async def __aenter__(self) -> _FakeNjResponse:
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        return None
+
+
+class _FakeNjSession:
+    def __init__(self, get_responses: list[_FakeNjResponse], post_responses: list[_FakeNjResponse]) -> None:
+        self._get_responses = list(get_responses)
+        self._post_responses = list(post_responses)
+        self.posted_forms: list[dict[str, str]] = []
+
+    def get(self, _url: str) -> _FakeNjResponse:
+        return self._get_responses.pop(0)
+
+    def post(self, _url: str, *, data: Mapping[str, str]) -> _FakeNjResponse:
+        self.posted_forms.append(dict(data))
+        return self._post_responses.pop(0)
+
+
+_SYNTHETIC_NJ_JDBC_500 = (
+    b"<html><body><h1>HTTP Status 500</h1>"
+    b"<pre>ActionException: DisplayPhysicianResultsAction: "
+    b"PhysicianRepository.retrievePhysicainSearchResults: Result set after last row</pre>"
+    b"</body></html>"
+)
+
+
+def test_nj_search_query_suffixes() -> None:
+    """Emit suffix-stripped fallback search pairs while keeping total queries bounded to 4."""
+    root_by_field = {
+        "license_number": "25MA99900001",
+        "candidates": [
+            {"first_name": "TEST", "last_name": "DOE, JR."},
+            {"first_name": "TEST", "last_name": "DOE III"},
+            {"first_name": "ALEX", "last_name": "EXAMPLE, M.D."},
+            {"first_name": "SAM", "last_name": "SAMPLE, DO"},
+        ],
+    }
+    queries = _search_queries_for_root(root_by_field)
+    assert queries == [
+        ("TEST", "DOE, JR."),
+        ("TEST", "DOE III"),
+        ("ALEX", "EXAMPLE, M.D."),
+        ("SAM", "SAMPLE, DO"),
+    ]
+
+    single_root_by_field = {
+        "license_number": "25MA99900001",
+        "candidates": [{"first_name": "TEST", "last_name": "DOE, JR."}],
+    }
+    assert _search_queries_for_root(single_root_by_field) == [("TEST", "DOE, JR."), ("TEST", "DOE")]
+
+    multi_suffix_root_by_field = {
+        "license_number": "25MA99900001",
+        "candidates": [{"first_name": "TEST", "last_name": "DOE, SR., MD"}],
+    }
+    assert _search_queries_for_root(multi_suffix_root_by_field) == [("TEST", "DOE, SR., MD"), ("TEST", "DOE")]
+
+    exact_after_suffix_by_field = {
+        "license_number": "25MA99900001",
+        "candidates": [
+            {"first_name": "TEST", "last_name": "DOE JR"},
+            {"first_name": "TEST", "last_name": "DOE"},
+            {"first_name": "TEST", "last_name": "SMITH"},
+            {"first_name": "TEST", "last_name": "JONES"},
+            {"first_name": "TEST", "last_name": "BROWN"},
+        ],
+    }
+    assert _search_queries_for_root(exact_after_suffix_by_field) == [
+        ("TEST", "DOE JR"),
+        ("TEST", "DOE"),
+        ("TEST", "SMITH"),
+        ("TEST", "JONES"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_nj_jdbc_500_fallback() -> None:
+    """Treat NJHCP's deterministic JDBC row-join 500 as unretrievable and fall back to suffix-stripped query."""
+    fetcher: Any = make_nj_profile_fetcher()
+    root_by_field = {
+        "license_number": "25MA99900001",
+        "candidates": [{"first_name": "TEST", "last_name": "DOE, JR."}],
+    }
+
+    # Case 1: All search queries hit deterministic JDBC 500 -> clean not_found envelope with diagnostic comment
+    all_jdbc_session = _FakeNjSession(
+        [_FakeNjResponse(200, b"<html>welcome</html>", url=PORTAL_URL)],
+        [_FakeNjResponse(500, _SYNTHETIC_NJ_JDBC_500), _FakeNjResponse(500, _SYNTHETIC_NJ_JDBC_500)],
+    )
+    envelope = await fetcher(all_jdbc_session, root_by_field)
+    assert envelope["status"] == 200
+    assert "<!-- nj_profile_not_found -->" in envelope["body_text"]
+    assert "<!-- nj_profile_portal_row_error:result_set_after_last_row -->" in envelope["body_text"]
+    assert parse_nj_profile_html(envelope["body_text"])["found"] is False
+
+    # Case 2: First query hits JDBC 500, suffix-stripped fallback succeeds and fetches detail page
+    fallback_search_html = (
+        '<table><tbody><tr><td><a href="javascript:document.frmMain.PhysicianID.value=99900001;">DOE, TEST</a></td>'
+        "<td>25MA99900001</td></tr></tbody></table>"
+    ).encode("utf-8")
+    detail_html = _SYNTHETIC_NJ_PROFILE_HTML.replace("25MA09900100", "25MA99900001").encode("utf-8")
+    fallback_session = _FakeNjSession(
+        [_FakeNjResponse(200, b"<html>welcome</html>", url=PORTAL_URL)],
+        [
+            _FakeNjResponse(500, _SYNTHETIC_NJ_JDBC_500),
+            _FakeNjResponse(200, fallback_search_html),
+            _FakeNjResponse(200, detail_html),
+        ],
+    )
+    recovered = await fetcher(fallback_session, root_by_field)
+    assert fallback_session.posted_forms[0]["lname"] == "DOE, JR."
+    assert fallback_session.posted_forms[1]["lname"] == "DOE"
+    assert fallback_session.posted_forms[2]["PhysicianID"] == "99900001"
+    assert parse_nj_profile_html(recovered["body_text"])["found"] is True
+
+
+@pytest.mark.asyncio
+async def test_nj_other_500_transient() -> None:
+    """Keep generic search HTTP 500s and detail-page HTTP 500s transient for normal retry backoff."""
+    fetcher: Any = make_nj_profile_fetcher()
+    root_by_field = {
+        "license_number": "25MA99900001",
+        "candidates": [{"first_name": "TEST", "last_name": "DOE"}],
+    }
+
+    generic_500_session = _FakeNjSession(
+        [_FakeNjResponse(200, b"<html>welcome</html>", url=PORTAL_URL)],
+        [_FakeNjResponse(500, b"<html><body>Database connection pool exhausted</body></html>")],
+    )
+    with pytest.raises(_TransientHttpProfileError, match="new_jersey_profile_http_500"):
+        await fetcher(generic_500_session, root_by_field)
+
+    search_hit_html = (
+        '<table><tbody><tr><td><a href="javascript:document.frmMain.PhysicianID.value=99900001;">DOE, TEST</a></td>'
+        "<td>25MA99900001</td></tr></tbody></table>"
+    ).encode("utf-8")
+    detail_500_session = _FakeNjSession(
+        [_FakeNjResponse(200, b"<html>welcome</html>", url=PORTAL_URL)],
+        [_FakeNjResponse(200, search_hit_html), _FakeNjResponse(500, _SYNTHETIC_NJ_JDBC_500)],
+    )
+    with pytest.raises(_TransientHttpProfileError, match="new_jersey_profile_http_500"):
+        await fetcher(detail_500_session, root_by_field)
+
+    oversized_500_body = b"x" * (NEW_JERSEY_ACQUISITION_CONFIG.max_response_bytes + 1)
+    oversized_500_session = _FakeNjSession(
+        [_FakeNjResponse(200, b"<html>welcome</html>", url=PORTAL_URL)],
+        [_FakeNjResponse(500, oversized_500_body)],
+    )
+    with pytest.raises(_TransientHttpProfileError, match="new_jersey_profile_http_500"):
+        await fetcher(oversized_500_session, root_by_field)
