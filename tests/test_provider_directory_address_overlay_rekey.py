@@ -595,3 +595,27 @@ async def test_swap_recovery_handles_cancellation_post_commit_error_and_drop_war
     assert report["verified"] is True
     assert "drop_lock_timeout" in report["rollback_cleanup_warning"]
     assert report["retained_rollback_relation"].startswith("pd_addr_overlay_rb_")
+
+
+def test_verify_sql_avoids_post_unnest_array_and_linear_sample_any():
+    """Expanded verify SQL scalarizes member metadata before unnest, and rollback sampling uses IN semijoin."""
+    overlay_verify = overlay_rekey.overlay_verify
+    table_ref = '"mrf"."provider_directory_address_overlay"'
+    for sql in (
+        overlay_verify._combined_expanded_verify_sql(table_ref),
+        overlay_verify._fast_structural_checks_sql(table_ref),
+    ):
+        select_clause, from_clause = sql.split(" FROM ", 1)
+        assert "member_record_ids" not in select_clause
+        assert "array_ndims(" not in select_clause
+        assert "array_lower(" not in select_clause
+        assert "cardinality(" not in select_clause
+        meta_pos = from_clause.index("has_members, card, shape_ok, first_member")
+        unnest_pos = from_clause.index("WITH ORDINALITY AS u(m, next_m, ord)")
+        assert meta_pos < unnest_pos
+
+    rollback_cte = overlay_verify._rollback_sample_cte_sql(
+        '"mrf"."pd_addr_overlay_rb_test"', rollback_has_existing_members=True
+    )
+    assert "rb_member.member_record_id IN (SELECT member_record_id FROM live_expanded)" in rollback_cte
+    assert "rb_member.member_record_id = ANY(ARRAY(" not in rollback_cte

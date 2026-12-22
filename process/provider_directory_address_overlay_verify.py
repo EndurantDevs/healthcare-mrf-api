@@ -214,17 +214,37 @@ def _seeded_content_row_json_sql(alias: str) -> str:
     return f"jsonb_build_array({', '.join(fields)})::text"
 
 
-def _seeded_row_hash_lateral_sql(alias: str) -> str:
+def _member_meta_array_exprs_sql(alias: str) -> tuple[str, ...]:
+    member_col = f"{alias}.{OVERLAY_MEMBER_COLUMN}"
+    shape_ok = f"COALESCE({member_col} IS NOT NULL AND array_ndims({member_col}) = 1 AND array_lower({member_col}, 1) = 1, FALSE)"
+    return (
+        f"ARRAY[{member_col} IS NOT NULL]",
+        f"ARRAY[cardinality({member_col})]",
+        f"ARRAY[{shape_ok}]",
+        f"ARRAY[{member_col}[1]]",
+    )
+
+
+def _member_meta_lateral_sql(alias: str, *, meta_alias: str = "am") -> str:
+    """Evaluate per-row member array metadata once before unnesting to prevent O(K^2) TOAST detoasting."""
+    meta_arrays = ", ".join(_member_meta_array_exprs_sql(alias))
+    return f"CROSS JOIN LATERAL unnest({meta_arrays}) AS {meta_alias}(has_members, card, shape_ok, first_member)"
+
+
+def _seeded_row_hash_lateral_sql(alias: str, *, include_member_meta: bool = False) -> str:
     id_json = _seeded_identity_row_json_sql(alias)
     content_json = _seeded_content_row_json_sql(alias)
-    return (
-        "CROSS JOIN LATERAL unnest("
-        f"ARRAY[hashtextextended({id_json}, 0)], "
-        f"ARRAY[hashtextextended({id_json}, 1)], "
-        f"ARRAY[hashtextextended({content_json}, 0)], "
-        f"ARRAY[hashtextextended({content_json}, 1)]"
-        ") AS rc(id0, id1, c0, c1)"
-    )
+    array_exprs = [
+        f"ARRAY[hashtextextended({id_json}, 0)]",
+        f"ARRAY[hashtextextended({id_json}, 1)]",
+        f"ARRAY[hashtextextended({content_json}, 0)]",
+        f"ARRAY[hashtextextended({content_json}, 1)]",
+    ]
+    col_names = ["id0", "id1", "c0", "c1"]
+    if include_member_meta:
+        array_exprs.extend(_member_meta_array_exprs_sql(alias))
+        col_names.extend(("has_members", "card", "shape_ok", "first_member"))
+    return f"CROSS JOIN LATERAL unnest({', '.join(array_exprs)}) AS rc({', '.join(col_names)})"
 
 
 def _seeded_digest_select_columns(member_id_expr: str) -> str:
@@ -280,42 +300,42 @@ def _singleton_baseline_sql(table_ref: str) -> str:
     )
 
 
-def _fast_structural_exprs_sql(alias: str) -> tuple[str, str]:
-    member_col = f"{alias}.{OVERLAY_MEMBER_COLUMN}"
-    shape_ok = f"array_ndims({member_col}) = 1 AND array_lower({member_col}, 1) = 1"
+def _fast_structural_exprs_sql(alias: str, *, meta_alias: str) -> tuple[str, str]:
     row_exprs = (
-        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {member_col} IS NOT NULL AND cardinality({member_col}) < 2)::bigint, "
-        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {member_col} IS NOT NULL AND ({shape_ok}) IS NOT TRUE)::bigint, "
-        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {member_col} IS NOT NULL AND {alias}.source_record_id IS DISTINCT FROM {member_col}[1])::bigint, "
-        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {member_col} IS NOT NULL AND NULLIF(split_part({alias}.source_record_id, ':', 4), '') IS DISTINCT FROM {alias}.resource_id)::bigint"
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND {meta_alias}.card < 2)::bigint, "
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND {meta_alias}.shape_ok IS NOT TRUE)::bigint, "
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND {alias}.source_record_id IS DISTINCT FROM {meta_alias}.first_member)::bigint, "
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND NULLIF(split_part({alias}.source_record_id, ':', 4), '') IS DISTINCT FROM {alias}.resource_id)::bigint"
     )
     elem_exprs = (
-        f"COUNT(*) FILTER (WHERE {member_col} IS NOT NULL AND u.m IS NULL)::bigint, "
-        f"COUNT(*) FILTER (WHERE {member_col} IS NOT NULL AND {shape_ok} AND u.ord < cardinality({member_col}) AND (u.m IS NULL OR u.next_m IS NULL OR u.m >= u.next_m))::bigint, "
-        f"COUNT(*) FILTER (WHERE {member_col} IS NOT NULL AND NULLIF(split_part(u.m, ':', 4), '') IS NULL)::bigint"
+        f"COUNT(*) FILTER (WHERE {meta_alias}.has_members AND u.m IS NULL)::bigint, "
+        f"COUNT(*) FILTER (WHERE {meta_alias}.has_members AND {meta_alias}.shape_ok AND u.ord < {meta_alias}.card AND (u.m IS NULL OR u.next_m IS NULL OR u.m >= u.next_m))::bigint, "
+        f"COUNT(*) FILTER (WHERE {meta_alias}.has_members AND NULLIF(split_part(u.m, ':', 4), '') IS NULL)::bigint"
     )
     return row_exprs, elem_exprs
 
 
-def _member_pair_unnest_sql(alias: str) -> str:
+def _member_pair_unnest_sql(alias: str, *, meta_alias: str) -> str:
     member_col = f"{alias}.{OVERLAY_MEMBER_COLUMN}"
-    shape_ok = f"{member_col} IS NOT NULL AND array_ndims({member_col}) = 1 AND array_lower({member_col}, 1) = 1"
-    second_arg = f"CASE WHEN {shape_ok} THEN {member_col}[2:] ELSE ARRAY[]::varchar[] END"
-    return f"CROSS JOIN LATERAL unnest({member_array_sql(alias)}, {second_arg}) WITH ORDINALITY AS u(m, next_m, ord)"
+    first_arg = (
+        f"CASE WHEN COALESCE({meta_alias}.card, 0) > 0 THEN {member_col} ELSE ARRAY[{alias}.source_record_id] END"
+    )
+    second_arg = f"CASE WHEN {meta_alias}.shape_ok THEN {member_col}[2:] ELSE ARRAY[]::varchar[] END"
+    return f"CROSS JOIN LATERAL unnest({first_arg}, {second_arg}) WITH ORDINALITY AS u(m, next_m, ord)"
 
 
 def _combined_expanded_verify_sql(table_ref: str) -> str:
     """Single parallel scan computing summary, hardened structural checks, and seeded digests."""
-    row_struct, elem_struct = _fast_structural_exprs_sql("overlay")
-    rc_lateral = _seeded_row_hash_lateral_sql("overlay")
-    pair_unnest = _member_pair_unnest_sql("overlay")
+    row_struct, elem_struct = _fast_structural_exprs_sql("overlay", meta_alias="rc")
+    rc_lateral = _seeded_row_hash_lateral_sql("overlay", include_member_meta=True)
+    pair_unnest = _member_pair_unnest_sql("overlay", meta_alias="rc")
     digests = _seeded_digest_select_columns("u.m")
     return (
         "SELECT "
         "COUNT(*) FILTER (WHERE u.ord = 1)::bigint, "
-        f"COUNT(*) FILTER (WHERE u.ord = 1 AND overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL)::bigint, "
+        "COUNT(*) FILTER (WHERE u.ord = 1 AND rc.has_members)::bigint, "
         "COUNT(*)::bigint, "
-        f"COALESCE(BOOL_OR(u.ord = 1 AND overlay.{OVERLAY_MEMBER_COLUMN} IS NOT NULL), FALSE), "
+        "COALESCE(BOOL_OR(u.ord = 1 AND rc.has_members), FALSE), "
         "COUNT(*) FILTER (WHERE u.ord = 1 AND overlay.address_key IS NULL)::bigint, "
         f"{row_struct}, "
         f"{elem_struct}, "
@@ -329,9 +349,10 @@ def _combined_expanded_verify_sql(table_ref: str) -> str:
 
 def _fast_structural_checks_sql(table_ref: str) -> str:
     """Parallel single-scan structural check falling back to exact checks only on anomaly."""
-    row_struct, elem_struct = _fast_structural_exprs_sql("overlay")
-    pair_unnest = _member_pair_unnest_sql("overlay")
-    return f"SELECT {row_struct}, {elem_struct} FROM {table_ref} AS overlay {pair_unnest};"
+    row_struct, elem_struct = _fast_structural_exprs_sql("overlay", meta_alias="am")
+    meta_lateral = _member_meta_lateral_sql("overlay", meta_alias="am")
+    pair_unnest = _member_pair_unnest_sql("overlay", meta_alias="am")
+    return f"SELECT {row_struct}, {elem_struct} FROM {table_ref} AS overlay {meta_lateral} {pair_unnest};"
 
 
 def _legacy_expanded_baseline_sql(table_ref: str) -> str:
@@ -888,7 +909,7 @@ def _rollback_sample_cte_sql(rollback_ref: str, *, rollback_has_existing_members
               FROM {rollback_ref} AS rb
              CROSS JOIN LATERAL unnest({member_array_sql("rb")}) AS rb_member(member_record_id)
              WHERE rb.npi = ANY(ARRAY(SELECT DISTINCT npi FROM live_expanded))
-               AND rb_member.member_record_id = ANY(ARRAY(SELECT member_record_id FROM live_expanded))
+               AND rb_member.member_record_id IN (SELECT member_record_id FROM live_expanded)
         """
     return f"""
         SELECT
