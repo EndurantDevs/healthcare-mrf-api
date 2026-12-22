@@ -702,6 +702,35 @@ async def resolve_retained_registry_source_recipes(connection, pinned_manifest, 
         raise RegistrySourceRecipeError("registry_source_recipes_unavailable") from error
 
 
+def typed_fhir_recipe_source_ids(recipe) -> set[str]:
+    """Return a retained typed FHIR recipe's primary source_id and validated source_aliases."""
+    source_ids = {recipe.binding_coordinates.source_id}
+    aliases = recipe.source_pin.catalog_descriptor.get("source_aliases")
+    if aliases is not None:
+        if (
+            type(aliases) not in {list, tuple}
+            or not aliases
+            or any(type(alias) is not str or not alias for alias in aliases)
+        ):
+            raise ValueError("invalid_typed_fhir_source_aliases")
+        source_ids.update(aliases)
+    return source_ids
+
+
+def _typed_fhir_row_source_ids(fhir_row) -> set[str]:
+    source_id = fhir_row["source_id"]
+    if type(source_id) is not str or not source_id:
+        raise ValueError("invalid_typed_fhir_source_id")
+    source_ids = {source_id}
+    raw_aliases = fhir_row["source_aliases_json"] if "source_aliases_json" in fhir_row else None
+    if raw_aliases is not None:
+        aliases = json.loads(raw_aliases) if type(raw_aliases) is str else raw_aliases
+        if type(aliases) is not list or not aliases or any(type(alias) is not str or not alias for alias in aliases):
+            raise ValueError("invalid_typed_fhir_source_aliases")
+        source_ids.update(aliases)
+    return source_ids
+
+
 async def resolve_retained_fhir_profile_sources(connection, pinned_manifest, *, control_schema=None, api_read=False):
     """Read only retained FHIR profile recipes and typed FHIR source IDs for a pinned generation."""
     try:
@@ -719,22 +748,29 @@ async def resolve_retained_fhir_profile_sources(connection, pinned_manifest, *, 
             recipes = verify_registry_source_recipes(candidate_by_field)
             fhir_recipes = [recipe for recipe in recipes if type(recipe.source_pin) is PinnedFHIRMembershipSource]
             typed_ids = {
-                recipe.binding_coordinates.source_id
+                source_id
                 for recipe in recipes
                 if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource
+                for source_id in typed_fhir_recipe_source_ids(recipe)
             }
             return fhir_recipes, typed_ids
         _check_published_inventory_candidate(candidate_by_field, current)
         relation = _identifier(current.schema_name) + "." + INVENTORY_TABLE
         fhir_rows = await connection.fetch(
             f"""SELECT ordinal,source_id,fhir_scope_key,
+              CASE WHEN fhir_scope_key='source_generation'
+                THEN (recipe_json::jsonb->'source_pin'->'catalog_descriptor'->'source_aliases')::text
+              END AS source_aliases_json,
               CASE WHEN fhir_scope_key<>'source_generation' THEN recipe_json END AS recipe_json,
               CASE WHEN fhir_scope_key<>'source_generation' THEN contribution_json END AS contribution_json,
               CASE WHEN fhir_scope_key<>'source_generation' THEN office_derivation_json END AS office_derivation_json
             FROM ONLY {relation} WHERE source_system='fhir' ORDER BY ordinal"""
         )
         typed_ids = {
-            fhir_row["source_id"] for fhir_row in fhir_rows if fhir_row["fhir_scope_key"] == "source_generation"
+            source_id
+            for fhir_row in fhir_rows
+            if fhir_row["fhir_scope_key"] == "source_generation"
+            for source_id in _typed_fhir_row_source_ids(fhir_row)
         }
         raw_entries = tuple(
             SourceInventoryEntry(
