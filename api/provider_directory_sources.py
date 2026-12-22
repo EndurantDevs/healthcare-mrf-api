@@ -48,6 +48,7 @@ from process import truassure_dental_directory_integration as truassure_dental_d
 from process import uha_directory_integration as uha_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
+from process import valenz_health_directory_integration as valenz_health_directory
 from process import vba_vision_directory_integration as vba_vision_directory
 from process import vision_care_direct_directory_integration as vision_care_direct_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
@@ -418,6 +419,14 @@ _LOCATOR_SOURCE_SPECS = (
         "Henry Ford Health",
         "Health system directory of clinicians and their offices. It states no insurance network membership. "
         "The pages print no NPI, so clinicians are matched to NPPES by name and office.",
+    ),
+    (
+        valenz_health_directory,
+        "valenz-health",
+        "Valenz Health",
+        "National provider and facility directory covering all active public Valenz Health networks "
+        "(Valenz Access Directory and Valenz Friendly). Responses omit NPI, so clinicians are matched "
+        "to NPPES by name and office.",
     ),
 )
 

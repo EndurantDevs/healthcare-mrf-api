@@ -38,6 +38,7 @@ from process import truassure_dental_directory_capture as truassure_dental
 from process import uha_directory_capture as uha
 from process import united_concordia_dental_directory_capture as united_concordia_dental
 from process import unum_vision_directory_capture as unum_vision
+from process import valenz_health_directory_capture as valenz_health
 from process import vba_vision_directory_capture as vba_vision
 from process import vision_care_direct_directory_capture as vision_care_direct
 from process import willamette_dental_directory_capture as willamette_dental
@@ -92,6 +93,7 @@ def retry_locator(checkpoint):
         ohio_ppo_connect,
         trinity_health_michigan,
         henry_ford,
+        valenz_health,
         *ROSTER_ADAPTERS,
     ):
         if (
