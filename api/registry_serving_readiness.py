@@ -33,36 +33,35 @@ class RegistryServingReadinessError(RuntimeError):
 
 
 async def _verify_reader_table_privileges(driver, schema: str) -> None:
-    """Fail closed if any present required serving table lacks SELECT for the active reader role."""
+    """Fail closed if any required serving table is absent or lacks SELECT for the active reader role."""
     for table_name in _READER_PRIVILEGE_TABLES:
         qualified = f"{_identifier(schema)}.{_identifier(table_name)}"
         row = await driver.fetchrow(
             "SELECT to_regclass($1) IS NOT NULL AS present, "
             "CASE WHEN to_regclass($1) IS NOT NULL "
             "THEN pg_catalog.has_table_privilege(current_user, to_regclass($1), 'SELECT') "
-            "ELSE true END AS readable",
+            "ELSE false END AS readable",
             qualified,
         )
-        if row is None or (row["present"] and not row["readable"]):
+        if row is None or not row["present"]:
+            raise RegistryServingReadinessError("network_catalog_unavailable")
+        if not row["readable"]:
             raise RegistryServingReadinessError("reader_privilege_missing")
 
 
 async def _verify_profile_source_coherence(driver, schema: str, manifest) -> None:
     """Verify every published profile source_vector_json entry is retained by the pinned manifest."""
-    try:
-        _fhir_recipes, retained_source_ids = await _profile_fhir_recipes(driver, manifest)
-    except _RetainedProfileUnavailable:
-        return
     table_ref = f"{_identifier(schema)}.provider_directory_profile_serving_generation"
-    exists = await driver.fetchval("SELECT to_regclass($1) IS NOT NULL", table_ref)
-    if not exists:
-        return
     row = await driver.fetchrow(f"SELECT source_vector_json FROM {table_ref} WHERE singleton_key = 'global'")
     if row is None or row["source_vector_json"] is None:
         return
     source_vector = row["source_vector_json"]
     if type(source_vector) is not list:
         raise RegistryServingReadinessError("profile_source_unretained")
+    try:
+        _fhir_recipes, retained_source_ids = await _profile_fhir_recipes(driver, manifest)
+    except _RetainedProfileUnavailable as error:
+        raise RegistryServingReadinessError("profile_source_unretained") from error
     for descriptor in source_vector:
         if (
             type(descriptor) is not dict

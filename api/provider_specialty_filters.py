@@ -73,6 +73,7 @@ class SpecialtyResolutionCache:
         self.refresh_success_count: int = 0
         self.refresh_failure_count: int = 0
         self.privilege_denied_count: int = 0
+        self._last_load_privilege_denied: bool = False
         self._rebuild_from_static()
 
     def _rebuild_from_static(
@@ -129,6 +130,7 @@ class SpecialtyResolutionCache:
         async with self._lock:
             if not self.is_stale:
                 return
+            self._last_load_privilege_denied = False
             try:
                 in_transaction_fn = getattr(session, "in_transaction", None)
                 is_in_transaction = bool(in_transaction_fn()) if callable(in_transaction_fn) else False
@@ -155,6 +157,10 @@ class SpecialtyResolutionCache:
                 self._loaded_at = time.monotonic() - self._ttl_seconds + self._RETRY_AFTER_FAILURE_SECONDS
                 return
             self._rebuild_from_static(dynamic_entries)
+            if self._last_load_privilege_denied:
+                self.privilege_denied_count += 1
+                self._loaded_at = time.monotonic() - self._ttl_seconds + self._RETRY_AFTER_FAILURE_SECONDS
+                return
             self.refresh_success_count += 1
             self._loaded_at = time.monotonic()
 
@@ -163,7 +169,14 @@ class SpecialtyResolutionCache:
 
         from api.provider_specialty_cache_entries import load_dynamic_specialty_entries_by_variant
 
-        return await load_dynamic_specialty_entries_by_variant(session, _specialty_key_variants)
+        def _mark_privilege_denied() -> None:
+            self._last_load_privilege_denied = True
+
+        return await load_dynamic_specialty_entries_by_variant(
+            session,
+            _specialty_key_variants,
+            on_synonym_privilege_denied=_mark_privilege_denied,
+        )
 
 
 _SPECIALTY_RESOLUTION_CACHE = SpecialtyResolutionCache()

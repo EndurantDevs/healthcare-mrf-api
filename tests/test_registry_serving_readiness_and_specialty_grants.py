@@ -191,8 +191,83 @@ async def test_specialty_cache_preserves_nucc_on_synonym_42501_and_logs_error(ca
     with caplog.at_level(logging.ERROR):
         await cache.ensure(_DeniedSynonymSession())
     assert cache.lookup("Urology") == ("208800000X",)
-    assert cache.refresh_success_count == 1
+    assert cache.refresh_success_count == 0
+    assert cache.privilege_denied_count == 1
     assert any("specialty_cache_synonym_privilege_denied" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_serving_readiness_fails_when_required_table_absent(monkeypatch):
+    driver = SimpleNamespace(
+        fetchrow=AsyncMock(
+            side_effect=[
+                {"present": True, "readable": True},
+                {"present": True, "readable": True},
+                {"present": False, "readable": False},
+            ]
+        ),
+    )
+
+    @asynccontextmanager
+    async def snapshot(_db, _schema, *, include_detail):
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(readiness, "provider_profile_read_snapshot", snapshot)
+    monkeypatch.setattr(readiness, "_read_driver", AsyncMock(return_value=driver))
+
+    with pytest.raises(readiness.RegistryServingReadinessError) as exc_info:
+        await readiness.check_registry_serving_readiness()
+    assert exc_info.value.code == "network_catalog_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_serving_readiness_fails_when_retained_profile_unavailable(monkeypatch):
+    from api.provider_profile_network_read import _RetainedProfileUnavailable
+
+    driver = SimpleNamespace(
+        fetchrow=AsyncMock(
+            side_effect=[
+                {"present": True, "readable": True},
+                {"present": True, "readable": True},
+                {"present": True, "readable": True},
+                {"present": True, "readable": True},
+                {"present": True, "readable": True},
+                {"source_vector_json": [{"source_id": "pdfhir_generic"}]},
+            ]
+        ),
+    )
+
+    @asynccontextmanager
+    async def snapshot(_db, _schema, *, include_detail):
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(readiness, "provider_profile_read_snapshot", snapshot)
+    monkeypatch.setattr(readiness, "_read_driver", AsyncMock(return_value=driver))
+    monkeypatch.setattr(readiness, "resolve_network_serving_manifest", AsyncMock(return_value=manifest()))
+    monkeypatch.setattr(
+        readiness,
+        "_profile_fhir_recipes",
+        AsyncMock(side_effect=_RetainedProfileUnavailable(503)),
+    )
+
+    with pytest.raises(readiness.RegistryServingReadinessError) as exc_info:
+        await readiness.check_registry_serving_readiness()
+    assert exc_info.value.code == "profile_source_unretained"
+
+
+@pytest.mark.asyncio
+async def test_profile_fhir_recipes_unions_ordinary_and_typed_source_ids(monkeypatch):
+    from api import provider_profile_network_read as ppnr
+
+    ordinary = SimpleNamespace(source_pin=SimpleNamespace(source_id="cms-npd", retained_capture=None))
+    monkeypatch.setattr(
+        ppnr,
+        "resolve_retained_fhir_profile_sources",
+        AsyncMock(return_value=([ordinary], {"pdfhir_typed_a", "pdfhir_typed_b"})),
+    )
+    fhir_recipes, retained_ids = await ppnr._profile_fhir_recipes(SimpleNamespace(), manifest())
+    assert fhir_recipes == [ordinary]
+    assert retained_ids == {"cms-npd", "pdfhir_typed_a", "pdfhir_typed_b"}
 
 
 @pytest.mark.asyncio
