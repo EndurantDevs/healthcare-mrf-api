@@ -27,6 +27,9 @@ from process.vsp_directory_http import strict_json
 
 INPUT_ROOT_ENV = "HLTHPRT_PROVIDER_ROSTER_INPUT_ROOT"
 RELEASES_ENV = "HLTHPRT_PROVIDER_ROSTER_RELEASES_JSON"
+ACCEPTED_RELEASES_TABLE_ENV = "HLTHPRT_PROVIDER_ROSTER_ACCEPTED_RELEASES_TABLE"
+_RATE_FILE_COVERAGE_MODE = "published_rate_file_provider_network_roster"
+_QUALIFIED_TABLE = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
 MANIFEST_NAME = "manifest.json"
 ROSTER_NAME = "roster.csv"
 _MAX_MANIFEST_BYTES = 64 * 1024
@@ -197,9 +200,11 @@ def _is_sha256(value):
     return isinstance(value, str) and _SHA256.fullmatch(value) is not None
 
 
-def _configured_releases(source_id):
+def _configured_releases(source_id, *, required: bool = True):
     """Resolve immutable release authorizations from worker configuration."""
     encoded = os.getenv(RELEASES_ENV, "").encode()
+    if not encoded and not required:
+        return []
     _require(0 < len(encoded) <= _MAX_MANIFEST_BYTES, "release_allowlist_required")
     try:
         releases_by_source = strict_json(encoded)
@@ -217,8 +222,62 @@ def _configured_releases(source_id):
             and len(digests) == len(set(digests)),
             "release_allowlist_invalid",
         )
-    _require(source_id in releases_by_source, "release_allowlist_required")
-    return releases_by_source[source_id]
+    if source_id not in releases_by_source:
+        if not required:
+            return []
+        _require(False, "release_allowlist_required")
+    return list(releases_by_source[source_id])
+
+
+def _configured_accepted_releases_table():
+    raw = os.getenv(ACCEPTED_RELEASES_TABLE_ENV, "").strip()
+    if not raw:
+        return None
+    _require(_QUALIFIED_TABLE.fullmatch(raw) is not None, "release_allowlist_invalid")
+    return raw.split(".", 1)
+
+
+async def _fetch_db_accepted_release_rows(db, source_id, schema_name, table_name):
+    qualified = f"{schema_name}.{table_name}"
+    query = (
+        f'SELECT manifest_sha256 FROM "{schema_name}"."{table_name}" '
+        "WHERE source_id = $1 AND status IN ('accepted', 'superseded') "
+        "ORDER BY CASE WHEN status = 'accepted' THEN 0 ELSE 1 END, accepted_at DESC, release_id DESC"
+    )
+    fetch = getattr(db, "fetch", None)
+    if fetch is not None:
+        return await fetch(query, source_id)
+    if source_policy._FACTORY.get() is None and source_policy._PUBLISHER.get() is None:
+        return []
+    from process.provider_directory_projection_stage import _copy_driver
+
+    async with source_policy.source_readonly_transaction(db, isolation="read committed") as session:
+        driver = await _copy_driver(session)
+        if not await driver.fetchval("SELECT to_regclass($1) IS NOT NULL", qualified):
+            return []
+        return await driver.fetch(query, source_id)
+
+
+async def _db_accepted_releases(db, adapter):
+    """Load DB-backed accepted manifest digests for automated rate-file rosters when configured."""
+    if adapter.COVERAGE_MODE != _RATE_FILE_COVERAGE_MODE:
+        return []
+    table_parts = _configured_accepted_releases_table()
+    if table_parts is None:
+        return []
+    schema_name, table_name = table_parts
+    rows = await _fetch_db_accepted_release_rows(db, adapter.SOURCE_ID, schema_name, table_name)
+    digests = [str(row["manifest_sha256"]) for row in rows]
+    _require(all(_is_sha256(digest) for digest in digests), "release_allowlist_invalid")
+    return list(dict.fromkeys(digests))
+
+
+async def _authorized_releases(adapter, db):
+    db_digests = await _db_accepted_releases(db, adapter)
+    env_digests = _configured_releases(adapter.SOURCE_ID, required=not db_digests)
+    combined_digests = list(dict.fromkeys([*db_digests, *env_digests]))
+    _require(bool(combined_digests), "release_allowlist_required")
+    return combined_digests
 
 
 def _read_authorized_manifest(path, allowed_digests):
@@ -296,8 +355,8 @@ async def _retain_first_capture(incoming, retained, source_id, allowed_digests, 
     return manifest, digest
 
 
-async def _load_capture(adapter, retained, retry, cancel_check):
-    allowed_digests = _configured_releases(adapter.SOURCE_ID)
+async def _load_capture(adapter, retained, retry, cancel_check, *, db=None):
+    allowed_digests = await _authorized_releases(adapter, db)
     if not retained.exists():
         _require(not retry, "retained_capture_required")
         incoming = _configured_root(INPUT_ROOT_ENV) / adapter.SOURCE_ID
@@ -436,7 +495,9 @@ async def _import_group(adapter, directory, source_record, run_id, persist, prog
     lock = PTG2ArtifactStore(root).named_lock(adapter.SOURCE_ID, retained.name)
     _require(lock.try_acquire(blocking=False) is not None, "capture_active")
     try:
-        manifest, digest = await _load_capture(adapter, retained, bool(checkpoint.retry_of_run_id), cancel_check)
+        manifest, digest = await _load_capture(
+            adapter, retained, bool(checkpoint.retry_of_run_id), cancel_check, db=directory.db
+        )
         await progress_callback({"expected_rows": manifest["row_count"], "network_count": len(manifest["networks"])})
         written = await _write_capture(
             adapter, directory, source_record, run_id, persist, cancel_check, retained, manifest

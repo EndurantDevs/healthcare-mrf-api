@@ -2,6 +2,7 @@
 """Read network members from a Transparency in Coverage in-network rate file."""
 
 import argparse
+import fnmatch
 import gzip
 import json
 import sys
@@ -22,15 +23,29 @@ _IDENTITY_FIELDS = {
 }
 
 
-def _iter_items(path, archive, prefix):
-    """Stream the items at one prefix from a gzip file or from the only top-level JSON member of a zip."""
+def list_zip_rate_members(path: Path) -> tuple[str, ...]:
+    """Return sorted top-level JSON member names inside a zip archive."""
+    with ZipFile(path) as archive:
+        return tuple(sorted(name for name in archive.namelist() if "/" not in name and name.endswith(".json")))
+
+
+def _select_zip_member(archive: ZipFile, zip_member: str | None) -> str:
+    members = sorted(name for name in archive.namelist() if "/" not in name and name.endswith(".json"))
+    if zip_member is not None:
+        members = [name for name in members if name == zip_member or fnmatch.fnmatchcase(name, zip_member)]
+    if len(members) != 1:
+        raise ValueError("tic_roster_rate_file_ambiguous")
+    return members[0]
+
+
+def _iter_items(path, archive, prefix, *, zip_member: str | None = None):
+    """Stream the items at one prefix from a gzip file or one selected top-level JSON member of a zip."""
     if archive is None:
+        if zip_member is not None:
+            raise ValueError("tic_roster_rate_file_ambiguous")
         stream = gzip.open(path)
     else:
-        members = [name for name in archive.namelist() if "/" not in name and name.endswith(".json")]
-        if len(members) != 1:
-            raise ValueError("tic_roster_rate_file_ambiguous")
-        stream = archive.open(members[0])
+        stream = archive.open(_select_zip_member(archive, zip_member))
     with stream:
         yield from ijson.items(stream, prefix, buf_size=_READ_BYTES, use_float=True)
 
@@ -47,8 +62,36 @@ def _provider_groups(reference, archive):
     return strict_json(content)["provider_groups"]
 
 
+def _validate_undefined_groups(
+    undefined_count: int,
+    rated_count: int,
+    *,
+    undefined_groups: int,
+    max_undefined_groups: int | None,
+    max_undefined_ratio: float | None,
+) -> None:
+    if max_undefined_groups is None and max_undefined_ratio is None:
+        if undefined_count != undefined_groups:
+            raise ValueError(f"tic_roster_provider_reference_unavailable: {undefined_count} rated groups")
+        return
+    if max_undefined_groups is not None and (max_undefined_groups < 0 or undefined_count > max_undefined_groups):
+        raise ValueError(f"tic_roster_provider_reference_unavailable: {undefined_count} rated groups")
+    if max_undefined_ratio is not None:
+        if not 0.0 <= max_undefined_ratio <= 1.0:
+            raise ValueError("tic_roster_undefined_ratio_invalid")
+        ratio = (undefined_count / rated_count) if rated_count else 0.0
+        if ratio > max_undefined_ratio:
+            raise ValueError(f"tic_roster_provider_reference_unavailable: {undefined_count} rated groups")
+
+
 def read_rated_npis(
-    path: Path, *, excluded_network_names: frozenset[str] = frozenset(), undefined_groups: int = 0
+    path: Path,
+    *,
+    excluded_network_names: frozenset[str] = frozenset(),
+    undefined_groups: int = 0,
+    max_undefined_groups: int | None = None,
+    max_undefined_ratio: float | None = None,
+    zip_member: str | None = None,
 ) -> tuple[set[str], dict[str, int]]:
     """Return valid NPIs that carry a negotiated rate, and the count of each exclusion.
 
@@ -57,25 +100,30 @@ def read_rated_npis(
     """
     rated_ids, npis, excluded_npis = set(), set(), set()
     with ZipFile(path) if is_zipfile(path) else nullcontext() as archive:
-        for rate in _iter_items(path, archive, "in_network.item.negotiated_rates.item"):
+        for rate in _iter_items(path, archive, "in_network.item.negotiated_rates.item", zip_member=zip_member):
             rated_ids.update(rate.get("provider_references", ()))
             npis.update(npi for group in rate.get("provider_groups", ()) for npi in group["npi"])
         undefined_ids = set(rated_ids)
-        for reference in _iter_items(path, archive, "provider_references.item"):
+        for reference in _iter_items(path, archive, "provider_references.item", zip_member=zip_member):
             if reference["provider_group_id"] not in rated_ids:
                 continue
             undefined_ids.discard(reference["provider_group_id"])
             names = reference.get("network_name")
             members = excluded_npis if names and excluded_network_names.issuperset(names) else npis
             members.update(npi for group in _provider_groups(reference, archive) for npi in group["npi"])
-    if len(undefined_ids) != undefined_groups:
-        raise ValueError(f"tic_roster_provider_reference_unavailable: {len(undefined_ids)} rated groups")
+    _validate_undefined_groups(
+        len(undefined_ids),
+        len(rated_ids),
+        undefined_groups=undefined_groups,
+        max_undefined_groups=max_undefined_groups,
+        max_undefined_ratio=max_undefined_ratio,
+    )
     npis = {str(npi) for npi in npis}
     valid_npis = {npi for npi in npis if is_valid_npi(npi)}
     return valid_npis, {
         "invalid_npis": len(npis) - len(valid_npis),
         "excluded_network_npis": len({str(npi) for npi in excluded_npis} - npis),
-        "undefined_groups": undefined_groups,
+        "undefined_groups": len(undefined_ids),
     }
 
 
@@ -115,13 +163,41 @@ def print_rated_npis(argv=None):
         default=0,
         help="reviewed number of rated provider groups that the file does not define",
     )
-    args = parser.parse_args(argv)
-    npis, count_by_exclusion = read_rated_npis(
-        args.rate_file,
-        excluded_network_names=frozenset(args.exclude_network_name),
-        undefined_groups=args.undefined_groups,
+    parser.add_argument(
+        "--max-undefined-groups",
+        type=int,
+        default=None,
+        help="upper bound on undefined rated provider groups for automated runs",
     )
-    print(json.dumps({"excluded": count_by_exclusion}), file=sys.stderr)
+    parser.add_argument(
+        "--max-undefined-ratio",
+        type=float,
+        default=None,
+        help="upper bound on the fraction of undefined rated provider groups for automated runs",
+    )
+    parser.add_argument(
+        "--zip-member",
+        action="append",
+        default=[],
+        help="select one or more top-level JSON member patterns inside a multi-member zip archive",
+    )
+    args = parser.parse_args(argv)
+    members = tuple(args.zip_member) or (None,)
+    npis: set[str] = set()
+    totals_by_kind = {"invalid_npis": 0, "excluded_network_npis": 0, "undefined_groups": 0}
+    for zip_member in members:
+        member_npis, member_counts = read_rated_npis(
+            args.rate_file,
+            excluded_network_names=frozenset(args.exclude_network_name),
+            undefined_groups=args.undefined_groups,
+            max_undefined_groups=args.max_undefined_groups,
+            max_undefined_ratio=args.max_undefined_ratio,
+            zip_member=zip_member,
+        )
+        npis.update(member_npis)
+        for key in totals_by_kind:
+            totals_by_kind[key] += int(member_counts[key])
+    print(json.dumps({"excluded": totals_by_kind}), file=sys.stderr)
     print(*sorted(npis), sep="\n")
 
 
