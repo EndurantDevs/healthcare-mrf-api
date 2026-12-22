@@ -126,6 +126,7 @@ from process.lodes import main as initiate_lodes
 from process.lodes import process_data as process_lodes_data
 from process.lodes import shutdown as lodes_shutdown
 from process.lodes import startup as lodes_startup
+from process.maryland_profile import maryland_mbp_profile
 from process.massachusetts_profile import massachusetts_borim_profile
 from process.medicare_enrollment import main as initiate_medicare_enrollment
 from process.medicare_enrollment import process_data as process_medicare_enrollment_data
@@ -137,6 +138,7 @@ from process.mrf_source_discovery import process_data as process_mrf_source_disc
 from process.mrf_source_discovery import shutdown as mrf_source_discovery_shutdown
 from process.mrf_source_discovery import startup as mrf_source_discovery_startup
 from process.ms_drg import main as initiate_ms_drg
+from process.new_jersey_profile import new_jersey_njhcp_profile
 from process.new_york_profile import new_york_nypp_profile
 from process.npi import main as initiate_npi
 from process.npi import shutdown as npi_shutdown
@@ -916,6 +918,30 @@ class VirginiaBOMProfile:
     max_jobs = 1
     queue_read_limit = 1
     queue_name = "arq:VirginiaBOMProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class NewJerseyNJHCPProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:NewJerseyNJHCPProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class MarylandMBPProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:MarylandMBPProfile"
     job_timeout = 24 * 60 * 60
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
@@ -2356,6 +2382,8 @@ process_group.add_command(washington_doh_profile, name="washington-doh-profile")
 process_group.add_command(connecticut_dcp_profile, name="connecticut-dcp-profile")
 process_group.add_command(colorado_dora_profile, name="colorado-dora-profile")
 process_group.add_command(virginia_bom_profile, name="virginia-bom-profile")
+process_group.add_command(new_jersey_njhcp_profile, name="new-jersey-njhcp-profile")
+process_group.add_command(maryland_mbp_profile, name="maryland-mbp-profile")
 process_group.add_command(places_zcta, name="places-zcta")
 process_group.add_command(provider_enrichment, name="provider-enrichment")
 process_group.add_command(lodes, name="lodes")

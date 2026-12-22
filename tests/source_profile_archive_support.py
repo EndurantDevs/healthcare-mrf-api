@@ -69,6 +69,8 @@ def seed_fact_descriptor(importer):
         "connecticut-dcp",
         "colorado-dora",
         "virginia-bom",
+        "new-jersey-njhcp",
+        "maryland-mbp",
     }:
         return ("licenses", "state_licensure_record", "Synthetic license")
     return ("education", "education_history", "Synthetic school")
@@ -212,6 +214,27 @@ _RETAINED_CATEGORIES_BY_JURISDICTION = {
         "publications",
         "regulatory_actions",
     ],
+    "NJ": [
+        "licenses",
+        "education",
+        "training",
+        "certifications",
+        "specialties",
+        "languages",
+        "privileges",
+        "academic_appointments",
+        "regulatory_actions",
+    ],
+    "MD": [
+        "licenses",
+        "locations",
+        "education",
+        "training",
+        "certifications",
+        "specialties",
+        "privileges",
+        "regulatory_actions",
+    ],
 }
 _RETAINED_AGENCY_BY_JURISDICTION = {
     "MA": "Massachusetts Board of Registration in Medicine",
@@ -225,6 +248,8 @@ _RETAINED_AGENCY_BY_JURISDICTION = {
     "CT": "Connecticut Department of Public Health",
     "CO": "Colorado Department of Regulatory Agencies",
     "VA": "Virginia Board of Medicine",
+    "NJ": "New Jersey Division of Consumer Affairs",
+    "MD": "Maryland Board of Physicians",
 }
 _RETAINED_COVERAGE_BY_JURISDICTION = {
     "TN": "regular_md_do_all_ranks_statuses_locations",
@@ -236,6 +261,8 @@ _RETAINED_COVERAGE_BY_JURISDICTION = {
     "CT": "active_connecticut_physicians_and_resident_physicians",
     "CO": "active_colorado_physicians_compact_and_training_licenses",
     "VA": "nppes_va_md_do_physician_profiles",
+    "NJ": "nppes_nj_md_do_physician_profiles",
+    "MD": "nppes_md_md_do_physician_profiles",
 }
 
 

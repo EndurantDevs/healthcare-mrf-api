@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 from collections.abc import Callable, Mapping
@@ -359,7 +360,12 @@ async def _acquire_and_persist_chunks(
     fetcher = config.make_fetcher_fn()
     total_roots = len(plan.selected_roots)
     totals_by_name = {"facts": 0, "fetched": 0, "reused": 0}
-    async with create_http_session(config.acquisition_config, concurrency) as session:
+    session_ctx = (
+        contextlib.nullcontext(None)
+        if config.acquisition_config.isolate_worker_sessions
+        else create_http_session(config.acquisition_config, concurrency)
+    )
+    async with session_ctx as session:
         for chunk_start in range(0, total_roots, config.chunk_size):
             await raise_if_cancelled(ctx, task)
             roots_chunk = plan.selected_roots[chunk_start : chunk_start + config.chunk_size]

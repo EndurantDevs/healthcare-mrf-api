@@ -35,6 +35,8 @@ WASHINGTON_SOURCE_KEY = "washington-doh"
 CONNECTICUT_SOURCE_KEY = "connecticut-dcp"
 COLORADO_SOURCE_KEY = "colorado-dora"
 VIRGINIA_SOURCE_KEY = "virginia-bom"
+NEW_JERSEY_SOURCE_KEY = "new-jersey-njhcp"
+MARYLAND_SOURCE_KEY = "maryland-mbp"
 STATE_SOURCE_KEYS = (
     MASSACHUSETTS_SOURCE_KEY,
     KENTUCKY_SOURCE_KEY,
@@ -48,6 +50,8 @@ STATE_SOURCE_KEYS = (
     CONNECTICUT_SOURCE_KEY,
     COLORADO_SOURCE_KEY,
     VIRGINIA_SOURCE_KEY,
+    NEW_JERSEY_SOURCE_KEY,
+    MARYLAND_SOURCE_KEY,
 )
 SOURCE_FIELDS = (
     "source_key",
@@ -66,6 +70,8 @@ WASHINGTON_SCHEMA_VERSION = "wa-doh-profile/v1"
 CONNECTICUT_SCHEMA_VERSION = "ct-dcp-profile/v1"
 COLORADO_SCHEMA_VERSION = "co-dora-profile/v1"
 VIRGINIA_SCHEMA_VERSION = "va-bom-profile/v1"
+NEW_JERSEY_SCHEMA_VERSION = "nj-njhcp-profile/v1"
+MARYLAND_SCHEMA_VERSION = "md-mbp-profile/v1"
 NEW_YORK_SOURCES = {
     NYPP_SOURCE_KEY: {
         "schema_version": "ny-nypp-education/v1",
@@ -155,6 +161,32 @@ STATE_FACT_TYPES = {
             ("regulatory_actions", "disciplinary_action"),
         }
     ),
+    NEW_JERSEY_SOURCE_KEY: frozenset(
+        {
+            ("licenses", "state_licensure_record"),
+            ("education", "education_history"),
+            ("training", "postgraduate_training"),
+            ("certifications", "board_certification"),
+            ("specialties", "specialty"),
+            ("languages", "language"),
+            ("privileges", "staff_privilege"),
+            ("academic_appointments", "faculty_appointment"),
+            ("regulatory_actions", "disciplinary_action"),
+        }
+    ),
+    MARYLAND_SOURCE_KEY: frozenset(
+        {
+            ("licenses", "state_licensure_record"),
+            ("licenses", "other_state_license"),
+            ("locations", "provider_address"),
+            ("education", "education_history"),
+            ("training", "postgraduate_training"),
+            ("certifications", "board_certification"),
+            ("specialties", "specialty"),
+            ("privileges", "staff_privilege"),
+            ("regulatory_actions", "disciplinary_action"),
+        }
+    ),
     **{source_key: frozenset(source["fact_types"].items()) for source_key, source in NEW_YORK_SOURCES.items()},
 }
 SOURCE_CONTEXT = {
@@ -213,6 +245,16 @@ SOURCE_CONTEXT = {
         "Virginia Board of Medicine license details are board-maintained; medical education, postgraduate training, "
         "board certifications, hospital affiliations, clinical practice years, academic appointments and publications "
         "are licensee self-reported as of their section update dates and are not independently verified by the Board."
+    ),
+    NEW_JERSEY_SOURCE_KEY: (
+        "New Jersey Health Care Profile license and board certification details come from official NJ Division of "
+        "Consumer Affairs records; spoken languages, hospital privileges and faculty appointments are practitioner "
+        "self-reported and not independently verified by the Board."
+    ),
+    MARYLAND_SOURCE_KEY: (
+        "Maryland Board of Physicians license details are board-maintained; medical education, postgraduate training, "
+        "board certifications, practice areas, out-of-state licenses and hospital privileges are licensee self-reported "
+        "and not independently verified by the Board. Missing training dates do not establish completion."
     ),
     "cms-npd": (
         "CMS National Provider Directory roles, locations, endpoints, plans, networks, credentials and licenses are "
@@ -353,6 +395,8 @@ def _validate_state_fact(npi: int, generation_id: str, source_key: str, fact: Ma
         CONNECTICUT_SOURCE_KEY: _validate_connecticut_fact,
         COLORADO_SOURCE_KEY: _validate_colorado_fact,
         VIRGINIA_SOURCE_KEY: _validate_virginia_fact,
+        NEW_JERSEY_SOURCE_KEY: _validate_new_jersey_fact,
+        MARYLAND_SOURCE_KEY: _validate_maryland_fact,
     }
     validator = validator_by_source.get(source_key)
     if validator is not None:
@@ -375,6 +419,8 @@ def _validate_state_publication(fact_rows: list[Mapping], descriptor: Mapping, c
         CONNECTICUT_SOURCE_KEY: _validate_connecticut_publication,
         COLORADO_SOURCE_KEY: _validate_colorado_publication,
         VIRGINIA_SOURCE_KEY: _validate_virginia_publication,
+        NEW_JERSEY_SOURCE_KEY: _validate_new_jersey_publication,
+        MARYLAND_SOURCE_KEY: _validate_maryland_publication,
     }
     validator = validator_by_source.get(source_key)
     if validator is not None:
@@ -716,6 +762,79 @@ def _validate_virginia_fact(npi: int, generation_id: str, fact: Mapping) -> None
         schema_version=VIRGINIA_SCHEMA_VERSION,
         agency="Virginia Board of Medicine",
         jurisdiction="VA",
+    )
+
+
+def _validate_new_jersey_publication(fact_rows: list[Mapping], descriptor: Mapping, categories: list) -> None:
+    """Bind New Jersey publications to their declared NJHCP physician scope."""
+    _validate_socrata_state_publication(
+        fact_rows,
+        descriptor,
+        categories,
+        source_key=NEW_JERSEY_SOURCE_KEY,
+        schema_version=NEW_JERSEY_SCHEMA_VERSION,
+        agency="New Jersey Division of Consumer Affairs",
+        jurisdiction="NJ",
+        allowed_categories={
+            "licenses",
+            "education",
+            "training",
+            "certifications",
+            "specialties",
+            "languages",
+            "privileges",
+            "academic_appointments",
+            "regulatory_actions",
+        },
+    )
+
+
+def _validate_new_jersey_fact(npi: int, generation_id: str, fact: Mapping) -> None:
+    """Keep each public New Jersey fact attached to its provider and published generation."""
+    _validate_socrata_state_fact(
+        npi,
+        generation_id,
+        fact,
+        source_key=NEW_JERSEY_SOURCE_KEY,
+        schema_version=NEW_JERSEY_SCHEMA_VERSION,
+        agency="New Jersey Division of Consumer Affairs",
+        jurisdiction="NJ",
+    )
+
+
+def _validate_maryland_publication(fact_rows: list[Mapping], descriptor: Mapping, categories: list) -> None:
+    """Bind Maryland publications to their declared MBP physician scope."""
+    _validate_socrata_state_publication(
+        fact_rows,
+        descriptor,
+        categories,
+        source_key=MARYLAND_SOURCE_KEY,
+        schema_version=MARYLAND_SCHEMA_VERSION,
+        agency="Maryland Board of Physicians",
+        jurisdiction="MD",
+        allowed_categories={
+            "licenses",
+            "locations",
+            "education",
+            "training",
+            "certifications",
+            "specialties",
+            "privileges",
+            "regulatory_actions",
+        },
+    )
+
+
+def _validate_maryland_fact(npi: int, generation_id: str, fact: Mapping) -> None:
+    """Keep each public Maryland fact attached to its provider and published generation."""
+    _validate_socrata_state_fact(
+        npi,
+        generation_id,
+        fact,
+        source_key=MARYLAND_SOURCE_KEY,
+        schema_version=MARYLAND_SCHEMA_VERSION,
+        agency="Maryland Board of Physicians",
+        jurisdiction="MD",
     )
 
 

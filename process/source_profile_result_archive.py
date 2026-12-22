@@ -41,6 +41,8 @@ SOURCES = {
     "connecticut-dcp-profile": ("connecticut-dcp", "ct-dcp-profile/v1", "CT"),
     "colorado-dora-profile": ("colorado-dora", "co-dora-profile/v1", "CO"),
     "virginia-bom-profile": ("virginia-bom", "va-bom-profile/v1", "VA"),
+    "new-jersey-njhcp-profile": ("new-jersey-njhcp", "nj-njhcp-profile/v1", "NJ"),
+    "maryland-mbp-profile": ("maryland-mbp", "md-mbp-profile/v1", "MD"),
     PROJECTION_IMPORTER: ("florida-mqa", "provider-profile/v1", "FL"),
 }
 MODELS = (
@@ -460,6 +462,8 @@ def _native_completion(importer_id):
         "connecticut-dcp-profile": ("connecticut_profile_store", "completion"),
         "colorado-dora-profile": ("colorado_profile_store", "completion"),
         "virginia-bom-profile": ("virginia_profile_store", "completion"),
+        "new-jersey-njhcp-profile": ("new_jersey_profile_store", "completion"),
+        "maryland-mbp-profile": ("maryland_profile_store", "completion"),
     }
     _require(importer_id in binding_by_importer, "source native completion is unsupported")
     module, name = binding_by_importer[importer_id]

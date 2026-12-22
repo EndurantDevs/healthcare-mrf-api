@@ -64,6 +64,7 @@ class HttpProfileAcquisitionConfig:
     timeout_sock_read_seconds: float = 20.0
     default_encoding: str = "utf-8"
     use_cookie_jar: bool = False
+    isolate_worker_sessions: bool = False
 
 
 HttpProfileFetcher = Callable[
@@ -277,13 +278,16 @@ class _RequestPacer:
 
 def create_http_session(config: HttpProfileAcquisitionConfig, concurrency: int) -> aiohttp.ClientSession:
     """Create one pooled aiohttp ClientSession respecting the source's cookie and timeout policy."""
-    connector = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
+    limit = 2 if config.isolate_worker_sessions else concurrency
+    connector = aiohttp.TCPConnector(limit=limit, ttl_dns_cache=300)
     timeout = aiohttp.ClientTimeout(
         total=config.timeout_total_seconds,
         connect=config.timeout_connect_seconds,
         sock_read=config.timeout_sock_read_seconds,
     )
-    cookie_jar = aiohttp.CookieJar() if config.use_cookie_jar else aiohttp.DummyCookieJar()
+    cookie_jar = (
+        aiohttp.CookieJar() if (config.use_cookie_jar or config.isolate_worker_sessions) else aiohttp.DummyCookieJar()
+    )
     return aiohttp.ClientSession(
         connector=connector,
         timeout=timeout,
@@ -294,7 +298,7 @@ def create_http_session(config: HttpProfileAcquisitionConfig, concurrency: int) 
 
 
 async def _fetch_with_retries(
-    session: aiohttp.ClientSession,
+    session: aiohttp.ClientSession | None,
     root: Mapping[str, Any],
     *,
     config: HttpProfileAcquisitionConfig,
@@ -304,6 +308,11 @@ async def _fetch_with_retries(
     for attempt in range(1, config.max_attempts + 1):
         await pacer.wait_turn()
         try:
+            if config.isolate_worker_sessions:
+                async with create_http_session(config, 1) as isolated_session:
+                    return await fetcher(isolated_session, root)
+            if session is None:
+                raise RuntimeError(f"{config.error_prefix}_missing_http_session")
             return await fetcher(session, root)
         except (aiohttp.ClientError, TimeoutError, _TransientHttpProfileError) as exc:
             if attempt >= config.max_attempts:
@@ -322,7 +331,7 @@ async def acquire_http_profile_chunk(
     profiles_dir: Path,
     *,
     config: HttpProfileAcquisitionConfig,
-    session: aiohttp.ClientSession,
+    session: aiohttp.ClientSession | None,
     fetcher: HttpProfileFetcher,
     semaphore: asyncio.Semaphore,
     pacer: _RequestPacer,
