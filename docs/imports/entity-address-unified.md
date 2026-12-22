@@ -232,6 +232,8 @@ runs independent archive, coordinate, practice, and fallback checks in parallel.
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_SKIP_PUBLISH`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_REFRESH_MODE` (`full` or `provider-directory-partial`; an authenticated operator request can also pass `refresh_mode`)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE` (default `3`; an authenticated operator request can also pass `provider_directory_source_batch_size`, and the CLI exposes `--provider-directory-source-batch-size`; set `0` only for deliberate unbatched Provider Directory partial runs)
+- `HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS` (default `4`, clamped `1..6`; parallel snapshot-pinned `ctid` copy workers for partial replacement heap composition; set `1` to force the guarded sequential copy path)
+- `HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES` (default `16384`; minimum ordinary-heap page count before partial replacement composition shards across parallel `ctid` workers)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_ARCHIVE_COORDINATES` (default `false`; when `true`, publish fails if archive rows still lack coordinates)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE` (default `false`; enables automatic NPI inference updates; review candidates are still populated when this is off)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NAME_FALLBACK_INFERENCE` (default `false`; enables expensive broad name+ZIP+street automatic inference after deterministic facility-anchor matches)
