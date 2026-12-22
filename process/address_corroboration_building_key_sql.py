@@ -547,13 +547,18 @@ def _render_lateral_pipeline(
             for old_alias, new_alias in alias_map.items():
                 expr = expr.replace(f"{old_alias}.", f"{new_alias}.")
             rendered_cols.append(f"{expr} AS {col_name}")
+        source_sql = ""
         if from_clause is not None:
-            mapped_from = from_clause
             for old_alias, new_alias in alias_map.items():
-                mapped_from = mapped_from.replace(f"{old_alias}.", f"{new_alias}.")
-            joins.append(f"CROSS JOIN LATERAL (SELECT {', '.join(rendered_cols)} FROM {mapped_from}) AS {mapped}")
-        else:
-            joins.append(f"CROSS JOIN LATERAL (SELECT {', '.join(rendered_cols)} OFFSET 0) AS {mapped}")
+                from_clause = from_clause.replace(f"{old_alias}.", f"{new_alias}.")
+            source_sql = f" FROM {from_clause}"
+        # The always-true ON keeps each step a separate plan node. Without it the planner drops the step and
+        # EXPLAIN inlines its expression into every reference, so the plan text grows to hundreds of MB.
+        anchor = f"{mapped}.{next(name for name in cols if name != '__from__')}"
+        joins.append(
+            f"JOIN LATERAL (SELECT {', '.join(rendered_cols)}{source_sql} OFFSET 0) AS {mapped} "
+            f"ON {anchor} IS NULL OR {anchor} IS NOT NULL"
+        )
     return joins, alias_map[steps[-1][0]]
 
 
