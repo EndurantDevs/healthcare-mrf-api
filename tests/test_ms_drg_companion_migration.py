@@ -47,7 +47,7 @@ def test_companion_migration_matches_models_without_runtime_imports(monkeypatch)
 
 def test_companion_migration_keeps_prior_head_and_refuses_destructive_downgrade():
     scripts = ScriptDirectory(str(ROOT / "alembic"))
-    assert scripts.get_heads() == ["20261220030000_grant_address_alias_artifact_state_reader"]
+    assert scripts.get_heads() == ["20261222180000_grant_terminology_and_places_reader"]
     assert (
         scripts.get_revision("20261123182000_custom_import_root_boolean_index").down_revision
         == "20261121050000_custom_import_rooted_text"

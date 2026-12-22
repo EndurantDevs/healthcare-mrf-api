@@ -15,7 +15,7 @@ from process import reference_family_archive as archive
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("importer", ["cms-doctors", "places-zcta"])
+@pytest.mark.parametrize("importer", ["cms-doctors", "places-zcta", "terminology-synonyms", "cms-pfs"])
 async def test_predecessor_create_uses_original_publisher_only_for_doctors(monkeypatch, importer):
     session = SimpleNamespace(execute=AsyncMock())
     dataset = UUID(int=1)
@@ -44,6 +44,9 @@ async def test_predecessor_create_uses_original_publisher_only_for_doctors(monke
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
     if importer == "cms-doctors":
         writer.assert_awaited_once_with(session, importer, "current")
+    else:
+        writer.assert_not_awaited()
+    if importer in {"cms-doctors", "places-zcta", "terminology-synonyms"}:
         assert [call.args for call in reads.await_args_list] == [(driver,)] * 3
         assert [call.kwargs for call in reads.await_args_list] == [
             dict(
@@ -55,7 +58,6 @@ async def test_predecessor_create_uses_original_publisher_only_for_doctors(monke
             for name in spec.table_names
         ]
     else:
-        writer.assert_not_awaited()
         reads.assert_not_awaited()
     authorization = ' AUTHORIZATION "physical_owner"' if importer == "cms-doctors" else ""
     assert statements[0] == f'CREATE SCHEMA "{schema}"' + authorization
