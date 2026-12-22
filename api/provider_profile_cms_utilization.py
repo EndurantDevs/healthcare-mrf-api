@@ -39,13 +39,13 @@ WITH latest AS (
   SELECT max(year) AS max_year
     FROM {table}
    WHERE entity_type = 'util'
-     AND entity_id = CAST(:npi AS text)
+     AND entity_id = :npi
 )
 SELECT m.year, m.measure_cd, m.count_display, m.prf_rate, m.source, m.updated_at
   FROM {table} m
   JOIN latest ON m.year = latest.max_year
  WHERE m.entity_type = 'util'
-   AND m.entity_id = CAST(:npi AS text)
+   AND m.entity_id = :npi
  ORDER BY m.measure_cd
  LIMIT :limit
 """
@@ -64,7 +64,7 @@ async def read_cms_utilization_rows(session: Any, npi: int, schema: str) -> Sequ
     """Run a bounded PK-indexed read of the latest CMS utilization rows for one NPI."""
     table = f"{schema}.{PUBLIC_MEASURE_TABLE}"
     statement = text(_UTILIZATION_SQL.format(table=table))
-    query_result = await session.execute(statement, {"npi": npi, "limit": UTILIZATION_LIMIT})
+    query_result = await session.execute(statement, {"npi": str(npi), "limit": UTILIZATION_LIMIT})
     return query_result.mappings().all()
 
 

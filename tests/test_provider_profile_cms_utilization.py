@@ -323,3 +323,25 @@ def test_utilization_runtime_schema_reads_pricing_cms_public_measure(monkeypatch
     monkeypatch.setattr(PricingCmsPublicMeasure.__table__, "schema", "invalid-schema!")
     with pytest.raises(RuntimeError, match="provider_profile_schema_invalid"):
         util_api._runtime_schema()
+
+
+@pytest.mark.asyncio
+async def test_read_cms_utilization_rows_binds_text_npi_and_int_limit():
+    """Bind entity_id as str and limit as int to satisfy strict asyncpg parameter typing."""
+    executed_queries: list[tuple[str, dict[str, Any]]] = []
+
+    class _CaptureSession:
+        async def execute(self, statement, params=None):
+            executed_queries.append((str(statement), dict(params or {})))
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: []))
+
+    rows = await util_api.read_cms_utilization_rows(_CaptureSession(), SYNTHETIC_NPI, "mrf")
+    assert rows == []
+    assert len(executed_queries) == 1
+    sql_text, bound_by_name = executed_queries[0]
+    assert "entity_id = :npi" in sql_text
+    assert "CAST(:npi AS text)" not in sql_text
+    assert isinstance(bound_by_name["npi"], str)
+    assert bound_by_name["npi"] == str(SYNTHETIC_NPI)
+    assert type(bound_by_name["limit"]) is int
+    assert bound_by_name["limit"] == util_api.UTILIZATION_LIMIT
