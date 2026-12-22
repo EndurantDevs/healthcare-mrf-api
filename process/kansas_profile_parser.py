@@ -13,10 +13,11 @@ from process.socrata_license_roster import clean_roster_text, parse_iso_or_mdy_d
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
-_DIV_INFOBOX_RE = re.compile(
-    r'<div\b[^>]*class=["\'][^"\']*infobox[^"\']*["\'][^>]*>(.*?)</div>',
-    re.IGNORECASE | re.DOTALL,
+_DIV_INFOBOX_OPEN_RE = re.compile(
+    r'<div\b[^>]*class=["\'][^"\']*infobox[^"\']*["\'][^>]*>',
+    re.IGNORECASE,
 )
+_DIV_TAG_RE = re.compile(r"<(/?)div\b[^>]*>", re.IGNORECASE)
 _H3_RE = re.compile(r"<h3\b[^>]*>(.*?)</h3>", re.IGNORECASE | re.DOTALL)
 _LI_RE = re.compile(r"<li\b[^>]*>(.*?)</li>", re.IGNORECASE | re.DOTALL)
 _P_RE = re.compile(r"<p\b([^>]*)>(.*?)</p>", re.IGNORECASE | re.DOTALL)
@@ -193,11 +194,31 @@ def _parse_ks_specialties(section_html: str) -> list[dict[str, str]]:
     return specialties
 
 
+def _extract_infobox_blocks(html_text: str) -> list[str]:
+    blocks: list[str] = []
+    scan_pos = 0
+    while True:
+        open_match = _DIV_INFOBOX_OPEN_RE.search(html_text, scan_pos)
+        if not open_match:
+            break
+        depth = 1
+        end_pos = len(html_text)
+        close_end = len(html_text)
+        for tag_match in _DIV_TAG_RE.finditer(html_text, open_match.end()):
+            depth += -1 if tag_match.group(1) else 1
+            if depth == 0:
+                end_pos = tag_match.start()
+                close_end = tag_match.end()
+                break
+        blocks.append(html_text[open_match.end() : end_pos])
+        scan_pos = close_end
+    return blocks
+
+
 def _parse_ks_infobox_sections(html_text: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     other_licenses: list[dict[str, str]] = []
     regulatory_actions: list[dict[str, str]] = []
-    for box_match in _DIV_INFOBOX_RE.finditer(html_text):
-        box_html = box_match.group(1)
+    for box_html in _extract_infobox_blocks(html_text):
         h3_match = _H3_RE.search(box_html)
         if not h3_match:
             continue

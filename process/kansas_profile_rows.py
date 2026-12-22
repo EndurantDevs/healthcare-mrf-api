@@ -293,6 +293,9 @@ def _build_ks_license_fact(
     for field_name in ("license_type", "issue_date", "last_renewal_date", "status_date"):
         if header.get(field_name):
             value_by_field[field_name] = header[field_name]
+    expiration_date = header.get("cancellation_date")
+    if expiration_date:
+        value_by_field["expiration_date"] = expiration_date
     return _build_fact(
         source_record,
         evidence_by_field,
@@ -306,6 +309,7 @@ def _build_ks_license_fact(
             assertion_type="regulator_record",
             verification_status="regulator_published",
             effective_start=header.get("issue_date"),
+            effective_end=expiration_date,
         ),
     )
 
@@ -318,15 +322,23 @@ def _emit_ks_license_facts(
     license_number = str(source_record["license_number"])
     raw_status = clean_roster_text(header.get("status"))
     raw_type = clean_roster_text(header.get("license_type"))
+    lowered_status = raw_status.casefold()
     combined_lowered = f"{raw_status} {raw_type}".casefold()
     has_disciplinary = any(tok in combined_lowered for tok in _DISCIPLINARY_STATUS_TOKENS)
+    is_active_status = ("current" in lowered_status or "active" in lowered_status) and "inactive" not in lowered_status
     should_suppress_public = (
-        not raw_status
-        or bool(header.get("cancellation_date"))
-        or any(tok in combined_lowered for tok in _SUPPRESS_PUBLIC_STATUS_TOKENS)
+        not raw_status or not is_active_status or any(tok in combined_lowered for tok in _SUPPRESS_PUBLIC_STATUS_TOKENS)
     )
     facts: list[dict[str, Any]] = []
     if has_disciplinary:
+        disciplinary_by_field: dict[str, Any] = {
+            "jurisdiction": "KS",
+            "license_number": license_number,
+            "status": raw_status,
+            "license_type": raw_type,
+        }
+        if header.get("cancellation_date"):
+            disciplinary_by_field["cancellation_date"] = header["cancellation_date"]
         facts.append(
             _build_fact(
                 source_record,
@@ -335,14 +347,9 @@ def _emit_ks_license_facts(
                     category="regulatory_actions",
                     fact_type="disciplinary_action",
                     display=f"License status: {raw_status or raw_type}",
-                    value_by_field={
-                        "jurisdiction": "KS",
-                        "license_number": license_number,
-                        "status": raw_status,
-                        "license_type": raw_type,
-                    },
+                    value_by_field=disciplinary_by_field,
                     source_path="profile:license_status",
-                    raw_fields_by_name={"status": raw_status, "license_type": raw_type},
+                    raw_fields_by_name=disciplinary_by_field,
                     assertion_type="regulator_record",
                     verification_status="regulator_published",
                     sensitive=True,
