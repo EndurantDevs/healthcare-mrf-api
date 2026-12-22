@@ -205,6 +205,45 @@ def test_v11_pyo3_native_binding_parity():
         non_ascii_bldgs, ct_payer, n_doc_bldgs=0, n_pecos_bldgs=0, eff_has_pri_any=False, is_organization=False
     )
     assert py_na[1].guard_logit == pytest.approx(nat_na[1].guard_logit, abs=1e-11)
+    _assert_v11_family_permutation_invariance(include_native=True)
+
+
+def _assert_v11_family_permutation_invariance(*, include_native: bool) -> None:
+    """Assert 6-family GLS threshold boundary is invariant to input payer/family permutation."""
+    base_payers = (
+        v11.PyV11ActivePayer("f", "F0", "F0", 1, 0.70, 0.22, 88.0 / 128.0, -60.0 / 128.0, 1000),
+        v11.PyV11ActivePayer("f", "F1", "F1", 1, 0.70, 0.22, 224.0 / 128.0, -48.0 / 128.0, 1000),
+        v11.PyV11ActivePayer("f", "F2", "F2", 1, 0.70, 0.22, 26.0 / 128.0, -6.0 / 128.0, 1000),
+        v11.PyV11ActivePayer("f", "F3", "F3", 1, 0.70, 0.22, 88.0 / 128.0, -60.0 / 128.0, 1000),
+        v11.PyV11ActivePayer("f", "F4", "F4", 1, 0.70, 0.22, 224.0 / 128.0, -48.0 / 128.0, 1000),
+        v11.PyV11ActivePayer("f", "F5", "F5", 1, 0.70, 0.22, 26.0 / 128.0, -6.0 / 128.0, 1000),
+    )
+    perm_order = (2, 1, 0, 5, 4, 3)
+    perm_payers = tuple(base_payers[idx] for idx in perm_order)
+    bldg_base = (v11.PyV11BuildingInput(False, False, False, False, True, "CA", None, False, False, (0, 1, 2)),)
+    bldg_perm = (v11.PyV11BuildingInput(False, False, False, False, True, "CA", None, False, False, (2, 1, 0)),)
+    py_base = v11.score_npi_v11_py(
+        bldg_base, base_payers, n_doc_bldgs=0, n_pecos_bldgs=0, eff_has_pri_any=False, is_organization=False
+    )
+    py_perm = v11.score_npi_v11_py(
+        bldg_perm, perm_payers, n_doc_bldgs=0, n_pecos_bldgs=0, eff_has_pri_any=False, is_organization=False
+    )
+    assert scoring.score_from_logit(py_base[0].pre_suite_logit) == 45
+    assert py_perm[0].guard_logit == py_base[0].guard_logit
+    if include_native:
+        nat_base = v11.score_npi_v11_native(
+            bldg_base, base_payers, n_doc_bldgs=0, n_pecos_bldgs=0, eff_has_pri_any=False, is_organization=False
+        )
+        nat_perm = v11.score_npi_v11_native(
+            bldg_perm, perm_payers, n_doc_bldgs=0, n_pecos_bldgs=0, eff_has_pri_any=False, is_organization=False
+        )
+        assert nat_base[0].guard_logit == py_base[0].guard_logit
+        assert nat_perm[0].guard_logit == py_base[0].guard_logit
+
+
+def test_v11_python_family_permutation_invariance():
+    """Verify alphabetical GLS accumulation is invariant under input payer permutations."""
+    _assert_v11_family_permutation_invariance(include_native=False)
 
 
 def test_v11_pyo3_native_falls_back_on_stale_extension_version(monkeypatch):
@@ -346,6 +385,7 @@ async def _create_v11_parity_tables(pg_conn, schema: str) -> None:
         );
         CREATE TABLE {schema}.offices_sql (LIKE {schema}.offices INCLUDING ALL);
         CREATE TABLE {schema}.offices_partial (LIKE {schema}.offices INCLUDING ALL);
+        CREATE TABLE {schema}.offices_partial_rust (LIKE {schema}.offices INCLUDING ALL);
         CREATE TABLE {schema}.affected_npis (entity_npi bigint);
         CREATE TABLE {schema}.address_corroboration_source_stats (
             channel char(1) NOT NULL, parent_key varchar(128) NOT NULL, n_npis bigint NOT NULL DEFAULT 0,
@@ -638,7 +678,7 @@ async def _seed_v11_parity_schema(pg_conn, schema: str) -> None:
         location_key, npi, entity_type, entity_subtype, first_line, zip5, address_key,
         type, address_source_mask, date_added, state_code, lat, long, address_precision
     ) VALUES ($1, $2, 'npi', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'street')"""
-    for tbl in ("offices", "offices_sql", "offices_partial"):
+    for tbl in ("offices", "offices_sql", "offices_partial", "offices_partial_rust"):
         await pg_conn.executemany(insert_office.format(tbl=f"{schema}.{tbl}"), offices)
     await pg_conn.executemany(
         f"INSERT INTO {schema}.provider_directory_address_overlay "
@@ -683,28 +723,42 @@ def _assert_v11_spotlight_contracts(rust_by_key: dict) -> None:
 
 
 def _assert_v11_row_parity(rust_by_key: dict, other_by_key: dict, other_label: str) -> None:
-    """Assert Rust and SQL/partial rows match identically on scores, tiers, logits, and debits."""
+    """Assert Rust and SQL/partial rows match identically on scores, tiers, float4 bits, and JSONB logits."""
     assert set(rust_by_key) == set(other_by_key), f"row set vs {other_label}"
     for loc_key, rust_entry in rust_by_key.items():
         other_entry = other_by_key[loc_key]
         assert rust_entry["confidence_score"] == other_entry["confidence_score"], f"{loc_key} vs {other_label}"
         assert rust_entry["confidence_tier"] == other_entry["confidence_tier"], f"{loc_key} tier vs {other_label}"
         assert rust_entry["distinct_payer_count"] == other_entry["distinct_payer_count"]
-        assert float(rust_entry["global_logit"]) == pytest.approx(float(other_entry["global_logit"]), abs=1e-5)
+        if "gbytes" in rust_entry and "gbytes" in other_entry:
+            assert rust_entry["gbytes"] == other_entry["gbytes"], f"{loc_key} float4send vs {other_label}"
+        else:
+            assert rust_entry["global_logit"] == other_entry["global_logit"], f"{loc_key} logit vs {other_label}"
         rust_logits = json.loads(rust_entry["payer_positive_logits"])
         other_logits = json.loads(other_entry["payer_positive_logits"])
-        assert set(rust_logits) == set(other_logits), f"{loc_key} keys vs {other_label}"
-        for parent_key, rust_val in rust_logits.items():
-            other_val = other_logits[parent_key]
-            if parent_key in ("_complete_debit", "_anchored"):
-                assert type(rust_val) is int and type(other_val) is int and rust_val == other_val, (
-                    f"{loc_key}[{parent_key}]"
-                )
-            elif isinstance(rust_val, (int, float)) and not isinstance(rust_val, bool):
-                assert isinstance(other_val, (int, float)) and not isinstance(other_val, bool)
-                assert float(rust_val) == pytest.approx(float(other_val), abs=1e-5), f"{loc_key}[{parent_key}]"
-            else:
-                assert rust_val == other_val
+        assert rust_logits == other_logits, f"{loc_key} JSONB logits vs {other_label}"
+        for flag_key in ("_complete_debit", "_anchored"):
+            if flag_key in rust_logits:
+                assert type(rust_logits[flag_key]) is int and type(other_logits[flag_key]) is int
+
+
+async def _assert_exact_table_pair_parity(
+    pg_conn: asyncpg.Connection,
+    schema: str,
+    left_table: str,
+    right_table: str,
+) -> None:
+    """Assert bidirectional bit-exact equality including ``float4send(global_logit)`` between two tables."""
+    diff_cnt = await pg_conn.fetchval(
+        f"SELECT COUNT(*) FROM ("
+        f"(SELECT *, float4send(global_logit) AS gbytes FROM {schema}.{left_table} "
+        f"EXCEPT ALL SELECT *, float4send(global_logit) AS gbytes FROM {schema}.{right_table}) "
+        f"UNION ALL "
+        f"(SELECT *, float4send(global_logit) AS gbytes FROM {schema}.{right_table} "
+        f"EXCEPT ALL SELECT *, float4send(global_logit) AS gbytes FROM {schema}.{left_table})"
+        f") d"
+    )
+    assert diff_cnt == 0, f"{left_table} vs {right_table} differed on {diff_cnt} rows"
 
 
 async def _cleanup_v11_schema(pg_conn, writer, schema: str) -> None:
@@ -779,7 +833,7 @@ async def _assert_v11_loo_complete_debit(pg_conn, schema: str) -> None:
 
 
 async def _run_v11_tri_engine_builds(monkeypatch, native, writer, schema: str) -> list[dict]:
-    """Run Rust full build, publish V11 calibration stats, then run full and partial PG18 SQL."""
+    """Run Rust full, SQL full, SQL partial, and pinned Rust partial builds on the same published stats."""
     avail_by_table = {"provider_directory_address_overlay": True, "provider_directory_source": True}
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "1")
     ctx_by_key: dict = {}
@@ -806,6 +860,20 @@ async def _run_v11_tri_engine_builds(monkeypatch, native, writer, schema: str) -
             is_address_canon_available=False,
             run_id=None,
         )
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "1")
+    partial_rust_ctx_by_key: dict = {}
+    await native._run_payer_corroboration_phase(
+        schema,
+        "offices_partial_rust",
+        context=partial_rust_ctx_by_key,
+        affected_group_table="affected_npis",
+        available=avail_by_table,
+        is_address_canon_available=False,
+        run_id=None,
+    )
+    assert partial_rust_ctx_by_key["phase_timings"]["entity-address-unified rust v5 payer corroboration"]["rows"] > 0
+    assert "payer_source_stats" not in partial_rust_ctx_by_key
+    assert "payer_source_stats_fitted" not in partial_rust_ctx_by_key
     return stats_entries
 
 
@@ -838,7 +906,7 @@ async def test_v11_rust_sql_partial_and_loo_consumer_exact_parity_postgres(monke
         fam_a = stat_by_key[("f", "HOST:echoa.example.org")]["high_rho_peers"]["_family"]
         assert stat_by_key[("f", "HOST:echob.example.org")]["high_rho_peers"]["_family"] == fam_a
         assert stat_by_key[("f", "HOST:echoc.example.org")]["high_rho_peers"]["_family"] == fam_a
-        all_q = f"SELECT * FROM {schema}.{{tbl}}"
+        all_q = f"SELECT *, float4send(global_logit) AS gbytes FROM {schema}.{{tbl}}"
         rust_all_by_key = {entry["location_key"]: entry for entry in await pg_conn.fetch(all_q.format(tbl="offices"))}
         sql_all_by_key = {
             entry["location_key"]: entry for entry in await pg_conn.fetch(all_q.format(tbl="offices_sql"))
@@ -847,10 +915,21 @@ async def test_v11_rust_sql_partial_and_loo_consumer_exact_parity_postgres(monke
         spot_rust_by_key = {key: val for key, val in rust_all_by_key.items() if key.startswith("sp-")}
         spot_part_by_key = {
             entry["location_key"]: entry
-            for entry in await pg_conn.fetch(f"SELECT * FROM {schema}.offices_partial WHERE location_key LIKE 'sp-%'")
+            for entry in await pg_conn.fetch(
+                f"SELECT *, float4send(global_logit) AS gbytes FROM {schema}.offices_partial WHERE location_key LIKE 'sp-%'"
+            )
+        }
+        spot_part_rust_by_key = {
+            entry["location_key"]: entry
+            for entry in await pg_conn.fetch(
+                f"SELECT *, float4send(global_logit) AS gbytes FROM {schema}.offices_partial_rust WHERE location_key LIKE 'sp-%'"
+            )
         }
         _assert_v11_spotlight_contracts(spot_rust_by_key)
         _assert_v11_row_parity(spot_rust_by_key, spot_part_by_key, "partial")
+        _assert_v11_row_parity(spot_rust_by_key, spot_part_rust_by_key, "partial_rust")
+        await _assert_exact_table_pair_parity(pg_conn, schema, "offices_partial", "offices_partial_rust")
+        await _assert_exact_table_pair_parity(pg_conn, schema, "offices", "offices_sql")
         await _assert_v11_loo_complete_debit(pg_conn, schema)
     finally:
         await _cleanup_v11_schema(pg_conn, writer, schema)
@@ -897,7 +976,7 @@ async def _seed_cross_channel_extra_rows(pg_conn, schema: str) -> None:
         location_key, npi, entity_type, entity_subtype, first_line, zip5, address_key,
         type, address_source_mask, date_added, state_code, lat, long, address_precision
     ) VALUES ($1, $2, 'npi', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'street')"""
-    for tbl in ("offices", "offices_sql", "offices_partial"):
+    for tbl in ("offices", "offices_sql", "offices_partial", "offices_partial_rust"):
         await pg_conn.executemany(insert_office.format(tbl=f"{schema}.{tbl}"), extra_offices)
     await pg_conn.executemany(
         f"INSERT INTO {schema}.provider_directory_address_overlay "
@@ -960,6 +1039,13 @@ async def test_v11_sample_mod_cross_channel_echo_family_parity_postgres(monkeypa
             entry["location_key"]: entry
             for entry in await pg_conn.fetch(f"SELECT * FROM {schema}.offices_partial WHERE location_key = 'sp-9105-x'")
         }
+        spot_part_rust_by_key = {
+            entry["location_key"]: entry
+            for entry in await pg_conn.fetch(
+                f"SELECT * FROM {schema}.offices_partial_rust WHERE location_key = 'sp-9105-x'"
+            )
+        }
         _assert_v11_row_parity({"sp-9105-x": rust_all_by_key["sp-9105-x"]}, spot_part_by_key, "partial_9105")
+        _assert_v11_row_parity({"sp-9105-x": rust_all_by_key["sp-9105-x"]}, spot_part_rust_by_key, "partial_rust_9105")
     finally:
         await _cleanup_v11_schema(pg_conn, writer, schema)

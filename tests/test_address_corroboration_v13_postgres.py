@@ -21,6 +21,7 @@ from process import entity_address_candidate_preparation as candidate_preparatio
 from tests.ptg2_v4_stale_metadata_postgres_support import database_for_dsn
 from tests.test_address_corroboration_premise_postgres import _install_v9_canon_functions
 from tests.test_address_corroboration_v11_postgres import (
+    _assert_exact_table_pair_parity,
     _assert_v11_row_parity,
     _cleanup_v11_schema,
     _dsn,
@@ -204,6 +205,7 @@ async def _create_v13_parity_tables(pg_conn, schema: str) -> None:
         );
         CREATE TABLE {schema}.offices_sql (LIKE {schema}.offices INCLUDING ALL);
         CREATE TABLE {schema}.offices_partial (LIKE {schema}.offices INCLUDING ALL);
+        CREATE TABLE {schema}.offices_partial_rust (LIKE {schema}.offices INCLUDING ALL);
         CREATE TABLE {schema}.affected_npis (entity_npi bigint);
         CREATE TABLE {schema}.address_corroboration_source_stats (
             channel char(1) NOT NULL, parent_key varchar(128) NOT NULL, n_npis bigint NOT NULL DEFAULT 0,
@@ -385,7 +387,7 @@ async def _seed_v13_parity_schema(pg_conn, schema: str) -> None:
         location_key, npi, entity_type, entity_subtype, first_line, zip5, address_key,
         type, address_source_mask, date_added, state_code, lat, long, address_precision
     ) VALUES ($1, $2, 'npi', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'street')"""
-    for tbl in ("offices", "offices_sql", "offices_partial"):
+    for tbl in ("offices", "offices_sql", "offices_partial", "offices_partial_rust"):
         await pg_conn.executemany(insert_office.format(tbl=f"{schema}.{tbl}"), offices)
     await pg_conn.executemany(
         f"INSERT INTO {schema}.provider_directory_address_overlay "
@@ -447,11 +449,15 @@ async def test_v13_tri_engine_rust_sql_partial_parity_postgres(monkeypatch):
         assert all(entry["scoring_version"] == 13 for entry in stats_entries)
         rust_by_key = {
             score_entry["location_key"]: score_entry
-            for score_entry in await pg_conn.fetch(f"SELECT * FROM {schema}.offices")
+            for score_entry in await pg_conn.fetch(
+                f"SELECT *, float4send(global_logit) AS gbytes FROM {schema}.offices"
+            )
         }
         sql_by_key = {
             score_entry["location_key"]: score_entry
-            for score_entry in await pg_conn.fetch(f"SELECT * FROM {schema}.offices_sql")
+            for score_entry in await pg_conn.fetch(
+                f"SELECT *, float4send(global_logit) AS gbytes FROM {schema}.offices_sql"
+            )
         }
         _assert_v11_row_parity(rust_by_key, sql_by_key, "v13_sql_all")
         spot_rust_by_key = {
@@ -460,10 +466,19 @@ async def test_v13_tri_engine_rust_sql_partial_parity_postgres(monkeypatch):
         spot_part_by_key = {
             score_entry["location_key"]: score_entry
             for score_entry in await pg_conn.fetch(
-                f"SELECT * FROM {schema}.offices_partial WHERE location_key LIKE 'sp-%'"
+                f"SELECT *, float4send(global_logit) AS gbytes FROM {schema}.offices_partial WHERE location_key LIKE 'sp-%'"
+            )
+        }
+        spot_part_rust_by_key = {
+            score_entry["location_key"]: score_entry
+            for score_entry in await pg_conn.fetch(
+                f"SELECT *, float4send(global_logit) AS gbytes FROM {schema}.offices_partial_rust WHERE location_key LIKE 'sp-%'"
             )
         }
         _assert_v13_spotlight_contracts(spot_rust_by_key)
         _assert_v11_row_parity(spot_rust_by_key, spot_part_by_key, "v13_partial")
+        _assert_v11_row_parity(spot_rust_by_key, spot_part_rust_by_key, "v13_partial_rust")
+        await _assert_exact_table_pair_parity(pg_conn, schema, "offices_partial", "offices_partial_rust")
+        await _assert_exact_table_pair_parity(pg_conn, schema, "offices", "offices_sql")
     finally:
         await _cleanup_v11_schema(pg_conn, writer, schema)

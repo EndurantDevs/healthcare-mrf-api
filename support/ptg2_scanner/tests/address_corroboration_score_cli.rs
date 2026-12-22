@@ -598,3 +598,400 @@ fn v13_cli_revokes_distant_stale_cms_doctors_and_protects_telehealth() {
         "expected relocated non-telehealth stale doc < 45 (got {sc_1001_doc}) and telehealth doc >= 45 (got {sc_1002_doc})"
     );
 }
+
+#[test]
+fn stats_in_pinned_mode_matches_fitted_run_and_handles_trimming_and_empty_stats() {
+    let proto = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .arg("--protocol-version")
+        .output()
+        .unwrap();
+    assert!(proto.status.success());
+    assert_eq!(
+        String::from_utf8(proto.stdout).unwrap(),
+        "address-corroboration/9\n"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut stage = String::new();
+    let mut fhir = String::new();
+    let mut mrf = String::new();
+    let sources = concat!(
+        "s1\tPlan One\thttps://one.example.org/fhir\t2026-01-01\tt\n",
+        "s2\tPlan Two\thttps://two.example.org/fhir\t2026-01-01\tt\n",
+        "s3\tPlan Three\thttps://three.example.org/fhir\t2026-01-01\tt\n",
+        "esc\\\\good\tEsc Good\thttps://escgood.example.org/fhir\t2026-01-01\tt\n",
+        "esc\\\\bad\tEsc Bad\thttps://escbad.example.org/fhir\t2026-01-01\tf\n",
+    );
+    for n in 1..=20u64 {
+        writeln!(
+            stage,
+            "c_{n}\t{n}\t{n} Alpha Way\t\\N\t78701\t\\N\t00000000-0000-0000-0010-{n:012}\tprimary\t5\t2025-01-01\tTX\t30.26\t-97.74\tstreet\tindividual\t2025-01-01"
+        )
+        .unwrap();
+        for sid in ["s1", "s2", "s3"] {
+            writeln!(fhir, "{n}\t{n} Alpha Way\t\\N\t78701\t\\N\t\\N\t{sid}").unwrap();
+        }
+    }
+    // Partial spotlight NPI 5001: whitespace-only MRF issuer_name must trim and fall back to issuer_id ('123' -> ORG:123).
+    writeln!(
+        stage,
+        "sp_5001\t5001\t100 Congress Ave\t\\N\t78701\t\\N\t00000000-0000-0000-0020-000000005001\tpractice\t0\t\\N\tTX\t30.26\t-97.74\tstreet\tindividual\t2025-01-01"
+    )
+    .unwrap();
+    writeln!(fhir, "5001\t100 Congress Ave\t\\N\t78701\t\\N\t\\N\ts1").unwrap();
+    writeln!(
+        fhir,
+        "5001\t100 Congress Ave\t\\N\t78701\t\\N\t\\N\tesc\\\\good"
+    )
+    .unwrap();
+    writeln!(
+        fhir,
+        "5001\t100 Congress Ave\t\\N\t78701\t\\N\t\\N\tesc\\\\bad"
+    )
+    .unwrap();
+    writeln!(
+        mrf,
+        "5001\t100 Congress Ave\t\\N\t78701\t00000000-0000-0000-0020-000000005001\t123\t   \t\\N"
+    )
+    .unwrap();
+    // Tab-only issuer_name does NOT get stripped by SQL 1-arg BTRIM(), so it stays non-empty and yields ORG:UNKNOWN.
+    writeln!(
+        mrf,
+        "5001\t100 Congress Ave\t\\N\t78701\t00000000-0000-0000-0020-000000005001\t777\t\\t\t\\N"
+    )
+    .unwrap();
+
+    fs::write(root.join("stage"), &stage).unwrap();
+    fs::write(root.join("sources"), sources).unwrap();
+    fs::write(root.join("fhir"), &fhir).unwrap();
+    fs::write(root.join("mrf"), &mrf).unwrap();
+
+    // 1. Fitted full run.
+    let full = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--mrf",
+            "mrf",
+            "--recent-cutoff",
+            "2024-10-01",
+            "--scores-out",
+            "scores_full",
+            "--stats-out",
+            "stats_full.json",
+            "--work-dir",
+            "work_full",
+            "--shards",
+            "2",
+            "--sample-mod",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let full_report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("stats_full.json")).unwrap()).unwrap();
+    assert_eq!(full_report["calibration_mode"], "fitted");
+
+    // Verify whitespace-only MRF issuer_name resolved to ORG:123 (not ORG:UNKNOWN).
+    let full_scores = fs::read_to_string(root.join("scores_full")).unwrap();
+    let sp_full_line = full_scores
+        .lines()
+        .find(|l| l.starts_with("sp_5001\t"))
+        .expect("sp_5001 row");
+    assert!(
+        sp_full_line.contains("\"ORG:123\""),
+        "expected space-trimmed issuer_id ORG:123 in logits, got {sp_full_line}"
+    );
+    assert!(
+        sp_full_line.contains("\"ORG:UNKNOWN\""),
+        "expected tab-only issuer_name to resolve to ORG:UNKNOWN (not ORG:777), got {sp_full_line}"
+    );
+    assert!(
+        !sp_full_line.contains("\"ORG:777\""),
+        "tab-only issuer_name must not fall back to ORG:777, got {sp_full_line}"
+    );
+    assert!(
+        sp_full_line.contains("\"HOST:escgood.example.org\""),
+        "expected COPY-escaped eligible FHIR source in logits, got {sp_full_line}"
+    );
+    assert!(
+        !sp_full_line.contains("escbad") && !sp_full_line.contains("ESC_BAD"),
+        "expected COPY-escaped ineligible FHIR source to be excluded, got {sp_full_line}"
+    );
+
+    // 2. Convert fitted stats to DB snapshot JSON + add a calibration-only clone target/family absent from partial TSV.
+    let mut snapshot_entries: Vec<serde_json::Value> = full_report["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let cov = s["covered_states"].as_array().map(|arr| {
+                format!(
+                    "{{{}}}",
+                    arr.iter()
+                        .map(|v| v.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            });
+            serde_json::json!({
+                "channel": s["channel"],
+                "parent_key": s["parent_key"],
+                "n_npis": s["n_npis"],
+                "llr_pos": s["llr_pos"],
+                "llr_neg": s["llr_neg"],
+                "sensitivity_p": s["p"],
+                "false_positive_q": s["q"],
+                "scoring_version": 13,
+                "canonical_parent_key": null,
+                "covered_states": cov,
+                "high_rho_peers": s["high_rho_peers"],
+            })
+        })
+        .collect();
+    snapshot_entries.push(serde_json::json!({
+        "channel": "f",
+        "parent_key": "ORG:ABSENT_ROOT",
+        "n_npis": 200,
+        "llr_pos": 2.0,
+        "llr_neg": -0.5,
+        "scoring_version": 13,
+        "canonical_parent_key": null,
+        "covered_states": "{CA}",
+        "high_rho_peers": {"_family": "ORG:ABSENT_FAMILY"}
+    }));
+    fs::write(
+        root.join("stats_in.json"),
+        serde_json::to_string(&snapshot_entries).unwrap(),
+    )
+    .unwrap();
+
+    // 3. Pinned run on partial subset (NPI 5001 only) with extreme sample_mod/em_iters to prove no fitting occurs.
+    fs::write(
+        root.join("stage_partial"),
+        "sp_5001\t5001\t100 Congress Ave\t\\N\t78701\t\\N\t00000000-0000-0000-0020-000000005001\tpractice\t0\t\\N\tTX\t30.26\t-97.74\tstreet\tindividual\t2025-01-01\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("fhir_partial"),
+        "5001\t100 Congress Ave\t\\N\t78701\t\\N\t\\N\ts1\n5001\t100 Congress Ave\t\\N\t78701\t\\N\t\\N\tesc\\\\good\n5001\t100 Congress Ave\t\\N\t78701\t\\N\t\\N\tesc\\\\bad\n",
+    )
+    .unwrap();
+    let pinned = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage_partial",
+            "--fhir",
+            "fhir_partial",
+            "--fhir-sources",
+            "sources",
+            "--mrf",
+            "mrf",
+            "--recent-cutoff",
+            "2024-10-01",
+            "--scores-out",
+            "scores_pinned",
+            "--stats-out",
+            "stats_pinned.json",
+            "--stats-in",
+            "stats_in.json",
+            "--work-dir",
+            "work_pinned",
+            "--shards",
+            "4",
+            "--sample-mod",
+            "99999",
+            "--em-iters",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pinned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pinned.stderr)
+    );
+    let pinned_report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("stats_pinned.json")).unwrap()).unwrap();
+    assert_eq!(pinned_report["calibration_mode"], "pinned");
+    assert_eq!(pinned_report["sources"].as_array().unwrap().len(), 0);
+    assert_eq!(pinned_report["clone_merges"].as_array().unwrap().len(), 0);
+    assert_eq!(pinned_report["total_stage_rows"], 1);
+    let sp_pinned_line = fs::read_to_string(root.join("scores_pinned"))
+        .unwrap()
+        .trim_end()
+        .to_owned();
+    assert_eq!(sp_pinned_line, sp_full_line);
+
+    // 4. Empty [] stats_in succeeds with defaults and pinned mode.
+    fs::write(root.join("stats_empty.json"), "[]").unwrap();
+    let empty = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage_partial",
+            "--fhir",
+            "fhir_partial",
+            "--fhir-sources",
+            "sources",
+            "--recent-cutoff",
+            "2024-10-01",
+            "--scores-out",
+            "scores_empty",
+            "--stats-out",
+            "stats_empty_out.json",
+            "--stats-in",
+            "stats_empty.json",
+            "--work-dir",
+            "work_empty",
+            "--shards",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    let empty_report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("stats_empty_out.json")).unwrap())
+            .unwrap();
+    assert_eq!(empty_report["calibration_mode"], "pinned");
+
+    // 5. Invalid stats_in exits non-zero.
+    fs::write(
+        root.join("stats_bad.json"),
+        r#"[{"channel":"f","parent_key":"A","scoring_version":12,"high_rho_peers":{"_family":"A"}}]"#,
+    )
+    .unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage_partial",
+            "--scores-out",
+            "scores_bad",
+            "--stats-in",
+            "stats_bad.json",
+            "--work-dir",
+            "work_bad",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    // 6. Output aliasing --stats-in (same path, hardlink, generated shard score, or scratch shard) is rejected untouched.
+    let original_bytes = fs::read(root.join("stats_in.json")).unwrap();
+    let hardlink_out = root.join("stats_hardlink.json");
+    fs::hard_link(root.join("stats_in.json"), &hardlink_out).unwrap();
+    let shard_scores_dir = root.join("alias_scores_dir");
+    fs::create_dir_all(&shard_scores_dir).unwrap();
+    fs::hard_link(
+        root.join("stats_in.json"),
+        shard_scores_dir.join("scores_000.tsv"),
+    )
+    .unwrap();
+    let shard_work_dir = root.join("alias_work_dir");
+    fs::create_dir_all(&shard_work_dir).unwrap();
+    fs::hard_link(
+        root.join("stats_in.json"),
+        shard_work_dir.join("stage_000.bin"),
+    )
+    .unwrap();
+    for bad_args in [
+        vec![
+            "--stage",
+            "stage_partial",
+            "--scores-out",
+            "scores_alias",
+            "--stats-in",
+            "stats_in.json",
+            "--stats-out",
+            "./stats_in.json",
+            "--work-dir",
+            "work_alias_1",
+        ],
+        vec![
+            "--stage",
+            "stage_partial",
+            "--scores-out",
+            "scores_alias",
+            "--stats-in",
+            "stats_in.json",
+            "--stats-out",
+            "stats_hardlink.json",
+            "--work-dir",
+            "work_alias_2",
+        ],
+        vec![
+            "--stage",
+            "stage_partial",
+            "--scores-shards-dir",
+            "alias_scores_dir",
+            "--stats-in",
+            "stats_in.json",
+            "--shards",
+            "2",
+            "--work-dir",
+            "work_alias_3",
+        ],
+        vec![
+            "--stage",
+            "stage_partial",
+            "--scores-out",
+            "scores_alias",
+            "--stats-in",
+            "stats_in.json",
+            "--shards",
+            "2",
+            "--work-dir",
+            "alias_work_dir",
+        ],
+        vec![
+            "--stage",
+            "stage_partial",
+            "--scores-shards-dir",
+            "new_missing_shards",
+            "--stats-in",
+            "stats_in.json",
+            "--stats-out",
+            "new_missing_shards/../stats_in.json",
+            "--shards",
+            "2",
+            "--work-dir",
+            "work_alias_4",
+        ],
+    ] {
+        let alias_err = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+            .current_dir(root)
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert!(
+            !alias_err.status.success(),
+            "expected aliasing failure for {bad_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&alias_err.stderr);
+        assert!(
+            stderr.contains("must not alias --stats-in"),
+            "expected explicit aliasing error for {bad_args:?}, got: {stderr}"
+        );
+        assert_eq!(
+            fs::read(root.join("stats_in.json")).unwrap(),
+            original_bytes
+        );
+    }
+}

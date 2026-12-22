@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -316,7 +317,11 @@ async def _precompute_coordinator_metadata(
 
 
 def _export_lock_relations(db_schema: str, stage_table: str, config: Any) -> list[str]:
+    """Return relation names requiring full-table ACCESS SHARE locks before parallel snapshot export."""
     relations = {f'"{db_schema}"."{stage_table}"'}
+    if config.affected_group_table:
+        scoring._validate_identifier(config.affected_group_table, "affected_group_table")
+        relations.add(f'"{db_schema}"."{config.affected_group_table}"')
     if config.has_overlay:
         relations.add(f'"{db_schema}"."{config.overlay_table}"')
         if config.has_source:
@@ -337,13 +342,83 @@ def _export_lock_relations(db_schema: str, stage_table: str, config: Any) -> lis
         relations.add(f'"{db_schema}"."{config.archive_table}"')
     if config.has_hospital:
         relations.add(f'"{db_schema}".provider_enrollment_hospital')
-    if config.has_npi_registry_dates:
-        relations.add(f'"{db_schema}".npi')
-    if getattr(config, "has_npi_taxonomy", False):
-        relations.add(f'"{db_schema}".npi_taxonomy')
     if "address_alias_v1" in str(getattr(config, "alias_query", "") or ""):
         relations.add(f'"{db_schema}".address_alias_v1')
     return sorted(relations)
+
+
+async def _set_coordinator_local_timeouts(coord_conn: Any) -> None:
+    """Disable transaction timeouts via pure ``SET LOCAL`` so no MVCC snapshot is taken before locking."""
+    await coord_conn.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
+    get_ver = getattr(coord_conn, "get_server_version", None)
+    server_major = getattr(get_ver(), "major", 0) if callable(get_ver) else 0
+    if server_major >= 17:
+        await coord_conn.execute("SET LOCAL transaction_timeout = '0'")
+
+
+async def _resolve_npi_lock_targets(
+    conn: Any,
+    db_schema: str,
+    config: Any,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Split enabled npi/npi_taxonomy tables into table-lockable vs column-only SELECT targets."""
+    table_locks: list[str] = []
+    col_only_targets: list[tuple[str, str]] = []
+    candidates = (
+        (config.has_npi_registry_dates, "npi", "npi, last_update_date, certification_date"),
+        (
+            getattr(config, "has_npi_taxonomy", False),
+            "npi_taxonomy",
+            "npi, healthcare_provider_taxonomy_code, healthcare_provider_primary_taxonomy_switch, "
+            "provider_license_number_state_code",
+        ),
+    )
+    for is_enabled, rel_name, cols_sql in candidates:
+        if not is_enabled:
+            continue
+        rel_ref = f'"{db_schema}"."{rel_name}"'
+        has_table_select = bool(await conn.fetchval("SELECT has_table_privilege(current_user, $1, 'SELECT')", rel_ref))
+        if has_table_select:
+            table_locks.append(f'"{db_schema}".{rel_name}')
+        else:
+            col_only_targets.append((rel_name, cols_sql))
+    return table_locks, col_only_targets
+
+
+async def _hold_column_scoped_locks(
+    stack: AsyncExitStack,
+    database: Any,
+    db_schema: str,
+    col_only_targets: Sequence[tuple[str, str]],
+) -> None:
+    """Hold column-scoped ACCESS SHARE locks in a separate READ COMMITTED transaction before snapshot creation."""
+    if not col_only_targets:
+        return
+    if _available_pool_connections(database) < 1:
+        raise RuntimeError(
+            "Cannot acquire column-scoped ACCESS SHARE locks before export snapshot: "
+            "no spare pool connection is available."
+        )
+    lock_conn = await stack.enter_async_context(database.acquire_driver())
+    await stack.enter_async_context(lock_conn.transaction(isolation="read_committed", readonly=True))
+    await _set_coordinator_local_timeouts(lock_conn)
+    await lock_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
+    for rel_name, cols_sql in col_only_targets:
+        await lock_conn.execute(f'SELECT {cols_sql} FROM "{db_schema}".{rel_name} LIMIT 0')
+
+
+async def _acquire_export_access_share_locks(
+    coord_conn: Any,
+    db_schema: str,
+    stage_table: str,
+    config: Any,
+    *,
+    extra_table_locks: Sequence[str] = (),
+) -> None:
+    """Acquire coordinator ACCESS SHARE locks via LOCK TABLE before taking the REPEATABLE READ snapshot."""
+    relations = sorted({*_export_lock_relations(db_schema, stage_table, config), *extra_table_locks})
+    lock_sql = ", ".join(relations)
+    await coord_conn.execute(f"LOCK TABLE {lock_sql} IN ACCESS SHARE MODE")
 
 
 def _append_stage_export_jobs(
@@ -488,6 +563,8 @@ def _append_mrf_export_jobs(
     ctx: _ShardedJobContext,
     page_ranges: Sequence[tuple[int | None, int | None]],
     jobs: list[_ExportJob],
+    *,
+    mrf_parallel_workers: int = 0,
 ) -> tuple[Path | None, tuple[Path, ...]]:
     if not ctx.config.has_mrf_evidence:
         return None, ()
@@ -516,6 +593,7 @@ def _append_mrf_export_jobs(
                     issuer_id_sql_type=ctx.precompute.issuer_id_sql_type,
                 ),
                 force_hash_join=ctx.config.affected_group_table is None,
+                parallel_workers=mrf_parallel_workers if len(page_ranges) == 1 else 0,
             )
         )
     return issuer_parents_path, tuple(mrf_paths)
@@ -580,7 +658,10 @@ def _build_sharded_jobs(
     fhir_sources_path, fhir_paths = _append_fhir_export_jobs(
         ctx, ranges_by_stream["fhir"], jobs, fhir_predicates=fhir_predicates
     )
-    issuer_parents_path, mrf_paths = _append_mrf_export_jobs(ctx, ranges_by_stream["mrf"], jobs)
+    mrf_workers = resolved_alias_workers if ctx.config.affected_group_table is not None else 0
+    issuer_parents_path, mrf_paths = _append_mrf_export_jobs(
+        ctx, ranges_by_stream["mrf"], jobs, mrf_parallel_workers=mrf_workers
+    )
     hospitals_path, npi_taxonomy_path = _append_optional_export_jobs(ctx, jobs, resolved_alias_workers)
     manifest = CorroborationExportManifest(
         stage_paths=stage_paths,
@@ -667,6 +748,8 @@ async def _compute_export_shard_ranges(
     stage_pages = await _heap_page_count(coord_conn, db_schema, stage_table)
     if stage_pages >= min_pages:
         ranges_by_stream["stage"] = ctid_page_ranges(stage_pages, min(4, worker_budget))
+    if config.affected_group_table is not None:
+        return ranges_by_stream
     if config.has_overlay:
         fhir_pages = await _heap_page_count(coord_conn, db_schema, config.overlay_table)
         if fhir_pages >= min_pages:
@@ -700,13 +783,18 @@ async def _run_parallel_export_jobs(
         worker_budget=worker_budget,
     )
     fhir_predicates: list[str] | None = None
-    if job_ctx.config.has_overlay:
-        fhir_predicates = (
-            await _partition_leaf_export_predicates(
-                coord_conn, job_ctx.db_schema, job_ctx.config.overlay_table, min(4, worker_budget)
-            )
-            or None
+    should_shard_fhir = job_ctx.config.has_overlay and (
+        job_ctx.config.affected_group_table is None or len(ranges_by_stream["stage"]) > 1
+    )
+    if should_shard_fhir:
+        candidate_preds = await _partition_leaf_export_predicates(
+            coord_conn, job_ctx.db_schema, job_ctx.config.overlay_table, min(4, worker_budget)
         )
+        if candidate_preds and (
+            job_ctx.config.affected_group_table is None
+            or all("overlay.source_id =" in pred for pred in candidate_preds)
+        ):
+            fhir_predicates = candidate_preds
     jobs, manifest = _build_sharded_jobs(
         job_ctx, ranges_by_stream, alias_parallel_workers=alias_parallel_workers, fhir_predicates=fhir_predicates
     )
@@ -738,18 +826,22 @@ async def export_corroboration_inputs_fast(
         database,
         _env_int("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", _DEFAULT_MAX_EXPORT_WORKERS, minimum=1, maximum=16),
     )
-    use_parallel = config.affected_group_table is None and _can_use_parallel_pool(database) and worker_budget >= 2
 
-    async with database.acquire_driver() as coord_conn:
+    async with AsyncExitStack() as lock_stack:
+        coord_conn = await lock_stack.enter_async_context(database.acquire_driver())
+        extra_table_locks, col_only_targets = await _resolve_npi_lock_targets(coord_conn, db_schema, config)
+        await _hold_column_scoped_locks(lock_stack, database, db_schema, col_only_targets)
+        worker_budget = min(worker_budget, _available_pool_connections(database))
+        use_parallel = _can_use_parallel_pool(database) and worker_budget >= 2
         async with coord_conn.transaction(isolation="repeatable_read", readonly=True):
-            # Keep the snapshot/lock coordinator alive while parallel workers stream.
-            await coord_conn.execute(_DISABLE_COORDINATOR_TIMEOUTS_SQL)
+            # Pure SET LOCAL and LOCK TABLE run before any SELECT, so all ACCESS SHARE locks precede snapshot creation.
+            await _set_coordinator_local_timeouts(coord_conn)
             await coord_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
             await coord_conn.execute("SET LOCAL TIME ZONE 'UTC'")
             await coord_conn.execute("SET LOCAL work_mem = '512MB'")
-            if use_parallel:
-                lock_sql = ", ".join(_export_lock_relations(db_schema, stage_table, config))
-                await coord_conn.execute(f"LOCK TABLE {lock_sql} IN ACCESS SHARE MODE")
+            await _acquire_export_access_share_locks(
+                coord_conn, db_schema, stage_table, config, extra_table_locks=extra_table_locks
+            )
             precompute = await _precompute_coordinator_metadata(coord_conn, db_schema, config, overlay_config)
             job_ctx = _ShardedJobContext(db_schema, stage_table, config, overlay_config, precompute, temp_dir)
             if not use_parallel:
@@ -998,6 +1090,54 @@ async def _rewrite_fresh_stage_with_scores(
         await drain_operation(_drop_scratch_tables(database, db_schema, cleanup_tables), preserve_cancellation=True)
 
 
+async def _copy_and_validate_temp_score_load(
+    raw_conn: Any,
+    db_schema: str,
+    stage_table: str,
+    load_table: str,
+    score_files: Sequence[Path],
+    *,
+    expected_rows: int,
+    affected_group_table: str | None = None,
+) -> None:
+    """Load score TSV files into ``pg_temp``, enforce unique keys, and reject orphan or out-of-scope keys."""
+    scoring._validate_identifier(db_schema, "db_schema")
+    scoring._validate_identifier(stage_table, "stage_table")
+    await raw_conn.execute(scoring.prepare_score_load_table_sql("pg_temp", load_table))
+    copied_total = 0
+    for score_path in score_files:
+        status = await raw_conn.copy_to_table(
+            load_table,
+            schema_name="pg_temp",
+            columns=_SCORE_COLUMNS,
+            source=str(score_path),
+            format="text",
+        )
+        copied_total += parse_copy_count(status)
+    if copied_total != expected_rows:
+        raise RuntimeError(f"Corroboration score count differs: expected {expected_rows}, received COPY {copied_total}")
+    await raw_conn.execute(f'CREATE UNIQUE INDEX ON pg_temp."{load_table}" (location_key)')
+    await raw_conn.execute(f'ANALYZE pg_temp."{load_table}"')
+    scope_predicate = ""
+    if affected_group_table is not None:
+        scoring._validate_identifier(affected_group_table, "affected_group_table")
+        scope_predicate = (
+            " AND t.entity_type = 'npi' "
+            "AND EXISTS (SELECT 1 FROM "
+            f"{db_schema}.{affected_group_table} AS aff "
+            "WHERE aff.entity_npi = COALESCE(t.npi, t.inferred_npi))"
+        )
+    has_invalid_score_key = bool(
+        await raw_conn.fetchval(
+            f'SELECT EXISTS (SELECT 1 FROM pg_temp."{load_table}" AS s '
+            f"WHERE NOT EXISTS (SELECT 1 FROM {db_schema}.{stage_table} AS t "
+            f"WHERE t.location_key = s.location_key{scope_predicate}))"
+        )
+    )
+    if has_invalid_score_key:
+        raise RuntimeError("Corroboration score apply found orphan or out-of-scope location_key rows.")
+
+
 async def _apply_scores_via_temp_update(
     database: Any,
     db_schema: str,
@@ -1005,29 +1145,29 @@ async def _apply_scores_via_temp_update(
     score_files: Sequence[Path],
     *,
     expected_rows: int,
+    affected_group_table: str | None = None,
 ) -> None:
+    """Apply Rust corroboration score files into ``stage_table`` via a validated ``pg_temp`` table."""
+    scoring._validate_identifier(db_schema, "db_schema")
+    scoring._validate_identifier(stage_table, "stage_table")
+    if affected_group_table is not None:
+        scoring._validate_identifier(affected_group_table, "affected_group_table")
     load_table = scoring.score_load_table_name(stage_table)
     async with database.acquire_driver() as raw_conn:
         async with raw_conn.transaction():
             await raw_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
             await raw_conn.execute("SET LOCAL synchronous_commit = off")
             await raw_conn.execute("SET LOCAL work_mem = '512MB'")
-            await raw_conn.execute(scoring.prepare_score_load_table_sql("pg_temp", load_table))
-            copied_total = 0
-            for score_path in score_files:
-                status = await raw_conn.copy_to_table(
-                    load_table,
-                    schema_name="pg_temp",
-                    columns=_SCORE_COLUMNS,
-                    source=str(score_path),
-                    format="text",
-                )
-                copied_total += parse_copy_count(status)
-            if copied_total != expected_rows:
-                raise RuntimeError(
-                    f"Corroboration score count differs: expected {expected_rows}, received COPY {copied_total}"
-                )
-            await raw_conn.execute(f'ANALYZE pg_temp."{load_table}"')
+            await raw_conn.execute("SET LOCAL jit = off")
+            await _copy_and_validate_temp_score_load(
+                raw_conn,
+                db_schema,
+                stage_table,
+                load_table,
+                score_files,
+                expected_rows=expected_rows,
+                affected_group_table=affected_group_table,
+            )
             has_logits_col = bool(
                 await raw_conn.fetchval(
                     """
@@ -1058,13 +1198,16 @@ async def apply_scores_to_stage_fast(
     *,
     expected_rows: int,
     is_fresh_stage: bool = False,
+    affected_group_table: str | None = None,
 ) -> None:
     """Apply Rust corroboration score files via zero-bloat fresh-stage rewrite or tuned UPDATE."""
     requested_workers = max(
         1, min(16, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_APPLY_WORKERS", str(_DEFAULT_MAX_APPLY_WORKERS))))
     )
-    worker_budget = _pool_worker_budget(database, requested_workers)
-    if is_fresh_stage and _can_use_parallel_pool(database) and worker_budget >= 2:
+    worker_budget = min(
+        _pool_worker_budget(database, requested_workers), max(0, _available_pool_connections(database) - 1)
+    )
+    if is_fresh_stage and affected_group_table is None and _can_use_parallel_pool(database) and worker_budget >= 2:
         async with database.acquire_driver() as probe_conn:
             stage_columns = await _stage_rewrite_columns(probe_conn, db_schema, stage_table)
         if stage_columns is not None:
@@ -1078,4 +1221,11 @@ async def apply_scores_to_stage_fast(
                 worker_budget=worker_budget,
             )
             return
-    await _apply_scores_via_temp_update(database, db_schema, stage_table, score_files, expected_rows=expected_rows)
+    await _apply_scores_via_temp_update(
+        database,
+        db_schema,
+        stage_table,
+        score_files,
+        expected_rows=expected_rows,
+        affected_group_table=affected_group_table,
+    )

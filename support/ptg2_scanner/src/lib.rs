@@ -825,16 +825,48 @@ mod python_api {
             }
         };
 
-        let mut fam_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
+        let payer_ch = |ch_str: &str| -> u8 {
+            if ch_str.eq_ignore_ascii_case("m") {
+                b'm'
+            } else {
+                b'f'
+            }
+        };
+        let mut order: Vec<usize> = (0..parsed.active_payers.len()).collect();
+        order.sort_by(|&a, &b| {
+            let pa = &parsed.active_payers[a];
+            let pb = &parsed.active_payers[b];
+            (payer_ch(&pa.channel), pa.parent_key.as_str(), a).cmp(&(
+                payer_ch(&pb.channel),
+                pb.parent_key.as_str(),
+                b,
+            ))
+        });
+        let mut old_to_new = vec![0usize; parsed.active_payers.len()];
+        for (new_idx, &orig_idx) in order.iter().enumerate() {
+            old_to_new[orig_idx] = new_idx;
+        }
+        let distinct_fams: std::collections::BTreeSet<&str> = parsed
+            .active_payers
+            .iter()
+            .map(|p| p.family_key.as_str())
+            .collect();
+        let mut fam_ids: std::collections::HashMap<&str, u16> =
+            std::collections::HashMap::with_capacity(distinct_fams.len());
+        for (fam_idx, fam_name) in distinct_fams.into_iter().enumerate() {
+            let fam_u16 = u16::try_from(fam_idx)
+                .map_err(|_| PyValueError::new_err("too many echo families for V11 GLS helper"))?;
+            fam_ids.insert(fam_name, fam_u16);
+        }
         let mut active = Vec::with_capacity(parsed.active_payers.len());
         let mut parent_names = Vec::with_capacity(parsed.active_payers.len());
         let mut cov_by_idx: Vec<Vec<[u8; 2]>> = Vec::with_capacity(parsed.active_payers.len());
         let mut npi_st_by_idx: Vec<Vec<[u8; 2]>> = Vec::with_capacity(parsed.active_payers.len());
-        for (idx, p) in parsed.active_payers.iter().enumerate() {
-            let pid = u16::try_from(idx)
+        for (new_idx, &orig_idx) in order.iter().enumerate() {
+            let p = &parsed.active_payers[orig_idx];
+            let pid = u16::try_from(new_idx)
                 .map_err(|_| PyValueError::new_err("too many active payers for V11 GLS helper"))?;
-            let next_fam = fam_ids.len() as u16;
-            let fam_id = *fam_ids.entry(p.family_key.clone()).or_insert(next_fam);
+            let fam_id = fam_ids[p.family_key.as_str()];
             let rel = crate::address_corroboration::SourceReliability {
                 p: p.p,
                 q: p.q,
@@ -843,11 +875,7 @@ mod python_api {
                 llr_pos: p.llr_pos,
                 llr_neg: p.llr_neg,
             };
-            let ch = if p.channel.eq_ignore_ascii_case("m") {
-                b'm'
-            } else {
-                b'f'
-            };
+            let ch = payer_ch(&p.channel);
             active.push(crate::address_corroboration_v11::V11ActivePayer {
                 channel: ch,
                 parent_id: pid,
@@ -882,13 +910,16 @@ mod python_api {
                     "distance_to_anchor_miles must be finite",
                 ));
             }
-            for &p_idx in &b.present_payer_indices {
-                if p_idx >= active.len() {
+            let mut remapped_present = Vec::with_capacity(b.present_payer_indices.len());
+            for &orig_p_idx in &b.present_payer_indices {
+                if orig_p_idx >= old_to_new.len() {
                     return Err(PyValueError::new_err(format!(
-                        "present_payer_indices element {p_idx} out of range for {} active payers",
+                        "present_payer_indices element {orig_p_idx} out of range for {} active payers",
                         active.len()
                     )));
                 }
+                let p_idx = old_to_new[orig_p_idx];
+                remapped_present.push(p_idx);
                 if st != [0, 0] && !npi_st_by_idx[p_idx].contains(&st) {
                     npi_st_by_idx[p_idx].push(st);
                 }
@@ -903,7 +934,7 @@ mod python_api {
                 distance_to_anchor_miles: b.distance_to_anchor_miles,
                 is_distance_anchor: b.is_distance_anchor,
                 moved_out_of_state: b.moved_out_of_state,
-                present_payer_indices: b.present_payer_indices.clone(),
+                present_payer_indices: remapped_present,
             });
         }
         let scored = crate::address_corroboration_v11::score_npi_v11(

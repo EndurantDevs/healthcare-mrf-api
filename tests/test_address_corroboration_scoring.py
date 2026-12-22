@@ -611,6 +611,9 @@ def test_scores_from_a_scorer_built_for_another_formula_are_refused():
         "scoring_version": scoring.SCORING_VERSION,
         "building_identity_version": 4,
         "canon_ruleset_version": 9,
+        "total_stage_rows_in": 0,
+        "total_stage_rows": 0,
+        "stage_rows_skipped": 0,
     }
     rust_runner._require_scoring_version(valid_report_map, Path("scorer"))
     for stale_report in (
@@ -632,7 +635,8 @@ def test_scores_from_a_scorer_built_for_another_formula_are_refused():
         "printf 'address-corroboration/5\\n'",
         "printf 'address-corroboration/6\\n'",
         "printf 'address-corroboration/7\\n'",
-        "printf 'address-corroboration/8\\nextra\\n'",
+        "printf 'address-corroboration/8\\n'",
+        "printf 'address-corroboration/9\\nextra\\n'",
     ],
 )
 async def test_incompatible_scorer_refused_before_export(tmp_path, monkeypatch, reply):
@@ -736,3 +740,56 @@ def test_copy_fhir_overlay_export_sql_guards_stale_dataset_run_mismatch():
     assert "COALESCE(ds.acquisition_root_run_id, ds.import_run_id)" in sql_with_root
     assert scoring.geo_distance_logit(0.0, is_anchor=False, moved_out_of_state=True) == scoring.GEO_NEAR_BONUS
     assert scoring.geo_distance_logit(0.0, is_anchor=True, moved_out_of_state=True) == 0.0
+
+
+def test_rust_report_and_export_accounting_fail_closed():
+    """Protocol 9 validation rejects missing, wrong-mode, boolean, negative, and mismatched counters."""
+    from process import address_corroboration_parallel_io as parallel_io
+    from process.ext.address_canon import CURRENT_ADDRESS_CANON_RULESET_VERSION
+
+    valid_report_by_field = {
+        "scoring_version": scoring.SCORING_VERSION,
+        "building_identity_version": scoring.BUILDING_IDENTITY_VERSION,
+        "canon_ruleset_version": CURRENT_ADDRESS_CANON_RULESET_VERSION,
+        "calibration_mode": "pinned",
+        "total_stage_rows_in": 12,
+        "total_stage_rows": 10,
+        "stage_rows_skipped": 2,
+        "total_fhir_rows_in": 7,
+        "total_mrf_rows_in": 4,
+    }
+    manifest = parallel_io.CorroborationExportManifest(
+        stage_paths=(Path("stage.tsv"),),
+        fhir_paths=(Path("fhir.tsv"),),
+        fhir_sources_path=None,
+        mrf_paths=(Path("mrf.tsv"),),
+        issuer_parents_path=None,
+        hospitals_path=None,
+        aliases_path=None,
+        npi_taxonomy_path=None,
+        stage_rows=12,
+        fhir_rows=7,
+        mrf_rows=4,
+    )
+    rust_runner._require_scoring_version(valid_report_by_field, Path("scorer"), expected_mode="pinned")
+    rust_runner._require_export_accounting(valid_report_by_field, manifest)
+
+    for bad_report in (
+        {**valid_report_by_field, "calibration_mode": "fitted"},
+        {field: val for field, val in valid_report_by_field.items() if field != "total_stage_rows_in"},
+        {field: val for field, val in valid_report_by_field.items() if field != "stage_rows_skipped"},
+        {**valid_report_by_field, "total_stage_rows": True},
+        {**valid_report_by_field, "stage_rows_skipped": -1},
+        {**valid_report_by_field, "total_stage_rows": 11},
+    ):
+        with pytest.raises(RuntimeError):
+            rust_runner._require_scoring_version(bad_report, Path("scorer"), expected_mode="pinned")
+
+    for bad_export in (
+        {field: val for field, val in valid_report_by_field.items() if field != "total_fhir_rows_in"},
+        {field: val for field, val in valid_report_by_field.items() if field != "total_mrf_rows_in"},
+        {**valid_report_by_field, "total_fhir_rows_in": False},
+        {**valid_report_by_field, "total_mrf_rows_in": 3},
+    ):
+        with pytest.raises(RuntimeError):
+            rust_runner._require_export_accounting(bad_export, manifest)

@@ -504,16 +504,62 @@ async def test_declared_alias_scratch_applies_sql_limits_and_cleans_up(monkeypat
             await writer.disconnect()
 
 
-@pytest.mark.parametrize("owner", ["ordinary", "admitted", "transaction"])
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "ordinary",
+        "admitted",
+        "candidate",
+        "source_query",
+        "source_factory",
+        "source_publisher",
+        "transaction",
+        "reader",
+        "no_driver",
+    ],
+)
 def test_owned_full_preparation_uses_its_sql_scratch(monkeypatch, owner):
+    """Managed preparations, source-policy scopes, bound sessions, and non-driver DBs stay on SQL."""
     monkeypatch.setattr(ordinary, "current", lambda: owner if owner == "ordinary" else None)
+    monkeypatch.setattr(phase.candidate_preparation, "current", lambda: owner if owner == "candidate" else None)
+    monkeypatch.setattr(phase.candidate_preparation, "has_source_query", lambda: owner == "source_query")
+    monkeypatch.setattr(
+        phase.source_policy, "_FACTORY", SimpleNamespace(get=lambda: owner if owner == "source_factory" else None)
+    )
+    monkeypatch.setattr(
+        phase.source_policy, "_PUBLISHER", SimpleNamespace(get=lambda: owner if owner == "source_publisher" else None)
+    )
     admission = SimpleNamespace(get=lambda: owner if owner == "admitted" else None)
     monkeypatch.setattr(phase.preparation_admission, "_ADMISSION", admission)
-    database = SimpleNamespace(_transaction_binding=lambda: owner if owner == "transaction" else None)
+    database = SimpleNamespace(
+        _transaction_binding=lambda: owner if owner == "transaction" else None,
+        _reader_binding=lambda: owner if owner == "reader" else None,
+        **({} if owner == "no_driver" else {"acquire_driver": lambda: None}),
+    )
     callbacks = SimpleNamespace(database=database, is_env_enabled=lambda *_: True)
     availability = SimpleNamespace(has_building_key_col=True, has_global_logit_col=True)
     monkeypatch.setattr(scoring, "resolve_rust_scorer_binary", lambda: pytest.fail("Owned scratch selected Rust"))
     assert phase._resolve_rust_binary(callbacks, availability, None) is None
+    assert phase._resolve_rust_binary(callbacks, availability, "affected") is None
+
+
+def test_eligible_partial_preparation_selects_rust_binary(monkeypatch):
+    """Unbound standalone partial refresh selects the compiled Rust scorer binary."""
+    monkeypatch.setattr(ordinary, "current", lambda: None)
+    monkeypatch.setattr(phase.candidate_preparation, "current", lambda: None)
+    monkeypatch.setattr(phase.candidate_preparation, "has_source_query", lambda: False)
+    monkeypatch.setattr(phase.source_policy, "_FACTORY", SimpleNamespace(get=lambda: None))
+    monkeypatch.setattr(phase.source_policy, "_PUBLISHER", SimpleNamespace(get=lambda: None))
+    monkeypatch.setattr(phase.preparation_admission, "_ADMISSION", SimpleNamespace(get=lambda: None))
+    database = SimpleNamespace(
+        _transaction_binding=lambda: None,
+        _reader_binding=lambda: None,
+        acquire_driver=lambda: None,
+    )
+    callbacks = SimpleNamespace(database=database, is_env_enabled=lambda *_: True)
+    availability = SimpleNamespace(has_building_key_col=True, has_global_logit_col=True)
+    monkeypatch.setattr(scoring, "resolve_rust_scorer_binary", lambda: "fake-rust-bin")
+    assert phase._resolve_rust_binary(callbacks, availability, "affected_npis") == "fake-rust-bin"
 
 
 @pytest.mark.asyncio
@@ -601,10 +647,17 @@ async def test_native_full_candidate_and_partial_published_weights(monkeypatch, 
         assert weaker_logit < scoring.BELOW_DEFAULT_LOGIT
         assert street_logit > weaker_logit
         _assert_supported_offices(dict(await writer.all(f"SELECT location_key,confidence_score FROM {schema}.offices")))
+        partial_ctx_by_key: dict = {}
         async with writer.transaction() if bound else nullcontext():
             await native._run_payer_corroboration_phase(
-                schema, "offices", context={}, affected_group_table="affected", **options_by_name
+                schema, "offices", context=partial_ctx_by_key, affected_group_table="affected", **options_by_name
             )
+        is_rust_used = "entity-address-unified rust v5 payer corroboration" in partial_ctx_by_key.get(
+            "phase_timings", {}
+        )
+        assert is_rust_used is (not bound)
+        assert "payer_source_stats" not in partial_ctx_by_key
+        assert "payer_source_stats_fitted" not in partial_ctx_by_key
         assert await writer.scalar(read_weight, location="40-practice") == pytest.approx(
             published_weight + 1.50, abs=1e-4
         )

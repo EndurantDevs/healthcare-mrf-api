@@ -482,37 +482,42 @@ fn compute_base_no_zero_ev(
     eff_has_pri_any: bool,
     is_organization: bool,
 ) -> f64 {
-    let mut base = V5_LOGIT_BIAS;
-    if b.has_cms_doctors {
-        let scale = 1.0 / f64::from(n_doc_bldgs.max(1)).powf(DOC_FANOUT_EXP);
-        base += W_CMS_DOCTORS * scale;
-        if b.has_pecos_ffs {
-            base += W_PECOS_FFS_CO_BONUS;
-        }
+    let doc_term = if b.has_cms_doctors {
+        let co_bonus = if b.has_pecos_ffs {
+            W_PECOS_FFS_CO_BONUS
+        } else {
+            0.0
+        };
+        W_CMS_DOCTORS / f64::from(n_doc_bldgs.max(1)).powf(DOC_FANOUT_EXP) + co_bonus
     } else if b.has_pecos_ffs {
-        let scale = 1.0 / f64::from(n_pecos_bldgs.max(1)).powf(PECOS_FANOUT_EXP);
-        base += W_PECOS_FFS * scale;
+        W_PECOS_FFS / f64::from(n_pecos_bldgs.max(1)).powf(PECOS_FANOUT_EXP)
     } else if n_doc_bldgs > 0 {
-        base += W_CMS_DOCTORS_ABSENT;
-    }
-
-    if b.eff_has_nppes_primary {
-        base += W_NPPES_PRIMARY;
-        if b.has_recent_nppes_primary {
-            base += W_RECENT_PRIMARY_HERE;
-        }
+        W_CMS_DOCTORS_ABSENT
+    } else {
+        0.0
+    };
+    let pri_term = if b.eff_has_nppes_primary {
+        let rec_bonus = if b.has_recent_nppes_primary {
+            W_RECENT_PRIMARY_HERE
+        } else {
+            0.0
+        };
+        W_NPPES_PRIMARY + rec_bonus
     } else if eff_has_pri_any {
-        base += W_NPPES_PRIMARY_ABSENT;
-    }
-
-    if !is_organization {
-        base += geo_distance_logit(
+        W_NPPES_PRIMARY_ABSENT
+    } else {
+        0.0
+    };
+    let geo_term = if is_organization {
+        0.0
+    } else {
+        geo_distance_logit(
             b.distance_to_anchor_miles,
             b.is_distance_anchor,
             b.moved_out_of_state,
-        );
-    }
-    base
+        )
+    };
+    V5_LOGIT_BIAS + doc_term + pri_term + geo_term
 }
 
 #[inline]
@@ -559,7 +564,6 @@ fn guard_without_payer(
         (0.0, 0.0)
     };
     let pn_eff_wo = saturate_negative_llr(pn_wo);
-    let z_pay_wo = pp_wo + pn_eff_wo;
     let rem_pres = b_state
         .n_present_informative_elig
         .saturating_sub(u32::from(is_pres));
@@ -583,7 +587,7 @@ fn guard_without_payer(
         pn_eff_wo,
         b_state.waived_abs_anchor,
     );
-    b_state.base_no_zero_ev + zero_ev + z_pay_wo + relief_wo
+    b_state.base_no_zero_ev + zero_ev + pp_wo + pn_eff_wo + relief_wo
 }
 
 /// Score all non-mail stage buildings for one NPI using V13 Two-Level GLS (`GLS-B`)
@@ -692,7 +696,6 @@ where
             (0.0, 0.0)
         };
         let pn_eff = saturate_negative_llr(pn);
-        let z_pay = pp + pn_eff;
         let base_no_zero_ev = compute_base_no_zero_ev(
             b,
             n_doc_bldgs,
@@ -715,7 +718,7 @@ where
         } else {
             0.0
         };
-        let guard_logit = base_no_zero_ev + zero_ev + z_pay;
+        let guard_logit = base_no_zero_ev + zero_ev + pp + pn_eff;
         b_states.push(BldgGlsState {
             base_no_zero_ev,
             waived_abs_anchor,
@@ -2197,6 +2200,135 @@ mod tests {
         assert!(
             out_hf[1].guard_logit < out[1].guard_logit - 0.1,
             "high-fanout guard did not suppress M3 relief"
+        );
+    }
+
+    #[test]
+    fn v13_float_grouping_matches_sql_left_associative_zero_winner_threshold() {
+        // 6 singleton informative families: 3 present [0.25, 0.25, 1.390625], 3 absent [-0.046875 x 3].
+        // Under SQL left-associative grouping ((base + zero_ev) + pp) + pn_eff, initial_guard_logit == -0.2
+        // exactly, so `< -0.20` is false and zero-winner relief must NOT fire.
+        let active: Vec<V11ActivePayer> = [
+            (0u16, 0.25_f64, -0.046875_f64),
+            (1, 0.25, -0.046875),
+            (2, 1.390625, -0.046875),
+            (3, 0.25, -0.046875),
+            (4, 0.25, -0.046875),
+            (5, 0.25, -0.046875),
+        ]
+        .into_iter()
+        .map(|(id, pos, neg)| V11ActivePayer {
+            channel: b'f',
+            parent_id: id,
+            family_id: id,
+            n_locs: 1,
+            rel: SourceReliability {
+                p: 0.70,
+                q: 0.22,
+                avg_locs_per_npi: 1.0,
+                n_npis: 1000,
+                llr_pos: pos,
+                llr_neg: neg,
+            },
+            is_informative: true,
+        })
+        .collect();
+        let bldgs = vec![V11BuildingInput {
+            has_cms_doctors: false,
+            has_pecos_ffs: false,
+            eff_has_nppes_primary: false,
+            has_recent_nppes_primary: false,
+            has_street_row: true,
+            state: *b"CA",
+            distance_to_anchor_miles: None,
+            is_distance_anchor: false,
+            moved_out_of_state: false,
+            present_payer_indices: vec![0, 1, 2],
+        }];
+        let out = score_npi_v11(&bldgs, &active, 0, 0, false, false, |_, _, _| false);
+        assert_eq!(out[0].guard_logit, -0.2_f64);
+
+        // Second boundary: CMS Doctors + PECOS co-bonus grouped inside CASE matches SQL
+        // base = -1.20 + (1.35 + 0.20) = 0.3500000000000001, so initial_guard_logit < -0.20
+        // triggers M3 zero-winner relief (score 49 instead of 45).
+        let active_doc: Vec<V11ActivePayer> = [
+            (0u16, 0.015625_f64, -0.1875_f64),
+            (1, 0.28125, -0.1875),
+            (2, 0.25, -0.1875),
+            (3, 0.25, -0.1875),
+            (4, 0.25, -0.1875),
+            (5, 0.25, -0.1875),
+            (6, 0.25, -0.1875),
+            (7, 0.25, -0.1875),
+            (8, 0.25, -0.1875),
+            (9, 0.25, -0.1875),
+            (10, 0.25, -0.171875),
+        ]
+        .into_iter()
+        .map(|(id, pos, neg)| V11ActivePayer {
+            channel: b'f',
+            parent_id: id,
+            family_id: id,
+            n_locs: 1,
+            rel: SourceReliability {
+                p: 0.70,
+                q: 0.22,
+                avg_locs_per_npi: 1.0,
+                n_npis: 1000,
+                llr_pos: pos,
+                llr_neg: neg,
+            },
+            is_informative: true,
+        })
+        .collect();
+        let bldgs_doc = vec![V11BuildingInput {
+            has_cms_doctors: true,
+            has_pecos_ffs: true,
+            eff_has_nppes_primary: false,
+            has_recent_nppes_primary: false,
+            has_street_row: true,
+            state: *b"CA",
+            distance_to_anchor_miles: None,
+            is_distance_anchor: false,
+            moved_out_of_state: false,
+            present_payer_indices: vec![0, 1],
+        }];
+        let out_doc = score_npi_v11(&bldgs_doc, &active_doc, 1, 1, false, false, |_, _, _| false);
+        assert_eq!(
+            crate::address_corroboration::score_from_logit(out_doc[0].pre_suite_logit),
+            49
+        );
+
+        // Third boundary: 6 singleton families under canonical alphabetical family_id order yield score 45.
+        let active_perm: Vec<V11ActivePayer> = [
+            (0u16, 88.0 / 128.0, -60.0 / 128.0),
+            (1, 224.0 / 128.0, -48.0 / 128.0),
+            (2, 26.0 / 128.0, -6.0 / 128.0),
+            (3, 88.0 / 128.0, -60.0 / 128.0),
+            (4, 224.0 / 128.0, -48.0 / 128.0),
+            (5, 26.0 / 128.0, -6.0 / 128.0),
+        ]
+        .into_iter()
+        .map(|(id, pos, neg)| V11ActivePayer {
+            channel: b'f',
+            parent_id: id,
+            family_id: id,
+            n_locs: 1,
+            rel: SourceReliability {
+                p: 0.70,
+                q: 0.22,
+                avg_locs_per_npi: 1.0,
+                n_npis: 1000,
+                llr_pos: pos,
+                llr_neg: neg,
+            },
+            is_informative: true,
+        })
+        .collect();
+        let out_perm = score_npi_v11(&bldgs, &active_perm, 0, 0, false, false, |_, _, _| false);
+        assert_eq!(
+            crate::address_corroboration::score_from_logit(out_perm[0].pre_suite_logit),
+            45
         );
     }
 }

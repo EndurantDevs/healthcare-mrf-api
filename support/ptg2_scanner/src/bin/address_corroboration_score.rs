@@ -18,7 +18,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 use ptg2_scanner::address_canon::{parse_street_and_unit_norm, ADDRESS_CANON_RULESET_VERSION};
@@ -52,7 +52,7 @@ use ptg2_scanner::address_corroboration_v9_suite::{
     CompatSigInterner, SiteOfficeSupport, SuiteConflictDecision,
 };
 
-const COPY_PROTOCOL: &str = "address-corroboration/8";
+const COPY_PROTOCOL: &str = "address-corroboration/9";
 const MIN_PARALLEL_INGEST_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const LOCAL_SHARD_FLUSH_BYTES: usize = 128 * 1024;
 
@@ -89,6 +89,7 @@ struct Args {
     scores_shards_dir: Option<PathBuf>,
     credits_out: Option<PathBuf>,
     stats_out: Option<PathBuf>,
+    stats_in: Option<PathBuf>,
     recent_cutoff: String,        // YYYY-MM-DD (reference - 24 months)
     stale_primary_cutoff: String, // YYYY-MM-DD (reference - 60 months)
     recent_12m_cutoff: String,    // YYYY-MM-DD (reference - 12 months)
@@ -306,6 +307,7 @@ fn parse_args() -> Result<Args, String> {
     let mut scores_shards_dir = None;
     let mut credits_out = None;
     let mut stats_out = None;
+    let mut stats_in = None;
     let mut recent_cutoff = default_recent_cutoff_iso();
     let mut stale_primary_cutoff: Option<String> = None;
     let mut recent_12m_cutoff: Option<String> = None;
@@ -334,6 +336,7 @@ fn parse_args() -> Result<Args, String> {
             "--scores-shards-dir" => scores_shards_dir = Some(PathBuf::from(next_val()?)),
             "--credits-out" => credits_out = Some(PathBuf::from(next_val()?)),
             "--stats-out" => stats_out = Some(PathBuf::from(next_val()?)),
+            "--stats-in" => stats_in = Some(PathBuf::from(next_val()?)),
             "--recent-cutoff" => recent_cutoff = next_val()?,
             "--stale-primary-cutoff" => stale_primary_cutoff = Some(next_val()?),
             "--recent-12m-cutoff" => recent_12m_cutoff = Some(next_val()?),
@@ -369,7 +372,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--keep-work" => keep_work = true,
             "--help" | "-h" => {
-                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--npi-taxonomy PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--recent-12m-cutoff YYYY-MM-DD] [--recent-6m-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 10] [--threads 8]".to_owned());
+                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--npi-taxonomy PATH] [--credits-out PATH] [--stats-out PATH] [--stats-in PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--recent-12m-cutoff YYYY-MM-DD] [--recent-6m-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 10] [--threads 8]".to_owned());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -403,6 +406,7 @@ fn parse_args() -> Result<Args, String> {
         scores_shards_dir,
         credits_out,
         stats_out,
+        stats_in,
         recent_cutoff,
         stale_primary_cutoff: resolved_stale_cutoff,
         recent_12m_cutoff: resolved_12m_cutoff,
@@ -499,14 +503,19 @@ impl ParentInterner {
         self.to_id.get(name).copied()
     }
 
-    fn intern(&mut self, name: String) -> u16 {
+    fn intern(&mut self, name: String) -> io::Result<u16> {
         if let Some(&id) = self.to_id.get(&name) {
-            return id;
+            return Ok(id);
         }
-        let id = self.names.len() as u16;
+        let id = u16::try_from(self.names.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("parent interner exceeded u16 capacity ({})", u16::MAX),
+            )
+        })?;
         self.names.push(name.clone());
         self.to_id.insert(name, id);
-        id
+        Ok(id)
     }
 
     /// Reassign numeric IDs in deterministic alphabetical order and return `old_id -> new_id`.
@@ -880,7 +889,7 @@ fn load_fhir_sources(
             Some(&r.api_base),
             None,
         );
-        let pid = interner.intern(parent);
+        let pid = interner.intern(parent)?;
         active_map.insert(r.source_id, pid);
     }
     Ok((active_map, dropped_ids))
@@ -1025,6 +1034,7 @@ struct HighRhoOut {
 
 #[derive(Serialize)]
 struct StatsReport {
+    calibration_mode: &'static str,
     canon_ruleset_version: u32,
     scoring_version: u32,
     building_identity_version: u32,
@@ -1299,9 +1309,521 @@ fn merge_sample_bldg_keys(dst: &mut HashMap<u64, String>, src: HashMap<u64, Stri
     }
 }
 
-fn intern_parent_shared(lock: &RwLock<ParentInterner>, name: String) -> u16 {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CoveredStatesField {
+    PgText(String),
+    List(Vec<Option<String>>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinnedStatEntryRaw {
+    channel: String,
+    parent_key: String,
+    #[serde(default)]
+    n_npis: Option<i64>,
+    #[serde(default)]
+    llr_pos: Option<f64>,
+    #[serde(default)]
+    llr_neg: Option<f64>,
+    #[serde(default, alias = "p")]
+    sensitivity_p: Option<f64>,
+    #[serde(default, alias = "q")]
+    false_positive_q: Option<f64>,
+    scoring_version: Option<i64>,
+    #[serde(default)]
+    canonical_parent_key: Option<String>,
+    #[serde(default)]
+    covered_states: Option<CoveredStatesField>,
+    high_rho_peers: Option<serde_json::Value>,
+}
+
+struct ValidatedPinnedStat {
+    channel: u8,
+    parent_key: String,
+    n_npis: u64,
+    llr_pos: Option<f32>,
+    llr_neg: Option<f32>,
+    sensitivity_p: Option<f32>,
+    false_positive_q: Option<f32>,
+    canonical_parent_key: Option<String>,
+    covered_states: Vec<[u8; 2]>,
+    family_key: String,
+}
+
+fn parse_valid_state_code(raw: &str) -> io::Result<[u8; 2]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_uppercase() && bytes[1].is_ascii_uppercase() {
+        Ok([bytes[0], bytes[1]])
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid covered_states element in --stats-in: {raw:?}"),
+        ))
+    }
+}
+
+fn parse_pg_array_states(raw: &str) -> io::Result<Vec<[u8; 2]>> {
+    let Some(inner) = raw.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed PostgreSQL covered_states array literal: {raw:?}"),
+        ));
+    };
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut states = Vec::new();
+    for part in inner.split(',') {
+        let token = if part.len() >= 2 && part.starts_with('"') && part.ends_with('"') {
+            &part[1..part.len() - 1]
+        } else {
+            part
+        };
+        let code = parse_valid_state_code(token)?;
+        if !states.contains(&code) {
+            states.push(code);
+        }
+    }
+    states.sort_unstable();
+    Ok(states)
+}
+
+fn parse_covered_states_field(field: Option<CoveredStatesField>) -> io::Result<Vec<[u8; 2]>> {
+    match field {
+        None => Ok(Vec::new()),
+        Some(CoveredStatesField::PgText(raw)) => parse_pg_array_states(&raw),
+        Some(CoveredStatesField::List(items)) => {
+            let mut states = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "NULL element in covered_states array in --stats-in",
+                    )
+                })?;
+                let code = parse_valid_state_code(&raw)?;
+                if !states.contains(&code) {
+                    states.push(code);
+                }
+            }
+            states.sort_unstable();
+            Ok(states)
+        }
+    }
+}
+
+fn parse_finite_f32_bounded(
+    val: Option<f64>,
+    field: &str,
+    parent: &str,
+    min_val: Option<f64>,
+    max_val: Option<f64>,
+) -> io::Result<Option<f32>> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if !v.is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("non-finite {field} for {parent:?} in --stats-in"),
+        ));
+    }
+    if min_val.is_some_and(|lo| v < lo) || max_val.is_some_and(|hi| v > hi) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("out-of-range {field} {v} for {parent:?} in --stats-in"),
+        ));
+    }
+    let narrowed = v as f32;
+    if !narrowed.is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("overflowing f32 {field} for {parent:?} in --stats-in"),
+        ));
+    }
+    Ok(Some(narrowed))
+}
+
+fn same_existing_file(a: &Path, b: &Path) -> io::Result<bool> {
+    if !(a.exists() && b.exists()) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ma = fs::metadata(a)?;
+        let mb = fs::metadata(b)?;
+        Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
+    }
+}
+
+fn resolve_normalized_path(p: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
+    if p.exists() {
+        return fs::canonicalize(p);
+    }
+    let mut cur = if p.is_absolute() {
+        PathBuf::new()
+    } else {
+        fs::canonicalize(env::current_dir()?)?
+    };
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if cur.exists() {
+                    cur = fs::canonicalize(&cur)?;
+                }
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if cur.exists() {
+                    cur = fs::canonicalize(&cur)?;
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn paths_alias_same_target(a: &Path, b: &Path) -> io::Result<bool> {
+    if a == b || same_existing_file(a, b)? {
+        return Ok(true);
+    }
+    let ra = resolve_normalized_path(a)?;
+    let rb = resolve_normalized_path(b)?;
+    Ok(ra == rb || same_existing_file(&ra, &rb)?)
+}
+
+fn ensure_outputs_do_not_alias_stats_in(args: &Args) -> io::Result<()> {
+    let Some(ref stats_in) = args.stats_in else {
+        return Ok(());
+    };
+    let mut candidates: Vec<(&'static str, PathBuf)> = Vec::new();
+    if let Some(ref p) = args.stats_out {
+        candidates.push(("--stats-out", p.clone()));
+    }
+    if let Some(ref p) = args.scores_out {
+        candidates.push(("--scores-out", p.clone()));
+    }
+    if let Some(ref p) = args.credits_out {
+        candidates.push(("--credits-out", p.clone()));
+    }
+    if let Some(ref dir) = args.scores_shards_dir {
+        candidates.push(("--scores-shards-dir", dir.clone()));
+        for sh in 0..args.shards {
+            candidates.push((
+                "--scores-shards-dir",
+                dir.join(format!("scores_{sh:03}.tsv")),
+            ));
+        }
+    }
+    candidates.push(("--work-dir", args.work_dir.clone()));
+    for sh in 0..args.shards {
+        for prefix in ["stage", "payer", "tax"] {
+            candidates.push(("--work-dir", shard_path(&args.work_dir, prefix, sh)));
+        }
+    }
+    for (flag, out_path) in candidates {
+        if paths_alias_same_target(stats_in, &out_path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{flag} ({}) must not alias --stats-in ({})",
+                    out_path.display(),
+                    stats_in.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_pinned_stats_raw(
+    raw_entries: Vec<PinnedStatEntryRaw>,
+) -> io::Result<Vec<ValidatedPinnedStat>> {
+    let mut validated = Vec::with_capacity(raw_entries.len());
+    let mut seen: HashSet<(u8, String)> = HashSet::with_capacity(raw_entries.len());
+    let mut root_keys: HashSet<(u8, String)> = HashSet::new();
+    let mut root_family_by_parent: HashMap<String, String> = HashMap::new();
+
+    for entry in raw_entries {
+        let ch = match entry.channel.as_str() {
+            "f" => b'f',
+            "m" => b'm',
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid channel {other:?} in --stats-in"),
+                ));
+            }
+        };
+        if entry.parent_key.trim().is_empty() || entry.parent_key.chars().count() > 128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid parent_key {:?} in --stats-in", entry.parent_key),
+            ));
+        }
+        if !seen.insert((ch, entry.parent_key.clone())) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "duplicate ({}, {:?}) entry in --stats-in",
+                    char::from(ch),
+                    entry.parent_key
+                ),
+            ));
+        }
+        if entry.scoring_version != Some(i64::from(SCORING_VERSION)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid scoring_version {:?} for {:?} in --stats-in (expected {})",
+                    entry.scoring_version, entry.parent_key, SCORING_VERSION
+                ),
+            ));
+        }
+        let family_key = entry
+            .high_rho_peers
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|obj| obj.get("_family"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty() && s.chars().count() <= 128)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "missing, blank, or over-length high_rho_peers._family for {:?} in --stats-in",
+                        entry.parent_key
+                    ),
+                )
+            })?
+            .to_owned();
+        let is_root = entry.canonical_parent_key.is_none();
+        let n_npis_raw = match entry.n_npis {
+            Some(v) => v,
+            None if is_root => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "missing n_npis for root {:?} in --stats-in",
+                        entry.parent_key
+                    ),
+                ));
+            }
+            None => 0,
+        };
+        if n_npis_raw < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "negative n_npis {n_npis_raw} for {:?} in --stats-in",
+                    entry.parent_key
+                ),
+            ));
+        }
+        let llr_pos =
+            parse_finite_f32_bounded(entry.llr_pos, "llr_pos", &entry.parent_key, Some(0.0), None)?;
+        if is_root && llr_pos.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "missing llr_pos for root {:?} in --stats-in",
+                    entry.parent_key
+                ),
+            ));
+        }
+        let llr_neg =
+            parse_finite_f32_bounded(entry.llr_neg, "llr_neg", &entry.parent_key, None, Some(0.0))?;
+        if is_root && llr_neg.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "missing llr_neg for root {:?} in --stats-in",
+                    entry.parent_key
+                ),
+            ));
+        }
+        let sensitivity_p = parse_finite_f32_bounded(
+            entry.sensitivity_p,
+            "sensitivity_p",
+            &entry.parent_key,
+            Some(0.0),
+            Some(1.0),
+        )?;
+        let false_positive_q = parse_finite_f32_bounded(
+            entry.false_positive_q,
+            "false_positive_q",
+            &entry.parent_key,
+            Some(0.0),
+            Some(1.0),
+        )?;
+        if let Some(ref canon) = entry.canonical_parent_key {
+            if canon.trim().is_empty() || canon.chars().count() > 128 || canon == &entry.parent_key
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid canonical_parent_key {canon:?} for {:?} in --stats-in",
+                        entry.parent_key
+                    ),
+                ));
+            }
+        } else {
+            root_keys.insert((ch, entry.parent_key.clone()));
+            if let Some(existing_fam) = root_family_by_parent.get(&entry.parent_key) {
+                if existing_fam != &family_key {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "cross-channel _family disagreement for {:?}: {:?} vs {:?}",
+                            entry.parent_key, existing_fam, family_key
+                        ),
+                    ));
+                }
+            } else {
+                root_family_by_parent.insert(entry.parent_key.clone(), family_key.clone());
+            }
+        }
+        let covered_states = parse_covered_states_field(entry.covered_states)?;
+        validated.push(ValidatedPinnedStat {
+            channel: ch,
+            parent_key: entry.parent_key,
+            n_npis: n_npis_raw as u64,
+            llr_pos,
+            llr_neg,
+            sensitivity_p,
+            false_positive_q,
+            canonical_parent_key: entry.canonical_parent_key,
+            covered_states,
+            family_key,
+        });
+    }
+
+    for entry in &validated {
+        if let Some(ref canon) = entry.canonical_parent_key
+            && !root_keys.contains(&(entry.channel, canon.clone()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "clone target ({}, {:?}) for {:?} is missing or not a root row in --stats-in",
+                    char::from(entry.channel),
+                    canon,
+                    entry.parent_key
+                ),
+            ));
+        }
+    }
+    Ok(validated)
+}
+
+fn load_pinned_stats(path: &Path) -> io::Result<Vec<ValidatedPinnedStat>> {
+    let f = BufReader::new(File::open(path)?);
+    let raw_entries: Vec<PinnedStatEntryRaw> = serde_json::from_reader(f).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to parse --stats-in {}: {err}", path.display()),
+        )
+    })?;
+    validate_pinned_stats_raw(raw_entries)
+}
+
+struct CalibrationState {
+    em: EmModel,
+    clone_map_f: HashMap<u16, u16>,
+    clone_map_m: HashMap<u16, u16>,
+    covered_states_map: HashMap<(u8, u16), Vec<[u8; 2]>>,
+    family_of: HashMap<u16, u16>,
+    echo_edges: Vec<ptg2_scanner::address_corroboration::EchoFamilyEdge>,
+    blocked_echo_family_merges: usize,
+}
+
+fn build_pinned_calibration(
+    entries: &[ValidatedPinnedStat],
+    interner: &ParentInterner,
+    default_fhir_rel: SourceReliability,
+    default_mrf_rel: SourceReliability,
+) -> CalibrationState {
+    let mut em = EmModel {
+        fhir: HashMap::new(),
+        mrf: HashMap::new(),
+        p_doc: 0.70,
+        q_doc: 0.09,
+        p_pri: 0.65,
+        q_pri: 0.06,
+    };
+    let mut clone_map_f = HashMap::new();
+    let mut clone_map_m = HashMap::new();
+    let mut covered_states_map = HashMap::new();
+    let mut family_of = HashMap::new();
+
+    for entry in entries {
+        let pid = interner
+            .lookup(&entry.parent_key)
+            .expect("pinned parent_key pre-interned");
+        if let Some(ref canon) = entry.canonical_parent_key {
+            let cid = interner
+                .lookup(canon)
+                .expect("pinned canonical_parent_key pre-interned");
+            if entry.channel == b'f' {
+                clone_map_f.insert(pid, cid);
+            } else {
+                clone_map_m.insert(pid, cid);
+            }
+            continue;
+        }
+        let defaults = if entry.channel == b'f' {
+            default_fhir_rel
+        } else {
+            default_mrf_rel
+        };
+        let rel = SourceReliability {
+            p: entry.sensitivity_p.map_or(defaults.p, f64::from),
+            q: entry.false_positive_q.map_or(defaults.q, f64::from),
+            avg_locs_per_npi: 2.0,
+            n_npis: entry.n_npis,
+            llr_pos: entry.llr_pos.map_or(defaults.llr_pos, f64::from),
+            llr_neg: entry.llr_neg.map_or(defaults.llr_neg, f64::from),
+        };
+        if entry.channel == b'f' {
+            em.fhir.insert(pid, rel);
+        } else {
+            em.mrf.insert(pid, rel);
+        }
+        if !entry.covered_states.is_empty() {
+            covered_states_map.insert((entry.channel, pid), entry.covered_states.clone());
+        }
+        let fam_id = interner
+            .lookup(&entry.family_key)
+            .expect("pinned _family pre-interned");
+        family_of.insert(pid, fam_id);
+    }
+
+    CalibrationState {
+        em,
+        clone_map_f,
+        clone_map_m,
+        covered_states_map,
+        family_of,
+        echo_edges: Vec::new(),
+        blocked_echo_family_merges: 0,
+    }
+}
+
+fn intern_parent_shared(lock: &RwLock<ParentInterner>, name: String) -> io::Result<u16> {
     if let Some(id) = lock.read().unwrap().lookup(&name) {
-        return id;
+        return Ok(id);
     }
     lock.write().unwrap().intern(name)
 }
@@ -1324,7 +1846,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .num_threads(args.threads)
         .build_global()
         .ok();
+    if args.stats_in.is_some() {
+        ensure_outputs_do_not_alias_stats_in(&args)?;
+    }
     fs::create_dir_all(&args.work_dir)?;
+    if let Some(ref dir) = args.scores_shards_dir {
+        fs::create_dir_all(dir)?;
+    }
+    let pinned_stats = match &args.stats_in {
+        Some(path) => {
+            ensure_outputs_do_not_alias_stats_in(&args)?;
+            Some(load_pinned_stats(path)?)
+        }
+        None => None,
+    };
+    let should_sample = pinned_stats.is_none();
 
     let mut interner = ParentInterner::new();
     let (fhir_src_map, dropped_fhir_sources) = if let Some(ref p) = args.fhir_sources {
@@ -1572,7 +2108,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 local_bufs.maybe_flush(sh, &stage_pool)?;
                 acc.total_rows += 1;
 
-                if !is_mail && npi % args.sample_mod == 0 {
+                if should_sample && !is_mail && npi % args.sample_mod == 0 {
                     acc.sample_bldg
                         .entry(base_bldg_hash)
                         .or_insert_with(|| bk.to_owned());
@@ -1746,10 +2282,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         acc.skipped += 1;
                         return Ok(());
                     };
-                    let Some(source_id) = pg_field_fast(cols[6]) else {
+                    let Some(source_id_cow) = pg_unescape_cow(cols[6]) else {
                         acc.skipped += 1;
                         return Ok(());
                     };
+                    let source_id = source_id_cow.as_ref();
                     if dropped_fhir_sources.contains(source_id) {
                         acc.stale += 1;
                         return Ok(());
@@ -1785,7 +2322,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         id
                     } else {
                         let p = normalize_payer_parent_key(Some(source_id), None, None);
-                        let id = intern_parent_shared(&interner_lock, p);
+                        let id = intern_parent_shared(&interner_lock, p)?;
                         fallback_src_cache.insert(source_id.to_owned(), id);
                         id
                     };
@@ -1807,7 +2344,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     local_bufs.maybe_flush(sh, &payer_pool)?;
                     acc.accepted += 1;
-                    if npi % args.sample_mod == 0 {
+                    if should_sample && npi % args.sample_mod == 0 {
                         acc.sample_bldg
                             .entry(base_bldg_hash)
                             .or_insert_with(|| bk.to_owned());
@@ -1930,14 +2467,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         *id
                     } else {
-                        let issuer_id = pg_field_fast(raw_issuer_id).unwrap_or("");
+                        let issuer_id_cow = pg_unescape_cow(raw_issuer_id);
+                        let issuer_id = issuer_id_cow.as_deref().unwrap_or("");
                         let issuer_name = pg_unescape_cow(raw_issuer_name);
-                        let issuer_name_str = issuer_name.as_deref().unwrap_or("");
+                        let issuer_name_str =
+                            issuer_name.as_deref().unwrap_or("").trim_matches(' ');
                         let source_url = pg_unescape_cow(raw_source_url);
                         let source_url_str = source_url.as_deref().unwrap_or("");
                         let (reg_company, reg_group) = issuer_parents
                             .get(issuer_id)
-                            .map(|(c, g)| (c.as_str(), g.as_str()))
+                            .map(|(c, g)| (c.trim_matches(' '), g.trim_matches(' ')))
                             .unwrap_or(("", ""));
                         let effective_org = if !issuer_name_str.is_empty()
                             && !issuer_name_str.bytes().all(|b| b.is_ascii_digit())
@@ -1962,7 +2501,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Some(source_url_str),
                             effective_group,
                         );
-                        let id = intern_parent_shared(&interner_lock, p);
+                        let id = intern_parent_shared(&interner_lock, p)?;
                         if mrf_key_cache.len() < 65_536 {
                             mrf_key_cache.insert(
                                 raw_hash,
@@ -1994,7 +2533,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     local_bufs.maybe_flush(sh, &payer_pool)?;
                     acc.accepted += 1;
-                    if npi % args.sample_mod == 0 {
+                    if should_sample && npi % args.sample_mod == 0 {
                         acc.sample_bldg
                             .entry(base_bldg_hash)
                             .or_insert_with(|| bk.to_owned());
@@ -2034,219 +2573,262 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     payer_pool.flush_all()?;
     let compat_interner = compat_interner_lock.into_inner().unwrap();
     let mut interner = interner_lock.into_inner().unwrap();
+    if let Some(ref entries) = pinned_stats {
+        for entry in entries {
+            interner.intern(entry.parent_key.clone())?;
+            if let Some(ref canon) = entry.canonical_parent_key {
+                interner.intern(canon.clone())?;
+            }
+            interner.intern(entry.family_key.clone())?;
+        }
+    }
     let parent_remap = interner.canonicalize_alphabetical();
-    for rows in sample_fhir_raw.values_mut() {
-        for r in rows.iter_mut() {
-            r.2 = parent_remap[r.2 as usize];
-        }
-    }
-    for rows in sample_mrf_raw.values_mut() {
-        for r in rows.iter_mut() {
-            r.2 = parent_remap[r.2 as usize];
-        }
-    }
-
-    // 2b. Resolve site-compatibility splits on the calibration sample before clone/EM fitting.
-    let (sample_anchors, mut sample_fhir, mut sample_mrf) = resolve_sample_sites(
-        sample_stage_raw,
-        sample_fhir_raw,
-        sample_mrf_raw,
-        &sample_bldg_keys,
-        &compat_interner,
-    );
-    drop(sample_bldg_keys);
-
-    // 3. Unsupervised clone clustering on non-anchor sample pairs (within channel).
-    sample_fhir.sort_unstable();
-    sample_fhir.dedup();
-    sample_mrf.sort_unstable();
-    sample_mrf.dedup();
-
-    let mut rare_f: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
-    for &(npi, bh, pid) in &sample_fhir {
-        let Some(bmap) = sample_anchors.get(&npi) else {
-            continue;
-        };
-        if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
-            rare_f.entry(pid).or_default().push((npi, bh));
-        }
-    }
-    let mut rare_m: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
-    for &(npi, bh, pid) in &sample_mrf {
-        let Some(bmap) = sample_anchors.get(&npi) else {
-            continue;
-        };
-        if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
-            rare_m.entry(pid).or_default().push((npi, bh));
-        }
-    }
-    let clone_map_f = cluster_clone_sources(&rare_f, args.clone_min_pairs);
-    let clone_map_m = cluster_clone_sources(&rare_m, args.clone_min_pairs);
-
-    // Apply clone remapping to sample pairs.
-    for r in &mut sample_fhir {
-        if let Some(&canon) = clone_map_f.get(&r.2) {
-            r.2 = canon;
-        }
-    }
-    sample_fhir.sort_unstable();
-    sample_fhir.dedup();
-    for r in &mut sample_mrf {
-        if let Some(&canon) = clone_map_m.get(&r.2) {
-            r.2 = canon;
-        }
-    }
-    sample_mrf.sort_unstable();
-    sample_mrf.dedup();
-
-    let covered_states_map = compute_covered_states(&sample_fhir, &sample_mrf, &sample_anchors);
-
-    // Build strict complete-linkage cross-channel echo families post-clone-collapse.
-    let mut non_anchor_by_parent: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
-    for &(npi, bh, pid) in &sample_fhir {
-        let Some(bmap) = sample_anchors.get(&npi) else {
-            continue;
-        };
-        if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
-            non_anchor_by_parent.entry(pid).or_default().push((npi, bh));
-        }
-    }
-    for &(npi, bh, pid) in &sample_mrf {
-        let Some(bmap) = sample_anchors.get(&npi) else {
-            continue;
-        };
-        if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
-            non_anchor_by_parent.entry(pid).or_default().push((npi, bh));
-        }
-    }
-    let (family_of, echo_edges, blocked_echo_family_merges) =
-        build_complete_link_echo_families_with_stats(
-            &non_anchor_by_parent,
-            ECHO_FAMILY_MIN_PAIRS,
-            ECHO_FAMILY_MIN_SHARED_NPIS,
-        );
-    drop(rare_f);
-    drop(rare_m);
-    drop(non_anchor_by_parent);
-
-    // Compute per-source avg_locs_per_npi from deduplicated sample & build EM inputs.
-    let mut sf_by_npi: HashMap<u64, Vec<(u64, u16)>> = HashMap::new();
-    let mut sf_pair_counts: HashMap<u16, (u64, HashSet<u64>)> = HashMap::new();
-    for &(npi, bh, pid) in &sample_fhir {
-        sf_by_npi.entry(npi).or_default().push((bh, pid));
-        let e = sf_pair_counts.entry(pid).or_insert((0, HashSet::new()));
-        e.0 += 1;
-        e.1.insert(npi);
-    }
-    let mut sm_by_npi: HashMap<u64, Vec<(u64, u16)>> = HashMap::new();
-    let mut sm_pair_counts: HashMap<u16, (u64, HashSet<u64>)> = HashMap::new();
-    for &(npi, bh, pid) in &sample_mrf {
-        sm_by_npi.entry(npi).or_default().push((bh, pid));
-        let e = sm_pair_counts.entry(pid).or_insert((0, HashSet::new()));
-        e.0 += 1;
-        e.1.insert(npi);
-    }
-    let sample_f_avg: HashMap<u16, (f64, u64)> = sf_pair_counts
-        .into_iter()
-        .map(|(k, (tot, ns))| {
-            let n = ns.len().max(1) as u64;
-            (k, (tot as f64 / n as f64, n * args.sample_mod))
-        })
-        .collect();
-    let sample_m_avg: HashMap<u16, (f64, u64)> = sm_pair_counts
-        .into_iter()
-        .map(|(k, (tot, ns))| {
-            let n = ns.len().max(1) as u64;
-            (k, (tot as f64 / n as f64, n * args.sample_mod))
-        })
-        .collect();
-
-    let mut anchor_npis: Vec<u64> = sample_anchors.keys().copied().collect();
-    anchor_npis.sort_unstable();
-    let mut em_samples: Vec<EmNpiSample> = Vec::with_capacity(anchor_npis.len());
-    for npi in anchor_npis {
-        let bmap = &sample_anchors[&npi];
-        let mut f_cnt: HashMap<u16, u32> = HashMap::new();
-        let mut f_by_b: HashMap<u64, Vec<u16>> = HashMap::new();
-        if let Some(fps) = sf_by_npi.get(&npi) {
-            for &(bh, pid) in fps {
-                *f_cnt.entry(pid).or_insert(0) += 1;
-                f_by_b.entry(bh).or_default().push(pid);
-            }
-        }
-        let mut m_cnt: HashMap<u16, u32> = HashMap::new();
-        let mut m_by_b: HashMap<u64, Vec<u16>> = HashMap::new();
-        if let Some(mps) = sm_by_npi.get(&npi) {
-            for &(bh, pid) in mps {
-                if f_cnt.contains_key(&pid) {
-                    continue; // NPI-level FHIR-overrides-MRF dedup
-                }
-                *m_cnt.entry(pid).or_insert(0) += 1;
-                m_by_b.entry(bh).or_default().push(pid);
-            }
-        }
-        let is_org = bmap.values().any(|m| m.is_org);
-        let has_doc_any = bmap.values().any(|m| m.has_doc);
-        let has_pri_any = bmap.values().any(|m| m.has_pri);
-        let mut bldg_hashes: Vec<u64> = bmap.keys().copied().collect();
-        bldg_hashes.sort_unstable();
-        let mut bldgs = Vec::new();
-        for bh in bldg_hashes {
-            let meta = bmap[&bh];
-            let mut fp = f_by_b.remove(&bh).unwrap_or_default();
-            let mut mp = m_by_b.remove(&bh).unwrap_or_default();
-            if !meta.has_doc && !meta.has_pri && fp.is_empty() && mp.is_empty() {
-                continue;
-            }
-            fp.sort_unstable();
-            mp.sort_unstable();
-            bldgs.push(EmBuildingSample {
-                has_doc: meta.has_doc,
-                has_pri: meta.has_pri,
-                state: meta.state,
-                fhir_parents: fp,
-                mrf_only_parents: mp,
-            });
-        }
-        if !bldgs.is_empty() {
-            let mut fhir_counts: Vec<(u16, u32)> = f_cnt.into_iter().collect();
-            fhir_counts.sort_unstable();
-            let mut mrf_only_counts: Vec<(u16, u32)> = m_cnt.into_iter().collect();
-            mrf_only_counts.sort_unstable();
-            em_samples.push(EmNpiSample {
-                is_org,
-                has_doc_any,
-                has_pri_any,
-                fhir_counts,
-                mrf_only_counts,
-                buildings: bldgs,
-            });
-        }
-    }
-    let em: EmModel = quantize_em_model(fit_dawid_skene_em_v12(
-        &em_samples,
-        &sample_f_avg,
-        &sample_m_avg,
-        &family_of,
-        &covered_states_map,
-        args.em_iters,
-    ));
     let default_fhir_rel = quantize_reliability_for_storage(SourceReliability::default_fhir());
     let default_mrf_rel = quantize_reliability_for_storage(SourceReliability::default_mrf());
-    eprintln!(
-        "[{:.1}s] fit V12 GLS-tempered EM ({} iters, {} sample NPIs, {} clone merges, {} echo edges)",
-        t0.elapsed().as_secs_f64(),
-        args.em_iters,
-        em_samples.len(),
-        clone_map_f.len() + clone_map_m.len(),
-        echo_edges.len()
-    );
-    drop(sample_anchors);
-    drop(sample_fhir);
-    drop(sample_mrf);
-    drop(sf_by_npi);
-    drop(sm_by_npi);
-    drop(em_samples);
+    let is_pinned = pinned_stats.is_some();
+    let CalibrationState {
+        em,
+        clone_map_f,
+        clone_map_m,
+        covered_states_map,
+        family_of,
+        echo_edges,
+        blocked_echo_family_merges,
+    } = if let Some(ref entries) = pinned_stats {
+        drop(sample_stage_raw);
+        drop(sample_fhir_raw);
+        drop(sample_mrf_raw);
+        drop(sample_bldg_keys);
+        let state = build_pinned_calibration(entries, &interner, default_fhir_rel, default_mrf_rel);
+        eprintln!(
+            "[{:.1}s] loaded pinned calibration ({} entries, {} clone merges, {} echo mappings)",
+            t0.elapsed().as_secs_f64(),
+            entries.len(),
+            state.clone_map_f.len() + state.clone_map_m.len(),
+            state.family_of.len()
+        );
+        state
+    } else {
+        for rows in sample_fhir_raw.values_mut() {
+            for r in rows.iter_mut() {
+                r.2 = parent_remap[r.2 as usize];
+            }
+        }
+        for rows in sample_mrf_raw.values_mut() {
+            for r in rows.iter_mut() {
+                r.2 = parent_remap[r.2 as usize];
+            }
+        }
+
+        // 2b. Resolve site-compatibility splits on the calibration sample before clone/EM fitting.
+        let (sample_anchors, mut sample_fhir, mut sample_mrf) = resolve_sample_sites(
+            sample_stage_raw,
+            sample_fhir_raw,
+            sample_mrf_raw,
+            &sample_bldg_keys,
+            &compat_interner,
+        );
+        drop(sample_bldg_keys);
+
+        // 3. Unsupervised clone clustering on non-anchor sample pairs (within channel).
+        sample_fhir.sort_unstable();
+        sample_fhir.dedup();
+        sample_mrf.sort_unstable();
+        sample_mrf.dedup();
+
+        let mut rare_f: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
+        for &(npi, bh, pid) in &sample_fhir {
+            let Some(bmap) = sample_anchors.get(&npi) else {
+                continue;
+            };
+            if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
+                rare_f.entry(pid).or_default().push((npi, bh));
+            }
+        }
+        let mut rare_m: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
+        for &(npi, bh, pid) in &sample_mrf {
+            let Some(bmap) = sample_anchors.get(&npi) else {
+                continue;
+            };
+            if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
+                rare_m.entry(pid).or_default().push((npi, bh));
+            }
+        }
+        let clone_map_f = cluster_clone_sources(&rare_f, args.clone_min_pairs);
+        let clone_map_m = cluster_clone_sources(&rare_m, args.clone_min_pairs);
+
+        // Apply clone remapping to sample pairs.
+        for r in &mut sample_fhir {
+            if let Some(&canon) = clone_map_f.get(&r.2) {
+                r.2 = canon;
+            }
+        }
+        sample_fhir.sort_unstable();
+        sample_fhir.dedup();
+        for r in &mut sample_mrf {
+            if let Some(&canon) = clone_map_m.get(&r.2) {
+                r.2 = canon;
+            }
+        }
+        sample_mrf.sort_unstable();
+        sample_mrf.dedup();
+
+        let covered_states_map = compute_covered_states(&sample_fhir, &sample_mrf, &sample_anchors);
+
+        // Build strict complete-linkage cross-channel echo families post-clone-collapse.
+        let mut non_anchor_by_parent: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
+        for &(npi, bh, pid) in &sample_fhir {
+            let Some(bmap) = sample_anchors.get(&npi) else {
+                continue;
+            };
+            if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
+                non_anchor_by_parent.entry(pid).or_default().push((npi, bh));
+            }
+        }
+        for &(npi, bh, pid) in &sample_mrf {
+            let Some(bmap) = sample_anchors.get(&npi) else {
+                continue;
+            };
+            if !bmap.get(&bh).is_some_and(|m| m.is_any_anchor()) {
+                non_anchor_by_parent.entry(pid).or_default().push((npi, bh));
+            }
+        }
+        let (family_of, echo_edges, blocked_echo_family_merges) =
+            build_complete_link_echo_families_with_stats(
+                &non_anchor_by_parent,
+                ECHO_FAMILY_MIN_PAIRS,
+                ECHO_FAMILY_MIN_SHARED_NPIS,
+            );
+        drop(rare_f);
+        drop(rare_m);
+        drop(non_anchor_by_parent);
+
+        // Compute per-source avg_locs_per_npi from deduplicated sample & build EM inputs.
+        let mut sf_by_npi: HashMap<u64, Vec<(u64, u16)>> = HashMap::new();
+        let mut sf_pair_counts: HashMap<u16, (u64, HashSet<u64>)> = HashMap::new();
+        for &(npi, bh, pid) in &sample_fhir {
+            sf_by_npi.entry(npi).or_default().push((bh, pid));
+            let e = sf_pair_counts.entry(pid).or_insert((0, HashSet::new()));
+            e.0 += 1;
+            e.1.insert(npi);
+        }
+        let mut sm_by_npi: HashMap<u64, Vec<(u64, u16)>> = HashMap::new();
+        let mut sm_pair_counts: HashMap<u16, (u64, HashSet<u64>)> = HashMap::new();
+        for &(npi, bh, pid) in &sample_mrf {
+            sm_by_npi.entry(npi).or_default().push((bh, pid));
+            let e = sm_pair_counts.entry(pid).or_insert((0, HashSet::new()));
+            e.0 += 1;
+            e.1.insert(npi);
+        }
+        let sample_f_avg: HashMap<u16, (f64, u64)> = sf_pair_counts
+            .into_iter()
+            .map(|(k, (tot, ns))| {
+                let n = ns.len().max(1) as u64;
+                (k, (tot as f64 / n as f64, n * args.sample_mod))
+            })
+            .collect();
+        let sample_m_avg: HashMap<u16, (f64, u64)> = sm_pair_counts
+            .into_iter()
+            .map(|(k, (tot, ns))| {
+                let n = ns.len().max(1) as u64;
+                (k, (tot as f64 / n as f64, n * args.sample_mod))
+            })
+            .collect();
+
+        let mut anchor_npis: Vec<u64> = sample_anchors.keys().copied().collect();
+        anchor_npis.sort_unstable();
+        let mut em_samples: Vec<EmNpiSample> = Vec::with_capacity(anchor_npis.len());
+        for npi in anchor_npis {
+            let bmap = &sample_anchors[&npi];
+            let mut f_cnt: HashMap<u16, u32> = HashMap::new();
+            let mut f_by_b: HashMap<u64, Vec<u16>> = HashMap::new();
+            if let Some(fps) = sf_by_npi.get(&npi) {
+                for &(bh, pid) in fps {
+                    *f_cnt.entry(pid).or_insert(0) += 1;
+                    f_by_b.entry(bh).or_default().push(pid);
+                }
+            }
+            let mut m_cnt: HashMap<u16, u32> = HashMap::new();
+            let mut m_by_b: HashMap<u64, Vec<u16>> = HashMap::new();
+            if let Some(mps) = sm_by_npi.get(&npi) {
+                for &(bh, pid) in mps {
+                    if f_cnt.contains_key(&pid) {
+                        continue; // NPI-level FHIR-overrides-MRF dedup
+                    }
+                    *m_cnt.entry(pid).or_insert(0) += 1;
+                    m_by_b.entry(bh).or_default().push(pid);
+                }
+            }
+            let is_org = bmap.values().any(|m| m.is_org);
+            let has_doc_any = bmap.values().any(|m| m.has_doc);
+            let has_pri_any = bmap.values().any(|m| m.has_pri);
+            let mut bldg_hashes: Vec<u64> = bmap.keys().copied().collect();
+            bldg_hashes.sort_unstable();
+            let mut bldgs = Vec::new();
+            for bh in bldg_hashes {
+                let meta = bmap[&bh];
+                let mut fp = f_by_b.remove(&bh).unwrap_or_default();
+                let mut mp = m_by_b.remove(&bh).unwrap_or_default();
+                if !meta.has_doc && !meta.has_pri && fp.is_empty() && mp.is_empty() {
+                    continue;
+                }
+                fp.sort_unstable();
+                mp.sort_unstable();
+                bldgs.push(EmBuildingSample {
+                    has_doc: meta.has_doc,
+                    has_pri: meta.has_pri,
+                    state: meta.state,
+                    fhir_parents: fp,
+                    mrf_only_parents: mp,
+                });
+            }
+            if !bldgs.is_empty() {
+                let mut fhir_counts: Vec<(u16, u32)> = f_cnt.into_iter().collect();
+                fhir_counts.sort_unstable();
+                let mut mrf_only_counts: Vec<(u16, u32)> = m_cnt.into_iter().collect();
+                mrf_only_counts.sort_unstable();
+                em_samples.push(EmNpiSample {
+                    is_org,
+                    has_doc_any,
+                    has_pri_any,
+                    fhir_counts,
+                    mrf_only_counts,
+                    buildings: bldgs,
+                });
+            }
+        }
+        let em: EmModel = quantize_em_model(fit_dawid_skene_em_v12(
+            &em_samples,
+            &sample_f_avg,
+            &sample_m_avg,
+            &family_of,
+            &covered_states_map,
+            args.em_iters,
+        ));
+        eprintln!(
+            "[{:.1}s] fit V12 GLS-tempered EM ({} iters, {} sample NPIs, {} clone merges, {} echo edges)",
+            t0.elapsed().as_secs_f64(),
+            args.em_iters,
+            em_samples.len(),
+            clone_map_f.len() + clone_map_m.len(),
+            echo_edges.len()
+        );
+        drop(sample_anchors);
+        drop(sample_fhir);
+        drop(sample_mrf);
+        drop(sf_by_npi);
+        drop(sm_by_npi);
+        drop(em_samples);
+        CalibrationState {
+            em,
+            clone_map_f,
+            clone_map_m,
+            covered_states_map,
+            family_of,
+            echo_edges,
+            blocked_echo_family_merges,
+        }
+    };
 
     // 4. Score all K shards in parallel via Rayon and stream outputs safely.
     let scores_file = match args.scores_out {
@@ -3080,105 +3662,111 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(ref sp) = args.stats_out {
-        let mut sources = Vec::new();
-        for (&pid, &sr) in &em.fhir {
-            let cov = covered_states_map
-                .get(&(b'f', pid))
-                .map_or(&[][..], Vec::as_slice);
-            let fam_root = interner.name(family_of.get(&pid).copied().unwrap_or(pid));
-            sources.push(SourceStatOut {
-                channel: "f".to_owned(),
-                parent_key: interner.name(pid).to_owned(),
-                n_npis: sr.n_npis,
-                avg_locs_per_npi: (sr.avg_locs_per_npi * 1000.0).round() / 1000.0,
-                p: (sr.p * 1_000_000.0).round() / 1_000_000.0,
-                q: (sr.q * 1_000_000.0).round() / 1_000_000.0,
-                llr_pos: (sr.llr_pos * 1_000_000.0).round() / 1_000_000.0,
-                llr_neg: (sr.llr_neg * 1_000_000.0).round() / 1_000_000.0,
-                covered_states: format_covered_states(cov),
-                high_rho_peers: Some(format_echo_family_meta(fam_root)),
+        let (sources, clone_merges, echo_families, high_rho_pairs) = if is_pinned {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let mut sources = Vec::new();
+            for (&pid, &sr) in &em.fhir {
+                let cov = covered_states_map
+                    .get(&(b'f', pid))
+                    .map_or(&[][..], Vec::as_slice);
+                let fam_root = interner.name(family_of.get(&pid).copied().unwrap_or(pid));
+                sources.push(SourceStatOut {
+                    channel: "f".to_owned(),
+                    parent_key: interner.name(pid).to_owned(),
+                    n_npis: sr.n_npis,
+                    avg_locs_per_npi: (sr.avg_locs_per_npi * 1000.0).round() / 1000.0,
+                    p: (sr.p * 1_000_000.0).round() / 1_000_000.0,
+                    q: (sr.q * 1_000_000.0).round() / 1_000_000.0,
+                    llr_pos: (sr.llr_pos * 1_000_000.0).round() / 1_000_000.0,
+                    llr_neg: (sr.llr_neg * 1_000_000.0).round() / 1_000_000.0,
+                    covered_states: format_covered_states(cov),
+                    high_rho_peers: Some(format_echo_family_meta(fam_root)),
+                });
+            }
+            for (&pid, &sr) in &em.mrf {
+                let cov = covered_states_map
+                    .get(&(b'm', pid))
+                    .map_or(&[][..], Vec::as_slice);
+                let fam_root = interner.name(family_of.get(&pid).copied().unwrap_or(pid));
+                sources.push(SourceStatOut {
+                    channel: "m".to_owned(),
+                    parent_key: interner.name(pid).to_owned(),
+                    n_npis: sr.n_npis,
+                    avg_locs_per_npi: (sr.avg_locs_per_npi * 1000.0).round() / 1000.0,
+                    p: (sr.p * 1_000_000.0).round() / 1_000_000.0,
+                    q: (sr.q * 1_000_000.0).round() / 1_000_000.0,
+                    llr_pos: (sr.llr_pos * 1_000_000.0).round() / 1_000_000.0,
+                    llr_neg: (sr.llr_neg * 1_000_000.0).round() / 1_000_000.0,
+                    covered_states: format_covered_states(cov),
+                    high_rho_peers: Some(format_echo_family_meta(fam_root)),
+                });
+            }
+            sources.sort_by(|a, b| {
+                b.n_npis
+                    .cmp(&a.n_npis)
+                    .then_with(|| a.parent_key.cmp(&b.parent_key))
             });
-        }
-        for (&pid, &sr) in &em.mrf {
-            let cov = covered_states_map
-                .get(&(b'm', pid))
-                .map_or(&[][..], Vec::as_slice);
-            let fam_root = interner.name(family_of.get(&pid).copied().unwrap_or(pid));
-            sources.push(SourceStatOut {
-                channel: "m".to_owned(),
-                parent_key: interner.name(pid).to_owned(),
-                n_npis: sr.n_npis,
-                avg_locs_per_npi: (sr.avg_locs_per_npi * 1000.0).round() / 1000.0,
-                p: (sr.p * 1_000_000.0).round() / 1_000_000.0,
-                q: (sr.q * 1_000_000.0).round() / 1_000_000.0,
-                llr_pos: (sr.llr_pos * 1_000_000.0).round() / 1_000_000.0,
-                llr_neg: (sr.llr_neg * 1_000_000.0).round() / 1_000_000.0,
-                covered_states: format_covered_states(cov),
-                high_rho_peers: Some(format_echo_family_meta(fam_root)),
-            });
-        }
-        sources.sort_by(|a, b| {
-            b.n_npis
-                .cmp(&a.n_npis)
-                .then_with(|| a.parent_key.cmp(&b.parent_key))
-        });
 
-        let mut clone_merges = Vec::new();
-        for (&src_id, &dst_id) in &clone_map_f {
-            clone_merges.push(CloneMergeOut {
-                channel: "f".to_owned(),
-                source_parent: interner.name(src_id).to_owned(),
-                merged_into: interner.name(dst_id).to_owned(),
+            let mut clone_merges = Vec::new();
+            for (&src_id, &dst_id) in &clone_map_f {
+                clone_merges.push(CloneMergeOut {
+                    channel: "f".to_owned(),
+                    source_parent: interner.name(src_id).to_owned(),
+                    merged_into: interner.name(dst_id).to_owned(),
+                });
+            }
+            for (&src_id, &dst_id) in &clone_map_m {
+                clone_merges.push(CloneMergeOut {
+                    channel: "m".to_owned(),
+                    source_parent: interner.name(src_id).to_owned(),
+                    merged_into: interner.name(dst_id).to_owned(),
+                });
+            }
+            clone_merges.sort_by(|a, b| {
+                a.channel
+                    .cmp(&b.channel)
+                    .then_with(|| a.source_parent.cmp(&b.source_parent))
             });
-        }
-        for (&src_id, &dst_id) in &clone_map_m {
-            clone_merges.push(CloneMergeOut {
-                channel: "m".to_owned(),
-                source_parent: interner.name(src_id).to_owned(),
-                merged_into: interner.name(dst_id).to_owned(),
-            });
-        }
-        clone_merges.sort_by(|a, b| {
-            a.channel
-                .cmp(&b.channel)
-                .then_with(|| a.source_parent.cmp(&b.source_parent))
-        });
 
-        let mut fam_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (&pid, &root) in &family_of {
-            fam_groups
-                .entry(interner.name(root).to_owned())
-                .or_default()
-                .push(interner.name(pid).to_owned());
-        }
-        let mut echo_families: Vec<Vec<String>> = fam_groups
-            .into_values()
-            .filter(|members| members.len() > 1)
-            .map(|mut members| {
-                members.sort();
-                members.dedup();
-                members
-            })
-            .collect();
-        echo_families.sort();
+            let mut fam_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (&pid, &root) in &family_of {
+                fam_groups
+                    .entry(interner.name(root).to_owned())
+                    .or_default()
+                    .push(interner.name(pid).to_owned());
+            }
+            let mut echo_families: Vec<Vec<String>> = fam_groups
+                .into_values()
+                .filter(|members| members.len() > 1)
+                .map(|mut members| {
+                    members.sort();
+                    members.dedup();
+                    members
+                })
+                .collect();
+            echo_families.sort();
 
-        let high_rho_pairs = echo_edges
-            .into_iter()
-            .take(HIGH_RHO_DIAGNOSTIC_MAX_PAIRS)
-            .map(|edge| HighRhoOut {
-                left_channel: "cross".to_owned(),
-                left_parent: interner.name(edge.left_parent).to_owned(),
-                right_channel: "cross".to_owned(),
-                right_parent: interner.name(edge.right_parent).to_owned(),
-                rho: (edge.similarity * 10000.0).round() / 10000.0,
-                shared_npis: edge.shared_npis,
-            })
-            .collect();
+            let high_rho_pairs = echo_edges
+                .into_iter()
+                .take(HIGH_RHO_DIAGNOSTIC_MAX_PAIRS)
+                .map(|edge| HighRhoOut {
+                    left_channel: "cross".to_owned(),
+                    left_parent: interner.name(edge.left_parent).to_owned(),
+                    right_channel: "cross".to_owned(),
+                    right_parent: interner.name(edge.right_parent).to_owned(),
+                    rho: (edge.similarity * 10000.0).round() / 10000.0,
+                    shared_npis: edge.shared_npis,
+                })
+                .collect();
+            (sources, clone_merges, echo_families, high_rho_pairs)
+        };
 
         let mut dropped: Vec<String> = dropped_fhir_sources.into_iter().collect();
         dropped.sort();
 
         let report = StatsReport {
+            calibration_mode: if is_pinned { "pinned" } else { "fitted" },
             canon_ruleset_version: u32::from(ADDRESS_CANON_RULESET_VERSION),
             scoring_version: SCORING_VERSION,
             building_identity_version: BUILDING_IDENTITY_VERSION,
@@ -3383,5 +3971,111 @@ mod copy_escape_tests {
             Some("2025-12-17".to_owned()),
         )
         .is_err());
+    }
+
+    #[test]
+    fn pinned_stats_validation_and_interner_capacity_fail_closed() {
+        let valid_json = format!(
+            r#"[
+              {{"channel":"f","parent_key":"ORG:ROOT","n_npis":500,"llr_pos":1.23456789,"llr_neg":-0.375,
+                "sensitivity_p":null,"false_positive_q":null,"scoring_version":{SCORING_VERSION},
+                "canonical_parent_key":null,"covered_states":"{{CA,TX}}","high_rho_peers":{{"_family":"ORG:FAM"}}}},
+              {{"channel":"m","parent_key":"ORG:ROOT","n_npis":0,"llr_pos":0.0,"llr_neg":0.0,
+                "scoring_version":{SCORING_VERSION},"canonical_parent_key":null,"covered_states":["NY"],
+                "high_rho_peers":{{"_family":"ORG:FAM"}}}},
+              {{"channel":"f","parent_key":"ORG:CLONE","n_npis":0,"llr_pos":1.23456789,"llr_neg":-0.375,
+                "scoring_version":{SCORING_VERSION},"canonical_parent_key":"ORG:ROOT","covered_states":"{{}}",
+                "high_rho_peers":{{"_family":"ORG:FAM"}}}}
+            ]"#
+        );
+        let raw: Vec<PinnedStatEntryRaw> = serde_json::from_str(&valid_json).expect("valid");
+        let validated = validate_pinned_stats_raw(raw).expect("validated");
+        assert_eq!(validated.len(), 3);
+        assert_eq!(validated[0].covered_states, vec![*b"CA", *b"TX"]);
+        assert_eq!(validated[0].llr_pos, Some(1.23456789_f64 as f32));
+        assert_eq!(validated[1].covered_states, vec![*b"NY"]);
+        assert!(validated[2].covered_states.is_empty());
+        assert!(validate_pinned_stats_raw(Vec::new())
+            .expect("empty")
+            .is_empty());
+
+        // Multibyte UTF-8 key (>128 bytes but <=128 chars) must be accepted to match PostgreSQL varchar(128).
+        let mb_key = format!("HOST:{}", "é".repeat(120));
+        assert!(mb_key.len() > 128 && mb_key.chars().count() == 125);
+        let mb_json = format!(
+            r#"[{{"channel":"f","parent_key":"{mb_key}","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,
+                 "sensitivity_p":0.8,"false_positive_q":0.1,"scoring_version":{SCORING_VERSION},
+                 "canonical_parent_key":null,"covered_states":null,"high_rho_peers":{{"_family":"{mb_key}"}}}}]"#
+        );
+        let mb_raw: Vec<PinnedStatEntryRaw> = serde_json::from_str(&mb_json).expect("mb valid");
+        assert_eq!(validate_pinned_stats_raw(mb_raw).expect("mb ok").len(), 1);
+
+        let over_128 = "X".repeat(129);
+        let invalid_cases = [
+            // Unknown field rejected by deny_unknown_fields
+            format!(
+                r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}},"extra":1}}]"#
+            ),
+            // Wrong version
+            r#"[{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":12,"high_rho_peers":{"_family":"A"}}]"#.to_owned(),
+            // Bad channel
+            format!(r#"[{{"channel":"x","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            // Duplicate (channel, parent_key)
+            format!(
+                r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}},
+                   {{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#
+            ),
+            // Blank or >128-char _family
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"  "}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"{over_128}"}}}}]"#),
+            // Missing required numeric fields on populated root
+            format!(r#"[{{"channel":"f","parent_key":"A","llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            // Out-of-range probabilities (including sub-f32-precision violations validated on f64)
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"sensitivity_p":1.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"sensitivity_p":1.00000001,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"false_positive_q":-0.01,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"false_positive_q":-1e-50,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            // Negative llr_pos (including sub-f32 underflow)
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":-0.1,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":-1e-50,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            // Positive llr_neg (including sub-f32 underflow)
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":0.1,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":1e-50,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            // Self-clone
+            format!(r#"[{{"channel":"f","parent_key":"A","canonical_parent_key":"A","scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            // Dangling clone target
+            format!(r#"[{{"channel":"f","parent_key":"A","canonical_parent_key":"B","scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"B"}}}}]"#),
+            // 2-hop clone chain
+            format!(
+                r#"[{{"channel":"f","parent_key":"R","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"R"}}}},
+                   {{"channel":"f","parent_key":"C1","canonical_parent_key":"R","scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"R"}}}},
+                   {{"channel":"f","parent_key":"C2","canonical_parent_key":"C1","scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"R"}}}}]"#
+            ),
+            // Cross-channel _family disagreement
+            format!(
+                r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"F1"}}}},
+                   {{"channel":"m","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"F2"}}}}]"#
+            ),
+            // Malformed covered_states
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"covered_states":"{{ca}}","scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"covered_states":"CA","scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+            format!(r#"[{{"channel":"f","parent_key":"A","n_npis":10,"llr_pos":1.0,"llr_neg":-0.5,"covered_states":["CA",null],"scoring_version":{SCORING_VERSION},"high_rho_peers":{{"_family":"A"}}}}]"#),
+        ];
+        for bad in invalid_cases {
+            let parsed: Result<Vec<PinnedStatEntryRaw>, _> = serde_json::from_str(&bad);
+            let res = parsed
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                .and_then(validate_pinned_stats_raw);
+            assert!(res.is_err(), "expected validation failure for {bad}");
+        }
+
+        // Verify ParentInterner refuses silent u16 wrap at capacity.
+        let mut interner = ParentInterner::new();
+        for idx in 0..=usize::from(u16::MAX) {
+            interner.intern(format!("P{idx}")).expect("within u16");
+        }
+        assert!(interner.intern("OVERFLOW".to_owned()).is_err());
     }
 }

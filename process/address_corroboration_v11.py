@@ -715,17 +715,17 @@ def _gls_family_totals_ctes_sql() -> str:
         SELECT npi, building_key, family_key,
                COUNT(*)::int AS n_c,
                COUNT(*) FILTER (WHERE is_present)::int AS n_pres_c,
-               SUM(e_pos)::double precision AS s_pos_c,
-               SUM(e_neg)::double precision AS s_neg_c,
+               SUM(e_pos ORDER BY ch COLLATE "C" ASC, parent_key COLLATE "C" ASC)::double precision AS s_pos_c,
+               SUM(e_neg ORDER BY ch COLLATE "C" ASC, parent_key COLLATE "C" ASC)::double precision AS s_neg_c,
                ({dc_expr}) AS d_c
           FROM bldg_elig_payers
          GROUP BY npi, building_key, family_key
     ),
     bldg_gls_totals AS MATERIALIZED (
         SELECT npi, building_key,
-               SUM(n_c::double precision / d_c)::double precision AS h_sum,
-               SUM(s_pos_c / d_c)::double precision AS num_pos_sum,
-               SUM(s_neg_c / d_c)::double precision AS num_neg_sum,
+               SUM(n_c::double precision / d_c ORDER BY family_key COLLATE "C" ASC)::double precision AS h_sum,
+               SUM(s_pos_c / d_c ORDER BY family_key COLLATE "C" ASC)::double precision AS num_pos_sum,
+               SUM(s_neg_c / d_c ORDER BY family_key COLLATE "C" ASC)::double precision AS num_neg_sum,
                COUNT(*) FILTER (WHERE n_pres_c > 0)::int AS pos_family_count
           FROM bldg_family_gls
          GROUP BY npi, building_key
@@ -1147,9 +1147,7 @@ def _base_no_zero_ev_py(
 ) -> float:
     base = -1.20
     if bldg.has_cms_doctors:
-        base += 1.35 / (max(1, n_doc_bldgs) ** 0.25)
-        if bldg.has_pecos_ffs:
-            base += 0.20
+        base += 1.35 / (max(1, n_doc_bldgs) ** 0.25) + (0.20 if bldg.has_pecos_ffs else 0.0)
     elif bldg.has_pecos_ffs:
         base += 0.90 / (max(1, n_pecos_bldgs) ** 0.25)
     elif n_doc_bldgs > 0:
@@ -1233,16 +1231,22 @@ def _build_state_gls_map(
         norm_st = _normalize_state_code(bldg.state)
         if norm_st in gls_by_state:
             continue
-        eligible_indices = [
-            idx
-            for idx, payer in enumerate(active_payers)
-            if payer.is_informative and not is_regionally_skipped(payer, norm_st)
-        ]
+        eligible_indices = sorted(
+            (
+                idx
+                for idx, payer in enumerate(active_payers)
+                if payer.is_informative and not is_regionally_skipped(payer, norm_st)
+            ),
+            key=lambda idx: (active_payers[idx].channel, active_payers[idx].parent_key),
+        )
         count_by_family: dict[str, int] = defaultdict(int)
         for idx in eligible_indices:
             count_by_family[active_payers[idx].family_key] += 1
-        h_sum = sum(nc / gls_family_denom(nc) for nc in count_by_family.values())
-        gls_by_state[norm_st] = (eligible_indices, dict(count_by_family), h_sum)
+        ordered_counts_by_family = dict(sorted(count_by_family.items()))
+        h_sum = 0.0
+        for nc in ordered_counts_by_family.values():
+            h_sum += nc / gls_family_denom(nc)
+        gls_by_state[norm_st] = (eligible_indices, ordered_counts_by_family, h_sum)
     return gls_by_state
 
 
@@ -1279,9 +1283,13 @@ def _compute_gls_evidence_terms(
     count_by_family: Mapping[str, int],
     h_sum: float,
 ) -> tuple[float, float, float, float]:
-    """Return ``(num_pos, num_neg, pp, pn_eff)`` from per-family LLR sums."""
-    num_pos = sum(fam_pos_by_key.get(fam_key, 0.0) / gls_family_denom(nc) for fam_key, nc in count_by_family.items())
-    num_neg = sum(fam_neg_by_key.get(fam_key, 0.0) / gls_family_denom(nc) for fam_key, nc in count_by_family.items())
+    """Return ``(num_pos, num_neg, pp, pn_eff)`` from per-family LLR sums using left-to-right binary64 adds."""
+    num_pos = 0.0
+    num_neg = 0.0
+    for fam_key, nc in count_by_family.items():
+        denom_c = gls_family_denom(nc)
+        num_pos += fam_pos_by_key.get(fam_key, 0.0) / denom_c
+        num_neg += fam_neg_by_key.get(fam_key, 0.0) / denom_c
     if h_sum <= 0.0:
         return num_pos, num_neg, 0.0, 0.0
     denom = 1.0 + GLS_RHO0 * h_sum
