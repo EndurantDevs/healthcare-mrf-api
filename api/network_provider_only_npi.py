@@ -9,13 +9,19 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import sanic
-from sqlalchemy import false, select
+from sqlalchemy import false, select, text
 
 from api.network_address_scope import (
     current_network_address_scope,
+    scoped_address_parameters,
     scoped_address_relation_sql,
     scoped_discovery_address_relation_sql,
     scoped_public_base_address_relation_sql,
+)
+from api.network_provider_only_location_policy import (
+    PO_FALLBACK_ROW_FLAG,
+    qualify_provider_only_addresses,
+    service_area_state_sql,
 )
 from api.network_provider_only_scope import (
     PO_DISCOVERY_VERSION,
@@ -68,6 +74,7 @@ class NpiAddressBatchQuery:
     extra_filters: Sequence[Any]
     type_clause: Any
     order_by_columns: Sequence[Any] = ()
+    include_payer_logits: bool = False
 
 
 def require_po_session(session: Any = None) -> Any:
@@ -89,9 +96,10 @@ async def execute_public_base_stmt(
     session: Any,
     cap_deadline: Callable[[Any], Awaitable[Any]],
     read_fn: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]],
+    include_payer_logits: bool = False,
 ) -> Any:
     """Execute a SQLAlchemy SELECT rewritten against the pinned public base address relation."""
-    rewritten = scoped_public_base_statement(stmt, po_scope)
+    rewritten = scoped_public_base_statement(stmt, po_scope, include_payer_logits=include_payer_logits)
     po_session = require_po_session(session)
     await cap_deadline(po_session)
     return await read_fn(lambda: po_session.execute(rewritten))
@@ -102,7 +110,7 @@ def append_po_cursor_scope(
     network_scope: Any,
     po_geo_source: str | None,
 ) -> None:
-    """Bind provider-only discovery version, network split, and geo source into nearby cursors."""
+    """Bind provider-only discovery version, network split, policy, and geo source into nearby cursors."""
     if not getattr(network_scope, "has_provider_only", False):
         return
     po_scope = network_scope.provider_only
@@ -113,6 +121,7 @@ def append_po_cursor_scope(
                 PO_DISCOVERY_VERSION,
                 po_scope.pure_po_network_ids,
                 po_scope.mixed_network_ids,
+                po_scope.location_policy.fingerprint(),
                 po_geo_source or "",
             ),
         )
@@ -130,10 +139,337 @@ def resolve_list_po_address_table(
     if not (getattr(network_scope, "has_provider_only", False) and is_list_unified):
         return address_table_sql
     if getattr(network_scope, "is_pure_provider_only", False):
-        return scoped_public_base_address_relation_sql()
+        po_scope = network_scope.provider_only
+        needs_payer_logits = bool(
+            po_scope.location_policy.corroboration_payer_keys
+            and (not list_unified_cols or "payer_positive_logits" in list_unified_cols)
+        )
+        return scoped_public_base_address_relation_sql(include_payer_logits=needs_payer_logits)
     return scoped_discovery_address_relation_sql(
         has_inferred_npi=(not list_unified_cols or "inferred_npi" in list_unified_cols)
     )
+
+
+def list_po_service_area_clause(
+    network_scope: Any,
+    *,
+    min_score: int,
+    score_explicit: bool,
+    available_columns: set[str] | frozenset[str] | None = None,
+    alias: str = "c",
+) -> str | None:
+    """Return the SQL regional state fence for pure provider-only list/count reads when active."""
+    if not getattr(network_scope, "is_pure_provider_only", False):
+        return None
+    if score_explicit and int(min_score) == 0:
+        return None
+    po_scope = getattr(network_scope, "provider_only", None)
+    if po_scope is None or not po_scope.location_policy.service_area_states:
+        return None
+    has_state_code = bool(available_columns and "state_code" in available_columns)
+    return service_area_state_sql(alias, has_state_code=has_state_code)
+
+
+def append_list_po_service_area(
+    address_clauses: list[str],
+    network_scope: Any,
+    *,
+    min_score: int,
+    score_explicit: bool,
+    available_columns: set[str] | frozenset[str] | None = None,
+) -> None:
+    """Append the regional PO state fence to list/count SQL clauses when active."""
+    po_state_clause = list_po_service_area_clause(
+        network_scope,
+        min_score=min_score,
+        score_explicit=score_explicit,
+        available_columns=available_columns,
+    )
+    if po_state_clause is not None:
+        address_clauses.append(po_state_clause)
+
+
+def list_candidate_columns(
+    base_columns: Sequence[str],
+    network_scope: Any,
+    *,
+    is_unified_search: bool,
+    available_columns: set[str] | frozenset[str] | None,
+) -> tuple[str, ...]:
+    """Build lightweight list candidate columns, adding payer_positive_logits only when PO policy needs it."""
+    needs_payer_logits = bool(
+        is_unified_search
+        and getattr(network_scope, "is_pure_provider_only", False)
+        and network_scope.provider_only.location_policy.corroboration_payer_keys
+        and (not available_columns or "payer_positive_logits" in available_columns)
+    )
+    extra_columns = ("entity_name", "source_record_ids", "address_sources")
+    if needs_payer_logits:
+        extra_columns = (*extra_columns, "payer_positive_logits")
+    return tuple(dict.fromkeys((*base_columns, *extra_columns)))
+
+
+def list_finalize_options(
+    network_scope: Any,
+    filters_by_name: Mapping[str, Any],
+    *,
+    minimum: int,
+    min_score: int,
+    score_explicit: bool,
+    mode_flags: tuple[bool, bool],
+) -> dict[str, Any]:
+    """Assemble list location qualification and site-collapse options for one page."""
+    from api.npi_address_score_helpers import PUBLIC_ADDRESS_SITE_KEY
+    from api.npi_address_site_collapse import can_fold_site_specificity
+
+    is_fast_card_mode, has_narrowed_filter = mode_flags
+    return {
+        "can_collapse": (
+            not is_fast_card_mode
+            and not filters_by_name.get("address_key")
+            and not filters_by_name.get(PUBLIC_ADDRESS_SITE_KEY)
+        ),
+        "can_fold_specificity": can_fold_site_specificity(
+            network_scope,
+            min_address_sources=minimum,
+            has_insurance_filter=has_narrowed_filter,
+        ),
+        "min_score": min_score,
+        "score_explicit": score_explicit,
+        "is_fast_card_mode": is_fast_card_mode,
+    }
+
+
+def is_fast_list_card_mode(view_mode: str | None, page_import_context: Any, network_scope: Any) -> bool:
+    """Disable single-row fast card shortcut for provider-only scopes so qualification sees all candidates."""
+    return (
+        view_mode == "card" and page_import_context is None and not getattr(network_scope, "has_provider_only", False)
+    )
+
+
+def _list_moved_guard_candidate_npis(
+    provider_results: Sequence[Mapping[str, Any]],
+    corroboration_payers: frozenset[str],
+) -> list[int]:
+    from api.network_provider_only_location_policy import has_payer_corroboration
+
+    candidate_npis: list[int] = []
+    for provider_result in provider_results:
+        raw_npi = provider_result.get("npi")
+        candidates = provider_result.get("_address_candidates") or ()
+        if raw_npi is None or not candidates:
+            continue
+        if any(has_payer_corroboration(candidate, corroboration_payers) for candidate in candidates):
+            continue
+        candidate_npis.append(int(raw_npi))
+    return sorted(set(candidate_npis))
+
+
+async def attach_list_po_moved_npis(
+    session: Any,
+    network_scope: Any,
+    provider_results: Sequence[Mapping[str, Any]],
+    options_by_name: dict[str, Any],
+    available_columns: set[str] | frozenset[str] | None,
+) -> None:
+    """Detect moved providers on a list page using unfiltered public same-payer evidence."""
+    if not getattr(network_scope, "has_provider_only", False):
+        return
+    if options_by_name.get("score_explicit") and int(options_by_name.get("min_score", 0)) == 0:
+        return
+    policy = getattr(network_scope.provider_only, "location_policy", None)
+    if policy is None or not (policy.corroboration_payer_keys and policy.moved_provider_guard):
+        return
+    if available_columns is not None and "payer_positive_logits" not in available_columns:
+        return
+    if session is None or not hasattr(session, "execute"):
+        return
+    check_npis = _list_moved_guard_candidate_npis(provider_results, policy.corroboration_payer_keys)
+    if not check_npis:
+        return
+    from api.network_provider_only_location_policy import has_payer_corroboration
+
+    public_sql = scoped_public_base_address_relation_sql(include_payer_logits=True)
+    has_inferred = available_columns is None or "inferred_npi" in available_columns
+    npi_select = "COALESCE(c.npi, c.inferred_npi)" if has_inferred else "c.npi"
+    npi_where = (
+        "(c.npi = ANY(:_po_moved_npis) OR c.inferred_npi = ANY(:_po_moved_npis))"
+        if has_inferred
+        else "c.npi = ANY(:_po_moved_npis)"
+    )
+    query_sql = (
+        f"SELECT {npi_select} AS provider_npi, c.payer_positive_logits "
+        f"FROM {public_sql} AS c WHERE {npi_where} AND c.payer_positive_logits IS NOT NULL"
+    )
+    query_result = await session.execute(
+        text(query_sql),
+        scoped_address_parameters({"_po_moved_npis": check_npis}),
+    )
+    moved_npis = {
+        int(row_map["provider_npi"])
+        for row_item in query_result.all()
+        if (row_map := getattr(row_item, "_mapping", row_item)).get("provider_npi") is not None
+        and has_payer_corroboration(
+            {"payer_positive_logits": row_map.get("payer_positive_logits")},
+            policy.corroboration_payer_keys,
+        )
+    }
+    if moved_npis:
+        options_by_name["moved_po_npis"] = frozenset(moved_npis)
+
+
+async def prepare_list_finalize_options(
+    network_scope: Any,
+    filters_by_name: Mapping[str, Any],
+    provider_results: Sequence[Mapping[str, Any]],
+    *,
+    session: Any,
+    available_columns: set[str] | frozenset[str] | None,
+    score_and_mode: tuple[int, int, bool, bool, bool],
+) -> dict[str, Any]:
+    """Build list location qualification options and resolve moved-provider suppression for the page."""
+    minimum, min_score, score_explicit, is_fast_card_mode, has_narrowed_filter = score_and_mode
+    options_by_name = list_finalize_options(
+        network_scope,
+        filters_by_name,
+        minimum=minimum,
+        min_score=min_score,
+        score_explicit=score_explicit,
+        mode_flags=(is_fast_card_mode, has_narrowed_filter),
+    )
+    await attach_list_po_moved_npis(session, network_scope, provider_results, options_by_name, available_columns)
+    return options_by_name
+
+
+async def finalize_list_page_candidates(
+    provider_results: Sequence[dict[str, Any]],
+    network_scope: Any,
+    filters_by_name: Mapping[str, Any],
+    *,
+    session_and_cols: tuple[Any, set[str] | frozenset[str] | None],
+    score_and_mode: tuple[int, int, bool, bool, bool, int],
+    rank_candidates: Callable[[Sequence[dict[str, Any]]], list[dict[str, Any]]],
+) -> None:
+    """Rank, qualify, and attach selected locations onto every provider row on one list page."""
+    request_session, available_columns = session_and_cols
+    minimum, min_score, score_explicit, is_fast_card_mode, has_narrowed_filter, default_limit = score_and_mode
+    options_by_name = await prepare_list_finalize_options(
+        network_scope,
+        filters_by_name,
+        provider_results,
+        session=request_session,
+        available_columns=available_columns,
+        score_and_mode=(minimum, min_score, score_explicit, is_fast_card_mode, has_narrowed_filter),
+    )
+    for provider_result in provider_results:
+        provider_result["do_business_as"] = provider_result.get("do_business_as") or []
+        address_candidates = provider_result.pop("_address_candidates", [])
+        ranked_locations = finalize_list_ranked_locations(
+            rank_candidates(address_candidates),
+            network_scope=network_scope,
+            npi=provider_result.get("npi"),
+            options_by_name=options_by_name,
+        )
+        candidates_are_complete = bool(provider_result.pop("_address_candidates_complete", False))
+        raw_address_total = int(provider_result.pop("_address_total", 0) or 0)
+        address_total = (
+            len(ranked_locations) if candidates_are_complete else max(raw_address_total, len(ranked_locations))
+        )
+        provider_result["_selected_locations"] = ranked_locations[:default_limit]
+        provider_result["_selected_location_total"] = address_total
+
+
+def sync_list_root_address(
+    provider_result: dict[str, Any],
+    finalized_locations: Sequence[Mapping[str, Any]],
+    address_column_keys: Sequence[str],
+    network_scope: Any,
+) -> None:
+    """Sync the winning list location onto the provider root or clear rejected PO root fields."""
+    from api.npi_address_score_helpers import _clear_root_address_fields, _sync_root_winner_address_fields
+
+    if finalized_locations:
+        _sync_root_winner_address_fields(provider_result, finalized_locations[0])
+    elif getattr(network_scope, "has_provider_only", False):
+        _clear_root_address_fields(provider_result, address_column_keys)
+
+
+def finalize_list_ranked_locations(
+    ranked_locations: list[dict[str, Any]],
+    *,
+    network_scope: Any,
+    npi: int | None,
+    options_by_name: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Qualify provider-only list addresses or collapse same-site office variants."""
+    if getattr(network_scope, "has_provider_only", False):
+        if options_by_name["is_fast_card_mode"]:
+            return ranked_locations
+        policy = network_scope.provider_only.location_policy
+        moved_npis = options_by_name.get("moved_po_npis") or frozenset()
+        pre_score_rows = (
+            [{"payer_positive_logits": {next(iter(policy.corroboration_payer_keys)): 1.0}}]
+            if npi is not None and int(npi) in moved_npis and policy.corroboration_payer_keys
+            else None
+        )
+        return qualify_provider_only_addresses(
+            ranked_locations,
+            pre_score_addresses=pre_score_rows,
+            policy=policy,
+            is_pure_provider_only=network_scope.is_pure_provider_only,
+            min_score=int(options_by_name["min_score"]),
+            score_explicit=bool(options_by_name["score_explicit"]),
+            npi=npi,
+            allow_premise_collapse=bool(options_by_name["can_collapse"]),
+        )
+    if not options_by_name["can_collapse"]:
+        return ranked_locations
+    from api.npi_address_site_collapse import collapse_same_site_addresses
+
+    collapsed_locations, _ = collapse_same_site_addresses(
+        ranked_locations,
+        npi=npi,
+        allow_specificity_fold=bool(options_by_name["can_fold_specificity"]),
+        is_ranked=True,
+    )
+    return collapsed_locations
+
+
+def finalize_detail_locations(
+    addresses: list[dict[str, Any]],
+    pre_score_addresses: Sequence[dict[str, Any]],
+    network_scope: Any,
+    npi: int,
+    *,
+    detail_flags: tuple[bool, int, bool, int, int | None],
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Qualify provider-only detail addresses or collapse same-site office variants."""
+    is_flat_unkeyed, min_score, score_explicit, minimum, score_fallback_floor = detail_flags
+    if getattr(network_scope, "has_provider_only", False):
+        effective_min_score = score_fallback_floor if score_fallback_floor is not None else min_score
+        qualified = qualify_provider_only_addresses(
+            addresses,
+            pre_score_addresses=pre_score_addresses,
+            policy=network_scope.provider_only.location_policy,
+            is_pure_provider_only=network_scope.is_pure_provider_only,
+            min_score=effective_min_score,
+            score_explicit=score_explicit,
+            npi=npi,
+            allow_premise_collapse=is_flat_unkeyed,
+        )
+        return qualified, (score_fallback_floor if qualified else None)
+    if not is_flat_unkeyed:
+        return addresses, score_fallback_floor
+    from api.npi_address_site_collapse import can_fold_site_specificity, collapse_same_site_addresses
+
+    collapsed_addresses, _ = collapse_same_site_addresses(
+        addresses,
+        npi=npi,
+        allow_specificity_fold=can_fold_site_specificity(network_scope, min_address_sources=minimum),
+        ambiguity_rows=pre_score_addresses,
+        is_ranked=True,
+    )
+    return collapsed_addresses, score_fallback_floor
 
 
 def resolve_po_plan_member(network_scope: Any, plan_member_sql: str | None) -> str | None:
@@ -326,10 +662,15 @@ def combined_ordered_list_page_sql(
     has_inferred_npi: bool = True,
     taxonomy_join: str = "",
     office_prefix_membership_sql: str | None = None,
+    apply_po_service_area: bool = True,
 ) -> str:
     """Return an exact top-(limit+start) UNION page splitting explicit-office and PO list arms."""
     npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
     clauses_sql = " AND ".join(f"({clause})" for clause in clauses) if clauses else "TRUE"
+    po_clauses = list(clauses)
+    if apply_po_service_area and po_scope.location_policy.service_area_states:
+        po_clauses.append(service_area_state_sql("c", has_state_code=False))
+    po_clauses_sql = " AND ".join(f"({clause})" for clause in po_clauses) if po_clauses else "TRUE"
     join_sql = f" {taxonomy_join}" if taxonomy_join else ""
     full_office_arm = (
         f"SELECT DISTINCT {npi_expr} AS npi "
@@ -346,7 +687,9 @@ def combined_ordered_list_page_sql(
     )
     arms = [
         office_arm,
-        *_combined_po_list_arms(po_scope, clauses_sql, has_inferred_npi=has_inferred_npi, taxonomy_join=taxonomy_join),
+        *_combined_po_list_arms(
+            po_scope, po_clauses_sql, has_inferred_npi=has_inferred_npi, taxonomy_join=taxonomy_join
+        ),
     ]
     union_body = " UNION ".join(f"({arm})" for arm in arms)
     return f"SELECT npi FROM ({union_body}) AS _po_combined_page ORDER BY npi LIMIT :limit OFFSET :start"
@@ -392,6 +735,7 @@ def build_combined_list_plain_page(
         has_inferred_npi=has_inferred_npi,
         taxonomy_join=taxonomy_join,
         office_prefix_membership_sql=office_prefix_membership_sql,
+        apply_po_service_area=(filters.get("min_address_score") != 0),
     )
     hydration_source = combined_list_hydration_source(
         scope, schema_name, address_source, address_table_sql, has_inferred_npi=has_inferred_npi
@@ -445,11 +789,19 @@ def prepare_nearby_po_filters(
     extra_filters: list[str],
     plan_member_sql: str | None,
     provider_search: Any,
+    *,
+    score_filter: tuple[int, bool] | None = None,
+    min_score: int = 45,
+    score_explicit: bool = False,
 ) -> tuple[str | None, Any]:
-    """Apply pure-PO probe or custom-shadow filters and select the office branch geo projection."""
+    """Apply pure-PO probe, regional fence, or custom-shadow filters and select the office branch geo projection."""
     if po_scope is None:
         return plan_member_sql, provider_search
+    if score_filter is not None:
+        min_score, score_explicit = score_filter
     if po_scope.is_pure_provider_only:
+        if po_scope.location_policy.service_area_states and not (score_explicit and int(min_score) == 0):
+            extra_filters.append(service_area_state_sql("a", has_state_code=False))
         if provider_search is None:
             extra_filters.append(pure_provider_only_npi_probe_sql(po_scope, npi_expr="a.npi"))
             return None, provider_search
@@ -462,10 +814,17 @@ def prepare_nearby_po_filters(
 
 
 def _initial_po_geo_filters(
-    po_scope: Any, base_extra_filters: Sequence[str], provider_search: Any
+    po_scope: Any,
+    base_extra_filters: Sequence[str],
+    provider_search: Any,
+    *,
+    min_score: int = 45,
+    score_explicit: bool = False,
 ) -> tuple[list[str], str | None]:
     """Build initial provider-only geo filter list and optional pure-PO member subquery."""
     po_filters = list(base_extra_filters)
+    if po_scope.location_policy.service_area_states and not (score_explicit and int(min_score) == 0):
+        po_filters.append(service_area_state_sql("a", has_state_code=False))
     if provider_search is not None and po_scope.custom_relation_sql is not None:
         shadow_predicate = custom_shadow_exclusion_sql(po_scope, "a").removeprefix(" AND ")
         if shadow_predicate:
@@ -514,7 +873,13 @@ async def build_combined_po_branch(
     """Build the public-office NearbySqlQuery branch for combined office + provider-only geo search."""
     po_scope = context.po_scope
     po_address_table_sql = scoped_public_base_address_relation_sql()
-    po_filters, po_member_sql = _initial_po_geo_filters(po_scope, context.base_extra_filters, context.provider_search)
+    po_filters, po_member_sql = _initial_po_geo_filters(
+        po_scope,
+        context.base_extra_filters,
+        context.provider_search,
+        min_score=context.min_score,
+        score_explicit=context.is_score_explicit,
+    )
     po_plan_pos = context.base_plan_pos
     _, po_has_provider_proj, po_source_shift = prepare_nearby_projection_filters(
         po_filters,
@@ -562,7 +927,13 @@ def append_po_counted_with(counted_with: tuple[Any, ...], po_scope: Any, provide
     effective_source = provider_search.table_sql if provider_search is not None else po_scope.base_relation_sql
     return (
         *counted_with,
-        (PO_DISCOVERY_VERSION, po_scope.pure_po_network_ids, po_scope.mixed_network_ids, effective_source),
+        (
+            PO_DISCOVERY_VERSION,
+            po_scope.pure_po_network_ids,
+            po_scope.mixed_network_ids,
+            po_scope.location_policy.fingerprint(),
+            effective_source,
+        ),
     )
 
 
@@ -748,8 +1119,13 @@ async def execute_npi_address_batch(
         session=po_session,
         cap_deadline=hooks.cap_deadline,
         read_fn=hooks.read_fn,
+        include_payer_logits=query.include_payer_logits,
     )
     public_by_npi = map_rows(po_result)
+    for npi_address_rows in public_by_npi.values():
+        for address_row in npi_address_rows:
+            if isinstance(address_row, dict):
+                address_row[PO_FALLBACK_ROW_FLAG] = True
     if active_scope.is_pure_provider_only:
         return public_by_npi
     return {
@@ -794,6 +1170,16 @@ async def fetch_location_candidates_map(
         if address_model is not EntityAddressUnified or "premise_key" not in existing_columns:
             return {}
         extra_filters.append(address_table.c.premise_key == options_by_name["address_site_key"])
+    active_scope = current_network_address_scope()
+    po_scope = (
+        getattr(active_scope, "provider_only", None) if getattr(active_scope, "has_provider_only", False) else None
+    )
+    include_payer_logits = bool(
+        po_scope is not None
+        and address_model is EntityAddressUnified
+        and po_scope.location_policy.corroboration_payer_keys
+        and "payer_positive_logits" in existing_columns
+    )
     query = NpiAddressBatchQuery(
         address_model,
         address_table,
@@ -802,6 +1188,7 @@ async def fetch_location_candidates_map(
         existing_columns,
         extra_filters,
         hooks.detail_address_type_clause(address_model, address_table),
+        include_payer_logits=include_payer_logits,
     )
     return await execute_npi_address_batch(
         query,

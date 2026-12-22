@@ -30,6 +30,11 @@ def source_row(adapter, observed_at):
         "seed_source": adapter.ENTRY_ID,
         "seed_source_detail": adapter.ADAPTER_ID,
         "seed_source_url": adapter.ENDPOINT_SCOPE,
+        **(
+            {"corroboration_eligible": bool(adapter.CORROBORATION_ELIGIBLE)}
+            if hasattr(adapter, "CORROBORATION_ELIGIBLE")
+            else {}
+        ),
         "metadata_json": {
             "provider_directory_source_entry_id": adapter.ENTRY_ID,
             "provider_directory_transport": adapter.TRANSPORT,

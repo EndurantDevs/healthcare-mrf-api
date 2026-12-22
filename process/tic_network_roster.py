@@ -4,11 +4,13 @@
 import argparse
 import fnmatch
 import gzip
+import hashlib
 import json
 import sys
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 from zipfile import ZipFile, is_zipfile
 
 import ijson
@@ -84,6 +86,109 @@ def _validate_undefined_groups(
             raise ValueError(f"tic_roster_provider_reference_unavailable: {undefined_count} rated groups")
 
 
+def _tin_digest(group: Mapping[str, Any]) -> str | None:
+    """Return a SHA-256 digest of a valid normalized provider-group TIN, never persisting raw EINs."""
+    tin = group.get("tin")
+    if not isinstance(tin, Mapping):
+        return None
+    tin_type = str(tin.get("type") or "").strip().lower()
+    raw_value = str(tin.get("value") or "").strip()
+    if any(ch.isdigit() and not ch.isascii() for ch in raw_value):
+        return None
+    digits = "".join(ch for ch in raw_value if ch.isascii() and ch.isdigit())
+    if len(digits) < 9 or set(digits) <= {"0"} or set(digits) <= {"9"}:
+        return None
+    if tin_type not in {"ein", "npi"}:
+        tin_type = "ein" if len(digits) == 9 else "npi"
+    return hashlib.sha256(f"{tin_type}:{digits}".encode("ascii")).hexdigest()
+
+
+def _record_provider_groups(
+    groups: Any,
+    members: set[Any],
+    tin_groups: dict[str, set[str]] | None,
+) -> None:
+    for group in groups or ():
+        if not isinstance(group, Mapping):
+            continue
+        raw_npis = group.get("npi") or ()
+        members.update(raw_npis)
+        if tin_groups is None:
+            continue
+        digest = _tin_digest(group)
+        if digest is None:
+            continue
+        valid_group_npis = [npi_str for raw in raw_npis if is_valid_npi(npi_str := str(raw))]
+        if valid_group_npis:
+            tin_groups.setdefault(digest, set()).update(valid_group_npis)
+
+
+def _read_rated_members(
+    path: Path,
+    *,
+    excluded_network_names: frozenset[str] = frozenset(),
+    undefined_groups: int = 0,
+    max_undefined_groups: int | None = None,
+    max_undefined_ratio: float | None = None,
+    zip_member: str | None = None,
+    collect_tin_groups: bool = False,
+) -> tuple[set[str], dict[str, set[str]], dict[str, int]]:
+    rated_ids, npis, excluded_npis = set(), set(), set()
+    tin_groups: dict[str, set[str]] | None = {} if collect_tin_groups else None
+    with ZipFile(path) if is_zipfile(path) else nullcontext() as archive:
+        for rate in _iter_items(path, archive, "in_network.item.negotiated_rates.item", zip_member=zip_member):
+            rated_ids.update(rate.get("provider_references", ()))
+            _record_provider_groups(rate.get("provider_groups", ()), npis, tin_groups)
+        undefined_ids = set(rated_ids)
+        for reference in _iter_items(path, archive, "provider_references.item", zip_member=zip_member):
+            if reference["provider_group_id"] not in rated_ids:
+                continue
+            undefined_ids.discard(reference["provider_group_id"])
+            names = reference.get("network_name")
+            is_excluded = bool(names and excluded_network_names.issuperset(names))
+            _record_provider_groups(
+                _provider_groups(reference, archive),
+                excluded_npis if is_excluded else npis,
+                None if is_excluded else tin_groups,
+            )
+    _validate_undefined_groups(
+        len(undefined_ids),
+        len(rated_ids),
+        undefined_groups=undefined_groups,
+        max_undefined_groups=max_undefined_groups,
+        max_undefined_ratio=max_undefined_ratio,
+    )
+    npis = {str(npi) for npi in npis}
+    valid_npis = {npi for npi in npis if is_valid_npi(npi)}
+    counts_by_exclusion = {
+        "invalid_npis": len(npis) - len(valid_npis),
+        "excluded_network_npis": len({str(npi) for npi in excluded_npis} - npis),
+        "undefined_groups": len(undefined_ids),
+    }
+    return valid_npis, (tin_groups if tin_groups is not None else {}), counts_by_exclusion
+
+
+def read_rated_provider_groups(
+    path: Path,
+    *,
+    excluded_network_names: frozenset[str] = frozenset(),
+    undefined_groups: int = 0,
+    max_undefined_groups: int | None = None,
+    max_undefined_ratio: float | None = None,
+    zip_member: str | None = None,
+) -> tuple[set[str], dict[str, set[str]], dict[str, int]]:
+    """Return rated valid NPIs, SHA-256 TIN-digest -> NPI groups, and exclusion counts."""
+    return _read_rated_members(
+        path,
+        excluded_network_names=excluded_network_names,
+        undefined_groups=undefined_groups,
+        max_undefined_groups=max_undefined_groups,
+        max_undefined_ratio=max_undefined_ratio,
+        zip_member=zip_member,
+        collect_tin_groups=True,
+    )
+
+
 def read_rated_npis(
     path: Path,
     *,
@@ -98,33 +203,16 @@ def read_rated_npis(
     A provider group that no rate references does not show network membership. The
     file is read twice because either array can come first and neither fits in memory.
     """
-    rated_ids, npis, excluded_npis = set(), set(), set()
-    with ZipFile(path) if is_zipfile(path) else nullcontext() as archive:
-        for rate in _iter_items(path, archive, "in_network.item.negotiated_rates.item", zip_member=zip_member):
-            rated_ids.update(rate.get("provider_references", ()))
-            npis.update(npi for group in rate.get("provider_groups", ()) for npi in group["npi"])
-        undefined_ids = set(rated_ids)
-        for reference in _iter_items(path, archive, "provider_references.item", zip_member=zip_member):
-            if reference["provider_group_id"] not in rated_ids:
-                continue
-            undefined_ids.discard(reference["provider_group_id"])
-            names = reference.get("network_name")
-            members = excluded_npis if names and excluded_network_names.issuperset(names) else npis
-            members.update(npi for group in _provider_groups(reference, archive) for npi in group["npi"])
-    _validate_undefined_groups(
-        len(undefined_ids),
-        len(rated_ids),
+    valid_npis, _tin_groups, counts = _read_rated_members(
+        path,
+        excluded_network_names=excluded_network_names,
         undefined_groups=undefined_groups,
         max_undefined_groups=max_undefined_groups,
         max_undefined_ratio=max_undefined_ratio,
+        zip_member=zip_member,
+        collect_tin_groups=False,
     )
-    npis = {str(npi) for npi in npis}
-    valid_npis = {npi for npi in npis if is_valid_npi(npi)}
-    return valid_npis, {
-        "invalid_npis": len(npis) - len(valid_npis),
-        "excluded_network_npis": len({str(npi) for npi in excluded_npis} - npis),
-        "undefined_groups": len(undefined_ids),
-    }
+    return valid_npis, counts
 
 
 def iter_tic_roster(

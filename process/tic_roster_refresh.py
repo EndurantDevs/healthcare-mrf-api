@@ -41,6 +41,8 @@ class TicNetworkRecipe:
     network_id: str
     display_name: str
     file_rules: tuple[TicRateFileRule, ...]
+    service_area_states: frozenset[str] = frozenset()
+    corroboration_payer_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,16 +92,39 @@ class TicRosterRefreshResult:
 _HEALTHLINK_HMO_RULE = TicRateFileRule(file_pattern=r"healthlink-hm2-hl")
 _HEALTHLINK_PPO_RULE = TicRateFileRule(file_pattern=r"healthlink-ppo-hl")
 
+_HEALTHLINK_STATES = frozenset({"IL", "MO", "AR", "IN", "IA", "KY", "TN", "WI"})
+_MEDCOST_STATES = frozenset({"NC", "SC", "GA", "VA"})
+_SENTARA_STATES = frozenset({"VA", "NC", "MD", "DC", "TN"})
+_HMSA_STATES = frozenset({"HI"})
+_MAGNACARE_STATES = frozenset({"NY", "NJ", "CT", "PA"})
+_BCBS_IL_STATES = frozenset({"IL", "IN", "WI"})
+_UHC_NHP_STATES = frozenset({"FL"})
+_MULTIPLAN_HEALTHEOS_STATES = frozenset({"WI", "MN", "IL", "IA", "MI"})
+
 TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
     TicRosterSourceRecipe(
         source_id="healthlink-roster-directory",
         networks=(
-            TicNetworkRecipe("healthlink-hmo", "HealthLink HMO", (_HEALTHLINK_HMO_RULE,)),
-            TicNetworkRecipe("healthlink-ppo", "HealthLink PPO", (_HEALTHLINK_PPO_RULE,)),
+            TicNetworkRecipe(
+                "healthlink-hmo",
+                "HealthLink HMO",
+                (_HEALTHLINK_HMO_RULE,),
+                service_area_states=_HEALTHLINK_STATES,
+                corroboration_payer_key="ELEVANCE_HEALTH",
+            ),
+            TicNetworkRecipe(
+                "healthlink-ppo",
+                "HealthLink PPO",
+                (_HEALTHLINK_PPO_RULE,),
+                service_area_states=_HEALTHLINK_STATES,
+                corroboration_payer_key="ELEVANCE_HEALTH",
+            ),
             TicNetworkRecipe(
                 "healthlink-open-access-iii",
                 "HealthLink Open Access III",
                 (_HEALTHLINK_HMO_RULE, _HEALTHLINK_PPO_RULE),
+                service_area_states=_HEALTHLINK_STATES,
+                corroboration_payer_key="ELEVANCE_HEALTH",
             ),
         ),
     ),
@@ -110,6 +135,7 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                 "medcost-ppo",
                 "MedCost PPO",
                 (TicRateFileRule(file_pattern=r"MedCost_Preferred_ffs_in-network"),),
+                service_area_states=_MEDCOST_STATES,
             ),
         ),
     ),
@@ -125,6 +151,7 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                         excluded_network_names=frozenset({"Not Available"}),
                     ),
                 ),
+                service_area_states=_SENTARA_STATES,
             ),
             TicNetworkRecipe(
                 "sentara-plus",
@@ -135,6 +162,7 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                         excluded_network_names=frozenset({"Not Available"}),
                     ),
                 ),
+                service_area_states=_SENTARA_STATES,
             ),
         ),
     ),
@@ -145,6 +173,7 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                 "hmsa-hmo",
                 "HMSA HMO",
                 (TicRateFileRule(file_pattern=r"in-network-file-hmo"),),
+                service_area_states=_HMSA_STATES,
             ),
         ),
     ),
@@ -161,6 +190,7 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                         max_undefined_ratio=0.05,
                     ),
                 ),
+                service_area_states=_MAGNACARE_STATES,
             ),
         ),
     ),
@@ -175,6 +205,8 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                         file_pattern=r"Blue-Cross-and-Blue-Shield-of-Illinois_Blue-Advantage-HMO_in-network-rates",
                     ),
                 ),
+                service_area_states=_BCBS_IL_STATES,
+                corroboration_payer_key="HCSC",
             ),
         ),
     ),
@@ -189,6 +221,7 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                         file_pattern=r"UnitedHealthcare-Plan-of-the-River-Valley--Inc-_Insurer_PS1-77_EL_in-network-rates",
                     ),
                 ),
+                corroboration_payer_key="UNITEDHEALTH_GROUP",
             ),
             TicNetworkRecipe(
                 "uhc-nhp-hmo",
@@ -199,6 +232,8 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                     ),
                     TicRateFileRule(file_pattern=r"OPH-195_in-network-rates"),
                 ),
+                service_area_states=_UHC_NHP_STATES,
+                corroboration_payer_key="UNITEDHEALTH_GROUP",
             ),
         ),
     ),
@@ -237,6 +272,7 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                         zip_members=("*MPI_HEOS_innetworkrates_PRAC*.json", "*MPI_HEOS_innetworkrates_FAC*.json"),
                     ),
                 ),
+                service_area_states=_MULTIPLAN_HEALTHEOS_STATES,
             ),
         ),
     ),
