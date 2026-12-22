@@ -1121,6 +1121,8 @@ async def test_legacy_native_aggregate_refusals_cannot_complete(captured_case, i
     assert len(queries) == 2 and all("sha256(convert_to(w.canonical,'UTF8'))" in query for query in queries)
     assert all("string_agg(source_url,'' ORDER BY header::text::bigint)" in query for query in queries)
     assert all("NOT EXISTS" in query and "::jsonb" not in query and "to_jsonb" not in query for query in queries)
+    assert all("a.canonical::json->" not in query for query in queries)
+    assert "LEFT JOIN supports" in queries[0] and "supports" not in queries[1]
     assert "nysed_corroboration" in queries[0] and "profile_capture" in queries[0]
 
 
