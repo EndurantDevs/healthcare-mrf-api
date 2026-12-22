@@ -64,7 +64,7 @@ def _approved_record_table(schema):
 
 def test_custody_approval_columns_match_sealer_predicates():
     table = _approved_record_table("catalog_control_fixture")
-    referenced_columns = set(re.findall(r"\bproduct\.([a-z_]+)\b", validation._SET_SQL))
+    referenced_columns = set(re.findall(r"\bproduct\.([a-z_]+)\b", validation._BINDINGS_SQL))
     assert "record_revision" in referenced_columns
     assert referenced_columns <= set(table.columns.keys())
     assert not table.c.record_revision.nullable and not table.c.custom_revision.nullable
@@ -467,8 +467,8 @@ async def test_validation_accounts_tables_with_a_fixed_statement_count(metadata_
     assert tables["registry_fhir_catalog_observation"]["batches"] == 1
     assert tables["registry_fhir_catalog_observation"]["bytes"] > 0
     assert tables["registry_fhir_catalog_network"]["rows"] == 0
-    # Isolation level, fingerprints, sources, accounting, set checks and the serving-control read.
-    assert counted.statements <= 8
+    # Isolation level, fingerprints, sources, accounting, split set checks and the serving-control read.
+    assert counted.statements <= 12
     repeated = await freeze_metadata(fixture, snapshot=snapshot_by_field)
     assert repeated["custody_json"]["content_sha256"] == receipt["content_sha256"]
     monkeypatch.setattr(

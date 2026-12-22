@@ -352,3 +352,24 @@ def test_network_hygiene_pin_blocks_pre_hygiene_reuse():
     later_expected_by_field["metadata_generation"] = validation.metadata_generation(later_expected_by_field)
     assert _is_pending_catalog_reusable(pre_hygiene_by_field, later_expected_by_field, None) is False
     assert _is_pending_catalog_reusable(post_hygiene_by_field, later_expected_by_field, None) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_index", range(6))
+async def test_validate_sets_runs_split_queries_and_short_circuits(failing_index):
+    responses = [index == failing_index for index in range(6)]
+    connection = SimpleNamespace(
+        is_in_transaction=lambda: True,
+        execute=AsyncMock(),
+        fetchval=AsyncMock(side_effect=responses),
+    )
+    inputs_by_key = {
+        "metadata_approved_revision": 7,
+        "source_vector_json": [{"source_generation": "a" * 64, "source_id": "src-a", "status": "current"}],
+        "mapping_sha256": "b" * 64,
+    }
+    with pytest.raises(ValueError, match="registry_fhir_catalog_set_validation_failed"):
+        await validation._validate_sets(connection, '"candidate"', "c" * 64, inputs_by_key, "catalog_control")
+    assert connection.fetchval.await_count == failing_index + 1
+    assert "ORDER BY source_generation,resource_type,resource_id" in validation._OBSERVATION_TOTALS_SQL
+    assert "relationship_bindings" not in validation._OBSERVATION_TOTALS_SQL
