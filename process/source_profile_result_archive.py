@@ -48,10 +48,12 @@ SOURCES = {
     "oregon-omb-profile": ("oregon-omb", "oregon-omb/v1", "OR"),
     "kansas-ksbha-profile": ("kansas-ksbha", "kansas-ksbha/v1", "KS"),
     "cms-order-referring": ("cms-order-referring", "cms-order-referring/v1", "US"),
+    "cms-open-payments-trials": ("cms-open-payments-trials", "cms-open-payments-trials/v1", "US"),
     PROJECTION_IMPORTER: ("florida-mqa", "provider-profile/v1", "FL"),
 }
 SOURCE_KINDS = {
     "cms-order-referring": "cms_order_referring",
+    "cms-open-payments-trials": "cms_open_payments_clinical_trials",
 }
 
 
@@ -484,6 +486,7 @@ def _native_completion(importer_id):
         "oregon-omb-profile": ("oregon_profile_store", "completion"),
         "kansas-ksbha-profile": ("kansas_profile_store", "completion"),
         "cms-order-referring": ("cms_order_referring_store", "completion"),
+        "cms-open-payments-trials": ("cms_open_payments_trials_store", "completion"),
     }
     _require(importer_id in binding_by_importer, "source native completion is unsupported")
     module, name = binding_by_importer[importer_id]
@@ -1416,6 +1419,12 @@ def _validate_serving_scope(run):
             from api.provider_profile_cms_order_referring import validate_cms_order_referring_publication
 
             validate_cms_order_referring_publication([publication_by_field], descriptor, manifest["categories"])
+        elif run["source_key"] == SOURCES["cms-open-payments-trials"][0]:
+            from api.provider_profile_cms_open_payments_trials import (
+                validate_cms_open_payments_trials_publication,
+            )
+
+            validate_cms_open_payments_trials_publication([publication_by_field], descriptor, manifest["categories"])
         else:
             _validate_state_publication([publication_by_field], descriptor, manifest["categories"])
         if run["source_key"] == SOURCES["massachusetts-borim-profile"][0]:
@@ -1509,19 +1518,24 @@ async def _require_fact_types(session, facts, importer_id, run_id):
         from process.cms_order_referring_rows import CATEGORIES, FACT_TYPE
 
         pairs: tuple[tuple[str, str], ...] = ((CATEGORIES[0], FACT_TYPE),)
+    elif source_key == SOURCES["cms-open-payments-trials"][0]:
+        from process.cms_open_payments_trials_rows import CATEGORIES as TRIAL_CATEGORIES
+        from process.cms_open_payments_trials_rows import FACT_TYPE as TRIAL_FACT_TYPE
+
+        pairs = ((TRIAL_CATEGORIES[0], TRIAL_FACT_TYPE),)
     elif source_key == serving.MASSACHUSETTS_SOURCE_KEY:
         pairs = tuple((category, shape[0]) for category, shape in FACT_FORMAT_BY_CATEGORY.items())
     else:
         pairs = tuple(sorted(serving.STATE_FACT_TYPES[source_key]))
     parameters_by_field = {"run_id": run_id}
-    values = []
+    value_clauses = []
     for index, (category, fact_type) in enumerate(pairs):
-        values.append(f"(:category_{index}, :fact_type_{index})")
+        value_clauses.append(f"(:category_{index}, :fact_type_{index})")
         parameters_by_field.update({f"category_{index}": category, f"fact_type_{index}": fact_type})
     invalid = await session.scalar(
         text(
             f"SELECT EXISTS(SELECT 1 FROM {facts} f WHERE f.run_id=:run_id AND NOT EXISTS("
-            f"SELECT 1 FROM (VALUES {','.join(values)}) AS allowed(category,fact_type) "
+            f"SELECT 1 FROM (VALUES {','.join(value_clauses)}) AS allowed(category,fact_type) "
             "WHERE allowed.category=f.category AND allowed.fact_type=f.fact_type))"
         ),
         parameters_by_field,

@@ -65,6 +65,12 @@ def seed_fact_descriptor(importer):
     """Return the synthetic seed (category, fact_type, display) for one state-profile importer."""
     if archive.SOURCES[importer][0] == "cms-order-referring":
         return ("prescribing_authorizations", "cms_order_and_referring_eligibility", "Synthetic Medicare eligibility")
+    if archive.SOURCES[importer][0] == "cms-open-payments-trials":
+        return (
+            "clinical_trials",
+            "clinical_trial_investigator",
+            "NCT99900001 — Synthetic Trial (Phase 3, Recruiting)",
+        )
     if archive.SOURCES[importer][0] in {
         "texas-tmb",
         "washington-doh",
@@ -113,7 +119,11 @@ def _seed_rows(importer):
             "category": fact_category,
             "fact_type": fact_type,
             "display": fact_display,
-            "value_json": {},
+            "value_json": (
+                {"nct_id": "NCT99900001", "program_years": [2025], "clinicaltrials_verified": True}
+                if source_key == "cms-open-payments-trials"
+                else {}
+            ),
             "availability": "available",
             "assertion_type": "reported",
             "verification_status": "source",
@@ -296,14 +306,31 @@ _RETAINED_COVERAGE_BY_JURISDICTION = {
 }
 
 
+_RETAINED_SCOPE_BY_IMPORTER = {
+    "cms-order-referring": (
+        ["prescribing_authorizations"],
+        "Centers for Medicare & Medicaid Services",
+        "nationwide_medicare_ffs_order_and_referring_eligibility",
+    ),
+    "cms-open-payments-trials": (
+        ["clinical_trials"],
+        "Centers for Medicare & Medicaid Services / National Library of Medicine",
+        "nationwide_cms_open_payments_research_pi_clinical_trials",
+    ),
+}
+
+
 def retained_run(importer_id, run_id=None):
     """Build a synthetic completed state-profile run payload for archive tests."""
     if importer_id == archive.PROJECTION_IMPORTER:
         return florida_run(run_id)
     source_key, version, jurisdiction = archive.SOURCES[importer_id]
-    categories = _RETAINED_CATEGORIES_BY_JURISDICTION[jurisdiction]
-    agency = _RETAINED_AGENCY_BY_JURISDICTION[jurisdiction]
-    coverage = _RETAINED_COVERAGE_BY_JURISDICTION.get(jurisdiction, "synthetic_registry_cohort")
+    if importer_id in _RETAINED_SCOPE_BY_IMPORTER:
+        categories, agency, coverage = _RETAINED_SCOPE_BY_IMPORTER[importer_id]
+    else:
+        categories = _RETAINED_CATEGORIES_BY_JURISDICTION[jurisdiction]
+        agency = _RETAINED_AGENCY_BY_JURISDICTION[jurisdiction]
+        coverage = _RETAINED_COVERAGE_BY_JURISDICTION.get(jurisdiction, "synthetic_registry_cohort")
     return {
         "run_id": run_id or uuid4().hex,
         "source_key": source_key,

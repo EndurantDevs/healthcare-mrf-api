@@ -34,6 +34,7 @@ _FHIR_CATEGORY_BY_FACT = {
     "medicare_part_b_procedure": "services",
     "cms_procedure_utilization": "services",
     "cms_order_and_referring_eligibility": "prescribing_authorizations",
+    "clinical_trial_investigator": "clinical_trials",
     "organization": "organizations",
     "affiliation": "affiliations",
     "facility_affiliation": "affiliations",

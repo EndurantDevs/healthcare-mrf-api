@@ -143,6 +143,7 @@ _START_WORKERS: tuple[WorkerSpec, ...] = (
     WorkerSpec("arq:OregonOMBProfile", "process.OregonOMBProfile", ("oregon-omb-profile",)),
     WorkerSpec("arq:KansasKSBHAProfile", "process.KansasKSBHAProfile", ("kansas-ksbha-profile",)),
     WorkerSpec("arq:CMSOrderReferring", "process.CMSOrderReferring", ("cms-order-referring",)),
+    WorkerSpec("arq:CMSOpenPaymentsTrials", "process.CMSOpenPaymentsTrials", ("cms-open-payments-trials",)),
     WorkerSpec("arq:PartDFormularyNetwork", "process.PartDFormularyNetwork", ("partd-formulary-network",)),
     WorkerSpec("arq:PharmacyLicense", "process.PharmacyLicense", ("pharmacy-license",)),
     WorkerSpec("arq:PlacesZcta", "process.PlacesZcta", ("places-zcta",)),
@@ -1916,6 +1917,7 @@ def _worker_job_resources(spec: WorkerSpec, payload_by_field: dict[str, Any] | N
         "process.OregonOMBProfile",
         "process.KansasKSBHAProfile",
         "process.CMSOrderReferring",
+        "process.CMSOpenPaymentsTrials",
     }:
         return {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "4", "memory": "4Gi"}}
     requests_dict = {

@@ -68,6 +68,7 @@ _SOURCE_PROFILE_IMPORTERS_BY_MODULE = {
     "process.oregon_profile": "oregon-omb-profile",
     "process.kansas_profile": "kansas-ksbha-profile",
     "process.cms_order_referring": "cms-order-referring",
+    "process.cms_open_payments_trials": "cms-open-payments-trials",
     "process.florida_mqa_profile": "florida-mqa-profile",
 }
 _HANDOFF_MODULES = {
