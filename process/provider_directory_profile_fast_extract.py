@@ -20,8 +20,8 @@ except ImportError:
 from api.provider_language import (
     BCP47_SYSTEM,
     display_for_language_code,
+    expand_language_values,
     fold_language_region_identity,
-    normalize_language_value,
 )
 from api.provider_profile_display import is_meaningful_contact_value
 from process.provider_directory_profile import (
@@ -266,24 +266,23 @@ def _clean_codings(raw_codings: Any) -> list[dict[str, Any]]:
     return cleaned_codings
 
 
-def _canonical_language_fact(raw_language: Any) -> tuple[str, dict[str, Any]] | None:
-    """Normalize a raw FHIR communication entry and fold region subtags for dedup."""
-    normalized = normalize_language_value(raw_language)
-    if normalized is None:
-        return None
-    identity, canonical_by_field = normalized
-    folded_identity = fold_language_region_identity(identity) or identity
-    if folded_identity[0] == "code" and folded_identity != identity:
-        code = folded_identity[1]
-        display = display_for_language_code(code) or code
-        folded_by_field: dict[str, Any] = {"codes": [{"system": BCP47_SYSTEM, "code": code, "display": display}]}
-        if canonical_by_field.get("preferred") is True:
-            folded_by_field["preferred"] = True
-        if canonical_by_field.get("normalization_warning"):
-            folded_by_field["normalization_warning"] = canonical_by_field["normalization_warning"]
-        canonical_by_field = folded_by_field
-    fact_key = fact_key_hex(f"{folded_identity[0]}:{folded_identity[1]}")
-    return fact_key, canonical_by_field
+def _canonical_language_facts(raw_language: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Normalize and expand a raw FHIR communication entry, folding region subtags for dedup."""
+    canonical_facts: list[tuple[str, dict[str, Any]]] = []
+    for identity, canonical_by_field in expand_language_values(raw_language):
+        folded_identity = fold_language_region_identity(identity) or identity
+        if folded_identity[0] == "code" and folded_identity != identity:
+            code = folded_identity[1]
+            display = display_for_language_code(code) or code
+            folded_by_field: dict[str, Any] = {"codes": [{"system": BCP47_SYSTEM, "code": code, "display": display}]}
+            if canonical_by_field.get("preferred") is True:
+                folded_by_field["preferred"] = True
+            if canonical_by_field.get("normalization_warning"):
+                folded_by_field["normalization_warning"] = canonical_by_field["normalization_warning"]
+            canonical_by_field = folded_by_field
+        fact_key = fact_key_hex(f"{folded_identity[0]}:{folded_identity[1]}")
+        canonical_facts.append((fact_key, canonical_by_field))
+    return canonical_facts
 
 
 def _classify_qualification_coding(coding_by_field: Mapping[str, Any]) -> str:
@@ -365,6 +364,19 @@ def _extract_practitioner_qualifications(
     return extracted_facts
 
 
+def _merge_duplicate_language_fact(
+    existing_by_field: dict[str, Any],
+    incoming_by_field: Mapping[str, Any],
+) -> None:
+    if incoming_by_field.get("preferred") is True:
+        existing_by_field["preferred"] = True
+    incoming_warning = incoming_by_field.get("normalization_warning")
+    if incoming_warning and (
+        incoming_warning == "multiple_source_language_codes" or not existing_by_field.get("normalization_warning")
+    ):
+        existing_by_field["normalization_warning"] = incoming_warning
+
+
 def _extract_practitioner_languages(payload_by_field: Mapping[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
     raw_comms = payload_by_field.get("communications")
     if isinstance(raw_comms, list) and raw_comms:
@@ -374,13 +386,15 @@ def _extract_practitioner_languages(payload_by_field: Mapping[str, Any]) -> list
             {"codes": [coding_by_field]}
             for coding_by_field in _clean_codings(payload_by_field.get("communication_codes"))
         ]
-    extracted_facts: list[tuple[str, str, dict[str, Any]]] = []
+    facts_by_key: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
-        canonical = _canonical_language_fact(candidate)
-        if canonical is not None:
-            fact_key, language_by_field = canonical
-            extracted_facts.append(("language", fact_key, language_by_field))
-    return extracted_facts
+        for fact_key, language_by_field in _canonical_language_facts(candidate):
+            existing_by_field = facts_by_key.get(fact_key)
+            if existing_by_field is None:
+                facts_by_key[fact_key] = language_by_field
+            else:
+                _merge_duplicate_language_fact(existing_by_field, language_by_field)
+    return [("language", fact_key, language_by_field) for fact_key, language_by_field in facts_by_key.items()]
 
 
 def _extract_practitioner_demographics(payload_by_field: Mapping[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:

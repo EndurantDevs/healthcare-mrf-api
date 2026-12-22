@@ -4843,15 +4843,17 @@ paths:
 
         `category=languages` is the canonical provider-level language list. It
         semantically deduplicates reviewed state-regulator and Provider Directory
-        FHIR assertions. Confident values use normalized BCP 47 language tags;
-        ambiguous source labels remain readable `text` and are never assigned a
-        guessed code. A source code takes precedence over a contradictory display
-        and emits `normalization_warning`; incompatible recognized codes in one
-        source concept also emit a warning. `include_evidence=true` retains every
-        raw source representation supporting each returned canonical item.
-        Different language items are a union, not a conflict. `not_reported`,
-        `unavailable`, and an empty item list all mean unknown, never that the
-        provider speaks only English.
+        FHIR assertions, rendering clean human display names (without code
+        suffixes) sorted deterministically (preferred, English, coded
+        alphabetical, then unmapped text). Confident values use normalized BCP 47
+        language tags; ambiguous source labels remain readable `text` and are
+        never assigned a guessed code. A source code takes precedence over a
+        contradictory display and emits `normalization_warning`; incompatible
+        recognized codes in one source concept also emit a warning.
+        `include_evidence=true` retains every raw source representation
+        supporting each returned canonical item. Different language items are a
+        union, not a conflict. `not_reported`, `unavailable`, and an empty item
+        list all mean unknown, never that the provider speaks only English.
 
         The `languages` arrays on `/npi/plans_by_npi/{npi}` are raw,
         plan/network-scoped hints. They are not normalized provider facts and
@@ -20726,10 +20728,11 @@ components:
       type: object
       description: |
         Canonical provider-level language value. Confident source codes and
-        conservatively mapped unambiguous labels use one BCP 47 code. Ambiguous
-        labels use `text` without a fabricated code. Valid regional and script
-        subtags are preserved; every original label remains available in opt-in
-        evidence.
+        conservatively mapped unambiguous labels use one BCP 47 code while the
+        fact's `display` renders the clean human language name without a code
+        suffix. Ambiguous labels use `text` without a fabricated code. Valid
+        regional and script subtags are preserved; every original label remains
+        available in opt-in evidence.
       oneOf:
         - required: [codes]
         - required: [text]

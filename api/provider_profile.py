@@ -15,6 +15,7 @@ from api.provider_education import canonicalize_education_category
 from api.provider_language_merge import (
     canonicalize_language_category,
     evidence_value_key,
+    expanded_evidence_value_keys,
 )
 from api.provider_profile_canonical_affiliations import (
     canonicalize_academic_appointments_category,
@@ -329,6 +330,15 @@ def _returned_projection_record_ids(
         for record_id in profile_item.get("source_record_ids", [])
         if record_id
     )
+    for profile_item in returned_items:
+        for assertion in profile_item.get("assertions") or ():
+            if not isinstance(assertion, Mapping):
+                continue
+            if assertion.get("source_record_id"):
+                returned_record_ids.add(str(assertion["source_record_id"]))
+            for record_id in assertion.get("source_record_ids") or ():
+                if record_id:
+                    returned_record_ids.add(str(record_id))
     return returned_record_ids
 
 
@@ -374,8 +384,6 @@ def _returned_fhir_fact_keys(
         fact_type = str(profile_item.get("type") or "")
         if has_fhir_source or not profile_item.get("source_record_id"):
             returned_fhir_keys.add((fact_type, evidence_value_key(fact_type, profile_item.get("value"))))
-        if not has_fhir_source:
-            continue
         candidate_types = {fact_type, *_COMPATIBLE_FHIR_TYPES_BY_FACT.get(fact_type, ())}
         for assertion in profile_item.get("assertions") or ():
             if not isinstance(assertion, Mapping):
@@ -400,10 +408,10 @@ def _filtered_fhir_fact_group(
             continue
         value = profile_item.get("value")
         public_fact_type, _category = _public_fhir_fact(str(fact_type), value)
-        if (
-            public_fact_type,
-            evidence_value_key(public_fact_type, value),
-        ) in returned_fhir_keys:
+        if any(
+            (public_fact_type, candidate_key) in returned_fhir_keys
+            for candidate_key in expanded_evidence_value_keys(public_fact_type, value)
+        ):
             profile_items.append(profile_item)
     if not profile_items:
         return None

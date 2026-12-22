@@ -15,7 +15,8 @@ from urllib.parse import urljoin
 
 import aiohttp
 
-from api.provider_language import normalize_language_value
+from api.provider_language import expand_language_values, fold_language_region_identity
+from api.provider_profile_display import display_value
 from process.http_profile_acquisition import (
     HttpProfileAcquisitionConfig,
     HttpProfileFetcher,
@@ -373,28 +374,30 @@ def _emit_or_demographics_and_languages(
                 ),
             )
         )
+    seen_identities: set[tuple[str, str]] = set()
     for raw_lang in parsed["languages"]:
-        normalized = normalize_language_value(raw_lang)
-        if normalized is None:
-            continue
-        _, canonical_by_field = normalized
-        display = str(canonical_by_field.get("text") or raw_lang)
-        facts.append(
-            _build_fact(
-                source_record,
-                evidence_by_field,
-                _OregonFactSpec(
-                    category="languages",
-                    fact_type="language",
-                    display=display,
-                    value_by_field=canonical_by_field,
-                    source_path="profile:languages",
-                    raw_fields_by_name={"language": raw_lang},
-                    assertion_type="self_reported",
-                    verification_status="not_independently_verified",
-                ),
+        for identity, canonical_by_field in expand_language_values(raw_lang):
+            folded = fold_language_region_identity(identity) or identity
+            if folded in seen_identities:
+                continue
+            seen_identities.add(folded)
+            display = display_value("language", canonical_by_field)
+            facts.append(
+                _build_fact(
+                    source_record,
+                    evidence_by_field,
+                    _OregonFactSpec(
+                        category="languages",
+                        fact_type="language",
+                        display=display,
+                        value_by_field=canonical_by_field,
+                        source_path="profile:languages",
+                        raw_fields_by_name={"language": raw_lang},
+                        assertion_type="self_reported",
+                        verification_status="not_independently_verified",
+                    ),
+                )
             )
-        )
     return facts
 
 

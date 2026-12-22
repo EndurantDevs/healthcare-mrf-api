@@ -72,7 +72,7 @@ def test_language_merge_sanitizes_provenance_and_preserves_preferences():
         fhir_source_rows=[],
     )
     french_language_item = next(
-        language_item for language_item in merged_language_items if language_item["display"] == "French (fr)"
+        language_item for language_item in merged_language_items if language_item["display"] == "French"
     )
     assert french_language_item["value"]["preferred"] is True
     assert french_language_item["value"]["normalization_warning"] == ("multiple_source_language_codes")
@@ -83,6 +83,6 @@ def test_language_merge_sanitizes_provenance_and_preserves_preferences():
         }
     ]
     german_language_item = next(
-        language_item for language_item in merged_language_items if language_item["display"] == "German (de)"
+        language_item for language_item in merged_language_items if language_item["display"] == "German"
     )
     assert "assertions" not in german_language_item

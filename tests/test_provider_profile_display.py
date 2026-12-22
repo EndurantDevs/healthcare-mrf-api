@@ -46,7 +46,7 @@ from api.provider_profile_display import display_value
                     }
                 ]
             },
-            "French (fr)",
+            "French",
         ),
         (
             "role_context",
@@ -320,11 +320,11 @@ def test_composer_formats_fhir_facts_for_people():
     )
 
     assert profile is not None
-    assert PROFILE_COMPOSER_VERSION == "provider-profile-composer/v14"
+    assert PROFILE_COMPOSER_VERSION == "provider-profile-composer/v15"
     assert profile["composer_version"] == PROFILE_COMPOSER_VERSION
     expected_displays_by_category = {
         "certifications": ["Doctor of Medicine (MD)"],
-        "languages": ["French (fr)"],
+        "languages": ["French"],
         "services": ["Surgery Physician (208600000X) — Accepting new patients"],
     }
     for category, displays in expected_displays_by_category.items():
@@ -524,9 +524,7 @@ def test_composer_deduplicates_new_patient_acceptance_and_merges_iso3_language_l
     fhir_profile_by_field = _dedup_fhir_profile()
     composed = compose_provider_profile(1000000491, state_projection=None, fhir_profile=fhir_profile_by_field)
     assert composed is not None
-    assert [language_item["display"] for language_item in composed["categories"]["languages"]["items"]] == [
-        "English (en)"
-    ]
+    assert [language_item["display"] for language_item in composed["categories"]["languages"]["items"]] == ["English"]
     acceptance_items = composed["categories"]["accepting_patients"]["items"]
     assert [acceptance_item["display"] for acceptance_item in acceptance_items] == ["Accepting new patients"]
     assert acceptance_items[0]["value"] == {"code": "newpt"}

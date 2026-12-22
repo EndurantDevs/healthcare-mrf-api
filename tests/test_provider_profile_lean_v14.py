@@ -195,7 +195,7 @@ async def test_profile_route_lean_default_strips_provenance_and_empty_categories
     lean_body_by_field = json.loads(lean_resp.body)
     assert "provider_profile_evidence" not in lean_body_by_field
     lean_profile_by_field = lean_body_by_field["provider_profile"]
-    assert lean_profile_by_field["composer_version"] == "provider-profile-composer/v14"
+    assert lean_profile_by_field["composer_version"] == "provider-profile-composer/v15"
     assert lean_profile_by_field["generation_id"]
     assert lean_profile_by_field["profile_as_of"] == "2026-12-21"
     for omitted_key in ("sources", "source_generations", "important_context"):
@@ -963,4 +963,4 @@ def test_clinical_trials_category_routes_and_exact_deduplicates():
     )
     assert investigator_item["assertion_count"] == 2
     assert any(trial_item["type"] == "clinical_trial_leadership" for trial_item in trial_items)
-    assert composer_parts.PROFILE_COMPOSER_VERSION == "provider-profile-composer/v14"
+    assert composer_parts.PROFILE_COMPOSER_VERSION == "provider-profile-composer/v15"
