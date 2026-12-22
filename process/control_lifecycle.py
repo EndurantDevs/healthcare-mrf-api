@@ -63,6 +63,8 @@ _SOURCE_PROFILE_IMPORTERS_BY_MODULE = {
     "process.virginia_profile": "virginia-bom-profile",
     "process.new_jersey_profile": "new-jersey-njhcp-profile",
     "process.maryland_profile": "maryland-mbp-profile",
+    "process.alabama_profile": "alabama-albme-profile",
+    "process.delaware_profile": "delaware-dpr-profile",
     "process.florida_mqa_profile": "florida-mqa-profile",
 }
 _HANDOFF_MODULES = {

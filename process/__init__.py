@@ -53,6 +53,7 @@ from process.address_numeric_grid_alias_worker import (
     run_address_strict_source_backfill_command,
 )
 from process.address_numeric_grid_alias_worker import process_data as process_address_numeric_grid_alias_data
+from process.alabama_profile import alabama_albme_profile
 from process.attributes import main as initiate_plan_attributes
 from process.attributes import (
     plan_attributes_control_start,
@@ -91,6 +92,7 @@ from process.control_lifecycle import (
 from process.control_lifecycle import (
     control_single_job_start as _control_single_job_start,
 )
+from process.delaware_profile import delaware_dpr_profile
 from process.drug_claims import drug_claims_finalize, drug_claims_process_chunk, drug_claims_start
 from process.drug_claims import finish_main as finish_drug_claims
 from process.drug_claims import main as initiate_drug_claims
@@ -942,6 +944,30 @@ class MarylandMBPProfile:
     max_jobs = 1
     queue_read_limit = 1
     queue_name = "arq:MarylandMBPProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class AlabamaALBMEProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:AlabamaALBMEProfile"
+    job_timeout = 24 * 60 * 60
+    redis_settings = build_redis_settings()
+    job_serializer = serialize_job
+    job_deserializer = deserialize_job
+
+
+class DelawareDPRProfile:
+    functions = [control_single_job_start]
+    on_startup = db_startup
+    max_jobs = 1
+    queue_read_limit = 1
+    queue_name = "arq:DelawareDPRProfile"
     job_timeout = 24 * 60 * 60
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
@@ -2384,6 +2410,8 @@ process_group.add_command(colorado_dora_profile, name="colorado-dora-profile")
 process_group.add_command(virginia_bom_profile, name="virginia-bom-profile")
 process_group.add_command(new_jersey_njhcp_profile, name="new-jersey-njhcp-profile")
 process_group.add_command(maryland_mbp_profile, name="maryland-mbp-profile")
+process_group.add_command(alabama_albme_profile, name="alabama-albme-profile")
+process_group.add_command(delaware_dpr_profile, name="delaware-dpr-profile")
 process_group.add_command(places_zcta, name="places-zcta")
 process_group.add_command(provider_enrichment, name="provider-enrichment")
 process_group.add_command(lodes, name="lodes")

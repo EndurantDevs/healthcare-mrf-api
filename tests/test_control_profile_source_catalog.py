@@ -11,9 +11,9 @@ from api.control_imports import importer_registry
 
 async def test_profile_source_catalog_identifies_only_registered_profile_importers(monkeypatch):
     monkeypatch.setattr(control, "_require_control_auth", lambda request: None)
-    result = await control.control_importers(SimpleNamespace())
-    assert result.status == 200
-    entries = json.loads(result.body)["items"]
+    response = await control.control_importers(SimpleNamespace())
+    assert response.status == 200
+    entries = json.loads(response.body)["items"]
     profile_by_importer = {entry["name"]: entry["profile_source"] for entry in entries if "profile_source" in entry}
     assert profile_by_importer == {
         "cms-doctors": {"source_key": "cms-doctors", "display_name": "CMS Doctors & Clinicians"},
@@ -31,6 +31,8 @@ async def test_profile_source_catalog_identifies_only_registered_profile_importe
         "virginia-bom-profile": {"source_key": "virginia-bom", "display_name": "Virginia Board of Medicine"},
         "new-jersey-njhcp-profile": {"source_key": "new-jersey-njhcp", "display_name": "New Jersey NJHCP"},
         "maryland-mbp-profile": {"source_key": "maryland-mbp", "display_name": "Maryland Board of Physicians"},
+        "alabama-albme-profile": {"source_key": "alabama-albme", "display_name": "Alabama ALBME"},
+        "delaware-dpr-profile": {"source_key": "delaware-dpr", "display_name": "Delaware DPR"},
     }
     assert all(
         entry["enqueue_adapter"] == "arq_single_job" for entry in entries if entry["name"] in profile_by_importer
