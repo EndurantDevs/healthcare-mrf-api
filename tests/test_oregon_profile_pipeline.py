@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -21,9 +22,14 @@ from api.provider_profile_states import (
     merge_state_profile_projection,
 )
 from process import control_lifecycle
+from process import http_profile_acquisition as http_acq
 from process import oregon_profile as or_profile
 from process import source_profile_result_archive as archive
-from process.http_profile_acquisition import _TransientHttpProfileError, build_response_envelope
+from process.http_profile_acquisition import (
+    _RequestPacer,
+    _TransientHttpProfileError,
+    build_response_envelope,
+)
 from process.oregon_profile_parser import extract_or_form_fields, parse_or_profile_html
 from process.oregon_profile_rows import (
     AGENCY,
@@ -114,6 +120,12 @@ class _FakeOrSession:
     def post(self, _url: str, *, data: dict[str, str]) -> _FakeHttpResponse:
         self.posted_forms.append(dict(data))
         return self._post_responses.pop(0)
+
+    async def __aenter__(self) -> _FakeOrSession:
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        return None
 
 
 def _synthetic_or_detail_html(
@@ -362,6 +374,87 @@ async def test_or_fetcher_direct_multi_and_nf() -> None:
     with pytest.raises(_TransientHttpProfileError) as exc_info:
         await fetcher(session_429, root_by_field)
     assert exc_info.value.retry_after_seconds == 5.0
+
+
+@pytest.mark.asyncio
+async def test_or_retry_recovery_on_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify polite OR pacing defaults and retry recovery on missing-VIEWSTATE shells and POST 404s."""
+    assert OREGON_ACQUISITION_CONFIG.concurrency == 4
+    assert OREGON_ACQUISITION_CONFIG.request_interval_seconds == 0.35
+    assert OREGON_ACQUISITION_CONFIG.max_attempts == 5
+    assert OREGON_ACQUISITION_CONFIG.retry_delays == (2.0, 6.0, 15.0, 30.0)
+
+    throttle_shell = (
+        b"<!DOCTYPE html><html><head><title>OMB - Applicant/Licensee Services</title></head><body>Busy</body></html>"
+    )
+    sessions: list[Any] = [
+        _FakeOrSession(
+            get_responses=[_FakeHttpResponse(200, PORTAL_URL, throttle_shell)],
+            post_responses=[],
+        ),
+        _FakeOrSession(
+            get_responses=[_FakeHttpResponse(200, PORTAL_URL, SYNTHETIC_FORM_HTML.encode("utf-8"))],
+            post_responses=[
+                _FakeHttpResponse(
+                    404,
+                    "https://omb.oregon.gov/Clients/ORMB/Public/VerificationDetails.aspx?EntityID=9001",
+                    b"<html><body>404 - File or directory not found.</body></html>",
+                )
+            ],
+        ),
+        _FakeOrSession(
+            get_responses=[_FakeHttpResponse(200, PORTAL_URL, SYNTHETIC_FORM_HTML.encode("utf-8"))],
+            post_responses=[
+                _FakeHttpResponse(
+                    200,
+                    "https://omb.oregon.gov/Clients/ORMB/Public/VerificationDetails.aspx?EntityID=9001",
+                    _synthetic_or_detail_html().encode("utf-8"),
+                )
+            ],
+        ),
+    ]
+    monkeypatch.setattr(http_acq, "create_http_session", lambda _cfg, _conc: sessions.pop(0))
+    fast_config = replace(OREGON_ACQUISITION_CONFIG, request_interval_seconds=0.0, retry_delays=(0.0, 0.0, 0.0, 0.0))
+    envelope = await http_acq._fetch_with_retries(
+        None,
+        {"license_number": "MD99901", "candidates": [_or_candidate()]},
+        config=fast_config,
+        fetcher=make_or_profile_fetcher(),
+        pacer=_RequestPacer(0.0),
+    )
+    assert envelope["source_url"].endswith("EntityID=9001")
+    assert sessions == []
+
+
+@pytest.mark.asyncio
+async def test_or_404_retry_boundaries() -> None:
+    """Verify home GET 404 fails fast while multi-match detail GET 404 retries transiently."""
+    fetcher = make_or_profile_fetcher()
+    session_home_404: Any = _FakeOrSession(
+        get_responses=[_FakeHttpResponse(404, PORTAL_URL, b"<html>Not Found</html>")],
+        post_responses=[],
+    )
+    with pytest.raises(RuntimeError, match="oregon_profile_http_failure:404"):
+        await fetcher(session_home_404, {"license_number": "MD99901", "candidates": [_or_candidate()]})
+
+    multi_html = (
+        "<!DOCTYPE html><html><body><table>"
+        '<tr><td><a href="VerificationDetails.aspx?EntityID=102">Target</a></td><td>MD99901</td></tr>'
+        "</table></body></html>"
+    ).encode("utf-8")
+    session_det_404: Any = _FakeOrSession(
+        get_responses=[
+            _FakeHttpResponse(200, PORTAL_URL, SYNTHETIC_FORM_HTML.encode("utf-8")),
+            _FakeHttpResponse(
+                404,
+                "https://omb.oregon.gov/Clients/ORMB/Public/VerificationDetails.aspx?EntityID=102",
+                b"",
+            ),
+        ],
+        post_responses=[_FakeHttpResponse(200, PORTAL_URL, multi_html)],
+    )
+    with pytest.raises(_TransientHttpProfileError, match="oregon_profile_http_404"):
+        await fetcher(session_det_404, {"license_number": "MD99901", "candidates": [_or_candidate()]})
 
 
 def _or_projection_rows(run_id: str, facts: list[dict[str, Any]]) -> list[Mapping[str, Any]]:

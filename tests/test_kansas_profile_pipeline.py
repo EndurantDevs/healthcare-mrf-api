@@ -211,23 +211,63 @@ def test_ks_parser_and_withheld_actions() -> None:
     assert clean_parsed["regulatory_actions"] == []
 
     action_html = _synthetic_ks_detail_html(
-        ksbha_actions_html="<p>Consent Order 2024-001</p>",
+        other_licenses_html="<div class='inner'><ul><li>04-99902 Active Temporary Permit</li></ul></div>",
+        ksbha_actions_html="<div class='inner'><p>Consent Order 2024-001</p></div><div class='note'><p>Amended 2025</p></div>",
         facility_actions_html="<p>Hospital privilege restriction 2024</p>",
         other_actions_html="<p>Out-of-state board order 2023</p>",
     )
     action_parsed = parse_ks_profile_html(action_html)
+    assert action_parsed["other_ksbha_licenses"] == [{"summary": "04-99902 Active Temporary Permit"}]
     assert len(action_parsed["regulatory_actions"]) == 3
+    assert "Amended 2025" in action_parsed["regulatory_actions"][0]["summary"]
 
     with pytest.raises(ValueError, match="kansas_profile_unrecognized_document"):
         parse_ks_profile_html("<html><body>Maintenance outage</body></html>")
+
+
+def test_ks_active_expiration_date_public() -> None:
+    """Verify active Current licenses with future License Cancellation Date emit full public facts."""
+    root_by_field = {"license_number": "04-99901", "candidates": [_ks_candidate()]}
+    active_env = build_response_envelope(
+        config=KANSAS_ACQUISITION_CONFIG,
+        license_number="04-99901",
+        source_url="https://www.kansas.gov/ssrv-ksbhada/details.html?id=12",
+        status=200,
+        content_type="text/html; charset=utf-8",
+        raw_bytes=_synthetic_ks_detail_html(
+            license_type="Active",
+            license_status="Current",
+            cancellation_date="07/31/2027",
+        ).encode("utf-8"),
+    )
+    _, active_facts = bind_kansas_provider(
+        root_by_field,
+        active_env,
+        run_id="r" * 32,
+        artifact_id="a" * 32,
+        snapshot_sha256=SYNTHETIC_SNAPSHOT_SHA,
+        row_number=1,
+    )
+    categories = {fact["category"] for fact in active_facts if fact["public_default"]}
+    assert categories == {"licenses", "education", "specialties", "locations"}
+    lic_fact = next(fact for fact in active_facts if fact["category"] == "licenses")
+    assert lic_fact["value_json"]["expiration_date"] == "2027-07-31"
+    assert lic_fact["effective_end"] == "2027-07-31"
+    assert "cancellation_date" not in lic_fact["value_json"]
 
 
 def test_ks_suppression_and_po_box() -> None:
     """Verify cancelled/previous/blank statuses suppress public facts and PO Boxes are stripped."""
     root_by_field = {"license_number": "04-99901", "candidates": [_ks_candidate()]}
     for kwargs_by_name in (
-        {"license_status": "Previous"},
-        {"license_status": "Current", "cancellation_date": "01/01/2025"},
+        {
+            "license_status": "Previous",
+            "license_type": "Cancelled - Failure to Renew",
+            "cancellation_date": "07/31/2024",
+        },
+        {"license_status": "Previous", "license_type": "Cancelled - Deceased", "cancellation_date": "01/01/2025"},
+        {"license_status": "Current", "license_type": "Cancelled - Failure to Renew"},
+        {"license_status": "Pending", "license_type": "Active"},
         {"license_status": ""},
     ):
         env = build_response_envelope(

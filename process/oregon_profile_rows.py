@@ -82,9 +82,11 @@ OREGON_ACQUISITION_CONFIG = HttpProfileAcquisitionConfig(
     error_prefix="oregon_profile",
     allowed_groupings=_PHYSICIAN_GROUPINGS,
     max_response_bytes=1024 * 1024,
-    concurrency=8,
+    concurrency=4,
     concurrency_env="HLTHPRT_OR_OMB_CONCURRENCY",
-    request_interval_seconds=0.08,
+    request_interval_seconds=0.35,
+    max_attempts=5,
+    retry_delays=(2.0, 6.0, 15.0, 30.0),
     default_encoding="utf-8",
     use_cookie_jar=True,
     isolate_worker_sessions=True,
@@ -151,10 +153,11 @@ async def _or_request(
     method: str,
     url: str = PORTAL_URL,
     form_data: Mapping[str, str] | None = None,
+    should_retry_404: bool = False,
 ) -> tuple[int, str, str | None, bytes]:
     request_ctx = session.post(url, data=form_data) if method == "POST" else session.get(url)
     async with request_ctx as response:
-        if response.status in _TRANSIENT_STATUSES:
+        if response.status in _TRANSIENT_STATUSES or (should_retry_404 and response.status == 404):
             raise _TransientHttpProfileError(
                 f"oregon_profile_http_{response.status}",
                 retry_after_seconds=_retry_after_seconds(response.headers.get("Retry-After")),
@@ -165,14 +168,21 @@ async def _or_request(
         return response.status, str(response.url), response.headers.get("Content-Type"), raw_bytes
 
 
+async def _fetch_or_form_fields(session: aiohttp.ClientSession) -> dict[str, str]:
+    _, _, _, home_bytes = await _or_request(session, method="GET")
+    home_html, _ = _decode_or_html_bytes(home_bytes)
+    try:
+        return extract_or_form_fields(home_html)
+    except ValueError as exc:
+        raise _TransientHttpProfileError("oregon_profile_transient_form_shell") from exc
+
+
 def make_or_profile_fetcher() -> HttpProfileFetcher:
     """Create an isolated-session ASP.NET WebForms fetcher for Oregon OMB verification pages."""
 
     async def _fetch(session: aiohttp.ClientSession, root: Mapping[str, Any]) -> dict[str, Any]:
         license_number = str(root["license_number"])
-        _, _, _, home_bytes = await _or_request(session, method="GET")
-        home_html, _ = _decode_or_html_bytes(home_bytes)
-        hidden_by_name = extract_or_form_fields(home_html)
+        hidden_by_name = await _fetch_or_form_fields(session)
         post_form_by_name = {
             **hidden_by_name,
             "optionsRadios": "lic",
@@ -183,6 +193,7 @@ def make_or_profile_fetcher() -> HttpProfileFetcher:
             session,
             method="POST",
             form_data=post_form_by_name,
+            should_retry_404=True,
         )
         step1_html, step1_encoding = _decode_or_html_bytes(step1_bytes)
         if "verificationdetails.aspx" in final_url.casefold():
@@ -206,7 +217,12 @@ def make_or_profile_fetcher() -> HttpProfileFetcher:
         detail_links = extract_or_search_detail_links(step1_html, license_number)
         if len(detail_links) == 1:
             detail_url = urljoin(final_url, detail_links[0])
-            det_status, det_url, _, det_bytes = await _or_request(session, method="GET", url=detail_url)
+            det_status, det_url, _, det_bytes = await _or_request(
+                session,
+                method="GET",
+                url=detail_url,
+                should_retry_404=True,
+            )
             _, det_encoding = _decode_or_html_bytes(det_bytes)
             return build_response_envelope(
                 config=OREGON_ACQUISITION_CONFIG,
