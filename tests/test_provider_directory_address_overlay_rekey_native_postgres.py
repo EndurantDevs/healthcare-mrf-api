@@ -919,3 +919,54 @@ async def test_admitted_parent_hydration_enforces_repeatable_read_snapshot(patch
     assert reporter_tx_states == [False] and observed_settings == [("repeatable read", "0")]
     stored_row = await db.first(f"SELECT lat, long, premise_key::text FROM {parent_ref} WHERE resource_id = 'a1';")
     assert tuple(stored_row) == (Decimal("10.0"), Decimal("20.0"), _PREMISE_1)
+
+
+async def test_partitioned_rekey_fast_post_swap_avoids_third_full_scan(patched_fhir, monkeypatch):
+    """Frozen partitioned rekey runs exhaustive stage verification once and validates live swap via sample probe."""
+    mod, db, _test_url, schema, reader_role = patched_fhir
+    entries_a, entries_b = _converging_entries()
+    parent_ref = await _create_partitioned_overlay(
+        mod, db, schema, _OVERLAY_TABLE, [("inc_a", ("src_a",), entries_a), ("inc_b", ("src_b",), entries_b)]
+    )
+    await db.status(f'GRANT SELECT ON TABLE {parent_ref} TO "{reader_role}";')
+    exhaustive_calls = [0]
+    orig_verify = overlay_verify.verify_overlay_stage_lossless
+
+    async def _count_verify(*args, **kwargs):
+        exhaustive_calls[0] += 1
+        return await orig_verify(*args, **kwargs)
+
+    monkeypatch.setattr(overlay_verify, "verify_overlay_stage_lossless", _count_verify)
+    metrics = await overlay_rekey.rekey_provider_directory_address_overlay(mod, schema, run_id="run_prky_2scan")
+    assert metrics["published"] is True
+    assert exhaustive_calls[0] == 1
+    post_swap = metrics["post_swap_verification"]
+    assert post_swap["pre_verified_frozen_stage"] is True
+    assert post_swap["candidate_content_verified"] is True
+    assert post_swap["live_sample_fingerprint_matched"] is True
+    assert post_swap["sample_check"]["member_mismatches"] == 0
+    assert post_swap["sample_check"]["timestamp_mismatches"] == 0
+    assert await db.scalar(f"SELECT has_table_privilege('{reader_role}', '{parent_ref}', 'SELECT');") is True
+
+
+async def test_partitioned_rekey_post_swap_detects_missing_unsampled_partition(patched_fhir, monkeypatch):
+    """Detaching an unsampled rekey leaf fails expected_live_bounds post-swap verification and rolls back."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    entries_a, entries_b = _converging_entries()
+    parent_ref = await _create_partitioned_overlay(
+        mod, db, schema, _OVERLAY_TABLE, [("inc_a", ("src_a",), entries_a), ("inc_b", ("src_b",), entries_b)]
+    )
+    orig_verify = overlay_verify._verify_pre_frozen_post_swap
+
+    async def _detach_second_leaf_before_verify(fhir_arg, schema_arg, target_rel, rollback_ref, baseline, **kwargs):
+        leaves = await part.read_live_overlay_partition_catalog(fhir_arg, schema_arg, target_rel)
+        assert len(leaves) >= 2
+        await db.status(
+            f"ALTER TABLE {mod._qt(schema_arg, target_rel)} DETACH PARTITION {mod._qt(schema_arg, leaves[-1].leaf_name)};"
+        )
+        return await orig_verify(fhir_arg, schema_arg, target_rel, rollback_ref, baseline, **kwargs)
+
+    monkeypatch.setattr(overlay_verify, "_verify_pre_frozen_post_swap", _detach_second_leaf_before_verify)
+    with pytest.raises(RuntimeError, match="address_overlay_post_swap_partition_catalog_mismatch"):
+        await overlay_rekey.rekey_provider_directory_address_overlay(mod, schema, run_id="run_prky_missing_leaf")
+    assert int(await db.scalar(f"SELECT COUNT(*) FROM {parent_ref};")) == 3

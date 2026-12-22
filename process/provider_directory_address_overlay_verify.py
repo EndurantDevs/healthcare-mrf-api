@@ -7,6 +7,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -169,82 +172,112 @@ def _row_resource_tag_sql(alias: str) -> tuple[str, str]:
     return tag_kind, tag_res
 
 
-def _seeded_identity_row_json_sql(alias: str) -> str:
+def _seeded_identity_row_record_sql(alias: str) -> str:
     tag_kind, tag_res = _row_resource_tag_sql(alias)
     fields = (
         f"({alias}.npi)::text",
-        f"({alias}.source_id)::text",
-        f"({alias}.last_seen_run_id)::text",
-        f"({alias}.resource_type)::text",
+        f"{alias}.source_id",
+        f"{alias}.last_seen_run_id",
+        f"{alias}.resource_type",
         tag_kind,
         tag_res,
     )
-    return f"jsonb_build_array({', '.join(fields)})::text"
+    return f"ROW({', '.join(fields)})"
 
 
-def _seeded_content_row_json_sql(alias: str) -> str:
+def _seeded_content_row_record_sql(alias: str) -> str:
     tag_kind, tag_res = _row_resource_tag_sql(alias)
     fields = (
-        f"({alias}.source_id)::text",
-        f"({alias}.last_seen_run_id)::text",
-        f"({alias}.resource_type)::text",
+        f"{alias}.source_id",
+        f"{alias}.last_seen_run_id",
+        f"{alias}.resource_type",
         f"({alias}.npi)::text",
-        f"({alias}.address_key)::text",
-        f"({alias}.premise_key)::text",
-        f"({alias}.first_line)::text",
-        f"({alias}.second_line)::text",
-        f"({alias}.city_name)::text",
-        f"({alias}.state_name)::text",
-        f"({alias}.state_code)::text",
-        f"({alias}.postal_code)::text",
-        f"({alias}.country_code)::text",
-        f"({alias}.telephone_number)::text",
-        f"({alias}.fax_number)::text",
-        f"({alias}.phone_number)::text",
-        f"({alias}.fax_number_digits)::text",
+        f"{alias}.address_key",
+        f"{alias}.premise_key",
+        f"{alias}.first_line",
+        f"{alias}.second_line",
+        f"{alias}.city_name",
+        f"{alias}.state_name",
+        f"{alias}.state_code",
+        f"{alias}.postal_code",
+        f"{alias}.country_code",
+        f"{alias}.telephone_number",
+        f"{alias}.fax_number",
+        f"{alias}.phone_number",
+        f"{alias}.fax_number_digits",
         f"(trim_scale({alias}.lat))::text",
         f"(trim_scale({alias}.long))::text",
-        f"({alias}.formatted_address)::text",
-        f"({alias}.formatted_address_version)::text",
-        f"({alias}.formatted_address_source)::text",
-        f"({alias}.address_precision)::text",
+        f"{alias}.formatted_address",
+        f"{alias}.formatted_address_version",
+        f"{alias}.formatted_address_source",
+        f"{alias}.address_precision",
         tag_kind,
         tag_res,
     )
-    return f"jsonb_build_array({', '.join(fields)})::text"
+    return f"ROW({', '.join(fields)})"
 
 
-def _member_meta_array_exprs_sql(alias: str) -> tuple[str, ...]:
+def _member_dims_lateral_sql(alias: str, *, dims_alias: str = "ad") -> str:
+    """Detoast member_record_ids once to extract dimension metadata for shape and cardinality checks."""
+    return f"CROSS JOIN LATERAL unnest(ARRAY[array_dims({alias}.{OVERLAY_MEMBER_COLUMN})]) AS {dims_alias}(dims)"
+
+
+def _member_meta_array_exprs_sql(alias: str, *, dims_alias: str = "ad") -> tuple[str, ...]:
     member_col = f"{alias}.{OVERLAY_MEMBER_COLUMN}"
-    shape_ok = f"COALESCE({member_col} IS NOT NULL AND array_ndims({member_col}) = 1 AND array_lower({member_col}, 1) = 1, FALSE)"
+    shape_ok = (
+        f"({dims_alias}.dims IS NOT NULL "
+        f"AND left({dims_alias}.dims, 3) = '[1:' "
+        f"AND strpos(substr({dims_alias}.dims, 4), '[') = 0)"
+    )
+    card_expr = (
+        f"CASE WHEN {member_col} IS NULL THEN NULL "
+        f"WHEN {dims_alias}.dims IS NULL THEN 0 "
+        f"WHEN {shape_ok} THEN substr({dims_alias}.dims, 4, length({dims_alias}.dims) - 4)::int "
+        f"ELSE cardinality({member_col}) END"
+    )
+    bad_shape_first = (
+        f"CASE WHEN {shape_ok} THEN NULL::varchar "
+        f"WHEN {member_col} IS NOT NULL AND {dims_alias}.dims IS NOT NULL THEN {member_col}[1] "
+        f"ELSE NULL::varchar END"
+    )
     return (
         f"ARRAY[{member_col} IS NOT NULL]",
-        f"ARRAY[cardinality({member_col})]",
+        f"ARRAY[{card_expr}]",
         f"ARRAY[{shape_ok}]",
-        f"ARRAY[{member_col}[1]]",
+        f"ARRAY[{bad_shape_first}]",
     )
 
 
-def _member_meta_lateral_sql(alias: str, *, meta_alias: str = "am") -> str:
+def _member_meta_lateral_sql(alias: str, *, meta_alias: str = "am", dims_alias: str = "ad") -> str:
     """Evaluate per-row member array metadata once before unnesting to prevent O(K^2) TOAST detoasting."""
-    meta_arrays = ", ".join(_member_meta_array_exprs_sql(alias))
-    return f"CROSS JOIN LATERAL unnest({meta_arrays}) AS {meta_alias}(has_members, card, shape_ok, first_member)"
+    meta_arrays = ", ".join(_member_meta_array_exprs_sql(alias, dims_alias=dims_alias))
+    return (
+        f"{_member_dims_lateral_sql(alias, dims_alias=dims_alias)} "
+        f"CROSS JOIN LATERAL unnest({meta_arrays}) AS {meta_alias}(has_members, card, shape_ok, bad_shape_first)"
+    )
 
 
-def _seeded_row_hash_lateral_sql(alias: str, *, include_member_meta: bool = False) -> str:
-    id_json = _seeded_identity_row_json_sql(alias)
-    content_json = _seeded_content_row_json_sql(alias)
+def _seeded_row_hash_lateral_sql(
+    alias: str,
+    *,
+    include_member_meta: bool = False,
+    dims_alias: str = "ad",
+) -> str:
+    id_record = _seeded_identity_row_record_sql(alias)
+    content_record = _seeded_content_row_record_sql(alias)
     array_exprs = [
-        f"ARRAY[hashtextextended({id_json}, 0)]",
-        f"ARRAY[hashtextextended({id_json}, 1)]",
-        f"ARRAY[hashtextextended({content_json}, 0)]",
-        f"ARRAY[hashtextextended({content_json}, 1)]",
+        f"ARRAY[hash_record_extended({id_record}, 0)]",
+        f"ARRAY[hash_record_extended({id_record}, 1)]",
+        f"ARRAY[hash_record_extended({content_record}, 0)]",
+        f"ARRAY[hash_record_extended({content_record}, 1)]",
     ]
     col_names = ["id0", "id1", "c0", "c1"]
+    prefix = ""
     if include_member_meta:
-        array_exprs.extend(_member_meta_array_exprs_sql(alias))
-        col_names.extend(("has_members", "card", "shape_ok", "first_member"))
-    return f"CROSS JOIN LATERAL unnest({', '.join(array_exprs)}) AS rc({', '.join(col_names)})"
+        prefix = f"{_member_dims_lateral_sql(alias, dims_alias=dims_alias)} "
+        array_exprs.extend(_member_meta_array_exprs_sql(alias, dims_alias=dims_alias))
+        col_names.extend(("has_members", "card", "shape_ok", "bad_shape_first"))
+    return f"{prefix}CROSS JOIN LATERAL unnest({', '.join(array_exprs)}) AS rc({', '.join(col_names)})"
 
 
 def _seeded_digest_select_columns(member_id_expr: str) -> str:
@@ -301,10 +334,11 @@ def _singleton_baseline_sql(table_ref: str) -> str:
 
 
 def _fast_structural_exprs_sql(alias: str, *, meta_alias: str) -> tuple[str, str]:
+    first_member_expr = f"CASE WHEN {meta_alias}.shape_ok THEN u.m ELSE {meta_alias}.bad_shape_first END"
     row_exprs = (
         f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND {meta_alias}.card < 2)::bigint, "
         f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND {meta_alias}.shape_ok IS NOT TRUE)::bigint, "
-        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND {alias}.source_record_id IS DISTINCT FROM {meta_alias}.first_member)::bigint, "
+        f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND {alias}.source_record_id IS DISTINCT FROM ({first_member_expr}))::bigint, "
         f"COUNT(*) FILTER (WHERE u.ord = 1 AND {meta_alias}.has_members AND NULLIF(split_part({alias}.source_record_id, ':', 4), '') IS DISTINCT FROM {alias}.resource_id)::bigint"
     )
     elem_exprs = (
@@ -517,10 +551,30 @@ def _verify_worker_limits(fhir: Any = None) -> tuple[int, int]:
     return max_workers, gather_workers
 
 
+def _explicit_verify_gather_env_limit(fhir: Any) -> int | None:
+    if not (os.getenv("HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS") or "").strip():
+        return None
+    return _verify_worker_limits(fhir)[1]
+
+
+def _is_admitted_verify_build(fhir: Any) -> bool:
+    from process import provider_directory_address_overlay_role_parallel as role_parallel
+    from process.provider_directory_cms_preparation import _ACTIVE as nonprofile_admission
+
+    if nonprofile_admission.get() is not None:
+        return True
+    if not callable(getattr(fhir, "_provider_directory_profile_capacity_admission", None)):
+        return False
+    return role_parallel._is_admitted_overlay_build(fhir)
+
+
 async def _run_parallel_first(fhir: Any, query_sql: str, *, gather_workers: int | None = None, **params: Any) -> Any:
+    if _is_admitted_verify_build(fhir):
+        return await fhir.db.first(query_sql, **params)
+    resolved_gather = gather_workers if gather_workers is not None else _explicit_verify_gather_env_limit(fhir)
     settings = (
-        (f"SET LOCAL max_parallel_workers_per_gather = {gather_workers};",)
-        if gather_workers is not None
+        (f"SET LOCAL max_parallel_workers_per_gather = {resolved_gather};",)
+        if resolved_gather is not None
         else _VERIFY_PARALLEL_SETTINGS
     )
     async with fhir.db.transaction():
@@ -529,8 +583,8 @@ async def _run_parallel_first(fhir: Any, query_sql: str, *, gather_workers: int 
         return await fhir.db.first(query_sql, **params)
 
 
-async def _resolve_parallel_verify_leaves(fhir: Any, table_ref: str) -> list[str] | None:
-    """Return size-descending leaf references for parallel per-leaf verification, or None."""
+async def _resolve_parallel_verify_leaves(fhir: Any, table_ref: str) -> list[tuple[str, int]] | None:
+    """Return size-descending (leaf_ref, total_bytes) pairs for parallel verification, or None."""
     from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
     from process import provider_directory_address_overlay_role_parallel as role_parallel
 
@@ -549,7 +603,8 @@ async def _resolve_parallel_verify_leaves(fhir: Any, table_ref: str) -> list[str
     leaf_entries = await fhir.db.all(
         """
         SELECT format('%I.%I', n.nspname, c.relname)::text AS leaf_ref,
-               has_table_privilege(current_user, c.oid, 'SELECT') AS can_select
+               has_table_privilege(current_user, c.oid, 'SELECT') AS can_select,
+               pg_total_relation_size(c.oid)::bigint AS total_bytes
           FROM pg_catalog.pg_partition_tree(to_regclass(:rel)) AS pt
           JOIN pg_catalog.pg_class AS c ON c.oid = pt.relid
           JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
@@ -562,31 +617,59 @@ async def _resolve_parallel_verify_leaves(fhir: Any, table_ref: str) -> list[str
         return []
     if len(leaf_entries) < 2 or any(not bool(entry[1]) for entry in leaf_entries):
         return None
-    return [str(entry[0]) for entry in leaf_entries]
+    return [(str(entry[0]), int(entry[2] or 0)) for entry in leaf_entries]
+
+
+def _resolve_leaf_gather_workers(
+    leaf_entries: list[tuple[str, int]],
+    *,
+    default_gather: int,
+) -> list[int]:
+    """Assign higher gather parallelism to a dominant elephant leaf holding >= 35% of bytes."""
+    total_bytes = sum(size for _, size in leaf_entries)
+    dominant_gather = min(MAX_VERIFY_GATHER_WORKERS, max(default_gather, 8))
+    workers: list[int] = []
+    for idx, (_leaf_ref, size_bytes) in enumerate(leaf_entries):
+        is_dominant = idx == 0 and total_bytes > 0 and (size_bytes * 100 >= total_bytes * 35)
+        workers.append(dominant_gather if is_dominant else default_gather)
+    return workers
 
 
 async def _run_on_target_or_leaves(
     fhir: Any,
     table_ref: str,
     query_fn: Any,
+    *,
+    gather_workers: int | None = None,
 ) -> list[Any]:
     leaves = await _resolve_parallel_verify_leaves(fhir, table_ref)
     if leaves is not None and not leaves:
         return []
+    max_workers, configured_gather = _verify_worker_limits(fhir)
+    effective_gather = (
+        configured_gather if gather_workers is None else max(1, min(MAX_VERIFY_GATHER_WORKERS, gather_workers))
+    )
     if leaves is None:
-        return [await query_fn(table_ref, None)]
-    max_workers, gather_workers = _verify_worker_limits(fhir)
+        return [await query_fn(table_ref, effective_gather if gather_workers is not None else None)]
+    has_explicit_gather = gather_workers is not None or bool(
+        (os.getenv("HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS") or "").strip()
+    )
+    leaf_gather_counts = (
+        [effective_gather] * len(leaves)
+        if has_explicit_gather
+        else _resolve_leaf_gather_workers(leaves, default_gather=effective_gather)
+    )
     semaphore = asyncio.Semaphore(max_workers)
     outcomes: list[Any] = [None] * len(leaves)
     tasks: list[asyncio.Task[Any]] = []
 
-    async def _run_leaf(idx: int, leaf_ref: str) -> None:
+    async def _run_leaf(idx: int, leaf_ref: str, leaf_gather: int) -> None:
         async with semaphore:
-            outcomes[idx] = await query_fn(leaf_ref, gather_workers)
+            outcomes[idx] = await query_fn(leaf_ref, leaf_gather)
 
     async with asyncio.TaskGroup() as group:
-        for idx, leaf_ref in enumerate(leaves):
-            tasks.append(group.create_task(_run_leaf(idx, leaf_ref)))
+        for idx, ((leaf_ref, _size_bytes), leaf_gather) in enumerate(zip(leaves, leaf_gather_counts, strict=True)):
+            tasks.append(group.create_task(_run_leaf(idx, leaf_ref, leaf_gather)))
     if any(task.cancelled() for task in tasks):
         raise asyncio.CancelledError(f"overlay_verify_leaf_cancelled:{table_ref}")
     if any(outcome is None for outcome in outcomes):
@@ -669,11 +752,16 @@ def _require_complete_leaf_outputs(leaf_outputs: list[Any], table_ref: str) -> N
         raise RuntimeError(f"overlay_verify_incomplete_leaf_results:{table_ref}")
 
 
-async def _capture_singleton_baseline(fhir: Any, table_ref: str) -> OverlayIntegrityBaseline:
-    async def _query(rel_ref: str, gather_workers: int | None) -> Any:
-        return await _run_parallel_first(fhir, _singleton_baseline_sql(rel_ref), gather_workers=gather_workers)
+async def _capture_singleton_baseline(
+    fhir: Any,
+    table_ref: str,
+    *,
+    gather_workers: int | None = None,
+) -> OverlayIntegrityBaseline:
+    async def _query(rel_ref: str, leaf_gather: int | None) -> Any:
+        return await _run_parallel_first(fhir, _singleton_baseline_sql(rel_ref), gather_workers=leaf_gather)
 
-    leaf_outputs = await _run_on_target_or_leaves(fhir, table_ref, _query)
+    leaf_outputs = await _run_on_target_or_leaves(fhir, table_ref, _query, gather_workers=gather_workers)
     _require_complete_leaf_outputs(leaf_outputs, table_ref)
     parsed_baselines = [_parse_singleton_baseline(entry) for entry in leaf_outputs if entry is not None]
     if not parsed_baselines:
@@ -681,11 +769,16 @@ async def _capture_singleton_baseline(fhir: Any, table_ref: str) -> OverlayInteg
     return _merge_baselines(parsed_baselines, is_structurally_valid=True, digest_mode=DIGEST_MODE_SEEDED)
 
 
-async def _capture_combined_scan(fhir: Any, table_ref: str) -> tuple[OverlayIntegrityBaseline, _CombinedVerifyCounters]:
-    async def _query(rel_ref: str, gather_workers: int | None) -> Any:
-        return await _run_parallel_first(fhir, _combined_expanded_verify_sql(rel_ref), gather_workers=gather_workers)
+async def _capture_combined_scan(
+    fhir: Any,
+    table_ref: str,
+    *,
+    gather_workers: int | None = None,
+) -> tuple[OverlayIntegrityBaseline, _CombinedVerifyCounters]:
+    async def _query(rel_ref: str, leaf_gather: int | None) -> Any:
+        return await _run_parallel_first(fhir, _combined_expanded_verify_sql(rel_ref), gather_workers=leaf_gather)
 
-    leaf_outputs = await _run_on_target_or_leaves(fhir, table_ref, _query)
+    leaf_outputs = await _run_on_target_or_leaves(fhir, table_ref, _query, gather_workers=gather_workers)
     _require_complete_leaf_outputs(leaf_outputs, table_ref)
     parsed_pairs: list[tuple[OverlayIntegrityBaseline, Any]] = []
     counters_list: list[_CombinedVerifyCounters] = []
@@ -769,6 +862,7 @@ async def capture_overlay_integrity_baseline(
     *,
     assume_singleton_first: bool = True,
     digest_mode: str = DIGEST_MODE_SEEDED,
+    gather_workers: int | None = None,
 ) -> OverlayIntegrityBaseline:
     """Compute exact row counts, member counts, and 128-bit multiset digests in parallel."""
     if digest_mode == DIGEST_MODE_LEGACY:
@@ -780,10 +874,10 @@ async def capture_overlay_integrity_baseline(
             )
         )
         if not has_members:
-            singleton_baseline = await _capture_singleton_baseline(fhir, table_ref)
+            singleton_baseline = await _capture_singleton_baseline(fhir, table_ref, gather_workers=gather_workers)
             if not singleton_baseline.has_existing_members:
                 return singleton_baseline
-    baseline, counters = await _capture_combined_scan(fhir, table_ref)
+    baseline, counters = await _capture_combined_scan(fhir, table_ref, gather_workers=gather_workers)
     if counters.has_digest_fallback_anomaly():
         fallback = await _capture_legacy_baseline(fhir, table_ref)
         return OverlayIntegrityBaseline(
@@ -862,10 +956,11 @@ async def verify_overlay_stage_lossless(
     baseline: OverlayIntegrityBaseline,
     *,
     strict_content: bool,
+    gather_workers: int | None = None,
 ) -> tuple[OverlayIntegrityBaseline, dict[str, Any]]:
     """Exhaustively prove structural and multiset parity before indexing or swapping."""
     if baseline.digest_mode == DIGEST_MODE_SEEDED:
-        candidate, counters = await _capture_combined_scan(fhir, stage_ref)
+        candidate, counters = await _capture_combined_scan(fhir, stage_ref, gather_workers=gather_workers)
         structure = (
             await _run_exact_structural_checks(fhir, stage_ref)
             if counters.has_structural_anomaly()
@@ -880,6 +975,7 @@ async def verify_overlay_stage_lossless(
             stage_ref,
             assume_singleton_first=False,
             digest_mode=baseline.digest_mode,
+            gather_workers=gather_workers,
         )
     violations.extend(_compare_baselines(candidate, baseline, strict_content=strict_content))
     if violations:
@@ -921,84 +1017,234 @@ def _rollback_sample_cte_sql(rollback_ref: str, *, rollback_has_existing_members
     """
 
 
-def _collapsed_sample_query_sql(live_ref: str, rollback_ref: str, *, rollback_has_existing_members: bool) -> str:
+def _invalid_member_array_predicate_sql() -> str:
+    col = OVERLAY_MEMBER_COLUMN
+    return (
+        f"COALESCE(cardinality({col}), 0) < 2 "
+        f"OR array_dims({col}) IS NULL "
+        f"OR left(array_dims({col}), 3) <> '[1:' "
+        f"OR strpos(substr(array_dims({col}), 4), '[') > 0"
+    )
+
+
+def _collapsed_sample_query_sql(
+    live_ref: str,
+    rollback_ref: str,
+    *,
+    rollback_has_existing_members: bool,
+    strict_content: bool = True,
+    source_id_filter: bool = False,
+) -> str:
+    """Build bounded collapsed-group live-versus-rollback parity probe SQL."""
     res_expr = member_resource_id_sql("sampled_live", "member.member_record_id")
     rb_cte_sql = _rollback_sample_cte_sql(rollback_ref, rollback_has_existing_members=rollback_has_existing_members)
+    source_clause = " AND live.source_id = ANY(:probe_source_ids)" if source_id_filter else ""
+    content_checks = (
+        " OR le.address_key IS DISTINCT FROM rm.address_key OR le.premise_key IS DISTINCT FROM rm.premise_key"
+        " OR le.lat IS DISTINCT FROM rm.lat OR le.long IS DISTINCT FROM rm.long"
+        " OR le.formatted_address IS DISTINCT FROM rm.formatted_address"
+        if strict_content
+        else ""
+    )
     return f"""
     WITH sampled_live AS MATERIALIZED (
-        SELECT live.*
-          FROM {live_ref} AS live
-         WHERE live.{OVERLAY_MEMBER_COLUMN} IS NOT NULL
-         ORDER BY live.source_record_id
-         LIMIT :sample_limit
+        SELECT live.* FROM {live_ref} AS live
+         WHERE live.{OVERLAY_MEMBER_COLUMN} IS NOT NULL{source_clause}
+         ORDER BY live.source_record_id LIMIT :sample_limit
     ), live_expanded AS MATERIALIZED (
-        SELECT
-            sampled_live.source_record_id AS rep_id, member.member_record_id,
-            sampled_live.npi, sampled_live.address_key, sampled_live.premise_key,
-            sampled_live.source_id, sampled_live.last_seen_run_id, sampled_live.resource_type,
-            {res_expr} AS resource_id, sampled_live.phone_number, sampled_live.lat,
-            sampled_live.long, sampled_live.formatted_address, sampled_live.source_updated_at
+        SELECT sampled_live.source_record_id AS rep_id, member.member_record_id, sampled_live.npi,
+               sampled_live.address_key, sampled_live.premise_key, sampled_live.source_id,
+               sampled_live.last_seen_run_id, sampled_live.resource_type, {res_expr} AS resource_id,
+               sampled_live.phone_number, sampled_live.lat, sampled_live.long,
+               sampled_live.formatted_address, sampled_live.source_updated_at
           FROM sampled_live
          CROSS JOIN LATERAL unnest(sampled_live.{OVERLAY_MEMBER_COLUMN}) AS member(member_record_id)
     ), rb_matched AS MATERIALIZED ({rb_cte_sql}),
     joined AS (
-        SELECT
-            le.rep_id, le.member_record_id,
-            le.source_updated_at AS live_updated_at, rm.source_updated_at AS rb_updated_at,
-            (rm.member_record_id IS NULL OR le.npi IS DISTINCT FROM rm.npi
-             OR le.address_key IS DISTINCT FROM rm.address_key
-             OR le.premise_key IS DISTINCT FROM rm.premise_key
-             OR le.source_id IS DISTINCT FROM rm.source_id
-             OR le.last_seen_run_id IS DISTINCT FROM rm.last_seen_run_id
-             OR le.resource_type IS DISTINCT FROM rm.resource_type
-             OR le.resource_id IS DISTINCT FROM rm.resource_id
-             OR le.phone_number IS DISTINCT FROM rm.phone_number
-             OR le.lat IS DISTINCT FROM rm.lat OR le.long IS DISTINCT FROM rm.long
-             OR le.formatted_address IS DISTINCT FROM rm.formatted_address) AS member_mismatch
-          FROM live_expanded AS le
-          LEFT JOIN rb_matched AS rm ON rm.member_record_id = le.member_record_id
+        SELECT le.rep_id, le.member_record_id, le.source_updated_at AS live_updated_at,
+               rm.source_updated_at AS rb_updated_at,
+               (rm.member_record_id IS NULL OR le.npi IS DISTINCT FROM rm.npi OR le.source_id IS DISTINCT FROM rm.source_id
+                OR le.last_seen_run_id IS DISTINCT FROM rm.last_seen_run_id OR le.resource_type IS DISTINCT FROM rm.resource_type
+                OR le.resource_id IS DISTINCT FROM rm.resource_id OR le.phone_number IS DISTINCT FROM rm.phone_number{content_checks}) AS member_mismatch
+          FROM live_expanded AS le LEFT JOIN rb_matched AS rm ON rm.member_record_id = le.member_record_id
     ), ts_check AS (
-        SELECT rep_id, MAX(live_updated_at) IS DISTINCT FROM MAX(rb_updated_at) AS ts_mismatch
-          FROM joined GROUP BY rep_id
+        SELECT rep_id, MAX(live_updated_at) IS DISTINCT FROM MAX(rb_updated_at) AS ts_mismatch FROM joined GROUP BY rep_id
     )
-    SELECT
-        (SELECT COUNT(*)::bigint FROM sampled_live),
-        (SELECT COUNT(*)::bigint FROM live_expanded),
-        (SELECT COUNT(*) FILTER (WHERE member_mismatch)::bigint FROM joined),
-        (SELECT COUNT(*) FILTER (WHERE ts_mismatch)::bigint FROM ts_check);
+    SELECT (SELECT COUNT(*)::bigint FROM sampled_live), (SELECT COUNT(*)::bigint FROM live_expanded),
+           (SELECT COUNT(*) FILTER (WHERE member_mismatch)::bigint FROM joined),
+           (SELECT COUNT(*) FILTER (WHERE ts_mismatch)::bigint FROM ts_check),
+           (SELECT COUNT(*) FILTER (WHERE {_invalid_member_array_predicate_sql()})::bigint FROM sampled_live);
     """
 
 
-def _singleton_sample_query_sql(live_ref: str, rollback_ref: str) -> str:
+def _singleton_rollback_cte_sql(rollback_ref: str, *, rollback_has_existing_members: bool) -> str:
+    """Build index-backed rollback lookup CTE for sampled singleton live rows."""
+    if rollback_has_existing_members:
+        rb_res_expr = member_resource_id_sql("rb", "rb_member.member_record_id")
+        return f"""
+            SELECT
+                rb_member.member_record_id, rb.npi, rb.address_key, rb.premise_key,
+                rb.source_id, rb.last_seen_run_id, rb.resource_type, {rb_res_expr} AS resource_id,
+                rb.phone_number, rb.lat, rb.long, rb.formatted_address, rb.source_updated_at
+              FROM {rollback_ref} AS rb
+             CROSS JOIN LATERAL unnest({member_array_sql("rb")}) AS rb_member(member_record_id)
+             WHERE rb.npi = ANY(ARRAY(SELECT DISTINCT npi FROM sampled_live))
+               AND rb_member.member_record_id IN (SELECT source_record_id FROM sampled_live)
+        """
+    return f"""
+        SELECT
+            rb.source_record_id AS member_record_id, rb.npi, rb.address_key, rb.premise_key,
+            rb.source_id, rb.last_seen_run_id, rb.resource_type, rb.resource_id,
+            rb.phone_number, rb.lat, rb.long, rb.formatted_address, rb.source_updated_at
+          FROM {rollback_ref} AS rb
+         WHERE rb.source_record_id = ANY(ARRAY(SELECT source_record_id FROM sampled_live))
+    """
+
+
+def _singleton_sample_query_sql(
+    live_ref: str,
+    rollback_ref: str,
+    *,
+    rollback_has_existing_members: bool = False,
+    strict_content: bool = True,
+    source_id_filter: bool = False,
+) -> str:
+    """Build bounded singleton live-versus-rollback parity probe SQL."""
+    source_clause = " AND live.source_id = ANY(:probe_source_ids)" if source_id_filter else ""
+    content_checks = (
+        " OR live.address_key IS DISTINCT FROM rm.address_key"
+        " OR live.premise_key IS DISTINCT FROM rm.premise_key"
+        " OR live.lat IS DISTINCT FROM rm.lat OR live.long IS DISTINCT FROM rm.long"
+        " OR live.formatted_address IS DISTINCT FROM rm.formatted_address"
+        if strict_content
+        else ""
+    )
+    rb_cte_sql = _singleton_rollback_cte_sql(rollback_ref, rollback_has_existing_members=rollback_has_existing_members)
     return f"""
     WITH sampled_live AS MATERIALIZED (
         SELECT live.*
           FROM {live_ref} AS live
-         WHERE live.{OVERLAY_MEMBER_COLUMN} IS NULL
+         WHERE live.{OVERLAY_MEMBER_COLUMN} IS NULL{source_clause}
          ORDER BY live.source_record_id
          LIMIT :sample_limit
-    ), joined AS (
+    ), rb_matched AS MATERIALIZED ({rb_cte_sql}),
+    joined AS (
         SELECT
             live.source_record_id,
-            (rb.source_record_id IS NULL OR live.npi IS DISTINCT FROM rb.npi
-             OR live.address_key IS DISTINCT FROM rb.address_key
-             OR live.premise_key IS DISTINCT FROM rb.premise_key
-             OR live.source_id IS DISTINCT FROM rb.source_id
-             OR live.last_seen_run_id IS DISTINCT FROM rb.last_seen_run_id
-             OR live.resource_type IS DISTINCT FROM rb.resource_type
-             OR live.resource_id IS DISTINCT FROM rb.resource_id
-             OR live.phone_number IS DISTINCT FROM rb.phone_number
-             OR live.lat IS DISTINCT FROM rb.lat OR live.long IS DISTINCT FROM rb.long
-             OR live.formatted_address IS DISTINCT FROM rb.formatted_address) AS member_mismatch,
-            live.source_updated_at IS DISTINCT FROM rb.source_updated_at AS ts_mismatch
+            (rm.member_record_id IS NULL OR live.npi IS DISTINCT FROM rm.npi
+             OR live.source_id IS DISTINCT FROM rm.source_id
+             OR live.last_seen_run_id IS DISTINCT FROM rm.last_seen_run_id
+             OR live.resource_type IS DISTINCT FROM rm.resource_type
+             OR live.resource_id IS DISTINCT FROM rm.resource_id
+             OR live.phone_number IS DISTINCT FROM rm.phone_number{content_checks}) AS member_mismatch,
+            live.source_updated_at IS DISTINCT FROM rm.source_updated_at AS ts_mismatch
           FROM sampled_live AS live
-          LEFT JOIN {rollback_ref} AS rb ON rb.source_record_id = live.source_record_id
+          LEFT JOIN rb_matched AS rm ON rm.member_record_id = live.source_record_id
     )
     SELECT
         (SELECT COUNT(*)::bigint FROM sampled_live),
         (SELECT COUNT(*) FILTER (WHERE member_mismatch)::bigint FROM joined),
         (SELECT COUNT(*) FILTER (WHERE ts_mismatch)::bigint FROM joined);
     """
+
+
+async def _assert_sample_matches_expected_cardinality(
+    fhir: Any,
+    live_ref: str,
+    *,
+    expected_candidate: OverlayIntegrityBaseline,
+    sample_limit: int,
+    sampled_groups: int,
+    sampled_singletons: int,
+    probe_source_ids: list[str] | tuple[str, ...] | None,
+) -> None:
+    if expected_candidate.collapsed_groups > 0:
+        expected_groups = min(expected_candidate.collapsed_groups, sample_limit)
+        if sampled_groups != expected_groups:
+            raise RuntimeError(
+                "address_overlay_post_swap_sample_count_mismatch: "
+                f"sampled_collapsed_groups={sampled_groups} expected={expected_groups}"
+            )
+        return
+    if expected_candidate.row_count > 0:
+        expected_singletons = min(expected_candidate.row_count, sample_limit)
+        if sampled_singletons != expected_singletons:
+            raise RuntimeError(
+                "address_overlay_post_swap_sample_count_mismatch: "
+                f"sampled_singleton_rows={sampled_singletons} expected={expected_singletons}"
+            )
+        return
+    source_where = "WHERE live.source_id = ANY(:probe_source_ids)" if probe_source_ids else ""
+    probe_param_by_name = {"probe_source_ids": list(probe_source_ids or ())} if probe_source_ids else {}
+    exists_row = await _run_parallel_first(
+        fhir, f"SELECT EXISTS (SELECT 1 FROM {live_ref} AS live {source_where} LIMIT 1);", **probe_param_by_name
+    )
+    if exists_row is None:
+        raise RuntimeError("address_overlay_post_swap_sample_missing_result:empty_check")
+    if bool(exists_row[0]):
+        raise RuntimeError("address_overlay_post_swap_sample_count_mismatch: expected_empty_live_found_rows")
+
+
+async def _run_sample_probe_query(
+    fhir: Any,
+    query_sql: str,
+    probe_label: str,
+    sample_param_by_name: dict[str, Any],
+) -> Any:
+    summary_record = await _run_parallel_first(fhir, query_sql, **sample_param_by_name)
+    if summary_record is None:
+        raise RuntimeError(f"address_overlay_post_swap_sample_missing_result:{probe_label}")
+    return summary_record
+
+
+async def _probe_collapsed_and_singleton_samples(
+    fhir: Any,
+    live_ref: str,
+    rollback_ref: str,
+    *,
+    rollback_has_existing_members: bool,
+    strict_content: bool,
+    has_source_filter: bool,
+    expected_candidate: OverlayIntegrityBaseline | None,
+    sample_param_by_name: dict[str, Any],
+) -> tuple[int, int, int, int, int]:
+    """Execute bounded collapsed and optional singleton sample parity probes."""
+    sampled_groups = sampled_members = member_mismatches = timestamp_mismatches = sampled_singletons = 0
+    should_skip_collapsed = expected_candidate is not None and expected_candidate.collapsed_groups == 0
+    if not should_skip_collapsed:
+        collapsed_sql = _collapsed_sample_query_sql(
+            live_ref,
+            rollback_ref,
+            rollback_has_existing_members=rollback_has_existing_members,
+            strict_content=strict_content,
+            source_id_filter=has_source_filter,
+        )
+        summary = await _run_sample_probe_query(fhir, collapsed_sql, "collapsed", sample_param_by_name)
+        invalid_member_arrays = int(summary[4] or 0) if len(summary) > 4 else 0
+        if invalid_member_arrays > 0:
+            raise RuntimeError(f"address_overlay_post_swap_sample_invalid_member_array: count={invalid_member_arrays}")
+        sampled_groups, sampled_members, member_mismatches, timestamp_mismatches = (
+            int(summary[0] or 0),
+            int(summary[1] or 0),
+            int(summary[2] or 0),
+            int(summary[3] or 0),
+        )
+    should_skip_singletons = expected_candidate is not None and expected_candidate.row_count == 0
+    if sampled_groups == 0 and not should_skip_singletons:
+        singleton_sql = _singleton_sample_query_sql(
+            live_ref,
+            rollback_ref,
+            rollback_has_existing_members=rollback_has_existing_members,
+            strict_content=strict_content,
+            source_id_filter=has_source_filter,
+        )
+        singleton_summary = await _run_sample_probe_query(fhir, singleton_sql, "singleton", sample_param_by_name)
+        sampled_singletons, member_mismatches, timestamp_mismatches = (
+            int(singleton_summary[0] or 0),
+            int(singleton_summary[1] or 0),
+            int(singleton_summary[2] or 0),
+        )
+    return sampled_groups, sampled_members, sampled_singletons, member_mismatches, timestamp_mismatches
 
 
 async def verify_collapsed_sample_against_rollback(
@@ -1008,24 +1254,41 @@ async def verify_collapsed_sample_against_rollback(
     *,
     rollback_has_existing_members: bool = True,
     sample_limit: int = 200,
+    strict_content: bool = True,
+    probe_source_ids: list[str] | tuple[str, ...] | None = None,
+    expected_candidate: OverlayIntegrityBaseline | None = None,
 ) -> dict[str, Any]:
     """Deterministically sample collapsed live groups and verify exact member & timestamp parity."""
-    sample_sql = _collapsed_sample_query_sql(
-        live_ref, rollback_ref, rollback_has_existing_members=rollback_has_existing_members
+    sample_param_by_name: dict[str, Any] = {"sample_limit": int(sample_limit)}
+    has_source_filter = bool(probe_source_ids)
+    if has_source_filter:
+        sample_param_by_name["probe_source_ids"] = list(probe_source_ids or ())
+    (
+        sampled_groups,
+        sampled_members,
+        sampled_singletons,
+        member_mismatches,
+        timestamp_mismatches,
+    ) = await _probe_collapsed_and_singleton_samples(
+        fhir,
+        live_ref,
+        rollback_ref,
+        rollback_has_existing_members=rollback_has_existing_members,
+        strict_content=strict_content,
+        has_source_filter=has_source_filter,
+        expected_candidate=expected_candidate,
+        sample_param_by_name=sample_param_by_name,
     )
-    sample_summary = await _run_parallel_first(fhir, sample_sql, sample_limit=int(sample_limit))
-    sampled_groups = int(sample_summary[0] or 0) if sample_summary else 0
-    sampled_members = int(sample_summary[1] or 0) if sample_summary else 0
-    member_mismatches = int(sample_summary[2] or 0) if sample_summary else 0
-    timestamp_mismatches = int(sample_summary[3] or 0) if sample_summary else 0
-    sampled_singletons = 0
-    if sampled_groups == 0:
-        singleton_summary = await _run_parallel_first(
-            fhir, _singleton_sample_query_sql(live_ref, rollback_ref), sample_limit=int(sample_limit)
+    if expected_candidate is not None:
+        await _assert_sample_matches_expected_cardinality(
+            fhir,
+            live_ref,
+            expected_candidate=expected_candidate,
+            sample_limit=int(sample_limit),
+            sampled_groups=sampled_groups,
+            sampled_singletons=sampled_singletons,
+            probe_source_ids=probe_source_ids,
         )
-        sampled_singletons = int(singleton_summary[0] or 0) if singleton_summary else 0
-        member_mismatches = int(singleton_summary[1] or 0) if singleton_summary else 0
-        timestamp_mismatches = int(singleton_summary[2] or 0) if singleton_summary else 0
     if member_mismatches or timestamp_mismatches:
         raise RuntimeError(
             "address_overlay_post_swap_sample_mismatch: "
@@ -1269,6 +1532,313 @@ async def relation_storage_bytes(fhir: Any, table_ref: str) -> dict[str, int]:
 _POST_SWAP_SAMPLE_LIMIT = 200
 
 
+@dataclass(frozen=True)
+class OverlaySampleFingerprint:
+    """Deterministic full-row content fingerprint over a bounded ordered sample."""
+
+    sample_count: int
+    sum_0: str
+    xor_0: int
+    sum_1: str
+    xor_1: int
+
+
+def _full_sample_row_record_sql(alias: str) -> str:
+    fields = (
+        f"{alias}.source_record_id",
+        f"{alias}.source_id",
+        f"{alias}.last_seen_run_id",
+        f"{alias}.resource_type",
+        f"{alias}.resource_id",
+        f"({alias}.npi)::text",
+        f"{alias}.address_key",
+        f"{alias}.premise_key",
+        f"{alias}.first_line",
+        f"{alias}.second_line",
+        f"{alias}.city_name",
+        f"{alias}.state_name",
+        f"{alias}.state_code",
+        f"{alias}.postal_code",
+        f"{alias}.country_code",
+        f"{alias}.telephone_number",
+        f"{alias}.fax_number",
+        f"{alias}.phone_number",
+        f"{alias}.fax_number_digits",
+        f"(trim_scale({alias}.lat))::text",
+        f"(trim_scale({alias}.long))::text",
+        f"{alias}.formatted_address",
+        f"{alias}.formatted_address_version",
+        f"{alias}.formatted_address_source",
+        f"{alias}.address_precision",
+        f"({alias}.source_updated_at)::text",
+        f"({alias}.published_at)::text",
+        f"array_dims({alias}.{OVERLAY_MEMBER_COLUMN})",
+        f"{alias}.{OVERLAY_MEMBER_COLUMN}",
+    )
+    return f"ROW({', '.join(fields)})"
+
+
+async def capture_overlay_sample_fingerprint(
+    fhir: Any,
+    relation_ref: str,
+    *,
+    probe_source_ids: list[str] | tuple[str, ...] | None = None,
+    sample_limit: int = _POST_SWAP_SAMPLE_LIMIT,
+) -> OverlaySampleFingerprint:
+    """Capture a bounded ordered full-row content digest for post-swap live comparison."""
+    where_clause = "WHERE src.source_id = ANY(:probe_source_ids)" if probe_source_ids else ""
+    sample_param_by_name: dict[str, Any] = {"sample_limit": int(sample_limit)}
+    if probe_source_ids:
+        sample_param_by_name["probe_source_ids"] = list(probe_source_ids)
+    rec = _full_sample_row_record_sql("sampled")
+    query_sql = f"""
+    WITH sampled AS MATERIALIZED (
+        SELECT src.*
+          FROM {relation_ref} AS src
+         {where_clause}
+         ORDER BY src.source_record_id, src.source_id
+         LIMIT :sample_limit
+    ), hashed AS (
+        SELECT hash_record_extended({rec}, 0) AS h0, hash_record_extended({rec}, 1) AS h1
+          FROM sampled
+    )
+    SELECT
+        COUNT(*)::bigint,
+        COALESCE(SUM(h0)::text, '0'),
+        COALESCE(BIT_XOR(h0), 0)::bigint,
+        COALESCE(SUM(h1)::text, '0'),
+        COALESCE(BIT_XOR(h1), 0)::bigint
+      FROM hashed;
+    """
+    fingerprint_row = await _run_parallel_first(fhir, query_sql, **sample_param_by_name)
+    if fingerprint_row is None:
+        raise RuntimeError(f"address_overlay_sample_fingerprint_missing_result:{relation_ref}")
+    return OverlaySampleFingerprint(
+        sample_count=int(fingerprint_row[0] or 0),
+        sum_0=str(fingerprint_row[1] or "0"),
+        xor_0=int(fingerprint_row[2] or 0),
+        sum_1=str(fingerprint_row[3] or "0"),
+        xor_1=int(fingerprint_row[4] or 0),
+    )
+
+
+@dataclass(frozen=True)
+class PreVerifiedPostSwapContext:
+    """Metadata for fast or leaf-scoped post-swap validation after cutover."""
+
+    verified_report: dict[str, Any] | None = None
+    probe_source_ids: tuple[str, ...] | None = None
+    expected_select_grantees: frozenset[str] | None = None
+    verify_relation: str | None = None
+    sample_fingerprint: OverlaySampleFingerprint | None = None
+    expected_live_bounds: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+
+
+_PRE_VERIFIED_POST_SWAP: ContextVar[PreVerifiedPostSwapContext | None] = ContextVar(
+    "_PRE_VERIFIED_POST_SWAP", default=None
+)
+
+
+@contextmanager
+def pre_verified_post_swap_scope(context: PreVerifiedPostSwapContext | None) -> Iterator[None]:
+    """Bind optional pre-verified frozen post-swap metadata around verify_post_swap_against_rollback."""
+    token = _PRE_VERIFIED_POST_SWAP.set(context)
+    try:
+        yield
+    finally:
+        _PRE_VERIFIED_POST_SWAP.reset(token)
+
+
+async def _verify_partitioned_live_serving_metadata(
+    fhir: Any,
+    schema: str,
+    target_relation: str,
+    *,
+    expected_leaf_name: str | None = None,
+    expected_live_bounds: tuple[tuple[str, tuple[str, ...]], ...] | None = None,
+    require_partitioned: bool = True,
+) -> None:
+    """Confirm partitioned live overlay indexes are exact and every attached leaf is logged."""
+    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
+
+    live_ref = fhir._qt(schema, target_relation)
+    relkind = await fhir._provider_directory_relation_attribute(schema, target_relation, "relkind")
+    if relkind != "p":
+        if require_partitioned:
+            raise RuntimeError(f"address_overlay_post_swap_not_partitioned:{target_relation}:{relkind}")
+        return
+    if not await overlay_partitioning.has_exact_partitioned_overlay_indexes(fhir, live_ref):
+        raise RuntimeError(f"address_overlay_post_swap_indexes_invalid:{target_relation}")
+    live_leaves = await overlay_partitioning.read_live_overlay_partition_catalog(fhir, schema, target_relation)
+    wrong_schema_leaf = await fhir.db.scalar(
+        """
+        SELECT c.relname::text
+          FROM pg_catalog.pg_partition_tree(to_regclass(:rel)) AS pt
+          JOIN pg_catalog.pg_class AS c ON c.oid = pt.relid
+          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE pt.isleaf
+           AND n.nspname <> :schema_name
+         LIMIT 1;
+        """,
+        rel=live_ref,
+        schema_name=schema,
+    )
+    if wrong_schema_leaf is not None:
+        raise RuntimeError(f"address_overlay_post_swap_leaf_wrong_schema:{wrong_schema_leaf}")
+    for leaf in live_leaves:
+        if leaf.relpersistence != "p":
+            raise RuntimeError(f"address_overlay_post_swap_unlogged_leaf:{leaf.leaf_name}")
+    if expected_leaf_name is not None and not any(leaf.leaf_name == expected_leaf_name for leaf in live_leaves):
+        raise RuntimeError(f"address_overlay_post_swap_leaf_missing:{expected_leaf_name}")
+    if expected_live_bounds is not None:
+        actual_live_bounds = tuple(sorted((leaf.leaf_name, leaf.bound_values) for leaf in live_leaves))
+        if actual_live_bounds != expected_live_bounds:
+            raise RuntimeError(
+                "address_overlay_post_swap_partition_catalog_mismatch: "
+                f"actual_count={len(actual_live_bounds)} expected_count={len(expected_live_bounds)}"
+            )
+
+
+def _assert_pre_verified_candidate_counts(
+    pre_verified_report: dict[str, Any],
+    expected_candidate: OverlayIntegrityBaseline,
+) -> None:
+    mismatches: list[str] = []
+    if int(pre_verified_report.get("candidate_rows", -1)) != expected_candidate.row_count:
+        mismatches.append(
+            f"candidate_row_count verified={pre_verified_report.get('candidate_rows')} "
+            f"expected={expected_candidate.row_count}"
+        )
+    if int(pre_verified_report.get("collapsed_groups", -1)) != expected_candidate.collapsed_groups:
+        mismatches.append(
+            f"candidate_collapsed_groups verified={pre_verified_report.get('collapsed_groups')} "
+            f"expected={expected_candidate.collapsed_groups}"
+        )
+    if int(pre_verified_report.get("expanded_member_rows", -1)) != expected_candidate.expanded_member_count:
+        mismatches.append(
+            f"candidate_expanded_members verified={pre_verified_report.get('expanded_member_rows')} "
+            f"expected={expected_candidate.expanded_member_count}"
+        )
+    if mismatches:
+        raise RuntimeError("address_overlay_post_swap_candidate_mismatch: " + "; ".join(mismatches))
+
+
+async def _verify_pre_frozen_post_swap(
+    fhir: Any,
+    schema: str,
+    target_relation: str,
+    rollback_ref: str,
+    baseline: OverlayIntegrityBaseline,
+    *,
+    strict_content: bool,
+    expected_candidate: OverlayIntegrityBaseline,
+    pre_verified: PreVerifiedPostSwapContext,
+) -> dict[str, Any]:
+    """Validate a candidate that was write-frozen before pre-swap exhaustive verification."""
+    live_ref = fhir._qt(schema, target_relation)
+    live_grantees = await _table_select_grantees(fhir, schema, target_relation)
+    assert pre_verified.verified_report is not None
+    _assert_pre_verified_candidate_counts(pre_verified.verified_report, expected_candidate)
+    await _verify_partitioned_live_serving_metadata(
+        fhir,
+        schema,
+        target_relation,
+        expected_leaf_name=pre_verified.verify_relation,
+        expected_live_bounds=pre_verified.expected_live_bounds,
+        require_partitioned=True,
+    )
+    sample_check_by_key = await verify_collapsed_sample_against_rollback(
+        fhir,
+        live_ref,
+        rollback_ref,
+        rollback_has_existing_members=baseline.has_existing_members,
+        sample_limit=_POST_SWAP_SAMPLE_LIMIT,
+        strict_content=strict_content,
+        probe_source_ids=pre_verified.probe_source_ids,
+        expected_candidate=expected_candidate,
+    )
+    has_fingerprint = pre_verified.sample_fingerprint is not None
+    if pre_verified.sample_fingerprint is not None:
+        live_fingerprint = await capture_overlay_sample_fingerprint(
+            fhir,
+            live_ref,
+            probe_source_ids=pre_verified.probe_source_ids,
+            sample_limit=_POST_SWAP_SAMPLE_LIMIT,
+        )
+        if live_fingerprint != pre_verified.sample_fingerprint:
+            raise RuntimeError(
+                "address_overlay_post_swap_sample_fingerprint_mismatch: "
+                f"live={live_fingerprint} expected={pre_verified.sample_fingerprint}"
+            )
+    return {
+        **pre_verified.verified_report,
+        "candidate_content_verified": has_fingerprint or strict_content,
+        "live_sample_fingerprint_matched": has_fingerprint,
+        "pre_verified_frozen_stage": True,
+        "select_grantees_preserved": sorted(live_grantees),
+        "sample_check": sample_check_by_key,
+    }
+
+
+async def _select_post_swap_sample_check(
+    fhir: Any,
+    live_ref: str,
+    rollback_ref: str,
+    baseline: OverlayIntegrityBaseline,
+    *,
+    strict_content: bool,
+    run_sample_check: bool,
+) -> dict[str, Any]:
+    if not strict_content:
+        return {"skipped": True, "reason": "non_strict_rekey"}
+    if not run_sample_check:
+        return {"verified_pre_cutover": True}
+    return await verify_collapsed_sample_against_rollback(
+        fhir,
+        live_ref,
+        rollback_ref,
+        rollback_has_existing_members=baseline.has_existing_members,
+        sample_limit=_POST_SWAP_SAMPLE_LIMIT,
+    )
+
+
+def _assert_live_matches_expected_candidate(
+    live_baseline: OverlayIntegrityBaseline,
+    expected_candidate: OverlayIntegrityBaseline,
+) -> None:
+    cand_mismatches = _compare_baselines(live_baseline, expected_candidate, strict_content=True)
+    if live_baseline.row_count != expected_candidate.row_count:
+        cand_mismatches.append(
+            f"candidate_row_count live={live_baseline.row_count} expected={expected_candidate.row_count}"
+        )
+    if live_baseline.collapsed_groups != expected_candidate.collapsed_groups:
+        cand_mismatches.append(
+            f"candidate_collapsed_groups live={live_baseline.collapsed_groups} "
+            f"expected={expected_candidate.collapsed_groups}"
+        )
+    if cand_mismatches:
+        raise RuntimeError("address_overlay_post_swap_candidate_mismatch: " + "; ".join(cand_mismatches))
+
+
+async def _assert_post_swap_select_grants(
+    fhir: Any,
+    schema: str,
+    target_relation: str,
+    rollback_relation: str,
+    pre_verified: PreVerifiedPostSwapContext | None,
+) -> set[str]:
+    live_grantees = await _table_select_grantees(fhir, schema, target_relation)
+    expected_grantees = (
+        set(pre_verified.expected_select_grantees)
+        if pre_verified is not None and pre_verified.expected_select_grantees is not None
+        else await _table_select_grantees(fhir, schema, rollback_relation)
+    )
+    missing_grantees = sorted(expected_grantees - live_grantees)
+    if missing_grantees:
+        raise RuntimeError(f"address_overlay_post_swap_missing_select_grants: {','.join(missing_grantees)}")
+    return live_grantees
+
+
 async def verify_post_swap_against_rollback(
     fhir: Any,
     schema: str,
@@ -1281,45 +1851,34 @@ async def verify_post_swap_against_rollback(
     expected_candidate: OverlayIntegrityBaseline | None = None,
 ) -> dict[str, Any]:
     """Verify the newly published live overlay against its retained rollback copy."""
+    pre_verified = _PRE_VERIFIED_POST_SWAP.get()
     live_ref = fhir._qt(schema, target_relation)
     rollback_ref = fhir._qt(schema, rollback_relation)
     await fhir._assert_provider_directory_logged_relation(schema, target_relation)
-    live_grantees = await _table_select_grantees(fhir, schema, target_relation)
-    rollback_grantees = await _table_select_grantees(fhir, schema, rollback_relation)
-    missing_grantees = sorted(rollback_grantees - live_grantees)
-    if missing_grantees:
-        raise RuntimeError(f"address_overlay_post_swap_missing_select_grants: {','.join(missing_grantees)}")
+    live_grantees = await _assert_post_swap_select_grants(
+        fhir, schema, target_relation, rollback_relation, pre_verified
+    )
+    if expected_candidate is not None and pre_verified is not None and pre_verified.verified_report is not None:
+        return await _verify_pre_frozen_post_swap(
+            fhir,
+            schema,
+            target_relation,
+            rollback_ref,
+            baseline,
+            strict_content=strict_content,
+            expected_candidate=expected_candidate,
+            pre_verified=pre_verified,
+        )
+    verify_rel = pre_verified.verify_relation if pre_verified is not None else None
+    verify_target_ref = fhir._qt(schema, verify_rel) if verify_rel is not None else live_ref
     live_baseline, verification = await verify_overlay_stage_lossless(
-        fhir,
-        live_ref,
-        baseline,
-        strict_content=strict_content,
+        fhir, verify_target_ref, baseline, strict_content=strict_content
     )
     if expected_candidate is not None:
-        cand_mismatches = _compare_baselines(live_baseline, expected_candidate, strict_content=True)
-        if live_baseline.row_count != expected_candidate.row_count:
-            cand_mismatches.append(
-                f"candidate_row_count live={live_baseline.row_count} expected={expected_candidate.row_count}"
-            )
-        if live_baseline.collapsed_groups != expected_candidate.collapsed_groups:
-            cand_mismatches.append(
-                f"candidate_collapsed_groups live={live_baseline.collapsed_groups} "
-                f"expected={expected_candidate.collapsed_groups}"
-            )
-        if cand_mismatches:
-            raise RuntimeError("address_overlay_post_swap_candidate_mismatch: " + "; ".join(cand_mismatches))
-    if not strict_content:
-        sample_check_by_key: dict[str, Any] = {"skipped": True, "reason": "non_strict_rekey"}
-    elif not run_sample_check:
-        sample_check_by_key = {"verified_pre_cutover": True}
-    else:
-        sample_check_by_key = await verify_collapsed_sample_against_rollback(
-            fhir,
-            live_ref,
-            rollback_ref,
-            rollback_has_existing_members=baseline.has_existing_members,
-            sample_limit=_POST_SWAP_SAMPLE_LIMIT,
-        )
+        _assert_live_matches_expected_candidate(live_baseline, expected_candidate)
+    sample_check_by_key = await _select_post_swap_sample_check(
+        fhir, live_ref, rollback_ref, baseline, strict_content=strict_content, run_sample_check=run_sample_check
+    )
     return {
         **verification,
         "candidate_content_verified": expected_candidate is not None,
