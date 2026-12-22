@@ -75,7 +75,10 @@ def _is_sha256(candidate: object) -> bool:
 
 
 def _sql_literal(text_value: str) -> str:
-    return "'" + text_value.replace("'", "''") + "'"
+    if ":" not in text_value:
+        return "'" + text_value.replace("'", "''") + "'"
+    segments = ["'" + part.replace("'", "''") + "'" for part in text_value.split(":")]
+    return "(" + " || chr(58) || ".join(segments) + ")"
 
 
 def _build_invalid_fact_sql(config: SocrataStoreConfig) -> str:
@@ -145,21 +148,17 @@ class SocrataProfileStore(SourceProfileStore):
             raise ValueError(f"{prefix}_manifest_source_invalid")
         return manifest
 
-    async def retained_counts(self, run_id):
-        """Compare stored Socrata records and facts against manifest expectations."""
-        counts_by_metric = await super().retained_counts(run_id)
+    def _bundle_counts_statement(self):
+        """Build the parameterized SQL statement validating retained bundle records."""
         source_table = self._table(shared.ProviderProfileSourceRecord)
         artifacts_table = self._table(shared.ProviderProfileArtifact)
         runs_table = self._table(shared.ProviderProfileImportRun)
-        source_prefix_sql = _sql_literal(f"{self._config.source_key}:")
-        license_pattern_sql = _sql_literal(self._config.license_sql_pattern)
-        count_row = await shared.db.first(
-            text(f"""
+        return text(f"""
             SELECT count(*) - count(DISTINCT r.license_number) AS duplicate_licenses,
               count(*) FILTER (WHERE a.artifact_id IS NULL OR a.run_id IS DISTINCT FROM r.run_id
                 OR a.source_key IS DISTINCT FROM r.source_key
-                OR r.license_number !~ {license_pattern_sql}
-                OR r.source_record_key IS DISTINCT FROM {source_prefix_sql} || r.license_number
+                OR r.license_number !~ CAST(:license_pattern AS text)
+                OR r.source_record_key IS DISTINCT FROM CAST(:source_record_prefix AS text) || r.license_number
                 OR r.match_evidence->'registry_binding'->>'status' IS DISTINCT FROM r.match_status
                 OR r.match_evidence->'registry_binding'->>'snapshot_sha256'
                     IS DISTINCT FROM source_run.source_manifest->>'snapshot_sha256') AS invalid_bundle_records
@@ -167,8 +166,16 @@ class SocrataProfileStore(SourceProfileStore):
               LEFT JOIN {artifacts_table} a ON a.artifact_id = r.artifact_id
               LEFT JOIN {runs_table} source_run ON source_run.run_id = r.run_id
              WHERE r.run_id = :run_id
-            """),
+            """)
+
+    async def retained_counts(self, run_id):
+        """Compare stored Socrata records and facts against manifest expectations."""
+        counts_by_metric = await super().retained_counts(run_id)
+        count_row = await shared.db.first(
+            self._bundle_counts_statement(),
             run_id=run_id,
+            license_pattern=self._config.license_sql_pattern,
+            source_record_prefix=f"{self._config.source_key}:",
         )
         artifact_rows = await shared.db.all(
             select(shared.ProviderProfileArtifact.__table__).where(
