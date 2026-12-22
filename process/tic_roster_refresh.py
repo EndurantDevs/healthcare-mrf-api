@@ -214,6 +214,15 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                     ),
                 ),
             ),
+            TicNetworkRecipe(
+                "healthsmart-physician-ancillary-only",
+                "HealthSmart Physician/Ancillary Only",
+                (
+                    TicRateFileRule(
+                        file_pattern=r"HealthSmart-Preferred-Care-II-LP_HealthSmart-Physician-Ancillary-Only_in-network-rates",
+                    ),
+                ),
+            ),
         ),
     ),
     TicRosterSourceRecipe(
