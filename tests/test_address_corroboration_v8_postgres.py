@@ -18,6 +18,7 @@ from alembic.operations import Operations
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from process import address_corroboration_building_key_sql as building_key_sql
 from process import address_corroboration_rust_runner as rust_runner
 from process import address_corroboration_scoring as scoring
 from process import network_geo_search_loo as loo
@@ -279,6 +280,29 @@ async def test_v3_building_key_triple_parity_python_sql_rust():
         if hasattr(native_mod, "v5_normalize_building_key"):
             for first_line, postal, fallback, expected in _V3_KEY_CASES:
                 assert native_mod.v5_normalize_building_key(first_line, postal, fallback) == expected
+
+
+@pytest.mark.asyncio
+async def test_building_key_steps_stay_separate_plan_nodes():
+    """Every step keeps its own scan, so EXPLAIN and plan logging never inline the whole chain."""
+    # One chain is enough to show inlining; with a second line the unfixed plan needs gigabytes to print.
+    steps = building_key_sql._build_steps_sql("t.line1", "t.postal", "t.fb")
+    joins, final_alias = building_key_sql._render_lateral_pipeline(steps, "z")
+    pg_conn = await asyncpg.connect(_dsn().replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        plan_rows = await pg_conn.fetch(
+            f"""
+            EXPLAIN SELECT {final_alias}.building_key
+              FROM unnest(ARRAY['1 A ST'], ARRAY['01001'], ARRAY['x']) AS t(line1, postal, fb)
+              {" ".join(joins)}
+             ORDER BY 1
+            """
+        )
+    finally:
+        await pg_conn.close()
+    plan_text = "\n".join(plan_row[0] for plan_row in plan_rows)
+    assert plan_text.count("Subquery Scan on z_") == len(steps)
+    assert len(plan_text) < 50_000
 
 
 async def _setup_v8_sql_schema(pg_conn, schema: str) -> None:
