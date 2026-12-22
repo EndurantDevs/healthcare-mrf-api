@@ -8,6 +8,7 @@ from typing import Any
 
 PROFILE_SOURCES: dict[str, dict[str, str]] = {
     "cms-doctors": {"source_key": "cms-doctors", "display_name": "CMS Doctors & Clinicians"},
+    "cms-order-referring": {"source_key": "cms-order-referring", "display_name": "CMS Order & Referring"},
     "florida-mqa-profile": {"source_key": "florida-mqa", "display_name": "Florida MQA"},
     "massachusetts-borim-profile": {"source_key": "massachusetts-borim", "display_name": "Massachusetts BORIM"},
     "kentucky-kbml-profile": {"source_key": "kentucky-kbml", "display_name": "Kentucky KBML"},
@@ -139,6 +140,13 @@ STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "target_module": "process.delaware_profile",
         "target_function": "import_profiles",
     },
+    "cms-order-referring": {
+        "queue": "arq:CMSOrderReferring",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.cms_order_referring",
+        "target_function": "import_profiles",
+    },
 }
 
 STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
@@ -158,6 +166,7 @@ STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
         "maryland-mbp-profile",
         "alabama-albme-profile",
         "delaware-dpr-profile",
+        "cms-order-referring",
     }
 )
 
