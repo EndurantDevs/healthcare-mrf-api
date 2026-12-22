@@ -38,6 +38,13 @@ _PHYSICIAN_GROUPINGS = frozenset({"Allopathic & Osteopathic Physicians"})
 _NJ_FULL_RE = re.compile(r"^(?:NJ[\s.\-]*)?(?:25)?(M[AB])[\s.\-]*([0-9]{8})$", re.IGNORECASE)
 _NJ_SHORT_RE = re.compile(r"^(?:NJ[\s.\-]*)?(?:25)?(M[AB])[\s.\-]*([0-9]{5,6})$", re.IGNORECASE)
 _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+_NJ_SEARCH_ROW_ERROR_MARKER = "result set after last row"
+_NJ_SEARCH_ROW_ERROR_ACTIONS = ("displayphysicianresultsaction", "retrievephysicainsearchresults")
+_SEARCH_LAST_NAME_SUFFIX_RE = re.compile(
+    r"(?:,\s*|\s+)(?:Jr\.?|Sr\.?|II|III|IV|V|M\.?D\.?|D\.?O\.?)\s*$",
+    re.IGNORECASE,
+)
+_MAX_SEARCH_QUERIES = 4
 _DISCIPLINARY_STATUS_TOKENS = ("suspend", "revok", "probation", "restrict", "surrender", "condition")
 _SUPPRESS_PUBLIC_STATUS_TOKENS = ("suspend", "revok", "surrender", "expired", "inactive", "deceased", "terminated")
 
@@ -87,23 +94,74 @@ def normalize_nj_physician_license(raw_value: Any) -> str | None:
     return None
 
 
+class _NjPortalRowError(Exception):
+    """Signal NJHCP's deterministic ProcessWelcome JDBC row-join HTTP 500 error."""
+
+
+def _is_nj_portal_row_error(raw_bytes: bytes) -> bool:
+    lowered_body = raw_bytes.decode("utf-8", errors="replace").casefold()
+    return _NJ_SEARCH_ROW_ERROR_MARKER in lowered_body and any(
+        marker in lowered_body for marker in _NJ_SEARCH_ROW_ERROR_ACTIONS
+    )
+
+
+def _strip_search_last_name_suffix(last_name: str) -> str:
+    cleaned = clean_roster_text(last_name)
+    while cleaned:
+        matched = _SEARCH_LAST_NAME_SUFFIX_RE.search(cleaned)
+        if not matched:
+            break
+        prefix = clean_roster_text(cleaned[: matched.start()]).rstrip(",").strip()
+        if not prefix:
+            break
+        cleaned = prefix
+    return cleaned
+
+
 def _search_queries_for_root(root: Mapping[str, Any]) -> list[tuple[str, str]]:
-    queries: list[tuple[str, str]] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    exact_queries: list[tuple[str, str]] = []
+    seen_exact_pairs: set[tuple[str, str]] = set()
     for candidate in root.get("candidates") or []:
         first_name = clean_roster_text(candidate.get("first_name"))
         last_name = clean_roster_text(candidate.get("last_name"))
         if not first_name or not last_name:
             continue
-        pair = (first_name, last_name)
-        if pair not in seen_pairs:
-            seen_pairs.add(pair)
-            queries.append(pair)
-    return queries[:3]
+        exact_pair = (first_name, last_name)
+        if exact_pair not in seen_exact_pairs:
+            seen_exact_pairs.add(exact_pair)
+            exact_queries.append(exact_pair)
+    fallback_queries: list[tuple[str, str]] = []
+    seen_fallback_pairs: set[tuple[str, str]] = set()
+    for first_name, last_name in exact_queries:
+        stripped_last = _strip_search_last_name_suffix(last_name)
+        if not stripped_last or stripped_last == last_name:
+            continue
+        fallback_pair = (first_name, stripped_last)
+        if fallback_pair in seen_exact_pairs or fallback_pair in seen_fallback_pairs:
+            continue
+        seen_fallback_pairs.add(fallback_pair)
+        fallback_queries.append(fallback_pair)
+    return (exact_queries + fallback_queries)[:_MAX_SEARCH_QUERIES]
 
 
-async def _post_nj(session: aiohttp.ClientSession, form_data: Mapping[str, str]) -> tuple[int, str, str | None, bytes]:
+async def _post_nj(
+    session: aiohttp.ClientSession,
+    form_data: Mapping[str, str],
+    *,
+    can_ignore_row_error: bool = False,
+) -> tuple[int, str, str | None, bytes]:
     async with session.post(DISPATCH_URL, data=form_data) as response:
+        if response.status == 500 and can_ignore_row_error and form_data.get("action") == "ProcessWelcome":
+            try:
+                error_bytes = await read_bounded_http_body(response, NEW_JERSEY_ACQUISITION_CONFIG)
+            except ValueError:
+                error_bytes = b""
+            if _is_nj_portal_row_error(error_bytes):
+                raise _NjPortalRowError("result_set_after_last_row")
+            raise _TransientHttpProfileError(
+                "new_jersey_profile_http_500",
+                retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
+            )
         if response.status in _TRANSIENT_STATUSES:
             raise _TransientHttpProfileError(
                 f"new_jersey_profile_http_{response.status}",
@@ -123,29 +181,35 @@ async def _find_nj_physician_id(
     session: aiohttp.ClientSession,
     license_number: str,
     queries: list[tuple[str, str]],
-) -> str | None:
+) -> tuple[str | None, bool]:
+    has_portal_row_error = False
     for first_name, last_name in queries:
-        _, _, _, raw_search = await _post_nj(
-            session,
-            {
-                "action": "ProcessWelcome",
-                "nextPage": "",
-                "advancedSearch": "N",
-                "PhysicianID": "",
-                "PageNumber": "1",
-                "PageLetter": "",
-                "AlphaList": "",
-                "clearSearch": "N",
-                "fname": first_name,
-                "lname": last_name,
-                "ltype": "lt1",
-            },
-        )
-        rows = parse_nj_search_results(raw_search.decode("utf-8", errors="replace"))
-        matched_ids = [row["physician_id"] for row in rows if row["license_number"] == license_number]
+        try:
+            _, _, _, raw_search = await _post_nj(
+                session,
+                {
+                    "action": "ProcessWelcome",
+                    "nextPage": "",
+                    "advancedSearch": "N",
+                    "PhysicianID": "",
+                    "PageNumber": "1",
+                    "PageLetter": "",
+                    "AlphaList": "",
+                    "clearSearch": "N",
+                    "fname": first_name,
+                    "lname": last_name,
+                    "ltype": "lt1",
+                },
+                can_ignore_row_error=True,
+            )
+        except _NjPortalRowError:
+            has_portal_row_error = True
+            continue
+        search_matches = parse_nj_search_results(raw_search.decode("utf-8", errors="replace"))
+        matched_ids = [entry["physician_id"] for entry in search_matches if entry["license_number"] == license_number]
         if len(matched_ids) == 1:
-            return matched_ids[0]
-    return None
+            return matched_ids[0], False
+    return None, has_portal_row_error
 
 
 def make_nj_profile_fetcher() -> HttpProfileFetcher:
@@ -162,15 +226,22 @@ def make_nj_profile_fetcher() -> HttpProfileFetcher:
             if home_resp.status != 200:
                 raise RuntimeError(f"new_jersey_profile_http_failure:{home_resp.status}")
             await read_bounded_http_body(home_resp, NEW_JERSEY_ACQUISITION_CONFIG)
-        physician_id = await _find_nj_physician_id(session, license_number, _search_queries_for_root(root))
+        physician_id, has_portal_row_error = await _find_nj_physician_id(
+            session,
+            license_number,
+            _search_queries_for_root(root),
+        )
         if physician_id is None:
+            diagnostic_comment = (
+                b"<!-- nj_profile_portal_row_error:result_set_after_last_row -->" if has_portal_row_error else b""
+            )
             return build_response_envelope(
                 config=NEW_JERSEY_ACQUISITION_CONFIG,
                 license_number=license_number,
                 source_url=DISPATCH_URL,
                 status=200,
                 content_type="text/html; charset=utf-8",
-                raw_bytes=b"<html><body><!-- nj_profile_not_found --></body></html>",
+                raw_bytes=b"<html><body><!-- nj_profile_not_found -->" + diagnostic_comment + b"</body></html>",
             )
         status, final_url, content_type, detail_bytes = await _post_nj(
             session,

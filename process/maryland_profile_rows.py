@@ -107,19 +107,23 @@ async def _md_request(
     *,
     method: str,
     form_data: Mapping[str, str] | None = None,
+    should_retry_404: bool = False,
 ) -> tuple[int, str, str | None, bytes]:
     request_ctx = session.post(PORTAL_URL, data=form_data) if method == "POST" else session.get(PORTAL_URL)
     async with request_ctx as response:
-        if response.status in _TRANSIENT_STATUSES:
+        if response.status in _TRANSIENT_STATUSES or (should_retry_404 and response.status == 404):
             raise _TransientHttpProfileError(
                 f"maryland_profile_http_{response.status}",
                 retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
             )
         if response.status != 200:
             raise RuntimeError(f"maryland_profile_http_failure:{response.status}")
+        final_url = str(response.url)
+        if "noaccess.aspx" in final_url.casefold():
+            raise _TransientHttpProfileError("maryland_profile_no_access_redirect")
         return (
             response.status,
-            str(response.url),
+            final_url,
             response.headers.get("Content-Type"),
             await read_bounded_http_body(response, MARYLAND_ACQUISITION_CONFIG),
         )
@@ -167,6 +171,7 @@ def make_md_profile_fetcher() -> HttpProfileFetcher:
                 "__EVENTVALIDATION": _extract_hidden_field(step1_html, "__EVENTVALIDATION"),
                 "btnLICNO2": "Yes, Continue",
             },
+            should_retry_404=True,
         )
         return build_response_envelope(
             config=MARYLAND_ACQUISITION_CONFIG,
