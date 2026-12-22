@@ -3855,14 +3855,20 @@ def test_entity_address_unified_final_summary_counts_can_be_disabled(monkeypatch
 
 
 def test_entity_address_unified_publish_validation_tolerates_coordinate_roundoff():
-    source = inspect.getsource(entity_address_unified._validate_publish_integrity)
+    from process import entity_address_publish_validation as publish_validation
 
-    assert "ABS(t.lat - a.lat) > {ARCHIVE_COORDINATE_EPSILON_DEGREES}" in source
-    assert "ABS(t.long - a.long) > {ARCHIVE_COORDINATE_EPSILON_DEGREES}" in source
-    assert "t.lat IS NULL" in source
-    assert "t.long IS NULL" in source
-    assert "t.lat IS DISTINCT FROM a.lat" not in source
-    assert "t.long IS DISTINCT FROM a.long" not in source
+    relations = publish_validation.ValidationRelations("mrf", "stage_test", "mrf", "address_archive_v2", True)
+    eps = entity_address_unified.ARCHIVE_COORDINATE_EPSILON_DEGREES
+    for sql in (
+        publish_validation.build_combined_stage_archive_counts_sql(entity_address_unified, relations),
+        publish_validation.build_archive_inner_counts_sql(entity_address_unified, relations),
+    ):
+        assert f"ABS(t.lat - a.lat) > {eps}" in sql
+        assert f"ABS(t.long - a.long) > {eps}" in sql
+        assert "t.lat IS NULL" in sql
+        assert "t.long IS NULL" in sql
+        assert "t.lat IS DISTINCT FROM a.lat" not in sql
+        assert "t.long IS DISTINCT FROM a.long" not in sql
 
 
 def test_entity_address_unified_archive_coordinate_backfill_sql_only_fills_missing():

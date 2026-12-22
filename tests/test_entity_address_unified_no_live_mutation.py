@@ -280,22 +280,17 @@ async def test_protected_address_publication_requires_the_complete_isolated_fami
 @pytest.mark.asyncio
 async def test_archive_coordinate_mismatches_are_informational_but_invalid_coordinates_fail(monkeypatch):
     """Archive coordinate mismatches are informational, while invalid or required missing coordinates fail."""
+    from process import entity_address_publish_validation as publish_validation
+
     for name, val in (
         ("_is_location_primary_key_validated", True),
         ("_has_table", True),
         ("_address_alias_generation", 0),
     ):
         monkeypatch.setattr(entity_address_unified, name, AsyncMock(return_value=val))
-    monkeypatch.setattr(entity_address_unified.db, "all", AsyncMock(return_value=[]))
-    monkeypatch.setattr(
-        entity_address_unified.db,
-        "first",
-        AsyncMock(return_value=SimpleNamespace(has_match_fn=True, has_alias_kind=True)),
-    )
-    scalar = AsyncMock(side_effect=[0, 0, 0, 1233, 0, 0, 0, 0, 0])
-    monkeypatch.setattr(entity_address_unified.db, "scalar", scalar)
-    invalid_coordinate_count = AsyncMock(return_value=0)
-    monkeypatch.setattr(entity_address_unified, "_invalid_coordinate_count", invalid_coordinate_count)
+    monkeypatch.setattr(publish_validation, "_count_residual_alias_rows", AsyncMock(return_value=0))
+    stage_counts = AsyncMock(return_value=publish_validation.StageArchiveCounts(archive_coordinate_mismatch_rows=1233))
+    monkeypatch.setattr(publish_validation, "_count_stage_and_archive_invariants", stage_counts)
 
     metrics = await entity_address_unified._validate_publish_integrity(
         "mrf", "entity_address_unified_stage_test", {}, test_mode=False
@@ -303,15 +298,17 @@ async def test_archive_coordinate_mismatches_are_informational_but_invalid_coord
     assert metrics["archive_coordinate_mismatch_rows"] == 1233
     assert metrics["invalid_coordinate_rows"] == 0
 
-    scalar.side_effect = [0, 0, 0, 1233, 0, 0, 0, 0, 0]
-    invalid_coordinate_count.return_value = 1
+    stage_counts.return_value = publish_validation.StageArchiveCounts(
+        archive_coordinate_mismatch_rows=1233, invalid_coordinate_rows=1
+    )
     with pytest.raises(RuntimeError, match="1 staged rows have invalid latitude/longitude values"):
         await entity_address_unified._validate_publish_integrity(
             "mrf", "entity_address_unified_stage_test", {}, test_mode=False
         )
 
-    scalar.side_effect = [0, 0, 0, 1233, 1, 0, 0, 0, 0]
-    invalid_coordinate_count.return_value = 0
+    stage_counts.return_value = publish_validation.StageArchiveCounts(
+        archive_coordinate_mismatch_rows=1233, archive_missing_coordinate_rows=1
+    )
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_ARCHIVE_COORDINATES", "true")
     with pytest.raises(RuntimeError, match="1 staged rows reference archive addresses without coordinates"):
         await entity_address_unified._validate_publish_integrity(

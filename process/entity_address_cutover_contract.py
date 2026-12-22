@@ -10,6 +10,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from process.uhc_flex_practitioner_async_safety import drain_operation
+
 
 class _ServingRelationLockTimeout(TimeoutError):
     sqlstate = "55P03"
@@ -50,11 +52,23 @@ class EntityAddressCutoverCallbacks:
 
 
 async def run_publish_validation_operations(database: Any, *operations):
-    """Keep borrowed-session queries in their owning task; otherwise retain concurrency."""
+    """Keep borrowed-session queries in their owning task; otherwise run concurrently with sibling drain."""
     transaction_binding = getattr(database, "_transaction_binding", None)
     if callable(transaction_binding) and transaction_binding() is not None:
         return tuple([await operation() for operation in operations])
-    return await asyncio.gather(*(operation() for operation in operations))
+    tasks = [asyncio.create_task(operation()) for operation in operations]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+
+        async def _drain() -> None:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        await drain_operation(_drain(), preserve_cancellation=True)
+        raise
 
 
 async def apply_transaction_sql_settings(database: Any, settings, quote_literal, logger) -> tuple[str, ...]:
