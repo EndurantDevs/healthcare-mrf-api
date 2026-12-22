@@ -666,3 +666,74 @@ async def test_ascii_guards_boolean_logit_merge_and_json_text_logits(tmp_path):
     candidates_by_npi, _ = await load_public_candidate_premises(conn, {str(_NPI_1), "\u00b9234567890"})
     assert list(candidates_by_npi) == [str(_NPI_1)]
     assert candidates_by_npi[str(_NPI_1)][0].payer_positive_logits == {"HCSC": 2.1}
+
+
+def test_geo_query_outside_service_area_bounds():
+    """Verify bounding-box disjointness for distant metros, border cities, and safety fallbacks."""
+    from api.network_provider_only_location_policy import is_geo_query_outside_service_area
+
+    il_states = frozenset({"IL", "IN", "WI"})
+    fl_states = frozenset({"FL"})
+    hi_states = frozenset({"HI"})
+
+    assert is_geo_query_outside_service_area(il_states, lat=25.79, lon=-80.21, radius_miles=25.0) is True
+    assert is_geo_query_outside_service_area(fl_states, lat=34.05, lon=-118.24, radius_miles=25.0) is True
+    assert is_geo_query_outside_service_area(hi_states, lat=40.71, lon=-74.01, radius_miles=25.0) is True
+    assert is_geo_query_outside_service_area(il_states, state_filter="FL") is True
+    assert is_geo_query_outside_service_area(il_states, lat=41.88, lon=-87.63, radius_miles=10.0) is False
+    assert is_geo_query_outside_service_area(il_states, lat=38.63, lon=-90.20, radius_miles=25.0) is False
+    assert is_geo_query_outside_service_area(fl_states, lat=28.54, lon=-81.38, radius_miles=10.0) is False
+    assert is_geo_query_outside_service_area(frozenset(), lat=25.79, lon=-80.21, radius_miles=25.0) is False
+    assert is_geo_query_outside_service_area(frozenset({"AK"}), lat=25.79, lon=-80.21, radius_miles=25.0) is False
+    assert is_geo_query_outside_service_area(il_states, lat=25.79, lon=-80.21, radius_miles=2500.0) is False
+
+
+@pytest.mark.asyncio
+async def test_po_geo_shortcircuit_pure_and_combined():
+    """Verify out-of-region geo short-circuits pure and combined PO reads while honoring score=0 bypass."""
+    bcbs_policy = lookup_provider_only_location_policy(
+        "bcbs-il-roster-directory", roster_resource_id("network", "blue-advantage-hmo")
+    )
+    assert bcbs_policy is not None
+    po_scope = SimpleNamespace(
+        is_pure_provider_only=True,
+        location_policy=bcbs_policy,
+        custom_relation_sql=None,
+        pure_po_network_ids=(901,),
+        mixed_network_ids=(),
+        schema_name=_SCHEMA,
+        evidence_relation_sql=f'ONLY "{_SCHEMA}"."network_provider_only_evidence"',
+    )
+    miami_filters: list[str] = []
+    plan_sql, _ = po_npi.prepare_nearby_po_filters(
+        po_scope, miami_filters, "SELECT 1", None, score_filter=(45, False, 25.79, -80.21, 25.0, None)
+    )
+    assert plan_sql is None
+    assert miami_filters == ["FALSE"]
+
+    bypass_filters: list[str] = []
+    po_npi.prepare_nearby_po_filters(
+        po_scope, bypass_filters, "SELECT 1", None, score_filter=(0, True, 25.79, -80.21, 25.0, None)
+    )
+    assert "FALSE" not in bypass_filters
+
+    combined_ctx = po_npi.CombinedPoGeoContext(
+        po_scope,
+        [],
+        0,
+        None,
+        0,
+        (45, False, 25.79, -80.21, 25.0, None),
+        "",
+        "",
+        (False, False, False, False),
+        set(),
+    )
+    branch = await po_npi.build_combined_po_branch(
+        combined_ctx,
+        score_ctx_cls=object,
+        append_scores=AsyncMock(),
+        build_nearby_query=lambda *args, **kwargs: None,
+        exact_geo_precision=lambda _table: "TRUE",
+    )
+    assert branch is None

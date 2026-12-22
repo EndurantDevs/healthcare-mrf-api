@@ -10276,8 +10276,9 @@ async def get_near_npi(
             provider_search = None
         po_base_extra_filters = list(extra_filters) if is_combined_po_geo else None
         po_base_plan_pos = plan_filter_position
+        po_geo_filter = (min_score, score_explicit, in_lat, in_long, radius, state_filter)
         plan_member_sql, office_provider_search = po_npi.prepare_nearby_po_filters(
-            po_scope, extra_filters, plan_member_sql, provider_search, score_filter=(min_score, score_explicit)
+            po_scope, extra_filters, plan_member_sql, provider_search, score_filter=po_geo_filter
         )
         has_network_projection, has_provider_projection, source_shift = prepare_nearby_projection_filters(
             extra_filters,
@@ -10358,14 +10359,10 @@ async def get_near_npi(
                     po_base_plan_pos,
                     provider_search,
                     minimum,
-                    min_score,
-                    score_explicit,
+                    po_geo_filter,
                     ilike_clause,
                     taxonomy_conditions,
-                    bool(taxonomy_clauses),
-                    is_primary_only,
-                    resolved_taxonomy is not None,
-                    name_has_trigram,
+                    (bool(taxonomy_clauses), is_primary_only, resolved_taxonomy is not None, name_has_trigram),
                     unified_cols,
                 ),
                 score_ctx_cls=_NearbyScoreFilterContext,
