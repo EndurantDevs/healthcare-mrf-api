@@ -131,11 +131,43 @@ async def _load_synonym_entries(session, key_variants: SpecialtyKeyVariants) -> 
     return entries_by_variant
 
 
+def is_privilege_denied_error(error: BaseException) -> bool:
+    """Return True when a PostgreSQL/SQLAlchemy error indicates SQLSTATE 42501."""
+    visited_ids: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in visited_ids:
+        visited_ids.add(id(current))
+        sqlstate = getattr(current, "sqlstate", None) or getattr(current, "pgcode", None)
+        if sqlstate == "42501":
+            return True
+        if type(current).__name__ == "InsufficientPrivilegeError":
+            return True
+        current = getattr(current, "orig", None) or getattr(current, "__cause__", None) or current.__context__
+    return False
+
+
 async def load_dynamic_specialty_entries_by_variant(session, key_variants: SpecialtyKeyVariants) -> SpecialtyEntries:
-    """Load DB-backed NUCC and synonym specialty aliases."""
+    """Load DB-backed NUCC and synonym specialty aliases, preserving NUCC on synonym 42501."""
+    import logging
 
     entries_by_variant = await _load_nucc_entries(session, key_variants)
-    entries_by_variant.update(await _load_synonym_entries(session, key_variants))
+    try:
+        in_tx = getattr(session, "in_transaction", None)
+        if callable(in_tx) and in_tx() and hasattr(session, "begin_nested"):
+            async with session.begin_nested():
+                synonym_entries = await _load_synonym_entries(session, key_variants)
+        else:
+            synonym_entries = await _load_synonym_entries(session, key_variants)
+    except Exception as error:
+        if is_privilege_denied_error(error):
+            logging.getLogger(__name__).error(
+                "specialty_cache_synonym_privilege_denied: SELECT denied on terminology_synonym (SQLSTATE 42501); "
+                "preserving NUCC specialty tier",
+                exc_info=True,
+            )
+            return entries_by_variant
+        raise
+    entries_by_variant.update(synonym_entries)
     return entries_by_variant
 
 

@@ -71,14 +71,20 @@ async def test_rollback_rejects_empty_predecessor_after_lock(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_rollback_swaps_by_name_without_relation_identity_checks(monkeypatch):
+    from process import stage_grant_helpers
+
     outcomes = []
     all_rows = AsyncMock(side_effect=[[_row(present=True)], [_row(has_rows=True)]])
     status = AsyncMock()
     publish = AsyncMock()
+    mirror = AsyncMock(return_value={"terminology_synonym": frozenset({"reader"})})
+    verify = AsyncMock()
     monkeypatch.setattr(terminology_synonyms.db, "all", all_rows)
     monkeypatch.setattr(terminology_synonyms.db, "status", status)
     monkeypatch.setattr(terminology_synonyms.db, "transaction", _transaction(outcomes))
     monkeypatch.setattr(terminology_synonyms, "publish_local_reference_family_generation", publish)
+    monkeypatch.setattr(stage_grant_helpers, "mirror_stage_table_grants", mirror)
+    monkeypatch.setattr(stage_grant_helpers, "verify_published_table_select_grants", verify)
 
     assert await terminology_synonyms._rollback_terminology_snapshot("tenant") == {
         "live": "terminology_synonym",
@@ -90,6 +96,17 @@ async def test_rollback_swaps_by_name_without_relation_identity_checks(monkeypat
     assert all_rows.await_count == 2
     assert "oid" not in str(all_rows.await_args_list[0].args[0])
     assert sum("ALTER TABLE" in call.args[0] for call in status.await_args_list) == 3
+    mirror.assert_awaited_once_with(
+        terminology_synonyms.db,
+        "tenant",
+        (("terminology_synonym", "terminology_synonym_old"),),
+        select_only=True,
+    )
+    verify.assert_awaited_once_with(
+        terminology_synonyms.db,
+        "tenant",
+        {"terminology_synonym": frozenset({"reader"})},
+    )
     publish.assert_awaited_once_with(terminology_synonyms.db, importer_id="terminology-synonyms", schema_name="tenant")
 
 

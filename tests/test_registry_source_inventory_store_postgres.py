@@ -475,3 +475,57 @@ async def test_native_inventory_scope_state_oid_snapshot_and_first_row_bounds(in
                 expected_root=source_inventory_root(entries),
                 control_schema=context.fixture.control_schema,
             )
+
+
+@pytest.mark.asyncio
+async def test_retained_fhir_profile_sources_sql_extracts_typed_source_aliases_postgres(inventory_db, monkeypatch):
+    from process import registry_source_recipe_store as recipes
+    from process.network_serving_read import PinnedNetworkServingManifest
+    from tests.test_registry_typed_source_recipe import _recipe as _typed_fhir_recipe
+
+    context = inventory_db
+    typed_recipe = _typed_fhir_recipe()
+    entry = make_source_inventory_entry(
+        1,
+        typed_recipe,
+        contribution=typed_contribution_summary(typed_recipe, (42,), 1),
+    )
+    entries = (entry,)
+    copy_target = await _new_target(
+        context,
+        entries,
+        source_contributions=contribution_summary_v3(source_inventory_root(entries), (entry.contribution_summary,)),
+    )
+    await _write(context, copy_target, entries)
+    async with context.fixture.connection.transaction(isolation="repeatable_read"):
+        await seal_network_candidate(
+            context.fixture.connection,
+            copy_target,
+            control_schema=context.fixture.control_schema,
+        )
+        await context.fixture.connection.execute(
+            f'UPDATE "{context.fixture.control_schema}".network_membership_candidate '
+            "SET state='published' WHERE candidate_id=$1::uuid",
+            copy_target.candidate_id,
+        )
+    pinned = PinnedNetworkServingManifest(
+        generation_id=1,
+        schema_name=copy_target.schema_name,
+        candidate_id=copy_target.candidate_id,
+        schema_revision=1,
+        source_generations={},
+        approved_custom_revision=0,
+        manifest_sha256="a" * 64,
+    )
+    monkeypatch.setattr(recipes, "resolve_network_serving_manifest", AsyncMock(return_value=pinned))
+    async with context.coverage_reader.transaction(isolation="repeatable_read", readonly=True):
+        fhir_recipes, typed_ids = await recipes.resolve_retained_fhir_profile_sources(
+            context.coverage_reader,
+            pinned,
+            control_schema=context.fixture.control_schema,
+            api_read=True,
+        )
+    assert fhir_recipes == []
+    expected_aliases = set(typed_recipe.source_pin.catalog_descriptor["source_aliases"])
+    assert expected_aliases >= {"alias-a", "alias-b", typed_recipe.binding_coordinates.source_id}
+    assert typed_ids == expected_aliases

@@ -24,6 +24,7 @@ from api.provider_directory_entities_contract import DirectoryReadError
 from api.provider_directory_managed_read import parse_managed_directory_query, read_managed_directory
 from api.provider_profile_network_contract import parse_managed_profile_query
 from api.provider_profile_network_read import read_managed_provider_profile
+from api.registry_serving_readiness import RegistryServingReadinessError, check_registry_serving_readiness
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.registry_catalog_policy import POLICY_V2, RegistryOrganizationVisibility
 from process.registry_company_top_networks import parse_company_top_networks_query, read_company_top_networks
@@ -69,6 +70,7 @@ _CATALOG_PATHS = {
     "/api/v1/registry/serving/providers/detail",
     "/api/v1/registry/serving/providers/collection",
     "/api/v1/registry/serving/directory/entities",
+    "/api/v1/registry/serving/readiness",
 }
 
 
@@ -684,3 +686,18 @@ async def provider_collection(request):
 async def directory_entities(request):
     """Read original Source entities under the authenticated complete default policy."""
     return await _catalog_response(request, "directory")
+
+
+@blueprint.get("/readiness")
+async def serving_readiness(request):
+    """Verify least-privilege reader grants and profile/manifest source coherence."""
+    require_registry_auth(request)
+    try:
+        payload = await check_registry_serving_readiness()
+    except RegistryServingReadinessError as error:
+        return response.json(
+            {"status": "UNAVAILABLE", "error": {"code": error.code}},
+            status=503,
+            headers=_HEADERS,
+        )
+    return response.json(payload, status=200, headers=_HEADERS)
