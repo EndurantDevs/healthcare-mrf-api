@@ -48,6 +48,14 @@ def _configured_reader_roles() -> tuple[str, ...]:
 async def _query_scalar(conn: Any, sql: str, params: Mapping[str, Any]) -> Any:
     if hasattr(conn, "status") and hasattr(conn, "scalar"):
         return await conn.scalar(text(sql), **params)
+    if hasattr(conn, "status") and hasattr(conn, "first"):
+        row = await conn.first(text(sql), **params)
+        if row is None:
+            return None
+        mapping = getattr(row, "_mapping", None)
+        if mapping is not None:
+            return next(iter(mapping.values()))
+        return row[0]
     result = await conn.execute(text(sql), dict(params))
     return result.scalar()
 
@@ -199,6 +207,8 @@ async def mirror_stage_table_grants(
     conn: Any,
     schema: str,
     table_pairs: Sequence[tuple[str, str]],
+    *,
+    select_only: bool = False,
 ) -> dict[str, frozenset[str]]:
     """Mirror live table grants plus configured reader SELECT grants onto staged tables before swap.
 
@@ -211,10 +221,16 @@ async def mirror_stage_table_grants(
     for live_table, stage_table in table_pairs:
         q_stage = _quote_ident(stage_table)
         grants_by_pair = await _collect_live_table_grants(conn, schema, live_table)
+        if select_only:
+            grants_by_pair = {
+                (role_name, "SELECT"): False
+                for (role_name, privilege_type) in grants_by_pair
+                if privilege_type == "SELECT"
+            }
         for reader_role in configured_readers:
             grants_by_pair.setdefault((reader_role, "SELECT"), False)
         for (role_name, privilege_type), is_grantable in sorted(grants_by_pair.items()):
-            grant_opt = " WITH GRANT OPTION" if is_grantable else ""
+            grant_opt = " WITH GRANT OPTION" if (is_grantable and not select_only) else ""
             await _exec_ddl(
                 conn,
                 f"GRANT {privilege_type} ON TABLE {q_schema}.{q_stage} TO {quote_role_name(role_name)}{grant_opt};",

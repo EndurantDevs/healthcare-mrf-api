@@ -323,6 +323,8 @@ async def _has_table_rows(table: str) -> bool:
 
 async def _rollback_terminology_snapshot(schema: str) -> dict[str, Any]:
     """Atomically swap the live and retained predecessor tables by name."""
+    from process.stage_grant_helpers import mirror_stage_table_grants, verify_published_table_select_grants
+
     await _require_terminology_relations(schema)
     live_table = TerminologySynonym.__tablename__
     old_table = f"{live_table}_old"
@@ -335,20 +337,29 @@ async def _rollback_terminology_snapshot(schema: str) -> dict[str, Any]:
         await db.status(f"LOCK TABLE {old_relation}, {live_relation} IN ACCESS EXCLUSIVE MODE;")
         if not await _has_table_rows(old_relation):
             raise RuntimeError("terminology predecessor is empty")
+        expected_select_by_table = await mirror_stage_table_grants(
+            db, schema, ((live_table, old_table),), select_only=True
+        )
 
         await db.status(f'ALTER TABLE {live_relation} RENAME TO "{swap_table}";')
         await db.status(f'ALTER TABLE {old_relation} RENAME TO "{live_table}";')
         await db.status(f'ALTER TABLE {swap_relation} RENAME TO "{old_table}";')
+        await verify_published_table_select_grants(db, schema, expected_select_by_table)
         await publish_local_reference_family_generation(db, importer_id="terminology-synonyms", schema_name=schema)
 
     return {"live": live_table, "predecessor": old_table, "schema": schema}
 
 
 async def _publish_stage(schema: str, stage_cls, expected_row_count: int) -> None:
+    from process.stage_grant_helpers import mirror_stage_table_grants, verify_published_table_select_grants
+
     if expected_row_count == 0:
         raise RuntimeError("refusing to publish an empty terminology snapshot")
     live_table = TerminologySynonym.__tablename__
     old_table = f"{live_table}_old"
+    expected_select_by_table = await mirror_stage_table_grants(
+        db, schema, ((live_table, stage_cls.__tablename__),), select_only=True
+    )
     async with db.transaction():
         await db.status(f"DROP TABLE IF EXISTS {schema}.{old_table};")
         await db.status(f"ALTER TABLE IF EXISTS {schema}.{live_table} RENAME TO {old_table};")
@@ -358,6 +369,7 @@ async def _publish_stage(schema: str, stage_cls, expected_row_count: int) -> Non
             raise RuntimeError(
                 f"promoted row count {promoted_row_count} does not match staged row count {expected_row_count}"
             )
+        await verify_published_table_select_grants(db, schema, expected_select_by_table)
         await publish_local_reference_family_generation(db, importer_id="terminology-synonyms", schema_name=schema)
 
 

@@ -70,6 +70,9 @@ class SpecialtyResolutionCache:
         self._suggestions_by_query: OrderedDict[tuple[str, int], tuple[str, ...]] = OrderedDict()
         self._loaded_at: float | None = None
         self._lock = asyncio.Lock()
+        self.refresh_success_count: int = 0
+        self.refresh_failure_count: int = 0
+        self.privilege_denied_count: int = 0
         self._rebuild_from_static()
 
     def _rebuild_from_static(
@@ -134,13 +137,25 @@ class SpecialtyResolutionCache:
                         dynamic_entries = await self._load_dynamic_entries(session)
                 else:
                     dynamic_entries = await self._load_dynamic_entries(session)
-            except Exception:
-                logger.warning("specialty resolution cache refresh failed; keeping current tier", exc_info=True)
+            except Exception as error:
+                from api.provider_specialty_cache_entries import is_privilege_denied_error
+
+                self.refresh_failure_count += 1
+                if is_privilege_denied_error(error):
+                    self.privilege_denied_count += 1
+                    logger.error(
+                        "specialty_cache_refresh_privilege_denied: SQLSTATE 42501 while refreshing specialty cache; "
+                        "keeping current tier",
+                        exc_info=True,
+                    )
+                else:
+                    logger.warning("specialty resolution cache refresh failed; keeping current tier", exc_info=True)
                 # Retry well before the full TTL so one transient DB error does
                 # not pin static-only resolution for 15 minutes.
                 self._loaded_at = time.monotonic() - self._ttl_seconds + self._RETRY_AFTER_FAILURE_SECONDS
                 return
             self._rebuild_from_static(dynamic_entries)
+            self.refresh_success_count += 1
             self._loaded_at = time.monotonic()
 
     async def _load_dynamic_entries(self, session) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:

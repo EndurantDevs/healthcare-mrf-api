@@ -10404,6 +10404,83 @@ paths:
       description: Pins the current generation or an explicit eligible retained generation.
         Does not return physical schema names or substitute legacy data when canonical
         state is unavailable.
+  /registry/serving/readiness:
+    get:
+      operationId: readRegistryServingReadiness
+      summary: Verify reader privileges and profile/manifest source coherence
+      description: Authenticated O(1) read-only serving coherence check executed under
+        the least-privilege snapshot reader role. Returns only fixed status metadata.
+      security:
+      - RegistryControlBearer: []
+      - RegistryControlHeader: []
+      responses:
+        '200':
+          description: Reader privileges and profile/manifest source coherence verified.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/DirectoryCacheControl'
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - status
+                - network_generation
+                - approved_custom_revision
+                - reader_privileges
+                - profile_source_coherence
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - OK
+                  network_generation:
+                    type: string
+                    pattern: ^[1-9][0-9]*$
+                  approved_custom_revision:
+                    type: string
+                    pattern: ^(0|[1-9][0-9]*)$
+                  reader_privileges:
+                    type: string
+                    enum:
+                    - OK
+                  profile_source_coherence:
+                    type: string
+                    enum:
+                    - OK
+        '403':
+          $ref: '#/components/responses/RegistryControlDenied'
+        '503':
+          description: Serving readiness check failed closed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/DirectoryCacheControl'
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - status
+                - error
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - UNAVAILABLE
+                  error:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                        - reader_privilege_missing
+                        - profile_source_unretained
+                        - network_catalog_unavailable
   /registry/serving/networks/stats:
     get:
       operationId: readRegistryServingNetworkStats

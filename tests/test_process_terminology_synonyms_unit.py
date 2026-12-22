@@ -13,11 +13,7 @@ terminology_synonyms = importlib.import_module("process.terminology_synonyms")
 
 def test_curated_provider_aliases_map_common_terms_to_pricing_provider_type():
     rows = terminology_synonyms._curated_rows()
-    family_rows = [
-        row
-        for row in rows
-        if row["domain"] == "provider_type" and row["term_key"] == "family medicine"
-    ]
+    family_rows = [row for row in rows if row["domain"] == "provider_type" and row["term_key"] == "family medicine"]
 
     assert family_rows
     assert family_rows[0]["target_system"] == "PROVIDER_TYPE"
@@ -28,9 +24,7 @@ def test_curated_provider_aliases_map_common_terms_to_pricing_provider_type():
 def test_curated_procedure_aliases_allow_broad_common_names():
     rows = terminology_synonyms._curated_rows()
     office_visit_codes = {
-        row["target_code"]
-        for row in rows
-        if row["domain"] == "procedure" and row["term_key"] == "office visit"
+        row["target_code"] for row in rows if row["domain"] == "procedure" and row["term_key"] == "office visit"
     }
 
     assert {"99213", "99214", "99215"}.issubset(office_visit_codes)
@@ -72,12 +66,7 @@ def test_status_count_accepts_database_status_shapes(status, expected):
 def test_row_mapping_and_stage_index_names_cover_driver_and_postgres_limits():
     row_mapping = {"row_count": "8"}
     assert terminology_synonyms._row_mapping(row_mapping) is row_mapping
-    assert (
-        terminology_synonyms._row_mapping(
-            SimpleNamespace(_mapping=row_mapping)
-        )
-        is row_mapping
-    )
+    assert terminology_synonyms._row_mapping(SimpleNamespace(_mapping=row_mapping)) is row_mapping
 
     assert terminology_synonyms._stage_index_name("stage", "term") == "stage_idx_term"
     long_name = terminology_synonyms._stage_index_name("s" * 48, "i" * 48)
@@ -150,17 +139,13 @@ async def test_create_indexes_supports_named_partial_and_derived_indexes(monkeyp
     await terminology_synonyms._create_indexes(stage_cls, "tenant")
 
     assert status.await_count == 2
-    statements = [
-        call.args[0] for call in status.await_args_list
-    ]
+    statements = [call.args[0] for call in status.await_args_list]
     assert (
-        statements[0]
-        == "CREATE INDEX IF NOT EXISTS terminology_synonym_stage_idx_term_lookup "
+        statements[0] == "CREATE INDEX IF NOT EXISTS terminology_synonym_stage_idx_term_lookup "
         "ON tenant.terminology_synonym_stage USING gin (term_key) WHERE term_key <> '';"
     )
     assert (
-        statements[1]
-        == "CREATE INDEX IF NOT EXISTS terminology_synonym_stage_idx_target_system_target_code "
+        statements[1] == "CREATE INDEX IF NOT EXISTS terminology_synonym_stage_idx_target_system_target_code "
         "ON tenant.terminology_synonym_stage (target_system, target_code);"
     )
 
@@ -249,6 +234,8 @@ async def test_source_insert_builders_emit_deduplicating_upserts(
 
 @pytest.mark.asyncio
 async def test_publish_stage_swaps_snapshot_tables_in_order(monkeypatch):
+    from process import stage_grant_helpers
+
     database_events = []
 
     async def status(statement):
@@ -268,12 +255,14 @@ async def test_publish_stage_swaps_snapshot_tables_in_order(monkeypatch):
             raise
         database_events.append("transaction:commit")
 
+    mirror = AsyncMock(return_value={"terminology_synonym": frozenset({"reader"})})
+    verify = AsyncMock()
     monkeypatch.setattr(terminology_synonyms.db, "status", status)
     monkeypatch.setattr(terminology_synonyms.db, "all", all_rows)
     monkeypatch.setattr(terminology_synonyms.db, "transaction", transaction)
-    monkeypatch.setattr(
-        terminology_synonyms, "publish_local_reference_family_generation", AsyncMock()
-    )
+    monkeypatch.setattr(terminology_synonyms, "publish_local_reference_family_generation", AsyncMock())
+    monkeypatch.setattr(stage_grant_helpers, "mirror_stage_table_grants", mirror)
+    monkeypatch.setattr(stage_grant_helpers, "verify_published_table_select_grants", verify)
     stage_cls = SimpleNamespace(__tablename__="terminology_synonym_stage")
 
     await terminology_synonyms._publish_stage("tenant", stage_cls, 11)
@@ -286,10 +275,23 @@ async def test_publish_stage_swaps_snapshot_tables_in_order(monkeypatch):
         "SELECT count(*)::bigint AS row_count FROM tenant.terminology_synonym;",
         "transaction:commit",
     ]
+    mirror.assert_awaited_once_with(
+        terminology_synonyms.db,
+        "tenant",
+        (("terminology_synonym", "terminology_synonym_stage"),),
+        select_only=True,
+    )
+    verify.assert_awaited_once_with(
+        terminology_synonyms.db,
+        "tenant",
+        {"terminology_synonym": frozenset({"reader"})},
+    )
 
 
 @pytest.mark.asyncio
 async def test_publish_stage_rolls_back_on_promoted_count_mismatch(monkeypatch):
+    from process import stage_grant_helpers
+
     transaction_outcomes = []
 
     @asynccontextmanager
@@ -308,6 +310,8 @@ async def test_publish_stage_rolls_back_on_promoted_count_mismatch(monkeypatch):
         AsyncMock(return_value=[SimpleNamespace(_mapping={"row_count": "10"})]),
     )
     monkeypatch.setattr(terminology_synonyms.db, "transaction", transaction)
+    monkeypatch.setattr(stage_grant_helpers, "mirror_stage_table_grants", AsyncMock(return_value={}))
+    monkeypatch.setattr(stage_grant_helpers, "verify_published_table_select_grants", AsyncMock())
 
     with pytest.raises(RuntimeError, match="promoted row count 10 does not match staged row count 11"):
         await terminology_synonyms._publish_stage(
@@ -382,14 +386,13 @@ def _assert_import_side_effects(harness, expected_import_id, expected_row_count)
     for source_mock in harness.source_mock_by_name.values():
         source_mock.assert_awaited_once_with("tenant", stage_table)
     harness.create_indexes.assert_awaited_once_with(stage_class, "tenant")
-    harness.all_rows.assert_awaited_once_with(
-        f"SELECT count(*)::bigint AS row_count FROM {stage_table};"
-    )
+    harness.all_rows.assert_awaited_once_with(f"SELECT count(*)::bigint AS row_count FROM {stage_table};")
     harness.publish_stage.assert_awaited_once_with(
         "tenant",
         stage_class,
         expected_row_count,
     )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

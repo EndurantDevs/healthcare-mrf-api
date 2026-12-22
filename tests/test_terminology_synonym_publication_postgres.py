@@ -286,3 +286,64 @@ async def test_terminology_rollback_rejects_empty_predecessor_without_mutation(m
 
         for table, original_state in original_state_by_table.items():
             assert await _relation_state(connection, schema, table) == original_state
+
+
+@pytest.mark.asyncio
+async def test_terminology_publication_and_rollback_preserve_restricted_reader_select(monkeypatch):
+    stage_cls = SimpleNamespace(__tablename__=STAGE_TABLE)
+    reader_role = f"term_reader_{uuid.uuid4().hex[:16]}"
+    async with _database_case(monkeypatch) as (connection, schema):
+        await _prepare_relations(connection, schema)
+        await connection.execute(f'CREATE ROLE "{reader_role}" NOLOGIN NOSUPERUSER NOINHERIT')
+        try:
+            await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{reader_role}"')
+            await connection.execute(f'GRANT SELECT ON TABLE {_qualified(schema, LIVE_TABLE)} TO "{reader_role}"')
+            # Deliberately leave OLD_TABLE and STAGE_TABLE without reader grants.
+            assert not await connection.fetchval(
+                "SELECT pg_catalog.has_table_privilege($1, $2::regclass, 'SELECT')",
+                reader_role,
+                _qualified(schema, STAGE_TABLE),
+            )
+            assert not await connection.fetchval(
+                "SELECT pg_catalog.has_table_privilege($1, $2::regclass, 'SELECT')",
+                reader_role,
+                _qualified(schema, OLD_TABLE),
+            )
+
+            await terminology_synonyms._publish_stage(schema, stage_cls, 3)
+            assert await connection.fetchval(
+                "SELECT pg_catalog.has_table_privilege($1, $2::regclass, 'SELECT')",
+                reader_role,
+                _qualified(schema, LIVE_TABLE),
+            )
+
+            # Second rotation onto a freshly created stage table also preserves SELECT.
+            second_stage = f"{LIVE_TABLE}_stage2"
+            await connection.execute(f"CREATE TABLE {_qualified(schema, second_stage)} (marker text NOT NULL)")
+            await connection.executemany(
+                f"INSERT INTO {_qualified(schema, second_stage)} (marker) VALUES ($1)",
+                [("r2-a",), ("r2-b",)],
+            )
+            await terminology_synonyms._publish_stage(schema, SimpleNamespace(__tablename__=second_stage), 2)
+            assert await connection.fetchval(
+                "SELECT pg_catalog.has_table_privilege($1, $2::regclass, 'SELECT')",
+                reader_role,
+                _qualified(schema, LIVE_TABLE),
+            )
+
+            # Revoke SELECT on _old to simulate rolling back to an ungranted predecessor; rollback must restore it.
+            await connection.execute(f'REVOKE SELECT ON TABLE {_qualified(schema, OLD_TABLE)} FROM "{reader_role}"')
+            assert not await connection.fetchval(
+                "SELECT pg_catalog.has_table_privilege($1, $2::regclass, 'SELECT')",
+                reader_role,
+                _qualified(schema, OLD_TABLE),
+            )
+            await terminology_synonyms._rollback_terminology_snapshot(schema)
+            assert await connection.fetchval(
+                "SELECT pg_catalog.has_table_privilege($1, $2::regclass, 'SELECT')",
+                reader_role,
+                _qualified(schema, LIVE_TABLE),
+            )
+        finally:
+            await connection.execute(f'DROP OWNED BY "{reader_role}"')
+            await connection.execute(f'DROP ROLE IF EXISTS "{reader_role}"')

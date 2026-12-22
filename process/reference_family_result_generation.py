@@ -1294,6 +1294,32 @@ async def _freeze_nucc_predecessor(session, schema_name, roles):
     )
 
 
+async def _preserve_incumbent_family_reads(session, spec, ownership, expected_incumbent) -> None:
+    """Preserve incumbent SELECT/MAINTAIN grants for families rotated across schemas."""
+    from process import reference_family_archive as native
+
+    if spec.importer_id == "geo":
+        await native.preserve_geo_cut_reads(session, ownership, expected_incumbent)
+        return
+    if spec.importer_id not in {"cms-doctors", "terminology-synonyms", "places-zcta"}:
+        return
+    from process.native_publication_read_access import preserve_publication_reads
+
+    if spec.importer_id == "cms-doctors":
+        from process.cms_doctors_immutable import _archive_writer
+
+        await _archive_writer(session, spec.importer_id, expected_incumbent.schema_name)
+    driver = await native._native_model_copy_driver(session, ("execute", "fetch"))
+    for name in spec.table_names:
+        await preserve_publication_reads(
+            driver,
+            schema=expected_incumbent.schema_name,
+            live_table=name,
+            stage_schema=ownership.schema_name,
+            stage_table=name,
+        )
+
+
 async def _rotate_family_relations(session, spec, ownership, expected_incumbent, *, roles=None) -> str | None:
     """Preserve incumbent reads and exchange the already locked, verified family heaps."""
     from process import reference_family_archive as native
@@ -1312,22 +1338,7 @@ async def _rotate_family_relations(session, spec, ownership, expected_incumbent,
     predecessor_schema = None
     if any(oid is not None for oid in incumbent_oids_by_name.values()):
         predecessor_schema = native.reference_family_predecessor_schema(ownership.dataset_id)
-        if spec.importer_id == "geo":
-            await native.preserve_geo_cut_reads(session, ownership, expected_incumbent)
-        elif spec.importer_id == "cms-doctors":
-            from process.cms_doctors_immutable import _archive_writer
-            from process.native_publication_read_access import preserve_publication_reads
-
-            await _archive_writer(session, spec.importer_id, expected_incumbent.schema_name)
-            driver = await native._native_model_copy_driver(session, ("execute", "fetch"))
-            for name in spec.table_names:
-                await preserve_publication_reads(
-                    driver,
-                    schema=expected_incumbent.schema_name,
-                    live_table=name,
-                    stage_schema=ownership.schema_name,
-                    stage_table=name,
-                )
+        await _preserve_incumbent_family_reads(session, spec, ownership, expected_incumbent)
         # Never infer ownership from a UUID-shaped name or replace content
         # already present there: CREATE is the collision/CAS fence.
         await native.create_model_family_predecessor_schema(session, spec.importer_id, predecessor_schema)
