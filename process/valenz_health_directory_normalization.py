@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from typing import Any
 
-from process.health_system_directory_normalization import parse_person_name
+from process.clinician_name_matching import _SURNAME_PARTICLES
 from process.provider_directory_projection_fhir_values import is_valid_npi
 from process.provider_roster_directory_normalization import (
     _NPI,
@@ -22,6 +23,125 @@ from process.valenz_health_directory_contract import (
     RESOURCE_TYPES,
     URN,
 )
+
+_PERSON_SUFFIXES = frozenset({"JR", "SR", "II", "III", "IV", "V"})
+_TRAILING_CREDENTIALS = frozenset(
+    {
+        "MD",
+        "DO",
+        "NP",
+        "PA",
+        "PAC",
+        "CRNA",
+        "APRN",
+        "FNP",
+        "FNPC",
+        "FNPBC",
+        "ANP",
+        "ARNP",
+        "CNP",
+        "PMHNP",
+        "AGNP",
+        "ACNP",
+        "CNM",
+        "DPM",
+        "DDS",
+        "DMD",
+        "DC",
+        "OD",
+        "PHD",
+        "PSYD",
+        "LCSW",
+        "LPC",
+        "LPCC",
+        "LMFT",
+        "LMHC",
+        "LCPC",
+        "LSW",
+        "MSW",
+        "PT",
+        "DPT",
+        "OT",
+        "OTR",
+        "SLP",
+        "AUD",
+        "BCBA",
+        "RD",
+        "LD",
+        "RN",
+        "DNP",
+        "MSN",
+        "BSN",
+        "MW",
+        "MBBS",
+        "LMT",
+        "LAC",
+        "RPH",
+        "PHARMD",
+        "MPH",
+    }
+)
+_MULTI_TOKEN_CREDENTIALS = frozenset(
+    {
+        ("PA", "C"),
+        ("FNP", "C"),
+        ("FNP", "BC"),
+        ("NP", "C"),
+        ("PSY", "D"),
+        ("LPCC", "S"),
+        ("AGNP", "C"),
+        ("ACNP", "BC"),
+        ("PMHNP", "BC"),
+        ("ANP", "BC"),
+    }
+)
+_EXTRA_SURNAME_PARTICLES = _SURNAME_PARTICLES | frozenset({"DEL", "DELA", "LE", "MAC", "O", "SANTA", "DOS", "DAS"})
+
+
+def _compact_token(token: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", token.upper())
+
+
+def _pop_trailing_qualifiers(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Strip inline trailing credentials and generational suffixes while keeping at least two name tokens."""
+    suffixes: list[str] = []
+    inline_credentials: list[str] = []
+    while len(tokens) > 2:
+        if len(tokens) > 3 and (_compact_token(tokens[-2]), _compact_token(tokens[-1])) in _MULTI_TOKEN_CREDENTIALS:
+            second = tokens.pop()
+            first = tokens.pop()
+            inline_credentials.insert(0, f"{first} {second}")
+            continue
+        compact = _compact_token(tokens[-1])
+        if compact in _PERSON_SUFFIXES:
+            suffixes.insert(0, tokens.pop())
+        elif compact in _TRAILING_CREDENTIALS:
+            inline_credentials.insert(0, tokens.pop())
+        else:
+            break
+    return suffixes, inline_credentials
+
+
+def parse_valenz_person_name(listed_name: str) -> tuple[dict[str, Any], list[str]]:
+    """Parse Valenz display names including uncomma'd trailing credentials and compound surname particles."""
+    parts = [part.strip() for part in listed_name.split(",")]
+    tokens = parts[0].split()
+    qualifiers = [part for part in parts[1:] if part]
+    if len(tokens) > 2 and _compact_token(tokens[0]) == "UNKNOWN":
+        tokens = tokens[1:]
+    inline_suffixes, inline_credentials = _pop_trailing_qualifiers(tokens)
+    comma_suffixes = [part for part in qualifiers if _compact_token(part) in _PERSON_SUFFIXES]
+    comma_credentials = [part for part in qualifiers if part not in comma_suffixes]
+    suffixes = inline_suffixes + comma_suffixes
+    credentials = inline_credentials + comma_credentials
+
+    family_start = max(len(tokens) - 1, 0)
+    while family_start > 1 and _compact_token(tokens[family_start - 1]) in _EXTRA_SURNAME_PARTICLES:
+        family_start -= 1
+    family = " ".join(tokens[family_start:]) if tokens else ""
+    given = tokens[:family_start]
+    name_by_field: dict[str, object] = {"text": listed_name, "family": family, "given": given, "suffix": suffixes}
+    return {field: value for field, value in name_by_field.items() if value}, credentials
 
 
 def _format_phone(raw_phone: str) -> str:
@@ -103,7 +223,7 @@ class ValenzDirectoryRoster:
         """Yield deterministic clinician-office tuples for the shared medical NPI resolver."""
         for office_id, provider_id in sorted(self.clinician_memberships):
             listed_name = self.clinician_name_by_id[provider_id]
-            fhir_name, _credentials = parse_person_name(listed_name)
+            fhir_name, _credentials = parse_valenz_person_name(listed_name)
             yield (
                 office_id,
                 provider_id,
@@ -228,7 +348,7 @@ class NormalizedValenzDirectory:
         for practitioner_id, (npi, provider_ids) in sorted(self._practitioners.items()):
             sorted_pids = sorted(provider_ids, key=int)
             listed_name = self._roster.clinician_name_by_id[sorted_pids[0]]
-            fhir_name, credentials = parse_person_name(listed_name)
+            fhir_name, credentials = parse_valenz_person_name(listed_name)
             identifiers = [{"system": f"urn:{self._urn}:provider-id", "value": pid} for pid in sorted_pids]
             if npi:
                 identifiers.insert(0, {"system": _NPI, "value": npi})
