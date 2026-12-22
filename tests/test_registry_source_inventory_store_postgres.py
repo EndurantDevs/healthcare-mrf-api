@@ -477,23 +477,13 @@ async def test_native_inventory_scope_state_oid_snapshot_and_first_row_bounds(in
             )
 
 
-@pytest.mark.asyncio
-async def test_retained_fhir_profile_sources_sql_extracts_typed_source_aliases_postgres(inventory_db, monkeypatch):
-    from process import registry_source_recipe_store as recipes
+async def _publish_typed_inventory_manifest(context, typed_recipe):
+    """Seal and mark a single typed FHIR inventory candidate published for read testing."""
     from process.network_compact_layout import CompactAddressRelation
     from process.network_serving_read import PinnedNetworkServingManifest
-    from tests.test_registry_typed_source_recipe import _recipe as _typed_fhir_recipe
 
-    context = inventory_db
-    typed_recipe = _typed_fhir_recipe()
     contribution, derivation = _metadata(typed_recipe)
-    entry = make_source_inventory_entry(
-        1,
-        typed_recipe,
-        contribution=contribution,
-        office_derivation=derivation,
-    )
-    entries = (entry,)
+    entries = (make_source_inventory_entry(1, typed_recipe, contribution=contribution, office_derivation=derivation),)
     copy_target = await _new_target(
         context,
         entries,
@@ -516,7 +506,7 @@ async def test_retained_fhir_profile_sources_sql_extracts_typed_source_aliases_p
             "WHERE candidate_id=$1::uuid",
             copy_target.candidate_id,
         )
-    pinned = PinnedNetworkServingManifest(
+    return PinnedNetworkServingManifest(
         generation_id=1,
         candidate_id=copy_target.candidate_id,
         schema_name=copy_target.schema_name,
@@ -526,12 +516,22 @@ async def test_retained_fhir_profile_sources_sql_extracts_typed_source_aliases_p
         manifest_sha256="a" * 64,
         address_relation=CompactAddressRelation(copy_target.schema_name, "entity_address_unified"),
     )
+
+
+@pytest.mark.asyncio
+async def test_retained_fhir_profile_sources_sql_extracts_typed_source_aliases_postgres(inventory_db, monkeypatch):
+    """Verify retained typed FHIR source SQL extracts primary IDs and secondary source_aliases."""
+    from process import registry_source_recipe_store as recipes
+    from tests.test_registry_typed_source_recipe import _recipe as _typed_fhir_recipe
+
+    typed_recipe = _typed_fhir_recipe()
+    pinned = await _publish_typed_inventory_manifest(inventory_db, typed_recipe)
     monkeypatch.setattr(recipes, "resolve_network_serving_manifest", AsyncMock(return_value=pinned))
-    async with context.coverage_reader.transaction(isolation="repeatable_read", readonly=True):
+    async with inventory_db.coverage_reader.transaction(isolation="repeatable_read", readonly=True):
         fhir_recipes, typed_ids = await recipes.resolve_retained_fhir_profile_sources(
-            context.coverage_reader,
+            inventory_db.coverage_reader,
             pinned,
-            control_schema=context.fixture.control_schema,
+            control_schema=inventory_db.fixture.control_schema,
             api_read=True,
         )
     assert fhir_recipes == []
