@@ -430,7 +430,7 @@ async def test_detail_reads_finish_before_geocoding(monkeypatch):
         request = SimpleNamespace(
             path=f"/api/v1/npi/id/{NPI}",
             ctx=SimpleNamespace(),
-            args={"sync_geocode": "1", "include_profile": "1"},
+            args={"sync_geocode": "1"},
             app=SimpleNamespace(
                 config={
                     "GEOCODE_MAPBOX_STYLE_KEY_PARAM": "token",

@@ -5334,11 +5334,13 @@ paths:
           in: query
           schema:
             type: boolean
-            default: false
+            default: true
+          deprecated: true
           description: >
-            Include the legacy raw Provider Directory profile when available
-            (opt-in; prefer GET /npi/id/{npi}/profile for the categorized
-            cross-source provider profile)
+            Deprecated. Include the legacy raw Provider Directory profile when
+            available (default true for backward compatibility; prefer
+            GET /npi/id/{npi}/profile, e.g. ?category=languages for canonical
+            provider languages)
         - name: extra_info
           in: query
           schema:
@@ -20142,13 +20144,14 @@ components:
             $ref: '#/components/schemas/NpiOtherName'
         provider_directory_profile:
           $ref: '#/components/schemas/ProviderDirectoryProfile'
-          description: Legacy raw Provider Directory profile, returned only when include_profile is true
+          description: Deprecated legacy raw Provider Directory profile, included by default unless include_profile is false; prefer GET /npi/id/{npi}/profile
         provider_directory_profile_evidence:
           $ref: '#/components/schemas/ProviderDirectoryProfileEvidence'
-          description: Per-fact source evidence, returned only when include_profile and include_evidence are true
+          description: Deprecated per-fact source evidence, returned when include_profile and include_evidence are true; prefer GET /npi/id/{npi}/profile?include_evidence=true
       additionalProperties: true
     ProviderDirectoryProfile:
       type: object
+      deprecated: true
       properties:
         schema_version:
           type: integer
@@ -20233,6 +20236,7 @@ components:
       additionalProperties: false
     ProviderDirectoryProfileEvidence:
       type: object
+      deprecated: true
       properties:
         schema_version:
           type: integer

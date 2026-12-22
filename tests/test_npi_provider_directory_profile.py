@@ -252,7 +252,6 @@ async def test_npi_detail_exposes_profile_and_evidence(monkeypatch):
     _patch_npi_detail_dependencies(monkeypatch, profile_payload_by_kind)
     request = types.SimpleNamespace(
         args={
-            "include_profile": "1",
             "include_evidence": "1",
             "sync_geocode": "0",
             "lookup_stored_geocode": "0",
@@ -286,7 +285,6 @@ async def test_npi_detail_returns_profile_only_provider(monkeypatch):
     npi_module._build_npi_details.return_value = {}
     request = types.SimpleNamespace(
         args={
-            "include_profile": "1",
             "include_evidence": "1",
             "sync_geocode": "0",
             "lookup_stored_geocode": "0",
@@ -340,7 +338,7 @@ async def test_npi_detail_with_base_provider_keeps_normal_response(monkeypatch):
     profile_payload_by_kind = _build_profile_payload_by_kind("pdfhir_source_a")
     _patch_npi_detail_dependencies(monkeypatch, profile_payload_by_kind)
     request = types.SimpleNamespace(
-        args={"include_profile": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
+        args={"sync_geocode": "0", "lookup_stored_geocode": "0"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
 
@@ -355,28 +353,44 @@ async def test_npi_detail_with_base_provider_keeps_normal_response(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_npi_detail_omits_legacy_defaults(monkeypatch):
-    """Default NPI detail skips embedded profile reads and hides plans_network_array."""
+async def test_npi_detail_omits_plans_network_array_and_allows_profile_opt_out(monkeypatch):
+    """NPI detail always hides plans_network_array and skips profile reads when include_profile=0."""
     profile_payload_by_kind = _build_profile_payload_by_kind("pdfhir_source_a")
     _patch_npi_detail_dependencies(monkeypatch, profile_payload_by_kind)
-    npi_module._build_npi_details.return_value["address_list"] = [
-        {"checksum": 1, "first_line": "100 Main St", "plans_network_array": [-17, 42]}
-    ]
-    detail_request = types.SimpleNamespace(
-        args={"include_evidence": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
+    base_detail_json = json.dumps(
+        {
+            **npi_module._build_npi_details.return_value,
+            "address_list": [{"checksum": 1, "first_line": "100 Main St", "plans_network_array": [-17, 42]}],
+        }
+    )
+    npi_module._build_npi_details.side_effect = lambda *_args, **_kwargs: json.loads(base_detail_json)
+    default_request = types.SimpleNamespace(
+        args={"sync_geocode": "0", "lookup_stored_geocode": "0"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
-    response = await npi_module.get_npi(detail_request, "1588616783")
-    detail_body = json.loads(response.body)
+    default_response = await npi_module.get_npi(default_request, "1588616783")
+    default_body = json.loads(default_response.body)
+
+    assert default_body["provider_directory_profile"] == profile_payload_by_kind["profile"]
+    assert "plans_network_array" not in default_body["address_list"][0]
+
+    npi_module._fetch_provider_directory_profile_map.reset_mock()
+    opt_out_request = types.SimpleNamespace(
+        args={"include_profile": "0", "include_evidence": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
+        app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
+    )
+    opt_out_response = await npi_module.get_npi(opt_out_request, "1588616783")
+    opt_out_body = json.loads(opt_out_response.body)
 
     npi_module._fetch_provider_directory_profile_map.assert_not_awaited()
-    assert "provider_directory_profile" not in detail_body
-    assert "provider_directory_profile_evidence" not in detail_body
-    assert "plans_network_array" not in detail_body["address_list"][0]
+    assert "provider_directory_profile" not in opt_out_body
+    assert "provider_directory_profile_evidence" not in opt_out_body
+    assert "plans_network_array" not in opt_out_body["address_list"][0]
 
+    npi_module._build_npi_details.side_effect = None
     npi_module._build_npi_details.return_value = {}
     with pytest.raises(npi_module.sanic.exceptions.NotFound):
-        await npi_module.get_npi(detail_request, "1588616783")
+        await npi_module.get_npi(opt_out_request, "1588616783")
     npi_module._fetch_provider_directory_profile_map.assert_not_awaited()
 
 
@@ -448,7 +462,7 @@ async def test_npi_detail_optional_query_failures_release_savepoints(
         query_loader = _query_failure_loader(query_label, query_result, read_session, events, failures)
         monkeypatch.setattr(npi_module, function_name, query_loader)
     request = types.SimpleNamespace(
-        args={"include_profile": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
+        args={"sync_geocode": "0", "lookup_stored_geocode": "0"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
 
@@ -487,7 +501,7 @@ async def test_npi_detail_keeps_base_provider_when_optional_query_fails(monkeypa
     )
     monkeypatch.setattr(npi_module, failed_function, AsyncMock(side_effect=RuntimeError("query unavailable")))
     request = types.SimpleNamespace(
-        args={"include_profile": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
+        args={"sync_geocode": "0", "lookup_stored_geocode": "0"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
 
