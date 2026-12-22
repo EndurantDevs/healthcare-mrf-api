@@ -20,6 +20,7 @@ from api.network_address_scope import (
 )
 from api.network_provider_only_location_policy import (
     PO_FALLBACK_ROW_FLAG,
+    is_geo_query_outside_service_area,
     qualify_provider_only_addresses,
     service_area_state_sql,
 )
@@ -51,14 +52,10 @@ class CombinedPoGeoContext:
     base_plan_pos: int
     provider_search: Any
     minimum: int
-    min_score: int
-    is_score_explicit: bool
+    score_and_geo: tuple[Any, ...]
     ilike_clause: str
     taxonomy_conditions: str
-    has_taxonomy_clauses: bool
-    is_primary_only: bool
-    has_resolved_taxonomy: bool
-    has_name_trigram: bool
+    query_flags: tuple[bool, bool, bool, bool]
     unified_cols: set[str]
 
 
@@ -784,22 +781,51 @@ async def resolve_nearby_po_sources(
     return po_scope, is_pure_po_geo, is_combined_po_geo, address_table_sql
 
 
+def _is_geo_outside_po_policy(
+    po_scope: Any,
+    *,
+    min_score: int,
+    score_explicit: bool,
+    geo_bounds: tuple[float | None, float | None, float | None, str | None] | None,
+) -> bool:
+    if not po_scope.location_policy.service_area_states or (score_explicit and int(min_score) == 0):
+        return False
+    if geo_bounds is None:
+        return False
+    in_lat, in_long, radius_miles, state_filter = geo_bounds
+    return is_geo_query_outside_service_area(
+        po_scope.location_policy.service_area_states,
+        lat=in_lat,
+        lon=in_long,
+        radius_miles=radius_miles,
+        state_filter=state_filter,
+    )
+
+
 def prepare_nearby_po_filters(
     po_scope: Any,
     extra_filters: list[str],
     plan_member_sql: str | None,
     provider_search: Any,
     *,
-    score_filter: tuple[int, bool] | None = None,
+    score_filter: tuple[Any, ...] | None = None,
     min_score: int = 45,
     score_explicit: bool = False,
 ) -> tuple[str | None, Any]:
     """Apply pure-PO probe, regional fence, or custom-shadow filters and select the office branch geo projection."""
     if po_scope is None:
         return plan_member_sql, provider_search
+    geo_bounds: tuple[float | None, float | None, float | None, str | None] | None = None
     if score_filter is not None:
-        min_score, score_explicit = score_filter
+        min_score, score_explicit = score_filter[0], score_filter[1]
+        if len(score_filter) >= 6:
+            geo_bounds = (score_filter[2], score_filter[3], score_filter[4], score_filter[5])
     if po_scope.is_pure_provider_only:
+        if _is_geo_outside_po_policy(
+            po_scope, min_score=min_score, score_explicit=score_explicit, geo_bounds=geo_bounds
+        ):
+            extra_filters.append("FALSE")
+            return None, provider_search
         if po_scope.location_policy.service_area_states and not (score_explicit and int(min_score) == 0):
             extra_filters.append(service_area_state_sql("a", has_state_code=False))
         if provider_search is None:
@@ -846,9 +872,10 @@ def _po_score_filter_context(
     score_ctx_cls: Any,
 ) -> Any:
     """Create the score-filter context for the public-office geo branch."""
+    min_score, is_score_explicit = int(context.score_and_geo[0]), bool(context.score_and_geo[1])
     return score_ctx_cls(
-        min_score=context.min_score,
-        is_score_explicit=context.is_score_explicit,
+        min_score=min_score,
+        is_score_explicit=is_score_explicit,
         address_table_sql=po_address_table_sql,
         is_unified_geo=True,
         has_network_projection=False,
@@ -862,6 +889,35 @@ def _po_score_filter_context(
     )
 
 
+def _build_po_branch_query(
+    context: CombinedPoGeoContext,
+    po_address_table_sql: str,
+    po_extra_clause: str,
+    po_member_sql: str | None,
+    *,
+    build_nearby_query: Callable[..., Any],
+    exact_geo_precision: Callable[[str], str],
+) -> Any:
+    has_taxonomy, is_primary, has_resolved, has_trigram = context.query_flags
+    return replace(
+        build_nearby_query(
+            context.taxonomy_conditions,
+            po_extra_clause,
+            context.ilike_clause,
+            use_taxonomy_filter=has_taxonomy,
+            primary_only=is_primary,
+            address_table_sql=po_address_table_sql,
+            geo_precision_clause=exact_geo_precision(po_address_table_sql),
+            provider_search=context.provider_search,
+        ),
+        plan_member_sql=po_member_sql,
+        po_spatial_scope=context.po_scope if context.po_scope.mixed_network_ids else None,
+        use_resolved_taxonomy_arrays=has_resolved,
+        name_has_trigram=has_trigram,
+        include_total=False,
+    )
+
+
 async def build_combined_po_branch(
     context: CombinedPoGeoContext,
     *,
@@ -872,13 +928,19 @@ async def build_combined_po_branch(
 ) -> Any:
     """Build the public-office NearbySqlQuery branch for combined office + provider-only geo search."""
     po_scope = context.po_scope
+    min_score, is_score_explicit = int(context.score_and_geo[0]), bool(context.score_and_geo[1])
+    geo_bounds = tuple(context.score_and_geo[2:6]) if len(context.score_and_geo) >= 6 else None
+    if _is_geo_outside_po_policy(
+        po_scope, min_score=min_score, score_explicit=is_score_explicit, geo_bounds=geo_bounds
+    ):
+        return None
     po_address_table_sql = scoped_public_base_address_relation_sql()
     po_filters, po_member_sql = _initial_po_geo_filters(
         po_scope,
         context.base_extra_filters,
         context.provider_search,
-        min_score=context.min_score,
-        score_explicit=context.is_score_explicit,
+        min_score=min_score,
+        score_explicit=is_score_explicit,
     )
     po_plan_pos = context.base_plan_pos
     _, po_has_provider_proj, po_source_shift = prepare_nearby_projection_filters(
@@ -887,7 +949,7 @@ async def build_combined_po_branch(
         context.provider_search,
         {
             "minimum": context.minimum,
-            "min_score": context.min_score,
+            "min_score": min_score,
             "pre_extra_clause": nearby_extra_clauses(po_filters, po_member_sql, po_plan_pos)[0],
             "ilike_clause": context.ilike_clause,
             "is_unified_geo": True,
@@ -901,22 +963,13 @@ async def build_combined_po_branch(
         context.unified_cols,
     )
     po_extra_clause, _ = nearby_extra_clauses(po_filters, po_member_sql, po_plan_pos)
-    return replace(
-        build_nearby_query(
-            context.taxonomy_conditions,
-            po_extra_clause,
-            context.ilike_clause,
-            use_taxonomy_filter=context.has_taxonomy_clauses,
-            primary_only=context.is_primary_only,
-            address_table_sql=po_address_table_sql,
-            geo_precision_clause=exact_geo_precision(po_address_table_sql),
-            provider_search=context.provider_search,
-        ),
-        plan_member_sql=po_member_sql,
-        po_spatial_scope=po_scope if po_scope.mixed_network_ids else None,
-        use_resolved_taxonomy_arrays=context.has_resolved_taxonomy,
-        name_has_trigram=context.has_name_trigram,
-        include_total=False,
+    return _build_po_branch_query(
+        context,
+        po_address_table_sql,
+        po_extra_clause,
+        po_member_sql,
+        build_nearby_query=build_nearby_query,
+        exact_geo_precision=exact_geo_precision,
     )
 
 

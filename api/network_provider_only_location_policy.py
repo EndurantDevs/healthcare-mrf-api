@@ -22,6 +22,7 @@ unfiltered inspection semantics.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -367,3 +368,113 @@ def service_area_state_sql(
             f"NULLIF(UPPER(BTRIM({alias}.state_name)), '')) = ANY(CAST(:{param_name} AS text[]))"
         )
     return f"{alias}.state_name = ANY(CAST(:{param_name} AS text[]))"
+
+
+_EARTH_RADIUS_MILES = 3958.7613
+_GEO_BBOX_PAD_DEGREES = 0.5
+_GEO_DISJOINT_MARGIN_MILES = 50.0
+_MAX_GEO_SHORTCIRCUIT_RADIUS_MILES = 2000.0
+
+# Exact US Census WGS84 (min_lat, max_lat, min_lon, max_lon) bounds for CONUS, DC, HI, PR, VI.
+# AK and Pacific territories spanning the antimeridian are intentionally omitted so they never short-circuit.
+US_STATE_BBOX_BY_CODE: Mapping[str, tuple[float, float, float, float]] = {
+    "AL": (30.14, 35.01, -88.48, -84.88),
+    "AR": (33.00, 36.50, -94.62, -89.64),
+    "AZ": (31.33, 37.01, -114.82, -109.04),
+    "CA": (32.53, 42.01, -124.48, -114.13),
+    "CO": (36.99, 41.01, -109.06, -102.04),
+    "CT": (40.95, 42.05, -73.73, -71.78),
+    "DC": (38.79, 39.00, -77.12, -76.90),
+    "DE": (38.45, 39.84, -75.79, -75.04),
+    "FL": (24.39, 31.01, -87.64, -79.97),
+    "GA": (30.35, 35.01, -85.61, -80.75),
+    "HI": (18.91, 22.24, -160.25, -154.80),
+    "IA": (40.37, 43.51, -96.64, -90.14),
+    "ID": (41.98, 49.01, -117.25, -111.04),
+    "IL": (36.97, 42.51, -91.52, -87.01),
+    "IN": (37.77, 41.77, -88.10, -84.78),
+    "KS": (36.99, 40.01, -102.06, -94.58),
+    "KY": (36.49, 39.15, -89.58, -81.96),
+    "LA": (28.92, 33.02, -94.05, -88.75),
+    "MA": (41.18, 42.89, -73.51, -69.85),
+    "MD": (37.88, 39.73, -79.49, -74.98),
+    "ME": (42.97, 47.46, -71.09, -66.94),
+    "MI": (41.69, 48.31, -90.42, -82.12),
+    "MN": (43.49, 49.39, -97.24, -89.48),
+    "MO": (35.99, 40.62, -95.78, -89.09),
+    "MS": (30.14, 35.01, -91.66, -88.09),
+    "MT": (44.35, 49.01, -116.05, -104.03),
+    "NC": (33.75, 36.59, -84.33, -75.40),
+    "ND": (45.93, 49.01, -104.05, -96.55),
+    "NE": (39.99, 43.01, -104.06, -95.30),
+    "NH": (42.69, 45.31, -72.56, -70.61),
+    "NJ": (38.78, 41.36, -75.57, -73.89),
+    "NM": (31.33, 37.01, -109.05, -103.00),
+    "NV": (35.00, 42.01, -120.01, -114.03),
+    "NY": (40.47, 45.02, -79.77, -71.77),
+    "OH": (38.40, 42.33, -84.83, -80.51),
+    "OK": (33.61, 37.01, -103.01, -94.43),
+    "OR": (41.99, 46.30, -124.71, -116.46),
+    "PA": (39.71, 42.52, -80.52, -74.68),
+    "PR": (17.88, 18.52, -67.95, -65.22),
+    "RI": (41.14, 42.02, -71.91, -71.12),
+    "SC": (32.03, 35.22, -83.36, -78.49),
+    "SD": (42.47, 45.95, -104.06, -96.43),
+    "TN": (34.98, 36.68, -90.32, -81.64),
+    "TX": (25.83, 36.51, -106.65, -93.50),
+    "UT": (36.99, 42.01, -114.06, -109.04),
+    "VA": (36.54, 39.47, -83.68, -75.16),
+    "VI": (17.67, 18.42, -65.10, -64.56),
+    "VT": (42.72, 45.02, -73.44, -71.46),
+    "WA": (45.54, 49.01, -124.85, -116.91),
+    "WI": (42.49, 47.31, -92.89, -86.24),
+    "WV": (37.20, 40.64, -82.65, -77.71),
+    "WY": (40.99, 45.01, -111.06, -104.05),
+}
+
+
+def _haversine_miles(lat_a: float, lon_a: float, lat_b: float, lon_b: float) -> float:
+    lat_a_rad, lat_b_rad = math.radians(lat_a), math.radians(lat_b)
+    delta_lat = math.radians(lat_b - lat_a)
+    delta_lon = math.radians(lon_b - lon_a)
+    half_chord = (
+        math.sin(delta_lat / 2.0) ** 2 + math.cos(lat_a_rad) * math.cos(lat_b_rad) * math.sin(delta_lon / 2.0) ** 2
+    )
+    return 2.0 * _EARTH_RADIUS_MILES * math.asin(min(1.0, math.sqrt(half_chord)))
+
+
+def is_geo_query_outside_service_area(
+    service_area_states: AbstractSet[str],
+    *,
+    lat: float | None = None,
+    lon: float | None = None,
+    radius_miles: float | None = None,
+    state_filter: str | None = None,
+) -> bool:
+    """Return True only when a geo query is provably disjoint from every state in ``service_area_states``."""
+    if not service_area_states:
+        return False
+    if state_filter:
+        normalized_filter = normalized_address_state({"state_code": state_filter, "state_name": state_filter})
+        if normalized_filter and normalized_filter not in service_area_states:
+            return True
+    if lat is None or lon is None or radius_miles is None:
+        return False
+    if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(radius_miles)):
+        return False
+    if radius_miles < 0.0 or radius_miles >= _MAX_GEO_SHORTCIRCUIT_RADIUS_MILES:
+        return False
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return False
+    if any(state_code not in US_STATE_BBOX_BY_CODE for state_code in service_area_states):
+        return False
+    threshold_miles = float(radius_miles) + _GEO_DISJOINT_MARGIN_MILES
+    for state_code in service_area_states:
+        min_lat, max_lat, min_lon, max_lon = US_STATE_BBOX_BY_CODE[state_code]
+        clamped_lat = min(
+            max(lat, max(-90.0, min_lat - _GEO_BBOX_PAD_DEGREES)), min(90.0, max_lat + _GEO_BBOX_PAD_DEGREES)
+        )
+        clamped_lon = min(max(lon, min_lon - _GEO_BBOX_PAD_DEGREES), max_lon + _GEO_BBOX_PAD_DEGREES)
+        if _haversine_miles(lat, lon, clamped_lat, clamped_lon) <= threshold_miles:
+            return False
+    return True
