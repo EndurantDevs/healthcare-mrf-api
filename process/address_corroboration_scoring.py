@@ -1880,7 +1880,12 @@ def copy_mrf_evidence_export_sql(
     year_cte = f"\n    WITH {year_cte_body.lstrip()}" if year_cte_body else ""
     if archive_table:
         _validate_identifier(archive_table, "archive_table")
-        archive_join = f"\n      LEFT JOIN {db_schema}.{archive_table} AS arch ON arch.address_key = m.address_key"
+        archive_join = (
+            f"\n      LEFT JOIN {db_schema}.{archive_table} AS arch"
+            " ON arch.address_key = m.address_key"
+            " AND arch.premise_key IS NOT NULL"
+            " AND arch.premise_key <> arch.address_key"
+        )
         premise_col = ",\n        arch.premise_key"
     else:
         archive_join = ""
@@ -2174,7 +2179,12 @@ def mrf_observations(db_schema: str, config: MrfCorroborationSqlConfig) -> Payer
     affected_join = _affected_npi_join_sql(db_schema, config.affected_group_table, "aff", "m.npi")
     if config.archive_table:
         _validate_identifier(config.archive_table, "archive_table")
-        archive_join = f" LEFT JOIN {db_schema}.{config.archive_table} AS arch ON arch.address_key = m.address_key"
+        archive_join = (
+            f" LEFT JOIN {db_schema}.{config.archive_table} AS arch"
+            " ON arch.address_key = m.address_key"
+            " AND arch.premise_key IS NOT NULL"
+            " AND arch.premise_key <> arch.address_key"
+        )
         fallback = "COALESCE(arch.premise_key, m.address_key)"
     else:
         archive_join = ""

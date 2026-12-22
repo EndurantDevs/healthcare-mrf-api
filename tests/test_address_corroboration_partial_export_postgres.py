@@ -8,6 +8,7 @@ import importlib
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -412,3 +413,395 @@ async def test_column_scoped_locks_fail_closed_when_pool_exhausted():
                 "mrf",
                 [("npi", "npi, last_update_date, certification_date")],
             )
+
+
+def test_mrf_export_jobs_keep_zero_parallel_workers_and_reduced_archive_join(tmp_path: Path):
+    """MRF COPY jobs stay serial-gather (512MB work_mem), honor strategy flags, and filter same-key archive rows."""
+    mrf_sql = scoring.copy_mrf_evidence_export_sql("mrf", archive_table="address_archive_v2")
+    assert "arch.premise_key IS NOT NULL AND arch.premise_key <> arch.address_key" in mrf_sql
+    obs = scoring.mrf_observations(
+        "mrf",
+        scoring.MrfCorroborationSqlConfig(
+            shards=4,
+            has_registry_tables=False,
+            has_year_column=True,
+            affected_group_table="aff_tbl",
+            archive_table="address_archive_v2",
+        ),
+    )
+    assert "arch.premise_key IS NOT NULL AND arch.premise_key <> arch.address_key" in obs.relations
+
+    overlay_cfg = scoring.FhirOverlayExportConfig(
+        has_dataset_table=False, has_source_table=False, has_overlay_premise_key=False
+    )
+    ranges_by_stream = {"stage": [(None, 10), (10, None)], "fhir": [(None, None)], "mrf": [(None, None)]}
+    for aff_tbl, precompute, exp_hash, exp_idx in (
+        (None, parallel_io._CoordinatorPrecompute(None, "integer", None), True, False),
+        ("aff_tbl", parallel_io._CoordinatorPrecompute(None, "integer", None, True, False), True, False),
+        ("aff_tbl", parallel_io._CoordinatorPrecompute(None, "integer", None, False, True), False, True),
+    ):
+        cfg = rust_runner.RustCorroborationConfig(
+            has_overlay=False,
+            has_source=False,
+            has_dataset=False,
+            has_eligible_column=False,
+            has_overlay_premise=False,
+            has_mrf_evidence=True,
+            has_mrf_year=False,
+            has_registry=False,
+            has_hospital=False,
+            alias_query="SELECT 1::bigint, ''::text, ''::text WHERE false",
+            overlay_table="provider_directory_address_overlay",
+            affected_group_table=aff_tbl,
+            archive_table="address_archive_v2",
+        )
+        ctx = parallel_io._ShardedJobContext("mrf", "stage_tbl", cfg, overlay_cfg, precompute, tmp_path)
+        jobs, _ = parallel_io._build_sharded_jobs(ctx, ranges_by_stream, alias_parallel_workers=4)
+        mrf_jobs = [job for job in jobs if job.stream_name == "mrf"]
+        assert len(mrf_jobs) == 1
+        assert mrf_jobs[0].parallel_workers == 0
+        assert (mrf_jobs[0].force_hash_join, mrf_jobs[0].prefer_index_scan) == (exp_hash, exp_idx)
+        assert jobs[0].stream_name == "aliases" and jobs[0].parallel_workers == 4
+
+
+_INDEXED_BY_GUC: dict[str, str] = {
+    "enable_nestloop": "on",
+    "enable_mergejoin": "on",
+    "enable_seqscan": "off",
+    "gather": "0",
+    "work_mem": "512MB",
+}
+_HASH_BY_GUC: dict[str, str] = {
+    "enable_nestloop": "off",
+    "enable_mergejoin": "off",
+    "enable_seqscan": "on",
+    "gather": "0",
+    "work_mem": "512MB",
+}
+_DEFAULT_BY_GUC: dict[str, str] = {
+    "enable_nestloop": "on",
+    "enable_mergejoin": "on",
+    "enable_seqscan": "on",
+    "gather": "0",
+    "work_mem": "512MB",
+}
+
+
+@pytest.mark.asyncio
+async def test_run_export_job_applies_and_restores_planner_settings(tmp_path: Path):
+    """Verify _run_export_job applies and restores planner GUCs in exact order around COPY."""
+
+    class _FakeCopyConn:
+        def __init__(self) -> None:
+            self.executed_steps: list[str] = []
+
+        async def execute(self, statement: str) -> None:
+            self.executed_steps.append(statement)
+
+        async def copy_from_query(self, query: str, *, output: str, **copy_kwargs: Any) -> str:
+            self.executed_steps.append(f"COPY:{copy_kwargs['format']}:{Path(output).name}")
+            return "COPY 7"
+
+    for force_hash, prefer_index, expected_steps in (
+        (
+            True,
+            False,
+            [
+                "SET LOCAL enable_mergejoin = off",
+                "SET LOCAL enable_nestloop = off",
+                "COPY:text:mrf.tsv",
+                "SET LOCAL enable_mergejoin TO DEFAULT",
+                "SET LOCAL enable_nestloop TO DEFAULT",
+            ],
+        ),
+        (
+            False,
+            True,
+            [
+                "SET LOCAL enable_seqscan = off",
+                "COPY:text:mrf.tsv",
+                "SET LOCAL enable_seqscan TO DEFAULT",
+            ],
+        ),
+        (False, False, ["COPY:text:mrf.tsv"]),
+    ):
+        fake_conn = _FakeCopyConn()
+        job = parallel_io._ExportJob(
+            "mrf",
+            tmp_path / "mrf.tsv",
+            "SELECT 1",
+            force_hash_join=force_hash,
+            prefer_index_scan=prefer_index,
+        )
+        stream_name, copied_count = await parallel_io._run_export_job(fake_conn, job)
+        assert (stream_name, copied_count) == ("mrf", 7)
+        assert fake_conn.executed_steps == expected_steps
+
+
+def _padded_partial_mrf_rows() -> list[tuple]:
+    """Return affected MRF evidence rows interleaved with filler rows so affected rows span multiple CTID shards."""
+    affected_mrf_rows = (
+        (5001, "UNPARSEABLE BLDG", None, None, "iss1", "MRF PLAN", None, _uuid(50019)),
+        (5002, "UNPARSEABLE BLDG", None, None, "iss1", "MRF PLAN", None, _uuid(50021)),
+        (5003, "UNPARSEABLE BLDG", None, None, "iss1", "MRF PLAN", None, _uuid(50031)),
+        (5004, "UNPARSEABLE BLDG", None, None, "iss1", "MRF PLAN", None, _uuid(50041)),
+    )
+    mrf_rows: list[tuple] = []
+    for slot, target_row in enumerate(affected_mrf_rows):
+        mrf_rows.append(target_row)
+        mrf_rows.extend(
+            (
+                6000 + slot * 15 + pad_idx,
+                f"PAD {slot}-{pad_idx} " + ("Z" * 180),
+                None,
+                "94105",
+                "iss1",
+                "MRF PLAN",
+                None,
+                _uuid(60000 + slot * 15 + pad_idx),
+            )
+            for pad_idx in range(15)
+        )
+    return mrf_rows
+
+
+async def _setup_partial_mrf_archive_schema(pg_conn: asyncpg.Connection, schema: str) -> None:
+    """Seed multi-page MRF evidence (with affected rows spread across shards) and archive_v2 fallback cases."""
+    await _create_partial_parity_schema(pg_conn, schema)
+    await pg_conn.execute(f"""
+        DROP TABLE {schema}.mrf_address_evidence;
+        CREATE TABLE {schema}.mrf_address_evidence (
+            npi bigint, first_line text, second_line text, postal_code text, issuer_id text, issuer_name text,
+            source_url text, type text DEFAULT 'practice', address_key uuid, year int DEFAULT 2026
+        ) WITH (fillfactor = 10);
+        CREATE INDEX mrf_addr_npi_idx ON {schema}.mrf_address_evidence (npi, type);
+        CREATE INDEX aff_npi_idx ON {schema}.affected_npis (entity_npi);
+        CREATE TABLE {schema}.address_archive_v2 (
+            address_key uuid PRIMARY KEY, premise_key uuid, merged_into uuid
+        );
+        INSERT INTO {schema}.address_corroboration_source_stats
+            (channel, parent_key, n_npis, llr_pos, llr_neg, scoring_version, high_rho_peers)
+        VALUES ('m', 'ORG:MRF_PLAN', 300, 1.6, -0.5, {scoring.SCORING_VERSION}, '{{"_family":"ORG:MRF_PLAN"}}'::jsonb);
+    """)
+    shared_premise = _uuid(90001)
+    stage_cases = (
+        ("mrf-diff", 5001, shared_premise, _uuid(50011)),
+        ("mrf-eq", 5002, _uuid(50021), _uuid(50021)),
+        ("mrf-null", 5003, None, _uuid(50031)),
+        ("mrf-miss", 5004, None, _uuid(50041)),
+    )
+    for tbl in ("offices_sql", "offices_rust"):
+        await pg_conn.executemany(
+            f"INSERT INTO {schema}.{tbl} (location_key, npi, entity_type, entity_subtype, first_line, zip5, "
+            "premise_key, address_key, type, address_source_mask, state_code, address_precision, confidence_score) "
+            "VALUES ($1,$2,'npi','individual','UNPARSEABLE BLDG',NULL,$3,$4,'practice',0,'CA','street',55)",
+            stage_cases,
+        )
+    await pg_conn.executemany(
+        f"INSERT INTO {schema}.address_archive_v2 (address_key, premise_key) VALUES ($1, $2)",
+        [(_uuid(50019), shared_premise), (_uuid(50021), _uuid(50021)), (_uuid(50031), None)],
+    )
+    await pg_conn.executemany(
+        f"INSERT INTO {schema}.mrf_address_evidence "
+        "(npi, first_line, second_line, postal_code, issuer_id, issuer_name, source_url, address_key) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        _padded_partial_mrf_rows(),
+    )
+    await pg_conn.execute(f"ANALYZE {schema}.mrf_address_evidence; ANALYZE {schema}.address_archive_v2;")
+
+
+async def _assert_archive_filter_pushed_in_plan(pg_conn: asyncpg.Connection, mrf_query: str) -> None:
+    """Confirm PostgreSQL pushes the archive same-key filter into address_archive_v2 under sharded hash settings."""
+    import json
+
+    async with pg_conn.transaction():
+        await pg_conn.execute("SET LOCAL enable_mergejoin = off")
+        await pg_conn.execute("SET LOCAL enable_nestloop = off")
+        await pg_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+        plan_raw = await pg_conn.fetchval(f"EXPLAIN (FORMAT JSON, COSTS OFF) {mrf_query}")
+    plan = json.loads(plan_raw) if isinstance(plan_raw, str) else plan_raw
+    pending_nodes = [plan[0]["Plan"]]
+    arch_filters: list[str] = []
+    while pending_nodes:
+        node = pending_nodes.pop()
+        if node.get("Relation Name") == "address_archive_v2":
+            arch_filters.append(str(node.get("Filter") or ""))
+        pending_nodes.extend(node.get("Plans") or ())
+    assert arch_filters and any("premise_key" in flt and "address_key" in flt for flt in arch_filters), plan
+
+
+class _ObservingConnProxy:
+    """Delegate asyncpg driver calls while capturing live PostgreSQL GUCs inside copy_from_query."""
+
+    def __init__(self, inner_conn: Any, captured_by_guc: dict[str, str]) -> None:
+        self._inner_conn = inner_conn
+        self._captured_by_guc = captured_by_guc
+
+    def __getattr__(self, attr_name: str) -> Any:
+        return getattr(self._inner_conn, attr_name)
+
+    async def copy_from_query(self, query: str, *, output: str, **copy_kwargs: Any) -> str:
+        self._captured_by_guc["enable_nestloop"] = str(await self._inner_conn.fetchval("SHOW enable_nestloop"))
+        self._captured_by_guc["enable_mergejoin"] = str(await self._inner_conn.fetchval("SHOW enable_mergejoin"))
+        self._captured_by_guc["enable_seqscan"] = str(await self._inner_conn.fetchval("SHOW enable_seqscan"))
+        self._captured_by_guc["gather"] = str(await self._inner_conn.fetchval("SHOW max_parallel_workers_per_gather"))
+        self._captured_by_guc["work_mem"] = str(await self._inner_conn.fetchval("SHOW work_mem"))
+        return await self._inner_conn.copy_from_query(query, output=output, **copy_kwargs)
+
+
+async def _run_and_record_mrf_job(
+    raw_conn: Any,
+    job: parallel_io._ExportJob,
+    real_run_job: Any,
+    mrf_observations: list[dict[str, Any]],
+) -> tuple[str, int]:
+    """Capture live PostgreSQL GUCs inside copy_from_query and verify restoration afterward."""
+    if job.stream_name != "mrf":
+        return await real_run_job(raw_conn, job)
+
+    live_by_guc: dict[str, str] = {}
+    proxy_conn = _ObservingConnProxy(raw_conn, live_by_guc)
+    copy_outcome = await real_run_job(proxy_conn, job)
+    assert str(await raw_conn.fetchval("SHOW enable_nestloop")) == "on"
+    assert str(await raw_conn.fetchval("SHOW enable_mergejoin")) == "on"
+    assert str(await raw_conn.fetchval("SHOW enable_seqscan")) == "on"
+    mrf_observations.append({"query": job.query, "gucs": live_by_guc, "rows": copy_outcome[1]})
+    return copy_outcome
+
+
+async def _exercise_partial_mrf_threshold_modes(
+    monkeypatch,
+    eau_module,
+    pg_conn: asyncpg.Connection,
+    schema: str,
+    manifests: list[parallel_io.CorroborationExportManifest],
+    mrf_observations: list[dict[str, Any]],
+) -> None:
+    """Verify below-threshold, at-threshold (sharded across CTIDs), and serial fallback regimes."""
+    avail_by_table = {"mrf_address_evidence": True, "address_archive_v2": True}
+    await pg_conn.executemany(
+        f"INSERT INTO {schema}.affected_npis VALUES ($1)",
+        [(5001,), (5001,), (5002,), (5003,), (None,), (None,)],
+    )
+    await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
+    assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 3
+    assert [obs["gucs"] for obs in mrf_observations] == [_INDEXED_BY_GUC]
+    await _assert_bit_identical_tables(pg_conn, schema)
+    matched_rows = await pg_conn.fetch(
+        f"SELECT location_key, distinct_mrf_only_payer_count FROM {schema}.offices_rust ORDER BY location_key"
+    )
+    assert {score_rec["location_key"]: score_rec["distinct_mrf_only_payer_count"] for score_rec in matched_rows} == {
+        "mrf-diff": 1,
+        "mrf-eq": 1,
+        "mrf-miss": None,
+        "mrf-null": 1,
+    }
+
+    mrf_observations.clear()
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "1")
+    await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
+    assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 3
+    assert [obs["gucs"] for obs in mrf_observations] == [_INDEXED_BY_GUC]
+    await _assert_bit_identical_tables(pg_conn, schema)
+
+    mrf_observations.clear()
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+    await pg_conn.execute(f"INSERT INTO {schema}.affected_npis VALUES (5004)")
+    await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
+    assert len(manifests[-1].mrf_paths) > 1 and manifests[-1].mrf_rows == 4
+    assert sum(1 for obs in mrf_observations if obs["rows"] > 0) > 1
+    assert all(obs["gucs"] == _HASH_BY_GUC for obs in mrf_observations)
+    await _assert_archive_filter_pushed_in_plan(pg_conn, mrf_observations[0]["query"])
+    await _assert_bit_identical_tables(pg_conn, schema)
+    assert (
+        await pg_conn.fetchval(
+            f"SELECT distinct_mrf_only_payer_count FROM {schema}.offices_rust WHERE location_key = 'mrf-miss'"
+        )
+        == 1
+    )
+
+    mrf_observations.clear()
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "1")
+    await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
+    assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 4
+    assert [obs["gucs"] for obs in mrf_observations] == [_HASH_BY_GUC]
+    await _assert_bit_identical_tables(pg_conn, schema)
+
+
+async def _exercise_partial_mrf_edge_modes(
+    monkeypatch,
+    eau_module,
+    pg_conn: asyncpg.Connection,
+    schema: str,
+    manifests: list[parallel_io.CorroborationExportManifest],
+    mrf_observations: list[dict[str, Any]],
+) -> None:
+    """Verify small-table, missing-NPI-index, and empty-scope partial MRF fallback regimes."""
+    avail_by_table = {"mrf_address_evidence": True, "address_archive_v2": True}
+
+    mrf_observations.clear()
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_PARTIAL_MRF_SHARD_MIN_NPIS", "10")
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "100000")
+    await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
+    assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 4
+    assert [obs["gucs"] for obs in mrf_observations] == [_DEFAULT_BY_GUC]
+    await _assert_bit_identical_tables(pg_conn, schema)
+
+    mrf_observations.clear()
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
+    await pg_conn.execute(f"DROP INDEX {schema}.mrf_addr_npi_idx")
+    await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
+    assert len(manifests[-1].mrf_paths) > 1 and manifests[-1].mrf_rows == 4
+    assert all(obs["gucs"] == _HASH_BY_GUC for obs in mrf_observations)
+    await _assert_bit_identical_tables(pg_conn, schema)
+
+    mrf_observations.clear()
+    await pg_conn.execute(f"CREATE INDEX mrf_addr_npi_idx ON {schema}.mrf_address_evidence (npi, type)")
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_PARTIAL_MRF_SHARD_MIN_NPIS", "1")
+    await pg_conn.execute(f"TRUNCATE {schema}.affected_npis")
+    await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
+    assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 0
+    await _assert_bit_identical_tables(pg_conn, schema)
+
+
+@pytest.mark.asyncio
+async def test_partial_mrf_adaptive_sharding_archive_filter_and_serial_fallback(monkeypatch):
+    """Exercise partial MRF distinct-NPI gating, archive premise filter parity, serial fallback, and edge regimes."""
+    _require_rust_binary()
+    dsn, schema = _dsn(), f"part_mrf_{uuid4().hex[:10]}"
+    writer = database_for_dsn(dsn)
+    eau_module = importlib.import_module("process.entity_address_unified")
+    monkeypatch.setattr(eau_module, "db", writer)
+    monkeypatch.setattr(rust_runner, "db", None)
+    monkeypatch.setattr(candidate_preparation, "semantic_as_of_date", lambda: _PINNED_AS_OF, raising=False)
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_PARTIAL_MRF_SHARD_MIN_NPIS", "4")
+
+    manifests: list[parallel_io.CorroborationExportManifest] = []
+    mrf_observations: list[dict[str, Any]] = []
+    real_export = parallel_io.export_corroboration_inputs_fast
+    real_run_job = parallel_io._run_export_job
+
+    async def _capture_export(*args, **kwargs):
+        manifest = await real_export(*args, **kwargs)
+        manifests.append(manifest)
+        return manifest
+
+    async def _capture_job(raw_conn, job):
+        return await _run_and_record_mrf_job(raw_conn, job, real_run_job, mrf_observations)
+
+    monkeypatch.setattr(parallel_io, "export_corroboration_inputs_fast", _capture_export)
+    monkeypatch.setattr(parallel_io, "_run_export_job", _capture_job)
+    pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await _setup_partial_mrf_archive_schema(pg_conn, schema)
+        await _exercise_partial_mrf_threshold_modes(
+            monkeypatch, eau_module, pg_conn, schema, manifests, mrf_observations
+        )
+        await _exercise_partial_mrf_edge_modes(monkeypatch, eau_module, pg_conn, schema, manifests, mrf_observations)
+    finally:
+        await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await pg_conn.close()
+        await writer.disconnect()
