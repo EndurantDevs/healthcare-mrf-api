@@ -21137,6 +21137,115 @@ components:
                 pattern: '^[0-9a-f]{64}$'
             additionalProperties: false
       additionalProperties: false
+    ProviderProfileOverviewSpecialty:
+      type: object
+      required: [label]
+      properties:
+        label:
+          type: string
+        code:
+          type: string
+        system:
+          type: string
+      additionalProperties: false
+    ProviderProfileOverview:
+      type: object
+      description: >
+        Compact consumer-ready summary card derived strictly from canonicalized
+        public facts for complete unpaged profiles. Omitted on paged or
+        category-filtered requests.
+      properties:
+        display_name:
+          type: string
+        credentials:
+          type: array
+          items:
+            type: string
+        gender:
+          type: string
+        primary_specialty:
+          $ref: '#/components/schemas/ProviderProfileOverviewSpecialty'
+        additional_specialties:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderProfileOverviewSpecialty'
+        board_certified:
+          type: boolean
+        board_certifications:
+          type: array
+          items:
+            type: string
+        medical_school:
+          type: object
+          required: [institution]
+          properties:
+            institution:
+              type: string
+            graduation_year:
+              type: integer
+          additionalProperties: false
+        training:
+          type: array
+          items:
+            type: object
+            required: [display]
+            properties:
+              display:
+                type: string
+              institution:
+                type: string
+              program_type:
+                type: string
+              specialty:
+                type: string
+              completion_year:
+                type: integer
+            additionalProperties: false
+        hospitals:
+          type: array
+          items:
+            type: object
+            required: [name]
+            properties:
+              name:
+                type: string
+              city:
+                type: string
+              state:
+                type: string
+              star_rating:
+                type: number
+              has_staff_privileges:
+                type: boolean
+            additionalProperties: false
+        languages:
+          type: array
+          items:
+            type: string
+        accepting_new_patients:
+          type: string
+          enum: [accepting, existing_only, not_accepting, mixed]
+        primary_phone:
+          type: string
+        licenses:
+          type: array
+          items:
+            type: object
+            required: [license_number]
+            properties:
+              state:
+                type: string
+              license_number:
+                type: string
+              status:
+                type: string
+            additionalProperties: false
+        medicare_enrolled:
+          type: boolean
+        years_in_practice:
+          type: integer
+          minimum: 0
+      additionalProperties: false
     ProviderProfileDocument:
       type: object
       required:
@@ -21181,6 +21290,8 @@ components:
             own source dates. This differs from publication time, is null only
             during the pre-adoption fallback, and is omitted when no Provider
             Directory profile contributes.
+        overview:
+          $ref: '#/components/schemas/ProviderProfileOverview'
         professional_summary:
           $ref: '#/components/schemas/ProviderProfessionalSummary'
         categories:

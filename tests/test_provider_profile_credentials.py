@@ -90,7 +90,7 @@ def test_composer_places_exact_credential_facts_in_public_categories():
     assert facts_by_category["licenses"] == {"license": "License number: SYNTHETIC-123"}
     assert facts_by_category["specialties"] == {
         "area_of_expertise": "Clinical specialty",
-        "taxonomy_qualification": "Family Medicine (207Q00000X)",
+        "taxonomy_qualification": "Family Medicine",
     }
     assert facts_by_category["certifications"] == {
         "board_certification": "Specialty board (Certification)",
@@ -233,10 +233,8 @@ def test_complete_profile_gets_deterministic_public_professional_summary():
     assert summary == {
         "label": "Generated professional summary",
         "text": (
-            "Public source records list Alex Example and report these professional "
-            "details: Doctor of Medicine (MD); Family Medicine (207Q00000X); "
-            "Education: Example Medical School (2001); Estimated years in practice: "
-            "20 (as of 2026-08-13); Spanish."
+            "Alex Example practices Family Medicine, holds Doctor of Medicine (MD), "
+            "attended Example Medical School (2001), has 20 years in practice, and speaks Spanish."
         ),
         "authorship": "generated_from_structured_source_data",
         "basis": [

@@ -320,7 +320,7 @@ def test_composer_formats_fhir_facts_for_people():
     )
 
     assert profile is not None
-    assert PROFILE_COMPOSER_VERSION == "provider-profile-composer/v15"
+    assert PROFILE_COMPOSER_VERSION == "provider-profile-composer/v16"
     assert profile["composer_version"] == PROFILE_COMPOSER_VERSION
     expected_displays_by_category = {
         "certifications": ["Doctor of Medicine (MD)"],

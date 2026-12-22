@@ -18,7 +18,9 @@ from api.provider_language_merge import (
     expanded_evidence_value_keys,
 )
 from api.provider_profile_canonical_affiliations import (
+    annotate_privilege_affiliation_overlap,
     canonicalize_academic_appointments_category,
+    canonicalize_accepting_patients_category,
     canonicalize_affiliations_category,
     canonicalize_network_participation_category,
     canonicalize_organizations_category,
@@ -27,8 +29,14 @@ from api.provider_profile_canonical_affiliations import (
 from api.provider_profile_canonical_clinical import (
     canonicalize_certifications_category,
     canonicalize_demographics_category,
+    canonicalize_services_category,
     canonicalize_specialties_category,
     canonicalize_training_category,
+)
+from api.provider_profile_canonical_identity_contact import (
+    canonicalize_contact_category,
+    canonicalize_identity_category,
+    canonicalize_licenses_category,
 )
 from api.provider_profile_cms import (
     fetch_cms_education_projection,
@@ -59,6 +67,7 @@ from api.provider_profile_enrichment import (
 from api.provider_profile_facility_affiliation import (
     fetch_cms_facility_affiliation_projection,
 )
+from api.provider_profile_overview import build_provider_profile_overview
 from api.provider_profile_public_facts import (
     _professional_summary,
     _public_fhir_fact,
@@ -135,17 +144,22 @@ def _canonicalize_profile_categories(
     fhir_source_rows = list(_fhir_source_rows(fhir_profile))
     canonicalize_education_category(categories["education"])
     for category_name, canonicalizer in (
+        ("identity", canonicalize_identity_category),
         ("specialties", canonicalize_specialties_category),
         ("certifications", canonicalize_certifications_category),
         ("training", canonicalize_training_category),
         ("privileges", canonicalize_privileges_category),
         ("affiliations", canonicalize_affiliations_category),
         ("organizations", canonicalize_organizations_category),
+        ("accepting_patients", canonicalize_accepting_patients_category),
         ("demographics", canonicalize_demographics_category),
         ("network_participation", canonicalize_network_participation_category),
         ("academic_appointments", canonicalize_academic_appointments_category),
+        ("licenses", canonicalize_licenses_category),
+        ("services", canonicalize_services_category),
     ):
         canonicalizer(categories[category_name], fhir_source_rows=fhir_source_rows)
+    annotate_privilege_affiliation_overlap(categories["privileges"], categories["affiliations"])
     if "contact" in categories and isinstance(categories["contact"], MutableMapping):
         contact_group = categories["contact"]
         contact_group["items"] = [
@@ -157,10 +171,8 @@ def _canonicalize_profile_categories(
         ]
         if not contact_group["items"] and contact_group.get("availability") == "available":
             contact_group["availability"] = "unavailable"
-        canonicalize_exact_category(contact_group)
+        canonicalize_contact_category(contact_group, fhir_source_rows=fhir_source_rows)
     for category in (
-        "services",
-        "licenses",
         "publications",
         "professional_experience",
         "program_reports",
@@ -205,6 +217,10 @@ def compose_provider_profile(
         requested_categories,
         include_sensitive,
     )
+    profile.pop("overview", None)
+    overview = build_provider_profile_overview(profile, page_category)
+    if overview is not None:
+        profile["overview"] = overview
     profile.pop("professional_summary", None)
     professional_summary = _professional_summary(profile, page_category)
     if professional_summary is not None:
@@ -362,15 +378,27 @@ def _projection_evidence_payload(
 
 _COMPATIBLE_FHIR_TYPES_BY_FACT: dict[str, tuple[str, ...]] = {
     "pecos_medicare_enrollment": ("medicare_enrollment",),
-    "medicare_specialty": ("specialty", "taxonomy_qualification"),
-    "specialty": ("specialty", "taxonomy_qualification"),
-    "specialty_certification": ("board_certification", "qualification", "qualification_detail"),
-    "board_certification": ("board_certification", "qualification", "qualification_detail"),
+    "medicare_specialty": ("specialty", "taxonomy_qualification", "role"),
+    "specialty": ("specialty", "taxonomy_qualification", "role"),
+    "taxonomy_qualification": ("specialty", "taxonomy_qualification", "qualification", "qualification_detail"),
+    "specialty_certification": (
+        "board_certification",
+        "qualification",
+        "qualification_detail",
+        "taxonomy_qualification",
+    ),
+    "board_certification": ("board_certification", "qualification", "qualification_detail", "taxonomy_qualification"),
     "credential": ("qualification_detail", "qualification"),
     "qualification": ("credential", "qualification_detail"),
     "qualification_detail": ("credential", "qualification"),
     "facility_affiliation": ("affiliation", "facility_affiliation"),
     "professional_affiliation": ("affiliation", "facility_affiliation"),
+    "state_licensure_record": ("license", "qualification", "qualification_detail"),
+    "state_license": ("license", "qualification", "qualification_detail"),
+    "license": ("license", "qualification", "qualification_detail"),
+    "name": ("name",),
+    "contact": ("contact", "endpoint"),
+    "role": ("role",),
 }
 
 
@@ -407,7 +435,10 @@ def _filtered_fhir_fact_group(
         if not isinstance(profile_item, Mapping):
             continue
         value = profile_item.get("value")
-        public_fact_type, _category = _public_fhir_fact(str(fact_type), value)
+        classified = _public_fhir_fact(str(fact_type), value)
+        if classified is None:
+            continue
+        public_fact_type, _category = classified
         if any(
             (public_fact_type, candidate_key) in returned_fhir_keys
             for candidate_key in expanded_evidence_value_keys(public_fact_type, value)

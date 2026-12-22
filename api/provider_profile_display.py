@@ -13,7 +13,7 @@ from api.provider_specialty_cache_entries import nucc_label_for_code
 
 _LABEL_FIELDS = ("display", "text", "name", "description", "label")
 _REFERENCE_SUFFIXES = ("_ref", "_refs")
-_NUCC_CODE_RE = re.compile(r"^[0-9A-Z]{10}$")
+_NUCC_CODE_RE = re.compile(r"^[0-9]{3}[0-9A-Z]{6}X$")
 _CONTACT_PLACEHOLDERS = frozenset(
     {
         "",
@@ -121,7 +121,7 @@ def _is_meaningful_telecom(system_norm: str, raw_val: Any) -> bool:
 
 
 def is_meaningful_contact_value(fact_value: Any) -> bool:
-    """Return True when a contact fact carries a real telecom or location contact."""
+    """Return True when a contact fact carries a real telecom value (not a bare street address)."""
     if isinstance(fact_value, str):
         return not _is_contact_placeholder(fact_value)
     if not isinstance(fact_value, Mapping):
@@ -129,10 +129,7 @@ def is_meaningful_contact_value(fact_value: Any) -> bool:
     if "system" in fact_value or "value" in fact_value:
         system_norm = str(fact_value.get("system") or "").strip().casefold()
         return _is_meaningful_telecom(system_norm, fact_value.get("value"))
-    raw_address = fact_value.get("address")
-    has_address = isinstance(raw_address, Mapping) and bool(raw_address)
-    has_name = not _is_contact_placeholder(fact_value.get("name"))
-    return has_address or has_name
+    return False
 
 
 def _code_label(value: Any) -> str:
@@ -230,6 +227,9 @@ def _license_display(value: Mapping[str, Any]) -> str:
     if direct_number:
         state = _text(value.get("state"))
         return f"{state} license: {direct_number}" if state else f"License number: {direct_number}"
+    coding = value.get("coding")
+    if isinstance(coding, Mapping) and _text(coding.get("code")):
+        return f"License number: {_text(coding.get('code'))}"
     return ""
 
 

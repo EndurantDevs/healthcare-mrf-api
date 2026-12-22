@@ -18,7 +18,11 @@ from typing import Any
 from api.provider_language_merge import _apply_provenance, _provenance_sets, fhir_support_count
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 _POSSESSIVE_RE = re.compile(r"(?:'|\u2019)s\b")
+_TRAILING_THE_RE = re.compile(r"(?:,\s*the|\(\s*the\s*\))\s*$", re.IGNORECASE)
+_TRAILING_DANGLING_PUNCT_RE = re.compile(r"[\s\-–—,:;/]+$")
+_LEADING_BILLING_DIGITS_RE = re.compile(r"^[0-9]+(?=[a-z]{3})")
 _ISO_DATE_RE = re.compile(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ].*)?$")
 _ISO_YEAR_MONTH_RE = re.compile(r"^([0-9]{4})-([0-9]{2})$")
 _US_DATE_RE = re.compile(r"^([0-9]{2})/([0-9]{2})/([0-9]{4})$")
@@ -64,8 +68,11 @@ _CORPORATE_SUFFIXES = frozenset(
         "pc",
         "pa",
         "pllc",
+        "sc",
+        "pl",
     }
 )
+_CLINICAL_DEGREE_ORG_SUFFIXES = frozenset({"md", "do", "dds", "dmd", "dpm"})
 _FACILITY_TOKEN_EXPANSIONS_BY_TOKEN: dict[str, str] = {
     "hosp": "hospital",
     "hsp": "hospital",
@@ -85,7 +92,132 @@ _FACILITY_TOKEN_EXPANSIONS_BY_TOKEN: dict[str, str] = {
     "schl": "school",
     "coll": "college",
     "dept": "department",
+    "orthopaedic": "orthopedic",
+    "orthopaedics": "orthopedics",
+    "paediatric": "pediatric",
+    "paediatrics": "pediatrics",
+    "anaesthesia": "anesthesia",
+    "specialsts": "specialists",
+    "neurosurgical": "neurosurgery",
+    "org": "organization",
+    "assoc": "associates",
+    "assocs": "associates",
+    "grp": "group",
+    "phy": "physicians",
+    "phys": "physicians",
+    "physician": "physicians",
+    "svcs": "services",
+    "svc": "services",
+    "clnc": "clinic",
+    "clin": "clinic",
+    "prac": "practice",
+    "fdn": "foundation",
 }
+_CT_CENTER_PRECEDING_TOKENS = frozenset({"health", "medical", "community", "care", "rehabilitation", "cancer", "heart"})
+_PCP_SUFFIX_PRECEDING_TOKENS = frozenset({"center", "clinic", "group", "associates", "medicine", "practice", "health"})
+_UNAMBIGUOUS_ORG_STATE_ABBREVS = frozenset(
+    {"az", "ca", "ct", "fl", "il", "ks", "ky", "nj", "nv", "ny", "tn", "tx", "vt", "wi", "wv", "wy"}
+)
+_PREPOSITION_STATE_PREFIXES = frozenset({"of", "in"})
+_TITLE_CASE_ACRONYMS = frozenset(
+    {
+        "MD",
+        "DO",
+        "DPM",
+        "DDS",
+        "DMD",
+        "DC",
+        "OD",
+        "NP",
+        "PA",
+        "RN",
+        "PHD",
+        "MPH",
+        "MBA",
+        "FACS",
+        "FACP",
+        "FAAP",
+        "PC",
+        "SC",
+        "LP",
+        "LLP",
+        "LLC",
+        "PLLC",
+        "INC",
+        "CORP",
+        "LTD",
+        "ENT",
+        "PCP",
+        "OB",
+        "GYN",
+        "ICU",
+        "NICU",
+        "PICU",
+        "ER",
+        "ED",
+        "OR",
+        "GI",
+        "CV",
+        "PMR",
+        "ABMS",
+        "AOA",
+        "ABIM",
+        "ABS",
+        "ABP",
+        "ABOG",
+        "ABFM",
+        "ABPMR",
+        "HCA",
+        "CMS",
+        "NPI",
+        "CCN",
+        "FFS",
+        "HMO",
+        "PPO",
+        "EPO",
+        "POS",
+        "NYU",
+        "UCLA",
+        "UCSF",
+        "UCSD",
+        "USC",
+        "UNC",
+        "UVA",
+        "UF",
+        "OSU",
+        "UT",
+        "UPMC",
+        "SUNY",
+        "CUNY",
+        "MUSC",
+        "LSU",
+        "PCOM",
+        "LECOM",
+        "VCOM",
+        "NYIT",
+        "NYMC",
+        "TCOM",
+        "AMC",
+        "VA",
+        "NIH",
+        "US",
+        "USA",
+        "UK",
+        "LIJ",
+        "UTSW",
+        "OHSU",
+        "II",
+        "III",
+        "IV",
+        "VI",
+        "VII",
+        "VIII",
+    }
+)
+_TITLE_CASE_MINOR_WORDS = frozenset(
+    {"of", "and", "the", "in", "at", "for", "on", "to", "by", "de", "la", "del", "van", "von"}
+)
+_MIXED_MINOR_FIX_RE = re.compile(r"(?<=\s)(Of|And|For|At|In|The)(?=\s)")
 _VERIFIED_STATUSES = frozenset(
     {
         "abms_verified",
@@ -167,11 +299,12 @@ _US_STATE_BY_NAME: dict[str, str] = {
     "wyoming": "WY",
 }
 _VALID_STATE_CODES = frozenset(_US_STATE_BY_NAME.values())
+_STATE_NAME_BY_LOWER_CODE: dict[str, str] = {code.lower(): name for name, code in _US_STATE_BY_NAME.items()}
 
 
 @dataclass(frozen=True)
 class CanonicalPolicy:
-    """Declarative hooks defining one category's lossless closed-clique merge rules."""
+    """Declarative hooks defining one category's lossless canonicalization rules."""
 
     domain_tag: str
     eligible_types: frozenset[str]
@@ -180,15 +313,96 @@ class CanonicalPolicy:
     corroborated_fields: Callable[[list[dict[str, Any]]], list[str]]
     prefer_key: Callable[[Mapping[str, Any]], tuple[Any, ...]] | None = None
     post_merge: Callable[[dict[str, Any], list[dict[str, Any]]], None] | None = None
+    partition_key: Callable[[Mapping[str, Any]], Any] | None = None
+    allow_same_source_merge: bool = False
     collapse_other_exact: bool = True
     allow_scalar_values: bool = False
 
 
 def compact_text(raw_input: Any) -> str:
-    """Collapse Unicode-normalized whitespace for string inputs."""
+    """Collapse Unicode-normalized whitespace and strip zero-width characters."""
     if not isinstance(raw_input, str):
         return ""
-    return " ".join(unicodedata.normalize("NFKC", raw_input).split())
+    stripped = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", raw_input))
+    return " ".join(stripped.split())
+
+
+_NUCC_TOKEN_RE = re.compile(r"^[0-9]{3}[0-9A-Z]{6}X$")
+_NOVA_SE_RE = re.compile(r"\bNova\s+Se\b", re.IGNORECASE)
+
+
+def _title_case_word(word: str, *, is_first: bool) -> str:
+    if not word:
+        return word
+    lead_punct = ""
+    trail_punct = ""
+    core = word
+    while core and not core[0].isalnum():
+        lead_punct += core[0]
+        core = core[1:]
+    while core and not core[-1].isalnum():
+        trail_punct = core[-1] + trail_punct
+        core = core[:-1]
+    if not core:
+        return word
+    upper_core = core.upper()
+    if upper_core in _TITLE_CASE_ACRONYMS or upper_core in _VALID_STATE_CODES or _NUCC_TOKEN_RE.fullmatch(upper_core):
+        return f"{lead_punct}{upper_core}{trail_punct}"
+    if upper_core in {"PM&R", "OB/GYN", "A&M"}:
+        return f"{lead_punct}{upper_core}{trail_punct}"
+    if "/" in core or "-" in core:
+        sep = "/" if "/" in core else "-"
+        pieces = [_title_case_word(part, is_first=(is_first and idx == 0)) for idx, part in enumerate(core.split(sep))]
+        return f"{lead_punct}{sep.join(pieces)}{trail_punct}"
+    lower_core = core.lower()
+    if not is_first and lower_core in _TITLE_CASE_MINOR_WORDS:
+        return f"{lead_punct}{lower_core}{trail_punct}"
+    if lower_core.startswith("mc") and len(lower_core) >= 4 and lower_core[2].isalpha():
+        cased = "Mc" + lower_core[2].upper() + lower_core[3:]
+    elif lower_core.startswith("o'") and len(lower_core) >= 4 and lower_core[2].isalpha():
+        cased = "O'" + lower_core[2].upper() + lower_core[3:]
+    else:
+        cased = lower_core[:1].upper() + lower_core[1:]
+    return f"{lead_punct}{cased}{trail_punct}"
+
+
+def _is_shouted_word(word: str) -> bool:
+    core = word.strip(".,;:()[]{}-/\"'")
+    if len(core) < 3 or not any(ch.isalpha() for ch in core):
+        return False
+    upper_core = core.upper()
+    if upper_core in _TITLE_CASE_ACRONYMS or upper_core in _VALID_STATE_CODES or _NUCC_TOKEN_RE.fullmatch(upper_core):
+        return False
+    return core.isupper()
+
+
+def clean_entity_display_case(raw_input: Any) -> str:
+    """Normalize ALL-CAPS entity names/spans and strip trailing hyphens/(The) without mangling acronyms."""
+    cleaned = compact_text(raw_input)
+    if not cleaned:
+        return ""
+    cleaned = _TRAILING_THE_RE.sub("", cleaned).strip()
+    cleaned = _TRAILING_DANGLING_PUNCT_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return ""
+    alpha_chars = [ch for ch in cleaned if ch.isalpha()]
+    if not alpha_chars:
+        return cleaned
+    tokens = cleaned.split(" ")
+    upper_ratio = sum(1 for ch in alpha_chars if ch.isupper()) / len(alpha_chars)
+    if upper_ratio >= 0.85:
+        result = " ".join(_title_case_word(tok, is_first=(idx == 0)) for idx, tok in enumerate(tokens))
+        return _NOVA_SE_RE.sub("Nova Southeastern", result)
+    shouted_count = sum(1 for tok in tokens if _is_shouted_word(tok))
+    if shouted_count >= 2:
+        fixed_tokens = [
+            _title_case_word(tok, is_first=(idx == 0)) if _is_shouted_word(tok) else tok
+            for idx, tok in enumerate(tokens)
+        ]
+        result = _MIXED_MINOR_FIX_RE.sub(lambda m: m.group(1).lower(), " ".join(fixed_tokens))
+        return _NOVA_SE_RE.sub("Nova Southeastern", result)
+    result = _MIXED_MINOR_FIX_RE.sub(lambda m: m.group(1).lower(), cleaned)
+    return _NOVA_SE_RE.sub("Nova Southeastern", result)
 
 
 def folded_alnum_text(raw_input: Any) -> str:
@@ -231,32 +445,73 @@ def extract_location_parts(fact_value: Mapping[str, Any]) -> tuple[str | None, s
     return city, state
 
 
+def _strip_org_suffix_tokens(tokens: list[str]) -> list[str]:
+    stripped_tokens = list(tokens)
+    if len(stripped_tokens) >= 3 and stripped_tokens[-1] == "sg" and stripped_tokens[-2] in _CORPORATE_SUFFIXES:
+        stripped_tokens.pop()
+    has_corp_suffix = False
+    while len(stripped_tokens) > 1 and stripped_tokens[-1] in _CORPORATE_SUFFIXES:
+        stripped_tokens.pop()
+        has_corp_suffix = True
+    if has_corp_suffix and len(stripped_tokens) > 2 and stripped_tokens[-1] in _CLINICAL_DEGREE_ORG_SUFFIXES:
+        stripped_tokens.pop()
+    if (
+        len(stripped_tokens) > 2
+        and stripped_tokens[-1] == "pcp"
+        and stripped_tokens[-2] in _PCP_SUFFIX_PRECEDING_TOKENS
+    ):
+        stripped_tokens.pop()
+    return stripped_tokens
+
+
+def _expand_single_facility_token(
+    token: str,
+    token_idx: int,
+    raw_tokens: list[str],
+    prev_token: str,
+) -> list[str]:
+    token_count = len(raw_tokens)
+    if token == "st" and token_idx < token_count - 1 and (token_idx == 0 or not raw_tokens[token_idx - 1].isdigit()):
+        return ["saint"]
+    if token == "ct" and token_idx == token_count - 1 and prev_token in _CT_CENTER_PRECEDING_TOKENS:
+        return ["center"]
+    if token_idx > 0 and token in _UNAMBIGUOUS_ORG_STATE_ABBREVS and token in _STATE_NAME_BY_LOWER_CODE:
+        return _STATE_NAME_BY_LOWER_CODE[token].split()
+    if token in _STATE_NAME_BY_LOWER_CODE and prev_token in _PREPOSITION_STATE_PREFIXES:
+        return _STATE_NAME_BY_LOWER_CODE[token].split()
+    return [_FACILITY_TOKEN_EXPANSIONS_BY_TOKEN.get(token, token)]
+
+
+def _expand_facility_tokens(raw_tokens: list[str]) -> list[str]:
+    expanded_tokens: list[str] = []
+    for token_idx, token in enumerate(raw_tokens):
+        prev_token = expanded_tokens[-1] if expanded_tokens else ""
+        expanded_tokens.extend(_expand_single_facility_token(token, token_idx, raw_tokens, prev_token))
+    return expanded_tokens
+
+
 def normalize_facility_name(raw_name: Any) -> str | None:
     """Normalize a hospital, clinic, or school name while preserving campus/population qualifiers."""
     cleaned = compact_text(raw_name)
     if not cleaned:
         return None
+    cleaned = _TRAILING_THE_RE.sub("", cleaned).strip()
     decomposed = unicodedata.normalize("NFKD", cleaned.casefold())
     without_marks = "".join(char for char in decomposed if not unicodedata.combining(char))
     without_possessive = _POSSESSIVE_RE.sub("", without_marks).replace("&", " and ")
     raw_tokens = _NON_ALNUM_RE.sub(" ", without_possessive).split()
     if not raw_tokens or " ".join(raw_tokens) in _PLACEHOLDER_TEXTS:
         return None
+    raw_tokens[0] = _LEADING_BILLING_DIGITS_RE.sub("", raw_tokens[0]) or raw_tokens[0]
     if len(raw_tokens) > 1 and raw_tokens[0] == "the":
         raw_tokens = raw_tokens[1:]
-    while len(raw_tokens) > 1 and raw_tokens[-1] in _CORPORATE_SUFFIXES:
-        raw_tokens.pop()
-    expanded_tokens: list[str] = []
-    token_count = len(raw_tokens)
-    for token_idx, token in enumerate(raw_tokens):
-        if (
-            token == "st"
-            and token_idx < token_count - 1
-            and (token_idx == 0 or not raw_tokens[token_idx - 1].isdigit())
-        ):
-            expanded_tokens.append("saint")
-        else:
-            expanded_tokens.append(_FACILITY_TOKEN_EXPANSIONS_BY_TOKEN.get(token, token))
+    stripped_tokens = _strip_org_suffix_tokens(raw_tokens)
+    expanded_tokens = _expand_facility_tokens(stripped_tokens)
+    expanded_tokens = _strip_org_suffix_tokens(expanded_tokens)
+    if len(expanded_tokens) > 2:
+        non_and_tokens = [tok for tok in expanded_tokens if tok != "and"]
+        if len(non_and_tokens) >= 2:
+            expanded_tokens = non_and_tokens
     normalized = " ".join(expanded_tokens).strip()
     return None if normalized in _PLACEHOLDER_TEXTS else normalized
 
@@ -468,6 +723,9 @@ def _apply_support_counts(
     endpoint_by_source_id: Mapping[str, str],
 ) -> None:
     assertions = merged_fact.get("assertions") or []
+    if len(facts) <= 1:
+        merged_fact.setdefault("assertion_count", max(len(record_ids), len(assertions), 1))
+        return
     fhir_facts = [fact for fact in facts if "provider_directory_fhir" in _string_set(fact.get("source_kinds"))]
     if not fhir_facts:
         merged_fact["assertion_count"] = max(
@@ -557,12 +815,21 @@ def _exact_groups(facts: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return list(groups_by_key.values())
 
 
-def _closed_clique_groups(
-    facts: list[dict[str, Any]],
+def _is_bridge_node(node_idx: int, candidates_by_index: Mapping[int, set[int]]) -> bool:
+    neighbors = sorted(candidates_by_index[node_idx])
+    for pos, left_neighbor in enumerate(neighbors):
+        for right_neighbor in neighbors[pos + 1 :]:
+            if right_neighbor not in candidates_by_index[left_neighbor]:
+                return True
+    return False
+
+
+def _build_compatibility_graph(
+    phase1_groups: list[list[dict[str, Any]]],
     is_compatible: Callable[[Mapping[str, Any], Mapping[str, Any]], bool],
-) -> list[list[dict[str, Any]]]:
-    """Phase 1 exact collapse, followed by Phase 2 closed-clique semantic merge."""
-    phase1_groups = _exact_groups(facts)
+    *,
+    allow_same_source_merge: bool,
+) -> tuple[dict[int, set[str]], dict[int, set[int]]]:
     group_count = len(phase1_groups)
     source_ids_by_index = {idx: non_fhir_source_ids(group) for idx, group in enumerate(phase1_groups)}
     candidates_by_index: dict[int, set[int]] = {idx: set() for idx in range(group_count)}
@@ -571,26 +838,120 @@ def _closed_clique_groups(
         left_fact = phase1_groups[left_idx][0]
         for right_idx in range(left_idx + 1, group_count):
             right_ids = source_ids_by_index[right_idx]
-            if left_ids and right_ids and (left_ids & right_ids):
+            if not allow_same_source_merge and left_ids and right_ids and (left_ids & right_ids):
                 continue
             if is_compatible(left_fact, phase1_groups[right_idx][0]):
                 candidates_by_index[left_idx].add(right_idx)
                 candidates_by_index[right_idx].add(left_idx)
+    return source_ids_by_index, candidates_by_index
+
+
+def _cluster_anchored_groups(
+    group_count: int,
+    bridge_indices: set[int],
+    candidates_by_index: Mapping[int, set[int]],
+) -> list[set[int]]:
+    anchored_candidates_by_index = {
+        idx: candidates_by_index[idx] - bridge_indices for idx in range(group_count) if idx not in bridge_indices
+    }
     consumed_indices: set[int] = set()
-    merged_groups: list[list[dict[str, Any]]] = []
-    for group_idx, phase1_group in enumerate(phase1_groups):
-        if group_idx in consumed_indices:
+    clusters: list[set[int]] = []
+    for group_idx in range(group_count):
+        if group_idx in bridge_indices or group_idx in consumed_indices:
             continue
-        member_indices = {group_idx, *candidates_by_index[group_idx]}
-        if all(candidates_by_index[member] == member_indices - {member} for member in member_indices):
+        member_indices = {group_idx, *anchored_candidates_by_index[group_idx]}
+        if all(anchored_candidates_by_index[member] == member_indices - {member} for member in member_indices):
             consumed_indices.update(member_indices)
-            merged_groups.append(
-                [member_fact for member in sorted(member_indices) for member_fact in phase1_groups[member]]
-            )
+            clusters.append(member_indices)
         else:
-            merged_groups.append(phase1_group)
-        consumed_indices.add(group_idx)
-    return merged_groups
+            clusters.append({group_idx})
+            consumed_indices.add(group_idx)
+    return clusters
+
+
+def _absorb_and_cluster_bridges(
+    stage1_clusters: list[set[int]],
+    bridge_indices: set[int],
+    candidates_by_index: Mapping[int, set[int]],
+    source_ids_by_index: Mapping[int, set[str]],
+    *,
+    allow_same_source_merge: bool,
+) -> None:
+    unabsorbed_bridges: set[int] = set()
+    for bridge_idx in sorted(bridge_indices):
+        bridge_sources = source_ids_by_index[bridge_idx]
+        matching_clusters = [
+            cluster
+            for cluster in stage1_clusters
+            if all(member in candidates_by_index[bridge_idx] for member in cluster)
+            and (allow_same_source_merge or not any(bridge_sources & source_ids_by_index[member] for member in cluster))
+        ]
+        if len(matching_clusters) == 1:
+            matching_clusters[0].add(bridge_idx)
+        else:
+            unabsorbed_bridges.add(bridge_idx)
+
+    consumed_bridge_indices: set[int] = set()
+    for bridge_idx in sorted(unabsorbed_bridges):
+        if bridge_idx in consumed_bridge_indices:
+            continue
+        bridge_neighbors = candidates_by_index[bridge_idx] & unabsorbed_bridges
+        member_indices = {bridge_idx, *bridge_neighbors}
+        is_bridge_clique = all(
+            (candidates_by_index[member] & unabsorbed_bridges) == member_indices - {member} for member in member_indices
+        )
+        if is_bridge_clique:
+            consumed_bridge_indices.update(member_indices)
+            stage1_clusters.append(member_indices)
+        else:
+            consumed_bridge_indices.add(bridge_idx)
+            stage1_clusters.append({bridge_idx})
+
+
+def _closed_clique_groups(
+    facts: list[dict[str, Any]],
+    is_compatible: Callable[[Mapping[str, Any], Mapping[str, Any]], bool],
+    *,
+    allow_same_source_merge: bool = False,
+) -> list[list[dict[str, Any]]]:
+    """Two-stage anchored closed-clique merge with unambiguous wildcard absorption."""
+    phase1_groups = _exact_groups(facts)
+    source_ids_by_index, candidates_by_index = _build_compatibility_graph(
+        phase1_groups,
+        is_compatible,
+        allow_same_source_merge=allow_same_source_merge,
+    )
+    group_count = len(phase1_groups)
+    bridge_indices = {idx for idx in range(group_count) if _is_bridge_node(idx, candidates_by_index)}
+    stage1_clusters = _cluster_anchored_groups(group_count, bridge_indices, candidates_by_index)
+    _absorb_and_cluster_bridges(
+        stage1_clusters,
+        bridge_indices,
+        candidates_by_index,
+        source_ids_by_index,
+        allow_same_source_merge=allow_same_source_merge,
+    )
+    return [
+        [member_fact for member in sorted(cluster) for member_fact in phase1_groups[member]]
+        for cluster in sorted(stage1_clusters, key=lambda cluster: min(cluster))
+    ]
+
+
+def _partition_groups(
+    facts: list[dict[str, Any]],
+    partition_key: Callable[[Mapping[str, Any]], Any],
+) -> list[list[dict[str, Any]]]:
+    """Deterministic O(N) partition-by-key grouping for single-entity categories."""
+    groups_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    unkeyed_groups: list[list[dict[str, Any]]] = []
+    for fact in facts:
+        raw_key = partition_key(fact)
+        if raw_key is None:
+            unkeyed_groups.append([fact])
+            continue
+        bucket_key = (visibility_key(fact), raw_key)
+        groups_by_key.setdefault(bucket_key, []).append(fact)
+    return [*groups_by_key.values(), *unkeyed_groups]
 
 
 def _merge_exact_only(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -662,6 +1023,26 @@ def _build_merged_fact(
     return merged_fact
 
 
+def absorb_subsumed_facts(
+    target_fact: dict[str, Any],
+    subsumed_facts: list[dict[str, Any]],
+    *,
+    fhir_source_rows: Iterable[Mapping[str, Any]] = (),
+) -> None:
+    """Attach provenance and raw assertions from subsumed facts onto an already-kept target fact."""
+    if not subsumed_facts:
+        return
+    endpoint_by_source_id = _endpoint_by_source_id(fhir_source_rows)
+    combined_facts = [target_fact, *subsumed_facts]
+    source_kinds, source_ids, record_ids = _provenance_sets(combined_facts)
+    provenance_facts: list[Mapping[str, Any]] = list(combined_facts)
+    _apply_provenance(target_fact, provenance_facts, source_kinds, source_ids, record_ids)
+    if target_fact.get("assertions"):
+        target_fact["assertions"].sort(key=lambda assertion: json.dumps(assertion, sort_keys=True, default=str))
+    _apply_support_counts(target_fact, combined_facts, record_ids, endpoint_by_source_id)
+    target_fact["quality_flags"] = sorted({flag for fact in combined_facts for flag in fact.get("quality_flags", [])})
+
+
 def canonicalize_semantic_category(
     category_group: MutableMapping[str, Any],
     policy: CanonicalPolicy,
@@ -684,7 +1065,14 @@ def canonicalize_semantic_category(
         else:
             other_facts.append(copy.deepcopy(dict(raw_fact)))
     endpoint_by_id = _endpoint_by_source_id(fhir_source_rows)
-    merged_groups = _closed_clique_groups(eligible_facts, policy.is_compatible)
+    if policy.partition_key is not None:
+        merged_groups = _partition_groups(eligible_facts, policy.partition_key)
+    else:
+        merged_groups = _closed_clique_groups(
+            eligible_facts,
+            policy.is_compatible,
+            allow_same_source_merge=policy.allow_same_source_merge,
+        )
     counts_by_core = Counter(
         (visibility_key(group_facts[0]), policy.core_identity(group_facts[0])) for group_facts in merged_groups
     )
