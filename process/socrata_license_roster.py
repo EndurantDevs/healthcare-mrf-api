@@ -32,9 +32,15 @@ _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HealthPortaPublicProfileImpo
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429})
 _PAGE_FETCH_MAX_ATTEMPTS = 3
 _GENERATIONAL_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
+_FIRST_NAME_GENERATIONAL_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _ALLOWED_SUFFIXES = frozenset({"", "md", "do", "phd", "mph", "pa", "pac", "np"} | _GENERATIONAL_SUFFIXES)
+_AMBIGUOUS_DEGREE_TOKENS = frozenset({"do", "ms", "pa", "np"})
+_UNAMBIGUOUS_DEGREE_TOKENS = frozenset({"md", "mbbs", "mbbch", "phd", "mph", "mba", "pac"})
 _STATE_CODE_RE = re.compile(r"[A-Z]{2}")
 _SCHEMA_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_HTML_DOCUMENT_PREFIXES = (b"<!doctype", b"<html", b"<head", b"<body")
+_NAME_COMMA_TOKEN_RE = re.compile(r"(,)|([^\s,]+)")
+_STREAM_CHUNK_BYTES = 65_536
 
 MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 MAX_REGISTRY_ROWS = 1_500_000
@@ -110,12 +116,42 @@ def socrata_page_url(config: SocrataRosterConfig, *, offset: int) -> str:
     return f"{config.dataset_url}?{urlencode(params_by_name)}"
 
 
-async def _fetch_page_bytes(session: aiohttp.ClientSession, url: str, error_prefix: str) -> bytes:
+async def read_bounded_response_bytes(response: Any, *, max_bytes: int, error_prefix: str) -> bytes:
+    """Stream HTTP response chunks while enforcing max_bytes before buffering."""
+    if max_bytes <= 0:
+        raise RuntimeError(f"{error_prefix}_size_invalid")
+    content = getattr(response, "content", None)
+    if content is not None and hasattr(content, "iter_chunked"):
+        buffer = bytearray()
+        async for chunk in content.iter_chunked(_STREAM_CHUNK_BYTES):
+            buffer.extend(chunk)
+            if len(buffer) > max_bytes:
+                raise RuntimeError(f"{error_prefix}_size_invalid")
+        return bytes(buffer)
+    raw_bytes = await response.read()
+    if len(raw_bytes) > max_bytes:
+        raise RuntimeError(f"{error_prefix}_size_invalid")
+    return raw_bytes
+
+
+def is_html_document_bytes(raw_bytes: bytes) -> bool:
+    """Return true when response bytes contain an HTML prologue after optional BOM or comments."""
+    trimmed = raw_bytes.removeprefix(b"\xef\xbb\xbf").lstrip()[:512].lower()
+    return trimmed.startswith(_HTML_DOCUMENT_PREFIXES) or b"<html" in trimmed or b"<!doctype" in trimmed
+
+
+async def _fetch_page_bytes(
+    session: aiohttp.ClientSession,
+    url: str,
+    error_prefix: str,
+    *,
+    max_bytes: int = MAX_SNAPSHOT_BYTES,
+) -> bytes:
     for attempt in range(1, _PAGE_FETCH_MAX_ATTEMPTS + 1):
         try:
             async with session.get(url) as response:
                 if response.status == 200:
-                    return await response.read()
+                    return await read_bounded_response_bytes(response, max_bytes=max_bytes, error_prefix=error_prefix)
                 if _is_transient_http_status(response.status):
                     raise _TransientSocrataFetchError(f"{error_prefix}_http_{response.status}")
                 raise RuntimeError(f"{error_prefix}_http_failure:{response.status}")
@@ -135,6 +171,8 @@ def _decode_csv_page(
 ) -> tuple[list[dict[str, str]], tuple[str, ...]]:
     if not raw_bytes:
         raise RuntimeError(f"{error_prefix}_csv_header_missing")
+    if is_html_document_bytes(raw_bytes):
+        raise ValueError(f"{error_prefix}_unrecognized_document")
     reader = csv.DictReader(io.StringIO(raw_bytes.decode("utf-8-sig")))
     if not reader.fieldnames:
         raise RuntimeError(f"{error_prefix}_csv_header_missing")
@@ -144,6 +182,32 @@ def _decode_csv_page(
     if expected_fieldnames is not None and fieldnames != expected_fieldnames:
         raise RuntimeError(f"{error_prefix}_csv_header_invalid")
     return [dict(csv_row) for csv_row in reader], fieldnames
+
+
+def _persist_socrata_roster_meta(
+    directory: Path,
+    config: SocrataRosterConfig,
+    *,
+    run_id: str,
+    artifact_id: str,
+    page_hashes: list[str],
+    row_count: int,
+    total_bytes: int,
+) -> dict[str, Any]:
+    evidence_by_field = {
+        "run_id": run_id,
+        "artifact_id": artifact_id,
+        "source_url": socrata_page_url(config, offset=0),
+        "downloaded_at": datetime.now(timezone.utc).isoformat(),
+        "content_sha256": hashlib.sha256(encoded_json(page_hashes)).hexdigest(),
+        "page_count": len(page_hashes),
+        "page_hashes": page_hashes,
+    }
+    write_new_json(
+        directory / "roster_meta.json",
+        {"evidence": evidence_by_field, "input_row_count": row_count, "total_bytes": total_bytes},
+    )
+    return evidence_by_field
 
 
 async def acquire_socrata_csv_pages(
@@ -168,7 +232,12 @@ async def acquire_socrata_csv_pages(
             if checkpoint is not None:
                 await checkpoint()
             url = socrata_page_url(config, offset=offset)
-            raw_bytes = await _fetch_page_bytes(session, url, config.error_prefix)
+            raw_bytes = await _fetch_page_bytes(
+                session,
+                url,
+                config.error_prefix,
+                max_bytes=config.max_total_bytes - total_bytes,
+            )
             total_bytes += len(raw_bytes)
             if total_bytes > config.max_total_bytes:
                 raise RuntimeError(f"{config.error_prefix}_size_invalid")
@@ -191,19 +260,14 @@ async def acquire_socrata_csv_pages(
             page_index += 1
     if not all_rows:
         raise RuntimeError(f"{config.error_prefix}_empty_roster")
-    downloaded_at = datetime.now(timezone.utc).isoformat()
-    evidence_by_field = {
-        "run_id": run_id,
-        "artifact_id": artifact_id,
-        "source_url": socrata_page_url(config, offset=0),
-        "downloaded_at": downloaded_at,
-        "content_sha256": hashlib.sha256(encoded_json(page_hashes)).hexdigest(),
-        "page_count": len(page_hashes),
-        "page_hashes": page_hashes,
-    }
-    write_new_json(
-        directory / "roster_meta.json",
-        {"evidence": evidence_by_field, "input_row_count": len(all_rows), "total_bytes": total_bytes},
+    evidence_by_field = _persist_socrata_roster_meta(
+        directory,
+        config,
+        run_id=run_id,
+        artifact_id=artifact_id,
+        page_hashes=page_hashes,
+        row_count=len(all_rows),
+        total_bytes=total_bytes,
     )
     return all_rows, evidence_by_field
 
@@ -352,6 +416,56 @@ _MDY_DATE_RE = re.compile(r"([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})")
 def clean_roster_text(raw_value: Any) -> str:
     """Collapse internal whitespace and coerce missing values to an empty string."""
     return " ".join(str(raw_value or "").split())
+
+
+def _tokenize_with_commas(raw_text: str) -> list[tuple[str, bool]]:
+    tokens: list[tuple[str, bool]] = []
+    has_preceding_comma = False
+    for matched in _NAME_COMMA_TOKEN_RE.finditer(raw_text):
+        if matched.group(1):
+            has_preceding_comma = True
+            continue
+        token = matched.group(2)
+        if token.strip(".,"):
+            tokens.append((token, has_preceding_comma))
+            has_preceding_comma = False
+    return tokens
+
+
+def _is_strippable_degree(raw_token: str, *, has_preceding_comma: bool) -> bool:
+    canonical = raw_token.replace(".", "").casefold()
+    if canonical in _UNAMBIGUOUS_DEGREE_TOKENS:
+        return True
+    if canonical in _AMBIGUOUS_DEGREE_TOKENS:
+        return has_preceding_comma or "." in raw_token
+    return False
+
+
+def split_name_and_suffix(
+    raw_text: Any,
+    *,
+    existing_suffix: str = "",
+    is_first_name: bool = False,
+) -> tuple[str, str]:
+    """Strip trailing degree and generational suffixes without mangling initials or compound surnames."""
+    tokens = _tokenize_with_commas(clean_roster_text(raw_text))
+    allowed_generational = _FIRST_NAME_GENERATIONAL_SUFFIXES if is_first_name else _GENERATIONAL_SUFFIXES
+    normalized_suffix = clean_roster_text(existing_suffix).strip(".,").upper()
+    if normalized_suffix.casefold() not in _GENERATIONAL_SUFFIXES:
+        normalized_suffix = ""
+    while len(tokens) > 1:
+        raw_token, has_preceding_comma = tokens[-1]
+        if not is_first_name and _is_strippable_degree(raw_token, has_preceding_comma=has_preceding_comma):
+            tokens.pop()
+            continue
+        canonical = raw_token.strip(".,").casefold()
+        if canonical in allowed_generational:
+            popped = tokens.pop()[0].strip(".,").upper()
+            if not normalized_suffix:
+                normalized_suffix = popped
+            continue
+        break
+    return " ".join(raw_token.strip(".,") for raw_token, _ in tokens), normalized_suffix
 
 
 def parse_iso_or_mdy_date(raw_value: Any) -> str | None:

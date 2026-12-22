@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -80,6 +80,7 @@ class SocrataRunnerConfig:
     parse_roster_fn: Callable[..., list[dict[str, Any]]]
     build_binding_context_fn: Callable[[dict[str, Any], list[dict[str, Any]]], Any]
     bind_provider_fn: Callable[..., tuple[dict[str, Any], list[dict[str, Any]]]]
+    acquire_rows_fn: Callable[..., Awaitable[tuple[list[dict[str, str]], dict[str, Any]]]] | None = None
     persist_batch_size: int = _PERSIST_BATCH_SIZE
 
 
@@ -213,7 +214,8 @@ async def _prepare_run(
     async def _checkpoint() -> None:
         await raise_if_cancelled(ctx, task)
 
-    raw_rows, roster_evidence = await acquire_socrata_csv_pages(
+    acquire_fn = config.acquire_rows_fn or acquire_socrata_csv_pages
+    raw_rows, roster_evidence = await acquire_fn(
         directory,
         config.socrata_config,
         run_id=run_id,

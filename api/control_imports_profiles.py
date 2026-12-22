@@ -22,6 +22,8 @@ PROFILE_SOURCES: dict[str, dict[str, str]] = {
     "virginia-bom-profile": {"source_key": "virginia-bom", "display_name": "Virginia Board of Medicine"},
     "new-jersey-njhcp-profile": {"source_key": "new-jersey-njhcp", "display_name": "New Jersey NJHCP"},
     "maryland-mbp-profile": {"source_key": "maryland-mbp", "display_name": "Maryland Board of Physicians"},
+    "alabama-albme-profile": {"source_key": "alabama-albme", "display_name": "Alabama ALBME"},
+    "delaware-dpr-profile": {"source_key": "delaware-dpr", "display_name": "Delaware DPR"},
 }
 
 STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
@@ -123,6 +125,20 @@ STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "target_module": "process.maryland_profile",
         "target_function": "import_profiles",
     },
+    "alabama-albme-profile": {
+        "queue": "arq:AlabamaALBMEProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.alabama_profile",
+        "target_function": "import_profiles",
+    },
+    "delaware-dpr-profile": {
+        "queue": "arq:DelawareDPRProfile",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.delaware_profile",
+        "target_function": "import_profiles",
+    },
 }
 
 STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
@@ -140,6 +156,8 @@ STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
         "virginia-bom-profile",
         "new-jersey-njhcp-profile",
         "maryland-mbp-profile",
+        "alabama-albme-profile",
+        "delaware-dpr-profile",
     }
 )
 

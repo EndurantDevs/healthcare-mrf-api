@@ -71,6 +71,8 @@ def seed_fact_descriptor(importer):
         "virginia-bom",
         "new-jersey-njhcp",
         "maryland-mbp",
+        "alabama-albme",
+        "delaware-dpr",
     }:
         return ("licenses", "state_licensure_record", "Synthetic license")
     return ("education", "education_history", "Synthetic school")
@@ -235,6 +237,8 @@ _RETAINED_CATEGORIES_BY_JURISDICTION = {
         "privileges",
         "regulatory_actions",
     ],
+    "AL": ["licenses", "education", "specialties", "regulatory_actions"],
+    "DE": ["licenses", "locations", "regulatory_actions"],
 }
 _RETAINED_AGENCY_BY_JURISDICTION = {
     "MA": "Massachusetts Board of Registration in Medicine",
@@ -250,6 +254,8 @@ _RETAINED_AGENCY_BY_JURISDICTION = {
     "VA": "Virginia Board of Medicine",
     "NJ": "New Jersey Division of Consumer Affairs",
     "MD": "Maryland Board of Physicians",
+    "AL": "Alabama Board of Medical Examiners and Medical Licensure Commission",
+    "DE": "Delaware Division of Professional Regulation",
 }
 _RETAINED_COVERAGE_BY_JURISDICTION = {
     "TN": "regular_md_do_all_ranks_statuses_locations",
@@ -263,6 +269,8 @@ _RETAINED_COVERAGE_BY_JURISDICTION = {
     "VA": "nppes_va_md_do_physician_profiles",
     "NJ": "nppes_nj_md_do_physician_profiles",
     "MD": "nppes_md_md_do_physician_profiles",
+    "AL": "active_alabama_md_do_and_limited_physician_licenses",
+    "DE": "active_delaware_physicians_and_acgme_training_licenses",
 }
 
 
