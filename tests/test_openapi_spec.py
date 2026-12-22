@@ -542,6 +542,10 @@ def test_npi_profile_contract_is_typed_and_address_refresh_is_boolean():
         "type": "boolean",
         "default": False,
     }
+    assert parameters_by_name["include_profile"]["schema"] == {
+        "type": "boolean",
+        "default": False,
+    }
     assert schemas["ProviderDirectoryProfile"]["additionalProperties"] is False
     assert schemas["ProviderDirectoryProfileFact"]["additionalProperties"] is False
     assert schemas["ProviderDirectoryProfileFactEvidence"]["additionalProperties"] is False

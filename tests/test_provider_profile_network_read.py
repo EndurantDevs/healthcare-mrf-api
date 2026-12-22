@@ -251,7 +251,9 @@ async def test_scoped_embedded_profile_failure_is_terminal(monkeypatch, failure)
     unscoped = AsyncMock()
     monkeypatch.setattr(profile_reader, "read_address_scoped_directory_profile", scoped)
     monkeypatch.setattr(provider, "_fetch_provider_directory_profile_map", unscoped)
-    request = SimpleNamespace(args={"sync_geocode": "false", "lookup_stored_geocode": "false"})
+    request = SimpleNamespace(
+        args={"include_profile": "true", "sync_geocode": "false", "lookup_stored_geocode": "false"}
+    )
     with network_address_read_scope(address_manifest(), (42,)):
         with pytest.raises(ServiceUnavailable):
             await provider.get_npi(request, "1000000491")

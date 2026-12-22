@@ -10,9 +10,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tests.provider_profile_snapshot_test_support import stub_provider_profile_snapshot as stub_provider_profile_snapshot
-
 from api.endpoint import npi as npi_module
+from tests.provider_profile_snapshot_test_support import (
+    stub_provider_profile_snapshot as stub_provider_profile_snapshot,
+)
 
 
 class _Result:
@@ -39,9 +40,7 @@ def _build_profile_dict() -> dict:
                         "value": {
                             "years": 25,
                             "estimated": True,
-                            "basis": (
-                                "FHIR Practitioner.qualification.period.start"
-                            ),
+                            "basis": ("FHIR Practitioner.qualification.period.start"),
                         }
                     }
                 ]
@@ -56,9 +55,7 @@ def _build_evidence_dict(source_id: str) -> dict:
         "schema_version": 1,
         "facts": {
             "age": {"items": [{"evidence": [{"source_id": source_id}]}]},
-            "years_of_practice": {
-                "items": [{"evidence": [{"source_id": source_id}]}]
-            },
+            "years_of_practice": {"items": [{"evidence": [{"source_id": source_id}]}]},
         },
     }
 
@@ -142,9 +139,7 @@ async def test_profile_fetch_is_safe_before_first_artifact_publication(
         set(),
     )
 
-    assert await npi_module._fetch_provider_directory_profile_map(
-        [1588616783]
-    ) == {}
+    assert await npi_module._fetch_provider_directory_profile_map([1588616783]) == {}
     assert execute.await_count == 1
     assert "to_regclass" in str(execute.await_args.args[0])
 
@@ -166,9 +161,7 @@ async def test_profile_fetch_fails_closed_without_serving_generation(
         set(),
     )
 
-    assert await npi_module._fetch_provider_directory_profile_map(
-        [1588616783]
-    ) == {}
+    assert await npi_module._fetch_provider_directory_profile_map([1588616783]) == {}
     assert execute.await_count == 2
 
 
@@ -182,9 +175,7 @@ def test_profile_publication_timestamp_normalizes_aware_datetime_to_utc():
         tzinfo=timezone(timedelta(hours=2)),
     )
 
-    assert npi_module._serialize_utc_rfc3339_datetime(published_at) == (
-        "2026-07-13T20:00:00Z"
-    )
+    assert npi_module._serialize_utc_rfc3339_datetime(published_at) == ("2026-07-13T20:00:00Z")
 
 
 @pytest.mark.asyncio
@@ -212,9 +203,7 @@ def test_npi_cache_key_tracks_profile_generation_and_visibility():
 
     def cache_key(**overrides):
         return npi_module._npi_detail_cache_key(
-            npi_module._NpiDetailCacheIdentity(
-                **(common_options_by_name | overrides)
-            )
+            npi_module._NpiDetailCacheIdentity(**(common_options_by_name | overrides))
         )
 
     first_generation = cache_key(
@@ -242,16 +231,12 @@ def test_npi_cache_key_tracks_profile_generation_and_visibility():
     fallback_generation = cache_key(
         include_profile=True,
         profile_generation="generation_1",
-        profile_serving_identity=(
-            "fallback:generation_1:2026-07-13T20:00:00Z:101"
-        ),
+        profile_serving_identity=("fallback:generation_1:2026-07-13T20:00:00Z:101"),
     )
     adopted_generation = cache_key(
         include_profile=True,
         profile_generation="generation_1",
-        profile_serving_identity=(
-            "singleton:generation_1:2026-07-30T15:00:00Z:6:101:102"
-        ),
+        profile_serving_identity=("singleton:generation_1:2026-07-30T15:00:00Z:6:101:102"),
     )
 
     assert first_generation != second_generation
@@ -263,12 +248,11 @@ def test_npi_cache_key_tracks_profile_generation_and_visibility():
 @pytest.mark.asyncio
 async def test_npi_detail_exposes_profile_and_evidence(monkeypatch):
     """Expose compact profile facts and opt-in evidence through NPI detail."""
-    profile_payload_by_kind = _build_profile_payload_by_kind(
-        "pdfhir_source_a"
-    )
+    profile_payload_by_kind = _build_profile_payload_by_kind("pdfhir_source_a")
     _patch_npi_detail_dependencies(monkeypatch, profile_payload_by_kind)
     request = types.SimpleNamespace(
         args={
+            "include_profile": "1",
             "include_evidence": "1",
             "sync_geocode": "0",
             "lookup_stored_geocode": "0",
@@ -279,20 +263,21 @@ async def test_npi_detail_exposes_profile_and_evidence(monkeypatch):
     response = await npi_module.get_npi(request, "1588616783")
     response_payload = json.loads(response.body)
 
-    assert response_payload["provider_directory_profile"]["facts"][
-        "years_of_practice"
-    ]["items"][0]["value"]["years"] == 25
-    assert response_payload["provider_directory_profile_evidence"]["facts"][
-        "years_of_practice"
-    ]["items"][0]["evidence"][0]["source_id"] == "pdfhir_source_a"
+    assert (
+        response_payload["provider_directory_profile"]["facts"]["years_of_practice"]["items"][0]["value"]["years"] == 25
+    )
+    assert (
+        response_payload["provider_directory_profile_evidence"]["facts"]["years_of_practice"]["items"][0]["evidence"][
+            0
+        ]["source_id"]
+        == "pdfhir_source_a"
+    )
 
 
 @pytest.mark.asyncio
 async def test_npi_detail_returns_profile_only_provider(monkeypatch):
     provider_npi = 1000000491
-    profile_payload_by_kind = _build_profile_payload_by_kind(
-        "pdfhir_source_a"
-    )
+    profile_payload_by_kind = _build_profile_payload_by_kind("pdfhir_source_a")
     _patch_npi_detail_dependencies(
         monkeypatch,
         profile_payload_by_kind,
@@ -301,6 +286,7 @@ async def test_npi_detail_returns_profile_only_provider(monkeypatch):
     npi_module._build_npi_details.return_value = {}
     request = types.SimpleNamespace(
         args={
+            "include_profile": "1",
             "include_evidence": "1",
             "sync_geocode": "0",
             "lookup_stored_geocode": "0",
@@ -314,9 +300,7 @@ async def test_npi_detail_returns_profile_only_provider(monkeypatch):
     assert response_payload == {
         "npi": provider_npi,
         "provider_directory_profile": profile_payload_by_kind["profile"],
-        "provider_directory_profile_evidence": profile_payload_by_kind[
-            "evidence"
-        ],
+        "provider_directory_profile_evidence": profile_payload_by_kind["evidence"],
         "address_list": [],
         "address_pagination": {
             "limit": npi_module.NPI_DETAIL_ADDRESS_DEFAULT_LIMIT,
@@ -353,12 +337,10 @@ async def test_npi_detail_without_base_or_profile_stays_not_found(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_npi_detail_with_base_provider_keeps_normal_response(monkeypatch):
-    profile_payload_by_kind = _build_profile_payload_by_kind(
-        "pdfhir_source_a"
-    )
+    profile_payload_by_kind = _build_profile_payload_by_kind("pdfhir_source_a")
     _patch_npi_detail_dependencies(monkeypatch, profile_payload_by_kind)
     request = types.SimpleNamespace(
-        args={"sync_geocode": "0", "lookup_stored_geocode": "0"},
+        args={"include_profile": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
 
@@ -369,13 +351,38 @@ async def test_npi_detail_with_base_provider_keeps_normal_response(monkeypatch):
     assert response_payload["taxonomy_list"] == []
     assert response_payload["address_list"] == []
     assert response_payload["provider_enrichment"]["summary"] is None
-    assert response_payload["provider_directory_profile"] == (
-        profile_payload_by_kind["profile"]
+    assert response_payload["provider_directory_profile"] == (profile_payload_by_kind["profile"])
+
+
+@pytest.mark.asyncio
+async def test_npi_detail_omits_legacy_defaults(monkeypatch):
+    """Default NPI detail skips embedded profile reads and hides plans_network_array."""
+    profile_payload_by_kind = _build_profile_payload_by_kind("pdfhir_source_a")
+    _patch_npi_detail_dependencies(monkeypatch, profile_payload_by_kind)
+    npi_module._build_npi_details.return_value["address_list"] = [
+        {"checksum": 1, "first_line": "100 Main St", "plans_network_array": [-17, 42]}
+    ]
+    detail_request = types.SimpleNamespace(
+        args={"include_evidence": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
+        app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
+    response = await npi_module.get_npi(detail_request, "1588616783")
+    detail_body = json.loads(response.body)
+
+    npi_module._fetch_provider_directory_profile_map.assert_not_awaited()
+    assert "provider_directory_profile" not in detail_body
+    assert "provider_directory_profile_evidence" not in detail_body
+    assert "plans_network_array" not in detail_body["address_list"][0]
+
+    npi_module._build_npi_details.return_value = {}
+    with pytest.raises(npi_module.sanic.exceptions.NotFound):
+        await npi_module.get_npi(detail_request, "1588616783")
+    npi_module._fetch_provider_directory_profile_map.assert_not_awaited()
 
 
 def _query_failure_loader(query_label, query_result, read_session, events, failures):
     """Record bound reads and raise selected synthetic query failures."""
+
     async def read(*_args, session=None, **_kwargs):
         assert session is read_session
         events.append(query_label)
@@ -414,17 +421,20 @@ def _install_bound_read_snapshot(monkeypatch, events):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("other_names_unavailable", [False, True])
 async def test_npi_detail_optional_query_failures_release_savepoints(
-    monkeypatch, other_names_unavailable,
+    monkeypatch,
+    other_names_unavailable,
 ):
     """Serve base details after optional query rollback, retaining name fallback."""
     provider_npi = 1000000001
     _patch_npi_detail_dependencies(monkeypatch, None, provider_npi=provider_npi)
     events = []
     read_session = _install_bound_read_snapshot(monkeypatch, events)
-    names = [{
-        "other_provider_identifier": "Example Clinic",
-        "other_provider_identifier_type_code": "3",
-    }]
+    names = [
+        {
+            "other_provider_identifier": "Example Clinic",
+            "other_provider_identifier_type_code": "3",
+        }
+    ]
     failures = {"profile", "enrichment"}
     if other_names_unavailable:
         failures.add("names")
@@ -438,7 +448,7 @@ async def test_npi_detail_optional_query_failures_release_savepoints(
         query_loader = _query_failure_loader(query_label, query_result, read_session, events, failures)
         monkeypatch.setattr(npi_module, function_name, query_loader)
     request = types.SimpleNamespace(
-        args={"sync_geocode": "0", "lookup_stored_geocode": "0"},
+        args={"include_profile": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
 
@@ -450,11 +460,20 @@ async def test_npi_detail_optional_query_failures_release_savepoints(
     assert response_payload["other_name_list"] == ([] if other_names_unavailable else names)
     assert response_payload["do_business_as"] == ([] if other_names_unavailable else ["Example Clinic"])
     assert response_payload["provider_enrichment"]["summary"] is None
-    assert all(not enrollment_rows for enrollment_rows in response_payload["provider_enrichment"]["enrollments"].values())
-    assert events == ["profile", "rollback", "base", "names", *(
-        ["rollback", "names", "rollback"] if other_names_unavailable
-        else ["enrichment", "rollback", "names", "release"]
-    )]
+    assert all(
+        not enrollment_rows for enrollment_rows in response_payload["provider_enrichment"]["enrollments"].values()
+    )
+    assert events == [
+        "profile",
+        "rollback",
+        "base",
+        "names",
+        *(
+            ["rollback", "names", "rollback"]
+            if other_names_unavailable
+            else ["enrichment", "rollback", "names", "release"]
+        ),
+    ]
 
 
 @pytest.mark.asyncio
@@ -464,12 +483,11 @@ async def test_npi_detail_keeps_base_provider_when_optional_query_fails(monkeypa
     profile_payload = _build_profile_payload_by_kind("pdfhir_source_a")
     _patch_npi_detail_dependencies(monkeypatch, profile_payload, provider_npi=provider_npi)
     failed_function = (
-        "_fetch_provider_directory_profile_map" if failed_query == "profile"
-        else "_fetch_provider_enrichment_detail"
+        "_fetch_provider_directory_profile_map" if failed_query == "profile" else "_fetch_provider_enrichment_detail"
     )
     monkeypatch.setattr(npi_module, failed_function, AsyncMock(side_effect=RuntimeError("query unavailable")))
     request = types.SimpleNamespace(
-        args={"sync_geocode": "0", "lookup_stored_geocode": "0"},
+        args={"include_profile": "1", "sync_geocode": "0", "lookup_stored_geocode": "0"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
 
