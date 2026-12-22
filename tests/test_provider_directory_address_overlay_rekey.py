@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -607,15 +608,113 @@ def test_verify_sql_avoids_post_unnest_array_and_linear_sample_any():
     ):
         select_clause, from_clause = sql.split(" FROM ", 1)
         assert "member_record_ids" not in select_clause
-        assert "array_ndims(" not in select_clause
-        assert "array_lower(" not in select_clause
-        assert "cardinality(" not in select_clause
-        meta_pos = from_clause.index("has_members, card, shape_ok, first_member")
+        assert "array_ndims(" not in sql
+        assert "array_lower(" not in sql
+        dims_pos = from_clause.index("AS ad(dims)")
+        meta_pos = from_clause.index("has_members, card, shape_ok, bad_shape_first")
         unnest_pos = from_clause.index("WITH ORDINALITY AS u(m, next_m, ord)")
-        assert meta_pos < unnest_pos
+        assert dims_pos < meta_pos < unnest_pos
 
     rollback_cte = overlay_verify._rollback_sample_cte_sql(
         '"mrf"."pd_addr_overlay_rb_test"', rollback_has_existing_members=True
     )
     assert "rb_member.member_record_id IN (SELECT member_record_id FROM live_expanded)" in rollback_cte
     assert "rb_member.member_record_id = ANY(ARRAY(" not in rollback_cte
+
+
+@pytest.mark.asyncio
+async def test_rolling_helpers_and_pre_verified_scope_edge_cases(monkeypatch):
+    """Context masking, reloption/env boolean parsing, timestamp sorting, and explicit gather override work cleanly."""
+    from process import provider_directory_address_overlay_compact_rolling as compact_rolling
+
+    overlay_verify = overlay_rekey.overlay_verify
+    outer = overlay_verify.PreVerifiedPostSwapContext(verified_report={"verified": True})
+    with overlay_verify.pre_verified_post_swap_scope(outer):
+        assert overlay_verify._PRE_VERIFIED_POST_SWAP.get() is outer
+        with overlay_verify.pre_verified_post_swap_scope(None):
+            assert overlay_verify._PRE_VERIFIED_POST_SWAP.get() is None
+        assert overlay_verify._PRE_VERIFIED_POST_SWAP.get() is outer
+    assert overlay_verify._PRE_VERIFIED_POST_SWAP.get() is None
+
+    monkeypatch.delenv("TEST_ROLL_FLAG", raising=False)
+    assert compact_rolling._is_env_enabled("TEST_ROLL_FLAG", True) is True
+    monkeypatch.setenv("TEST_ROLL_FLAG", "maybe")
+    assert compact_rolling._is_env_enabled("TEST_ROLL_FLAG", True) is False
+    monkeypatch.setenv("TEST_ROLL_FLAG", "on")
+    assert compact_rolling._is_env_enabled("TEST_ROLL_FLAG", False) is True
+
+    ordered_ts = [
+        compact_rolling._sortable_timestamp("-infinity"),
+        compact_rolling._sortable_timestamp("2026-01-01T00:00:00"),
+        compact_rolling._sortable_timestamp("2026-06-01T00:00:00+00:00"),
+        compact_rolling._sortable_timestamp("infinity"),
+    ]
+    assert ordered_ts == sorted(ordered_ts)
+
+    observed_gathers: list[int | None] = []
+    monkeypatch.setattr(
+        overlay_verify,
+        "_resolve_parallel_verify_leaves",
+        AsyncMock(return_value=[("leaf_big", 80_000), ("leaf_small", 20_000)]),
+    )
+
+    async def _record_query(_leaf: str, gather: int | None) -> str:
+        observed_gathers.append(gather)
+        return "ok"
+
+    await overlay_verify._run_on_target_or_leaves(SimpleNamespace(), '"mrf"."ovl"', _record_query, gather_workers=1)
+    assert observed_gathers == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_rolling_reconciliation_bound_check_pg_bools_and_gather_env(monkeypatch):
+    """Catch-up reconciliation avoids double counting, bound regex rejects ranges, and env gather limit applies."""
+    from process import provider_directory_address_overlay_compact_rolling as compact_rolling
+
+    overlay_verify = overlay_rekey.overlay_verify
+    assert compact_rolling._is_bound_check_constraint_def(
+        "CHECK (((source_id IS NOT NULL) AND ((source_id)::text = 'src_a'::text)))", ("src_a",)
+    )
+    assert compact_rolling._is_bound_check_constraint_def(
+        "CHECK (((source_id IS NOT NULL) AND ((source_id)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))))",
+        ("a", "b"),
+    )
+    assert not compact_rolling._is_bound_check_constraint_def(
+        "CHECK (((source_id IS NOT NULL) AND ((source_id)::text >= 'src_a'::text)))", ("src_a",)
+    )
+
+    totals = compact_rolling._RollingCompactTotals(alias_generation=4)
+    old_base = _sample_baseline(row_count=10, collapsed_groups=2, expanded_member_count=12)
+    new_base = _sample_baseline(row_count=12, collapsed_groups=3, expanded_member_count=15)
+    compact_rolling._record_skipped_leaf(
+        totals, "leaf_old", old_base, {"table_bytes": 100, "indexes_bytes": 20, "total_bytes": 120}
+    )
+    compact_rolling._record_skipped_leaf(
+        totals, "leaf_new", new_base, {"table_bytes": 140, "indexes_bytes": 30, "total_bytes": 170}
+    )
+    metrics = compact_rolling._assemble_rolling_compact_metrics(
+        fhir,
+        '"mrf"."provider_directory_address_overlay"',
+        totals,
+        final_live_names={"leaf_new"},
+        orphan_cleanup={},
+        total_started=0.0,
+    )
+    assert (metrics["rows"], metrics["partition_count"], metrics["partial_observation"]) == (12, 1, False)
+    assert metrics["storage_bytes"]["compacted"]["total_bytes"] == 170
+
+    monkeypatch.setenv("HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS", "1")
+    executed_sqls: list[str] = []
+
+    @asynccontextmanager
+    async def _fake_tx():
+        yield
+
+    async def _fake_status(sql: str) -> None:
+        executed_sqls.append(sql)
+
+    fake_fhir = SimpleNamespace(
+        db=SimpleNamespace(transaction=_fake_tx, status=_fake_status, first=AsyncMock(return_value=(1,))),
+    )
+    await overlay_verify._run_parallel_first(fake_fhir, "SELECT 1;")
+    assert executed_sqls == ["SET LOCAL max_parallel_workers_per_gather = 1;"]

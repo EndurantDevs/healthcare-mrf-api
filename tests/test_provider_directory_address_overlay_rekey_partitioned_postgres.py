@@ -7,9 +7,11 @@ import asyncio
 import importlib
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import asyncpg
@@ -554,7 +556,7 @@ async def test_partitioned_compact_rollback_and_revision_refusal(patched_fhir, m
     monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", _bump_and_fail)
     with pytest.raises(RuntimeError, match="address_overlay_rollback_refused_revision_changed"):
         await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_prb_refuse")
-    assert int(await db.scalar(f"SELECT COUNT(*) FROM {parent_ref};")) == 6
+    assert int(await db.scalar(f"SELECT COUNT(*) FROM {parent_ref};")) == 7
     assert (
         int(
             await db.scalar(
@@ -737,10 +739,14 @@ def _assert_scalarized_verify_plan(label: str, plan_root: dict) -> None:
         assert "member_record_ids" not in str(agg.get("Filter") or ""), agg
 
     func_scans = [node for node in plan_nodes if node.get("Node Type") == "Function Scan"]
-    assert len(func_scans) == 2, f"{label} expected 2 unflattened Function Scan nodes: {func_scans}"
+    assert len(func_scans) == 3, f"{label} expected 3 unflattened Function Scan nodes: {func_scans}"
+    dims_scan = next((fn for fn in func_scans if fn.get("Alias") == "ad"), None)
     meta_scan = next((fn for fn in func_scans if fn.get("Alias") in {"rc", "am"}), None)
     expand_scan = next((fn for fn in func_scans if fn.get("Alias") == "u"), None)
-    assert meta_scan is not None and expand_scan is not None, func_scans
+    assert dims_scan is not None and meta_scan is not None and expand_scan is not None, func_scans
+    assert "array_dims(" in str(dims_scan.get("Function Call") or ""), dims_scan
+    assert "array_ndims(" not in str(plan_root) and "array_lower(" not in str(plan_root), plan_root
+    assert "member_record_ids" not in str(dims_scan.get("Filter") or ""), dims_scan
     assert "member_record_ids" not in str(meta_scan.get("Filter") or ""), meta_scan
     assert "member_record_ids" not in str(expand_scan.get("Filter") or ""), expand_scan
     assert any("shape_ok" in str(call) for call in (expand_scan.get("Function Call") or ())) or "shape_ok" in str(
@@ -946,3 +952,606 @@ async def test_expanded_verify_raw_counters_and_digest_mode_on_edge_arrays(patch
         baseline = await overlay_verify.capture_overlay_integrity_baseline(mod, table_ref, assume_singleton_first=False)
         assert baseline.digest_mode == expected_mode, f"{label} mode={baseline.digest_mode} expected={expected_mode}"
         assert baseline.is_structurally_valid is (label == "valid"), label
+
+
+def _seed_clean_leaf_entries() -> list[dict]:
+    return [
+        _make_row("src_clean", "Organization", "org_1", 2001, _ADDR_1),
+        _make_row(
+            "src_clean",
+            "PractitionerRole",
+            "role_a",
+            2002,
+            _ADDR_2,
+            overrides={
+                "source_record_id": "provider_directory_fhir:practitioner_role:src_clean:role_a:loc_1",
+                "member_record_ids": [
+                    "provider_directory_fhir:practitioner_role:src_clean:role_a:loc_1",
+                    "provider_directory_fhir:practitioner_role:src_clean:role_b:loc_1",
+                ],
+            },
+        ),
+    ]
+
+
+async def test_rolling_compact_skips_clean_leaf_rewrites_dirty_and_analyzes_once(patched_fhir):
+    """Rolling compact skips already-compact leaves, rewrites dirty ones, and runs parent ANALYZE once."""
+    from sqlalchemy import event
+
+    mod, db, _test_url, schema, reader_role = patched_fhir
+    dirty_entries, _ = _seed_mixed_collision_entries()
+    parent_ref = await _create_partitioned_overlay(
+        mod,
+        db,
+        schema,
+        _OVERLAY_TABLE,
+        [("leaf_clean", ("src_clean",), _seed_clean_leaf_entries()), ("leaf_dirty", ("src_a",), dirty_entries)],
+    )
+    await db.status(f"ALTER TABLE {mod._qt(schema, 'leaf_clean')} RESET (autovacuum_enabled);")
+    await db.status(f'GRANT SELECT ON TABLE {parent_ref} TO "{reader_role}";')
+    analyze_parent_sqls: list[str] = []
+
+    def _on_exec(_conn, _cursor, stmt, _params, _ctx, _many):
+        if str(stmt).strip().upper().startswith("ANALYZE ONLY "):
+            analyze_parent_sqls.append(str(stmt))
+
+    event.listen(db.engine.sync_engine, "before_cursor_execute", _on_exec)
+    try:
+        metrics = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_roll_mix")
+        assert (
+            metrics["published"],
+            metrics["rewritten_partition_count"],
+            metrics["skipped_clean_partition_count"],
+        ) == (
+            True,
+            1,
+            1,
+        )
+        assert metrics["post_swap_verification"]["pre_verified_frozen_stage"] is True and len(analyze_parent_sqls) == 1
+        live_names = {
+            leaf.leaf_name for leaf in await part.read_live_overlay_partition_catalog(mod, schema, _OVERLAY_TABLE)
+        }
+        assert "leaf_clean" in live_names and "leaf_dirty" not in live_names
+        assert (
+            await db.scalar(
+                f"SELECT has_table_privilege('{reader_role}', '{mod._qt(schema, 'leaf_clean')}', 'SELECT');"
+            )
+            is False
+        )
+        await _assert_no_leaked_overlay_stages(db, schema)
+
+        analyze_parent_sqls.clear()
+        noop = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_roll_noop")
+        assert (noop["rewritten_partition_count"], noop["skipped_clean_partition_count"], noop["inserted"]) == (0, 2, 0)
+        assert noop["post_swap_verification"]["skipped"] is True
+        assert noop["post_swap_verification"]["pre_verified_frozen_stage"] is False
+        assert noop["rows"] == 6 and analyze_parent_sqls == []
+    finally:
+        event.remove(db.engine.sync_engine, "before_cursor_execute", _on_exec)
+
+
+async def test_rolling_compact_force_env_and_disabled_autovacuum_rewrite(patched_fhir, monkeypatch):
+    """Disabling clean-leaf skipping or disabling leaf autovacuum forces rewriting clean leaves."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    await _create_partitioned_overlay(
+        mod,
+        db,
+        schema,
+        _OVERLAY_TABLE,
+        [
+            ("leaf_c1", ("src_clean",), _seed_clean_leaf_entries()),
+            ("leaf_c2", ("src_b",), _seed_mixed_collision_entries()[1]),
+        ],
+    )
+    for leaf_name in ("leaf_c1", "leaf_c2"):
+        await db.status(f"ALTER TABLE {mod._qt(schema, leaf_name)} RESET (autovacuum_enabled);")
+    monkeypatch.setenv("HLTHPRT_OVERLAY_COMPACT_SKIP_CLEAN_LEAVES", "0")
+    forced = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_roll_force")
+    assert (forced["rewritten_partition_count"], forced["skipped_clean_partition_count"]) == (2, 0)
+    await _assert_no_leaked_overlay_stages(db, schema)
+
+    monkeypatch.setenv("HLTHPRT_OVERLAY_COMPACT_SKIP_CLEAN_LEAVES", "1")
+    target_leaf = (await part.read_live_overlay_partition_catalog(mod, schema, _OVERLAY_TABLE))[0].leaf_name
+    await db.status(f"ALTER TABLE {mod._qt(schema, target_leaf)} SET (autovacuum_enabled = false);")
+    autovac = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_roll_av")
+    assert (autovac["rewritten_partition_count"], autovac["skipped_clean_partition_count"]) == (1, 1)
+
+
+async def test_rolling_compact_cancel_preserves_completed_leaf_and_cleans_second(patched_fhir):
+    """Cancellation after leaf 1 commits leaves leaf 1 compacted, leaf 2 intact, and zero leaked stages."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    entry_list_a, entry_list_b = _seed_mixed_collision_entries()
+    parent_ref = await _create_partitioned_overlay(
+        mod, db, schema, _OVERLAY_TABLE, [("inc_a", ("src_a",), entry_list_a), ("inc_b", ("src_b",), entry_list_b)]
+    )
+    swapped_leaves = [0]
+    orig_swap = mod._swap_address_overlay_stage
+
+    async def _count_swap(*args, **kwargs):
+        result = await orig_swap(*args, **kwargs)
+        swapped_leaves[0] += 1
+        return result
+
+    async def _cancel_on_second() -> None:
+        if swapped_leaves[0] >= 1:
+            raise ImportCancelledError("cancel_before_second_leaf")
+
+    mod._swap_address_overlay_stage = _count_swap
+    try:
+        with pytest.raises(ImportCancelledError, match="cancel_before_second_leaf"):
+            await overlay_rekey.compact_provider_directory_address_overlay(
+                mod, schema, run_id="run_roll_cancel2", cancel_check=_cancel_on_second
+            )
+    finally:
+        mod._swap_address_overlay_stage = orig_swap
+    assert swapped_leaves[0] == 1
+    assert int(await db.scalar(f"SELECT COUNT(*) FROM {parent_ref};")) == 7
+    live_names = {
+        leaf.leaf_name for leaf in await part.read_live_overlay_partition_catalog(mod, schema, _OVERLAY_TABLE)
+    }
+    assert "inc_a" not in live_names and "inc_b" in live_names
+    await _assert_no_leaked_overlay_stages(db, schema)
+
+
+async def test_record_hash_null_vs_empty_distinct_and_dominant_leaf_gather(patched_fhir):
+    """Record hashing distinguishes NULL from empty strings, and dominant leaves get 8 gather workers."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    table_null = mod._qt(schema, "rec_hash_null")
+    table_empty = mod._qt(schema, "rec_hash_empty")
+    for table_name, table_ref, second_line_val in (
+        ("rec_hash_null", table_null, None),
+        ("rec_hash_empty", table_empty, ""),
+    ):
+        await db.status(mod.provider_directory_address_overlay_table_sql(schema, table_name))
+        await _insert_rows(
+            db,
+            table_ref,
+            [_make_row("src_a", "Organization", "org_1", 1001, _ADDR_1, overrides={"second_line": second_line_val})],
+        )
+    null_base = await overlay_verify.capture_overlay_integrity_baseline(mod, table_null, assume_singleton_first=False)
+    empty_base = await overlay_verify.capture_overlay_integrity_baseline(mod, table_empty, assume_singleton_first=False)
+    assert null_base.identity_mapping_digest == empty_base.identity_mapping_digest
+    assert null_base.full_content_digest != empty_base.full_content_digest
+    assert overlay_verify._resolve_leaf_gather_workers(
+        [("leaf_big", 40_000), ("leaf_mid", 20_000), ("leaf_small", 20_000)], default_gather=4
+    ) == [8, 4, 4]
+    assert overlay_verify._resolve_leaf_gather_workers(
+        [("leaf_1", 30_000), ("leaf_2", 30_000), ("leaf_3", 40_000)], default_gather=4
+    ) == [4, 4, 4]
+
+
+async def test_record_hash_distinguishes_numeric_signs_specials_and_bigint_pairs(patched_fhir):
+    """Seeded record hashing separates coordinate signs, special numerics, and folded 64-bit NPIs."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    cases = (
+        ("h_neg_pad", 1234567890, "40.7128", "-97.7400"),
+        ("h_neg_trim", 1234567890, "40.7128", "-97.74"),
+        ("h_pos", 1234567890, "40.7128", "97.74"),
+        ("h_lat_flip", 1234567890, "-40.7128", "-97.74"),
+        ("h_nan", 1234567890, "'NaN'::numeric", "0"),
+        ("h_inf", 1234567890, "'Infinity'::numeric", "0"),
+        ("h_ninf", 1234567890, "'-Infinity'::numeric", "0"),
+        ("h_zero", 1234567890, "0", "0"),
+        ("h_null", 1234567890, "NULL", "0"),
+        ("h_npi_b", 5529535187, "40.7128", "-97.74"),
+    )
+    digests_by_case: dict[str, tuple[Any, Any]] = {}
+    for case_name, npi_val, lat_sql, long_sql in cases:
+        tref = mod._qt(schema, case_name)
+        await db.status(mod.provider_directory_address_overlay_table_sql(schema, case_name))
+        await db.status(
+            f"INSERT INTO {tref} (source_record_id, source_id, resource_type, resource_id, npi, address_key, lat, long) "
+            f"VALUES ('provider_directory_fhir:org:s1:r1:l1', 's1', 'Organization', 'r1', :npi, '{_ADDR_1}'::uuid, {lat_sql}, {long_sql});",
+            npi=npi_val,
+        )
+        base = await overlay_verify.capture_overlay_integrity_baseline(mod, tref, assume_singleton_first=False)
+        digests_by_case[case_name] = (base.identity_mapping_digest, base.full_content_digest)
+
+    assert digests_by_case["h_neg_pad"][1] == digests_by_case["h_neg_trim"][1]
+    assert digests_by_case["h_neg_trim"][1] != digests_by_case["h_pos"][1]
+    assert digests_by_case["h_neg_trim"][1] != digests_by_case["h_lat_flip"][1]
+    assert len({digests_by_case[k][1] for k in ("h_nan", "h_inf", "h_ninf", "h_zero", "h_null")}) == 5
+    assert digests_by_case["h_neg_trim"][0] != digests_by_case["h_npi_b"][0]
+    assert digests_by_case["h_neg_trim"][1] != digests_by_case["h_npi_b"][1]
+
+
+async def test_rolling_compact_outer_tx_and_clean_skip_duplicates(patched_fhir):
+    """Rolling compact rejects outer transactions and catches cross-leaf duplicate IDs on skipped leaves."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    await _create_partitioned_overlay(
+        mod,
+        db,
+        schema,
+        _OVERLAY_TABLE,
+        [
+            (
+                "clean_dup_a",
+                ("src_a",),
+                [_make_row("src_a", "Organization", "r1", 1001, _ADDR_1, overrides={"source_record_id": "shared_id"})],
+            ),
+            (
+                "clean_dup_b",
+                ("src_b",),
+                [_make_row("src_b", "Organization", "r2", 1002, _ADDR_2, overrides={"source_record_id": "shared_id"})],
+            ),
+        ],
+    )
+    for leaf_name in ("clean_dup_a", "clean_dup_b"):
+        await db.status(f"ALTER TABLE {mod._qt(schema, leaf_name)} RESET (autovacuum_enabled);")
+    async with db.transaction():
+        with pytest.raises(RuntimeError, match="address_overlay_rolling_compact_requires_unbound_transaction"):
+            await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_outer_tx")
+    with pytest.raises(RuntimeError, match="address_overlay_compact_duplicate_source_record_id"):
+        await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_skip_dup")
+
+
+async def test_rolling_compact_validates_missing_rollback_check_and_stage_prefixed_busy_drop(patched_fhir, monkeypatch):
+    """Rolling compact validates missing incumbent CHECK before swap and retains busy retired leaf under stage prefix."""
+    from process import provider_directory_address_overlay_compact_rolling as compact_rolling
+
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    parent_ref = mod._qt(schema, _OVERLAY_TABLE)
+    await db.status(part.create_partitioned_overlay_parent_sql(schema, _OVERLAY_TABLE, mod))
+    for stmt in part.overlay_partition_index_statements(mod, schema, _OVERLAY_TABLE):
+        await db.status(stmt)
+    leaf_no_chk = mod._qt(schema, "leaf_no_chk")
+    await db.status(f"CREATE TABLE {leaf_no_chk} PARTITION OF {parent_ref} FOR VALUES IN ('src_a');")
+    dirty_entries, _ = _seed_mixed_collision_entries()
+    await _insert_rows(db, leaf_no_chk, dirty_entries)
+    orig_verify = overlay_verify.verify_post_swap_against_rollback
+    validated_check_flags = [False]
+
+    async def _fail_after_checking_constraint(*args, **kwargs):
+        cnt = int(
+            await db.scalar(
+                "SELECT COUNT(*) FROM pg_catalog.pg_constraint "
+                "WHERE conrelid = to_regclass(:rel) AND contype = 'c' AND convalidated;",
+                rel=mod._qt(schema, args[3]),
+            )
+            or 0
+        )
+        validated_check_flags[0] = cnt >= 1
+        raise RuntimeError("trigger_rollback_check")
+
+    monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", _fail_after_checking_constraint)
+    with pytest.raises(RuntimeError, match="trigger_rollback_check"):
+        await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_rb_chk")
+    assert validated_check_flags[0] is True
+    assert int(await db.scalar(f"SELECT COUNT(*) FROM {parent_ref};")) == len(dirty_entries)
+    await _assert_no_leaked_overlay_stages(db, schema)
+
+    monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", orig_verify)
+    monkeypatch.setattr(compact_rolling, "RETIRED_LEAF_DROP_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr(compact_rolling, "RETIRED_LEAF_DROP_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(compact_rolling, "_drop_detached_leaf_nowait", AsyncMock(return_value="busy"))
+    with pytest.raises(RuntimeError, match="overlay_compact_retired_leaf_drop_busy:pd_addr_overlay_rb_"):
+        await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_busy_drop")
+    leftover_tables = [
+        table_row[0]
+        for table_row in await db.all(
+            f"SELECT tablename FROM pg_tables WHERE schemaname = '{schema}' AND tablename LIKE 'pd_addr_overlay_rb_%';"
+        )
+    ]
+    assert len(leftover_tables) == 1 and mod._is_address_overlay_stage_table_name(leftover_tables[0]) is False
+
+
+async def test_pre_frozen_post_swap_rejects_empty_live_and_fingerprint_drift(patched_fhir, monkeypatch):
+    """Pre-frozen post-swap verification fails on an empty live table or full-row sample fingerprint drift."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    dirty_entries, _ = _seed_mixed_collision_entries()
+    parent_ref = await _create_partitioned_overlay(
+        mod, db, schema, _OVERLAY_TABLE, [("leaf_a", ("src_a",), dirty_entries)]
+    )
+    orig_verify = overlay_verify._verify_pre_frozen_post_swap
+
+    async def _tamper_fingerprint_and_verify(fhir_arg, schema_arg, target_rel, rollback_ref, baseline, **kwargs):
+        pre = kwargs["pre_verified"]
+        assert pre.sample_fingerprint is not None
+        tampered = overlay_verify.PreVerifiedPostSwapContext(
+            verified_report=pre.verified_report,
+            probe_source_ids=pre.probe_source_ids,
+            expected_select_grantees=pre.expected_select_grantees,
+            verify_relation=pre.verify_relation,
+            sample_fingerprint=overlay_verify.OverlaySampleFingerprint(
+                sample_count=pre.sample_fingerprint.sample_count,
+                sum_0="999999",
+                xor_0=pre.sample_fingerprint.xor_0 ^ 1,
+                sum_1=pre.sample_fingerprint.sum_1,
+                xor_1=pre.sample_fingerprint.xor_1,
+            ),
+        )
+        return await orig_verify(
+            fhir_arg, schema_arg, target_rel, rollback_ref, baseline, **{**kwargs, "pre_verified": tampered}
+        )
+
+    monkeypatch.setattr(overlay_verify, "_verify_pre_frozen_post_swap", _tamper_fingerprint_and_verify)
+    with pytest.raises(RuntimeError, match="address_overlay_post_swap_sample_fingerprint_mismatch"):
+        await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_fp_drift")
+    assert int(await db.scalar(f"SELECT COUNT(*) FROM {parent_ref};")) == len(dirty_entries)
+    await _assert_no_leaked_overlay_stages(db, schema)
+
+    # Empty live relation rejected by sample cardinality check.
+    monkeypatch.setattr(overlay_verify, "_verify_pre_frozen_post_swap", orig_verify)
+    empty_ref = mod._qt(schema, "empty_live_check")
+    await db.status(mod.provider_directory_address_overlay_table_sql(schema, "empty_live_check"))
+    expected = overlay_verify.OverlayIntegrityBaseline(
+        row_count=3,
+        collapsed_groups=1,
+        expanded_member_count=5,
+        has_existing_members=True,
+        null_address_key_count=0,
+        member_id_digest=overlay_verify.OverlayIntegrityDigest("0", "0", 0, 0),
+        identity_mapping_digest=overlay_verify.OverlayIntegrityDigest("0", "0", 0, 0),
+        full_content_digest=overlay_verify.OverlayIntegrityDigest("0", "0", 0, 0),
+        max_source_updated_at=None,
+    )
+    with pytest.raises(RuntimeError, match="address_overlay_post_swap_sample_count_mismatch"):
+        await overlay_verify.verify_collapsed_sample_against_rollback(
+            mod, empty_ref, parent_ref, expected_candidate=expected
+        )
+
+
+async def test_rolling_compact_repair_catches_cross_leaf_duplicate_and_rejects_range_check(patched_fhir):
+    """Structural repair still checks cross-leaf duplicate IDs, and range CHECKs do not bypass rollback validation."""
+    from process import provider_directory_address_overlay_compact_rolling as compact_rolling
+
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    parent_ref = await _create_partitioned_overlay(
+        mod,
+        db,
+        schema,
+        _OVERLAY_TABLE,
+        [
+            (
+                "leaf_leg_a",
+                ("src_a",),
+                [_make_row("src_a", "Organization", "1", 1001, _ADDR_1, overrides={"source_record_id": "p:q:src_b:1"})],
+            ),
+            (
+                "leaf_rep_b",
+                ("src_b",),
+                [
+                    _make_row(
+                        "src_b",
+                        "Organization",
+                        "2",
+                        1002,
+                        _ADDR_2,
+                        overrides={
+                            "source_record_id": "p:q:src_b:2",
+                            "member_record_ids": ["p:q:src_b:2", "p:q:src_b:1"],
+                        },
+                    )
+                ],
+            ),
+        ],
+    )
+    await db.status(f"ALTER TABLE {mod._qt(schema, 'leaf_leg_a')} RESET (autovacuum_enabled);")
+    with pytest.raises(RuntimeError, match="address_overlay_compact_duplicate_source_record_id:p:q:src_b:1"):
+        await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_repair_dup")
+
+    await db.status(f"DROP TABLE {parent_ref} CASCADE;")
+    await db.status(part.create_partitioned_overlay_parent_sql(schema, _OVERLAY_TABLE, mod))
+    for stmt in part.overlay_partition_index_statements(mod, schema, _OVERLAY_TABLE):
+        await db.status(stmt)
+    range_leaf = mod._qt(schema, "leaf_range_chk")
+    await db.status(f"CREATE TABLE {range_leaf} PARTITION OF {parent_ref} FOR VALUES IN ('src_a');")
+    await db.status(
+        f"ALTER TABLE {range_leaf} ADD CONSTRAINT bad_range_chk CHECK (source_id IS NOT NULL AND source_id >= 'src_a');"
+    )
+    part_obj = (await part.read_live_overlay_partition_catalog(mod, schema, _OVERLAY_TABLE))[0]
+    await compact_rolling._ensure_incumbent_rollback_bound_check(mod, schema, part_obj)
+    check_defs = [
+        str(chk_row[0])
+        for chk_row in await db.all(
+            "SELECT pg_get_constraintdef(oid)::text FROM pg_catalog.pg_constraint "
+            "WHERE conrelid = to_regclass(:rel) AND contype = 'c' AND convalidated;",
+            rel=range_leaf,
+        )
+    ]
+    assert any(compact_rolling._is_bound_check_constraint_def(cdef, ("src_a",)) for cdef in check_defs)
+
+
+async def test_rolling_compact_reuses_not_valid_check_and_parses_pg_autovacuum_booleans(patched_fhir):
+    """Existing matching NOT VALID bound CHECK is validated without duplicates, and PG boolean prefixes are honored."""
+    from process import provider_directory_address_overlay_compact_rolling as compact_rolling
+
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    parent_ref = mod._qt(schema, _OVERLAY_TABLE)
+    await db.status(part.create_partitioned_overlay_parent_sql(schema, _OVERLAY_TABLE, mod))
+    for stmt in part.overlay_partition_index_statements(mod, schema, _OVERLAY_TABLE):
+        await db.status(stmt)
+    nv_leaf = mod._qt(schema, "leaf_not_valid_chk")
+    await db.status(f"CREATE TABLE {nv_leaf} PARTITION OF {parent_ref} FOR VALUES IN ('src_a');")
+    await db.status(
+        f"ALTER TABLE {nv_leaf} ADD CONSTRAINT existing_nv_chk CHECK (source_id IS NOT NULL AND source_id = 'src_a') NOT VALID;"
+    )
+    nv_part = (await part.read_live_overlay_partition_catalog(mod, schema, _OVERLAY_TABLE))[0]
+    await compact_rolling._ensure_incumbent_rollback_bound_check(mod, schema, nv_part)
+    nv_rows = await db.all(
+        "SELECT conname, convalidated FROM pg_catalog.pg_constraint WHERE conrelid = to_regclass(:rel) AND contype = 'c';",
+        rel=nv_leaf,
+    )
+    assert [(str(chk[0]), bool(chk[1])) for chk in nv_rows] == [("existing_nv_chk", True)]
+    await db.status(f"ALTER TABLE {nv_leaf} SET (autovacuum_enabled = off);")
+    assert await compact_rolling._is_leaf_autovacuum_disabled(mod, nv_leaf) is True
+    await db.status(f"ALTER TABLE {nv_leaf} SET (autovacuum_enabled = on);")
+    assert await compact_rolling._is_leaf_autovacuum_disabled(mod, nv_leaf) is False
+    # Quiet NOWAIT drop helper refuses to drop a still-attached partition.
+    assert await compact_rolling._drop_detached_leaf_nowait(mod, schema, "leaf_not_valid_chk") == "skipped_attached"
+    with pytest.raises(RuntimeError, match="overlay_compact_retired_leaf_still_attached:leaf_not_valid_chk"):
+        await compact_rolling._drop_retired_leaf_blocking(mod, schema, "leaf_not_valid_chk")
+    assert await db.scalar("SELECT to_regclass(:rel) IS NOT NULL;", rel=nv_leaf) is True
+
+
+async def _finish_lock_holder(holder: asyncio.Task[None], release_event: asyncio.Event | None) -> None:
+    """Release and await the lock holder task without swallowing failures."""
+    if release_event is not None:
+        release_event.set()
+    try:
+        await asyncio.wait_for(holder, timeout=5.0)
+    except BaseException:
+        if not holder.done():
+            holder.cancel()
+            with suppress(asyncio.CancelledError):
+                await holder
+        raise
+
+
+@asynccontextmanager
+async def _held_share_update_exclusive(
+    test_url: Any,
+    leaf_ref: str,
+    *,
+    release_event: asyncio.Event | None = None,
+    delay: float = 0.3,
+):
+    """Hold SHARE UPDATE EXCLUSIVE on one leaf from a second connection until released."""
+    lock_conn = await asyncpg.connect(test_url.set(drivername="postgresql").render_as_string(hide_password=False))
+    lock_acquired = asyncio.Event()
+
+    async def _hold() -> None:
+        try:
+            tx = lock_conn.transaction()
+            await tx.start()
+            await lock_conn.execute(f"LOCK TABLE {leaf_ref} IN SHARE UPDATE EXCLUSIVE MODE;")
+        finally:
+            lock_acquired.set()
+        if release_event is not None:
+            await release_event.wait()
+        await asyncio.sleep(delay)
+        await tx.rollback()
+
+    holder = asyncio.create_task(_hold())
+    try:
+        await lock_acquired.wait()
+        if holder.done():
+            holder.result()
+        yield
+    finally:
+        try:
+            await _finish_lock_holder(holder, release_event)
+        finally:
+            await lock_conn.close()
+
+
+async def test_rolling_compact_detects_direct_maintain_and_select_grants_with_contention_fallback(
+    patched_fhir, monkeypatch
+):
+    """Clean leaves with direct MAINTAIN or SELECT grants are frozen or rewritten under sustained contention."""
+    from process import provider_directory_address_overlay_compact_rolling as compact_rolling
+
+    mod, db, test_url, schema, reader_role = patched_fhir
+    await _create_partitioned_overlay(
+        mod, db, schema, _OVERLAY_TABLE, [("leaf_maint", ("src_clean",), _seed_clean_leaf_entries())]
+    )
+    leaf_ref = mod._qt(schema, "leaf_maint")
+    await db.status(f"ALTER TABLE {leaf_ref} RESET (autovacuum_enabled);")
+    await db.status(f'GRANT MAINTAIN ON TABLE {leaf_ref} TO "{reader_role}";')
+    assert await db.scalar(f"SELECT has_table_privilege('{reader_role}', '{leaf_ref}', 'MAINTAIN');") is True
+    metrics = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_clear_maint")
+    assert (metrics["skipped_clean_partition_count"], metrics["rewritten_partition_count"]) == (1, 0)
+    assert await db.scalar(f"SELECT has_table_privilege('{reader_role}', '{leaf_ref}', 'MAINTAIN');") is False
+
+    await db.status(f'GRANT SELECT ON TABLE {leaf_ref} TO "{reader_role}";')
+    monkeypatch.setattr(compact_rolling, "AUTOVACUUM_PAUSE_LOCK_TIMEOUT", "100ms")
+    monkeypatch.setattr(compact_rolling, "AUTOVACUUM_PAUSE_RETRY_BUDGET_SECONDS", 0.35)
+    release_lock = asyncio.Event()
+    orig_grant_safe = compact_rolling._is_skipped_leaf_grant_safe
+
+    async def _watch_grant_fallback(*args, **kwargs):
+        result = await orig_grant_safe(*args, **kwargs)
+        if result is False:
+            monkeypatch.setattr(compact_rolling, "AUTOVACUUM_PAUSE_RETRY_BUDGET_SECONDS", 5.0)
+            release_lock.set()
+        return result
+
+    monkeypatch.setattr(compact_rolling, "_is_skipped_leaf_grant_safe", _watch_grant_fallback)
+    async with _held_share_update_exclusive(test_url, leaf_ref, release_event=release_lock, delay=0.25):
+        rewrote = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_grant_lock")
+    assert (rewrote["rewritten_partition_count"], rewrote["skipped_clean_partition_count"]) == (1, 0)
+    new_leaf = (await part.read_live_overlay_partition_catalog(mod, schema, _OVERLAY_TABLE))[0].leaf_name
+    assert (
+        await db.scalar(f"SELECT has_table_privilege('{reader_role}', '{mod._qt(schema, new_leaf)}', 'SELECT');")
+        is False
+    )
+
+
+async def test_rolling_compact_autovacuum_lock_and_failed_rollback_recovery_preservation(patched_fhir, monkeypatch):
+    """SHARE UPDATE EXCLUSIVE contention does not fail clean skip, and refused rollback preserves rb-prefixed copy."""
+    from process import provider_directory_address_overlay_compact_rolling as compact_rolling
+
+    mod, db, test_url, schema, _reader_role = patched_fhir
+    dirty_entries, _ = _seed_mixed_collision_entries()
+    parent_ref = await _create_partitioned_overlay(
+        mod,
+        db,
+        schema,
+        _OVERLAY_TABLE,
+        [("leaf_clean", ("src_clean",), _seed_clean_leaf_entries()), ("leaf_dirty", ("src_a",), dirty_entries)],
+    )
+    for leaf_name in ("leaf_clean", "leaf_dirty"):
+        await db.status(f"ALTER TABLE {mod._qt(schema, leaf_name)} RESET (autovacuum_enabled);")
+    monkeypatch.setattr(compact_rolling, "AUTOVACUUM_PAUSE_LOCK_TIMEOUT", "100ms")
+    monkeypatch.setattr(compact_rolling, "AUTOVACUUM_PAUSE_RETRY_BUDGET_SECONDS", 2.0)
+    async with _held_share_update_exclusive(test_url, mod._qt(schema, "leaf_clean"), delay=0.3):
+        metrics = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_av_skip")
+    assert (metrics["skipped_clean_partition_count"], metrics["rewritten_partition_count"]) == (1, 1)
+
+    receipt_table = mod.address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE
+    await db.status(f"ALTER TABLE {mod._qt(schema, 'leaf_clean')} SET (autovacuum_enabled = false);")
+
+    async def _bump_and_fail(*_args, **_kwargs):
+        await db.status(
+            f"UPDATE {schema}.{receipt_table} SET generation = 99 WHERE artifact_name = '{_OVERLAY_TABLE}';"
+        )
+        raise RuntimeError("trigger_refused_rb")
+
+    monkeypatch.setattr(overlay_verify, "verify_post_swap_against_rollback", _bump_and_fail)
+    monkeypatch.setattr(compact_rolling, "RETIRED_LEAF_DROP_RETRY_SECONDS", 1.0)
+    with pytest.raises(RuntimeError, match="address_overlay_rollback_refused_revision_changed"):
+        await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_preserve_rb")
+    rb_tables = [
+        tbl[0]
+        for tbl in await db.all(
+            f"SELECT tablename FROM pg_tables WHERE schemaname = '{schema}' AND tablename LIKE 'pd_addr_overlay_rb_%';"
+        )
+    ]
+    stage_tables = [
+        tbl[0]
+        for tbl in await db.all(
+            f"SELECT tablename FROM pg_tables WHERE schemaname = '{schema}' "
+            "AND tablename LIKE 'provider_directory_address_overlay_stage_%';"
+        )
+    ]
+    assert (
+        len(rb_tables) == 1 and stage_tables == [] and int(await db.scalar(f"SELECT COUNT(*) FROM {parent_ref};")) > 0
+    )
+
+
+async def test_sample_fingerprint_tracks_published_at_and_rejects_empty_member_array(patched_fhir):
+    """Full-row fingerprint detects published_at-only drift, and empty member arrays fail collapsed sampling."""
+    mod, db, _test_url, schema, _reader_role = patched_fhir
+    tref = mod._qt(schema, "fp_pub_at")
+    await db.status(mod.provider_directory_address_overlay_table_sql(schema, "fp_pub_at"))
+    await _insert_rows(db, tref, [_make_row("src_a", "Organization", "r1", 1001, _ADDR_1)])
+    await db.status(f"UPDATE {tref} SET published_at = '2026-01-01 00:00:00'::timestamp;")
+    fp_before = await overlay_verify.capture_overlay_sample_fingerprint(mod, tref)
+    await db.status(f"UPDATE {tref} SET published_at = '2026-02-02 00:00:00'::timestamp;")
+    fp_after = await overlay_verify.capture_overlay_sample_fingerprint(mod, tref)
+    assert fp_before != fp_after
+
+    await db.status(f"UPDATE {tref} SET member_record_ids = ARRAY[]::varchar[];")
+    with pytest.raises(RuntimeError, match="address_overlay_post_swap_sample_invalid_member_array"):
+        await overlay_verify.verify_collapsed_sample_against_rollback(mod, tref, tref)
+
+    # Non-1-based member array bounds change sample fingerprint and fail collapsed sample validation.
+    await db.status(f"UPDATE {tref} SET member_record_ids = ARRAY['p:t:src_a:r1:l1','p:t:src_a:r2:l1']::varchar[];")
+    fp_1based = await overlay_verify.capture_overlay_sample_fingerprint(mod, tref)
+    await db.status(
+        f'UPDATE {tref} SET member_record_ids = \'[2:3]={{"p:t:src_a:r1:l1","p:t:src_a:r2:l1"}}\'::varchar[];'
+    )
+    fp_2based = await overlay_verify.capture_overlay_sample_fingerprint(mod, tref)
+    assert fp_1based != fp_2based
+    with pytest.raises(RuntimeError, match="address_overlay_post_swap_sample_invalid_member_array"):
+        await overlay_verify.verify_collapsed_sample_against_rollback(mod, tref, tref)

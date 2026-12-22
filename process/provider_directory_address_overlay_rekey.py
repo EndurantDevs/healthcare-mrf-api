@@ -555,6 +555,7 @@ class _OverlaySwapContext:
     run_sample_check: bool = False
     expected_candidate: overlay_verify.OverlayIntegrityBaseline | None = None
     require_incumbent_alias_generation: bool = False
+    pre_verified: overlay_verify.PreVerifiedPostSwapContext | None = None
 
 
 async def _recover_after_swap_failure(
@@ -636,16 +637,17 @@ async def _execute_swap_and_verify(
             captured_revisions.extend(captured_revisions_local)
     cutover_seconds = round(time.monotonic() - cutover_started, 3)
     verify_started = time.monotonic()
-    post_swap_report = await overlay_verify.verify_post_swap_against_rollback(
-        fhir,
-        swap_ctx.schema,
-        fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
-        rollback_relation,
-        swap_ctx.baseline,
-        strict_content=swap_ctx.strict_content,
-        run_sample_check=swap_ctx.run_sample_check or not swap_ctx.strict_content,
-        expected_candidate=swap_ctx.expected_candidate,
-    )
+    with overlay_verify.pre_verified_post_swap_scope(swap_ctx.pre_verified):
+        post_swap_report = await overlay_verify.verify_post_swap_against_rollback(
+            fhir,
+            swap_ctx.schema,
+            fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
+            rollback_relation,
+            swap_ctx.baseline,
+            strict_content=swap_ctx.strict_content,
+            run_sample_check=swap_ctx.run_sample_check or not swap_ctx.strict_content,
+            expected_candidate=swap_ctx.expected_candidate,
+        )
     return post_swap_report, cutover_seconds, round(time.monotonic() - verify_started, 3)
 
 
@@ -880,8 +882,9 @@ def _compact_stage_metric_by_name(
     ctas_seconds: float,
     alias_generation: int,
     verification: dict[str, Any],
+    allow_zero_compacted_rows: bool = False,
 ) -> dict[str, Any]:
-    effective_rows = compacted_rows or candidate.row_count
+    effective_rows = compacted_rows if allow_zero_compacted_rows else (compacted_rows or candidate.row_count)
     return {
         "stage_rows": candidate.row_count,
         "collapsed_groups": candidate.collapsed_groups,
@@ -1137,11 +1140,16 @@ class _CompactOverlayContext:
     cancel_check: Any
 
 
-async def _run_compact_stage_and_swap(fhir: Any, ctx: _CompactOverlayContext) -> dict[str, Any]:
+async def _run_compact_stage_and_swap(
+    fhir: Any,
+    ctx: _CompactOverlayContext,
+    *,
+    target_kind: str | None = None,
+) -> dict[str, Any]:
     """Dispatch compaction to the direct partitioned builder or legacy heap path."""
     from process import provider_directory_address_overlay_rekey_partitioned as overlay_rekey_part
 
-    return await overlay_rekey_part.run_compact_stage_and_swap(fhir, ctx)
+    return await overlay_rekey_part.run_compact_stage_and_swap(fhir, ctx, target_kind=target_kind)
 
 
 async def compact_provider_directory_address_overlay(
@@ -1158,27 +1166,47 @@ async def compact_provider_directory_address_overlay(
         return {"skipped": True, "reason": "provider_directory_address_overlay_unavailable"}
     await fhir._ensure_provider_directory_address_overlay_table(schema)
     target_ref = fhir._qt(schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
+    is_partitioned = False
     async with fhir._provider_directory_artifact_build_guard(
         schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
     ) as build_fence:
-        alias_generation, baseline, incumbent_storage, baseline_seconds = await _prepare_compact_baseline(
-            fhir, schema, target_ref
+        target_kind = await fhir._provider_directory_relation_attribute(
+            schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, "relkind"
         )
-        return await _run_compact_stage_and_swap(
+        if target_kind == "p":
+            is_partitioned = True
+        else:
+            alias_generation, baseline, incumbent_storage, baseline_seconds = await _prepare_compact_baseline(
+                fhir, schema, target_ref
+            )
+            return await _run_compact_stage_and_swap(
+                fhir,
+                _CompactOverlayContext(
+                    schema=schema,
+                    target_ref=target_ref,
+                    build_fence=replace(build_fence, alias_generation=alias_generation),
+                    alias_generation=alias_generation,
+                    baseline=baseline,
+                    incumbent_storage=incumbent_storage,
+                    baseline_seconds=baseline_seconds,
+                    total_started=total_started,
+                    run_id=run_id,
+                    cancel_check=cancel_check,
+                ),
+                target_kind=target_kind,
+            )
+    if is_partitioned:
+        from process import provider_directory_address_overlay_rekey_partitioned as overlay_rekey_part
+
+        return await overlay_rekey_part.run_rolling_partitioned_compact(
             fhir,
-            _CompactOverlayContext(
-                schema=schema,
-                target_ref=target_ref,
-                build_fence=replace(build_fence, alias_generation=alias_generation),
-                alias_generation=alias_generation,
-                baseline=baseline,
-                incumbent_storage=incumbent_storage,
-                baseline_seconds=baseline_seconds,
-                total_started=total_started,
-                run_id=run_id,
-                cancel_check=cancel_check,
-            ),
+            schema=schema,
+            target_ref=target_ref,
+            total_started=total_started,
+            run_id=run_id,
+            cancel_check=cancel_check,
         )
+    raise RuntimeError("address_overlay_compact_unreachable_dispatch_state")
 
 
 async def _promote_rekey_stage(

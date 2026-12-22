@@ -287,8 +287,9 @@ async def _apply_compact_planner_settings(fhir: Any, config: _CompactWorkerConfi
     await fhir.db.status("SET LOCAL enable_indexscan = off;")
     await fhir.db.status("SET LOCAL enable_incremental_sort = off;")
     await fhir.db.status("SET LOCAL enable_nestloop = off;")
-    await fhir.db.status(f"SET LOCAL work_mem = '{config.work_mem}';")
-    await fhir.db.status(f"SET LOCAL max_parallel_workers_per_gather = {config.gather_workers};")
+    if not role_parallel._is_admitted_overlay_build(fhir):
+        await fhir.db.status(f"SET LOCAL work_mem = '{config.work_mem}';")
+        await fhir.db.status(f"SET LOCAL max_parallel_workers_per_gather = {config.gather_workers};")
 
 
 async def _create_leaf_via_collision_split(
@@ -373,7 +374,13 @@ async def _create_leaf_indexes_bounded(
         fhir, state.schema, temp_leaf_name, if_not_exists=False
     )
     is_admitted = role_parallel._is_admitted_overlay_build(fhir)
-    if state.index_semaphore is None or overlay_partitioning._should_build_leaves_sequentially(fhir, 2):
+    is_sequential_index = (
+        state.index_semaphore is None
+        or not overlay_alias_fast._uses_real_database(fhir)
+        or overlay_alias_fast._has_outer_transaction(fhir)
+        or is_admitted
+    )
+    if is_sequential_index:
         for statement in statements:
             async with cms_prep.active_nonprofile_sql_transaction(fhir), fhir.db.transaction():
                 if not is_admitted:
@@ -431,8 +438,7 @@ async def _build_single_compact_leaf(
     state.created_leaves.append(temp_leaf_name)
     ctas_started = time.monotonic()
     can_use_collision_split = (
-        baseline.has_existing_members
-        and baseline.is_structurally_valid is True
+        baseline.is_structurally_valid is True
         and overlay_alias_fast._uses_real_database(fhir)
         and not overlay_alias_fast._has_outer_transaction(fhir)
         and not role_parallel._is_admitted_overlay_build(fhir)
@@ -562,6 +568,7 @@ async def _validate_and_sample_stage(
         state.stage_ref,
         ctx.target_ref,
         rollback_has_existing_members=ctx.baseline.has_existing_members,
+        expected_candidate=candidate,
     )
     sample_seconds = round(time.monotonic() - sample_started, 3)
     stage_storage = await overlay_verify.relation_storage_bytes(fhir, state.stage_ref)
@@ -625,12 +632,38 @@ async def _verify_and_swap_partitioned_compact(
     )
 
 
-async def run_compact_stage_and_swap(fhir: Any, ctx: Any) -> dict[str, Any]:
-    """Dispatch compaction to the direct partitioned builder or legacy heap path."""
-    target_kind = await fhir._provider_directory_relation_attribute(
-        ctx.schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, "relkind"
+async def run_rolling_partitioned_compact(
+    fhir: Any,
+    *,
+    schema: str,
+    target_ref: str,
+    total_started: float,
+    run_id: str | None = None,
+    cancel_check: Any = None,
+) -> dict[str, Any]:
+    """Delegate partitioned compaction to the rolling per-leaf in-place engine."""
+    from process import provider_directory_address_overlay_compact_rolling as compact_rolling
+
+    return await compact_rolling.run_rolling_partitioned_compact(
+        fhir,
+        schema=schema,
+        target_ref=target_ref,
+        total_started=total_started,
+        run_id=run_id,
+        cancel_check=cancel_check,
     )
-    if target_kind == "p":
+
+
+async def run_compact_stage_and_swap(fhir: Any, ctx: Any, *, target_kind: str | None = None) -> dict[str, Any]:
+    """Dispatch compaction to the direct partitioned builder or legacy heap path."""
+    resolved_kind = (
+        target_kind
+        if target_kind is not None
+        else await fhir._provider_directory_relation_attribute(
+            ctx.schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, "relkind"
+        )
+    )
+    if resolved_kind == "p":
         return await run_partitioned_compact_stage_and_swap(fhir, ctx)
     owner_run_id = fhir.overlay_keys._BUILD_SCOPE.get()[0] or ctx.run_id
     stage_table = fhir._address_overlay_stage_table_name(owner_run_id)

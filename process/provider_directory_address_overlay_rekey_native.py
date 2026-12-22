@@ -106,6 +106,7 @@ class _Phase3Report:
     materializer: str
     candidate: overlay_verify.OverlayIntegrityBaseline
     verification: dict[str, Any]
+    sample_fingerprint: overlay_verify.OverlaySampleFingerprint | None = None
 
 
 def configured_rekey_worker_settings(fhir: Any = None) -> _RekeyWorkerConfig:
@@ -934,8 +935,16 @@ async def _finalize_verified_rekey_stage(
     baseline: overlay_verify.OverlayIntegrityBaseline,
     *,
     is_sequential: bool,
-) -> tuple[overlay_verify.OverlayIntegrityBaseline, dict[str, Any], float, dict[str, int]]:
+) -> tuple[
+    overlay_verify.OverlayIntegrityBaseline,
+    dict[str, Any],
+    float,
+    dict[str, int],
+    overlay_verify.OverlaySampleFingerprint | None,
+]:
     """Freeze stage writes, verify lossless invariants, build deferred indexes, and copy grants."""
+    from process import provider_directory_address_overlay_schema as overlay_schema
+
     await _freeze_stage_and_clear_leaf_reads(fhir, state)
     verify_started = time.monotonic()
     candidate, verification = await overlay_verify.verify_overlay_stage_lossless(
@@ -949,10 +958,15 @@ async def _finalize_verified_rekey_stage(
     await overlay_verify.preserve_overlay_stage_grants(
         fhir, ctx.schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, state.stage_table
     )
+    sample_fingerprint = (
+        await overlay_verify.capture_overlay_sample_fingerprint(fhir, state.stage_ref)
+        if overlay_schema._has_transactional_alter_support(fhir.db)
+        else None
+    )
     stage_storage = await overlay_verify.relation_storage_bytes(fhir, state.stage_ref)
     if ctx.cancel_check is not None:
         await ctx.cancel_check()
-    return candidate, verification, verify_seconds, stage_storage
+    return candidate, verification, verify_seconds, stage_storage, sample_fingerprint
 
 
 def _build_leaf_ctas_context(
@@ -1014,7 +1028,7 @@ async def _build_and_verify_rekey_stage(
         countries_norm, alias_metrics, archive_missing, hydrate_metrics = await _run_phase3_mutations(
             fhir, ctx, state, specs, baseline, is_sequential=is_sequential
         )
-    candidate, verification, verify_seconds, stage_storage = await _finalize_verified_rekey_stage(
+    candidate, verification, verify_seconds, stage_storage, sample_fingerprint = await _finalize_verified_rekey_stage(
         fhir, ctx, state, baseline, is_sequential=is_sequential
     )
     return _Phase3Report(
@@ -1029,6 +1043,7 @@ async def _build_and_verify_rekey_stage(
         materializer="rust" if batch_rel is not None else "sql",
         candidate=candidate,
         verification=verification,
+        sample_fingerprint=sample_fingerprint,
     )
 
 
@@ -1091,6 +1106,18 @@ async def _swap_and_report_partitioned_rekey(
     report: _Phase3Report,
 ) -> dict[str, Any]:
     """Atomically swap the verified partitioned rekey stage and assemble publish metrics."""
+    from process import provider_directory_address_overlay_schema as overlay_schema
+
+    expected_live_bounds = tuple(sorted((spec.leaf_name, spec.bound_values) for spec in state.final_specs))
+    pre_verified = (
+        overlay_verify.PreVerifiedPostSwapContext(
+            verified_report=report.verification,
+            sample_fingerprint=report.sample_fingerprint,
+            expected_live_bounds=expected_live_bounds,
+        )
+        if overlay_schema._has_transactional_alter_support(fhir.db)
+        else None
+    )
     swap_ctx = overlay_rekey._OverlaySwapContext(
         ctx.schema,
         state.stage_table,
@@ -1102,6 +1129,7 @@ async def _swap_and_report_partitioned_rekey(
         ctx.run_id,
         expected_candidate=report.candidate,
         require_incumbent_alias_generation=True,
+        pre_verified=pre_verified,
     )
     state.is_cutover_started = True
     post_swap_report, swap_seconds_by_phase = await overlay_rekey._swap_and_verify_overlay_stage(fhir, swap_ctx)
