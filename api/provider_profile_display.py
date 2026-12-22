@@ -5,11 +5,45 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
+from api.provider_specialty_cache_entries import nucc_label_for_code
+
 _LABEL_FIELDS = ("display", "text", "name", "description", "label")
 _REFERENCE_SUFFIXES = ("_ref", "_refs")
+_NUCC_CODE_RE = re.compile(r"^[0-9A-Z]{10}$")
+_CONTACT_PLACEHOLDERS = frozenset(
+    {
+        "",
+        "null",
+        "none",
+        "nil",
+        "n/a",
+        "na",
+        "unknown",
+        "unspecified",
+        "undefined",
+        "not available",
+        "not reported",
+        "not provided",
+    }
+)
+_TELECOM_NUMBER_SYSTEMS = frozenset({"phone", "fax", "sms", "pager"})
+_GENDER_DISPLAY_BY_KEY: dict[str, str] = {
+    "m": "Male",
+    "male": "Male",
+    "f": "Female",
+    "female": "Female",
+    "o": "Other",
+    "other": "Other",
+    "nonbinary": "Other",
+    "non-binary": "Other",
+    "u": "Unknown",
+    "unk": "Unknown",
+    "unknown": "Unknown",
+}
 _NEW_PATIENT_LABELS = {
     "newpt": "Accepting new patients",
     "newpatient": "Accepting new patients",
@@ -58,11 +92,58 @@ def _direct_label(value: Mapping[str, Any]) -> str:
     return ""
 
 
+def _is_contact_placeholder(raw_text: Any) -> bool:
+    if raw_text is None or isinstance(raw_text, (bool, Mapping, list, tuple, set)):
+        return True
+    cleaned = " ".join(str(raw_text).casefold().strip(" .-_/()").split())
+    return cleaned in _CONTACT_PLACEHOLDERS
+
+
+def _is_meaningful_telecom(system_norm: str, raw_val: Any) -> bool:
+    if _is_contact_placeholder(raw_val):
+        return False
+    text_val = str(raw_val).strip()
+    if system_norm == "email":
+        if any(char.isspace() for char in text_val) or "@" not in text_val:
+            return False
+        local_part, domain_part = text_val.split("@", 1)
+        return (
+            bool(local_part)
+            and "@" not in domain_part
+            and "." in domain_part
+            and not domain_part.startswith(".")
+            and not domain_part.endswith(".")
+        )
+    if system_norm in _TELECOM_NUMBER_SYSTEMS:
+        digits = [char for char in text_val if char.isascii() and char.isdigit()]
+        return len(digits) >= 7 and set(digits) != {"0"}
+    return True
+
+
+def is_meaningful_contact_value(fact_value: Any) -> bool:
+    """Return True when a contact fact carries a real telecom or location contact."""
+    if isinstance(fact_value, str):
+        return not _is_contact_placeholder(fact_value)
+    if not isinstance(fact_value, Mapping):
+        return False
+    if "system" in fact_value or "value" in fact_value:
+        system_norm = str(fact_value.get("system") or "").strip().casefold()
+        return _is_meaningful_telecom(system_norm, fact_value.get("value"))
+    raw_address = fact_value.get("address")
+    has_address = isinstance(raw_address, Mapping) and bool(raw_address)
+    has_name = not _is_contact_placeholder(fact_value.get("name"))
+    return has_address or has_name
+
+
 def _code_label(value: Any) -> str:
     if not isinstance(value, Mapping):
         return _text(value)
     label = _direct_label(value)
     code = _text(value.get("code"))
+    if code and (not label or label.casefold() == code.casefold()) and _NUCC_CODE_RE.fullmatch(code.upper()):
+        resolved_label = nucc_label_for_code(code)
+        if resolved_label:
+            label = resolved_label
     if label and code and label.casefold() != code.casefold():
         return f"{label} ({code})"
     return label or code
@@ -80,6 +161,13 @@ def _joined_code_labels(value: Any) -> str:
 def _dated_label(label: str, value: Mapping[str, Any]) -> str:
     as_of = _text(value.get("as_of"))
     return f"{label} (as of {as_of})" if as_of else label
+
+
+def _administrative_gender_display(value: Mapping[str, Any]) -> str:
+    raw_gender = _text(value.get("code") or value.get("gender") or value.get("sex") or value.get("value"))
+    if not raw_gender:
+        return ""
+    return _GENDER_DISPLAY_BY_KEY.get(raw_gender.casefold(), raw_gender.title())
 
 
 def _age_display(value: Mapping[str, Any]) -> str:
@@ -304,6 +392,7 @@ def display_value(fact_type: str, fact_value: Any) -> str:
         return _list_summary(fact_value) or _human_label(fact_type)
 
     specialized_display_by_type = {
+        "administrative_gender": _administrative_gender_display,
         "age": _age_display,
         "years_of_practice": _practice_display,
         "contact": _contact_display,

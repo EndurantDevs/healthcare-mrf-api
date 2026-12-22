@@ -853,7 +853,34 @@
                    COALESCE(practitioner.telecom::jsonb, '[]'::jsonb)
               ) AS contact(value)
              WHERE {{CONTACT_FACT_SCOPE_SQL}}
-               AND NULLIF(contact.value ->> 'value', '') IS NOT NULL
+               AND NULLIF(btrim(COALESCE(contact.value ->> 'value', ''), E' \t\r\n'), '') IS NOT NULL
+               AND lower(
+                   regexp_replace(
+                       btrim(COALESCE(contact.value ->> 'value', ''), E' \t\r\n.-_/()'),
+                       '\s+',
+                       ' ',
+                       'g'
+                   )
+               ) NOT IN (
+                   '', 'null', 'none', 'nil', 'n/a', 'na', 'unknown',
+                   'unspecified', 'undefined', 'not available',
+                   'not reported', 'not provided'
+               )
+               AND (
+                   lower(btrim(COALESCE(contact.value ->> 'system', ''))) <> 'email'
+                   OR (
+                       btrim(contact.value ->> 'value', E' \t\r\n') !~ '\s'
+                       AND btrim(contact.value ->> 'value', E' \t\r\n') ~ '^[^@\s]+@[^@\s.]+\.[^@\s]+$'
+                       AND right(btrim(contact.value ->> 'value', E' \t\r\n'), 1) <> '.'
+                   )
+               )
+               AND (
+                   lower(btrim(COALESCE(contact.value ->> 'system', ''))) NOT IN ('phone', 'fax', 'sms', 'pager')
+                   OR (
+                       length(regexp_replace(contact.value ->> 'value', '[^0-9]', '', 'g')) >= 7
+                       AND regexp_replace(contact.value ->> 'value', '[^0-9]', '', 'g') !~ '^0+$'
+                   )
+               )
 
             UNION ALL
             SELECT role.resolved_npi, 'specialty',

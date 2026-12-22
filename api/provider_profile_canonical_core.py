@@ -181,6 +181,7 @@ class CanonicalPolicy:
     prefer_key: Callable[[Mapping[str, Any]], tuple[Any, ...]] | None = None
     post_merge: Callable[[dict[str, Any], list[dict[str, Any]]], None] | None = None
     collapse_other_exact: bool = True
+    allow_scalar_values: bool = False
 
 
 def compact_text(raw_input: Any) -> str:
@@ -673,7 +674,10 @@ def canonicalize_semantic_category(
     for raw_fact in category_group.get("items", []):
         if not isinstance(raw_fact, Mapping):
             continue
-        if raw_fact.get("type") in policy.eligible_types and isinstance(raw_fact.get("value"), Mapping):
+        is_eligible_value = isinstance(raw_fact.get("value"), Mapping) or (
+            policy.allow_scalar_values and isinstance(raw_fact.get("value"), str)
+        )
+        if raw_fact.get("type") in policy.eligible_types and is_eligible_value:
             eligible_facts.append(_enrich_source_assertions(raw_fact))
         elif policy.collapse_other_exact:
             other_facts.append(_enrich_source_assertions(raw_fact))

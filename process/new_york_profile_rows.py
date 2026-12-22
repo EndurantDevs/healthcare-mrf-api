@@ -209,6 +209,12 @@ def _section_value(section, source_row, observed_on):
         for source_field, field in TEXT_FIELDS[section]
         if source_row[source_field].strip()
     }
+    if section == "boardCertification" and "certifying_board" in value_by_field:
+        cleaned_board = value_by_field["certifying_board"].lstrip("*").strip()
+        if cleaned_board:
+            value_by_field["certifying_board"] = cleaned_board
+        else:
+            value_by_field.pop("certifying_board", None)
     flags = []
     for source_field, field in DATE_FIELDS[section]:
         date_fields_by_name, date_flags = _date_fields(source_row[source_field], field, observed_on)

@@ -478,6 +478,8 @@ def test_protected_profile_uses_closed_normalized_strings_and_separate_generatio
     assert set(query["properties"]) == {
         "npi",
         "include_evidence",
+        "include_sources",
+        "debug",
         "include_sensitive",
         "categories",
         "category",

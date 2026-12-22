@@ -260,7 +260,7 @@ async def test_snapshot_and_source_drift_still_refuse(runtime, monkeypatch, faul
 @pytest.mark.asyncio
 async def test_legacy_no_publication_identity_is_not_invented(runtime):
     runtime.session.scalar.return_value = False
-    legacy = await npi.get_provider_profile(SimpleNamespace(args={}), str(NPI))
+    legacy = await npi.get_provider_profile(SimpleNamespace(args={"include_sources": "true"}), str(NPI))
     assert legacy.status == 200
     assert json.loads(legacy.body)["provider_profile"]["source_generations"] == {"cms_doctors": CMS_GENERATION}
     assert not runtime.session.info and snapshot.snapshot_cms_serving_generation("mrf") is None

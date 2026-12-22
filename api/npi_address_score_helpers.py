@@ -778,9 +778,11 @@ def _provider_profile_query_args(request_args: Mapping[str, Any]) -> dict[str, A
         for key in (
             "categories",
             "category",
+            "debug",
             "generation_id",
             "include_evidence",
             "include_sensitive",
+            "include_sources",
             "limit",
             "offset",
         )

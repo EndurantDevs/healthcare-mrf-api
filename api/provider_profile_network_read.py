@@ -175,6 +175,7 @@ async def read_managed_provider_profile(selector, *, excluded_network_ids, acces
     npi, query = selector
     schema = provider._runtime_db_schema()
     async with provider_profile_read_snapshot(provider.db, schema, include_detail=True) as session:
+        await provider.warm_profile_specialty_cache(session)
         connection = await session.connection()
         driver = (await connection.get_raw_connection()).driver_connection
         manifest = await resolve_network_serving_manifest(driver, api_read=True)

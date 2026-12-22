@@ -23,6 +23,7 @@ from api.provider_language import (
     fold_language_region_identity,
     normalize_language_value,
 )
+from api.provider_profile_display import is_meaningful_contact_value
 from process.provider_directory_profile import (
     PROFILE_FACT_EVIDENCE_LIMIT,
     PROFILE_FACT_LIMIT,
@@ -431,6 +432,8 @@ def _extract_practitioner_contacts(payload_by_field: Mapping[str, Any]) -> list[
         contact_by_field = {
             field_name: field_value for field_name, field_value in contact_entry.items() if field_value is not None
         }
+        if not is_meaningful_contact_value(contact_by_field):
+            continue
         contact_key = fact_key_hex(
             "|".join(
                 (

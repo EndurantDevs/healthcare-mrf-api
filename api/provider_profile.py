@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, MutableMapping
 
 from sqlalchemy import text
 
@@ -20,10 +20,12 @@ from api.provider_profile_canonical_affiliations import (
     canonicalize_academic_appointments_category,
     canonicalize_affiliations_category,
     canonicalize_network_participation_category,
+    canonicalize_organizations_category,
     canonicalize_privileges_category,
 )
 from api.provider_profile_canonical_clinical import (
     canonicalize_certifications_category,
+    canonicalize_demographics_category,
     canonicalize_specialties_category,
     canonicalize_training_category,
 )
@@ -48,6 +50,7 @@ from api.provider_profile_composer_parts import (
     _merge_fhir_profile_facts,
     _paginate_profile_category,
 )
+from api.provider_profile_display import is_meaningful_contact_value
 from api.provider_profile_enrichment import (
     fetch_nationwide_enrichment_projections,
     merge_nationwide_enrichment_projections,
@@ -135,19 +138,32 @@ def _canonicalize_profile_categories(
         ("training", canonicalize_training_category),
         ("privileges", canonicalize_privileges_category),
         ("affiliations", canonicalize_affiliations_category),
+        ("organizations", canonicalize_organizations_category),
+        ("demographics", canonicalize_demographics_category),
         ("network_participation", canonicalize_network_participation_category),
         ("academic_appointments", canonicalize_academic_appointments_category),
     ):
         canonicalizer(categories[category_name], fhir_source_rows=fhir_source_rows)
+    if "contact" in categories and isinstance(categories["contact"], MutableMapping):
+        contact_group = categories["contact"]
+        contact_group["items"] = [
+            profile_item
+            for profile_item in contact_group.get("items", [])
+            if not isinstance(profile_item, Mapping)
+            or profile_item.get("type") != "contact"
+            or is_meaningful_contact_value(profile_item.get("value"))
+        ]
+        if not contact_group["items"] and contact_group.get("availability") == "available":
+            contact_group["availability"] = "unavailable"
+        canonicalize_exact_category(contact_group)
     for category in (
         "services",
         "licenses",
-        "organizations",
-        "demographics",
         "publications",
         "professional_experience",
         "program_reports",
         "prescribing_authorizations",
+        "clinical_trials",
     ):
         if category in categories:
             canonicalize_exact_category(categories[category])
@@ -323,14 +339,14 @@ def _projection_evidence_payload(
     """Filter one source's evidence to records visible in the composed profile."""
     if not isinstance(source_evidence, Mapping):
         return None
-    source_payload = copy.deepcopy(source_evidence)
+    source_payload_by_key: dict[str, Any] = dict(copy.deepcopy(source_evidence))
     if provider_profile:
-        source_payload["records"] = [
+        source_payload_by_key["records"] = [
             source_record
-            for source_record in source_payload.get("records", [])
+            for source_record in source_payload_by_key.get("records", [])
             if isinstance(source_record, Mapping) and str(source_record.get("source_record_id")) in returned_record_ids
         ]
-    return source_payload
+    return source_payload_by_key
 
 
 _COMPATIBLE_FHIR_TYPES_BY_FACT: dict[str, tuple[str, ...]] = {
@@ -339,6 +355,9 @@ _COMPATIBLE_FHIR_TYPES_BY_FACT: dict[str, tuple[str, ...]] = {
     "specialty": ("specialty", "taxonomy_qualification"),
     "specialty_certification": ("board_certification", "qualification", "qualification_detail"),
     "board_certification": ("board_certification", "qualification", "qualification_detail"),
+    "credential": ("qualification_detail", "qualification"),
+    "qualification": ("credential", "qualification_detail"),
+    "qualification_detail": ("credential", "qualification"),
     "facility_affiliation": ("affiliation", "facility_affiliation"),
     "professional_affiliation": ("affiliation", "facility_affiliation"),
 }
@@ -419,14 +438,14 @@ def _fhir_evidence_payload(
     """Filter FHIR evidence to facts visible in the composed profile."""
     if not isinstance(fhir_evidence, Mapping):
         return None
-    fhir_payload = copy.deepcopy(fhir_evidence)
+    fhir_payload_by_key: dict[str, Any] = dict(copy.deepcopy(fhir_evidence))
     if not provider_profile:
-        return fhir_payload
+        return fhir_payload_by_key
     returned_fhir_keys = _returned_fhir_fact_keys(returned_items)
-    facts = fhir_payload.get("facts", {})
+    facts = fhir_payload_by_key.get("facts", {})
     if isinstance(facts, Mapping):
-        fhir_payload["facts"] = _filter_fhir_facts(facts, returned_fhir_keys)
-    return fhir_payload
+        fhir_payload_by_key["facts"] = _filter_fhir_facts(facts, returned_fhir_keys)
+    return fhir_payload_by_key
 
 
 def compose_provider_profile_evidence(

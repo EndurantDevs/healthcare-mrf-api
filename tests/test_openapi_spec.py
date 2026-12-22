@@ -558,22 +558,26 @@ def test_provider_profile_endpoint_documents_compact_and_paged_contracts():
     assert {
         "categories",
         "category",
+        "debug",
         "limit",
         "offset",
         "generation_id",
         "include_evidence",
         "include_sensitive",
+        "include_sources",
     } <= parameters_by_name.keys()
     assert parameters_by_name["category"]["schema"] == {"$ref": "#/components/schemas/ProviderProfileCategory"}
     assert parameters_by_name["limit"]["schema"]["maximum"] == 50
     assert parameters_by_name["generation_id"]["schema"]["pattern"] == ("^[0-9a-f]{64}$")
-    assert len(schemas["ProviderProfileCategory"]["enum"]) == 30
+    assert len(schemas["ProviderProfileCategory"]["enum"]) == 31
+    assert "clinical_trials" in schemas["ProviderProfileCategory"]["enum"]
     assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/ProviderProfileResponse"
     }
     assert operation["responses"]["409"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/ProviderProfileGenerationConflict"
     }
+    assert schemas["ProviderProfileFact"]["required"] == ["type", "display", "value"]
     display_description = schemas["ProviderProfileFact"]["properties"]["display"]["description"]
     assert display_description.startswith("Concise human-readable")
     assert "never contains serialized JSON" in display_description
@@ -583,13 +587,20 @@ def test_provider_profile_endpoint_documents_compact_and_paged_contracts():
     )
     summary = schemas["ProviderProfessionalSummary"]
     assert summary["additionalProperties"] is False
-    assert summary["required"] == ["label", "text", "authorship", "basis"]
+    assert summary["required"] == ["text"]
     assert summary["properties"]["label"]["enum"] == ["Generated professional summary"]
     assert summary["properties"]["authorship"]["enum"] == ["generated_from_structured_source_data"]
     basis_item = summary["properties"]["basis"]["items"]
     assert basis_item["additionalProperties"] is False
     assert basis_item["required"] == ["category", "item_id"]
     document = schemas["ProviderProfileDocument"]
+    assert document["required"] == [
+        "schema_version",
+        "composer_version",
+        "npi",
+        "generation_id",
+        "categories",
+    ]
     assert "professional_summary" not in document["required"]
     assert document["properties"]["professional_summary"] == {
         "$ref": "#/components/schemas/ProviderProfessionalSummary"

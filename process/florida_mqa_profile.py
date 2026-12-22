@@ -28,18 +28,8 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import click
 from dotenv import load_dotenv
-from sqlalchemy import (
-    ARRAY,
-    Date,
-    DateTime,
-    MetaData,
-    func,
-    select,
-    text,
-)
-from sqlalchemy import (
-    JSON as SQLAlchemyJSON,
-)
+from sqlalchemy import ARRAY, Date, DateTime, MetaData, func, select, text
+from sqlalchemy import JSON as SQLAlchemyJSON
 
 from db.models import (
     ProviderProfileArtifact,
@@ -139,6 +129,7 @@ STANDARD_CATEGORIES = (
     "prescribing_authorizations",
     "pharmacy_relationships",
     "program_reports",
+    "clinical_trials",
 )
 
 

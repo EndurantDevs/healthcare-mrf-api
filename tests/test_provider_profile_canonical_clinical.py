@@ -561,7 +561,8 @@ def test_training_visibility_isolation_and_same_source_multiplicity_guard():
     )
     assert len(_compose_category("training", [public_fact, private_fact], include_sensitive=True)) == 2
     assert len(_compose_category("training", [public_fact, private_fact], include_sensitive=False)) == 1
-    assert len(STANDARD_CATEGORIES) == 30
+    assert len(STANDARD_CATEGORIES) == 31
+    assert "clinical_trials" in STANDARD_CATEGORIES
 
 
 def test_certifications_va_nj_md_name_payloads():

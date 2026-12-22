@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
 from api.provider_profile_display import license_number
 from process.florida_mqa_profile import STANDARD_CATEGORIES
+
+_BARE_NUCC_CODE_RE = re.compile(r"^[0-9A-Z]{10}$")
 
 _FHIR_CATEGORY_BY_FACT = {
     "name": "identity",
@@ -44,6 +47,8 @@ _FHIR_CATEGORY_BY_FACT = {
     "medicare_part_d_prescriber": "program_reports",
     "cms_qpp_performance": "program_reports",
     "cms_care_compare_rating": "program_reports",
+    "clinical_trial_investigator": "clinical_trials",
+    "clinical_trial_leadership": "clinical_trials",
 }
 _PROFESSIONAL_SUMMARY_FACT_TYPES = {
     "identity": frozenset({"name"}),
@@ -102,6 +107,7 @@ def _professional_summary_item(
             or profile_item.get("sensitive") is True
             or profile_item.get("public_default") is False
             or any(spelling in f"{fact_type} {display}".casefold() for spelling in ("license", "licence"))
+            or (category == "specialties" and _BARE_NUCC_CODE_RE.fullmatch(display) is not None)
             or (isinstance(fact_value, Mapping) and license_number(fact_value) is not None)
         ):
             continue
