@@ -18,6 +18,10 @@ async def test_profile_source_catalog_identifies_only_registered_profile_importe
     assert profile_by_importer == {
         "cms-doctors": {"source_key": "cms-doctors", "display_name": "CMS Doctors & Clinicians"},
         "cms-order-referring": {"source_key": "cms-order-referring", "display_name": "CMS Order & Referring"},
+        "cms-open-payments-trials": {
+            "source_key": "cms-open-payments-trials",
+            "display_name": "CMS Open Payments Clinical Trials",
+        },
         "florida-mqa-profile": {"source_key": "florida-mqa", "display_name": "Florida MQA"},
         "massachusetts-borim-profile": {"source_key": "massachusetts-borim", "display_name": "Massachusetts BORIM"},
         "kentucky-kbml-profile": {"source_key": "kentucky-kbml", "display_name": "Kentucky KBML"},

@@ -9,6 +9,10 @@ from typing import Any
 PROFILE_SOURCES: dict[str, dict[str, str]] = {
     "cms-doctors": {"source_key": "cms-doctors", "display_name": "CMS Doctors & Clinicians"},
     "cms-order-referring": {"source_key": "cms-order-referring", "display_name": "CMS Order & Referring"},
+    "cms-open-payments-trials": {
+        "source_key": "cms-open-payments-trials",
+        "display_name": "CMS Open Payments Clinical Trials",
+    },
     "florida-mqa-profile": {"source_key": "florida-mqa", "display_name": "Florida MQA"},
     "massachusetts-borim-profile": {"source_key": "massachusetts-borim", "display_name": "Massachusetts BORIM"},
     "kentucky-kbml-profile": {"source_key": "kentucky-kbml", "display_name": "Kentucky KBML"},
@@ -163,6 +167,13 @@ STATE_PROFILE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "target_module": "process.cms_order_referring",
         "target_function": "import_profiles",
     },
+    "cms-open-payments-trials": {
+        "queue": "arq:CMSOpenPaymentsTrials",
+        "function": "control_single_job_start",
+        "payload": "control_wrapped",
+        "target_module": "process.cms_open_payments_trials",
+        "target_function": "import_profiles",
+    },
 }
 
 STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
@@ -185,6 +196,7 @@ STATE_PROFILE_CANCELABLE_IMPORTERS: frozenset[str] = frozenset(
         "oregon-omb-profile",
         "kansas-ksbha-profile",
         "cms-order-referring",
+        "cms-open-payments-trials",
     }
 )
 

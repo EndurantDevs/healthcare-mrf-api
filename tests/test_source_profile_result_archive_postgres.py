@@ -14,6 +14,7 @@ from sqlalchemy import insert, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from api import provider_profile_cms_open_payments_trials as open_payments_trials_serving
 from api import provider_profile_cms_order_referring as order_referring_serving
 from api import provider_profile_states as serving
 from db import models
@@ -601,9 +602,14 @@ async def _assert_reference_free_read(case, monkeypatch):
         database = Database(engine=case.engine, session_factory=case.sessions)
         patch.setattr(serving, "db", database)
         patch.setattr(order_referring_serving, "db", database)
+        patch.setattr(open_payments_trials_serving, "db", database)
         patch.setattr(serving.ProviderProfileSourcePublication.__table__, "schema", case.destination_schema)
         if case.importer == "cms-order-referring":
             restored = await order_referring_serving.fetch_cms_order_referring_projection(1234567890)
+            assert restored is not None
+            assert restored["source"]["source_key"] == archive.SOURCES[case.importer][0]
+        elif case.importer == "cms-open-payments-trials":
+            restored = await open_payments_trials_serving.fetch_cms_open_payments_trials_projection(1234567890)
             assert restored is not None
             assert restored["source"]["source_key"] == archive.SOURCES[case.importer][0]
         else:

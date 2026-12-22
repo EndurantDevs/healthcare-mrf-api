@@ -13,6 +13,7 @@ from sqlalchemy.dialects.postgresql import asyncpg as pg_asyncpg
 
 from process import (
     alabama_profile_store,
+    cms_open_payments_trials_store,
     cms_order_referring_store,
     colorado_profile_store,
     connecticut_profile_store,
@@ -69,6 +70,13 @@ def test_store_sql_bind_params(store_name: str, store_instance: SocrataProfileSt
 def test_cms_order_referring_bind_params() -> None:
     """Compile CMS Order & Referring retained-counts SQL and verify strictly expected bind parameters."""
     statement = cms_order_referring_store.store._retained_counts_statement("mrf")
+    for dialect in _DIALECTS:
+        assert _compiled_bind_keys(statement, dialect) == _EXPECTED_BASE_BIND_KEYS
+
+
+def test_cms_open_payments_trials_bind_params() -> None:
+    """Compile CMS Open Payments Clinical Trials retained-counts SQL and verify strictly expected bind parameters."""
+    statement = cms_open_payments_trials_store.store._retained_counts_statement("mrf")
     for dialect in _DIALECTS:
         assert _compiled_bind_keys(statement, dialect) == _EXPECTED_BASE_BIND_KEYS
 
