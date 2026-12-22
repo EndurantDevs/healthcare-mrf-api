@@ -195,7 +195,7 @@ async def test_profile_route_lean_default_strips_provenance_and_empty_categories
     lean_body_by_field = json.loads(lean_resp.body)
     assert "provider_profile_evidence" not in lean_body_by_field
     lean_profile_by_field = lean_body_by_field["provider_profile"]
-    assert lean_profile_by_field["composer_version"] == "provider-profile-composer/v15"
+    assert lean_profile_by_field["composer_version"] == "provider-profile-composer/v16"
     assert lean_profile_by_field["generation_id"]
     assert lean_profile_by_field["profile_as_of"] == "2026-12-21"
     for omitted_key in ("sources", "source_generations", "important_context"):
@@ -277,8 +277,8 @@ def test_managed_profile_query_accepts_include_sources_and_debug():
         ({"system": "phone", "value": "12345"}, False),
         ({"system": "phone", "value": "555-0100", "use": "work"}, True),
         ({"system": "fax", "value": "None"}, False),
-        ({"name": "Example Clinic", "address": {"line1": "1 Example Way"}}, True),
-        ({"name": "Example Annex"}, True),
+        ({"name": "Example Clinic", "address": {"line1": "1 Example Way"}}, False),
+        ({"name": "Example Annex"}, False),
         ({"name": "null"}, False),
         ("not reported", False),
         ("office@example.test", True),
@@ -361,7 +361,7 @@ def test_contact_filtering_in_composer_drops_bad_telecoms_and_keeps_endpoints():
     )
     assert composed_mixed is not None
     contact_types = [profile_item["type"] for profile_item in composed_mixed["categories"]["contact"]["items"]]
-    assert sorted(contact_types) == ["contact", "endpoint"]
+    assert sorted(contact_types) == ["endpoint"]
 
 
 def test_contact_filtering_in_fast_extract_and_evidence_sql():
@@ -426,11 +426,11 @@ def test_board_certification_display_cleanup_preserves_raw_assertions_and_ny_row
         for profile_item in composed["categories"]["certifications"]["items"]
     }
     abms_item = cert_items_by_record["ny:bc-1"]
-    assert abms_item["display"] == "American Board of INTERNAL MEDICINE — Internal Medicine"
+    assert abms_item["display"] == "American Board of Internal Medicine — Internal Medicine"
     assert abms_item["value"]["certifying_board"] == "AM BRD OF INTERNAL MEDICINE"
     assert abms_item["assertions"][0]["display"] == "*AM BRD OF INTERNAL MEDICINE — Internal Medicine"
     assert abms_item["assertions"][0]["value"]["certifying_board"] == "*AM BRD OF INTERNAL MEDICINE"
-    assert cert_items_by_record["b:bc-1"]["display"] == "American Osteopathic Board of FAMILY PHYSICIANS"
+    assert cert_items_by_record["b:bc-1"]["display"] == "American Osteopathic Board of Family Physicians"
     assert cert_items_by_record["b:bc-1"]["value"]["board_name"] == "AOA BRD OF FAMILY PHYSICIANS"
 
     ny_payload_by_field: Any = copy.deepcopy(NY_BASE_RESPONSE)
@@ -726,7 +726,8 @@ def test_organizations_case_insensitive_dedup_and_fences():
         fhir_profile=None,
     )
     assert bridged is not None
-    assert len(bridged["categories"]["organizations"]["items"]) == 3
+    assert len(bridged["categories"]["organizations"]["items"]) == 1
+    assert bridged["categories"]["organizations"]["items"][0]["value"]["npis"] == ["1234567893", "1999999992"]
 
 
 def test_organizations_same_tier_adopts_mixed_case_display_while_keeping_npi():
@@ -963,4 +964,4 @@ def test_clinical_trials_category_routes_and_exact_deduplicates():
     )
     assert investigator_item["assertion_count"] == 2
     assert any(trial_item["type"] == "clinical_trial_leadership" for trial_item in trial_items)
-    assert composer_parts.PROFILE_COMPOSER_VERSION == "provider-profile-composer/v15"
+    assert composer_parts.PROFILE_COMPOSER_VERSION == "provider-profile-composer/v16"

@@ -10,7 +10,9 @@ from typing import Any
 
 from api.provider_profile_canonical_core import (
     CanonicalPolicy,
+    absorb_subsumed_facts,
     canonicalize_semantic_category,
+    clean_entity_display_case,
     compact_text,
     default_preference_key,
     extract_location_parts,
@@ -357,6 +359,10 @@ def _organization_profile(fact_value: Mapping[str, Any]) -> dict[str, Any] | Non
     }
 
 
+def _has_uhc_record_lineage(fact_value: Mapping[str, Any]) -> bool:
+    return fact_value.get("tin_status") == "unavailable_from_uhc_source" or "source_lineage" in fact_value
+
+
 def _is_organization_compatible(left_fact: Mapping[str, Any], right_fact: Mapping[str, Any]) -> bool:
     if visibility_key(left_fact) != visibility_key(right_fact):
         return False
@@ -370,7 +376,10 @@ def _is_organization_compatible(left_fact: Mapping[str, Any], right_fact: Mappin
         return False
     if left_profile["address_status"] != right_profile["address_status"]:
         return False
-    for field_name in ("npi", "tax_id", "city", "state"):
+    if _has_uhc_record_lineage(left_fact["value"]) or _has_uhc_record_lineage(right_fact["value"]):
+        if left_profile["npi"] != right_profile["npi"]:
+            return False
+    for field_name in ("tax_id", "city", "state"):
         left_val, right_val = left_profile[field_name], right_profile[field_name]
         if left_val is not None and right_val is not None and left_val != right_val:
             return False
@@ -381,14 +390,13 @@ def _organization_core(fact: Mapping[str, Any]) -> tuple[Any, ...] | None:
     profile = _organization_profile(fact["value"])
     if profile is None:
         return None
+    state_fence = profile["state"] if profile["name"] in _GENERIC_FACILITY_NAMES else None
     return (
         profile["name"],
-        profile["npi"],
-        profile["tax_id"],
         profile["tin_status"],
         profile["address_status"],
-        profile["city"],
-        profile["state"],
+        profile["tax_id"],
+        state_fence,
     )
 
 
@@ -404,37 +412,130 @@ def _organization_corroborated_fields(facts: list[dict[str, Any]]) -> list[str]:
 
 
 def _copy_missing_organization_identifiers(merged_value: dict[str, Any], facts: list[dict[str, Any]]) -> None:
-    is_uhc_tin_unavailable = merged_value.get("tin_status") == "unavailable_from_uhc_source"
-    for field_name in ("npi", "tax_id"):
-        if (field_name == "tax_id" and is_uhc_tin_unavailable) or merged_value.get(field_name) not in (None, ""):
-            continue
+    if _has_uhc_record_lineage(merged_value):
+        return
+    distinct_npis = sorted(
+        {
+            compact_text(str(val["npi"]))
+            for member in facts
+            if isinstance((val := member.get("value")), Mapping)
+            and val.get("npi") not in (None, "")
+            and not isinstance(val.get("npi"), bool)
+        }
+    )
+    if distinct_npis:
+        if merged_value.get("npi") in (None, ""):
+            merged_value["npi"] = distinct_npis[0]
+        if len(distinct_npis) > 1:
+            merged_value["npis"] = distinct_npis
+    if merged_value.get("tax_id") in (None, ""):
         for member_fact in facts:
             member_value = member_fact.get("value")
-            if not isinstance(member_value, Mapping):
-                continue
-            candidate = member_value.get(field_name)
-            if candidate not in (None, "") and not isinstance(candidate, bool):
-                merged_value[field_name] = candidate
-                break
+            if isinstance(member_value, Mapping):
+                candidate = member_value.get("tax_id")
+                if candidate not in (None, "") and not isinstance(candidate, bool):
+                    merged_value["tax_id"] = candidate
+                    break
+
+
+_ORG_ABBREV_DISPLAY_RE = re.compile(
+    r"\b(?:hlth|ctr|cntr|med|hosp|hsp|phy|phys|specialsts|pcp|svcs|clnc)\b", re.IGNORECASE
+)
+
+
+def _best_organization_display(facts: list[dict[str, Any]], fallback: str) -> str:
+    candidates = [compact_text(fact.get("display")) for fact in facts if compact_text(fact.get("display"))]
+    if not candidates:
+        return clean_entity_display_case(fallback)
+    best = min(
+        candidates,
+        key=lambda disp: (
+            bool(_ORG_ABBREV_DISPLAY_RE.search(disp)),
+            disp.isupper(),
+            -len(disp),
+            disp,
+        ),
+    )
+    return clean_entity_display_case(best)
 
 
 def _finalize_merged_organization(merged_fact: dict[str, Any], facts: list[dict[str, Any]]) -> None:
     merged_value = merged_fact.get("value")
     if isinstance(merged_value, dict):
         _copy_missing_organization_identifiers(merged_value, facts)
-    current_display = str(merged_fact.get("display") or "").strip()
-    if not current_display or not current_display.isupper():
+    current_display = compact_text(merged_fact.get("display"))
+    merged_fact["display"] = _best_organization_display(facts, current_display)
+
+
+def _clean_facility_display(fact: dict[str, Any], *, is_affiliation: bool) -> None:
+    val = fact.get("value")
+    if is_affiliation and isinstance(val, Mapping) and val.get("facility_name"):
+        name = clean_entity_display_case(val["facility_name"])
+        city = clean_entity_display_case(val.get("city")) if val.get("city") else ""
+        state = normalize_state_code(val.get("state")) or ""
+        loc = ", ".join(part for part in (city, state) if part)
+        fact["display"] = f"{name} ({loc})" if loc else name
         return
-    mixed_displays = sorted(
-        {
-            str(fact.get("display") or "").strip()
-            for fact in facts
-            if str(fact.get("display") or "").strip() and not str(fact.get("display") or "").strip().isupper()
-        },
-        key=lambda display_text: (len(display_text), display_text),
-    )
-    if mixed_displays:
-        merged_fact["display"] = mixed_displays[0]
+    raw_display = compact_text(fact.get("display"))
+    if raw_display:
+        parts = [clean_entity_display_case(part) for part in raw_display.split("—") if part.strip()]
+        fact["display"] = " — ".join(parts) if parts else raw_display
+
+
+_ACCEPTANCE_STATUS_BY_CODE: dict[str, tuple[str, str]] = {
+    "newpt": ("newpt", "Accepting new patients"),
+    "newpatient": ("newpt", "Accepting new patients"),
+    "accepting": ("newpt", "Accepting new patients"),
+    "existptonly": ("existptonly", "Existing patients only"),
+    "existing": ("existptonly", "Existing patients only"),
+    "existptfam": ("existptfam", "Existing patients and family only"),
+    "nopt": ("nopt", "Not accepting new patients"),
+    "notaccepting": ("nopt", "Not accepting new patients"),
+}
+
+
+def _acceptance_profile(fact: Mapping[str, Any]) -> tuple[str, str | None, str | None] | None:
+    val = fact.get("value")
+    if not isinstance(val, Mapping):
+        return None
+    raw_code = compact_text(val.get("code") or val.get("status") or val.get("display") or val.get("text"))
+    folded_code = "".join(ch for ch in raw_code.casefold() if ch.isalnum())
+    status_pair = _ACCEPTANCE_STATUS_BY_CODE.get(folded_code)
+    if status_pair is None:
+        return None
+    raw_org = compact_text(val.get("organization_name"))
+    norm_org = normalize_facility_name(raw_org) if raw_org else None
+    clean_org = clean_entity_display_case(raw_org) if raw_org else None
+    return status_pair[0], norm_org, clean_org
+
+
+def _acceptance_partition_key(fact: Mapping[str, Any]) -> tuple[str, str | None] | None:
+    prof = _acceptance_profile(fact)
+    if prof is None:
+        return None
+    return prof[0], prof[1]
+
+
+def _finalize_acceptance_display(merged_fact: dict[str, Any], _facts: list[dict[str, Any]]) -> None:
+    prof = _acceptance_profile(merged_fact)
+    if prof is None:
+        return
+    label = _ACCEPTANCE_STATUS_BY_CODE[prof[0]][1]
+    merged_fact["display"] = f"{label} — {prof[2]}" if prof[2] else label
+
+
+_ACCEPTANCE_POLICY = CanonicalPolicy(
+    domain_tag="accepting_patients/v1",
+    eligible_types=frozenset({"new_patient_acceptance"}),
+    is_compatible=lambda left_fact, right_fact: (
+        _acceptance_partition_key(left_fact) is not None
+        and _acceptance_partition_key(left_fact) == _acceptance_partition_key(right_fact)
+    ),
+    core_identity=_acceptance_partition_key,
+    corroborated_fields=lambda facts: ["new_patient_acceptance"],
+    post_merge=_finalize_acceptance_display,
+    partition_key=_acceptance_partition_key,
+)
 
 
 _PRIVILEGES_POLICY = CanonicalPolicy(
@@ -459,6 +560,7 @@ _ORGANIZATIONS_POLICY = CanonicalPolicy(
     core_identity=_organization_core,
     corroborated_fields=_organization_corroborated_fields,
     post_merge=_finalize_merged_organization,
+    allow_same_source_merge=True,
     collapse_other_exact=True,
 )
 _NETWORK_ENROLLMENT_POLICY = CanonicalPolicy(
@@ -487,6 +589,9 @@ def canonicalize_privileges_category(
 ) -> None:
     """Semantically canonicalize hospital staff privileges with campus/state guards."""
     canonicalize_semantic_category(category_group, _PRIVILEGES_POLICY, fhir_source_rows=fhir_source_rows)
+    for item in category_group.get("items", []):
+        if isinstance(item, dict) and item.get("type") in _PRIVILEGES_POLICY.eligible_types:
+            _clean_facility_display(item, is_affiliation=False)
 
 
 def canonicalize_affiliations_category(
@@ -496,6 +601,42 @@ def canonicalize_affiliations_category(
 ) -> None:
     """Semantically canonicalize facility and professional affiliations with CCN fences."""
     canonicalize_semantic_category(category_group, _AFFILIATIONS_POLICY, fhir_source_rows=fhir_source_rows)
+    for item in category_group.get("items", []):
+        if isinstance(item, dict) and item.get("type") in _AFFILIATIONS_POLICY.eligible_types:
+            _clean_facility_display(item, is_affiliation=True)
+
+
+def annotate_privilege_affiliation_overlap(
+    privileges_group: Mapping[str, Any],
+    affiliations_group: Mapping[str, Any],
+) -> None:
+    """Mark facility affiliations corroborated by a matching staff privilege record."""
+    privilege_keys: set[tuple[str, str | None]] = set()
+    privilege_names: set[str] = set()
+    for privilege_fact in privileges_group.get("items", []):
+        if (
+            isinstance(privilege_fact, Mapping)
+            and isinstance(privilege_fact.get("value"), Mapping)
+            and privilege_fact.get("sensitive") is not True
+            and privilege_fact.get("public_default") is not False
+        ):
+            prof = _facility_profile(privilege_fact["value"], is_affiliation=False)
+            if prof["name"]:
+                privilege_keys.add((prof["name"], prof["state"]))
+                privilege_names.add(prof["name"])
+    if not privilege_names:
+        return
+    for affiliation_fact in affiliations_group.get("items", []):
+        if not isinstance(affiliation_fact, Mapping) or not isinstance(affiliation_fact.get("value"), dict):
+            continue
+        prof = _facility_profile(affiliation_fact["value"], is_affiliation=True)
+        if not prof["name"]:
+            continue
+        is_matched = (prof["name"], prof["state"]) in privilege_keys or (
+            prof["name"] not in _GENERIC_FACILITY_NAMES and prof["name"] in privilege_names
+        )
+        if is_matched:
+            affiliation_fact["value"]["corroborated_by_staff_privileges"] = True
 
 
 def canonicalize_organizations_category(
@@ -503,8 +644,52 @@ def canonicalize_organizations_category(
     *,
     fhir_source_rows: Iterable[Mapping[str, Any]] = (),
 ) -> None:
-    """Case-insensitively canonicalize organizations while fencing NPI, TIN, and location status."""
+    """Canonicalize organizations across Type-2 NPIs while preserving UHC status and TIN fences."""
     canonicalize_semantic_category(category_group, _ORGANIZATIONS_POLICY, fhir_source_rows=fhir_source_rows)
+    for item in category_group.get("items", []):
+        if isinstance(item, dict) and item.get("type") == "organization":
+            _finalize_merged_organization(item, [item])
+
+
+def canonicalize_accepting_patients_category(
+    category_group: MutableMapping[str, Any],
+    *,
+    fhir_source_rows: Iterable[Mapping[str, Any]] = (),
+) -> None:
+    """Deduplicate new-patient acceptance by normalized status and organization name."""
+    fhir_rows = list(fhir_source_rows)
+    canonicalize_semantic_category(category_group, _ACCEPTANCE_POLICY, fhir_source_rows=fhir_rows)
+    acceptance_facts = list(category_group.get("items", []))
+    for acceptance_fact in acceptance_facts:
+        if isinstance(acceptance_fact, dict) and acceptance_fact.get("type") == "new_patient_acceptance":
+            _finalize_acceptance_display(acceptance_fact, [acceptance_fact])
+    scoped_fact_by_vis_status: dict[tuple[Any, str], dict[str, Any]] = {}
+    for acceptance_fact in acceptance_facts:
+        if (
+            isinstance(acceptance_fact, dict)
+            and (prof := _acceptance_profile(acceptance_fact)) is not None
+            and prof[1] is not None
+        ):
+            scoped_fact_by_vis_status.setdefault((visibility_key(acceptance_fact), prof[0]), acceptance_fact)
+    if not scoped_fact_by_vis_status:
+        return
+    subsumed_by_scoped_id: dict[int, list[dict[str, Any]]] = {}
+    retained_facts: list[Any] = []
+    for acceptance_fact in acceptance_facts:
+        if (
+            isinstance(acceptance_fact, dict)
+            and (prof := _acceptance_profile(acceptance_fact)) is not None
+            and prof[1] is None
+            and (scoped_fact := scoped_fact_by_vis_status.get((visibility_key(acceptance_fact), prof[0]))) is not None
+        ):
+            subsumed_by_scoped_id.setdefault(id(scoped_fact), []).append(acceptance_fact)
+            continue
+        retained_facts.append(acceptance_fact)
+    for scoped_fact in scoped_fact_by_vis_status.values():
+        absorbed_facts = subsumed_by_scoped_id.get(id(scoped_fact))
+        if absorbed_facts:
+            absorb_subsumed_facts(scoped_fact, absorbed_facts, fhir_source_rows=fhir_rows)
+    category_group["items"] = retained_facts
 
 
 def canonicalize_network_participation_category(

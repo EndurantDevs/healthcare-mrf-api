@@ -442,12 +442,12 @@ def test_composer_version_v15_preserves_standard_categories_and_fences_generatio
     )
     current = compose_provider_profile(SYNTHETIC_NPI, state_projection=projection, fhir_profile=None)
     assert current is not None
-    assert current["composer_version"] == "provider-profile-composer/v15"
+    assert current["composer_version"] == "provider-profile-composer/v16"
     assert set(current["categories"].keys()) == set(STANDARD_CATEGORIES)
     assert len(current["categories"]) == len(STANDARD_CATEGORIES) == 31
     assert "clinical_trials" in current["categories"]
     with monkeypatch.context() as previous_ctx:
-        previous_ctx.setattr(composer_parts, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v14")
+        previous_ctx.setattr(composer_parts, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v15")
         previous = compose_provider_profile(SYNTHETIC_NPI, state_projection=projection, fhir_profile=None)
     assert previous is not None
     assert previous["generation_id"] != current["generation_id"]

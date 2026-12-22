@@ -614,6 +614,41 @@ def test_provider_profile_endpoint_documents_compact_and_paged_contracts():
     }
 
 
+def test_provider_profile_overview_openapi_contract():
+    """Lock the additive ProviderProfileOverview schema on ProviderProfileDocument."""
+    spec = load_openapi_document(OPENAPI_PATH)
+    schemas = spec["components"]["schemas"]
+    document = schemas["ProviderProfileDocument"]
+    assert "overview" not in document["required"]
+    assert document["properties"]["overview"] == {"$ref": "#/components/schemas/ProviderProfileOverview"}
+    overview_schema = schemas["ProviderProfileOverview"]
+    assert overview_schema["additionalProperties"] is False
+    assert {
+        "display_name",
+        "credentials",
+        "gender",
+        "primary_specialty",
+        "additional_specialties",
+        "board_certified",
+        "board_certifications",
+        "medical_school",
+        "training",
+        "hospitals",
+        "languages",
+        "accepting_new_patients",
+        "primary_phone",
+        "licenses",
+        "medicare_enrolled",
+        "years_in_practice",
+    } <= set(overview_schema["properties"])
+    assert overview_schema["properties"]["accepting_new_patients"]["enum"] == [
+        "accepting",
+        "existing_only",
+        "not_accepting",
+        "mixed",
+    ]
+
+
 def test_npi_near_documents_exact_cursor_page_identity():
     spec = load_openapi_document(OPENAPI_PATH)
     operation = spec["paths"]["/npi/near/"]["get"]

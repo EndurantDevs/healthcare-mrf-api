@@ -15,7 +15,7 @@ from datetime import date
 from typing import Any
 
 from api.provider_language_merge import _apply_provenance, _provenance_sets
-from api.provider_profile_canonical_core import normalize_state_code
+from api.provider_profile_canonical_core import clean_entity_display_case, normalize_state_code
 
 _INSTITUTION_ALIASES = {"eastern va med schl": "eastern virginia medical school"}
 _TRAILING_LOCATION_RE = re.compile(
@@ -199,10 +199,12 @@ def _institution_key(value: object) -> str | None:
     return normalized_school
 
 
+def _raw_institution(value: Mapping) -> Any:
+    return value.get("institution") or value.get("school_name") or value.get("reported_school_location")
+
+
 def _school_state(fact_value: Mapping) -> str | None:
-    _normalized_school, extracted_state = _normalize_school(
-        fact_value.get("institution") or fact_value.get("school_name")
-    )
+    _normalized_school, extracted_state = _normalize_school(_raw_institution(fact_value))
     if extracted_state is not None:
         return extracted_state
     return normalize_state_code(
@@ -243,7 +245,7 @@ def _graduation_year(value: Mapping) -> int | None:
 
 
 def _education_core(value: Mapping) -> tuple[str, int] | None:
-    institution = _institution_key(value.get("institution") or value.get("school_name"))
+    institution = _institution_key(_raw_institution(value))
     year = _graduation_year(value)
     return (institution, year) if institution and year is not None else None
 
@@ -258,7 +260,7 @@ def _value_key(value: Mapping) -> str:
         for field, field_value in value.items()
         if field not in {"jurisdiction", "as_of", "source_path", "school_name"}
     }
-    institution, extracted_state = _normalize_school(value.get("institution") or value.get("school_name"))
+    institution, extracted_state = _normalize_school(_raw_institution(value))
     if institution:
         comparable_value_by_field["institution"] = institution
     school_state = extracted_state or normalize_state_code(
@@ -385,9 +387,7 @@ def _preferred_fact(facts: list[dict]) -> dict:
 
 def _corroborated_fields(facts: list[dict]) -> list[str]:
     """Identify shared claims, without promoting source agreement to verification."""
-    institutions = {
-        _institution_key(fact["value"].get("institution") or fact["value"].get("school_name")) for fact in facts
-    }
+    institutions = {_institution_key(_raw_institution(fact["value"])) for fact in facts}
     years = {_graduation_year(fact["value"]) for fact in facts}
     fields = []
     if None not in institutions and len(institutions) == 1:
@@ -429,6 +429,50 @@ def _merged_fact(facts: list[dict], core_count: int) -> dict:
     return merged
 
 
+def _absorb_year_only_groups(groups: list[list[dict]]) -> list[list[dict]]:
+    """Absorb CMS year-only rows into a unique anchored school row with the exact same year."""
+    anchored_by_vis_year: dict[tuple[tuple[bool, bool], int], list[int]] = {}
+    for idx, group_facts in enumerate(groups):
+        sample = group_facts[0]
+        core = _education_core(sample["value"])
+        if core is not None:
+            anchored_by_vis_year.setdefault((_visibility(sample), core[1]), []).append(idx)
+    absorbed_indices: set[int] = set()
+    for idx, group_facts in enumerate(groups):
+        sample = group_facts[0]
+        if "cms_doctors" not in (sample.get("source_kinds") or ()):
+            continue
+        val = sample["value"]
+        inst = _institution_key(_raw_institution(val))
+        year = _graduation_year(val)
+        if inst is not None or year is None or val.get("degree") or val.get("graduation_date"):
+            continue
+        targets = anchored_by_vis_year.get((_visibility(sample), year), [])
+        if len(targets) == 1:
+            groups[targets[0]].extend(group_facts)
+            absorbed_indices.add(idx)
+    return [group_facts for idx, group_facts in enumerate(groups) if idx not in absorbed_indices]
+
+
+def _clean_education_display(fact: dict) -> None:
+    raw_display = str(fact.get("display") or "").strip()
+    if "graduation_year_in_future" in (fact.get("quality_flags") or ()):
+        return
+    val = fact.get("value")
+    if not isinstance(val, Mapping):
+        return
+    raw_inst = _raw_institution(val)
+    inst_str = str(raw_inst).strip() if isinstance(raw_inst, str) else ""
+    inst_clean = None if not inst_str or _institution_key(inst_str) is None else clean_entity_display_case(inst_str)
+    year = _graduation_year(val)
+    alpha_chars = [ch for ch in raw_display if ch.isalpha()]
+    disp_is_all_caps = bool(alpha_chars) and (sum(1 for ch in alpha_chars if ch.isupper()) / len(alpha_chars)) >= 0.85
+    if inst_clean and (raw_display.startswith("Reported medical school:") or disp_is_all_caps):
+        fact["display"] = f"{inst_clean} ({year})" if year is not None else inst_clean
+    elif inst_clean is None and year is not None and raw_display.startswith("Reported graduation year:"):
+        fact["display"] = f"Graduation year: {year}"
+
+
 def canonicalize_education_category(group: MutableMapping) -> None:
     """Merge compatible school/year facts only in the composed public profile."""
     education_facts = []
@@ -438,16 +482,14 @@ def canonicalize_education_category(group: MutableMapping) -> None:
             education_facts.append(_source_assertions(fact))
         else:
             other_facts.append(fact)
-    groups = _matching_groups(education_facts)
+    groups = _absorb_year_only_groups(_matching_groups(education_facts))
     core_counts = Counter(
         (_visibility(group_facts[0]), _education_core(group_facts[0]["value"])) for group_facts in groups
     )
-    group["items"] = [
-        *other_facts,
-        *(
-            _merged_fact(
-                group_facts, core_counts[(_visibility(group_facts[0]), _education_core(group_facts[0]["value"]))]
-            )
-            for group_facts in groups
-        ),
+    merged_items = [
+        _merged_fact(group_facts, core_counts[(_visibility(group_facts[0]), _education_core(group_facts[0]["value"]))])
+        for group_facts in groups
     ]
+    for item in merged_items:
+        _clean_education_display(item)
+    group["items"] = [*other_facts, *merged_items]

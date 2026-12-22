@@ -23,7 +23,7 @@ from api.provider_profile_public_facts import (
 from process.florida_mqa_profile import PROFILE_SCHEMA_VERSION, STANDARD_CATEGORIES
 from process.provider_profile_reported_range import normalize_projected_state_facts
 
-PROFILE_COMPOSER_VERSION = "provider-profile-composer/v15"
+PROFILE_COMPOSER_VERSION = "provider-profile-composer/v16"
 
 _LEAN_PROFILE_TOP_KEYS = (
     "schema_version",
@@ -31,6 +31,7 @@ _LEAN_PROFILE_TOP_KEYS = (
     "npi",
     "generation_id",
     "profile_as_of",
+    "overview",
     "category_pagination",
 )
 _LEAN_ITEM_KEYS = ("type", "display", "value")
@@ -351,18 +352,25 @@ def _merge_fhir_profile_facts(
                 "qualification",
                 "taxonomy_qualification",
                 "qualification_detail",
+                "credential",
+                "role",
             }
             or not profile_items
         ):
             _merge_fhir_fact_group(categories[category], fact_type, group, profile_items)
             continue
         profile_items_by_public_fact: dict[tuple[str, str], list[Any]] = {}
+        dropped_count = 0
         for profile_item in profile_items:
             fact_value = profile_item.get("value") if isinstance(profile_item, Mapping) else None
             public_fact = _public_fhir_fact(normalized_fact_type, fact_value)
+            if public_fact is None:
+                dropped_count += 1
+                continue
             profile_items_by_public_fact.setdefault(public_fact, []).append(profile_item)
-        source_total = int(group.get("total") or len(profile_items))
-        is_partition_complete = not group.get("truncated") and source_total == len(profile_items)
+        source_total = max(0, int(group.get("total") or len(profile_items)) - dropped_count)
+        kept_total = len(profile_items) - dropped_count
+        is_partition_complete = not group.get("truncated") and source_total == kept_total
         for (
             public_fact_type,
             public_category,
@@ -438,6 +446,90 @@ def _language_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _contact_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    fact_type = str(item.get("type") or "")
+    val = item.get("value")
+    sys_name = str(val.get("system") or "").casefold() if isinstance(val, Mapping) else ""
+    rank_map = {"phone": 0, "fax": 1, "email": 2, "url": 3, "sms": 4, "pager": 5}
+    kind_rank = 6 if fact_type == "endpoint" else rank_map.get(sys_name, 5)
+    return (kind_rank, str(item.get("display") or "").casefold(), _canonical_item_key(item))
+
+
+def _specialty_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    val = item.get("value")
+    is_primary = isinstance(val, Mapping) and (
+        val.get("primary") is True or str(val.get("role") or "").casefold() == "primary"
+    )
+    indep = int(item.get("independent_source_count") or 0)
+    return (not is_primary, -indep, str(item.get("display") or "").casefold(), _canonical_item_key(item))
+
+
+def _certification_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    fact_type = str(item.get("type") or "")
+    rank = (
+        0
+        if fact_type in {"board_certification", "specialty_certification"}
+        else (1 if fact_type == "credential" else 2)
+    )
+    return (rank, str(item.get("display") or "").casefold(), _canonical_item_key(item))
+
+
+def _organization_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    indep = int(item.get("independent_source_count") or 0)
+    assertions = int(item.get("assertion_count") or 0)
+    return (-indep, -assertions, str(item.get("display") or "").casefold(), _canonical_item_key(item))
+
+
+def _service_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    fact_type = str(item.get("type") or "")
+    val = item.get("value")
+    if fact_type == "cms_procedure_utilization":
+        return (0, str(item.get("display") or "").casefold(), _canonical_item_key(item))
+    if fact_type == "medicare_part_b_procedure" and isinstance(val, Mapping):
+        benes = int(val.get("total_beneficiaries") or 0)
+        svcs = int(val.get("total_services") or 0)
+        return (1, -benes, -svcs, _canonical_item_key(item))
+    return (2, str(item.get("display") or "").casefold(), _canonical_item_key(item))
+
+
+def _training_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    val = item.get("value")
+    year_num = 0
+    if isinstance(val, Mapping):
+        for field in ("completion_year", "end_year", "completion_date", "attendance_end"):
+            raw = str(val.get(field) or "")
+            if len(raw) >= 4 and raw[:4].isdigit():
+                year_num = int(raw[:4])
+                break
+            if len(raw) == 10 and raw[6:].isdigit():
+                year_num = int(raw[6:])
+                break
+    return (-year_num, str(item.get("display") or "").casefold(), _canonical_item_key(item))
+
+
+def _education_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    val = item.get("value")
+    has_school = isinstance(val, Mapping) and bool(
+        val.get("institution") or val.get("school_name") or val.get("reported_school_location")
+    )
+    grad_year = 0
+    if isinstance(val, Mapping) and isinstance(val.get("graduation_year"), int):
+        grad_year = val["graduation_year"]
+    return (not has_school, -grad_year, str(item.get("display") or "").casefold(), _canonical_item_key(item))
+
+
+_CATEGORY_SORT_KEYS: dict[str, Any] = {
+    "languages": _language_sort_key,
+    "contact": _contact_sort_key,
+    "specialties": _specialty_sort_key,
+    "certifications": _certification_sort_key,
+    "organizations": _organization_sort_key,
+    "services": _service_sort_key,
+    "training": _training_sort_key,
+    "education": _education_sort_key,
+}
+
+
 def _finalize_category_group(
     npi: int,
     category: str,
@@ -459,7 +551,7 @@ def _finalize_category_group(
         normalized_item_by_field = dict(profile_item)
         normalized_item_by_field["item_id"] = _stable_item_id(npi, category, normalized_item_by_field)
         normalized_items.append(normalized_item_by_field)
-    sort_key_fn = _language_sort_key if category == "languages" else _canonical_item_key
+    sort_key_fn = _CATEGORY_SORT_KEYS.get(category, _canonical_item_key)
     group["items"] = sorted(normalized_items, key=sort_key_fn)
     group["total"] = len(group["items"])
     group["returned"] = len(group["items"])
