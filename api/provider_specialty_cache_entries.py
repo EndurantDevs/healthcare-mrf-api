@@ -146,7 +146,12 @@ def is_privilege_denied_error(error: BaseException) -> bool:
     return False
 
 
-async def load_dynamic_specialty_entries_by_variant(session, key_variants: SpecialtyKeyVariants) -> SpecialtyEntries:
+async def load_dynamic_specialty_entries_by_variant(
+    session,
+    key_variants: SpecialtyKeyVariants,
+    *,
+    on_synonym_privilege_denied: Callable[[], None] | None = None,
+) -> SpecialtyEntries:
     """Load DB-backed NUCC and synonym specialty aliases, preserving NUCC on synonym 42501."""
     import logging
 
@@ -165,6 +170,8 @@ async def load_dynamic_specialty_entries_by_variant(session, key_variants: Speci
                 "preserving NUCC specialty tier",
                 exc_info=True,
             )
+            if on_synonym_privilege_denied is not None:
+                on_synonym_privilege_denied()
             return entries_by_variant
         raise
     entries_by_variant.update(synonym_entries)
