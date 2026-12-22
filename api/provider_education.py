@@ -14,7 +14,6 @@ from datetime import date
 
 from api.provider_language_merge import _apply_provenance, _provenance_sets
 
-
 _INSTITUTION_ALIASES = {"eastern va med schl": "eastern virginia medical school"}
 
 
@@ -64,7 +63,7 @@ def _graduation_year(value: Mapping) -> int | None:
 
 
 def _education_core(value: Mapping) -> tuple[str, int] | None:
-    institution = _institution_key(value.get("institution"))
+    institution = _institution_key(value.get("institution") or value.get("school_name"))
     year = _graduation_year(value)
     return (institution, year) if institution and year is not None else None
 
@@ -74,8 +73,12 @@ def _visibility(fact: Mapping) -> tuple[bool, bool]:
 
 
 def _value_key(value: Mapping) -> str:
-    comparable_value_by_field = dict(value)
-    institution = _institution_key(value.get("institution"))
+    comparable_value_by_field = {
+        field: field_value
+        for field, field_value in value.items()
+        if field not in {"jurisdiction", "as_of", "source_path", "school_name"}
+    }
+    institution = _institution_key(value.get("institution") or value.get("school_name"))
     if institution:
         comparable_value_by_field["institution"] = institution
     return json.dumps(comparable_value_by_field, sort_keys=True, default=str, separators=(",", ":"))
@@ -90,12 +93,28 @@ def _is_compatible(left: Mapping, right: Mapping) -> bool:
     if core is None or core != _education_core(right_value):
         return False
     left_date, right_date = left_value.get("graduation_date"), right_value.get("graduation_date")
-    if left_date and right_date and "year" not in (
-        left_value.get("graduation_date_precision"), right_value.get("graduation_date_precision"),
-    ) and left_date != right_date:
+    if (
+        left_date
+        and right_date
+        and "year"
+        not in (
+            left_value.get("graduation_date_precision"),
+            right_value.get("graduation_date_precision"),
+        )
+        and left_date != right_date
+    ):
         return False
     for field in left_value.keys() & right_value.keys():
-        if field in {"institution", "graduation_year", "graduation_date", "graduation_date_precision"}:
+        if field in {
+            "institution",
+            "school_name",
+            "graduation_year",
+            "graduation_date",
+            "graduation_date_precision",
+            "jurisdiction",
+            "as_of",
+            "source_path",
+        }:
             continue
         left_detail, right_detail = left_value[field], right_value[field]
         if left_detail in (None, "") or right_detail in (None, ""):
@@ -111,11 +130,14 @@ def _source_assertions(fact: Mapping) -> dict:
     _kinds, source_ids, record_ids = _provenance_sets([fact])
     if record_ids and not _kinds:
         enriched_fact["source_kinds"] = ["state_regulator"]
-    assertions = enriched_fact.get("assertions") or [{
-        "source_kind": source_kind,
-        "assertion_type": fact.get("assertion_type"),
-        "verification_status": fact.get("verification_status"),
-    } for source_kind in enriched_fact.get("source_kinds", [])]
+    assertions = enriched_fact.get("assertions") or [
+        {
+            "source_kind": source_kind,
+            "assertion_type": fact.get("assertion_type"),
+            "verification_status": fact.get("verification_status"),
+        }
+        for source_kind in enriched_fact.get("source_kinds", [])
+    ]
     for assertion in assertions:
         if "value" in assertion:
             continue
@@ -141,7 +163,8 @@ def _matching_groups(facts: list[dict]) -> list[list[dict]]:
     # ponytail: Pairwise matching is per provider; index school/year if large histories emerge.
     candidates_by_index = {
         index: {
-            other_index for other_index, other in enumerate(groups)
+            other_index
+            for other_index, other in enumerate(groups)
             if other_index != index and _is_compatible(group[0], other[0])
         }
         for index, group in enumerate(groups)
@@ -152,10 +175,7 @@ def _matching_groups(facts: list[dict]) -> list[list[dict]]:
         if index in consumed_indices:
             continue
         member_indices = {index, *candidates_by_index[index]}
-        if all(
-            candidates_by_index[member] == member_indices - {member}
-            for member in member_indices
-        ):
+        if all(candidates_by_index[member] == member_indices - {member} for member in member_indices):
             consumed_indices.update(member_indices)
             matched_groups.append([fact for member in sorted(member_indices) for fact in groups[member]])
         else:
@@ -165,16 +185,21 @@ def _matching_groups(facts: list[dict]) -> list[list[dict]]:
 
 
 def _preferred_fact(facts: list[dict]) -> dict:
-    return min(facts, key=lambda fact: (
-        -sum(value not in (None, "") for value in fact["value"].values()),
-        "state_regulator" not in fact.get("source_kinds", []),
-        json.dumps(fact, sort_keys=True, default=str),
-    ))
+    return min(
+        facts,
+        key=lambda fact: (
+            -sum(value not in (None, "") for value in fact["value"].values()),
+            "state_regulator" not in fact.get("source_kinds", []),
+            json.dumps(fact, sort_keys=True, default=str),
+        ),
+    )
 
 
 def _corroborated_fields(facts: list[dict]) -> list[str]:
     """Identify shared claims, without promoting source agreement to verification."""
-    institutions = {_institution_key(fact["value"].get("institution")) for fact in facts}
+    institutions = {
+        _institution_key(fact["value"].get("institution") or fact["value"].get("school_name")) for fact in facts
+    }
     years = {_graduation_year(fact["value"]) for fact in facts}
     fields = []
     if None not in institutions and len(institutions) == 1:
@@ -192,9 +217,19 @@ def _merged_fact(facts: list[dict], core_count: int) -> dict:
     if merged.get("assertions"):
         merged["assertions"].sort(key=lambda assertion: json.dumps(assertion, sort_keys=True))
     merged["assertion_count"] = max(
-        len(record_ids), *(int(fact.get("assertion_count") or 1) for fact in facts),
+        len(record_ids),
+        *(int(fact.get("assertion_count") or 1) for fact in facts),
     )
     merged["quality_flags"] = sorted({flag for fact in facts for flag in fact.get("quality_flags", [])})
+    if len(facts) > 1 and isinstance(merged.get("value"), dict):
+        distinct_jurisdictions = {
+            _text_key(fact["value"]["jurisdiction"])
+            for fact in facts
+            if fact["value"].get("jurisdiction") not in (None, "")
+        }
+        if len(distinct_jurisdictions) > 1:
+            merged["value"].pop("jurisdiction", None)
+            merged["value"].pop("as_of", None)
     if len(facts) > 1 and len(merged.get("assertions", [])) > 1:
         merged["corroborated_fields"] = _corroborated_fields(facts)
     core = _education_core(preferred["value"])
@@ -216,12 +251,14 @@ def canonicalize_education_category(group: MutableMapping) -> None:
             other_facts.append(fact)
     groups = _matching_groups(education_facts)
     core_counts = Counter(
-        (_visibility(group_facts[0]), _education_core(group_facts[0]["value"]))
-        for group_facts in groups
+        (_visibility(group_facts[0]), _education_core(group_facts[0]["value"])) for group_facts in groups
     )
-    group["items"] = [*other_facts, *(
-        _merged_fact(group_facts, core_counts[
-            (_visibility(group_facts[0]), _education_core(group_facts[0]["value"]))
-        ])
-        for group_facts in groups
-    )]
+    group["items"] = [
+        *other_facts,
+        *(
+            _merged_fact(
+                group_facts, core_counts[(_visibility(group_facts[0]), _education_core(group_facts[0]["value"]))]
+            )
+            for group_facts in groups
+        ),
+    ]

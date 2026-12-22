@@ -7,21 +7,23 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tests.provider_profile_snapshot_test_support import stub_provider_profile_snapshot as stub_provider_profile_snapshot
-
 from api import provider_profile as profile_api
 from api import provider_profile_cms as cms_api
+from api import provider_profile_composer_parts as composer
 from api.endpoint import npi as npi_api
 from api.provider_profile_composer_parts import _existing_items_by_fhir_key
-from api import provider_profile_composer_parts as composer
 from db.models import CMSDoctorEducation
-
+from tests.provider_profile_snapshot_test_support import (
+    stub_provider_profile_snapshot as stub_provider_profile_snapshot,
+)
 
 NPI = 1000000004
 CMS_GENERATION = "c" * 64
 
 
-def _education_row(key="school-a", school="Example Medical School", year=2001, *, generation=CMS_GENERATION, flags=None):
+def _education_row(
+    key="school-a", school="Example Medical School", year=2001, *, generation=CMS_GENERATION, flags=None
+):
     return {
         "education_key": key,
         "medical_school": school,
@@ -72,7 +74,9 @@ def _compose_projection(projection, **options):
     return profile_api.compose_provider_profile(NPI, state_projection=projection, fhir_profile=None, **options)
 
 
-@pytest.mark.parametrize(("school", "year"), [("Example Medical School", None), (None, 2001), ("Example Medical School", 2001)])
+@pytest.mark.parametrize(
+    ("school", "year"), [("Example Medical School", None), (None, 2001), ("Example Medical School", 2001)]
+)
 def test_cms_preserves_partial_reported_education(school, year):
     cms_projection = _cms_projection(_education_row(school=school, year=year))
     profile_item = cms_projection["items"][0]
@@ -113,7 +117,15 @@ def test_source_manifest_is_visible_in_evidence():
 async def test_loader_distinguishes_absent_table_and_rows(monkeypatch):
     database = SimpleNamespace(
         scalar=AsyncMock(side_effect=[None, None, "mrf.cms_doctor_education", None, "mrf.cms_doctor_education", None]),
-        all=AsyncMock(side_effect=[[], [SimpleNamespace(_mapping=_education_row()), SimpleNamespace(_mapping=_education_row("school-b", "Second School"))]]),
+        all=AsyncMock(
+            side_effect=[
+                [],
+                [
+                    SimpleNamespace(_mapping=_education_row()),
+                    SimpleNamespace(_mapping=_education_row("school-b", "Second School")),
+                ],
+            ]
+        ),
     )
     monkeypatch.setattr(cms_api, "db", database)
 
@@ -184,26 +196,39 @@ def test_cms_only_generation_has_no_state_source():
 
 
 def test_distinct_schools_preserve_state_and_fhir():
-    projection = cms_api.merge_cms_education_projection(NPI, _state_projection(), _cms_projection(
-        _education_row(), _education_row("school-b", "Second School"),
-    ))
+    projection = cms_api.merge_cms_education_projection(
+        NPI,
+        _state_projection(),
+        _cms_projection(
+            _education_row(),
+            _education_row("school-b", "Second School"),
+        ),
+    )
     fhir_profile_by_field = {
         "generation_id": "fhir-generation",
         "facts": {"name": {"items": [{"value": {"text": "Alex Example"}, "source_ids": ["payer-a"]}]}},
         "sources": [{"source_id": "payer-a", "label": "Example Directory"}],
     }
-    provider_profile = profile_api.compose_provider_profile(NPI, state_projection=projection, fhir_profile=fhir_profile_by_field)
+    provider_profile = profile_api.compose_provider_profile(
+        NPI, state_projection=projection, fhir_profile=fhir_profile_by_field
+    )
     education_items = provider_profile["categories"]["education"]["items"]
 
     assert len(education_items) == 3
     assert len({profile_item["item_id"] for profile_item in education_items}) == 3
     assert provider_profile["categories"]["identity"]["items"][0]["source_kinds"] == ["provider_directory_fhir"]
-    assert provider_profile["source_generations"] == {"state_regulator": "state-generation", "cms_doctors": CMS_GENERATION, "provider_directory_fhir": "fhir-generation"}
+    assert provider_profile["source_generations"] == {
+        "state_regulator": "state-generation",
+        "cms_doctors": CMS_GENERATION,
+        "provider_directory_fhir": "fhir-generation",
+    }
     assert projection["evidence"]["records"][0]["source_record_id"] == "state-school"
 
 
 def test_equal_education_unions_assertions_and_evidence():
-    state_projection = _state_projection(education_value={"institution": "Example Medical School", "graduation_year": 2001})
+    state_projection = _state_projection(
+        education_value={"institution": "Example Medical School", "graduation_year": 2001}
+    )
     cms_projection = _cms_projection()
     projection = cms_api.merge_cms_education_projection(NPI, state_projection, cms_projection)
     provider_profile = _compose_projection(projection)
@@ -215,7 +240,9 @@ def test_equal_education_unions_assertions_and_evidence():
     assert profile_item["assertion_count"] == 2
     assert {assertion["source_kind"] for assertion in profile_item["assertions"]} == {"cms_doctors", "state_regulator"}
     assert set(profile_item["source_record_ids"]) == {"state-school", cms_projection["items"][0]["source_record_id"]}
-    evidence = profile_api.compose_provider_profile_evidence(state_projection=projection, fhir_evidence=None, provider_profile=provider_profile)
+    evidence = profile_api.compose_provider_profile_evidence(
+        state_projection=projection, fhir_evidence=None, provider_profile=provider_profile
+    )
     assert len(evidence["sources"]["state_regulator"]["records"]) == 1
     assert len(evidence["sources"]["cms_doctors"]["records"]) == 1
     repeated = cms_api.merge_cms_education_projection(NPI, projection, cms_projection)
@@ -224,15 +251,19 @@ def test_equal_education_unions_assertions_and_evidence():
 
 
 def test_full_state_date_corroborates_year_without_losing_date():
-    state_projection = _state_projection(education_value={"institution": "Example Medical School", "graduation_date": "2001-06-01"})
+    state_projection = _state_projection(
+        education_value={"institution": "Example Medical School", "graduation_date": "2001-06-01"}
+    )
     projection = cms_api.merge_cms_education_projection(NPI, state_projection, _cms_projection())
-    profile_item, = _compose_projection(projection)["categories"]["education"]["items"]
+    (profile_item,) = _compose_projection(projection)["categories"]["education"]["items"]
     assert profile_item["value"]["graduation_date"] == "2001-06-01"
     assert profile_item["corroborated_fields"] == ["institution", "graduation_year"]
 
 
 def test_equal_education_keeps_grouped_state_evidence():
-    state_projection = _state_projection(education_value={"institution": "Example Medical School", "graduation_year": 2001})
+    state_projection = _state_projection(
+        education_value={"institution": "Example Medical School", "graduation_year": 2001}
+    )
     del state_projection["profile"]["categories"]["education"]["items"][0]["source_record_id"]
     projection = cms_api.merge_cms_education_projection(NPI, state_projection, _cms_projection())
     provider_profile = _compose_projection(projection)
@@ -243,22 +274,43 @@ def test_equal_education_keeps_grouped_state_evidence():
 
 
 def test_cms_survives_missing_state_payload():
-    projection = cms_api.merge_cms_education_projection(NPI, {"profile": None, "generation_id": "state-generation"}, _cms_projection())
+    projection = cms_api.merge_cms_education_projection(
+        NPI, {"profile": None, "generation_id": "state-generation"}, _cms_projection()
+    )
     provider_profile = _compose_projection(projection)
     assert len(provider_profile["categories"]["education"]["items"]) == 1
-    assert provider_profile["source_generations"] == {"state_regulator": "state-generation", "cms_doctors": CMS_GENERATION}
+    assert provider_profile["source_generations"] == {
+        "state_regulator": "state-generation",
+        "cms_doctors": CMS_GENERATION,
+    }
 
 
 def test_cms_pagination_filters_visible_evidence():
-    projection = cms_api.merge_cms_education_projection(NPI, _state_projection(), _cms_projection(
-        _education_row(), _education_row("school-b", "Second School"),
-    ))
+    projection = cms_api.merge_cms_education_projection(
+        NPI,
+        _state_projection(),
+        _cms_projection(
+            _education_row(),
+            _education_row("school-b", "Second School"),
+        ),
+    )
     seen_record_ids = set()
     for page_offset in range(3):
-        provider_profile = _compose_projection(projection, page_category="education", page_limit=1, page_offset=page_offset)
+        provider_profile = _compose_projection(
+            projection, page_category="education", page_limit=1, page_offset=page_offset
+        )
         profile_item = provider_profile["categories"]["education"]["items"][0]
-        evidence = profile_api.compose_provider_profile_evidence(state_projection=projection, fhir_evidence=None, provider_profile=provider_profile, page_category="education")
-        visible_record_ids = {source_record["source_record_id"] for source_payload in evidence["sources"].values() for source_record in source_payload["records"]}
+        evidence = profile_api.compose_provider_profile_evidence(
+            state_projection=projection,
+            fhir_evidence=None,
+            provider_profile=provider_profile,
+            page_category="education",
+        )
+        visible_record_ids = {
+            source_record["source_record_id"]
+            for source_payload in evidence["sources"].values()
+            for source_record in source_payload["records"]
+        }
         assert visible_record_ids == set(profile_item["source_record_ids"])
         assert not seen_record_ids.intersection(visible_record_ids)
         seen_record_ids.update(visible_record_ids)
@@ -268,7 +320,9 @@ def test_cms_pagination_filters_visible_evidence():
 def test_category_filter_omits_cms_records():
     projection = cms_api.merge_cms_education_projection(NPI, None, _cms_projection())
     provider_profile = _compose_projection(projection, requested_categories=["identity"])
-    evidence = profile_api.compose_provider_profile_evidence(state_projection=projection, fhir_evidence=None, provider_profile=provider_profile)
+    evidence = profile_api.compose_provider_profile_evidence(
+        state_projection=projection, fhir_evidence=None, provider_profile=provider_profile
+    )
     assert evidence["sources"]["cms_doctors"]["records"] == []
     unfiltered = profile_api.compose_provider_profile_evidence(state_projection=projection, fhir_evidence=None)
     assert len(unfiltered["sources"]["cms_doctors"]["records"]) == 1
@@ -276,17 +330,30 @@ def test_category_filter_omits_cms_records():
 
 def test_generation_changes_preserve_fact_identity():
     first_projection = cms_api.merge_cms_education_projection(NPI, None, _cms_projection())
-    next_projection = cms_api.merge_cms_education_projection(NPI, None, _cms_projection(_education_row(generation="d" * 64)))
+    next_projection = cms_api.merge_cms_education_projection(
+        NPI, None, _cms_projection(_education_row(generation="d" * 64))
+    )
     first_profile = _compose_projection(first_projection)
     next_profile = _compose_projection(next_projection)
     assert first_profile["generation_id"] != next_profile["generation_id"]
-    assert first_profile["categories"]["education"]["items"][0]["item_id"] == next_profile["categories"]["education"]["items"][0]["item_id"]
-    assert first_projection["cms_evidence"]["records"][0]["source_record_id"] != next_projection["cms_evidence"]["records"][0]["source_record_id"]
+    assert (
+        first_profile["categories"]["education"]["items"][0]["item_id"]
+        == next_profile["categories"]["education"]["items"][0]["item_id"]
+    )
+    assert (
+        first_projection["cms_evidence"]["records"][0]["source_record_id"]
+        != next_projection["cms_evidence"]["records"][0]["source_record_id"]
+    )
 
 
 def test_fhir_index_respects_explicit_cms_provenance():
     cms_item = _cms_projection()["items"][0]
-    legacy_state_item_by_field = {"type": "name", "value": "Example", "source_record_id": "state-name", "source_kinds": ["provider_directory_fhir"]}
+    legacy_state_item_by_field = {
+        "type": "name",
+        "value": "Example",
+        "source_record_id": "state-name",
+        "source_kinds": ["provider_directory_fhir"],
+    }
     _existing_items_by_fhir_key({"items": [cms_item, legacy_state_item_by_field]})
     assert cms_item["source_kinds"] == ["cms_doctors"]
     assert legacy_state_item_by_field["source_kinds"] == ["provider_directory_fhir", "state_regulator"]
@@ -305,7 +372,9 @@ async def test_cms_route_serves_and_fences_pages(monkeypatch):
     assert first_body["provider_profile"]["source_generations"] == {"cms_doctors": CMS_GENERATION}
     assert len(first_body["provider_profile_evidence"]["sources"]["cms_doctors"]["records"]) == 1
     request.args["generation_id"] = first_body["provider_profile"]["generation_id"]
-    projection_loader.return_value = cms_api.merge_cms_education_projection(NPI, None, _cms_projection(_education_row(generation="d" * 64)))
+    projection_loader.return_value = cms_api.merge_cms_education_projection(
+        NPI, None, _cms_projection(_education_row(generation="d" * 64))
+    )
     next_response = await npi_api.get_provider_profile(request, str(NPI))
     assert next_response.status == 409
     assert json.loads(next_response.body)["error"] == "provider_profile_generation_changed"
@@ -350,7 +419,11 @@ def test_cms_credentials_deduplicate_and_filter_physical_source_evidence():
     seen_credentials = set()
     for offset in range(2):
         profile = _compose_projection(
-            projection, requested_categories=["certifications"], page_category="certifications", page_limit=1, page_offset=offset,
+            projection,
+            requested_categories=["certifications"],
+            page_category="certifications",
+            page_limit=1,
+            page_offset=offset,
         )
         fact = profile["categories"]["certifications"]["items"][0]
         seen_credentials.add(fact["value"])
@@ -395,10 +468,12 @@ def test_cms_credentials_preserve_fhir_issuer_period_and_source_generation_fence
     assert next(fact for fact in facts if fact["type"] == "qualification_detail")["value"] == qualification_by_field
     assert profile["categories"]["licenses"]["items"] == []
     assert profile["source_generations"]["cms_doctors"] == CMS_GENERATION
-    assert profile["composer_version"] == "provider-profile-composer/v12"
+    assert profile["composer_version"] == "provider-profile-composer/v13"
     current_generation = profile["generation_id"]
-    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v11")
-    previous_profile = profile_api.compose_provider_profile(NPI, state_projection=projection, fhir_profile=fhir_by_field)
+    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v12")
+    previous_profile = profile_api.compose_provider_profile(
+        NPI, state_projection=projection, fhir_profile=fhir_by_field
+    )
     assert previous_profile["generation_id"] != current_generation
     assert previous_profile["source_generations"] == profile["source_generations"]
     with pytest.raises(RuntimeError, match="generation_mixed"):
@@ -407,19 +482,25 @@ def test_cms_credentials_preserve_fhir_issuer_period_and_source_generation_fence
 
 @pytest.mark.asyncio
 async def test_cms_composer_change_rejects_previous_page_for_identical_source(monkeypatch):
-    projection = cms_api.merge_cms_education_projection(NPI, None, cms_api._cms_projection(NPI, [], [_credential_row(1, "MD")]))
+    projection = cms_api.merge_cms_education_projection(
+        NPI, None, cms_api._cms_projection(NPI, [], [_credential_row(1, "MD")])
+    )
     monkeypatch.setattr(npi_api, "fetch_provider_profile_projection", AsyncMock(return_value=projection))
     monkeypatch.setattr(npi_api, "_fetch_provider_directory_profile_map", AsyncMock(return_value={}))
     request = SimpleNamespace(args={"category": "certifications", "limit": "1"})
-    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v11")
+    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v12")
     previous = await npi_api.get_provider_profile(request, str(NPI))
     previous_profile = json.loads(previous.body)["provider_profile"]
     assert previous.status == 200
-    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v12")
+    monkeypatch.setattr(composer, "PROFILE_COMPOSER_VERSION", "provider-profile-composer/v13")
     current = await npi_api.get_provider_profile(request, str(NPI))
     current_profile = json.loads(current.body)["provider_profile"]
     assert current.status == 200
-    assert previous_profile["source_generations"] == current_profile["source_generations"] == {"cms_doctors": CMS_GENERATION}
+    assert (
+        previous_profile["source_generations"]
+        == current_profile["source_generations"]
+        == {"cms_doctors": CMS_GENERATION}
+    )
     assert previous_profile["generation_id"] != current_profile["generation_id"]
     request.args["generation_id"] = previous_profile["generation_id"]
     rejected = await npi_api.get_provider_profile(request, str(NPI))

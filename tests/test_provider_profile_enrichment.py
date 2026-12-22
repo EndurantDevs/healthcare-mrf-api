@@ -343,7 +343,12 @@ def test_composition_merges_fhir_without_state_misattribution():
     assert profile is not None
     assert profile["categories"]["program_reports"]["total"] == 4
     assert profile["categories"]["services"]["total"] == 3
-    assert profile["categories"]["network_participation"]["total"] == 2
+    assert profile["categories"]["network_participation"]["total"] == 1
+    enrollment_item = profile["categories"]["network_participation"]["items"][0]
+    assert enrollment_item["type"] == "pecos_medicare_enrollment"
+    assert enrollment_item["assertion_count"] == 2
+    assert enrollment_item["source_kinds"] == ["cms_pecos_enrollment", "provider_directory_fhir"]
+    assert enrollment_item["corroborated_fields"] == ["enrolled"]
     assert profile["categories"]["specialties"]["total"] == 2
     assert profile["categories"]["pharmacy_relationships"]["availability"] == "unavailable"
 
@@ -405,7 +410,7 @@ def test_composition_evidence_source_filter_and_pagination_invariance():
     assert filtered is not None
     assert filtered["categories"]["program_reports"]["total"] == 4
     assert filtered["categories"]["services"]["total"] == 3
-    assert filtered["categories"]["network_participation"]["total"] == 2
+    assert filtered["categories"]["network_participation"]["total"] == 1
     assert filtered["categories"]["specialties"]["total"] == 2
 
 

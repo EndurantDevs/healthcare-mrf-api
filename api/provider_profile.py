@@ -16,6 +16,17 @@ from api.provider_language_merge import (
     canonicalize_language_category,
     evidence_value_key,
 )
+from api.provider_profile_canonical_affiliations import (
+    canonicalize_academic_appointments_category,
+    canonicalize_affiliations_category,
+    canonicalize_network_participation_category,
+    canonicalize_privileges_category,
+)
+from api.provider_profile_canonical_clinical import (
+    canonicalize_certifications_category,
+    canonicalize_specialties_category,
+    canonicalize_training_category,
+)
 from api.provider_profile_cms import (
     fetch_cms_education_projection,
     merge_cms_education_projection,
@@ -102,6 +113,43 @@ async def fetch_provider_profile_projection(npi: int, *, include_cms_directory: 
     return projection
 
 
+def _canonicalize_profile_categories(
+    categories: Mapping[str, Any],
+    fhir_profile: Mapping[str, Any] | None,
+    language_availability: str,
+) -> None:
+    """Run domain and exact canonicalizers over every composed profile category."""
+    fhir_source_rows = list(_fhir_source_rows(fhir_profile))
+    canonicalize_education_category(categories["education"])
+    for category_name, canonicalizer in (
+        ("specialties", canonicalize_specialties_category),
+        ("certifications", canonicalize_certifications_category),
+        ("training", canonicalize_training_category),
+        ("privileges", canonicalize_privileges_category),
+        ("affiliations", canonicalize_affiliations_category),
+        ("network_participation", canonicalize_network_participation_category),
+        ("academic_appointments", canonicalize_academic_appointments_category),
+    ):
+        canonicalizer(categories[category_name], fhir_source_rows=fhir_source_rows)
+    for category in (
+        "services",
+        "licenses",
+        "organizations",
+        "demographics",
+        "publications",
+        "professional_experience",
+        "program_reports",
+        "prescribing_authorizations",
+    ):
+        if category in categories:
+            canonicalize_exact_category(categories[category])
+    canonicalize_language_category(
+        categories["languages"],
+        fhir_source_rows=fhir_source_rows,
+        fallback_availability=language_availability,
+    )
+
+
 def compose_provider_profile(
     npi: int,
     *,
@@ -123,29 +171,7 @@ def compose_provider_profile(
     )
     _merge_fhir_profile_facts(categories, fhir_profile)
     _append_fhir_sources(profile, fhir_profile)
-    canonicalize_education_category(categories["education"])
-    for category in (
-        "training",
-        "specialties",
-        "services",
-        "certifications",
-        "licenses",
-        "privileges",
-        "academic_appointments",
-        "professional_experience",
-        "publications",
-        "organizations",
-        "affiliations",
-        "demographics",
-        "network_participation",
-        "program_reports",
-    ):
-        canonicalize_exact_category(categories[category])
-    canonicalize_language_category(
-        categories["languages"],
-        fhir_source_rows=_fhir_source_rows(fhir_profile),
-        fallback_availability=language_availability,
-    )
+    _canonicalize_profile_categories(categories, fhir_profile, language_availability)
     _finalize_profile_categories(
         profile,
         npi,
@@ -299,16 +325,37 @@ def _projection_evidence_payload(
     return source_payload
 
 
+_COMPATIBLE_FHIR_TYPES_BY_FACT: dict[str, tuple[str, ...]] = {
+    "pecos_medicare_enrollment": ("medicare_enrollment",),
+    "medicare_specialty": ("specialty", "taxonomy_qualification"),
+    "specialty": ("specialty", "taxonomy_qualification"),
+    "specialty_certification": ("board_certification", "qualification", "qualification_detail"),
+    "board_certification": ("board_certification", "qualification", "qualification_detail"),
+    "facility_affiliation": ("affiliation", "facility_affiliation"),
+    "professional_affiliation": ("affiliation", "facility_affiliation"),
+}
+
+
 def _returned_fhir_fact_keys(
     returned_items: Iterable[Mapping[str, Any]],
 ) -> set[tuple[str, str]]:
     """Return canonical FHIR fact keys represented by visible profile items."""
-    returned_fhir_keys = set()
+    returned_fhir_keys: set[tuple[str, str]] = set()
     for profile_item in returned_items:
         has_fhir_source = "provider_directory_fhir" in profile_item.get("source_kinds", [])
+        fact_type = str(profile_item.get("type") or "")
         if has_fhir_source or not profile_item.get("source_record_id"):
-            fact_type = str(profile_item.get("type") or "")
             returned_fhir_keys.add((fact_type, evidence_value_key(fact_type, profile_item.get("value"))))
+        if not has_fhir_source:
+            continue
+        candidate_types = {fact_type, *_COMPATIBLE_FHIR_TYPES_BY_FACT.get(fact_type, ())}
+        for assertion in profile_item.get("assertions") or ():
+            if not isinstance(assertion, Mapping):
+                continue
+            if assertion.get("source_kind") != "provider_directory_fhir" or "value" not in assertion:
+                continue
+            for candidate_type in candidate_types:
+                returned_fhir_keys.add((candidate_type, evidence_value_key(candidate_type, assertion["value"])))
     return returned_fhir_keys
 
 
