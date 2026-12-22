@@ -23,7 +23,7 @@ from api.provider_profile_public_facts import (
 from process.florida_mqa_profile import PROFILE_SCHEMA_VERSION, STANDARD_CATEGORIES
 from process.provider_profile_reported_range import normalize_projected_state_facts
 
-PROFILE_COMPOSER_VERSION = "provider-profile-composer/v14"
+PROFILE_COMPOSER_VERSION = "provider-profile-composer/v15"
 
 _LEAN_PROFILE_TOP_KEYS = (
     "schema_version",
@@ -422,6 +422,22 @@ def _fhir_source_rows(
     return (profile_source for profile_source in fhir_profile.get("sources", []) if isinstance(profile_source, Mapping))
 
 
+def _language_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    raw_val = item.get("value")
+    val_by_field: Mapping[str, Any] = raw_val if isinstance(raw_val, Mapping) else {}
+    raw_codes = val_by_field.get("codes")
+    primary_code = ""
+    if isinstance(raw_codes, list) and raw_codes and isinstance(raw_codes[0], Mapping):
+        primary_code = str(raw_codes[0].get("code") or "").split("-", 1)[0].casefold()
+    return (
+        not bool(val_by_field.get("preferred")),
+        primary_code != "en",
+        "codes" not in val_by_field,
+        str(item.get("display") or "").casefold(),
+        _canonical_item_key(item),
+    )
+
+
 def _finalize_category_group(
     npi: int,
     category: str,
@@ -443,7 +459,8 @@ def _finalize_category_group(
         normalized_item_by_field = dict(profile_item)
         normalized_item_by_field["item_id"] = _stable_item_id(npi, category, normalized_item_by_field)
         normalized_items.append(normalized_item_by_field)
-    group["items"] = sorted(normalized_items, key=_canonical_item_key)
+    sort_key_fn = _language_sort_key if category == "languages" else _canonical_item_key
+    group["items"] = sorted(normalized_items, key=sort_key_fn)
     group["total"] = len(group["items"])
     group["returned"] = len(group["items"])
     group["truncated"] = bool(group.pop("_source_truncated", False))

@@ -469,8 +469,8 @@ async def _assert_rebuilt_profile_and_api_query(
     composed = compose_provider_profile(VALID_NPI, state_projection=None, fhir_profile=prof_by_field)
     assert composed is not None
     assert [lang_item["display"] for lang_item in composed["categories"]["languages"]["items"]] == [
-        "English (en)",
-        "Spanish (es)",
+        "English",
+        "Spanish",
     ]
     assert composed["categories"]["telehealth"]["items"][0]["display"] == "Telehealth: Yes"
     org_names = sorted(org_item["display"] for org_item in composed["categories"]["organizations"]["items"])

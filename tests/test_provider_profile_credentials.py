@@ -24,9 +24,7 @@ def _identifier(code: str, value: str) -> dict:
         "value": {
             "identifiers": [
                 {
-                    "type_codes": [
-                        {"system": _TYPE_SYSTEM, "code": code}
-                    ],
+                    "type_codes": [{"system": _TYPE_SYSTEM, "code": code}],
                     "value": value,
                 }
             ],
@@ -89,9 +87,7 @@ def test_composer_places_exact_credential_facts_in_public_categories():
         category: {item["type"]: item["display"] for item in group["items"]}
         for category, group in profile["categories"].items()
     }
-    assert facts_by_category["licenses"] == {
-        "license": "License number: SYNTHETIC-123"
-    }
+    assert facts_by_category["licenses"] == {"license": "License number: SYNTHETIC-123"}
     assert facts_by_category["specialties"] == {
         "area_of_expertise": "Clinical specialty",
         "taxonomy_qualification": "Family Medicine (207Q00000X)",
@@ -144,14 +140,9 @@ def _summary_group(*profile_items: dict) -> dict:
 
 
 def _summary_state_projection() -> dict:
-    categories_by_key = {
-        category: {"availability": "unavailable", "items": []}
-        for category in STANDARD_CATEGORIES
-    }
+    categories_by_key = {category: {"availability": "unavailable", "items": []} for category in STANDARD_CATEGORIES}
     categories_by_key["identity"] = _summary_group(
-        _summary_fact(
-            "name", "Practitioner name: Alex Example", {"text": "Alex Example"}
-        )
+        _summary_fact("name", "Practitioner name: Alex Example", {"text": "Alex Example"})
     )
     categories_by_key["education"] = _summary_group(
         _summary_fact(
@@ -202,9 +193,7 @@ def _summary_fhir_profile() -> dict:
     return {
         "generation_id": "directory-generation",
         "facts": {
-            "credential": {
-                "items": [_coded("credential", "Doctor of Medicine", code="MD")]
-            },
+            "credential": {"items": [_coded("credential", "Doctor of Medicine", code="MD")]},
             "specialty": {
                 "items": [
                     {
@@ -226,15 +215,7 @@ def _summary_fhir_profile() -> dict:
                     }
                 ]
             },
-            "language": {
-                "items": [
-                    {
-                        "value": {
-                            "codes": [{"code": "es", "display": "Spanish"}]
-                        }
-                    }
-                ]
-            },
+            "language": {"items": [{"value": {"codes": [{"code": "es", "display": "Spanish"}]}}]},
         },
     }
 
@@ -255,7 +236,7 @@ def test_complete_profile_gets_deterministic_public_professional_summary():
             "Public source records list Alex Example and report these professional "
             "details: Doctor of Medicine (MD); Family Medicine (207Q00000X); "
             "Education: Example Medical School (2001); Estimated years in practice: "
-            "20 (as of 2026-08-13); Spanish (es)."
+            "20 (as of 2026-08-13); Spanish."
         ),
         "authorship": "generated_from_structured_source_data",
         "basis": [

@@ -372,6 +372,21 @@ def _mapping_summary(value: Mapping[str, Any]) -> str:
     return ""
 
 
+def _language_display(value: Mapping[str, Any]) -> str:
+    raw_codes = value.get("codes")
+    if isinstance(raw_codes, list):
+        labels: list[str] = []
+        for coding in raw_codes:
+            label = (
+                (_direct_label(coding) or _text(coding.get("code"))) if isinstance(coding, Mapping) else _text(coding)
+            )
+            if label:
+                labels.append(label)
+        if labels:
+            return "; ".join(dict.fromkeys(labels))
+    return _direct_label(value)
+
+
 def _list_summary(value: list[Any]) -> str:
     labels = [_code_label(item) if isinstance(item, Mapping) else _text(item) for item in value]
     return "; ".join(dict.fromkeys(label for label in labels if label))
@@ -415,7 +430,7 @@ def display_value(fact_type: str, fact_value: Any) -> str:
         if specialized_display:
             return specialized_display
     if fact_type == "language":
-        language_display = _joined_code_labels(fact_value.get("codes"))
+        language_display = _language_display(fact_value)
         if language_display:
             return language_display
     if fact_type in {"specialty", "role"}:

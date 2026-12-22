@@ -110,7 +110,7 @@ def _assert_canonical_french(profile_by_field: dict) -> dict:
     language_group_by_field = profile_by_field["categories"]["languages"]
     assert language_group_by_field["total"] == 2
     french_fact_by_field = next(
-        language_fact for language_fact in language_group_by_field["items"] if language_fact["display"] == "French (fr)"
+        language_fact for language_fact in language_group_by_field["items"] if language_fact["display"] == "French"
     )
     assert french_fact_by_field["type"] == "language"
     assert french_fact_by_field["value"] == {
@@ -261,12 +261,12 @@ def test_language_normalizer_marks_incompatible_source_representations():
 def test_language_composer_keeps_ambiguous_labels_as_readable_text():
     profile_by_field = compose_provider_profile(
         1000000004,
-        state_projection={"profile": _state_profile("CAPE VERDEAN CREOLE")},
+        state_projection={"profile": _state_profile("CREOLE")},
         fhir_profile={
             "facts": {
                 "language": {
                     "items": [
-                        _fhir_language_fact({"text": "  cape   verdean creole  "}),
+                        _fhir_language_fact({"text": "  creole  "}),
                     ]
                 }
             },
@@ -276,8 +276,8 @@ def test_language_composer_keeps_ambiguous_labels_as_readable_text():
     )
 
     language_fact_by_field = profile_by_field["categories"]["languages"]["items"][0]
-    assert language_fact_by_field["display"] == "Cape Verdean Creole"
-    assert language_fact_by_field["value"] == {"text": "Cape Verdean Creole"}
+    assert language_fact_by_field["display"] == "Creole"
+    assert language_fact_by_field["value"] == {"text": "Creole"}
     assert "codes" not in language_fact_by_field["value"]
 
 
@@ -309,7 +309,7 @@ def test_language_code_wins_a_source_code_display_conflict_without_hiding_it():
     )
 
     language_fact_by_field = profile_by_field["categories"]["languages"]["items"][0]
-    assert language_fact_by_field["display"] == "French (fr)"
+    assert language_fact_by_field["display"] == "French"
     assert language_fact_by_field["value"]["normalization_warning"] == ("source_code_display_mismatch")
 
 
@@ -475,5 +475,5 @@ def test_language_normalizer_and_merger_cover_castilian_asl_fro_and_region_foldi
         requested_categories=["languages"],
     )
     language_items = profile["categories"]["languages"]["items"]
-    assert [language_item["display"] for language_item in language_items] == ["English (en)", "Spanish (es)"]
+    assert [language_item["display"] for language_item in language_items] == ["English", "Spanish"]
     assert all(language_item["independent_source_count"] == 2 for language_item in language_items)

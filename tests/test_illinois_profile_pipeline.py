@@ -226,8 +226,8 @@ def test_bind_illinois_provider_and_compose_serving_profile():
     composed = compose_provider_profile(SYNTHETIC_NPI, state_projection=merged, fhir_profile=None)
     assert composed is not None
     assert [lang_item["display"] for lang_item in composed["categories"]["languages"]["items"]] == [
-        "French (fr)",
-        "Spanish (es)",
+        "French",
+        "Spanish",
     ]
     for category_name in ("privileges", "certifications", "education", "training", "licenses"):
         assert len(composed["categories"][category_name]["items"]) == 1

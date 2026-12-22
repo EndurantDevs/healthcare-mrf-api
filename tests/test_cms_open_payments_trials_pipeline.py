@@ -808,7 +808,7 @@ async def test_profile_endpoint_serves_clinical_trials_and_stable_generation(mon
 
     lean_body_by_field = json.loads((await handler(SimpleNamespace(args={}), str(SYNTHETIC_NPI_A))).body)
     lean_profile_by_field = lean_body_by_field["provider_profile"]
-    assert lean_profile_by_field["composer_version"] == "provider-profile-composer/v14"
+    assert lean_profile_by_field["composer_version"] == "provider-profile-composer/v15"
     assert "provider_profile_evidence" not in lean_body_by_field
     assert "sources" not in lean_profile_by_field
     lean_trial_item = lean_profile_by_field["categories"]["clinical_trials"]["items"][0]

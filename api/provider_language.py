@@ -4,340 +4,51 @@
 
 from __future__ import annotations
 
+import html
 import re
-import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
+from api.provider_language_synonyms import (
+    CODE_BY_ALIAS,
+    DISPLAY_BY_CODE,
+    LANGUAGE_BY_LABEL_KEY,
+    NON_LANGUAGE_LABEL_KEYS,
+    NON_LANGUAGE_PATTERN_RE,
+    PARENT_BY_CHILD_CODE,
+    SPACE_SPLITTABLE_LANGUAGE_KEYS,
+    UNKNOWN_CODE_KEYS,
+    language_label_key,
+)
+
 BCP47_SYSTEM = "urn:ietf:bcp:47"
 
-# This intentionally stays conservative. Ambiguous labels such as "Creole",
-# "Chinese", "Other", and "Sign Language" remain readable text instead of being
-# assigned a code that the source did not justify.
-_LANGUAGE_BY_LABEL = {
-    "afrikaans": ("af", "Afrikaans"),
-    "albanian": ("sq", "Albanian"),
-    "amharic": ("am", "Amharic"),
-    "american sign language": ("ase", "American Sign Language"),
-    "arabic": ("ar", "Arabic"),
-    "armenian": ("hy", "Armenian"),
-    "asl": ("ase", "American Sign Language"),
-    "azerbaijani": ("az", "Azerbaijani"),
-    "bangla": ("bn", "Bengali"),
-    "bengali": ("bn", "Bengali"),
-    "bosnian": ("bs", "Bosnian"),
-    "brazilian portuguese": ("pt", "Portuguese"),
-    "bulgarian": ("bg", "Bulgarian"),
-    "burmese": ("my", "Burmese"),
-    "cambodian": ("km", "Khmer"),
-    "cantonese": ("yue", "Cantonese"),
-    "castilian": ("es", "Spanish"),
-    "castilian spanish": ("es", "Spanish"),
-    "catalan": ("ca", "Catalan"),
-    "croatian": ("hr", "Croatian"),
-    "czech": ("cs", "Czech"),
-    "danish": ("da", "Danish"),
-    "dari": ("fa", "Persian"),
-    "dutch": ("nl", "Dutch"),
-    "english": ("en", "English"),
-    "estonian": ("et", "Estonian"),
-    "farsi": ("fa", "Persian"),
-    "fijian": ("fj", "Fijian"),
-    "filipino": ("fil", "Filipino"),
-    "finnish": ("fi", "Finnish"),
-    "flemish": ("nl", "Dutch"),
-    "french": ("fr", "French"),
-    "georgian": ("ka", "Georgian"),
-    "german": ("de", "German"),
-    "greek": ("el", "Greek"),
-    "gujarati": ("gu", "Gujarati"),
-    "haitian": ("ht", "Haitian Creole"),
-    "haitian creole": ("ht", "Haitian Creole"),
-    "hausa": ("ha", "Hausa"),
-    "hebrew": ("he", "Hebrew"),
-    "hindi": ("hi", "Hindi"),
-    "hmong": ("hmn", "Hmong"),
-    "hungarian": ("hu", "Hungarian"),
-    "icelandic": ("is", "Icelandic"),
-    "igbo": ("ig", "Igbo"),
-    "indonesian": ("id", "Indonesian"),
-    "italian": ("it", "Italian"),
-    "japanese": ("ja", "Japanese"),
-    "kannada": ("kn", "Kannada"),
-    "kazakh": ("kk", "Kazakh"),
-    "khmer": ("km", "Khmer"),
-    "korean": ("ko", "Korean"),
-    "kurdish": ("ku", "Kurdish"),
-    "lao": ("lo", "Lao"),
-    "laotian": ("lo", "Lao"),
-    "latvian": ("lv", "Latvian"),
-    "lithuanian": ("lt", "Lithuanian"),
-    "macedonian": ("mk", "Macedonian"),
-    "malagasy": ("mg", "Malagasy"),
-    "malay": ("ms", "Malay"),
-    "malayalam": ("ml", "Malayalam"),
-    "mandarin": ("cmn", "Mandarin Chinese"),
-    "mandarin chinese": ("cmn", "Mandarin Chinese"),
-    "marathi": ("mr", "Marathi"),
-    "moldavian": ("ro", "Romanian"),
-    "moldovan": ("ro", "Romanian"),
-    "navajo": ("nv", "Navajo"),
-    "nepali": ("ne", "Nepali"),
-    "norwegian": ("no", "Norwegian"),
-    "oromo": ("om", "Oromo"),
-    "panjabi": ("pa", "Punjabi"),
-    "pashto": ("ps", "Pashto"),
-    "persian": ("fa", "Persian"),
-    "polish": ("pl", "Polish"),
-    "portuguese": ("pt", "Portuguese"),
-    "punjabi": ("pa", "Punjabi"),
-    "pushto": ("ps", "Pashto"),
-    "romanian": ("ro", "Romanian"),
-    "rumanian": ("ro", "Romanian"),
-    "russian": ("ru", "Russian"),
-    "samoan": ("sm", "Samoan"),
-    "serbian": ("sr", "Serbian"),
-    "simplified chinese": ("zh-Hans", "Simplified Chinese"),
-    "sinhala": ("si", "Sinhala"),
-    "slovak": ("sk", "Slovak"),
-    "slovene": ("sl", "Slovenian"),
-    "slovenian": ("sl", "Slovenian"),
-    "somali": ("so", "Somali"),
-    "spanish": ("es", "Spanish"),
-    "spanish castilian": ("es", "Spanish"),
-    "swahili": ("sw", "Swahili"),
-    "swedish": ("sv", "Swedish"),
-    "tagalog": ("tl", "Tagalog"),
-    "tagalog filipino": ("fil", "Filipino"),
-    "tamil": ("ta", "Tamil"),
-    "telegu": ("te", "Telugu"),
-    "telugu": ("te", "Telugu"),
-    "thai": ("th", "Thai"),
-    "tibetan": ("bo", "Tibetan"),
-    "tigrinya": ("ti", "Tigrinya"),
-    "traditional chinese": ("zh-Hant", "Traditional Chinese"),
-    "turkish": ("tr", "Turkish"),
-    "twi": ("tw", "Twi"),
-    "ukrainian": ("uk", "Ukrainian"),
-    "ukranian": ("uk", "Ukrainian"),
-    "urdu": ("ur", "Urdu"),
-    "uzbek": ("uz", "Uzbek"),
-    "vietnamese": ("vi", "Vietnamese"),
-    "welsh": ("cy", "Welsh"),
-    "xhosa": ("xh", "Xhosa"),
-    "yiddish": ("yi", "Yiddish"),
-    "yoruba": ("yo", "Yoruba"),
-    "zulu": ("zu", "Zulu"),
-}
-
-_CODE_ALIASES = {
-    "afr": "af",
-    "alb": "sq",
-    "amh": "am",
-    "ara": "ar",
-    "arm": "hy",
-    "ase": "ase",
-    "aze": "az",
-    "ben": "bn",
-    "bod": "bo",
-    "bos": "bs",
-    "bul": "bg",
-    "bur": "my",
-    "cat": "ca",
-    "ces": "cs",
-    "chi": "zh",
-    "cmn": "cmn",
-    "cym": "cy",
-    "cze": "cs",
-    "dan": "da",
-    "deu": "de",
-    "dut": "nl",
-    "ell": "el",
-    "eng": "en",
-    "engl": "en",
-    "est": "et",
-    "fas": "fa",
-    "fil": "fil",
-    "fin": "fi",
-    "fra": "fr",
-    "fre": "fr",
-    "fren": "fr",
-    "geo": "ka",
-    "ger": "de",
-    "germ": "de",
-    "gre": "el",
-    "guj": "gu",
-    "hat": "ht",
-    "hau": "ha",
-    "heb": "he",
-    "hin": "hi",
-    "hmn": "hmn",
-    "hrv": "hr",
-    "hun": "hu",
-    "hye": "hy",
-    "ibo": "ig",
-    "ice": "is",
-    "in": "id",
-    "ind": "id",
-    "isl": "is",
-    "ita": "it",
-    "ital": "it",
-    "iw": "he",
-    "ji": "yi",
-    "jpn": "ja",
-    "kan": "kn",
-    "kat": "ka",
-    "kaz": "kk",
-    "khm": "km",
-    "kor": "ko",
-    "kur": "ku",
-    "lao": "lo",
-    "lav": "lv",
-    "lit": "lt",
-    "mac": "mk",
-    "mal": "ml",
-    "mar": "mr",
-    "may": "ms",
-    "mkd": "mk",
-    "mlg": "mg",
-    "mo": "ro",
-    "msa": "ms",
-    "mya": "my",
-    "nav": "nv",
-    "nep": "ne",
-    "nld": "nl",
-    "nor": "no",
-    "orm": "om",
-    "pan": "pa",
-    "per": "fa",
-    "pol": "pl",
-    "por": "pt",
-    "port": "pt",
-    "pus": "ps",
-    "ron": "ro",
-    "rum": "ro",
-    "rus": "ru",
-    "russ": "ru",
-    "sin": "si",
-    "slk": "sk",
-    "slo": "sk",
-    "slv": "sl",
-    "smo": "sm",
-    "som": "so",
-    "spa": "es",
-    "span": "es",
-    "sqi": "sq",
-    "srp": "sr",
-    "swa": "sw",
-    "swe": "sv",
-    "tam": "ta",
-    "tel": "te",
-    "tgl": "tl",
-    "tha": "th",
-    "tib": "bo",
-    "tir": "ti",
-    "tur": "tr",
-    "twi": "tw",
-    "ukr": "uk",
-    "urd": "ur",
-    "uzb": "uz",
-    "vie": "vi",
-    "wel": "cy",
-    "xho": "xh",
-    "yid": "yi",
-    "yor": "yo",
-    "yue": "yue",
-    "zho": "zh",
-    "zul": "zu",
-}
-_LABEL_CODE_ALIASES = frozenset(
-    {
-        "afr",
-        "alb",
-        "amh",
-        "ara",
-        "bos",
-        "bul",
-        "ces",
-        "chi",
-        "cmn",
-        "cze",
-        "deu",
-        "dut",
-        "ell",
-        "eng",
-        "engl",
-        "est",
-        "fas",
-        "fil",
-        "fra",
-        "fre",
-        "fren",
-        "geo",
-        "ger",
-        "germ",
-        "gre",
-        "guj",
-        "hat",
-        "heb",
-        "hin",
-        "hrv",
-        "hun",
-        "hye",
-        "ita",
-        "ital",
-        "jpn",
-        "kan",
-        "kat",
-        "khm",
-        "kor",
-        "lav",
-        "nld",
-        "por",
-        "ron",
-        "rus",
-        "russ",
-        "slk",
-        "slv",
-        "som",
-        "spa",
-        "span",
-        "sqi",
-        "srp",
-        "swa",
-        "swe",
-        "tam",
-        "tel",
-        "tgl",
-        "tha",
-        "tur",
-        "ukr",
-        "urd",
-        "vie",
-        "yue",
-        "zho",
-    }
-)
 _HISTORICAL_FRENCH_CODES = frozenset({"fro", "frm"})
-_UNKNOWN_CODE_KEYS = {
-    "n a",
-    "none",
-    "not applicable",
-    "not reported",
-    "null",
-    "und",
-    "unk",
-    "unknown",
-}
-_DISPLAY_BY_CODE = {code: display for code, display in _LANGUAGE_BY_LABEL.values()}
-_DISPLAY_BY_CODE.update(
-    {
-        "zh": "Chinese",
-    }
-)
+_UMBRELLA_PARENT_CODES = frozenset(PARENT_BY_CHILD_CODE.values())
+_SCRIPT_QUALIFIER_KEYS = frozenset({"latin", "cyrillic", "arabic", "devanagari", "gurmukhi", "persian"})
+_CREOLE_CHILD_CODES = frozenset({"ht", "kea"})
+_SIGN_GUARD_TOKENS = frozenset({"sign", "signed"})
+_LOWERCASE_CONNECTOR_WORDS = frozenset({"and", "in", "of", "or", "the"})
+
 _WHITESPACE = re.compile(r"\s+")
-_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>?")
+_EDGE_PUNCT_RE = re.compile(r"^[\s.,;:|/\\\-_*]+|[\s.,;:|/\\\-_*]+$")
 _NUMERIC_ONLY_LABEL = re.compile(r"^[0-9\s.,;/:+\-]+$")
+_TRAILING_PAREN_RE = re.compile(r"^(?P<base>.+?)\s*\((?P<qualifier>[^()]+)\)\s*$")
+_COMPOUND_DELIM_RE = re.compile(r"\s*(?:[/,;&+]|\band\b)\s*", re.IGNORECASE)
+_BILINGUAL_WRAPPER_RE = re.compile(r"^(?:bilingual|multilingual)\s+|\s+(?:bilingual|multilingual)$", re.IGNORECASE)
+_LEADING_PROFICIENCY_RE = re.compile(
+    r"^(?:medical|clinical|conversational|basic|elementary|intermediate|advanced|limited|"
+    r"moderate|a\s+little|some|minimal|working|fluent|fluently|functional|native|primary|"
+    r"secondary|spoken|written|bilingual|multilingual|speaks)\b[\s:,-]*",
+    re.IGNORECASE,
+)
+_TRAILING_PROFICIENCY_RE = re.compile(
+    r"[\s:,-]*\b(?:only|bilingual|multilingual|fluent|fluently|proficiency|speaker|spoken|written|"
+    r"conversational|basic|limited|medical|native|primary|secondary|intermediate|advanced|"
+    r"elementary|working|functional)\b$",
+    re.IGNORECASE,
+)
 _BCP47_TAG = re.compile(
     r"^(?P<primary>[A-Za-z]{2,8})"
     r"(?P<extlang>(?:-[A-Za-z]{3}){0,3})"
@@ -355,17 +66,153 @@ def _text(value: Any) -> str:
     return _WHITESPACE.sub(" ", str(value)).strip()
 
 
+def _clean_raw_label(raw_label: str) -> str:
+    unescaped = html.unescape(raw_label)
+    without_tags = _HTML_TAG_RE.sub(" ", unescaped)
+    collapsed = _WHITESPACE.sub(" ", without_tags).strip()
+    return _EDGE_PUNCT_RE.sub("", collapsed).strip()
+
+
 def _label_key(value: Any) -> str:
-    text = unicodedata.normalize("NFKD", _text(value).casefold())
-    without_marks = "".join(character for character in text if not unicodedata.combining(character))
-    return _NON_ALNUM.sub(" ", without_marks).strip()
+    return language_label_key(_text(value))
+
+
+def _is_non_language_label(cleaned_label: str) -> bool:
+    if not cleaned_label:
+        return True
+    if _NUMERIC_ONLY_LABEL.fullmatch(cleaned_label):
+        return True
+    if NON_LANGUAGE_PATTERN_RE.search(cleaned_label):
+        return True
+    return language_label_key(cleaned_label) in NON_LANGUAGE_LABEL_KEYS
 
 
 def _readable_unmapped_label(value: str) -> str:
-    label = _WHITESPACE.sub(" ", value).strip()
-    if label.isupper():
+    label = _clean_raw_label(value)
+    if not label:
+        return ""
+    if label.isupper() or label.islower():
         return label.title()
-    return label
+    words = label.split(" ")
+    normalized_words = [
+        word.title() if word.islower() and (idx == 0 or word not in _LOWERCASE_CONNECTOR_WORDS) else word
+        for idx, word in enumerate(words)
+    ]
+    return " ".join(normalized_words)
+
+
+def _strip_proficiency_tokens(cleaned_label: str) -> str:
+    trimmed = cleaned_label
+    while True:
+        updated = _LEADING_PROFICIENCY_RE.sub("", trimmed).strip()
+        updated = _TRAILING_PROFICIENCY_RE.sub("", updated).strip()
+        updated = _EDGE_PUNCT_RE.sub("", updated).strip()
+        if updated == trimmed:
+            return trimmed
+        trimmed = updated
+
+
+def _split_delimited_label(raw_text: str) -> list[tuple[str, str]]:
+    segments = [_clean_raw_label(part) for part in _COMPOUND_DELIM_RE.split(raw_text)]
+    meaningful_segments = [part for part in segments if part and not _is_non_language_label(part)]
+    if not meaningful_segments:
+        return []
+    resolved_pairs: list[tuple[str, str]] = []
+    for segment in meaningful_segments:
+        matched = _resolve_single_label(segment)
+        if matched is None:
+            return []
+        resolved_pairs.append(matched)
+    return list(dict.fromkeys(resolved_pairs))
+
+
+def _resolve_direct_or_parenthetical(cleaned: str) -> tuple[str, str] | None:
+    direct_match = LANGUAGE_BY_LABEL_KEY.get(language_label_key(cleaned))
+    if direct_match is not None:
+        return direct_match
+    paren_match = _TRAILING_PAREN_RE.fullmatch(cleaned)
+    if paren_match is None:
+        return None
+    outer_key = language_label_key(paren_match.group("base"))
+    inner_raw = paren_match.group("qualifier")
+    inner_key = language_label_key(inner_raw)
+    outer_match = LANGUAGE_BY_LABEL_KEY.get(outer_key)
+    inner_match = LANGUAGE_BY_LABEL_KEY.get(inner_key)
+    if outer_key == "creole" and inner_match is not None and inner_match[0] in _CREOLE_CHILD_CODES:
+        return inner_match
+    if outer_match is None:
+        return None
+    if inner_key in _SCRIPT_QUALIFIER_KEYS:
+        return outer_match
+    if inner_match is None:
+        if any(token in _SIGN_GUARD_TOKENS for token in inner_key.split()):
+            return None
+        if _COMPOUND_DELIM_RE.search(inner_raw) and len(_split_delimited_label(inner_raw)) >= 2:
+            return None
+        return outer_match
+    if inner_match[0] == outer_match[0]:
+        return outer_match
+    if PARENT_BY_CHILD_CODE.get(inner_match[0]) == outer_match[0]:
+        return inner_match
+    return None
+
+
+def _resolve_single_label(raw_label: str) -> tuple[str, str] | None:
+    cleaned = _clean_raw_label(raw_label)
+    if _is_non_language_label(cleaned):
+        return None
+    direct_or_paren = _resolve_direct_or_parenthetical(cleaned)
+    if direct_or_paren is not None:
+        return direct_or_paren
+    stripped = _strip_proficiency_tokens(cleaned)
+    if stripped and stripped != cleaned and not _is_non_language_label(stripped):
+        return _resolve_direct_or_parenthetical(stripped)
+    return None
+
+
+def _split_parenthetical_children(unwrapped: str) -> list[tuple[str, str]]:
+    paren_match = _TRAILING_PAREN_RE.fullmatch(unwrapped)
+    if paren_match is None:
+        return []
+    base_match = LANGUAGE_BY_LABEL_KEY.get(language_label_key(paren_match.group("base")))
+    inner_raw = paren_match.group("qualifier")
+    if base_match is None or not _COMPOUND_DELIM_RE.search(inner_raw):
+        return []
+    split_children = _split_delimited_label(inner_raw)
+    if len(split_children) < 2:
+        return []
+    if all(code == base_match[0] or PARENT_BY_CHILD_CODE.get(code) == base_match[0] for code, _disp in split_children):
+        return split_children
+    return []
+
+
+def _split_compound_label(cleaned_label: str) -> list[tuple[str, str]]:
+    unwrapped = _BILINGUAL_WRAPPER_RE.sub("", cleaned_label).strip()
+    unwrapped = _EDGE_PUNCT_RE.sub("", unwrapped).strip()
+    if not unwrapped or _is_non_language_label(unwrapped):
+        return []
+    parenthetical_children = _split_parenthetical_children(unwrapped)
+    if parenthetical_children:
+        return parenthetical_children
+    if _TRAILING_PAREN_RE.fullmatch(unwrapped) is not None:
+        return []
+    if _COMPOUND_DELIM_RE.search(unwrapped):
+        return _split_delimited_label(unwrapped)
+    if "(" in unwrapped or ")" in unwrapped:
+        return []
+    key_tokens = language_label_key(unwrapped).split()
+    if any(token in _SIGN_GUARD_TOKENS for token in key_tokens):
+        return []
+    tokens = unwrapped.split()
+    if len(tokens) == 2:
+        left_key = language_label_key(tokens[0])
+        right_key = language_label_key(tokens[1])
+        if left_key in SPACE_SPLITTABLE_LANGUAGE_KEYS and right_key in SPACE_SPLITTABLE_LANGUAGE_KEYS:
+            left_match = LANGUAGE_BY_LABEL_KEY.get(left_key)
+            right_match = LANGUAGE_BY_LABEL_KEY.get(right_key)
+            if left_match is not None and right_match is not None:
+                return list(dict.fromkeys((left_match, right_match)))
+    return []
 
 
 def _has_valid_subtag_relationships(match: re.Match[str]) -> bool:
@@ -382,12 +229,12 @@ def _has_valid_subtag_relationships(match: re.Match[str]) -> bool:
 
 def _code_from_candidate(code: str, system: str = "") -> str | None:
     normalized = code.strip().replace("_", "-")
-    if _label_key(normalized) in _UNKNOWN_CODE_KEYS:
+    if _label_key(normalized) in UNKNOWN_CODE_KEYS:
         return None
-    label_match = _LANGUAGE_BY_LABEL.get(_label_key(normalized))
+    label_match = LANGUAGE_BY_LABEL_KEY.get(_label_key(normalized))
     if label_match:
         return label_match[0]
-    alias = _CODE_ALIASES.get(normalized.casefold())
+    alias = CODE_BY_ALIAS.get(normalized.casefold())
     if alias:
         return alias
     match = _BCP47_TAG.fullmatch(normalized)
@@ -395,9 +242,9 @@ def _code_from_candidate(code: str, system: str = "") -> str | None:
         return None
     primary = match.group("primary").casefold()
     system_key = system.casefold()
-    if "bcp" not in system_key and "ietf" not in system_key and primary not in _DISPLAY_BY_CODE:
+    if "bcp" not in system_key and "ietf" not in system_key and primary not in DISPLAY_BY_CODE:
         return None
-    canonical_parts = [_CODE_ALIASES.get(primary, primary)]
+    canonical_parts = [CODE_BY_ALIAS.get(primary, primary)]
     canonical_parts.extend(part.casefold() for part in match.group("extlang").split("-") if part)
     if match.group("script"):
         canonical_parts.append(match.group("script")[1:].title())
@@ -419,7 +266,7 @@ def _coding_items(value: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     if isinstance(raw_codes, Mapping):
         return [raw_codes]
     if isinstance(raw_codes, list):
-        return [item for item in raw_codes if isinstance(item, Mapping)]
+        return [entry for entry in raw_codes if isinstance(entry, Mapping)]
     if value.get("code") is not None:
         return [value]
     return []
@@ -446,15 +293,28 @@ def _labels(value: Any) -> list[str]:
 def _matched_labels(labels: list[str]) -> list[tuple[str, str]]:
     matched_languages: list[tuple[str, str]] = []
     for label in labels:
-        label_key = _label_key(label)
-        if label_key in _LANGUAGE_BY_LABEL:
-            matched_languages.append(_LANGUAGE_BY_LABEL[label_key])
-        elif label_key in _LABEL_CODE_ALIASES:
-            alias_code = _CODE_ALIASES[label_key]
-            display = _DISPLAY_BY_CODE.get(alias_code)
-            if display:
-                matched_languages.append((alias_code, display))
+        resolved = _resolve_single_label(label)
+        if resolved is not None:
+            matched_languages.append(resolved)
     return matched_languages
+
+
+def _umbrella_child_upgrade(
+    code: str,
+    coding: Mapping[str, Any],
+    fallback_label_matches: list[tuple[str, str]],
+) -> str:
+    if code not in _UMBRELLA_PARENT_CODES:
+        return code
+    coding_labels = [text for field_name in ("display", "text") if (text := _text(coding.get(field_name)))]
+    coding_matches = _matched_labels(coding_labels)
+    candidate_matches = coding_matches if coding_matches else fallback_label_matches
+    child_codes = {
+        matched_code for matched_code, _disp in candidate_matches if PARENT_BY_CHILD_CODE.get(matched_code) == code
+    }
+    if len(child_codes) == 1:
+        return next(iter(child_codes))
+    return code
 
 
 def _matched_codes(
@@ -463,20 +323,28 @@ def _matched_codes(
 ) -> list[str]:
     if not isinstance(raw_language, Mapping):
         return []
-    label_primaries = {code.split("-", 1)[0] for code, _display in (label_matches or ())}
+    resolved_labels = label_matches or []
+    label_primaries = {code.split("-", 1)[0] for code, _display in resolved_labels}
     matched_codes: list[str] = []
     for coding in _coding_items(raw_language):
         raw_code = _text(coding.get("code"))
-        if raw_code.casefold() in _HISTORICAL_FRENCH_CODES and "fr" in label_primaries:
+        lowered_code = raw_code.casefold()
+        if lowered_code in _HISTORICAL_FRENCH_CODES and "fr" in label_primaries:
             matched_codes.append("fr")
             continue
-        code = _code_from_candidate(
-            raw_code,
-            _text(coding.get("system")),
-        )
+        code = _code_from_candidate(raw_code, _text(coding.get("system")))
         if code:
-            matched_codes.append(code)
+            matched_codes.append(_umbrella_child_upgrade(code, coding, resolved_labels))
     return matched_codes
+
+
+def _is_compatible_code_and_label(primary_code: str, label_code: str | None) -> bool:
+    if not label_code:
+        return True
+    label_primary = label_code.split("-", 1)[0]
+    if label_primary == primary_code:
+        return True
+    return PARENT_BY_CHILD_CODE.get(label_code) == primary_code or PARENT_BY_CHILD_CODE.get(primary_code) == label_code
 
 
 def _coded_language_by_field(
@@ -487,7 +355,7 @@ def _coded_language_by_field(
     has_multiple_matches: bool,
 ) -> dict[str, Any]:
     primary_code = code.split("-", 1)[0]
-    display = _DISPLAY_BY_CODE.get(code) or _DISPLAY_BY_CODE.get(primary_code)
+    display = DISPLAY_BY_CODE.get(code) or DISPLAY_BY_CODE.get(primary_code)
     if not display:
         display = _readable_unmapped_label(labels[0]) if labels else code
     language_by_field: dict[str, Any] = {
@@ -502,12 +370,25 @@ def _coded_language_by_field(
     if preferred:
         language_by_field["preferred"] = True
     label_code = label_matches[0][0] if label_matches else None
-    label_primary = label_code.split("-", 1)[0] if label_code else None
     if has_multiple_matches:
         language_by_field["normalization_warning"] = "multiple_source_language_codes"
-    elif label_primary and label_primary != primary_code:
+    elif not _is_compatible_code_and_label(primary_code, label_code):
         language_by_field["normalization_warning"] = "source_code_display_mismatch"
     return language_by_field
+
+
+def _text_language_result(
+    cleaned_display: str,
+    preferred: bool,
+) -> tuple[tuple[str, str], dict[str, Any]] | None:
+    display = _readable_unmapped_label(cleaned_display)
+    text_key = language_label_key(display)
+    if not display or not text_key or _is_non_language_label(display):
+        return None
+    canonical_language_by_field: dict[str, Any] = {"text": display}
+    if preferred:
+        canonical_language_by_field["preferred"] = True
+    return ("text", text_key), canonical_language_by_field
 
 
 def normalize_language_value(
@@ -529,26 +410,42 @@ def normalize_language_value(
     if code:
         return (
             ("code", code),
-            _coded_language_by_field(
-                code,
-                labels,
-                label_matches,
-                preferred,
-                has_multiple_matches,
-            ),
+            _coded_language_by_field(code, labels, label_matches, preferred, has_multiple_matches),
         )
-
     if not labels:
         return None
-    if all(_label_key(label) in _UNKNOWN_CODE_KEYS for label in labels):
+    meaningful_labels = [cleaned for label in labels if not _is_non_language_label(cleaned := _clean_raw_label(label))]
+    if not meaningful_labels:
         return None
-    if all(_NUMERIC_ONLY_LABEL.fullmatch(label) for label in labels):
-        return None
-    display = _readable_unmapped_label(labels[0])
-    canonical_language_by_field = {"text": display}
-    if preferred:
-        canonical_language_by_field["preferred"] = True
-    return ("text", _label_key(display)), canonical_language_by_field
+    return _text_language_result(meaningful_labels[0], preferred)
+
+
+def expand_language_values(
+    raw_language: Any,
+) -> list[tuple[tuple[str, str], dict[str, Any]]]:
+    """Expand single-label compound strings into multiple canonical languages when unambiguous."""
+    labels = _labels(raw_language)
+    label_matches = _matched_labels(labels)
+    coded_matches = _matched_codes(raw_language, label_matches)
+    distinct_label_keys = {key for label in labels if (key := language_label_key(label))}
+    if coded_matches or len(distinct_label_keys) != 1 or label_matches:
+        normalized = normalize_language_value(raw_language)
+        return [normalized] if normalized is not None else []
+    cleaned = _clean_raw_label(labels[0])
+    if _is_non_language_label(cleaned):
+        return []
+    preferred = bool(isinstance(raw_language, Mapping) and raw_language.get("preferred") is True)
+    split_pairs = _split_compound_label(cleaned)
+    if split_pairs:
+        expanded_results: list[tuple[tuple[str, str], dict[str, Any]]] = []
+        for code, display in split_pairs:
+            language_by_field: dict[str, Any] = {"codes": [{"system": BCP47_SYSTEM, "code": code, "display": display}]}
+            if preferred:
+                language_by_field["preferred"] = True
+            expanded_results.append((("code", code), language_by_field))
+        return expanded_results
+    text_result = _text_language_result(cleaned, preferred)
+    return [text_result] if text_result is not None else []
 
 
 def language_identity(raw_language: Any) -> tuple[str, str] | None:
@@ -576,4 +473,4 @@ def fold_language_region_identity(identity: tuple[str, str] | None) -> tuple[str
 def display_for_language_code(code: str) -> str | None:
     """Return the canonical English display label for a normalized BCP-47 code if known."""
     primary_code = code.split("-", 1)[0]
-    return _DISPLAY_BY_CODE.get(code) or _DISPLAY_BY_CODE.get(primary_code)
+    return DISPLAY_BY_CODE.get(code) or DISPLAY_BY_CODE.get(primary_code)

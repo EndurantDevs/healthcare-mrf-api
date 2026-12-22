@@ -12,7 +12,8 @@ from typing import Any
 
 import aiohttp
 
-from api.provider_language import normalize_language_value
+from api.provider_language import expand_language_values, fold_language_region_identity
+from api.provider_profile_display import display_value
 from process.http_profile_acquisition import (
     HttpProfileAcquisitionConfig,
     HttpProfileFetcher,
@@ -579,26 +580,28 @@ def _emit_nj_language_facts(
 ) -> list[dict[str, Any]]:
     """Emit canonicalized New Jersey practitioner-spoken language facts."""
     facts: list[dict[str, Any]] = []
+    seen_identities: set[tuple[str, str]] = set()
     for raw_lang in parsed["languages"]:
-        normalized = normalize_language_value(raw_lang)
-        if normalized is None:
-            continue
-        _, canonical_value = normalized
-        display = str(canonical_value.get("text") or raw_lang)
-        facts.append(
-            _build_fact(
-                source_record,
-                evidence_by_field,
-                _NewJerseyFactSpec(
-                    category="languages",
-                    fact_type="language",
-                    display=display,
-                    value_by_field=canonical_value,
-                    source_path="profile:practitioner_language",
-                    raw_fields_by_name={"language": raw_lang},
-                ),
+        for identity, canonical_value in expand_language_values(raw_lang):
+            folded = fold_language_region_identity(identity) or identity
+            if folded in seen_identities:
+                continue
+            seen_identities.add(folded)
+            display = display_value("language", canonical_value)
+            facts.append(
+                _build_fact(
+                    source_record,
+                    evidence_by_field,
+                    _NewJerseyFactSpec(
+                        category="languages",
+                        fact_type="language",
+                        display=display,
+                        value_by_field=canonical_value,
+                        source_path="profile:practitioner_language",
+                        raw_fields_by_name={"language": raw_lang},
+                    ),
+                )
             )
-        )
     return facts
 
 
