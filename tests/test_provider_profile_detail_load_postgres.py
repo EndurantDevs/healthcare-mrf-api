@@ -128,7 +128,6 @@ class _Measurements:
                 SimpleNamespace(
                     args={
                         "view": "full",
-                        "include_profile": "true",
                         "include_sources": "true",
                         "include_evidence": "true",
                         "sync_geocode": "false",

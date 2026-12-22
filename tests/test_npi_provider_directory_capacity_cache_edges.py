@@ -224,7 +224,7 @@ async def test_profile_only_npi_detail_populates_identity_bound_cache(
         build_details,
     )
     request = types.SimpleNamespace(
-        args={"sync_geocode": "false", "include_profile": "true"},
+        args={"sync_geocode": "false"},
         app=types.SimpleNamespace(config={"NPI_API_UPDATE_GEOCODE": False}),
     )
 

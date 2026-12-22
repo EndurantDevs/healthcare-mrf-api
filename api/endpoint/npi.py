@@ -11144,7 +11144,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
     should_force_address_update = _is_truthy_arg(args.get("force_address_update"), default=False)
     include_sources = _is_truthy_arg(args.get("include_sources"), default=False)
     include_evidence = _is_truthy_arg(args.get("include_evidence"), default=False)
-    include_profile = _is_truthy_arg(args.get("include_profile"), default=False)
+    include_profile = _is_truthy_arg(args.get("include_profile"), default=True)
     if _is_truthy_arg(args.get("debug"), default=False):
         include_sources = include_evidence = True
     include_extra_info = _is_truthy_arg(args.get("extra_info"), default=False)
