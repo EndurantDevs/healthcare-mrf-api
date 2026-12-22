@@ -397,7 +397,6 @@ def _parse_provider_record(
         and not isinstance(raw_id, bool)
         and raw_id > 0
         and raw_type in {FACILITY_TYPE, PHYSICIAN_TYPE}
-        and bool(name)
         and isinstance(raw_locations, list)
         and len(raw_locations) > 0,
         "provider_fields_invalid",
@@ -406,9 +405,14 @@ def _parse_provider_record(
         _parse_location(raw_location, fallback_state=fallback_state, known_network_ids=known_network_ids)
         for raw_location in raw_locations
     )
+    provider_type = raw_type
+    if not name:
+        name = next((loc.location_name for loc in locations if loc.location_name), "")
+        require(bool(name), "provider_fields_invalid")
+        provider_type = FACILITY_TYPE
     return ListedProvider(
         provider_id=str(raw_id),
-        provider_type=raw_type,
+        provider_type=provider_type,
         name=name,
         phone=_clean_text(provider_record.get("phoneNumber")),
         specialties=_parse_specialties(provider_record.get("specialties")),
