@@ -18,6 +18,7 @@ from process.provider_directory_profile import is_valid_npi
 from process.registry_source_recipe_store import (
     resolve_retained_fhir_profile_sources,
     resolve_retained_registry_source_recipes,
+    typed_fhir_recipe_source_ids,
 )
 
 _DEFAULT_RECIPE_RESOLVER = resolve_retained_registry_source_recipes
@@ -44,9 +45,10 @@ async def _profile_fhir_recipes(driver, manifest):
         recipes = await resolve_retained_registry_source_recipes(driver, manifest, api_read=True)
         fhir_recipes = [recipe for recipe in recipes if type(recipe.source_pin) is PinnedFHIRMembershipSource]
         typed_source_ids = {
-            recipe.binding_coordinates.source_id
+            source_id
             for recipe in recipes
             if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource
+            for source_id in typed_fhir_recipe_source_ids(recipe)
         }
     if (
         len(fhir_recipes) == 1

@@ -449,3 +449,20 @@ async def test_profile_fhir_recipes_uses_filtered_fhir_source_resolver_by_defaul
     fhir_recipes, retained_source_ids = await reader._profile_fhir_recipes(driver, pinned)
     assert fhir_recipes == [] and retained_source_ids == {"typed-fhir-source"}
     filtered.assert_awaited_once_with(driver, pinned, api_read=True)
+
+
+@pytest.mark.asyncio
+async def test_typed_profile_accepts_retained_source_alias_for_embedded_detail(typed_profile_read):
+    from api.network_address_scope import network_address_read_scope
+
+    read = typed_profile_read
+    recipe = read.resolve.return_value[0]
+    alias_id = "pdfhir_6a3912edf33e274c5fbbff7a"
+    recipe.source_pin.catalog_descriptor["source_aliases"] = sorted(
+        {*recipe.source_pin.catalog_descriptor["source_aliases"], alias_id}
+    )
+    read.observed_sources[:] = [{"source_id": alias_id}]
+
+    with network_address_read_scope(read.pinned, (42,)):
+        assert await reader.read_detail_directory_profile(read.session, 1000000491, include_evidence=False) is None
+    read.pin_cms.assert_not_awaited()

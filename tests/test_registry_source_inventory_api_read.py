@@ -234,7 +234,62 @@ async def test_retained_fhir_profile_sources_filters_sql_and_skips_typed_recipe_
     )
     assert fhir_recipes == [] and typed_ids == {"typed-fhir-a", "typed-fhir-b"}
     assert "WHERE source_system='fhir'" in connection.fetch.await_args.args[0]
+    assert "source_aliases_json" in connection.fetch.await_args.args[0]
     decoder.assert_not_called()
+
+
+async def test_retained_fhir_profile_sources_includes_typed_source_aliases_and_rejects_malformed(monkeypatch):
+    fixture = _inventory(1)
+    connection = SimpleNamespace(
+        is_in_transaction=lambda: True,
+        fetchval=AsyncMock(side_effect=["repeatable read", "on"]),
+        fetchrow=AsyncMock(return_value=fixture.candidate_by_field),
+        fetch=AsyncMock(
+            return_value=[
+                {
+                    "ordinal": 1,
+                    "source_id": "pdfhir_00d0fb813f25b5d699a18eaa",
+                    "fhir_scope_key": "source_generation",
+                    "source_aliases_json": '["pdfhir_00d0fb813f25b5d699a18eaa","pdfhir_6a3912edf33e274c5fbbff7a"]',
+                    "recipe_json": None,
+                    "contribution_json": None,
+                    "office_derivation_json": None,
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(recipes, "resolve_network_serving_manifest", AsyncMock(return_value=fixture.manifest))
+    decoder = Mock(side_effect=AssertionError("typed FHIR rows should not decode recipe_json"))
+    monkeypatch.setattr(recipes, "_decode_source_inventory_recipes", decoder)
+    fhir_recipes, typed_ids = await recipes.resolve_retained_fhir_profile_sources(
+        connection, fixture.manifest, control_schema=CONTROL, api_read=True
+    )
+    assert fhir_recipes == []
+    assert typed_ids == {"pdfhir_00d0fb813f25b5d699a18eaa", "pdfhir_6a3912edf33e274c5fbbff7a"}
+    decoder.assert_not_called()
+
+    bad_connection = SimpleNamespace(
+        is_in_transaction=lambda: True,
+        fetchval=AsyncMock(side_effect=["repeatable read", "on"]),
+        fetchrow=AsyncMock(return_value=fixture.candidate_by_field),
+        fetch=AsyncMock(
+            return_value=[
+                {
+                    "ordinal": 1,
+                    "source_id": "pdfhir_00d0fb813f25b5d699a18eaa",
+                    "fhir_scope_key": "source_generation",
+                    "source_aliases_json": "[123]",
+                    "recipe_json": None,
+                    "contribution_json": None,
+                    "office_derivation_json": None,
+                },
+            ]
+        ),
+    )
+    with pytest.raises(recipes.RegistrySourceRecipeError, match="registry_source_recipes_unavailable"):
+        await recipes.resolve_retained_fhir_profile_sources(
+            bad_connection, fixture.manifest, control_schema=CONTROL, api_read=True
+        )
 
 
 async def test_raw_inventory_copy_chunks_preserve_every_closed_entry():
