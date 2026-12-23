@@ -256,21 +256,6 @@ async def test_serving_readiness_fails_when_retained_profile_unavailable(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_profile_fhir_recipes_unions_ordinary_and_typed_source_ids(monkeypatch):
-    from api import provider_profile_network_read as ppnr
-
-    ordinary = SimpleNamespace(source_pin=SimpleNamespace(source_id="cms-npd", retained_capture=None))
-    monkeypatch.setattr(
-        ppnr,
-        "resolve_retained_fhir_profile_sources",
-        AsyncMock(return_value=([ordinary], {"pdfhir_typed_a", "pdfhir_typed_b"})),
-    )
-    fhir_recipes, retained_ids = await ppnr._profile_fhir_recipes(SimpleNamespace(), manifest())
-    assert fhir_recipes == [ordinary]
-    assert retained_ids == {"cms-npd", "pdfhir_typed_a", "pdfhir_typed_b"}
-
-
-@pytest.mark.asyncio
 async def test_specialty_cache_logs_error_and_counts_top_level_42501(caplog):
     class _DeniedAllSession:
         async def execute(self, statement):

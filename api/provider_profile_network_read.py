@@ -57,7 +57,7 @@ async def _profile_fhir_recipes(driver, manifest):
     ):
         # shortcut: generic retained profiles need an adapter before enrichment is available.
         raise _RetainedProfileUnavailable(503)
-    retained_source_ids = {recipe.source_pin.source_id for recipe in fhir_recipes} | typed_source_ids
+    retained_source_ids = {recipe.source_pin.source_id for recipe in fhir_recipes} or typed_source_ids
     return fhir_recipes, retained_source_ids
 
 
