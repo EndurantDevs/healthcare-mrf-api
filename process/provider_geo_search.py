@@ -508,9 +508,10 @@ WITH {eligible_cte_prefix}primary_taxonomy AS (
 )
 SELECT * FROM placed
  ORDER BY COALESCE({ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}, false) DESC,
-          CASE WHEN geo IS NOT NULL THEN public.ST_GeoHash(
+          (CASE WHEN geo IS NOT NULL THEN public.ST_GeoHash(
               public.ST_MakePoint(long::double precision, lat::double precision), 9
-          ) END"""
+          ) END) COLLATE "C"
+"""
 
 
 async def _ensure_state_table(connection, schema: str) -> None:
