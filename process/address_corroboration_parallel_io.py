@@ -1228,6 +1228,62 @@ async def _rewrite_fresh_stage_with_scores(
         await drain_operation(_drop_scratch_tables(database, db_schema, cleanup_tables), preserve_cancellation=True)
 
 
+def _invalid_score_key_exists_sql(
+    db_schema: str,
+    stage_table: str,
+    load_table: str,
+    *,
+    affected_group_table: str | None = None,
+) -> str:
+    """Build the anti-join existence query rejecting orphan or out-of-scope score keys."""
+    scoring._validate_identifier(db_schema, "db_schema")
+    scoring._validate_identifier(stage_table, "stage_table")
+    scoring._validate_identifier(load_table, "load_table")
+    scope_join = ""
+    scope_filter = ""
+    if affected_group_table is not None:
+        scoring._validate_identifier(affected_group_table, "affected_group_table")
+        scope_join = scoring._affected_npi_join_sql(
+            db_schema, affected_group_table, "aff", "COALESCE(t.npi, t.inferred_npi)"
+        )
+        scope_filter = " AND t.entity_type = 'npi'"
+    return (
+        f'SELECT EXISTS (SELECT 1 FROM pg_temp."{load_table}" AS s '
+        f"WHERE NOT EXISTS (SELECT 1 FROM {db_schema}.{stage_table} AS t{scope_join} "
+        f"WHERE t.location_key = s.location_key{scope_filter}))"
+    )
+
+
+_PLANNER_FLAG_SQL: dict[str, tuple[str, str, str]] = {
+    "enable_mergejoin": (
+        "SHOW enable_mergejoin",
+        "SET LOCAL enable_mergejoin = off",
+        "SET LOCAL enable_mergejoin = on",
+    ),
+    "enable_nestloop": (
+        "SHOW enable_nestloop",
+        "SET LOCAL enable_nestloop = off",
+        "SET LOCAL enable_nestloop = on",
+    ),
+}
+
+
+async def _has_invalid_score_key(raw_conn: Any, invalid_key_sql: str) -> bool:
+    """Run score-key validation as a hash anti-join while preserving caller planner settings."""
+    restore_statements: list[str] = []
+    for flag_name, (show_sql, disable_sql, enable_sql) in _PLANNER_FLAG_SQL.items():
+        current_value = str(await raw_conn.fetchval(show_sql) or "").strip().lower()
+        if current_value == "on":
+            await raw_conn.execute(disable_sql)
+            restore_statements.append(enable_sql)
+        elif current_value != "off":
+            raise RuntimeError(f"Unexpected PostgreSQL setting for {flag_name}: {current_value!r}")
+    has_invalid_score_key = bool(await raw_conn.fetchval(invalid_key_sql))
+    for restore_sql in restore_statements:
+        await raw_conn.execute(restore_sql)
+    return has_invalid_score_key
+
+
 async def _copy_and_validate_temp_score_load(
     raw_conn: Any,
     db_schema: str,
@@ -1256,23 +1312,13 @@ async def _copy_and_validate_temp_score_load(
         raise RuntimeError(f"Corroboration score count differs: expected {expected_rows}, received COPY {copied_total}")
     await raw_conn.execute(f'CREATE UNIQUE INDEX ON pg_temp."{load_table}" (location_key)')
     await raw_conn.execute(f'ANALYZE pg_temp."{load_table}"')
-    scope_predicate = ""
-    if affected_group_table is not None:
-        scoring._validate_identifier(affected_group_table, "affected_group_table")
-        scope_predicate = (
-            " AND t.entity_type = 'npi' "
-            "AND EXISTS (SELECT 1 FROM "
-            f"{db_schema}.{affected_group_table} AS aff "
-            "WHERE aff.entity_npi = COALESCE(t.npi, t.inferred_npi))"
-        )
-    has_invalid_score_key = bool(
-        await raw_conn.fetchval(
-            f'SELECT EXISTS (SELECT 1 FROM pg_temp."{load_table}" AS s '
-            f"WHERE NOT EXISTS (SELECT 1 FROM {db_schema}.{stage_table} AS t "
-            f"WHERE t.location_key = s.location_key{scope_predicate}))"
-        )
+    invalid_key_sql = _invalid_score_key_exists_sql(
+        db_schema,
+        stage_table,
+        load_table,
+        affected_group_table=affected_group_table,
     )
-    if has_invalid_score_key:
+    if await _has_invalid_score_key(raw_conn, invalid_key_sql):
         raise RuntimeError("Corroboration score apply found orphan or out-of-scope location_key rows.")
 
 

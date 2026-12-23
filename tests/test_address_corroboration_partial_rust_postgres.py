@@ -9,6 +9,7 @@ import os
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -774,6 +775,135 @@ async def test_temp_score_apply_rolls_back_on_duplicate_or_orphan_keys(tmp_path:
         await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         await pg_conn.close()
         await writer.disconnect()
+
+
+def _iter_plan_nodes(node: dict) -> list[dict]:
+    nodes = [node]
+    for child in node.get("Plans") or ():
+        nodes.extend(_iter_plan_nodes(child))
+    return nodes
+
+
+class _ValidationObservingConn:
+    """Wrap an asyncpg connection to observe live GUCs and EXPLAIN inside score-key validation."""
+
+    def __init__(self, inner_conn: Any) -> None:
+        self._inner_conn = inner_conn
+        self.observations: list[dict[str, Any]] = []
+
+    def __getattr__(self, attr_name: str) -> Any:
+        return getattr(self._inner_conn, attr_name)
+
+    async def fetchval(self, query: str, *args: Any) -> Any:
+        if query.startswith("SELECT EXISTS ("):
+            live_mergejoin = str(await self._inner_conn.fetchval("SHOW enable_mergejoin"))
+            live_nestloop = str(await self._inner_conn.fetchval("SHOW enable_nestloop"))
+            plan_json = await self._inner_conn.fetchval(f"EXPLAIN (FORMAT JSON) {query}")
+            self.observations.append(
+                {
+                    "enable_mergejoin": live_mergejoin,
+                    "enable_nestloop": live_nestloop,
+                    "plan_nodes": _iter_plan_nodes(json.loads(plan_json)[0]["Plan"]),
+                }
+            )
+        return await self._inner_conn.fetchval(query, *args)
+
+
+@pytest.mark.asyncio
+async def test_temp_score_validation_scope_edge_cases(tmp_path: Path):
+    """Scoped validation handles inferred/NULL/org/empty scope edge cases and empty identifiers."""
+    dsn, schema = _dsn(), f"part_scope_{uuid4().hex[:10]}"
+    writer = database_for_dsn(dsn)
+    pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await _create_partial_parity_schema(pg_conn, schema)
+        await pg_conn.execute(
+            f"INSERT INTO {schema}.offices_rust (location_key, npi, inferred_npi, entity_type, confidence_score) "
+            "VALUES "
+            "('k_inferred', NULL, 1, 'npi', 50), "
+            "('k_conflict', 2, 1, 'npi', 51), "
+            "('k_org_npi', 1, NULL, 'org', 52), "
+            "('k_null_both', NULL, NULL, 'npi', 53);"
+            f"INSERT INTO {schema}.affected_npis VALUES (1), (1), (NULL);"
+        )
+        ok_file = tmp_path / "ok.tsv"
+        ok_file.write_text("k_inferred\tb1\t1\t1\t0\t1.00\t0.00\tf\t1\t0.5\t77\t3\t{}\n", encoding="utf-8")
+        await parallel_io.apply_scores_to_stage_fast(
+            writer, schema, "offices_rust", (ok_file,), expected_rows=1, affected_group_table="affected_npis"
+        )
+        assert (
+            await pg_conn.fetchval(
+                f"SELECT confidence_score FROM {schema}.offices_rust WHERE location_key = 'k_inferred'"
+            )
+            == 77
+        )
+        for bad_key in ("k_conflict", "k_org_npi", "k_null_both"):
+            bad_file = tmp_path / f"{bad_key}.tsv"
+            bad_file.write_text(f"{bad_key}\tb1\t1\t1\t0\t1.00\t0.00\tf\t1\t0.5\t88\t3\t{{}}\n", encoding="utf-8")
+            with pytest.raises(RuntimeError, match="orphan or out-of-scope"):
+                await parallel_io.apply_scores_to_stage_fast(
+                    writer, schema, "offices_rust", (bad_file,), expected_rows=1, affected_group_table="affected_npis"
+                )
+        with pytest.raises(ValueError, match="affected_group_table"):
+            parallel_io._invalid_score_key_exists_sql(schema, "offices_rust", "scores_tmp", affected_group_table="")
+        await pg_conn.execute(f"TRUNCATE {schema}.affected_npis;")
+        with pytest.raises(RuntimeError, match="orphan or out-of-scope"):
+            await parallel_io.apply_scores_to_stage_fast(
+                writer, schema, "offices_rust", (ok_file,), expected_rows=1, affected_group_table="affected_npis"
+            )
+    finally:
+        await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await pg_conn.close()
+        await writer.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_temp_score_validation_uses_hash_antijoin_and_restores_flags(tmp_path: Path):
+    """Score validation observes a hash anti-join under production GUCs and preserves all caller flags."""
+    dsn, schema = _dsn(), f"part_plan_{uuid4().hex[:10]}"
+    pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await _create_partial_parity_schema(pg_conn, schema)
+        await pg_conn.execute(
+            f"INSERT INTO {schema}.offices_rust (location_key, npi, entity_type, confidence_score) "
+            "VALUES ('k1', 1, 'npi', 50);"
+            f"INSERT INTO {schema}.affected_npis VALUES (1);"
+        )
+        ok_file = tmp_path / "ok.tsv"
+        ok_file.write_text("k1\tb1\t1\t1\t0\t1.00\t0.00\tf\t1\t0.5\t77\t3\t{}\n", encoding="utf-8")
+        for idx, (init_mergejoin, init_nestloop) in enumerate(
+            (("on", "on"), ("off", "on"), ("on", "off"), ("off", "off"))
+        ):
+            async with pg_conn.transaction():
+                await pg_conn.execute(f"SET LOCAL enable_mergejoin = {init_mergejoin}")
+                await pg_conn.execute(f"SET LOCAL enable_nestloop = {init_nestloop}")
+                proxy_conn = _ValidationObservingConn(pg_conn)
+                await parallel_io._copy_and_validate_temp_score_load(
+                    proxy_conn,
+                    schema,
+                    "offices_rust",
+                    f"scores_plan_check_{idx}",
+                    (ok_file,),
+                    expected_rows=1,
+                    affected_group_table="affected_npis",
+                )
+                assert len(proxy_conn.observations) == 1
+                observation = proxy_conn.observations[0]
+                assert observation["enable_mergejoin"] == "off"
+                assert observation["enable_nestloop"] == "off"
+                plan_nodes = observation["plan_nodes"]
+                node_types = {str(node.get("Node Type") or "") for node in plan_nodes}
+                assert any(
+                    node.get("Node Type") == "Hash Join" and node.get("Join Type") in {"Anti", "Right Anti"}
+                    for node in plan_nodes
+                ), plan_nodes
+                assert "Nested Loop" not in node_types
+                assert "Merge Join" not in node_types
+                assert await pg_conn.fetchval("SHOW enable_mergejoin") == init_mergejoin
+                assert await pg_conn.fetchval("SHOW enable_nestloop") == init_nestloop
+    finally:
+        await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await pg_conn.close()
 
 
 def test_validate_source_stats_entries_rejects_malformed_snapshots():
