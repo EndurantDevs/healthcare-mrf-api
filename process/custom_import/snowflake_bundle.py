@@ -536,6 +536,32 @@ def _validate_snapshot_bindings(definition, bindings, mode):
         raise SnowflakeBundleError("bundle query-identity snapshot requires exactly one root stream")
 
 
+def _validate_bundle_row_filters(
+    row_filters: tuple[SnowflakeRowFilter, ...],
+    expected_field_ids: set[str],
+    definition: CustomImportDefinition,
+) -> None:
+    """Ensure every source row filter matches its declared stream field type."""
+
+    for predicate in row_filters:
+        if predicate.field_id not in expected_field_ids:
+            raise SnowflakeBundleError("bundle source filters require declared stream fields")
+        field_type = definition.fields_by_id[predicate.field_id].value_type
+        if field_type == "string":
+            if predicate.operator == "eq" and type(predicate.value) is not str:
+                raise SnowflakeBundleError("bundle string source filters require string values")
+            if predicate.operator == "in" and (
+                type(predicate.value) is not tuple or any(type(entry) is not str for entry in predicate.value)
+            ):
+                raise SnowflakeBundleError("bundle string source filters require string values")
+            continue
+        if field_type == "boolean":
+            if predicate.operator != "eq" or type(predicate.value) is not bool:
+                raise SnowflakeBundleError("bundle boolean source filters require eq with a boolean value")
+            continue
+        raise SnowflakeBundleError("bundle source filters require declared stream string or boolean fields")
+
+
 def _normalized_bundle_bindings(
     definition: CustomImportDefinition,
     bindings_by_stream: dict[str, SnowflakeBundleBinding],
@@ -552,12 +578,7 @@ def _normalized_bundle_bindings(
             raise SnowflakeBundleError("bundle streams require explicit semantic token metadata")
         if binding.semantic_token_metadata_key != stream.snapshot_token:
             raise SnowflakeBundleError("bundle semantic token metadata must match the declared stream selector")
-        if any(
-            predicate.field_id not in expected_field_ids
-            or definition.fields_by_id[predicate.field_id].value_type != "string"
-            for predicate in binding.row_filters
-        ):
-            raise SnowflakeBundleError("bundle source filters require declared stream string fields")
+        _validate_bundle_row_filters(binding.row_filters, expected_field_ids, definition)
         normalized_bindings.append(
             SnowflakeBundleBinding(
                 stream_id=binding.stream_id,

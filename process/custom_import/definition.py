@@ -324,6 +324,7 @@ class QueryContract:
     entity_selection: EntitySelection | None = None
     derived_fields: tuple[DerivedQueryField, ...] = ()
     filterable_fields: tuple[str, ...] | None = None
+    absent_false_boolean_fields: tuple[str, ...] = ()
 
     @property
     def derived_by_id(self) -> dict[str, DerivedQueryField]:
@@ -469,6 +470,8 @@ def _parse_definition_contents(definition: Mapping[str, Any]) -> CustomImportDef
     query = _parse_query(definition.get("query", {}), root_fields, child_fields, child_collections)
     selection_profiles = _parse_profiles(definition.get("selection_profiles", []), query, (*root_fields, *child_fields))
     _validate_entity_selection(query, selection_profiles, root_logical_key, entity_field)
+    if query.absent_false_boolean_fields and any(profile.context_dimensions for profile in selection_profiles):
+        raise DefinitionError("absent_false_boolean_fields cannot be used with context selection profiles")
     storage_profile = definition.get("storage_profile")
     if "storage_profile" in definition and storage_profile not in (
         ROOTED_CHILD_TEXT_STORAGE_PROFILE,
@@ -886,7 +889,41 @@ _QUERY_KEYS = {
     "filterable_fields",
     "entity_selection",
     "derived_fields",
+    "absent_false_boolean_fields",
 }
+
+
+def _parse_absent_false_boolean_fields(
+    raw: object,
+    root_fields: tuple[Field, ...],
+    root_query_fields: tuple[str, ...],
+    *,
+    has_grouped_selection: bool,
+) -> tuple[str, ...]:
+    """Parse root boolean query fields where absent or non-true values evaluate as false."""
+
+    identifiers = tuple(
+        _identifier(field_id, "definition.query.absent_false_boolean_fields")
+        for field_id in _array(raw, "definition.query.absent_false_boolean_fields")
+    )
+    if not identifiers:
+        return ()
+    if has_grouped_selection:
+        raise DefinitionError("absent_false_boolean_fields cannot be combined with entity_selection")
+    if len(identifiers) != len(set(identifiers)):
+        raise DefinitionError("absent_false_boolean_fields must be unique")
+    root_fields_by_id = {field.field_id: field for field in root_fields}
+    exposed_root_ids = set(root_query_fields)
+    for field_id in identifiers:
+        field = root_fields_by_id.get(field_id)
+        if (
+            field is None
+            or field.value_type != "boolean"
+            or field.projection_slot is None
+            or field_id not in exposed_root_ids
+        ):
+            raise DefinitionError("absent_false_boolean_fields must select exposed root boolean fields")
+    return identifiers
 
 
 def _parse_query(
@@ -924,6 +961,12 @@ def _parse_query(
         {field.field_id for field in (*root_fields, *child_fields)} | derived_ids,
         selection is not None,
     )
+    absent_false_boolean_fields = _parse_absent_false_boolean_fields(
+        query.get("absent_false_boolean_fields", []),
+        root_fields,
+        root_query_fields,
+        has_grouped_selection=selection is not None,
+    )
     return QueryContract(
         root_query_fields,
         child_collection,
@@ -934,6 +977,7 @@ def _parse_query(
         selection,
         derived_fields,
         filterable_fields,
+        absent_false_boolean_fields,
     )
 
 

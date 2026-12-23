@@ -39,6 +39,7 @@ class ProviderServiceImportQuery:
     native_scope_preparer: Callable[[Select], Awaitable[PreparedNpiEntityRelation]] | None = field(
         default=None, repr=False, compare=False
     )
+    exclude_match: bool = False
 
     def __post_init__(self) -> None:
         if type(self.prepared) is not PreparedNpiEntityRelation or type(self.require_match) is not bool:
@@ -47,6 +48,9 @@ class ProviderServiceImportQuery:
             raise CustomImportReadUnavailableError("provider-service native scope preparer is invalid")
         if self.prepared.effective_require_match is not None:
             object.__setattr__(self, "require_match", self.prepared.effective_require_match)
+        object.__setattr__(self, "exclude_match", bool(self.prepared.exclude_match))
+        if self.require_match and self.exclude_match:
+            raise CustomImportReadUnavailableError("provider-service import query is invalid")
         if not isinstance(self.prepared.statement, Select):
             raise CustomImportReadUnavailableError("provider-service import relation is invalid")
         _require_unpaged(self.prepared.statement, relation="provider-service import relation")
@@ -168,18 +172,29 @@ def compose_provider_service_claims_relation(
         statement = select(native_relation)
         if import_context.require_match:
             statement = statement.where(exists(select(1).select_from(imported_relation).where(is_matching_npi)))
+        elif import_context.exclude_match:
+            statement = statement.where(~exists(select(1).select_from(imported_relation).where(is_matching_npi)))
         return ProviderServiceClaimsRelation(statement, native_relation, ())
 
     statement = select(native_relation).select_from(native_relation.outerjoin(imported_relation, is_matching_npi))
     if import_context.require_match:
         statement = statement.where(imported_relation.c.entity_value.is_not(None))
-    import_order_terms: list[object] = [imported_relation.c.entity_value.is_(None).asc()]
+    elif import_context.exclude_match:
+        statement = statement.where(imported_relation.c.entity_value.is_(None))
+    order_absent_defaults = import_context.prepared.order_absent_defaults
+    import_order_terms: list[object] = []
+    if not (order_absent_defaults and order_absent_defaults[0] is not None):
+        import_order_terms.append(imported_relation.c.entity_value.is_(None).asc())
     for ordinal, term in enumerate(order_terms):
         expression = imported_relation.c[f"sort_{ordinal}"]
-        directed_expression = expression.asc() if term.direction == "asc" else expression.desc()
-        import_order_terms.append(
-            directed_expression.nullsfirst() if term.nulls == "first" else directed_expression.nullslast()
-        )
+        if ordinal < len(order_absent_defaults) and order_absent_defaults[ordinal] is False:
+            coalesced = func.coalesce(expression, False)
+            import_order_terms.append(coalesced.asc() if term.direction == "asc" else coalesced.desc())
+        else:
+            directed_expression = expression.asc() if term.direction == "asc" else expression.desc()
+            import_order_terms.append(
+                directed_expression.nullsfirst() if term.nulls == "first" else directed_expression.nullslast()
+            )
     import_order_terms.append(native_relation.c.npi.asc())
     return ProviderServiceClaimsRelation(statement, native_relation, tuple(import_order_terms))
 

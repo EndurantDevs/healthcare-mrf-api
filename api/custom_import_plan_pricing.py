@@ -81,23 +81,67 @@ async def _native_scopes(session, selection, args, serving):
     return scopes
 
 
+def _sentinel_comparison_sql(terms, order_absent_defaults):
+    """Return a SQL expression yielding -1 (before absent), 0 (ties absent), or 1 (after absent)."""
+
+    when_clauses = []
+    for index, term in enumerate(terms):
+        if index < len(order_absent_defaults) and order_absent_defaults[index] is False:
+            col = f"COALESCE(score.sort_{index}, FALSE)"
+            direction_result = "1" if term.direction == "asc" else "-1"
+            when_clauses.append(f"WHEN {col} THEN {direction_result}")
+        else:
+            direction_result = "1" if term.nulls == "first" else "-1"
+            when_clauses.append(f"WHEN score.sort_{index} IS NOT NULL THEN {direction_result}")
+    return f"CASE {' '.join(when_clauses)} ELSE 0 END"
+
+
 async def _stage_imported_scores(session, import_context, compiled):
     """Index exact imported membership and ordering once for every native binding."""
 
     terms = import_context.prepared.normalized_order_terms
-    source_sql = f"SELECT DISTINCT score.entity_value FROM ({compiled.sql}) score"
-    rank_sql = "NULL::bigint"
-    if terms:
-        source_sql = compiled.sql
+    order_absent_defaults = import_context.prepared.order_absent_defaults
+    use_absent_default_rank = bool(terms and order_absent_defaults and order_absent_defaults[0] is not None)
+    if use_absent_default_rank:
         imported_order = ", ".join(
-            f"score.sort_{index} {term.direction.upper()} NULLS {term.nulls.upper()}"
+            (
+                f"COALESCE(score.sort_{index}, FALSE) {term.direction.upper()}"
+                if index < len(order_absent_defaults) and order_absent_defaults[index] is False
+                else f"score.sort_{index} {term.direction.upper()} NULLS {term.nulls.upper()}"
+            )
             for index, term in enumerate(terms)
         )
-        rank_sql = f"ROW_NUMBER() OVER (ORDER BY {imported_order}, score.entity_value)"
-    statement = text(f"""
-        INSERT INTO pg_temp.{plan_sql.IMPORTED} (npi, import_rank)
-        SELECT CAST(score.entity_value AS bigint), {rank_sql} FROM ({source_sql}) score
-    """).bindparams(*compiled.typed_binds)
+        sentinel_cmp = _sentinel_comparison_sql(terms, order_absent_defaults)
+        statement = text(f"""
+            INSERT INTO pg_temp.{plan_sql.IMPORTED} (npi, import_rank)
+            WITH ranked AS (
+                SELECT CAST(score.entity_value AS bigint) AS npi,
+                       {sentinel_cmp} AS sentinel_cmp,
+                       DENSE_RANK() OVER (ORDER BY {imported_order}) AS raw_rank
+                  FROM ({compiled.sql}) score
+            )
+            SELECT npi,
+                   CASE
+                       WHEN sentinel_cmp < 0 THEN raw_rank - (MAX(CASE WHEN sentinel_cmp < 0 THEN raw_rank ELSE 0 END) OVER () + 1)
+                       WHEN sentinel_cmp = 0 THEN 0
+                       ELSE raw_rank
+                   END AS import_rank
+              FROM ranked
+        """).bindparams(*compiled.typed_binds)
+    else:
+        source_sql = f"SELECT DISTINCT score.entity_value FROM ({compiled.sql}) score"
+        rank_sql = "NULL::bigint"
+        if terms:
+            source_sql = compiled.sql
+            imported_order = ", ".join(
+                f"score.sort_{index} {term.direction.upper()} NULLS {term.nulls.upper()}"
+                for index, term in enumerate(terms)
+            )
+            rank_sql = f"ROW_NUMBER() OVER (ORDER BY {imported_order}, score.entity_value)"
+        statement = text(f"""
+            INSERT INTO pg_temp.{plan_sql.IMPORTED} (npi, import_rank)
+            SELECT CAST(score.entity_value AS bigint), {rank_sql} FROM ({source_sql}) score
+        """).bindparams(*compiled.typed_binds)
     try:
         await session.execute(statement, dict(compiled.values))
     except IntegrityError:
@@ -173,7 +217,12 @@ def _candidate_query(scope, import_context, serving):
     """Join indexed imported identities to complete pinned native eligibility."""
 
     native_sql, parameters_by_name, _selective = _native_candidate_query(scope, serving)
-    require_match_sql = "WHERE imported.npi IS NOT NULL" if import_context.require_match else ""
+    if import_context.require_match:
+        require_match_sql = "WHERE imported.npi IS NOT NULL"
+    elif import_context.exclude_match:
+        require_match_sql = "WHERE imported.npi IS NULL"
+    else:
+        require_match_sql = ""
     sql = f"""
         WITH eligible_native AS MATERIALIZED (
             {native_sql}
@@ -344,8 +393,10 @@ async def _stage_unmatched_native_candidates(session, scope_code_rows, serving):
             raise PTG2ManifestArtifactError("the native eligibility relation repeated an NPI") from None
 
 
-async def _apply_imported_ranks_to_staged_candidates(session, *, require_match: bool = False):
-    """Attach imported ranks onto pre-staged native candidates and prune required-match misses."""
+async def _apply_imported_ranks_to_staged_candidates(
+    session, *, require_match: bool = False, exclude_match: bool = False
+):
+    """Attach imported ranks onto pre-staged native candidates and prune membership misses."""
 
     await session.execute(
         text(f"""
@@ -361,6 +412,13 @@ async def _apply_imported_ranks_to_staged_candidates(session, *, require_match: 
             text(f"""
                 DELETE FROM pg_temp.{plan_sql.CANDIDATES} AS candidate
                  WHERE candidate.import_missing
+            """)
+        )
+    elif exclude_match:
+        await session.execute(
+            text(f"""
+                DELETE FROM pg_temp.{plan_sql.CANDIDATES} AS candidate
+                 WHERE NOT candidate.import_missing
             """)
         )
 
@@ -613,7 +671,11 @@ async def _prepare_and_stage_scores(session, scope_code_rows, import_context, se
     compiled = compile_npi_entity_relation(import_context.prepared.statement)
     await _stage_imported_scores(session, import_context, compiled)
     if has_prestaged_candidates:
-        await _apply_imported_ranks_to_staged_candidates(session, require_match=import_context.require_match)
+        await _apply_imported_ranks_to_staged_candidates(
+            session,
+            require_match=import_context.require_match,
+            exclude_match=import_context.exclude_match,
+        )
     return import_context, has_prestaged_candidates
 
 

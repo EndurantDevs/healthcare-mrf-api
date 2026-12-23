@@ -34,7 +34,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 
-from sqlalchemy import Integer, String, and_, any_, exists, func, not_, select, text, tuple_
+from sqlalchemy import Integer, String, and_, any_, exists, func, not_, or_, select, text, tuple_
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import DBAPIError
@@ -371,6 +371,8 @@ class PreparedNpiEntityRelation:
     query_fingerprint: str
     authorization_scope_sha256: str
     effective_require_match: bool | None = None
+    exclude_match: bool = False
+    order_absent_defaults: tuple[bool | None, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -638,6 +640,8 @@ class CustomImportReadService:
                 or scoped.authorization_scope_sha256 != prepared.authorization_scope_sha256
                 or scoped.normalized_order_terms != prepared.normalized_order_terms
                 or scoped.effective_require_match != prepared.effective_require_match
+                or scoped.exclude_match != prepared.exclude_match
+                or scoped.order_absent_defaults != prepared.order_absent_defaults
                 or not _is_same_read_transaction(retained.transactions, await _read_transaction_identity(session))
             ):
                 raise CustomImportReadUnavailableError("provider native scope query identity is unavailable")
@@ -705,6 +709,37 @@ class CustomImportReadService:
                 session, context, query, prepared, entity_values, authorization_scope, full_family=full_family
             )
 
+    def _verify_single_family_page_prepared(
+        self,
+        context,
+        query,
+        prepared,
+        normalized_context_filters,
+        normalized_filters,
+        normalized_order,
+        authorization_scope,
+    ):
+        """Verify that a prepared single-family relation matches the hydration query identity."""
+
+        is_exclude_match = not query.require_match and _is_absent_false_filter_plan(
+            normalized_context_filters, normalized_filters, context
+        )
+        if (
+            type(prepared) is not PreparedNpiEntityRelation
+            or prepared.exclude_match != is_exclude_match
+            or prepared.query_fingerprint
+            != _npi_entity_relation_fingerprint(
+                context.target,
+                normalized_filters,
+                normalized_order,
+                context_filters=normalized_context_filters,
+                entity_values=query.entity_values,
+                exclude_match=is_exclude_match,
+            )
+            or prepared.authorization_scope_sha256 != _scope_digest(authorization_scope)
+        ):
+            raise CustomImportReadUnavailableError("provider page query identity is unavailable")
+
     async def _hydrate_single_family_page(
         self, session, context, query, prepared, entity_values, authorization_scope, *, full_family=False
     ):
@@ -715,19 +750,15 @@ class CustomImportReadService:
         normalized_context_filters, normalized_filters, normalized_order = _normalized_npi_query(
             context, query.context_filters, query.filters, query.order_terms
         )
-        if (
-            type(prepared) is not PreparedNpiEntityRelation
-            or prepared.query_fingerprint
-            != _npi_entity_relation_fingerprint(
-                context.target,
-                normalized_filters,
-                normalized_order,
-                context_filters=normalized_context_filters,
-                entity_values=query.entity_values,
-            )
-            or prepared.authorization_scope_sha256 != _scope_digest(authorization_scope)
-        ):
-            raise CustomImportReadUnavailableError("provider page query identity is unavailable")
+        self._verify_single_family_page_prepared(
+            context,
+            query,
+            prepared,
+            normalized_context_filters,
+            normalized_filters,
+            normalized_order,
+            authorization_scope,
+        )
         statement = (
             _filtered_npi_winner_statement(context, normalized_filters, context_filters=normalized_context_filters)
             .add_columns(entity_model.canonical_value)
@@ -1145,14 +1176,63 @@ def _native_entity_values(native_entity_scope, entity_values):
     return statement
 
 
+def _is_absent_false_predicate(predicate: _NormalizedFilter, context: _ReadContext) -> bool:
+    """Return True when an absent entity satisfies this boolean predicate."""
+
+    return (
+        predicate.field.collection is None
+        and predicate.field.field_id in context.definition.query.absent_false_boolean_fields
+        and (
+            (predicate.operator == "eq" and predicate.value is False)
+            or (predicate.operator == "neq" and predicate.value is True)
+        )
+    )
+
+
+def _is_absent_false_filter_plan(
+    context_filters: tuple[_NormalizedFilter, ...],
+    filters: tuple[_NormalizedFilter, ...],
+    context: _ReadContext,
+) -> bool:
+    """Return True when all filters are satisfied by entities absent from the import."""
+
+    return (
+        context.profile_context_slot == 0
+        and not context_filters
+        and bool(filters)
+        and all(_is_absent_false_predicate(predicate, context) for predicate in filters)
+    )
+
+
+def _order_absent_defaults(
+    order_terms: tuple[ReadOrderTerm, ...],
+    context: _ReadContext,
+) -> tuple[bool | None, ...]:
+    """Return per-order-term absent defaults (False for opted-in root booleans, else None)."""
+
+    absent_false_fields = context.definition.query.absent_false_boolean_fields
+    if not order_terms or not absent_false_fields:
+        return ()
+    defaults = tuple(False if term.field_id in absent_false_fields else None for term in order_terms)
+    return defaults if any(value is not None for value in defaults) else ()
+
+
 def _prepare_single_family_relation(context, query, authorization_scope, *, native_entity_scope=None):
     """Keep ordinary query normalization and identity independent of context reuse."""
 
     normalized_context_filters, normalized_filters, normalized_order_terms = _normalized_npi_query(
         context, query.context_filters, query.filters, query.order_terms, query.require_exact_context
     )
+    is_exclude_match = False
+    effective_order_terms = normalized_order_terms
     if not query.require_match:
-        if query.context_filters is None:
+        if _is_absent_false_filter_plan(normalized_context_filters, normalized_filters, context):
+            filtered_field_ids = {predicate.field.field_id for predicate in normalized_filters}
+            if any(term.field_id not in filtered_field_ids for term in normalized_order_terms):
+                raise CustomImportReadRequestError("absent-matching filters cannot sort by other imported fields")
+            is_exclude_match = True
+            effective_order_terms = ()
+        elif query.context_filters is None:
             _require_context_only_filters(normalized_filters, context)
         elif normalized_filters:
             raise CustomImportReadRequestError("metric predicates require imported membership")
@@ -1162,21 +1242,30 @@ def _prepare_single_family_relation(context, query, authorization_scope, *, nati
         normalized_order_terms,
         context_filters=normalized_context_filters,
         entity_values=query.entity_values,
+        exclude_match=is_exclude_match,
     )
     entity_values = query.entity_values
     if native_entity_scope is not None:
         entity_values = _native_entity_values(native_entity_scope, entity_values)
-    return PreparedNpiEntityRelation(
-        statement=_npi_entity_relation_statement(
+    statement = (
+        _npi_excluded_entity_relation_statement(context, normalized_filters, entity_values=entity_values)
+        if is_exclude_match
+        else _npi_entity_relation_statement(
             context,
             normalized_filters,
-            normalized_order_terms,
+            effective_order_terms,
             context_filters=normalized_context_filters,
             entity_values=entity_values,
-        ),
-        normalized_order_terms=normalized_order_terms,
+        )
+    )
+    return PreparedNpiEntityRelation(
+        statement=statement,
+        normalized_order_terms=effective_order_terms,
         query_fingerprint=query_sha256,
         authorization_scope_sha256=_scope_digest(authorization_scope),
+        effective_require_match=False if is_exclude_match else None,
+        exclude_match=is_exclude_match,
+        order_absent_defaults=() if is_exclude_match else _order_absent_defaults(effective_order_terms, context),
     )
 
 
@@ -1948,6 +2037,7 @@ def _npi_entity_relation_fingerprint(
     *,
     context_filters: tuple[_NormalizedFilter, ...] = (),
     entity_values: tuple[str, ...] | None = None,
+    exclude_match: bool = False,
 ) -> str:
     """Bind normalized imported query shape to the NPI relation domain."""
 
@@ -1960,6 +2050,8 @@ def _npi_entity_relation_fingerprint(
     }
     if entity_values is not None:
         query_shape_map["entity_values"] = sorted(entity_values)
+    if exclude_match:
+        query_shape_map["exclude_match"] = True
     return hashlib.sha256(_NPI_ENTITY_RELATION_FINGERPRINT_DOMAIN + _canonical_bytes(query_shape_map)).hexdigest()
 
 
@@ -1992,6 +2084,75 @@ def _canonical_entity_value_in(context: _ReadContext, entity_model, entity_value
     if isinstance(entity_values, Select):
         return canonical_value == any_(_ArraySubquery(entity_values))
     return canonical_value.in_(entity_values)
+
+
+def _absent_false_true_condition(field: Field, context: _ReadContext):
+    """Match a winner whose opted-in absent-false root boolean field is explicitly true."""
+
+    family_model = context.model(CustomImportFamilyRevision)
+    scalar_model = _field_scalar_model(context, field)
+    identity_conditions = _root_scalar_conditions(
+        field, family_model.root_revision_id, context, scalar_model=scalar_model
+    )
+    return exists(
+        select(1).where(
+            *identity_conditions,
+            scalar_model.value_state == "value",
+            scalar_model.boolean_value.is_(True),
+        )
+    )
+
+
+def _npi_excluded_entity_relation_statement(
+    context: _ReadContext,
+    filters: tuple[_NormalizedFilter, ...],
+    *,
+    entity_values: tuple[str, ...] | Select | None = None,
+) -> Select:
+    """Project exact NPI bindings that fail at least one absent-matching boolean filter."""
+
+    entity_model = context.model(CustomImportEntityBinding)
+    winner_model = context.model(CustomImportWinner)
+    if getattr(context, "family_block_binding", None) is not None and context.profile_context_slot == 0:
+        from process.custom_import.family_block_read_sql import (
+            compact_single_family_winner_base,
+            direct_root_absent_false_exclusion_predicate,
+        )
+
+        statement, _family_table = compact_single_family_winner_base(
+            context, winner_model, entity_model, _pinned_generation_winner_statement
+        )
+        statement = statement.where(
+            entity_model.dataset_id == context.target.dataset_id,
+            entity_model.adapter_id == "npi",
+            direct_root_absent_false_exclusion_predicate(context, filters),
+        )
+        if entity_values is not None:
+            statement = statement.where(_canonical_entity_value_in(context, entity_model, entity_values))
+        return statement.with_only_columns(
+            entity_model.canonical_value.label("entity_value"), maintain_column_froms=True
+        ).distinct()
+
+    statement = (
+        _winner_statement(context)
+        .join(
+            entity_model,
+            and_(
+                entity_model.entity_binding_id == winner_model.entity_binding_id,
+                entity_model.dataset_id == winner_model.dataset_id,
+            ),
+        )
+        .where(
+            entity_model.dataset_id == context.target.dataset_id,
+            entity_model.adapter_id == "npi",
+            or_(*(_absent_false_true_condition(predicate.field, context) for predicate in filters)),
+        )
+    )
+    if entity_values is not None:
+        statement = statement.where(_canonical_entity_value_in(context, entity_model, entity_values))
+    return statement.with_only_columns(
+        entity_model.canonical_value.label("entity_value"), maintain_column_froms=True
+    ).distinct()
 
 
 def _npi_entity_relation_statement(
@@ -2233,6 +2394,15 @@ def _predicate_condition(predicate: _NormalizedFilter, context: _ReadContext):
     scalar_model = _field_scalar_model(context, predicate.field)
 
     if predicate.field.collection is None:
+        if predicate.field.field_id in context.definition.query.absent_false_boolean_fields:
+            if (predicate.operator == "eq" and predicate.value is True) or (
+                predicate.operator == "neq" and predicate.value is False
+            ):
+                return _absent_false_true_condition(predicate.field, context)
+            if (predicate.operator == "eq" and predicate.value is False) or (
+                predicate.operator == "neq" and predicate.value is True
+            ):
+                return not_(_absent_false_true_condition(predicate.field, context))
         return _scalar_predicate(
             scalar_model,
             predicate,
@@ -2345,6 +2515,8 @@ def _winner_order_terms(context: _ReadContext, order_terms: tuple[ReadOrderTerm,
     for term in order_terms:
         field = context.definition.fields_by_id[term.field_id]
         expression = _order_scalar_expression(field, context)
+        if field.field_id in context.definition.query.absent_false_boolean_fields:
+            expression = func.coalesce(expression, False)
         directed_expression = expression.asc() if term.direction == "asc" else expression.desc()
         expressions.append(
             directed_expression.nullsfirst() if term.nulls == "first" else directed_expression.nullslast()

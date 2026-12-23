@@ -1270,6 +1270,11 @@ def _provider_import_membership_clause(
             "EXISTS (SELECT 1 FROM custom_import_provider_relation AS imported "
             f"WHERE imported.entity_value = ({provider_npi_sql})::text)"
         )
+    elif import_context is not None and getattr(import_context, "exclude_match", False):
+        predicates.append(
+            "NOT EXISTS (SELECT 1 FROM custom_import_provider_relation AS imported "
+            f"WHERE imported.entity_value = ({provider_npi_sql})::text)"
+        )
     return " AND ".join(predicates) or None
 
 
@@ -1302,11 +1307,15 @@ def _provider_import_order_clause(
     import_context: ProviderImportQuery,
     npi_sql: str,
 ) -> str:
-    order_terms = ["(imported.entity_value IS NULL) ASC"]
-    order_terms.extend(
-        f"imported.sort_{ordinal} {term.direction.upper()} NULLS LAST"
-        for ordinal, term in enumerate(import_context.prepared.normalized_order_terms)
-    )
+    order_absent_defaults = getattr(import_context.prepared, "order_absent_defaults", ())
+    order_terms: list[str] = []
+    if not (order_absent_defaults and order_absent_defaults[0] is not None):
+        order_terms.append("(imported.entity_value IS NULL) ASC")
+    for ordinal, term in enumerate(import_context.prepared.normalized_order_terms):
+        if ordinal < len(order_absent_defaults) and order_absent_defaults[ordinal] is False:
+            order_terms.append(f"COALESCE(imported.sort_{ordinal}, FALSE) {term.direction.upper()}")
+        else:
+            order_terms.append(f"imported.sort_{ordinal} {term.direction.upper()} NULLS LAST")
     order_terms.append(f"{npi_sql} ASC")
     return ", ".join(order_terms)
 
@@ -1322,7 +1331,12 @@ def _provider_import_count_page(eligible_sql, import_context, *, native_order="O
     sorts = "".join(
         f", imported.sort_{ordinal}" for ordinal, _term in enumerate(import_context.prepared.normalized_order_terms)
     )
-    membership = "WHERE imported.entity_value IS NOT NULL" if import_context.require_match else ""
+    if import_context.require_match:
+        membership = "WHERE imported.entity_value IS NOT NULL"
+    elif getattr(import_context, "exclude_match", False):
+        membership = "WHERE imported.entity_value IS NULL"
+    else:
+        membership = ""
     matching = f"""
         SELECT eligible_npi.*, imported.entity_value{sorts}
           FROM ({eligible_sql}) AS eligible_npi

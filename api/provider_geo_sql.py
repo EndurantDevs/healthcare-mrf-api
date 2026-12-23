@@ -232,7 +232,11 @@ def build_imported_geo_statements(
         raise ValueError("custom-import geo query is invalid")
     if type(imported_query.limit) is not int or not 1 <= imported_query.limit <= 50:
         raise ValueError("custom-import geo page limit is invalid")
-    if not import_context.require_match and not import_context.prepared.normalized_order_terms:
+    if (
+        not import_context.require_match
+        and not getattr(import_context, "exclude_match", False)
+        and not import_context.prepared.normalized_order_terms
+    ):
         raise ValueError("custom-import geo ordering is required")
 
     parameters_by_name, normalized_anchor = _imported_geo_page_parameters(import_context, imported_query)
@@ -344,7 +348,11 @@ def _common_ctes(
                 projected_plan_membership=None,
                 spatial_first=is_spatial_first,
             )
-    materialize_relation = import_context.require_match or import_context.has_native_scope
+    materialize_relation = (
+        import_context.require_match
+        or getattr(import_context, "exclude_match", False)
+        or import_context.has_native_scope
+    )
     # Keep optional unscoped SQL inlineable, so the join can narrow the import.
     materialization = " MATERIALIZED" if materialize_relation else ""
     relation_cte = f"{_IMPORT_RELATION} AS{materialization} ({import_context.compiled.sql})"
@@ -781,24 +789,46 @@ def _address_row_key_columns(address_table_sql: str) -> tuple[str, ...]:
     return ("checksum", "type")
 
 
+def _unranked_selected_geo_cte(import_context: ProviderImportQuery, deferred_provider_sql: str) -> str:
+    """Build the selected_geo CTE when no imported order terms apply."""
+
+    provider_guard = deferred_provider_sql.format(alias=_NATIVE_GEO_RELATION) if deferred_provider_sql else ""
+    if getattr(import_context, "exclude_match", False):
+        return (
+            "selected_geo AS MATERIALIZED (\n"
+            f"    SELECT * FROM {_NATIVE_GEO_RELATION}\n"
+            "     WHERE NOT EXISTS (\n"
+            f"         SELECT 1 FROM {_IMPORT_RELATION} AS imported\n"
+            f"          WHERE imported.entity_value = {_NATIVE_GEO_RELATION}.npi_code::text\n"
+            f"     ){provider_guard}\n"
+            ")"
+        )
+    return (
+        "selected_geo AS MATERIALIZED (\n"
+        f"    SELECT * FROM {_NATIVE_GEO_RELATION}\n"
+        f"     WHERE ({_NATIVE_GEO_RELATION}.npi_code::text IN ("
+        f"SELECT entity_value FROM {_IMPORT_RELATION})) IS TRUE{provider_guard}\n"
+        ")"
+    )
+
+
 def _selected_geo_cte(
     import_context: ProviderImportQuery,
     *,
     materialize_relation: bool | None = None,
     deferred_provider_sql: str = "",
 ) -> str:
+    """Build the selected_geo CTE combining native spatial rows with the imported relation."""
+
     if materialize_relation is None:
-        materialize_relation = import_context.require_match or import_context.has_native_scope
+        materialize_relation = (
+            import_context.require_match
+            or getattr(import_context, "exclude_match", False)
+            or import_context.has_native_scope
+        )
     if not import_context.prepared.normalized_order_terms:
         # Keep membership as a hashable subplan when spatial cardinality is underestimated.
-        provider_guard = deferred_provider_sql.format(alias=_NATIVE_GEO_RELATION) if deferred_provider_sql else ""
-        return (
-            "selected_geo AS MATERIALIZED (\n"
-            f"    SELECT * FROM {_NATIVE_GEO_RELATION}\n"
-            f"     WHERE ({_NATIVE_GEO_RELATION}.npi_code::text IN ("
-            f"SELECT entity_value FROM {_IMPORT_RELATION})) IS TRUE{provider_guard}\n"
-            ")"
-        )
+        return _unranked_selected_geo_cte(import_context, deferred_provider_sql)
 
     import_columns = (
         "imported.entity_value AS _custom_import_entity_value",
@@ -1810,10 +1840,15 @@ def _order_clause(import_context: ProviderImportQuery, alias: str, *, key_column
     order_terms = import_context.prepared.normalized_order_terms
     if not order_terms:
         return f"{alias}.cursor_distance_meters ASC, {alias}.npi_code ASC, {alias}.{key_column} ASC"
-    terms = [f"({alias}._custom_import_entity_value IS NULL) ASC"]
-    terms.extend(
-        f"{alias}.sort_{ordinal} {term.direction.upper()} NULLS LAST" for ordinal, term in enumerate(order_terms)
-    )
+    order_absent_defaults = getattr(import_context.prepared, "order_absent_defaults", ())
+    terms: list[str] = []
+    if not (order_absent_defaults and order_absent_defaults[0] is not None):
+        terms.append(f"({alias}._custom_import_entity_value IS NULL) ASC")
+    for ordinal, term in enumerate(order_terms):
+        if ordinal < len(order_absent_defaults) and order_absent_defaults[ordinal] is False:
+            terms.append(f"COALESCE({alias}.sort_{ordinal}, FALSE) {term.direction.upper()}")
+        else:
+            terms.append(f"{alias}.sort_{ordinal} {term.direction.upper()} NULLS LAST")
     terms.extend(
         (
             f"{alias}.cursor_distance_meters ASC",
@@ -1824,6 +1859,51 @@ def _order_clause(import_context: ProviderImportQuery, alias: str, *, key_column
     return ", ".join(terms)
 
 
+def _keyset_order_components(
+    import_context: ProviderImportQuery,
+    candidate_alias: str,
+    anchor_alias: str,
+    key_column: str,
+) -> list[tuple[str, str, str, bool]]:
+    """Build ordered (candidate, anchor, direction, nullable) tuples for keyset pagination."""
+
+    base_components = [
+        (f"{candidate_alias}.cursor_distance_meters", f"{anchor_alias}.cursor_distance_meters", "asc", False),
+        (f"{candidate_alias}.npi_code", f"{anchor_alias}.npi_code", "asc", False),
+        (f"{candidate_alias}.{key_column}", f"{anchor_alias}.{key_column}", "asc", False),
+    ]
+    order_terms = import_context.prepared.normalized_order_terms
+    if not order_terms:
+        return base_components
+    order_absent_defaults = getattr(import_context.prepared, "order_absent_defaults", ())
+    order_components: list[tuple[str, str, str, bool]] = []
+    if not (order_absent_defaults and order_absent_defaults[0] is not None):
+        order_components.append(
+            (
+                f"({candidate_alias}._custom_import_entity_value IS NULL)",
+                f"({anchor_alias}._custom_import_entity_value IS NULL)",
+                "asc",
+                False,
+            )
+        )
+    for ordinal, term in enumerate(order_terms):
+        if ordinal < len(order_absent_defaults) and order_absent_defaults[ordinal] is False:
+            order_components.append(
+                (
+                    f"COALESCE({candidate_alias}.sort_{ordinal}, FALSE)",
+                    f"COALESCE({anchor_alias}.sort_{ordinal}, FALSE)",
+                    term.direction,
+                    False,
+                )
+            )
+        else:
+            order_components.append(
+                (f"{candidate_alias}.sort_{ordinal}", f"{anchor_alias}.sort_{ordinal}", term.direction, True)
+            )
+    order_components.extend(base_components)
+    return order_components
+
+
 def _keyset_clause(
     import_context: ProviderImportQuery,
     candidate_alias: str,
@@ -1831,34 +1911,9 @@ def _keyset_clause(
     *,
     key_column: str = "address_key",
 ) -> str:
-    order_terms = import_context.prepared.normalized_order_terms
-    if not order_terms:
-        order_components = [
-            (f"{candidate_alias}.cursor_distance_meters", f"{anchor_alias}.cursor_distance_meters", "asc", False),
-            (f"{candidate_alias}.npi_code", f"{anchor_alias}.npi_code", "asc", False),
-            (f"{candidate_alias}.{key_column}", f"{anchor_alias}.{key_column}", "asc", False),
-        ]
-    else:
-        order_components = [
-            (
-                f"({candidate_alias}._custom_import_entity_value IS NULL)",
-                f"({anchor_alias}._custom_import_entity_value IS NULL)",
-                "asc",
-                False,
-            ),
-            *(
-                (
-                    f"{candidate_alias}.sort_{ordinal}",
-                    f"{anchor_alias}.sort_{ordinal}",
-                    term.direction,
-                    True,
-                )
-                for ordinal, term in enumerate(order_terms)
-            ),
-            (f"{candidate_alias}.cursor_distance_meters", f"{anchor_alias}.cursor_distance_meters", "asc", False),
-            (f"{candidate_alias}.npi_code", f"{anchor_alias}.npi_code", "asc", False),
-            (f"{candidate_alias}.{key_column}", f"{anchor_alias}.{key_column}", "asc", False),
-        ]
+    """Build the SQL keyset predicate matching _order_clause for cursor pagination."""
+
+    order_components = _keyset_order_components(import_context, candidate_alias, anchor_alias, key_column)
     prefixes: list[str] = []
     later_clauses: list[str] = []
     for candidate, anchor, direction, nullable in order_components:

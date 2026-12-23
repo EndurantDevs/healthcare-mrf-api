@@ -60,7 +60,7 @@ def _filtered_binding(filters_by_stream):
         [_predicate(sql="TRUE")],
         [{"field_id": "label", "value": "x"}],
         [_predicate(value=None)],
-        [_predicate(value=True)],
+        [_predicate(operator="in", value=[True])],
         [_predicate(value=1)],
         [_predicate(value=1.5)],
         [_predicate(value=[])],
@@ -79,6 +79,12 @@ def test_source_filter_wire_rejects_invalid_or_ambiguous_input(filters):
 @pytest.mark.parametrize("field_id", ["detail_id", "edition", "missing_field"])
 def test_filter_scope_requires_a_declared_string_in_its_own_stream(field_id):
     definition, binding = _filtered_binding({"root_source": [_predicate(field_id)]})
+    with pytest.raises(SnowflakeSourceBindingError, match="fixed bundle"):
+        binding.bundle_components(definition)
+
+
+def test_filter_scope_rejects_boolean_value_on_string_field():
+    definition, binding = _filtered_binding({"root_source": [_predicate(value=True)]})
     with pytest.raises(SnowflakeSourceBindingError, match="fixed bundle"):
         binding.bundle_components(definition)
 

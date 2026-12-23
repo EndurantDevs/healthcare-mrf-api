@@ -12,7 +12,7 @@ from typing import Any
 from sanic import response
 from sanic.exceptions import Forbidden, InvalidUsage, ServiceUnavailable
 from sanic.request.parameters import RequestParameters
-from sqlalchemy import String, column, select, text, values
+from sqlalchemy import String, column, func, select, text, values
 
 from api.address_score_filter import (
     apply_score_fallback_meta,
@@ -818,10 +818,19 @@ async def _imported_batch_npis(context, found, session):
     )
     if context.require_match:
         statement = statement.where(imported.c.entity_value.is_not(None))
-    order_expressions = [imported.c.entity_value.is_(None).asc()]
+    elif getattr(context, "exclude_match", False):
+        statement = statement.where(imported.c.entity_value.is_(None))
+    order_absent_defaults = getattr(context.prepared, "order_absent_defaults", ())
+    order_expressions = []
+    if context.prepared.normalized_order_terms and not (order_absent_defaults and order_absent_defaults[0] is not None):
+        order_expressions.append(imported.c.entity_value.is_(None).asc())
     for ordinal, term in enumerate(context.prepared.normalized_order_terms):
         expression = imported.c[f"sort_{ordinal}"]
-        order_expressions.append((expression.asc() if term.direction == "asc" else expression.desc()).nulls_last())
+        if ordinal < len(order_absent_defaults) and order_absent_defaults[ordinal] is False:
+            coalesced = func.coalesce(expression, False)
+            order_expressions.append(coalesced.asc() if term.direction == "asc" else coalesced.desc())
+        else:
+            order_expressions.append((expression.asc() if term.direction == "asc" else expression.desc()).nulls_last())
     result = await session.execute(statement.order_by(*order_expressions, eligible.c.npi.asc()))
     return [int(value) for value in result.scalars().all()]
 

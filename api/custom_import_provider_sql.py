@@ -68,12 +68,21 @@ class ProviderImportQuery:
     require_match: bool
     native_npis: tuple[int, ...] | None = None
     has_native_scope: bool = False
+    exclude_match: bool = False
 
     def __post_init__(self):
-        # The normalized grouped plan owns membership for native composition.
+        # The normalized grouped or absent-false plan owns membership for native composition.
         effective = self.prepared.effective_require_match
         if effective is not None:
             object.__setattr__(self, "require_match", effective)
+        object.__setattr__(self, "exclude_match", bool(self.prepared.exclude_match))
+        if self.require_match and self.exclude_match:
+            raise ValueError("custom-import provider query cannot require and exclude matches simultaneously")
+
+    @property
+    def is_missing_required_ordering(self) -> bool:
+        """Return True when an optional-match provider query lacks imported ordering."""
+        return not self.require_match and not self.exclude_match and not self.prepared.normalized_order_terms
 
 
 def compile_npi_entity_relation(statement: Select) -> CompiledNpiEntityRelation:

@@ -116,7 +116,11 @@ def _group_source_sql():
 
 def _group_order(import_context, args):
     if import_context.prepared.normalized_order_terms:
-        order_clauses = ["import_missing", "import_rank ASC NULLS LAST"]
+        order_absent_defaults = getattr(import_context.prepared, "order_absent_defaults", ())
+        if order_absent_defaults and order_absent_defaults[0] is not None:
+            order_clauses = ["COALESCE(import_rank, 0) ASC"]
+        else:
+            order_clauses = ["import_missing", "import_rank ASC NULLS LAST"]
     else:
         order_clauses = []
         order_by = str(args.get("order_by") or "total_allowed_amount")

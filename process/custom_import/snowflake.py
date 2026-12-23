@@ -347,16 +347,18 @@ def _source_query_name(query: str) -> str:
 
 @dataclass(frozen=True)
 class SnowflakeRowFilter:
-    """One bounded, non-null string predicate on a declared source field."""
+    """One bounded, non-null string or boolean predicate on a declared source field."""
 
     field_id: str
     operator: str
-    value: str | tuple[str, ...] = field(repr=False)
+    value: str | bool | tuple[str, ...] = field(repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "field_id", _field_id(self.field_id, "source filter field id"))
         if type(self.operator) is not str or self.operator not in {"eq", "in"}:
             raise SnowflakeConnectorError("source filter operator is unsupported")
+        if self.operator == "eq" and type(self.value) is bool:
+            return
         if self.operator == "eq":
             operands = (self.value,)
         elif type(self.value) in {list, tuple} and 1 <= len(self.value) <= MAX_SOURCE_FILTER_OPERANDS:
@@ -364,7 +366,7 @@ class SnowflakeRowFilter:
         else:
             raise SnowflakeConnectorError("source filter membership requires 1 to 8 strings")
         if any(type(value) is not str or "\x00" in value for value in operands):
-            raise SnowflakeConnectorError("source filter requires non-null strings")
+            raise SnowflakeConnectorError("source filter requires non-null strings or a boolean")
         if len(set(operands)) != len(operands):
             raise SnowflakeConnectorError("source filter membership cannot repeat a value")
         try:

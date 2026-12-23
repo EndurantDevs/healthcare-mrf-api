@@ -183,11 +183,31 @@ def direct_root_scalar_predicate(context, predicate, comparison_fn):
         return state == 0
     if predicate.operator == "is_null":
         return state == 1
+    if predicate.field.field_id in context.definition.query.absent_false_boolean_fields:
+        is_true = and_(state == 2, no_override, family_table.c[scalar_column(predicate.field)].is_(True))
+        if (predicate.operator == "eq" and predicate.value is True) or (
+            predicate.operator == "neq" and predicate.value is False
+        ):
+            return is_true
+        if (predicate.operator == "eq" and predicate.value is False) or (
+            predicate.operator == "neq" and predicate.value is True
+        ):
+            return ~is_true
     return and_(
         state == 2,
         no_override,
         comparison_fn(family_table.c[scalar_column(predicate.field)], predicate.operator, predicate.value),
     )
+
+
+def direct_root_absent_false_exclusion_predicate(context, predicates):
+    """Match compact family rows where any absent-false boolean filter fails (i.e. field is true)."""
+    clauses = []
+    for predicate in predicates:
+        family_table, field_index = _validated_root_field_index(context, predicate.field)
+        state, no_override = _root_state_and_no_override(family_table, field_index)
+        clauses.append(and_(state == 2, no_override, family_table.c[scalar_column(predicate.field)].is_(True)))
+    return or_(*clauses)
 
 
 def direct_root_scalar_order_value(context, field):

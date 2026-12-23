@@ -29,8 +29,15 @@ def _resolved_row_filters(binding, columns):
     try:
         return tuple(
             sorted(
-                (columns_by_field[item.field_id], item.operator, (item.value,) if item.operator == "eq" else item.value)
-                for item in binding.row_filters
+                (
+                    (
+                        columns_by_field[item.field_id],
+                        item.operator,
+                        (item.value,) if item.operator == "eq" else item.value,
+                    )
+                    for item in binding.row_filters
+                ),
+                key=lambda entry: entry[0],
             )
         )
     except KeyError as exc:
