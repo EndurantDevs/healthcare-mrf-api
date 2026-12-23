@@ -446,5 +446,10 @@ async def nearest_first_pages(connection, search: ProviderGeoSearch | bool | Non
     await connection.all(text("SELECT set_config('enable_bitmapscan', 'off', true)"))
     try:
         yield
-    finally:
+    except BaseException:
+        # `set_config(..., true)` is transaction-local and reverts automatically on rollback.
+        # Do not issue another query on a potentially aborted transaction (for example after
+        # statement_timeout), which would fail with InFailedSQLTransactionError and mask the error.
+        raise
+    else:
         await connection.all(text("SELECT set_config('enable_bitmapscan', :previous, true)"), previous=previous)

@@ -385,6 +385,25 @@ async def test_first_pages_turn_off_bitmap_scans_and_restore_the_setting():
 
 @pytest.mark.provider_geo_search
 @pytest.mark.asyncio
+async def test_first_pages_does_not_issue_restore_query_on_exception():
+    class AbortedAfterTimeoutRows(_Rows):
+        async def all(self, statement, **parameters):
+            if len(self.statements) >= 2:
+                raise AssertionError("must not execute restore query on an aborted transaction")
+            return await super().all(statement, **parameters)
+
+    answers = AbortedAfterTimeoutRows([("on",)], [("off",)])
+    with pytest.raises(TimeoutError, match="statement timeout"):
+        async with nearest_first_pages(answers, _PROJECTION):
+            raise TimeoutError("statement timeout")
+    assert [statement for statement, _ in answers.statements] == [
+        "SELECT current_setting('enable_bitmapscan')",
+        "SELECT set_config('enable_bitmapscan', 'off', true)",
+    ]
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
 async def test_projection_is_looked_up_only_for_unscoped_unified_reads(monkeypatch):
     from contextlib import asynccontextmanager
 
