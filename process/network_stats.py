@@ -14,6 +14,7 @@ from process.network_compact_layout import CompactNetworkLayout, compact_identif
 from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
 from process.network_geo_search import TABLE as GEO_SEARCH_TABLE
 from process.network_membership_copy import MembershipCopyTarget
+from process.network_phase_transactions import fetch_parallel_val
 from process.network_provider_only_projection import TABLE_NAME as PROVIDER_ONLY_TABLE
 from process.network_stats_contract import (
     CONTRACT,
@@ -654,7 +655,7 @@ async def _index_and_verify(connection, schema_name: str) -> dict[str, int]:
             await connection.execute(index_sql)
     for table_name in STATS_TABLE_ORDER:
         await connection.execute(f"ANALYZE {_qualified(schema_name, table_name)}")
-    verification_json = await connection.fetchval(invariant_anti_join_sql(schema_name), schema_name)
+    verification_json = await fetch_parallel_val(connection, invariant_anti_join_sql(schema_name), schema_name)
     checks_by_name = json.loads(verification_json)
     boolean_flags = (
         "orphan_specialty_rows",

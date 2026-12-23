@@ -32,6 +32,7 @@ from process.network_phase_transactions import (
     commit_phase_delta,
     current_worker_pool_factory,
     disable_coordinator_timeouts,
+    fetch_parallel_val,
     optional_build_settings_scope,
     phase_address_heap,
 )
@@ -238,7 +239,10 @@ async def _execute_staged_waves_and_custom(
         custom_inserted = int(status.rsplit(" ", 1)[-1])
         await commit_phase(connection)
     total_inserted = wave_outcome.total_rows + custom_inserted
-    actual_rows = int(await connection.fetchval(f"SELECT count(*)::bigint FROM ONLY {spec.staged_table}") or 0)
+    async with optional_build_settings_scope(connection):
+        actual_rows = int(
+            await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {spec.staged_table}") or 0
+        )
     if actual_rows != total_inserted:
         raise RuntimeError(f"Parallel geo staging row count mismatch: expected {total_inserted}, found {actual_rows}")
     return total_inserted

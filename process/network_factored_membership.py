@@ -15,7 +15,11 @@ from uuid import UUID
 
 from process.network_address_projection import _identifier
 from process.network_fhir_typed_office_lookup import copy_bytes_chunks, copy_from_query_to_consumer
-from process.network_phase_transactions import build_settings_scope, optional_build_settings_scope
+from process.network_phase_transactions import (
+    build_settings_scope,
+    fetch_parallel_row,
+    optional_build_settings_scope,
+)
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 FACTORED_RETENTION_REVISION = 3
@@ -246,12 +250,13 @@ async def materialize_factored_composition(connection, schema_name: str, source_
         await _create_factored_indexes(connection, target_sets, target_mem)
         await connection.execute(f"ANALYZE {target_sets}")
         await connection.execute(f"ANALYZE {target_mem}")
-        counts = await connection.fetchrow(
+        counts = await fetch_parallel_row(
+            connection,
             f"""SELECT COALESCE(sum(m.membership_rows),0)::bigint AS effective_rows,
               EXISTS(SELECT 1 FROM {target_mem} m2 LEFT JOIN {target_sets} s USING(network_set_id)
                 WHERE s.network_set_id IS NULL OR m2.membership_rows % cardinality(s.network_ids) <> 0)
                 AS has_invalid_set
-            FROM {target_mem} m"""
+            FROM {target_mem} m""",
         )
         if counts["effective_rows"] != receipt["effective_rows"] or counts["has_invalid_set"]:
             raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
@@ -280,14 +285,15 @@ async def verify_factored_retention_rows(connection, copy_target, candidate, rec
             raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
         return
     async with optional_build_settings_scope(connection):
-        counts = await connection.fetchrow(
+        counts = await fetch_parallel_row(
+            connection,
             f"""SELECT
               (SELECT COALESCE(sum(membership_rows),0)::bigint FROM {mem_rel}) AS effective,
               (SELECT count(*) FROM {suppressed_rel}) AS suppressed,
               (SELECT count(*) FROM {added_rel}) AS added,
               EXISTS(SELECT 1 FROM {mem_rel} m LEFT JOIN {sets_rel} s USING(network_set_id)
                 WHERE s.network_set_id IS NULL OR m.membership_rows % cardinality(s.network_ids) <> 0)
-                AS has_invalid_set"""
+                AS has_invalid_set""",
         )
     if (
         counts["effective"],
@@ -363,7 +369,8 @@ async def _count_factored_distinct_pairs(connection, schema: str):
         )
         return hasher, int(distinct_memberships), int(matched_locations)
     async with optional_build_settings_scope(connection):
-        sql_counts = await connection.fetchrow(
+        sql_counts = await fetch_parallel_row(
+            connection,
             f"""WITH pairs AS (
               SELECT DISTINCT b.location_key, net.network_id
               FROM {schema}.{FACTORED_MEMBERSHIP_TABLE} m
@@ -373,7 +380,7 @@ async def _count_factored_distinct_pairs(connection, schema: str):
             )
             SELECT count(*)::bigint AS distinct_memberships,
               count(DISTINCT location_key)::bigint AS matched_locations
-            FROM pairs"""
+            FROM pairs""",
         )
     return None, int(sql_counts["distinct_memberships"]), int(sql_counts["matched_locations"])
 
@@ -450,7 +457,8 @@ async def _fetch_factored_binding_check(connection, schema: str, office_sources,
     async with optional_build_settings_scope(
         connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
     ):
-        return await connection.fetchrow(
+        return await fetch_parallel_row(
+            connection,
             f"""SELECT
               COALESCE(sum(m.membership_rows),0)::bigint AS membership_rows,
               COALESCE(sum(m.membership_rows) FILTER (
@@ -462,7 +470,7 @@ async def _fetch_factored_binding_check(connection, schema: str, office_sources,
             FROM {schema}.{FACTORED_MEMBERSHIP_TABLE} m
             LEFT JOIN {schema}.{FACTORED_SET_DICT_TABLE} s USING (network_set_id)
             LEFT JOIN {schema}.provider_location_binding b
-              ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id){address_join}"""
+              ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id){address_join}""",
         )
 
 
@@ -523,7 +531,8 @@ async def _clean_factored_native_totals(
             UUID(candidate_id),
             int(verified_membership_rows),
         )
-    return await connection.fetchrow(
+    return await fetch_parallel_row(
+        connection,
         f"SELECT COALESCE(sum(m.membership_rows),0)::bigint AS raw_rows, 0::bigint AS unknown_network_rows, {batch_sql} "
         f"FROM {schema}.{FACTORED_MEMBERSHIP_TABLE} m JOIN {schema}.{FACTORED_SET_DICT_TABLE} s USING (network_set_id)",
         UUID(candidate_id),
@@ -549,7 +558,8 @@ async def factored_native_accounting(
             return await _clean_factored_native_totals(
                 connection, schema, qualified_control, candidate_id, verified_membership_rows
             )
-        return await connection.fetchrow(
+        return await fetch_parallel_row(
+            connection,
             f"""WITH bad_sets AS (
               SELECT s.network_set_id,count(*)::bigint AS bad_nets
               FROM {schema}.{FACTORED_SET_DICT_TABLE} s
