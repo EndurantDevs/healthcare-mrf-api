@@ -118,6 +118,8 @@ class _GeoCursorBinding:
             "import_query": prepared.query_fingerprint,
             "require_match": self.import_context.require_match,
         }
+        if getattr(self.import_context, "exclude_match", False):
+            cursor_document_by_name["exclude_match"] = True
         scope = current_network_address_scope()
         if scope is not None:
             self.network_generation = scope.manifest.generation_id

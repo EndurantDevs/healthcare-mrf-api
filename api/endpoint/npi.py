@@ -7566,7 +7566,7 @@ async def list_providers(
             raise sanic.exceptions.InvalidUsage("custom-import provider pages require provider results")
         if not include_total:
             raise sanic.exceptions.InvalidUsage("custom-import provider pages require exact totals")
-        if not import_context.require_match and not import_context.prepared.normalized_order_terms:
+        if import_context.is_missing_required_ordering:
             raise sanic.exceptions.InvalidUsage("custom-import provider pages require imported ordering")
     classification = args.get("classification")
     is_sitemap_limit_mode = view_mode == "sitemap" and str(classification or "").strip().lower() == "pharmacy"

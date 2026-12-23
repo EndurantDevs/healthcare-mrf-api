@@ -249,7 +249,7 @@ def _parse_provider_order(document, grouped):
             document["order"], maximum_terms=MAX_PROVIDER_ORDER_TERMS if grouped is not None else 3
         )
     )
-    if order is None and not document["require_match"]:
+    if order is None and not document["require_match"] and not document.get("filters"):
         raise CustomImportReadRequestError("order-only queries require imported ordering")
     return order
 

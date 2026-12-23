@@ -126,14 +126,15 @@ def _freeze_relation(prepared):
 def _query_fingerprint(prepared, require_match):
     """Bind effective membership even when the generic read hash omits it."""
 
+    payload = {
+        "prepared_query_fingerprint": prepared.query_fingerprint,
+        "require_match": require_match,
+    }
+    if prepared.exclude_match:
+        payload["exclude_match"] = True
     return transport._framed_sha256(
         _QUERY_DOMAIN,
-        transport._canonical_json_bytes(
-            {
-                "prepared_query_fingerprint": prepared.query_fingerprint,
-                "require_match": require_match,
-            }
-        ),
+        transport._canonical_json_bytes(payload),
     )
 
 
@@ -166,6 +167,12 @@ def _query_state(query):
             "generation_bundle": query.import_scope.generation_bundle_sha256,
             "endpoint_access": query.endpoint_access_state_sha256,
             "require_match": query.require_match,
+            **({"exclude_match": True} if query.prepared.exclude_match else {}),
+            **(
+                {"order_absent_defaults": list(query.prepared.order_absent_defaults)}
+                if query.prepared.order_absent_defaults
+                else {}
+            ),
             "order": [(term.field_id, term.direction, term.nulls) for term in query.prepared.normalized_order_terms],
         }
     )
@@ -247,6 +254,8 @@ async def scope_billing_import_query(candidates, query, *, native_scope_preparer
     if (
         scoped_query.import_scope != query.import_scope
         or scoped_query.require_match != query.require_match
+        or scoped_query.prepared.exclude_match != query.prepared.exclude_match
+        or scoped_query.prepared.order_absent_defaults != query.prepared.order_absent_defaults
         or scoped_query.prepared.normalized_order_terms != query.prepared.normalized_order_terms
     ):
         raise serving_unavailable()
@@ -276,17 +285,29 @@ def _candidate_statement(candidates, query):
         .subquery("billing_imported")
     )
     is_matching_npi = imported.c.entity_value == cast(native.c.npi, String)
-    candidate_join = (
-        native.join(imported, is_matching_npi) if query.require_match else native.outerjoin(imported, is_matching_npi)
-    )
-    statement = select(native.c.ordinal).select_from(candidate_join)
+    if query.prepared.exclude_match:
+        candidate_join = native.outerjoin(imported, is_matching_npi)
+        statement = select(native.c.ordinal).select_from(candidate_join).where(imported.c.entity_value.is_(None))
+    else:
+        candidate_join = (
+            native.join(imported, is_matching_npi)
+            if query.require_match
+            else native.outerjoin(imported, is_matching_npi)
+        )
+        statement = select(native.c.ordinal).select_from(candidate_join)
     order_expressions = []
     if query.prepared.normalized_order_terms:
-        order_expressions.append(case((imported.c.entity_value.is_(None), 1), else_=0).asc())
+        order_absent_defaults = query.prepared.order_absent_defaults
+        if not (order_absent_defaults and order_absent_defaults[0] is not None):
+            order_expressions.append(case((imported.c.entity_value.is_(None), 1), else_=0).asc())
         for ordinal, term in enumerate(query.prepared.normalized_order_terms):
             expression = imported.c[f"sort_{ordinal}"]
-            directed = expression.asc() if term.direction == "asc" else expression.desc()
-            order_expressions.append(directed.nullsfirst() if term.nulls == "first" else directed.nullslast())
+            if ordinal < len(order_absent_defaults) and order_absent_defaults[ordinal] is False:
+                coalesced = func.coalesce(expression, False)
+                order_expressions.append(coalesced.asc() if term.direction == "asc" else coalesced.desc())
+            else:
+                directed = expression.asc() if term.direction == "asc" else expression.desc()
+                order_expressions.append(directed.nullsfirst() if term.nulls == "first" else directed.nullslast())
     # Input candidates are in native identity order; the ordinal preserves it exactly.
     return statement.order_by(*order_expressions, native.c.ordinal.asc())
 
@@ -301,7 +322,7 @@ async def compose_billing_candidates(session, candidates, query, *, endpoint_acc
     if (
         any(type(ordinal) is not int or not 1 <= ordinal <= len(candidates) for ordinal in ordinals)
         or len(set(ordinals)) != len(ordinals)
-        or (not query.require_match and len(ordinals) != len(candidates))
+        or (not query.require_match and not query.prepared.exclude_match and len(ordinals) != len(candidates))
     ):
         raise serving_unavailable()
     ordered_candidates = tuple(candidates[ordinal - 1] for ordinal in ordinals)
