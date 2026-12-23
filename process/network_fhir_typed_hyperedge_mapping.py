@@ -54,11 +54,59 @@ def _candidate_offices_sql(stage, approved_subquery):
     JOIN {stage.relation("locations")} l ON l.location_seq=plq.location_seq"""
 
 
-async def hyperedge_office_inputs_native(connection, stage, mapping, approved_keys, collector_cls):
+async def copy_office_inputs_bytes(connection, mapping, copy_bytes, new_count) -> None:
+    """Copy finalized unique office bytes into the workspace temporary offices table."""
+    if not new_count:
+        return
+    copied = await drain_operation(
+        connection.copy_to_table(
+            mapping.table_names["offices"],
+            schema_name="pg_temp",
+            columns=_OFFICE_COLUMNS,
+            source=copy_bytes_chunks(copy_bytes),
+            format="binary",
+        ),
+        preserve_cancellation=True,
+    )
+    require(copied == "COPY " + str(new_count), "office_copy_counts")
+
+
+async def _finish_office_collector(collector):
+    try:
+        return await drain_operation(asyncio.to_thread(collector.finish_copy_bytes), preserve_cancellation=True)
+    except ValueError as error:
+        if str(error) == "office_collision":
+            require(False, "office_collision")
+        raise
+
+
+async def stream_hyperedge_office_inputs_on_pool(pool, stage, approved_keys, collector_cls):
+    """Stream committed frozen hyperedge office candidates on an auxiliary read-only worker."""
+    from process.network_phase_transactions import disable_coordinator_timeouts
+
+    roles_relation = stage.relation("roles")
+    async with pool.acquire() as worker_conn, worker_conn.transaction(isolation="repeatable_read", readonly=True):
+        await disable_coordinator_timeouts(worker_conn)
+        if not await worker_conn.fetchval("SELECT to_regclass($1::text) IS NOT NULL", roles_relation):
+            return None
+        collector = collector_cls()
+        collector.mark_existing_empty()
+        approved_subquery = '(SELECT DISTINCT k COLLATE "C" AS source_key FROM unnest($1::text[]) AS t(k))'
+        candidate_query = _candidate_offices_sql(stage, approved_subquery)
+        async with optional_build_settings_scope(worker_conn):
+            await copy_from_query_to_consumer(
+                worker_conn, candidate_query, approved_keys, consume=collector.feed_candidate_copy_bytes
+            )
+    return await _finish_office_collector(collector)
+
+
+async def hyperedge_office_inputs_native(
+    connection, stage, mapping, approved_keys, collector_cls, *, known_empty: bool = False
+):
     """Stream distinct approved `(provider_id, location_id)` tuples from factored sets into Rust."""
     offices = mapping.relation("offices")
     collector = collector_cls()
-    if await connection.fetchval(f"SELECT EXISTS(SELECT FROM {offices})"):
+    if not known_empty and await connection.fetchval(f"SELECT EXISTS(SELECT FROM {offices})"):
         await copy_from_query_to_consumer(
             connection,
             f"SELECT provider_id::text,location_id::uuid,address_key::uuid,canonical_identity::text FROM {offices}",
@@ -74,26 +122,8 @@ async def hyperedge_office_inputs_native(connection, stage, mapping, approved_ke
         await copy_from_query_to_consumer(
             connection, candidate_query, approved_keys, consume=collector.feed_candidate_copy_bytes
         )
-    try:
-        copy_bytes, new_count = await drain_operation(
-            asyncio.to_thread(collector.finish_copy_bytes), preserve_cancellation=True
-        )
-    except ValueError as error:
-        if str(error) == "office_collision":
-            require(False, "office_collision")
-        raise
-    if new_count:
-        copied = await drain_operation(
-            connection.copy_to_table(
-                mapping.table_names["offices"],
-                schema_name="pg_temp",
-                columns=_OFFICE_COLUMNS,
-                source=copy_bytes_chunks(copy_bytes),
-                format="binary",
-            ),
-            preserve_cancellation=True,
-        )
-        require(copied == "COPY " + str(new_count), "office_copy_counts")
+    copy_bytes, new_count = await _finish_office_collector(collector)
+    await copy_office_inputs_bytes(connection, mapping, copy_bytes, new_count)
 
 
 async def hyperedge_office_inputs_sql(connection, stage, mapping, approved, prepared_cls):

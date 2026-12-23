@@ -5,6 +5,7 @@ import asyncio
 import importlib
 import re
 from collections import Counter
+from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass
 from datetime import date
 from uuid import UUID, uuid4
@@ -17,6 +18,7 @@ from process.network_fhir_source_witness_contract import digest, source_origin
 from process.network_fhir_typed_contract import ADDRESS_FIELDS, PLAN_TIER_CONTRACT, POLICY, require
 from process.network_fhir_typed_office_lookup import (
     VerifiedOfficeMatches,
+    _parse_insert_count,
     _relation_block_count,
     copy_bytes_chunks,
     copy_from_query_to_consumer,
@@ -318,25 +320,55 @@ def _accepted_office_rows(matched_rows, canonical):
     return accepted_rows
 
 
-async def _match_verified_offices(connection, mapping, matches):
+async def _drop_primary_key_constraint(connection, relation: str) -> None:
+    constraint_name = await connection.fetchval(
+        "SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = 'p'",
+        relation,
+    )
+    if constraint_name is not None:
+        await connection.execute(f"ALTER TABLE {relation} DROP CONSTRAINT {_identifier(constraint_name)}")
+
+
+def _build_verified_bindings_insert(
+    bindings_relation: str, offices_relation: str, matches_relation: str, *, ordered: bool
+) -> str:
+    order_clause = " ORDER BY o.provider_id,o.location_id" if ordered else ""
+    return (
+        f"INSERT INTO {bindings_relation}({','.join(BINDING_COLUMNS)}) "
+        "SELECT 'npi',o.provider_id,o.location_id,vm.location_key,'npi',o.provider_id "
+        f"FROM {offices_relation} o "
+        f"JOIN {matches_relation} vm "
+        "ON vm.provider_id=o.provider_id AND vm.address_key=o.address_key "
+        "AND vm.canonical_identity=o.canonical_identity"
+        f"{order_clause}"
+    )
+
+
+async def _match_verified_offices(connection, mapping, matches, *, drop_bindings_pk: bool = False) -> int | None:
     """Join one graph's offices against batch-verified unique address matches."""
+    bindings_relation = mapping.relation("bindings")
     async with optional_build_settings_scope(connection):
-        await connection.execute(
-            f"INSERT INTO {mapping.relation('bindings')}({','.join(BINDING_COLUMNS)}) "
-            "SELECT 'npi',o.provider_id,o.location_id,vm.location_key,'npi',o.provider_id "
-            f"FROM {mapping.relation('offices')} o "
-            f"JOIN {matches.relation} vm "
-            "ON vm.provider_id=o.provider_id AND vm.address_key=o.address_key "
-            "AND vm.canonical_identity=o.canonical_identity "
-            "ORDER BY o.provider_id,o.location_id"
+        can_drop_pk = (
+            drop_bindings_pk
+            and isinstance(connection, asyncpg.Connection)
+            and await connection.fetchval(f"SELECT NOT EXISTS(SELECT FROM {bindings_relation})")
         )
+        if can_drop_pk:
+            await _drop_primary_key_constraint(connection, bindings_relation)
+        status = await connection.execute(
+            _build_verified_bindings_insert(
+                bindings_relation, mapping.relation("offices"), matches.relation, ordered=not can_drop_pk
+            )
+        )
+    if can_drop_pk and isinstance(status, str):
+        return _parse_insert_count(status)
+    return None
 
 
-async def _match_offices(connection, mapping, address_source, matches):
+async def _match_offices(connection, mapping, address_source, matches, *, drop_bindings_pk: bool = False) -> int | None:
     """Match bounded office pages by approved NPI, address key and full canonical identity."""
     if isinstance(matches, VerifiedOfficeMatches):
-        await _match_verified_offices(connection, mapping, matches)
-        return
+        return await _match_verified_offices(connection, mapping, matches, drop_bindings_pk=drop_bindings_pk)
     import ptg2_address_canon as native
 
     address = await phase_source_sql(connection, address_source)
@@ -884,14 +916,21 @@ async def _map_provider_rows(connection, stage, mapping, bindings, arguments):
         )
 
 
-async def _require_mapping_counts(connection, stage, mapping, totals):
-    office_counts = await connection.fetchrow(
-        "SELECT matched_offices,(SELECT count(*) FROM "
-        + mapping.relation("offices")
-        + ")-matched_offices AS missing_offices FROM (SELECT count(*) AS matched_offices FROM "
-        + mapping.relation("bindings")
-        + ") matched"
-    )
+async def _require_mapping_counts(connection, stage, mapping, totals, *, matched_office_count: int | None = None):
+    if matched_office_count is None:
+        office_count_by_field = await connection.fetchrow(
+            "SELECT matched_offices,(SELECT count(*) FROM "
+            + mapping.relation("offices")
+            + ")-matched_offices AS missing_offices FROM (SELECT count(*) AS matched_offices FROM "
+            + mapping.relation("bindings")
+            + ") matched"
+        )
+    else:
+        total_offices = int(await connection.fetchval("SELECT count(*) FROM " + mapping.relation("offices")))
+        office_count_by_field = {
+            "matched_offices": matched_office_count,
+            "missing_offices": total_offices - matched_office_count,
+        }
     require(
         sum(totals[key] for key in ("mapped_pair_rows", "unapproved_pair_rows", "unmatched_office_pair_rows"))
         == stage.document["counts"]["pair_rows"],
@@ -905,7 +944,7 @@ async def _require_mapping_counts(connection, stage, mapping, totals):
         == stage.document["counts"]["reference_rows"],
         "mapping_reference_counts",
     )
-    return office_counts
+    return office_count_by_field
 
 
 @dataclass(frozen=True)
@@ -977,9 +1016,10 @@ async def prepare_typed_graph_mapping(
     return mappings[0]
 
 
-async def _prepare_mapping_offices(
+async def _prepare_mapping_workspace(
     connection, stage, approval, table_names, control_schema, *, membership_table=None, shared_office=None
 ):
+    """Prepare bindings, workspace temp tables, and approved keys for one graph."""
     approved_source = approval.approved_source
     binding_coordinates, catalog_descriptor = approval.binding_coordinates, approval.catalog_descriptor
     stage.require_ready()
@@ -1004,18 +1044,37 @@ async def _prepare_mapping_offices(
         approved = await _approved_graph_keys(
             connection, bindings, arguments, allow_empty=approval.catalog_bindings is not None, plan_tiers=is_plan_tier
         )
-    await _office_inputs(connection, stage, mapping, approved)
-    return mapping, approval, generation, arguments, bindings
+    return (mapping, approval, generation, arguments, bindings), approved
 
 
-async def _finalize_mapping_record(connection, prepared, totals, address_source, *, has_membership_stage):
+async def _prepare_mapping_offices(
+    connection, stage, approval, table_names, control_schema, *, membership_table=None, shared_office=None
+):
+    prepared, approved = await _prepare_mapping_workspace(
+        connection,
+        stage,
+        approval,
+        table_names,
+        control_schema,
+        membership_table=membership_table,
+        shared_office=shared_office,
+    )
+    await _office_inputs(connection, stage, prepared[0], approved)
+    return prepared
+
+
+async def _finalize_mapping_record(
+    connection, prepared, totals, address_source, *, has_membership_stage, matched_office_count: int | None = None
+):
     """Map provider-only rows, verify counters, build mapping metadata, and release office staging."""
     mapping, approval, generation, arguments, bindings = prepared
     stage, approved_source = mapping.source_stage, approval.approved_source
     await _map_provider_rows(connection, stage, mapping, bindings, arguments)
     if isinstance(bindings, _PreparedBindingRows) and is_phase_pinned(connection):
         await connection.execute("DROP TABLE IF EXISTS " + bindings.relation)
-    office_counts = await _require_mapping_counts(connection, stage, mapping, totals)
+    office_counts = await _require_mapping_counts(
+        connection, stage, mapping, totals, matched_office_count=matched_office_count
+    )
     mapping.metadata = {
         "office_policy": POLICY,
         "canonicalizer_version": 2,
@@ -1049,20 +1108,28 @@ async def _finish_mapping(connection, prepared, address_source, matches, control
 
 
 _FROZEN_FACT_READERS = 3
+_OFFICE_INPUT_READERS = 2
+# Graphs at or above 1M pair rows run office extraction solo to avoid holding two large collector buffers.
+_OFFICE_PREFETCH_SOLO_PAIR_ROWS = 1_000_000
+
+
+async def _cancel_and_drain_tasks(pending_tasks):
+    """Cancel outstanding prefetch tasks and wait for full unwind before teardown."""
+    active_tasks = [task for task in pending_tasks if task is not None]
+    for task in active_tasks:
+        if not task.done():
+            task.cancel()
+    if active_tasks:
+
+        async def _gather_pending():
+            await asyncio.gather(*active_tasks, return_exceptions=True)
+
+        await drain_operation(_gather_pending(), preserve_cancellation=True)
 
 
 async def _cancel_and_drain_prefetch(in_flight_by_index):
     """Cancel outstanding frozen-graph prefetch tasks and wait for full unwind before teardown."""
-    pending_tasks = [entry[0] for entry in in_flight_by_index.values() if entry[0] is not None]
-    for task in pending_tasks:
-        if not task.done():
-            task.cancel()
-    if pending_tasks:
-
-        async def _gather_pending():
-            await asyncio.gather(*pending_tasks, return_exceptions=True)
-
-        await drain_operation(_gather_pending(), preserve_cancellation=True)
+    await _cancel_and_drain_tasks(entry[0] for entry in in_flight_by_index.values())
 
 
 async def _admit_pipelined_graph(connection, pool, selected, address_source, matches, mapper_cls):
@@ -1074,16 +1141,19 @@ async def _admit_pipelined_graph(connection, pool, selected, address_source, mat
 
     mapping, _approval, _generation, arguments, bindings = selected
     stage = mapping.source_stage
-    await _match_offices(connection, mapping, address_source, matches)
     stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
-    if "roles" not in stage_names or not is_frozen_typed_capture_stage(stage):
-        return None, None, selected
+    is_native_frozen_hyperedge = "roles" in stage_names and is_frozen_typed_capture_stage(stage)
+    matched_office_count = await _match_offices(
+        connection, mapping, address_source, matches, drop_bindings_pk=is_native_frozen_hyperedge
+    )
+    if not is_native_frozen_hyperedge:
+        return None, None, selected, matched_office_count
     mapper = mapper_cls(arguments[-1])
     await _load_pair_mapper_inputs(connection, mapping, bindings, arguments, mapper)
     if mapper.approved_count() == 0 or (mapper.office_binding_count() == 0 and not mapper.has_duplicate_approved()):
-        return None, mapper, selected
+        return None, mapper, selected, matched_office_count
     task = asyncio.create_task(has_streamed_frozen_graph_on_pool(pool, stage, mapper))
-    return task, mapper, selected
+    return task, mapper, selected, matched_office_count
 
 
 async def _drain_pipelined_graph(connection, entry, factored_interner):
@@ -1094,7 +1164,7 @@ async def _drain_pipelined_graph(connection, entry, factored_interner):
         unmatched_hyperedge_totals,
     )
 
-    task, mapper, selected = entry
+    task, mapper, selected, _matched_office_count = entry
     mapping, _approval, _generation, arguments, bindings = selected
     stage = mapping.source_stage
     if task is not None:
@@ -1122,7 +1192,7 @@ async def _finish_mapping_batch_pipelined(
     pool_factory,
     mapper_cls,
 ):
-    """Overlap frozen hyperedge reads across 2 workers while draining interning in exact recipe order."""
+    """Overlap frozen hyperedge reads across workers while draining interning in exact recipe order."""
     from process.network_phase_transactions import disable_coordinator_timeouts
 
     await disable_coordinator_timeouts(connection)
@@ -1140,7 +1210,12 @@ async def _finish_mapping_batch_pipelined(
                 entry = in_flight_by_index.pop(drain_idx)
                 totals = await _drain_pipelined_graph(connection, entry, factored_interner)
                 mapped = await _finalize_mapping_record(
-                    connection, entry[2], totals, address_source, has_membership_stage=has_membership_stage
+                    connection,
+                    entry[2],
+                    totals,
+                    address_source,
+                    has_membership_stage=has_membership_stage,
+                    matched_office_count=entry[3],
                 )
                 entry = None
                 mappings.append(mapped)
@@ -1204,6 +1279,185 @@ async def _finish_mapping_batch(
     return mappings
 
 
+@dataclass
+class _OfficePrefetchContext:
+    connection: object
+    control_schema: object
+    membership_table: object
+    pool_factory: object
+    collector_cls: object
+    stack: AsyncExitStack
+    pool: object | None = None
+    first_office_name: str | None = None
+
+
+@dataclass(frozen=True)
+class _OfficePrefetchEntry:
+    task: object | None
+    prepared: tuple
+    approved_keys: list | None
+    is_large: bool = False
+
+
+def _is_large_office_stage(stage) -> bool:
+    document = getattr(stage, "document", None)
+    counts = document.get("counts") if isinstance(document, dict) else None
+    pair_rows = counts.get("pair_rows", 0) if isinstance(counts, dict) else 0
+    return isinstance(pair_rows, int) and pair_rows >= _OFFICE_PREFETCH_SOLO_PAIR_ROWS
+
+
+async def _ensure_prefetch_pool(context: _OfficePrefetchContext):
+    """Open the auxiliary reader pool lazily on the first eligible frozen hyperedge graph."""
+    if context.pool is None:
+        from process.network_phase_transactions import disable_coordinator_timeouts
+
+        await disable_coordinator_timeouts(context.connection)
+        context.pool = await context.stack.enter_async_context(context.pool_factory(max_workers=_OFFICE_INPUT_READERS))
+    return context.pool
+
+
+async def _admit_office_input(context: _OfficePrefetchContext, mapping_input, index: int) -> _OfficePrefetchEntry:
+    """Prepare one graph's workspace and prefetch frozen hyperedge office candidates on pool."""
+    from process.network_fhir_typed_hyperedge_mapping import (
+        is_frozen_typed_capture_stage,
+        stream_hyperedge_office_inputs_on_pool,
+    )
+
+    stage, approval, names = mapping_input
+    shared_office = context.first_office_name if names is None and index > 0 else None
+    prepared, approved = await _prepare_mapping_workspace(
+        context.connection,
+        stage,
+        approval,
+        names,
+        context.control_schema,
+        membership_table=context.membership_table,
+        shared_office=shared_office,
+    )
+    if index == 0 and names is None:
+        context.first_office_name = prepared[0].table_names["offices"]
+    stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
+    if names is None and "roles" in stage_names and is_frozen_typed_capture_stage(stage):
+        approved_keys = await _approved_office_keys(context.connection, approved)
+        if not approved_keys:
+            return _OfficePrefetchEntry(None, prepared, None)
+        pool = await _ensure_prefetch_pool(context)
+        task = asyncio.create_task(
+            stream_hyperedge_office_inputs_on_pool(pool, stage, approved_keys, context.collector_cls)
+        )
+        return _OfficePrefetchEntry(task, prepared, approved_keys, is_large=_is_large_office_stage(stage))
+    await _office_inputs(context.connection, stage, prepared[0], approved)
+    return _OfficePrefetchEntry(None, prepared, None)
+
+
+async def _drain_office_input(connection, entry: _OfficePrefetchEntry, collector_cls):
+    """Await one prefetched office collector and binary-COPY new offices onto coordinator."""
+    from process.network_fhir_typed_hyperedge_mapping import (
+        copy_office_inputs_bytes,
+        hyperedge_office_inputs_native,
+    )
+
+    if entry.task is None:
+        return entry.prepared
+    # Await directly so parent cancellation stops visibility checks before COPY or Rust finalization begins.
+    result = await entry.task
+    if result is None:
+        await hyperedge_office_inputs_native(
+            connection,
+            entry.prepared[0].source_stage,
+            entry.prepared[0],
+            entry.approved_keys,
+            collector_cls,
+            known_empty=True,
+        )
+        return entry.prepared
+    copy_bytes, new_count = result
+    await copy_office_inputs_bytes(connection, entry.prepared[0], copy_bytes, new_count)
+    return entry.prepared
+
+
+async def _fill_office_prefetch_window(
+    context: _OfficePrefetchContext, inputs, in_flight_by_index: dict[int, _OfficePrefetchEntry], next_submit: int
+) -> int:
+    while next_submit < len(inputs) and len(in_flight_by_index) < _OFFICE_INPUT_READERS:
+        if in_flight_by_index and (
+            _is_large_office_stage(inputs[next_submit][0])
+            or any(entry.is_large for entry in in_flight_by_index.values())
+        ):
+            break
+        in_flight_by_index[next_submit] = await _admit_office_input(context, inputs[next_submit], next_submit)
+        next_submit += 1
+    return next_submit
+
+
+async def _prepare_mapping_batch_pipelined(
+    connection, inputs, control_schema, *, membership_table, pool_factory, collector_cls
+):
+    """Overlap committed hyperedge office reads across workers while preserving recipe order."""
+    prepared_mappings = []
+    in_flight_by_index: dict[int, _OfficePrefetchEntry] = {}
+    next_submit = 0
+    async with AsyncExitStack() as stack:
+        context = _OfficePrefetchContext(
+            connection=connection,
+            control_schema=control_schema,
+            membership_table=membership_table,
+            pool_factory=pool_factory,
+            collector_cls=collector_cls,
+            stack=stack,
+        )
+        try:
+            for drain_idx in range(len(inputs)):
+                next_submit = await _fill_office_prefetch_window(context, inputs, in_flight_by_index, next_submit)
+                prepared_mappings.append(
+                    await _drain_office_input(connection, in_flight_by_index[drain_idx], collector_cls)
+                )
+                in_flight_by_index.pop(drain_idx)
+        except BaseException:
+            await _cancel_and_drain_tasks(entry.task for entry in in_flight_by_index.values())
+            raise
+    return prepared_mappings
+
+
+async def _prepare_mapping_batch_inputs(connection, inputs, control_schema, *, membership_table):
+    """Prepare mapping workspaces and offices, overlapping frozen hyperedge reads when eligible."""
+    from process.network_phase_transactions import current_worker_pool_factory
+
+    has_membership_stage = membership_table is not None
+    pool_factory = current_worker_pool_factory() if has_membership_stage else None
+    collector_cls = _native_mapping_class("TypedOfficeInputCollector") if pool_factory is not None else None
+    if (
+        has_membership_stage
+        and pool_factory is not None
+        and collector_cls is not None
+        and isinstance(connection, asyncpg.Connection)
+        and len(inputs) > 1
+    ):
+        return await _prepare_mapping_batch_pipelined(
+            connection,
+            inputs,
+            control_schema,
+            membership_table=membership_table,
+            pool_factory=pool_factory,
+            collector_cls=collector_cls,
+        )
+    prepared_mappings = []
+    for stage, approval, names in inputs:
+        shared_office = prepared_mappings[0][0].table_names["offices"] if names is None and prepared_mappings else None
+        prepared_mappings.append(
+            await _prepare_mapping_offices(
+                connection,
+                stage,
+                approval,
+                names,
+                control_schema,
+                membership_table=membership_table,
+                shared_office=shared_office,
+            )
+        )
+    return prepared_mappings
+
+
 async def map_typed_graph_batch(
     connection,
     inputs,
@@ -1218,25 +1472,12 @@ async def map_typed_graph_batch(
     from process.network_fhir_typed_office_lookup import typed_office_lookup
 
     require(bool(inputs), "mapping_inputs")
+    has_membership_stage = membership_table is not None
     async with phase_savepoint(connection):
-        prepared_mappings = []
-        for stage, approval, names in inputs:
-            shared_office = (
-                prepared_mappings[0][0].table_names["offices"] if names is None and prepared_mappings else None
-            )
-            prepared_mappings.append(
-                await _prepare_mapping_offices(
-                    connection,
-                    stage,
-                    approval,
-                    names,
-                    control_schema,
-                    membership_table=membership_table,
-                    shared_office=shared_office,
-                )
-            )
+        prepared_mappings = await _prepare_mapping_batch_inputs(
+            connection, inputs, control_schema, membership_table=membership_table
+        )
         office_names = [selected[0].table_names["offices"] for selected in prepared_mappings]
-        has_membership_stage = membership_table is not None
         async with typed_office_lookup(
             connection, office_names, address_source, owned_workspace=has_membership_stage
         ) as matches:
