@@ -8,6 +8,7 @@ the returned receipt to that closure, and pin the approved revision before reads
 
 import hashlib
 import re
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from uuid import UUID, uuid4
@@ -66,6 +67,10 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 TABLE_NAME = "network_provider_only_evidence"
 INVENTORY_TABLE = "network_source_inventory"
 COLUMNS = "network_id,provider_system,provider_id,evidence_id"
+_DISTINCT_COLUMNS_C = (
+    'network_id,provider_system COLLATE "C" AS provider_system,'
+    'provider_id COLLATE "C" AS provider_id,evidence_id COLLATE "C" AS evidence_id'
+)
 
 # Keep the legacy selected-set expression exact, including JSON null versus SQL NULL.
 _SELECT_SQL = """SELECT DISTINCT fact_json->>'provider_system' AS provider_system,fact_json->>'provider_id' AS provider_id,
@@ -181,22 +186,29 @@ async def create_provider_only_projection(
 
 async def _finish_provider_only_projection(connection, relation, *, stage_relation=None, needs_primary_key=False):
     from process.network_phase_transactions import build_settings_scope
+    from process.registry_network_import_progress import log_substep_elapsed
 
     async with build_settings_scope(connection):
         if stage_relation is not None:
+            insert_started = time.monotonic()
             await connection.execute(
                 f"INSERT INTO {relation}({COLUMNS}) SELECT DISTINCT {COLUMNS} FROM {stage_relation}"
             )
+            log_substep_elapsed("provider_only_insert", time.monotonic() - insert_started)
             await connection.execute(f"DROP TABLE {stage_relation}")
             needs_primary_key = True
         if needs_primary_key:
+            pk_started = time.monotonic()
             await connection.execute(
                 f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
             )
+            log_substep_elapsed("provider_only_pk", time.monotonic() - pk_started)
+        analyze_started = time.monotonic()
         await connection.execute(f"ANALYZE {relation}")
+        log_substep_elapsed("provider_only_analyze", time.monotonic() - analyze_started)
 
 
-async def _native_provider_only_arms(connection, recipes, stage, control_schema):
+async def _native_provider_only_arms(connection, recipes, stage, control_schema, *, select_columns: str = COLUMNS):
     """Validate staged native provider tables and return direct SELECT arms plus optional batch IDs."""
     native_stages = getattr(stage, "native_provider_stages", ())
     if not native_stages:
@@ -218,7 +230,7 @@ async def _native_provider_only_arms(connection, recipes, stage, control_schema)
         )
         _require(is_complete is True)
         arm = (
-            f"SELECT {COLUMNS} FROM {first_relation} JOIN {keys_relation} USING(source_slot) "
+            f"SELECT {select_columns} FROM {first_relation} JOIN {keys_relation} USING(source_slot) "
             "WHERE recipe_sha256=ANY($1::bytea[])"
         )
         return [arm], native_ids
@@ -229,29 +241,36 @@ async def _native_provider_only_arms(connection, recipes, stage, control_schema)
             type(mapped_relation) is str
             and re.fullmatch(r'pg_temp\."native_provider_mapped_[0-9a-f]{32}"', mapped_relation) is not None
         )
-        arms.append(f"SELECT {COLUMNS} FROM {mapped_relation}")
+        arms.append(f"SELECT {select_columns} FROM {mapped_relation}")
     return arms, None
 
 
 async def _prepare_direct_typed_provider_only(connection, relation, recipes, stage, approved, control_schema):
     """Deduplicate typed and native provider-only rows directly into the target heap without a staging copy."""
     from process.network_phase_transactions import build_settings_scope
+    from process.registry_network_import_progress import log_substep_elapsed
 
     matches = stage.office_matches
     matches.require_ready(matches.address_source, approved)
-    typed_arms = [f"SELECT {COLUMNS} FROM {mapping.relation('provider_only')}" for mapping in matches.mappings]
-    native_arms, native_ids = await _native_provider_only_arms(connection, recipes, stage, control_schema)
+    typed_arms = [
+        f"SELECT {_DISTINCT_COLUMNS_C} FROM {mapping.relation('provider_only')}" for mapping in matches.mappings
+    ]
+    native_arms, native_ids = await _native_provider_only_arms(
+        connection, recipes, stage, control_schema, select_columns=_DISTINCT_COLUMNS_C
+    )
     carried_po = getattr(getattr(stage, "network_preservation", None), "provider_only_table", None)
-    carried_arms = [f"SELECT {COLUMNS} FROM {carried_po}"] if carried_po is not None else []
+    carried_arms = [f"SELECT {_DISTINCT_COLUMNS_C} FROM {carried_po}"] if carried_po is not None else []
     all_arms = [*typed_arms, *native_arms, *carried_arms]
     if all_arms:
         union_sql = " UNION ALL ".join(all_arms)
         statement = f"INSERT INTO {relation}({COLUMNS}) SELECT DISTINCT {COLUMNS} FROM ({union_sql}) combined"
+        insert_started = time.monotonic()
         async with build_settings_scope(connection):
             if native_ids is not None:
                 await connection.execute(statement, native_ids)
             else:
                 await connection.execute(statement)
+        log_substep_elapsed("provider_only_insert", time.monotonic() - insert_started, metrics={"arms": len(all_arms)})
     await _finish_provider_only_projection(connection, relation, needs_primary_key=True)
 
 

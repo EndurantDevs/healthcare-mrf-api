@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import time
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -684,19 +685,15 @@ async def _prepare_v2_hasher(connection, schema: str, prepared_slices: PreparedF
     return hasher
 
 
-async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: PreparedFactoredSlices | None = None):
-    """Compile v2 `network_office_dict` + `network_slice_ref` one hash bucket at a time."""
+async def _compile_and_copy_v2_buckets(connection, schema_name: str, hasher, candidate_bytes: bytes):
+    """Overlap bucket compilation with binary COPY and return (slices, edges, compile_wait_s, copy_s)."""
     from contextlib import suppress
 
-    schema = _identifier(copy_target.schema_name)
-    hasher = await _prepare_v2_hasher(connection, schema, prepared_slices)
-    if hasher is None:
-        return await _prepare_v2_slices_factored_sql(connection, copy_target)
-
-    candidate_bytes = UUID(copy_target.candidate_id).bytes
     total_slices = 0
     total_edges = 0
     copied_slices = 0
+    compile_wait_s = 0.0
+    copy_s = 0.0
     pending_compile = None
 
     def _start_compile(idx: int):
@@ -713,12 +710,16 @@ async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: P
         for bucket_idx in range(_V2_BUCKET_COUNT):
             current_task = pending_compile
             pending_compile = None
+            wait_started = time.monotonic()
             dict_chunks, ref_chunks, bucket_slices, bucket_edges = await drain_operation(
                 _await_compile(current_task), preserve_cancellation=True
             )
+            compile_wait_s += time.monotonic() - wait_started
             if bucket_idx + 1 < _V2_BUCKET_COUNT:
                 pending_compile = _start_compile(bucket_idx + 1)
-            copied_slices += await _copy_v2_bucket_chunks(connection, copy_target.schema_name, dict_chunks, ref_chunks)
+            copy_started = time.monotonic()
+            copied_slices += await _copy_v2_bucket_chunks(connection, schema_name, dict_chunks, ref_chunks)
+            copy_s += time.monotonic() - copy_started
             total_slices += int(bucket_slices)
             total_edges += int(bucket_edges)
     finally:
@@ -730,6 +731,33 @@ async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: P
         from process.network_membership_slices import NetworkMembershipSliceError
 
         raise NetworkMembershipSliceError("Slice v2 COPY accounting differs")
+    return total_slices, total_edges, compile_wait_s, copy_s
+
+
+async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: PreparedFactoredSlices | None = None):
+    """Compile v2 `network_office_dict` + `network_slice_ref` one hash bucket at a time."""
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    schema = _identifier(copy_target.schema_name)
+    total_started = time.monotonic()
+    hasher = await _prepare_v2_hasher(connection, schema, prepared_slices)
+    if hasher is None:
+        sql_slices, sql_edges = await _prepare_v2_slices_factored_sql(connection, copy_target)
+        log_substep_elapsed(
+            "slice_v2_sql",
+            time.monotonic() - total_started,
+            metrics={"edges": int(sql_edges), "slices": int(sql_slices)},
+        )
+        return sql_slices, sql_edges
+
+    candidate_bytes = UUID(copy_target.candidate_id).bytes
+    total_slices, total_edges, compile_wait_s, copy_s = await _compile_and_copy_v2_buckets(
+        connection, copy_target.schema_name, hasher, candidate_bytes
+    )
+    timing_by_field = {"buckets": _V2_BUCKET_COUNT, "edges": total_edges, "slices": total_slices}
+    log_substep_elapsed("slice_v2_compile_wait", compile_wait_s, metrics=timing_by_field)
+    log_substep_elapsed("slice_v2_copy", copy_s, metrics=timing_by_field)
+    log_substep_elapsed("slice_v2_total", time.monotonic() - total_started, metrics=timing_by_field)
     return total_slices, total_edges
 
 

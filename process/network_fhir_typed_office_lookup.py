@@ -3,6 +3,7 @@
 
 import asyncio
 import importlib
+import time
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from uuid import UUID
@@ -19,6 +20,7 @@ from process.network_phase_transactions import (
     phase_savepoint,
     phase_source_sql,
 )
+from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _REQUEST_PAGE_ROWS = 100_000
@@ -156,10 +158,32 @@ def _parse_insert_count(command_status: str) -> int:
     return int(parts[2])
 
 
-async def _requested_keys(connection, offices, requested, *, defer_primary_key: bool = False) -> int:
+def _supports_chunked_scan(verifier_cls) -> bool:
+    return hasattr(verifier_cls, "finish_scan") and hasattr(verifier_cls, "take_scan_copy_chunk")
+
+
+def _scan_partition_rows(verifier_cls) -> int:
+    return (
+        _ADDRESS_SCAN_PARTITION_ROWS
+        if _supports_chunked_scan(verifier_cls)
+        else min(_ADDRESS_SCAN_PARTITION_ROWS, _LEGACY_SCAN_PARTITION_ROWS)
+    )
+
+
+async def _ensure_requested_primary_key(connection, requested: str) -> None:
+    pk_started = time.monotonic()
+    async with optional_build_settings_scope(connection):
+        await connection.execute(f"ALTER TABLE {requested} ADD PRIMARY KEY(provider_id,address_key)")
+    log_substep_elapsed("requested_keys_pk", time.monotonic() - pk_started)
+
+
+async def _requested_keys(
+    connection, offices, requested, *, defer_primary_key: bool = False, build_primary_key: bool = True
+) -> int:
     if not offices:
         return 0
     arms = " UNION ALL ".join(f"SELECT provider_id,address_key FROM {relation}" for relation in offices)
+    started = time.monotonic()
     async with optional_build_settings_scope(connection):
         if defer_primary_key:
             constraint_name = await connection.fetchval(
@@ -173,14 +197,27 @@ async def _requested_keys(connection, offices, requested, *, defer_primary_key: 
                 f"SELECT provider_id,address_key FROM ({arms}) combined_offices "
                 "GROUP BY provider_id,address_key"
             )
-            await connection.execute(f"ALTER TABLE {requested} ADD PRIMARY KEY(provider_id,address_key)")
-        else:
-            status = await connection.execute(
-                f"INSERT INTO {requested}(provider_id,address_key) "
-                f"SELECT provider_id,address_key FROM ({arms}) combined_offices "
-                "GROUP BY provider_id,address_key ORDER BY provider_id,address_key"
+            count = _parse_insert_count(status)
+            log_substep_elapsed(
+                "requested_keys_insert",
+                time.monotonic() - started,
+                metrics={"rows": count, "sources": len(offices), "deferred_pk": 1},
             )
-    return _parse_insert_count(status)
+            if build_primary_key:
+                await _ensure_requested_primary_key(connection, requested)
+            return count
+        status = await connection.execute(
+            f"INSERT INTO {requested}(provider_id,address_key) "
+            f"SELECT provider_id,address_key FROM ({arms}) combined_offices "
+            "GROUP BY provider_id,address_key ORDER BY provider_id,address_key"
+        )
+    count = _parse_insert_count(status)
+    log_substep_elapsed(
+        "requested_keys_insert",
+        time.monotonic() - started,
+        metrics={"rows": count, "sources": len(offices), "deferred_pk": 0},
+    )
+    return count
 
 
 async def _address_matches(connection, address_source, requested, matches):
@@ -385,66 +422,104 @@ async def _drain_verified_scan_matches(connection, verified_name, verifier, *, s
     await _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_count)
 
 
+@dataclass(frozen=True)
+class _AddressScanContext:
+    connection: object
+    address_source: object
+    ranges: list
+    address_cols: str
+    verifier_cls: object
+    requested: str
+    verified_name: str
+    supports_chunked: bool
+
+
+def _address_scan_block_ranges(total_blocks: int) -> list:
+    if total_blocks <= _ADDRESS_SCAN_CHUNK_BLOCKS:
+        return [(None, None)]
+    return [
+        (start, None if start + _ADDRESS_SCAN_CHUNK_BLOCKS >= total_blocks else start + _ADDRESS_SCAN_CHUNK_BLOCKS)
+        for start in range(0, total_blocks, _ADDRESS_SCAN_CHUNK_BLOCKS)
+    ]
+
+
+async def _run_address_scan_partition(context: _AddressScanContext, *, partition_count: int, bounds) -> None:
+    verifier = context.verifier_cls()
+    if hasattr(verifier, "reserve_requested"):
+        verifier.reserve_requested(partition_count)
+    req_sql = f"SELECT provider_id::text,address_key::uuid FROM {context.requested}"
+    req_args = ()
+    if bounds is not None:
+        req_sql += (
+            " WHERE (provider_id,address_key)>($1::text,$2::uuid) AND (provider_id,address_key)<=($3::text,$4::uuid)"
+        )
+        req_args = bounds
+    async with optional_build_settings_scope(context.connection):
+        await copy_from_query_to_consumer(
+            context.connection, req_sql, *req_args, consume=verifier.feed_requested_copy_bytes
+        )
+    verifier.finish_requested()
+    await _scan_address_partition(
+        context.connection,
+        context.address_source,
+        context.ranges,
+        context.address_cols,
+        verifier,
+        context.requested,
+        bounds,
+    )
+    await _drain_verified_scan_matches(
+        context.connection, context.verified_name, verifier, supports_chunked=context.supports_chunked
+    )
+
+
 async def _verified_address_matches_scan(
     connection, address_source, requested, verified_name, verifier_cls, *, requested_count: int
 ):
     """Scan a large address heap in bounded Tid Range chunks across bounded requested-key partitions."""
     address_cols = ",".join(f"a.{field}::text" for field in ADDRESS_FIELDS)
     initial_address = await phase_source_sql(connection, address_source)
-    total_blocks = await _relation_block_count(connection, initial_address)
-    ranges = (
-        [(None, None)]
-        if total_blocks <= _ADDRESS_SCAN_CHUNK_BLOCKS
-        else [
-            (start, None if start + _ADDRESS_SCAN_CHUNK_BLOCKS >= total_blocks else start + _ADDRESS_SCAN_CHUNK_BLOCKS)
-            for start in range(0, total_blocks, _ADDRESS_SCAN_CHUNK_BLOCKS)
-        ]
+    ranges = _address_scan_block_ranges(await _relation_block_count(connection, initial_address))
+    supports_chunked = _supports_chunked_scan(verifier_cls)
+    context = _AddressScanContext(
+        connection, address_source, ranges, address_cols, verifier_cls, requested, verified_name, supports_chunked
     )
-    supports_chunked = hasattr(verifier_cls, "finish_scan") and hasattr(verifier_cls, "take_scan_copy_chunk")
-    partition_rows = (
-        _ADDRESS_SCAN_PARTITION_ROWS
-        if supports_chunked
-        else min(_ADDRESS_SCAN_PARTITION_ROWS, _LEGACY_SCAN_PARTITION_ROWS)
-    )
+    partition_rows = _scan_partition_rows(verifier_cls)
+    scan_started = time.monotonic()
     if requested_count <= partition_rows:
-        verifier = verifier_cls()
-        if hasattr(verifier, "reserve_requested"):
-            verifier.reserve_requested(requested_count)
-        async with optional_build_settings_scope(connection):
-            await copy_from_query_to_consumer(
-                connection,
-                f"SELECT provider_id::text,address_key::uuid FROM {requested}",
-                consume=verifier.feed_requested_copy_bytes,
-            )
-        verifier.finish_requested()
-        await _scan_address_partition(connection, address_source, ranges, address_cols, verifier, requested, None)
-        await _drain_verified_scan_matches(connection, verified_name, verifier, supports_chunked=supports_chunked)
+        await _run_address_scan_partition(context, partition_count=requested_count, bounds=None)
+        log_substep_elapsed(
+            "address_scan",
+            time.monotonic() - scan_started,
+            metrics={
+                "rows": requested_count,
+                "partitions": 1,
+                "chunks_per_partition": len(ranges),
+                "total_scans": len(ranges),
+            },
+        )
         return
+    partition_count_seen = 0
     after = "", UUID(int=0)
     while True:
-        following, partition_count = await _next_requested_page_bound_with_count(
+        upper_bound, partition_count = await _next_requested_page_bound_with_count(
             connection, requested, after, page_rows=partition_rows
         )
-        if following is None:
-            return
-        verifier = verifier_cls()
-        if hasattr(verifier, "reserve_requested"):
-            verifier.reserve_requested(partition_count)
-        async with optional_build_settings_scope(connection):
-            await copy_from_query_to_consumer(
-                connection,
-                f"SELECT provider_id::text,address_key::uuid FROM {requested} "
-                "WHERE (provider_id,address_key)>($1::text,$2::uuid) AND (provider_id,address_key)<=($3::text,$4::uuid)",
-                *after,
-                *following,
-                consume=verifier.feed_requested_copy_bytes,
-            )
-        verifier.finish_requested()
-        await _scan_address_partition(
-            connection, address_source, ranges, address_cols, verifier, requested, (*after, *following)
-        )
-        await _drain_verified_scan_matches(connection, verified_name, verifier, supports_chunked=supports_chunked)
-        after = following
+        if upper_bound is None:
+            break
+        partition_count_seen += 1
+        await _run_address_scan_partition(context, partition_count=partition_count, bounds=(*after, *upper_bound))
+        after = upper_bound
+    log_substep_elapsed(
+        "address_scan",
+        time.monotonic() - scan_started,
+        metrics={
+            "rows": requested_count,
+            "partitions": partition_count_seen,
+            "chunks_per_partition": len(ranges),
+            "total_scans": partition_count_seen * len(ranges),
+        },
+    )
 
 
 async def _can_use_verified_lookup(connection, owned_workspace):
@@ -457,7 +532,14 @@ async def _can_use_verified_lookup(connection, owned_workspace):
 
 @asynccontextmanager
 async def _verified_office_lookup(
-    connection, office_names, address_source, requested, matches, *, requested_count: int
+    connection,
+    office_names,
+    address_source,
+    requested,
+    matches,
+    *,
+    requested_count: int,
+    restore_requested_pk: bool = False,
 ):
     verified_name = office_names[0] + "_verified"
     verified_relation = "pg_temp." + _identifier(verified_name)
@@ -474,12 +556,19 @@ async def _verified_office_lookup(
                 connection, address_source, requested, verified_name, verifier_cls, requested_count=requested_count
             )
         elif requested_count > 0:
+            paged_started = time.monotonic()
             await _verified_address_matches_paged(connection, address_source, requested, verified_name, verifier_cls())
+            log_substep_elapsed("address_paged", time.monotonic() - paged_started, metrics={"rows": requested_count})
+        pk_started = time.monotonic()
         async with optional_build_settings_scope(connection):
             await connection.execute(f"ALTER TABLE {verified_relation} ADD PRIMARY KEY(provider_id,address_key)")
             await connection.execute(f"ANALYZE {verified_relation}")
+        log_substep_elapsed("verified_pk", time.monotonic() - pk_started, metrics={"requested_rows": requested_count})
         yield VerifiedOfficeMatches(verified_relation)
         await connection.execute(f"TRUNCATE {matches},{requested}")
+        if restore_requested_pk:
+            # Restore the empty lookup table PK so subsequent callers observe the initial workspace schema.
+            await connection.execute(f"ALTER TABLE {requested} ADD PRIMARY KEY(provider_id,address_key)")
     except BaseException:
         has_failed = True
         raise
@@ -514,14 +603,35 @@ async def typed_office_lookup(connection, office_names, address_source, *, owned
             and isinstance(connection, asyncpg.Connection)
             and await connection.fetchval("SHOW transaction_read_only") != "on"
         )
-        requested_count = await _requested_keys(connection, offices, requested, defer_primary_key=can_defer_primary_key)
+        requested_count = await _requested_keys(
+            connection,
+            offices,
+            requested,
+            defer_primary_key=can_defer_primary_key,
+            build_primary_key=False,
+        )
         await connection.execute(f"ANALYZE {requested}")
         if await _can_use_verified_lookup(connection, owned_workspace):
+            verifier_cls = _native_office_verifier_cls()
+            skip_requested_pk = (
+                can_defer_primary_key
+                and _ADDRESS_SCAN_THRESHOLD <= requested_count <= _scan_partition_rows(verifier_cls)
+            )
+            if can_defer_primary_key and not skip_requested_pk:
+                await _ensure_requested_primary_key(connection, requested)
             async with _verified_office_lookup(
-                connection, office_names, address_source, requested, matches, requested_count=requested_count
+                connection,
+                office_names,
+                address_source,
+                requested,
+                matches,
+                requested_count=requested_count,
+                restore_requested_pk=skip_requested_pk,
             ) as verified:
                 yield verified
             return
+        if can_defer_primary_key:
+            await _ensure_requested_primary_key(connection, requested)
         await _address_matches(connection, address_source, requested, matches)
         await connection.execute(f"ANALYZE {matches}")
         yield matches

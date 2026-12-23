@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from uuid import UUID, uuid4, uuid5
@@ -110,6 +111,7 @@ async def _bindings(connection, names):
     """Consolidate per-graph office bindings without staging copies or an eager temp primary key."""
     from process.network_initial_source_office_bindings import copy_source_office_binding_rows
     from process.network_phase_transactions import build_settings_scope
+    from process.registry_network_import_progress import log_substep_elapsed
 
     name = "typed_office_bindings_" + uuid4().hex
     if not names:
@@ -121,11 +123,13 @@ async def _bindings(connection, names):
         "provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,"
         "location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL"
     )
+    started = time.monotonic()
     if len(names) == 1:
         await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
         async with build_settings_scope(connection):
             await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {names[0]}")
             await connection.execute("TRUNCATE " + names[0])
+        log_substep_elapsed("bindings_consolidate", time.monotonic() - started, metrics={"sources": 1})
         return name
     insert_sql = _single_pass_bindings_insert(target_relation, names, columns)
     savepoint = connection.transaction() if isinstance(connection, asyncpg.Connection) else nullcontext()
@@ -140,6 +144,7 @@ async def _bindings(connection, names):
             raise
         for source_relation in names:
             await connection.execute("TRUNCATE " + source_relation)
+    log_substep_elapsed("bindings_consolidate", time.monotonic() - started, metrics={"sources": len(names)})
     return name
 
 

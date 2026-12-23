@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import io
 import json
+import time
 from dataclasses import asdict
 from uuid import UUID
 
@@ -58,6 +59,7 @@ from process.network_stats_sql import (
     office_stream_query_sql,
     stats_index_plan,
 )
+from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _BATCH_EDGE_BUDGET = 2_500_000
@@ -447,24 +449,70 @@ async def _aggregate_native_stats(
     if not batches:
         return
     aggregator = aggregator_cls([artifact.candidate_id for artifact in layout.artifacts])
+    ref_started = time.monotonic()
     await _stream_native_reference_inputs(connection, schema_name, layout, aggregator)
+    log_substep_elapsed(
+        "stats_ref_stream",
+        time.monotonic() - ref_started,
+        metrics={"batches": len(batches), "networks": len(network_edge_pairs)},
+    )
     if len(batches) == 1:
-        await _stream_native_batch_inputs(
-            connection, schema_name, layout, aggregator, has_provider_only=has_provider_only
+        await _run_native_stats_batches(
+            connection,
+            schema_name,
+            layout,
+            aggregator,
+            batches,
+            has_provider_only=has_provider_only,
+            single_batch=True,
         )
-        outputs = await drain_operation(asyncio.to_thread(aggregator.finish), preserve_cancellation=True)
-        await _copy_native_stats_outputs(connection, schema_name, outputs)
         return
     if has_provider_only:
         po_stage = _qualified(schema_name, PO_NPI_STAGE)
         await connection.execute(f"CREATE INDEX IF NOT EXISTS _stats_po_net_idx ON {po_stage} (network_id)")
         await connection.execute(f"ANALYZE {po_stage}")
+    await _run_native_stats_batches(
+        connection,
+        schema_name,
+        layout,
+        aggregator,
+        batches,
+        has_provider_only=has_provider_only,
+        single_batch=False,
+    )
+
+
+async def _run_native_stats_batches(
+    connection,
+    schema_name: str,
+    layout: CompactNetworkLayout,
+    aggregator,
+    batches,
+    *,
+    has_provider_only: bool,
+    single_batch: bool,
+) -> None:
+    stream_s = 0.0
+    agg_s = 0.0
+    copy_s = 0.0
     for net_range in batches:
+        effective_range = None if single_batch else net_range
+        step_started = time.monotonic()
         await _stream_native_batch_inputs(
-            connection, schema_name, layout, aggregator, has_provider_only=has_provider_only, net_range=net_range
+            connection, schema_name, layout, aggregator, has_provider_only=has_provider_only, net_range=effective_range
         )
-        outputs = await drain_operation(asyncio.to_thread(aggregator.finish_batch), preserve_cancellation=True)
+        stream_s += time.monotonic() - step_started
+        step_started = time.monotonic()
+        finalize_fn = aggregator.finish if single_batch else aggregator.finish_batch
+        outputs = await drain_operation(asyncio.to_thread(finalize_fn), preserve_cancellation=True)
+        agg_s += time.monotonic() - step_started
+        step_started = time.monotonic()
         await _copy_native_stats_outputs(connection, schema_name, outputs)
+        copy_s += time.monotonic() - step_started
+    timing_by_field = {"batches": len(batches)}
+    log_substep_elapsed("stats_slice_stream", stream_s, metrics=timing_by_field)
+    log_substep_elapsed("stats_rust_agg", agg_s, metrics=timing_by_field)
+    log_substep_elapsed("stats_output_copy", copy_s, metrics=timing_by_field)
 
 
 async def _create_batch_scratch_tables(connection, schema_name: str) -> None:
@@ -647,6 +695,7 @@ async def _index_and_verify(connection, schema_name: str) -> dict[str, int]:
         )
         for name, statement in index_specs
     )
+    idx_started = time.monotonic()
     if await parallel_index_job_count(connection, jobs, max_workers=3):
         for attach_sql in pk_attaches:
             await connection.execute(attach_sql)
@@ -655,28 +704,36 @@ async def _index_and_verify(connection, schema_name: str) -> dict[str, int]:
             await connection.execute(index_sql)
     for table_name in STATS_TABLE_ORDER:
         await connection.execute(f"ANALYZE {_qualified(schema_name, table_name)}")
-    verification_json = await fetch_parallel_val(connection, invariant_anti_join_sql(schema_name), schema_name)
-    checks_by_name = json.loads(verification_json)
-    boolean_flags = (
-        "orphan_specialty_rows",
-        "orphan_state_specialty_rows",
-        "orphan_state_networks",
-        "orphan_specialty_networks",
-        "orphan_state_specialty_states",
-        "state_count_mismatch",
-        "leftover_stage_tables",
-    )
-    require_stats_condition(all(checks_by_name[flag] is False for flag in boolean_flags))
-    return {
-        key: int(checks_by_name[key])
-        for key in (
-            "specialty_dim_rows",
-            "summary_rows",
-            "state_rows",
-            "specialty_rows",
-            "state_specialty_rows",
+    log_substep_elapsed("stats_indexes", time.monotonic() - idx_started)
+    verify_started = time.monotonic()
+    try:
+        verification_json = await fetch_parallel_val(connection, invariant_anti_join_sql(schema_name), schema_name)
+        checks_by_name = json.loads(verification_json)
+        boolean_flags = (
+            "orphan_specialty_rows",
+            "orphan_state_specialty_rows",
+            "orphan_state_networks",
+            "orphan_specialty_networks",
+            "orphan_state_specialty_states",
+            "state_count_mismatch",
+            "leftover_stage_tables",
         )
-    }
+        require_stats_condition(all(checks_by_name[flag] is False for flag in boolean_flags))
+        counts_by_name = {
+            key: int(checks_by_name[key])
+            for key in (
+                "specialty_dim_rows",
+                "summary_rows",
+                "state_rows",
+                "specialty_rows",
+                "state_specialty_rows",
+            )
+        }
+    except BaseException:
+        log_substep_elapsed("stats_verify", time.monotonic() - verify_started, outcome="failed")
+        raise
+    log_substep_elapsed("stats_verify", time.monotonic() - verify_started)
+    return counts_by_name
 
 
 async def _build_stats_tables(connection, schema_name: str, layout: CompactNetworkLayout, native_aggregator_cls):

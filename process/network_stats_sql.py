@@ -780,28 +780,39 @@ def invariant_anti_join_sql(schema_name: str) -> str:
     state = f"{ns}.{compact_identifier(STATE_TABLE)}"
     spec = f"{ns}.{compact_identifier(SPECIALTY_TABLE)}"
     state_spec = f"{ns}.{compact_identifier(STATE_SPECIALTY_TABLE)}"
-    return f"""SELECT jsonb_build_object(
-        'orphan_specialty_rows', EXISTS (
-            SELECT 1 FROM {spec} s LEFT JOIN {dim} d USING (specialty_id) WHERE d.specialty_id IS NULL
-        ),
-        'orphan_state_specialty_rows', EXISTS (
-            SELECT 1 FROM {state_spec} ss LEFT JOIN {dim} d USING (specialty_id) WHERE d.specialty_id IS NULL
-        ),
-        'orphan_state_networks', EXISTS (
-            SELECT 1 FROM {state} st LEFT JOIN {summary} sm USING (network_id) WHERE sm.network_id IS NULL
-        ),
-        'orphan_specialty_networks', EXISTS (
-            SELECT 1 FROM {spec} sp LEFT JOIN {summary} sm USING (network_id) WHERE sm.network_id IS NULL
-        ),
-        'orphan_state_specialty_states', EXISTS (
-            SELECT 1 FROM {state_spec} ss LEFT JOIN {state} st USING (network_id, state_code) WHERE st.network_id IS NULL
-        ),
+    return f"""WITH st_agg AS (
+        SELECT st.network_id,
+               count(*)::bigint AS row_cnt,
+               count(*)::smallint AS actual_states,
+               (count(*) FILTER (WHERE st.is_core_state))::smallint AS actual_core,
+               COALESCE(bool_or(sm.network_id IS NULL), false) AS orphan_net
+        FROM {state} st LEFT JOIN {summary} sm USING (network_id)
+        GROUP BY st.network_id
+    ),
+    sp_check AS (
+        SELECT COALESCE(bool_or(d.specialty_id IS NULL), false) AS orphan_dim,
+               COALESCE(bool_or(sm.network_id IS NULL), false) AS orphan_net,
+               count(*)::bigint AS row_cnt
+        FROM {spec} s
+        LEFT JOIN {dim} d USING (specialty_id)
+        LEFT JOIN {summary} sm USING (network_id)
+    ),
+    ss_check AS (
+        SELECT COALESCE(bool_or(d.specialty_id IS NULL), false) AS orphan_dim,
+               COALESCE(bool_or(st.network_id IS NULL), false) AS orphan_state,
+               count(*)::bigint AS row_cnt
+        FROM {state_spec} ss
+        LEFT JOIN {dim} d USING (specialty_id)
+        LEFT JOIN {state} st USING (network_id, state_code)
+    )
+    SELECT jsonb_build_object(
+        'orphan_specialty_rows', (SELECT orphan_dim FROM sp_check),
+        'orphan_state_specialty_rows', (SELECT orphan_dim FROM ss_check),
+        'orphan_state_networks', COALESCE((SELECT bool_or(orphan_net) FROM st_agg), false),
+        'orphan_specialty_networks', (SELECT orphan_net FROM sp_check),
+        'orphan_state_specialty_states', (SELECT orphan_state FROM ss_check),
         'state_count_mismatch', EXISTS (
-            SELECT 1 FROM {summary} sm LEFT JOIN (
-                SELECT network_id, count(*)::smallint AS actual_states,
-                       (count(*) FILTER (WHERE is_core_state))::smallint AS actual_core
-                FROM {state} GROUP BY network_id
-            ) agg USING (network_id)
+            SELECT 1 FROM {summary} sm LEFT JOIN st_agg agg USING (network_id)
             WHERE sm.state_count <> COALESCE(agg.actual_states, 0::smallint)
                OR sm.core_state_count <> COALESCE(agg.actual_core, 0::smallint)
         ),
@@ -810,7 +821,7 @@ def invariant_anti_join_sql(schema_name: str) -> str:
         ),
         'specialty_dim_rows', (SELECT count(*)::bigint FROM {dim}),
         'summary_rows', (SELECT count(*)::bigint FROM {summary}),
-        'state_rows', (SELECT count(*)::bigint FROM {state}),
-        'specialty_rows', (SELECT count(*)::bigint FROM {spec}),
-        'state_specialty_rows', (SELECT count(*)::bigint FROM {state_spec})
+        'state_rows', COALESCE((SELECT sum(row_cnt)::bigint FROM st_agg), 0::bigint),
+        'specialty_rows', (SELECT row_cnt FROM sp_check),
+        'state_specialty_rows', (SELECT row_cnt FROM ss_check)
     )::text"""

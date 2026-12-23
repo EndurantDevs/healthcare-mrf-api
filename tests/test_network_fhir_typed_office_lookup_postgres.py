@@ -534,3 +534,72 @@ async def test_single_partition_scan_skips_bound_query_and_matches_paged(serving
                 "ORDER BY provider_id,address_key"
             )
         assert [tuple(entry) for entry in scan_rows] == [tuple(entry) for entry in paged_rows]
+
+
+async def test_single_partition_scan_skips_requested_pk_and_restores_after_truncate(serving_schema, monkeypatch):
+    connection, _, _ = serving_schema
+    async with connection.transaction():
+        address, mappings = await _fixture(connection)
+        office_names = [selected.table_names["offices"] for selected in mappings]
+        requested = "pg_temp." + lookup.office_lookup_names(office_names[0])["office_keys"]
+
+        async def _has_pk() -> bool:
+            return bool(
+                await connection.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=$1::regclass AND contype='p')",
+                    requested,
+                )
+            )
+
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_THRESHOLD", 1)
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 100)
+        async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True):
+            assert await _has_pk() is False
+        assert await _has_pk() is True
+
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 1)
+        async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True):
+            assert await _has_pk() is True
+        assert await _has_pk() is True
+
+        # Savepoint rollback after skipping requested PK restores the initial PK cleanly.
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 100)
+        with pytest.raises(RuntimeError, match="lookup_abort"):
+            async with connection.transaction():
+                async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True):
+                    assert await _has_pk() is False
+                    raise RuntimeError("lookup_abort")
+        assert await _has_pk() is True
+
+
+async def test_requested_keys_build_primary_key_false_defers_until_explicit_ensure(serving_schema):
+    connection, _, _ = serving_schema
+    async with connection.transaction():
+        await connection.execute(
+            "CREATE TEMP TABLE dpk_off(provider_id text NOT NULL,location_id uuid NOT NULL,"
+            "address_key uuid NOT NULL,canonical_identity text NOT NULL,PRIMARY KEY(provider_id,location_id))"
+        )
+        await connection.execute(
+            "INSERT INTO pg_temp.dpk_off VALUES($1,$2,$3,'x')", _PROVIDER, UUID(int=1), UUID(int=10)
+        )
+        await lookup.create_office_lookup_tables(connection, "dpk_off")
+        requested = "pg_temp." + lookup.office_lookup_names("dpk_off")["office_keys"]
+        inserted_count = await lookup._requested_keys(
+            connection, ["pg_temp.dpk_off"], requested, defer_primary_key=True, build_primary_key=False
+        )
+        assert inserted_count == 1
+        assert (
+            await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=$1::regclass AND contype='p')",
+                requested,
+            )
+            is False
+        )
+        await lookup._ensure_requested_primary_key(connection, requested)
+        assert (
+            await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=$1::regclass AND contype='p')",
+                requested,
+            )
+            is True
+        )

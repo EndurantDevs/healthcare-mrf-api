@@ -928,6 +928,7 @@ async def _execute_parallel_geo_ctas(
     )
     await connection.execute(
         f"ALTER TABLE {target_table} "
+        "ALTER COLUMN location_key SET NOT NULL, "
         "ALTER COLUMN canonical_network_ids SET NOT NULL, "
         "ALTER COLUMN npi_exists SET NOT NULL, "
         "ALTER COLUMN zip5_valid SET NOT NULL, "
