@@ -25,6 +25,8 @@ _OFFICE_RAW_SITES_TABLE = "network_geo_search_office_raw_sites"
 _OFFICE_SITE_ROWS_TABLE = "network_geo_search_office_site_rows"
 _OFFICE_CAND_AKS_TABLE = "network_geo_search_office_cand_aks"
 _OFFICE_CONFLICTS_TABLE = "network_geo_search_office_conflicts"
+_OFFICE_ELIGIBLE_TABLE = "network_geo_search_office_eligible"
+_OFFICE_CAND_SITES_TABLE = "network_geo_search_office_cand_sites"
 _OFFICE_UNMAPPED_TABLE = "network_geo_search_office_unmapped"
 _OFFICE_EXPANDED_TABLE = "network_geo_search_office_expanded"
 _OFFICE_INTERMEDIATE_TABLES: tuple[str, ...] = (
@@ -33,6 +35,8 @@ _OFFICE_INTERMEDIATE_TABLES: tuple[str, ...] = (
     _OFFICE_SITE_ROWS_TABLE,
     _OFFICE_CAND_AKS_TABLE,
     _OFFICE_CONFLICTS_TABLE,
+    _OFFICE_ELIGIBLE_TABLE,
+    _OFFICE_CAND_SITES_TABLE,
 )
 OFFICE_STAGE_TABLES: tuple[str, ...] = (
     OFFICE_MAP_TABLE,
@@ -129,6 +133,37 @@ def _select_optional_columns(
     )
 
 
+_CANDIDATE_SELECT_COLUMNS: tuple[str, ...] = (
+    "c.npi",
+    "c.premise_key::text AS premise_key",
+    "c.address_key::text AS address_key",
+    "c.location_key",
+    "c.entity_type",
+    "c.type",
+    "c.address_precision",
+    "c.first_line",
+    "c.second_line",
+    "c.formatted_address",
+    "c.confidence_score",
+    "c.effective_score",
+    "c.source_count",
+    "c.distinct_payer_count",
+    "c.distinct_fhir_payer_count",
+    "c.srid_count",
+    "c.ak_srid_count",
+    "c.is_pmb",
+    "c.is_inferred_npi",
+    "c.has_conflicting_premise",
+    "c.is_visible_eligible",
+)
+
+
+def _effective_npi_expr(available: frozenset[str]) -> tuple[str, str, str]:
+    if "inferred_npi" in available:
+        return "COALESCE(a.npi, a.inferred_npi)", "(a.npi IS NULL)", "COALESCE(a.npi, a.inferred_npi) IS NOT NULL"
+    return "a.npi", "false::boolean", "a.npi IS NOT NULL"
+
+
 def _base_source_arms(
     base_rel: str,
     base_cols: frozenset[str],
@@ -139,28 +174,17 @@ def _base_source_arms(
     base_opt = _select_optional_columns("a", base_cols, _OPTIONAL_TEXT_COLUMNS)
     base_score = "a.confidence_score" if "confidence_score" in base_cols else "NULL::smallint AS confidence_score"
     base_origin_filter = " AND COALESCE(a.row_origin, 'base') <> 'network_custom'" if "row_origin" in base_cols else ""
-    common_where = (
-        f"a.premise_key IS NOT NULL AND a.address_key IS NOT NULL "
-        f"AND a.type IN {_SERVICE_TYPES_SQL}{base_origin_filter}{custom_shadow_sql}"
-    )
-    arms = [
+    eff_npi, is_inferred_expr, npi_where = _effective_npi_expr(base_cols)
+    return [
         (
-            f"SELECT a.npi, a.premise_key, a.address_key, a.location_key, a.type, a.address_precision, "
-            f"{base_score}, false::boolean AS is_inferred_npi, {base_opt} "
+            f"SELECT {eff_npi} AS npi, a.premise_key, a.address_key, a.location_key, a.type, a.address_precision, "
+            f"{base_score}, {is_inferred_expr} AS is_inferred_npi, {base_opt} "
             f"FROM ONLY {base_rel} AS a "
-            f"JOIN {candidate_sites_relation} AS cs ON cs.npi = a.npi AND cs.premise_key = a.premise_key "
-            f"WHERE a.npi IS NOT NULL AND {common_where}"
+            f"JOIN {candidate_sites_relation} AS cs ON cs.npi = {eff_npi} AND cs.premise_key = a.premise_key "
+            f"WHERE {npi_where} AND a.premise_key IS NOT NULL AND a.address_key IS NOT NULL "
+            f"AND a.type IN {_SERVICE_TYPES_SQL}{base_origin_filter}{custom_shadow_sql}"
         )
     ]
-    if "inferred_npi" in base_cols:
-        arms.append(
-            f"SELECT a.inferred_npi AS npi, a.premise_key, a.address_key, a.location_key, a.type, a.address_precision, "
-            f"{base_score}, true::boolean AS is_inferred_npi, {base_opt} "
-            f"FROM ONLY {base_rel} AS a "
-            f"JOIN {candidate_sites_relation} AS cs ON cs.npi = a.inferred_npi AND cs.premise_key = a.premise_key "
-            f"WHERE a.npi IS NULL AND a.inferred_npi IS NOT NULL AND {common_where}"
-        )
-    return arms
 
 
 def _custom_source_arms(
@@ -191,31 +215,19 @@ def _custom_source_arms(
         else "NULL::smallint"
     )
     sb_origin_guard = " AND COALESCE(sb.row_origin, 'base') <> 'network_custom'" if "row_origin" in base_cols else ""
-    common_tail = (
-        f"FROM ONLY {custom_rel} AS a "
-        f"LEFT JOIN ONLY {base_rel} AS sb ON sb.location_key = a.location_key{sb_origin_guard} "
-    )
-    arms = [
+    eff_npi, is_inferred_expr, npi_where = _effective_npi_expr(custom_cols)
+    return [
         (
-            f"SELECT a.npi, {eff_premise} AS premise_key, a.address_key, a.location_key, a.type, a.address_precision, "
-            f"{eff_score} AS confidence_score, false::boolean AS is_inferred_npi, {custom_opt} "
-            f"{common_tail}"
-            f"JOIN {candidate_sites_relation} AS cs ON cs.npi = a.npi AND cs.premise_key = {eff_premise} "
-            f"WHERE a.npi IS NOT NULL AND {eff_premise} IS NOT NULL "
+            f"SELECT {eff_npi} AS npi, {eff_premise} AS premise_key, a.address_key, a.location_key, "
+            f"a.type, a.address_precision, {eff_score} AS confidence_score, {is_inferred_expr} AS is_inferred_npi, "
+            f"{custom_opt} "
+            f"FROM ONLY {custom_rel} AS a "
+            f"LEFT JOIN ONLY {base_rel} AS sb ON sb.location_key = a.location_key{sb_origin_guard} "
+            f"JOIN {candidate_sites_relation} AS cs ON cs.npi = {eff_npi} AND cs.premise_key = {eff_premise} "
+            f"WHERE {npi_where} AND {eff_premise} IS NOT NULL "
             f"AND a.address_key IS NOT NULL AND a.type IN {_SERVICE_TYPES_SQL}"
         )
     ]
-    if "inferred_npi" in custom_cols:
-        arms.append(
-            f"SELECT a.inferred_npi AS npi, {eff_premise} AS premise_key, a.address_key, a.location_key, "
-            f"a.type, a.address_precision, {eff_score} AS confidence_score, true::boolean AS is_inferred_npi, "
-            f"{custom_opt} "
-            f"{common_tail}"
-            f"JOIN {candidate_sites_relation} AS cs ON cs.npi = a.inferred_npi AND cs.premise_key = {eff_premise} "
-            f"WHERE a.npi IS NULL AND a.inferred_npi IS NOT NULL AND {eff_premise} IS NOT NULL "
-            f"AND a.address_key IS NOT NULL AND a.type IN {_SERVICE_TYPES_SQL}"
-        )
-    return arms
 
 
 def _effective_address_source_sql(
@@ -280,7 +292,7 @@ def _inline_loo_visible_serving_cte_sql(
         f"""visible_serving AS MATERIALIZED (
     SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
            COALESCE(loo.max_score, g.max_network_score)::smallint AS effective_score,
-           g.canonical_network_ids, g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
+           g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
       FROM ONLY {staged_table} AS g
       {address_join_sql}
       LEFT JOIN LATERAL {lateral_sql} AS loo ON a.location_key IS NOT NULL
@@ -313,7 +325,7 @@ def _visible_serving_cte_sql(
             f"""visible_serving AS MATERIALIZED (
     SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
            COALESCE(lo.max_network_score, g.max_network_score)::smallint AS effective_score,
-           g.canonical_network_ids, g.source_count, g._loo_distinct_payer_count AS staged_distinct_payer_count
+           g.source_count, g._loo_distinct_payer_count AS staged_distinct_payer_count
       FROM ONLY {staged_table} AS g
       LEFT JOIN {loo_scores_table} AS lo ON lo.location_key = g.location_key
      WHERE {base_where}
@@ -330,7 +342,7 @@ def _visible_serving_cte_sql(
         f"""visible_serving AS MATERIALIZED (
     SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
            g.max_network_score::smallint AS effective_score,
-           g.canonical_network_ids, g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
+           g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
       FROM ONLY {staged_table} AS g
      WHERE {base_where}
        AND g.max_network_score >= {OFFICE_KEY_MIN_SCORE}
@@ -438,17 +450,12 @@ def _effective_conflict_probe_sql(
         else ""
     )
     common_base = f"a.type IN {_SERVICE_TYPES_SQL}{base_origin}{shadow}"
+    base_npi, _, base_npi_where = _effective_npi_expr(base_cols)
     arms = [
-        f"SELECT a.npi, a.address_key, a.premise_key FROM ONLY {base_rel} AS a "
-        f"JOIN {candidate_aks_relation} AS ca ON ca.npi = a.npi AND ca.address_key = a.address_key "
-        f"WHERE a.npi IS NOT NULL AND {common_base}"
+        f"SELECT {base_npi} AS npi, a.address_key, a.premise_key FROM ONLY {base_rel} AS a "
+        f"JOIN {candidate_aks_relation} AS ca ON ca.npi = {base_npi} AND ca.address_key = a.address_key "
+        f"WHERE {base_npi_where} AND {common_base}"
     ]
-    if "inferred_npi" in base_cols:
-        arms.append(
-            f"SELECT a.inferred_npi AS npi, a.address_key, a.premise_key FROM ONLY {base_rel} AS a "
-            f"JOIN {candidate_aks_relation} AS ca ON ca.npi = a.inferred_npi AND ca.address_key = a.address_key "
-            f"WHERE a.npi IS NULL AND a.inferred_npi IS NOT NULL AND {common_base}"
-        )
     if layout.custom is not None:
         custom_rel = _qualified(layout.custom)
         sb_origin = " AND COALESCE(sb.row_origin, 'base') <> 'network_custom'" if "row_origin" in base_cols else ""
@@ -459,21 +466,14 @@ def _effective_conflict_probe_sql(
             if "premise_key" in custom_cols
             else "sb.premise_key"
         )
-        tail = (
+        custom_npi, _, custom_npi_where = _effective_npi_expr(custom_cols)
+        arms.append(
+            f"SELECT {custom_npi} AS npi, a.address_key, {eff_premise} AS premise_key "
             f"FROM ONLY {custom_rel} AS a "
             f"LEFT JOIN ONLY {base_rel} AS sb ON sb.location_key = a.location_key{sb_origin} "
+            f"JOIN {candidate_aks_relation} AS ca ON ca.npi = {custom_npi} AND ca.address_key = a.address_key "
+            f"WHERE {custom_npi_where} AND a.type IN {_SERVICE_TYPES_SQL}"
         )
-        arms.append(
-            f"SELECT a.npi, a.address_key, {eff_premise} AS premise_key {tail}"
-            f"JOIN {candidate_aks_relation} AS ca ON ca.npi = a.npi AND ca.address_key = a.address_key "
-            f"WHERE a.npi IS NOT NULL AND a.type IN {_SERVICE_TYPES_SQL}"
-        )
-        if "inferred_npi" in custom_cols:
-            arms.append(
-                f"SELECT a.inferred_npi AS npi, a.address_key, {eff_premise} AS premise_key {tail}"
-                f"JOIN {candidate_aks_relation} AS ca ON ca.npi = a.inferred_npi AND ca.address_key = a.address_key "
-                f"WHERE a.npi IS NULL AND a.inferred_npi IS NOT NULL AND a.type IN {_SERVICE_TYPES_SQL}"
-            )
     return " UNION ALL ".join(f"({arm})" for arm in arms)
 
 
@@ -481,28 +481,14 @@ def _office_candidates_projection_sql(
     *,
     site_source_relation: str,
     conflicts_relation: str,
-    visible_relation: str,
-    raw_sites_relation: str,
+    eligible_relation: str,
+    candidate_sites_relation: str,
 ) -> str:
-    return f"""eligible_visible AS MATERIALIZED (
-    SELECT v.*
-      FROM {visible_relation} AS v
-      JOIN {raw_sites_relation} AS rcs ON rcs.npi = v.npi AND rcs.premise_key = v.premise_key
-     WHERE NOT EXISTS (
-         SELECT 1 FROM {conflicts_relation} AS ck WHERE ck.npi = v.npi AND ck.address_key = v.address_key
-     )
-),
-candidate_sites AS MATERIALIZED (
-    SELECT npi, premise_key
-      FROM eligible_visible
-     GROUP BY npi, premise_key
-    HAVING min(address_key::text COLLATE "C") <> max(address_key::text COLLATE "C")
-),
-ak_srid_counts AS (
+    return f"""ak_srid_counts AS (
     SELECT s.npi, s.premise_key, s.address_key,
            COUNT(DISTINCT u.srid)::integer AS ak_srid_count
       FROM {site_source_relation} AS s
-      JOIN eligible_visible AS ev ON ev.location_key = s.location_key
+      JOIN {eligible_relation} AS ev ON ev.location_key = s.location_key
      CROSS JOIN LATERAL unnest(COALESCE(s.source_record_ids, ARRAY[]::text[])) AS u(srid)
      WHERE NOT s.is_inferred_npi
        AND u.srid <> ''
@@ -518,14 +504,14 @@ SELECT s.npi, s.premise_key, s.address_key, s.location_key, s.entity_type, s.typ
        COALESCE(asc_cnt.ak_srid_count, s.srid_count, 0)::integer AS ak_srid_count,
        s.is_pmb, s.is_inferred_npi,
        (ck.npi IS NOT NULL) AS has_conflicting_premise,
-       v.canonical_network_ids,
        (v.location_key IS NOT NULL AND NOT s.is_inferred_npi) AS is_visible_eligible
   FROM {site_source_relation} AS s
-  JOIN candidate_sites AS cs ON cs.npi = s.npi AND cs.premise_key = s.premise_key
+  JOIN {candidate_sites_relation} AS cs ON cs.npi = s.npi AND cs.premise_key = s.premise_key
   LEFT JOIN ak_srid_counts AS asc_cnt
     ON asc_cnt.npi = s.npi AND asc_cnt.premise_key = s.premise_key AND asc_cnt.address_key = s.address_key
   LEFT JOIN {conflicts_relation} AS ck ON ck.npi = s.npi AND ck.address_key = s.address_key
-  LEFT JOIN eligible_visible AS v ON v.location_key = s.location_key"""
+  LEFT JOIN {eligible_relation} AS v ON v.location_key = s.location_key
+ ORDER BY s.npi, s.premise_key, s.address_key, s.location_key"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,6 +605,36 @@ HAVING bool_or(premise_key IS NULL)
     await connection.execute(f"ANALYZE {conflicts_rel}")
 
 
+async def _materialize_eligible_and_candidate_sites(
+    connection: Any, relation_by_stage: Mapping[str, str]
+) -> tuple[str, str]:
+    """Materialize analyzed eligible_visible and multi-address candidate_sites tables for projection."""
+    eligible_rel = relation_by_stage[_OFFICE_ELIGIBLE_TABLE]
+    cand_sites_rel = relation_by_stage[_OFFICE_CAND_SITES_TABLE]
+    visible_rel = relation_by_stage[_OFFICE_VISIBLE_TABLE]
+    raw_sites_rel = relation_by_stage[_OFFICE_RAW_SITES_TABLE]
+    conflicts_rel = relation_by_stage[_OFFICE_CONFLICTS_TABLE]
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {eligible_rel} WITH (autovacuum_enabled = false) AS
+SELECT v.*
+  FROM {visible_rel} AS v
+  JOIN {raw_sites_rel} AS rcs ON rcs.npi = v.npi AND rcs.premise_key = v.premise_key
+ WHERE NOT EXISTS (
+     SELECT 1 FROM {conflicts_rel} AS ck WHERE ck.npi = v.npi AND ck.address_key = v.address_key
+ )"""
+    )
+    await connection.execute(f"ANALYZE {eligible_rel}")
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {cand_sites_rel} WITH (autovacuum_enabled = false) AS
+SELECT npi, premise_key
+  FROM {eligible_rel}
+ GROUP BY npi, premise_key
+HAVING min(address_key::text COLLATE "C") <> max(address_key::text COLLATE "C")"""
+    )
+    await connection.execute(f"ANALYZE {cand_sites_rel}")
+    return eligible_rel, cand_sites_rel
+
+
 async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlanContext) -> None:
     from process.network_geo_search_parallel import build_settings_scope
     from process.network_phase_transactions import commit_phase
@@ -631,11 +647,14 @@ async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlan
     async with build_settings_scope(connection, extra_settings=no_nestloop):
         if await _materialize_office_visible_and_sites(connection, ctx, relation_by_stage) is not None:
             await _materialize_office_source_stages(connection, ctx, relation_by_stage)
+            eligible_rel, cand_sites_rel = await _materialize_eligible_and_candidate_sites(
+                connection, relation_by_stage
+            )
             projection_sql = _office_candidates_projection_sql(
                 site_source_relation=relation_by_stage[_OFFICE_SITE_ROWS_TABLE],
                 conflicts_relation=relation_by_stage[_OFFICE_CONFLICTS_TABLE],
-                visible_relation=relation_by_stage[_OFFICE_VISIBLE_TABLE],
-                raw_sites_relation=relation_by_stage[_OFFICE_RAW_SITES_TABLE],
+                eligible_relation=eligible_rel,
+                candidate_sites_relation=cand_sites_rel,
             )
             await connection.execute(
                 f"CREATE UNLOGGED TABLE {ctx.candidates} WITH (autovacuum_enabled = false) AS WITH {projection_sql}"
@@ -656,6 +675,7 @@ async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlan
         office_map_table_name=OFFICE_MAP_TABLE,
         candidates_relation=ctx.candidates,
         projection_name="network_geo_search",
+        candidate_columns=_CANDIDATE_SELECT_COLUMNS,
     )
     await connection.execute(f"DROP TABLE IF EXISTS {ctx.candidates}")
 

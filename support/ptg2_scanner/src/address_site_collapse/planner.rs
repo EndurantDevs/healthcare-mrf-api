@@ -1,37 +1,41 @@
 //! Deterministic same-site office collapse planner mirroring `api/npi_address_site_collapse.py`.
 
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 
 const MAX_SIGNATURE_CACHE_ENTRIES: usize = 65_536;
+const PARALLEL_MISS_THRESHOLD: usize = 128;
+const PARALLEL_GROUP_THRESHOLD: usize = 256;
 
 fn global_signature_cache() -> &'static RwLock<HashMap<(String, String), UnitSignature>> {
     static CACHE: OnceLock<RwLock<HashMap<(String, String), UnitSignature>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(1024)))
 }
 
-fn populate_batch_signature_cache(
-    groups: &[SiteCollapseGroupInput],
-) -> HashMap<(String, String), UnitSignature> {
-    let mut unique_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+fn populate_batch_signature_cache<'a>(
+    groups: &'a [SiteCollapseGroupInput],
+) -> HashMap<(&'a str, &'a str), UnitSignature> {
+    let mut unique_pairs: HashSet<(&'a str, &'a str)> = HashSet::new();
     for group in groups {
         for row in group
             .visible_rows
             .iter()
             .chain(group.extra_ambiguity_rows.iter())
         {
-            unique_pairs.insert((row.first_line.clone(), row.second_line.clone()));
+            unique_pairs.insert((row.first_line.as_str(), row.second_line.as_str()));
             for (v_l1, v_l2) in &row.deduped_line_variants {
-                unique_pairs.insert((v_l1.clone(), v_l2.clone()));
+                unique_pairs.insert((v_l1.as_str(), v_l2.as_str()));
             }
         }
     }
-    let mut local_cache: HashMap<(String, String), UnitSignature> =
+    let mut local_cache: HashMap<(&'a str, &'a str), UnitSignature> =
         HashMap::with_capacity(unique_pairs.len());
-    let mut misses: Vec<(String, String)> = Vec::new();
+    let mut misses: Vec<(&'a str, &'a str)> = Vec::new();
     if let Ok(guard) = global_signature_cache().read() {
         for pair in unique_pairs {
-            if let Some(sig) = guard.get(&pair) {
+            let lookup_key = (pair.0.to_string(), pair.1.to_string());
+            if let Some(sig) = guard.get(&lookup_key) {
                 local_cache.insert(pair, sig.clone());
             } else {
                 misses.push(pair);
@@ -43,23 +47,28 @@ fn populate_batch_signature_cache(
     if misses.is_empty() {
         return local_cache;
     }
-    let parsed_misses: Vec<((String, String), UnitSignature)> = misses
-        .into_iter()
-        .map(|(l1, l2)| {
-            let sig = parse_unit_signature(&l1, &l2);
-            ((l1, l2), sig)
-        })
-        .collect();
+    let parsed_misses: Vec<((&'a str, &'a str), UnitSignature)> =
+        if misses.len() >= PARALLEL_MISS_THRESHOLD {
+            misses
+                .into_par_iter()
+                .map(|(l1, l2)| ((l1, l2), parse_unit_signature(l1, l2)))
+                .collect()
+        } else {
+            misses
+                .into_iter()
+                .map(|(l1, l2)| ((l1, l2), parse_unit_signature(l1, l2)))
+                .collect()
+        };
     for (pair, sig) in &parsed_misses {
-        local_cache.insert(pair.clone(), sig.clone());
+        local_cache.insert(*pair, sig.clone());
     }
     if let Ok(mut guard) = global_signature_cache().write() {
         if guard.len() + parsed_misses.len() > MAX_SIGNATURE_CACHE_ENTRIES {
             guard.clear();
         }
         if parsed_misses.len() <= MAX_SIGNATURE_CACHE_ENTRIES {
-            for (pair, sig) in parsed_misses {
-                guard.insert(pair, sig);
+            for ((l1, l2), sig) in parsed_misses {
+                guard.insert((l1.to_string(), l2.to_string()), sig);
             }
         }
     }
@@ -316,23 +325,20 @@ fn winner_sort_key(parsed: &ParsedRow) -> WinnerSortKey<'_> {
 }
 
 fn parse_cached_signature(
-    cache: &mut HashMap<(String, String), UnitSignature>,
+    cache: &HashMap<(&str, &str), UnitSignature>,
     first_line: &str,
     second_line: &str,
 ) -> UnitSignature {
-    let key = (first_line.to_string(), second_line.to_string());
-    if let Some(cached) = cache.get(&key) {
+    if let Some(cached) = cache.get(&(first_line, second_line)) {
         return cached.clone();
     }
-    let parsed = parse_unit_signature(first_line, second_line);
-    cache.insert(key, parsed.clone());
-    parsed
+    parse_unit_signature(first_line, second_line)
 }
 
 fn parse_site_row(
     order_pos: usize,
     input: &SiteCollapseRowInput,
-    cache: &mut HashMap<(String, String), UnitSignature>,
+    cache: &HashMap<(&str, &str), UnitSignature>,
 ) -> ParsedRow {
     let base_sig = parse_cached_signature(cache, &input.first_line, &input.second_line);
     let (sig, variant_sigs) = if input.deduped_line_variants.is_empty() {
@@ -1923,7 +1929,7 @@ fn fold_pass2_subsumptions(
 fn enrich_visible_rows_from_ambiguity(
     mut parsed_rows: Vec<ParsedRow>,
     extra_ambiguity_rows: &[SiteCollapseRowInput],
-    cache: &mut HashMap<(String, String), UnitSignature>,
+    cache: &HashMap<(&str, &str), UnitSignature>,
 ) -> (Vec<ParsedRow>, Vec<ParsedRow>) {
     let visible_keys: BTreeSet<String> =
         parsed_rows.iter().map(|r| r.address_key.clone()).collect();
@@ -2240,7 +2246,7 @@ fn site_pre_filter_context(
     parsed_rows: Vec<ParsedRow>,
     extra_ambiguity_rows: &[SiteCollapseRowInput],
     allow_sibling_rewrites: bool,
-    cache: &mut HashMap<(String, String), UnitSignature>,
+    cache: &HashMap<(&str, &str), UnitSignature>,
 ) -> SiteFilterContext {
     let (enriched_rows, extra_parsed_rows) =
         enrich_visible_rows_from_ambiguity(parsed_rows, extra_ambiguity_rows, cache);
@@ -2291,7 +2297,7 @@ fn site_pre_filter_context(
 fn plan_single_site_group(
     group: &SiteCollapseGroupInput,
     allow_specificity_fold: bool,
-    cache: &mut HashMap<(String, String), UnitSignature>,
+    cache: &HashMap<(&str, &str), UnitSignature>,
 ) -> Vec<Vec<usize>> {
     if group.visible_rows.len() <= 1 {
         return group
@@ -2334,9 +2340,16 @@ pub fn plan_same_site_collapse(
     groups: &[SiteCollapseGroupInput],
     allow_specificity_fold: bool,
 ) -> Vec<Vec<Vec<usize>>> {
-    let mut sig_cache = populate_batch_signature_cache(groups);
-    groups
-        .iter()
-        .map(|group| plan_single_site_group(group, allow_specificity_fold, &mut sig_cache))
-        .collect()
+    let sig_cache = populate_batch_signature_cache(groups);
+    if groups.len() >= PARALLEL_GROUP_THRESHOLD {
+        groups
+            .par_iter()
+            .map(|group| plan_single_site_group(group, allow_specificity_fold, &sig_cache))
+            .collect()
+    } else {
+        groups
+            .iter()
+            .map(|group| plan_single_site_group(group, allow_specificity_fold, &sig_cache))
+            .collect()
+    }
 }

@@ -48,59 +48,72 @@ class OfficeKeyPlanResult:
     mapped_identity_count: int
 
 
-def _normalize_row_for_collapse(raw: Mapping[str, Any]) -> dict[str, Any]:
+class _NormalizedRow(dict):
+    """Internal marker distinguishing rows already normalized by _normalize_row_for_collapse."""
+
+
+def _normalize_row_for_collapse(
+    raw: Mapping[str, Any],
+    *,
+    canonical_ak: str | None = None,
+    canonical_pk: str | None = None,
+) -> dict[str, Any]:
     """Normalize one staged geo row into the dictionary shape expected by the collapse planner."""
-    address_key = fast_canonical_uuid(raw.get("address_key")) or str(raw.get("address_key") or "")
-    premise_key = fast_canonical_uuid(raw.get("premise_key")) or str(raw.get("premise_key") or "")
-    calibrated_score = raw.get("address_score")
+    raw_get = raw.get
+    if canonical_ak is not None:
+        address_key = canonical_ak
+    else:
+        raw_ak = raw_get("address_key")
+        address_key = fast_canonical_uuid(raw_ak) or str(raw_ak or "")
+    if canonical_pk is not None:
+        premise_key = canonical_pk
+    else:
+        raw_pk = raw_get("premise_key")
+        premise_key = fast_canonical_uuid(raw_pk) or str(raw_pk or "")
+    calibrated_score = raw_get("address_score")
     if calibrated_score is None:
-        calibrated_score = raw.get("confidence_score")
+        calibrated_score = raw_get("confidence_score")
     row_by_field: dict[str, Any] = {
         "npi": int(raw["npi"]),
         "address_key": address_key,
         "premise_key": premise_key,
         "address_site_key": premise_key,
-        "location_key": str(raw.get("location_key") or ""),
-        "entity_type": raw.get("entity_type") or "npi",
-        "type": str(raw.get("type") or ""),
-        "address_precision": raw.get("address_precision"),
-        "first_line": raw.get("first_line") or "",
-        "second_line": raw.get("second_line") or "",
-        "formatted_address": raw.get("formatted_address") or "",
+        "location_key": str(raw_get("location_key") or ""),
+        "entity_type": raw_get("entity_type") or "npi",
+        "type": str(raw_get("type") or ""),
+        "address_precision": raw_get("address_precision"),
+        "first_line": raw_get("first_line") or "",
+        "second_line": raw_get("second_line") or "",
+        "formatted_address": raw_get("formatted_address") or "",
         "address_score": calibrated_score,
         "confidence_score": calibrated_score,
-        "source_count": int(raw.get("source_count") or 0),
-        "distinct_payer_count": int(raw.get("distinct_payer_count") or 0),
-        "distinct_fhir_payer_count": int(raw.get("distinct_fhir_payer_count") or 0),
-        "is_pmb": bool(raw.get("is_pmb") or False),
-        "_is_inferred_npi": bool(raw.get("_is_inferred_npi") or raw.get("is_inferred_npi") or False),
+        "source_count": int(raw_get("source_count") or 0),
+        "distinct_payer_count": int(raw_get("distinct_payer_count") or 0),
+        "distinct_fhir_payer_count": int(raw_get("distinct_fhir_payer_count") or 0),
+        "is_pmb": bool(raw_get("is_pmb") or False),
+        "_is_inferred_npi": bool(raw_get("_is_inferred_npi") or raw_get("is_inferred_npi") or False),
         "location_status": "unknown",
     }
-    if raw.get("canonical_network_ids") is not None:
-        row_by_field["canonical_network_ids"] = list(raw["canonical_network_ids"])
-    if raw.get("source_record_ids") is not None:
-        row_by_field["source_record_ids"] = list(raw["source_record_ids"])
-    elif raw.get("ak_srid_count"):
-        row_by_field["source_record_ids"] = [""] * int(raw["ak_srid_count"])
-    elif raw.get("srid_count"):
-        row_by_field["source_record_ids"] = [""] * int(raw["srid_count"])
-    if raw.get("ak_srid_count") is not None:
-        row_by_field["_ak_srid_count"] = int(raw["ak_srid_count"])
-    return row_by_field
+    raw_srids = raw_get("source_record_ids")
+    ak_srid_count = raw_get("ak_srid_count")
+    if raw_srids is not None:
+        row_by_field["source_record_ids"] = list(raw_srids)
+    elif ak_srid_count:
+        row_by_field["source_record_ids"] = [""] * int(ak_srid_count)
+    elif srid_count := raw_get("srid_count"):
+        row_by_field["source_record_ids"] = [""] * int(srid_count)
+    if ak_srid_count is not None:
+        row_by_field["_ak_srid_count"] = int(ak_srid_count)
+    return _NormalizedRow(row_by_field)
 
 
 def _merge_exact_member_evidence(winner: dict[str, Any], members: Sequence[dict[str, Any]]) -> None:
-    """Fold corroboration counters, network ids, and longer formatted text across exact-key copies."""
+    """Fold corroboration counters and longer formatted text across exact-key copies."""
     for counter_field in ("source_count", "distinct_payer_count", "distinct_fhir_payer_count"):
         winner[counter_field] = max(int(member.get(counter_field) or 0) for member in members)
     longest_formatted = max((str(member.get("formatted_address") or "") for member in members), key=len)
     if longest_formatted:
         winner["formatted_address"] = longest_formatted
-    merged_nets = sorted(
-        {int(nid) for member in members for nid in (member.get("canonical_network_ids") or ()) if nid is not None}
-    )
-    if merged_nets:
-        winner["canonical_network_ids"] = merged_nets
     real_srids = list(
         dict.fromkeys(
             str(srid)
@@ -128,7 +141,7 @@ def _dedupe_exact_visible_rows(
     rows_by_ak: dict[str, list[dict[str, Any]]] = defaultdict(list)
     location_keys_by_ak: dict[str, set[str]] = defaultdict(set)
     for raw in raw_rows:
-        normalized = _normalize_row_for_collapse(raw)
+        normalized = raw if isinstance(raw, _NormalizedRow) else _normalize_row_for_collapse(raw)
         if _site_collapse_identity(normalized, known_site_key=normalized["premise_key"]) is None:
             continue
         ak = normalized["address_key"]
@@ -195,7 +208,7 @@ def _prepare_site_planner_input(
     ambiguity_entries: list[tuple[int, dict[str, Any], str, str]] = []
     seen_ambiguity_keys: set[tuple[str, str, str]] = set()
     for raw_entry in ambiguity_raw:
-        normalized = _normalize_row_for_collapse(raw_entry)
+        normalized = raw_entry if isinstance(raw_entry, _NormalizedRow) else _normalize_row_for_collapse(raw_entry)
         if not _is_veto_ambiguity_row(normalized, premise_key):
             continue
         ak = normalized["address_key"]
@@ -275,17 +288,17 @@ def plan_geo_office_keys(
     )
 
 
-def _conflicting_premise_identities(candidate_rows: Sequence[Mapping[str, Any]]) -> set[tuple[int, str]]:
+def _conflicting_premise_identities(
+    candidate_rows: Sequence[Mapping[str, Any]],
+    parsed_keys: Sequence[tuple[int | None, str, str]],
+) -> set[tuple[int, str]]:
     """Detect (npi, address_key) pairs with >1 distinct premise_key or an unresolved NULL premise_key."""
     premises_by_identity: dict[tuple[int, str], set[str]] = defaultdict(set)
     conflicting_identities: set[tuple[int, str]] = set()
-    for candidate_row in candidate_rows:
-        npi_raw = candidate_row.get("npi")
-        ak = fast_canonical_uuid(candidate_row.get("address_key"))
-        if npi_raw is None or not ak:
+    for candidate_row, (npi_int, ak, premise_key) in zip(candidate_rows, parsed_keys, strict=True):
+        if npi_int is None or not ak:
             continue
-        identity = (int(npi_raw), ak)
-        premise_key = fast_canonical_uuid(candidate_row.get("premise_key"))
+        identity = (npi_int, ak)
         if not premise_key or candidate_row.get("has_conflicting_premise"):
             conflicting_identities.add(identity)
             continue
@@ -303,37 +316,51 @@ def group_rows_by_site(
 ) -> tuple[dict[tuple[int, str], list[Mapping[str, Any]]], dict[tuple[int, str], list[Mapping[str, Any]]]]:
     """Split raw staged site rows into >=min_score visible rows and ambiguity rows per (npi, premise_key)."""
     materialized_rows = candidate_rows if isinstance(candidate_rows, Sequence) else list(candidate_rows)
-    conflicting_identities = _conflicting_premise_identities(materialized_rows)
+    parsed_keys: list[tuple[int | None, str, str]] = []
+    for candidate_row in materialized_rows:
+        row_get = candidate_row.get
+        npi_raw = row_get("npi")
+        parsed_keys.append(
+            (
+                None if npi_raw is None else int(npi_raw),
+                fast_canonical_uuid(row_get("address_key")),
+                fast_canonical_uuid(row_get("premise_key")),
+            )
+        )
+    conflicting_identities = _conflicting_premise_identities(materialized_rows, parsed_keys)
     visible_by_site: dict[tuple[int, str], list[Mapping[str, Any]]] = defaultdict(list)
     ambiguity_by_site: dict[tuple[int, str], list[Mapping[str, Any]]] = defaultdict(list)
-    for candidate_row in materialized_rows:
-        npi_raw = candidate_row.get("npi")
-        premise_key = fast_canonical_uuid(candidate_row.get("premise_key"))
-        if npi_raw is None or not premise_key:
+    for candidate_row, (npi_int, ak, premise_key) in zip(materialized_rows, parsed_keys, strict=True):
+        if npi_int is None or not premise_key:
             continue
-        npi_int = int(npi_raw)
+        row_get = candidate_row.get
         site_key = (npi_int, premise_key)
-        ak = fast_canonical_uuid(candidate_row.get("address_key"))
-        eligibility_score = candidate_row.get("effective_score")
+        eligibility_score = row_get("effective_score")
         if eligibility_score is None:
-            eligibility_score = candidate_row.get("address_score")
+            eligibility_score = row_get("address_score")
         if eligibility_score is None:
-            eligibility_score = candidate_row.get("confidence_score")
-        is_facility = str(candidate_row.get("entity_type") or "").strip().lower() == "facility_anchor"
-        is_inferred = bool(candidate_row.get("_is_inferred_npi") or candidate_row.get("is_inferred_npi"))
+            eligibility_score = row_get("confidence_score")
+        is_facility = str(row_get("entity_type") or "").strip().lower() == "facility_anchor"
+        is_inferred = bool(row_get("_is_inferred_npi") or row_get("is_inferred_npi"))
         is_conflicting = bool(ak and (npi_int, ak) in conflicting_identities)
         is_visible = (
             not is_facility
             and not is_inferred
             and not is_conflicting
-            and bool(candidate_row.get("is_visible_eligible", True))
+            and bool(row_get("is_visible_eligible", True))
             and eligibility_score is not None
             and int(eligibility_score) >= min_score
         )
+        raw_ak = row_get("address_key")
+        normalized = _normalize_row_for_collapse(
+            candidate_row,
+            canonical_ak=ak or str(raw_ak or ""),
+            canonical_pk=premise_key,
+        )
         if is_visible:
-            visible_by_site[site_key].append(candidate_row)
+            visible_by_site[site_key].append(normalized)
         else:
-            ambiguity_by_site[site_key].append(candidate_row)
+            ambiguity_by_site[site_key].append(normalized)
     return visible_by_site, ambiguity_by_site
 
 
@@ -427,16 +454,18 @@ async def _fetch_candidate_window(
     candidates_relation: str,
     cursor_npi: int | None,
     cursor_premise: UUID | None,
+    *,
+    select_expr: str = "*",
 ) -> Sequence[Mapping[str, Any]]:
     if cursor_npi is None:
         return await connection.fetch(
-            f"SELECT * FROM {candidates_relation} ORDER BY npi, premise_key, address_key, location_key "
-            f"LIMIT {_CANDIDATE_FETCH_LIMIT}"
+            f"SELECT {select_expr} FROM {candidates_relation} AS c "
+            f"ORDER BY c.npi, c.premise_key, c.address_key, c.location_key LIMIT {_CANDIDATE_FETCH_LIMIT}"
         )
     return await connection.fetch(
-        f"SELECT * FROM {candidates_relation} "
-        "WHERE (npi, premise_key) > ($1::bigint, $2::uuid) "
-        f"ORDER BY npi, premise_key, address_key, location_key LIMIT {_CANDIDATE_FETCH_LIMIT}",
+        f"SELECT {select_expr} FROM {candidates_relation} AS c "
+        "WHERE (c.npi, c.premise_key) > ($1::bigint, $2::uuid) "
+        f"ORDER BY c.npi, c.premise_key, c.address_key, c.location_key LIMIT {_CANDIDATE_FETCH_LIMIT}",
         cursor_npi,
         cursor_premise,
     )
@@ -449,15 +478,19 @@ async def stream_plan_office_map_from_candidates(
     office_map_table_name: str,
     candidates_relation: str,
     projection_name: str,
+    candidate_columns: Sequence[str] | None = None,
 ) -> OfficeKeyPlanResult:
     """Stream complete (npi, premise_key) candidate chunks through Rust planning into binary COPY."""
     started = time.monotonic()
     cursor_npi: int | None = None
     cursor_premise: UUID | None = None
     total_sites, total_clusters, total_mapped = 0, 0, 0
+    select_expr = ", ".join(candidate_columns) if candidate_columns else "*"
 
     while True:
-        fetched = await _fetch_candidate_window(connection, candidates_relation, cursor_npi, cursor_premise)
+        fetched = await _fetch_candidate_window(
+            connection, candidates_relation, cursor_npi, cursor_premise, select_expr=select_expr
+        )
         if not fetched:
             break
         if "npi" not in fetched[0]:
@@ -466,8 +499,8 @@ async def stream_plan_office_map_from_candidates(
         if oversized_key is not None:
             complete_rows = list(
                 await connection.fetch(
-                    f"SELECT * FROM {candidates_relation} "
-                    "WHERE npi = $1::bigint AND premise_key = $2::uuid ORDER BY address_key, location_key",
+                    f"SELECT {select_expr} FROM {candidates_relation} AS c "
+                    "WHERE c.npi = $1::bigint AND c.premise_key = $2::uuid ORDER BY c.address_key, c.location_key",
                     oversized_key[0],
                     oversized_key[1],
                 )
