@@ -651,19 +651,18 @@ async def test_canceled_finalization_refuses_missing_stop_proof_or_write_evidenc
             "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
         },
     }
-    match damage:
-        case "worker-not-stopped":
-            metrics_by_name["cancel_signal"]["kubernetes"]["worker_stopped"] = False
-        case "redis-false":
-            metrics_by_name["cancel_signal"]["redis"] = False
-        case "identity-mismatch":
-            metrics_by_name["cancel_signal"]["arq_cleanup"]["identity_mismatch"] = True
-        case "rows-written":
-            metrics_by_name["resource_rows"] = {"Organization": 1}
-        case "fetch-evidence":
-            metrics_by_name["resource_fetch_stats"] = {"Organization": {"rows_fetched": 1}}
-        case "handoff":
-            metrics_by_name["source_candidate_handoffs"] = {"example-candidate": {"document": {}}}
+    if damage == "worker-not-stopped":
+        metrics_by_name["cancel_signal"]["kubernetes"]["worker_stopped"] = False
+    if damage == "redis-false":
+        metrics_by_name["cancel_signal"]["redis"] = False
+    if damage == "identity-mismatch":
+        metrics_by_name["cancel_signal"]["arq_cleanup"]["identity_mismatch"] = True
+    if damage == "rows-written":
+        metrics_by_name["resource_rows"] = {"Organization": 1}
+    if damage == "fetch-evidence":
+        metrics_by_name["resource_fetch_stats"] = {"Organization": {"rows_fetched": 1}}
+    if damage == "handoff":
+        metrics_by_name["source_candidate_handoffs"] = {"example-candidate": {"document": {}}}
     case.failed["metrics"] = metrics_by_name
     with pytest.raises(CompletionNotAccepted, match="completion_ancestor_changed"):
         await _attempt_evidence(case)

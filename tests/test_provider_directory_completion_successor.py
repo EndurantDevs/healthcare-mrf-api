@@ -477,21 +477,20 @@ async def test_postal_completion_successor_rejects_unproven_canceled_completion_
             "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
         },
     }
-    match damage:
-        case "missing-signal":
-            del metrics_by_name["cancel_signal"]
-        case "unstopped-worker":
-            metrics_by_name["cancel_signal"]["kubernetes"]["worker_stopped"] = False
-        case "redis-false":
-            metrics_by_name["cancel_signal"]["redis"] = False
-        case "identity-mismatch":
-            metrics_by_name["cancel_signal"]["arq_cleanup"]["identity_mismatch"] = True
-        case "non-zero-rows":
-            metrics_by_name["resource_rows"] = {"Location": 1}
-        case "fetch-evidence":
-            metrics_by_name["resource_fetch_stats"] = {"Location": {"requests": 1}}
-        case "handoff":
-            metrics_by_name["source_candidate_handoffs"] = {DATASET: {"document": {}}}
+    if damage == "missing-signal":
+        del metrics_by_name["cancel_signal"]
+    if damage == "unstopped-worker":
+        metrics_by_name["cancel_signal"]["kubernetes"]["worker_stopped"] = False
+    if damage == "redis-false":
+        metrics_by_name["cancel_signal"]["redis"] = False
+    if damage == "identity-mismatch":
+        metrics_by_name["cancel_signal"]["arq_cleanup"]["identity_mismatch"] = True
+    if damage == "non-zero-rows":
+        metrics_by_name["resource_rows"] = {"Location": 1}
+    if damage == "fetch-evidence":
+        metrics_by_name["resource_fetch_stats"] = {"Location": {"requests": 1}}
+    if damage == "handoff":
+        metrics_by_name["source_candidate_handoffs"] = {DATASET: {"document": {}}}
     case.runs[0].update(status="canceled", postal_error_code=None, error_message=None, metrics=metrics_by_name)
     with pytest.raises(GenericCandidateError, match="transition_completion_lineage_changed"):
         await _transition(case, counts_by_type)
