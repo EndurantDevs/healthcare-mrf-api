@@ -15,8 +15,11 @@ from typing import TYPE_CHECKING
 
 from db.models.entity_address_unified import ENTITY_ADDRESS_OFFICE_PAGE_INDEX, EntityAddressUnified
 from process import entity_address_ordinary_preparation as ordinary_preparation
+from process import entity_address_scratch_cleanup as scratch_cleanup
 from process import entity_address_source_preparation as source_preparation
+from process.entity_address_cutover_contract import preserve_transaction_sql_settings
 from process.provider_directory_profile_temp_limit import apply_temp_file_limit
+from process.uhc_flex_practitioner_async_safety import drain_operation
 
 if TYPE_CHECKING:
     from process.provider_directory_cms_preparation import NonprofileAdmission
@@ -236,6 +239,171 @@ async def _bounded_owned_operation(operation):
         await operation()
 
 
+def _is_live_ordinary_pg(database) -> bool:
+    """Use locked ordinary DDL on live unpatched PostgreSQL pools (both bound and unbound)."""
+    from process import entity_address_post_stage_fast as post_stage_fast
+
+    return (
+        getattr(database, "engine", None) is not None
+        and callable(getattr(database, "transaction", None))
+        and not post_stage_fast._has_monkeypatched_db_methods(database)
+    )
+
+
+def _bound_transaction_binding(database):
+    tx_binding = getattr(database, "_transaction_binding", None)
+    return tx_binding() if callable(tx_binding) else None
+
+
+_SCOPE_LOCK_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
+
+
+async def _run_under_scratch_scope_lock(
+    native,
+    db_schema: str,
+    import_date: str,
+    operation,
+    *,
+    exclusive: bool = True,
+) -> None:
+    """Serialize tracked ordinary DDL/swaps in bound or unbound transactions with bounded retries."""
+    binding = _bound_transaction_binding(native.db)
+    if binding is not None:
+        session = getattr(binding, "session", None)
+        if session is None:
+            raise RuntimeError("entity-address bound transaction session unavailable")
+        if not await scratch_cleanup.has_scratch_scope_lock(native.db, db_schema, import_date, exclusive=exclusive):
+            raise RuntimeError(f"entity-address scratch scope lock busy for {db_schema}.{import_date}")
+        await operation(session)
+        return
+    max_attempts = len(_SCOPE_LOCK_RETRY_DELAYS) + 1
+    for attempt in range(max_attempts):
+        async with native.db.transaction() as session:
+            if await scratch_cleanup.has_scratch_scope_lock(native.db, db_schema, import_date, exclusive=exclusive):
+                await operation(session)
+                return
+        if attempt < len(_SCOPE_LOCK_RETRY_DELAYS):
+            await asyncio.sleep(_SCOPE_LOCK_RETRY_DELAYS[attempt])
+    raise RuntimeError(f"entity-address scratch scope lock busy for {db_schema}.{import_date}")
+
+
+def _scratch_scope_import_date(ledger, relation_name: str) -> str:
+    unique_suffix = scratch_cleanup.extract_attempt_unique_import_date(relation_name)
+    if unique_suffix:
+        return unique_suffix
+    return ledger.import_date if ledger is not None else ""
+
+
+def _require_non_protected_stage_target(native, db_schema: str, name: str) -> None:
+    """Reject destructive DDL targeting live tables, rollback backups (*_old), or retained copies."""
+    if scratch_cleanup.is_protected_relation_name(native, name):
+        raise RuntimeError(f"Refusing to create or overwrite protected entity-address relation {db_schema}.{name}")
+
+
+def _is_reusable_ordinary_family(native, ledger, name: str) -> bool:
+    """Allow REUSE_STAGE replacement only for the active ordinary recovery suffix, never foreign/protected families."""
+    if not native._is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", False):
+        return False
+    if scratch_cleanup.is_protected_attempt_relation_name(name):
+        return False
+    if ledger is not None and ledger.is_attempt_unique:
+        return False
+    unique_suffix = scratch_cleanup.extract_attempt_unique_import_date(name)
+    if unique_suffix:
+        return ledger is not None and ledger.import_date.lower() == unique_suffix
+    return True
+
+
+def _should_refuse_occupied_stage_table(native, ledger, stage_cls, name: str) -> bool:
+    """Protect occupied attempt-unique stages while allowing ordinary REUSE_STAGE support-table rebuilds."""
+    if scratch_cleanup.is_protected_attempt_relation_name(name):
+        return True
+    is_reusing_ordinary_support = (
+        _is_reusable_ordinary_family(native, ledger, name)
+        and getattr(stage_cls, "__main_table__", "") != EntityAddressUnified.__main_table__
+    )
+    if is_reusing_ordinary_support:
+        return False
+    return (ledger is not None and ledger.is_attempt_unique) or bool(
+        scratch_cleanup.is_attempt_unique_relation_name(name)
+    )
+
+
+def _is_reusing_ordinary_helper_sql(native, ledger, scope_import_date: str, name: str) -> bool:
+    """Allow ordinary REUSE_STAGE recovery to rebuild non-main helper tables under an exclusive scope lock."""
+    if not _is_reusable_ordinary_family(native, ledger, name):
+        return False
+    main_stage_name = f"{EntityAddressUnified.__main_table__}_{scope_import_date}".lower() if scope_import_date else ""
+    return name.lower() != main_stage_name
+
+
+def _should_refuse_occupied_stage_sql(native, ledger, scope_import_date: str, name: str) -> bool:
+    """Protect occupied attempt-unique SQL scratch except ordinary helper rebuilds in REUSE_STAGE mode."""
+    if scratch_cleanup.is_protected_attempt_relation_name(name):
+        return True
+    if _is_reusing_ordinary_helper_sql(native, ledger, scope_import_date, name):
+        return False
+    return (ledger is not None and ledger.is_attempt_unique) or bool(
+        scratch_cleanup.is_attempt_unique_relation_name(name)
+    )
+
+
+async def _create_tracked_ordinary_stage_table(native, db_schema, stage_cls, *, unlogged: bool) -> None:
+    """Serialize ordinary stage creation with checkfirst=False under the scratch scope lock."""
+    name = stage_cls.__tablename__
+    _require_non_protected_stage_target(native, db_schema, name)
+    ledger = scratch_cleanup.current_ledger()
+    scope_import_date = _scratch_scope_import_date(ledger, name)
+    should_refuse_occupied = _should_refuse_occupied_stage_table(native, ledger, stage_cls, name)
+
+    async def _create_locked(session) -> None:
+        if should_refuse_occupied:
+            exists = await native.db.scalar(
+                "SELECT to_regclass(:relation) IS NOT NULL;", relation=f"{db_schema.lower()}.{name.lower()}"
+            )
+            if exists:
+                raise RuntimeError(f"entity-address ordinary scratch name occupied: {db_schema}.{name}")
+        else:
+            await native.db.status(f"DROP TABLE IF EXISTS {db_schema}.{name};")
+        connection = await session.connection()
+        await connection.run_sync(stage_cls.__table__.create, checkfirst=False)
+        if unlogged:
+            await native.db.status(native._set_unlogged_table_sql(db_schema, name))
+
+    await _run_under_scratch_scope_lock(native, db_schema, scope_import_date, _create_locked, exclusive=True)
+    scratch_cleanup.record_created(native, db_schema, name, stage_cls=stage_cls)
+
+
+async def _create_tracked_ordinary_stage_sql(native, db_schema, name, create_ordinary) -> None:
+    """Serialize tracked ordinary SQL scratch creation under a shared (or exclusive reuse) scope lock."""
+    db_schema_id, name_id = _identifier(db_schema), _identifier(name)
+    _require_non_protected_stage_target(native, db_schema_id, name_id)
+    ledger = scratch_cleanup.current_ledger()
+    scope_import_date = _scratch_scope_import_date(ledger, name_id)
+    should_refuse_occupied = _should_refuse_occupied_stage_sql(native, ledger, scope_import_date, name_id)
+    is_reusing_helper = _is_reusing_ordinary_helper_sql(native, ledger, scope_import_date, name_id)
+
+    async def _create_locked(session) -> None:
+        if should_refuse_occupied:
+            exists = await native.db.scalar(
+                "SELECT to_regclass(:relation) IS NOT NULL;", relation=f"{db_schema_id.lower()}.{name_id.lower()}"
+            )
+            if exists:
+                raise RuntimeError(f"entity-address ordinary scratch name occupied: {db_schema_id}.{name_id}")
+        else:
+            await native.db.status(f"DROP TABLE IF EXISTS {db_schema_id}.{name_id};")
+        await create_ordinary(session)
+
+    await _run_under_scratch_scope_lock(
+        native,
+        db_schema_id,
+        scope_import_date,
+        _create_locked,
+        exclusive=is_reusing_helper,
+    )
+    scratch_cleanup.record_created(native, db_schema_id, name_id)
+
+
 async def create_stage_table(db_schema, stage_cls, *, unlogged=False):
     """Create the native model exactly once and record its declared candidate name atomically."""
     _validate_row_context()
@@ -252,8 +420,18 @@ async def create_stage_table(db_schema, stage_cls, *, unlogged=False):
     if _ADMISSION.get() is None:
         if await ordinary_preparation.create(db_schema, name, create):
             return
-        await native.db.status(f"DROP TABLE IF EXISTS {db_schema}.{name};")
-        await native.db.create_table(stage_cls.__table__, checkfirst=True)
+        _require_non_protected_stage_target(native, db_schema, name)
+        if _is_live_ordinary_pg(native.db) and (
+            scratch_cleanup.current_ledger() is not None or scratch_cleanup.is_attempt_unique_relation_name(name)
+        ):
+            await _create_tracked_ordinary_stage_table(native, db_schema, stage_cls, unlogged=unlogged)
+            return
+        ledger = scratch_cleanup.current_ledger()
+        should_refuse_occupied = _should_refuse_occupied_stage_table(native, ledger, stage_cls, name)
+        if not should_refuse_occupied:
+            await native.db.status(f"DROP TABLE IF EXISTS {db_schema}.{name};")
+        await native.db.create_table(stage_cls.__table__, checkfirst=not should_refuse_occupied)
+        scratch_cleanup.record_created(native, db_schema, name, stage_cls=stage_cls)
         if unlogged:
             await native.db.status(native._set_unlogged_table_sql(db_schema, name))
         return
@@ -277,8 +455,19 @@ async def create_stage_sql(db_schema, name, statement, *, row_scratch=None, **ph
 
         if await ordinary_preparation.create(db_schema, name, create_ordinary):
             return
-        await native.db.status(f"DROP TABLE IF EXISTS {db_schema}.{name};")
+        _require_non_protected_stage_target(native, db_schema, name)
+        if _is_live_ordinary_pg(native.db) and (
+            scratch_cleanup.current_ledger() is not None or scratch_cleanup.is_attempt_unique_relation_name(name)
+        ):
+            await _create_tracked_ordinary_stage_sql(native, db_schema, name, create_ordinary)
+            return
+        ledger = scratch_cleanup.current_ledger()
+        scope_import_date = _scratch_scope_import_date(ledger, name)
+        should_refuse_occupied = _should_refuse_occupied_stage_sql(native, ledger, scope_import_date, name)
+        if not should_refuse_occupied:
+            await native.db.status(f"DROP TABLE IF EXISTS {db_schema}.{name};")
         await create_ordinary(None)
+        scratch_cleanup.record_created(native, db_schema, name)
         return
 
     async def create(_session):
@@ -335,11 +524,13 @@ async def drop_stage(db_schema, name, **phase_options):
     if _ADMISSION.get() is None:
         if await ordinary_preparation.drop(db_schema, name):
             return
+        _require_non_protected_stage_target(_native(), db_schema, name)
         statement = f"DROP TABLE IF EXISTS {db_schema}.{name};"
         if phase_options:
             await _native()._run_sql_phase(statement, **phase_options)
         else:
             await _native().db.status(statement)
+        scratch_cleanup.record_dropped(db_schema, name)
         return
     await _finish_owned_operation(lambda: _drop_owned_relation(db_schema, name))
 
@@ -356,6 +547,41 @@ async def _drop_owned_relation(db_schema, name):
         scope.owned_relations.discard(name)
 
 
+async def _replace_ordinary_compacted_stage(native, db_schema, stage, compact, context) -> None:
+    """Swap an ordinary stage and compacted heap atomically under the scratch scope lock on live PG."""
+    scratch_cleanup.record_swap_started(native, db_schema, stage, compact, context)
+    if _is_live_ordinary_pg(native.db):
+        scope_import_date = _scratch_scope_import_date(scratch_cleanup.current_ledger(), stage)
+
+        async def _swap_atomic(_session) -> None:
+            if _bound_transaction_binding(native.db) is not None:
+                async with preserve_transaction_sql_settings(native.db, ["lock_timeout"], native._sql_literal):
+                    await native.db.status("SET LOCAL lock_timeout = '5s';")
+                    await native.db.status(f"DROP TABLE {db_schema}.{stage} RESTRICT;")
+                    await native.db.status(f"ALTER TABLE {db_schema}.{compact} RENAME TO {stage};")
+                return
+            await native.db.status("SET LOCAL lock_timeout = '5s';")
+            await native.db.status(f"DROP TABLE {db_schema}.{stage} RESTRICT;")
+            await native.db.status(f"ALTER TABLE {db_schema}.{compact} RENAME TO {stage};")
+
+        if scope_import_date:
+            await _run_under_scratch_scope_lock(native, db_schema, scope_import_date, _swap_atomic, exclusive=True)
+        elif _bound_transaction_binding(native.db) is not None:
+            await _swap_atomic(None)
+        else:
+            async with native.db.transaction() as session:
+                await _swap_atomic(session)
+    else:
+        for statement in (
+            f"DROP TABLE {db_schema}.{stage};",
+            f"ALTER TABLE {db_schema}.{compact} RENAME TO {stage};",
+        ):
+            await native._run_sql_phase(
+                statement, context=context, phase="entity-address-unified compacting hot rows swap"
+            )
+    scratch_cleanup.record_swap_finished(db_schema, stage, compact, context)
+
+
 async def replace_compacted_stage(db_schema, stage, compact, context):
     """Replace only the two owned heaps, with one admitted atomic DROP/rename transition."""
     _validate_row_context()
@@ -363,10 +589,7 @@ async def replace_compacted_stage(db_schema, stage, compact, context):
     if _ADMISSION.get() is None:
         if await ordinary_preparation.replace(db_schema, stage, compact):
             return
-        for statement in (f"DROP TABLE {db_schema}.{stage};", f"ALTER TABLE {db_schema}.{compact} RENAME TO {stage};"):
-            await native._run_sql_phase(
-                statement, context=context, phase="entity-address-unified compacting hot rows swap"
-            )
+        await _replace_ordinary_compacted_stage(native, db_schema, stage, compact, context)
         return
     await _finish_owned_operation(lambda: _replace_owned_relation(db_schema, stage, compact))
 
@@ -418,9 +641,21 @@ async def _worker_slot():
 
 
 async def gather(*operations, return_exceptions=False):
-    """Drain failed owned sibling producers before their owner can remove scratch."""
+    """Drain failed sibling producers before their owner can remove scratch."""
     if _ADMISSION.get() is None and ordinary_preparation.current() is None:
-        return await asyncio.gather(*operations, return_exceptions=return_exceptions)
+        tasks = [asyncio.create_task(operation) for operation in operations]
+        try:
+            return await asyncio.gather(*tasks, return_exceptions=return_exceptions)
+        except BaseException:
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+
+            async def _drain() -> None:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            await drain_operation(_drain(), preserve_cancellation=True)
+            raise
     async with asyncio.TaskGroup() as group:
         tasks = [group.create_task(_gather_result(operation, return_exceptions)) for operation in operations]
     return [task.result() for task in tasks]

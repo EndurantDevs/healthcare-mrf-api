@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -17,9 +18,11 @@ from api.ptg2_geo_policy import (
     provider_address_point_coherence_sql,
     provider_address_point_reference_join_sql,
 )
-from db.models.entity_address_unified import has_supported_address_storage_columns
+from db.models.entity_address_unified import EntityAddressUnified, has_supported_address_storage_columns
 from process import address_corroboration_parallel_io as parallel_io
 from process import address_corroboration_scoring as scoring
+from process import entity_address_post_stage_fast as post_stage_fast
+from process.entity_address_cutover_contract import preserve_transaction_sql_settings
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 
@@ -172,6 +175,10 @@ def _tid_chunk_insert_sql(copy_plan: _GeoCopyPlan, start_page: int, end_page: in
     )
 
 
+def _sql_literal(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 async def _copy_by_tid_ranges(
     database,
     copy_plan: _GeoCopyPlan,
@@ -195,29 +202,41 @@ async def _copy_by_tid_ranges(
             f"CREATE INDEX ON pg_temp.{copy_plan.changes} USING brin (stage_ctid) WITH (pages_per_range = 32)"
         )
     await database.status(f"ANALYZE pg_temp.{copy_plan.changes}")
-    await database.status("SET LOCAL enable_nestloop = off")
     inserted_rows = 0
-    for start_page in range(0, total_pages, chunk_pages):
-        end_page = start_page + chunk_pages if start_page + chunk_pages < total_pages else None
-        chunk_sql = _tid_chunk_insert_sql(copy_plan, start_page, end_page)
-        inserted_rows += int(await database.status(chunk_sql) or 0)
-    await database.status("SET LOCAL enable_nestloop TO DEFAULT")
+    if _has_real_pg_database(database):
+        async with preserve_transaction_sql_settings(database, ["enable_nestloop"], _sql_literal):
+            await database.status("SET LOCAL enable_nestloop = off")
+            for start_page in range(0, total_pages, chunk_pages):
+                end_page = start_page + chunk_pages if start_page + chunk_pages < total_pages else None
+                chunk_sql = _tid_chunk_insert_sql(copy_plan, start_page, end_page)
+                inserted_rows += int(await database.status(chunk_sql) or 0)
+    else:
+        await database.status("SET LOCAL enable_nestloop = off")
+        for start_page in range(0, total_pages, chunk_pages):
+            end_page = start_page + chunk_pages if start_page + chunk_pages < total_pages else None
+            chunk_sql = _tid_chunk_insert_sql(copy_plan, start_page, end_page)
+            inserted_rows += int(await database.status(chunk_sql) or 0)
+        await database.status("SET LOCAL enable_nestloop TO DEFAULT")
     return inserted_rows
 
 
 async def _copy_by_location_key(database, copy_plan: _GeoCopyPlan) -> int:
     """Fallback sequential hash-join copy for callers without stage_ctid."""
     await database.status(f"ANALYZE pg_temp.{copy_plan.changes}")
-    for flag in ("enable_nestloop", "enable_indexscan", "enable_bitmapscan"):
-        await database.status(f"SET LOCAL {flag} = off")
-    inserted_rows = int(
-        await database.status(
-            f"INSERT INTO {copy_plan.schema}.{copy_plan.compact} SELECT {copy_plan.select_sql} "
-            f"FROM {copy_plan.schema}.{copy_plan.stage} s JOIN pg_temp.{copy_plan.changes} c USING (location_key)"
-        )
-        or 0
+    flags = ("enable_nestloop", "enable_indexscan", "enable_bitmapscan")
+    insert_sql = (
+        f"INSERT INTO {copy_plan.schema}.{copy_plan.compact} SELECT {copy_plan.select_sql} "
+        f"FROM {copy_plan.schema}.{copy_plan.stage} s JOIN pg_temp.{copy_plan.changes} c USING (location_key)"
     )
-    for flag in ("enable_nestloop", "enable_indexscan", "enable_bitmapscan"):
+    if _has_real_pg_database(database):
+        async with preserve_transaction_sql_settings(database, flags, _sql_literal):
+            for flag in flags:
+                await database.status(f"SET LOCAL {flag} = off")
+            return int(await database.status(insert_sql) or 0)
+    for flag in flags:
+        await database.status(f"SET LOCAL {flag} = off")
+    inserted_rows = int(await database.status(insert_sql) or 0)
+    for flag in flags:
         await database.status(f"SET LOCAL {flag} TO DEFAULT")
     return inserted_rows
 
@@ -281,6 +300,14 @@ async def replace_stage(database, schema, stage, compact):
 _DEFAULT_PARALLEL_GEO_MIN_PAGES = 8_192
 _DEFAULT_PARALLEL_GEO_WORKERS = 8
 _GEO_WORKER_LOCK_TIMEOUT = "30s"
+_TID_UPDATE_LOCK_TIMEOUT = "5s"
+_TID_UPDATE_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("max_parallel_workers_per_gather", "0"),
+    ("enable_nestloop", "on"),
+    ("enable_tidscan", "on"),
+    ("enable_hashjoin", "off"),
+    ("enable_mergejoin", "off"),
+)
 
 
 @dataclass
@@ -315,6 +342,8 @@ class GeoProjectionRequest:
     is_forced: bool
     binding_options: dict[str, Any]
     dependency_bindings: Any
+    use_ordered_tid: bool = False
+    allow_tid_lock: bool = True
 
 
 def _geo_int_env(name: str, default: int, *, minimum: int = 1, maximum: int = 1_000_000) -> int:
@@ -693,6 +722,276 @@ async def project_geo_assurance_parallel(
     return projected_rows, projected_rows, invalid_rows, plan.compact_table
 
 
+def _has_real_pg_database(database: Any) -> bool:
+    """Return True when database is a live PostgreSQL facade without monkeypatched methods."""
+    return (
+        getattr(database, "engine", None) is not None
+        and callable(getattr(database, "first", None))
+        and not post_stage_fast._has_monkeypatched_db_methods(database)
+    )
+
+
+async def _is_private_ordinary_heap(database: Any, db_schema: str, stage_table: str) -> bool:
+    """Confirm stage_table is a standalone, non-partition, uninherited ordinary heap in db_schema."""
+    return bool(
+        await database.scalar(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_class AS c
+                  JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                 WHERE n.nspname = :db_schema
+                   AND c.relname = :stage_table
+                   AND c.relkind = 'r'
+                   AND NOT c.relhassubclass
+                   AND NOT c.relispartition
+                   AND NOT EXISTS (
+                       SELECT 1
+                         FROM pg_catalog.pg_attribute AS a
+                        WHERE a.attrelid = c.oid
+                          AND a.attnum > 0
+                          AND NOT a.attisdropped
+                          AND a.attinhcount > 0
+                   )
+            )
+            """,
+            db_schema=db_schema,
+            stage_table=stage_table,
+        )
+    )
+
+
+async def has_locked_tid_geo_update(native: Any, db_schema: str, stage_table: str) -> bool:
+    """Acquire SHARE ROW EXCLUSIVE first, then verify standalone heap and PK under that lock."""
+    if (
+        native.preparation_admission._ADMISSION.get() is not None
+        or not _has_real_pg_database(native.db)
+        or stage_table == EntityAddressUnified.__main_table__
+    ):
+        return False
+    scoring._validate_identifier(db_schema, "schema")
+    scoring._validate_identifier(stage_table, "stage_table")
+    has_ordinary_table = bool(
+        await native.db.scalar(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_class AS c
+                  JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                 WHERE n.nspname = :db_schema
+                   AND c.relname = :stage_table
+                   AND c.relkind = 'r'
+            )
+            """,
+            db_schema=db_schema,
+            stage_table=stage_table,
+        )
+    )
+    if not has_ordinary_table:
+        return False
+    async with preserve_transaction_sql_settings(native.db, ["lock_timeout"], native._sql_literal):
+        await native.db.status(f"SET LOCAL lock_timeout = '{_TID_UPDATE_LOCK_TIMEOUT}';")
+        await native.db.status(f"LOCK TABLE {db_schema}.{stage_table} IN SHARE ROW EXCLUSIVE MODE;")
+    if not await _is_private_ordinary_heap(native.db, db_schema, stage_table):
+        return False
+    return bool(await native._is_location_primary_key_validated(db_schema, stage_table))
+
+
+async def is_rewrite_fallback_tid_eligible(native: Any, db_schema: str, stage_table: str) -> bool:
+    """Enforce the same standalone heap and admission invariants on sparse rewrite fallback."""
+    if (
+        native.preparation_admission._ADMISSION.get() is not None
+        or not _has_real_pg_database(native.db)
+        or stage_table == EntityAddressUnified.__main_table__
+    ):
+        return False
+    return await _is_private_ordinary_heap(
+        native.db, db_schema, stage_table
+    ) and await native._is_location_primary_key_validated(db_schema, stage_table)
+
+
+def ordered_tid_geo_update_sql(db_schema: str, stage_table: str, changes_table: str) -> str:
+    """Update changed stage rows by locked ctid while keeping location_key as logical guard."""
+    scoring._validate_identifier(db_schema, "schema")
+    scoring._validate_identifier(stage_table, "stage_table")
+    scoring._validate_identifier(changes_table, "changes_table")
+    return f"""
+    UPDATE ONLY {db_schema}.{stage_table} AS target
+       SET geo_evidence_source_id = projection.geo_evidence_source_id,
+           geo_identity_coherent = projection.geo_identity_coherent,
+           geo_point_coherent = projection.geo_point_coherent,
+           geo_assurance_version = {geo_projection.GEO_ASSURANCE_VERSION}
+      FROM pg_temp.{changes_table} AS projection
+     WHERE target.ctid = projection.stage_ctid
+       AND target.location_key = projection.location_key;
+    """
+
+
+def _row_mapping(row: Any) -> Any:
+    """Return a dict-like mapping for either a SQLAlchemy Row or a plain dict."""
+    if row is None:
+        return {}
+    return row._mapping if hasattr(row, "_mapping") else row
+
+
+async def apply_ordered_tid_geo_update(
+    native: Any,
+    db_schema: str,
+    stage_table: str,
+    changes_table: str,
+) -> int:
+    """Apply ordered stage_ctid updates via Tid Scan and fail closed on any cardinality drift."""
+    scoring._validate_identifier(db_schema, "schema")
+    scoring._validate_identifier(stage_table, "stage_table")
+    scoring._validate_identifier(changes_table, "changes_table")
+    change_counts_by_field = _row_mapping(
+        await native.preparation_admission.read_first(
+            native.db,
+            f"SELECT COUNT(*)::bigint AS total_rows, COUNT(DISTINCT stage_ctid)::bigint AS distinct_ctids "
+            f"FROM pg_temp.{changes_table};",
+        )
+    )
+    expected_rows = int(change_counts_by_field.get("total_rows") or 0)
+    distinct_ctids = int(change_counts_by_field.get("distinct_ctids") or 0)
+    if distinct_ctids != expected_rows:
+        raise RuntimeError(
+            f"Geo assurance ordered TID changes contain duplicate stage_ctid rows: "
+            f"total={expected_rows} distinct={distinct_ctids}"
+        )
+    if expected_rows == 0:
+        return 0
+    await native.db.status(f"ANALYZE pg_temp.{changes_table};")
+    setting_names = [setting_name for setting_name, _setting_value in _TID_UPDATE_SETTINGS]
+    async with preserve_transaction_sql_settings(native.db, setting_names, native._sql_literal):
+        for setting_name, setting_value in _TID_UPDATE_SETTINGS:
+            await native.db.status(f"SET LOCAL {setting_name} = {native._sql_literal(setting_value)};")
+        updated_rowcount_raw = await native.db.status(ordered_tid_geo_update_sql(db_schema, stage_table, changes_table))
+    updated_rows = native._coerce_rowcount(updated_rowcount_raw)
+    if updated_rows is None or updated_rows < 0 or updated_rows != expected_rows:
+        raise RuntimeError(
+            "Geo assurance ordered TID update count mismatch: "
+            f"expected={expected_rows} updated={updated_rowcount_raw!r}"
+        )
+    return int(updated_rows)
+
+
+def _is_default_geo_validator(native: Any) -> bool:
+    """Allow single-scan combined validation only when the standard validator is unpatched."""
+    validator = getattr(native, "_validate_geo_assurance_projection", None)
+    return (
+        getattr(validator, "__module__", None) == "process.entity_address_unified"
+        and getattr(validator, "__name__", None) == "_validate_geo_assurance_projection"
+    )
+
+
+async def _count_and_validate_geo_stage(native: Any, db_schema: str, projected_table: str) -> tuple[int, int]:
+    """Combine total-row count and completeness check into one scan on real PostgreSQL."""
+    if _has_real_pg_database(native.db) and _is_default_geo_validator(native):
+        valid_source_ids = ", ".join(str(source_id) for source_id in geo_projection.GEO_EVIDENCE_SOURCE_IDS)
+        stage_counts_by_field = _row_mapping(
+            await native.preparation_admission.read_first(
+                native.db,
+                f"""
+                SELECT COUNT(*)::bigint AS total_rows,
+                       COUNT(*) FILTER (
+                           WHERE geo_assurance_version IS DISTINCT FROM {geo_projection.GEO_ASSURANCE_VERSION}
+                              OR geo_evidence_source_id IS NULL
+                              OR geo_evidence_source_id NOT IN ({valid_source_ids})
+                              OR geo_identity_coherent IS NULL
+                              OR geo_point_coherent IS NULL
+                       )::bigint AS invalid_rows
+                  FROM {db_schema}.{projected_table};
+                """,
+            )
+        )
+        projected_rows = int(stage_counts_by_field.get("total_rows") or 0)
+        invalid_rows = int(stage_counts_by_field.get("invalid_rows") or 0)
+        if invalid_rows:
+            raise RuntimeError(f"{invalid_rows} staged rows have incomplete geo assurance")
+        return projected_rows, invalid_rows
+    projected_rows = int(
+        await native.preparation_admission.read_scalar(
+            native.db, f"SELECT COUNT(*) FROM {db_schema}.{projected_table};"
+        )
+        or 0
+    )
+    invalid_rows = await native._validate_geo_assurance_projection(db_schema, projected_table)
+    return projected_rows, invalid_rows
+
+
+def resolve_geo_projection_bindings(native: Any, db_schema: str, dependency_bindings, *, record_candidate: bool):
+    """Resolve and validate geo projection dependency bindings before entering the projection transaction."""
+    named_bindings = native.prepared_doctors._named_prepared_geo_bindings(db_schema, dependency_bindings)
+    if named_bindings is not None and record_candidate and native.candidate_preparation.current() is not None:
+        raise RuntimeError("entity_address_named_geo_global_state_unsupported")
+    resolved = (
+        named_bindings
+        if named_bindings is not None
+        else (
+            geo_projection.validate_projection_dependency_bindings(db_schema, dependency_bindings)
+            if dependency_bindings is not None
+            else None
+        )
+    )
+    return named_bindings, resolved, ({} if resolved is None else {"dependency_bindings": resolved})
+
+
+async def record_geo_projection_receipt(
+    native: Any,
+    request: GeoProjectionRequest,
+    projection_outcome: tuple[int, int, int, str, bool],
+    *,
+    record_candidate: bool,
+    context: dict | None,
+    applied_settings: set[str] | None = None,
+) -> int:
+    """Swap rewritten stage if needed, write candidate geo receipt, and enforce durable commit."""
+    changed_rows, projected_rows, _invalid_rows, projected_table, used_parallel = projection_outcome
+    if projected_table != request.stage_table:
+        if projected_rows != changed_rows:
+            raise RuntimeError("Geo assurance replacement row count changed")
+        await replace_stage(native.db, request.db_schema, request.stage_table, projected_table)
+    candidate_sql = native.prepared_doctors._geo_assurance_candidate_receipt_sql(
+        request.db_schema,
+        request.stage_table,
+        projected_rows,
+        request.binding_options,
+        record_candidate=record_candidate,
+    )
+    candidate_geo_version = await native.preparation_admission.read_scalar(native.db, candidate_sql)
+    if candidate_geo_version is None:
+        raise RuntimeError("geo assurance stage disappeared before receipt")
+    if used_parallel or record_candidate or bool((context or {}).get("partial_replacement_logged")):
+        await native.db.status("SET LOCAL synchronous_commit = on;")
+        if applied_settings is not None:
+            applied_settings.add("synchronous_commit")
+    return int(candidate_geo_version)
+
+
+def _preserved_bound_geo_setting_names(native: Any) -> list[str]:
+    names = [setting_name for setting_name, _setting_value in native._entity_address_sql_settings()]
+    for extra_name in ("lock_timeout", "statement_timeout", "synchronous_commit"):
+        if extra_name not in names:
+            names.append(extra_name)
+    return names
+
+
+@asynccontextmanager
+async def borrowed_geo_settings_scope(native: Any, *, has_outer_transaction: bool):
+    """Preserve applied caller SQL settings across a borrowed outer transaction during geo projection."""
+    applied_setting_names: set[str] = set()
+    if has_outer_transaction and _has_real_pg_database(native.db):
+        async with preserve_transaction_sql_settings(
+            native.db,
+            _preserved_bound_geo_setting_names(native),
+            native._sql_literal,
+            applied_setting_names=applied_setting_names,
+        ):
+            yield applied_setting_names
+        return
+    yield applied_setting_names
+
+
 async def execute_geo_projection_or_parallel(
     native: Any,
     request: GeoProjectionRequest,
@@ -712,18 +1011,18 @@ async def execute_geo_projection_or_parallel(
     )
     if parallel_result is not None:
         return (*parallel_result, True)
+    use_ordered_tid = request.use_ordered_tid or (
+        request.allow_tid_lock
+        and not request.is_rewrite
+        and await has_locked_tid_geo_update(native, request.db_schema, request.stage_table)
+    )
     changed_rows, projected_table = await native._apply_geo_assurance_projection(
         request.db_schema,
         request.stage_table,
         rewrite=request.is_rewrite,
         force=request.is_forced,
+        use_ordered_tid=use_ordered_tid,
         **request.binding_options,
     )
-    projected_rows = int(
-        await native.preparation_admission.read_scalar(
-            native.db, f"SELECT COUNT(*) FROM {request.db_schema}.{projected_table};"
-        )
-        or 0
-    )
-    invalid_rows = await native._validate_geo_assurance_projection(request.db_schema, projected_table)
+    projected_rows, invalid_rows = await _count_and_validate_geo_stage(native, request.db_schema, projected_table)
     return changed_rows, projected_rows, invalid_rows, projected_table, False

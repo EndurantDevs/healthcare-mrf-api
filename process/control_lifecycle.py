@@ -1500,6 +1500,14 @@ def _isolated_control_job_context(ctx: dict[str, Any], run_id: str) -> dict[str,
         "scoped_catalog_commit_unknown",
     ):
         job_context_map.pop(key, None)
+    if "_ordinary_scratch_ledger" in job_context_map or job_context_map.get("_active_import_date"):
+        from process import entity_address_scratch_cleanup as scratch_cleanup
+
+        scratch_cleanup.isolate_controlled_job_context(
+            job_context_map,
+            run_id=run_id,
+            import_date=str(isolated_context_map.get("import_date") or ""),
+        )
     if run_id:
         isolated_context_map["control_run_id"] = run_id
         job_context_map["control_run_id"] = run_id

@@ -20,6 +20,7 @@ from process import address_corroboration_parallel_io as parallel_io
 from process import entity_address_geo_rewrite as geo_rewrite
 from process import entity_address_post_stage_fast as post_stage_fast
 from process import entity_address_result_generation as result_generation
+from process import entity_address_scratch_cleanup as scratch_cleanup
 from process import provider_directory_generic_source_policy as source_policy
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
@@ -117,12 +118,24 @@ def create_replacement_stage_sql(
     *,
     replacement_stage_table: str,
     stage_table: str,
+    logged: bool = False,
 ) -> str:
     """Create a heap with the selected stage column layout before composing a replacement."""
+    table_kind = "TABLE" if logged else "UNLOGGED TABLE"
     return f"""
-    CREATE UNLOGGED TABLE {db_schema}.{replacement_stage_table}
+    CREATE {table_kind} {db_schema}.{replacement_stage_table}
     (LIKE {db_schema}.{stage_table} INCLUDING DEFAULTS);
     """
+
+
+def should_use_logged_replacement_stage(native: Any, context: dict) -> bool:
+    """Create a permanent partial replacement heap directly on ordinary publishable runs."""
+    return (
+        bool(context.get("publish_requested", True))
+        and native.candidate_preparation.current() is None
+        and native.preparation_admission._ADMISSION.get() is None
+        and native.preparation_admission.ordinary_preparation.current() is None
+    )
 
 
 def copy_unaffected_rows_by_location_sql(
@@ -701,7 +714,7 @@ async def _compose_replacement_parallel(
         )
         return compose_outcome
     except BaseException:
-        if has_started_writes:
+        if has_started_writes and scratch_cleanup.current_ledger() is None:
             await _discard_partial_replacement_heap(native, request.db_schema, request.replacement_stage_table)
         raise
 

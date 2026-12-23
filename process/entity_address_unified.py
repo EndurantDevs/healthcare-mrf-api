@@ -13,6 +13,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Iterable, Mapping
 
 from arq import create_pool
@@ -41,12 +42,14 @@ from process import entity_address_cutover_blockers as cutover_blockers
 from process import entity_address_geo_rewrite as geo_rewrite
 from process import entity_address_partial_projection as partial_projection
 from process import entity_address_post_stage_fast as post_stage_fast
+from process import entity_address_pre_cutover as pre_cutover
 from process import entity_address_preparation_admission as preparation_admission
 from process import entity_address_prepared_doctors as prepared_doctors
 from process import entity_address_publish_validation as publish_validation
 from process import entity_address_result_generation as result_generation
 from process import entity_address_rows_native as row_preparation
 from process import entity_address_rows_preparation as prepared_rows
+from process import entity_address_scratch_cleanup as scratch_cleanup
 from process import entity_address_source_sharding as source_sharding
 from process import provider_directory_named_edition as named_source_editions
 from process import provider_directory_profile as profile_artifact
@@ -68,6 +71,7 @@ from process.entity_address_cutover_contract import (
     apply_transaction_sql_settings,
     entity_address_tuned_transaction,
     postgres_sqlstate,
+    preserve_transaction_sql_settings,
     require_caller_owned_cutover_transaction,
     run_publish_validation_operations,
 )
@@ -107,6 +111,9 @@ from process.entity_address_replacement import (
     create_replacement_stage_sql as _create_provider_directory_replacement_stage_sql,
 )
 from process.entity_address_replacement import read_live_generation_token as _read_live_generation_token
+from process.entity_address_replacement import (
+    should_use_logged_replacement_stage as _should_use_logged_replacement_stage,
+)
 from process.entity_address_search_index_sql import partial_scope_index_sql
 from process.entity_address_serving_receipt import ordinary_address_receipt_callbacks
 from process.ext import address_alias_sql
@@ -117,6 +124,7 @@ from process.ext.address_format import (
     ADDRESS_FORMAT_VERSION,
 )
 from process.ext.utils import ensure_database, make_class, my_init_db, print_time_info
+from process.import_free_space import _require_free_space, free_space_floor, run_above_free_space_floor
 from process.live_progress import enqueue_live_progress, write_live_progress
 from process.live_progress import write_phase_progress as _emit_phase_progress
 from process.provider_directory_generic_source_artifacts import (
@@ -672,6 +680,8 @@ def _runtime_config_metrics(context: dict) -> dict:
         "final_summary_counts": bool(context.get("final_summary_counts", DEFAULT_FINAL_SUMMARY_COUNTS)),
         "raw_stage_kept": bool(context.get("raw_stage_kept")),
         "unlogged_stage": bool(context.get("unlogged_stage")),
+        "partial_replacement_logged": bool(context.get("partial_replacement_logged")),
+        "geo_assurance_compaction": context.get("geo_assurance_compaction"),
         "stage_persistence": context.get("stage_persistence"),
         "cutover_attempts": _int_context_metric(context, "cutover_attempts"),
         "published_elapsed_seconds": (
@@ -1339,7 +1349,11 @@ async def _run_stage_index_statements(
         if run_id and phase_context.get("finalizing_phase_progress")
         else None
     )
-    if index_concurrency <= 1 or len(statements) == 1:
+    has_bound_session = (
+        getattr(db, "_transaction_binding", lambda: None)() is not None
+        or getattr(db, "_reader_binding", lambda: None)() is not None
+    )
+    if has_bound_session or index_concurrency <= 1 or len(statements) == 1:
         for index_name, statement in statements:
             await _build_stage_index(
                 index_name,
@@ -1833,12 +1847,18 @@ async def _ensure_stage_primary_key(
     db_schema: str,
     *,
     context: dict | None = None,
+    synchronous_commit: bool = False,
 ) -> None:
     if not hasattr(stage_cls, "__table__"):
         return
     primary_key_columns = [column.name for column in stage_cls.__table__.primary_key.columns]
     if not primary_key_columns:
         return
+    execute = (
+        partial(preparation_admission.tuned_status, statement_settings=(("synchronous_commit", "on"),))
+        if synchronous_commit
+        else None
+    )
     await _run_sql_phase(
         _ensure_stage_primary_key_sql(
             db_schema,
@@ -1847,7 +1867,18 @@ async def _ensure_stage_primary_key(
         ),
         context=context,
         phase="entity-address-unified indexing support primary key",
+        **({"execute": execute} if execute is not None else {}),
     )
+
+
+async def _verify_logged_replacement_stage(db_schema: str, table_name: str, context: dict) -> None:
+    """Confirm a direct-logged partial replacement heap is permanent immediately after swap."""
+    persistence = await _stage_table_persistence(db_schema, table_name)
+    if persistence != "p":
+        raise RuntimeError(
+            f"Direct-logged replacement stage {db_schema}.{table_name} is not permanent: relpersistence={persistence!r}"
+        )
+    context["unlogged_stage"] = False
 
 
 async def _prepare_support_stage_tables(db_schema: str, import_date: str) -> dict[type, type]:
@@ -2173,6 +2204,27 @@ def _is_retryable_cutover_lock_error(error: BaseException) -> bool:
     return isinstance(error, _CutoverLockUnavailable) or postgres_sqlstate(error) == "55P03"
 
 
+async def _finish_cutover_after_swap(
+    db_schema: str,
+    patch_statements: list[tuple[str, str]],
+    context: dict,
+    callbacks: EntityAddressCutoverCallbacks | None,
+) -> None:
+    """Apply support patches, activate receipts, and flush WAL before cutover commit."""
+    native_mod = importlib.import_module(__name__)
+    await _apply_cutover_support_patches(native_mod, patch_statements, context)
+    await _activate_named_geo_candidate(native_mod, db_schema, context)
+    generation_authority = await result_generation.publish_cutover_entity_address_generation(
+        db, schema_name=db_schema, context=context
+    )
+    if generation_authority is not None:
+        context["result_generation"] = generation_authority.as_dict()
+    if callbacks is not None and callbacks.after_publish is not None:
+        await callbacks.after_publish()
+    await serving_recovery.after_address(db, db_schema, context)
+    await db.status("SET LOCAL synchronous_commit = on;")
+
+
 async def _run_entity_address_cutover(
     db_schema: str,
     swaps: list[_StageTableSwap],
@@ -2193,6 +2245,9 @@ async def _run_entity_address_cutover(
     )
     if require_caller_owned_transaction:
         require_caller_owned_cutover_transaction(db)
+    has_outer_transaction = (
+        callable(getattr(db, "_transaction_binding", None)) and db._transaction_binding() is not None
+    )
     async with serving_recovery.address_transaction(db, lock_timeout, _sql_literal, context):
         await lock_selected_publication_dependencies(db, db_schema)
         directory = importlib.import_module("process.provider_directory_fhir")
@@ -2220,17 +2275,13 @@ async def _run_entity_address_cutover(
         if callbacks is not None and callbacks.before_cutover is not None:
             await callbacks.before_cutover()
         await serving_recovery.before_address(db, db_schema, swaps, context)
+        scratch_cleanup.mark_cutover_committing(context)
         await adoption._publish_result_swaps(db_schema, swaps, context, serving_generation=serving_generation)
-        await _apply_cutover_support_patches(importlib.import_module(__name__), patch_statements, context)
-        await _activate_named_geo_candidate(importlib.import_module(__name__), db_schema, context)
-        generation_authority = await result_generation.publish_cutover_entity_address_generation(
-            db, schema_name=db_schema, context=context
-        )
-        if generation_authority is not None:
-            context["result_generation"] = generation_authority.as_dict()
-        if callbacks is not None and callbacks.after_publish is not None:
-            await callbacks.after_publish()
-        await serving_recovery.after_address(db, db_schema, context)
+        await _finish_cutover_after_swap(db_schema, patch_statements, context, callbacks)
+    scratch_cleanup.mark_cutover_committed(
+        context,
+        is_caller_owned_transaction=require_caller_owned_transaction or has_outer_transaction,
+    )
 
 
 def _entity_address_cutover_plan(*args, **kwargs):
@@ -5193,11 +5244,12 @@ def _materialize_geo_assurance_sql(
     evidence_ctes_sql = geo_projection.projection_evidence_ctes_sql(
         db_schema, stage_table, dependency_bindings=dependency_bindings
     )
-    order_sql = " ORDER BY stage_ctid" if order_by_ctid else ""
+    select_prefix = "SELECT DISTINCT ON (stage_ctid)" if order_by_ctid else "SELECT"
+    order_sql = " ORDER BY stage_ctid, geo_identity_coherent DESC, geo_point_coherent DESC" if order_by_ctid else ""
     return f"""
     CREATE TEMPORARY TABLE {GEO_ASSURANCE_CHANGES_TABLE} AS
     WITH {targets_cte_sql},{evidence_ctes_sql}
-    SELECT stage_ctid, location_key, geo_evidence_source_id, geo_identity_coherent, geo_point_coherent
+    {select_prefix} stage_ctid, location_key, geo_evidence_source_id, geo_identity_coherent, geo_point_coherent
       FROM (
             SELECT target.*, {evidence_source_id_sql} AS geo_evidence_source_id
               FROM projection_targets AS target
@@ -5241,24 +5293,45 @@ async def _can_rewrite_locked_geo_stage(db_schema, stage_table, context) -> bool
         return False
     schema = _validate_schema_name(db_schema)
     await db.status(f"LOCK TABLE {schema}.{stage_table} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+    if geo_rewrite._has_real_pg_database(db) and not await geo_rewrite._is_private_ordinary_heap(
+        db, schema, stage_table
+    ):
+        return False
     return await _stage_table_persistence(schema, stage_table) == "u" and await _is_location_primary_key_validated(
         schema, stage_table
     )
 
 
 async def _apply_geo_assurance_projection(
-    db_schema: str, stage_table: str, *, rewrite: bool, **options
+    db_schema: str,
+    stage_table: str,
+    *,
+    rewrite: bool,
+    use_ordered_tid: bool = False,
+    **options,
 ) -> tuple[int, str]:
     """Classify the stage in parallel and return the changed count and table to validate."""
 
     # The evidence CTEs have no statistics; one misread row count would pick a quadratic nested loop.
-    await db.status("SET LOCAL enable_nestloop = off;")
-    order_options = {"order_by_ctid": True} if rewrite else {}
-    await db.status(_materialize_geo_assurance_sql(db_schema, stage_table, **order_options, **options))
-    await db.status("SET LOCAL enable_nestloop TO DEFAULT;")
+    is_standalone = (
+        not (rewrite or use_ordered_tid)
+        or not geo_rewrite._has_real_pg_database(db)
+        or await geo_rewrite._is_private_ordinary_heap(db, db_schema, stage_table)
+    )
+    can_rewrite = rewrite and is_standalone
+    can_use_ordered_tid = use_ordered_tid and is_standalone
+    order_options = {"order_by_ctid": True} if (can_rewrite or can_use_ordered_tid) else {}
+    if geo_rewrite._has_real_pg_database(db):
+        async with preserve_transaction_sql_settings(db, ["enable_nestloop"], _sql_literal):
+            await db.status("SET LOCAL enable_nestloop = off;")
+            await db.status(_materialize_geo_assurance_sql(db_schema, stage_table, **order_options, **options))
+    else:
+        await db.status("SET LOCAL enable_nestloop = off;")
+        await db.status(_materialize_geo_assurance_sql(db_schema, stage_table, **order_options, **options))
+        await db.status("SET LOCAL enable_nestloop TO DEFAULT;")
     projected_table = stage_table
     changed_rows = None
-    if rewrite:
+    if can_rewrite:
         compact = _compact_stage_table_name(stage_table)
         changed_rows = await geo_rewrite.copy_if_complete(
             db, db_schema, stage_table, compact, GEO_ASSURANCE_CHANGES_TABLE
@@ -5266,7 +5339,20 @@ async def _apply_geo_assurance_projection(
         if changed_rows is not None:
             projected_table = compact
     if changed_rows is None:
-        changed_rows = _coerce_rowcount(await db.status(_apply_geo_assurance_changes_sql(db_schema, stage_table)))
+        native_mod = importlib.import_module(__name__)
+        can_use_tid = can_use_ordered_tid or (
+            can_rewrite and await geo_rewrite.is_rewrite_fallback_tid_eligible(native_mod, db_schema, stage_table)
+        )
+        if (
+            can_use_tid
+            and geo_rewrite._has_real_pg_database(db)
+            and await geo_rewrite._has_stage_ctid(db, GEO_ASSURANCE_CHANGES_TABLE)
+        ):
+            changed_rows = await geo_rewrite.apply_ordered_tid_geo_update(
+                native_mod, db_schema, stage_table, GEO_ASSURANCE_CHANGES_TABLE
+            )
+        else:
+            changed_rows = _coerce_rowcount(await db.status(_apply_geo_assurance_changes_sql(db_schema, stage_table)))
     await db.status(f"DROP TABLE pg_temp.{GEO_ASSURANCE_CHANGES_TABLE};")
     return int(changed_rows or 0), projected_table
 
@@ -5383,61 +5469,61 @@ async def _project_geo_assurance_transaction(
     context: dict | None = None,
 ) -> tuple[int, int, int, bool]:
     """Project and validate one source-stable stage; only its publisher records authority."""
-    named_bindings = prepared_doctors._named_prepared_geo_bindings(db_schema, dependency_bindings)
-    if named_bindings is not None and record_candidate and candidate_preparation.current() is not None:
-        raise RuntimeError("entity_address_named_geo_global_state_unsupported")
-    dependency_bindings = (
-        named_bindings
-        if named_bindings is not None
-        else (
-            geo_projection.validate_projection_dependency_bindings(db_schema, dependency_bindings)
-            if dependency_bindings is not None
-            else None
-        )
-    )
-    binding_options = {} if dependency_bindings is None else {"dependency_bindings": dependency_bindings}
     native_mod = importlib.import_module(__name__)
+    named_bindings, dependency_bindings, binding_options = geo_rewrite.resolve_geo_projection_bindings(
+        native_mod, db_schema, dependency_bindings, record_candidate=record_candidate
+    )
     can_parallel_geo = post_stage_fast._can_use_fast_post_stage(native_mod)
     geo_cleanup = geo_rewrite.ParallelGeoRewriteCleanup()
+    has_outer_transaction = (
+        callable(getattr(db, "_transaction_binding", None)) and db._transaction_binding() is not None
+    )
     try:
-        async with preparation_admission.native_transaction():
-            await _apply_entity_address_transaction_settings()
-            await prepared_doctors._lock_geo_projection_inputs(db_schema, dependency_bindings, named_bindings)
-            rewrite = (
-                record_candidate and not force and await _can_rewrite_locked_geo_stage(db_schema, stage_table, context)
-            )
-            req = geo_rewrite.GeoProjectionRequest(
-                db_schema, stage_table, rewrite, can_parallel_geo, True, binding_options, dependency_bindings
-            )
-            (
-                changed_rows,
-                projected_rows,
-                invalid_rows,
-                projected_table,
-                used_parallel,
-            ) = await geo_rewrite.execute_geo_projection_or_parallel(native_mod, req, geo_cleanup)
-            if projected_table != stage_table:
-                if projected_rows != changed_rows:
-                    raise RuntimeError("Geo assurance replacement row count changed")
-                await geo_rewrite.replace_stage(db, db_schema, stage_table, projected_table)
-            candidate_sql = prepared_doctors._geo_assurance_candidate_receipt_sql(
-                db_schema, stage_table, projected_rows, binding_options, record_candidate=record_candidate
-            )
-            candidate_geo_version = await preparation_admission.read_scalar(db, candidate_sql)
-            if candidate_geo_version is None:
-                raise RuntimeError("geo assurance stage disappeared before receipt")
-            if used_parallel:
-                await db.status("SET LOCAL synchronous_commit = on;")
+        async with geo_rewrite.borrowed_geo_settings_scope(
+            native_mod, has_outer_transaction=has_outer_transaction
+        ) as applied_geo_settings:
+            async with preparation_admission.native_transaction():
+                applied_settings = await _apply_entity_address_transaction_settings()
+                if applied_settings:
+                    applied_geo_settings.update(applied_settings)
+                await prepared_doctors._lock_geo_projection_inputs(db_schema, dependency_bindings, named_bindings)
+                rewrite = (
+                    not has_outer_transaction
+                    and record_candidate
+                    and not force
+                    and await _can_rewrite_locked_geo_stage(db_schema, stage_table, context)
+                )
+                req = geo_rewrite.GeoProjectionRequest(
+                    db_schema,
+                    stage_table,
+                    rewrite,
+                    can_parallel_geo,
+                    True,
+                    binding_options,
+                    dependency_bindings,
+                    allow_tid_lock=not has_outer_transaction,
+                )
+                projection_outcome = await geo_rewrite.execute_geo_projection_or_parallel(native_mod, req, geo_cleanup)
+                candidate_geo_version = await geo_rewrite.record_geo_projection_receipt(
+                    native_mod,
+                    req,
+                    projection_outcome,
+                    record_candidate=record_candidate,
+                    context=context,
+                    applied_settings=applied_geo_settings,
+                )
+                changed_rows, projected_rows, invalid_rows, projected_table, _used_parallel = projection_outcome
         geo_cleanup.is_committed = True
     finally:
         await geo_rewrite.cleanup_parallel_geo_rewrite(db, db_schema, geo_cleanup)
     _record_geo_projection_context(context, changed_rows=changed_rows, is_direct_logged=projected_table != stage_table)
-    return projected_rows, invalid_rows, int(candidate_geo_version), True
+    return projected_rows, invalid_rows, candidate_geo_version, True
 
 
-async def _apply_entity_address_transaction_settings() -> None:
-    await apply_transaction_sql_settings(db, _entity_address_sql_settings(), _sql_literal, logger)
+async def _apply_entity_address_transaction_settings() -> tuple[str, ...]:
+    applied_settings = await apply_transaction_sql_settings(db, _entity_address_sql_settings(), _sql_literal, logger)
     await preparation_admission.verify_sql_settings(db)
+    return applied_settings
 
 
 async def _drop_stage_secondary_indexes(stage_cls, db_schema: str) -> int:
@@ -5456,14 +5542,27 @@ async def _compact_geo_assurance_stage(
     stage_table: str,
     *,
     mostly_unchanged: bool = False,
+    allow_vacuum_full: bool = True,
+    require_logged: bool = False,
 ) -> str:
     persistence = await _stage_table_persistence(db_schema, stage_table)
     if persistence is None:
         raise RuntimeError(f"Geo assurance stage {db_schema}.{stage_table} does not exist")
     if persistence != "p":
+        if require_logged:
+            raise RuntimeError(
+                f"Direct-logged replacement stage {db_schema}.{stage_table} is unexpectedly unlogged "
+                f"(relpersistence={persistence!r})"
+            )
         await _ensure_promoted_stage_logged(db_schema, stage_table)
         return "set_logged"
-    if mostly_unchanged:
+    has_outer_transaction = (
+        callable(getattr(db, "_transaction_binding", None)) and db._transaction_binding() is not None
+    )
+    if has_outer_transaction:
+        await db.status(f"ANALYZE {db_schema}.{stage_table};")
+        return "analyze_in_transaction"
+    if mostly_unchanged or not allow_vacuum_full:
         await db.execute_ddl(f"VACUUM (ANALYZE) {db_schema}.{stage_table};")
         return "vacuum"
     await db.execute_ddl(f"VACUUM (FULL, ANALYZE) {db_schema}.{stage_table};")
@@ -10667,6 +10766,7 @@ def _inference_sql(
 
 
 @address_batches.scope
+@scratch_cleanup.build_scope
 async def process_entity_address_unified_data(ctx, task=None):
     """Materialize and optionally publish the unified entity-address dataset."""
     task = task or {}
@@ -10729,6 +10829,7 @@ async def process_entity_address_unified_data(ctx, task=None):
         from process.entity_address_native_publication import bind_controlled_address_attempt
 
         bind_controlled_address_attempt(ctx)
+        scratch_cleanup.bind_ordinary_attempt_import_date(importlib.import_module(__name__), ctx, task)
 
     await ensure_database(test_mode)
 
@@ -10742,6 +10843,8 @@ async def process_entity_address_unified_data(ctx, task=None):
             f"entity-address-unified {refresh_mode} refresh cannot be combined with "
             "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE."
         )
+    if should_reuse_stage:
+        scratch_cleanup.require_reusable_stage_target(importlib.import_module(__name__), db_schema, stage_table)
 
     if context["publish_requested"] and not context.get("cutover_dependency_preflight"):
         await preflight_publication_dependencies(db, db_schema, ctx)
@@ -12023,6 +12126,8 @@ async def process_entity_address_unified_data(ctx, task=None):
             await _ensure_entity_address_unified_live_columns(db_schema)
         replacement_stage_table = _provider_directory_replacement_stage_table_name(stage_table)
         context["partial_provider_directory_replacement_stage_table"] = replacement_stage_table
+        use_logged_replacement = _should_use_logged_replacement_stage(importlib.import_module(__name__), context)
+        context["partial_replacement_logged"] = use_logged_replacement
         await preparation_admission.create_stage_sql(
             db_schema,
             replacement_stage_table,
@@ -12030,6 +12135,7 @@ async def process_entity_address_unified_data(ctx, task=None):
                 db_schema,
                 replacement_stage_table=replacement_stage_table,
                 stage_table=stage_table,
+                logged=use_logged_replacement,
             ),
             context=context,
             run_id=run_id,
@@ -12133,7 +12239,11 @@ async def process_entity_address_unified_data(ctx, task=None):
         await preparation_admission.replace_compacted_stage(db_schema, stage_table, replacement_stage_table, context)
         context["stage_indexes_prepared"] = False
         context["partial_provider_directory_replacement_stage_indexes_invalidated"] = True
-        await _ensure_stage_primary_key(stage_cls, db_schema, context=context)
+        await _ensure_stage_primary_key(
+            stage_cls, db_schema, context=context, synchronous_commit=use_logged_replacement
+        )
+        if use_logged_replacement:
+            await _verify_logged_replacement_stage(db_schema, stage_table, context)
         await _run_sql_phase(
             f"ANALYZE {db_schema}.{stage_table};",
             context=context,
@@ -12229,21 +12339,21 @@ async def startup(ctx):
     ctx["context"]["support_stage_indexes_prepared"] = False
     await ensure_database(False)
 
-    override_import_id = os.getenv("HLTHPRT_IMPORT_ID_OVERRIDE")
-    ctx["import_date"] = _normalize_import_id(override_import_id)
+    scratch_cleanup.initialize_startup_import_date(importlib.import_module(__name__), ctx)
     logger.info(
         "EntityAddressUnified startup ready: import_date=%s (stage will be prepared in active DB during process_data)",
         ctx["import_date"],
     )
 
 
+@scratch_cleanup.publish_scope
 async def publish_entity_address_unified_generation(
     ctx, *, prepare_only: bool = False, dependency_bindings=None, _defer_serving_refresh: bool = False
 ):
     """Finalize, validate, and publish one entity-address-unified import."""
     if prepare_only and candidate_preparation.current() is None:
         raise RuntimeError("entity-address preparation requires internal desired inputs")
-    import_date = ctx.get("import_date")
+    import_date = scratch_cleanup.effective_import_date(ctx)
     context = ctx.get("context") or {}
     run_id = str(context.get("control_run_id") or ctx.get("control_run_id") or "").strip()
     from process import entity_address_native_publication as native_publication
@@ -12296,7 +12406,11 @@ async def publish_entity_address_unified_generation(
     affected_live_location_table = str(
         context.get("partial_provider_directory_affected_live_location_table") or ""
     ).strip()
-    coordinate_scope_table = str(context.get("partial_provider_directory_coordinate_scope_table") or "").strip()
+    coordinate_scope_table = (
+        str(context.get("partial_provider_directory_coordinate_scope_table") or "").strip()
+        if context.get("refresh_mode") == ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL
+        else ""
+    )
     partial_support_patch = bool(context.get("partial_support_patch_publish"))
     if protected_publication and (serving_only_refresh or partial_support_patch):
         raise RuntimeError("protected address publication requires a complete isolated seven-table generation")
@@ -12417,167 +12531,32 @@ async def publish_entity_address_unified_generation(
         and not is_partial_provider_directory_refresh
         and _should_defer_publish_validation()
     )
-    async with post_stage_fast.post_build_coordinate_scope(
-        importlib.import_module(__name__),
-        db_schema,
-        stage_cls.__tablename__,
+    finalization_plan = pre_cutover.PreCutoverFinalizationPlan(
+        db_schema=db_schema,
+        stage_cls=stage_cls,
+        support_stage_class_map=support_stage_class_map,
         coordinate_scope_table=coordinate_scope_table,
-    ) as post_build_exec:
-        if await _has_table(db_schema, "address_archive_v2"):
-            archive_coordinate_same_key_backfill_rows = await _run_sql_phase(
-                _backfill_archive_coordinates_sql(
-                    db_schema, stage_cls.__tablename__, coordinate_scope_table=coordinate_scope_table or None
-                ),
-                context=context,
-                run_id=run_id,
-                phase="entity-address-unified backfilling archive coordinates",
-                unit="rows",
-                done=0,
-                total=1,
-                pct=96,
-                message="backfilling missing coordinates from address archive",
-                emit_start=True,
-                emit_done=True,
-                execute=post_build_exec.archive_backfill,
-            )
-            context["archive_coordinate_same_key_backfill_rows"] = int(archive_coordinate_same_key_backfill_rows or 0)
-            inheritance_phase = "entity-address-unified inheriting exact legacy archive coordinates"
-            inheritance_started = time.monotonic()
-            inheritance_metrics = await _inherit_archive_coordinates(
-                db_schema,
-                stage_cls.__tablename__,
-                coordinate_scope_table=coordinate_scope_table or None,
-                execute=post_build_exec.inherit_archive,
-            )
-            _record_phase_timing(
-                context,
-                inheritance_phase,
-                time.monotonic() - inheritance_started,
-                inheritance_metrics["inherited_rows"],
-            )
-            context["archive_coordinate_inherited_rows"] = inheritance_metrics["inherited_rows"]
-            context["archive_coordinate_ambiguous_rows"] = inheritance_metrics["ambiguous_rows"]
-            context["archive_coordinate_backfill_rows"] = (
-                context["archive_coordinate_same_key_backfill_rows"] + context["archive_coordinate_inherited_rows"]
-            )
-            logger.info(
-                "EntityAddressUnified exact legacy coordinate inheritance: inherited=%d ambiguous=%d",
-                context["archive_coordinate_inherited_rows"],
-                context["archive_coordinate_ambiguous_rows"],
-            )
-        else:
-            context["archive_coordinate_backfill_rows"] = context["archive_coordinate_same_key_backfill_rows"] = 0
-            context["archive_coordinate_inherited_rows"] = context["archive_coordinate_ambiguous_rows"] = 0
-        same_provider_address_backfill_rows = await _run_sql_phase(
-            _backfill_same_provider_address_fields_sql(
-                db_schema, stage_cls.__tablename__, coordinate_scope_table=coordinate_scope_table or None
-            ),
-            context=context,
-            run_id=run_id,
-            phase="entity-address-unified backfilling same-provider address fields",
-            unit="rows",
-            done=0,
-            total=1,
-            pct=96,
-            message="backfilling missing contact and coordinates across same-provider addresses",
-            emit_start=True,
-            emit_done=True,
-            execute=post_build_exec.same_provider_backfill,
-        )
-        context["same_provider_address_backfill_rows"] = int(same_provider_address_backfill_rows or 0)
-        invalid_coordinate_clear_rows = await _run_sql_phase(
-            _clear_invalid_coordinates_sql(
-                db_schema, stage_cls.__tablename__, coordinate_scope_table=coordinate_scope_table or None
-            ),
-            context=context,
-            run_id=run_id,
-            phase="entity-address-unified clearing invalid coordinates",
-            unit="rows",
-            done=0,
-            total=1,
-            pct=97,
-            message="clearing invalid staged coordinates",
-            emit_start=True,
-            emit_done=True,
-            execute=post_build_exec.clear_invalid,
-        )
-        context["invalid_coordinate_clear_rows"] = int(invalid_coordinate_clear_rows or 0)
-    context["geo_assurance_stage_index_drop_attempts"] = await _drop_stage_secondary_indexes(stage_cls, db_schema)
-    context["stage_indexes_prepared"] = False
-    context["geo_assurance_projected_rows"] = await _materialize_geo_assurance(
-        db_schema,
-        stage_cls.__tablename__,
-        force=bool(context.get("stage_reused")),
+        geo_dependency_options_dict=geo_dependency_options_dict,
+        stage_rows=stage_rows,
         context=context,
         run_id=run_id,
-        stage_rows=stage_rows,
-        **geo_dependency_options_dict,
-        **({"record_candidate": False} if protected_publication or has_named_preparation else {}),
+        prepare_only=prepare_only,
+        protected_publication=protected_publication,
+        has_named_preparation=has_named_preparation,
+        defer_publish_validation=defer_publish_validation,
     )
-    await _emit_phase_progress(
-        run_id,
-        "entity-address-unified durability",
-        unit="operations",
-        done=0,
-        total=1,
-        message="making finalized geo assurance durable",
+    has_bound_session = (
+        getattr(db, "_transaction_binding", lambda: None)() is not None
+        or getattr(db, "_reader_binding", lambda: None)() is not None
     )
-    compaction_started = time.monotonic()
-    # Rewriting the whole heap pays off only when the projection replaced a large part of it.
-    if context.pop("geo_assurance_direct_logged", False):
-        await _ensure_promoted_stage_logged(db_schema, stage_cls.__tablename__)
-        context["geo_assurance_compaction"] = "direct_logged"
+    if has_bound_session:
+        if (floor := free_space_floor("entity-address-unified")) is not None:
+            await _require_free_space(*floor)
+        await pre_cutover.finalize_stage_before_cutover(importlib.import_module(__name__), finalization_plan)
     else:
-        context["geo_assurance_compaction"] = await _compact_geo_assurance_stage(
-            db_schema,
-            stage_cls.__tablename__,
-            mostly_unchanged=context.get("geo_assurance_changed_rows", stage_rows) * 10 < stage_rows,
-        )
-    _record_phase_timing(
-        context,
-        "entity-address-unified compacting geo assurance",
-        time.monotonic() - compaction_started,
-        stage_rows,
-    )
-    await _emit_phase_progress(
-        run_id,
-        "entity-address-unified durability",
-        unit="operations",
-        done=1,
-        total=1,
-        message=f"durability complete: {context['geo_assurance_compaction']}",
-    )
-    await _create_stage_indexes(stage_cls, db_schema, context=context)
-    context["stage_indexes_prepared"] = True
-    if coordinate_scope_table:
-        await preparation_admission.drop_stage(
-            db_schema,
-            coordinate_scope_table,
-            context=context,
-            run_id=run_id,
-            phase="entity-address-unified dropping Provider Directory post-build scope",
-            unit="tables",
-            done=1,
-            total=1,
-            pct=97,
-            message="dropping Provider Directory post-build scope",
-            emit_done=True,
-        )
-    context["publish_validation_deferred"] = defer_publish_validation
-    if defer_publish_validation or protected_publication:
-        context["publish_validation"] = {
-            "deferred": True,
-            "status": "pending",
-        }
-    else:
-        if prepare_only:
-            await candidate_preparation.freeze_ordinary_prepared_stages(db_schema, stage_cls, support_stage_class_map)
-        context["publish_validation"] = await _run_publish_validation(
-            db_schema,
-            stage_cls.__tablename__,
-            support_stage_class_map,
-            context,
-            run_id,
+        await run_above_free_space_floor(
+            "entity-address-unified",
+            lambda: pre_cutover.finalize_stage_before_cutover(importlib.import_module(__name__), finalization_plan),
         )
 
     if partial_support_patch and (not affected_group_table or not await _has_table(db_schema, affected_group_table)):
@@ -12595,10 +12574,12 @@ async def publish_entity_address_unified_generation(
         raise RuntimeError("entity-address-unified publication requires chunked V9 canonical verification")
     async with candidate_preparation.snapshot_publication_progress(context, run_id):
         if prepare_only:
+            scratch_cleanup.disarm_stage_and_support(context, "prepare_only_handoff")
             return await candidate_preparation.prepare_finalized_generation(
                 db_schema, stage_cls, support_stage_class_map, context=context
             )
         if protected_publication:
+            scratch_cleanup.disarm_stage_and_support(context, "protected_publication_handoff")
             return await native_publication.handoff_entity_address_generation(
                 ctx,
                 schema_name=db_schema,

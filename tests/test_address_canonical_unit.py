@@ -2828,20 +2828,24 @@ def test_entity_address_unified_provider_directory_replacement_can_copy_into_hea
 
 
 def test_provider_directory_replacement_stage_rebuilds_indexes_after_promote():
+    from process import entity_address_pre_cutover as pre_cutover
+
     source = inspect.getsource(entity_address_unified.process_data)
-    publish_source = inspect.getsource(entity_address_unified.publish_entity_address_unified_generation)
+    finalize_source = inspect.getsource(pre_cutover.finalize_stage_before_cutover)
+    compaction_source = inspect.getsource(pre_cutover.run_geo_compaction_phase)
     promote = "await preparation_admission.replace_compacted_stage("
     invalidate = 'context["stage_indexes_prepared"] = False'
-    rebuild = "await _create_stage_indexes(stage_cls, db_schema, context=context)"
+    rebuild = "await native._create_stage_indexes(stage_cls, db_schema, context=context)"
 
     promote_at = source.index(promote)
     invalidate_at = source.index(invalidate, promote_at)
-    projection_at = publish_source.index("await _materialize_geo_assurance(")
-    compact_at = publish_source.index("await _compact_geo_assurance_stage(")
-    rebuild_at = publish_source.index(rebuild)
+    projection_at = finalize_source.index("await native._materialize_geo_assurance(")
+    compact_at = finalize_source.index("await run_geo_compaction_phase(")
+    rebuild_at = finalize_source.index(rebuild)
 
     assert promote_at < invalidate_at
     assert projection_at < compact_at < rebuild_at
+    assert "await native._compact_geo_assurance_stage(" in compaction_source
     assert "partial_provider_directory_replacement_stage_indexes_invalidated" in source[promote_at:]
 
 
@@ -3988,26 +3992,37 @@ def test_entity_address_unified_clear_invalid_coordinates_sql_nulls_bad_pairs():
 
 
 def test_entity_address_unified_clears_invalid_coordinates_before_validation():
-    source = inspect.getsource(entity_address_unified.shutdown)
+    from process import entity_address_pre_cutover as pre_cutover
 
-    assert source.index("_clear_invalid_coordinates_sql") < source.index("_run_publish_validation")
+    finalize_source = inspect.getsource(pre_cutover.finalize_stage_before_cutover)
+    passes_source = inspect.getsource(pre_cutover.run_post_build_coordinate_passes)
+
+    assert finalize_source.index("run_post_build_coordinate_passes") < finalize_source.index("_run_publish_validation")
+    assert "_clear_invalid_coordinates_sql" in passes_source
     assert "_validate_publish_integrity" in inspect.getsource(entity_address_unified._run_publish_validation)
-    assert "invalid_coordinate_clear_rows" in source
+    assert "invalid_coordinate_clear_rows" in passes_source
 
 
 def test_provider_directory_partial_keeps_scope_for_all_post_build_mutations():
-    source = inspect.getsource(entity_address_unified.shutdown)
+    from process import entity_address_pre_cutover as pre_cutover
 
-    same_key_backfill = source.index("_backfill_archive_coordinates_sql")
-    inherited_backfill = source.index("_inherit_archive_coordinates(", same_key_backfill)
-    same_provider_backfill = source.index("_backfill_same_provider_address_fields_sql")
-    invalid_coordinate_clear = source.index("_clear_invalid_coordinates_sql")
-    scope_drop = source.index("dropping Provider Directory post-build scope")
-    validation = source.index("_run_publish_validation")
+    archive_source = inspect.getsource(pre_cutover._run_archive_coordinate_passes)
+    passes_source = inspect.getsource(pre_cutover.run_post_build_coordinate_passes)
+    finalize_source = inspect.getsource(pre_cutover.finalize_stage_before_cutover)
 
-    assert same_key_backfill < inherited_backfill < same_provider_backfill
-    assert same_provider_backfill < invalid_coordinate_clear < scope_drop < validation
-    assert source.count("coordinate_scope_table=coordinate_scope_table or None") == 4
+    same_key_backfill = archive_source.index("_backfill_archive_coordinates_sql")
+    inherited_backfill = archive_source.index("_inherit_archive_coordinates(", same_key_backfill)
+    archive_call = passes_source.index("_run_archive_coordinate_passes(")
+    same_provider_backfill = passes_source.index("_backfill_same_provider_address_fields_sql", archive_call)
+    invalid_coordinate_clear = passes_source.index("_clear_invalid_coordinates_sql", same_provider_backfill)
+    passes_call = finalize_source.index("run_post_build_coordinate_passes(")
+    scope_drop = finalize_source.index("dropping Provider Directory post-build scope", passes_call)
+    validation = finalize_source.index("_run_publish_validation", scope_drop)
+
+    assert same_key_backfill < inherited_backfill
+    assert archive_call < same_provider_backfill < invalid_coordinate_clear
+    assert passes_call < scope_drop < validation
+    assert (archive_source + passes_source).count("coordinate_scope_table=scope_table or None") == 4
 
 
 def test_entity_address_unified_keep_raw_stage_is_opt_in(monkeypatch):
