@@ -21,10 +21,12 @@ with open(os.environ["HLTHPRT_LOG_CFG"], encoding="utf-8") as log_config_file:
 import arq.cli
 import click
 import uvloop
+from arq.constants import in_progress_key_prefix
 from arq.logs import default_log_config
-from arq.utils import import_string
+from arq.utils import import_string, timestamp_ms
 from arq.worker import create_worker
 from asyncpg import connection
+from redis.exceptions import ResponseError, WatchError
 
 from api import init_api
 from api.request_lifecycle import RequestLifecycleSanic
@@ -175,11 +177,24 @@ def _create_single_job_worker(settings):
     async def start_jobs_once(job_ids):
         """Clamp burst accounting once this worker claims one real job."""
         selected_job_ids = list(job_ids)
+        pod_uid = _worker_pod_uid()
+        pool = getattr(worker, "pool", None)
+        can_use_pod_uid_claim = bool(
+            target_job_id and pod_uid and settings is not RegistryFHIRCatalogSync and pool is not None
+        )
         if target_job_id:
             selected_job_ids = [job_id for job_id in selected_job_ids if _job_id_text(job_id) == target_job_id]
             if not selected_job_ids:
+                if can_use_pod_uid_claim:
+                    assert pod_uid is not None
+                    await _run_targeted_pod_uid_claim(worker, target_job_id, pod_uid)
+                    return None
                 worker.max_burst_jobs = 0
                 return None
+        if can_use_pod_uid_claim:
+            assert target_job_id is not None and pod_uid is not None
+            await _run_targeted_pod_uid_claim(worker, target_job_id, pod_uid)
+            return None
         jobs_started_before = worker._jobs_started()
         await original_start_jobs(selected_job_ids)
         jobs_started_after = worker._jobs_started()
@@ -190,6 +205,57 @@ def _create_single_job_worker(settings):
 
     worker.start_jobs = start_jobs_once
     return worker
+
+
+async def _run_targeted_pod_uid_claim(worker, target_job_id: str, pod_uid: str) -> None:
+    claim_outcome = await _claim_targeted_job_with_pod_uid(worker, target_job_id, pod_uid)
+    if claim_outcome == "started":
+        worker.max_burst_jobs = worker._jobs_started()
+        return
+    if claim_outcome == "locked":
+        raise RuntimeError(f"targeted ARQ job {target_job_id} is already in progress")
+    worker.max_burst_jobs = 0
+
+
+async def _claim_targeted_job_with_pod_uid(worker, target_job_id: str, pod_uid: str) -> str:
+    """Atomically acquire one targeted ARQ lock directly with this pod's UID."""
+    await worker.sem.acquire()
+    if worker.job_counter >= worker.max_jobs:
+        worker.sem.release()
+        return "not_due"
+    worker.job_counter = worker.job_counter + 1
+    in_progress_key = in_progress_key_prefix + target_job_id
+    owner_bytes = f"k8s-pod-uid:{pod_uid}".encode()
+    has_started = False
+    try:
+        async with worker.pool.pipeline(transaction=True) as pipe:
+            await pipe.watch(in_progress_key)
+            ongoing_exists = await pipe.exists(in_progress_key)
+            score = await pipe.zscore(worker.queue_name, target_job_id)
+            if ongoing_exists:
+                return "locked"
+            if score is None or score > timestamp_ms():
+                return "not_due"
+            pipe.multi()
+            pipe.psetex(in_progress_key, int(worker.in_progress_timeout_s * 1000), owner_bytes)
+            try:
+                await pipe.execute()
+            except ResponseError, WatchError:
+                return "locked"
+        task = worker.loop.create_task(worker.run_job(target_job_id, int(score)))
+        task.add_done_callback(lambda _: worker._release_sem_dec_counter_on_complete())
+        worker.tasks[target_job_id] = task
+        has_started = True
+        return "started"
+    finally:
+        if not has_started:
+            worker.job_counter = worker.job_counter - 1
+            worker.sem.release()
+
+
+def _worker_pod_uid() -> str | None:
+    raw_pod_uid = os.environ.get("HLTHPRT_WORKER_POD_UID")
+    return raw_pod_uid.strip() if raw_pod_uid and raw_pod_uid.strip() else None
 
 
 def _worker_once_scan_limit(settings) -> int:

@@ -658,6 +658,21 @@ def _where_no_profile_handoff(stmt):
     )
 
 
+def _attach_attempt_ownership_fields(
+    progress_by_field: dict[str, Any],
+    *,
+    attempt_id: str | None,
+    attempt_started_at: str | None,
+) -> dict[str, Any]:
+    if attempt_id and attempt_started_at:
+        progress_by_field["attempt_id"] = attempt_id
+        progress_by_field["attempt_started_at"] = attempt_started_at
+        worker_pod_uid = os.getenv("HLTHPRT_WORKER_POD_UID", "").strip()
+        if worker_pod_uid:
+            progress_by_field["worker_pod_uid"] = worker_pod_uid
+    return progress_by_field
+
+
 def _control_run_heartbeat_update_values(
     target_function: str,
     live: dict[str, Any] | None,
@@ -687,10 +702,11 @@ def _control_run_heartbeat_update_values(
             "message": "running",
             "phase": fallback_phase,
         }
-    progress_by_field = dict(progress_by_field)
-    if attempt_id and attempt_started_at:
-        progress_by_field["attempt_id"] = attempt_id
-        progress_by_field["attempt_started_at"] = attempt_started_at
+    progress_by_field = _attach_attempt_ownership_fields(
+        dict(progress_by_field),
+        attempt_id=attempt_id,
+        attempt_started_at=attempt_started_at,
+    )
     return {
         "status": "running",
         "phase_detail": phase_detail,
@@ -942,6 +958,14 @@ async def _drain_committed_terminal_projection(awaitable: Any) -> None:
         current_task.uncancel()
 
 
+def _public_control_progress(progress_by_field: dict[str, Any]) -> dict[str, Any]:
+    return {
+        field_name: field_value
+        for field_name, field_value in progress_by_field.items()
+        if field_name != "worker_pod_uid"
+    }
+
+
 def _control_progress_by_field(
     run_id: str,
     *,
@@ -991,10 +1015,11 @@ def _control_progress_by_field(
             "pct": 0,
             "message": progress_message,
         }
-    if attempt_id and attempt_started_at:
-        progress_by_field["attempt_id"] = attempt_id
-        progress_by_field["attempt_started_at"] = attempt_started_at
-    return progress_by_field
+    return _attach_attempt_ownership_fields(
+        progress_by_field,
+        attempt_id=attempt_id,
+        attempt_started_at=attempt_started_at,
+    )
 
 
 @dataclass(frozen=True)
@@ -1201,7 +1226,7 @@ async def mark_control_run(
                 ),
             )
     live_update_by_field = {
-        **progress_by_field,
+        **_public_control_progress(progress_by_field),
         "run_id": run_id,
         "status": status,
         "phase": progress_by_field.get("phase") or phase_detail,
@@ -1218,7 +1243,7 @@ async def mark_control_run(
             "run_id": run_id,
             "status": status,
             "phase_detail": phase_detail,
-            "progress": progress_by_field,
+            "progress": _public_control_progress(progress_by_field),
             "metrics": metrics or {},
             "error": error,
             "snapshot_id": snapshot_id,

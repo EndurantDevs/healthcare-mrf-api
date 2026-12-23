@@ -31,6 +31,7 @@ from sqlalchemy import and_, cast, insert, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 
+from api import control_failed_worker_arq as failed_worker_arq
 from api import plan_pricing_build_admission as factor_admission
 from api import provider_directory_cms_registry_stop as cms_registry_stop
 from api.care_compare_serving import CMS_STAR_RATINGS_CONTROL_ADAPTER
@@ -1327,10 +1328,12 @@ def normalize_run(import_run: Any) -> dict[str, Any]:
             run_by_field["params"],
         )
     normalized_data = _overlay_live_progress(_serialize_run_timestamps(run_by_field))
-    return redact_frozen_public_values(
-        normalized_data,
-        private_frozen_values,
-        strip_evidence=has_private_frozen_evidence,
+    return failed_worker_arq.scrub_public_run(
+        redact_frozen_public_values(
+            normalized_data,
+            private_frozen_values,
+            strip_evidence=has_private_frozen_evidence,
+        )
     )
 
 
@@ -1638,11 +1641,19 @@ async def get_import_run(run_id: str) -> dict[str, Any] | None:
 
     if not (durable_run := await _read_control_run(run_id)):
         return None
+    raw_durable_progress = (
+        durable_run.get("progress") if isinstance(durable_run, dict) else getattr(durable_run, "progress", None)
+    )
+    durable_progress_by_field = dict(raw_durable_progress) if isinstance(raw_durable_progress, dict) else {}
+    failed_worker_arq.record_observed_pod_uid(run_id, durable_progress_by_field)
     public_run = normalize_run(durable_run)
     if (reconciled := await settle_pending_pricing_run(public_run)) is not None:
         return reconciled
     if public_run.get("importer") not in STALE_WORKER_RECONCILIATION_IMPORTERS and public_run.get("importer") != "nucc":
-        public_run = await _sync_terminal_worker_failure(public_run)
+        sync_candidate_by_field = {**public_run, "progress": durable_progress_by_field}
+        synced_run = await _sync_terminal_worker_failure(sync_candidate_by_field)
+        if synced_run is not sync_candidate_by_field:
+            public_run = synced_run
     blank_metrics_by_name = await _allowed_amount_blank_terminal_metrics(durable_run, public_run)
     if blank_metrics_by_name is not None:
         blank_metrics_by_name = {
@@ -1717,18 +1728,23 @@ async def _allowed_amount_blank_terminal_metrics(
 
 async def _sync_terminal_worker_failure(run: dict[str, Any]) -> dict[str, Any]:
     """Persist a failed worker only while its observed run still owns the attempt."""
-    if run.get("status") not in {"starting", "running", "finalizing"}:
+    if run.get("status") == "failed":
+        await failed_worker_arq.recover_failed_worker_arq_state(
+            run,
+            now_utc=utc_now(),
+            is_cms_run=lambda candidate: cms_registry_stop.failure_attempt(candidate) is not None,
+            fetch_worker_status=_active_worker_state,
+            select_failed_entry=_failed_worker_state_item,
+            cleanup_fn=_cleanup_failed_worker_arq_state,
+        )
+        return run
+    if not failed_worker_arq.is_reconcilable_worker_run_status(run):
         return run
     try:
         cms_attempt = cms_registry_stop.failure_attempt(run)
     except ValueError, KeyError, TypeError:
         return run
-    if (
-        run.get("importer") == "places-zcta"
-        and run.get("status") == "finalizing"
-        and isinstance(run.get("metrics"), dict)
-        and run["metrics"].get("places_handoff") is not None
-    ):
+    if _is_terminal_worker_failure_skipped(run):
         return run
     if str(run.get("importer") or "") == "ptg" and await is_ptg_wave_owned_run(db, str(run.get("run_id") or "")):
         return run
@@ -1736,11 +1752,40 @@ async def _sync_terminal_worker_failure(run: dict[str, Any]) -> dict[str, Any]:
     failed_item = _failed_worker_state_item(worker_status)
     if failed_item is None:
         return run
+    if not await failed_worker_arq.is_failed_worker_attempt_owned(
+        run,
+        failed_item=failed_item,
+        deps=_failed_worker_arq_deps(),
+    ):
+        return run
+    return await _persist_terminal_worker_failure(run, worker_status, failed_item, cms_attempt)
 
+
+def _is_terminal_worker_failure_skipped(run: dict[str, Any]) -> bool:
+    return (
+        run.get("importer") == "places-zcta"
+        and run.get("status") == "finalizing"
+        and isinstance(run.get("metrics"), dict)
+        and run["metrics"].get("places_handoff") is not None
+    )
+
+
+async def _persist_terminal_worker_failure(
+    run: dict[str, Any],
+    worker_status: dict[str, Any],
+    failed_item: dict[str, Any],
+    cms_attempt: Any,
+) -> dict[str, Any]:
     now = utc_now()
-    progress_dict = _worker_failure_progress(cms_attempt)
-    metrics_map = dict(run.get("metrics") or {})
-    metrics_map["terminal_worker_state"] = worker_status
+    raw_progress = run.get("progress")
+    preserved_pod_uid = (
+        str(raw_progress.get("worker_pod_uid") or "").strip() if isinstance(raw_progress, dict) else ""
+    ) or None
+    progress_dict = _worker_failure_progress(cms_attempt, worker_pod_uid=preserved_pod_uid)
+    metrics_map = {
+        **dict(run.get("metrics") or {}),
+        "terminal_worker_state": failed_worker_arq.scrub_public_worker_status(worker_status),
+    }
     error_dict = _worker_job_failure_error(failed_item)
     updated = await db.execute(
         _worker_failure_update_statement(run).values(
@@ -1755,8 +1800,9 @@ async def _sync_terminal_worker_failure(run: dict[str, Any]) -> dict[str, Any]:
     )
     if updated.rowcount != 1:
         latest = await _read_control_run(run["run_id"])
-        return normalize_run(latest) if latest is not None else run
-    return {
+        failed_worker_arq.record_observed_run_pod_uid(run["run_id"], latest)
+        return normalize_run(latest) if latest is not None else failed_worker_arq.scrub_public_run(run)
+    terminal_run_by_field = {
         **run,
         "status": "failed",
         "phase_detail": "worker job failed",
@@ -1766,18 +1812,56 @@ async def _sync_terminal_worker_failure(run: dict[str, Any]) -> dict[str, Any]:
         "metrics": metrics_map,
         "error": error_dict,
     }
+    await _cleanup_failed_worker_arq_state(
+        terminal_run_by_field,
+        worker_status=worker_status,
+        failed_item=failed_item,
+        has_cms_attempt=cms_attempt is not None,
+    )
+    return failed_worker_arq.scrub_public_run(terminal_run_by_field)
 
 
-def _worker_failure_progress(cms_attempt):
-    """Retain original CMS ownership alongside generic failed-Job progress."""
-    progress_dict = {"unit": "run", "total": 1, "done": 1, "pct": 100, "message": "worker job failed"}
-    if cms_attempt is not None:
-        progress_dict.update(attempt_id=cms_attempt.attempt_id, attempt_started_at=cms_attempt.attempt_started_at)
-    return progress_dict
+def _failed_worker_arq_deps() -> failed_worker_arq.FailedWorkerArqDeps:
+    return failed_worker_arq.FailedWorkerArqDeps(
+        resolve_identity=_arq_cleanup_identity,
+        resolve_canonical_identity=_reconciliation_arq_identity,
+        is_job_owned=_is_arq_job_owned_by_run,
+        resolve_worker_proof=lambda candidate, job_id, timeout_seconds: failed_worker_arq.resolve_failed_worker_proof(
+            candidate, job_id, timeout_seconds, build_worker_request=_active_worker_cancel_payload
+        ),
+        create_pool_fn=create_pool,
+        build_redis_settings_fn=build_redis_settings,
+        job_serializer=serialize_job,
+        job_deserializer=deserialize_job,
+    )
+
+
+async def _cleanup_failed_worker_arq_state(
+    terminal_run: dict[str, Any],
+    *,
+    worker_status: dict[str, Any],
+    failed_item: dict[str, Any],
+    has_cms_attempt: bool,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Remove stale ARQ keys for one durably failed worker run."""
+    timeout_kwargs = {"timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}
+    return await failed_worker_arq.cleanup_failed_worker_arq_state(
+        terminal_run,
+        worker_status=worker_status,
+        failed_item=failed_item,
+        has_cms_attempt=has_cms_attempt,
+        deps=_failed_worker_arq_deps(),
+        **timeout_kwargs,
+    )
+
+
+_worker_failure_progress = failed_worker_arq.worker_failure_progress
+_worker_job_failure_error = failed_worker_arq.worker_job_failure_error
 
 
 def _worker_failure_update_statement(run: dict[str, Any]):
-    """Fence a stale worker report from replacing newer protected attempt ownership."""
+    """Fence a stale worker report from replacing newer attempt ownership."""
     statement = _where_no_places_handoff(
         update(ImportRun).where(
             ImportRun.run_id == run["run_id"],
@@ -1785,24 +1869,26 @@ def _worker_failure_update_statement(run: dict[str, Any]):
             ImportRun.status == run["status"],
         )
     )
-    if run["importer"] == "places-zcta" or cms_registry_stop.failure_attempt(run) is not None:
-        progress = run.get("progress") if isinstance(run.get("progress"), dict) else {}
-        for key in ("attempt_id", "attempt_started_at"):
-            field = ImportRun.progress[key].as_string()
-            expected_attempt_value = progress.get(key)
-            statement = statement.where(
-                field == expected_attempt_value if expected_attempt_value is not None else field.is_(None)
-            )
+    raw_progress = run.get("progress")
+    progress_by_field = raw_progress if isinstance(raw_progress, dict) else {}
+    for key in ("attempt_id", "attempt_started_at", "worker_pod_uid"):
+        expected_attempt_value = progress_by_field.get(key)
+        if expected_attempt_value is not None:
+            statement = statement.where(ImportRun.progress[key].as_string() == str(expected_attempt_value))
+        else:
+            statement = statement.where(ImportRun.progress[key].as_string().is_(None))
     return statement
 
 
-async def _active_worker_state(run: dict[str, Any]) -> dict[str, Any]:
+async def _active_worker_state(run: dict[str, Any], *, timeout_seconds: float | None = None) -> dict[str, Any]:
     payload = _active_worker_cancel_payload(run)
     if not payload:
         return {"status": "unsupported", "items": []}
     try:
         from api.control_workers import worker_state
 
+        if timeout_seconds is not None:
+            return await asyncio.to_thread(worker_state, payload, timeout_seconds=timeout_seconds)
         return await asyncio.to_thread(worker_state, payload)
     except Exception as exc:
         return {"status": "error", "items": [], "message": str(exc)}
@@ -1813,32 +1899,9 @@ def _failed_worker_state_item(worker_status: dict[str, Any]) -> dict[str, Any] |
     if not isinstance(items, list):
         return None
     for item in items:
-        if isinstance(item, dict) and item.get("job_status") == "failed":
+        if isinstance(item, dict) and item.get("job_status") == "failed" and item.get("terminal_failed") is True:
             return item
     return None
-
-
-def _worker_job_failure_error(worker_item: dict[str, Any]) -> dict[str, Any]:
-    failure = worker_item.get("failure") if isinstance(worker_item.get("failure"), dict) else {}
-    job_name = str(worker_item.get("job_name") or "worker job")
-    reason = str(failure.get("reason") or worker_item.get("job_status") or "failed").strip()
-    message = f"Kubernetes worker job {job_name} failed"
-    if reason:
-        message = f"{message}: {reason}"
-
-    error_dict: dict[str, Any] = {
-        "code": "worker_job_failed",
-        "message": message,
-        "reason": reason or "failed",
-        "job_name": worker_item.get("job_name"),
-        "worker_class": worker_item.get("worker_class"),
-        "queue": worker_item.get("queue"),
-        "job_status": worker_item.get("job_status"),
-        "kubernetes_evidence": {"items": [worker_item]},
-    }
-    if "exitCode" in failure:
-        error_dict["exitCode"] = failure.get("exitCode")
-    return error_dict
 
 
 def _required_reconciliation_timestamp(value: Any, field_name: str) -> dt.datetime:
@@ -4200,7 +4263,8 @@ async def request_cancel(run_id: str) -> dict[str, Any] | None:
         if importer == "places-zcta":
             return await _request_protected_places_cancel(run_id)
 
-    current = await get_import_run(run_id)
+    with failed_worker_arq.capture_durable_pod_uids() as observed_pod_uids_by_run:
+        current = await get_import_run(run_id)
     if not current:
         return None
     from api.plan_pricing_projection_cancel import is_active_factor_run, request_factor_cancel
@@ -4219,7 +4283,7 @@ async def request_cancel(run_id: str) -> dict[str, Any] | None:
         return await request_catalog_stop(run_id, current)
     if _has_source_profile_handoff(current):
         return await _request_source_profile_cancel(run_id)
-    return await _request_worker_cancel(current)
+    return await _request_worker_cancel(current, pod_uid=observed_pod_uids_by_run.get(run_id))
 
 
 def _has_source_profile_handoff(run):
@@ -4278,7 +4342,7 @@ async def _mark_source_profile_cancel(session, current_by_field):
     )
 
 
-async def _request_worker_cancel(current: dict[str, Any], *, cancel_signal=None, publish=True) -> dict[str, Any] | None:
+async def _request_worker_cancel(current: dict[str, Any], *, cancel_signal=None, publish=True, pod_uid=None):
     """Apply the ordinary worker cancellation path to the selected run."""
     run_id = current["run_id"]
     if str(current.get("importer") or "") == "ptg":
@@ -4286,7 +4350,7 @@ async def _request_worker_cancel(current: dict[str, Any], *, cancel_signal=None,
     if current.get("status") in TERMINAL_STATUSES:
         return current
     run_metrics_by_name = dict(current["metrics"]) if isinstance(current.get("metrics"), dict) else {}
-    current_progress = current.get("progress") if isinstance(current.get("progress"), dict) else {}
+    current_progress = failed_worker_arq.progress_with_preserved_pod_uid(current.get("progress"), pod_uid)
     is_queued_code_sets = is_queued_code_sets_cancel(current)
     is_queued_arq = _is_queued_arq_cancel(current, run_metrics_by_name) or (
         is_queued_code_sets and run_metrics_by_name.get("enqueue_adapter") == "arq_single_job"
@@ -4526,17 +4590,9 @@ async def _persist_cancel_request(
                 return await _request_source_profile_cancel(run_id)
         return updated
     if updated and publish:
-        _write_run_live_progress(
-            {**updated, "progress": cancel_progress_by_name},
-            publish_event=False,
-        )
-        enqueue_status_event(
-            {
-                **updated,
-                "progress": cancel_progress_by_name,
-                "metrics": run_metrics_by_name,
-            }
-        )
+        public_cancel_progress = failed_worker_arq.scrub_public_progress(cancel_progress_by_name)
+        _write_run_live_progress({**updated, "progress": public_cancel_progress}, publish_event=False)
+        enqueue_status_event({**updated, "progress": public_cancel_progress, "metrics": run_metrics_by_name})
     return updated
 
 
@@ -4767,13 +4823,14 @@ async def _remove_queued_job(run: dict[str, Any]) -> dict[str, Any]:
     except ValueError as exc:
         return {"redis": False, "removed": False, "identity_unavailable": True, "reason": str(exc)}
     job_key = f"arq:job:{job_id}"
+    redis_pool: Any = None
     try:
-        redis = await create_pool(
+        redis_pool = await create_pool(
             build_redis_settings(),
             job_serializer=serialize_job,
             job_deserializer=deserialize_job,
         )
-        async with redis.pipeline(transaction=True) as pipe:
+        async with redis_pool.pipeline(transaction=True) as pipe:
             await pipe.watch(job_key)
             raw_job_bytes = await pipe.get(job_key)
             if raw_job_bytes is None:
@@ -4792,12 +4849,7 @@ async def _remove_queued_job(run: dict[str, Any]) -> dict[str, Any]:
                 )
             pipe.multi()
             pipe.zrem(queue, job_id)
-            pipe.delete(
-                job_key,
-                f"arq:retry:{job_id}",
-                f"arq:in-progress:{job_id}",
-                f"arq:result:{job_id}",
-            )
+            pipe.delete(job_key, f"arq:retry:{job_id}", f"arq:in-progress:{job_id}", f"arq:result:{job_id}")
             transaction_results = await pipe.execute()
         return _arq_cleanup_outcome(queue, job_id, transaction_results)
     except WatchError:
@@ -4818,6 +4870,8 @@ async def _remove_queued_job(run: dict[str, Any]) -> dict[str, Any]:
             "queue": queue,
             "job_id": job_id,
         }
+    finally:
+        await failed_worker_arq.close_redis_pool(redis_pool)
 
 
 async def _reconcile_cancel_queue_residue(

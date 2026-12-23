@@ -209,6 +209,21 @@ def runtime(monkeypatch, configured_publication):
             selector = parse_qs(urlsplit(path).query)["labelSelector"][0]
             if "healthporta.com/role=start" in selector:
                 return {"items": [{"status": {"phase": "Succeeded"}}] if "/pods?" in path else [original]}
+            if "/pods?" in path:
+                return {
+                    "items": [
+                        {
+                            "status": {
+                                "phase": (
+                                    "Failed"
+                                    if (job.get("status") or {}).get("failed")
+                                    else ("Succeeded" if (job.get("status") or {}).get("succeeded") else "Running")
+                                )
+                            }
+                        }
+                        for job in jobs
+                    ]
+                }
             return {"items": jobs}
         if method == "POST":
             jobs.append({**deepcopy(body), "status": {"active": 1}})

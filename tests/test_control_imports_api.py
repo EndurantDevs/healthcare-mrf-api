@@ -3995,7 +3995,7 @@ async def test_sync_terminal_worker_failure_reads_back_a_lost_race(monkeypatch):
     monkeypatch.setattr(control_imports, "db", database)
     failed_state_by_field = {
         "status": "failed",
-        "items": [{"job_status": "failed", "failure": {"reason": "Error", "exitCode": 1}}],
+        "items": [{"job_status": "failed", "terminal_failed": True, "failure": {"reason": "Error", "exitCode": 1}}],
     }
     monkeypatch.setattr(control_imports, "_active_worker_state", AsyncMock(return_value=failed_state_by_field))
 
@@ -4007,6 +4007,7 @@ async def test_sync_terminal_worker_failure_reads_back_a_lost_race(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sync_terminal_worker_failure_persists_oom_evidence(monkeypatch):
+    """Persist OOMKilled evidence and invoke post-commit ARQ cleanup once."""
     source_run = _running_ptg_cancel_run(
         "run_ptg_oom",
         pct=80,
@@ -4022,6 +4023,7 @@ async def test_sync_terminal_worker_failure_persists_oom_evidence(monkeypatch):
                 "worker_class": "process.PTGNormal",
                 "job_name": "hpw-mrf-process-ptgnormal-start-9d32f9a072",
                 "job_status": "failed",
+                "terminal_failed": True,
                 "failure": {
                     "pod_name": "hpw-mrf-process-ptgnormal-start-9d32f9a072-72nnt",
                     "container": "worker",
@@ -4038,16 +4040,10 @@ async def test_sync_terminal_worker_failure_persists_oom_evidence(monkeypatch):
 
     database_recorder = _CancelDbUpdateRecorder()
     monkeypatch.setattr(control_imports, "db", database_recorder)
-    monkeypatch.setattr(
-        control_imports,
-        "_active_worker_state",
-        fake_active_worker_state,
-    )
-    monkeypatch.setattr(
-        control_imports,
-        "is_ptg_wave_owned_run",
-        AsyncMock(return_value=False),
-    )
+    monkeypatch.setattr(control_imports, "_active_worker_state", fake_active_worker_state)
+    monkeypatch.setattr(control_imports, "is_ptg_wave_owned_run", AsyncMock(return_value=False))
+    cleanup_mock = AsyncMock(return_value={"redis": True, "removed": True, "deleted_keys": 3})
+    monkeypatch.setattr(control_imports, "_cleanup_failed_worker_arq_state", cleanup_mock)
 
     synced_run = await control_imports._sync_terminal_worker_failure(source_run)
 
@@ -4058,6 +4054,9 @@ async def test_sync_terminal_worker_failure_persists_oom_evidence(monkeypatch):
     assert synced_run["error"]["reason"] == "OOMKilled"
     assert synced_run["error"]["exitCode"] == 137
     assert database_recorder.update_parameters[-1]["status"] == "failed"
+    cleanup_mock.assert_awaited_once_with(
+        synced_run, worker_status=terminal_state_map, failed_item=terminal_state_map["items"][0], has_cms_attempt=False
+    )
 
 
 @pytest.mark.asyncio
