@@ -61,7 +61,13 @@ def _install_mrf_shutdown_finalizer_mocks(monkeypatch, operations, mark_run, cre
         "status",
         AsyncMock(side_effect=lambda statement, **_kwargs: operations.append(("sql", statement))),
     )
+    monkeypatch.setattr(
+        process_initial.db,
+        "execute_ddl",
+        AsyncMock(side_effect=lambda statement: operations.append(("ddl", statement))),
+    )
     monkeypatch.setattr(process_initial.db, "scalar", AsyncMock(return_value=1))
+    monkeypatch.setattr(process_initial.db, "first", AsyncMock(return_value=(10, 10)))
     monkeypatch.setattr(process_initial.db, "transaction", _mrf_shutdown_transaction)
     monkeypatch.setattr(process_initial.db, "insert", lambda _table: _ImportHistoryUpsert())
     monkeypatch.setattr(process_initial, "publish_network_identities", AsyncMock(return_value={"networks": 0}))
@@ -88,6 +94,22 @@ def _install_mrf_shutdown_finalizer_mocks(monkeypatch, operations, mark_run, cre
         "_plan_summary_dependencies_ready",
         AsyncMock(return_value=(False, ["mrf.plan_attributes"])),
     )
+
+
+def _assert_mrf_staging_vacuum(operations):
+    """Require all four staging vacuums strictly after index creation and before enrollment."""
+    ddl_operations = [operation for operation in operations if operation[0] == "ddl"]
+    assert ddl_operations == [
+        ("ddl", "VACUUM (ANALYZE, TRUNCATE OFF) mrf.plan_npi_raw_20260829;"),
+        ("ddl", "VACUUM (ANALYZE, TRUNCATE OFF) mrf.plan_networktier_20260829;"),
+        ("ddl", "VACUUM (ANALYZE, TRUNCATE OFF) mrf.mrf_address_20260829;"),
+        ("ddl", "VACUUM (ANALYZE, TRUNCATE OFF) mrf.mrf_address_evidence_20260829;"),
+    ]
+    last_index = max(index for index, operation in enumerate(operations) if operation[0] == "indexes")
+    first_ddl = min(index for index, operation in enumerate(operations) if operation[0] == "ddl")
+    last_ddl = max(index for index, operation in enumerate(operations) if operation[0] == "ddl")
+    assert last_index < first_ddl
+    assert last_ddl < operations.index(("native_enrollment",))
 
 
 def _assert_mrf_native_enrollment(operations, import_date):
@@ -421,6 +443,7 @@ async def test_mrf_shutdown_defers_serving_indexes_and_reports_phase_timings(mon
         ("indexes", "mrf_address_20260829", None),
         ("indexes", "mrf_address_evidence_20260829", None),
     ]
+    _assert_mrf_staging_vacuum(operations)
     terminal_metrics = mark_run.await_args.kwargs["metrics"]
     assert terminal_metrics["plans_count"] == 1
     assert terminal_metrics["summary_rows"] == 0
@@ -461,6 +484,45 @@ async def test_mrf_shutdown_does_not_publish_when_fast_path_index_build_fails(mo
 
     assert not any(operation[0] == "sql" and "ALTER TABLE" in operation[1] for operation in operations)
     process_initial.prepare_local_native_input_publication.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mrf_shutdown_does_not_publish_when_staging_vacuum_fails(monkeypatch):
+    """A staging VACUUM failure must stop publication before enrollment or swap."""
+    operations = []
+    mark_run = AsyncMock()
+    _install_mrf_shutdown_finalizer_mocks(
+        monkeypatch,
+        operations,
+        mark_run,
+        AsyncMock(),
+    )
+    vacuum_statements = []
+
+    async def fail_third_vacuum(statement):
+        operations.append(("ddl", statement))
+        vacuum_statements.append(statement)
+        if len(vacuum_statements) == 3:
+            raise RuntimeError("vacuum failed")
+
+    monkeypatch.setattr(process_initial.db, "execute_ddl", AsyncMock(side_effect=fail_third_vacuum))
+    context_by_field = {
+        "import_date": "20260829",
+        "control_run_id": "mrf-vacuum-failure-contract",
+        "run": 1,
+        "test_mode": True,
+    }
+
+    with pytest.raises(RuntimeError, match="vacuum failed"):
+        await process_initial.shutdown(
+            {"context": context_by_field},
+            {"context": context_by_field},
+        )
+
+    assert len(vacuum_statements) == 3
+    assert not any(operation[0] == "sql" and "ALTER TABLE" in operation[1] for operation in operations)
+    process_initial.prepare_local_native_input_publication.assert_not_awaited()
+    assert all(call.kwargs.get("status") != "succeeded" for call in mark_run.await_args_list)
 
 
 class _StaleRunRedis:
