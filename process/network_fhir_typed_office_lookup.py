@@ -149,21 +149,38 @@ async def create_office_lookup_tables(connection, office_name):
     )
 
 
-async def _requested_keys(connection, offices, requested):
+def _parse_insert_count(command_status: str) -> int:
+    """Extract the inserted row count from a PostgreSQL INSERT command tag."""
+    parts = command_status.split()
+    require(len(parts) == 3 and parts[0] == "INSERT" and parts[2].isdigit(), "office_lookup_counts")
+    return int(parts[2])
+
+
+async def _requested_keys(connection, offices, requested, *, defer_primary_key: bool = False) -> int:
     if not offices:
-        return
-    arms = " UNION ALL ".join(
-        f"SELECT provider_id,address_key FROM {relation} WHERE (provider_id,location_id)>($1::text,$2::uuid)"
-        for relation in offices
-    )
+        return 0
+    arms = " UNION ALL ".join(f"SELECT provider_id,address_key FROM {relation}" for relation in offices)
     async with optional_build_settings_scope(connection):
-        await connection.execute(
-            f"INSERT INTO {requested}(provider_id,address_key) "
-            f"SELECT DISTINCT provider_id,address_key FROM ({arms}) combined_offices "
-            "ORDER BY provider_id,address_key ON CONFLICT DO NOTHING",
-            "",
-            UUID(int=0),
-        )
+        if defer_primary_key:
+            constraint_name = await connection.fetchval(
+                "SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = 'p'",
+                requested,
+            )
+            if constraint_name is not None:
+                await connection.execute(f"ALTER TABLE {requested} DROP CONSTRAINT {_identifier(constraint_name)}")
+            status = await connection.execute(
+                f"INSERT INTO {requested}(provider_id,address_key) "
+                f"SELECT provider_id,address_key FROM ({arms}) combined_offices "
+                "GROUP BY provider_id,address_key"
+            )
+            await connection.execute(f"ALTER TABLE {requested} ADD PRIMARY KEY(provider_id,address_key)")
+        else:
+            status = await connection.execute(
+                f"INSERT INTO {requested}(provider_id,address_key) "
+                f"SELECT provider_id,address_key FROM ({arms}) combined_offices "
+                "GROUP BY provider_id,address_key ORDER BY provider_id,address_key"
+            )
+    return _parse_insert_count(status)
 
 
 async def _address_matches(connection, address_source, requested, matches):
@@ -305,12 +322,20 @@ async def _relation_block_count(connection, relation):
 
 async def _scan_address_partition(connection, address_source, ranges, address_cols, verifier, requested, bounds):
     """Stream matched Tid Range chunks via an in-PostgreSQL Hash Join against the requested partition."""
-    join_sql = (
-        f"JOIN (SELECT provider_id,address_key FROM {requested} "
-        "WHERE (provider_id,address_key)>($1::text,$2::uuid) "
-        "AND (provider_id,address_key)<=($3::text,$4::uuid)) req "
-        "ON a.address_key=req.address_key AND a.npi=btrim(req.provider_id)::bigint AND a.entity_id=req.provider_id"
-    )
+    if bounds is None:
+        join_sql = (
+            f"JOIN {requested} req "
+            "ON a.address_key=req.address_key AND a.npi=btrim(req.provider_id)::bigint AND a.entity_id=req.provider_id"
+        )
+        arguments = ()
+    else:
+        join_sql = (
+            f"JOIN (SELECT provider_id,address_key FROM {requested} "
+            "WHERE (provider_id,address_key)>($1::text,$2::uuid) "
+            "AND (provider_id,address_key)<=($3::text,$4::uuid)) req "
+            "ON a.address_key=req.address_key AND a.npi=btrim(req.provider_id)::bigint AND a.entity_id=req.provider_id"
+        )
+        arguments = bounds
     async with optional_build_settings_scope(
         connection, extra_settings=(("enable_nestloop", "off"), ("hash_mem_multiplier", "4.0"))
     ):
@@ -330,7 +355,7 @@ async def _scan_address_partition(connection, address_source, ranges, address_co
             )
             verifier.reset_scan_chunk()
             await copy_from_query_to_consumer(
-                connection, scan_query, *bounds, consume=verifier.feed_address_scan_copy_bytes
+                connection, scan_query, *arguments, consume=verifier.feed_address_scan_copy_bytes
             )
             await drain_operation(asyncio.to_thread(verifier.finish_scan_chunk), preserve_cancellation=True)
             if phase_address_descriptor(connection, address_source) is not None:
@@ -360,7 +385,9 @@ async def _drain_verified_scan_matches(connection, verified_name, verifier, *, s
     await _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_count)
 
 
-async def _verified_address_matches_scan(connection, address_source, requested, verified_name, verifier_cls):
+async def _verified_address_matches_scan(
+    connection, address_source, requested, verified_name, verifier_cls, *, requested_count: int
+):
     """Scan a large address heap in bounded Tid Range chunks across bounded requested-key partitions."""
     address_cols = ",".join(f"a.{field}::text" for field in ADDRESS_FIELDS)
     initial_address = await phase_source_sql(connection, address_source)
@@ -379,6 +406,20 @@ async def _verified_address_matches_scan(connection, address_source, requested, 
         if supports_chunked
         else min(_ADDRESS_SCAN_PARTITION_ROWS, _LEGACY_SCAN_PARTITION_ROWS)
     )
+    if requested_count <= partition_rows:
+        verifier = verifier_cls()
+        if hasattr(verifier, "reserve_requested"):
+            verifier.reserve_requested(requested_count)
+        async with optional_build_settings_scope(connection):
+            await copy_from_query_to_consumer(
+                connection,
+                f"SELECT provider_id::text,address_key::uuid FROM {requested}",
+                consume=verifier.feed_requested_copy_bytes,
+            )
+        verifier.finish_requested()
+        await _scan_address_partition(connection, address_source, ranges, address_cols, verifier, requested, None)
+        await _drain_verified_scan_matches(connection, verified_name, verifier, supports_chunked=supports_chunked)
+        return
     after = "", UUID(int=0)
     while True:
         following, partition_count = await _next_requested_page_bound_with_count(
@@ -415,7 +456,9 @@ async def _can_use_verified_lookup(connection, owned_workspace):
 
 
 @asynccontextmanager
-async def _verified_office_lookup(connection, office_names, address_source, requested, matches):
+async def _verified_office_lookup(
+    connection, office_names, address_source, requested, matches, *, requested_count: int
+):
     verified_name = office_names[0] + "_verified"
     verified_relation = "pg_temp." + _identifier(verified_name)
     verifier_cls = _native_office_verifier_cls()
@@ -426,9 +469,10 @@ async def _verified_office_lookup(connection, office_names, address_source, requ
     )
     has_failed = False
     try:
-        requested_count = await connection.fetchval(f"SELECT count(*)::bigint FROM {requested}")
         if requested_count >= _ADDRESS_SCAN_THRESHOLD:
-            await _verified_address_matches_scan(connection, address_source, requested, verified_name, verifier_cls)
+            await _verified_address_matches_scan(
+                connection, address_source, requested, verified_name, verifier_cls, requested_count=requested_count
+            )
         elif requested_count > 0:
             await _verified_address_matches_paged(connection, address_source, requested, verified_name, verifier_cls())
         async with optional_build_settings_scope(connection):
@@ -465,11 +509,16 @@ async def typed_office_lookup(connection, office_names, address_source, *, owned
             ),
             "office_lookup_not_empty",
         )
-        await _requested_keys(connection, offices, requested)
+        can_defer_primary_key = (
+            owned_workspace
+            and isinstance(connection, asyncpg.Connection)
+            and await connection.fetchval("SHOW transaction_read_only") != "on"
+        )
+        requested_count = await _requested_keys(connection, offices, requested, defer_primary_key=can_defer_primary_key)
         await connection.execute(f"ANALYZE {requested}")
         if await _can_use_verified_lookup(connection, owned_workspace):
             async with _verified_office_lookup(
-                connection, office_names, address_source, requested, matches
+                connection, office_names, address_source, requested, matches, requested_count=requested_count
             ) as verified:
                 yield verified
             return

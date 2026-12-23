@@ -457,3 +457,80 @@ async def test_native_office_inputs_stream_multi_chunk_binary_copy(office_input_
         )
     assert [tuple(office_row) for office_row in office_rows] == [(_PROVIDER, "same"), (_PROVIDER, "same")]
     assert chunk_counts and all(count > 1 for count in chunk_counts)
+
+
+async def test_requested_keys_defers_pk_across_fresh_and_truncated_reuse(serving_schema):
+    connection, _, _ = serving_schema
+    async with connection.transaction():
+        await connection.execute(
+            "CREATE TEMP TABLE def_off_a(provider_id text NOT NULL,location_id uuid NOT NULL,"
+            "address_key uuid NOT NULL,canonical_identity text NOT NULL,PRIMARY KEY(provider_id,location_id))"
+        )
+        await connection.execute(
+            "CREATE TEMP TABLE def_off_b(provider_id text NOT NULL,location_id uuid NOT NULL,"
+            "address_key uuid NOT NULL,canonical_identity text NOT NULL,PRIMARY KEY(provider_id,location_id))"
+        )
+        shared_key = UUID(int=10)
+        extra_key = UUID(int=20)
+        await connection.execute(
+            "INSERT INTO pg_temp.def_off_a VALUES($1,$2,$3,'x'),($1,$4,$5,'y')",
+            _PROVIDER,
+            UUID(int=1),
+            shared_key,
+            UUID(int=2),
+            extra_key,
+        )
+        await connection.execute(
+            "INSERT INTO pg_temp.def_off_b VALUES($1,$2,$3,'x')",
+            _PROVIDER,
+            UUID(int=3),
+            shared_key,
+        )
+        await lookup.create_office_lookup_tables(connection, "def_off_a")
+        lookup_name_by_kind = lookup.office_lookup_names("def_off_a")
+        requested = "pg_temp." + lookup_name_by_kind["office_keys"]
+        offices = ["pg_temp.def_off_a", "pg_temp.def_off_b"]
+        for _attempt in range(2):
+            inserted_count = await lookup._requested_keys(connection, offices, requested, defer_primary_key=True)
+            assert inserted_count == 2
+            has_pk = await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=$1::regclass AND contype='p')",
+                requested,
+            )
+            assert has_pk is True
+            stored_rows = await connection.fetch(
+                f"SELECT provider_id,address_key FROM {requested} ORDER BY address_key"
+            )
+            assert [tuple(entry) for entry in stored_rows] == [(_PROVIDER, shared_key), (_PROVIDER, extra_key)]
+            await connection.execute(f"TRUNCATE {requested}")
+
+
+async def test_single_partition_scan_skips_bound_query_and_matches_paged(serving_schema, monkeypatch):
+    connection, _, _ = serving_schema
+    async with connection.transaction():
+        address, mappings = await _fixture(connection)
+        office_names = [selected.table_names["offices"] for selected in mappings]
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_THRESHOLD", 1)
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 100)
+        original_bound = lookup._next_requested_page_bound_with_count
+        bound_calls = []
+
+        async def fail_bound(*_args, **_kwargs):
+            bound_calls.append(1)
+            raise AssertionError("single-partition scan must not call _next_requested_page_bound_with_count")
+
+        monkeypatch.setattr(lookup, "_next_requested_page_bound_with_count", fail_bound)
+        async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True) as verified:
+            scan_rows = await connection.fetch(
+                f"SELECT provider_id,address_key,location_key,canonical_identity FROM {verified.relation} "
+                "ORDER BY provider_id,address_key"
+            )
+        assert not bound_calls
+        monkeypatch.setattr(lookup, "_next_requested_page_bound_with_count", original_bound)
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_THRESHOLD", 100)
+        async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True) as paged:
+            paged_rows = await connection.fetch(
+                f"SELECT provider_id,address_key,location_key,canonical_identity FROM {paged.relation} "
+                "ORDER BY provider_id,address_key"
+            )
+        assert [tuple(entry) for entry in scan_rows] == [tuple(entry) for entry in paged_rows]
