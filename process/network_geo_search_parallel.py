@@ -588,7 +588,7 @@ def render_parallel_geo_ctas_sql(
         {",\n        ".join(select_exprs)}
       FROM {staged_table} AS g{loo_join}{office_join}{join_suffix}
      ORDER BY ({order_score} >= {int(default_min_score)}) DESC,
-              public.ST_GeoHash(g.geo::public.geometry), g.location_key
+              public.ST_GeoHash(g.geo::public.geometry) COLLATE "C", g.location_key COLLATE "C"
     """
 
 

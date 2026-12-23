@@ -203,7 +203,7 @@ async def test_search_rows_are_stored_in_spatial_order(search_db):
     table = f'"{db.search_target.schema_name}".{search.TABLE}'
     stored_keys = await db.connection.fetchval(f"SELECT array_agg(location_key ORDER BY ctid) FROM {table}")
     spatial_keys = await db.connection.fetchval(
-        f"SELECT array_agg(location_key ORDER BY ST_GeoHash(geo::geometry),location_key) FROM {table}"
+        f'SELECT array_agg(location_key ORDER BY ST_GeoHash(geo::geometry) COLLATE "C",location_key COLLATE "C") FROM {table}'
     )
     assert stored_keys == spatial_keys and len(stored_keys) == 2
     assert stored_keys != sorted(stored_keys)

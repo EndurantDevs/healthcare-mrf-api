@@ -55,7 +55,7 @@ def test_network_loo_geo_insert_sql_inlines_scores_and_preserves_geohash_order()
     assert "ARRAY[10,20,30]::integer[]" in sql
     assert "a.global_logit - c.pos_logit" in sql
     assert "ORDER BY (COALESCE(loo.max_score, g.max_network_score) >= 45) DESC," in sql
-    assert "public.ST_GeoHash(g.geo::public.geometry), g.location_key" in sql
+    assert 'public.ST_GeoHash(g.geo::public.geometry) COLLATE "C", g.location_key COLLATE "C"' in sql
 
 
 def test_unique_schemas_preserves_order_and_skips_empty():

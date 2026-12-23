@@ -367,7 +367,7 @@ def _render_loo_geo_insert_sql(
       {address_join_sql}
       LEFT JOIN LATERAL {lateral_sql} AS loo ON a.location_key IS NOT NULL{office_join}{join_suffix}
      ORDER BY (COALESCE(loo.max_score, g.max_network_score) >= {_DEFAULT_MIN_ADDRESS_SCORE}) DESC,
-              public.ST_GeoHash(g.geo::public.geometry), g.location_key
+              public.ST_GeoHash(g.geo::public.geometry) COLLATE "C", g.location_key COLLATE "C"
     """
 
 
@@ -892,7 +892,7 @@ def _plain_geo_insert_sql(
         {",\n        ".join(select_exprs)}
       FROM {staged_table} AS g{join_suffix}
      ORDER BY (g.max_network_score >= {_DEFAULT_MIN_ADDRESS_SCORE}) DESC,
-              public.ST_GeoHash(g.geo::public.geometry), g.location_key
+              public.ST_GeoHash(g.geo::public.geometry) COLLATE "C", g.location_key COLLATE "C"
     """
 
 
