@@ -695,6 +695,20 @@ impl NetworkSliceRefHasher {
         })
     }
 
+    fn feed_factored_office_checked_copy_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
+            self.feed_factored_office_checked_bytes_inner(bytes)
+        })
+    }
+
+    fn factored_binding_check_totals(&self) -> (i64, i64, i64) {
+        self.factored_binding_check_totals_inner()
+    }
+
     fn prepare_v2_factored(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<(i64, i64)> {
         py.detach(|| self.prepare_v2_factored_inner())
             .map_err(pyo3::exceptions::PyValueError::new_err)

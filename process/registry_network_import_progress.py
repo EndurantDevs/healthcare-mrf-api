@@ -2,12 +2,16 @@
 """Ordinary network rebuild progress shared by the workers of one attempt."""
 
 import asyncio
+import logging
 import re
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 
 from process.live_progress import write_live_progress
 from process.uhc_flex_practitioner_async_safety import drain_operation
+
+logger = logging.getLogger(__name__)
 
 NETWORK_PROGRESS = ContextVar("registry_network_import_progress", default=None)
 STAGES = (
@@ -54,6 +58,58 @@ class NetworkImportProgress:
     publication_unit: str = "phase"
     publication_done: int = 0
     publication_total: int | None = None
+    stage_started_at: float | None = None
+    step_started_at: float | None = None
+
+    def log_stage_transition(self, next_stage: str) -> None:
+        """Log elapsed seconds when leaving an active stage and start the next stage timer."""
+        now = time.monotonic()
+        if self.stage_started_at is not None and next_stage != self.stage:
+            logger.info(
+                "registry_publication_phase_elapsed kind=stage label=%r elapsed_s=%.2f",
+                self.stage,
+                now - self.stage_started_at,
+            )
+        if self.stage_started_at is None or next_stage != self.stage:
+            self.stage_started_at = now
+        self.stage = next_stage
+
+    def log_step_transition(self, next_step: str) -> None:
+        """Log elapsed seconds when leaving an active publication step and start the next timer."""
+        now = time.monotonic()
+        if (
+            self.step_started_at is not None
+            and self.publication_step is not None
+            and next_step != self.publication_step
+        ):
+            logger.info(
+                "registry_publication_phase_elapsed kind=step label=%r elapsed_s=%.2f",
+                self.publication_step,
+                now - self.step_started_at,
+            )
+        if self.step_started_at is None or next_step != self.publication_step:
+            self.step_started_at = now
+        self.publication_step = next_step
+
+    def log_active_elapsed(self, outcome: str) -> None:
+        """Log elapsed seconds for the active step and stage on terminal completion or failure."""
+        now = time.monotonic()
+        if self.step_started_at is not None and self.publication_step is not None:
+            logger.info(
+                "registry_publication_phase_elapsed kind=step label=%r outcome=%s elapsed_s=%.2f",
+                self.publication_step,
+                outcome,
+                now - self.step_started_at,
+            )
+            self.step_started_at = None
+        if self.stage_started_at is not None:
+            logger.info(
+                "registry_publication_phase_elapsed kind=stage label=%r outcome=%s elapsed_s=%.2f",
+                self.stage,
+                outcome,
+                now - self.stage_started_at,
+            )
+            self.stage_started_at = None
 
     def fields(self):
         """Report bounded work in the current step with overall completion unknown."""
@@ -124,6 +180,7 @@ class NetworkImportProgress:
 
     def failure(self, causes):
         """Keep source and cause paired even if two captures fail together."""
+        self.log_active_elapsed("failed")
         source, (code, reason) = self.source_failure or ("", _operator_reason(causes))
         subject = f" for {source}" if source else ""
         progress_by_name = self.fields()
@@ -145,7 +202,7 @@ def _operator_reason(causes):
 async def network_import_stage(stage):
     """Standalone catalog and exact queued workers retain their own reporting."""
     if (progress := NETWORK_PROGRESS.get()) is not None:
-        progress.stage = stage
+        progress.log_stage_transition(stage)
         await progress.emit()
 
 
@@ -153,7 +210,7 @@ async def network_publication_step(label, *, unit="phase", done=0, total=None):
     """Report milestones only for the ordinary rebuild publishing a generation."""
     progress = NETWORK_PROGRESS.get()
     if progress is not None and progress.stage == STAGES[-1]:
-        progress.publication_step = label
+        progress.log_step_transition(label)
         progress.publication_unit = unit
         progress.publication_done = done
         progress.publication_total = total

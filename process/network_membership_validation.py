@@ -224,13 +224,20 @@ async def _native_accounting(
     *,
     prepared_work_table=None,
     factored_schema=None,
+    verified_membership_rows=None,
 ):
     from process.network_phase_transactions import build_settings_scope
 
     if factored_schema is not None:
         from process.network_factored_membership import factored_native_accounting
 
-        return await factored_native_accounting(connection, factored_schema, control_schema, candidate_id)
+        return await factored_native_accounting(
+            connection,
+            factored_schema,
+            control_schema,
+            candidate_id,
+            verified_membership_rows=verified_membership_rows,
+        )
     qualified_control = _identifier(control_schema)
     if prepared_work_table is not None:
         async with build_settings_scope(connection):
@@ -373,9 +380,9 @@ async def _native_counts_for_candidate(
     from process.network_factored_membership import PreparedFactoredSlices, is_factored_membership_candidate
 
     is_factored = is_factored_membership_candidate(candidate_by_field)
-    prepared_work_table = (
-        None if prepared_work is None or isinstance(prepared_work[0], PreparedFactoredSlices) else prepared_work[0]
-    )
+    is_prepared_factored = prepared_work is not None and isinstance(prepared_work[0], PreparedFactoredSlices)
+    prepared_work_table = None if prepared_work is None or is_prepared_factored else prepared_work[0]
+    verified_membership_rows = prepared_work[0].membership_rows if is_prepared_factored else None
     return await _native_accounting(
         connection,
         membership_table,
@@ -383,6 +390,7 @@ async def _native_counts_for_candidate(
         candidate_id,
         prepared_work_table=prepared_work_table,
         factored_schema=candidate_schema if is_factored else None,
+        verified_membership_rows=verified_membership_rows,
     )
 
 

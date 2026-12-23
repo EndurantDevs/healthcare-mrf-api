@@ -48,25 +48,81 @@ async def copy_bytes_chunks(copy_bytes, *, chunk_bytes=None):
         yield view[offset : offset + limit]
 
 
-async def copy_from_query_to_consumer(connection, query, *arguments, consume):
-    """Stream one binary COPY query into a native consumer without aborting asyncpg mid-stream."""
-    captured_errors = []
+_COPY_CONSUMER_BUFFER_BYTES = 512 * 1024
 
-    async def write_packet(packet):
-        """Forward one binary COPY chunk, deferring any consumer error until the stream drains."""
-        if captured_errors:
+
+class _BufferedCopyConsumer:
+    """Keep at most one off-loop consumer batch in flight with bounded buffering."""
+
+    def __init__(self, consume):
+        self._consume = consume
+        self._buffer = bytearray()
+        self._task = None
+        self.errors = []
+
+    @staticmethod
+    async def _await_task(task):
+        await task
+
+    async def _drain_task(self):
+        if self._task is None:
             return
+        task = self._task
+        self._task = None
         try:
-            consume(packet)
+            await drain_operation(self._await_task(task), preserve_cancellation=True)
         except Exception as error:
-            captured_errors.append(error)
+            if not self.errors:
+                self.errors.append(error)
 
-    await drain_operation(
-        connection.copy_from_query(query, *arguments, output=write_packet, format="binary"),
-        preserve_cancellation=True,
-    )
-    if captured_errors:
-        raise captured_errors[0]
+    async def flush(self):
+        """Wait for any active batch and submit buffered bytes if no error occurred."""
+        await self._drain_task()
+        if not self._buffer or self.errors:
+            self._buffer.clear()
+            return
+        payload = bytes(self._buffer)
+        self._buffer.clear()
+        self._task = asyncio.create_task(asyncio.to_thread(self._consume, payload))
+
+    async def write_packet(self, packet):
+        """Append one COPY packet and flush once the bounded buffer threshold is reached."""
+        if self.errors:
+            return
+        self._buffer.extend(packet)
+        if len(self._buffer) >= _COPY_CONSUMER_BUFFER_BYTES:
+            await self.flush()
+
+    async def finish(self):
+        """Flush trailing buffered bytes and wait for the final worker batch."""
+        await self.flush()
+        await self._drain_task()
+
+    async def close(self):
+        """Drain any in-flight worker batch without cancelling the underlying thread."""
+        if self._task is None:
+            return
+        task = self._task
+        self._task = None
+        try:
+            await drain_operation(self._await_task(task), preserve_cancellation=True)
+        except Exception:
+            return
+
+
+async def copy_from_query_to_consumer(connection, query, *arguments, consume):
+    """Stream one binary COPY query into a consumer off the event loop with bounded buffering."""
+    consumer = _BufferedCopyConsumer(consume)
+    try:
+        await drain_operation(
+            connection.copy_from_query(query, *arguments, output=consumer.write_packet, format="binary"),
+            preserve_cancellation=True,
+        )
+        await consumer.finish()
+    finally:
+        await consumer.close()
+    if consumer.errors:
+        raise consumer.errors[0]
 
 
 def _native_office_verifier_cls():
@@ -333,14 +389,15 @@ async def _verified_address_matches_scan(connection, address_source, requested, 
         verifier = verifier_cls()
         if hasattr(verifier, "reserve_requested"):
             verifier.reserve_requested(partition_count)
-        await copy_from_query_to_consumer(
-            connection,
-            f"SELECT provider_id::text,address_key::uuid FROM {requested} "
-            "WHERE (provider_id,address_key)>($1::text,$2::uuid) AND (provider_id,address_key)<=($3::text,$4::uuid)",
-            *after,
-            *following,
-            consume=verifier.feed_requested_copy_bytes,
-        )
+        async with optional_build_settings_scope(connection):
+            await copy_from_query_to_consumer(
+                connection,
+                f"SELECT provider_id::text,address_key::uuid FROM {requested} "
+                "WHERE (provider_id,address_key)>($1::text,$2::uuid) AND (provider_id,address_key)<=($3::text,$4::uuid)",
+                *after,
+                *following,
+                consume=verifier.feed_requested_copy_bytes,
+            )
         verifier.finish_requested()
         await _scan_address_partition(
             connection, address_source, ranges, address_cols, verifier, requested, (*after, *following)

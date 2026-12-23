@@ -94,8 +94,11 @@ from process.registry_fhir_catalog_sources import (
     parse_fhir_catalog_source_profile,
     validate_fhir_catalog_source_descriptor,
 )
+from process.registry_fhir_catalog_store import DEFAULT_BYTES as STORE_DEFAULT_BYTES
+from process.registry_fhir_catalog_store import DEFAULT_ROWS as STORE_DEFAULT_ROWS
 from process.registry_fhir_catalog_store import (
     TABLE_COLUMNS,
+    _payload_size,
     admit_catalog_preparation,
     catalog_snapshot_preparation,
     checkpoint_fhir_catalog_snapshot,
@@ -2297,6 +2300,40 @@ async def refresh_carried_fhir_catalog_relationships(
         after = source_record["source_generation"]
 
 
+class _RelationshipBatchWriter:
+    """Coalesce validated 100-edge relationship projections into bounded COPY batches."""
+
+    def __init__(self, connection, copy_target, options_by_name):
+        self._connection = connection
+        self._copy_target = copy_target
+        self._options_by_name = options_by_name
+        self._rows = []
+        self._bytes = 21
+
+    async def append_many(self, rows):
+        """Append projected relationship rows and flush whenever row or byte bounds fill."""
+        for row in rows:
+            row_bytes = 2 + sum(8 + _payload_size(value) for value in row)
+            if self._rows and (len(self._rows) >= STORE_DEFAULT_ROWS or self._bytes + row_bytes > STORE_DEFAULT_BYTES):
+                await self.flush()
+            self._rows.append(row)
+            self._bytes += row_bytes
+
+    async def flush(self):
+        """Write any buffered relationship rows in exact input order and reset the buffer."""
+        if not self._rows:
+            return
+        await write_fhir_catalog_rows(
+            self._connection,
+            self._copy_target,
+            "registry_fhir_catalog_relationship",
+            self._rows,
+            **self._options_by_name,
+        )
+        self._rows.clear()
+        self._bytes = 21
+
+
 async def project_fhir_catalog_relationships(
     connection, copy_target, disposition, snapshot, *, grant, loader_role, status
 ):
@@ -2318,19 +2355,15 @@ async def project_fhir_catalog_relationships(
         descriptor["source_uri"],
     )
     count = 0
+    writer = _RelationshipBatchWriter(connection, copy_target, options_by_name)
     async for edges in _relationship_edge_pages(connection, namespace, generation):
         organizations, ids = await _edge_organizations(connection, namespace, generation, edges)
         relationships = enrich_fhir_catalog_edges(organizations, edges, enrichment)
         # Keep projection's linkage checks without rewriting names or surviving bindings.
         projection = format_fhir_catalog_projection(organizations, relationships, ids, context)
-        await write_fhir_catalog_rows(
-            connection,
-            copy_target,
-            "registry_fhir_catalog_relationship",
-            projection.relationship_rows,
-            **options_by_name,
-        )
+        await writer.append_many(projection.relationship_rows)
         count += len(projection.relationship_rows)
+    await writer.flush()
     if status == "last_good" and supports_plan_tiers(descriptor):
         count += await _carried_plan_tier_relationships(
             connection, copy_target, descriptor, context, snapshot, grant, options_by_name
