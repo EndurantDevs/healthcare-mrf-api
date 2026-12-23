@@ -3,8 +3,11 @@
 
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from uuid import UUID, uuid4, uuid5
+
+import asyncpg
 
 from process.network_address_projection import _identifier
 from process.network_fhir_source_witness_contract import digest
@@ -72,7 +75,39 @@ async def verify_typed_stage_offices(connection, stage, address_source, runtime_
     stage.office_matches.require_ready(address_source, approved)
 
 
+async def ensure_typed_office_bindings_pk(connection, bindings_relation: str) -> None:
+    """Create the bindings primary key lazily when a consumer needs ON CONFLICT or indexed deletes."""
+    from process.network_phase_transactions import optional_build_settings_scope
+
+    has_pk = await connection.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=$1::regclass AND contype='p')",
+        bindings_relation,
+    )
+    if not has_pk:
+        async with optional_build_settings_scope(connection):
+            await connection.execute(
+                f"ALTER TABLE {bindings_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
+            )
+
+
+def _single_pass_bindings_insert(target_relation: str, source_relations, columns: str) -> str:
+    """Build a single-pass UNION ALL grouping INSERT that nulls location_key on any cross-graph collision."""
+    union_sql = " UNION ALL ".join(f"SELECT {columns} FROM {relation}" for relation in source_relations)
+    return (
+        f"INSERT INTO {target_relation} ({columns}) "
+        "SELECT provider_system,provider_id,location_id,"
+        "CASE WHEN min(location_key)=max(location_key)"
+        " AND min(entity_type)=max(entity_type)"
+        " AND min(entity_id)=max(entity_id)"
+        " THEN min(location_key) END,"
+        "min(entity_type),min(entity_id) "
+        f"FROM ({union_sql}) source_bindings "
+        "GROUP BY provider_system,provider_id,location_id"
+    )
+
+
 async def _bindings(connection, names):
+    """Consolidate per-graph office bindings without staging copies or an eager temp primary key."""
     from process.network_initial_source_office_bindings import copy_source_office_binding_rows
     from process.network_phase_transactions import build_settings_scope
 
@@ -91,43 +126,20 @@ async def _bindings(connection, names):
         async with build_settings_scope(connection):
             await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {names[0]}")
             await connection.execute("TRUNCATE " + names[0])
-            await connection.execute(
-                f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
-            )
         return name
-    stage_name = "typed_office_stage_" + uuid4().hex
-    stage_relation = "pg_temp." + _identifier(stage_name)
-    await connection.execute(f"CREATE TEMP TABLE {_identifier(stage_name)}({binding_ddl})")
-    try:
-        async with build_settings_scope(connection):
-            for source_relation in names:
-                await connection.execute(f"INSERT INTO {stage_relation} SELECT {columns} FROM {source_relation}")
-                await connection.execute("TRUNCATE " + source_relation)
-            await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
-            has_collision = await connection.fetchval(
-                f"""WITH grouped AS (
-                    SELECT provider_system,provider_id,location_id,
-                           min(location_key) AS min_lk,max(location_key) AS max_lk,
-                           min(entity_type) AS min_et,max(entity_type) AS max_et,
-                           min(entity_id) AS min_ei,max(entity_id) AS max_ei
-                    FROM {stage_relation}
-                    GROUP BY provider_system,provider_id,location_id
-                ), inserted AS (
-                    INSERT INTO {target_relation} ({columns})
-                    SELECT provider_system,provider_id,location_id,min_lk::varchar(64),min_et,min_ei
-                    FROM grouped
-                    WHERE min_lk=max_lk AND min_et=max_et AND min_ei=max_ei
-                )
-                SELECT EXISTS(
-                    SELECT 1 FROM grouped WHERE min_lk<>max_lk OR min_et<>max_et OR min_ei<>max_ei
-                )"""
-            )
-            require(not has_collision, "office_collision")
-            await connection.execute(
-                f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
-            )
-    finally:
-        await connection.execute(f"DROP TABLE IF EXISTS {stage_relation}")
+    insert_sql = _single_pass_bindings_insert(target_relation, names, columns)
+    savepoint = connection.transaction() if isinstance(connection, asyncpg.Connection) else nullcontext()
+    async with build_settings_scope(connection):
+        try:
+            async with savepoint:
+                await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
+                await connection.execute(insert_sql)
+        except asyncpg.NotNullViolationError as error:
+            if error.column_name == "location_key":
+                require(False, "office_collision")
+            raise
+        for source_relation in names:
+            await connection.execute("TRUNCATE " + source_relation)
     return name
 
 
@@ -499,6 +511,8 @@ async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id
     from process.registry_source_retention import registry_source_stage_projection
 
     matches = typed_stage.office_matches
+    if any(page_count for page_count, _expected in legacy_stage.office_matches.page_proofs_by_key.values()):
+        await ensure_typed_office_bindings_pk(connection, "pg_temp." + _identifier(matches.table_name))
     if legacy_stage.membership_rows == 0:
         await _copy_verified_binding_pages(connection, legacy_stage.office_matches, matches.table_name)
         return typed_stage.table_name

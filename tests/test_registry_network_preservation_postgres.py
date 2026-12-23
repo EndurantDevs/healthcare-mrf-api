@@ -220,7 +220,7 @@ async def _create_stage_temp_tables(
     await connection.execute(
         f'CREATE TEMP TABLE "{bindings_stage}"(provider_system text NOT NULL, provider_id text NOT NULL,'
         "location_id uuid NOT NULL, location_key varchar(64) NOT NULL, entity_type text NOT NULL,"
-        "entity_id text NOT NULL, PRIMARY KEY (provider_system, provider_id, location_id)) ON COMMIT DROP"
+        "entity_id text NOT NULL) ON COMMIT DROP"
     )
     await connection.execute(
         f'CREATE TEMP TABLE "{po_stage}"(network_id integer NOT NULL, provider_system text NOT NULL,'
@@ -685,7 +685,7 @@ async def _stage_broken_flat_net(connection, address_source: PinnedAddressSource
     await connection.execute(
         f'CREATE TEMP TABLE "{bindings_stage}"(provider_system text NOT NULL, provider_id text NOT NULL,'
         "location_id uuid NOT NULL, location_key varchar(64) NOT NULL, entity_type text NOT NULL,"
-        "entity_id text NOT NULL, PRIMARY KEY (provider_system, provider_id, location_id)) ON COMMIT DROP"
+        "entity_id text NOT NULL) ON COMMIT DROP"
     )
     broken_loc = _office_uuid("flat:broken")
     await connection.execute(

@@ -397,6 +397,9 @@ async def _strip_broken_factored_stage(connection, source_stage, broken_ids: lis
         removed_rows += int(deleted_sum or 0)
         await connection.execute(f"DELETE FROM {stage_sets} WHERE network_set_id = ANY($1::integer[])", empty_set_ids)
         bindings_rel = "pg_temp." + _identifier(source_stage.office_matches.table_name)
+        from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
+
+        await ensure_typed_office_bindings_pk(connection, bindings_rel)
         await connection.execute(
             f"""DELETE FROM {bindings_rel} b
             WHERE EXISTS (
@@ -500,6 +503,9 @@ async def _strip_broken_flat_stage(connection, source_stage, broken_ids: list[in
     removed_rows = int(status.rsplit(" ", 1)[-1])
     if removed_rows:
         bindings_rel = "pg_temp." + _identifier(source_stage.office_matches.table_name)
+        from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
+
+        await ensure_typed_office_bindings_pk(connection, bindings_rel)
         await connection.execute(
             f"""DELETE FROM {bindings_rel} b
             WHERE EXISTS (
@@ -566,6 +572,9 @@ async def _assign_factored_target_sets(connection, stage_sets: str, set_map_rel:
 
 async def _copy_factored_bindings(connection, prev_ns: str, set_map_rel: str, bindings_rel: str, keys_rel: str) -> int:
     """Copy missing provider_location_binding rows for carried offices and record their location_keys."""
+    from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
+
+    await ensure_typed_office_bindings_pk(connection, bindings_rel)
     binding_cols = ",".join(BINDING_COLUMNS)
     await connection.execute(f"CREATE TEMP TABLE {keys_rel}(location_key varchar(64) PRIMARY KEY) ON COMMIT DROP")
     carried_binding_rows = await connection.fetchval(
@@ -666,6 +675,9 @@ async def _copy_flat_offices_from_predecessor(
         carried_office_rows = int(status.rsplit(" ", 1)[-1])
     if not carried_office_rows:
         return 0, 0, keys_rel
+    from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
+
+    await ensure_typed_office_bindings_pk(connection, bindings_rel)
     binding_cols = ",".join(BINDING_COLUMNS)
     carried_binding_rows = int(
         await connection.fetchval(
