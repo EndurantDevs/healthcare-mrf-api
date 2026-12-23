@@ -89,7 +89,10 @@ def test_terminal_job_cleanup_skips_ineligible_jobs(monkeypatch):
     )
 
     job_records[:] = [
-        {"metadata": {"name": "fatal", "uid": "fatal-uid"}, "status": {"failed": 1}},
+        {
+            "metadata": {"name": "fatal", "uid": "fatal-uid"},
+            "status": {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]},
+        },
     ]
     with pytest.raises(control_workers._KubernetesApiError, match="unavailable"):
         control_workers._delete_terminal_kubernetes_worker_jobs(
@@ -129,7 +132,14 @@ def test_terminal_cleanup_refuses_a_job_without_its_uid(monkeypatch):
 
     def query(method, _path, _body=None):
         methods.append(method)
-        return {"items": [{"metadata": {"name": "terminal-worker"}, "status": {"failed": 1}}]}
+        return {
+            "items": [
+                {
+                    "metadata": {"name": "terminal-worker"},
+                    "status": {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]},
+                }
+            ]
+        }
 
     monkeypatch.setattr(control_workers, "_kubernetes_request", query)
     with pytest.raises(control_workers._KubernetesApiError, match="UID is missing"):
@@ -238,7 +248,7 @@ def test_kubernetes_worker_state_handles_configuration_edges(monkeypatch):
             "items": [
                 {
                     "metadata": {"name": "failed-job"},
-                    "status": {"failed": 1},
+                    "status": {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]},
                 }
             ]
         },

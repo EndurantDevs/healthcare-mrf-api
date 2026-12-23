@@ -1277,7 +1277,9 @@ class EntityAddressUnified:
     on_startup = entity_address_unified_startup
     on_shutdown = entity_address_unified_shutdown
     max_jobs = 1
-    queue_read_limit = 2
+    # Control-launched workers use targeted worker-once (scan limit 10,000);
+    # direct burst invocations scan up to 16 leading entries past occupied locks.
+    queue_read_limit = 16
     queue_name = "arq:EntityAddressUnified"
     job_timeout = 86400
     redis_settings = build_redis_settings()

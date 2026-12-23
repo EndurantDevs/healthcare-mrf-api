@@ -11,7 +11,14 @@ def test_worker_state_reports_failed_kubernetes_pod_termination(monkeypatch):
     def fake_request(method, path, body=None):
         request_calls.append((method, path, body))
         if method == "GET" and "/apis/batch/v1" in path:
-            return {"items": [{"metadata": {"name": "failed-job"}, "status": {"failed": 1}}]}
+            return {
+                "items": [
+                    {
+                        "metadata": {"name": "failed-job"},
+                        "status": {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]},
+                    }
+                ]
+            }
         if method == "GET" and "/api/v1/namespaces/" in path:
             terminated_state_map = {"reason": "OOMKilled", "exitCode": 137}
             container_status_map = {"name": "worker", "state": {"terminated": terminated_state_map}}

@@ -309,7 +309,9 @@ async def test_postgres_cms_failed_job_preserves_attempt_and_refuses_old_observa
         monkeypatch.setattr(control_imports, "read_live_progress", lambda *_args, **_kwargs: None)
 
         async def failed_worker(_run):
-            return {"items": [{"job_status": "failed", "job_name": "synthetic", "failure": {}}]}
+            return {
+                "items": [{"job_status": "failed", "terminal_failed": True, "job_name": "synthetic", "failure": {}}]
+            }
 
         monkeypatch.setattr(control_imports, "_active_worker_state", failed_worker)
         stale = await control_imports._sync_terminal_worker_failure(observed)

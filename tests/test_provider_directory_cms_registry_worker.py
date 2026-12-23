@@ -338,7 +338,7 @@ async def test_cms_failed_job_preserves_original_attempt_or_refuses(monkeypatch,
         "_active_worker_state",
         AsyncMock(
             return_value={
-                "items": [{"job_status": "failed", "job_name": "synthetic", "failure": {}}],
+                "items": [{"job_status": "failed", "terminal_failed": True, "job_name": "synthetic", "failure": {}}],
             }
         ),
     )

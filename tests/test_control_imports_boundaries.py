@@ -262,7 +262,12 @@ async def test_worker_state_helpers_cover_unsupported_error_and_failed_items(
     assert (await control_imports._active_worker_state({}))["status"] == "error"
     assert control_imports._failed_worker_state_item({"items": None}) is None
     assert control_imports._failed_worker_state_item({"items": ["invalid"]}) is None
-    failed_item_by_field = {"job_status": "failed", "job_name": "coverage-job"}
+    assert control_imports._failed_worker_state_item({"items": [{"job_status": "failed"}]}) is None
+    assert (
+        control_imports._failed_worker_state_item({"items": [{"job_status": "failed", "terminal_failed": False}]})
+        is None
+    )
+    failed_item_by_field = {"job_status": "failed", "terminal_failed": True, "job_name": "coverage-job"}
     assert control_imports._failed_worker_state_item({"items": [failed_item_by_field]}) == failed_item_by_field
     error = control_imports._worker_job_failure_error({**failed_item_by_field, "failure": {"exitCode": 17}})
     assert error["exitCode"] == 17

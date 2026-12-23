@@ -228,7 +228,7 @@ def test_ensure_kubernetes_job_fails_closed_on_terminal_cleanup_error(
     result = control_workers._ensure_kubernetes_job(
         spec,
         {"run_id": "run_cleanup_failure"},
-        {"running": False, "job_status": "failed"},
+        {"running": False, "job_status": "failed", "terminal_failed": True},
     )
 
     assert result["status"] == "failed"

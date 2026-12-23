@@ -464,7 +464,7 @@ def test_ensure_worker_refuses_unadmitted_npi_job(monkeypatch):
     assert "exact admitted job" in result["items"][0]["message"]
 
 
-def test_ensure_worker_starts_entity_address_unified_shared_worker(monkeypatch, tmp_path):
+def test_ensure_worker_starts_entity_address_unified_single_job_worker(monkeypatch, tmp_path):
     class FakeProcess:
         pid = 2468
 
@@ -486,8 +486,9 @@ def test_ensure_worker_starts_entity_address_unified_shared_worker(monkeypatch, 
 
     assert result["status"] == "started"
     assert result["items"][0]["worker_class"] == "process.EntityAddressUnified"
-    assert captured_by_field["cmd"][-2:] == ["process.EntityAddressUnified", "--burst"]
+    assert captured_by_field["cmd"][-2:] == ["worker-once", "process.EntityAddressUnified"]
     assert captured_by_field["env"]["HLTHPRT_ACTIVE_WORKER_QUEUE"] == "arq:EntityAddressUnified"
+    assert captured_by_field["env"]["HLTHPRT_WORKER_ONCE_TARGET_JOB_ID"] == "entity_address_unified_start_run_refresh"
 
 
 @pytest.mark.asyncio

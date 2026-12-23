@@ -159,7 +159,7 @@ async def test_worker_failure_cannot_replace_committed_handoff(cancel_database, 
     async def failed_worker(_run):
         worker_read.set()
         await release_worker.wait()
-        return {"status": "failed", "items": [{"job_status": "failed"}]}
+        return {"status": "failed", "items": [{"job_status": "failed", "terminal_failed": True}]}
 
     monkeypatch.setattr(control, "_active_worker_state", failed_worker)
     reading = asyncio.create_task(control.get_import_run(run_id))
@@ -196,7 +196,7 @@ async def test_worker_failure_cannot_replace_new_attempt(cancel_database, monkey
     async def failed_worker(_run):
         worker_read.set()
         await release_worker.wait()
-        return {"status": "failed", "items": [{"job_status": "failed"}]}
+        return {"status": "failed", "items": [{"job_status": "failed", "terminal_failed": True}]}
 
     monkeypatch.setattr(control, "_active_worker_state", failed_worker)
     reading = asyncio.create_task(control.get_import_run(run_id))

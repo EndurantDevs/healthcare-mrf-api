@@ -227,8 +227,9 @@ async def _await_worker_launch(task: asyncio.Task[dict[str, Any]]) -> dict[str, 
 
 def worker_registry() -> list[dict[str, Any]]:
     """Return the current state of every registered import worker."""
+    from api.control_failed_worker_arq import scrub_public_worker_item
 
-    return [_worker_state(spec) for spec in _WORKERS]
+    return [scrub_public_worker_item(_worker_state(spec)) for spec in _WORKERS]
 
 
 def ensure_worker(payload: dict[str, Any]) -> dict[str, Any]:
@@ -386,6 +387,46 @@ async def _admit_source_worker_launches(worker_payload, admitted_run):
     return None
 
 
+def _entity_address_unified_selection_failure(
+    worker_request: dict[str, Any],
+    selected_specs: list[WorkerSpec],
+    importer: str,
+    run_id: str,
+) -> dict[str, Any] | None:
+    selects_eau = any("entity-address-unified" in spec.importers for spec in selected_specs)
+    if not selects_eau and importer != "entity-address-unified":
+        return None
+    if (selects_eau and importer and importer != "entity-address-unified") or (
+        importer == "entity-address-unified" and selected_specs and not selects_eau
+    ):
+        return _failed_worker_admission(worker_request, "EntityAddressUnified worker selector conflicts with importer")
+    if not run_id:
+        return _failed_worker_admission(worker_request, "EntityAddressUnified worker launch requires run_id")
+    supplied_job_id = str(worker_request.get("job_id") or "").strip()
+    expected_job_id = f"entity_address_unified_start_{run_id}"
+    if supplied_job_id and supplied_job_id != expected_job_id:
+        return _failed_worker_admission(worker_request, "EntityAddressUnified job_id conflicts with run_id")
+    return None
+
+
+def _admitted_entity_address_unified_job(spec: WorkerSpec, launch_request: dict[str, Any]) -> str | None:
+    if spec.worker_class != "process.EntityAddressUnified":
+        return None
+    run_id = str(launch_request.get("run_id") or "").strip()
+    if not run_id:
+        return None
+    expected_job_id = f"entity_address_unified_start_{run_id}"
+    supplied_job_id = str(launch_request.get("job_id") or "").strip()
+    if supplied_job_id and supplied_job_id != expected_job_id:
+        return None
+    if isinstance(launch_request, _AdmittedWorkerRequest):
+        admitted_identity = getattr(launch_request, "admitted_job", None)
+        expected_identity = (run_id, "entity-address-unified", spec.queue, "control_single_job_start", expected_job_id)
+        if admitted_identity != expected_identity:
+            return None
+    return expected_job_id
+
+
 def _bind_admitted_job(payload: dict[str, Any], admitted_run: dict[str, Any]) -> None:
     """Retain only real admission coordinates for scoped secret selection."""
 
@@ -429,6 +470,38 @@ async def _mrf_worker_selection_failure(worker_payload, selected_specs, importer
     return None
 
 
+async def _selector_admission_failure(
+    worker_request: dict[str, Any],
+    selected_specs: list[WorkerSpec],
+    importer: str,
+    run_id: str,
+) -> dict[str, Any] | None:
+    if sync_failure := (
+        _nucc_worker_selection_failure(worker_request, selected_specs, importer, run_id)
+        or _entity_address_unified_selection_failure(worker_request, selected_specs, importer, run_id)
+    ):
+        return sync_failure
+    return await _reconcile_eau_before_ensure(worker_request, selected_specs, run_id)
+
+
+async def _reconcile_eau_before_ensure(
+    worker_payload: dict[str, Any],
+    selected_specs: list[WorkerSpec],
+    run_id: str,
+) -> dict[str, Any] | None:
+    if not run_id or not any("entity-address-unified" in spec.importers for spec in selected_specs):
+        return None
+    from api.control_imports import get_import_run
+
+    reconciled_run = await get_import_run(run_id)
+    if reconciled_run is None or reconciled_run.get("importer") != "entity-address-unified":
+        return None
+    reconciled_status = str(reconciled_run.get("status") or "").strip().lower()
+    if reconciled_status in _NON_LAUNCHABLE_CONTROL_RUN_STATUSES:
+        return _failed_worker_admission(worker_payload, f"control run is not launchable: {reconciled_status}")
+    return None
+
+
 async def guarded_ensure_worker(
     worker_payload: dict[str, Any],
 ) -> dict[str, Any]:
@@ -443,7 +516,7 @@ async def guarded_ensure_worker(
     if failure := await _mrf_worker_selection_failure(worker_payload, selected_specs, importer, run_id):
         return failure
     selects_ptg = any("ptg" in spec.importers for spec in selected_specs)
-    if failure := _nucc_worker_selection_failure(worker_payload, selected_specs, importer, run_id):
+    if failure := await _selector_admission_failure(worker_payload, selected_specs, importer, run_id):
         return failure
     selects_ptg_family = any(PTG_WAVE_FENCED_IMPORTERS.intersection(spec.importers) for spec in selected_specs)
     if (selects_ptg and importer and importer != "ptg") or (importer == "ptg" and selected_specs and not selects_ptg):
@@ -590,7 +663,7 @@ def _worker_ensure_response(
     return response_by_field
 
 
-def worker_state(payload: dict[str, Any]) -> dict[str, Any]:
+def worker_state(payload: dict[str, Any], *, timeout_seconds: float | None = None) -> dict[str, Any]:
     """Return current process or Kubernetes worker state for a launch payload."""
     if payload.get("role") == scoped_catalog_publisher_worker.ROLE:
         return scoped_catalog_publisher_worker.state(payload)
@@ -604,7 +677,13 @@ def worker_state(payload: dict[str, Any]) -> dict[str, Any]:
             "message": f"no worker is registered for {queue or importer or 'request'}",
         }
 
-    items = [_worker_state(spec, payload) for spec in specs]
+    deadline = (time.monotonic() + max(float(timeout_seconds), 0.05)) if timeout_seconds is not None else None
+    items = [
+        _kubernetes_worker_state(spec, payload, deadline=deadline)
+        if deadline is not None and _launcher_mode() == "kubernetes"
+        else _worker_state(spec, payload)
+        for spec in specs
+    ]
     status = "running" if any(item.get("running") for item in items) else "inactive"
     if any(item.get("job_status") == "failed" for item in items):
         status = "failed"
@@ -764,20 +843,36 @@ def _ensure_spec(spec: WorkerSpec, launch_request: dict[str, Any]) -> dict[str, 
         return {"status": "failed", "message": "ACA source worker requires exact admitted job"}
     if spec.worker_class == "process.Geo" and reference_launch is None:
         return {"status": "failed", "message": "Reference source worker requires exact admitted job"}
-    isolated_launches = (cms_launch, fhir_launch, ordinary_job_id, npi_launch, reference_launch, aca_launch)
+    if (
+        spec.worker_class == "process.EntityAddressUnified"
+        and _admitted_entity_address_unified_job(spec, launch_request) is None
+    ):
+        return {"status": "failed", "message": "EntityAddressUnified worker requires exact admitted job"}
     if _launcher_mode() != "kubernetes" and (
-        any(launch is not None for launch in isolated_launches)
+        any(
+            launch is not None
+            for launch in (cms_launch, fhir_launch, ordinary_job_id, npi_launch, reference_launch, aca_launch)
+        )
         or plan_pricing_worker_policy.is_factor_publication(spec, launch_request)
     ):
         return {"status": "failed", "message": "Source worker requires the configured isolated launcher"}
     state = _worker_state(spec, launch_request)
-    if state.get("job_status") == "purpose_mismatch":
-        return {**state, "status": "failed", "message": "Existing worker purpose does not match admission"}
-    if state["running"]:
-        return {**state, "status": "already_running"}
-    if _launcher_mode() == "kubernetes":
-        return _ensure_kubernetes_job(spec, launch_request, state)
+    from api.control_failed_worker_arq import scrub_public_worker_item
 
+    if state.get("job_status") == "purpose_mismatch":
+        return scrub_public_worker_item(
+            {**state, "status": "failed", "message": "Existing worker purpose does not match admission"}
+        )
+    if state["running"]:
+        return scrub_public_worker_item({**state, "status": "already_running"})
+    if _launcher_mode() == "kubernetes":
+        return scrub_public_worker_item(_ensure_kubernetes_job(spec, launch_request, state))
+    return scrub_public_worker_item(_ensure_local_process_spec(spec, launch_request, state))
+
+
+def _ensure_local_process_spec(
+    spec: WorkerSpec, launch_request: dict[str, Any], state: dict[str, Any]
+) -> dict[str, Any]:
     if (
         spec.worker_class == "process.DrugClaims_finish"
         and _worker_state(_BY_QUEUE["arq:ClaimsPricing_finish"])["running"]
@@ -788,15 +883,29 @@ def _ensure_spec(spec: WorkerSpec, launch_request: dict[str, Any]) -> dict[str, 
         and _worker_state(_BY_QUEUE["arq:DrugClaims_finish"])["running"]
     ):
         return {**state, "status": "blocked", "message": "DrugClaims_finish is already running"}
-
     try:
         pid = _start_process(spec, launch_request)
     except Exception as exc:
         return {**state, "status": "failed", "message": str(exc)}
-    return {**_worker_state(spec), "status": "started", "pid": pid}
+    return {**_worker_state(spec, launch_request), "status": "started", "pid": pid}
 
 
-def _start_process(spec: WorkerSpec, payload: dict[str, Any]) -> int:
+def _safe_single_job_target(spec: WorkerSpec, launch_request: dict[str, Any] | None) -> str | None:
+    if not launch_request or not _uses_single_job_worker(spec):
+        return None
+    try:
+        return _single_job_worker_target(spec, launch_request)
+    except ValueError:
+        return None
+
+
+def _target_pid_path(spec: WorkerSpec, target_job_id: str) -> Path:
+    safe_class = _dns_safe(spec.worker_class)
+    suffix = hashlib.sha1(target_job_id.encode("utf-8")).hexdigest()[:10]
+    return _state_dir() / f"{safe_class}.{suffix}.pid"
+
+
+def _start_process(spec: WorkerSpec, launch_request: dict[str, Any]) -> int:
     for directory in (_state_dir(), _log_dir()):
         directory.mkdir(parents=True, exist_ok=True)
     cmd = _worker_command(sys.executable, spec)
@@ -804,14 +913,16 @@ def _start_process(spec: WorkerSpec, payload: dict[str, Any]) -> int:
     env.pop(plan_pricing_worker_policy.FACTOR_DSN_ENV, None)
     env["HLTHPRT_ACTIVE_WORKER_CLASS"] = spec.worker_class
     env["HLTHPRT_ACTIVE_WORKER_QUEUE"] = spec.queue
-    import_id = _worker_import_id(spec, payload)
+    import_id = _worker_import_id(spec, launch_request)
     if import_id:
         env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
-    run_id = str(payload.get("run_id") or "").strip()
+    run_id = str(launch_request.get("run_id") or "").strip()
     if run_id:
         env["HLTHPRT_CONTROL_RUN_ID"] = run_id
+    target_job_id: str | None = None
     if _uses_single_job_worker(spec):
-        env["HLTHPRT_WORKER_ONCE_TARGET_JOB_ID"] = _single_job_worker_target(spec, payload) or ""
+        target_job_id = _single_job_worker_target(spec, launch_request) or ""
+        env["HLTHPRT_WORKER_ONCE_TARGET_JOB_ID"] = target_job_id
     _nucc_remaining_seconds()
     with _log_path(spec).open("ab") as log_handle:
         process = subprocess.Popen(
@@ -823,22 +934,42 @@ def _start_process(spec: WorkerSpec, payload: dict[str, Any]) -> int:
             start_new_session=True,
         )
     _pid_path(spec).write_text(str(process.pid), encoding="utf-8")
+    if target_job_id:
+        _target_pid_path(spec, target_job_id).write_text(str(process.pid), encoding="utf-8")
     return process.pid
 
 
-def _worker_state(spec: WorkerSpec, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def _worker_state(spec: WorkerSpec, launch_request: dict[str, Any] | None = None) -> dict[str, Any]:
     if _launcher_mode() == "kubernetes":
-        return _kubernetes_worker_state(spec, payload)
+        return _kubernetes_worker_state(spec, launch_request)
 
-    pid = _read_pid(_pid_path(spec))
-    is_running = _is_pid_running(pid) and _is_pid_spec_match(pid, spec)
-    if pid and not is_running:
-        _remove_stale_pid(spec)
-    if not is_running:
-        pid = _find_running_pid(spec)
-        is_running = _is_pid_running(pid)
-        if is_running and pid:
-            _write_pid_file(spec, pid)
+    target_job_id = _safe_single_job_target(spec, launch_request)
+    if target_job_id:
+        pid_file = _target_pid_path(spec, target_job_id)
+        pid = _read_pid(pid_file)
+        is_running = (
+            _is_pid_running(pid)
+            and _is_pid_spec_match(pid, spec)
+            and _is_pid_target_match(pid, target_job_id, spec=spec)
+        )
+        if pid and not is_running:
+            pid_file.unlink(missing_ok=True)
+        if not is_running:
+            pid = _find_running_target_pid(spec, target_job_id)
+            is_running = _is_pid_running(pid)
+            if is_running and pid:
+                _write_pid_file(spec, pid, pid_file=pid_file)
+    else:
+        pid_file = _pid_path(spec)
+        pid = _read_pid(pid_file)
+        is_running = _is_pid_running(pid) and _is_pid_spec_match(pid, spec)
+        if pid and not is_running:
+            _remove_stale_pid(spec)
+        if not is_running:
+            pid = _find_running_pid(spec)
+            is_running = _is_pid_running(pid)
+            if is_running and pid:
+                _write_pid_file(spec, pid)
     return {
         "queue": spec.queue,
         "worker_class": spec.worker_class,
@@ -846,16 +977,16 @@ def _worker_state(spec: WorkerSpec, payload: dict[str, Any] | None = None) -> di
         "role": spec.role,
         "running": is_running,
         "pid": pid if is_running else None,
-        "pid_path": str(_pid_path(spec)),
+        "pid_path": str(pid_file),
         "log_path": str(_log_path(spec)),
         "command": " ".join(_worker_command(sys.executable, spec)),
     }
 
 
-def _write_pid_file(spec: WorkerSpec, pid: int) -> None:
+def _write_pid_file(spec: WorkerSpec, pid: int, *, pid_file: Path | None = None) -> None:
     try:
         _state_dir().mkdir(parents=True, exist_ok=True)
-        _pid_path(spec).write_text(str(pid), encoding="utf-8")
+        (pid_file or _pid_path(spec)).write_text(str(pid), encoding="utf-8")
     except OSError:
         return
 
@@ -894,11 +1025,32 @@ def _configured_worker_job_image(spec: WorkerSpec, launch_request: dict[str, Any
     return generic_image
 
 
+def _prepare_kubernetes_worker_job_launch(
+    namespace: str,
+    spec: WorkerSpec,
+    launch_request: dict[str, Any],
+    state: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Clear replaceable terminal Jobs while preserving failed EAU evidence for reconciliation."""
+    if spec.worker_class == "process.EntityAddressUnified" and (
+        state.get("job_status") in {"failed", "failing"} or state.get("terminal_failed") is True
+    ):
+        return {**state, "status": "failed", "message": "Failed EntityAddressUnified worker awaits reconciliation"}
+    if state.get("job_status") == "succeeded" or state.get("terminal_failed") is True:
+        try:
+            _delete_terminal_kubernetes_worker_jobs(namespace, spec, launch_request)
+        except _KubernetesApiError as exc:
+            if exc.status != 404:
+                return {**state, "status": "failed", "message": str(exc)}
+    return None
+
+
 def _ensure_kubernetes_job(
     spec: WorkerSpec,
     launch_request: dict[str, Any],
     state: dict[str, Any],
 ) -> dict[str, Any]:
+    """Create or verify one admitted Kubernetes Job for the requested worker."""
     from api.provider_directory_cms_registry_worker import authorized_cms_registry_worker_launch
 
     try:
@@ -920,12 +1072,8 @@ def _ensure_kubernetes_job(
 
     job = _worker_job_manifest(spec, launch_request, image)
     namespace = _kubernetes_namespace()
-    if state.get("job_status") in {"succeeded", "failed"}:
-        try:
-            _delete_terminal_kubernetes_worker_jobs(namespace, spec, launch_request)
-        except _KubernetesApiError as exc:
-            if exc.status != 404:
-                return {**state, "status": "failed", "message": str(exc)}
+    if prep_failure := _prepare_kubernetes_worker_job_launch(namespace, spec, launch_request, state):
+        return prep_failure
 
     status = "started"
     try:
@@ -942,6 +1090,10 @@ def _ensure_kubernetes_job(
                 return {**state, "status": "failed", "message": "Existing pricing worker is unavailable"}
             if not plan_pricing_worker_policy.release_worker_job_set_matches(spec, launch_request, [existing]):
                 return {**state, "status": "failed", "message": "Existing pricing worker differs from admission"}
+        if spec.worker_class == "process.EntityAddressUnified":
+            return _verify_existing_eau_kubernetes_job(
+                namespace, spec, launch_request, str(job["metadata"]["name"]), state
+            )
         status = "exists"
     refreshed = _worker_state(spec, launch_request)
     if refreshed.get("job_status") == "purpose_mismatch":
@@ -951,23 +1103,141 @@ def _ensure_kubernetes_job(
     return {**refreshed, "status": status}
 
 
-def _delete_terminal_kubernetes_worker_jobs(namespace: str, spec: WorkerSpec, payload: dict[str, Any]) -> None:
-    selector = _kubernetes_label_selector(spec, payload)
+def _is_job_deleting(k8s_job: dict[str, Any]) -> bool:
+    raw_metadata = k8s_job.get("metadata")
+    metadata_by_field = raw_metadata if isinstance(raw_metadata, dict) else {}
+    return bool(str(metadata_by_field.get("deletionTimestamp") or "").strip())
+
+
+def _is_active_owned_job_pod(pod_entry: Any, expected_job_uid: str) -> bool:
+    if not isinstance(pod_entry, dict):
+        return False
+    raw_metadata = pod_entry.get("metadata")
+    metadata_by_field = raw_metadata if isinstance(raw_metadata, dict) else {}
+    if str(metadata_by_field.get("deletionTimestamp") or "").strip():
+        return False
+    owner_refs = metadata_by_field.get("ownerReferences")
+    if not isinstance(owner_refs, list) or not any(
+        isinstance(ref, dict)
+        and ref.get("controller") is True
+        and str(ref.get("uid") or "").strip() == expected_job_uid
+        for ref in owner_refs
+    ):
+        return False
+    status_by_field = pod_entry.get("status")
+    return isinstance(status_by_field, dict) and status_by_field.get("phase") in {"Pending", "Running"}
+
+
+def _has_nonterminal_job_pod(namespace: str, job_name: str, *, expected_job_uid: str) -> bool:
+    if not expected_job_uid:
+        return False
+    selector = urllib.parse.urlencode({"labelSelector": f"job-name={job_name}"})
+    try:
+        body = _kubernetes_request("GET", f"/api/v1/namespaces/{namespace}/pods?{selector}")
+    except _KubernetesApiError:
+        return False
+    raw_entries = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(raw_entries, list):
+        return False
+    return any(_is_active_owned_job_pod(pod_entry, expected_job_uid) for pod_entry in raw_entries)
+
+
+def _has_required_job_selector_labels(
+    k8s_job: dict[str, Any],
+    spec: WorkerSpec,
+    launch_request: dict[str, Any],
+) -> bool:
+    required_by_key = _kubernetes_selector_labels(spec, launch_request)
+    raw_job_meta = k8s_job.get("metadata")
+    job_labels = raw_job_meta.get("labels") if isinstance(raw_job_meta, dict) else None
+    raw_spec = k8s_job.get("spec")
+    raw_template = raw_spec.get("template") if isinstance(raw_spec, dict) else None
+    raw_tpl_meta = raw_template.get("metadata") if isinstance(raw_template, dict) else None
+    template_labels = raw_tpl_meta.get("labels") if isinstance(raw_tpl_meta, dict) else None
+    if not isinstance(job_labels, dict) or not isinstance(template_labels, dict):
+        return False
+    return all(
+        job_labels.get(key) == value and template_labels.get(key) == value for key, value in required_by_key.items()
+    )
+
+
+def _verify_existing_eau_kubernetes_job(
+    namespace: str,
+    spec: WorkerSpec,
+    launch_request: dict[str, Any],
+    expected_job_name: str,
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    encoded_name = urllib.parse.quote(expected_job_name, safe="")
+    try:
+        existing_job_by_field = _kubernetes_request("GET", f"/apis/batch/v1/namespaces/{namespace}/jobs/{encoded_name}")
+    except _KubernetesApiError:
+        return {**state, "status": "failed", "message": "Existing EntityAddressUnified worker is unavailable"}
+    if not isinstance(existing_job_by_field, dict):
+        return {**state, "status": "failed", "message": "Existing EntityAddressUnified worker is unavailable"}
+    raw_metadata = existing_job_by_field.get("metadata")
+    metadata_by_field = raw_metadata if isinstance(raw_metadata, dict) else {}
+    if metadata_by_field.get("name") != expected_job_name:
+        return {**state, "status": "failed", "message": "Existing EntityAddressUnified worker is unavailable"}
+    if _is_job_deleting(existing_job_by_field) or _has_job_condition(existing_job_by_field, "FailureTarget"):
+        return {**state, "status": "failed", "message": "Existing EntityAddressUnified worker is terminating"}
+    if not _is_scoped_job_set_matching(
+        spec, launch_request, [existing_job_by_field]
+    ) or not _has_required_job_selector_labels(existing_job_by_field, spec, launch_request):
+        return {
+            **state,
+            "job_status": "purpose_mismatch",
+            "status": "failed",
+            "message": "Existing worker purpose does not match admission",
+        }
+    refreshed_by_field = _kubernetes_job_state(
+        _kubernetes_worker_base(spec), [existing_job_by_field], spec, launch_request
+    )
+    if _is_terminal_worker_job(existing_job_by_field):
+        return {
+            **refreshed_by_field,
+            "status": "failed",
+            "message": "Existing EntityAddressUnified worker is already terminal",
+        }
+    expected_job_uid = str(metadata_by_field.get("uid") or "").strip()
+    if refreshed_by_field["job_status"] not in {"active", "retrying"} and not _has_nonterminal_job_pod(
+        namespace, expected_job_name, expected_job_uid=expected_job_uid
+    ):
+        return {
+            **refreshed_by_field,
+            "status": "failed",
+            "message": "Existing EntityAddressUnified worker has no active execution evidence yet; retry shortly",
+        }
+    return {**refreshed_by_field, "status": "already_running"}
+
+
+def _delete_terminal_kubernetes_worker_jobs(
+    namespace: str,
+    spec: WorkerSpec,
+    launch_request: dict[str, Any],
+) -> None:
+    selector = _kubernetes_label_selector(spec, launch_request)
     path = f"/apis/batch/v1/namespaces/{namespace}/jobs?{urllib.parse.urlencode({'labelSelector': selector})}"
-    body = _kubernetes_request("GET", path)
-    jobs = _kubernetes_job_records(body)
-    if not _is_scoped_job_set_matching(spec, payload, jobs):
+    jobs_response_by_field = _kubernetes_request("GET", path)
+    jobs = _kubernetes_job_records(jobs_response_by_field)
+    if not _is_scoped_job_set_matching(spec, launch_request, jobs):
         raise _KubernetesApiError(409, "Existing worker purpose does not match admission")
+    if spec.worker_class == "process.EntityAddressUnified" and any(
+        _is_failed_terminal_worker_job(job_record) or _has_job_condition(job_record, "FailureTarget")
+        for job_record in jobs
+    ):
+        raise _KubernetesApiError(409, "Failed EntityAddressUnified worker awaits reconciliation")
     for job_record in jobs:
         metadata = job_record.get("metadata") if isinstance(job_record.get("metadata"), dict) else {}
         job_name = str(metadata.get("name") or "").strip()
-        if not job_name:
-            continue
         status = job_record.get("status") if isinstance(job_record.get("status"), dict) else {}
         active_count = int(status.get("active") or 0)
         succeeded_count = int(status.get("succeeded") or 0)
         failed_count = int(status.get("failed") or 0)
-        if active_count or not (succeeded_count or failed_count):
+        is_terminal_delete_target = _is_terminal_worker_job(job_record) or (
+            active_count == 0 and succeeded_count > 0 and failed_count == 0
+        )
+        if not job_name or not is_terminal_delete_target:
             continue
         uid = metadata.get("uid")
         if not isinstance(uid, str) or not uid:
@@ -1157,10 +1427,128 @@ def _is_scoped_job_set_matching(spec, request, jobs, *, registry_read=False):
         not npi_source_worker.is_npi_source_job_matching(job, npi_launch, launch_request=request) for job in jobs
     ):
         return False
+    if not registry_read and spec.worker_class == "process.EntityAddressUnified":
+        return _is_eau_job_set_matching(spec, request, jobs)
     return True
 
 
-def _kubernetes_worker_state(spec: WorkerSpec, launch_request: dict[str, Any] | None = None) -> dict[str, Any]:
+def _job_primary_container(k8s_job: dict[str, Any]) -> dict[str, Any] | None:
+    raw_spec = k8s_job.get("spec")
+    spec_by_field = raw_spec if isinstance(raw_spec, dict) else {}
+    raw_template = spec_by_field.get("template")
+    template_by_field = raw_template if isinstance(raw_template, dict) else {}
+    raw_pod_spec = template_by_field.get("spec")
+    pod_spec_by_field = raw_pod_spec if isinstance(raw_pod_spec, dict) else {}
+    containers = pod_spec_by_field.get("containers")
+    if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
+        return None
+    return containers[0]
+
+
+def _has_pod_uid_downward_env(k8s_job: dict[str, Any]) -> bool:
+    container_by_field = _job_primary_container(k8s_job)
+    env_entries = container_by_field.get("env") if container_by_field is not None else None
+    if not isinstance(env_entries, list):
+        return False
+    pod_uid_entries = [
+        env_entry
+        for env_entry in env_entries
+        if isinstance(env_entry, dict) and env_entry.get("name") == "HLTHPRT_WORKER_POD_UID"
+    ]
+    if len(pod_uid_entries) != 1:
+        return False
+    value_from = pod_uid_entries[0].get("valueFrom")
+    field_ref = value_from.get("fieldRef") if isinstance(value_from, dict) else None
+    return isinstance(field_ref, dict) and field_ref.get("fieldPath") == "metadata.uid"
+
+
+def _is_control_run_id_env_matching(k8s_job: dict[str, Any], run_id: str) -> bool:
+    if not run_id:
+        return False
+    container_by_field = _job_primary_container(k8s_job)
+    env_entries = container_by_field.get("env") if container_by_field is not None else None
+    if not isinstance(env_entries, list):
+        return False
+    run_id_entries = [
+        env_entry
+        for env_entry in env_entries
+        if isinstance(env_entry, dict) and env_entry.get("name") == "HLTHPRT_CONTROL_RUN_ID"
+    ]
+    if len(run_id_entries) != 1 or run_id_entries[0].get("valueFrom") is not None:
+        return False
+    return str(run_id_entries[0].get("value") or "").strip() == run_id
+
+
+def _is_eau_active_job_matching(
+    spec: WorkerSpec,
+    request: dict[str, Any] | None,
+    k8s_job: dict[str, Any],
+) -> bool:
+    request_by_field = request or {}
+    expected_target = _admitted_entity_address_unified_job(spec, request_by_field)
+    run_id = str(request_by_field.get("run_id") or "").strip()
+    if expected_target is None or not run_id or not _has_required_job_selector_labels(k8s_job, spec, request_by_field):
+        return False
+    from api.control_failed_worker_arq import job_worker_once_target
+
+    return (
+        not _is_job_deleting(k8s_job)
+        and job_worker_once_target(k8s_job, expected_worker_class=spec.worker_class) == expected_target
+        and _has_pod_uid_downward_env(k8s_job)
+        and _is_control_run_id_env_matching(k8s_job, run_id)
+    )
+
+
+def _is_eau_terminal_job_matching(
+    spec: WorkerSpec,
+    request: dict[str, Any] | None,
+    k8s_job: dict[str, Any],
+) -> bool:
+    request_by_field = request or {}
+    expected_target = _admitted_entity_address_unified_job(spec, request_by_field)
+    run_id = str(request_by_field.get("run_id") or "").strip()
+    if expected_target is None or not run_id or not _has_required_job_selector_labels(k8s_job, spec, request_by_field):
+        return False
+    from api.control_failed_worker_arq import is_legacy_burst_worker_job, job_worker_once_target
+
+    if (
+        job_worker_once_target(k8s_job, expected_worker_class=spec.worker_class) == expected_target
+        and _has_pod_uid_downward_env(k8s_job)
+        and _is_control_run_id_env_matching(k8s_job, run_id)
+    ):
+        return True
+    return is_legacy_burst_worker_job(k8s_job, expected_worker_class=spec.worker_class, run_id=run_id)
+
+
+def _is_eau_job_set_matching(
+    spec: WorkerSpec,
+    request: dict[str, Any] | None,
+    jobs: list[dict[str, Any]],
+) -> bool:
+    for job in jobs:
+        if _is_terminal_worker_job(job):
+            if not _is_eau_terminal_job_matching(spec, request, job):
+                return False
+        elif not _is_eau_active_job_matching(spec, request, job):
+            return False
+    return True
+
+
+def _kubernetes_get_with_deadline(path: str, *, deadline: float | None = None) -> dict[str, Any]:
+    if deadline is None:
+        return _kubernetes_request("GET", path)
+    remaining_seconds = deadline - time.monotonic()
+    if remaining_seconds <= 0.0:
+        raise _KubernetesApiError(0, "Kubernetes lookup deadline exceeded")
+    return _kubernetes_request("GET", path, timeout_seconds=remaining_seconds)
+
+
+def _kubernetes_worker_state(
+    spec: WorkerSpec,
+    launch_request: dict[str, Any] | None = None,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
     """Summarize Kubernetes jobs matching a worker spec and optional run."""
     state_base_dict = _kubernetes_worker_base(spec)
     if not _is_kubernetes_configured():
@@ -1174,7 +1562,7 @@ def _kubernetes_worker_state(spec: WorkerSpec, launch_request: dict[str, Any] | 
     namespace = _kubernetes_namespace()
     path = f"/apis/batch/v1/namespaces/{namespace}/jobs?{urllib.parse.urlencode({'labelSelector': selector})}"
     try:
-        body = _kubernetes_request("GET", path)
+        body = _kubernetes_get_with_deadline(path, deadline=deadline)
     except _KubernetesApiError as exc:
         return {
             **state_base_dict,
@@ -1187,12 +1575,138 @@ def _kubernetes_worker_state(spec: WorkerSpec, launch_request: dict[str, Any] | 
     jobs = [job_record for job_record in raw_job_records if isinstance(job_record, dict)]
     if not _is_scoped_job_set_matching(spec, launch_request, jobs, registry_read=launch_request is None):
         return {**state_base_dict, "job_status": "purpose_mismatch"}
-    state_map = _kubernetes_job_state(state_base_dict, jobs, spec, launch_request or {})
+    request_by_field = launch_request or {}
+    state_map = _kubernetes_job_state(state_base_dict, jobs, spec, request_by_field)
     if state_map["job_status"] == "failed":
-        failure = _kubernetes_worker_failure(namespace, selector)
-        if failure:
-            state_map["failure"] = failure
+        _attach_failed_worker_pod_details(
+            state_map, spec, namespace, selector, jobs, request_by_field, deadline=deadline
+        )
     return state_map
+
+
+def _attach_failed_worker_pod_details(
+    state_map: dict[str, Any],
+    spec: WorkerSpec,
+    namespace: str,
+    selector: str,
+    jobs: list[dict[str, Any]],
+    request_by_field: dict[str, Any],
+    *,
+    deadline: float | None = None,
+) -> None:
+    failure_by_field, are_all_pods_terminal, dead_pod_uids, pod_count, pod_entries = _kubernetes_failed_pod_summary(
+        namespace, selector, deadline=deadline
+    )
+    if failure_by_field:
+        state_map["failure"] = failure_by_field
+    if state_map.get("terminal_failed") is True:
+        state_map["terminal_failed"] = are_all_pods_terminal
+    state_map["dead_pod_uids"] = dead_pod_uids if are_all_pods_terminal else []
+    if pod_count is not None:
+        state_map["pod_count"] = pod_count
+    state_map["pod_uid_ownership_required"] = bool(jobs) and any(_has_pod_uid_downward_env(job) for job in jobs)
+    run_id = str(request_by_field.get("run_id") or "").strip()
+    if state_map.get("worker_class") == "process.EntityAddressUnified":
+        from api.control_failed_worker_arq import is_eau_pod_set_matching, is_legacy_burst_worker_job
+
+        expected_target = _admitted_entity_address_unified_job(spec, request_by_field) or ""
+        if (
+            run_id
+            and pod_entries is not None
+            and not is_eau_pod_set_matching(jobs, pod_entries, target_job_id=expected_target, run_id=run_id)
+        ):
+            state_map.update(
+                job_status="purpose_mismatch",
+                terminal_failed=False,
+                dead_pod_uids=[],
+                legacy_run_id_verified=False,
+            )
+            return
+        state_map["legacy_run_id_verified"] = bool(jobs) and all(
+            is_legacy_burst_worker_job(job, expected_worker_class="process.EntityAddressUnified", run_id=run_id)
+            for job in jobs
+        )
+    else:
+        state_map["legacy_run_id_verified"] = (
+            bool(jobs) and bool(run_id) and all(_is_control_run_id_env_matching(job, run_id) for job in jobs)
+        )
+
+
+def _kubernetes_failed_pod_summary(
+    namespace: str,
+    selector: str,
+    *,
+    deadline: float | None = None,
+) -> tuple[dict[str, Any] | None, bool, list[str], int | None, list[dict[str, Any]] | None]:
+    path = f"/api/v1/namespaces/{namespace}/pods?{urllib.parse.urlencode({'labelSelector': selector})}"
+    try:
+        body = _kubernetes_get_with_deadline(path, deadline=deadline)
+    except _KubernetesApiError as exc:
+        return {"lookup_status": "error", "message": str(exc)}, False, [], None, None
+    raw_entries = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(raw_entries, list) or any(not isinstance(pod_entry, dict) for pod_entry in raw_entries):
+        return None, False, [], None, None
+    failures = [failure for pod_entry in raw_entries if (failure := _pod_container_failure(pod_entry)) is not None]
+    are_all_pods_terminal = all(
+        isinstance(pod_entry.get("status"), dict) and pod_entry["status"].get("phase") in {"Succeeded", "Failed"}
+        for pod_entry in raw_entries
+    )
+    dead_pod_uids = sorted(
+        {
+            uid.strip()
+            for pod_entry in raw_entries
+            if isinstance(pod_entry.get("metadata"), dict)
+            and isinstance((uid := pod_entry["metadata"].get("uid")), str)
+            and uid.strip()
+        }
+    )
+    return (failures[-1] if failures else None), are_all_pods_terminal, dead_pod_uids, len(raw_entries), raw_entries
+
+
+def _has_job_condition(job: dict[str, Any], condition_type: str) -> bool:
+    status_dict = job.get("status")
+    conditions = status_dict.get("conditions") if isinstance(status_dict, dict) else None
+    if not isinstance(conditions, list) or any(not isinstance(cond, dict) for cond in conditions):
+        return False
+    return any(cond.get("type") == condition_type and cond.get("status") == "True" for cond in conditions)
+
+
+def _is_failed_terminal_worker_job(job: dict[str, Any]) -> bool:
+    return _is_terminal_worker_job(job) and _has_job_condition(job, "Failed")
+
+
+def _is_complete_terminal_worker_job(job: dict[str, Any]) -> bool:
+    return (
+        _is_terminal_worker_job(job) and _has_job_condition(job, "Complete") and not _has_job_condition(job, "Failed")
+    )
+
+
+def _classify_kubernetes_job_status(
+    jobs: list[dict[str, Any]],
+    *,
+    active: int,
+    succeeded: int,
+    failed: int,
+) -> tuple[str, bool]:
+    if not jobs:
+        return "missing", False
+    if active > 0:
+        if any(_has_job_condition(job, "FailureTarget") and not _is_failed_terminal_worker_job(job) for job in jobs):
+            return "failing", False
+        return "active", True
+    all_complete_terminal = all(_is_complete_terminal_worker_job(job) for job in jobs)
+    all_legacy_succeeded = (
+        failed == 0 and succeeded > 0 and all(not ((job.get("status") or {}).get("conditions")) for job in jobs)
+    )
+    if all_complete_terminal or all_legacy_succeeded:
+        return "succeeded", False
+    if any(_is_failed_terminal_worker_job(job) for job in jobs):
+        return "failed", False
+    if any(_has_job_condition(job, "FailureTarget") for job in jobs):
+        return "failing", False
+    if failed > 0:
+        return "retrying", False
+    return "missing", False
 
 
 def _kubernetes_job_state(
@@ -1201,7 +1715,7 @@ def _kubernetes_job_state(
     spec: WorkerSpec,
     launch_request: dict[str, Any],
 ) -> dict[str, Any]:
-    """Summarize counts and the latest matching Kubernetes job."""
+    """Summarize counts and condition-first status for matching Kubernetes jobs."""
     active = sum(int((job.get("status") or {}).get("active") or 0) for job in jobs)
     succeeded = sum(int((job.get("status") or {}).get("succeeded") or 0) for job in jobs)
     failed = sum(int((job.get("status") or {}).get("failed") or 0) for job in jobs)
@@ -1209,19 +1723,13 @@ def _kubernetes_job_state(
     latest_name = (
         (latest.get("metadata") or {}).get("name") if isinstance(latest, dict) else None
     ) or _worker_job_name(spec, launch_request or {})
-    if active:
-        job_status = "active"
-    elif failed:
-        job_status = "failed"
-    elif succeeded:
-        job_status = "succeeded"
-    else:
-        job_status = "missing"
+    job_status, is_running = _classify_kubernetes_job_status(jobs, active=active, succeeded=succeeded, failed=failed)
     return {
         **state_base_dict,
-        "running": active > 0,
+        "running": is_running,
         "job_name": latest_name,
         "job_status": job_status,
+        "terminal_failed": bool(jobs) and all(_is_failed_terminal_worker_job(job) for job in jobs),
         "active_jobs": active,
         "succeeded_jobs": succeeded,
         "failed_jobs": failed,
@@ -1291,17 +1799,21 @@ def _container_termination(container_status: dict[str, Any]) -> dict[str, Any] |
     return None
 
 
-def _kubernetes_label_selector(spec: WorkerSpec, payload: dict[str, Any]) -> str:
+def _kubernetes_selector_labels(spec: WorkerSpec, launch_request: dict[str, Any]) -> dict[str, str]:
     selector_label_map = {
         "app.kubernetes.io/managed-by": "healthporta-worker-launcher",
         "healthporta.com/engine": _ENGINE_LABEL,
         "healthporta.com/worker-class-hash": _label_hash(spec.worker_class),
         "healthporta.com/role": spec.role,
     }
-    run_id = str(payload.get("run_id") or "").strip()
+    run_id = str(launch_request.get("run_id") or "").strip()
     if run_id:
         selector_label_map["healthporta.com/run-id-hash"] = _label_hash(run_id)
-    return ",".join(f"{key}={value}" for key, value in selector_label_map.items())
+    return selector_label_map
+
+
+def _kubernetes_label_selector(spec: WorkerSpec, payload: dict[str, Any]) -> str:
+    return ",".join(f"{key}={value}" for key, value in _kubernetes_selector_labels(spec, payload).items())
 
 
 def _is_code_calibration_job(spec, payload):
@@ -1340,6 +1852,21 @@ def _worker_import_id(spec: WorkerSpec, payload: dict[str, Any]) -> str:
     return str(payload.get("import_id") or "").strip()
 
 
+def _single_job_target_environment(spec: WorkerSpec, launch_request: dict[str, Any]) -> list[dict[str, Any]]:
+    target_job_id = _single_job_worker_target(spec, launch_request)
+    if not target_job_id:
+        return []
+    entries: list[dict[str, Any]] = [{"name": "HLTHPRT_WORKER_ONCE_TARGET_JOB_ID", "value": target_job_id}]
+    if spec.worker_class == "process.EntityAddressUnified":
+        entries.append(
+            {
+                "name": "HLTHPRT_WORKER_POD_UID",
+                "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}},
+            }
+        )
+    return entries
+
+
 def _worker_job_environment(
     spec: WorkerSpec,
     launch_request: dict[str, Any],
@@ -1372,9 +1899,7 @@ def _worker_job_environment(
     if _is_code_calibration_job(spec, launch_request):
         env_list.append({"name": "HLTHPRT_PTG_CANDIDATE_AUDIT_JOB_TIMEOUT", "value": "385"})
     env_list.extend(network_import_worker_image.network_import_job_environment(spec, launch_request))
-    target_job_id = _single_job_worker_target(spec, launch_request)
-    if target_job_id:
-        env_list.append({"name": "HLTHPRT_WORKER_ONCE_TARGET_JOB_ID", "value": target_job_id})
+    env_list.extend(_single_job_target_environment(spec, launch_request))
     if spec.worker_class == "process.PTGHuge":
         env_list.append(
             {
@@ -2191,6 +2716,7 @@ def _uses_single_job_worker(spec: WorkerSpec) -> bool:
             "process.RegistryACASource",
             "process.ProviderDirectoryFHIR",
             "process.Geo",
+            "process.EntityAddressUnified",
         }
     )
 
@@ -2243,6 +2769,11 @@ def _single_job_worker_target(
         return identity[4]
     if not _uses_single_job_worker(spec):
         return None
+    if spec.worker_class == "process.EntityAddressUnified":
+        admitted_job_id = _admitted_entity_address_unified_job(spec, launch_payload)
+        if admitted_job_id is None:
+            raise ValueError("EntityAddressUnified worker requires exact admitted job")
+        return admitted_job_id
     queued_job_id = str(launch_payload.get("job_id") or "").strip()
     if queued_job_id:
         return queued_job_id
@@ -2344,7 +2875,7 @@ def _csv(raw: str) -> list[str]:
 
 
 def _worker_start_replicas(spec: WorkerSpec) -> int:
-    if spec.role != "start":
+    if spec.role != "start" or spec.worker_class == "process.EntityAddressUnified":
         return 1
     for item in _csv(os.getenv("HLTHPRT_WORKER_JOB_START_REPLICAS", "")):
         name, separator, raw_count = item.partition("=")
@@ -2429,6 +2960,67 @@ def _find_running_pid(spec: WorkerSpec) -> int | None:
         if " rg " in text or not _is_process_worker_spec_match(text, spec):
             continue
         raw_pid = text.split(None, 1)[0]
+        try:
+            pid = int(raw_pid)
+        except ValueError:
+            continue
+        if pid != os.getpid():
+            return pid
+    return None
+
+
+def _is_process_single_job_target_match(
+    process_text: str,
+    target_job_id: str,
+    *,
+    spec: WorkerSpec | None = None,
+) -> bool:
+    if not target_job_id or not _is_current_node_match(process_text):
+        return False
+    parts = process_text.split()
+    is_command_matched = False
+    for index, part in enumerate(parts[:-2]):
+        if part.endswith("main.py") and parts[index + 1] == "worker-once":
+            if spec is not None and parts[index + 2] != spec.worker_class:
+                continue
+            trailing_command_tokens = []
+            for token in parts[index + 3 :]:
+                if "=" in token and not token.startswith("-"):
+                    break
+                trailing_command_tokens.append(token)
+            if "--burst" not in trailing_command_tokens:
+                is_command_matched = True
+                break
+    if not is_command_matched:
+        return False
+    target_tokens = [token for token in parts if token.startswith("HLTHPRT_WORKER_ONCE_TARGET_JOB_ID=")]
+    return bool(target_tokens) and set(target_tokens) == {f"HLTHPRT_WORKER_ONCE_TARGET_JOB_ID={target_job_id}"}
+
+
+def _is_pid_target_match(pid: int | None, target_job_id: str, *, spec: WorkerSpec | None = None) -> bool:
+    if not pid or not target_job_id:
+        return False
+    try:
+        output = subprocess.check_output(
+            ["ps", "eww", "-p", str(pid), "-o", "command="], text=True, **_nucc_subprocess_options()
+        )
+    except Exception:
+        return False
+    return _is_process_single_job_target_match(output, target_job_id, spec=spec)
+
+
+def _find_running_target_pid(spec: WorkerSpec, target_job_id: str) -> int | None:
+    try:
+        output = subprocess.check_output(
+            ["ps", "eww", "-axo", "pid=,command="], text=True, **_nucc_subprocess_options()
+        )
+    except Exception:
+        return None
+    for line in output.splitlines():
+        process_line = line.strip()
+        if " rg " in process_line or not _is_process_single_job_target_match(process_line, target_job_id, spec=spec):
+            continue
+        raw_pid = process_line.split(None, 1)[0]
         try:
             pid = int(raw_pid)
         except ValueError:

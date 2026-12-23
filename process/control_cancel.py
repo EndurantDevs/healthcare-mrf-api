@@ -73,6 +73,9 @@ def _cancel_progress_by_name(
         attempt_id, attempt_started_at = attempt_pair
         cancel_progress_by_name["attempt_id"] = attempt_id
         cancel_progress_by_name["attempt_started_at"] = attempt_started_at
+        worker_pod_uid = current_progress.get("worker_pod_uid")
+        if type(worker_pod_uid) is str and worker_pod_uid and worker_pod_uid == worker_pod_uid.strip():
+            cancel_progress_by_name["worker_pod_uid"] = worker_pod_uid
     return cancel_progress_by_name
 
 
