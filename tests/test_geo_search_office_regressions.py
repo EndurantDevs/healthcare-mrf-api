@@ -599,7 +599,8 @@ def test_ngs_source_sql_aligns_partial_index_and_custom_null_premise_fallback():
     assert "a.type IN ('primary', 'secondary', 'practice', 'site')" in sql
     assert "COALESCE(a.premise_key, sb.premise_key)" in sql
     assert "COALESCE(cardinality(a.source_record_ids), 0)::integer AS srid_count" in sql
-    assert "true::boolean AS is_inferred_npi" in sql
+    assert "COALESCE(a.npi, a.inferred_npi)" in sql
+    assert "(a.npi IS NULL) AS is_inferred_npi" in sql
 
 
 def _install_repin_stubs(monkeypatch, cand_schema: str, repinned_base: CompactAddressRelation, events: list) -> None:

@@ -966,6 +966,29 @@ SELECT om.npi, om.office_key, array_agg(DISTINCT e.location_key ORDER BY e.locat
         await connection.execute(f"DROP TABLE IF EXISTS {expanded_relation}")
 
 
+_PGS_CANDIDATE_SELECT_COLUMNS: tuple[str, ...] = (
+    "c.npi",
+    "c.premise_key::text AS premise_key",
+    "c.address_key::text AS address_key",
+    "c.location_key",
+    "c.entity_type",
+    "c.type",
+    "c.address_precision",
+    "c.first_line",
+    "c.second_line",
+    "c.formatted_address",
+    f"c.{ADDRESS_SCORE_COLUMN}",
+    f"c.{SOURCE_COUNT_COLUMN}",
+    "c.distinct_payer_count",
+    "c.distinct_fhir_payer_count",
+    "c.srid_count",
+    "c.is_pmb",
+    "c.is_inferred_npi",
+    "c.has_conflicting_premise",
+    "c.is_visible_eligible",
+)
+
+
 async def _populate_office_map(
     connection,
     schema: str,
@@ -1005,6 +1028,7 @@ async def _populate_office_map(
             office_map_table_name=office_map_name,
             candidates_relation=staged_candidates,
             projection_name="provider_geo_search",
+            candidate_columns=_PGS_CANDIDATE_SELECT_COLUMNS,
         )
         await connection.execute(f"DROP TABLE IF EXISTS {staged_candidates}")
     await connection.execute(f"CREATE UNIQUE INDEX ON {office_map} (npi, address_key)")
