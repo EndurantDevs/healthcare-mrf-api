@@ -3456,6 +3456,29 @@ async def startup(ctx):
         ctx["context"]["import_date"] = datetime.datetime.utcnow().strftime("%Y%m%d")
 
 
+async def _vacuum_analyze_mrf_staging_tables(db_schema: str, stage_tables: tuple[str, ...]) -> None:
+    """Populate visibility maps and planner stats on freshly indexed MRF staging tables."""
+    for stage_table in stage_tables:
+        vacuum_started = time.monotonic()
+        await db.execute_ddl(f"VACUUM (ANALYZE, TRUNCATE OFF) {db_schema}.{stage_table};")
+        visibility = await db.first(
+            "SELECT relallvisible, relpages FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = :schema AND c.relname = :table",
+            schema=db_schema,
+            table=stage_table,
+        )
+        relallvisible, relpages = (visibility[0], visibility[1]) if visibility is not None else (None, None)
+        logger.info(
+            "MRF staging table vacuum analyzed: table=%s.%s elapsed_seconds=%.3f relallvisible=%s relpages=%s",
+            db_schema,
+            stage_table,
+            time.monotonic() - vacuum_started,
+            relallvisible,
+            relpages,
+        )
+
+
 async def _publish_mrf_table_generation(import_date: str, db_schema: str):
     """Rotate the closed MRF family and record its generation atomically."""
 
@@ -3788,12 +3811,19 @@ async def publish_initial_generation(ctx, task):
 
     serving_indexes_started = time.monotonic()
     npi_stage = make_class(PlanNPIRaw, import_date, schema_override=db_schema)
+    tier_stage = make_class(PlanNetworkTierRaw, import_date, schema_override=db_schema)
     await _create_named_indexes(npi_stage, db_schema, names={"issuer_year_checksum_npi"})
     await _create_named_indexes(mrf_address_stage, db_schema)
     await _create_named_indexes(mrf_evidence_stage, db_schema)
-    await db.status(f"ANALYZE {db_schema}.{npi_stage.__tablename__};")
-    await db.status(f"ANALYZE {db_schema}.{mrf_address_stage.__tablename__};")
-    await db.status(f"ANALYZE {db_schema}.{mrf_evidence_stage.__tablename__};")
+    await _vacuum_analyze_mrf_staging_tables(
+        db_schema,
+        (
+            npi_stage.__tablename__,
+            tier_stage.__tablename__,
+            mrf_address_stage.__tablename__,
+            mrf_evidence_stage.__tablename__,
+        ),
+    )
     record_finalize_phase("mrf_serving_indexes", serving_indexes_started)
 
     publication_started = time.monotonic()
