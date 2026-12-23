@@ -217,7 +217,7 @@ async def entity_address_cutover_transaction(
         return
     async with preserve_transaction_sql_settings(
         database,
-        ["lock_timeout"],
+        ["lock_timeout", "synchronous_commit"],
         quote_literal,
     ):
         await database.status(f"SET LOCAL lock_timeout = {quote_literal(lock_timeout)};")
