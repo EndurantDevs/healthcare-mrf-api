@@ -204,6 +204,31 @@ async def test_parallel_loo_ctas_and_lpt_indexes_match_sequential_bit_for_bit(co
 
 
 @pytest.mark.asyncio
+async def test_geo_search_location_key_not_null_before_index_build(compact_db, monkeypatch):
+    """location_key is NOT NULL before PK attachment on both initial and parallel CTAS paths."""
+    conn = compact_db.connection
+    layout = compact_db.second_layout
+    copy_target, control_schema = await _setup_provenance_fixture(conn, compact_db)
+    pre_pk_not_null_flags: list[bool] = []
+    original_build = search.build_geo_search_indexes_parallel
+
+    async def _inspect_before_indexes(connection, qualified_table, jobs, *, table_name, index_pool=None):
+        is_not_null = await connection.fetchval(
+            "SELECT attnotnull FROM pg_catalog.pg_attribute "
+            "WHERE attrelid = to_regclass($1::text) AND attname = 'location_key' AND NOT attisdropped",
+            qualified_table,
+        )
+        pre_pk_not_null_flags.append(bool(is_not_null))
+        return await original_build(connection, qualified_table, jobs, table_name=table_name, index_pool=index_pool)
+
+    monkeypatch.setattr(search, "build_geo_search_indexes_parallel", _inspect_before_indexes)
+    monkeypatch.setattr(geo_parallel, "_MIN_PARALLEL_LOO_PAGES", 1)
+    await _run_geo_build_snapshot(conn, copy_target, layout, control_schema, use_parallel=False)
+    await _run_geo_build_snapshot(conn, copy_target, layout, control_schema, use_parallel=True)
+    assert pre_pk_not_null_flags == [True, True]
+
+
+@pytest.mark.asyncio
 async def test_held_phase_falls_back_to_sequential_without_deadlock(compact_db, monkeypatch):
     """Under held_phase, commit_phase_delta returns 0 and parallel workers never touch uncommitted DDL."""
     conn = compact_db.connection

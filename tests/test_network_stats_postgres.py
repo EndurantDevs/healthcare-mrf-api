@@ -1007,3 +1007,134 @@ async def test_multibyte_nucc_bounds_and_savepoint_rollback_postgres(slice_db, m
             f'FROM "{copy_target.schema_name}".network_stats_specialty_dim'
         )
         assert max_key_octets <= 256 and max_label_octets <= 512
+
+
+_EMPTY_STATS_CHECKS = {
+    "orphan_specialty_rows": False,
+    "orphan_state_specialty_rows": False,
+    "orphan_state_networks": False,
+    "orphan_specialty_networks": False,
+    "orphan_state_specialty_states": False,
+    "state_count_mismatch": False,
+    "leftover_stage_tables": False,
+    "specialty_dim_rows": 0,
+    "summary_rows": 0,
+    "state_rows": 0,
+    "specialty_rows": 0,
+    "state_specialty_rows": 0,
+}
+
+
+async def _seed_valid_stats_invariant_rows(connection, quoted_schema: str) -> None:
+    await connection.execute(
+        f"INSERT INTO {quoted_schema}.network_stats_specialty_dim VALUES (1, 'taxonomy', '207Q00000X', 'Family', 1)"
+    )
+    await connection.execute(
+        f"INSERT INTO {quoted_schema}.network_stats_summary VALUES (10, 1, 1, 0, 1, 0, 1, 1, 1, ARRAY['CA'], 1, ARRAY['CA'], 1, 1)"
+    )
+    await connection.execute(
+        f"INSERT INTO {quoted_schema}.network_stats_state VALUES (10, 'CA', true, 1, 1, 0, 1, 1, 1, 1)"
+    )
+    await connection.execute(f"INSERT INTO {quoted_schema}.network_stats_specialty VALUES (10, 1, 1, 1, 1, 1, 1, 1)")
+    await connection.execute(
+        f"INSERT INTO {quoted_schema}.network_stats_state_specialty VALUES (10, 'CA', 1, 1, 1, 1, 1)"
+    )
+
+
+async def _assert_single_stats_invariant_fault(connection, quoted_schema: str, schema_name: str, invariant_sql: str):
+    import json
+
+    fault_specs = (
+        (
+            "orphan_specialty_rows",
+            f"INSERT INTO {quoted_schema}.network_stats_specialty VALUES (10, 2, 1, 1, 1, 1, 1, 1)",
+        ),
+        (
+            "orphan_state_specialty_rows",
+            f"INSERT INTO {quoted_schema}.network_stats_state_specialty VALUES (10, 'CA', 2, 1, 1, 1, 1)",
+        ),
+        (
+            "orphan_state_networks",
+            f"INSERT INTO {quoted_schema}.network_stats_state VALUES (99, 'TX', false, 1, 1, 0, 1, 1, 1, 1)",
+        ),
+        (
+            "orphan_specialty_networks",
+            f"INSERT INTO {quoted_schema}.network_stats_specialty VALUES (99, 1, 1, 1, 1, 1, 1, 1)",
+        ),
+        (
+            "orphan_state_specialty_states",
+            f"INSERT INTO {quoted_schema}.network_stats_state_specialty VALUES (10, 'NV', 1, 1, 1, 1, 1)",
+        ),
+        (
+            "state_count_mismatch",
+            f"UPDATE {quoted_schema}.network_stats_summary SET state_count = 2, states = ARRAY['CA','NV']",
+        ),
+    )
+    boolean_flags = tuple(flag for flag, _sql in fault_specs)
+    for expected_flag, sql_stmt in fault_specs:
+        with pytest.raises(RuntimeError, match="rollback_probe"):
+            async with connection.transaction():
+                await connection.execute(sql_stmt)
+                observed = json.loads(await connection.fetchval(invariant_sql, schema_name))
+                assert [flag for flag in boolean_flags if observed[flag] is True] == [expected_flag]
+                raise RuntimeError("rollback_probe")
+
+
+@pytest.mark.asyncio
+async def test_invariant_anti_join_single_scan_reports_empty_clean_and_orphans(slice_db):
+    """Consolidated invariant anti-join matches empty, valid, and each isolated orphan/mismatch flag."""
+    import json
+
+    from process.network_stats_sql import create_stats_indexes_sql, create_stats_tables_sql, invariant_anti_join_sql
+
+    connection = slice_db.connection
+    schema_name = f"stats_inv_{uuid4().hex}"
+    quoted_schema = f'"{schema_name}"'
+    await connection.execute(f"CREATE SCHEMA {quoted_schema}")
+    try:
+        for ddl in (*create_stats_tables_sql(schema_name), *create_stats_indexes_sql(schema_name)):
+            await connection.execute(ddl)
+        invariant_sql = invariant_anti_join_sql(schema_name)
+        assert json.loads(await connection.fetchval(invariant_sql, schema_name)) == _EMPTY_STATS_CHECKS
+
+        await _seed_valid_stats_invariant_rows(connection, quoted_schema)
+        expected_clean_by_field = {
+            **_EMPTY_STATS_CHECKS,
+            "specialty_dim_rows": 1,
+            "summary_rows": 1,
+            "state_rows": 1,
+            "specialty_rows": 1,
+            "state_specialty_rows": 1,
+        }
+        assert json.loads(await connection.fetchval(invariant_sql, schema_name)) == expected_clean_by_field
+        await _assert_single_stats_invariant_fault(connection, quoted_schema, schema_name, invariant_sql)
+    finally:
+        await connection.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")
+
+
+@pytest.mark.asyncio
+async def test_stats_verify_logs_failed_outcome_when_invariant_fails(slice_db, caplog):
+    """stats_verify must log outcome=failed rather than outcome=ok when invariant checks reject."""
+    import logging
+
+    from process import network_stats_sql
+    from process.network_stats_contract import NetworkStatsError
+
+    connection = slice_db.connection
+    schema_name = f"stats_log_{uuid4().hex}"
+    quoted_schema = f'"{schema_name}"'
+    await connection.execute(f"CREATE SCHEMA {quoted_schema}")
+    try:
+        for ddl in network_stats_sql.create_stats_tables_sql(schema_name):
+            await connection.execute(ddl)
+        await connection.execute(
+            f"INSERT INTO {quoted_schema}.network_stats_specialty VALUES (99, 1, 1, 1, 1, 1, 1, 1)"
+        )
+        with caplog.at_level(logging.INFO, logger="process.registry_network_import_progress"):
+            with pytest.raises(NetworkStatsError):
+                await stats_builder._index_and_verify(connection, schema_name)
+        verify_lines = [record.getMessage() for record in caplog.records if "'stats_verify'" in record.getMessage()]
+        assert verify_lines and "outcome=failed" in verify_lines[-1]
+        assert all("outcome=ok" not in line for line in verify_lines)
+    finally:
+        await connection.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")

@@ -217,6 +217,22 @@ async def network_publication_step(label, *, unit="phase", done=0, total=None):
         await progress.emit()
 
 
+def log_substep_elapsed(
+    label: str, elapsed_s: float, *, outcome: str = "ok", metrics: dict[str, int] | None = None
+) -> None:
+    """Emit a fixed-label monotonic substep timing entry containing only scalar counters."""
+    suffix = ""
+    if metrics:
+        suffix = " " + " ".join(f"{key}={int(value)}" for key, value in sorted(metrics.items()))
+    logger.info(
+        "registry_publication_phase_elapsed kind=substep label=%r outcome=%s elapsed_s=%.2f%s",
+        label,
+        outcome,
+        elapsed_s,
+        suffix,
+    )
+
+
 async def network_source_mapped(*, batch=False):
     """Count completed mappings and coalesce status writes from small native sources."""
     progress = NETWORK_PROGRESS.get()

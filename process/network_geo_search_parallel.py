@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -20,6 +21,7 @@ from process.network_phase_transactions import (
     fetch_parallel_val,
     optional_build_settings_scope,
 )
+from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 LOO_SCORES_TABLE = "network_geo_search_loo_scores"
@@ -675,10 +677,12 @@ async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: i
                     job = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
+                started = time.monotonic()
                 async with worker_conn.transaction():
                     await disable_coordinator_timeouts(worker_conn)
                     async with build_settings_scope(worker_conn, extra_settings=job.extra_settings):
                         await worker_conn.execute(job.statement)
+                log_substep_elapsed(f"index:{job.name}", time.monotonic() - started)
                 completed_jobs.append(job.name)
 
     tasks: list[asyncio.Task[None]] = []
