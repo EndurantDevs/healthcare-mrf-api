@@ -28,6 +28,8 @@ from process.registry_imported_source_inventory import (
 )
 from process.registry_imported_source_reuse import (
     ImportedSourcePreparation,
+    _declared_graph_policy,
+    compatible_source_edition,
     completed_capture,
     imported_source_capture_id,
     is_compatible_typed_recipe,
@@ -364,9 +366,43 @@ async def _require_cumulative_delta_pairs(connection, recipe, previous):
         raise ValueError("registry_delta_predecessor_positives_lost")
 
 
+_REUSE_CONTEXT_VAR: ContextVar[tuple | None] = ContextVar("fhir_reuse_context", default=None)
+
+
+def _recipe_compat_key(descriptor, policy):
+    from process.network_fhir_source_witness_contract import digest
+
+    return digest(compatible_source_edition(descriptor)), digest(policy)
+
+
+def _build_typed_recipe_index(previous):
+    from process.registry_imported_source_reuse import graph_policy
+
+    index_by_key = defaultdict(list)
+    for recipe in previous:
+        if type(recipe.source_pin) is not PinnedTypedFHIRMembershipSource:
+            continue
+        pin = recipe.source_pin
+        key = _recipe_compat_key(pin.catalog_descriptor, _declared_graph_policy(pin.capture["graph"]))
+        index_by_key[key].append(recipe)
+    return index_by_key, graph_policy
+
+
+def _matching_typed_recipes(previous, descriptor, recipe_index=None):
+    if recipe_index is None:
+        return [recipe for recipe in previous if is_compatible_typed_recipe(recipe, descriptor, None)]
+    index_by_key, policy_fn = recipe_index
+    if not index_by_key:
+        return ()
+    key = _recipe_compat_key(descriptor, policy_fn(descriptor["coordinates"]["source_id"]))
+    return index_by_key.get(key, ())
+
+
 async def _capture_or_reuse_fhir(capture_transaction, runtime, descriptor, observed_at, previous):
     """Reuse an unchanged edition or commit its validated replacement."""
-    matching_recipes = [recipe for recipe in previous if is_compatible_typed_recipe(recipe, descriptor, None)]
+    reuse_ctx = _REUSE_CONTEXT_VAR.get()
+    recipe_index, date_reuse_cache = reuse_ctx if reuse_ctx is not None else (None, None)
+    matching_recipes = _matching_typed_recipes(previous, descriptor, recipe_index)
     if len(matching_recipes) > 1:
         raise ValueError("registry_imported_preparation_predecessor_ambiguous")
     recipe = matching_recipes[0] if matching_recipes else None
@@ -378,9 +414,18 @@ async def _capture_or_reuse_fhir(capture_transaction, runtime, descriptor, obser
         )
         if is_current_date and not is_delta_positive_catalog_descriptor(descriptor):
             return recipe, False
+    cache_key = id(recipe) if recipe is not None else None
+    cached_date_ok = date_reuse_cache.get(cache_key) if date_reuse_cache is not None and cache_key is not None else None
+    if cached_date_ok is True and not is_delta_positive_catalog_descriptor(descriptor):
+        return recipe, False
     async with capture_transaction() as connection:
-        if recipe is not None and await can_reuse_imported_capture_date(
-            connection, recipe.source_pin.capture, effective_date
+        if (
+            recipe is not None
+            and cached_date_ok is not False
+            and (
+                cached_date_ok is True
+                or await can_reuse_imported_capture_date(connection, recipe.source_pin.capture, effective_date)
+            )
         ):
             is_new = False
         else:
@@ -405,16 +450,70 @@ async def _cancel_capture_workers(workers):
     await asyncio.gather(*workers, return_exceptions=True)
 
 
-def _is_instant_reusable_fhir(descriptor, observed_at, previous) -> bool:
+def _is_instant_reusable_fhir(descriptor, observed_at, previous, *, recipe_index=None, date_reuse_cache=None) -> bool:
     """Return True when a descriptor can be reused without opening a capture transaction or Rust buffer."""
     if is_delta_positive_catalog_descriptor(descriptor):
         return False
-    matching_recipes = [recipe for recipe in previous if is_compatible_typed_recipe(recipe, descriptor, None)]
+    matching_recipes = _matching_typed_recipes(previous, descriptor, recipe_index)
     if len(matching_recipes) != 1:
         return False
+    recipe = matching_recipes[0]
     effective_date = current_imported_effective_date(observed_at[:10])
-    graph = matching_recipes[0].source_pin.capture["graph"]
-    return graph["origin"]["semantic_projection_as_of"] is not None or graph["membership_as_of"] == effective_date
+    graph = recipe.source_pin.capture["graph"]
+    if graph["origin"]["semantic_projection_as_of"] is not None or graph["membership_as_of"] == effective_date:
+        return True
+    return date_reuse_cache is not None and date_reuse_cache.get(id(recipe)) is True
+
+
+async def _precheck_undated_reuse(capture_transaction, eligible_descriptors, observed_at, previous, recipe_index):
+    """Run lightweight date-boundary checks for undated predecessors before reserving heavy memory."""
+    effective_date = current_imported_effective_date(observed_at[:10])
+    pending_entries = []
+    for index, descriptor in enumerate(eligible_descriptors):
+        if is_delta_positive_catalog_descriptor(descriptor):
+            continue
+        matching_recipes = _matching_typed_recipes(previous, descriptor, recipe_index)
+        if len(matching_recipes) != 1:
+            continue
+        recipe = matching_recipes[0]
+        graph = recipe.source_pin.capture["graph"]
+        if graph["origin"]["semantic_projection_as_of"] is not None or graph["membership_as_of"] == effective_date:
+            continue
+        pending_entries.append((index, descriptor, recipe))
+    if not pending_entries:
+        return {}
+    progress = NETWORK_PROGRESS.get()
+    date_reuse_by_recipe_id = {}
+    async with capture_transaction() as connection:
+        for index, descriptor, recipe in pending_entries:
+            try:
+                date_reuse_by_recipe_id[id(recipe)] = await can_reuse_imported_capture_date(
+                    connection, recipe.source_pin.capture, effective_date
+                )
+            except Exception as error:
+                if progress is not None:
+                    progress.source_failed(index, descriptor, error)
+                raise
+    return date_reuse_by_recipe_id
+
+
+async def _prepare_fhir_reuse_state(capture_transaction, eligible_descriptors, observed_at, previous):
+    """Build predecessor lookup state and weight predicate for one FHIR capture pass."""
+    recipe_index = _build_typed_recipe_index(previous)
+    date_reuse_by_recipe_id = await _precheck_undated_reuse(
+        capture_transaction, eligible_descriptors, observed_at, previous, recipe_index
+    )
+
+    def _descriptor_weight(desc):
+        return (
+            0
+            if _is_instant_reusable_fhir(
+                desc, observed_at, previous, recipe_index=recipe_index, date_reuse_cache=date_reuse_by_recipe_id
+            )
+            else _capture_memory_weight(desc)
+        )
+
+    return recipe_index, date_reuse_by_recipe_id, _descriptor_weight
 
 
 async def _next_fhir_descriptor(pending_descriptors, budget, weight_fn):
@@ -470,6 +569,9 @@ async def _prepare_fhir_recipes(
         progress.total = len(eligible_descriptors)
         await network_import_stage("FHIR graph capture")
     indexed_descriptors = list(enumerate(eligible_descriptors))
+    recipe_index, date_reuse_cache, weight_fn = await _prepare_fhir_reuse_state(
+        capture_transaction, eligible_descriptors, observed_at, previous
+    )
     exports = runtime.capture_source_exports or (runtime.source_export,)
     if len(exports) > 1:
         indexed_descriptors.sort(key=lambda entry: _capture_size(entry[1]), reverse=True)
@@ -477,9 +579,6 @@ async def _prepare_fhir_recipes(
     recipes_by_index = {}
     budget = (
         (memory_budget or _CAPTURE_MEMORY_BUDGET_VAR.get() or _WeightedMemoryBudget()) if len(exports) > 1 else None
-    )
-    weight_fn = lambda desc: (
-        0 if _is_instant_reusable_fhir(desc, observed_at, previous) else _capture_memory_weight(desc)
     )
 
     async def capture_worker(source_export):
@@ -491,9 +590,13 @@ async def _prepare_fhir_recipes(
                 return
             index, descriptor = entry
             try:
-                recipes_by_index[index] = await _capture_or_reuse_fhir(
-                    capture_transaction, capture_runtime, descriptor, observed_at, previous
-                )
+                ctx_token = _REUSE_CONTEXT_VAR.set((recipe_index, date_reuse_cache))
+                try:
+                    recipes_by_index[index] = await _capture_or_reuse_fhir(
+                        capture_transaction, capture_runtime, descriptor, observed_at, previous
+                    )
+                finally:
+                    _REUSE_CONTEXT_VAR.reset(ctx_token)
             except BaseException as error:
                 await _abort_fhir_queue(pending_descriptors, budget)
                 if progress is not None and isinstance(error, Exception):
@@ -552,7 +655,9 @@ async def _prepare_source_families(capture_transaction, runtime, generation, des
         chosen = _choose_family_error(error, workers)
         if not workers[1].cancelled() and workers[1].exception() is chosen:
             await network_import_stage("Native source preparation")
-        raise chosen from None if chosen is not error else error
+        if chosen is error:
+            raise
+        raise chosen from chosen.__cause__
 
 
 async def prepare_imported_source_recipes(capture_transaction, *, request_id, envelope, source_runtime, control_schema):

@@ -466,50 +466,51 @@ async def _prepare_mapping_bindings(connection, bindings, arguments, *, typed):
     from process.registry_imported_catalog_bindings import require_valid_catalog_bindings
 
     relation = "pg_temp." + _identifier("typed_network_bindings_" + uuid4().hex)
-    if typed:
-        await connection.execute(
-            "CREATE TEMP TABLE "
-            + relation
-            + "(source_key text,source_generation text,network_id integer)"
-            + _binding_lifetime(connection)
-        )
-        selected = await connection.fetchrow(
-            "WITH "
-            + bindings
-            + ", stored AS (INSERT INTO "
-            + relation
-            + " SELECT source_key,source_scope->>'source_generation',network_id FROM approved_network_bindings "
-            "WHERE NOT (SELECT invalid FROM binding_check)) SELECT (SELECT invalid FROM binding_check) AS invalid,"
-            + _graph_scope_valid(True, False, typed=True)
-            + " AS valid,count(*) AS binding_count FROM approved_network_bindings "
-            "WHERE NOT (SELECT invalid FROM binding_check)",
-            *arguments,
-        )
-        require_valid_catalog_bindings(selected["invalid"])
-    else:
-        from process.network_fhir_plan_tier_graph import validate_plan_tier_graph_bindings
+    async with optional_build_settings_scope(connection):
+        if typed:
+            await connection.execute(
+                "CREATE TEMP TABLE "
+                + relation
+                + "(source_key text,source_generation text,network_id integer)"
+                + _binding_lifetime(connection)
+            )
+            selected = await connection.fetchrow(
+                "WITH "
+                + bindings
+                + ", stored AS (INSERT INTO "
+                + relation
+                + " SELECT source_key,source_scope->>'source_generation',network_id FROM approved_network_bindings "
+                "WHERE NOT (SELECT invalid FROM binding_check)) SELECT (SELECT invalid FROM binding_check) AS invalid,"
+                + _graph_scope_valid(True, False, typed=True)
+                + " AS valid,count(*) AS binding_count FROM approved_network_bindings "
+                "WHERE NOT (SELECT invalid FROM binding_check)",
+                *arguments,
+            )
+            require_valid_catalog_bindings(selected["invalid"])
+        else:
+            from process.network_fhir_plan_tier_graph import validate_plan_tier_graph_bindings
 
-        await validate_plan_tier_graph_bindings(connection, bindings, arguments)
-        selected = await connection.fetchrow(
-            "WITH "
-            + bindings
-            + " SELECT "
-            + _graph_scope_valid(True, True)
-            + " AS valid,count(*) AS binding_count FROM approved_network_bindings",
-            *arguments,
-        )
-    require(selected["valid"] is True, "approved_catalog_scope")
-    if not typed:
-        await connection.execute(
-            "CREATE TEMP TABLE "
-            + relation
-            + _binding_lifetime(connection)
-            + " AS SELECT * FROM "
-            + _mapping_binding_rows(bindings),
-            *arguments[:-1],
-        )
-    await connection.execute("CREATE INDEX ON " + relation + "(source_key,source_generation)")
-    await connection.execute("ANALYZE " + relation)
+            await validate_plan_tier_graph_bindings(connection, bindings, arguments)
+            selected = await connection.fetchrow(
+                "WITH "
+                + bindings
+                + " SELECT "
+                + _graph_scope_valid(True, True)
+                + " AS valid,count(*) AS binding_count FROM approved_network_bindings",
+                *arguments,
+            )
+        require(selected["valid"] is True, "approved_catalog_scope")
+        if not typed:
+            await connection.execute(
+                "CREATE TEMP TABLE "
+                + relation
+                + _binding_lifetime(connection)
+                + " AS SELECT * FROM "
+                + _mapping_binding_rows(bindings),
+                *arguments[:-1],
+            )
+        await connection.execute("CREATE INDEX ON " + relation + "(source_key,source_generation)")
+        await connection.execute("ANALYZE " + relation)
     return _PreparedBindingRows(relation, selected["binding_count"]), (arguments[-1],)
 
 
@@ -517,38 +518,39 @@ async def _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pai
     """Load graph-scoped approved network bindings and matched office keys into Rust."""
     generation = arguments[-1]
 
-    if isinstance(bindings, _PreparedBindingRows):
-        if bindings.count > 0:
+    async with optional_build_settings_scope(connection):
+        if isinstance(bindings, _PreparedBindingRows):
+            if bindings.count > 0:
+                await copy_from_query_to_consumer(
+                    connection,
+                    f"SELECT source_key::text,network_id::integer FROM {bindings.relation} WHERE source_generation=$1::text "
+                    'ORDER BY source_key COLLATE "C",network_id',
+                    generation,
+                    consume=pair_mapper.feed_approved_copy_bytes,
+                )
+                pair_mapper.finish_approved()
+        else:
+            original = await connection.fetchval("SHOW enable_nestloop")
+            await connection.execute("SET LOCAL enable_nestloop=off")
+            generation_param = f"${len(arguments)}::text"
             await copy_from_query_to_consumer(
                 connection,
-                f"SELECT source_key::text,network_id::integer FROM {bindings.relation} WHERE source_generation=$1::text "
-                'ORDER BY source_key COLLATE "C",network_id',
-                generation,
+                "SELECT source_key::text,network_id::integer FROM "
+                + _mapping_binding_rows(bindings)
+                + f' b WHERE b.source_generation={generation_param} ORDER BY b.source_key COLLATE "C",b.network_id',
+                *arguments,
                 consume=pair_mapper.feed_approved_copy_bytes,
             )
+            await connection.execute("SELECT set_config('enable_nestloop',$1,true)", original)
             pair_mapper.finish_approved()
-    else:
-        original = await connection.fetchval("SHOW enable_nestloop")
-        await connection.execute("SET LOCAL enable_nestloop=off")
-        generation_param = f"${len(arguments)}::text"
+
         await copy_from_query_to_consumer(
             connection,
-            "SELECT source_key::text,network_id::integer FROM "
-            + _mapping_binding_rows(bindings)
-            + f' b WHERE b.source_generation={generation_param} ORDER BY b.source_key COLLATE "C",b.network_id',
-            *arguments,
-            consume=pair_mapper.feed_approved_copy_bytes,
+            f"SELECT provider_id::text,location_id::uuid FROM {mapping.relation('bindings')} "
+            "WHERE provider_system='npi' ORDER BY provider_id COLLATE \"C\",location_id",
+            consume=pair_mapper.feed_office_bindings_copy_bytes,
         )
-        await connection.execute("SELECT set_config('enable_nestloop',$1,true)", original)
-        pair_mapper.finish_approved()
-
-    await copy_from_query_to_consumer(
-        connection,
-        f"SELECT provider_id::text,location_id::uuid FROM {mapping.relation('bindings')} "
-        "WHERE provider_system='npi' ORDER BY provider_id COLLATE \"C\",location_id",
-        consume=pair_mapper.feed_office_bindings_copy_bytes,
-    )
-    pair_mapper.finish_office_bindings()
+        pair_mapper.finish_office_bindings()
 
 
 async def _unmatched_pair_totals(connection, stage, pair_mapper):
@@ -1046,7 +1048,7 @@ async def _finish_mapping(connection, prepared, address_source, matches, control
     return await _finalize_mapping_record(connection, prepared, totals, address_source, has_membership_stage=False)
 
 
-_FROZEN_FACT_READERS = 2
+_FROZEN_FACT_READERS = 3
 
 
 async def _cancel_and_drain_prefetch(in_flight_by_index):

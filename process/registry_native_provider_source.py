@@ -313,9 +313,10 @@ async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_r
     capture_by_field["capture_sha256"] = digest(capture_by_field)
     await freeze_native_provider_snapshot(writer, spec.schema, owner_role, runtime_roles)
     encoded = CONTRACT + ":" + json.dumps(capture_by_field, sort_keys=True, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) > 262_144:
+        raise ValueError("registry_native_provider_capture_changed")
     await writer.execute(f"COMMENT ON SCHEMA {namespace} IS '" + encoded.replace("'", "''") + "'")
     pin = PinnedNativeProviderMembershipSource(capture_by_field, spec.coordinates, digest(spec.descriptor))
-    await require_native_provider_capture(writer, pin, verify_content=False)
     return RegistrySourceMembershipRecipe(pin, spec.coordinates), True
 
 
@@ -611,6 +612,22 @@ class _ACABinaryDemuxer:
             self._shared_file = None
 
 
+async def _needs_low_visibility_hash_scan(source_connection, namespace, key_count):
+    """Prefer a parallel sequential scan when a large plan_npi_raw has poor visibility."""
+    if key_count < 16:
+        return False
+    stats = await source_connection.fetchrow(
+        "SELECT COALESCE(c.relpages, 0)::bigint AS rel_pages, COALESCE(c.relallvisible, 0)::bigint AS all_visible "
+        "FROM pg_catalog.pg_class c WHERE c.oid = to_regclass($1::text)",
+        f"{namespace}.plan_npi_raw",
+    )
+    if stats is None:
+        return False
+    rel_pages = int(stats["rel_pages"])
+    all_visible = int(stats["all_visible"])
+    return rel_pages >= 10_000 and all_visible * 2 < rel_pages
+
+
 async def _stream_aca_batch(source_connection, missing_specs):
     """Stream all uncached ACA issuer-year provider facts in a single mrf.plan_npi_raw scan."""
     await require_native_source_head(source_connection, missing_specs[0].descriptor)
@@ -626,6 +643,15 @@ async def _stream_aca_batch(source_connection, missing_specs):
             checksums.append(definition["checksum"])
             source_keys.append(source_key)
             slot_indices.append(batch_slot)
+    extra_settings = (
+        (
+            ("enable_indexonlyscan", "off"),
+            ("enable_indexscan", "off"),
+            ("enable_bitmapscan", "off"),
+        )
+        if await _needs_low_visibility_hash_scan(source_connection, namespace, len(issuer_ids))
+        else ()
+    )
     demuxer = _ACABinaryDemuxer(len(missing_specs), ordered=True)
     query = (
         'SELECT DISTINCT wanted.slot,wanted.source_key COLLATE "C" AS source_key,raw.npi FROM '
@@ -638,7 +664,7 @@ async def _stream_aca_batch(source_connection, missing_specs):
         "ORDER BY wanted.slot,source_key,raw.npi"
     )
     try:
-        async with build_settings_scope(source_connection):
+        async with build_settings_scope(source_connection, extra_settings=extra_settings):
             await source_connection.copy_from_query(
                 query, issuer_ids, years, checksums, source_keys, slot_indices, output=demuxer.consume, format="binary"
             )
@@ -669,7 +695,7 @@ async def _load_existing_native_schemas(capture_transaction, specs):
                 pin = _decode_existing_native_recipe(
                     metadata_by_schema[spec.schema], spec.source_data, spec.coordinates, spec.descriptor
                 )
-                await require_native_provider_capture(writer, pin, verify_content=False)
+                pin.__post_init__()
                 reused_by_index[spec.original_index] = (RegistrySourceMembershipRecipe(pin, spec.coordinates), False)
             else:
                 missing_specs.append(spec)
@@ -1156,7 +1182,8 @@ async def _copy_mapped_native_facts_rust(connection, relation, native_recipes, s
             for slot in chunk_slots
         )
         mapper.begin_stream()
-        await copy_from_query_to_consumer(connection, union_sql, consume=mapper.feed_copy_bytes)
+        async with optional_build_settings_scope(connection):
+            await copy_from_query_to_consumer(connection, union_sql, consume=mapper.feed_copy_bytes)
 
         async def _await_drain(task):
             return await task

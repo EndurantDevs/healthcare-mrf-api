@@ -177,8 +177,8 @@ async def _create_slice_relations(connection, candidate_schema, *, typed=False, 
             slice_id uuid NOT NULL CHECK(slice_id<>'00000000-0000-0000-0000-000000000000'),
             row_count bigint NOT NULL CHECK(row_count>0),
             content_sha256 varchar(64) NOT NULL CHECK(content_sha256~'^[0-9a-f]{{64}}$'),
-            office_ids integer[] NOT NULL CHECK(cardinality(office_ids)=row_count AND array_position(office_ids,NULL) IS NULL),
-            PRIMARY KEY(network_id,office_bucket)) WITH (autovacuum_enabled = false)
+            office_ids integer[] NOT NULL CHECK(cardinality(office_ids)=row_count AND array_position(office_ids,NULL) IS NULL))
+            WITH (autovacuum_enabled = false)
         """)
         await connection.execute(f"""CREATE TABLE {candidate_schema}.network_office_dict(
             office_id integer NOT NULL CHECK(office_id>0),
@@ -362,6 +362,7 @@ async def _finish_slice_relations(connection, copy_target, work_table, *, typed=
     schema = _identifier(copy_target.schema_name)
     if independent:
         dict_table = f"{schema}.network_office_dict"
+        ref_table = f"{schema}.network_slice_ref"
         index_settings = (("maintenance_work_mem", "2GB"), ("max_parallel_maintenance_workers", "4"))
         dict_jobs = (
             GeoIndexJob(
@@ -374,14 +375,20 @@ async def _finish_slice_relations(connection, copy_target, work_table, *, typed=
                 statement=f"CREATE UNIQUE INDEX network_office_dict_location_idx ON {dict_table} (location_key)",
                 extra_settings=index_settings,
             ),
+            GeoIndexJob(
+                name="network_slice_ref_pkey",
+                statement=f"CREATE UNIQUE INDEX network_slice_ref_pkey ON {ref_table} (network_id,office_bucket)",
+                extra_settings=index_settings,
+            ),
         )
-        if not await parallel_index_job_count(connection, dict_jobs, max_workers=2):
+        if not await parallel_index_job_count(connection, dict_jobs, max_workers=3):
             async with build_settings_scope(connection, extra_settings=(("max_parallel_maintenance_workers", "4"),)):
                 for job in dict_jobs:
                     await connection.execute(job.statement)
         await connection.execute(f"ALTER TABLE {dict_table} ADD PRIMARY KEY USING INDEX network_office_dict_pkey")
+        await connection.execute(f"ALTER TABLE {ref_table} ADD PRIMARY KEY USING INDEX network_slice_ref_pkey")
         async with build_settings_scope(connection):
-            await connection.execute(f"ANALYZE {schema}.network_slice_ref")
+            await connection.execute(f"ANALYZE {ref_table}")
             await connection.execute(f"ANALYZE {dict_table}")
     else:
         extra = (("max_parallel_maintenance_workers", "4"),) if not typed else ()

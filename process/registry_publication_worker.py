@@ -689,7 +689,10 @@ async def control_start(ctx, task):
     try:
         await asyncio.wait((work, watcher), return_when=asyncio.FIRST_COMPLETED)
         if work.done():
-            return await work
+            publication_outcome = await work
+            if progress is not None:
+                progress.log_active_elapsed("succeeded")
+            return publication_outcome
         await watcher
     except asyncio.CancelledError, ImportCancelledError:
         raise

@@ -37,6 +37,7 @@ class PreparedFactoredSlices:
     schema_name: str
     accumulator: object
     accounting: dict
+    membership_rows: int | None = None
 
 
 def is_factored_source_stage(stage) -> bool:
@@ -377,19 +378,65 @@ async def _count_factored_distinct_pairs(connection, schema: str):
     return None, int(sql_counts["distinct_memberships"]), int(sql_counts["matched_locations"])
 
 
-async def prepare_factored_accounting_work(connection, schema: str, office_sources, *, for_preparation: bool = False):
-    """Validate factored office bindings and prepare bucket-streaming v2 slice state."""
-    from process.network_address_projection import NetworkAddressProjectionError
-    from process.network_compact_offices import OfficeRepin, compact_bound_office_sql
-    from process.network_typed_membership_accounting import _orphan_bindings_audit
-
-    repin = OfficeRepin(connection, office_sources) if for_preparation else None
-    orphan_bindings, bindings_verified = await _orphan_bindings_audit(
-        connection, schema + ".provider_location_binding", compact_bound_office_sql(office_sources), repin
+async def _stream_factored_checked_into_hasher(connection, schema: str, hasher):
+    """Stream `network_set_dict` and LEFT JOINed office rows once into Rust with binding validation."""
+    await copy_from_query_to_consumer(
+        connection,
+        f"SELECT network_set_id::integer,network_ids::integer[] FROM {schema}.{FACTORED_SET_DICT_TABLE}",
+        consume=hasher.feed_network_set_dict_copy_bytes,
     )
-    if repin is not None:
-        office_sources = await repin.release(needs_addresses=not bindings_verified)
-    addresses = compact_bound_office_sql(office_sources)
+    await copy_from_query_to_consumer(
+        connection,
+        f"""SELECT b.location_key::text,m.network_set_id::integer,m.membership_rows::bigint
+        FROM {schema}.{FACTORED_MEMBERSHIP_TABLE} m
+        LEFT JOIN {schema}.provider_location_binding b
+          ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id)""",
+        consume=hasher.feed_factored_office_checked_copy_bytes,
+    )
+
+
+async def _prepare_factored_checked_single_pass(connection, schema: str, hasher_cls):
+    """Fuse binding validation and distinct-pair hashing into one pass over factored memberships."""
+    hasher = hasher_cls()
+    async with optional_build_settings_scope(
+        connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+    ):
+        await _stream_factored_checked_into_hasher(connection, schema, hasher)
+    membership_rows, invalid_memberships, invalid_location_keys = hasher.factored_binding_check_totals()
+    if invalid_memberships or invalid_location_keys:
+        from process.network_address_projection import NetworkAddressProjectionError
+
+        raise NetworkAddressProjectionError("Candidate memberships lack an exact provider/site/address binding")
+    distinct_memberships, matched_locations = await drain_operation(
+        asyncio.to_thread(hasher.prepare_v2_factored), preserve_cancellation=True
+    )
+    return hasher, int(membership_rows), int(distinct_memberships), int(matched_locations)
+
+
+def _checked_accounting_receipt(membership_rows, distinct_memberships, matched_locations, orphan_bindings):
+    return {
+        "membership_rows": membership_rows,
+        "invalid_memberships": 0,
+        "invalid_location_keys": 0,
+        "distinct_memberships": distinct_memberships,
+        "matched_locations": matched_locations,
+        "projected_locations": matched_locations,
+        "orphan_bindings": int(orphan_bindings),
+    }
+
+
+def _supports_checked_factored_stream(hasher_cls) -> bool:
+    return (
+        hasher_cls is not None
+        and hasattr(hasher_cls, "feed_factored_office_checked_copy_bytes")
+        and hasattr(hasher_cls, "factored_binding_check_totals")
+    )
+
+
+async def _fetch_factored_binding_check(connection, schema: str, office_sources, *, bindings_verified: bool):
+    from process.network_compact_offices import compact_bound_office_sql
+
+    addresses = "" if bindings_verified else compact_bound_office_sql(office_sources)
     address_join = (
         ""
         if bindings_verified
@@ -403,7 +450,7 @@ async def prepare_factored_accounting_work(connection, schema: str, office_sourc
     async with optional_build_settings_scope(
         connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
     ):
-        binding_check = await connection.fetchrow(
+        return await connection.fetchrow(
             f"""SELECT
               COALESCE(sum(m.membership_rows),0)::bigint AS membership_rows,
               COALESCE(sum(m.membership_rows) FILTER (
@@ -417,22 +464,75 @@ async def prepare_factored_accounting_work(connection, schema: str, office_sourc
             LEFT JOIN {schema}.provider_location_binding b
               ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id){address_join}"""
         )
+
+
+async def prepare_factored_accounting_work(connection, schema: str, office_sources, *, for_preparation: bool = False):
+    """Validate factored office bindings and prepare bucket-streaming v2 slice state."""
+    from process.network_address_projection import NetworkAddressProjectionError
+    from process.network_compact_offices import OfficeRepin, compact_bound_office_sql
+    from process.network_typed_membership_accounting import _orphan_bindings_audit
+
+    repin = OfficeRepin(connection, office_sources) if for_preparation else None
+    orphan_bindings, bindings_verified = await _orphan_bindings_audit(
+        connection, schema + ".provider_location_binding", compact_bound_office_sql(office_sources), repin
+    )
+    if repin is not None:
+        office_sources = await repin.release(needs_addresses=not bindings_verified)
+    hasher_cls = _native_slice_hasher_cls()
+    if bindings_verified and _supports_checked_factored_stream(hasher_cls):
+        hasher, membership_rows, distinct_memberships, matched_locations = await _prepare_factored_checked_single_pass(
+            connection, schema, hasher_cls
+        )
+        accounting_by_field = _checked_accounting_receipt(
+            membership_rows, distinct_memberships, matched_locations, orphan_bindings
+        )
+        return (
+            PreparedFactoredSlices(schema, hasher, accounting_by_field, membership_rows=membership_rows),
+            accounting_by_field,
+        )
+    binding_check = await _fetch_factored_binding_check(
+        connection, schema, office_sources, bindings_verified=bindings_verified
+    )
     if binding_check["invalid_memberships"] or binding_check["invalid_location_keys"]:
         raise NetworkAddressProjectionError("Candidate memberships lack an exact provider/site/address binding")
     hasher, distinct_memberships, matched_locations = await _count_factored_distinct_pairs(connection, schema)
+    membership_rows = int(binding_check["membership_rows"])
     accounting_by_field = {
-        "membership_rows": int(binding_check["membership_rows"]),
+        **_checked_accounting_receipt(membership_rows, distinct_memberships, matched_locations, orphan_bindings),
         "invalid_memberships": int(binding_check["invalid_memberships"]),
         "invalid_location_keys": int(binding_check["invalid_location_keys"]),
-        "distinct_memberships": distinct_memberships,
-        "matched_locations": matched_locations,
-        "projected_locations": matched_locations,
-        "orphan_bindings": int(orphan_bindings),
     }
-    return PreparedFactoredSlices(schema, hasher, accounting_by_field), accounting_by_field
+    return (
+        PreparedFactoredSlices(schema, hasher, accounting_by_field, membership_rows=membership_rows),
+        accounting_by_field,
+    )
 
 
-async def factored_native_accounting(connection, schema: str, control_schema: str, candidate_id: str):
+async def _clean_factored_native_totals(
+    connection, schema: str, qualified_control: str, candidate_id: str, verified_membership_rows: int | None
+):
+    batch_sql = (
+        f"(SELECT COALESCE(sum(row_count),0)::bigint FROM {qualified_control}.network_membership_batch WHERE candidate_id=$1)"
+        " AS batch_rows,"
+        f"(SELECT count(*)::bigint FROM {qualified_control}.network_membership_batch WHERE candidate_id=$1)"
+        " AS batch_count"
+    )
+    if verified_membership_rows is not None:
+        return await connection.fetchrow(
+            f"SELECT $2::bigint AS raw_rows, 0::bigint AS unknown_network_rows, {batch_sql}",
+            UUID(candidate_id),
+            int(verified_membership_rows),
+        )
+    return await connection.fetchrow(
+        f"SELECT COALESCE(sum(m.membership_rows),0)::bigint AS raw_rows, 0::bigint AS unknown_network_rows, {batch_sql} "
+        f"FROM {schema}.{FACTORED_MEMBERSHIP_TABLE} m JOIN {schema}.{FACTORED_SET_DICT_TABLE} s USING (network_set_id)",
+        UUID(candidate_id),
+    )
+
+
+async def factored_native_accounting(
+    connection, schema: str, control_schema: str, candidate_id: str, *, verified_membership_rows: int | None = None
+):
     """Verify every distinct canonical network_id in `network_set_dict` against registry identities."""
     qualified_control = _identifier(control_schema)
     async with build_settings_scope(connection, extra_settings=(("hash_mem_multiplier", "4.0"),)):
@@ -446,17 +546,8 @@ async def factored_native_accounting(connection, schema: str, control_schema: st
             )"""
         )
         if not has_unknown_networks:
-            return await connection.fetchrow(
-                f"""SELECT
-                  COALESCE(sum(m.membership_rows),0)::bigint AS raw_rows,
-                  0::bigint AS unknown_network_rows,
-                  (SELECT COALESCE(sum(row_count),0)::bigint FROM {qualified_control}.network_membership_batch WHERE candidate_id=$1)
-                    AS batch_rows,
-                  (SELECT count(*)::bigint FROM {qualified_control}.network_membership_batch WHERE candidate_id=$1)
-                    AS batch_count
-                FROM {schema}.{FACTORED_MEMBERSHIP_TABLE} m
-                JOIN {schema}.{FACTORED_SET_DICT_TABLE} s USING (network_set_id)""",
-                UUID(candidate_id),
+            return await _clean_factored_native_totals(
+                connection, schema, qualified_control, candidate_id, verified_membership_rows
             )
         return await connection.fetchrow(
             f"""WITH bad_sets AS (

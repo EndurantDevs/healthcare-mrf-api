@@ -76,16 +76,41 @@ async def _restore_vacuum_lock_timeout(connection, previous_setting):
     await connection.execute("SELECT set_config('lock_timeout', $1::text, false)", previous_setting)
 
 
-async def _vacuum_freeze_target(connection, target):
+async def _analyzed_clean_tables(connection, table_pairs):
+    """Return tables already ANALYZE'd with zero modifications since analyze (lock-free stats lookup)."""
+    if not callable(getattr(connection, "fetch", None)) or not table_pairs:
+        return set()
+    schema_names = [schema for schema, _table in table_pairs]
+    table_names = [table for _schema, table in table_pairs]
+    try:
+        rows = await connection.fetch(
+            "SELECT s.schemaname AS schema_name, s.relname AS table_name "
+            "FROM unnest($1::text[], $2::text[]) AS t(schema_name, table_name) "
+            "JOIN pg_catalog.pg_stat_user_tables AS s "
+            "  ON s.schemaname = t.schema_name AND s.relname = t.table_name "
+            "WHERE s.last_analyze IS NOT NULL AND COALESCE(s.n_mod_since_analyze, 0) = 0 "
+            "  AND COALESCE(s.n_live_tup, 0) > 0",
+            schema_names,
+            table_names,
+        )
+    except Exception:
+        return set()
+    return {(str(row["schema_name"]), str(row["table_name"])) for row in rows}
+
+
+async def _vacuum_freeze_target(connection, target, *, analyze=True):
     """Run optional pre-freeze VACUUM with a bounded lock wait, deferring on contention so mandatory freeze runs."""
     from db.plan_release_storage import storage_relation
 
     qualified_table = storage_relation(*target)
     previous_setting, bounded_ms = await _read_lock_timeout_state(connection)
+    options = (
+        "FREEZE, ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF" if analyze else "FREEZE, INDEX_CLEANUP OFF, TRUNCATE OFF"
+    )
     try:
         if bounded_ms is not None:
             await connection.execute("SELECT set_config('lock_timeout', $1::text, false)", f"{bounded_ms}ms")
-        await connection.execute(f"VACUUM (FREEZE, ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF) {qualified_table}")
+        await connection.execute(f"VACUUM ({options}) {qualified_table}")
         return target
     except (TimeoutError, DBAPIError, asyncpg.PostgresError) as error:
         if not _is_lock_contention(error):
@@ -119,7 +144,7 @@ async def _ordered_vacuum_tables(connection, table_pairs):
     return sorted(table_pairs, key=lambda pair: (-pages_by_pair.get(pair, 0), pair))
 
 
-async def _vacuum_tables_parallel(connection, table_pairs, pool_factory):
+async def _vacuum_tables_parallel(connection, table_pairs, pool_factory, *, analyzed_clean=frozenset()):
     """Run autocommit VACUUM FREEZE across a bounded worker queue and return frozen tables sorted."""
     ordered_pairs = await _ordered_vacuum_tables(connection, table_pairs)
     worker_count = min(_VACUUM_PARALLEL_WORKERS, len(ordered_pairs))
@@ -138,7 +163,7 @@ async def _vacuum_tables_parallel(connection, table_pairs, pool_factory):
                         pair = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         return
-                    frozen_pair = await _vacuum_freeze_target(worker_conn, pair)
+                    frozen_pair = await _vacuum_freeze_target(worker_conn, pair, analyze=pair not in analyzed_clean)
                     if frozen_pair is not None:
                         frozen_tables.append(frozen_pair)
                     processed_tables.append(pair)
@@ -156,7 +181,7 @@ async def _vacuum_tables_parallel(connection, table_pairs, pool_factory):
     return tuple(sorted(frozen_tables))
 
 
-async def vacuum_freeze_handoff_tables(connection, handoff):
+async def vacuum_freeze_handoff_tables(connection, handoff, *, pool_factory=None):
     """Freeze visibility maps and refresh planner stats on closed immutable tables before ownership transfer."""
     from process.network_phase_transactions import current_worker_pool_factory
 
@@ -178,12 +203,15 @@ async def vacuum_freeze_handoff_tables(connection, handoff):
             if type(entry) is dict and type(entry.get("schema")) is str and type(entry.get("name")) is str
         }
     )
-    pool_factory = current_worker_pool_factory()
-    if pool_factory is not None and len(table_pairs) > 1:
-        return await _vacuum_tables_parallel(connection, table_pairs, pool_factory)
+    analyzed_clean = await _analyzed_clean_tables(connection, table_pairs)
+    active_pool_factory = pool_factory if pool_factory is not None else current_worker_pool_factory()
+    if active_pool_factory is not None and len(table_pairs) > 1:
+        return await _vacuum_tables_parallel(
+            connection, table_pairs, active_pool_factory, analyzed_clean=analyzed_clean
+        )
     frozen_tables = []
     for table_pair in table_pairs:
-        frozen_table = await _vacuum_freeze_target(connection, table_pair)
+        frozen_table = await _vacuum_freeze_target(connection, table_pair, analyze=table_pair not in analyzed_clean)
         if frozen_table is not None:
             frozen_tables.append(frozen_table)
     return tuple(frozen_tables)
@@ -329,12 +357,28 @@ async def _finish_import_catalog(catalog, runtime, prepared, sealer_pool, *, loa
     if prepared.accounting.get("preparation_state") != "handed_off":
         return prepared
     handoff = named_catalog_preparation(prepared.snapshot, catalog.consumer.control_schema)
-    await vacuum_freeze_handoff_tables(loader, handoff)
+    loader_endpoint = getattr(catalog, "loader_url", None)
+    catalog_loader_dsn = (
+        loader_endpoint.set(drivername="postgresql").render_as_string(hide_password=False)
+        if loader_endpoint is not None
+        else None
+    )
+
+    @asynccontextmanager
+    async def _catalog_vacuum_pool(*, max_workers):
+        async with asyncpg.create_pool(catalog_loader_dsn, min_size=1, max_size=min(max_workers, 2)) as pool:
+            yield pool
+
+    await vacuum_freeze_handoff_tables(
+        loader,
+        handoff,
+        pool_factory=_catalog_vacuum_pool if catalog_loader_dsn is not None else None,
+    )
     await freeze_network_import_preparation(
         runtime.freeze_preparation, handoff, named_catalog_preparation_roles(catalog)
     )
-    target = FHIRCatalogTarget(**catalog_snapshot_preparation(prepared.snapshot)["target"])
-    state = await _seal_catalog_snapshot(catalog, target, prepared.snapshot, sealer_pool)
+    catalog_target = FHIRCatalogTarget(**catalog_snapshot_preparation(prepared.snapshot)["target"])
+    state = await _seal_catalog_snapshot(catalog, catalog_target, prepared.snapshot, sealer_pool)
     if state != "validated":
         raise ValueError("registry_imported_catalog_preparation_incomplete")
     return replace(prepared, accounting={**prepared.accounting, "preparation_state": state})

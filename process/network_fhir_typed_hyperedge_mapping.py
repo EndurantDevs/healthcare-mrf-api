@@ -215,12 +215,13 @@ async def _load_hyperedge_dictionaries(connection, stage, mapper):
             f"FROM {stage.relation('location_sets')} ORDER BY location_set_id",
         ),
     )
-    for kind, query in streams:
-        await copy_from_query_to_consumer(
-            connection,
-            query,
-            consume=lambda chunk, table_kind=kind: mapper.feed_dictionary_copy_bytes(table_kind, chunk),
-        )
+    async with optional_build_settings_scope(connection):
+        for kind, query in streams:
+            await copy_from_query_to_consumer(
+                connection,
+                query,
+                consume=lambda chunk, table_kind=kind: mapper.feed_dictionary_copy_bytes(table_kind, chunk),
+            )
     await drain_operation(asyncio.to_thread(mapper.finish_dictionaries), preserve_cancellation=True)
 
 
@@ -337,7 +338,8 @@ async def has_streamed_frozen_graph_on_pool(pool, stage, mapper) -> bool:
         await disable_coordinator_timeouts(worker_conn)
         if not await worker_conn.fetchval("SELECT to_regclass($1::text) IS NOT NULL", roles_relation):
             return False
-        await stream_hyperedge_factored_inputs(worker_conn, stage, mapper)
+        async with optional_build_settings_scope(worker_conn):
+            await stream_hyperedge_factored_inputs(worker_conn, stage, mapper)
     return True
 
 
