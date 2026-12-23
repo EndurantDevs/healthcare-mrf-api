@@ -21,6 +21,8 @@ from process.network_phase_transactions import (
     commit_phase_delta,
     current_worker_pool_factory,
     disable_coordinator_timeouts,
+    fetch_parallel_row,
+    fetch_parallel_val,
     optional_build_settings_scope,
     phase_address_heap,
 )
@@ -95,29 +97,22 @@ def _hit_insert_sql(hits_table: str, targets_table: str, source_sql: str, where_
 
 
 async def _create_audit_scratch_tables(connection, schema_ident: str, bindings: str) -> tuple[str, str, int]:
-    """Create unlogged targets + 16-way hash-partitioned hits tables and return total binding rows."""
+    """Create unlogged targets + 16-way hash-partitioned hits tables and return exact target group count."""
     audit_targets_table = f"{schema_ident}.{compact_identifier(AUDIT_TARGETS_TABLE)}"
     audit_hits_table = f"{schema_ident}.{compact_identifier(AUDIT_HITS_TABLE)}"
     await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
-    async with optional_build_settings_scope(
-        connection,
-        extra_settings=(
-            ("work_mem", "512MB"),
-            ("maintenance_work_mem", "1GB"),
-            ("max_parallel_maintenance_workers", "4"),
-        ),
-    ):
-        await connection.execute(
+    async with optional_build_settings_scope(connection):
+        create_status = await connection.execute(
             f"CREATE UNLOGGED TABLE {audit_targets_table} WITH (autovacuum_enabled = false) AS "
             "SELECT location_key, entity_type, entity_id, count(*)::bigint AS binding_rows "
             f"FROM {bindings} GROUP BY location_key, entity_type, entity_id"
         )
+        target_groups = int(create_status.removeprefix("SELECT "))
+        if target_groups == 0:
+            return audit_targets_table, audit_hits_table, 0
         await connection.execute(
             f"CREATE UNIQUE INDEX ON {audit_targets_table} (location_key, entity_type, entity_id) INCLUDE (binding_rows)"
         )
-    total_binding_rows = int(
-        await connection.fetchval(f"SELECT COALESCE(sum(binding_rows), 0)::bigint FROM {audit_targets_table}")
-    )
     await connection.execute(
         f"CREATE TABLE {audit_hits_table} (LIKE {audit_targets_table}) "
         "PARTITION BY HASH (location_key, entity_type, entity_id)"
@@ -129,7 +124,7 @@ async def _create_audit_scratch_tables(connection, schema_ident: str, bindings: 
             f"FOR VALUES WITH (MODULUS {_HIT_PARTITIONS}, REMAINDER {part}) "
             "WITH (autovacuum_enabled = false)"
         )
-    return audit_targets_table, audit_hits_table, total_binding_rows
+    return audit_targets_table, audit_hits_table, target_groups
 
 
 async def _aggregate_audit_hits(
@@ -137,7 +132,7 @@ async def _aggregate_audit_hits(
     audit_hits_table: str,
     audit_targets_table: str,
     custom_relation: CompactAddressRelation | None,
-    total_binding_rows: int,
+    target_groups: int,
 ) -> tuple[int, bool]:
     """Insert optional custom hits and compute exact orphan count and duplicate multiplicity."""
     if custom_relation is not None:
@@ -146,21 +141,35 @@ async def _aggregate_audit_hits(
             connection, extra_settings=(("enable_hashjoin", "off"), ("enable_mergejoin", "off"))
         ):
             await connection.execute(_hit_insert_sql(audit_hits_table, audit_targets_table, custom_sql, "TRUE"))
-    await connection.execute("SET LOCAL enable_partitionwise_aggregate = on")
-    await connection.execute("SET LOCAL work_mem = '512MB'")
-    hit_totals = await connection.fetchrow(
-        f"""SELECT
-            COALESCE(sum(binding_rows), 0)::bigint AS matched_binding_rows,
-            COALESCE(bool_or(matches > 1), false) AS has_duplicates
-        FROM (
-            SELECT location_key, entity_type, entity_id,
-                   min(binding_rows) AS binding_rows,
-                   count(*)::bigint AS matches
-            FROM {audit_hits_table}
-            GROUP BY location_key, entity_type, entity_id
-        ) grouped_hits"""
-    )
-    orphan_count = total_binding_rows - int(hit_totals["matched_binding_rows"])
+    async with optional_build_settings_scope(
+        connection,
+        extra_settings=(("enable_partitionwise_aggregate", "on"), ("work_mem", "512MB")),
+    ):
+        hit_totals = await fetch_parallel_row(
+            connection,
+            f"""SELECT
+                count(*)::bigint AS matched_groups,
+                COALESCE(sum(binding_rows), 0)::bigint AS matched_binding_rows,
+                COALESCE(bool_or(matches > 1), false) AS has_duplicates
+            FROM (
+                SELECT location_key, entity_type, entity_id,
+                       min(binding_rows) AS binding_rows,
+                       count(*)::bigint AS matches
+                FROM {audit_hits_table}
+                GROUP BY location_key, entity_type, entity_id
+            ) grouped_hits""",
+        )
+        # Every hit comes from the unique target set, so matching group counts prove zero orphans without rescanning.
+        if int(hit_totals["matched_groups"]) == target_groups:
+            orphan_count = 0
+        else:
+            total_binding_rows = int(
+                await fetch_parallel_val(
+                    connection, f"SELECT COALESCE(sum(binding_rows), 0)::bigint FROM {audit_targets_table}"
+                )
+                or 0
+            )
+            orphan_count = total_binding_rows - int(hit_totals["matched_binding_rows"])
     return orphan_count, bool(hit_totals["has_duplicates"])
 
 
@@ -197,10 +206,10 @@ async def audit_bindings_parallel_ctid(connection, bindings: str, addresses: str
         return None
     pool_factory, office_sources, current_base, schema_name = eligible
 
-    audit_targets_table, audit_hits_table, total_binding_rows = await _create_audit_scratch_tables(
+    audit_targets_table, audit_hits_table, target_groups = await _create_audit_scratch_tables(
         connection, compact_identifier(schema_name), bindings
     )
-    if total_binding_rows == 0:
+    if target_groups == 0:
         await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
         return 0, False
     if not await commit_phase_delta(connection):
@@ -226,7 +235,7 @@ async def audit_bindings_parallel_ctid(connection, bindings: str, addresses: str
             return None
         repin.office_sources = replace(office_sources, physical_base=wave_outcome.final_base)
         orphan_count, has_duplicates = await _aggregate_audit_hits(
-            connection, audit_hits_table, audit_targets_table, office_sources.custom, total_binding_rows
+            connection, audit_hits_table, audit_targets_table, office_sources.custom, target_groups
         )
         await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
         await commit_phase(connection)

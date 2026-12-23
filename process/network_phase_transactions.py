@@ -362,3 +362,19 @@ async def optional_build_settings_scope(connection, *, extra_settings=()):
         return
     async with build_settings_scope(connection, extra_settings=extra_settings):
         yield
+
+
+async def fetch_parallel_row(connection, query: str, *arguments):
+    """Fetch one aggregate row with max_rows=0 on asyncpg so PostgreSQL preserves parallel query."""
+    if not isinstance(connection, asyncpg.Connection):
+        return await connection.fetchrow(query, *arguments)
+    result_rows = await connection.fetch(query, *arguments)
+    return result_rows[0] if result_rows else None
+
+
+async def fetch_parallel_val(connection, query: str, *arguments):
+    """Fetch one scalar aggregate with max_rows=0 on asyncpg so PostgreSQL preserves parallel query."""
+    if not isinstance(connection, asyncpg.Connection):
+        return await connection.fetchval(query, *arguments)
+    first_row = await fetch_parallel_row(connection, query, *arguments)
+    return None if first_row is None else first_row[0]

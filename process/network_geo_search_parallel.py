@@ -17,6 +17,8 @@ from process.network_phase_transactions import (
     commit_phase_delta,
     current_worker_pool_factory,
     disable_coordinator_timeouts,
+    fetch_parallel_val,
+    optional_build_settings_scope,
 )
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
@@ -384,6 +386,11 @@ def _build_loo_shard_statements(
     return specs
 
 
+async def _parallel_only_count(connection, relation: str) -> int:
+    async with optional_build_settings_scope(connection):
+        return int(await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {relation}") or 0)
+
+
 async def _verify_and_analyze_loo_scores(
     connection,
     loo_table: str,
@@ -394,7 +401,7 @@ async def _verify_and_analyze_loo_scores(
 ) -> None:
     """Confirm complete input shard coverage and output row count after coordinator snapshot refresh."""
     await commit_phase(connection)
-    actual_loo_rows = int(await connection.fetchval(f"SELECT count(*)::bigint FROM ONLY {loo_table}") or 0)
+    actual_loo_rows = await _parallel_only_count(connection, loo_table)
     if total_scanned != expected_staged_rows or total_inserted != actual_loo_rows:
         await connection.execute(f"DROP TABLE IF EXISTS {loo_table}")
         raise RuntimeError(
@@ -449,7 +456,7 @@ async def compute_parallel_loo_scores(
         staged_rows = (
             expected_staged_rows
             if expected_staged_rows is not None
-            else int(await connection.fetchval(f"SELECT count(*)::bigint FROM ONLY {staged_table}") or 0)
+            else await _parallel_only_count(connection, staged_table)
         )
         worker_count = min(_LOO_WORKER_COUNT, max(1, total_pages // 16))
         shard_specs = _build_loo_shard_statements(

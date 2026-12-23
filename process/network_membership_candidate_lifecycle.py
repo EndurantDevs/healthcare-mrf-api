@@ -18,6 +18,7 @@ from process.network_membership_copy import (
     MembershipCopyTarget,
     copy_network_membership_batch,
 )
+from process.network_phase_transactions import fetch_parallel_val, optional_build_settings_scope
 from process.registry_source_retention import (
     SUMMARY_KEY as RETENTION_KEY,
 )
@@ -473,13 +474,17 @@ async def _seal_membership_accounting(connection, copy_target, candidate_record,
     if composed_source is not None:
         membership_rows = composed_source["effective_rows"]
     elif retention is not None and retention.get("revision") == 3:
-        membership_rows = await connection.fetchval(
-            f'SELECT COALESCE(SUM(membership_rows),0)::bigint FROM "{copy_target.schema_name}".network_office_membership'
-        )
+        async with optional_build_settings_scope(connection):
+            membership_rows = await fetch_parallel_val(
+                connection,
+                f'SELECT COALESCE(SUM(membership_rows),0)::bigint FROM "{copy_target.schema_name}".network_office_membership',
+            )
     else:
-        membership_rows = await connection.fetchval(
-            f'SELECT COUNT(*) FROM "{copy_target.schema_name}".network_membership'
-        )
+        async with optional_build_settings_scope(connection):
+            membership_rows = await fetch_parallel_val(
+                connection,
+                f'SELECT COUNT(*) FROM "{copy_target.schema_name}".network_membership',
+            )
     if not batch_rows == candidate_record["accepted_rows"] == candidate_record["expected_rows"] == membership_rows:
         raise MembershipCandidateError("Candidate aggregate membership accounting does not reconcile")
 

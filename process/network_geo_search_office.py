@@ -16,6 +16,7 @@ from process.geo_search_office_key import (
     stream_plan_office_map_from_candidates,
 )
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
+from process.network_phase_transactions import fetch_parallel_val
 
 OFFICE_MAP_TABLE = "network_geo_search_office_map"
 OFFICE_CANDIDATES_TABLE = "network_geo_search_office_candidates"
@@ -389,7 +390,8 @@ SELECT om.npi,
 
 async def _validate_office_map(connection: Any, office_map: str, staged_table: str) -> None:
     """Verify cluster symmetry, >=2 physical members, and exact physical-row completeness against staged_table."""
-    bad_cluster = await connection.fetchval(
+    bad_cluster = await fetch_parallel_val(
+        connection,
         f"""SELECT EXISTS (
             SELECT 1
               FROM {office_map}
@@ -398,20 +400,23 @@ async def _validate_office_map(connection: Any, office_map: str, staged_table: s
                 OR min(office_location_keys) <> max(office_location_keys)
                 OR bool_or(cardinality(office_location_keys) < 2)
                 OR (bool_or(address_key <> office_key) AND count(*) < 2)
-        )"""
+        )""",
     )
     if bad_cluster:
         raise ValueError("Network geo search office_map cluster symmetry invariant failed")
-    incomplete_member = await connection.fetchval(
-        f"""SELECT EXISTS (
-            SELECT 1
-              FROM ONLY {staged_table} AS g
-              JOIN {office_map} AS om
-                ON om.npi = g.npi
-               AND om.address_key = g.address_key
-             WHERE om.office_location_keys IS NULL
+    incomplete_member = await fetch_parallel_val(
+        connection,
+        f"""SELECT COALESCE(
+            bool_or(
+                om.office_location_keys IS NULL
                 OR NOT (g.location_key = ANY(om.office_location_keys))
-        )"""
+            ),
+            false
+        )
+          FROM ONLY {staged_table} AS g
+          JOIN {office_map} AS om
+            ON om.npi = g.npi
+           AND om.address_key = g.address_key""",
     )
     if incomplete_member:
         raise ValueError("Network geo search office_map physical location_key completeness invariant failed")
