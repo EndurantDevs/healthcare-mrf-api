@@ -315,3 +315,238 @@ async def test_real_postgres_history_cleanup_detects_private_catalog_for_lifecyc
             await connection.status(f"REVOKE EXECUTE ON FUNCTION {signature} FROM {role_name}")
             await connection.status(f"REVOKE USAGE ON SCHEMA {schema} FROM {role_name}")
             await connection.status(f"DROP ROLE {role_name}")
+
+
+async def _make_two_partition_dense_table(connection, schema: str, table_name: str, extra_cols: str = "") -> None:
+    col_sql = f", {extra_cols}" if extra_cols else ""
+    await connection.status(f'DROP TABLE IF EXISTS {schema}."{table_name}"')
+    await connection.status(
+        f'CREATE TABLE {schema}."{table_name}" (snapshot_key bigint NOT NULL{col_sql}) PARTITION BY LIST (snapshot_key)'
+    )
+    await connection.status(
+        f'CREATE TABLE {schema}."{table_name}_p10" PARTITION OF {schema}."{table_name}" FOR VALUES IN (10)'
+    )
+    await connection.status(
+        f'CREATE TABLE {schema}."{table_name}_p20" PARTITION OF {schema}."{table_name}" FOR VALUES IN (20)'
+    )
+
+
+async def _assert_identical_ctid_across_partitions(connection, schema: str, table_name: str) -> None:
+    rows = await connection.all(
+        f"SELECT snapshot_key, tableoid::oid AS oid_val, ctid::text AS tid_val "
+        f'FROM {schema}."{table_name}" ORDER BY snapshot_key'
+    )
+    assert len(rows) == 2
+    assert rows[0][2] == "(0,1)" and rows[1][2] == "(0,1)"
+    assert rows[0][1] != rows[1][1]
+
+
+async def _setup_two_partition_gc_schema(connection, schema: str, dense_table: str) -> None:
+    await connection.status(f"CREATE SCHEMA {schema}")
+    await _create_v4_abandonment_schema(connection, schema)
+    await connection.status(
+        f"CREATE TABLE {schema}.ptg2_snapshot (snapshot_id varchar(96) PRIMARY KEY, manifest jsonb)"
+    )
+    for col_ddl in (
+        "created_at timestamptz NOT NULL DEFAULT now()",
+        "heartbeat_at timestamptz NOT NULL DEFAULT now()",
+        "lease_until timestamptz",
+    ):
+        await connection.status(f"ALTER TABLE {schema}.ptg2_v3_snapshot_layout ADD COLUMN IF NOT EXISTS {col_ddl}")
+    await connection.status(
+        f"ALTER TABLE {schema}.ptg2_layout_build_candidate ADD COLUMN IF NOT EXISTS cleanup_pending_at timestamptz"
+    )
+    await _make_two_partition_dense_table(connection, schema, dense_table, "code_key bigint DEFAULT 1")
+    await connection.status(
+        f"INSERT INTO {schema}.ptg2_v3_snapshot_layout "
+        "(snapshot_key, generation, state, build_token) "
+        "VALUES (10, :gen, 'building', 'tok-10'), (20, :gen, 'sealed', 'tok-20')",
+        gen=shared_gc.PTG2_V4_SHARED_GENERATION,
+    )
+    await connection.status(
+        f"INSERT INTO {schema}.ptg2_layout_build_candidate (snapshot_key, semantic_fingerprint) VALUES (10, :fp)",
+        fp=_hash(10),
+    )
+    await connection.status(f'INSERT INTO {schema}."{dense_table}" (snapshot_key, code_key) VALUES (10, 1), (20, 2)')
+    await _assert_identical_ctid_across_partitions(connection, schema, dense_table)
+
+
+async def _verify_reclaim_legacy_code_two_partitions(database: Database, schema: str) -> None:
+    from process.ptg_parts.ptg2_code_dict_backfill import _reclaim_legacy_code_batch
+
+    async with database.acquire() as connection:
+        await connection.status(f"CREATE TABLE IF NOT EXISTS {schema}.ptg2_snapshot_code_scope (snapshot_key bigint)")
+        await connection.status(f"INSERT INTO {schema}.ptg2_snapshot_code_scope (snapshot_key) VALUES (10)")
+        await _make_two_partition_dense_table(connection, schema, "ptg2_v3_code", "code_key bigint NOT NULL")
+        await connection.status(f"INSERT INTO {schema}.ptg2_v3_code (snapshot_key, code_key) VALUES (10, 1), (20, 2)")
+        await _assert_identical_ctid_across_partitions(connection, schema, "ptg2_v3_code")
+    assert (
+        await _reclaim_legacy_code_batch(
+            database, quoted_schema=schema, snapshot_key=10, batch_rows=10, lock_timeout_ms=500
+        )
+        == 1
+    )
+    async with database.acquire() as connection:
+        assert await connection.scalar(f"SELECT count(*) FROM {schema}.ptg2_v3_code WHERE snapshot_key = 10") == 0
+        assert await connection.scalar(f"SELECT count(*) FROM {schema}.ptg2_v3_code WHERE snapshot_key = 20") == 1
+
+
+@pytest.mark.asyncio
+async def test_real_postgres_partitioned_dense_gc_preserves_other_partition_same_ctid():
+    """Partitioned dense GC matches (snapshot_key, tableoid, ctid) so identical ctid in another partition survives."""
+    if os.getenv("HLTHPRT_PTG2_SHARED_GC_POSTGRES_TEST") != "1":
+        pytest.skip("set HLTHPRT_PTG2_SHARED_GC_POSTGRES_TEST=1")
+    database = Database()
+    schema_name = f"ptg2_part_ctid_{uuid.uuid4().hex}"
+    schema = f'"{schema_name}"'
+    dense_table = shared_gc.PTG2_V3_DENSE_LAYOUT_TABLES[0]
+    await database.connect()
+    try:
+        async with database.acquire() as connection:
+            await _setup_two_partition_gc_schema(connection, schema, dense_table)
+            context = shared_gc._owned_v4_abandonment_context(
+                schema_name=schema_name,
+                snapshot_key=10,
+                build_token="tok-10",
+                grace_seconds=60,
+                options=shared_gc.PTG2V4AbandonmentOptions(batch_rows=10),
+            )
+            assert (
+                await shared_gc._delete_owned_v4_dense_batch(connection, context=context, table_name=dense_table) == 1
+            )
+            assert (
+                await connection.scalar(f'SELECT count(*) FROM {schema}."{dense_table}" WHERE snapshot_key = 10') == 0
+            )
+            assert (
+                await connection.scalar(f'SELECT count(*) FROM {schema}."{dense_table}" WHERE snapshot_key = 20') == 1
+            )
+
+            await connection.status(f'TRUNCATE TABLE {schema}."{dense_table}_p10"')
+            await connection.status(f'INSERT INTO {schema}."{dense_table}" (snapshot_key, code_key) VALUES (10, 1)')
+            await connection.status(
+                f"UPDATE {schema}.ptg2_v3_snapshot_layout SET state = 'sealed' WHERE snapshot_key = 10"
+            )
+            await _assert_identical_ctid_across_partitions(connection, schema, dense_table)
+            stats = await shared_gc._release_layouts_ready(
+                connection,
+                schema_name=schema_name,
+                building_max_age_seconds=21600,
+                grace_seconds=60,
+                max_layouts=1,
+                layout_keys=(10,),
+                dense_batch_rows=10,
+            )
+            assert stats.logical_layout_count == 1
+            assert (
+                await connection.scalar(f'SELECT count(*) FROM {schema}."{dense_table}" WHERE snapshot_key = 10') == 0
+            )
+            assert (
+                await connection.scalar(f'SELECT count(*) FROM {schema}."{dense_table}" WHERE snapshot_key = 20') == 1
+            )
+        await _verify_reclaim_legacy_code_two_partitions(database, schema)
+    finally:
+        await _drop_test_schema_and_disconnect(database, schema)
+
+
+async def _make_code_key_partitioned_table(connection, schema: str, table_name: str) -> None:
+    await connection.status(f'DROP TABLE IF EXISTS {schema}."{table_name}"')
+    await connection.status(
+        f'CREATE TABLE {schema}."{table_name}" (snapshot_key bigint NOT NULL, code_key bigint NOT NULL) '
+        "PARTITION BY LIST (code_key)"
+    )
+    await connection.status(
+        f'CREATE TABLE {schema}."{table_name}_c1" PARTITION OF {schema}."{table_name}" FOR VALUES IN (1)'
+    )
+    await connection.status(
+        f'CREATE TABLE {schema}."{table_name}_c2" PARTITION OF {schema}."{table_name}" FOR VALUES IN (2)'
+    )
+
+
+async def _assert_same_snapshot_tableoid_batch_one(
+    database: Database, schema_name: str, schema: str, dense_table: str
+) -> None:
+    from process.ptg_parts.ptg2_code_dict_backfill import _reclaim_legacy_code_batch
+
+    async with database.acquire() as connection:
+        await _setup_two_partition_gc_schema(connection, schema, dense_table)
+        await _make_code_key_partitioned_table(connection, schema, dense_table)
+        await connection.status(
+            f'INSERT INTO {schema}."{dense_table}" (snapshot_key, code_key) VALUES (10, 1), (10, 2)'
+        )
+        context = shared_gc._owned_v4_abandonment_context(
+            schema_name=schema_name,
+            snapshot_key=10,
+            build_token="tok-10",
+            grace_seconds=60,
+            options=shared_gc.PTG2V4AbandonmentOptions(batch_rows=1),
+        )
+        assert await shared_gc._delete_owned_v4_dense_batch(connection, context=context, table_name=dense_table) == 1
+        assert await connection.scalar(f'SELECT count(*) FROM {schema}."{dense_table}" WHERE snapshot_key = 10') == 1
+        await connection.status(f"CREATE TABLE IF NOT EXISTS {schema}.ptg2_snapshot_code_scope (snapshot_key bigint)")
+        await connection.status(f"INSERT INTO {schema}.ptg2_snapshot_code_scope (snapshot_key) VALUES (10)")
+        await _make_code_key_partitioned_table(connection, schema, "ptg2_v3_code")
+        await connection.status(f"INSERT INTO {schema}.ptg2_v3_code (snapshot_key, code_key) VALUES (10, 1), (10, 2)")
+    assert (
+        await _reclaim_legacy_code_batch(
+            database, quoted_schema=schema, snapshot_key=10, batch_rows=1, lock_timeout_ms=500
+        )
+        == 1
+    )
+    async with database.acquire() as connection:
+        assert await connection.scalar(f"SELECT count(*) FROM {schema}.ptg2_v3_code WHERE snapshot_key = 10") == 1
+        await connection.status(f"DROP TABLE IF EXISTS {schema}.ptg2_snapshot_code_scope")
+
+
+@pytest.mark.asyncio
+async def test_real_postgres_same_snapshot_tableoid_and_skip_locked():
+    """Same snapshot across two partitions respects batch=1 via tableoid, and SKIP LOCKED preserves locked layout."""
+    if os.getenv("HLTHPRT_PTG2_SHARED_GC_POSTGRES_TEST") != "1":
+        pytest.skip("set HLTHPRT_PTG2_SHARED_GC_POSTGRES_TEST=1")
+    database, locker_db = Database(), Database()
+    schema_name = f"ptg2_part_oid_{uuid.uuid4().hex}"
+    schema = f'"{schema_name}"'
+    dense_table = shared_gc.PTG2_V3_DENSE_LAYOUT_TABLES[0]
+    await database.connect()
+    await locker_db.connect()
+    try:
+        await _assert_same_snapshot_tableoid_batch_one(database, schema_name, schema, dense_table)
+        async with database.acquire() as connection:
+            await _make_two_partition_dense_table(connection, schema, dense_table, "code_key bigint DEFAULT 1")
+            await connection.status(
+                f'INSERT INTO {schema}."{dense_table}" (snapshot_key, code_key) VALUES (10, 1), (20, 2)'
+            )
+            await connection.status(
+                f"UPDATE {schema}.ptg2_v3_snapshot_layout SET state = 'sealed' WHERE snapshot_key = 10"
+            )
+        async with locker_db.acquire() as locker:
+            await locker.all(f'SELECT 1 FROM {schema}."{dense_table}" WHERE snapshot_key = 20 FOR UPDATE')
+            async with database.acquire() as connection:
+                stats = await shared_gc._release_layouts_ready(
+                    connection,
+                    schema_name=schema_name,
+                    building_max_age_seconds=21600,
+                    grace_seconds=60,
+                    max_layouts=2,
+                    layout_keys=(10, 20),
+                    dense_batch_rows=10,
+                )
+                assert stats.logical_layout_count == 1
+        async with database.acquire() as connection:
+            assert (
+                await connection.scalar(
+                    f"SELECT count(*) FROM {schema}.ptg2_v3_snapshot_layout WHERE snapshot_key = 10"
+                )
+                == 0
+            )
+            assert (
+                await connection.scalar(
+                    f"SELECT count(*) FROM {schema}.ptg2_v3_snapshot_layout WHERE snapshot_key = 20"
+                )
+                == 1
+            )
+            assert (
+                await connection.scalar(f'SELECT count(*) FROM {schema}."{dense_table}" WHERE snapshot_key = 20') == 1
+            )
+    finally:
+        await locker_db.disconnect()
+        await _drop_test_schema_and_disconnect(database, schema)

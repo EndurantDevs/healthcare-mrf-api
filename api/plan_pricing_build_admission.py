@@ -5,11 +5,13 @@ import os
 import tempfile
 
 from sanic.exceptions import ServiceUnavailable
-from sqlalchemy import insert, select, text
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.exc import DBAPIError
 
-from api.plan_pricing_projection_contract import FACTOR_CONTRACT
+from api.plan_pricing_projection_contract import FACTOR_CONTRACT, HEX_DIGEST, table
+from api.plan_pricing_projection_factor_generation import registered_receipt
 from api.plan_pricing_projection_factor_publisher import factor_operation_tag
+from api.plan_pricing_projection_factor_storage import factor_schema
 from db.models import ImportRun, db
 from process.plan_pricing_admission import (
     is_reserved_pricing_run,
@@ -17,7 +19,12 @@ from process.plan_pricing_admission import (
     require_pricing_admission,
     require_release_pricing_replay,
 )
-from process.plan_pricing_control import DELIVERY_FIELD, initial_delivery, require_pricing_replay
+from process.plan_pricing_control import (
+    DELIVERY_FIELD,
+    initial_delivery,
+    pricing_generation_lock_key,
+    require_pricing_replay,
+)
 
 MIN_FREE_SETTING = "HLTHPRT_PLAN_PRICING_MIN_FREE_BYTES"
 
@@ -94,6 +101,79 @@ async def admit_projection_build(run, active_statuses):
             if getattr(error.orig, "sqlstate", None) != "40001":
                 raise
     raise _capacity_unavailable()
+
+
+def _require_matching_registered_receipt(metrics: dict, registered_row: dict) -> None:
+    try:
+        expected_by_field = registered_receipt(registered_row)
+    except KeyError, TypeError:
+        raise ValueError("pricing_factor_generation_retired") from None
+    for field_name, expected_value in expected_by_field.items():
+        if field_name == "state":
+            continue
+        actual_value = metrics.get(field_name)
+        if isinstance(actual_value, bool) != isinstance(expected_value, bool) or actual_value != expected_value:
+            raise ValueError("pricing_factor_generation_retired")
+
+
+async def _verify_and_refresh_factor_replay(session, projection_id: str, metrics: dict, run_id: str | None) -> None:
+    from api import control_imports as control
+
+    await session.execute(text("SET LOCAL lock_timeout = '500ms'"))
+    is_locked = await session.scalar(
+        text("SELECT pg_catalog.pg_try_advisory_xact_lock_shared(pg_catalog.hashtextextended(:lock_key, 0))"),
+        {"lock_key": pricing_generation_lock_key(projection_id)},
+    )
+    if is_locked is not True:
+        raise _capacity_unavailable()
+    registered_row = (
+        (
+            await session.execute(
+                text(
+                    f"SELECT * FROM {table('plan_pricing_factor_generation')} "
+                    "WHERE projection_id = :id AND state = 'ready'"
+                ),
+                {"id": projection_id},
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if registered_row is None:
+        raise ValueError("pricing_factor_generation_retired")
+    _require_matching_registered_receipt(metrics, dict(registered_row))
+    reused_schema = factor_schema(projection_id)
+    await session.execute(
+        text(f'LOCK TABLE "{reused_schema}".plan_pricing_factor_code_pack IN ACCESS SHARE MODE NOWAIT')
+    )
+    if run_id:
+        updated = await session.execute(
+            update(ImportRun)
+            .where(ImportRun.run_id == run_id, ImportRun.status == "succeeded")
+            .values(heartbeat_at=control.utc_now())
+        )
+        if updated.rowcount != 1:
+            raise _capacity_unavailable()
+
+
+async def require_live_factor_replay(run):
+    """Refuse replaying a succeeded factor run whose generation was retired and refresh live lease timestamp."""
+    if run.get("status") != "succeeded" or not is_factor_build(run.get("importer"), run.get("params")):
+        return
+    metrics = run.get("metrics") if isinstance(run.get("metrics"), dict) else {}
+    projection_id = metrics.get("projection_id")
+    if not isinstance(projection_id, str) or not HEX_DIGEST.fullmatch(projection_id):
+        raise ValueError("pricing_factor_receipt_missing")
+    try:
+        async with db.transaction() as session:
+            await _verify_and_refresh_factor_replay(session, projection_id, metrics, run.get("run_id"))
+    except DBAPIError as error:
+        sqlstate = getattr(error.orig, "sqlstate", None)
+        if sqlstate in {"42P01", "3F000"}:
+            raise ValueError("pricing_factor_generation_retired") from None
+        if sqlstate == "55P03":
+            raise _capacity_unavailable() from None
+        raise
 
 
 def has_pending_factor_delivery(run):

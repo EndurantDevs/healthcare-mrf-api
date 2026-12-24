@@ -21,6 +21,7 @@ from process.network_generation_retirement import (
     NetworkGenerationRetirementError,
     retire_superseded_network_generations,
 )
+from process.plan_pricing_factor_retention import retire_superseded_pricing_factor_generations
 from process.provider_geo_search import retire_provider_geo_search_generations
 from process.registry_fhir_catalog_retention import (
     STALE_AFTER,
@@ -87,7 +88,7 @@ async def _locked_table_names(connection: Any, schema_name: str, table_names: li
         JOIN pg_catalog.pg_class c ON c.oid=l.relation
         JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
-          AND l.locktype='relation' AND l.pid<>pg_catalog.pg_backend_pid()
+          AND l.locktype='relation' AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
           AND n.nspname=$1 AND c.relname=ANY($2::text[])""",
         schema_name,
         table_names,
@@ -104,7 +105,7 @@ async def _locked_schema_names(connection: Any, schema_names: list[str]) -> froz
         JOIN pg_catalog.pg_class c ON c.oid=l.relation
         JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
-          AND l.locktype='relation' AND l.pid<>pg_catalog.pg_backend_pid()
+          AND l.locktype='relation' AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
           AND n.nspname=ANY($1::text[])""",
         schema_names,
     )
@@ -310,12 +311,15 @@ async def _sweep_expired_publication_requests(
         "AND command_json->>'expected_metadata_generation' <> $3::text))"
     )
     if not should_execute:
-        entries = await connection.fetch(
-            f"SELECT request_id::text AS request_id FROM {request_table} WHERE {predicate} ORDER BY request_id",
-            stale_after,
-            head_generation,
-            head_metadata,
-        )
+        try:
+            entries = await connection.fetch(
+                f"SELECT request_id::text AS request_id FROM {request_table} WHERE {predicate} ORDER BY request_id",
+                stale_after,
+                head_generation,
+                head_metadata,
+            )
+        except asyncpg.InsufficientPrivilegeError:
+            return {"state": "deferred", "reason": "publication_request_unreadable", "request_ids": []}
         return {"state": "listed", "request_ids": [entry["request_id"] for entry in entries]}
     try:
         async with connection.transaction():
@@ -329,6 +333,8 @@ async def _sweep_expired_publication_requests(
                 head_metadata,
             )
             rejected_schemas = await _reject_abandoned_candidates(connection, control_ident)
+    except asyncpg.InsufficientPrivilegeError:
+        return {"state": "deferred", "reason": "publication_request_unreadable", "request_ids": []}
     except _DEFERRED_ERRORS:
         return {"state": "deferred", "reason": "lock_busy", "request_ids": []}
     return {
@@ -382,12 +388,15 @@ async def _sweep_unpublished_catalogs(
         and await _has_relation(connection, f"{control_ident}.registry_fhir_catalog_snapshot")
     ):
         return {"state": "skipped", "reason": "catalog_tables_missing"}
-    return await retire_unpublished_fhir_catalog_candidates(
-        connection,
-        control_schema=control_schema,
-        stale_after=stale_after,
-        execute=should_execute,
-    )
+    try:
+        return await retire_unpublished_fhir_catalog_candidates(
+            connection,
+            control_schema=control_schema,
+            stale_after=stale_after,
+            execute=should_execute,
+        )
+    except asyncpg.InsufficientPrivilegeError:
+        return {"state": "deferred", "reason": "publication_request_unreadable", "schemas": []}
 
 
 async def _superseded_catalog_entries(connection: Any, control_ident: str) -> list[Any]:
@@ -469,7 +478,11 @@ async def _sweep_superseded_published_catalogs(
     connection: Any, control_schema: str, *, should_execute: bool
 ) -> dict[str, Any]:
     control_ident = storage_identifier(control_schema)
-    if await _has_active_publication_request(connection, control_ident):
+    try:
+        has_active_request = await _has_active_publication_request(connection, control_ident)
+    except asyncpg.InsufficientPrivilegeError:
+        return {"state": "deferred", "reason": "publication_request_unreadable", "schemas": []}
+    if has_active_request:
         return {"state": "deferred", "reason": "publication_request_active", "schemas": []}
     eligible_entries = await _superseded_catalog_entries(connection, control_ident)
     eligible_schemas = [entry["schema_name"] for entry in eligible_entries]
@@ -748,8 +761,18 @@ async def _sweep_reference_steps(
     *,
     should_execute: bool,
 ) -> dict[str, Any]:
-    """Run reference-dependent cleanup steps, deferring all fail-closed if a reference schema is unreadable."""
+    """Run reference-dependent cleanup steps, deferring all fail-closed if publication is active or a schema is unreadable."""
     try:
+        if await _has_active_publication_request(connection, control_ident):
+            return {
+                step_name: {"state": "deferred", "reason": "publication_request_active", key: []}
+                for step_name, key in (
+                    ("orphaned_fhir_catalogs", "schemas"),
+                    ("retained_address_tables", "tables"),
+                    ("superseded_directory_editions", "schemas"),
+                    ("orphaned_capture_schemas", "schemas"),
+                )
+            }
         referenced_tokens = await _collect_referenced_tokens(connection, control_ident)
     except asyncpg.InsufficientPrivilegeError as error:
         _logger.warning("Deferred reference-dependent retention sweeps due to unreadable schema: %s", error)
@@ -814,6 +837,9 @@ async def run_storage_retention_sweep(
         )
         report_by_step["provider_geo_search_generations"] = await retire_provider_geo_search_generations(
             connection, schema=data_schema, should_execute=should_execute
+        )
+        report_by_step["pricing_factor_generations"] = await retire_superseded_pricing_factor_generations(
+            connection, data_schema=data_schema, stale_after=stale_after, should_execute=should_execute
         )
         report_by_step.update(
             await _sweep_reference_steps(

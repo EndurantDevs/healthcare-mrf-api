@@ -11,6 +11,12 @@ PRICING_IMPORTERS = frozenset({"plan-pricing-projection", "plan-pricing-prewarm"
 DELIVERY_FIELD = "plan_pricing_enqueue_delivery"
 CANCEL_FIELD = "plan_pricing_cancel_run_id"
 PUBLISH_FIELD = "plan_pricing_committing_projection_id"
+PRICING_GENERATION_LOCK_PREFIX = "plan-pricing-factor-generation:"
+
+
+def pricing_generation_lock_key(projection_id: str) -> str:
+    """Return the shared transaction advisory lock key coordinating one factor generation."""
+    return PRICING_GENERATION_LOCK_PREFIX + projection_id
 
 
 def where_pricing_worker_can_write(statement, model, status):

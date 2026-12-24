@@ -85,14 +85,18 @@ async def test_existing_factor_run_replays_when_the_node_is_full(monkeypatch):
         "engine": control_imports.ENGINE_NAME,
         "node_id": control_imports.os.getenv("HLTHPRT_IMPORT_NODE_ID"),
         "status": "succeeded",
+        "metrics": {"projection_id": "d" * 64},
     }
     monkeypatch.setattr(
         control_imports, "find_importer_run_by_idempotency_key", AsyncMock(return_value=incumbent_by_field)
     )
+    replay_guard = AsyncMock()
+    monkeypatch.setattr(policy, "require_live_factor_replay", replay_guard)
     disk = Mock(side_effect=AssertionError("existing run consulted free space"))
     monkeypatch.setattr(policy.os, "statvfs", disk)
     response = await control.control_create_import(authed_request(json=original))
     assert response.status == 409 and json.loads(response.body)["run_id"] == original["run_id"]
+    replay_guard.assert_awaited_once()
     disk.assert_not_called()
 
 

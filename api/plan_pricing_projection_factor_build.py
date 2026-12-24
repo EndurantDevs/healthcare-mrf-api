@@ -27,11 +27,12 @@ from api.plan_pricing_projection_factor_generation import (
 from api.plan_pricing_projection_factor_prices import read_code_prices
 from api.plan_pricing_projection_factor_publisher import limit_factor_transaction
 from api.plan_pricing_projection_factor_rows import PricingFactorVectors, copy_factor_rows, copy_provider_factors
-from api.plan_pricing_projection_factor_storage import code_packets
+from api.plan_pricing_projection_factor_storage import code_packets, factor_schema
 from api.plan_pricing_projection_factors import PricingFactorSource
 from api.plan_pricing_projection_v3_provider import _binding_ordinal
 from api.plan_pricing_projection_v3_types import _BuildState
 from api.ptg2_v4_graph import v4_npi_values_for_keys
+from process.plan_pricing_control import pricing_generation_lock_key
 from process.plan_pricing_control_transaction import pricing_driver
 
 
@@ -304,6 +305,12 @@ async def build_factor_generation(session, bindings, binding_digest, provider_si
     await limit_factor_transaction(session)
     candidate_id = identifier(binding_digest, provider_sig)
     binding_sources = await _binding_sources(session, bindings, candidate_inputs=candidate_inputs)
+    is_locked = await session.scalar(
+        text("SELECT pg_catalog.pg_try_advisory_xact_lock_shared(pg_catalog.hashtextextended(:lock_key, 0))"),
+        {"lock_key": pricing_generation_lock_key(candidate_id)},
+    )
+    if is_locked is not True:
+        raise ValueError("pricing factor generation is currently retiring")
     previous = (
         (
             await session.execute(
@@ -321,6 +328,10 @@ async def build_factor_generation(session, bindings, binding_digest, provider_si
             or previous["binding_manifest_digest"] != binding_digest
         ):
             raise ValueError("pricing factor generation identity differs")
+        reused_schema = factor_schema(candidate_id)
+        await session.execute(
+            text(f'LOCK TABLE "{reused_schema}".plan_pricing_factor_code_pack IN ACCESS SHARE MODE NOWAIT')
+        )
         return registered_receipt(previous)
     projections = await _load_binding_projections(session, binding_sources, candidate_inputs=candidate_inputs)
     digest, counts = await materialize_factor_generation(

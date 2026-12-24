@@ -3451,6 +3451,7 @@ async def _import_replay_response(run, request):
     """Only an exact pricing replay may deliver a pending release's job."""
     current = normalize_run(run)
     if request.get("idempotency_key") and request["idempotency_key"] == current.get("idempotency_key"):
+        await factor_admission.require_live_factor_replay(current)
         return await factor_admission.deliver_pending_factor_run(current), False
     return current, False
 
