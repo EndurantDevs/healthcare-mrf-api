@@ -764,6 +764,12 @@ def relation_statement(context, plan, entity_values=None):
         return projection_statement(context, plan, entity_values, derived)
     selectors = [predicate for predicate in plan.context_filters if predicate.field.collection is not None]
     if selectors and not derived:
+        if context.projection_tables is not None:
+            from process.custom_import.grouped_projection_query import compact_child_relation_statement
+
+            compact_statement = compact_child_relation_statement(context, plan, entity_values, ())
+            if compact_statement is not None:
+                return compact_statement
         return _stored_child_statement(context, plan, entity_values, fields, selectors)
     selected, statement, values_by_field, states_by_field, derived_fields, child_identity = _joined_values(
         context, plan, entity_values
