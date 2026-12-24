@@ -423,8 +423,11 @@ async def _stream_native_batch_inputs(
         aggregator.finish_edge_artifact()
 
 
+_EMPTY_BINARY_COPY_BLOB = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
+
+
 async def _copy_native_stats_outputs(connection, schema_name: str, outputs: tuple[bytes, bytes, bytes, bytes]) -> None:
-    """Copy all four encoded stats tables for one native aggregation batch."""
+    """Copy all non-empty encoded stats tables for one native aggregation batch."""
     summary_copy, state_copy, spec_copy, state_spec_copy = outputs
     for table_name, columns, copy_blob in (
         (SUMMARY_TABLE, SUMMARY_COLUMNS, summary_copy),
@@ -432,6 +435,8 @@ async def _copy_native_stats_outputs(connection, schema_name: str, outputs: tupl
         (SPECIALTY_TABLE, SPECIALTY_COLUMNS, spec_copy),
         (STATE_SPECIALTY_TABLE, STATE_SPECIALTY_COLUMNS, state_spec_copy),
     ):
+        if copy_blob == _EMPTY_BINARY_COPY_BLOB:
+            continue
         await _copy_stats_binary_table(connection, schema_name, table_name, columns, copy_blob)
 
 
@@ -738,14 +743,40 @@ async def _index_and_verify(connection, schema_name: str) -> dict[str, int]:
 
 async def _build_stats_tables(connection, schema_name: str, layout: CompactNetworkLayout, native_aggregator_cls):
     from process.network_phase_transactions import build_settings_scope, commit_phase
+    from process.network_stats_native import (
+        DirectStatsHooks,
+        has_direct_native_methods,
+        is_direct_po_within_budget,
+        run_direct_native_stats,
+    )
 
     async with build_settings_scope(connection):
-        # Partial stats tables from an interrupted phased build are rebuilt from scratch.
+        # Partial stats and stage tables from an interrupted phased build are rebuilt from scratch.
         await connection.execute(
-            "DROP TABLE IF EXISTS " + ",".join(_qualified(schema_name, name) for name in STATS_TABLE_ORDER)
+            "DROP TABLE IF EXISTS "
+            + ",".join(_qualified(schema_name, name) for name in (*STATS_TABLE_ORDER, *STAGE_TABLES))
         )
         for table_sql in create_stats_tables_sql(schema_name):
             await connection.execute(table_sql)
+        if has_direct_native_methods(native_aggregator_cls) and await is_direct_po_within_budget(
+            connection, schema_name
+        ):
+            direct_hooks = DirectStatsHooks(
+                resolve_reference_relation=_resolve_reference_relation,
+                has_column=_has_column,
+                network_batches=_network_batches,
+                copy_outputs=_copy_native_stats_outputs,
+            )
+            await run_direct_native_stats(
+                connection,
+                schema_name,
+                layout,
+                native_aggregator_cls,
+                edge_budget=_NATIVE_BATCH_EDGE_BUDGET,
+                hooks=direct_hooks,
+            )
+            await _drop_stage_tables(connection, schema_name)
+            return await _index_and_verify(connection, schema_name)
         await _populate_specialty_dimension(connection, schema_name, layout)
         has_provider_only = await _has_prepared_provider_only_stage(
             connection, schema_name, layout, is_native_mode=native_aggregator_cls is not None

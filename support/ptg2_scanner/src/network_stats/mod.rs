@@ -3,12 +3,15 @@
 
 mod aggregate;
 mod dict;
+mod direct;
+#[cfg(test)]
+mod direct_tests;
 mod encode;
+#[cfg(feature = "python")]
+mod py;
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "python")]
-use crate::fhir_typed_mapping::feed_py_chunk;
 use crate::fhir_typed_mapping::{
     next_field_slice, parse_uuid_str, read_be_i16, read_be_i32, read_be_i64, require_i16_field,
     require_i32_field, require_i64_field, require_non_null_field, require_uuid_field,
@@ -20,10 +23,11 @@ use dict::{
     SliceNetMap, SpecIdMap, SpecSetInterner, StateDict, TaxMap, EMPTY_SPEC_SET, NO_ADDR,
     NO_FIVE_DIGIT, NO_NPI, NO_STATE, SHARD_COUNT,
 };
+use direct::decode_v2_office_ids_into_shard;
 pub use encode::StatsCopyOutputs;
 
-const PG_INT4_OID: i32 = 23;
-const NO_OFFICE_IDX: u32 = u32::MAX;
+pub(crate) const PG_INT4_OID: i32 = 23;
+pub(crate) const NO_OFFICE_IDX: u32 = u32::MAX;
 
 pub(crate) fn decode_pg_int4_array(slice: &[u8], out: &mut Vec<i32>) -> Result<(), &'static str> {
     out.clear();
@@ -83,30 +87,42 @@ pub(crate) fn decode_pg_int4_array(slice: &[u8], out: &mut Vec<i32>) -> Result<(
 pub struct NetworkStatsAggregator {
     artifact_by_uuid: FastHashMap<[u8; 16], u16>,
     artifact_count: usize,
-    spec_ids: SpecIdMap,
-    spec_sets: SpecSetInterner,
-    tax_map: TaxMap,
-    npis: NpiDict,
-    states: StateDict,
-    addrs: AddrInterner,
-    offices: OfficeDict,
+    pub(crate) spec_ids: SpecIdMap,
+    pub(crate) spec_sets: SpecSetInterner,
+    pub(crate) tax_map: TaxMap,
+    pub(crate) npis: NpiDict,
+    pub(crate) states: StateDict,
+    pub(crate) addrs: AddrInterner,
+    pub(crate) offices: OfficeDict,
     office_idx_by_dict_id: Vec<u32>,
-    nets: NetDict,
+    pub(crate) nets: NetDict,
     slice_map: SliceNetMap,
     edge_shards: Vec<Vec<u64>>,
-    po_shards: Vec<Vec<u64>>,
-    tax_stream: CopyStreamState,
-    npi_stream: CopyStreamState,
-    office_stream: CopyStreamState,
+    pub(crate) po_shards: Vec<Vec<u64>>,
+    pub(crate) tax_stream: CopyStreamState,
+    pub(crate) tax_full_stream: CopyStreamState,
+    pub(crate) npi_stream: CopyStreamState,
+    pub(crate) npi_entity_stream: CopyStreamState,
+    pub(crate) npi_tax_stream: CopyStreamState,
+    pub(crate) office_stream: CopyStreamState,
+    pub(crate) office_raw_stream: CopyStreamState,
     dict_stream: CopyStreamState,
     slice_ref_stream: CopyStreamState,
     slice_v2_stream: CopyStreamState,
     po_stream: CopyStreamState,
+    pub(crate) po_text_stream: CopyStreamState,
     edge_stream: CopyStreamState,
     active_artifact_idx: Option<u16>,
+    uses_v1_slices: bool,
     uses_v2_slices: bool,
-    int_scratch: Vec<i32>,
-    dense_scratch: Vec<u16>,
+    pub(crate) uses_direct_mode: bool,
+    pub(crate) npi_refs_finalized: bool,
+    pub(crate) npi_tax_entries: Vec<u64>,
+    pub(crate) po_by_net: FastHashMap<i32, Vec<u32>>,
+    pub(crate) po_nets_sorted: Vec<(i32, Vec<u32>)>,
+    pub(crate) po_finalized: bool,
+    pub(crate) int_scratch: Vec<i32>,
+    pub(crate) dense_scratch: Vec<u16>,
     finished: bool,
 }
 
@@ -138,22 +154,34 @@ impl NetworkStatsAggregator {
             edge_shards: (0..SHARD_COUNT).map(|_| Vec::new()).collect(),
             po_shards: (0..SHARD_COUNT).map(|_| Vec::new()).collect(),
             tax_stream: CopyStreamState::default(),
+            tax_full_stream: CopyStreamState::default(),
             npi_stream: CopyStreamState::default(),
+            npi_entity_stream: CopyStreamState::default(),
+            npi_tax_stream: CopyStreamState::default(),
             office_stream: CopyStreamState::default(),
+            office_raw_stream: CopyStreamState::default(),
             dict_stream: CopyStreamState::default(),
             slice_ref_stream: CopyStreamState::default(),
             slice_v2_stream: CopyStreamState::default(),
             po_stream: CopyStreamState::default(),
+            po_text_stream: CopyStreamState::default(),
             edge_stream: CopyStreamState::default(),
             active_artifact_idx: None,
+            uses_v1_slices: false,
             uses_v2_slices: false,
+            uses_direct_mode: false,
+            npi_refs_finalized: false,
+            npi_tax_entries: Vec::new(),
+            po_by_net: FastHashMap::default(),
+            po_nets_sorted: Vec::new(),
+            po_finalized: false,
             int_scratch: Vec::new(),
             dense_scratch: Vec::new(),
             finished: false,
         })
     }
 
-    fn require_not_finished(&self) -> Result<(), &'static str> {
+    pub(crate) fn require_not_finished(&self) -> Result<(), &'static str> {
         if self.finished {
             return Err("NetworkStatsAggregator already finished");
         }
@@ -394,6 +422,10 @@ impl NetworkStatsAggregator {
 
     pub fn feed_slice_ref_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
         self.require_not_finished()?;
+        if self.uses_v2_slices {
+            return Err("cannot mix v1 slice_ref stream with v2 slice streams");
+        }
+        self.uses_v1_slices = true;
         let artifact_by_uuid = &self.artifact_by_uuid;
         let nets = &mut self.nets;
         let slice_map = &mut self.slice_map;
@@ -475,6 +507,10 @@ impl NetworkStatsAggregator {
 
     pub fn begin_edge_artifact_inner(&mut self, artifact_idx: usize) -> Result<(), &'static str> {
         self.require_not_finished()?;
+        if self.uses_v2_slices {
+            return Err("cannot mix v1 edge stream with v2 slice streams");
+        }
+        self.uses_v1_slices = true;
         if self.active_artifact_idx.is_some() {
             return Err("previous edge artifact stream was not finished");
         }
@@ -549,6 +585,17 @@ impl NetworkStatsAggregator {
 
     pub fn feed_office_dict_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
         self.require_not_finished()?;
+        if self.uses_v1_slices {
+            return Err("cannot mix v2 office_dict stream with v1 slice streams");
+        }
+        if self.offices.is_key_index_dropped() {
+            return Err("office key index already dropped");
+        }
+        if self.office_stream.require_complete().is_err()
+            && self.office_raw_stream.require_complete().is_err()
+        {
+            return Err("office COPY stream must complete before feed_office_dict_copy_bytes");
+        }
         self.uses_v2_slices = true;
         let offices = &self.offices;
         let office_idx_by_dict_id = &mut self.office_idx_by_dict_id;
@@ -586,11 +633,18 @@ impl NetworkStatsAggregator {
                 office_idx_by_dict_id[slot] = offices.lookup(loc_key).unwrap_or(NO_OFFICE_IDX);
             }
             Ok(())
-        })
+        })?;
+        if self.dict_stream.require_complete().is_ok() {
+            self.offices.drop_key_index();
+        }
+        Ok(())
     }
 
     pub fn feed_slice_v2_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
         self.require_not_finished()?;
+        if self.uses_v1_slices {
+            return Err("cannot mix v2 slice stream with v1 slice streams");
+        }
         self.uses_v2_slices = true;
         let nets = &mut self.nets;
         let office_idx_by_dict_id = &self.office_idx_by_dict_id;
@@ -621,20 +675,14 @@ impl NetworkStatsAggregator {
                     break;
                 };
                 let net_idx = nets.intern(network_id)?;
-                decode_pg_int4_array(ids_raw, int_scratch)?;
                 let shard = &mut edge_shards[(net_idx as usize) % SHARD_COUNT];
-                for &office_id in int_scratch.iter() {
-                    if office_id <= 0 {
-                        return Err("invalid office_id in network_slice_ref office_ids array");
-                    }
-                    let office_idx = office_idx_by_dict_id
-                        .get(office_id as usize)
-                        .copied()
-                        .unwrap_or(NO_OFFICE_IDX);
-                    if office_idx != NO_OFFICE_IDX {
-                        shard.push(((net_idx as u64) << 32) | u64::from(office_idx));
-                    }
-                }
+                decode_v2_office_ids_into_shard(
+                    ids_raw,
+                    net_idx,
+                    office_idx_by_dict_id,
+                    shard,
+                    int_scratch,
+                )?;
             }
             Ok(())
         })
@@ -645,9 +693,22 @@ impl NetworkStatsAggregator {
         if self.active_artifact_idx.is_some() {
             return Err("unfinished edge artifact stream before finish");
         }
-        self.tax_stream.require_complete()?;
-        self.npi_stream.require_complete()?;
-        self.office_stream.require_complete()?;
+        if self.uses_direct_mode {
+            self.tax_full_stream.require_complete()?;
+            if !self.npi_refs_finalized {
+                return Err("finalize_npi_refs must complete before aggregation");
+            }
+            self.office_raw_stream.require_complete()?;
+            if (self.po_text_stream.is_started() || self.po_text_stream.is_failed())
+                && !self.po_finalized
+            {
+                return Err("finalize_po_inputs must complete before aggregation");
+            }
+        } else {
+            self.tax_stream.require_complete()?;
+            self.npi_stream.require_complete()?;
+            self.office_stream.require_complete()?;
+        }
         if self.uses_v2_slices {
             self.dict_stream.require_complete()?;
             self.slice_v2_stream.require_complete()?;
@@ -699,6 +760,9 @@ impl NetworkStatsAggregator {
 
     pub fn finish_inner(&mut self) -> Result<StatsCopyOutputs, &'static str> {
         self.require_batch_ready()?;
+        if self.remaining_po_entries_inner() != 0 {
+            return Err("unconsumed provider-only stats entries remain before finish");
+        }
         self.finished = true;
 
         // Release ingestion-only lookup tables before parallel aggregation.
@@ -710,6 +774,8 @@ impl NetworkStatsAggregator {
         self.spec_sets.drop_lookup_index();
         self.slice_map.clear();
         self.artifact_by_uuid = FastHashMap::default();
+        self.npi_tax_entries = Vec::new();
+        self.po_by_net = FastHashMap::default();
         self.int_scratch = Vec::new();
         self.dense_scratch = Vec::new();
 
@@ -724,120 +790,5 @@ impl NetworkStatsAggregator {
             nets: &self.nets,
         };
         aggregate_all_shards(&ctx, edge_shards, po_shards)
-    }
-}
-
-#[cfg(feature = "python")]
-type StatsCopyTuple = (
-    pyo3::Py<pyo3::types::PyBytes>,
-    pyo3::Py<pyo3::types::PyBytes>,
-    pyo3::Py<pyo3::types::PyBytes>,
-    pyo3::Py<pyo3::types::PyBytes>,
-);
-
-#[cfg(feature = "python")]
-#[pyo3::pymethods]
-impl NetworkStatsAggregator {
-    #[new]
-    fn py_new(artifact_candidate_ids: Vec<String>) -> pyo3::PyResult<Self> {
-        Self::new_inner(&artifact_candidate_ids).map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    fn feed_tax_map_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        feed_py_chunk(py, chunk, |bytes| self.feed_tax_map_inner(bytes))
-    }
-
-    fn feed_npi_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        feed_py_chunk(py, chunk, |bytes| self.feed_npi_inner(bytes))
-    }
-
-    fn feed_office_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        feed_py_chunk(py, chunk, |bytes| self.feed_office_inner(bytes))
-    }
-
-    fn feed_office_dict_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        feed_py_chunk(py, chunk, |bytes| self.feed_office_dict_inner(bytes))
-    }
-
-    fn feed_slice_v2_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        feed_py_chunk(py, chunk, |bytes| self.feed_slice_v2_inner(bytes))
-    }
-
-    fn feed_slice_ref_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        feed_py_chunk(py, chunk, |bytes| self.feed_slice_ref_inner(bytes))
-    }
-
-    fn feed_po_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        feed_py_chunk(py, chunk, |bytes| self.feed_po_inner(bytes))
-    }
-
-    fn begin_edge_artifact(&mut self, artifact_idx: usize) -> pyo3::PyResult<()> {
-        self.begin_edge_artifact_inner(artifact_idx)
-            .map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    fn feed_edge_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        feed_py_chunk(py, chunk, |bytes| self.feed_edge_inner(bytes))
-    }
-
-    fn finish_edge_artifact(&mut self) -> pyo3::PyResult<()> {
-        self.finish_edge_artifact_inner()
-            .map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    fn finish_batch(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<StatsCopyTuple> {
-        let outputs = py
-            .detach(|| self.finish_batch_inner())
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok((
-            pyo3::types::PyBytes::new(py, &outputs.summary_copy).unbind(),
-            pyo3::types::PyBytes::new(py, &outputs.state_copy).unbind(),
-            pyo3::types::PyBytes::new(py, &outputs.specialty_copy).unbind(),
-            pyo3::types::PyBytes::new(py, &outputs.state_specialty_copy).unbind(),
-        ))
-    }
-
-    fn finish(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<StatsCopyTuple> {
-        let outputs = py
-            .detach(|| self.finish_inner())
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok((
-            pyo3::types::PyBytes::new(py, &outputs.summary_copy).unbind(),
-            pyo3::types::PyBytes::new(py, &outputs.state_copy).unbind(),
-            pyo3::types::PyBytes::new(py, &outputs.specialty_copy).unbind(),
-            pyo3::types::PyBytes::new(py, &outputs.state_specialty_copy).unbind(),
-        ))
     }
 }

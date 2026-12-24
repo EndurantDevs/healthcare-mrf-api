@@ -13,7 +13,7 @@ fn copy_trailer(out: &mut Vec<u8>) {
     out.extend_from_slice(&(-1i16).to_be_bytes());
 }
 
-fn encode_int4_array(vals: &[Option<i32>]) -> Vec<u8> {
+pub(super) fn encode_int4_array(vals: &[Option<i32>]) -> Vec<u8> {
     let mut buf = Vec::new();
     if vals.is_empty() {
         buf.extend_from_slice(&0i32.to_be_bytes());
@@ -66,7 +66,7 @@ fn decode_text_array(slice: &[u8]) -> Vec<String> {
     out
 }
 
-fn parse_copy_tuples(buf: &[u8]) -> Vec<Vec<Vec<u8>>> {
+pub(super) fn parse_copy_tuples(buf: &[u8]) -> Vec<Vec<Vec<u8>>> {
     assert_eq!(&buf[..11], COPY_SIGNATURE);
     let mut pos = 19usize;
     let mut tuples = Vec::new();
@@ -334,7 +334,7 @@ fn rejects_incomplete_stream_and_invalid_arrays() {
     assert!(agg.finish_inner().is_err());
 }
 
-fn build_copy_stream(rows: Vec<Vec<Option<Vec<u8>>>>) -> Vec<u8> {
+pub(super) fn build_copy_stream(rows: Vec<Vec<Option<Vec<u8>>>>) -> Vec<u8> {
     let mut out = Vec::new();
     copy_header(&mut out);
     for row in rows {
