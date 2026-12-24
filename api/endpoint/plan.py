@@ -1214,8 +1214,8 @@ async def find_a_plan(request):
 async def get_price_plan(request, plan_id, year=None, variant=None):
     """Return price data for one plan version."""
     session = _get_session(request)
-    age = request.args.get("age")
-    request.args.get("rating_area")
+    age_raw = request.args.get("age")
+    rating_area_raw = request.args.get("rating_area")
     _ = variant
     query_year = request.args.get("year")
     year_raw = query_year if query_year is not None else year
@@ -1228,15 +1228,32 @@ async def get_price_plan(request, plan_id, year=None, variant=None):
     else:
         year = None
 
-    if age:
-        try:
-            int(age)
-        except ValueError as exc:
-            raise sanic.exceptions.BadRequest from exc
+    age_value = None
+    if age_raw is not None:
+        age_text = str(age_raw).strip()
+        if age_text:
+            try:
+                age_value = int(age_text)
+            except ValueError as exc:
+                raise sanic.exceptions.BadRequest from exc
+            if not 0 <= age_value <= 125:
+                raise sanic.exceptions.BadRequest("age must be between 0 and 125")
+
+    rating_area = str(rating_area_raw).strip() if rating_area_raw is not None else ""
+    rating_area = rating_area or None
 
     stmt = select(plan_prices_table).where(plan_prices_table.c.plan_id == plan_id)
     if year is not None:
         stmt = stmt.where(plan_prices_table.c.year == year)
+    if rating_area is not None:
+        stmt = stmt.where(plan_prices_table.c.rating_area_id == rating_area)
+    if age_value is not None:
+        stmt = stmt.where(
+            and_(
+                plan_prices_table.c.min_age <= age_value,
+                plan_prices_table.c.max_age >= age_value,
+            )
+        )
     price_result = await session.execute(stmt)
     plan_prices = [_row_to_dict(price_row) for price_row in _result_rows(price_result)]
     if year is not None:
