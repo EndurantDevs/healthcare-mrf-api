@@ -62,6 +62,9 @@ _LOO_SOURCE_CASTS: tuple[tuple[str, str, str], ...] = (
 _MIN_PARALLEL_LOO_PAGES = 64
 _LOO_WORKER_COUNT = 6
 _INDEX_WORKER_COUNT = 3
+# intbig_gkey has an 8-byte header (4B varlena + 4B flag); 120B -> 128B and 56B -> 64B align on MAXALIGN(8).
+GIST_GN_COMPACT_SIGLEN = 120
+GIST_TAXONOMY_SIGLEN = 56
 _SNAPSHOT_ID_RE = re.compile(r"^[0-9A-Fa-f-]+$")
 
 
@@ -985,17 +988,19 @@ def lpt_geo_index_jobs(
 ) -> tuple[GeoIndexJob, ...]:
     """Return the six geo-search indexes ordered largest-processing-time first with per-index memory budgets."""
     gist_base = "USING gist (geo,canonical_network_ids public.gist__intbig_ops"
+    gist_settings = (("maintenance_work_mem", "1GB"),)
     btree_settings = (("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "4"))
     specs = (
         (
             f"{table_name}_gn",
             f"{gist_base}) INCLUDE (max_network_score) WHERE {predicate}",
-            (("maintenance_work_mem", "3GB"),),
+            gist_settings,
         ),
         (
             taxonomy_score_index,
-            f"{gist_base},taxonomy_array public.gist__intbig_ops) WHERE {predicate} AND max_network_score >= {default_min_score}",
-            (("maintenance_work_mem", "2GB"),),
+            f"{gist_base},taxonomy_array public.gist__intbig_ops(siglen={GIST_TAXONOMY_SIGLEN})) "
+            f"WHERE {predicate} AND max_network_score >= {default_min_score}",
+            gist_settings,
         ),
         (
             network_index,
@@ -1005,7 +1010,7 @@ def lpt_geo_index_jobs(
         (
             default_score_index,
             f"{gist_base}) WHERE {predicate} AND max_network_score >= {default_min_score}",
-            (("maintenance_work_mem", "2GB"),),
+            gist_settings,
         ),
         (f"{table_name}_pkey", "(location_key)", btree_settings),
         (
