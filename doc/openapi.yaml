@@ -2273,7 +2273,9 @@ paths:
           in: query
           schema:
             type: integer
-          description: Optional age filter; validated but not applied server-side
+            minimum: 0
+            maximum: 125
+          description: Optional age filter applied against min_age and max_age
         - name: year
           in: query
           schema:
@@ -2283,7 +2285,7 @@ paths:
           in: query
           schema:
             type: string
-          description: Optional rating area filter; validated but not applied server-side
+          description: Optional exact rating area filter (trimmed, e.g. Rating Area 1)
       responses:
         '200':
           description: Array of price entries
@@ -2313,7 +2315,9 @@ paths:
           in: query
           schema:
             type: integer
-          description: Optional age filter; validated but not applied server-side
+            minimum: 0
+            maximum: 125
+          description: Optional age filter applied against min_age and max_age
         - name: year
           in: query
           schema:
@@ -2323,6 +2327,7 @@ paths:
           in: query
           schema:
             type: string
+          description: Optional exact rating area filter (trimmed, e.g. Rating Area 1)
       responses:
         '200':
           description: Array of price entries

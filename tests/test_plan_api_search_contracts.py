@@ -1,21 +1,15 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
 import asyncio
-
 import datetime
-
 import json
-
 import types
 
 import pytest
-
 import sanic.exceptions
-
 from sqlalchemy.exc import ProgrammingError
 
 import api.endpoint.plan as plan_module
-
 from api.endpoint.plan import (
     _fetch_network_entry,
     _get_session,
@@ -26,14 +20,13 @@ from api.endpoint.plan import (
     all_plans_variants,
     find_a_plan,
     get_autocomplete_list,
-    get_network_by_checksum,
     get_network_batch_by_checksums,
+    get_network_by_checksum,
     get_plan,
     get_price_plan,
     get_price_plans_bulk,
     index_status,
 )
-
 from tests.test_plan_api import (
     FakeResult,
     FakeSession,
@@ -44,6 +37,7 @@ from tests.test_plan_api import (
     make_facet_results,
     make_request,
 )
+
 
 def test_collect_price_bounds_merges():
     class Result:
@@ -60,6 +54,7 @@ def test_collect_price_bounds_merges():
     bounds = plan_module._collect_price_bounds(Result(fake_rows))
     assert bounds[("P1", 2024)] == {"min": 5.0, "max": 20.0}
 
+
 def test_get_list_param_with_getlist():
     class Args:
         def getlist(self, name):
@@ -70,14 +65,17 @@ def test_get_list_param_with_getlist():
     values = plan_module._get_list_param(Args(), "values")
     assert values == ["a", "b", "c", "d"]
 
+
 @pytest.mark.asyncio
 async def test_states_for_zip_short_input():
     assert await plan_module._states_for_zip(FakeSession([]), "12") == []
 
+
 @pytest.mark.asyncio
 async def test_states_for_zip_geo_states(monkeypatch):
-    session = SequenceSession([SimpleResult([("CA",), ("",)] )])
+    session = SequenceSession([SimpleResult([("CA",), ("",)])])
     assert await plan_module._states_for_zip(session, "90001") == ["CA"]
+
 
 @pytest.mark.asyncio
 async def test_states_for_zip_programming_error_fallback(monkeypatch):
@@ -86,12 +84,15 @@ async def test_states_for_zip_programming_error_fallback(monkeypatch):
 
     monkeypatch.setattr(plan_module, "UndefinedTableError", DummyUndefined)
     exc = ProgrammingError("stmt", {}, DummyUndefined())
-    session = SequenceSession([
-        exc,
-        SimpleResult([]),  # rating area
-        SimpleResult([("TX",)])
-    ])
+    session = SequenceSession(
+        [
+            exc,
+            SimpleResult([]),  # rating area
+            SimpleResult([("TX",)]),
+        ]
+    )
     assert await plan_module._states_for_zip(session, "73301") == ["TX"]
+
 
 @pytest.mark.asyncio
 async def test_states_for_zip_programming_error_final_fallback(monkeypatch):
@@ -100,12 +101,15 @@ async def test_states_for_zip_programming_error_final_fallback(monkeypatch):
 
     monkeypatch.setattr(plan_module, "UndefinedTableError", DummyUndefined)
     exc = ProgrammingError("stmt", {}, DummyUndefined())
-    session = SequenceSession([
-        exc,
-        SimpleResult([]),
-        ProgrammingError("stmt", {}, Exception()),
-    ])
+    session = SequenceSession(
+        [
+            exc,
+            SimpleResult([]),
+            ProgrammingError("stmt", {}, Exception()),
+        ]
+    )
     assert await plan_module._states_for_zip(session, "90210") == []
+
 
 @pytest.mark.asyncio
 async def test_fetch_network_entry(monkeypatch):
@@ -136,10 +140,12 @@ async def test_fetch_network_entry(monkeypatch):
     assert entry["issuer"] == 5
     assert entry["plans"] == [{"plan_id": "P1", "year": 2024}]
 
+
 @pytest.mark.asyncio
 async def test_fetch_network_entry_missing():
     session = FakeSession([FakeResult(rows=[])])
     assert await _fetch_network_entry(session, 99) is None
+
 
 @pytest.mark.asyncio
 async def test_plan_get_autocomplete_with_state():
@@ -161,6 +167,7 @@ async def test_plan_get_autocomplete_with_state():
     response = await get_autocomplete_list(request)
     response_payload = json.loads(response.body)
     assert response_payload["plans"][0]["network_checksum"] == {"222": "PLATINUM"}
+
 
 @pytest.mark.asyncio
 async def test_plan_get_autocomplete_with_zip(monkeypatch):
@@ -187,6 +194,7 @@ async def test_plan_get_autocomplete_with_zip(monkeypatch):
     response = await get_autocomplete_list(request)
     response_payload = json.loads(response.body)
     assert response_payload["plans"][0]["network_checksum"] == {"333": "GOLD"}
+
 
 @pytest.mark.asyncio
 async def test_find_a_plan_success():
@@ -249,6 +257,7 @@ async def test_find_a_plan_success():
     assert response_payload["results"][0]["price_range"] == {"min": 10.0, "max": 20.0}
     assert response_payload["warnings"] == []
 
+
 @pytest.mark.asyncio
 async def test_find_a_plan_no_results():
     request = make_request(
@@ -267,6 +276,7 @@ async def test_find_a_plan_no_results():
     assert response_payload["warnings"] == []
     assert response_payload["applied_filters"]["limit"] == 100
     assert response_payload["facets"]["plan_types"] == []
+
 
 @pytest.mark.asyncio
 async def test_find_a_plan_with_new_filters():
@@ -320,6 +330,7 @@ async def test_find_a_plan_with_new_filters():
     assert response_payload["applied_filters"].get("issuer_ids") in (None, [42])
     assert response_payload["applied_filters"]["issuer_id"] == 42
 
+
 @pytest.mark.asyncio
 async def test_find_a_plan_returns_facets():
     facet_rows = make_facet_results(
@@ -361,6 +372,7 @@ async def test_find_a_plan_returns_facets():
     assert response_payload["facets"]["boolean_filters"]["has_adult_dental"]["true"] == 1
     assert response_payload["facets"]["boolean_filters"]["is_hsa"]["true"] == 2
 
+
 @pytest.mark.asyncio
 async def test_find_a_plan_zip_warning():
     request = make_request(
@@ -378,6 +390,7 @@ async def test_find_a_plan_zip_warning():
     assert response_payload["applied_filters"]["zip_code"] == "99999"
     assert response_payload["facets"]["plan_types"] == []
 
+
 @pytest.mark.asyncio
 async def test_get_price_plan_with_year():
     request = make_request(
@@ -394,6 +407,73 @@ async def test_get_price_plan_with_year():
     response = await get_price_plan(request, "P1")
     response_payload = json.loads(response.body)
     assert response_payload == [{"plan_id": "P1", "year": 2024, "individual_rate": 100}]
+
+
+@pytest.mark.asyncio
+async def test_get_price_plan_applies_age_and_rating_area_sql_filters():
+    executed_statements = []
+
+    class RecordingSession(FakeSession):
+        async def execute(self, stmt, *args, **kwargs):
+            executed_statements.append(stmt)
+            return await super().execute(stmt, *args, **kwargs)
+
+    request = make_request([], args={"age": "0", "rating_area": "  Rating Area 1  ", "year": "2026"})
+    request.ctx.sa_session = RecordingSession(
+        [
+            FakeResult(
+                rows=[
+                    {
+                        "plan_id": "P1",
+                        "year": 2026,
+                        "min_age": 0,
+                        "max_age": 14,
+                        "rating_area_id": "Rating Area 1",
+                        "individual_rate": 150.0,
+                    }
+                ]
+            )
+        ]
+    )
+    response = await get_price_plan(request, "P1")
+    assert json.loads(response.body)[0]["individual_rate"] == 150.0
+    compiled = executed_statements[0].compile()
+    sql_text = str(compiled)
+    assert "plan_prices.rating_area_id =" in sql_text
+    assert "plan_prices.min_age <=" in sql_text
+    assert "plan_prices.max_age >=" in sql_text
+    params = compiled.params
+    assert "Rating Area 1" in params.values()
+    assert 0 in params.values()
+    assert 2026 in params.values()
+
+
+@pytest.mark.asyncio
+async def test_get_price_plan_omits_blank_age_and_rating_area_filters():
+    executed_statements = []
+
+    class RecordingSession(FakeSession):
+        async def execute(self, stmt, *args, **kwargs):
+            executed_statements.append(stmt)
+            return await super().execute(stmt, *args, **kwargs)
+
+    request = make_request([], args={"age": "   ", "rating_area": "   "})
+    request.ctx.sa_session = RecordingSession([FakeResult(rows=[])])
+    response = await get_price_plan(request, "P1")
+    assert json.loads(response.body) == []
+    sql_text = str(executed_statements[0].compile())
+    assert "rating_area_id" not in sql_text.split("WHERE", 1)[1]
+    assert "min_age" not in sql_text.split("WHERE", 1)[1]
+    assert "max_age" not in sql_text.split("WHERE", 1)[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_age", ["-1", "126", "40000", "abc"])
+async def test_get_price_plan_rejects_out_of_range_or_invalid_age(bad_age):
+    request = make_request([], args={"age": bad_age})
+    with pytest.raises(sanic.exceptions.BadRequest):
+        await get_price_plan(request, "P1")
+
 
 @pytest.mark.asyncio
 async def test_get_price_plans_bulk_success():
@@ -414,11 +494,13 @@ async def test_get_price_plans_bulk_success():
     assert response_payload["results"]["P2"][0]["plan_id"] == "P2"
     assert response_payload["missing"] == ["P3"]
 
+
 @pytest.mark.asyncio
 async def test_get_price_plans_bulk_requires_ids():
     request = make_request([], json_data={})
     with pytest.raises(sanic.exceptions.BadRequest):
         await get_price_plans_bulk(request)
+
 
 @pytest.mark.asyncio
 async def test_get_price_plans_bulk_requires_json_object():
@@ -426,17 +508,20 @@ async def test_get_price_plans_bulk_requires_json_object():
     with pytest.raises(sanic.exceptions.BadRequest):
         await get_price_plans_bulk(request)
 
+
 @pytest.mark.asyncio
 async def test_get_price_plans_bulk_plan_ids_type():
     request = make_request([], json_data={"plan_ids": "not-list"})
     with pytest.raises(sanic.exceptions.BadRequest):
         await get_price_plans_bulk(request)
 
+
 @pytest.mark.asyncio
 async def test_get_price_plans_bulk_plan_ids_not_empty():
     request = make_request([], json_data={"plan_ids": [None, "  "]})
     with pytest.raises(sanic.exceptions.BadRequest):
         await get_price_plans_bulk(request)
+
 
 @pytest.mark.asyncio
 async def test_get_price_plans_bulk_year_age_validation():
@@ -447,6 +532,7 @@ async def test_get_price_plans_bulk_year_age_validation():
     request = make_request([], json_data={"plan_ids": ["P1"], "age": "bad"})
     with pytest.raises(sanic.exceptions.BadRequest):
         await get_price_plans_bulk(request)
+
 
 @pytest.mark.asyncio
 async def test_get_price_plans_bulk_rating_area_trimmed():
