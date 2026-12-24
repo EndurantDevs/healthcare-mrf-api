@@ -629,3 +629,69 @@ async def test_v3_network_geo_search_facts_and_npi_invalidation(search_db):
     assert await db.connection.fetchval(check_sql, validation_json) is True
     await db.connection.execute(f'UPDATE "{base_schema}".npi_result_generation SET origin_generation = 2')
     assert await db.connection.fetchval(check_sql, validation_json) is False
+
+
+def _rehashed_descriptor_for_indexes(descriptor: dict, index_entries: list[dict]) -> dict:
+    """Rebuild a geo-search receipt with updated pkey/gn catalog definitions and fresh digest."""
+    rebuilt_by_field = {
+        **{field_name: field_value for field_name, field_value in descriptor.items() if field_name != "sha256"},
+        "indexes": [
+            {"name": entry["name"], "definition": entry["definition"]}
+            for entry in index_entries
+            if entry["name"] in {search.TABLE + "_pkey", search.TABLE + "_gn"}
+        ],
+    }
+    rebuilt_by_field["sha256"] = search._digest(rebuilt_by_field)
+    return rebuilt_by_field
+
+
+async def _fetch_raw_index_entries(connection, relation: str, search_path: str) -> list[dict]:
+    """Fetch pg_get_indexdef entries under an explicit transaction-local search_path."""
+    async with connection.transaction():
+        await connection.execute(f"SET LOCAL search_path TO {search_path}")
+        raw_records = await connection.fetch(
+            "SELECT c.relname AS name, i.indisvalid, i.indisready, i.indislive, "
+            "pg_catalog.pg_get_indexdef(i.indexrelid) AS definition "
+            "FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid "
+            "WHERE i.indrelid = pg_catalog.to_regclass($1::text) ORDER BY c.relname",
+            relation,
+        )
+    return [dict(entry) for entry in raw_records]
+
+
+@pytest.mark.asyncio
+async def test_geo_search_taxonomy_siglen_and_compact_gn_profile_acceptance(search_db):
+    """Verify real PG19 deparser output for taxonomy siglen=56 and dual acceptance of gn siglen=120."""
+    db, layout = search_db, search_db.second_layout
+    descriptor = await search.prepare_network_geo_search(db.connection, db.search_target, layout)
+    schema = db.search_target.schema_name
+    relation = f'"{schema}".{search.TABLE}'
+    records_by_name = {entry["name"]: entry for entry in await search._index_records(db.connection, relation)}
+    # Step 1 rollout must keep network_geo_search_gn unparameterized for older workers.
+    assert "siglen=" not in records_by_name[search.TABLE + "_gn"]["definition"]
+    tax_def = records_by_name[search._TAXONOMY_SCORE_INDEX]["definition"]
+    assert "taxonomy_array public.gist__intbig_ops (siglen='56')" in tax_def
+    assert "canonical_network_ids public.gist__intbig_ops," in tax_def
+
+    await db.connection.execute(f'DROP INDEX "{schema}".{search.TABLE}_gn')
+    await db.connection.execute(
+        f"CREATE INDEX {search.TABLE}_gn ON {relation} "
+        f"USING gist (geo, canonical_network_ids public.gist__intbig_ops(siglen=120)) "
+        f"INCLUDE (max_network_score) WHERE {search._PREDICATE}"
+    )
+    for search_path in ("pg_catalog", "public, pg_catalog"):
+        index_entries = await _fetch_raw_index_entries(db.connection, relation, search_path)
+        compact_descriptor_by_field = _rehashed_descriptor_for_indexes(descriptor, index_entries)
+        search.require_geo_search_index_records(index_entries, compact_descriptor_by_field)
+        search._require_built_geo_indexes(index_entries, schema)
+
+    await db.connection.execute(f'DROP INDEX "{schema}".{search.TABLE}_gn')
+    await db.connection.execute(
+        f"CREATE INDEX {search.TABLE}_gn ON {relation} "
+        f"USING gist (geo, canonical_network_ids public.gist__intbig_ops(siglen=124)) "
+        f"INCLUDE (max_network_score) WHERE {search._PREDICATE}"
+    )
+    rejected_indexes = await search._index_records(db.connection, relation)
+    rejected_descriptor_by_field = _rehashed_descriptor_for_indexes(descriptor, rejected_indexes)
+    with pytest.raises(search.NetworkGeoSearchError):
+        search.require_geo_search_index_records(rejected_indexes, rejected_descriptor_by_field)

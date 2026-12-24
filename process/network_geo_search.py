@@ -27,6 +27,8 @@ from process.network_geo_search_office import (
     OFFICE_STAGE_TABLES,
 )
 from process.network_geo_search_parallel import (
+    GIST_GN_COMPACT_SIGLEN,
+    GIST_TAXONOMY_SIGLEN,
     LOO_CARRY_COLUMNS,
     LOO_SCORES_TABLE,
     NPI_ENRICHMENT_TABLE,
@@ -227,25 +229,79 @@ def _normalized_index_definition(definition):
     return re.sub(r'[()\s"]+', "", definition.replace("public.gist__intbig_ops", "gist__intbig_ops"))
 
 
+_INDEX_PREDICATE_PROFILE = (
+    "type=ANY ARRAY['primary','secondary','practice','site'] "
+    "AND COALESCE(address_precision,'')<>'city_zip' AND lat IS NOT NULL AND long IS NOT NULL"
+)
+
+
+def _normalize_geo_index_definition(definition: str) -> str:
+    """Normalize only native deparser string-expression casts, preserving numeric and non-text casts."""
+    normalized = re.sub(r"('(?:''|[^'])*')::(?:character varying|text)\b", r"\1", definition)
+    normalized = re.sub(r"(\]\s*\)*)::(?:character varying|text)\[\]", r"\1", normalized)
+    normalized = re.sub(r'(\(\s*"?type"?\s*\))::(?:character varying|text)\b', r"\1", normalized)
+    normalized = re.sub(
+        r'(COALESCE\s*\(\s*"?address_precision"?\s*,\s*\'\'\s*\)\s*\)*)::(?:character varying|text)\b',
+        r"\1",
+        normalized,
+    )
+    return re.sub(r'[()\s"]+', "", normalized.replace("public.gist__intbig_ops", "gist__intbig_ops"))
+
+
+def _is_matching_index_definition(actual: str, expected: str) -> bool:
+    """Require both single-quoted literals and normalized structure to match the same expected profile."""
+    return re.findall(r"'(?:''|[^'])*'", actual) == re.findall(
+        r"'(?:''|[^'])*'", expected
+    ) and _normalize_geo_index_definition(actual) == _normalize_geo_index_definition(expected)
+
+
 def _require_index_profile(descriptor):
     table = descriptor["scope"]["schema_name"] + "." + TABLE
-    predicate = "type=ANY ARRAY['primary','secondary','practice','site'] AND COALESCE(address_precision,'')<>'city_zip' AND lat IS NOT NULL AND long IS NOT NULL"
     is_scored = descriptor.get("contract") in (CONTRACT, V2_CONTRACT)
-    gn_def = (
-        f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) INCLUDE(max_network_score) WHERE {predicate}"
-        if is_scored
-        else f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) WHERE {predicate}"
-    )
-    expected_by_name = {
-        TABLE + "_pkey": f"CREATE UNIQUE INDEX {TABLE}_pkey ON {table} USING btree(location_key)",
-        TABLE + "_gn": gn_def,
+    if is_scored:
+        gn_allowed = (
+            f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) "
+            f"INCLUDE(max_network_score) WHERE {_INDEX_PREDICATE_PROFILE}",
+            f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids "
+            f"gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}')) "
+            f"INCLUDE(max_network_score) WHERE {_INDEX_PREDICATE_PROFILE}",
+        )
+    else:
+        gn_allowed = (
+            f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) "
+            f"WHERE {_INDEX_PREDICATE_PROFILE}",
+        )
+    allowed_by_name = {
+        TABLE + "_pkey": (f"CREATE UNIQUE INDEX {TABLE}_pkey ON {table} USING btree(location_key)",),
+        TABLE + "_gn": gn_allowed,
     }
     for index in descriptor["indexes"]:
-        expected_definition = expected_by_name[index["name"]]
-        _require(
-            re.findall(r"'(?:''|[^'])*'", index["definition"]) == re.findall(r"'(?:''|[^'])*'", expected_definition)
-        )
-        _require(_normalized_index_definition(index["definition"]) == _normalized_index_definition(expected_definition))
+        _require(any(_is_matching_index_definition(index["definition"], exp) for exp in allowed_by_name[index["name"]]))
+
+
+def _require_built_geo_indexes(indexes, schema_name: str) -> None:
+    """Verify all six newly built geo-search indexes exist, are valid, and carry expected taxonomy siglen."""
+    expected_names = {
+        TABLE + "_pkey",
+        TABLE + "_gn",
+        _DEFAULT_SCORE_INDEX,
+        _TAXONOMY_SCORE_INDEX,
+        _NETWORK_INDEX,
+        _CITY_INDEX,
+    }
+    by_name = {index["name"]: index for index in indexes}
+    _require(expected_names <= set(by_name))
+    for name in expected_names:
+        actual = by_name[name]
+        _require(all(actual.get(flag) is True for flag in ("indisvalid", "indisready", "indislive")))
+    table = schema_name + "." + TABLE
+    expected_tax = (
+        f"CREATE INDEX {_TAXONOMY_SCORE_INDEX} ON {table} USING gist("
+        f"geo,canonical_network_ids gist__intbig_ops,"
+        f"taxonomy_array gist__intbig_ops (siglen='{GIST_TAXONOMY_SIGLEN}')) "
+        f"WHERE {_INDEX_PREDICATE_PROFILE} AND max_network_score>={DEFAULT_MIN_ADDRESS_SCORE}"
+    )
+    _require(_is_matching_index_definition(by_name[_TAXONOMY_SCORE_INDEX]["definition"], expected_tax))
 
 
 async def _index_records(connection, relation_name):
@@ -684,9 +740,10 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
         connection, qualified_table, jobs, table_name=TABLE, index_pool=index_pool
     )
     if not built_index_count:
-        async with build_settings_scope(connection, extra_settings=(("maintenance_work_mem", "4GB"),)):
-            for job in jobs:
+        for job in jobs:
+            async with build_settings_scope(connection, extra_settings=job.extra_settings):
                 await connection.execute(job.statement)
+        async with build_settings_scope(connection):
             await connection.execute(f"ALTER TABLE {qualified_table} ADD PRIMARY KEY USING INDEX {TABLE}_pkey")
             await connection.execute(f"ANALYZE {qualified_table}")
     await network_publication_step("Building geographic search index", unit="index", done=6, total=6)
@@ -740,4 +797,5 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
             descriptor_by_field["npi_input"] = enrichment["npi_input"]
         descriptor_by_field["sha256"] = _digest(descriptor_by_field)
         require_geo_search_index_records(indexes, descriptor_by_field)
+        _require_built_geo_indexes(indexes, copy_target.schema_name)
         return descriptor_by_field
