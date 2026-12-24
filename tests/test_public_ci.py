@@ -143,10 +143,10 @@ def _assert_smoke_job(workflow, workflow_text) -> None:
     bootstrap = next(step for step in job["steps"] if step.get("name") == "Install pinned uv")
     assert set(bootstrap) == {"name", "run"}
     assert (
-        "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz"
+        "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz"
         in bootstrap["run"]
     )
-    assert "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9" in bootstrap["run"]
+    assert "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9" in bootstrap["run"]
     assert "sha256sum --check --strict" in bootstrap["run"]
     assert "uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx" in bootstrap["run"]
     assert '"$GITHUB_PATH"' in bootstrap["run"]

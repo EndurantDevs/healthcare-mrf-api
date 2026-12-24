@@ -545,7 +545,7 @@ async def _watch_catalog_worker(path, settings):
     try:
         from watchfiles import awatch
     except ImportError as error:
-        raise ImportError("watchfiles not installed, use `pip install watchfiles`") from error
+        raise ImportError("watchfiles not installed, use `uv pip install watchfiles`") from error
     loop, stopped = asyncio.get_running_loop(), asyncio.Event()
     worker = create_fhir_catalog_worker(settings)
     worker.on_stop = lambda signal: stopped.set() if signal != SIGUSR1 else None

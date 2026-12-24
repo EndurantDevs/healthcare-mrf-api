@@ -21,18 +21,18 @@ jobs:
     - name: Install pinned uv
       run: "#!/usr/bin/env bash\nset -euo pipefail\n\n# An optional fresh fixed directory keeps PATH identical across runs\
         \ that reuse results.\nif [ -n \"${1-}\" ]; then\n  uv_directory=$1\n  mkdir -- \"$uv_directory\"\nelse\n  uv_directory=$(mktemp\
-        \ -d \"$RUNNER_TEMP/uv-0.13.13.XXXXXX\")\nfi\ncleanup() {\n  local status=$?\n  rm -f -- \"$uv_directory/archive.tar.gz\"\
+        \ -d \"$RUNNER_TEMP/uv-0.14.0.XXXXXX\")\nfi\ncleanup() {\n  local status=$?\n  rm -f -- \"$uv_directory/archive.tar.gz\"\
         \n  if [ \"$status\" -ne 0 ]; then rm -rf -- \"$uv_directory\"; fi\n  exit \"$status\"\n}\ntrap cleanup EXIT\ncurl_options=(--fail\
         \ --location --retry 1 --retry-delay 1 --retry-max-time 61\n  --connect-timeout 10 --max-time 30 --output \"$uv_directory/archive.tar.gz\"\
-        )\nif ! curl \"${curl_options[@]}\" \\\n  https://releases.astral.sh/github/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz;\
-        \ then\n  rm -f -- \"$uv_directory/archive.tar.gz\"\n  curl \"${curl_options[@]}\" \\\n    https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz\n\
-        fi\nprintf '%s  %s\\n' \\\n  f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9 \\\n  \"$uv_directory/archive.tar.gz\"\
+        )\nif ! curl \"${curl_options[@]}\" \\\n  https://releases.astral.sh/github/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz;\
+        \ then\n  rm -f -- \"$uv_directory/archive.tar.gz\"\n  curl \"${curl_options[@]}\" \\\n    https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz\n\
+        fi\nprintf '%s  %s\\n' \\\n  5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 \\\n  \"$uv_directory/archive.tar.gz\"\
         \ | sha256sum --check --strict\ntar -xzf \"$uv_directory/archive.tar.gz\" -C \"$uv_directory\" --strip-components=1\
         \ \\\n  uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx\ntest \"$(\"$uv_directory/uv\" --version |\
-        \ awk '{print $2}')\" = 0.13.13\nprintf '%s\\n' \"$uv_directory\" >> \"$GITHUB_PATH\"\n"
+        \ awk '{print $2}')\" = 0.14.0\nprintf '%s\\n' \"$uv_directory\" >> \"$GITHUB_PATH\"\n"
     - name: Install uv-managed Python
-      run: "#!/usr/bin/env bash\nset -euo pipefail\n\ntest \"$(uv --no-config --version | awk '{print $2}')\" = 0.13.13\n\
-        # An optional fresh fixed directory keeps installed launchers identical across runs.\nif [ -n \"${1-}\" ]; then\n\
+      run: "#!/usr/bin/env bash\nset -euo pipefail\n\ntest \"$(uv --no-config --version | awk '{print $2}')\" = 0.14.0\n#\
+        \ An optional fresh fixed directory keeps installed launchers identical across runs.\nif [ -n \"${1-}\" ]; then\n\
         \  python_directory=$1\n  mkdir -- \"$python_directory\"\nelse\n  python_directory=$(mktemp -d \"$RUNNER_TEMP/uv-python.XXXXXX\"\
         )\nfi\ncleanup() {\n  local status=$?\n  if [ \"$status\" -ne 0 ]; then rm -rf -- \"$python_directory\"; fi\n  exit\
         \ \"$status\"\n}\ntrap cleanup EXIT\nuv --no-config venv --managed-python --python 3.14.7 \"$python_directory/venv\"\
@@ -73,7 +73,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -146,7 +146,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -169,7 +169,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -206,7 +206,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -320,7 +320,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -387,7 +387,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -441,7 +441,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -508,7 +508,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -575,7 +575,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -621,7 +621,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -699,7 +699,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -1082,7 +1082,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -1200,7 +1200,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Install pinned uv
@@ -1327,7 +1327,7 @@ jobs:
       actions: write
       packages: write
     env:
-      CI_REVISION: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+      CI_REVISION: 354fb8144e3489741fcfe201762190927d5b14f5
       PYTHONDONTWRITEBYTECODE: '1'
       IMAGE_ARTIFACT_ID: ${{ needs.container-package.outputs.image_artifact_id }}
       MEASUREMENT_ARTIFACT_ID: ${{ needs.measurement.outputs.measurement_artifact_id }}
@@ -1336,7 +1336,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+        ref: 354fb8144e3489741fcfe201762190927d5b14f5
         path: ci
         persist-credentials: false
     - name: Install pinned uv
@@ -1421,7 +1421,7 @@ jobs:
     - dev
 env:
   CI_ROOT: ${{ github.workspace }}/ci
-  CI_REVISION: 37b268beefe05f3dd726c643dc0ac603474bc5cb
+  CI_REVISION: 354fb8144e3489741fcfe201762190927d5b14f5
   SOURCE_ROOT: ${{ github.workspace }}/source
   CARGO_TERM_COLOR: always
   PYTHONDONTWRITEBYTECODE: '1'
