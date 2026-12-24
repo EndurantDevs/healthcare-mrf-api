@@ -33,7 +33,7 @@ jobs:
       actions: read
       packages: write
     env:
-      CI_REVISION: 354fb8144e3489741fcfe201762190927d5b14f5
+      CI_REVISION: 83f9d0424714bdee4554fde02df08cc0bc6add4e
       PYTHONDONTWRITEBYTECODE: '1'
       IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
       MEASUREMENT_ARTIFACT_ID: ${{ inputs.measurement_artifact_id }}
@@ -44,7 +44,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 354fb8144e3489741fcfe201762190927d5b14f5
+        ref: 83f9d0424714bdee4554fde02df08cc0bc6add4e
         path: ci
         persist-credentials: false
     - name: Install pinned uv
@@ -76,7 +76,7 @@ jobs:
     - name: Upload DEV image publication intent
       if: steps.image.outputs.publish == 'true'
       id: intent-artifact
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: healthcare-public-image-recovery-intent-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/public-image-intent/intent.json
@@ -91,7 +91,7 @@ jobs:
     - name: Upload DEV image receipt
       if: steps.image.outputs.publish == 'true'
       id: receipt-artifact
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: healthcare-public-image-recovery-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/public-image-receipt/image.json
