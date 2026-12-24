@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import UUID
@@ -17,6 +18,7 @@ from process.network_ctid_waves import (
     is_transaction_read_only,
     qualified_relation,
     run_address_ctid_waves,
+    wave_timing_metrics,
 )
 from process.network_geo_search_parallel import (
     _LOO_SOURCE_CASTS,
@@ -36,6 +38,7 @@ from process.network_phase_transactions import (
     optional_build_settings_scope,
     phase_address_heap,
 )
+from process.registry_network_import_progress import log_substep_elapsed
 
 NET_AGG_TABLE = "network_geo_search_net_agg"
 _STAGED_WAVE_CONFIG = CtidWaveConfig(
@@ -188,9 +191,11 @@ async def _prepare_net_source(
             ("max_parallel_maintenance_workers", "4"),
         ),
     ):
+        net_agg_started = time.monotonic()
         await connection.execute(_multi_artifact_net_agg_sql(net_agg, layout), *artifact_uuids)
         await connection.execute(f"ALTER TABLE {net_agg} ADD PRIMARY KEY (location_key)")
     await connection.execute(f"ANALYZE {net_agg}")
+    log_substep_elapsed("geo_net_agg", time.monotonic() - net_agg_started)
     return net_agg, net_agg, "canonical_network_ids", True
 
 
@@ -218,6 +223,7 @@ async def _execute_staged_waves_and_custom(
     pool_factory,
 ) -> int | None:
     """Run synchronized base waves, optional custom pass, and verify total staged row count."""
+    waves_started = time.monotonic()
     wave_outcome = await run_address_ctid_waves(
         connection,
         current_base,
@@ -229,8 +235,14 @@ async def _execute_staged_waves_and_custom(
     )
     if not wave_outcome.used_parallel:
         return None
+    log_substep_elapsed(
+        "geo_staged_waves",
+        time.monotonic() - waves_started,
+        metrics={**wave_timing_metrics(wave_outcome), "rows": wave_outcome.total_rows},
+    )
     custom_inserted = 0
     if spec.custom_rel is not None:
+        custom_started = time.monotonic()
         await disable_coordinator_timeouts(connection)
         custom_base = await phase_address_heap(connection, wave_outcome.final_base)
         status = await connection.execute(
@@ -238,11 +250,14 @@ async def _execute_staged_waves_and_custom(
         )
         custom_inserted = int(status.rsplit(" ", 1)[-1])
         await commit_phase(connection)
+        log_substep_elapsed("geo_staged_custom", time.monotonic() - custom_started, metrics={"rows": custom_inserted})
     total_inserted = wave_outcome.total_rows + custom_inserted
+    count_started = time.monotonic()
     async with optional_build_settings_scope(connection):
         actual_rows = int(
             await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {spec.staged_table}") or 0
         )
+    log_substep_elapsed("geo_staged_count", time.monotonic() - count_started, metrics={"rows": actual_rows})
     if actual_rows != total_inserted:
         raise RuntimeError(f"Parallel geo staging row count mismatch: expected {total_inserted}, found {actual_rows}")
     return total_inserted

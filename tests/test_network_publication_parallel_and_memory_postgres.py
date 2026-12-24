@@ -342,6 +342,142 @@ async def test_parallel_binding_audit_matches_serial_with_orphans_duplicates_and
         assert leftovers == 0
 
 
+async def _seed_aggregate_audit_edges(conn, fx: _WaveFixture) -> None:
+    """Add distinct-triple same-location_key and network_custom-shadowed rows without exact duplicates."""
+    base_row = await conn.fetchrow(
+        f'SELECT location_key, entity_type, entity_id FROM "{fx.base_schema}".entity_address_unified '
+        "WHERE location_key = md5('base:3')"
+    )
+    await conn.execute(
+        f'UPDATE "{fx.cand_schema}".entity_address_unified '
+        "SET entity_type = $1, entity_id = 'different-entity' WHERE location_key = $2",
+        base_row["entity_type"],
+        base_row["location_key"],
+    )
+    await conn.execute(
+        f'INSERT INTO "{fx.cand_schema}".provider_location_binding VALUES '
+        "('npi', '1999999985', '00000000-0000-0000-0000-000000000003', $1, $2, 'different-entity')",
+        base_row["location_key"],
+        base_row["entity_type"],
+    )
+    shadowed = await conn.fetchrow(
+        f'SELECT location_key, entity_type, entity_id FROM "{fx.base_schema}".entity_address_unified '
+        "WHERE location_key = md5('base:4')"
+    )
+    await conn.execute(
+        f"UPDATE \"{fx.base_schema}\".entity_address_unified SET row_origin = 'network_custom' WHERE location_key = $1",
+        shadowed["location_key"],
+    )
+    await conn.execute(
+        f'INSERT INTO "{fx.cand_schema}".entity_address_unified '
+        f'SELECT * FROM "{fx.base_schema}".entity_address_unified WHERE location_key = $1 '
+        "ON CONFLICT (location_key) DO UPDATE SET entity_type = EXCLUDED.entity_type, "
+        "entity_id = EXCLUDED.entity_id, row_origin = 'network_custom'",
+        shadowed["location_key"],
+    )
+    await conn.execute(
+        f'INSERT INTO "{fx.cand_schema}".provider_location_binding VALUES '
+        "('npi', '1999999986', '00000000-0000-0000-0000-000000000004', $1, $2, $3)",
+        shadowed["location_key"],
+        shadowed["entity_type"],
+        shadowed["entity_id"],
+    )
+    await conn.execute(f"DELETE FROM \"{fx.cand_schema}\".entity_address_unified WHERE location_key = md5('base:2')")
+
+
+@pytest.mark.asyncio
+async def test_aggregate_binding_audit_edge_cases_and_grouped_fallback(monkeypatch):
+    """Verify aggregate fast path handles distinct triples, network_custom overlap, and non-unique fallback."""
+    from process import network_ctid_waves as ctid_waves
+
+    dsn = _test_dsn()
+    async with _wave_fixture(dsn) as (conn, fx):
+        await _seed_aggregate_audit_edges(conn, fx)
+        office_sources = compact_offices.CompactOfficeSources(
+            PinnedAddressSource(fx.base_schema, "entity_address_unified", "ed-1"),
+            CompactAddressRelation(fx.cand_schema, "entity_address_unified"),
+        )
+        bindings_sql = f'"{fx.cand_schema}".provider_location_binding'
+        addr_sql = compact_offices.compact_bound_office_sql(office_sources)
+        created_hits: list[bool] = []
+        orig_create = audit_parallel._create_audit_scratch_tables
+
+        async def _spied_create(*args, **kwargs):
+            created_hits.append(bool(kwargs.get("should_create_hits")))
+            return await orig_create(*args, **kwargs)
+
+        monkeypatch.setattr(audit_parallel, "_create_audit_scratch_tables", _spied_create)
+        serial_res, agg_res, agg_spied = await _run_audit_pair(
+            conn, dsn, bindings_sql, addr_sql, office_sources, monkeypatch
+        )
+        assert created_hits == [False]
+        assert agg_spied == [(0, False)]
+        assert agg_res == serial_res == (0, True)
+
+        # Verify grouped-hits fallback runs and agrees when custom lacks an immediate unique index.
+        await conn.execute(
+            f'ALTER TABLE "{fx.cand_schema}".entity_address_unified DROP CONSTRAINT entity_address_unified_pkey'
+        )
+        created_hits.clear()
+        monkeypatch.setattr(audit_parallel, "_create_audit_scratch_tables", _spied_create)
+        serial_fb, fb_res, fb_spied = await _run_audit_pair(
+            conn, dsn, bindings_sql, addr_sql, office_sources, monkeypatch
+        )
+        assert created_hits == [True]
+        assert fb_spied == [(0, False)]
+        assert fb_res == serial_fb == (0, True)
+
+        empty_metrics = ctid_waves.wave_timing_metrics(
+            ctid_waves.CtidWaveOutcome(
+                used_parallel=True,
+                final_base=CompactAddressRelation(fx.base_schema, "entity_address_unified"),
+            )
+        )
+        assert empty_metrics == {"gap_ms": 0, "max_wave_ms": 0, "p95_wave_ms": 0, "shards": 0, "waves": 0}
+        sample_metrics = ctid_waves.wave_timing_metrics(
+            ctid_waves.CtidWaveOutcome(
+                used_parallel=True,
+                final_base=CompactAddressRelation(fx.base_schema, "entity_address_unified"),
+                shard_counts=(10, 20, 30),
+                wave_durations_s=tuple(i * 0.1 for i in range(1, 21)),
+                total_gap_s=1.25,
+            )
+        )
+        assert sample_metrics == {"gap_ms": 1250, "max_wave_ms": 2000, "p95_wave_ms": 1900, "shards": 3, "waves": 20}
+
+
+@pytest.mark.asyncio
+async def test_aggregate_binding_audit_rejects_deferrable_unique_index(monkeypatch):
+    """Ensure a DEFERRABLE unique index (indimmediate=false) falls back to grouped hits."""
+    dsn = _test_dsn()
+    async with _wave_fixture(dsn) as (conn, fx):
+        await conn.execute(
+            f'ALTER TABLE "{fx.cand_schema}".entity_address_unified '
+            "DROP CONSTRAINT entity_address_unified_pkey, "
+            "ADD CONSTRAINT entity_address_unified_pkey PRIMARY KEY (location_key) DEFERRABLE INITIALLY DEFERRED"
+        )
+        office_sources = compact_offices.CompactOfficeSources(
+            PinnedAddressSource(fx.base_schema, "entity_address_unified", "ed-1"),
+            CompactAddressRelation(fx.cand_schema, "entity_address_unified"),
+        )
+        bindings_sql = f'"{fx.cand_schema}".provider_location_binding'
+        addr_sql = compact_offices.compact_bound_office_sql(office_sources)
+        created_hits: list[bool] = []
+        orig_create = audit_parallel._create_audit_scratch_tables
+
+        async def _spied_create(*args, **kwargs):
+            created_hits.append(bool(kwargs.get("should_create_hits")))
+            return await orig_create(*args, **kwargs)
+
+        monkeypatch.setattr(audit_parallel, "_create_audit_scratch_tables", _spied_create)
+        serial_res, parallel_res, spied = await _run_audit_pair(
+            conn, dsn, bindings_sql, addr_sql, office_sources, monkeypatch
+        )
+        assert created_hits == [True]
+        assert spied == [(0, False)]
+        assert parallel_res == serial_res == (0, True)
+
+
 async def _assert_geo_search_layout_parity(conn, dsn: str, fx: _WaveFixture, copy_target, layout, monkeypatch) -> None:
     """Assert parallel ctid-wave geo staging executes, matches serial output, and cleans up net_agg."""
     parallel_counts: list[int | None] = []
