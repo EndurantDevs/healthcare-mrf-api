@@ -1342,3 +1342,85 @@ async def test_postgres_geo_plan_uses_guarded_full_join_and_top_n_heapsort():
             1000001010,
         ]
         assert page2_rows[0]._mapping["_geo_total"] == 120 and page2_rows[0]._mapping["_geo_anchor_count"] == 1
+
+
+def _dual_import_context(*, include_primary_order: bool = False, absent_false_secondary: bool = True):
+    """Build a dual-import ProviderImportQuery with disjoint bind parameter prefixes."""
+    from api.custom_import_provider_sql import (
+        SECONDARY_ORDER_PARAMETER_PREFIX,
+        ComposedOrderTerm,
+        ProviderImportQuery,
+        compile_npi_entity_relation,
+    )
+    from process.custom_import.read_core import PreparedNpiEntityRelation, ReadOrderTerm
+
+    primary_terms = (ReadOrderTerm("score", "desc", "last"),) if include_primary_order else ()
+    primary_cols = [literal("1000000001").label("entity_value")]
+    if include_primary_order:
+        primary_cols.append(literal(9).label("sort_0"))
+    primary_stmt = select(*primary_cols).where(literal("ep-1") == literal("ep-1"))
+    primary_prepared = PreparedNpiEntityRelation(primary_stmt, primary_terms, "p" * 64, "a" * 64, True)
+
+    secondary_stmt = select(
+        literal("1000000001").label("entity_value"),
+        literal(True).label("sort_0"),
+    ).where(literal("flag") == literal("flag"))
+    secondary_defaults = (False,) if absent_false_secondary else (None,)
+    secondary_prepared = PreparedNpiEntityRelation(
+        secondary_stmt,
+        (ReadOrderTerm("is_featured", "desc", "last"),),
+        "s" * 64,
+        "b" * 64,
+        False,
+        order_absent_defaults=secondary_defaults,
+    )
+    composed_terms = [ComposedOrderTerm("order_import", 0, "desc", secondary_defaults[0])]
+    if include_primary_order:
+        composed_terms.append(ComposedOrderTerm("primary", 0, "desc", None))
+    return ProviderImportQuery(
+        primary_prepared,
+        compile_npi_entity_relation(primary_stmt),
+        True,
+        has_native_scope=True,
+        secondary_prepared=secondary_prepared,
+        secondary_compiled=compile_npi_entity_relation(
+            secondary_stmt, parameter_prefix=SECONDARY_ORDER_PARAMETER_PREFIX
+        ),
+        composed_order_terms=tuple(composed_terms),
+    )
+
+
+def test_dual_import_geo_sql_absent_false_secondary_order_and_keyset():
+    """Primary filter + secondary absent-false order composes CTEs, disjoint binds, COALESCE, and keyset."""
+    import_context = _dual_import_context(include_primary_order=False, absent_false_secondary=True)
+    geo_query = replace(
+        _imported_geo_query(address_table_sql="mrf.entity_address_unified"),
+        cursor_anchor=("1000000001", _FIRST_ADDRESS_KEY),
+    )
+    statements = geo_sql.build_imported_geo_statements(import_context, geo_query)
+    page_sql = str(statements.page)
+    assert "primary_selected_geo AS MATERIALIZED" in page_sql
+    assert "custom_import_order_relation AS MATERIALIZED" in page_sql
+    assert "FULL JOIN custom_import_order_relation AS order_imported" in page_sql
+    assert "COALESCE(selected_geo.sort_0, FALSE) DESC, selected_geo.cursor_distance_meters ASC" in page_sql
+    assert "COALESCE(selected_geo.sort_0, FALSE) < COALESCE(cursor_anchor.sort_0, FALSE)" in page_sql
+    assert "_custom_import_order_entity_value IS NULL" not in page_sql
+    assert "__custom_import_0" in statements.parameters
+    assert "__custom_import_ord_0" in statements.parameters
+    assert "primary_selected_geo.npi_code" in str(geo_sql.primary_selected_geo_entity_scope())
+
+
+def test_dual_import_geo_sql_mixed_primary_and_nullable_secondary_order():
+    """Mixed primary + secondary order terms alias primary sort slots and guard nullable sources."""
+    import_context = _dual_import_context(include_primary_order=True, absent_false_secondary=False)
+    statements = geo_sql.build_imported_geo_statements(
+        import_context, _imported_geo_query(address_table_sql="mrf.entity_address_unified")
+    )
+    page_sql = str(statements.page)
+    assert "imported.sort_0 AS _primary_sort_0" in page_sql
+    assert "primary_selected_geo._primary_sort_0 AS sort_1" in page_sql
+    assert "order_imported.sort_0 AS sort_0" in page_sql
+    assert (
+        "(selected_geo._custom_import_order_entity_value IS NULL) ASC, selected_geo.sort_0 DESC NULLS LAST" in page_sql
+    )
+    assert "(selected_geo._custom_import_entity_value IS NULL) ASC, selected_geo.sort_1 DESC NULLS LAST" in page_sql

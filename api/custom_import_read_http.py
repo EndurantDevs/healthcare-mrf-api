@@ -646,6 +646,75 @@ def _parse_order_documents(order_documents: object, *, maximum_terms: int = 3) -
 
 
 @dataclass(frozen=True, slots=True)
+class _ParsedOrderImport:
+    target: _TransportTarget
+    authorization_scope_sha256: str
+    grouped_entity_selection: dict[str, object] | None = None
+
+
+def _parse_order_import_descriptor(document: Mapping[str, object]) -> _ParsedOrderImport | None:
+    """Parse the optional geo secondary order-only import authority from the signed body."""
+
+    if "order_import" not in document:
+        return None
+    raw_order_import = document["order_import"]
+    if type(raw_order_import) is not dict or frozenset(raw_order_import) not in (
+        frozenset({"authorization_scope_sha256", "target"}),
+        frozenset({"authorization_scope_sha256", "target", "grouped_entity_selection"}),
+    ):
+        raise _fail()
+    scope_sha256 = raw_order_import["authorization_scope_sha256"]
+    if type(scope_sha256) is not str or _SHA256.fullmatch(scope_sha256) is None:
+        raise _fail()
+    grouped = raw_order_import.get("grouped_entity_selection")
+    if "grouped_entity_selection" in raw_order_import and type(grouped) is not dict:
+        raise _fail()
+    return _ParsedOrderImport(
+        target=_parse_target(raw_order_import["target"]),
+        authorization_scope_sha256=scope_sha256,
+        grouped_entity_selection=grouped,
+    )
+
+
+def _parse_composed_order_documents(
+    order_documents: object,
+    *,
+    maximum_terms: int = 3,
+) -> tuple[tuple[str, ReadOrderTerm], ...]:
+    """Parse source-qualified order terms for dual-import geo ordering."""
+
+    if type(order_documents) is not list or not 1 <= len(order_documents) <= maximum_terms:
+        raise _fail()
+    composed_terms: list[tuple[str, ReadOrderTerm]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    has_secondary = False
+    for order_document in order_documents:
+        if type(order_document) is not dict or frozenset(order_document) != {"field_id", "direction", "source"}:
+            raise _fail()
+        order_source = order_document["source"]
+        if order_source not in {"primary", "order_import"}:
+            raise _fail()
+        try:
+            term = ReadOrderTerm(
+                field_id=order_document.get("field_id"),
+                direction=order_document.get("direction"),
+                nulls="last",
+            )
+        except CustomImportReadRequestError:
+            raise _fail() from None
+        term_identity = (order_source, term.field_id)
+        if term_identity in seen_keys:
+            raise _fail()
+        seen_keys.add(term_identity)
+        if order_source == "order_import":
+            has_secondary = True
+        composed_terms.append((order_source, term))
+    if not has_secondary:
+        raise _fail()
+    return tuple(composed_terms)
+
+
+@dataclass(frozen=True, slots=True)
 class _VerifiedTransport:
     credential: str
     scope: str

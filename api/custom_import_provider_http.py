@@ -76,6 +76,8 @@ class _ParsedProviderRequest:
     maximum_family_rows: int = MAX_FULL_FAMILY_PAGE_SIZE
     network_binding: ProviderNetworkBinding | None = None
     managed_collection: managed_collection.ManagedProviderCollection | None = None
+    order_import: transport._ParsedOrderImport | None = None
+    composed_order: tuple[tuple[str, ReadOrderTerm], ...] = ()
 
 
 @dataclass(repr=False)
@@ -156,7 +158,13 @@ def _parse_native_query(document: object) -> RequestParameters:
     return args
 
 
-def _provider_document(body, *, allow_network_binding=False, allow_managed_collection=False):
+def _provider_document(
+    body,
+    *,
+    allow_network_binding=False,
+    allow_managed_collection=False,
+    allow_order_import=False,
+):
     document = transport._strict_json(body)
     base_keys = {"target", "native_query", "context", "filters", "order", "require_match"}
     optional_fields = {"include_filter"}
@@ -164,6 +172,8 @@ def _provider_document(body, *, allow_network_binding=False, allow_managed_colle
         optional_fields.add("network_binding")
     if allow_managed_collection:
         optional_fields.add("managed_collection")
+    if allow_order_import:
+        optional_fields.add("order_import")
     if (
         type(document) is not dict
         or (set(document) - optional_fields)
@@ -180,6 +190,23 @@ def _provider_document(body, *, allow_network_binding=False, allow_managed_colle
     return document
 
 
+def _parse_provider_flags(document: dict[str, object]) -> tuple[bool, bool, dict[str, object] | None, object]:
+    """Validate top-level provider request mode flags and optional grouped selection/entitlement."""
+
+    if type(document["require_match"]) is not bool:
+        raise CustomImportReadRequestError("imported membership mode is invalid")
+    include_filter = document.get("include_filter", True)
+    if type(include_filter) is not bool:
+        raise CustomImportReadRequestError("imported payload mode is invalid")
+    grouped = document.get("grouped_entity_selection")
+    if "grouped_entity_selection" in document and type(grouped) is not dict:
+        raise transport._fail()
+    entitlement = document.get("family_entitlement")
+    if "family_entitlement" in document and entitlement != "full_family":
+        raise transport._fail()
+    return document["require_match"], include_filter, grouped, entitlement
+
+
 def _parse_provider_request(
     body: bytes,
     *,
@@ -193,7 +220,10 @@ def _parse_provider_request(
     """Separate context selectors from whether imported membership is required."""
 
     document = _provider_document(
-        body, allow_network_binding=allow_network_binding, allow_managed_collection=allow_managed_collection
+        body,
+        allow_network_binding=allow_network_binding,
+        allow_managed_collection=allow_managed_collection,
+        allow_order_import=collection_kind == "geo",
     )
     collection = managed_collection.parse_optional_managed_collection(
         document,
@@ -201,23 +231,14 @@ def _parse_provider_request(
         native_batch=network_document.get("native_batch") if network_document is not None else None,
     )
     network_binding = parse_provider_network_binding(document if network_document is None else network_document)
-    if type(document["require_match"]) is not bool:
-        raise CustomImportReadRequestError("imported membership mode is invalid")
-    include_filter = document.get("include_filter", True)
-    if type(include_filter) is not bool:
-        raise CustomImportReadRequestError("imported payload mode is invalid")
-    grouped = document.get("grouped_entity_selection")
-    order = _parse_provider_order(document, grouped)
+    require_match, include_filter, grouped, entitlement = _parse_provider_flags(document)
+    order_import = transport._parse_order_import_descriptor(document)
+    order, composed_order = _resolve_provider_order(document, grouped, order_import)
     context = transport._parse_filter_documents(document["context"])
     filters = transport._parse_filter_documents(
         document["filters"], maximum_terms=MAX_PROVIDER_FILTER_TERMS if grouped is not None else 3
     )
-    if "grouped_entity_selection" in document and type(grouped) is not dict:
-        raise transport._fail()
     child = transport._parse_grouped_child_descriptor(document)
-    entitlement = document.get("family_entitlement")
-    if "family_entitlement" in document and entitlement != "full_family":
-        raise transport._fail()
     _validate_provider_predicates(context, filters, grouped, child)
     return _ParsedProviderRequest(
         target=transport._parse_target(document["target"]),
@@ -230,7 +251,7 @@ def _parse_provider_request(
         context=context,
         filters=filters,
         order_terms=order,
-        require_match=document["require_match"],
+        require_match=require_match,
         grouped_entity_selection=grouped,
         family_entitlement=entitlement,
         grouped_child_query=child,
@@ -238,6 +259,8 @@ def _parse_provider_request(
         maximum_family_rows=maximum_family_rows,
         network_binding=network_binding,
         managed_collection=collection,
+        order_import=order_import,
+        composed_order=composed_order,
     )
 
 
@@ -252,6 +275,26 @@ def _parse_provider_order(document, grouped):
     if order is None and not document["require_match"] and not document.get("filters"):
         raise CustomImportReadRequestError("order-only queries require imported ordering")
     return order
+
+
+def _resolve_provider_order(document, grouped, order_import):
+    """Dispatch single-import or dual-import geo order parsing."""
+    if order_import is not None:
+        return _parse_composed_provider_order(document, grouped, order_import)
+    return _parse_provider_order(document, grouped), ()
+
+
+def _parse_composed_provider_order(document, grouped, order_import):
+    """Parse source-qualified order terms for dual-import geo ordering."""
+
+    maximum_terms = (
+        MAX_PROVIDER_ORDER_TERMS if (grouped is not None or order_import.grouped_entity_selection is not None) else 3
+    )
+    composed_order = transport._parse_composed_order_documents(document["order"], maximum_terms=maximum_terms)
+    primary_order = tuple(term for source, term in composed_order if source == "primary") or None
+    if primary_order is None and not document["require_match"] and not document.get("filters"):
+        raise CustomImportReadRequestError("order-only queries require imported ordering")
+    return primary_order, composed_order
 
 
 def _validate_provider_predicates(context, filters, grouped, child):
