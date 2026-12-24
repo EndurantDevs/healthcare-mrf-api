@@ -1397,3 +1397,153 @@ async def test_factored_preservation_updates_unique_shrunk_set_in_place():
     finally:
         await connection.execute(f'DROP SCHEMA IF EXISTS "{prev_schema}", "{control_schema}" CASCADE')
         await connection.close()
+
+
+async def _seed_binding_helper_tables(connection, prev_schema: str, *, prev_has_pk: bool, binding_has_pk: bool):
+    from process.registry_network_preservation import _has_office_triple_primary_key
+
+    pk_clause = ", PRIMARY KEY (provider_system, provider_id, location_id)" if prev_has_pk else ""
+    await connection.execute(f'CREATE SCHEMA "{prev_schema}"')
+    await connection.execute(
+        f"""CREATE TABLE "{prev_schema}".provider_location_binding(
+          provider_system text NOT NULL, provider_id text NOT NULL, location_id uuid NOT NULL,
+          location_key varchar(64) NOT NULL, entity_type text NOT NULL, entity_id text NOT NULL{pk_clause}
+        )"""
+    )
+    temp_pk = ", PRIMARY KEY (provider_system, provider_id, location_id)" if binding_has_pk else ""
+    await connection.execute(
+        f"""CREATE TEMP TABLE p2l_bindings(
+          provider_system text NOT NULL, provider_id text NOT NULL, location_id uuid NOT NULL,
+          location_key varchar(64) NOT NULL, entity_type text NOT NULL, entity_id text NOT NULL{temp_pk}
+        ) ON COMMIT DROP"""
+    )
+    await connection.execute("CREATE TEMP TABLE p2l_keys(location_key varchar(64) PRIMARY KEY) ON COMMIT DROP")
+    assert await _has_office_triple_primary_key(connection, "pg_temp.p2l_bindings") is binding_has_pk
+
+
+async def _assert_prune_and_carry_parity(connection, prev_ns: str, offices, *, binding_has_pk: bool):
+    from process.registry_network_preservation import (
+        _has_office_triple_primary_key,
+        _insert_missing_carried_bindings,
+        _prune_orphaned_bindings,
+    )
+
+    await connection.execute(
+        f"INSERT INTO pg_temp.p2l_bindings SELECT * FROM ONLY {prev_ns}.provider_location_binding "
+        "WHERE location_id = ANY($1::uuid[])",
+        offices[:2],
+    )
+    await connection.execute("INSERT INTO pg_temp.p2l_stage_mem VALUES ('npi', '1000000000', $1)", offices[0])
+    await connection.execute(
+        "INSERT INTO pg_temp.p2l_removed VALUES ('npi', '1000000000', $1), ('npi', '1000000001', $2)",
+        offices[0],
+        offices[1],
+    )
+    await _prune_orphaned_bindings(connection, "pg_temp.p2l_bindings", "pg_temp.p2l_removed", "pg_temp.p2l_stage_mem")
+    assert await connection.fetchval(
+        "SELECT array_agg(location_id ORDER BY location_id) FROM pg_temp.p2l_bindings"
+    ) == [offices[0]]
+    await connection.execute("DELETE FROM pg_temp.p2l_removed WHERE location_id = $1", offices[1])
+    await _prune_orphaned_bindings(connection, "pg_temp.p2l_bindings", "pg_temp.p2l_removed", "pg_temp.p2l_stage_mem")
+    assert await connection.fetchval(
+        "SELECT array_agg(location_id ORDER BY location_id) FROM pg_temp.p2l_bindings"
+    ) == [offices[0]]
+    carried_sql = (
+        f"SELECT DISTINCT provider_system, provider_id, location_id FROM ONLY {prev_ns}.provider_location_binding"
+    )
+    assert (
+        await _insert_missing_carried_bindings(
+            connection, prev_ns, "pg_temp.p2l_bindings", "pg_temp.p2l_keys", carried_sql
+        )
+        == 3
+    )
+    assert await connection.fetchval("SELECT count(*) FROM pg_temp.p2l_bindings") == 4
+    assert await connection.fetchval("SELECT count(*) FROM pg_temp.p2l_keys") == 3
+    assert (
+        await _insert_missing_carried_bindings(
+            connection, prev_ns, "pg_temp.p2l_bindings", "pg_temp.p2l_keys", carried_sql
+        )
+        == 0
+    )
+    empty_sql = (
+        f"SELECT provider_system, provider_id, location_id FROM ONLY {prev_ns}.provider_location_binding WHERE false"
+    )
+    assert (
+        await _insert_missing_carried_bindings(
+            connection, prev_ns, "pg_temp.p2l_bindings", "pg_temp.p2l_keys", empty_sql
+        )
+        == 0
+    )
+    assert await _has_office_triple_primary_key(connection, "pg_temp.p2l_bindings") is binding_has_pk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding_has_pk", [False, True])
+async def test_preservation_bindings_helpers_keep_pkless_stage_and_match_parity(binding_has_pk):
+    """Prune and carry helpers match PK parity across overlaps and empty inputs without adding a temp PK."""
+    prev_schema = f"pres_p2l_{uuid4().hex[:10]}"
+    offices = [_office_uuid(f"p2l:{idx}") for idx in range(4)]
+    loc_keys = [_loc_key(f"p2l:k:{idx}") for idx in range(4)]
+    connection = await asyncpg.connect(_test_dsn())
+    try:
+        async with connection.transaction():
+            await _seed_binding_helper_tables(connection, prev_schema, prev_has_pk=True, binding_has_pk=binding_has_pk)
+            await connection.copy_records_to_table(
+                "provider_location_binding",
+                schema_name=prev_schema,
+                columns=BINDING_COLUMNS,
+                records=[
+                    ("npi", f"100000000{idx}", offices[idx], loc_keys[idx], "npi", f"100000000{idx}")
+                    for idx in range(4)
+                ],
+            )
+            await connection.execute(
+                "CREATE TEMP TABLE p2l_stage_mem(provider_system text NOT NULL, provider_id text NOT NULL, location_id uuid NOT NULL) ON COMMIT DROP;"
+                "CREATE TEMP TABLE p2l_removed(provider_system text NOT NULL, provider_id text NOT NULL, location_id uuid NOT NULL) ON COMMIT DROP;"
+            )
+            await _assert_prune_and_carry_parity(connection, f'"{prev_schema}"', offices, binding_has_pk=binding_has_pk)
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{prev_schema}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unrelated_pk", [False, True])
+async def test_preservation_bindings_missing_prev_pk_falls_back_safely(unrelated_pk):
+    """A predecessor table lacking the office-triple PK falls back to the PK-backed ON CONFLICT path."""
+    from process.registry_network_preservation import (
+        _has_office_triple_primary_key,
+        _insert_missing_carried_bindings,
+    )
+
+    prev_schema = f"pres_p2l_fb_{uuid4().hex[:10]}"
+    prev_ns = f'"{prev_schema}"'
+    office_id = _office_uuid("p2l:dup")
+    loc_key = _loc_key("p2l:dup:k")
+    connection = await asyncpg.connect(_test_dsn())
+    try:
+        async with connection.transaction():
+            await _seed_binding_helper_tables(connection, prev_schema, prev_has_pk=False, binding_has_pk=False)
+            if unrelated_pk:
+                await connection.execute(
+                    f'ALTER TABLE "{prev_schema}".provider_location_binding ADD COLUMN row_id serial PRIMARY KEY'
+                )
+            await connection.copy_records_to_table(
+                "provider_location_binding",
+                schema_name=prev_schema,
+                columns=BINDING_COLUMNS,
+                records=[
+                    ("npi", "1000000099", office_id, loc_key, "npi", "1000000099"),
+                    ("npi", "1000000099", office_id, loc_key, "npi", "1000000099"),
+                ],
+            )
+            carried_sql = f"SELECT DISTINCT provider_system, provider_id, location_id FROM ONLY {prev_ns}.provider_location_binding"
+            inserted = await _insert_missing_carried_bindings(
+                connection, prev_ns, "pg_temp.p2l_bindings", "pg_temp.p2l_keys", carried_sql
+            )
+            assert inserted == 1
+            assert await connection.fetchval("SELECT count(*) FROM pg_temp.p2l_bindings") == 1
+            assert await _has_office_triple_primary_key(connection, "pg_temp.p2l_bindings") is True
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{prev_schema}" CASCADE')
+        await connection.close()

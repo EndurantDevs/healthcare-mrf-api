@@ -397,20 +397,7 @@ async def _strip_broken_factored_stage(connection, source_stage, broken_ids: lis
         removed_rows += int(deleted_sum or 0)
         await connection.execute(f"DELETE FROM {stage_sets} WHERE network_set_id = ANY($1::integer[])", empty_set_ids)
         bindings_rel = "pg_temp." + _identifier(source_stage.office_matches.table_name)
-        from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
-
-        await ensure_typed_office_bindings_pk(connection, bindings_rel)
-        await connection.execute(
-            f"""DELETE FROM {bindings_rel} b
-            WHERE EXISTS (
-              SELECT 1 FROM {removed_offices_rel} r
-              WHERE (r.provider_system, r.provider_id, r.location_id) = (b.provider_system, b.provider_id, b.location_id)
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM {stage_mem} m
-              WHERE (m.provider_system, m.provider_id, m.location_id) = (b.provider_system, b.provider_id, b.location_id)
-            )"""
-        )
+        await _prune_orphaned_bindings(connection, bindings_rel, removed_offices_rel, stage_mem)
 
     if shrunk_entries:
         removed_rows += await _apply_shrunk_factored_sets(connection, stage_mem, stage_sets, shrunk_entries)
@@ -503,20 +490,7 @@ async def _strip_broken_flat_stage(connection, source_stage, broken_ids: list[in
     removed_rows = int(status.rsplit(" ", 1)[-1])
     if removed_rows:
         bindings_rel = "pg_temp." + _identifier(source_stage.office_matches.table_name)
-        from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
-
-        await ensure_typed_office_bindings_pk(connection, bindings_rel)
-        await connection.execute(
-            f"""DELETE FROM {bindings_rel} b
-            WHERE EXISTS (
-              SELECT 1 FROM {removed_offices_rel} r
-              WHERE (r.provider_system, r.provider_id, r.location_id) = (b.provider_system, b.provider_id, b.location_id)
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM {stage_mem} m
-              WHERE (m.provider_system, m.provider_id, m.location_id) = (b.provider_system, b.provider_id, b.location_id)
-            )"""
-        )
+        await _prune_orphaned_bindings(connection, bindings_rel, removed_offices_rel, stage_mem)
     return removed_rows
 
 
@@ -570,33 +544,201 @@ async def _assign_factored_target_sets(connection, stage_sets: str, set_map_rel:
     )
 
 
+async def _has_office_triple_primary_key(connection, relation: str) -> bool:
+    """Return True when relation has a valid immediate PK on (provider_system, provider_id, location_id)."""
+    return bool(
+        await connection.fetchval(
+            """SELECT EXISTS(
+              SELECT 1
+              FROM pg_catalog.pg_index i
+              JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+              WHERE c.oid = $1::regclass
+                AND i.indisprimary
+                AND i.indisvalid
+                AND i.indisready
+                AND i.indislive
+                AND i.indimmediate
+                AND i.indpred IS NULL
+                AND i.indexprs IS NULL
+                AND i.indnkeyatts = 3
+                AND (
+                  SELECT array_agg(a.attname::text ORDER BY k.pos)
+                  FROM unnest(i.indkey::smallint[]) WITH ORDINALITY k(attnum, pos)
+                  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+                  WHERE k.pos <= i.indnkeyatts
+                ) = ARRAY['provider_system', 'provider_id', 'location_id']
+            )""",
+            relation,
+        )
+    )
+
+
+async def _prune_orphaned_bindings(connection, bindings_rel: str, removed_offices_rel: str, stage_mem: str) -> None:
+    """Delete bindings orphaned by stripped networks without forcing a serial pg_temp primary key build."""
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    started = time.monotonic()
+    has_pk = await _has_office_triple_primary_key(connection, bindings_rel)
+    if has_pk:
+        await connection.execute(
+            f"""DELETE FROM {bindings_rel} b
+            WHERE EXISTS (
+              SELECT 1 FROM {removed_offices_rel} r
+              WHERE (r.provider_system, r.provider_id, r.location_id) = (b.provider_system, b.provider_id, b.location_id)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM {stage_mem} m
+              WHERE (m.provider_system, m.provider_id, m.location_id) = (b.provider_system, b.provider_id, b.location_id)
+            )"""
+        )
+        log_substep_elapsed("preserve_strip_bindings", time.monotonic() - started, metrics={"pk_present": 1})
+        return
+    orphaned_rel = "pg_temp." + _identifier("carry_orphans_" + uuid4().hex)
+    async with optional_build_settings_scope(connection):
+        await connection.execute(
+            f"ANALYZE {removed_offices_rel}; ANALYZE {stage_mem}(provider_system, provider_id, location_id);"
+        )
+        await connection.execute(
+            f"""CREATE TEMP TABLE {orphaned_rel}(
+              provider_system text NOT NULL, provider_id text NOT NULL, location_id uuid NOT NULL
+            ) ON COMMIT DROP"""
+        )
+        await connection.execute(
+            f"""INSERT INTO {orphaned_rel}(provider_system, provider_id, location_id)
+            SELECT r.provider_system, r.provider_id, r.location_id
+            FROM {removed_offices_rel} r
+            WHERE NOT EXISTS (
+              SELECT 1 FROM {stage_mem} m
+              WHERE (m.provider_system, m.provider_id, m.location_id) = (r.provider_system, r.provider_id, r.location_id)
+            )"""
+        )
+        if await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {orphaned_rel})"):
+            await connection.execute(
+                f"ANALYZE {orphaned_rel}; ANALYZE {bindings_rel}(provider_system, provider_id, location_id);"
+            )
+            await connection.execute(
+                f"""DELETE FROM {bindings_rel} b
+                USING {orphaned_rel} o
+                WHERE (o.provider_system, o.provider_id, o.location_id) = (b.provider_system, b.provider_id, b.location_id)"""
+            )
+        await connection.execute(f"DROP TABLE {orphaned_rel}")
+    log_substep_elapsed("preserve_strip_bindings", time.monotonic() - started, metrics={"pk_present": 0})
+
+
+async def _insert_carried_bindings_on_conflict(
+    connection, prev_ns: str, bindings_rel: str, keys_rel: str, carried_offices_sql: str
+) -> int:
+    """Insert missing predecessor bindings using an existing or lazily created office-triple PK."""
+    binding_cols = ",".join(BINDING_COLUMNS)
+    return int(
+        await connection.fetchval(
+            f"""WITH carried_offices AS (
+              {carried_offices_sql}
+            ), inserted_bindings AS (
+              INSERT INTO {bindings_rel}({binding_cols})
+              SELECT b.provider_system, b.provider_id, b.location_id, b.location_key, b.entity_type, b.entity_id
+              FROM carried_offices co
+              JOIN ONLY {prev_ns}.provider_location_binding b USING (provider_system, provider_id, location_id)
+              ON CONFLICT (provider_system, provider_id, location_id) DO NOTHING
+              RETURNING location_key
+            ), saved_keys AS (
+              INSERT INTO {keys_rel}(location_key)
+              SELECT DISTINCT location_key FROM inserted_bindings
+              ON CONFLICT DO NOTHING
+            )
+            SELECT count(*)::bigint FROM inserted_bindings"""
+        )
+        or 0
+    )
+
+
+async def _insert_missing_carried_bindings(
+    connection, prev_ns: str, bindings_rel: str, keys_rel: str, carried_offices_sql: str
+) -> int:
+    """Insert missing bindings without a serial pg_temp PK; carried_offices_sql must yield distinct triples."""
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    started = time.monotonic()
+    has_bindings_pk = await _has_office_triple_primary_key(connection, bindings_rel)
+    has_prev_pk = await _has_office_triple_primary_key(connection, f"{prev_ns}.provider_location_binding")
+    if has_bindings_pk or not has_prev_pk:
+        if not has_bindings_pk:
+            from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
+
+            await ensure_typed_office_bindings_pk(connection, bindings_rel)
+        carried_binding_rows = await _insert_carried_bindings_on_conflict(
+            connection, prev_ns, bindings_rel, keys_rel, carried_offices_sql
+        )
+    else:
+        triples_rel = "pg_temp." + _identifier("carry_triples_" + uuid4().hex)
+        async with optional_build_settings_scope(connection):
+            await connection.execute(
+                f"""CREATE TEMP TABLE {triples_rel}(
+                  provider_system text NOT NULL, provider_id text NOT NULL, location_id uuid NOT NULL
+                ) ON COMMIT DROP"""
+            )
+            await connection.execute(
+                f"INSERT INTO {triples_rel}(provider_system, provider_id, location_id) {carried_offices_sql}"
+            )
+            carried_binding_rows = await _copy_surviving_carried_triples(
+                connection, prev_ns, bindings_rel, keys_rel, triples_rel
+            )
+            await connection.execute(f"DROP TABLE {triples_rel}")
+    log_substep_elapsed(
+        "preserve_copy_bindings",
+        time.monotonic() - started,
+        metrics={"pk_present": int(has_bindings_pk), "prev_pk": int(has_prev_pk), "inserted": carried_binding_rows},
+    )
+    return carried_binding_rows
+
+
+async def _copy_surviving_carried_triples(
+    connection, prev_ns: str, bindings_rel: str, keys_rel: str, triples_rel: str
+) -> int:
+    """Remove triples already present in bindings_rel, then copy surviving payloads from prev_ns."""
+    if not await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {triples_rel})"):
+        return 0
+    if await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {bindings_rel})"):
+        await connection.execute(
+            f"ANALYZE {triples_rel}; ANALYZE {bindings_rel}(provider_system, provider_id, location_id);"
+        )
+        await connection.execute(
+            f"""DELETE FROM {triples_rel} c
+            USING {bindings_rel} b
+            WHERE (b.provider_system, b.provider_id, b.location_id) = (c.provider_system, c.provider_id, c.location_id)"""
+        )
+        if not await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {triples_rel})"):
+            return 0
+    await connection.execute(f"ANALYZE {triples_rel}")
+    binding_cols = ",".join(BINDING_COLUMNS)
+    return int(
+        await connection.fetchval(
+            f"""WITH inserted_bindings AS (
+              INSERT INTO {bindings_rel}({binding_cols})
+              SELECT b.provider_system, b.provider_id, b.location_id, b.location_key, b.entity_type, b.entity_id
+              FROM {triples_rel} c
+              JOIN ONLY {prev_ns}.provider_location_binding b USING (provider_system, provider_id, location_id)
+              RETURNING location_key
+            ), saved_keys AS (
+              INSERT INTO {keys_rel}(location_key)
+              SELECT DISTINCT location_key FROM inserted_bindings
+              ON CONFLICT DO NOTHING
+            )
+            SELECT count(*)::bigint FROM inserted_bindings"""
+        )
+        or 0
+    )
+
+
 async def _copy_factored_bindings(connection, prev_ns: str, set_map_rel: str, bindings_rel: str, keys_rel: str) -> int:
     """Copy missing provider_location_binding rows for carried offices and record their location_keys."""
-    from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
-
-    await ensure_typed_office_bindings_pk(connection, bindings_rel)
-    binding_cols = ",".join(BINDING_COLUMNS)
     await connection.execute(f"CREATE TEMP TABLE {keys_rel}(location_key varchar(64) PRIMARY KEY) ON COMMIT DROP")
-    carried_binding_rows = await connection.fetchval(
-        f"""WITH carried_offices AS (
-          SELECT DISTINCT m.provider_system, m.provider_id, m.location_id
-          FROM {set_map_rel} csm
-          JOIN ONLY {prev_ns}.{FACTORED_MEMBERSHIP_TABLE} m ON m.network_set_id = csm.prev_set_id
-        ), inserted_bindings AS (
-          INSERT INTO {bindings_rel}({binding_cols})
-          SELECT b.provider_system, b.provider_id, b.location_id, b.location_key, b.entity_type, b.entity_id
-          FROM carried_offices co
-          JOIN ONLY {prev_ns}.provider_location_binding b USING (provider_system, provider_id, location_id)
-          ON CONFLICT (provider_system, provider_id, location_id) DO NOTHING
-          RETURNING location_key
-        ), saved_keys AS (
-          INSERT INTO {keys_rel}(location_key)
-          SELECT DISTINCT location_key FROM inserted_bindings
-          ON CONFLICT DO NOTHING
-        )
-        SELECT count(*)::bigint FROM inserted_bindings"""
+    carried_offices_sql = (
+        f"SELECT DISTINCT m.provider_system, m.provider_id, m.location_id "
+        f"FROM {set_map_rel} csm "
+        f"JOIN ONLY {prev_ns}.{FACTORED_MEMBERSHIP_TABLE} m ON m.network_set_id = csm.prev_set_id"
     )
-    return int(carried_binding_rows or 0)
+    return await _insert_missing_carried_bindings(connection, prev_ns, bindings_rel, keys_rel, carried_offices_sql)
 
 
 async def _copy_factored_offices_from_predecessor(
@@ -675,29 +817,9 @@ async def _copy_flat_offices_from_predecessor(
         carried_office_rows = int(status.rsplit(" ", 1)[-1])
     if not carried_office_rows:
         return 0, 0, keys_rel
-    from process.registry_typed_source_stage import ensure_typed_office_bindings_pk
-
-    await ensure_typed_office_bindings_pk(connection, bindings_rel)
-    binding_cols = ",".join(BINDING_COLUMNS)
-    carried_binding_rows = int(
-        await connection.fetchval(
-            f"""WITH carried_offices AS (
-              SELECT DISTINCT provider_system, provider_id, location_id FROM ({flat_select}) m
-            ), inserted_bindings AS (
-              INSERT INTO {bindings_rel}({binding_cols})
-              SELECT b.provider_system, b.provider_id, b.location_id, b.location_key, b.entity_type, b.entity_id
-              FROM carried_offices co
-              JOIN ONLY {prev_ns}.provider_location_binding b USING (provider_system, provider_id, location_id)
-              ON CONFLICT (provider_system, provider_id, location_id) DO NOTHING
-              RETURNING location_key
-            ), saved_keys AS (
-              INSERT INTO {keys_rel}(location_key)
-              SELECT DISTINCT location_key FROM inserted_bindings
-              ON CONFLICT DO NOTHING
-            )
-            SELECT count(*)::bigint FROM inserted_bindings"""
-        )
-        or 0
+    carried_offices_sql = f"SELECT DISTINCT provider_system, provider_id, location_id FROM ({flat_select}) m"
+    carried_binding_rows = await _insert_missing_carried_bindings(
+        connection, prev_ns, bindings_rel, keys_rel, carried_offices_sql
     )
     return carried_office_rows, carried_binding_rows, keys_rel
 
