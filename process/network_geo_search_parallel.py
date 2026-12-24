@@ -26,6 +26,7 @@ from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 LOO_SCORES_TABLE = "network_geo_search_loo_scores"
+NPI_ENRICHMENT_TABLE = "network_geo_search_npi_enrichment"
 LOO_CARRY_COLUMNS: tuple[str, ...] = (
     "_loo_npi",
     "_loo_inferred_npi",
@@ -812,7 +813,34 @@ async def compute_parallel_loo_scores(
     return loo_run.loo_plan, loo_table
 
 
-def _parallel_enrichment_joins_and_exprs(enrichment) -> tuple[list[str], dict[str, str]]:
+def render_npi_enrichment_table_sql(enrichment_table: str, enrichment) -> str:
+    """Render an unlogged full-join NPI and primary-taxonomy enrichment staging table."""
+    return (
+        f"CREATE UNLOGGED TABLE {enrichment_table} WITH (autovacuum_enabled = false) AS\n"
+        "SELECT\n"
+        "    COALESCE(_npi.npi, _pt.npi)::bigint AS npi,\n"
+        "    _npi.entity_type_code::integer AS entity_type_code,\n"
+        "    _pt.int_codes::integer[] AS primary_taxonomy_array,\n"
+        "    (_npi.npi IS NOT NULL)::boolean AS npi_exists\n"
+        f"  FROM {enrichment.npi_table} AS _npi\n"
+        "  FULL JOIN (\n"
+        "      SELECT t.npi,\n"
+        "             array_agg(DISTINCT n.int_code ORDER BY n.int_code)\n"
+        "               FILTER (WHERE n.int_code IS NOT NULL) AS int_codes\n"
+        f"        FROM {enrichment.npi_taxonomy_table} AS t\n"
+        f"        JOIN {enrichment.nucc_table} AS n ON n.code = t.healthcare_provider_taxonomy_code\n"
+        "       WHERE UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'\n"
+        "         AND t.healthcare_provider_taxonomy_code IS NOT NULL\n"
+        "         AND t.npi IS NOT NULL\n"
+        "       GROUP BY t.npi\n"
+        "  ) AS _pt ON _pt.npi = _npi.npi\n"
+        " WHERE COALESCE(_npi.npi, _pt.npi) IS NOT NULL"
+    )
+
+
+def _parallel_enrichment_joins_and_exprs(
+    enrichment, *, npi_enrichment_table: str | None = None
+) -> tuple[list[str], dict[str, str]]:
     """Build parallel-safe non-CTE joins for NPI facts and ZCTA validity."""
     joins: list[str] = []
     expr_by_col = {
@@ -824,21 +852,27 @@ def _parallel_enrichment_joins_and_exprs(enrichment) -> tuple[list[str], dict[st
     if enrichment is None:
         return joins, expr_by_col
     if enrichment.has_provider_facts:
-        joins.append(f"LEFT JOIN {enrichment.npi_table} AS _npi ON _npi.npi = g.npi")
-        joins.append(
-            "LEFT JOIN ("
-            "SELECT t.npi, "
-            "array_agg(DISTINCT n.int_code ORDER BY n.int_code) FILTER (WHERE n.int_code IS NOT NULL) AS int_codes "
-            f"FROM {enrichment.npi_taxonomy_table} AS t "
-            f"JOIN {enrichment.nucc_table} AS n ON n.code = t.healthcare_provider_taxonomy_code "
-            "WHERE UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y' "
-            "AND t.healthcare_provider_taxonomy_code IS NOT NULL "
-            "GROUP BY t.npi"
-            ") AS _pt ON _pt.npi = g.npi"
-        )
-        expr_by_col["entity_type_code"] = "_npi.entity_type_code::integer AS entity_type_code"
-        expr_by_col["primary_taxonomy_array"] = "_pt.int_codes::integer[] AS primary_taxonomy_array"
-        expr_by_col["npi_exists"] = "(_npi.npi IS NOT NULL)::boolean AS npi_exists"
+        if npi_enrichment_table:
+            joins.append(f"LEFT JOIN {npi_enrichment_table} AS _enr ON _enr.npi = g.npi")
+            expr_by_col["entity_type_code"] = "_enr.entity_type_code::integer AS entity_type_code"
+            expr_by_col["primary_taxonomy_array"] = "_enr.primary_taxonomy_array::integer[] AS primary_taxonomy_array"
+            expr_by_col["npi_exists"] = "COALESCE(_enr.npi_exists, false)::boolean AS npi_exists"
+        else:
+            joins.append(f"LEFT JOIN {enrichment.npi_table} AS _npi ON _npi.npi = g.npi")
+            joins.append(
+                "LEFT JOIN ("
+                "SELECT t.npi, "
+                "array_agg(DISTINCT n.int_code ORDER BY n.int_code) FILTER (WHERE n.int_code IS NOT NULL) AS int_codes "
+                f"FROM {enrichment.npi_taxonomy_table} AS t "
+                f"JOIN {enrichment.nucc_table} AS n ON n.code = t.healthcare_provider_taxonomy_code "
+                "WHERE UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y' "
+                "AND t.healthcare_provider_taxonomy_code IS NOT NULL "
+                "GROUP BY t.npi"
+                ") AS _pt ON _pt.npi = g.npi"
+            )
+            expr_by_col["entity_type_code"] = "_npi.entity_type_code::integer AS entity_type_code"
+            expr_by_col["primary_taxonomy_array"] = "_pt.int_codes::integer[] AS primary_taxonomy_array"
+            expr_by_col["npi_exists"] = "(_npi.npi IS NOT NULL)::boolean AS npi_exists"
     if enrichment.zcta_table:
         joins.append(
             "LEFT JOIN ("
@@ -884,11 +918,14 @@ def render_parallel_geo_ctas_sql(
     *,
     default_min_score: int = 45,
     office_map_table: str | None = None,
+    npi_enrichment_table: str | None = None,
 ) -> str:
     """Render a parallel-safe Gather-Merge CTAS joining staged, precomputed LOO scores, office map, and enrichment."""
     from process.network_geo_search_office import office_map_select_expressions
 
-    enrichment_joins, expr_by_col = _parallel_enrichment_joins_and_exprs(enrichment)
+    enrichment_joins, expr_by_col = _parallel_enrichment_joins_and_exprs(
+        enrichment, npi_enrichment_table=npi_enrichment_table
+    )
     office_exprs = office_map_select_expressions(office_map_table)
     select_exprs = [
         _parallel_ctas_column_expr(
@@ -906,13 +943,16 @@ def render_parallel_geo_ctas_sql(
     )
     join_suffix = ("\n      " + "\n      ".join(enrichment_joins)) if enrichment_joins else ""
     order_score = "COALESCE(lo.max_network_score, g.max_network_score)" if loo_scores_table else "g.max_network_score"
+    order_band = (
+        f"CASE WHEN {order_score} IS NULL THEN '0' WHEN {order_score} >= {int(default_min_score)} THEN '1' ELSE '2' END"
+    )
     return f"""
     CREATE TABLE {target_table} WITH (autovacuum_enabled = false) AS
     SELECT
         {",\n        ".join(select_exprs)}
       FROM {staged_table} AS g{loo_join}{office_join}{join_suffix}
-     ORDER BY ({order_score} >= {int(default_min_score)}) DESC,
-              public.ST_GeoHash(g.geo::public.geometry) COLLATE "C", g.location_key COLLATE "C"
+     ORDER BY ({order_band} || COALESCE(public.ST_GeoHash(g.geo::public.geometry), '~')) COLLATE "C",
+              g.location_key COLLATE "C"
     """
 
 
