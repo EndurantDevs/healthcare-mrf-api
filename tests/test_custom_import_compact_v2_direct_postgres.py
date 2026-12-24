@@ -1027,6 +1027,95 @@ async def _assert_compact_root_derived_parity(
     await _assert_compact_root_derived_missing_guard(direct_case, dir_target, family_id)
 
 
+async def _child_projection_entries(
+    case,
+    pinned_target: PinnedReadTarget,
+    *,
+    context_filters: tuple[ReadFilter, ...],
+    filters: tuple[ReadFilter, ...] = (),
+    order_terms: tuple[ReadOrderTerm, ...] | None = None,
+    scoped: bool = True,
+) -> tuple[str, list[tuple]]:
+    service = CustomImportReadService(authorizer=_ExactReadAuthorizer(pinned_target), cursor_secret=b"d" * 32)
+    auth = ExtensionReadAuthorization("synthetic-reader")
+    grouped_query = grouped_child_fixture.query(
+        context_filters=context_filters,
+        filters=filters,
+        order_terms=order_terms,
+        family_entitlement="full_family",
+    )
+    scope_values = values(column("npi", BigInteger), name="native_npis").data(
+        [(1003000126,), (1234567893,), (1992999874,)]
+    )
+    async with case.sessions() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        prepared = await service.prepare_npi_entity_relation(
+            session, authorization=auth, target=pinned_target, query=grouped_query
+        )
+        relation = (
+            await service.scope_npi_entity_relation(
+                session,
+                authorization=auth,
+                pinned_target=pinned_target,
+                prepared=prepared,
+                query=grouped_query,
+                native_entity_scope=select(scope_values.c.npi),
+            )
+            if scoped
+            else prepared
+        )
+        sql, entries = await _exec_compiled_relation(session, relation)
+        return sql, sorted(tuple(entry) for entry in entries)
+
+
+_SVC1_CONTEXT = (ReadFilter("service_code", "eq", "svc-1"),)
+_QUALITY_ORDER = (ReadOrderTerm("combined_quality", "desc", "last"),)
+_CHILD_PARITY_CASES: tuple[tuple[str, tuple[ReadFilter, ...], tuple[ReadOrderTerm, ...] | None, bool], ...] = (
+    ("scoped_filter_only", _SVC1_CONTEXT, None, True),
+    ("scoped_derived_quality", _SVC1_CONTEXT, _QUALITY_ORDER, True),
+    ("scoped_nullable_cost", _SVC1_CONTEXT, (ReadOrderTerm("merged_cost", "asc", "last"),), True),
+    ("scoped_segment_b", (*_SVC1_CONTEXT, ReadFilter("segment", "eq", "segment_b")), _QUALITY_ORDER, True),
+    (
+        "scoped_mixed_root_child",
+        _SVC1_CONTEXT,
+        (*_QUALITY_ORDER, ReadOrderTerm("combined_score", "desc", "last")),
+        True,
+    ),
+    ("unscoped_filter_only", _SVC1_CONTEXT, None, False),
+    ("unscoped_derived_quality", _SVC1_CONTEXT, _QUALITY_ORDER, False),
+    ("scoped_missing_key", (ReadFilter("service_code", "eq", "missing"),), None, True),
+)
+
+
+async def _legacy_child_projection_baselines(legacy_case, leg_target: PinnedReadTarget) -> dict[str, list[tuple]]:
+    baselines_by_name: dict[str, list[tuple]] = {}
+    for name, context_filters, order_terms, scoped in _CHILD_PARITY_CASES:
+        _, rows = await _child_projection_entries(
+            legacy_case, leg_target, context_filters=context_filters, order_terms=order_terms, scoped=scoped
+        )
+        baselines_by_name[name] = rows
+    return baselines_by_name
+
+
+async def _assert_compact_child_projection_parity(
+    direct_case,
+    dir_target: PinnedReadTarget,
+    leg_child_baselines: dict[str, list[tuple]],
+) -> None:
+    """Confirm compact child-context fast path matches legacy across scoped, unscoped, filter-only, and derived."""
+    for name, context_filters, order_terms, scoped in _CHILD_PARITY_CASES:
+        sql, rows = await _child_projection_entries(
+            direct_case, dir_target, context_filters=context_filters, order_terms=order_terms, scoped=scoped
+        )
+        assert "target_child_key AS MATERIALIZED" in sql, name
+        assert "matched_child_projections AS MATERIALIZED" in sql, name
+        assert "complete_score_child_keys" not in sql, name
+        assert rows == leg_child_baselines[name], name
+    assert len(leg_child_baselines["scoped_filter_only"]) == 2
+    assert len(leg_child_baselines["scoped_segment_b"]) == 1
+    assert leg_child_baselines["scoped_missing_key"] == []
+
+
 async def _legacy_root_derived_baselines(legacy_case, leg_target: PinnedReadTarget) -> tuple[list[tuple], list[tuple]]:
     _, default_scoped = await _scoped_root_derived_entries(legacy_case, leg_target)
     _, context_scoped = await _scoped_root_derived_entries(
@@ -1058,15 +1147,21 @@ async def _run_legacy_derived_baseline(monkeypatch):
             )
             leg_reads_by_npi = await _grouped_hydration_summary(session, leg_target)
         leg_default_scoped, leg_context_scoped = await _legacy_root_derived_baselines(legacy_case, leg_target)
-    return leg_out, leg_proj, leg_reads_by_npi, leg_default_scoped, leg_context_scoped
+        leg_child_baselines = await _legacy_child_projection_baselines(legacy_case, leg_target)
+    return leg_out, leg_proj, leg_reads_by_npi, leg_default_scoped, leg_context_scoped, leg_child_baselines
 
 
 @pytest.mark.asyncio
 async def test_direct_v2_derived_projections_parity(monkeypatch):
     """Direct compact v2 matches legacy on derived query_root/query_child projections and reads."""
-    leg_out, leg_proj, leg_reads_by_npi, leg_default_scoped, leg_context_scoped = await _run_legacy_derived_baseline(
-        monkeypatch
-    )
+    (
+        leg_out,
+        leg_proj,
+        leg_reads_by_npi,
+        leg_default_scoped,
+        leg_context_scoped,
+        leg_child_baselines,
+    ) = await _run_legacy_derived_baseline(monkeypatch)
     async with _source_case() as direct_case:
         await _install_compact_schema(direct_case)
         c_dir, req_dir, pol_dir = await _registered_derived_capture(direct_case, monkeypatch, idempotency_key="der-dir")
@@ -1103,6 +1198,7 @@ async def test_direct_v2_derived_projections_parity(monkeypatch):
                 "families_by_period",
             )
             assert await _grouped_hydration_summary(session, dir_target) == leg_reads_by_npi
+        await _assert_compact_child_projection_parity(direct_case, dir_target, leg_child_baselines)
         await _assert_compact_root_derived_parity(
             direct_case, dir_target, leg_default_scoped, leg_context_scoped, family_id
         )

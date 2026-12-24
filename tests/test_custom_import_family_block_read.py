@@ -691,3 +691,91 @@ async def test_projection_dispatch_preserves_completed_evidence_and_scope(monkey
         assert "custom_import_block_query_child" in str(select(tables["custom_import_derived_child"]))
     legacy.assert_not_awaited()
     session.execute.assert_awaited_once()
+
+
+def _compile_compact_child_sql(query_request, *, scoped: bool) -> str:
+    """Compile a grouped child relation on a compact v2 fixture with PostgreSQL SQL."""
+    from sqlalchemy import BigInteger, column, values
+    from sqlalchemy.dialects import postgresql
+
+    from process.custom_import import grouped_read
+    from process.custom_import.family_block_read_sql import query_projection_views
+    from tests.test_custom_import_derived_query import definition as derived_definition
+    from tests.test_custom_import_family_block_projection_binding import _binding
+
+    definition = derived_definition()
+    block_binding = _binding(definition)
+    pinned_target = read_core.PinnedReadTarget(1, 2, 3, 4, definition.query.entity_selection.by_value_profile)
+    read_context = read_core._ReadContext(
+        pinned_target,
+        definition,
+        1,
+        0,
+        {"rates": 1},
+        {1: "rates"},
+        default_profile_slot=2,
+        family_block_binding=block_binding,
+        projection_tables=query_projection_views(block_binding),
+    )
+    native_scope = (
+        select(values(column("npi", BigInteger), name="native_npis").data([(1234567893,)]).c.npi) if scoped else None
+    )
+    prepared_relation = grouped_read.prepare_relation(
+        read_context, query_request, read_core.ExtensionReadScope("synthetic"), native_entity_scope=native_scope
+    )
+    return str(prepared_relation.statement.compile(dialect=postgresql.dialect()))
+
+
+def test_compact_child_projection_fast_path_sql_scoped_and_unscoped():
+    """Compact child-key queries use block_key + query_child indexes for filter-only and derived reads."""
+    from tests import custom_import_grouped_child_support as grouped_child_fixture
+
+    filter_only_query = grouped_child_fixture.query(
+        context_filters=(read_core.ReadFilter("service_code", "eq", "svc-1"),),
+        filters=(),
+        order_terms=None,
+    )
+    sql_filter_only = _compile_compact_child_sql(filter_only_query, scoped=True)
+    assert "target_child_key AS MATERIALIZED" in sql_filter_only
+    assert "candidate_score_bindings AS MATERIALIZED" in sql_filter_only
+    assert "matched_child_projections AS MATERIALIZED" in sql_filter_only
+    assert "compact_qr_member" in sql_filter_only
+    assert "complete_score_child_keys" not in sql_filter_only
+
+    derived_child_query = grouped_child_fixture.query(
+        context_filters=(read_core.ReadFilter("service_code", "eq", "svc-1"),),
+        filters=(),
+        order_terms=(read_core.ReadOrderTerm("combined_quality", "desc", "last"),),
+    )
+    sql_derived = _compile_compact_child_sql(derived_child_query, scoped=True)
+    assert "target_child_key AS MATERIALIZED" in sql_derived
+    assert "matched_child_projections AS MATERIALIZED" in sql_derived
+    assert "compact_qr_member" in sql_derived
+    assert "complete_score_child_keys" not in sql_derived
+
+    sql_unscoped = _compile_compact_child_sql(derived_child_query, scoped=False)
+    assert "target_child_key AS MATERIALIZED" in sql_unscoped
+    assert "candidate_score_bindings" not in sql_unscoped
+    assert "matched_child_projections AS MATERIALIZED" in sql_unscoped
+    assert "complete_score_child_keys" not in sql_unscoped
+
+
+def test_compact_child_projection_fast_path_sql_mixed_root_derived():
+    """Mixed child and root derived child-key queries join query_root on surviving rows only."""
+    from tests import custom_import_grouped_child_support as grouped_child_fixture
+
+    mixed_query = grouped_child_fixture.query(
+        context_filters=(
+            read_core.ReadFilter("service_code", "eq", "svc-1"),
+            read_core.ReadFilter("segment", "eq", "segment_b"),
+        ),
+        filters=(),
+        order_terms=(
+            read_core.ReadOrderTerm("combined_quality", "desc", "last"),
+            read_core.ReadOrderTerm("combined_score", "desc", "last"),
+        ),
+    )
+    sql_mixed = _compile_compact_child_sql(mixed_query, scoped=True)
+    assert "selected_child_projections AS MATERIALIZED" in sql_mixed
+    assert "custom_import_block_query_root" in sql_mixed
+    assert "complete_score_child_keys" not in sql_mixed
