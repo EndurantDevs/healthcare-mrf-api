@@ -283,7 +283,7 @@ To build a local container, supply the source identity:
 docker build --build-arg HLTHPRT_SOURCE_COMMIT="$(git rev-parse HEAD)" -t healthcare-mrf-api:local .
 ```
 
-Maintainers regenerate and refresh the runtime/build locks with `uv 0.13.13` and
+Maintainers regenerate and refresh the runtime/build locks with `uv 0.14.0` and
 `uv run scripts/python_locks.py compile`. The locks retain artifact hashes
 for native platforms and record the hash of their requirement input; the build
 rejects stale inputs. CI dependencies are managed separately.
