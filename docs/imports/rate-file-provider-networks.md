@@ -1,7 +1,6 @@
 # Rate-file provider networks
 
-These sources have no public provider directory that names the network. Their
-membership comes from the in-network rate files that each publisher must post
+These rosters use the in-network rate files that each publisher must post
 under the Transparency in Coverage rule. The
 [provider roster import](provider-roster-directory.md) describes the commands.
 The files are public, need no account, and change monthly.
@@ -20,6 +19,10 @@ The files are public, need no account, and change monthly.
 | `bcbs-il-roster-directory` | BCBS IL Blue Advantage HMO | `Blue-Cross-and-Blue-Shield-of-Illinois_Blue-Advantage-HMO_in-network-rates` |
 | `uhc-commercial-roster-directory` | UHC Heritage Plus | `UnitedHealthcare-Plan-of-the-River-Valley--Inc-_Insurer_PS1-77_EL_in-network-rates` |
 | | UHC NHP HMO | `Neighborhood-Health-Partnership--Inc_Insurer_HM1-41_V1_in-network-rates` and `OPH-195_in-network-rates` |
+| `mass-general-brigham-roster-directory` | Complete HMO / Choice Easy Tier HMO | `INN_COMMERCIAL_HMO` |
+| | Complete PPO Plus / Choice Easy Tier PPO Plus | `INN_COMMERCIAL_PPO` |
+| | Allies HMO / Allies Choice HMO | `INN_ALLIES_HMO` |
+| | Value HMO | `INN_VALUE_HMO` |
 | `healthsmart-roster-directory` | HealthSmart Preferred | `HealthSmart-Preferred-Care-II-LP_HealthSmart-Preferred-SmartNET_in-network-rates` |
 | | HealthSmart Physician/Ancillary Only | `HealthSmart-Preferred-Care-II-LP_HealthSmart-Physician-Ancillary-Only_in-network-rates` |
 | | HealthSmart Accel | `HealthSmart-Preferred-Care-II-LP_HealthSmart-Accel-SmartNET_in-network-rates` |
@@ -56,6 +59,15 @@ month's file name.
   in-network file. UHC NHP HMO combines the Neighborhood Health Partnership
   `HM1-41_V1` medical file and `OPH-195` Optum Physical Health file via
   repeated `--members`.
+- **Mass General Brigham Health Plan.** Use the four dated medical files
+  under `INN/AWHP/` in the [publisher index](https://massgeneralbrighamhealthplan.org/pricetransparency/MRF/Base).
+  Keep the full label on each provider reference together. The publisher
+  shares three rosters across pairs of products and repeats a year-specific
+  Choice Easy Tier label. The fourth roster covers Value HMO. Require a
+  positive price still in effect on the review date. The two Complete files
+  also serve individual plans. These files do not establish plan IDs, hospital
+  tiers, or offices. Exclude separate employer, Select HMO, and vendor files,
+  including the [supplemental networks](https://massgeneralbrighamhealthplan.org/providers/product-reference).
 - **HealthSmart.** Use the `HealthSmart-Preferred-SmartNET`,
   `HealthSmart-Physician-Ancillary-Only`, and `HealthSmart-Accel-SmartNET`
   in-network archives from the current HealthSmart index for HealthSmart

@@ -92,6 +92,21 @@ class TicRosterRefreshResult:
     source_files: tuple[str, ...]
 
 
+def _mgb_network(file_code: str, display_name: str, publisher_label: str) -> TicNetworkRecipe:
+    # Each file declares one shared provider scope, even when its label lists several products.
+    rule = TicRateFileRule(
+        file_pattern=rf"(?:^|/)INN_{file_code}_[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}\.json\.gz\Z",
+        included_network_names=frozenset({publisher_label}),
+        require_active_prices=True,
+    )
+    return TicNetworkRecipe(
+        network_id="mgb-" + file_code.lower().replace("_", "-"),
+        display_name=f"Mass General Brigham {display_name}",
+        file_rules=(rule,),
+        service_area_states=frozenset({"MA", "NH"}),
+    )
+
+
 _HEALTHLINK_HMO_RULE = TicRateFileRule(file_pattern=r"healthlink-hm2-hl")
 _HEALTHLINK_PPO_RULE = TicRateFileRule(file_pattern=r"healthlink-ppo-hl")
 
@@ -258,6 +273,23 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                 service_area_states=_UHC_NHP_STATES,
                 corroboration_payer_key="UNITEDHEALTH_GROUP",
             ),
+        ),
+    ),
+    TicRosterSourceRecipe(
+        source_id="mass-general-brigham-roster-directory",
+        networks=(
+            _mgb_network(
+                "COMMERCIAL_HMO",
+                "Complete HMO / Choice Easy Tier HMO",
+                "Complete HMO, Choice Easy Tier HMO, 2026 Choice Easy Tier HMO",
+            ),
+            _mgb_network(
+                "COMMERCIAL_PPO",
+                "Complete PPO Plus / Choice Easy Tier PPO Plus",
+                "Complete PPO Plus, Choice Easy Tier PPO Plus, 2026 Choice Easy Tier PPO Plus",
+            ),
+            _mgb_network("ALLIES_HMO", "Allies HMO / Allies Choice HMO", "Allies HMO, Allies Choice HMO"),
+            _mgb_network("VALUE_HMO", "Value HMO", "Value HMO"),
         ),
     ),
     TicRosterSourceRecipe(
