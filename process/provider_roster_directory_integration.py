@@ -138,6 +138,7 @@ ROSTER_ADAPTERS = (
     _RosterAdapter("university-health-alliance", "University Health Alliance", "https://www.uhahealth.com"),
     _RosterAdapter("vision-care-direct", "Vision Care Direct", "https://visioncaredirect.com"),
     _RosterAdapter("wps-alliance", "WPS and The Alliance", "https://www.wpshealth.com"),
+    _rate_file_adapter("curative", "Curative Health Plan", "https://curative.com"),
     _rate_file_adapter("healthlink", "HealthLink", "https://www.healthlink.com"),
     _rate_file_adapter("medcost", "MedCost", "https://www.medcost.com"),
     _rate_file_adapter("sentara-commercial", "Sentara Health Plans", "https://www.sentarahealthplans.com"),

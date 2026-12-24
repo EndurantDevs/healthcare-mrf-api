@@ -192,11 +192,15 @@ async def test_startup_sets_context_without_shared_payload_tables(monkeypatch, n
     monkeypatch.setattr(nucc_module.db, "status", AsyncMock(side_effect=lambda stmt: status_calls.append(stmt)))
     monkeypatch.setattr(nucc_module, "ensure_database", AsyncMock())
 
+    started_at = datetime.datetime(2025, 6, 21, 23, 59, 59)
+    clock = SimpleNamespace(utcnow=lambda: started_at)
+    monkeypatch.setattr(nucc_module, "datetime", SimpleNamespace(datetime=clock))
     startup_context_map: dict[str, object] = {}
     await nucc_module.startup(startup_context_map)
 
     assert startup_context_map["context"]["run"] == 0
-    assert (datetime.datetime.utcnow() - startup_context_map["context"]["start"]).total_seconds() < 2
+    assert startup_context_map["context"]["start"] == started_at
+    assert startup_context_map["import_date"] == "20250621"
     assert not create_calls
     assert not status_calls
 

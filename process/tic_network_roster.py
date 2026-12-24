@@ -9,6 +9,9 @@ import json
 import sys
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
+from dataclasses import dataclass
+from datetime import date
+from math import isfinite
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile, is_zipfile
@@ -123,9 +126,34 @@ def _record_provider_groups(
             tin_groups.setdefault(digest, set()).update(valid_group_npis)
 
 
+def _is_active_price(price: Mapping[str, Any], cutoff: date) -> bool:
+    amount = price.get("negotiated_rate")
+    if type(amount) not in (int, float) or not isfinite(amount) or amount <= 0:
+        return False
+    expires = price.get("expiration_date")
+    return isinstance(expires, str) and date.fromisoformat(expires) >= cutoff
+
+
+def _has_network_name(reference: Mapping[str, Any], included: frozenset[str]) -> bool:
+    names = reference.get("network_name")
+    if isinstance(names, str):
+        return names in included
+    return isinstance(names, list) and any(name in included for name in names)
+
+
+@dataclass(frozen=True)
+class RatedNetworkFilter:
+    """Optional exact network, price cutoff and file date for one rate release."""
+
+    names: frozenset[str] = frozenset()
+    active_on: date | None = None
+    release_date: str | None = None
+
+
 def _read_rated_members(
     path: Path,
     *,
+    network_filter: RatedNetworkFilter = RatedNetworkFilter(),
     excluded_network_names: frozenset[str] = frozenset(),
     undefined_groups: int = 0,
     max_undefined_groups: int | None = None,
@@ -133,18 +161,28 @@ def _read_rated_members(
     zip_member: str | None = None,
     collect_tin_groups: bool = False,
 ) -> tuple[set[str], dict[str, set[str]], dict[str, int]]:
+    cutoff = network_filter.active_on
     rated_ids, npis, excluded_npis = set(), set(), set()
     tin_groups: dict[str, set[str]] | None = {} if collect_tin_groups else None
     with ZipFile(path) if is_zipfile(path) else nullcontext() as archive:
+        if network_filter.release_date is not None:
+            publication = next(_iter_items(path, archive, "last_updated_on", zip_member=zip_member), None)
+            if publication != network_filter.release_date:
+                raise ValueError("tic_roster_release_date_mismatch")
         for rate in _iter_items(path, archive, "in_network.item.negotiated_rates.item", zip_member=zip_member):
+            if cutoff and not any(_is_active_price(price, cutoff) for price in rate.get("negotiated_prices", ())):
+                continue
             rated_ids.update(rate.get("provider_references", ()))
-            _record_provider_groups(rate.get("provider_groups", ()), npis, tin_groups)
+            if not network_filter.names or _has_network_name(rate, network_filter.names):
+                _record_provider_groups(rate.get("provider_groups", ()), npis, tin_groups)
         undefined_ids = set(rated_ids)
         for reference in _iter_items(path, archive, "provider_references.item", zip_member=zip_member):
             if reference["provider_group_id"] not in rated_ids:
                 continue
             undefined_ids.discard(reference["provider_group_id"])
             names = reference.get("network_name")
+            if network_filter.names and not _has_network_name(reference, network_filter.names):
+                continue
             is_excluded = bool(names and excluded_network_names.issuperset(names))
             _record_provider_groups(
                 _provider_groups(reference, archive),
@@ -192,6 +230,7 @@ def read_rated_provider_groups(
 def read_rated_npis(
     path: Path,
     *,
+    network_filter: RatedNetworkFilter = RatedNetworkFilter(),
     excluded_network_names: frozenset[str] = frozenset(),
     undefined_groups: int = 0,
     max_undefined_groups: int | None = None,
@@ -205,6 +244,7 @@ def read_rated_npis(
     """
     valid_npis, _tin_groups, counts = _read_rated_members(
         path,
+        network_filter=network_filter,
         excluded_network_names=excluded_network_names,
         undefined_groups=undefined_groups,
         max_undefined_groups=max_undefined_groups,
