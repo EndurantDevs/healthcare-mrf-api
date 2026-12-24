@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from process.network_compact_layout import CompactAddressRelation, compact_identifier
 from process.network_phase_transactions import (
@@ -43,11 +46,29 @@ class CtidWaveOutcome:
     used_parallel: bool
     final_base: CompactAddressRelation
     shard_counts: tuple[int, ...] = ()
+    wave_durations_s: tuple[float, ...] = ()
+    total_gap_s: float = 0.0
 
     @property
     def total_rows(self) -> int:
         """Return total rows reported across every completed wave shard."""
         return sum(self.shard_counts)
+
+
+def wave_timing_metrics(outcome: CtidWaveOutcome) -> dict[str, int]:
+    """Return scalar millisecond metrics describing wave execution and cutover-gap overhead."""
+    durations = sorted(outcome.wave_durations_s)
+    wave_count = len(durations)
+    max_wave_ms = int(round(durations[-1] * 1000)) if durations else 0
+    p95_index = max(0, math.ceil(0.95 * wave_count) - 1) if durations else 0
+    p95_wave_ms = int(round(durations[p95_index] * 1000)) if durations else 0
+    return {
+        "gap_ms": int(round(outcome.total_gap_s * 1000)),
+        "max_wave_ms": max_wave_ms,
+        "p95_wave_ms": p95_wave_ms,
+        "shards": len(outcome.shard_counts),
+        "waves": wave_count,
+    }
 
 
 def qualified_relation(relation: CompactAddressRelation) -> str:
@@ -107,7 +128,7 @@ async def has_unique_location_key_index(connection, qualified_table: str) -> boo
                 JOIN pg_am am ON am.oid = c.relam
                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
                 WHERE i.indrelid = to_regclass($1::text)
-                  AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive
+                  AND i.indisunique AND i.indimmediate AND i.indisvalid AND i.indisready AND i.indislive
                   AND i.indnkeyatts = 1 AND i.indpred IS NULL AND i.indexprs IS NULL
                   AND am.amname = 'btree'
                   AND a.attname = 'location_key'
@@ -178,12 +199,14 @@ async def _execute_wave_workers(
     worker_count: int,
     snapshot_id: str,
     config: CtidWaveConfig,
-) -> list[int]:
-    """Run one synchronized wave of ctid-range INSERT statements under a shared exported snapshot."""
+    should_fetch_row: bool = False,
+) -> tuple[list[int], list[Any]]:
+    """Run one synchronized wave of ctid-range statements under a shared exported snapshot."""
     queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
     for idx, statement in enumerate(statements):
         queue.put_nowait((idx, statement))
     counts: list[int | None] = [None] * len(statements)
+    fetched_rows: list[Any] = [None] * len(statements)
 
     async def _worker() -> None:
         async with pool.acquire() as worker_conn:
@@ -202,8 +225,13 @@ async def _execute_wave_workers(
                     await worker_conn.execute("SET LOCAL enable_memoize = off")
                     for setting_name, setting_value in config.extra_worker_settings:
                         await worker_conn.execute("SELECT set_config($1, $2, true)", setting_name, setting_value)
-                    status = await worker_conn.execute(statement)
-                counts[shard_idx] = int(status.rsplit(" ", 1)[-1])
+                    if should_fetch_row:
+                        record = await worker_conn.fetchrow(statement)
+                        fetched_rows[shard_idx] = dict(record) if record is not None else None
+                        counts[shard_idx] = 1 if record is not None else 0
+                    else:
+                        status = await worker_conn.execute(statement)
+                        counts[shard_idx] = int(status.rsplit(" ", 1)[-1])
 
     tasks: list[asyncio.Task[None]] = []
     try:
@@ -215,7 +243,7 @@ async def _execute_wave_workers(
         task.result()
     if any(count is None for count in counts):
         raise RuntimeError("Synchronized ctid wave ended with incomplete shard accounting")
-    return [int(count) for count in counts if count is not None]
+    return [int(count) for count in counts if count is not None], fetched_rows
 
 
 def _plan_wave_batches(
@@ -231,6 +259,92 @@ def _plan_wave_batches(
     return effective_workers, batches
 
 
+async def _execute_single_wave(
+    connection,
+    pool,
+    current_base: CompactAddressRelation,
+    wave_ranges: list[tuple[int | None, int | None]],
+    *,
+    shard_sql_builder: Callable[[str, str], str],
+    effective_workers: int,
+    wave_config: CtidWaveConfig,
+    should_fetch_row: bool,
+) -> tuple[CompactAddressRelation, float, float, list[int], list[Any]]:
+    await disable_coordinator_timeouts(connection)
+    gap_started = time.monotonic()
+    resolved_base = await phase_address_heap(connection, current_base)
+    gap_s = time.monotonic() - gap_started
+    wave_started = time.monotonic()
+    resolved_base_sql = qualified_relation(resolved_base)
+    snapshot_id = await export_repeatable_snapshot(connection, resolved_base_sql)
+    statements = [
+        shard_sql_builder(resolved_base_sql, ctid_predicate("a", start_page, end_page))
+        for start_page, end_page in wave_ranges
+    ]
+    wave_counts, wave_rows = await _execute_wave_workers(
+        pool,
+        statements,
+        worker_count=min(effective_workers, len(statements)),
+        snapshot_id=snapshot_id,
+        config=wave_config,
+        should_fetch_row=should_fetch_row,
+    )
+    # Release coordinator ACCESS SHARE after every worker commits so cutover gets a clean gap.
+    await commit_phase(connection)
+    return resolved_base, gap_s, time.monotonic() - wave_started, wave_counts, wave_rows
+
+
+async def _run_wave_batches(
+    connection,
+    base_relation: CompactAddressRelation,
+    *,
+    shard_sql_builder: Callable[[str, str], str],
+    pool_factory,
+    config: CtidWaveConfig | None,
+    should_fetch_row: bool,
+) -> tuple[CtidWaveOutcome, list[Any]]:
+    wave_config = config or CtidWaveConfig()
+    if pool_factory is None or not can_commit_phase(connection) or await is_transaction_read_only(connection):
+        return CtidWaveOutcome(used_parallel=False, final_base=base_relation), []
+    await disable_coordinator_timeouts(connection)
+    initial_gap_started = time.monotonic()
+    current_base = await phase_address_heap(connection, base_relation)
+    total_gap_s = time.monotonic() - initial_gap_started
+    total_pages = await heap_page_count(connection, qualified_relation(current_base))
+    if total_pages < wave_config.min_pages:
+        return CtidWaveOutcome(used_parallel=False, final_base=current_base), []
+
+    effective_workers, wave_batches = _plan_wave_batches(total_pages, wave_config)
+    shard_counts: list[int] = []
+    shard_rows: list[Any] = []
+    wave_durations: list[float] = []
+    async with pool_factory(max_workers=effective_workers) as pool:
+        for wave_ranges in wave_batches:
+            current_base, gap_s, wave_s, wave_counts, wave_rows = await _execute_single_wave(
+                connection,
+                pool,
+                current_base,
+                wave_ranges,
+                shard_sql_builder=shard_sql_builder,
+                effective_workers=effective_workers,
+                wave_config=wave_config,
+                should_fetch_row=should_fetch_row,
+            )
+            total_gap_s += gap_s
+            wave_durations.append(wave_s)
+            shard_counts.extend(wave_counts)
+            if should_fetch_row:
+                shard_rows.extend(wave_rows)
+    outcome = CtidWaveOutcome(
+        used_parallel=True,
+        final_base=current_base,
+        shard_counts=tuple(shard_counts),
+        wave_durations_s=tuple(wave_durations),
+        total_gap_s=total_gap_s,
+    )
+    return outcome, shard_rows
+
+
 async def run_address_ctid_waves(
     connection,
     base_relation: CompactAddressRelation,
@@ -240,35 +354,32 @@ async def run_address_ctid_waves(
     config: CtidWaveConfig | None = None,
 ) -> CtidWaveOutcome:
     """Scan a pinned address heap in synchronized cutover-safe ctid waves across parallel workers."""
-    wave_config = config or CtidWaveConfig()
-    if pool_factory is None or not can_commit_phase(connection) or await is_transaction_read_only(connection):
-        return CtidWaveOutcome(used_parallel=False, final_base=base_relation)
-    await disable_coordinator_timeouts(connection)
-    current_base = await phase_address_heap(connection, base_relation)
-    total_pages = await heap_page_count(connection, qualified_relation(current_base))
-    if total_pages < wave_config.min_pages:
-        return CtidWaveOutcome(used_parallel=False, final_base=current_base)
+    outcome, _ = await _run_wave_batches(
+        connection,
+        base_relation,
+        shard_sql_builder=shard_sql_builder,
+        pool_factory=pool_factory,
+        config=config,
+        should_fetch_row=False,
+    )
+    return outcome
 
-    effective_workers, wave_batches = _plan_wave_batches(total_pages, wave_config)
-    shard_counts: list[int] = []
-    async with pool_factory(max_workers=effective_workers) as pool:
-        for wave_ranges in wave_batches:
-            await disable_coordinator_timeouts(connection)
-            current_base = await phase_address_heap(connection, current_base)
-            resolved_base_sql = qualified_relation(current_base)
-            snapshot_id = await export_repeatable_snapshot(connection, resolved_base_sql)
-            statements = [
-                shard_sql_builder(resolved_base_sql, ctid_predicate("a", start_page, end_page))
-                for start_page, end_page in wave_ranges
-            ]
-            wave_counts = await _execute_wave_workers(
-                pool,
-                statements,
-                worker_count=min(effective_workers, len(statements)),
-                snapshot_id=snapshot_id,
-                config=wave_config,
-            )
-            shard_counts.extend(wave_counts)
-            # Release coordinator ACCESS SHARE after every worker commits so cutover gets a clean gap.
-            await commit_phase(connection)
-    return CtidWaveOutcome(used_parallel=True, final_base=current_base, shard_counts=tuple(shard_counts))
+
+async def run_address_ctid_wave_rows(
+    connection,
+    base_relation: CompactAddressRelation,
+    *,
+    shard_sql_builder: Callable[[str, str], str],
+    pool_factory,
+    config: CtidWaveConfig | None = None,
+) -> tuple[CtidWaveOutcome, list[dict[str, Any]]]:
+    """Run synchronized ctid-wave aggregate queries returning one dict per completed shard."""
+    outcome, fetched_rows = await _run_wave_batches(
+        connection,
+        base_relation,
+        shard_sql_builder=shard_sql_builder,
+        pool_factory=pool_factory,
+        config=config,
+        should_fetch_row=True,
+    )
+    return outcome, [dict(record) for record in fetched_rows if record is not None]

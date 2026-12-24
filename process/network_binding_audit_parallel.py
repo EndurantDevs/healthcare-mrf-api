@@ -3,17 +3,21 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import time
+from dataclasses import dataclass, replace
 
 from process.network_compact_layout import CompactAddressRelation, compact_identifier
 from process.network_compact_offices import OfficeRepin, compact_bound_office_sql
 from process.network_ctid_waves import (
     CtidWaveConfig,
     drop_tables_via_pool,
+    has_unique_location_key_index,
     heap_page_count,
     is_transaction_read_only,
     qualified_relation,
+    run_address_ctid_wave_rows,
     run_address_ctid_waves,
+    wave_timing_metrics,
 )
 from process.network_phase_transactions import (
     can_commit_phase,
@@ -26,6 +30,7 @@ from process.network_phase_transactions import (
     optional_build_settings_scope,
     phase_address_heap,
 )
+from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 AUDIT_TARGETS_TABLE = "_binding_audit_targets"
@@ -96,8 +101,50 @@ def _hit_insert_sql(hits_table: str, targets_table: str, source_sql: str, where_
     )
 
 
-async def _create_audit_scratch_tables(connection, schema_ident: str, bindings: str) -> tuple[str, str, int]:
-    """Create unlogged targets + 16-way hash-partitioned hits tables and return exact target group count."""
+def _aggregate_shard_sql(targets_table: str, source_sql: str, where_sql: str) -> str:
+    return (
+        "SELECT count(*)::bigint AS matched_groups, "
+        "COALESCE(sum(t.binding_rows), 0)::bigint AS matched_rows "
+        f"FROM ONLY {source_sql} a "
+        "CROSS JOIN LATERAL ("
+        f"SELECT t.binding_rows FROM {targets_table} t "
+        "WHERE t.location_key = a.location_key "
+        "AND t.entity_type = a.entity_type "
+        "AND t.entity_id = a.entity_id "
+        "OFFSET 0"
+        ") t "
+        f"WHERE {where_sql}"
+    )
+
+
+def _custom_overlap_aggregate_sql(targets_table: str, custom_sql: str, base_sql: str) -> str:
+    return (
+        "SELECT count(*) FILTER (WHERE NOT base_match)::bigint AS custom_only_groups, "
+        "COALESCE(sum(binding_rows) FILTER (WHERE NOT base_match), 0)::bigint AS custom_only_rows, "
+        "COALESCE(bool_or(base_match), false) AS has_duplicates "
+        "FROM ("
+        "SELECT t.binding_rows, "
+        f"EXISTS (SELECT 1 FROM ONLY {base_sql} a "
+        "WHERE a.location_key = c.location_key "
+        "AND a.entity_type = c.entity_type "
+        "AND a.entity_id = c.entity_id "
+        "AND a.row_origin <> 'network_custom') AS base_match "
+        f"FROM ONLY {custom_sql} c "
+        "CROSS JOIN LATERAL ("
+        f"SELECT t.binding_rows FROM {targets_table} t "
+        "WHERE t.location_key = c.location_key "
+        "AND t.entity_type = c.entity_type "
+        "AND t.entity_id = c.entity_id "
+        "OFFSET 0"
+        ") t"
+        ") custom_hits"
+    )
+
+
+async def _create_audit_scratch_tables(
+    connection, schema_ident: str, bindings: str, *, should_create_hits: bool = True
+) -> tuple[str, str, int]:
+    """Create unlogged targets and optional 16-way hash-partitioned hits; return target group count."""
     audit_targets_table = f"{schema_ident}.{compact_identifier(AUDIT_TARGETS_TABLE)}"
     audit_hits_table = f"{schema_ident}.{compact_identifier(AUDIT_HITS_TABLE)}"
     await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
@@ -113,18 +160,72 @@ async def _create_audit_scratch_tables(connection, schema_ident: str, bindings: 
         await connection.execute(
             f"CREATE UNIQUE INDEX ON {audit_targets_table} (location_key, entity_type, entity_id) INCLUDE (binding_rows)"
         )
-    await connection.execute(
-        f"CREATE TABLE {audit_hits_table} (LIKE {audit_targets_table}) "
-        "PARTITION BY HASH (location_key, entity_type, entity_id)"
-    )
-    for part in range(_HIT_PARTITIONS):
-        part_name = f"{schema_ident}.{compact_identifier(f'{AUDIT_HITS_TABLE}_p{part:02d}')}"
+    if should_create_hits:
         await connection.execute(
-            f"CREATE UNLOGGED TABLE {part_name} PARTITION OF {audit_hits_table} "
-            f"FOR VALUES WITH (MODULUS {_HIT_PARTITIONS}, REMAINDER {part}) "
-            "WITH (autovacuum_enabled = false)"
+            f"CREATE TABLE {audit_hits_table} (LIKE {audit_targets_table}) "
+            "PARTITION BY HASH (location_key, entity_type, entity_id)"
         )
+        for part in range(_HIT_PARTITIONS):
+            part_name = f"{schema_ident}.{compact_identifier(f'{AUDIT_HITS_TABLE}_p{part:02d}')}"
+            await connection.execute(
+                f"CREATE UNLOGGED TABLE {part_name} PARTITION OF {audit_hits_table} "
+                f"FOR VALUES WITH (MODULUS {_HIT_PARTITIONS}, REMAINDER {part}) "
+                "WITH (autovacuum_enabled = false)"
+            )
     return audit_targets_table, audit_hits_table, target_groups
+
+
+async def _compute_orphan_count(
+    connection, audit_targets_table: str, target_groups: int, matched_groups: int, matched_rows: int
+) -> int:
+    """Return exact orphan count, skipping target rescan when every target group matched."""
+    if matched_groups > target_groups:
+        raise RuntimeError(f"Binding audit matched {matched_groups} groups above {target_groups} targets")
+    if matched_groups == target_groups:
+        return 0
+    async with optional_build_settings_scope(connection):
+        total_binding_rows = int(
+            await fetch_parallel_val(
+                connection, f"SELECT COALESCE(sum(binding_rows), 0)::bigint FROM {audit_targets_table}"
+            )
+            or 0
+        )
+    return total_binding_rows - matched_rows
+
+
+async def _finalize_aggregate_audit(
+    connection,
+    audit_targets_table: str,
+    shard_rows: list[dict],
+    final_base: CompactAddressRelation,
+    custom_relation: CompactAddressRelation | None,
+    target_groups: int,
+) -> tuple[CompactAddressRelation, int, bool]:
+    """Fold shard totals, inspect optional custom overlap against base, and compute orphan count."""
+    matched_groups = sum(int(shard_total["matched_groups"]) for shard_total in shard_rows)
+    matched_rows = sum(int(shard_total["matched_rows"]) for shard_total in shard_rows)
+    has_duplicates = False
+    if custom_relation is not None:
+        await disable_coordinator_timeouts(connection)
+        final_base = await phase_address_heap(connection, final_base)
+        custom_sql = qualified_relation(custom_relation)
+        base_sql = qualified_relation(final_base)
+        async with optional_build_settings_scope(
+            connection, extra_settings=(("enable_hashjoin", "off"), ("enable_mergejoin", "off"))
+        ):
+            custom_overlap = await connection.fetchrow(
+                _custom_overlap_aggregate_sql(audit_targets_table, custom_sql, base_sql)
+            )
+        matched_groups += int(custom_overlap["custom_only_groups"])
+        matched_rows += int(custom_overlap["custom_only_rows"])
+        has_duplicates = bool(custom_overlap["has_duplicates"])
+        # Release address-table ACCESS SHARE before any target rescan for orphans.
+        await commit_phase_delta(connection)
+    await disable_coordinator_timeouts(connection)
+    orphan_count = await _compute_orphan_count(
+        connection, audit_targets_table, target_groups, matched_groups, matched_rows
+    )
+    return final_base, orphan_count, has_duplicates
 
 
 async def _aggregate_audit_hits(
@@ -173,8 +274,32 @@ async def _aggregate_audit_hits(
     return orphan_count, bool(hit_totals["has_duplicates"])
 
 
-async def _resolve_audit_eligibility(connection, bindings: str, addresses: str, repin):
-    """Validate pool, transaction, heap size, and binding column eligibility for ctid-wave audit."""
+async def _has_aggregate_audit_uniqueness(
+    connection, bindings: str, base_sql: str, custom_relation: CompactAddressRelation | None
+) -> bool:
+    """Return True when base and optional custom enforce immediate unique location_key with matching collations."""
+    if not await has_unique_location_key_index(connection, base_sql):
+        return False
+    if custom_relation is None:
+        return True
+    custom_sql = qualified_relation(custom_relation)
+    if await _binding_table_audit_eligibility(connection, bindings, custom_sql) is None:
+        return False
+    return await has_unique_location_key_index(connection, custom_sql)
+
+
+@dataclass(frozen=True, slots=True)
+class _AuditRun:
+    pool_factory: object
+    office_sources: object
+    current_base: CompactAddressRelation
+    schema_name: str
+    use_aggregate: bool
+    repin: OfficeRepin
+
+
+async def _resolve_audit_eligibility(connection, bindings: str, addresses: str, repin) -> _AuditRun | None:
+    """Validate pool, transaction, heap size, binding collations, and aggregate-only uniqueness."""
     pool_factory = current_worker_pool_factory()
     if (
         pool_factory is None
@@ -196,18 +321,95 @@ async def _resolve_audit_eligibility(connection, bindings: str, addresses: str, 
     schema_name = await _binding_table_audit_eligibility(connection, bindings, base_sql)
     if schema_name is None:
         return None
-    return pool_factory, office_sources, current_base, schema_name
+    can_use_aggregate = await _has_aggregate_audit_uniqueness(connection, bindings, base_sql, office_sources.custom)
+    return _AuditRun(pool_factory, office_sources, current_base, schema_name, can_use_aggregate, repin)
+
+
+async def _execute_audit_waves(
+    connection, run: _AuditRun, audit_targets_table: str, audit_hits_table: str
+) -> tuple[object, list[dict]]:
+    if run.use_aggregate:
+        return await run_address_ctid_wave_rows(
+            connection,
+            run.current_base,
+            shard_sql_builder=lambda resolved_base, ctid_clause: _aggregate_shard_sql(
+                audit_targets_table, resolved_base, f"{ctid_clause} AND a.row_origin <> 'network_custom'"
+            ),
+            pool_factory=run.pool_factory,
+            config=_AUDIT_WAVE_CONFIG,
+        )
+    wave_outcome = await run_address_ctid_waves(
+        connection,
+        run.current_base,
+        shard_sql_builder=lambda resolved_base, ctid_clause: _hit_insert_sql(
+            audit_hits_table,
+            audit_targets_table,
+            resolved_base,
+            f"{ctid_clause} AND a.row_origin <> 'network_custom'",
+        ),
+        pool_factory=run.pool_factory,
+        config=_AUDIT_WAVE_CONFIG,
+    )
+    return wave_outcome, []
+
+
+async def _run_audit_waves_and_finalize(
+    connection, run: _AuditRun, audit_targets_table: str, audit_hits_table: str, target_groups: int
+) -> tuple[int, bool] | None:
+    """Execute binding audit waves via aggregate-only fast path or grouped hits fallback."""
+    wave_started = time.monotonic()
+    wave_outcome, shard_rows = await _execute_audit_waves(connection, run, audit_targets_table, audit_hits_table)
+    if not wave_outcome.used_parallel:
+        await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
+        return None
+    wave_metrics = wave_timing_metrics(wave_outcome)
+    wave_metrics["agg_only"] = 1 if run.use_aggregate else 0
+    log_substep_elapsed("binding_audit_waves", time.monotonic() - wave_started, metrics=wave_metrics)
+    agg_started = time.monotonic()
+    if run.use_aggregate:
+        final_base, orphan_count, has_duplicates = await _finalize_aggregate_audit(
+            connection,
+            audit_targets_table,
+            shard_rows,
+            wave_outcome.final_base,
+            run.office_sources.custom,
+            target_groups,
+        )
+        run.repin.office_sources = replace(run.office_sources, physical_base=final_base)
+    else:
+        run.repin.office_sources = replace(run.office_sources, physical_base=wave_outcome.final_base)
+        orphan_count, has_duplicates = await _aggregate_audit_hits(
+            connection, audit_hits_table, audit_targets_table, run.office_sources.custom, target_groups
+        )
+    log_substep_elapsed(
+        "binding_audit_aggregate",
+        time.monotonic() - agg_started,
+        metrics={"agg_only": 1 if run.use_aggregate else 0, "target_groups": target_groups},
+    )
+    return orphan_count, has_duplicates
 
 
 async def audit_bindings_parallel_ctid(connection, bindings: str, addresses: str, repin) -> tuple[int, bool] | None:
     """Audit binding orphans and 1:1 multiplicity via synchronized ctid waves, or return None."""
-    eligible = await _resolve_audit_eligibility(connection, bindings, addresses, repin)
-    if eligible is None:
+    audit_run = await _resolve_audit_eligibility(connection, bindings, addresses, repin)
+    if audit_run is None:
         return None
-    pool_factory, office_sources, current_base, schema_name = eligible
+    # Release address-table ACCESS SHARE before candidate-only target grouping, indexing, and VACUUM.
+    if not await commit_phase_delta(connection):
+        return None
+    await disable_coordinator_timeouts(connection)
 
+    targets_started = time.monotonic()
     audit_targets_table, audit_hits_table, target_groups = await _create_audit_scratch_tables(
-        connection, compact_identifier(schema_name), bindings
+        connection,
+        compact_identifier(audit_run.schema_name),
+        bindings,
+        should_create_hits=not audit_run.use_aggregate,
+    )
+    log_substep_elapsed(
+        "binding_audit_targets",
+        time.monotonic() - targets_started,
+        metrics={"agg_only": 1 if audit_run.use_aggregate else 0, "target_groups": target_groups},
     )
     if target_groups == 0:
         await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
@@ -217,29 +419,17 @@ async def audit_bindings_parallel_ctid(connection, bindings: str, addresses: str
         return None
 
     try:
-        await _vacuum_analyze_targets(pool_factory, audit_targets_table)
-        wave_outcome = await run_address_ctid_waves(
-            connection,
-            current_base,
-            shard_sql_builder=lambda resolved_base, ctid_clause: _hit_insert_sql(
-                audit_hits_table,
-                audit_targets_table,
-                resolved_base,
-                f"{ctid_clause} AND a.row_origin <> 'network_custom'",
-            ),
-            pool_factory=pool_factory,
-            config=_AUDIT_WAVE_CONFIG,
+        vacuum_started = time.monotonic()
+        await _vacuum_analyze_targets(audit_run.pool_factory, audit_targets_table)
+        log_substep_elapsed("binding_audit_vacuum", time.monotonic() - vacuum_started)
+        audit_outcome = await _run_audit_waves_and_finalize(
+            connection, audit_run, audit_targets_table, audit_hits_table, target_groups
         )
-        if not wave_outcome.used_parallel:
-            await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
+        if audit_outcome is None:
             return None
-        repin.office_sources = replace(office_sources, physical_base=wave_outcome.final_base)
-        orphan_count, has_duplicates = await _aggregate_audit_hits(
-            connection, audit_hits_table, audit_targets_table, office_sources.custom, target_groups
-        )
         await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
         await commit_phase(connection)
-        return orphan_count, has_duplicates
+        return audit_outcome
     except BaseException:
-        await drop_tables_via_pool(pool_factory, (audit_hits_table, audit_targets_table))
+        await drop_tables_via_pool(audit_run.pool_factory, (audit_hits_table, audit_targets_table))
         raise
