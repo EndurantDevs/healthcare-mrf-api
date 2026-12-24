@@ -137,6 +137,7 @@ ROSTER_ADAPTERS = (
     _RosterAdapter("three-rivers-preferred", "Three Rivers Preferred", "https://www.medpartnersonline.com"),
     _RosterAdapter("university-health-alliance", "University Health Alliance", "https://www.uhahealth.com"),
     _RosterAdapter("vision-care-direct", "Vision Care Direct", "https://visioncaredirect.com"),
+    _RosterAdapter("sharp-health-plan", "Sharp Health Plan", "https://www.sharphealthplan.com"),
     _RosterAdapter("wps-alliance", "WPS and The Alliance", "https://www.wpshealth.com"),
     _rate_file_adapter("healthlink", "HealthLink", "https://www.healthlink.com"),
     _rate_file_adapter("medcost", "MedCost", "https://www.medcost.com"),
