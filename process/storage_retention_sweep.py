@@ -67,16 +67,14 @@ async def _has_relation(connection: Any, qualified_name: str) -> bool:
     return await connection.fetchval("SELECT pg_catalog.to_regclass($1) IS NOT NULL", qualified_name) is True
 
 
+_ACTIVE_REQUEST_PREDICATE = "state='queued' OR (state='running' AND lease_expires_at>clock_timestamp())"
+
+
 async def _has_active_publication_request(connection: Any, control_ident: str) -> bool:
     table_ref = f"{control_ident}.registry_publication_request"
     if not await _has_relation(connection, table_ref):
         return False
-    return bool(
-        await connection.fetchval(
-            f"SELECT EXISTS(SELECT FROM {table_ref} "
-            "WHERE state='queued' OR (state='running' AND lease_expires_at>clock_timestamp()))"
-        )
-    )
+    return bool(await connection.fetchval(f"SELECT EXISTS(SELECT FROM {table_ref} WHERE {_ACTIVE_REQUEST_PREDICATE})"))
 
 
 async def _locked_table_names(connection: Any, schema_name: str, table_names: list[str]) -> frozenset[str]:
@@ -180,7 +178,44 @@ def _add_capture_edition_token(edition_id: Any, found_tokens: set[str]) -> None:
         return
 
 
-async def _collect_candidate_tokens(connection: Any, control_ident: str, found_tokens: set[str]) -> None:
+async def _request_address_tables(connection: Any, control_ident: str, data_schema: str) -> frozenset[str] | None:
+    """Name the retained address tables unfinished publication requests chose, or None when that is unknown.
+
+    An active request that names neither the live edition nor a noted retained one keeps every table.
+    """
+    from process.network_address_artifact import current_address_descriptor, noted_address_editions
+
+    request_table = f"{control_ident}.registry_publication_request"
+    if not await _has_relation(connection, request_table):
+        return frozenset()
+    request_entries = await connection.fetch(
+        "SELECT command_json->>'address_artifact_sha256' AS artifact_sha256,"
+        f"({_ACTIVE_REQUEST_PREDICATE}) AS is_active FROM {request_table} WHERE state IN ('queued','running')"
+    )
+    if not request_entries:
+        return frozenset()
+    retired = await noted_address_editions(connection, data_schema)
+    table_by_artifact = {descriptor["descriptor_sha256"]: name for name, descriptor in retired.items()}
+    live_artifact = None
+    if any(entry["is_active"] and entry["artifact_sha256"] not in table_by_artifact for entry in request_entries):
+        try:
+            live_artifact = (await current_address_descriptor(connection, data_schema))["descriptor_sha256"]
+        except (asyncpg.PostgresError, ValueError, RuntimeError) as error:
+            _logger.warning("Deferred retained address cleanup; the live edition is unreadable: %s", error)
+            return None
+    chosen_tables = set()
+    for entry in request_entries:
+        artifact = entry["artifact_sha256"]
+        if artifact in table_by_artifact:
+            chosen_tables.add(table_by_artifact[artifact])
+        elif entry["is_active"] and (artifact is None or artifact != live_artifact):
+            return None
+    return frozenset(chosen_tables)
+
+
+async def _collect_candidate_tokens(
+    connection: Any, control_ident: str, found_tokens: set[str], *, reads_build_tables: bool = True
+) -> None:
     candidate_table = f"{control_ident}.network_membership_candidate"
     if not await _has_relation(connection, candidate_table):
         return
@@ -192,7 +227,7 @@ async def _collect_candidate_tokens(connection: Any, control_ident: str, found_t
         _extract_tokens(candidate_entry["validation_text"], found_tokens)
         _extract_tokens(candidate_entry["recipes_text"], found_tokens)
         candidate_schema = candidate_entry["schema_name"]
-        if not isinstance(candidate_schema, str):
+        if not reads_build_tables or not isinstance(candidate_schema, str):
             continue
         for aux_table in ("network_source_inventory", "network_source_contribution"):
             aux_ref = storage_relation(candidate_schema, aux_table)
@@ -227,6 +262,10 @@ async def _collect_catalog_and_retention_tokens(connection: Any, control_ident: 
             _REFERENCE_TOKEN_REGEX.pattern,
         )
         found_tokens.update(entry["token"] for entry in token_entries if entry["token"])
+    await _collect_snapshot_retention_tokens(connection, found_tokens)
+
+
+async def _collect_snapshot_retention_tokens(connection: Any, found_tokens: set[str]) -> None:
     for retention_table in ("hp_snapshot_retention.relation", "hp_snapshot_retention.preparation_relation"):
         if not await _has_relation(connection, retention_table):
             continue
@@ -264,6 +303,15 @@ async def _collect_referenced_tokens(connection: Any, control_ident: str) -> fro
     found_tokens: set[str] = set()
     await _collect_candidate_tokens(connection, control_ident, found_tokens)
     await _collect_catalog_and_retention_tokens(connection, control_ident, found_tokens)
+    await _collect_registry_record_tokens(connection, control_ident, found_tokens)
+    return frozenset(found_tokens)
+
+
+async def _collect_address_tokens(connection: Any, control_ident: str) -> frozenset[str]:
+    """Collect every record that can name a retained address table, without reading a running build's tables."""
+    found_tokens: set[str] = set()
+    await _collect_candidate_tokens(connection, control_ident, found_tokens, reads_build_tables=False)
+    await _collect_snapshot_retention_tokens(connection, found_tokens)
     await _collect_registry_record_tokens(connection, control_ident, found_tokens)
     return frozenset(found_tokens)
 
@@ -503,11 +551,7 @@ async def _sweep_superseded_published_catalogs(
     return {"state": "retired", "schemas": dropped_schemas, "deferred": deferred_schemas}
 
 
-async def _sweep_retained_address_tables(
-    connection: Any, data_schema: str, control_ident: str, referenced_tokens: frozenset[str], *, should_execute: bool
-) -> dict[str, Any]:
-    if await _has_active_publication_request(connection, control_ident):
-        return {"state": "deferred", "reason": "publication_request_active", "tables": []}
+async def _retained_address_tables(connection: Any, data_schema: str) -> list[str]:
     table_entries = await connection.fetch(
         """SELECT c.relname FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -515,7 +559,18 @@ async def _sweep_retained_address_tables(
         data_schema,
         _RETAINED_ADDRESS_REGEX,
     )
-    candidate_tables = [entry["relname"] for entry in table_entries if entry["relname"] not in referenced_tokens]
+    return [entry["relname"] for entry in table_entries]
+
+
+async def _sweep_retained_address_tables(
+    connection: Any,
+    data_schema: str,
+    retained_tables: list[str],
+    referenced_tokens: frozenset[str],
+    *,
+    should_execute: bool,
+) -> dict[str, Any]:
+    candidate_tables = [table_name for table_name in retained_tables if table_name not in referenced_tokens]
     if not should_execute:
         return {"state": "listed", "tables": candidate_tables}
     locked_tables = await _locked_table_names(connection, data_schema, candidate_tables)
@@ -752,6 +807,18 @@ async def _sweep_orphan_catalog_schemas(
         await _release_advisory_locks(connection, locked_keys)
 
 
+def _deferred_reference_steps(reason: str) -> dict[str, Any]:
+    return {
+        step_name: {"state": "deferred", "reason": reason, key: []}
+        for step_name, key in (
+            ("orphaned_fhir_catalogs", "schemas"),
+            ("retained_address_tables", "tables"),
+            ("superseded_directory_editions", "schemas"),
+            ("orphaned_capture_schemas", "schemas"),
+        )
+    }
+
+
 async def _sweep_reference_steps(
     connection: Any,
     data_schema: str,
@@ -761,36 +828,42 @@ async def _sweep_reference_steps(
     *,
     should_execute: bool,
 ) -> dict[str, Any]:
-    """Run reference-dependent cleanup steps, deferring all fail-closed if publication is active or a schema is unreadable."""
+    """Run reference-dependent cleanup steps, deferring them fail-closed when a schema is unreadable.
+
+    While a publication is active only retained address tables that no unfinished request chose may go.
+    """
     try:
-        if await _has_active_publication_request(connection, control_ident):
-            return {
-                step_name: {"state": "deferred", "reason": "publication_request_active", key: []}
-                for step_name, key in (
-                    ("orphaned_fhir_catalogs", "schemas"),
-                    ("retained_address_tables", "tables"),
-                    ("superseded_directory_editions", "schemas"),
-                    ("orphaned_capture_schemas", "schemas"),
+        # Listed before the requests are read: a cutover after this point cannot add a table to the list.
+        retained_tables = await _retained_address_tables(connection, data_schema)
+        has_active_request = await _has_active_publication_request(connection, control_ident)
+        request_tables = await _request_address_tables(connection, control_ident, data_schema)
+        if has_active_request:
+            report_by_step = _deferred_reference_steps("publication_request_active")
+            if request_tables is not None:
+                # Read after the requests: one that finished meanwhile left its edition on its candidate.
+                address_tokens = await _collect_address_tokens(connection, control_ident)
+                report_by_step["retained_address_tables"] = await _sweep_retained_address_tables(
+                    connection,
+                    data_schema,
+                    retained_tables,
+                    address_tokens | request_tables,
+                    should_execute=should_execute,
                 )
-            }
+            return report_by_step
         referenced_tokens = await _collect_referenced_tokens(connection, control_ident)
     except asyncpg.InsufficientPrivilegeError as error:
         _logger.warning("Deferred reference-dependent retention sweeps due to unreadable schema: %s", error)
-        return {
-            step_name: {"state": "deferred", "reason": "reference_schema_unreadable", key: []}
-            for step_name, key in (
-                ("orphaned_fhir_catalogs", "schemas"),
-                ("retained_address_tables", "tables"),
-                ("superseded_directory_editions", "schemas"),
-                ("orphaned_capture_schemas", "schemas"),
-            )
-        }
+        return _deferred_reference_steps("reference_schema_unreadable")
     return {
         "orphaned_fhir_catalogs": await _sweep_orphan_catalog_schemas(
             connection, resolved_control, referenced_tokens, should_execute=should_execute
         ),
         "retained_address_tables": await _sweep_retained_address_tables(
-            connection, data_schema, control_ident, referenced_tokens, should_execute=should_execute
+            connection,
+            data_schema,
+            retained_tables,
+            referenced_tokens | (request_tables or frozenset()),
+            should_execute=should_execute,
         ),
         "superseded_directory_editions": await _sweep_directory_editions(
             connection, control_ident, referenced_tokens, stale_after, should_execute=should_execute

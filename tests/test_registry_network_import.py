@@ -148,9 +148,9 @@ async def test_imported_refresh_preserves_unavailable_predecessor_recipes(
     monkeypatch.setattr(recipe_store, "resolve_retained_registry_source_recipes", retained_recipes)
 
     @asynccontextmanager
-    async def address(pinned=None):
+    async def address(pinned=None, artifact_sha256=None):
         assert pinned is None
-        yield object(), object(), {"descriptor_sha256": envelope_by_field["command"]["address_artifact_sha256"]}
+        yield object(), object(), {"descriptor_sha256": artifact_sha256}
 
     resources = SimpleNamespace(address=address, settings=SimpleNamespace(control_schema="registry"))
     resolver = runtime._SourceResolver(resources)

@@ -842,8 +842,8 @@ async def test_source_pin_compares_complete_logical_inputs_and_releases_context(
             events.append("source_release")
 
     @asynccontextmanager
-    async def address(pinned=None):
-        assert pinned is None
+    async def address(pinned=None, artifact_sha256=None):
+        assert pinned is None and artifact_sha256 == request["command"]["address_artifact_sha256"]
         yield object(), "pin", descriptor_by_field
 
     resources = SimpleNamespace(
@@ -906,7 +906,11 @@ async def test_address_pin_reads_logical_publication_and_closes_snapshot(monkeyp
     authority_by_field = _address_authority_row()
     if failure == "malformed":
         authority_by_field["local_generation"] = True
-    driver = SimpleNamespace(fetchrow=AsyncMock(return_value=None if failure == "missing" else authority_by_field))
+    driver = SimpleNamespace(
+        execute=AsyncMock(),
+        fetchrow=AsyncMock(return_value=None if failure == "missing" else authority_by_field),
+        transaction=nullcontext,
+    )
     if isinstance(failure, type):
         driver.fetchrow.side_effect = failure("native read failed")
     monkeypatch.setattr(runtime, "_driver", AsyncMock(return_value=driver))
@@ -940,3 +944,8 @@ async def test_address_pin_reads_logical_publication_and_closes_snapshot(monkeyp
         capture.assert_not_awaited()
     assert events == ["begin", "transaction_closed", "session_closed"]
     assert 'FROM "mrf".entity_address_result_generation WHERE singleton IS TRUE' in driver.fetchrow.await_args.args[0]
+    # Both locks precede every read, so a cutover in progress finishes first and its result is seen.
+    assert [entry.args[0] for entry in driver.execute.await_args_list] == [
+        f'LOCK TABLE ONLY "mrf"."{table}" IN ACCESS SHARE MODE'
+        for table in ("entity_address_result_generation", "entity_address_unified")
+    ]

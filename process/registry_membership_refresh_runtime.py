@@ -357,19 +357,23 @@ class _Resources:
     readers: object = field(repr=False)
 
     @asynccontextmanager
-    async def address(self, pinned=None):
+    async def address(self, pinned=None, artifact_sha256=None):
         """Open a fresh independent RO snapshot only after the caller owns source fences.
 
-        pinned is the edition a finished build was prepared from; once unify rotated it,
-        the build publishes against that edition's retained heap instead of the live one.
+        pinned is the edition a finished build was prepared from, and artifact_sha256 the one its
+        command chose; once unify rotated it, the build reads and publishes against that edition's
+        retained heap instead of the live one.
         """
         async with self.address_sessions() as session, session.begin():
             await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             await session.execute(text("SET LOCAL idle_in_transaction_session_timeout = '0'"))
             driver = await _driver(session)
             schema = self.settings.address_profile.schema_name
+            await address.wait_for_address_cutover(driver, schema)
             authority, _legacy_key = await address._current_authority(driver, schema)
             generation = address._digest(authority)
+            if pinned is None and artifact_sha256 is not None:
+                pinned = await address.retired_address_descriptor(driver, schema, artifact_sha256)
             if pinned is not None and pinned["generation_id"] != generation:
                 await address.verify_network_address_artifact(driver, pinned)
                 yield driver, PinnedAddressSource(schema, "entity_address_unified", pinned["generation_id"]), pinned
@@ -611,7 +615,7 @@ class _SourceResolver:
                 + recipes
             )
         pinned = await pinned_command_address(connection, command, self.resources.settings.control_schema)
-        async with self.resources.address(pinned) as (_address_driver, pin, descriptor):
+        async with self.resources.address(pinned, command["address_artifact_sha256"]) as (_driver, pin, descriptor):
             if descriptor["descriptor_sha256"] != command["address_artifact_sha256"]:
                 raise _unavailable()
             yield self._composition(pin, recipes, source_manifest, self.source_runtime)
@@ -641,7 +645,7 @@ class _SourceResolver:
             ) as selected:
                 if _source_body(selected.accepted_sources) != command["accepted_sources"]:
                     raise _unavailable()
-                async with resources.address(pinned) as (_driver, pin, descriptor):
+                async with resources.address(pinned, command["address_artifact_sha256"]) as (_driver, pin, descriptor):
                     if descriptor["descriptor_sha256"] != command["address_artifact_sha256"]:
                         raise _unavailable()
                     yield self._composition(pin, selected.recipes, source_manifest)

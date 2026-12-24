@@ -516,7 +516,7 @@ async def _cut_over(fixture, monkeypatch):
         f'INSERT INTO "{schema}".entity_address_unified_next SELECT * FROM "{schema}".entity_address_unified'
     )
     await address.admin.execute(
-        f"UPDATE \"{schema}\".entity_address_unified_next SET location_key=location_key||'-next',city_name='New City'"
+        f"UPDATE \"{schema}\".entity_address_unified_next SET location_key='next-'||left(location_key,59),city_name='New City'"
     )
     async with address.publisher.transaction():
         await address.publisher.execute(

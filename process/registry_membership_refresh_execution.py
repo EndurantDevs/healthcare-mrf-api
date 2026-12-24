@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from process.network_address_artifact import wait_for_address_cutover
 from process.network_membership_candidate_lifecycle import _locked_candidate
 from process.network_membership_publication import _lock_publication_controls, publish_network_candidate
 from process.network_serving_read import resolve_network_serving_manifest
@@ -128,6 +129,19 @@ async def complete_queued_membership_refresh(
         raise
 
 
+async def _check_and_prepare_sources(connection, initial_request, runtime, schema, authorize):
+    """Refuse a stale request before the long source preparation starts."""
+    async with connection.transaction(isolation="repeatable_read", readonly=True):
+        await wait_for_address_cutover(connection, runtime.address_profile.schema_name)
+        envelope = validated_membership_refresh_request_record(initial_request)
+        await authorize(**envelope)
+        command = envelope["command"]
+        current = await _current_heads(connection, command, _namespace(schema))
+        await _require_address(connection, command, current, runtime.address_profile, schema)
+        await require_imported_catalog_inputs(connection, command, schema)
+    await runtime.prepare_sources(connection, initial_request)
+
+
 async def _complete_queued_membership_refresh(
     connection, request_record, *, runtime, writer_context, authorize, authorize_commit
 ):
@@ -138,15 +152,9 @@ async def _complete_queued_membership_refresh(
     identity, lease = request_record["request_id"], request_record["lease_id"]
     initial_request = await _request(connection, identity, lease, _namespace(schema))
     if runtime.prepare_sources is not None:
-        async with connection.transaction(isolation="repeatable_read", readonly=True):
-            envelope = validated_membership_refresh_request_record(initial_request)
-            await authorize(**envelope)
-            command = envelope["command"]
-            current = await _current_heads(connection, command, _namespace(schema))
-            await _require_address(connection, command, current, runtime.address_profile, schema)
-            await require_imported_catalog_inputs(connection, command, schema)
-        await runtime.prepare_sources(connection, initial_request)
+        await _check_and_prepare_sources(connection, initial_request, runtime, schema, authorize)
     async with connection.transaction(isolation="repeatable_read"):
+        await wait_for_address_cutover(connection, runtime.address_profile.schema_name)
         envelope, _authority, source_pin, address_sources = await _fresh_inputs(
             connection, initial_request, runtime, schema, authorize
         )

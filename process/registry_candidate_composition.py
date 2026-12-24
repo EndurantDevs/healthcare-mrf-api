@@ -669,8 +669,10 @@ async def _prepare_composition(
     writer_roles,
     control_schema,
 ):
-    """Keep existing raw callers' repeatable-read transaction boundary."""
-    async with connection.transaction(isolation="repeatable_read"):
+    """Own the build's transactions, so mapping can release the pinned address edition between steps."""
+    from process.network_phase_transactions import phased_transaction
+
+    async with phased_transaction(connection):
         return await _prepare_composition_snapshot(
             connection,
             request_id,
@@ -913,7 +915,8 @@ async def _pin_composition_address(inputs, address_sources):
     """Pin the address edition before staging reads it, then release its locks until mapping needs them.
 
     Typed mapping and the later origin check read this pinned edition, under its retained name
-    once unify rotates it, so the build never needs the live heap to stay unchanged.
+    once unify rotates it, so the build never needs the live heap to stay unchanged. Unify may
+    even have rotated it before this step, while the request's sources were being prepared.
     """
     from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
 
@@ -926,13 +929,9 @@ async def _pin_composition_address(inputs, address_sources):
         )
     ):
         return
-    from process.network_address_artifact import capture_network_address_artifact
-    from process.network_phase_transactions import commit_phase, pin_phase_address
+    from process.network_phase_transactions import pin_phase_source
 
-    pin_phase_address(
-        inputs.connection, await capture_network_address_artifact(inputs.connection, address_sources.base_source)
-    )
-    await commit_phase(inputs.connection)
+    await pin_phase_source(inputs.connection, address_sources.base_source)
 
 
 async def _prepare_inventory_artifact(

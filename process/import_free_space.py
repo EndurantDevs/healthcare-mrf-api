@@ -12,8 +12,9 @@ from typing import Any
 
 FREE_SPACE_PATH_SETTING = "HLTHPRT_IMPORT_FREE_SPACE_PATH"
 MIN_FREE_BYTES_SETTING = "HLTHPRT_IMPORT_MIN_FREE_BYTES"
-# The unified address rebuild needs several hundred gigabytes of stage tables and sort files.
-GUARDED_IMPORTERS = frozenset({"entity-address-unified"})
+# The unified address rebuild needs several hundred gigabytes of stage tables and sort files;
+# the search projection built after each publication needs a table of tens of gigabytes.
+GUARDED_IMPORTERS = frozenset({"entity-address-unified", "provider-geo-search"})
 POLL_SECONDS = 5.0
 
 logger = logging.getLogger(__name__)

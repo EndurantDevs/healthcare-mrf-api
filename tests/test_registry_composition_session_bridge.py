@@ -269,14 +269,25 @@ async def test_raw_caller_keeps_original_owned_preparation_and_completion(monkey
     events = []
     driver = SimpleNamespace(is_in_transaction=lambda: False, execute=AsyncMock())
 
-    @asynccontextmanager
-    async def transaction(**options_by_name):
-        assert options_by_name == {"isolation": "repeatable_read"}
-        events.append("begin")
-        yield
-        events.append("commit")
+    class Transaction:
+        """The asyncpg transaction calls that preparation (explicit) and completion (as a context) use."""
 
-    driver.transaction = transaction
+        def __init__(self, **options_by_name):
+            assert options_by_name == {"isolation": "repeatable_read"}
+
+        async def start(self):
+            events.append("begin")
+
+        async def commit(self):
+            events.append("commit")
+
+        async def __aenter__(self):
+            await self.start()
+
+        async def __aexit__(self, *_error):
+            await self.commit()
+
+    driver.transaction = Transaction
     copy_target = _copy_target()
     driver.fetchrow = AsyncMock(return_value=_candidate_record(copy_target, "sealed"))
     prepared = (

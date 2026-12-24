@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
@@ -22,6 +23,8 @@ from uuid import uuid4
 
 from process import entity_address_result_generation as result_generation
 from process.entity_address_retained_names import retained_address_name
+
+logger = logging.getLogger(__name__)
 
 entity_address_unified = importlib.import_module("process.entity_address_unified")
 
@@ -525,6 +528,17 @@ async def _require_protected_cutover(db_schema, swaps, context):
         raise RuntimeError("legacy address rotation cannot replace a protected snapshot")
 
 
+async def _note_retired_address(driver, db_schema, retained_name):
+    """Save the retired edition's description on its table; a missing note must never stop a cutover."""
+    from process.network_address_artifact import note_retired_address
+
+    try:
+        async with driver.transaction():
+            await note_retired_address(driver, db_schema, retained_name)
+    except Exception:
+        logger.warning("Could not note the address edition retired as %s", retained_name, exc_info=True)
+
+
 async def _swap_sealed_stage_table(db_schema, live_cls, stage_cls, *, serving_generation=...):
     """Rotate immutable named tables without overwriting a retained generation."""
     from process import entity_address_publication_permissions as permissions
@@ -565,6 +579,8 @@ async def _swap_sealed_stage_table(db_schema, live_cls, stage_cls, *, serving_ge
         for _index_handle, index_name in index_entries:
             await db.status(f'ALTER INDEX "{db_schema}"."{index_name}" RENAME TO "address_retained_idx_{uuid4().hex}"')
         await db.status(f'ALTER TABLE "{db_schema}"."{table}" RENAME TO "{name}"')
+        if serving_generation is not None and table == entity_address_unified.EntityAddressUnified.__main_table__:
+            await _note_retired_address(driver, db_schema, name)
         retained_by_field = {"schema_name": db_schema, "relation_name": name}
     await db.status(f'ALTER TABLE "{db_schema}"."{stage}" RENAME TO "{table}"')
     index_names = [("primary", f"{table}_idx_primary")]

@@ -266,7 +266,6 @@ def _logical_retained_name(table_name, authority):
 
 async def capture_network_address_artifact(connection, address_source, *, runtime_roles=()):
     """Read the configured current edition while its logical transaction remains pinned."""
-    from process import entity_address_snapshot_alias as alias
     from process import network_bootstrap_address_artifact as bootstrap
 
     _require(type(address_source) is PinnedAddressSource and address_source.table_name == _TABLE, "source_invalid")
@@ -292,23 +291,112 @@ async def capture_network_address_artifact(connection, address_source, *, runtim
     _require(
         address_source.generation_id in {_digest(authority), _digest(legacy_by_field)}, "source_generation_changed"
     )
-    retained_name = _logical_retained_name(address_source.table_name, authority)
-    _, _, alias_generation = await alias._alias_state(_CatalogSession(connection), address_source.schema_name)
+    # A pin made with the historical key keeps the saved document that key digests.
+    legacy_authority = None if address_source.generation_id == _digest(authority) else legacy_by_field
+    return await _edition_descriptor(connection, address_source.schema_name, authority, legacy_authority)
+
+
+async def _edition_descriptor(connection, schema_name, authority, legacy_authority=None):
+    """Describe one published edition by its authority document and the current alias generation."""
+    from process import entity_address_snapshot_alias as alias
+
+    _, _, alias_generation = await alias._alias_state(_CatalogSession(connection), schema_name)
     document_by_field = {
         "contract": CONTRACT,
         "revision": 2,
-        "namespace": {"name": address_source.schema_name},
-        "table": asdict(CompactAddressRelation(address_source.schema_name, address_source.table_name)),
-        "retained_table": asdict(CompactAddressRelation(address_source.schema_name, retained_name)),
+        "namespace": {"name": schema_name},
+        "table": asdict(CompactAddressRelation(schema_name, _TABLE)),
+        "retained_table": asdict(CompactAddressRelation(schema_name, _logical_retained_name(_TABLE, authority))),
         "authority": authority,
-        "generation_id": address_source.generation_id,
+        "generation_id": _digest(authority if legacy_authority is None else legacy_authority),
         "alias_generation": alias_generation,
     }
-    if address_source.generation_id != _digest(authority):
-        # A pin made with the historical key keeps the saved document that key digests.
-        document_by_field["legacy_authority"] = legacy_by_field
+    if legacy_authority is not None:
+        document_by_field["legacy_authority"] = legacy_authority
     document_by_field["descriptor_sha256"] = _digest(document_by_field)
     return _descriptor(document_by_field)
+
+
+async def current_address_descriptor(connection, schema_name):
+    """Describe the published edition without locking its heap; callers only compare or save it."""
+    authority, _legacy_by_field = await _current_authority_documents(connection, schema_name)
+    return await _edition_descriptor(connection, schema_name, authority)
+
+
+async def note_retired_address(connection, schema_name, retained_name):
+    """Keep a retired edition's description on its table, before the new authority replaces it.
+
+    A publication request stores only the digest of the edition it chose. This note lets a build
+    that starts after the cutover find that edition again, and tells cleanup which build needs it.
+    """
+    descriptor = await current_address_descriptor(connection, schema_name)
+    _require(descriptor["retained_table"]["table_name"] == retained_name, "retained_table_unavailable")
+    await connection.execute(
+        await connection.fetchval(
+            "SELECT format('COMMENT ON TABLE %I.%I IS %L',$1::text,$2::text,$3::text)",
+            schema_name,
+            retained_name,
+            _json(descriptor),
+        )
+    )
+
+
+async def noted_address_editions(connection, schema_name):
+    """Return the saved description of every retired edition that still exists, by table name."""
+    notes = await connection.fetch(
+        "SELECT c.relname,obj_description(c.oid,'pg_class') AS note FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+        "WHERE n.nspname=$1 AND c.relkind='r' AND starts_with(c.relname::text,$2)",
+        schema_name,
+        _TABLE + "_retained_",
+    )
+    descriptor_by_table = {}
+    for entry in notes:
+        try:
+            descriptor = _descriptor(json.loads(entry["note"] or "null"))
+        except ValueError:
+            continue
+        if descriptor["contract"] == CONTRACT and descriptor["retained_table"] == asdict(
+            CompactAddressRelation(schema_name, entry["relname"])
+        ):
+            descriptor_by_table[entry["relname"]] = descriptor
+    return descriptor_by_table
+
+
+async def retired_address_descriptor(connection, schema_name, artifact_sha256):
+    """Find the retired edition a request chose, or None while it is live, unnoted or already dropped."""
+    for descriptor in (await noted_address_editions(connection, schema_name)).values():
+        if descriptor["descriptor_sha256"] == artifact_sha256:
+            return descriptor
+    return None
+
+
+async def wait_for_address_cutover(connection, schema_name):
+    """Wait out a cutover in progress and prevent the next one until this transaction ends.
+
+    As a transaction's first statement it precedes the snapshot, so later reads see that cutover's result.
+    """
+    from process.network_phase_transactions import retry_lock_timeouts
+
+    async def lock():
+        """Take both table locks, or neither."""
+        # Neither the savepoint nor LOCK TABLE takes the snapshot, so a refused lock can be retried.
+        async with connection.transaction():
+            for table in (_AUTHORITY, _TABLE):
+                await connection.execute(
+                    f"LOCK TABLE ONLY {_identifier(schema_name)}.{_identifier(table)} IN ACCESS SHARE MODE"
+                )
+
+    await retry_lock_timeouts(lock)
+
+
+async def resolve_network_address_artifact(connection, address_source):
+    """Capture the source's edition while it is live, or read the note left when a cutover retired it."""
+    for descriptor in (await noted_address_editions(connection, address_source.schema_name)).values():
+        if descriptor["generation_id"] == address_source.generation_id:
+            await verify_network_address_artifact(connection, descriptor)
+            return descriptor
+    return await capture_network_address_artifact(connection, address_source)
 
 
 async def verify_network_address_artifact(connection, descriptor, *, runtime_roles=(), api_read=False):

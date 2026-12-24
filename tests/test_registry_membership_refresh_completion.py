@@ -250,7 +250,11 @@ async def test_queue_address_uses_current_logical_reader_and_preserves_refusals(
     }
     if failure == "malformed":
         authority_by_field["origin_generation"] = True
-    connection = SimpleNamespace(fetchrow=AsyncMock(return_value=None if failure == "missing" else authority_by_field))
+    connection = SimpleNamespace(
+        fetchrow=AsyncMock(return_value=None if failure == "missing" else authority_by_field),
+        fetchval=AsyncMock(return_value=None),
+        fetch=AsyncMock(return_value=[]),
+    )
     if isinstance(failure, type):
         connection.fetchrow.side_effect = failure("native read failed")
     capture = AsyncMock(

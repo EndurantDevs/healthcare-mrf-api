@@ -1236,3 +1236,19 @@ def test_probed_fallback_cursor_and_bounded_name_counts():
     assert "matched_npis AS MATERIALIZED (" in fb_count_sql and "LIMIT 2001" in fb_count_sql
     net_count_sql = build_native_nearby_count_sql(net_nearby)
     assert "matched_npis AS MATERIALIZED (" in net_count_sql and "LIMIT 5001" in net_count_sql
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+async def test_refresh_after_publication_does_not_start_on_a_nearly_full_disk(monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    import db.connection
+    from process import import_free_space
+
+    monkeypatch.setenv(import_free_space.FREE_SPACE_PATH_SETTING, "/synthetic/import-disk")
+    monkeypatch.setenv(import_free_space.MIN_FREE_BYTES_SETTING, "100")
+    monkeypatch.setattr(import_free_space.shutil, "disk_usage", lambda _path: SimpleNamespace(free=99))
+    monkeypatch.setattr(db.connection, "db", SimpleNamespace(acquire_driver=pytest.fail))
+    await provider_geo_search.refresh_after_publication("address")
+    assert "below the 100-byte floor" in caplog.text and "reads use addresses" in caplog.text
