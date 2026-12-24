@@ -12,6 +12,7 @@ The files are public, need no account, and change monthly.
 | | HealthLink PPO | the `healthlink-ppo-hl` file that most plans in the index share |
 | | HealthLink Open Access III | both files above |
 | `medcost-roster-directory` | MedCost PPO | `MedCost_Preferred_ffs_in-network` |
+| `health-new-england-roster-directory` | Nine Health New England commercial networks | `MA`, `HS` and `CONNECTORCARE` files ending in `_HEALTH-NEW-ENGLAND.json.gz` |
 | `sentara-commercial-roster-directory` | Sentara Vantage (HMO, POS) | `Sentara-Health-Plans_HMO_in-network-rates` |
 | | Sentara Plus (PPO) | `Sentara-Health-Plans_OHIC_in-network-rates` |
 | `hmsa-roster-directory` | HMSA HMO | `in-network-file-hmo` |
@@ -46,6 +47,16 @@ month's file name.
   employers, and rate files of other networks that some plans add. Do not
   import them as HealthLink networks. Open Access III plans cite an HMO file and
   a PPO file together, so this network is the union of both.
+- **Health New England.** Use the three `inNetworkRates` files from one
+  effective [publisher release](https://mrf.healthsparq.com/hne-egress.nophi.kyruushsq.com/prd/mrf/HNE_I/HNE/latest_metadata.json).
+  An index can announce next month's files early. Skip future dates and
+  check the directory path because allowed-amount files share these filenames.
+  Each file spans multiple networks. For each exact `network_name` on a
+  provider reference, combine NPIs across all three files only when a positive
+  unexpired rate references the group. The annotated Baystate HMO description
+  duplicates a label on the same references and creates no separate network.
+  Keep the [extended PPO networks](https://healthnewengland.org/provider-search)
+  separate. The rate files do not establish which offices accept each plan.
 - **Sentara.** Pass `--exclude-network-name "Not Available"`. The publisher puts
   this label on rate schedules that belong to no named network, and their
   providers are mostly outside its service area. The Vantage, HMO and POS plans

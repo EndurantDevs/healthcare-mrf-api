@@ -142,6 +142,7 @@ ROSTER_ADAPTERS = (
     _rate_file_adapter("curative", "Curative Health Plan", "https://curative.com"),
     _rate_file_adapter("healthlink", "HealthLink", "https://www.healthlink.com"),
     _rate_file_adapter("medcost", "MedCost", "https://www.medcost.com"),
+    _rate_file_adapter("health-new-england", "Health New England", "https://healthnewengland.org"),
     _rate_file_adapter("sentara-commercial", "Sentara Health Plans", "https://www.sentarahealthplans.com"),
     _rate_file_adapter("hmsa", "Hawaii Medical Service Association", "https://hmsa.com"),
     _rate_file_adapter("magnacare", "MagnaCare", "https://www.magnacare.com"),
