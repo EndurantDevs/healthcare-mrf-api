@@ -3,10 +3,12 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
+import asyncpg
 import pytest
 
 from process import network_fhir_typed_mapping as mapping
@@ -570,6 +572,198 @@ async def test_single_partition_scan_skips_requested_pk_and_restores_after_trunc
                     assert await _has_pk() is False
                     raise RuntimeError("lookup_abort")
         assert await _has_pk() is True
+
+
+async def _is_schema_removed(connection, schema_name: str) -> bool:
+    return await connection.fetchval("SELECT pg_catalog.to_regnamespace($1::text) IS NULL", schema_name) is True
+
+
+async def test_parallel_lookup_schema_materializes_unlogged_and_cleans_up(serving_schema, monkeypatch):
+    connection, _, _ = serving_schema
+    async with connection.transaction():
+        address, mappings = await _fixture(connection)
+        office_names = [selected.table_names["offices"] for selected in mappings]
+        original_schema_cm = lookup._parallel_lookup_schema
+        captured_schemas: list[str] = []
+
+        @asynccontextmanager
+        async def _capture_schema(conn):
+            async with original_schema_cm(conn) as schema_name:
+                if schema_name is not None:
+                    captured_schemas.append(schema_name)
+                yield schema_name
+
+        monkeypatch.setattr(lookup, "_parallel_lookup_schema", _capture_schema)
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_THRESHOLD", 1)
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 100)
+        async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True) as single_res:
+            single_rows = await connection.fetch(
+                f"SELECT provider_id,address_key,location_key,canonical_identity FROM {single_res.relation} "
+                "ORDER BY provider_id,address_key"
+            )
+        assert captured_schemas and await _is_schema_removed(connection, captured_schemas[-1])
+
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 1)
+        async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True) as multi_res:
+            multi_rows = await connection.fetch(
+                f"SELECT provider_id,address_key,location_key,canonical_identity FROM {multi_res.relation} "
+                "ORDER BY provider_id,address_key"
+            )
+        assert [tuple(entry) for entry in single_rows] == [tuple(entry) for entry in multi_rows]
+        assert await _is_schema_removed(connection, captured_schemas[-1])
+
+        # Simulate failure inside _materialize_parallel_requested and verify pg_temp.office_keys is preserved.
+        requested = "pg_temp." + lookup.office_lookup_names(office_names[0])["office_keys"]
+
+        async def _fail_materialize(*_args, **_kwargs):
+            raise RuntimeError("materialize_boom")
+
+        monkeypatch.setattr(lookup, "_materialize_parallel_requested", _fail_materialize)
+        with pytest.raises(RuntimeError, match="materialize_boom"):
+            async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True):
+                raise AssertionError("expected materialize failure")
+        assert await connection.fetchval("SELECT to_regclass($1::text) IS NOT NULL", requested) is True
+        assert await _is_schema_removed(connection, captured_schemas[-1])
+
+
+async def test_parallel_lookup_schema_cleans_up_after_phased_commit_failure(serving_schema, monkeypatch):
+    from process import network_phase_transactions as phases
+
+    connection, _, _ = serving_schema
+    observed_schema_list: list[str] = []
+    original_materialize = lookup._materialize_parallel_requested
+
+    async def _commit_then_fail(conn, parallel_schema, requested, bounds, *, row_count=None):
+        observed_schema_list.append(parallel_schema)
+        await original_materialize(conn, parallel_schema, requested, bounds, row_count=row_count)
+        await phases.commit_phase(conn)
+        await conn.execute("SELECT 1 / 0")
+
+    monkeypatch.setattr(lookup, "_materialize_parallel_requested", _commit_then_fail)
+    with pytest.raises(asyncpg.DivisionByZeroError):
+        async with phases.phased_transaction(connection, isolation="repeatable_read"):
+            async with lookup._parallel_lookup_schema(connection) as parallel_schema:
+                assert parallel_schema is not None
+                await connection.execute("CREATE TEMP TABLE _ph_req(provider_id text, address_key uuid)")
+                await lookup._materialize_parallel_requested(connection, parallel_schema, "pg_temp._ph_req", None)
+    assert observed_schema_list and await _is_schema_removed(connection, observed_schema_list[0])
+
+
+async def test_parallel_lookup_schema_cleans_up_resurrected_schema_on_later_rollback(serving_schema):
+    from process import network_phase_transactions as phases
+
+    connection, _, _ = serving_schema
+    observed_schema_list: list[str] = []
+    with pytest.raises(asyncpg.DivisionByZeroError):
+        async with phases.phased_transaction(connection, isolation="repeatable_read"):
+            async with lookup._parallel_lookup_schema(connection) as parallel_schema:
+                assert parallel_schema is not None
+                observed_schema_list.append(parallel_schema)
+                # Commit CREATE SCHEMA before normal exit so the subsequent rollback undoes DROP SCHEMA.
+                await phases.commit_phase(connection)
+            await connection.execute("SELECT 1 / 0")
+    assert observed_schema_list and await _is_schema_removed(connection, observed_schema_list[0])
+
+
+async def test_parallel_lookup_schema_falls_back_without_db_create(serving_schema, monkeypatch):
+    from uuid import uuid4
+
+    connection, _, _ = serving_schema
+    async with connection.transaction():
+        address, mappings = await _fixture(connection)
+        office_names = [selected.table_names["offices"] for selected in mappings]
+        restricted_role = f"no_create_{uuid4().hex}"
+        async with connection.transaction():
+            await connection.execute(f"CREATE ROLE {restricted_role} NOLOGIN")
+            try:
+                await connection.execute(f"SET LOCAL ROLE {restricted_role}")
+                assert (
+                    await connection.fetchval(
+                        "SELECT pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'CREATE')"
+                    )
+                    is False
+                )
+                async with lookup._parallel_lookup_schema(connection) as yielded_schema:
+                    assert yielded_schema is None
+            finally:
+                await connection.execute("RESET ROLE")
+                await connection.execute(f"DROP ROLE IF EXISTS {restricted_role}")
+        assert (
+            await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)", restricted_role
+            )
+            is False
+        )
+
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_THRESHOLD", 1)
+        monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 100)
+
+        @asynccontextmanager
+        async def _no_parallel_schema(_conn):
+            yield None
+
+        monkeypatch.setattr(lookup, "_parallel_lookup_schema", _no_parallel_schema)
+        async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True) as verified:
+            matched_rows = await connection.fetch(f"SELECT provider_id FROM {verified.relation}")
+        assert len(matched_rows) == 2
+
+
+def _has_parallel_hash_join(plan_node: dict) -> bool:
+    if plan_node.get("Node Type") == "Hash Join" and plan_node.get("Parallel Aware") is True:
+        return True
+    return any(_has_parallel_hash_join(child) for child in plan_node.get("Plans", ()))
+
+
+async def test_parallel_lookup_schema_allows_parallel_hash_join(serving_schema):
+    connection, _, _ = serving_schema
+    async with connection.transaction():
+        await connection.execute("CREATE TEMP TABLE _phj_req(provider_id text NOT NULL, address_key uuid NOT NULL)")
+        await connection.execute(
+            "INSERT INTO pg_temp._phj_req SELECT $1, $2 FROM generate_series(1, 5000)", _PROVIDER, UUID(int=1)
+        )
+        await connection.execute("ANALYZE pg_temp._phj_req")
+        async with lookup._parallel_lookup_schema(connection) as parallel_schema:
+            assert parallel_schema is not None
+            parallel_rel = await lookup._materialize_parallel_requested(
+                connection, parallel_schema, "pg_temp._phj_req", None, row_count=5000
+            )
+            persistence = await connection.fetchval(
+                "SELECT relpersistence::text FROM pg_catalog.pg_class WHERE oid = $1::regclass", parallel_rel
+            )
+            assert persistence == "u"
+            await connection.execute(
+                f"CREATE UNLOGGED TABLE {parallel_schema}.addr AS "
+                "SELECT '1234567893'::text AS entity_id, 1234567893::bigint AS npi, "
+                f"'{UUID(int=1)}'::uuid AS address_key FROM generate_series(1, 10000)"
+            )
+            await connection.execute(f"ANALYZE {parallel_schema}.addr")
+            explain_settings = (
+                ("enable_nestloop", "off"),
+                ("enable_mergejoin", "off"),
+                ("hash_mem_multiplier", "4.0"),
+                ("parallel_setup_cost", "0"),
+                ("parallel_tuple_cost", "0"),
+                ("min_parallel_table_scan_size", "0"),
+            )
+            async with lookup.optional_build_settings_scope(connection, extra_settings=explain_settings):
+                unlogged_plan = json.loads(
+                    await connection.fetchval(
+                        "EXPLAIN (FORMAT JSON) "
+                        f"SELECT a.entity_id FROM {parallel_schema}.addr a JOIN {parallel_rel} req "
+                        "ON a.address_key = req.address_key AND a.npi = btrim(req.provider_id)::bigint "
+                        "AND a.entity_id = req.provider_id"
+                    )
+                )
+                temp_plan = json.loads(
+                    await connection.fetchval(
+                        "EXPLAIN (FORMAT JSON) "
+                        f"SELECT a.entity_id FROM {parallel_schema}.addr a JOIN pg_temp._phj_req req "
+                        "ON a.address_key = req.address_key AND a.npi = btrim(req.provider_id)::bigint "
+                        "AND a.entity_id = req.provider_id"
+                    )
+                )
+            assert _has_parallel_hash_join(unlogged_plan[0]["Plan"]) is True
+            assert _has_parallel_hash_join(temp_plan[0]["Plan"]) is False
 
 
 async def test_requested_keys_build_primary_key_false_defers_until_explicit_ensure(serving_schema):
