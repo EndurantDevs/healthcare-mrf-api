@@ -11,6 +11,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from process import sharp_health_plan_roster
 from process.alliance_directory_roster import iter_alliance_roster
 from process.provider_roster_directory_integration import (
     MANIFEST_NAME,
@@ -139,8 +140,7 @@ def _tic_rows(members, identities_path, networks):
     return iter_tic_roster(npis_by_network, identities)
 
 
-def prepare_roster_from_args(argv=None):
-    """Prepare one complete, explicitly scoped and repeatable import artifact."""
+def _parse_roster_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot-date", required=True, help="publisher snapshot date in YYYY-MM-DD format")
     parser.add_argument("--output", type=Path, required=True, help="new output directory")
@@ -151,6 +151,9 @@ def prepare_roster_from_args(argv=None):
     sentara.add_argument(
         "--review", type=Path, help="private reviewed identity and exclusion evidence for this release"
     )
+    sharp = kinds.add_parser("sharp-health-plan")
+    sharp.add_argument("directory", type=Path, help="directory of four raw-order commercial directory text extracts")
+    sharp.add_argument("--review", type=Path, required=True, help="reviewed file totals, hashes, and NPI identities")
     alliance = kinds.add_parser("alliance")
     alliance.add_argument("demographics", type=Path)
     alliance.add_argument("approvals", type=Path)
@@ -170,28 +173,35 @@ def prepare_roster_from_args(argv=None):
         named.add_argument("--source-id", choices=[adapter.SOURCE_ID for adapter in ROSTER_ADAPTERS], required=True)
     for scoped in (alliance, csv_parser, tic):
         scoped.add_argument("--network", nargs=2, action="append", metavar=("ID", "NAME"), required=True)
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def _roster_inputs(args, stack):
+    if args.kind == "sentara-medicare":
+        networks = _named_networks([(plan_id, name) for _, plan_id, name in args.plan])
+        memberships = _sentara_rows(args.plan, args.plan_year, args.review, args.output.parent)
+        return "sentara-roster-directory", networks, memberships
+    if args.kind == "sharp-health-plan":
+        memberships = sharp_health_plan_roster.iter_sharp_roster(args.directory, args.review, args.snapshot_date)
+        return sharp_health_plan_roster.SOURCE_ID, sharp_health_plan_roster.NETWORK_NAMES, memberships
+
+    networks = _named_networks(args.network)
+    if args.kind == "alliance":
+        demographics = stack.enter_context(args.demographics.open(newline="", encoding="cp1252"))
+        approvals = stack.enter_context(args.approvals.open(newline="", encoding="utf-8"))
+        memberships = iter_alliance_roster(demographics, approvals, as_of=date.fromisoformat(args.snapshot_date))
+        return "wps-alliance-roster-directory", networks, memberships
+    if args.kind == "tic-in-network":
+        return args.source_id, networks, _tic_rows(args.members, args.identities, networks)
+    roster = stack.enter_context(args.roster.open(newline="", encoding="utf-8"))
+    return args.source_id, networks, iter_roster_csv(roster)
+
+
+def prepare_roster_from_args(argv=None):
+    """Prepare one complete, explicitly scoped and repeatable import artifact."""
+    args = _parse_roster_args(argv)
     with ExitStack() as stack:
-        if args.kind == "sentara-medicare":
-            source_id = "sentara-roster-directory"
-            networks = _named_networks([(plan_id, name) for _, plan_id, name in args.plan])
-            memberships = _sentara_rows(args.plan, args.plan_year, args.review, args.output.parent)
-        else:
-            networks = _named_networks(args.network)
-            if args.kind == "alliance":
-                source_id = "wps-alliance-roster-directory"
-                demographics = stack.enter_context(args.demographics.open(newline="", encoding="cp1252"))
-                approvals = stack.enter_context(args.approvals.open(newline="", encoding="utf-8"))
-                memberships = iter_alliance_roster(
-                    demographics, approvals, as_of=date.fromisoformat(args.snapshot_date)
-                )
-            elif args.kind == "tic-in-network":
-                source_id = args.source_id
-                memberships = _tic_rows(args.members, args.identities, networks)
-            else:
-                source_id = args.source_id
-                roster = stack.enter_context(args.roster.open(newline="", encoding="utf-8"))
-                memberships = iter_roster_csv(roster)
+        source_id, networks, memberships = _roster_inputs(args, stack)
         manifest = prepare_roster_artifact(
             memberships, source_id=source_id, networks=networks, snapshot_date=args.snapshot_date, output=args.output
         )
