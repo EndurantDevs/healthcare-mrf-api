@@ -466,3 +466,501 @@ async def test_lazy_worker_pool_factory_enforces_sql_limits_verifier_and_bounds(
     assert captured_options_by_name["init"] is verifier
     assert captured_options_by_name["setup"] is verifier
     assert close_events == ["closed"]
+
+
+_INVERTED_LOO_EDGE_ROWS: tuple[tuple, ...] = (
+    # Opposing priority winner: fallback B gives lower score than direct A on net 10, direct A must win.
+    (
+        "lk_prio_oppose",
+        [10, 20, 10, 99],
+        95,
+        "rooftop",
+        101,
+        None,
+        "primary",
+        21,
+        2.0,
+        "bk1",
+        2,
+        '{"PARENT_A": 0.1, "PARENT_B": 1.6, "_raw_logit": 2.2, "_anchored": 1}',
+    ),
+    # Opposing cardinality winner: direct A (card 2) gives higher score than direct B (card 3) on net 20, A must win.
+    (
+        "lk_card_oppose",
+        [20, 30],
+        95,
+        "rooftop",
+        102,
+        None,
+        "primary",
+        21,
+        2.0,
+        "bk2",
+        2,
+        '{"PARENT_A": 0.1, "PARENT_B": 1.6}',
+    ),
+    # Equal priority & equal cardinality tie-break by lowest loo_score (A card 2 vs C card 2 on net 10).
+    (
+        "lk_score_tie",
+        [10],
+        95,
+        "rooftop",
+        103,
+        None,
+        "primary",
+        21,
+        2.0,
+        "bk3",
+        2,
+        '{"PARENT_A": 0.1, "PARENT_C": 1.5}',
+    ),
+    # Finite complete_debit credit distinguishable from 1.50 penalty, plus NULL confidence_score asymmetry.
+    (
+        "lk_complete_debit",
+        [10, 99],
+        None,
+        "rooftop",
+        104,
+        None,
+        "primary",
+        0,
+        1.5,
+        "bk4",
+        1,
+        '{"PARENT_A": 0.4, "_complete_debit": 1}',
+    ),
+    # JSON null value on a matched parent key yields [100, 0] (PostgreSQL LEAST(15.0, NULL) = 15.0 -> 100).
+    (
+        "lk_null_credit",
+        [10, 99],
+        None,
+        "rooftop",
+        105,
+        None,
+        "primary",
+        0,
+        1.0,
+        "bk5",
+        1,
+        '{"PARENT_A": null}',
+    ),
+    # Credited fallback parent beats uncredited direct parent on net 10.
+    ("lk_fallback_only", [10], 95, "rooftop", 118, None, "primary", 21, 2.0, "bk18", 2, '{"PARENT_B": 1.6}'),
+    # Inline-vs-credit precedence: non-NULL inline logits must suppress legacy credit fallback even for {} or _-only.
+    ("lk_inline_over_credit", [10], 90, "rooftop", 1001, None, "primary", 21, 2.1, "bk_leg1", 2, '{"PARENT_A": 0.7}'),
+    ("lk_inline_empty_over_credit", [10], 90, "rooftop", 1001, None, "primary", 21, 2.1, "bk_leg1", 2, "{}"),
+    (
+        "lk_inline_meta_over_credit",
+        [10, 20],
+        90,
+        "rooftop",
+        None,
+        1002,
+        "primary",
+        21,
+        2.2,
+        "bk_leg2",
+        2,
+        '{"_anchored": 0}',
+    ),
+    # Uncapped rooftop suite_pivotal_parent (44 vs 69) and city_zip cap.
+    (
+        "lk_pivotal_rooftop",
+        [10, 30],
+        90,
+        "rooftop",
+        106,
+        None,
+        "primary",
+        0,
+        2.5,
+        "bk6",
+        1,
+        '{"PARENT_A": 0.2, "_suite_pivotal_parent": "PARENT_A"}',
+    ),
+    (
+        "lk_pivotal_city_zip",
+        [10, 30],
+        90,
+        "city_zip",
+        107,
+        None,
+        "primary",
+        0,
+        2.5,
+        "bk7",
+        1,
+        '{"PARENT_A": 0.2, "_suite_pivotal_parent": "PARENT_A"}',
+    ),
+    ("lk_unknown", [10], 70, "unknown", 108, None, "primary", 0, 2.5, "bk8", 2, '{"PARENT_A": 0.2}'),
+    # Ignored invalid JSON metadata when credited parent does not overlap row networks, and unmapped non-objects.
+    (
+        "lk_unrelated_bad_meta",
+        [10],
+        85,
+        "rooftop",
+        109,
+        None,
+        "primary",
+        21,
+        2.0,
+        "bk9",
+        2,
+        '{"PARENT_D": 0.5, "_raw_logit": "bad"}',
+    ),
+    ("lk_unmapped_arr", [99], 80, "rooftop", 110, None, "primary", 21, 2.0, "bk10", 2, "[]"),
+    ("lk_unmapped_jnull", [99], 80, "rooftop", 111, None, "primary", 21, 2.0, "bk11", 2, "null"),
+    ("lk_empty_obj", [10], 80, "rooftop", 112, None, "primary", 21, 2.0, "bk12", 2, "{}"),
+    ("lk_anchored0", [10], 80, "rooftop", 113, None, "primary", 21, 2.0, "bk13", 2, '{"_anchored": 0}'),
+    ("lk_empty_arr", [], 80, "rooftop", 114, None, "primary", 21, 2.0, "bk14", 2, '{"PARENT_A": 0.5}'),
+    ("lk_null_arr", None, 80, "rooftop", 115, None, "primary", 21, 2.0, "bk15", 2, '{"PARENT_A": 0.5}'),
+    ("lk_null_gl", [10], 80, "rooftop", 116, None, "primary", 21, None, "bk16", 2, '{"PARENT_A": 0.5}'),
+    ("lk_null_bk", [10], 80, "rooftop", 117, None, "primary", 21, 2.0, None, 2, '{"PARENT_A": 0.5}'),
+)
+
+_INVERTED_LOO_LEGACY_ROWS: tuple[tuple, ...] = (
+    ("lk_leg_basic", [10, 99], 82, "rooftop", 1001, None, "primary", 0, 2.1, "bk_leg1", 1, None),
+    ("lk_leg_inferred_multi", [10, 20, 99], 92, "rooftop", None, 1002, "primary", 21, 2.2, "bk_leg2", 2, None),
+    ("lk_leg_city_zip", [10], None, "city_zip", 1001, None, "secondary", 0, 2.1, "bk_leg1", 2, None),
+    ("lk_leg_unknown", [10], 75, "unknown", 1001, None, "primary", 0, 2.1, "bk_leg1", 1, None),
+)
+
+
+async def _seed_inverted_loo_parity_tables(
+    conn, schema_name: str, *, include_legacy: bool, pad_pages: bool = False
+) -> tuple[str, str]:
+    """Create and seed staged geo-search plus legacy credit tables covering inverted LOO edge cases."""
+    staged = f'"{schema_name}".network_geo_search_staged'
+    credit = f'"{schema_name}".npi_building_payer_credit'
+    await conn.execute(f'CREATE SCHEMA "{schema_name}"')
+    await conn.execute(
+        f"CREATE TABLE {credit}(npi bigint NOT NULL, building_key varchar(128) NOT NULL, "
+        "parent_key text NOT NULL, pos_logit real NOT NULL, PRIMARY KEY (npi, building_key, parent_key))"
+    )
+    await conn.executemany(
+        f"INSERT INTO {credit} VALUES ($1, $2, $3, $4::real)",
+        [
+            (1001, "bk_leg1", "PARENT_A", 0.9),
+            (1002, "bk_leg2", "PARENT_A", 0.2),
+            (1002, "bk_leg2", "PARENT_B", 1.4),
+        ],
+    )
+    await conn.execute(
+        f"CREATE TABLE {staged}("
+        "location_key text NOT NULL, canonical_network_ids integer[], confidence_score integer, "
+        "address_precision text, _loo_npi bigint, _loo_inferred_npi bigint, _loo_type text, "
+        "_loo_address_source_mask bigint, _loo_global_logit real, _loo_building_key varchar(128), "
+        "_loo_distinct_payer_count integer, _loo_payer_positive_logits jsonb)"
+    )
+    staged_rows = list(_INVERTED_LOO_EDGE_ROWS) + (list(_INVERTED_LOO_LEGACY_ROWS) if include_legacy else [])
+    if pad_pages:
+        padding_text = "p" * 1600
+        staged_rows.extend(
+            (
+                f"lk_pad_{idx}_{padding_text}",
+                [10, 99],
+                85,
+                "rooftop",
+                2000 + idx,
+                None,
+                "primary",
+                21,
+                2.0,
+                "bkp",
+                2,
+                '{"PARENT_A": 0.3}',
+            )
+            for idx in range(200)
+        )
+    await conn.executemany(
+        f"INSERT INTO {staged} VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::real,$10,$11,$12::jsonb)", staged_rows
+    )
+    return staged, credit
+
+
+async def _run_reference_loo_sql(conn, schema_name: str, staged: str, plan, *, suffix: str = "ref") -> str:
+    """Execute the authoritative lateral LOO SQL for exact EXCEPT ALL parity comparison."""
+    ref_table = f'"{schema_name}".loo_reference_{suffix}'
+    has_priority = bool(plan.fallback_networks_by_parent)
+    await conn.execute(
+        f"CREATE UNLOGGED TABLE {ref_table}(location_key text NOT NULL, "
+        "network_scores smallint[] NOT NULL, max_network_score smallint NOT NULL)"
+    )
+    parent_vals_sql, all_ids_sql = loo._parent_nets_cte_and_all_ids(
+        plan.direct_networks_by_parent,
+        fallback_networks_by_parent=plan.fallback_networks_by_parent if has_priority else None,
+    )
+    cols = "parent_key, net_ids, match_priority" if has_priority else "parent_key, net_ids"
+    lateral_sql = loo._loo_lateral_subquery_sql(
+        plan.credit_table, has_inline_logits=plan.has_inline_logits, has_priority_column=has_priority
+    )
+    await conn.execute(
+        f"""WITH parent_nets({cols}) AS (VALUES {parent_vals_sql})
+        INSERT INTO {ref_table} (location_key, network_scores, max_network_score)
+        SELECT g.location_key, loo_out.scores, loo_out.max_score
+          FROM ONLY {staged} AS g
+          {geo_parallel.carried_score_lateral_sql(all_ids_sql)}
+          JOIN LATERAL {lateral_sql} AS loo_out ON a.location_key IS NOT NULL
+         WHERE g._loo_global_logit IS NOT NULL AND g._loo_building_key IS NOT NULL
+           AND g.canonical_network_ids && {all_ids_sql}
+           AND loo_out.scores IS NOT NULL AND loo_out.max_score IS NOT NULL"""
+    )
+    return ref_table
+
+
+async def _assert_loo_tables_equal(conn, actual_table: str, reference_table: str) -> int:
+    """Assert two LOO score tables are multiset-identical and return the row count."""
+    diff_count = await conn.fetchval(
+        f"SELECT count(*) FROM ("
+        f"(SELECT * FROM {actual_table} EXCEPT ALL SELECT * FROM {reference_table}) "
+        f"UNION ALL "
+        f"(SELECT * FROM {reference_table} EXCEPT ALL SELECT * FROM {actual_table})) d"
+    )
+    assert diff_count == 0
+    return int(await conn.fetchval(f"SELECT count(*) FROM {actual_table}") or 0)
+
+
+def _inverted_loo_parity_plans(credit: str) -> list[tuple[str, loo._LooScorePlan]]:
+    """Build mixed-priority, no-priority, and legacy-only score plans for parity verification."""
+    return [
+        (
+            "mixed_prio",
+            loo._LooScorePlan(
+                credit_table=credit,
+                direct_networks_by_parent={
+                    "PARENT_A": (10, 20, 10),
+                    "PARENT_B": (20, 30, 40),
+                    "PARENT_C": (10, 50),
+                    "PARENT_D": (60,),
+                },
+                fallback_networks_by_parent={"PARENT_B": (10, 20)},
+                has_inline_logits=True,
+            ),
+        ),
+        (
+            "no_prio",
+            loo._LooScorePlan(
+                credit_table=credit,
+                direct_networks_by_parent={"PARENT_A": (10, 20), "PARENT_C": (10, 50)},
+                fallback_networks_by_parent={},
+                has_inline_logits=True,
+            ),
+        ),
+        (
+            "legacy_only",
+            loo._LooScorePlan(
+                credit_table=credit,
+                direct_networks_by_parent={"PARENT_A": (10, 20), "PARENT_B": (20, 30, 40)},
+                fallback_networks_by_parent={"PARENT_B": (10, 20)},
+                has_inline_logits=False,
+            ),
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_inverted_loo_matches_legacy_lateral_parity_across_edge_cases(monkeypatch):
+    """Inverted parallel LOO matches authoritative lateral SQL across mixed, priority-off, and legacy-only modes."""
+    schema_name = f"loo_inv_par_{uuid4().hex[:10]}"
+    conn = await asyncpg.connect(_test_dsn())
+    monkeypatch.setattr(geo_parallel, "_MIN_PARALLEL_LOO_PAGES", 1)
+    try:
+        staged, credit = await _seed_inverted_loo_parity_tables(conn, schema_name, include_legacy=True, pad_pages=True)
+        assert "&&" not in geo_parallel._loo_inline_shard_insert_sql("t_out", staged, "")
+        assert "&&" not in geo_parallel._loo_legacy_shard_insert_sql("t_out", staged, credit, require_null_logits=True)
+        fake_layout = SimpleNamespace(base=None, custom=None)
+        for suffix, plan in _inverted_loo_parity_plans(credit):
+            monkeypatch.setattr(loo, "_resolve_loo_score_plan", AsyncMock(return_value=plan))
+            ref_table = await _run_reference_loo_sql(conn, schema_name, staged, plan, suffix=suffix)
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                _resolved, loo_table = await geo_parallel.compute_parallel_loo_scores(
+                    conn,
+                    schema_name,
+                    staged,
+                    fake_layout,
+                    control_schema=None,
+                    pool_factory=_dsn_pool_factory(_test_dsn()),
+                )
+                assert loo_table is not None
+                row_count = await _assert_loo_tables_equal(conn, loo_table, ref_table)
+                assert row_count > 0
+                if suffix == "mixed_prio":
+                    pivotal = await conn.fetchrow(
+                        f"SELECT network_scores FROM {loo_table} WHERE location_key = 'lk_pivotal_rooftop'"
+                    )
+                    null_credit = await conn.fetchrow(
+                        f"SELECT network_scores FROM {loo_table} WHERE location_key = 'lk_null_credit'"
+                    )
+                    assert pivotal is not None and pivotal["network_scores"][0] == 44
+                    assert null_credit is not None and list(null_credit["network_scores"]) == [100, 0]
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_loo_skips_credit_lock_and_rejects_non_object_jsonb(monkeypatch, caplog):
+    """Pure-inline staged rows never lock credit_table, reject overlapping non-objects, and clean up scratch."""
+    schema_name = f"loo_inv_snap_{uuid4().hex[:10]}"
+    conn, probe = await asyncpg.connect(_test_dsn()), await asyncpg.connect(_test_dsn())
+    monkeypatch.setattr(geo_parallel, "_MIN_PARALLEL_LOO_PAGES", 1)
+    real_export, real_queue = geo_parallel._export_repeatable_snapshot_id, geo_parallel._run_loo_worker_queue
+    credit_args: list[str | None] = []
+    credit_tables: list[str] = []
+    lock_probes: list[int] = []
+
+    async def capture_export(connection, credit_table=None):
+        credit_args.append(credit_table)
+        return await real_export(connection, credit_table)
+
+    async def probe_unlocked_queue(*args, **kwargs):
+        async with probe.transaction():
+            await probe.execute(f"LOCK TABLE {credit_tables[0]} IN ACCESS EXCLUSIVE MODE NOWAIT")
+        lock_probes.append(1)
+        return await real_queue(*args, **kwargs)
+
+    try:
+        staged, credit = await _seed_inverted_loo_parity_tables(conn, schema_name, include_legacy=False)
+        credit_tables.append(credit)
+        plan = loo._LooScorePlan(credit, {"PARENT_A": (10, 20)}, {}, True)
+        monkeypatch.setattr(loo, "_resolve_loo_score_plan", AsyncMock(return_value=plan))
+        monkeypatch.setattr(geo_parallel, "_export_repeatable_snapshot_id", capture_export)
+        monkeypatch.setattr(geo_parallel, "_run_loo_worker_queue", probe_unlocked_queue)
+        fake_layout, pool_factory = SimpleNamespace(base=None, custom=None), _dsn_pool_factory(_test_dsn())
+        with caplog.at_level("INFO", logger="process.registry_network_import_progress"):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                _res, loo_table = await geo_parallel.compute_parallel_loo_scores(
+                    conn, schema_name, staged, fake_layout, control_schema=None, pool_factory=pool_factory
+                )
+                assert loo_table is not None and credit_args == [None] and lock_probes == [1]
+        messages = [log_record.getMessage() for log_record in caplog.records]
+        assert any("label='loo_inline_workers'" in msg for msg in messages)
+        assert not any("label='loo_legacy_tail'" in msg for msg in messages)
+        await conn.execute(
+            f"INSERT INTO {staged} VALUES "
+            "('lk_bad_json', ARRAY[10], 80, 'rooftop', 119, NULL, 'primary', 21, 2.0::real, 'bk19', 2, '[]'::jsonb)"
+        )
+        with pytest.raises(asyncpg.InvalidParameterValueError):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                await geo_parallel.compute_parallel_loo_scores(
+                    conn, schema_name, staged, fake_layout, control_schema=None, pool_factory=pool_factory
+                )
+        qualified_loo = f'"{schema_name}"."{geo_parallel.LOO_SCORES_TABLE}"'
+        assert await conn.fetchval("SELECT to_regclass($1)", qualified_loo) is None
+    finally:
+        await probe.close()
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_loo_releases_credit_lock_before_inline_error(monkeypatch):
+    """Legacy tail holds credit lock; inline pass sees it released and error cleans up scratch."""
+    schema_name = f"loo_inv_fail_{uuid4().hex[:10]}"
+    conn = await asyncpg.connect(_test_dsn())
+    probe = await asyncpg.connect(_test_dsn())
+    monkeypatch.setattr(geo_parallel, "_MIN_PARALLEL_LOO_PAGES", 1)
+    real_queue = geo_parallel._run_loo_worker_queue
+    queue_calls: list[int] = []
+    credit_tables: list[str] = []
+
+    async def fail_inline_pass(*args, **kwargs):
+        queue_calls.append(1)
+        if len(queue_calls) == 1:
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                async with probe.transaction():
+                    await probe.execute(f"LOCK TABLE {credit_tables[0]} IN ACCESS EXCLUSIVE MODE NOWAIT")
+            return await real_queue(*args, **kwargs)
+        async with probe.transaction():
+            await probe.execute(f"LOCK TABLE {credit_tables[0]} IN ACCESS EXCLUSIVE MODE NOWAIT")
+        raise RuntimeError("inline_shard_boom")
+
+    try:
+        staged, credit = await _seed_inverted_loo_parity_tables(conn, schema_name, include_legacy=True)
+        credit_tables.append(credit)
+        plan = loo._LooScorePlan(
+            credit_table=credit,
+            direct_networks_by_parent={"PARENT_A": (10, 20)},
+            fallback_networks_by_parent={},
+            has_inline_logits=True,
+        )
+        monkeypatch.setattr(loo, "_resolve_loo_score_plan", AsyncMock(return_value=plan))
+        monkeypatch.setattr(geo_parallel, "_run_loo_worker_queue", fail_inline_pass)
+        fake_layout = SimpleNamespace(base=None, custom=None)
+        with pytest.raises(RuntimeError, match="inline_shard_boom"):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                await geo_parallel.compute_parallel_loo_scores(
+                    conn,
+                    schema_name,
+                    staged,
+                    fake_layout,
+                    control_schema=None,
+                    pool_factory=_dsn_pool_factory(_test_dsn()),
+                )
+        qualified_loo = f'"{schema_name}"."{geo_parallel.LOO_SCORES_TABLE}"'
+        assert await conn.fetchval("SELECT to_regclass($1)", qualified_loo) is None
+    finally:
+        await probe.close()
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_loo_guards_unscored_legacy_missing_credit_and_closed_coord(monkeypatch):
+    """Verify inline null-logit guard, legacy missing-credit early exit, and detached-proxy cleanup safety."""
+    schema_name = f"loo_inv_grd_{uuid4().hex[:10]}"
+    conn = await asyncpg.connect(_test_dsn())
+    monkeypatch.setattr(geo_parallel, "_MIN_PARALLEL_LOO_PAGES", 1)
+    try:
+        staged, credit = await _seed_inverted_loo_parity_tables(conn, schema_name, include_legacy=True)
+        qualified_loo = f'"{schema_name}"."{geo_parallel.LOO_SCORES_TABLE}"'
+        fake_layout = SimpleNamespace(base=None, custom=None)
+        mixed_plan = loo._LooScorePlan(
+            credit_table=credit,
+            direct_networks_by_parent={"PARENT_A": (10, 20)},
+            fallback_networks_by_parent={},
+            has_inline_logits=True,
+        )
+        monkeypatch.setattr(loo, "_resolve_loo_score_plan", AsyncMock(return_value=mixed_plan))
+        monkeypatch.setattr(geo_parallel, "_has_legacy_null_logit_rows", AsyncMock(return_value=False))
+        with pytest.raises(RuntimeError, match="unscored legacy NULL-logit"):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                await geo_parallel.compute_parallel_loo_scores(
+                    conn,
+                    schema_name,
+                    staged,
+                    fake_layout,
+                    control_schema=None,
+                    pool_factory=_dsn_pool_factory(_test_dsn()),
+                )
+        assert await conn.fetchval("SELECT to_regclass($1)", qualified_loo) is None
+
+        no_credit_plan = loo._LooScorePlan(
+            credit_table=None,
+            direct_networks_by_parent={"PARENT_A": (10, 20)},
+            fallback_networks_by_parent={},
+            has_inline_logits=False,
+        )
+        monkeypatch.setattr(loo, "_resolve_loo_score_plan", AsyncMock(return_value=no_credit_plan))
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            resolved_plan, resolved_table = await geo_parallel.compute_parallel_loo_scores(
+                conn,
+                schema_name,
+                staged,
+                fake_layout,
+                control_schema=None,
+                pool_factory=_dsn_pool_factory(_test_dsn()),
+            )
+            assert resolved_plan is None and resolved_table is None
+        assert await conn.fetchval("SELECT to_regclass($1)", qualified_loo) is None
+
+        await conn.execute(f"CREATE UNLOGGED TABLE {qualified_loo} (x int)")
+        detached_proxy = SimpleNamespace(is_closed=lambda: (_ for _ in ()).throw(asyncpg.InterfaceError("released")))
+        await geo_parallel._drop_table_on_coordinator(detached_proxy, qualified_loo)
+        await geo_parallel.drop_table_best_effort(
+            _dsn_pool_factory(_test_dsn()), qualified_loo, coordinator=detached_proxy
+        )
+        assert await conn.fetchval("SELECT to_regclass($1)", qualified_loo) is not None
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await conn.close()

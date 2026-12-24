@@ -20,6 +20,7 @@ from process.network_phase_transactions import (
     disable_coordinator_timeouts,
     fetch_parallel_val,
     optional_build_settings_scope,
+    register_phase_rollback_cleanup,
 )
 from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
@@ -70,6 +71,21 @@ class GeoIndexJob:
     name: str
     statement: str
     extra_settings: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ParallelLooRun:
+    """Immutable parameters for executing legacy and inline parallel LOO scoring passes."""
+
+    loo_table: str
+    staged_table: str
+    loo_plan: Any
+    total_pages: int
+    worker_count: int
+    setup_sql: str
+    inline_parent_keys: tuple[str, ...]
+    has_legacy_rows: bool
+    legacy_snapshot: str | None
 
 
 def _qualified(relation: CompactAddressRelation) -> str:
@@ -225,65 +241,260 @@ async def _heap_page_count(connection, qualified_table: str) -> int:
     return (int(stats["rel_bytes"]) + block_size - 1) // block_size
 
 
-def _loo_shard_insert_sql(
-    loo_scores_table: str,
-    staged_table: str,
-    parent_cte_hdr: str,
-    parent_values_sql: str,
-    all_ids_sql: str,
-    lateral_sql: str,
-    ctid_clause: str,
-) -> str:
-    where_ctid = f" AND {ctid_clause}" if ctid_clause else ""
-    return f"""
-    WITH {parent_cte_hdr} AS (
-        VALUES {parent_values_sql}
+def _carried_score_alias_sql() -> str:
+    """Expose carried _loo_* columns under the alias shape expected by _loo_score_expr without && filtering."""
+    return (
+        "CROSS JOIN LATERAL ("
+        "SELECT g.location_key, g._loo_npi AS npi, g._loo_inferred_npi AS inferred_npi, "
+        "g._loo_type AS type, g._loo_address_source_mask AS address_source_mask, "
+        "g._loo_global_logit AS global_logit, g._loo_building_key AS building_key, "
+        "g._loo_distinct_payer_count AS distinct_payer_count, "
+        "g._loo_payer_positive_logits AS payer_positive_logits"
+        ") AS a"
     )
+
+
+def _build_parent_map_setup_sql(loo_plan) -> tuple[str, list[str]]:
+    """Build a single per-shard ON COMMIT DROP inverted network->parent lookup table and inline filter keys."""
+    from process.network_geo_search_loo import _sql_text_literal
+
+    has_priority = bool(loo_plan.fallback_networks_by_parent)
+    parent_rows: list[str] = []
+    inline_parent_keys: set[str] = set()
+    for priority, mapping in (
+        (0, loo_plan.direct_networks_by_parent),
+        (1, loo_plan.fallback_networks_by_parent if has_priority else {}),
+    ):
+        for parent_key in sorted(mapping):
+            ids = sorted({int(nid) for nid in mapping[parent_key]})
+            if not ids:
+                continue
+            if not parent_key.startswith("_"):
+                inline_parent_keys.add(parent_key)
+            id_list = ",".join(str(nid) for nid in ids)
+            parent_rows.append(
+                f"({_sql_text_literal(parent_key)}::text, {priority}::smallint, ARRAY[{id_list}]::integer[])"
+            )
+    if not parent_rows:
+        return "", []
+    values_sql = ", ".join(parent_rows)
+    setup_sql = (
+        "CREATE TEMP TABLE loo_np("
+        "network_id integer NOT NULL, parent_key text NOT NULL, "
+        "match_priority smallint NOT NULL, card integer NOT NULL, "
+        "PRIMARY KEY (network_id, parent_key, match_priority)) ON COMMIT DROP; "
+        "INSERT INTO pg_temp.loo_np (network_id, parent_key, match_priority, card) "
+        "SELECT u.nid, v.parent_key, v.match_priority, cardinality(v.net_ids) "
+        f"FROM (VALUES {values_sql}) AS v(parent_key, match_priority, net_ids) "
+        "CROSS JOIN LATERAL unnest(v.net_ids) AS u(nid); "
+        "ANALYZE pg_temp.loo_np;"
+    )
+    return setup_sql, sorted(inline_parent_keys)
+
+
+def _loo_inverted_lateral_sql(credit_source_sql: str, *, has_inline_logits: bool) -> str:
+    """Resolve row network->parent memberships once before scoring, avoiding intarray && overlap."""
+    from process.network_geo_search_loo import _loo_score_expr
+
+    loo_score_sql = _loo_score_expr("c", has_inline_logits=has_inline_logits)
+    return f"""(
+        WITH row_net_parents AS MATERIALIZED (
+            SELECT u.ord, np.parent_key, np.match_priority, np.card
+              FROM unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)
+              LEFT JOIN pg_temp.loo_np AS np ON np.network_id = u.network_id
+        ), parent_scores AS MATERIALIZED (
+            SELECT rp.parent_key, rp.match_priority, rp.card,
+                LEAST(COALESCE(g.confidence_score, 100), LEAST(100, GREATEST(0, CASE
+                    WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0
+                    WHEN LOWER(COALESCE(g.address_precision, '')) = 'city_zip' THEN LEAST(10, {loo_score_sql})
+                    ELSE {loo_score_sql} END)))::smallint AS loo_score
+              FROM ({credit_source_sql}) AS c
+              JOIN (
+                SELECT DISTINCT parent_key, match_priority, card
+                  FROM row_net_parents
+                 WHERE parent_key IS NOT NULL
+              ) AS rp ON rp.parent_key = c.parent_key
+        ), best_per_ord AS (
+            SELECT DISTINCT ON (rnp.ord) rnp.ord,
+                COALESCE(ps.loo_score, LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint) AS score
+              FROM row_net_parents AS rnp
+              LEFT JOIN parent_scores AS ps
+                ON ps.parent_key = rnp.parent_key AND ps.match_priority = rnp.match_priority
+             WHERE EXISTS (SELECT 1 FROM parent_scores)
+             ORDER BY rnp.ord, ps.match_priority ASC, ps.card ASC, ps.loo_score ASC
+        )
+        SELECT array_agg(score ORDER BY ord) AS scores, MAX(score)::smallint AS max_score
+          FROM best_per_ord
+         HAVING COUNT(*) > 0
+    )"""
+
+
+def _loo_inline_shard_insert_sql(loo_scores_table: str, staged_table: str, ctid_clause: str) -> str:
+    where_ctid = f" AND {ctid_clause}" if ctid_clause else ""
+    credit_source_sql = (
+        "SELECT matched_kv.parent_key, matched_kv.raw_val::double precision AS pos_logit "
+        "FROM ("
+        "SELECT j.key AS parent_key, j.value AS raw_val "
+        "FROM (SELECT 1 AS ok FROM row_net_parents WHERE parent_key IS NOT NULL LIMIT 1) AS _gate "
+        "CROSS JOIN LATERAL jsonb_each_text("
+        "CASE WHEN _gate.ok = 1 THEN a.payer_positive_logits END"
+        ") AS j(key, value) "
+        "JOIN (SELECT DISTINCT parent_key FROM row_net_parents WHERE parent_key IS NOT NULL) AS rpk "
+        "  ON rpk.parent_key = j.key "
+        "WHERE left(j.key, 1) <> '_' OFFSET 0"
+        ") AS matched_kv"
+    )
+    lateral_sql = _loo_inverted_lateral_sql(credit_source_sql, has_inline_logits=True)
+    return f"""
     INSERT INTO {loo_scores_table} (location_key, network_scores, max_network_score)
     SELECT g.location_key, loo.scores, loo.max_score
-      FROM {staged_table} AS g
-      {carried_score_lateral_sql(all_ids_sql)}
-      JOIN LATERAL {lateral_sql} AS loo ON a.location_key IS NOT NULL
+      FROM ONLY {staged_table} AS g
+      {_carried_score_alias_sql()}
+      CROSS JOIN LATERAL {lateral_sql} AS loo
      WHERE g._loo_global_logit IS NOT NULL
        AND g._loo_building_key IS NOT NULL
-       AND g.canonical_network_ids && {all_ids_sql}{where_ctid}
+       AND g._loo_payer_positive_logits IS NOT NULL
+       AND CASE
+             WHEN jsonb_typeof(g._loo_payer_positive_logits) = 'object'
+               THEN g._loo_payer_positive_logits <> '{{}}'::jsonb
+                AND g._loo_payer_positive_logits ?| $1::text[]
+             ELSE EXISTS (
+               SELECT 1 FROM pg_temp.loo_np AS np WHERE np.network_id = ANY(g.canonical_network_ids)
+             )
+           END{where_ctid}
        AND loo.scores IS NOT NULL
        AND loo.max_score IS NOT NULL
     """
 
 
-async def _export_repeatable_snapshot_id(connection, credit_table: str | None) -> str | None:
-    """Pin one shared REPEATABLE READ snapshot when workers read a mutable legacy credit table."""
-    if not credit_table:
-        return None
-    await connection.execute(f"LOCK TABLE {credit_table} IN ACCESS SHARE MODE")
+def _loo_legacy_shard_insert_sql(
+    loo_scores_table: str,
+    staged_table: str,
+    credit_table: str,
+    *,
+    require_null_logits: bool,
+    ctid_clause: str = "",
+) -> str:
+    where_ctid = f" AND {ctid_clause}" if ctid_clause else ""
+    null_logits_clause = " AND g._loo_payer_positive_logits IS NULL" if require_null_logits else ""
+    credit_source_sql = (
+        f"SELECT legacy.parent_key, legacy.pos_logit::double precision AS pos_logit FROM {credit_table} AS legacy "
+        "WHERE legacy.npi = COALESCE(a.npi, a.inferred_npi) "
+        "AND legacy.building_key = a.building_key "
+        "AND EXISTS (SELECT 1 FROM row_net_parents WHERE parent_key IS NOT NULL)"
+    )
+    lateral_sql = _loo_inverted_lateral_sql(credit_source_sql, has_inline_logits=False)
+    return f"""
+    INSERT INTO {loo_scores_table} (location_key, network_scores, max_network_score)
+    SELECT g.location_key, loo.scores, loo.max_score
+      FROM ONLY {staged_table} AS g
+      {_carried_score_alias_sql()}
+      CROSS JOIN LATERAL {lateral_sql} AS loo
+     WHERE g._loo_global_logit IS NOT NULL
+       AND g._loo_building_key IS NOT NULL{null_logits_clause}
+       AND EXISTS (SELECT 1 FROM pg_temp.loo_np AS np WHERE np.network_id = ANY(g.canonical_network_ids)){where_ctid}
+       AND loo.scores IS NOT NULL
+       AND loo.max_score IS NOT NULL
+    """
+
+
+async def _export_repeatable_snapshot_id(connection, credit_table: str | None = None) -> str:
+    """Export the coordinator's REPEATABLE READ snapshot, optionally locking a legacy credit table first."""
+    if credit_table:
+        await connection.execute(f"LOCK TABLE {credit_table} IN ACCESS SHARE MODE")
     snapshot_id = str(await connection.fetchval("SELECT pg_export_snapshot()") or "")
     if not _SNAPSHOT_ID_RE.fullmatch(snapshot_id):
         raise RuntimeError(f"Invalid PostgreSQL exported snapshot identifier: {snapshot_id!r}")
     return snapshot_id
 
 
-async def _drop_table_via_pool(pool, qualified_table: str) -> None:
-    """Drop a committed scratch table on an autocommit worker connection without masking errors."""
+def _is_coordinator_closed(coordinator) -> bool:
+    if coordinator is None or not hasattr(coordinator, "is_closed"):
+        return False
+    try:
+        return bool(coordinator.is_closed())
+    except Exception:
+        return True
+
+
+async def _drop_table_on_coordinator(connection, qualified_table: str) -> None:
+    """Drop a committed scratch table on the rolled-back coordinator while it still holds its session lock."""
+    if _is_coordinator_closed(connection):
+        return
+    try:
+        in_tx = hasattr(connection, "is_in_transaction") and connection.is_in_transaction()
+    except Exception:
+        return
+    if in_tx:
+        return
     with contextlib.suppress(Exception):
-
-        async def _drop() -> None:
-            async with pool.acquire() as cleanup_conn:
-                await cleanup_conn.execute(f"DROP TABLE IF EXISTS {qualified_table}")
-
-        await drain_operation(_drop(), preserve_cancellation=True)
+        async with connection.transaction():
+            await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(f"DROP TABLE IF EXISTS {qualified_table}")
 
 
-async def drop_table_best_effort(pool_factory, qualified_table: str) -> None:
-    """Best-effort autocommit scratch table drop via a short-lived worker connection."""
+async def drop_table_best_effort(pool_factory, qualified_table: str, *, coordinator=None) -> None:
+    """Best-effort autocommit scratch table drop while the coordinator still holds its session lock."""
+    if _is_coordinator_closed(coordinator):
+        return
     with contextlib.suppress(Exception):
 
         async def _drop() -> None:
             async with pool_factory(max_workers=1) as pool:
                 async with pool.acquire() as cleanup_conn:
-                    await cleanup_conn.execute(f"DROP TABLE IF EXISTS {qualified_table}")
+                    if not _is_coordinator_closed(coordinator):
+                        await cleanup_conn.execute(f"DROP TABLE IF EXISTS {qualified_table}")
 
         await drain_operation(_drop(), preserve_cancellation=True)
+
+
+async def _execute_loo_shard_tx(
+    worker_conn,
+    ctid_clause: str,
+    statement: str,
+    *,
+    snapshot_id: str | None,
+    staged_table: str | None,
+    setup_sql: str | None,
+    query_params: tuple[Any, ...],
+    forbid_legacy_null_logits: bool,
+) -> tuple[int, int]:
+    """Run one disjoint ctid LOO shard transaction with temp lookup setup and coverage counting."""
+    async with worker_conn.transaction(isolation="repeatable_read"):
+        if snapshot_id is not None:
+            await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
+        await disable_coordinator_timeouts(worker_conn)
+        await worker_conn.execute("SET LOCAL work_mem = '512MB'")
+        await worker_conn.execute("SET LOCAL jit = off")
+        await worker_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+        if setup_sql:
+            await worker_conn.execute("SET LOCAL random_page_cost = 1.1")
+            await worker_conn.execute(setup_sql)
+        scanned = 0
+        if staged_table is not None:
+            where_ctid = f" WHERE {ctid_clause}" if ctid_clause else ""
+            if forbid_legacy_null_logits:
+                counts = await worker_conn.fetchrow(
+                    f"SELECT count(*)::bigint AS total_rows, "
+                    "count(*) FILTER (WHERE _loo_global_logit IS NOT NULL "
+                    "AND _loo_building_key IS NOT NULL AND _loo_payer_positive_logits IS NULL)::bigint "
+                    f"AS legacy_null_rows FROM ONLY {staged_table} AS g{where_ctid}"
+                )
+                scanned = int(counts["total_rows"] or 0) if counts else 0
+                if counts and int(counts["legacy_null_rows"] or 0) > 0:
+                    raise RuntimeError("Parallel LOO inline pass encountered unscored legacy NULL-logit rows")
+            else:
+                scanned = int(
+                    await worker_conn.fetchval(f"SELECT count(*)::bigint FROM ONLY {staged_table} AS g{where_ctid}")
+                    or 0
+                )
+        status = (
+            await worker_conn.execute(statement, *query_params)
+            if query_params
+            else await worker_conn.execute(statement)
+        )
+    tail = status.rsplit(" ", 1)[-1] if isinstance(status, str) else ""
+    return scanned, int(tail) if tail.isdigit() else 0
 
 
 async def _run_loo_worker_queue(
@@ -293,6 +504,9 @@ async def _run_loo_worker_queue(
     worker_count: int,
     snapshot_id: str | None,
     staged_table: str | None = None,
+    setup_sql: str | None = None,
+    query_params: tuple[Any, ...] = (),
+    forbid_legacy_null_logits: bool = False,
 ) -> tuple[int, int]:
     """Execute disjoint ctid LOO shard inserts across a fixed worker queue with coverage accounting."""
     queue: asyncio.Queue[tuple[int, str, str]] = asyncio.Queue()
@@ -309,26 +523,18 @@ async def _run_loo_worker_queue(
                     shard_idx, ctid_clause, statement = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
-                async with worker_conn.transaction(isolation="repeatable_read"):
-                    if snapshot_id is not None:
-                        await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
-                    await disable_coordinator_timeouts(worker_conn)
-                    await worker_conn.execute("SET LOCAL work_mem = '512MB'")
-                    await worker_conn.execute("SET LOCAL jit = off")
-                    await worker_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
-                    scanned = 0
-                    if staged_table is not None:
-                        where_ctid = f" WHERE {ctid_clause}" if ctid_clause else ""
-                        scanned = int(
-                            await worker_conn.fetchval(
-                                f"SELECT count(*)::bigint FROM ONLY {staged_table} AS g{where_ctid}"
-                            )
-                            or 0
-                        )
-                    status = await worker_conn.execute(statement)
+                scanned, inserted = await _execute_loo_shard_tx(
+                    worker_conn,
+                    ctid_clause,
+                    statement,
+                    snapshot_id=snapshot_id,
+                    staged_table=staged_table,
+                    setup_sql=setup_sql,
+                    query_params=query_params,
+                    forbid_legacy_null_logits=forbid_legacy_null_logits,
+                )
                 scanned_counts[shard_idx] = scanned
-                tail = status.rsplit(" ", 1)[-1] if isinstance(status, str) else ""
-                inserted_counts[shard_idx] = int(tail) if tail.isdigit() else 0
+                inserted_counts[shard_idx] = inserted
 
     tasks: list[asyncio.Task[None]] = []
     try:
@@ -345,52 +551,128 @@ async def _run_loo_worker_queue(
     return total_scanned, total_inserted
 
 
-def _build_loo_shard_statements(
+async def _parallel_only_count(connection, relation: str) -> int:
+    async with optional_build_settings_scope(connection):
+        return int(await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {relation}") or 0)
+
+
+def _build_inline_loo_shard_statements(
+    loo_table: str, staged_table: str, *, total_pages: int, worker_count: int
+) -> list[tuple[str, str]]:
+    specs: list[tuple[str, str]] = []
+    for start_page, end_page in _ctid_page_ranges(total_pages, worker_count * 4):
+        ctid_clause = _ctid_predicate("g", start_page, end_page)
+        specs.append((ctid_clause, _loo_inline_shard_insert_sql(loo_table, staged_table, ctid_clause)))
+    return specs
+
+
+def _build_legacy_loo_shard_statements(
     loo_table: str,
     staged_table: str,
-    loo_plan,
+    credit_table: str,
     *,
     total_pages: int,
     worker_count: int,
+    require_null_logits: bool = False,
 ) -> list[tuple[str, str]]:
-    from process.network_geo_search_loo import _loo_lateral_subquery_sql, _parent_nets_cte_and_all_ids
-
-    has_priority = bool(loo_plan.fallback_networks_by_parent)
-    parent_values_sql, all_ids_sql = _parent_nets_cte_and_all_ids(
-        loo_plan.direct_networks_by_parent,
-        fallback_networks_by_parent=loo_plan.fallback_networks_by_parent if has_priority else None,
-    )
-    parent_cte_hdr = (
-        "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
-    )
-    lateral_sql = _loo_lateral_subquery_sql(
-        loo_plan.credit_table,
-        has_inline_logits=loo_plan.has_inline_logits,
-        has_priority_column=has_priority,
-    )
     specs: list[tuple[str, str]] = []
     for start_page, end_page in _ctid_page_ranges(total_pages, worker_count * 4):
         ctid_clause = _ctid_predicate("g", start_page, end_page)
         specs.append(
             (
                 ctid_clause,
-                _loo_shard_insert_sql(
+                _loo_legacy_shard_insert_sql(
                     loo_table,
                     staged_table,
-                    parent_cte_hdr,
-                    parent_values_sql,
-                    all_ids_sql,
-                    lateral_sql,
-                    ctid_clause,
+                    credit_table,
+                    require_null_logits=require_null_logits,
+                    ctid_clause=ctid_clause,
                 ),
             )
         )
     return specs
 
 
-async def _parallel_only_count(connection, relation: str) -> int:
+async def _has_legacy_null_logit_rows(connection, staged_table: str) -> bool:
+    """Return True when staged contains any scored row lacking inline payer_positive_logits."""
     async with optional_build_settings_scope(connection):
-        return int(await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {relation}") or 0)
+        return bool(
+            await fetch_parallel_val(
+                connection,
+                f"SELECT EXISTS(SELECT 1 FROM ONLY {staged_table} "
+                "WHERE _loo_global_logit IS NOT NULL AND _loo_building_key IS NOT NULL "
+                "AND _loo_payer_positive_logits IS NULL)",
+            )
+        )
+
+
+async def _run_legacy_loo_pass(
+    pool,
+    run: _ParallelLooRun,
+    *,
+    require_null_logits: bool,
+    substep_label: str,
+    count_scanned: bool,
+) -> tuple[int, int]:
+    """Run sharded legacy credit-table LOO scoring under the coordinator's exported snapshot."""
+    started = time.monotonic()
+    specs = _build_legacy_loo_shard_statements(
+        run.loo_table,
+        run.staged_table,
+        run.loo_plan.credit_table,
+        total_pages=run.total_pages,
+        worker_count=run.worker_count,
+        require_null_logits=require_null_logits,
+    )
+    scanned, inserted = await _run_loo_worker_queue(
+        pool,
+        specs,
+        worker_count=run.worker_count,
+        snapshot_id=run.legacy_snapshot,
+        staged_table=run.staged_table if count_scanned else None,
+        setup_sql=run.setup_sql,
+    )
+    metric_by_name = {"shards": len(specs), "inserted": inserted}
+    if count_scanned:
+        metric_by_name["scanned"] = scanned
+    log_substep_elapsed(substep_label, time.monotonic() - started, metrics=metric_by_name)
+    return scanned, inserted
+
+
+async def _execute_parallel_loo_passes(connection, pool, run: _ParallelLooRun) -> tuple[int, int]:
+    """Execute full-legacy or mixed legacy-tail plus snapshot-pinned inline parallel LOO scoring passes."""
+    if not run.loo_plan.has_inline_logits:
+        return await _run_legacy_loo_pass(
+            pool, run, require_null_logits=False, substep_label="loo_legacy_workers", count_scanned=True
+        )
+    legacy_inserted = 0
+    if run.has_legacy_rows and run.loo_plan.credit_table:
+        _ignored_scanned, legacy_inserted = await _run_legacy_loo_pass(
+            pool, run, require_null_logits=True, substep_label="loo_legacy_tail", count_scanned=False
+        )
+        await commit_phase_delta(connection)
+        await disable_coordinator_timeouts(connection)
+    inline_snapshot = await _export_repeatable_snapshot_id(connection, None)
+    inline_started = time.monotonic()
+    inline_specs = _build_inline_loo_shard_statements(
+        run.loo_table, run.staged_table, total_pages=run.total_pages, worker_count=run.worker_count
+    )
+    total_scanned, inline_inserted = await _run_loo_worker_queue(
+        pool,
+        inline_specs,
+        worker_count=run.worker_count,
+        snapshot_id=inline_snapshot,
+        staged_table=run.staged_table,
+        setup_sql=run.setup_sql,
+        query_params=(list(run.inline_parent_keys),),
+        forbid_legacy_null_logits=bool(run.loo_plan.credit_table and not run.has_legacy_rows),
+    )
+    log_substep_elapsed(
+        "loo_inline_workers",
+        time.monotonic() - inline_started,
+        metrics={"shards": len(inline_specs), "scanned": total_scanned, "inserted": inline_inserted},
+    )
+    return total_scanned, legacy_inserted + inline_inserted
 
 
 async def _verify_and_analyze_loo_scores(
@@ -402,6 +684,7 @@ async def _verify_and_analyze_loo_scores(
     total_inserted: int,
 ) -> None:
     """Confirm complete input shard coverage and output row count after coordinator snapshot refresh."""
+    started = time.monotonic()
     await commit_phase(connection)
     actual_loo_rows = await _parallel_only_count(connection, loo_table)
     if total_scanned != expected_staged_rows or total_inserted != actual_loo_rows:
@@ -411,6 +694,7 @@ async def _verify_and_analyze_loo_scores(
             f"inserted {total_inserted}/{actual_loo_rows}"
         )
     await connection.execute(f"ANALYZE {loo_table}")
+    log_substep_elapsed("loo_verify_analyze", time.monotonic() - started, metrics={"rows": actual_loo_rows})
 
 
 async def _create_parallel_loo_table(connection, schema_name: str) -> str | None:
@@ -428,6 +712,57 @@ async def _create_parallel_loo_table(connection, schema_name: str) -> str | None
     return loo_table
 
 
+async def _prepare_parallel_loo_run(
+    connection,
+    staged_table: str,
+    layout: CompactNetworkLayout,
+    loo_table: str,
+    *,
+    control_schema: str | None,
+    total_pages: int,
+    expected_staged_rows: int | None,
+) -> tuple[_ParallelLooRun, int] | None:
+    """Resolve the LOO plan, parent lookup DDL, and legacy snapshot needed to launch parallel workers."""
+    from process.network_geo_search_loo import _resolve_loo_score_plan
+
+    loo_plan = await _resolve_loo_score_plan(
+        connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
+    )
+    if loo_plan is None or (not loo_plan.has_inline_logits and not loo_plan.credit_table):
+        return None
+    setup_sql, inline_parent_keys = _build_parent_map_setup_sql(loo_plan)
+    if not setup_sql:
+        return None
+    staged_rows = (
+        expected_staged_rows
+        if expected_staged_rows is not None
+        else await _parallel_only_count(connection, staged_table)
+    )
+    worker_count = min(_LOO_WORKER_COUNT, max(1, total_pages // 16))
+    has_legacy_rows = (
+        await _has_legacy_null_logit_rows(connection, staged_table)
+        if loo_plan.has_inline_logits and loo_plan.credit_table
+        else bool(loo_plan.credit_table and not loo_plan.has_inline_logits)
+    )
+    legacy_snapshot = (
+        await _export_repeatable_snapshot_id(connection, loo_plan.credit_table) if has_legacy_rows else None
+    )
+    return (
+        _ParallelLooRun(
+            loo_table=loo_table,
+            staged_table=staged_table,
+            loo_plan=loo_plan,
+            total_pages=total_pages,
+            worker_count=worker_count,
+            setup_sql=setup_sql,
+            inline_parent_keys=tuple(inline_parent_keys),
+            has_legacy_rows=has_legacy_rows,
+            legacy_snapshot=legacy_snapshot,
+        ),
+        staged_rows,
+    )
+
+
 async def compute_parallel_loo_scores(
     connection,
     schema_name: str,
@@ -438,48 +773,35 @@ async def compute_parallel_loo_scores(
     pool_factory,
     expected_staged_rows: int | None = None,
 ) -> tuple[Any, str | None]:
-    """Compute sparse per-location LOO scores in parallel under one consistent transaction snapshot."""
-    from process.network_geo_search_loo import _resolve_loo_score_plan
-
+    """Compute sparse per-location LOO scores in parallel under coordinator-owned REPEATABLE READ snapshots."""
     total_pages = await _heap_page_count(connection, staged_table)
     if total_pages < _MIN_PARALLEL_LOO_PAGES:
         return None, None
     loo_table = await _create_parallel_loo_table(connection, schema_name)
     if loo_table is None:
         return None, None
+
+    async def _drop_loo_after_rollback() -> None:
+        await _drop_table_on_coordinator(connection, loo_table)
+
+    register_phase_rollback_cleanup(connection, _drop_loo_after_rollback)
     await disable_coordinator_timeouts(connection)
-    try:
-        loo_plan = await _resolve_loo_score_plan(
-            connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
-        )
-        if loo_plan is None:
-            await drop_table_best_effort(pool_factory, loo_table)
-            return None, None
-        staged_rows = (
-            expected_staged_rows
-            if expected_staged_rows is not None
-            else await _parallel_only_count(connection, staged_table)
-        )
-        worker_count = min(_LOO_WORKER_COUNT, max(1, total_pages // 16))
-        shard_specs = _build_loo_shard_statements(
-            loo_table, staged_table, loo_plan, total_pages=total_pages, worker_count=worker_count
-        )
-        snapshot_id = await _export_repeatable_snapshot_id(connection, loo_plan.credit_table)
-    except BaseException:
-        await drop_table_best_effort(pool_factory, loo_table)
-        raise
-    async with pool_factory(max_workers=worker_count) as pool:
-        try:
-            total_scanned, total_inserted = await _run_loo_worker_queue(
-                pool,
-                shard_specs,
-                worker_count=worker_count,
-                snapshot_id=snapshot_id,
-                staged_table=staged_table,
-            )
-        except BaseException:
-            await _drop_table_via_pool(pool, loo_table)
-            raise
+    prepared = await _prepare_parallel_loo_run(
+        connection,
+        staged_table,
+        layout,
+        loo_table,
+        control_schema=control_schema,
+        total_pages=total_pages,
+        expected_staged_rows=expected_staged_rows,
+    )
+    if prepared is None:
+        await connection.execute(f"DROP TABLE IF EXISTS {loo_table}")
+        await commit_phase_delta(connection)
+        return None, None
+    loo_run, staged_rows = prepared
+    async with pool_factory(max_workers=loo_run.worker_count) as pool:
+        total_scanned, total_inserted = await _execute_parallel_loo_passes(connection, pool, loo_run)
     await _verify_and_analyze_loo_scores(
         connection,
         loo_table,
@@ -487,7 +809,7 @@ async def compute_parallel_loo_scores(
         expected_staged_rows=staged_rows,
         total_inserted=total_inserted,
     )
-    return loo_plan, loo_table
+    return loo_run.loo_plan, loo_table
 
 
 def _parallel_enrichment_joins_and_exprs(enrichment) -> tuple[list[str], dict[str, str]]:
