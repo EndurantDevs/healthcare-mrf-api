@@ -10431,6 +10431,7 @@ async def get_near_npi(
                 legacy_page_clauses=legacy_page_clauses,
                 include_total=include_total,
             )
+        po_npi.apply_po_bbox_parameters(query_parameters_by_name, nearby_query, in_lat, in_long, radius)
 
         async def fetch_nearby_rows() -> list[Any]:
             """Fetch an exact imported page or enough native KNN rows for one page."""
@@ -10440,11 +10441,10 @@ async def get_near_npi(
 
             async def _fetch_page(conn, active_query, active_params):
                 first_page_search = (
-                    bool(active_query.search_table_sql)
+                    initial_cursor is None
+                    and bool(active_query.search_table_sql)
                     and active_query.combined_po_branch is None
-                    and not (active_query.search_provider_facts and bool(active_query.ilike_clause))
-                    if initial_cursor is None
-                    else False
+                    and not active_query.ilike_clause
                 )
                 cursor_filter_cb = (
                     (lambda cur: _nearby_cursor_filter(cur, key_column=geo_office.nearby_cursor_key_column(True)))

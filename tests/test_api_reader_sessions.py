@@ -1033,12 +1033,13 @@ def _provider_reader_pin_statements(session):
     assert statements[:4] == [
         "SET TRANSACTION READ WRITE",
         "SET LOCAL lock_timeout = '250ms'",
-        "SET LOCAL statement_timeout = '5s'",
+        "SET LOCAL statement_timeout = '2s'",
         "SET LOCAL plan_cache_mode = 'force_custom_plan'",
     ]
     assert statements[4].startswith("LOCK TABLE ") and statements[4].endswith(" IN ACCESS SHARE MODE")
     assert '"mrf"."provider_directory_profile_serving_generation"' in statements[4]
-    return statements[5:]
+    assert statements[5] == "SET LOCAL statement_timeout = '8500ms'"
+    return statements[6:]
 
 
 async def test_reader_temporary_setup_precedes_read_only_verification(monkeypatch):
@@ -1148,3 +1149,108 @@ async def test_reader_rejects_invalid_temporary_setup_before_connect(monkeypatch
         async with database.reader_session(temporary_setup=object()):
             pytest.fail("invalid setup yielded a Reader")
     database._connect_reader.assert_not_awaited()
+
+
+async def test_reader_statement_timeout_override_and_validation(monkeypatch):
+    from api import provider_profile_snapshot as snapshots
+
+    assert snapshots._reader_statement_timeout() == "8500ms"
+    monkeypatch.setenv("HLTHPRT_DB_READER_STATEMENT_TIMEOUT", "12s")
+    assert snapshots._reader_statement_timeout() == "12s"
+    assert snapshots._reader_statement_timeout("27s") == "27s"
+    for bad in ("0", "0ms", "-5s", "5s; DROP TABLE x"):
+        with pytest.raises(ValueError, match="provider_reader_statement_timeout_invalid"):
+            snapshots._reader_statement_timeout(bad)
+
+
+async def test_reader_guc_options_cover_asyncpg_and_psycopg(monkeypatch):
+    from db.connection import _engine_connect_options
+
+    monkeypatch.setenv("HLTHPRT_DB_READER_WORK_MEM", "48MB")
+    monkeypatch.setenv("HLTHPRT_DB_READER_MAX_PARALLEL_WORKERS_PER_GATHER", "2")
+    monkeypatch.setenv("PGOPTIONS", "-c timezone=UTC")
+    asyncpg_opts = _engine_connect_options("postgresql+asyncpg", is_api_started=True, reader_login=("reader", "pw"))
+    assert asyncpg_opts["connect_args"]["server_settings"] == {
+        "jit": "off",
+        "work_mem": "48MB",
+        "max_parallel_workers_per_gather": "2",
+    }
+    psycopg_opts = _engine_connect_options("postgresql+psycopg", is_api_started=True, reader_login=("reader", "pw"))
+    assert psycopg_opts["connect_args"]["options"] == (
+        "-c timezone=UTC -c jit=off -c work_mem=48MB -c max_parallel_workers_per_gather=2"
+    )
+
+
+async def test_bind_and_middleware_reader_retry_once_on_55p03(monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import DBAPIError
+
+    from db.connection import _SESSION
+
+    lock_err = DBAPIError(None, None, SimpleNamespace(sqlstate="55P03"))
+    monkeypatch.setattr("api.reference_family_reads.pin_claims_reader", AsyncMock())
+    monkeypatch.setattr("db.connection.asyncio.sleep", AsyncMock())
+
+    for is_middleware in (False, True):
+        first_session, second_session = ReaderSession(), ReaderSession()
+        database = reader_database(monkeypatch, [first_session, second_session])
+        pin_calls: list[object] = []
+
+        async def _flaky_pin(session, *, statement_timeout=None, _calls=pin_calls):
+            _ = statement_timeout
+            _calls.append(session)
+            if len(_calls) == 1:
+                raise lock_err
+
+        monkeypatch.setattr(database, "_pin_provider_reader", _flaky_pin)
+        if is_middleware:
+            req = SimpleNamespace(
+                path="/api/v1/npi/providers/geo",
+                ctx=SimpleNamespace(sa_session=None, session=None, _sa_session_token=None, _sa_reader_scope=None),
+            )
+            try:
+                bound = await database._open_pinned_request_reader(req, independent=False)
+                assert bound is second_session and first_session.closed and len(pin_calls) == 2
+            finally:
+                await database._close_request_session(req, success=True)
+        else:
+            initial = ReaderSession()
+            req = SimpleNamespace(
+                path="/api/v1/npi/providers/geo",
+                ctx=SimpleNamespace(sa_session=initial, session=initial, _sa_session_token=None, _sa_reader_scope=None),
+            )
+            req.ctx._sa_session_token = _SESSION.set(initial)
+            try:
+                bound = await database.bind_request_reader(req)
+                assert bound is second_session and first_session.closed and len(pin_calls) == 2
+            finally:
+                await database._close_request_session(req, success=True)
+
+
+async def test_signed_request_reader_retries_once_on_55p03(monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import DBAPIError
+
+    from api import signed_request_reader as signed_boundary
+
+    lock_err = DBAPIError(None, None, SimpleNamespace(sqlstate="55P03"))
+    first_session, second_session = ReaderSession(), ReaderSession()
+    signed_db = reader_database(monkeypatch, [first_session, second_session])
+    signed_calls: list[object] = []
+
+    async def _signed_flaky_pin(session, *, statement_timeout=None):
+        _ = statement_timeout
+        signed_calls.append(session)
+        if len(signed_calls) == 1:
+            raise lock_err
+
+    monkeypatch.setattr(signed_db, "_pin_provider_reader", _signed_flaky_pin)
+    monkeypatch.setattr("api.reference_family_reads.pin_claims_reader", AsyncMock())
+    monkeypatch.setattr(signed_boundary, "db", signed_db)
+    monkeypatch.setattr("api.signed_request_reader.asyncio.sleep", AsyncMock())
+    caller = SimpleNamespace(in_transaction=lambda: False)
+    signed_req = SimpleNamespace(path="/api/v1/extensions/custom-import/providers/geo", headers={})
+    async with signed_boundary.signed_request_reader(signed_req, caller) as yielded:
+        assert yielded is second_session and first_session.closed and len(signed_calls) == 2

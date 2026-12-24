@@ -374,6 +374,7 @@ async def collect_nearby_page_rows(
     )
     is_combined_po = getattr(nearby_query, "combined_po_branch", None) is not None
     query_for_batch = nearby_query if use_search_page else replace(nearby_query, search_table_sql=None)
+    options_by_name = {**options_by_name, "_name_probe_cache": {}}
     batch_cursor = initial_cursor
     collected_rows: list[object] = []
     collected_identities: set[tuple[int, str] | int] = set()

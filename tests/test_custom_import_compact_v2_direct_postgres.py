@@ -956,9 +956,88 @@ async def _grouped_hydration_summary(session, pinned_target: PinnedReadTarget) -
     }
 
 
-@pytest.mark.asyncio
-async def test_direct_v2_derived_projections_parity(monkeypatch):
-    """Direct compact v2 matches legacy on derived query_root/query_child projections and reads."""
+async def _scoped_root_derived_entries(
+    case,
+    pinned_target: PinnedReadTarget,
+    *,
+    context_filters: tuple[ReadFilter, ...] = (),
+) -> tuple[str, list[tuple]]:
+    service = CustomImportReadService(authorizer=_ExactReadAuthorizer(pinned_target), cursor_secret=b"d" * 32)
+    auth = ExtensionReadAuthorization("synthetic-reader")
+    grouped_query = replace(
+        grouped_child_fixture.query(
+            context_filters=context_filters,
+            filters=(ReadFilter("combined_score", "gte", Decimal("2.0")),),
+            order_terms=(ReadOrderTerm("combined_score", "desc", "last"),),
+            family_entitlement="full_family",
+        ),
+        grouped_child_query=None,
+    )
+    scope_values = values(column("npi", BigInteger), name="native_npis").data(
+        [(1003000126,), (1234567893,), (1992999874,)]
+    )
+    async with case.sessions() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        prepared = await service.prepare_npi_entity_relation(
+            session, authorization=auth, target=pinned_target, query=grouped_query
+        )
+        scoped = await service.scope_npi_entity_relation(
+            session,
+            authorization=auth,
+            pinned_target=pinned_target,
+            prepared=prepared,
+            query=grouped_query,
+            native_entity_scope=select(scope_values.c.npi),
+        )
+        sql, entries = await _exec_compiled_relation(session, scoped)
+        return sql, sorted((entry[0], entry[1]) for entry in entries)
+
+
+async def _assert_compact_root_derived_missing_guard(case, pinned_target: PinnedReadTarget, family_id: int) -> None:
+    """Deleting a projected root row for an advertised compact family fails closed with SQLSTATE 21000."""
+    from sqlalchemy.exc import DBAPIError
+
+    schema_name = snapshot_schema(family_id)
+    async with case.sessions() as write_session, write_session.begin():
+        await write_session.execute(text(f'DELETE FROM "{schema_name}".custom_import_block_query_root'))
+    with pytest.raises(DBAPIError) as raised:
+        await _scoped_root_derived_entries(case, pinned_target)
+    assert getattr(getattr(raised.value, "orig", None), "sqlstate", None) == "21000"
+
+
+async def _assert_compact_root_derived_parity(
+    direct_case,
+    dir_target: PinnedReadTarget,
+    leg_default_scoped: list[tuple],
+    leg_context_scoped: list[tuple],
+    family_id: int,
+) -> None:
+    """Confirm compact root-derived fast path matches legacy and fails closed on missing projection rows."""
+    dir_default_sql, dir_default_scoped = await _scoped_root_derived_entries(direct_case, dir_target)
+    assert "candidate_score_bindings AS MATERIALIZED" in dir_default_sql
+    assert "compact_w_member" in dir_default_sql
+    assert dir_default_scoped == leg_default_scoped and dir_default_scoped
+    dir_ctx_sql, dir_ctx_scoped = await _scoped_root_derived_entries(
+        direct_case,
+        dir_target,
+        context_filters=(ReadFilter("period", "eq", 2024), ReadFilter("segment", "eq", "segment_a")),
+    )
+    assert "candidate_score_bindings AS MATERIALIZED" in dir_ctx_sql
+    assert dir_ctx_scoped == leg_context_scoped
+    await _assert_compact_root_derived_missing_guard(direct_case, dir_target, family_id)
+
+
+async def _legacy_root_derived_baselines(legacy_case, leg_target: PinnedReadTarget) -> tuple[list[tuple], list[tuple]]:
+    _, default_scoped = await _scoped_root_derived_entries(legacy_case, leg_target)
+    _, context_scoped = await _scoped_root_derived_entries(
+        legacy_case,
+        leg_target,
+        context_filters=(ReadFilter("period", "eq", 2024), ReadFilter("segment", "eq", "segment_a")),
+    )
+    return default_scoped, context_scoped
+
+
+async def _run_legacy_derived_baseline(monkeypatch):
     async with _source_case() as legacy_case:
         await _install_compact_schema(legacy_case)
         c_leg, req_leg, pol_leg = await _registered_derived_capture(legacy_case, monkeypatch, idempotency_key="der-leg")
@@ -978,7 +1057,16 @@ async def test_direct_v2_derived_projections_parity(monkeypatch):
                 "families_by_period",
             )
             leg_reads_by_npi = await _grouped_hydration_summary(session, leg_target)
+        leg_default_scoped, leg_context_scoped = await _legacy_root_derived_baselines(legacy_case, leg_target)
+    return leg_out, leg_proj, leg_reads_by_npi, leg_default_scoped, leg_context_scoped
 
+
+@pytest.mark.asyncio
+async def test_direct_v2_derived_projections_parity(monkeypatch):
+    """Direct compact v2 matches legacy on derived query_root/query_child projections and reads."""
+    leg_out, leg_proj, leg_reads_by_npi, leg_default_scoped, leg_context_scoped = await _run_legacy_derived_baseline(
+        monkeypatch
+    )
     async with _source_case() as direct_case:
         await _install_compact_schema(direct_case)
         c_dir, req_dir, pol_dir = await _registered_derived_capture(direct_case, monkeypatch, idempotency_key="der-dir")
@@ -1014,8 +1102,10 @@ async def test_direct_v2_derived_projections_parity(monkeypatch):
                 req_dir.schema_revision_id,
                 "families_by_period",
             )
-            dir_reads_by_npi = await _grouped_hydration_summary(session, dir_target)
-            assert dir_reads_by_npi == leg_reads_by_npi
+            assert await _grouped_hydration_summary(session, dir_target) == leg_reads_by_npi
+        await _assert_compact_root_derived_parity(
+            direct_case, dir_target, leg_default_scoped, leg_context_scoped, family_id
+        )
 
 
 async def _exec_compiled_relation(session, prepared):

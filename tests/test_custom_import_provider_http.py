@@ -319,12 +319,14 @@ async def test_signed_provider_page_uses_one_snapshot_and_checks_empty_result_fi
     setup_statements = [str(statement) for statement, _ in session.reader_setup.executed]
     assert setup_statements[:3] == [
         "SET LOCAL lock_timeout = '250ms'",
-        "SET LOCAL statement_timeout = '5s'",
+        "SET LOCAL statement_timeout = '2s'",
         "SET LOCAL plan_cache_mode = 'force_custom_plan'",
     ]
-    assert len(setup_statements) == 4 and setup_statements[-1].endswith(" IN ACCESS SHARE MODE")
+    assert len(setup_statements) == 5
+    assert setup_statements[3].endswith(" IN ACCESS SHARE MODE")
+    assert setup_statements[4] == "SET LOCAL statement_timeout = '8500ms'"
     assert all(
-        name in setup_statements[-1]
+        name in setup_statements[3]
         for name in ("cms_doctor_education", "provider_directory_profile", "npi_result_generation")
     )
     assert session.reader_setup.nested_transactions == 1

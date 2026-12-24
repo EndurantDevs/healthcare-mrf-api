@@ -8,6 +8,7 @@ import contextlib
 import json
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -39,6 +40,9 @@ logger = logging.getLogger(__name__)
 
 _FUZZY_CANDIDATE_CAP = 300
 _FUZZY_DEFAULT_TIMEOUT_MS = 100
+_NEARBY_FALLBACK_BUDGET_SECONDS = 4.5
+_CLIENT_TIMEOUT_SLACK_SECONDS = 2.0
+_NEARBY_FUZZY_MIN_REMAINING_MS = 250
 _TIERED_RELEVANCE_MAX_WINDOW = 200
 _COMPOUND_SURNAME_PREFIXES = frozenset(
     {
@@ -634,6 +638,75 @@ async def _session_trgm_read_scope(
                     await _restore_local_trgm_settings(connection, previous_pair)
 
 
+async def _apply_local_statement_timeout(connection: Any, timeout_ms: int) -> str | None:
+    if not callable(getattr(connection, "all", None)):
+        return None
+    prior_entries = await connection.all(text("SELECT current_setting('statement_timeout')"))
+    previous_timeout = str(prior_entries[0][0]) if prior_entries else None
+    await connection.all(
+        text("SELECT set_config('statement_timeout', :_fallback_timeout, true)"),
+        _fallback_timeout=f"{int(timeout_ms)}ms",
+    )
+    return previous_timeout
+
+
+async def _restore_local_statement_timeout(connection: Any, previous_timeout: str | None) -> None:
+    if previous_timeout is None or not callable(getattr(connection, "all", None)):
+        return
+    await connection.all(
+        text("SELECT set_config('statement_timeout', :_timeout_prev, true)"),
+        _timeout_prev=previous_timeout,
+    )
+
+
+@contextlib.asynccontextmanager
+async def _session_statement_timeout_scope(
+    database: Any,
+    request_session: Any,
+    *,
+    timeout_ms: int,
+    list_connection_fn: Callable[..., Any] = _provider_list_connection,
+):
+    async with provider_read_savepoint(request_session):
+        async with list_connection_fn(database, None, request_session) as connection:
+            previous_timeout = await _apply_local_statement_timeout(connection, timeout_ms)
+            has_failed = False
+            try:
+                yield connection
+            except BaseException:
+                has_failed = True
+                raise
+            finally:
+                if not has_failed:
+                    await _restore_local_statement_timeout(connection, previous_timeout)
+
+
+@contextlib.asynccontextmanager
+async def _bounded_statement_timeout_scope(
+    database: Any,
+    request_session: Any,
+    *,
+    timeout_ms: int,
+    list_connection_fn: Callable[..., Any] = _provider_list_connection,
+):
+    """Apply a local statement_timeout inside a recoverable savepoint or transaction."""
+    if request_session is not None:
+        async with _session_statement_timeout_scope(
+            database,
+            request_session,
+            timeout_ms=timeout_ms,
+            list_connection_fn=list_connection_fn,
+        ) as connection:
+            yield connection
+        return
+
+    async with list_connection_fn(database, None, None) as connection:
+        transaction_factory = getattr(connection, "transaction", None)
+        async with transaction_factory() if callable(transaction_factory) else contextlib.nullcontext():
+            await _apply_local_statement_timeout(connection, timeout_ms)
+            yield connection
+
+
 @contextlib.asynccontextmanager
 async def bounded_trgm_read_scope(
     database: Any,
@@ -750,7 +823,7 @@ async def fetch_fuzzy_fallback_npis(
     if context.exclude_npis:
         params_by_name["_fuzzy_exclude_npis"] = list(context.exclude_npis)
     try:
-        async with asyncio.timeout((context.timeout_ms / 1000.0) + 0.15):
+        async with asyncio.timeout((context.timeout_ms / 1000.0) + _CLIENT_TIMEOUT_SLACK_SECONDS):
             async with bounded_trgm_read_scope(
                 database,
                 request_session,
@@ -874,7 +947,7 @@ async def fetch_nearby_fuzzy_rows(
     )
     merged_params_by_name = {**context.query_params_by_name, **fuzzy_params_by_name}
     try:
-        async with asyncio.timeout((timeout_ms / 1000.0) + 0.15):
+        async with asyncio.timeout((timeout_ms / 1000.0) + _CLIENT_TIMEOUT_SLACK_SECONDS):
             async with bounded_trgm_read_scope(
                 context.database,
                 context.request_session,
@@ -890,27 +963,59 @@ async def fetch_nearby_fuzzy_rows(
         return []
 
 
-async def _try_nearby_parsed_fallbacks(context: NearbyFallbackContext) -> tuple[list[Any], ParsedProviderQuery]:
+async def _run_nearby_parsed_fallback_candidate(
+    context: NearbyFallbackContext,
+    fallback_query: Any,
+    merged_params_by_name: dict[str, Any],
+    *,
+    remaining_ms: int | None,
+) -> list[Any]:
+    if remaining_ms is None:
+        async with context.list_connection_fn(context.database, None, context.request_session) as connection:
+            return list(await context.fetch_page_fn(connection, fallback_query, merged_params_by_name))
+    async with asyncio.timeout((remaining_ms / 1000.0) + _CLIENT_TIMEOUT_SLACK_SECONDS):
+        async with _bounded_statement_timeout_scope(
+            context.database,
+            context.request_session,
+            timeout_ms=remaining_ms,
+            list_connection_fn=context.list_connection_fn,
+        ) as connection:
+            return list(await context.fetch_page_fn(connection, fallback_query, merged_params_by_name))
+
+
+async def _try_nearby_parsed_fallbacks(
+    context: NearbyFallbackContext,
+    *,
+    deadline: float | None = None,
+) -> tuple[list[Any], ParsedProviderQuery]:
     from api.provider_name_search_sql import parsed_query_filter_clause
+    from process.entity_address_cutover_contract import postgres_sqlstate
 
     parsed_query = context.parsed_query
     if parsed_query is None:
         return [], ParsedProviderQuery(raw="")
     for fallback_parsed in query_fallback_candidates(parsed_query):
+        remaining_ms = None if deadline is None else int((deadline - time.monotonic()) * 1000)
+        if remaining_ms is not None and remaining_ms < _NEARBY_FUZZY_MIN_REMAINING_MS:
+            break
         predicate, fallback_params_by_name = parsed_query_filter_clause("d", fallback_parsed, base_param="q")
         fallback_query = replace(
             context.nearby_query,
             ilike_clause=f"\n            AND {predicate}",
             name_has_trigram=any(len(token) >= 3 for token in fallback_parsed.tokens),
         )
-        async with context.list_connection_fn(context.database, None, context.request_session) as connection:
-            candidate_entries = list(
-                await context.fetch_page_fn(
-                    connection,
-                    fallback_query,
-                    {**context.query_params_by_name, **fallback_params_by_name},
-                )
+        merged_params_by_name = {**context.query_params_by_name, **fallback_params_by_name}
+        try:
+            candidate_entries = await _run_nearby_parsed_fallback_candidate(
+                context, fallback_query, merged_params_by_name, remaining_ms=remaining_ms
             )
+        except sanic.exceptions.ServiceUnavailable:
+            raise
+        except Exception as exc:
+            if isinstance(exc, TimeoutError) or postgres_sqlstate(exc) == "57014":
+                logger.debug("Bounded nearby parsed fallback timed out: %s", exc)
+                break
+            raise
         if candidate_entries:
             return candidate_entries, fallback_parsed
     return [], parsed_query
@@ -919,6 +1024,7 @@ async def _try_nearby_parsed_fallbacks(context: NearbyFallbackContext) -> tuple[
 async def fetch_nearby_rows_with_fallbacks(context: NearbyFallbackContext) -> list[Any]:
     """Fetch nearby rows with zero-hit parsed fallbacks and bounded Stage-2 fuzzy fill."""
 
+    deadline = time.monotonic() + _NEARBY_FALLBACK_BUDGET_SECONDS
     async with context.list_connection_fn(context.database, None, context.request_session) as connection:
         strict_entries = list(
             await context.fetch_page_fn(connection, context.nearby_query, context.query_params_by_name)
@@ -929,9 +1035,13 @@ async def fetch_nearby_rows_with_fallbacks(context: NearbyFallbackContext) -> li
 
     active_parsed = parsed_query
     if not strict_entries:
-        strict_entries, active_parsed = await _try_nearby_parsed_fallbacks(context)
+        strict_entries, active_parsed = await _try_nearby_parsed_fallbacks(context, deadline=deadline)
     strict_identities = _nearby_identities(strict_entries)
     if not should_run_stage2_fuzzy(active_parsed, len(strict_identities), context.limit):
+        return strict_entries
+
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    if remaining_ms < _NEARBY_FUZZY_MIN_REMAINING_MS:
         return strict_entries
 
     fuzzy_candidate_query = (
@@ -946,7 +1056,11 @@ async def fetch_nearby_rows_with_fallbacks(context: NearbyFallbackContext) -> li
             active_parsed,
         )
     )
-    fuzzy_entries = await fetch_nearby_fuzzy_rows(context, fuzzy_candidate_query)
+    fuzzy_entries = await fetch_nearby_fuzzy_rows(
+        context,
+        fuzzy_candidate_query,
+        timeout_ms=min(_FUZZY_DEFAULT_TIMEOUT_MS, remaining_ms),
+    )
     return _append_capped_nearby_fuzzy_entries(
         strict_entries,
         fuzzy_entries,

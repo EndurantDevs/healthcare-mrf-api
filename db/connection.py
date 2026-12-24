@@ -8,6 +8,7 @@ import asyncio
 import contextvars
 import inspect
 import os
+import re
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
@@ -303,6 +304,35 @@ def _pool_recycle_seconds() -> int:
     return parsed
 
 
+def _reader_tuning_settings() -> dict[str, str]:
+    """Validate optional Reader PostgreSQL GUC overrides for cold geo queries."""
+    setting_by_name: dict[str, str] = {}
+    work_mem = (os.getenv("HLTHPRT_DB_READER_WORK_MEM") or "").strip()
+    if work_mem:
+        if not re.fullmatch(r"[1-9][0-9]*(?:kB|MB|GB)", work_mem):
+            raise ValueError("HLTHPRT_DB_READER_WORK_MEM must be a valid PostgreSQL memory size")
+        setting_by_name["work_mem"] = work_mem
+    parallel_workers = (os.getenv("HLTHPRT_DB_READER_MAX_PARALLEL_WORKERS_PER_GATHER") or "").strip()
+    if parallel_workers:
+        if not re.fullmatch(r"[0-9]+", parallel_workers) or int(parallel_workers) > 16:
+            raise ValueError("HLTHPRT_DB_READER_MAX_PARALLEL_WORKERS_PER_GATHER must be between 0 and 16")
+        setting_by_name["max_parallel_workers_per_gather"] = parallel_workers
+    return setting_by_name
+
+
+def _server_connect_args(driver: str, *, is_reader: bool) -> dict[str, Any] | None:
+    """Build driver-specific startup GUC connect_args for API server pools."""
+    setting_by_name: dict[str, str] = {"jit": "off"}
+    if is_reader:
+        setting_by_name.update(_reader_tuning_settings())
+    if driver == "postgresql+asyncpg":
+        return {"server_settings": setting_by_name}
+    if driver == "postgresql+psycopg":
+        guc_flags = " ".join(f"-c {key}={val}" for key, val in setting_by_name.items())
+        return {"options": f"{os.getenv('PGOPTIONS', '')} {guc_flags}".strip()}
+    return None
+
+
 def _engine_connect_options(
     driver: str,
     *,
@@ -323,11 +353,9 @@ def _engine_connect_options(
         options_by_name["execution_options"] = {"postgresql_readonly": True}
     if is_http_server:
         # API queries do not amortize JIT; startup settings also cover new pool connections.
-        if driver == "postgresql+asyncpg":
-            options_by_name["connect_args"] = {"server_settings": {"jit": "off"}}
-        elif driver == "postgresql+psycopg":
-            server_options = f"{os.getenv('PGOPTIONS', '')} -c jit=off".strip()
-            options_by_name["connect_args"] = {"options": server_options}
+        connect_args_by_name = _server_connect_args(driver, is_reader=bool(reader_login))
+        if connect_args_by_name is not None:
+            options_by_name["connect_args"] = connect_args_by_name
     default_prepared = (
         _DEFAULT_API_PREPARED_STATEMENT_CACHE_SIZE if is_http_server else _DEFAULT_WORKER_PREPARED_STATEMENT_CACHE_SIZE
     )
@@ -766,6 +794,26 @@ class Database:
                 session.info.pop("snapshot_claims_dictionary_tables", None)
                 session.info.pop("_reader_metadata_cache", None)
 
+    async def _open_pinned_request_reader(self, request, *, independent: bool = False):
+        """Open a fresh Reader and pin serving locks, retrying once on transient 55P03 lock contention."""
+        from process.entity_address_cutover_contract import postgres_sqlstate
+
+        for attempt in range(2):
+            scope = self.reader_session(independent=independent)
+            session = await scope.__aenter__()
+            request.ctx._sa_reader_scope = scope
+            request.ctx.sa_session = request.ctx.session = session
+            try:
+                await self._pin_request_reader(request, session)
+            except BaseException as exc:
+                await self._close_request_session(request, success=False)
+                if attempt == 0 and postgres_sqlstate(exc) == "55P03":
+                    await asyncio.sleep(0.05)
+                    continue
+                raise
+            return session
+        raise RuntimeError("Request Reader binding exhausted")
+
     async def bind_request_reader(self, request):
         """Replace only this request's unused ordinary session with a genuine Reader."""
         session = getattr(request.ctx, "sa_session", None)
@@ -782,22 +830,14 @@ class Database:
         ):
             raise RuntimeError("Request Reader requires an unused request-owned session")
         await self._close_request_session(request, success=False)
-        scope = self.reader_session(independent=True)
-        session = await scope.__aenter__()
-        request.ctx._sa_reader_scope = scope
-        request.ctx.sa_session = request.ctx.session = session
-        try:
-            await self._pin_request_reader(request, session)
-        except BaseException:
-            await self._close_request_session(request, success=False)
-            raise
-        return session
+        return await self._open_pinned_request_reader(request, independent=True)
 
     async def _pin_request_reader(self, request, session):
         """Pin provider names before claims setup freezes the request snapshot."""
         from api.reference_family_reads import pin_claims_reader
 
-        if getattr(request, "path", "").startswith(
+        path = getattr(request, "path", "")
+        if path.startswith(
             (
                 "/api/v1/npi",
                 "/api/v1/extensions/custom-import/providers",
@@ -807,12 +847,12 @@ class Database:
             await self._pin_provider_reader(session)
         await pin_claims_reader(session)
 
-    async def _pin_provider_reader(self, session):
+    async def _pin_provider_reader(self, session, *, statement_timeout=None):
         """Pin serving names while the owning Reader has not taken a data snapshot."""
         from api.endpoint.npi import _runtime_db_schema
         from api.provider_profile_snapshot import _prepare_provider_reader
 
-        await _prepare_provider_reader(session, _runtime_db_schema(), fresh=True)
+        await _prepare_provider_reader(session, _runtime_db_schema(), fresh=True, statement_timeout=statement_timeout)
 
     @asynccontextmanager
     async def _prepared_reader_session(self, reader, temporary_setup):
@@ -1069,34 +1109,27 @@ class Database:
                 self.is_api_reader_enabled() and self._is_pinned_read_path(request_path)
             ) or request_path.rstrip("/") == "/control/v1/plan-pricing/code-projection"
             if is_pinned_reader:
-                scope = self.reader_session()
-                session = await scope.__aenter__()
-                request.ctx._sa_reader_scope = scope
+                from sanic.exceptions import ServiceUnavailable
+                from sqlalchemy.exc import SQLAlchemyError
+
+                try:
+                    await self._open_pinned_request_reader(request, independent=False)
+                except (RuntimeError, SQLAlchemyError) as failure:
+                    from api.custom_import_read_http import _log_failure
+                    from api.signed_request_reader import _remember_reader_failure
+
+                    _remember_reader_failure(failure, request, None, self, boundary="claims_pin")
+                    _log_failure(failure)
+                    await self._close_request_session(request, success=False)
+                    raise ServiceUnavailable("Pricing snapshot is temporarily unavailable") from None
             else:
                 if self.session_factory is None:
                     await self.connect()
                 assert self.session_factory is not None
                 session = self.session_factory()
                 request.ctx._sa_session_token = _SESSION.set(session)
-            request.ctx.sa_session = session
-            request.ctx.session = session
-            if is_pinned_reader:
-                from sanic.exceptions import ServiceUnavailable
-                from sqlalchemy.exc import SQLAlchemyError
-
-                try:
-                    await self._pin_request_reader(request, session)
-                except (RuntimeError, SQLAlchemyError) as failure:
-                    from api.custom_import_read_http import _log_failure
-                    from api.signed_request_reader import _remember_reader_failure
-
-                    _remember_reader_failure(failure, request, session, self, boundary="claims_pin")
-                    _log_failure(failure)
-                    await self._close_request_session(request, success=False)
-                    raise ServiceUnavailable("Pricing snapshot is temporarily unavailable") from None
-                except BaseException:
-                    await self._close_request_session(request, success=False)
-                    raise
+                request.ctx.sa_session = session
+                request.ctx.session = session
 
         @app.middleware("response")
         async def _cleanup_session(request, response):

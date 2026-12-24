@@ -175,6 +175,95 @@ def test_grouped_projection_and_raw_filters_compile_only_checked_block_roles(ent
     assert "canonical_child_key COLLATE" in sql
 
 
+@pytest.mark.filterwarnings("error:.*:sqlalchemy.exc.SAWarning")
+@pytest.mark.parametrize("explicit_period", [False, True])
+@pytest.mark.parametrize("with_root_context", [False, True])
+def test_compact_root_derived_uses_query_root_pk(explicit_period, with_root_context):
+    from sqlalchemy import BigInteger, column, table
+
+    from process.custom_import import grouped_read
+    from tests import custom_import_grouped_child_support as fixture
+
+    context = _block_context()
+    native_scope = select(column("npi_code", BigInteger)).select_from(table("native_eligible_geo"))
+    context_filters = []
+    if explicit_period:
+        context_filters.append(read_core.ReadFilter("period", "eq", 2024))
+    if with_root_context:
+        context_filters.append(read_core.ReadFilter("segment", "eq", "segment_a"))
+    prepared = grouped_read.prepare_relation(
+        context,
+        replace(
+            fixture.query(
+                context_filters=tuple(context_filters),
+                filters=(
+                    read_core.ReadFilter("root_cost", "gte", "4.5"),
+                    read_core.ReadFilter("root_quality", "gte", 3),
+                ),
+                order_terms=(read_core.ReadOrderTerm("root_cost", "asc", "last"),),
+                require_match=True,
+            ),
+            grouped_child_query=None,
+        ),
+        read_core.ExtensionReadScope("synthetic"),
+        native_entity_scope=native_scope,
+    )
+    sql = str(prepared.statement.compile(dialect=postgresql.dialect(), linting=FROM_LINTING))
+    assert "candidate_score_bindings AS MATERIALIZED" in sql
+    assert "candidate_selected_values AS MATERIALIZED" in sql
+    assert "projected_score_values AS MATERIALIZED" in sql
+    assert "mrf.custom_import_winner" not in sql
+    assert "compact_w_missing_guard" in sql and "compact_f_missing_guard" in sql
+    assert "compact_w_member" in sql and "compact_f_member" in sql
+    assert ("compact_helper_w" in sql) is (not explicit_period)
+    assert sql.count("LEFT OUTER JOIN (SELECT ci_snapshot_19.custom_import_block_query_root.") == 1
+    assert (
+        "family_block_custom_import_derived_root.entity_binding_id = candidate_selected_values.entity_binding_id" in sql
+    )
+    assert "family_block_custom_import_derived_root.selected_value = candidate_selected_values.selected_value" in sql
+    if with_root_context:
+        missing_guard_section, member_section = sql.split("compact_w_member", 1)
+        assert "segment_a" not in missing_guard_section
+        assert "raw_field_7" in member_section
+
+
+@pytest.mark.filterwarnings("error:.*:sqlalchemy.exc.SAWarning")
+def test_compact_root_derived_falls_back_on_raw_metrics():
+    from sqlalchemy import BigInteger, column, table
+
+    from process.custom_import import grouped_read
+    from tests import custom_import_grouped_child_support as fixture
+
+    context = _block_context()
+    native_scope = select(column("npi_code", BigInteger)).select_from(table("native_eligible_geo"))
+    direct_values = _prepare(
+        context,
+        filters=(read_core.ReadFilter("root_cost", "gte", "4.5"),),
+        order_terms=(read_core.ReadOrderTerm("root_cost", "asc", "last"),),
+        entity_values=("1234567893",),
+    )
+    assert "candidate_score_bindings AS MATERIALIZED" not in str(
+        direct_values.statement.compile(dialect=postgresql.dialect(), linting=FROM_LINTING)
+    )
+    raw_metric = grouped_read.prepare_relation(
+        context,
+        replace(
+            fixture.query(
+                context_filters=(read_core.ReadFilter("segment", "eq", "segment_a"),),
+                filters=(read_core.ReadFilter("root_cost", "gte", "4.5"), read_core.ReadFilter("score", "gte", 1)),
+                order_terms=(read_core.ReadOrderTerm("root_cost", "asc", "last"),),
+                require_match=True,
+            ),
+            grouped_child_query=None,
+        ),
+        read_core.ExtensionReadScope("synthetic"),
+        native_entity_scope=native_scope,
+    )
+    assert "candidate_score_bindings AS MATERIALIZED" not in str(
+        raw_metric.statement.compile(dialect=postgresql.dialect(), linting=FROM_LINTING)
+    )
+
+
 @pytest.mark.filterwarnings("error:SELECT statement has a cartesian product:sqlalchemy.exc.SAWarning")
 def test_identity_count_and_selected_winner_compile_without_legacy_deferred_payloads():
     context = _block_context()

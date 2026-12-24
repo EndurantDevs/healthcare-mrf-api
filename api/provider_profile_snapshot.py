@@ -3,6 +3,7 @@
 """Keep one provider response on stable serving relations and one read snapshot."""
 
 import asyncio
+import os
 import re
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
@@ -520,12 +521,34 @@ def provider_snapshot_names(schema):
     return tuple((schema, name) for name in sorted(set((*_COMMON_TABLES, *_DETAIL_TABLES, *_GEO_TABLES))))
 
 
-async def lock_reader_relations(session, relation_names):
+_DEFAULT_READER_STATEMENT_TIMEOUT = "8500ms"
+_READER_TIMEOUT_PATTERN = re.compile(r"^[1-9][0-9]*(?:ms|s|min)$")
+
+
+def _reader_statement_timeout(statement_timeout: str | None = None) -> str:
+    """Return a validated non-zero post-lock statement_timeout for pinned provider readers."""
+    raw = (
+        os.getenv("HLTHPRT_DB_READER_STATEMENT_TIMEOUT", _DEFAULT_READER_STATEMENT_TIMEOUT)
+        if statement_timeout is None
+        else statement_timeout
+    )
+    candidate = raw.strip() if isinstance(raw, str) else ""
+    if not candidate:
+        candidate = _DEFAULT_READER_STATEMENT_TIMEOUT
+    if _READER_TIMEOUT_PATTERN.fullmatch(candidate) is None:
+        raise ValueError("provider_reader_statement_timeout_invalid")
+    return candidate
+
+
+async def lock_reader_relations(session, relation_names, *, statement_timeout: str | None = None):
     """Lock optional names before SELECT can freeze a repeatable-read snapshot."""
     await session.execute(text("SET LOCAL lock_timeout = '250ms'"))
-    await session.execute(text("SET LOCAL statement_timeout = '5s'"))
+    await session.execute(text("SET LOCAL statement_timeout = '2s'"))
     await session.execute(text("SET LOCAL plan_cache_mode = 'force_custom_plan'"))
-    return await lock_optional_reader_relations(session, relation_names)
+    locked = await lock_optional_reader_relations(session, relation_names)
+    read_timeout = _reader_statement_timeout(statement_timeout)
+    await session.execute(text(f"SET LOCAL statement_timeout = '{read_timeout}'"))
+    return locked
 
 
 async def lock_optional_reader_relations(session, relation_names, *, nowait=False):
@@ -568,7 +591,7 @@ async def lock_optional_reader_relations(session, relation_names, *, nowait=Fals
     return relations_by_name
 
 
-async def _prepare_provider_reader(session, schema, *, fresh=False, table_names=None):
+async def _prepare_provider_reader(session, schema, *, fresh=False, table_names=None, statement_timeout=None):
     """Pin a fresh Reader or reuse names locked by request middleware."""
     if "provider_profile_relations" in session.info:
         return
@@ -577,7 +600,11 @@ async def _prepare_provider_reader(session, schema, *, fresh=False, table_names=
     relation_names = (
         provider_snapshot_names(schema) if table_names is None else ((schema, name) for name in table_names)
     )
-    session.info["provider_profile_relations"] = await lock_reader_relations(session, relation_names)
+    session.info["provider_profile_relations"] = (
+        await lock_reader_relations(session, relation_names)
+        if statement_timeout is None
+        else await lock_reader_relations(session, relation_names, statement_timeout=statement_timeout)
+    )
 
 
 def _require_named_relations(schema, table_names, relation_availability):

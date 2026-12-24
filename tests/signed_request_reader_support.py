@@ -45,7 +45,9 @@ def _transport_session(session):
         sql = str(statement)
         if sql in {
             "SET LOCAL lock_timeout = '250ms'",
+            "SET LOCAL statement_timeout = '2s'",
             "SET LOCAL statement_timeout = '5s'",
+            "SET LOCAL statement_timeout = '8500ms'",
             "SET LOCAL plan_cache_mode = 'force_custom_plan'",
             "SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only')",
         } or (sql.startswith("LOCK TABLE ") and sql.endswith(" IN ACCESS SHARE MODE")):

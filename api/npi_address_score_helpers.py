@@ -660,11 +660,13 @@ def _non_overlapping_facility_ownership_sql(
 ) -> str:
     """Block overlapping facility_anchor rows from satisfying score thresholds owned by an npi row."""
     owner_npi = f"COALESCE({alias}.npi, {alias}.inferred_npi)" if has_inferred_npi else f"{alias}.npi"
+    coalesced_match = f"AND COALESCE(_own.npi, _own.inferred_npi) = {owner_npi} " if has_inferred_npi else ""
     return (
         f"(COALESCE({alias}.entity_type, 'npi') <> 'facility_anchor' "
         f"OR NOT EXISTS ("
         f"SELECT 1 FROM {address_table_sql} AS _own "
         f"WHERE _own.npi = {owner_npi} "
+        f"{coalesced_match}"
         f"AND _own.address_key = {alias}.address_key "
         f"AND _own.entity_type = 'npi' "
         f"AND _own.type IN ('primary', 'secondary', 'practice', 'site')"
@@ -680,6 +682,7 @@ def _projection_facility_ownership_guard_sql(
 ) -> str:
     """Exclude projection rows backed by a facility_anchor whose (npi, address_key) has an npi row."""
     fac_npi = "COALESCE(_fac.npi, _fac.inferred_npi)" if has_inferred_npi else "_fac.npi"
+    coalesced_match = f"AND COALESCE(_own.npi, _own.inferred_npi) = {fac_npi} " if has_inferred_npi else ""
     return (
         f"NOT EXISTS ("
         f"SELECT 1 FROM {address_table_sql} AS _fac "
@@ -688,6 +691,7 @@ def _projection_facility_ownership_guard_sql(
         f"AND EXISTS ("
         f"SELECT 1 FROM {address_table_sql} AS _own "
         f"WHERE _own.npi = {fac_npi} "
+        f"{coalesced_match}"
         f"AND _own.address_key = _fac.address_key "
         f"AND _own.entity_type = 'npi' "
         f"AND _own.type IN ('primary', 'secondary', 'practice', 'site')"
