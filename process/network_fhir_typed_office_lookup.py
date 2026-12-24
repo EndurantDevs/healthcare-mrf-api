@@ -6,7 +6,7 @@ import importlib
 import time
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 
@@ -19,6 +19,7 @@ from process.network_phase_transactions import (
     phase_address_descriptor,
     phase_savepoint,
     phase_source_sql,
+    register_phase_rollback_cleanup,
 )
 from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
@@ -432,6 +433,85 @@ class _AddressScanContext:
     requested: str
     verified_name: str
     supports_chunked: bool
+    parallel_schema: str | None = None
+
+
+async def _drop_scratch_schema_safely(connection, quoted_schema: str) -> None:
+    is_closed = hasattr(connection, "is_closed") and connection.is_closed()
+    in_tx = hasattr(connection, "is_in_transaction") and connection.is_in_transaction()
+    if is_closed or in_tx:
+        return
+    with suppress(Exception):
+        async with connection.transaction():
+            await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")
+
+
+@asynccontextmanager
+async def _parallel_lookup_schema(connection):
+    """Allocate a short-lived schema for an UNLOGGED requested table enabling Parallel Hash Join."""
+    can_create = bool(
+        isinstance(connection, asyncpg.Connection)
+        and await connection.fetchval(
+            "SELECT pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'CREATE')"
+        )
+    )
+    if not can_create:
+        yield None
+        return
+    quoted_schema = _identifier("typed_lookup_scratch_" + uuid4().hex)
+    await connection.execute(f"CREATE SCHEMA {quoted_schema}")
+
+    async def _cleanup_after_rollback() -> None:
+        # Always drop on rollback: a phase commit during scan can commit CREATE while a later rollback undoes DROP.
+        await _drop_scratch_schema_safely(connection, quoted_schema)
+
+    register_phase_rollback_cleanup(connection, _cleanup_after_rollback)
+    has_failed = False
+    try:
+        yield quoted_schema
+    except BaseException:
+        has_failed = True
+        raise
+    finally:
+        if has_failed:
+            if not (hasattr(connection, "is_closed") and connection.is_closed()):
+                with suppress(asyncpg.PostgresError, asyncpg.InterfaceError):
+                    await drain_operation(
+                        connection.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE"),
+                        preserve_cancellation=True,
+                    )
+        else:
+            await drain_operation(
+                connection.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE"),
+                preserve_cancellation=True,
+            )
+
+
+async def _materialize_parallel_requested(
+    connection, parallel_schema: str, requested: str, bounds, *, row_count: int | None = None
+) -> str:
+    """Copy one scan partition into an UNLOGGED non-temp relation so workers run Parallel Hash Join."""
+    target_rel = f"{parallel_schema}.requested"
+    where_sql = ""
+    arguments = ()
+    if bounds is not None:
+        where_sql = (
+            " WHERE (provider_id,address_key)>($1::text,$2::uuid) AND (provider_id,address_key)<=($3::text,$4::uuid)"
+        )
+        arguments = bounds
+    started = time.monotonic()
+    await connection.execute(f"DROP TABLE IF EXISTS {target_rel}")
+    async with optional_build_settings_scope(connection):
+        await connection.execute(
+            f"CREATE UNLOGGED TABLE {target_rel} WITH (autovacuum_enabled = false) AS "
+            f"SELECT provider_id,address_key FROM {requested}{where_sql}",
+            *arguments,
+        )
+        await connection.execute(f"ANALYZE {target_rel}")
+    metrics = None if row_count is None else {"rows": row_count}
+    log_substep_elapsed("address_scan_materialize", time.monotonic() - started, metrics=metrics)
+    return target_rel
 
 
 def _address_scan_block_ranges(total_blocks: int) -> list:
@@ -447,13 +527,20 @@ async def _run_address_scan_partition(context: _AddressScanContext, *, partition
     verifier = context.verifier_cls()
     if hasattr(verifier, "reserve_requested"):
         verifier.reserve_requested(partition_count)
-    req_sql = f"SELECT provider_id::text,address_key::uuid FROM {context.requested}"
+    scan_requested = context.requested
+    scan_bounds = bounds
+    if context.parallel_schema is not None:
+        scan_requested = await _materialize_parallel_requested(
+            context.connection, context.parallel_schema, context.requested, bounds, row_count=partition_count
+        )
+        scan_bounds = None
+    req_sql = f"SELECT provider_id::text,address_key::uuid FROM {scan_requested}"
     req_args = ()
-    if bounds is not None:
+    if scan_bounds is not None:
         req_sql += (
             " WHERE (provider_id,address_key)>($1::text,$2::uuid) AND (provider_id,address_key)<=($3::text,$4::uuid)"
         )
-        req_args = bounds
+        req_args = scan_bounds
     async with optional_build_settings_scope(context.connection):
         await copy_from_query_to_consumer(
             context.connection, req_sql, *req_args, consume=verifier.feed_requested_copy_bytes
@@ -465,8 +552,8 @@ async def _run_address_scan_partition(context: _AddressScanContext, *, partition
         context.ranges,
         context.address_cols,
         verifier,
-        context.requested,
-        bounds,
+        scan_requested,
+        scan_bounds,
     )
     await _drain_verified_scan_matches(
         context.connection, context.verified_name, verifier, supports_chunked=context.supports_chunked
@@ -481,45 +568,57 @@ async def _verified_address_matches_scan(
     initial_address = await phase_source_sql(connection, address_source)
     ranges = _address_scan_block_ranges(await _relation_block_count(connection, initial_address))
     supports_chunked = _supports_chunked_scan(verifier_cls)
-    context = _AddressScanContext(
-        connection, address_source, ranges, address_cols, verifier_cls, requested, verified_name, supports_chunked
-    )
     partition_rows = _scan_partition_rows(verifier_cls)
     scan_started = time.monotonic()
-    if requested_count <= partition_rows:
-        await _run_address_scan_partition(context, partition_count=requested_count, bounds=None)
+    async with _parallel_lookup_schema(connection) as parallel_schema:
+        context = _AddressScanContext(
+            connection,
+            address_source,
+            ranges,
+            address_cols,
+            verifier_cls,
+            requested,
+            verified_name,
+            supports_chunked,
+            parallel_schema,
+        )
+        parallel_flag = int(parallel_schema is not None)
+        if requested_count <= partition_rows:
+            await _run_address_scan_partition(context, partition_count=requested_count, bounds=None)
+            log_substep_elapsed(
+                "address_scan",
+                time.monotonic() - scan_started,
+                metrics={
+                    "rows": requested_count,
+                    "partitions": 1,
+                    "chunks_per_partition": len(ranges),
+                    "total_scans": len(ranges),
+                    "parallel_req": parallel_flag,
+                },
+            )
+            return
+        partition_count_seen = 0
+        after = "", UUID(int=0)
+        while True:
+            upper_bound, partition_count = await _next_requested_page_bound_with_count(
+                connection, requested, after, page_rows=partition_rows
+            )
+            if upper_bound is None:
+                break
+            partition_count_seen += 1
+            await _run_address_scan_partition(context, partition_count=partition_count, bounds=(*after, *upper_bound))
+            after = upper_bound
         log_substep_elapsed(
             "address_scan",
             time.monotonic() - scan_started,
             metrics={
                 "rows": requested_count,
-                "partitions": 1,
+                "partitions": partition_count_seen,
                 "chunks_per_partition": len(ranges),
-                "total_scans": len(ranges),
+                "total_scans": partition_count_seen * len(ranges),
+                "parallel_req": parallel_flag,
             },
         )
-        return
-    partition_count_seen = 0
-    after = "", UUID(int=0)
-    while True:
-        upper_bound, partition_count = await _next_requested_page_bound_with_count(
-            connection, requested, after, page_rows=partition_rows
-        )
-        if upper_bound is None:
-            break
-        partition_count_seen += 1
-        await _run_address_scan_partition(context, partition_count=partition_count, bounds=(*after, *upper_bound))
-        after = upper_bound
-    log_substep_elapsed(
-        "address_scan",
-        time.monotonic() - scan_started,
-        metrics={
-            "rows": requested_count,
-            "partitions": partition_count_seen,
-            "chunks_per_partition": len(ranges),
-            "total_scans": partition_count_seen * len(ranges),
-        },
-    )
 
 
 async def _can_use_verified_lookup(connection, owned_workspace):
