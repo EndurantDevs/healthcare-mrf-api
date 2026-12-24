@@ -94,6 +94,8 @@ def test_payer_plan_discovery_contract_preserves_missing_plans():
     operation = document["paths"]["/hospital-prices/facilities/{hospital_id}/payer-plans"]["get"]
     assert {parameter["name"] for parameter in operation["parameters"]} == {
         "hospital_id",
+        "payer_name",
+        "plan_name",
         "version_id",
         "cursor",
         "limit",
