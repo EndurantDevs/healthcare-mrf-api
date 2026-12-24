@@ -4,7 +4,7 @@
 
 from dataclasses import replace
 
-from sqlalchemy import Select, and_, case, inspect, literal, select, true
+from sqlalchemy import BigInteger, Select, String, and_, case, cast, column, inspect, literal, select, table, true
 from sqlalchemy.orm import aliased
 
 from db.models.custom_import import CustomImportChildRevision, CustomImportEntityBinding, CustomImportWinner
@@ -454,6 +454,48 @@ def _compact_projected_child_cte(context, plan, matched, child_derived_fields, r
         .where(_has_required_row(selected_child, query_root.c.entity_binding_id.is_not(None)))
     )
     return projected_stmt.cte("projected_score_values").prefix_with("MATERIALIZED")
+
+
+def compact_child_prefilter(context, plan, derived_fields):
+    """Build typed bounded candidate-NPI prefilter statements for selective compact child-key reads."""
+    if not plan.require_match:
+        return None
+    key_identity = _compact_child_projection_eligible(context, plan, derived_fields)
+    if key_identity is None:
+        return None
+    _collection_slot, canonical_key, key_hash = key_identity
+    tables = context.family_block_binding.tables_by_role
+    key_dict = tables["key_dictionary"]
+    query_child = tables["query_child"]
+    join_clauses = [query_child.c.key_rank == key_dict.c.key_rank]
+    if plan.selected_value is not None:
+        join_clauses.append(
+            query_child.c.selected_value == literal(plan.selected_value, type_=query_child.c.selected_value.type)
+        )
+    binding_rows_statement = (
+        select(query_child.c.entity_binding_id.label("entity_binding_id"))
+        .select_from(key_dict.join(query_child, and_(*join_clauses)))
+        .where(
+            key_dict.c.child_key_sha256 == key_hash,
+            key_dict.c.canonical_child_key.collate("C") == canonical_key,
+        )
+    )
+    entity = context.model(CustomImportEntityBinding)
+    binding_ref = table("_import_prefilter_bindings", column("entity_binding_id", BigInteger))
+    entity_lateral = (
+        select(cast(entity.canonical_value, BigInteger).label("npi"))
+        .where(
+            entity.entity_binding_id == binding_ref.c.entity_binding_id,
+            entity.dataset_id == context.target.dataset_id,
+            entity.adapter_id == "npi",
+            entity.canonical_value.op("~")(literal("^[0-9]{10}$", type_=String())),
+        )
+        .correlate(binding_ref)
+        .offset(0)
+        .lateral("_import_prefilter_entity")
+    )
+    entity_lookup_statement = select(entity_lateral.c.npi).select_from(binding_ref.join(entity_lateral, true()))
+    return core.NpiEntityPrefilter(binding_rows_statement, entity_lookup_statement)
 
 
 def compact_child_relation_statement(context, plan, entity_values, derived_fields):

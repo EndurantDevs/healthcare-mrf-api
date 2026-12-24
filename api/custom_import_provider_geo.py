@@ -26,6 +26,7 @@ from api.custom_import_provider_sql import (
     SECONDARY_ORDER_PARAMETER_PREFIX,
     ComposedOrderTerm,
     ProviderImportQuery,
+    compile_npi_entity_prefilter,
     compile_npi_entity_relation,
 )
 from api.network_address_scope import current_network_address_scope
@@ -170,6 +171,7 @@ class _DualGeoScopePreparer:
                 secondary_prepared.statement, parameter_prefix=SECONDARY_ORDER_PARAMETER_PREFIX
             ),
             composed_order_terms=composed_terms,
+            prefilter_compiled=compile_npi_entity_prefilter(primary_prepared.prefilter),
         )
 
 
@@ -392,12 +394,23 @@ async def _prepare_secondary_order_import(
             order_prepared.statement, parameter_prefix=SECONDARY_ORDER_PARAMETER_PREFIX
         ),
         composed_order_terms=composed_terms,
+        prefilter_compiled=compile_npi_entity_prefilter(primary_prepared.prefilter),
     )
     order_scope_preparer = _ProviderScopePreparer(
         session, order_service, authorization, order_pinned_target, order_query, order_prepared, use_default_roots=False
     )
     dual_preparer = _DualGeoScopePreparer(primary_scope_preparer, order_scope_preparer, parsed.composed_order)
     return order_pinned_target, import_query, dual_preparer
+
+
+def _single_import_context(prepared: Any, require_match: bool) -> ProviderImportQuery:
+    """Compile one primary imported relation with any optional read-core prefilter."""
+    return ProviderImportQuery(
+        prepared,
+        compile_npi_entity_relation(prepared.statement),
+        require_match,
+        prefilter_compiled=compile_npi_entity_prefilter(prepared.prefilter),
+    )
 
 
 async def _read_geo_payload(request, session, parsed, verified, cursor_secret, trusted_now):
@@ -422,7 +435,7 @@ async def _read_geo_payload(request, session, parsed, verified, cursor_secret, t
             session, parsed, verified, authorization, prepared, primary_scope_preparer
         )
     else:
-        context = ProviderImportQuery(prepared, compile_npi_entity_relation(prepared.statement), query.require_match)
+        context = _single_import_context(prepared, query.require_match)
         scope_preparer = primary_scope_preparer
     binding = _GeoCursorBinding(
         session,

@@ -328,7 +328,8 @@ def _child_predicates(plan):
 def prepare_relation(context, query, scope, *, native_entity_scope=None, use_default_roots=False):
     """Return one deduplicated NPI and one explicit-group ordering tuple."""
 
-    from process.custom_import.grouped_query import relation_statement
+    from process.custom_import.grouped_projection_query import compact_child_prefilter
+    from process.custom_import.grouped_query import _stored_fields, relation_statement
 
     plan = normalize_plan(context, query, scope)
     entity_values = query.entity_values
@@ -336,12 +337,15 @@ def prepare_relation(context, query, scope, *, native_entity_scope=None, use_def
         entity_values = core._native_entity_values(native_entity_scope, entity_values)
         if use_default_roots and plan.selected_value is None and query.require_match:
             plan = replace(plan, use_default_roots=True)
+    _fields, derived_fields = _stored_fields(context, plan)
+    prefilter = compact_child_prefilter(context, plan, derived_fields)
     return core.PreparedNpiEntityRelation(
         relation_statement(context, plan, entity_values),
         plan.order_terms,
         plan.fingerprint,
         core._scope_digest(scope),
         plan.require_match,
+        prefilter=prefilter,
     )
 
 

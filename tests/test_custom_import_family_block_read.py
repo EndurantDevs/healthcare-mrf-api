@@ -177,6 +177,60 @@ def test_grouped_projection_and_raw_filters_compile_only_checked_block_roles(ent
 
 @pytest.mark.filterwarnings("error:.*:sqlalchemy.exc.SAWarning")
 @pytest.mark.parametrize("explicit_period", [False, True])
+def test_compact_child_prefilter_builds_index_only_binding_and_lateral_entity_queries(explicit_period):
+    from sqlalchemy import BigInteger, column, table
+
+    from api.custom_import_provider_sql import compile_npi_entity_prefilter
+    from process.custom_import import grouped_read
+    from tests import custom_import_grouped_child_support as fixture
+
+    context = _block_context()
+    native_scope = select(column("npi_code", BigInteger)).select_from(table("native_eligible_geo"))
+    context_filters = [read_core.ReadFilter("service_code", "eq", "chosen")]
+    if explicit_period:
+        context_filters.append(read_core.ReadFilter("period", "eq", 2024))
+    prepared = grouped_read.prepare_relation(
+        context,
+        fixture.query(
+            context_filters=tuple(context_filters),
+            filters=(),
+            order_terms=None,
+            require_match=True,
+        ),
+        read_core.ExtensionReadScope("synthetic"),
+        native_entity_scope=native_scope,
+    )
+    assert prepared.prefilter is not None
+    binding_sql = str(
+        prepared.prefilter.binding_rows_statement.compile(dialect=postgresql.dialect(), linting=FROM_LINTING)
+    )
+    lookup_sql = str(
+        prepared.prefilter.entity_lookup_statement.compile(dialect=postgresql.dialect(), linting=FROM_LINTING)
+    )
+    assert "custom_import_block_key" in binding_sql and "custom_import_block_query_child" in binding_sql
+    assert "key_variant" not in binding_sql
+    assert ("selected_value =" in binding_sql) is explicit_period
+    assert "JOIN LATERAL" in lookup_sql and "OFFSET " in lookup_sql and "custom_import_entity_binding" in lookup_sql
+    compiled = compile_npi_entity_prefilter(prepared.prefilter)
+    assert compiled is not None
+    assert set(compiled.binding_rows.values).isdisjoint(compiled.entity_lookup.values)
+
+    optional_prepared = grouped_read.prepare_relation(
+        context,
+        fixture.query(
+            context_filters=(read_core.ReadFilter("service_code", "eq", "chosen"),),
+            filters=(),
+            order_terms=(read_core.ReadOrderTerm("output_cost", "desc", "last"),),
+            require_match=False,
+        ),
+        read_core.ExtensionReadScope("synthetic"),
+        native_entity_scope=native_scope,
+    )
+    assert optional_prepared.prefilter is None
+
+
+@pytest.mark.filterwarnings("error:.*:sqlalchemy.exc.SAWarning")
+@pytest.mark.parametrize("explicit_period", [False, True])
 @pytest.mark.parametrize("with_root_context", [False, True])
 def test_compact_root_derived_uses_query_root_pk(explicit_period, with_root_context):
     from sqlalchemy import BigInteger, column, table
