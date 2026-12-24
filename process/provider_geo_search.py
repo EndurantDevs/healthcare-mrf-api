@@ -105,7 +105,7 @@ _RETIRE_RETRY_DELAY_SECONDS = 0.05
 _BUILD_LOCK_HELD_SQL = (
     "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks AS held "
     "WHERE held.locktype = 'advisory' AND held.granted AND held.objsubid = 1 "
-    "AND held.pid <> pg_backend_pid() "
+    "AND held.pid IS DISTINCT FROM pg_catalog.pg_backend_pid() "
     f"AND held.classid = CAST('{BUILD_LOCK_ID >> 32}' AS oid) "
     f"AND held.objid = CAST('{BUILD_LOCK_ID & 0xFFFFFFFF}' AS oid) "
     "AND held.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()))"

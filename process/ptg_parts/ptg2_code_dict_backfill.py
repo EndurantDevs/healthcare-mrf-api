@@ -351,10 +351,12 @@ async def _reclaim_legacy_code_batch(
         deleted_output = await session.execute(
             text(
                 f"WITH doomed AS MATERIALIZED ("
-                f"SELECT ctid FROM {quoted_schema}.ptg2_v3_code WHERE snapshot_key = :snapshot_key "
+                f"SELECT tableoid, ctid FROM {quoted_schema}.ptg2_v3_code WHERE snapshot_key = :snapshot_key "
                 f"ORDER BY code_key LIMIT :batch_rows FOR UPDATE SKIP LOCKED) "
                 f"DELETE FROM {quoted_schema}.ptg2_v3_code AS legacy USING doomed "
-                f"WHERE legacy.ctid = doomed.ctid RETURNING 1"
+                f"WHERE legacy.snapshot_key = :snapshot_key "
+                f"AND legacy.tableoid = doomed.tableoid "
+                f"AND legacy.ctid = doomed.ctid RETURNING 1"
             ),
             {"snapshot_key": int(snapshot_key), "batch_rows": int(batch_rows)},
         )

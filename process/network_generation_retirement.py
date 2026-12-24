@@ -236,7 +236,7 @@ async def _require_no_legacy_readers(connection, control, *, check_catalogs):
             WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
               AND l.locktype='relation'
               AND l.relation=pg_catalog.to_regclass($1::text)
-              AND l.granted AND l.pid<>pg_catalog.pg_backend_pid()
+              AND l.granted AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
               AND (
                 NOT EXISTS(
                   SELECT 1 FROM pg_catalog.pg_locks p
@@ -273,7 +273,7 @@ async def _require_no_legacy_readers(connection, control, *, check_catalogs):
             WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
               AND l.locktype='relation'
               AND l.relation=pg_catalog.to_regclass($1::text)
-              AND l.granted AND l.pid<>pg_catalog.pg_backend_pid()
+              AND l.granted AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
               AND NOT EXISTS(
                 SELECT 1 FROM pg_catalog.pg_locks p
                 JOIN pg_catalog.pg_class c ON c.oid=p.relation
@@ -297,7 +297,7 @@ async def _has_target_locks(connection, relations):
                 JOIN pg_catalog.pg_class c ON c.oid=l.relation
                 JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
                 WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
-                  AND l.locktype='relation' AND l.granted AND l.pid<>pg_catalog.pg_backend_pid()
+                  AND l.locktype='relation' AND l.granted AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
                   AND (n.nspname,c.relname) IN (
                     SELECT schema_name,table_name FROM unnest($1::text[],$2::text[]) AS t(schema_name,table_name)
                   )

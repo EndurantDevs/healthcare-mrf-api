@@ -803,3 +803,109 @@ async def test_sweep_wires_provider_geo_search_generations_step(monkeypatch):
         "deferred": ["provider_geo_search_g51"],
     }
     geo_step_mock.assert_awaited_once_with(connection, schema="mrf", should_execute=True)
+
+
+@pytest.mark.asyncio
+async def test_sweep_defers_reference_scan_during_active_publication(monkeypatch):
+    """Active publication defers reference steps before token scanning while running independent pricing cleanup."""
+    collect_mock = AsyncMock(
+        side_effect=AssertionError("_collect_referenced_tokens must not run while a publication request is active")
+    )
+    pricing_mock = AsyncMock(
+        return_value={"state": "retired", "schemas": ["pricing_v5_" + "a" * 48], "deferred": [], "retired_only": []}
+    )
+    geo_mock = AsyncMock(return_value={"state": "noop", "tables": []})
+    monkeypatch.setattr(sweep, "_collect_referenced_tokens", collect_mock)
+    monkeypatch.setattr(sweep, "retire_superseded_pricing_factor_generations", pricing_mock)
+    monkeypatch.setattr(sweep, "retire_provider_geo_search_generations", geo_mock)
+    monkeypatch.setattr(
+        sweep, "retire_unpublished_fhir_catalog_candidates", AsyncMock(return_value={"state": "retired", "schemas": []})
+    )
+    monkeypatch.setattr(sweep, "retire_superseded_network_generations", AsyncMock(return_value={"state": "noop"}))
+
+    connection = _FakeConnection(existing_relations=_full_relations(), has_active_request=True)
+    report = await sweep.run_storage_retention_sweep(
+        connection,
+        data_schema="mrf",
+        control_schema="registry",
+        stale_after=timedelta(hours=48),
+        should_execute=True,
+    )
+
+    collect_mock.assert_not_awaited()
+    pricing_mock.assert_awaited_once_with(
+        connection, data_schema="mrf", stale_after=timedelta(hours=48), should_execute=True
+    )
+    geo_mock.assert_awaited_once_with(connection, schema="mrf", should_execute=True)
+    assert report["steps"]["pricing_factor_generations"]["schemas"] == ["pricing_v5_" + "a" * 48]
+    for step_name, key in (
+        ("orphaned_fhir_catalogs", "schemas"),
+        ("retained_address_tables", "tables"),
+        ("superseded_directory_editions", "schemas"),
+        ("orphaned_capture_schemas", "schemas"),
+    ):
+        assert report["steps"][step_name] == {"state": "deferred", "reason": "publication_request_active", key: []}
+
+
+@pytest.mark.asyncio
+async def test_lock_queries_use_is_distinct_from_backend_pid():
+    """Lock preflight predicates protect prepared transactions whose pg_locks.pid is NULL."""
+    connection = _FakeConnection(locked_tables={"tbl_a"}, locked_schemas={"sch_a"})
+    assert await sweep._locked_table_names(connection, "mrf", ["tbl_a"]) == frozenset({"tbl_a"})
+    assert await sweep._locked_schema_names(connection, ["sch_a"]) == frozenset({"sch_a"})
+    assert len(connection.statements) == 2
+    for statement in connection.statements:
+        assert "l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()" in statement
+        assert "l.pid<>pg_catalog.pg_backend_pid()" not in statement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("should_execute", [False, True])
+async def test_unreadable_publication_request_table_defers_full_sweep(monkeypatch, caplog, should_execute):
+    """Unreadable registry_publication_request defers dependent steps without aborting full sweep execution."""
+    pricing_mock = AsyncMock(return_value={"state": "listed", "schemas": [], "retired_only": []})
+    monkeypatch.setattr(sweep, "retire_superseded_pricing_factor_generations", pricing_mock)
+    monkeypatch.setattr(sweep, "retire_provider_geo_search_generations", AsyncMock(return_value={"state": "noop"}))
+    monkeypatch.setattr(sweep, "retire_superseded_network_generations", AsyncMock(return_value={"state": "noop"}))
+
+    class _DeniedPubReqConn(_FakeConnection):
+        async def fetchval(self, sql: str, *args):
+            if "registry_publication_request" in sql and "to_regclass" not in sql:
+                raise asyncpg.InsufficientPrivilegeError("permission denied for registry_publication_request")
+            return await super().fetchval(sql, *args)
+
+        async def fetch(self, sql: str, *args):
+            if "registry_publication_request" in sql:
+                raise asyncpg.InsufficientPrivilegeError("permission denied for registry_publication_request")
+            return await super().fetch(sql, *args)
+
+    connection = _DeniedPubReqConn(existing_relations=_full_relations())
+    with caplog.at_level("WARNING", logger=sweep.__name__):
+        report = await sweep.run_storage_retention_sweep(
+            connection, data_schema="mrf", control_schema="registry", should_execute=should_execute
+        )
+    steps = report["steps"]
+    assert steps["expired_publication_requests"] == {
+        "state": "deferred",
+        "reason": "publication_request_unreadable",
+        "request_ids": [],
+    }
+    assert steps["unpublished_fhir_catalogs"] == {
+        "state": "deferred",
+        "reason": "publication_request_unreadable",
+        "schemas": [],
+    }
+    assert steps["superseded_published_catalogs"] == {
+        "state": "deferred",
+        "reason": "publication_request_unreadable",
+        "schemas": [],
+    }
+    pricing_mock.assert_awaited_once()
+    assert steps["openaddresses_old_table"]["tables"] == ["openaddresses_geocode_old"]
+    for step_name, key in (
+        ("orphaned_fhir_catalogs", "schemas"),
+        ("retained_address_tables", "tables"),
+        ("superseded_directory_editions", "schemas"),
+        ("orphaned_capture_schemas", "schemas"),
+    ):
+        assert steps[step_name] == {"state": "deferred", "reason": "reference_schema_unreadable", key: []}

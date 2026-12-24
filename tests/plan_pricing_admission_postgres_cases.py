@@ -115,8 +115,11 @@ async def test_two_controllers_admit_one_release_and_replay_its_exact_key(pricin
     await db.execute(update(ImportRun).where(ImportRun.run_id == run_id).values(status="succeeded"))
     _, next_run = await clients[loser].post("/imports", json=requests[loser], headers=headers_by_name)
     assert next_run.status == 201 and next_run.json["run_id"] != run_id and enqueue.await_count == 2
+    replay_guard = AsyncMock()
+    monkeypatch.setattr(policy, "require_live_factor_replay", replay_guard)
     _, old_replay = await clients[winner].post("/imports", json=requests[winner], headers=headers_by_name)
     assert old_replay.status == 409 and old_replay.json["run_id"] == run_id
+    replay_guard.assert_awaited_once()
 
 
 @pytest.mark.parametrize("other", ["same_key", "release_v4", "manual_v4", "retry"])

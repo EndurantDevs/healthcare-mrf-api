@@ -20,6 +20,27 @@ from sqlalchemy.util import await_only
 
 from api import plan_pricing_projection_contract as projection_contract
 from api.plan_pricing_projection_v3_provider import MAX_PROVIDER_NPIS_PER_SET
+from tests.test_plan_pricing_factor_retention import (
+    test_build_reuse_fences_missing_locked_and_reader_role as test_build_reuse_fences_missing_locked_and_reader_role,
+)
+from tests.test_plan_pricing_factor_retention import (
+    test_idempotent_replay_refreshes_heartbeat_and_rejects_retired_generation as test_idempotent_replay_refreshes_heartbeat_and_rejects_retired_generation,
+)
+from tests.test_plan_pricing_factor_retention import (
+    test_pricing_factor_retention_protects_floor_prewarm_and_dead_letter as test_pricing_factor_retention_protects_floor_prewarm_and_dead_letter,
+)
+from tests.test_plan_pricing_factor_retention import (
+    test_pricing_factor_retention_protects_live_retired_recent_and_anomalies as test_pricing_factor_retention_protects_live_retired_recent_and_anomalies,
+)
+from tests.test_plan_pricing_factor_retention import (
+    test_pricing_factor_retention_races_builder_writer_and_attachment as test_pricing_factor_retention_races_builder_writer_and_attachment,
+)
+from tests.test_plan_pricing_factor_retention import (
+    test_pricing_factor_retention_real_snapshot_pins_and_advisory_lock as test_pricing_factor_retention_real_snapshot_pins_and_advisory_lock,
+)
+from tests.test_plan_pricing_factor_retention import (
+    test_pricing_factor_retention_role_separation_and_frozen_drop as test_pricing_factor_retention_role_separation_and_frozen_drop,
+)
 
 asyncpg = pytest.importorskip("asyncpg")
 

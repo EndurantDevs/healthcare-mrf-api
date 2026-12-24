@@ -15,12 +15,11 @@ from db.connection import Database
 from process.ptg_parts import ptg2_shared_gc as shared_gc
 from process.ptg_parts import ptg2_source_snapshot_gc as source_snapshot_gc
 from process.ptg_parts import snapshot_cleanup
-
 from tests.ptg2_shared_gc_test_support import (
-    _SharedGCExecutor,
-    _SourceGCProjectionExecutor,
     _hash,
     _patch_v4_abandonment_pipeline,
+    _SharedGCExecutor,
+    _SourceGCProjectionExecutor,
 )
 
 
@@ -29,12 +28,38 @@ def test_cleanup_pending_layouts_delete_dense_rows_in_restartable_batches():
     assert ":dense_batch_rows" in sql
     assert "ORDER BY payload.ctid" in sql
     assert "FOR UPDATE OF payload SKIP LOCKED" in sql
+    assert "payload.snapshot_key, payload.tableoid, payload.ctid" in sql
+    assert "payload.snapshot_key = bounded.snapshot_key" in sql
+    assert "payload.tableoid = bounded.tableoid" in sql
+    assert "payload.ctid = bounded.ctid" in sql
+    assert "selected_row.snapshot_key = remaining.snapshot_key" in sql
+    assert "selected_row.tableoid = remaining.tableoid" in sql
+    assert "selected_row.ctid = remaining.ctid" in sql
     assert sql.count("ptg2_v3_layout_fingerprint AS fingerprint") >= 1
     for table_name in shared_gc.PTG2_V3_DENSE_LAYOUT_TABLES:
         suffix = table_name.removeprefix("ptg2_v3_")
         assert f"selected_{suffix} AS MATERIALIZED" in sql
         assert f"deleted_{suffix} AS" in sql
         assert f'FROM "mrf"."{table_name}" AS remaining' in sql
+
+
+def test_v4_dense_and_code_reclaim_sql_match_tableoid():
+    """Owned V4 abandonment and legacy code reclaim match (snapshot_key, tableoid, ctid) for partitioned tables."""
+    import inspect
+
+    from process.ptg_parts.ptg2_code_dict_backfill import _reclaim_legacy_code_batch
+
+    owned_src = inspect.getsource(shared_gc._delete_owned_v4_dense_batch)
+    assert "SELECT tableoid," in owned_src
+    assert "payload.snapshot_key = :snapshot_key" in owned_src
+    assert "payload.tableoid = selected.tableoid" in owned_src
+    assert "payload.ctid = selected.ctid" in owned_src
+
+    backfill_src = inspect.getsource(_reclaim_legacy_code_batch)
+    assert "SELECT tableoid, ctid FROM" in backfill_src
+    assert "legacy.snapshot_key = :snapshot_key" in backfill_src
+    assert "legacy.tableoid = doomed.tableoid" in backfill_src
+    assert "legacy.ctid = doomed.ctid" in backfill_src
 
 
 @pytest.mark.asyncio
@@ -75,6 +100,7 @@ async def test_standalone_shared_gc_mutations_take_global_exclusive_fence(
         "schema-read",
     ]
 
+
 @pytest.mark.asyncio
 async def test_migration_preflight_requires_candidate_attestation_table():
     executor = _SharedGCExecutor()
@@ -98,9 +124,7 @@ async def test_migration_preflight_requires_candidate_attestation_table():
 @pytest.mark.asyncio
 async def test_cleanup_rejects_partial_provider_tax_identity_schema():
     executor = _SharedGCExecutor()
-    legacy_layout, manifest, *remaining_base_tables = (
-        shared_gc.PTG2_PROVIDER_TAX_IDENTITY_BASE_TABLE_NAMES
-    )
+    legacy_layout, manifest, *remaining_base_tables = shared_gc.PTG2_PROVIDER_TAX_IDENTITY_BASE_TABLE_NAMES
     executor.present_tables.add(legacy_layout)
     executor.present_tables.add(manifest)
 
@@ -121,9 +145,7 @@ async def test_cleanup_rejects_partial_provider_tax_identity_schema():
 
     assert plan.tables_available is True
 
-    executor.present_tables.add(
-        shared_gc.PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES[0]
-    )
+    executor.present_tables.add(shared_gc.PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES[0])
     with pytest.raises(
         RuntimeError,
         match="complete additive schema.*missing tables",
@@ -133,9 +155,7 @@ async def test_cleanup_rejects_partial_provider_tax_identity_schema():
             require_shared=True,
         )
 
-    executor.present_tables.update(
-        shared_gc.PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES
-    )
+    executor.present_tables.update(shared_gc.PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES)
     plan = await shared_gc.build_shared_layout_release_plan(
         executor=executor,
         require_shared=True,
@@ -147,9 +167,7 @@ async def test_cleanup_rejects_partial_provider_tax_identity_schema():
 @pytest.mark.asyncio
 async def test_cleanup_rejects_source_tax_identity_schema_without_base():
     executor = _SharedGCExecutor()
-    executor.present_tables.update(
-        shared_gc.PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES
-    )
+    executor.present_tables.update(shared_gc.PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES)
 
     with pytest.raises(
         RuntimeError,
@@ -182,11 +200,7 @@ async def test_candidate_projection_excludes_unrelated_unbound_layouts():
     )
 
     assert plan == shared_gc.PTG2SharedLayoutGCStats(1, 1, 25)
-    statement, params = next(
-        call
-        for call in executor.calls
-        if "WITH eligible_layouts AS MATERIALIZED" in call[0]
-    )
+    statement, params = next(call for call in executor.calls if "WITH eligible_layouts AS MATERIALIZED" in call[0])
     assert "candidate_binding.snapshot_id" in statement
     assert params["removing_snapshot_ids"] == ["selected-snapshot"]
 
@@ -224,16 +238,12 @@ async def test_two_bindings_retain_layout_until_last_logical_snapshot_is_removed
     executor.bindings = {"snap-a": 10, "snap-b": 10}
 
     executor.bindings.pop("snap-a")
-    retained = await shared_gc.release_unbound_ptg2_shared_layouts(
-        executor=executor, grace_seconds=60
-    )
+    retained = await shared_gc.release_unbound_ptg2_shared_layouts(executor=executor, grace_seconds=60)
     assert retained.logical_layout_count == 0
     assert 10 in executor.layouts
 
     executor.bindings.pop("snap-b")
-    released = await shared_gc.release_unbound_ptg2_shared_layouts(
-        executor=executor, grace_seconds=60
-    )
+    released = await shared_gc.release_unbound_ptg2_shared_layouts(executor=executor, grace_seconds=60)
     assert released == shared_gc.PTG2SharedLayoutGCStats(1, 1, 50)
     assert 10 not in executor.layouts
     assert executor.candidates[block_hash] == executor.now + timedelta(seconds=60)
@@ -250,9 +260,7 @@ async def test_shared_hash_survives_while_any_layout_still_maps_it():
     executor.map_block(20, block_hash)
     executor.bindings["live"] = 20
 
-    await shared_gc.release_unbound_ptg2_shared_layouts(
-        executor=executor, grace_seconds=0
-    )
+    await shared_gc.release_unbound_ptg2_shared_layouts(executor=executor, grace_seconds=0)
     swept = await shared_gc.sweep_ptg2_shared_blocks(executor=executor)
 
     assert swept.selected_hashes == ()
@@ -324,9 +332,7 @@ async def test_grace_period_must_elapse_before_payload_sweep():
     executor.add_block(block_hash, 20)
     executor.map_block(10, block_hash)
 
-    await shared_gc.release_unbound_ptg2_shared_layouts(
-        executor=executor, grace_seconds=60
-    )
+    await shared_gc.release_unbound_ptg2_shared_layouts(executor=executor, grace_seconds=60)
     before_grace = await shared_gc.sweep_ptg2_shared_blocks(executor=executor)
     executor.now += timedelta(seconds=60)
     after_grace = await shared_gc.sweep_ptg2_shared_blocks(executor=executor)
@@ -390,9 +396,7 @@ async def test_release_upsert_never_shortens_existing_later_eligibility():
     later = executor.now + timedelta(hours=2)
     executor.candidates[block_hash] = later
 
-    await shared_gc.release_unbound_ptg2_shared_layouts(
-        executor=executor, grace_seconds=60
-    )
+    await shared_gc.release_unbound_ptg2_shared_layouts(executor=executor, grace_seconds=60)
 
     assert executor.candidates[block_hash] == later
 

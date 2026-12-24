@@ -1529,10 +1529,10 @@ def _dense_layout_delete_fragments(
         dense_delete_ctes.append(
             f"""
         {selected_cte} AS MATERIALIZED (
-            SELECT bounded.ctid
+            SELECT bounded.snapshot_key, bounded.tableoid, bounded.ctid
               FROM {selected_layout_cte} AS selected
               CROSS JOIN LATERAL (
-                    SELECT payload.ctid
+                    SELECT payload.snapshot_key, payload.tableoid, payload.ctid
                       FROM {schema}.{_quote_ident(table_name)} AS payload
                      WHERE payload.snapshot_key = selected.snapshot_key
                      ORDER BY payload.ctid
@@ -1543,7 +1543,9 @@ def _dense_layout_delete_fragments(
         {deleted_cte} AS (
              DELETE FROM {schema}.{_quote_ident(table_name)} AS payload
              USING {selected_cte} AS bounded
-             WHERE payload.ctid = bounded.ctid
+             WHERE payload.snapshot_key = bounded.snapshot_key
+               AND payload.tableoid = bounded.tableoid
+               AND payload.ctid = bounded.ctid
             RETURNING payload.snapshot_key
         ),"""
         )
@@ -1556,7 +1558,9 @@ def _dense_layout_delete_fragments(
                        AND NOT EXISTS (
                             SELECT 1
                               FROM {selected_cte} AS selected_row
-                             WHERE selected_row.ctid = remaining.ctid
+                             WHERE selected_row.snapshot_key = remaining.snapshot_key
+                               AND selected_row.tableoid = remaining.tableoid
+                               AND selected_row.ctid = remaining.ctid
                        )
                )"""
         )
@@ -2042,7 +2046,8 @@ async def _delete_owned_v4_dense_batch(
     deleted_rows = await executor.all(
         f"""
         WITH selected AS MATERIALIZED (
-            SELECT ctid
+            SELECT tableoid,
+                   ctid
               FROM {schema}.{table}
              WHERE snapshot_key = :snapshot_key
              ORDER BY ctid
@@ -2051,7 +2056,9 @@ async def _delete_owned_v4_dense_batch(
         )
         DELETE FROM {schema}.{table} AS payload
          USING selected
-         WHERE payload.ctid = selected.ctid
+         WHERE payload.snapshot_key = :snapshot_key
+           AND payload.tableoid = selected.tableoid
+           AND payload.ctid = selected.ctid
         RETURNING 1
         """,
         snapshot_key=context.snapshot_key,
