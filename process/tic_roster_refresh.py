@@ -9,12 +9,13 @@ import re
 import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from process.provider_roster_artifacts import prepare_roster_artifact
-from process.tic_network_roster import iter_tic_roster, read_rated_npis
+from process.tic_network_roster import RatedNetworkFilter, iter_tic_roster, read_rated_npis
 from process.vsp_directory_http import strict_json
 
 _DEFAULT_MIN_MEMBER_RATIO = 0.75
@@ -32,6 +33,8 @@ class TicRateFileRule:
     excluded_network_names: frozenset[str] = frozenset()
     max_undefined_groups: int = 0
     max_undefined_ratio: float = 0.0
+    included_network_names: frozenset[str] = frozenset()
+    require_active_prices: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,26 @@ _UHC_NHP_STATES = frozenset({"FL"})
 _MULTIPLAN_HEALTHEOS_STATES = frozenset({"WI", "MN", "IL", "IA", "MI"})
 
 TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
+    TicRosterSourceRecipe(
+        source_id="curative-roster-directory",
+        networks=(
+            TicNetworkRecipe(
+                "curative-network",
+                "Curative Network",
+                tuple(
+                    TicRateFileRule(
+                        file_pattern=(
+                            r"(?:^|/)[0-9]{4}-[0-9]{2}-[0-9]{2}"
+                            rf"_curative_in-network-rates_{part:03d}-of-006\.json\.gz$"
+                        ),
+                        included_network_names=frozenset({"Curative Network"}),
+                        require_active_prices=True,
+                    )
+                    for part in range(1, 7)
+                ),
+            ),
+        ),
+    ),
     TicRosterSourceRecipe(
         source_id="healthlink-roster-directory",
         networks=(
@@ -411,7 +434,9 @@ def evaluate_tic_roster_release_gates(
     )
 
 
-def _extract_npis_for_rule(rule: TicRateFileRule, path: Path) -> tuple[set[str], dict[str, int]]:
+def _extract_npis_for_rule(
+    rule: TicRateFileRule, path: Path, *, snapshot_date: str, active_on: str
+) -> tuple[set[str], dict[str, int]]:
     members = rule.zip_members or (None,)
     combined_npis: set[str] = set()
     totals_by_kind = {"invalid_npis": 0, "excluded_network_npis": 0, "undefined_groups": 0}
@@ -419,6 +444,11 @@ def _extract_npis_for_rule(rule: TicRateFileRule, path: Path) -> tuple[set[str],
         npis, stats = read_rated_npis(
             path,
             excluded_network_names=rule.excluded_network_names,
+            network_filter=RatedNetworkFilter(
+                names=rule.included_network_names,
+                active_on=date.fromisoformat(active_on) if rule.require_active_prices else None,
+                release_date=snapshot_date if rule.require_active_prices else None,
+            ),
             max_undefined_groups=rule.max_undefined_groups,
             max_undefined_ratio=rule.max_undefined_ratio,
             zip_member=zip_member,
@@ -426,6 +456,8 @@ def _extract_npis_for_rule(rule: TicRateFileRule, path: Path) -> tuple[set[str],
         combined_npis.update(npis)
         for key in totals_by_kind:
             totals_by_kind[key] += int(stats[key])
+    if rule.included_network_names and not combined_npis:
+        raise ValueError("tic_roster_named_network_empty")
     return combined_npis, totals_by_kind
 
 
@@ -449,20 +481,30 @@ def _publish_staged_files(staged_dir: Path, target_dir: Path) -> None:
 def _collect_network_npis(
     recipe: TicRosterSourceRecipe,
     available_files: Sequence[Path],
+    *,
+    snapshot_date: str,
+    active_on: str,
 ) -> tuple[dict[str, set[str]], dict[str, str], dict[str, dict[str, int]], tuple[str, ...]]:
     matched_by_rule = select_rate_files_for_recipe(recipe, available_files)
     npis_by_rule: dict[TicRateFileRule, set[str]] = {}
     metrics_by_file: dict[str, dict[str, int]] = {}
+    if any(rule.require_active_prices for rule in matched_by_rule) and date.fromisoformat(
+        snapshot_date
+    ) > date.fromisoformat(active_on):
+        raise ValueError("tic_roster_future_release")
     for rule, path in matched_by_rule.items():
-        npis, stats = _extract_npis_for_rule(rule, path)
+        npis, stats = _extract_npis_for_rule(rule, path, snapshot_date=snapshot_date, active_on=active_on)
         npis_by_rule[rule] = npis
-        metrics_by_file[path.name] = stats
+        key = path.name
+        if rule.included_network_names:
+            key += ":" + "|".join(sorted(rule.included_network_names))
+        metrics_by_file[key] = stats
     npis_by_network: dict[str, set[str]] = {}
     networks_by_id: dict[str, str] = {}
     for net in recipe.networks:
         networks_by_id[net.network_id] = net.display_name
         npis_by_network[net.network_id] = set().union(*(npis_by_rule[rule] for rule in net.file_rules))
-    source_files = tuple(sorted(path.name for path in matched_by_rule.values()))
+    source_files = tuple(sorted({path.name for path in matched_by_rule.values()}))
     return npis_by_network, networks_by_id, metrics_by_file, source_files
 
 
@@ -476,7 +518,10 @@ async def stage_tic_roster_release(
     hold_only: bool = False,
 ) -> TicRosterRefreshResult:
     """Build, gate, and optionally publish one monthly TiC roster release without touching incumbent on hold."""
-    npis_by_network, networks_by_id, metrics_by_file, source_files = _collect_network_npis(recipe, available_files)
+    active_on = datetime.now(UTC).date().isoformat()
+    npis_by_network, networks_by_id, metrics_by_file, source_files = _collect_network_npis(
+        recipe, available_files, snapshot_date=snapshot_date, active_on=active_on
+    )
     all_npis = set().union(*npis_by_network.values()) if npis_by_network else set()
     identities_by_npi = await resolve_active_nppes_identities(connection, all_npis)
     unregistered_count = sum(1 for identity in identities_by_npi.values() if identity is None)
@@ -514,6 +559,7 @@ async def stage_tic_roster_release(
         decision=decision,
         extraction_metrics={
             "total_rated_npis": len(all_npis),
+            "evaluated_on": active_on,
             "unregistered_npis": unregistered_count,
             "files": metrics_by_file,
         },

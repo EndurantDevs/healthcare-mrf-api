@@ -8,6 +8,7 @@ The files are public, need no account, and change monthly.
 
 | Source ID | Network | Published file |
 | --- | --- | --- |
+| `curative-roster-directory` | Curative Network | all six numbered `curative_in-network-rates` files |
 | `healthlink-roster-directory` | HealthLink HMO | the `healthlink-hm2-hl` file that most plans in the index share |
 | | HealthLink PPO | the `healthlink-ppo-hl` file that most plans in the index share |
 | | HealthLink Open Access III | both files above |
@@ -30,6 +31,14 @@ month's file name.
 
 ## Rules for each publisher
 
+- **Curative.** Use the [publisher index](https://static.curative.com/transparency_in_coverage/table-of-contents.json)
+  and the `curative-roster-directory` recipe in `process.tic_roster_refresh`.
+  Verify the index still names six parts. Pass the file publication date as
+  `snapshot_date` to `stage_tic_roster_release`. Each part must carry the same
+  release date and contribute members under the exact label `Curative Network`.
+  Eligible rates have a positive negotiated amount and expire on or after the
+  UTC evaluation date. This is a shared provider network. Do not infer a
+  narrower plan, supplemental network, benefit tier, or participating office.
 - **HealthLink.** The index also lists variants of both files for single
   employers, and rate files of other networks that some plans add. Do not
   import them as HealthLink networks. Open Access III plans cite an HMO file and
