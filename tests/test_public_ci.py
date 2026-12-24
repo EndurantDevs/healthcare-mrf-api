@@ -356,7 +356,7 @@ def test_qualified_stages_use_local_setup_and_scoped_common_test_evidence():
 def test_stale_artifact_cleanup_is_main_only_and_pinned():
     path = Path(__file__).resolve().parents[1] / ".github/workflows/artifact-cleanup.yml"
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
-    revision = "b0b2b88b216cde2f6a811e0a54ffcf6a762c46fb"
+    revision = "605d0708ef1f340c8884dcc216ccf364d0b04b60"
     assert workflow.get("on", workflow.get(True)) == {
         "schedule": [{"cron": "47 2 * * *"}],
         "workflow_dispatch": {
@@ -392,8 +392,6 @@ def test_stale_artifact_cleanup_is_main_only_and_pinned():
                 "persist-credentials": False,
             },
         },
-        {"name": "Install pinned uv", "run": "bash ci/scripts/install_uv"},
-        {"name": "Install uv-managed Python", "run": "bash ci/scripts/setup_python"},
         {
             "name": "Delete only obsolete authenticated artifacts",
             "env": {"GH_TOKEN": "${{ github.token }}", "PYTHONDONTWRITEBYTECODE": "1"},
@@ -689,14 +687,13 @@ def test_completed_cleanup_is_independent_and_executes_only_a_pinned_helper():
         "github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch' && "
         "inputs.source_run_id && inputs.source_run_attempt"
     )
-    checkout, uv_step, python_step, remove = job["steps"]
+    checkout, remove = job["steps"]
     assert checkout["uses"] == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
     assert checkout["with"]["repository"] == "EndurantDevs/endurant-ci"
+    assert checkout["with"]["ref"] == workflow["jobs"]["stale-cleanup"]["steps"][0]["with"]["ref"]
     assert re.fullmatch(r"[0-9a-f]{40}", checkout["with"]["ref"])
     assert checkout["with"]["path"] == "ci"
     assert checkout["with"]["persist-credentials"] is False
-    assert uv_step == {"name": "Install pinned uv", "run": "bash ci/scripts/install_uv"}
-    assert python_step == {"name": "Install uv-managed Python", "run": "bash ci/scripts/setup_python"}
     assert remove == {
         "name": "Remove validated CI intermediates",
         "env": {"GH_TOKEN": "${{ github.token }}", "PYTHONDONTWRITEBYTECODE": "1"},
