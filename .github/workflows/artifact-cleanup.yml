@@ -30,13 +30,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: EndurantDevs/endurant-ci
-          ref: b0b2b88b216cde2f6a811e0a54ffcf6a762c46fb
+          ref: 605d0708ef1f340c8884dcc216ccf364d0b04b60
           path: ci
           persist-credentials: false
-      - name: Install pinned uv
-        run: bash ci/scripts/install_uv
-      - name: Install uv-managed Python
-        run: bash ci/scripts/setup_python
       - name: Delete only obsolete authenticated artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -56,13 +52,9 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 83f9d0424714bdee4554fde02df08cc0bc6add4e
+        ref: 605d0708ef1f340c8884dcc216ccf364d0b04b60
         path: ci
         persist-credentials: false
-    - name: Install pinned uv
-      run: bash ci/scripts/install_uv
-    - name: Install uv-managed Python
-      run: bash ci/scripts/setup_python
     - name: Remove validated CI intermediates
       env:
         GH_TOKEN: ${{ github.token }}
