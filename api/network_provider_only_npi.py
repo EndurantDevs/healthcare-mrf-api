@@ -502,20 +502,161 @@ def combined_list_hydration_source(
     address_table_sql: str,
     *,
     has_inferred_npi: bool,
+    apply_po_service_area: bool = False,
 ) -> str:
     """Replace the page hydration source with a bounded point-NPI combined relation."""
+    point_hydration_rel = combined_point_npi_relation(
+        network_scope,
+        schema_name,
+        has_inferred_npi=has_inferred_npi,
+        npi_ref="pn.npi",
+        apply_po_service_area=apply_po_service_area,
+    )
+    if address_table_sql in address_source:
+        return address_source.replace(address_table_sql, point_hydration_rel, 1)
+    return f"{point_hydration_rel} as c"
+
+
+def combined_point_npi_relation(
+    network_scope: Any,
+    schema_name: str,
+    *,
+    has_inferred_npi: bool,
+    npi_ref: str = "fn.npi",
+    apply_po_service_area: bool = True,
+) -> str:
+    """Return a bounded point-NPI combined relation driven by ``npi_ref`` for LATERAL joins."""
     office_lookup_sql = scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True)
-    point_hydration_rel = combined_point_hydration_address_relation_sql(
+    return combined_point_hydration_address_relation_sql(
         office_lookup_sql,
         network_scope.provider_only,
         has_inferred_npi=has_inferred_npi,
-        npi_ref="pn.npi",
+        npi_ref=npi_ref,
+        apply_po_service_area=apply_po_service_area,
     )
-    return address_source.replace(address_table_sql, point_hydration_rel, 1)
+
+
+def has_selective_name_filter(filters_by_name: Mapping[str, Any]) -> bool:
+    """Return True when an explicit clinician/organization name filter narrows mrf.npi (not bare entity_type_code)."""
+    return bool(
+        filters_by_name.get("names_like")
+        or filters_by_name.get("first_name")
+        or filters_by_name.get("last_name")
+        or filters_by_name.get("organization_name")
+        or filters_by_name.get("parsed_q")
+    )
+
+
+@dataclass(frozen=True)
+class CombinedNameQuerySpec:
+    """Address, CTE, and filter parameters shared across combined-PO name count, page, and hydration helpers."""
+
+    cte_name: str
+    address_table_sql: str
+    provider_npi_sql: str
+    phone_candidates_join: str
+    has_inferred_npi: bool
+    filters_by_name: Mapping[str, Any]
+
+
+def combined_name_count_sql(
+    network_scope: Any,
+    schema_name: str,
+    spec: CombinedNameQuerySpec,
+    *,
+    name_ctes: str,
+    address_clauses: Sequence[str],
+) -> str:
+    """Build name-filtered COUNT SQL, using EXISTS + LATERAL point probe for selective combined-PO names."""
+    where_sql = " AND ".join(address_clauses)
+    if getattr(network_scope, "is_combined_provider_only", False) and has_selective_name_filter(spec.filters_by_name):
+        point_rel = combined_point_npi_relation(
+            network_scope,
+            schema_name,
+            has_inferred_npi=spec.has_inferred_npi,
+            npi_ref="fn.npi",
+            apply_po_service_area=(spec.filters_by_name.get("min_address_score") != 0),
+        )
+        return (
+            f"{name_ctes}\nSELECT COUNT(*) FROM {spec.cte_name} AS fn "
+            f"WHERE EXISTS (SELECT 1 FROM LATERAL {point_rel} AS c {spec.phone_candidates_join} WHERE {where_sql})"
+        )
+    return (
+        f"{name_ctes}\nSELECT COUNT(DISTINCT {spec.provider_npi_sql}) FROM {spec.cte_name} AS fn "
+        f"JOIN {spec.address_table_sql} AS c ON {spec.provider_npi_sql} = fn.npi "
+        f"{spec.phone_candidates_join} WHERE {where_sql}"
+    )
+
+
+def combined_name_page_source(
+    network_scope: Any,
+    schema_name: str,
+    spec: CombinedNameQuerySpec,
+    *,
+    direct_address_source: bool = False,
+    allow_point_relevance: bool = False,
+) -> tuple[str, bool]:
+    """Build name-filtered /npi/all address source, using point LATERAL only for selective combined-PO names."""
+    if direct_address_source:
+        return f"{spec.address_table_sql} as c", False
+    if getattr(network_scope, "is_combined_provider_only", False) and has_selective_name_filter(spec.filters_by_name):
+        point_rel = combined_point_npi_relation(
+            network_scope,
+            schema_name,
+            has_inferred_npi=spec.has_inferred_npi,
+            npi_ref="fn.npi",
+            apply_po_service_area=(spec.filters_by_name.get("min_address_score") != 0),
+        )
+        if allow_point_relevance and not spec.phone_candidates_join:
+            return f"LATERAL {point_rel} as c", True
+        return (
+            f"{spec.cte_name} as fn\n    CROSS JOIN LATERAL {point_rel} as c\n    {spec.phone_candidates_join}",
+            False,
+        )
+    return (
+        f"{spec.cte_name} as fn\n    JOIN {spec.address_table_sql} as c ON {spec.provider_npi_sql} = fn.npi\n"
+        f"    {spec.phone_candidates_join}",
+        False,
+    )
+
+
+def combined_page_hydration_source(
+    network_scope: Any,
+    schema_name: str,
+    address_source: str,
+    spec: CombinedNameQuerySpec,
+    *,
+    is_name_filtered: bool = False,
+) -> str:
+    """Select bounded point-NPI hydration source for combined-PO /npi/all page results."""
+    if is_name_filtered:
+        is_service_area_applied = (
+            has_selective_name_filter(spec.filters_by_name) and spec.filters_by_name.get("min_address_score") != 0
+        )
+        point_rel = combined_point_npi_relation(
+            network_scope,
+            schema_name,
+            has_inferred_npi=spec.has_inferred_npi,
+            npi_ref="pn.npi",
+            apply_po_service_area=is_service_area_applied,
+        )
+        return (
+            f"{point_rel} as c\n    {spec.phone_candidates_join}" if spec.phone_candidates_join else f"{point_rel} as c"
+        )
+    return combined_list_hydration_source(
+        network_scope,
+        schema_name,
+        address_source,
+        spec.address_table_sql,
+        has_inferred_npi=spec.has_inferred_npi,
+        apply_po_service_area=False,
+    )
 
 
 _COMBINED_LIST_TOP_LIMIT_SQL = "(CAST(:limit AS bigint) + CAST(:start AS bigint))"
 _COMBINED_OFFICE_PREFIX_SCAN_LIMIT = 32768
+_COMBINED_COMPACT_OFFICE_BOUND = 50_000
+_COMBINED_COMPACT_STATE_OFFICE_BOUND = 500_000
 _NPI_DIGITS_REGEX_SQL = "'^[0-9]{10}$'"
 _COMBINED_LIST_LOCATOR_FILTERS = ("zip_code", "address_key", "address_site_key", "npi")
 _COMBINED_LIST_PREFIX_BLOCKING_FILTERS = (
@@ -652,6 +793,69 @@ def _combined_po_list_arms(
     return po_arms
 
 
+def _network_search_pushdown_predicates(filters: Mapping[str, Any], clauses: Sequence[str]) -> list[str]:
+    """Extract sargable state/type predicates safe to push into layout.network_search before key lookup."""
+    predicates: list[str] = []
+    if filters.get("state"):
+        predicates.append("g.state_name = :state")
+    for clause in clauses:
+        stripped = clause.strip()
+        if stripped.startswith("c.type ") and "(" not in stripped.split("IN", 1)[0]:
+            predicates.append(f"g.{stripped[2:]}")
+    return predicates
+
+
+def _combined_compact_office_selection(
+    layout: Any, filters: Mapping[str, Any], clauses: Sequence[str]
+) -> tuple[str, str, int]:
+    """Build bounded CTEs and full-row LATERAL office source for small-to-medium combined selections."""
+    from api.network_compact_address import _membership_arms, _office_rows, _relation
+    from process.network_compact_layout import compact_identifier, with_optional_address_columns
+
+    ref_map = _relation(layout.ref_map)
+    has_v2_search = bool(layout.slice_contract_version == 2 and layout.artifacts and layout.network_search is not None)
+    pushdowns = _network_search_pushdown_predicates(filters, clauses) if has_v2_search else []
+    office_bound = (
+        _COMBINED_COMPACT_STATE_OFFICE_BOUND
+        if has_v2_search and filters.get("state")
+        else _COMBINED_COMPACT_OFFICE_BOUND
+    )
+    small_gate = f"(SELECT total <= {office_bound} FROM _po_off_bound)"
+    if has_v2_search:
+        network_search = _relation(layout.network_search)
+        artifact_binds = " AND ".join(
+            f"CAST(:_compact_artifact_{idx} AS uuid) IS NOT NULL" for idx, _artifact in enumerate(layout.artifacts)
+        )
+        extra_filter = (" AND " + " AND ".join(f"({pred})" for pred in pushdowns)) if pushdowns else ""
+        selected_source = (
+            f"SELECT g.location_key FROM ONLY {network_search} g "
+            "WHERE g.canonical_network_ids OPERATOR(public.&&) CAST(:_po_office_network_ids AS integer[]) "
+            f"AND {artifact_binds}{extra_filter}"
+        )
+    else:
+        raw_arms = _membership_arms(layout, selected=True) or "SELECT NULL::text AS location_key WHERE FALSE"
+        selected_source = raw_arms.replace(":_canonical_network_ids", ":_po_office_network_ids")
+    bound_ctes = (
+        "_po_off_bound AS MATERIALIZED ("
+        f"SELECT COALESCE(SUM(ref.row_count), 0) AS total FROM ONLY {ref_map} ref "
+        "WHERE ref.network_id = ANY(CAST(:_po_office_network_ids AS integer[]))"
+        "), _po_off_keys AS MATERIALIZED ("
+        f"SELECT DISTINCT location_key FROM ({selected_source}) _po_sel WHERE {small_gate}"
+        ")"
+    )
+    columns = ",".join(
+        compact_identifier(col.name)
+        for col in EntityAddressUnified.__table__.columns
+        if col.name != "canonical_network_ids"
+    )
+    base_rows = with_optional_address_columns(_office_rows(layout, columns))
+    offices_relation = (
+        "(SELECT office.* FROM _po_off_keys _ok CROSS JOIN LATERAL "
+        f"(SELECT native.* FROM ({base_rows}) native WHERE native.location_key = _ok.location_key OFFSET 0) office)"
+    )
+    return bound_ctes, offices_relation, office_bound
+
+
 def combined_ordered_list_page_sql(
     po_scope: Any,
     office_relation_sql: str,
@@ -660,9 +864,10 @@ def combined_ordered_list_page_sql(
     has_inferred_npi: bool = True,
     taxonomy_join: str = "",
     office_prefix_membership_sql: str | None = None,
-    apply_po_service_area: bool = True,
+    po_page_options: tuple[str | None, int, bool] = (None, _COMBINED_COMPACT_OFFICE_BOUND, True),
 ) -> str:
     """Return an exact top-(limit+start) UNION page splitting explicit-office and PO list arms."""
+    compact_office_relation_sql, compact_office_bound, apply_po_service_area = po_page_options
     npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
     clauses_sql = " AND ".join(f"({clause})" for clause in clauses) if clauses else "TRUE"
     po_clauses = list(clauses)
@@ -676,13 +881,25 @@ def combined_ordered_list_page_sql(
         f"WHERE {clauses_sql} AND {npi_expr} IS NOT NULL "
         f"ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
     )
-    office_arm = (
-        _combined_office_prefix_arm_sql(
+    if office_prefix_membership_sql:
+        office_arm = _combined_office_prefix_arm_sql(
             po_scope, clauses_sql, full_office_arm, office_prefix_membership_sql, has_inferred_npi=has_inferred_npi
         )
-        if office_prefix_membership_sql
-        else full_office_arm
-    )
+    elif compact_office_relation_sql:
+        small_gate = f"(SELECT total <= {compact_office_bound} FROM _po_off_bound)"
+        compact_arm = (
+            f"SELECT DISTINCT {npi_expr} AS npi "
+            f"FROM {compact_office_relation_sql} AS c{join_sql} "
+            f"WHERE {clauses_sql} AND {npi_expr} IS NOT NULL "
+            f"ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
+        )
+        office_arm = (
+            f"SELECT npi FROM ({compact_arm}) AS _po_off_compact WHERE {small_gate} "
+            "UNION ALL "
+            f"SELECT npi FROM ({full_office_arm}) AS _po_off_large WHERE NOT {small_gate}"
+        )
+    else:
+        office_arm = full_office_arm
     arms = [
         office_arm,
         *_combined_po_list_arms(
@@ -691,6 +908,29 @@ def combined_ordered_list_page_sql(
     ]
     union_body = " UNION ".join(f"({arm})" for arm in arms)
     return f"SELECT npi FROM ({union_body}) AS _po_combined_page ORDER BY npi LIMIT :limit OFFSET :start"
+
+
+def _uses_combined_office_location_lookup(filters: Mapping[str, Any], has_prefix: bool) -> bool:
+    """Keep correlated location_lookup on unfiltered or city+state combined-PO office arms."""
+    if has_prefix or (filters.get("city") and filters.get("state")):
+        return True
+    return not any(filters.get(name) for name in _COMBINED_LIST_PREFIX_BLOCKING_FILTERS)
+
+
+def _combined_office_prefix_membership(
+    layout: Any, page_end: int, taxonomy_join: str, filters: Mapping[str, Any]
+) -> str | None:
+    """Return compact prefix membership SQL for small unfiltered combined-PO list pages."""
+    if (
+        page_end > 64
+        or taxonomy_join
+        or layout is None
+        or any(filters.get(name) for name in _COMBINED_LIST_PREFIX_BLOCKING_FILTERS)
+    ):
+        return None
+    from api.network_compact_address import _prefix_office_membership
+
+    return _prefix_office_membership(layout)
 
 
 def build_combined_list_plain_page(
@@ -714,31 +954,37 @@ def build_combined_list_plain_page(
         return None
     taxonomy_join, prior_keys = taxonomy_page[0], taxonomy_page[1]
     address_table_sql = address_source.split(" as c", 1)[0].strip()
-    office_lookup_sql = scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True)
     layout = scope.manifest.compact_layout
-    office_prefix_membership_sql = None
-    if (
-        page_end <= 64
-        and not taxonomy_join
-        and layout is not None
-        and not any(filters.get(name) for name in _COMBINED_LIST_PREFIX_BLOCKING_FILTERS)
-    ):
-        from api.network_compact_address import _prefix_office_membership
-
-        office_prefix_membership_sql = _prefix_office_membership(layout)
+    office_prefix_membership_sql = _combined_office_prefix_membership(layout, page_end, taxonomy_join, filters)
+    compact_office_relation_sql, compact_office_bound, combined_keys = None, _COMBINED_COMPACT_OFFICE_BOUND, prior_keys
+    if office_prefix_membership_sql is None and layout is not None:
+        bound_ctes, compact_office_relation_sql, compact_office_bound = _combined_compact_office_selection(
+            layout, filters, clauses
+        )
+        combined_keys = ",\n".join(part for part in (prior_keys, bound_ctes) if part)
+    is_service_area_applied = filters.get("min_address_score") != 0
+    office_relation_sql = scoped_address_relation_sql(
+        f"{schema_name}.entity_address_unified",
+        location_lookup=_uses_combined_office_location_lookup(filters, office_prefix_membership_sql is not None),
+    )
     combined_page_sql = combined_ordered_list_page_sql(
         scope.provider_only,
-        office_lookup_sql,
+        office_relation_sql,
         clauses,
         has_inferred_npi=has_inferred_npi,
         taxonomy_join=taxonomy_join,
         office_prefix_membership_sql=office_prefix_membership_sql,
-        apply_po_service_area=(filters.get("min_address_score") != 0),
+        po_page_options=(compact_office_relation_sql, compact_office_bound, is_service_area_applied),
     )
     hydration_source = combined_list_hydration_source(
-        scope, schema_name, address_source, address_table_sql, has_inferred_npi=has_inferred_npi
+        scope,
+        schema_name,
+        address_source,
+        address_table_sql,
+        has_inferred_npi=has_inferred_npi,
+        apply_po_service_area=is_service_area_applied,
     )
-    return prior_keys, None, lambda _page_sql: combined_page_sql, hydration_source
+    return combined_keys, None, lambda _page_sql: combined_page_sql, hydration_source
 
 
 def initial_nearby_po_cursor(

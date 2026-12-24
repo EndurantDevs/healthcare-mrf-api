@@ -1013,6 +1013,65 @@ _PROVIDER_ONLY_PAGE_TEMPLATE = """WITH {catalog_cte}selected_bindings AS MATERIA
         THEN result.document END AS result FROM bounds,result"""
 
 
+_PROVIDER_ONLY_IDENTITY_NETWORKS_TEMPLATE = """WITH {catalog_cte}selected_bindings AS MATERIALIZED (
+      SELECT DISTINCT parsed.network_id FROM {approved_relation} binding
+      CROSS JOIN LATERAL (SELECT CASE
+        WHEN jsonb_typeof(binding.record_json->'network_id')='number'
+          AND binding.record_json->>'network_id' ~ '^[1-9][0-9]{{0,9}}$'
+        THEN CASE WHEN (binding.record_json->>'network_id')::numeric<=2147483647
+          THEN (binding.record_json->>'network_id')::integer END END AS network_id) parsed
+      JOIN ONLY {inventory} source ON {source_predicate}
+        AND binding.record_json->>'source_system'=source.source_system
+        AND binding.record_json->>'source_id'=source.source_id
+        AND binding.record_json->>'dataset_schema'=source.dataset_schema
+        AND binding.record_json->>'dataset_id'=source.dataset_id
+        AND binding.record_json->>'producer_id'=source.producer_id
+        AND binding.record_json->>'edition_id'=source.edition_id
+        AND {scope_predicate}
+      JOIN {approved_relation} network ON network.approved_revision=$1
+        AND network.record_kind='network' AND network.record_key=parsed.network_id::text
+        AND network.record_json->'archived'='false'::jsonb
+        AND jsonb_typeof(network.record_json->'network_id')='number'
+        AND network.record_json->>'network_id'=parsed.network_id::text
+      WHERE binding.approved_revision=$1 AND binding.record_kind='network_binding'
+        AND binding.record_json->'archived'='false'::jsonb AND parsed.network_id=ANY($2::integer[])
+    )
+    SELECT DISTINCT approved.network_id
+    FROM selected_bindings approved
+    JOIN ONLY {evidence_relation} evidence
+      ON evidence.network_id=approved.network_id
+     AND evidence.provider_system=$3
+     AND evidence.provider_id=$4
+    WHERE evidence.network_id=ANY($2::integer[])
+    ORDER BY approved.network_id"""
+
+
+def provider_only_identity_networks_sql(schema_name, *, control_schema=None, catalog_records=None):
+    """Return binding-verified provider-only network IDs for one identity.
+
+    Arguments are ($1: approved_revision, $2: network_ids, $3: provider_system, $4: provider_id).
+    """
+    namespace, inventory = _control_namespace(control_schema), _identifier(schema_name) + "." + INVENTORY_TABLE
+    source_predicate, scope_predicate = _provider_only_binding_scope(catalog_records is not None)
+    if catalog_records is None:
+        catalog_cte, approved_relation = "", f"ONLY {namespace}.registry_approved_record"
+    else:
+        catalog_cte = (
+            "effective_catalog_records AS MATERIALIZED ("
+            "SELECT approved_revision,record_kind,record_key,record_json "
+            f"FROM {catalog_records} records), "
+        )
+        approved_relation = "effective_catalog_records"
+    return _PROVIDER_ONLY_IDENTITY_NETWORKS_TEMPLATE.format(
+        catalog_cte=catalog_cte,
+        approved_relation=approved_relation,
+        inventory=inventory,
+        source_predicate=source_predicate,
+        scope_predicate=scope_predicate,
+        evidence_relation=_relation(schema_name),
+    )
+
+
 def provider_only_page_sql(schema_name, *, control_schema=None, catalog_records=None):
     """Constant-shape SQL after independent closure; arguments are revision, networks,
     limit, offset, maximum evidence, maximum bytes and pinned generation.

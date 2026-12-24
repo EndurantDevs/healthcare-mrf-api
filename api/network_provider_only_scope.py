@@ -15,6 +15,7 @@ from api.network_provider_only_location_policy import (
     ProviderOnlyLocationPolicy,
     combine_provider_only_location_policies,
     lookup_provider_only_location_policy,
+    service_area_state_sql,
 )
 from process.network_address_projection import _identifier
 from process.network_compact_layout import (
@@ -870,12 +871,18 @@ def combined_point_hydration_address_relation_sql(
     *,
     has_inferred_npi: bool = True,
     npi_ref: str = "pn.npi",
+    apply_po_service_area: bool = False,
 ) -> str:
     """Build a bounded point-NPI combined relation for lateral page hydration without nationwide scans."""
     public_base = public_base_address_relation_sql(po_scope)
     po_npi_expr = "COALESCE(_hyd_po.npi, _hyd_po.inferred_npi)" if has_inferred_npi else "_hyd_po.npi"
     off_npi_expr = "COALESCE(_hyd_off.npi, _hyd_off.inferred_npi)" if has_inferred_npi else "_hyd_off.npi"
     po_guard = _po_eligibility_probe_sql(po_scope, npi_ref)
+    service_area_clause = (
+        f" AND {service_area_state_sql('_hyd_po', has_state_code=False)}"
+        if apply_po_service_area and po_scope.location_policy.service_area_states
+        else ""
+    )
     is_single_mixed_only = not po_scope.pure_po_network_ids and len(po_scope.office_network_ids) == 1
     dup_clause = ""
     if not is_single_mixed_only:
@@ -888,7 +895,7 @@ def combined_point_hydration_address_relation_sql(
         f"WHERE {off_npi_expr} = {npi_ref} "
         "UNION ALL "
         f"SELECT _hyd_po.* FROM {public_base} _hyd_po "
-        f"WHERE {po_npi_expr} = {npi_ref} AND ({po_guard}){dup_clause})"
+        f"WHERE {po_npi_expr} = {npi_ref} AND ({po_guard}){service_area_clause}{dup_clause})"
     )
 
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -466,24 +468,149 @@ def _distinct_state_codes(query_result) -> list[str]:
     return sorted(state_record[0] for state_record in _result_rows(query_result) if state_record[0])
 
 
+_COUNTY_SUFFIX_RE = re.compile(
+    r"\s+(?:county|parish|borough|census\s+area|municipality|city\s+and\s+borough)$", re.IGNORECASE
+)
+_COUNTY_ALIASES = {
+    "la": "losangeles",
+    "lacounty": "losangeles",
+    "vermillion": "vermilion",
+}
+
+
+def _normalize_county_name(raw_name: str | None) -> str:
+    folded = unicodedata.normalize("NFKD", raw_name or "").encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"\s+", " ", folded.strip()).lower()
+    cleaned = _COUNTY_SUFFIX_RE.sub("", cleaned).strip()
+    cleaned = re.sub(r"\bst\.?\s+", "saint ", cleaned)
+    cleaned = re.sub(r"\bste\.?\s+", "sainte ", cleaned)
+    key = re.sub(r"[^a-z0-9]+", "", cleaned)
+    return _COUNTY_ALIASES.get(key, key)
+
+
+async def _zip_counties_by_state(session, padded_zip: str) -> dict[str, set[str]]:
+    counties_by_state: dict[str, set[str]] = {}
+    geo_stmt = select(geo_zip_lookup_table.c.state, geo_zip_lookup_table.c.county_name).where(
+        geo_zip_lookup_table.c.zip_code == padded_zip
+    )
+    try:
+        geo_rows = _result_rows(await session.execute(geo_stmt))
+    except ProgrammingError as exc:
+        if not isinstance(getattr(exc, "orig", None), UndefinedTableError):
+            raise
+        return counties_by_state
+    for geo_record in geo_rows:
+        st_code = str(geo_record[0] or "").strip().upper()
+        county_key = _normalize_county_name(geo_record[1])
+        if st_code and county_key:
+            counties_by_state.setdefault(st_code, set()).add(county_key)
+    return counties_by_state
+
+
+def _match_state_zip_rating_areas(st_rows, zip3: str, st_counties: set[str]) -> list[str]:
+    non_shop_rows = [rec for rec in st_rows if str(rec[4] or "").strip().upper() != "SHOP"]
+    zip3_hits: set[str] = set()
+    county_hits: set[str] = set()
+    for _st, county_val, row_zip3, area_id, _market in non_shop_rows or st_rows:
+        area_str = str(area_id or "").strip()
+        if not area_str:
+            continue
+        row_zip3_clean = str(row_zip3 or "").strip()
+        norm_county = _normalize_county_name(county_val)
+        if row_zip3_clean and norm_county:
+            if row_zip3_clean == zip3 and (norm_county in st_counties or not st_counties):
+                zip3_hits.add(area_str)
+        elif row_zip3_clean == zip3 and row_zip3_clean:
+            zip3_hits.add(area_str)
+        elif not row_zip3_clean and norm_county and norm_county in st_counties:
+            county_hits.add(area_str)
+    return sorted(zip3_hits or county_hits)
+
+
+def _match_zip_rating_areas(area_rows, zip3: str, counties_by_state: dict[str, set[str]]) -> dict[str, list[str]]:
+    rows_by_state: dict[str, list[Any]] = {}
+    for area_record in area_rows:
+        st_upper = str(area_record[0] or "").strip().upper()
+        if st_upper:
+            rows_by_state.setdefault(st_upper, []).append(area_record)
+    matched_by_state: dict[str, list[str]] = {}
+    for st_upper, st_rows in rows_by_state.items():
+        resolved = _match_state_zip_rating_areas(st_rows, zip3, counties_by_state.get(st_upper, set()))
+        if resolved:
+            matched_by_state[st_upper] = resolved
+    return matched_by_state
+
+
+def _paired_rating_area_clause(
+    state_col,
+    areas_by_state: dict[str, list[str]],
+    param_prefix: str,
+    *,
+    all_states: list[str] | None = None,
+):
+    branches = [
+        and_(
+            state_col == st_code,
+            any_string_filter(plan_prices_table.c.rating_area_id, area_ids, f"{param_prefix}_{st_code.lower()}"),
+        )
+        for st_code, area_ids in sorted(areas_by_state.items())
+    ]
+    unresolved_states = sorted(st for st in (all_states or []) if st not in areas_by_state)
+    if unresolved_states:
+        branches.append(any_string_filter(state_col, unresolved_states, f"{param_prefix}_fallback_states"))
+    return or_(*branches)
+
+
+async def _rating_areas_for_zip(session, zip_code: str, zip_states: list[str]) -> dict[str, list[str]]:
+    """Resolve per-state local ACA rating_area_id values for a 5-digit ZIP."""
+    digits = "".join(ch for ch in zip_code if ch.isdigit())
+    if len(digits) < 3 or not zip_states:
+        return {}
+    if len(digits) == 3:
+        zip3, counties_by_state = digits, {}
+    else:
+        padded_zip = digits[:5] if len(digits) >= 5 else digits.rjust(5, "0")
+        zip3 = padded_zip[:3]
+        counties_by_state = await _zip_counties_by_state(session, padded_zip)
+    area_stmt = select(
+        plan_rating_areas_table.c.state,
+        plan_rating_areas_table.c.county,
+        plan_rating_areas_table.c.zip3,
+        plan_rating_areas_table.c.rating_area_id,
+        plan_rating_areas_table.c.market,
+    ).where(any_string_filter(plan_rating_areas_table.c.state, zip_states, "zip_area_states"))
+    try:
+        area_rows = _result_rows(await session.execute(area_stmt))
+    except ProgrammingError as exc:
+        if not isinstance(getattr(exc, "orig", None), UndefinedTableError):
+            raise
+        return {}
+    return _match_zip_rating_areas(area_rows, zip3, counties_by_state)
+
+
 async def _states_for_zip(session, zip_code: str) -> list[str]:
     digits = "".join(ch for ch in zip_code if ch.isdigit())
     if len(digits) < 3:
         return []
-    padded_zip = digits.rjust(5, "0")
-    geo_stmt = select(func.distinct(geo_zip_lookup_table.c.state)).where(geo_zip_lookup_table.c.zip_code == padded_zip)
-    try:
-        geo_result = await session.execute(geo_stmt)
-    except ProgrammingError as exc:
-        if not isinstance(getattr(exc, "orig", None), UndefinedTableError):
-            raise
-        geo_states = []
+    if len(digits) == 3:
+        padded_zip, zip3 = "", digits
     else:
-        geo_states = _distinct_state_codes(geo_result)
-        if geo_states:
-            return geo_states
+        padded_zip = digits[:5] if len(digits) >= 5 else digits.rjust(5, "0")
+        zip3 = padded_zip[:3]
+    if padded_zip:
+        geo_stmt = select(func.distinct(geo_zip_lookup_table.c.state)).where(
+            geo_zip_lookup_table.c.zip_code == padded_zip
+        )
+        try:
+            geo_result = await session.execute(geo_stmt)
+        except ProgrammingError as exc:
+            if not isinstance(getattr(exc, "orig", None), UndefinedTableError):
+                raise
+        else:
+            geo_states = _distinct_state_codes(geo_result)
+            if geo_states:
+                return geo_states
 
-    zip3 = digits[:3]
     stmt = select(func.distinct(plan_rating_areas_table.c.state)).where(plan_rating_areas_table.c.zip3 == zip3)
     rating_area_result = await session.execute(stmt)
     states = _distinct_state_codes(rating_area_result)
@@ -916,6 +1043,8 @@ async def find_a_plan(request):
         plan_filters.append(plan_table.c.marketing_name.ilike(f"%{query_text}%"))
         _append_filter(filters_by_name, "q", query_text)
 
+    zip_states: list[str] = []
+    zip_rating_areas_by_state: dict[str, list[str]] = {}
     if zip_code:
         _append_filter(filters_by_name, "zip_code", zip_code)
         zip_states = await _states_for_zip(session, zip_code)
@@ -936,6 +1065,8 @@ async def find_a_plan(request):
                 default=str,
             )
         plan_filters.append(any_string_filter(plan_table.c.state, zip_states, "zip_states"))
+        if not rating_area:
+            zip_rating_areas_by_state = await _rating_areas_for_zip(session, zip_code, zip_states)
 
     if rating_area:
         _append_filter(filters_by_name, "rating_area", rating_area)
@@ -948,19 +1079,30 @@ async def find_a_plan(request):
     _append_filter(filters_by_name, "order", order)
     _append_filter(filters_by_name, "order_by", order_by)
 
-    price_filter_required = bool(age is not None or rating_area)
-    if price_filter_required:
-        price_conditions = [
+    explicit_price_filter = bool(age is not None or rating_area)
+    if explicit_price_filter or zip_rating_areas_by_state:
+        base_price_clauses = [
             plan_prices_table.c.plan_id == plan_table.c.plan_id,
             plan_prices_table.c.year == plan_table.c.year,
         ]
+        price_conditions = list(base_price_clauses)
         if rating_area:
             price_conditions.append(plan_prices_table.c.rating_area_id == rating_area)
+        elif zip_rating_areas_by_state:
+            price_conditions.append(
+                _paired_rating_area_clause(
+                    plan_table.c.state, zip_rating_areas_by_state, "zip_ra", all_states=zip_states
+                )
+            )
         if age is not None:
             price_conditions.append(plan_prices_table.c.min_age <= age)
             price_conditions.append(plan_prices_table.c.max_age >= age)
-        price_subquery = select(plan_prices_table.c.plan_id).where(and_(*price_conditions))
-        plan_filters.append(price_subquery.exists())
+        local_price_exists = select(plan_prices_table.c.plan_id).where(and_(*price_conditions)).exists()
+        if explicit_price_filter:
+            plan_filters.append(local_price_exists)
+        else:
+            any_price_exists = select(plan_prices_table.c.plan_id).where(and_(*base_price_clauses)).exists()
+            plan_filters.append(or_(local_price_exists, ~any_price_exists))
 
     for key, filter_value in boolean_filter_by_name.items():
         if filter_value is None:
@@ -1152,6 +1294,12 @@ async def find_a_plan(request):
             price_stmt = price_stmt.where(any_int_filter(plan_prices_table.c.year, plan_years, "plan_years"))
         if rating_area:
             price_stmt = price_stmt.where(plan_prices_table.c.rating_area_id == rating_area)
+        elif zip_rating_areas_by_state:
+            price_stmt = price_stmt.where(
+                _paired_rating_area_clause(
+                    plan_prices_table.c.state, zip_rating_areas_by_state, "price_zip_ra", all_states=zip_states
+                )
+            )
         if age is not None:
             price_stmt = price_stmt.where(and_(plan_prices_table.c.min_age <= age, plan_prices_table.c.max_age >= age))
         if state:
