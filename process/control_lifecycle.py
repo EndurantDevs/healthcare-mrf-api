@@ -248,11 +248,20 @@ async def _project_control_target_success(
         target_result,
     ) or _terminal_progress_from_result(target_function, terminal_metrics)
     is_database_state_committed = committed_result is not None
+    default_phase_detail = f"{target_function} succeeded"
+    if (
+        target_function == "build_plan_pricing_projection"
+        and isinstance(job_context_by_field, dict)
+        and "_pricing_factor_rebuilt" in job_context_by_field
+    ):
+        from api.plan_pricing_projection_completion import REBUILT_SUCCESS_PHASE, REUSED_SUCCESS_PHASE
+
+        default_phase_detail = (
+            REBUILT_SUCCESS_PHASE if job_context_by_field["_pricing_factor_rebuilt"] else REUSED_SUCCESS_PHASE
+        )
     terminal_projection = _mark_and_flush_terminal_control_run(
         run_id,
-        phase_detail=(
-            str(terminal_progress["phase"]) if terminal_progress is not None else f"{target_function} succeeded"
-        ),
+        phase_detail=(str(terminal_progress["phase"]) if terminal_progress is not None else default_phase_detail),
         progress_message=(str(terminal_progress["message"]) if terminal_progress is not None else "succeeded"),
         metrics=terminal_metrics,
         progress=terminal_progress,
@@ -274,6 +283,25 @@ async def _project_control_target_success(
         await _drain_committed_terminal_projection(terminal_projection)
     else:
         await terminal_projection
+
+
+def _success_control_context(
+    ctx: dict[str, Any],
+    *,
+    target_function: str,
+    run_shutdown: bool,
+    committed_result: Any,
+) -> dict[str, Any]:
+    if run_shutdown or committed_result is not None:
+        return ctx
+    job_ctx = ctx.get("context") if isinstance(ctx, dict) else None
+    if (
+        target_function == "build_plan_pricing_projection"
+        and isinstance(job_ctx, dict)
+        and "_pricing_factor_rebuilt" in job_ctx
+    ):
+        return {"context": {"_pricing_factor_rebuilt": bool(job_ctx["_pricing_factor_rebuilt"])}}
+    return {}
 
 
 async def control_single_job_start(
@@ -482,7 +510,12 @@ async def control_single_job_start(
         target_module=target_module,
         target_function=target_function,
         target_result=target_result,
-        control_context=ctx if run_shutdown or committed_result is not None else {},
+        control_context=_success_control_context(
+            ctx,
+            target_function=target_function,
+            run_shutdown=run_shutdown,
+            committed_result=committed_result,
+        ),
         attempt_id=attempt_id,
         attempt_started_at=started_at if run_id else None,
     )

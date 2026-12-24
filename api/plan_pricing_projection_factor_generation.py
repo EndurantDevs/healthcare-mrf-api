@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass
 from itertools import batched
@@ -51,6 +52,19 @@ TABLES = (
     "plan_pricing_factor_price",
     *INHERITED_TABLES,
 )
+PRICING_FACTOR_OWNER_ROLE_ENV = "HLTHPRT_PRICING_FACTOR_OWNER_ROLE"
+_ROLE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def pricing_factor_roles():
+    """Return the configured pricing factor owner role and reader roles."""
+    default_owner, readers = model_family_roles()
+    configured_owner = (os.getenv(PRICING_FACTOR_OWNER_ROLE_ENV) or "").strip()
+    if not configured_owner:
+        return default_owner, readers
+    if not _ROLE_IDENTIFIER.fullmatch(configured_owner) or len(configured_owner.encode()) > 63:
+        raise ValueError("pricing factor owner role declaration is invalid")
+    return configured_owner, tuple(dict.fromkeys((configured_owner, *readers)))
 
 
 @dataclass(frozen=True)
@@ -91,7 +105,7 @@ def identifier(binding_digest, provider_signature):
 async def create_storage(session, projection_id):
     """Create isolated output relations and acquire the candidate name promptly."""
     schema = factor_schema(projection_id)
-    owner, _ = model_family_roles()
+    owner, _ = pricing_factor_roles()
     previous_timeout = await session.scalar(text("SELECT current_setting('lock_timeout')"))
     await session.execute(text("SET LOCAL lock_timeout='125ms'"))
     await session.execute(text(f'CREATE SCHEMA "{schema}"'))
@@ -202,7 +216,7 @@ def registered_receipt(previous):
 async def publish(session, projection_id, binding_digest, bindings, provider_sig, digest, counts, seconds):
     """Freeze all named output and install the immutable ready row together."""
     schema = factor_schema(projection_id)
-    owner, readers = model_family_roles()
+    owner, readers = pricing_factor_roles()
     driver = await pricing_driver(session)
     await freeze_fhir_source_snapshot(
         driver, schema, namespace_owner=owner, reader_roles=readers, application_roles=(), freeze_schema=True

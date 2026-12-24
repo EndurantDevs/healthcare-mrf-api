@@ -810,6 +810,7 @@ async def run_storage_retention_sweep(
     stale_after: timedelta = STALE_AFTER,
     drain_seconds: float = DEFAULT_DRAIN_SECONDS,
     should_execute: bool = False,
+    pricing_limit: int | None = None,
 ) -> dict[str, Any]:
     """Run all non-blocking storage retention sweeps under a session advisory lock."""
     resolved_control = registry_schema() if control_schema is None else control_schema
@@ -839,7 +840,12 @@ async def run_storage_retention_sweep(
             connection, schema=data_schema, should_execute=should_execute
         )
         report_by_step["pricing_factor_generations"] = await retire_superseded_pricing_factor_generations(
-            connection, data_schema=data_schema, stale_after=stale_after, should_execute=should_execute
+            connection,
+            data_schema=data_schema,
+            stale_after=stale_after,
+            should_execute=should_execute,
+            drain_seconds=drain_seconds,
+            **({"max_retirements": pricing_limit} if pricing_limit is not None else {}),
         )
         report_by_step.update(
             await _sweep_reference_steps(
@@ -862,6 +868,7 @@ async def _run_sweep_cli(arguments: argparse.Namespace) -> dict[str, Any]:
     await db.connect()
     try:
         async with db.acquire_driver() as connection:
+            sweep_options = {"pricing_limit": arguments.pricing_limit} if arguments.pricing_limit is not None else {}
             return await run_storage_retention_sweep(
                 connection,
                 data_schema=arguments.schema,
@@ -870,6 +877,7 @@ async def _run_sweep_cli(arguments: argparse.Namespace) -> dict[str, Any]:
                 stale_after=timedelta(hours=arguments.stale_hours),
                 drain_seconds=arguments.drain_seconds,
                 should_execute=arguments.execute,
+                **sweep_options,
             )
     finally:
         await db.disconnect()
@@ -900,11 +908,19 @@ def sweep_cli_entrypoint(argv: list[str] | None = None) -> None:
         help="seconds to wait outside locks for in-flight pre-withdrawal readers before dropping generations",
     )
     parser.add_argument("--execute", action="store_true", help="drop eligible objects instead of listing them")
+    parser.add_argument(
+        "--pricing-limit",
+        type=int,
+        default=None,
+        help="optional maximum number of factorized pricing generations to retire in one pass",
+    )
     arguments = parser.parse_args(argv)
     if arguments.keep_recent < 1:
         parser.error("--keep-recent must be at least 1")
     if arguments.stale_hours < 1:
         parser.error("--stale-hours must be at least 1")
+    if arguments.pricing_limit is not None and arguments.pricing_limit < 1:
+        parser.error("--pricing-limit must be at least 1")
     if not math.isfinite(arguments.drain_seconds) or not 0 <= arguments.drain_seconds <= 3600:
         parser.error("--drain-seconds must be between 0 and 3600")
     print(json.dumps(asyncio.run(_run_sweep_cli(arguments)), sort_keys=True))

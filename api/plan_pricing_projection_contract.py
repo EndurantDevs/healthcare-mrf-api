@@ -566,13 +566,28 @@ def address_provenance_sql(template: str, schema: str, candidate_inputs=None) ->
     return Template(template).safe_substitute(relations_by_placeholder)
 
 
-async def lock_provider_generation(session: Any, *, factor_run_id: str | None = None) -> None:
+async def lock_provider_generation(
+    session: Any,
+    *,
+    factor_run_id: str | None = None,
+) -> None:
     """Hold stable provider relations for the projection transaction."""
 
     await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
     if factor_run_id is not None:
+        from sqlalchemy.exc import DBAPIError
+
+        from api.plan_pricing_projection_factor_build import FactorRetentionContentionError
         from api.plan_pricing_projection_factor_publisher import tag_factor_transaction
 
+        try:
+            await session.execute(
+                text(f"LOCK TABLE {table('plan_pricing_factor_generation')} IN ROW EXCLUSIVE MODE NOWAIT")
+            )
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) == "55P03":
+                raise FactorRetentionContentionError("pricing factor registry is busy with retention") from error
+            raise
         await tag_factor_transaction(session, factor_run_id)
     await _lock_provider_relations(session)
 

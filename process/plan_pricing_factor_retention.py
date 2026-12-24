@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import os
+import time
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import asyncpg
@@ -28,7 +31,10 @@ MIN_STALE_AFTER = timedelta(hours=6)
 DEFAULT_STALE_AFTER = timedelta(hours=48)
 LOCK_TIMEOUT = "500ms"
 STATEMENT_TIMEOUT = "15000ms"
+LOCKED_VERIFY_TIMEOUT = "5000ms"
 CRITICAL_SECTION_TIMEOUT = "1500ms"
+DEFAULT_DRAIN_SECONDS = 0.0
+_DRAIN_POLL_SECONDS = 0.05
 _PRICING_RUN_IMPORTERS = ("plan-pricing-projection", "plan-pricing-prewarm")
 _ACTIVE_RUN_STATUSES = ("queued", "starting", "running", "finalizing", "canceling")
 _TERMINAL_RUN_STATUSES = ("succeeded", "failed", "canceled", "cancelled", "dead_letter")
@@ -529,10 +535,9 @@ async def _is_candidate_still_eligible(
     return not await _has_active_or_recent_run(connection, data_schema, candidate, effective_stale)
 
 
-async def _has_acquired_candidate_advisory_locks(connection: Any, candidate: _PricingCandidate) -> bool:
+async def _has_acquired_candidate_relation_locks(connection: Any, candidate: _PricingCandidate) -> bool:
     lock_keys = [
-        pricing_generation_lock_key(candidate.projection_id),
-        *(f"snapshot-retention:relation:{candidate.schema_name}.{name}" for name in sorted(PRICING_FACTOR_TABLES)),
+        f"snapshot-retention:relation:{candidate.schema_name}.{name}" for name in sorted(PRICING_FACTOR_TABLES)
     ]
     for lock_key in lock_keys:
         if not await connection.fetchval(
@@ -542,58 +547,180 @@ async def _has_acquired_candidate_advisory_locks(connection: Any, candidate: _Pr
     return True
 
 
+async def _has_older_serving_reader(connection: Any, data_schema: str, cutoff_at: datetime) -> bool:
+    """Return True if another client backend holds an older MVCC snapshot or serving/catalog lock."""
+    return bool(
+        await connection.fetchval(
+            """SELECT EXISTS(
+                SELECT 1
+                FROM pg_catalog.pg_stat_activity a
+                WHERE a.datname = current_database()
+                  AND a.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
+                  AND a.usesysid IS NOT NULL
+                  AND a.backend_type = 'client backend'
+                  AND (
+                      (a.backend_xmin IS NOT NULL AND (a.xact_start IS NULL OR a.xact_start <= $2))
+                      OR EXISTS (
+                          SELECT 1
+                          FROM pg_catalog.pg_locks l
+                          WHERE l.database = a.datid
+                            AND l.pid = a.pid
+                            AND l.relation IN (
+                                pg_catalog.to_regclass($1),
+                                pg_catalog.to_regclass($3)
+                            )
+                            AND (a.xact_start IS NULL OR a.xact_start <= $2)
+                      )
+                  )
+            )""",
+            storage_relation(data_schema, "plan_release_serving_revision"),
+            cutoff_at,
+            storage_relation(data_schema, "code_catalog"),
+        )
+    )
+
+
+async def _observe_unreferenced_cutoff(
+    connection: Any,
+    data_schema: str,
+    candidate: _PricingCandidate,
+    effective_stale: timedelta,
+) -> tuple[str | None, datetime | None]:
+    """Verify candidate is unreferenced without active revision writers and capture the reader-drain cutoff."""
+    try:
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+            await connection.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
+            if await _has_revision_writer_lock(connection, data_schema):
+                return "deferred", None
+            if not await _is_candidate_still_eligible(connection, data_schema, candidate, effective_stale):
+                return "skipped", None
+            cutoff_at = await connection.fetchval("SELECT pg_catalog.clock_timestamp()")
+            return None, cutoff_at
+    except asyncpg.InsufficientPrivilegeError:
+        return "grant_missing", None
+    except asyncpg.PostgresError:
+        return "deferred", None
+
+
+async def _drain_serving_readers_until_cutoff(
+    connection: Any, data_schema: str, cutoff_at: datetime, drain_deadline: float
+) -> str:
+    """Wait outside locks for pre-cutoff client readers, yielding promptly if a pricing builder starts."""
+    while True:
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+            await connection.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
+            if await _has_active_factor_builder(connection, data_schema):
+                return "builder_active"
+            if not await _has_older_serving_reader(connection, data_schema, cutoff_at):
+                return "drained"
+        remaining = drain_deadline - time.monotonic()
+        if remaining <= 0:
+            return "timed_out"
+        await asyncio.sleep(min(_DRAIN_POLL_SECONDS, remaining))
+
+
+async def _drop_locked_pricing_candidate(
+    connection: Any,
+    data_schema: str,
+    candidate: _PricingCandidate,
+    effective_stale: timedelta,
+    cutoff_at: datetime,
+) -> None:
+    """Re-verify candidate under locks and drop its relations in a minimal NOWAIT critical section."""
+    gen_ref = storage_relation(data_schema, "plan_pricing_factor_generation")
+    schema_ident = storage_identifier(candidate.schema_name)
+    table_sql = ",".join(storage_relation(candidate.schema_name, name) for name in sorted(PRICING_FACTOR_TABLES))
+    async with connection.transaction():
+        await connection.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+        await connection.execute(f"SET LOCAL statement_timeout = '{LOCKED_VERIFY_TIMEOUT}'")
+        await connection.execute(f"LOCK TABLE {gen_ref} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+        if not await _has_acquired_candidate_relation_locks(connection, candidate):
+            raise _AbortRetirement("deferred")
+        if not await _is_exact_pricing_schema_inventory(connection, candidate.schema_name):
+            raise _AbortRetirement("skipped")
+        if await _has_revision_writer_lock(connection, data_schema):
+            raise _AbortRetirement("deferred")
+        if await _has_older_serving_reader(connection, data_schema, cutoff_at):
+            raise _AbortRetirement("deferred")
+        if not await _is_candidate_still_eligible(connection, data_schema, candidate, effective_stale):
+            raise _AbortRetirement("skipped")
+        # Short catalog-switch critical section: all verification completed before ACCESS EXCLUSIVE.
+        await connection.execute(f"SET LOCAL statement_timeout = '{CRITICAL_SECTION_TIMEOUT}'")
+        await connection.execute(f"GRANT USAGE ON SCHEMA {schema_ident} TO CURRENT_USER")
+        await connection.execute(f"GRANT MAINTAIN ON TABLE {table_sql} TO CURRENT_USER")
+        await connection.execute(f"LOCK TABLE {table_sql} IN ACCESS EXCLUSIVE MODE NOWAIT")
+        deleted_id = await connection.fetchval(
+            f"DELETE FROM {gen_ref} WHERE projection_id = $1 RETURNING projection_id",
+            candidate.projection_id,
+        )
+        if deleted_id != candidate.projection_id:
+            raise _AbortRetirement("deferred")
+        await connection.execute(f"DROP TABLE {table_sql} RESTRICT")
+        await connection.execute(f"DROP SCHEMA IF EXISTS {schema_ident} RESTRICT")
+
+
+async def _release_generation_fence(connection: Any, lock_key: str) -> None:
+    try:
+        await connection.fetchval("SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))", lock_key)
+    except BaseException:
+        terminate = getattr(connection, "terminate", None)
+        if callable(terminate):
+            terminate()
+        raise
+
+
 async def _retire_single_pricing_generation(
     connection: Any,
     data_schema: str,
     candidate: _PricingCandidate,
     effective_stale: timedelta,
+    *,
+    drain_seconds: float = DEFAULT_DRAIN_SECONDS,
+    drain_deadline: float | None = None,
+    drain_state_by_key: dict[str, bool] | None = None,
 ) -> str:
-    """Verify eligibility under shared coordination locks, then run a minimal-window NOWAIT drop."""
-    gen_ref = storage_relation(data_schema, "plan_pricing_factor_generation")
-    schema_ident = storage_identifier(candidate.schema_name)
-    table_sql = ",".join(storage_relation(candidate.schema_name, name) for name in sorted(PRICING_FACTOR_TABLES))
+    """Fence reattachment, drain pre-cutoff readers, verify under locks, then drop with minimal NOWAIT window."""
+    effective_deadline = drain_deadline if drain_deadline is not None else time.monotonic() + max(0.0, drain_seconds)
+    lock_key = pricing_generation_lock_key(candidate.projection_id)
     try:
-        async with connection.transaction():
-            await connection.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
-            await connection.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
-            await connection.execute(f"LOCK TABLE {gen_ref} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
-            if not await _has_acquired_candidate_advisory_locks(connection, candidate):
-                raise _AbortRetirement("deferred")
-            if not await _is_exact_pricing_schema_inventory(connection, candidate.schema_name):
-                raise _AbortRetirement("skipped")
-            if await _has_revision_writer_lock(connection, data_schema):
-                raise _AbortRetirement("deferred")
-            if not await _is_candidate_still_eligible(connection, data_schema, candidate, effective_stale):
-                raise _AbortRetirement("skipped")
-            # Short catalog-switch critical section: never scan runs or full inventories under ACCESS EXCLUSIVE.
-            await connection.execute(f"SET LOCAL statement_timeout = '{CRITICAL_SECTION_TIMEOUT}'")
-            await connection.execute(f"GRANT USAGE ON SCHEMA {schema_ident} TO CURRENT_USER")
-            await connection.execute(f"GRANT MAINTAIN ON TABLE {table_sql} TO CURRENT_USER")
-            await connection.execute(f"LOCK TABLE {table_sql} IN ACCESS EXCLUSIVE MODE NOWAIT")
-            if await _has_revision_writer_lock(connection, data_schema):
-                raise _AbortRetirement("deferred")
-            if await _is_candidate_referenced_or_awaiting(connection, data_schema, candidate):
-                raise _AbortRetirement("skipped")
-            deleted_id = await connection.fetchval(
-                f"DELETE FROM {gen_ref} WHERE projection_id = $1 RETURNING projection_id",
-                candidate.projection_id,
-            )
-            if deleted_id != candidate.projection_id:
-                raise _AbortRetirement("deferred")
-            await connection.execute(f"DROP TABLE {table_sql} RESTRICT")
-            await connection.execute(f"DROP SCHEMA IF EXISTS {schema_ident} RESTRICT")
-    except _AbortRetirement as abort:
-        return abort.outcome
-    except asyncpg.InsufficientPrivilegeError:
-        return "grant_missing"
-    except _CONTENTION_ERRORS:
-        return "deferred"
-    except asyncpg.PostgresError as error:
-        _logger.warning(
-            "Deferred pricing factor retirement for %s due to database error: %s", candidate.schema_name, error
+        has_fence = await connection.fetchval(
+            "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))", lock_key
         )
+    except asyncpg.PostgresError:
         return "deferred"
-    return "retired"
+    if not has_fence:
+        return "deferred"
+    try:
+        early_outcome, cutoff_at = await _observe_unreferenced_cutoff(
+            connection, data_schema, candidate, effective_stale
+        )
+        if early_outcome is not None or cutoff_at is None:
+            return early_outcome or "deferred"
+        try:
+            drain_outcome = await _drain_serving_readers_until_cutoff(
+                connection, data_schema, cutoff_at, effective_deadline
+            )
+            if drain_outcome != "drained":
+                if drain_outcome == "timed_out" and drain_state_by_key is not None:
+                    drain_state_by_key["timed_out"] = True
+                return "deferred"
+            await _drop_locked_pricing_candidate(connection, data_schema, candidate, effective_stale, cutoff_at)
+        except _AbortRetirement as abort:
+            return abort.outcome
+        except asyncpg.InsufficientPrivilegeError:
+            return "grant_missing"
+        except _CONTENTION_ERRORS:
+            return "deferred"
+        except asyncpg.PostgresError as error:
+            _logger.warning(
+                "Deferred pricing factor retirement for %s due to database error: %s", candidate.schema_name, error
+            )
+            return "deferred"
+        return "retired"
+    finally:
+        await _release_generation_fence(connection, lock_key)
 
 
 async def _bounded_locked_pricing_schemas(connection: Any, schema_names: list[str]) -> frozenset[str] | None:
@@ -607,36 +734,15 @@ async def _bounded_locked_pricing_schemas(connection: Any, schema_names: list[st
         return None
 
 
-async def _execute_pricing_retirements(
-    connection: Any,
-    data_schema: str,
-    classification: _PricingClassification,
-    effective_stale: timedelta,
+def _build_retirement_report(
+    buckets_by_outcome: dict[str, list[str]],
+    retired_only_schemas: tuple[str, ...],
 ) -> dict[str, Any]:
-    candidate_schemas = [candidate.schema_name for candidate in classification.eligible_candidates]
-    locked_schemas = await _bounded_locked_pricing_schemas(connection, candidate_schemas)
-    if locked_schemas is None:
-        return {
-            "state": "deferred",
-            "reason": "database_error",
-            "schemas": [],
-            "deferred": candidate_schemas,
-            "retired_only": list(classification.retired_only_schemas),
-        }
-    buckets_by_outcome: dict[str, list[str]] = {"retired": [], "deferred": [], "skipped": [], "grant_missing": []}
-    for candidate in classification.eligible_candidates:
-        outcome = (
-            "deferred"
-            if candidate.schema_name in locked_schemas
-            else await _retire_single_pricing_generation(connection, data_schema, candidate, effective_stale)
-        )
-        buckets_by_outcome[outcome].append(candidate.schema_name)
-
     dropped_schemas = buckets_by_outcome["retired"]
     deferred_schemas = buckets_by_outcome["deferred"]
     skipped_schemas = buckets_by_outcome["skipped"]
     grant_missing_schemas = buckets_by_outcome["grant_missing"]
-
+    remaining_schemas = buckets_by_outcome["remaining"]
     if grant_missing_schemas:
         _logger.warning(
             "Deferred pricing factor retirement for %d schema(s) due to missing grant", len(grant_missing_schemas)
@@ -647,20 +753,70 @@ async def _execute_pricing_retirements(
             "reason": "grant_missing",
             "schemas": [],
             "deferred": grant_missing_schemas,
-            "retired_only": list(classification.retired_only_schemas),
+            "retired_only": list(retired_only_schemas),
         }
     state = "retired" if dropped_schemas or not (deferred_schemas or grant_missing_schemas) else "deferred"
     report_by_field: dict[str, Any] = {
         "state": state,
         "schemas": dropped_schemas,
         "deferred": sorted(deferred_schemas + grant_missing_schemas),
-        "retired_only": list(classification.retired_only_schemas),
+        "retired_only": list(retired_only_schemas),
     }
     if skipped_schemas:
         report_by_field["skipped"] = sorted(skipped_schemas)
     if grant_missing_schemas:
         report_by_field["grant_missing"] = sorted(grant_missing_schemas)
+    if remaining_schemas:
+        report_by_field["remaining"] = sorted(remaining_schemas)
     return report_by_field
+
+
+async def _execute_pricing_retirements(
+    connection: Any,
+    data_schema: str,
+    classification: _PricingClassification,
+    effective_stale: timedelta,
+    *,
+    max_retirements: int | None = None,
+    drain_seconds: float = DEFAULT_DRAIN_SECONDS,
+) -> dict[str, Any]:
+    """Execute per-candidate retirements up to an optional canary cap."""
+    candidate_schemas = [candidate.schema_name for candidate in classification.eligible_candidates]
+    locked_schemas = await _bounded_locked_pricing_schemas(connection, candidate_schemas)
+    if locked_schemas is None:
+        return {
+            "state": "deferred",
+            "reason": "database_error",
+            "schemas": [],
+            "deferred": candidate_schemas,
+            "retired_only": list(classification.retired_only_schemas),
+        }
+    buckets_by_outcome: dict[str, list[str]] = {
+        "retired": [],
+        "deferred": [],
+        "skipped": [],
+        "grant_missing": [],
+        "remaining": [],
+    }
+    shared_drain_deadline = time.monotonic() + max(0.0, drain_seconds)
+    drain_state_by_key = {"timed_out": False}
+    for candidate in classification.eligible_candidates:
+        if max_retirements is not None and len(buckets_by_outcome["retired"]) >= max_retirements:
+            buckets_by_outcome["remaining"].append(candidate.schema_name)
+            continue
+        if candidate.schema_name in locked_schemas or drain_state_by_key["timed_out"]:
+            buckets_by_outcome["deferred"].append(candidate.schema_name)
+            continue
+        outcome = await _retire_single_pricing_generation(
+            connection,
+            data_schema,
+            candidate,
+            effective_stale,
+            drain_deadline=shared_drain_deadline,
+            drain_state_by_key=drain_state_by_key,
+        )
+        buckets_by_outcome[outcome].append(candidate.schema_name)
+    return _build_retirement_report(buckets_by_outcome, classification.retired_only_schemas)
 
 
 async def _preflight_and_classify(
@@ -691,6 +847,13 @@ async def _preflight_and_classify(
         return {"state": "deferred", "reason": "database_error", "schemas": [], "retired_only": []}, None
 
 
+def _validate_retention_bounds(max_retirements: int | None, drain_seconds: float) -> None:
+    if max_retirements is not None and max_retirements < 1:
+        raise ValueError("max_retirements must be at least 1")
+    if not math.isfinite(drain_seconds) or not 0 <= drain_seconds <= 3600:
+        raise ValueError("drain_seconds must be between 0 and 3600")
+
+
 async def retire_superseded_pricing_factor_generations(
     connection: Any,
     *,
@@ -698,9 +861,12 @@ async def retire_superseded_pricing_factor_generations(
     stale_after: timedelta = DEFAULT_STALE_AFTER,
     should_execute: bool = False,
     allow_destructive_drop: bool | None = None,
+    max_retirements: int | None = None,
+    drain_seconds: float = DEFAULT_DRAIN_SECONDS,
 ) -> dict[str, Any]:
     """Retire unreferenced factorized pricing schemas without blocking serving reads or rollback."""
     storage_identifier(data_schema)
+    _validate_retention_bounds(max_retirements, drain_seconds)
     effective_stale = max(stale_after, MIN_STALE_AFTER)
     is_drop_enabled = (
         os.getenv(ALLOW_PRICING_FACTOR_DROP_ENV) == "1"
@@ -721,7 +887,6 @@ async def retire_superseded_pricing_factor_generations(
         early_report, classification = await _preflight_and_classify(connection, data_schema, effective_stale)
         if early_report is not None or classification is None:
             return early_report or {"state": "deferred", "reason": "database_error", "schemas": [], "retired_only": []}
-
         anomalies_by_kind = {kind: names for kind, names in classification.anomalies_by_kind.items() if names}
         if not should_execute or not is_drop_enabled:
             report_by_field: dict[str, Any] = {
@@ -733,7 +898,12 @@ async def retire_superseded_pricing_factor_generations(
                 report_by_field["reason"] = "destructive_drop_disabled"
         else:
             report_by_field = await _execute_pricing_retirements(
-                connection, data_schema, classification, effective_stale
+                connection,
+                data_schema,
+                classification,
+                effective_stale,
+                max_retirements=max_retirements,
+                drain_seconds=drain_seconds,
             )
         if anomalies_by_kind:
             report_by_field["anomalies"] = anomalies_by_kind

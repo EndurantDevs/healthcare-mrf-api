@@ -11,6 +11,29 @@ from process.control_cancel import _where_control_attempt
 from process.plan_pricing_control import CANCEL_FIELD, PUBLISH_FIELD
 
 _IMPORTER = "plan-pricing-projection"
+REBUILT_COMMIT_PHASE = "committing rebuilt pricing generation"
+REUSED_COMMIT_PHASE = "committing reused pricing generation"
+REBUILT_SUCCESS_PHASE = "pricing factor generation published"
+REUSED_SUCCESS_PHASE = "pricing factor generation reused"
+
+
+def _commit_phase_detail(attempt: object) -> str:
+    rebuilt_flag = attempt.get("_pricing_factor_rebuilt") if isinstance(attempt, dict) else None
+    if rebuilt_flag is True:
+        return REBUILT_COMMIT_PHASE
+    if rebuilt_flag is False:
+        return REUSED_COMMIT_PHASE
+    return "committing pricing generation"
+
+
+def _settled_phase_detail(prior_phase: object, *, is_succeeded: bool) -> str:
+    if not is_succeeded:
+        return "pricing publication failed"
+    if prior_phase == REBUILT_COMMIT_PHASE:
+        return REBUILT_SUCCESS_PHASE
+    if prior_phase == REUSED_COMMIT_PHASE:
+        return REUSED_SUCCESS_PHASE
+    return "pricing publication succeeded"
 
 
 async def prepare_factor_commit(context, receipt):
@@ -35,7 +58,7 @@ async def prepare_factor_commit(context, receipt):
         result = await session.execute(
             statement.values(
                 status="finalizing",
-                phase_detail="committing pricing generation",
+                phase_detail=_commit_phase_detail(attempt),
                 metrics=existing.op("||")(cast({PUBLISH_FIELD: receipt["projection_id"]}, JSONB)),
             )
         )
@@ -110,7 +133,9 @@ async def settle_factor_commit(run):
             )
             .values(
                 status=status,
-                phase_detail=f"pricing publication {status}",
+                phase_detail=_settled_phase_detail(
+                    run.get("phase_detail"), is_succeeded=registered_generation is not None
+                ),
                 metrics=metrics,
                 heartbeat_at=now,
                 finished_at=now,
