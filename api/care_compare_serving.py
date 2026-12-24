@@ -69,6 +69,7 @@ _CONDITION_GROUPS = frozenset(
 )
 _FACILITY_SORTS = frozenset({"stars_desc", "stars_asc", "patient_experience_desc", "better_measures_desc", "name_asc"})
 _COMPARE_SORTS = frozenset({"value", "cash_price_asc", "stars_desc", "min_negotiated_asc"})
+_COMPARE_SORT_ALIASES = {"cash_asc": "cash_price_asc", "negotiated_asc": "min_negotiated_asc"}
 
 # Auto-map common shoppable CPT/MS-DRG codes to their clinically relevant Care Compare condition group.
 _PROCEDURE_CONDITION_HINTS: Mapping[tuple[str, str], str] = {
@@ -1190,7 +1191,8 @@ def _parse_compare_params(params: Mapping[str, str]) -> dict[str, Any]:
     condition = (params.get("condition") or "").strip().lower() or _PROCEDURE_CONDITION_HINTS.get((code_type, code))
     if condition and condition not in _CONDITION_GROUPS:
         raise CareCompareInvalidRequestError("condition is invalid")
-    sort = (params.get("sort") or "value").strip().lower()
+    raw_sort = (params.get("sort") or "value").strip().lower()
+    sort = _COMPARE_SORT_ALIASES.get(raw_sort, raw_sort)
     if sort not in _COMPARE_SORTS:
         raise CareCompareInvalidRequestError("sort is invalid")
     return {

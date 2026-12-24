@@ -52,7 +52,9 @@ def test_collect_price_bounds_merges():
         {"plan_id": "P1", "year": 2024, "individual_rate": 5, "couple": None},
     ]
     bounds = plan_module._collect_price_bounds(Result(fake_rows))
-    assert bounds[("P1", 2024)] == {"min": 5.0, "max": 20.0}
+    assert bounds[("P1", 2024)]["min"] == 5.0
+    assert bounds[("P1", 2024)]["max"] == 10.0
+    assert bounds[("P1", 2024)]["rate_basis"] == "individual_non_tobacco"
 
 
 def test_get_list_param_with_getlist():
@@ -254,7 +256,7 @@ async def test_find_a_plan_success():
     assert response_payload["results"][0]["deductible_inn_individual"] == 500.0
     assert response_payload["results"][0]["attributes"]["FormularyId"]["attr_value"] == "val"
     assert response_payload["results"][0]["plan_benefits"]["benefit_name"]["copay_inn_tier1"] == "10"
-    assert response_payload["results"][0]["price_range"] == {"min": 10.0, "max": 20.0}
+    assert response_payload["results"][0]["price_range"] == {"min": 10.0, "max": 10.0}
     assert response_payload["warnings"] == []
 
 

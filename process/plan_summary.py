@@ -112,13 +112,46 @@ def _attribute_boolean_case(attr_name: str, truthy_values: Sequence[str] | None 
     return _bool_or(condition)
 
 
+def _safe_attribute_float_expr(raw_value):
+    cleaned = func.replace(raw_value, ",", "")
+    return cast(func.substring(cleaned, r"[0-9]+(?:\.[0-9]+)?"), Float)
+
+
 def _attribute_numeric_case(attr_name: str):
     raw_value = func.coalesce(plan_attributes_table.c.attr_value, "")
-    numeric_value = cast(
-        func.nullif(func.regexp_replace(raw_value, "[^0-9.]", "", "g"), ""),
-        Float,
-    )
+    numeric_value = _safe_attribute_float_expr(raw_value)
     return func.max(case((plan_attributes_table.c.attr_name == attr_name, numeric_value), else_=None))
+
+
+def _variant_suffix_clause(suffix: str):
+    return func.coalesce(plan_attributes_table.c.full_plan_id, "").like(f"%{suffix}")
+
+
+def _standard_variant_numeric_case(primary_attr: str, fallback_attr: str | None = None):
+    """Prefer standard -01 then off-exchange -00 variant values and fall back to combined medical+drug attributes."""
+    raw_value = func.coalesce(plan_attributes_table.c.attr_value, "")
+    numeric_value = _safe_attribute_float_expr(raw_value)
+    attr_col = plan_attributes_table.c.attr_name
+    attr_names = [primary_attr, fallback_attr] if fallback_attr else [primary_attr]
+    candidates = []
+    for suffix in ("-01", "-00"):
+        is_variant = _variant_suffix_clause(suffix)
+        for attr_name in attr_names:
+            candidates.append(func.max(case((and_(is_variant, attr_col == attr_name), numeric_value), else_=None)))
+    for attr_name in attr_names:
+        candidates.append(func.max(case((attr_col == attr_name, numeric_value), else_=None)))
+    return func.coalesce(*candidates)
+
+
+def _standard_variant_text_case(attr_name: str):
+    """Prefer standard -01 then off-exchange -00 variant text labels over alphabetical max across CSR variations."""
+    cleaned = func.nullif(func.trim(func.coalesce(plan_attributes_table.c.attr_value, "")), "")
+    attr_col = plan_attributes_table.c.attr_name
+    return func.coalesce(
+        func.max(case((and_(_variant_suffix_clause("-01"), attr_col == attr_name), cleaned), else_=None)),
+        func.max(case((and_(_variant_suffix_clause("-00"), attr_col == attr_name), cleaned), else_=None)),
+        func.max(case((attr_col == attr_name, cleaned), else_=None)),
+    )
 
 
 def _attribute_exchange_case(keywords: Sequence[Sequence[str]] | Sequence[str]):
@@ -233,11 +266,15 @@ def _build_attribute_summary_subquery():
             _bool_or(and_(plan_attributes_table.c.attr_name == "MetalLevel", metal_text.like("%catastrophic%"))).label(
                 "is_catastrophic"
             ),
-            _attribute_numeric_case("MEHBDedInnTier1Individual").label("deductible_inn_individual"),
-            _attribute_numeric_case("MEHBInnTier1IndividualMOOP").label("moop_inn_individual"),
+            _standard_variant_numeric_case("MEHBDedInnTier1Individual", "TEHBDedInnTier1Individual").label(
+                "deductible_inn_individual"
+            ),
+            _standard_variant_numeric_case("MEHBInnTier1IndividualMOOP", "TEHBInnTier1IndividualMOOP").label(
+                "moop_inn_individual"
+            ),
             _attribute_text("PlanType", upper=True).label("plan_type"),
             _attribute_text("MetalLevel").label("metal_level"),
-            _attribute_text("CSRVariationType").label("csr_variation"),
+            _standard_variant_text_case("CSRVariationType").label("csr_variation"),
         )
         .where(plan_level_id.isnot(None))
         .group_by(plan_level_id, plan_attributes_table.c.year)
@@ -264,20 +301,80 @@ def _build_benefit_summary_subquery():
     )
 
 
+def _summary_family_tier_bounds(is_not_tobacco_only):
+    fallback_columns = [
+        col for col in PRICE_RATE_COLUMNS if col.name not in {"individual_rate", "individual_tobacco_rate"}
+    ]
+    min_candidates = [
+        func.coalesce(
+            case((and_(is_not_tobacco_only, col.isnot(None), col > 0, col < 9999.0), cast(col, Float)), else_=None),
+            MIN_SENTINEL,
+        )
+        for col in fallback_columns
+    ]
+    max_candidates = [
+        func.coalesce(
+            case((and_(is_not_tobacco_only, col.isnot(None), col > 0, col < 9999.0), cast(col, Float)), else_=None),
+            MAX_SENTINEL,
+        )
+        for col in fallback_columns
+    ]
+    return func.nullif(func.least(*min_candidates), MIN_SENTINEL), func.nullif(
+        func.greatest(*max_candidates), MAX_SENTINEL
+    )
+
+
 def _build_price_summary_subquery():
-    min_candidates = [func.coalesce(column, MIN_SENTINEL) for column in PRICE_RATE_COLUMNS]
-    max_candidates = [func.coalesce(column, MAX_SENTINEL) for column in PRICE_RATE_COLUMNS]
-    row_min = func.nullif(func.least(*min_candidates), MIN_SENTINEL)
-    row_max = func.nullif(func.greatest(*max_candidates), MAX_SENTINEL)
-    return (
+    """Aggregate active-window clean non-tobacco individual premiums (with family-tier fallback) per plan/year."""
+    from datetime import date
+
+    from api.plan_local_pricing import build_active_effective_date_exprs
+
+    tobacco_col = plan_prices_table.c.tobacco
+    is_not_tobacco_only = or_(
+        tobacco_col.is_(None),
+        func.lower(func.trim(tobacco_col)).notin_(("tobacco user", "yes", "true")),
+    )
+    valid_individual = case(
+        (
+            and_(
+                is_not_tobacco_only,
+                plan_prices_table.c.individual_rate.isnot(None),
+                plan_prices_table.c.individual_rate > 0,
+                plan_prices_table.c.individual_rate < 9999.0,
+            ),
+            cast(plan_prices_table.c.individual_rate, Float),
+        ),
+        else_=None,
+    )
+    tier_min, tier_max = _summary_family_tier_bounds(is_not_tobacco_only)
+    eff_col, chosen_eff = build_active_effective_date_exprs(plan_prices_table, date.today())
+    windowed = (
         select(
             plan_prices_table.c.plan_id.label("plan_id"),
             plan_prices_table.c.year.label("year"),
-            func.min(row_min).label("premium_min"),
-            func.max(row_max).label("premium_max"),
+            eff_col.label("rate_effective_date"),
+            chosen_eff.label("chosen_rate_effective_date"),
+            valid_individual.label("valid_individual"),
+            tier_min.label("tier_min"),
+            tier_max.label("tier_max"),
         )
         .where(plan_prices_table.c.plan_id.isnot(None))
-        .group_by(plan_prices_table.c.plan_id, plan_prices_table.c.year)
+        .subquery("summary_price_windowed")
+    )
+    active_window = or_(
+        windowed.c.chosen_rate_effective_date.is_(None),
+        windowed.c.rate_effective_date == windowed.c.chosen_rate_effective_date,
+    )
+    return (
+        select(
+            windowed.c.plan_id.label("plan_id"),
+            windowed.c.year.label("year"),
+            func.coalesce(func.min(windowed.c.valid_individual), func.min(windowed.c.tier_min)).label("premium_min"),
+            func.coalesce(func.max(windowed.c.valid_individual), func.max(windowed.c.tier_max)).label("premium_max"),
+        )
+        .where(active_window)
+        .group_by(windowed.c.plan_id, windowed.c.year)
         .subquery()
     )
 

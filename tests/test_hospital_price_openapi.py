@@ -14,6 +14,9 @@ def test_hospital_facility_search_publishes_source_hidden_contract():
     assert operation["operationId"] == "searchHospitalPriceFacilities"
     assert {parameter["name"] for parameter in operation["parameters"]} == {
         "q",
+        "state",
+        "city",
+        "zip_code",
         "published",
         "cursor",
         "limit",

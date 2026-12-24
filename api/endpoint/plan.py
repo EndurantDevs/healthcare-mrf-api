@@ -20,6 +20,31 @@ from api.endpoint.network_catalog import _catalog_response
 from api.endpoint.pagination import parse_bool_alias, parse_pagination
 from api.for_human import attributes_labels, benefits_labels
 from api.network_address_scope import canonical_network_read, current_network_address_scope, scoped_aca_plan_clause
+from api.plan_local_pricing import (
+    FIND_PLAN_SUMMARY_FIELD_NAMES,
+    MAX_INT32,
+    MAX_VALID_AGE,
+    MAX_VALID_YEAR,
+    MIN_VALID_AGE,
+    MIN_VALID_YEAR,
+    LocalPriceScope,
+    PlanSearchCteInputs,
+    apply_scoped_price_bounds,
+    build_find_plan_response_body,
+    build_local_price_stats_cte,
+    build_per_issuer_ranked_cte,
+    build_plan_order_expressions,
+    build_plan_query_text_clause,
+    build_plan_search_ctes,
+    collect_scoped_price_bounds,
+    effective_age_band_clause,
+    filter_age_specific_price_rows,
+    hydrate_find_plan_rows,
+    parse_bounded_int,
+    parse_find_plan_extras,
+    resolved_rating_area_list,
+    sort_entries_standard_variant_last,
+)
 from api.provider_detail_sql import any_bigint_filter, any_int_filter, any_string_filter
 from db.connection import db as sa_db
 from db.models import (
@@ -270,32 +295,14 @@ def _plan_level_plan_id_column(table):
     return func.coalesce(table.c.plan_id, func.left(func.coalesce(table.c.full_plan_id, ""), 14))
 
 
-def _collect_price_bounds(result):
-    bounds_by_plan = {}
-    for row in _result_rows(result):
-        row_dict = _row_to_dict(row)
-        plan_id = row_dict.get("plan_id")
-        year = row_dict.get("year")
-        if not plan_id or year is None:
-            continue
-        key = (plan_id, year)
-        values = []
-        for column in PRICE_RATE_COLUMNS:
-            value = row_dict.get(column)
-            if value is None:
-                continue
-            try:
-                values.append(float(value))
-            except TypeError, ValueError:
-                continue
-        if not values:
-            continue
-        min_val = min(values)
-        max_val = max(values)
-        plan_bounds = bounds_by_plan.setdefault(key, {"min": min_val, "max": max_val})
-        plan_bounds["min"] = min(plan_bounds["min"], min_val)
-        plan_bounds["max"] = max(plan_bounds["max"], max_val)
-    return bounds_by_plan
+def _collect_price_bounds(query_result, *, is_tobacco: bool = False, age: int | None = None):
+    return collect_scoped_price_bounds(
+        query_result,
+        row_to_dict=_row_to_dict,
+        result_rows=_result_rows,
+        is_tobacco=is_tobacco,
+        age=age,
+    )
 
 
 def _default_boolean_facets():
@@ -428,7 +435,7 @@ def _summary_attributes_to_dict(payload):
     if not isinstance(data, list):
         return {}
     attributes_by_name = {}
-    for attribute_entry in data:
+    for attribute_entry in sort_entries_standard_variant_last(data):
         if not isinstance(attribute_entry, dict):
             continue
         name = attribute_entry.get("attr_name")
@@ -450,7 +457,7 @@ def _summary_benefits_to_dict(payload):
     if not isinstance(data, list):
         return {}
     benefits_by_name = {}
-    for benefit_entry in data:
+    for benefit_entry in sort_entries_standard_variant_last(data):
         if not isinstance(benefit_entry, dict):
             continue
         name = benefit_entry.get("benefit_name")
@@ -911,7 +918,12 @@ async def find_a_plan(request):
     args.get("network_state")
     args.get("network_state_mode")
     args.get("network_state_scope")
+    args.get("tobacco")
+    args.get("exclude_issuer_ids")
+    args.get("top_plans_per_issuer")
+    args.get("per_issuer_limit")
     network_states, network_state_mode, network_state_scope = parse_plan_network_state_params(args)
+    search_extras = parse_find_plan_extras(args, parse_bool=_parse_bool, get_list_param=_get_list_param)
 
     boolean_filter_by_name = {
         "has_adult_dental": _parse_bool(args.get("has_adult_dental"), "has_adult_dental"),
@@ -955,33 +967,21 @@ async def find_a_plan(request):
         default=True,
     )
 
-    year = None
-    if year_raw:
-        try:
-            year = int(year_raw)
-        except ValueError as exc:
-            raise sanic.exceptions.BadRequest from exc
-
-    age = None
-    if age_raw:
-        try:
-            age = int(age_raw)
-        except ValueError as exc:
-            raise sanic.exceptions.BadRequest from exc
-
-    issuer_id = None
-    if issuer_id_raw:
-        try:
-            issuer_id = int(issuer_id_raw)
-        except ValueError as exc:
-            raise sanic.exceptions.BadRequest from exc
-
-    requested_issuer_ids = []
-    for issuer_id_value in _get_list_param(args, "issuer_ids"):
-        try:
-            requested_issuer_ids.append(int(issuer_id_value))
-        except ValueError as exc:
-            raise sanic.exceptions.BadRequest("issuer_ids must be integers") from exc
+    year = parse_bounded_int(year_raw, "year", min_value=MIN_VALID_YEAR, max_value=MAX_VALID_YEAR) if year_raw else None
+    age = parse_bounded_int(age_raw, "age", min_value=MIN_VALID_AGE, max_value=MAX_VALID_AGE) if age_raw else None
+    issuer_id = (
+        parse_bounded_int(issuer_id_raw, "issuer_id", min_value=1, max_value=MAX_INT32) if issuer_id_raw else None
+    )
+    requested_issuer_ids = [
+        parse_bounded_int(
+            issuer_id_value,
+            "issuer_ids",
+            min_value=1,
+            max_value=MAX_INT32,
+            error_message="issuer_ids must be integers",
+        )
+        for issuer_id_value in _get_list_param(args, "issuer_ids")
+    ]
 
     if state and len(state) != 2:
         raise sanic.exceptions.BadRequest("state must be a 2-letter code")
@@ -1035,12 +1035,25 @@ async def find_a_plan(request):
         else:
             _append_filter(filters_by_name, "issuer_ids", issuer_filters)
 
+    if search_extras.exclude_issuer_ids:
+        plan_filters.append(
+            or_(
+                plan_table.c.issuer_id.is_(None),
+                ~any_int_filter(plan_table.c.issuer_id, search_extras.exclude_issuer_ids, "exclude_issuer_ids"),
+            )
+        )
+        _append_filter(filters_by_name, "exclude_issuer_ids", search_extras.exclude_issuer_ids)
+    if search_extras.has_tobacco_param:
+        _append_filter(filters_by_name, "tobacco", search_extras.is_tobacco)
+    if search_extras.top_plans_per_issuer is not None:
+        _append_filter(filters_by_name, "top_plans_per_issuer", search_extras.top_plans_per_issuer)
+
     if plan_id_filter:
         plan_filters.append(plan_table.c.plan_id.ilike(f"%{plan_id_filter}%"))
         _append_filter(filters_by_name, "plan_id", plan_id_filter)
 
     if query_text:
-        plan_filters.append(plan_table.c.marketing_name.ilike(f"%{query_text}%"))
+        plan_filters.append(build_plan_query_text_clause(plan_table, issuer_table, query_text))
         _append_filter(filters_by_name, "q", query_text)
 
     zip_states: list[str] = []
@@ -1051,22 +1064,30 @@ async def find_a_plan(request):
         if not zip_states:
             warnings.append({"code": "zip_not_found", "message": f"Could not resolve states for ZIP '{zip_code}'"})
             return response.json(
-                {
-                    "total": 0,
-                    "page": page,
-                    "limit": limit,
-                    "offset": offset,
-                    "results": [],
-                    "issuers": [],
-                    "facets": facets_by_category,
-                    "applied_filters": filters_by_name,
-                    "warnings": warnings,
-                },
+                build_find_plan_response_body(
+                    total=0,
+                    pagination=(page, limit, offset),
+                    results=[],
+                    issuers=[],
+                    facets=facets_by_category,
+                    applied_filters=filters_by_name,
+                    warnings=warnings,
+                    resolved_areas=[],
+                ),
                 default=str,
             )
         plan_filters.append(any_string_filter(plan_table.c.state, zip_states, "zip_states"))
         if not rating_area:
-            zip_rating_areas_by_state = await _rating_areas_for_zip(session, zip_code, zip_states)
+            target_zip_states = [state] if state else zip_states
+            zip_rating_areas_by_state = await _rating_areas_for_zip(session, zip_code, target_zip_states)
+            missing_ra_states = [st for st in target_zip_states if not zip_rating_areas_by_state.get(st)]
+            if missing_ra_states:
+                warnings.append(
+                    {
+                        "code": "rating_area_fallback",
+                        "message": f"Could not resolve a specific rating area for ZIP '{zip_code}'; returning state-level plans.",
+                    }
+                )
 
     if rating_area:
         _append_filter(filters_by_name, "rating_area", rating_area)
@@ -1095,14 +1116,27 @@ async def find_a_plan(request):
                 )
             )
         if age is not None:
-            price_conditions.append(plan_prices_table.c.min_age <= age)
-            price_conditions.append(plan_prices_table.c.max_age >= age)
+            price_conditions.append(effective_age_band_clause(plan_prices_table, age))
         local_price_exists = select(plan_prices_table.c.plan_id).where(and_(*price_conditions)).exists()
         if explicit_price_filter:
             plan_filters.append(local_price_exists)
         else:
             any_price_exists = select(plan_prices_table.c.plan_id).where(and_(*base_price_clauses)).exists()
             plan_filters.append(or_(local_price_exists, ~any_price_exists))
+
+    price_scope = LocalPriceScope(
+        rating_area=rating_area,
+        zip_rating_areas_by_state=zip_rating_areas_by_state or None,
+        zip_states=zip_states or None,
+        age=age,
+        state=state or None,
+        year=year,
+        is_tobacco=search_extras.is_tobacco,
+    )
+    wants_local_price_cte = (price_scope.has_local_scope or search_extras.is_tobacco) and (
+        premium_min is not None or premium_max is not None or order_by in {"premium_min", "premium_max"}
+    )
+    has_narrow_scope = bool(state or zip_states or rating_area or issuer_filters or plan_id_filter)
 
     for key, filter_value in boolean_filter_by_name.items():
         if filter_value is None:
@@ -1126,10 +1160,8 @@ async def find_a_plan(request):
         summary_filters.append(plan_search_summary_table.c.moop_inn_individual <= moop_max)
         _append_filter(filters_by_name, "moop_max", moop_max)
     if premium_min is not None:
-        summary_filters.append(plan_search_summary_table.c.premium_min >= premium_min)
         _append_filter(filters_by_name, "premium_min", premium_min)
     if premium_max is not None:
-        summary_filters.append(plan_search_summary_table.c.premium_max <= premium_max)
         _append_filter(filters_by_name, "premium_max", premium_max)
     if plan_types:
         summary_filters.append(any_string_filter(plan_search_summary_table.c.plan_type, plan_types, "plan_types"))
@@ -1149,19 +1181,39 @@ async def find_a_plan(request):
         )
         _append_filter(filters_by_name, "csr_variations", csr_variations)
 
-    join_condition = and_(
-        plan_table.c.plan_id == plan_search_summary_table.c.plan_id,
-        plan_table.c.year == plan_search_summary_table.c.year,
+    filtered_plans, local_price_cte, scope_warnings = build_plan_search_ctes(
+        PlanSearchCteInputs(
+            plan_table=plan_table,
+            summary_table=plan_search_summary_table,
+            plan_prices_table=plan_prices_table,
+            plan_filters=plan_filters,
+            summary_filters=summary_filters,
+            price_scope=price_scope,
+            wants_local_price_cte=wants_local_price_cte,
+            has_narrow_scope=has_narrow_scope,
+            premium_min=premium_min,
+            premium_max=premium_max,
+            paired_rating_area_clause=_paired_rating_area_clause,
+        )
     )
-    base_join = plan_table.join(plan_search_summary_table, join_condition)
-
-    combined_filters = plan_filters + summary_filters
-    filtered_plan_stmt = select(plan_table.c.plan_id.label("plan_id"), plan_table.c.year.label("year")).select_from(
-        base_join
+    warnings.extend(scope_warnings)
+    order_expression, secondary_order = build_plan_order_expressions(
+        order_by=order_by,
+        order=order,
+        plan_table=plan_table,
+        summary_table=plan_search_summary_table,
+        local_price_cte=local_price_cte,
     )
-    if combined_filters:
-        filtered_plan_stmt = filtered_plan_stmt.where(and_(*combined_filters))
-    filtered_plans = filtered_plan_stmt.distinct().cte("filtered_plans")
+    if search_extras.top_plans_per_issuer is not None:
+        filtered_plans = build_per_issuer_ranked_cte(
+            filtered_plans,
+            plan_table=plan_table,
+            summary_table=plan_search_summary_table,
+            local_price_cte=local_price_cte,
+            primary_order=order_expression,
+            secondary_order=secondary_order,
+            top_plans_per_issuer=search_extras.top_plans_per_issuer,
+        )
 
     total_result = await session.execute(select(func.count()).select_from(filtered_plans))
     total = _result_scalar(total_result) or 0
@@ -1170,40 +1222,9 @@ async def find_a_plan(request):
     elif not include_facets:
         facets_by_category = {}
 
-    order_map = {
-        "plan_id": plan_table.c.plan_id,
-        "marketing_name": plan_table.c.marketing_name,
-        "state": plan_table.c.state,
-        "year": plan_table.c.year,
-        "deductible": plan_search_summary_table.c.deductible_inn_individual,
-        "moop": plan_search_summary_table.c.moop_inn_individual,
-        "premium_min": plan_search_summary_table.c.premium_min,
-        "premium_max": plan_search_summary_table.c.premium_max,
-    }
-    order_column = order_map.get(order_by, plan_table.c.plan_id)
-    order_expression = order_column.desc() if order == "desc" else order_column.asc()
-    secondary_order = [] if order_column is plan_table.c.plan_id else [plan_table.c.plan_id.asc()]
-
     select_columns = [
         plan_table,
-        plan_search_summary_table.c.market_coverage,
-        plan_search_summary_table.c.is_on_exchange,
-        plan_search_summary_table.c.is_off_exchange,
-        plan_search_summary_table.c.is_hsa,
-        plan_search_summary_table.c.is_dental_only,
-        plan_search_summary_table.c.is_catastrophic,
-        plan_search_summary_table.c.deductible_inn_individual,
-        plan_search_summary_table.c.moop_inn_individual,
-        plan_search_summary_table.c.has_adult_dental,
-        plan_search_summary_table.c.has_child_dental,
-        plan_search_summary_table.c.has_adult_vision,
-        plan_search_summary_table.c.has_child_vision,
-        plan_search_summary_table.c.telehealth_supported,
-        plan_search_summary_table.c.premium_min,
-        plan_search_summary_table.c.premium_max,
-        plan_search_summary_table.c.plan_type,
-        plan_search_summary_table.c.metal_level,
-        plan_search_summary_table.c.csr_variation,
+        *[plan_search_summary_table.c[field_name] for field_name in FIND_PLAN_SUMMARY_FIELD_NAMES],
         plan_search_summary_table.c.attributes,
         plan_search_summary_table.c.plan_benefits,
     ]
@@ -1218,67 +1239,42 @@ async def find_a_plan(request):
             plan_search_summary_table.c.year == filtered_plans.c.year,
         ),
     )
+    if local_price_cte is not None:
+        from_clause = from_clause.outerjoin(
+            local_price_cte,
+            and_(
+                local_price_cte.c.plan_id == filtered_plans.c.plan_id,
+                local_price_cte.c.year == filtered_plans.c.year,
+            ),
+        )
 
     data_stmt = select(*select_columns).select_from(from_clause)
     data_stmt = data_stmt.order_by(order_expression, *secondary_order).offset(offset).limit(limit)
     data_result = await session.execute(data_stmt)
     plans_rows = _result_rows(data_result)
+    plan_results, plan_keys, result_lookup = hydrate_find_plan_rows(
+        plans_rows,
+        row_to_dict=_row_to_dict,
+        normalize_attributes=_normalize_attribute_map,
+        summary_attributes_to_dict=_summary_attributes_to_dict,
+        summary_benefits_to_dict=_summary_benefits_to_dict,
+    )
 
-    plan_results = []
-    plan_keys = []
-    result_lookup = {}
-    for plan_row in plans_rows:
-        row_dict = _row_to_dict(plan_row)
-        plan_id = row_dict.get("plan_id")
-        plan_year = row_dict.get("year")
-        if not plan_id or plan_year is None:
-            continue
-        plan_key = (plan_id, plan_year)
-        plan_dict = {
-            key: field_value for key, field_value in row_dict.items() if key not in {"attributes", "plan_benefits"}
-        }
-        plan_dict.update(
-            {
-                "price_range": {"min": None, "max": None},
-                "has_adult_dental": row_dict.get("has_adult_dental"),
-                "has_child_dental": row_dict.get("has_child_dental"),
-                "has_adult_vision": row_dict.get("has_adult_vision"),
-                "has_child_vision": row_dict.get("has_child_vision"),
-                "telehealth_supported": row_dict.get("telehealth_supported"),
-                "is_hsa": row_dict.get("is_hsa"),
-                "is_dental_only": row_dict.get("is_dental_only"),
-                "is_catastrophic": row_dict.get("is_catastrophic"),
-                "is_on_exchange": row_dict.get("is_on_exchange"),
-                "is_off_exchange": row_dict.get("is_off_exchange"),
-                "market_coverage": row_dict.get("market_coverage"),
-                "deductible_inn_individual": row_dict.get("deductible_inn_individual"),
-                "moop_inn_individual": row_dict.get("moop_inn_individual"),
-                "premium_min": row_dict.get("premium_min"),
-                "premium_max": row_dict.get("premium_max"),
-                "plan_type": row_dict.get("plan_type"),
-                "metal_level": row_dict.get("metal_level"),
-                "csr_variation": row_dict.get("csr_variation"),
-            }
-        )
-        plan_dict["attributes"] = _normalize_attribute_map(_summary_attributes_to_dict(row_dict.get("attributes")))
-        plan_dict["plan_benefits"] = _summary_benefits_to_dict(row_dict.get("plan_benefits"))
-        plan_results.append(plan_dict)
-        result_lookup[plan_key] = plan_dict
-        plan_keys.append(plan_key)
-
+    resolved_areas = (
+        resolved_rating_area_list(rating_area, zip_rating_areas_by_state) if (zip_code or rating_area) else None
+    )
     if not plan_results:
         return response.json(
-            {
-                "total": int(total),
-                "page": page,
-                "limit": limit,
-                "offset": offset,
-                "results": [],
-                "issuers": [],
-                "facets": facets_by_category,
-                "applied_filters": filters_by_name,
-                "warnings": warnings,
-            },
+            build_find_plan_response_body(
+                total=total,
+                pagination=(page, limit, offset),
+                results=[],
+                issuers=[],
+                facets=facets_by_category,
+                applied_filters=filters_by_name,
+                warnings=warnings,
+                resolved_areas=resolved_areas,
+            ),
             default=str,
         )
 
@@ -1301,19 +1297,13 @@ async def find_a_plan(request):
                 )
             )
         if age is not None:
-            price_stmt = price_stmt.where(and_(plan_prices_table.c.min_age <= age, plan_prices_table.c.max_age >= age))
+            price_stmt = price_stmt.where(effective_age_band_clause(plan_prices_table, age))
         if state:
             price_stmt = price_stmt.where(plan_prices_table.c.state == state)
         price_result = await session.execute(price_stmt)
-        price_bounds_by_plan = _collect_price_bounds(price_result)
+        price_bounds_by_plan = _collect_price_bounds(price_result, is_tobacco=search_extras.is_tobacco, age=age)
 
-    for key, plan_dict in result_lookup.items():
-        price_info = price_bounds_by_plan.get(key)
-        if price_info:
-            plan_dict["price_range"] = {
-                "min": price_info["min"],
-                "max": price_info["max"],
-            }
+    apply_scoped_price_bounds(result_lookup, price_bounds_by_plan, scope=price_scope)
 
     issuer_join = plan_table.join(
         filtered_plans,
@@ -1342,17 +1332,16 @@ async def find_a_plan(request):
         )
 
     return response.json(
-        {
-            "total": int(total),
-            "page": page,
-            "limit": limit,
-            "offset": offset,
-            "results": plan_results,
-            "issuers": issuers,
-            "facets": facets_by_category,
-            "applied_filters": filters_by_name,
-            "warnings": warnings,
-        },
+        build_find_plan_response_body(
+            total=total,
+            pagination=(page, limit, offset),
+            results=plan_results,
+            issuers=issuers,
+            facets=facets_by_category,
+            applied_filters=filters_by_name,
+            warnings=warnings,
+            resolved_areas=resolved_areas,
+        ),
         default=str,
     )
 
@@ -1368,25 +1357,18 @@ async def get_price_plan(request, plan_id, year=None, variant=None):
     query_year = request.args.get("year")
     year_raw = query_year if query_year is not None else year
 
-    if year_raw:
-        try:
-            year = int(year_raw)
-        except ValueError as exc:
-            raise sanic.exceptions.BadRequest from exc
-    else:
-        year = None
-
-    age_value = None
-    if age_raw is not None:
-        age_text = str(age_raw).strip()
-        if age_text:
-            try:
-                age_value = int(age_text)
-            except ValueError as exc:
-                raise sanic.exceptions.BadRequest from exc
-            if not 0 <= age_value <= 125:
-                raise sanic.exceptions.BadRequest("age must be between 0 and 125")
-
+    year = parse_bounded_int(year_raw, "year", min_value=MIN_VALID_YEAR, max_value=MAX_VALID_YEAR) if year_raw else None
+    age_value = (
+        parse_bounded_int(
+            age_raw,
+            "age",
+            min_value=MIN_VALID_AGE,
+            max_value=MAX_VALID_AGE,
+            error_message="age must be between 0 and 125",
+        )
+        if age_raw is not None and str(age_raw).strip()
+        else None
+    )
     rating_area = str(rating_area_raw).strip() if rating_area_raw is not None else ""
     rating_area = rating_area or None
 
@@ -1396,16 +1378,12 @@ async def get_price_plan(request, plan_id, year=None, variant=None):
     if rating_area is not None:
         stmt = stmt.where(plan_prices_table.c.rating_area_id == rating_area)
     if age_value is not None:
-        stmt = stmt.where(
-            and_(
-                plan_prices_table.c.min_age <= age_value,
-                plan_prices_table.c.max_age >= age_value,
-            )
-        )
+        stmt = stmt.where(effective_age_band_clause(plan_prices_table, age_value))
     price_result = await session.execute(stmt)
     plan_prices = [_row_to_dict(price_row) for price_row in _result_rows(price_result)]
     if year is not None:
         plan_prices = [price_entry for price_entry in plan_prices if price_entry.get("year") == year]
+    plan_prices = filter_age_specific_price_rows(plan_prices, age_value)
     return response.json(plan_prices, default=str)
 
 
@@ -1420,40 +1398,44 @@ async def get_price_plans_bulk(request):
     raw_plan_ids = request_body.get("plan_ids")
     if not isinstance(raw_plan_ids, (list, tuple, set)):
         raise sanic.exceptions.BadRequest("plan_ids must be an array of plan IDs")
-    plan_ids = []
-    for raw_plan_id in raw_plan_ids:
-        if raw_plan_id is None:
-            continue
-        plan_ids.append(str(raw_plan_id).strip())
+    plan_ids = [str(raw_plan_id).strip() for raw_plan_id in raw_plan_ids if raw_plan_id is not None]
     plan_ids = [pid for pid in plan_ids if pid]
     if not plan_ids:
         raise sanic.exceptions.BadRequest("plan_ids cannot be empty")
-    year = request_body.get("year")
-    if year is not None:
-        try:
-            year = int(year)
-        except (TypeError, ValueError) as exc:
-            raise sanic.exceptions.BadRequest("year must be numeric") from exc
-    age = request_body.get("age")
-    if age is not None:
-        try:
-            age = int(age)
-        except (TypeError, ValueError) as exc:
-            raise sanic.exceptions.BadRequest("age must be numeric") from exc
+    raw_year = request_body.get("year")
+    year = (
+        parse_bounded_int(
+            raw_year, "year", min_value=MIN_VALID_YEAR, max_value=MAX_VALID_YEAR, error_message="year must be numeric"
+        )
+        if raw_year is not None
+        else None
+    )
+    raw_age = request_body.get("age")
+    age = (
+        parse_bounded_int(
+            raw_age,
+            "age",
+            min_value=MIN_VALID_AGE,
+            max_value=MAX_VALID_AGE,
+            error_message="age must be between 0 and 125",
+        )
+        if raw_age is not None
+        else None
+    )
     rating_area = request_body.get("rating_area")
     if rating_area is not None:
-        rating_area = str(rating_area).strip()
-        if not rating_area:
-            rating_area = None
+        rating_area = str(rating_area).strip() or None
     stmt = select(plan_prices_table).where(any_string_filter(plan_prices_table.c.plan_id, plan_ids, "plan_ids"))
     if year is not None:
         stmt = stmt.where(plan_prices_table.c.year == year)
     if rating_area:
         stmt = stmt.where(plan_prices_table.c.rating_area_id == rating_area)
     if age is not None:
-        stmt = stmt.where(and_(plan_prices_table.c.min_age <= age, plan_prices_table.c.max_age >= age))
+        stmt = stmt.where(effective_age_band_clause(plan_prices_table, age))
     price_result = await session.execute(stmt)
-    price_rows = [_row_to_dict(price_row) for price_row in _result_rows(price_result)]
+    price_rows = filter_age_specific_price_rows(
+        [_row_to_dict(price_row) for price_row in _result_rows(price_result)], age
+    )
     prices_by_plan = {pid: [] for pid in plan_ids}
     for price_row in price_rows:
         pid = price_row.get("plan_id")

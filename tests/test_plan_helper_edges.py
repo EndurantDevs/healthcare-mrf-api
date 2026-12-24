@@ -84,7 +84,14 @@ def test_plan_collection_helpers_normalize_mixed_inputs():
             ]
         )
     )
-    assert bounds == {("good", 2026): {"min": 12.5, "max": 30.0}}
+    assert bounds == {
+        ("good", 2026): {
+            "min": 12.5,
+            "max": 12.5,
+            "rate_basis": "individual_non_tobacco",
+            "rating_area_ids": [],
+        }
+    }
 
     label_name = next(iter(plan.attributes_labels))
     normalized = plan._normalize_attribute_map({label_name: {}})
@@ -95,9 +102,7 @@ def test_plan_collection_helpers_normalize_mixed_inputs():
 
 
 def test_plan_list_and_summary_helpers_reject_malformed_entries():
-    args = types.SimpleNamespace(
-        getlist=lambda _name: [None, [" alpha ", ""], " beta, ,gamma"]
-    )
+    args = types.SimpleNamespace(getlist=lambda _name: [None, [" alpha ", ""], " beta, ,gamma"])
     assert plan._get_list_param(args, "plan_type") == ["alpha", "beta", "gamma"]
     assert plan._get_list_param({"plan_type": ("HMO", "PPO")}, "plan_type") == [
         "HMO",
@@ -107,16 +112,12 @@ def test_plan_list_and_summary_helpers_reject_malformed_entries():
     assert plan._summary_attributes_to_dict(None) == {}
     assert plan._summary_attributes_to_dict("not-json") == {}
     assert plan._summary_attributes_to_dict({"attr_name": "ignored"}) == {}
-    assert plan._summary_attributes_to_dict([None, {}, {"attr_name": "A"}]) == {
-        "A": {"attr_value": None}
-    }
+    assert plan._summary_attributes_to_dict([None, {}, {"attr_name": "A"}]) == {"A": {"attr_value": None}}
 
     assert plan._summary_benefits_to_dict(None) == {}
     assert plan._summary_benefits_to_dict("not-json") == {}
     assert plan._summary_benefits_to_dict({"benefit_name": "ignored"}) == {}
-    assert plan._summary_benefits_to_dict([None, {}, {"benefit_name": "B"}]) == {
-        "B": {"benefit_name": "B"}
-    }
+    assert plan._summary_benefits_to_dict([None, {}, {"benefit_name": "B"}]) == {"B": {"benefit_name": "B"}}
 
 
 @pytest.mark.asyncio
@@ -154,10 +155,13 @@ async def test_plan_state_lookup_uses_bounded_fallbacks():
         FakeSession([missing_geo_table, FakeResult([("NM",)])]),
         "87101",
     ) == ["NM"]
-    assert await plan._states_for_zip(
-        FakeSession([FakeResult(), FakeResult()]),
-        "1234",
-    ) == []
+    assert (
+        await plan._states_for_zip(
+            FakeSession([FakeResult(), FakeResult()]),
+            "1234",
+        )
+        == []
+    )
 
 
 @pytest.mark.asyncio

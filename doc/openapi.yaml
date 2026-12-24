@@ -912,6 +912,7 @@ paths:
           schema:
             type: integer
             minimum: 0
+            maximum: 125
           description: Member age used for pricing filters
         - name: rating_area
           in: query
@@ -948,7 +949,7 @@ paths:
           in: query
           schema:
             type: string
-          description: Case-insensitive substring match against plan marketing name
+          description: Case-insensitive substring match against plan marketing name or issuer display/legal name
         - name: limit
           in: query
           schema:
@@ -969,7 +970,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [plan_id, marketing_name, state, year, deductible, moop, premium_min, premium_max]
+            enum: [plan_id, marketing_name, state, year, issuer_id, deductible, moop, premium_min, premium_max]
           description: Field to order by (defaults to plan_id)
         - name: premium_min
           in: query
@@ -1113,6 +1114,34 @@ paths:
             enum: [any, core]
             default: any
           description: Optional network footprint scope to match against (any office state or core_states; defaults to any)
+        - name: tobacco
+          in: query
+          schema:
+            type: boolean
+          description: When true, price and sort using adult tobacco rates when available
+        - name: exclude_issuer_ids
+          in: query
+          schema:
+            type: array
+            items:
+              type: integer
+          style: form
+          explode: true
+          description: Repeatable or comma-separated issuer IDs to exclude from results
+        - name: top_plans_per_issuer
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+          description: Cap results to the top N ranked plans per issuer and year before pagination
+        - name: per_issuer_limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+          description: Alias for top_plans_per_issuer (must match if both are supplied)
       responses:
         '200':
           description: Paginated plan search payload
@@ -1582,6 +1611,64 @@ paths:
                 $ref: '#/components/schemas/FormularySummary'
         '404':
           description: Formulary not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /formulary/plan-drugs/batch:
+    post:
+      operationId: postFormularyPlanDrugsBatch
+      summary: Check formulary drug coverage across a batch of plans and RxNorm identifiers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plan_ids, rxnorm_ids]
+              properties:
+                plan_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: string
+                rxnorm_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 40
+                  items:
+                    type: string
+                year:
+                  type: integer
+                  minimum: 1900
+                  maximum: 2200
+                  nullable: true
+      responses:
+        '200':
+          description: Batch plan-drug formulary coverage map
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  plans:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  missing_plan_ids:
+                    type: array
+                    items:
+                      type: string
+                  formulary_year_scoped:
+                    type: boolean
+                  warnings:
+                    type: array
+                    items:
+                      type: string
+        '400':
+          description: Invalid batch formulary request
           content:
             application/json:
               schema:
@@ -2900,6 +2987,25 @@ paths:
             minLength: 1
             maxLength: 256
           description: Case-insensitive facility name or hospital ID search.
+        - name: state
+          in: query
+          schema:
+            type: string
+            pattern: '^[A-Za-z]{2}$'
+          description: Two-letter US state filter matched against parsed physical hospital address (or single-state license fallback when address is unbound).
+        - name: city
+          in: query
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 80
+          description: Case-insensitive city filter matched against the parsed city component of the bound physical address.
+        - name: zip_code
+          in: query
+          schema:
+            type: string
+            pattern: '^[0-9]{5}$'
+          description: Five-digit ZIP code filter matched against the trailing postal code of the bound physical address.
         - name: published
           in: query
           schema:
@@ -2923,7 +3029,7 @@ paths:
           schema:
             type: string
             pattern: '^hospital-[0-9]{6}$'
-          description: Canonical hospital ID returned by the previous page; reuse only with the same `q` and `published` filters.
+          description: Canonical hospital ID returned by the previous page; reuse only with the same `q`, `published`, and location (`state`, `city`, `zip_code`) filters.
         - name: limit
           in: query
           schema:
@@ -3923,7 +4029,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [value, cash_price_asc, stars_desc, min_negotiated_asc]
+            enum: [value, cash_price_asc, cash_asc, stars_desc, min_negotiated_asc, negotiated_asc]
             default: value
         - name: limit
           in: query
@@ -17780,18 +17886,43 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PlanSearchWarning'
+        resolved_rating_areas:
+          type: array
+          items:
+            type: string
     PlanSearchResult:
       type: object
       properties:
         plan_id:
           type: string
+        rating_area_id:
+          type: string
+          nullable: true
+        local_monthly_premium:
+          type: number
+          nullable: true
+        rate_basis:
+          type: string
+          nullable: true
         price_range:
           type: object
           properties:
             min:
               type: number
+              nullable: true
             max:
               type: number
+              nullable: true
+        tobacco_price_range:
+          type: object
+          nullable: true
+          properties:
+            min:
+              type: number
+              nullable: true
+            max:
+              type: number
+              nullable: true
         has_adult_dental:
           type: boolean
           nullable: true
