@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Exact protected address pins survive native rotation and reject custody drift."""
 
+import asyncio
 import os
 from contextlib import AsyncExitStack
 from copy import deepcopy
@@ -289,6 +290,83 @@ async def test_native_rotation_keeps_pin_for_reader(address_db, monkeypatch):
             )
 
 
+async def _resolve(resources, source):
+    async with resources.reader.transaction(isolation="repeatable_read", readonly=True):
+        return await artifact.resolve_network_address_artifact(resources.reader, source)
+
+
+async def test_rotation_leaves_the_retired_edition_findable_by_its_request(address_db, monkeypatch):
+    reader, schema, chosen = address_db.reader, address_db.schema, address_db.descriptor
+    assert await artifact.noted_address_editions(reader, schema) == {}
+    assert await _resolve(address_db, address_db.source) == chosen
+    retained = await _rotate(address_db, monkeypatch)
+    # The note is the description the request's digest was made from, so a later build can look it up.
+    assert await artifact.noted_address_editions(reader, schema) == {retained["relation_name"]: chosen}
+    assert await artifact.retired_address_descriptor(reader, schema, chosen["descriptor_sha256"]) == chosen
+    assert await artifact.retired_address_descriptor(reader, schema, "0" * 64) is None
+    assert await _resolve(address_db, address_db.source) == chosen
+    current = await artifact.current_address_descriptor(reader, schema)
+    assert current["generation_id"] != chosen["generation_id"]
+    assert await _resolve(
+        address_db, PinnedAddressSource(schema, "entity_address_unified", current["generation_id"])
+    ) == (current)
+
+
+async def test_build_waits_for_a_cutover_that_outlasts_its_lock_timeout(address_db, monkeypatch):
+    from process import network_phase_transactions as phases
+
+    monkeypatch.setattr(phases, "_REPIN_RETRY_SECONDS", 0.01)
+    relation = f'"{address_db.schema}".entity_address_unified'
+    refused, retry = [], asyncio.sleep
+    cutover = address_db.admin.transaction()
+    await cutover.start()
+    await address_db.admin.execute(f"LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE")
+    await address_db.admin.execute(f"UPDATE {relation} SET location_key='committed-meanwhile'")
+
+    async def finish_cutover(delay):
+        refused.append(delay)
+        if len(refused) == 2:
+            await cutover.commit()
+        await retry(delay)
+
+    monkeypatch.setattr(phases.asyncio, "sleep", finish_cutover)
+    await address_db.reader.execute("SET lock_timeout='50ms'")
+    async with address_db.reader.transaction(isolation="repeatable_read", readonly=True):
+        await artifact.wait_for_address_cutover(address_db.reader, address_db.schema)
+        assert len(refused) == 2
+        assert await address_db.reader.fetchval(f"SELECT location_key FROM {relation}") == "committed-meanwhile"
+
+
+@pytest.mark.parametrize("note", ["failed", "altered", "copied"])
+async def test_rotation_survives_a_missing_note_and_readers_refuse_a_wrong_one(address_db, monkeypatch, caplog, note):
+    if note == "failed":
+
+        async def refuse(connection, *_names):
+            await connection.execute("SELECT 1/0")
+
+        monkeypatch.setattr(artifact, "note_retired_address", refuse)
+    retained = await _rotate(address_db, monkeypatch)
+    assert retained["relation_name"] == address_db.descriptor["retained_table"]["table_name"]
+    if note == "failed":
+        assert "Could not note the address edition retired as " + retained["relation_name"] in caplog.text
+    else:
+        await address_db.admin.execute(
+            f'CREATE TABLE "{address_db.schema}".entity_address_unified_retained_{"a" * 24} (id integer)'
+        )
+        saved = artifact._json(address_db.descriptor)
+        altered = saved.replace('"alias_generation":', '"alias_generation":1')
+        assert altered != saved
+        for table, comment in (
+            (retained["relation_name"], altered if note == "altered" else None),
+            ("entity_address_unified_retained_" + "a" * 24, saved),
+        ):
+            literal = await address_db.admin.fetchval("SELECT quote_nullable($1::text)", comment)
+            await address_db.admin.execute(f'COMMENT ON TABLE "{address_db.schema}"."{table}" IS {literal}')
+    assert await artifact.noted_address_editions(address_db.reader, address_db.schema) == {}
+    with pytest.raises(artifact.NetworkAddressArtifactError, match="source_generation_changed"):
+        await _resolve(address_db, address_db.source)
+
+
 async def test_changed_custody_or_structure_rejects(address_db):
     """A pinned name that no longer exists is refused; frozen heaps leave nothing else to compare per read."""
     resources = address_db
@@ -417,6 +495,7 @@ async def test_ordinary_main_only_rotation_preserves_reads_without_retention_rol
                     await role.execute(mutation)
         selected = await _verify(resources)
         assert selected.table_name == retained
+        assert await artifact.noted_address_editions(resources.reader, schema) == {retained: resources.descriptor}
     else:
         with pytest.raises(RuntimeError, match="already exists|late publication rollback"):
             await publish()

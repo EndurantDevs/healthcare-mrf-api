@@ -263,6 +263,22 @@ async def test_disable_coordinator_timeouts_clears_transaction_and_idle_timeouts
         await conn.close()
 
 
+@pytest.mark.asyncio
+async def test_disabled_coordinator_timeouts_stay_off_after_a_phase_commit():
+    conn = await asyncpg.connect(_test_dsn())
+    try:
+        await conn.execute("SET idle_in_transaction_session_timeout = '10min'")
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            await phases.commit_phase(conn)
+            assert await conn.fetchval("SHOW idle_in_transaction_session_timeout") == "10min"
+            await phases.disable_coordinator_timeouts(conn)
+            await phases.commit_phase(conn)
+            assert await conn.fetchval("SHOW idle_in_transaction_session_timeout") == "0"
+        assert await conn.fetchval("SHOW idle_in_transaction_session_timeout") == "10min"
+    finally:
+        await conn.close()
+
+
 async def _assert_audit_declines_when_blocked(conn, dsn: str, bindings_sql: str, addr_sql: str, office_sources) -> None:
     """Confirm held-phase and read-only transactions fall back cleanly from parallel audit."""
     with phases.network_worker_pool_factory(_pool_factory(dsn)):

@@ -29,6 +29,7 @@ from process.geo_search_office_key import (
     create_office_map_table_sql,
     stream_plan_office_map_from_candidates,
 )
+from process.import_free_space import run_above_free_space_floor
 
 logger = logging.getLogger(__name__)
 
@@ -1619,19 +1620,24 @@ async def run_provider_geo_search(*, rollback: bool = False, force: bool = False
 async def refresh_after_publication(source: str, *, test_mode: bool = False) -> None:
     """Rebuild after an address or NPI publication committed; readers keep the previous generation meanwhile.
 
-    A failed rebuild releases the build lock, which leaves readers on the address table.
+    A failed rebuild, or one stopped because the disk is nearly full, drops its unpublished tables and
+    releases the build lock, which leaves readers on the address table.
     """
     if test_mode:
         return
 
-    try:
+    async def rebuild():
+        """Own the connection inside the guarded step, so a stop also ends its running statement."""
         async with _build_driver() as connection:
-            result = await rebuild_provider_geo_search(
+            return await rebuild_provider_geo_search(
                 connection,
                 schema=os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
                 waits_for_build=False,
                 index_driver=_build_driver,
             )
+
+    try:
+        result = await run_above_free_space_floor("provider-geo-search", rebuild)
         logger.info("Provider geo search after %s publication: %s", source, result)
     except Exception:  # The input publication already committed and must stay successful.
         logger.exception("Provider geo search rebuild after %s publication failed; reads use addresses", source)

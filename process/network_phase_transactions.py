@@ -41,6 +41,7 @@ class _Phase:
     relation: object | None = None
     live_released_at: float | None = None
     build_settings: tuple[tuple[str, str], ...] = ()
+    has_disabled_timeouts: bool = False
     rollback_cleanups: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
     post_phase_cleanups: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
 
@@ -117,6 +118,8 @@ async def commit_phase(connection, *, after_seconds=0.0):
     phase.commits += 1
     for name, value in phase.build_settings:
         await connection.execute("SELECT set_config($1,$2,true)", name, value)
+    if phase.has_disabled_timeouts:
+        await disable_coordinator_timeouts(connection)
 
 
 def can_commit_phase(connection) -> bool:
@@ -170,7 +173,13 @@ def has_transaction_timeout_guc(connection) -> bool:
 
 
 async def disable_coordinator_timeouts(connection) -> None:
-    """Disable transaction-local idle and total transaction timeouts without pinning a snapshot."""
+    """Disable idle and total transaction timeouts for this transaction and a phase owner's later ones.
+
+    Pins no snapshot on a real connection.
+    """
+    phase = _phase(connection)
+    if phase is not None:
+        phase.has_disabled_timeouts = True
     has_version = any(
         callable(getattr(candidate, "get_server_version", None))
         for candidate in (connection, getattr(connection, "_connection", None))
@@ -216,6 +225,34 @@ def pin_phase_address(connection, descriptor):
     phase.descriptor = descriptor
 
 
+async def retry_lock_timeouts(attempt):
+    """Repeat an address lock attempt while a cutover outlasts the lock timeout, up to a deadline."""
+    deadline = _now() + _REPIN_DEADLINE_SECONDS
+    while True:
+        try:
+            return await attempt()
+        except asyncpg.exceptions.LockNotAvailableError:
+            if _now() >= deadline:
+                raise
+        await asyncio.sleep(_REPIN_RETRY_SECONDS)
+
+
+async def pin_phase_source(connection, address_source):
+    """Pin the source's edition, live or already retired, and release its locks until a step reads it."""
+    from process.network_address_artifact import resolve_network_address_artifact
+
+    async def resolve():
+        """Describe the source's edition as a fresh transaction sees it."""
+        # Only a new snapshot shows a cutover that committed after this build's transaction began.
+        await commit_phase(connection)
+        async with connection.transaction():
+            return await resolve_network_address_artifact(connection, address_source)
+
+    descriptor = await retry_lock_timeouts(resolve)
+    pin_phase_address(connection, descriptor)
+    await commit_phase(connection)
+
+
 def is_phase_pinned(connection):
     """Whether this owner pinned an address edition, so its reads follow a rotation across commits."""
     phase = _phase(connection)
@@ -254,19 +291,17 @@ async def _repin(connection, descriptor):
     from process.network_address_projection import _identifier
 
     authority = _identifier(descriptor["namespace"]["name"]) + "." + _identifier(_AUTHORITY)
-    deadline = _now() + _REPIN_DEADLINE_SECONDS
-    while True:
-        try:
-            # A refused lock rolls back only this savepoint; the step's transaction stays usable.
-            async with connection.transaction():
-                # Taking a lock applies catalog changes committed since this transaction began, so a
-                # rename by a cutover that ran meanwhile is seen; it also waits out a cutover in progress.
-                await connection.execute(f"LOCK TABLE ONLY {authority} IN ACCESS SHARE MODE")
-                return await verify_network_address_artifact(connection, descriptor)
-        except asyncpg.exceptions.LockNotAvailableError:
-            if _now() >= deadline:
-                raise
-        await asyncio.sleep(_REPIN_RETRY_SECONDS)
+
+    async def lock_and_verify():
+        """Lock the authority row's table first, then the pinned heap under its current name."""
+        # A refused lock rolls back only this savepoint; the step's transaction stays usable.
+        async with connection.transaction():
+            # Taking a lock applies catalog changes committed since this transaction began, so a
+            # rename by a cutover that ran meanwhile is seen; it also waits out a cutover in progress.
+            await connection.execute(f"LOCK TABLE ONLY {authority} IN ACCESS SHARE MODE")
+            return await verify_network_address_artifact(connection, descriptor)
+
+    return await retry_lock_timeouts(lock_and_verify)
 
 
 async def rollback_phase_and_run_cleanups(

@@ -624,6 +624,49 @@ def _mixed_adapter(context, connection):
     )
 
 
+def _cut_over_during_mapping(fixture, monkeypatch):
+    """Publish another address edition, the way unify does, at the first commit of the first build's mapping."""
+    from process import network_fhir_typed_mapping as mapping
+    from process import network_fhir_typed_office_lookup as lookup
+    from tests.test_network_compact_publication_postgres import _cut_over
+
+    commit_phase, retained_relations = mapping.commit_phase, []
+
+    async def commit_then_cut_over(connection, **options):
+        await commit_phase(connection, **options)
+        if retained_relations:
+            return
+        publisher = await asyncpg.connect(
+            fixture.engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+        )
+        try:
+            with monkeypatch.context() as patch:
+                address = SimpleNamespace(
+                    schema=fixture.source.schema_name,
+                    roles=fixture.roles,
+                    admin=fixture.connection,
+                    publisher=publisher,
+                )
+                retained_relations.append(await _cut_over(SimpleNamespace(address=address), patch))
+        finally:
+            await publisher.close()
+
+    for module in (mapping, lookup):
+        monkeypatch.setattr(module, "PAGE_COMMIT_SECONDS", 0.0)
+    monkeypatch.setattr(mapping, "commit_phase", commit_then_cut_over)
+    return retained_relations
+
+
+async def _assert_builds_kept_the_retired_edition(fixture, retained_relations):
+    """The first build outlived the cutover; the later ones started after it with the same request edition."""
+    [retired] = retained_relations
+    async with _reader(fixture) as (_session, reader):
+        manifest = await resolve_network_serving_manifest(reader, control_schema=fixture.control_schema, api_read=True)
+    assert manifest.compact_layout.base.table_name == retired["relation_name"]
+    _providers, offices, *_ = await _mixed_serving_results(fixture, manifest.generation_id)
+    assert not offices["providers"][0]["locations"][0]["location_key"].startswith("next-")
+
+
 async def test_mixed_sources_publish_native_providers_without_offices(monkeypatch, record_property):
     from tests import test_network_fhir_source_witness_publication_postgres as publication
     from tests.source_witness_capture_postgres_support import source_modules
@@ -666,11 +709,13 @@ async def test_mixed_sources_publish_native_providers_without_offices(monkeypatc
             )
             monkeypatch.setattr(npi, "_should_include_geo_service_locations", lambda: True)
             slice_locks = _observe_slice_locks(fixture, monkeypatch)
+            retained_relations = _cut_over_during_mapping(fixture, monkeypatch)
             async with _native_sealer(fixture, runtime):
                 await _validate_mixed_catalog(fixture, selected)
                 await _retire_mixed_predecessors(
                     fixture, (context.recipe, *native_recipes), runtime, selected, record_property
                 )
+                await _assert_builds_kept_the_retired_edition(fixture, retained_relations)
             # The typed build committed its address reads before building slices from the prepared work.
             assert slice_locks and not any(slice_locks)
         finally:

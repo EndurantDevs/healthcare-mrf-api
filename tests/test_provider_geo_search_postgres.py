@@ -683,6 +683,50 @@ async def test_auxiliary_index_failure_preserves_readers_and_allows_a_complete_r
 
 
 @pytest.mark.asyncio
+async def test_low_disk_during_indexing_stops_the_build_and_frees_its_tables(geo_db, monkeypatch, caplog):
+    """A disk that fills while indexes are built ends both statements and drops the unpublished generation."""
+    from process import import_free_space
+
+    writer = geo_db.connection
+    await builder.rebuild_provider_geo_search(writer, uses_service_locations=True)
+    await writer.execute("UPDATE mrf.npi_result_generation SET local_generation = 2")
+    free_bytes, started_pids = [500], []
+
+    class _SlowIndexConnection(asyncpg.Connection):
+        async def execute(self, query, *args, **kwargs):
+            if query.startswith("CREATE INDEX"):
+                started_pids.append(self.get_server_pid())
+                free_bytes[0] = 99
+                return await super().execute("SELECT pg_sleep(60)", timeout=60)
+            return await super().execute(query, *args, **kwargs)
+
+    @contextlib.asynccontextmanager
+    async def borrow():
+        driver = await asyncpg.connect(geo_db.dsn, connection_class=_SlowIndexConnection)
+        try:
+            yield driver
+        finally:
+            await driver.close(timeout=5)
+
+    monkeypatch.setenv(import_free_space.FREE_SPACE_PATH_SETTING, "/synthetic/import-disk")
+    monkeypatch.setenv(import_free_space.MIN_FREE_BYTES_SETTING, "100")
+    monkeypatch.setattr(import_free_space.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free_bytes[0]))
+    monkeypatch.setattr(import_free_space, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(builder, "_build_driver", borrow)
+    async with asyncio.timeout(20):
+        await builder.refresh_after_publication("address")
+    assert "below the 100-byte floor" in caplog.text
+    assert started_pids and not await writer.fetchval(
+        "SELECT count(*) FROM pg_stat_activity WHERE pid=ANY($1::integer[]) AND state='active'", started_pids
+    )
+    state = await writer.fetch("SELECT generation, is_current FROM mrf.provider_geo_search_state")
+    assert [tuple(generation) for generation in state] == [(1, True)]
+    leftovers = "SELECT count(*) FROM pg_class WHERE starts_with(relname, 'provider_geo_search_g2')"
+    assert await writer.fetchval(leftovers) == 0
+    assert await writer.fetchval("SELECT pg_try_advisory_lock($1)", builder.BUILD_LOCK_ID) is True
+
+
+@pytest.mark.asyncio
 async def test_restored_input_without_published_origin_is_never_served(geo_db):
     await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
     await geo_db.connection.execute(

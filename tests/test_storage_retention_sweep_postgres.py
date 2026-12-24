@@ -11,9 +11,12 @@ import asyncpg
 import pytest
 from sqlalchemy import text
 
+from process import network_address_artifact
 from process import storage_retention_sweep as sweep
 from process.storage_retention_sweep import _has_retired_superseded_catalog, run_storage_retention_sweep
 from tests.provider_directory_source_postgres_support import source_component_database
+from tests.test_network_address_artifact_postgres import _rotate
+from tests.test_network_address_artifact_postgres import address_db as address_db
 
 
 async def _seed_control_tables(connection: asyncpg.Connection, control_schema: str) -> None:
@@ -649,3 +652,54 @@ async def test_geo_sweep_protects_pre_upgrade_rollback_target():
         await connection.execute(f'DROP SCHEMA IF EXISTS "{data_schema}" CASCADE')
         await connection.execute(f'DROP SCHEMA IF EXISTS "{control_schema}" CASCADE')
         await connection.close()
+
+
+async def _swept_address_tables(connection, data_schema, control, artifact_sha256, state="running"):
+    """Sweep while one publication request in state names artifact_sha256; return the address step's report."""
+    await connection.execute(f'DELETE FROM "{control}".registry_publication_request')
+    await connection.execute(
+        f'INSERT INTO "{control}".registry_publication_request (request_id, state, lease_expires_at, command_json) '
+        "VALUES ($1, $2, now() + interval '5 minutes', jsonb_build_object('address_artifact_sha256', $3::text))",
+        uuid4(),
+        state,
+        artifact_sha256,
+    )
+    report = await run_storage_retention_sweep(
+        connection, data_schema=data_schema, control_schema=control, should_execute=True
+    )
+    if state == "running":
+        assert report["steps"]["orphaned_capture_schemas"]["reason"] == "publication_request_active"
+    return report["steps"]["retained_address_tables"]
+
+
+@pytest.mark.asyncio
+async def test_active_publication_keeps_only_the_address_edition_it_chose(address_db, monkeypatch):
+    """An unfinished build must not stop cleanup of address editions that no build needs."""
+    connection, data_schema, control = address_db.admin, address_db.schema, "retention_ctrl_" + uuid4().hex
+    superseded = "entity_address_unified_retained_" + "d" * 24
+    await _seed_control_tables(connection, control)
+    chosen = (await _rotate(address_db, monkeypatch))["relation_name"]
+    current = await network_address_artifact.current_address_descriptor(connection, data_schema)
+
+    async def sweep_with(artifact_sha256, **options):
+        await connection.execute(f'CREATE TABLE IF NOT EXISTS "{data_schema}"."{superseded}" (id integer)')
+        return await _swept_address_tables(connection, data_schema, control, artifact_sha256, **options)
+
+    # Nothing tells which edition this request needs, so every table stays.
+    for unknown in ("0" * 64, None):
+        assert (await sweep_with(unknown))["reason"] == "publication_request_active"
+    assert (await sweep_with(address_db.descriptor["descriptor_sha256"]))["tables"] == [superseded]
+    assert await connection.fetchval("SELECT to_regclass($1)", f'"{data_schema}"."{chosen}"')
+    # The published build names its edition on its own record, which outlives the request.
+    await connection.execute(
+        f'INSERT INTO "{control}".network_membership_candidate (candidate_id, schema_name, state, validation_json) '
+        "VALUES ($1, $2, 'published', jsonb_build_object('retained_table', $3::text))",
+        uuid4(),
+        "network_candidate_" + uuid4().hex,
+        chosen,
+    )
+    assert (await sweep_with(current["descriptor_sha256"]))["tables"] == [superseded]
+    await connection.execute(f'DELETE FROM "{control}".network_membership_candidate')
+    assert (await sweep_with(current["descriptor_sha256"]))["tables"] == sorted([chosen, superseded])
+    assert await connection.fetchval("SELECT to_regclass($1)", f'"{data_schema}"."{chosen}"') is None
+    assert await connection.fetchval("SELECT to_regclass($1)", f'"{data_schema}".entity_address_unified')

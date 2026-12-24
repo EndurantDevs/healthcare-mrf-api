@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from process import registry_membership_refresh_runtime as runtime
+from tests.test_network_address_artifact_postgres import _rotate
 from tests.test_network_address_artifact_postgres import address_db as address_db
 from tests.test_registry_membership_refresh_queue_postgres import refresh_queue_db as refresh_queue_db
 from tests.test_registry_membership_refresh_runtime import _reply
@@ -64,4 +65,12 @@ async def test_native_api_bundle_owns_distinct_pools_and_observes_address_author
         assert observation["address_artifact_sha256"] == address_fixture.descriptor["descriptor_sha256"]
         assert observation["ready_address_generation"] is None and observation["expected_serving_generation"] == 0
         assert observation["expected_serving_manifest_sha256"] is None
+        retained = await _rotate(address_fixture, monkeypatch)
+        async with resources.address(None, observation["address_artifact_sha256"]) as (driver, pin, descriptor):
+            # The edition the command chose, not the one a cutover published since.
+            assert pin == address_fixture.source and descriptor == address_fixture.descriptor
+            base = await runtime.address.verify_network_address_artifact(driver, descriptor)
+            assert base.table_name == retained["relation_name"]
+        async with resources.address(None, "0" * 64) as (_driver, pin, _descriptor):
+            assert pin.generation_id != address_fixture.source.generation_id
     assert all(factory.kw["bind"].pool.checkedout() == 0 for factory in factories)

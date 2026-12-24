@@ -101,3 +101,31 @@ async def test_native_factory_keeps_one_driver_releases_fence_and_resumes(custom
     finally:
         await engine.dispose()
         await _remove_candidates(fixture, copy_targets, request_id)
+
+
+async def test_raw_connection_build_releases_its_locks_at_each_phase_commit(custom_db, monkeypatch):
+    """The publication worker builds on a plain connection; its commits must be real there too."""
+    from process.network_phase_transactions import commit_phase
+
+    fixture, seen = custom_db, []
+    engine = create_async_engine(fixture.engine.url)
+    table = f'"{fixture.base.schema_name}"."{fixture.base.table_name}"'
+
+    async def snapshot(driver, *_arguments):
+        await driver.execute(f"LOCK TABLE {table} IN ACCESS SHARE MODE")
+        for _step in range(2):
+            async with engine.connect() as observer:
+                seen.append(
+                    await observer.scalar(
+                        text("SELECT count(*) FROM pg_locks WHERE pid=:pid AND relation=to_regclass(:table)"),
+                        {"pid": await driver.fetchval("SELECT pg_backend_pid()"), "table": table},
+                    )
+                )
+            await commit_phase(driver)
+
+    monkeypatch.setattr(composition, "_prepare_composition_snapshot", snapshot)
+    try:
+        await composition._prepare_composition(fixture.connection, *[None] * 7)
+        assert seen == [1, 0] and not fixture.connection.is_in_transaction()
+    finally:
+        await engine.dispose()

@@ -75,16 +75,20 @@ async def pinned_command_address(connection, command_by_field, control_schema):
 
 
 async def _require_address(connection, command_by_field, current, profile, control_schema, pinned=None):
-    """Require the command's edition: live, retained by the head, or pinned by this command's build.
+    """Require the command's edition: live, retained by the head, or retired since the command chose it.
 
-    Unify may rotate the live edition while a build runs; the build then publishes against
-    the retained heap of the edition it pinned.
+    Unify may rotate the live edition at any time after a command is queued; its build then reads
+    and publishes against the retained heap of the edition the command names.
     """
     try:
         if await _has_retained_address(connection, command_by_field, current, control_schema):
             return
         authority, _legacy_key = await address._current_authority(connection, profile.schema_name)
         generation = address._digest(authority)
+        if pinned is None:
+            pinned = await address.retired_address_descriptor(
+                connection, profile.schema_name, command_by_field["address_artifact_sha256"]
+            )
         if pinned is not None and pinned["generation_id"] != generation:
             await address.verify_network_address_artifact(connection, pinned)
             descriptor = pinned

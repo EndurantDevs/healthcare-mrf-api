@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import asyncpg
 import pytest
 
+from process import network_address_artifact
 from process import storage_retention_sweep as sweep
 from process.network_generation_retirement import NetworkGenerationRetirementError
 from process.registry_source_inventory_contract import RegistrySourceInventoryError
@@ -123,6 +124,8 @@ class _FakeConnection:
             if self.expired_request_locked:
                 raise asyncpg.LockNotAvailableError("busy")
             return [{"request_id": request_id} for request_id in self.expired_request_ids]
+        if "registry_publication_request" in sql and "AS artifact_sha256" in sql:
+            return [{"artifact_sha256": None, "is_active": True}] if self.has_active_request else []
         if "pg_catalog.pg_locks" in sql and "c.relname=ANY" in sql:
             return [{"relname": name} for name in args[1] if name in self.locked_tables]
         if "pg_catalog.pg_locks" in sql and "n.nspname=ANY" in sql:
@@ -386,6 +389,7 @@ async def test_sweep_defers_when_publication_request_or_recovery_is_active(monke
     connection = _FakeConnection(
         existing_relations=_full_relations(),
         has_active_request=True,
+        retained_tables=["entity_address_unified_retained_" + "b" * 24],
         has_openaddresses_recovery=True,
         head_generation=None,
     )
@@ -393,6 +397,10 @@ async def test_sweep_defers_when_publication_request_or_recovery_is_active(monke
         sweep,
         "retire_unpublished_fhir_catalog_candidates",
         AsyncMock(return_value={"state": "retired", "schemas": [], "deferred": []}),
+    )
+    # The live edition cannot be described here, so nothing shows which table the request needs.
+    monkeypatch.setattr(
+        network_address_artifact, "current_address_descriptor", AsyncMock(side_effect=ValueError("unreadable"))
     )
     report_by_field = await sweep.run_storage_retention_sweep(
         connection, control_schema="registry", should_execute=True
@@ -825,6 +833,11 @@ async def test_sweep_defers_reference_scan_during_active_publication(monkeypatch
     )
     monkeypatch.setattr(sweep, "retire_superseded_network_generations", AsyncMock(return_value={"state": "noop"}))
 
+    monkeypatch.setattr(
+        network_address_artifact,
+        "current_address_descriptor",
+        AsyncMock(return_value={"descriptor_sha256": "f" * 64}),
+    )
     connection = _FakeConnection(existing_relations=_full_relations(), has_active_request=True)
     report = await sweep.run_storage_retention_sweep(
         connection,

@@ -24,6 +24,7 @@ from process.registry_membership_refresh_queue import (
 from process.registry_publication_queue import (
     claim_registry_publication_request,
 )
+from tests.test_network_address_artifact_postgres import _rotate
 from tests.test_network_address_artifact_postgres import address_db as address_db
 from tests.test_network_serving_schema_postgres import _SERVING_MIGRATIONS
 from tests.test_registry_membership_refresh_authority import receipt
@@ -328,6 +329,21 @@ async def test_new_current_address_can_differ_from_old_serving_origin(refresh_qu
     head = await control_head(fixture, "d" * 64)
     async with authorize() as client:
         assert (await enqueue(fixture, client, **head))["state"] == "queued"
+
+
+@pytest.mark.parametrize("is_noted", [True, False])
+async def test_command_keeps_the_address_edition_it_chose_after_a_cutover(refresh_queue_db, monkeypatch, is_noted):
+    fixture = refresh_queue_db
+    retained = await _rotate(fixture.source, monkeypatch)
+    if not is_noted:
+        await fixture.admin.execute(f'COMMENT ON TABLE "{fixture.source.schema}"."{retained["relation_name"]}" IS NULL')
+    async with authorize() as client:
+        if is_noted:
+            assert (await enqueue(fixture, client))["state"] == "queued"
+        else:
+            with pytest.raises(RegistryApprovalConflict, match="address_changed"):
+                await enqueue(fixture, client)
+            assert await stored(fixture) is None
 
 
 async def test_retained_origin_locator_requires_actual_protected_serving_seal(refresh_queue_db):
