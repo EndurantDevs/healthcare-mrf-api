@@ -1049,6 +1049,8 @@ mod python_api {
         m.add_function(wrap_pyfunction!(address_site_collapse_version, m)?)?;
         m.add_function(wrap_pyfunction!(parse_unit_signature_v1, m)?)?;
         m.add_function(wrap_pyfunction!(plan_same_site_collapse_v1, m)?)?;
+        m.add_function(wrap_pyfunction!(office_copy_planner_version, m)?)?;
+        m.add_class::<OfficeKeyCopyPlanner>()?;
         m.add_function(wrap_pyfunction!(canonicalize_location_batch, m)?)?;
         m.add_function(wrap_pyfunction!(canonicalize_contact_batch, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_entity_address_rows, m)?)?;
@@ -1270,6 +1272,8 @@ mod python_api {
                 assert!(module.hasattr("address_site_collapse_version").unwrap());
                 assert!(module.hasattr("parse_unit_signature_v1").unwrap());
                 assert!(module.hasattr("plan_same_site_collapse_v1").unwrap());
+                assert!(module.hasattr("office_copy_planner_version").unwrap());
+                assert!(module.hasattr("OfficeKeyCopyPlanner").unwrap());
                 assert!(module.hasattr("custom_import_source_documents_v1").unwrap());
                 assert!(module.hasattr("custom_import_source_columns_v1").unwrap());
                 assert!(module

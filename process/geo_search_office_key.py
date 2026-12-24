@@ -3,22 +3,35 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import logging
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 from uuid import UUID
+
+import asyncpg
 
 from api.npi_address_site_collapse import (
     DEDUPED_LINE_VARIANTS_FIELD,
     _plan_site_group_python,
     _site_collapse_identity,
 )
-from api.npi_address_site_collapse_native import fast_canonical_uuid, plan_multi_site_groups
+from api.npi_address_site_collapse_native import (
+    _configured_backend_mode,
+    fast_canonical_uuid,
+    plan_multi_site_groups,
+)
 
 logger = logging.getLogger(__name__)
+_EXPECTED_COPY_PLANNER_VERSION = "office_copy_planner.v1"
+_OFFICE_COPY_SPOOL_BYTES = 32 * 1024 * 1024
+_FALLBACK_DRAIN_THRESHOLD = 1024
 
 OFFICE_KEY_COLUMN = "office_key"
 SHARES_OFFICE_COLUMN = "shares_office"
@@ -73,6 +86,9 @@ def _normalize_row_for_collapse(
     calibrated_score = raw_get("address_score")
     if calibrated_score is None:
         calibrated_score = raw_get("confidence_score")
+    formatted_text = raw_get("formatted_address")
+    if not formatted_text and (fmt_len := raw_get("formatted_address_len")):
+        formatted_text = "x" * max(0, int(fmt_len))
     row_by_field: dict[str, Any] = {
         "npi": int(raw["npi"]),
         "address_key": address_key,
@@ -84,7 +100,7 @@ def _normalize_row_for_collapse(
         "address_precision": raw_get("address_precision"),
         "first_line": raw_get("first_line") or "",
         "second_line": raw_get("second_line") or "",
-        "formatted_address": raw_get("formatted_address") or "",
+        "formatted_address": formatted_text or "",
         "address_score": calibrated_score,
         "confidence_score": calibrated_score,
         "source_count": int(raw_get("source_count") or 0),
@@ -471,17 +487,227 @@ async def _fetch_candidate_window(
     )
 
 
-async def stream_plan_office_map_from_candidates(
+@lru_cache(maxsize=1)
+def _resolve_native_office_copy_planner() -> Any | None:
+    try:
+        native_module = importlib.import_module("ptg2_address_canon")
+    except ImportError:
+        return None
+    version_fn = getattr(native_module, "office_copy_planner_version", None)
+    planner_cls = getattr(native_module, "OfficeKeyCopyPlanner", None)
+    if callable(version_fn) and planner_cls is not None and version_fn() == _EXPECTED_COPY_PLANNER_VERSION:
+        return planner_cls
+    return None
+
+
+class _BinaryCopySpool:
+    """Bounded in-memory/disk spool tracking exact written byte count for binary COPY IN."""
+
+    def __init__(self, max_memory_bytes: int):
+        self._spool = tempfile.SpooledTemporaryFile(max_size=max_memory_bytes)
+        self.written_bytes = 0
+
+    def __enter__(self) -> _BinaryCopySpool:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._spool.close()
+
+    def write(self, payload: bytes) -> None:
+        """Append binary COPY bytes to the spool and track total byte length."""
+        if payload:
+            self._spool.write(payload)
+            self.written_bytes += len(payload)
+
+    async def copy_to_office_map(
+        self,
+        connection: Any,
+        *,
+        schema_name: str,
+        office_map_table_name: str,
+        mapped_count: int,
+    ) -> None:
+        """Stream spooled binary COPY payload into office_map with shielded cancellation and byte accounting."""
+        from process.uhc_flex_practitioner_async_safety import drain_operation
+
+        self._spool.seek(0)
+        copy_status = await drain_operation(
+            connection.copy_to_table(
+                office_map_table_name,
+                schema_name=schema_name,
+                source=self._spool,
+                columns=OFFICE_MAP_COLUMNS,
+                format="binary",
+            ),
+            preserve_cancellation=True,
+        )
+        if copy_status != f"COPY {mapped_count}" or self._spool.tell() != self.written_bytes:
+            raise RuntimeError(
+                f"office_map binary COPY accounting mismatch: expected COPY {mapped_count} ({self.written_bytes}B), "
+                f"got {copy_status} ({self._spool.tell()}B)"
+            )
+
+
+async def _stream_plan_binary_copy(
+    connection: Any,
+    *,
+    schema_name: str,
+    office_map_table_name: str,
+    binary_copy_query: str,
+    projection_name: str,
+    started: float,
+) -> OfficeKeyPlanResult | None:
+    """Stream an ordered candidate query via binary COPY into Rust OfficeKeyCopyPlanner and COPY IN."""
+    if not (hasattr(connection, "copy_from_query") and hasattr(connection, "copy_to_table")):
+        return None
+    backend_mode = _configured_backend_mode()
+    planner_cls = _resolve_native_office_copy_planner()
+    if planner_cls is None:
+        return None
+    from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
+    planner = planner_cls(backend_mode, OFFICE_KEY_MIN_SCORE)
+    with _BinaryCopySpool(_OFFICE_COPY_SPOOL_BYTES) as spool:
+
+        def _consume_chunk(payload: bytes) -> None:
+            planner.feed_copy_bytes(payload)
+            if planner.pending_fallback_count() >= _FALLBACK_DRAIN_THRESHOLD:
+                spool.write(planner.drain_fallback(_plan_site_group_python))
+            spool.write(planner.take_output_bytes())
+
+        await copy_from_query_to_consumer(connection, binary_copy_query, consume=_consume_chunk)
+        tail_bytes, _input_rows, site_count, cluster_count, mapped_count = await drain_operation(
+            asyncio.to_thread(planner.finish, _plan_site_group_python),
+            preserve_cancellation=True,
+        )
+        spool.write(tail_bytes)
+        if mapped_count > 0:
+            await spool.copy_to_office_map(
+                connection,
+                schema_name=schema_name,
+                office_map_table_name=office_map_table_name,
+                mapped_count=int(mapped_count),
+            )
+    summary = OfficeKeyPlanResult(
+        records=[],
+        candidate_site_count=int(site_count),
+        merged_cluster_count=int(cluster_count),
+        mapped_identity_count=int(mapped_count),
+    )
+    log_office_key_build_summary(projection_name, summary, started_monotonic=started)
+    return summary
+
+
+def _split_trailing_npi(
+    combined_rows: list[Mapping[str, Any]],
+    *,
+    is_final_batch: bool,
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    if is_final_batch or not combined_rows:
+        return combined_rows, []
+    last_npi = int(combined_rows[-1]["npi"])
+    cut = len(combined_rows) - 1
+    while cut >= 0 and int(combined_rows[cut]["npi"]) == last_npi:
+        cut -= 1
+    return combined_rows[: cut + 1], combined_rows[cut + 1 :]
+
+
+async def _plan_and_write_chunk(
+    connection: Any,
+    schema_name: str,
+    office_map_table_name: str,
+    chunk_rows: Sequence[Mapping[str, Any]],
+) -> tuple[int, int, int]:
+    if not chunk_rows:
+        return 0, 0, 0
+    if "npi" not in chunk_rows[0]:
+        raise ValueError("office_key candidate row missing required column 'npi'")
+    vis_by_site, amb_by_site = group_rows_by_site(chunk_rows)
+    planned = plan_geo_office_keys(vis_by_site, amb_by_site)
+    if planned.records:
+        await write_office_map_records(connection, schema_name, office_map_table_name, planned.records)
+    return planned.candidate_site_count, planned.merged_cluster_count, planned.mapped_identity_count
+
+
+async def _stream_cursor_ordered_fallback(
+    connection: Any,
+    *,
+    schema_name: str,
+    office_map_table_name: str,
+    ordered_query: str,
+) -> tuple[int, int, int]:
+    total_sites, total_clusters, total_mapped = 0, 0, 0
+    carry_rows: list[Mapping[str, Any]] = []
+    cursor_name = "_office_key_cand_cur"
+    async with connection.transaction():
+        await connection.execute(f"DECLARE {cursor_name} NO SCROLL CURSOR FOR {ordered_query}")
+        while True:
+            batch_rows = await connection.fetch(f"FETCH {_CANDIDATE_FETCH_LIMIT} FROM {cursor_name}")
+            if not batch_rows:
+                break
+            complete_rows, carry_rows = _split_trailing_npi(
+                [*carry_rows, *batch_rows], is_final_batch=(len(batch_rows) < _CANDIDATE_FETCH_LIMIT)
+            )
+            sites, clusters, mapped = await _plan_and_write_chunk(
+                connection, schema_name, office_map_table_name, complete_rows
+            )
+            total_sites += sites
+            total_clusters += clusters
+            total_mapped += mapped
+        # Close cursor only on normal completion; savepoint rollback closes it on failure without masking SQL errors.
+        await connection.execute(f"CLOSE {cursor_name}")
+        sites, clusters, mapped = await _plan_and_write_chunk(
+            connection, schema_name, office_map_table_name, carry_rows
+        )
+        total_sites += sites
+        total_clusters += clusters
+        total_mapped += mapped
+    return total_sites, total_clusters, total_mapped
+
+
+async def _stream_plan_ordered_fallback(
+    connection: Any,
+    *,
+    schema_name: str,
+    office_map_table_name: str,
+    ordered_query: str,
+    projection_name: str,
+    started: float,
+) -> OfficeKeyPlanResult:
+    """Fallback ordered query planner when native binary COPY planning is unavailable."""
+    if isinstance(connection, asyncpg.Connection):
+        total_sites, total_clusters, total_mapped = await _stream_cursor_ordered_fallback(
+            connection,
+            schema_name=schema_name,
+            office_map_table_name=office_map_table_name,
+            ordered_query=ordered_query,
+        )
+    else:
+        fetched_rows = await connection.fetch(ordered_query)
+        total_sites, total_clusters, total_mapped = await _plan_and_write_chunk(
+            connection, schema_name, office_map_table_name, fetched_rows
+        )
+    summary = OfficeKeyPlanResult(
+        records=[],
+        candidate_site_count=total_sites,
+        merged_cluster_count=total_clusters,
+        mapped_identity_count=total_mapped,
+    )
+    log_office_key_build_summary(projection_name, summary, started_monotonic=started)
+    return summary
+
+
+async def _stream_plan_keyset_candidates(
     connection: Any,
     *,
     schema_name: str,
     office_map_table_name: str,
     candidates_relation: str,
     projection_name: str,
-    candidate_columns: Sequence[str] | None = None,
+    candidate_columns: Sequence[str] | None,
+    started: float,
 ) -> OfficeKeyPlanResult:
-    """Stream complete (npi, premise_key) candidate chunks through Rust planning into binary COPY."""
-    started = time.monotonic()
     cursor_npi: int | None = None
     cursor_premise: UUID | None = None
     total_sites, total_clusters, total_mapped = 0, 0, 0
@@ -526,3 +752,46 @@ async def stream_plan_office_map_from_candidates(
     )
     log_office_key_build_summary(projection_name, summary, started_monotonic=started)
     return summary
+
+
+async def stream_plan_office_map_from_candidates(
+    connection: Any,
+    *,
+    schema_name: str,
+    office_map_table_name: str,
+    candidates_relation: str,
+    projection_name: str,
+    candidate_columns: Sequence[str] | None = None,
+    binary_copy_query: str | None = None,
+    fallback_query: str | None = None,
+) -> OfficeKeyPlanResult:
+    """Stream complete (npi, premise_key) candidate chunks through Rust planning into binary COPY."""
+    started = time.monotonic()
+    if binary_copy_query is not None:
+        native_summary = await _stream_plan_binary_copy(
+            connection,
+            schema_name=schema_name,
+            office_map_table_name=office_map_table_name,
+            binary_copy_query=binary_copy_query,
+            projection_name=projection_name,
+            started=started,
+        )
+        if native_summary is not None:
+            return native_summary
+        return await _stream_plan_ordered_fallback(
+            connection,
+            schema_name=schema_name,
+            office_map_table_name=office_map_table_name,
+            ordered_query=fallback_query or binary_copy_query,
+            projection_name=projection_name,
+            started=started,
+        )
+    return await _stream_plan_keyset_candidates(
+        connection,
+        schema_name=schema_name,
+        office_map_table_name=office_map_table_name,
+        candidates_relation=candidates_relation,
+        projection_name=projection_name,
+        candidate_columns=candidate_columns,
+        started=started,
+    )

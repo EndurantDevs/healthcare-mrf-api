@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -15,34 +16,67 @@ from process.geo_search_office_key import (
     create_office_map_table_sql,
     stream_plan_office_map_from_candidates,
 )
-from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
+from process.network_compact_layout import CompactNetworkLayout, compact_identifier
+from process.network_geo_search_office_sql import (
+    OPTIONAL_TEXT_COLUMNS as _OPTIONAL_TEXT_COLUMNS,
+)
+from process.network_geo_search_office_sql import (
+    SERVICE_TYPES_SQL as _SERVICE_TYPES_SQL,
+)
+from process.network_geo_search_office_sql import (
+    custom_resolved_extract_sql,
+    drop_tables_sql,
+    fused_staged_flags_sql,
+    single_pass_base_extract_sql,
+    streaming_binary_candidates_sql,
+    streaming_fallback_candidates_sql,
+)
+from process.network_geo_search_office_sql import effective_npi_expr as _effective_npi_expr
+from process.network_geo_search_office_sql import qualified_relation as _qualified
 from process.network_phase_transactions import fetch_parallel_val
+from process.registry_network_import_progress import log_substep_elapsed
 
 OFFICE_MAP_TABLE = "network_geo_search_office_map"
 OFFICE_CANDIDATES_TABLE = "network_geo_search_office_candidates"
 _OFFICE_VISIBLE_TABLE = "network_geo_search_office_visible"
 _OFFICE_RAW_SITES_TABLE = "network_geo_search_office_raw_sites"
+_OFFICE_RAW_NPIS_TABLE = "network_geo_search_office_raw_npis"
+_OFFICE_VIS_AKS_TABLE = "network_geo_search_office_vis_aks"
+_OFFICE_VISIBLE_ON_RAW_TABLE = "network_geo_search_office_visible_on_raw"
+_OFFICE_CUSTOM_RESOLVED_TABLE = "network_geo_search_office_custom_resolved"
 _OFFICE_SITE_ROWS_TABLE = "network_geo_search_office_site_rows"
 _OFFICE_CAND_AKS_TABLE = "network_geo_search_office_cand_aks"
 _OFFICE_CONFLICTS_TABLE = "network_geo_search_office_conflicts"
 _OFFICE_ELIGIBLE_TABLE = "network_geo_search_office_eligible"
 _OFFICE_CAND_SITES_TABLE = "network_geo_search_office_cand_sites"
 _OFFICE_UNMAPPED_TABLE = "network_geo_search_office_unmapped"
+_OFFICE_EXPANDED_AK_TABLE = "network_geo_search_office_expanded_ak"
 _OFFICE_EXPANDED_TABLE = "network_geo_search_office_expanded"
-_OFFICE_INTERMEDIATE_TABLES: tuple[str, ...] = (
+_OFFICE_PRECOMMIT_ONLY_TABLES: tuple[str, ...] = (
     _OFFICE_VISIBLE_TABLE,
     _OFFICE_RAW_SITES_TABLE,
+    _OFFICE_RAW_NPIS_TABLE,
+    _OFFICE_VIS_AKS_TABLE,
+    _OFFICE_CUSTOM_RESOLVED_TABLE,
+)
+_OFFICE_POSTCOMMIT_STAGE_TABLES: tuple[str, ...] = (
+    _OFFICE_VISIBLE_ON_RAW_TABLE,
     _OFFICE_SITE_ROWS_TABLE,
     _OFFICE_CAND_AKS_TABLE,
     _OFFICE_CONFLICTS_TABLE,
     _OFFICE_ELIGIBLE_TABLE,
     _OFFICE_CAND_SITES_TABLE,
 )
+_OFFICE_INTERMEDIATE_TABLES: tuple[str, ...] = (
+    *_OFFICE_PRECOMMIT_ONLY_TABLES,
+    *_OFFICE_POSTCOMMIT_STAGE_TABLES,
+)
 OFFICE_STAGE_TABLES: tuple[str, ...] = (
     OFFICE_MAP_TABLE,
     OFFICE_CANDIDATES_TABLE,
     *_OFFICE_INTERMEDIATE_TABLES,
     _OFFICE_UNMAPPED_TABLE,
+    _OFFICE_EXPANDED_AK_TABLE,
     _OFFICE_EXPANDED_TABLE,
 )
 OFFICE_KEY_COLUMNS: tuple[str, ...] = (
@@ -52,24 +86,31 @@ OFFICE_KEY_COLUMNS: tuple[str, ...] = (
 )
 OFFICE_STAGED_PREMISE_COLUMN = "_office_premise_key"
 
-_SERVICE_TYPES_SQL = "('primary', 'secondary', 'practice', 'site')"
+_OFFICE_BUILD_SETTINGS: tuple[tuple[str, str], ...] = (("enable_nestloop", "off"),)
 
-_OPTIONAL_TEXT_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("entity_type", "'npi'::text"),
-    ("first_line", "''::text"),
-    ("second_line", "''::text"),
-    ("formatted_address", "''::text"),
-    ("distinct_payer_count", "0::integer"),
-    ("distinct_fhir_payer_count", "0::integer"),
-    ("source_record_ids", "0::integer"),
-    ("is_pmb", "false::boolean"),
-    ("source_count", "0::integer"),
-    ("row_origin", "'base'::text"),
+_CANDIDATE_SELECT_COLUMNS: tuple[str, ...] = (
+    "c.npi",
+    "c.premise_key::text AS premise_key",
+    "c.address_key::text AS address_key",
+    "c.location_key",
+    "c.entity_type",
+    "c.type",
+    "c.address_precision",
+    "c.first_line",
+    "c.second_line",
+    "c.formatted_address",
+    "c.confidence_score",
+    "c.effective_score",
+    "c.source_count",
+    "c.distinct_payer_count",
+    "c.distinct_fhir_payer_count",
+    "c.srid_count",
+    "c.ak_srid_count",
+    "c.is_pmb",
+    "c.is_inferred_npi",
+    "c.has_conflicting_premise",
+    "c.is_visible_eligible",
 )
-
-
-def _qualified(relation: CompactAddressRelation) -> str:
-    return compact_identifier(relation.schema_name) + "." + compact_identifier(relation.table_name)
 
 
 async def _relation_columns(connection: Any, relation_sql: str, column_names: Sequence[str]) -> frozenset[str]:
@@ -79,7 +120,7 @@ async def _relation_columns(connection: Any, relation_sql: str, column_names: Se
         relation_sql,
         list(column_names),
     )
-    return frozenset(str(row["attname"]) for row in rows if "attname" in row)
+    return frozenset(str(entry["attname"]) for entry in rows if "attname" in entry)
 
 
 def _optional_column_expr(
@@ -131,37 +172,6 @@ def _select_optional_columns(
         )
         for col, default_sql in pairs
     )
-
-
-_CANDIDATE_SELECT_COLUMNS: tuple[str, ...] = (
-    "c.npi",
-    "c.premise_key::text AS premise_key",
-    "c.address_key::text AS address_key",
-    "c.location_key",
-    "c.entity_type",
-    "c.type",
-    "c.address_precision",
-    "c.first_line",
-    "c.second_line",
-    "c.formatted_address",
-    "c.confidence_score",
-    "c.effective_score",
-    "c.source_count",
-    "c.distinct_payer_count",
-    "c.distinct_fhir_payer_count",
-    "c.srid_count",
-    "c.ak_srid_count",
-    "c.is_pmb",
-    "c.is_inferred_npi",
-    "c.has_conflicting_premise",
-    "c.is_visible_eligible",
-)
-
-
-def _effective_npi_expr(available: frozenset[str]) -> tuple[str, str, str]:
-    if "inferred_npi" in available:
-        return "COALESCE(a.npi, a.inferred_npi)", "(a.npi IS NULL)", "COALESCE(a.npi, a.inferred_npi) IS NOT NULL"
-    return "a.npi", "false::boolean", "a.npi IS NOT NULL"
 
 
 def _base_source_arms(
@@ -259,181 +269,6 @@ def _effective_address_source_sql(
     return " UNION ALL ".join(f"({arm})" for arm in arms)
 
 
-def _inline_loo_visible_serving_cte_sql(
-    staged_table: str,
-    base_where: str,
-    loo_plan: Any,
-    layout: CompactNetworkLayout,
-    *,
-    has_carried_loo: bool,
-) -> tuple[str, str]:
-    from process.network_geo_search_loo import (
-        _loo_address_join_sql,
-        _loo_lateral_subquery_sql,
-        _parent_nets_cte_and_all_ids,
-        score_address_rows,
-    )
-
-    has_priority = bool(loo_plan.fallback_networks_by_parent)
-    parent_values_sql, all_ids_sql = _parent_nets_cte_and_all_ids(
-        loo_plan.direct_networks_by_parent,
-        fallback_networks_by_parent=loo_plan.fallback_networks_by_parent if has_priority else None,
-    )
-    parent_cte_hdr = (
-        "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
-    )
-    lateral_sql = _loo_lateral_subquery_sql(
-        loo_plan.credit_table, has_inline_logits=loo_plan.has_inline_logits, has_priority_column=has_priority
-    )
-    address_join_sql = _loo_address_join_sql(score_address_rows(layout), all_ids_sql, uses_carried_loo=has_carried_loo)
-    distinct_payer_expr = "g._loo_distinct_payer_count" if has_carried_loo else "NULL::integer"
-    return (
-        f"{parent_cte_hdr} AS (\n    VALUES {parent_values_sql}\n),\n",
-        f"""visible_serving AS MATERIALIZED (
-    SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
-           COALESCE(loo.max_score, g.max_network_score)::smallint AS effective_score,
-           g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
-      FROM ONLY {staged_table} AS g
-      {address_join_sql}
-      LEFT JOIN LATERAL {lateral_sql} AS loo ON a.location_key IS NOT NULL
-     WHERE {base_where}
-       AND COALESCE(loo.max_score, g.max_network_score) >= {OFFICE_KEY_MIN_SCORE}
-)""",
-    )
-
-
-def _visible_serving_cte_sql(
-    staged_table: str,
-    *,
-    loo_scores_table: str | None,
-    loo_plan: Any,
-    layout: CompactNetworkLayout,
-    has_carried_loo: bool,
-) -> tuple[str, str]:
-    """Build CTEs producing visible >=45 network_geo_search rows with exact effective LOO max_network_score."""
-    base_where = (
-        "g.npi IS NOT NULL "
-        "AND g.address_key IS NOT NULL "
-        f"AND g.{OFFICE_STAGED_PREMISE_COLUMN} IS NOT NULL "
-        "AND g.lat IS NOT NULL AND g.long IS NOT NULL "
-        "AND g.type IN ('primary','secondary','practice','site') "
-        "AND LOWER(BTRIM(COALESCE(g.address_precision, 'street'))) = 'street'"
-    )
-    if loo_scores_table is not None:
-        return (
-            "",
-            f"""visible_serving AS MATERIALIZED (
-    SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
-           COALESCE(lo.max_network_score, g.max_network_score)::smallint AS effective_score,
-           g.source_count, g._loo_distinct_payer_count AS staged_distinct_payer_count
-      FROM ONLY {staged_table} AS g
-      LEFT JOIN {loo_scores_table} AS lo ON lo.location_key = g.location_key
-     WHERE {base_where}
-       AND COALESCE(lo.max_network_score, g.max_network_score) >= {OFFICE_KEY_MIN_SCORE}
-)""",
-        )
-    if loo_plan is not None:
-        return _inline_loo_visible_serving_cte_sql(
-            staged_table, base_where, loo_plan, layout, has_carried_loo=has_carried_loo
-        )
-    distinct_payer_expr = "g._loo_distinct_payer_count" if has_carried_loo else "NULL::integer"
-    return (
-        "",
-        f"""visible_serving AS MATERIALIZED (
-    SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
-           g.max_network_score::smallint AS effective_score,
-           g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
-      FROM ONLY {staged_table} AS g
-     WHERE {base_where}
-       AND g.max_network_score >= {OFFICE_KEY_MIN_SCORE}
-)""",
-    )
-
-
-async def _populate_unmapped_shared_identities(
-    connection: Any, schema_name: str, office_map: str, staged_table: str
-) -> None:
-    """Record unmerged (npi, address_key) pairs on multiple physical rows via parallel CTAS before expansion."""
-    unmapped_rel = _stage_rel(schema_name, _OFFICE_UNMAPPED_TABLE)
-    await connection.execute(f"DROP TABLE IF EXISTS {unmapped_rel}")
-    await connection.execute(
-        f"""CREATE UNLOGGED TABLE {unmapped_rel} WITH (autovacuum_enabled = false) AS
-SELECT g.npi, g.address_key
-  FROM ONLY {staged_table} AS g
- WHERE g.npi IS NOT NULL
-   AND g.address_key IS NOT NULL
- GROUP BY g.npi, g.address_key
-HAVING min(g.location_key COLLATE "C") <> max(g.location_key COLLATE "C")"""
-    )
-    await connection.execute(
-        f"""INSERT INTO {office_map} (npi, address_key, office_key, office_location_keys)
-SELECT npi, address_key, address_key, NULL::text[]
-  FROM {unmapped_rel}
-ON CONFLICT (npi, address_key) DO NOTHING"""
-    )
-    await connection.execute(f"DROP TABLE IF EXISTS {unmapped_rel}")
-
-
-async def _expand_office_location_keys(connection: Any, schema_name: str, office_map: str, staged_table: str) -> None:
-    """Expand office_location_keys via parallel CTAS before updating the small office_map table."""
-    expanded_rel = _stage_rel(schema_name, _OFFICE_EXPANDED_TABLE)
-    await connection.execute(f"DROP TABLE IF EXISTS {expanded_rel}")
-    await connection.execute(
-        f"""CREATE UNLOGGED TABLE {expanded_rel} WITH (autovacuum_enabled = false) AS
-SELECT om.npi,
-       om.office_key,
-       array_agg(DISTINCT g.location_key ORDER BY g.location_key) AS all_location_keys
-  FROM {office_map} AS om
-  JOIN ONLY {staged_table} AS g
-    ON g.npi = om.npi
-   AND g.address_key = om.address_key
- GROUP BY om.npi, om.office_key"""
-    )
-    await connection.execute(f"ANALYZE {expanded_rel}")
-    await connection.execute(
-        f"""UPDATE {office_map} AS om
-   SET office_location_keys = ex.all_location_keys
-  FROM {expanded_rel} AS ex
- WHERE om.npi = ex.npi
-   AND om.office_key = ex.office_key"""
-    )
-    await connection.execute(f"DROP TABLE IF EXISTS {expanded_rel}")
-
-
-async def _validate_office_map(connection: Any, office_map: str, staged_table: str) -> None:
-    """Verify cluster symmetry, >=2 physical members, and exact physical-row completeness against staged_table."""
-    bad_cluster = await fetch_parallel_val(
-        connection,
-        f"""SELECT EXISTS (
-            SELECT 1
-              FROM {office_map}
-             GROUP BY npi, office_key
-            HAVING bool_or(office_location_keys IS NULL)
-                OR min(office_location_keys) <> max(office_location_keys)
-                OR bool_or(cardinality(office_location_keys) < 2)
-                OR (bool_or(address_key <> office_key) AND count(*) < 2)
-        )""",
-    )
-    if bad_cluster:
-        raise ValueError("Network geo search office_map cluster symmetry invariant failed")
-    incomplete_member = await fetch_parallel_val(
-        connection,
-        f"""SELECT COALESCE(
-            bool_or(
-                om.office_location_keys IS NULL
-                OR NOT (g.location_key = ANY(om.office_location_keys))
-            ),
-            false
-        )
-          FROM ONLY {staged_table} AS g
-          JOIN {office_map} AS om
-            ON om.npi = g.npi
-           AND om.address_key = g.address_key""",
-    )
-    if incomplete_member:
-        raise ValueError("Network geo search office_map physical location_key completeness invariant failed")
-
-
 def _effective_conflict_probe_sql(
     layout: CompactNetworkLayout,
     base_cols: frozenset[str],
@@ -477,41 +312,149 @@ def _effective_conflict_probe_sql(
     return " UNION ALL ".join(f"({arm})" for arm in arms)
 
 
-def _office_candidates_projection_sql(
+def _inline_loo_visible_serving_cte_sql(
+    staged_table: str,
+    base_where: str,
+    loo_plan: Any,
+    layout: CompactNetworkLayout,
     *,
-    site_source_relation: str,
-    conflicts_relation: str,
-    eligible_relation: str,
-    candidate_sites_relation: str,
-) -> str:
-    return f"""ak_srid_counts AS (
-    SELECT s.npi, s.premise_key, s.address_key,
-           COUNT(DISTINCT u.srid)::integer AS ak_srid_count
-      FROM {site_source_relation} AS s
-      JOIN {eligible_relation} AS ev ON ev.location_key = s.location_key
-     CROSS JOIN LATERAL unnest(COALESCE(s.source_record_ids, ARRAY[]::text[])) AS u(srid)
-     WHERE NOT s.is_inferred_npi
-       AND u.srid <> ''
-     GROUP BY s.npi, s.premise_key, s.address_key
-)
-SELECT s.npi, s.premise_key, s.address_key, s.location_key, s.entity_type, s.type,
-       s.address_precision, s.first_line, s.second_line, s.formatted_address,
-       s.confidence_score::smallint AS confidence_score,
-       v.effective_score::smallint AS effective_score,
-       COALESCE(v.source_count, s.source_count, 0)::integer AS source_count,
-       COALESCE(v.staged_distinct_payer_count, s.distinct_payer_count, 0)::integer AS distinct_payer_count,
-       s.distinct_fhir_payer_count, s.srid_count,
-       COALESCE(asc_cnt.ak_srid_count, s.srid_count, 0)::integer AS ak_srid_count,
-       s.is_pmb, s.is_inferred_npi,
-       (ck.npi IS NOT NULL) AS has_conflicting_premise,
-       (v.location_key IS NOT NULL AND NOT s.is_inferred_npi) AS is_visible_eligible
-  FROM {site_source_relation} AS s
-  JOIN {candidate_sites_relation} AS cs ON cs.npi = s.npi AND cs.premise_key = s.premise_key
-  LEFT JOIN ak_srid_counts AS asc_cnt
-    ON asc_cnt.npi = s.npi AND asc_cnt.premise_key = s.premise_key AND asc_cnt.address_key = s.address_key
-  LEFT JOIN {conflicts_relation} AS ck ON ck.npi = s.npi AND ck.address_key = s.address_key
-  LEFT JOIN {eligible_relation} AS v ON v.location_key = s.location_key
- ORDER BY s.npi, s.premise_key, s.address_key, s.location_key"""
+    has_carried_loo: bool,
+    score_pushdown_sql: str,
+) -> tuple[str, str]:
+    from process.network_geo_search_loo import (
+        _loo_address_join_sql,
+        _loo_lateral_subquery_sql,
+        _parent_nets_cte_and_all_ids,
+        score_address_rows,
+    )
+
+    has_priority = bool(loo_plan.fallback_networks_by_parent)
+    parent_values_sql, all_ids_sql = _parent_nets_cte_and_all_ids(
+        loo_plan.direct_networks_by_parent,
+        fallback_networks_by_parent=loo_plan.fallback_networks_by_parent if has_priority else None,
+    )
+    parent_cte_hdr = (
+        "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
+    )
+    lateral_sql = _loo_lateral_subquery_sql(
+        loo_plan.credit_table, has_inline_logits=loo_plan.has_inline_logits, has_priority_column=has_priority
+    )
+    address_join_sql = _loo_address_join_sql(score_address_rows(layout), all_ids_sql, uses_carried_loo=has_carried_loo)
+    distinct_payer_expr = "g._loo_distinct_payer_count" if has_carried_loo else "NULL::integer"
+    return (
+        f"{parent_cte_hdr} AS (\n    VALUES {parent_values_sql}\n),\n",
+        f"""visible_serving AS MATERIALIZED (
+    SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
+           COALESCE(loo.max_score, g.max_network_score)::smallint AS effective_score,
+           g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
+      FROM ONLY {staged_table} AS g
+      {address_join_sql}
+      LEFT JOIN LATERAL {lateral_sql} AS loo ON a.location_key IS NOT NULL
+     WHERE {base_where}{score_pushdown_sql}
+       AND COALESCE(loo.max_score, g.max_network_score) >= {OFFICE_KEY_MIN_SCORE}
+)""",
+    )
+
+
+def _visible_serving_cte_sql(
+    staged_table: str,
+    *,
+    loo_scores_table: str | None,
+    loo_plan: Any,
+    layout: CompactNetworkLayout,
+    has_carried_loo: bool,
+    has_staged_confidence: bool,
+) -> tuple[str, str]:
+    """Build CTEs producing visible >=45 network_geo_search rows with exact effective LOO max_network_score."""
+    base_where = (
+        "g.npi IS NOT NULL "
+        "AND g.address_key IS NOT NULL "
+        f"AND g.{OFFICE_STAGED_PREMISE_COLUMN} IS NOT NULL "
+        "AND g.lat IS NOT NULL AND g.long IS NOT NULL "
+        "AND g.type IN ('primary','secondary','practice','site') "
+        "AND (g.address_precision IS NULL OR g.address_precision = 'street' "
+        "OR LOWER(BTRIM(g.address_precision)) = 'street')"
+    )
+    score_pushdown_sql = (
+        f" AND (g.max_network_score >= {OFFICE_KEY_MIN_SCORE} "
+        f"OR g.confidence_score IS NULL OR g.confidence_score >= {OFFICE_KEY_MIN_SCORE})"
+        if has_staged_confidence
+        else ""
+    )
+    distinct_payer_expr = "g._loo_distinct_payer_count" if has_carried_loo else "NULL::integer"
+    if loo_scores_table is not None:
+        return (
+            "",
+            f"""visible_serving AS (
+    SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
+           COALESCE(lo.max_network_score, g.max_network_score)::smallint AS effective_score,
+           g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
+      FROM ONLY {staged_table} AS g
+      LEFT JOIN (SELECT location_key, max_network_score FROM {loo_scores_table}) AS lo
+        ON lo.location_key = g.location_key
+     WHERE {base_where}{score_pushdown_sql}
+       AND COALESCE(lo.max_network_score, g.max_network_score) >= {OFFICE_KEY_MIN_SCORE}
+)""",
+        )
+    if loo_plan is not None:
+        return _inline_loo_visible_serving_cte_sql(
+            staged_table,
+            base_where,
+            loo_plan,
+            layout,
+            has_carried_loo=has_carried_loo,
+            score_pushdown_sql=score_pushdown_sql,
+        )
+    return (
+        "",
+        f"""visible_serving AS (
+    SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
+           g.max_network_score::smallint AS effective_score,
+           g.source_count, {distinct_payer_expr} AS staged_distinct_payer_count
+      FROM ONLY {staged_table} AS g
+     WHERE {base_where}
+       AND g.max_network_score >= {OFFICE_KEY_MIN_SCORE}
+)""",
+    )
+
+
+async def _validate_office_map_clusters(connection: Any, office_map: str) -> None:
+    """Verify cluster symmetry, non-null arrays, and >=2 member invariants on office_map."""
+    bad_cluster = await fetch_parallel_val(
+        connection,
+        f"""SELECT EXISTS (
+            SELECT 1
+              FROM {office_map}
+             GROUP BY npi, office_key
+            HAVING bool_or(office_location_keys IS NULL)
+                OR min(office_location_keys) <> max(office_location_keys)
+                OR bool_or(cardinality(office_location_keys) < 2)
+                OR (bool_or(address_key <> office_key) AND count(*) < 2)
+        )""",
+    )
+    if bad_cluster:
+        raise ValueError("Network geo search office_map cluster symmetry invariant failed")
+
+
+async def _validate_office_map(connection: Any, office_map: str, staged_table: str) -> None:
+    """Verify cluster symmetry, >=2 physical members, and exact physical-row completeness against staged_table."""
+    await _validate_office_map_clusters(connection, office_map)
+    incomplete_member = await fetch_parallel_val(
+        connection,
+        f"""SELECT COALESCE(
+            bool_or(
+                om.office_location_keys IS NULL
+                OR NOT (g.location_key = ANY(om.office_location_keys))
+            ),
+            false
+        )
+          FROM ONLY {staged_table} AS g
+          JOIN {office_map} AS om
+            ON om.npi = g.npi
+           AND om.address_key = g.address_key""",
+    )
+    if incomplete_member:
+        raise ValueError("Network geo search office_map physical location_key completeness invariant failed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -525,10 +468,45 @@ class _CandidatePlanContext:
     loo_scores_table: str | None
     loo_plan: Any
     has_carried_loo: bool
+    has_staged_confidence: bool
 
 
 def _stage_rel(schema_name: str, table_name: str) -> str:
     return compact_identifier(schema_name) + "." + compact_identifier(table_name)
+
+
+async def _materialize_staged_flags(
+    connection: Any,
+    ctx: _CandidatePlanContext,
+    relation_by_stage: Mapping[str, str],
+) -> None:
+    """Compute pass-by-value staged flags, prune staged conflicts from vis_aks, and narrow visible rows."""
+    flags_started = time.monotonic()
+    visible_rel = relation_by_stage[_OFFICE_VISIBLE_TABLE]
+    vis_aks_rel = relation_by_stage[_OFFICE_VIS_AKS_TABLE]
+    visible_on_raw_rel = relation_by_stage[_OFFICE_VISIBLE_ON_RAW_TABLE]
+    unmapped_rel = relation_by_stage[_OFFICE_UNMAPPED_TABLE]
+
+    flags_sql = fused_staged_flags_sql(ctx.staged_table, vis_aks_rel, premise_column=OFFICE_STAGED_PREMISE_COLUMN)
+    await connection.execute(f"CREATE UNLOGGED TABLE {unmapped_rel} WITH (autovacuum_enabled = false) AS {flags_sql}")
+    await connection.execute(f"ANALYZE {unmapped_rel}")
+    await connection.execute(
+        f"DELETE FROM {vis_aks_rel} AS vca USING {unmapped_rel} AS u "
+        "WHERE u.has_staged_conflict AND vca.npi = u.npi AND vca.address_key = u.address_key"
+    )
+    await connection.execute(f"ANALYZE {vis_aks_rel}")
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {visible_on_raw_rel} WITH (autovacuum_enabled = false) AS
+SELECT v.location_key, v.npi, v.premise_key, v.address_key,
+       v.effective_score, v.source_count, v.staged_distinct_payer_count,
+       vca.is_multi_vis_ak
+  FROM {visible_rel} AS v
+  JOIN {vis_aks_rel} AS vca
+    ON vca.npi = v.npi AND vca.address_key = v.address_key AND vca.premise_key = v.premise_key"""
+    )
+    await connection.execute(f"ANALYZE {visible_on_raw_rel}")
+    await connection.execute(f"DROP TABLE IF EXISTS {visible_rel}")
+    log_substep_elapsed("office_staged_flags", time.monotonic() - flags_started)
 
 
 async def _materialize_office_visible_and_sites(
@@ -536,16 +514,21 @@ async def _materialize_office_visible_and_sites(
     ctx: _CandidatePlanContext,
     relation_by_stage: Mapping[str, str],
 ) -> str | None:
-    """Materialize visible serving rows and multi-address raw sites; return raw_sites relation or None if empty."""
+    """Build visible rows, multi-address raw sites, staged flags, and filtered visible_on_raw."""
+    started = time.monotonic()
     prefix_cte, visible_cte = _visible_serving_cte_sql(
         ctx.staged_table,
         loo_scores_table=ctx.loo_scores_table,
         loo_plan=ctx.loo_plan,
         layout=ctx.layout,
         has_carried_loo=ctx.has_carried_loo,
+        has_staged_confidence=ctx.has_staged_confidence,
     )
     visible_rel = relation_by_stage[_OFFICE_VISIBLE_TABLE]
     raw_sites_rel = relation_by_stage[_OFFICE_RAW_SITES_TABLE]
+    raw_npis_rel = relation_by_stage[_OFFICE_RAW_NPIS_TABLE]
+    vis_aks_rel = relation_by_stage[_OFFICE_VIS_AKS_TABLE]
+
     await connection.execute(
         f"CREATE UNLOGGED TABLE {visible_rel} WITH (autovacuum_enabled = false) AS "
         f"WITH {prefix_cte}{visible_cte} SELECT * FROM visible_serving"
@@ -559,8 +542,28 @@ SELECT npi, premise_key
 HAVING min(address_key::text COLLATE "C") <> max(address_key::text COLLATE "C")"""
     )
     if await connection.fetchval(f"SELECT 1 FROM {raw_sites_rel} LIMIT 1") is None:
+        log_substep_elapsed("office_visible_and_sites", time.monotonic() - started, metrics={"empty": 1})
         return None
     await connection.execute(f"ANALYZE {raw_sites_rel}")
+    await connection.execute(
+        f"CREATE UNLOGGED TABLE {raw_npis_rel} WITH (autovacuum_enabled = false) AS "
+        f"SELECT DISTINCT npi FROM {raw_sites_rel}"
+    )
+    await connection.execute(f"ANALYZE {raw_npis_rel}")
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {vis_aks_rel} WITH (autovacuum_enabled = false) AS
+SELECT v.npi,
+       v.address_key,
+       min(v.premise_key::text COLLATE "C")::uuid AS premise_key,
+       (count(*) > 1) AS is_multi_vis_ak,
+       (min(v.premise_key::text COLLATE "C") <> max(v.premise_key::text COLLATE "C")) AS has_vis_conflict
+  FROM {visible_rel} AS v
+  JOIN {raw_sites_rel} AS rs ON rs.npi = v.npi AND rs.premise_key = v.premise_key
+ GROUP BY v.npi, v.address_key"""
+    )
+    await connection.execute(f"ANALYZE {vis_aks_rel}")
+    log_substep_elapsed("office_visible_and_sites", time.monotonic() - started)
+    await _materialize_staged_flags(connection, ctx, relation_by_stage)
     return raw_sites_rel
 
 
@@ -569,56 +572,79 @@ async def _materialize_office_source_stages(
     ctx: _CandidatePlanContext,
     relation_by_stage: Mapping[str, str],
 ) -> None:
-    """Populate analyzed site_rows, candidate address keys, and global premise conflicts."""
+    """Scan layout.base once (plus PK-indexed custom fallback if non-empty) into site_rows."""
+    started = time.monotonic()
+    raw_npis_rel = relation_by_stage[_OFFICE_RAW_NPIS_TABLE]
     raw_sites_rel = relation_by_stage[_OFFICE_RAW_SITES_TABLE]
+    vis_aks_rel = relation_by_stage[_OFFICE_VIS_AKS_TABLE]
+    visible_on_raw_rel = relation_by_stage[_OFFICE_VISIBLE_ON_RAW_TABLE]
     site_rows_rel = relation_by_stage[_OFFICE_SITE_ROWS_TABLE]
-    cand_aks_rel = relation_by_stage[_OFFICE_CAND_AKS_TABLE]
+    custom_resolved_rel = relation_by_stage[_OFFICE_CUSTOM_RESOLVED_TABLE]
+
+    has_nonempty_custom = (
+        ctx.layout.custom is not None
+        and await connection.fetchval(f"SELECT 1 FROM ONLY {_qualified(ctx.layout.custom)} LIMIT 1") is not None
+    )
+    if has_nonempty_custom:
+        custom_sql = custom_resolved_extract_sql(
+            ctx.layout,
+            ctx.base_cols,
+            ctx.custom_cols,
+            raw_npis_rel=raw_npis_rel,
+            raw_sites_rel=raw_sites_rel,
+            vis_aks_rel=vis_aks_rel,
+            visible_on_raw_rel=visible_on_raw_rel,
+        )
+        # Allow PK index probes on layout.base for the small custom relation.
+        # Restore enable_nestloop only on success; on failure transaction rollback discards the local setting.
+        await connection.execute("SET LOCAL enable_nestloop = on")
+        await connection.execute(
+            f"CREATE UNLOGGED TABLE {custom_resolved_rel} WITH (autovacuum_enabled = false) AS {custom_sql}"
+        )
+        await connection.execute("SET LOCAL enable_nestloop = off")
+
+    base_sql = single_pass_base_extract_sql(
+        ctx.layout,
+        ctx.base_cols,
+        raw_npis_rel=raw_npis_rel,
+        raw_sites_rel=raw_sites_rel,
+        vis_aks_rel=vis_aks_rel,
+        visible_on_raw_rel=visible_on_raw_rel,
+        has_nonempty_custom=has_nonempty_custom,
+    )
+    await connection.execute(f"CREATE UNLOGGED TABLE {site_rows_rel} WITH (autovacuum_enabled = false) AS {base_sql}")
+    if has_nonempty_custom:
+        await connection.execute(f"INSERT INTO {site_rows_rel} SELECT * FROM {custom_resolved_rel}")
+        await connection.execute(f"DROP TABLE IF EXISTS {custom_resolved_rel}")
+    log_substep_elapsed("office_source_extract", time.monotonic() - started)
+
+
+async def _materialize_postcommit_candidates(
+    connection: Any,
+    relation_by_stage: Mapping[str, str],
+) -> tuple[str, str, str] | None:
+    """Derive conflicts, eligible_visible, and multi-address candidate_sites from committed private stages."""
+    started = time.monotonic()
+    site_rows_rel = relation_by_stage[_OFFICE_SITE_ROWS_TABLE]
+    visible_on_raw_rel = relation_by_stage[_OFFICE_VISIBLE_ON_RAW_TABLE]
+    unmapped_rel = relation_by_stage[_OFFICE_UNMAPPED_TABLE]
     conflicts_rel = relation_by_stage[_OFFICE_CONFLICTS_TABLE]
-    source_sql = _effective_address_source_sql(
-        ctx.layout, ctx.base_cols, ctx.custom_cols, candidate_sites_relation=raw_sites_rel
-    )
-    conflict_probe_sql = _effective_conflict_probe_sql(
-        ctx.layout, ctx.base_cols, ctx.custom_cols, candidate_aks_relation=cand_aks_rel
-    )
-    await connection.execute(f"CREATE UNLOGGED TABLE {site_rows_rel} WITH (autovacuum_enabled = false) AS {source_sql}")
-    await connection.execute(f"ANALYZE {site_rows_rel}")
-    await connection.execute(
-        f"CREATE UNLOGGED TABLE {cand_aks_rel} WITH (autovacuum_enabled = false) AS "
-        f"SELECT DISTINCT npi, address_key FROM {site_rows_rel}"
-    )
-    await connection.execute(f"ANALYZE {cand_aks_rel}")
-    await connection.execute(
-        f"""CREATE UNLOGGED TABLE {conflicts_rel} WITH (autovacuum_enabled = false) AS
-SELECT npi, address_key
-  FROM (
-      SELECT g.npi, g.address_key, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key
-        FROM ONLY {ctx.staged_table} AS g
-        JOIN {cand_aks_rel} AS ca ON ca.npi = g.npi AND ca.address_key = g.address_key
-       WHERE g.npi IS NOT NULL AND g.address_key IS NOT NULL
-      UNION ALL
-      {conflict_probe_sql}
-  ) AS ak_premises
- GROUP BY npi, address_key
-HAVING bool_or(premise_key IS NULL)
-    OR min(premise_key::text COLLATE "C") <> max(premise_key::text COLLATE "C")"""
-    )
-    await connection.execute(f"ANALYZE {conflicts_rel}")
-
-
-async def _materialize_eligible_and_candidate_sites(
-    connection: Any, relation_by_stage: Mapping[str, str]
-) -> tuple[str, str]:
-    """Materialize analyzed eligible_visible and multi-address candidate_sites tables for projection."""
     eligible_rel = relation_by_stage[_OFFICE_ELIGIBLE_TABLE]
     cand_sites_rel = relation_by_stage[_OFFICE_CAND_SITES_TABLE]
-    visible_rel = relation_by_stage[_OFFICE_VISIBLE_TABLE]
-    raw_sites_rel = relation_by_stage[_OFFICE_RAW_SITES_TABLE]
-    conflicts_rel = relation_by_stage[_OFFICE_CONFLICTS_TABLE]
+
+    await connection.execute(f"ANALYZE {site_rows_rel}")
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {conflicts_rel} WITH (autovacuum_enabled = false) AS
+SELECT npi, address_key FROM {site_rows_rel} WHERE is_conflict_witness
+UNION
+SELECT npi, address_key FROM {unmapped_rel} WHERE has_staged_conflict"""
+    )
+    await connection.execute(f"ANALYZE {conflicts_rel}")
     await connection.execute(
         f"""CREATE UNLOGGED TABLE {eligible_rel} WITH (autovacuum_enabled = false) AS
-SELECT v.*
-  FROM {visible_rel} AS v
-  JOIN {raw_sites_rel} AS rcs ON rcs.npi = v.npi AND rcs.premise_key = v.premise_key
+SELECT v.location_key, v.npi, v.premise_key, v.address_key,
+       v.effective_score, v.source_count, v.staged_distinct_payer_count
+  FROM {visible_on_raw_rel} AS v
  WHERE NOT EXISTS (
      SELECT 1 FROM {conflicts_rel} AS ck WHERE ck.npi = v.npi AND ck.address_key = v.address_key
  )"""
@@ -631,53 +657,163 @@ SELECT npi, premise_key
  GROUP BY npi, premise_key
 HAVING min(address_key::text COLLATE "C") <> max(address_key::text COLLATE "C")"""
     )
-    await connection.execute(f"ANALYZE {cand_sites_rel}")
-    return eligible_rel, cand_sites_rel
+    has_sites = await connection.fetchval(f"SELECT 1 FROM {cand_sites_rel} LIMIT 1") is not None
+    if has_sites:
+        await connection.execute(f"ANALYZE {cand_sites_rel}")
+    log_substep_elapsed("office_conflicts_and_eligible", time.monotonic() - started)
+    if not has_sites:
+        return None
+    return conflicts_rel, eligible_rel, cand_sites_rel
 
 
-async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlanContext) -> None:
+async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlanContext) -> str | None:
+    """Extract candidate sites in one source pass, release base lock, then stream-plan office_map."""
     from process.network_geo_search_parallel import build_settings_scope
-    from process.network_phase_transactions import commit_phase
+    from process.network_phase_transactions import commit_phase, disable_coordinator_timeouts
 
-    relation_by_stage = {name: _stage_rel(ctx.schema_name, name) for name in _OFFICE_INTERMEDIATE_TABLES}
-    drop_intermediates_sql = "DROP TABLE IF EXISTS " + ", ".join(relation_by_stage.values())
-    no_nestloop = (("enable_nestloop", "off"),)
-    await connection.execute(drop_intermediates_sql)
-    has_candidates = False
-    async with build_settings_scope(connection, extra_settings=no_nestloop):
+    all_stage_names = (*_OFFICE_INTERMEDIATE_TABLES, _OFFICE_UNMAPPED_TABLE)
+    relation_by_stage = {name: _stage_rel(ctx.schema_name, name) for name in all_stage_names}
+    precommit_drop_sql = drop_tables_sql([relation_by_stage[name] for name in _OFFICE_PRECOMMIT_ONLY_TABLES])
+    postcommit_drop_sql = drop_tables_sql([relation_by_stage[name] for name in _OFFICE_POSTCOMMIT_STAGE_TABLES])
+    await connection.execute(drop_tables_sql(list(relation_by_stage.values())))
+
+    has_source_extract = False
+    async with build_settings_scope(connection, extra_settings=_OFFICE_BUILD_SETTINGS):
         if await _materialize_office_visible_and_sites(connection, ctx, relation_by_stage) is not None:
             await _materialize_office_source_stages(connection, ctx, relation_by_stage)
-            eligible_rel, cand_sites_rel = await _materialize_eligible_and_candidate_sites(
-                connection, relation_by_stage
-            )
-            projection_sql = _office_candidates_projection_sql(
-                site_source_relation=relation_by_stage[_OFFICE_SITE_ROWS_TABLE],
-                conflicts_relation=relation_by_stage[_OFFICE_CONFLICTS_TABLE],
-                eligible_relation=eligible_rel,
-                candidate_sites_relation=cand_sites_rel,
-            )
-            await connection.execute(
-                f"CREATE UNLOGGED TABLE {ctx.candidates} WITH (autovacuum_enabled = false) AS WITH {projection_sql}"
-            )
-            has_candidates = True
-        # Drop all intermediate stages before commit_phase so rollback can never strand or resurrect them.
-        await connection.execute(drop_intermediates_sql)
-    # Release AccessShareLock on the pinned address heap before indexing candidates and running Rust planning.
+            has_source_extract = True
+        await connection.execute(precommit_drop_sql)
+    # Release AccessShareLock on the pinned address heap immediately after source extraction.
     await commit_phase(connection)
-    if not has_candidates:
-        return
-    async with build_settings_scope(connection):
-        await connection.execute(f"CREATE INDEX ON {ctx.candidates} (npi, premise_key, address_key, location_key)")
-        await connection.execute(f"ANALYZE {ctx.candidates}")
-    await stream_plan_office_map_from_candidates(
-        connection,
-        schema_name=ctx.schema_name,
-        office_map_table_name=OFFICE_MAP_TABLE,
-        candidates_relation=ctx.candidates,
-        projection_name="network_geo_search",
-        candidate_columns=_CANDIDATE_SELECT_COLUMNS,
+    if not has_source_extract:
+        return None
+    if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
+        await disable_coordinator_timeouts(connection)
+
+    plan_started = time.monotonic()
+    async with build_settings_scope(connection, extra_settings=_OFFICE_BUILD_SETTINGS):
+        resolved = await _materialize_postcommit_candidates(connection, relation_by_stage)
+        if resolved is not None:
+            conflicts_rel, eligible_rel, cand_sites_rel = resolved
+            site_rows_rel = relation_by_stage[_OFFICE_SITE_ROWS_TABLE]
+            binary_sql = streaming_binary_candidates_sql(
+                site_rows_rel=site_rows_rel,
+                cand_sites_rel=cand_sites_rel,
+                conflicts_rel=conflicts_rel,
+                eligible_rel=eligible_rel,
+            )
+            fallback_sql = streaming_fallback_candidates_sql(
+                site_rows_rel=site_rows_rel,
+                cand_sites_rel=cand_sites_rel,
+                conflicts_rel=conflicts_rel,
+                eligible_rel=eligible_rel,
+            )
+            await stream_plan_office_map_from_candidates(
+                connection,
+                schema_name=ctx.schema_name,
+                office_map_table_name=OFFICE_MAP_TABLE,
+                candidates_relation=ctx.candidates,
+                projection_name="network_geo_search",
+                candidate_columns=_CANDIDATE_SELECT_COLUMNS,
+                binary_copy_query=binary_sql,
+                fallback_query=fallback_sql,
+            )
+        await connection.execute(postcommit_drop_sql)
+    log_substep_elapsed("office_stream_plan", time.monotonic() - plan_started)
+    return relation_by_stage[_OFFICE_UNMAPPED_TABLE]
+
+
+async def _swap_and_validate_expanded_map(
+    connection: Any,
+    office_map: str,
+    staged_table: str,
+    expanded_ak_rel: str,
+    expanded_rel: str,
+) -> None:
+    """Build bloat-free expanded office_map, swap it into place, and verify invariants against staged_table."""
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {expanded_rel} WITH (autovacuum_enabled = false) AS
+WITH cluster_keys AS (
+    SELECT e.npi,
+           e.office_key,
+           array_agg(DISTINCT u.lk ORDER BY u.lk) AS all_location_keys
+      FROM {expanded_ak_rel} AS e
+     CROSS JOIN LATERAL unnest(e.ak_location_keys) AS u(lk)
+     GROUP BY e.npi, e.office_key
+)
+SELECT om.npi::bigint AS npi,
+       om.address_key::uuid AS address_key,
+       om.office_key::uuid AS office_key,
+       COALESCE(ck.all_location_keys, om.office_location_keys)::text[] AS office_location_keys
+  FROM {office_map} AS om
+  LEFT JOIN cluster_keys AS ck ON ck.npi = om.npi AND ck.office_key = om.office_key
+ WHERE om.office_location_keys IS NOT NULL
+    OR EXISTS (
+        SELECT 1 FROM {expanded_ak_rel} AS e
+         WHERE e.npi = om.npi AND e.address_key = om.address_key
+    )"""
     )
-    await connection.execute(f"DROP TABLE IF EXISTS {ctx.candidates}")
+    await connection.execute(f"DROP TABLE {office_map}")
+    await connection.execute(f"ALTER TABLE {expanded_rel} RENAME TO {compact_identifier(OFFICE_MAP_TABLE)}")
+    await connection.execute(
+        f"ALTER TABLE {office_map} "
+        "ALTER COLUMN npi SET NOT NULL, ALTER COLUMN address_key SET NOT NULL, ALTER COLUMN office_key SET NOT NULL"
+    )
+    await connection.execute(f"CREATE UNIQUE INDEX ON {office_map} (npi, address_key)")
+    await connection.execute(f"ANALYZE {office_map}")
+    await connection.execute(f"DROP TABLE IF EXISTS {expanded_ak_rel}")
+    await _validate_office_map(connection, office_map, staged_table)
+
+
+async def _finalize_and_validate_office_map(
+    connection: Any,
+    schema_name: str,
+    office_map: str,
+    staged_table: str,
+    *,
+    has_staged_flags: bool,
+) -> None:
+    """Merge unmapped multi-row identities, expand location keys bloat-free, and validate invariants."""
+    started = time.monotonic()
+    unmapped_rel = _stage_rel(schema_name, _OFFICE_UNMAPPED_TABLE)
+    expanded_ak_rel = _stage_rel(schema_name, _OFFICE_EXPANDED_AK_TABLE)
+    expanded_rel = _stage_rel(schema_name, _OFFICE_EXPANDED_TABLE)
+
+    if not has_staged_flags:
+        await connection.execute(f"DROP TABLE IF EXISTS {unmapped_rel}")
+        flags_sql = fused_staged_flags_sql(staged_table, None, premise_column=OFFICE_STAGED_PREMISE_COLUMN)
+        await connection.execute(
+            f"CREATE UNLOGGED TABLE {unmapped_rel} WITH (autovacuum_enabled = false) AS {flags_sql}"
+        )
+
+    await connection.execute(f"CREATE UNIQUE INDEX ON {office_map} (npi, address_key)")
+    await connection.execute(
+        f"""INSERT INTO {office_map} (npi, address_key, office_key, office_location_keys)
+SELECT npi, address_key, address_key, NULL::text[]
+  FROM {unmapped_rel}
+ WHERE has_multi_rows
+ON CONFLICT (npi, address_key) DO NOTHING"""
+    )
+    await connection.execute(f"DROP TABLE IF EXISTS {unmapped_rel}")
+    await connection.execute(f"ANALYZE {office_map}")
+
+    await connection.execute(f"DROP TABLE IF EXISTS {expanded_ak_rel}, {expanded_rel}")
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {expanded_ak_rel} WITH (autovacuum_enabled = false) AS
+SELECT om.npi,
+       om.address_key,
+       om.office_key,
+       array_agg(DISTINCT g.location_key::text ORDER BY g.location_key::text)
+           FILTER (WHERE g.location_key IS NOT NULL) AS ak_location_keys
+  FROM ONLY {staged_table} AS g
+  JOIN {office_map} AS om ON om.npi = g.npi AND om.address_key = g.address_key
+ GROUP BY om.npi, om.address_key, om.office_key, (om.office_location_keys IS NOT NULL)
+HAVING (om.office_location_keys IS NOT NULL)
+    OR count(DISTINCT g.location_key) >= 2"""
+    )
+    await connection.execute(f"ANALYZE {expanded_ak_rel}")
+    await _swap_and_validate_expanded_map(connection, office_map, staged_table, expanded_ak_rel, expanded_rel)
+    log_substep_elapsed("office_expand_and_validate", time.monotonic() - started)
 
 
 async def build_network_geo_office_map(
@@ -705,7 +841,9 @@ async def build_network_geo_office_map(
         if layout.custom is not None
         else frozenset()
     )
+    staged_flags_rel: str | None = None
     if has_staged_premise_key and {"premise_key", "first_line", "second_line"} <= base_cols:
+        staged_cols = await _relation_columns(connection, staged_table, ("confidence_score",))
         plan_ctx = _CandidatePlanContext(
             schema_name,
             staged_table,
@@ -716,16 +854,17 @@ async def build_network_geo_office_map(
             loo_scores_table,
             loo_plan,
             has_carried_loo,
+            has_staged_confidence=("confidence_score" in staged_cols),
         )
-        await _stage_and_plan_office_candidates(connection, plan_ctx)
-    no_nestloop = (("enable_nestloop", "off"),)
-    async with build_settings_scope(connection, extra_settings=no_nestloop):
-        await connection.execute(f"CREATE UNIQUE INDEX ON {office_map} (npi, address_key)")
-        await _populate_unmapped_shared_identities(connection, schema_name, office_map, staged_table)
-        await connection.execute(f"ANALYZE {office_map}")
-        await _expand_office_location_keys(connection, schema_name, office_map, staged_table)
-        await connection.execute(f"ANALYZE {office_map}")
-        await _validate_office_map(connection, office_map, staged_table)
+        staged_flags_rel = await _stage_and_plan_office_candidates(connection, plan_ctx)
+    async with build_settings_scope(connection, extra_settings=_OFFICE_BUILD_SETTINGS):
+        await _finalize_and_validate_office_map(
+            connection,
+            schema_name,
+            office_map,
+            staged_table,
+            has_staged_flags=(staged_flags_rel is not None),
+        )
     return office_map
 
 
@@ -754,7 +893,7 @@ async def has_validated_geo_search_office_columns(connection: Any, schema_name: 
         relation,
         list(OFFICE_KEY_COLUMNS),
     )
-    not_null_by_col = {str(row["attname"]): bool(row["attnotnull"]) for row in rows if "attname" in row}
+    not_null_by_col = {str(entry["attname"]): bool(entry["attnotnull"]) for entry in rows if "attname" in entry}
     if not (set(OFFICE_KEY_COLUMNS) <= set(not_null_by_col) and not_null_by_col.get(SHARES_OFFICE_COLUMN)):
         return False
     if not_null_by_col.get(OFFICE_KEY_COLUMN):
