@@ -563,3 +563,256 @@ async def test_commit_aca_batch_spools_drains_concurrent_tasks_on_failure(monkey
             fake_transaction, work_entries, {}, owner_role="owner", runtime_roles=(), max_writers=2
         )
     assert cancelled_indices == [1]
+
+
+def _direct_provider_only_stage(mappings, *, carried_table=None):
+    office_matches = SimpleNamespace(
+        mappings=mappings,
+        address_source=object(),
+        legacy_stages=(),
+        require_ready=lambda _source, _approved: None,
+    )
+    preservation = SimpleNamespace(provider_only_table=carried_table) if carried_table is not None else None
+    return SimpleNamespace(office_matches=office_matches, native_provider_stages=(), network_preservation=preservation)
+
+
+async def _create_provider_only_arm(connection, table_name, rows):
+    await connection.execute(
+        f"CREATE TEMP TABLE {table_name}("
+        'network_id integer NOT NULL,provider_system text COLLATE "C" NOT NULL,'
+        'provider_id text COLLATE "C" NOT NULL,evidence_id text COLLATE "C" NOT NULL)'
+    )
+    if rows:
+        await connection.copy_records_to_table(table_name, schema_name="pg_temp", records=rows)
+    return SimpleNamespace(relation=lambda kind, name=table_name: f"pg_temp.{name}" if kind == "provider_only" else "")
+
+
+async def _assert_provider_only_parity(connection, actual_relation, arm_relations):
+    union_sql = " UNION ALL ".join(
+        f'SELECT network_id,provider_system COLLATE "C" AS provider_system,'
+        f'provider_id COLLATE "C" AS provider_id,evidence_id COLLATE "C" AS evidence_id FROM {rel}'
+        for rel in arm_relations
+    )
+    await connection.execute(
+        f"CREATE TEMP TABLE po_expected AS SELECT DISTINCT {provider_only.COLUMNS} FROM ({union_sql}) combined"
+    )
+    diff_rows = await connection.fetchval(
+        f"SELECT count(*) FROM ("
+        f"(SELECT {provider_only.COLUMNS} FROM {actual_relation} EXCEPT ALL "
+        f"SELECT {provider_only.COLUMNS} FROM pg_temp.po_expected) "
+        f"UNION ALL "
+        f"(SELECT {provider_only.COLUMNS} FROM pg_temp.po_expected EXCEPT ALL "
+        f"SELECT {provider_only.COLUMNS} FROM {actual_relation})) diff"
+    )
+    assert diff_rows == 0
+    await connection.execute("DROP TABLE pg_temp.po_expected")
+
+
+def _assert_provider_only_logs(caplog, *, inject_duplicate):
+    messages = [log_record.getMessage() for log_record in caplog.records]
+    expected_flag = "distinct_fallback=1" if inject_duplicate else "distinct_fallback=0"
+    if inject_duplicate:
+        assert any("label='provider_only_pk' outcome=duplicate_fallback" in msg for msg in messages)
+    else:
+        assert not any("duplicate_fallback" in msg for msg in messages)
+    assert any("label='provider_only_insert' outcome=ok" in msg and expected_flag in msg for msg in messages)
+    assert any("label='provider_only_pk' outcome=ok" in msg and expected_flag in msg for msg in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inject_duplicate", [False, True])
+async def test_direct_provider_only_union_all_and_pk_fallback_parity(monkeypatch, caplog, inject_duplicate):
+    """Direct typed provider-only projection streams UNION ALL and falls back once to DISTINCT on PK collision."""
+    connection = await asyncpg.connect(_test_dsn())
+    schema_name = "PO_Direct_" + uuid4().hex
+    relation = f'"{schema_name}".network_provider_only_evidence'
+    evidence_ids = [hashlib.sha256(tag).hexdigest() for tag in (b"d1", b"d2", b"d3", b"d4")]
+    arm_a_rows = [(10, "npi", "1234567893", evidence_ids[0]), (20, "npi", "1999999984", evidence_ids[1])]
+    arm_b_rows = [(10, "npi", "1234567893", evidence_ids[0] if inject_duplicate else evidence_ids[2])]
+    carried_rows = [(30, "provider_directory", "org-1", evidence_ids[3])]
+    create_events = []
+    real_create = provider_only.create_provider_only_projection
+
+    async def tracked_create(conn, copy_target, **options):
+        if create_events:
+            assert await conn.fetchval("SELECT to_regclass($1)", relation) is None
+        create_events.append(options["defer_primary_key"])
+        return await real_create(conn, copy_target, **options)
+
+    monkeypatch.setattr(provider_only, "_candidate", AsyncMock(return_value=None))
+    monkeypatch.setattr(provider_only, "create_provider_only_projection", tracked_create)
+    monkeypatch.setattr("process.registry_typed_source_stage.is_typed_source_stage", lambda _stage: True)
+    try:
+        await connection.execute(f'CREATE SCHEMA "{schema_name}"')
+        async with connection.transaction():
+            original_work_mem = await connection.fetchval("SHOW work_mem")
+            arm_a = await _create_provider_only_arm(connection, "po_arm_a", arm_a_rows)
+            arm_b = await _create_provider_only_arm(connection, "po_arm_b", arm_b_rows)
+            await _create_provider_only_arm(connection, "po_carried", carried_rows)
+            projection_stage = _direct_provider_only_stage((arm_a, arm_b), carried_table="pg_temp.po_carried")
+            copy_target = SimpleNamespace(schema_name=schema_name)
+            with caplog.at_level("INFO", logger="process.registry_network_import_progress"):
+                await provider_only.prepare_provider_only_projection(
+                    connection, copy_target, (), projection_stage, object()
+                )
+            await _assert_provider_only_parity(
+                connection, relation, ("pg_temp.po_arm_a", "pg_temp.po_arm_b", "pg_temp.po_carried")
+            )
+            ctids = await connection.fetchval(f"SELECT array_agg(ctid::text ORDER BY ctid) FROM {relation}")
+            assert ctids == ([f"(0,{idx})" for idx in range(1, 4 if inject_duplicate else 5)])
+            assert create_events == ([True, True] if inject_duplicate else [True])
+            assert await connection.fetchval("SHOW work_mem") == original_work_mem
+            _assert_provider_only_logs(caplog, inject_duplicate=inject_duplicate)
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_direct_provider_only_native_batch_collision_and_unselected_exclusion(monkeypatch):
+    """Native batch fallback rebinds $1 cleanly and excludes unselected slots."""
+    connection = await asyncpg.connect(_test_dsn())
+    schema_name = "po_nat_" + uuid4().hex
+    relation = f'"{schema_name}".network_provider_only_evidence'
+    selected_sha, unselected_sha = bytes([1]) * 32, bytes([2]) * 32
+    shared_evidence, extra_evidence = hashlib.sha256(b"nat1").hexdigest(), hashlib.sha256(b"nat2").hexdigest()
+    monkeypatch.setattr(provider_only, "_candidate", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        provider_only,
+        "_native_provider_only_arms",
+        AsyncMock(
+            return_value=(
+                [
+                    f"SELECT {provider_only._DISTINCT_COLUMNS_C} FROM pg_temp.po_native_batch "
+                    "JOIN pg_temp.po_native_keys USING(source_slot) WHERE recipe_sha256=ANY($1::bytea[])"
+                ],
+                [selected_sha],
+            )
+        ),
+    )
+    try:
+        await connection.execute(f'CREATE SCHEMA "{schema_name}"')
+        async with connection.transaction():
+            arm_a = await _create_provider_only_arm(
+                connection, "po_typed_nat", [(10, "npi", "1234567893", shared_evidence)]
+            )
+            await connection.execute(
+                "CREATE TEMP TABLE po_native_batch("
+                "source_slot integer NOT NULL,"
+                'network_id integer NOT NULL,provider_system text COLLATE "C" NOT NULL,'
+                'provider_id text COLLATE "C" NOT NULL,evidence_id text COLLATE "C" NOT NULL);'
+                "CREATE TEMP TABLE po_native_keys(source_slot integer NOT NULL, recipe_sha256 bytea NOT NULL);"
+            )
+            await connection.copy_records_to_table(
+                "po_native_keys", schema_name="pg_temp", records=[(0, selected_sha), (1, unselected_sha)]
+            )
+            await connection.copy_records_to_table(
+                "po_native_batch",
+                schema_name="pg_temp",
+                records=[
+                    (0, 10, "npi", "1234567893", shared_evidence),
+                    (1, 99, "npi", "1999999984", extra_evidence),
+                ],
+            )
+            copy_target = SimpleNamespace(schema_name=schema_name)
+            await provider_only._prepare_direct_typed_provider_only(
+                connection, copy_target, (), _direct_provider_only_stage((arm_a,)), object(), None
+            )
+            projected_rows = await connection.fetch(f"SELECT {provider_only.COLUMNS} FROM {relation}")
+            assert [tuple(projected_row) for projected_row in projected_rows] == [
+                (10, "npi", "1234567893", shared_evidence)
+            ]
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+class _AlterFailConnection:
+    def __init__(self, wrapped, fault):
+        self._wrapped = wrapped
+        self._fault = fault
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+    async def execute(self, query, *args, **kwargs):
+        if query.startswith("ALTER TABLE "):
+            raise self._fault
+        return await self._wrapped.execute(query, *args, **kwargs)
+
+
+async def _assert_invalid_hex_rejected(connection, relation, invalid_values):
+    for bad_evidence in invalid_values:
+        with pytest.raises(asyncpg.CheckViolationError):
+            async with connection.transaction():
+                await connection.execute(f"INSERT INTO {relation} VALUES (10, 'npi', '1234567893', $1)", bad_evidence)
+
+
+@pytest.mark.asyncio
+async def test_direct_provider_only_empty_arms_and_invalid_hex(monkeypatch):
+    """Empty arms yield an indexed empty heap and invalid hex raises SQLSTATE 23514."""
+    connection = await asyncpg.connect(_test_dsn())
+    schema_name = "po_err_" + uuid4().hex
+    relation = f'"{schema_name}".network_provider_only_evidence'
+    monkeypatch.setattr(provider_only, "_candidate", AsyncMock(return_value=None))
+    invalid_values = (
+        "not-a-sha256",
+        "0" * 63 + "A",
+        "0" * 62 + "  ",
+        "0" * 62 + "\t\n",
+        "0" * 63 + "\n",
+        "0" * 62 + "é",
+        "0" * 63,
+        "0" * 65,
+    )
+    try:
+        await connection.execute(f'CREATE SCHEMA "{schema_name}"')
+        copy_target = SimpleNamespace(schema_name=schema_name)
+        async with connection.transaction():
+            await provider_only._prepare_direct_typed_provider_only(
+                connection, copy_target, (), _direct_provider_only_stage(()), object(), None
+            )
+            assert await connection.fetchval(f"SELECT count(*) FROM {relation}") == 0
+            await _assert_invalid_hex_rejected(connection, relation, invalid_values)
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field_key", "field_value"), [("s", "other_schema"), ("t", "other_table"), ("n", "other_pkey")]
+)
+async def test_direct_provider_only_non_matching_pk_errors_propagate(monkeypatch, field_key, field_value):
+    """Non-matching unique violations during PK creation roll back the savepoint and propagate without retry."""
+    connection = await asyncpg.connect(_test_dsn())
+    schema_name = "po_pkerr_" + uuid4().hex
+    relation = f'"{schema_name}".network_provider_only_evidence'
+    monkeypatch.setattr(provider_only, "_candidate", AsyncMock(return_value=None))
+    fault = asyncpg.PostgresError.new(
+        {
+            "C": "23505",
+            "s": schema_name,
+            "t": provider_only.TABLE_NAME,
+            "n": f"{provider_only.TABLE_NAME}_pkey",
+            "M": "synthetic",
+        }
+        | {field_key: field_value}
+    )
+    try:
+        await connection.execute(f'CREATE SCHEMA "{schema_name}"')
+        copy_target = SimpleNamespace(schema_name=schema_name)
+        async with connection.transaction():
+            arm = await _create_provider_only_arm(
+                connection, f"po_m_{field_key}", [(10, "npi", "1234567893", hashlib.sha256(b"x").hexdigest())]
+            )
+            wrapped_connection = _AlterFailConnection(connection, fault)
+            with pytest.raises(asyncpg.UniqueViolationError) as exc_info:
+                await provider_only._prepare_direct_typed_provider_only(
+                    wrapped_connection, copy_target, (), _direct_provider_only_stage((arm,)), object(), None
+                )
+            assert exc_info.value is fault
+            assert await connection.fetchval("SELECT to_regclass($1)", relation) is None
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
