@@ -60,6 +60,7 @@ pub(crate) struct SpecSetInterner {
     offsets: Vec<usize>,
     hash_heads: Vec<u32>,
     next_in_chain: Vec<u32>,
+    lookup_dropped: bool,
 }
 
 impl Default for SpecSetInterner {
@@ -76,6 +77,7 @@ impl SpecSetInterner {
             offsets: vec![0, 0],
             hash_heads: vec![EMPTY_SLOT; 1024],
             next_in_chain: vec![EMPTY_SLOT],
+            lookup_dropped: false,
         }
     }
 
@@ -119,6 +121,9 @@ impl SpecSetInterner {
     }
 
     pub(crate) fn intern_sorted_unique(&mut self, specs: &[u16]) -> Result<u32, &'static str> {
+        if self.lookup_dropped {
+            return Err("specialty set lookup index already dropped");
+        }
         if specs.is_empty() {
             return Ok(EMPTY_SPEC_SET);
         }
@@ -153,12 +158,15 @@ impl SpecSetInterner {
     pub(crate) fn drop_lookup_index(&mut self) {
         self.hash_heads = Vec::new();
         self.next_in_chain = Vec::new();
+        self.lookup_dropped = true;
     }
 }
 
 #[derive(Default)]
 pub(crate) struct TaxMap {
     by_int_code: FastHashMap<i32, Vec<u16>>,
+    by_code_key: FastHashMap<Box<[u8]>, u32>,
+    code_specs: Vec<Vec<u16>>,
 }
 
 impl TaxMap {
@@ -169,13 +177,54 @@ impl TaxMap {
         entry.dedup();
     }
 
+    pub(crate) fn insert_code_key(
+        &mut self,
+        code_key: &[u8],
+        dense_specs: &[u16],
+    ) -> Result<u32, &'static str> {
+        if self.by_code_key.contains_key(code_key) {
+            return Err("duplicate code_key in tax_map COPY stream");
+        }
+        let next = self.code_specs.len();
+        if next >= (1usize << 31) - 1 {
+            return Err("taxonomy code_key capacity exceeded");
+        }
+        let mut sorted = dense_specs.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let idx = next as u32;
+        self.code_specs.push(sorted);
+        self.by_code_key.insert(code_key.into(), idx);
+        Ok(idx)
+    }
+
     #[inline]
     pub(crate) fn get(&self, int_code: i32) -> Option<&[u16]> {
         self.by_int_code.get(&int_code).map(Vec::as_slice)
     }
 
-    pub(crate) fn clear(&mut self) {
+    #[inline]
+    pub(crate) fn lookup_code_idx(&self, code_key: &[u8]) -> Option<u32> {
+        self.by_code_key.get(code_key).copied()
+    }
+
+    #[inline]
+    pub(crate) fn code_specs(&self, idx: u32) -> &[u16] {
+        &self.code_specs[idx as usize]
+    }
+
+    pub(crate) fn clear_int_codes(&mut self) {
         self.by_int_code = FastHashMap::default();
+    }
+
+    pub(crate) fn clear_code_keys(&mut self) {
+        self.by_code_key = FastHashMap::default();
+        self.code_specs = Vec::new();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.clear_int_codes();
+        self.clear_code_keys();
     }
 }
 
@@ -185,6 +234,7 @@ pub(crate) struct NpiDict {
     entity_types: Vec<u8>,
     npi_spec_sets: Vec<u32>,
     primary_spec_sets: Vec<u32>,
+    lookup_dropped: bool,
 }
 
 impl NpiDict {
@@ -195,6 +245,9 @@ impl NpiDict {
         npi_spec_set: u32,
         primary_spec_set: u32,
     ) -> Result<u32, &'static str> {
+        if self.lookup_dropped {
+            return Err("NPI lookup index already dropped");
+        }
         if let Some(&idx) = self.by_npi.get(&npi) {
             let slot = idx as usize;
             self.entity_types[slot] = self.entity_types[slot].max(entity_type);
@@ -218,7 +271,46 @@ impl NpiDict {
         Ok(idx)
     }
 
+    pub(crate) fn update_known_entity(
+        &mut self,
+        npi: i64,
+        entity_type: u8,
+    ) -> Result<bool, &'static str> {
+        if self.lookup_dropped {
+            return Err("NPI lookup index already dropped");
+        }
+        let Some(&idx) = self.by_npi.get(&npi) else {
+            return Ok(false);
+        };
+        let slot = idx as usize;
+        self.entity_types[slot] = self.entity_types[slot].max(entity_type);
+        Ok(true)
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&self, npi: i64) -> Result<Option<u32>, &'static str> {
+        if self.lookup_dropped {
+            return Err("NPI lookup index already dropped");
+        }
+        Ok(self.by_npi.get(&npi).copied())
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entity_types.len()
+    }
+
+    #[inline]
+    pub(crate) fn set_spec_sets(&mut self, idx: u32, npi_spec_set: u32, primary_spec_set: u32) {
+        let slot = idx as usize;
+        self.npi_spec_sets[slot] = npi_spec_set;
+        self.primary_spec_sets[slot] = primary_spec_set;
+    }
+
     pub(crate) fn get_or_insert_unknown(&mut self, npi: i64) -> Result<u32, &'static str> {
+        if self.lookup_dropped {
+            return Err("NPI lookup index already dropped");
+        }
         if let Some(&idx) = self.by_npi.get(&npi) {
             return Ok(idx);
         }
@@ -242,6 +334,7 @@ impl NpiDict {
 
     pub(crate) fn drop_lookup_index(&mut self) {
         self.by_npi = FastHashMap::default();
+        self.lookup_dropped = true;
     }
 }
 
@@ -307,6 +400,7 @@ pub(crate) struct OfficeDict {
     hash_heads: Vec<u32>,
     next_in_chain: Vec<u32>,
     offices: Vec<OfficeAttrs>,
+    key_index_dropped: bool,
 }
 
 impl Default for OfficeDict {
@@ -323,6 +417,7 @@ impl OfficeDict {
             hash_heads: vec![EMPTY_SLOT; 4096],
             next_in_chain: Vec::new(),
             offices: Vec::new(),
+            key_index_dropped: false,
         }
     }
 
@@ -348,6 +443,9 @@ impl OfficeDict {
         location_key: &[u8],
         attrs: OfficeAttrs,
     ) -> Result<u32, &'static str> {
+        if self.key_index_dropped {
+            return Err("office key index already dropped");
+        }
         let hash = xxh3_64(location_key);
         let mask = self.hash_heads.len() - 1;
         let mut cursor = self.hash_heads[(hash as usize) & mask];
@@ -378,7 +476,7 @@ impl OfficeDict {
 
     #[inline]
     pub(crate) fn lookup(&self, location_key: &[u8]) -> Option<u32> {
-        if self.offices.is_empty() {
+        if self.offices.is_empty() || self.hash_heads.is_empty() {
             return None;
         }
         let hash = xxh3_64(location_key);
@@ -399,11 +497,17 @@ impl OfficeDict {
         self.offices[idx as usize]
     }
 
+    #[inline]
+    pub(crate) fn is_key_index_dropped(&self) -> bool {
+        self.key_index_dropped
+    }
+
     pub(crate) fn drop_key_index(&mut self) {
         self.key_arena = Vec::new();
         self.key_offsets = Vec::new();
         self.hash_heads = Vec::new();
         self.next_in_chain = Vec::new();
+        self.key_index_dropped = true;
     }
 }
 
@@ -514,4 +618,60 @@ pub(crate) fn parse_five_digit_code(bytes: &[u8]) -> Result<u32, &'static str> {
         parsed = parsed * 10 + u32::from(digit - b'0');
     }
     Ok(parsed)
+}
+
+/// Strip leading and trailing ASCII space (0x20) bytes, matching PostgreSQL 1-arg btrim().
+#[inline]
+pub(crate) fn pg_btrim_spaces(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes[start] == b' ' {
+        start += 1;
+    }
+    while end > start && bytes[end - 1] == b' ' {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+/// Parse an exact 5-ASCII-digit code, returning NO_FIVE_DIGIT for non-matching raw inputs.
+#[inline]
+pub(crate) fn parse_five_digit_opt(bytes: &[u8]) -> u32 {
+    if bytes.len() != 5 || !bytes.iter().all(u8::is_ascii_digit) {
+        return NO_FIVE_DIGIT;
+    }
+    let mut parsed = 0u32;
+    for &digit in bytes {
+        parsed = parsed * 10 + u32::from(digit - b'0');
+    }
+    parsed
+}
+
+/// Match COALESCE(NULLIF(btrim(zip5), ''), left(COALESCE(btrim(postal_code), ''), 5)) ~ '^[0-9]{5}$'.
+#[inline]
+pub(crate) fn parse_office_zip5(zip5_opt: Option<&[u8]>, postal_opt: Option<&[u8]>) -> u32 {
+    let trimmed_zip = zip5_opt.map(pg_btrim_spaces).filter(|s| !s.is_empty());
+    if let Some(zip_bytes) = trimmed_zip {
+        return parse_five_digit_opt(zip_bytes);
+    }
+    let Some(postal_bytes) = postal_opt.map(pg_btrim_spaces) else {
+        return NO_FIVE_DIGIT;
+    };
+    if postal_bytes.len() < 5 {
+        return NO_FIVE_DIGIT;
+    }
+    parse_five_digit_opt(&postal_bytes[..5])
+}
+
+/// Parse 1..=18 ASCII digits into i64, matching provider_id ~ '^[0-9]{1,18}$' and provider_id::bigint.
+#[inline]
+pub(crate) fn parse_po_npi_ascii(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || bytes.len() > 18 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut parsed = 0i64;
+    for &digit in bytes {
+        parsed = parsed * 10 + i64::from(digit - b'0');
+    }
+    Some(parsed)
 }
