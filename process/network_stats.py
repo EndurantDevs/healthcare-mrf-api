@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import io
 import json
@@ -15,7 +16,15 @@ from process.network_compact_layout import CompactNetworkLayout, compact_identif
 from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
 from process.network_geo_search import TABLE as GEO_SEARCH_TABLE
 from process.network_membership_copy import MembershipCopyTarget
-from process.network_phase_transactions import fetch_parallel_val
+from process.network_phase_transactions import (
+    commit_phase_delta,
+    disable_coordinator_timeouts,
+    fetch_parallel_val,
+    has_transaction_timeout_guc,
+    phase_address_heap,
+    phase_commit_tracker,
+    register_phase_rollback_cleanup,
+)
 from process.network_provider_only_projection import TABLE_NAME as PROVIDER_ONLY_TABLE
 from process.network_stats_contract import (
     CONTRACT,
@@ -65,6 +74,12 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 _BATCH_EDGE_BUDGET = 2_500_000
 _NATIVE_BATCH_EDGE_BUDGET = 25_000_000
 _SCOPE_FIELDS = ("dataset_id", "schema_id", "producer_id", "candidate_id", "schema_name")
+_OVERLAP_STATS_BUILD_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("work_mem", "256MB"),
+    ("maintenance_work_mem", "1GB"),
+    ("max_parallel_workers_per_gather", "3"),
+    ("max_parallel_maintenance_workers", "2"),
+)
 
 
 def _qualified(schema_name: str, table_name: str) -> str:
@@ -278,7 +293,8 @@ async def _office_county_projection(connection, schema_name: str, layout: Compac
     geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
     if await _has_column(connection, geo_table, "county_fips"):
         return _valid_county("g.county_fips"), ""
-    base = _qualified(layout.base.schema_name, layout.base.table_name)
+    pinned_base = await phase_address_heap(connection, layout.base)
+    base = _qualified(pinned_base.schema_name, pinned_base.table_name)
     custom = _qualified(layout.custom.schema_name, layout.custom.table_name) if layout.custom is not None else None
     if await _has_column(connection, base, "county_fips"):
         base_join = f"LEFT JOIN ONLY {base} ba ON ba.location_key = g.location_key"
@@ -447,12 +463,15 @@ async def _aggregate_native_stats(
     aggregator_cls,
     *,
     has_provider_only: bool,
+    check_abort=None,
 ) -> None:
     """Stream reference and edge tables through the Rust parallel stats aggregator in bounded batches."""
     network_edge_pairs = await _load_network_edge_counts(connection, schema_name, has_provider_only=has_provider_only)
     batches = _network_batches(network_edge_pairs, edge_budget=_NATIVE_BATCH_EDGE_BUDGET)
     if not batches:
         return
+    if check_abort is not None:
+        check_abort()
     aggregator = aggregator_cls([artifact.candidate_id for artifact in layout.artifacts])
     ref_started = time.monotonic()
     await _stream_native_reference_inputs(connection, schema_name, layout, aggregator)
@@ -470,6 +489,7 @@ async def _aggregate_native_stats(
             batches,
             has_provider_only=has_provider_only,
             single_batch=True,
+            check_abort=check_abort,
         )
         return
     if has_provider_only:
@@ -484,6 +504,7 @@ async def _aggregate_native_stats(
         batches,
         has_provider_only=has_provider_only,
         single_batch=False,
+        check_abort=check_abort,
     )
 
 
@@ -496,11 +517,14 @@ async def _run_native_stats_batches(
     *,
     has_provider_only: bool,
     single_batch: bool,
+    check_abort=None,
 ) -> None:
     stream_s = 0.0
     agg_s = 0.0
     copy_s = 0.0
     for net_range in batches:
+        if check_abort is not None:
+            check_abort()
         effective_range = None if single_batch else net_range
         step_started = time.monotonic()
         await _stream_native_batch_inputs(
@@ -628,13 +652,15 @@ def _batch_edge_arms_sql(ref_table: str, layout: CompactNetworkLayout) -> str:
 
 
 async def _aggregate_all_network_batches(
-    connection, schema_name: str, layout: CompactNetworkLayout, *, has_provider_only: bool
+    connection, schema_name: str, layout: CompactNetworkLayout, *, has_provider_only: bool, check_abort=None
 ) -> None:
     """Aggregate all candidate networks in bounded edge-count batches."""
     network_edge_pairs = await _load_network_edge_counts(connection, schema_name, has_provider_only=has_provider_only)
     batches = _network_batches(network_edge_pairs)
     if not batches:
         return
+    if check_abort is not None:
+        check_abort()
     await _create_batch_scratch_tables(connection, schema_name)
     ref_table = _qualified(schema_name, "network_slice_ref")
     po_stage = _qualified(schema_name, PO_NPI_STAGE)
@@ -671,6 +697,8 @@ async def _aggregate_all_network_batches(
     }
     artifact_uuids = tuple(UUID(artifact.candidate_id) for artifact in layout.artifacts)
     for min_net_id, max_net_id in batches:
+        if check_abort is not None:
+            check_abort()
         await _populate_network_batch(
             connection,
             schema_name,
@@ -741,8 +769,70 @@ async def _index_and_verify(connection, schema_name: str) -> dict[str, int]:
     return counts_by_name
 
 
-async def _build_stats_tables(connection, schema_name: str, layout: CompactNetworkLayout, native_aggregator_cls):
-    from process.network_phase_transactions import build_settings_scope, commit_phase
+async def _cleanup_stats_stage_tables(connection, schema_name: str) -> None:
+    """Drop committed unlogged stats stage tables after an interrupted phased build."""
+    if connection is None:
+        return
+    if hasattr(connection, "is_closed") and connection.is_closed():
+        return
+    if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
+        return
+    relations = ", ".join(_qualified(schema_name, stage_name) for stage_name in STAGE_TABLES)
+    with contextlib.suppress(Exception):
+        async with connection.transaction():
+            await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(f"DROP TABLE IF EXISTS {relations}")
+
+
+async def _populate_staged_or_sql_stats(
+    connection, schema_name: str, layout: CompactNetworkLayout, native_aggregator_cls, *, check_abort=None
+) -> None:
+    """Populate candidate stats tables via staged native or pure SQL aggregation."""
+    await _populate_specialty_dimension(connection, schema_name, layout)
+    if check_abort is not None:
+        check_abort()
+    has_provider_only = await _has_prepared_provider_only_stage(
+        connection, schema_name, layout, is_native_mode=native_aggregator_cls is not None
+    )
+    # Release any shared reference table locks before heavy aggregation and index builds.
+    if await commit_phase_delta(connection):
+        await disable_coordinator_timeouts(connection)
+    if check_abort is not None:
+        check_abort()
+    if native_aggregator_cls is not None:
+        await _aggregate_native_stats(
+            connection,
+            schema_name,
+            layout,
+            native_aggregator_cls,
+            has_provider_only=has_provider_only,
+            check_abort=check_abort,
+        )
+    else:
+        await _aggregate_all_network_batches(
+            connection, schema_name, layout, has_provider_only=has_provider_only, check_abort=check_abort
+        )
+
+
+def _overlap_stats_build_settings(connection) -> tuple[tuple[str, str], ...]:
+    settings = list(_OVERLAP_STATS_BUILD_SETTINGS)
+    settings.append(("idle_in_transaction_session_timeout", "0"))
+    if has_transaction_timeout_guc(connection):
+        settings.append(("transaction_timeout", "0"))
+    return tuple(settings)
+
+
+async def _populate_stats_tables(
+    connection,
+    schema_name: str,
+    layout: CompactNetworkLayout,
+    native_aggregator_cls,
+    *,
+    is_overlapped: bool = False,
+    check_abort=None,
+) -> None:
+    """Create and populate candidate stats tables, dropping temporary stage tables before returning."""
+    from process.network_phase_transactions import build_settings_scope
     from process.network_stats_native import (
         DirectStatsHooks,
         has_direct_native_methods,
@@ -750,7 +840,16 @@ async def _build_stats_tables(connection, schema_name: str, layout: CompactNetwo
         run_direct_native_stats,
     )
 
-    async with build_settings_scope(connection):
+    has_committed_since_start = phase_commit_tracker(connection)
+    if has_committed_since_start is not None:
+
+        async def _drop_stage_after_rollback() -> None:
+            if has_committed_since_start():
+                await _cleanup_stats_stage_tables(connection, schema_name)
+
+        register_phase_rollback_cleanup(connection, _drop_stage_after_rollback)
+    extra_settings = _overlap_stats_build_settings(connection) if is_overlapped else ()
+    async with build_settings_scope(connection, extra_settings=extra_settings):
         # Partial stats and stage tables from an interrupted phased build are rebuilt from scratch.
         await connection.execute(
             "DROP TABLE IF EXISTS "
@@ -766,6 +865,7 @@ async def _build_stats_tables(connection, schema_name: str, layout: CompactNetwo
                 has_column=_has_column,
                 network_batches=_network_batches,
                 copy_outputs=_copy_native_stats_outputs,
+                check_abort=check_abort,
             )
             await run_direct_native_stats(
                 connection,
@@ -775,27 +875,33 @@ async def _build_stats_tables(connection, schema_name: str, layout: CompactNetwo
                 edge_budget=_NATIVE_BATCH_EDGE_BUDGET,
                 hooks=direct_hooks,
             )
-            await _drop_stage_tables(connection, schema_name)
-            return await _index_and_verify(connection, schema_name)
-        await _populate_specialty_dimension(connection, schema_name, layout)
-        has_provider_only = await _has_prepared_provider_only_stage(
-            connection, schema_name, layout, is_native_mode=native_aggregator_cls is not None
-        )
-        # Release any shared reference table locks before heavy aggregation and index builds.
-        await commit_phase(connection)
-        if native_aggregator_cls is not None:
-            await _aggregate_native_stats(
-                connection, schema_name, layout, native_aggregator_cls, has_provider_only=has_provider_only
-            )
         else:
-            await _aggregate_all_network_batches(connection, schema_name, layout, has_provider_only=has_provider_only)
+            await _populate_staged_or_sql_stats(
+                connection, schema_name, layout, native_aggregator_cls, check_abort=check_abort
+            )
         await _drop_stage_tables(connection, schema_name)
-        return await _index_and_verify(connection, schema_name)
 
 
-async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, layout: CompactNetworkLayout) -> dict:
-    """Build precomputed per-network statistics inside the caller's open candidate transaction."""
-    from process.network_phase_transactions import phase_savepoint
+def _selected_native_aggregator_cls(connection, layout: CompactNetworkLayout):
+    native_aggregator_cls = _select_native_stats_aggregator(connection)
+    if (
+        native_aggregator_cls is not None
+        and layout.slice_contract_version == 2
+        and not hasattr(native_aggregator_cls, "feed_office_dict_copy_bytes")
+    ):
+        return None
+    return native_aggregator_cls
+
+
+async def populate_network_stats_tables(
+    connection,
+    copy_target: MembershipCopyTarget,
+    layout: CompactNetworkLayout,
+    *,
+    is_overlapped: bool = False,
+    check_abort=None,
+) -> None:
+    """Populate candidate network statistics tables without building serving indexes yet."""
     from process.registry_network_import_progress import network_publication_step
 
     require_stats_condition(
@@ -809,16 +915,41 @@ async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, l
         await connection.fetchval("SELECT to_regclass($1::text) IS NOT NULL", _qualified(schema_name, GEO_SEARCH_TABLE))
     )
     require_stats_condition(has_geo, "network_geo_search is required before preparing network_stats")
-    await network_publication_step("Building network statistics")
-    native_aggregator_cls = _select_native_stats_aggregator(connection)
-    if (
-        native_aggregator_cls is not None
-        and layout.slice_contract_version == 2
-        and not hasattr(native_aggregator_cls, "feed_office_dict_copy_bytes")
-    ):
-        native_aggregator_cls = None
+    if not is_overlapped:
+        await network_publication_step("Building network statistics")
+    started = time.monotonic()
+    native_aggregator_cls = _selected_native_aggregator_cls(connection, layout)
+    await _populate_stats_tables(
+        connection,
+        schema_name,
+        layout,
+        native_aggregator_cls,
+        is_overlapped=is_overlapped,
+        check_abort=check_abort,
+    )
+    if is_overlapped:
+        log_substep_elapsed("network_stats_populate_overlapped", time.monotonic() - started)
+
+
+async def finalize_network_stats(
+    connection, copy_target: MembershipCopyTarget, layout: CompactNetworkLayout, *, is_overlapped: bool = False
+) -> dict:
+    """Build serving indexes, verify invariants, and seal the candidate network_stats receipt."""
+    from process.network_phase_transactions import build_settings_scope, phase_savepoint
+    from process.registry_network_import_progress import network_publication_step
+
+    require_stats_condition(
+        type(copy_target) is MembershipCopyTarget
+        and type(layout) is CompactNetworkLayout
+        and connection.is_in_transaction()
+        and layout.ref_map.schema_name == copy_target.schema_name
+    )
+    if is_overlapped:
+        await network_publication_step("Building network statistics")
+    schema_name = copy_target.schema_name
     async with phase_savepoint(connection):
-        counts_by_name = await _build_stats_tables(connection, schema_name, layout, native_aggregator_cls)
+        async with build_settings_scope(connection):
+            counts_by_name = await _index_and_verify(connection, schema_name)
         index_entries = await fetch_network_stats_index_records(connection, schema_name)
         descriptor_by_field = {
             "contract": CONTRACT,
@@ -833,3 +964,18 @@ async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, l
         descriptor_by_field["sha256"] = stats_digest(descriptor_by_field)
         require_network_stats_index_records(index_entries, descriptor_by_field, require_state_gin=True)
         return descriptor_by_field
+
+
+async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, layout: CompactNetworkLayout) -> dict:
+    """Build precomputed per-network statistics inside the caller's open candidate transaction."""
+    from process.network_phase_transactions import phase_savepoint
+
+    require_stats_condition(
+        type(copy_target) is MembershipCopyTarget
+        and type(layout) is CompactNetworkLayout
+        and connection.is_in_transaction()
+        and layout.ref_map.schema_name == copy_target.schema_name
+    )
+    async with phase_savepoint(connection):
+        await populate_network_stats_tables(connection, copy_target, layout)
+        return await finalize_network_stats(connection, copy_target, layout)
