@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any
+from urllib.parse import parse_qsl
 
 import meteorjson as orjson
 from sanic import Blueprint, response
@@ -61,7 +62,7 @@ _FACILITY_QUERY_FIELDS = frozenset(
     {"q", "published", "cursor", "limit", "include_metadata", "include_quality", "min_address_sources"}
 )
 _FACILITY_QUALITY_QUERY_FIELDS = frozenset({"domain", "condition", "measure_id", "performance_tier"})
-_PAYER_PLAN_QUERY_FIELDS = frozenset({"version_id", "cursor", "limit"})
+_PAYER_PLAN_QUERY_FIELDS = frozenset({"version_id", "cursor", "limit", "payer_name", "plan_name"})
 _ANALYTICS_PROCEDURE_QUERY_FIELDS = frozenset({"code_type", "code", "state"})
 _ANALYTICS_REFRESH_BODY_FIELDS = frozenset({"max_fact_blocks_per_version", "extra_top_claims_codes"})
 _MAX_REFRESH_FACT_BLOCKS = 1024
@@ -91,7 +92,17 @@ def _get_session(request: Any) -> Any:
 def _query_values(
     request: Any,
     allowed_fields: frozenset[str] = _QUERY_FIELDS,
+    *,
+    reject_blank: bool = False,
 ) -> dict[str, str]:
+    raw_query = getattr(request, "query_string", None)
+    if reject_blank and isinstance(raw_query, str) and raw_query:
+        try:
+            raw_pairs = parse_qsl(raw_query, keep_blank_values=True, errors="strict")
+        except UnicodeDecodeError:
+            raise HospitalPriceInvalidRequestError("hospital price query is invalid") from None
+        if any(field_name not in allowed_fields or not field_value for field_name, field_value in raw_pairs):
+            raise HospitalPriceInvalidRequestError("hospital price query is invalid")
     args = getattr(request, "args", None)
     if args is None:
         return {}
@@ -288,7 +299,9 @@ async def get_hospital_payer_plans(request: Any, hospital_id: str):
     """Discover observed exact payer/plan pairs in one published version."""
 
     try:
-        query = validate_hospital_payer_plan_query(hospital_id, **_query_values(request, _PAYER_PLAN_QUERY_FIELDS))
+        query = validate_hospital_payer_plan_query(
+            hospital_id, **_query_values(request, _PAYER_PLAN_QUERY_FIELDS, reject_blank=True)
+        )
         return _json_response(await read_hospital_payer_plan_page(_get_session(request), query), status=200)
     except Exception as failure:
         return _failure_response(failure)

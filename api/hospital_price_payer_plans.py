@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from api.hospital_price_request import (
@@ -26,6 +28,34 @@ from api.hospital_price_serving_support import (
     consume_public_bytes,
 )
 from process.hospital_hpt_registry import hospital_hpt_group_ids
+
+MAX_PAYER_PLAN_BLOCKS_PER_PAGE = 16
+MAX_PAYER_PLAN_LEGACY_KEYS_PER_PAGE = 32
+MAX_PAYER_PLAN_EXAMINED_KEYS = 2048
+MAX_PAYER_PLAN_COMPRESSED_BYTES = 8 << 20
+PAYER_PLAN_SOFT_DEADLINE_SECONDS = 0.5
+
+
+@dataclass(slots=True)
+class _ScanBudget:
+    started_at: float
+    public_byte_budgets: list[int]
+    max_blocks: int
+    blocks_read: int = 0
+    examined_keys: int = 0
+    compressed_bytes: int = 0
+
+    def is_exhausted(self) -> bool:
+        """Return True once at least one block was scanned and any budget limit is met."""
+
+        if self.blocks_read < 1:
+            return False
+        return (
+            self.blocks_read >= self.max_blocks
+            or self.examined_keys >= MAX_PAYER_PLAN_EXAMINED_KEYS
+            or self.compressed_bytes >= MAX_PAYER_PLAN_COMPRESSED_BYTES
+            or (time.monotonic() - self.started_at) >= PAYER_PLAN_SOFT_DEADLINE_SECONDS
+        )
 
 
 def _selector_key_bounds(version: Mapping[str, Any]) -> tuple[int, int]:
@@ -89,20 +119,90 @@ def _validated_dictionary_keys(
     return keys
 
 
-async def _read_dictionary_slice(
+def _is_matching_filter_key(
+    key: Mapping[str, Any],
+    payer_needle: str | None,
+    plan_needle: str | None,
+) -> bool:
+    """Match literal case-insensitive substrings; missing plans never match plan_name."""
+
+    if payer_needle is not None and payer_needle not in key["payer_name"].casefold():
+        return False
+    if plan_needle is not None:
+        plan_name = key["plan_name"]
+        if plan_name is None or plan_needle not in plan_name.casefold():
+            return False
+    return True
+
+
+def _has_appended_public_item(
+    public_items: list[dict[str, Any]],
+    public_byte_budgets: list[int],
+    key: Mapping[str, Any],
+) -> bool:
+    """Strip internal digests and enforce the shared page output byte budget."""
+
+    public_item_by_field = {
+        "payer_name": key["payer_name"],
+        "plan_name": key["plan_name"],
+        "plan_missing": key["plan_name"] is None,
+    }
+    previous_budget = public_byte_budgets[0]
+    try:
+        consume_public_bytes(public_byte_budgets, public_item_by_field)
+    except HospitalPriceServingUnavailableError:
+        if public_items:
+            public_byte_budgets[0] = previous_budget
+            return False
+        raise
+    public_items.append(public_item_by_field)
+    return True
+
+
+def _consume_block_keys(
+    keys: list[Mapping[str, Any]],
+    first_key: int,
+    next_key: int,
+    limit: int,
+    payer_needle: str | None,
+    plan_needle: str | None,
+    public_items: list[dict[str, Any]],
+    budget: _ScanBudget,
+) -> tuple[int, bool]:
+    """Scan one decoded selector block in order, stopping at limit or budget."""
+
+    last_key = next_key - 1
+    for index in range(next_key - first_key, len(keys)):
+        if budget.examined_keys >= MAX_PAYER_PLAN_EXAMINED_KEYS:
+            return last_key, True
+        key = keys[index]
+        ordinal = first_key + index
+        if _is_matching_filter_key(key, payer_needle, plan_needle):
+            if not _has_appended_public_item(public_items, budget.public_byte_budgets, key):
+                return last_key, True
+            last_key = ordinal
+            budget.examined_keys += 1
+            if len(public_items) == limit:
+                return last_key, True
+        else:
+            last_key = ordinal
+            budget.examined_keys += 1
+    return last_key, False
+
+
+async def _load_dictionary_block(
     session: Any,
     version_by_field: Mapping[str, Any],
     next_key: int,
     key_end: int,
-    limit: int,
-) -> tuple[list[dict[str, Any]], int, bool]:
-    """Decode at most one existing 4 MiB selector block for a bounded page."""
+    budget: _ScanBudget,
+) -> tuple[int, list[Mapping[str, Any]]] | None:
+    """Fetch, verify, and decode the v2 selector block covering next_key, or None if over byte budget."""
 
-    if next_key == key_end:
-        return [], next_key - 1, False
     selector_records = _mappings(
         await session.execute(
-            PAYER_PLAN_CATALOG_SQL, {"version_id": version_by_field["version_id"], "after_key": next_key - 1}
+            PAYER_PLAN_CATALOG_SQL,
+            {"version_id": version_by_field["version_id"], "after_key": next_key - 1},
         )
     )
     if len(selector_records) != 1:
@@ -116,38 +216,60 @@ async def _read_dictionary_slice(
         or not first_key <= next_key < first_key + key_count <= key_end
     ):
         raise HospitalPriceServingUnavailableError("hospital payer-plan coverage is incomplete")
-    decoded_by_field = await _native_call(
-        "hospital_price_decode_payer_plan_keys", bytes(record_by_field.get("payload") or b"")
-    )
+    block_payload = bytes(record_by_field.get("payload") or b"")
+    if budget.blocks_read >= 1 and budget.compressed_bytes + len(block_payload) > MAX_PAYER_PLAN_COMPRESSED_BYTES:
+        return None
+    budget.blocks_read += 1
+    budget.compressed_bytes += len(block_payload)
+    decoded_by_field = await _native_call("hospital_price_decode_payer_plan_keys", block_payload)
     keys = _validated_dictionary_keys(record_by_field, decoded_by_field, version_by_field["format_version"])
-    selected_keys = keys[next_key - first_key : next_key - first_key + limit]
-    last_key = next_key + len(selected_keys) - 1
-    return _public_dictionary_items(selected_keys), last_key, last_key + 1 < key_end
+    return first_key, keys
 
 
-def _public_dictionary_items(selected_keys: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Strip internal digests and bound the exact observed pair payload."""
-
-    public_items = [
-        {"payer_name": key["payer_name"], "plan_name": key["plan_name"], "plan_missing": key["plan_name"] is None}
-        for key in selected_keys
-    ]
-    public_byte_budgets = [HOSPITAL_PRICE_PUBLIC_DATA_BYTES]
-    for public_item in public_items:
-        consume_public_bytes(public_byte_budgets, public_item)
-    return public_items
-
-
-async def _read_legacy_dictionary_key(
+async def _read_dictionary_slice(
     session: Any,
     version_by_field: Mapping[str, Any],
     next_key: int,
     key_end: int,
+    limit: int,
+    *,
+    payer_needle: str | None = None,
+    plan_needle: str | None = None,
 ) -> tuple[list[dict[str, Any]], int, bool]:
-    """Use indexed successor seeks for interleaved legacy selector ordinals."""
+    """Scan bounded v2 selector blocks until limit, exhaustion, or resource budget."""
 
-    if version_by_field["payer_plan_selector_key_count"] == 0:
+    if next_key == key_end:
         return [], next_key - 1, False
+    public_items: list[dict[str, Any]] = []
+    last_key = next_key - 1
+    budget = _ScanBudget(
+        started_at=time.monotonic(),
+        public_byte_budgets=[HOSPITAL_PRICE_PUBLIC_DATA_BYTES],
+        max_blocks=MAX_PAYER_PLAN_BLOCKS_PER_PAGE,
+    )
+    while next_key < key_end:
+        loaded_block = await _load_dictionary_block(session, version_by_field, next_key, key_end, budget)
+        if loaded_block is None:
+            break
+        first_key, keys = loaded_block
+        last_key, stopped_early = _consume_block_keys(
+            keys, first_key, next_key, limit, payer_needle, plan_needle, public_items, budget
+        )
+        next_key = last_key + 1
+        if stopped_early or next_key == key_end or budget.is_exhausted():
+            break
+    return public_items, last_key, last_key + 1 < key_end
+
+
+async def _load_legacy_dictionary_key(
+    session: Any,
+    version_by_field: Mapping[str, Any],
+    next_key: int,
+    key_end: int,
+    budget: _ScanBudget,
+) -> tuple[Mapping[str, Any], int, bool] | None:
+    """Fetch, verify, and decode the next legacy interleaved payer-plan key, or None if over byte budget."""
+
     selector_records = _mappings(
         await session.execute(
             PAYER_PLAN_LEGACY_CATALOG_SQL,
@@ -167,11 +289,55 @@ async def _read_legacy_dictionary_key(
         or (has_more and ordinal + 1 == key_end)
     ):
         raise HospitalPriceServingUnavailableError("hospital payer-plan coverage is incomplete")
-    decoded_by_field = await _native_call(
-        "hospital_price_decode_payer_plan_keys", bytes(record_by_field.get("payload") or b"")
-    )
+    block_payload = bytes(record_by_field.get("payload") or b"")
+    if budget.blocks_read >= 1 and budget.compressed_bytes + len(block_payload) > MAX_PAYER_PLAN_COMPRESSED_BYTES:
+        return None
+    budget.blocks_read += 1
+    budget.compressed_bytes += len(block_payload)
+    decoded_by_field = await _native_call("hospital_price_decode_payer_plan_keys", block_payload)
     keys = _validated_dictionary_keys(record_by_field, decoded_by_field, 1)
-    return _public_dictionary_items(keys), ordinal, has_more
+    return keys[0], ordinal, has_more
+
+
+async def _read_legacy_dictionary_key(
+    session: Any,
+    version_by_field: Mapping[str, Any],
+    next_key: int,
+    key_end: int,
+    limit: int = 1,
+    *,
+    payer_needle: str | None = None,
+    plan_needle: str | None = None,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Use bounded indexed successor seeks for interleaved legacy selector ordinals."""
+
+    if version_by_field["payer_plan_selector_key_count"] == 0:
+        return [], next_key - 1, False
+    public_items: list[dict[str, Any]] = []
+    last_key = next_key - 1
+    has_more = False
+    budget = _ScanBudget(
+        started_at=time.monotonic(),
+        public_byte_budgets=[HOSPITAL_PRICE_PUBLIC_DATA_BYTES],
+        max_blocks=MAX_PAYER_PLAN_LEGACY_KEYS_PER_PAGE,
+    )
+    while len(public_items) < limit:
+        loaded_key = await _load_legacy_dictionary_key(session, version_by_field, next_key, key_end, budget)
+        if loaded_key is None:
+            has_more = True
+            break
+        key, ordinal, key_has_more = loaded_key
+        if _is_matching_filter_key(key, payer_needle, plan_needle):
+            if not _has_appended_public_item(public_items, budget.public_byte_budgets, key):
+                has_more = True
+                break
+        last_key = ordinal
+        next_key = ordinal + 1
+        has_more = key_has_more
+        budget.examined_keys += 1
+        if not has_more or len(public_items) == limit or budget.is_exhausted():
+            break
+    return public_items, last_key, has_more
 
 
 async def read_hospital_payer_plan_page(
@@ -180,6 +346,8 @@ async def read_hospital_payer_plan_page(
 ) -> dict[str, Any]:
     """Return version-bound observed pairs; missing plans remain explicit nulls."""
 
+    payer_needle = query.payer_name.casefold() if query.payer_name is not None else None
+    plan_needle = query.plan_name.casefold() if query.plan_name is not None else None
     hospital_ids = await _resolve_hospital_group_ids(hospital_hpt_group_ids, query.hospital_id)
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
@@ -195,11 +363,23 @@ async def read_hospital_payer_plan_page(
             raise HospitalPriceInvalidRequestError("hospital payer-plan cursor is invalid")
         if version_by_field["format_version"] == 1:
             public_items, last_key, has_more = await _read_legacy_dictionary_key(
-                session, version_by_field, next_key, key_end
+                session,
+                version_by_field,
+                next_key,
+                key_end,
+                query.limit,
+                payer_needle=payer_needle,
+                plan_needle=plan_needle,
             )
         else:
             public_items, last_key, has_more = await _read_dictionary_slice(
-                session, version_by_field, next_key, key_end, query.limit
+                session,
+                version_by_field,
+                next_key,
+                key_end,
+                query.limit,
+                payer_needle=payer_needle,
+                plan_needle=plan_needle,
             )
     return {
         "hospital_id": query.hospital_id,
