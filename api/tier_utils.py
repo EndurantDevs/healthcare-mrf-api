@@ -54,30 +54,26 @@ def normalize_drug_tier_slug(tier_label: Optional[str]) -> str:
 
     # Specialty tiers
     if _has_tier_word("specialty"):
+        if _has_tier_word("non") or _has_tier_word("nonpreferred") or "nonpreferred" in lowered:
+            return "non_preferred_specialty"
         if _has_tier_word("preferred"):
             return "preferred_specialty"
-        if (
-            _has_tier_word("non")
-            or _has_tier_word("nonpreferred")
-            or "nonpreferred" in lowered
-        ):
-            return "non_preferred_specialty"
         return "specialty"
 
     # Generic tiers
     if _has_tier_word("generic"):
+        if _has_tier_word("non") or _has_tier_word("nonpreferred") or "nonpreferred" in lowered:
+            return "non_preferred_generic"
         if _has_tier_word("preferred"):
             return "preferred_generic"
-        if _has_tier_word("non") or "nonpreferred" in lowered:
-            return "non_preferred_generic"
         return "generic"
 
     # Brand tiers
     if _has_tier_word("brand"):
+        if _has_tier_word("non") or _has_tier_word("nonpreferred") or "nonpreferred" in lowered:
+            return "non_preferred_brand"
         if _has_tier_word("preferred"):
             return "preferred_brand"
-        if _has_tier_word("non") or "nonpreferred" in lowered:
-            return "non_preferred_brand"
         return "brand"
 
     # Catch-all: normalized slug of the first two tokens

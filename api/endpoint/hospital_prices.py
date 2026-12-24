@@ -34,7 +34,7 @@ from api.hospital_price_serving import (
     read_hospital_price_page,
     validate_hospital_price_query,
 )
-from api.hospital_price_status import list_hospital_price_status_page
+from api.hospital_price_status import FacilityLocationFilter, list_hospital_price_status_page
 from api.hospital_pricing_analytics_serving import (
     clear_hospital_pricing_analytics_cache,
     read_pricing_report_with_epoch,
@@ -59,8 +59,21 @@ _QUERY_FIELDS = frozenset(
     {"code_type", "code", "payer_name", "plan_name", "plan_missing", "version_id", "cursor", "limit"}
 )
 _FACILITY_QUERY_FIELDS = frozenset(
-    {"q", "published", "cursor", "limit", "include_metadata", "include_quality", "min_address_sources"}
+    {
+        "q",
+        "state",
+        "city",
+        "zip_code",
+        "published",
+        "cursor",
+        "limit",
+        "include_metadata",
+        "include_quality",
+        "min_address_sources",
+    }
 )
+_FACILITY_STATE_PATTERN = re.compile(r"[A-Za-z]{2}\Z")
+_FACILITY_ZIP_PATTERN = re.compile(r"[0-9]{5}\Z")
 _FACILITY_QUALITY_QUERY_FIELDS = frozenset({"domain", "condition", "measure_id", "performance_tier"})
 _PAYER_PLAN_QUERY_FIELDS = frozenset({"version_id", "cursor", "limit", "payer_name", "plan_name"})
 _ANALYTICS_PROCEDURE_QUERY_FIELDS = frozenset({"code_type", "code", "state"})
@@ -129,6 +142,17 @@ def _facility_search_query(values_by_field: dict[str, str]) -> dict[str, object]
     query = values_by_field.get("q")
     if query is not None and (not query or query != query.strip() or len(query) > 256):
         raise HospitalPriceInvalidRequestError("hospital facility query is invalid")
+    state = values_by_field.get("state")
+    if state is not None:
+        if _FACILITY_STATE_PATTERN.fullmatch(state) is None:
+            raise HospitalPriceInvalidRequestError("hospital facility state is invalid")
+        state = state.upper()
+    city = values_by_field.get("city")
+    if city is not None and (not city or city != city.strip() or len(city) > 80):
+        raise HospitalPriceInvalidRequestError("hospital facility city is invalid")
+    zip_code = values_by_field.get("zip_code")
+    if zip_code is not None and _FACILITY_ZIP_PATTERN.fullmatch(zip_code) is None:
+        raise HospitalPriceInvalidRequestError("hospital facility zip_code is invalid")
     published_text = values_by_field.get("published")
     if published_text not in {None, "true", "false"}:
         raise HospitalPriceInvalidRequestError("hospital facility publication filter is invalid")
@@ -144,12 +168,15 @@ def _facility_search_query(values_by_field: dict[str, str]) -> dict[str, object]
         raise HospitalPriceInvalidRequestError("hospital facility limit is invalid")
     if limit > _MAX_FACILITY_LIMIT:
         raise HospitalPriceInvalidRequestError("hospital facility limit is invalid")
-    search_by_field = {
+    search_by_field: dict[str, object] = {
         "query": query,
         "status": ("succeeded" if published_text == "true" else "unpublished" if published_text == "false" else None),
         "cursor": cursor,
         "limit": limit,
     }
+    location = FacilityLocationFilter.from_raw(state=state, city=city, zip_code=zip_code)
+    if location is not None:
+        search_by_field["location"] = location
     if values_by_field.get("include_metadata") == "true":
         search_by_field["include_metadata"] = True
     return search_by_field

@@ -355,7 +355,9 @@ async def test_plan_find_plan_success():
     assert response_payload["total"] == 1
     assert response_payload["facets"]["plan_types"] == []
     matched_plan = response_payload["results"][0]
-    assert matched_plan["price_range"] == {"min": 100.0, "max": 200.0}
+    assert matched_plan["price_range"] == {"min": 100.0, "max": 100.0}
+    assert matched_plan["local_monthly_premium"] == 100.0
+    assert matched_plan["rating_area_id"] == "A"
     assert matched_plan["attributes"]["Coverage"]["attr_value"] == "Standard"
     assert matched_plan["plan_benefits"]["Primary Care Visit"]["benefit_name"] == "Primary Care Visit"
     assert matched_plan["rate_expiration_date"] == "2025-06-04 00:00:00"

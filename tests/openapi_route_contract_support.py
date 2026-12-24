@@ -193,12 +193,15 @@ ROUTE_QUERY_PARAM_ADDITIONS = {
         "network_generation",
     },
     ("get", "/hospital-prices/facilities"): {
+        "city",
         "cursor",
         "include_metadata",
         "include_quality",
         "limit",
         "published",
         "q",
+        "state",
+        "zip_code",
     },
     ("get", "/hospital-prices/facilities/{hospital_id}/quality"): {
         "condition",

@@ -9,9 +9,9 @@ from sanic.exceptions import InvalidUsage, NotFound
 from sqlalchemy import and_, func, or_, select
 
 from api.endpoint.pagination import parse_pagination
+from api.formulary_batch import fetch_batch_plan_drug_coverage, parse_batch_plan_drug_request
 from api.tier_utils import normalize_drug_tier_slug
-from db.models import (Issuer, Plan, PlanDrugRaw, PlanDrugStats,
-                       PlanDrugTierStats, PlanFormulary)
+from db.models import Issuer, Plan, PlanDrugRaw, PlanDrugStats, PlanDrugTierStats, PlanFormulary
 
 blueprint = Blueprint("formulary", url_prefix="/formulary", version=1)
 
@@ -20,6 +20,8 @@ FORMULARY_ID_SEPARATOR = ":"
 
 def _encode_formulary_path(plan_id: str, year: int) -> str:
     return f"{plan_id}/{year}"
+
+
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
 
@@ -229,11 +231,7 @@ def _formulary_listing_statements(args, offset: int, page_size: int):
     )
     filters = _plan_filters(plan_table, plan_drug_table, args)
     filter_condition = and_(*filters) if filters else None
-    distinct_stmt = (
-        select(plan_table.c.plan_id, plan_table.c.year)
-        .select_from(base_from)
-        .distinct()
-    )
+    distinct_stmt = select(plan_table.c.plan_id, plan_table.c.year).select_from(base_from).distinct()
     if filter_condition is not None:
         distinct_stmt = distinct_stmt.where(filter_condition)
     data_stmt = select(
@@ -306,9 +304,7 @@ def _formulary_summary_statements(plan_id: str, year: int):
         func.coalesce(stats_table.c.quantity_limit, 0).label("quantity_limit"),
         func.coalesce(stats_table.c.quantity_no_limit, 0).label("quantity_no_limit"),
     ).where(stats_table.c.plan_id == plan_id)
-    tier_stmt = select(tier_table.c.drug_tier, tier_table.c.drug_count).where(
-        tier_table.c.plan_id == plan_id
-    )
+    tier_stmt = select(tier_table.c.drug_tier, tier_table.c.drug_count).where(tier_table.c.plan_id == plan_id)
     pharmacy_stmt = (
         select(formulary_table.c.pharmacy_type, func.count())
         .where(
@@ -450,9 +446,7 @@ async def _load_formulary_plan_and_stats(session, plan_id: str, year: int):
             issuer_table.c.issuer_name,
             issuer_table.c.issuer_marketing_name,
         )
-        .select_from(
-            plan_table.join(issuer_table, plan_table.c.issuer_id == issuer_table.c.issuer_id)
-        )
+        .select_from(plan_table.join(issuer_table, plan_table.c.issuer_id == issuer_table.c.issuer_id))
         .where(and_(plan_table.c.plan_id == plan_id, plan_table.c.year == year))
     )
     detail_row = (await session.execute(detail_stmt)).first()
@@ -509,9 +503,7 @@ def _formulary_drug_statements(args, pagination, filters):
     count_stmt = select(func.count()).select_from(plan_drug_table).where(and_(*filters))
     sort_field = _normalise_sort(args.get("sort"), {"name", "tier"}, "name")
     sort_order = _normalise_order(args.get("order"))
-    order_column = (
-        plan_drug_table.c.drug_name if sort_field == "name" else plan_drug_table.c.drug_tier
-    )
+    order_column = plan_drug_table.c.drug_name if sort_field == "name" else plan_drug_table.c.drug_tier
     if sort_order == "desc":
         order_column = order_column.desc()
     data_stmt = (
@@ -572,15 +564,10 @@ async def list_formularies(request):
     page_size = pagination.limit
     offset = pagination.offset
     distinct_stmt, data_stmt = _formulary_listing_statements(args, offset, page_size)
-    count_result = await session.execute(
-        select(func.count()).select_from(distinct_stmt.subquery())
-    )
+    count_result = await session.execute(select(func.count()).select_from(distinct_stmt.subquery()))
     total = count_result.scalar() or 0
     formulary_result = await session.execute(data_stmt)
-    formulary_items = [
-        _hydrate_formulary_row(formulary_row)
-        for formulary_row in formulary_result.all()
-    ]
+    formulary_items = [_hydrate_formulary_row(formulary_row) for formulary_row in formulary_result.all()]
 
     return response.json(
         {
@@ -612,9 +599,7 @@ async def get_formulary(request, formulary_id):
     tiers_result = await session.execute(tiers_stmt)
     tiers = _build_tier_options(tier_row[0] for tier_row in tiers_result.all())
 
-    pharmacy_types = await _collect_distinct_strings(
-        session, _pharmacy_types_statement(plan_id, year)
-    )
+    pharmacy_types = await _collect_distinct_strings(session, _pharmacy_types_statement(plan_id, year))
 
     last_updated = stats_map.get("last_updated")
     if last_updated is not None:
@@ -679,9 +664,7 @@ async def list_formulary_drugs(request, formulary_id):
     count_result = await session.execute(count_stmt)
     total = count_result.scalar() or 0
     drug_rows = (await session.execute(data_stmt)).all()
-    pharmacy_types = await _collect_distinct_strings(
-        session, _pharmacy_types_statement(plan_id, year)
-    )
+    pharmacy_types = await _collect_distinct_strings(session, _pharmacy_types_statement(plan_id, year))
     drug_items = [_hydrate_formulary_drug_row(drug_row) for drug_row in drug_rows]
 
     return response.json(
@@ -710,21 +693,18 @@ async def get_formulary_drug(request, formulary_id, rxnorm_id):
 
     plan_drug_table = PlanDrugRaw.__table__
 
-    stmt = (
-        select(
-            plan_drug_table.c.rxnorm_id,
-            plan_drug_table.c.drug_name,
-            plan_drug_table.c.drug_tier,
-            plan_drug_table.c.prior_authorization,
-            plan_drug_table.c.step_therapy,
-            plan_drug_table.c.quantity_limit,
-            plan_drug_table.c.last_updated_on,
-        )
-        .where(
-            and_(
-                plan_drug_table.c.plan_id == plan_id,
-                plan_drug_table.c.rxnorm_id == rxnorm_id,
-            )
+    stmt = select(
+        plan_drug_table.c.rxnorm_id,
+        plan_drug_table.c.drug_name,
+        plan_drug_table.c.drug_tier,
+        plan_drug_table.c.prior_authorization,
+        plan_drug_table.c.step_therapy,
+        plan_drug_table.c.quantity_limit,
+        plan_drug_table.c.last_updated_on,
+    ).where(
+        and_(
+            plan_drug_table.c.plan_id == plan_id,
+            plan_drug_table.c.rxnorm_id == rxnorm_id,
         )
     )
 
@@ -787,14 +767,10 @@ async def get_formulary_summary(request, formulary_id):
     }
 
     tier_rows = (await session.execute(tier_stmt)).all()
-    tier_breakdown = _build_tier_breakdown(
-        [(tier_row[0], tier_row[1]) for tier_row in tier_rows]
-    )
+    tier_breakdown = _build_tier_breakdown([(tier_row[0], tier_row[1]) for tier_row in tier_rows])
 
     pharmacy_rows = (await session.execute(pharmacy_stmt)).all()
-    pharmacy_counts = _build_pharmacy_breakdown(
-        [(pharmacy_row[0], pharmacy_row[1]) for pharmacy_row in pharmacy_rows]
-    )
+    pharmacy_counts = _build_pharmacy_breakdown([(pharmacy_row[0], pharmacy_row[1]) for pharmacy_row in pharmacy_rows])
 
     return response.json(
         {
@@ -876,9 +852,7 @@ async def formulary_statistics(request):
         )
 
     tier_rows = (await session.execute(tier_stmt)).all()
-    tier_distribution = _build_tier_breakdown(
-        [(tier_row[0], tier_row[1]) for tier_row in tier_rows]
-    )
+    tier_distribution = _build_tier_breakdown([(tier_row[0], tier_row[1]) for tier_row in tier_rows])
 
     total_drugs_result = await session.execute(total_drugs_stmt)
     totals_row = total_drugs_result.first()
@@ -911,22 +885,19 @@ async def check_plan_drug(request, plan_id, rxnorm_id):
     plan_drug_table = PlanDrugRaw.__table__
     year = await _resolve_plan_year(session, plan_id, request.args.get("year"))
 
-    drug_stmt = (
-        select(
-            plan_drug_table.c.plan_id,
-            plan_drug_table.c.rxnorm_id,
-            plan_drug_table.c.drug_name,
-            plan_drug_table.c.drug_tier,
-            plan_drug_table.c.prior_authorization,
-            plan_drug_table.c.step_therapy,
-            plan_drug_table.c.quantity_limit,
-            plan_drug_table.c.last_updated_on,
-        )
-        .where(
-            and_(
-                plan_drug_table.c.plan_id == plan_id,
-                plan_drug_table.c.rxnorm_id == rxnorm_id,
-            )
+    drug_stmt = select(
+        plan_drug_table.c.plan_id,
+        plan_drug_table.c.rxnorm_id,
+        plan_drug_table.c.drug_name,
+        plan_drug_table.c.drug_tier,
+        plan_drug_table.c.prior_authorization,
+        plan_drug_table.c.step_therapy,
+        plan_drug_table.c.quantity_limit,
+        plan_drug_table.c.last_updated_on,
+    ).where(
+        and_(
+            plan_drug_table.c.plan_id == plan_id,
+            plan_drug_table.c.rxnorm_id == rxnorm_id,
         )
     )
 
@@ -956,3 +927,13 @@ async def check_plan_drug(request, plan_id, rxnorm_id):
             "details": coverage_details_by_field,
         }
     )
+
+
+@blueprint.post("/plan-drugs/batch", name="batch_check_plan_drugs")
+async def batch_check_plan_drugs(request):
+    """Return drug coverage for bounded plan_ids x rxnorm_ids pairs in one set-based call."""
+
+    session = _get_session(request)
+    batch_query = parse_batch_plan_drug_request(request.json)
+    payload = await fetch_batch_plan_drug_coverage(session, batch_query)
+    return response.json(payload)

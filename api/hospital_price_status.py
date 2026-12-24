@@ -11,7 +11,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -377,35 +377,243 @@ def _summary(hospital_statuses: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+class FacilityLocationFilter(NamedTuple):
+    """Normalized optional geographic filters for hospital price facility discovery."""
+
+    state: str | None = None
+    city: str | None = None
+    zip_code: str | None = None
+
+    @classmethod
+    def from_raw(
+        cls, *, state: str | None = None, city: str | None = None, zip_code: str | None = None
+    ) -> FacilityLocationFilter | None:
+        """Build a normalized FacilityLocationFilter or return None when no location filters are set."""
+        norm_state = str(state or "").strip().upper() or None
+        norm_city = str(city or "").strip().casefold() or None
+        norm_zip = str(zip_code or "").strip()[:5] or None
+        if not (norm_state or norm_city or norm_zip):
+            return None
+        return cls(state=norm_state, city=norm_city, zip_code=norm_zip)
+
+
+class _StatusPageSpec(NamedTuple):
+    normalized_query: str
+    normalized_status: str | None
+    normalized_cursor: str | None
+    limit: int
+    identity_query_only: bool
+    include_metadata: bool
+    location: FacilityLocationFilter | None
+
+
+_US_STATE_CODE_BY_NAME: Mapping[str, str] = {
+    "alabama": "AL",
+    "alaska": "AK",
+    "arizona": "AZ",
+    "arkansas": "AR",
+    "california": "CA",
+    "colorado": "CO",
+    "connecticut": "CT",
+    "delaware": "DE",
+    "district of columbia": "DC",
+    "florida": "FL",
+    "georgia": "GA",
+    "hawaii": "HI",
+    "idaho": "ID",
+    "illinois": "IL",
+    "indiana": "IN",
+    "iowa": "IA",
+    "kansas": "KS",
+    "kentucky": "KY",
+    "louisiana": "LA",
+    "maine": "ME",
+    "maryland": "MD",
+    "massachusetts": "MA",
+    "michigan": "MI",
+    "minnesota": "MN",
+    "mississippi": "MS",
+    "missouri": "MO",
+    "montana": "MT",
+    "nebraska": "NE",
+    "nevada": "NV",
+    "new hampshire": "NH",
+    "new jersey": "NJ",
+    "new mexico": "NM",
+    "new york": "NY",
+    "north carolina": "NC",
+    "north dakota": "ND",
+    "ohio": "OH",
+    "oklahoma": "OK",
+    "oregon": "OR",
+    "pennsylvania": "PA",
+    "puerto rico": "PR",
+    "rhode island": "RI",
+    "south carolina": "SC",
+    "south dakota": "SD",
+    "tennessee": "TN",
+    "texas": "TX",
+    "utah": "UT",
+    "vermont": "VT",
+    "virginia": "VA",
+    "washington": "WA",
+    "west virginia": "WV",
+    "wisconsin": "WI",
+    "wyoming": "WY",
+}
+_VALID_US_STATE_CODES = frozenset(_US_STATE_CODE_BY_NAME.values())
+_TRAILING_ZIP_RE = re.compile(r"(?:,?\s+|^)(\d{5})(?:-\d{4})?\s*$")
+_STATE_NAME_PATTERNS = tuple(
+    (code, re.compile(rf"(?:,\s*|\s+){re.escape(name)}\s*$", re.IGNORECASE))
+    for name, code in sorted(_US_STATE_CODE_BY_NAME.items(), key=lambda pair: -len(pair[0]))
+)
+_TRAILING_STATE_CODE_RE = re.compile(r"(?:,\s*|\s+)([A-Z]{2})\s*$")
+_STREET_SUFFIX_TAIL_RE = re.compile(
+    r"(?:.*\b(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|"
+    r"way|pkwy|parkway|hwy|highway|cir|circle|ter|terrace|trl|trail|loop|expy|expressway|"
+    r"ste|suite|fl|floor|bldg|building|apt|unit|box)\b\.?(?:\s+#?[A-Za-z0-9-]+)?\s+)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_city_name(raw_city: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", raw_city.casefold())
+    tokens = cleaned.split()
+    if tokens and tokens[0] == "st":
+        tokens[0] = "saint"
+    return " ".join(tokens)
+
+
+def _extract_trailing_state(prefix: str) -> tuple[str | None, str]:
+    for state_code, pattern in _STATE_NAME_PATTERNS:
+        matched = pattern.search(prefix)
+        if matched is not None:
+            return state_code, prefix[: matched.start()].rstrip(" ,")
+    code_match = _TRAILING_STATE_CODE_RE.search(prefix)
+    if code_match is not None and code_match.group(1) in _VALID_US_STATE_CODES:
+        return code_match.group(1), prefix[: code_match.start()].rstrip(" ,")
+    return None, prefix
+
+
+def _parse_physical_address_location(address_text: str) -> tuple[str | None, str | None, str | None]:
+    """Parse (normalized_city, state_code, zip5) strictly from the trailing postal section of an address."""
+    cleaned = re.sub(r"\s+", " ", address_text).strip().rstrip(".")
+    if not cleaned:
+        return None, None, None
+    cleaned = re.sub(r",?\s+(?:usa|united states(?: of america)?|us)\s*$", "", cleaned, flags=re.IGNORECASE).strip()
+    parsed_zip: str | None = None
+    zip_match = _TRAILING_ZIP_RE.search(cleaned)
+    prefix = cleaned
+    if zip_match is not None and zip_match.start() > 0:
+        parsed_zip = zip_match.group(1)
+        prefix = cleaned[: zip_match.start()].rstrip(" ,")
+    parsed_state, city_prefix = _extract_trailing_state(prefix)
+    parsed_city: str | None = None
+    if parsed_state is not None or parsed_zip is not None:
+        if "," in city_prefix:
+            city_segment = city_prefix.rsplit(",", 1)[-1].strip()
+        else:
+            stripped = _STREET_SUFFIX_TAIL_RE.sub("", city_prefix).strip()
+            city_segment = (
+                stripped
+                if stripped != city_prefix
+                else ("" if any(ch.isdigit() for ch in city_prefix) else city_prefix)
+            )
+        norm_city = _normalize_city_name(city_segment)
+        parsed_city = norm_city or None
+    return parsed_city, parsed_state, parsed_zip
+
+
+def _is_location_match(status_item: Mapping[str, Any], location: FacilityLocationFilter | None) -> bool:
+    if location is None:
+        return True
+    metadata = status_item.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return False
+    address_text = str(metadata.get("hospital_address") or "")
+    parsed_city, parsed_state, parsed_zip = _parse_physical_address_location(address_text)
+    license_states = {
+        str(st).strip().upper() for st in (metadata.get("source_license_states") or []) if str(st).strip()
+    }
+    if location.state:
+        effective_state = parsed_state
+        if effective_state is None and len(license_states) == 1:
+            effective_state = next(iter(license_states))
+        if effective_state != location.state:
+            return False
+    if location.city:
+        target_city = _normalize_city_name(location.city)
+        if not target_city or parsed_city != target_city:
+            return False
+    if location.zip_code:
+        if parsed_zip != location.zip_code:
+            return False
+    return True
+
+
+def _strip_internal_metadata(status_item: dict[str, Any], *, keep_metadata: bool) -> dict[str, Any]:
+    if keep_metadata or "metadata" not in status_item:
+        return status_item
+    return {key: val for key, val in status_item.items() if key != "metadata"}
+
+
 def _summaryless_status_page(
     hospital_groups: tuple[tuple[Mapping[str, str], ...], ...],
     rows_by_hospital_id: Mapping[str, Mapping[str, Any]],
-    *,
-    normalized_query: str,
-    normalized_status: str | None,
-    normalized_cursor: str | None,
-    limit: int,
-    identity_query_only: bool,
-    include_metadata: bool,
+    spec: _StatusPageSpec,
 ) -> dict[str, Any]:
+    load_metadata = spec.include_metadata or spec.location is not None
     page_items: list[dict[str, Any]] = []
     for hospitals in hospital_groups:
-        if normalized_cursor and hospitals[0]["hospital_id"] <= normalized_cursor:
+        if spec.normalized_cursor and hospitals[0]["hospital_id"] <= spec.normalized_cursor:
             continue
-        if not _is_registry_group_match(hospitals, normalized_query, identity_query_only=identity_query_only):
+        if not _is_registry_group_match(hospitals, spec.normalized_query, identity_query_only=spec.identity_query_only):
             continue
-        status_item = _status_item(hospitals, rows_by_hospital_id, include_metadata)
-        if not _is_status_match(status_item, normalized_status):
+        status_item = _status_item(hospitals, rows_by_hospital_id, load_metadata)
+        if not _is_status_match(status_item, spec.normalized_status):
             continue
-        page_items.append(status_item)
-        if len(page_items) > limit:
+        if spec.location is not None and not _is_location_match(status_item, spec.location):
+            continue
+        page_items.append(_strip_internal_metadata(status_item, keep_metadata=spec.include_metadata))
+        if len(page_items) > spec.limit:
             break
-    has_more = len(page_items) > limit
-    page_slice = page_items[:limit]
+    has_more = len(page_items) > spec.limit
+    page_slice = page_items[: spec.limit]
     return {
         "items": page_slice,
         "next_cursor": page_slice[-1]["hospital_id"] if has_more and page_slice else None,
         "summary": None,
+    }
+
+
+def _summarized_status_page(
+    hospital_groups: tuple[tuple[Mapping[str, str], ...], ...],
+    rows_by_hospital_id: Mapping[str, Mapping[str, Any]],
+    spec: _StatusPageSpec,
+) -> dict[str, Any]:
+    load_metadata = spec.include_metadata or spec.location is not None
+    status_items = [
+        _status_item(hospitals, rows_by_hospital_id, load_metadata)
+        for hospitals in hospital_groups
+        if _is_registry_group_match(hospitals, spec.normalized_query, identity_query_only=spec.identity_query_only)
+    ]
+    if spec.location is not None:
+        status_items = [item for item in status_items if _is_location_match(item, spec.location)]
+    summary = _summary(status_items)
+    filtered_items = [
+        _strip_internal_metadata(item, keep_metadata=spec.include_metadata)
+        for item in status_items
+        if _is_status_match(item, spec.normalized_status)
+    ]
+    if spec.normalized_cursor:
+        filtered_items = [item for item in filtered_items if item["hospital_id"] > spec.normalized_cursor]
+    page_items = filtered_items[: spec.limit + 1]
+    has_more = len(page_items) > spec.limit
+    page_slice = page_items[: spec.limit]
+    return {
+        "items": page_slice,
+        "next_cursor": page_slice[-1]["hospital_id"] if has_more and page_slice else None,
+        "summary": summary,
     }
 
 
@@ -418,8 +626,9 @@ async def list_hospital_price_status_page(
     identity_query_only: bool = False,
     include_metadata: bool = False,
     include_summary: bool | None = None,
+    location: FacilityLocationFilter | None = None,
 ) -> dict[str, Any]:
-    """Return reviewed registry rows with latest attempt and LKG kept separate."""
+    """Return reviewed registry rows with latest attempt, LKG, and optional geographic filters."""
 
     limit = hospital_price_page_limit(limit)
     normalized_status = str(status or "").strip().lower() or None
@@ -433,35 +642,18 @@ async def list_hospital_price_status_page(
     hospital_groups, rows_by_hospital_id = await asyncio.gather(
         asyncio.to_thread(hospital_hpt_registry_groups),
         _load_status_rows_by_hospital_id(
-            include_metadata=include_metadata,
+            include_metadata=(include_metadata or location is not None),
             use_epoch_cache=identity_query_only,
         ),
     )
-    if not wants_summary:
-        return _summaryless_status_page(
-            hospital_groups,
-            rows_by_hospital_id,
-            normalized_query=normalized_query,
-            normalized_status=normalized_status,
-            normalized_cursor=normalized_cursor,
-            limit=limit,
-            identity_query_only=identity_query_only,
-            include_metadata=include_metadata,
-        )
-    status_items = [
-        _status_item(hospitals, rows_by_hospital_id, include_metadata)
-        for hospitals in hospital_groups
-        if _is_registry_group_match(hospitals, normalized_query, identity_query_only=identity_query_only)
-    ]
-    summary = _summary(status_items)
-    status_items = [status_item for status_item in status_items if _is_status_match(status_item, normalized_status)]
-    if normalized_cursor:
-        status_items = [status_item for status_item in status_items if status_item["hospital_id"] > normalized_cursor]
-    page_items = status_items[: limit + 1]
-    has_more = len(page_items) > limit
-    page_items = page_items[:limit]
-    return {
-        "items": page_items,
-        "next_cursor": page_items[-1]["hospital_id"] if has_more and page_items else None,
-        "summary": summary,
-    }
+    page_spec = _StatusPageSpec(
+        normalized_query=normalized_query,
+        normalized_status=normalized_status,
+        normalized_cursor=normalized_cursor,
+        limit=limit,
+        identity_query_only=identity_query_only,
+        include_metadata=include_metadata,
+        location=location,
+    )
+    page_builder = _summarized_status_page if wants_summary else _summaryless_status_page
+    return page_builder(hospital_groups, rows_by_hospital_id, page_spec)
