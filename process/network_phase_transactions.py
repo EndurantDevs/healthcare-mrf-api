@@ -130,6 +130,15 @@ def is_phase_owner(connection) -> bool:
     return _phase(connection) is not None
 
 
+def phase_commit_tracker(connection) -> Callable[[], bool] | None:
+    """Return a predicate reporting whether this unheld phase has committed since capture."""
+    phase = _phase(connection)
+    if phase is None or phase.held:
+        return None
+    start_commits = phase.commits
+    return lambda: phase.commits > start_commits
+
+
 def current_phase_age_seconds(connection) -> float:
     """Return elapsed seconds since the active phase transaction started, or 0.0 if inactive."""
     phase = _phase(connection)
@@ -150,8 +159,27 @@ def register_post_phase_cleanup(connection, cleanup) -> None:
         phase.post_phase_cleanups.append(cleanup)
 
 
+def has_transaction_timeout_guc(connection) -> bool:
+    """Return True when the connected PostgreSQL server supports transaction_timeout (PG 17+)."""
+    for candidate in (connection, getattr(connection, "_connection", None)):
+        getter = getattr(candidate, "get_server_version", None)
+        if callable(getter):
+            version = getter()
+            return getattr(version, "major", 0) >= 17
+    return False
+
+
 async def disable_coordinator_timeouts(connection) -> None:
-    """Disable transaction-local idle and total transaction timeouts on coordinator/worker snapshots."""
+    """Disable transaction-local idle and total transaction timeouts without pinning a snapshot."""
+    has_version = any(
+        callable(getattr(candidate, "get_server_version", None))
+        for candidate in (connection, getattr(connection, "_connection", None))
+    )
+    if has_version:
+        await connection.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
+        if has_transaction_timeout_guc(connection):
+            await connection.execute("SET LOCAL transaction_timeout = '0'")
+        return
     await connection.execute(
         "SELECT set_config('idle_in_transaction_session_timeout', '0', true), "
         "CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL "

@@ -666,14 +666,8 @@ async def _drop_geo_projection_tables(connection, schema_name: str, *, staged: s
     await connection.execute(f"DROP TABLE IF EXISTS {staged},{table},{scratch_sql}")
 
 
-async def _build_projection(connection, copy_target, layout, *, index_pool=None, control_schema=None):
-    """Stage compact offices, compute sorted LOO projection, and build geo-search indexes."""
-    from process import network_phase_transactions as phases
-    from process.registry_network_import_progress import network_publication_step
-
-    await network_publication_step("Preparing geographic search")
-    table = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE)
-    staged = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_staged")
+def _geo_projection_shape_clauses(layout: CompactNetworkLayout) -> tuple[str, str]:
+    """Return WITH NO DATA shape clauses for staged and final network_geo_search tables."""
     staged_shape_query = (
         f"SELECT {_ADDRESS_COLUMNS},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids,"
         f"0::smallint AS max_network_score,ARRAY[]::smallint[] AS network_scores,{loo_carry_shape_select_sql()},"
@@ -688,8 +682,23 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
         "NULL::uuid AS office_key,false AS shares_office,NULL::text[] AS office_location_keys "
         f"FROM ONLY {_qualified(layout.base)} a"
     )
-    staged_shape = f"AS {_with_optional_geo_search_columns(staged_shape_query)} WITH NO DATA"
-    table_shape = f"AS {_with_optional_geo_search_columns(table_shape_query)} WITH NO DATA"
+    return (
+        f"AS {_with_optional_geo_search_columns(staged_shape_query)} WITH NO DATA",
+        f"AS {_with_optional_geo_search_columns(table_shape_query)} WITH NO DATA",
+    )
+
+
+async def _build_projection(
+    connection, copy_target, layout, *, index_pool=None, control_schema=None, concurrent_index_work=None
+):
+    """Stage compact offices, compute sorted LOO projection, and build geo-search indexes."""
+    from process import network_phase_transactions as phases
+    from process.registry_network_import_progress import network_publication_step
+
+    await network_publication_step("Preparing geographic search")
+    table = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE)
+    staged = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_staged")
+    staged_shape, table_shape = _geo_projection_shape_clauses(layout)
     await _drop_geo_projection_tables(connection, copy_target.schema_name, staged=staged, table=table)
     await connection.execute(f"CREATE UNLOGGED TABLE {staged} {staged_shape}")
     await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {table_shape}")
@@ -718,11 +727,16 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
     await connection.execute(f"DROP TABLE IF EXISTS {staged}")
-    await _build_geo_search_index(connection, table, **({"index_pool": index_pool} if index_pool is not None else {}))
+    await _build_geo_search_index(
+        connection,
+        table,
+        **({"index_pool": index_pool} if index_pool is not None else {}),
+        **({"concurrent_index_work": concurrent_index_work} if concurrent_index_work is not None else {}),
+    )
     return inserted, enrichment, has_populated_scores
 
 
-async def _build_geo_search_index(connection, qualified_table, *, index_pool=None):
+async def _build_geo_search_index(connection, qualified_table, *, index_pool=None, concurrent_index_work=None):
     from process.registry_network_import_progress import network_publication_step
 
     await network_publication_step("Building geographic search index", unit="index", total=6)
@@ -736,8 +750,11 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
         city_index=_CITY_INDEX,
         network_index=_NETWORK_INDEX,
     )
+    parallel_options_by_name = {"table_name": TABLE, "index_pool": index_pool}
+    if concurrent_index_work is not None:
+        parallel_options_by_name["coordinator_work"] = concurrent_index_work
     built_index_count = await build_geo_search_indexes_parallel(
-        connection, qualified_table, jobs, table_name=TABLE, index_pool=index_pool
+        connection, qualified_table, jobs, **parallel_options_by_name
     )
     if not built_index_count:
         for job in jobs:
@@ -749,7 +766,9 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
     await network_publication_step("Building geographic search index", unit="index", done=6, total=6)
 
 
-async def prepare_network_geo_search(connection, copy_target, layout, *, index_pool=None, control_schema=None):
+async def prepare_network_geo_search(
+    connection, copy_target, layout, *, index_pool=None, control_schema=None, concurrent_index_work=None
+):
     """Build only inside the caller's frozen candidate transaction and original limits."""
     _require(type(copy_target) is MembershipCopyTarget and type(layout) is CompactNetworkLayout)
     _require(connection.is_in_transaction() and layout.ref_map.schema_name == copy_target.schema_name)
@@ -763,8 +782,11 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
         == {artifact.candidate_id for artifact in layout.artifacts}
     )
     async with phase_savepoint(connection):
+        projection_options_by_name = {"index_pool": index_pool, "control_schema": control_schema}
+        if concurrent_index_work is not None:
+            projection_options_by_name["concurrent_index_work"] = concurrent_index_work
         count, enrichment, has_populated_scores = await _build_projection(
-            connection, copy_target, layout, index_pool=index_pool, control_schema=control_schema
+            connection, copy_target, layout, **projection_options_by_name
         )
         qualified_table = compact_identifier(copy_target.schema_name) + "." + TABLE
         indexes = await _index_records(connection, qualified_table)

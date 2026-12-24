@@ -14,6 +14,7 @@ from typing import Any
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
 from process.network_phase_transactions import (
     build_settings_scope,
+    can_commit_phase,
     commit_phase,
     commit_phase_delta,
     current_worker_pool_factory,
@@ -1092,6 +1093,50 @@ async def parallel_index_job_count(
     return len(jobs)
 
 
+async def _run_index_queue_with_coordinator(
+    connection,
+    pool,
+    jobs: Sequence[GeoIndexJob],
+    *,
+    worker_count: int,
+    coordinator_work,
+) -> None:
+    """Run index workers concurrently with coordinator-owned work, preserving primary errors."""
+    index_task = asyncio.create_task(_run_index_queue(pool, jobs, worker_count=worker_count))
+
+    def _raise_if_index_failed() -> None:
+        if not index_task.done():
+            return
+        if index_task.cancelled():
+            current = asyncio.current_task()
+            if current is None or current.cancelling() == 0:
+                raise RuntimeError("Parallel geo-search index queue was cancelled")
+        index_task.result()
+
+    async def _cancel_and_drain_index_task() -> None:
+        if not index_task.done():
+            index_task.cancel()
+        with contextlib.suppress(BaseException):
+            await index_task
+
+    try:
+        await coordinator_work(_raise_if_index_failed)
+        _raise_if_index_failed()
+        if not index_task.done():
+            # Release coordinator locks/xmin and protect the waiting transaction while remaining indexes finish.
+            await commit_phase(connection)
+            await disable_coordinator_timeouts(connection)
+        await index_task
+        _raise_if_index_failed()
+    except BaseException as exc:
+        await drain_operation(_cancel_and_drain_index_task(), preserve_cancellation=True)
+        if isinstance(exc, asyncio.CancelledError):
+            current = asyncio.current_task()
+            if current is None or current.cancelling() == 0:
+                raise RuntimeError("Parallel geo-search index queue was cancelled") from None
+        raise
+
+
 async def build_geo_search_indexes_parallel(
     connection,
     qualified_table: str,
@@ -1099,13 +1144,37 @@ async def build_geo_search_indexes_parallel(
     *,
     table_name: str,
     index_pool=None,
+    coordinator_work=None,
 ) -> int:
     """Build geo-search indexes in parallel when a phase commit publishes the table; return built count."""
-    built_count = await parallel_index_job_count(
-        connection, jobs, max_workers=_INDEX_WORKER_COUNT, index_pool=index_pool
-    )
-    if not built_count:
-        return 0
+    if coordinator_work is None:
+        built_count = await parallel_index_job_count(
+            connection, jobs, max_workers=_INDEX_WORKER_COUNT, index_pool=index_pool
+        )
+        if not built_count:
+            return 0
+    else:
+        pool_factory = current_worker_pool_factory() if index_pool is None else None
+        if not jobs or (index_pool is None and pool_factory is None) or not can_commit_phase(connection):
+            return 0
+        # Populate planner statistics before taking SHARE locks so overlapped readers get accurate plans.
+        await connection.execute(f"ANALYZE {qualified_table}")
+        if not await commit_phase_delta(connection):
+            return 0
+        await disable_coordinator_timeouts(connection)
+        worker_count = max(1, min(_INDEX_WORKER_COUNT, len(jobs)))
+        if index_pool is not None:
+            await _run_index_queue_with_coordinator(
+                connection, index_pool, jobs, worker_count=worker_count, coordinator_work=coordinator_work
+            )
+        else:
+            assert pool_factory is not None
+            async with pool_factory(max_workers=worker_count) as pool:
+                await _run_index_queue_with_coordinator(
+                    connection, pool, jobs, worker_count=worker_count, coordinator_work=coordinator_work
+                )
+        await commit_phase(connection)
+        built_count = len(jobs)
     await connection.execute(f"ALTER TABLE {qualified_table} ADD PRIMARY KEY USING INDEX {table_name}_pkey")
     await connection.execute(f"ANALYZE {qualified_table}")
     return built_count

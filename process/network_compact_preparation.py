@@ -17,7 +17,13 @@ from process.network_compact_readiness import COMPONENT, _require, compact_index
 from process.network_membership_candidate_lifecycle import _locked_candidate
 from process.network_membership_slices import PinnedMembershipSlices, _prepare_slices
 from process.network_membership_validation import _scope_report, validate_network_candidate_work
-from process.network_phase_transactions import commit_phase, phase_address_heap, pin_phase_address
+from process.network_phase_transactions import (
+    can_commit_phase,
+    commit_phase,
+    current_worker_pool_factory,
+    phase_address_heap,
+    pin_phase_address,
+)
 from process.registry_network_import_progress import network_publication_step
 from process.registry_typed_membership_parity import is_typed_candidate
 
@@ -148,6 +154,41 @@ async def _validated_slices(connection, copy_target, address_source, candidate, 
     return report, slices
 
 
+async def _prepare_geo_search_and_stats(connection, copy_target, layout, *, control_schema, has_independent_stats):
+    """Build geo-search projection and independent stats, overlapping stats population during geo indexing."""
+    from process.network_compact_layout import replace_compact_layout_base
+    from process.network_geo_search import prepare_network_geo_search
+
+    overlapped_stats_layouts = []
+    geo_options_by_name = {"control_schema": control_schema}
+    if has_independent_stats and current_worker_pool_factory() is not None and can_commit_phase(connection):
+
+        async def _populate_overlapped_stats(check_abort) -> None:
+            from process.network_stats import populate_network_stats_tables
+
+            stats_layout = replace_compact_layout_base(layout, await phase_address_heap(connection, layout.base))
+            await populate_network_stats_tables(
+                connection, copy_target, stats_layout, is_overlapped=True, check_abort=check_abort
+            )
+            overlapped_stats_layouts.append(stats_layout)
+
+        geo_options_by_name["concurrent_index_work"] = _populate_overlapped_stats
+    geo_search = await prepare_network_geo_search(connection, copy_target, layout, **geo_options_by_name)
+    network_stats = None
+    if geo_search is not None and has_independent_stats:
+        from process.network_stats import finalize_network_stats, prepare_network_stats
+
+        if overlapped_stats_layouts:
+            network_stats = await finalize_network_stats(
+                connection, copy_target, overlapped_stats_layouts[0], is_overlapped=True
+            )
+        else:
+            # The search projection committed; read the pinned heap under its current name.
+            layout = replace_compact_layout_base(layout, await phase_address_heap(connection, layout.base))
+            network_stats = await prepare_network_stats(connection, copy_target, layout)
+    return geo_search, network_stats
+
+
 async def _prepare_address_search(connection, copy_target, offices, slices, control_schema, *, candidate=None):
     """Prepare custom hydration indexes, exact search projection and independent network statistics."""
     if offices.custom is not None:
@@ -164,9 +205,7 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
         CompactEdgeArtifact,
         CompactNetworkLayout,
         bind_compact_slice_contract,
-        replace_compact_layout_base,
     )
-    from process.network_geo_search import prepare_network_geo_search
 
     edge_artifacts = await capture_compact_edge_artifacts(connection, copy_target, control_schema=control_schema)
     slice_ver = getattr(slices, "slice_contract_version", 1)
@@ -180,14 +219,10 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
         slice_ver,
         has_dict_network_ids=(slice_ver == 2),
     )
-    geo_search = await prepare_network_geo_search(connection, copy_target, layout, control_schema=control_schema)
-    network_stats = None
-    if geo_search is not None and candidate is not None and is_independent_network_candidate(candidate):
-        from process.network_stats import prepare_network_stats
-
-        # The search projection committed; read the pinned heap under its current name.
-        layout = replace_compact_layout_base(layout, await phase_address_heap(connection, layout.base))
-        network_stats = await prepare_network_stats(connection, copy_target, layout)
+    has_independent_stats = candidate is not None and is_independent_network_candidate(candidate)
+    geo_search, network_stats = await _prepare_geo_search_and_stats(
+        connection, copy_target, layout, control_schema=control_schema, has_independent_stats=has_independent_stats
+    )
     return edge_artifacts, geo_search, network_stats
 
 

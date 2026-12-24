@@ -247,6 +247,18 @@ async def test_disable_coordinator_timeouts_clears_transaction_and_idle_timeouts
                 assert await conn.fetchval("SHOW transaction_timeout") == "0"
             await asyncio.sleep(0.22)
             assert await conn.fetchval("SELECT 1") == 1
+        # Verify snapshot-free SET LOCAL leaves backend_xmin NULL on a fresh REPEATABLE READ transaction.
+        inspector = await asyncpg.connect(dsn)
+        try:
+            async with conn.transaction(isolation="repeatable_read"):
+                await phases.disable_coordinator_timeouts(conn)
+                backend_xmin = await inspector.fetchval(
+                    "SELECT backend_xmin FROM pg_stat_activity WHERE pid = $1",
+                    conn.get_server_pid(),
+                )
+                assert backend_xmin is None
+        finally:
+            await inspector.close()
     finally:
         await conn.close()
 
@@ -1132,3 +1144,346 @@ async def test_frozen_graph_pool_stream_matches_direct_factored_mapping():
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
         await conn.close()
+
+
+async def _snapshot_geo_and_stats_tables(conn, schema_name: str) -> dict[str, str]:
+    """Return ordered MD5 digests for network_geo_search and all five network_stats tables."""
+    from process.network_stats_contract import (
+        DIM_TABLE,
+        SPECIALTY_TABLE,
+        STATE_SPECIALTY_TABLE,
+        STATE_TABLE,
+        SUMMARY_TABLE,
+    )
+
+    order_by_table = {
+        "network_geo_search": "location_key",
+        DIM_TABLE: "specialty_id",
+        SUMMARY_TABLE: "network_id",
+        STATE_TABLE: "network_id, state_code",
+        SPECIALTY_TABLE: "network_id, specialty_id",
+        STATE_SPECIALTY_TABLE: "network_id, state_code, specialty_id",
+    }
+    digests_by_table: dict[str, str] = {}
+    for table_name, order_cols in order_by_table.items():
+        digests_by_table[table_name] = str(
+            await conn.fetchval(
+                f"SELECT COALESCE(md5(string_agg(row_to_json(t)::text, E'\\n' ORDER BY {order_cols})), '') "
+                f'FROM "{schema_name}".{table_name} t'
+            )
+        )
+    return digests_by_table
+
+
+def _independent_overlap_inputs(fx: _WaveFixture):
+    """Build copy_target, offices, slices, and candidate fixtures for _prepare_address_search tests."""
+    from types import SimpleNamespace
+
+    from process.network_compact_layout import INDEPENDENT_STORAGE, INDEPENDENT_STORAGE_KEY
+
+    copy_target = MembershipCopyTarget(str(UUID(int=1)), str(UUID(int=2)), str(UUID(int=3)), fx.cand_id, fx.cand_schema)
+    offices = SimpleNamespace(
+        custom=None,
+        physical_base=CompactAddressRelation(fx.base_schema, "entity_address_unified"),
+    )
+    slices = SimpleNamespace(slice_contract_version=2)
+    candidate_by_field = {"source_generations": {INDEPENDENT_STORAGE_KEY: INDEPENDENT_STORAGE}}
+    return copy_target, offices, slices, candidate_by_field
+
+
+async def _leftover_stats_stage_count(conn, schema_name: str) -> int:
+    return int(
+        await conn.fetchval(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            r"WHERE n.nspname = $1 AND c.relname LIKE '\_stats\_%' ESCAPE '\'",
+            schema_name,
+        )
+    )
+
+
+def _real_lock_overlap_spies(dsn: str, schema_name: str, orig_index_queue, orig_populate_stats):
+    """Hold a real PostgreSQL SHARE lock on network_geo_search while stats reads it, proving true concurrency."""
+    share_locked = asyncio.Event()
+    stats_read_done = asyncio.Event()
+    pool_metrics_by_name = {"active": 0, "peak": 0}
+    base_pool_factory = _pool_factory(dsn)
+
+    @asynccontextmanager
+    async def _tracking_pool_factory(max_workers: int = 4):
+        pool_metrics_by_name["active"] += 1
+        pool_metrics_by_name["peak"] = max(pool_metrics_by_name["peak"], pool_metrics_by_name["active"])
+        try:
+            async with base_pool_factory(max_workers=max_workers) as pool:
+                yield pool
+        finally:
+            pool_metrics_by_name["active"] -= 1
+
+    async def _share_locked_index_queue(pool, jobs, *, worker_count):
+        if any(job.name == "network_geo_search_gn" for job in jobs):
+            async with pool.acquire() as holder_conn, holder_conn.transaction():
+                await holder_conn.execute(f'LOCK TABLE "{schema_name}".network_geo_search IN SHARE MODE')
+                share_locked.set()
+                await asyncio.wait_for(stats_read_done.wait(), timeout=15.0)
+        return await orig_index_queue(pool, jobs, worker_count=worker_count)
+
+    async def _overlapped_stats_reader(connection, target, layout, *, is_overlapped=False, check_abort=None):
+        if is_overlapped:
+            await asyncio.wait_for(share_locked.wait(), timeout=15.0)
+        result = await orig_populate_stats(
+            connection, target, layout, is_overlapped=is_overlapped, check_abort=check_abort
+        )
+        if is_overlapped:
+            stats_read_done.set()
+        return result
+
+    return (
+        _tracking_pool_factory,
+        _share_locked_index_queue,
+        _overlapped_stats_reader,
+        share_locked,
+        stats_read_done,
+        pool_metrics_by_name,
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlapped_stats_and_geo_indexes_true_concurrency_and_parity(monkeypatch):
+    """Verify real PG SHARE-lock overlap with stats reads, single active pool, and bit-for-bit parity."""
+    from process import network_compact_preparation as compact_prep
+    from process import registry_network_import_progress as import_progress
+
+    dsn = _test_dsn()
+    async with _wave_fixture(dsn) as (conn, fx):
+        await _seed_network_stats_reference_tables(conn, fx)
+        copy_target, offices, slices, candidate_by_field = _independent_overlap_inputs(fx)
+
+        async def _fake_artifacts(*_args, **_kwargs):
+            return [{"candidate_id": fx.cand_id, "schema_name": fx.cand_schema}]
+
+        monkeypatch.setattr(compact_prep, "capture_compact_edge_artifacts", _fake_artifacts)
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            _, seq_geo, seq_stats = await compact_prep._prepare_address_search(
+                conn, copy_target, offices, slices, fx.ctrl_schema, candidate=candidate_by_field
+            )
+        seq_digests_by_table = await _snapshot_geo_and_stats_tables(conn, fx.cand_schema)
+
+        (
+            tracking_pool_factory,
+            share_locked_index_queue,
+            overlapped_stats_reader,
+            share_locked,
+            stats_read_done,
+            pool_metrics_by_name,
+        ) = _real_lock_overlap_spies(
+            dsn, fx.cand_schema, geo_parallel._run_index_queue, network_stats.populate_network_stats_tables
+        )
+        recorded_steps: list[str] = []
+
+        async def _record_step(label, **_kwargs):
+            recorded_steps.append(label)
+
+        monkeypatch.setattr(geo_parallel, "_run_index_queue", share_locked_index_queue)
+        monkeypatch.setattr(network_stats, "populate_network_stats_tables", overlapped_stats_reader)
+        monkeypatch.setattr(import_progress, "network_publication_step", _record_step)
+
+        with phases.network_worker_pool_factory(tracking_pool_factory):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                _, par_geo, par_stats = await compact_prep._prepare_address_search(
+                    conn, copy_target, offices, slices, fx.ctrl_schema, candidate=candidate_by_field
+                )
+        par_digests_by_table = await _snapshot_geo_and_stats_tables(conn, fx.cand_schema)
+        assert share_locked.is_set() and stats_read_done.is_set()
+        assert pool_metrics_by_name["peak"] == 1
+        assert recorded_steps[-1] == "Building network statistics"
+        assert "Building geographic search index" in recorded_steps
+        assert par_geo["sha256"] == seq_geo["sha256"] and par_stats["sha256"] == seq_stats["sha256"]
+        assert par_digests_by_table == seq_digests_by_table
+        assert await _leftover_stats_stage_count(conn, fx.cand_schema) == 0
+
+
+@pytest.mark.asyncio
+async def test_overlapped_index_failure_propagates_and_cleans_committed_stage_tables(monkeypatch):
+    """Verify index failure propagates cleanly after stats committed stage tables and rollback removes them."""
+    from process import network_compact_preparation as compact_prep
+
+    dsn = _test_dsn()
+    async with _wave_fixture(dsn) as (conn, fx):
+        await _seed_network_stats_reference_tables(conn, fx)
+        copy_target, offices, slices, candidate_by_field = _independent_overlap_inputs(fx)
+
+        async def _fake_artifacts(*_args, **_kwargs):
+            return [{"candidate_id": fx.cand_id, "schema_name": fx.cand_schema}]
+
+        stage_committed = asyncio.Event()
+        observed_stage_counts: list[int] = []
+        orig_index_queue = geo_parallel._run_index_queue
+        orig_populate_dim = network_stats._populate_specialty_dimension
+
+        async def _fail_index_after_stage(pool, jobs, *, worker_count):
+            if any(job.name == "network_geo_search_gn" for job in jobs):
+                await asyncio.wait_for(stage_committed.wait(), timeout=15.0)
+                raise RuntimeError("injected_geo_index_failure")
+            return await orig_index_queue(pool, jobs, worker_count=worker_count)
+
+        async def _commit_stage_then_signal(connection, schema_name, layout):
+            await orig_populate_dim(connection, schema_name, layout)
+            await phases.commit_phase(connection)
+            observed_stage_counts.append(await _leftover_stats_stage_count(connection, schema_name))
+            stage_committed.set()
+
+        monkeypatch.setattr(compact_prep, "capture_compact_edge_artifacts", _fake_artifacts)
+        monkeypatch.setattr(geo_parallel, "_run_index_queue", _fail_index_after_stage)
+        monkeypatch.setattr(network_stats, "_select_native_stats_aggregator", lambda _conn: None)
+        monkeypatch.setattr(network_stats, "_populate_specialty_dimension", _commit_stage_then_signal)
+        with (
+            phases.network_worker_pool_factory(_pool_factory(dsn)),
+            pytest.raises(RuntimeError, match="injected_geo_index_failure"),
+        ):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                await compact_prep._prepare_address_search(
+                    conn, copy_target, offices, slices, fx.ctrl_schema, candidate=candidate_by_field
+                )
+        assert observed_stage_counts and observed_stage_counts[0] > 0
+        assert await _leftover_stats_stage_count(conn, fx.cand_schema) == 0
+
+
+@pytest.mark.asyncio
+async def test_overlapped_stats_failure_awaits_full_index_drain_and_cleans_stages(monkeypatch):
+    """Verify stats failure waits for async index cancellation unwind before pool closes and cleans stages."""
+    from process import network_compact_preparation as compact_prep
+
+    dsn = _test_dsn()
+    async with _wave_fixture(dsn) as (conn, fx):
+        await _seed_network_stats_reference_tables(conn, fx)
+        copy_target, offices, slices, candidate_by_field = _independent_overlap_inputs(fx)
+
+        async def _fake_artifacts(*_args, **_kwargs):
+            return [{"candidate_id": fx.cand_id, "schema_name": fx.cand_schema}]
+
+        worker_started = asyncio.Event()
+        worker_drained = asyncio.Event()
+        drained_flags: list[bool] = []
+        observed_stage_counts: list[int] = []
+        orig_populate_dim = network_stats._populate_specialty_dimension
+        base_pool_factory = _pool_factory(dsn)
+
+        @asynccontextmanager
+        async def _assert_drained_pool_factory(max_workers: int = 4):
+            async with base_pool_factory(max_workers=max_workers) as pool:
+                try:
+                    yield pool
+                finally:
+                    if worker_started.is_set():
+                        drained_flags.append(worker_drained.is_set())
+
+        async def _slow_unwind_queue(_pool, jobs, *, worker_count):
+            if any(job.name == "network_geo_search_gn" for job in jobs):
+                worker_started.set()
+                try:
+                    await asyncio.sleep(30.0)
+                finally:
+                    await asyncio.sleep(0.05)
+                    worker_drained.set()
+
+        async def _fail_stats_after_stage(connection, schema_name, layout):
+            await orig_populate_dim(connection, schema_name, layout)
+            await phases.commit_phase(connection)
+            observed_stage_counts.append(await _leftover_stats_stage_count(connection, schema_name))
+            raise ValueError("injected_stats_failure")
+
+        monkeypatch.setattr(compact_prep, "capture_compact_edge_artifacts", _fake_artifacts)
+        monkeypatch.setattr(geo_parallel, "_run_index_queue", _slow_unwind_queue)
+        monkeypatch.setattr(network_stats, "_select_native_stats_aggregator", lambda _conn: None)
+        monkeypatch.setattr(network_stats, "_populate_specialty_dimension", _fail_stats_after_stage)
+        with (
+            phases.network_worker_pool_factory(_assert_drained_pool_factory),
+            pytest.raises(ValueError, match="injected_stats_failure"),
+        ):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                await compact_prep._prepare_address_search(
+                    conn, copy_target, offices, slices, fx.ctrl_schema, candidate=candidate_by_field
+                )
+        assert drained_flags == [True]
+        assert observed_stage_counts and observed_stage_counts[0] > 0
+        assert await _leftover_stats_stage_count(conn, fx.cand_schema) == 0
+
+
+@pytest.mark.asyncio
+async def test_overlapped_post_stats_commit_failure_drains_and_rejects_cancelled_worker(monkeypatch):
+    """Verify post-stats commit failure drains workers, unrequested worker cancellation raises RuntimeError, and idle stats fails."""
+    from process.network_stats_contract import NetworkStatsError
+
+    dsn = _test_dsn()
+    async with _wave_fixture(dsn) as (conn, fx):
+        copy_target, _, _, _ = _independent_overlap_inputs(fx)
+        layout = CompactNetworkLayout(
+            CompactAddressRelation(fx.cand_schema, "network_slice_ref"),
+            CompactAddressRelation(fx.base_schema, "entity_address_unified"),
+            (CompactEdgeArtifact(fx.cand_id, fx.cand_schema),),
+        )
+        with pytest.raises(NetworkStatsError):
+            await network_stats.prepare_network_stats(conn, copy_target, layout)
+
+        worker_drained = asyncio.Event()
+
+        async def _blocking_index_queue(_pool, _jobs, *, worker_count):
+            try:
+                await asyncio.sleep(30.0)
+            finally:
+                await asyncio.sleep(0.05)
+                worker_drained.set()
+
+        async def _failing_commit(_conn):
+            raise RuntimeError("post_stats_commit_failed")
+
+        async def _noop_coordinator(_check_abort):
+            await asyncio.sleep(0)
+
+        with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="post_stats_commit_failed"):
+            patch.setattr(geo_parallel, "_run_index_queue", _blocking_index_queue)
+            patch.setattr(geo_parallel, "commit_phase", _failing_commit)
+            await geo_parallel._run_index_queue_with_coordinator(
+                conn, None, (), worker_count=1, coordinator_work=_noop_coordinator
+            )
+        assert worker_drained.is_set()
+
+        async def _self_cancelling_queue(_pool, _jobs, *, worker_count):
+            raise asyncio.CancelledError()
+
+        with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="cancelled"):
+            patch.setattr(geo_parallel, "_run_index_queue", _self_cancelling_queue)
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                await geo_parallel._run_index_queue_with_coordinator(
+                    conn, None, (), worker_count=1, coordinator_work=_noop_coordinator
+                )
+
+
+@pytest.mark.asyncio
+async def test_overlapped_stats_respects_held_phase_without_opening_worker_pool(monkeypatch):
+    """Verify held_phase skips overlap and runs sequential geo_search and stats without opening worker pools."""
+    from process import network_compact_preparation as compact_prep
+
+    dsn = _test_dsn()
+    async with _wave_fixture(dsn) as (conn, fx):
+        await _seed_network_stats_reference_tables(conn, fx)
+        copy_target, offices, slices, candidate_by_field = _independent_overlap_inputs(fx)
+        opened_pools: list[int] = []
+
+        @asynccontextmanager
+        async def _forbidden_pool_factory(max_workers: int = 4):
+            opened_pools.append(max_workers)
+            raise AssertionError("Worker pool must not open under held_phase")
+            yield  # pragma: no cover
+
+        async def _fake_artifacts(*_args, **_kwargs):
+            return [{"candidate_id": fx.cand_id, "schema_name": fx.cand_schema}]
+
+        monkeypatch.setattr(compact_prep, "capture_compact_edge_artifacts", _fake_artifacts)
+        with phases.network_worker_pool_factory(_forbidden_pool_factory):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                with phases.held_phase(conn):
+                    _, held_geo, held_stats = await compact_prep._prepare_address_search(
+                        conn, copy_target, offices, slices, fx.ctrl_schema, candidate=candidate_by_field
+                    )
+        assert opened_pools == []
+        assert held_geo is not None and held_stats is not None

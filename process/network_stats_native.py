@@ -12,7 +12,11 @@ from uuid import UUID
 from process.network_compact_layout import CompactNetworkLayout, compact_identifier, with_optional_address_county
 from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
 from process.network_geo_search import TABLE as GEO_SEARCH_TABLE
-from process.network_phase_transactions import commit_phase, phase_address_heap
+from process.network_phase_transactions import (
+    commit_phase_delta,
+    disable_coordinator_timeouts,
+    phase_address_heap,
+)
 from process.network_provider_only_projection import TABLE_NAME as PROVIDER_ONLY_TABLE
 from process.network_stats_contract import DIM_TABLE, PRIMARY_CARE_CODES, ROLLUP_SPECS, require_stats_condition
 from process.network_stats_sql import (
@@ -48,6 +52,12 @@ class DirectStatsHooks:
     has_column: Any
     network_batches: Any
     copy_outputs: Any
+    check_abort: Any = None
+
+
+def _check_abort(hooks: DirectStatsHooks) -> None:
+    if hooks.check_abort is not None:
+        hooks.check_abort()
 
 
 def _qualified(schema_name: str, table_name: str) -> str:
@@ -143,6 +153,12 @@ async def _insert_missing_fallback_dim(connection, schema_name: str, geo_tax_cod
     )
 
 
+async def _commit_stats_phase(connection) -> None:
+    """Commit the active phase and re-disable transaction timeouts when a restart occurred."""
+    if await commit_phase_delta(connection):
+        await disable_coordinator_timeouts(connection)
+
+
 async def _populate_specialty_dim_direct(
     connection, schema_name: str, layout: CompactNetworkLayout, resolve_reference_relation
 ) -> None:
@@ -173,7 +189,7 @@ async def _populate_specialty_dim_direct(
     await _insert_missing_fallback_dim(connection, schema_name, geo_tax_codes)
     _insert_fallback, insert_fallback_map = fallback_dim_and_map_sql(schema_name, geo_table)
     await connection.execute(insert_fallback_map)
-    await commit_phase(connection)
+    await _commit_stats_phase(connection)
 
 
 async def _has_any_network_inputs(connection, schema_name: str, *, has_provider_only: bool) -> bool:
@@ -234,7 +250,7 @@ async def _stream_offices_and_dict(
         consume=aggregator.feed_office_raw_bytes,
     )
     if county_join or did_pin_base:
-        await commit_phase(connection)
+        await _commit_stats_phase(connection)
     if layout.slice_contract_version == 2:
         dict_table = _qualified(schema_name, "network_office_dict")
         await copy_from_query_to_consumer(
@@ -293,7 +309,7 @@ async def _enrich_candidate_npis(
                 connection, npi_tax_stream_sql(npi_tax_relation), consume=aggregator.feed_npi_tax_bytes
             )
         if npi_relation is not None or npi_tax_relation is not None:
-            await commit_phase(connection)
+            await _commit_stats_phase(connection)
     await drain_operation(asyncio.to_thread(aggregator.finalize_npi_refs), preserve_cancellation=True)
     log_substep_elapsed(
         "stats_ref_stream", time.monotonic() - ref_started, metrics={"candidate_npis": aggregator.distinct_npi_count()}
@@ -347,12 +363,14 @@ async def run_direct_native_stats(
 ) -> None:
     """Build all candidate network statistics directly via Rust COPY without NPI/PO staging tables."""
     await _populate_specialty_dim_direct(connection, schema_name, layout, hooks.resolve_reference_relation)
+    _check_abort(hooks)
     po_source = _qualified(schema_name, PROVIDER_ONLY_TABLE)
     has_provider_only = bool(await connection.fetchval("SELECT to_regclass($1::text) IS NOT NULL", po_source))
     if not await _has_any_network_inputs(connection, schema_name, has_provider_only=has_provider_only):
         return
     aggregator = aggregator_cls([artifact.candidate_id for artifact in layout.artifacts])
     await _stream_offices_and_dict(connection, schema_name, layout, aggregator, hooks.has_column)
+    _check_abort(hooks)
     batches = await _stream_po_and_compute_batches(
         connection,
         schema_name,
@@ -363,10 +381,12 @@ async def run_direct_native_stats(
     )
     if not batches:
         return
+    _check_abort(hooks)
     await _enrich_candidate_npis(connection, layout, aggregator, hooks.resolve_reference_relation)
     is_single_batch = len(batches) == 1
     stream_s, agg_s, copy_s = 0.0, 0.0, 0.0
     for net_range in batches:
+        _check_abort(hooks)
         step_started = time.monotonic()
         if has_provider_only:
             lo_net, hi_net = (1, _SINGLE_BATCH_MAX_NET_ID) if is_single_batch else net_range
