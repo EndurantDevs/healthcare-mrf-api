@@ -227,17 +227,17 @@ def test_imported_search_keeps_eligible_scope_before_score_filter_and_order(monk
         materialization = " MATERIALIZED" if required else ""
         eligible, remainder = sql.split("custom_import_provider_relation AS" + materialization + " (", 1)
         assert ("custom_import_provider_relation AS MATERIALIZED" in sql) is required
-        assert nearby.search_table_sql in eligible and "SELECT DISTINCT ON" in eligible
+        assert nearby.search_table_sql in eligible
+        assert ("SELECT DISTINCT ON" in eligible) is (not required)
+        assert ("SELECT DISTINCT ON" in remainder) is required
         assert "LIMIT" not in eligible
-        assert sql.index("LIMIT") < sql.index("hydrated_geo AS MATERIALIZED")
+        assert sql.index("SELECT DISTINCT ON") < sql.index("LIMIT") < sql.index("hydrated_geo AS MATERIALIZED")
         assert relation in remainder
         assert qualified_relation_sql(projection.schema_name, projection.table_name) in sql
-        unordered_membership = (
-            "native_eligible_geo.npi_code::text IN (SELECT entity_value FROM custom_import_provider_relation)) IS TRUE"
-        )
+        filtered_membership = "a.npi_code::text IN (SELECT entity_value FROM custom_import_provider_relation)) IS TRUE"
         guarded_full_join = "FULL JOIN custom_import_provider_relation AS imported"
         required_match_filter = "AND joined._custom_import_entity_value IS NOT NULL"
-        assert (unordered_membership in sql) is (required and direction is None)
+        assert (filtered_membership in sql) is required
         assert (guarded_full_join in sql) is (required and direction is not None)
         assert (required_match_filter in sql) is (required and direction is not None)
         assert ("LEFT JOIN custom_import_provider_relation AS imported" in sql) is (

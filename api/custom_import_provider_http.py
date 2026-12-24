@@ -19,7 +19,11 @@ from api.custom_import_provider_network import (
     provider_network_read_scope,
     provider_network_response,
 )
-from api.custom_import_provider_sql import ProviderImportQuery, compile_npi_entity_relation
+from api.custom_import_provider_sql import (
+    ProviderImportQuery,
+    compile_npi_entity_prefilter,
+    compile_npi_entity_relation,
+)
 from api.endpoint.pagination import _parse_non_negative_int
 from api.signed_request_reader import signed_request_reader
 from process.custom_import.read_contracts import (
@@ -111,7 +115,11 @@ class _ProviderScopePreparer:
 
         prepared = await self.prepare(native_entity_scope)
         return ProviderImportQuery(
-            prepared, compile_npi_entity_relation(prepared.statement), self.query.require_match, has_native_scope=True
+            prepared,
+            compile_npi_entity_relation(prepared.statement),
+            self.query.require_match,
+            has_native_scope=True,
+            prefilter_compiled=compile_npi_entity_prefilter(prepared.prefilter),
         )
 
 

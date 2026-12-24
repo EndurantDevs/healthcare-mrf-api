@@ -393,18 +393,15 @@ def _eligible_projected_columns(nearby: Any, row_keys: tuple[str, ...]) -> tuple
     return tuple(dict.fromkeys(("npi", "address_key", "geo", "type", *score_cols, *office_cols, *row_keys)))
 
 
-def projected_full_join_eligible_cte(
+def _full_join_scope_from_where(
     nearby: Any,
     scope: tuple[str, str, str],
     *,
-    relation_name: str,
     geo_source: str,
     filters: str,
     radius: str,
     row_keys: tuple[str, ...],
-    tiebreaker: str,
-) -> str:
-    """Build the eligible-geo CTE with a hash-forced FULL JOIN on provider_geo_search."""
+) -> tuple[str, str, str]:
     scope_cte, scope_name, deferred_exists = scope
     projected_columns = _eligible_projected_columns(nearby, row_keys)
     local_columns = ", ".join(f"a.{column}" for column in projected_columns)
@@ -418,6 +415,58 @@ def projected_full_join_eligible_cte(
         "          OFFSET 0\n      ) AS a"
     )
     where_sql = f"a.npi IS NOT NULL\n       AND a._scope_npi IS NOT NULL{deferred_exists}"
+    return scope_cte, joined_from, where_sql
+
+
+def projected_full_join_raw_geo_cte(
+    nearby: Any,
+    scope: tuple[str, str, str],
+    *,
+    relation_name: str,
+    geo_source: str,
+    filters: str,
+    radius: str,
+    row_keys: tuple[str, ...],
+) -> str:
+    """Build an uncollapsed eligible-geo CTE with a hash-forced FULL JOIN on provider_geo_search."""
+    from api.provider_geo_import_sql import RawGeoCteSpec, render_raw_geo_cte_sql
+
+    scope_cte, joined_from, where_sql = _full_join_scope_from_where(
+        nearby, scope, geo_source=geo_source, filters=filters, radius=radius, row_keys=row_keys
+    )
+    score_expr = "a.address_score" if nearby.search_has_address_score else None
+    return render_raw_geo_cte_sql(
+        RawGeoCteSpec(
+            nearby=nearby,
+            preceding_ctes=f"{scope_cte},\n",
+            relation_name=relation_name,
+            npi_column="a.npi",
+            geography="a.geo",
+            from_sql=joined_from,
+            where_sql=where_sql,
+            row_keys=row_keys,
+            score_expr=score_expr,
+            calibrated_score_expr=score_expr,
+        )
+    )
+
+
+def projected_full_join_eligible_cte(
+    nearby: Any,
+    scope: tuple[str, str, str],
+    *,
+    relation_name: str,
+    geo_source: str,
+    filters: str,
+    radius: str,
+    row_keys: tuple[str, ...],
+    tiebreaker: str,
+) -> str:
+    """Build the eligible-geo CTE with a hash-forced FULL JOIN on provider_geo_search."""
+    scope_cte, joined_from, where_sql = _full_join_scope_from_where(
+        nearby, scope, geo_source=geo_source, filters=filters, radius=radius, row_keys=row_keys
+    )
+    score_expr = "a.address_score" if nearby.search_has_address_score else None
     office_page_cols = nearby_office_page_columns(nearby, alias="a")
     if getattr(nearby, "use_office_identity", False):
         return render_office_eligible_cte_sql(
@@ -431,8 +480,8 @@ def projected_full_join_eligible_cte(
                 where_sql,
                 row_keys,
                 office_page_cols,
-                "a.address_score" if nearby.search_has_address_score else None,
-                "a.address_score" if nearby.search_has_address_score else None,
+                score_expr,
+                score_expr,
             )
         )
     address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
@@ -850,6 +899,46 @@ SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
  ORDER BY hydrated_geo._geo_page_position ASC, hydrated_geo.npi_code ASC, hydrated_geo.address_key ASC;"""
 
 
+def projected_unscoped_name_raw_geo_cte(
+    nearby: Any,
+    scope: tuple[str, str, bool],
+    *,
+    relation_name: str,
+    filters: str,
+    lookup_filters: str,
+    radius: str,
+    row_keys: tuple[str, ...],
+) -> str:
+    """Build an uncollapsed eligible-geo CTE for unscoped name-filtered imported geo queries."""
+    from api.provider_geo_import_sql import RawGeoCteSpec, render_raw_geo_cte_sql
+
+    _local_extra, deferred_exists, use_capped_probe = scope
+    local_columns = ", ".join(f"a.{column}" for column in _eligible_projected_columns(nearby, row_keys))
+    ctes, from_sql = _unscoped_name_source_ctes(
+        nearby,
+        columns=local_columns,
+        predicates=f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){filters}",
+        lookup_predicates=f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){lookup_filters}",
+        deferred_exists=deferred_exists,
+        use_capped_probe=use_capped_probe,
+    )
+    score_expr = "a.address_score" if nearby.search_has_address_score else None
+    return render_raw_geo_cte_sql(
+        RawGeoCteSpec(
+            nearby=nearby,
+            preceding_ctes=f"{ctes},\n",
+            relation_name=relation_name,
+            npi_column="a.npi",
+            geography="a.geo",
+            from_sql=from_sql,
+            where_sql=f"TRUE{deferred_exists}",
+            row_keys=row_keys,
+            score_expr=score_expr,
+            calibrated_score_expr=score_expr,
+        )
+    )
+
+
 def projected_unscoped_name_eligible_cte(
     nearby: Any,
     scope: tuple[str, str, bool],
@@ -872,6 +961,7 @@ def projected_unscoped_name_eligible_cte(
         deferred_exists=deferred_exists,
         use_capped_probe=use_capped_probe,
     )
+    score_expr = "a.address_score" if nearby.search_has_address_score else None
     office_page_cols = nearby_office_page_columns(nearby, alias="a")
     if getattr(nearby, "use_office_identity", False):
         return render_office_eligible_cte_sql(
@@ -885,8 +975,8 @@ def projected_unscoped_name_eligible_cte(
                 f"TRUE{deferred_exists}",
                 row_keys,
                 office_page_cols,
-                "a.address_score" if nearby.search_has_address_score else None,
-                "a.address_score" if nearby.search_has_address_score else None,
+                score_expr,
+                score_expr,
             )
         )
     address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)

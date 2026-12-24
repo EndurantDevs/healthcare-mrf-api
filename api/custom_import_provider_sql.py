@@ -14,10 +14,12 @@ from sqlalchemy.engine import BindTyping
 from sqlalchemy.sql.elements import BindParameter
 from sqlalchemy.sql.selectable import Select
 
-from process.custom_import.read_core import PreparedNpiEntityRelation
+from process.custom_import.read_core import NpiEntityPrefilter, PreparedNpiEntityRelation
 
 _PARAMETER_PREFIX = "__custom_import_"
 SECONDARY_ORDER_PARAMETER_PREFIX = "__custom_import_ord_"
+PREFILTER_PARAMETER_PREFIX = "__custom_import_pre_"
+PREFILTER_ENTITY_PARAMETER_PREFIX = "__custom_import_pre_ent_"
 
 
 class _CustomImportRelationCompiler(PGCompiler):
@@ -66,6 +68,19 @@ class CompiledNpiEntityRelation:
 
 
 @dataclass(frozen=True, slots=True)
+class CompiledNpiEntityPrefilter:
+    """Compiled bounded candidate-NPI prefilter fragments with disjoint bind parameters."""
+
+    binding_rows: CompiledNpiEntityRelation
+    entity_lookup: CompiledNpiEntityRelation
+
+    @property
+    def typed_binds(self) -> tuple[BindParameter[Any], ...]:
+        """Return typed SQL bind parameters for both prefilter fragments."""
+        return self.binding_rows.typed_binds + self.entity_lookup.typed_binds
+
+
+@dataclass(frozen=True, slots=True)
 class ComposedOrderTerm:
     """One ordered sort key contributed by either the primary or secondary order import."""
 
@@ -88,6 +103,7 @@ class ProviderImportQuery:
     secondary_prepared: PreparedNpiEntityRelation | None = None
     secondary_compiled: CompiledNpiEntityRelation | None = None
     composed_order_terms: tuple[ComposedOrderTerm, ...] = ()
+    prefilter_compiled: CompiledNpiEntityPrefilter | None = None
 
     def __post_init__(self):
         # The normalized grouped or absent-false plan owns membership for native composition.
@@ -200,6 +216,22 @@ def compile_npi_entity_relation(
     )
 
 
+def compile_npi_entity_prefilter(
+    prefilter: NpiEntityPrefilter | None,
+) -> CompiledNpiEntityPrefilter | None:
+    """Compile optional read-core prefilter statements with disjoint parameter prefixes."""
+    if prefilter is None:
+        return None
+    return CompiledNpiEntityPrefilter(
+        binding_rows=compile_npi_entity_relation(
+            prefilter.binding_rows_statement, parameter_prefix=PREFILTER_PARAMETER_PREFIX
+        ),
+        entity_lookup=compile_npi_entity_relation(
+            prefilter.entity_lookup_statement, parameter_prefix=PREFILTER_ENTITY_PARAMETER_PREFIX
+        ),
+    )
+
+
 def merge_native_params(
     native_params: Mapping[str, object],
     relation: CompiledNpiEntityRelation,
@@ -212,10 +244,14 @@ def merge_native_params(
 
 
 __all__ = (
+    "CompiledNpiEntityPrefilter",
     "CompiledNpiEntityRelation",
     "ComposedOrderTerm",
+    "PREFILTER_ENTITY_PARAMETER_PREFIX",
+    "PREFILTER_PARAMETER_PREFIX",
     "ProviderImportQuery",
     "SECONDARY_ORDER_PARAMETER_PREFIX",
+    "compile_npi_entity_prefilter",
     "compile_npi_entity_relation",
     "merge_native_params",
 )

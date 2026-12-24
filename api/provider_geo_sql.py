@@ -14,6 +14,20 @@ from sanic.exceptions import InvalidUsage
 from sqlalchemy import BigInteger, bindparam, column, select, table, text
 
 from api.custom_import_provider_sql import ProviderImportQuery, merge_native_params
+from api.provider_geo_import_sql import (
+    COLLAPSED_GEO_RELATION,
+    FilteredCollapseSpec,
+    ImportPrefilterPlan,
+    PrefilterSourceSpec,
+    RawGeoCteSpec,
+    raw_geo_output_columns,
+    raw_geo_projection_sql,
+    render_filtered_collapse_cte_sql,
+    render_prefiltered_raw_geo_cte_sql,
+    render_raw_geo_cte_sql,
+    resolve_import_prefilter_plan,
+    should_defer_geo_collapse,
+)
 from api.provider_geo_office import (
     OfficeEligibleCteSpec,
     nearby_cursor_key_column,
@@ -36,10 +50,12 @@ from api.provider_geo_scope_sql import (
     projected_full_join_count_sql,
     projected_full_join_eligible_cte,
     projected_full_join_page_sql,
+    projected_full_join_raw_geo_cte,
     projected_knn_name_page_sql,
     projected_unscoped_name_count_sql,
     projected_unscoped_name_eligible_cte,
     projected_unscoped_name_page_sql,
+    projected_unscoped_name_raw_geo_cte,
     search_scope_cte,
     unscoped_name_scope,
 )
@@ -256,38 +272,159 @@ def build_imported_geo_statements(
     ):
         raise ValueError("custom-import geo ordering is required")
 
-    parameters_by_name, normalized_anchor = _imported_geo_page_parameters(import_context, imported_query)
-    common_ctes = _common_ctes(
+    effective_nearby, is_spatial_first, scoped_nearby, deferred_provider_sql = _prepare_imported_geo_nearby(
         import_context=import_context,
         nearby=imported_query.nearby,
         plan_member_sql=plan_member_sql,
         extra_filters=extra_filters,
         legacy_page_clauses=legacy_page_clauses,
     )
-    count = _statement(f"WITH {common_ctes}\nSELECT COUNT(*) AS total_count\n  FROM selected_geo", import_context)
+    prefilter_plan = _resolve_geo_prefilter_plan(
+        import_context=import_context,
+        nearby=effective_nearby,
+        native_parameters=imported_query.native_parameters,
+        plan_member_sql=plan_member_sql,
+        deferred_provider_sql=deferred_provider_sql,
+        spatial_first=is_spatial_first,
+    )
+    parameters_by_name, normalized_anchor = _imported_geo_page_parameters(
+        import_context, imported_query, prefilter_plan=prefilter_plan
+    )
+    common_ctes = _common_ctes(
+        import_context=import_context,
+        nearby=effective_nearby,
+        scoped_nearby=scoped_nearby,
+        deferred_provider_sql=deferred_provider_sql,
+        is_spatial_first=is_spatial_first,
+        prefilter_plan=prefilter_plan,
+    )
+    return _assemble_imported_geo_statements(
+        common_ctes,
+        import_context,
+        imported_query.nearby,
+        parameters_by_name=parameters_by_name,
+        normalized_anchor=normalized_anchor,
+        include_total=include_total,
+        prefilter_plan=prefilter_plan,
+    )
+
+
+def _assemble_imported_geo_statements(
+    common_ctes: str,
+    import_context: ProviderImportQuery,
+    nearby: NearbySqlQuery,
+    *,
+    parameters_by_name: Mapping[str, object],
+    normalized_anchor: tuple[str, str] | None,
+    include_total: bool,
+    prefilter_plan: ImportPrefilterPlan | None,
+) -> ImportedGeoStatements:
+    """Assemble exact count, optional anchor verification, and page statements."""
+    count = _statement(
+        f"WITH {common_ctes}\nSELECT COUNT(*) AS total_count\n  FROM selected_geo",
+        import_context,
+        prefilter_plan=prefilter_plan,
+    )
     if normalized_anchor is None:
         page = _page_statement(
-            common_ctes, import_context, imported_query.nearby, has_anchor=False, include_total=include_total
+            common_ctes,
+            import_context,
+            nearby,
+            has_anchor=False,
+            include_total=include_total,
+            prefilter_plan=prefilter_plan,
         )
         return ImportedGeoStatements(count=count, page=page, anchor=None, parameters=parameters_by_name)
-
-    anchor_ctes = _anchor_ctes(imported_query.nearby)
+    anchor_ctes = _anchor_ctes(nearby)
     anchor = _statement(
         f"WITH {common_ctes},\n{anchor_ctes}\nSELECT COUNT(*) AS anchor_count\n  FROM cursor_anchor_rows",
         import_context,
+        prefilter_plan=prefilter_plan,
     )
     anchored_ctes = (
         f"{common_ctes},\n{anchor_ctes},\ncursor_anchor AS MATERIALIZED (\n    SELECT * FROM cursor_anchor_rows\n)"
     )
     page = _page_statement(
-        anchored_ctes, import_context, imported_query.nearby, has_anchor=True, include_total=include_total
+        anchored_ctes,
+        import_context,
+        nearby,
+        has_anchor=True,
+        include_total=include_total,
+        prefilter_plan=prefilter_plan,
     )
     return ImportedGeoStatements(count=count, page=page, anchor=anchor, parameters=parameters_by_name)
+
+
+def _prepare_imported_geo_nearby(
+    *,
+    import_context: ProviderImportQuery,
+    nearby: NearbySqlQuery,
+    plan_member_sql: str | None,
+    extra_filters: Sequence[str],
+    legacy_page_clauses: tuple[str, str] | None,
+) -> tuple[NearbySqlQuery, bool, NearbySqlQuery | None, str]:
+    """Resolve effective nearby query, spatial-first flag, and optional deferred provider check."""
+    nearby = nearby.with_legacy_plan_membership(legacy_page_clauses)
+    if nearby.search_provider_facts and plan_member_sql is not None:
+        scoped_clause, _ = nearby_extra_clauses(extra_filters, plan_member_sql, 0)
+        nearby = replace(nearby, extra_clause=scoped_clause, plan_member_sql=plan_member_sql)
+    is_spatial_first = (
+        plan_member_sql is None and import_context.require_match and not import_context.prepared.normalized_order_terms
+    )
+    if nearby.combined_po_branch is not None:
+        return nearby, is_spatial_first, None, ""
+    deferred_split = (
+        _deferred_import_provider_filter(nearby)
+        if import_context.require_match and not import_context.has_native_scope and plan_member_sql is None
+        else None
+    )
+    if deferred_split is None:
+        return nearby, is_spatial_first, None, ""
+    scoped_nearby, deferred_provider_sql = deferred_split
+    return nearby, is_spatial_first, scoped_nearby, deferred_provider_sql
+
+
+def _resolve_geo_prefilter_plan(
+    *,
+    import_context: ProviderImportQuery,
+    nearby: NearbySqlQuery,
+    native_parameters: Mapping[str, object],
+    plan_member_sql: str | None,
+    deferred_provider_sql: str,
+    spatial_first: bool,
+) -> ImportPrefilterPlan | None:
+    """Resolve the optional bounded import-first prefilter plan for eligible projected geo scans."""
+    if not should_defer_geo_collapse(import_context, nearby):
+        return None
+    npi_column, geo_source, filters = _native_geo_source(nearby, spatial_first=spatial_first)
+    raw_projection = raw_geo_projection_sql(
+        nearby,
+        npi_column=npi_column,
+        geography=_nearby_geography(nearby),
+        row_keys=_address_row_key_columns(nearby.address_table_sql),
+        score_expr=nearby_effective_score_expr_sql(nearby, alias="a"),
+        calibrated_score_expr=nearby_calibrated_score_expr_sql(nearby, alias="a"),
+    )
+    return resolve_import_prefilter_plan(
+        import_context,
+        nearby,
+        native_parameters,
+        PrefilterSourceSpec(
+            plan_member_sql=plan_member_sql,
+            deferred_provider_sql=deferred_provider_sql,
+            npi_column=npi_column,
+            geo_source=geo_source,
+            filters=filters,
+            raw_projection=raw_projection,
+        ),
+    )
 
 
 def _imported_geo_page_parameters(
     import_context: ProviderImportQuery,
     imported_query: ImportedGeoQuery,
+    *,
+    prefilter_plan: ImportPrefilterPlan | None = None,
 ) -> tuple[Mapping[str, object], tuple[str, str] | None]:
     """Bind the lookahead and any cursor anchor without mutating request parameters."""
     from api.network_provider_only_npi import apply_po_bbox_parameters
@@ -300,6 +437,9 @@ def _imported_geo_page_parameters(
         parameters_by_name.get("in_long"),
         parameters_by_name.get("radius"),
     )
+    if prefilter_plan is not None:
+        for param_name, param_value in prefilter_plan.bbox_parameters.items():
+            _add_parameter(parameters_by_name, param_name, param_value)
     _add_parameter(parameters_by_name, _PAGE_LIMIT_PARAMETER, imported_query.limit + 1)
     normalized_anchor = _normalized_cursor_anchor(imported_query.cursor_anchor)
     if normalized_anchor is not None:
@@ -308,6 +448,9 @@ def _imported_geo_page_parameters(
     parameters_by_name = _provider_list_parameters(parameters_by_name, import_context)
     if import_context.secondary_compiled is not None:
         parameters_by_name = merge_native_params(parameters_by_name, import_context.secondary_compiled)
+    if prefilter_plan is not None:
+        parameters_by_name = merge_native_params(parameters_by_name, prefilter_plan.prefilter.binding_rows)
+        parameters_by_name = merge_native_params(parameters_by_name, prefilter_plan.prefilter.entity_lookup)
     return MappingProxyType(parameters_by_name), normalized_anchor
 
 
@@ -334,81 +477,149 @@ def _deferred_import_provider_filter(nearby: NearbySqlQuery) -> tuple[NearbySqlQ
     return replace(nearby, extra_clause=a_extra, ilike_clause=""), provider_sql
 
 
-def _import_and_selected_geo_ctes(
+def _deferred_collapse_primary_ctes(
     import_context: ProviderImportQuery,
+    nearby: NearbySqlQuery,
     *,
     materialize_relation: bool,
     deferred_provider_sql: str,
+    primary_target: str,
+    sort_alias_prefix: str,
+) -> str:
+    """Filter raw projected geo rows by required imported NPIs before deduplicating offices."""
+    from api.provider_list_sql import _is_unified_address_table
+
+    row_keys = _address_row_key_columns(nearby.address_table_sql)
+    tiebreaker_col = "location_key" if _is_unified_address_table(nearby.address_table_sql) else "type"
+    has_primary_order = bool(import_context.prepared.normalized_order_terms)
+    collapse_target = COLLAPSED_GEO_RELATION if has_primary_order else primary_target
+    collapsed_cte = render_filtered_collapse_cte_sql(
+        FilteredCollapseSpec(
+            nearby=nearby,
+            source_relation=_NATIVE_GEO_RELATION,
+            import_relation=_IMPORT_RELATION,
+            target_relation=collapse_target,
+            row_keys=row_keys,
+            score_expr=nearby_effective_score_expr_sql(nearby, alias="a"),
+            calibrated_score_expr=nearby_calibrated_score_expr_sql(nearby, alias="a"),
+            deferred_provider_sql=deferred_provider_sql,
+            tiebreaker_column=tiebreaker_col,
+        )
+    )
+    if not has_primary_order:
+        return collapsed_cte
+    ordered_cte = _selected_geo_cte(
+        import_context,
+        materialize_relation=materialize_relation,
+        deferred_provider_sql="",
+        cte_name=primary_target,
+        sort_alias_prefix=sort_alias_prefix,
+        native_relation=COLLAPSED_GEO_RELATION,
+    )
+    return f"{collapsed_cte},\n{ordered_cte}"
+
+
+def _import_and_selected_geo_ctes(
+    import_context: ProviderImportQuery,
+    nearby: NearbySqlQuery,
+    *,
+    materialize_relation: bool,
+    deferred_provider_sql: str,
+    defer_collapse: bool,
 ) -> str:
     """Build custom-import relation CTE(s) and the final selected_geo CTE."""
     materialization = " MATERIALIZED" if materialize_relation else ""
     relation_cte = f"{_IMPORT_RELATION} AS{materialization} ({import_context.compiled.sql})"
-    if not import_context.has_secondary_order:
-        selected_cte = _selected_geo_cte(
+    primary_target = _PRIMARY_SELECTED_GEO if import_context.has_secondary_order else "selected_geo"
+    sort_alias_prefix = "_primary_sort_" if import_context.has_secondary_order else "sort_"
+    if defer_collapse:
+        primary_ctes = _deferred_collapse_primary_ctes(
+            import_context,
+            nearby,
+            materialize_relation=materialize_relation,
+            deferred_provider_sql=deferred_provider_sql,
+            primary_target=primary_target,
+            sort_alias_prefix=sort_alias_prefix,
+        )
+    else:
+        primary_ctes = _selected_geo_cte(
             import_context,
             materialize_relation=materialize_relation,
             deferred_provider_sql=deferred_provider_sql,
+            cte_name=primary_target,
+            sort_alias_prefix=sort_alias_prefix,
         )
-        return f"{relation_cte},\n{selected_cte}"
-    primary_selected_cte = _selected_geo_cte(
-        import_context,
-        materialize_relation=materialize_relation,
-        deferred_provider_sql=deferred_provider_sql,
-        cte_name=_PRIMARY_SELECTED_GEO,
-        sort_alias_prefix="_primary_sort_",
-    )
+    if not import_context.has_secondary_order:
+        return f"{relation_cte},\n{primary_ctes}"
     order_materialization = " MATERIALIZED" if import_context.has_native_scope else ""
     order_relation_cte = f"{_ORDER_IMPORT_RELATION} AS{order_materialization} ({import_context.secondary_compiled.sql})"
     selected_cte = _composed_order_selected_geo_cte(
         import_context,
         materialize_order=import_context.has_native_scope,
     )
-    return f"{relation_cte},\n{primary_selected_cte},\n{order_relation_cte},\n{selected_cte}"
+    return f"{relation_cte},\n{primary_ctes},\n{order_relation_cte},\n{selected_cte}"
+
+
+def _build_native_geo_cte(
+    *,
+    nearby: NearbySqlQuery,
+    scoped_nearby: NearbySqlQuery | None,
+    is_spatial_first: bool,
+    is_deferred_collapse: bool,
+    prefilter_plan: ImportPrefilterPlan | None,
+) -> str:
+    """Build the native_eligible_geo CTE using prefilter, combined PO, or standard spatial scan."""
+    if nearby.combined_po_branch is not None:
+        return _combined_eligible_geo_cte(nearby, spatial_first=is_spatial_first)
+    if prefilter_plan is not None:
+        npi_column, _geo_source, filters = _native_geo_source(nearby, spatial_first=is_spatial_first)
+        raw_projection = raw_geo_projection_sql(
+            nearby,
+            npi_column=npi_column,
+            geography=_nearby_geography(nearby),
+            row_keys=_address_row_key_columns(nearby.address_table_sql),
+            score_expr=nearby_effective_score_expr_sql(nearby, alias="a"),
+            calibrated_score_expr=nearby_calibrated_score_expr_sql(nearby, alias="a"),
+        )
+        return render_prefiltered_raw_geo_cte_sql(
+            prefilter_plan,
+            relation_name=_NATIVE_GEO_RELATION,
+            search_table_sql=nearby.search_table_sql,
+            raw_projection=raw_projection,
+            filters=filters,
+            radius=_GEO_RADIUS,
+        )
+    if scoped_nearby is not None:
+        return _native_eligible_geo_cte(
+            scoped_nearby,
+            projected_plan_membership=None,
+            spatial_first=is_spatial_first,
+            defer_provider_checks=True,
+            raw_only=is_deferred_collapse,
+        )
+    return _native_eligible_geo_cte(
+        nearby, projected_plan_membership=None, spatial_first=is_spatial_first, raw_only=is_deferred_collapse
+    )
 
 
 def _common_ctes(
     *,
     import_context: ProviderImportQuery,
     nearby: NearbySqlQuery,
-    plan_member_sql: str | None,
-    extra_filters: Sequence[str],
-    legacy_page_clauses: tuple[str, str] | None,
+    scoped_nearby: NearbySqlQuery | None,
+    deferred_provider_sql: str,
+    is_spatial_first: bool,
+    prefilter_plan: ImportPrefilterPlan | None = None,
 ) -> str:
     """Build native eligible geo, imported relation(s), and selected_geo CTEs."""
-    nearby = nearby.with_legacy_plan_membership(legacy_page_clauses)
-    if nearby.search_provider_facts and plan_member_sql is not None:
-        scoped_clause, _ = nearby_extra_clauses(extra_filters, plan_member_sql, 0)
-        nearby = replace(nearby, extra_clause=scoped_clause, plan_member_sql=plan_member_sql)
-    is_spatial_first = (
-        plan_member_sql is None and import_context.require_match and not import_context.prepared.normalized_order_terms
+    is_deferred_collapse = should_defer_geo_collapse(import_context, nearby)
+    native_cte = _build_native_geo_cte(
+        nearby=nearby,
+        scoped_nearby=scoped_nearby,
+        is_spatial_first=is_spatial_first,
+        is_deferred_collapse=is_deferred_collapse,
+        prefilter_plan=prefilter_plan,
     )
-    if nearby.combined_po_branch is not None:
-        native_cte = _combined_eligible_geo_cte(
-            nearby,
-            spatial_first=is_spatial_first,
-        )
-        deferred_provider_sql = ""
-    else:
-        deferred_split = (
-            _deferred_import_provider_filter(nearby)
-            if import_context.require_match and not import_context.has_native_scope and plan_member_sql is None
-            else None
-        )
-        deferred_provider_sql = ""
-        if deferred_split is not None:
-            scoped_nearby, deferred_provider_sql = deferred_split
-            native_cte = _native_eligible_geo_cte(
-                scoped_nearby,
-                projected_plan_membership=None,
-                spatial_first=is_spatial_first,
-                defer_provider_checks=True,
-            )
-        else:
-            native_cte = _native_eligible_geo_cte(
-                nearby,
-                projected_plan_membership=None,
-                spatial_first=is_spatial_first,
-            )
     materialize_relation = (
         import_context.require_match
         or getattr(import_context, "exclude_match", False)
@@ -416,8 +627,10 @@ def _common_ctes(
     )
     import_ctes = _import_and_selected_geo_ctes(
         import_context,
+        nearby,
         materialize_relation=materialize_relation,
         deferred_provider_sql=deferred_provider_sql,
+        defer_collapse=is_deferred_collapse,
     )
     return f"{native_cte},\n{import_ctes}"
 
@@ -534,51 +747,77 @@ def build_nearby_page_edge_sql(nearby: NearbySqlQuery, *, legacy_page_clauses: t
 OFFSET :limit - 1 LIMIT 1"""
 
 
-def _projected_eligible_geo_cte(
-    nearby: NearbySqlQuery, *, spatial_first: bool, cursor_bounded: bool, radius: str
-) -> str | None:
-    """Return a materialized-scope eligible-geo CTE when provider_geo_search carries plan/name filters."""
-    unscoped = unscoped_name_scope(nearby)
-    if unscoped is not None:
-        local_extra, _deferred_exists, _use_capped_probe = unscoped
-        scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
-        _npi_column, _geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
-        lookup_filters = filters
-        return projected_unscoped_name_eligible_cte(
+def _unscoped_name_geo_cte(
+    nearby: NearbySqlQuery,
+    unscoped: tuple[str, str, bool],
+    *,
+    spatial_first: bool,
+    radius: str,
+    raw_only: bool,
+) -> str:
+    local_extra, _deferred_exists, _use_capped_probe = unscoped
+    scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
+    _npi_column, _geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
+    row_keys = _address_row_key_columns(nearby.address_table_sql)
+    if raw_only:
+        return projected_unscoped_name_raw_geo_cte(
             nearby,
             unscoped,
             relation_name=_NATIVE_GEO_RELATION,
             filters=filters,
-            lookup_filters=lookup_filters,
+            lookup_filters=filters,
             radius=radius,
-            row_keys=_address_row_key_columns(nearby.address_table_sql),
-            tiebreaker=nearby_row_tiebreaker(nearby.address_table_sql),
+            row_keys=row_keys,
         )
+    return projected_unscoped_name_eligible_cte(
+        nearby,
+        unscoped,
+        relation_name=_NATIVE_GEO_RELATION,
+        filters=filters,
+        lookup_filters=filters,
+        radius=radius,
+        row_keys=row_keys,
+        tiebreaker=nearby_row_tiebreaker(nearby.address_table_sql),
+    )
+
+
+def _projected_eligible_geo_cte(
+    nearby: NearbySqlQuery, *, spatial_first: bool, cursor_bounded: bool, radius: str, raw_only: bool = False
+) -> str | None:
+    """Return a materialized-scope eligible-geo CTE when provider_geo_search carries plan/name filters."""
+    unscoped = unscoped_name_scope(nearby)
+    if unscoped is not None:
+        return _unscoped_name_geo_cte(nearby, unscoped, spatial_first=spatial_first, radius=radius, raw_only=raw_only)
     scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = search_scope_cte(nearby)
     if not scope_cte:
         return None
-    if not (cursor_bounded and not clears_ilike):
-        scoped_nearby = replace(
-            nearby,
-            extra_clause=local_extra,
-            ilike_clause="" if clears_ilike else nearby.ilike_clause,
-            plan_member_sql=None,
-        )
-        _npi_column, geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
-        return projected_full_join_eligible_cte(
-            nearby,
-            (scope_cte, scope_name, deferred_exists),
-            relation_name=_NATIVE_GEO_RELATION,
-            geo_source=geo_source,
-            filters=filters,
-            radius=radius,
-            row_keys=_address_row_key_columns(nearby.address_table_sql),
-            tiebreaker=nearby_row_tiebreaker(nearby.address_table_sql),
-        )
     scoped_nearby = replace(
         nearby, extra_clause=local_extra, ilike_clause="" if clears_ilike else nearby.ilike_clause, plan_member_sql=None
     )
     npi_column, geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
+    if not (cursor_bounded and not clears_ilike):
+        row_keys = _address_row_key_columns(nearby.address_table_sql)
+        scope_args = (scope_cte, scope_name, deferred_exists)
+        if raw_only:
+            return projected_full_join_raw_geo_cte(
+                nearby,
+                scope_args,
+                relation_name=_NATIVE_GEO_RELATION,
+                geo_source=geo_source,
+                filters=filters,
+                radius=radius,
+                row_keys=row_keys,
+            )
+        return projected_full_join_eligible_cte(
+            nearby,
+            scope_args,
+            relation_name=_NATIVE_GEO_RELATION,
+            geo_source=geo_source,
+            filters=filters,
+            radius=radius,
+            row_keys=row_keys,
+            tiebreaker=nearby_row_tiebreaker(nearby.address_table_sql),
+        )
     filters += f"\n       AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
     return _eligible_geo_cte_sql(
         nearby,
@@ -587,6 +826,7 @@ def _projected_eligible_geo_cte(
         filters=filters,
         radius=radius,
         preceding_ctes=f"{scope_cte},\n",
+        raw_only=raw_only,
     )
 
 
@@ -605,7 +845,31 @@ def _full_join_verified_geo_sql(
 )"""
 
 
-def _distinct_npi_verified_geo_cte(nearby: NearbySqlQuery, *, spatial_first: bool, radius: str) -> str | None:
+def _verified_geo_row_projection(nearby: NearbySqlQuery, scoped_nearby: NearbySqlQuery, *, raw_only: bool) -> str:
+    row_keys = _address_row_key_columns(nearby.address_table_sql)
+    if raw_only:
+        cols = raw_geo_output_columns(
+            scoped_nearby,
+            row_keys=row_keys,
+            score_expr=nearby_effective_score_expr_sql(scoped_nearby, alias="a"),
+            calibrated_score_expr=nearby_calibrated_score_expr_sql(scoped_nearby, alias="a"),
+        )
+        return ", ".join(f"joined.{col}" for col in cols)
+    office_joined = (
+        ("joined._geo_office_key", "joined._geo_shares_office", "joined._geo_public_distance_meters")
+        if nearby.use_office_identity
+        else ()
+    )
+    return ", ".join(
+        ("joined.npi_code", "joined.address_key", "joined.cursor_distance_meters")
+        + tuple(f"joined._geo_address_{col}" for col in row_keys)
+        + office_joined
+    )
+
+
+def _distinct_npi_verified_geo_cte(
+    nearby: NearbySqlQuery, *, spatial_first: bool, radius: str, raw_only: bool = False
+) -> str | None:
     """Deduplicate spatial offices first, then verify mrf.npi at most once per distinct NPI."""
     split = _split_provider_filters(nearby.search_extra_clause, nearby.ilike_clause)
     if split is None:
@@ -619,9 +883,7 @@ def _distinct_npi_verified_geo_cte(nearby: NearbySqlQuery, *, spatial_first: boo
     )
     scoped_nearby = replace(nearby, extra_clause=a_extra, ilike_clause="")
     _npi_col, geo_source, filters = _native_geo_source(
-        scoped_nearby,
-        spatial_first=spatial_first,
-        defer_provider_checks=True,
+        scoped_nearby, spatial_first=spatial_first, defer_provider_checks=True
     )
     spatial_cte = _eligible_geo_cte_sql(
         scoped_nearby,
@@ -631,18 +893,10 @@ def _distinct_npi_verified_geo_cte(nearby: NearbySqlQuery, *, spatial_first: boo
         radius=radius,
         preceding_ctes="",
         relation_name="spatial_eligible_geo",
+        raw_only=raw_only,
     )
     primary_check = _primary_taxonomy_exists_sql(nearby, npi_expr="u.npi_code") if can_defer_primary else ""
-    office_joined = (
-        ("joined._geo_office_key", "joined._geo_shares_office", "joined._geo_public_distance_meters")
-        if nearby.use_office_identity
-        else ()
-    )
-    row_projection = ", ".join(
-        ("joined.npi_code", "joined.address_key", "joined.cursor_distance_meters")
-        + tuple(f"joined._geo_address_{col}" for col in _address_row_key_columns(nearby.address_table_sql))
-        + office_joined
-    )
+    row_projection = _verified_geo_row_projection(nearby, scoped_nearby, raw_only=raw_only)
     if nearby.ilike_clause:
         verified_cte = _full_join_verified_geo_sql(
             row_projection,
@@ -671,6 +925,7 @@ def _native_eligible_geo_cte(
     spatial_first: bool = False,
     cursor_bounded: bool = False,
     defer_provider_checks: bool = False,
+    raw_only: bool = False,
 ) -> str:
     """Build the deduplicated eligible-address CTE for cursor and custom-import geo queries."""
     on_search = bool(nearby.search_table_sql)
@@ -678,7 +933,7 @@ def _native_eligible_geo_cte(
     radius = f"LEAST({_GEO_RADIUS}, {_PAGE_EDGE} * 1.01)" if cursor_bounded else _GEO_RADIUS
     if projected_plan_membership is None and on_search and nearby.search_provider_facts and not defer_provider_checks:
         projected_cte = _projected_eligible_geo_cte(
-            nearby, spatial_first=spatial_first, cursor_bounded=cursor_bounded, radius=radius
+            nearby, spatial_first=spatial_first, cursor_bounded=cursor_bounded, radius=radius, raw_only=raw_only
         )
         if projected_cte is not None:
             return projected_cte
@@ -688,7 +943,9 @@ def _native_eligible_geo_cte(
         and not defer_provider_checks
         and _search_npi_source(nearby) == _LIVE_NPI_SOURCE
     ):
-        verified_cte = _distinct_npi_verified_geo_cte(nearby, spatial_first=spatial_first, radius=radius)
+        verified_cte = _distinct_npi_verified_geo_cte(
+            nearby, spatial_first=spatial_first, radius=radius, raw_only=raw_only
+        )
         if verified_cte is not None:
             return verified_cte
     npi_column, geo_source, filters = _native_geo_source(
@@ -696,25 +953,9 @@ def _native_eligible_geo_cte(
     )
     preceding_ctes = ""
     if projected_plan_membership is not None:
-        if not on_search or not nearby.search_provider_facts:
-            raise ValueError("plan membership prefilter requires a provider geo projection")
-        row_keys = _address_row_key_columns(nearby.address_table_sql)
-        score_cols = ("address_score",) if nearby.search_has_address_score else ()
-        office_cols = ("office_key", "shares_office") if nearby.use_office_identity else ()
-        columns = ", ".join(
-            f"a.{column}"
-            for column in dict.fromkeys(("npi", "address_key", "geo", "type", *score_cols, *office_cols, *row_keys))
+        preceding_ctes, npi_column, geo_source, filters = _plan_prefilter_source(
+            nearby, projected_plan_membership, geo_source=geo_source, filters=filters, radius=radius
         )
-        # Use PostGIS's index bound, then check exact distance only for plan members.
-        preceding_ctes = f"""plan_member_npis AS MATERIALIZED ({projected_plan_membership}),
-bounding_members AS MATERIALIZED (
-    SELECT {columns}
-      FROM {geo_source}
-     WHERE {_nearby_geography(nearby)} && _ST_Expand({_GEO_CENTER}, {radius}){filters}
-       AND a.npi IN (SELECT npi FROM plan_member_npis)
-),
-"""
-        npi_column, geo_source, filters = "a.npi", "bounding_members AS a", ""
     return _eligible_geo_cte_sql(
         nearby,
         npi_column=npi_column,
@@ -722,7 +963,36 @@ bounding_members AS MATERIALIZED (
         filters=filters,
         radius=radius,
         preceding_ctes=preceding_ctes,
+        raw_only=raw_only,
     )
+
+
+def _plan_prefilter_source(
+    nearby: NearbySqlQuery,
+    projected_plan_membership: str,
+    *,
+    geo_source: str,
+    filters: str,
+    radius: str,
+) -> tuple[str, str, str, str]:
+    if not nearby.search_table_sql or not nearby.search_provider_facts:
+        raise ValueError("plan membership prefilter requires a provider geo projection")
+    row_keys = _address_row_key_columns(nearby.address_table_sql)
+    score_cols = ("address_score",) if nearby.search_has_address_score else ()
+    office_cols = ("office_key", "shares_office") if nearby.use_office_identity else ()
+    columns = ", ".join(
+        f"a.{column}"
+        for column in dict.fromkeys(("npi", "address_key", "geo", "type", *score_cols, *office_cols, *row_keys))
+    )
+    preceding_ctes = f"""plan_member_npis AS MATERIALIZED ({projected_plan_membership}),
+bounding_members AS MATERIALIZED (
+    SELECT {columns}
+      FROM {geo_source}
+     WHERE {_nearby_geography(nearby)} && _ST_Expand({_GEO_CENTER}, {radius}){filters}
+       AND a.npi IN (SELECT npi FROM plan_member_npis)
+),
+"""
+    return preceding_ctes, "a.npi", "bounding_members AS a", ""
 
 
 def nearby_calibrated_score_expr_sql(nearby: NearbySqlQuery, *, alias: str = "a") -> str | None:
@@ -776,6 +1046,25 @@ def _nearby_effective_score_order_sql(nearby: NearbySqlQuery, *, alias: str = "a
     return ""
 
 
+def _render_distinct_eligible_geo_sql(spec: RawGeoCteSpec, office_page_cols: str) -> str:
+    address_key_columns = ",\n           ".join(f"a.{col} AS _geo_address_{col}" for col in spec.row_keys)
+    id_col = nearby_identity_column(spec.nearby)
+    office_tie_order = nearby_office_member_tie_order(spec.nearby, alias="a")
+    score_order = _nearby_effective_score_order_sql(spec.nearby)
+    return f"""{spec.preceding_ctes}{spec.relation_name} AS MATERIALIZED (
+    SELECT DISTINCT ON ({spec.npi_column}, a.{id_col})
+           {spec.npi_column} AS npi_code, a.address_key,
+           {spec.geography} <-> {_GEO_CENTER} AS cursor_distance_meters,
+           {address_key_columns}{office_page_cols}
+      FROM {spec.from_sql}
+     WHERE {spec.where_sql}
+     ORDER BY {spec.npi_column} ASC, a.{id_col} ASC, {spec.geography} <-> {_GEO_CENTER} ASC,
+              {office_tie_order}{score_order}CASE a.type
+                  WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9
+              END ASC, {nearby_row_tiebreaker(spec.nearby.address_table_sql)}
+)"""
+
+
 def _eligible_geo_cte_sql(
     nearby: NearbySqlQuery,
     *,
@@ -785,51 +1074,44 @@ def _eligible_geo_cte_sql(
     radius: str,
     preceding_ctes: str,
     relation_name: str = _NATIVE_GEO_RELATION,
+    raw_only: bool = False,
 ) -> str:
     """Render the standard DISTINCT ON eligible-address CTE."""
     row_keys = _address_row_key_columns(nearby.address_table_sql)
-    address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
     geography = _nearby_geography(nearby)
-    id_col = nearby_identity_column(nearby)
-    office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
+    where_sql = f"ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}"
+    spec = RawGeoCteSpec(
+        nearby,
+        preceding_ctes,
+        relation_name,
+        npi_column,
+        geography,
+        geo_source,
+        where_sql,
+        row_keys,
+        nearby_effective_score_expr_sql(nearby, alias="a"),
+        nearby_calibrated_score_expr_sql(nearby, alias="a"),
+    )
+    if raw_only:
+        return render_raw_geo_cte_sql(spec)
     office_page_cols = nearby_office_page_columns(nearby, alias="a")
-    score_order = _nearby_effective_score_order_sql(nearby)
     if nearby.use_office_identity:
         return render_office_eligible_cte_sql(
             OfficeEligibleCteSpec(
-                preceding_ctes=preceding_ctes,
-                relation_name=relation_name,
-                npi_column=npi_column,
-                geography=geography,
-                geo_center=_GEO_CENTER,
-                from_sql=geo_source,
-                where_sql=f"ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}",
-                row_keys=row_keys,
-                office_page_cols=office_page_cols,
-                score_expr=nearby_effective_score_expr_sql(nearby, alias="a"),
-                calibrated_score_expr=nearby_calibrated_score_expr_sql(nearby, alias="a"),
+                preceding_ctes,
+                relation_name,
+                npi_column,
+                geography,
+                _GEO_CENTER,
+                geo_source,
+                where_sql,
+                row_keys,
+                office_page_cols,
+                spec.score_expr,
+                spec.calibrated_score_expr,
             )
         )
-    return f"""{preceding_ctes}{relation_name} AS MATERIALIZED (
-    SELECT DISTINCT ON ({npi_column}, a.{id_col})
-           {npi_column} AS npi_code,
-           a.address_key,
-           {geography} <-> {_GEO_CENTER} AS cursor_distance_meters,
-           {address_key_columns}{office_page_cols}
-      FROM {geo_source}
-     WHERE ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}
-     ORDER BY {npi_column} ASC,
-              a.{id_col} ASC,
-              {geography} <-> {_GEO_CENTER} ASC,
-              {office_tie_order}{score_order}CASE a.type
-                  WHEN 'primary' THEN 0
-                  WHEN 'practice' THEN 1
-                  WHEN 'site' THEN 2
-                  WHEN 'secondary' THEN 3
-                  ELSE 9
-              END ASC,
-              {nearby_row_tiebreaker(nearby.address_table_sql)}
-)"""
+    return _render_distinct_eligible_geo_sql(spec, office_page_cols)
 
 
 def _nearby_geography(nearby: NearbySqlQuery) -> str:
@@ -894,6 +1176,7 @@ def _selected_geo_cte(
     deferred_provider_sql: str = "",
     cte_name: str = "selected_geo",
     sort_alias_prefix: str = "sort_",
+    native_relation: str = _NATIVE_GEO_RELATION,
 ) -> str:
     """Build the selected_geo CTE combining native spatial rows with the primary imported relation."""
 
@@ -920,11 +1203,11 @@ def _selected_geo_cte(
             f"{cte_name} AS MATERIALIZED (\n"
             "    SELECT joined.*\n"
             "      FROM (\n"
-            f"          SELECT {_NATIVE_GEO_RELATION}.*,\n"
+            f"          SELECT {native_relation}.*,\n"
             f"                 {select_import_columns}\n"
-            f"            FROM {_NATIVE_GEO_RELATION}\n"
+            f"            FROM {native_relation}\n"
             f"       FULL JOIN {_IMPORT_RELATION} AS imported\n"
-            f"              ON imported.entity_value = {_NATIVE_GEO_RELATION}.npi_code::text\n"
+            f"              ON imported.entity_value = {native_relation}.npi_code::text\n"
             "          OFFSET 0\n"
             "      ) AS joined\n"
             f"     WHERE joined.npi_code IS NOT NULL{require_match_clause}{provider_guard}\n"
@@ -933,11 +1216,11 @@ def _selected_geo_cte(
     select_import_columns = ",\n           ".join(import_columns)
     return (
         f"{cte_name} AS MATERIALIZED (\n"
-        f"    SELECT {_NATIVE_GEO_RELATION}.*,\n"
+        f"    SELECT {native_relation}.*,\n"
         f"           {select_import_columns}\n"
-        f"      FROM {_NATIVE_GEO_RELATION}\n"
+        f"      FROM {native_relation}\n"
         f" LEFT JOIN {_IMPORT_RELATION} AS imported\n"
-        f"        ON imported.entity_value = {_NATIVE_GEO_RELATION}.npi_code::text\n"
+        f"        ON imported.entity_value = {native_relation}.npi_code::text\n"
         ")"
     )
 
@@ -2240,6 +2523,7 @@ def _page_statement(
     *,
     has_anchor: bool,
     include_total: bool = True,
+    prefilter_plan: ImportPrefilterPlan | None = None,
 ):
     key_col = nearby_cursor_key_column(nearby.use_office_identity)
     order_clause = _order_clause(import_context, "selected_geo", key_column=key_col)
@@ -2278,6 +2562,7 @@ SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display, geo_to
           hydrated_geo.npi_code ASC,
           hydrated_geo.address_key ASC""",
         import_context,
+        prefilter_plan=prefilter_plan,
     )
 
 
@@ -2487,8 +2772,16 @@ def _add_parameter(parameters_by_name: dict[str, object], name: str, value: obje
     parameters_by_name[name] = value
 
 
-def _statement(sql: str, import_context: ProviderImportQuery):
-    return text(sql).bindparams(*import_context.all_typed_binds)
+def _statement(
+    sql: str,
+    import_context: ProviderImportQuery,
+    *,
+    prefilter_plan: ImportPrefilterPlan | None = None,
+):
+    binds = import_context.all_typed_binds
+    if prefilter_plan is not None:
+        binds = binds + prefilter_plan.prefilter.typed_binds
+    return text(sql).bindparams(*binds)
 
 
 __all__ = (

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
@@ -1424,3 +1424,341 @@ def test_dual_import_geo_sql_mixed_primary_and_nullable_secondary_order():
         "(selected_geo._custom_import_order_entity_value IS NULL) ASC, selected_geo.sort_0 DESC NULLS LAST" in page_sql
     )
     assert "(selected_geo._custom_import_entity_value IS NULL) ASC, selected_geo.sort_1 DESC NULLS LAST" in page_sql
+
+
+def _synthetic_prefilter_context(*, direction: str | None = None, matched_npis: tuple[int, ...] = (1000001001,)):
+    """Build a synthetic ProviderImportQuery carrying compiled prefilter statements."""
+    from sqlalchemy import BigInteger, cast, table
+
+    from api.custom_import_provider_sql import compile_npi_entity_prefilter
+    from process.custom_import.read_core import NpiEntityPrefilter
+
+    entity_rows = values(
+        column("entity_binding_id", BigInteger),
+        column("canonical_value", String),
+        name="synthetic_bindings",
+    ).data([(index + 1, str(npi)) for index, npi in enumerate(matched_npis)])
+    binding_rows_stmt = select(entity_rows.c.entity_binding_id.label("entity_binding_id"))
+    binding_ref = table("_import_prefilter_bindings", column("entity_binding_id", BigInteger))
+    entity_lookup_stmt = select(cast(entity_rows.c.canonical_value, BigInteger).label("npi")).select_from(
+        binding_ref.join(entity_rows, entity_rows.c.entity_binding_id == binding_ref.c.entity_binding_id)
+    )
+    prefilter = NpiEntityPrefilter(binding_rows_stmt, entity_lookup_stmt)
+    if direction is None:
+        rel_rows = values(column("entity_value", String), name="synthetic_import").data(
+            [(str(npi),) for npi in matched_npis]
+        )
+        relation = select(rel_rows.c.entity_value)
+        order_terms: tuple[ReadOrderTerm, ...] = ()
+    else:
+        rel_rows = values(column("entity_value", String), column("sort_0", Integer), name="synthetic_import").data(
+            [(str(npi), len(matched_npis) - idx) for idx, npi in enumerate(matched_npis)]
+        )
+        relation = select(rel_rows.c.entity_value, rel_rows.c.sort_0)
+        order_terms = (ReadOrderTerm("synthetic_score", direction, "last"),)
+    prepared = PreparedNpiEntityRelation(relation, order_terms, "p" * 64, "a" * 64, True, prefilter=prefilter)
+    return ProviderImportQuery(
+        prepared,
+        compile_npi_entity_relation(relation),
+        True,
+        has_native_scope=True,
+        prefilter_compiled=compile_npi_entity_prefilter(prefilter),
+    )
+
+
+def _projected_geo_nearby(*, use_office_identity: bool = True, min_score: int = 45, use_taxonomy: bool = False):
+    return geo_sql.NearbySqlQuery(
+        taxonomy_conditions="1=1",
+        extra_clause=f"\n          AND a.address_score >= {min_score}",
+        ilike_clause="",
+        use_taxonomy_filter=use_taxonomy,
+        primary_only=False,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause="",
+        geo_type_clause="AND a.type IN ('primary', 'practice', 'site', 'secondary')",
+        search_table_sql="mrf.synthetic_geo_projection",
+        search_provider_facts=True,
+        search_has_entity_type_code=True,
+        search_has_address_score=True,
+        search_has_npi_index=True,
+        search_has_zip5_valid=True,
+        search_has_office_key=True,
+        use_office_identity=use_office_identity,
+    )
+
+
+def test_imported_geo_prefilter_activates_only_on_covering_def45_projection():
+    """Bounded import-first prefilter activates only when covering NPI index can execute index-only."""
+    ctx = _synthetic_prefilter_context(matched_npis=(1000001001, 1000001002))
+    eligible = geo_sql.build_imported_geo_statements(
+        ctx,
+        geo_sql.ImportedGeoQuery(
+            nearby=_projected_geo_nearby(use_office_identity=True, min_score=45, use_taxonomy=False),
+            native_parameters={"in_lat": 40.7128, "in_long": -74.006, "radius": 25.0},
+            limit=10,
+            cursor_anchor=None,
+        ),
+    )
+    sql = str(eligible.page)
+    assert "_import_prefilter_rows AS MATERIALIZED (" in sql
+    assert "_import_prefilter_bindings AS MATERIALIZED (" in sql
+    assert "_import_prefilter_npis AS MATERIALIZED (" in sql
+    assert "CROSS JOIN LATERAL (" in sql and "a.address_score >= 45" in sql
+    assert "__custom_import_geo_bbox_min_lat" in eligible.parameters
+    assert "__custom_import_pre_0" in eligible.parameters
+    # Office collapse is deferred until after custom_import_provider_relation.
+    before_import, after_import = sql.split("custom_import_provider_relation AS MATERIALIZED (", 1)
+    assert "SELECT DISTINCT ON" not in before_import
+    assert "PARTITION BY a.npi_code, a._geo_office_key" in after_import
+
+    # Non-covering taxonomy filter, low address_score, missing npi index, and radius=0 all disable prefilter.
+    for variant, radius in (
+        (_projected_geo_nearby(min_score=0), 25.0),
+        (_projected_geo_nearby(use_taxonomy=True), 25.0),
+        (replace(_projected_geo_nearby(), search_has_npi_index=False), 25.0),
+        (replace(_projected_geo_nearby(), ilike_clause="\n AND d.provider_last_name ILIKE :q"), 25.0),
+        (_projected_geo_nearby(), 0.0),
+    ):
+        stmts = geo_sql.build_imported_geo_statements(
+            ctx,
+            geo_sql.ImportedGeoQuery(
+                nearby=variant,
+                native_parameters={"in_lat": 40.7128, "in_long": -74.006, "radius": radius},
+                limit=10,
+                cursor_anchor=None,
+            ),
+        )
+        assert "_import_prefilter_rows" not in str(stmts.page)
+        assert "__custom_import_geo_bbox_min_lat" not in stmts.parameters
+        assert "__custom_import_pre_0" not in stmts.parameters
+
+
+async def _create_projected_parity_tables(session) -> None:
+    """Create minimal synthetic projected geo table and indexes for parity execution."""
+    await _seed_geo_tables(session, address_table_sql="mrf.entity_address_unified")
+    await session.execute(
+        text(
+            "CREATE TABLE mrf.synthetic_geo_proj ("
+            "npi bigint NOT NULL, address_key uuid NOT NULL, location_key text NOT NULL, type text NOT NULL, "
+            "zip5 text, zip5_valid boolean NOT NULL DEFAULT TRUE, state_name text, lat double precision NOT NULL, "
+            "long double precision NOT NULL, address_precision text NOT NULL DEFAULT 'rooftop', "
+            "shares_identity boolean NOT NULL DEFAULT FALSE, entity_type_code integer NOT NULL DEFAULT 1, "
+            "address_score integer NOT NULL DEFAULT 80, office_key uuid NOT NULL, "
+            "shares_office boolean NOT NULL DEFAULT FALSE, geo geography(Point, 4326) NOT NULL)"
+        )
+    )
+    await session.execute(
+        text("CREATE INDEX synthetic_geo_proj_npi_def45 ON mrf.synthetic_geo_proj (npi) WHERE address_score >= 45")
+    )
+    await session.execute(
+        text(
+            "CREATE INDEX synthetic_geo_proj_geo_def45 ON mrf.synthetic_geo_proj USING gist (geo)"
+            " WHERE address_score >= 45"
+        )
+    )
+
+
+async def _seed_projected_parity_fixture(session) -> None:
+    """Seed minimal synthetic projected geo and unified address rows for parity execution."""
+    await _create_projected_parity_tables(session)
+    office_a, office_b, alt_key = _FIRST_ADDRESS_KEY, _SECOND_ADDRESS_KEY, _THIRD_ADDRESS_KEY
+    seed_rows = (
+        (1000001001, office_a, "loc-1a", "secondary", 40.7130, -74.0060, 60, office_a, True, 101),
+        (1000001001, alt_key, "loc-1b", "primary", 40.7140, -74.0060, 95, office_a, True, 102),
+        (1000001001, office_b, "loc-1c", "practice", 40.7200, -74.0060, 85, office_b, False, 103),
+        (1000001002, office_a, "loc-2a", "primary", 40.7135, -74.0055, 90, office_a, False, 104),
+        (1000001003, office_a, "loc-3a", "primary", 34.0522, -118.2437, 90, office_a, False, 105),
+        (1000001099, office_a, "loc-99a", "primary", 40.7129, -74.0060, 95, office_a, False, 106),
+        (1000001098, office_b, "loc-98a", "primary", 40.7131, -74.0060, 95, office_b, False, 107),
+    )
+    for npi_val, ak, lk, rtype, lat, lon, score, okey, shared, checksum in seed_rows:
+        row_params_by_name = {
+            "npi": npi_val,
+            "ak": ak,
+            "lk": lk,
+            "rtype": rtype,
+            "lat": lat,
+            "lon": lon,
+            "score": score,
+            "okey": okey,
+            "shared": shared,
+            "checksum": checksum,
+        }
+        await session.execute(
+            text("INSERT INTO mrf.npi (npi) VALUES (:npi) ON CONFLICT (npi) DO NOTHING"), {"npi": npi_val}
+        )
+        await session.execute(
+            text(
+                "INSERT INTO mrf.synthetic_geo_proj "
+                "(npi, address_key, location_key, type, lat, long, address_score, office_key, shares_office, geo) "
+                "VALUES (:npi, CAST(:ak AS uuid), :lk, :rtype, :lat, :lon, :score, CAST(:okey AS uuid), :shared, "
+                "Geography(ST_MakePoint(:lon, :lat)))"
+            ),
+            row_params_by_name,
+        )
+        await session.execute(
+            text(
+                "INSERT INTO mrf.entity_address_unified "
+                "(npi, type, checksum, lat, long, address_key, first_line, telephone_number, location_key, address_sources) "
+                "VALUES (:npi, :rtype, :checksum, :lat, :lon, CAST(:ak AS uuid), "
+                "'100 Example Ave', '555-0100', :lk, ARRAY['synthetic'])"
+            ),
+            row_params_by_name,
+        )
+
+
+def _parity_signature(rows: Sequence[Any]) -> list[tuple[Any, ...]]:
+    return [
+        (
+            r._mapping["npi_code"],
+            str(r._mapping["address_key"]),
+            str(r._mapping["distance"]),
+            r._mapping.get("_geo_total"),
+            str(r._mapping.get("_geo_office_key")),
+            r._mapping.get("_geo_shares_office"),
+        )
+        for r in rows
+    ]
+
+
+def _parity_geo_query(*, use_office_identity: bool) -> geo_sql.ImportedGeoQuery:
+    nearby = replace(
+        _projected_geo_nearby(use_office_identity=use_office_identity, min_score=45),
+        address_table_sql="mrf.entity_address_unified",
+        search_table_sql="mrf.synthetic_geo_proj",
+    )
+    native_params_by_name = {"in_lat": 40.7128, "in_long": -74.006, "radius": 25.0}
+    return geo_sql.ImportedGeoQuery(nearby, native_params_by_name, limit=10, cursor_anchor=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_office_identity", (True, False))
+@pytest.mark.parametrize("direction", (None, "desc"))
+async def test_postgres_precollapse_and_import_prefilter_parity(monkeypatch, use_office_identity, direction):
+    """Pre-collapse filtering and adaptive import-first prefilter match full-collapse results bit-for-bit."""
+    from api import provider_geo_import_sql as import_sql
+
+    async with transaction_session() as session:
+        try:
+            await session.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
+        except DBAPIError:
+            pytest.skip("PostGIS is unavailable for the native geo execution proof")
+        await _seed_projected_parity_fixture(session)
+        geo_query = _parity_geo_query(use_office_identity=use_office_identity)
+        ctx_prefilter = _synthetic_prefilter_context(
+            direction=direction, matched_npis=(1000001001, 1000001002, 1000001003)
+        )
+        ctx_no_prefilter = replace(ctx_prefilter, prefilter_compiled=None)
+
+        monkeypatch.setattr(geo_sql, "should_defer_geo_collapse", lambda _c, _n: False)
+        baseline_stmts = geo_sql.build_imported_geo_statements(ctx_no_prefilter, geo_query)
+        expected = _parity_signature((await session.execute(baseline_stmts.page, baseline_stmts.parameters)).all())
+        assert len(expected) == (3 if use_office_identity else 4)
+
+        monkeypatch.setattr(geo_sql, "should_defer_geo_collapse", import_sql.should_defer_geo_collapse)
+        precollapse_stmts = geo_sql.build_imported_geo_statements(ctx_no_prefilter, geo_query)
+        assert (
+            _parity_signature((await session.execute(precollapse_stmts.page, precollapse_stmts.parameters)).all())
+            == expected
+        )
+
+        fast_plan, fast_rows = await _explain_and_fetch_page(
+            session, geo_sql.build_imported_geo_statements(ctx_prefilter, geo_query)
+        )
+        assert _parity_signature(fast_rows) == expected
+        assert any(n.get("Actual Loops", 0) > 0 for n in fast_plan if n.get("CTE Name") == "_import_prefilter_npis")
+
+        monkeypatch.setattr(import_sql, "_IMPORT_PREFILTER_MAX_NPIS", 1)
+        overcap_plan, overcap_rows = await _explain_and_fetch_page(
+            session, geo_sql.build_imported_geo_statements(ctx_prefilter, geo_query)
+        )
+        assert _parity_signature(overcap_rows) == expected
+        assert all(n.get("Actual Loops", 0) == 0 for n in overcap_plan if n.get("CTE Name") == "_import_prefilter_npis")
+
+        monkeypatch.setattr(import_sql, "_IMPORT_PREFILTER_MAX_NPIS", 35_000)
+        anchor = (str(fast_rows[0]._mapping["npi_code"]), str(fast_rows[0]._mapping["address_key"]))
+        page2_stmts = geo_sql.build_imported_geo_statements(
+            ctx_prefilter, replace(geo_query, limit=2, cursor_anchor=anchor)
+        )
+        page2_rows = (await session.execute(page2_stmts.page, page2_stmts.parameters)).all()
+        assert _parity_signature(page2_rows) == expected[1:] and page2_rows[0]._mapping["_geo_anchor_count"] == 1
+
+        empty_stmts = geo_sql.build_imported_geo_statements(
+            _synthetic_prefilter_context(direction=direction, matched_npis=(1000009999,)), geo_query
+        )
+        empty_rows = (await session.execute(empty_stmts.page, empty_stmts.parameters)).all()
+        assert (
+            len(empty_rows) == 1
+            and empty_rows[0]._mapping["npi_code"] is None
+            and empty_rows[0]._mapping["_geo_total"] == 0
+        )
+
+
+def _dual_prefilter_parity_context() -> ProviderImportQuery:
+    from api.custom_import_provider_sql import SECONDARY_ORDER_PARAMETER_PREFIX, ComposedOrderTerm
+
+    base_primary = _synthetic_prefilter_context(direction=None, matched_npis=(1000001001, 1000001002, 1000001003))
+    secondary_stmt = select(literal("1000001002").label("entity_value"), literal(True).label("sort_0"))
+    secondary_prepared = PreparedNpiEntityRelation(
+        secondary_stmt,
+        (ReadOrderTerm("is_featured", "desc", "last"),),
+        "s" * 64,
+        "b" * 64,
+        False,
+        order_absent_defaults=(False,),
+    )
+    return ProviderImportQuery(
+        base_primary.prepared,
+        base_primary.compiled,
+        True,
+        has_native_scope=True,
+        secondary_prepared=secondary_prepared,
+        secondary_compiled=compile_npi_entity_relation(
+            secondary_stmt, parameter_prefix=SECONDARY_ORDER_PARAMETER_PREFIX
+        ),
+        composed_order_terms=(ComposedOrderTerm("order_import", 0, "desc", False),),
+        prefilter_compiled=base_primary.prefilter_compiled,
+    )
+
+
+@pytest.mark.asyncio
+async def test_postgres_dual_import_precollapse_and_prefilter_parity(monkeypatch):
+    """Dual-import primary filter + absent-false secondary sort matches full-collapse parity under prefilter."""
+    from api import provider_geo_import_sql as import_sql
+
+    async with transaction_session() as session:
+        try:
+            await session.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
+        except DBAPIError:
+            pytest.skip("PostGIS is unavailable for the native geo execution proof")
+        await _seed_projected_parity_fixture(session)
+        geo_query = _parity_geo_query(use_office_identity=True)
+        dual_ctx = _dual_prefilter_parity_context()
+
+        monkeypatch.setattr(geo_sql, "should_defer_geo_collapse", lambda _c, _n: False)
+        baseline_stmts = geo_sql.build_imported_geo_statements(replace(dual_ctx, prefilter_compiled=None), geo_query)
+        baseline_rows = (await session.execute(baseline_stmts.page, baseline_stmts.parameters)).all()
+
+        monkeypatch.setattr(geo_sql, "should_defer_geo_collapse", import_sql.should_defer_geo_collapse)
+        fast_stmts = geo_sql.build_imported_geo_statements(dual_ctx, geo_query)
+        fast_rows = (await session.execute(fast_stmts.page, fast_stmts.parameters)).all()
+
+        assert [
+            (
+                geo_row._mapping["npi_code"],
+                str(geo_row._mapping["address_key"]),
+                geo_row._mapping.get("sort_0"),
+                geo_row._mapping["_geo_total"],
+            )
+            for geo_row in fast_rows
+        ] == [
+            (
+                geo_row._mapping["npi_code"],
+                str(geo_row._mapping["address_key"]),
+                geo_row._mapping.get("sort_0"),
+                geo_row._mapping["_geo_total"],
+            )
+            for geo_row in baseline_rows
+        ]
+        assert fast_rows[0]._mapping["npi_code"] == 1000001002 and fast_rows[0]._mapping["sort_0"] is True
+        assert fast_rows[0]._mapping["_geo_total"] == 3

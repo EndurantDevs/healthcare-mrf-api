@@ -358,6 +358,14 @@ class _SearchPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class NpiEntityPrefilter:
+    """Bounded read-only candidate NPI superset statements for selective geo prefiltering."""
+
+    binding_rows_statement: Select
+    entity_lookup_statement: Select
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedNpiEntityRelation:
     """One unpaged imported-NPI relation prepared for one host request.
 
@@ -373,6 +381,7 @@ class PreparedNpiEntityRelation:
     effective_require_match: bool | None = None
     exclude_match: bool = False
     order_absent_defaults: tuple[bool | None, ...] = ()
+    prefilter: NpiEntityPrefilter | None = None
 
 
 @dataclass(frozen=True, slots=True)
