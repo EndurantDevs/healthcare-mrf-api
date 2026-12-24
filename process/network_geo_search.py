@@ -29,6 +29,7 @@ from process.network_geo_search_office import (
 from process.network_geo_search_parallel import (
     LOO_CARRY_COLUMNS,
     LOO_SCORES_TABLE,
+    NPI_ENRICHMENT_TABLE,
     OFFICE_STAGED_CARRY_COLUMNS,
     build_geo_search_indexes_parallel,
     loo_carry_shape_select_sql,
@@ -601,6 +602,14 @@ async def _populate_staged_rows(connection, copy_target, staged, layout):
         return await _insert_projection(connection, staged, fallback_layout)
 
 
+async def _drop_geo_projection_tables(connection, schema_name: str, *, staged: str, table: str) -> None:
+    """Drop prior geo-search output and scratch tables before building a fresh projection."""
+    schema_sql = compact_identifier(schema_name)
+    scratch_names = (LOO_SCORES_TABLE, NPI_ENRICHMENT_TABLE, TABLE + "_net_agg", *OFFICE_STAGE_TABLES)
+    scratch_sql = ",".join(schema_sql + "." + compact_identifier(name) for name in scratch_names)
+    await connection.execute(f"DROP TABLE IF EXISTS {staged},{table},{scratch_sql}")
+
+
 async def _build_projection(connection, copy_target, layout, *, index_pool=None, control_schema=None):
     """Stage compact offices, compute sorted LOO projection, and build geo-search indexes."""
     from process import network_phase_transactions as phases
@@ -625,12 +634,7 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     )
     staged_shape = f"AS {_with_optional_geo_search_columns(staged_shape_query)} WITH NO DATA"
     table_shape = f"AS {_with_optional_geo_search_columns(table_shape_query)} WITH NO DATA"
-    loo_scores = compact_identifier(copy_target.schema_name) + "." + compact_identifier(LOO_SCORES_TABLE)
-    net_agg = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_net_agg")
-    office_stages = ",".join(
-        compact_identifier(copy_target.schema_name) + "." + compact_identifier(name) for name in OFFICE_STAGE_TABLES
-    )
-    await connection.execute(f"DROP TABLE IF EXISTS {staged},{table},{loo_scores},{net_agg},{office_stages}")
+    await _drop_geo_projection_tables(connection, copy_target.schema_name, staged=staged, table=table)
     await connection.execute(f"CREATE UNLOGGED TABLE {staged} {staged_shape}")
     await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {table_shape}")
     await connection.execute(
@@ -646,6 +650,7 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     inserted = await _populate_staged_rows(connection, copy_target, staged, layout)
     await commit_phase(connection)
     current_base = await phases.phase_address_heap(connection, layout.base)
+    has_populated_scores = await _has_staged_populated_scores(connection, staged, inserted)
     copied_status, enrichment = await copy_geo_search_with_loo_scores(
         connection,
         table,
@@ -653,10 +658,10 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
         replace_compact_layout_base(layout, current_base),
         control_schema=control_schema,
         expected_staged_rows=inserted,
+        drop_staged_after_copy=True,
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
-    has_populated_scores = await _has_staged_populated_scores(connection, staged, inserted)
-    await connection.execute(f"DROP TABLE {staged}")
+    await connection.execute(f"DROP TABLE IF EXISTS {staged}")
     await _build_geo_search_index(connection, table, **({"index_pool": index_pool} if index_pool is not None else {}))
     return inserted, enrichment, has_populated_scores
 

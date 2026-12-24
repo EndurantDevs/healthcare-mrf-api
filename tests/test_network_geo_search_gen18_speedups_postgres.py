@@ -964,3 +964,328 @@ async def test_parallel_loo_guards_unscored_legacy_missing_credit_and_closed_coo
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
         await conn.close()
+
+
+_CTAS_PUBLIC_COLS: tuple[str, ...] = (
+    "location_key",
+    "npi",
+    "address_key",
+    "geo",
+    "canonical_network_ids",
+    "max_network_score",
+    "network_scores",
+    "entity_type_code",
+    "primary_taxonomy_array",
+    "npi_exists",
+    "zip5_valid",
+)
+
+
+async def _seed_enrichment_order_tables(conn: asyncpg.Connection, schema_name: str):
+    """Create NPI, taxonomy, NUCC, LOO, and staged tables for enrichment and sort parity checks."""
+    await conn.execute(f'CREATE SCHEMA "{schema_name}"')
+    npi_tbl = f'"{schema_name}".npi'
+    tax_tbl = f'"{schema_name}".npi_taxonomy'
+    nucc_tbl = f'"{schema_name}".nucc_taxonomy'
+    staged = f'"{schema_name}".network_geo_search_staged'
+    loo_tbl = f'"{schema_name}".network_geo_search_loo_scores'
+    await conn.execute(
+        f"""
+        CREATE TABLE {nucc_tbl} (code text PRIMARY KEY, int_code integer);
+        INSERT INTO {nucc_tbl} VALUES ('A', 200), ('B', -50), ('C', 10), ('D', NULL);
+        CREATE TABLE {npi_tbl} (npi bigint PRIMARY KEY, entity_type_code integer);
+        INSERT INTO {npi_tbl} VALUES (1001, 1), (1002, NULL), (1003, 2);
+        CREATE TABLE {tax_tbl} (
+            npi bigint, healthcare_provider_taxonomy_code text, healthcare_provider_primary_taxonomy_switch text
+        );
+        INSERT INTO {tax_tbl} VALUES
+            (1001, 'A', 'Y'), (1001, 'B', 'y'), (1001, 'A', 'Y'), (1001, 'C', 'N'), (1001, 'D', 'Y'),
+            (1002, 'D', 'Y'), (1004, 'A', 'Y'), (1004, 'B', 'Y'), (NULL, 'A', 'Y');
+        CREATE UNLOGGED TABLE {staged} (
+            location_key text NOT NULL, npi bigint, address_key uuid, geo public.geography,
+            canonical_network_ids integer[] NOT NULL, max_network_score smallint, network_scores smallint[]
+        );
+        CREATE UNLOGGED TABLE {loo_tbl} (
+            location_key text NOT NULL, network_scores smallint[] NOT NULL, max_network_score smallint NOT NULL
+        );
+        """
+    )
+    return staged, loo_tbl, loo._GeoSearchEnrichmentInputs(npi_tbl, tax_tbl, nucc_tbl)
+
+
+async def _populate_enrichment_order_rows(conn: asyncpg.Connection, staged: str, loo_tbl: str, enrichment) -> None:
+    """Populate NULL/high/low scores, LOO crossings, nearby prefix-colliding coordinates, and 4 NPI quadrants."""
+    geo_fn = "public.Geography(public.ST_MakePoint({}, {}))"
+    row_literals = [
+        f"('lk_null_score_geo', 1001, NULL, {geo_fn.format(-122.4194, 37.7749)}, ARRAY[1], NULL, ARRAY[0]::smallint[])",
+        "('lk_null_score_nogeo', 1002, NULL, NULL, ARRAY[1], NULL, ARRAY[0]::smallint[])",
+        f"('lk_hi_p2', 1001, NULL, {geo_fn.format(-122.41940002, 37.7749)}, ARRAY[1], 80, ARRAY[80]::smallint[])",
+        f"('lk_hi_p1', 1003, NULL, {geo_fn.format(-122.41940001, 37.7749)}, ARRAY[1], 45, ARRAY[45]::smallint[])",
+        f"('lk_hi_tie_b', 1004, NULL, {geo_fn.format(-122.41940001, 37.7749)}, ARRAY[1], 90, ARRAY[90]::smallint[])",
+        f"('lk_hi_tie_a', 1005, NULL, {geo_fn.format(-122.41940001, 37.7749)}, ARRAY[1], 45, ARRAY[45]::smallint[])",
+        "('lk_hi_nogeo_b', NULL, NULL, NULL, ARRAY[1], 60, ARRAY[60]::smallint[])",
+        "('lk_hi_nogeo_a', 1004, NULL, NULL, ARRAY[1], 70, ARRAY[70]::smallint[])",
+        f"('lk_loo_drop', 1001, NULL, {geo_fn.format(-122.4194, 37.7749)}, ARRAY[1], 50, ARRAY[50]::smallint[])",
+        f"('lk_lo_geo', 1002, NULL, {geo_fn.format(-73.9857, 40.7484)}, ARRAY[1], 44, ARRAY[44]::smallint[])",
+        "('lk_lo_nogeo', 1005, NULL, NULL, ARRAY[1], 0, ARRAY[0]::smallint[])",
+    ]
+    await conn.execute(f"INSERT INTO {staged} VALUES " + ",".join(row_literals))
+    await conn.execute(f"INSERT INTO {loo_tbl} VALUES ('lk_loo_drop', ARRAY[44]::smallint[], 44)")
+    for rel in (enrichment.npi_table, enrichment.npi_taxonomy_table, enrichment.nucc_table, staged, loo_tbl):
+        await conn.execute(f"ANALYZE {rel}")
+
+
+def _legacy_inline_ctas_sql(target_table: str, staged: str, loo_tbl: str, enrichment) -> str:
+    """Render the independent legacy inline-enrichment 3-key ORDER BY oracle query."""
+    return f"""
+        CREATE TABLE {target_table} AS
+        SELECT g.location_key, g.npi, g.address_key, g.geo, g.canonical_network_ids,
+               COALESCE(lo.max_network_score, g.max_network_score)::smallint AS max_network_score,
+               COALESCE(lo.network_scores, g.network_scores)::smallint[] AS network_scores,
+               _npi.entity_type_code::integer AS entity_type_code,
+               _pt.int_codes::integer[] AS primary_taxonomy_array,
+               (_npi.npi IS NOT NULL)::boolean AS npi_exists,
+               true::boolean AS zip5_valid
+          FROM {staged} AS g
+          LEFT JOIN {loo_tbl} AS lo ON lo.location_key = g.location_key
+          LEFT JOIN {enrichment.npi_table} AS _npi ON _npi.npi = g.npi
+          LEFT JOIN (
+              SELECT t.npi,
+                     array_agg(DISTINCT n.int_code ORDER BY n.int_code)
+                       FILTER (WHERE n.int_code IS NOT NULL) AS int_codes
+                FROM {enrichment.npi_taxonomy_table} AS t
+                JOIN {enrichment.nucc_table} AS n ON n.code = t.healthcare_provider_taxonomy_code
+               WHERE UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'
+                 AND t.healthcare_provider_taxonomy_code IS NOT NULL
+               GROUP BY t.npi
+          ) AS _pt ON _pt.npi = g.npi
+         ORDER BY (COALESCE(lo.max_network_score, g.max_network_score) >= 45) DESC,
+                  public.ST_GeoHash(g.geo::public.geometry) COLLATE "C", g.location_key COLLATE "C"
+    """
+
+
+def _iter_plan_nodes(root_node: dict):
+    """Yield every PostgreSQL JSON EXPLAIN plan node depth-first."""
+    pending_nodes = [root_node]
+    while pending_nodes:
+        node = pending_nodes.pop()
+        yield node
+        pending_nodes.extend(node.get("Plans", ()))
+
+
+async def _assert_ctas_enrichment_plan(conn: asyncpg.Connection, ctas_sql: str) -> None:
+    """Assert the CTAS plan joins materialized enrichment without Memoize or raw taxonomy scans."""
+    await conn.execute(
+        "SET LOCAL enable_nestloop = off; "
+        "SET LOCAL max_parallel_workers_per_gather = 4; "
+        "SET LOCAL parallel_setup_cost = 0; "
+        "SET LOCAL parallel_tuple_cost = 0; "
+        "SET LOCAL min_parallel_table_scan_size = 0;"
+    )
+    select_sql = ctas_sql.split("AS\n", 1)[1]
+    plan_doc = json.loads(await conn.fetchval(f"EXPLAIN (FORMAT JSON) {select_sql}"))
+    nodes = list(_iter_plan_nodes(plan_doc[0]["Plan"]))
+    assert not any(node.get("Node Type") == "Memoize" for node in nodes)
+    assert not any(node.get("Relation Name") == "npi_taxonomy" for node in nodes)
+    enr_hashes = [
+        node
+        for node in nodes
+        if node.get("Node Type") == "Hash"
+        and any(child.get("Relation Name") == geo_parallel.NPI_ENRICHMENT_TABLE for child in _iter_plan_nodes(node))
+    ]
+    assert enr_hashes and any(node.get("Parallel Aware") is True for node in enr_hashes)
+
+
+@pytest.mark.asyncio
+async def test_materialized_npi_enrichment_and_abbreviated_sort_parity():
+    """Pre-materialized FULL JOIN enrichment and 1-key sort match inline SQL and 3-key order."""
+    schema_name = f"geo_enr_ord_{uuid4().hex[:10]}"
+    conn = await asyncpg.connect(_test_dsn())
+    try:
+        staged, loo_tbl, enrichment = await _seed_enrichment_order_tables(conn, schema_name)
+        await _populate_enrichment_order_rows(conn, staged, loo_tbl, enrichment)
+        enr_tbl = f'"{schema_name}"."{geo_parallel.NPI_ENRICHMENT_TABLE}"'
+        new_tbl, old_tbl = f'"{schema_name}".out_new', f'"{schema_name}".out_old'
+
+        async with conn.transaction():
+            await conn.execute("SET LOCAL search_path = 'pg_catalog'")
+            await conn.execute(geo_parallel.render_npi_enrichment_table_sql(enr_tbl, enrichment))
+            await conn.execute(f"ANALYZE {enr_tbl}")
+            new_sql = geo_parallel.render_parallel_geo_ctas_sql(
+                new_tbl, staged, loo_tbl, _CTAS_PUBLIC_COLS, enrichment, npi_enrichment_table=enr_tbl
+            )
+            await conn.execute(new_sql)
+            await conn.execute(_legacy_inline_ctas_sql(old_tbl, staged, loo_tbl, enrichment))
+
+            diff_count = await conn.fetchval(
+                f"SELECT count(*) FROM ((SELECT * FROM {new_tbl} EXCEPT ALL SELECT * FROM {old_tbl}) "
+                f"UNION ALL (SELECT * FROM {old_tbl} EXCEPT ALL SELECT * FROM {new_tbl})) d"
+            )
+            assert diff_count == 0
+            new_order = await conn.fetchval(f"SELECT array_agg(location_key ORDER BY ctid) FROM {new_tbl}")
+            old_order = await conn.fetchval(f"SELECT array_agg(location_key ORDER BY ctid) FROM {old_tbl}")
+            assert new_order == old_order and new_order[:2] == ["lk_null_score_geo", "lk_null_score_nogeo"]
+            assert new_order.index("lk_hi_p2") < new_order.index("lk_hi_p1")
+            assert new_order.index("lk_hi_tie_a") < new_order.index("lk_hi_tie_b")
+            assert new_order.index("lk_hi_nogeo_b") < new_order.index("lk_loo_drop")
+            assert new_order[-1] == "lk_lo_nogeo"
+
+            rows_by_key = {entry["location_key"]: dict(entry) for entry in await conn.fetch(f"SELECT * FROM {new_tbl}")}
+            assert rows_by_key["lk_null_score_geo"]["primary_taxonomy_array"] == [-50, 200]
+            assert rows_by_key["lk_null_score_nogeo"]["npi_exists"] is True
+            assert rows_by_key["lk_null_score_nogeo"]["primary_taxonomy_array"] is None
+            assert rows_by_key["lk_hi_tie_b"]["npi_exists"] is False
+            assert rows_by_key["lk_hi_tie_b"]["primary_taxonomy_array"] == [-50, 200]
+            assert rows_by_key["lk_hi_tie_a"]["npi_exists"] is False
+            assert rows_by_key["lk_hi_nogeo_b"]["npi_exists"] is False
+            await _assert_ctas_enrichment_plan(conn, new_sql)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await conn.close()
+
+
+async def _seed_enrichment_source_tables(conn: asyncpg.Connection, base_schema: str) -> None:
+    """Create NPI, taxonomy, NUCC, generation, and ZCTA source tables in base_schema."""
+    await conn.execute(
+        f"""
+        CREATE TABLE "{base_schema}".npi (npi bigint PRIMARY KEY, entity_type_code integer);
+        CREATE TABLE "{base_schema}".npi_taxonomy (
+            npi bigint, healthcare_provider_taxonomy_code text, healthcare_provider_primary_taxonomy_switch text
+        );
+        CREATE TABLE "{base_schema}".nucc_taxonomy (code text PRIMARY KEY, int_code integer);
+        CREATE TABLE "{base_schema}".npi_result_generation (
+            origin_lineage_id text, origin_generation integer, published_at timestamptz
+        );
+        CREATE TABLE "{base_schema}".zcta5 (zcta5ce varchar(5) NOT NULL);
+        INSERT INTO "{base_schema}".nucc_taxonomy VALUES ('207Q00000X', 1);
+        INSERT INTO "{base_schema}".npi VALUES (1111111111, 1);
+        INSERT INTO "{base_schema}".npi_taxonomy VALUES (1111111111, '207Q00000X', 'Y');
+        INSERT INTO "{base_schema}".npi_result_generation
+        VALUES ('npi-lineage-a', 1, '2026-01-01T00:00:00Z'::timestamptz);
+        INSERT INTO "{base_schema}".zcta5 VALUES ('60601');
+        """
+    )
+
+
+@pytest.mark.asyncio
+async def test_phased_ctas_lock_release_and_scratch_reclaim(compact_db, monkeypatch):
+    """Phased CTAS releases NPI locks before CTAS, reclaims scratch before ALTER, and restores settings."""
+    conn, probe = compact_db.connection, await asyncpg.connect(_test_dsn())
+    copy_target, layout = await _target_for_compact_db(conn, compact_db), compact_db.second_layout
+    base_schema, cand_schema = layout.base.schema_name, copy_target.schema_name
+    enr_qualified = f'"{cand_schema}"."{geo_parallel.NPI_ENRICHMENT_TABLE}"'
+    staged_qualified = f'"{cand_schema}".{search.TABLE}_staged'
+    npi_qualified = f'"{base_schema}".npi'
+    target_prefix = f'CREATE TABLE "{cand_schema}"."{search.TABLE}"'
+    await _seed_enrichment_source_tables(conn, base_schema)
+
+    npi_lock_release_events: list[bool] = []
+    reclaim_events: list[tuple[bool, bool]] = []
+    real_with_build, real_drop_scratch = loo.with_build_settings, loo._drop_geo_ctas_scratch_tables
+
+    async def probe_npi_lock_on_ctas(connection, statement, *, extra_settings=()):
+        if statement.lstrip().startswith(target_prefix):
+            assert geo_parallel.NPI_ENRICHMENT_TABLE in statement and npi_qualified not in statement
+            assert await connection.fetchval("SELECT to_regclass($1)", enr_qualified) is not None
+            if phases.can_commit_phase(connection):
+                assert await probe.fetchval("SELECT to_regclass($1)", enr_qualified) is not None
+                async with probe.transaction():
+                    await probe.execute(f"LOCK TABLE {npi_qualified} IN ACCESS EXCLUSIVE MODE NOWAIT")
+                npi_lock_release_events.append(True)
+        return await real_with_build(connection, statement, extra_settings=extra_settings)
+
+    async def probe_scratch_reclaimed(connection, scratch_tables):
+        await real_drop_scratch(connection, scratch_tables)
+        is_enr_dropped = (await probe.fetchval("SELECT to_regclass($1)", enr_qualified)) is None
+        is_staged_dropped = (await probe.fetchval("SELECT to_regclass($1)", staged_qualified)) is None
+        reclaim_events.append((is_enr_dropped, is_staged_dropped))
+
+    try:
+        monkeypatch.setattr(loo, "with_build_settings", probe_npi_lock_on_ctas)
+        monkeypatch.setattr(loo, "_drop_geo_ctas_scratch_tables", probe_scratch_reclaimed)
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            descriptor = await search.prepare_network_geo_search(conn, copy_target, layout)
+        assert descriptor is not None and descriptor["provider_facts_populated"] is True
+        assert npi_lock_release_events == [True] and reclaim_events == [(True, True)]
+        async with conn.transaction():
+            single_descriptor = await search.prepare_network_geo_search(conn, copy_target, layout)
+            assert await conn.fetchval("SHOW enable_nestloop") == "on" and single_descriptor is not None
+    finally:
+        await probe.close()
+
+
+@pytest.mark.asyncio
+async def test_ctas_error_cleans_committed_enrichment_and_allows_rebuild(compact_db, monkeypatch):
+    """CTAS and post-drop ALTER failures clean up committed enrichment scratch and allow clean rebuild."""
+    conn, copy_target, layout = (
+        compact_db.connection,
+        await _target_for_compact_db(compact_db.connection, compact_db),
+        compact_db.second_layout,
+    )
+    cand_schema = copy_target.schema_name
+    enr_qualified = f'"{cand_schema}"."{geo_parallel.NPI_ENRICHMENT_TABLE}"'
+    target_prefix = f'CREATE TABLE "{cand_schema}"."{search.TABLE}"'
+    await _seed_enrichment_source_tables(conn, layout.base.schema_name)
+    real_with_build, real_validate = loo.with_build_settings, loo._validate_geo_search_constraints
+
+    async def fail_on_ctas(connection, statement, *, extra_settings=()):
+        bad_sql = "SELECT 1 / 0" if statement.lstrip().startswith(target_prefix) else statement
+        return await real_with_build(connection, bad_sql, extra_settings=extra_settings)
+
+    monkeypatch.setattr(loo, "with_build_settings", fail_on_ctas)
+    with pytest.raises(asyncpg.DivisionByZeroError):
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            await search.prepare_network_geo_search(conn, copy_target, layout)
+    assert await conn.fetchval("SELECT to_regclass($1)", enr_qualified) is None
+
+    monkeypatch.setattr(loo, "with_build_settings", real_with_build)
+
+    async def fail_alter(*_args, **_kwargs):
+        raise RuntimeError("synthetic_alter_boom")
+
+    monkeypatch.setattr(loo, "_validate_geo_search_constraints", fail_alter)
+    with pytest.raises(RuntimeError, match="synthetic_alter_boom"):
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            await search.prepare_network_geo_search(conn, copy_target, layout)
+
+    monkeypatch.setattr(loo, "_validate_geo_search_constraints", real_validate)
+    async with phases.phased_transaction(conn, isolation="repeatable_read"):
+        recovered = await search.prepare_network_geo_search(conn, copy_target, layout)
+    assert recovered is not None and recovered["row_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_ctas_detects_npi_aba_rollback_and_zcta_truncation(compact_db, monkeypatch):
+    """Detect A->B->A NPI generation rollback during materialization and ZCTA truncation before CTAS."""
+    conn, probe = compact_db.connection, await asyncpg.connect(_test_dsn())
+    copy_target, layout = await _target_for_compact_db(conn, compact_db), compact_db.second_layout
+    base_schema = layout.base.schema_name
+    await _seed_enrichment_source_tables(conn, base_schema)
+    await conn.execute(f"UPDATE {search._qualified(layout.base)} SET zip5 = '60601'")
+    await conn.execute(f"UPDATE {search._qualified(layout.custom)} SET zip5 = '60601'")
+    real_materialize = loo._materialize_npi_enrichment_table
+    real_confirm_zcta = loo._confirm_ctas_zcta_enrichment
+
+    async def flip_npi_aba_before_materialize(connection, schema_name, enrichment):
+        await probe.execute(f'UPDATE "{base_schema}".npi_result_generation SET origin_generation = 2')
+        materialized = await real_materialize(connection, schema_name, enrichment)
+        await probe.execute(f'UPDATE "{base_schema}".npi_result_generation SET origin_generation = 1')
+        return materialized
+
+    async def truncate_zcta_before_ctas(connection, enrichment):
+        await probe.execute(f'TRUNCATE "{base_schema}".zcta5')
+        return await real_confirm_zcta(connection, enrichment)
+
+    try:
+        monkeypatch.setattr(loo, "_materialize_npi_enrichment_table", flip_npi_aba_before_materialize)
+        monkeypatch.setattr(loo, "_confirm_ctas_zcta_enrichment", truncate_zcta_before_ctas)
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            descriptor = await search.prepare_network_geo_search(conn, copy_target, layout)
+        assert descriptor is not None
+        assert "provider_facts_populated" not in descriptor
+        assert "zip5_valid_populated" not in descriptor
+        geo_table = f'"{copy_target.schema_name}".{search.TABLE}'
+        zip_flags = [entry["zip5_valid"] for entry in await conn.fetch(f"SELECT zip5_valid FROM {geo_table}")]
+        assert zip_flags and all(zip_flags)
+    finally:
+        await probe.close()

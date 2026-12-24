@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
 from process.network_phase_transactions import with_build_settings
@@ -896,36 +897,89 @@ def _plain_geo_insert_sql(
     """
 
 
-async def _execute_parallel_geo_ctas(
+async def _materialize_npi_enrichment_table(
+    connection, schema_name: str | None, enrichment: _GeoSearchEnrichmentInputs
+) -> tuple[str | None, dict[str, object] | None]:
+    """Materialize NPI and primary-taxonomy facts once into an unlogged scratch table before CTAS."""
+    if not (enrichment.has_provider_facts and schema_name):
+        return None, None
+    from process.network_geo_search_parallel import (
+        NPI_ENRICHMENT_TABLE,
+        build_settings_scope,
+        render_npi_enrichment_table_sql,
+    )
+    from process.network_phase_transactions import commit_phase_delta, disable_coordinator_timeouts
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    enrichment_table = compact_identifier(schema_name) + "." + compact_identifier(NPI_ENRICHMENT_TABLE)
+    started = time.monotonic()
+    await connection.execute(f"DROP TABLE IF EXISTS {enrichment_table}")
+    if await commit_phase_delta(connection):
+        # Lock NPI inputs before any SELECT fixes the fresh REPEATABLE READ snapshot.
+        lock_tables = [enrichment.npi_table, enrichment.npi_taxonomy_table, enrichment.nucc_table]
+        if enrichment.npi_generation_table:
+            lock_tables.append(enrichment.npi_generation_table)
+        locked_sql = ", ".join(table for table in lock_tables if table)
+        await connection.execute(f"LOCK TABLE {locked_sql} IN ACCESS SHARE MODE")
+        await disable_coordinator_timeouts(connection)
+    async with build_settings_scope(connection, extra_settings=(("work_mem", "1GB"),)):
+        await connection.execute(render_npi_enrichment_table_sql(enrichment_table, enrichment))
+        await connection.execute(f"ANALYZE {enrichment_table}")
+    # Capture the generation key in the same REPEATABLE READ snapshot that materialized the facts.
+    npi_input_during = await _read_npi_generation_key(connection, enrichment.npi_generation_table)
+    log_substep_elapsed("geo_npi_enrichment", time.monotonic() - started)
+    if await commit_phase_delta(connection):
+        await disable_coordinator_timeouts(connection)
+    return enrichment_table, npi_input_during
+
+
+async def _confirm_ctas_zcta_enrichment(
+    connection, enrichment: _GeoSearchEnrichmentInputs
+) -> _GeoSearchEnrichmentInputs:
+    """Re-verify ZCTA availability inside the active CTAS snapshot before joining against it."""
+    if not enrichment.zcta_table:
+        return enrichment
+    is_readable = bool(
+        await connection.fetchval(
+            "SELECT to_regclass($1::text) IS NOT NULL "
+            "AND COALESCE(has_table_privilege(to_regclass($1::text), 'SELECT'), false)",
+            enrichment.zcta_table,
+        )
+    )
+    if not is_readable:
+        return replace(enrichment, zcta_table=None)
+    has_zcta_rows = bool(await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {enrichment.zcta_table})"))
+    return enrichment if has_zcta_rows else replace(enrichment, zcta_table=None)
+
+
+async def _drop_geo_ctas_scratch_tables(connection, scratch_tables: Sequence[str | None]) -> None:
+    """Drop dead unlogged CTAS scratch tables and commit phase so buffers are reclaimed before ALTER TABLE."""
+    from process.network_phase_transactions import commit_phase_delta, disable_coordinator_timeouts
+
+    drop_tables = [table for table in scratch_tables if table]
+    if not drop_tables:
+        return
+    await connection.execute("DROP TABLE IF EXISTS " + ", ".join(drop_tables))
+    if await commit_phase_delta(connection):
+        await disable_coordinator_timeouts(connection)
+
+
+async def _validate_geo_search_constraints(
     connection,
     target_table: str,
-    staged_table: str,
-    loo_scores_table: str | None,
     public_columns: Sequence[str],
-    enrichment: _GeoSearchEnrichmentInputs,
-    *,
-    office_map_table: str | None = None,
-) -> str:
-    """Create the sorted final geo-search table via parallel Gather-Merge CTAS with exact schema verification."""
-    from process.network_geo_search_parallel import render_parallel_geo_ctas_sql, table_column_signature
+    expected_signature: Sequence[tuple[str, str, bool]],
+) -> None:
+    """Apply NOT NULL and CHECK constraints to the CTAS table and verify exact column signature parity."""
+    from process.network_geo_search_parallel import table_column_signature
+    from process.registry_network_import_progress import log_substep_elapsed
 
-    expected_signature = await table_column_signature(connection, target_table)
-    ctas_sql = render_parallel_geo_ctas_sql(
-        target_table,
-        staged_table,
-        loo_scores_table,
-        public_columns,
-        enrichment,
-        default_min_score=_DEFAULT_MIN_ADDRESS_SCORE,
-        office_map_table=office_map_table,
-    )
-    await connection.execute(f"DROP TABLE {target_table}")
-    status = await with_build_settings(connection, ctas_sql, extra_settings=(("work_mem", "1GB"),))
     office_constraints = (
         "ALTER COLUMN shares_office SET NOT NULL, ADD CHECK(address_key IS NULL OR office_key IS NOT NULL), "
         if "office_key" in public_columns
         else ""
     )
+    alter_started = time.monotonic()
     await connection.execute(
         f"ALTER TABLE {target_table} "
         "ALTER COLUMN location_key SET NOT NULL, "
@@ -935,10 +989,55 @@ async def _execute_parallel_geo_ctas(
         f"{office_constraints}"
         "ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
     )
+    log_substep_elapsed("geo_validate_constraints", time.monotonic() - alter_started)
     actual_signature = await table_column_signature(connection, target_table)
     if expected_signature and actual_signature != expected_signature:
         raise ValueError("Network geo search parallel CTAS column signature differs")
+
+
+async def _execute_parallel_geo_ctas(connection, spec: _GeoTargetCopySpec) -> str:
+    """Create the sorted final geo-search table via parallel Gather-Merge CTAS with exact schema verification."""
+    from process.network_geo_search_parallel import render_parallel_geo_ctas_sql, table_column_signature
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    expected_signature = await table_column_signature(connection, spec.target_table)
+    npi_enrichment_table, npi_input_during = await _materialize_npi_enrichment_table(
+        connection, spec.layout.ref_map.schema_name, spec.enrichment
+    )
+    ctas_enrichment = await _confirm_ctas_zcta_enrichment(connection, spec.enrichment)
+    if spec.enrichment_receipt is not None:
+        spec.enrichment_receipt["has_materialized_npi"] = npi_enrichment_table is not None
+        spec.enrichment_receipt["npi_input_during"] = npi_input_during
+        spec.enrichment_receipt["zip5_valid_populated"] = bool(ctas_enrichment.zcta_table)
+    ctas_sql = render_parallel_geo_ctas_sql(
+        spec.target_table,
+        spec.staged_table,
+        spec.loo_scores_table,
+        spec.public_columns,
+        ctas_enrichment,
+        default_min_score=_DEFAULT_MIN_ADDRESS_SCORE,
+        office_map_table=spec.office_map_table,
+        npi_enrichment_table=npi_enrichment_table,
+    )
+    await connection.execute(f"DROP TABLE {spec.target_table}")
+    ctas_started = time.monotonic()
+    status = await with_build_settings(
+        connection, ctas_sql, extra_settings=(("work_mem", "1GB"), ("enable_nestloop", "off"))
+    )
+    log_substep_elapsed("geo_ctas", time.monotonic() - ctas_started)
     row_count = int(status.removeprefix("SELECT "))
+    if spec.expected_staged_rows is not None and row_count != spec.expected_staged_rows:
+        raise ValueError("Network geo search parallel CTAS row count differs")
+    await _drop_geo_ctas_scratch_tables(
+        connection,
+        (
+            npi_enrichment_table,
+            spec.office_map_table,
+            spec.loo_scores_table,
+            spec.staged_table if spec.drop_staged_after_copy else None,
+        ),
+    )
+    await _validate_geo_search_constraints(connection, spec.target_table, spec.public_columns, expected_signature)
     return f"INSERT 0 {row_count}"
 
 
@@ -998,12 +1097,17 @@ async def _confirm_consistent_npi_input(
     connection,
     enrichment: _GeoSearchEnrichmentInputs,
     npi_input_before: dict[str, object] | None,
+    *,
+    enrichment_receipt: Mapping[str, object] | None = None,
 ) -> dict[str, object] | None:
-    """Confirm npi_result_generation stayed unchanged across copy under a fresh phase snapshot."""
+    """Confirm npi_result_generation stayed unchanged across materialization and copy snapshots."""
     from process.network_phase_transactions import commit_phase_delta
 
     if npi_input_before is None:
         return None
+    if enrichment_receipt and enrichment_receipt.get("has_materialized_npi"):
+        if enrichment_receipt.get("npi_input_during") != npi_input_before:
+            return None
     await commit_phase_delta(connection)
     npi_input_after = await _read_npi_generation_key(connection, enrichment.npi_generation_table)
     return npi_input_before if npi_input_before == npi_input_after else None
@@ -1036,31 +1140,37 @@ class _GeoTargetCopySpec:
     enrichment: _GeoSearchEnrichmentInputs
     has_carried_loo: bool
     office_map_table: str | None
+    drop_staged_after_copy: bool = False
+    expected_staged_rows: int | None = None
+    enrichment_receipt: dict[str, object] | None = None
 
 
 async def _materialize_geo_search_target(connection, spec: _GeoTargetCopySpec) -> str:
     """Write the sorted final network_geo_search table via parallel CTAS or inline LOO insert."""
     if spec.loo_plan is None or spec.loo_scores_table is not None:
-        return await _execute_parallel_geo_ctas(
-            connection,
-            spec.target_table,
-            spec.staged_table,
-            spec.loo_scores_table,
-            spec.public_columns,
-            spec.enrichment,
-            office_map_table=spec.office_map_table,
-        )
+        return await _execute_parallel_geo_ctas(connection, spec)
+    effective_enrichment = await _confirm_ctas_zcta_enrichment(connection, spec.enrichment)
+    if spec.enrichment_receipt is not None:
+        spec.enrichment_receipt["zip5_valid_populated"] = bool(effective_enrichment.zcta_table)
     insert_sql = _render_loo_geo_insert_sql(
         spec.target_table,
         spec.staged_table,
         score_address_rows(spec.layout),
         spec.public_columns,
         spec.loo_plan,
-        spec.enrichment,
+        effective_enrichment,
         uses_carried_loo=spec.has_carried_loo,
         office_map_table=spec.office_map_table,
     )
-    return await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "1GB"),))
+    status = await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "1GB"),))
+    for scratch_table in (
+        spec.office_map_table,
+        spec.loo_scores_table,
+        spec.staged_table if spec.drop_staged_after_copy else None,
+    ):
+        if scratch_table is not None:
+            await connection.execute(f"DROP TABLE IF EXISTS {scratch_table}")
+    return status
 
 
 async def _materialize_inline_loo_scores_table(
@@ -1154,14 +1264,14 @@ async def _cleanup_geo_search_scratch_tables(
     from contextlib import suppress
 
     from process.network_geo_search_office import OFFICE_STAGE_TABLES
-    from process.network_geo_search_parallel import LOO_SCORES_TABLE
+    from process.network_geo_search_parallel import LOO_SCORES_TABLE, NPI_ENRICHMENT_TABLE
 
     is_closed = hasattr(connection, "is_closed") and connection.is_closed()
     in_tx = hasattr(connection, "is_in_transaction") and connection.is_in_transaction()
     if is_closed or in_tx:
         # Coordinator loss releases the session advisory lock; defer cleanup to the next locked startup.
         return
-    scratch_names = (LOO_SCORES_TABLE, *(OFFICE_STAGE_TABLES if has_office_target else ()))
+    scratch_names = (LOO_SCORES_TABLE, NPI_ENRICHMENT_TABLE, *(OFFICE_STAGE_TABLES if has_office_target else ()))
     qualified_sql = ", ".join(
         compact_identifier(schema_name) + "." + compact_identifier(name) for name in scratch_names
     )
@@ -1179,33 +1289,32 @@ async def copy_geo_search_with_loo_scores(
     *,
     control_schema: str | None = None,
     expected_staged_rows: int | None = None,
+    drop_staged_after_copy: bool = False,
 ) -> tuple[str, dict[str, object]]:
     """Copy staged geo-search rows in score+GeoHash order, computing LOO scores, office keys, and v3 facts inline."""
     from process import network_phase_transactions as phases
     from process.network_compact_layout import replace_compact_layout_base
 
     extra_columns, has_office_target = await _resolve_target_extra_columns(connection, target_table)
-    schema_name = layout.ref_map.schema_name
 
     async def _drop_scratch_after_rollback() -> None:
-        await _cleanup_geo_search_scratch_tables(connection, schema_name, has_office_target=has_office_target)
+        await _cleanup_geo_search_scratch_tables(
+            connection, layout.ref_map.schema_name, has_office_target=has_office_target
+        )
 
     phases.register_phase_rollback_cleanup(connection, _drop_scratch_after_rollback)
     loo_context = await _resolve_staged_loo_context(
         connection, staged_table, layout, control_schema=control_schema, expected_staged_rows=expected_staged_rows
     )
     staged_columns, has_carried_loo, _has_premise, loo_plan, loo_scores_table = loo_context
-    # Parallel LOO may have committed phases and released the prior base heap lock; repin before reading base.
     layout = replace_compact_layout_base(layout, await phases.phase_address_heap(connection, layout.base))
     enrichment = await _resolve_enrichment_inputs(connection, layout.base)
-    npi_input_before = (
-        await _read_npi_generation_key(connection, enrichment.npi_generation_table)
-        if enrichment.has_provider_facts
-        else None
-    )
+    gen_table = enrichment.npi_generation_table if enrichment.has_provider_facts else None
+    npi_input_before = await _read_npi_generation_key(connection, gen_table)
     layout, office_map_table, loo_scores_table = await _prepare_optional_office_map(
         connection, layout, staged_table, has_office_target=has_office_target, loo_context=loo_context
     )
+    receipt_by_field: dict[str, object] = {"zip5_valid_populated": bool(enrichment.zcta_table)}
     copy_spec = _GeoTargetCopySpec(
         target_table,
         staged_table,
@@ -1216,14 +1325,16 @@ async def copy_geo_search_with_loo_scores(
         enrichment,
         has_carried_loo,
         office_map_table,
+        drop_staged_after_copy=drop_staged_after_copy,
+        expected_staged_rows=expected_staged_rows,
+        enrichment_receipt=receipt_by_field,
     )
     status = await _materialize_geo_search_target(connection, copy_spec)
-    for scratch_table in (office_map_table, loo_scores_table):
-        if scratch_table is not None:
-            await connection.execute(f"DROP TABLE IF EXISTS {scratch_table}")
-    npi_input = await _confirm_consistent_npi_input(connection, enrichment, npi_input_before)
+    npi_input = await _confirm_consistent_npi_input(
+        connection, enrichment, npi_input_before, enrichment_receipt=receipt_by_field
+    )
     return status, {
-        "zip5_valid_populated": bool(enrichment.zcta_table),
+        "zip5_valid_populated": bool(receipt_by_field["zip5_valid_populated"]),
         "provider_facts_populated": bool(enrichment.has_provider_facts and npi_input is not None),
         "npi_input": npi_input,
         "office_key_populated": bool(office_map_table),

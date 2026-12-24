@@ -84,6 +84,7 @@ _UNFINISHED_OUTPUTS = (
     "network_geo_search_staged",
     "network_geo_search_net_agg",
     "network_geo_search_loo_scores",
+    "network_geo_search_npi_enrichment",
     "network_geo_search_office_map",
     "network_geo_search_office_candidates",
     "network_geo_search_office_visible",
