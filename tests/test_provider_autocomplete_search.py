@@ -743,3 +743,66 @@ async def test_collect_nearby_page_rows_counts_distinct_npis():
     )
     assert len(call_indices) == 2
     assert {entry._mapping["npi_code"] for entry in fuzzy_entries} == {1111111111, 2222222222, 3333333333}
+
+
+@pytest.mark.asyncio
+async def test_nearby_fallbacks_stop_when_shared_deadline_expires(monkeypatch):
+    """Stop parsed fallbacks (including on 57014) and skip Stage-2 fuzzy once shared deadline expires."""
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import DBAPIError
+
+    from api.provider_name_search_sql import parse_provider_query
+
+    ticks = iter([100.0, 102.0, 106.1])
+    monkeypatch.setattr(provider_autocomplete_sql, "time", types.SimpleNamespace(monotonic=lambda: next(ticks)))
+
+    calls: list[str] = []
+    applied_timeouts: list[str] = []
+
+    class _FallbackConn:
+        async def all(self, statement, **kwargs):
+            if "_fallback_timeout" in kwargs:
+                applied_timeouts.append(kwargs["_fallback_timeout"])
+            return [("8500ms",)]
+
+    async def fake_fetch_page(_conn, active_query, _params):
+        calls.append(active_query.ilike_clause)
+        if len(calls) == 2:
+            raise DBAPIError(None, None, SimpleNamespace(sqlstate="57014"))
+        return []
+
+    @asynccontextmanager
+    async def fake_list_conn(_db, _import_ctx, _session):
+        yield _FallbackConn()
+
+    fuzzy_calls: list[bool] = []
+
+    async def fake_fuzzy(*_args, **_kwargs):
+        fuzzy_calls.append(True)
+        return []
+
+    monkeypatch.setattr(provider_autocomplete_sql, "fetch_nearby_fuzzy_rows", fake_fuzzy)
+    base_query = npi_module.NearbySqlQuery(
+        taxonomy_conditions="1=1",
+        extra_clause="",
+        ilike_clause="\n AND TRUE",
+        use_taxonomy_filter=False,
+        primary_only=False,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause="",
+        geo_type_clause="a.type IN ('primary')",
+    )
+    ctx = provider_autocomplete_sql.NearbyFallbackContext(
+        None,
+        None,
+        base_query,
+        {},
+        parse_provider_query("Jordan Martin Keller"),
+        10,
+        fake_fetch_page,
+        True,
+        fake_list_conn,
+    )
+    fallback_entries = await provider_autocomplete_sql.fetch_nearby_rows_with_fallbacks(ctx)
+    assert fallback_entries == [] and len(calls) == 2 and applied_timeouts == ["2500ms"] and not fuzzy_calls

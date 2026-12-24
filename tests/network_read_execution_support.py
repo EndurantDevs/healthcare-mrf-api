@@ -19,7 +19,9 @@ def provider_snapshot_setup_result(statement, parameters, available_relations):
     sql = str(statement)
     if sql in {
         "SET LOCAL lock_timeout = '250ms'",
+        "SET LOCAL statement_timeout = '2s'",
         "SET LOCAL statement_timeout = '5s'",
+        "SET LOCAL statement_timeout = '8500ms'",
         "SET LOCAL plan_cache_mode = 'force_custom_plan'",
     }:
         return SimpleNamespace(all=lambda: [])
@@ -30,11 +32,11 @@ def provider_snapshot_setup_result(statement, parameters, available_relations):
             raise DBAPIError(sql, None, asyncpg.UndefinedTableError("synthetic optional relation is absent"))
         return SimpleNamespace(all=lambda: [])
     if sql == _SNAPSHOT_RELATIONS_SQL:
-        rows = [
+        relation_entries = [
             (name, f"{parameters['schema']}.{name}" in available_relations, "r", True, False, False)
             for name in parameters["names"]
         ]
-        return SimpleNamespace(all=lambda: rows)
+        return SimpleNamespace(all=lambda: relation_entries)
     return NotImplemented
 
 

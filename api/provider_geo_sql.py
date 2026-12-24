@@ -25,8 +25,13 @@ from api.provider_geo_office import (
     render_office_eligible_cte_sql,
 )
 from api.provider_geo_scope_sql import (
+    _MAX_FALLBACK_NAME_PROBE_NPIS,
+    _MAX_NETWORK_NAME_PROBE_NPIS,
     PROJECTED_TOTAL_SQL,
+    extract_probe_npis,
     fetch_unscoped_name_page,
+    name_probe_cap,
+    name_probe_sql,
     nearby_claims_code_filters,
     projected_full_join_count_sql,
     projected_full_join_eligible_cte,
@@ -113,6 +118,15 @@ class ImportedGeoStatements:
 
 
 @dataclass(frozen=True, slots=True)
+class PoBboxPrefilter:
+    """Index-only bounding-box key prefilter for retained-base provider-only geo scans."""
+
+    physical_base_sql: str
+    evidence_probe_sql: str
+    confidence_predicate_sql: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class NearbySqlQuery:
     """Trusted nearby-search fragments after request normalization."""
 
@@ -146,6 +160,7 @@ class NearbySqlQuery:
     address_has_confidence_score: bool = True
     combined_po_branch: NearbySqlQuery | None = None
     po_spatial_scope: Any | None = None
+    po_bbox_prefilter: PoBboxPrefilter | None = None
     count_distinct_npis: bool = False
 
     @property
@@ -273,7 +288,16 @@ def _imported_geo_page_parameters(
     imported_query: ImportedGeoQuery,
 ) -> tuple[Mapping[str, object], tuple[str, str] | None]:
     """Bind the lookahead and any cursor anchor without mutating request parameters."""
+    from api.network_provider_only_npi import apply_po_bbox_parameters
+
     parameters_by_name = dict(imported_query.native_parameters)
+    apply_po_bbox_parameters(
+        parameters_by_name,
+        imported_query.nearby,
+        parameters_by_name.get("in_lat"),
+        parameters_by_name.get("in_long"),
+        parameters_by_name.get("radius"),
+    )
     _add_parameter(parameters_by_name, _PAGE_LIMIT_PARAMETER, imported_query.limit + 1)
     normalized_anchor = _normalized_cursor_anchor(imported_query.cursor_anchor)
     if normalized_anchor is not None:
@@ -478,13 +502,7 @@ def _projected_eligible_geo_cte(
         local_extra, _deferred_exists, _use_capped_probe = unscoped
         scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
         _npi_column, _geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
-        if nearby.use_office_identity:
-            lookup_filters = filters
-        else:
-            lookup_nearby = replace(scoped_nearby, search_has_zip5_valid=False)
-            _lookup_npi_col, _lookup_source, lookup_filters = _native_geo_source(
-                lookup_nearby, spatial_first=spatial_first
-            )
+        lookup_filters = filters
         return projected_unscoped_name_eligible_cte(
             nearby,
             unscoped,
@@ -976,7 +994,7 @@ WITH page_geo AS MATERIALIZED (
                    CAST(:in_lat AS double precision)
                )
            ) AS cursor_distance_meters
-      FROM {address_table_sql} AS a{npi_join}
+      FROM {page_from_sql}
      WHERE ST_DWithin(
                Geography(
                    ST_MakePoint(
@@ -1102,6 +1120,106 @@ _NATIVE_NEARBY_COUNT_SOURCE_TEMPLATE = """
    {extra_clause}{ilike_clause}"""
 
 
+def _po_bbox_primary_taxonomy_ctes(nearby: NearbySqlQuery) -> str:
+    """Narrow bbox candidate NPIs by primary taxonomy before lateral heap hydration."""
+    codes_expr = (
+        "CAST(:_resolved_taxonomy_codes AS text[])"
+        if nearby.use_resolved_taxonomy_arrays
+        else f"ARRAY(SELECT code FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
+    )
+    return f"""_po_bbox_npis AS MATERIALIZED (
+    SELECT DISTINCT npi FROM _po_bbox_keys
+),
+_po_bbox_tax_npis AS MATERIALIZED (
+    SELECT _bn.npi
+      FROM _po_bbox_npis AS _bn
+      CROSS JOIN LATERAL (
+          SELECT 1
+            FROM mrf.npi_taxonomy AS provider_taxonomy
+           WHERE provider_taxonomy.npi = _bn.npi
+             AND provider_taxonomy.healthcare_provider_taxonomy_code = ANY ({codes_expr})
+             AND UPPER(COALESCE(provider_taxonomy.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'
+           LIMIT 1
+      ) AS _pt_ok
+),
+_po_bbox_candidates AS MATERIALIZED (
+    SELECT _bk.npi, _bk.address_key
+      FROM _po_bbox_keys AS _bk
+      JOIN _po_bbox_tax_npis AS _bt ON _bt.npi = _bk.npi
+),
+"""
+
+
+def _po_bbox_keys_cte(prefilter: PoBboxPrefilter) -> str:
+    """Build the index-only bounding-box candidate key CTE against the retained base heap."""
+    confidence_line = f"\n       AND {prefilter.confidence_predicate_sql}" if prefilter.confidence_predicate_sql else ""
+    return f"""_po_bbox_keys AS MATERIALIZED (
+    SELECT DISTINCT b.npi, b.address_key
+      FROM {prefilter.physical_base_sql} AS b
+     WHERE b.lat BETWEEN :_po_bbox_min_lat AND :_po_bbox_max_lat
+       AND b.long BETWEEN :_po_bbox_min_long AND :_po_bbox_max_long
+       AND b.lat IS NOT NULL
+       AND b.long IS NOT NULL
+       AND b.npi IS NOT NULL
+       AND b.address_key IS NOT NULL
+       AND COALESCE(b.address_precision, '') <> 'city_zip'
+       AND b.type IN ('primary', 'secondary', 'practice', 'site'){confidence_line}
+       AND {prefilter.evidence_probe_sql}
+),
+"""
+
+
+def _po_bbox_eligible_geo_cte(
+    nearby: NearbySqlQuery,
+    *,
+    spatial_first: bool = False,
+) -> str:
+    """Narrow retained unified base rows through the covering (lat, long) index before heap hydration."""
+    prefilter = nearby.po_bbox_prefilter
+    if prefilter is None:
+        raise ValueError("po_bbox_prefilter is required")
+    preceding = _po_bbox_keys_cte(prefilter)
+    defer_primary = nearby.use_taxonomy_filter and nearby.primary_only
+    candidate_from = "_po_bbox_keys AS _bk"
+    if defer_primary:
+        preceding += _po_bbox_primary_taxonomy_ctes(nearby)
+        candidate_from = "_po_bbox_candidates AS _bk"
+    taxonomy_where = _taxonomy_filter_where(
+        nearby,
+        on_search=False,
+        spatial_first=spatial_first,
+        defer_primary_exists=defer_primary,
+    )
+    geo_source = (
+        f"{candidate_from}\n"
+        "      CROSS JOIN LATERAL (\n"
+        "          SELECT a.*\n"
+        f"            FROM {nearby.address_table_sql} AS a\n"
+        "           WHERE a.address_key = _bk.address_key\n"
+        "             AND a.npi = _bk.npi\n"
+        "             AND a.address_key IS NOT NULL\n"
+        "             AND a.type IN ('primary', 'secondary', 'practice', 'site')\n"
+        "          OFFSET 0\n"
+        "      ) AS a\n"
+        "      JOIN mrf.npi AS d ON d.npi = a.npi"
+    )
+    filters = f"""
+       AND a.lat IS NOT NULL
+       AND a.long IS NOT NULL
+       AND a.address_key IS NOT NULL{taxonomy_where}
+       {nearby.geo_precision_clause}
+       {nearby.geo_type_clause}
+       {nearby.extra_clause}{nearby.ilike_clause}"""
+    return _eligible_geo_cte_sql(
+        nearby,
+        npi_column="d.npi",
+        geo_source=geo_source,
+        filters=filters,
+        radius=_GEO_RADIUS,
+        preceding_ctes=preceding,
+    )
+
+
 def _combined_po_geo_body(
     po_branch: NearbySqlQuery,
     row_keys: tuple[str, ...],
@@ -1111,11 +1229,16 @@ def _combined_po_geo_body(
 ) -> str:
     """Build the provider-only CTE body for combined office + PO geo search."""
     po_spatial_scope = po_branch.po_spatial_scope
+    use_bbox = po_branch.po_bbox_prefilter is not None and not po_branch.search_table_sql
     if po_spatial_scope is not None:
         from api.network_provider_only_scope import spatial_eligible_po_npis_ctes_sql
 
         po_base = replace(po_branch, combined_po_branch=None, po_spatial_scope=None, plan_member_sql=None)
-        po_inner = _native_eligible_geo_cte(po_base, spatial_first=spatial_first)
+        po_inner = (
+            _po_bbox_eligible_geo_cte(po_base, spatial_first=spatial_first)
+            if use_bbox
+            else _native_eligible_geo_cte(po_base, spatial_first=spatial_first)
+        )
         po_filter_ctes = spatial_eligible_po_npis_ctes_sql(
             po_spatial_scope,
             spatial_cte_name=_NATIVE_GEO_RELATION,
@@ -1130,9 +1253,11 @@ def _combined_po_geo_body(
             f"      FROM {_NATIVE_GEO_RELATION} AS _s\n"
             "     WHERE _s.npi_code IN (SELECT npi FROM _po_eligible_spatial_npis)"
         )
-    po_inner = _native_eligible_geo_cte(
-        replace(po_branch, combined_po_branch=None, po_spatial_scope=None),
-        spatial_first=spatial_first,
+    po_base = replace(po_branch, combined_po_branch=None, po_spatial_scope=None)
+    po_inner = (
+        _po_bbox_eligible_geo_cte(po_base, spatial_first=spatial_first)
+        if use_bbox
+        else _native_eligible_geo_cte(po_base, spatial_first=spatial_first)
     )
     return (
         f"WITH {po_inner}\n"
@@ -1273,7 +1398,60 @@ SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
           hydrated_geo.address_key ASC"""
 
 
-def _native_fallback_page(nearby: NearbySqlQuery, extra_clause: str, cursor_clause: str) -> str:
+def _native_fallback_cursor_page(
+    nearby: NearbySqlQuery,
+    extra_clause: str,
+    cursor_clause: str,
+) -> str:
+    """Paginate probed fallback entity_address_unified candidates via deduplicated native_eligible_geo."""
+    scoped_nearby = replace(nearby, extra_clause=extra_clause, ilike_clause="", plan_member_sql=None)
+    _npi_col, _geo_source, filters = _native_geo_source(scoped_nearby, defer_provider_checks=True)
+    probed_source = (
+        "UNNEST(CAST(:_probe_matched_npis AS bigint[])) AS named(npi)\n"
+        "      CROSS JOIN LATERAL (\n"
+        "          SELECT a.*\n"
+        f"            FROM {nearby.address_table_sql} AS a\n"
+        "           WHERE a.npi = named.npi\n"
+        "          OFFSET 0\n"
+        "      ) AS a"
+    )
+    eligible_cte = _eligible_geo_cte_sql(
+        scoped_nearby,
+        npi_column="a.npi",
+        geo_source=probed_source,
+        filters=filters,
+        radius=_GEO_RADIUS,
+        preceding_ctes="",
+    )
+    cursor_key_col = nearby_cursor_key_column(nearby.use_office_identity)
+    page_geo_cte = f"""page_geo AS MATERIALIZED (
+    SELECT a.*,
+           ROW_NUMBER() OVER (ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.{cursor_key_col} ASC) AS _geo_page_position
+      FROM {_NATIVE_GEO_RELATION} AS a
+     WHERE TRUE{cursor_clause}
+     ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.{cursor_key_col} ASC
+     LIMIT :limit
+)"""
+    return f"""WITH {eligible_cte},
+{page_geo_cte},
+{_hydrated_geo_cte(None, scoped_nearby, use_office_public_distance=True)}
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
+  FROM hydrated_geo
+  LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
+  LEFT JOIN mrf.nucc_taxonomy AS nucc
+    ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
+ ORDER BY hydrated_geo._geo_page_position ASC,
+          hydrated_geo.npi_code ASC,
+          hydrated_geo.address_key ASC"""
+
+
+def _native_fallback_page(
+    nearby: NearbySqlQuery,
+    extra_clause: str,
+    cursor_clause: str,
+    *,
+    probed_npis: bool = False,
+) -> str:
     """Narrow fallback first-page candidates before hydrating wide address/NPI columns."""
     if re.fullmatch(r"[a-z_][a-z_0-9]*\.entity_address_unified", nearby.address_table_sql):
         zip_filter = _address_zip5_filter("a", nearby.address_table_sql, any_array=True)
@@ -1284,17 +1462,30 @@ def _native_fallback_page(nearby: NearbySqlQuery, extra_clause: str, cursor_clau
     row_keys = _address_row_key_columns(nearby.address_table_sql)
     address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
     address_key_join = "".join(f"\n       AND a.{column} = page_geo._geo_address_{column}" for column in row_keys)
-    split = _split_provider_filters(extra_clause, nearby.ilike_clause)
-    if split is not None:
-        a_extra, provider_predicates = split
-        npi_column, npi_join, ilike_clause = "a.npi", "", ""
-        provider_exists_clause = f"\n       AND {_provider_exists_sql('a.npi', provider_predicates)}"
+    if probed_npis:
+        npi_column, a_extra, ilike_clause, provider_exists_clause = "a.npi", extra_clause, "", ""
+        page_from_sql = (
+            "UNNEST(CAST(:_probe_matched_npis AS bigint[])) AS named(npi)\n"
+            "      CROSS JOIN LATERAL (\n"
+            "          SELECT a.*\n"
+            f"            FROM {nearby.address_table_sql} AS a\n"
+            "           WHERE a.npi = named.npi\n"
+            "          OFFSET 0\n"
+            "      ) AS a"
+        )
     else:
-        a_extra, ilike_clause, provider_exists_clause = extra_clause, nearby.ilike_clause, ""
-        npi_column, npi_join = _LIVE_NPI_SOURCE
+        split = _split_provider_filters(extra_clause, nearby.ilike_clause)
+        if split is not None:
+            a_extra, provider_predicates = split
+            npi_column, npi_join, ilike_clause = "a.npi", "", ""
+            provider_exists_clause = f"\n       AND {_provider_exists_sql('a.npi', provider_predicates)}"
+        else:
+            a_extra, ilike_clause, provider_exists_clause = extra_clause, nearby.ilike_clause, ""
+            npi_column, npi_join = _LIVE_NPI_SOURCE
+        page_from_sql = f"{nearby.address_table_sql} AS a{npi_join}"
     return _NATIVE_NEARBY_SQL_TEMPLATE.format(
         npi_column=npi_column,
-        npi_join=npi_join,
+        page_from_sql=page_from_sql,
         address_key_columns=address_key_columns,
         address_key_join=address_key_join,
         taxonomy_where=_taxonomy_filter_where(nearby),
@@ -1376,6 +1567,125 @@ async def _fetch_bounded_continuation_batch(
     return None
 
 
+async def _cached_probe_npis(
+    connection,
+    nearby: NearbySqlQuery,
+    provider_predicates: str,
+    batch_parameters_by_name: Mapping[str, object],
+    cap: int,
+    probe_cache_by_key: dict[tuple[str, int], list[int] | None] | None,
+) -> list[int] | None:
+    """Probe mrf.npi once per request batch loop; return [] on zero hits, list on <= cap, or None on > cap."""
+    cache_key = (provider_predicates, cap)
+    if probe_cache_by_key is not None and cache_key in probe_cache_by_key:
+        return probe_cache_by_key[cache_key]
+    probe_entries = await connection.all(
+        text(name_probe_sql(nearby, provider_predicates=provider_predicates)),
+        **batch_parameters_by_name,
+        _name_probe_limit=cap + 1,
+    )
+    resolved_npis: list[int] | None
+    if not probe_entries:
+        resolved_npis = []
+    elif len(probe_entries) <= cap:
+        resolved_npis = extract_probe_npis(probe_entries)
+    else:
+        resolved_npis = None
+    if probe_cache_by_key is not None:
+        probe_cache_by_key[cache_key] = resolved_npis
+    return resolved_npis
+
+
+async def _try_network_name_probe_batch(
+    connection,
+    nearby: NearbySqlQuery,
+    cursor_clause: str,
+    batch_parameters_by_name: Mapping[str, object],
+    clean_options_by_name: Mapping[str, Any],
+    probe_cache_by_key: dict[tuple[str, int], list[int] | None] | None,
+) -> Sequence[Any] | None:
+    if nearby.search_provider_facts or not nearby.ilike_clause or not nearby.name_has_trigram or nearby.plan_member_sql:
+        return None
+    split = _split_provider_filters(nearby.extra_clause, nearby.ilike_clause)
+    if split is None:
+        return None
+    a_extra, provider_predicates = split
+    probed_npis = await _cached_probe_npis(
+        connection,
+        nearby,
+        provider_predicates,
+        batch_parameters_by_name,
+        _MAX_NETWORK_NAME_PROBE_NPIS,
+        probe_cache_by_key,
+    )
+    if probed_npis is None:
+        return None
+    if not probed_npis:
+        return []
+    probed_nearby = replace(
+        nearby,
+        extra_clause=a_extra + "\n          AND a.npi = ANY(CAST(:_probe_matched_npis AS bigint[]))",
+        ilike_clause="",
+    )
+    probed_sql = build_native_nearby_sql(probed_nearby, cursor_clause=cursor_clause, **clean_options_by_name)
+    return await connection.all(
+        text(probed_sql),
+        **batch_parameters_by_name,
+        _probe_matched_npis=probed_npis,
+    )
+
+
+async def _try_fallback_name_probe_batch(
+    connection,
+    nearby: NearbySqlQuery,
+    cursor_clause: str,
+    batch_parameters_by_name: Mapping[str, object],
+    clean_options_by_name: Mapping[str, Any],
+    probe_cache_by_key: dict[tuple[str, int], list[int] | None] | None,
+) -> Sequence[Any] | None:
+    if (
+        nearby.search_table_sql
+        or not nearby.ilike_clause
+        or not nearby.name_has_trigram
+        or nearby.plan_member_sql
+        or not re.fullmatch(r"[a-z_][a-z_0-9]*\.entity_address_unified", nearby.address_table_sql)
+    ):
+        return None
+    legacy_initial_clause, legacy_continuation_clause = clean_options_by_name.get("legacy_page_clauses") or (None, None)
+    selected_clause = legacy_continuation_clause if cursor_clause else legacy_initial_clause
+    extra_clause = nearby.extra_clause if selected_clause is None else selected_clause
+    split = _split_provider_filters(extra_clause, nearby.ilike_clause)
+    if split is None:
+        return None
+    a_extra, provider_predicates = split
+    cap = min(
+        name_probe_cap(float(batch_parameters_by_name["radius"]), use_taxonomy_filter=nearby.use_taxonomy_filter),
+        _MAX_FALLBACK_NAME_PROBE_NPIS,
+    )
+    probed_npis = await _cached_probe_npis(
+        connection,
+        nearby,
+        provider_predicates,
+        batch_parameters_by_name,
+        cap,
+        probe_cache_by_key,
+    )
+    if probed_npis is None:
+        return None
+    if not probed_npis:
+        return []
+    probed_sql = (
+        _native_fallback_cursor_page(nearby, a_extra, cursor_clause)
+        if cursor_clause
+        else _native_fallback_page(nearby, a_extra, "", probed_npis=True)
+    )
+    return await connection.all(
+        text(probed_sql),
+        **batch_parameters_by_name,
+        _probe_matched_npis=probed_npis,
+    )
+
+
 async def fetch_nearby_batch(
     connection,
     nearby: NearbySqlQuery,
@@ -1391,35 +1701,49 @@ async def fetch_nearby_batch(
     and for the first page, one read of the whole radius serves the batch.
     """
     batch_parameters_by_name = dict(parameters_by_name)
+    probe_cache_by_key = page_options_by_name.get("_name_probe_cache")
+    clean_options_by_name = (
+        {key: val for key, val in page_options_by_name.items() if key != "_name_probe_cache"}
+        if "_name_probe_cache" in page_options_by_name
+        else page_options_by_name
+    )
     use_bounded_continuation = (
         is_requested_continuation
         and nearby.combined_po_branch is None
-        and not (nearby.search_provider_facts and bool(nearby.ilike_clause))
+        and not (bool(nearby.ilike_clause) and (nearby.search_provider_facts or nearby.name_has_trigram))
     )
     if use_bounded_continuation:
         bounded_rows = await _fetch_bounded_continuation_batch(
-            connection, nearby, cursor_clause, batch_parameters_by_name, page_options_by_name
+            connection, nearby, cursor_clause, batch_parameters_by_name, clean_options_by_name
         )
         if bounded_rows is not None:
             return bounded_rows
-    if (
-        not cursor_clause
-        and nearby.combined_po_branch is None
-        and page_options_by_name.get("use_search_page")
-        and nearby.search_table_sql
-    ):
-        uncounted_rows = await fetch_unscoped_name_page(
-            connection,
-            nearby,
-            batch_parameters_by_name,
-            taxonomy_where=_taxonomy_filter_where(nearby, on_search=True),
-            search_geo_predicates=_search_geo_predicates,
-            hydrated_geo_cte=_hydrated_geo_cte,
-            nearest_first_pages=nearest_first_pages,
-        )
-        if uncounted_rows is not None:
-            return uncounted_rows
-    radius_sql = build_native_nearby_sql(nearby, cursor_clause=cursor_clause, **page_options_by_name)
+    if nearby.combined_po_branch is None:
+        if clean_options_by_name.get("use_search_page") and nearby.search_table_sql:
+            if not cursor_clause:
+                uncounted_rows = await fetch_unscoped_name_page(
+                    connection,
+                    nearby,
+                    batch_parameters_by_name,
+                    taxonomy_where=_taxonomy_filter_where(nearby, on_search=True),
+                    search_geo_predicates=_search_geo_predicates,
+                    hydrated_geo_cte=_hydrated_geo_cte,
+                    nearest_first_pages=nearest_first_pages,
+                )
+                if uncounted_rows is not None:
+                    return uncounted_rows
+            probed_net = await _try_network_name_probe_batch(
+                connection, nearby, cursor_clause, batch_parameters_by_name, clean_options_by_name, probe_cache_by_key
+            )
+            if probed_net is not None:
+                return probed_net
+        else:
+            probed_fallback = await _try_fallback_name_probe_batch(
+                connection, nearby, cursor_clause, batch_parameters_by_name, clean_options_by_name, probe_cache_by_key
+            )
+            if probed_fallback is not None:
+                return probed_fallback
+    radius_sql = build_native_nearby_sql(nearby, cursor_clause=cursor_clause, **clean_options_by_name)
     return await connection.all(text(radius_sql), **batch_parameters_by_name)
 
 
@@ -1468,6 +1792,98 @@ def _live_geo_predicates(
    {extra_clause}"""
 
 
+def _bounded_probe_nearby_count_sql(
+    nearby: NearbySqlQuery,
+    *,
+    source_table_sql: str,
+    predicates: str,
+    provider_predicates: str,
+    defer_primary: bool,
+    cap: int,
+    use_lateral: bool,
+) -> str:
+    """Count exact identities with a bounded mrf.npi probe before touching large geo tables."""
+    id_col = nearby_identity_column(nearby)
+    over_cap_sql = f"EXISTS (SELECT 1 FROM matched_npis OFFSET {cap} LIMIT 1)"
+    primary_a = _primary_taxonomy_exists_sql(nearby, npi_expr="a.npi") if defer_primary else ""
+    primary_u = _primary_taxonomy_exists_sql(nearby, npi_expr="u.npi") if defer_primary else ""
+    if use_lateral:
+        under_from = (
+            "matched_npis AS named\n"
+            "      CROSS JOIN LATERAL (\n"
+            "          SELECT a.*\n"
+            f"            FROM {source_table_sql} AS a\n"
+            "           WHERE a.npi = named.npi\n"
+            "          OFFSET 0\n"
+            "      ) AS a"
+        )
+        under_guard = f"NOT {over_cap_sql}"
+    else:
+        under_from = f"{source_table_sql} AS a"
+        under_guard = (
+            f"EXISTS (SELECT 1 FROM matched_npis)\n"
+            f"       AND NOT {over_cap_sql}\n"
+            "       AND a.npi IN (SELECT npi FROM matched_npis)"
+        )
+    return f"""WITH matched_npis AS MATERIALIZED (
+    SELECT d.npi FROM mrf.npi AS d WHERE TRUE{provider_predicates} LIMIT {cap + 1}
+),
+over_nearby_npis AS MATERIALIZED (
+    SELECT a.npi, a.{id_col} AS _id_key
+      FROM {source_table_sql} AS a
+     WHERE {over_cap_sql}
+       AND {predicates}
+       AND a.npi IS NOT NULL
+),
+over_verified AS (
+    SELECT u.npi
+      FROM (SELECT DISTINCT npi FROM over_nearby_npis) AS u
+     WHERE {_provider_exists_sql("u.npi", provider_predicates)}{primary_u}
+)
+SELECT (
+    SELECT COUNT(DISTINCT (a.npi, a.{id_col}))
+      FROM {under_from}
+     WHERE {under_guard}
+       AND {predicates}
+       AND a.npi IS NOT NULL{primary_a}
+) + (
+    SELECT COUNT(DISTINCT (n.npi, n._id_key))
+      FROM over_nearby_npis AS n
+      JOIN over_verified AS v ON v.npi = n.npi
+) AS total_count;"""
+
+
+def _split_count_sql(
+    nearby: NearbySqlQuery,
+    *,
+    source_table_sql: str,
+    predicates: str,
+    provider_predicates: str,
+    defer_primary: bool,
+    plan_member_sql: str | None,
+    probe_cap: int | None,
+    use_lateral: bool,
+) -> str:
+    if probe_cap is not None and plan_member_sql is None and nearby.ilike_clause and nearby.name_has_trigram:
+        return _bounded_probe_nearby_count_sql(
+            nearby,
+            source_table_sql=source_table_sql,
+            predicates=predicates,
+            provider_predicates=provider_predicates,
+            defer_primary=defer_primary,
+            cap=probe_cap,
+            use_lateral=use_lateral,
+        )
+    return _deferred_nearby_count_sql(
+        nearby,
+        source_table_sql=source_table_sql,
+        predicates=predicates,
+        provider_predicates=provider_predicates,
+        defer_primary=defer_primary,
+        plan_member_sql=plan_member_sql,
+    )
+
+
 def build_native_nearby_count_sql(
     nearby: NearbySqlQuery,
     *,
@@ -1491,13 +1907,16 @@ def build_native_nearby_count_sql(
         can_defer_primary = nearby.use_taxonomy_filter and nearby.primary_only
         taxonomy_where = _taxonomy_filter_where(nearby, defer_primary_exists=can_defer_primary)
         predicates = _live_geo_predicates(nearby, taxonomy_where, bbox_clause=bbox_clause, extra_clause=a_extra)
-        return _deferred_nearby_count_sql(
+        is_unified = bool(re.fullmatch(r"[a-z_][a-z_0-9]*\.entity_address_unified", nearby.address_table_sql))
+        return _split_count_sql(
             nearby,
             source_table_sql=nearby.address_table_sql,
             predicates=predicates,
             provider_predicates=provider_predicates,
             defer_primary=can_defer_primary,
             plan_member_sql=plan_member_sql,
+            probe_cap=_MAX_FALLBACK_NAME_PROBE_NPIS if is_unified else None,
+            use_lateral=True,
         )
     source_sql = _NATIVE_NEARBY_COUNT_SOURCE_TEMPLATE.format(
         taxonomy_where=_taxonomy_filter_where(nearby),
@@ -1522,7 +1941,10 @@ SELECT COUNT(DISTINCT (npi, address_key)) AS total_count
 def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
     """Count exact projected office identities with at most one existence probe per NPI."""
     if not nearby.search_provider_facts and not nearby.has_inline_provider_facts:
-        split = _split_provider_filters(nearby.search_extra_clause, nearby.ilike_clause)
+        split_source = (
+            nearby.extra_clause if nearby.ilike_clause and nearby.name_has_trigram else nearby.search_extra_clause
+        )
+        split = _split_provider_filters(split_source, nearby.ilike_clause)
         if split is not None:
             a_extra, provider_predicates = split
             can_defer_primary = (
@@ -1533,12 +1955,15 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
             predicates = _search_geo_predicates(a_nearby, taxonomy_where) + (
                 "\n   " + bbox_clause if bbox_clause else ""
             )
-            return _deferred_nearby_count_sql(
+            return _split_count_sql(
                 nearby,
                 source_table_sql=nearby.search_table_sql,
                 predicates=predicates,
                 provider_predicates=provider_predicates,
                 defer_primary=can_defer_primary,
+                plan_member_sql=nearby.plan_member_sql,
+                probe_cap=_MAX_NETWORK_NAME_PROBE_NPIS,
+                use_lateral=False,
             )
     taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
     if nearby.use_office_identity:

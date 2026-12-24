@@ -61,15 +61,20 @@ def test_nearby_sql_filters_to_geocoded_rows_for_geo_index():
 
 
 def test_nearby_count_sql_matches_page_filters_and_identity():
-    sql = npi_module._build_nearby_count_sql(
+    from dataclasses import replace
+
+    from api.provider_geo_sql import build_native_nearby_count_sql
+
+    bbox_clause = "AND a.lat BETWEEN :min_lat AND :max_lat AND a.long BETWEEN :min_long AND :max_long"
+    base_query = npi_module._nearby_sql_query(
         "classification = :classification",
         "\n          AND a.plans_network_array && :plan_network_array",
         "\n            AND d.provider_organization_name ILIKE :q",
         use_taxonomy_filter=True,
         address_table_sql="mrf.entity_address_unified",
         geo_precision_clause="AND COALESCE(a.address_precision, '') <> 'city_zip'",
-        bbox_clause=("AND a.lat BETWEEN :min_lat AND :max_lat AND a.long BETWEEN :min_long AND :max_long"),
     )
+    sql = build_native_nearby_count_sql(replace(base_query, name_has_trigram=False), bbox_clause=bbox_clause)
 
     assert "COUNT(DISTINCT a.address_key)" in sql and "AS total_count" in sql
     assert "a.address_key IS NOT NULL" in sql
@@ -81,6 +86,22 @@ def test_nearby_count_sql_matches_page_filters_and_identity():
     assert "a.lat BETWEEN :min_lat AND :max_lat" in sql
     assert "LIMIT" not in sql
     assert "ORDER BY" not in sql
+
+    trigram_sql = npi_module._build_nearby_count_sql(
+        "classification = :classification",
+        "\n          AND a.plans_network_array && :plan_network_array",
+        "\n            AND d.provider_organization_name ILIKE :q",
+        use_taxonomy_filter=True,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause="AND COALESCE(a.address_precision, '') <> 'city_zip'",
+        bbox_clause=bbox_clause,
+    )
+    assert "WITH matched_npis AS MATERIALIZED (" in trigram_sql
+    assert "AS total_count;" in trigram_sql
+    assert "classification = :classification" in trigram_sql
+    assert "a.plans_network_array && :plan_network_array" in trigram_sql
+    assert "d.provider_organization_name ILIKE :q" in trigram_sql
+    assert "a.lat BETWEEN :min_lat AND :max_lat" in trigram_sql
 
 
 def test_npi_address_contact_fallback_derives_canonical_digits_from_raw_fields():

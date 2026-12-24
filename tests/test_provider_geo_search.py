@@ -541,22 +541,25 @@ def test_few_matched_names_use_npi_lookups():
         build_native_nearby_sql(named, cursor_clause="\n AND a.cursor_distance_meters > :cursor"),
     ):
         assert looked_up in sql and "AND a.address_score >= 45\n" in sql
-        assert "LIMIT CAST(FLOOR(LEAST(GREATEST(:radius * 2000.0, 0.0), 20000.0)) AS integer) + 1" in sql
-        assert "(SELECT COUNT(*) FROM matched_npis) > LEAST(:radius * 2000.0, 20000.0)" in sql
-        assert "(SELECT COUNT(*) FROM matched_npis) <= LEAST(:radius * 2000.0, 20000.0)" in sql
+        assert "LIMIT CAST(FLOOR(LEAST(GREATEST(:radius * 2000.0, 0.0), 5000.0)) AS integer) + 1" in sql
+        assert "(SELECT COUNT(*) FROM matched_npis) > LEAST(:radius * 2000.0, 5000.0)" in sql
+        assert "(SELECT COUNT(*) FROM matched_npis) <= LEAST(:radius * 2000.0, 5000.0)" in sql
         assert "FULL JOIN matched_npis" not in sql
+    tax_named = replace(named, use_taxonomy_filter=True)
+    tax_sql = build_native_nearby_count_sql(tax_named)
+    assert looked_up in tax_sql
+    assert "LIMIT CAST(FLOOR(LEAST(GREATEST(:radius * 2000.0, 0.0), 2000.0)) AS integer) + 1" in tax_sql
     for other in (
         replace(named, search_has_npi_index=False),
         replace(named, name_has_trigram=False),
         replace(named, extra_clause="\n AND a.confidence_score >= 44"),
         replace(named, extra_clause=""),
-        replace(named, use_taxonomy_filter=True),
         replace(named, ilike_clause=""),
     ):
         assert looked_up not in build_native_nearby_count_sql(other)
 
 
-def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool, page_rows=()):
+def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool, page_rows=(), probe_rows=()):
     """Stub nearby dependencies to verify claims-code projection eligibility and fallback."""
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -569,6 +572,8 @@ def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool, page_rows
         async def all(self, statement, **_params):
             sql = str(statement)
             recorded_statements.append(sql)
+            if "LIMIT :_name_probe_limit" in sql:
+                return list(probe_rows)
             return [(0,)] if "AS total_count" in sql else list(page_rows)
 
     @asynccontextmanager
@@ -631,16 +636,19 @@ async def test_near_claims_filters_projection_and_array_fallback(monkeypatch):
         assert "AND pp.procedure_code = :procedure_code_0 AND pp.year = :filter_year)" in sql
         assert "AND pr.year = :filter_year AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END" in sql
 
-    with_arrays_sql, _ = _install_claims_projection_fakes(monkeypatch, has_arrays=True)
+    with_arrays_sql, _ = _install_claims_projection_fakes(monkeypatch, has_arrays=True, probe_rows=[(1234567890,)])
     reply_arrays = await npi.get_near_npi(SimpleNamespace(args=query_args_by_name, app=SimpleNamespace()))
     assert json.loads(reply_arrays.body)["items"] == []
-    assert len(with_arrays_sql) == 2
-    for sql in with_arrays_sql:
+    assert len(with_arrays_sql) == 3
+    assert "LIMIT :_name_probe_limit" in with_arrays_sql[0]
+    for sql in with_arrays_sql[1:]:
         assert '"mrf".provider_geo_search_g7' not in sql
         assert "a.procedures_array @> ARRAY[:procedure_code_0]::INTEGER[]" in sql
         assert "a.medications_array @> ARRAY[:medication_code_0]::INTEGER[]" in sql
         assert "AND pp.procedure_code = :procedure_code_0 AND pp.year = :filter_year)" in sql
         assert "AND pr.year = :filter_year AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END" in sql
+    assert "UNNEST(CAST(:_probe_matched_npis AS bigint[]))" in with_arrays_sql[1]
+    assert "OFFSET 0" in with_arrays_sql[1]
 
 
 @pytest.mark.asyncio
@@ -944,7 +952,7 @@ def test_nearby_name_query_validation():
 
 
 def test_unscoped_name_lookup_projection():
-    """Project only npi_def45 covering columns and avoid uncovered zip5_valid on NPI lookups."""
+    """Project only npi_def45 covering columns and preserve covered zip5_valid on NPI lookups."""
     precision = npi._exact_geo_precision_clause("mrf.entity_address_unified")
     ilike = "\n AND " + npi._name_like_clause("d", "q")
     named = replace(
@@ -957,7 +965,7 @@ def test_unscoped_name_lookup_projection():
     page_sql = build_native_nearby_sql(named, use_search_page=True).split("hydrated_geo AS")[0]
     lookup_part = page_sql.split("CROSS JOIN LATERAL (")[1].split("UNION ALL")[0]
     assert "SELECT *" not in lookup_part
-    assert "a.zip5_valid" not in lookup_part and "a.zip5" in lookup_part
+    assert "a.zip5_valid" in lookup_part and "zcta5" not in lookup_part
     assert "a.zip5_valid" in page_sql.split("local_rows AS MATERIALIZED")[1].split("local_matched")[0]
 
 
@@ -1014,8 +1022,9 @@ async def test_uncounted_unscoped_name_page_routing(monkeypatch):
     assert sel_sql[1][1]["_probe_matched_npis"] == [101, 102]
 
     broad_fetched, broad_sql, broad_knn = await _run(base_named, [(101,), (102,), (103,)])
-    assert len(broad_fetched) == 1 and len(broad_sql) == 2 and broad_knn == [True]
-    assert "EXISTS (" in broad_sql[1][0] and "UNNEST" not in broad_sql[1][0]
+    assert len(broad_fetched) == 1 and len(broad_sql) == 2 and broad_knn == []
+    assert "local_matched AS MATERIALIZED" in broad_sql[1][0]
+    assert "UNNEST" not in broad_sql[1][0] and "_geo_total" not in broad_sql[1][0]
 
 
 @pytest.mark.asyncio
@@ -1080,3 +1089,150 @@ def test_broad_trigram_name_search_switches_from_pk_probes_to_trigram_join():
         assert "local_row_count AS MATERIALIZED (" not in sql
         assert "UNION ALL\n    SELECT d.npi\n      FROM mrf.npi AS d" not in sql
         assert "local_matched AS MATERIALIZED (" in sql
+
+
+@pytest.mark.asyncio
+async def test_network_and_fallback_geo_name_probes():
+    """Probe mrf.npi before scanning network_geo_search or entity_address_unified fallback on q= queries."""
+    from types import SimpleNamespace
+
+    from api import provider_geo_sql
+
+    ilike = "\n AND " + npi._name_like_clause("d", "q")
+    params_by_name = {"in_long": -73.98, "in_lat": 40.75, "radius": 50.0, "q": "%dentistry%", "limit": 20}
+
+    async def _run(nearby_obj, probe_rows, *, use_search_page):
+        executed_sqls: list[tuple[str, dict]] = []
+
+        class _Conn:
+            async def all(self, statement, **kwargs):
+                sql = str(statement)
+                executed_sqls.append((sql, kwargs))
+                return probe_rows if "LIMIT :_name_probe_limit" in sql else [SimpleNamespace(_mapping={"npi_code": 7})]
+
+        entries = await provider_geo_sql.fetch_nearby_batch(
+            _Conn(),
+            nearby_obj,
+            "",
+            params_by_name,
+            {"use_search_page": use_search_page},
+            is_requested_continuation=False,
+        )
+        return entries, executed_sqls
+
+    net_nearby = replace(
+        _nearby(
+            extra_clause="\n AND a.max_network_score >= 45\n AND d.entity_type_code = :entity_type_code",
+            ilike_clause=ilike,
+        ),
+        search_table_sql="net_schema.network_geo_search",
+        search_provider_facts=False,
+        search_has_npi_exists=True,
+        search_has_network_scores=True,
+        search_has_entity_type_code=True,
+    )
+    empty_net, empty_net_sql = await _run(net_nearby, [], use_search_page=True)
+    assert empty_net == [] and len(empty_net_sql) == 1 and empty_net_sql[0][1]["_name_probe_limit"] == 5001
+    assert "d.entity_type_code = :entity_type_code" in empty_net_sql[0][0]
+    hit_net, hit_net_sql = await _run(net_nearby, [(1001,), (1002,)], use_search_page=True)
+    assert len(hit_net) == 1 and "a.npi = ANY(CAST(:_probe_matched_npis AS bigint[]))" in hit_net_sql[1][0]
+    assert hit_net_sql[1][1]["_probe_matched_npis"] == [1001, 1002]
+
+    fb_nearby = replace(
+        _nearby(extra_clause="\n AND a.confidence_score >= 45", ilike_clause=ilike),
+        search_table_sql=None,
+        search_provider_facts=False,
+    )
+    empty_fb, empty_fb_sql = await _run(fb_nearby, [], use_search_page=False)
+    assert empty_fb == [] and len(empty_fb_sql) == 1 and empty_fb_sql[0][1]["_name_probe_limit"] == 2001
+    hit_fb, hit_fb_sql = await _run(fb_nearby, [(2001,), (2002,)], use_search_page=False)
+    assert len(hit_fb) == 1 and "UNNEST(CAST(:_probe_matched_npis AS bigint[])) AS named(npi)" in hit_fb_sql[1][0]
+    assert "CROSS JOIN LATERAL (" in hit_fb_sql[1][0] and "OFFSET 0" in hit_fb_sql[1][0]
+
+
+@pytest.mark.asyncio
+async def test_probed_partial_page_keeps_probe_across_continuation_batches():
+    """Partial probed pages reuse cached probe NPIs on batch 2 instead of falling through to full-radius scans."""
+    from types import SimpleNamespace
+
+    from api import provider_geo_search, provider_geo_sql
+
+    ilike = "\n AND " + npi._name_like_clause("d", "q")
+    net_nearby = replace(
+        _nearby(extra_clause="\n AND a.max_network_score >= 45", ilike_clause=ilike),
+        search_table_sql="net_schema.network_geo_search",
+        search_provider_facts=False,
+        search_has_npi_exists=True,
+        search_has_network_scores=True,
+    )
+    executed_sqls: list[tuple[str, dict]] = []
+    batch_calls: list[int] = []
+
+    class _PagedConn:
+        async def all(self, statement, **kwargs):
+            sql = str(statement)
+            executed_sqls.append((sql, kwargs))
+            if "LIMIT :_name_probe_limit" in sql:
+                return [(1001,), (1002,)]
+            batch_calls.append(1)
+            if len(batch_calls) == 1:
+                row_by_col = {
+                    "npi_code": 1001,
+                    "address_key": "ak1",
+                    "cursor_distance_meters": 100.0,
+                    "cursor_npi": 1001,
+                    "cursor_address_key": "ak1",
+                }
+                return [SimpleNamespace(_mapping=row_by_col)]
+            return []
+
+    collected = await provider_geo_search.collect_nearby_page_rows(
+        _PagedConn(),
+        net_nearby,
+        {"in_long": -73.98, "in_lat": 40.75, "radius": 50.0, "q": "%dentistry%"},
+        None,
+        5,
+        {"use_search_page": True},
+        lambda cur: (
+            ("", {})
+            if cur is None
+            else ("\n AND a.cursor_distance_meters > :cursor_distance_meters", {"cursor_distance_meters": cur[0]})
+        ),
+        provider_geo_sql.fetch_nearby_batch,
+    )
+    assert len(collected) == 1 and len(executed_sqls) == 3
+    assert "LIMIT :_name_probe_limit" in executed_sqls[0][0]
+    assert "a.npi = ANY(CAST(:_probe_matched_npis AS bigint[]))" in executed_sqls[1][0]
+    assert "a.npi = ANY(CAST(:_probe_matched_npis AS bigint[]))" in executed_sqls[2][0]
+    assert executed_sqls[2][1]["_probe_matched_npis"] == [1001, 1002]
+
+
+def test_probed_fallback_cursor_and_bounded_name_counts():
+    """Verify fallback cursor pagination uses native_eligible_geo and counts use bounded matched_npis."""
+    from api import provider_geo_sql
+
+    ilike = "\n AND " + npi._name_like_clause("d", "q")
+    fb_nearby = replace(
+        _nearby(extra_clause="\n AND a.confidence_score >= 45", ilike_clause=ilike),
+        search_table_sql=None,
+        search_provider_facts=False,
+    )
+    net_nearby = replace(
+        _nearby(extra_clause="\n AND a.max_network_score >= 45", ilike_clause=ilike),
+        search_table_sql="net_schema.network_geo_search",
+        search_provider_facts=False,
+        search_has_npi_exists=True,
+        search_has_network_scores=True,
+    )
+    fb_cursor_sql = provider_geo_sql._native_fallback_cursor_page(
+        fb_nearby,
+        "\n AND a.confidence_score >= 45",
+        "\n AND (a.cursor_distance_meters, a.npi_code, a.address_key) > (:c_dist, :c_npi, :c_key)",
+    )
+    assert "native_eligible_geo AS MATERIALIZED (" in fb_cursor_sql
+    assert "UNNEST(CAST(:_probe_matched_npis AS bigint[])) AS named(npi)" in fb_cursor_sql
+    assert "FROM native_eligible_geo AS a" in fb_cursor_sql
+    fb_count_sql = build_native_nearby_count_sql(fb_nearby)
+    assert "matched_npis AS MATERIALIZED (" in fb_count_sql and "LIMIT 2001" in fb_count_sql
+    net_count_sql = build_native_nearby_count_sql(net_nearby)
+    assert "matched_npis AS MATERIALIZED (" in net_count_sql and "LIMIT 5001" in net_count_sql

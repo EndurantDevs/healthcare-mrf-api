@@ -44,7 +44,14 @@ def test_network_geo_count_defers_entity_type_and_primary_taxonomy_per_npi():
         extra_clause="\n          AND a.state_name = :state\n          AND d.entity_type_code = :entity_type_code",
         ilike_clause="\n            AND d.provider_last_name ILIKE :q",
     )
-    sql = build_native_nearby_count_sql(nearby)
+    trigram_sql = build_native_nearby_count_sql(nearby)
+    assert "WITH matched_npis AS MATERIALIZED" in trigram_sql
+    assert "d.entity_type_code = :entity_type_code" in trigram_sql
+    assert "d.provider_last_name ILIKE :q" in trigram_sql
+    assert "LIMIT 5001" in trigram_sql
+    assert "over_nearby_npis" in trigram_sql and "over_verified" in trigram_sql
+
+    sql = build_native_nearby_count_sql(replace(nearby, name_has_trigram=False))
     inner, outer = sql.split("\nSELECT COALESCE(sum(nearby_npis.office_count), 0)::bigint AS total_count")
     assert "WITH nearby_npis AS MATERIALIZED" in inner
     assert "COUNT(DISTINCT a.address_key) AS office_count" in inner

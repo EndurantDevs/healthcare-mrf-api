@@ -137,8 +137,12 @@ def test_native_search_preserves_knn_page_and_filters_counts_and_cursors(monkeyp
         assert projection_sql in search_page
         assert "a.state_name = :state" in page and "a.state_name = :state" in count
         assert "healthcare_provider_primary_taxonomy_switch" in page
-        assert "WITH nearby_npis AS MATERIALIZED" in count and "COUNT(DISTINCT a.address_key)" in count
-        assert "EXISTS (SELECT 1 FROM mrf.npi AS d WHERE d.npi = nearby_npis.npi" in count
+        assert "WITH matched_npis AS MATERIALIZED" in count and "LIMIT 5001" in count
+        assert "EXISTS (SELECT 1 FROM mrf.npi AS d WHERE d.npi = u.npi" in count
+        non_trigram_count = build_native_nearby_count_sql(replace(nearby, name_has_trigram=False))
+        assert "WITH nearby_npis AS MATERIALIZED" in non_trigram_count
+        assert "COUNT(DISTINCT a.address_key)" in non_trigram_count
+        assert "EXISTS (SELECT 1 FROM mrf.npi AS d WHERE d.npi = nearby_npis.npi" in non_trigram_count
         cursor_clause, _parameters = npi._nearby_cursor_filter(
             (0.0, 1000000001, "00000000-0000-0000-0000-000000000001")
         )

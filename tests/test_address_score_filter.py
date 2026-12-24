@@ -110,6 +110,35 @@ def test_network_geo_score_filter_sql_upper_bound_and_loo():
         )
         == "FALSE"
     )
+    wide_ids = list(range(100, 148))
+    wide_sql = network_geo_score_filter_sql("a", 45, wide_ids)
+    assert wide_sql.startswith("(a.max_network_score >= 45 AND (")
+    assert "public.idx(" in wide_sql
+    assert "unnest(" not in wide_sql
+
+    from api import npi_address_score_helpers as score_helpers
+    from api.provider_geo_sql import NearbySqlQuery, nearby_effective_score_expr_sql
+
+    wide_nearby = NearbySqlQuery(
+        taxonomy_conditions="",
+        extra_clause="",
+        ilike_clause="",
+        use_taxonomy_filter=False,
+        primary_only=False,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause="",
+        geo_type_clause="",
+        search_table_sql="net.network_geo_search",
+        search_has_network_scores=True,
+        search_network_ids=tuple(wide_ids),
+    )
+    wide_expr = nearby_effective_score_expr_sql(wide_nearby, alias="a")
+    assert wide_expr is not None and wide_expr.startswith("GREATEST(") and "unnest(" not in wide_expr
+
+    guard_sql = score_helpers._projection_facility_ownership_guard_sql("a", "(SELECT * FROM scoped_net)")
+    assert guard_sql.startswith("NOT EXISTS (")
+    assert "COALESCE(_own.npi, _own.inferred_npi) = COALESCE(_fac.npi, _fac.inferred_npi)" in guard_sql
+    assert "FROM (SELECT * FROM scoped_net) AS _own" in guard_sql
 
 
 def test_sqlalchemy_address_score_filter():

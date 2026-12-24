@@ -34,7 +34,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 
-from sqlalchemy import Integer, String, and_, any_, exists, func, not_, or_, select, text, tuple_
+from sqlalchemy import Integer, String, and_, any_, exists, func, inspect, not_, or_, select, text, tuple_
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import DBAPIError
@@ -2155,6 +2155,38 @@ def _npi_excluded_entity_relation_statement(
     ).distinct()
 
 
+def _attach_npi_order_columns(
+    statement: Select,
+    context: _ReadContext,
+    entity_model: type[CustomImportEntityBinding],
+    order_terms: tuple[ReadOrderTerm, ...],
+) -> Select:
+    """Attach typed sort projections using LEFT OUTER JOIN for legacy EAV root scalars."""
+    family_model = context.model(CustomImportFamilyRevision)
+    columns: list[object] = [entity_model.canonical_value.label("entity_value")]
+    for ordinal, term in enumerate(order_terms):
+        field = context.definition.fields_by_id[term.field_id]
+        if field.collection is None and getattr(context, "family_block_binding", None) is None:
+            scalar_table = inspect(context.model(CustomImportRootScalar)).selectable.alias(
+                f"order_root_scalar_{ordinal}"
+            )
+            statement = statement.outerjoin(
+                scalar_table,
+                and_(
+                    scalar_table.c.root_revision_id == family_model.root_revision_id,
+                    scalar_table.c.dataset_id == context.target.dataset_id,
+                    scalar_table.c.schema_revision_id == context.target.schema_revision_id,
+                    scalar_table.c.root_record_id == family_model.root_record_id,
+                    scalar_table.c.field_slot == field.field_slot,
+                    scalar_table.c.value_state == "value",
+                ),
+            )
+            columns.append(scalar_table.c[_SCALAR_COLUMNS[field.value_type]].label(f"sort_{ordinal}"))
+        else:
+            columns.append(_order_scalar_expression(field, context).label(f"sort_{ordinal}"))
+    return statement.with_only_columns(*columns, maintain_column_froms=True)
+
+
 def _npi_entity_relation_statement(
     context: _ReadContext,
     filters: tuple[_NormalizedFilter, ...],
@@ -2201,11 +2233,7 @@ def _npi_entity_relation_statement(
     statement = _filtered_npi_winner_statement(context, filters, context_filters=context_filters)
     if entity_values is not None:
         statement = statement.where(_canonical_entity_value_in(context, entity_model, entity_values))
-    columns = [entity_model.canonical_value.label("entity_value")]
-    for ordinal, term in enumerate(order_terms):
-        field = context.definition.fields_by_id[term.field_id]
-        columns.append(_order_scalar_expression(field, context).label(f"sort_{ordinal}"))
-    statement = statement.with_only_columns(*columns, maintain_column_froms=True)
+    statement = _attach_npi_order_columns(statement, context, entity_model, order_terms)
     return statement if order_terms else statement.distinct()
 
 
@@ -2300,10 +2328,10 @@ def _winner_identity_statement(context: _ReadContext):
     return statement
 
 
-def _pinned_generation_winner_statement(winner_statement, context: _ReadContext):
+def _pinned_generation_winner_statement(winner_statement, context: _ReadContext, *, winner_model=None):
     """Restrict winner rows to the exact sealed pinned generation."""
 
-    winner_model = context.model(CustomImportWinner)
+    winner_model = context.model(CustomImportWinner) if winner_model is None else winner_model
 
     pinned_target = context.target
     generation_is_pinned = (

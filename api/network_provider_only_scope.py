@@ -52,6 +52,8 @@ class NetworkProviderOnlyScope:
     uses_live_base: bool = False
     has_inferred_npi: bool = True
     location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+    po_raw_npi_upper_bound: int | None = None
+    has_bbox_indexes: bool = False
 
     def __post_init__(self) -> None:
         compact_identifier(self.schema_name)
@@ -139,7 +141,7 @@ async def _probe_po_readability(
     return bool(is_readable), False, False
 
 
-def _stats_classification_sql(layout: Any, evidence_sql: str, *, is_stats_readable: bool) -> tuple[str, str, str]:
+def _stats_classification_sql(layout: Any, evidence_sql: str, *, is_stats_readable: bool) -> tuple[str, str, str, str]:
     """Build JOIN and office/PO classification expressions preferring network_stats_summary."""
     ref_map_sql = (
         f"ONLY {compact_identifier(layout.ref_map.schema_name)}.{compact_identifier(layout.ref_map.table_name)}"
@@ -160,8 +162,9 @@ def _stats_classification_sql(layout: Any, evidence_sql: str, *, is_stats_readab
         raw_po_sql = (
             f"CASE WHEN _st.network_id IS NOT NULL THEN (_st.provider_only_npi_count > 0) ELSE {fallback_po_sql} END"
         )
-        return stats_join, raw_office_sql, raw_po_sql
-    return "", fallback_office_sql, fallback_po_sql
+        raw_po_upper_sql = "CASE WHEN _st.network_id IS NOT NULL THEN _st.total_npi_count ELSE NULL::bigint END"
+        return stats_join, raw_office_sql, raw_po_sql, raw_po_upper_sql
+    return "", fallback_office_sql, fallback_po_sql, "NULL::bigint"
 
 
 def _active_catalog_predicate_sql(
@@ -258,6 +261,46 @@ async def _resolve_po_location_policy(
     return combine_provider_only_location_policies(per_network_policies)
 
 
+_PO_BBOX_INDEX_CACHE: dict[tuple[str, str], bool] = {}
+_PO_BBOX_INDEX_CACHE_LIMIT = 64
+
+
+async def _has_po_bbox_indexes(driver: Any, base_schema: str, base_table: str) -> bool:
+    """Verify the base heap has valid covering bbox and (address_key, npi) lookup indexes."""
+    cache_key = (base_schema, base_table)
+    is_retained_table = base_table != "entity_address_unified"
+    if is_retained_table and cache_key in _PO_BBOX_INDEX_CACHE:
+        return _PO_BBOX_INDEX_CACHE[cache_key]
+    try:
+        has_both = bool(
+            await driver.fetchval(
+                "SELECT COALESCE("
+                "  bool_or("
+                "    pg_get_indexdef(i.indexrelid) LIKE '%USING btree (lat, long) INCLUDE (npi, address_key, confidence_score)%'"
+                "    AND pg_get_indexdef(i.indexrelid) LIKE '%city_zip%'"
+                "    AND pg_get_indexdef(i.indexrelid) LIKE '%lat IS NOT NULL%'"
+                "    AND pg_get_indexdef(i.indexrelid) LIKE '%long IS NOT NULL%'"
+                "  ) AND bool_or("
+                "    pg_get_indexdef(i.indexrelid) LIKE '%USING btree (address_key, npi)%'"
+                "    AND pg_get_indexdef(i.indexrelid) LIKE '%address_key IS NOT NULL%'"
+                "  ), false) "
+                "FROM pg_index AS i "
+                "JOIN pg_class AS t ON t.oid = i.indrelid "
+                "JOIN pg_namespace AS n ON n.oid = t.relnamespace "
+                "WHERE n.nspname = $1 AND t.relname = $2 AND i.indisvalid AND i.indisready",
+                base_schema,
+                base_table,
+            )
+        )
+    except Exception:
+        return False
+    if is_retained_table:
+        if len(_PO_BBOX_INDEX_CACHE) >= _PO_BBOX_INDEX_CACHE_LIMIT:
+            _PO_BBOX_INDEX_CACHE.clear()
+        _PO_BBOX_INDEX_CACHE[cache_key] = has_both
+    return has_both
+
+
 def _build_po_scope_from_entries(
     manifest: Any,
     layout: Any,
@@ -265,6 +308,7 @@ def _build_po_scope_from_entries(
     runtime_schema: str,
     *,
     location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY,
+    has_bbox_indexes: bool = False,
 ) -> NetworkProviderOnlyScope | None:
     """Build NetworkProviderOnlyScope from classified per-network office/PO rows."""
     office_ids = [int(entry["network_id"]) for entry in classification_entries if bool(entry["has_office"])]
@@ -280,6 +324,17 @@ def _build_po_scope_from_entries(
     ]
     if not pure_po_ids and not mixed_ids:
         return None
+    po_entries = [entry for entry in classification_entries if bool(entry["has_po"])]
+    po_upper_counts = [
+        entry.get("po_total_npi_count") if hasattr(entry, "get") else entry["po_total_npi_count"]
+        for entry in po_entries
+        if ("po_total_npi_count" in entry)
+    ]
+    po_raw_npi_upper_bound = (
+        sum(int(count) for count in po_upper_counts)
+        if len(po_upper_counts) == len(po_entries) and all(count is not None for count in po_upper_counts)
+        else None
+    )
     address_cols = getattr(manifest, "address_columns", None)
     return NetworkProviderOnlyScope(
         schema_name=manifest.schema_name,
@@ -296,7 +351,54 @@ def _build_po_scope_from_entries(
         ),
         has_inferred_npi=(address_cols is None or "inferred_npi" in address_cols),
         location_policy=location_policy,
+        po_raw_npi_upper_bound=po_raw_npi_upper_bound,
+        has_bbox_indexes=has_bbox_indexes,
     )
+
+
+async def _fetch_po_classification_entries(
+    driver: Any,
+    manifest: Any,
+    network_ids: tuple[int, ...],
+    *,
+    is_stats_readable: bool,
+    is_catalog_readable: bool,
+    networks_sql: str | None,
+    approved_schema: str | None,
+    excluded_network_ids: tuple[int, ...] | None,
+) -> Sequence[Mapping[str, Any]]:
+    evidence_sql = f"ONLY {compact_identifier(manifest.schema_name)}.{compact_identifier(PROVIDER_ONLY_EVIDENCE_TABLE)}"
+    stats_join, raw_office_sql, raw_po_sql, raw_po_upper_sql = _stats_classification_sql(
+        manifest.compact_layout, evidence_sql, is_stats_readable=is_stats_readable
+    )
+    active_sql, extra_params = _active_catalog_predicate_sql(
+        getattr(manifest, "approved_custom_revision", None),
+        is_catalog_readable=is_catalog_readable,
+        networks_sql=networks_sql,
+        approved_schema=approved_schema,
+        excluded_network_ids=excluded_network_ids,
+    )
+    return await driver.fetch(
+        f"SELECT sel.network_id, ({raw_office_sql}) AS has_office, (({active_sql}) AND ({raw_po_sql})) AS has_po, "
+        f"({raw_po_upper_sql}) AS po_total_npi_count "
+        f"FROM unnest($1::integer[]) AS sel(network_id) {stats_join}",
+        list(network_ids),
+        *extra_params,
+    )
+
+
+async def _resolve_po_scope_capabilities(
+    driver: Any,
+    manifest: Any,
+    layout: Any,
+    approved_schema: str | None,
+    po_network_ids: list[int],
+) -> tuple[ProviderOnlyLocationPolicy, bool]:
+    if not po_network_ids:
+        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY, False
+    location_policy = await _resolve_po_location_policy(driver, manifest, approved_schema, po_network_ids)
+    has_bbox_indexes = await _has_po_bbox_indexes(driver, layout.base.schema_name, layout.base.table_name)
+    return location_policy, has_bbox_indexes
 
 
 async def resolve_network_provider_only_scope(
@@ -333,31 +435,27 @@ async def resolve_network_provider_only_scope(
     if not is_evidence_ok:
         return None
 
-    evidence_sql = f"ONLY {compact_identifier(manifest.schema_name)}.{compact_identifier(PROVIDER_ONLY_EVIDENCE_TABLE)}"
-    stats_join, raw_office_sql, raw_po_sql = _stats_classification_sql(
-        layout, evidence_sql, is_stats_readable=is_stats_readable
-    )
-    active_sql, extra_params = _active_catalog_predicate_sql(
-        getattr(manifest, "approved_custom_revision", None),
+    classification_entries = await _fetch_po_classification_entries(
+        driver,
+        manifest,
+        network_ids,
+        is_stats_readable=is_stats_readable,
         is_catalog_readable=is_catalog_readable,
         networks_sql=networks_sql,
         approved_schema=approved_schema,
         excluded_network_ids=excluded_network_ids,
     )
-    classification_entries = await driver.fetch(
-        f"SELECT sel.network_id, ({raw_office_sql}) AS has_office, (({active_sql}) AND ({raw_po_sql})) AS has_po "
-        f"FROM unnest($1::integer[]) AS sel(network_id) {stats_join}",
-        list(network_ids),
-        *extra_params,
-    )
     po_network_ids = sorted(int(entry["network_id"]) for entry in classification_entries if bool(entry["has_po"]))
-    location_policy = (
-        await _resolve_po_location_policy(driver, manifest, approved_schema, po_network_ids)
-        if po_network_ids
-        else DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+    location_policy, has_bbox_indexes = await _resolve_po_scope_capabilities(
+        driver, manifest, layout, approved_schema, po_network_ids
     )
     return _build_po_scope_from_entries(
-        manifest, layout, classification_entries, runtime_schema, location_policy=location_policy
+        manifest,
+        layout,
+        classification_entries,
+        runtime_schema,
+        location_policy=location_policy,
+        has_bbox_indexes=has_bbox_indexes,
     )
 
 

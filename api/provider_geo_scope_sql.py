@@ -26,7 +26,10 @@ _SEARCH_ADDRESS_COLUMN = re.compile(r"(?<![\w.])a\s*\.\s*([a-z_][a-z0-9_]*)", re
 _MIN_ADDRESS_SCORE = re.compile(r"(?<![\w.])a\.address_score >= (\d+)")
 # A wider radius holds more rows to scan, so it pays to look up more matched names instead.
 _NPI_LOOKUPS_PER_MILE = 2_000.0
-_MAX_NAME_LOOKUP_NPIS = 20_000
+_MAX_NAME_LOOKUP_NPIS = 5_000
+_MAX_TAXONOMY_NAME_LOOKUP_NPIS = 2_000
+_MAX_NETWORK_NAME_PROBE_NPIS = 5_000
+_MAX_FALLBACK_NAME_PROBE_NPIS = 2_000
 # Beyond this local radius row count, a trigram scan on mrf.npi + hash join beats per-NPI PK probes.
 _LOCAL_PK_PROBE_MAX_ROWS = 20_000
 PROJECTED_TOTAL_SQL = (
@@ -121,28 +124,38 @@ def _needs_deferred_location_key(deferred_exists: str) -> bool:
 def can_lookup_name_npis(nearby: Any) -> bool:
     """Return whether selective name matches can probe provider_geo_search via its NPI index."""
     min_score = _MIN_ADDRESS_SCORE.search(nearby.search_extra_clause)
-    return (
-        nearby.search_has_npi_index
-        and not nearby.use_taxonomy_filter
-        and min_score is not None
-        and int(min_score[1]) >= DEFAULT_MIN_ADDRESS_SCORE
+    return nearby.search_has_npi_index and min_score is not None and int(min_score[1]) >= DEFAULT_MIN_ADDRESS_SCORE
+
+
+def _max_lookup_cap(nearby: Any | None = None, *, use_taxonomy_filter: bool = False) -> int:
+    has_taxonomy = use_taxonomy_filter or bool(nearby is not None and getattr(nearby, "use_taxonomy_filter", False))
+    return _MAX_TAXONOMY_NAME_LOOKUP_NPIS if has_taxonomy else _MAX_NAME_LOOKUP_NPIS
+
+
+def name_probe_cap(radius: float, *, use_taxonomy_filter: bool = False) -> int:
+    """Return the maximum matched-NPI count that uses direct NPI lookups for this radius."""
+    return min(
+        max(int(float(radius) * _NPI_LOOKUPS_PER_MILE), 0), _max_lookup_cap(use_taxonomy_filter=use_taxonomy_filter)
     )
 
 
-def name_probe_cap(radius: float) -> int:
-    """Return the maximum matched-NPI count that uses direct NPI lookups for this radius."""
-    return min(max(int(float(radius) * _NPI_LOOKUPS_PER_MILE), 0), _MAX_NAME_LOOKUP_NPIS)
+def _name_lookup_cap_sql(nearby: Any | None = None) -> str:
+    return f"LEAST(:radius * {_NPI_LOOKUPS_PER_MILE}, {_max_lookup_cap(nearby)}.0)"
 
 
-def _name_lookup_cap_sql() -> str:
-    return f"LEAST(:radius * {_NPI_LOOKUPS_PER_MILE}, {_MAX_NAME_LOOKUP_NPIS}.0)"
-
-
-def _name_probe_limit_sql() -> str:
+def _name_probe_limit_sql(nearby: Any | None = None) -> str:
     return (
         f"CAST(FLOOR(LEAST(GREATEST(:radius * {_NPI_LOOKUPS_PER_MILE}, 0.0), "
-        f"{_MAX_NAME_LOOKUP_NPIS}.0)) AS integer) + 1"
+        f"{_max_lookup_cap(nearby)}.0)) AS integer) + 1"
     )
+
+
+def extract_probe_npis(probe_entries: Sequence[Any]) -> list[int]:
+    """Extract integer NPIs from bounded probe query result rows."""
+    return [
+        int(entry._mapping["npi"]) if hasattr(entry, "_mapping") and "npi" in entry._mapping else int(entry[0])
+        for entry in probe_entries
+    ]
 
 
 def unscoped_name_scope(nearby: Any) -> tuple[str, str, bool] | None:
@@ -185,12 +198,11 @@ def search_scope_cte(nearby: Any) -> tuple[str, str, str, str, bool]:
 
 
 def _radius_rows_sql(nearby: Any, scope_name: str, columns: str, source_sql: str, predicates: str) -> str:
-    """Read the rows in the radius, or only those of the matched providers when few names match."""
+    """Read the rows in the radius, or only those of the matched providers when few NPIs match."""
     min_score = _MIN_ADDRESS_SCORE.search(nearby.search_extra_clause)
     can_look_up = (
         nearby.search_has_npi_index
-        and scope_name == "matched_npis"
-        and not nearby.use_taxonomy_filter
+        and scope_name in {"matched_npis", "plan_members"}
         and source_sql == f"{nearby.search_table_sql} AS a"
         and min_score is not None
         and int(min_score[1]) >= DEFAULT_MIN_ADDRESS_SCORE
@@ -201,13 +213,15 @@ def _radius_rows_sql(nearby: Any, scope_name: str, columns: str, source_sql: str
              WHERE EXISTS (SELECT 1 FROM {scope_name})
                AND {predicates}"""
     # OFFSET 0 keeps the radius out of the lookup, so the planner cannot scan the radius once per provider.
+    cap_sql = _name_lookup_cap_sql(nearby)
+    over_cap_sql = f"EXISTS (SELECT 1 FROM {scope_name} OFFSET CAST(FLOOR({cap_sql}) AS bigint) LIMIT 1)"
     lateral_cols = ", ".join(
         f"a.{col}"
         for col in dict.fromkeys(col.lower() for col in _SEARCH_ADDRESS_COLUMN.findall(f"{columns} {predicates}"))
     )
     return f"""SELECT {columns}
               FROM {source_sql}
-             WHERE (SELECT COUNT(*) FROM {scope_name}) > :radius * {_NPI_LOOKUPS_PER_MILE}
+             WHERE {over_cap_sql}
                AND {predicates}
             UNION ALL
             SELECT {columns}
@@ -219,7 +233,7 @@ def _radius_rows_sql(nearby: Any, scope_name: str, columns: str, source_sql: str
                    AND a.address_score >= {DEFAULT_MIN_ADDRESS_SCORE}
                 OFFSET 0
              ) AS a
-             WHERE (SELECT COUNT(*) FROM {scope_name}) <= :radius * {_NPI_LOOKUPS_PER_MILE}
+             WHERE NOT {over_cap_sql}
                AND {predicates}"""
 
 
@@ -502,17 +516,9 @@ def _npi_lookup_predicates(
     bbox_clause: str = "",
     search_geo_predicates=None,
 ) -> str:
-    """Prefer zip5 over uncovered zip5_valid in npi_def45 lookups so heap fetches stay at zero."""
-    if search_geo_predicates is None or not scoped_nearby.search_has_zip5_valid:
-        return predicates
-    if getattr(scoped_nearby, "use_office_identity", False):
-        return predicates
-    if _SEARCH_ADDRESS_COLUMN.findall(scoped_nearby.search_extra_clause):
-        extra_columns = {col.lower() for col in _SEARCH_ADDRESS_COLUMN.findall(scoped_nearby.search_extra_clause)}
-        if not extra_columns <= _NPI_INDEX_COVERED_COLUMNS:
-            return predicates
-    covered_nearby = replace(scoped_nearby, search_has_zip5_valid=False)
-    return search_geo_predicates(covered_nearby, taxonomy_where or "") + ("\n   " + bbox_clause if bbox_clause else "")
+    """Keep covered zip5_valid predicates in npi_def45 lookups so ZCTA subqueries are avoided."""
+    _ = (scoped_nearby, taxonomy_where, bbox_clause, search_geo_predicates)
+    return predicates
 
 
 def _unscoped_name_source_ctes(
@@ -529,8 +535,8 @@ def _unscoped_name_source_ctes(
         ctes = _local_matched_ctes(nearby, columns=columns, predicates=predicates)
         from_sql = "local_rows AS a\n      JOIN local_matched AS matched_local ON matched_local.npi = a.npi"
         return ctes, from_sql
-    cap_sql = _name_lookup_cap_sql()
-    probe_limit_sql = _name_probe_limit_sql()
+    cap_sql = _name_lookup_cap_sql(nearby)
+    probe_limit_sql = _name_probe_limit_sql(nearby)
     lookup_projection = _npi_lookup_projection(columns, lookup_predicates, deferred_exists)
     ctes = (
         "matched_npis AS MATERIALIZED (\n"
@@ -565,9 +571,10 @@ def _unscoped_name_source_ctes(
     return ctes, from_sql
 
 
-def name_probe_sql(nearby: Any) -> str:
+def name_probe_sql(nearby: Any, *, provider_predicates: str | None = None) -> str:
     """Return a bounded probe of nationwide NPIs matching the name filter."""
-    return f"SELECT d.npi FROM mrf.npi AS d WHERE TRUE{nearby.ilike_clause} LIMIT :_name_probe_limit"
+    predicates = nearby.ilike_clause if provider_predicates is None else provider_predicates
+    return f"SELECT d.npi FROM mrf.npi AS d WHERE TRUE{predicates} LIMIT :_name_probe_limit"
 
 
 async def fetch_unscoped_name_page(
@@ -585,16 +592,21 @@ async def fetch_unscoped_name_page(
     if scope is None or nearby.include_total:
         return None
     _local_extra, _deferred_exists, use_capped_probe = scope
-    if use_capped_probe:
-        cap = name_probe_cap(float(batch_parameters_by_name["radius"]))
+    if nearby.name_has_trigram:
+        cap = (
+            name_probe_cap(float(batch_parameters_by_name["radius"]), use_taxonomy_filter=nearby.use_taxonomy_filter)
+            if use_capped_probe
+            else 0
+        )
+        probe_limit = cap + 1 if use_capped_probe else 1
         probe_entries = await connection.all(
             text(name_probe_sql(nearby)),
             **batch_parameters_by_name,
-            _name_probe_limit=cap + 1,
+            _name_probe_limit=probe_limit,
         )
         if not probe_entries:
             return []
-        if len(probe_entries) <= cap:
+        if use_capped_probe and len(probe_entries) <= cap:
             probed_sql = projected_probed_name_page_sql(
                 nearby,
                 scope,
@@ -602,11 +614,18 @@ async def fetch_unscoped_name_page(
                 search_geo_predicates=search_geo_predicates,
                 hydrated_geo_cte=hydrated_geo_cte,
             )
-            matched_ids = [
-                int(entry._mapping["npi"]) if hasattr(entry, "_mapping") and "npi" in entry._mapping else int(entry[0])
-                for entry in probe_entries
-            ]
+            matched_ids = extract_probe_npis(probe_entries)
             return await connection.all(text(probed_sql), **batch_parameters_by_name, _probe_matched_npis=matched_ids)
+        broad_sql = projected_unscoped_name_page_sql(
+            nearby,
+            scope,
+            taxonomy_where=taxonomy_where,
+            search_geo_predicates=search_geo_predicates,
+            hydrated_geo_cte=hydrated_geo_cte,
+            include_total=False,
+            use_capped_probe_override=False,
+        )
+        return await connection.all(text(broad_sql), **batch_parameters_by_name)
     knn_sql = projected_knn_name_page_sql(
         nearby,
         scope,
@@ -678,9 +697,12 @@ def projected_unscoped_name_page_sql(
     taxonomy_where: str,
     search_geo_predicates,
     hydrated_geo_cte,
+    include_total: bool = True,
+    use_capped_probe_override: bool | None = None,
 ) -> str:
-    """Build an unscoped name-filtered projected first page with its exact total."""
+    """Build an unscoped name-filtered projected first page with optional exact total."""
     local_extra, deferred_exists, use_capped_probe = scope
+    effective_capped_probe = use_capped_probe if use_capped_probe_override is None else use_capped_probe_override
     scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
     predicates = search_geo_predicates(scoped_nearby, taxonomy_where)
     lookup_predicates = _npi_lookup_predicates(
@@ -696,8 +718,9 @@ def projected_unscoped_name_page_sql(
         predicates=predicates,
         lookup_predicates=lookup_predicates,
         deferred_exists=deferred_exists,
-        use_capped_probe=use_capped_probe,
+        use_capped_probe=effective_capped_probe,
     )
+    total_select = f",\n       (SELECT {total_sql} FROM named_geo AS a) AS _geo_total" if include_total else ""
     return f"""WITH {ctes},
 named_geo AS MATERIALIZED (
     SELECT a.*
@@ -719,8 +742,7 @@ page_geo AS MATERIALIZED (
       ) AS pg_rows
 ),
 {hydrated_geo_cte(None, nearby, include_position=True)}
-SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display,
-       (SELECT {total_sql} FROM named_geo AS a) AS _geo_total
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display{total_select}
   FROM hydrated_geo
   LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
   LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code

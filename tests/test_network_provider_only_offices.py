@@ -660,3 +660,228 @@ async def test_point_probe_verifier_and_batch_members():
         )
         assert members == {_NPI}
         assert await _verified_po_batch_members([_NPI], {_NPI: {"npi": _NPI}}, batch_session, has_locator=True) == set()
+
+
+def test_small_mixed_po_gate_uses_bounded_raw_npi_upper_bound():
+    """Mixed PO uses evidence-first subtraction only when total_npi_count bounds raw evidence scan."""
+    from dataclasses import replace
+
+    from api.network_provider_only_npi import _initial_po_geo_filters
+
+    small_mixed = replace(
+        _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True),
+        po_raw_npi_upper_bound=91,
+    )
+    high_overlap_mixed = replace(small_mixed, po_raw_npi_upper_bound=500_000)
+
+    small_filters, small_member_sql = _initial_po_geo_filters(small_mixed, [], provider_search=SimpleNamespace())
+    assert small_member_sql is not None and "_po_mixed_ev" in small_member_sql
+    assert not any("network_provider_only_evidence" in clause for clause in small_filters)
+
+    large_filters, large_member_sql = _initial_po_geo_filters(high_overlap_mixed, [], provider_search=SimpleNamespace())
+    assert large_member_sql is None and any("network_provider_only_evidence" in clause for clause in large_filters)
+
+
+def test_small_mixed_po_branch_uses_bounded_plan_member_npi_lookup():
+    """Small mixed PO clears spatial scope and checks plan_members with a bounded OFFSET LIMIT probe."""
+    from dataclasses import replace
+
+    from api.network_provider_only_npi import CombinedPoGeoContext, _build_po_branch_query, _initial_po_geo_filters
+    from api.provider_geo_scope_sql import _radius_rows_sql
+    from api.provider_geo_sql import NearbySqlQuery
+
+    small_mixed = replace(
+        _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True),
+        po_raw_npi_upper_bound=91,
+    )
+    _, small_member_sql = _initial_po_geo_filters(small_mixed, [], provider_search=SimpleNamespace())
+    ctx = CombinedPoGeoContext(
+        small_mixed, (), 0, SimpleNamespace(), 45, (45, False), "", "", (False, False, False, False), set()
+    )
+    built = _build_po_branch_query(
+        ctx,
+        "mrf.entity_address_unified",
+        "\n AND a.confidence_score >= 45",
+        small_member_sql,
+        build_nearby_query=lambda *args, **kwargs: NearbySqlQuery(
+            "",
+            "\n AND a.confidence_score >= 45",
+            "",
+            False,
+            False,
+            "mrf.entity_address_unified",
+            "",
+            "",
+            search_table_sql="mrf.provider_geo_search_g62",
+            search_provider_facts=True,
+            search_has_address_score=True,
+            search_has_npi_index=True,
+        ),
+        exact_geo_precision=lambda _t: "",
+    )
+    assert built.plan_member_sql == small_member_sql and built.po_spatial_scope is None
+    radius_sql = _radius_rows_sql(
+        built,
+        "plan_members",
+        "a.npi, a.address_key",
+        "mrf.provider_geo_search_g62 AS a",
+        "ST_DWithin(a.geo, center, 10)",
+    )
+    assert "CROSS JOIN LATERAL (" in radius_sql and "WHERE a.npi = named.npi" in radius_sql
+    assert (
+        "NOT EXISTS (SELECT 1 FROM plan_members OFFSET CAST(FLOOR(LEAST(:radius * 2000.0, 5000.0)) AS bigint) LIMIT 1)"
+        in radius_sql
+    )
+
+
+def _po_bbox_context(
+    *,
+    provider_search=None,
+    score_and_geo=(45, False, 39.7, -104.9, 10.0),
+    unified_cols=None,
+    has_bbox_indexes=True,
+):
+    from dataclasses import replace
+
+    from api.network_provider_only_npi import CombinedPoGeoContext
+
+    po_scope = replace(
+        _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True),
+        base_schema="mrf",
+        base_table="entity_address_unified_retained_synthetic",
+        has_bbox_indexes=has_bbox_indexes,
+    )
+    cols = (
+        {"lat", "long", "npi", "address_key", "address_precision", "type", "confidence_score", "global_logit"}
+        if unified_cols is None
+        else unified_cols
+    )
+    return CombinedPoGeoContext(
+        po_scope, (), 0, provider_search, 45, score_and_geo, "", "", (True, True, True, True), cols
+    )
+
+
+def test_po_bbox_prefilter_gates():
+    """Retained-base PO bbox prefilter refuses missing indexes, missing coords, search tables, wide radii, or poles."""
+    from api.network_provider_only_npi import _po_bbox_prefilter
+    from api.provider_geo_sql import EXACT_GEO_PRECISION_CLAUSE
+
+    geo_type = "AND a.type IN ('primary', 'secondary', 'practice', 'site')"
+    for bad_ctx, member_sql in (
+        (_po_bbox_context(has_bbox_indexes=False), None),
+        (_po_bbox_context(provider_search=SimpleNamespace()), None),
+        (_po_bbox_context(), "SELECT 1"),
+        (_po_bbox_context(score_and_geo=(45, False, None, None, 10.0)), None),
+        (_po_bbox_context(score_and_geo=(45, False, float("nan"), -104.9, 10.0)), None),
+        (_po_bbox_context(score_and_geo=(45, False, 39.7, -104.9, 30.0)), None),
+        (_po_bbox_context(score_and_geo=(45, False, 89.5, 0.0, 10.0)), None),
+        (_po_bbox_context(unified_cols={"lat", "long"}), None),
+    ):
+        assert _po_bbox_prefilter(bad_ctx, member_sql, EXACT_GEO_PRECISION_CLAUSE, geo_type) is None
+
+
+def test_po_bbox_prefilter_confidence_and_params():
+    """Retained-base PO bbox prefilter preserves score predicates and builds bounded bbox parameters."""
+    from api.network_provider_only_npi import _po_bbox_prefilter, apply_po_bbox_parameters
+    from api.provider_geo_sql import EXACT_GEO_PRECISION_CLAUSE, NearbySqlQuery
+
+    geo_type = "AND a.type IN ('primary', 'secondary', 'practice', 'site')"
+    ctx = _po_bbox_context()
+    default_pf = _po_bbox_prefilter(ctx, None, EXACT_GEO_PRECISION_CLAUSE, geo_type)
+    assert default_pf is not None
+    assert default_pf.physical_base_sql == ctx.po_scope.base_relation_sql
+    assert default_pf.confidence_predicate_sql == "(b.confidence_score IS NULL OR b.confidence_score >= 45)"
+    assert "network_provider_only_evidence" in default_pf.evidence_probe_sql
+
+    explicit_pf = _po_bbox_prefilter(
+        _po_bbox_context(score_and_geo=(60, True, 39.7, -104.9, 10.0)), None, EXACT_GEO_PRECISION_CLAUSE, geo_type
+    )
+    assert explicit_pf is not None and explicit_pf.confidence_predicate_sql == "b.confidence_score >= 60"
+
+    zero_pf = _po_bbox_prefilter(
+        _po_bbox_context(score_and_geo=(0, False, 39.7, -104.9, 10.0)), None, EXACT_GEO_PRECISION_CLAUSE, geo_type
+    )
+    assert zero_pf is not None and zero_pf.confidence_predicate_sql is None
+
+    po_branch = NearbySqlQuery(
+        "",
+        "",
+        "",
+        True,
+        True,
+        "mrf.entity_address_unified",
+        EXACT_GEO_PRECISION_CLAUSE,
+        geo_type,
+        po_bbox_prefilter=default_pf,
+    )
+    outer = NearbySqlQuery(
+        "",
+        "",
+        "",
+        True,
+        True,
+        "mrf.entity_address_unified",
+        EXACT_GEO_PRECISION_CLAUSE,
+        geo_type,
+        combined_po_branch=po_branch,
+    )
+    params_by_name: dict[str, float] = {}
+    apply_po_bbox_parameters(params_by_name, outer, 39.7, -104.9, 10.0)
+    assert set(params_by_name) == {"_po_bbox_min_lat", "_po_bbox_max_lat", "_po_bbox_min_long", "_po_bbox_max_long"}
+    assert params_by_name["_po_bbox_min_lat"] < 39.7 < params_by_name["_po_bbox_max_lat"]
+    assert params_by_name["_po_bbox_min_long"] < -104.9 < params_by_name["_po_bbox_max_long"]
+
+
+def test_po_bbox_eligible_geo_cte_materializes_primary_taxonomy_before_lateral_hydration():
+    """Primary-only PO bbox prefilter narrows NPIs before LATERAL hydration into retained unified addresses."""
+    from api.provider_geo_sql import (
+        EXACT_GEO_PRECISION_CLAUSE,
+        NearbySqlQuery,
+        PoBboxPrefilter,
+        _po_bbox_eligible_geo_cte,
+    )
+
+    prefilter = PoBboxPrefilter(
+        physical_base_sql='ONLY "mrf"."entity_address_unified_retained_synthetic"',
+        evidence_probe_sql="EXISTS (SELECT 1 FROM synthetic_ev _po WHERE _po.provider_id = lpad((b.npi)::text, 10, '0'))",
+        confidence_predicate_sql="(b.confidence_score IS NULL OR b.confidence_score >= 45)",
+    )
+    geo_type = "AND a.type IN ('primary', 'secondary', 'practice', 'site')"
+    primary_query = NearbySqlQuery(
+        "",
+        "",
+        "",
+        use_taxonomy_filter=True,
+        primary_only=True,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause=EXACT_GEO_PRECISION_CLAUSE,
+        geo_type_clause=geo_type,
+        use_resolved_taxonomy_arrays=True,
+        po_bbox_prefilter=prefilter,
+    )
+    primary_sql = _po_bbox_eligible_geo_cte(primary_query, spatial_first=True)
+    assert "_po_bbox_keys AS MATERIALIZED (" in primary_sql
+    assert "_po_bbox_npis AS MATERIALIZED (" in primary_sql
+    assert "_po_bbox_tax_npis AS MATERIALIZED (" in primary_sql
+    assert "_po_bbox_candidates AS MATERIALIZED (" in primary_sql
+    assert "FROM _po_bbox_candidates AS _bk" in primary_sql
+    assert "CROSS JOIN LATERAL (" in primary_sql
+    assert "WHERE a.address_key = _bk.address_key" in primary_sql
+    assert "OFFSET 0" in primary_sql
+
+    non_primary_query = NearbySqlQuery(
+        "",
+        "",
+        "",
+        use_taxonomy_filter=True,
+        primary_only=False,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause=EXACT_GEO_PRECISION_CLAUSE,
+        geo_type_clause=geo_type,
+        use_resolved_taxonomy_arrays=True,
+        po_bbox_prefilter=prefilter,
+    )
+    non_primary_sql = _po_bbox_eligible_geo_cte(non_primary_query, spatial_first=True)
+    assert "_po_bbox_keys AS MATERIALIZED (" in non_primary_sql
+    assert "_po_bbox_tax_npis" not in non_primary_sql
+    assert "FROM _po_bbox_keys AS _bk" in non_primary_sql

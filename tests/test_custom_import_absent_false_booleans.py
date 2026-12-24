@@ -453,3 +453,21 @@ def test_billing_query_fingerprint_and_seal_include_exclude_match():
     assert sealed.require_match is False
     assert sealed.prepared.exclude_match is True
     assert billing_query.validate_billing_import_query(sealed, endpoint_access_state_sha256="a" * 64) is sealed
+
+
+def test_legacy_eav_npi_entity_relation_uses_outerjoin_for_root_order_terms():
+    """Legacy EAV root sort terms should join CustomImportRootScalar once rather than running correlated subplans."""
+    from sqlalchemy.dialects import postgresql
+
+    definition = CustomImportDefinition.from_mapping(_boolean_definition_mapping(absent_false=["is_flagged"]))
+    context = _read_context(definition)
+    statement = read_core._npi_entity_relation_statement(
+        context,
+        filters=(),
+        context_filters=(),
+        order_terms=(read_core.ReadOrderTerm("is_flagged", "desc", "last"),),
+    )
+    compiled_sql = str(statement.compile(dialect=postgresql.dialect()))
+    assert "LEFT OUTER JOIN mrf.custom_import_root_scalar AS order_root_scalar_0" in compiled_sql
+    assert "AS sort_0" in compiled_sql
+    assert "(SELECT mrf.custom_import_root_scalar." not in compiled_sql

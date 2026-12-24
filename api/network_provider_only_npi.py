@@ -29,6 +29,7 @@ from api.network_provider_only_scope import (
     _mixed_office_exists_sql,
     combined_point_hydration_address_relation_sql,
     custom_shadow_exclusion_sql,
+    eligible_provider_only_npi_sql,
     merge_address_rows_by_location,
     provider_only_evidence_probe_sql,
     public_base_address_relation_sql,
@@ -839,6 +840,116 @@ def prepare_nearby_po_filters(
     return plan_member_sql, None
 
 
+_SMALL_MIXED_PO_NPI_LIMIT = 2_000
+_PO_BBOX_MAX_RADIUS_MILES = 25.0
+
+
+_PO_BBOX_REQUIRED_COLS = frozenset({"lat", "long", "npi", "address_key", "address_precision", "type"})
+
+
+def _finite_geo_coordinates(raw_lat: Any, raw_long: Any, raw_radius: Any) -> tuple[float, float, float] | None:
+    import math
+
+    if any(value is None or isinstance(value, bool) for value in (raw_lat, raw_long, raw_radius)):
+        return None
+    try:
+        lat_val, long_val, radius_val = float(raw_lat), float(raw_long), float(raw_radius)
+    except TypeError, ValueError:
+        return None
+    if not (math.isfinite(lat_val) and math.isfinite(long_val) and math.isfinite(radius_val)):
+        return None
+    if not (-90.0 <= lat_val <= 90.0 and -180.0 <= long_val <= 180.0):
+        return None
+    return lat_val, long_val, radius_val
+
+
+def _po_bbox_prefilter(
+    context: CombinedPoGeoContext,
+    po_member_sql: str | None,
+    geo_precision_clause: str,
+    geo_type_clause: str,
+) -> Any | None:
+    """Build an index-only bbox prefilter when retained-base PO geo runs without provider_geo_search."""
+    from api.provider_geo_sql import PoBboxPrefilter
+    from api.ptg2_address_assurance_sql import geo_envelope_bounds
+
+    if context.provider_search is not None or po_member_sql is not None:
+        return None
+    if not getattr(context.po_scope, "has_bbox_indexes", False):
+        return None
+    if len(context.score_and_geo) < 5:
+        return None
+    if context.unified_cols and not _PO_BBOX_REQUIRED_COLS.issubset(context.unified_cols):
+        return None
+    if "city_zip" not in geo_precision_clause or "'primary'" not in geo_type_clause:
+        return None
+    coords = _finite_geo_coordinates(context.score_and_geo[2], context.score_and_geo[3], context.score_and_geo[4])
+    if coords is None:
+        return None
+    in_lat, in_long, radius = coords
+    if not (0.0 < radius <= _PO_BBOX_MAX_RADIUS_MILES):
+        return None
+    bounds = geo_envelope_bounds(in_lat, in_long, radius)
+    if bounds["geo_min_long"] <= -180.0 or bounds["geo_max_long"] >= 180.0:
+        return None
+    min_score, is_score_explicit = int(context.score_and_geo[0]), bool(context.score_and_geo[1])
+    confidence_predicate: str | None = None
+    has_confidence_col = not context.unified_cols or "confidence_score" in context.unified_cols
+    if min_score > 0 and has_confidence_col:
+        if is_score_explicit:
+            confidence_predicate = f"b.confidence_score >= {min_score}"
+        elif "global_logit" in context.unified_cols:
+            confidence_predicate = f"(b.confidence_score IS NULL OR b.confidence_score >= {min_score})"
+    return PoBboxPrefilter(
+        physical_base_sql=context.po_scope.base_relation_sql,
+        evidence_probe_sql=provider_only_evidence_probe_sql(context.po_scope, npi_expr="b.npi"),
+        confidence_predicate_sql=confidence_predicate,
+    )
+
+
+def po_bbox_parameters(nearby_query: Any, in_lat: Any, in_long: Any, radius: Any) -> dict[str, float]:
+    """Return execution-only bbox bounds for a combined PO branch using the covering bbox prefilter."""
+    from api.ptg2_address_assurance_sql import geo_envelope_bounds
+
+    po_branch = getattr(nearby_query, "combined_po_branch", None)
+    if po_branch is None or getattr(po_branch, "po_bbox_prefilter", None) is None:
+        return {}
+    coords = _finite_geo_coordinates(in_lat, in_long, radius)
+    if coords is None:
+        return {}
+    bounds = geo_envelope_bounds(*coords)
+    return {
+        "_po_bbox_min_lat": bounds["geo_min_lat"],
+        "_po_bbox_max_lat": bounds["geo_max_lat"],
+        "_po_bbox_min_long": bounds["geo_min_long"],
+        "_po_bbox_max_long": bounds["geo_max_long"],
+    }
+
+
+def apply_po_bbox_parameters(
+    parameters_by_name: dict[str, Any],
+    nearby_query: Any,
+    in_lat: Any,
+    in_long: Any,
+    radius: Any,
+) -> None:
+    """Attach execution-only PO bbox parameters after cursor scope fingerprinting."""
+    bbox_params = po_bbox_parameters(nearby_query, in_lat, in_long, radius)
+    if bbox_params:
+        parameters_by_name.update(bbox_params)
+
+
+def _use_small_mixed_po_member_sql(po_scope: Any, provider_search: Any) -> bool:
+    """Use evidence-first PO subtraction when selected mixed PO networks have bounded raw NPI cardinality."""
+    upper_bound = getattr(po_scope, "po_raw_npi_upper_bound", None)
+    return (
+        provider_search is not None
+        and bool(po_scope.mixed_network_ids)
+        and isinstance(upper_bound, int)
+        and 0 <= upper_bound <= _SMALL_MIXED_PO_NPI_LIMIT
+    )
+
+
 def _initial_po_geo_filters(
     po_scope: Any,
     base_extra_filters: Sequence[str],
@@ -857,7 +968,10 @@ def _initial_po_geo_filters(
             po_filters.append(shadow_predicate)
     po_member_sql = None
     if po_scope.mixed_network_ids:
-        po_filters.append(provider_only_evidence_probe_sql(po_scope, npi_expr="a.npi"))
+        if _use_small_mixed_po_member_sql(po_scope, provider_search):
+            po_member_sql = eligible_provider_only_npi_sql(po_scope)
+        else:
+            po_filters.append(provider_only_evidence_probe_sql(po_scope, npi_expr="a.npi"))
     elif provider_search is None:
         po_filters.append(pure_provider_only_npi_probe_sql(po_scope, npi_expr="a.npi"))
     else:
@@ -899,19 +1013,27 @@ def _build_po_branch_query(
     exact_geo_precision: Callable[[str], str],
 ) -> Any:
     has_taxonomy, is_primary, has_resolved, has_trigram = context.query_flags
+    base_query = build_nearby_query(
+        context.taxonomy_conditions,
+        po_extra_clause,
+        context.ilike_clause,
+        use_taxonomy_filter=has_taxonomy,
+        primary_only=is_primary,
+        address_table_sql=po_address_table_sql,
+        geo_precision_clause=exact_geo_precision(po_address_table_sql),
+        provider_search=context.provider_search,
+    )
+    prefilter = _po_bbox_prefilter(
+        context,
+        po_member_sql,
+        base_query.geo_precision_clause,
+        base_query.geo_type_clause,
+    )
     return replace(
-        build_nearby_query(
-            context.taxonomy_conditions,
-            po_extra_clause,
-            context.ilike_clause,
-            use_taxonomy_filter=has_taxonomy,
-            primary_only=is_primary,
-            address_table_sql=po_address_table_sql,
-            geo_precision_clause=exact_geo_precision(po_address_table_sql),
-            provider_search=context.provider_search,
-        ),
+        base_query,
         plan_member_sql=po_member_sql,
-        po_spatial_scope=context.po_scope if context.po_scope.mixed_network_ids else None,
+        po_spatial_scope=context.po_scope if (context.po_scope.mixed_network_ids and po_member_sql is None) else None,
+        po_bbox_prefilter=prefilter,
         use_resolved_taxonomy_arrays=has_resolved,
         name_has_trigram=has_trigram,
         include_total=False,
