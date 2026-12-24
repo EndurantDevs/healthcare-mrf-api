@@ -97,6 +97,7 @@ _HEALTHLINK_PPO_RULE = TicRateFileRule(file_pattern=r"healthlink-ppo-hl")
 
 _HEALTHLINK_STATES = frozenset({"IL", "MO", "AR", "IN", "IA", "KY", "TN", "WI"})
 _MEDCOST_STATES = frozenset({"NC", "SC", "GA", "VA"})
+_HNE_STATES = frozenset({"CT", "MA", "ME", "NH", "NY", "RI", "VT"})
 _SENTARA_STATES = frozenset({"VA", "NC", "MD", "DC", "TN"})
 _HMSA_STATES = frozenset({"HI"})
 _MAGNACARE_STATES = frozenset({"NY", "NJ", "CT", "PA"})
@@ -160,6 +161,38 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                 (TicRateFileRule(file_pattern=r"MedCost_Preferred_ffs_in-network"),),
                 service_area_states=_MEDCOST_STATES,
             ),
+        ),
+    ),
+    TicRosterSourceRecipe(
+        source_id="health-new-england-roster-directory",
+        networks=tuple(
+            TicNetworkRecipe(
+                network_id,
+                f"Health New England {label.removeprefix('HNE ')}",
+                tuple(
+                    TicRateFileRule(
+                        file_pattern=(
+                            r"(?:^|/inNetworkRates/)[0-9]{4}-[0-9]{2}-[0-9]{2}_"
+                            rf"{kind}_HEALTH-NEW-ENGLAND\.json\.gz$"
+                        ),
+                        included_network_names=frozenset({label.upper()}),
+                        require_active_prices=True,
+                    )
+                    for kind in ("MA", "HS", "CONNECTORCARE")
+                ),
+                service_area_states=_HNE_STATES,
+            )
+            for network_id, label in (
+                ("hne-hmo", "HMO Plan"),
+                ("hne-advantage-pos", "HNE Advantage POS"),
+                ("hne-fully-insured-ppo", "HNE Fully Insured PPO"),
+                ("hne-select-exclusive-baystate-hmo", "Select Exclusive Baystate HMO"),
+                ("hne-select-exclusive-hmo", "Select Exclusive HMO"),
+                ("hne-select-exclusive-non-cap-hmo", "Select Exclusive Non Cap HMO"),
+                ("hne-select-group-hmo", "Select Group HMO"),
+                ("hne-select-ppo", "Select PPO"),
+                ("hne-select-preferred-pos", "Select Preferred POS"),
+            )
         ),
     ),
     TicRosterSourceRecipe(
