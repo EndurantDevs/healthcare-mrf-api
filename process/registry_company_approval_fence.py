@@ -146,9 +146,8 @@ async def _phased_approval_session(sessions, connection):
             await session.commit()
             await session.execute(text("SHOW transaction_isolation"))
 
-        async with owned_phase_lifecycle(driver, restart, session.rollback):
+        async with owned_phase_lifecycle(driver, restart, session.rollback, commit_action=session.commit):
             yield session
-        await session.commit()
 
 
 @asynccontextmanager

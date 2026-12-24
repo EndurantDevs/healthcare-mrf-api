@@ -3,6 +3,7 @@
 
 import asyncio
 import importlib
+import logging
 import time
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -15,14 +16,26 @@ from process.network_fhir_typed_contract import ADDRESS_FIELDS, require
 from process.network_phase_transactions import (
     PAGE_COMMIT_SECONDS,
     commit_phase,
+    commit_phase_delta,
+    current_phase_age_seconds,
+    is_phase_owner,
     optional_build_settings_scope,
     phase_address_descriptor,
     phase_savepoint,
     phase_source_sql,
     register_phase_rollback_cleanup,
+    register_post_phase_cleanup,
 )
 from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
+
+logger = logging.getLogger(__name__)
+_PARALLEL_LOOKUP_SCHEMA_PREFIX = "typed_lookup_scratch_l_"
+_PARALLEL_LOOKUP_SCHEMA_PATTERN = r"^typed_lookup_scratch_l_[0-9a-f]{32}$"
+_PARALLEL_LOOKUP_LOCK_PREFIX = "typed_lookup_scratch_l:"
+_PARALLEL_LOOKUP_MAX_LOCK_ATTEMPTS = 4
+_PARALLEL_LOOKUP_SWEEP_SCAN_LIMIT = 256
+_PARALLEL_LOOKUP_SWEEP_MAX_DROPS = 8
 
 _REQUEST_PAGE_ROWS = 100_000
 _ADDRESS_SCAN_THRESHOLD = 1_000_000
@@ -358,7 +371,67 @@ async def _relation_block_count(connection, relation):
     return (rel_bytes + block_size - 1) // block_size if rel_bytes > 0 else 0
 
 
-async def _scan_address_partition(connection, address_source, ranges, address_cols, verifier, requested, bounds):
+def _address_chunk_clause(start_block, end_block) -> tuple[str, int]:
+    if start_block is None:
+        return "", 0
+    if end_block is None:
+        return f"a.ctid>='({start_block},0)'::tid AND ", -1
+    return f"a.ctid>='({start_block},0)'::tid AND a.ctid<'({end_block},0)'::tid AND ", end_block - start_block
+
+
+async def _run_address_scan_chunk(
+    connection, address_source, join_sql, arguments, address_cols, verifier, *, meta: dict[str, int], range_pair
+) -> None:
+    start_block, end_block = range_pair
+    chunk_started = time.monotonic()
+    outcome = "ok"
+    copy_elapsed = 0.0
+    verify_elapsed = 0.0
+    committed = 0
+    tx_age_before_commit = int(current_phase_age_seconds(connection))
+    tid_clause, chunk_blocks = _address_chunk_clause(start_block, end_block)
+    try:
+        address = await phase_source_sql(connection, address_source)
+        scan_query = (
+            f"SELECT a.entity_id::text,a.npi::bigint,a.address_key::uuid,a.location_key::text,{address_cols} "
+            f"FROM {address} a {join_sql} WHERE {tid_clause}"
+            "a.entity_type='npi' AND a.type='practice' AND a.address_precision='street' "
+            "AND a.inferred_npi IS NULL AND a.address_key IS NOT NULL AND a.npi IS NOT NULL"
+        )
+        verifier.reset_scan_chunk()
+        copy_started = time.monotonic()
+        await copy_from_query_to_consumer(
+            connection, scan_query, *arguments, consume=verifier.feed_address_scan_copy_bytes
+        )
+        copy_elapsed = time.monotonic() - copy_started
+        verify_started = time.monotonic()
+        await drain_operation(asyncio.to_thread(verifier.finish_scan_chunk), preserve_cancellation=True)
+        verify_elapsed = time.monotonic() - verify_started
+        tx_age_before_commit = int(current_phase_age_seconds(connection))
+        if phase_address_descriptor(connection, address_source) is not None:
+            committed = await commit_phase_delta(connection, after_seconds=PAGE_COMMIT_SECONDS)
+    except BaseException:
+        outcome = "error"
+        raise
+    finally:
+        log_substep_elapsed(
+            "address_scan_chunk",
+            time.monotonic() - chunk_started,
+            outcome=outcome,
+            metrics={
+                **meta,
+                "blocks": chunk_blocks,
+                "copy_ms": int(copy_elapsed * 1000),
+                "verify_ms": int(verify_elapsed * 1000),
+                "committed": committed,
+                "tx_age_s": tx_age_before_commit,
+            },
+        )
+
+
+async def _scan_address_partition(
+    connection, address_source, ranges, address_cols, verifier, requested, bounds, *, partition_index: int = 0
+):
     """Stream matched Tid Range chunks via an in-PostgreSQL Hash Join against the requested partition."""
     if bounds is None:
         join_sql = (
@@ -377,27 +450,17 @@ async def _scan_address_partition(connection, address_source, ranges, address_co
     async with optional_build_settings_scope(
         connection, extra_settings=(("enable_nestloop", "off"), ("hash_mem_multiplier", "4.0"))
     ):
-        for start_block, end_block in ranges:
-            address = await phase_source_sql(connection, address_source)
-            if start_block is None:
-                tid_clause = ""
-            elif end_block is None:
-                tid_clause = f"a.ctid>='({start_block},0)'::tid AND "
-            else:
-                tid_clause = f"a.ctid>='({start_block},0)'::tid AND a.ctid<'({end_block},0)'::tid AND "
-            scan_query = (
-                f"SELECT a.entity_id::text,a.npi::bigint,a.address_key::uuid,a.location_key::text,{address_cols} "
-                f"FROM {address} a {join_sql} WHERE {tid_clause}"
-                "a.entity_type='npi' AND a.type='practice' AND a.address_precision='street' "
-                "AND a.inferred_npi IS NULL AND a.address_key IS NOT NULL AND a.npi IS NOT NULL"
+        for chunk_idx, range_pair in enumerate(ranges, 1):
+            await _run_address_scan_chunk(
+                connection,
+                address_source,
+                join_sql,
+                arguments,
+                address_cols,
+                verifier,
+                meta={"partition": partition_index, "chunk": chunk_idx, "chunks": len(ranges)},
+                range_pair=range_pair,
             )
-            verifier.reset_scan_chunk()
-            await copy_from_query_to_consumer(
-                connection, scan_query, *arguments, consume=verifier.feed_address_scan_copy_bytes
-            )
-            await drain_operation(asyncio.to_thread(verifier.finish_scan_chunk), preserve_cancellation=True)
-            if phase_address_descriptor(connection, address_source) is not None:
-                await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
 
 
 async def _drain_verified_scan_matches(connection, verified_name, verifier, *, supports_chunked: bool) -> None:
@@ -436,10 +499,14 @@ class _AddressScanContext:
     parallel_schema: str | None = None
 
 
-async def _drop_scratch_schema_safely(connection, quoted_schema: str) -> None:
+def _is_connection_idle(connection) -> bool:
     is_closed = hasattr(connection, "is_closed") and connection.is_closed()
     in_tx = hasattr(connection, "is_in_transaction") and connection.is_in_transaction()
-    if is_closed or in_tx:
+    return not is_closed and not in_tx
+
+
+async def _drop_scratch_schema_safely(connection, quoted_schema: str) -> None:
+    if not _is_connection_idle(connection):
         return
     with suppress(Exception):
         async with connection.transaction():
@@ -447,9 +514,129 @@ async def _drop_scratch_schema_safely(connection, quoted_schema: str) -> None:
             await connection.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")
 
 
+async def _unlock_scratch_schema_safely(connection, schema_name: str, lock_key: str) -> None:
+    """Release a session advisory lock only after confirming the scratch schema no longer exists."""
+    if not _is_connection_idle(connection):
+        logger.warning("parallel_lookup_scratch_unlock_skipped reason=connection_not_idle")
+        return
+    try:
+        is_absent = await connection.fetchval(
+            "SELECT pg_catalog.to_regnamespace($1::text) IS NULL", _identifier(schema_name)
+        )
+        if is_absent is not True:
+            logger.warning("parallel_lookup_scratch_unlock_skipped reason=schema_present")
+            return
+        unlocked = await connection.fetchval(
+            "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))", lock_key
+        )
+        if unlocked is not True:
+            logger.warning("parallel_lookup_scratch_unlock_not_held")
+    except Exception as error:
+        logger.warning("parallel_lookup_scratch_unlock_failed error=%s", type(error).__name__)
+
+
+async def _acquire_parallel_lookup_schema_lock(connection, *, use_session_lock: bool) -> tuple[str, str] | None:
+    lock_fn = "pg_catalog.pg_try_advisory_lock" if use_session_lock else "pg_catalog.pg_try_advisory_xact_lock"
+    for _ in range(_PARALLEL_LOOKUP_MAX_LOCK_ATTEMPTS):
+        schema_name = _PARALLEL_LOOKUP_SCHEMA_PREFIX + uuid4().hex
+        lock_key = _PARALLEL_LOOKUP_LOCK_PREFIX + schema_name
+        acquired = await connection.fetchval(f"SELECT {lock_fn}(pg_catalog.hashtextextended($1, 0))", lock_key)
+        if acquired is True:
+            if use_session_lock:
+
+                async def _unlock_after_phase() -> None:
+                    await _unlock_scratch_schema_safely(connection, schema_name, lock_key)
+
+                register_post_phase_cleanup(connection, _unlock_after_phase)
+            return schema_name, lock_key
+    return None
+
+
+async def _cap_sweep_lock_timeout(connection) -> None:
+    current_timeout = await connection.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
+    if current_timeout == "0":
+        await connection.execute("SET LOCAL lock_timeout = '250ms'")
+        return
+    await connection.execute(
+        "SELECT CASE WHEN pg_catalog.current_setting('lock_timeout')::interval > interval '250 milliseconds' "
+        "THEN pg_catalog.set_config('lock_timeout', '250ms', true) END"
+    )
+
+
+def _is_only_unlogged_requested(rel_rows) -> bool:
+    return (
+        len(rel_rows) == 1
+        and rel_rows[0]["relname"] == "requested"
+        and rel_rows[0]["relkind"] == "r"
+        and rel_rows[0]["relpersistence"] == "u"
+        and rel_rows[0]["relispartition"] is False
+    )
+
+
+async def _has_dropped_orphan_scratch_schema(connection, schema_name: str) -> bool:
+    quoted_schema = _identifier(schema_name)
+    lock_key = _PARALLEL_LOOKUP_LOCK_PREFIX + schema_name
+    try:
+        async with connection.transaction(isolation="read_committed"):
+            await _cap_sweep_lock_timeout(connection)
+            locked = await connection.fetchval(
+                "SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))", lock_key
+            )
+            if locked is not True:
+                return False
+            namespace_oid = await connection.fetchval(
+                "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1", schema_name
+            )
+            if namespace_oid is None:
+                return False
+            rel_sql = (
+                "SELECT relname, relkind::text AS relkind, relpersistence::text AS relpersistence, relispartition "
+                "FROM pg_catalog.pg_class WHERE relnamespace = $1"
+            )
+            rel_rows = await connection.fetch(rel_sql, namespace_oid)
+            if rel_rows and not _is_only_unlogged_requested(rel_rows):
+                return False
+            if rel_rows:
+                await connection.execute(f"LOCK TABLE ONLY {quoted_schema}.requested IN ACCESS EXCLUSIVE MODE NOWAIT")
+                locked_rows = await connection.fetch(rel_sql, namespace_oid)
+                if not _is_only_unlogged_requested(locked_rows):
+                    return False
+                await connection.execute(f"DROP TABLE {quoted_schema}.requested RESTRICT")
+            await connection.execute(f"DROP SCHEMA {quoted_schema} RESTRICT")
+            return True
+    except asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError, OSError:
+        return False
+
+
+async def sweep_orphaned_parallel_lookup_schemas(
+    connection, *, max_drops: int = _PARALLEL_LOOKUP_SWEEP_MAX_DROPS, deadline_seconds: float = 4.0
+) -> int:
+    """Drop up to max_drops abandoned versioned scratch schemas outside any active build transaction."""
+    if max_drops <= 0 or not isinstance(connection, asyncpg.Connection) or not _is_connection_idle(connection):
+        return 0
+    candidate_rows = await connection.fetch(
+        "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname ~ $1 ORDER BY nspname LIMIT $2",
+        _PARALLEL_LOOKUP_SCHEMA_PATTERN,
+        _PARALLEL_LOOKUP_SWEEP_SCAN_LIMIT,
+    )
+    deadline = time.monotonic() + deadline_seconds
+    dropped_count = 0
+    skipped_count = 0
+    for candidate_row in candidate_rows:
+        if dropped_count >= max_drops or time.monotonic() >= deadline:
+            break
+        if await _has_dropped_orphan_scratch_schema(connection, str(candidate_row["nspname"])):
+            dropped_count += 1
+        else:
+            skipped_count += 1
+    if dropped_count or skipped_count:
+        logger.info("parallel_lookup_scratch_sweep dropped=%d skipped=%d", dropped_count, skipped_count)
+    return dropped_count
+
+
 @asynccontextmanager
 async def _parallel_lookup_schema(connection):
-    """Allocate a short-lived schema for an UNLOGGED requested table enabling Parallel Hash Join."""
+    """Allocate a short-lived advisory-locked schema for an UNLOGGED requested table."""
     can_create = bool(
         isinstance(connection, asyncpg.Connection)
         and await connection.fetchval(
@@ -459,7 +646,19 @@ async def _parallel_lookup_schema(connection):
     if not can_create:
         yield None
         return
-    quoted_schema = _identifier("typed_lookup_scratch_" + uuid4().hex)
+    use_session_lock = is_phase_owner(connection)
+    if not use_session_lock and not (hasattr(connection, "is_in_transaction") and connection.is_in_transaction()):
+        yield None
+        return
+    acquired_entry = await drain_operation(
+        _acquire_parallel_lookup_schema_lock(connection, use_session_lock=use_session_lock),
+        preserve_cancellation=True,
+    )
+    if acquired_entry is None:
+        yield None
+        return
+    schema_name, _lock_key = acquired_entry
+    quoted_schema = _identifier(schema_name)
     await connection.execute(f"CREATE SCHEMA {quoted_schema}")
 
     async def _cleanup_after_rollback() -> None:
@@ -523,7 +722,9 @@ def _address_scan_block_ranges(total_blocks: int) -> list:
     ]
 
 
-async def _run_address_scan_partition(context: _AddressScanContext, *, partition_count: int, bounds) -> None:
+async def _run_address_scan_partition(
+    context: _AddressScanContext, *, partition_count: int, bounds, partition_index: int = 1
+) -> None:
     verifier = context.verifier_cls()
     if hasattr(verifier, "reserve_requested"):
         verifier.reserve_requested(partition_count)
@@ -554,10 +755,33 @@ async def _run_address_scan_partition(context: _AddressScanContext, *, partition
         verifier,
         scan_requested,
         scan_bounds,
+        partition_index=partition_index,
     )
     await _drain_verified_scan_matches(
         context.connection, context.verified_name, verifier, supports_chunked=context.supports_chunked
     )
+
+
+async def _scan_all_address_partitions(context: _AddressScanContext, requested_count: int, partition_rows: int) -> int:
+    if requested_count <= partition_rows:
+        await _run_address_scan_partition(context, partition_count=requested_count, bounds=None)
+        return 1
+    partition_count_seen = 0
+    after = "", UUID(int=0)
+    while True:
+        upper_bound, partition_count = await _next_requested_page_bound_with_count(
+            context.connection, context.requested, after, page_rows=partition_rows
+        )
+        if upper_bound is None:
+            return partition_count_seen
+        partition_count_seen += 1
+        await _run_address_scan_partition(
+            context,
+            partition_count=partition_count,
+            bounds=(*after, *upper_bound),
+            partition_index=partition_count_seen,
+        )
+        after = upper_bound
 
 
 async def _verified_address_matches_scan(
@@ -582,32 +806,7 @@ async def _verified_address_matches_scan(
             supports_chunked,
             parallel_schema,
         )
-        parallel_flag = int(parallel_schema is not None)
-        if requested_count <= partition_rows:
-            await _run_address_scan_partition(context, partition_count=requested_count, bounds=None)
-            log_substep_elapsed(
-                "address_scan",
-                time.monotonic() - scan_started,
-                metrics={
-                    "rows": requested_count,
-                    "partitions": 1,
-                    "chunks_per_partition": len(ranges),
-                    "total_scans": len(ranges),
-                    "parallel_req": parallel_flag,
-                },
-            )
-            return
-        partition_count_seen = 0
-        after = "", UUID(int=0)
-        while True:
-            upper_bound, partition_count = await _next_requested_page_bound_with_count(
-                connection, requested, after, page_rows=partition_rows
-            )
-            if upper_bound is None:
-                break
-            partition_count_seen += 1
-            await _run_address_scan_partition(context, partition_count=partition_count, bounds=(*after, *upper_bound))
-            after = upper_bound
+        partition_count_seen = await _scan_all_address_partitions(context, requested_count, partition_rows)
         log_substep_elapsed(
             "address_scan",
             time.monotonic() - scan_started,
@@ -616,7 +815,7 @@ async def _verified_address_matches_scan(
                 "partitions": partition_count_seen,
                 "chunks_per_partition": len(ranges),
                 "total_scans": partition_count_seen * len(ranges),
-                "parallel_req": parallel_flag,
+                "parallel_req": int(parallel_schema is not None),
             },
         )
 

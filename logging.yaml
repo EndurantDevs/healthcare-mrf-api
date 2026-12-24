@@ -16,3 +16,11 @@ loggers:
   arq:
     level: DEBUG
     handlers: [console]
+  process.registry_network_import_progress:
+    level: INFO
+    handlers: [console]
+    propagate: false
+  process.network_fhir_typed_office_lookup:
+    level: INFO
+    handlers: [console]
+    propagate: false

@@ -42,6 +42,7 @@ class _Phase:
     live_released_at: float | None = None
     build_settings: tuple[tuple[str, str], ...] = ()
     rollback_cleanups: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
+    post_phase_cleanups: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
 
 
 _PHASE: ContextVar[_Phase | None] = ContextVar("network_phase_transaction", default=None)
@@ -124,11 +125,29 @@ def can_commit_phase(connection) -> bool:
     return phase is not None and not phase.held
 
 
+def is_phase_owner(connection) -> bool:
+    """Return True when this connection owns a restartable phase transaction, even while held."""
+    return _phase(connection) is not None
+
+
+def current_phase_age_seconds(connection) -> float:
+    """Return elapsed seconds since the active phase transaction started, or 0.0 if inactive."""
+    phase = _phase(connection)
+    return 0.0 if phase is None else max(0.0, _now() - phase.started)
+
+
 def register_phase_rollback_cleanup(connection, cleanup) -> None:
     """Register an async best-effort cleanup callback to run after phased_transaction rolls back."""
     phase = _phase(connection)
     if phase is not None:
         phase.rollback_cleanups.append(cleanup)
+
+
+def register_post_phase_cleanup(connection, cleanup) -> None:
+    """Register an async best-effort cleanup callback to run after outer commit or rollback cleanup."""
+    phase = _phase(connection)
+    if phase is not None:
+        phase.post_phase_cleanups.append(cleanup)
 
 
 async def disable_coordinator_timeouts(connection) -> None:
@@ -238,18 +257,47 @@ async def rollback_phase_and_run_cleanups(
     await drain_operation(_finish(), preserve_cancellation=True)
 
 
+async def _run_post_phase_cleanups(post_phase_cleanups: list[Callable[[], Awaitable[None]]]) -> None:
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
+    async def _finish() -> None:
+        for cleanup in reversed(post_phase_cleanups):
+            with suppress(Exception):
+                await cleanup()
+
+    await drain_operation(_finish(), preserve_cancellation=True)
+
+
 @asynccontextmanager
-async def owned_phase_lifecycle(driver, restart, rollback_action):
-    """Enter a restartable phase and run rollback + registered cleanups shielded on any failure."""
+async def owned_phase_lifecycle(driver, restart, rollback_action, *, commit_action=None):
+    """Enter a restartable phase and run rollback/post-phase cleanups shielded against cancellation."""
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
     rollback_cleanups: list[Callable[[], Awaitable[None]]] = []
+    post_phase_cleanups: list[Callable[[], Awaitable[None]]] = []
     try:
         with restartable_phase(driver, restart):
             phase = _phase(driver)
             rollback_cleanups = phase.rollback_cleanups if phase is not None else []
+            post_phase_cleanups = phase.post_phase_cleanups if phase is not None else []
             yield
     except BaseException:
-        await rollback_phase_and_run_cleanups(rollback_action, rollback_cleanups)
+        # Rollback cleanups run first (reversed), then post-phase cleanups (e.g. session advisory unlocks).
+        await rollback_phase_and_run_cleanups(rollback_action, [*post_phase_cleanups, *rollback_cleanups])
         raise
+    if commit_action is not None:
+        try:
+            await drain_operation(commit_action(), preserve_cancellation=True)
+        except BaseException:
+
+            async def _safe_rollback() -> None:
+                with suppress(Exception):
+                    await rollback_action()
+
+            await rollback_phase_and_run_cleanups(_safe_rollback, [*post_phase_cleanups, *rollback_cleanups])
+            raise
+    if post_phase_cleanups:
+        await _run_post_phase_cleanups(post_phase_cleanups)
 
 
 @asynccontextmanager
@@ -271,9 +319,11 @@ async def phased_transaction(connection, *, isolation="repeatable_read"):
         if not is_closed and connection.is_in_transaction():
             await transactions[-1].rollback()
 
-    async with owned_phase_lifecycle(connection, restart, _rollback_current):
+    async def _commit_current() -> None:
+        await transactions[-1].commit()
+
+    async with owned_phase_lifecycle(connection, restart, _rollback_current, commit_action=_commit_current):
         yield
-    await transactions[-1].commit()
 
 
 async def phase_source_sql(connection, address_source):

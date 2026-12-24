@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -709,6 +710,19 @@ async def control_start(ctx, task):
         await asyncio.gather(work, watcher, return_exceptions=True)
 
 
+async def _sweep_parallel_lookup_scratch(execution) -> None:
+    if not (isinstance(execution, asyncpg.Pool) or isinstance(getattr(execution, "pool", None), asyncpg.Pool)):
+        return
+    from process.network_fhir_typed_office_lookup import sweep_orphaned_parallel_lookup_schemas
+
+    try:
+        async with asyncio.timeout(5.0):
+            async with execution.acquire() as sweep_connection:
+                await sweep_orphaned_parallel_lookup_schemas(sweep_connection)
+    except Exception as error:
+        logging.getLogger(__name__).warning("parallel_lookup_scratch_sweep_failed error=%s", type(error).__name__)
+
+
 async def run_registry_publication_worker(config, *, membership_refresh_request_id=None, freeze_preparation=None):
     """Own both bounded pools and authority client through success, failure or cancellation."""
     if type(config) is not RegistryPublicationWorkerConfig or (
@@ -758,6 +772,7 @@ async def run_registry_publication_worker(config, *, membership_refresh_request_
                     await _require_membership_refresh_request(connection, consumer, membership_refresh_request_id)
             from process.network_phase_transactions import network_worker_pool_factory
 
+            await _sweep_parallel_lookup_scratch(execution)
             with network_worker_pool_factory(_lazy_worker_pool_factory(config.execution_url, config.sql_limits)):
                 result_by_name = await consume_registry_publication_once(
                     lifecycle_pool=lifecycle,

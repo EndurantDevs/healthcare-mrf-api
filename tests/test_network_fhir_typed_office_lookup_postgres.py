@@ -797,3 +797,231 @@ async def test_requested_keys_build_primary_key_false_defers_until_explicit_ensu
             )
             is True
         )
+
+
+async def _can_probe_lock(probe_connection, lock_key: str) -> bool:
+    acquired = await probe_connection.fetchval(
+        "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))", lock_key
+    )
+    if acquired is True:
+        await probe_connection.execute(
+            "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))", lock_key
+        )
+        return True
+    return False
+
+
+def _probe_dsn() -> str:
+    import os
+
+    raw_dsn = os.environ["NETWORK_REGISTRY_TEST_DSN"]
+    return raw_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+
+async def test_sweep_orphaned_parallel_lookup_schemas_drops_only_unlocked_valid_orphans(serving_schema):
+    from uuid import uuid4
+
+    connection, _, _ = serving_schema
+    probe_connection = await asyncpg.connect(_probe_dsn())
+    prefix = lookup._PARALLEL_LOOKUP_SCHEMA_PREFIX
+    live_name = f"{prefix}00000000{uuid4().hex[8:]}"
+    orphan_empty_name = f"{prefix}11111111{uuid4().hex[8:]}"
+    orphan_table_name = f"{prefix}22222222{uuid4().hex[8:]}"
+    unexpected_name = f"{prefix}33333333{uuid4().hex[8:]}"
+    partition_name = f"{prefix}44444444{uuid4().hex[8:]}"
+    parent_name = f"scratch_parent_{uuid4().hex}"
+    legacy_name = f"typed_lookup_scratch_{uuid4().hex}"
+    all_names = (live_name, orphan_empty_name, orphan_table_name, unexpected_name, partition_name, legacy_name)
+    live_lock_key = lookup._PARALLEL_LOOKUP_LOCK_PREFIX + live_name
+    try:
+        for schema_name in all_names:
+            await connection.execute(f"CREATE SCHEMA {lookup._identifier(schema_name)}")
+        await connection.execute(
+            f"CREATE UNLOGGED TABLE {lookup._identifier(orphan_table_name)}.requested "
+            "(provider_id text, address_key uuid)"
+        )
+        await connection.execute(f"CREATE TABLE {lookup._identifier(unexpected_name)}.other (id integer)")
+        await connection.execute(f"CREATE SCHEMA {lookup._identifier(parent_name)}")
+        await connection.execute(
+            f"CREATE TABLE {lookup._identifier(parent_name)}.p (id integer) PARTITION BY RANGE (id)"
+        )
+        await connection.execute(
+            f"CREATE UNLOGGED TABLE {lookup._identifier(partition_name)}.requested "
+            f"PARTITION OF {lookup._identifier(parent_name)}.p FOR VALUES FROM (0) TO (10)"
+        )
+        assert (
+            await probe_connection.fetchval(
+                "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))", live_lock_key
+            )
+            is True
+        )
+        first_dropped = await lookup.sweep_orphaned_parallel_lookup_schemas(connection, max_drops=1)
+        assert first_dropped == 1
+        assert await _is_schema_removed(connection, lookup._identifier(live_name)) is False
+        assert await _is_schema_removed(connection, lookup._identifier(orphan_empty_name)) is True
+        assert await _is_schema_removed(connection, lookup._identifier(orphan_table_name)) is False
+
+        second_dropped = await lookup.sweep_orphaned_parallel_lookup_schemas(connection, max_drops=8)
+        assert second_dropped == 1
+        assert await _is_schema_removed(connection, lookup._identifier(orphan_table_name)) is True
+        assert await _is_schema_removed(connection, lookup._identifier(live_name)) is False
+        assert await _is_schema_removed(connection, lookup._identifier(unexpected_name)) is False
+        assert await _is_schema_removed(connection, lookup._identifier(partition_name)) is False
+        assert await _is_schema_removed(connection, lookup._identifier(legacy_name)) is False
+    finally:
+        await probe_connection.close()
+        for schema_name in (*all_names, parent_name):
+            await connection.execute(f"DROP SCHEMA IF EXISTS {lookup._identifier(schema_name)} CASCADE")
+
+
+async def test_parallel_lookup_schema_lock_lifecycle_across_phased_commit_and_rollback(serving_schema):
+    from process import network_phase_transactions as phases
+
+    connection, _, _ = serving_schema
+    probe_connection = await asyncpg.connect(_probe_dsn())
+    try:
+        captured_names: list[str] = []
+        async with phases.phased_transaction(connection, isolation="repeatable_read"):
+            async with lookup._parallel_lookup_schema(connection) as parallel_schema:
+                assert parallel_schema is not None
+                raw_name = parallel_schema.strip('"')
+                captured_names.append(raw_name)
+                lock_key = lookup._PARALLEL_LOOKUP_LOCK_PREFIX + raw_name
+                assert await _can_probe_lock(probe_connection, lock_key) is False
+                await phases.commit_phase(connection)
+                assert await _can_probe_lock(probe_connection, lock_key) is False
+            # Outer transaction is not yet committed, so the session advisory lock must remain held.
+            assert await _can_probe_lock(probe_connection, lock_key) is False
+        assert await _can_probe_lock(probe_connection, lock_key) is True
+        assert await _is_schema_removed(connection, lookup._identifier(captured_names[0])) is True
+
+        failed_names: list[str] = []
+        with pytest.raises(asyncpg.DivisionByZeroError):
+            async with phases.phased_transaction(connection, isolation="repeatable_read"):
+                async with lookup._parallel_lookup_schema(connection) as parallel_schema:
+                    assert parallel_schema is not None
+                    raw_name = parallel_schema.strip('"')
+                    failed_names.append(raw_name)
+                    await phases.commit_phase(connection)
+                await connection.execute("SELECT 1 / 0")
+        failed_lock_key = lookup._PARALLEL_LOOKUP_LOCK_PREFIX + failed_names[0]
+        assert await _is_schema_removed(connection, lookup._identifier(failed_names[0])) is True
+        assert await _can_probe_lock(probe_connection, failed_lock_key) is True
+
+        # Non-owner idle connection must fall back to None instead of taking an immediate-expiry xact lock.
+        async with lookup._parallel_lookup_schema(connection) as idle_schema:
+            assert idle_schema is None
+    finally:
+        await probe_connection.close()
+
+
+async def test_owned_phase_lifecycle_runs_cleanups_on_commit_failure_and_cancellation():
+    from process import network_phase_transactions as phases
+
+    for injected_error in (RuntimeError("commit_boom"), asyncio.CancelledError()):
+        events: list[str] = []
+
+        async def _restart():
+            events.append("restart")
+
+        async def _rollback():
+            events.append("rollback")
+            raise asyncpg.InterfaceError("already closed")
+
+        async def _commit():
+            events.append("commit")
+            raise injected_error
+
+        async def _rb_cleanup():
+            events.append("rb_cleanup")
+
+        async def _post_cleanup():
+            events.append("post_cleanup")
+
+        driver = object()
+        with pytest.raises(type(injected_error)):
+            async with phases.owned_phase_lifecycle(driver, _restart, _rollback, commit_action=_commit):
+                phases.register_phase_rollback_cleanup(driver, _rb_cleanup)
+                phases.register_post_phase_cleanup(driver, _post_cleanup)
+        assert events == ["commit", "rollback", "rb_cleanup", "post_cleanup"]
+
+
+async def test_sweep_parallel_lookup_scratch_is_best_effort_on_worker(monkeypatch):
+    from process import registry_publication_worker as worker
+
+    async def _fail_timeout(_conn):
+        raise TimeoutError("sweep_timeout")
+
+    monkeypatch.setattr(lookup, "sweep_orphaned_parallel_lookup_schemas", _fail_timeout)
+    fake_pool = object.__new__(asyncpg.Pool)
+
+    class _BoundedWrapper:
+        pool = fake_pool
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield object()
+
+    await worker._sweep_parallel_lookup_scratch(_BoundedWrapper())
+
+    async def _fail_cancel(_conn):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(lookup, "sweep_orphaned_parallel_lookup_schemas", _fail_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await worker._sweep_parallel_lookup_scratch(_BoundedWrapper())
+
+
+async def test_address_scan_chunk_logs_expected_metrics(serving_schema, monkeypatch):
+    connection, _, _ = serving_schema
+    recorded_events: list[tuple[str, str, dict[str, int] | None]] = []
+    original_log = lookup.log_substep_elapsed
+
+    def _capture_log(label, elapsed_s, *, outcome="ok", metrics=None):
+        recorded_events.append((label, outcome, metrics))
+        original_log(label, elapsed_s, outcome=outcome, metrics=metrics)
+
+    monkeypatch.setattr(lookup, "log_substep_elapsed", _capture_log)
+    monkeypatch.setattr(lookup, "_ADDRESS_SCAN_THRESHOLD", 1)
+    monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 100)
+    async with connection.transaction():
+        address, mappings = await _fixture(connection)
+        office_names = [selected.table_names["offices"] for selected in mappings]
+        async with lookup.typed_office_lookup(connection, office_names, address, owned_workspace=True):
+            chunk_events = [entry for entry in recorded_events if entry[0] == "address_scan_chunk"]
+            assert len(chunk_events) == 1
+            assert chunk_events[0][1] == "ok"
+            chunk_metrics = chunk_events[0][2]
+            assert chunk_metrics is not None
+            assert set(chunk_metrics.keys()) == {
+                "partition",
+                "chunk",
+                "chunks",
+                "blocks",
+                "copy_ms",
+                "verify_ms",
+                "committed",
+                "tx_age_s",
+            }
+            assert chunk_metrics["partition"] == 1 and chunk_metrics["chunk"] == 1 and chunk_metrics["committed"] == 0
+
+    recorded_events.clear()
+    async with connection.transaction():
+
+        async def _boom_copy(*_args, **_kwargs):
+            raise RuntimeError("copy_boom")
+
+        monkeypatch.setattr(lookup, "copy_from_query_to_consumer", _boom_copy)
+        with pytest.raises(RuntimeError, match="copy_boom"):
+            await lookup._run_address_scan_chunk(
+                connection,
+                SimpleNamespace(schema_name="pg_temp", table_name="x"),
+                "",
+                (),
+                "a.first_line::text",
+                SimpleNamespace(reset_scan_chunk=lambda: None, feed_address_scan_copy_bytes=lambda _b: None),
+                meta={"partition": 1, "chunk": 1, "chunks": 2},
+                range_pair=(10, None),
+            )
+    err_events = [entry for entry in recorded_events if entry[0] == "address_scan_chunk"]
+    assert len(err_events) == 1 and err_events[0][1] == "error" and err_events[0][2]["blocks"] == -1
