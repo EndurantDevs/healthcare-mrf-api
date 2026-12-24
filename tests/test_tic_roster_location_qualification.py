@@ -150,11 +150,15 @@ def test_deterministic_policy_registry_and_union_semantics():
     hs_pa = lookup_provider_only_location_policy(
         "healthsmart-roster-directory", roster_resource_id("network", "healthsmart-physician-ancillary-only")
     )
-    assert bcbs_il is not None and uhc_nhp is not None and hs_pa is not None
+    hs_accel = lookup_provider_only_location_policy(
+        "healthsmart-roster-directory", roster_resource_id("network", "healthsmart-accel")
+    )
+    assert bcbs_il is not None and uhc_nhp is not None and hs_pa is not None and hs_accel is not None
     assert bcbs_il.service_area_states == frozenset({"IL", "IN", "WI"})
     assert bcbs_il.corroboration_payer_keys == frozenset({"HCSC"})
     assert uhc_nhp.service_area_states == frozenset({"FL"})
     assert hs_pa.service_area_states == frozenset()
+    assert hs_accel.service_area_states == frozenset()
 
     regional_union = combine_provider_only_location_policies([bcbs_il, uhc_nhp])
     assert regional_union.service_area_states == frozenset({"IL", "IN", "WI", "FL"})

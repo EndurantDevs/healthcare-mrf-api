@@ -258,6 +258,15 @@ TIC_ROSTER_RECIPES: tuple[TicRosterSourceRecipe, ...] = (
                     ),
                 ),
             ),
+            TicNetworkRecipe(
+                "healthsmart-accel",
+                "HealthSmart Accel",
+                (
+                    TicRateFileRule(
+                        file_pattern=r"HealthSmart-Preferred-Care-II-LP_HealthSmart-Accel-SmartNET_in-network-rates",
+                    ),
+                ),
+            ),
         ),
     ),
     TicRosterSourceRecipe(

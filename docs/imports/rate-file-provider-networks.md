@@ -20,6 +20,8 @@ The files are public, need no account, and change monthly.
 | `uhc-commercial-roster-directory` | UHC Heritage Plus | `UnitedHealthcare-Plan-of-the-River-Valley--Inc-_Insurer_PS1-77_EL_in-network-rates` |
 | | UHC NHP HMO | `Neighborhood-Health-Partnership--Inc_Insurer_HM1-41_V1_in-network-rates` and `OPH-195_in-network-rates` |
 | `healthsmart-roster-directory` | HealthSmart Preferred | `HealthSmart-Preferred-Care-II-LP_HealthSmart-Preferred-SmartNET_in-network-rates` |
+| | HealthSmart Physician/Ancillary Only | `HealthSmart-Preferred-Care-II-LP_HealthSmart-Physician-Ancillary-Only_in-network-rates` |
+| | HealthSmart Accel | `HealthSmart-Preferred-Care-II-LP_HealthSmart-Accel-SmartNET_in-network-rates` |
 | `multiplan-healtheos-roster-directory` | MultiPlan HealthEOS | `MPI_HEOS_innetworkrates_PRAC` and `MPI_HEOS_innetworkrates_FAC` |
 
 Start from the publisher's current monthly index where one exists, and use the
@@ -45,8 +47,10 @@ month's file name.
   in-network file. UHC NHP HMO combines the Neighborhood Health Partnership
   `HM1-41_V1` medical file and `OPH-195` Optum Physical Health file via
   repeated `--members`.
-- **HealthSmart.** Use the `HealthSmart-Preferred-SmartNET` in-network archive
-  from the current HealthSmart index for HealthSmart Preferred.
+- **HealthSmart.** Use the `HealthSmart-Preferred-SmartNET`,
+  `HealthSmart-Physician-Ancillary-Only`, and `HealthSmart-Accel-SmartNET`
+  in-network archives from the current HealthSmart index for HealthSmart
+  Preferred, HealthSmart Physician/Ancillary Only, and HealthSmart Accel.
 - **MultiPlan HealthEOS.** The published `MultiPlan_HealthEOS` zip archive
   contains separate practitioner (`PRAC`) and facility (`FAC`) JSON members;
   extract each member to gzip, run `process.tic_network_roster` on both, and

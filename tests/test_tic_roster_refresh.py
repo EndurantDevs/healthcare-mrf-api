@@ -107,6 +107,7 @@ def test_declarative_recipes_match_registered_rate_file_adapters(tmp_path):
     assert tuple(net.network_id for net in hs_recipe.networks) == (
         "healthsmart-preferred",
         "healthsmart-physician-ancillary-only",
+        "healthsmart-accel",
     )
     hs_pref = (
         tmp_path
@@ -116,7 +117,14 @@ def test_declarative_recipes_match_registered_rate_file_adapters(tmp_path):
         tmp_path
         / "2026-11-02_HealthSmart-Preferred-Care-II-LP_HealthSmart-Physician-Ancillary-Only_in-network-rates.json.zip"
     )
-    assert set(select_rate_files_for_recipe(hs_recipe, [hs_pref, hs_pa]).values()) == {hs_pref, hs_pa}
+    hs_accel = (
+        tmp_path / "2026-12-02_HealthSmart-Preferred-Care-II-LP_HealthSmart-Accel-SmartNET_in-network-rates.json.zip"
+    )
+    assert set(select_rate_files_for_recipe(hs_recipe, [hs_pref, hs_pa, hs_accel]).values()) == {
+        hs_pref,
+        hs_pa,
+        hs_accel,
+    }
 
 
 @pytest.mark.asyncio
