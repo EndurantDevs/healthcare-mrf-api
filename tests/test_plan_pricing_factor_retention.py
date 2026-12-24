@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
@@ -67,6 +69,7 @@ async def _create_pricing_control_schema(connection: asyncpg.Connection, data_sc
         "run_id text PRIMARY KEY, "
         "importer text NOT NULL, "
         "status text NOT NULL, "
+        "phase_detail text, "
         "finished_at timestamp without time zone, "
         "heartbeat_at timestamp without time zone, "
         "params json NOT NULL DEFAULT '{}'::json, "
@@ -596,7 +599,7 @@ async def test_build_reuse_fences_missing_locked_and_reader_role(monkeypatch):
                 f'LOCK TABLE "{reuse_schema}".plan_pricing_factor_code_pack IN ACCESS EXCLUSIVE MODE'
             )
             async with AsyncSession(bind=engine) as session:
-                with pytest.raises(Exception, match="could not obtain lock"):
+                with pytest.raises(ValueError, match="currently retiring"):
                     await build_factor_generation(session, [], digest_reuse, provider_sig)
                 await session.rollback()
     finally:
@@ -677,6 +680,39 @@ async def _assert_replay_lock_and_retire_guards(
         )
 
 
+async def _assert_replay_reuse_vs_rebuild(
+    admin_conn: asyncpg.Connection,
+    data_schema: str,
+    digest_rep: str,
+    rep_id: str,
+    provider_sig: str,
+    replayed_by_field: dict[str, object],
+) -> None:
+    import json
+
+    from api.plan_pricing_build_admission import require_live_factor_replay
+    from api.plan_pricing_projection_completion import REBUILT_SUCCESS_PHASE, REUSED_SUCCESS_PHASE
+
+    reused_run_id = await _insert_v5_succeeded_run(
+        admin_conn, data_schema, digest_rep, rep_id, finished_at=datetime.now(timezone.utc)
+    )
+    await admin_conn.execute(
+        f'UPDATE "{data_schema}".import_run SET phase_detail = $2, metrics = $3::jsonb WHERE run_id = $1',
+        reused_run_id,
+        REUSED_SUCCESS_PHASE,
+        json.dumps(_full_receipt_metrics(rep_id, digest_rep, provider_sig, build_seconds=2.5)),
+    )
+    with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
+        await require_live_factor_replay(replayed_by_field)
+    await admin_conn.execute(
+        f'UPDATE "{data_schema}".import_run SET phase_detail = $2 WHERE run_id = $1',
+        reused_run_id,
+        REBUILT_SUCCESS_PHASE,
+    )
+    with pytest.raises(ValueError, match="pricing_factor_generation_retired"):
+        await require_live_factor_replay(replayed_by_field)
+
+
 @pytest.mark.asyncio
 async def test_idempotent_replay_refreshes_heartbeat_and_rejects_retired_generation(monkeypatch):
     """Live replay refreshes heartbeat_at; missing receipt, lock contention, retirement, and rebuild fail closed."""
@@ -707,10 +743,16 @@ async def test_idempotent_replay_refreshes_heartbeat_and_rejects_retired_generat
             "metrics": _full_receipt_metrics(rep_id, digest_rep, provider_sig, build_seconds=1.0),
         }
         await _assert_replay_lock_and_retire_guards(admin_conn, data_schema, replayed_by_field, old_finished)
-        # Rebuilding the same projection_id with a new build_seconds receipt still rejects old-key replay.
         await _seed_pricing_generation(admin_conn, data_schema, digest_rep, provider_sig, build_seconds=2.5)
-        with pytest.raises(ValueError, match="pricing_factor_generation_retired"):
+        with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
             await require_live_factor_replay(replayed_by_field)
+        await admin_conn.execute(f'DROP TABLE "{rep_schema}".plan_pricing_prewarm_shape')
+        with pytest.raises(ValueError, match="pricing_factor_storage_missing"):
+            await require_live_factor_replay(replayed_by_field)
+        await admin_conn.execute(f'CREATE TABLE "{rep_schema}".plan_pricing_prewarm_shape (id int PRIMARY KEY)')
+        await _assert_replay_reuse_vs_rebuild(
+            admin_conn, data_schema, digest_rep, rep_id, provider_sig, replayed_by_field
+        )
     finally:
         await engine.dispose()
         await _drop_schemas(admin_conn, created_schemas)
@@ -1019,11 +1061,31 @@ def test_pricing_factor_retention_unit_parser_anomalies():
         "counts": dict.fromkeys(COUNT_FIELDS, 1),
     }
     valid_metrics = _full_receipt_metrics(valid_id, digest, provider_sig, build_seconds=1.0)
-    _require_matching_registered_receipt(valid_metrics, registered_by_field)
-    with pytest.raises(ValueError, match="pricing_factor_generation_retired"):
+    assert _require_matching_registered_receipt(valid_metrics, registered_by_field) == "exact"
+    assert (
+        _require_matching_registered_receipt({**valid_metrics, "build_seconds": 2.5}, registered_by_field)
+        == "duration_diff"
+    )
+    for bad_seconds in (None, True, "bad", -1.0, float("inf")):
+        with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
+            _require_matching_registered_receipt({**valid_metrics, "build_seconds": bad_seconds}, registered_by_field)
+    metrics_without_seconds_by_field = {
+        field_name: field_value for field_name, field_value in valid_metrics.items() if field_name != "build_seconds"
+    }
+    with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
+        _require_matching_registered_receipt(metrics_without_seconds_by_field, registered_by_field)
+    with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
         _require_matching_registered_receipt({**valid_metrics, COUNT_FIELDS[0]: True}, registered_by_field)
-    with pytest.raises(ValueError, match="pricing_factor_generation_retired"):
+    with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
         _require_matching_registered_receipt(valid_metrics, {**registered_by_field, "counts": {}})
+
+
+async def _ready_unit_cutoff(*_args):
+    return None, datetime.now(timezone.utc)
+
+
+async def _unit_drained_status(*_args) -> str:
+    return "drained"
 
 
 @pytest.mark.asyncio
@@ -1035,6 +1097,8 @@ async def test_pricing_factor_retention_unit_default_off_and_error_isolation(mon
     candidate = retention._PricingCandidate(valid_id, digest, provider_sig, valid_schema)
     rollback_events: list[str] = []
 
+    monkeypatch.setattr(retention, "_observe_unreferenced_cutoff", _ready_unit_cutoff)
+    monkeypatch.setattr(retention, "_drain_serving_readers_until_cutoff", _unit_drained_status)
     assert (
         await retention._retire_single_pricing_generation(
             _FakeRetentionConnection(rollback_events), "mrf", candidate, timedelta(hours=48)
@@ -1080,3 +1144,734 @@ async def test_pricing_factor_retention_unit_default_off_and_error_isolation(mon
         _FakeRetentionConnection(rollback_events, fail_with=pg_fail), data_schema="mrf", should_execute=False
     )
     assert lock_err["state"] == "deferred" and lock_err["reason"] == "database_error"
+    with pytest.raises(ValueError, match="max_retirements"):
+        await retention.retire_superseded_pricing_factor_generations(
+            _FakeRetentionConnection(rollback_events), data_schema="mrf", max_retirements=0
+        )
+
+
+def _bind_side_effect_free_run_lookup(
+    admin_conn: asyncpg.Connection, data_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from api import control_imports
+
+    async def _read_run(target_id: str) -> dict[str, Any] | None:
+        entry = await admin_conn.fetchrow(f'SELECT * FROM "{data_schema}".import_run WHERE run_id = $1', target_id)
+        if entry is None:
+            return None
+        return {
+            "run_id": entry["run_id"],
+            "engine": control_imports.ENGINE_NAME,
+            "node_id": "node-test",
+            "importer": entry["importer"],
+            "triggered_by": "release",
+            "status": entry["status"],
+            "idempotency_key": entry["idempotency_key"],
+            "retry_of_run_id": entry["retry_of_run_id"],
+            "params": json.loads(entry["params"]) if isinstance(entry["params"], str) else dict(entry["params"]),
+            "metrics": json.loads(entry["metrics"]) if isinstance(entry["metrics"], str) else dict(entry["metrics"]),
+            "heartbeat_at": entry["heartbeat_at"],
+        }
+
+    async def _forbid_get_run(_target_id: str) -> None:
+        raise AssertionError("validate_existing_pricing_replay must not call reconciling get_import_run")
+
+    monkeypatch.setattr(control_imports, "_read_control_run", _read_run)
+    monkeypatch.setattr(control_imports, "normalize_run", lambda row: row)
+    monkeypatch.setattr(control_imports, "get_import_run", _forbid_get_run)
+
+
+async def _seed_retry_replay_run(
+    admin_conn: asyncpg.Connection,
+    data_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+    """Seed one succeeded V5 retry run and bind side-effect-free control run lookup."""
+    await _create_pricing_control_schema(admin_conn, data_schema)
+    await admin_conn.execute(
+        f'ALTER TABLE "{data_schema}".import_run ADD COLUMN idempotency_key text, ADD COLUMN retry_of_run_id text'
+    )
+    digest_val, provider_sig = uuid4().hex + uuid4().hex, "d" * 64
+    proj_id, proj_schema = await _seed_pricing_generation(admin_conn, data_schema, digest_val, provider_sig)
+    old_finished = datetime.now(timezone.utc) - timedelta(hours=72)
+    run_id = await _insert_v5_succeeded_run(admin_conn, data_schema, digest_val, proj_id, finished_at=old_finished)
+    parent_id, retry_key = "run_" + uuid4().hex, "plan-pricing-projection-retry:" + "b" * 64
+    params_by_field = {"projection_contract": FACTOR_CONTRACT, "binding_manifest_digest": digest_val}
+    metrics_by_field = _full_receipt_metrics(proj_id, digest_val, provider_sig, build_seconds=1.0)
+    await admin_conn.execute(
+        f'UPDATE "{data_schema}".import_run SET idempotency_key = $2, retry_of_run_id = $3, '
+        "params = $4::jsonb, metrics = $5::jsonb WHERE run_id = $1",
+        run_id,
+        retry_key,
+        parent_id,
+        json.dumps(params_by_field),
+        json.dumps(metrics_by_field),
+    )
+    monkeypatch.setenv("HLTHPRT_IMPORT_NODE_ID", "node-test")
+    _bind_side_effect_free_run_lookup(admin_conn, data_schema, monkeypatch)
+    valid_req_by_field = {
+        "idempotency_key": retry_key,
+        "params": params_by_field,
+        "retry_of_run_id": parent_id,
+        "triggered_by": "release",
+    }
+    return run_id, proj_schema, metrics_by_field, valid_req_by_field
+
+
+async def _assert_replay_storage_and_route_errors(
+    admin_conn: asyncpg.Connection,
+    data_schema: str,
+    proj_schema: str,
+    run_id: str,
+    valid_req_by_field: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from sanic.exceptions import BadRequest, NotFound
+
+    from api import control as control_api
+    from api.plan_pricing_build_admission import validate_existing_pricing_replay
+
+    await admin_conn.execute(f'DROP SCHEMA "{proj_schema}" CASCADE')
+    with pytest.raises(ValueError, match="pricing_factor_storage_missing"):
+        await validate_existing_pricing_replay(run_id, valid_req_by_field)
+
+    await admin_conn.execute(f'DELETE FROM "{data_schema}".plan_pricing_factor_generation')
+    with pytest.raises(ValueError, match="pricing_factor_generation_retired"):
+        await validate_existing_pricing_replay(run_id, valid_req_by_field)
+
+    await admin_conn.execute(f'DROP TABLE "{data_schema}".plan_pricing_factor_generation')
+    with pytest.raises(ValueError, match="pricing_factor_registry_missing"):
+        await validate_existing_pricing_replay(run_id, valid_req_by_field)
+
+    monkeypatch.setattr(control_api, "_require_control_auth", lambda _req: None)
+    missing_req = SimpleNamespace(json=valid_req_by_field)
+    with pytest.raises(NotFound):
+        await control_api.control_validate_pricing_replay(missing_req, "run_" + "0" * 32)
+    with pytest.raises(BadRequest, match="pricing_factor_registry_missing"):
+        await control_api.control_validate_pricing_replay(missing_req, run_id)
+
+
+@pytest.mark.asyncio
+async def test_validate_existing_pricing_replay_endpoint_and_integrity_split(monkeypatch):
+    """Existing-only replay endpoint refreshes heartbeats, never creates runs, and separates retirement vs integrity."""
+    import json
+
+    from api.plan_pricing_build_admission import validate_existing_pricing_replay
+    from db.models import ImportRun
+    from process.plan_pricing_control import CANCEL_FIELD
+
+    pg_url = _test_pg_url()
+    admin_conn = await asyncpg.connect(pg_url)
+    data_schema = "pricing_vrep_" + uuid4().hex
+    created_schemas = [data_schema]
+    engine = create_async_engine(
+        _sqlalchemy_async_dsn(pg_url),
+        execution_options={"schema_translate_map": {ImportRun.__table__.schema: data_schema}},
+    )
+    try:
+        run_id, proj_schema, metrics_by_field, valid_req_by_field = await _seed_retry_replay_run(
+            admin_conn, data_schema, monkeypatch
+        )
+        created_schemas.append(proj_schema)
+        _bind_replay_engine(monkeypatch, engine, data_schema)
+        assert await validate_existing_pricing_replay("run_" + "0" * 32, valid_req_by_field) is None
+        assert await admin_conn.fetchval(f'SELECT count(*) FROM "{data_schema}".import_run') == 1
+        with pytest.raises(ValueError, match="belongs to a different request"):
+            await validate_existing_pricing_replay(run_id, {**valid_req_by_field, "retry_of_run_id": None})
+        validated = await validate_existing_pricing_replay(run_id, valid_req_by_field)
+        assert validated is not None and validated["run_id"] == run_id and validated["heartbeat_at"] is not None
+        await admin_conn.execute(
+            f'UPDATE "{data_schema}".import_run SET metrics = $2::jsonb WHERE run_id = $1',
+            run_id,
+            json.dumps({**metrics_by_field, CANCEL_FIELD: run_id}),
+        )
+        with pytest.raises(ValueError, match="pricing_factor_run_canceled"):
+            await validate_existing_pricing_replay(run_id, valid_req_by_field)
+        await admin_conn.execute(
+            f'UPDATE "{data_schema}".import_run SET metrics = $2::jsonb WHERE run_id = $1',
+            run_id,
+            json.dumps(metrics_by_field),
+        )
+        await _assert_replay_storage_and_route_errors(
+            admin_conn, data_schema, proj_schema, run_id, valid_req_by_field, monkeypatch
+        )
+    finally:
+        await engine.dispose()
+        await _drop_schemas(admin_conn, created_schemas)
+        await admin_conn.close()
+
+
+async def _assert_builder_pre_commit_contention_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import asynccontextmanager
+
+    from api import plan_pricing_projection_build as projection_build
+    from api import plan_pricing_projection_completion as projection_completion
+    from api import plan_pricing_projection_factor_build as factor_build
+    from api import plan_pricing_projection_factor_publisher as factor_publisher
+
+    attempt_numbers: list[int] = []
+
+    @asynccontextmanager
+    async def _fake_tx():
+        attempt_numbers.append(len(attempt_numbers) + 1)
+        yield object()
+
+    async def _fake_lock(_session, **_kwargs):
+        if len(attempt_numbers) == 1:
+            raise factor_build.FactorRetentionContentionError("pricing factor generation is currently retiring")
+
+    async def _fake_build(_session, **_kwargs):
+        return {"projection_id": "a" * 64}
+
+    async def _fake_prepare(_ctx, _res):
+        return None
+
+    monkeypatch.setattr(factor_publisher, "publication_transaction", _fake_tx)
+    monkeypatch.setattr(projection_build, "lock_provider_generation", _fake_lock)
+    monkeypatch.setattr(projection_build, "build_in_session", _fake_build)
+    monkeypatch.setattr(projection_completion, "prepare_factor_commit", _fake_prepare)
+    built = await projection_build.build_plan_pricing_projection(
+        binding_manifest_digest="a" * 64,
+        bindings=[],
+        projection_contract=FACTOR_CONTRACT,
+        _control_context={"control_run_id": "run_" + "a" * 32},
+    )
+    assert built == {"projection_id": "a" * 64} and attempt_numbers == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("was_rebuilt", [True, False])
+async def test_control_single_job_start_preserves_pricing_rebuild_vs_reuse_phase(monkeypatch, was_rebuilt):
+    """Normal worker completion (run_shutdown=False) persists published vs reused phase_detail without leaking metrics."""
+    from contextlib import asynccontextmanager
+
+    from api import plan_pricing_projection_build as projection_build
+    from api import plan_pricing_projection_completion as projection_completion
+    from api import plan_pricing_projection_factor_publisher as factor_publisher
+    from process import control_lifecycle as lifecycle
+
+    recorded_marks: list[dict[str, Any]] = []
+    fake_session = type("_Session", (), {"info": {}})()
+    receipt_by_field = {"projection_id": "a" * 64, "state": "ready"}
+
+    @asynccontextmanager
+    async def _fake_tx():
+        yield fake_session
+
+    async def _fake_build(session, **_kwargs):
+        session.info["pricing_factor_rebuilt"] = was_rebuilt
+        return receipt_by_field
+
+    async def _has_marked_run(run_id: str, **kwargs: Any):
+        recorded_marks.append({"run_id": run_id, **kwargs})
+        return True
+
+    async def _noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(factor_publisher, "publication_transaction", _fake_tx)
+    monkeypatch.setattr(projection_build, "lock_provider_generation", _noop)
+    monkeypatch.setattr(projection_build, "build_in_session", _fake_build)
+    monkeypatch.setattr(projection_completion, "prepare_factor_commit", _noop)
+    monkeypatch.setattr(lifecycle, "mark_control_run", _has_marked_run)
+    monkeypatch.setattr(lifecycle, "_flush_terminal_status_events", _noop)
+    monkeypatch.setattr(lifecycle, "bind_status_event_loop", lambda: None)
+
+    outcome = await lifecycle.control_single_job_start(
+        {},
+        {
+            "run_id": "run_" + "b" * 32,
+            "importer": "plan-pricing-projection",
+            "target_module": "api.plan_pricing_projection_build",
+            "target_function": "build_plan_pricing_projection",
+            "call_style": "kwargs",
+            "run_shutdown": False,
+            "task": {
+                "binding_manifest_digest": "a" * 64,
+                "bindings": [],
+                "projection_contract": FACTOR_CONTRACT,
+            },
+        },
+    )
+    assert outcome["status"] == "succeeded"
+    terminal_marks = [entry for entry in recorded_marks if entry.get("status") == "succeeded"]
+    expected_phase = (
+        projection_completion.REBUILT_SUCCESS_PHASE if was_rebuilt else projection_completion.REUSED_SUCCESS_PHASE
+    )
+    assert len(terminal_marks) == 1
+    assert terminal_marks[0]["phase_detail"] == expected_phase and terminal_marks[0]["metrics"] == receipt_by_field
+
+
+@pytest.mark.asyncio
+async def test_pricing_factor_retention_canary_limit_and_builder_fence(monkeypatch):
+    """Verify max_retirements canary bound and builder ROW EXCLUSIVE pre-snapshot contention retry."""
+    from api import plan_pricing_projection_contract as projection_contract
+
+    pg_url = _test_pg_url()
+    admin_conn, locker_conn = await asyncpg.connect(pg_url), await asyncpg.connect(pg_url)
+    data_schema = "pricing_canary_" + uuid4().hex
+    created_schemas = [data_schema]
+    engine = create_async_engine(_sqlalchemy_async_dsn(pg_url))
+    try:
+        await _create_pricing_control_schema(admin_conn, data_schema)
+        old_finished = datetime.now(timezone.utc) - timedelta(hours=72)
+        for idx in range(2):
+            digest_val = uuid4().hex + uuid4().hex
+            proj_id, proj_schema = await _seed_pricing_generation(admin_conn, data_schema, digest_val, str(idx) * 64)
+            created_schemas.append(proj_schema)
+            await _insert_v5_succeeded_run(admin_conn, data_schema, digest_val, proj_id, finished_at=old_finished)
+
+        canary = await retention.retire_superseded_pricing_factor_generations(
+            admin_conn,
+            data_schema=data_schema,
+            stale_after=timedelta(hours=48),
+            should_execute=True,
+            allow_destructive_drop=True,
+            max_retirements=1,
+        )
+        assert canary["state"] == "retired" and len(canary["schemas"]) == 1 and len(canary["remaining"]) == 1
+
+        monkeypatch.setattr(projection_contract, "SCHEMA", data_schema)
+
+        async def _noop_provider_locks(_session):
+            return None
+
+        monkeypatch.setattr(projection_contract, "_lock_provider_relations", _noop_provider_locks)
+        async with locker_conn.transaction():
+            await locker_conn.execute(
+                f'LOCK TABLE "{data_schema}".plan_pricing_factor_generation IN SHARE ROW EXCLUSIVE MODE NOWAIT'
+            )
+            async with AsyncSession(bind=engine) as session:
+                from api.plan_pricing_projection_factor_build import FactorRetentionContentionError
+
+                with pytest.raises(FactorRetentionContentionError, match="pricing factor registry is busy"):
+                    await projection_contract.lock_provider_generation(session, factor_run_id="run_" + "a" * 32)
+                await session.rollback()
+        await _assert_builder_pre_commit_contention_retry(monkeypatch)
+    finally:
+        await engine.dispose()
+        await _drop_schemas(admin_conn, created_schemas)
+        await locker_conn.close()
+        await admin_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_pricing_factor_retention_defers_for_paused_serving_reader():
+    """Retention defers when a REPEATABLE READ reader selected a revision before reference removal."""
+    pg_url = _test_pg_url()
+    admin_conn, reader_conn = await asyncpg.connect(pg_url), await asyncpg.connect(pg_url)
+    data_schema = "pricing_rdr_" + uuid4().hex
+    created_schemas = [data_schema]
+    try:
+        await _create_pricing_control_schema(admin_conn, data_schema)
+        digest_val, provider_sig = uuid4().hex + uuid4().hex, "e" * 64
+        proj_id, proj_schema = await _seed_pricing_generation(admin_conn, data_schema, digest_val, provider_sig)
+        created_schemas.append(proj_schema)
+        old_finished = datetime.now(timezone.utc) - timedelta(hours=72)
+        await _insert_v5_succeeded_run(admin_conn, data_schema, digest_val, proj_id, finished_at=old_finished)
+        await admin_conn.execute(
+            f'INSERT INTO "{data_schema}".plan_release_serving_revision '
+            "(serving_revision_id, is_current, serving_status, binding_set_digest, source_manifest) "
+            "VALUES ($1, true, 'active', $2, $3::jsonb)",
+            "rev_reader_race",
+            digest_val,
+            json.dumps({"pricing_projection": {"contract": FACTOR_CONTRACT, "projection_id": proj_id}}),
+        )
+        async with reader_conn.transaction(isolation="repeatable_read"):
+            selected_id = await reader_conn.fetchval(
+                f"SELECT source_manifest->'pricing_projection'->>'projection_id' "
+                f'FROM "{data_schema}".plan_release_serving_revision WHERE serving_revision_id = $1',
+                "rev_reader_race",
+            )
+            assert selected_id == proj_id
+            # Remove the final persisted serving reference while reader has not yet opened factor tables.
+            await admin_conn.execute(
+                f'DELETE FROM "{data_schema}".plan_release_serving_revision WHERE serving_revision_id = $1',
+                "rev_reader_race",
+            )
+            deferred = await retention.retire_superseded_pricing_factor_generations(
+                admin_conn,
+                data_schema=data_schema,
+                stale_after=timedelta(hours=48),
+                should_execute=True,
+                allow_destructive_drop=True,
+                drain_seconds=0.1,
+            )
+            assert deferred["state"] == "deferred" and deferred["deferred"] == [proj_schema]
+            # Resumed reader opens the factor table cleanly without error or waiting on ACCESS EXCLUSIVE.
+            assert (
+                await reader_conn.fetchval(f'SELECT count(*) FROM "{proj_schema}".plan_pricing_factor_code_pack') == 0
+            )
+
+        retired = await retention.retire_superseded_pricing_factor_generations(
+            admin_conn,
+            data_schema=data_schema,
+            stale_after=timedelta(hours=48),
+            should_execute=True,
+            allow_destructive_drop=True,
+            drain_seconds=0.1,
+        )
+        assert retired["state"] == "retired" and retired["schemas"] == [proj_schema]
+    finally:
+        await _drop_schemas(admin_conn, created_schemas)
+        await reader_conn.close()
+        await admin_conn.close()
+
+
+def test_pricing_factor_roles_supports_dedicated_owner_override(monkeypatch):
+    """Verify HLTHPRT_PRICING_FACTOR_OWNER_ROLE overrides the default snapshot owner safely."""
+    from api import plan_pricing_projection_factor_generation as factor_gen
+
+    monkeypatch.setattr(factor_gen, "model_family_roles", lambda: ("default_owner", ("default_owner", "reader_a")))
+    monkeypatch.delenv(factor_gen.PRICING_FACTOR_OWNER_ROLE_ENV, raising=False)
+    assert factor_gen.pricing_factor_roles() == ("default_owner", ("default_owner", "reader_a"))
+    monkeypatch.setenv(factor_gen.PRICING_FACTOR_OWNER_ROLE_ENV, "dedicated_pricing_owner")
+    assert factor_gen.pricing_factor_roles() == (
+        "dedicated_pricing_owner",
+        ("dedicated_pricing_owner", "default_owner", "reader_a"),
+    )
+    monkeypatch.setenv(factor_gen.PRICING_FACTOR_OWNER_ROLE_ENV, "bad-role;drop")
+    with pytest.raises(ValueError, match="owner role declaration is invalid"):
+        factor_gen.pricing_factor_roles()
+
+
+@pytest.mark.asyncio
+async def test_observe_unreferenced_cutoff_defers_on_contention_errors():
+    """Real _observe_unreferenced_cutoff catches LockNotAvailableError and QueryCanceledError without TypeError."""
+    digest, provider_sig = "a" * 64, "b" * 64
+    valid_id = identifier(digest, provider_sig)
+    candidate = retention._PricingCandidate(valid_id, digest, provider_sig, factor_schema(valid_id))
+    for exc_cls in (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError):
+        rollbacks: list[str] = []
+        outcome, cutoff = await retention._observe_unreferenced_cutoff(
+            _FakeRetentionConnection(rollbacks, fail_with=exc_cls("busy")), "mrf", candidate, timedelta(hours=48)
+        )
+        assert (outcome, cutoff) == ("deferred", None)
+
+
+@pytest.mark.asyncio
+async def test_corrupt_factor_receipts_never_classify_as_retired(monkeypatch):
+    """Corrupt receipts (invalid duration, float count, damaged state, older-run reuse) raise receipt_mismatch."""
+    from db.models import ImportRun
+
+    pg_url = _test_pg_url()
+    admin_conn = await asyncpg.connect(pg_url)
+    data_schema = "pricing_corrupt_" + uuid4().hex
+    created_schemas = [data_schema]
+    engine = create_async_engine(
+        _sqlalchemy_async_dsn(pg_url),
+        execution_options={"schema_translate_map": {ImportRun.__table__.schema: data_schema}},
+    )
+    try:
+        await _create_pricing_control_schema(admin_conn, data_schema)
+        digest_val, provider_sig = uuid4().hex + uuid4().hex, "b" * 64
+        proj_id = identifier(digest_val, provider_sig)
+        _bind_replay_engine(monkeypatch, engine, data_schema)
+        base_metrics = _full_receipt_metrics(proj_id, digest_val, provider_sig, build_seconds=1.0)
+        base_run_by_field = {
+            "run_id": "run_" + "a" * 32,
+            "importer": "plan-pricing-projection",
+            "status": "succeeded",
+            "params": {"projection_contract": FACTOR_CONTRACT, "binding_manifest_digest": digest_val},
+        }
+        # 1. Invalid build_seconds with missing registry row must be receipt_mismatch, never retired.
+        with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
+            await require_live_factor_replay({**base_run_by_field, "metrics": {**base_metrics, "build_seconds": -5.0}})
+        # 2. Damaged state and float count 1.0 fail before retirement classification even when registry row exists.
+        _, proj_schema = await _seed_pricing_generation(admin_conn, data_schema, digest_val, provider_sig)
+        created_schemas.append(proj_schema)
+        for bad_patch in ({"state": "damaged"}, {COUNT_FIELDS[0]: 1.0}):
+            with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
+                await require_live_factor_replay({**base_run_by_field, "metrics": {**base_metrics, **bad_patch}})
+        # 3. Older succeeded run matching registry duration must NOT convert a later run's mismatch to retired.
+        older_time = datetime.now(timezone.utc) - timedelta(hours=10)
+        later_time = datetime.now(timezone.utc) - timedelta(hours=2)
+        older_id = await _insert_v5_succeeded_run(admin_conn, data_schema, digest_val, proj_id, finished_at=older_time)
+        later_id = await _insert_v5_succeeded_run(admin_conn, data_schema, digest_val, proj_id, finished_at=later_time)
+        await admin_conn.execute(
+            f'UPDATE "{data_schema}".import_run SET metrics = $2::jsonb WHERE run_id = $1',
+            older_id,
+            json.dumps(base_metrics),
+        )
+        with pytest.raises(ValueError, match="pricing_factor_receipt_mismatch"):
+            await require_live_factor_replay(
+                {**base_run_by_field, "run_id": later_id, "metrics": {**base_metrics, "build_seconds": 9.5}}
+            )
+    finally:
+        await engine.dispose()
+        await _drop_schemas(admin_conn, created_schemas)
+        await admin_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_pricing_factor_retention_pre_lock_mvcc_reader_and_shared_drain_budget():
+    """Pre-lock REPEATABLE READ snapshots defer retention, and shared drain timeout stops waiting across candidates."""
+    import asyncio
+    import time
+
+    pg_url = _test_pg_url()
+    admin_conn, reader_conn = await asyncpg.connect(pg_url), await asyncpg.connect(pg_url)
+    data_schema = "pricing_mvcc_" + uuid4().hex
+    created_schemas = [data_schema]
+    try:
+        await _create_pricing_control_schema(admin_conn, data_schema)
+        old_finished = datetime.now(timezone.utc) - timedelta(hours=72)
+        seeded_schemas: list[str] = []
+        for idx in range(3):
+            digest_val = uuid4().hex + uuid4().hex
+            proj_id, proj_schema = await _seed_pricing_generation(admin_conn, data_schema, digest_val, str(idx) * 64)
+            created_schemas.append(proj_schema)
+            seeded_schemas.append(proj_schema)
+            await _insert_v5_succeeded_run(admin_conn, data_schema, digest_val, proj_id, finished_at=old_finished)
+
+        # Open a REPEATABLE READ transaction that establishes its snapshot WITHOUT locking serving revisions yet.
+        async with reader_conn.transaction(isolation="repeatable_read"):
+            await reader_conn.fetchval("SELECT txid_current_snapshot()")
+            started = time.monotonic()
+            deferred = await retention.retire_superseded_pricing_factor_generations(
+                admin_conn,
+                data_schema=data_schema,
+                stale_after=timedelta(hours=48),
+                should_execute=True,
+                allow_destructive_drop=True,
+                drain_seconds=0.15,
+            )
+            elapsed = time.monotonic() - started
+            assert deferred["state"] == "deferred" and sorted(deferred["deferred"]) == sorted(seeded_schemas)
+            # Shared budget: 3 candidates must not multiply drain_seconds by 3.
+            assert elapsed < 0.40
+    finally:
+        await _drop_schemas(admin_conn, created_schemas)
+        await reader_conn.close()
+        await admin_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_pricing_factor_retention_yields_when_builder_starts_during_drain():
+    """Active builder starting during drain causes retention to abort and release its fence promptly."""
+    import asyncio
+    import time
+
+    pg_url = _test_pg_url()
+    admin_conn, reader_conn, builder_conn = (
+        await asyncpg.connect(pg_url),
+        await asyncpg.connect(pg_url),
+        await asyncpg.connect(pg_url),
+    )
+    data_schema = "pricing_yield_" + uuid4().hex
+    created_schemas = [data_schema]
+    try:
+        await _create_pricing_control_schema(admin_conn, data_schema)
+        old_finished = datetime.now(timezone.utc) - timedelta(hours=72)
+        digest_val = uuid4().hex + uuid4().hex
+        proj_id, proj_schema = await _seed_pricing_generation(admin_conn, data_schema, digest_val, "1" * 64)
+        created_schemas.append(proj_schema)
+        await _insert_v5_succeeded_run(admin_conn, data_schema, digest_val, proj_id, finished_at=old_finished)
+        async with reader_conn.transaction(isolation="repeatable_read"):
+            await reader_conn.fetchval("SELECT txid_current_snapshot()")
+            started = time.monotonic()
+            retire_task = asyncio.create_task(
+                retention.retire_superseded_pricing_factor_generations(
+                    admin_conn,
+                    data_schema=data_schema,
+                    stale_after=timedelta(hours=48),
+                    should_execute=True,
+                    allow_destructive_drop=True,
+                    drain_seconds=5.0,
+                )
+            )
+            await asyncio.sleep(0.10)
+            await builder_conn.execute(f"SET application_name = '{retention.PRICING_BUILDER_APP_PREFIX}run_active'")
+            yielded = await retire_task
+            assert yielded["state"] == "deferred" and (time.monotonic() - started) < 1.0
+            assert (
+                await builder_conn.fetchval(
+                    "SELECT pg_catalog.pg_try_advisory_lock_shared(pg_catalog.hashtextextended($1, 0))",
+                    pricing_generation_lock_key(proj_id),
+                )
+                is True
+            )
+    finally:
+        await builder_conn.close()
+        await _drop_schemas(admin_conn, created_schemas)
+        await reader_conn.close()
+        await admin_conn.close()
+
+
+def _sample_serving_selection(proj_id: str, digest_val: str):
+    """Build a minimal PlanReleaseServingSelection pointing at a V5 factor generation."""
+    from api.plan_release_serving import PlanReleaseServingSelection
+
+    return PlanReleaseServingSelection(
+        plan_release_id="rel_pin_test",
+        healthporta_plan_id="plan_pin_test",
+        plan_version_id="ver_pin_test",
+        release_month="2026-12",
+        release_status="published",
+        serving_revision_id="rev_pin_test",
+        binding_set_digest=digest_val,
+        bindings=(),
+        pricing_projection_id=proj_id,
+        pricing_projection_contract=FACTOR_CONTRACT,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pin_factor_serving_selection_repeatable_read_and_degradation():
+    """_pin_factor_serving_selection holds ACCESS SHARE under REPEATABLE READ READ ONLY and degrades on 55P03/3F000."""
+    from sqlalchemy import text as sa_text
+
+    from api.plan_release_serving import _pin_factor_serving_selection
+
+    pg_url = _test_pg_url()
+    admin_conn, locker_conn = await asyncpg.connect(pg_url), await asyncpg.connect(pg_url)
+    data_schema = "pricing_pin_" + uuid4().hex
+    created_schemas = [data_schema]
+    engine = create_async_engine(_sqlalchemy_async_dsn(pg_url))
+    try:
+        await _create_pricing_control_schema(admin_conn, data_schema)
+        digest_val, provider_sig = uuid4().hex + uuid4().hex, "d" * 64
+        proj_id, proj_schema = await _seed_pricing_generation(admin_conn, data_schema, digest_val, provider_sig)
+        created_schemas.append(proj_schema)
+        base_selection = _sample_serving_selection(proj_id, digest_val)
+        async with AsyncSession(bind=engine) as session:
+            await session.execute(sa_text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            assert (await _pin_factor_serving_selection(session, base_selection)).pricing_projection_id == proj_id
+            async with locker_conn.transaction():
+                with pytest.raises(asyncpg.LockNotAvailableError):
+                    await locker_conn.execute(
+                        f'LOCK TABLE "{proj_schema}".plan_pricing_factor_code_pack IN ACCESS EXCLUSIVE MODE NOWAIT'
+                    )
+            await session.rollback()
+        async with locker_conn.transaction():
+            await locker_conn.execute(
+                f'LOCK TABLE "{proj_schema}".plan_pricing_factor_code_pack IN ACCESS EXCLUSIVE MODE NOWAIT'
+            )
+            async with AsyncSession(bind=engine) as session:
+                await session.execute(sa_text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+                degraded = await _pin_factor_serving_selection(session, base_selection)
+                assert degraded.pricing_projection_id is None and degraded.pricing_projection_contract is None
+                await session.rollback()
+        async with AsyncSession(bind=engine) as session:
+            await session.execute(sa_text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            assert (
+                await _pin_factor_serving_selection(session, _sample_serving_selection("9" * 64, digest_val))
+            ).pricing_projection_id is None
+            assert await session.scalar(sa_text("SELECT 1")) == 1
+            await session.rollback()
+    finally:
+        await engine.dispose()
+        await _drop_schemas(admin_conn, created_schemas)
+        await locker_conn.close()
+        await admin_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_dedicated_pricing_factor_owner_freeze_and_retention_drop():
+    """Non-superuser publisher freezes pricing_v5_* to dedicated owner and retention member drops it."""
+    from process.provider_directory_generic_source_provision import freeze_fhir_source_snapshot
+
+    pg_url = _test_pg_url()
+    admin_conn, pub_conn, ret_conn = (
+        await asyncpg.connect(pg_url),
+        await asyncpg.connect(pg_url),
+        await asyncpg.connect(pg_url),
+    )
+    suffix = uuid4().hex[:10]
+    owner_role, pub_role, ret_role = f"pf_own_{suffix}", f"pf_pub_{suffix}", f"pf_ret_{suffix}"
+    db_name = await admin_conn.fetchval("SELECT current_database()")
+    schema_name = "pricing_v5_" + "a" * 38 + suffix
+    try:
+        await admin_conn.execute(f'CREATE ROLE "{owner_role}" NOLOGIN')
+        await admin_conn.execute(f'CREATE ROLE "{pub_role}" LOGIN')
+        await admin_conn.execute(f'CREATE ROLE "{ret_role}" LOGIN')
+        await admin_conn.execute(f'GRANT CREATE ON DATABASE "{db_name}" TO "{pub_role}", "{owner_role}"')
+        await admin_conn.execute(f'GRANT "{owner_role}" TO "{pub_role}" WITH INHERIT TRUE, SET TRUE, ADMIN FALSE')
+        await admin_conn.execute(f'GRANT "{owner_role}" TO "{ret_role}" WITH INHERIT TRUE, SET FALSE, ADMIN FALSE')
+        await pub_conn.execute(f'SET ROLE "{pub_role}"')
+        async with pub_conn.transaction():
+            await pub_conn.execute(f'CREATE SCHEMA "{schema_name}"')
+            await pub_conn.execute(f'CREATE TABLE "{schema_name}".plan_pricing_factor_code_pack (id int)')
+            await freeze_fhir_source_snapshot(
+                pub_conn,
+                schema_name,
+                namespace_owner=owner_role,
+                reader_roles=(owner_role,),
+                application_roles=(),
+                freeze_schema=True,
+            )
+            assert (
+                await pub_conn.fetchval(
+                    "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = $1", schema_name
+                )
+                == owner_role
+            )
+        await ret_conn.execute(f'SET ROLE "{ret_role}"')
+        async with ret_conn.transaction():
+            await ret_conn.execute(f'GRANT USAGE ON SCHEMA "{schema_name}" TO CURRENT_USER')
+            await ret_conn.execute(
+                f'GRANT MAINTAIN ON TABLE "{schema_name}".plan_pricing_factor_code_pack TO CURRENT_USER'
+            )
+            await ret_conn.execute(f'DROP TABLE "{schema_name}".plan_pricing_factor_code_pack RESTRICT')
+            await ret_conn.execute(f'DROP SCHEMA "{schema_name}" RESTRICT')
+        assert await admin_conn.fetchval("SELECT to_regnamespace($1) IS NULL", schema_name) is True
+    finally:
+        await ret_conn.close()
+        await pub_conn.close()
+        await admin_conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await admin_conn.execute(f'REVOKE ALL ON DATABASE "{db_name}" FROM "{owner_role}", "{pub_role}", "{ret_role}"')
+        await admin_conn.execute(f'DROP ROLE IF EXISTS "{ret_role}"')
+        await admin_conn.execute(f'DROP ROLE IF EXISTS "{pub_role}"')
+        await admin_conn.execute(f'DROP ROLE IF EXISTS "{owner_role}"')
+        await admin_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_drain_loop_bounds_import_run_lock_contention(monkeypatch):
+    """Drain-loop builder checks apply bounded lock_timeout so import_run locks defer promptly."""
+    pg_url = _test_pg_url()
+    connection, locker = await asyncpg.connect(pg_url), await asyncpg.connect(pg_url)
+    data_schema = "pricing_drain_lock_" + uuid4().hex
+    created_schemas = [data_schema]
+    try:
+        await _create_pricing_control_schema(connection, data_schema)
+        old_finished = datetime.now(timezone.utc) - timedelta(hours=72)
+        digest_val = uuid4().hex + uuid4().hex
+        proj_id, proj_schema = await _seed_pricing_generation(connection, data_schema, digest_val, "e" * 64)
+        created_schemas.append(proj_schema)
+        await _insert_v5_succeeded_run(connection, data_schema, digest_val, proj_id, finished_at=old_finished)
+
+        original_observe = retention._observe_unreferenced_cutoff
+        started_txns: list[Any] = []
+
+        async def _observe_then_lock_import_run(conn, schema_name, candidate, effective_stale):
+            outcome, cutoff = await original_observe(conn, schema_name, candidate, effective_stale)
+            lock_txn = locker.transaction()
+            await lock_txn.start()
+            started_txns.append(lock_txn)
+            await locker.execute(f'LOCK TABLE "{data_schema}".import_run IN ACCESS EXCLUSIVE MODE')
+            return outcome, cutoff
+
+        monkeypatch.setattr(retention, "_observe_unreferenced_cutoff", _observe_then_lock_import_run)
+        started = time.monotonic()
+        report = await retention.retire_superseded_pricing_factor_generations(
+            connection,
+            data_schema=data_schema,
+            stale_after=timedelta(hours=48),
+            drain_seconds=30.0,
+            should_execute=True,
+            allow_destructive_drop=True,
+        )
+        elapsed = time.monotonic() - started
+        for lock_txn in started_txns:
+            await lock_txn.rollback()
+        assert report["state"] == "deferred"
+        assert report["schemas"] == []
+        assert report["deferred"] == [proj_schema]
+        assert elapsed < 5.0
+    finally:
+        await _drop_schemas(connection, created_schemas)
+        await locker.close()
+        await connection.close()

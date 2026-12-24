@@ -396,6 +396,19 @@ async def _build_new_candidate(
     )
 
 
+async def _acquire_builder_locks(session: Any, factor_run_id: str | None) -> None:
+    await lock_provider_generation(session, factor_run_id=factor_run_id)
+
+
+def _record_factor_rebuild_flag(session: Any, control_context: dict[str, Any] | None) -> None:
+    session_info = getattr(session, "info", None)
+    if not (isinstance(session_info, dict) and "pricing_factor_rebuilt" in session_info):
+        return
+    job_context = control_context.get("context") if isinstance(control_context, dict) else None
+    if isinstance(job_context, dict):
+        job_context["_pricing_factor_rebuilt"] = bool(session_info["pricing_factor_rebuilt"])
+
+
 async def build_plan_pricing_projection(
     *,
     binding_manifest_digest: str,
@@ -404,23 +417,35 @@ async def build_plan_pricing_projection(
     _control_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build or reuse one complete invisible candidate atomically."""
+    import asyncio
 
     from api.plan_pricing_projection_completion import prepare_factor_commit
     from api.plan_pricing_projection_contract import FACTOR_CONTRACT
+    from api.plan_pricing_projection_factor_build import FactorRetentionContentionError
     from api.plan_pricing_projection_factor_publisher import publication_transaction
 
-    transaction = publication_transaction() if projection_contract == FACTOR_CONTRACT else db.transaction()
-    async with transaction as session:
-        factor_run_id = (
-            ((_control_context or {}).get("control_run_id") or "") if projection_contract == FACTOR_CONTRACT else None
-        )
-        await lock_provider_generation(session, factor_run_id=factor_run_id)
-        result = await build_in_session(
-            session,
-            binding_manifest_digest=binding_manifest_digest,
-            bindings=bindings,
-            projection_contract=projection_contract,
-        )
-        if projection_contract == FACTOR_CONTRACT:
-            await prepare_factor_commit(_control_context, result)
-        return result
+    is_factor = projection_contract == FACTOR_CONTRACT
+    retry_delays = (0.25, 0.5, 1.0, 1.5) if is_factor else ()
+    for attempt_index in range(len(retry_delays) + 1):
+        transaction = publication_transaction() if is_factor else db.transaction()
+        has_started_commit = False
+        try:
+            async with transaction as session:
+                factor_run_id = ((_control_context or {}).get("control_run_id") or "") if is_factor else None
+                await _acquire_builder_locks(session, factor_run_id)
+                built_receipt = await build_in_session(
+                    session,
+                    binding_manifest_digest=binding_manifest_digest,
+                    bindings=bindings,
+                    projection_contract=projection_contract,
+                )
+                if is_factor:
+                    _record_factor_rebuild_flag(session, _control_context)
+                    has_started_commit = True
+                    await prepare_factor_commit(_control_context, built_receipt)
+                return built_receipt
+        except FactorRetentionContentionError:
+            if not is_factor or has_started_commit or attempt_index >= len(retry_delays):
+                raise
+            await asyncio.sleep(retry_delays[attempt_index])
+    raise RuntimeError("unreachable")

@@ -47,7 +47,10 @@ from api.mrf_discovery_catalog import (
     list_discovery_sources_page,
     page_limit,
 )
-from api.plan_pricing_build_admission import deliver_pending_factor_run
+from api.plan_pricing_build_admission import (
+    deliver_pending_factor_run,
+    validate_existing_pricing_replay,
+)
 from api.provider_directory_control_catalog import (
     _OptionalCatalogProjectionError,
     provider_directory_control_catalog,
@@ -448,6 +451,21 @@ async def control_retry_import(request, run_id: str):
         raise NotFound("import run not found")
     run, created = result
     return response.json(run, status=201 if created else 409, default=str)
+
+
+@blueprint.post("/imports/<run_id>/validate-pricing-replay")
+async def control_validate_pricing_replay(request, run_id: str):
+    """Validate an already-succeeded factorized pricing run and refresh its heartbeat without creating work."""
+
+    _require_control_auth(request)
+    payload_by_field = request.json if isinstance(request.json, dict) else {}
+    try:
+        validated_run = await validate_existing_pricing_replay(run_id, payload_by_field)
+    except ValueError as exc:
+        raise BadRequest(str(exc)) from exc
+    if validated_run is None:
+        raise NotFound("import run not found")
+    return response.json(validated_run, status=200, default=str)
 
 
 @blueprint.post("/imports/<run_id>/finalize")

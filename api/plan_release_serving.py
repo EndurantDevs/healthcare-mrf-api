@@ -361,6 +361,52 @@ async def _legacy_plan_release_rows(session, plan_release_id, include_projection
     )
 
 
+async def _pin_factor_serving_selection(
+    session: Any,
+    selection: PlanReleaseServingSelection,
+) -> PlanReleaseServingSelection:
+    """Acquire an early ACCESS SHARE NOWAIT storage pin inside a savepoint for V5 factor reads."""
+    import logging
+
+    from sqlalchemy.exc import DBAPIError
+
+    from api.plan_pricing_projection_contract import FACTOR_CONTRACT
+    from api.plan_pricing_projection_factor_storage import factor_schema
+
+    if selection.pricing_projection_contract != FACTOR_CONTRACT or not selection.pricing_projection_id:
+        return selection
+    begin_nested = getattr(session, "begin_nested", None)
+    if not callable(begin_nested):
+        return selection
+    try:
+        reused_schema = factor_schema(selection.pricing_projection_id)
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Degraded V5 pricing projection due to invalid projection identifier",
+            extra={"plan_release_id": selection.plan_release_id},
+        )
+        return replace(selection, pricing_projection_id=None, pricing_projection_contract=None)
+    try:
+        async with begin_nested():
+            await session.execute(
+                text(f'LOCK TABLE "{reused_schema}".plan_pricing_factor_code_pack IN ACCESS SHARE MODE NOWAIT')
+            )
+    except DBAPIError as error:
+        sqlstate = getattr(error.orig, "sqlstate", None)
+        if sqlstate in {"55P03", "42P01", "3F000"}:
+            logging.getLogger(__name__).warning(
+                "Degraded V5 pricing projection after storage pin failure (%s)",
+                sqlstate,
+                extra={
+                    "plan_release_id": selection.plan_release_id,
+                    "pricing_projection_id": selection.pricing_projection_id,
+                },
+            )
+            return replace(selection, pricing_projection_id=None, pricing_projection_contract=None)
+        raise
+    return selection
+
+
 async def resolve_plan_release_serving(
     session: Any,
     plan_release_id: Any,
@@ -399,6 +445,7 @@ async def resolve_plan_release_serving(
     )
     if selection is None:
         return None
+    selection = await _pin_factor_serving_selection(session, selection)
     from api.network_address_scope import current_network_address_scope
 
     if projection_only or current_network_address_scope() is not None:

@@ -11,6 +11,7 @@ from tempfile import TemporaryFile
 
 import numpy as np
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from api.plan_pricing_projection_contract import table
 from api.plan_pricing_projection_factor_generation import (
@@ -296,6 +297,10 @@ async def materialize_factor_generation(
     return state.content_digest.hexdigest(), counts
 
 
+class FactorRetentionContentionError(ValueError):
+    """Raised before commit when pricing retention holds an overlapping coordination lock."""
+
+
 async def build_factor_generation(session, bindings, binding_digest, provider_sig, *, candidate_inputs=None):
     """Build the named candidate or return its existing exact receipt."""
     from api.plan_pricing_projection_build import _binding_sources, _load_binding_projections
@@ -310,7 +315,7 @@ async def build_factor_generation(session, bindings, binding_digest, provider_si
         {"lock_key": pricing_generation_lock_key(candidate_id)},
     )
     if is_locked is not True:
-        raise ValueError("pricing factor generation is currently retiring")
+        raise FactorRetentionContentionError("pricing factor generation is currently retiring")
     previous = (
         (
             await session.execute(
@@ -329,14 +334,26 @@ async def build_factor_generation(session, bindings, binding_digest, provider_si
         ):
             raise ValueError("pricing factor generation identity differs")
         reused_schema = factor_schema(candidate_id)
-        await session.execute(
-            text(f'LOCK TABLE "{reused_schema}".plan_pricing_factor_code_pack IN ACCESS SHARE MODE NOWAIT')
-        )
+        try:
+            await session.execute(
+                text(f'LOCK TABLE "{reused_schema}".plan_pricing_factor_code_pack IN ACCESS SHARE MODE NOWAIT')
+            )
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) == "55P03":
+                raise FactorRetentionContentionError("pricing factor generation is currently retiring") from None
+            raise
+        session_info = getattr(session, "info", None)
+        if isinstance(session_info, dict):
+            session_info["pricing_factor_rebuilt"] = False
         return registered_receipt(previous)
     projections = await _load_binding_projections(session, binding_sources, candidate_inputs=candidate_inputs)
     digest, counts = await materialize_factor_generation(
         session, session, candidate_id, projections, limits, candidate_inputs=candidate_inputs
     )
-    return await publish(
+    published_receipt = await publish(
         session, candidate_id, binding_digest, bindings, provider_sig, digest, counts, time.monotonic() - started
     )
+    session_info = getattr(session, "info", None)
+    if isinstance(session_info, dict):
+        session_info["pricing_factor_rebuilt"] = True
+    return published_receipt

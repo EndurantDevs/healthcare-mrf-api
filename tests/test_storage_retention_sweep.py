@@ -537,6 +537,8 @@ def test_sweep_cli_validates_arguments_and_prints_json(monkeypatch, capsys):
         sweep.sweep_cli_entrypoint(["--drain-seconds", "-1"])
     with pytest.raises(SystemExit):
         sweep.sweep_cli_entrypoint(["--drain-seconds", "3601"])
+    with pytest.raises(SystemExit):
+        sweep.sweep_cli_entrypoint(["--pricing-limit", "0"])
 
     fake_connection = object()
 
@@ -834,7 +836,11 @@ async def test_sweep_defers_reference_scan_during_active_publication(monkeypatch
 
     collect_mock.assert_not_awaited()
     pricing_mock.assert_awaited_once_with(
-        connection, data_schema="mrf", stale_after=timedelta(hours=48), should_execute=True
+        connection,
+        data_schema="mrf",
+        stale_after=timedelta(hours=48),
+        should_execute=True,
+        drain_seconds=sweep.DEFAULT_DRAIN_SECONDS,
     )
     geo_mock.assert_awaited_once_with(connection, schema="mrf", should_execute=True)
     assert report["steps"]["pricing_factor_generations"]["schemas"] == ["pricing_v5_" + "a" * 48]
