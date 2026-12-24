@@ -13,7 +13,7 @@ from uuid import UUID
 from sanic.exceptions import InvalidUsage
 from sqlalchemy import BigInteger, bindparam, column, select, table, text
 
-from api.custom_import_provider_sql import ProviderImportQuery
+from api.custom_import_provider_sql import ProviderImportQuery, merge_native_params
 from api.provider_geo_office import (
     OfficeEligibleCteSpec,
     nearby_cursor_key_column,
@@ -54,7 +54,9 @@ EXACT_GEO_PRECISION_CLAUSE = (
     f"(SELECT zcta.zcta5ce FROM {Zip_zcta5.__table__.fullname} AS zcta))"
 )
 _IMPORT_RELATION = "custom_import_provider_relation"
+_ORDER_IMPORT_RELATION = "custom_import_order_relation"
 _NATIVE_GEO_RELATION = "native_eligible_geo"
+_PRIMARY_SELECTED_GEO = "primary_selected_geo"
 _PAGE_LIMIT_PARAMETER = "__custom_import_geo_page_limit"
 _CURSOR_NPI_PARAMETER = "__custom_import_geo_cursor_npi"
 _CURSOR_ADDRESS_KEY_PARAMETER = "__custom_import_geo_cursor_address_key"
@@ -250,7 +252,7 @@ def build_imported_geo_statements(
     if (
         not import_context.require_match
         and not getattr(import_context, "exclude_match", False)
-        and not import_context.prepared.normalized_order_terms
+        and not import_context.effective_order_terms
     ):
         raise ValueError("custom-import geo ordering is required")
 
@@ -304,6 +306,8 @@ def _imported_geo_page_parameters(
         _add_parameter(parameters_by_name, _CURSOR_NPI_PARAMETER, normalized_anchor[0])
         _add_parameter(parameters_by_name, _CURSOR_ADDRESS_KEY_PARAMETER, normalized_anchor[1])
     parameters_by_name = _provider_list_parameters(parameters_by_name, import_context)
+    if import_context.secondary_compiled is not None:
+        parameters_by_name = merge_native_params(parameters_by_name, import_context.secondary_compiled)
     return MappingProxyType(parameters_by_name), normalized_anchor
 
 
@@ -330,6 +334,38 @@ def _deferred_import_provider_filter(nearby: NearbySqlQuery) -> tuple[NearbySqlQ
     return replace(nearby, extra_clause=a_extra, ilike_clause=""), provider_sql
 
 
+def _import_and_selected_geo_ctes(
+    import_context: ProviderImportQuery,
+    *,
+    materialize_relation: bool,
+    deferred_provider_sql: str,
+) -> str:
+    """Build custom-import relation CTE(s) and the final selected_geo CTE."""
+    materialization = " MATERIALIZED" if materialize_relation else ""
+    relation_cte = f"{_IMPORT_RELATION} AS{materialization} ({import_context.compiled.sql})"
+    if not import_context.has_secondary_order:
+        selected_cte = _selected_geo_cte(
+            import_context,
+            materialize_relation=materialize_relation,
+            deferred_provider_sql=deferred_provider_sql,
+        )
+        return f"{relation_cte},\n{selected_cte}"
+    primary_selected_cte = _selected_geo_cte(
+        import_context,
+        materialize_relation=materialize_relation,
+        deferred_provider_sql=deferred_provider_sql,
+        cte_name=_PRIMARY_SELECTED_GEO,
+        sort_alias_prefix="_primary_sort_",
+    )
+    order_materialization = " MATERIALIZED" if import_context.has_native_scope else ""
+    order_relation_cte = f"{_ORDER_IMPORT_RELATION} AS{order_materialization} ({import_context.secondary_compiled.sql})"
+    selected_cte = _composed_order_selected_geo_cte(
+        import_context,
+        materialize_order=import_context.has_native_scope,
+    )
+    return f"{relation_cte},\n{primary_selected_cte},\n{order_relation_cte},\n{selected_cte}"
+
+
 def _common_ctes(
     *,
     import_context: ProviderImportQuery,
@@ -338,6 +374,7 @@ def _common_ctes(
     extra_filters: Sequence[str],
     legacy_page_clauses: tuple[str, str] | None,
 ) -> str:
+    """Build native eligible geo, imported relation(s), and selected_geo CTEs."""
     nearby = nearby.with_legacy_plan_membership(legacy_page_clauses)
     if nearby.search_provider_facts and plan_member_sql is not None:
         scoped_clause, _ = nearby_extra_clauses(extra_filters, plan_member_sql, 0)
@@ -377,15 +414,12 @@ def _common_ctes(
         or getattr(import_context, "exclude_match", False)
         or import_context.has_native_scope
     )
-    # Keep optional unscoped SQL inlineable, so the join can narrow the import.
-    materialization = " MATERIALIZED" if materialize_relation else ""
-    relation_cte = f"{_IMPORT_RELATION} AS{materialization} ({import_context.compiled.sql})"
-    selected_cte = _selected_geo_cte(
+    import_ctes = _import_and_selected_geo_ctes(
         import_context,
         materialize_relation=materialize_relation,
         deferred_provider_sql=deferred_provider_sql,
     )
-    return f"{native_cte},\n{relation_cte},\n{selected_cte}"
+    return f"{native_cte},\n{import_ctes}"
 
 
 def native_geo_entity_scope():
@@ -393,6 +427,13 @@ def native_geo_entity_scope():
 
     native_geo = table(_NATIVE_GEO_RELATION, column("npi_code", BigInteger))
     return select(native_geo.c.npi_code).distinct()
+
+
+def primary_selected_geo_entity_scope():
+    """Scope secondary order-only geo reads to NPIs surviving native and primary filters."""
+
+    primary_geo = table(_PRIMARY_SELECTED_GEO, column("npi_code", BigInteger))
+    return select(primary_geo.c.npi_code).distinct()
 
 
 BOUNDED_CONTINUATION_RADIUS_SHARE = 0.2
@@ -807,13 +848,18 @@ def _address_row_key_columns(address_table_sql: str) -> tuple[str, ...]:
     return ("checksum", "type")
 
 
-def _unranked_selected_geo_cte(import_context: ProviderImportQuery, deferred_provider_sql: str) -> str:
-    """Build the selected_geo CTE when no imported order terms apply."""
+def _unranked_selected_geo_cte(
+    import_context: ProviderImportQuery,
+    deferred_provider_sql: str,
+    *,
+    cte_name: str = "selected_geo",
+) -> str:
+    """Build the selected_geo CTE when no primary imported order terms apply."""
 
     provider_guard = deferred_provider_sql.format(alias=_NATIVE_GEO_RELATION) if deferred_provider_sql else ""
     if getattr(import_context, "exclude_match", False):
         return (
-            "selected_geo AS MATERIALIZED (\n"
+            f"{cte_name} AS MATERIALIZED (\n"
             f"    SELECT * FROM {_NATIVE_GEO_RELATION}\n"
             "     WHERE NOT EXISTS (\n"
             f"         SELECT 1 FROM {_IMPORT_RELATION} AS imported\n"
@@ -822,7 +868,7 @@ def _unranked_selected_geo_cte(import_context: ProviderImportQuery, deferred_pro
             ")"
         )
     return (
-        "selected_geo AS MATERIALIZED (\n"
+        f"{cte_name} AS MATERIALIZED (\n"
         f"    SELECT * FROM {_NATIVE_GEO_RELATION}\n"
         f"     WHERE ({_NATIVE_GEO_RELATION}.npi_code::text IN ("
         f"SELECT entity_value FROM {_IMPORT_RELATION})) IS TRUE{provider_guard}\n"
@@ -830,13 +876,26 @@ def _unranked_selected_geo_cte(import_context: ProviderImportQuery, deferred_pro
     )
 
 
+def _primary_import_columns(import_context: ProviderImportQuery, sort_alias_prefix: str) -> tuple[str, ...]:
+    """Return primary entity and sort column expressions for selected_geo projection."""
+    sort_projections = tuple(
+        f"imported.sort_{ordinal}"
+        if sort_alias_prefix == "sort_"
+        else f"imported.sort_{ordinal} AS {sort_alias_prefix}{ordinal}"
+        for ordinal, _term in enumerate(import_context.prepared.normalized_order_terms)
+    )
+    return ("imported.entity_value AS _custom_import_entity_value", *sort_projections)
+
+
 def _selected_geo_cte(
     import_context: ProviderImportQuery,
     *,
     materialize_relation: bool | None = None,
     deferred_provider_sql: str = "",
+    cte_name: str = "selected_geo",
+    sort_alias_prefix: str = "sort_",
 ) -> str:
-    """Build the selected_geo CTE combining native spatial rows with the imported relation."""
+    """Build the selected_geo CTE combining native spatial rows with the primary imported relation."""
 
     if materialize_relation is None:
         materialize_relation = (
@@ -846,12 +905,9 @@ def _selected_geo_cte(
         )
     if not import_context.prepared.normalized_order_terms:
         # Keep membership as a hashable subplan when spatial cardinality is underestimated.
-        return _unranked_selected_geo_cte(import_context, deferred_provider_sql)
+        return _unranked_selected_geo_cte(import_context, deferred_provider_sql, cte_name=cte_name)
 
-    import_columns = (
-        "imported.entity_value AS _custom_import_entity_value",
-        *(f"imported.sort_{ordinal}" for ordinal, _term in enumerate(import_context.prepared.normalized_order_terms)),
-    )
+    import_columns = _primary_import_columns(import_context, sort_alias_prefix)
     if materialize_relation:
         # Join the two materialized CTEs once via FULL JOIN + OFFSET 0 so PostgreSQL
         # cannot collapse it to an underestimated Nested Loop join.
@@ -861,7 +917,7 @@ def _selected_geo_cte(
         )
         provider_guard = deferred_provider_sql.format(alias="joined") if deferred_provider_sql else ""
         return (
-            "selected_geo AS MATERIALIZED (\n"
+            f"{cte_name} AS MATERIALIZED (\n"
             "    SELECT joined.*\n"
             "      FROM (\n"
             f"          SELECT {_NATIVE_GEO_RELATION}.*,\n"
@@ -876,12 +932,56 @@ def _selected_geo_cte(
         )
     select_import_columns = ",\n           ".join(import_columns)
     return (
-        "selected_geo AS MATERIALIZED (\n"
+        f"{cte_name} AS MATERIALIZED (\n"
         f"    SELECT {_NATIVE_GEO_RELATION}.*,\n"
         f"           {select_import_columns}\n"
         f"      FROM {_NATIVE_GEO_RELATION}\n"
         f" LEFT JOIN {_IMPORT_RELATION} AS imported\n"
         f"        ON imported.entity_value = {_NATIVE_GEO_RELATION}.npi_code::text\n"
+        ")"
+    )
+
+
+def _composed_order_selected_geo_cte(
+    import_context: ProviderImportQuery,
+    *,
+    materialize_order: bool,
+) -> str:
+    """Attach optional secondary order-import sort columns onto primary_selected_geo."""
+
+    composed_columns = [
+        "order_imported.entity_value AS _custom_import_order_entity_value",
+        *(
+            f"{_PRIMARY_SELECTED_GEO}._primary_sort_{term.source_ordinal} AS sort_{ordinal}"
+            if term.source == "primary"
+            else f"order_imported.sort_{term.source_ordinal} AS sort_{ordinal}"
+            for ordinal, term in enumerate(import_context.composed_order_terms)
+        ),
+    ]
+    if materialize_order:
+        select_columns = ",\n                 ".join(composed_columns)
+        return (
+            "selected_geo AS MATERIALIZED (\n"
+            "    SELECT joined.*\n"
+            "      FROM (\n"
+            f"          SELECT {_PRIMARY_SELECTED_GEO}.*,\n"
+            f"                 {select_columns}\n"
+            f"            FROM {_PRIMARY_SELECTED_GEO}\n"
+            f"       FULL JOIN {_ORDER_IMPORT_RELATION} AS order_imported\n"
+            f"              ON order_imported.entity_value = {_PRIMARY_SELECTED_GEO}.npi_code::text\n"
+            "          OFFSET 0\n"
+            "      ) AS joined\n"
+            "     WHERE joined.npi_code IS NOT NULL\n"
+            ")"
+        )
+    select_columns = ",\n           ".join(composed_columns)
+    return (
+        "selected_geo AS MATERIALIZED (\n"
+        f"    SELECT {_PRIMARY_SELECTED_GEO}.*,\n"
+        f"           {select_columns}\n"
+        f"      FROM {_PRIMARY_SELECTED_GEO}\n"
+        f" LEFT JOIN {_ORDER_IMPORT_RELATION} AS order_imported\n"
+        f"        ON order_imported.entity_value = {_PRIMARY_SELECTED_GEO}.npi_code::text\n"
         ")"
     )
 
@@ -2218,10 +2318,15 @@ def _hydrated_geo_cte(
         for column in _address_row_key_columns(nearby.address_table_sql)
     )
     import_columns = ""
-    if import_context is not None and import_context.prepared.normalized_order_terms:
-        import_columns = ",\n           page_geo._custom_import_entity_value" + "".join(
-            f",\n           page_geo.sort_{ordinal}"
-            for ordinal, _term in enumerate(import_context.prepared.normalized_order_terms)
+    effective_terms = import_context.effective_order_terms if import_context is not None else ()
+    if import_context is not None and effective_terms:
+        entity_cols: list[str] = []
+        if not import_context.has_secondary_order or import_context.prepared.normalized_order_terms:
+            entity_cols.append("page_geo._custom_import_entity_value")
+        if import_context.has_secondary_order:
+            entity_cols.append("page_geo._custom_import_order_entity_value")
+        import_columns = "".join(f",\n           {col}" for col in entity_cols) + "".join(
+            f",\n           page_geo.sort_{ordinal}" for ordinal, _term in enumerate(effective_terms)
         )
     from api.provider_list_sql import _is_unified_address_table
 
@@ -2261,19 +2366,42 @@ def _hydrated_geo_cte(
 )"""
 
 
+def _order_term_specs(import_context: ProviderImportQuery) -> list[tuple[str, str, bool]]:
+    """Build ordered (expr_template, direction, nullable) specs shared by ORDER BY and keyset pagination."""
+    effective_terms = import_context.effective_order_terms
+    if not effective_terms:
+        return []
+    specs: list[tuple[str, str, bool]] = []
+    if not import_context.has_secondary_order:
+        if effective_terms[0].absent_default is None:
+            specs.append(("({alias}._custom_import_entity_value IS NULL)", "asc", False))
+        for ordinal, term in enumerate(effective_terms):
+            if term.absent_default is False:
+                specs.append((f"COALESCE({{alias}}.sort_{ordinal}, FALSE)", term.direction, False))
+            else:
+                specs.append((f"{{alias}}.sort_{ordinal}", term.direction, True))
+        return specs
+    emitted_sources: set[str] = set()
+    for ordinal, term in enumerate(effective_terms):
+        if term.absent_default is False:
+            specs.append((f"COALESCE({{alias}}.sort_{ordinal}, FALSE)", term.direction, False))
+            continue
+        if term.source not in emitted_sources:
+            entity_col = (
+                "_custom_import_entity_value" if term.source == "primary" else "_custom_import_order_entity_value"
+            )
+            specs.append((f"({{alias}}.{entity_col} IS NULL)", "asc", False))
+            emitted_sources.add(term.source)
+        specs.append((f"{{alias}}.sort_{ordinal}", term.direction, True))
+    return specs
+
+
 def _order_clause(import_context: ProviderImportQuery, alias: str, *, key_column: str = "address_key") -> str:
-    order_terms = import_context.prepared.normalized_order_terms
-    if not order_terms:
-        return f"{alias}.cursor_distance_meters ASC, {alias}.npi_code ASC, {alias}.{key_column} ASC"
-    order_absent_defaults = getattr(import_context.prepared, "order_absent_defaults", ())
-    terms: list[str] = []
-    if not (order_absent_defaults and order_absent_defaults[0] is not None):
-        terms.append(f"({alias}._custom_import_entity_value IS NULL) ASC")
-    for ordinal, term in enumerate(order_terms):
-        if ordinal < len(order_absent_defaults) and order_absent_defaults[ordinal] is False:
-            terms.append(f"COALESCE({alias}.sort_{ordinal}, FALSE) {term.direction.upper()}")
-        else:
-            terms.append(f"{alias}.sort_{ordinal} {term.direction.upper()} NULLS LAST")
+    specs = _order_term_specs(import_context)
+    terms = [
+        f"{expr.format(alias=alias)} {direction.upper()}{' NULLS LAST' if nullable else ''}"
+        for expr, direction, nullable in specs
+    ]
     terms.extend(
         (
             f"{alias}.cursor_distance_meters ASC",
@@ -2292,40 +2420,17 @@ def _keyset_order_components(
 ) -> list[tuple[str, str, str, bool]]:
     """Build ordered (candidate, anchor, direction, nullable) tuples for keyset pagination."""
 
-    base_components = [
-        (f"{candidate_alias}.cursor_distance_meters", f"{anchor_alias}.cursor_distance_meters", "asc", False),
-        (f"{candidate_alias}.npi_code", f"{anchor_alias}.npi_code", "asc", False),
-        (f"{candidate_alias}.{key_column}", f"{anchor_alias}.{key_column}", "asc", False),
+    order_components = [
+        (expr.format(alias=candidate_alias), expr.format(alias=anchor_alias), direction, nullable)
+        for expr, direction, nullable in _order_term_specs(import_context)
     ]
-    order_terms = import_context.prepared.normalized_order_terms
-    if not order_terms:
-        return base_components
-    order_absent_defaults = getattr(import_context.prepared, "order_absent_defaults", ())
-    order_components: list[tuple[str, str, str, bool]] = []
-    if not (order_absent_defaults and order_absent_defaults[0] is not None):
-        order_components.append(
-            (
-                f"({candidate_alias}._custom_import_entity_value IS NULL)",
-                f"({anchor_alias}._custom_import_entity_value IS NULL)",
-                "asc",
-                False,
-            )
+    order_components.extend(
+        (
+            (f"{candidate_alias}.cursor_distance_meters", f"{anchor_alias}.cursor_distance_meters", "asc", False),
+            (f"{candidate_alias}.npi_code", f"{anchor_alias}.npi_code", "asc", False),
+            (f"{candidate_alias}.{key_column}", f"{anchor_alias}.{key_column}", "asc", False),
         )
-    for ordinal, term in enumerate(order_terms):
-        if ordinal < len(order_absent_defaults) and order_absent_defaults[ordinal] is False:
-            order_components.append(
-                (
-                    f"COALESCE({candidate_alias}.sort_{ordinal}, FALSE)",
-                    f"COALESCE({anchor_alias}.sort_{ordinal}, FALSE)",
-                    term.direction,
-                    False,
-                )
-            )
-        else:
-            order_components.append(
-                (f"{candidate_alias}.sort_{ordinal}", f"{anchor_alias}.sort_{ordinal}", term.direction, True)
-            )
-    order_components.extend(base_components)
+    )
     return order_components
 
 
@@ -2383,7 +2488,7 @@ def _add_parameter(parameters_by_name: dict[str, object], name: str, value: obje
 
 
 def _statement(sql: str, import_context: ProviderImportQuery):
-    return text(sql).bindparams(*import_context.compiled.typed_binds)
+    return text(sql).bindparams(*import_context.all_typed_binds)
 
 
 __all__ = (

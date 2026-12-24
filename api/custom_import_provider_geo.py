@@ -22,9 +22,15 @@ from api.custom_import_provider_http import (
     _provider_response_limit,
     _ProviderScopePreparer,
 )
-from api.custom_import_provider_sql import ProviderImportQuery, compile_npi_entity_relation
+from api.custom_import_provider_sql import (
+    SECONDARY_ORDER_PARAMETER_PREFIX,
+    ComposedOrderTerm,
+    ProviderImportQuery,
+    compile_npi_entity_relation,
+)
 from api.network_address_scope import current_network_address_scope
 from api.provider_geo_search import canonical_cursor_extra_clause
+from api.provider_geo_sql import primary_selected_geo_entity_scope
 from api.provider_list_sql import _is_unified_address_table
 from api.signed_request_reader import signed_request_reader
 from process.custom_import.read_contracts import (
@@ -37,7 +43,12 @@ from process.custom_import.read_contracts import (
     PinnedReadTarget,
     canonical_read_document,
 )
-from process.custom_import.read_core import CustomImportReadService, _bounded_read_window, _validate_npi_page
+from process.custom_import.read_core import (
+    CustomImportReadService,
+    NpiEntityRelationQuery,
+    _bounded_read_window,
+    _validate_npi_page,
+)
 from process.custom_import.read_identity import verify_published_generation
 
 CUSTOM_IMPORT_PROVIDER_GEO_PATH = "/api/v1/extensions/custom-import/providers/geo"
@@ -80,6 +91,88 @@ def _parse_geo_native_query(document: object) -> RequestParameters:
     )
 
 
+def _build_composed_order_terms(
+    primary_prepared: Any,
+    secondary_prepared: Any,
+    composed_order: tuple[tuple[str, Any], ...],
+) -> tuple[ComposedOrderTerm, ...]:
+    """Map requested primary/order_import order terms to normalized sort slots and absent defaults."""
+
+    primary_defaults = getattr(primary_prepared, "order_absent_defaults", ())
+    secondary_defaults = getattr(secondary_prepared, "order_absent_defaults", ())
+    primary_excluded = getattr(primary_prepared, "exclude_match", False)
+    primary_index = 0
+    secondary_index = 0
+    composed_terms: list[ComposedOrderTerm] = []
+    for source, _raw_term in composed_order:
+        if source == "primary":
+            if primary_excluded:
+                continue
+            term = primary_prepared.normalized_order_terms[primary_index]
+            absent_default = primary_defaults[primary_index] if primary_index < len(primary_defaults) else None
+            composed_terms.append(ComposedOrderTerm("primary", primary_index, term.direction, absent_default))
+            primary_index += 1
+        else:
+            term = secondary_prepared.normalized_order_terms[secondary_index]
+            absent_default = secondary_defaults[secondary_index] if secondary_index < len(secondary_defaults) else None
+            composed_terms.append(ComposedOrderTerm("order_import", secondary_index, term.direction, absent_default))
+            secondary_index += 1
+    return tuple(composed_terms)
+
+
+def _cursor_scope_digest(primary_scope: str, secondary_scope: str | None) -> str:
+    """Bind geo cursors to the primary scope, or a composite digest when dual-import ordering is active."""
+
+    if secondary_scope is None:
+        return primary_scope
+    return hashlib.sha256(
+        canonical_read_document(
+            {
+                "contract": "custom-import-provider-geo-scope/v1",
+                "order_import": secondary_scope,
+                "primary": primary_scope,
+            }
+        )
+    ).hexdigest()
+
+
+@dataclass(repr=False)
+class _DualGeoScopePreparer:
+    """Scope primary relation to native_eligible_geo and secondary order relation to primary_selected_geo."""
+
+    primary: _ProviderScopePreparer
+    secondary: _ProviderScopePreparer
+    composed_order: tuple[tuple[str, Any], ...]
+
+    @property
+    def prepared(self):
+        """Return the latest prepared primary entity relation."""
+        return self.primary.prepared
+
+    @property
+    def secondary_prepared(self):
+        """Return the latest prepared secondary order-only entity relation."""
+        return self.secondary.prepared
+
+    async def prepare_provider_scope(self, native_entity_scope):
+        """Compile both scoped relations with disjoint bind-parameter prefixes."""
+
+        primary_prepared = await self.primary.prepare(native_entity_scope)
+        secondary_prepared = await self.secondary.prepare(primary_selected_geo_entity_scope())
+        composed_terms = _build_composed_order_terms(primary_prepared, secondary_prepared, self.composed_order)
+        return ProviderImportQuery(
+            primary_prepared,
+            compile_npi_entity_relation(primary_prepared.statement),
+            self.primary.query.require_match,
+            has_native_scope=True,
+            secondary_prepared=secondary_prepared,
+            secondary_compiled=compile_npi_entity_relation(
+                secondary_prepared.statement, parameter_prefix=SECONDARY_ORDER_PARAMETER_PREFIX
+            ),
+            composed_order_terms=composed_terms,
+        )
+
+
 @dataclass
 class _GeoCursorBinding:
     """Request-local binding after native coordinates and filters are resolved."""
@@ -92,8 +185,12 @@ class _GeoCursorBinding:
     trusted_now: int
     query_fingerprint: str | None = None
     prior_cursor: GeoCursorState | None = None
-    scope_preparer: _ProviderScopePreparer | None = None
+    scope_preparer: Any | None = None
     network_generation: int | None = None
+
+    def _active_scope_digest(self, prepared: Any, secondary_prepared: Any | None) -> str:
+        secondary_scope = None if secondary_prepared is None else secondary_prepared.authorization_scope_sha256
+        return _cursor_scope_digest(prepared.authorization_scope_sha256, secondary_scope)
 
     async def prepare(self, *, session: Any, **effective_query: Any) -> tuple[str, str] | None:
         """Open the cursor only against the complete effective native query."""
@@ -101,6 +198,11 @@ class _GeoCursorBinding:
         if session is not self.session or self.query_fingerprint is not None:
             raise CustomImportReadUnavailableError("provider geo snapshot is unavailable")
         prepared = self.import_context.prepared if self.scope_preparer is None else self.scope_preparer.prepared
+        secondary_prepared = (
+            getattr(self.import_context, "secondary_prepared", None)
+            if self.scope_preparer is None
+            else getattr(self.scope_preparer, "secondary_prepared", None)
+        )
         effective_query_by_name = dict(effective_query)
         minimum = int((effective_query_by_name.get("query_parameters") or {}).get("min_address_sources") or 0)
         if minimum and isinstance(effective_query_by_name.get("extra_clause"), str):
@@ -118,6 +220,11 @@ class _GeoCursorBinding:
             "import_query": prepared.query_fingerprint,
             "require_match": self.import_context.require_match,
         }
+        if secondary_prepared is not None:
+            cursor_document_by_name["order_import_query"] = secondary_prepared.query_fingerprint
+            cursor_document_by_name["composed_order"] = [
+                [term.source, term.source_ordinal, term.direction] for term in self.import_context.composed_order_terms
+            ]
         if getattr(self.import_context, "exclude_match", False):
             cursor_document_by_name["exclude_match"] = True
         scope = current_network_address_scope()
@@ -138,7 +245,7 @@ class _GeoCursorBinding:
             secret=self.secret,
             pinned_target=self.pinned_target,
             query_fingerprint=self.query_fingerprint,
-            authorization_scope_sha256=prepared.authorization_scope_sha256,
+            authorization_scope_sha256=self._active_scope_digest(prepared, secondary_prepared),
             trusted_now=self.trusted_now,
             network_generation=self.network_generation,
         )
@@ -154,7 +261,9 @@ class _GeoCursorBinding:
         state = GeoCursorState(
             target=self.pinned_target,
             query_fingerprint=self.query_fingerprint,
-            authorization_scope_sha256=self.import_context.prepared.authorization_scope_sha256,
+            authorization_scope_sha256=self._active_scope_digest(
+                self.import_context.prepared, getattr(self.import_context, "secondary_prepared", None)
+            ),
             anchor_npi=anchor[0],
             anchor_address_key=anchor[1],
             issued_at=self.prior_cursor.issued_at if self.prior_cursor else self.trusted_now,
@@ -238,8 +347,61 @@ async def _serve_managed_geo(request, parsed, verified, cursor_secret, trusted_n
             )
 
 
+async def _prepare_secondary_order_import(
+    session,
+    parsed,
+    verified,
+    authorization,
+    primary_prepared,
+    primary_scope_preparer,
+):
+    """Resolve and prepare the optional secondary order-only import for geo composition."""
+
+    order_import = parsed.order_import
+    order_pinned_target = await transport._resolve_pinned_target(session, order_import.target)
+    order_verified = transport._VerifiedTransport(
+        verified.credential,
+        order_import.authorization_scope_sha256,
+        order_import.target,
+        verified.request_id,
+    )
+    order_service = CustomImportReadService(
+        authorizer=transport._TransportAuthorizer(order_verified, order_pinned_target)
+    )
+    order_query = NpiEntityRelationQuery(
+        context_filters=(),
+        filters=(),
+        order_terms=tuple(term for order_source, term in parsed.composed_order if order_source == "order_import"),
+        require_match=False,
+        require_exact_context=False,
+        grouped_entity_selection=order_import.grouped_entity_selection,
+    )
+    order_prepared = await order_service.prepare_npi_entity_relation(
+        session,
+        authorization=authorization,
+        target=order_pinned_target,
+        query=order_query,
+    )
+    composed_terms = _build_composed_order_terms(primary_prepared, order_prepared, parsed.composed_order)
+    import_query = ProviderImportQuery(
+        primary_prepared,
+        compile_npi_entity_relation(primary_prepared.statement),
+        primary_scope_preparer.query.require_match,
+        secondary_prepared=order_prepared,
+        secondary_compiled=compile_npi_entity_relation(
+            order_prepared.statement, parameter_prefix=SECONDARY_ORDER_PARAMETER_PREFIX
+        ),
+        composed_order_terms=composed_terms,
+    )
+    order_scope_preparer = _ProviderScopePreparer(
+        session, order_service, authorization, order_pinned_target, order_query, order_prepared, use_default_roots=False
+    )
+    dual_preparer = _DualGeoScopePreparer(primary_scope_preparer, order_scope_preparer, parsed.composed_order)
+    return order_pinned_target, import_query, dual_preparer
+
+
 async def _read_geo_payload(request, session, parsed, verified, cursor_secret, trusted_now):
-    """Compose live native addresses with one immutable imported family pin."""
+    """Compose live native addresses with one immutable imported family pin and optional order import."""
 
     pinned_target = await transport._resolve_pinned_target(session, parsed.target)
     service = CustomImportReadService(authorizer=transport._TransportAuthorizer(verified, pinned_target))
@@ -251,10 +413,17 @@ async def _read_geo_payload(request, session, parsed, verified, cursor_secret, t
         target=pinned_target,
         query=query,
     )
-    context = ProviderImportQuery(prepared, compile_npi_entity_relation(prepared.statement), query.require_match)
-    scope_preparer = _ProviderScopePreparer(
+    primary_scope_preparer = _ProviderScopePreparer(
         session, service, authorization, pinned_target, query, prepared, use_default_roots=query.require_match
     )
+    order_pinned_target = None
+    if parsed.order_import is not None:
+        order_pinned_target, context, scope_preparer = await _prepare_secondary_order_import(
+            session, parsed, verified, authorization, prepared, primary_scope_preparer
+        )
+    else:
+        context = ProviderImportQuery(prepared, compile_npi_entity_relation(prepared.statement), query.require_match)
+        scope_preparer = primary_scope_preparer
     binding = _GeoCursorBinding(
         session,
         pinned_target,
@@ -284,6 +453,8 @@ async def _read_geo_payload(request, session, parsed, verified, cursor_secret, t
         session, service, authorization, pinned_target, scope_preparer.prepared, parsed, query, geo_payload["items"]
     )
     await verify_published_generation(session, pinned_target)
+    if order_pinned_target is not None:
+        await verify_published_generation(session, order_pinned_target)
     return geo_payload
 
 

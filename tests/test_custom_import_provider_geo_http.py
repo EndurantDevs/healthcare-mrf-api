@@ -729,3 +729,156 @@ async def test_geo_cursor_stays_valid_across_inline_and_exists_source_count_filt
             query_parameters={"min_address_sources": 3},
             extra_clause=other_extra,
         )
+
+
+def _dual_order_import_payload(**overrides):
+    """Build a canonical dual-import geo request body with secondary order_import."""
+    payload = {
+        "context": [],
+        "filters": [{"field_id": "metric", "operator": "gt", "value": "5"}],
+        "include_filter": False,
+        "native_query": {"lat": "40.0", "long": "-73.0", "radius": "25.0", "limit": "5", "include_total": "true"},
+        "order": [{"direction": "desc", "field_id": "is_featured", "source": "order_import"}],
+        "order_import": {
+            "authorization_scope_sha256": "b" * 64,
+            "target": {
+                "dataset_key": "featured_import",
+                "definition_revision_id": 21,
+                "generation_id": 22,
+                "profile_id": "default",
+                "schema_revision_id": 23,
+            },
+        },
+        "require_match": True,
+        "target": fixtures._TARGET,
+    }
+    payload.update(overrides)
+    return transport._canonical_json_bytes(payload)
+
+
+def test_parse_provider_request_accepts_dual_order_import_only_on_geo():
+    """Secondary order_import is admitted for geo requests and rejected on non-geo or malformed payloads."""
+    from api import custom_import_provider_http as provider_http
+
+    parsed = provider_http._parse_provider_request(
+        _dual_order_import_payload(),
+        native_query_parser=geo._parse_geo_native_query,
+        allow_managed_collection=True,
+        collection_kind="geo",
+    )
+    assert parsed.order_terms is None
+    assert parsed.order_import is not None and parsed.order_import.target.dataset_key == "featured_import"
+    assert len(parsed.composed_order) == 1 and parsed.composed_order[0][0] == "order_import"
+
+    with pytest.raises(transport.CustomImportReadTransportError):
+        provider_http._parse_provider_request(_dual_order_import_payload(), collection_kind="list")
+
+    no_secondary_term = _dual_order_import_payload(
+        order=[{"direction": "desc", "field_id": "metric", "source": "primary"}]
+    )
+    with pytest.raises(transport.CustomImportReadTransportError):
+        provider_http._parse_provider_request(
+            no_secondary_term, native_query_parser=geo._parse_geo_native_query, collection_kind="geo"
+        )
+
+
+def _install_dual_geo_stubs(monkeypatch, session):
+    """Install primary + secondary CustomImportReadService stubs for dual-import geo HTTP tests."""
+    from process.custom_import.read_contracts import PinnedReadTarget
+    from process.custom_import.read_core import PreparedNpiEntityRelation, ReadOrderTerm
+
+    _install_snapshot(monkeypatch, session)
+    secondary_pinned = PinnedReadTarget(99, 22, 21, 23, "default")
+    verified_targets: list[PinnedReadTarget] = []
+
+    async def resolve_target(_session, raw_target):
+        session.events.append(f"resolve:{raw_target.dataset_key}")
+        return secondary_pinned if raw_target.dataset_key == "featured_import" else _PINNED_TARGET
+
+    async def verify_finality(_session, pinned):
+        verified_targets.append(pinned)
+
+    class DualService:
+        def __init__(self, authorizer):
+            self.authorizer = authorizer
+
+        async def prepare_npi_entity_relation(self, _session, *, authorization, target, query):
+            assert self.authorizer.authorize(authorization, target=target) is not None
+            if target == secondary_pinned:
+                assert query.require_match is False and query.filters == ()
+                stmt = select(literal("1104212877").label("entity_value"), literal(True).label("sort_0"))
+                return PreparedNpiEntityRelation(
+                    stmt,
+                    (ReadOrderTerm("is_featured", "desc", "last"),),
+                    "2" * 64,
+                    "b" * 64,
+                    False,
+                    order_absent_defaults=(False,),
+                )
+            return PreparedNpiEntityRelation(
+                select(literal("1104212877").label("entity_value")), (), "1" * 64, "a" * 64, True
+            )
+
+        async def scope_npi_entity_relation(
+            self,
+            _session,
+            *,
+            authorization,
+            pinned_target,
+            prepared,
+            query,
+            native_entity_scope,
+            use_default_roots=False,
+        ):
+            expected_cte = "primary_selected_geo" if pinned_target == secondary_pinned else "native_eligible_geo"
+            assert expected_cte in str(native_entity_scope)
+            return prepared
+
+    monkeypatch.setattr(transport, "_resolve_pinned_target", resolve_target)
+    monkeypatch.setattr(geo, "CustomImportReadService", DualService)
+    monkeypatch.setattr(geo, "verify_published_generation", verify_finality)
+    return secondary_pinned, verified_targets
+
+
+@pytest.mark.asyncio
+async def test_geo_dual_order_import_resolves_scopes_verifies_both_and_pins_cursor(monkeypatch):
+    """Dual-import geo prepares both services, scopes secondary to primary_selected_geo, and pins both in cursor."""
+    session = _Session()
+    fixtures._install_keyring(monkeypatch, session)
+    secondary_pinned, verified_targets = _install_dual_geo_stubs(monkeypatch, session)
+    observed_bindings = []
+
+    async def page(_request, *, native_args, import_context, prepare_cursor, native_scope_preparer):
+        scoped_ctx = await native_scope_preparer(native_geo_entity_scope())
+        assert scoped_ctx.has_secondary_order and scoped_ctx.has_native_scope
+        assert (
+            len(scoped_ctx.effective_order_terms) == 1 and scoped_ctx.effective_order_terms[0].absent_default is False
+        )
+        assert await _prepare_geo_cursor(prepare_cursor, session, native_args) is None
+        observed_bindings.append(prepare_cursor.__self__)
+        return _geo_reply([_provider(1104212877, _ADDRESS_A)], has_more=True, anchor=["1104212877", _ADDRESS_A])
+
+    monkeypatch.setattr(geo, "_geo_page", page)
+    reply = await geo.serve_custom_import_provider_geo(_request(_dual_order_import_payload()), session)
+
+    assert reply.status == 200 and verified_targets == [_PINNED_TARGET, secondary_pinned]
+    response_doc = json.loads(reply.body)
+    binding = observed_bindings[0]
+    opened = geo_cursor.open_geo_cursor(
+        response_doc["next_cursor"],
+        secret=binding.secret,
+        pinned_target=_PINNED_TARGET,
+        query_fingerprint=binding.query_fingerprint,
+        authorization_scope_sha256=geo._cursor_scope_digest("a" * 64, "b" * 64),
+        trusted_now=binding.trusted_now,
+    )
+    assert opened.anchor_npi == "1104212877"
+    with pytest.raises(CustomImportReadCursorError):
+        geo_cursor.open_geo_cursor(
+            response_doc["next_cursor"],
+            secret=binding.secret,
+            pinned_target=_PINNED_TARGET,
+            query_fingerprint=binding.query_fingerprint,
+            authorization_scope_sha256=geo._cursor_scope_digest("a" * 64, "c" * 64),
+            trusted_now=binding.trusted_now,
+        )
