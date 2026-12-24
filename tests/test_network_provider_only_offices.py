@@ -885,3 +885,146 @@ def test_po_bbox_eligible_geo_cte_materializes_primary_taxonomy_before_lateral_h
     assert "_po_bbox_keys AS MATERIALIZED (" in non_primary_sql
     assert "_po_bbox_tax_npis" not in non_primary_sql
     assert "FROM _po_bbox_keys AS _bk" in non_primary_sql
+
+
+def test_combined_list_compact_office_selection_pushes_down_state_and_type():
+    """Verify combined-PO filtered list bounds compact office keys and pushes state/type into network_search."""
+    from dataclasses import replace
+
+    from api.network_provider_only_npi import list_po_ownership_table
+
+    mixed = _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True)
+    manifest = _compact_manifest()
+    object.__setattr__(manifest.compact_layout, "_slice_contract_version", 2)
+    object.__setattr__(manifest.compact_layout, "_network_search", True)
+    with scope_module.network_address_read_scope(manifest, (300,), provider_only=mixed) as scope:
+        disc_rel = scope_module.scoped_discovery_address_relation_sql()
+        assert list_po_ownership_table(scope, disc_rel, include_service_locations=True) == (
+            scope_module.scoped_public_base_address_relation_sql()
+        )
+        assert list_po_ownership_table(scope, disc_rel, include_service_locations=False) is None
+
+        state_plan = list_sql_module._provider_plain_network_page(
+            scope,
+            {"state": "ID"},
+            ["c.type IN ('primary')", "state_name = :state"],
+            "mrf",
+            10,
+            is_plain=True,
+            address_source=(f"{disc_rel} as c", True),
+        )
+        assert state_plan is not None
+        bound_keys, _fallback, wrap_fn, hydration = state_plan
+        assert bound_keys is not None and "_po_off_bound AS MATERIALIZED" in bound_keys
+        assert "g.state_name = :state" in bound_keys and "g.type IN ('primary')" in bound_keys
+        assert "total <= 500000" in bound_keys
+        page_sql = wrap_fn("ignored")
+        assert "_po_off_compact" in page_sql and "_po_off_large" in page_sql and "pn.npi" in hydration
+
+        city_plan = list_sql_module._provider_plain_network_page(
+            scope,
+            {"city": "Boise"},
+            ["c.type IN ('primary')", "city = :city"],
+            "mrf",
+            10,
+            is_plain=True,
+            address_source=(f"{disc_rel} as c", True),
+        )
+        assert city_plan is not None and city_plan[0] is not None and "total <= 50000" in city_plan[0]
+
+    # Verify list_po_ownership_table leaves pure-office scopes untouched.
+    with scope_module.network_address_read_scope(manifest, (300,)) as office_scope:
+        office_rel = scope_module.scoped_address_relation_sql("mrf.entity_address_unified")
+        assert list_po_ownership_table(office_scope, office_rel, include_service_locations=True) == office_rel
+    assert replace(mixed, office_network_ids=(300,)).is_combined
+
+
+def test_combined_name_count_uses_lateral_only_for_selective_names():
+    """Verify combined-PO name COUNT uses EXISTS + LATERAL for real name filters, not bare entity_type_code."""
+    from api.network_provider_only_npi import (
+        CombinedNameQuerySpec,
+        combined_name_count_sql,
+        has_selective_name_filter,
+    )
+
+    mixed = _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True)
+    manifest = _compact_manifest()
+    selective_by_name = {"parsed_q": "saint"}
+    bare_type_by_name = {"entity_type_code": 2}
+    assert (
+        has_selective_name_filter(selective_by_name) is True and has_selective_name_filter(bare_type_by_name) is False
+    )
+
+    with scope_module.network_address_read_scope(manifest, (300,), provider_only=mixed) as scope:
+        disc_rel = scope_module.scoped_discovery_address_relation_sql()
+        selective_spec = CombinedNameQuerySpec(
+            "filtered_npi", disc_rel, "COALESCE(c.npi, c.inferred_npi)", "", True, selective_by_name
+        )
+        count_sql = combined_name_count_sql(
+            scope,
+            "mrf",
+            selective_spec,
+            name_ctes="WITH filtered_npi AS (SELECT 1 AS npi)",
+            address_clauses=["c.state_name = :state"],
+        )
+        assert "SELECT COUNT(*) FROM filtered_npi AS fn WHERE EXISTS (SELECT 1 FROM LATERAL " in count_sql
+        assert "fn.npi" in count_sql
+
+        bare_spec = CombinedNameQuerySpec(
+            "filtered_npi", disc_rel, "COALESCE(c.npi, c.inferred_npi)", "", True, bare_type_by_name
+        )
+        bare_count_sql = combined_name_count_sql(
+            scope,
+            "mrf",
+            bare_spec,
+            name_ctes="WITH filtered_npi AS (SELECT 1 AS npi)",
+            address_clauses=["c.state_name = :state"],
+        )
+        assert "SELECT COUNT(DISTINCT COALESCE(c.npi, c.inferred_npi))" in bare_count_sql
+        assert f"JOIN {disc_rel} AS c" in bare_count_sql
+        assert "FROM LATERAL " not in bare_count_sql
+
+
+def test_combined_name_page_and_hydration_use_lateral_only_for_selective_names():
+    """Verify combined-PO name page and hydration helpers use point LATERAL only for selective name queries."""
+    from api.network_provider_only_npi import (
+        CombinedNameQuerySpec,
+        combined_name_page_source,
+        combined_page_hydration_source,
+    )
+
+    mixed = _po_scope(office_ids=(300,), pure_po_ids=(), mixed_ids=(300,), is_factored=True)
+    manifest = _compact_manifest()
+    selective_by_name = {"parsed_q": "saint"}
+    bare_type_by_name = {"entity_type_code": 2}
+
+    with scope_module.network_address_read_scope(manifest, (300,), provider_only=mixed) as scope:
+        disc_rel = scope_module.scoped_discovery_address_relation_sql()
+        selective_spec = CombinedNameQuerySpec(
+            "filtered_npi", disc_rel, "COALESCE(c.npi, c.inferred_npi)", "", True, selective_by_name
+        )
+        rel_source, use_point_rel = combined_name_page_source(scope, "mrf", selective_spec, allow_point_relevance=True)
+        assert use_point_rel is True and rel_source.startswith("LATERAL ") and "fn.npi" in rel_source
+
+        bare_spec = CombinedNameQuerySpec(
+            "filtered_npi", disc_rel, "COALESCE(c.npi, c.inferred_npi)", "", True, bare_type_by_name
+        )
+        bare_page_source, use_bare_rel = combined_name_page_source(scope, "mrf", bare_spec, allow_point_relevance=True)
+        assert use_bare_rel is False and f"JOIN {disc_rel} as c" in bare_page_source
+        assert "CROSS JOIN LATERAL (" not in bare_page_source.split(disc_rel, 1)[0]
+
+        tax_spec = CombinedNameQuerySpec(
+            "taxonomy_matched_npi", disc_rel, "COALESCE(c.npi, c.inferred_npi)", "", True, selective_by_name
+        )
+        tax_source, use_tax_rel = combined_name_page_source(scope, "mrf", tax_spec, allow_point_relevance=False)
+        assert (
+            use_tax_rel is False and "taxonomy_matched_npi as fn" in tax_source and "CROSS JOIN LATERAL" in tax_source
+        )
+
+        name_hydration = combined_page_hydration_source(scope, "mrf", rel_source, selective_spec, is_name_filtered=True)
+        assert "pn.npi" in name_hydration and "filtered_npi" not in name_hydration
+
+        bare_hydration = combined_page_hydration_source(
+            scope, "mrf", bare_page_source, bare_spec, is_name_filtered=True
+        )
+        assert "pn.npi" in bare_hydration and "filtered_npi" not in bare_hydration

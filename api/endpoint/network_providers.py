@@ -80,9 +80,9 @@ def _parameters(request, *, is_detail):
         raise ValueError("network_provider_request_invalid")
     membership_level = query_by_name.get("membership_level", ["office"])[0]
     min_address_sources = _decimal(query_by_name.get("min_address_sources", ["0"])[0], 0, 2147483647)
-    if membership_level not in {"office", "provider"} or (
-        membership_level == "provider"
-        and (is_detail or min_address_sources or set(query_by_name) & {"location_id", "lat", "long", "radius_miles"})
+    if membership_level not in ({"office", "all"} if is_detail else {"office", "provider"}) or (
+        membership_level in {"provider", "all"}
+        and (min_address_sources or set(query_by_name) & {"location_id", "lat", "long", "radius_miles"})
     ):
         raise ValueError("network_provider_request_invalid")
     network_ids = parse_canonical_network_ids(query_by_name["network_ids"][0])
@@ -181,6 +181,100 @@ def _uses_plan_member_scope(request) -> bool:
     return has_plan_key and not has_network_key
 
 
+async def _pin_provider_only_approved_revision(connection, manifest, control_schema: str) -> int:
+    """Pin the manifest's retained approved membership source before reading provider-only evidence."""
+    from process.network_approved_membership_source import pin_api_retained_approved_membership_source
+
+    approved, _relation = await pin_api_retained_approved_membership_source(
+        connection, manifest, control_schema=control_schema
+    )
+    if approved.generation_id != manifest.source_generations.get("custom_membership"):
+        raise NetworkProviderReadUnavailable("Pinned provider-only approved mapping is unavailable")
+    return approved.approved_revision
+
+
+async def _matched_detail_provider_only_ids(connection, scope, *, provider_system, provider_id, candidate_ids):
+    """Verify retained approved revision and probe provider-only matches for candidate networks."""
+    from process.registry_provider_network_membership import (
+        _active_candidate_network_ids,
+        _matched_provider_only_network_ids,
+    )
+
+    control_schema = registry_schema()
+    approved_revision = await _pin_provider_only_approved_revision(connection, scope.manifest, control_schema)
+    active_ids = await _active_candidate_network_ids(
+        connection, scope.manifest, control_schema, approved_revision, list(candidate_ids)
+    )
+    if not active_ids:
+        return []
+    return await _matched_provider_only_network_ids(
+        connection,
+        scope.manifest,
+        provider_system,
+        provider_id,
+        active_ids,
+        control_schema=control_schema,
+        approved_revision=approved_revision,
+    )
+
+
+async def _read_provider_detail_with_level(connection, scope, *, provider_system, provider_id, parameters_by_name):
+    """Read office-level detail, optionally falling back to provider-only evidence when membership_level='all'."""
+    office_filters = NetworkOfficeSelection(**parameters_by_name["office_filters"])
+    membership_level = parameters_by_name["membership_level"]
+    try:
+        detail_doc = await read_network_provider_detail(
+            connection,
+            scope,
+            provider_system=provider_system,
+            provider_id=provider_id,
+            office_filters=office_filters,
+        )
+    except NetworkProviderNotFound:
+        if membership_level != "all":
+            raise
+        matched_po_ids = await _matched_detail_provider_only_ids(
+            connection,
+            scope,
+            provider_system=provider_system,
+            provider_id=provider_id,
+            candidate_ids=scope.network_ids,
+        )
+        if not matched_po_ids:
+            raise
+        return {
+            "generation_id": scope.manifest.generation_id,
+            "membership_level": "provider",
+            "matched_network_ids": matched_po_ids,
+            "provider": {
+                "provider_system": provider_system,
+                "provider_id": provider_id,
+                "display_name": None,
+                "npi": int(provider_id) if provider_system == "npi" and provider_id.isdigit() else None,
+                "locations": [],
+            },
+        }
+    if membership_level != "all":
+        return detail_doc
+    matched_ids = list(scope.network_ids)
+    if len(scope.network_ids) > 1 and provider_system == "npi" and provider_id.isdigit():
+        from process.registry_provider_network_membership import _matched_office_network_ids
+
+        office_ids = await _matched_office_network_ids(
+            connection, scope.manifest, int(provider_id), list(scope.network_ids)
+        )
+        remaining_ids = [nid for nid in scope.network_ids if nid not in set(office_ids)]
+        po_ids = (
+            await _matched_detail_provider_only_ids(
+                connection, scope, provider_system=provider_system, provider_id=provider_id, candidate_ids=remaining_ids
+            )
+            if remaining_ids
+            else []
+        )
+        matched_ids = sorted({*office_ids, *po_ids})
+    return {**detail_doc, "membership_level": "office", "matched_network_ids": matched_ids}
+
+
 async def _provider_response(request, *, provider_system=None, provider_id=None):
     """Pin and read one complete result in a request-owned read-only transaction."""
     require_registry_auth(request)
@@ -213,12 +307,12 @@ async def _provider_response(request, *, provider_system=None, provider_id=None)
                 ) as scope,
             ):
                 if is_detail:
-                    provider_document = await read_network_provider_detail(
+                    provider_document = await _read_provider_detail_with_level(
                         driver,
                         scope,
                         provider_system=provider_system,
                         provider_id=provider_id,
-                        office_filters=NetworkOfficeSelection(**parameters_by_name["office_filters"]),
+                        parameters_by_name=parameters_by_name,
                     )
                 else:
                     provider_document = await _read_provider_page(driver, scope, parameters_by_name)

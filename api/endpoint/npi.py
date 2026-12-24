@@ -8141,34 +8141,24 @@ async def list_providers(
                 prefix_cte=import_relation_cte,
             )
             query = _provider_list_statement(plan_sql, import_context, native_npis=native_npis)
-        elif npi_where and use_taxonomy_filter:
-            query = _provider_list_statement(
-                f"""
-                {_sql_with_ctes(phone_candidates_cte, filtered_npi_cte, taxonomy_matched_npi_cte, import_relation_cte)}
-                SELECT COUNT(DISTINCT {provider_npi_sql})
-                  FROM taxonomy_matched_npi AS fn
-                  JOIN {address_table_sql} AS c
-                    ON {provider_npi_sql} = fn.npi
-                  {phone_candidates_join}
-                 WHERE {" AND ".join(address_clauses)}
-                """,
-                import_context,
-                native_npis=native_npis,
-            )
         elif npi_where:
-            query = _provider_list_statement(
-                f"""
-                {_sql_with_ctes(phone_candidates_cte, filtered_npi_cte, import_relation_cte)}
-                SELECT COUNT(DISTINCT {provider_npi_sql})
-                  FROM filtered_npi AS fn
-                  JOIN {address_table_sql} AS c
-                    ON {provider_npi_sql} = fn.npi
-                  {phone_candidates_join}
-                 WHERE {" AND ".join(address_clauses)}
-                """,
-                import_context,
-                native_npis=native_npis,
+            tax_cte = taxonomy_matched_npi_cte if use_taxonomy_filter else None
+            name_spec = po_npi.CombinedNameQuerySpec(
+                "taxonomy_matched_npi" if use_taxonomy_filter else "filtered_npi",
+                address_table_sql,
+                provider_npi_sql,
+                phone_candidates_join,
+                has_inferred,
+                filters_by_name,
             )
+            count_sql = po_npi.combined_name_count_sql(
+                network_scope,
+                _runtime_db_schema(),
+                name_spec,
+                name_ctes=_sql_with_ctes(phone_candidates_cte, filtered_npi_cte, tax_cte, import_relation_cte),
+                address_clauses=address_clauses,
+            )
+            query = _provider_list_statement(count_sql, import_context, native_npis=native_npis)
         elif use_taxonomy_filter:
             query = _provider_list_statement(
                 f"""
@@ -8317,7 +8307,9 @@ async def list_providers(
                     filters_by_name,
                     has_score_column=include_service_locations,
                     explicit=score_explicit,
-                    address_table_sql=address_table_sql if include_service_locations else None,
+                    address_table_sql=po_npi.list_po_ownership_table(
+                        network_scope, address_table_sql, include_service_locations=include_service_locations
+                    ),
                     has_entity_type=has_npi_etype,
                     has_inferred_npi=has_npi_inferred,
                 )
@@ -8606,7 +8598,9 @@ async def list_providers(
                     filters_by_name,
                     has_score_column=is_unified_search,
                     explicit=score_explicit,
-                    address_table_sql=address_table_sql if is_unified_search else None,
+                    address_table_sql=po_npi.list_po_ownership_table(
+                        network_scope, address_table_sql, include_service_locations=is_unified_search
+                    ),
                     has_entity_type=has_page_etype,
                     has_inferred_npi=has_page_inferred,
                 )
@@ -8819,25 +8813,28 @@ async def list_providers(
                     provider_npi_sql=provider_npi_sql,
                 )
 
-        if npi_where and use_taxonomy_filter:
-            address_source = (
-                "taxonomy_matched_npi as fn\n"
-                f"    JOIN {address_table_sql} as c ON {provider_npi_sql} = fn.npi\n"
-                f"    {phone_candidates_join}"
-            )
-        elif npi_where:
-            if (
+        name_page_spec = po_npi.CombinedNameQuerySpec(
+            "taxonomy_matched_npi" if use_taxonomy_filter else "filtered_npi",
+            address_table_sql,
+            provider_npi_sql,
+            phone_candidates_join,
+            has_page_inferred,
+            filters_by_name,
+        )
+        use_combined_point_relevance = False
+        if npi_where:
+            is_direct_name = not use_taxonomy_filter and (
                 use_bounded_broad_name_page
                 or use_tiered_relevance
                 or (order_by == "relevance" and use_name_relevance_exists)
-            ):
-                address_source = f"{address_table_sql} as c"
-            else:
-                address_source = (
-                    "filtered_npi as fn\n"
-                    f"    JOIN {address_table_sql} as c ON {provider_npi_sql} = fn.npi\n"
-                    f"    {phone_candidates_join}"
-                )
+            )
+            address_source, use_combined_point_relevance = po_npi.combined_name_page_source(
+                network_scope,
+                _runtime_db_schema(),
+                name_page_spec,
+                direct_address_source=is_direct_name,
+                allow_point_relevance=(not use_taxonomy_filter and order_by == "relevance"),
+            )
         elif use_taxonomy_filter:
             address_source = f"{address_table_sql} as c\n    {phone_candidates_join}\n    {taxonomy_source}"
         else:
@@ -8870,12 +8867,8 @@ async def list_providers(
             if fallback_predicate is not None:
                 eligible_address_clauses.append(fallback_predicate)
         elif getattr(network_scope, "is_combined_provider_only", False):
-            hydration_source = po_npi.combined_list_hydration_source(
-                network_scope,
-                _runtime_db_schema(),
-                address_source,
-                address_table_sql,
-                has_inferred_npi=has_page_inferred,
+            hydration_source = po_npi.combined_page_hydration_source(
+                network_scope, _runtime_db_schema(), address_source, name_page_spec, is_name_filtered=bool(npi_where)
             )
         plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})" if plan_member_sql is not None else None
         sub_s_relevance_projection = ""
@@ -8900,7 +8893,10 @@ async def list_providers(
             result_order_sql = "ORDER BY sub_s._search_relevance DESC, sub_s.npi_code ASC"
         elif order_by == "relevance":
             eligible_npis_sql = provider_search_sql.relevance_page_sql(
-                address_source, provider_npi_sql, eligible_address_clauses, name_only=use_name_relevance_exists
+                address_source,
+                provider_npi_sql,
+                eligible_address_clauses,
+                name_only=use_name_relevance_exists or use_combined_point_relevance,
             )
             page_order_sql = "ORDER BY relevance_score DESC, npi ASC"
             sub_s_relevance_projection = ", pn.relevance_score AS _search_relevance"

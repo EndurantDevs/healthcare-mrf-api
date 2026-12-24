@@ -549,3 +549,127 @@ async def test_get_price_plans_bulk_rating_area_trimmed():
     response = await get_price_plans_bulk(request)
     response_payload = json.loads(response.body)
     assert response_payload["results"]["P1"][0]["rate"] == 100
+
+
+@pytest.mark.asyncio
+async def test_rating_areas_for_zip_county_and_split_county_conjunction():
+    """Resolve ACA rating areas by county and require county+zip3 conjunction on split-county rows."""
+    county_session = FakeSession(
+        [
+            FakeResult(rows=[("FL", "Miami-Dade County")]),
+            FakeResult(
+                rows=[
+                    ("FL", "Miami-Dade", "", "Rating Area 43", ""),
+                    ("FL", "Leon", "", "Rating Area 36", ""),
+                ]
+            ),
+        ]
+    )
+    assert await plan_module._rating_areas_for_zip(county_session, "33131", ["FL"]) == {"FL": ["Rating Area 43"]}
+
+    # CA split county requires BOTH county AND zip3 when both columns are populated (prevents OC -> LA leak).
+    ca_rows = [
+        ("CA", "LA County", "900", "Rating Area 16", ""),
+        ("CA", "LA County", "906", "Rating Area 15", ""),
+        ("CA", "Orange", "", "Rating Area 18", ""),
+    ]
+    la_session = FakeSession([FakeResult(rows=[("CA", "Los Angeles")]), FakeResult(rows=ca_rows)])
+    assert await plan_module._rating_areas_for_zip(la_session, "90001", ["CA"]) == {"CA": ["Rating Area 16"]}
+    oc_session = FakeSession([FakeResult(rows=[("CA", "Orange County")]), FakeResult(rows=ca_rows)])
+    assert await plan_module._rating_areas_for_zip(oc_session, "90620", ["CA"]) == {"CA": ["Rating Area 18"]}
+
+    # Diacritics, Saint/St./Ste., and Vermillion aliases normalize consistently.
+    assert plan_module._normalize_county_name("Doña Ana County") == plan_module._normalize_county_name("Dona Ana")
+    assert plan_module._normalize_county_name("St. Louis County") == plan_module._normalize_county_name("Saint Louis")
+    assert plan_module._normalize_county_name("Ste. Genevieve County") == plan_module._normalize_county_name(
+        "Sainte Genevieve"
+    )
+    assert plan_module._normalize_county_name("Vermillion Parish") == plan_module._normalize_county_name("Vermilion")
+    assert await plan_module._states_for_zip(SequenceSession([SimpleResult([("FL",)])]), "33131-1234") == ["FL"]
+    assert await plan_module._rating_areas_for_zip(FakeSession([FakeResult(rows=ca_rows)]), "900", ["CA"]) == {
+        "CA": ["Rating Area 16"]
+    }
+
+
+@pytest.mark.asyncio
+async def test_rating_areas_for_zip_whitespace_shop_and_multi_state():
+    """Handle whitespace zip3 values, SHOP exclusion, and multi-state ZIP rating-area pairing."""
+    sd_space_session = FakeSession(
+        [
+            FakeResult(rows=[("SD", "Pennington County")]),
+            FakeResult(rows=[("SD", "Pennington", " ", "Rating Area 1", "")]),
+        ]
+    )
+    assert await plan_module._rating_areas_for_zip(sd_space_session, "57701", ["SD"]) == {"SD": ["Rating Area 1"]}
+
+    ne_market_session = FakeSession(
+        [
+            FakeResult(rows=[("NE", "Douglas")]),
+            FakeResult(
+                rows=[
+                    ("NE", "Douglas", "", "Rating Area 1", "Individual"),
+                    ("NE", "", "681", "Rating Area 9", "SHOP"),
+                ]
+            ),
+        ]
+    )
+    assert await plan_module._rating_areas_for_zip(ne_market_session, "68102", ["NE"]) == {"NE": ["Rating Area 1"]}
+
+    multi_state_session = FakeSession(
+        [
+            FakeResult(rows=[("MA", "Bristol County"), ("RI", "Providence County")]),
+            FakeResult(
+                rows=[
+                    ("MA", "", "028", "Rating Area 5", ""),
+                    ("RI", "Providence", "", "Rating Area 1", ""),
+                ]
+            ),
+        ]
+    )
+    assert await plan_module._rating_areas_for_zip(multi_state_session, "02861", ["MA", "RI"]) == {
+        "MA": ["Rating Area 5"],
+        "RI": ["Rating Area 1"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_find_a_plan_zip_scopes_rating_areas_while_preserving_unpriced_plans(monkeypatch):
+    """ZIP-only search pairs state + rating_area on plan_prices while keeping plans with zero price rows."""
+    executed_statements = []
+
+    class RecordingSession(FakeSession):
+        async def execute(self, stmt, *args, **kwargs):
+            executed_statements.append(stmt)
+            return await super().execute(stmt, *args, **kwargs)
+
+    monkeypatch.setattr(plan_module, "_states_for_zip", lambda _s, _z: asyncio.sleep(0, result=["FL"]))
+    monkeypatch.setattr(
+        plan_module, "_rating_areas_for_zip", lambda _s, _z, _st: asyncio.sleep(0, result={"FL": ["Rating Area 43"]})
+    )
+    request = make_request([], args={"zip_code": "33131", "year": "2027"})
+    request.ctx.sa_session = RecordingSession(
+        [
+            FakeResult(rows=[(1,)], scalar=1),
+            *make_facet_results(),
+            FakeResult(
+                rows=[
+                    {
+                        "plan_id": "P_MIAMI",
+                        "year": 2027,
+                        "issuer_id": 10,
+                        "state": "FL",
+                        "attributes": [],
+                        "plan_benefits": [],
+                    }
+                ]
+            ),
+            FakeResult(rows=[{"plan_id": "P_MIAMI", "year": 2027, "individual_rate": 410.0}]),
+            FakeResult(rows=[{"issuer_id": 10, "issuer_name": "Florida Issuer", "plan_count": 1}]),
+        ]
+    )
+    response = await find_a_plan(request)
+    assert json.loads(response.body)["results"][0]["price_range"] == {"min": 410.0, "max": 410.0}
+    count_sql = str(executed_statements[0].compile())
+    assert "plan_prices.rating_area_id" in count_sql and "NOT (EXISTS (" in count_sql
+    price_sql = str(executed_statements[-2].compile())
+    assert "plan_prices.state =" in price_sql and "plan_prices.rating_area_id" in price_sql

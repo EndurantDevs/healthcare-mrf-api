@@ -9,12 +9,26 @@ from dataclasses import dataclass
 from db.plan_release_storage import storage_identifier
 from db.registry_schema import registry_schema
 from process.network_compact_layout import compact_identifier
-from process.registry_effective_network_catalog import effective_catalog_networks_sql
+from process.network_provider_only_projection import (
+    INVENTORY_TABLE as PROVIDER_ONLY_INVENTORY_TABLE,
+)
+from process.network_provider_only_projection import (
+    TABLE_NAME as PROVIDER_ONLY_EVIDENCE_TABLE,
+)
+from process.network_provider_only_projection import (
+    provider_only_identity_networks_sql,
+)
+from process.registry_effective_network_catalog import (
+    current_catalog_records_sql,
+    effective_catalog_bindings_sql,
+    effective_catalog_networks_sql,
+)
 from process.registry_network_catalog_read import (
     RegistryNetworkCatalogError,
     catalog_exclusions,
     catalog_integer,
 )
+from process.registry_source_contribution_store import SUMMARY_KEY
 
 MAX_MEMBERSHIP_NETWORK_IDS = 100
 _ALLOWED_MEMBERSHIP_KEYS = frozenset({"npi", "network_ids", "office_only", "network_generation"})
@@ -131,12 +145,76 @@ async def read_provider_network_membership(
         }
 
     matched_ids = await _matched_office_network_ids(connection, manifest, int(query.npi), active_ids)
+    if not query.office_only:
+        remaining_ids = [nid for nid in active_ids if nid not in set(matched_ids)]
+        if remaining_ids:
+            provider_only_ids = await _matched_provider_only_network_ids(
+                connection, manifest, "npi", query.npi, remaining_ids, control_schema=schema
+            )
+            matched_ids = sorted({*matched_ids, *provider_only_ids})
     return {
         "generation": str(manifest.generation_id),
         "approved_custom_revision": str(revision),
         "npi": query.npi,
         "matched_network_ids": matched_ids,
     }
+
+
+async def _matched_provider_only_network_ids(
+    connection,
+    manifest,
+    provider_system: str,
+    provider_id: str,
+    active_ids: list[int],
+    *,
+    control_schema: str | None = None,
+    approved_revision: int | None = None,
+) -> list[int]:
+    """Probe binding-verified provider-only evidence for one identity across active networks.
+
+    PK-probes evidence before catalog binding verification so misses return immediately.
+    Fails closed (503) on partial table presence, unprojected source summaries, or privilege errors.
+    """
+    schema_ident = compact_identifier(manifest.schema_name)
+    evidence_table = f"{schema_ident}.{compact_identifier(PROVIDER_ONLY_EVIDENCE_TABLE)}"
+    inventory_table = f"{schema_ident}.{compact_identifier(PROVIDER_ONLY_INVENTORY_TABLE)}"
+    table_state = await connection.fetchrow(
+        "SELECT to_regclass($1) IS NOT NULL AS has_evidence, to_regclass($2) IS NOT NULL AS has_inventory",
+        evidence_table,
+        inventory_table,
+    )
+    has_evidence = bool(table_state and table_state["has_evidence"])
+    has_inventory = bool(table_state and table_state["has_inventory"])
+    if not has_evidence and not has_inventory:
+        if SUMMARY_KEY in getattr(manifest, "source_generations", {}):
+            raise RegistryNetworkCatalogError("registry_network_catalog_source_changed")
+        return []
+    if has_evidence != has_inventory:
+        raise RegistryNetworkCatalogError("registry_network_catalog_source_changed")
+    hit_rows = await connection.fetch(
+        f"SELECT DISTINCT network_id FROM ONLY {evidence_table} "
+        "WHERE network_id=ANY($1::integer[]) AND provider_system=$2 AND provider_id=$3",
+        active_ids,
+        provider_system,
+        provider_id,
+    )
+    hit_ids = sorted(int(hit_row["network_id"]) for hit_row in hit_rows)
+    if not hit_ids:
+        return []
+    schema_name = control_schema or registry_schema()
+    scoped_records = current_catalog_records_sql()
+    if scoped_records is not None and "$2::integer[]" in scoped_records:
+        catalog_records = scoped_records
+    else:
+        catalog_records = await effective_catalog_bindings_sql(
+            connection, manifest, schema_name, selected_networks="$2::integer[]"
+        )
+    query_sql = provider_only_identity_networks_sql(
+        manifest.schema_name, control_schema=schema_name, catalog_records=catalog_records
+    )
+    revision = manifest.approved_custom_revision if approved_revision is None else approved_revision
+    matched_rows = await connection.fetch(query_sql, revision, hit_ids, provider_system, provider_id)
+    return sorted(int(matched_row["network_id"]) for matched_row in matched_rows)
 
 
 async def _matched_artifact_network_ids(

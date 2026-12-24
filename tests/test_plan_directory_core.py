@@ -747,3 +747,110 @@ async def test_provider_network_membership_compact_layouts(monkeypatch):
         assert membership_result["matched_network_ids"] == [20]
         assert any(expected_marker in sql for sql in conn.seen_sql)
         assert any("UNION" in sql for sql in conn.seen_sql)
+
+
+class _ProviderOnlyMembershipConn:
+    """Stub asyncpg connection exercising PK-first provider-only evidence probe and binding verification."""
+
+    def __init__(self, *, has_evidence: bool = True, has_inventory: bool = True, fail_evidence: bool = False):
+        self.has_evidence = has_evidence
+        self.has_inventory = has_inventory
+        self.fail_evidence = fail_evidence
+        self.seen_sql: list[str] = []
+
+    async def fetchrow(self, sql, *args):
+        """Return synthetic table-presence metadata for provider-only evidence and inventory."""
+        self.seen_sql.append(sql)
+        return {"has_evidence": self.has_evidence, "has_inventory": self.has_inventory}
+
+    async def fetch(self, sql, *args):
+        """Return active networks, office hits, PK evidence hits, or binding-verified network IDs."""
+        self.seen_sql.append(sql)
+        if "effective_nets" in sql:
+            return [{"network_id": 10}, {"network_id": 20}, {"network_id": 30}]
+        if "selected_bindings" in sql:
+            assert "network_source_inventory" in sql and args == (4, [30], "npi", "1234567890")
+            return [{"network_id": 30}]
+        if "network_provider_only_evidence" in sql:
+            if self.fail_evidence:
+                raise PermissionError("permission denied for table network_provider_only_evidence")
+            assert args == ([10, 30], "npi", "1234567890")
+            return [{"network_id": 30}]
+        return [{"network_id": 20}]
+
+
+@pytest.mark.asyncio
+async def test_provider_network_membership_office_only_false_unions_provider_only_evidence(monkeypatch):
+    """Honor office_only=False via PK-first probe + binding verification and fail closed on anomalies."""
+    from process.registry_source_contribution_store import SUMMARY_KEY
+
+    query, _ = parse_provider_network_membership_query(
+        {"npi": "1234567890", "network_ids": [10, 20, 30], "office_only": False}
+    )
+    monkeypatch.setattr(
+        "process.registry_provider_network_membership.effective_catalog_networks_sql",
+        AsyncMock(return_value="mrf_registry.effective_nets"),
+    )
+    monkeypatch.setattr(
+        "process.registry_provider_network_membership.effective_catalog_bindings_sql",
+        AsyncMock(return_value=None),
+    )
+
+    manifest = SimpleNamespace(
+        generation_id=10,
+        approved_custom_revision=4,
+        schema_name="net_serve_10",
+        source_generations={},
+        compact_layout=None,
+    )
+    conn = _ProviderOnlyMembershipConn()
+    membership_doc = await read_provider_network_membership(
+        conn, query, control_schema="mrf_registry", manifest=manifest
+    )
+    assert membership_doc["matched_network_ids"] == [20, 30]
+    assert any("selected_bindings" in sql for sql in conn.seen_sql)
+
+    missing_conn = _ProviderOnlyMembershipConn(has_evidence=False, has_inventory=False)
+    fallback_doc = await read_provider_network_membership(
+        missing_conn, query, control_schema="mrf_registry", manifest=manifest
+    )
+    assert fallback_doc["matched_network_ids"] == [20]
+
+    unprojected_manifest = SimpleNamespace(**vars(manifest) | {"source_generations": {SUMMARY_KEY: "abc"}})
+    with pytest.raises(RegistryNetworkCatalogError, match="registry_network_catalog_source_changed"):
+        await read_provider_network_membership(
+            missing_conn, query, control_schema="mrf_registry", manifest=unprojected_manifest
+        )
+    with pytest.raises(RegistryNetworkCatalogError, match="registry_network_catalog_source_changed"):
+        await read_provider_network_membership(
+            _ProviderOnlyMembershipConn(has_evidence=True, has_inventory=False),
+            query,
+            control_schema="mrf_registry",
+            manifest=manifest,
+        )
+    with pytest.raises(PermissionError, match="permission denied"):
+        await read_provider_network_membership(
+            _ProviderOnlyMembershipConn(fail_evidence=True), query, control_schema="mrf_registry", manifest=manifest
+        )
+
+
+def test_network_providers_detail_accepts_opt_in_membership_level_all():
+    """Allow membership_level=all on detail requests without location filters; reject on list or filtered detail."""
+    from api.endpoint.network_providers import _parameters
+
+    detail_req = SimpleNamespace(body=b"", query_string="network_ids=10&membership_level=all", headers={})
+    parsed = _parameters(detail_req, is_detail=True)
+    assert parsed["membership_level"] == "all" and parsed["network_ids"] == (10,)
+
+    list_req = SimpleNamespace(body=b"", query_string="network_ids=10&membership_level=all", headers={})
+    with pytest.raises(ValueError, match="network_provider_request_invalid"):
+        _parameters(list_req, is_detail=False)
+
+    for bad_qs in (
+        "network_ids=10&membership_level=all&min_address_sources=1",
+        "network_ids=10&membership_level=all&lat=40.7&long=-74.0&radius_miles=10",
+        "network_ids=10&membership_level=all&location_id=11111111-1111-4111-8111-111111111111",
+    ):
+        bad_req = SimpleNamespace(body=b"", query_string=bad_qs, headers={})
+        with pytest.raises(ValueError, match="network_provider_request_invalid"):
+            _parameters(bad_req, is_detail=True)
