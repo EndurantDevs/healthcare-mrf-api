@@ -176,40 +176,77 @@ async def fold_flat_rows_into_factored_stage(
 
 async def _insert_merged_factored_offices(connection, source_mem, target_mem) -> None:
     """Aggregate duplicate `(office, network_set_id)` rows while preserving uniform per-set multiplicity."""
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    started = time.monotonic()
     await connection.execute(
         f"""INSERT INTO {target_mem}(provider_system,provider_id,location_id,network_set_id,membership_rows)
         SELECT provider_system,provider_id,location_id,network_set_id,sum(membership_rows)::bigint
         FROM {source_mem}
         GROUP BY provider_system,provider_id,location_id,network_set_id"""
     )
+    log_substep_elapsed("factored_merge", time.monotonic() - started)
 
 
 async def _create_factored_indexes(connection, target_sets: str, target_mem: str) -> None:
     """Create primary keys and serving indexes on factored membership tables."""
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    started = time.monotonic()
     await connection.execute(f"ALTER TABLE {target_sets} ADD PRIMARY KEY (network_set_id)")
+    log_substep_elapsed("factored_sets_pk", time.monotonic() - started)
     has_int_gin = await connection.fetchval(
         "SELECT EXISTS(SELECT 1 FROM pg_opclass c JOIN pg_namespace n ON n.oid=c.opcnamespace "
         "WHERE n.nspname='public' AND c.opcname='gin__int_ops')"
     )
     gin_opclass = " public.gin__int_ops" if has_int_gin else ""
+    started = time.monotonic()
     await connection.execute(
         f"CREATE INDEX {FACTORED_SET_DICT_TABLE}_network_ids_idx ON {target_sets} USING gin (network_ids{gin_opclass})"
     )
+    log_substep_elapsed("factored_sets_gin", time.monotonic() - started)
+    started = time.monotonic()
     await connection.execute(
         f"ALTER TABLE {target_mem} ADD PRIMARY KEY (provider_system,provider_id,location_id,network_set_id)"
     )
+    log_substep_elapsed("factored_mem_pk", time.monotonic() - started)
+    started = time.monotonic()
     await connection.execute(
         f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_set_provider_idx "
         f"ON {target_mem} (network_set_id, provider_system, provider_id)"
     )
+    log_substep_elapsed("factored_mem_set_idx", time.monotonic() - started)
+    started = time.monotonic()
     await connection.execute(
         f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx "
         f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id)'
     )
+    log_substep_elapsed("factored_mem_prov_idx", time.monotonic() - started)
+
+
+async def _verify_factored_composition(connection, target_mem: str, target_sets: str, receipt) -> None:
+    """Verify factored effective row accounting and set divisibility, logging outcome after validation."""
+    from process.registry_network_import_progress import log_substep_elapsed
+    from process.registry_source_retention import RegistrySourceRetentionError
+
+    started = time.monotonic()
+    counts = await fetch_parallel_row(
+        connection,
+        f"""SELECT COALESCE(sum(m.membership_rows),0)::bigint AS effective_rows,
+          EXISTS(SELECT 1 FROM {target_mem} m2 LEFT JOIN {target_sets} s USING(network_set_id)
+            WHERE s.network_set_id IS NULL OR m2.membership_rows % cardinality(s.network_ids) <> 0)
+            AS has_invalid_set
+        FROM {target_mem} m""",
+    )
+    if counts["effective_rows"] != receipt["effective_rows"] or counts["has_invalid_set"]:
+        log_substep_elapsed("factored_verify", time.monotonic() - started, outcome="failed")
+        raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
+    log_substep_elapsed("factored_verify", time.monotonic() - started)
 
 
 async def materialize_factored_composition(connection, schema_name: str, source_stage, command_stage, receipt) -> None:
     """Materialize factored effective memberships (`revision = 3`) without expanding flat rows."""
+    from process.registry_network_import_progress import log_substep_elapsed
     from process.registry_source_retention import (
         ADDED_MEMBERSHIP_TABLE,
         SUPPRESSED_SOURCE_TABLE,
@@ -243,24 +280,19 @@ async def materialize_factored_composition(connection, schema_name: str, source_
             ("max_parallel_maintenance_workers", "8"),
         ),
     ):
+        started = time.monotonic()
         await connection.execute(
             f"INSERT INTO {target_sets}(network_set_id,network_ids) "
             f"SELECT network_set_id,network_ids FROM {source_sets}"
         )
+        log_substep_elapsed("factored_sets_insert", time.monotonic() - started)
         await _insert_merged_factored_offices(connection, source_mem, target_mem)
         await _create_factored_indexes(connection, target_sets, target_mem)
+        started = time.monotonic()
         await connection.execute(f"ANALYZE {target_sets}")
         await connection.execute(f"ANALYZE {target_mem}")
-        counts = await fetch_parallel_row(
-            connection,
-            f"""SELECT COALESCE(sum(m.membership_rows),0)::bigint AS effective_rows,
-              EXISTS(SELECT 1 FROM {target_mem} m2 LEFT JOIN {target_sets} s USING(network_set_id)
-                WHERE s.network_set_id IS NULL OR m2.membership_rows % cardinality(s.network_ids) <> 0)
-                AS has_invalid_set
-            FROM {target_mem} m""",
-        )
-        if counts["effective_rows"] != receipt["effective_rows"] or counts["has_invalid_set"]:
-            raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
+        log_substep_elapsed("factored_analyze", time.monotonic() - started)
+        await _verify_factored_composition(connection, target_mem, target_sets, receipt)
 
 
 async def verify_factored_retention_rows(connection, copy_target, candidate, receipt, *, source_stage=None) -> None:

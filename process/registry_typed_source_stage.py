@@ -606,9 +606,20 @@ async def combine_typed_source_stages(
     )
 
 
+async def _timed_execute(connection, label: str, sql: str) -> None:
+    """Execute one SQL statement and record its monotonic elapsed seconds under a fixed label."""
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    started = time.monotonic()
+    await connection.execute(sql)
+    log_substep_elapsed(label, time.monotonic() - started)
+
+
 async def _copy_typed_offices(connection, copy_target, stage):
+    """Copy staged office bindings into the candidate schema and build serving indexes."""
     from process.network_initial_source_office_bindings import _copy_bindings
     from process.network_phase_transactions import build_settings_scope
+    from process.registry_network_import_progress import log_substep_elapsed
 
     target_relation = _identifier(copy_target.schema_name) + ".provider_location_binding"
     index = _identifier(copy_target.schema_name) + ".typed_office_location_idx"
@@ -623,19 +634,24 @@ async def _copy_typed_offices(connection, copy_target, stage):
             " WITH (autovacuum_enabled = false)"
         )
         async with build_settings_scope(connection):
-            await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation}")
-            await connection.execute(
-                f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
+            await _timed_execute(
+                connection, "bindings_insert", f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation}"
             )
-            await connection.execute(
-                "CREATE INDEX typed_office_location_idx ON "
-                + target_relation
-                + "(location_key,provider_system,provider_id)"
+            await _timed_execute(
+                connection,
+                "bindings_pk",
+                f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)",
             )
-            await connection.execute("ANALYZE " + target_relation)
+            await _timed_execute(
+                connection,
+                "bindings_loc_idx",
+                f"CREATE INDEX typed_office_location_idx ON {target_relation}(location_key,provider_system,provider_id)",
+            )
+            await _timed_execute(connection, "bindings_analyze", "ANALYZE " + target_relation)
         return
     await _copy_bindings(connection, copy_target, ())
     async with build_settings_scope(connection):
+        started = time.monotonic()
         require(
             not await connection.fetchval(
                 "SELECT EXISTS(SELECT FROM "
@@ -646,16 +662,19 @@ async def _copy_typed_offices(connection, copy_target, stage):
             ),
             "office_collision",
         )
-        await connection.execute(
-            f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation} ON CONFLICT DO NOTHING"
+        log_substep_elapsed("bindings_collision_check", time.monotonic() - started)
+        await _timed_execute(
+            connection,
+            "bindings_insert",
+            f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation} ON CONFLICT DO NOTHING",
         )
         if await connection.fetchval("SELECT to_regclass($1)", index) is None:
-            await connection.execute(
-                "CREATE INDEX typed_office_location_idx ON "
-                + target_relation
-                + "(location_key,provider_system,provider_id)"
+            await _timed_execute(
+                connection,
+                "bindings_loc_idx",
+                f"CREATE INDEX typed_office_location_idx ON {target_relation}(location_key,provider_system,provider_id)",
             )
-        await connection.execute("ANALYZE " + target_relation)
+        await _timed_execute(connection, "bindings_analyze", "ANALYZE " + target_relation)
 
 
 async def record_typed_source_offices(
