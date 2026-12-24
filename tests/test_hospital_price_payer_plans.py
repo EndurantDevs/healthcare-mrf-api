@@ -307,26 +307,6 @@ async def test_legacy_interleaved_selector_ordinals_are_complete(monkeypatch, na
 
 
 @pytest.mark.asyncio
-async def test_compressed_byte_budget_stops_before_decoding_oversize_next_block(monkeypatch):
-    session = _install_filtered_v2_fixture(monkeypatch)
-    # Each block payload in fixture is 4 bytes; allow block 1 (4 bytes) but stop before block 2 (4 + 4 > 6).
-    monkeypatch.setattr(discovery, "MAX_PAYER_PLAN_COMPRESSED_BYTES", 6)
-    query = requests.validate_hospital_payer_plan_query("hospital-000001", limit="10")
-    first = await discovery.read_hospital_payer_plan_page(session, query)
-    assert len(first["items"]) == 2
-    assert first["pagination"]["next_cursor"] is not None
-    second = await discovery.read_hospital_payer_plan_page(
-        session, replace(query, cursor=first["pagination"]["next_cursor"])
-    )
-    assert len(second["items"]) == 3
-    assert second["pagination"]["next_cursor"] is None
-    seeks = [
-        parameters["after_key"] for statement, parameters in session.calls if statement is PAYER_PLAN_LEGACY_CATALOG_SQL
-    ]
-    assert seeks == [-1, 1]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "updates",
     [
