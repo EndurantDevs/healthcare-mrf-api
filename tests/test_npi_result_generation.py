@@ -211,6 +211,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261219120000_provider_quality_v50_episodes_and_affiliations",
     "20261220030000_grant_address_alias_artifact_state_reader",
     "20261222180000_grant_terminology_and_places_reader",
+    "20261224010000_custom_import_edition_copy",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",
