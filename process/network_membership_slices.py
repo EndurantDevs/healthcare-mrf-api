@@ -354,10 +354,12 @@ async def _office_relation(connection, copy_target, address_source, office_sourc
     return compact_base_relation_sql(office_sources), relation
 
 
-async def _finish_slice_relations(connection, copy_target, work_table, *, typed=False, independent=False):
+async def _finish_slice_relations(
+    connection, copy_target, work_table, *, typed=False, independent=False, has_external_writes=False
+):
     """Index and analyze only the completed candidate before recording its relations."""
     from process.network_geo_search_parallel import GeoIndexJob, parallel_index_job_count
-    from process.network_phase_transactions import build_settings_scope
+    from process.network_phase_transactions import build_settings_scope, commit_phase_delta
 
     schema = _identifier(copy_target.schema_name)
     if independent:
@@ -382,6 +384,8 @@ async def _finish_slice_relations(connection, copy_target, work_table, *, typed=
             ),
         )
         if not await parallel_index_job_count(connection, dict_jobs, max_workers=3):
+            if has_external_writes and not await commit_phase_delta(connection):
+                raise NetworkMembershipSliceError("Coordinator snapshot refresh failed after parallel v2 slice COPY")
             async with build_settings_scope(connection, extra_settings=(("max_parallel_maintenance_workers", "4"),)):
                 for job in dict_jobs:
                     await connection.execute(job.statement)
@@ -522,6 +526,52 @@ async def _lock_slice_inputs(connection, schema, candidate):
     await connection.execute(f"LOCK TABLE {schema}.network_membership,{schema}.provider_location_binding IN SHARE MODE")
 
 
+@dataclass(frozen=True, slots=True)
+class _SliceBuildCounts:
+    carried_slices: int
+    total_slices: int
+    reused_slices: int
+    copied_rows: int
+    distinct_memberships: int
+    removed_slices: int
+    has_external_writes: bool
+
+
+async def _populate_and_verify_slices(
+    connection, copy_target, work_table, accounting, previous_table, *, affected_table, is_typed, is_independent
+) -> _SliceBuildCounts:
+    from process.network_factored_membership import PreparedFactoredSlices
+    from process.network_factored_slice_parallel import prepare_v2_slices_factored_parallel
+
+    schema = _identifier(copy_target.schema_name)
+    if isinstance(work_table, PreparedFactoredSlices) and work_table.is_precreated_parallel_v2:
+        if not is_independent or previous_table is not None or affected_table is not None:
+            raise NetworkMembershipSliceError("Pre-created parallel v2 tables require independent factored facts")
+        total_slices, copied_rows, distinct_memberships = await prepare_v2_slices_factored_parallel(
+            connection,
+            copy_target,
+            work_table,
+            expected_offices=int(accounting["matched_locations"]),
+            expected_edges=int(accounting["distinct_memberships"]),
+        )
+        return _SliceBuildCounts(0, total_slices, 0, copied_rows, distinct_memberships, 0, True)
+    carried_slices, total_slices, reused_slices, copied_rows = await _populate_slice_storage(
+        connection,
+        copy_target,
+        work_table,
+        previous_table,
+        affected_table=affected_table,
+        is_typed=is_typed,
+        is_independent=is_independent,
+    )
+    distinct_memberships, removed_slices = await _slice_accounting_summary(
+        connection, schema, copy_target, previous_table, copied_rows
+    )
+    return _SliceBuildCounts(
+        carried_slices, total_slices, reused_slices, copied_rows, distinct_memberships, removed_slices, False
+    )
+
+
 async def _prepare_slices(
     connection, copy_target, address_source, previous, affected, control_schema, office_sources, prepared_work=None
 ):
@@ -539,27 +589,27 @@ async def _prepare_slices(
         previous_table = await _pin_previous(connection, previous, copy_target)
         affected_table = await _pin_affected(connection, affected, copy_target, previous)
         work_table, accounting, is_typed = await _slice_facts(
-            connection,
-            candidate,
-            (schema, copy_target, address_source),
-            affected_table,
-            office_sources,
-            prepared_work,
+            connection, candidate, (schema, copy_target, address_source), affected_table, office_sources, prepared_work
         )
-        carried_slices, total_slices, reused_slices, copied_rows = await _populate_slice_storage(
+        counts = await _populate_and_verify_slices(
             connection,
             copy_target,
             work_table,
+            accounting,
             previous_table,
             affected_table=affected_table,
             is_typed=is_typed,
             is_independent=is_independent,
         )
-        distinct_memberships, removed_slices = await _slice_accounting_summary(
-            connection, schema, copy_target, previous_table, copied_rows
-        )
         drop_work = None if isinstance(work_table, PreparedFactoredSlices) else work_table
-        await _finish_slice_relations(connection, copy_target, drop_work, typed=is_typed, independent=is_independent)
+        await _finish_slice_relations(
+            connection,
+            copy_target,
+            drop_work,
+            typed=is_typed,
+            independent=is_independent,
+            has_external_writes=counts.has_external_writes,
+        )
     contract_version = SLICE_CONTRACT_VERSION_V2 if is_independent else SLICE_CONTRACT_VERSION
     edge_table = "network_office_dict" if is_independent else "network_office_edge"
     return NetworkMembershipSliceReceipt(
@@ -567,13 +617,13 @@ async def _prepare_slices(
         address_source.generation_id,
         contract_version,
         candidate["accepted_rows"],
-        distinct_memberships,
+        counts.distinct_memberships,
         accounting["matched_locations"],
-        total_slices + carried_slices,
-        reused_slices + carried_slices,
-        total_slices - reused_slices,
-        removed_slices,
-        copied_rows,
+        counts.total_slices + counts.carried_slices,
+        counts.reused_slices + counts.carried_slices,
+        counts.total_slices - counts.reused_slices,
+        counts.removed_slices,
+        counts.copied_rows,
         CompactAddressRelation(copy_target.schema_name, "network_slice_ref"),
         CompactAddressRelation(copy_target.schema_name, edge_table),
     )
