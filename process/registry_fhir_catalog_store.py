@@ -796,12 +796,29 @@ _AUTOMATIC_BINDING_FILTER = (
 )
 
 
-def _copy_sql(previous_schema, candidate_schema, table, *, skip_automatic_bindings=False):
+def _binding_document_copy_expr(*, current_status_param: int | None) -> str:
+    if current_status_param is None:
+        return 'document_json||\'{"status":"last_good"}\'::jsonb'
+    return (
+        "document_json||CASE WHEN NOT(document_json->'source_scope' ? 'insurance_plan_id') "
+        f"AND split_part(document_json->>'evidence_id',':',1)=ANY(${current_status_param}::text[]) "
+        'THEN \'{"status":"current"}\'::jsonb ELSE \'{"status":"last_good"}\'::jsonb END'
+    )
+
+
+def _copy_sql(
+    previous_schema,
+    candidate_schema,
+    table,
+    *,
+    skip_automatic_bindings=False,
+    current_status_param: int | None = None,
+):
     columns = TABLE_COLUMNS[table]
     expressions = [
         "$1::text"
         if name == "metadata_generation"
-        else 'document_json||\'{"status":"last_good"}\'::jsonb'
+        else _binding_document_copy_expr(current_status_param=current_status_param)
         if table.endswith("_binding") and name == "document_json"
         else name
         for name in columns
@@ -951,6 +968,15 @@ async def _copy_observation_rows(connection, candidate_schema, donor_schema, req
     return generations
 
 
+def _validated_generation_tuple(generations) -> tuple[str, ...]:
+    validated_generations = tuple(generations)
+    for generation in validated_generations:
+        _digest(generation)
+    if len(validated_generations) > 10000:
+        _invalid("bounds_invalid")
+    return validated_generations
+
+
 async def copy_fhir_catalog_snapshot(
     connection,
     previous_snapshot,
@@ -960,15 +986,13 @@ async def copy_fhir_catalog_snapshot(
     loader_role,
     control_schema,
     skip_automatic_binding_generations=(),
+    current_status_generations=(),
 ):
     """Carry validated named metadata tables forward set-based while preserving retained generations."""
     _transaction(connection)
     _digest(metadata_generation)
-    skipped_generations = tuple(skip_automatic_binding_generations)
-    for generation in skipped_generations:
-        _digest(generation)
-    if len(skipped_generations) > 10000:
-        _invalid("bounds_invalid")
+    skipped_generations = _validated_generation_tuple(skip_automatic_binding_generations)
+    current_generations = _validated_generation_tuple(current_status_generations)
     namespace = _target(copy_target)
     previous = storage_identifier(previous_snapshot["schema_name"])
     if previous == namespace:
@@ -983,8 +1007,20 @@ async def copy_fhir_catalog_snapshot(
                 "registry_fhir_catalog_source",
                 "registry_fhir_catalog_observation",
             }
-            copy_query = _copy_sql(previous, namespace, table, skip_automatic_bindings=use_skip_filter)
-            arguments = (metadata_generation, list(skipped_generations)) if use_skip_filter else (metadata_generation,)
+            use_current_status = table == "registry_fhir_catalog_binding" and bool(current_generations)
+            current_param = (3 if use_skip_filter else 2) if use_current_status else None
+            copy_query = _copy_sql(
+                previous,
+                namespace,
+                table,
+                skip_automatic_bindings=use_skip_filter,
+                current_status_param=current_param,
+            )
+            arguments: list = [metadata_generation]
+            if use_skip_filter:
+                arguments.append(list(skipped_generations))
+            if use_current_status:
+                arguments.append(list(current_generations))
             command_status = await connection.execute(copy_query, *arguments)
             accounting_by_name["affected_rows"] += int(command_status.rsplit(" ", 1)[-1])
         totals_summary = await connection.fetchrow(_previous_totals_sql(previous, table_names))

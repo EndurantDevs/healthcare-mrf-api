@@ -567,6 +567,226 @@ async def test_reuse_after_fresh_binding_resolution_matches_full_source_projecti
         assert await fixture.connection.fetch(query) == expected
 
 
+async def _setup_in_place_reuse_case(fixture):
+    """Build a sealed source catalog and matching disposition for in-place reuse tests."""
+    grant = await _registry(fixture)
+    original = await _initial_catalog(fixture, grant)
+    descriptor = _edition_descriptor("edition-one")
+    generation = fhir_catalog_source_generation(descriptor)
+    disposition = FHIRCatalogSourceDisposition(
+        descriptor["endpoint_id"],
+        "edition-one",
+        tuple(descriptor["source_aliases"]),
+        len(descriptor["source_aliases"]),
+        "accepted",
+        None,
+        descriptor,
+        ACCEPTED_AT,
+    )
+    return grant, original, generation, disposition
+
+
+async def _fetch_candidate_projection_tables(connection, schema_name: str):
+    return (
+        await connection.fetch(f"SELECT * FROM {schema_name}.registry_fhir_catalog_network ORDER BY network_id"),
+        await connection.fetch(f"SELECT * FROM {schema_name}.registry_fhir_catalog_binding ORDER BY binding_id"),
+        await connection.fetch(
+            f"SELECT * FROM {schema_name}.registry_fhir_catalog_relationship ORDER BY relationship_id"
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_in_place_reuse_skips_rewrites_for_unchanged_source(metadata_custody, monkeypatch):
+    """Unchanged published sources copied with current status reuse in place with zero rewrites."""
+    fixture = metadata_custody
+    grant, original, generation, disposition = await _setup_in_place_reuse_case(fixture)
+    candidate = await _new_catalog_target(fixture)
+    snapshot = await _snapshot(fixture, candidate, grant, original.snapshot["source_vector_json"])
+    async with fixture.connection.transaction():
+        await copy_fhir_catalog_snapshot(
+            fixture.connection,
+            original.sealed,
+            candidate,
+            snapshot["metadata_generation"],
+            loader_role=fixture.roles["loader"],
+            control_schema=fixture.control_schema,
+            current_status_generations=(generation,),
+        )
+        assert (
+            await sync._update_binding_statuses(fixture.connection, candidate, {generation: disposition}) == "UPDATE 0"
+        )
+        with monkeypatch.context() as ctx:
+
+            async def _forbid(*_args, **_kwargs):
+                raise AssertionError("in-place reuse must not rewrite unchanged published source rows")
+
+            ctx.setattr(sync, "_replace_observed_bindings", _forbid)
+            ctx.setattr(sync, "_write_network_projection", _forbid)
+            ctx.setattr(sync, "_copy_matching_source_relationships", _forbid)
+            with sync._catalog_projection_inputs(fixture.connection, candidate, original.sealed, snapshot):
+                reused = await project_fhir_catalog_source(
+                    fixture.connection,
+                    candidate,
+                    disposition,
+                    snapshot,
+                    grant=grant,
+                    loader_role=fixture.roles["loader"],
+                )
+        assert reused["reused_organizations"] is True
+        assert reused["reused_relationships"] == reused["relationships"] == 6
+
+
+@pytest.mark.asyncio
+async def test_in_place_reuse_falls_back_on_network_and_relationship_drift(metadata_custody):
+    """Network drift, missing relationships, and equal-count relationship column drift all fall back cleanly."""
+    fixture = metadata_custody
+    grant, original, generation, disposition = await _setup_in_place_reuse_case(fixture)
+    options_by_name = dict(grant=grant, loader_role=fixture.roles["loader"])
+    candidate = await _new_catalog_target(fixture)
+    snapshot = await _snapshot(fixture, candidate, grant, original.snapshot["source_vector_json"])
+    async with fixture.connection.transaction():
+        await copy_fhir_catalog_snapshot(
+            fixture.connection,
+            original.sealed,
+            candidate,
+            snapshot["metadata_generation"],
+            loader_role=fixture.roles["loader"],
+            control_schema=fixture.control_schema,
+            current_status_generations=(generation,),
+        )
+        expected_tables = await _fetch_candidate_projection_tables(fixture.connection, candidate.schema_name)
+        drift_cases = (
+            (
+                f"UPDATE {candidate.schema_name}.registry_fhir_catalog_network SET display_name='Stale Name' WHERE network_id=7",
+                (),
+                False,
+            ),
+            (
+                f"UPDATE {candidate.schema_name}.registry_fhir_catalog_relationship SET company_search='stale' "
+                f"WHERE relationship_id=(SELECT relationship_id FROM {candidate.schema_name}.registry_fhir_catalog_relationship "
+                "WHERE source_generation=$1 ORDER BY relationship_id LIMIT 1)",
+                (generation,),
+                True,
+            ),
+            (
+                f"DELETE FROM {candidate.schema_name}.registry_fhir_catalog_relationship "
+                f"WHERE relationship_id=(SELECT relationship_id FROM {candidate.schema_name}.registry_fhir_catalog_relationship "
+                "WHERE source_generation=$1 LIMIT 1)",
+                (generation,),
+                True,
+            ),
+        )
+        for drift_sql, drift_args, should_reuse_orgs in drift_cases:
+            await fixture.connection.execute(drift_sql, *drift_args)
+            with sync._catalog_projection_inputs(fixture.connection, candidate, original.sealed, snapshot):
+                repaired = await project_fhir_catalog_source(
+                    fixture.connection, candidate, disposition, snapshot, **options_by_name
+                )
+            assert bool(repaired.get("reused_organizations")) is should_reuse_orgs
+            assert repaired["reused_relationships"] == 6
+            assert (
+                await _fetch_candidate_projection_tables(fixture.connection, candidate.schema_name) == expected_tables
+            )
+
+
+@pytest.mark.asyncio
+async def test_in_place_reuse_falls_back_on_partial_multipage_binding_drift(metadata_custody, monkeypatch):
+    """Multi-page source reuses matching page 1 and rewrites only drifted page 2, then restores relationships."""
+    fixture = metadata_custody
+    grant, original, generation, disposition = await _setup_in_place_reuse_case(fixture)
+    candidate = await _new_catalog_target(fixture)
+    snapshot = await _snapshot(fixture, candidate, grant, original.snapshot["source_vector_json"])
+    async with fixture.connection.transaction():
+        await copy_fhir_catalog_snapshot(
+            fixture.connection,
+            original.sealed,
+            candidate,
+            snapshot["metadata_generation"],
+            loader_role=fixture.roles["loader"],
+            control_schema=fixture.control_schema,
+            current_status_generations=(generation,),
+        )
+        _, expected_bnds, expected_rels = await _fetch_candidate_projection_tables(
+            fixture.connection, candidate.schema_name
+        )
+        monkeypatch.setattr(sync, "PAGE_ROWS", 1)
+        original_replace = sync._replace_observed_bindings
+        replace_calls: list[int] = []
+
+        async def _counting_replace(*args, **kwargs):
+            replace_calls.append(1)
+            return await original_replace(*args, **kwargs)
+
+        monkeypatch.setattr(sync, "_replace_observed_bindings", _counting_replace)
+        await fixture.connection.execute(
+            f"UPDATE {candidate.schema_name}.registry_fhir_catalog_binding SET network_id=99999 "
+            "WHERE document_json->>'source_key'='network-old'"
+        )
+        with sync._catalog_projection_inputs(fixture.connection, candidate, original.sealed, snapshot):
+            repaired_partial = await project_fhir_catalog_source(
+                fixture.connection, candidate, disposition, snapshot, grant=grant, loader_role=fixture.roles["loader"]
+            )
+        assert not repaired_partial.get("reused_organizations")
+        assert len(replace_calls) == 1
+        _, actual_bnds, actual_rels = await _fetch_candidate_projection_tables(
+            fixture.connection, candidate.schema_name
+        )
+        assert actual_bnds == expected_bnds
+        assert actual_rels == expected_rels
+
+
+@pytest.mark.asyncio
+async def test_copy_snapshot_combines_skip_and_current_status_filters(metadata_custody):
+    """Combined skip_automatic_binding_generations and current_status_generations binds $2 and $3 accurately."""
+    fixture = metadata_custody
+    grant, original, generation, disposition = await _setup_in_place_reuse_case(fixture)
+    copy_options_by_name = dict(loader_role=fixture.roles["loader"], control_schema=fixture.control_schema)
+    # Copy with an unrelated skip generation: keeps active generation's bindings with status='current'.
+    keep_candidate = await _new_catalog_target(fixture)
+    keep_snapshot = await _snapshot(fixture, keep_candidate, grant, original.snapshot["source_vector_json"])
+    async with fixture.connection.transaction():
+        await copy_fhir_catalog_snapshot(
+            fixture.connection,
+            original.sealed,
+            keep_candidate,
+            keep_snapshot["metadata_generation"],
+            skip_automatic_binding_generations=("f" * 64,),
+            current_status_generations=(generation,),
+            **copy_options_by_name,
+        )
+        statuses = await fixture.connection.fetch(
+            f"SELECT document_json->>'status' AS status FROM {keep_candidate.schema_name}.registry_fhir_catalog_binding "
+            "WHERE document_json->'source_scope'->>'source_generation'=$1",
+            generation,
+        )
+        assert len(statuses) == 3
+        assert {entry["status"] for entry in statuses} == {"current"}
+        assert (
+            await sync._update_binding_statuses(fixture.connection, keep_candidate, {generation: disposition})
+            == "UPDATE 0"
+        )
+    # Non-vacuous skip filter: skipping the active generation drops its automatic bindings cleanly.
+    skip_candidate = await _new_catalog_target(fixture)
+    skip_snapshot = await _snapshot(fixture, skip_candidate, grant, original.snapshot["source_vector_json"])
+    async with fixture.connection.transaction():
+        await copy_fhir_catalog_snapshot(
+            fixture.connection,
+            original.sealed,
+            skip_candidate,
+            skip_snapshot["metadata_generation"],
+            skip_automatic_binding_generations=(generation,),
+            current_status_generations=(generation,),
+            **copy_options_by_name,
+        )
+        remaining = await fixture.connection.fetchval(
+            f"SELECT count(*) FROM {skip_candidate.schema_name}.registry_fhir_catalog_binding "
+            "WHERE document_json->'source_scope'->>'source_generation'=$1",
+            generation,
+        )
+        assert remaining == 0
+
+
 def test_derived_projection_reuse_requires_exact_inputs_and_an_exclusive_source_domain():
     entry_by_field = {"source_generation": "a" * 64, "source_id": "test", "status": "current"}
     previous_by_field = dict(
