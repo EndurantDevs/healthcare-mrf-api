@@ -179,8 +179,9 @@ async def _approved_office_keys(connection, approved):
     if isinstance(approved, _PreparedBindingRows):
         if approved.count == 0:
             return []
+        where_clause = f" WHERE {approved.slot_filter()}" if approved.slot is not None else ""
         return await connection.fetchval(
-            f"SELECT coalesce(array_agg(DISTINCT source_key),ARRAY[]::text[]) FROM {approved.relation}"
+            f"SELECT coalesce(array_agg(DISTINCT source_key),ARRAY[]::text[]) FROM {approved.relation}{where_clause}"
         )
     return list(dict.fromkeys(approved))
 
@@ -241,7 +242,10 @@ async def _office_inputs_sql(connection, stage, mapping, approved):
     if isinstance(approved, _PreparedBindingRows):
         if approved.count == 0:
             return
-        approved_subquery = f'(SELECT DISTINCT source_key COLLATE "C" AS source_key FROM {approved.relation})'
+        where_clause = f" WHERE {approved.slot_filter()}" if approved.slot is not None else ""
+        approved_subquery = (
+            f'(SELECT DISTINCT source_key COLLATE "C" AS source_key FROM {approved.relation}{where_clause})'
+        )
         arguments = ()
     else:
         approved_keys = list(dict.fromkeys(approved))
@@ -491,11 +495,58 @@ async def _approved_graph_keys(connection, bindings, arguments, *, allow_empty=F
 class _PreparedBindingRows:
     relation: str
     count: int
+    owned_table: str | None = None
+    slot: int | None = None
+
+    def projected_relation(self) -> str:
+        """Return a 3-column `(source_key, source_generation, network_id)` relation scoped to this graph."""
+        if self.slot is None:
+            return self.relation
+        return (
+            "(SELECT source_key,source_generation,effective_network_id AS network_id "
+            f"FROM {self.relation} WHERE slot={int(self.slot)})"
+        )
+
+    def network_id_column(self) -> str:
+        """Return the network identifier column name in the backing relation."""
+        return "network_id" if self.slot is None else "effective_network_id"
+
+    def slot_filter(self) -> str:
+        """Return the slot predicate when backed by a shared batch binding table."""
+        return "" if self.slot is None else f"slot={int(self.slot)}"
+
+
+def _reuse_prepared_binding_slot(arguments, catalog_slot):
+    """Validate and return a direct shared-batch binding handle without creating a per-graph temp table."""
+    from process.registry_imported_catalog_bindings import _FHIRBindingSlot
+
+    if (
+        type(catalog_slot) is not _FHIRBindingSlot
+        or type(catalog_slot.slot) is not int
+        or catalog_slot.slot < 0
+        or catalog_slot.generation is None
+        or catalog_slot.binding_count is None
+        or catalog_slot.is_typed_scope_valid is None
+    ):
+        return None
+    require(
+        len(arguments) == 8
+        and tuple(arguments[:7]) == (catalog_slot.approved.approved_revision, *catalog_slot.coordinates.sql_parameters)
+        and catalog_slot.generation == arguments[-1]
+        and catalog_slot.is_typed_scope_valid is True,
+        "approved_catalog_scope",
+    )
+    return (
+        _PreparedBindingRows(
+            catalog_slot.relation, catalog_slot.binding_count, owned_table=None, slot=catalog_slot.slot
+        ),
+        (arguments[-1],),
+    )
 
 
 def _mapping_binding_rows(bindings):
     if isinstance(bindings, _PreparedBindingRows):
-        return bindings.relation
+        return bindings.projected_relation()
     return (
         "(WITH " + bindings + " SELECT record_json->>'source_key' AS source_key, "
         "record_json->'source_scope_json'->>'source_generation' AS source_generation, network_id "
@@ -508,9 +559,14 @@ def _binding_lifetime(connection):
     return "" if is_phase_pinned(connection) else " ON COMMIT DROP"
 
 
-async def _prepare_mapping_bindings(connection, bindings, arguments, *, typed):
+async def _prepare_mapping_bindings(connection, bindings, arguments, *, typed, catalog_slot=None):
+    """Validate and bind one graph's approved network keys, reusing a verified batch slot when available."""
     from process.registry_imported_catalog_bindings import require_valid_catalog_bindings
 
+    if typed:
+        reused = _reuse_prepared_binding_slot(arguments, catalog_slot)
+        if reused is not None:
+            return reused
     relation = "pg_temp." + _identifier("typed_network_bindings_" + uuid4().hex)
     async with optional_build_settings_scope(connection):
         if typed:
@@ -557,7 +613,7 @@ async def _prepare_mapping_bindings(connection, bindings, arguments, *, typed):
             )
         await connection.execute("CREATE INDEX ON " + relation + "(source_key,source_generation)")
         await connection.execute("ANALYZE " + relation)
-    return _PreparedBindingRows(relation, selected["binding_count"]), (arguments[-1],)
+    return _PreparedBindingRows(relation, selected["binding_count"], owned_table=relation), (arguments[-1],)
 
 
 async def _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pair_mapper):
@@ -567,10 +623,12 @@ async def _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pai
     async with optional_build_settings_scope(connection):
         if isinstance(bindings, _PreparedBindingRows):
             if bindings.count > 0:
+                slot_clause = f"{bindings.slot_filter()} AND " if bindings.slot is not None else ""
+                net_col = bindings.network_id_column()
                 await copy_from_query_to_consumer(
                     connection,
-                    f"SELECT source_key::text,network_id::integer FROM {bindings.relation} WHERE source_generation=$1::text "
-                    'ORDER BY source_key COLLATE "C",network_id',
+                    f"SELECT source_key::text,{net_col}::integer FROM {bindings.relation} "
+                    f'WHERE {slot_clause}source_generation=$1::text ORDER BY source_key COLLATE "C",{net_col}',
                     generation,
                     consume=pair_mapper.feed_approved_copy_bytes,
                 )
@@ -808,10 +866,12 @@ async def _map_pair_rows(connection, stage, mapping, bindings, arguments, *, fac
 def _pair_binding_join(bindings, generation_parameter):
     # A hash over a small approval map is bounded by the page size.
     if isinstance(bindings, _PreparedBindingRows) and bindings.count > _PAIR_PAGE_SIZE:
+        slot_clause = f"{bindings.slot_filter()} AND " if bindings.slot is not None else ""
+        net_col = bindings.network_id_column()
         return (
-            " LEFT JOIN LATERAL (SELECT network_id FROM "
+            f" LEFT JOIN LATERAL (SELECT {net_col} AS network_id FROM "
             + bindings.relation
-            + " WHERE source_key=p.network_source_key AND source_generation="
+            + f" WHERE {slot_clause}source_key=p.network_source_key AND source_generation="
             + generation_parameter
             + " OFFSET 0) b ON true "
         )
@@ -1079,7 +1139,9 @@ async def _prepare_mapping_workspace(
         membership_schema=membership_schema,
     )
     if approval.catalog_bindings is not None and table_names is None:
-        bindings, arguments = await _prepare_mapping_bindings(connection, bindings, arguments, typed=use_typed_rows)
+        bindings, arguments = await _prepare_mapping_bindings(
+            connection, bindings, arguments, typed=use_typed_rows, catalog_slot=approval.catalog_slot
+        )
         approved = bindings
     else:
         approved = await _approved_graph_keys(
@@ -1113,6 +1175,21 @@ async def _prepare_mapping_offices(
     return prepared
 
 
+def _has_known_empty_provider_only_roles(stage) -> bool:
+    """Return True when a verified frozen v7 capture proves zero provider_only_roles rows."""
+    from process.network_fhir_typed_hyperedge_mapping import is_frozen_typed_capture_stage
+
+    if not is_frozen_typed_capture_stage(stage):
+        return False
+    stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
+    if "provider_only_roles" not in stage_names:
+        return False
+    capture = getattr(stage, "capture", None)
+    content = capture.get("content") if isinstance(capture, dict) else None
+    provider_only = content.get("provider_only_roles") if isinstance(content, dict) else None
+    return isinstance(provider_only, dict) and type(provider_only.get("rows")) is int and provider_only["rows"] == 0
+
+
 async def _finalize_mapping_record(
     connection,
     prepared,
@@ -1126,9 +1203,12 @@ async def _finalize_mapping_record(
     """Map provider-only rows, verify counters, build mapping metadata, and release office staging."""
     mapping, approval, generation, arguments, bindings = prepared
     stage, approved_source = mapping.source_stage, approval.approved_source
-    mapping.provider_only_rows = await _map_provider_rows(connection, stage, mapping, bindings, arguments)
-    if isinstance(bindings, _PreparedBindingRows) and is_phase_pinned(connection):
-        await connection.execute("DROP TABLE IF EXISTS " + bindings.relation)
+    if _has_known_empty_provider_only_roles(stage):
+        mapping.provider_only_rows = 0
+    else:
+        mapping.provider_only_rows = await _map_provider_rows(connection, stage, mapping, bindings, arguments)
+    if isinstance(bindings, _PreparedBindingRows) and bindings.owned_table is not None and is_phase_pinned(connection):
+        await connection.execute("DROP TABLE IF EXISTS " + bindings.owned_table)
     office_counts = await _require_mapping_counts(
         connection,
         stage,

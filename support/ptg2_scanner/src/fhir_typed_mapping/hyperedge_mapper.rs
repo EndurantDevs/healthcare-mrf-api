@@ -193,6 +193,9 @@ impl TypedHyperedgeMapper {
     }
 
     pub fn feed_approved_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.dictionaries_ready || self.factored.is_some() {
+            return Err("hyperedge inputs cannot be modified after dictionaries are finalized");
+        }
         let map = &mut self.approved_by_key;
         let row_count = &mut self.approved_row_count;
         let has_dup = &mut self.has_duplicate_approved;
@@ -225,6 +228,9 @@ impl TypedHyperedgeMapper {
     }
 
     pub fn feed_offices_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.dictionaries_ready || self.factored.is_some() {
+            return Err("hyperedge inputs cannot be modified after dictionaries are finalized");
+        }
         let offices = &mut self.offices;
         feed_copy_rows(
             &mut self.office_stream,
@@ -246,6 +252,22 @@ impl TypedHyperedgeMapper {
 
     pub fn finish_offices_inner(&self) -> Result<(), &'static str> {
         self.office_stream.require_complete()
+    }
+
+    pub(super) fn has_flat_roles_state(&self) -> bool {
+        !self.roles.is_empty() || self.active_role.is_some()
+    }
+
+    pub(super) fn release_factored_inputs(&mut self) {
+        self.reset_chunk_inner();
+        self.approved_by_key = HashMap::new();
+        self.networks = Vec::new();
+        self.locations = Vec::new();
+        self.raw_net_sets = Vec::new();
+        self.eval_net_sets = Vec::new();
+        self.approved_ids_pool = Vec::new();
+        self.eval_loc_sets = Vec::new();
+        self.offices.drop_lookup_index();
     }
 
     pub fn feed_dictionary_inner(&mut self, kind: &str, chunk: &[u8]) -> Result<(), &'static str> {
@@ -438,6 +460,9 @@ impl TypedHyperedgeMapper {
     }
 
     pub fn feed_roles_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.factored.is_some() {
+            return Err("cannot stream flat roles on a factored hyperedge mapper");
+        }
         if !self.dictionaries_ready {
             return Err("hyperedge dictionaries must be finished before feeding roles");
         }
@@ -691,6 +716,9 @@ impl TypedHyperedgeMapper {
         &mut self,
         max_rows: usize,
     ) -> Result<(Vec<u8>, usize), &'static str> {
+        if self.factored.is_some() {
+            return Err("cannot stream flat roles on a factored hyperedge mapper");
+        }
         self.roles_stream.require_complete()?;
         let limit = max_rows.max(1);
         let single_cap = limit.min(MAX_NORMAL_ROLE_MEMBERSHIPS);

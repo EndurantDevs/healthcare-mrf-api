@@ -1168,6 +1168,172 @@ async def test_frozen_graph_pool_stream_matches_direct_factored_mapping():
         await conn.close()
 
 
+def test_v7_empty_provider_only_roles_fast_skip_predicate():
+    """Only verified frozen v7 captures with provider_only_roles rows == 0 may skip _map_provider_rows."""
+    from process import network_fhir_typed_capture as typed_capture
+    from process import network_fhir_typed_mapping as typed_map
+
+    v7_stage = _FrozenStageStub("schema_v7")
+    v7_stage.names = {**v7_stage.names, "provider_only_roles": "source_provider_only_roles"}
+    anchor = typed_capture.TypedGraphAnchor(str(uuid4()), "2026-06-15T00:00:00.000000+00:00")
+    v7_empty = typed_capture.TypedGraphRead(
+        stage=v7_stage,
+        capture={"graph": {"counts": {}}, "content": {"provider_only_roles": {"rows": 0, "sha256": "0" * 64}}},
+        anchor=anchor,
+    )
+    v7_nonempty = typed_capture.TypedGraphRead(
+        stage=v7_stage,
+        capture={"graph": {"counts": {}}, "content": {"provider_only_roles": {"rows": 3, "sha256": "0" * 64}}},
+        anchor=anchor,
+    )
+    v6_stage = typed_capture.TypedGraphRead(
+        stage=_FrozenStageStub("schema_v6"),
+        capture={"graph": {"counts": {}}, "content": {"cells": {"rows": 5, "sha256": "0" * 64}}},
+        anchor=anchor,
+    )
+    v7_bool_rows = typed_capture.TypedGraphRead(
+        stage=v7_stage,
+        capture={"graph": {"counts": {}}, "content": {"provider_only_roles": {"rows": False, "sha256": "0" * 64}}},
+        anchor=anchor,
+    )
+    assert typed_map._has_known_empty_provider_only_roles(v7_empty) is True
+    assert typed_map._has_known_empty_provider_only_roles(v7_nonempty) is False
+    assert typed_map._has_known_empty_provider_only_roles(v7_bool_rows) is False
+    assert typed_map._has_known_empty_provider_only_roles(v6_stage) is False
+    assert typed_map._has_known_empty_provider_only_roles(v7_stage) is False
+
+
+@pytest.mark.asyncio
+async def test_frozen_graph_split_local_prep_and_chunk_cancel():
+    """Pool streaming prepares local sets off-connection and drains prefetched COPY chunks on error."""
+    from types import SimpleNamespace
+
+    from process import network_fhir_typed_capture as typed_capture
+    from process import network_fhir_typed_hyperedge_mapping as hyperedge_map
+    from process import network_fhir_typed_mapping as typed_map
+
+    mapper_cls = typed_map._native_mapping_class("TypedHyperedgeMapper")
+    interner_cls = typed_map._native_mapping_class("FactoredNetworkSetInterner")
+    if mapper_cls is None or interner_cls is None or not hasattr(mapper_cls, "prepare_factored_local"):
+        pytest.skip("Updated Rust extension unavailable")
+
+    dsn = _test_dsn()
+    schema_name = f"test_split_prep_{uuid4().hex[:8]}"
+    loc_a, loc_b = str(UUID(int=601)), str(UUID(int=602))
+    conn = await asyncpg.connect(dsn)
+    try:
+        await _seed_frozen_hyperedge_schema(conn, schema_name, loc_a, loc_b)
+        frozen_read = typed_capture.TypedGraphRead(
+            stage=_FrozenStageStub(schema_name),
+            capture={"graph": {"counts": {}}},
+            anchor=typed_capture.TypedGraphAnchor(str(uuid4()), "2026-06-15T00:00:00.000000+00:00"),
+        )
+        mapper = mapper_cls("gen-split")
+        async with conn.transaction():
+            await conn.execute(
+                "CREATE TEMP TABLE pg_temp.t_app2 (source_key text, source_generation text, network_id integer) ON COMMIT DROP;"
+                "INSERT INTO pg_temp.t_app2 VALUES ('net-a','gen-split',10), ('net-b','gen-split',20);"
+                "CREATE TEMP TABLE pg_temp.t_bind2 (provider_system text, provider_id text, location_id uuid) ON COMMIT DROP;"
+                f"INSERT INTO pg_temp.t_bind2 VALUES ('npi','1234567893','{loc_a}'::uuid), ('npi','1245319599','{loc_b}'::uuid);"
+            )
+            stub = SimpleNamespace(
+                table_names={"memberships": "t_mem_unused"},
+                relation=lambda kind: "pg_temp.t_bind2" if kind == "bindings" else "pg_temp.t_mem_unused",
+            )
+            await typed_map._load_pair_mapper_inputs(
+                conn, stub, typed_map._PreparedBindingRows("pg_temp.t_app2", 2), ("gen-split",), mapper
+            )
+            async with _pool_factory(dsn)(max_workers=2) as pool:
+                assert await hyperedge_map.has_streamed_frozen_graph_on_pool(pool, frozen_read, mapper) is True
+            assert mapper.is_factored_locally_prepared() is True
+
+            class _FailingCopyConnection:
+                async def copy_to_table(self, *args, **kwargs):
+                    raise RuntimeError("injected_copy_failure")
+
+            with pytest.raises(RuntimeError, match="injected_copy_failure"):
+                await hyperedge_map.finish_factored_hyperedge_mapper(
+                    _FailingCopyConnection(), stub, mapper, interner_cls()
+                )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await conn.close()
+
+
+class _BlockingChunkMapper:
+    """Test double that pauses the second prefetched COPY chunk on a threading.Event."""
+
+    def __init__(self, entered, release, finished):
+        self.chunk_calls = 0
+        self._entered = entered
+        self._release = release
+        self._finished = finished
+
+    def is_factored_locally_prepared(self) -> bool:
+        return True
+
+    def intern_prepared_factored(self, _interner) -> int:
+        return 2
+
+    def take_factored_office_copy_chunk(self, _max_bytes: int):
+        self.chunk_calls += 1
+        if self.chunk_calls == 1:
+            return b"chunk-1"
+        if self.chunk_calls == 2:
+            self._entered.set()
+            self._release.wait(timeout=5.0)
+            self._finished.set()
+            return b"chunk-2"
+        return None
+
+    def totals(self) -> dict:
+        return {"mapped_pair_rows": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger_mode", ["copy_error", "task_cancel"])
+async def test_finish_factored_waits_for_prefetch_chunk_thread_before_returning(trigger_mode: str):
+    """finish_factored_hyperedge_mapper never exits while a prefetched chunk-encoding thread is still running."""
+    import threading
+    from types import SimpleNamespace
+
+    from process import network_fhir_typed_hyperedge_mapping as hyperedge_map
+
+    second_chunk_entered = threading.Event()
+    release_second_chunk = threading.Event()
+    second_chunk_finished = threading.Event()
+    copy_entered = asyncio.Event()
+    release_copy = asyncio.Event()
+
+    class _ControlledCopyConnection:
+        async def copy_to_table(self, *args, **kwargs):
+            copy_entered.set()
+            await asyncio.to_thread(second_chunk_entered.wait, 5.0)
+            if trigger_mode == "copy_error":
+                raise RuntimeError("boom_copy")
+            await release_copy.wait()
+            return "COPY 1"
+
+    stub = SimpleNamespace(table_names={"memberships": "t_mem"}, membership_schema="pg_temp")
+    mapper = _BlockingChunkMapper(second_chunk_entered, release_second_chunk, second_chunk_finished)
+    finisher_task = asyncio.create_task(
+        hyperedge_map.finish_factored_hyperedge_mapper(_ControlledCopyConnection(), stub, mapper, object())
+    )
+    await copy_entered.wait()
+    assert await asyncio.to_thread(second_chunk_entered.wait, 5.0) is True
+    if trigger_mode == "task_cancel":
+        finisher_task.cancel()
+        release_copy.set()
+    await asyncio.sleep(0.05)
+    assert not finisher_task.done()
+    assert not second_chunk_finished.is_set()
+    release_second_chunk.set()
+    expected_exc = RuntimeError if trigger_mode == "copy_error" else asyncio.CancelledError
+    with pytest.raises(expected_exc):
+        await finisher_task
+    assert second_chunk_finished.is_set()
+
+
 async def _snapshot_geo_and_stats_tables(conn, schema_name: str) -> dict[str, str]:
     """Return ordered MD5 digests for network_geo_search and all five network_stats tables."""
     from process.network_stats_contract import (
