@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import logging
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from uuid import UUID, uuid5
@@ -310,7 +311,9 @@ async def _stage_source(connection, source_manifest, request_id, expected_rows, 
     return RegistrySourceRecipeStage(stage_name, expected_rows, 0, generation)
 
 
-async def _copy_composition(connection, copy_target, control_schema, source_stage, command_stage, writer_roles):
+async def _copy_composition(
+    connection, copy_target, control_schema, source_stage, command_stage, writer_roles, *, prebuilt=None
+):
     from process.network_membership_candidate_lifecycle import _locked_candidate
     from process.registry_source_contribution_store import (
         retain_registry_source_contributions,
@@ -331,8 +334,15 @@ async def _copy_composition(connection, copy_target, control_schema, source_stag
         retained_source = await retain_registry_source_memberships(
             connection, copy_target, source_stage, control_schema=control_schema
         )
-        await materialize_registry_composition(
-            connection, copy_target, command_stage, control_schema=control_schema, source_stage=source_stage
+        has_adopted_factored = bool(
+            await materialize_registry_composition(
+                connection,
+                copy_target,
+                command_stage,
+                control_schema=control_schema,
+                source_stage=source_stage,
+                **({"prebuilt": prebuilt} if prebuilt is not None else {}),
+            )
         )
         if entries is not None:
             await _prepare_provider_only_rows(
@@ -342,28 +352,70 @@ async def _copy_composition(connection, copy_target, control_schema, source_stag
                 entries,
                 source_stage,
                 control_schema,
+                **({"prebuilt": prebuilt} if prebuilt is not None else {}),
             )
         await _seal_network_candidate(
-            connection, copy_target, control_schema, source_stage, entries, retained_source=retained_source
+            connection,
+            copy_target,
+            control_schema,
+            source_stage,
+            entries,
+            retained_source=None if has_adopted_factored else retained_source,
         )
 
 
-async def _prepare_provider_only_rows(connection, target, candidate, entries, stage, control_schema):
+async def _prepare_provider_only_rows(
+    connection, copy_target, candidate, entries, stage, control_schema, *, prebuilt=None
+):
     from process.network_approved_membership_source import (
         pin_retained_approved_membership_source,
     )
+    from process.network_factored_composition_parallel import _source_stage_identity
     from process.network_provider_only_projection import (
+        adopt_prebuilt_provider_only,
         prepare_provider_only_projection,
     )
     from process.registry_source_contribution_store import _inventory_source_metadata
 
-    _root, recipes, _descriptors = _inventory_source_metadata(candidate, entries)
+    root, recipes, _descriptors = _inventory_source_metadata(candidate, entries)
     approved = await pin_retained_approved_membership_source(
         connection,
         approved_revision=candidate["approved_custom_revision"],
         control_schema=control_schema,
     )
-    await prepare_provider_only_projection(connection, target, recipes, stage, approved, control_schema=control_schema)
+    if (
+        prebuilt is not None
+        and root is not None
+        and (
+            prebuilt.candidate_id,
+            prebuilt.candidate_schema,
+            prebuilt.approved_revision,
+            prebuilt.approved_generation,
+            prebuilt.inventory_recipes_sha256,
+            prebuilt.inventory_entries_sha256,
+            prebuilt.source_generation_sha256,
+            prebuilt.stage_identity,
+        )
+        == (
+            copy_target.candidate_id,
+            copy_target.schema_name,
+            approved.approved_revision,
+            approved.generation_id,
+            root.recipes_sha256,
+            root.entries_sha256,
+            getattr(stage, "generation_sha256", None),
+            _source_stage_identity(stage),
+        )
+    ):
+        await adopt_prebuilt_provider_only(
+            connection, copy_target, approved, prebuilt.schema_name, control_schema=control_schema
+        )
+        return
+    if prebuilt is not None:
+        logging.getLogger(__name__).info("factored_prebuild_adoption_skipped reason=provider_only_identity_mismatch")
+    await prepare_provider_only_projection(
+        connection, copy_target, recipes, stage, approved, control_schema=control_schema
+    )
 
 
 async def _require_introduced_offices(
@@ -1293,51 +1345,67 @@ async def _drop_composition_stages(connection, prepared, original_error):
         raise cleanup_error
 
 
+async def _cleanup_composition_scratch_and_stages(connection, prepared, prebuilt, original_error):
+    from process.network_factored_composition_parallel import cleanup_factored_build_scratch
+
+    try:
+        if prebuilt is not None:
+            await cleanup_factored_build_scratch(
+                connection,
+                prebuilt.schema_name,
+                prebuilt.lock_key,
+                candidate_lock_key=prebuilt.candidate_lock_key,
+            )
+    finally:
+        await _drop_composition_stages(connection, prepared, original_error)
+
+
+async def _complete_composition_tx(connection, prepared, source_witness_runtime, control_schema, prebuilt):
+    copy_target, _address_source, _prepared_state, source_stage, command_stage, writer_roles = prepared
+    async with connection.transaction(isolation="repeatable_read"):
+        from process.registry_typed_source_stage import is_typed_source_stage, rebind_typed_producer_stage
+
+        if is_typed_source_stage(source_stage):
+            await rebind_typed_producer_stage(
+                connection, source_stage, catalog_bindings=getattr(source_witness_runtime, "catalog_bindings", None)
+            )
+        candidate = await _locked_candidate(connection, copy_target, _namespace(control_schema))
+        if candidate["state"] not in {"open", "sealed", "validated", "ready", "published"}:
+            raise RegistryCompositionError("registry_composition_candidate_unavailable")
+        if candidate["state"] == "open":
+            await _copy_composition(
+                connection,
+                copy_target,
+                control_schema,
+                source_stage,
+                command_stage,
+                writer_roles,
+                **({"prebuilt": prebuilt} if prebuilt is not None else {}),
+            )
+        else:
+            await _complete_closed_composition(connection, prepared, candidate["state"], control_schema)
+
+
 async def _complete_composition(connection, prepared, source_witness_runtime, control_schema):
-    (
-        copy_target,
-        address_source,
-        _prepared_state,
-        source_stage,
-        command_stage,
-        writer_roles,
-    ) = prepared
+    """Prebuild eligible factored scratch tables, then atomically adopt or copy and seal."""
+    from process.network_factored_composition_parallel import prebuild_factored_composition_scratch
+
+    copy_target, address_source, _prepared_state, source_stage, command_stage, _writer_roles = prepared
     original_error = None
+    prebuilt = None
     try:
         if _prepared_state not in {"open", "sealed", "validated", "ready", "published"}:
             raise RegistryCompositionError("registry_composition_candidate_unavailable")
-        async with connection.transaction(isolation="repeatable_read"):
-            from process.registry_typed_source_stage import is_typed_source_stage, rebind_typed_producer_stage
-
-            if is_typed_source_stage(source_stage):
-                await rebind_typed_producer_stage(
-                    connection, source_stage, catalog_bindings=getattr(source_witness_runtime, "catalog_bindings", None)
-                )
-            candidate = await _locked_candidate(connection, copy_target, _namespace(control_schema))
-            if candidate["state"] not in {
-                "open",
-                "sealed",
-                "validated",
-                "ready",
-                "published",
-            }:
-                raise RegistryCompositionError("registry_composition_candidate_unavailable")
-            if candidate["state"] == "open":
-                await _copy_composition(
-                    connection,
-                    copy_target,
-                    control_schema,
-                    source_stage,
-                    command_stage,
-                    writer_roles,
-                )
-            else:
-                await _complete_closed_composition(connection, prepared, candidate["state"], control_schema)
+        if _prepared_state == "open":
+            prebuilt = await prebuild_factored_composition_scratch(
+                connection, copy_target, control_schema, source_stage, command_stage
+            )
+        await _complete_composition_tx(connection, prepared, source_witness_runtime, control_schema, prebuilt)
     except BaseException as error:
         original_error = error
         raise
     finally:
-        await _drop_composition_stages(connection, prepared, original_error)
+        await _cleanup_composition_scratch_and_stages(connection, prepared, prebuilt, original_error)
     return copy_target, address_source
 
 

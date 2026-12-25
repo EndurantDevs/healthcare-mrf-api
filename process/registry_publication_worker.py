@@ -710,15 +710,29 @@ async def control_start(ctx, task):
         await asyncio.gather(work, watcher, return_exceptions=True)
 
 
+async def _run_scratch_sweeper(sweep_connection, label: str, sweep_fn) -> None:
+    try:
+        async with asyncio.timeout(5.0):
+            await sweep_fn(sweep_connection)
+    except Exception as error:
+        logging.getLogger(__name__).warning("%s_sweep_failed error=%s", label, type(error).__name__)
+
+
 async def _sweep_parallel_lookup_scratch(execution) -> None:
     if not (isinstance(execution, asyncpg.Pool) or isinstance(getattr(execution, "pool", None), asyncpg.Pool)):
         return
+    from process.network_factored_composition_parallel import sweep_orphaned_factored_build_schemas
     from process.network_fhir_typed_office_lookup import sweep_orphaned_parallel_lookup_schemas
 
     try:
-        async with asyncio.timeout(5.0):
+        async with asyncio.timeout(12.0):
             async with execution.acquire() as sweep_connection:
-                await sweep_orphaned_parallel_lookup_schemas(sweep_connection)
+                await _run_scratch_sweeper(
+                    sweep_connection, "parallel_lookup_scratch", sweep_orphaned_parallel_lookup_schemas
+                )
+                await _run_scratch_sweeper(
+                    sweep_connection, "factored_build_scratch", sweep_orphaned_factored_build_schemas
+                )
     except Exception as error:
         logging.getLogger(__name__).warning("parallel_lookup_scratch_sweep_failed error=%s", type(error).__name__)
 

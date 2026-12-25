@@ -292,7 +292,7 @@ def _effective_membership_plan(copy_target, source_stage, command_stage, receipt
 
 
 async def materialize_registry_composition(
-    connection, copy_target, command_stage, *, control_schema=None, source_stage=None
+    connection, copy_target, command_stage, *, control_schema=None, source_stage=None, prebuilt=None
 ):
     """Set-insert effective output once; the caller seals and closes it atomically."""
     if not connection.is_in_transaction():
@@ -308,12 +308,20 @@ async def materialize_registry_composition(
     from process.network_phase_transactions import build_settings_scope
     from process.registry_typed_membership_parity import is_typed_candidate
 
+    has_adopted_factored = False
     if receipt.get("revision") == 3:
-        from process.network_factored_membership import materialize_factored_composition
+        if prebuilt is not None:
+            from process.network_factored_composition_parallel import has_adopted_prebuilt_factored_composition
 
-        await materialize_factored_composition(
-            connection, copy_target.schema_name, source_stage, command_stage, receipt
-        )
+            has_adopted_factored = await has_adopted_prebuilt_factored_composition(
+                connection, copy_target, prebuilt, source_stage, command_stage, receipt
+            )
+        if not has_adopted_factored:
+            from process.network_factored_membership import materialize_factored_composition
+
+            await materialize_factored_composition(
+                connection, copy_target.schema_name, source_stage, command_stage, receipt
+            )
     else:
         is_delta_retention, staged_projection, effective_query = _effective_membership_plan(
             copy_target, source_stage, command_stage, receipt
@@ -333,6 +341,7 @@ async def materialize_registry_composition(
         UUID(copy_target.candidate_id),
         receipt["effective_rows"],
     )
+    return has_adopted_factored
 
 
 async def drop_registry_command_stage(connection, command_stage):

@@ -233,20 +233,26 @@ async def _execute_provider_only_insert(connection, relation, all_arms, native_i
     )
 
 
-async def _try_direct_provider_only_union_all(connection, copy_target, all_arms, native_ids, control_schema):
+async def _try_direct_provider_only_union_all(
+    connection, copy_target, all_arms, native_ids, control_schema, *, destination_schema=None
+):
     """Create the heap inside a savepoint so a PK collision discards aborted tuples completely."""
     from process.registry_network_import_progress import log_substep_elapsed
 
-    relation = _relation(copy_target.schema_name)
+    target_schema = copy_target.schema_name if destination_schema is None else destination_schema
+    relation = _relation(target_schema)
     try:
         async with connection.transaction():
-            await create_provider_only_projection(
-                connection,
-                copy_target,
-                control_schema=control_schema,
-                defer_secondary_index=True,
-                defer_primary_key=True,
-            )
+            if destination_schema is None:
+                await create_provider_only_projection(
+                    connection,
+                    copy_target,
+                    control_schema=control_schema,
+                    defer_secondary_index=True,
+                    defer_primary_key=True,
+                )
+            else:
+                await _create_evidence_heap(connection, relation, unindexed=True)
             await _execute_provider_only_insert(connection, relation, all_arms, native_ids, deduplicate=False)
             pk_started = time.monotonic()
             try:
@@ -254,7 +260,7 @@ async def _try_direct_provider_only_union_all(connection, copy_target, all_arms,
                     f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
                 )
             except Exception as error:
-                if _is_candidate_pk_duplicate(error, copy_target.schema_name):
+                if _is_candidate_pk_duplicate(error, target_schema):
                     log_substep_elapsed(
                         "provider_only_pk",
                         time.monotonic() - pk_started,
@@ -330,12 +336,36 @@ async def _native_provider_only_arms(connection, recipes, stage, control_schema,
     return arms, None
 
 
-async def _prepare_direct_typed_provider_only(connection, copy_target, recipes, stage, approved, control_schema):
+async def _create_direct_provider_only_target(connection, copy_target, control_schema, destination_schema):
+    if destination_schema is None:
+        await create_provider_only_projection(
+            connection,
+            copy_target,
+            control_schema=control_schema,
+            defer_secondary_index=True,
+            defer_primary_key=True,
+        )
+    else:
+        await _create_evidence_heap(connection, _relation(destination_schema), unindexed=True)
+
+
+async def _prepare_direct_typed_provider_only(
+    connection,
+    copy_target,
+    recipes,
+    stage,
+    approved,
+    control_schema,
+    *,
+    destination_schema=None,
+    extra_build_settings=(),
+):
     """Stream typed and native provider-only rows directly, falling back to DISTINCT on PK collision."""
     from process.network_phase_transactions import build_settings_scope
     from process.registry_network_import_progress import log_substep_elapsed
 
-    relation = _relation(copy_target.schema_name)
+    target_schema = copy_target.schema_name if destination_schema is None else destination_schema
+    relation = _relation(target_schema)
     matches = stage.office_matches
     matches.require_ready(matches.address_source, approved)
     typed_arms = [
@@ -347,32 +377,51 @@ async def _prepare_direct_typed_provider_only(connection, copy_target, recipes, 
     carried_po = getattr(getattr(stage, "network_preservation", None), "provider_only_table", None)
     carried_arms = [f"SELECT {_DISTINCT_COLUMNS_C} FROM {carried_po}"] if carried_po is not None else []
     all_arms = [*typed_arms, *native_arms, *carried_arms]
-    async with build_settings_scope(connection):
+    async with build_settings_scope(connection, extra_settings=extra_build_settings):
         if not all_arms:
-            await create_provider_only_projection(
-                connection,
-                copy_target,
-                control_schema=control_schema,
-                defer_secondary_index=True,
-                defer_primary_key=True,
-            )
+            await _create_direct_provider_only_target(connection, copy_target, control_schema, destination_schema)
             await _add_provider_only_primary_key(connection, relation, metrics={"distinct_fallback": 0})
         elif (
-            await _try_direct_provider_only_union_all(connection, copy_target, all_arms, native_ids, control_schema)
-            == "duplicate_fallback"
-        ):
-            await create_provider_only_projection(
+            await _try_direct_provider_only_union_all(
                 connection,
                 copy_target,
-                control_schema=control_schema,
-                defer_secondary_index=True,
-                defer_primary_key=True,
+                all_arms,
+                native_ids,
+                control_schema,
+                destination_schema=destination_schema,
             )
+            == "duplicate_fallback"
+        ):
+            await _create_direct_provider_only_target(connection, copy_target, control_schema, destination_schema)
             await _execute_provider_only_insert(connection, relation, all_arms, native_ids, deduplicate=True)
             await _add_provider_only_primary_key(connection, relation, metrics={"distinct_fallback": 1})
         analyze_started = time.monotonic()
         await connection.execute(f"ANALYZE {relation}")
         log_substep_elapsed("provider_only_analyze", time.monotonic() - analyze_started)
+
+
+async def prepare_scratch_typed_provider_only(connection, plan) -> None:
+    """Build direct typed provider-only evidence into an isolated scratch schema."""
+    await _prepare_direct_typed_provider_only(
+        connection,
+        plan.copy_target,
+        plan.preflight.recipes,
+        plan.source_stage,
+        plan.preflight.approved,
+        plan.control_schema,
+        destination_schema=plan.scratch_schema,
+        extra_build_settings=plan.provider_only_settings,
+    )
+
+
+async def adopt_prebuilt_provider_only(connection, copy_target, approved, prebuilt_schema, *, control_schema=None):
+    """Atomically adopt a prebuilt scratch provider-only evidence table into the exact open candidate."""
+    await _candidate(connection, copy_target, approved, control_schema, preparing=True)
+    target_relation = _relation(copy_target.schema_name)
+    _require(await connection.fetchval("SELECT to_regclass($1) IS NULL", target_relation) is True)
+    await connection.execute(
+        f"ALTER TABLE {_relation(prebuilt_schema)} SET SCHEMA {_identifier(copy_target.schema_name)}"
+    )
 
 
 async def prepare_provider_only_projection(connection, copy_target, recipes, stage, approved, *, control_schema=None):

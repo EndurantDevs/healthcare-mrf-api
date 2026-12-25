@@ -452,7 +452,7 @@ async def build_settings_scope(connection, *, extra_settings=()):
             for setting in original:
                 await connection.execute("SELECT set_config($1,$2,true)", setting["name"], setting["value"])
         else:
-            with suppress(asyncpg.PostgresError):
+            with suppress(asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
                 for setting in original:
                     await connection.execute("SELECT set_config($1,$2,true)", setting["name"], setting["value"])
 
