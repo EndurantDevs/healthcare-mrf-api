@@ -36,10 +36,11 @@ _SCRATCH_SCHEMA_PREFIX = "binding_build_scratch_"
 _SCRATCH_SCHEMA_PATTERN = r"^binding_build_scratch_[0-9a-f]{32}$"
 _SCRATCH_LOCK_PREFIX = "binding_build_scratch:"
 _SCRATCH_MARKER_TABLE = "_binding_build_scratch_v1"
+_SCRATCH_REBUILD_TABLE = "_binding_grouped_rebuild"
 BINDING_TABLE_NAME = "provider_location_binding"
 BINDING_PK_INDEX_NAME = "provider_location_binding_pkey"
 BINDING_LOC_INDEX_NAME = "typed_office_location_idx"
-_ALLOWED_SCRATCH_TABLES = frozenset({_SCRATCH_MARKER_TABLE, BINDING_TABLE_NAME})
+_ALLOWED_SCRATCH_TABLES = frozenset({_SCRATCH_MARKER_TABLE, BINDING_TABLE_NAME, _SCRATCH_REBUILD_TABLE})
 _ALLOWED_SCRATCH_INDEXES = frozenset({BINDING_PK_INDEX_NAME, BINDING_LOC_INDEX_NAME})
 _MAX_LOCK_ATTEMPTS = 4
 _SWEEP_SCAN_LIMIT = 256
@@ -66,6 +67,7 @@ class PrebuiltBindingScratch:
     adopted_schema: str | None = None
     is_adopted: bool = False
     is_released: bool = False
+    is_unlocked: bool = False
 
     def relation_sql(self) -> str:
         """Return the schema-qualified SQL identifier for the live binding table."""
@@ -221,6 +223,7 @@ async def _drop_binding_scratch_safely(connection, schema_name: str) -> None:
     with contextlib.suppress(Exception):
         async with connection.transaction(isolation="read_committed"):
             await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{_SCRATCH_REBUILD_TABLE} RESTRICT")
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{BINDING_TABLE_NAME} RESTRICT")
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{_SCRATCH_MARKER_TABLE} RESTRICT")
             await connection.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} RESTRICT")
@@ -228,6 +231,8 @@ async def _drop_binding_scratch_safely(connection, schema_name: str) -> None:
 
 async def _cleanup_and_unlock_binding_scratch(connection, scratch: PrebuiltBindingScratch) -> None:
     """Drop any remaining scratch schema and release its session advisory lock once absent."""
+    if scratch.is_unlocked:
+        return
     await _reset_aborted_transaction(connection)
     if not _is_idle_asyncpg(connection):
         logger.warning("binding_build_scratch_unlock_skipped reason=connection_not_idle")
@@ -248,6 +253,7 @@ async def _cleanup_and_unlock_binding_scratch(connection, scratch: PrebuiltBindi
             "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))", scratch.lock_key
         )
         scratch.is_released = True
+        scratch.is_unlocked = True
     except Exception as error:
         logger.warning("binding_build_scratch_unlock_failed error=%s", type(error).__name__)
 
@@ -276,11 +282,37 @@ async def _acquire_binding_scratch_lock(connection) -> PrebuiltBindingScratch | 
     return None
 
 
-def _direct_union_insert_sql(target_relation: str, source_relations: Sequence[str], columns: str) -> str:
-    if len(source_relations) == 1:
-        return f"INSERT INTO {target_relation} ({columns}) SELECT {columns} FROM {source_relations[0]}"
-    union_sql = " UNION ALL ".join(f"SELECT {columns} FROM {relation}" for relation in source_relations)
-    return f"INSERT INTO {target_relation} ({columns}) SELECT {columns} FROM ({union_sql}) source_bindings"
+def _grouped_binding_arm_sql(relations: Sequence[str], columns: str) -> str:
+    if len(relations) == 1:
+        return f"SELECT {columns} FROM {relations[0]}"
+    union_sql = " UNION ALL ".join(f"SELECT {columns} FROM {relation}" for relation in relations)
+    return (
+        "(SELECT provider_system,provider_id,location_id,"
+        "CASE WHEN min(location_key)=max(location_key)"
+        " AND min(entity_type)=max(entity_type)"
+        " AND min(entity_id)=max(entity_id)"
+        " THEN min(location_key) END AS location_key,"
+        "min(entity_type) AS entity_type,min(entity_id) AS entity_id "
+        f"FROM ({union_sql}) grouped_source_bindings "
+        "GROUP BY provider_system,provider_id,location_id)"
+    )
+
+
+def grouped_bindings_insert_sql(
+    target_relation: str, relation_groups: Sequence[Sequence[str]], columns: str
+) -> tuple[str, bool]:
+    """Build a direct-or-per-group-deduplicated INSERT SQL statement and return whether grouping is used."""
+    non_empty_groups = [tuple(group) for group in relation_groups if group]
+    require(bool(non_empty_groups), "binding_groups")
+    has_grouped = any(len(group) > 1 for group in non_empty_groups)
+    if len(non_empty_groups) == 1 and len(non_empty_groups[0]) == 1:
+        return f"INSERT INTO {target_relation} ({columns}) SELECT {columns} FROM {non_empty_groups[0][0]}", False
+    if len(non_empty_groups) == 1:
+        from process.registry_typed_source_stage import _single_pass_bindings_insert
+
+        return _single_pass_bindings_insert(target_relation, non_empty_groups[0], columns), True
+    arm_sql = " UNION ALL ".join(_grouped_binding_arm_sql(group, columns) for group in non_empty_groups)
+    return f"INSERT INTO {target_relation} ({columns}) SELECT {columns} FROM ({arm_sql}) source_bindings", has_grouped
 
 
 def _binding_index_jobs(scratch_ns: str) -> tuple[_BindingIndexJob, ...]:
@@ -413,32 +445,52 @@ async def _build_binding_indexes_parallel(
 
 
 async def _rebuild_scratch_bindings_grouped(
-    connection, scratch_ns: str, source_relations: Sequence[str], columns: str
+    connection,
+    scratch_ns: str,
+    source_relations: Sequence[str],
+    columns: str,
+    *,
+    is_prepopulated: bool = False,
 ) -> None:
     """Rebuild scratch table with exact single-pass grouping collision check after 23505."""
     from process.registry_typed_source_stage import _single_pass_bindings_insert
 
     target_rel = f"{scratch_ns}.{BINDING_TABLE_NAME}"
     await disable_coordinator_timeouts(connection)
-    await connection.execute(f"DROP TABLE {target_rel} RESTRICT")
-    await connection.execute(f"CREATE TABLE {target_rel}({_BINDING_TABLE_DDL}) WITH (autovacuum_enabled = false)")
-    insert_sql = _single_pass_bindings_insert(target_rel, source_relations, columns)
     started = time.monotonic()
-    async with build_settings_scope(connection, extra_settings=(("hash_mem_multiplier", "4.0"),)):
-        try:
-            await connection.execute(insert_sql)
-        except asyncpg.NotNullViolationError as error:
-            if error.column_name == "location_key":
-                require(False, "office_collision")
-            raise
+    if is_prepopulated:
+        rebuild_rel = f"{scratch_ns}.{_SCRATCH_REBUILD_TABLE}"
+        await connection.execute(f"DROP TABLE IF EXISTS {rebuild_rel} RESTRICT")
+        await connection.execute(f"CREATE TABLE {rebuild_rel}({_BINDING_TABLE_DDL}) WITH (autovacuum_enabled = false)")
+        insert_sql = _single_pass_bindings_insert(rebuild_rel, (target_rel,), columns)
+        async with build_settings_scope(connection, extra_settings=(("hash_mem_multiplier", "4.0"),)):
+            try:
+                await connection.execute(insert_sql)
+            except asyncpg.NotNullViolationError as error:
+                if error.column_name == "location_key":
+                    require(False, "office_collision")
+                raise
+        await connection.execute(f"DROP TABLE {target_rel} RESTRICT")
+        await connection.execute(f"ALTER TABLE {rebuild_rel} RENAME TO {BINDING_TABLE_NAME}")
+    else:
+        await connection.execute(f"DROP TABLE {target_rel} RESTRICT")
+        await connection.execute(f"CREATE TABLE {target_rel}({_BINDING_TABLE_DDL}) WITH (autovacuum_enabled = false)")
+        insert_sql = _single_pass_bindings_insert(target_rel, source_relations, columns)
+        async with build_settings_scope(connection, extra_settings=(("hash_mem_multiplier", "4.0"),)):
+            try:
+                await connection.execute(insert_sql)
+            except asyncpg.NotNullViolationError as error:
+                if error.column_name == "location_key":
+                    require(False, "office_collision")
+                raise
     log_substep_elapsed(
         "bindings_grouped_fallback", time.monotonic() - started, metrics={"sources": len(source_relations)}
     )
 
 
-async def _can_use_binding_scratch(connection, source_relations: Sequence[str]) -> bool:
+async def _can_use_binding_scratch(connection, source_relations: Sequence[str], *, allow_empty: bool = False) -> bool:
     if (
-        not source_relations
+        (not allow_empty and not source_relations)
         or current_worker_pool_factory() is None
         or not isinstance(connection, asyncpg.Connection)
         or not can_commit_phase(connection)
@@ -453,20 +505,67 @@ async def _can_use_binding_scratch(connection, source_relations: Sequence[str]) 
     )
 
 
-async def _populate_initial_scratch_bindings(
-    connection, scratch_ns: str, source_relations: Sequence[str], columns: str
-) -> None:
+async def acquire_empty_binding_scratch(connection) -> PrebuiltBindingScratch | None:
+    """Acquire an isolated binding scratch lock ready to be created and populated inside a savepoint."""
+    if not await _can_use_binding_scratch(connection, (), allow_empty=True):
+        return None
+    return await drain_operation(_acquire_binding_scratch_lock(connection), preserve_cancellation=True)
+
+
+async def create_binding_scratch_table(connection, scratch: PrebuiltBindingScratch) -> str:
+    """Create the isolated scratch schema, marker, and empty binding heap in the active transaction."""
+    scratch_ns = _identifier(scratch.schema_name)
     target_rel = f"{scratch_ns}.{BINDING_TABLE_NAME}"
     await disable_coordinator_timeouts(connection)
     await connection.execute(f"CREATE SCHEMA {scratch_ns}")
     await connection.execute(f"CREATE TABLE {scratch_ns}.{_SCRATCH_MARKER_TABLE}(id boolean NOT NULL DEFAULT true)")
     await connection.execute(f"CREATE TABLE {target_rel}({_BINDING_TABLE_DDL}) WITH (autovacuum_enabled = false)")
+    return target_rel
+
+
+async def _insert_grouped_scratch_bindings(
+    connection,
+    target_rel: str,
+    relation_groups: Sequence[Sequence[str]],
+    columns: str,
+    *,
+    source_count: int,
+) -> None:
+    insert_sql, has_grouped = grouped_bindings_insert_sql(target_rel, relation_groups, columns)
+    extra_settings = (("hash_mem_multiplier", "4.0"),) if has_grouped else ()
     insert_started = time.monotonic()
-    async with build_settings_scope(connection):
-        await connection.execute(_direct_union_insert_sql(target_rel, source_relations, columns))
+    async with build_settings_scope(connection, extra_settings=extra_settings):
+        try:
+            await connection.execute(insert_sql)
+        except asyncpg.NotNullViolationError as error:
+            if error.column_name == "location_key":
+                require(False, "office_collision")
+            raise
     log_substep_elapsed(
-        "bindings_direct_insert", time.monotonic() - insert_started, metrics={"sources": len(source_relations)}
+        "bindings_direct_insert",
+        time.monotonic() - insert_started,
+        metrics={"sources": source_count, "grouped_arms": int(has_grouped)},
     )
+
+
+async def _populate_initial_scratch_bindings(
+    connection,
+    scratch: PrebuiltBindingScratch,
+    relation_groups: Sequence[Sequence[str]],
+    columns: str,
+    *,
+    source_count: int,
+    is_prepopulated: bool,
+) -> None:
+    target_rel = (
+        f"{_identifier(scratch.schema_name)}.{BINDING_TABLE_NAME}"
+        if is_prepopulated
+        else await create_binding_scratch_table(connection, scratch)
+    )
+    if relation_groups:
+        await _insert_grouped_scratch_bindings(
+            connection, target_rel, relation_groups, columns, source_count=source_count
+        )
 
 
 async def _finalize_scratch_bindings(connection, scratch_ns: str, source_relations: Sequence[str]) -> None:
@@ -480,25 +579,51 @@ async def _finalize_scratch_bindings(connection, scratch_ns: str, source_relatio
         await connection.execute("TRUNCATE " + source_relation)
 
 
-async def build_scratch_typed_bindings(connection, source_relations: Sequence[str]) -> PrebuiltBindingScratch | None:
+async def build_scratch_typed_bindings(
+    connection,
+    source_relations: Sequence[str],
+    *,
+    relation_groups: Sequence[Sequence[str]] | None = None,
+    prepopulated_scratch: PrebuiltBindingScratch | None = None,
+) -> PrebuiltBindingScratch | None:
     """Build indexed logged bindings in isolated scratch with parallel index workers, or return None."""
-    if not await _can_use_binding_scratch(connection, source_relations):
+    is_prepopulated = prepopulated_scratch is not None
+    if not await _can_use_binding_scratch(connection, source_relations, allow_empty=is_prepopulated):
         return None
     pool_factory = current_worker_pool_factory()
-    scratch = await drain_operation(_acquire_binding_scratch_lock(connection), preserve_cancellation=True)
+    scratch = (
+        prepopulated_scratch
+        if is_prepopulated
+        else await drain_operation(_acquire_binding_scratch_lock(connection), preserve_cancellation=True)
+    )
     if scratch is None:
         return None
+    active_groups = (
+        tuple(tuple(group) for group in relation_groups if group)
+        if relation_groups is not None
+        else tuple((relation,) for relation in source_relations)
+    )
     scratch_ns = _identifier(scratch.schema_name)
     columns = ",".join(BINDING_COLUMNS)
     started = time.monotonic()
-    await _populate_initial_scratch_bindings(connection, scratch_ns, source_relations, columns)
+    await _populate_initial_scratch_bindings(
+        connection,
+        scratch,
+        active_groups,
+        columns,
+        source_count=len(source_relations),
+        is_prepopulated=is_prepopulated,
+    )
     await commit_phase(connection)
+    should_allow_duplicate = (len(source_relations) + int(is_prepopulated)) > 1
     outcome = await _build_binding_indexes_parallel(
-        pool_factory, scratch.schema_name, scratch_ns, should_allow_duplicate=(len(source_relations) > 1)
+        pool_factory, scratch.schema_name, scratch_ns, should_allow_duplicate=should_allow_duplicate
     )
     has_duplicate = outcome == "duplicate_fallback"
     if has_duplicate:
-        await _rebuild_scratch_bindings_grouped(connection, scratch_ns, source_relations, columns)
+        await _rebuild_scratch_bindings_grouped(
+            connection, scratch_ns, source_relations, columns, is_prepopulated=is_prepopulated
+        )
         await commit_phase(connection)
         fallback_outcome = await _build_binding_indexes_parallel(
             pool_factory, scratch.schema_name, scratch_ns, should_allow_duplicate=False
@@ -559,6 +684,7 @@ async def drop_binding_scratch_in_tx(connection, matches) -> None:
         await _cleanup_and_unlock_binding_scratch(connection, scratch)
         return
     scratch_ns = _identifier(scratch.schema_name)
+    await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{_SCRATCH_REBUILD_TABLE} RESTRICT")
     await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{BINDING_TABLE_NAME} RESTRICT")
     await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{_SCRATCH_MARKER_TABLE} RESTRICT")
     await connection.execute(f"DROP SCHEMA IF EXISTS {scratch_ns} RESTRICT")

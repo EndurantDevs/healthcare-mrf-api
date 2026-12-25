@@ -63,7 +63,7 @@ _CATALOG_EQUIVALENCE_SQL = """
                  ORDER BY b.binding_id
                )::text, '[]'), 'UTF8')), 'hex') AS digest
       FROM wanted w
-      JOIN {prev_schema}.registry_fhir_catalog_binding b
+      JOIN ONLY {prev_schema}.registry_fhir_catalog_binding b
         ON b.metadata_generation = $9
        AND b.source_id = w.source_id
        AND b.document_json->>'source_system' = w.source_system
@@ -71,9 +71,9 @@ _CATALOG_EQUIVALENCE_SQL = """
        AND b.document_json->>'dataset_id' = w.dataset_id
        AND b.document_json->>'producer_id' = w.producer_id
        AND b.document_json->>'edition_id' = w.edition_id
-      LEFT JOIN {prev_schema}.registry_fhir_catalog_network n
+      LEFT JOIN ONLY {prev_schema}.registry_fhir_catalog_network n
         ON n.metadata_generation = b.metadata_generation AND n.network_id = b.network_id
-      LEFT JOIN {prev_schema}.registry_fhir_catalog_source s
+      LEFT JOIN ONLY {prev_schema}.registry_fhir_catalog_source s
         ON s.source_generation = b.document_json->'source_scope'->>'source_generation'
       GROUP BY w.slot
     ),
@@ -88,7 +88,7 @@ _CATALOG_EQUIVALENCE_SQL = """
                  ORDER BY b.binding_id
                )::text, '[]'), 'UTF8')), 'hex') AS digest
       FROM wanted w
-      JOIN {curr_schema}.registry_fhir_catalog_binding b
+      JOIN ONLY {curr_schema}.registry_fhir_catalog_binding b
         ON b.metadata_generation = $10
        AND b.source_id = w.source_id
        AND b.document_json->>'source_system' = w.source_system
@@ -96,20 +96,20 @@ _CATALOG_EQUIVALENCE_SQL = """
        AND b.document_json->>'dataset_id' = w.dataset_id
        AND b.document_json->>'producer_id' = w.producer_id
        AND b.document_json->>'edition_id' = w.edition_id
-      LEFT JOIN {curr_schema}.registry_fhir_catalog_network n
+      LEFT JOIN ONLY {curr_schema}.registry_fhir_catalog_network n
         ON n.metadata_generation = b.metadata_generation AND n.network_id = b.network_id
-      LEFT JOIN {curr_schema}.registry_fhir_catalog_source s
+      LEFT JOIN ONLY {curr_schema}.registry_fhir_catalog_source s
         ON s.source_generation = b.document_json->'source_scope'->>'source_generation'
       GROUP BY w.slot
     ),
     prev_sources AS (
       SELECT source_generation, descriptor_json
-      FROM {prev_schema}.registry_fhir_catalog_source
+      FROM ONLY {prev_schema}.registry_fhir_catalog_source
       WHERE source_generation = ANY($8::text[]) AND profile = 'published_normalized'
     ),
     curr_sources AS (
       SELECT source_generation, descriptor_json
-      FROM {curr_schema}.registry_fhir_catalog_source
+      FROM ONLY {curr_schema}.registry_fhir_catalog_source
       WHERE source_generation = ANY($8::text[]) AND profile = 'published_normalized'
     )
     SELECT w.slot

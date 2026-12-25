@@ -126,7 +126,7 @@ async def _build_factored_source_retention(connection, source_stage, command_sta
         FACTORED_RETENTION_REVISION,
         factored_stage_membership_relation,
     )
-    from process.network_phase_transactions import optional_build_settings_scope
+    from process.network_phase_transactions import fetch_parallel_row, optional_build_settings_scope
     from process.registry_source_recipe_composition import RegistrySourceRecipeStage
 
     if (
@@ -142,12 +142,13 @@ async def _build_factored_source_retention(connection, source_stage, command_sta
     stage_mem = factored_stage_membership_relation(source_stage)
     additions, removals = _relation(command_stage.add_table), _relation(command_stage.remove_table)
     async with optional_build_settings_scope(connection):
-        counts = await connection.fetchrow(
+        counts = await fetch_parallel_row(
+            connection,
             f"""SELECT COALESCE(sum(membership_rows),0)::bigint AS source_rows,
               0::bigint AS suppressed_source_rows,
               (SELECT count(*) FROM {additions}) AS add_rows,
               (SELECT count(*) FROM {removals}) AS remove_rows
-            FROM {stage_mem}"""
+            FROM {stage_mem}""",
         )
     if (counts["source_rows"], counts["add_rows"], counts["remove_rows"]) != (
         source_stage.membership_rows,
