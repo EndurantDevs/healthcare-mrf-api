@@ -13899,28 +13899,26 @@ async def _v4_exact_groups_by_set(
     *,
     provider_set_keys: Iterable[int],
     exact_group_keys: Iterable[int],
+    allow_direct_transpose: bool = False,
 ) -> dict[int, tuple[int, ...]]:
     """Intersect retained V4 sets with only the exact NPI's groups."""
 
     normalized_set_keys = tuple(sorted({int(key) for key in provider_set_keys}))
     normalized_group_keys = tuple(sorted({int(key) for key in exact_group_keys}))
     snapshot_key = _required_shared_snapshot_key(serving_tables)
-    hot_limits = _v4_hot_prefix_limits(serving_tables)
-    with _v4_source_scope(hot_limits, len(normalized_set_keys)):
-        graph_root = await load_v4_graph_root(
-            session,
-            snapshot_key,
-            schema_name=_payload_schema(serving_tables),
-        )
+    schema_name = _payload_schema(serving_tables)
+    with _v4_source_scope(_v4_hot_prefix_limits(serving_tables), len(normalized_set_keys)):
+        graph_root = await load_v4_graph_root(session, snapshot_key, schema_name=schema_name)
         if graph_root.representation == "direct_v1":
-            groups_by_set = await _v4_exact_source_groups(
+            from api.ptg2_billing_exact_reader import resolve_exact_direct_groups
+
+            groups_by_set = await resolve_exact_direct_groups(
                 session,
                 snapshot_key=snapshot_key,
-                relation="set_groups_direct",
-                owner_keys=normalized_set_keys,
+                provider_set_keys=normalized_set_keys,
                 exact_group_keys=normalized_group_keys,
-                maximum_projection_members=(_PTG2_EXACT_BILLING_MAX_ASSOCIATION_EDGES),
-                schema_name=_payload_schema(serving_tables),
+                allow_transpose=allow_direct_transpose,
+                schema_name=schema_name,
             )
         else:
             groups_by_set = await _v4_pattern_exact_groups(
@@ -13928,12 +13926,10 @@ async def _v4_exact_groups_by_set(
                 snapshot_key=snapshot_key,
                 provider_set_keys=normalized_set_keys,
                 exact_group_keys=normalized_group_keys,
-                schema_name=_payload_schema(serving_tables),
+                schema_name=schema_name,
             )
     return _validated_exact_group_keys_by_set(
-        groups_by_set,
-        provider_set_keys=normalized_set_keys,
-        exact_group_keys=normalized_group_keys,
+        groups_by_set, provider_set_keys=normalized_set_keys, exact_group_keys=normalized_group_keys
     )
 
 
