@@ -75,6 +75,7 @@ PTG2_V4_RELATIONS = PTG2_V4_COMMON_RELATIONS | PTG2_V4_DIRECT_RELATIONS | PTG2_V
 PTG2_V4_ORDER_PRESERVING_RELATIONS = frozenset({"set_npi_prefix_override"})
 PTG2_V4_HOT_SOURCE_RELATIONS = frozenset(
     {
+        "group_sets_direct",
         "set_groups_direct",
         "set_patterns",
         "set_components",
@@ -250,6 +251,10 @@ class _V4GraphRequestIO:
     provider_expansion_rejections: int = 0
 
 
+class V4HotSourceWorkLimitExceeded(PTG2SharedBlockError):
+    """The proposed hot source traversal exceeds its sealed physical caps."""
+
+
 @dataclass
 class _V4HotSourceWork:
     """Request-local source expansion admitted by the sealed snapshot caps."""
@@ -263,6 +268,23 @@ class _V4HotSourceWork:
     pages: int = 0
     bytes: int = 0
 
+    def can_fit(
+        self,
+        *,
+        owner_count: int = 0,
+        member_count: int = 0,
+        page_count: int = 0,
+        byte_count: int = 0,
+    ) -> bool:
+        """Return whether an additional charge fits within the remaining caps."""
+
+        return (
+            self.owners + max(int(owner_count), 0) <= self.maximum_owners
+            and self.members + max(int(member_count), 0) <= self.maximum_members
+            and self.pages + max(int(page_count), 0) <= self.maximum_pages
+            and self.bytes + max(int(byte_count), 0) <= self.maximum_bytes
+        )
+
     def charge(
         self,
         *,
@@ -273,17 +295,21 @@ class _V4HotSourceWork:
     ) -> None:
         """Charge one source expansion and reject work above sealed limits."""
 
-        self.owners += max(int(owner_count), 0)
-        self.members += max(int(member_count), 0)
-        self.pages += max(int(page_count), 0)
-        self.bytes += max(int(byte_count), 0)
-        if (
-            self.owners > self.maximum_owners
-            or self.members > self.maximum_members
-            or self.pages > self.maximum_pages
-            or self.bytes > self.maximum_bytes
+        owners = max(int(owner_count), 0)
+        members = max(int(member_count), 0)
+        pages = max(int(page_count), 0)
+        bytes_used = max(int(byte_count), 0)
+        if not self.can_fit(
+            owner_count=owners,
+            member_count=members,
+            page_count=pages,
+            byte_count=bytes_used,
         ):
-            raise PTG2SharedBlockError("PTG V4 hot provider source work exceeds its sealed limit")
+            raise V4HotSourceWorkLimitExceeded("PTG V4 hot provider source work exceeds its sealed limit")
+        self.owners += owners
+        self.members += members
+        self.pages += pages
+        self.bytes += bytes_used
 
 
 @dataclass
@@ -1904,14 +1930,7 @@ async def _load_selected_heavy_bitmap_fragments(
 
     object_kind = _common_heavy_object_kind(heavy_owners)
     selected_pairs = tuple(sorted(selected_keys_by_fragment))
-    coordinates = await _load_map_coordinate_pairs(
-        session,
-        schema_name=schema_name,
-        snapshot_key=int(snapshot_key),
-        object_kind=object_kind,
-        coordinate_pairs=selected_pairs,
-    )
-    selected_page_count = len(coordinates)
+    selected_page_count = len(selected_pairs)
     selected_byte_count = selected_page_count * relation_manifest.member_page_bytes
     _charge_v4_hot_source_work(
         relation_manifest.relation,
@@ -1930,6 +1949,13 @@ async def _load_selected_heavy_bitmap_fragments(
         member_count=probe_count,
         page_count=selected_page_count,
         byte_count=selected_byte_count,
+    )
+    coordinates = await _load_map_coordinate_pairs(
+        session,
+        schema_name=schema_name,
+        snapshot_key=int(snapshot_key),
+        object_kind=object_kind,
+        coordinate_pairs=selected_pairs,
     )
     blocks = await _load_physical_blocks(
         session,
@@ -2284,12 +2310,13 @@ async def _lookup_v4_relation_members_scoped(
     if not lookup.regular_owner_keys:
         return await _lookup_v4_heavy_only(session, lookup)
     locator_by_owner, locator_page_keys, total_members = await _load_v4_regular_locators(session, lookup, total_members)
+    member_page_keys = _v4_member_page_keys(lookup, locator_by_owner)
+    _admit_v4_mixed_intersection_payload(lookup, locator_by_owner, member_page_keys)
     heavy_members, total_members = await _load_v4_lookup_heavy_members(
         session,
         lookup,
         total_members,
     )
-    member_page_keys = _v4_member_page_keys(lookup, locator_by_owner)
     _charge_v4_regular_lookup(
         lookup,
         locator_by_owner,
@@ -2502,10 +2529,18 @@ async def _load_v4_regular_locators(
     total_members: int,
 ) -> tuple[dict[int, tuple[int, int]], set[int], int]:
     locator_page_keys = _v4_locator_page_keys(lookup)
+    locator_byte_count = len(locator_page_keys) * lookup.manifest.locator_page_bytes
+    _charge_v4_hot_source_work(
+        lookup.relation,
+        owner_count=len(lookup.regular_owner_keys),
+        member_count=0,
+        page_count=len(locator_page_keys),
+        byte_count=locator_byte_count,
+    )
     _charge_v4_hot_npi_work(
         lookup.relation,
         locator_page_count=len(locator_page_keys),
-        byte_count=len(locator_page_keys) * lookup.manifest.locator_page_bytes,
+        byte_count=locator_byte_count,
     )
     coordinates = await _load_map_coordinates(
         session,
@@ -2555,6 +2590,38 @@ def _v4_member_page_keys(
     return member_page_keys
 
 
+def _admit_v4_mixed_intersection_payload(
+    lookup: _V4RelationLookup,
+    locator_by_owner: Mapping[int, tuple[int, int]],
+    member_page_keys: set[int],
+) -> None:
+    """Reject mixed heavy and regular intersections before fetching payloads."""
+
+    if not lookup.is_intersection or not lookup.heavy_owners or lookup.allowed_member_keys is None:
+        return
+    source_work = _ACTIVE_V4_HOT_SOURCE_WORK.get()
+    if source_work is None or lookup.relation not in PTG2_V4_HOT_SOURCE_RELATIONS:
+        return
+    fragment_content_bytes = _heavy_bitmap_fragment_content_bytes(lookup.manifest)
+    selected_keys_by_fragment, probe_count = _selected_heavy_bitmap_keys_by_fragment(
+        lookup.heavy_owners,
+        lookup.allowed_member_keys,
+        fragment_content_bytes,
+    )
+    if selected_keys_by_fragment:
+        _common_heavy_object_kind(lookup.heavy_owners)
+    heavy_owner_count = len(lookup.heavy_owners) if selected_keys_by_fragment else 0
+    total_pages = len(member_page_keys) + len(selected_keys_by_fragment)
+    regular_member_count = sum(count for _offset, count in locator_by_owner.values())
+    if not source_work.can_fit(
+        owner_count=heavy_owner_count,
+        member_count=regular_member_count + probe_count,
+        page_count=total_pages,
+        byte_count=total_pages * lookup.manifest.member_page_bytes,
+    ):
+        raise V4HotSourceWorkLimitExceeded("PTG V4 hot provider source work exceeds its sealed limit")
+
+
 def _charge_v4_regular_lookup(
     lookup: _V4RelationLookup,
     locator_by_owner: Mapping[int, tuple[int, int]],
@@ -2562,17 +2629,16 @@ def _charge_v4_regular_lookup(
     member_page_keys: set[int],
 ) -> None:
     member_count = sum(count for _offset, count in locator_by_owner.values())
-    page_count = len(locator_page_keys) + len(member_page_keys)
-    byte_count = (
-        len(locator_page_keys) * lookup.manifest.locator_page_bytes
-        + len(member_page_keys) * lookup.manifest.member_page_bytes
-    )
+    member_page_count = len(member_page_keys)
+    member_byte_count = member_page_count * lookup.manifest.member_page_bytes
+    page_count = len(locator_page_keys) + member_page_count
+    byte_count = len(locator_page_keys) * lookup.manifest.locator_page_bytes + member_byte_count
     _charge_v4_hot_source_work(
         lookup.relation,
-        owner_count=len(lookup.regular_owner_keys),
+        owner_count=0,
         member_count=member_count,
-        page_count=page_count,
-        byte_count=byte_count,
+        page_count=member_page_count,
+        byte_count=member_byte_count,
     )
     _charge_v4_taxonomy_projection_work(
         member_count=member_count,
@@ -2582,8 +2648,8 @@ def _charge_v4_regular_lookup(
     _charge_v4_hot_npi_work(
         lookup.relation,
         member_count=member_count,
-        member_page_count=len(member_page_keys),
-        byte_count=len(member_page_keys) * lookup.manifest.member_page_bytes,
+        member_page_count=member_page_count,
+        byte_count=member_byte_count,
     )
 
 

@@ -295,7 +295,7 @@ async def test_billing_pattern_refuses_invalid_locator(monkeypatch) -> None:
     assert not fixture.member_page_reads
 
 
-@pytest.mark.parametrize("relation", ["group_patterns", "pattern_sets"])
+@pytest.mark.parametrize("relation", ["group_patterns", "pattern_sets", "group_sets_direct"])
 @pytest.mark.parametrize("dimension", ["owner_count", "member_count", "page_count", "byte_count"])
 def test_exact_billing_inverse_reads_keep_sealed_source_caps(relation, dimension) -> None:
     charges_by_dimension = dict(owner_count=1, member_count=1, page_count=1, byte_count=1)

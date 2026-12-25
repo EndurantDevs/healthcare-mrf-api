@@ -39,6 +39,7 @@ from api.ptg2_billing_exact_contract import (
 )
 from api.ptg2_candidate_audit_capacity import CandidateAuditDecodedRetentionBudget
 from api.ptg2_types import PTG2ServingTables
+from api.ptg2_v4_graph import V4HotSourceWorkLimitExceeded
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 
 _MAX_CODE_KEYS = 64
@@ -447,6 +448,83 @@ __all__ = [
 ]
 
 
+async def resolve_exact_direct_groups(
+    session,
+    *,
+    snapshot_key: int,
+    provider_set_keys: tuple[int, ...],
+    exact_group_keys: tuple[int, ...],
+    allow_transpose: bool = False,
+    schema_name: str = ptg2_serving.PTG2_SCHEMA,
+) -> dict[int, tuple[int, ...]]:
+    """Intersect direct sets with exact groups, transposing if set work overflows."""
+
+    try:
+        return await ptg2_serving._v4_exact_source_groups(
+            session,
+            snapshot_key=snapshot_key,
+            relation="set_groups_direct",
+            owner_keys=provider_set_keys,
+            exact_group_keys=exact_group_keys,
+            maximum_projection_members=ptg2_serving._PTG2_EXACT_BILLING_MAX_ASSOCIATION_EDGES,
+            schema_name=schema_name,
+        )
+    except V4HotSourceWorkLimitExceeded:
+        if not allow_transpose:
+            raise
+    return await transpose_exact_direct_groups(
+        session,
+        snapshot_key=snapshot_key,
+        provider_set_keys=provider_set_keys,
+        exact_group_keys=exact_group_keys,
+        schema_name=schema_name,
+    )
+
+
+async def transpose_exact_direct_groups(
+    session,
+    *,
+    snapshot_key: int,
+    provider_set_keys: tuple[int, ...],
+    exact_group_keys: tuple[int, ...],
+    schema_name: str = ptg2_serving.PTG2_SCHEMA,
+) -> dict[int, tuple[int, ...]]:
+    """Transpose exact direct group incidence without expanding whole provider sets."""
+
+    if not provider_set_keys:
+        return {}
+    if not exact_group_keys:
+        return {set_key: () for set_key in provider_set_keys}
+    sets_by_group = await ptg2_serving.lookup_v4_relation_intersections(
+        session,
+        snapshot_key=snapshot_key,
+        relation="group_sets_direct",
+        owner_keys=exact_group_keys,
+        allowed_member_keys=provider_set_keys,
+        schema_name=schema_name,
+        max_members=ptg2_serving._PTG2_EXACT_BILLING_MAX_ASSOCIATION_EDGES,
+    )
+    if set(sets_by_group) != set(exact_group_keys):
+        raise ptg2_serving.PTG2ManifestArtifactError("PTG2 V4 exact billing-association projection is incomplete")
+    groups_by_set: dict[int, list[int]] = {key: [] for key in provider_set_keys}
+    association_edge_count = 0
+    for group_key in exact_group_keys:
+        seen_sets: set[int] = set()
+        for set_key in sets_by_group[group_key]:
+            if set_key not in groups_by_set or set_key in seen_sets:
+                raise ptg2_serving.PTG2ManifestArtifactError(
+                    "PTG2 V4 exact billing-association projection is incomplete"
+                )
+            seen_sets.add(set_key)
+            association_edge_count += 1
+            if association_edge_count > ptg2_serving._PTG2_EXACT_BILLING_MAX_ASSOCIATION_EDGES:
+                raise ptg2_serving.PTG2ManifestArtifactError(
+                    "PTG2 exact billing association scope exceeds its edge limit"
+                )
+            groups_by_set[set_key].append(group_key)
+    return {set_key: tuple(group_keys) for set_key, group_keys in groups_by_set.items()}
+
+
 async def transpose_exact_pattern_groups(
     session,
     *,
@@ -574,6 +652,7 @@ async def exact_billing_groups_for_npi(session, serving_tables, *, npi, provider
         serving_tables,
         provider_set_keys=provider_set_keys_by_id.values(),
         exact_group_keys=group_keys_by_id.values(),
+        allow_direct_transpose=True,
     )
     return ptg2_serving._exact_group_ids_by_set(provider_set_keys_by_id, group_keys_by_id, group_keys_by_set)
 
