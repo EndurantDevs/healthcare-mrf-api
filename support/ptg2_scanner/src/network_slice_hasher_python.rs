@@ -120,13 +120,18 @@ impl NetworkSliceRefHasher {
         })
     }
 
+    #[staticmethod]
+    fn supports_lockfree_factored_shards() -> bool {
+        true
+    }
+
     fn init_factored_office_shards(&mut self, shard_count: usize) -> pyo3::PyResult<()> {
         self.init_factored_office_shards_inner(shard_count)
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
     fn feed_factored_office_checked_shard_copy_bytes(
-        &mut self,
+        &self,
         py: pyo3::Python<'_>,
         shard_id: usize,
         chunk: &pyo3::Bound<'_, pyo3::PyAny>,

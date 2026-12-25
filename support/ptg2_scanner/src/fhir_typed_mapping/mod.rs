@@ -297,6 +297,10 @@ impl CopyStreamState {
         self.failed
     }
 
+    pub(crate) fn poison(&mut self) {
+        self.failed = true;
+    }
+
     pub(crate) fn require_complete(&self) -> Result<(), &'static str> {
         if self.failed {
             return Err("corrupted PostgreSQL binary COPY stream");

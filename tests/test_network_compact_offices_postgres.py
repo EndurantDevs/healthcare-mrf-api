@@ -664,3 +664,131 @@ async def test_parallel_binding_audit_collation_not_valid_and_privilege_guards()
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
+
+
+async def _run_wave_count_pass(conn, dsn: str, base_rel: CompactAddressRelation, cfg):
+    from process import network_ctid_waves as ctid_waves
+
+    def _count_sql(resolved_base: str, ctid_clause: str) -> str:
+        return f"SELECT count(*)::bigint AS rows FROM ONLY {resolved_base} a WHERE {ctid_clause}"
+
+    async with phases.phased_transaction(conn, isolation="repeatable_read"):
+        outcome, shard_rows = await ctid_waves.run_address_ctid_wave_rows(
+            conn,
+            base_rel,
+            shard_sql_builder=_count_sql,
+            pool_factory=_bounded_pool_factory(dsn, max_cap=2),
+            config=cfg,
+        )
+    return outcome, sum(int(entry["rows"]) for entry in shard_rows)
+
+
+@pytest.mark.asyncio
+async def test_ctid_wave_commit_interval_reuses_snapshot_and_commits_on_exit(monkeypatch):
+    """Verify commit_interval_seconds reuses coordinator snapshot across waves while committing on final wave."""
+    from process import network_ctid_waves as ctid_waves
+
+    dsn = _test_dsn()
+    async with _parallel_audit_fixture(dsn) as (conn, fx):
+        base_rel = CompactAddressRelation(fx.base_schema, "entity_address_unified")
+        commit_events: list[int] = []
+        orig_commit = ctid_waves.commit_phase
+
+        async def _spied_commit(c, **kwargs):
+            commit_events.append(1)
+            return await orig_commit(c, **kwargs)
+
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setattr(ctid_waves, "commit_phase", _spied_commit)
+            per_wave_cfg = ctid_waves.CtidWaveConfig(
+                worker_count=2, wave_shards=2, min_pages=1, target_blocks_per_shard=8, commit_interval_seconds=0.0
+            )
+            per_wave_out, per_wave_total = await _run_wave_count_pass(conn, dsn, base_rel, per_wave_cfg)
+            assert len(per_wave_out.wave_durations_s) >= 2
+            assert len(commit_events) == len(per_wave_out.wave_durations_s)
+
+            commit_events.clear()
+            batched_cfg = ctid_waves.CtidWaveConfig(
+                worker_count=2, wave_shards=2, min_pages=1, target_blocks_per_shard=8, commit_interval_seconds=60.0
+            )
+            batched_out, batched_total = await _run_wave_count_pass(conn, dsn, base_rel, batched_cfg)
+            assert len(batched_out.wave_durations_s) == len(per_wave_out.wave_durations_s)
+            assert len(commit_events) == 1 and batched_total == per_wave_total
+
+            # Mid-run interval expiry commits before the final wave and re-pins for remaining waves.
+            commit_events.clear()
+            clock_ticks = [0.0]
+            orig_exec = ctid_waves.execute_wave_workers
+
+            async def _clocked_exec(*args, **kwargs):
+                result = await orig_exec(*args, **kwargs)
+                clock_ticks[0] += 0.015
+                return result
+
+            patch_ctx.setattr(ctid_waves, "_monotonic", lambda: clock_ticks[0])
+            patch_ctx.setattr(ctid_waves, "execute_wave_workers", _clocked_exec)
+            mid_cfg = ctid_waves.CtidWaveConfig(
+                worker_count=2, wave_shards=2, min_pages=1, target_blocks_per_shard=4, commit_interval_seconds=0.025
+            )
+            mid_out, mid_total = await _run_wave_count_pass(conn, dsn, base_rel, mid_cfg)
+            assert len(mid_out.wave_durations_s) >= 3
+            assert 1 < len(commit_events) < len(mid_out.wave_durations_s)
+            assert mid_total == per_wave_total
+
+
+@pytest.mark.asyncio
+async def test_binding_audit_direct_probe_fast_path_parity(monkeypatch, caplog):
+    """Verify selective small-target PK probe fast path matches serial audit across clean, dup, and orphan cases."""
+    dsn = _test_dsn()
+    async with _parallel_audit_fixture(dsn) as (conn, fx):
+        # Trim candidate bindings to a small selective subset so real threshold checks select direct PK probe.
+        await conn.execute(
+            f"DELETE FROM {fx.bindings_sql} "
+            f"WHERE location_key NOT IN (SELECT DISTINCT location_key FROM {fx.bindings_sql} ORDER BY location_key LIMIT 20)"
+        )
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setattr(audit_parallel, "_DIRECT_PROBE_MIN_BASE_PAGES", 1)
+            patch_ctx.setattr(audit_parallel, "_DIRECT_PROBE_PAGE_RATIO", 2)
+            with caplog.at_level(logging.INFO):
+                serial_clean, probe_clean = await _run_serial_and_parallel_audit(conn, dsn, fx)
+            assert probe_clean == serial_clean == (0, True)
+            assert any("label='binding_audit_waves'" in msg and "direct_probe=1" in msg for msg in caplog.messages)
+
+            # Insert overlapping custom row (duplicate), distinct-triple same-location_key binding,
+            # base row_origin='network_custom' exclusion, and 2 weighted orphan rows.
+            bound_keys = [
+                str(entry["location_key"])
+                for entry in await conn.fetch(
+                    f"SELECT DISTINCT location_key FROM {fx.bindings_sql} ORDER BY location_key LIMIT 3"
+                )
+            ]
+            await conn.execute(
+                f'INSERT INTO "{fx.cand_schema}".entity_address_unified '
+                f'SELECT * FROM "{fx.base_schema}".entity_address_unified WHERE location_key = $1 '
+                "ON CONFLICT (location_key) DO NOTHING",
+                bound_keys[0],
+            )
+            await conn.execute(
+                f'UPDATE "{fx.cand_schema}".entity_address_unified SET row_origin = $1 WHERE location_key = $2',
+                "network_custom",
+                bound_keys[0],
+            )
+            await conn.execute(
+                f'UPDATE "{fx.base_schema}".entity_address_unified SET row_origin = $1 WHERE location_key = $2',
+                "network_custom",
+                bound_keys[1],
+            )
+            await conn.execute(
+                f"""INSERT INTO "{fx.cand_schema}".provider_location_binding VALUES
+                ('npi', '1999999982', '00000000-0000-0000-0000-000000000020', $1, 'npi', 'different-entity'),
+                ('npi', '1999999981', '00000000-0000-0000-0000-000000000021', md5('probe:orphan'), 'npi', '1999999981'),
+                ('npi', '1999999981', '00000000-0000-0000-0000-000000000022', md5('probe:orphan'), 'npi', '1999999981')""",
+                bound_keys[2],
+            )
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                serial_edge, probe_edge = await _run_serial_and_parallel_audit(conn, dsn, fx)
+            assert probe_edge == serial_edge
+            assert probe_edge[0] >= 3 and probe_edge[1] is False
+            assert any("label='binding_audit_waves'" in msg and "direct_probe=1" in msg for msg in caplog.messages)
+            assert await _leftover_audit_table_count(conn, fx.cand_schema) == 0

@@ -15,15 +15,205 @@ use crate::network_slice_hasher::{
     deterministic_slice_uuid_v2, hex_digest, push_copy_header, push_copy_trailer, KeyInterner,
     NetworkSliceRefHasher, BUCKET_COUNT, MAX_KEY_BYTES,
 };
+use crate::network_slice_hasher_factored_shards::FactoredOfficeShard;
 use crate::network_stats::decode_pg_int4_array;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use xxhash_rust::xxh3::xxh3_64;
 
-type PreparedBucketSlot = Option<Vec<(u32, u32)>>;
+const EMPTY_BUCKET_SLOT: u32 = u32::MAX;
+const INITIAL_BUCKET_HASH_CAP: usize = 256;
+const PARALLEL_MERGE_MIN_KEYS: usize = 4096;
+const PARALLEL_MERGE_PARTITIONS: usize = 64;
+const NO_BUCKET: u8 = u8::MAX;
 const EMPTY_NET_SLOT: u32 = u32::MAX;
 const DENSE_NET_SLOT_LIMIT: usize = 262_144;
+
+#[derive(Default)]
+pub(crate) struct BucketInterner {
+    pub(crate) arena: Vec<u8>,
+    pub(crate) offsets: Vec<u32>,
+    hash_heads: Vec<u32>,
+    next_in_chain: Vec<u32>,
+}
+
+impl BucketInterner {
+    #[inline]
+    pub(crate) fn key_count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(crate) fn key_slice(&self, id: usize) -> &[u8] {
+        &self.arena[self.offsets[id] as usize..self.offsets[id + 1] as usize]
+    }
+
+    fn rehash(&mut self) {
+        let new_cap = (self.hash_heads.len() * 2).max(INITIAL_BUCKET_HASH_CAP);
+        let mask = new_cap - 1;
+        let mut heads = vec![EMPTY_BUCKET_SLOT; new_cap];
+        for id in 0..self.key_count() {
+            let slot = (xxh3_64(self.key_slice(id)) as usize) & mask;
+            self.next_in_chain[id] = heads[slot];
+            heads[slot] = id as u32;
+        }
+        self.hash_heads = heads;
+    }
+
+    pub(crate) fn intern_with_hash(
+        &mut self,
+        key: &[u8],
+        hash64: u64,
+    ) -> Result<u32, &'static str> {
+        if self.hash_heads.is_empty() {
+            self.offsets.push(0);
+            self.hash_heads
+                .resize(INITIAL_BUCKET_HASH_CAP, EMPTY_BUCKET_SLOT);
+        }
+        let mask = self.hash_heads.len() - 1;
+        let mut cursor = self.hash_heads[(hash64 as usize) & mask];
+        while cursor != EMPTY_BUCKET_SLOT {
+            let idx = cursor as usize;
+            if self.key_slice(idx) == key {
+                return Ok(cursor);
+            }
+            cursor = self.next_in_chain[idx];
+        }
+        let next_id = self.key_count();
+        if next_id >= EMPTY_BUCKET_SLOT as usize {
+            return Err("slice location key capacity exceeded");
+        }
+        let new_arena_len = self
+            .arena
+            .len()
+            .checked_add(key.len())
+            .ok_or("slice location key arena capacity exceeded")?;
+        if new_arena_len > u32::MAX as usize {
+            return Err("slice location key arena capacity exceeded");
+        }
+        if (next_id + 1) * 10 > self.hash_heads.len() * 7 {
+            self.rehash();
+        }
+        let mask = self.hash_heads.len() - 1;
+        let slot = (hash64 as usize) & mask;
+        self.arena.extend_from_slice(key);
+        self.offsets.push(new_arena_len as u32);
+        self.next_in_chain.push(self.hash_heads[slot]);
+        let id = next_id as u32;
+        self.hash_heads[slot] = id;
+        Ok(id)
+    }
+
+    pub(crate) fn drop_index(&mut self) {
+        self.hash_heads = Vec::new();
+        self.next_in_chain = Vec::new();
+    }
+}
+
+pub(crate) struct BucketAccumulator {
+    pub(crate) interner: BucketInterner,
+    pub(crate) entries: Vec<(u32, u32)>,
+    last_hash64: u64,
+    last_id: u32,
+}
+
+impl Default for BucketAccumulator {
+    fn default() -> Self {
+        Self {
+            interner: BucketInterner::default(),
+            entries: Vec::new(),
+            last_hash64: 0,
+            last_id: EMPTY_BUCKET_SLOT,
+        }
+    }
+}
+
+impl BucketAccumulator {
+    #[inline]
+    pub(crate) fn insert_prehashed(
+        &mut self,
+        key: &[u8],
+        hash64: u64,
+        set_id: u32,
+    ) -> Result<(), &'static str> {
+        let key_id = if self.last_id != EMPTY_BUCKET_SLOT
+            && self.last_hash64 == hash64
+            && self.interner.key_slice(self.last_id as usize) == key
+        {
+            self.last_id
+        } else {
+            let id = self.interner.intern_with_hash(key, hash64)?;
+            self.last_hash64 = hash64;
+            self.last_id = id;
+            id
+        };
+        self.entries.push((key_id, set_id));
+        Ok(())
+    }
+}
+
+pub(crate) struct PreparedFactoredBucket {
+    pub(crate) sorted_arena: Vec<u8>,
+    pub(crate) sorted_offsets: Vec<u32>,
+    pub(crate) global_office_ids: Vec<i32>,
+    pub(crate) entries: Vec<(u32, u32)>,
+}
+
+impl PreparedFactoredBucket {
+    fn empty() -> Self {
+        Self {
+            sorted_arena: Vec::new(),
+            sorted_offsets: Vec::new(),
+            global_office_ids: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn key_count(&self) -> usize {
+        self.sorted_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(crate) fn key_slice(&self, local_rank: usize) -> &[u8] {
+        &self.sorted_arena
+            [self.sorted_offsets[local_rank] as usize..self.sorted_offsets[local_rank + 1] as usize]
+    }
+
+    fn partition_point(&self, splitter: &[u8]) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.key_count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.key_slice(mid) < splitter {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+}
+
+type PreparedBucketSlot = Option<PreparedFactoredBucket>;
+
+#[derive(Default)]
+pub(crate) struct CheckedTotals {
+    pub(crate) total_membership_rows: i64,
+    pub(crate) invalid_memberships: i64,
+    pub(crate) invalid_location_keys: i64,
+}
+
+fn new_bucket_accumulators() -> Box<[Mutex<BucketAccumulator>; BUCKET_COUNT]> {
+    let vec: Vec<Mutex<BucketAccumulator>> = (0..BUCKET_COUNT)
+        .map(|_| Mutex::new(BucketAccumulator::default()))
+        .collect();
+    vec.into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
 
 enum NetSlotMap {
     Dense(Vec<u32>),
@@ -95,18 +285,16 @@ impl NetSlotMap {
 pub(crate) struct FactoredSliceState {
     pub(crate) set_dict_stream: CopyStreamState,
     pub(crate) office_stream: CopyStreamState,
-    pub(crate) office_shard_streams: Vec<CopyStreamState>,
+    pub(crate) office_shards: Vec<Mutex<FactoredOfficeShard>>,
     pub(crate) sharded_office_initialized: bool,
     pub(crate) sharded_office_finished: bool,
     pub(crate) sets: Vec<Option<Box<[i32]>>>,
     pub(crate) dense_net_cap: usize,
-    pub(crate) key_buckets: Vec<u8>,
-    pub(crate) buckets: Vec<Vec<(u32, u32)>>,
+    pub(crate) bucket_accumulators: Box<[Mutex<BucketAccumulator>; BUCKET_COUNT]>,
     prepared_buckets: Mutex<Vec<PreparedBucketSlot>>,
     bucket_edge_counts: [i64; BUCKET_COUNT],
-    pub(crate) total_membership_rows: i64,
-    pub(crate) invalid_memberships: i64,
-    pub(crate) invalid_location_keys: i64,
+    pub(crate) checked_totals: Mutex<CheckedTotals>,
+    serial_last_key: SerialLastKeyCache,
     pub(crate) prepared: bool,
     pub(crate) released: bool,
 }
@@ -116,18 +304,16 @@ impl FactoredSliceState {
         Self {
             set_dict_stream: CopyStreamState::default(),
             office_stream: CopyStreamState::default(),
-            office_shard_streams: Vec::new(),
+            office_shards: Vec::new(),
             sharded_office_initialized: false,
             sharded_office_finished: false,
             sets: Vec::new(),
             dense_net_cap: 0,
-            key_buckets: Vec::new(),
-            buckets: (0..BUCKET_COUNT).map(|_| Vec::new()).collect(),
+            bucket_accumulators: new_bucket_accumulators(),
             prepared_buckets: Mutex::new(Vec::new()),
             bucket_edge_counts: [0; BUCKET_COUNT],
-            total_membership_rows: 0,
-            invalid_memberships: 0,
-            invalid_location_keys: 0,
+            checked_totals: Mutex::new(CheckedTotals::default()),
+            serial_last_key: SerialLastKeyCache::new(),
             prepared: false,
             released: false,
         }
@@ -297,20 +483,176 @@ fn append_ref_row(writer: &mut CopyChunkWriter, row: RefRowInput<'_>) {
     writer.emitted += 1;
 }
 
-pub(crate) struct CheckedOfficeSink<'a> {
-    pub(crate) interner: &'a mut KeyInterner,
-    pub(crate) sets: &'a [Option<Box<[i32]>>],
-    pub(crate) key_buckets: &'a mut Vec<u8>,
-    pub(crate) buckets: &'a mut [Vec<(u32, u32)>],
-    pub(crate) total_rows: &'a mut i64,
-    pub(crate) invalid_memberships: &'a mut i64,
-    pub(crate) invalid_location_keys: &'a mut i64,
+fn merge_partition_global_ids(
+    prepared: &[PreparedFactoredBucket],
+    start: &[usize; BUCKET_COUNT],
+    end: &[usize; BUCKET_COUNT],
+    mut next_office_id: i32,
+    out_slices: &mut [&mut [i32]],
+) {
+    let mut pos = *start;
+    let mut tree = [NO_BUCKET; 2 * BUCKET_COUNT];
+    let pick_winner = |a: u8, b: u8, cur_pos: &[usize; BUCKET_COUNT]| -> u8 {
+        if a == NO_BUCKET {
+            return b;
+        }
+        if b == NO_BUCKET {
+            return a;
+        }
+        let ka = prepared[a as usize].key_slice(cur_pos[a as usize]);
+        let kb = prepared[b as usize].key_slice(cur_pos[b as usize]);
+        if ka <= kb {
+            a
+        } else {
+            b
+        }
+    };
+    for b in 0..BUCKET_COUNT {
+        tree[BUCKET_COUNT + b] = if pos[b] < end[b] { b as u8 } else { NO_BUCKET };
+    }
+    for node in (1..BUCKET_COUNT).rev() {
+        tree[node] = pick_winner(tree[node << 1], tree[(node << 1) | 1], &pos);
+    }
+    while tree[1] != NO_BUCKET {
+        let wb = tree[1] as usize;
+        let local_off = pos[wb] - start[wb];
+        out_slices[wb][local_off] = next_office_id;
+        next_office_id += 1;
+        pos[wb] += 1;
+        if pos[wb] == end[wb] {
+            tree[BUCKET_COUNT + wb] = NO_BUCKET;
+        }
+        let mut node = (BUCKET_COUNT + wb) >> 1;
+        while node >= 1 {
+            tree[node] = pick_winner(tree[node << 1], tree[(node << 1) | 1], &pos);
+            node >>= 1;
+        }
+    }
 }
 
-fn decode_checked_office_row(
+fn assign_global_office_ids(prepared: &mut [PreparedFactoredBucket], total_keys: usize) {
+    if total_keys == 0 {
+        return;
+    }
+    let mut end_all = [0usize; BUCKET_COUNT];
+    for (b, bucket) in prepared.iter().enumerate() {
+        end_all[b] = bucket.key_count();
+    }
+    let cuts: Vec<[usize; BUCKET_COUNT]> = if total_keys < PARALLEL_MERGE_MIN_KEYS {
+        vec![[0usize; BUCKET_COUNT], end_all]
+    } else {
+        let stride = (total_keys / 1024).max(1);
+        let mut samples: Vec<&[u8]> = Vec::with_capacity(1100);
+        for bucket in prepared.iter() {
+            let len = bucket.key_count();
+            let mut idx = 0usize;
+            while idx < len {
+                samples.push(bucket.key_slice(idx));
+                idx += stride;
+            }
+        }
+        samples.sort_unstable();
+        let mut splitters: Vec<&[u8]> = Vec::with_capacity(PARALLEL_MERGE_PARTITIONS - 1);
+        for p in 1..PARALLEL_MERGE_PARTITIONS {
+            let cand = samples[(p * samples.len()) / PARALLEL_MERGE_PARTITIONS];
+            if splitters.last().copied() != Some(cand) {
+                splitters.push(cand);
+            }
+        }
+        let mut computed_cuts = Vec::with_capacity(splitters.len() + 2);
+        computed_cuts.push([0usize; BUCKET_COUNT]);
+        for splitter in &splitters {
+            let mut cut = [0usize; BUCKET_COUNT];
+            for (b, bucket) in prepared.iter().enumerate() {
+                cut[b] = bucket.partition_point(splitter);
+            }
+            computed_cuts.push(cut);
+        }
+        computed_cuts.push(end_all);
+        computed_cuts
+    };
+
+    let num_parts = cuts.len() - 1;
+    let mut global_ids_all: Vec<Vec<i32>> = prepared
+        .iter()
+        .map(|bucket| vec![0i32; bucket.key_count()])
+        .collect();
+    {
+        let mut bucket_muts: Vec<&mut [i32]> =
+            global_ids_all.iter_mut().map(Vec::as_mut_slice).collect();
+        let mut part_slices: Vec<Vec<&mut [i32]>> = Vec::with_capacity(num_parts);
+        for p in 0..num_parts {
+            let mut slices_for_part = Vec::with_capacity(BUCKET_COUNT);
+            for (b, slot) in bucket_muts.iter_mut().enumerate() {
+                let len = cuts[p + 1][b] - cuts[p][b];
+                let rest = std::mem::take(slot);
+                let (head, tail) = rest.split_at_mut(len);
+                *slot = tail;
+                slices_for_part.push(head);
+            }
+            part_slices.push(slices_for_part);
+        }
+        let prepared_ref: &[PreparedFactoredBucket] = prepared;
+        if num_parts == 1 {
+            merge_partition_global_ids(prepared_ref, &cuts[0], &cuts[1], 1, &mut part_slices[0]);
+        } else {
+            part_slices
+                .into_par_iter()
+                .enumerate()
+                .for_each(|(p, mut out_slices)| {
+                    let base_rank = 1 + cuts[p].iter().sum::<usize>() as i32;
+                    merge_partition_global_ids(
+                        prepared_ref,
+                        &cuts[p],
+                        &cuts[p + 1],
+                        base_rank,
+                        &mut out_slices,
+                    );
+                });
+        }
+    }
+    for (bucket, ids) in prepared.iter_mut().zip(global_ids_all) {
+        bucket.global_office_ids = ids;
+    }
+}
+
+struct SerialLastKeyCache {
+    key: Vec<u8>,
+    bucket: u8,
+    hash64: u64,
+}
+
+impl SerialLastKeyCache {
+    fn new() -> Self {
+        Self {
+            key: Vec::new(),
+            bucket: 0,
+            hash64: 0,
+        }
+    }
+
+    #[inline]
+    fn resolve(&mut self, key_bytes: &[u8]) -> (u8, u64) {
+        if !self.key.is_empty() && self.key.as_slice() == key_bytes {
+            return (self.bucket, self.hash64);
+        }
+        let bucket = Sha256::digest(key_bytes)[0] & 63;
+        let hash64 = xxh3_64(key_bytes);
+        self.key.clear();
+        self.key.extend_from_slice(key_bytes);
+        self.bucket = bucket;
+        self.hash64 = hash64;
+        (bucket, hash64)
+    }
+}
+
+fn decode_checked_serial_office_row(
     buf: &[u8],
     pos: &mut usize,
-    sink: &mut CheckedOfficeSink<'_>,
+    sets: &[Option<Box<[i32]>>],
+    buckets: &mut [Mutex<BucketAccumulator>; BUCKET_COUNT],
+    totals: &mut CheckedTotals,
+    cache: &mut SerialLastKeyCache,
 ) -> Result<bool, &'static str> {
     let Some(maybe_key) = next_field_slice(buf, pos)? else {
         return Ok(false);
@@ -325,24 +667,34 @@ fn decode_checked_office_row(
         return Err("expected 8-byte bigint in checked factored office COPY stream");
     }
     let membership_rows = read_be_i64(membership_slice, 0);
-    *sink.total_rows = sink
-        .total_rows
+    totals.total_membership_rows = totals
+        .total_membership_rows
         .checked_add(membership_rows)
         .ok_or("factored office membership_rows overflow")?;
     let has_valid_set =
-        set_id > 0 && (set_id as usize) < sink.sets.len() && sink.sets[set_id as usize].is_some();
+        set_id > 0 && (set_id as usize) < sets.len() && sets[set_id as usize].is_some();
     let Some(key_bytes) = maybe_key else {
-        *sink.invalid_memberships = sink
+        totals.invalid_memberships = totals
             .invalid_memberships
             .checked_add(membership_rows)
             .ok_or("factored invalid_memberships overflow")?;
         return Ok(true);
     };
     if !has_valid_set {
-        *sink.invalid_memberships = sink
+        totals.invalid_memberships = totals
             .invalid_memberships
             .checked_add(membership_rows)
             .ok_or("factored invalid_memberships overflow")?;
+    }
+    if !cache.key.is_empty() && cache.key.as_slice() == key_bytes {
+        if !has_valid_set {
+            return Ok(true);
+        }
+        let acc = buckets[cache.bucket as usize]
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner());
+        acc.insert_prehashed(key_bytes, cache.hash64, set_id as u32)?;
+        return Ok(true);
     }
     let key_chars = if key_bytes.is_ascii() {
         key_bytes.len()
@@ -353,7 +705,7 @@ fn decode_checked_office_row(
             .count()
     };
     if key_chars == 0 || key_chars > 64 {
-        *sink.invalid_location_keys = sink
+        totals.invalid_location_keys = totals
             .invalid_location_keys
             .checked_add(membership_rows)
             .ok_or("factored invalid_location_keys overflow")?;
@@ -365,32 +717,12 @@ fn decode_checked_office_row(
     if key_bytes.len() > MAX_KEY_BYTES {
         return Err("invalid location_key length in factored office COPY stream");
     }
-    let prev_count = sink.interner.key_count();
-    let key_id = sink.interner.intern(key_bytes)?;
-    let bucket = if sink.interner.key_count() > prev_count {
-        let digest = Sha256::digest(key_bytes);
-        let b = digest[0] & 63;
-        sink.key_buckets.push(b);
-        b
-    } else {
-        sink.key_buckets[key_id as usize]
-    };
-    sink.buckets[bucket as usize].push((key_id, set_id as u32));
+    let (bucket, hash64) = cache.resolve(key_bytes);
+    let acc = buckets[bucket as usize]
+        .get_mut()
+        .unwrap_or_else(|err| err.into_inner());
+    acc.insert_prehashed(key_bytes, hash64, set_id as u32)?;
     Ok(true)
-}
-
-pub(crate) fn feed_checked_office_stream(
-    stream: &mut CopyStreamState,
-    chunk: &[u8],
-    sink: &mut CheckedOfficeSink<'_>,
-) -> Result<(), &'static str> {
-    feed_copy_rows(
-        stream,
-        chunk,
-        3,
-        "expected 3 columns in checked factored office COPY stream",
-        |buf, pos| decode_checked_office_row(buf, pos, sink),
-    )
 }
 
 impl NetworkSliceRefHasher {
@@ -453,10 +785,9 @@ impl NetworkSliceRefHasher {
         if self.factored.sharded_office_initialized {
             return Err("cannot mix serial and sharded factored office ingestion");
         }
-        let interner = &mut self.interner;
         let sets = &self.factored.sets;
-        let key_buckets = &mut self.factored.key_buckets;
-        let buckets = &mut self.factored.buckets;
+        let buckets = &mut self.factored.bucket_accumulators;
+        let cache = &mut self.factored.serial_last_key;
         feed_copy_rows(
             &mut self.factored.office_stream,
             chunk,
@@ -476,17 +807,11 @@ impl NetworkSliceRefHasher {
                 {
                     return Err("unknown network_set_id in factored office COPY stream");
                 }
-                let prev_count = interner.key_count();
-                let key_id = interner.intern(key_bytes)?;
-                let bucket = if interner.key_count() > prev_count {
-                    let digest = Sha256::digest(key_bytes);
-                    let b = digest[0] & 63;
-                    key_buckets.push(b);
-                    b
-                } else {
-                    key_buckets[key_id as usize]
-                };
-                buckets[bucket as usize].push((key_id, set_id as u32));
+                let (bucket, hash64) = cache.resolve(key_bytes);
+                let acc = buckets[bucket as usize]
+                    .get_mut()
+                    .unwrap_or_else(|err| err.into_inner());
+                acc.insert_prehashed(key_bytes, hash64, set_id as u32)?;
                 Ok(true)
             },
         )
@@ -500,23 +825,33 @@ impl NetworkSliceRefHasher {
         if self.factored.sharded_office_initialized {
             return Err("cannot mix serial and sharded factored office ingestion");
         }
-        let mut sink = CheckedOfficeSink {
-            interner: &mut self.interner,
-            sets: &self.factored.sets,
-            key_buckets: &mut self.factored.key_buckets,
-            buckets: &mut self.factored.buckets,
-            total_rows: &mut self.factored.total_membership_rows,
-            invalid_memberships: &mut self.factored.invalid_memberships,
-            invalid_location_keys: &mut self.factored.invalid_location_keys,
-        };
-        feed_checked_office_stream(&mut self.factored.office_stream, chunk, &mut sink)
+        let sets = &self.factored.sets;
+        let buckets = &mut self.factored.bucket_accumulators;
+        let totals = self
+            .factored
+            .checked_totals
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner());
+        let cache = &mut self.factored.serial_last_key;
+        feed_copy_rows(
+            &mut self.factored.office_stream,
+            chunk,
+            3,
+            "expected 3 columns in checked factored office COPY stream",
+            |buf, pos| decode_checked_serial_office_row(buf, pos, sets, buckets, totals, cache),
+        )
     }
 
     pub fn factored_binding_check_totals_inner(&self) -> (i64, i64, i64) {
+        let totals = self
+            .factored
+            .checked_totals
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         (
-            self.factored.total_membership_rows,
-            self.factored.invalid_memberships,
-            self.factored.invalid_location_keys,
+            totals.total_membership_rows,
+            totals.invalid_memberships,
+            totals.invalid_location_keys,
         )
     }
 
@@ -531,54 +866,90 @@ impl NetworkSliceRefHasher {
         if self.factored.office_stream.is_started() {
             self.factored.office_stream.require_complete()?;
         }
-        self.factored.prepared = true;
         self.finished = true;
-        self.interner.drop_index();
-        self.factored.key_buckets = Vec::new();
+        self.factored.serial_last_key = SerialLastKeyCache::new();
 
-        let key_count = self.interner.key_count();
-        if key_count >= i32::MAX as usize {
+        // Drop all 64 hash indexes first to reclaim index memory before parallel compaction.
+        let raw_buckets: Vec<BucketAccumulator> = self
+            .factored
+            .bucket_accumulators
+            .iter_mut()
+            .map(|slot| {
+                let mut acc = std::mem::take(slot.get_mut().unwrap_or_else(|err| err.into_inner()));
+                acc.interner.drop_index();
+                acc
+            })
+            .collect();
+        let total_keys: usize = raw_buckets
+            .iter()
+            .map(|bucket| bucket.interner.key_count())
+            .sum();
+        if total_keys >= i32::MAX as usize {
             return Err("slice office dictionary capacity exceeded");
-        }
-        let mut sorted_ids: Vec<u32> = (0..key_count as u32).collect();
-        let arena = &self.interner.arena;
-        let offsets = &self.interner.offsets;
-        sorted_ids.par_sort_unstable_by(|&left, &right| {
-            let left_idx = left as usize;
-            let right_idx = right as usize;
-            arena[offsets[left_idx]..offsets[left_idx + 1]]
-                .cmp(&arena[offsets[right_idx]..offsets[right_idx + 1]])
-        });
-
-        let mut rank_by_old_id = vec![0u32; key_count];
-        for (rank, &old_id) in sorted_ids.iter().enumerate() {
-            rank_by_old_id[old_id as usize] = rank as u32;
         }
 
         let sets = &self.factored.sets;
-        let bucket_counts: Result<Vec<i64>, &'static str> = self
-            .factored
-            .buckets
-            .par_iter_mut()
-            .map(|entries| {
-                for entry in entries.iter_mut() {
-                    entry.0 = rank_by_old_id[entry.0 as usize];
+        let compacted: Result<Vec<(PreparedFactoredBucket, i64)>, &'static str> = raw_buckets
+            .into_par_iter()
+            .map(|mut acc| {
+                let key_count = acc.interner.key_count();
+                if key_count == 0 {
+                    return Ok((PreparedFactoredBucket::empty(), 0i64));
                 }
-                entries.sort_unstable();
-                entries.dedup();
-                count_bucket_distinct_edges(entries, sets)
+                let mut sorted_old_ids: Vec<u32> = (0..key_count as u32).collect();
+                {
+                    let arena = &acc.interner.arena;
+                    let offsets = &acc.interner.offsets;
+                    sorted_old_ids.sort_unstable_by(|&left, &right| {
+                        let li = left as usize;
+                        let ri = right as usize;
+                        arena[offsets[li] as usize..offsets[li + 1] as usize]
+                            .cmp(&arena[offsets[ri] as usize..offsets[ri + 1] as usize])
+                    });
+                }
+                let mut sorted_arena = Vec::with_capacity(acc.interner.arena.len());
+                let mut sorted_offsets = Vec::with_capacity(key_count + 1);
+                sorted_offsets.push(0u32);
+                let mut rank_by_old = vec![0u32; key_count];
+                for (local_rank, &old_id) in sorted_old_ids.iter().enumerate() {
+                    let old_idx = old_id as usize;
+                    rank_by_old[old_idx] = local_rank as u32;
+                    sorted_arena.extend_from_slice(acc.interner.key_slice(old_idx));
+                    sorted_offsets.push(sorted_arena.len() as u32);
+                }
+                drop(sorted_old_ids);
+                drop(acc.interner);
+
+                for entry in acc.entries.iter_mut() {
+                    entry.0 = rank_by_old[entry.0 as usize];
+                }
+                drop(rank_by_old);
+                acc.entries.sort_unstable();
+                acc.entries.dedup();
+                let edge_count = count_bucket_distinct_edges(&acc.entries, sets)?;
+                Ok((
+                    PreparedFactoredBucket {
+                        sorted_arena,
+                        sorted_offsets,
+                        global_office_ids: Vec::new(),
+                        entries: acc.entries,
+                    },
+                    edge_count,
+                ))
             })
             .collect();
-        let bucket_counts_vec = bucket_counts?;
+        let compacted_vec = compacted?;
+        let mut prepared_buckets = Vec::with_capacity(BUCKET_COUNT);
         let mut distinct_memberships = 0i64;
-        for (idx, &count) in bucket_counts_vec.iter().enumerate() {
+        for (idx, (bucket, count)) in compacted_vec.into_iter().enumerate() {
             self.factored.bucket_edge_counts[idx] = count;
             distinct_memberships += count;
+            prepared_buckets.push(bucket);
         }
-        let prepared_slots: Vec<PreparedBucketSlot> = std::mem::take(&mut self.factored.buckets)
-            .into_iter()
-            .map(Some)
-            .collect();
+        assign_global_office_ids(&mut prepared_buckets, total_keys);
+
+        let prepared_slots: Vec<PreparedBucketSlot> =
+            prepared_buckets.into_iter().map(Some).collect();
         *self
             .factored
             .prepared_buckets
@@ -599,8 +970,8 @@ impl NetworkSliceRefHasher {
         } else {
             0
         };
-        self.v2_sorted_ids = sorted_ids;
-        Ok((distinct_memberships, key_count as i64))
+        self.factored.prepared = true;
+        Ok((distinct_memberships, total_keys as i64))
     }
 
     pub fn v2_bucket_edge_counts_inner(&self) -> Result<Vec<i64>, &'static str> {
@@ -655,7 +1026,7 @@ impl NetworkSliceRefHasher {
         if artifact_uuid == [0u8; 16] {
             return Err("artifact_candidate_id must be non-nil");
         }
-        let entries = {
+        let mut bucket = {
             let mut guard = self
                 .factored
                 .prepared_buckets
@@ -666,7 +1037,7 @@ impl NetworkSliceRefHasher {
                 .and_then(Option::take)
                 .ok_or("office_bucket already compiled")?
         };
-        if entries.is_empty() {
+        if bucket.entries.is_empty() {
             return Ok((Vec::new(), Vec::new(), 0, 0, 0));
         }
 
@@ -678,46 +1049,43 @@ impl NetworkSliceRefHasher {
         let mut office_ids_by_slot: Vec<Vec<i32>> = Vec::new();
         let mut net_order: Vec<(u32, u32)> = Vec::new();
 
-        // Entries are sorted by rank ascending and each office's resolved network_ids are
-        // strictly increasing and deduplicated, so scattering office_ids directly into
-        // per-network vectors preserves strictly ascending order without sorting all edges.
+        // Entries are sorted by local_rank ascending (matching global COLLATE "C" order) and each
+        // office's resolved network_ids are strictly increasing and deduplicated, so scattering
+        // local_rank into per-network vectors preserves ascending order without sorting all edges.
         let mut prev_rank: Option<u32> = None;
         let mut cursor = 0usize;
-        while cursor < entries.len() {
-            let rank = entries[cursor].0;
-            debug_assert!(prev_rank.is_none_or(|prev| rank > prev));
-            prev_rank = Some(rank);
+        while cursor < bucket.entries.len() {
+            let local_rank = bucket.entries[cursor].0;
+            debug_assert!(prev_rank.is_none_or(|prev| local_rank > prev));
+            prev_rank = Some(local_rank);
             let start = cursor;
-            while cursor < entries.len() && entries[cursor].0 == rank {
+            while cursor < bucket.entries.len() && bucket.entries[cursor].0 == local_rank {
                 cursor += 1;
             }
             let net_ids = resolve_office_networks(
-                &entries[start..cursor],
+                &bucket.entries[start..cursor],
                 &self.factored.sets,
                 &mut scratch,
             )?;
             debug_assert!(net_ids.windows(2).all(|w| w[0] < w[1]));
-            let old_id = self.v2_sorted_ids[rank as usize] as usize;
-            let key_bytes = self.interner.key_slice(old_id);
-            let office_id = (rank + 1) as i32;
+            let key_bytes = bucket.key_slice(local_rank as usize);
+            let office_id = bucket.global_office_ids[local_rank as usize];
             append_dict_row(&mut dict_writer, office_id, key_bytes, net_ids);
             dict_rows += 1;
 
             for &net_id in net_ids {
                 let slot =
                     slot_map.get_or_insert(net_id as u32, &mut office_ids_by_slot, &mut net_order);
-                office_ids_by_slot[slot].push(office_id);
+                office_ids_by_slot[slot].push(local_rank as i32);
             }
         }
         let dict_chunks = dict_writer.finish();
-        drop(entries);
+        bucket.entries = Vec::new();
         drop(slot_map);
         drop(scratch);
 
         net_order.sort_unstable_by_key(|&(net_u32, _)| net_u32);
 
-        let v2_sorted_ids = &self.v2_sorted_ids;
-        let interner = &self.interner;
         let mut domain_hasher = Sha256::new();
         domain_hasher.update(domain);
         let mut ref_writer = CopyChunkWriter::new(budget, raw_tuples);
@@ -725,17 +1093,17 @@ impl NetworkSliceRefHasher {
         let mut edge_count = 0i64;
 
         if raw_tuples {
-            // Concurrent bucket callers parallelize across buckets; reuse the domain-prefixed
-            // hasher state per slice and free each office_ids vector as its row is encoded.
+            // Concurrent bucket callers parallelize across buckets; read sequentially from this
+            // bucket's sorted arena and rewrite local_rank -> global office_id in place.
             for &(net_u32, slot_u32) in &net_order {
-                let office_ids = std::mem::take(&mut office_ids_by_slot[slot_u32 as usize]);
+                let mut office_ids = std::mem::take(&mut office_ids_by_slot[slot_u32 as usize]);
                 let mut hasher = domain_hasher.clone();
-                for &office_id in &office_ids {
-                    let rank = (office_id as u32).wrapping_sub(1) as usize;
-                    let old_id = v2_sorted_ids[rank] as usize;
-                    let key_bytes = interner.key_slice(old_id);
+                for slot_val in &mut office_ids {
+                    let local_rank = *slot_val as usize;
+                    let key_bytes = bucket.key_slice(local_rank);
                     hasher.update((key_bytes.len() as u32).to_be_bytes());
                     hasher.update(key_bytes);
+                    *slot_val = bucket.global_office_ids[local_rank];
                 }
                 let digest = hasher.finalize();
                 let row_count = office_ids.len() as i64;
@@ -770,21 +1138,20 @@ impl NetworkSliceRefHasher {
                 slot_u32: u32,
             }
 
+            let bucket_ref = &bucket;
             for order_chunk in net_order.chunks(256) {
                 let built_rows: Vec<CompiledBucketRow> = order_chunk
                     .par_iter()
                     .map(|&(net_u32, slot_u32)| {
-                        let office_ids = &office_ids_by_slot[slot_u32 as usize];
+                        let local_ranks = &office_ids_by_slot[slot_u32 as usize];
                         let mut hasher = domain_hasher.clone();
-                        for &office_id in office_ids {
-                            let rank = (office_id as u32).wrapping_sub(1) as usize;
-                            let old_id = v2_sorted_ids[rank] as usize;
-                            let key_bytes = interner.key_slice(old_id);
+                        for &local_rank_i32 in local_ranks {
+                            let key_bytes = bucket_ref.key_slice(local_rank_i32 as usize);
                             hasher.update((key_bytes.len() as u32).to_be_bytes());
                             hasher.update(key_bytes);
                         }
                         let digest = hasher.finalize();
-                        let row_count = office_ids.len() as i64;
+                        let row_count = local_ranks.len() as i64;
                         let slice_id = deterministic_slice_uuid_v2(
                             &artifact_uuid,
                             net_u32 as i32,
@@ -801,7 +1168,11 @@ impl NetworkSliceRefHasher {
                     })
                     .collect();
                 for row in &built_rows {
-                    let office_ids = std::mem::take(&mut office_ids_by_slot[row.slot_u32 as usize]);
+                    let mut office_ids =
+                        std::mem::take(&mut office_ids_by_slot[row.slot_u32 as usize]);
+                    for slot_val in &mut office_ids {
+                        *slot_val = bucket.global_office_ids[*slot_val as usize];
+                    }
                     append_ref_row(
                         &mut ref_writer,
                         RefRowInput {
@@ -830,20 +1201,22 @@ impl NetworkSliceRefHasher {
         self.v2_sorted_ids = Vec::new();
         self.clear_flat_v2_outputs();
         self.interner = KeyInterner::default();
-        self.factored.office_shard_streams = Vec::new();
-        self.factored.key_buckets = Vec::new();
+        self.factored.office_shards = Vec::new();
         self.factored.sets = Vec::new();
         self.factored.dense_net_cap = 0;
-        self.factored.buckets = (0..BUCKET_COUNT).map(|_| Vec::new()).collect();
+        self.factored.bucket_accumulators = new_bucket_accumulators();
         *self
             .factored
             .prepared_buckets
             .get_mut()
             .unwrap_or_else(|err| err.into_inner()) = Vec::new();
         self.factored.bucket_edge_counts = [0; BUCKET_COUNT];
-        self.factored.total_membership_rows = 0;
-        self.factored.invalid_memberships = 0;
-        self.factored.invalid_location_keys = 0;
+        self.factored.serial_last_key = SerialLastKeyCache::new();
+        *self
+            .factored
+            .checked_totals
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner()) = CheckedTotals::default();
     }
 }
 

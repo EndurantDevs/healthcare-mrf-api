@@ -1423,3 +1423,52 @@ def test_pyo3_slice_hasher_sharded_and_raw_v2():
     _assert_raw_v2_bucket_parity(serial, raw_by_bucket, domain, artifact_bytes, serial_prep[1])
     serial.release_v2_factored()
     parallel.release_v2_factored()
+
+
+def test_pyo3_slice_hasher_lockfree_multithreaded_shards_match_serial():
+    """Concurrent lock-free &self shard ingestion across 6 Python threads matches serial bit-for-bit."""
+    hasher_cls = getattr(ptg2_address_canon, "NetworkSliceRefHasher", None)
+    probe = getattr(hasher_cls, "supports_lockfree_factored_shards", None)
+    if hasher_cls is None or not callable(probe) or not probe():
+        pytest.skip("installed ptg2_address_canon lacks lock-free sharded factored ingestion")
+    set_wire = _encode_pg_binary_stream(
+        [_encode_set_dict_row(1, [10, 20]), _encode_set_dict_row(2, [20, 30]), _encode_set_dict_row(3, [5, 30])]
+    )
+    shard_count = 12
+    per_shard_entries: list[list[bytes]] = [[] for _ in range(shard_count)]
+    all_entries: list[bytes] = []
+    for idx in range(600):
+        loc_key = f"shared-{idx % 25:02d}" if idx % 7 == 0 else f"office-{idx:04d}"
+        encoded_entry = _encode_checked_office_row(loc_key, 1 + (idx % 3), 2)
+        per_shard_entries[idx % shard_count].append(encoded_entry)
+        all_entries.append(encoded_entry)
+    shard_wires = [_encode_pg_binary_stream(shard_entries) for shard_entries in per_shard_entries]
+
+    serial = hasher_cls()
+    serial.feed_network_set_dict_copy_bytes(set_wire)
+    serial.feed_factored_office_checked_copy_bytes(_encode_pg_binary_stream(all_entries))
+    serial_totals = serial.factored_binding_check_totals()
+    serial_prep = serial.prepare_v2_factored()
+
+    parallel = hasher_cls()
+    parallel.feed_network_set_dict_copy_bytes(set_wire)
+    parallel.init_factored_office_shards(shard_count)
+
+    def _feed_shard(shard_idx: int) -> None:
+        wire = shard_wires[shard_idx]
+        for offset in range(0, len(wire), 97):
+            parallel.feed_factored_office_checked_shard_copy_bytes(shard_idx, wire[offset : offset + 97])
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        list(executor.map(_feed_shard, range(shard_count)))
+    parallel.finish_factored_office_shards()
+    assert parallel.factored_binding_check_totals() == serial_totals
+    assert parallel.prepare_v2_factored() == serial_prep
+
+    domain, artifact_bytes = b"network-office-slice-v1\0", UUID(int=99).bytes
+    raw_by_bucket = {
+        bucket_idx: parallel.compile_v2_bucket_raw(bucket_idx, domain, artifact_bytes, 1024) for bucket_idx in range(64)
+    }
+    _assert_raw_v2_bucket_parity(serial, raw_by_bucket, domain, artifact_bytes, serial_prep[1])
+    serial.release_v2_factored()
+    parallel.release_v2_factored()

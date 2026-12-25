@@ -542,8 +542,20 @@ async def _cancel_and_drain_tasks(tasks: Sequence[asyncio.Task[object]]) -> None
     await drain_operation(_finish(), preserve_cancellation=True)
 
 
-def _make_synchronized_shard_consumer(hasher, hasher_lock: threading.Lock, shard_idx: int):
-    """Serialize off-loop PyO3 &mut self shard ingestion under one lock without holding it across await."""
+def _supports_lockfree_factored_shards(hasher_cls) -> bool:
+    """Return True when the native wheel supports concurrent &self sharded ingestion without a Python lock."""
+    probe = getattr(hasher_cls, "supports_lockfree_factored_shards", None)
+    return callable(probe) and bool(probe())
+
+
+def _make_synchronized_shard_consumer(hasher, hasher_lock: threading.Lock | None, shard_idx: int):
+    """Create an off-loop shard consumer, synchronizing with hasher_lock only for legacy wheels."""
+    if hasher_lock is None:
+
+        def _consume_lockfree(chunk: bytes) -> None:
+            hasher.feed_factored_office_checked_shard_copy_bytes(shard_idx, chunk)
+
+        return _consume_lockfree
 
     def _consume(chunk: bytes) -> None:
         with hasher_lock:
@@ -672,13 +684,14 @@ async def _execute_parallel_shard_workers(
     worker_count: int,
     snapshot_id: str,
     hasher,
+    use_lockfree: bool,
 ) -> None:
-    """Stream all planned shards through a work-stealing worker pool into the synchronized R1 hasher."""
+    """Stream all planned shards through a work-stealing worker pool into the factored hasher."""
     queue: asyncio.Queue[tuple[int, _FactoredRangeShard]] = asyncio.Queue()
     for shard_idx, shard in enumerate(shards):
         queue.put_nowait((shard_idx, shard))
     completed_flags = [False] * len(shards)
-    hasher_lock = threading.Lock()
+    hasher_lock = None if use_lockfree else threading.Lock()
 
     async def _worker() -> None:
         async with pool.acquire() as worker_conn:
@@ -741,6 +754,7 @@ async def has_streamed_factored_checked_parallel(connection, schema: str, hasher
     if shards is None:
         return False
     started_at = time.monotonic()
+    use_lockfree = _supports_lockfree_factored_shards(type(hasher))
     async with pool_factory(max_workers=_PARALLEL_STREAM_WORKERS) as pool:
         effective_workers = min(_clamped_pool_workers(_PARALLEL_STREAM_WORKERS, pool), len(shards))
         if effective_workers < 2:
@@ -750,12 +764,18 @@ async def has_streamed_factored_checked_parallel(connection, schema: str, hasher
         await _stream_set_dict_via_pool(pool, quoted_schema, snapshot_id, hasher)
         hasher.init_factored_office_shards(len(shards))
         await _execute_parallel_shard_workers(
-            pool, quoted_schema, shards, worker_count=effective_workers, snapshot_id=snapshot_id, hasher=hasher
+            pool,
+            quoted_schema,
+            shards,
+            worker_count=effective_workers,
+            snapshot_id=snapshot_id,
+            hasher=hasher,
+            use_lockfree=use_lockfree,
         )
         hasher.finish_factored_office_shards()
     log_substep_elapsed(
         "factored_checked_stream_parallel",
         time.monotonic() - started_at,
-        metrics={"shards": len(shards), "workers": effective_workers},
+        metrics={"lockfree": int(use_lockfree), "shards": len(shards), "workers": effective_workers},
     )
     return True
