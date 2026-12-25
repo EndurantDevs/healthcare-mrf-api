@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
@@ -38,6 +39,8 @@ from process.network_geo_search_office_sql import qualified_relation as _qualifi
 from process.network_phase_transactions import fetch_parallel_val
 from process.registry_network_import_progress import log_substep_elapsed
 
+logger = logging.getLogger(__name__)
+
 OFFICE_MAP_TABLE = "network_geo_search_office_map"
 OFFICE_CANDIDATES_TABLE = "network_geo_search_office_candidates"
 _OFFICE_VISIBLE_TABLE = "network_geo_search_office_visible"
@@ -54,6 +57,7 @@ _OFFICE_CONFLICTS_TABLE = "network_geo_search_office_conflicts"
 _OFFICE_ELIGIBLE_TABLE = "network_geo_search_office_eligible"
 _OFFICE_CAND_SITES_TABLE = "network_geo_search_office_cand_sites"
 _OFFICE_UNMAPPED_TABLE = "network_geo_search_office_unmapped"
+_OFFICE_MEMBER_KEYS_TABLE = "network_geo_search_office_member_keys"
 _OFFICE_EXPANDED_AK_TABLE = "network_geo_search_office_expanded_ak"
 _OFFICE_EXPANDED_TABLE = "network_geo_search_office_expanded"
 _OFFICE_PRECOMMIT_ONLY_TABLES: tuple[str, ...] = (
@@ -82,6 +86,7 @@ OFFICE_STAGE_TABLES: tuple[str, ...] = (
     OFFICE_CANDIDATES_TABLE,
     *_OFFICE_INTERMEDIATE_TABLES,
     _OFFICE_UNMAPPED_TABLE,
+    _OFFICE_MEMBER_KEYS_TABLE,
     _OFFICE_EXPANDED_AK_TABLE,
     _OFFICE_EXPANDED_TABLE,
 )
@@ -509,21 +514,36 @@ def _stage_rel(schema_name: str, table_name: str) -> str:
     return compact_identifier(schema_name) + "." + compact_identifier(table_name)
 
 
+async def _materialize_member_keys(connection: Any, staged_table: str, unmapped_rel: str, member_keys_rel: str) -> None:
+    """Project narrow physical keys for flagged identities while staged_table is hot in cache."""
+    await connection.execute(f"DROP TABLE IF EXISTS {member_keys_rel}")
+    await connection.execute(
+        f"""CREATE UNLOGGED TABLE {member_keys_rel} WITH (autovacuum_enabled = false) AS
+SELECT g.npi, g.address_key, g.location_key
+  FROM ONLY {staged_table} AS g
+  JOIN {unmapped_rel} AS u
+    ON u.npi = g.npi AND u.address_key = g.address_key"""
+    )
+    await connection.execute(f"ANALYZE {member_keys_rel}")
+
+
 async def _materialize_staged_flags(
     connection: Any,
     ctx: _CandidatePlanContext,
     relation_by_stage: Mapping[str, str],
 ) -> None:
-    """Compute pass-by-value staged flags, prune staged conflicts from vis_aks, and narrow visible rows."""
+    """Compute pass-by-value staged flags, project narrow member keys, and narrow visible rows."""
     flags_started = time.monotonic()
     visible_rel = relation_by_stage[_OFFICE_VISIBLE_TABLE]
     vis_aks_rel = relation_by_stage[_OFFICE_VIS_AKS_TABLE]
     visible_on_raw_rel = relation_by_stage[_OFFICE_VISIBLE_ON_RAW_TABLE]
     unmapped_rel = relation_by_stage[_OFFICE_UNMAPPED_TABLE]
+    member_keys_rel = relation_by_stage[_OFFICE_MEMBER_KEYS_TABLE]
 
     flags_sql = fused_staged_flags_sql(ctx.staged_table, vis_aks_rel, premise_column=OFFICE_STAGED_PREMISE_COLUMN)
     await connection.execute(f"CREATE UNLOGGED TABLE {unmapped_rel} WITH (autovacuum_enabled = false) AS {flags_sql}")
     await connection.execute(f"ANALYZE {unmapped_rel}")
+    await _materialize_member_keys(connection, ctx.staged_table, unmapped_rel, member_keys_rel)
     await connection.execute(
         f"DELETE FROM {vis_aks_rel} AS vca USING {unmapped_rel} AS u "
         "WHERE u.has_staged_conflict AND vca.npi = u.npi AND vca.address_key = u.address_key"
@@ -730,7 +750,7 @@ async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlan
     from process.network_geo_search_parallel import build_settings_scope
     from process.network_phase_transactions import can_commit_phase, commit_phase, disable_coordinator_timeouts
 
-    all_stage_names = (*_OFFICE_INTERMEDIATE_TABLES, _OFFICE_UNMAPPED_TABLE)
+    all_stage_names = (*_OFFICE_INTERMEDIATE_TABLES, _OFFICE_UNMAPPED_TABLE, _OFFICE_MEMBER_KEYS_TABLE)
     relation_by_stage = {name: _stage_rel(ctx.schema_name, name) for name in all_stage_names}
     precommit_drop_sql = drop_tables_sql([relation_by_stage[name] for name in _OFFICE_PRECOMMIT_ONLY_TABLES])
     await connection.execute(drop_tables_sql(list(relation_by_stage.values())))
@@ -805,6 +825,63 @@ SELECT om.npi::bigint AS npi,
     await _validate_office_map(connection, office_map, staged_table)
 
 
+async def _resolve_verified_member_keys_source(
+    connection: Any, office_map: str, staged_table: str, unmapped_rel: str, member_keys_rel: str
+) -> str:
+    """Return member_keys_rel when identity coverage and per-identity row counts match, else staged_table."""
+    is_covered = await fetch_parallel_val(
+        connection,
+        f"""SELECT (
+            NOT EXISTS (
+                SELECT 1
+                  FROM {office_map} AS om
+                  LEFT JOIN {unmapped_rel} AS u
+                    ON u.npi = om.npi AND u.address_key = om.address_key
+                 WHERE u.npi IS NULL
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM ONLY {unmapped_rel} AS u
+                  LEFT JOIN (
+                      SELECT npi, address_key, count(*)::bigint AS member_rows
+                        FROM ONLY {member_keys_rel}
+                       GROUP BY npi, address_key
+                  ) AS mk
+                    ON mk.npi = u.npi AND mk.address_key = u.address_key
+                 WHERE COALESCE(mk.member_rows, 0) <> u.staged_rows
+            )
+            AND (SELECT count(*)::bigint FROM ONLY {member_keys_rel})
+                = (SELECT COALESCE(sum(staged_rows), 0)::bigint FROM ONLY {unmapped_rel})
+        )""",
+    )
+    if is_covered:
+        return member_keys_rel
+    logger.warning(
+        "office_member_keys_fallback_to_staged unmapped=%s member_keys=%s",
+        unmapped_rel,
+        member_keys_rel,
+    )
+    return staged_table
+
+
+async def _ensure_unmapped_and_member_keys(
+    connection: Any,
+    staged_table: str,
+    unmapped_rel: str,
+    member_keys_rel: str,
+    *,
+    has_staged_flags: bool,
+) -> None:
+    """Populate unmapped flags and narrow member_keys when candidate staging did not build them."""
+    if has_staged_flags:
+        return
+    await connection.execute(f"DROP TABLE IF EXISTS {unmapped_rel}, {member_keys_rel}")
+    flags_sql = fused_staged_flags_sql(staged_table, None, premise_column=OFFICE_STAGED_PREMISE_COLUMN)
+    await connection.execute(f"CREATE UNLOGGED TABLE {unmapped_rel} WITH (autovacuum_enabled = false) AS {flags_sql}")
+    await connection.execute(f"ANALYZE {unmapped_rel}")
+    await _materialize_member_keys(connection, staged_table, unmapped_rel, member_keys_rel)
+
+
 async def _finalize_and_validate_office_map(
     connection: Any,
     schema_name: str,
@@ -816,15 +893,13 @@ async def _finalize_and_validate_office_map(
     """Merge unmapped multi-row identities, expand location keys bloat-free, and validate invariants."""
     started = time.monotonic()
     unmapped_rel = _stage_rel(schema_name, _OFFICE_UNMAPPED_TABLE)
+    member_keys_rel = _stage_rel(schema_name, _OFFICE_MEMBER_KEYS_TABLE)
     expanded_ak_rel = _stage_rel(schema_name, _OFFICE_EXPANDED_AK_TABLE)
     expanded_rel = _stage_rel(schema_name, _OFFICE_EXPANDED_TABLE)
 
-    if not has_staged_flags:
-        await connection.execute(f"DROP TABLE IF EXISTS {unmapped_rel}")
-        flags_sql = fused_staged_flags_sql(staged_table, None, premise_column=OFFICE_STAGED_PREMISE_COLUMN)
-        await connection.execute(
-            f"CREATE UNLOGGED TABLE {unmapped_rel} WITH (autovacuum_enabled = false) AS {flags_sql}"
-        )
+    await _ensure_unmapped_and_member_keys(
+        connection, staged_table, unmapped_rel, member_keys_rel, has_staged_flags=has_staged_flags
+    )
 
     await connection.execute(f"CREATE UNIQUE INDEX ON {office_map} (npi, address_key)")
     await connection.execute(
@@ -834,8 +909,10 @@ SELECT npi, address_key, address_key, NULL::text[]
  WHERE has_multi_rows
 ON CONFLICT (npi, address_key) DO NOTHING"""
     )
-    await connection.execute(f"DROP TABLE IF EXISTS {unmapped_rel}")
     await connection.execute(f"ANALYZE {office_map}")
+    keys_source = await _resolve_verified_member_keys_source(
+        connection, office_map, staged_table, unmapped_rel, member_keys_rel
+    )
 
     await connection.execute(f"DROP TABLE IF EXISTS {expanded_ak_rel}, {expanded_rel}")
     await connection.execute(
@@ -850,7 +927,7 @@ SELECT d.npi,
                       om.office_key,
                       (om.office_location_keys IS NOT NULL) AS has_cluster_keys,
                       g.location_key::text AS location_key
-        FROM ONLY {staged_table} AS g
+        FROM ONLY {keys_source} AS g
         JOIN {office_map} AS om ON om.npi = g.npi AND om.address_key = g.address_key
        WHERE g.location_key IS NOT NULL
   ) AS d
@@ -858,7 +935,8 @@ SELECT d.npi,
 HAVING d.has_cluster_keys OR count(*) >= 2"""
     )
     await connection.execute(f"ANALYZE {expanded_ak_rel}")
-    await _swap_and_validate_expanded_map(connection, office_map, staged_table, expanded_ak_rel, expanded_rel)
+    await _swap_and_validate_expanded_map(connection, office_map, keys_source, expanded_ak_rel, expanded_rel)
+    await connection.execute(f"DROP TABLE IF EXISTS {unmapped_rel}, {member_keys_rel}")
     log_substep_elapsed("office_expand_and_validate", time.monotonic() - started)
 
 

@@ -386,10 +386,11 @@ def fused_staged_flags_sql(
     *,
     premise_column: str,
 ) -> str:
-    """Build pass-by-value staged_table aggregation detecting duplicate rows and staged premise conflicts."""
+    """Build pass-by-value staged_table aggregation for duplicate rows, staged conflicts, and member identities."""
     if vis_aks_rel is None:
         return (
-            f"SELECT g.npi, g.address_key, (count(*) > 1) AS has_multi_rows, false::boolean AS has_staged_conflict "
+            "SELECT g.npi, g.address_key, count(*)::bigint AS staged_rows, "
+            "(count(*) > 1) AS has_multi_rows, false::boolean AS has_staged_conflict "
             f"FROM ONLY {staged_table} AS g "
             "WHERE g.npi IS NOT NULL AND g.address_key IS NOT NULL "
             "GROUP BY g.npi, g.address_key "
@@ -400,12 +401,13 @@ def fused_staged_flags_sql(
         f"OR bool_or(vca.npi IS NOT NULL AND g.{premise_column} IS DISTINCT FROM vca.premise_key)"
     )
     return (
-        f"SELECT g.npi, g.address_key, (count(*) > 1) AS has_multi_rows, ({conflict_expr}) AS has_staged_conflict "
+        "SELECT g.npi, g.address_key, count(*)::bigint AS staged_rows, "
+        f"(count(*) > 1) AS has_multi_rows, ({conflict_expr}) AS has_staged_conflict "
         f"FROM ONLY {staged_table} AS g "
         f"LEFT JOIN {vis_aks_rel} AS vca ON vca.npi = g.npi AND vca.address_key = g.address_key "
         "WHERE g.npi IS NOT NULL AND g.address_key IS NOT NULL "
         "GROUP BY g.npi, g.address_key "
-        f"HAVING count(*) > 1 OR {conflict_expr}"
+        "HAVING count(*) > 1 OR bool_or(vca.npi IS NOT NULL)"
     )
 
 
