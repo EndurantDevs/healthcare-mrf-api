@@ -715,21 +715,43 @@ async def _drop_stage_tables(connection, schema_name: str) -> None:
     await connection.execute(f"DROP TABLE IF EXISTS {relations}")
 
 
-async def _index_and_verify(connection, schema_name: str) -> dict[str, int]:
-    """Create serving indexes in parallel when phased and verify all set-based anti-joins before sealing."""
-    from process.network_geo_search_parallel import GeoIndexJob, parallel_index_job_count
+_STATE_SPECIALTY_INDEX_SETTINGS = (
+    ("maintenance_work_mem", "4GB"),
+    ("max_parallel_maintenance_workers", "4"),
+)
+_DEFAULT_STATS_INDEX_SETTINGS = (
+    ("maintenance_work_mem", "1GB"),
+    ("max_parallel_maintenance_workers", "2"),
+)
+_STATS_INDEX_WORKER_COUNT = 4
 
-    index_specs, pk_attaches = stats_index_plan(schema_name)
-    jobs = tuple(
+
+def stats_index_jobs(schema_name: str):
+    """Return LPT-ordered GeoIndexJob entries for candidate network_stats tables."""
+    from process.network_geo_search_parallel import GeoIndexJob
+
+    index_specs, _pk_attaches = stats_index_plan(schema_name)
+    state_spec_prefix = f"{STATE_SPECIALTY_TABLE}_"
+    return tuple(
         GeoIndexJob(
             name=name,
             statement=statement,
-            extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "3")),
+            extra_settings=(
+                _STATE_SPECIALTY_INDEX_SETTINGS if name.startswith(state_spec_prefix) else _DEFAULT_STATS_INDEX_SETTINGS
+            ),
         )
         for name, statement in index_specs
     )
+
+
+async def _index_and_verify(connection, schema_name: str, *, has_prebuilt_indexes: bool = False) -> dict[str, int]:
+    """Create serving indexes in parallel when phased and verify all set-based anti-joins before sealing."""
+    from process.network_geo_search_parallel import parallel_index_job_count
+
+    _index_specs, pk_attaches = stats_index_plan(schema_name)
+    jobs = stats_index_jobs(schema_name)
     idx_started = time.monotonic()
-    if await parallel_index_job_count(connection, jobs, max_workers=3):
+    if has_prebuilt_indexes or await parallel_index_job_count(connection, jobs, max_workers=_STATS_INDEX_WORKER_COUNT):
         for attach_sql in pk_attaches:
             await connection.execute(attach_sql)
     else:
@@ -932,7 +954,12 @@ async def populate_network_stats_tables(
 
 
 async def finalize_network_stats(
-    connection, copy_target: MembershipCopyTarget, layout: CompactNetworkLayout, *, is_overlapped: bool = False
+    connection,
+    copy_target: MembershipCopyTarget,
+    layout: CompactNetworkLayout,
+    *,
+    is_overlapped: bool = False,
+    has_prebuilt_indexes: bool = False,
 ) -> dict:
     """Build serving indexes, verify invariants, and seal the candidate network_stats receipt."""
     from process.network_phase_transactions import build_settings_scope, phase_savepoint
@@ -949,7 +976,11 @@ async def finalize_network_stats(
     schema_name = copy_target.schema_name
     async with phase_savepoint(connection):
         async with build_settings_scope(connection):
-            counts_by_name = await _index_and_verify(connection, schema_name)
+            counts_by_name = await (
+                _index_and_verify(connection, schema_name, has_prebuilt_indexes=True)
+                if has_prebuilt_indexes
+                else _index_and_verify(connection, schema_name)
+            )
         index_entries = await fetch_network_stats_index_records(connection, schema_name)
         descriptor_by_field = {
             "contract": CONTRACT,

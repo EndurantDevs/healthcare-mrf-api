@@ -243,7 +243,13 @@ def _built_geo_index_fixture(schema_name: str) -> list[dict]:
         ),
         search._TAXONOMY_SCORE_INDEX: (
             f"CREATE INDEX {search._TAXONOMY_SCORE_INDEX} ON {table} USING gist "
-            f"(geo, canonical_network_ids public.gist__intbig_ops, taxonomy_array public.gist__intbig_ops (siglen='56')) "
+            f"(geo, canonical_network_ids public.gist__intbig_ops (siglen='120'), "
+            f"taxonomy_array public.gist__intbig_ops (siglen='56')) "
+            f"WHERE ({predicate} AND (max_network_score >= 45))"
+        ),
+        search._DEFAULT_SCORE_INDEX: (
+            f"CREATE INDEX {search._DEFAULT_SCORE_INDEX} ON {table} USING gist "
+            f"(geo, canonical_network_ids public.gist__intbig_ops (siglen='120')) "
             f"WHERE ({predicate} AND (max_network_score >= 45))"
         ),
     }
@@ -282,7 +288,10 @@ def test_require_built_geo_indexes_accepts_valid_six_index_set():
         "wrong_gn_siglen",
         "gn_siglen_prefix_1200",
         "unparameterized_tax",
+        "unparameterized_tax_gn",
         "wrong_tax_siglen",
+        "unparameterized_default",
+        "wrong_default_siglen",
         "score_text_cast",
     ],
 )
@@ -291,12 +300,16 @@ def test_require_built_geo_indexes_rejects_corrupted_or_incomplete_indexes(mutat
     index_entries = _built_geo_index_fixture(schema_name)
     gn_entry = next(entry for entry in index_entries if entry["name"] == search.TABLE + "_gn")
     tax_entry = next(entry for entry in index_entries if entry["name"] == search._TAXONOMY_SCORE_INDEX)
+    default_entry = next(entry for entry in index_entries if entry["name"] == search._DEFAULT_SCORE_INDEX)
     replacements_by_mutation = {
         "unparameterized_gn": (gn_entry, " (siglen='120')", ""),
         "wrong_gn_siglen": (gn_entry, "siglen='120'", "siglen='124'"),
         "gn_siglen_prefix_1200": (gn_entry, "siglen='120'", "siglen='1200'"),
         "unparameterized_tax": (tax_entry, " (siglen='56')", ""),
+        "unparameterized_tax_gn": (tax_entry, " (siglen='120')", ""),
         "wrong_tax_siglen": (tax_entry, "siglen='56'", "siglen='120'"),
+        "unparameterized_default": (default_entry, " (siglen='120')", ""),
+        "wrong_default_siglen": (default_entry, "siglen='120'", "siglen='124'"),
         "score_text_cast": (tax_entry, "(max_network_score >= 45)", "((max_network_score)::text >= (45)::text)"),
     }
     if mutation == "missing_index":

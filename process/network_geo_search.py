@@ -303,11 +303,17 @@ def _require_built_geo_indexes(indexes, schema_name: str) -> None:
     _require(_is_matching_index_definition(by_name[TABLE + "_gn"]["definition"], expected_gn))
     expected_tax = (
         f"CREATE INDEX {_TAXONOMY_SCORE_INDEX} ON {table} USING gist("
-        f"geo,canonical_network_ids gist__intbig_ops,"
+        f"geo,canonical_network_ids gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}'),"
         f"taxonomy_array gist__intbig_ops (siglen='{GIST_TAXONOMY_SIGLEN}')) "
         f"WHERE {_INDEX_PREDICATE_PROFILE} AND max_network_score>={DEFAULT_MIN_ADDRESS_SCORE}"
     )
     _require(_is_matching_index_definition(by_name[_TAXONOMY_SCORE_INDEX]["definition"], expected_tax))
+    expected_default = (
+        f"CREATE INDEX {_DEFAULT_SCORE_INDEX} ON {table} USING gist("
+        f"geo,canonical_network_ids gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}')) "
+        f"WHERE {_INDEX_PREDICATE_PROFILE} AND max_network_score>={DEFAULT_MIN_ADDRESS_SCORE}"
+    )
+    _require(_is_matching_index_definition(by_name[_DEFAULT_SCORE_INDEX]["definition"], expected_default))
 
 
 async def _index_records(connection, relation_name):
