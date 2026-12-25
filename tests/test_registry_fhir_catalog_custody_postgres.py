@@ -896,3 +896,122 @@ async def test_every_approved_retained_product_needs_its_candidate_binding(metad
         assert await is_missing() is (binding_generation != generation)
     await _approved_binding(fixture, "not-a-uuid", {**product_by_field, "source_key": "InsurancePlan/plan"})
     assert await is_missing()
+
+
+async def _validate_frozen_candidate(fixture, snapshot_by_field, *, use_parallel):
+    from process.registry_fhir_catalog_validation_parallel import (
+        catalog_validation_pool_factory,
+        url_worker_pool_factory,
+    )
+
+    publisher_url = fixture.engine.url.set(
+        drivername="postgresql", username=fixture.roles["publisher"], password=fixture.role_password
+    )
+    pool_factory = url_worker_pool_factory(publisher_url) if use_parallel else None
+    async with fixture.sealer_pool.acquire() as sealer, sealer.transaction():
+        with catalog_validation_pool_factory(pool_factory):
+            return await validate_fhir_catalog_snapshot_data(
+                sealer,
+                fixture.target,
+                expected_snapshot=snapshot_by_field,
+                control_schema=fixture.control_schema,
+            )
+
+
+async def _apply_validation_mutation(fixture, snapshot_by_field, mutation_kind):
+    namespace = '"' + fixture.target.schema_name + '"'
+    statements_by_kind = {
+        "empty_vs_null_plan_id": (
+            f"UPDATE {namespace}.registry_fhir_catalog_observation "
+            "SET document_json=jsonb_set(document_json,'{plan_resource_id}','\"\"'::jsonb) WHERE observation_kind='edge'",
+            f"UPDATE {namespace}.registry_fhir_catalog_relationship "
+            "SET document_json=jsonb_set(document_json,'{plan}','{}'::jsonb)",
+        ),
+        "unknown_role_nonnull_ref": (
+            f"UPDATE {namespace}.registry_fhir_catalog_relationship "
+            'SET document_json=document_json || \'{"company_role":"other","organization_reference":"Organization/x"}\'::jsonb',
+        ),
+        "missing_source_scope": (
+            f"UPDATE {namespace}.registry_fhir_catalog_binding SET document_json=document_json - 'source_scope'",
+        ),
+        "malformed_accepted_at": (
+            f"UPDATE {namespace}.registry_fhir_catalog_binding "
+            "SET document_json=jsonb_set(document_json,'{accepted_at}','\"not-a-timestamp\"'::jsonb)",
+        ),
+    }
+    if mutation_kind in statements_by_kind:
+        for statement in statements_by_kind[mutation_kind]:
+            await fixture.connection.execute(statement)
+        return
+    await fixture.connection.execute(
+        f'INSERT INTO "{fixture.control_schema}".registry_approved_record '
+        "(approved_revision,record_kind,record_key,record_revision,custom_revision,record_json) "
+        "VALUES($1,'network','7',1,1,'{\"archived\":\"not-a-bool\"}'::jsonb)",
+        snapshot_by_field["metadata_approved_revision"],
+    )
+    async with fixture.connection.transaction():
+        fingerprints = await approved_fhir_catalog_fingerprints(
+            fixture.connection,
+            (snapshot_by_field["metadata_approved_revision"],),
+            control_schema=fixture.control_schema,
+        )
+    revision = snapshot_by_field["metadata_approved_revision"]
+    snapshot_by_field["mapping_sha256"] = fingerprints[revision]["metadata"]
+    snapshot_by_field["membership_mapping_sha256"] = fingerprints[revision]["membership"]
+    new_generation = metadata_generation(snapshot_by_field)
+    for table in (
+        "registry_fhir_catalog_network",
+        "registry_fhir_catalog_binding",
+        "registry_fhir_catalog_relationship",
+    ):
+        await fixture.connection.execute(f"UPDATE {namespace}.{table} SET metadata_generation=$1", new_generation)
+    snapshot_by_field["metadata_generation"] = new_generation
+
+
+@pytest.mark.asyncio
+async def test_parallel_validation_matches_sequential_receipt_and_handles_edge_cases(metadata_custody):
+    fixture = metadata_custody
+    snapshot_by_field = await seed_source_projection(fixture)
+    await _checkpoint_metadata(fixture, fixture.target, snapshot_by_field)
+    await _freeze_metadata_generation(fixture, fixture.target, snapshot_by_field)
+
+    sequential_receipt = await _validate_frozen_candidate(fixture, snapshot_by_field, use_parallel=False)
+    parallel_receipt = await _validate_frozen_candidate(fixture, snapshot_by_field, use_parallel=True)
+    assert parallel_receipt == sequential_receipt
+    assert fixture.sealer_pool.get_size() == 1
+
+    # Planless edge ignores non-null scope_path; unknown role matches NULL reference only.
+    namespace = '"' + fixture.target.schema_name + '"'
+    await fixture.connection.execute(
+        f"UPDATE {namespace}.registry_fhir_catalog_observation "
+        "SET document_json=document_json - 'plan_resource_id' WHERE observation_kind='edge'"
+    )
+    await fixture.connection.execute(
+        f"UPDATE {namespace}.registry_fhir_catalog_relationship "
+        'SET document_json=(document_json || \'{"company_role":"other","organization_reference":null}\'::jsonb) '
+        '|| \'{"plan":{"scope_path":"/ignored"}}\'::jsonb'
+    )
+    assert await _validate_frozen_candidate(fixture, snapshot_by_field, use_parallel=True) == (
+        await _validate_frozen_candidate(fixture, snapshot_by_field, use_parallel=False)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutation_kind",
+    [
+        "empty_vs_null_plan_id",
+        "unknown_role_nonnull_ref",
+        "missing_source_scope",
+        "malformed_accepted_at",
+        "malformed_archived_bool",
+    ],
+)
+async def test_set_validation_refuses_edge_case_drift_without_data_error(metadata_custody, mutation_kind):
+    fixture = metadata_custody
+    snapshot_by_field = await seed_source_projection(fixture)
+    await _apply_validation_mutation(fixture, snapshot_by_field, mutation_kind)
+    await _checkpoint_metadata(fixture, fixture.target, snapshot_by_field)
+    await _freeze_metadata_generation(fixture, fixture.target, snapshot_by_field)
+    with pytest.raises(ValueError, match="registry_fhir_catalog_set_validation_failed"):
+        await _validate_frozen_candidate(fixture, snapshot_by_field, use_parallel=True)
