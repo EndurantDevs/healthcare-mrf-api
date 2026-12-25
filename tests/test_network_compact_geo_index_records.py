@@ -227,7 +227,7 @@ async def test_compact_catalog_rejects_disallowed_gn_siglen_variants(
         await compact.compact_index_digest(connection, case.target.schema_name, candidate=case.candidate)
 
 
-def _built_geo_index_fixture(schema_name: str, *, tax_definition: str | None = None) -> list[dict]:
+def _built_geo_index_fixture(schema_name: str) -> list[dict]:
     table = f"{schema_name}.{search.TABLE}"
     predicate = (
         "(((type)::text = ANY ((ARRAY['primary'::character varying, 'secondary'::character varying, "
@@ -235,20 +235,25 @@ def _built_geo_index_fixture(schema_name: str, *, tax_definition: str | None = N
         "AND ((COALESCE(address_precision, ''::character varying))::text <> 'city_zip'::text) "
         "AND (lat IS NOT NULL) AND (long IS NOT NULL))"
     )
-    default_tax_def = (
-        f"CREATE INDEX {search._TAXONOMY_SCORE_INDEX} ON {table} USING gist "
-        f"(geo, canonical_network_ids public.gist__intbig_ops, taxonomy_array public.gist__intbig_ops (siglen='56')) "
-        f"WHERE ({predicate} AND (max_network_score >= 45))"
-    )
+    definitions_by_name = {
+        search.TABLE + "_gn": (
+            f"CREATE INDEX {search.TABLE}_gn ON {table} USING gist "
+            f"(geo, canonical_network_ids public.gist__intbig_ops (siglen='120')) "
+            f"INCLUDE (max_network_score) WHERE {predicate}"
+        ),
+        search._TAXONOMY_SCORE_INDEX: (
+            f"CREATE INDEX {search._TAXONOMY_SCORE_INDEX} ON {table} USING gist "
+            f"(geo, canonical_network_ids public.gist__intbig_ops, taxonomy_array public.gist__intbig_ops (siglen='56')) "
+            f"WHERE ({predicate} AND (max_network_score >= 45))"
+        ),
+    }
     return [
         {
             "name": name,
             "indisvalid": True,
             "indisready": True,
             "indislive": True,
-            "definition": (tax_definition or default_tax_def)
-            if name == search._TAXONOMY_SCORE_INDEX
-            else f"idx {name}",
+            "definition": definitions_by_name.get(name, f"idx {name}"),
         }
         for name in (
             search.TABLE + "_pkey",
@@ -273,6 +278,9 @@ def test_require_built_geo_indexes_accepts_valid_six_index_set():
         "indisvalid",
         "indisready",
         "indislive",
+        "unparameterized_gn",
+        "wrong_gn_siglen",
+        "gn_siglen_prefix_1200",
         "unparameterized_tax",
         "wrong_tax_siglen",
         "score_text_cast",
@@ -281,28 +289,33 @@ def test_require_built_geo_indexes_accepts_valid_six_index_set():
 def test_require_built_geo_indexes_rejects_corrupted_or_incomplete_indexes(mutation):
     schema_name = "network_candidate_test"
     index_entries = _built_geo_index_fixture(schema_name)
+    gn_entry = next(entry for entry in index_entries if entry["name"] == search.TABLE + "_gn")
     tax_entry = next(entry for entry in index_entries if entry["name"] == search._TAXONOMY_SCORE_INDEX)
     replacements_by_mutation = {
-        "unparameterized_tax": (" (siglen='56')", ""),
-        "wrong_tax_siglen": ("siglen='56'", "siglen='120'"),
-        "score_text_cast": ("(max_network_score >= 45)", "((max_network_score)::text >= (45)::text)"),
+        "unparameterized_gn": (gn_entry, " (siglen='120')", ""),
+        "wrong_gn_siglen": (gn_entry, "siglen='120'", "siglen='124'"),
+        "gn_siglen_prefix_1200": (gn_entry, "siglen='120'", "siglen='1200'"),
+        "unparameterized_tax": (tax_entry, " (siglen='56')", ""),
+        "wrong_tax_siglen": (tax_entry, "siglen='56'", "siglen='120'"),
+        "score_text_cast": (tax_entry, "(max_network_score >= 45)", "((max_network_score)::text >= (45)::text)"),
     }
     if mutation == "missing_index":
         index_entries = [entry for entry in index_entries if entry["name"] != search._CITY_INDEX]
     if mutation in {"indisvalid", "indisready", "indislive"}:
         tax_entry[mutation] = False
     if mutation in replacements_by_mutation:
-        old_text, new_text = replacements_by_mutation[mutation]
-        tax_entry["definition"] = tax_entry["definition"].replace(old_text, new_text)
+        target_entry, old_text, new_text = replacements_by_mutation[mutation]
+        target_entry["definition"] = target_entry["definition"].replace(old_text, new_text)
     with pytest.raises(search.NetworkGeoSearchError):
         search._require_built_geo_indexes(index_entries, schema_name)
 
 
 @pytest.mark.asyncio
-async def test_serial_geo_index_fallback_applies_per_job_maintenance_work_mem():
-    """Verify serial fallback applies 1GB maintenance_work_mem on GiST jobs instead of 4GB."""
+async def test_serial_geo_index_fallback_applies_memory_and_compact_gn_siglen():
+    """Verify serial fallback applies 1GB maintenance_work_mem and compact gn siglen."""
     settings_by_name: dict[str, str] = {}
     recorded_mem_by_index: dict[str, str] = {}
+    recorded_sql_by_index: dict[str, str] = {}
 
     class _RecordingConnection:
         async def fetch(self, _query, names):
@@ -315,9 +328,11 @@ async def test_serial_geo_index_fallback_applies_per_job_maintenance_work_mem():
                 tokens = statement.split()
                 idx_name = tokens[tokens.index("INDEX") + 1]
                 recorded_mem_by_index[idx_name] = settings_by_name["maintenance_work_mem"]
+                recorded_sql_by_index[idx_name] = statement
 
     await search._build_geo_search_index(_RecordingConnection(), "candidate.network_geo_search")
     assert recorded_mem_by_index[search.TABLE + "_gn"] == "1GB"
+    assert "public.gist__intbig_ops(siglen=120)" in recorded_sql_by_index[search.TABLE + "_gn"]
     assert recorded_mem_by_index[search._TAXONOMY_SCORE_INDEX] == "1GB"
     assert recorded_mem_by_index[search._DEFAULT_SCORE_INDEX] == "1GB"
     assert recorded_mem_by_index[search._NETWORK_INDEX] == "2GB"

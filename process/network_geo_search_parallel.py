@@ -994,7 +994,7 @@ def lpt_geo_index_jobs(
     specs = (
         (
             f"{table_name}_gn",
-            f"{gist_base}) INCLUDE (max_network_score) WHERE {predicate}",
+            f"{gist_base}(siglen={GIST_GN_COMPACT_SIGLEN})) INCLUDE (max_network_score) WHERE {predicate}",
             gist_settings,
         ),
         (
