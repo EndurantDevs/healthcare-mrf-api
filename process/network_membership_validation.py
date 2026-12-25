@@ -553,6 +553,9 @@ async def _preservation_scope(
     connection, copy_target, candidate, schema, inventory_entries, *, source_witness_runtime=None
 ):
     """Keep exact carry selections alive through final data checks, then drain their temporary tables."""
+    from contextlib import nullcontext
+
+    from process.network_phase_transactions import held_phase
     from process.registry_fhir_serving_preservation import (
         cleanup_fhir_serving_preservation,
         has_fresh_carried_typed_data,
@@ -570,14 +573,15 @@ async def _preservation_scope(
     )
     primary = None
     try:
-        if preservation is not None:
-            await verify_fhir_preservation_target_rows(
-                connection, copy_target, candidate, preservation, control_schema=schema
+        with held_phase(connection) if preservation is not None else nullcontext():
+            if preservation is not None:
+                await verify_fhir_preservation_target_rows(
+                    connection, copy_target, candidate, preservation, control_schema=schema
+                )
+            await has_fresh_carried_typed_data(
+                connection, preservation, control_schema=schema, source_witness_runtime=source_witness_runtime
             )
-        await has_fresh_carried_typed_data(
-            connection, preservation, control_schema=schema, source_witness_runtime=source_witness_runtime
-        )
-        yield preservation
+            yield preservation
     except BaseException as error:
         primary = error
         raise

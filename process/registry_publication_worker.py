@@ -721,6 +721,7 @@ async def _run_scratch_sweeper(sweep_connection, label: str, sweep_fn) -> None:
 async def _sweep_parallel_lookup_scratch(execution) -> None:
     if not (isinstance(execution, asyncpg.Pool) or isinstance(getattr(execution, "pool", None), asyncpg.Pool)):
         return
+    from process.network_binding_scratch_parallel import sweep_orphaned_binding_build_schemas
     from process.network_factored_composition_parallel import sweep_orphaned_factored_build_schemas
     from process.network_fhir_typed_office_lookup import sweep_orphaned_parallel_lookup_schemas
 
@@ -729,6 +730,9 @@ async def _sweep_parallel_lookup_scratch(execution) -> None:
             async with execution.acquire() as sweep_connection:
                 await _run_scratch_sweeper(
                     sweep_connection, "parallel_lookup_scratch", sweep_orphaned_parallel_lookup_schemas
+                )
+                await _run_scratch_sweeper(
+                    sweep_connection, "binding_build_scratch", sweep_orphaned_binding_build_schemas
                 )
                 await _run_scratch_sweeper(
                     sweep_connection, "factored_build_scratch", sweep_orphaned_factored_build_schemas

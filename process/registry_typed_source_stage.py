@@ -39,6 +39,7 @@ class TypedOfficeMatches:
     mappings: tuple
     legacy_stages: tuple = ()
     child_stages: tuple = ()
+    binding_scratch: object = None
 
     def require_ready(self, address_source, approved):
         """Validate the mapped data workspace and its logical approval/address context."""
@@ -53,6 +54,14 @@ class TypedOfficeMatches:
         self.address_source.__post_init__()
         for mapping in self.mappings:
             mapping.require_ready()
+
+
+def typed_office_bindings_relation(matches) -> str:
+    """Return the qualified SQL relation name holding staged typed office bindings."""
+    scratch = getattr(matches, "binding_scratch", None)
+    if scratch is not None:
+        return scratch.relation_sql()
+    return "pg_temp." + _identifier(matches.table_name)
 
 
 def is_typed_source_stage(stage):
@@ -427,7 +436,21 @@ async def _catalog_descriptor(connection, recipe, approved, catalog_bindings, co
 
 
 async def _typed_office_matches(connection, mappings, recipe_hash, approved, address_source, roles, control_schema):
-    name = await _bindings(connection, [mapping.relation("bindings") for mapping in mappings])
+    from process.network_binding_scratch_parallel import build_scratch_typed_bindings
+
+    binding_relations = [mapping.relation("bindings") for mapping in mappings]
+    scratch = await build_scratch_typed_bindings(connection, binding_relations)
+    if scratch is not None:
+        return TypedOfficeMatches(
+            scratch.table_name,
+            recipe_hash,
+            approved.generation_id,
+            address_source,
+            tuple(roles),
+            tuple(mappings),
+            binding_scratch=scratch,
+        )
+    name = await _bindings(connection, binding_relations)
     return TypedOfficeMatches(name, recipe_hash, approved.generation_id, address_source, tuple(roles), tuple(mappings))
 
 
@@ -518,10 +541,19 @@ async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id
     from process.registry_source_retention import registry_source_stage_projection
 
     matches = typed_stage.office_matches
-    if any(page_count for page_count, _expected in legacy_stage.office_matches.page_proofs_by_key.values()):
-        await ensure_typed_office_bindings_pk(connection, "pg_temp." + _identifier(matches.table_name))
+    scratch = getattr(matches, "binding_scratch", None)
+    target_schema = scratch.schema_name if scratch is not None else "pg_temp"
+    has_legacy_pages = any(
+        page_count for page_count, _expected in legacy_stage.office_matches.page_proofs_by_key.values()
+    )
+    if has_legacy_pages:
+        await ensure_typed_office_bindings_pk(connection, typed_office_bindings_relation(matches))
     if legacy_stage.membership_rows == 0:
-        await _copy_verified_binding_pages(connection, legacy_stage.office_matches, matches.table_name)
+        await _copy_verified_binding_pages(
+            connection, legacy_stage.office_matches, matches.table_name, schema_name=target_schema
+        )
+        if has_legacy_pages and scratch is not None:
+            scratch.needs_analyze = True
         return typed_stage.table_name
     if is_factored_source_stage(typed_stage):
         folded = await fold_flat_rows_into_factored_stage(
@@ -531,7 +563,11 @@ async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id
             typed_stage.factored_sets_table,
         )
         require(folded == legacy_stage.membership_rows, "mixed_stage")
-        await _copy_verified_binding_pages(connection, legacy_stage.office_matches, matches.table_name)
+        await _copy_verified_binding_pages(
+            connection, legacy_stage.office_matches, matches.table_name, schema_name=target_schema
+        )
+        if has_legacy_pages and scratch is not None:
+            scratch.needs_analyze = True
         return typed_stage.table_name
     name = "registry_source_page_" + uuid5(request_id, "mixed:" + recipe_hash + approved.generation_id).hex
 
@@ -550,7 +586,11 @@ async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id
         + " UNION ALL "
         + registry_source_stage_projection("pg_temp." + _identifier(legacy_stage.table_name))
     )
-    await _copy_verified_binding_pages(connection, legacy_stage.office_matches, matches.table_name)
+    await _copy_verified_binding_pages(
+        connection, legacy_stage.office_matches, matches.table_name, schema_name=target_schema
+    )
+    if has_legacy_pages and scratch is not None:
+        scratch.needs_analyze = True
     return name
 
 
@@ -617,39 +657,56 @@ async def _timed_execute(connection, label: str, sql: str) -> None:
     log_substep_elapsed(label, time.monotonic() - started)
 
 
+async def _copy_typed_offices_fresh_target(
+    connection, target_relation: str, source_relation: str, columns: str
+) -> None:
+    from process.network_phase_transactions import build_settings_scope
+
+    await connection.execute(
+        f"CREATE TABLE {target_relation}("
+        "provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,"
+        "location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL)"
+        " WITH (autovacuum_enabled = false)"
+    )
+    async with build_settings_scope(connection):
+        await _timed_execute(
+            connection, "bindings_insert", f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation}"
+        )
+        await _timed_execute(
+            connection,
+            "bindings_pk",
+            f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)",
+        )
+        await _timed_execute(
+            connection,
+            "bindings_loc_idx",
+            f"CREATE INDEX typed_office_location_idx ON {target_relation}(location_key,provider_system,provider_id)",
+        )
+        await _timed_execute(connection, "bindings_analyze", "ANALYZE " + target_relation)
+
+
 async def _copy_typed_offices(connection, copy_target, stage):
-    """Copy staged office bindings into the candidate schema and build serving indexes."""
+    """Copy or atomically adopt staged office bindings into the candidate schema with serving indexes."""
+    from process.network_binding_scratch_parallel import (
+        drop_binding_scratch_in_tx,
+        has_adopted_scratch_typed_bindings,
+    )
     from process.network_initial_source_office_bindings import _copy_bindings
     from process.network_phase_transactions import build_settings_scope
     from process.registry_network_import_progress import log_substep_elapsed
 
     target_relation = _identifier(copy_target.schema_name) + ".provider_location_binding"
     index = _identifier(copy_target.schema_name) + ".typed_office_location_idx"
-    source_relation = "pg_temp." + _identifier(stage.office_matches.table_name)
-    columns = ",".join(BINDING_COLUMNS)
     has_existing_target = await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", target_relation)
+    if not has_existing_target and await has_adopted_scratch_typed_bindings(
+        connection, copy_target, stage.office_matches
+    ):
+        return
+    source_relation = typed_office_bindings_relation(stage.office_matches)
+    columns = ",".join(BINDING_COLUMNS)
     if not has_existing_target:
-        await connection.execute(
-            f"CREATE TABLE {target_relation}("
-            "provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,"
-            "location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL)"
-            " WITH (autovacuum_enabled = false)"
-        )
-        async with build_settings_scope(connection):
-            await _timed_execute(
-                connection, "bindings_insert", f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation}"
-            )
-            await _timed_execute(
-                connection,
-                "bindings_pk",
-                f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)",
-            )
-            await _timed_execute(
-                connection,
-                "bindings_loc_idx",
-                f"CREATE INDEX typed_office_location_idx ON {target_relation}(location_key,provider_system,provider_id)",
-            )
-            await _timed_execute(connection, "bindings_analyze", "ANALYZE " + target_relation)
+        await _copy_typed_offices_fresh_target(connection, target_relation, source_relation, columns)
+        await drop_binding_scratch_in_tx(connection, stage.office_matches)
         return
     await _copy_bindings(connection, copy_target, ())
     async with build_settings_scope(connection):
@@ -677,6 +734,7 @@ async def _copy_typed_offices(connection, copy_target, stage):
                 f"CREATE INDEX typed_office_location_idx ON {target_relation}(location_key,provider_system,provider_id)",
             )
         await _timed_execute(connection, "bindings_analyze", "ANALYZE " + target_relation)
+    await drop_binding_scratch_in_tx(connection, stage.office_matches)
 
 
 async def record_typed_source_offices(
@@ -737,9 +795,14 @@ async def rebind_typed_producer_stage(connection, stage, *, catalog_bindings=Non
 
 
 async def drop_typed_source_stage(connection, stage):
-    """Drop only temporary relations owned by this typed stage and its attached children."""
+    """Drop only temporary relations and unadopted scratch owned by this typed stage and its children."""
+    from process.network_binding_scratch_parallel import drop_binding_scratch_in_tx
+
     require(is_typed_source_stage(stage), "stage_kind")
-    matches, names = stage.office_matches, {stage.table_name, stage.office_matches.table_name}
+    matches = stage.office_matches
+    names = {stage.table_name}
+    if getattr(matches, "binding_scratch", None) is None:
+        names.add(matches.table_name)
     if stage.factored_sets_table:
         names.add(stage.factored_sets_table)
     for mapped in matches.mappings:
@@ -750,7 +813,11 @@ async def drop_typed_source_stage(connection, stage):
             names.add(child.factored_sets_table)
         if child.contribution_table_name:
             names.add(child.contribution_table_name)
-        if child.office_matches is not None:
+        if child.office_matches is not None and getattr(child.office_matches, "binding_scratch", None) is None:
             names.add(child.office_matches.table_name)
     for name in sorted(names):
         await connection.execute("DROP TABLE IF EXISTS pg_temp." + _identifier(name))
+    await drop_binding_scratch_in_tx(connection, matches)
+    for child in matches.child_stages:
+        if child.office_matches is not None:
+            await drop_binding_scratch_in_tx(connection, child.office_matches)

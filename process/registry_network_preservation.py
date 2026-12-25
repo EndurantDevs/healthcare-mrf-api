@@ -396,8 +396,13 @@ async def _strip_broken_factored_stage(connection, source_stage, broken_ids: lis
         )
         removed_rows += int(deleted_sum or 0)
         await connection.execute(f"DELETE FROM {stage_sets} WHERE network_set_id = ANY($1::integer[])", empty_set_ids)
-        bindings_rel = "pg_temp." + _identifier(source_stage.office_matches.table_name)
-        await _prune_orphaned_bindings(connection, bindings_rel, removed_offices_rel, stage_mem)
+        from process.registry_typed_source_stage import typed_office_bindings_relation
+
+        bindings_rel = typed_office_bindings_relation(source_stage.office_matches)
+        deleted_bindings = await _prune_orphaned_bindings(connection, bindings_rel, removed_offices_rel, stage_mem)
+        scratch = getattr(source_stage.office_matches, "binding_scratch", None)
+        if deleted_bindings > 0 and scratch is not None:
+            scratch.has_deleted_rows = True
 
     if shrunk_entries:
         removed_rows += await _apply_shrunk_factored_sets(connection, stage_mem, stage_sets, shrunk_entries)
@@ -477,6 +482,8 @@ async def _apply_shrunk_factored_sets(connection, stage_mem: str, stage_sets: st
 
 async def _strip_broken_flat_stage(connection, source_stage, broken_ids: list[int]) -> int:
     """Remove broken network rows from a flat typed stage and prune orphaned broken bindings."""
+    from process.registry_typed_source_stage import typed_office_bindings_relation
+
     stage_mem = "pg_temp." + _identifier(source_stage.table_name)
     removed_offices_rel = "pg_temp." + _identifier("carry_prune_flat_" + uuid4().hex)
     await connection.execute(
@@ -489,8 +496,11 @@ async def _strip_broken_flat_stage(connection, source_stage, broken_ids: list[in
     status = await connection.execute(f"DELETE FROM {stage_mem} WHERE network_id = ANY($1::integer[])", broken_ids)
     removed_rows = int(status.rsplit(" ", 1)[-1])
     if removed_rows:
-        bindings_rel = "pg_temp." + _identifier(source_stage.office_matches.table_name)
-        await _prune_orphaned_bindings(connection, bindings_rel, removed_offices_rel, stage_mem)
+        bindings_rel = typed_office_bindings_relation(source_stage.office_matches)
+        deleted_bindings = await _prune_orphaned_bindings(connection, bindings_rel, removed_offices_rel, stage_mem)
+        scratch = getattr(source_stage.office_matches, "binding_scratch", None)
+        if deleted_bindings > 0 and scratch is not None:
+            scratch.has_deleted_rows = True
     return removed_rows
 
 
@@ -573,14 +583,14 @@ async def _has_office_triple_primary_key(connection, relation: str) -> bool:
     )
 
 
-async def _prune_orphaned_bindings(connection, bindings_rel: str, removed_offices_rel: str, stage_mem: str) -> None:
+async def _prune_orphaned_bindings(connection, bindings_rel: str, removed_offices_rel: str, stage_mem: str) -> int:
     """Delete bindings orphaned by stripped networks without forcing a serial pg_temp primary key build."""
     from process.registry_network_import_progress import log_substep_elapsed
 
     started = time.monotonic()
     has_pk = await _has_office_triple_primary_key(connection, bindings_rel)
     if has_pk:
-        await connection.execute(
+        status = await connection.execute(
             f"""DELETE FROM {bindings_rel} b
             WHERE EXISTS (
               SELECT 1 FROM {removed_offices_rel} r
@@ -591,9 +601,11 @@ async def _prune_orphaned_bindings(connection, bindings_rel: str, removed_office
               WHERE (m.provider_system, m.provider_id, m.location_id) = (b.provider_system, b.provider_id, b.location_id)
             )"""
         )
+        deleted_rows = int(status.rsplit(" ", 1)[-1])
         log_substep_elapsed("preserve_strip_bindings", time.monotonic() - started, metrics={"pk_present": 1})
-        return
+        return deleted_rows
     orphaned_rel = "pg_temp." + _identifier("carry_orphans_" + uuid4().hex)
+    deleted_rows = 0
     async with optional_build_settings_scope(connection):
         await connection.execute(
             f"ANALYZE {removed_offices_rel}; ANALYZE {stage_mem}(provider_system, provider_id, location_id);"
@@ -616,13 +628,15 @@ async def _prune_orphaned_bindings(connection, bindings_rel: str, removed_office
             await connection.execute(
                 f"ANALYZE {orphaned_rel}; ANALYZE {bindings_rel}(provider_system, provider_id, location_id);"
             )
-            await connection.execute(
+            status = await connection.execute(
                 f"""DELETE FROM {bindings_rel} b
                 USING {orphaned_rel} o
                 WHERE (o.provider_system, o.provider_id, o.location_id) = (b.provider_system, b.provider_id, b.location_id)"""
             )
+            deleted_rows = int(status.rsplit(" ", 1)[-1])
         await connection.execute(f"DROP TABLE {orphaned_rel}")
     log_substep_elapsed("preserve_strip_bindings", time.monotonic() - started, metrics={"pk_present": 0})
+    return deleted_rows
 
 
 async def _insert_carried_bindings_on_conflict(
@@ -745,9 +759,11 @@ async def _copy_factored_offices_from_predecessor(
     connection, prev_ns: str, source_stage, carried_ids: list[int]
 ) -> tuple[int, int, str]:
     """Indexed GIN + set-provider copy of carried offices into factored temp stage without flat expansion."""
+    from process.registry_typed_source_stage import typed_office_bindings_relation
+
     stage_mem = "pg_temp." + _identifier(source_stage.table_name)
     stage_sets = "pg_temp." + _identifier(source_stage.factored_sets_table)
-    bindings_rel = "pg_temp." + _identifier(source_stage.office_matches.table_name)
+    bindings_rel = typed_office_bindings_relation(source_stage.office_matches)
     set_map_rel = "pg_temp." + _identifier("carry_set_map_" + uuid4().hex)
     keys_rel = "pg_temp." + _identifier("carry_loc_keys_" + uuid4().hex)
 
@@ -783,6 +799,9 @@ async def _copy_factored_offices_from_predecessor(
         or 0
     )
     carried_binding_rows = await _copy_factored_bindings(connection, prev_ns, set_map_rel, bindings_rel, keys_rel)
+    scratch = getattr(source_stage.office_matches, "binding_scratch", None)
+    if carried_binding_rows > 0 and scratch is not None:
+        scratch.needs_analyze = True
     return carried_office_rows, carried_binding_rows, keys_rel
 
 
@@ -790,7 +809,9 @@ async def _copy_flat_offices_from_predecessor(
     connection, prev_ns: str, source_stage, carried_ids: list[int]
 ) -> tuple[int, int, str]:
     """Copy carried offices from a flat predecessor or into a flat typed target stage."""
-    bindings_rel = "pg_temp." + _identifier(source_stage.office_matches.table_name)
+    from process.registry_typed_source_stage import typed_office_bindings_relation
+
+    bindings_rel = typed_office_bindings_relation(source_stage.office_matches)
     keys_rel = "pg_temp." + _identifier("carry_loc_keys_" + uuid4().hex)
     await connection.execute(f"CREATE TEMP TABLE {keys_rel}(location_key varchar(64) PRIMARY KEY) ON COMMIT DROP")
     has_prev_factored = await _has_relation(
@@ -821,6 +842,9 @@ async def _copy_flat_offices_from_predecessor(
     carried_binding_rows = await _insert_missing_carried_bindings(
         connection, prev_ns, bindings_rel, keys_rel, carried_offices_sql
     )
+    scratch = getattr(source_stage.office_matches, "binding_scratch", None)
+    if carried_binding_rows > 0 and scratch is not None:
+        scratch.needs_analyze = True
     return carried_office_rows, carried_binding_rows, keys_rel
 
 
