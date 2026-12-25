@@ -333,11 +333,17 @@ async def _verify_factored_composition(connection, target_mem: str, target_sets:
         connection,
         f"""SELECT COALESCE(sum(m.membership_rows),0)::bigint AS effective_rows,
           COALESCE(bool_or(s.network_set_id IS NULL OR m.membership_rows % cardinality(s.network_ids) <> 0), false)
-            AS has_invalid_set
+            AS has_invalid_set,
+          ((SELECT count(*) FROM {target_sets}) <> (SELECT count(*) FROM ONLY {target_sets}))
+            AS has_inherited_sets
         FROM {target_mem} m
-        LEFT JOIN {target_sets} s USING(network_set_id)""",
+        LEFT JOIN ONLY {target_sets} s USING(network_set_id)""",
     )
-    if counts["effective_rows"] != receipt["effective_rows"] or counts["has_invalid_set"]:
+    if (
+        counts["effective_rows"] != receipt["effective_rows"]
+        or counts["has_invalid_set"]
+        or counts["has_inherited_sets"]
+    ):
         log_substep_elapsed("factored_verify", time.monotonic() - started, outcome="failed")
         raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
     log_substep_elapsed("factored_verify", time.monotonic() - started)
