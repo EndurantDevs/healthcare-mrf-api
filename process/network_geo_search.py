@@ -718,10 +718,16 @@ async def _build_projection(
         "ADD CHECK(address_key IS NULL OR office_key IS NOT NULL), "
         "ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
     )
-    inserted = await _populate_staged_rows(connection, copy_target, staged, layout)
+    staged_result = await _populate_staged_rows(connection, copy_target, staged, layout)
+    inserted = int(staged_result)
     await commit_phase(connection)
     current_base = await phases.phase_address_heap(connection, layout.base)
-    has_populated_scores = await _has_staged_populated_scores(connection, staged, inserted)
+    has_precomputed_scores = getattr(staged_result, "has_populated_scores", None)
+    has_populated_scores = (
+        bool(has_precomputed_scores)
+        if has_precomputed_scores is not None
+        else await _has_staged_populated_scores(connection, staged, inserted)
+    )
     copied_status, enrichment = await copy_geo_search_with_loo_scores(
         connection,
         table,
@@ -730,6 +736,7 @@ async def _build_projection(
         control_schema=control_schema,
         expected_staged_rows=inserted,
         drop_staged_after_copy=True,
+        has_legacy_null_logits=getattr(staged_result, "has_legacy_null_logits", None),
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
     await connection.execute(f"DROP TABLE IF EXISTS {staged}")
@@ -788,6 +795,10 @@ async def prepare_network_geo_search(
         == {artifact.candidate_id for artifact in layout.artifacts}
     )
     async with phase_savepoint(connection):
+        from process import network_phase_transactions as phases
+
+        current_base = await phases.phase_address_heap(connection, layout.base)
+        has_source_count = await _has_source_count_column(connection, replace_compact_layout_base(layout, current_base))
         projection_options_by_name = {"index_pool": index_pool, "control_schema": control_schema}
         if concurrent_index_work is not None:
             projection_options_by_name["concurrent_index_work"] = concurrent_index_work
@@ -796,10 +807,6 @@ async def prepare_network_geo_search(
         )
         qualified_table = compact_identifier(copy_target.schema_name) + "." + TABLE
         indexes = await _index_records(connection, qualified_table)
-        from process import network_phase_transactions as phases
-
-        current_base = await phases.phase_address_heap(connection, layout.base)
-        has_source_count = await _has_source_count_column(connection, replace_compact_layout_base(layout, current_base))
         descriptor_by_field = {
             "contract": CONTRACT,
             "scope": {field: getattr(copy_target, field) for field in _SCOPE_FIELDS},

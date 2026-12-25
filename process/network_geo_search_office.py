@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -88,6 +90,31 @@ OFFICE_KEY_COLUMNS: tuple[str, ...] = (
     SHARES_OFFICE_COLUMN,
     OFFICE_LOCATION_KEYS_COLUMN,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class OfficeOverlapHooks:
+    """Optional post-extract overlap callbacks scoped around build_network_geo_office_map."""
+
+    on_post_extract: Callable[[], None] | None = None
+    check_overlap_abort: Callable[[], None] | None = None
+
+
+_OFFICE_OVERLAP_HOOKS: ContextVar[OfficeOverlapHooks | None] = ContextVar(
+    "network_geo_search_office_overlap_hooks", default=None
+)
+
+
+@contextmanager
+def office_overlap_hooks_scope(hooks: OfficeOverlapHooks | None):
+    """Bind optional post-extract overlap callbacks for the active office-map build."""
+    token = _OFFICE_OVERLAP_HOOKS.set(hooks)
+    try:
+        yield
+    finally:
+        _OFFICE_OVERLAP_HOOKS.reset(token)
+
+
 OFFICE_STAGED_PREMISE_COLUMN = "_office_premise_key"
 
 _OFFICE_BUILD_SETTINGS: tuple[tuple[str, str], ...] = (
@@ -729,6 +756,9 @@ async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlan
         return None
     if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
         await disable_coordinator_timeouts(connection)
+    overlap_hooks = _OFFICE_OVERLAP_HOOKS.get()
+    if overlap_hooks is not None and overlap_hooks.on_post_extract is not None:
+        overlap_hooks.on_post_extract()
     await _run_postcommit_office_planning(connection, ctx, relation_by_stage)
     return relation_by_stage[_OFFICE_UNMAPPED_TABLE]
 
@@ -847,6 +877,43 @@ async def _drop_office_stage_tables_on_rollback(connection: Any, schema_name: st
             await connection.execute(drop_sql)
 
 
+async def _stage_office_candidates_if_eligible(
+    connection: Any,
+    schema_name: str,
+    staged_table: str,
+    candidates: str,
+    layout: CompactNetworkLayout,
+    *,
+    loo_scores_table: str | None,
+    loo_plan: Any,
+    has_carried_loo: bool,
+) -> str | None:
+    """Stage and stream-plan office candidates when the base address heap exposes required columns."""
+    col_probe_names = ("premise_key", "inferred_npi", "confidence_score", *(col for col, _ in _OPTIONAL_TEXT_COLUMNS))
+    base_cols = await _relation_columns(connection, _qualified(layout.base), col_probe_names)
+    if not ({"premise_key", "first_line", "second_line"} <= base_cols):
+        return None
+    custom_cols = (
+        await _relation_columns(connection, _qualified(layout.custom), col_probe_names)
+        if layout.custom is not None
+        else frozenset()
+    )
+    staged_cols = await _relation_columns(connection, staged_table, ("confidence_score",))
+    plan_ctx = _CandidatePlanContext(
+        schema_name,
+        staged_table,
+        candidates,
+        layout,
+        base_cols,
+        custom_cols,
+        loo_scores_table,
+        loo_plan,
+        has_carried_loo,
+        has_staged_confidence=("confidence_score" in staged_cols),
+    )
+    return await _stage_and_plan_office_candidates(connection, plan_ctx)
+
+
 async def build_network_geo_office_map(
     connection: Any,
     schema_name: str,
@@ -871,29 +938,21 @@ async def build_network_geo_office_map(
     candidates = _stage_rel(schema_name, OFFICE_CANDIDATES_TABLE)
     await connection.execute(f"DROP TABLE IF EXISTS {office_map}, {candidates}")
     await connection.execute(create_office_map_table_sql(office_map))
-    col_probe_names = ("premise_key", "inferred_npi", "confidence_score", *(col for col, _ in _OPTIONAL_TEXT_COLUMNS))
-    base_cols = await _relation_columns(connection, _qualified(layout.base), col_probe_names)
-    custom_cols = (
-        await _relation_columns(connection, _qualified(layout.custom), col_probe_names)
-        if layout.custom is not None
-        else frozenset()
-    )
     staged_flags_rel: str | None = None
-    if has_staged_premise_key and {"premise_key", "first_line", "second_line"} <= base_cols:
-        staged_cols = await _relation_columns(connection, staged_table, ("confidence_score",))
-        plan_ctx = _CandidatePlanContext(
+    if has_staged_premise_key:
+        staged_flags_rel = await _stage_office_candidates_if_eligible(
+            connection,
             schema_name,
             staged_table,
             candidates,
             layout,
-            base_cols,
-            custom_cols,
-            loo_scores_table,
-            loo_plan,
-            has_carried_loo,
-            has_staged_confidence=("confidence_score" in staged_cols),
+            loo_scores_table=loo_scores_table,
+            loo_plan=loo_plan,
+            has_carried_loo=has_carried_loo,
         )
-        staged_flags_rel = await _stage_and_plan_office_candidates(connection, plan_ctx)
+    overlap_hooks = _OFFICE_OVERLAP_HOOKS.get()
+    if overlap_hooks is not None and overlap_hooks.check_overlap_abort is not None:
+        overlap_hooks.check_overlap_abort()
     async with build_settings_scope(connection, extra_settings=_OFFICE_BUILD_SETTINGS):
         await _finalize_and_validate_office_map(
             connection,
