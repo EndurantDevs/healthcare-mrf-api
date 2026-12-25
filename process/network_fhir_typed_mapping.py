@@ -83,9 +83,12 @@ class TypedGraphMapping:
     table_names: dict
     metadata: dict
     provider_only_rows: int | None = None
+    membership_schema: str = "pg_temp"
 
     def relation(self, kind):
-        """Resolve a declared mapping relation in the current temporary workspace."""
+        """Resolve a declared mapping relation in the current temporary or staged scratch workspace."""
+        if kind == "memberships":
+            return _identifier(self.membership_schema) + "." + _identifier(self.table_names[kind])
         return "pg_temp." + _identifier(self.table_names[kind])
 
     def require_ready(self):
@@ -428,7 +431,9 @@ async def _match_offices(connection, mapping, address_source, matches, *, drop_b
             )
 
 
-async def _mapping_workspace(connection, stage, table_names, *, membership_table=None, shared_office=None):
+async def _mapping_workspace(
+    connection, stage, table_names, *, membership_table=None, shared_office=None, membership_schema="pg_temp"
+):
     from process.network_fhir_typed_office_lookup import office_lookup_names
 
     require(table_names is None or membership_table is None, "mapping_tables")
@@ -441,13 +446,13 @@ async def _mapping_workspace(connection, stage, table_names, *, membership_table
     )
     require(type(names_by_kind) is dict and set(names_by_kind) == set(_MAPPING_DDL), "mapping_tables")
     names_by_kind = {**names_by_kind, **office_lookup_names(shared_office or names_by_kind["offices"])}
+    mapping = TypedGraphMapping(stage, names_by_kind, {}, membership_schema=membership_schema)
     for kind, name in names_by_kind.items():
         _identifier(name)
         require(
-            await connection.fetchval("SELECT NOT EXISTS(SELECT FROM pg_temp." + _identifier(name) + ")"),
+            await connection.fetchval("SELECT NOT EXISTS(SELECT FROM " + mapping.relation(kind) + ")"),
             "restart_from_zero",
         )
-    mapping = TypedGraphMapping(stage, names_by_kind, {})
     return mapping
 
 
@@ -728,7 +733,7 @@ async def _map_pair_rows_factored_native(connection, stage, mapping, bindings, a
         status = await drain_operation(
             connection.copy_to_table(
                 mapping.table_names["memberships"],
-                schema_name="pg_temp",
+                schema_name=mapping.membership_schema,
                 columns=_FACTORED_OFFICE_COLUMNS,
                 source=copy_bytes_chunks(chunk),
                 format="binary",
@@ -1040,7 +1045,15 @@ async def prepare_typed_graph_mapping(
 
 
 async def _prepare_mapping_workspace(
-    connection, stage, approval, table_names, control_schema, *, membership_table=None, shared_office=None
+    connection,
+    stage,
+    approval,
+    table_names,
+    control_schema,
+    *,
+    membership_table=None,
+    shared_office=None,
+    membership_schema="pg_temp",
 ):
     """Prepare bindings, workspace temp tables, and approved keys for one graph."""
     approved_source = approval.approved_source
@@ -1058,7 +1071,12 @@ async def _prepare_mapping_workspace(
     use_typed_rows = approval.catalog_bindings is not None and table_names is None and not is_plan_tier
     bindings = await typed_graph_bindings(connection, approval, control_schema=control_schema, typed=use_typed_rows)
     mapping = await _mapping_workspace(
-        connection, stage, table_names, membership_table=membership_table, shared_office=shared_office
+        connection,
+        stage,
+        table_names,
+        membership_table=membership_table,
+        shared_office=shared_office,
+        membership_schema=membership_schema,
     )
     if approval.catalog_bindings is not None and table_names is None:
         bindings, arguments = await _prepare_mapping_bindings(connection, bindings, arguments, typed=use_typed_rows)
@@ -1071,7 +1089,15 @@ async def _prepare_mapping_workspace(
 
 
 async def _prepare_mapping_offices(
-    connection, stage, approval, table_names, control_schema, *, membership_table=None, shared_office=None
+    connection,
+    stage,
+    approval,
+    table_names,
+    control_schema,
+    *,
+    membership_table=None,
+    shared_office=None,
+    membership_schema="pg_temp",
 ):
     prepared, approved = await _prepare_mapping_workspace(
         connection,
@@ -1081,6 +1107,7 @@ async def _prepare_mapping_offices(
         control_schema,
         membership_table=membership_table,
         shared_office=shared_office,
+        membership_schema=membership_schema,
     )
     await _office_inputs(connection, stage, prepared[0], approved)
     return prepared
@@ -1386,6 +1413,12 @@ async def _finish_mapping_batch(
     )
 
 
+def _split_membership_target(membership_table) -> tuple[str, object]:
+    if isinstance(membership_table, tuple):
+        return membership_table[0], membership_table[1]
+    return "pg_temp", membership_table
+
+
 @dataclass
 class _OfficePrefetchContext:
     connection: object
@@ -1395,6 +1428,7 @@ class _OfficePrefetchContext:
     collector_cls: object
     stack: AsyncExitStack
     predecessor_reuse: object | None = None
+    membership_schema: str = "pg_temp"
     pool: object | None = None
     first_office_name: str | None = None
 
@@ -1445,6 +1479,7 @@ async def _admit_office_input(context: _OfficePrefetchContext, mapping_input, in
         context.control_schema,
         membership_table=context.membership_table,
         shared_office=shared_office,
+        **({"membership_schema": context.membership_schema} if context.membership_schema != "pg_temp" else {}),
     )
     if index == 0 and names is None:
         context.first_office_name = prepared[0].table_names["offices"]
@@ -1568,6 +1603,7 @@ async def _prepare_mapping_batch_pipelined(
     reused_counts_by_index: dict[int, tuple[int, int]] | None = None,
 ):
     """Overlap committed hyperedge office reads across workers while preserving recipe order."""
+    membership_schema, membership_name = _split_membership_target(membership_table)
     prepared_mappings = []
     in_flight_by_index: dict[int, _OfficePrefetchEntry] = {}
     next_submit = 0
@@ -1575,11 +1611,12 @@ async def _prepare_mapping_batch_pipelined(
         context = _OfficePrefetchContext(
             connection=connection,
             control_schema=control_schema,
-            membership_table=membership_table,
+            membership_table=membership_name,
             pool_factory=pool_factory,
             collector_cls=collector_cls,
             stack=stack,
             predecessor_reuse=predecessor_reuse,
+            membership_schema=membership_schema,
         )
         try:
             for drain_idx in range(len(inputs)):
@@ -1610,6 +1647,7 @@ async def _prepare_mapping_batch_sequential(
     from process.network_fhir_typed_hyperedge_mapping import is_frozen_typed_capture_stage
     from process.network_fhir_typed_predecessor_offices import has_inserted_reused_hyperedge_bindings
 
+    membership_schema, membership_name = _split_membership_target(membership_table)
     prepared_mappings = []
     for idx, (stage, approval, names) in enumerate(inputs):
         shared_office = prepared_mappings[0][0].table_names["offices"] if names is None and prepared_mappings else None
@@ -1619,8 +1657,9 @@ async def _prepare_mapping_batch_sequential(
             approval,
             names,
             control_schema,
-            membership_table=membership_table,
+            membership_table=membership_name,
             shared_office=shared_office,
+            **({"membership_schema": membership_schema} if membership_schema != "pg_temp" else {}),
         )
         expected_counts = (
             predecessor_reuse.expected_counts_by_index.get(idx)

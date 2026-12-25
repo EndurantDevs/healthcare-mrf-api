@@ -374,16 +374,17 @@ async def has_streamed_frozen_graph_on_pool(pool, stage, mapper) -> bool:
 
 
 async def finish_factored_hyperedge_mapper(connection, mapping, mapper, interner) -> dict:
-    """Finalize one populated TypedHyperedgeMapper in deterministic order and COPY into pg_temp."""
+    """Finalize one populated TypedHyperedgeMapper in deterministic order and COPY into staged memberships."""
     office_count = await drain_operation(
         asyncio.to_thread(mapper.finish_factored, interner), preserve_cancellation=True
     )
     copied_total = 0
+    target_schema = getattr(mapping, "membership_schema", "pg_temp")
     while (chunk := mapper.take_factored_office_copy_chunk(_FACTORED_COPY_CHUNK_BYTES)) is not None:
         status = await drain_operation(
             connection.copy_to_table(
                 mapping.table_names["memberships"],
-                schema_name="pg_temp",
+                schema_name=target_schema,
                 columns=_FACTORED_OFFICE_COLUMNS,
                 source=copy_bytes_chunks(chunk),
                 format="binary",

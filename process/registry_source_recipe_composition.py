@@ -92,6 +92,7 @@ class RegistrySourceRecipeStage:
     network_preservation: object = None
     native_provider_stages: tuple = ()
     factored_sets_table: str | None = None
+    factored_scratch: object = None
 
 
 @dataclass(frozen=True)

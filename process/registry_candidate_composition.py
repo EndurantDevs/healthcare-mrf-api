@@ -722,17 +722,24 @@ async def _prepare_composition(
     """Own the build's transactions, so mapping can release the pinned address edition between steps."""
     from process.network_phase_transactions import phased_transaction
 
-    async with phased_transaction(connection):
-        return await _prepare_composition_snapshot(
-            connection,
-            request_id,
-            approved_revision,
-            expected_head,
-            address_sources,
-            source_manifest,
-            writer_roles,
-            control_schema,
-        )
+    prepared = None
+    try:
+        async with phased_transaction(connection):
+            prepared = await _prepare_composition_snapshot(
+                connection,
+                request_id,
+                approved_revision,
+                expected_head,
+                address_sources,
+                source_manifest,
+                writer_roles,
+                control_schema,
+            )
+        return prepared
+    except BaseException as error:
+        if prepared is not None:
+            await _drop_composition_stages(connection, prepared, error)
+        raise
 
 
 async def _preparation_driver(connection, address_sources, control_schema):
@@ -1281,26 +1288,29 @@ async def _compose_fenced_candidate(
     """Retain the genuine connection; release the preparation fence before COPY."""
     schema = _namespace(control_schema)[1:-1]
     async with _company_approval_connection(sessions) as connection:
-        async with _company_approval_snapshot(sessions, connection, control_schema=schema, phased=True) as session:
-            prepared = await _prepare_composition_snapshot(
-                session,
-                request_id,
-                approved_revision,
-                expected_head,
-                address_sources,
-                source_manifest,
-                writer_roles,
-                control_schema,
-            )
-            driver = (await (await session.connection()).get_raw_connection()).driver_connection
+        prepared = None
+        driver = None
         try:
+            async with _company_approval_snapshot(sessions, connection, control_schema=schema, phased=True) as session:
+                prepared = await _prepare_composition_snapshot(
+                    session,
+                    request_id,
+                    approved_revision,
+                    expected_head,
+                    address_sources,
+                    source_manifest,
+                    writer_roles,
+                    control_schema,
+                )
+                driver = (await (await session.connection()).get_raw_connection()).driver_connection
             if connection.in_transaction() or driver.is_in_transaction():
                 raise RegistryCompositionError("registry_composition_requires_phase_owned_transactions")
             await connection.execution_options(isolation_level="AUTOCOMMIT")
             if (await connection.get_raw_connection()).driver_connection is not driver:
                 raise RegistryCompositionError("registry_composition_connection_changed")
         except BaseException as error:
-            await _drop_composition_stages(driver, prepared, error)
+            if driver is not None and prepared is not None:
+                await _drop_composition_stages(driver, prepared, error)
             raise
         return await _complete_composition(driver, prepared, address_sources.source_witness_runtime, control_schema)
 
@@ -1322,13 +1332,14 @@ async def _drop_composition_stages(connection, prepared, original_error):
     except BaseException as error:
         cleanup_error = cleanup_error or error
 
-    if is_typed_source_stage(source_stage):
+    is_typed = is_typed_source_stage(source_stage)
+    if is_typed:
         try:
             await drop_typed_source_stage(connection, source_stage)
         except BaseException as error:
             cleanup_error = error
     for name in (
-        source_stage.table_name,
+        None if is_typed else source_stage.table_name,
         source_stage.contribution_table_name,
         command_stage.add_table,
         command_stage.remove_table,
@@ -1353,6 +1364,7 @@ async def _cleanup_composition_scratch_and_stages(connection, prepared, prebuilt
                 prebuilt.schema_name,
                 prebuilt.lock_key,
                 candidate_lock_key=prebuilt.candidate_lock_key,
+                stage_scratch=prebuilt.stage_scratch,
             )
     finally:
         await _drop_composition_stages(connection, prepared, original_error)
@@ -1360,28 +1372,37 @@ async def _cleanup_composition_scratch_and_stages(connection, prepared, prebuilt
 
 async def _complete_composition_tx(connection, prepared, source_witness_runtime, control_schema, prebuilt):
     copy_target, _address_source, _prepared_state, source_stage, command_stage, writer_roles = prepared
-    async with connection.transaction(isolation="repeatable_read"):
-        from process.registry_typed_source_stage import is_typed_source_stage, rebind_typed_producer_stage
+    try:
+        async with connection.transaction(isolation="repeatable_read"):
+            from process.registry_typed_source_stage import is_typed_source_stage, rebind_typed_producer_stage
 
-        if is_typed_source_stage(source_stage):
-            await rebind_typed_producer_stage(
-                connection, source_stage, catalog_bindings=getattr(source_witness_runtime, "catalog_bindings", None)
-            )
-        candidate = await _locked_candidate(connection, copy_target, _namespace(control_schema))
-        if candidate["state"] not in {"open", "sealed", "validated", "ready", "published"}:
-            raise RegistryCompositionError("registry_composition_candidate_unavailable")
-        if candidate["state"] == "open":
-            await _copy_composition(
-                connection,
-                copy_target,
-                control_schema,
-                source_stage,
-                command_stage,
-                writer_roles,
-                **({"prebuilt": prebuilt} if prebuilt is not None else {}),
-            )
-        else:
-            await _complete_closed_composition(connection, prepared, candidate["state"], control_schema)
+            if is_typed_source_stage(source_stage):
+                await rebind_typed_producer_stage(
+                    connection,
+                    source_stage,
+                    catalog_bindings=getattr(source_witness_runtime, "catalog_bindings", None),
+                )
+            candidate = await _locked_candidate(connection, copy_target, _namespace(control_schema))
+            if candidate["state"] not in {"open", "sealed", "validated", "ready", "published"}:
+                raise RegistryCompositionError("registry_composition_candidate_unavailable")
+            if candidate["state"] == "open":
+                await _copy_composition(
+                    connection,
+                    copy_target,
+                    control_schema,
+                    source_stage,
+                    command_stage,
+                    writer_roles,
+                    **({"prebuilt": prebuilt} if prebuilt is not None else {}),
+                )
+            else:
+                await _complete_closed_composition(connection, prepared, candidate["state"], control_schema)
+    except BaseException:
+        stage_scratch = getattr(prebuilt, "stage_scratch", None)
+        if stage_scratch is not None:
+            stage_scratch.adopted_schema = None
+            stage_scratch.is_adopted = False
+        raise
 
 
 async def _complete_composition(connection, prepared, source_witness_runtime, control_schema):

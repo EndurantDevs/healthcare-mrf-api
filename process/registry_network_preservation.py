@@ -16,6 +16,8 @@ from process.network_address_projection import _identifier
 from process.network_factored_membership import (
     FACTORED_MEMBERSHIP_TABLE,
     FACTORED_SET_DICT_TABLE,
+    factored_stage_membership_relation,
+    factored_stage_sets_relation,
     fold_flat_rows_into_factored_stage,
     is_factored_source_stage,
 )
@@ -269,9 +271,9 @@ def _provider_only_stage_arms(source_stage) -> tuple[list[str], list[bytes] | No
 
 async def _collect_coarse_candidate_counts(connection, source_stage) -> tuple[dict[int, int], dict[int, int]]:
     """Stage-1 parallel coarse counts per network without expanding factored rows or sorting DISTINCT."""
-    stage_mem = "pg_temp." + _identifier(source_stage.table_name)
     if is_factored_source_stage(source_stage):
-        stage_sets = "pg_temp." + _identifier(source_stage.factored_sets_table)
+        stage_mem = factored_stage_membership_relation(source_stage)
+        stage_sets = factored_stage_sets_relation(source_stage)
         office_entries = await connection.fetch(
             f"""WITH set_counts AS (
               SELECT network_set_id, count(*)::bigint AS office_rows
@@ -285,6 +287,7 @@ async def _collect_coarse_candidate_counts(connection, source_stage) -> tuple[di
             GROUP BY u.network_id"""
         )
     else:
+        stage_mem = "pg_temp." + _identifier(source_stage.table_name)
         office_entries = await connection.fetch(
             f"SELECT network_id, count(*)::bigint AS office_rows FROM {stage_mem} GROUP BY network_id"
         )
@@ -308,9 +311,9 @@ async def _collect_exact_suspect_counts(
     """Stage-2 exact distinct-provider counts restricted strictly to the small suspect network set."""
     if not suspect_ids:
         return {}
-    stage_mem = "pg_temp." + _identifier(source_stage.table_name)
     if is_factored_source_stage(source_stage):
-        stage_sets = "pg_temp." + _identifier(source_stage.factored_sets_table)
+        stage_mem = factored_stage_membership_relation(source_stage)
+        stage_sets = factored_stage_sets_relation(source_stage)
         office_sql = (
             "SELECT DISTINCT u.network_id, m.provider_system, m.provider_id "
             f"FROM (SELECT network_set_id, ARRAY(SELECT nid FROM unnest(network_ids) AS nid WHERE nid = ANY($1::integer[])) AS kept "
@@ -319,6 +322,7 @@ async def _collect_exact_suspect_counts(
             "CROSS JOIN LATERAL unnest(ts.kept) AS u(network_id)"
         )
     else:
+        stage_mem = "pg_temp." + _identifier(source_stage.table_name)
         office_sql = f"SELECT DISTINCT network_id, provider_system, provider_id FROM {stage_mem} WHERE network_id = ANY($1::integer[])"
     po_arms, native_ids = _provider_only_stage_arms(source_stage)
     if po_arms:
@@ -361,9 +365,10 @@ async def _collect_exact_suspect_counts(
 
 
 async def _strip_broken_factored_stage(connection, source_stage, broken_ids: list[int]) -> int:
-    """Remove broken network IDs from the factored temp stage and prune orphaned broken bindings."""
-    stage_mem = "pg_temp." + _identifier(source_stage.table_name)
-    stage_sets = "pg_temp." + _identifier(source_stage.factored_sets_table)
+    """Remove broken network IDs from the factored stage and prune orphaned broken bindings."""
+    stage_mem = factored_stage_membership_relation(source_stage)
+    stage_sets = factored_stage_sets_relation(source_stage)
+    factored_scratch = getattr(source_stage, "factored_scratch", None)
     affected_sets = await connection.fetch(
         f"""SELECT network_set_id,
           cardinality(network_ids) AS old_card,
@@ -406,6 +411,8 @@ async def _strip_broken_factored_stage(connection, source_stage, broken_ids: lis
 
     if shrunk_entries:
         removed_rows += await _apply_shrunk_factored_sets(connection, stage_mem, stage_sets, shrunk_entries)
+    if factored_scratch is not None:
+        factored_scratch.has_mutated_rows = True
     return removed_rows
 
 
@@ -758,11 +765,12 @@ async def _copy_factored_bindings(connection, prev_ns: str, set_map_rel: str, bi
 async def _copy_factored_offices_from_predecessor(
     connection, prev_ns: str, source_stage, carried_ids: list[int]
 ) -> tuple[int, int, str]:
-    """Indexed GIN + set-provider copy of carried offices into factored temp stage without flat expansion."""
+    """Indexed GIN + set-provider copy of carried offices into factored stage without flat expansion."""
     from process.registry_typed_source_stage import typed_office_bindings_relation
 
-    stage_mem = "pg_temp." + _identifier(source_stage.table_name)
-    stage_sets = "pg_temp." + _identifier(source_stage.factored_sets_table)
+    stage_mem = factored_stage_membership_relation(source_stage)
+    stage_sets = factored_stage_sets_relation(source_stage)
+    factored_scratch = getattr(source_stage, "factored_scratch", None)
     bindings_rel = typed_office_bindings_relation(source_stage.office_matches)
     set_map_rel = "pg_temp." + _identifier("carry_set_map_" + uuid4().hex)
     keys_rel = "pg_temp." + _identifier("carry_loc_keys_" + uuid4().hex)
@@ -780,6 +788,8 @@ async def _copy_factored_offices_from_predecessor(
         await connection.execute(f"CREATE TEMP TABLE {keys_rel}(location_key varchar(64) PRIMARY KEY) ON COMMIT DROP")
         return 0, 0, keys_rel
 
+    if factored_scratch is not None:
+        factored_scratch.has_mutated_rows = True
     await _assign_factored_target_sets(connection, stage_sets, set_map_rel)
     carried_office_rows = int(
         await connection.fetchval(
@@ -830,7 +840,7 @@ async def _copy_flat_offices_from_predecessor(
     flat_select = f"SELECT {','.join(MEMBER_COLUMNS)} FROM {prev_flat_rel} m WHERE m.network_id IN ({ids_csv})"
     if is_factored_source_stage(source_stage):
         carried_office_rows = await fold_flat_rows_into_factored_stage(
-            connection, flat_select, source_stage.table_name, source_stage.factored_sets_table
+            connection, flat_select, source_stage.table_name, source_stage.factored_sets_table, stage=source_stage
         )
     else:
         stage_mem = "pg_temp." + _identifier(source_stage.table_name)
