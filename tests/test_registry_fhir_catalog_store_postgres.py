@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
 from contextvars import copy_context
 from datetime import datetime, timezone
 from functools import partial
@@ -660,3 +661,280 @@ async def test_copy_landings_follow_only_the_candidate_and_session(storage_datab
     primary, separate, reused, standalone = connection.copy_tables
     assert primary == reused
     assert len({primary, separate, standalone}) == 3
+
+
+def _open_index_pool_factory(dsn: str, *, cap_workers: int | None = None):
+    """Build an asyncpg pool factory for parallel catalog index integration tests."""
+    raw_dsn = dsn.replace("postgresql+asyncpg://", "postgresql://")
+
+    @asynccontextmanager
+    async def open_pool(*, max_workers):
+        """Create and close a bounded pool for parallel catalog index workers."""
+        limit = max_workers if cap_workers is None else min(max_workers, cap_workers)
+        pool = await asyncpg.create_pool(raw_dsn, min_size=1, max_size=limit)
+        try:
+            yield pool
+        finally:
+            await pool.close()
+
+    return open_pool
+
+
+async def _catalog_schema_snapshot(connection, schema_name: str):
+    """Capture normalized index definitions, relation owners, stats presence, and summary rows."""
+    indexes = await connection.fetch(
+        "SELECT tablename, indexname, regexp_replace(indexdef, $2, 'SCHEMA', 'g') AS norm_def "
+        "FROM pg_indexes WHERE schemaname=$1 ORDER BY tablename, indexname",
+        schema_name,
+        schema_name,
+    )
+    relations = await connection.fetch(
+        "SELECT c.relname, pg_get_userbyid(c.relowner) AS owner, c.reltuples > 0 AS has_stats "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+        "WHERE n.nspname=$1 AND c.relkind='r' ORDER BY c.relname",
+        schema_name,
+    )
+    summary_rows = await connection.fetch(
+        f"SELECT metadata_generation,network_id,source_id,source_generation,evidence_generation,"
+        f"company_id,group_id,company_search,plan_search,relationship_count,shared_documents,first_relationship_ids "
+        f'FROM "{schema_name}".registry_fhir_catalog_network_company '
+        "ORDER BY metadata_generation, network_id, company_id, group_id, plan_search"
+    )
+    rollup_rows = await connection.fetch(
+        f"SELECT metadata_generation,network_id,source_id,source_generation,evidence_generation,"
+        f"company_id,group_id,company_search,relationship_count,shared_documents,first_relationship_ids "
+        f'FROM "{schema_name}".registry_fhir_catalog_network_company_rollup '
+        "ORDER BY metadata_generation, network_id, company_id, group_id, company_search"
+    )
+    return (
+        [dict(entry) for entry in indexes],
+        [dict(entry) for entry in relations],
+        [tuple(entry) for entry in summary_rows],
+        [tuple(entry) for entry in rollup_rows],
+    )
+
+
+@pytest.mark.asyncio
+async def test_parallel_catalog_indexes_match_sequential_and_respect_pool_limit(storage_database):
+    """Parallel catalog indexing matches sequential output exactly, drops staging indexes, and handles 1-slot pools."""
+    fixture = storage_database
+    sequential_candidate, parallel_candidate, single_slot_candidate = (
+        await target(fixture),
+        await target(fixture),
+        await target(fixture),
+    )
+    for candidate in (sequential_candidate, parallel_candidate, single_slot_candidate):
+        await populate(fixture, candidate, count=50)
+    await fixture.connection.execute(
+        f'CREATE INDEX _staging_rel_source_gen_idx ON "{parallel_candidate.schema_name}".registry_fhir_catalog_relationship (source_generation)'
+    )
+    await fixture.connection.execute(
+        f'CREATE INDEX _staging_rel_binding_idx ON "{parallel_candidate.schema_name}".registry_fhir_catalog_relationship (binding_id)'
+    )
+
+    with pytest.raises(ValueError, match="transaction_required"):
+        await store.create_fhir_catalog_indexes(
+            fixture.connection, sequential_candidate, loader_role=fixture.loader, control_schema=fixture.control
+        )
+
+    async with fixture.connection.transaction():
+        sequential_count = await store.create_fhir_catalog_indexes(
+            fixture.connection, sequential_candidate, loader_role=fixture.loader, control_schema=fixture.control
+        )
+    with store.catalog_index_pool_factory(_open_index_pool_factory(fixture.dsn)):
+        parallel_count = await store.create_fhir_catalog_indexes(
+            fixture.connection, parallel_candidate, loader_role=fixture.loader, control_schema=fixture.control
+        )
+    with store.catalog_index_pool_factory(_open_index_pool_factory(fixture.dsn, cap_workers=1)):
+        single_slot_count = await store.create_fhir_catalog_indexes(
+            fixture.connection, single_slot_candidate, loader_role=fixture.loader, control_schema=fixture.control
+        )
+
+    assert sequential_count == parallel_count == single_slot_count == 11
+    expected_snapshot = await _catalog_schema_snapshot(fixture.connection, sequential_candidate.schema_name)
+    assert await _catalog_schema_snapshot(fixture.connection, parallel_candidate.schema_name) == expected_snapshot
+    assert await _catalog_schema_snapshot(fixture.connection, single_slot_candidate.schema_name) == expected_snapshot
+    assert all(rel["has_stats"] for rel in expected_snapshot[1])
+
+
+@pytest.mark.asyncio
+async def test_parallel_catalog_indexes_cancels_workers_on_failure_and_keeps_discardable(storage_database):
+    """A worker DDL error cancels sibling workers, closes the pool, and leaves the candidate discardable."""
+    fixture = storage_database
+    candidate = await target(fixture)
+    await populate(fixture, candidate, count=20)
+    raw_dsn = fixture.dsn.replace("postgresql+asyncpg://", "postgresql://")
+    pool_state_by_key = {"closed": False}
+
+    class FailingPoolWrapper:
+        def __init__(self, inner_pool):
+            self._inner = inner_pool
+
+        def get_max_size(self):
+            return self._inner.get_max_size()
+
+        @asynccontextmanager
+        async def acquire(self):
+            async with self._inner.acquire() as conn:
+                yield FailingConn(conn)
+
+    class FailingConn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def transaction(self):
+            return self._conn.transaction()
+
+        async def execute(self, statement, *args):
+            if "registry_fhir_catalog_plan_trgm" in statement:
+                raise RuntimeError("synthetic catalog index failure")
+            return await self._conn.execute(statement, *args)
+
+    @asynccontextmanager
+    async def failing_pool_factory(*, max_workers):
+        """Open a wrapped pool that fails one GIN index build."""
+        inner = await asyncpg.create_pool(raw_dsn, min_size=1, max_size=max_workers)
+        try:
+            yield FailingPoolWrapper(inner)
+        finally:
+            await inner.close()
+            pool_state_by_key["closed"] = True
+
+    with store.catalog_index_pool_factory(failing_pool_factory):
+        with pytest.raises(RuntimeError, match="synthetic catalog index failure"):
+            await store.create_fhir_catalog_indexes(
+                fixture.connection, candidate, loader_role=fixture.loader, control_schema=fixture.control
+            )
+    assert pool_state_by_key["closed"] is True
+    async with fixture.connection.transaction():
+        assert await store.discard_fhir_catalog_candidate(
+            fixture.connection, candidate, loader_role=fixture.loader, control_schema=fixture.control
+        )
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1)", candidate.schema_name) is None
+
+
+def _patch_sync_prepare_stubs(monkeypatch, sync, *, stage_fn, index_fn, events=None):
+    """Stub source discovery/reads around _prepare_fhir_catalog_snapshot for deferred indexing tests."""
+
+    @asynccontextmanager
+    async def fake_reads(*_args, **_kwargs):
+        if events is not None:
+            events.append("reads_enter")
+        try:
+            yield (None, None, None)
+        finally:
+            if events is not None:
+                events.append("reads_exit")
+
+    async def fake_inventory(*_args, **_kwargs):
+        return ([], [])
+
+    monkeypatch.setattr(sync, "_catalog_source_reads", fake_reads)
+    monkeypatch.setattr(sync, "_preparation_source_inventory", fake_inventory)
+    monkeypatch.setattr(sync, "_stage_catalog_candidate", stage_fn)
+    monkeypatch.setattr(sync, "create_fhir_catalog_indexes", index_fn)
+    monkeypatch.setattr(sync, "fhir_catalog_registry_reads", lambda _conn: asynccontextmanager(lambda: _empty_cm())())
+
+
+@pytest.mark.asyncio
+async def test_prepare_defers_parallel_indexing_and_discards_on_index_error(storage_database, monkeypatch):
+    """Deferred parallel indexing skips inline build, runs after staging commits, and discards on failure."""
+    from process import registry_fhir_catalog_sync as sync
+
+    fixture = storage_database
+    candidate = await target(fixture)
+    await populate(fixture, candidate, count=10)
+    events = []
+
+    async def fake_stage(config, loader, source_reads, staged, dispositions, *, source_companies_only=False):
+        assert loader.is_in_transaction() and sync._DEFER_CATALOG_INDEXES.get() is True
+        accounting_by_phase = {}
+        await sync._finalize_source_catalog_candidate(
+            loader,
+            candidate,
+            {"metadata_generation": NEW},
+            None,
+            {},
+            {"loader_role": fixture.loader, "control_schema": fixture.control},
+            accounting_by_phase,
+            source_companies_only=False,
+        )
+        assert "indexes" not in accounting_by_phase
+        staged["target"] = candidate
+        staged["deferred_index_target"] = candidate
+        return (
+            {"metadata_generation": NEW, "schema_name": candidate.schema_name},
+            None,
+            accounting_by_phase,
+            candidate,
+        )
+
+    async def failing_indexes(connection, copy_target, **_kwargs):
+        events.append(
+            ("index_call", connection.is_in_transaction(), store.current_catalog_index_pool_factory() is not None)
+        )
+        raise RuntimeError("deferred index boom")
+
+    _patch_sync_prepare_stubs(monkeypatch, sync, stage_fn=fake_stage, index_fn=failing_indexes, events=events)
+    config = SimpleNamespace(
+        loader_role=fixture.loader,
+        loader_url=fixture.dsn,
+        grant=SimpleNamespace(control_schema=fixture.control),
+    )
+    with pytest.raises(RuntimeError, match="deferred index boom"):
+        await sync.prepare_fhir_catalog_snapshot(config, fixture.connection, None, None)
+    assert events == ["reads_enter", "reads_exit", ("index_call", False, True)]
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1)", candidate.schema_name) is None
+
+
+@pytest.mark.asyncio
+async def test_prepare_skips_deferred_indexing_for_resumed_checkpointed_candidate(storage_database, monkeypatch):
+    """A resumed checkpointed candidate must never re-run deferred indexing."""
+    from process import registry_fhir_catalog_sync as sync
+
+    fixture = storage_database
+    candidate = await target(fixture)
+    index_calls = []
+
+    async def fake_resumed_stage(config, loader, source_reads, staged, dispositions, *, source_companies_only=False):
+        staged["checkpointed"] = True
+        snapshot_by_field = {
+            "metadata_generation": NEW,
+            "schema_name": candidate.schema_name,
+            "custody_json": {"preparation": {"target": {"candidate_id": candidate.candidate_id}}},
+        }
+        return (snapshot_by_field, None, {"resumed_snapshot": True}, candidate)
+
+    async def unexpected_indexes(*_args, **_kwargs):
+        index_calls.append(True)
+        raise AssertionError("resumed candidate should not re-index")
+
+    async def fake_seal(*_args, **_kwargs):
+        return "validated"
+
+    _patch_sync_prepare_stubs(monkeypatch, sync, stage_fn=fake_resumed_stage, index_fn=unexpected_indexes)
+    monkeypatch.setattr(
+        sync, "catalog_snapshot_preparation", lambda _snap: {"target": {"candidate_id": candidate.candidate_id}}
+    )
+    monkeypatch.setattr(sync, "_seal_catalog_snapshot", fake_seal)
+
+    class _NoopSealerPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield fixture.connection
+
+    config = SimpleNamespace(
+        loader_role=fixture.loader,
+        loader_url=fixture.dsn,
+        grant=SimpleNamespace(control_schema=fixture.control),
+    )
+    snapshot, previous, accounting = await sync.prepare_fhir_catalog_snapshot(
+        config, fixture.connection, None, _NoopSealerPool()
+    )
+    assert snapshot["metadata_generation"] == NEW and previous is None
+    assert accounting["preparation_state"] == "validated"
+    assert index_calls == []
+
+
+async def _empty_cm():
+    yield
