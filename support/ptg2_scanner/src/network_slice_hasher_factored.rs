@@ -18,9 +18,79 @@ use crate::network_slice_hasher::{
 use crate::network_stats::decode_pg_int4_array;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 type PreparedBucketSlot = Option<Vec<(u32, u32)>>;
+const EMPTY_NET_SLOT: u32 = u32::MAX;
+const DENSE_NET_SLOT_LIMIT: usize = 262_144;
+
+enum NetSlotMap {
+    Dense(Vec<u32>),
+    Sparse(HashMap<u32, u32>),
+}
+
+impl NetSlotMap {
+    fn new(dense_cap: usize) -> Self {
+        if dense_cap > 0 {
+            Self::Dense(vec![EMPTY_NET_SLOT; dense_cap])
+        } else {
+            Self::Sparse(HashMap::new())
+        }
+    }
+
+    #[inline]
+    fn push_slot(
+        net_u32: u32,
+        office_ids_by_slot: &mut Vec<Vec<i32>>,
+        net_order: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        debug_assert!(office_ids_by_slot.len() < EMPTY_NET_SLOT as usize);
+        let slot = office_ids_by_slot.len() as u32;
+        office_ids_by_slot.push(Vec::new());
+        net_order.push((net_u32, slot));
+        slot
+    }
+
+    #[inline]
+    fn get_or_insert(
+        &mut self,
+        net_u32: u32,
+        office_ids_by_slot: &mut Vec<Vec<i32>>,
+        net_order: &mut Vec<(u32, u32)>,
+    ) -> usize {
+        match self {
+            Self::Dense(table) => {
+                let idx = net_u32 as usize;
+                if idx < table.len() {
+                    let existing = table[idx];
+                    if existing != EMPTY_NET_SLOT {
+                        return existing as usize;
+                    }
+                    let slot = Self::push_slot(net_u32, office_ids_by_slot, net_order);
+                    table[idx] = slot;
+                    return slot as usize;
+                }
+                let mut map = HashMap::with_capacity(net_order.len() + 1);
+                for &(seen_net, seen_slot) in net_order.iter() {
+                    map.insert(seen_net, seen_slot);
+                }
+                let slot = Self::push_slot(net_u32, office_ids_by_slot, net_order);
+                map.insert(net_u32, slot);
+                *self = Self::Sparse(map);
+                slot as usize
+            }
+            Self::Sparse(map) => {
+                if let Some(&existing) = map.get(&net_u32) {
+                    return existing as usize;
+                }
+                let slot = Self::push_slot(net_u32, office_ids_by_slot, net_order);
+                map.insert(net_u32, slot);
+                slot as usize
+            }
+        }
+    }
+}
 
 pub(crate) struct FactoredSliceState {
     pub(crate) set_dict_stream: CopyStreamState,
@@ -29,6 +99,7 @@ pub(crate) struct FactoredSliceState {
     pub(crate) sharded_office_initialized: bool,
     pub(crate) sharded_office_finished: bool,
     pub(crate) sets: Vec<Option<Box<[i32]>>>,
+    pub(crate) dense_net_cap: usize,
     pub(crate) key_buckets: Vec<u8>,
     pub(crate) buckets: Vec<Vec<(u32, u32)>>,
     prepared_buckets: Mutex<Vec<PreparedBucketSlot>>,
@@ -49,6 +120,7 @@ impl FactoredSliceState {
             sharded_office_initialized: false,
             sharded_office_finished: false,
             sets: Vec::new(),
+            dense_net_cap: 0,
             key_buckets: Vec::new(),
             buckets: (0..BUCKET_COUNT).map(|_| Vec::new()).collect(),
             prepared_buckets: Mutex::new(Vec::new()),
@@ -512,6 +584,21 @@ impl NetworkSliceRefHasher {
             .prepared_buckets
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = prepared_slots;
+        let max_net_id = self
+            .factored
+            .sets
+            .iter()
+            .flatten()
+            .filter_map(|ids| ids.last().copied())
+            .filter(|&id| id > 0)
+            .map(|id| id as usize)
+            .max()
+            .unwrap_or(0);
+        self.factored.dense_net_cap = if max_net_id > 0 && max_net_id < DENSE_NET_SLOT_LIMIT {
+            max_net_id + 1
+        } else {
+            0
+        };
         self.v2_sorted_ids = sorted_ids;
         Ok((distinct_memberships, key_count as i64))
     }
@@ -586,12 +673,20 @@ impl NetworkSliceRefHasher {
         let budget = max_chunk_bytes.max(256);
         let mut dict_writer = CopyChunkWriter::new(budget, raw_tuples);
         let mut dict_rows = 0i64;
-        let mut pairs: Vec<u64> = Vec::new();
         let mut scratch: Vec<i32> = Vec::new();
+        let mut slot_map = NetSlotMap::new(self.factored.dense_net_cap);
+        let mut office_ids_by_slot: Vec<Vec<i32>> = Vec::new();
+        let mut net_order: Vec<(u32, u32)> = Vec::new();
 
+        // Entries are sorted by rank ascending and each office's resolved network_ids are
+        // strictly increasing and deduplicated, so scattering office_ids directly into
+        // per-network vectors preserves strictly ascending order without sorting all edges.
+        let mut prev_rank: Option<u32> = None;
         let mut cursor = 0usize;
         while cursor < entries.len() {
             let rank = entries[cursor].0;
+            debug_assert!(prev_rank.is_none_or(|prev| rank > prev));
+            prev_rank = Some(rank);
             let start = cursor;
             while cursor < entries.len() && entries[cursor].0 == rank {
                 cursor += 1;
@@ -601,57 +696,46 @@ impl NetworkSliceRefHasher {
                 &self.factored.sets,
                 &mut scratch,
             )?;
+            debug_assert!(net_ids.windows(2).all(|w| w[0] < w[1]));
             let old_id = self.v2_sorted_ids[rank as usize] as usize;
             let key_bytes = self.interner.key_slice(old_id);
             let office_id = (rank + 1) as i32;
             append_dict_row(&mut dict_writer, office_id, key_bytes, net_ids);
             dict_rows += 1;
-            pairs.reserve(net_ids.len());
+
             for &net_id in net_ids {
-                pairs.push(((net_id as u32 as u64) << 32) | (rank as u64));
+                let slot =
+                    slot_map.get_or_insert(net_id as u32, &mut office_ids_by_slot, &mut net_order);
+                office_ids_by_slot[slot].push(office_id);
             }
         }
         let dict_chunks = dict_writer.finish();
+        drop(entries);
+        drop(slot_map);
+        drop(scratch);
 
-        if raw_tuples {
-            pairs.sort_unstable();
-        } else {
-            pairs.par_sort_unstable();
-        }
-
-        let mut ranges: Vec<(u32, usize, usize)> = Vec::new();
-        let mut p_cursor = 0usize;
-        while p_cursor < pairs.len() {
-            let net_u32 = (pairs[p_cursor] >> 32) as u32;
-            let start = p_cursor;
-            while p_cursor < pairs.len() && (pairs[p_cursor] >> 32) as u32 == net_u32 {
-                p_cursor += 1;
-            }
-            ranges.push((net_u32, start, p_cursor));
-        }
+        net_order.sort_unstable_by_key(|&(net_u32, _)| net_u32);
 
         let v2_sorted_ids = &self.v2_sorted_ids;
         let interner = &self.interner;
+        let mut domain_hasher = Sha256::new();
+        domain_hasher.update(domain);
         let mut ref_writer = CopyChunkWriter::new(budget, raw_tuples);
         let mut slice_count = 0i64;
         let mut edge_count = 0i64;
 
         if raw_tuples {
-            // Concurrent bucket callers parallelize across buckets, so stay cache-local and
-            // avoid nested Rayon contention and intermediate row allocations.
-            let mut office_ids: Vec<i32> = Vec::new();
-            for &(net_u32, start, end) in &ranges {
-                let mut hasher = Sha256::new();
-                hasher.update(domain);
-                office_ids.clear();
-                office_ids.reserve(end - start);
-                for &pair in &pairs[start..end] {
-                    let rank = (pair & 0xFFFF_FFFF) as u32;
-                    let old_id = v2_sorted_ids[rank as usize] as usize;
+            // Concurrent bucket callers parallelize across buckets; reuse the domain-prefixed
+            // hasher state per slice and free each office_ids vector as its row is encoded.
+            for &(net_u32, slot_u32) in &net_order {
+                let office_ids = std::mem::take(&mut office_ids_by_slot[slot_u32 as usize]);
+                let mut hasher = domain_hasher.clone();
+                for &office_id in &office_ids {
+                    let rank = (office_id as u32).wrapping_sub(1) as usize;
+                    let old_id = v2_sorted_ids[rank] as usize;
                     let key_bytes = interner.key_slice(old_id);
                     hasher.update((key_bytes.len() as u32).to_be_bytes());
                     hasher.update(key_bytes);
-                    office_ids.push((rank + 1) as i32);
                 }
                 let digest = hasher.finalize();
                 let row_count = office_ids.len() as i64;
@@ -683,23 +767,21 @@ impl NetworkSliceRefHasher {
                 slice_id: [u8; 16],
                 row_count: i64,
                 content_sha256: String,
-                office_ids: Vec<i32>,
+                slot_u32: u32,
             }
 
-            for range_chunk in ranges.chunks(256) {
-                let built_rows: Vec<CompiledBucketRow> = range_chunk
+            for order_chunk in net_order.chunks(256) {
+                let built_rows: Vec<CompiledBucketRow> = order_chunk
                     .par_iter()
-                    .map(|&(net_u32, start, end)| {
-                        let mut hasher = Sha256::new();
-                        hasher.update(domain);
-                        let mut office_ids = Vec::with_capacity(end - start);
-                        for &pair in &pairs[start..end] {
-                            let rank = (pair & 0xFFFF_FFFF) as u32;
-                            let old_id = v2_sorted_ids[rank as usize] as usize;
+                    .map(|&(net_u32, slot_u32)| {
+                        let office_ids = &office_ids_by_slot[slot_u32 as usize];
+                        let mut hasher = domain_hasher.clone();
+                        for &office_id in office_ids {
+                            let rank = (office_id as u32).wrapping_sub(1) as usize;
+                            let old_id = v2_sorted_ids[rank] as usize;
                             let key_bytes = interner.key_slice(old_id);
                             hasher.update((key_bytes.len() as u32).to_be_bytes());
                             hasher.update(key_bytes);
-                            office_ids.push((rank + 1) as i32);
                         }
                         let digest = hasher.finalize();
                         let row_count = office_ids.len() as i64;
@@ -714,11 +796,12 @@ impl NetworkSliceRefHasher {
                             slice_id,
                             row_count,
                             content_sha256: hex_digest(&digest),
-                            office_ids,
+                            slot_u32,
                         }
                     })
                     .collect();
                 for row in &built_rows {
+                    let office_ids = std::mem::take(&mut office_ids_by_slot[row.slot_u32 as usize]);
                     append_ref_row(
                         &mut ref_writer,
                         RefRowInput {
@@ -728,7 +811,7 @@ impl NetworkSliceRefHasher {
                             slice_id: &row.slice_id,
                             row_count: row.row_count,
                             content_sha256: &row.content_sha256,
-                            office_ids: &row.office_ids,
+                            office_ids: &office_ids,
                         },
                     );
                     slice_count += 1;
@@ -750,6 +833,7 @@ impl NetworkSliceRefHasher {
         self.factored.office_shard_streams = Vec::new();
         self.factored.key_buckets = Vec::new();
         self.factored.sets = Vec::new();
+        self.factored.dense_net_cap = 0;
         self.factored.buckets = (0..BUCKET_COUNT).map(|_| Vec::new()).collect();
         *self
             .factored
@@ -1389,5 +1473,154 @@ mod tests {
         assert_eq!(total_dict_rows, ser_locs);
         parallel.release_v2_factored_inner();
         assert!(parallel.v2_bucket_edge_counts_inner().is_err());
+    }
+
+    #[test]
+    fn sparse_and_boundary_network_ids_match_flat_v2_and_emission_order() {
+        let domain = b"network-office-slice-v1\0";
+        let artifact = [0x55u8; 16];
+        let boundary_dense = (DENSE_NET_SLOT_LIMIT - 1) as i32;
+        let boundary_sparse = DENSE_NET_SLOT_LIMIT as i32;
+        // "loc-b" and "loc_shared" both hash to bucket 2, with "loc-b" < "loc_shared" bytewise.
+        // Assign set1 (higher network IDs) to "loc-b" and set2 (lower network ID) to "loc_shared"
+        // so first-seen network order inside bucket 2 is non-ascending, testing deterministic sort.
+        let cases: &[(&[i32], &[i32], bool)] = &[
+            (&[boundary_dense], &[1, boundary_dense], true),
+            (&[boundary_sparse], &[1, boundary_sparse], false),
+            (&[boundary_sparse, i32::MAX], &[1, boundary_sparse], false),
+            (
+                &[1_000_000_007, i32::MAX],
+                &[500_000_001, 1_000_000_007],
+                false,
+            ),
+        ];
+
+        for &(set1, set2, expect_dense) in cases {
+            let set_stream = encode_set_dict_stream(&[(1, set1), (2, set2)]);
+            let office_stream = encode_factored_offices_stream(&[
+                ("loc_shared", 2),
+                ("loc-b", 1),
+                ("loc_shared", 1),
+                ("loc-alpha", 2),
+            ]);
+            let mut factored = NetworkSliceRefHasher::new_inner();
+            factored
+                .feed_network_set_dict_bytes_inner(&set_stream)
+                .unwrap();
+            factored
+                .feed_factored_office_bytes_inner(&office_stream)
+                .unwrap();
+            let (distinct_edges, matched_locs) = factored.prepare_v2_factored_inner().unwrap();
+            assert_eq!(matched_locs, 3);
+            assert_eq!(factored.factored.dense_net_cap > 0, expect_dense);
+
+            let mut factored_raw = NetworkSliceRefHasher::new_inner();
+            factored_raw
+                .feed_network_set_dict_bytes_inner(&set_stream)
+                .unwrap();
+            factored_raw
+                .feed_factored_office_bytes_inner(&office_stream)
+                .unwrap();
+            assert_eq!(
+                factored_raw.prepare_v2_factored_inner().unwrap(),
+                (distinct_edges, matched_locs)
+            );
+
+            let mut f_dict = Vec::new();
+            let mut f_refs = Vec::new();
+            let mut total_slices = 0i64;
+            let mut total_edges = 0i64;
+            let mut saw_multi_office_bucket = false;
+            for b in 0..BUCKET_COUNT {
+                let (dc, rc, sc, ec) = factored
+                    .compile_v2_bucket_inner(b, domain, artifact, 1)
+                    .unwrap();
+                let (rdc, rrc, _rrows, rsc, rec) = factored_raw
+                    .compile_v2_bucket_raw_inner(b, domain, artifact, 1)
+                    .unwrap();
+                assert_eq!((rsc, rec), (sc, ec));
+                let decoded_dict = decode_dict_chunks(&dc);
+                let decoded_refs = decode_ref_chunks(&rc);
+                if decoded_dict.len() >= 2 {
+                    saw_multi_office_bucket = true;
+                }
+                assert!(decoded_refs
+                    .windows(2)
+                    .all(|w| (w[0].0 as u32) < (w[1].0 as u32)));
+                for row in &decoded_refs {
+                    assert!(row.5.windows(2).all(|w| w[0] < w[1]));
+                }
+                if sc > 0 {
+                    let mut wrapped_dict = Vec::new();
+                    push_copy_header(&mut wrapped_dict);
+                    wrapped_dict.extend(rdc.into_iter().flatten());
+                    push_copy_trailer(&mut wrapped_dict);
+                    assert_eq!(decode_dict_chunks(&[wrapped_dict]), decoded_dict);
+
+                    let mut wrapped_ref = Vec::new();
+                    push_copy_header(&mut wrapped_ref);
+                    wrapped_ref.extend(rrc.into_iter().flatten());
+                    push_copy_trailer(&mut wrapped_ref);
+                    assert_eq!(decode_ref_chunks(&[wrapped_ref]), decoded_refs);
+                }
+                f_dict.extend(decoded_dict);
+                f_refs.extend(decoded_refs);
+                total_slices += sc;
+                total_edges += ec;
+            }
+            assert!(saw_multi_office_bucket);
+            assert_eq!(total_edges, distinct_edges);
+
+            let mut flat_pairs = Vec::new();
+            for &id in set1 {
+                flat_pairs.push((id, "loc-b"));
+                flat_pairs.push((id, "loc_shared"));
+            }
+            for &id in set2 {
+                flat_pairs.push((id, "loc_shared"));
+                flat_pairs.push((id, "loc-alpha"));
+            }
+            flat_pairs.sort_unstable();
+            flat_pairs.dedup();
+            let flat_payload = encode_flat_work_stream(&flat_pairs);
+            let mut flat = NetworkSliceRefHasher::new_inner();
+            flat.feed_bytes_inner(&flat_payload).unwrap();
+            let (flat_slices, flat_edges) = flat.finish_v2_inner(domain, artifact).unwrap();
+            assert_eq!((total_slices, total_edges), (flat_slices, flat_edges));
+
+            let mut flat_dict_chunks = Vec::new();
+            while let Some(c) = flat.take_v2_dict_copy_chunk_inner(1).unwrap() {
+                flat_dict_chunks.push(c);
+            }
+            let mut flat_ref_chunks = Vec::new();
+            while let Some(c) = flat.take_v2_ref_copy_chunk_inner(1).unwrap() {
+                flat_ref_chunks.push(c);
+            }
+            let mut e_dict = decode_dict_chunks(&flat_dict_chunks);
+            let mut e_refs = decode_ref_chunks(&flat_ref_chunks);
+            f_dict.sort_unstable();
+            e_dict.sort_unstable();
+            f_refs.sort_unstable();
+            e_refs.sort_unstable();
+            assert_eq!(f_dict, e_dict);
+            assert_eq!(f_refs, e_refs);
+        }
+    }
+
+    #[test]
+    fn net_slot_map_dense_promotes_to_sparse_without_losing_slots() {
+        let mut slot_map = NetSlotMap::new(8);
+        let mut states = Vec::new();
+        let mut net_order = Vec::new();
+        let s1 = slot_map.get_or_insert(3, &mut states, &mut net_order);
+        let s2 = slot_map.get_or_insert(7, &mut states, &mut net_order);
+        assert_eq!(slot_map.get_or_insert(3, &mut states, &mut net_order), s1);
+        let s3 = slot_map.get_or_insert(999_999, &mut states, &mut net_order);
+        assert_eq!(slot_map.get_or_insert(7, &mut states, &mut net_order), s2);
+        assert_eq!(
+            slot_map.get_or_insert(999_999, &mut states, &mut net_order),
+            s3
+        );
+        assert_eq!(net_order, vec![(3, 0), (7, 1), (999_999, 2)]);
     }
 }
