@@ -20,16 +20,20 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 pub(crate) struct FactoredSliceState {
-    set_dict_stream: CopyStreamState,
-    office_stream: CopyStreamState,
-    sets: Vec<Option<Box<[i32]>>>,
-    key_buckets: Vec<u8>,
-    buckets: Vec<Vec<(u32, u32)>>,
+    pub(crate) set_dict_stream: CopyStreamState,
+    pub(crate) office_stream: CopyStreamState,
+    pub(crate) office_shard_streams: Vec<CopyStreamState>,
+    pub(crate) sharded_office_initialized: bool,
+    pub(crate) sharded_office_finished: bool,
+    pub(crate) sets: Vec<Option<Box<[i32]>>>,
+    pub(crate) key_buckets: Vec<u8>,
+    pub(crate) buckets: Vec<Vec<(u32, u32)>>,
     compiled_buckets: [bool; BUCKET_COUNT],
-    total_membership_rows: i64,
-    invalid_memberships: i64,
-    invalid_location_keys: i64,
+    pub(crate) total_membership_rows: i64,
+    pub(crate) invalid_memberships: i64,
+    pub(crate) invalid_location_keys: i64,
     pub(crate) prepared: bool,
+    pub(crate) released: bool,
 }
 
 impl FactoredSliceState {
@@ -37,6 +41,9 @@ impl FactoredSliceState {
         Self {
             set_dict_stream: CopyStreamState::default(),
             office_stream: CopyStreamState::default(),
+            office_shard_streams: Vec::new(),
+            sharded_office_initialized: false,
+            sharded_office_finished: false,
             sets: Vec::new(),
             key_buckets: Vec::new(),
             buckets: (0..BUCKET_COUNT).map(|_| Vec::new()).collect(),
@@ -45,7 +52,14 @@ impl FactoredSliceState {
             invalid_memberships: 0,
             invalid_location_keys: 0,
             prepared: false,
+            released: false,
         }
+    }
+
+    pub(crate) fn is_any_stream_started(&self) -> bool {
+        self.set_dict_stream.is_started()
+            || self.office_stream.is_started()
+            || self.sharded_office_initialized
     }
 }
 
@@ -194,11 +208,115 @@ fn append_ref_row(writer: &mut CopyChunkWriter, row: RefRowInput<'_>) {
     writer.emitted += 1;
 }
 
+pub(crate) struct CheckedOfficeSink<'a> {
+    pub(crate) interner: &'a mut KeyInterner,
+    pub(crate) sets: &'a [Option<Box<[i32]>>],
+    pub(crate) key_buckets: &'a mut Vec<u8>,
+    pub(crate) buckets: &'a mut [Vec<(u32, u32)>],
+    pub(crate) total_rows: &'a mut i64,
+    pub(crate) invalid_memberships: &'a mut i64,
+    pub(crate) invalid_location_keys: &'a mut i64,
+}
+
+fn decode_checked_office_row(
+    buf: &[u8],
+    pos: &mut usize,
+    sink: &mut CheckedOfficeSink<'_>,
+) -> Result<bool, &'static str> {
+    let Some(maybe_key) = next_field_slice(buf, pos)? else {
+        return Ok(false);
+    };
+    let Some(set_id) = require_i32_field(buf, pos)? else {
+        return Ok(false);
+    };
+    let Some(membership_slice) = require_non_null_field(buf, pos)? else {
+        return Ok(false);
+    };
+    if membership_slice.len() != 8 {
+        return Err("expected 8-byte bigint in checked factored office COPY stream");
+    }
+    let membership_rows = read_be_i64(membership_slice, 0);
+    *sink.total_rows = sink
+        .total_rows
+        .checked_add(membership_rows)
+        .ok_or("factored office membership_rows overflow")?;
+    let has_valid_set =
+        set_id > 0 && (set_id as usize) < sink.sets.len() && sink.sets[set_id as usize].is_some();
+    let Some(key_bytes) = maybe_key else {
+        *sink.invalid_memberships = sink
+            .invalid_memberships
+            .checked_add(membership_rows)
+            .ok_or("factored invalid_memberships overflow")?;
+        return Ok(true);
+    };
+    if !has_valid_set {
+        *sink.invalid_memberships = sink
+            .invalid_memberships
+            .checked_add(membership_rows)
+            .ok_or("factored invalid_memberships overflow")?;
+    }
+    let key_chars = if key_bytes.is_ascii() {
+        key_bytes.len()
+    } else {
+        std::str::from_utf8(key_bytes)
+            .map_err(|_| "invalid UTF-8 location_key in factored office COPY stream")?
+            .chars()
+            .count()
+    };
+    if key_chars == 0 || key_chars > 64 {
+        *sink.invalid_location_keys = sink
+            .invalid_location_keys
+            .checked_add(membership_rows)
+            .ok_or("factored invalid_location_keys overflow")?;
+        return Ok(true);
+    }
+    if !has_valid_set {
+        return Ok(true);
+    }
+    if key_bytes.len() > MAX_KEY_BYTES {
+        return Err("invalid location_key length in factored office COPY stream");
+    }
+    let prev_count = sink.interner.key_count();
+    let key_id = sink.interner.intern(key_bytes)?;
+    let bucket = if sink.interner.key_count() > prev_count {
+        let digest = Sha256::digest(key_bytes);
+        let b = digest[0] & 63;
+        sink.key_buckets.push(b);
+        b
+    } else {
+        sink.key_buckets[key_id as usize]
+    };
+    sink.buckets[bucket as usize].push((key_id, set_id as u32));
+    Ok(true)
+}
+
+pub(crate) fn feed_checked_office_stream(
+    stream: &mut CopyStreamState,
+    chunk: &[u8],
+    sink: &mut CheckedOfficeSink<'_>,
+) -> Result<(), &'static str> {
+    feed_copy_rows(
+        stream,
+        chunk,
+        3,
+        "expected 3 columns in checked factored office COPY stream",
+        |buf, pos| decode_checked_office_row(buf, pos, sink),
+    )
+}
+
 impl NetworkSliceRefHasher {
-    pub fn feed_network_set_dict_bytes_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
-        if self.finished || self.factored.prepared {
+    pub(crate) fn ensure_factored_ingestion_allowed(&self) -> Result<(), &'static str> {
+        if self.finished || self.factored.prepared || self.factored.released {
             return Err("slice ref hasher already finalized");
         }
+        if self.is_flat_stream_started() {
+            return Err("cannot mix flat and factored slice ingestion");
+        }
+        Ok(())
+    }
+
+    pub fn feed_network_set_dict_bytes_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        self.ensure_factored_ingestion_allowed()?;
         let sets = &mut self.factored.sets;
         let mut scratch = Vec::new();
         feed_copy_rows(
@@ -242,8 +360,9 @@ impl NetworkSliceRefHasher {
     }
 
     pub fn feed_factored_office_bytes_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
-        if self.finished || self.factored.prepared {
-            return Err("slice ref hasher already finalized");
+        self.ensure_factored_ingestion_allowed()?;
+        if self.factored.sharded_office_initialized {
+            return Err("cannot mix serial and sharded factored office ingestion");
         }
         let interner = &mut self.interner;
         let sets = &self.factored.sets;
@@ -288,81 +407,20 @@ impl NetworkSliceRefHasher {
         &mut self,
         chunk: &[u8],
     ) -> Result<(), &'static str> {
-        if self.finished || self.factored.prepared {
-            return Err("slice ref hasher already finalized");
+        self.ensure_factored_ingestion_allowed()?;
+        if self.factored.sharded_office_initialized {
+            return Err("cannot mix serial and sharded factored office ingestion");
         }
-        let interner = &mut self.interner;
-        let sets = &self.factored.sets;
-        let key_buckets = &mut self.factored.key_buckets;
-        let buckets = &mut self.factored.buckets;
-        let total_rows = &mut self.factored.total_membership_rows;
-        let invalid_memberships = &mut self.factored.invalid_memberships;
-        let invalid_location_keys = &mut self.factored.invalid_location_keys;
-        feed_copy_rows(
-            &mut self.factored.office_stream,
-            chunk,
-            3,
-            "expected 3 columns in checked factored office COPY stream",
-            |buf, pos| {
-                let Some(maybe_key) = next_field_slice(buf, pos)? else {
-                    return Ok(false);
-                };
-                let Some(set_id) = require_i32_field(buf, pos)? else {
-                    return Ok(false);
-                };
-                let Some(membership_slice) = require_non_null_field(buf, pos)? else {
-                    return Ok(false);
-                };
-                if membership_slice.len() != 8 {
-                    return Err("expected 8-byte bigint in checked factored office COPY stream");
-                }
-                let membership_rows = read_be_i64(membership_slice, 0);
-                *total_rows = total_rows
-                    .checked_add(membership_rows)
-                    .ok_or("factored office membership_rows overflow")?;
-                let has_valid_set =
-                    set_id > 0 && (set_id as usize) < sets.len() && sets[set_id as usize].is_some();
-                let Some(key_bytes) = maybe_key else {
-                    *invalid_memberships = invalid_memberships
-                        .checked_add(membership_rows)
-                        .ok_or("factored invalid_memberships overflow")?;
-                    return Ok(true);
-                };
-                if !has_valid_set {
-                    *invalid_memberships = invalid_memberships
-                        .checked_add(membership_rows)
-                        .ok_or("factored invalid_memberships overflow")?;
-                }
-                let key_chars = std::str::from_utf8(key_bytes)
-                    .map_err(|_| "invalid UTF-8 location_key in factored office COPY stream")?
-                    .chars()
-                    .count();
-                if key_chars == 0 || key_chars > 64 {
-                    *invalid_location_keys = invalid_location_keys
-                        .checked_add(membership_rows)
-                        .ok_or("factored invalid_location_keys overflow")?;
-                    return Ok(true);
-                }
-                if !has_valid_set {
-                    return Ok(true);
-                }
-                if key_bytes.len() > MAX_KEY_BYTES {
-                    return Err("invalid location_key length in factored office COPY stream");
-                }
-                let prev_count = interner.key_count();
-                let key_id = interner.intern(key_bytes)?;
-                let bucket = if interner.key_count() > prev_count {
-                    let digest = Sha256::digest(key_bytes);
-                    let b = digest[0] & 63;
-                    key_buckets.push(b);
-                    b
-                } else {
-                    key_buckets[key_id as usize]
-                };
-                buckets[bucket as usize].push((key_id, set_id as u32));
-                Ok(true)
-            },
-        )
+        let mut sink = CheckedOfficeSink {
+            interner: &mut self.interner,
+            sets: &self.factored.sets,
+            key_buckets: &mut self.factored.key_buckets,
+            buckets: &mut self.factored.buckets,
+            total_rows: &mut self.factored.total_membership_rows,
+            invalid_memberships: &mut self.factored.invalid_memberships,
+            invalid_location_keys: &mut self.factored.invalid_location_keys,
+        };
+        feed_checked_office_stream(&mut self.factored.office_stream, chunk, &mut sink)
     }
 
     pub fn factored_binding_check_totals_inner(&self) -> (i64, i64, i64) {
@@ -374,8 +432,9 @@ impl NetworkSliceRefHasher {
     }
 
     pub fn prepare_v2_factored_inner(&mut self) -> Result<(i64, i64), &'static str> {
-        if self.finished || self.factored.prepared {
-            return Err("slice ref hasher already finalized");
+        self.ensure_factored_ingestion_allowed()?;
+        if self.factored.sharded_office_initialized && !self.factored.sharded_office_finished {
+            return Err("sharded factored office ingestion has not been finalized");
         }
         if self.factored.set_dict_stream.is_started() {
             self.factored.set_dict_stream.require_complete()?;
@@ -433,6 +492,9 @@ impl NetworkSliceRefHasher {
         artifact_uuid: [u8; 16],
         max_chunk_bytes: usize,
     ) -> Result<CompiledBucketOutput, &'static str> {
+        if self.factored.released {
+            return Err("slice ref hasher already released");
+        }
         if !self.factored.prepared {
             return Err("factored slice compiler has not been prepared");
         }
@@ -562,10 +624,18 @@ impl NetworkSliceRefHasher {
     }
 
     pub fn release_v2_factored_inner(&mut self) {
+        self.finished = true;
+        self.factored.released = true;
         self.v2_sorted_ids = Vec::new();
+        self.clear_flat_v2_outputs();
         self.interner = KeyInterner::default();
+        self.factored.office_shard_streams = Vec::new();
+        self.factored.key_buckets = Vec::new();
         self.factored.sets = Vec::new();
         self.factored.buckets = (0..BUCKET_COUNT).map(|_| Vec::new()).collect();
+        self.factored.total_membership_rows = 0;
+        self.factored.invalid_memberships = 0;
+        self.factored.invalid_location_keys = 0;
     }
 }
 
