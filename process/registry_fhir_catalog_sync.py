@@ -4,7 +4,7 @@
 import hashlib
 import json
 from collections import Counter
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timezone
@@ -56,7 +56,11 @@ from process.registry_fhir_catalog_grant import (
     require_fhir_catalog_company_refresh_inputs,
     verify_current_fhir_catalog_source_companies,
 )
-from process.registry_fhir_catalog_identity import FHIRNetworkIdentityInput, allocate_fhir_catalog_network_ids
+from process.registry_fhir_catalog_identity import (
+    FHIRNetworkIdentityInput,
+    allocate_fhir_catalog_network_ids,
+    fhir_catalog_identity_stage,
+)
 from process.registry_fhir_catalog_network_policy import (
     automatic_network_hygiene_kind,
     automatic_network_hygiene_policy,
@@ -88,6 +92,7 @@ from process.registry_fhir_catalog_reuse import (
     is_reusable_published_source,
     observed_binding_selection_sql,
     reusable_candidate_relationship_count,
+    verify_reusable_candidate_relationships_batch,
 )
 from process.registry_fhir_catalog_source_companies import collect_fhir_catalog_source_companies
 from process.registry_fhir_catalog_source_producer import (
@@ -120,6 +125,7 @@ from process.registry_fhir_catalog_store import (
     has_catalog_snapshot_validation,
     named_catalog_preparation_roles,
     replace_fhir_catalog_relationships,
+    saved_catalog_maintenance_settings,
     write_fhir_catalog_rows,
 )
 from process.registry_fhir_catalog_validation import canonical_json, metadata_generation, snapshot_inputs
@@ -129,7 +135,12 @@ from process.registry_fhir_catalog_validation_parallel import (
     url_worker_pool_factory,
 )
 from process.registry_fhir_plan_tier import extraction_transform, needs_plan_tier_refresh, supports_plan_tiers
-from process.registry_imported_effective_date import has_same_dated_catalog_inputs, published_date_accounting
+from process.registry_imported_effective_date import (
+    _coerce_catalog_date,
+    _has_stable_catalog_periods,
+    has_same_dated_catalog_inputs,
+    published_date_accounting,
+)
 from process.registry_publication_consumer import consume_registry_publication_once
 
 PAGE_ROWS = 1000
@@ -138,6 +149,7 @@ EDGE_PAGE_BYTES = 8 * 1024 * 1024
 _EDGE_PROJECTION_ROWS = 100
 _AUTOMATIC_NETWORKS_REMAINING = ContextVar("catalog_automatic_networks_remaining", default=None)
 _CANDIDATE_PROJECTION = ContextVar("catalog_candidate_projection", default=None)
+_NETWORK_TARGETS_STAGE = ContextVar("catalog_network_targets_stage", default=None)
 _DEFER_CATALOG_INDEXES: ContextVar[bool] = ContextVar("catalog_defer_indexes", default=False)
 
 
@@ -953,8 +965,8 @@ async def _copy_previous_catalog(
                 if entry["source_generation"] not in reprojected_set
             ],
         )
-    await create_fhir_catalog_candidate(loader, copy_target, **options_by_name)
-    copy_options_by_name = dict(options_by_name)
+    await create_fhir_catalog_candidate(loader, copy_target, defer_primary_keys=True, **options_by_name)
+    copy_options_by_name = {**options_by_name, "build_primary_keys": True}
     if reprojected_generations:
         copy_options_by_name["skip_automatic_binding_generations"] = reprojected_generations
     current_status_generations = tuple(
@@ -1059,14 +1071,15 @@ async def _transient_relationship_staging_indexes(loader, schema_name: str, *, i
         return
     namespace = storage_identifier(schema_name)
     async with loader.transaction():
-        await loader.execute(
-            f"CREATE INDEX IF NOT EXISTS _staging_rel_source_gen_idx "
-            f"ON {namespace}.registry_fhir_catalog_relationship (source_generation)"
-        )
-        await loader.execute(
-            f"CREATE INDEX IF NOT EXISTS _staging_rel_binding_idx "
-            f"ON {namespace}.registry_fhir_catalog_relationship (binding_id) WHERE binding_id IS NOT NULL"
-        )
+        async with saved_catalog_maintenance_settings(loader):
+            await loader.execute(
+                f"CREATE INDEX IF NOT EXISTS _staging_rel_source_gen_idx "
+                f"ON {namespace}.registry_fhir_catalog_relationship (source_generation)"
+            )
+            await loader.execute(
+                f"CREATE INDEX IF NOT EXISTS _staging_rel_binding_idx "
+                f"ON {namespace}.registry_fhir_catalog_relationship (binding_id) WHERE binding_id IS NOT NULL"
+            )
     drop_sql = f"DROP INDEX IF EXISTS {namespace}._staging_rel_source_gen_idx,{namespace}._staging_rel_binding_idx"
     has_failed = False
     try:
@@ -1097,8 +1110,47 @@ class _CatalogCandidateWriteSpec:
     source_companies_only: bool
 
 
+@asynccontextmanager
+async def _fhir_catalog_network_targets_stage(connection):
+    """Create one reusable pg_temp network targets table for the active transaction."""
+    if not hasattr(connection, "is_in_transaction") or not connection.is_in_transaction():
+        yield
+        return
+    if _has_shared_network_targets_stage(connection):
+        yield
+        return
+    await connection.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS fhir_catalog_network_targets(resource_id text PRIMARY KEY) ON COMMIT DROP"
+    )
+    scope_by_field = {"connection": connection}
+    token = _NETWORK_TARGETS_STAGE.set(scope_by_field)
+    has_failed = False
+    try:
+        yield
+    except BaseException:
+        has_failed = True
+        raise
+    finally:
+        _NETWORK_TARGETS_STAGE.reset(token)
+        scope_by_field.clear()
+        if connection.is_in_transaction():
+            if has_failed:
+                with suppress(Exception):
+                    await connection.execute("DROP TABLE IF EXISTS pg_temp.fhir_catalog_network_targets")
+            else:
+                await connection.execute("DROP TABLE IF EXISTS pg_temp.fhir_catalog_network_targets")
+
+
+def _has_shared_network_targets_stage(connection) -> bool:
+    scope = _NETWORK_TARGETS_STAGE.get()
+    return bool(scope and scope["connection"] is connection)
+
+
 async def _project_catalog_candidate_writes(spec: _CatalogCandidateWriteSpec, accounting_by_phase: dict) -> None:
     """Run manual, source, carried-relationship, and product projections inside staging scopes."""
+    reusable_generations = await _resolve_reusable_projection_generations(
+        spec.loader, spec.config.grant.control_schema, spec.previous, spec.snapshot
+    )
     async with AsyncExitStack() as writes:
         await writes.enter_async_context(
             _transient_relationship_staging_indexes(
@@ -1106,8 +1158,15 @@ async def _project_catalog_candidate_writes(spec: _CatalogCandidateWriteSpec, ac
             )
         )
         await writes.enter_async_context(fhir_catalog_copy_landings(spec.loader, spec.copy_target))
+        if hasattr(spec.loader, "is_in_transaction") and spec.loader.is_in_transaction():
+            await writes.enter_async_context(fhir_catalog_identity_stage(spec.loader))
+            await writes.enter_async_context(_fhir_catalog_network_targets_stage(spec.loader))
         writes.enter_context(_AUTOMATIC_NETWORKS_REMAINING.set(AUTOMATIC_NETWORKS_PER_CATALOG))
-        writes.enter_context(_catalog_projection_inputs(spec.loader, spec.copy_target, spec.previous, spec.snapshot))
+        writes.enter_context(
+            _catalog_projection_inputs(
+                spec.loader, spec.copy_target, spec.previous, spec.snapshot, generations=reusable_generations
+            )
+        )
         accounting_by_phase["manual"] = await project_manual_fhir_catalog(
             spec.loader, spec.copy_target, spec.snapshot, **spec.options_by_name
         )
@@ -1316,16 +1375,17 @@ async def _stage_native_catalog_batch(config, loader, copy_target, ordered_entri
 
 
 @contextmanager
-def _catalog_projection_inputs(loader, copy_target, previous, snapshot):
+def _catalog_projection_inputs(loader, copy_target, previous, snapshot, *, generations=None):
     """Share pinned records and eligible sources only while writing this isolated candidate."""
-    generations = _reusable_projection_generations(previous, snapshot)
+    resolved_generations = _reusable_projection_generations(previous, snapshot) if generations is None else generations
     inputs_by_name = {
         "loader": loader,
         "candidate": copy_target,
         "snapshot": snapshot,
         "records": {},
-        "generations": generations,
-        "previous_schema": previous["schema_name"] if generations else None,
+        "generations": resolved_generations,
+        "previous_schema": previous["schema_name"] if resolved_generations else None,
+        "verified_reused_relationships": {},
     }
     with _CANDIDATE_PROJECTION.set(inputs_by_name):
         try:
@@ -1341,10 +1401,30 @@ def _candidate_projection(loader, copy_target, snapshot):
     return None
 
 
-def _reusable_projection_generations(previous, snapshot):
+def _has_verified_reused_relationships(connection, copy_target, snapshot) -> bool:
+    scope = _candidate_projection(connection, copy_target, snapshot)
+    return bool(scope and scope.get("verified_reused_relationships"))
+
+
+def _invalidate_verified_reused_relationships(connection, copy_target, snapshot, generations=None) -> None:
+    """Drop affected or all pre-verified copied relationship counts after candidate table mutations."""
+    scope = _candidate_projection(connection, copy_target, snapshot)
+    if scope is None:
+        return
+    cache = scope.get("verified_reused_relationships")
+    if not cache:
+        return
+    if generations is None:
+        cache.clear()
+        return
+    for generation in generations:
+        cache.pop(generation, None)
+
+
+def _reusable_projection_generations(previous, snapshot, *, allow_as_of_advance=False):
     """Select exact, singly owned source domains under identical projection inputs."""
     pins = (
-        "as_of",
+        *(("as_of",) if not allow_as_of_advance else ()),
         "mapping_sha256",
         "membership_mapping_sha256",
         "metadata_approved_revision",
@@ -1368,6 +1448,113 @@ def _reusable_projection_generations(previous, snapshot):
     }
 
 
+async def _resolve_reusable_projection_generations(loader, control_schema, previous, snapshot):
+    """Resolve reusable source generations, preserving reuse across date advances when no period bound crossed."""
+    same_date = _reusable_projection_generations(previous, snapshot)
+    if same_date or not previous:
+        return same_date
+    previous_as_of = _coerce_catalog_date(previous.get("as_of"))
+    target_as_of = _coerce_catalog_date(snapshot.get("as_of"))
+    if previous_as_of is None or target_as_of is None:
+        return set()
+    candidates = _reusable_projection_generations(previous, snapshot, allow_as_of_advance=True)
+    if previous_as_of == target_as_of:
+        return candidates
+    if (
+        not candidates
+        or not hasattr(loader, "cursor")
+        or not hasattr(loader, "is_in_transaction")
+        or not loader.is_in_transaction()
+    ):
+        return set()
+    if not await _has_stable_catalog_periods(loader, control_schema, previous, target_as_of):
+        return set()
+    return candidates
+
+
+async def _preverify_reusable_source_relationships(
+    loader, copy_target, snapshot, previous, ordered_entries, receipts_by_index, donor_by_generation, cached_generations
+) -> None:
+    """Batch-verify copied bindings and relationships for all candidate-reusable published sources once."""
+    if not hasattr(loader, "is_in_transaction") or not loader.is_in_transaction():
+        return
+    scope = _candidate_projection(loader, copy_target, snapshot)
+    if scope is None or not scope.get("previous_schema"):
+        return
+    pairs: list[tuple[str, str]] = []
+    for idx, (generation, disposition) in enumerate(ordered_entries):
+        if idx in receipts_by_index or generation in donor_by_generation or generation not in cached_generations:
+            continue
+        descriptor = disposition.descriptor
+        if needs_plan_tier_refresh(previous, snapshot, descriptor):
+            continue
+        if _can_reuse_published_source(loader, copy_target, snapshot, descriptor):
+            pairs.append((generation, descriptor["coordinates"]["source_id"]))
+    if not pairs:
+        return
+    verified = await verify_reusable_candidate_relationships_batch(
+        loader, copy_target, scope["previous_schema"], pairs, snapshot["metadata_generation"]
+    )
+    scope["verified_reused_relationships"] = verified
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceProjectionRun:
+    config: Any
+    loader: Any
+    source_reads: Any
+    copy_target: Any
+    snapshot: dict
+    previous: Any
+    donor_by_generation: dict
+    cached_generations: set
+
+
+async def _project_single_catalog_source(run: _SourceProjectionRun, generation, disposition):
+    """Stage observations if needed and project one non-native catalog source."""
+    source_connection, reference_workspace, exports_by_profile = run.source_reads
+    export = _source_catalog_export(disposition.descriptor, exports_by_profile)
+    if export is None and source_connection is None:
+        raise ValueError("registry_fhir_catalog_source_reader_required")
+    export_options = {"source_export": export} if export is not None else {}
+    report = current_fhir_catalog_report()
+    if report:
+        report.source_started(generation)
+    extraction_by_kind = {"reused_observations": True}
+    needs_refresh = needs_plan_tier_refresh(run.previous, run.snapshot, disposition.descriptor)
+    if needs_refresh:
+        await _remove_stale_observations(run.loader, run.copy_target, generation)
+        _invalidate_verified_reused_relationships(run.loader, run.copy_target, run.snapshot, (generation,))
+    if generation in run.donor_by_generation:
+        extraction_by_kind["reused_metadata_generation"] = run.donor_by_generation[generation]
+    elif generation not in run.cached_generations or needs_refresh:
+        extraction_by_kind = await stage_fhir_catalog_source(
+            source_connection,
+            run.loader,
+            run.copy_target,
+            disposition,
+            loader_role=run.config.loader_role,
+            control_schema=run.config.grant.control_schema,
+            reference_workspace=reference_workspace,
+            **export_options,
+        )
+    elif disposition.descriptor["profile"] == "retained_normalized":
+        disposition = await _refresh_retained_descriptor(run.loader, run.copy_target, generation, disposition)
+    projection = await project_fhir_catalog_source(
+        run.loader,
+        run.copy_target,
+        disposition,
+        run.snapshot,
+        grant=run.config.grant,
+        loader_role=run.config.loader_role,
+        source_connection=source_connection,
+        **export_options,
+    )
+    if report:
+        report.source_prepared(generation, extraction_by_kind, projection)
+    return {"extraction": extraction_by_kind, "projection": projection}
+
+
 async def _project_catalog_sources(
     config, loader, source_reads, copy_target, snapshot, previous, current_by_generation, *, source_companies_only=False
 ):
@@ -1376,55 +1563,39 @@ async def _project_catalog_sources(
         return await _project_cached_catalog_sources(
             config, loader, copy_target, snapshot, previous, current_by_generation
         )
-    source_connection, reference_workspace, exports_by_profile = source_reads
     cached_generations = {entry["source_generation"] for entry in previous["source_vector_json"]} if previous else set()
     donor_by_generation = await _reuse_catalog_observations(
         config, loader, copy_target, snapshot, previous, current_by_generation
     )
     ordered_entries = list(current_by_generation.items())
     receipts_by_index = await _stage_native_catalog_batch(config, loader, copy_target, ordered_entries, snapshot)
-    for idx, (generation, disposition) in enumerate(ordered_entries):
-        if idx in receipts_by_index:
-            continue
-        export = _source_catalog_export(disposition.descriptor, exports_by_profile)
-        if export is None and source_connection is None:
-            raise ValueError("registry_fhir_catalog_source_reader_required")
-        export_options = {"source_export": export} if export is not None else {}
-        report = current_fhir_catalog_report()
-        if report:
-            report.source_started(generation)
-        extraction_by_kind = {"reused_observations": True}
-        needs_refresh = needs_plan_tier_refresh(previous, snapshot, disposition.descriptor)
-        if needs_refresh:
-            await _remove_stale_observations(loader, copy_target, generation)
-        if generation in donor_by_generation:
-            extraction_by_kind["reused_metadata_generation"] = donor_by_generation[generation]
-        elif generation not in cached_generations or needs_refresh:
-            extraction_by_kind = await stage_fhir_catalog_source(
-                source_connection,
-                loader,
-                copy_target,
-                disposition,
-                loader_role=config.loader_role,
-                control_schema=config.grant.control_schema,
-                reference_workspace=reference_workspace,
-                **export_options,
-            )
-        elif disposition.descriptor["profile"] == "retained_normalized":
-            disposition = await _refresh_retained_descriptor(loader, copy_target, generation, disposition)
-        projection = await project_fhir_catalog_source(
-            loader,
-            copy_target,
-            disposition,
-            snapshot,
-            grant=config.grant,
-            loader_role=config.loader_role,
-            source_connection=source_connection,
-            **export_options,
-        )
-        receipts_by_index[idx] = {"extraction": extraction_by_kind, "projection": projection}
-        if report:
-            report.source_prepared(generation, extraction_by_kind, projection)
+    await _preverify_reusable_source_relationships(
+        loader,
+        copy_target,
+        snapshot,
+        previous,
+        ordered_entries,
+        receipts_by_index,
+        donor_by_generation,
+        cached_generations,
+    )
+    run = _SourceProjectionRun(
+        config=config,
+        loader=loader,
+        source_reads=source_reads,
+        copy_target=copy_target,
+        snapshot=snapshot,
+        previous=previous,
+        donor_by_generation=donor_by_generation,
+        cached_generations=cached_generations,
+    )
+    try:
+        for idx, (generation, disposition) in enumerate(ordered_entries):
+            if idx in receipts_by_index:
+                continue
+            receipts_by_index[idx] = await _project_single_catalog_source(run, generation, disposition)
+    finally:
+        _invalidate_verified_reused_relationships(loader, copy_target, snapshot, None)
     return [receipts_by_index[idx] for idx in range(len(ordered_entries))]
 
 
@@ -2002,11 +2173,19 @@ async def _reuse_published_relationships(
 ):
     if previous_schema is None:
         return None
+    generation = fhir_catalog_source_generation(descriptor)
+    scope = _candidate_projection(connection, copy_target, snapshot)
+    verified_cache = scope.get("verified_reused_relationships") if scope is not None else None
     reused = None
     if has_reused_organizations:
-        reused = await reusable_candidate_relationship_count(
-            connection, copy_target, previous_schema, descriptor, snapshot["metadata_generation"]
-        )
+        if verified_cache is not None and generation in verified_cache:
+            reused = verified_cache.pop(generation)
+        else:
+            reused = await reusable_candidate_relationship_count(
+                connection, copy_target, previous_schema, descriptor, snapshot["metadata_generation"]
+            )
+    elif verified_cache is not None:
+        verified_cache.pop(generation, None)
     if reused is None:
         reused = await _copy_matching_source_relationships(
             connection, copy_target, previous_schema, descriptor, snapshot, grant, loader_role
@@ -2064,7 +2243,7 @@ async def _project_source_organizations(
         counts_by_kind["networks"] += count
         counts_by_kind["batches"] += 1
         after = organization_records[-1]["resource_id"]
-    if uses_network_targets_table(hygiene_kind):
+    if uses_network_targets_table(hygiene_kind) and not _has_shared_network_targets_stage(connection):
         await connection.execute("DROP TABLE pg_temp.fhir_catalog_network_targets")
     if has_reused_all_pages:
         counts_by_kind["reused_organizations"] = True
@@ -2137,9 +2316,12 @@ _copy_matching_source_relationships = copy_matching_source_relationships
 
 async def _create_network_targets(connection, namespace, generation):
     """Collect exact observed Organization targets in the existing bounded projection workspace."""
-    await connection.execute(
-        "CREATE TEMP TABLE fhir_catalog_network_targets(resource_id text PRIMARY KEY) ON COMMIT DROP"
-    )
+    if _has_shared_network_targets_stage(connection):
+        await connection.execute("TRUNCATE pg_temp.fhir_catalog_network_targets")
+    else:
+        await connection.execute(
+            "CREATE TEMP TABLE fhir_catalog_network_targets(resource_id text PRIMARY KEY) ON COMMIT DROP"
+        )
     await connection.execute(
         f"INSERT INTO pg_temp.fhir_catalog_network_targets SELECT DISTINCT document_json->>'network_resource_id' "
         f"FROM {namespace}.registry_fhir_catalog_observation WHERE source_generation=$1 AND observation_kind='edge' "
@@ -2175,11 +2357,18 @@ async def _project_plan_tier_source(connection, copy_target, disposition, snapsh
         relations_by_kind = {
             kind: namespace + ".registry_fhir_catalog_" + kind for kind in ("binding", "relationship", "source")
         }
-        await replace_plan_tier_bindings(
+        should_track_affected = _has_verified_reused_relationships(connection, copy_target, snapshot)
+        affected_generations = await replace_plan_tier_bindings(
             connection,
             relations_by_kind,
             descriptor,
             [json.loads(binding_row[4])["source_key"] for binding_row in projection.binding_rows],
+            **({"return_affected": True} if should_track_affected else {}),
+        )
+        if should_track_affected:
+            _invalidate_verified_reused_relationships(connection, copy_target, snapshot, affected_generations)
+        await _invalidate_overwritten_projection_owners(
+            connection, copy_target, snapshot, projection.binding_rows, projection.relationship_rows
         )
         await _write_network_projection(connection, copy_target, projection, loader_role, grant.control_schema)
         await write_fhir_catalog_rows(
@@ -2190,6 +2379,7 @@ async def _project_plan_tier_source(connection, copy_target, disposition, snapsh
             loader_role=loader_role,
             control_schema=grant.control_schema,
         )
+        _invalidate_verified_reused_relationships(connection, copy_target, snapshot, (generation,))
         counts_by_kind["created_networks"] += created
         counts_by_kind["networks"] += len(projection.network_rows)
         counts_by_kind["relationships"] += len(projection.relationship_rows)
@@ -2241,6 +2431,29 @@ def _source_projection_context(disposition, snapshot, generation, status):
     )
 
 
+async def _apply_network_page_writes(
+    connection, copy_target, snapshot, descriptor, projection, organization_ids, write_options
+) -> None:
+    """Replace observed bindings, invalidate affected reuse caches, and write one network page."""
+    namespace = storage_identifier(copy_target.schema_name)
+    generation = fhir_catalog_source_generation(descriptor)
+    should_track_affected = _has_verified_reused_relationships(connection, copy_target, snapshot)
+    affected_generations = await _replace_observed_bindings(
+        connection,
+        namespace,
+        descriptor,
+        organization_ids,
+        **({"return_affected": True} if should_track_affected else {}),
+    )
+    if should_track_affected:
+        _invalidate_verified_reused_relationships(connection, copy_target, snapshot, affected_generations)
+    await _invalidate_overwritten_projection_owners(connection, copy_target, snapshot, projection.binding_rows, ())
+    await _write_network_projection(
+        connection, copy_target, projection, write_options["loader_role"], write_options["control_schema"]
+    )
+    _invalidate_verified_reused_relationships(connection, copy_target, snapshot, (generation,))
+
+
 async def _project_network_page(
     connection,
     copy_target,
@@ -2254,27 +2467,20 @@ async def _project_network_page(
     """Resolve one organization page and write its canonical names and bindings."""
     descriptor = disposition.descriptor
     generation = fhir_catalog_source_generation(descriptor)
-    namespace = storage_identifier(copy_target.schema_name)
-    control = storage_identifier(grant.control_schema)
+    namespace, control = storage_identifier(copy_target.schema_name), storage_identifier(grant.control_schema)
     revision = snapshot["metadata_approved_revision"]
-    context = _source_projection_context(
-        disposition, snapshot, generation, "last_good" if descriptor["profile"] == "retained_normalized" else "current"
-    )
-    organizations = tuple(
-        _organization(json.loads(organization_record["document"])) for organization_record in organization_records
-    )
+    status = "last_good" if descriptor["profile"] == "retained_normalized" else "current"
+    context = _source_projection_context(disposition, snapshot, generation, status)
+    organizations = tuple(_organization(json.loads(rec["document"])) for rec in organization_records)
     allocation_by_field = await allocate_fhir_catalog_network_ids(
         connection,
         _network_identity_inputs(organizations, descriptor, generation, legacy_by_organization),
         approved_revision=revision,
         control_schema=grant.control_schema,
     )
-    if any(allocation_record["conflict"] for allocation_record in allocation_by_field["rows"]):
+    if any(rec["conflict"] for rec in allocation_by_field["rows"]):
         raise ValueError("registry_fhir_catalog_identity_conflict")
-    ids = tuple(
-        (allocation_record["organization_id"], allocation_record["network_id"])
-        for allocation_record in allocation_by_field["rows"]
-    )
+    ids = tuple((rec["organization_id"], rec["network_id"]) for rec in allocation_by_field["rows"])
     canonical_records = await connection.fetch(
         f"SELECT record_json::text FROM {control}.registry_approved_record WHERE approved_revision=$1 "
         "AND record_kind='network' AND record_key=ANY($2::text[])",
@@ -2282,11 +2488,7 @@ async def _project_network_page(
         [str(key) for _, key in ids],
     )
     projection = format_fhir_catalog_projection(
-        organizations,
-        (),
-        ids,
-        context,
-        canonical_networks=tuple(json.loads(allocation_record[0]) for allocation_record in canonical_records),
+        organizations, (), ids, context, canonical_networks=tuple(json.loads(rec[0]) for rec in canonical_records)
     )
     organization_ids = [key for key, _ in ids]
     if _can_reuse_published_source(
@@ -2295,9 +2497,64 @@ async def _project_network_page(
         connection, namespace, descriptor, projection, organization_ids, snapshot["metadata_generation"]
     ):
         return allocation_by_field["created_networks"], len(ids), True
-    await _replace_observed_bindings(connection, namespace, descriptor, organization_ids)
-    await _write_network_projection(connection, copy_target, projection, loader_role, grant.control_schema)
+    write_options_by_name = {"loader_role": loader_role, "control_schema": grant.control_schema}
+    await _apply_network_page_writes(
+        connection, copy_target, snapshot, descriptor, projection, organization_ids, write_options_by_name
+    )
     return allocation_by_field["created_networks"], len(ids), False
+
+
+def _incoming_binding_generations(binding_rows) -> set[str]:
+    generations: set[str] = set()
+    for binding_row in binding_rows:
+        document = json.loads(binding_row[4])
+        scope_gen = (document.get("source_scope") or {}).get("source_generation")
+        if isinstance(scope_gen, str) and scope_gen:
+            generations.add(scope_gen)
+        evidence_id = document.get("evidence_id")
+        if isinstance(evidence_id, str) and ":" in evidence_id:
+            prefix = evidence_id.split(":", 1)[0]
+            if prefix:
+                generations.add(prefix)
+    return generations
+
+
+async def _invalidate_overwritten_projection_owners(
+    connection, copy_target, snapshot, binding_rows, relationship_rows
+) -> None:
+    """Invalidate any pre-verified generations whose binding or relationship rows are about to be upserted."""
+    scope = _candidate_projection(connection, copy_target, snapshot)
+    if scope is None or not scope.get("verified_reused_relationships"):
+        return
+    namespace = storage_identifier(copy_target.schema_name)
+    metadata_gen = snapshot["metadata_generation"]
+    affected: set[str] = _incoming_binding_generations(binding_rows)
+    affected.update(rel_row[4] for rel_row in relationship_rows if isinstance(rel_row[4], str) and rel_row[4])
+    if binding_rows:
+        binding_ids = [binding_row[2] for binding_row in binding_rows]
+        existing_binding_owners = await connection.fetch(
+            "SELECT DISTINCT source_generation FROM ("
+            "SELECT document_json->'source_scope'->>'source_generation' AS source_generation "
+            f"FROM {namespace}.registry_fhir_catalog_binding WHERE metadata_generation=$1 AND binding_id=ANY($2::uuid[]) "
+            "UNION ALL "
+            "SELECT split_part(document_json->>'evidence_id',':',1) "
+            f"FROM {namespace}.registry_fhir_catalog_binding WHERE metadata_generation=$1 AND binding_id=ANY($2::uuid[])"
+            ") owners WHERE source_generation IS NOT NULL AND source_generation <> ''",
+            metadata_gen,
+            binding_ids,
+        )
+        affected.update(owner_row["source_generation"] for owner_row in existing_binding_owners)
+    if relationship_rows:
+        relationship_ids = [rel_row[1] for rel_row in relationship_rows]
+        existing_rel_owners = await connection.fetch(
+            f"SELECT DISTINCT source_generation FROM {namespace}.registry_fhir_catalog_relationship "
+            "WHERE metadata_generation=$1 AND relationship_id=ANY($2::text[])",
+            metadata_gen,
+            relationship_ids,
+        )
+        affected.update(owner_row["source_generation"] for owner_row in existing_rel_owners)
+    if affected:
+        _invalidate_verified_reused_relationships(connection, copy_target, snapshot, affected)
 
 
 def _network_identity_inputs(organizations, descriptor, generation, legacy_by_organization):
@@ -2405,6 +2662,7 @@ async def project_fhir_catalog_relationships(
     namespace = storage_identifier(copy_target.schema_name)
     options_by_name = {"loader_role": loader_role, "control_schema": grant.control_schema}
     await replace_fhir_catalog_relationships(connection, copy_target, (generation,), **options_by_name)
+    _invalidate_verified_reused_relationships(connection, copy_target, snapshot, (generation,))
     companies, groups = await _approved_maps(connection, grant.control_schema, snapshot["metadata_approved_revision"])
     context = _source_projection_context(disposition, snapshot, generation, status)
     enrichment = FHIRCatalogEnrichmentContext(
@@ -2423,6 +2681,9 @@ async def project_fhir_catalog_relationships(
         relationships = enrich_fhir_catalog_edges(organizations, edges, enrichment)
         # Keep projection's linkage checks without rewriting names or surviving bindings.
         projection = format_fhir_catalog_projection(organizations, relationships, ids, context)
+        await _invalidate_overwritten_projection_owners(
+            connection, copy_target, snapshot, (), projection.relationship_rows
+        )
         await writer.append_many(projection.relationship_rows)
         count += len(projection.relationship_rows)
     await writer.flush()
@@ -2489,6 +2750,9 @@ async def _carried_plan_tier_relationships(
             control_schema=grant.control_schema,
             allocate=False,
             as_of=snapshot["as_of"],
+        )
+        await _invalidate_overwritten_projection_owners(
+            connection, copy_target, snapshot, (), projection.relationship_rows
         )
         await write_fhir_catalog_rows(
             connection,
@@ -2559,19 +2823,37 @@ async def _merge_legacy_identity_inputs(loader, descriptor, source_bindings, con
         identities_by_organization[source_binding["resource_id"]] = identity_pair
 
 
-async def _replace_observed_bindings(connection, namespace, descriptor, organization_ids):
+async def _replace_observed_bindings(connection, namespace, descriptor, organization_ids, *, return_affected=False):
     """Replace this source's observed networks only; missing networks keep old rows."""
     from process.registry_fhir_catalog_observed_source import catalog_replacement_scope
 
     selection = observed_binding_selection_sql(namespace)
-    await connection.execute(
-        f"WITH replaced AS (DELETE FROM {namespace}.registry_fhir_catalog_binding WHERE binding_id IN ({selection}) "
-        "RETURNING binding_id) "
-        f"DELETE FROM {namespace}.registry_fhir_catalog_relationship WHERE binding_id IN (SELECT binding_id FROM replaced)",
-        organization_ids,
-        descriptor["endpoint_id"],
-        catalog_replacement_scope(descriptor),
+    arguments = (organization_ids, descriptor["endpoint_id"], catalog_replacement_scope(descriptor))
+    if not return_affected:
+        await connection.execute(
+            f"WITH replaced AS (DELETE FROM {namespace}.registry_fhir_catalog_binding WHERE binding_id IN ({selection}) "
+            "RETURNING binding_id) "
+            f"DELETE FROM {namespace}.registry_fhir_catalog_relationship WHERE binding_id IN (SELECT binding_id FROM replaced)",
+            *arguments,
+        )
+        return None
+    deleted_rows = await connection.fetch(
+        f"WITH replaced AS ("
+        f"DELETE FROM {namespace}.registry_fhir_catalog_binding WHERE binding_id IN ({selection}) "
+        "RETURNING binding_id, document_json->'source_scope'->>'source_generation' AS scope_generation, "
+        "split_part(document_json->>'evidence_id', ':', 1) AS evidence_generation"
+        "), deleted_rels AS ("
+        f"DELETE FROM {namespace}.registry_fhir_catalog_relationship WHERE binding_id IN (SELECT binding_id FROM replaced) "
+        "RETURNING source_generation"
+        ") "
+        "SELECT DISTINCT source_generation FROM ("
+        "SELECT scope_generation AS source_generation FROM replaced "
+        "UNION ALL SELECT evidence_generation FROM replaced "
+        "UNION ALL SELECT source_generation FROM deleted_rels"
+        ") affected WHERE source_generation IS NOT NULL AND source_generation <> ''",
+        *arguments,
     )
+    return {deleted_row["source_generation"] for deleted_row in deleted_rows}
 
 
 async def _edge_organizations(connection, namespace, generation, edges):

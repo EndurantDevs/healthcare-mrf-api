@@ -35,7 +35,7 @@ SNAPSHOT_COLUMNS = (
 
 _TABLE_DEFINITIONS = {
     "registry_fhir_catalog_source": """
-      source_generation text COLLATE "C" PRIMARY KEY CHECK(source_generation ~ '^[0-9a-f]{64}$'),
+      source_generation text COLLATE "C" NOT NULL PRIMARY KEY CHECK(source_generation ~ '^[0-9a-f]{64}$'),
       source_id varchar(128) NOT NULL CHECK(btrim(source_id)<>''),
       descriptor_json jsonb NOT NULL CHECK(jsonb_typeof(descriptor_json)='object'),
       profile text NOT NULL CHECK(profile IN ('raw_fhir','published_normalized','retained_normalized')),
@@ -286,11 +286,54 @@ def network_company_sql(namespace, *, trigram_schema="public"):
     )
 
 
-def table_sql(namespace, table, *, trigram_schema="public"):
+_PRIMARY_KEY_COLUMNS = {
+    "registry_fhir_catalog_source": ("source_generation",),
+    "registry_fhir_catalog_observation": (
+        "source_generation",
+        "resource_type",
+        "resource_id",
+        "observation_kind",
+        "ordinal",
+    ),
+    "registry_fhir_catalog_network": ("metadata_generation", "network_id"),
+    "registry_fhir_catalog_relationship": ("metadata_generation", "relationship_id"),
+    "registry_fhir_catalog_binding": ("metadata_generation", "binding_id"),
+}
+
+
+def primary_key_index_sql(namespace, table):
+    """Return parallel-friendly unique index creation and PK attachment DDL for one physical table."""
+    if table not in _PRIMARY_KEY_COLUMNS:
+        raise ValueError("registry_fhir_catalog_table_invalid")
+    columns = ",".join(_PRIMARY_KEY_COLUMNS[table])
+    index_name = f"{table}_pkey"
+    return (
+        f"CREATE UNIQUE INDEX {index_name} ON {namespace}.{table} ({columns})",
+        f"ALTER TABLE {namespace}.{table} ADD PRIMARY KEY USING INDEX {index_name}",
+    )
+
+
+def _definition_without_primary_key(table):
+    """Return a physical table definition with all NOT NULL/CHECK constraints intact and no PRIMARY KEY."""
+    if table not in _PRIMARY_KEY_COLUMNS:
+        raise ValueError("registry_fhir_catalog_table_invalid")
+    definition = _TABLE_DEFINITIONS[table]
+    if table == "registry_fhir_catalog_source":
+        stripped = definition.replace(" NOT NULL PRIMARY KEY ", " NOT NULL ", 1)
+    else:
+        columns = ",".join(_PRIMARY_KEY_COLUMNS[table])
+        stripped = definition.replace(f",\n      PRIMARY KEY({columns})", "", 1)
+    if stripped == definition or "PRIMARY KEY" in stripped:
+        raise ValueError("registry_fhir_catalog_table_invalid")
+    return stripped
+
+
+def table_sql(namespace, table, *, trigram_schema="public", defer_primary_keys=False):
     """Return frozen native definitions for fresh creation and owner adoption."""
     if table not in _TABLE_DEFINITIONS:
         raise ValueError("registry_fhir_catalog_table_invalid")
-    statements = [f"CREATE TABLE {namespace}.{table} ({_TABLE_DEFINITIONS[table]})"]
+    definition = _definition_without_primary_key(table) if defer_primary_keys else _TABLE_DEFINITIONS[table]
+    statements = [f"CREATE TABLE {namespace}.{table} ({definition})"]
     indexes_by_table = {
         "registry_fhir_catalog_source": (("registry_fhir_catalog_source_id_idx", "(source_id text_pattern_ops)"),),
         "registry_fhir_catalog_observation": (

@@ -3,10 +3,14 @@
 
 import json
 import re
+from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import UUID, uuid4, uuid5
 
 from db.plan_release_storage import storage_identifier
+
+_IDENTITY_STAGE = ContextVar("fhir_catalog_identity_stage", default=None)
 
 _ALLOCATION_DOMAIN = UUID("f2e18149-9c63-54e9-997d-cef910be6311")
 ALIAS_SCOPE = "fhir-catalog/v1"
@@ -172,6 +176,51 @@ _RESOLVE_SQL = """WITH enduring AS (
 ) UPDATE {stage} s SET network_id=r.network_id,conflict=r.conflict FROM resolved r WHERE r.ordinal=s.ordinal"""
 
 
+_IDENTITY_STAGE_DDL = (
+    "CREATE TEMP TABLE {stage}("
+    "ordinal integer PRIMARY KEY,organization_id text NOT NULL,endpoint_id text NOT NULL,"
+    "source_aliases text[] NOT NULL,evidence_id text NOT NULL,legacy_uuid uuid,legacy_scope text,"
+    "allocation_key uuid NOT NULL,network_id integer,conflict boolean NOT NULL DEFAULT false) ON COMMIT DROP"
+)
+
+
+@asynccontextmanager
+async def fhir_catalog_identity_stage(connection):
+    """Create one reusable pg_temp identity stage table for the active transaction."""
+    if not connection.is_in_transaction():
+        raise ValueError("registry_fhir_catalog_identity_transaction_required")
+    if _shared_identity_stage(connection) is not None:
+        yield
+        return
+    name = "fhir_catalog_identity_" + uuid4().hex
+    stage = "pg_temp." + storage_identifier(name)
+    await connection.execute(_IDENTITY_STAGE_DDL.format(stage=stage))
+    scope_by_field = {"connection": connection, "name": name, "stage": stage}
+    token = _IDENTITY_STAGE.set(scope_by_field)
+    has_failed = False
+    try:
+        yield
+    except BaseException:
+        has_failed = True
+        raise
+    finally:
+        _IDENTITY_STAGE.reset(token)
+        scope_by_field.clear()
+        if connection.is_in_transaction():
+            if has_failed:
+                with suppress(Exception):
+                    await connection.execute(f"DROP TABLE IF EXISTS {stage}")
+            else:
+                await connection.execute(f"DROP TABLE IF EXISTS {stage}")
+
+
+def _shared_identity_stage(connection):
+    scope = _IDENTITY_STAGE.get()
+    if scope and scope["connection"] is connection:
+        return scope["name"], scope["stage"]
+    return None
+
+
 async def allocate_fhir_catalog_network_ids(
     connection, rows, *, approved_revision, control_schema, identity_kind="organization"
 ):
@@ -180,7 +229,7 @@ async def allocate_fhir_catalog_network_ids(
         raise ValueError("registry_fhir_catalog_identity_transaction_required")
     identity_rows = _prepared(rows, identity_kind=identity_kind)
     control = storage_identifier(control_schema)
-    stage = await _stage_identity_rows(connection, identity_rows)
+    stage, is_owned = await _stage_identity_rows(connection, identity_rows)
     alias_type = "fhir_plan_tier" if identity_kind == "plan_tier" else "fhir_organization"
     await connection.execute(
         _RESOLVE_SQL.format(stage=stage, control=control), approved_revision, ALIAS_SCOPE, alias_type
@@ -190,7 +239,8 @@ async def allocate_fhir_catalog_network_ids(
     resolved_identities = await connection.fetch(
         f"SELECT organization_id,network_id,conflict FROM {stage} ORDER BY ordinal"
     )
-    await connection.execute(f"DROP TABLE {stage}")
+    if is_owned:
+        await connection.execute(f"DROP TABLE {stage}")
     return {
         "created_networks": created,
         "rows": tuple(dict(resolved_identity) for resolved_identity in resolved_identities),
@@ -198,19 +248,23 @@ async def allocate_fhir_catalog_network_ids(
 
 
 async def _stage_identity_rows(connection, identity_rows):
-    name = "fhir_catalog_identity_" + uuid4().hex
-    stage = "pg_temp." + storage_identifier(name)
-    await connection.execute(f"""CREATE TEMP TABLE {stage}(
-      ordinal integer PRIMARY KEY,organization_id text NOT NULL,endpoint_id text NOT NULL,
-      source_aliases text[] NOT NULL,evidence_id text NOT NULL,legacy_uuid uuid,legacy_scope text,allocation_key uuid NOT NULL,
-      network_id integer,conflict boolean NOT NULL DEFAULT false) ON COMMIT DROP""")
+    shared = _shared_identity_stage(connection)
+    if shared is not None:
+        name, stage = shared
+        await connection.execute(f"TRUNCATE {stage}")
+        is_owned = False
+    else:
+        name = "fhir_catalog_identity_" + uuid4().hex
+        stage = "pg_temp." + storage_identifier(name)
+        await connection.execute(_IDENTITY_STAGE_DDL.format(stage=stage))
+        is_owned = True
     await connection.copy_records_to_table(
         name,
         schema_name="pg_temp",
         records=identity_rows,
         columns=_IDENTITY_COLUMNS,
     )
-    return stage
+    return stage, is_owned
 
 
 async def resolve_fhir_catalog_network_ids(
@@ -222,7 +276,7 @@ async def resolve_fhir_catalog_network_ids(
     identity_rows = _prepared(rows, identity_kind=identity_kind)
     control = storage_identifier(control_schema)
     async with connection.transaction():
-        stage = await _stage_identity_rows(connection, identity_rows)
+        stage, is_owned = await _stage_identity_rows(connection, identity_rows)
         await connection.execute(
             _RESOLVE_SQL.format(stage=stage, control=control),
             approved_revision,
@@ -232,7 +286,8 @@ async def resolve_fhir_catalog_network_ids(
         resolved_identities = await connection.fetch(
             f"SELECT organization_id,network_id,conflict FROM {stage} ORDER BY ordinal"
         )
-        await connection.execute(f"DROP TABLE {stage}")
+        if is_owned:
+            await connection.execute(f"DROP TABLE {stage}")
     return tuple(dict(resolved_identity) for resolved_identity in resolved_identities)
 
 
