@@ -116,6 +116,79 @@ NETWORK_COMPANY_TABLE = "registry_fhir_catalog_network_company"
 NETWORK_COMPANY_ROLLUP_TABLE = "registry_fhir_catalog_network_company_rollup"
 
 
+_NETWORK_COMPANY_SUMMARY_INSERT_SQL = """INSERT INTO {table}
+WITH edges AS MATERIALIZED (
+  SELECT edge.metadata_generation,edge.network_id,edge.source_id,edge.binding_id,edge.source_generation,
+    split_part(binding.document_json->>'evidence_id',':',1) AS evidence_generation,
+    edge.company_id,edge.group_id,edge.company_search,edge.plan_search,edge.relationship_id,
+    jsonb_hash_extended(edge.document_json-'relationship_id',0) AS doc_hash
+  FROM {namespace}.registry_fhir_catalog_relationship edge
+  LEFT JOIN {namespace}.registry_fhir_catalog_binding binding
+    ON (binding.metadata_generation,binding.network_id,binding.binding_id,binding.source_id)=
+       (edge.metadata_generation,edge.network_id,edge.binding_id,edge.source_id)
+  WHERE edge.source_id='registry-manual' OR binding.binding_id IS NOT NULL
+), candidates AS MATERIALIZED (
+  SELECT metadata_generation,network_id,doc_hash
+  FROM edges
+  GROUP BY metadata_generation,network_id,doc_hash
+  HAVING count(*)>1
+), dup_docs AS MATERIALIZED (
+  SELECT e.metadata_generation,e.network_id,e.source_id,e.binding_id,e.source_generation,e.evidence_generation,
+    e.company_id,e.group_id,e.company_search,e.plan_search,
+    r.document_json-'relationship_id' AS doc,min(e.relationship_id) AS relationship_id
+  FROM (SELECT * FROM edges WHERE EXISTS (SELECT 1 FROM candidates) OFFSET 0) e
+  JOIN candidates c
+    ON c.metadata_generation=e.metadata_generation AND c.network_id=e.network_id AND c.doc_hash=e.doc_hash
+  JOIN {namespace}.registry_fhir_catalog_relationship r
+    ON r.metadata_generation=e.metadata_generation AND r.relationship_id=e.relationship_id
+  GROUP BY e.metadata_generation,e.network_id,e.source_id,e.binding_id,e.source_generation,e.evidence_generation,
+    e.company_id,e.group_id,e.company_search,e.plan_search,r.document_json-'relationship_id'
+), shared_dup_docs AS (
+  SELECT metadata_generation,network_id,doc
+  FROM dup_docs
+  GROUP BY metadata_generation,network_id,doc
+  HAVING count(*)>1
+), docs AS (
+  SELECT e.metadata_generation,e.network_id,e.source_id,e.binding_id,e.source_generation,e.evidence_generation,
+    e.company_id,e.group_id,e.company_search,e.plan_search,e.relationship_id,false AS shared
+  FROM edges e
+  WHERE NOT EXISTS (SELECT 1 FROM candidates c
+    WHERE c.metadata_generation=e.metadata_generation AND c.network_id=e.network_id AND c.doc_hash=e.doc_hash)
+  UNION ALL
+  SELECT d.metadata_generation,d.network_id,d.source_id,d.binding_id,d.source_generation,d.evidence_generation,
+    d.company_id,d.group_id,d.company_search,d.plan_search,d.relationship_id,s.network_id IS NOT NULL AS shared
+  FROM dup_docs d
+  LEFT JOIN shared_dup_docs s
+    ON s.metadata_generation=d.metadata_generation AND s.network_id=d.network_id AND s.doc=d.doc
+), grouped AS (
+  SELECT metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,
+    company_id,group_id,company_search,plan_search,count(*) AS relationship_count,
+    bool_or(shared) AS shared_documents,array_agg(relationship_id) AS all_ids
+  FROM docs
+  GROUP BY metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,
+    company_id,group_id,company_search,plan_search
+)
+SELECT metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,
+  company_id,group_id,company_search,plan_search,relationship_count,shared_documents,
+  CASE WHEN cardinality(all_ids)=1 THEN all_ids
+    ELSE ARRAY(SELECT id FROM unnest(all_ids) AS id ORDER BY id COLLATE "C" LIMIT {nested_limit}) END
+FROM grouped
+ORDER BY metadata_generation,network_id"""
+
+_NETWORK_COMPANY_ROLLUP_INSERT_SQL = """INSERT INTO {rollup}
+WITH grouped AS (
+  SELECT {key},sum(relationship_count) FILTER (WHERE position=1) AS relationship_count,
+    bool_or(shared_documents) AS shared_documents,array_agg(relationship_id) AS all_ids
+  FROM {table} CROSS JOIN LATERAL unnest(first_relationship_ids) WITH ORDINALITY first(relationship_id,position)
+  GROUP BY {key}
+)
+SELECT {key},relationship_count,shared_documents,
+  CASE WHEN cardinality(all_ids)=1 THEN all_ids
+    ELSE ARRAY(SELECT id FROM unnest(all_ids) AS id ORDER BY id COLLATE "C" LIMIT {nested_limit}) END
+FROM grouped
+ORDER BY metadata_generation,network_id"""
+
+
 def _network_company_summary_table_sql(namespace):
     table = f"{namespace}.{NETWORK_COMPANY_TABLE}"
     return (
@@ -136,29 +209,8 @@ def _network_company_summary_table_sql(namespace):
         CHECK(cardinality(first_relationship_ids) BETWEEN 1 AND {NESTED_LIMIT})
     )""",
         # One row per distinct visible document inside each key; shared marks a document seen under two keys.
-        f"""INSERT INTO {table}
-    SELECT metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,
-      company_id,group_id,company_search,plan_search,count(*),bool_or(keys>1),
-      (array_agg(relationship_id ORDER BY relationship_id))[1:{NESTED_LIMIT}]
-    FROM (
-      SELECT edge.metadata_generation,edge.network_id,edge.source_id,edge.binding_id,edge.source_generation,
-        split_part(binding.document_json->>'evidence_id',':',1) AS evidence_generation,
-        edge.company_id,edge.group_id,edge.company_search,edge.plan_search,
-        min(edge.relationship_id) AS relationship_id,
-        count(*) OVER (PARTITION BY edge.metadata_generation,edge.network_id,
-          edge.document_json-'relationship_id') AS keys
-      FROM {namespace}.registry_fhir_catalog_relationship edge
-      LEFT JOIN {namespace}.registry_fhir_catalog_binding binding
-        ON (binding.metadata_generation,binding.network_id,binding.binding_id,binding.source_id)=
-           (edge.metadata_generation,edge.network_id,edge.binding_id,edge.source_id)
-      WHERE edge.source_id='registry-manual' OR binding.binding_id IS NOT NULL
-      GROUP BY edge.metadata_generation,edge.network_id,edge.source_id,edge.binding_id,edge.source_generation,
-        binding.document_json->>'evidence_id',edge.company_id,edge.group_id,edge.company_search,edge.plan_search,
-        edge.document_json-'relationship_id'
-    ) documents
-    GROUP BY metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,
-      company_id,group_id,company_search,plan_search
-    ORDER BY metadata_generation,network_id""",
+        # Hash-prefilter by jsonb_hash_extended so unique documents skip exact JSONB grouping and sorting.
+        _NETWORK_COMPANY_SUMMARY_INSERT_SQL.format(namespace=namespace, table=table, nested_limit=NESTED_LIMIT),
     )
 
 
@@ -184,12 +236,7 @@ def _network_company_rollup_table_sql(namespace):
     )""",
         # Each plan variant's ids are its smallest, so the smallest of their union are the key's first ids.
         # Network order keeps each network's rows on few pages for the per-row index scans.
-        f"""INSERT INTO {rollup}
-    SELECT {key},sum(relationship_count) FILTER (WHERE position=1),bool_or(shared_documents),
-      (array_agg(relationship_id ORDER BY relationship_id))[1:{NESTED_LIMIT}]
-    FROM {table} CROSS JOIN LATERAL unnest(first_relationship_ids) WITH ORDINALITY first(relationship_id,position)
-    GROUP BY {key}
-    ORDER BY metadata_generation,network_id""",
+        _NETWORK_COMPANY_ROLLUP_INSERT_SQL.format(table=table, rollup=rollup, key=key, nested_limit=NESTED_LIMIT),
     )
 
 
