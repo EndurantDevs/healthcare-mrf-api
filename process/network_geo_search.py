@@ -280,7 +280,7 @@ def _require_index_profile(descriptor):
 
 
 def _require_built_geo_indexes(indexes, schema_name: str) -> None:
-    """Verify all six newly built geo-search indexes exist, are valid, and carry expected taxonomy siglen."""
+    """Verify all six newly built geo-search indexes exist, are valid, and carry expected siglen profiles."""
     expected_names = {
         TABLE + "_pkey",
         TABLE + "_gn",
@@ -295,6 +295,12 @@ def _require_built_geo_indexes(indexes, schema_name: str) -> None:
         actual = by_name[name]
         _require(all(actual.get(flag) is True for flag in ("indisvalid", "indisready", "indislive")))
     table = schema_name + "." + TABLE
+    expected_gn = (
+        f"CREATE INDEX {TABLE}_gn ON {table} USING gist("
+        f"geo,canonical_network_ids gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}')) "
+        f"INCLUDE(max_network_score) WHERE {_INDEX_PREDICATE_PROFILE}"
+    )
+    _require(_is_matching_index_definition(by_name[TABLE + "_gn"]["definition"], expected_gn))
     expected_tax = (
         f"CREATE INDEX {_TAXONOMY_SCORE_INDEX} ON {table} USING gist("
         f"geo,canonical_network_ids gist__intbig_ops,"

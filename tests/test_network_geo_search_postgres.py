@@ -661,29 +661,38 @@ async def _fetch_raw_index_entries(connection, relation: str, search_path: str) 
 
 @pytest.mark.asyncio
 async def test_geo_search_taxonomy_siglen_and_compact_gn_profile_acceptance(search_db):
-    """Verify real PG19 deparser output for taxonomy siglen=56 and dual acceptance of gn siglen=120."""
+    """Verify PostgreSQL deparser output for gn siglen=120, taxonomy siglen=56, and legacy gn acceptance."""
     db, layout = search_db, search_db.second_layout
     descriptor = await search.prepare_network_geo_search(db.connection, db.search_target, layout)
     schema = db.search_target.schema_name
     relation = f'"{schema}".{search.TABLE}'
     records_by_name = {entry["name"]: entry for entry in await search._index_records(db.connection, relation)}
-    # Step 1 rollout must keep network_geo_search_gn unparameterized for older workers.
-    assert "siglen=" not in records_by_name[search.TABLE + "_gn"]["definition"]
+    gn_def = records_by_name[search.TABLE + "_gn"]["definition"]
+    assert "canonical_network_ids public.gist__intbig_ops (siglen='120')" in gn_def
     tax_def = records_by_name[search._TAXONOMY_SCORE_INDEX]["definition"]
     assert "taxonomy_array public.gist__intbig_ops (siglen='56')" in tax_def
     assert "canonical_network_ids public.gist__intbig_ops," in tax_def
 
-    await db.connection.execute(f'DROP INDEX "{schema}".{search.TABLE}_gn')
-    await db.connection.execute(
-        f"CREATE INDEX {search.TABLE}_gn ON {relation} "
-        f"USING gist (geo, canonical_network_ids public.gist__intbig_ops(siglen=120)) "
-        f"INCLUDE (max_network_score) WHERE {search._PREDICATE}"
-    )
     for search_path in ("pg_catalog", "public, pg_catalog"):
         index_entries = await _fetch_raw_index_entries(db.connection, relation, search_path)
         compact_descriptor_by_field = _rehashed_descriptor_for_indexes(descriptor, index_entries)
         search.require_geo_search_index_records(index_entries, compact_descriptor_by_field)
         search._require_built_geo_indexes(index_entries, schema)
+
+    await db.connection.execute(f'DROP INDEX "{schema}".{search.TABLE}_gn')
+    await db.connection.execute(
+        f"CREATE INDEX {search.TABLE}_gn ON {relation} "
+        f"USING gist (geo, canonical_network_ids public.gist__intbig_ops) "
+        f"INCLUDE (max_network_score) WHERE {search._PREDICATE}"
+    )
+    for search_path in ("pg_catalog", "public, pg_catalog"):
+        legacy_entries = await _fetch_raw_index_entries(db.connection, relation, search_path)
+        with pytest.raises(search.NetworkGeoSearchError):
+            search.require_geo_search_index_records(legacy_entries, descriptor)
+        legacy_descriptor_by_field = _rehashed_descriptor_for_indexes(descriptor, legacy_entries)
+        search.require_geo_search_index_records(legacy_entries, legacy_descriptor_by_field)
+        with pytest.raises(search.NetworkGeoSearchError):
+            search._require_built_geo_indexes(legacy_entries, schema)
 
     await db.connection.execute(f'DROP INDEX "{schema}".{search.TABLE}_gn')
     await db.connection.execute(
@@ -695,3 +704,5 @@ async def test_geo_search_taxonomy_siglen_and_compact_gn_profile_acceptance(sear
     rejected_descriptor_by_field = _rehashed_descriptor_for_indexes(descriptor, rejected_indexes)
     with pytest.raises(search.NetworkGeoSearchError):
         search.require_geo_search_index_records(rejected_indexes, rejected_descriptor_by_field)
+    with pytest.raises(search.NetworkGeoSearchError):
+        search._require_built_geo_indexes(rejected_indexes, schema)
