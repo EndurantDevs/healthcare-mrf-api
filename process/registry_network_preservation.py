@@ -248,8 +248,8 @@ def _provider_only_stage_arms(source_stage) -> tuple[list[str], list[bytes] | No
     arms: list[str] = []
     matches = source_stage.office_matches
     if matches is not None:
-        for mapping in matches.mappings:
-            arms.append(f"SELECT network_id, provider_system, provider_id FROM {mapping.relation('provider_only')}")
+        for po_relation in dict.fromkeys(mapping.relation("provider_only") for mapping in matches.mappings):
+            arms.append(f"SELECT network_id, provider_system, provider_id FROM {po_relation}")
     native_stages = getattr(source_stage, "native_provider_stages", ())
     if not native_stages:
         return arms, None

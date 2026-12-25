@@ -392,13 +392,19 @@ async def _drain_chunk_task(next_chunk_task) -> None:
         return
 
 
-async def finish_factored_hyperedge_mapper(connection, mapping, mapper, interner) -> dict:
+async def finish_factored_hyperedge_mapper(
+    connection, mapping, mapper, interner, *, factored_target: tuple[str, str] | None = None
+) -> dict:
     """Finalize one populated TypedHyperedgeMapper in deterministic order and COPY into staged memberships."""
     is_prepared = getattr(mapper, "is_factored_locally_prepared", None)
     finalize_fn = mapper.intern_prepared_factored if callable(is_prepared) and is_prepared() else mapper.finish_factored
     office_count = await drain_operation(asyncio.to_thread(finalize_fn, interner), preserve_cancellation=True)
     copied_total = 0
-    target_schema = getattr(mapping, "membership_schema", "pg_temp")
+    target_schema, target_table = (
+        factored_target
+        if factored_target is not None
+        else (getattr(mapping, "membership_schema", "pg_temp"), mapping.table_names["memberships"])
+    )
     if office_count > 0:
         next_chunk_task = asyncio.create_task(
             asyncio.to_thread(mapper.take_factored_office_copy_chunk, _FACTORED_COPY_CHUNK_BYTES)
@@ -414,7 +420,7 @@ async def finish_factored_hyperedge_mapper(connection, mapping, mapper, interner
                 )
                 status = await drain_operation(
                     connection.copy_to_table(
-                        mapping.table_names["memberships"],
+                        target_table,
                         schema_name=target_schema,
                         columns=_FACTORED_OFFICE_COLUMNS,
                         source=copy_bytes_chunks(chunk),
@@ -432,15 +438,26 @@ async def finish_factored_hyperedge_mapper(connection, mapping, mapper, interner
 
 
 async def map_hyperedge_rows_factored_native(
-    connection, stage, mapping, bindings, arguments, mapper_cls, load_inputs_fn, interner
+    connection,
+    mapping,
+    bindings,
+    arguments,
+    mapper_cls,
+    load_inputs_fn,
+    interner,
+    *,
+    factored_target: tuple[str, str] | None = None,
 ):
     """Map `v6`/`v7` role hyperedges into factored per-office network sets via Rust."""
+    stage = mapping.source_stage
     mapper = mapper_cls(arguments[-1])
     await load_inputs_fn(connection, mapping, bindings, arguments, mapper)
     if mapper.approved_count() == 0 or (mapper.office_binding_count() == 0 and not mapper.has_duplicate_approved()):
         return await unmatched_hyperedge_totals(connection, stage, mapper)
     await stream_hyperedge_factored_inputs(connection, stage, mapper)
-    return await finish_factored_hyperedge_mapper(connection, mapping, mapper, interner)
+    return await finish_factored_hyperedge_mapper(
+        connection, mapping, mapper, interner, factored_target=factored_target
+    )
 
 
 _PAIR_COUNTERS = (

@@ -6,7 +6,7 @@ import importlib
 import re
 import time
 from collections import Counter
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass
 from datetime import date
 from uuid import UUID, uuid4
@@ -84,6 +84,8 @@ class TypedGraphMapping:
     metadata: dict
     provider_only_rows: int | None = None
     membership_schema: str = "pg_temp"
+    is_carried_from_predecessor: bool = False
+    is_factored_source_group_merged: bool = False
 
     def relation(self, kind):
         """Resolve a declared mapping relation in the current temporary or staged scratch workspace."""
@@ -436,7 +438,14 @@ async def _match_offices(connection, mapping, address_source, matches, *, drop_b
 
 
 async def _mapping_workspace(
-    connection, stage, table_names, *, membership_table=None, shared_office=None, membership_schema="pg_temp"
+    connection,
+    stage,
+    table_names,
+    *,
+    membership_table=None,
+    shared_office=None,
+    membership_schema="pg_temp",
+    allow_prepopulated_memberships: bool = False,
 ):
     from process.network_fhir_typed_office_lookup import office_lookup_names
 
@@ -453,6 +462,8 @@ async def _mapping_workspace(
     mapping = TypedGraphMapping(stage, names_by_kind, {}, membership_schema=membership_schema)
     for kind, name in names_by_kind.items():
         _identifier(name)
+        if kind == "memberships" and membership_table is not None and allow_prepopulated_memberships:
+            continue
         require(
             await connection.fetchval("SELECT NOT EXISTS(SELECT FROM " + mapping.relation(kind) + ")"),
             "restart_from_zero",
@@ -748,7 +759,36 @@ async def _map_pair_rows_native(connection, stage, mapping, bindings, arguments,
 _FACTORED_OFFICE_COLUMNS = ("provider_system", "provider_id", "location_id", "network_set_id", "membership_rows")
 
 
-async def _map_pair_rows_factored_native(connection, stage, mapping, bindings, arguments, mapper_cls, interner):
+async def _copy_factored_pair_chunks(
+    connection, pair_mapper, target_schema: str, target_table: str, office_count: int
+) -> None:
+    copied_total = 0
+    while (chunk := pair_mapper.take_factored_office_copy_chunk(32 * 1024 * 1024)) is not None:
+        status = await drain_operation(
+            connection.copy_to_table(
+                target_table,
+                schema_name=target_schema,
+                columns=_FACTORED_OFFICE_COLUMNS,
+                source=copy_bytes_chunks(chunk),
+                format="binary",
+            ),
+            preserve_cancellation=True,
+        )
+        copied_total += int(status.removeprefix("COPY "))
+    require(copied_total == office_count, "mapping_counts")
+
+
+async def _map_pair_rows_factored_native(
+    connection,
+    stage,
+    mapping,
+    bindings,
+    arguments,
+    mapper_cls,
+    interner,
+    *,
+    factored_target: tuple[str, str] | None = None,
+):
     """Stream legacy v5 source_pairs in Tid Range chunks directly into factored office sets."""
     pair_mapper = mapper_cls(arguments[-1])
     await _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pair_mapper)
@@ -786,24 +826,25 @@ async def _map_pair_rows_factored_native(connection, stage, mapping, bindings, a
     office_count = await drain_operation(
         asyncio.to_thread(pair_mapper.finish_factored, interner), preserve_cancellation=True
     )
-    copied_total = 0
-    while (chunk := pair_mapper.take_factored_office_copy_chunk(32 * 1024 * 1024)) is not None:
-        status = await drain_operation(
-            connection.copy_to_table(
-                mapping.table_names["memberships"],
-                schema_name=mapping.membership_schema,
-                columns=_FACTORED_OFFICE_COLUMNS,
-                source=copy_bytes_chunks(chunk),
-                format="binary",
-            ),
-            preserve_cancellation=True,
-        )
-        copied_total += int(status.removeprefix("COPY "))
-    require(copied_total == office_count, "mapping_counts")
+    target_schema, target_table = (
+        factored_target
+        if factored_target is not None
+        else (mapping.membership_schema, mapping.table_names["memberships"])
+    )
+    await _copy_factored_pair_chunks(connection, pair_mapper, target_schema, target_table, office_count)
     return dict(pair_mapper.totals())
 
 
-async def _map_hyperedge_graph_rows(connection, stage, mapping, bindings, arguments, *, factored_interner=None):
+async def _map_hyperedge_graph_rows(
+    connection,
+    stage,
+    mapping,
+    bindings,
+    arguments,
+    *,
+    factored_interner=None,
+    factored_target: tuple[str, str] | None = None,
+):
     from process.network_fhir_typed_hyperedge_mapping import (
         map_hyperedge_rows_factored_native,
         map_hyperedge_rows_native,
@@ -819,7 +860,14 @@ async def _map_hyperedge_graph_rows(connection, stage, mapping, bindings, argume
             and isinstance(connection, asyncpg.Connection)
         ):
             return await map_hyperedge_rows_factored_native(
-                connection, stage, mapping, bindings, arguments, mapper_cls, _load_pair_mapper_inputs, factored_interner
+                connection,
+                mapping,
+                bindings,
+                arguments,
+                mapper_cls,
+                _load_pair_mapper_inputs,
+                factored_interner,
+                factored_target=factored_target,
             )
         if mapper_cls is not None and isinstance(connection, asyncpg.Connection):
             return await map_hyperedge_rows_native(
@@ -834,11 +882,26 @@ async def _map_hyperedge_graph_rows(connection, stage, mapping, bindings, argume
         return totals
 
 
-async def _map_pair_rows(connection, stage, mapping, bindings, arguments, *, factored_interner=None):
+async def _map_pair_rows(
+    connection,
+    stage,
+    mapping,
+    bindings,
+    arguments,
+    *,
+    factored_interner=None,
+    factored_target: tuple[str, str] | None = None,
+):
     stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
     if "roles" in stage_names:
         return await _map_hyperedge_graph_rows(
-            connection, stage, mapping, bindings, arguments, factored_interner=factored_interner
+            connection,
+            stage,
+            mapping,
+            bindings,
+            arguments,
+            factored_interner=factored_interner,
+            factored_target=factored_target,
         )
     async with connection.transaction():
         mapper_cls = _native_mapping_class("TypedPairMapper")
@@ -849,7 +912,14 @@ async def _map_pair_rows(connection, stage, mapping, bindings, arguments, *, fac
             and isinstance(connection, asyncpg.Connection)
         ):
             return await _map_pair_rows_factored_native(
-                connection, stage, mapping, bindings, arguments, mapper_cls, factored_interner
+                connection,
+                stage,
+                mapping,
+                bindings,
+                arguments,
+                mapper_cls,
+                factored_interner,
+                factored_target=factored_target,
             )
         if mapper_cls is not None and isinstance(connection, asyncpg.Connection):
             return await _map_pair_rows_native(connection, stage, mapping, bindings, arguments, mapper_cls)
@@ -1137,6 +1207,7 @@ async def _prepare_mapping_workspace(
         membership_table=membership_table,
         shared_office=shared_office,
         membership_schema=membership_schema,
+        allow_prepopulated_memberships=membership_table is not None,
     )
     if approval.catalog_bindings is not None and table_names is None:
         bindings, arguments = await _prepare_mapping_bindings(
@@ -1161,6 +1232,8 @@ async def _prepare_mapping_offices(
     shared_office=None,
     membership_schema="pg_temp",
 ):
+    if membership_table is not None:
+        await _require_empty_membership_table(connection, membership_schema, membership_table)
     prepared, approved = await _prepare_mapping_workspace(
         connection,
         stage,
@@ -1236,7 +1309,15 @@ async def _finalize_mapping_record(
 
 
 async def _finish_mapping(
-    connection, prepared, address_source, matches, control_schema, *, factored_interner=None, reused_counts=None
+    connection,
+    prepared,
+    address_source,
+    matches,
+    control_schema,
+    *,
+    factored_interner=None,
+    reused_counts=None,
+    factored_target: tuple[str, str] | None = None,
 ):
     mapping, approval, generation, arguments, bindings = prepared
     stage = mapping.source_stage
@@ -1248,7 +1329,15 @@ async def _finish_mapping(
         ):
             # Pair and provider mapping read no addresses; a large graph must not hold their locks.
             await commit_phase(connection)
-    totals = await _map_pair_rows(connection, stage, mapping, bindings, arguments, factored_interner=factored_interner)
+    totals = await _map_pair_rows(
+        connection,
+        stage,
+        mapping,
+        bindings,
+        arguments,
+        factored_interner=factored_interner,
+        factored_target=factored_target,
+    )
     matched_count, missing_count = reused_counts if reused_counts is not None else (None, None)
     return await _finalize_mapping_record(
         connection,
@@ -1259,6 +1348,85 @@ async def _finish_mapping(
         matched_office_count=matched_count,
         missing_office_count=missing_count,
     )
+
+
+def _stage_origin_source_id(stage) -> str | None:
+    document = getattr(stage, "document", None)
+    origin = document.get("origin") if isinstance(document, dict) else None
+    source_id = origin.get("source_id") if isinstance(origin, dict) else None
+    return source_id if isinstance(source_id, str) and source_id else None
+
+
+class _FactoredSourceGroupMerger:
+    """Merge multi-recipe same-source_id factored rows per group before appending to stage storage."""
+
+    def __init__(self, prepared_mappings, *, is_enabled: bool):
+        self._sid_by_index: dict[int, str] = {}
+        self._indices_by_sid: dict[str, tuple[int, ...]] = {}
+        self._last_index_by_sid: dict[str, int] = {}
+        self._temp_tables_by_sid: dict[str, str] = {}
+        if not is_enabled:
+            return
+        grouped_indices_by_sid: dict[str, list[int]] = {}
+        for idx, selected in enumerate(prepared_mappings):
+            source_id = _stage_origin_source_id(selected[0].source_stage)
+            if source_id is None:
+                return
+            grouped_indices_by_sid.setdefault(source_id, []).append(idx)
+        for source_id, member_indices in grouped_indices_by_sid.items():
+            if len(member_indices) > 1:
+                self._indices_by_sid[source_id] = tuple(member_indices)
+                self._last_index_by_sid[source_id] = member_indices[-1]
+                for member_idx in member_indices:
+                    self._sid_by_index[member_idx] = source_id
+
+    async def target_for(self, connection, index: int) -> tuple[str, str] | None:
+        """Return a pg_temp merge buffer target for multi-recipe source_ids, else None for direct writes."""
+        source_id = self._sid_by_index.get(index)
+        if source_id is None:
+            return None
+        table_name = self._temp_tables_by_sid.get(source_id)
+        if table_name is None:
+            table_name = "factored_src_grp_" + uuid4().hex
+            await connection.execute(
+                f"CREATE TEMP TABLE {_identifier(table_name)} ("
+                "provider_system TEXT NOT NULL, provider_id TEXT NOT NULL, location_id UUID NOT NULL, "
+                "network_set_id INTEGER NOT NULL, membership_rows BIGINT NOT NULL)"
+            )
+            self._temp_tables_by_sid[source_id] = table_name
+        return ("pg_temp", table_name)
+
+    async def flush_if_last(self, connection, index: int, prepared_mappings) -> None:
+        """Aggregate and append a multi-recipe source_id buffer once its final member finishes."""
+        source_id = self._sid_by_index.get(index)
+        if source_id is None or self._last_index_by_sid.get(source_id) != index:
+            return
+        table_name = self._temp_tables_by_sid.pop(source_id, None)
+        if table_name is not None:
+            target_rel = prepared_mappings[index][0].relation("memberships")
+            temp_rel = "pg_temp." + _identifier(table_name)
+            async with optional_build_settings_scope(connection, extra_settings=(("hash_mem_multiplier", "4.0"),)):
+                await connection.execute(
+                    f"INSERT INTO {target_rel}(provider_system,provider_id,location_id,network_set_id,membership_rows) "
+                    "SELECT provider_system,provider_id,location_id,network_set_id,sum(membership_rows)::bigint "
+                    f"FROM {temp_rel} GROUP BY provider_system,provider_id,location_id,network_set_id"
+                )
+            await connection.execute(f"DROP TABLE IF EXISTS {temp_rel}")
+        for member_idx in self._indices_by_sid[source_id]:
+            prepared_mappings[member_idx][0].is_factored_source_group_merged = True
+
+    async def cleanup(self, connection) -> None:
+        """Drop any remaining group merge temp tables safely on unwind."""
+        if getattr(connection, "is_closed", lambda: False)():
+            self._temp_tables_by_sid.clear()
+            return
+        for table_name in list(self._temp_tables_by_sid.values()):
+            with suppress(asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+                await drain_operation(
+                    connection.execute("DROP TABLE IF EXISTS pg_temp." + _identifier(table_name)),
+                    preserve_cancellation=True,
+                )
+        self._temp_tables_by_sid.clear()
 
 
 _FROZEN_FACT_READERS = 4
@@ -1317,7 +1485,9 @@ async def _admit_pipelined_graph(
     return task, mapper, selected, matched_office_count, missing_office_count
 
 
-async def _drain_pipelined_graph(connection, entry, factored_interner):
+async def _drain_pipelined_graph(
+    connection, entry, factored_interner, *, factored_target: tuple[str, str] | None = None
+):
     """Await one prefetched graph mapper in recipe order and finalize its factored memberships."""
     from process.network_fhir_typed_hyperedge_mapping import (
         finish_factored_hyperedge_mapper,
@@ -1336,10 +1506,20 @@ async def _drain_pipelined_graph(connection, entry, factored_interner):
         is_streamed = await drain_operation(_await_stream(), preserve_cancellation=True)
         if not is_streamed:
             await stream_hyperedge_factored_inputs(connection, stage, mapper)
-        return await finish_factored_hyperedge_mapper(connection, mapping, mapper, factored_interner)
+        return await finish_factored_hyperedge_mapper(
+            connection, mapping, mapper, factored_interner, factored_target=factored_target
+        )
     if mapper is not None:
         return await unmatched_hyperedge_totals(connection, stage, mapper)
-    return await _map_pair_rows(connection, stage, mapping, bindings, arguments, factored_interner=factored_interner)
+    return await _map_pair_rows(
+        connection,
+        stage,
+        mapping,
+        bindings,
+        arguments,
+        factored_interner=factored_interner,
+        factored_target=factored_target,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1349,6 +1529,7 @@ class _PipelinedBatchOptions:
     pool_factory: object
     mapper_cls: object
     reused_counts_by_index: dict[int, tuple[int, int]]
+    group_merger: _FactoredSourceGroupMerger
 
 
 async def _finish_mapping_batch_pipelined(
@@ -1376,7 +1557,11 @@ async def _finish_mapping_batch_pipelined(
                     )
                     next_submit += 1
                 entry = in_flight_by_index.pop(drain_idx)
-                totals = await _drain_pipelined_graph(connection, entry, options.factored_interner)
+                factored_target = await options.group_merger.target_for(connection, drain_idx)
+                totals = await _drain_pipelined_graph(
+                    connection, entry, options.factored_interner, factored_target=factored_target
+                )
+                await options.group_merger.flush_if_last(connection, drain_idx, prepared_mappings)
                 mapped = await _finalize_mapping_record(
                     connection,
                     entry[2],
@@ -1401,6 +1586,7 @@ class _SequentialBatchOptions:
     factored_interner: object
     is_batch_verified: bool
     reused_by_index: dict[int, tuple[int, int]]
+    group_merger: _FactoredSourceGroupMerger
 
 
 async def _finish_mapping_batch_sequential(
@@ -1415,6 +1601,7 @@ async def _finish_mapping_batch_sequential(
     mappings = []
     for idx, selected in enumerate(prepared_mappings):
         reused_counts = options.reused_by_index.get(idx)
+        factored_target = await options.group_merger.target_for(connection, idx)
         mapped = await _finish_mapping(
             connection,
             selected,
@@ -1423,7 +1610,9 @@ async def _finish_mapping_batch_sequential(
             control_schema,
             factored_interner=options.factored_interner,
             reused_counts=reused_counts,
+            factored_target=factored_target,
         )
+        await options.group_merger.flush_if_last(connection, idx, prepared_mappings)
         if options.has_membership_stage and reused_counts is None:
             # Truncate in the allocating savepoint to release the relation's storage now.
             await connection.execute("TRUNCATE " + mapped.relation("offices"))
@@ -1437,6 +1626,20 @@ async def _finish_mapping_batch_sequential(
             # A pinned build releases the address tables between graphs; the next graph re-resolves them.
             await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
     return mappings
+
+
+def _can_pipeline_factored_batch(
+    connection, prepared_mappings, *, factored_interner, is_batch_verified: bool, pool_factory, mapper_cls
+) -> bool:
+    return (
+        factored_interner is not None
+        and is_batch_verified
+        and isinstance(connection, asyncpg.Connection)
+        and pool_factory is not None
+        and mapper_cls is not None
+        and hasattr(mapper_cls, "finish_factored")
+        and len(prepared_mappings) > 1
+    )
 
 
 async def _finish_mapping_batch(
@@ -1454,43 +1657,44 @@ async def _finish_mapping_batch(
     from process.network_phase_transactions import current_worker_pool_factory
 
     reused_by_index = reused_counts_by_index or {}
-    has_all_reused = len(reused_by_index) == len(prepared_mappings)
-    is_batch_verified = isinstance(matches, VerifiedOfficeMatches) or has_all_reused
+    is_batch_verified = isinstance(matches, VerifiedOfficeMatches) or len(reused_by_index) == len(prepared_mappings)
     if is_batch_verified and phase_address_descriptor(connection, address_source) is not None:
         # Batch verification already finished reading the address heap; release its locks before per-graph work.
         await commit_phase(connection)
+    is_merge_enabled = (
+        factored_interner is not None and has_membership_stage and isinstance(connection, asyncpg.Connection)
+    )
+    group_merger = _FactoredSourceGroupMerger(prepared_mappings, is_enabled=is_merge_enabled)
     pool_factory = current_worker_pool_factory()
     mapper_cls = _native_mapping_class("TypedHyperedgeMapper") if factored_interner is not None else None
-    if (
-        factored_interner is not None
-        and is_batch_verified
-        and isinstance(connection, asyncpg.Connection)
-        and pool_factory is not None
-        and mapper_cls is not None
-        and hasattr(mapper_cls, "finish_factored")
-        and len(prepared_mappings) > 1
-    ):
-        options = _PipelinedBatchOptions(
-            has_membership_stage=has_membership_stage,
-            factored_interner=factored_interner,
-            pool_factory=pool_factory,
-            mapper_cls=mapper_cls,
-            reused_counts_by_index=reused_by_index,
-        )
-        return await _finish_mapping_batch_pipelined(connection, prepared_mappings, address_source, matches, options)
-    return await _finish_mapping_batch_sequential(
-        connection,
-        prepared_mappings,
-        address_source,
-        matches,
-        control_schema,
-        _SequentialBatchOptions(
-            has_membership_stage=has_membership_stage,
+    try:
+        if _can_pipeline_factored_batch(
+            connection,
+            prepared_mappings,
             factored_interner=factored_interner,
             is_batch_verified=is_batch_verified,
-            reused_by_index=reused_by_index,
-        ),
-    )
+            pool_factory=pool_factory,
+            mapper_cls=mapper_cls,
+        ):
+            options = _PipelinedBatchOptions(
+                has_membership_stage,
+                factored_interner,
+                pool_factory,
+                mapper_cls,
+                reused_by_index,
+                group_merger,
+            )
+            return await _finish_mapping_batch_pipelined(
+                connection, prepared_mappings, address_source, matches, options
+            )
+        seq_options = _SequentialBatchOptions(
+            has_membership_stage, factored_interner, is_batch_verified, reused_by_index, group_merger
+        )
+        return await _finish_mapping_batch_sequential(
+            connection, prepared_mappings, address_source, matches, control_schema, seq_options
+        )
+    finally:
+        await group_merger.cleanup(connection)
 
 
 def _split_membership_target(membership_table) -> tuple[str, object]:
@@ -1808,6 +2012,17 @@ async def _prepare_mapping_batch_inputs(
     )
 
 
+async def _require_empty_membership_table(connection, membership_schema: str, membership_name: str) -> None:
+    _identifier(membership_schema)
+    _identifier(membership_name)
+    mem_rel = (
+        "pg_temp." + _identifier(membership_name)
+        if membership_schema == "pg_temp"
+        else _identifier(membership_schema) + "." + _identifier(membership_name)
+    )
+    require(await connection.fetchval("SELECT NOT EXISTS(SELECT FROM " + mem_rel + ")"), "restart_from_zero")
+
+
 async def map_typed_graph_batch(
     connection,
     inputs,
@@ -1827,6 +2042,9 @@ async def map_typed_graph_batch(
     require(bool(inputs), "mapping_inputs")
     has_membership_stage = membership_table is not None
     async with phase_savepoint(connection):
+        if has_membership_stage and not (factored_interner is not None and factored_interner.set_count() > 0):
+            mem_schema, mem_name = _split_membership_target(membership_table)
+            await _require_empty_membership_table(connection, mem_schema, mem_name)
         prep_started = time.monotonic()
         reused_counts_by_index: dict[int, tuple[int, int]] = {}
         prepared_mappings = await _prepare_mapping_batch_inputs(

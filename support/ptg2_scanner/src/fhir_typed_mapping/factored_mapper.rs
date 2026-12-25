@@ -5,25 +5,27 @@
 //! Stage 4 network-set factorization per matched `(provider_id, location_id)` office
 //! while computing exact raw/mapped pair and reference counters in `O(1)` per role.
 
-use super::array_codec::require_bool_field;
+use super::array_codec::{decode_pg_i32_array, require_bool_field, write_i32_array_field};
 use super::hyperedge_mapper::TypedHyperedgeMapper;
 use super::pair_mapper::{OfficeKeySet, TypedPairMapper};
 use super::pair_producer::feed_copy_rows;
 use super::{
     require_i32_field, require_i64_field, require_non_null_field, require_uuid_field, write_field,
-    FastHashMap,
+    CopyStreamState, FastHashMap,
 };
 use crate::network_membership_codec::COPY_HEADER;
 
-const PG_INT4_OID: i32 = 23;
-
 pub(crate) fn encode_pg_i32_array(out: &mut Vec<u8>, ids: &[i32]) {
-    let array_len = (20 + 8 * ids.len()) as i32;
+    let count = i32::try_from(ids.len()).expect("int4[] length overflow");
+    let array_len = 20usize
+        .checked_add(ids.len().checked_mul(8).expect("int4[] byte size overflow"))
+        .and_then(|n| i32::try_from(n).ok())
+        .expect("int4[] field size overflow");
     out.extend_from_slice(&array_len.to_be_bytes());
     out.extend_from_slice(&1i32.to_be_bytes());
     out.extend_from_slice(&0i32.to_be_bytes());
-    out.extend_from_slice(&PG_INT4_OID.to_be_bytes());
-    out.extend_from_slice(&(ids.len() as i32).to_be_bytes());
+    out.extend_from_slice(&23i32.to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes());
     out.extend_from_slice(&1i32.to_be_bytes());
     for &id in ids {
         out.extend_from_slice(&4i32.to_be_bytes());
@@ -195,11 +197,36 @@ impl FactoredHyperedgeState {
 }
 
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "ptg2_address_canon"))]
-#[derive(Default)]
 pub struct FactoredNetworkSetInterner {
-    sets: Vec<Box<[i32]>>,
+    sets: Vec<(i32, Box<[i32]>)>,
     by_set: FastHashMap<Box<[i32]>, i32>,
+    next_id: i32,
+    seeding_started: bool,
+    seeding_closed: bool,
+    seed_stream: CopyStreamState,
+    seed_scratch: Vec<i32>,
+    seeded_total_rows: i64,
+    seeded_count: usize,
+    seed_failed: bool,
     copy_cursor: usize,
+}
+
+impl Default for FactoredNetworkSetInterner {
+    fn default() -> Self {
+        Self {
+            sets: Vec::new(),
+            by_set: FastHashMap::default(),
+            next_id: 1,
+            seeding_started: false,
+            seeding_closed: false,
+            seed_stream: CopyStreamState::default(),
+            seed_scratch: Vec::new(),
+            seeded_total_rows: 0,
+            seeded_count: 0,
+            seed_failed: false,
+            copy_cursor: 0,
+        }
+    }
 }
 
 impl FactoredNetworkSetInterner {
@@ -211,7 +238,130 @@ impl FactoredNetworkSetInterner {
         self.sets.len()
     }
 
+    pub fn feed_seeded_sets_copy_bytes_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.seeding_closed || self.copy_cursor > 0 {
+            return Err("network set interner seeding is closed");
+        }
+        if self.seed_failed {
+            return Err("network set interner seeding previously failed");
+        }
+        self.seeding_started = true;
+        let sets = &mut self.sets;
+        let by_set = &mut self.by_set;
+        let next_id = &mut self.next_id;
+        let scratch = &mut self.seed_scratch;
+        let seeded_total_rows = &mut self.seeded_total_rows;
+        let seeded_count = &mut self.seeded_count;
+        let result = feed_copy_rows(
+            &mut self.seed_stream,
+            chunk,
+            4,
+            "expected 4 columns in seeded network_set_dict COPY stream",
+            |buf, pos| {
+                let Some(set_id) = require_i32_field(buf, pos)? else {
+                    return Ok(false);
+                };
+                let Some(set_rows) = require_i64_field(buf, pos)? else {
+                    return Ok(false);
+                };
+                let Some(has_nonpositive) = require_bool_field(buf, pos)? else {
+                    return Ok(false);
+                };
+                let Some(arr_bytes) = require_non_null_field(buf, pos)? else {
+                    return Ok(false);
+                };
+                if set_id < *next_id {
+                    return Err(
+                        "seeded network_set_id must be strictly increasing positive integers",
+                    );
+                }
+                if has_nonpositive || set_rows <= 0 {
+                    return Err("seeded network_set_dict has non-positive membership rows");
+                }
+                scratch.clear();
+                decode_pg_i32_array(arr_bytes, scratch)?;
+                if scratch.is_empty() {
+                    return Err("seeded network_ids set must not be empty");
+                }
+                let mut prev = 0i32;
+                for &id in scratch.iter() {
+                    if id <= prev {
+                        return Err(
+                            "seeded network_ids must be strictly increasing positive integers",
+                        );
+                    }
+                    prev = id;
+                }
+                if set_rows % (scratch.len() as i64) != 0 {
+                    return Err(
+                        "seeded network_set membership_rows not divisible by set cardinality",
+                    );
+                }
+                if by_set.contains_key(scratch.as_slice()) {
+                    return Err("duplicate network_ids in seeded network_set_dict");
+                }
+                let owned: Box<[i32]> = scratch.as_slice().into();
+                *seeded_total_rows = seeded_total_rows
+                    .checked_add(set_rows)
+                    .ok_or("seeded network_set membership_rows overflow")?;
+                *next_id = set_id
+                    .checked_add(1)
+                    .ok_or("seeded network_set_id capacity exceeded")?;
+                sets.push((set_id, owned.clone()));
+                by_set.insert(owned, set_id);
+                *seeded_count += 1;
+                Ok(true)
+            },
+        );
+        if result.is_err() {
+            self.seed_failed = true;
+        }
+        result
+    }
+
+    pub fn finish_seeded_sets_inner(
+        &mut self,
+        max_set_id: i32,
+    ) -> Result<(i64, usize, i32), &'static str> {
+        if self.seeding_closed || self.copy_cursor > 0 {
+            return Err("network set interner seeding is closed");
+        }
+        if self.seed_failed {
+            return Err("network set interner seeding previously failed");
+        }
+        if max_set_id <= 0 {
+            self.seed_failed = true;
+            return Err("max_set_id must be positive");
+        }
+        if let Err(err) = self.seed_stream.require_complete() {
+            self.seed_failed = true;
+            return Err(err);
+        }
+        self.seed_stream.reset();
+        self.seed_scratch.clear();
+        self.seed_scratch.shrink_to_fit();
+        let max_seeded = if self.seeded_count > 0 {
+            self.next_id - 1
+        } else {
+            0
+        };
+        if max_seeded > max_set_id {
+            self.seed_failed = true;
+            return Err("seeded network_set_id exceeds density cap");
+        }
+        self.seeding_closed = true;
+        Ok((self.seeded_total_rows, self.seeded_count, max_seeded))
+    }
+
     pub fn intern_sorted_unique(&mut self, ids: &[i32]) -> Result<i32, &'static str> {
+        if self.seed_failed {
+            return Err("network set interner seeding previously failed");
+        }
+        if self.seeding_started && !self.seeding_closed {
+            self.seed_failed = true;
+            return Err("seeded network_set_dict stream not finalized");
+        }
+        self.seeding_closed = true;
         if ids.is_empty() {
             return Err("network_ids set must not be empty");
         }
@@ -225,10 +375,12 @@ impl FactoredNetworkSetInterner {
         if let Some(&existing) = self.by_set.get(ids) {
             return Ok(existing);
         }
-        let next_id =
-            i32::try_from(self.sets.len() + 1).map_err(|_| "network_set_id capacity exceeded")?;
+        let next_id = self.next_id;
+        self.next_id = next_id
+            .checked_add(1)
+            .ok_or("network_set_id capacity exceeded")?;
         let owned: Box<[i32]> = ids.to_vec().into_boxed_slice();
-        self.sets.push(owned.clone());
+        self.sets.push((next_id, owned.clone()));
         self.by_set.insert(owned, next_id);
         Ok(next_id)
     }
@@ -243,6 +395,14 @@ impl FactoredNetworkSetInterner {
         &mut self,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, &'static str> {
+        if self.seed_failed {
+            return Err("network set interner seeding previously failed");
+        }
+        if self.seeding_started && !self.seeding_closed {
+            self.seed_failed = true;
+            return Err("seeded network_set_dict stream not finalized");
+        }
+        self.seeding_closed = true;
         if self.copy_cursor >= self.sets.len() {
             return Ok(None);
         }
@@ -251,16 +411,15 @@ impl FactoredNetworkSetInterner {
         out.extend_from_slice(COPY_HEADER);
         let mut emitted = 0usize;
         while self.copy_cursor < self.sets.len() {
-            let ids = &self.sets[self.copy_cursor];
+            let (set_id, ref ids) = self.sets[self.copy_cursor];
             let row_bytes = 2 + 8 + 4 + 20 + 8 * ids.len();
             if emitted > 0 && out.len() + row_bytes + 2 > budget {
                 break;
             }
-            let set_id = (self.copy_cursor + 1) as i32;
             out.extend_from_slice(&2i16.to_be_bytes());
             out.extend_from_slice(&4i32.to_be_bytes());
             out.extend_from_slice(&set_id.to_be_bytes());
-            encode_pg_i32_array(&mut out, ids);
+            write_i32_array_field(&mut out, ids)?;
             self.copy_cursor += 1;
             emitted += 1;
         }
@@ -283,6 +442,21 @@ impl FactoredNetworkSetInterner {
 
     fn intern(&mut self, ids: Vec<i32>) -> pyo3::PyResult<i32> {
         self.intern_unsorted(ids)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn feed_seeded_sets_copy_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        super::feed_py_chunk(py, chunk, |bytes| {
+            self.feed_seeded_sets_copy_bytes_inner(bytes)
+        })
+    }
+
+    fn finish_seeded_sets(&mut self, max_set_id: i32) -> pyo3::PyResult<(i64, usize, i32)> {
+        self.finish_seeded_sets_inner(max_set_id)
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
@@ -1145,5 +1319,124 @@ mod tests {
                 (b"1999999984".to_vec(), all_50, 30_000),
             ]
         );
+    }
+
+    fn encode_seeded_sets(rows: &[(i32, i64, bool, Option<&[i32]>)]) -> Vec<u8> {
+        let mut out = COPY_HEADER.to_vec();
+        for &(set_id, set_rows, has_nonpositive, ids) in rows {
+            out.extend_from_slice(&4i16.to_be_bytes());
+            write_field(&mut out, &set_id.to_be_bytes());
+            write_field(&mut out, &set_rows.to_be_bytes());
+            write_field(&mut out, &[u8::from(has_nonpositive)]);
+            match ids {
+                Some(vals) => encode_pg_i32_array(&mut out, vals),
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        out.extend_from_slice(&(-1i16).to_be_bytes());
+        out
+    }
+
+    fn encode_seeded_with_null_elem() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(COPY_HEADER);
+        out.extend_from_slice(&4i16.to_be_bytes());
+        write_field(&mut out, &1i32.to_be_bytes());
+        write_field(&mut out, &2i64.to_be_bytes());
+        write_field(&mut out, &[0u8]);
+        // int4[] = ARRAY[10, NULL]: ndim=1, has_null=1, oid=23, dim=2, lbound=1, [4, 10], [-1]
+        let mut arr = Vec::new();
+        arr.extend_from_slice(&1i32.to_be_bytes());
+        arr.extend_from_slice(&1i32.to_be_bytes());
+        arr.extend_from_slice(&23i32.to_be_bytes());
+        arr.extend_from_slice(&2i32.to_be_bytes());
+        arr.extend_from_slice(&1i32.to_be_bytes());
+        arr.extend_from_slice(&4i32.to_be_bytes());
+        arr.extend_from_slice(&10i32.to_be_bytes());
+        arr.extend_from_slice(&(-1i32).to_be_bytes());
+        write_field(&mut out, &arr);
+        out.extend_from_slice(&(-1i16).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn interner_seeding_preserves_sparse_ids_reuses_sets_and_enforces_invariants() {
+        let mut interner = FactoredNetworkSetInterner::new_inner();
+        let stream = encode_seeded_sets(&[
+            (3, 6, false, Some(&[10, 20])),
+            (10, 15, false, Some(&[30, 40, 50])),
+        ]);
+        interner.feed_seeded_sets_copy_bytes_inner(&stream).unwrap();
+        assert_eq!(interner.finish_seeded_sets_inner(100).unwrap(), (21, 2, 10));
+        assert_eq!(interner.intern_sorted_unique(&[10, 20]).unwrap(), 3);
+        assert_eq!(interner.intern_sorted_unique(&[99]).unwrap(), 11);
+        assert_eq!(interner.set_count_inner(), 3);
+
+        let chunk = interner
+            .take_set_dict_copy_chunk_inner(64 * 1024)
+            .unwrap()
+            .unwrap();
+        let mut decoded = Vec::new();
+        let mut pos = 19usize;
+        while i16::from_be_bytes([chunk[pos], chunk[pos + 1]]) == 2 {
+            pos += 2;
+            let sid = i32::from_be_bytes(chunk[pos + 4..pos + 8].try_into().unwrap());
+            pos += 8;
+            let alen = i32::from_be_bytes(chunk[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let mut ids = Vec::new();
+            decode_pg_i32_array(&chunk[pos..pos + alen], &mut ids).unwrap();
+            pos += alen;
+            decoded.push((sid, ids));
+        }
+        assert_eq!(
+            decoded,
+            vec![(3, vec![10, 20]), (10, vec![30, 40, 50]), (11, vec![99])]
+        );
+        assert!(interner
+            .take_set_dict_copy_chunk_inner(64 * 1024)
+            .unwrap()
+            .is_none());
+
+        // Reject null dictionary row, NULL array element, bad divisibility, non-increasing IDs, duplicate sets, and cap breach.
+        for bad in [
+            encode_seeded_sets(&[(1, 2, false, None)]),
+            encode_seeded_with_null_elem(),
+            encode_seeded_sets(&[(1, 3, false, Some(&[10, 20]))]),
+            encode_seeded_sets(&[(1, 2, true, Some(&[10]))]),
+            encode_seeded_sets(&[(5, 2, false, Some(&[10])), (5, 2, false, Some(&[20]))]),
+            encode_seeded_sets(&[(1, 2, false, Some(&[10])), (2, 2, false, Some(&[10]))]),
+        ] {
+            let mut bad_interner = FactoredNetworkSetInterner::new_inner();
+            assert!(bad_interner
+                .feed_seeded_sets_copy_bytes_inner(&bad)
+                .is_err());
+            assert!(bad_interner.intern_sorted_unique(&[1]).is_err());
+        }
+
+        // Reject unfinalized seeding (missing finish_seeded_sets_inner) on intern and take_set_dict_copy_chunk.
+        let mut unfinalized = FactoredNetworkSetInterner::new_inner();
+        unfinalized
+            .feed_seeded_sets_copy_bytes_inner(&encode_seeded_sets(&[(1, 2, false, Some(&[10]))]))
+            .unwrap();
+        assert!(unfinalized.intern_sorted_unique(&[20]).is_err());
+        assert!(unfinalized
+            .take_set_dict_copy_chunk_inner(64 * 1024)
+            .is_err());
+
+        let mut unfinalized_copy = FactoredNetworkSetInterner::new_inner();
+        unfinalized_copy
+            .feed_seeded_sets_copy_bytes_inner(&encode_seeded_sets(&[(1, 2, false, Some(&[10]))]))
+            .unwrap();
+        assert!(unfinalized_copy
+            .take_set_dict_copy_chunk_inner(64 * 1024)
+            .is_err());
+
+        let mut capped = FactoredNetworkSetInterner::new_inner();
+        capped
+            .feed_seeded_sets_copy_bytes_inner(&encode_seeded_sets(&[(50, 2, false, Some(&[10]))]))
+            .unwrap();
+        assert!(capped.finish_seeded_sets_inner(49).is_err());
+        assert!(capped.intern_sorted_unique(&[1]).is_err());
     }
 }

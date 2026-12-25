@@ -222,6 +222,36 @@ def _is_factored_mem_pk_duplicate(error, schema_name: str) -> bool:
     )
 
 
+def _mapping_origin_source_id(mapping) -> str | None:
+    document = getattr(getattr(mapping, "source_stage", None), "document", None)
+    origin = document.get("origin") if isinstance(document, dict) else None
+    source_id = origin.get("source_id") if isinstance(origin, dict) else None
+    return source_id if isinstance(source_id, str) and source_id else None
+
+
+def _has_disjoint_factored_source_groups(mappings, carried_source_ids: frozenset[str]) -> bool:
+    if len(mappings) <= 1 and not carried_source_ids:
+        return True
+    carried_ids = set(carried_source_ids)
+    delta_mappings_by_source: dict[str, list] = {}
+    for mapping in mappings:
+        source_id = _mapping_origin_source_id(mapping)
+        if source_id is None:
+            return False
+        if getattr(mapping, "is_carried_from_predecessor", False):
+            carried_ids.add(source_id)
+        else:
+            delta_mappings_by_source.setdefault(source_id, []).append(mapping)
+    if carried_ids & delta_mappings_by_source.keys():
+        return False
+    for group_mappings in delta_mappings_by_source.values():
+        if len(group_mappings) > 1 and not all(
+            getattr(mapping, "is_factored_source_group_merged", False) for mapping in group_mappings
+        ):
+            return False
+    return True
+
+
 def _can_try_direct_factored_insert(connection, source_stage) -> bool:
     """Allow direct insert + PK proof only when no known cross-source merge inputs are present."""
     import asyncpg
@@ -233,20 +263,15 @@ def _can_try_direct_factored_insert(connection, source_stage) -> bool:
         or getattr(source_stage, "network_preservation", None) is not None
     ):
         return False
+    factored_scratch = getattr(source_stage, "factored_scratch", None)
+    if getattr(factored_scratch, "has_mutated_rows", False):
+        return False
     office_matches = getattr(source_stage, "office_matches", None)
     if getattr(office_matches, "legacy_stages", ()):
         return False
     mappings = getattr(office_matches, "mappings", ())
-    if len(mappings) > 1:
-        source_ids = set()
-        for mapping in mappings:
-            document = getattr(getattr(mapping, "source_stage", None), "document", None)
-            origin = document.get("origin") if isinstance(document, dict) else None
-            source_id = origin.get("source_id") if isinstance(origin, dict) else None
-            if not isinstance(source_id, str) or not source_id or source_id in source_ids:
-                return False
-            source_ids.add(source_id)
-    return True
+    carried_source_ids = getattr(office_matches, "carried_source_ids", frozenset())
+    return _has_disjoint_factored_source_groups(mappings, carried_source_ids)
 
 
 def _inserted_row_count(status) -> int | None:

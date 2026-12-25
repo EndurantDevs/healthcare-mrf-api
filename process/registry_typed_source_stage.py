@@ -40,6 +40,7 @@ class TypedOfficeMatches:
     legacy_stages: tuple = ()
     child_stages: tuple = ()
     binding_scratch: object = None
+    carried_source_ids: frozenset[str] = frozenset()
 
     def require_ready(self, address_source, approved):
         """Validate the mapped data workspace and its logical approval/address context."""
@@ -116,7 +117,7 @@ def _single_pass_bindings_insert(target_relation: str, source_relations, columns
     )
 
 
-async def _bindings(connection, names):
+async def _bindings(connection, names, *, skip_truncate: frozenset[str] = frozenset()):
     """Consolidate per-graph office bindings without staging copies or an eager temp primary key."""
     from process.network_initial_source_office_bindings import copy_source_office_binding_rows
     from process.network_phase_transactions import build_settings_scope
@@ -137,7 +138,8 @@ async def _bindings(connection, names):
         await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
         async with build_settings_scope(connection):
             await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {names[0]}")
-            await connection.execute("TRUNCATE " + names[0])
+            if names[0] not in skip_truncate:
+                await connection.execute("TRUNCATE " + names[0])
         log_substep_elapsed("bindings_consolidate", time.monotonic() - started, metrics={"sources": 1})
         return name
     insert_sql = _single_pass_bindings_insert(target_relation, names, columns)
@@ -152,7 +154,8 @@ async def _bindings(connection, names):
                 require(False, "office_collision")
             raise
         for source_relation in names:
-            await connection.execute("TRUNCATE " + source_relation)
+            if source_relation not in skip_truncate:
+                await connection.execute("TRUNCATE " + source_relation)
     log_substep_elapsed("bindings_consolidate", time.monotonic() - started, metrics={"sources": len(names)})
     return name
 
@@ -303,6 +306,7 @@ class _MappingStageTarget:
     membership_schema: str
     membership_target: str
     sets_target: str | None
+    carried_result: object | None = None
 
 
 async def _create_mapping_stage_target(connection, inputs, stage_id, read_context) -> _MappingStageTarget:
@@ -384,40 +388,160 @@ async def _collect_mapping_inputs(
     return inputs
 
 
+async def _try_predecessor_factored_carry(
+    connection,
+    recipes,
+    inputs,
+    approved,
+    read_context,
+    predecessor_reuse,
+    stage_target: _MappingStageTarget,
+    control_schema,
+):
+    """Attempt whole-source_id predecessor factored/binding carry-forward, returning None on fallback."""
+    if stage_target.interner is None or predecessor_reuse is None:
+        return None
+    from process.network_fhir_typed_predecessor_carry import (
+        CarriedFactoredContext,
+        execute_predecessor_factored_carry,
+        resolve_predecessor_factored_carry,
+    )
+
+    carry_plan = await resolve_predecessor_factored_carry(
+        connection, recipes, inputs, read_context, predecessor_reuse, control_schema
+    )
+    if carry_plan is None:
+        return None
+    address_source, _roles = read_context.verified_office_inputs
+    return await execute_predecessor_factored_carry(
+        connection,
+        carry_plan,
+        CarriedFactoredContext(
+            inputs=inputs,
+            approved=approved,
+            address_source=address_source,
+            control_schema=control_schema,
+            membership_schema=stage_target.membership_schema,
+            membership_target=stage_target.membership_target,
+            interner_cls=_factored_interner_cls(connection),
+        ),
+    )
+
+
+def _remapped_delta_predecessor_reuse(predecessor_reuse, delta_indices: list[int]):
+    if predecessor_reuse is None:
+        return None
+    remapped_counts_by_index = {
+        delta_pos: predecessor_reuse.expected_counts_by_index[orig_idx]
+        for delta_pos, orig_idx in enumerate(delta_indices)
+        if orig_idx in predecessor_reuse.expected_counts_by_index
+    }
+    return (
+        replace(predecessor_reuse, expected_counts_by_index=remapped_counts_by_index)
+        if remapped_counts_by_index
+        else None
+    )
+
+
+async def _map_delta_with_carry(
+    connection,
+    inputs,
+    carried_result,
+    predecessor_reuse,
+    address_source,
+    roles,
+    *,
+    control_schema,
+    membership_target,
+):
+    delta_indices = [idx for idx in range(len(inputs)) if idx not in carried_result.carried_mappings_by_index]
+    if delta_indices:
+        delta_inputs = [inputs[idx] for idx in delta_indices]
+        delta_reuse = _remapped_delta_predecessor_reuse(predecessor_reuse, delta_indices)
+        delta_mappings = await map_typed_graph_batch(
+            connection,
+            delta_inputs,
+            address_source=address_source,
+            runtime_roles=roles,
+            control_schema=control_schema,
+            membership_table=membership_target,
+            factored_interner=carried_result.interner,
+            **({"predecessor_reuse": delta_reuse} if delta_reuse is not None else {}),
+        )
+    else:
+        delta_mappings = []
+    merged_mappings: list = [None] * len(inputs)
+    for orig_idx, carried_mapping in carried_result.carried_mappings_by_index.items():
+        merged_mappings[orig_idx] = carried_mapping
+    for orig_idx, delta_mapping in zip(delta_indices, delta_mappings, strict=True):
+        merged_mappings[orig_idx] = delta_mapping
+    return merged_mappings
+
+
+async def _execute_typed_mapping_batch(
+    connection, recipes, inputs, approved, stage_id, read_context, mode: _TypedStageMode, control_schema
+) -> tuple[list, _MappingStageTarget]:
+    from process.network_fhir_typed_predecessor_offices import resolve_predecessor_office_reuse
+
+    address_source, roles = read_context.verified_office_inputs
+    predecessor_reuse = (
+        await resolve_predecessor_office_reuse(connection, recipes, inputs, approved, read_context, control_schema)
+        if mode.allow_predecessor_reuse
+        else None
+    )
+    stage_target = await _create_mapping_stage_target(connection, inputs, stage_id, read_context)
+    membership_target = (
+        (stage_target.membership_schema, stage_target.membership_target)
+        if stage_target.membership_schema != "pg_temp"
+        else stage_target.membership_target
+    )
+    carried_result = (
+        await _try_predecessor_factored_carry(
+            connection, recipes, inputs, approved, read_context, predecessor_reuse, stage_target, control_schema
+        )
+        if mode.allow_predecessor_reuse
+        else None
+    )
+    if carried_result is not None:
+        stage_target = replace(stage_target, interner=carried_result.interner, carried_result=carried_result)
+        mappings = await _map_delta_with_carry(
+            connection,
+            inputs,
+            carried_result,
+            predecessor_reuse,
+            address_source,
+            roles,
+            control_schema=control_schema,
+            membership_target=membership_target,
+        )
+        return mappings, stage_target
+    mappings = await map_typed_graph_batch(
+        connection,
+        inputs,
+        address_source=address_source,
+        runtime_roles=roles,
+        control_schema=control_schema,
+        membership_table=membership_target,
+        factored_interner=stage_target.interner,
+        **({"predecessor_reuse": predecessor_reuse} if predecessor_reuse is not None else {}),
+    )
+    return mappings, stage_target
+
+
 async def _map_typed_recipes(
     connection, recipes, approved, stage_id, read_context, mode: _TypedStageMode, control_schema
 ):
     """Map typed FHIR recipes in one batch into either factored or flat temporary stage tables."""
     from process.network_factored_membership import copy_factored_sets_to_temp
-    from process.network_fhir_typed_predecessor_offices import resolve_predecessor_office_reuse
     from process.registry_imported_catalog_bindings import drop_published_fhir_binding_slots
 
-    address_source, roles = read_context.verified_office_inputs
     inputs = await _collect_mapping_inputs(
         connection, recipes, approved, read_context, mode.source_reader, mode.retained_proofs, control_schema
     )
     batch_slots = [approval.catalog_slot for _stage, approval, _names in inputs if approval.catalog_slot is not None]
     try:
-        predecessor_reuse = (
-            await resolve_predecessor_office_reuse(connection, recipes, inputs, approved, read_context, control_schema)
-            if mode.allow_predecessor_reuse
-            else None
-        )
-        stage_target = await _create_mapping_stage_target(connection, inputs, stage_id, read_context)
-        membership_target = (
-            (stage_target.membership_schema, stage_target.membership_target)
-            if stage_target.membership_schema != "pg_temp"
-            else stage_target.membership_target
-        )
-        mappings = await map_typed_graph_batch(
-            connection,
-            inputs,
-            address_source=address_source,
-            runtime_roles=roles,
-            control_schema=control_schema,
-            membership_table=membership_target,
-            factored_interner=stage_target.interner,
-            **({"predecessor_reuse": predecessor_reuse} if predecessor_reuse is not None else {}),
+        mappings, stage_target = await _execute_typed_mapping_batch(
+            connection, recipes, inputs, approved, stage_id, read_context, mode, control_schema
         )
     except BaseException:
         if batch_slots:
@@ -494,11 +618,75 @@ async def _catalog_descriptor(connection, recipe, approved, catalog_bindings, co
     )
 
 
-async def _typed_office_matches(connection, mappings, recipe_hash, approved, address_source, roles, control_schema):
-    from process.network_binding_scratch_parallel import build_scratch_typed_bindings
+def _mapping_origin_source_id(mapping) -> str | None:
+    document = getattr(getattr(mapping, "source_stage", None), "document", None)
+    origin = document.get("origin") if isinstance(document, dict) else None
+    source_id = origin.get("source_id") if isinstance(origin, dict) else None
+    return source_id if isinstance(source_id, str) and source_id else None
 
-    binding_relations = [mapping.relation("bindings") for mapping in mappings]
-    scratch = await build_scratch_typed_bindings(connection, binding_relations)
+
+def _binding_relation_groups(
+    delta_mappings,
+    *,
+    carried_source_ids: frozenset[str],
+    carried_temp_rel: str | None,
+) -> tuple[list[str], tuple[tuple[str, ...], ...] | None]:
+    """Group binding temp relations by source_id so only multi-endpoint source_ids pay GROUP BY cost."""
+    delta_relations = list(dict.fromkeys(mapping.relation("bindings") for mapping in delta_mappings))
+    all_relations = ([carried_temp_rel] if carried_temp_rel is not None else []) + delta_relations
+    groups_by_sid: dict[str, list[str]] = {}
+    has_complete_source_ids = True
+    for mapping in delta_mappings:
+        source_id = _mapping_origin_source_id(mapping)
+        if source_id is None or source_id in carried_source_ids:
+            has_complete_source_ids = False
+            break
+        rel = mapping.relation("bindings")
+        group = groups_by_sid.setdefault(source_id, [])
+        if rel not in group:
+            group.append(rel)
+    if not has_complete_source_ids:
+        return all_relations, None
+    groups: list[tuple[str, ...]] = []
+    if carried_temp_rel is not None:
+        groups.append((carried_temp_rel,))
+    for group_rels in groups_by_sid.values():
+        groups.append(tuple(group_rels))
+    return all_relations, tuple(groups)
+
+
+async def _fallback_temp_bindings(
+    connection,
+    binding_relations: list[str],
+    prepopulated_scratch,
+) -> str:
+    fallback_relations = list(binding_relations)
+    skip_truncate: frozenset[str] = frozenset()
+    if prepopulated_scratch is not None:
+        prepop_rel = prepopulated_scratch.relation_sql()
+        fallback_relations = [prepop_rel, *fallback_relations]
+        skip_truncate = frozenset({prepop_rel})
+    return await _bindings(connection, fallback_relations, skip_truncate=skip_truncate)
+
+
+async def _typed_office_matches(
+    connection, mappings, recipe_hash, approved, address_source, roles, control_schema, *, carried_result=None
+):
+    """Consolidate per-source verified bindings into a scratch or pg_temp relation with exact collision checks."""
+    from process.network_binding_scratch_parallel import build_scratch_typed_bindings, drop_binding_scratch_in_tx
+
+    carried_source_ids = carried_result.carried_source_ids if carried_result is not None else frozenset()
+    prepopulated_scratch = carried_result.binding_scratch if carried_result is not None else None
+    carried_temp_rel = carried_result.carried_bindings_relation if carried_result is not None else None
+    delta_mappings = [mapping for mapping in mappings if not getattr(mapping, "is_carried_from_predecessor", False)]
+    binding_relations, relation_groups = _binding_relation_groups(
+        delta_mappings,
+        carried_source_ids=carried_source_ids,
+        carried_temp_rel=None if prepopulated_scratch is not None else carried_temp_rel,
+    )
+    scratch = await build_scratch_typed_bindings(
+        connection, binding_relations, relation_groups=relation_groups, prepopulated_scratch=prepopulated_scratch
+    )
     if scratch is not None:
         return TypedOfficeMatches(
             scratch.table_name,
@@ -508,9 +696,31 @@ async def _typed_office_matches(connection, mappings, recipe_hash, approved, add
             tuple(roles),
             tuple(mappings),
             binding_scratch=scratch,
+            carried_source_ids=carried_source_ids,
         )
-    name = await _bindings(connection, binding_relations)
-    return TypedOfficeMatches(name, recipe_hash, approved.generation_id, address_source, tuple(roles), tuple(mappings))
+    name = await _fallback_temp_bindings(connection, binding_relations, prepopulated_scratch)
+    if prepopulated_scratch is not None:
+        await drop_binding_scratch_in_tx(
+            connection,
+            TypedOfficeMatches(
+                name,
+                recipe_hash,
+                approved.generation_id,
+                address_source,
+                tuple(roles),
+                tuple(mappings),
+                binding_scratch=prepopulated_scratch,
+            ),
+        )
+    return TypedOfficeMatches(
+        name,
+        recipe_hash,
+        approved.generation_id,
+        address_source,
+        tuple(roles),
+        tuple(mappings),
+        carried_source_ids=carried_source_ids,
+    )
 
 
 async def _typed_recipe_stage(
@@ -592,7 +802,14 @@ async def _stage_typed_source_recipes(
             connection, recipes, approved, stage_id, read_context, mode, control_schema
         )
         matches = await _typed_office_matches(
-            connection, mapped_outputs[0], recipe_hash, approved, address_source, roles, control_schema
+            connection,
+            mapped_outputs[0],
+            recipe_hash,
+            approved,
+            address_source,
+            roles,
+            control_schema,
+            carried_result=stage_target.carried_result,
         )
         return await _typed_recipe_stage(
             connection, recipes, approved, stage_target, recipe_hash, mapped_outputs, matches
