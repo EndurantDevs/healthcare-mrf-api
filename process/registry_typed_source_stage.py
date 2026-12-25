@@ -294,27 +294,50 @@ def _factored_interner_cls(connection):
     return interner_cls
 
 
-async def _create_mapping_stage_target(connection, inputs, stage_id, read_context):
-    """Allocate either factored or flat temporary stage tables for typed recipe mapping."""
+@dataclass(frozen=True, slots=True)
+class _MappingStageTarget:
+    table: str
+    sets_table: str | None
+    interner: object | None
+    factored_scratch: object | None
+    membership_schema: str
+    membership_target: str
+    sets_target: str | None
+
+
+async def _create_mapping_stage_target(connection, inputs, stage_id, read_context) -> _MappingStageTarget:
+    """Allocate either factored (logged scratch or pg_temp) or flat temporary stage tables for typed recipe mapping."""
     from process.network_factored_membership import (
         FACTORED_SET_STAGE_PREFIX,
         FACTORED_STAGE_PREFIX,
         create_factored_stage_tables,
     )
+    from process.network_factored_stage_scratch import create_factored_stage_scratch
 
     interner_cls = _factored_interner_cls(connection) if getattr(read_context, "factored_storage", False) else None
     if interner_cls is not None:
         table = FACTORED_STAGE_PREFIX + stage_id
         sets_table = FACTORED_SET_STAGE_PREFIX + stage_id
-        await create_factored_stage_tables(connection, table, sets_table)
-        return table, sets_table, interner_cls()
+        factored_scratch = await create_factored_stage_scratch(connection)
+        if factored_scratch is None:
+            await create_factored_stage_tables(connection, table, sets_table)
+            return _MappingStageTarget(table, sets_table, interner_cls(), None, "pg_temp", table, sets_table)
+        return _MappingStageTarget(
+            table,
+            sets_table,
+            interner_cls(),
+            factored_scratch,
+            factored_scratch.schema_name,
+            factored_scratch.mem_table,
+            factored_scratch.sets_table,
+        )
     table = "registry_source_page_" + stage_id
     await connection.execute(
         "CREATE TEMP TABLE "
         + _identifier(table)
         + "(network_id integer NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,evidence_id text NOT NULL)"
     )
-    return table, None, None
+    return _MappingStageTarget(table, None, None, None, "pg_temp", table, None)
 
 
 async def _collect_mapping_inputs(
@@ -370,26 +393,33 @@ async def _map_typed_recipes(
         if mode.allow_predecessor_reuse
         else None
     )
-    table, sets_table, interner = await _create_mapping_stage_target(connection, inputs, stage_id, read_context)
+    stage_target = await _create_mapping_stage_target(connection, inputs, stage_id, read_context)
+    membership_target = (
+        (stage_target.membership_schema, stage_target.membership_target)
+        if stage_target.membership_schema != "pg_temp"
+        else stage_target.membership_target
+    )
     mappings = await map_typed_graph_batch(
         connection,
         inputs,
         address_source=address_source,
         runtime_roles=roles,
         control_schema=control_schema,
-        membership_table=table,
-        factored_interner=interner,
+        membership_table=membership_target,
+        factored_interner=stage_target.interner,
         **({"predecessor_reuse": predecessor_reuse} if predecessor_reuse is not None else {}),
     )
-    if interner is not None:
-        await copy_factored_sets_to_temp(connection, sets_table, interner)
+    if stage_target.interner is not None:
+        await copy_factored_sets_to_temp(
+            connection, stage_target.sets_target, stage_target.interner, schema_name=stage_target.membership_schema
+        )
     contributions, derivations, generations = [], [], []
     for recipe, mapped in zip(recipes, mappings, strict=True):
         contribution, derivation = _typed_mapping_documents(recipe, mapped)
         contributions.append(contribution)
         derivations.append(derivation)
         generations.append(digest([contribution, derivation]))
-    return mappings, contributions, derivations, generations, table, sets_table
+    return (mappings, contributions, derivations, generations), stage_target
 
 
 async def _has_retained_sample_coverage(
@@ -468,8 +498,13 @@ async def _typed_office_matches(connection, mappings, recipe_hash, approved, add
 
 
 async def _typed_recipe_stage(
-    connection, recipes, approved, table, recipe_hash, mapped_outputs, matches, *, sets_table=None
+    connection, recipes, approved, stage_target: _MappingStageTarget | str, recipe_hash, mapped_outputs, matches
 ):
+    table, sets_table, factored_scratch = (
+        (stage_target, None, None)
+        if isinstance(stage_target, str)
+        else (stage_target.table, stage_target.sets_table, stage_target.factored_scratch)
+    )
     mappings, contributions, derivations, generations = mapped_outputs
     mapped_rows = sum(contribution_document["counters"]["mapped_pair_rows"] for contribution_document in contributions)
     omitted = sum(
@@ -512,6 +547,7 @@ async def _typed_recipe_stage(
         office_derivations=tuple(derivations),
         office_policy_context=context_by_name,
         factored_sets_table=sets_table,
+        factored_scratch=factored_scratch,
     )
 
 
@@ -536,15 +572,14 @@ async def _stage_typed_source_recipes(
     from process.network_phase_transactions import phase_savepoint
 
     async with phase_savepoint(connection):
-        mapped_result = await _map_typed_recipes(
+        mapped_outputs, stage_target = await _map_typed_recipes(
             connection, recipes, approved, stage_id, read_context, mode, control_schema
         )
-        *mapped_outputs, table, sets_table = mapped_result
         matches = await _typed_office_matches(
             connection, mapped_outputs[0], recipe_hash, approved, address_source, roles, control_schema
         )
         return await _typed_recipe_stage(
-            connection, recipes, approved, table, recipe_hash, mapped_outputs, matches, sets_table=sets_table
+            connection, recipes, approved, stage_target, recipe_hash, mapped_outputs, matches
         )
 
 
@@ -574,6 +609,7 @@ async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id
             registry_source_stage_projection("pg_temp." + _identifier(legacy_stage.table_name)),
             typed_stage.table_name,
             typed_stage.factored_sets_table,
+            stage=typed_stage,
         )
         require(folded == legacy_stage.membership_rows, "mixed_stage")
         await _copy_verified_binding_pages(
@@ -810,20 +846,28 @@ async def rebind_typed_producer_stage(connection, stage, *, catalog_bindings=Non
 async def drop_typed_source_stage(connection, stage):
     """Drop only temporary relations and unadopted scratch owned by this typed stage and its children."""
     from process.network_binding_scratch_parallel import drop_binding_scratch_in_tx
+    from process.network_factored_stage_scratch import drop_factored_stage_scratch_in_tx
 
     require(is_typed_source_stage(stage), "stage_kind")
     matches = stage.office_matches
-    names = {stage.table_name}
+    names = set()
+    if getattr(stage, "factored_scratch", None) is None:
+        names.add(stage.table_name)
+        if stage.factored_sets_table:
+            names.add(stage.factored_sets_table)
     if getattr(matches, "binding_scratch", None) is None:
         names.add(matches.table_name)
-    if stage.factored_sets_table:
-        names.add(stage.factored_sets_table)
     for mapped in matches.mappings:
-        names.update(mapped.table_names.values())
+        has_scratch_membership = getattr(mapped, "membership_schema", "pg_temp") != "pg_temp"
+        for kind, table_name in mapped.table_names.items():
+            if kind == "memberships" and has_scratch_membership:
+                continue
+            names.add(table_name)
     for child in matches.child_stages:
-        names.add(child.table_name)
-        if getattr(child, "factored_sets_table", None):
-            names.add(child.factored_sets_table)
+        if getattr(child, "factored_scratch", None) is None:
+            names.add(child.table_name)
+            if getattr(child, "factored_sets_table", None):
+                names.add(child.factored_sets_table)
         if child.contribution_table_name:
             names.add(child.contribution_table_name)
         if child.office_matches is not None and getattr(child.office_matches, "binding_scratch", None) is None:
@@ -831,6 +875,8 @@ async def drop_typed_source_stage(connection, stage):
     for name in sorted(names):
         await connection.execute("DROP TABLE IF EXISTS pg_temp." + _identifier(name))
     await drop_binding_scratch_in_tx(connection, matches)
+    await drop_factored_stage_scratch_in_tx(connection, stage)
     for child in matches.child_stages:
         if child.office_matches is not None:
             await drop_binding_scratch_in_tx(connection, child.office_matches)
+        await drop_factored_stage_scratch_in_tx(connection, child)

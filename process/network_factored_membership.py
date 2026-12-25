@@ -56,6 +56,22 @@ def is_factored_source_stage(stage) -> bool:
     return getattr(stage, "factored_sets_table", None) is not None
 
 
+def factored_stage_membership_relation(stage) -> str:
+    """Return the qualified SQL relation holding staged factored office memberships."""
+    scratch = getattr(stage, "factored_scratch", None)
+    if scratch is not None:
+        return scratch.mem_relation_sql()
+    return "pg_temp." + _identifier(stage.table_name)
+
+
+def factored_stage_sets_relation(stage) -> str:
+    """Return the qualified SQL relation holding staged factored network-set dictionary rows."""
+    scratch = getattr(stage, "factored_scratch", None)
+    if scratch is not None:
+        return scratch.sets_relation_sql()
+    return "pg_temp." + _identifier(stage.factored_sets_table)
+
+
 def is_factored_membership_candidate(candidate) -> bool:
     """Return whether a candidate uses revision-3 factored effective membership storage."""
     from process.registry_source_retention import RegistrySourceRetentionError, verify_registry_source_retention
@@ -81,10 +97,12 @@ def factored_expanded_memberships_sql(schema_name: str) -> str:
     )
 
 
-async def create_factored_office_table(connection, namespace: str) -> None:
-    """Create the candidate-owned factored effective office membership heap."""
+async def create_factored_office_table(
+    connection, namespace: str, *, table_name: str = FACTORED_MEMBERSHIP_TABLE
+) -> None:
+    """Create a candidate- or scratch-owned factored effective office membership heap."""
     await connection.execute(
-        f"""CREATE TABLE {namespace}.{FACTORED_MEMBERSHIP_TABLE} (
+        f"""CREATE TABLE {namespace}.{_identifier(table_name)} (
         provider_system TEXT NOT NULL CHECK (provider_system IN ('npi','provider_directory','manual')),
         provider_id TEXT NOT NULL CHECK (btrim(provider_id) <> '' AND octet_length(provider_id) <= 1024),
         location_id UUID NOT NULL CHECK (location_id <> '00000000-0000-0000-0000-000000000000'::uuid),
@@ -124,14 +142,16 @@ async def create_factored_stage_tables(connection, membership_table: str, sets_t
     )
 
 
-async def copy_factored_sets_to_temp(connection, sets_table: str, interner, *, chunk_bytes: int = 4 * 1024 * 1024):
-    """Binary-COPY all interned network sets from Rust into the temp dictionary table."""
+async def copy_factored_sets_to_temp(
+    connection, sets_table: str, interner, *, chunk_bytes: int = 4 * 1024 * 1024, schema_name: str = "pg_temp"
+):
+    """Binary-COPY all interned network sets from Rust into the staged dictionary table."""
     copied_total = 0
     while (chunk := interner.take_set_dict_copy_chunk(chunk_bytes)) is not None:
         status = await drain_operation(
             connection.copy_to_table(
                 sets_table,
-                schema_name="pg_temp",
+                schema_name=schema_name,
                 columns=_SET_DICT_COLUMNS,
                 source=copy_bytes_chunks(chunk),
                 format="binary",
@@ -143,11 +163,16 @@ async def copy_factored_sets_to_temp(connection, sets_table: str, interner, *, c
 
 
 async def fold_flat_rows_into_factored_stage(
-    connection, flat_query: str, membership_table: str, sets_table: str
+    connection, flat_query: str, membership_table: str, sets_table: str, *, stage=None
 ) -> int:
-    """Fold a small flat 5-column membership query into an existing factored temp stage."""
-    mem_rel = "pg_temp." + _identifier(membership_table)
-    set_rel = "pg_temp." + _identifier(sets_table)
+    """Fold a small flat 5-column membership query into an existing factored stage."""
+    mem_rel = (
+        factored_stage_membership_relation(stage) if stage is not None else "pg_temp." + _identifier(membership_table)
+    )
+    set_rel = factored_stage_sets_relation(stage) if stage is not None else "pg_temp." + _identifier(sets_table)
+    scratch = getattr(stage, "factored_scratch", None) if stage is not None else None
+    if scratch is not None:
+        scratch.has_mutated_rows = True
     next_id = int(await connection.fetchval(f"SELECT COALESCE(max(network_set_id),0) FROM {set_rel}"))
     grouped = await connection.fetch(
         f"""WITH per_net AS (
@@ -374,8 +399,8 @@ async def materialize_factored_composition(connection, schema_name: str, source_
     ):
         raise RegistrySourceRetentionError("registry_composition_effective_not_empty")
 
-    source_mem_name, source_sets_name = source_stage.table_name, source_stage.factored_sets_table
-    source_mem, source_sets = "pg_temp." + _identifier(source_mem_name), "pg_temp." + _identifier(source_sets_name)
+    source_mem = factored_stage_membership_relation(source_stage)
+    source_sets = factored_stage_sets_relation(source_stage)
 
     async with build_settings_scope(
         connection,
@@ -455,7 +480,7 @@ async def verify_factored_retention_rows(connection, copy_target, candidate, rec
     if candidate["state"] == "open" and not await connection.fetchval(f"SELECT EXISTS(SELECT FROM {mem_rel})"):
         if source_stage is None or not is_factored_source_stage(source_stage):
             raise RegistrySourceRetentionError("registry_source_retention_stage_invalid")
-        stage_mem = "pg_temp." + _identifier(source_stage.table_name)
+        stage_mem = factored_stage_membership_relation(source_stage)
         staged_rows = await connection.fetchval(f"SELECT COALESCE(sum(membership_rows),0)::bigint FROM {stage_mem}")
         if staged_rows != receipt["source_rows"]:
             raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")

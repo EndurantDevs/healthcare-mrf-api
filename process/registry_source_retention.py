@@ -229,6 +229,10 @@ def _stage_relation(stage, receipt):
         or stage.generation_sha256 != receipt["source_generation_sha256"]
     ):
         raise RegistrySourceRetentionError("registry_source_retention_stage_invalid")
+    if receipt["revision"] == 3:
+        from process.network_factored_membership import factored_stage_membership_relation
+
+        return factored_stage_membership_relation(stage)
     return f'pg_temp."{stage.table_name}"'
 
 

@@ -25,7 +25,14 @@ from process.network_factored_membership import (
     _verify_factored_composition,
     create_factored_membership_tables,
     create_factored_office_table,
+    factored_stage_membership_relation,
+    factored_stage_sets_relation,
     is_factored_source_stage,
+)
+from process.network_factored_stage_scratch import (
+    _STAGE_SCRATCH_MARKER_TABLE,
+    _STAGE_SCRATCH_MERGED_TABLE,
+    sweep_orphaned_factored_stage_schemas,
 )
 from process.network_phase_transactions import (
     build_settings_scope,
@@ -91,6 +98,7 @@ class PrebuiltFactoredComposition:
     inventory_entries_sha256: str
     source_generation_sha256: str
     stage_identity: tuple
+    stage_scratch: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +109,7 @@ class _PreflightContext:
     inventory_entries_sha256: str
     source_generation_sha256: str
     stage_identity: tuple
+    stage_scratch: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +123,7 @@ class _OverlapPlan:
     is_direct_insert: bool
     direct_insert_elapsed: float
     direct_inserted_rows: int | None
+    is_reusing_stage_scratch: bool = False
     provider_only_settings: tuple[tuple[str, str], ...] = _PROVIDER_ONLY_OVERLAP_SETTINGS
 
 
@@ -141,9 +151,11 @@ def _source_stage_identity(source_stage) -> tuple:
         (native.recipe_sha256, native.capture_sha256, native.provider_only_table) for native in native_stages
     )
     carried_po = getattr(getattr(source_stage, "network_preservation", None), "provider_only_table", None)
+    scratch_schema = getattr(getattr(source_stage, "factored_scratch", None), "schema_name", None)
     return (
         source_stage.table_name,
         source_stage.factored_sets_table,
+        scratch_schema,
         provider_only_relations,
         native_identities,
         carried_po,
@@ -305,9 +317,11 @@ async def _drop_scratch_tables_and_schema(connection, schema_name: str) -> None:
         await _cap_sweep_lock_timeout(connection)
         for table_name in (
             PROVIDER_ONLY_TABLE,
+            _STAGE_SCRATCH_MERGED_TABLE,
             FACTORED_MEMBERSHIP_TABLE,
             FACTORED_SET_DICT_TABLE,
             _SCRATCH_MARKER_TABLE,
+            _STAGE_SCRATCH_MARKER_TABLE,
         ):
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{_identifier(table_name)} RESTRICT")
         await connection.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} RESTRICT")
@@ -324,6 +338,7 @@ async def cleanup_factored_build_scratch(
     lock_key: str,
     *,
     candidate_lock_key: str | None = None,
+    stage_scratch: object = None,
 ) -> None:
     """Drop only known attempt scratch tables and schema, then release both session advisory locks."""
 
@@ -335,7 +350,26 @@ async def cleanup_factored_build_scratch(
             await _drop_scratch_tables_and_schema(connection, schema_name)
         except Exception as error:
             logger.warning("factored_build_scratch_drop_failed schema=%s error=%s", schema_name, type(error).__name__)
-        await _unlock_advisory_key(connection, lock_key)
+        if stage_scratch is None:
+            await _unlock_advisory_key(connection, lock_key)
+        else:
+            is_absent = False
+            try:
+                is_absent = bool(
+                    await connection.fetchval(
+                        "SELECT pg_catalog.to_regnamespace($1::text) IS NULL", _identifier(schema_name)
+                    )
+                )
+            except Exception as error:
+                logger.warning(
+                    "factored_build_scratch_probe_failed schema=%s error=%s", schema_name, type(error).__name__
+                )
+            if is_absent:
+                await _unlock_advisory_key(connection, lock_key)
+                stage_scratch.is_unlocked = True
+                stage_scratch.is_released = True
+            else:
+                logger.warning("factored_build_scratch_unlock_skipped schema=%s reason=schema_present", schema_name)
         if candidate_lock_key is not None:
             await _unlock_advisory_key(connection, candidate_lock_key)
 
@@ -599,8 +633,15 @@ async def _preflight_scratch_context(
     if can_create is not True:
         logger.info("factored_prebuild_skipped reason=no_create_privilege")
         return None
-    for temp_table in (source_stage.table_name, source_stage.factored_sets_table):
-        if not await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", f"pg_temp.{_identifier(temp_table)}"):
+    stage_scratch = getattr(source_stage, "factored_scratch", None)
+    if stage_scratch is not None and stage_scratch.is_released:
+        logger.info("factored_prebuild_skipped reason=stage_tables_missing")
+        return None
+    for stage_relation in (
+        factored_stage_membership_relation(source_stage),
+        factored_stage_sets_relation(source_stage),
+    ):
+        if not await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", stage_relation):
             logger.info("factored_prebuild_skipped reason=stage_tables_missing")
             return None
     try:
@@ -610,11 +651,20 @@ async def _preflight_scratch_context(
         return None
 
 
+async def _has_int_gin_opclass(connection) -> bool:
+    return bool(
+        await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_opclass c JOIN pg_namespace n ON n.oid=c.opcnamespace "
+            "WHERE n.nspname='public' AND c.opcname='gin__int_ops')"
+        )
+    )
+
+
 async def _populate_scratch_factored_heaps(
     connection, scratch_namespace: str, candidate_id: str, source_stage, *, is_direct_insert: bool
 ) -> tuple[bool, float, int | None]:
-    source_sets = "pg_temp." + _identifier(source_stage.factored_sets_table)
-    source_mem = "pg_temp." + _identifier(source_stage.table_name)
+    source_sets = factored_stage_sets_relation(source_stage)
+    source_mem = factored_stage_membership_relation(source_stage)
     target_sets = f"{scratch_namespace}.{FACTORED_SET_DICT_TABLE}"
     target_mem = f"{scratch_namespace}.{FACTORED_MEMBERSHIP_TABLE}"
     async with connection.transaction(isolation="read_committed"):
@@ -628,12 +678,7 @@ async def _populate_scratch_factored_heaps(
             UUID(candidate_id),
         )
         await create_factored_membership_tables(connection, scratch_namespace)
-        has_int_gin = bool(
-            await connection.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM pg_opclass c JOIN pg_namespace n ON n.oid=c.opcnamespace "
-                "WHERE n.nspname='public' AND c.opcname='gin__int_ops')"
-            )
-        )
+        has_int_gin = await _has_int_gin_opclass(connection)
         async with build_settings_scope(
             connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
         ):
@@ -674,19 +719,36 @@ async def _existing_valid_sets_indexes(connection, scratch_namespace: str) -> se
 
 
 async def _rebuild_scratch_factored_offices_after_duplicate(
-    connection, pool, scratch_schema: str, source_stage, *, has_int_gin: bool
+    connection,
+    pool,
+    scratch_schema: str,
+    source_stage,
+    *,
+    has_int_gin: bool,
+    is_reusing_stage_scratch: bool = False,
 ) -> None:
     scratch_namespace = _identifier(scratch_schema)
-    source_mem = "pg_temp." + _identifier(source_stage.table_name)
     target_mem = f"{scratch_namespace}.{FACTORED_MEMBERSHIP_TABLE}"
     async with connection.transaction(isolation="read_committed"):
         await disable_coordinator_timeouts(connection)
-        await connection.execute(f"DROP TABLE {target_mem} RESTRICT")
-        await create_factored_office_table(connection, scratch_namespace)
-        async with build_settings_scope(
-            connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
-        ):
-            await _insert_merged_factored_offices(connection, source_mem, target_mem)
+        if is_reusing_stage_scratch:
+            merged_mem = f"{scratch_namespace}.{_STAGE_SCRATCH_MERGED_TABLE}"
+            await connection.execute(f"DROP TABLE IF EXISTS {merged_mem} RESTRICT")
+            await create_factored_office_table(connection, scratch_namespace, table_name=_STAGE_SCRATCH_MERGED_TABLE)
+            async with build_settings_scope(
+                connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+            ):
+                await _insert_merged_factored_offices(connection, target_mem, merged_mem)
+            await connection.execute(f"DROP TABLE {target_mem} RESTRICT")
+            await connection.execute(f"ALTER TABLE {merged_mem} RENAME TO {FACTORED_MEMBERSHIP_TABLE}")
+        else:
+            source_mem = factored_stage_membership_relation(source_stage)
+            await connection.execute(f"DROP TABLE {target_mem} RESTRICT")
+            await create_factored_office_table(connection, scratch_namespace)
+            async with build_settings_scope(
+                connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+            ):
+                await _insert_merged_factored_offices(connection, source_mem, target_mem)
         ready_sets_indexes = await _existing_valid_sets_indexes(connection, scratch_namespace)
     remaining_jobs = tuple(
         job
@@ -785,10 +847,12 @@ async def _run_overlapped_indexes_and_provider_only(connection, pool, plan: _Ove
             plan.scratch_schema,
             plan.source_stage,
             has_int_gin=plan.has_int_gin,
+            is_reusing_stage_scratch=plan.is_reusing_stage_scratch,
         )
     elif plan.is_direct_insert:
         metrics_by_name = {
             "direct": 1,
+            "reused_stage": int(plan.is_reusing_stage_scratch),
             **({"rows": plan.direct_inserted_rows} if plan.direct_inserted_rows is not None else {}),
         }
         log_substep_elapsed("factored_merge", plan.direct_insert_elapsed, metrics=metrics_by_name)
@@ -801,7 +865,7 @@ async def _run_overlap_and_finalize(connection, pool_factory, overlap_plan: _Ove
 
 
 def _prebuilt_descriptor(
-    acquired_entry: tuple[str, str, str], copy_target, preflight: _PreflightContext
+    acquired_entry: tuple[str, str, str], copy_target, preflight: _PreflightContext, *, stage_scratch: object = None
 ) -> PrebuiltFactoredComposition:
     scratch_schema, lock_key, candidate_lock_key = acquired_entry
     return PrebuiltFactoredComposition(
@@ -816,6 +880,61 @@ def _prebuilt_descriptor(
         inventory_entries_sha256=preflight.inventory_entries_sha256,
         source_generation_sha256=preflight.source_generation_sha256,
         stage_identity=preflight.stage_identity,
+        stage_scratch=stage_scratch,
+    )
+
+
+def _reusable_stage_scratch(source_stage, *, is_direct_insert: bool):
+    stage_scratch = getattr(source_stage, "factored_scratch", None)
+    if (
+        is_direct_insert
+        and stage_scratch is not None
+        and not stage_scratch.is_adopted
+        and not stage_scratch.is_released
+        and not stage_scratch.has_mutated_rows
+    ):
+        return stage_scratch
+    return None
+
+
+async def _prepare_prebuild_scratch(connection, copy_target, source_stage, *, is_direct_insert: bool):
+    reused_scratch = _reusable_stage_scratch(source_stage, is_direct_insert=is_direct_insert)
+    if reused_scratch is not None:
+        candidate_lock_key = _CANDIDATE_LOCK_PREFIX + copy_target.candidate_id
+        if not await _has_acquired_advisory_lock(connection, candidate_lock_key):
+            logger.info("factored_prebuild_skipped reason=lock_contended")
+            return None
+        return (reused_scratch.schema_name, reused_scratch.lock_key, candidate_lock_key), reused_scratch
+    acquired_entry = await _acquire_scratch_locks(connection, copy_target.candidate_id)
+    if acquired_entry is None:
+        logger.info("factored_prebuild_skipped reason=lock_contended")
+        return None
+    return acquired_entry, None
+
+
+async def _sweep_orphaned_factored_schemas(connection, source_stage) -> None:
+    active_stage_scratch = getattr(source_stage, "factored_scratch", None)
+    excluded_stage_schemas = (
+        frozenset({active_stage_scratch.schema_name}) if active_stage_scratch is not None else frozenset()
+    )
+    try:
+        await sweep_orphaned_factored_build_schemas(connection)
+        await sweep_orphaned_factored_stage_schemas(connection, exclude_schemas=excluded_stage_schemas)
+    except (asyncpg.PostgresError, TimeoutError) as error:
+        logger.warning("factored_build_scratch_sweep_failed error=%s", type(error).__name__)
+
+
+async def _prepare_prebuild_heaps(
+    connection, scratch_schema: str, candidate_id: str, source_stage, *, is_direct_insert: bool, is_reusing: bool
+) -> tuple[bool, float, int | None]:
+    if is_reusing:
+        return await _has_int_gin_opclass(connection), 0.0, None
+    return await _populate_scratch_factored_heaps(
+        connection,
+        _identifier(scratch_schema),
+        candidate_id,
+        source_stage,
+        is_direct_insert=is_direct_insert,
     )
 
 
@@ -823,30 +942,34 @@ async def prebuild_factored_composition_scratch(
     connection, copy_target, control_schema, source_stage, command_stage
 ) -> PrebuiltFactoredComposition | None:
     """Build factored indexes in parallel with coordinator provider-only prep in an isolated scratch schema."""
-    pool_factory = current_worker_pool_factory()
-    if pool_factory is None or not _is_idle_asyncpg(connection):
+    if not _is_idle_asyncpg(connection):
         logger.info("factored_prebuild_skipped reason=no_pool_or_not_idle")
         return None
-    try:
-        await sweep_orphaned_factored_build_schemas(connection)
-    except (asyncpg.PostgresError, TimeoutError) as error:
-        logger.warning("factored_build_scratch_sweep_failed error=%s", type(error).__name__)
+    await _sweep_orphaned_factored_schemas(connection, source_stage)
+    pool_factory = current_worker_pool_factory()
+    if pool_factory is None:
+        logger.info("factored_prebuild_skipped reason=no_pool_or_not_idle")
+        return None
     preflight = await _preflight_scratch_context(connection, copy_target, control_schema, source_stage, command_stage)
     if preflight is None:
         return None
-    acquired_entry = await _acquire_scratch_locks(connection, copy_target.candidate_id)
-    if acquired_entry is None:
-        logger.info("factored_prebuild_skipped reason=lock_contended")
+    is_direct_insert = _can_try_direct_factored_insert(connection, source_stage)
+    prepared_locks = await _prepare_prebuild_scratch(
+        connection, copy_target, source_stage, is_direct_insert=is_direct_insert
+    )
+    if prepared_locks is None:
         return None
+    acquired_entry, reused_scratch = prepared_locks
     scratch_schema, lock_key, candidate_lock_key = acquired_entry
+    is_reusing_stage_scratch = reused_scratch is not None
     try:
-        is_direct_insert = _can_try_direct_factored_insert(connection, source_stage)
-        has_int_gin, direct_elapsed, direct_rows = await _populate_scratch_factored_heaps(
+        has_int_gin, direct_elapsed, direct_rows = await _prepare_prebuild_heaps(
             connection,
-            _identifier(scratch_schema),
+            scratch_schema,
             copy_target.candidate_id,
             source_stage,
             is_direct_insert=is_direct_insert,
+            is_reusing=is_reusing_stage_scratch,
         )
         overlap_plan = _OverlapPlan(
             scratch_schema,
@@ -858,6 +981,7 @@ async def prebuild_factored_composition_scratch(
             is_direct_insert,
             direct_elapsed,
             direct_rows,
+            is_reusing_stage_scratch=is_reusing_stage_scratch,
         )
         await _run_overlap_and_finalize(connection, pool_factory, overlap_plan)
     except BaseException:
@@ -866,9 +990,10 @@ async def prebuild_factored_composition_scratch(
             scratch_schema,
             lock_key,
             candidate_lock_key=candidate_lock_key,
+            stage_scratch=reused_scratch,
         )
         raise
-    return _prebuilt_descriptor(acquired_entry, copy_target, preflight)
+    return _prebuilt_descriptor(acquired_entry, copy_target, preflight, stage_scratch=reused_scratch)
 
 
 async def has_adopted_prebuilt_factored_composition(
@@ -919,4 +1044,7 @@ async def has_adopted_prebuilt_factored_composition(
         raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
     async with build_settings_scope(connection):
         await _verify_factored_composition(connection, target_mem, target_sets, receipt)
+    if prebuilt.stage_scratch is not None:
+        prebuilt.stage_scratch.adopted_schema = copy_target.schema_name
+        prebuilt.stage_scratch.is_adopted = True
     return True

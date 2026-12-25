@@ -350,8 +350,10 @@ def _is_candidate_replay(candidate, recipes, receipt, approved_source, *, is_fac
 
 async def _stage_row_count(connection, stage, *, is_factored: bool) -> int:
     if is_factored:
+        from process.network_factored_membership import factored_stage_membership_relation
+
         return await connection.fetchval(
-            f'SELECT COALESCE(sum(membership_rows),0)::bigint FROM pg_temp."{stage.table_name}"'
+            f"SELECT COALESCE(sum(membership_rows),0)::bigint FROM {factored_stage_membership_relation(stage)}"
         )
     return await connection.fetchval(f'SELECT count(*) FROM pg_temp."{stage.table_name}"')
 
