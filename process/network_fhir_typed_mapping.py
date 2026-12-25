@@ -14,6 +14,7 @@ import asyncpg
 
 from process.network_address_projection import _identifier
 from process.network_approved_source_bindings import APPROVED_NETWORK_BINDINGS_SQL
+from process.network_factored_membership import _inserted_row_count
 from process.network_fhir_source_witness_contract import digest, source_origin
 from process.network_fhir_typed_contract import ADDRESS_FIELDS, PLAN_TIER_CONTRACT, POLICY, require
 from process.network_fhir_typed_office_lookup import (
@@ -62,7 +63,7 @@ def _native_mapping_class(class_name):
 
 
 _MAPPING_DDL = {
-    "provider_only": "network_id integer NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,evidence_id text NOT NULL,PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)",
+    "provider_only": "network_id integer NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,evidence_id text NOT NULL",
     "offices": "provider_id text NOT NULL,location_id uuid NOT NULL,address_key uuid NOT NULL,canonical_identity text NOT NULL,PRIMARY KEY(provider_id,location_id)",
     "memberships": "network_id integer NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,evidence_id text NOT NULL",
     "bindings": "provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,location_key text NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL,PRIMARY KEY(provider_system,provider_id,location_id)",
@@ -74,6 +75,7 @@ class TypedGraphMapping:
     source_stage: object
     table_names: dict
     metadata: dict
+    provider_only_rows: int | None = None
 
     def relation(self, kind):
         """Resolve a declared mapping relation in the current temporary workspace."""
@@ -861,7 +863,7 @@ async def _map_pair_pages(connection, stage, mapping, bindings, arguments):
             return totals_by_kind
 
 
-async def _map_provider_rows(connection, stage, mapping, bindings, arguments):
+async def _map_provider_rows(connection, stage, mapping, bindings, arguments) -> int | None:
     generation_parameter = "$" + str(len(arguments)) + "::text"
     stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
     if "provider_only_roles" in stage_names:
@@ -869,21 +871,21 @@ async def _map_provider_rows(connection, stage, mapping, bindings, arguments):
         async with optional_build_settings_scope(connection):
             has_provider_only = await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {provider_only_relation})")
             if not has_provider_only:
-                return
-            await connection.execute(
+                return 0
+            status = await connection.execute(
                 "INSERT INTO "
                 + mapping.relation("provider_only")
-                + " SELECT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
+                + " SELECT DISTINCT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
                 + generation_parameter
                 + ",CASE WHEN p.is_affiliation THEN 'OrganizationAffiliation' ELSE 'PractitionerRole' END,"
                 + "p.resource_id,p.network_source_key)::text,'UTF8')),'hex') FROM "
                 + provider_only_relation
                 + " p JOIN "
                 + _mapping_binding_rows(bindings)
-                + " b ON b.source_key=p.network_source_key ON CONFLICT DO NOTHING",
+                + " b ON b.source_key=p.network_source_key",
                 *arguments,
             )
-        return
+        return _inserted_row_count(status)
     origin = source_origin(stage.document["origin"])
     cells_relation = stage.relation("cells")
     async with optional_build_settings_scope(connection):
@@ -893,27 +895,28 @@ async def _map_provider_rows(connection, stage, mapping, bindings, arguments):
             "AND active IS DISTINCT FROM false AND cardinality(location_refs)=0 AND cardinality(network_refs)>0)"
         )
         if not has_provider_only:
-            return
+            return 0
         provider_sql = (
             PLAN_TIER_SET_PROVIDER_ONLY_SQL
             if stage.document["contract"] == PLAN_TIER_CONTRACT
             else SET_PROVIDER_ONLY_SQL
         ).replace("{cells}", cells_relation)
         provider_sql = re.sub(r"\$(\d+)", lambda match: "$" + str(int(match[1]) + len(arguments)), provider_sql)
-        await connection.execute(
+        status = await connection.execute(
             "INSERT INTO "
             + mapping.relation("provider_only")
-            + " SELECT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
+            + " SELECT DISTINCT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
             + generation_parameter
             + ",p.resource_type,p.resource_id,p.network_source_key)::text,'UTF8')),'hex') FROM ("
             + provider_sql
             + ") p JOIN "
             + _mapping_binding_rows(bindings)
-            + " b ON b.source_key=p.network_source_key ON CONFLICT DO NOTHING",
+            + " b ON b.source_key=p.network_source_key",
             *arguments,
             origin.source_uri.rstrip("/"),
             date.fromisoformat(stage.document["membership_as_of"]),
         )
+    return _inserted_row_count(status)
 
 
 async def _require_mapping_counts(connection, stage, mapping, totals, *, matched_office_count: int | None = None):
@@ -1069,7 +1072,7 @@ async def _finalize_mapping_record(
     """Map provider-only rows, verify counters, build mapping metadata, and release office staging."""
     mapping, approval, generation, arguments, bindings = prepared
     stage, approved_source = mapping.source_stage, approval.approved_source
-    await _map_provider_rows(connection, stage, mapping, bindings, arguments)
+    mapping.provider_only_rows = await _map_provider_rows(connection, stage, mapping, bindings, arguments)
     if isinstance(bindings, _PreparedBindingRows) and is_phase_pinned(connection):
         await connection.execute("DROP TABLE IF EXISTS " + bindings.relation)
     office_counts = await _require_mapping_counts(
