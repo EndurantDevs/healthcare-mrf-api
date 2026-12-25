@@ -601,8 +601,8 @@ async def _create_fhir_catalog_indexes_sequential(
                 await connection.execute(statement)
                 built_index_count += 1
             await connection.execute(f"ANALYZE {namespace}.{table}")
-        # The document grouping sorts every edge once; keep it in memory instead of spilling.
-        await connection.execute("SET LOCAL work_mem = '256MB'")
+        # Keep derived summary and rollup hash aggregations in memory to reduce spilling.
+        await connection.execute("SET LOCAL work_mem = '512MB'")
         create, *summary = network_company_sql(namespace, trigram_schema=trigram)
         await connection.execute(create)
         await connection.execute(

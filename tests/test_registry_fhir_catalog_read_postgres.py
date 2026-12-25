@@ -196,7 +196,7 @@ async def _read(fixture, query=None, policy=None, network_id=None, *, control_sc
                     network_id=network_id,
                 )
             )
-    assert pages[0] == pages[1]
+    assert pages[0] == pages[1] == pages[2]
     return pages[1]
 
 
@@ -1143,3 +1143,57 @@ async def test_rollup_merges_the_plan_variants_of_one_key(catalog_database):
         "WHERE network_id=8 AND company_search='carrier rollup'"
     )
     assert [row["relationship_count"] for row in rollup_rows] == [10]
+
+
+@pytest.mark.asyncio
+async def test_summary_hash_prefilter_handles_numeric_equivalence_manual_sharing_and_empty(catalog_database):
+    """Hash-prefiltered summary preserves JSONB numeric equality, manual-sourced sharing, and empty catalogs."""
+    fixture = catalog_database
+    binding_id = UUID(binding_document()["binding_id"])
+    namespace = '"' + fixture.metadata + '"'
+    # Valid manual edge sharing the seeded sourced document must mark both keys shared_documents=True.
+    await fixture.connection.execute(
+        f"INSERT INTO {namespace}.registry_fhir_catalog_relationship "
+        "(metadata_generation,relationship_id,network_id,source_id,source_generation,binding_id,company_id,"
+        "group_id,company_search,plan_search,document_json) "
+        f"SELECT metadata_generation,$1,network_id,'registry-manual',source_generation,NULL,company_id,"
+        "group_id,company_search,plan_search,(document_json - 'relationship_id') || jsonb_build_object('relationship_id',$1::text) "
+        f"FROM {namespace}.registry_fhir_catalog_relationship WHERE network_id=7 ORDER BY relationship_id LIMIT 1",
+        "3" * 64,
+    )
+    await _read(fixture, network_id=7)
+    # Same-key duplicate with JSONB 1 vs 1.0 must collapse to 1 row keeping the minimum relationship_id.
+    await _edge(
+        fixture, 7, relationship_document() | {"relationship_id": "1" * 64, "tier_rank": 1}, binding_id=binding_id
+    )
+    await fixture.connection.execute(
+        f"INSERT INTO {namespace}.registry_fhir_catalog_relationship "
+        "(metadata_generation,relationship_id,network_id,source_id,source_generation,binding_id,company_id,"
+        "group_id,company_search,plan_search,document_json) "
+        f"SELECT metadata_generation,$1,network_id,source_id,source_generation,binding_id,company_id,"
+        "group_id,company_search,plan_search,(document_json - 'relationship_id' - 'tier_rank') "
+        "|| jsonb_build_object('relationship_id',$1::text) || '{\"tier_rank\":1.0}'::jsonb "
+        f"FROM {namespace}.registry_fhir_catalog_relationship WHERE relationship_id=$2",
+        "2" * 64,
+        "1" * 64,
+    )
+    await _summarize(fixture)
+    summary_rows = await fixture.connection.fetch(
+        f"SELECT source_id,relationship_count,shared_documents,first_relationship_ids "
+        f"FROM {namespace}.{NETWORK_COMPANY_TABLE} WHERE network_id=7 ORDER BY source_id"
+    )
+    assert [
+        (summary["source_id"], summary["relationship_count"], summary["shared_documents"]) for summary in summary_rows
+    ] == [
+        ("registry-manual", 1, True),
+        ("sample-fhir", 2, True),
+    ]
+    assert (
+        "1" * 64 in summary_rows[1]["first_relationship_ids"]
+        and "2" * 64 not in summary_rows[1]["first_relationship_ids"]
+    )
+    # Empty relationship table must produce empty summary and rollup cleanly without CHECK violations.
+    await fixture.connection.execute(f"DELETE FROM {namespace}.registry_fhir_catalog_relationship")
+    await _summarize(fixture)
+    assert await fixture.connection.fetchval(f"SELECT count(*) FROM {namespace}.{NETWORK_COMPANY_TABLE}") == 0
+    assert await fixture.connection.fetchval(f"SELECT count(*) FROM {namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}") == 0
