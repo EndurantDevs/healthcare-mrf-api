@@ -4,6 +4,7 @@
 import asyncio
 import importlib
 import re
+import time
 from collections import Counter
 from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass
@@ -16,7 +17,13 @@ from process.network_address_projection import _identifier
 from process.network_approved_source_bindings import APPROVED_NETWORK_BINDINGS_SQL
 from process.network_factored_membership import _inserted_row_count
 from process.network_fhir_source_witness_contract import digest, source_origin
-from process.network_fhir_typed_contract import ADDRESS_FIELDS, PLAN_TIER_CONTRACT, POLICY, require
+from process.network_fhir_typed_contract import (
+    ADDRESS_FIELDS,
+    CANONICALIZER_VERSION,
+    PLAN_TIER_CONTRACT,
+    POLICY,
+    require,
+)
 from process.network_fhir_typed_office_lookup import (
     VerifiedOfficeMatches,
     _parse_insert_count,
@@ -919,8 +926,21 @@ async def _map_provider_rows(connection, stage, mapping, bindings, arguments) ->
     return _inserted_row_count(status)
 
 
-async def _require_mapping_counts(connection, stage, mapping, totals, *, matched_office_count: int | None = None):
-    if matched_office_count is None:
+async def _require_mapping_counts(
+    connection,
+    stage,
+    mapping,
+    totals,
+    *,
+    matched_office_count: int | None = None,
+    missing_office_count: int | None = None,
+):
+    if matched_office_count is not None and missing_office_count is not None:
+        office_count_by_field = {
+            "matched_offices": matched_office_count,
+            "missing_offices": missing_office_count,
+        }
+    elif matched_office_count is None:
         office_count_by_field = await connection.fetchrow(
             "SELECT matched_offices,(SELECT count(*) FROM "
             + mapping.relation("offices")
@@ -1067,7 +1087,14 @@ async def _prepare_mapping_offices(
 
 
 async def _finalize_mapping_record(
-    connection, prepared, totals, address_source, *, has_membership_stage, matched_office_count: int | None = None
+    connection,
+    prepared,
+    totals,
+    address_source,
+    *,
+    has_membership_stage,
+    matched_office_count: int | None = None,
+    missing_office_count: int | None = None,
 ):
     """Map provider-only rows, verify counters, build mapping metadata, and release office staging."""
     mapping, approval, generation, arguments, bindings = prepared
@@ -1076,11 +1103,16 @@ async def _finalize_mapping_record(
     if isinstance(bindings, _PreparedBindingRows) and is_phase_pinned(connection):
         await connection.execute("DROP TABLE IF EXISTS " + bindings.relation)
     office_counts = await _require_mapping_counts(
-        connection, stage, mapping, totals, matched_office_count=matched_office_count
+        connection,
+        stage,
+        mapping,
+        totals,
+        matched_office_count=matched_office_count,
+        missing_office_count=missing_office_count,
     )
     mapping.metadata = {
         "office_policy": POLICY,
-        "canonicalizer_version": 2,
+        "canonicalizer_version": CANONICALIZER_VERSION,
         "catalog_generation": generation,
         "approved_revision": approved_source.approved_revision,
         "approved_generation_sha256": approved_source.generation_id,
@@ -1090,30 +1122,43 @@ async def _finalize_mapping_record(
     mapping.metadata["counters"]["strict_pair_rows"] = mapping.metadata["counters"].pop("pair_rows")
     mapping.metadata["mapping_sha256"] = digest(mapping.metadata)
     mapping.require_ready()
-    if has_membership_stage:
+    if has_membership_stage and missing_office_count is None:
         # Truncate in the allocating savepoint to release the relation's storage now.
         await connection.execute("TRUNCATE " + mapping.relation("offices"))
     return mapping
 
 
-async def _finish_mapping(connection, prepared, address_source, matches, control_schema, *, factored_interner=None):
+async def _finish_mapping(
+    connection, prepared, address_source, matches, control_schema, *, factored_interner=None, reused_counts=None
+):
     mapping, approval, generation, arguments, bindings = prepared
     stage = mapping.source_stage
-    await _match_offices(connection, mapping, address_source, matches)
-    if (
-        not isinstance(matches, VerifiedOfficeMatches)
-        and phase_address_descriptor(connection, address_source) is not None
-    ):
-        # Pair and provider mapping read no addresses; a large graph must not hold their locks.
-        await commit_phase(connection)
+    if reused_counts is None:
+        await _match_offices(connection, mapping, address_source, matches)
+        if (
+            not isinstance(matches, VerifiedOfficeMatches)
+            and phase_address_descriptor(connection, address_source) is not None
+        ):
+            # Pair and provider mapping read no addresses; a large graph must not hold their locks.
+            await commit_phase(connection)
     totals = await _map_pair_rows(connection, stage, mapping, bindings, arguments, factored_interner=factored_interner)
-    return await _finalize_mapping_record(connection, prepared, totals, address_source, has_membership_stage=False)
+    matched_count, missing_count = reused_counts if reused_counts is not None else (None, None)
+    return await _finalize_mapping_record(
+        connection,
+        prepared,
+        totals,
+        address_source,
+        has_membership_stage=False,
+        matched_office_count=matched_count,
+        missing_office_count=missing_count,
+    )
 
 
-_FROZEN_FACT_READERS = 3
-_OFFICE_INPUT_READERS = 2
-# Graphs at or above 1M pair rows run office extraction solo to avoid holding two large collector buffers.
+_FROZEN_FACT_READERS = 4
+_OFFICE_INPUT_READERS = 4
+# Delta collectors at or above 1M pair rows run solo; total concurrent in-flight pair rows stay bounded at 4M.
 _OFFICE_PREFETCH_SOLO_PAIR_ROWS = 1_000_000
+_OFFICE_PREFETCH_MAX_IN_FLIGHT_PAIR_ROWS = 4_000_000
 
 
 async def _cancel_and_drain_tasks(pending_tasks):
@@ -1135,8 +1180,10 @@ async def _cancel_and_drain_prefetch(in_flight_by_index):
     await _cancel_and_drain_tasks(entry[0] for entry in in_flight_by_index.values())
 
 
-async def _admit_pipelined_graph(connection, pool, selected, address_source, matches, mapper_cls):
-    """Match offices on coordinator and launch frozen-graph streaming on an auxiliary reader."""
+async def _admit_pipelined_graph(
+    connection, pool, selected, address_source, matches, mapper_cls, *, reused_counts=None
+):
+    """Match offices on coordinator (unless pre-populated from predecessor) and launch frozen-graph streaming."""
     from process.network_fhir_typed_hyperedge_mapping import (
         has_streamed_frozen_graph_on_pool,
         is_frozen_typed_capture_stage,
@@ -1146,17 +1193,21 @@ async def _admit_pipelined_graph(connection, pool, selected, address_source, mat
     stage = mapping.source_stage
     stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
     is_native_frozen_hyperedge = "roles" in stage_names and is_frozen_typed_capture_stage(stage)
-    matched_office_count = await _match_offices(
-        connection, mapping, address_source, matches, drop_bindings_pk=is_native_frozen_hyperedge
-    )
+    if reused_counts is not None:
+        matched_office_count, missing_office_count = reused_counts
+    else:
+        matched_office_count = await _match_offices(
+            connection, mapping, address_source, matches, drop_bindings_pk=is_native_frozen_hyperedge
+        )
+        missing_office_count = None
     if not is_native_frozen_hyperedge:
-        return None, None, selected, matched_office_count
+        return None, None, selected, matched_office_count, missing_office_count
     mapper = mapper_cls(arguments[-1])
     await _load_pair_mapper_inputs(connection, mapping, bindings, arguments, mapper)
     if mapper.approved_count() == 0 or (mapper.office_binding_count() == 0 and not mapper.has_duplicate_approved()):
-        return None, mapper, selected, matched_office_count
+        return None, mapper, selected, matched_office_count, missing_office_count
     task = asyncio.create_task(has_streamed_frozen_graph_on_pool(pool, stage, mapper))
-    return task, mapper, selected, matched_office_count
+    return task, mapper, selected, matched_office_count, missing_office_count
 
 
 async def _drain_pipelined_graph(connection, entry, factored_interner):
@@ -1167,7 +1218,7 @@ async def _drain_pipelined_graph(connection, entry, factored_interner):
         unmatched_hyperedge_totals,
     )
 
-    task, mapper, selected, _matched_office_count = entry
+    task, mapper, selected, _matched_office_count, _missing_office_count = entry
     mapping, _approval, _generation, arguments, bindings = selected
     stage = mapping.source_stage
     if task is not None:
@@ -1184,16 +1235,17 @@ async def _drain_pipelined_graph(connection, entry, factored_interner):
     return await _map_pair_rows(connection, stage, mapping, bindings, arguments, factored_interner=factored_interner)
 
 
+@dataclass(frozen=True, slots=True)
+class _PipelinedBatchOptions:
+    has_membership_stage: bool
+    factored_interner: object
+    pool_factory: object
+    mapper_cls: object
+    reused_counts_by_index: dict[int, tuple[int, int]]
+
+
 async def _finish_mapping_batch_pipelined(
-    connection,
-    prepared_mappings,
-    address_source,
-    matches,
-    *,
-    has_membership_stage,
-    factored_interner,
-    pool_factory,
-    mapper_cls,
+    connection, prepared_mappings, address_source, matches, options: _PipelinedBatchOptions
 ):
     """Overlap frozen hyperedge reads across workers while draining interning in exact recipe order."""
     from process.network_phase_transactions import disable_coordinator_timeouts
@@ -1202,23 +1254,30 @@ async def _finish_mapping_batch_pipelined(
     mappings = []
     in_flight_by_index = {}
     next_submit = 0
-    async with pool_factory(max_workers=_FROZEN_FACT_READERS) as pool:
+    async with options.pool_factory(max_workers=_FROZEN_FACT_READERS) as pool:
         try:
             for drain_idx in range(len(prepared_mappings)):
                 while next_submit < len(prepared_mappings) and len(in_flight_by_index) < _FROZEN_FACT_READERS:
                     in_flight_by_index[next_submit] = await _admit_pipelined_graph(
-                        connection, pool, prepared_mappings[next_submit], address_source, matches, mapper_cls
+                        connection,
+                        pool,
+                        prepared_mappings[next_submit],
+                        address_source,
+                        matches,
+                        options.mapper_cls,
+                        reused_counts=options.reused_counts_by_index.get(next_submit),
                     )
                     next_submit += 1
                 entry = in_flight_by_index.pop(drain_idx)
-                totals = await _drain_pipelined_graph(connection, entry, factored_interner)
+                totals = await _drain_pipelined_graph(connection, entry, options.factored_interner)
                 mapped = await _finalize_mapping_record(
                     connection,
                     entry[2],
                     totals,
                     address_source,
-                    has_membership_stage=has_membership_stage,
+                    has_membership_stage=options.has_membership_stage,
                     matched_office_count=entry[3],
+                    missing_office_count=entry[4],
                 )
                 entry = None
                 mappings.append(mapped)
@@ -1229,57 +1288,102 @@ async def _finish_mapping_batch_pipelined(
     return mappings
 
 
-async def _finish_mapping_batch(
-    connection, prepared_mappings, address_source, matches, control_schema, *, has_membership_stage, factored_interner
-):
-    from process.network_phase_transactions import current_worker_pool_factory
+@dataclass(frozen=True, slots=True)
+class _SequentialBatchOptions:
+    has_membership_stage: bool
+    factored_interner: object
+    is_batch_verified: bool
+    reused_by_index: dict[int, tuple[int, int]]
 
-    if isinstance(matches, VerifiedOfficeMatches) and phase_address_descriptor(connection, address_source) is not None:
-        # Batch verification already finished reading the address heap; release its locks before per-graph work.
-        await commit_phase(connection)
-    pool_factory = current_worker_pool_factory()
-    mapper_cls = _native_mapping_class("TypedHyperedgeMapper") if factored_interner is not None else None
-    if (
-        factored_interner is not None
-        and isinstance(matches, VerifiedOfficeMatches)
-        and isinstance(connection, asyncpg.Connection)
-        and pool_factory is not None
-        and mapper_cls is not None
-        and hasattr(mapper_cls, "finish_factored")
-        and len(prepared_mappings) > 1
-    ):
-        return await _finish_mapping_batch_pipelined(
-            connection,
-            prepared_mappings,
-            address_source,
-            matches,
-            has_membership_stage=has_membership_stage,
-            factored_interner=factored_interner,
-            pool_factory=pool_factory,
-            mapper_cls=mapper_cls,
-        )
+
+async def _finish_mapping_batch_sequential(
+    connection,
+    prepared_mappings,
+    address_source,
+    matches,
+    control_schema,
+    options: _SequentialBatchOptions,
+):
+    """Finish mapped graphs sequentially in recipe order, releasing address locks between non-verified graphs."""
     mappings = []
-    for selected in prepared_mappings:
+    for idx, selected in enumerate(prepared_mappings):
+        reused_counts = options.reused_by_index.get(idx)
         mapped = await _finish_mapping(
             connection,
             selected,
             address_source,
             matches,
             control_schema,
-            factored_interner=factored_interner,
+            factored_interner=options.factored_interner,
+            reused_counts=reused_counts,
         )
-        if has_membership_stage:
+        if options.has_membership_stage and reused_counts is None:
             # Truncate in the allocating savepoint to release the relation's storage now.
             await connection.execute("TRUNCATE " + mapped.relation("offices"))
         mappings.append(mapped)
         await network_source_mapped()
         if (
-            not isinstance(matches, VerifiedOfficeMatches)
+            reused_counts is None
+            and not options.is_batch_verified
             and phase_address_descriptor(connection, address_source) is not None
         ):
             # A pinned build releases the address tables between graphs; the next graph re-resolves them.
             await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
     return mappings
+
+
+async def _finish_mapping_batch(
+    connection,
+    prepared_mappings,
+    address_source,
+    matches,
+    control_schema,
+    *,
+    has_membership_stage,
+    factored_interner,
+    reused_counts_by_index=None,
+):
+    """Finalize one prepared batch through either pipelined hyperedge workers or sequential mapping."""
+    from process.network_phase_transactions import current_worker_pool_factory
+
+    reused_by_index = reused_counts_by_index or {}
+    has_all_reused = len(reused_by_index) == len(prepared_mappings)
+    is_batch_verified = isinstance(matches, VerifiedOfficeMatches) or has_all_reused
+    if is_batch_verified and phase_address_descriptor(connection, address_source) is not None:
+        # Batch verification already finished reading the address heap; release its locks before per-graph work.
+        await commit_phase(connection)
+    pool_factory = current_worker_pool_factory()
+    mapper_cls = _native_mapping_class("TypedHyperedgeMapper") if factored_interner is not None else None
+    if (
+        factored_interner is not None
+        and is_batch_verified
+        and isinstance(connection, asyncpg.Connection)
+        and pool_factory is not None
+        and mapper_cls is not None
+        and hasattr(mapper_cls, "finish_factored")
+        and len(prepared_mappings) > 1
+    ):
+        options = _PipelinedBatchOptions(
+            has_membership_stage=has_membership_stage,
+            factored_interner=factored_interner,
+            pool_factory=pool_factory,
+            mapper_cls=mapper_cls,
+            reused_counts_by_index=reused_by_index,
+        )
+        return await _finish_mapping_batch_pipelined(connection, prepared_mappings, address_source, matches, options)
+    return await _finish_mapping_batch_sequential(
+        connection,
+        prepared_mappings,
+        address_source,
+        matches,
+        control_schema,
+        _SequentialBatchOptions(
+            has_membership_stage=has_membership_stage,
+            factored_interner=factored_interner,
+            is_batch_verified=is_batch_verified,
+            reused_by_index=reused_by_index,
+        ),
+    )
 
 
 @dataclass
@@ -1290,6 +1394,7 @@ class _OfficePrefetchContext:
     pool_factory: object
     collector_cls: object
     stack: AsyncExitStack
+    predecessor_reuse: object | None = None
     pool: object | None = None
     first_office_name: str | None = None
 
@@ -1299,14 +1404,17 @@ class _OfficePrefetchEntry:
     task: object | None
     prepared: tuple
     approved_keys: list | None
-    is_large: bool = False
+    pair_rows: int = 0
+    is_large_delta: bool = False
+    is_reused: bool = False
+    empty_reused_counts: tuple[int, int] | None = None
 
 
-def _is_large_office_stage(stage) -> bool:
+def _stage_pair_rows(stage) -> int:
     document = getattr(stage, "document", None)
     counts = document.get("counts") if isinstance(document, dict) else None
     pair_rows = counts.get("pair_rows", 0) if isinstance(counts, dict) else 0
-    return isinstance(pair_rows, int) and pair_rows >= _OFFICE_PREFETCH_SOLO_PAIR_ROWS
+    return pair_rows if isinstance(pair_rows, int) and pair_rows > 0 else 0
 
 
 async def _ensure_prefetch_pool(context: _OfficePrefetchContext):
@@ -1320,11 +1428,12 @@ async def _ensure_prefetch_pool(context: _OfficePrefetchContext):
 
 
 async def _admit_office_input(context: _OfficePrefetchContext, mapping_input, index: int) -> _OfficePrefetchEntry:
-    """Prepare one graph's workspace and prefetch frozen hyperedge office candidates on pool."""
+    """Prepare one graph's workspace and prefetch frozen hyperedge office candidates or reused bindings on pool."""
     from process.network_fhir_typed_hyperedge_mapping import (
         is_frozen_typed_capture_stage,
         stream_hyperedge_office_inputs_on_pool,
     )
+    from process.network_fhir_typed_predecessor_offices import stream_reused_hyperedge_bindings_on_pool
 
     stage, approval, names = mapping_input
     shared_office = context.first_office_name if names is None and index > 0 else None
@@ -1342,29 +1451,56 @@ async def _admit_office_input(context: _OfficePrefetchContext, mapping_input, in
     stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
     if names is None and "roles" in stage_names and is_frozen_typed_capture_stage(stage):
         approved_keys = await _approved_office_keys(context.connection, approved)
+        predecessor = context.predecessor_reuse
+        expected_counts = predecessor.expected_counts_by_index.get(index) if predecessor is not None else None
         if not approved_keys:
-            return _OfficePrefetchEntry(None, prepared, None)
+            empty_reused = (0, 0) if expected_counts == (0, 0) else None
+            return _OfficePrefetchEntry(None, prepared, None, empty_reused_counts=empty_reused)
         pool = await _ensure_prefetch_pool(context)
+        pair_rows = _stage_pair_rows(stage)
+        if expected_counts is not None:
+            task = asyncio.create_task(
+                stream_reused_hyperedge_bindings_on_pool(pool, stage, approved_keys, predecessor, expected_counts)
+            )
+            return _OfficePrefetchEntry(task, prepared, approved_keys, pair_rows=pair_rows, is_reused=True)
         task = asyncio.create_task(
             stream_hyperedge_office_inputs_on_pool(pool, stage, approved_keys, context.collector_cls)
         )
-        return _OfficePrefetchEntry(task, prepared, approved_keys, is_large=_is_large_office_stage(stage))
+        return _OfficePrefetchEntry(
+            task,
+            prepared,
+            approved_keys,
+            pair_rows=pair_rows,
+            is_large_delta=pair_rows >= _OFFICE_PREFETCH_SOLO_PAIR_ROWS,
+        )
     await _office_inputs(context.connection, stage, prepared[0], approved)
     return _OfficePrefetchEntry(None, prepared, None)
 
 
 async def _drain_office_input(connection, entry: _OfficePrefetchEntry, collector_cls):
-    """Await one prefetched office collector and binary-COPY new offices onto coordinator."""
+    """Await one prefetched office collector or reused binding stream and load rows onto coordinator."""
     from process.network_fhir_typed_hyperedge_mapping import (
         copy_office_inputs_bytes,
         hyperedge_office_inputs_native,
     )
+    from process.network_fhir_typed_predecessor_offices import has_copied_reused_bindings_chunks
 
     if entry.task is None:
-        return entry.prepared
+        return entry.prepared, entry.empty_reused_counts
     # Await directly so parent cancellation stops visibility checks before COPY or Rust finalization begins.
-    result = await entry.task
-    if result is None:
+    streamed = await entry.task
+    if entry.is_reused:
+        if streamed is not None:
+            copy_chunks, expected_matched, expected_missing = streamed
+            if await has_copied_reused_bindings_chunks(
+                connection,
+                entry.prepared[0],
+                copy_chunks,
+                expected_matched,
+                binding_columns=BINDING_COLUMNS,
+                drop_pk_fn=_drop_primary_key_constraint,
+            ):
+                return entry.prepared, (expected_matched, expected_missing)
         await hyperedge_office_inputs_native(
             connection,
             entry.prepared[0].source_stage,
@@ -1373,20 +1509,47 @@ async def _drain_office_input(connection, entry: _OfficePrefetchEntry, collector
             collector_cls,
             known_empty=True,
         )
-        return entry.prepared
-    copy_bytes, new_count = result
+        return entry.prepared, None
+    if streamed is None:
+        await hyperedge_office_inputs_native(
+            connection,
+            entry.prepared[0].source_stage,
+            entry.prepared[0],
+            entry.approved_keys,
+            collector_cls,
+            known_empty=True,
+        )
+        return entry.prepared, None
+    copy_bytes, new_count = streamed
     await copy_office_inputs_bytes(connection, entry.prepared[0], copy_bytes, new_count)
-    return entry.prepared
+    return entry.prepared, None
+
+
+def _can_admit_concurrent_office_prefetch(
+    context: _OfficePrefetchContext,
+    inputs,
+    in_flight_by_index: dict[int, _OfficePrefetchEntry],
+    next_submit: int,
+) -> bool:
+    if not in_flight_by_index:
+        return True
+    if any(entry.is_large_delta for entry in in_flight_by_index.values()):
+        return False
+    next_pair_rows = _stage_pair_rows(inputs[next_submit][0])
+    is_next_reused = (
+        context.predecessor_reuse is not None and next_submit in context.predecessor_reuse.expected_counts_by_index
+    )
+    if not is_next_reused and next_pair_rows >= _OFFICE_PREFETCH_SOLO_PAIR_ROWS:
+        return False
+    in_flight_pair_rows = sum(entry.pair_rows for entry in in_flight_by_index.values())
+    return in_flight_pair_rows + next_pair_rows <= _OFFICE_PREFETCH_MAX_IN_FLIGHT_PAIR_ROWS
 
 
 async def _fill_office_prefetch_window(
     context: _OfficePrefetchContext, inputs, in_flight_by_index: dict[int, _OfficePrefetchEntry], next_submit: int
 ) -> int:
     while next_submit < len(inputs) and len(in_flight_by_index) < _OFFICE_INPUT_READERS:
-        if in_flight_by_index and (
-            _is_large_office_stage(inputs[next_submit][0])
-            or any(entry.is_large for entry in in_flight_by_index.values())
-        ):
+        if not _can_admit_concurrent_office_prefetch(context, inputs, in_flight_by_index, next_submit):
             break
         in_flight_by_index[next_submit] = await _admit_office_input(context, inputs[next_submit], next_submit)
         next_submit += 1
@@ -1394,7 +1557,15 @@ async def _fill_office_prefetch_window(
 
 
 async def _prepare_mapping_batch_pipelined(
-    connection, inputs, control_schema, *, membership_table, pool_factory, collector_cls
+    connection,
+    inputs,
+    control_schema,
+    *,
+    membership_table,
+    pool_factory,
+    collector_cls,
+    predecessor_reuse=None,
+    reused_counts_by_index: dict[int, tuple[int, int]] | None = None,
 ):
     """Overlap committed hyperedge office reads across workers while preserving recipe order."""
     prepared_mappings = []
@@ -1408,13 +1579,17 @@ async def _prepare_mapping_batch_pipelined(
             pool_factory=pool_factory,
             collector_cls=collector_cls,
             stack=stack,
+            predecessor_reuse=predecessor_reuse,
         )
         try:
             for drain_idx in range(len(inputs)):
                 next_submit = await _fill_office_prefetch_window(context, inputs, in_flight_by_index, next_submit)
-                prepared_mappings.append(
-                    await _drain_office_input(connection, in_flight_by_index[drain_idx], collector_cls)
+                prepared_item, reused_counts = await _drain_office_input(
+                    connection, in_flight_by_index[drain_idx], collector_cls
                 )
+                prepared_mappings.append(prepared_item)
+                if reused_counts is not None and reused_counts_by_index is not None:
+                    reused_counts_by_index[drain_idx] = reused_counts
                 in_flight_by_index.pop(drain_idx)
         except BaseException:
             await _cancel_and_drain_tasks(entry.task for entry in in_flight_by_index.values())
@@ -1422,7 +1597,65 @@ async def _prepare_mapping_batch_pipelined(
     return prepared_mappings
 
 
-async def _prepare_mapping_batch_inputs(connection, inputs, control_schema, *, membership_table):
+async def _prepare_mapping_batch_sequential(
+    connection,
+    inputs,
+    control_schema,
+    *,
+    membership_table,
+    predecessor_reuse=None,
+    reused_counts_by_index: dict[int, tuple[int, int]] | None = None,
+):
+    """Prepare mapping workspaces sequentially, reusing verified predecessor bindings when eligible."""
+    from process.network_fhir_typed_hyperedge_mapping import is_frozen_typed_capture_stage
+    from process.network_fhir_typed_predecessor_offices import has_inserted_reused_hyperedge_bindings
+
+    prepared_mappings = []
+    for idx, (stage, approval, names) in enumerate(inputs):
+        shared_office = prepared_mappings[0][0].table_names["offices"] if names is None and prepared_mappings else None
+        prepared_item, approved = await _prepare_mapping_workspace(
+            connection,
+            stage,
+            approval,
+            names,
+            control_schema,
+            membership_table=membership_table,
+            shared_office=shared_office,
+        )
+        expected_counts = (
+            predecessor_reuse.expected_counts_by_index.get(idx)
+            if predecessor_reuse is not None and names is None and isinstance(connection, asyncpg.Connection)
+            else None
+        )
+        stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
+        if expected_counts is not None and "roles" in stage_names and is_frozen_typed_capture_stage(stage):
+            approved_keys = await _approved_office_keys(connection, approved)
+            if not approved_keys and expected_counts == (0, 0):
+                if reused_counts_by_index is not None:
+                    reused_counts_by_index[idx] = expected_counts
+                prepared_mappings.append(prepared_item)
+                continue
+            if approved_keys and await has_inserted_reused_hyperedge_bindings(
+                connection, stage, prepared_item[0], approved_keys, predecessor_reuse, expected_counts
+            ):
+                if reused_counts_by_index is not None:
+                    reused_counts_by_index[idx] = expected_counts
+                prepared_mappings.append(prepared_item)
+                continue
+        await _office_inputs(connection, stage, prepared_item[0], approved)
+        prepared_mappings.append(prepared_item)
+    return prepared_mappings
+
+
+async def _prepare_mapping_batch_inputs(
+    connection,
+    inputs,
+    control_schema,
+    *,
+    membership_table,
+    predecessor_reuse=None,
+    reused_counts_by_index: dict[int, tuple[int, int]] | None = None,
+):
     """Prepare mapping workspaces and offices, overlapping frozen hyperedge reads when eligible."""
     from process.network_phase_transactions import current_worker_pool_factory
 
@@ -1434,7 +1667,7 @@ async def _prepare_mapping_batch_inputs(connection, inputs, control_schema, *, m
         and pool_factory is not None
         and collector_cls is not None
         and isinstance(connection, asyncpg.Connection)
-        and len(inputs) > 1
+        and (len(inputs) > 1 or predecessor_reuse is not None)
     ):
         return await _prepare_mapping_batch_pipelined(
             connection,
@@ -1443,22 +1676,17 @@ async def _prepare_mapping_batch_inputs(connection, inputs, control_schema, *, m
             membership_table=membership_table,
             pool_factory=pool_factory,
             collector_cls=collector_cls,
+            predecessor_reuse=predecessor_reuse,
+            reused_counts_by_index=reused_counts_by_index,
         )
-    prepared_mappings = []
-    for stage, approval, names in inputs:
-        shared_office = prepared_mappings[0][0].table_names["offices"] if names is None and prepared_mappings else None
-        prepared_mappings.append(
-            await _prepare_mapping_offices(
-                connection,
-                stage,
-                approval,
-                names,
-                control_schema,
-                membership_table=membership_table,
-                shared_office=shared_office,
-            )
-        )
-    return prepared_mappings
+    return await _prepare_mapping_batch_sequential(
+        connection,
+        inputs,
+        control_schema,
+        membership_table=membership_table,
+        predecessor_reuse=predecessor_reuse,
+        reused_counts_by_index=reused_counts_by_index,
+    )
 
 
 async def map_typed_graph_batch(
@@ -1470,26 +1698,48 @@ async def map_typed_graph_batch(
     control_schema=None,
     membership_table=None,
     factored_interner=None,
+    predecessor_reuse=None,
 ):
     """Resolve every approved office before scanning the pinned address snapshot once for this batch."""
     from process.network_fhir_typed_office_lookup import typed_office_lookup
+    from process.network_fhir_typed_predecessor_offices import delta_lookup_office_names
+    from process.registry_network_import_progress import log_substep_elapsed
 
     require(bool(inputs), "mapping_inputs")
     has_membership_stage = membership_table is not None
     async with phase_savepoint(connection):
+        prep_started = time.monotonic()
+        reused_counts_by_index: dict[int, tuple[int, int]] = {}
         prepared_mappings = await _prepare_mapping_batch_inputs(
-            connection, inputs, control_schema, membership_table=membership_table
+            connection,
+            inputs,
+            control_schema,
+            membership_table=membership_table,
+            predecessor_reuse=predecessor_reuse,
+            reused_counts_by_index=reused_counts_by_index,
         )
-        office_names = [selected[0].table_names["offices"] for selected in prepared_mappings]
+        lookup_office_names = delta_lookup_office_names(prepared_mappings, reused_counts_by_index)
+        if reused_counts_by_index:
+            log_substep_elapsed(
+                "office_batch_prepare",
+                time.monotonic() - prep_started,
+                metrics={
+                    "reused_graphs": len(reused_counts_by_index),
+                    "delta_graphs": len(prepared_mappings) - len(reused_counts_by_index),
+                },
+            )
+        finish_options_by_name = {
+            "has_membership_stage": has_membership_stage,
+            "factored_interner": factored_interner,
+            "reused_counts_by_index": reused_counts_by_index,
+        }
+        if not lookup_office_names:
+            return await _finish_mapping_batch(
+                connection, prepared_mappings, address_source, None, control_schema, **finish_options_by_name
+            )
         async with typed_office_lookup(
-            connection, office_names, address_source, owned_workspace=has_membership_stage
+            connection, lookup_office_names, address_source, owned_workspace=has_membership_stage
         ) as matches:
             return await _finish_mapping_batch(
-                connection,
-                prepared_mappings,
-                address_source,
-                matches,
-                control_schema,
-                has_membership_stage=has_membership_stage,
-                factored_interner=factored_interner,
+                connection, prepared_mappings, address_source, matches, control_schema, **finish_options_by_name
             )

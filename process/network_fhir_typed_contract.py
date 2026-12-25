@@ -23,6 +23,7 @@ from process.provider_directory_providence_health_plan import (
 from process.provider_directory_uphp import SOURCE_ID as UPHP_DSNP_PROVIDER_DIRECTORY_SOURCE_ID
 
 POLICY = "fhir-direct-network-office-v3"
+CANONICALIZER_VERSION = 2
 DERIVATION_VERSION = 3
 CONTRACT = "registry-fhir-typed-graph-v3"
 PLAN_TIER_CONTRACT = "registry-fhir-typed-graph-v4"
@@ -180,7 +181,7 @@ def graph_document(
         "contract": PLAN_TIER_CONTRACT if plan_tiers else CONTRACT,
         "derivation_version": 4 if plan_tiers else DERIVATION_VERSION,
         "office_policy": POLICY,
-        "canonicalizer_version": 2,
+        "canonicalizer_version": CANONICALIZER_VERSION,
         "membership_as_of": membership_as_of,
         "origin": json.loads(json.dumps(asdict(source_origin(origin)))),
         "counts": dict(counts),
