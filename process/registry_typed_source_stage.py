@@ -440,15 +440,17 @@ async def _typed_recipe_stage(
         contribution_document["counters"]["strict_pair_rows"] - contribution_document["counters"]["mapped_pair_rows"]
         for contribution_document in contributions
     )
-    if mappings:
+    if not mappings:
+        provider_rows = 0
+    elif all(type(getattr(mapping, "provider_only_rows", None)) is int for mapping in mappings):
+        provider_rows = sum(mapping.provider_only_rows for mapping in mappings)
+    else:
         provider_count_arms = " UNION ALL ".join(
             "SELECT count(*)::bigint AS row_count FROM " + mapping.relation("provider_only") for mapping in mappings
         )
         provider_rows = await connection.fetchval(
             f"SELECT COALESCE(sum(row_count),0)::bigint FROM ({provider_count_arms}) provider_counts"
         )
-    else:
-        provider_rows = 0
     context_by_name = {
         key: mappings[0].metadata[key]
         for key in (

@@ -33,6 +33,11 @@ _V2_COPY_CHUNK_BYTES = 16 * 1024 * 1024
 _DOMAIN = b"network-office-slice-v1\0"
 _OFFICE_COLUMNS = ("provider_system", "provider_id", "location_id", "network_set_id", "membership_rows")
 _SET_DICT_COLUMNS = ("network_set_id", "network_ids")
+_STAGE6B_HASH_SETTINGS = (("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+
+
+class _FactoredPrimaryKeyDuplicate(Exception):
+    """Sentinel raised when direct factored PK build detects duplicate keys."""
 
 
 @dataclass
@@ -174,21 +179,108 @@ async def fold_flat_rows_into_factored_stage(
     return int(grouped[0]["total_rows"])
 
 
+def _is_factored_mem_pk_duplicate(error, schema_name: str) -> bool:
+    import asyncpg
+
+    return (
+        isinstance(error, asyncpg.UniqueViolationError)
+        and error.sqlstate == "23505"
+        and error.schema_name == schema_name
+        and error.table_name == FACTORED_MEMBERSHIP_TABLE
+        and error.constraint_name == f"{FACTORED_MEMBERSHIP_TABLE}_pkey"
+    )
+
+
+def _can_try_direct_factored_insert(connection, source_stage) -> bool:
+    """Allow direct insert + PK proof only when no known cross-source merge inputs are present."""
+    import asyncpg
+
+    if not isinstance(connection, asyncpg.Connection):
+        return False
+    if (
+        getattr(source_stage, "preservation", None) is not None
+        or getattr(source_stage, "network_preservation", None) is not None
+    ):
+        return False
+    office_matches = getattr(source_stage, "office_matches", None)
+    if getattr(office_matches, "legacy_stages", ()):
+        return False
+    mappings = getattr(office_matches, "mappings", ())
+    if len(mappings) > 1:
+        source_ids = set()
+        for mapping in mappings:
+            document = getattr(getattr(mapping, "source_stage", None), "document", None)
+            origin = document.get("origin") if isinstance(document, dict) else None
+            source_id = origin.get("source_id") if isinstance(origin, dict) else None
+            if not isinstance(source_id, str) or not source_id or source_id in source_ids:
+                return False
+            source_ids.add(source_id)
+    return True
+
+
+def _inserted_row_count(status) -> int | None:
+    if isinstance(status, str) and status.startswith("INSERT 0 "):
+        suffix = status.removeprefix("INSERT 0 ")
+        if suffix.isdigit():
+            return int(suffix)
+    return None
+
+
+async def _try_direct_factored_insert_with_pk(connection, schema_name: str, source_mem: str, target_mem: str) -> str:
+    """Stream unique factored rows directly inside a savepoint, falling back cleanly on PK collision."""
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    try:
+        async with connection.transaction():
+            started = time.monotonic()
+            status = await connection.execute(
+                f"INSERT INTO {target_mem}(provider_system,provider_id,location_id,network_set_id,membership_rows) "
+                f"SELECT provider_system,provider_id,location_id,network_set_id,membership_rows FROM {source_mem}"
+            )
+            insert_elapsed = time.monotonic() - started
+            inserted = _inserted_row_count(status)
+            pk_started = time.monotonic()
+            try:
+                await connection.execute(
+                    f"ALTER TABLE {target_mem} ADD PRIMARY KEY (provider_system,provider_id,location_id,network_set_id)"
+                )
+            except Exception as error:
+                if _is_factored_mem_pk_duplicate(error, schema_name):
+                    log_substep_elapsed(
+                        "factored_mem_pk",
+                        time.monotonic() - pk_started,
+                        outcome="duplicate_fallback",
+                        metrics={"direct": 1},
+                    )
+                    raise _FactoredPrimaryKeyDuplicate from error
+                raise
+            metrics_by_name = {"direct": 1, **({"rows": inserted} if inserted is not None else {})}
+            log_substep_elapsed("factored_merge", insert_elapsed, metrics=metrics_by_name)
+            log_substep_elapsed("factored_mem_pk", time.monotonic() - pk_started, metrics={"direct": 1})
+    except _FactoredPrimaryKeyDuplicate:
+        await connection.execute(f"TRUNCATE {target_mem}")
+        return "duplicate_fallback"
+    return "ok"
+
+
 async def _insert_merged_factored_offices(connection, source_mem, target_mem) -> None:
     """Aggregate duplicate `(office, network_set_id)` rows while preserving uniform per-set multiplicity."""
     from process.registry_network_import_progress import log_substep_elapsed
 
     started = time.monotonic()
-    await connection.execute(
+    await connection.execute(f"ANALYZE {source_mem}")
+    status = await connection.execute(
         f"""INSERT INTO {target_mem}(provider_system,provider_id,location_id,network_set_id,membership_rows)
         SELECT provider_system,provider_id,location_id,network_set_id,sum(membership_rows)::bigint
         FROM {source_mem}
         GROUP BY provider_system,provider_id,location_id,network_set_id"""
     )
-    log_substep_elapsed("factored_merge", time.monotonic() - started)
+    inserted = _inserted_row_count(status)
+    metrics_by_name = {"direct": 0, **({"rows": inserted} if inserted is not None else {})}
+    log_substep_elapsed("factored_merge", time.monotonic() - started, metrics=metrics_by_name)
 
 
-async def _create_factored_indexes(connection, target_sets: str, target_mem: str) -> None:
+async def _create_factored_indexes(connection, target_sets: str, target_mem: str, *, has_mem_pk: bool = False) -> None:
     """Create primary keys and serving indexes on factored membership tables."""
     from process.registry_network_import_progress import log_substep_elapsed
 
@@ -205,11 +297,12 @@ async def _create_factored_indexes(connection, target_sets: str, target_mem: str
         f"CREATE INDEX {FACTORED_SET_DICT_TABLE}_network_ids_idx ON {target_sets} USING gin (network_ids{gin_opclass})"
     )
     log_substep_elapsed("factored_sets_gin", time.monotonic() - started)
-    started = time.monotonic()
-    await connection.execute(
-        f"ALTER TABLE {target_mem} ADD PRIMARY KEY (provider_system,provider_id,location_id,network_set_id)"
-    )
-    log_substep_elapsed("factored_mem_pk", time.monotonic() - started)
+    if not has_mem_pk:
+        started = time.monotonic()
+        await connection.execute(
+            f"ALTER TABLE {target_mem} ADD PRIMARY KEY (provider_system,provider_id,location_id,network_set_id)"
+        )
+        log_substep_elapsed("factored_mem_pk", time.monotonic() - started)
     started = time.monotonic()
     await connection.execute(
         f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_set_provider_idx "
@@ -225,7 +318,7 @@ async def _create_factored_indexes(connection, target_sets: str, target_mem: str
 
 
 async def _verify_factored_composition(connection, target_mem: str, target_sets: str, receipt) -> None:
-    """Verify factored effective row accounting and set divisibility, logging outcome after validation."""
+    """Verify factored effective row accounting and set divisibility in one parallel scan."""
     from process.registry_network_import_progress import log_substep_elapsed
     from process.registry_source_retention import RegistrySourceRetentionError
 
@@ -233,10 +326,10 @@ async def _verify_factored_composition(connection, target_mem: str, target_sets:
     counts = await fetch_parallel_row(
         connection,
         f"""SELECT COALESCE(sum(m.membership_rows),0)::bigint AS effective_rows,
-          EXISTS(SELECT 1 FROM {target_mem} m2 LEFT JOIN {target_sets} s USING(network_set_id)
-            WHERE s.network_set_id IS NULL OR m2.membership_rows % cardinality(s.network_ids) <> 0)
+          COALESCE(bool_or(s.network_set_id IS NULL OR m.membership_rows % cardinality(s.network_ids) <> 0), false)
             AS has_invalid_set
-        FROM {target_mem} m""",
+        FROM {target_mem} m
+        LEFT JOIN {target_sets} s USING(network_set_id)""",
     )
     if counts["effective_rows"] != receipt["effective_rows"] or counts["has_invalid_set"]:
         log_substep_elapsed("factored_verify", time.monotonic() - started, outcome="failed")
@@ -286,13 +379,51 @@ async def materialize_factored_composition(connection, schema_name: str, source_
             f"SELECT network_set_id,network_ids FROM {source_sets}"
         )
         log_substep_elapsed("factored_sets_insert", time.monotonic() - started)
-        await _insert_merged_factored_offices(connection, source_mem, target_mem)
-        await _create_factored_indexes(connection, target_sets, target_mem)
+        has_mem_pk = False
+        if _can_try_direct_factored_insert(connection, source_stage):
+            has_mem_pk = (
+                await _try_direct_factored_insert_with_pk(connection, schema_name, source_mem, target_mem) == "ok"
+            )
+        if not has_mem_pk:
+            await _insert_merged_factored_offices(connection, source_mem, target_mem)
+        await _create_factored_indexes(connection, target_sets, target_mem, has_mem_pk=has_mem_pk)
         started = time.monotonic()
         await connection.execute(f"ANALYZE {target_sets}")
         await connection.execute(f"ANALYZE {target_mem}")
         log_substep_elapsed("factored_analyze", time.monotonic() - started)
         await _verify_factored_composition(connection, target_mem, target_sets, receipt)
+
+
+async def _has_unique_network_set_id_pk(connection, relation: str) -> bool:
+    """Return True only when ONLY relation has an immediate single-column PK on network_set_id."""
+    import asyncpg
+
+    if not isinstance(connection, asyncpg.Connection):
+        return False
+    return bool(
+        await connection.fetchval(
+            """SELECT EXISTS(
+              SELECT 1
+              FROM pg_catalog.pg_constraint con
+              JOIN pg_catalog.pg_class cls ON cls.oid = con.conrelid
+              JOIN pg_catalog.pg_index idx ON idx.indexrelid = con.conindid
+              JOIN pg_catalog.pg_attribute att
+                ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1] AND NOT att.attisdropped
+              WHERE con.conrelid = to_regclass($1)
+                AND cls.relkind = 'r'
+                AND con.contype = 'p'
+                AND con.convalidated
+                AND NOT con.condeferrable
+                AND array_length(con.conkey, 1) = 1
+                AND att.attname = 'network_set_id'
+                AND idx.indisvalid
+                AND idx.indisready
+                AND idx.indislive
+                AND idx.indimmediate
+            )""",
+            relation,
+        )
+    )
 
 
 async def verify_factored_retention_rows(connection, copy_target, candidate, receipt, *, source_stage=None) -> None:
@@ -317,17 +448,27 @@ async def verify_factored_retention_rows(connection, copy_target, candidate, rec
         if staged_rows != receipt["source_rows"]:
             raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
         return
+    has_sets_pk = await _has_unique_network_set_id_pk(connection, sets_rel)
+    query = (
+        f"""SELECT
+          COALESCE(sum(m.membership_rows),0)::bigint AS effective,
+          (SELECT count(*) FROM {suppressed_rel}) AS suppressed,
+          (SELECT count(*) FROM {added_rel}) AS added,
+          COALESCE(bool_or(s.network_set_id IS NULL OR m.membership_rows % cardinality(s.network_ids) <> 0), false)
+            AS has_invalid_set
+        FROM {mem_rel} m
+        LEFT JOIN ONLY {sets_rel} s USING(network_set_id)"""
+        if has_sets_pk
+        else f"""SELECT
+          (SELECT COALESCE(sum(membership_rows),0)::bigint FROM {mem_rel}) AS effective,
+          (SELECT count(*) FROM {suppressed_rel}) AS suppressed,
+          (SELECT count(*) FROM {added_rel}) AS added,
+          EXISTS(SELECT 1 FROM {mem_rel} m LEFT JOIN {sets_rel} s USING(network_set_id)
+            WHERE s.network_set_id IS NULL OR m.membership_rows % cardinality(s.network_ids) <> 0)
+            AS has_invalid_set"""
+    )
     async with optional_build_settings_scope(connection):
-        counts = await fetch_parallel_row(
-            connection,
-            f"""SELECT
-              (SELECT COALESCE(sum(membership_rows),0)::bigint FROM {mem_rel}) AS effective,
-              (SELECT count(*) FROM {suppressed_rel}) AS suppressed,
-              (SELECT count(*) FROM {added_rel}) AS added,
-              EXISTS(SELECT 1 FROM {mem_rel} m LEFT JOIN {sets_rel} s USING(network_set_id)
-                WHERE s.network_set_id IS NULL OR m.membership_rows % cardinality(s.network_ids) <> 0)
-                AS has_invalid_set""",
-        )
+        counts = await fetch_parallel_row(connection, query)
     if (
         counts["effective"],
         counts["suppressed"],
@@ -393,9 +534,7 @@ async def _count_factored_distinct_pairs(connection, schema: str):
     hasher_cls = _native_slice_hasher_cls()
     if hasher_cls is not None:
         hasher = hasher_cls()
-        async with optional_build_settings_scope(
-            connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
-        ):
+        async with optional_build_settings_scope(connection, extra_settings=_STAGE6B_HASH_SETTINGS):
             await _stream_factored_into_hasher(connection, schema, hasher)
         distinct_memberships, matched_locations = await drain_operation(
             asyncio.to_thread(hasher.prepare_v2_factored), preserve_cancellation=True
@@ -438,9 +577,7 @@ async def _stream_factored_checked_into_hasher(connection, schema: str, hasher):
 async def _prepare_factored_checked_single_pass(connection, schema: str, hasher_cls):
     """Fuse binding validation and distinct-pair hashing into one pass over factored memberships."""
     hasher = hasher_cls()
-    async with optional_build_settings_scope(
-        connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
-    ):
+    async with optional_build_settings_scope(connection, extra_settings=_STAGE6B_HASH_SETTINGS):
         await _stream_factored_checked_into_hasher(connection, schema, hasher)
     membership_rows, invalid_memberships, invalid_location_keys = hasher.factored_binding_check_totals()
     if invalid_memberships or invalid_location_keys:
@@ -487,9 +624,7 @@ async def _fetch_factored_binding_check(connection, schema: str, office_sources,
             ) addr_chk ON b.location_key IS NOT NULL"""
     )
     address_invalid_pred = "" if bindings_verified else " OR addr_chk.addr_matches <> 1"
-    async with optional_build_settings_scope(
-        connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
-    ):
+    async with optional_build_settings_scope(connection, extra_settings=_STAGE6B_HASH_SETTINGS):
         return await fetch_parallel_row(
             connection,
             f"""SELECT
@@ -709,9 +844,7 @@ async def _prepare_v2_hasher(connection, schema: str, prepared_slices: PreparedF
     if hasher_cls is None:
         return None
     hasher = hasher_cls()
-    async with optional_build_settings_scope(
-        connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
-    ):
+    async with optional_build_settings_scope(connection, extra_settings=_STAGE6B_HASH_SETTINGS):
         await _stream_factored_into_hasher(connection, schema, hasher)
     await drain_operation(asyncio.to_thread(hasher.prepare_v2_factored), preserve_cancellation=True)
     return hasher

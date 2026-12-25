@@ -495,7 +495,7 @@ async def _strip_broken_flat_stage(connection, source_stage, broken_ids: list[in
 
 
 async def _strip_broken_provider_only_tables(connection, source_stage, broken_ids: list[int]) -> int:
-    """Delete broken provider-only rows from staged temp tables via indexed network_id lookup."""
+    """Delete broken provider-only rows from staged temp tables by network_id."""
     removed_po = 0
     seen_relations: set[str] = set()
     matches = source_stage.office_matches
