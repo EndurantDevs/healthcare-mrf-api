@@ -64,7 +64,7 @@ async def _binding_parity(connection, copy_target, expected, candidate, schema, 
         raise RegistryInitialSourceError("registry_source_office_bindings_differ")
 
 
-async def _copy_verified_binding_pages(connection, matches, table_name):
+async def _copy_verified_binding_pages(connection, matches, table_name, *, schema_name="pg_temp"):
     """Copy independently reconstructed page multisets into the custodian's expected heap."""
     from process.network_initial_cms_office_bindings import _matched_page
 
@@ -84,6 +84,6 @@ async def _copy_verified_binding_pages(connection, matches, table_name):
             for office in json.loads(raw)
         ]
         await drain_operation(
-            copy_source_office_binding_rows(connection, "pg_temp", table_name, bindings),
+            copy_source_office_binding_rows(connection, schema_name, table_name, bindings),
             preserve_cancellation=True,
         )

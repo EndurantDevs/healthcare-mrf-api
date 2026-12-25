@@ -436,6 +436,7 @@ async def _typed_coverage(connection, recipe, approved, control_schema, side, in
 async def _carried_typed_stage(connection, preservation, recipes, candidate, control_schema, runtime):
     """Rebuild previous typed recipes using their original approved and named address inputs."""
     from process.network_address_projection import PinnedAddressSource
+    from process.network_phase_transactions import held_phase
     from process.registry_typed_source_stage import stage_typed_source_recipes
 
     approved = await pin_retained_approved_membership_source(
@@ -446,14 +447,15 @@ async def _carried_typed_stage(connection, preservation, recipes, candidate, con
     report = candidate["validation_json"]
     report = json.loads(report) if type(report) is str else report
     address = PinnedAddressSource(**report["address_source"])
-    stage = await stage_typed_source_recipes(
-        connection,
-        recipes,
-        approved,
-        request_id=uuid4(),
-        control_schema=control_schema,
-        read_context=SourceRecipeReadContext(verified_office_inputs=(address, ()), source_witness_runtime=runtime),
-    )
+    with held_phase(connection):
+        stage = await stage_typed_source_recipes(
+            connection,
+            recipes,
+            approved,
+            request_id=uuid4(),
+            control_schema=control_schema,
+            read_context=SourceRecipeReadContext(verified_office_inputs=(address, ()), source_witness_runtime=runtime),
+        )
     return stage, approved
 
 
@@ -480,9 +482,11 @@ async def _carried_typed_mapping_parity(connection, preservation, stage, approve
     actual = f"SELECT {members} FROM {source_sql} m JOIN {selected} USING(network_id)"
     if await has_multiset_difference(connection, actual, expected):
         _fail("carried_typed_membership_parity")
+    from process.registry_typed_source_stage import typed_office_bindings_relation
+
     bindings = ",".join("b." + field for field in BINDING_COLUMNS)
     keys = f"EXISTS(SELECT FROM ({expected}) m WHERE (m.provider_system,m.provider_id,m.location_id)=(b.provider_system,b.provider_id,b.location_id))"
-    mapped = f"SELECT {bindings} FROM pg_temp.{storage_identifier(stage.office_matches.table_name)} b WHERE {keys}"
+    mapped = f"SELECT {bindings} FROM {typed_office_bindings_relation(stage.office_matches)} b WHERE {keys}"
     _, expected_bindings = _effective_carry_queries(
         replace(preservation, binding_query=mapped), (approved.approved_revision, control_schema)
     )
