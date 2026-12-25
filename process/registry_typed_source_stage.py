@@ -157,6 +157,13 @@ async def _bindings(connection, names):
     return name
 
 
+@dataclass(frozen=True, slots=True)
+class _TypedStageMode:
+    source_reader: object
+    retained_proofs: object = None
+    allow_predecessor_reuse: bool = False
+
+
 async def stage_typed_source_recipes(connection, recipes, approved, *, request_id, control_schema, read_context):
     """Build typed memberships from named producer captures."""
     from process.registry_source_recipe_composition import load_typed_source_read
@@ -168,7 +175,7 @@ async def stage_typed_source_recipes(connection, recipes, approved, *, request_i
         request_id=request_id,
         control_schema=control_schema,
         read_context=read_context,
-        source_reader=load_typed_source_read,
+        mode=_TypedStageMode(source_reader=load_typed_source_read, allow_predecessor_reuse=True),
     )
 
 
@@ -194,8 +201,7 @@ async def stage_verified_typed_source_recipes(
         request_id=request_id,
         control_schema=control_schema,
         read_context=read_context,
-        source_reader=require_typed_source_read,
-        retained_proofs=proofs,
+        mode=_TypedStageMode(source_reader=require_typed_source_read, retained_proofs=proofs),
     )
 
 
@@ -349,14 +355,20 @@ async def _collect_mapping_inputs(
 
 
 async def _map_typed_recipes(
-    connection, recipes, approved, stage_id, read_context, source_reader, retained_proofs, control_schema
+    connection, recipes, approved, stage_id, read_context, mode: _TypedStageMode, control_schema
 ):
     """Map typed FHIR recipes in one batch into either factored or flat temporary stage tables."""
     from process.network_factored_membership import copy_factored_sets_to_temp
+    from process.network_fhir_typed_predecessor_offices import resolve_predecessor_office_reuse
 
     address_source, roles = read_context.verified_office_inputs
     inputs = await _collect_mapping_inputs(
-        connection, recipes, approved, read_context, source_reader, retained_proofs, control_schema
+        connection, recipes, approved, read_context, mode.source_reader, mode.retained_proofs, control_schema
+    )
+    predecessor_reuse = (
+        await resolve_predecessor_office_reuse(connection, recipes, inputs, approved, read_context, control_schema)
+        if mode.allow_predecessor_reuse
+        else None
     )
     table, sets_table, interner = await _create_mapping_stage_target(connection, inputs, stage_id, read_context)
     mappings = await map_typed_graph_batch(
@@ -367,6 +379,7 @@ async def _map_typed_recipes(
         control_schema=control_schema,
         membership_table=table,
         factored_interner=interner,
+        **({"predecessor_reuse": predecessor_reuse} if predecessor_reuse is not None else {}),
     )
     if interner is not None:
         await copy_factored_sets_to_temp(connection, sets_table, interner)
@@ -503,7 +516,7 @@ async def _typed_recipe_stage(
 
 
 async def _stage_typed_source_recipes(
-    connection, recipes, approved, *, request_id, control_schema, read_context, source_reader, retained_proofs=None
+    connection, recipes, approved, *, request_id, control_schema, read_context, mode: _TypedStageMode
 ):
     """Stage complete typed recipes with membership, office and accounting data."""
     require(
@@ -524,7 +537,7 @@ async def _stage_typed_source_recipes(
 
     async with phase_savepoint(connection):
         mapped_result = await _map_typed_recipes(
-            connection, recipes, approved, stage_id, read_context, source_reader, retained_proofs, control_schema
+            connection, recipes, approved, stage_id, read_context, mode, control_schema
         )
         *mapped_outputs, table, sets_table = mapped_result
         matches = await _typed_office_matches(
