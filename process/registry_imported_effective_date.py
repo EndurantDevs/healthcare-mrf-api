@@ -1,6 +1,8 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Reuse a published policy date only while all date-dependent inputs retain their meaning."""
 
+from datetime import date
+
 import asyncpg
 
 from db.plan_release_storage import storage_identifier
@@ -13,7 +15,23 @@ from process.registry_native_network_catalog import native_catalog_descriptor
 from process.registry_source_recipe_store import RegistrySourceRecipeError, resolve_retained_registry_source_recipes
 
 
+def _coerce_catalog_date(value) -> date | None:
+    if type(value) is date:
+        return value
+    if type(value) is str:
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.isoformat() == value else None
+    return None
+
+
 async def _has_stable_catalog_periods(loader, control, previous, today):
+    previous_as_of = _coerce_catalog_date(previous.get("as_of"))
+    target_as_of = _coerce_catalog_date(today)
+    if previous_as_of is None or target_as_of is None:
+        return False
     catalog = storage_identifier(previous["schema_name"])
     periods = loader.cursor(
         f"""WITH bounds AS (
@@ -26,7 +44,10 @@ async def _has_stable_catalog_periods(loader, control, previous, today):
           SELECT CASE WHEN i ? 'period_start' THEN i->>'period_start' ELSE i#>>'{{period,start}}' END,
                  CASE WHEN i ? 'period_end' THEN i->>'period_end' ELSE i#>>'{{period,end}}' END
           FROM {catalog}.registry_fhir_catalog_observation o
-          CROSS JOIN LATERAL jsonb_array_elements(o.document_json->'identifiers') i
+          CROSS JOIN LATERAL jsonb_array_elements(
+            CASE WHEN jsonb_typeof(o.document_json->'identifiers')='array'
+              THEN o.document_json->'identifiers' ELSE '[]'::jsonb END
+          ) i
           WHERE o.observation_kind='organization'
         ) SELECT DISTINCT left(start_at,65) AS start_at,left(end_at,65) AS end_at FROM bounds
           WHERE start_at IS NOT NULL OR end_at IS NOT NULL""",
@@ -34,11 +55,11 @@ async def _has_stable_catalog_periods(loader, control, previous, today):
     )
     async for period in periods:
         for field, is_start in (("start_at", True), ("end_at", False)):
-            value = period[field]
-            if value is not None and len(value) > 64:
+            bound_text = period[field]
+            if bound_text is not None and len(bound_text) > 64:
                 return False
-            if _is_source_bound_current(value, previous["as_of"], is_start) != _is_source_bound_current(
-                value, today, is_start
+            if _is_source_bound_current(bound_text, previous_as_of, is_start) != _is_source_bound_current(
+                bound_text, target_as_of, is_start
             ):
                 return False
     return True

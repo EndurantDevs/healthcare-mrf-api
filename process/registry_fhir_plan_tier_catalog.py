@@ -187,7 +187,7 @@ async def plan_tier_projection(connection, descriptor, context, pairs, *, revisi
     return projection, allocation["created_networks"] if allocate else 0
 
 
-async def replace_plan_tier_bindings(connection, relations, descriptor, keys):
+async def replace_plan_tier_bindings(connection, relations, descriptor, keys, *, return_affected=False):
     """Replace only the same typed source identities in the isolated candidate."""
     from process.registry_fhir_catalog_observed_source import catalog_replacement_scope, catalog_replacement_scope_sql
 
@@ -212,8 +212,27 @@ async def replace_plan_tier_bindings(connection, relations, descriptor, keys):
     )
     source_id = descriptor["endpoint_id"] if is_named else descriptor["coordinates"]["source_id"]
     arguments = (source_id, catalog_replacement_scope(descriptor), keys)
-    await connection.execute(
-        f"WITH replaced AS (DELETE FROM {relations['binding']} WHERE binding_id IN ({selection}) RETURNING binding_id) "
-        f"DELETE FROM {relations['relationship']} WHERE binding_id IN (SELECT binding_id FROM replaced)",
+    if not return_affected:
+        await connection.execute(
+            f"WITH replaced AS (DELETE FROM {relations['binding']} WHERE binding_id IN ({selection}) RETURNING binding_id) "
+            f"DELETE FROM {relations['relationship']} WHERE binding_id IN (SELECT binding_id FROM replaced)",
+            *arguments,
+        )
+        return None
+    deleted_rows = await connection.fetch(
+        f"WITH replaced AS ("
+        f"DELETE FROM {relations['binding']} WHERE binding_id IN ({selection}) "
+        "RETURNING binding_id, document_json->'source_scope'->>'source_generation' AS scope_generation, "
+        "split_part(document_json->>'evidence_id', ':', 1) AS evidence_generation"
+        "), deleted_rels AS ("
+        f"DELETE FROM {relations['relationship']} WHERE binding_id IN (SELECT binding_id FROM replaced) "
+        "RETURNING source_generation"
+        ") "
+        "SELECT DISTINCT source_generation FROM ("
+        "SELECT scope_generation AS source_generation FROM replaced "
+        "UNION ALL SELECT evidence_generation FROM replaced "
+        "UNION ALL SELECT source_generation FROM deleted_rels"
+        ") affected WHERE source_generation IS NOT NULL AND source_generation <> ''",
         *arguments,
     )
+    return {deleted_row["source_generation"] for deleted_row in deleted_rows}

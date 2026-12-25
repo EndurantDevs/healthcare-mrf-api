@@ -20,6 +20,7 @@ from db.registry_fhir_catalog import (
     network_company_index_sql,
     network_company_sql,
     network_company_table_sql,
+    primary_key_index_sql,
     table_sql,
 )
 from process.registry_fhir_catalog_custody import (
@@ -338,7 +339,40 @@ async def _mutable(connection, target, loader_role, control_schema):
     await _unregistered(connection, target, control_schema)
 
 
-async def create_fhir_catalog_candidate(connection, target, *, loader_role, control_schema):
+@asynccontextmanager
+async def saved_catalog_maintenance_settings(
+    connection, *, maintenance_work_mem="1GB", max_parallel_maintenance_workers="4"
+):
+    """Temporarily raise index build settings inside a transaction or savepoint without leaking."""
+    if not hasattr(connection, "fetchval") or (
+        hasattr(connection, "is_in_transaction") and not connection.is_in_transaction()
+    ):
+        yield
+        return
+    prior_mem = await connection.fetchval("SELECT current_setting('maintenance_work_mem')")
+    prior_workers = await connection.fetchval("SELECT current_setting('max_parallel_maintenance_workers')")
+    try:
+        await connection.execute("SELECT set_config('maintenance_work_mem', $1, true)", maintenance_work_mem)
+        await connection.execute(
+            "SELECT set_config('max_parallel_maintenance_workers', $1, true)", max_parallel_maintenance_workers
+        )
+        yield
+    finally:
+        if not hasattr(connection, "is_in_transaction") or connection.is_in_transaction():
+            with suppress(Exception):
+                await connection.execute("SELECT set_config('maintenance_work_mem', $1, true)", prior_mem)
+                await connection.execute(
+                    "SELECT set_config('max_parallel_maintenance_workers', $1, true)", prior_workers
+                )
+
+
+_BINDING_EVIDENCE_INDEX_SQL = (
+    "CREATE INDEX registry_fhir_catalog_binding_evidence_idx ON {namespace}.registry_fhir_catalog_binding "
+    "((document_json->>'evidence_id') COLLATE \"C\")"
+)
+
+
+async def create_fhir_catalog_candidate(connection, target, *, loader_role, control_schema, defer_primary_keys=False):
     """Create fresh heaps and indexes needed while assembling their projection."""
     namespace = _target(target)
     role = storage_identifier(loader_role)
@@ -346,13 +380,11 @@ async def create_fhir_catalog_candidate(connection, target, *, loader_role, cont
     async with connection.transaction():
         await connection.execute(f"CREATE SCHEMA {namespace} AUTHORIZATION {role}")
         for table in sorted(PHYSICAL_TABLES):
-            await connection.execute(table_sql(namespace, table)[0])
+            await connection.execute(table_sql(namespace, table, defer_primary_keys=defer_primary_keys)[0])
             # The configured loader writes its own candidate; a no-op when it created the heap.
             await connection.execute(f"ALTER TABLE {namespace}.{table} OWNER TO {role}")
-        await connection.execute(
-            f"CREATE INDEX registry_fhir_catalog_binding_evidence_idx ON {namespace}.registry_fhir_catalog_binding "
-            "((document_json->>'evidence_id') COLLATE \"C\")"
-        )
+        if not defer_primary_keys:
+            await connection.execute(_BINDING_EVIDENCE_INDEX_SQL.format(namespace=namespace))
         await _mutable(connection, target, loader_role, control_schema)
     return len(PHYSICAL_TABLES)
 
@@ -813,6 +845,7 @@ def _copy_sql(
     *,
     skip_automatic_bindings=False,
     current_status_param: int | None = None,
+    include_conflict: bool = True,
 ):
     columns = TABLE_COLUMNS[table]
     expressions = [
@@ -823,43 +856,44 @@ def _copy_sql(
         else name
         for name in columns
     ]
+    conflict_suffix = f" {_conflict(table, columns, 'preserve')}" if include_conflict else ""
     if not skip_automatic_bindings or table in {"registry_fhir_catalog_source", "registry_fhir_catalog_observation"}:
         return (
             f"INSERT INTO {candidate_schema}.{table} ({','.join(columns)}) "
             f"SELECT {','.join(expressions)} FROM {previous_schema}.{table} "
-            f"WHERE $1::text IS NOT NULL {_conflict(table, columns, 'preserve')}"
+            f"WHERE $1::text IS NOT NULL{conflict_suffix}"
         )
     if table == "registry_fhir_catalog_binding":
         return (
             f"INSERT INTO {candidate_schema}.{table} ({','.join(columns)}) "
             f"SELECT {','.join(expressions)} FROM {previous_schema}.{table} "
-            f"WHERE $1::text IS NOT NULL AND NOT ({_AUTOMATIC_BINDING_FILTER}) "
-            f"{_conflict(table, columns, 'preserve')}"
+            f"WHERE $1::text IS NOT NULL AND NOT ({_AUTOMATIC_BINDING_FILTER}){conflict_suffix}"
         )
     if table == "registry_fhir_catalog_relationship":
         return (
             f"INSERT INTO {candidate_schema}.{table} ({','.join(columns)}) "
             f"SELECT {','.join(expressions)} FROM {previous_schema}.{table} "
-            f"WHERE $1::text IS NOT NULL AND NOT (source_generation=ANY($2::text[])) "
-            f"{_conflict(table, columns, 'preserve')}"
+            f"WHERE $1::text IS NOT NULL AND NOT (source_generation=ANY($2::text[])){conflict_suffix}"
         )
     prefixed_expressions = [
         expression if name == "metadata_generation" else f"prev.{expression}"
         for name, expression in zip(columns, expressions, strict=True)
     ]
+    # De Morgan rewrite keeps top-level AND NOT EXISTS so PostgreSQL plans linear Hash Anti Joins.
     return (
         "WITH skipped_networks AS MATERIALIZED ("
         f"SELECT DISTINCT network_id FROM {previous_schema}.registry_fhir_catalog_binding "
-        f"WHERE {_AUTOMATIC_BINDING_FILTER}) "
+        f"WHERE {_AUTOMATIC_BINDING_FILTER}), "
+        "dropped_networks AS MATERIALIZED ("
+        "SELECT skipped.network_id FROM skipped_networks skipped "
+        f"WHERE NOT EXISTS(SELECT FROM {candidate_schema}.registry_fhir_catalog_binding kept_binding "
+        "WHERE kept_binding.network_id=skipped.network_id) "
+        f"AND NOT EXISTS(SELECT FROM {candidate_schema}.registry_fhir_catalog_relationship kept_edge "
+        "WHERE kept_edge.network_id=skipped.network_id)) "
         f"INSERT INTO {candidate_schema}.{table} ({','.join(columns)}) "
         f"SELECT {','.join(prefixed_expressions)} FROM {previous_schema}.{table} prev "
-        "WHERE $1::text IS NOT NULL AND ("
-        "NOT EXISTS(SELECT FROM skipped_networks skipped WHERE skipped.network_id=prev.network_id) "
-        f"OR EXISTS(SELECT FROM {candidate_schema}.registry_fhir_catalog_binding kept_binding "
-        "WHERE kept_binding.network_id=prev.network_id) "
-        f"OR EXISTS(SELECT FROM {candidate_schema}.registry_fhir_catalog_relationship kept_edge "
-        "WHERE kept_edge.network_id=prev.network_id)) "
-        f"{_conflict(table, columns, 'preserve')}"
+        "WHERE $1::text IS NOT NULL "
+        f"AND NOT EXISTS(SELECT FROM dropped_networks dropped WHERE dropped.network_id=prev.network_id){conflict_suffix}"
     )
 
 
@@ -977,22 +1011,56 @@ def _validated_generation_tuple(generations) -> tuple[str, ...]:
     return validated_generations
 
 
-async def copy_fhir_catalog_snapshot(
+async def _require_empty_unindexed_candidate(connection, copy_target, namespace):
+    """Fail closed before unindexed bulk copy if any physical table has existing indexes or rows."""
+    has_indexes = await connection.fetchval(
+        "SELECT EXISTS("
+        "SELECT 1 FROM pg_catalog.pg_index i "
+        "JOIN pg_catalog.pg_class c ON c.oid=i.indrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+        "WHERE n.nspname=$1 AND c.relname=ANY($2::text[]))",
+        copy_target.schema_name,
+        list(sorted(PHYSICAL_TABLES)),
+    )
+    if has_indexes:
+        _invalid("candidate_indexed")
+    nonempty_checks = " OR ".join(
+        f"EXISTS(SELECT 1 FROM {namespace}.{table} LIMIT 1)" for table in sorted(PHYSICAL_TABLES)
+    )
+    if await connection.fetchval(f"SELECT {nonempty_checks}"):
+        _invalid("candidate_not_empty")
+
+
+async def _build_candidate_primary_keys(connection, namespace):
+    """Build all five physical primary keys and the binding evidence index bottom-up after bulk copy."""
+    async with saved_catalog_maintenance_settings(connection):
+        for table in sorted(PHYSICAL_TABLES):
+            for statement in primary_key_index_sql(namespace, table):
+                await connection.execute(statement)
+        await connection.execute(_BINDING_EVIDENCE_INDEX_SQL.format(namespace=namespace))
+
+
+@dataclass(frozen=True, slots=True)
+class _CatalogCopySpec:
+    loader_role: str
+    control_schema: str
+    skip_automatic_binding_generations: tuple[str, ...] = ()
+    current_status_generations: tuple[str, ...] = ()
+    build_primary_keys: bool = False
+
+
+async def _copy_fhir_catalog_snapshot_with_spec(
     connection,
     previous_snapshot,
     copy_target,
     metadata_generation,
-    *,
-    loader_role,
-    control_schema,
-    skip_automatic_binding_generations=(),
-    current_status_generations=(),
+    spec: _CatalogCopySpec,
 ):
     """Carry validated named metadata tables forward set-based while preserving retained generations."""
     _transaction(connection)
     _digest(metadata_generation)
-    skipped_generations = _validated_generation_tuple(skip_automatic_binding_generations)
-    current_generations = _validated_generation_tuple(current_status_generations)
+    skipped_generations = _validated_generation_tuple(spec.skip_automatic_binding_generations)
+    current_generations = _validated_generation_tuple(spec.current_status_generations)
     namespace = _target(copy_target)
     previous = storage_identifier(previous_snapshot["schema_name"])
     if previous == namespace:
@@ -1001,7 +1069,9 @@ async def copy_fhir_catalog_snapshot(
     accounting_by_name = {"input_rows": 0, "affected_rows": 0, "batches": 0, "payload_bytes": 0}
     table_names = _COPY_TABLE_ORDER if skipped_generations else tuple(sorted(PHYSICAL_TABLES))
     async with connection.transaction():
-        await _mutable(connection, copy_target, loader_role, control_schema)
+        await _mutable(connection, copy_target, spec.loader_role, spec.control_schema)
+        if spec.build_primary_keys:
+            await _require_empty_unindexed_candidate(connection, copy_target, namespace)
         for table in table_names:
             use_skip_filter = bool(skipped_generations) and table not in {
                 "registry_fhir_catalog_source",
@@ -1015,6 +1085,7 @@ async def copy_fhir_catalog_snapshot(
                 table,
                 skip_automatic_bindings=use_skip_filter,
                 current_status_param=current_param,
+                include_conflict=not spec.build_primary_keys,
             )
             arguments: list = [metadata_generation]
             if use_skip_filter:
@@ -1023,6 +1094,8 @@ async def copy_fhir_catalog_snapshot(
                 arguments.append(list(current_generations))
             command_status = await connection.execute(copy_query, *arguments)
             accounting_by_name["affected_rows"] += int(command_status.rsplit(" ", 1)[-1])
+        if spec.build_primary_keys:
+            await _build_candidate_primary_keys(connection, namespace)
         totals_summary = await connection.fetchrow(_previous_totals_sql(previous, table_names))
         for table in table_names:
             row_count, relation_bytes = json.loads(totals_summary[table])
@@ -1031,3 +1104,55 @@ async def copy_fhir_catalog_snapshot(
                 accounting_by_name["batches"] += 1
                 accounting_by_name["payload_bytes"] += relation_bytes
     return accounting_by_name
+
+
+def _copy_generation_sequence(value):
+    if type(value) not in {list, tuple, set, frozenset}:
+        _invalid("options_invalid")
+    return tuple(value)
+
+
+def _copy_options(options):
+    default_by_name = {
+        "skip_automatic_binding_generations": (),
+        "current_status_generations": (),
+        "build_primary_keys": False,
+    }
+    if set(options) - set(default_by_name):
+        _invalid("options_invalid")
+    option_by_name = {**default_by_name, **options}
+    build_primary_keys = option_by_name["build_primary_keys"]
+    if type(build_primary_keys) is not bool:
+        _invalid("options_invalid")
+    return (
+        _copy_generation_sequence(option_by_name["skip_automatic_binding_generations"]),
+        _copy_generation_sequence(option_by_name["current_status_generations"]),
+        build_primary_keys,
+    )
+
+
+async def copy_fhir_catalog_snapshot(
+    connection,
+    previous_snapshot,
+    copy_target,
+    metadata_generation,
+    *,
+    loader_role,
+    control_schema,
+    **options,
+):
+    """Carry validated named metadata tables forward set-based while preserving retained generations."""
+    skip_generations, current_generations, build_primary_keys = _copy_options(options)
+    return await _copy_fhir_catalog_snapshot_with_spec(
+        connection,
+        previous_snapshot,
+        copy_target,
+        metadata_generation,
+        _CatalogCopySpec(
+            loader_role=loader_role,
+            control_schema=control_schema,
+            skip_automatic_binding_generations=skip_generations,
+            current_status_generations=current_generations,
+            build_primary_keys=build_primary_keys,
+        ),
+    )
