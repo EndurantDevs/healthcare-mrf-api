@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -13,13 +15,17 @@ import asyncpg
 import pytest
 
 from process import network_binding_audit_parallel as audit_parallel
+from process import network_factored_composition_parallel as factored_parallel
 from process import network_factored_membership as factored
 from process import network_fhir_typed_capture as capture
 from process import network_fhir_typed_mapping as typed_mapping
 from process import network_geo_search_office as office_mod
 from process import network_phase_transactions as phases
+from process import network_provider_only_projection as po_projection
 from process import registry_typed_source_stage as typed_stage
+from process.network_approved_membership_source import ApprovedMembershipSource
 from process.network_compact_layout import compact_identifier
+from process.network_membership_copy import MembershipCopyTarget
 from process.registry_source_retention import RegistrySourceRetentionError
 
 
@@ -651,4 +657,1050 @@ async def test_typed_recipe_stage_reuses_cached_provider_only_rows():
             )
             assert fallback_stage.provider_only_rows == 2
     finally:
+        await connection.close()
+
+
+@asynccontextmanager
+async def _asyncpg_pool_factory(*, max_workers: int):
+    pool = await asyncpg.create_pool(_test_dsn(), min_size=1, max_size=max_workers)
+    try:
+        yield pool
+    finally:
+        await pool.close()
+
+
+async def _catalog_snapshot_for_tables(connection: asyncpg.Connection, schema_name: str):
+    entries = await connection.fetch(
+        """SELECT c.relname, c.reloptions, c.relowner, c.relacl::text AS relacl,
+             c.relpersistence::text AS relpersistence, c.reltablespace, c.relreplident::text AS relreplident,
+             (SELECT jsonb_agg(jsonb_build_object(
+                 'att', a.attname, 'type', format_type(a.atttypid, a.atttypmod),
+                 'nn', a.attnotnull, 'coll', coll.collname) ORDER BY a.attnum)
+              FROM pg_attribute a LEFT JOIN pg_collation coll ON coll.oid=a.attcollation
+              WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped) AS cols,
+             (SELECT jsonb_agg(jsonb_build_object(
+                 'name', con.conname, 'type', con.contype, 'def', pg_get_constraintdef(con.oid)) ORDER BY con.conname)
+              FROM pg_constraint con WHERE con.conrelid=c.oid) AS cons,
+             (SELECT jsonb_agg(jsonb_build_object(
+                 'name', ic.relname, 'def', replace(pg_get_indexdef(i.indexrelid), $1, '<SCHEMA>')) ORDER BY ic.relname)
+              FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid) AS idxs
+           FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+           WHERE n.nspname=$1 AND c.relkind='r'
+           ORDER BY c.relname""",
+        schema_name,
+    )
+    return [dict(entry) for entry in entries]
+
+
+async def _three_table_row_snapshot(connection: asyncpg.Connection, schema_name: str) -> dict[str, list[tuple]]:
+    return {
+        "sets": [
+            tuple(entry)
+            for entry in await connection.fetch(
+                f'SELECT network_set_id, network_ids FROM "{schema_name}".{factored.FACTORED_SET_DICT_TABLE} ORDER BY 1'
+            )
+        ],
+        "memberships": [
+            tuple(entry)
+            for entry in await connection.fetch(
+                f"SELECT provider_system, provider_id, location_id, network_set_id, membership_rows "
+                f'FROM "{schema_name}".{factored.FACTORED_MEMBERSHIP_TABLE} ORDER BY 1,2,3,4'
+            )
+        ],
+        "provider_only": [
+            tuple(entry)
+            for entry in await connection.fetch(
+                f"SELECT network_id, provider_system, provider_id, evidence_id "
+                f'FROM "{schema_name}".{po_projection.TABLE_NAME} ORDER BY 1,2,3,4'
+            )
+        ],
+    }
+
+
+async def _is_advisory_lock_free(lock_key: str) -> bool:
+    probe_conn = await asyncpg.connect(_test_dsn())
+    try:
+        acquired = await probe_conn.fetchval(
+            "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))", lock_key
+        )
+        if acquired:
+            await probe_conn.fetchval(
+                "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))", lock_key
+            )
+        return bool(acquired)
+    finally:
+        await probe_conn.close()
+
+
+async def _seed_control_candidate_for_prebuild(
+    connection: asyncpg.Connection, control_schema: str, *, approved_generation: str
+):
+    candidate_uuid = uuid4()
+    dataset_uuid = uuid4()
+    schema_uuid = uuid4()
+    producer_uuid = uuid4()
+    candidate_schema = f"network_candidate_{candidate_uuid.hex}"
+    await connection.execute(f'CREATE SCHEMA IF NOT EXISTS "{control_schema}"')
+    await connection.execute(
+        f'CREATE TABLE IF NOT EXISTS "{control_schema}".network_membership_candidate ('
+        "candidate_id uuid PRIMARY KEY, dataset_id uuid NOT NULL, schema_id uuid NOT NULL, "
+        "producer_id uuid NOT NULL, schema_name text NOT NULL, state text NOT NULL, "
+        "accepted_rows bigint NOT NULL DEFAULT 0, approved_custom_revision integer NOT NULL, "
+        "source_generations jsonb NOT NULL)"
+    )
+    await connection.execute(
+        f"INSERT INTO \"{control_schema}\".network_membership_candidate VALUES ($1,$2,$3,$4,$5,'open',0,1,$6::jsonb)",
+        candidate_uuid,
+        dataset_uuid,
+        schema_uuid,
+        producer_uuid,
+        candidate_schema,
+        f'{{"custom_membership": "{approved_generation}"}}',
+    )
+    await _create_candidate_factored_tables(connection, candidate_schema)
+    return MembershipCopyTarget(
+        str(dataset_uuid), str(schema_uuid), str(producer_uuid), str(candidate_uuid), candidate_schema
+    )
+
+
+async def _seed_parallel_composition_stage(
+    connection: asyncpg.Connection, set_entries, membership_entries, provider_only_groups
+):
+    po_mappings = []
+    for index, provider_rows in enumerate(provider_only_groups):
+        table_name = f"typed_po_src_{index}_{uuid4().hex[:8]}"
+        await connection.execute(
+            f'CREATE TEMP TABLE "{table_name}"('
+            "network_id integer NOT NULL, provider_system text NOT NULL, "
+            "provider_id text NOT NULL, evidence_id text NOT NULL)"
+        )
+        await connection.executemany(f'INSERT INTO pg_temp."{table_name}" VALUES($1,$2,$3,$4)', provider_rows)
+        po_mappings.append(
+            SimpleNamespace(
+                source_stage=SimpleNamespace(document={"origin": {"source_id": f"src-{index}"}}),
+                relation=lambda _kind, rel=f'pg_temp."{table_name}"': rel,
+            )
+        )
+    office_matches = SimpleNamespace(
+        legacy_stages=(),
+        mappings=tuple(po_mappings),
+        address_source=object(),
+        require_ready=lambda _address_source, _approved: None,
+    )
+    return await _seed_factored_temp_stage(
+        connection,
+        set_entries,
+        membership_entries,
+        extra_attrs={
+            "office_matches": office_matches,
+            "native_provider_stages": (),
+            "generation_sha256": "f" * 64,
+            "membership_rows": sum(entry[4] for entry in membership_entries),
+        },
+    )
+
+
+def _preflight_fixture(stage, approved) -> factored_parallel._PreflightContext:
+    return factored_parallel._PreflightContext(
+        recipes=(),
+        approved=approved,
+        inventory_recipes_sha256="d" * 64,
+        inventory_entries_sha256="e" * 64,
+        source_generation_sha256=stage.generation_sha256,
+        stage_identity=factored_parallel._source_stage_identity(stage),
+    )
+
+
+async def _run_prebuild_and_adopt(
+    connection: asyncpg.Connection, copy_target, control_schema: str, stage, approved, receipt_by_field
+):
+    command_stage = SimpleNamespace(add_rows=0, remove_rows=0, source=approved)
+    preflight = _preflight_fixture(stage, approved)
+    receipt_by_key = {"source_generation_sha256": stage.generation_sha256, **receipt_by_field}
+    with (
+        patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory),
+        patch.object(factored_parallel, "_preflight_scratch_context", AsyncMock(return_value=preflight)),
+    ):
+        prebuilt = await factored_parallel.prebuild_factored_composition_scratch(
+            connection, copy_target, control_schema, stage, command_stage
+        )
+    assert prebuilt is not None
+    try:
+        async with connection.transaction(isolation="repeatable_read"):
+            assert (
+                await factored_parallel.has_adopted_prebuilt_factored_composition(
+                    connection, copy_target, prebuilt, stage, command_stage, receipt_by_key
+                )
+                is True
+            )
+            await po_projection.adopt_prebuilt_provider_only(
+                connection, copy_target, approved, prebuilt.schema_name, control_schema=control_schema
+            )
+    finally:
+        await factored_parallel.cleanup_factored_build_scratch(
+            connection, prebuilt.schema_name, prebuilt.lock_key, candidate_lock_key=prebuilt.candidate_lock_key
+        )
+    return prebuilt
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_adoption_and_catalog_parity():
+    """Isolated scratch prebuild + SET SCHEMA adoption matches serial catalog, ACLs, and rows bit-for-bit."""
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema = f"fpar_ctrl_{uuid4().hex[:10]}"
+    approved_gen = "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    first_location, second_location = uuid4(), uuid4()
+    receipt_by_field = {"effective_rows": 3}
+    created_schemas = [control_schema]
+    try:
+        serial_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        parallel_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.extend((serial_target.schema_name, parallel_target.schema_name))
+        stage = await _seed_parallel_composition_stage(
+            connection,
+            [(1, [10, 20]), (2, [30])],
+            [("npi", "1234567893", first_location, 1, 2), ("npi", "1999999984", second_location, 2, 1)],
+            [[(10, "npi", "1234567893", "1" * 64)], [(30, "npi", "1999999984", "2" * 64)]],
+        )
+        async with connection.transaction():
+            await factored.materialize_factored_composition(
+                connection,
+                serial_target.schema_name,
+                stage,
+                SimpleNamespace(add_rows=0, remove_rows=0),
+                receipt_by_field,
+            )
+            await po_projection._prepare_direct_typed_provider_only(
+                connection, serial_target, (), stage, approved, control_schema
+            )
+        prebuilt = await _run_prebuild_and_adopt(
+            connection, parallel_target, control_schema, stage, approved, receipt_by_field
+        )
+        assert await _catalog_snapshot_for_tables(
+            connection, parallel_target.schema_name
+        ) == await _catalog_snapshot_for_tables(connection, serial_target.schema_name)
+        assert await _three_table_row_snapshot(
+            connection, parallel_target.schema_name
+        ) == await _three_table_row_snapshot(connection, serial_target.schema_name)
+        assert (
+            await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", prebuilt.schema_name
+            )
+            is False
+        )
+        assert await _is_advisory_lock_free(prebuilt.lock_key) is True
+        assert await _is_advisory_lock_free(prebuilt.candidate_lock_key) is True
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_duplicate_fallback_and_provider_only_distinct(caplog):
+    """Concurrent factored PK 23505 fallback and provider-only DISTINCT fallback recover even with sets PK prebuilt."""
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema = f"fdup_ctrl_{uuid4().hex[:10]}"
+    approved_gen = "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    location_id = uuid4()
+    duplicate_evidence = "3" * 64
+    created_schemas = [control_schema]
+    try:
+        copy_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.append(copy_target.schema_name)
+        stage = await _seed_parallel_composition_stage(
+            connection,
+            [(1, [10, 20])],
+            [("npi", "1234567893", location_id, 1, 2), ("npi", "1234567893", location_id, 1, 4)],
+            [[(10, "npi", "1234567893", duplicate_evidence)], [(10, "npi", "1234567893", duplicate_evidence)]],
+        )
+        with caplog.at_level(logging.INFO):
+            await _run_prebuild_and_adopt(
+                connection, copy_target, control_schema, stage, approved, {"effective_rows": 6}
+            )
+        rows_by_table = await _three_table_row_snapshot(connection, copy_target.schema_name)
+        assert rows_by_table["memberships"] == [("npi", "1234567893", location_id, 1, 6)]
+        assert rows_by_table["provider_only"] == [(10, "npi", "1234567893", duplicate_evidence)]
+        assert any(
+            "label='factored_mem_pk'" in message and "outcome=duplicate_fallback" in message
+            for message in caplog.messages
+        )
+        assert any(
+            "label='provider_only_pk'" in message and "outcome=duplicate_fallback" in message
+            for message in caplog.messages
+        )
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_adoption_rollback_leaves_candidate_untouched():
+    """Rollback after moving all three tables restores candidate state and cleans up scratch and locks."""
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema, approved_gen = f"frol_ctrl_{uuid4().hex[:10]}", "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    command_stage = SimpleNamespace(add_rows=0, remove_rows=0, source=approved)
+    created_schemas = [control_schema]
+    try:
+        copy_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.append(copy_target.schema_name)
+        stage = await _seed_parallel_composition_stage(
+            connection, [(1, [10, 20])], [("npi", "1234567893", uuid4(), 1, 2)], [[(10, "npi", "1234567893", "4" * 64)]]
+        )
+        with (
+            patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory),
+            patch.object(
+                factored_parallel,
+                "_preflight_scratch_context",
+                AsyncMock(return_value=_preflight_fixture(stage, approved)),
+            ),
+        ):
+            prebuilt = await factored_parallel.prebuild_factored_composition_scratch(
+                connection, copy_target, control_schema, stage, command_stage
+            )
+        assert prebuilt is not None
+        receipt_by_key = {"effective_rows": 2, "source_generation_sha256": stage.generation_sha256}
+        with pytest.raises(RuntimeError, match="forced_adoption_abort"):
+            try:
+                async with connection.transaction(isolation="repeatable_read"):
+                    await factored_parallel.has_adopted_prebuilt_factored_composition(
+                        connection, copy_target, prebuilt, stage, command_stage, receipt_by_key
+                    )
+                    await po_projection.adopt_prebuilt_provider_only(
+                        connection, copy_target, approved, prebuilt.schema_name, control_schema=control_schema
+                    )
+                    raise RuntimeError("forced_adoption_abort")
+            finally:
+                await factored_parallel.cleanup_factored_build_scratch(
+                    connection, prebuilt.schema_name, prebuilt.lock_key, candidate_lock_key=prebuilt.candidate_lock_key
+                )
+        for table_name in (factored.FACTORED_MEMBERSHIP_TABLE, factored.FACTORED_SET_DICT_TABLE):
+            assert await connection.fetchval(f'SELECT count(*) FROM "{copy_target.schema_name}".{table_name}') == 0
+        assert await connection.fetchval(
+            "SELECT to_regclass($1) IS NULL", po_projection._relation(copy_target.schema_name)
+        )
+        assert not await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", prebuilt.schema_name
+        )
+        assert await _is_advisory_lock_free(prebuilt.candidate_lock_key) is True
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_cancellation_drains_workers_and_cleans_scratch():
+    """Real task cancellation during overlapped prebuild removes scratch and releases session advisory locks."""
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema = f"fcan_ctrl_{uuid4().hex[:10]}"
+    approved_gen = "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    command_stage = SimpleNamespace(add_rows=0, remove_rows=0)
+    created_schemas = [control_schema]
+    captured_schemas: list[str] = []
+    try:
+        copy_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.append(copy_target.schema_name)
+        stage = await _seed_parallel_composition_stage(
+            connection,
+            [(1, [10, 20])],
+            [("npi", "1234567893", uuid4(), 1, 2)],
+            [[(10, "npi", "1234567893", "5" * 64)]],
+        )
+        preflight = _preflight_fixture(stage, approved)
+        entered_provider_only = asyncio.Event()
+
+        async def _blocking_provider_only(_connection, plan):
+            captured_schemas.append(plan.scratch_schema)
+            entered_provider_only.set()
+            await asyncio.Future()
+
+        with (
+            patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory),
+            patch.object(factored_parallel, "_preflight_scratch_context", AsyncMock(return_value=preflight)),
+            patch.object(po_projection, "prepare_scratch_typed_provider_only", new=_blocking_provider_only),
+        ):
+            prebuild_task = asyncio.create_task(
+                factored_parallel.prebuild_factored_composition_scratch(
+                    connection, copy_target, control_schema, stage, command_stage
+                )
+            )
+            await entered_provider_only.wait()
+            prebuild_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await prebuild_task
+        assert len(captured_schemas) == 1
+        assert (
+            await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", captured_schemas[0]
+            )
+            is False
+        )
+        assert await _is_advisory_lock_free(factored_parallel._CANDIDATE_LOCK_PREFIX + copy_target.candidate_id) is True
+        assert await _is_advisory_lock_free(factored_parallel._SCRATCH_LOCK_PREFIX + captured_schemas[0]) is True
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_fatal_worker_error_unwraps_and_cancels_provider_only():
+    """Fatal non-duplicate index error raises the bare Postgres error, cancels provider_only, and cleans scratch."""
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema, approved_gen = f"ferr_ctrl_{uuid4().hex[:10]}", "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    command_stage = SimpleNamespace(add_rows=0, remove_rows=0, source=approved)
+    created_schemas, captured_schemas = [control_schema], []
+    provider_cancelled = asyncio.Event()
+    try:
+        copy_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.append(copy_target.schema_name)
+        stage = await _seed_parallel_composition_stage(
+            connection, [(1, [10, 20])], [("npi", "1234567893", uuid4(), 1, 2)], [[(10, "npi", "1234567893", "6" * 64)]]
+        )
+
+        async def _blocking_provider_only(_connection, plan):
+            captured_schemas.append(plan.scratch_schema)
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                provider_cancelled.set()
+                raise
+
+        async def _failing_index_job(_worker_conn, _job, **_kwargs):
+            raise asyncpg.DataError("synthetic_index_data_error")
+
+        with (
+            patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory),
+            patch.object(
+                factored_parallel,
+                "_preflight_scratch_context",
+                AsyncMock(return_value=_preflight_fixture(stage, approved)),
+            ),
+            patch.object(po_projection, "prepare_scratch_typed_provider_only", new=_blocking_provider_only),
+            patch.object(factored_parallel, "_execute_index_job", new=_failing_index_job),
+            pytest.raises(asyncpg.DataError, match="synthetic_index_data_error"),
+        ):
+            await factored_parallel.prebuild_factored_composition_scratch(
+                connection, copy_target, control_schema, stage, command_stage
+            )
+        assert provider_cancelled.is_set()
+        assert not await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", captured_schemas[0]
+        )
+        assert await _is_advisory_lock_free(factored_parallel._CANDIDATE_LOCK_PREFIX + copy_target.candidate_id) is True
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@asynccontextmanager
+async def _patched_large_inventory_preflight(stage, approved, large_root):
+    retention_by_key = {
+        "revision": 3,
+        "effective_rows": 2,
+        "source_rows": 2,
+        "source_generation_sha256": stage.generation_sha256,
+    }
+    with (
+        patch.object(typed_stage, "is_typed_source_stage", return_value=True),
+        patch("process.registry_source_retention.verify_registry_source_retention", return_value=retention_by_key),
+        patch("process.registry_source_inventory_store._registered_inventory_entries", AsyncMock(return_value=("e",))),
+        patch(
+            "process.registry_source_contribution_store._inventory_source_metadata",
+            return_value=(large_root, tuple(object() for _ in range(101)), ()),
+        ),
+        patch(
+            "process.network_approved_membership_source.pin_retained_approved_membership_source",
+            AsyncMock(return_value=approved),
+        ),
+    ):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_real_preflight_101_recipes_and_lock_contention():
+    """Real preflight handles >100-recipe inventories via SourceInventoryRoot and skips on candidate lock contention."""
+    from process.registry_source_inventory_contract import SourceInventoryRoot
+
+    connection, locker = await asyncpg.connect(_test_dsn()), await asyncpg.connect(_test_dsn())
+    control_schema, approved_gen = f"fpre_ctrl_{uuid4().hex[:10]}", "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    command_stage = SimpleNamespace(add_rows=0, remove_rows=0, source=approved)
+    large_root = SourceInventoryRoot(1, 101, 101, 101, 1024, 512, "b" * 64, "c" * 64)
+    created_schemas = [control_schema]
+    try:
+        copy_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.append(copy_target.schema_name)
+        stage = await _seed_parallel_composition_stage(
+            connection, [(1, [10, 20])], [("npi", "1234567893", uuid4(), 1, 2)], [[(10, "npi", "1234567893", "7" * 64)]]
+        )
+        async with _patched_large_inventory_preflight(stage, approved, large_root):
+            preflight = await factored_parallel._preflight_scratch_context(
+                connection, copy_target, control_schema, stage, command_stage
+            )
+            assert preflight is not None
+            assert (preflight.inventory_recipes_sha256, preflight.inventory_entries_sha256) == (
+                large_root.recipes_sha256,
+                large_root.entries_sha256,
+            )
+            cand_key = factored_parallel._CANDIDATE_LOCK_PREFIX + copy_target.candidate_id
+            assert await locker.fetchval(
+                "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))", cand_key
+            )
+            with patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory):
+                assert (
+                    await factored_parallel.prebuild_factored_composition_scratch(
+                        connection, copy_target, control_schema, stage, command_stage
+                    )
+                    is None
+                )
+            await locker.fetchval("SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))", cand_key)
+    finally:
+        await locker.close()
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_provider_only_drift_falls_back_to_serial():
+    """Inventory or approval drift between preflight and final transaction falls back to serial provider_only."""
+    from process import registry_candidate_composition as composition
+    from process.registry_source_inventory_contract import SourceInventoryRoot
+
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema = f"fdrf_ctrl_{uuid4().hex[:10]}"
+    approved_gen = "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    large_root = SourceInventoryRoot(1, 101, 101, 101, 1024, 512, "b" * 64, "c" * 64)
+    created_schemas = [control_schema]
+    try:
+        copy_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.append(copy_target.schema_name)
+        stage = await _seed_parallel_composition_stage(
+            connection, [(1, [10, 20])], [("npi", "1234567893", uuid4(), 1, 2)], [[(10, "npi", "1234567893", "8" * 64)]]
+        )
+        stale_prebuilt = factored_parallel.PrebuiltFactoredComposition(
+            "scratch_unused",
+            "lock_k",
+            "cand_k",
+            copy_target.candidate_id,
+            copy_target.schema_name,
+            1,
+            approved_gen,
+            "0" * 64,
+            large_root.entries_sha256,
+            stage.generation_sha256,
+            factored_parallel._source_stage_identity(stage),
+        )
+        fallback_mock = AsyncMock()
+        with (
+            patch(
+                "process.registry_source_contribution_store._inventory_source_metadata",
+                return_value=(large_root, tuple(object() for _ in range(101)), ()),
+            ),
+            patch(
+                "process.network_approved_membership_source.pin_retained_approved_membership_source",
+                AsyncMock(return_value=approved),
+            ),
+            patch.object(po_projection, "prepare_provider_only_projection", fallback_mock),
+        ):
+            await composition._prepare_provider_only_rows(
+                connection,
+                copy_target,
+                {"approved_custom_revision": 1},
+                ("entry",),
+                stage,
+                control_schema,
+                prebuilt=stale_prebuilt,
+            )
+        fallback_mock.assert_awaited_once()
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_build_scratch_orphan_sweeper_and_safety_guards():
+    """Orphan sweeper drops marked abandoned scratch schemas and skips locked, unmarked, or unfamiliar schemas."""
+    connection = await asyncpg.connect(_test_dsn())
+    locker = await asyncpg.connect(_test_dsn())
+    orphan_schema = factored_parallel._SCRATCH_SCHEMA_PREFIX + uuid4().hex
+    locked_schema = factored_parallel._SCRATCH_SCHEMA_PREFIX + uuid4().hex
+    unmarked_schema = factored_parallel._SCRATCH_SCHEMA_PREFIX + uuid4().hex
+    unknown_schema = factored_parallel._SCRATCH_SCHEMA_PREFIX + uuid4().hex
+    locked_key = factored_parallel._SCRATCH_LOCK_PREFIX + locked_schema
+    try:
+        for schema_name in (orphan_schema, locked_schema, unmarked_schema, unknown_schema):
+            await connection.execute(f'CREATE SCHEMA "{schema_name}"')
+            await factored.create_factored_membership_tables(connection, f'"{schema_name}"')
+            if schema_name != unmarked_schema:
+                await connection.execute(
+                    f'CREATE TABLE "{schema_name}".{factored_parallel._SCRATCH_MARKER_TABLE}(candidate_id uuid NOT NULL)'
+                )
+        await connection.execute(f'CREATE TABLE "{unknown_schema}".unexpected_user_table(id int)')
+        assert (
+            await locker.fetchval(
+                "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))", locked_key
+            )
+            is True
+        )
+        await factored_parallel.sweep_orphaned_factored_build_schemas(connection)
+        remaining_by_name = {
+            schema_name: bool(
+                await connection.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", schema_name
+                )
+            )
+            for schema_name in (orphan_schema, locked_schema, unmarked_schema, unknown_schema)
+        }
+        assert remaining_by_name == {
+            orphan_schema: False,
+            locked_schema: True,
+            unmarked_schema: True,
+            unknown_schema: True,
+        }
+    finally:
+        await locker.fetchval("SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))", locked_key)
+        await locker.close()
+        for schema_name in (orphan_schema, locked_schema, unmarked_schema, unknown_schema):
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_duplicate_fallback_cancels_midquery_sibling():
+    """23505 on factored_mem_pk recovers cleanly even when a sibling worker is mid-query on a live connection."""
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema, approved_gen = f"fmid_ctrl_{uuid4().hex[:10]}", "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    location_id = uuid4()
+    created_schemas = [control_schema]
+    sibling_started = asyncio.Event()
+    original_exec = factored_parallel._execute_index_job
+    try:
+        copy_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.append(copy_target.schema_name)
+        stage = await _seed_parallel_composition_stage(
+            connection,
+            [(1, [10, 20])],
+            [("npi", "1234567893", location_id, 1, 2), ("npi", "1234567893", location_id, 1, 4)],
+            [[(10, "npi", "1234567893", "9" * 64)]],
+        )
+
+        async def _barrier_exec(worker_conn, job, **kwargs):
+            if job.name == "factored_mem_set_idx" and kwargs.get("should_allow_mem_pk_duplicate"):
+                sibling_started.set()
+                await worker_conn.execute("SELECT pg_sleep(10)")
+            if job.is_mem_pk and kwargs.get("should_allow_mem_pk_duplicate"):
+                await sibling_started.wait()
+            return await original_exec(worker_conn, job, **kwargs)
+
+        with patch.object(factored_parallel, "_execute_index_job", new=_barrier_exec):
+            await _run_prebuild_and_adopt(
+                connection, copy_target, control_schema, stage, approved, {"effective_rows": 6}
+            )
+        rows_by_table = await _three_table_row_snapshot(connection, copy_target.schema_name)
+        assert rows_by_table["memberships"] == [("npi", "1234567893", location_id, 1, 6)]
+        assert rows_by_table["sets"] == [(1, [10, 20])]
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_cleanup_recovers_aborted_transaction_and_unlocks():
+    """Cleanup rolls back an aborted coordinator transaction before dropping scratch and unlocking advisory locks."""
+    connection = await asyncpg.connect(_test_dsn())
+    scratch_schema = factored_parallel._SCRATCH_SCHEMA_PREFIX + uuid4().hex
+    lock_key = factored_parallel._SCRATCH_LOCK_PREFIX + scratch_schema
+    cand_key = factored_parallel._CANDIDATE_LOCK_PREFIX + str(uuid4())
+    try:
+        assert await factored_parallel._has_acquired_advisory_lock(connection, cand_key) is True
+        assert await factored_parallel._has_acquired_advisory_lock(connection, lock_key) is True
+        await connection.execute(f'CREATE SCHEMA "{scratch_schema}"')
+        await connection.execute(
+            f'CREATE TABLE "{scratch_schema}".{factored_parallel._SCRATCH_MARKER_TABLE}(candidate_id uuid NOT NULL)'
+        )
+        await connection.execute("BEGIN")
+        with pytest.raises(asyncpg.DivisionByZeroError):
+            await connection.execute("SELECT 1 / 0")
+        assert connection.is_in_transaction()
+        await factored_parallel.cleanup_factored_build_scratch(
+            connection, scratch_schema, lock_key, candidate_lock_key=cand_key
+        )
+        assert not connection.is_in_transaction()
+        assert not await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", scratch_schema
+        )
+        assert await _is_advisory_lock_free(lock_key) is True
+        assert await _is_advisory_lock_free(cand_key) is True
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{scratch_schema}" CASCADE')
+        await connection.close()
+
+
+async def _create_full_control_tables(connection: asyncpg.Connection, control_schema: str) -> None:
+    await connection.execute(f'CREATE SCHEMA "{control_schema}"')
+    await connection.execute(
+        f"""CREATE TABLE "{control_schema}".network_membership_candidate(
+          candidate_id uuid PRIMARY KEY,dataset_id uuid NOT NULL,schema_id uuid NOT NULL,
+          producer_id uuid NOT NULL,schema_name text NOT NULL,schema_revision integer NOT NULL DEFAULT 1,
+          source_generations jsonb NOT NULL,approved_custom_revision bigint NOT NULL,expected_head bigint NOT NULL,
+          expected_rows bigint NOT NULL,accepted_rows bigint NOT NULL DEFAULT 0,
+          state text NOT NULL DEFAULT 'open',index_ready boolean NOT NULL DEFAULT false,
+          source_recipes_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+          validation_json jsonb NOT NULL DEFAULT '{{}}'::jsonb)"""
+    )
+    await connection.execute(
+        f"""CREATE TABLE "{control_schema}".network_membership_batch(
+          candidate_id uuid NOT NULL,batch_id uuid NOT NULL,row_count bigint NOT NULL,
+          input_sha256 text NOT NULL,copy_sha256 text NOT NULL,input_bytes bigint NOT NULL,
+          copy_bytes bigint NOT NULL,PRIMARY KEY(candidate_id,batch_id))"""
+    )
+
+
+async def _seed_e2e_factored_stage(connection: asyncpg.Connection):
+    from process.registry_source_recipe_composition import RegistrySourceRecipeStage
+
+    stage_hex = uuid4().hex
+    mem_tbl, sets_tbl = f"registry_factored_membership_{stage_hex}", f"registry_factored_sets_{stage_hex}"
+    await factored.create_factored_stage_tables(connection, mem_tbl, sets_tbl)
+    await connection.executemany(f'INSERT INTO pg_temp."{sets_tbl}" VALUES($1,$2)', [(1, [10, 20]), (2, [30])])
+    await connection.executemany(
+        f'INSERT INTO pg_temp."{mem_tbl}" VALUES($1,$2,$3,$4,$5)',
+        [("npi", "1234567893", uuid4(), 1, 2), ("npi", "1999999984", uuid4(), 2, 1)],
+    )
+    po_tbl = f"typed_po_e2e_{uuid4().hex[:8]}"
+    await connection.execute(
+        f'CREATE TEMP TABLE "{po_tbl}"(network_id integer NOT NULL,provider_system text NOT NULL,'
+        "provider_id text NOT NULL,evidence_id text NOT NULL)"
+    )
+    await connection.executemany(
+        f'INSERT INTO pg_temp."{po_tbl}" VALUES($1,$2,$3,$4)',
+        [(10, "npi", "1234567893", "1" * 64), (30, "npi", "1999999984", "2" * 64)],
+    )
+    po_mapping = SimpleNamespace(
+        source_stage=SimpleNamespace(document={"origin": {"source_id": "src-e2e"}}),
+        relation=lambda _kind: f'pg_temp."{po_tbl}"',
+    )
+    office_matches = SimpleNamespace(
+        legacy_stages=(), mappings=(po_mapping,), address_source=object(), require_ready=lambda _a, _b: None
+    )
+    return RegistrySourceRecipeStage(
+        mem_tbl, 3, 0, "a" * 64, office_matches=office_matches, contribution_revision=4, factored_sets_table=sets_tbl
+    )
+
+
+async def _seed_e2e_factored_candidate(connection: asyncpg.Connection, control_schema: str, approved):
+    from process.network_compact_layout import INDEPENDENT_STORAGE, INDEPENDENT_STORAGE_KEY
+    from process.network_membership_candidate_lifecycle import create_network_candidate
+    from process.registry_membership_composition_stage import (
+        RegistryMembershipCommandStage,
+        build_registry_source_retention,
+    )
+    from process.registry_source_retention import registry_source_retention_sha256
+
+    await _create_full_control_tables(connection, control_schema)
+    stage = await _seed_e2e_factored_stage(connection)
+    cmd_hex = uuid4().hex
+    add_tbl, rem_tbl = f"registry_command_add_{cmd_hex}", f"registry_command_remove_{cmd_hex}"
+    for tbl in (add_tbl, rem_tbl):
+        await connection.execute(
+            f'CREATE TEMP TABLE "{tbl}"(network_id integer,provider_system text,provider_id text,'
+            "location_id uuid,evidence_id text)"
+        )
+    command_stage = RegistryMembershipCommandStage(approved, add_tbl, rem_tbl, 0, 0)
+    cid = uuid4()
+    copy_target = MembershipCopyTarget(
+        str(uuid4()), str(uuid4()), str(uuid4()), str(cid), f"network_candidate_{cid.hex}"
+    )
+    async with connection.transaction():
+        retention_by_key = await build_registry_source_retention(connection, stage, command_stage)
+        generations_by_source = {
+            "unified_address": "b" * 64,
+            "custom_membership": approved.generation_id,
+            INDEPENDENT_STORAGE_KEY: INDEPENDENT_STORAGE,
+            "registry_source_retention": registry_source_retention_sha256(retention_by_key),
+        }
+        await create_network_candidate(
+            connection,
+            copy_target,
+            source_generations=generations_by_source,
+            approved_custom_revision=1,
+            expected_head=0,
+            expected_rows=retention_by_key["effective_rows"],
+            control_schema=control_schema,
+            source_retention=retention_by_key,
+        )
+    return copy_target, stage, command_stage
+
+
+async def _seal_serial_e2e_candidate(connection: asyncpg.Connection, control_schema: str, approved):
+    from process.network_membership_candidate_lifecycle import seal_network_candidate
+    from process.registry_membership_composition_stage import materialize_registry_composition
+    from process.registry_source_retention import retain_registry_source_memberships
+
+    serial_target, serial_stage, serial_cmd = await _seed_e2e_factored_candidate(connection, control_schema, approved)
+    async with connection.transaction(isolation="repeatable_read"):
+        await retain_registry_source_memberships(connection, serial_target, serial_stage, control_schema=control_schema)
+        await materialize_registry_composition(
+            connection, serial_target, serial_cmd, control_schema=control_schema, source_stage=serial_stage
+        )
+        await po_projection._prepare_direct_typed_provider_only(
+            connection, serial_target, (), serial_stage, approved, control_schema
+        )
+        await seal_network_candidate(
+            connection, serial_target, control_schema=control_schema, source_stage=serial_stage
+        )
+    return serial_target
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_prebuild_materialize_and_seal_end_to_end():
+    """End-to-end materialize_registry_composition(prebuilt=...) adopts tables and seals candidate to state='sealed'."""
+    from process.network_membership_candidate_lifecycle import seal_network_candidate
+    from process.registry_membership_composition_stage import materialize_registry_composition
+    from process.registry_source_retention import retain_registry_source_memberships
+
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema = f"fe2e_ctrl_{uuid4().hex[:10]}"
+    approved = ApprovedMembershipSource(1, "c" * 64, 0)
+    created_schemas = [control_schema]
+    try:
+        copy_target, stage, command_stage = await _seed_e2e_factored_candidate(connection, control_schema, approved)
+        created_schemas.append(copy_target.schema_name)
+        with (
+            patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory),
+            patch.object(
+                factored_parallel,
+                "_preflight_scratch_context",
+                AsyncMock(return_value=_preflight_fixture(stage, approved)),
+            ),
+        ):
+            prebuilt = await factored_parallel.prebuild_factored_composition_scratch(
+                connection, copy_target, control_schema, stage, command_stage
+            )
+        assert prebuilt is not None
+        try:
+            async with connection.transaction(isolation="repeatable_read"):
+                await retain_registry_source_memberships(connection, copy_target, stage, control_schema=control_schema)
+                assert (
+                    await materialize_registry_composition(
+                        connection,
+                        copy_target,
+                        command_stage,
+                        control_schema=control_schema,
+                        source_stage=stage,
+                        prebuilt=prebuilt,
+                    )
+                    is True
+                )
+                await po_projection.adopt_prebuilt_provider_only(
+                    connection, copy_target, approved, prebuilt.schema_name, control_schema=control_schema
+                )
+                sealed = await seal_network_candidate(
+                    connection, copy_target, control_schema=control_schema, source_stage=stage
+                )
+        finally:
+            await factored_parallel.cleanup_factored_build_scratch(
+                connection, prebuilt.schema_name, prebuilt.lock_key, candidate_lock_key=prebuilt.candidate_lock_key
+            )
+        assert sealed["state"] == "sealed" and (sealed["expected_rows"], sealed["accepted_rows"]) == (3, 3)
+        serial_target = await _seal_serial_e2e_candidate(connection, f"{control_schema}_s", approved)
+        created_schemas.extend((f"{control_schema}_s", serial_target.schema_name))
+        assert await _catalog_snapshot_for_tables(
+            connection, copy_target.schema_name
+        ) == await _catalog_snapshot_for_tables(connection, serial_target.schema_name)
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_cleanup_after_begin_cancel_and_pool_sweep():
+    """Cleanup survives a failed asyncpg BEGIN transaction, and orphan sweeping works on PoolConnectionProxy."""
+    connection = await asyncpg.connect(_test_dsn())
+    scratch_schema = factored_parallel._SCRATCH_SCHEMA_PREFIX + uuid4().hex
+    pooled_orphan = factored_parallel._SCRATCH_SCHEMA_PREFIX + uuid4().hex
+    lock_key = factored_parallel._SCRATCH_LOCK_PREFIX + scratch_schema
+    cand_key = factored_parallel._CANDIDATE_LOCK_PREFIX + str(uuid4())
+    orig_exec = asyncpg.Connection.execute
+    begin_started = asyncio.Event()
+    try:
+        assert await factored_parallel._has_acquired_advisory_lock(connection, cand_key) is True
+        assert await factored_parallel._has_acquired_advisory_lock(connection, lock_key) is True
+        for schema_name in (scratch_schema, pooled_orphan):
+            await connection.execute(f'CREATE SCHEMA "{schema_name}"')
+            await connection.execute(
+                f'CREATE TABLE "{schema_name}".{factored_parallel._SCRATCH_MARKER_TABLE}(candidate_id uuid NOT NULL)'
+            )
+
+        async def _slow_begin(self, query, *args, **kwargs):
+            if self is connection and "BEGIN" in query:
+                begin_started.set()
+                await asyncio.sleep(5)
+            return await orig_exec(self, query, *args, **kwargs)
+
+        async def _enter_tx():
+            async with connection.transaction(isolation="repeatable_read"):
+                await asyncio.Future()
+
+        with patch.object(asyncpg.Connection, "execute", _slow_begin):
+            task = asyncio.create_task(_enter_tx())
+            await begin_started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await factored_parallel.cleanup_factored_build_scratch(
+            connection, scratch_schema, lock_key, candidate_lock_key=cand_key
+        )
+        assert not await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", scratch_schema
+        )
+        assert await _is_advisory_lock_free(lock_key) is True
+        assert await _is_advisory_lock_free(cand_key) is True
+        async with _asyncpg_pool_factory(max_workers=1) as pool:
+            async with pool.acquire() as pooled_conn:
+                assert await factored_parallel.sweep_orphaned_factored_build_schemas(pooled_conn) >= 1
+        assert not await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", pooled_orphan
+        )
+    finally:
+        for schema_name in (scratch_schema, pooled_orphan):
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_repeated_cancel_drains_both_and_missing_stage_skips_preflight():
+    """Repeated cancellation still drains both overlapped tasks, and missing temp stage tables skip preflight."""
+    connection = await asyncpg.connect(_test_dsn())
+    index_cancelled, provider_holding = asyncio.Event(), asyncio.Event()
+    try:
+
+        async def _stubborn_provider():
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                provider_holding.set()
+                await asyncio.sleep(0.05)
+                raise
+
+        async def _waiting_index():
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                index_cancelled.set()
+                raise
+
+        sup = asyncio.create_task(
+            factored_parallel._supervise_overlapped_tasks(
+                asyncio.create_task(_waiting_index()), asyncio.create_task(_stubborn_provider())
+            )
+        )
+        await asyncio.sleep(0.02)
+        sup.cancel()
+        await provider_holding.wait()
+        sup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sup
+        assert index_cancelled.is_set()
+        missing_stage = SimpleNamespace(
+            table_name=f"registry_factored_membership_{uuid4().hex}",
+            factored_sets_table=f"registry_factored_sets_{uuid4().hex}",
+            office_matches=SimpleNamespace(legacy_stages=()),
+        )
+        with (
+            patch.object(factored_parallel, "is_factored_source_stage", return_value=True),
+            patch.object(typed_stage, "is_typed_source_stage", return_value=True),
+        ):
+            assert (
+                await factored_parallel._preflight_scratch_context(
+                    connection,
+                    SimpleNamespace(candidate_id=str(uuid4())),
+                    None,
+                    missing_stage,
+                    SimpleNamespace(add_rows=0, remove_rows=0),
+                )
+                is None
+            )
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_factored_parallel_populate_commit_cancel_drops_scratch():
+    """Cancellation right after scratch heap COMMIT still drops the committed schema and frees both locks."""
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema, approved_gen = f"fcmm_ctrl_{uuid4().hex[:10]}", "a" * 64
+    approved = ApprovedMembershipSource(1, approved_gen, 0)
+    command_stage = SimpleNamespace(add_rows=0, remove_rows=0, source=approved)
+    created_schemas, seen_schemas = [control_schema], []
+    orig_populate = factored_parallel._populate_scratch_factored_heaps
+    try:
+        copy_target = await _seed_control_candidate_for_prebuild(
+            connection, control_schema, approved_generation=approved_gen
+        )
+        created_schemas.append(copy_target.schema_name)
+        stage = await _seed_parallel_composition_stage(
+            connection, [(1, [10])], [("npi", "1234567893", uuid4(), 1, 1)], [[(10, "npi", "1234567893", "a" * 64)]]
+        )
+
+        async def _commit_then_cancel(conn, scratch_ns, cand_id, src_stage, *, is_direct_insert):
+            seen_schemas.append(scratch_ns.strip('"'))
+            await orig_populate(conn, scratch_ns, cand_id, src_stage, is_direct_insert=is_direct_insert)
+            raise asyncio.CancelledError
+
+        with (
+            patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory),
+            patch.object(
+                factored_parallel,
+                "_preflight_scratch_context",
+                AsyncMock(return_value=_preflight_fixture(stage, approved)),
+            ),
+            patch.object(factored_parallel, "_populate_scratch_factored_heaps", new=_commit_then_cancel),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await factored_parallel.prebuild_factored_composition_scratch(
+                connection, copy_target, control_schema, stage, command_stage
+            )
+        assert len(seen_schemas) == 1
+        assert not await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)", seen_schemas[0]
+        )
+        assert await _is_advisory_lock_free(factored_parallel._CANDIDATE_LOCK_PREFIX + copy_target.candidate_id) is True
+        assert await _is_advisory_lock_free(factored_parallel._SCRATCH_LOCK_PREFIX + seen_schemas[0]) is True
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
         await connection.close()

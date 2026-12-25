@@ -80,14 +80,8 @@ def factored_expanded_memberships_sql(schema_name: str) -> str:
     )
 
 
-async def create_factored_membership_tables(connection, namespace: str) -> None:
-    """Create candidate-owned factored effective membership and network-set dictionary heaps."""
-    await connection.execute(
-        f"""CREATE TABLE {namespace}.{FACTORED_SET_DICT_TABLE} (
-        network_set_id INTEGER NOT NULL CHECK (network_set_id > 0),
-        network_ids INTEGER[] NOT NULL CHECK (cardinality(network_ids) > 0 AND array_position(network_ids, NULL) IS NULL)
-        ) WITH (autovacuum_enabled = false)"""
-    )
+async def create_factored_office_table(connection, namespace: str) -> None:
+    """Create the candidate-owned factored effective office membership heap."""
     await connection.execute(
         f"""CREATE TABLE {namespace}.{FACTORED_MEMBERSHIP_TABLE} (
         provider_system TEXT NOT NULL CHECK (provider_system IN ('npi','provider_directory','manual')),
@@ -97,6 +91,17 @@ async def create_factored_membership_tables(connection, namespace: str) -> None:
         membership_rows BIGINT NOT NULL CHECK (membership_rows > 0)
         ) WITH (autovacuum_enabled = false)"""
     )
+
+
+async def create_factored_membership_tables(connection, namespace: str) -> None:
+    """Create candidate-owned factored effective membership and network-set dictionary heaps."""
+    await connection.execute(
+        f"""CREATE TABLE {namespace}.{FACTORED_SET_DICT_TABLE} (
+        network_set_id INTEGER NOT NULL CHECK (network_set_id > 0),
+        network_ids INTEGER[] NOT NULL CHECK (cardinality(network_ids) > 0 AND array_position(network_ids, NULL) IS NULL)
+        ) WITH (autovacuum_enabled = false)"""
+    )
+    await create_factored_office_table(connection, namespace)
 
 
 async def create_factored_stage_tables(connection, membership_table: str, sets_table: str) -> None:
