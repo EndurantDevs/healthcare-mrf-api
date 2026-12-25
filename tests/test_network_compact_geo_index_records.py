@@ -325,9 +325,10 @@ def test_require_built_geo_indexes_rejects_corrupted_or_incomplete_indexes(mutat
 
 @pytest.mark.asyncio
 async def test_serial_geo_index_fallback_applies_memory_and_compact_gn_siglen():
-    """Verify serial fallback applies 1GB maintenance_work_mem and compact gn siglen."""
+    """Verify serial fallback applies tuned maintenance_work_mem budgets, effective_cache_size, and compact gn siglen."""
     settings_by_name: dict[str, str] = {}
     recorded_mem_by_index: dict[str, str] = {}
+    recorded_cache_by_index: dict[str, str | None] = {}
     recorded_sql_by_index: dict[str, str] = {}
 
     class _RecordingConnection:
@@ -341,13 +342,17 @@ async def test_serial_geo_index_fallback_applies_memory_and_compact_gn_siglen():
                 tokens = statement.split()
                 idx_name = tokens[tokens.index("INDEX") + 1]
                 recorded_mem_by_index[idx_name] = settings_by_name["maintenance_work_mem"]
+                recorded_cache_by_index[idx_name] = settings_by_name.get("effective_cache_size")
                 recorded_sql_by_index[idx_name] = statement
 
     await search._build_geo_search_index(_RecordingConnection(), "candidate.network_geo_search")
-    assert recorded_mem_by_index[search.TABLE + "_gn"] == "1GB"
+    assert recorded_mem_by_index[search.TABLE + "_gn"] == "2GB"
+    assert recorded_cache_by_index[search.TABLE + "_gn"] == "64GB"
     assert "public.gist__intbig_ops(siglen=120)" in recorded_sql_by_index[search.TABLE + "_gn"]
-    assert recorded_mem_by_index[search._TAXONOMY_SCORE_INDEX] == "1GB"
-    assert recorded_mem_by_index[search._DEFAULT_SCORE_INDEX] == "1GB"
-    assert recorded_mem_by_index[search._NETWORK_INDEX] == "2GB"
+    assert recorded_mem_by_index[search._TAXONOMY_SCORE_INDEX] == "2GB"
+    assert recorded_cache_by_index[search._TAXONOMY_SCORE_INDEX] == "64GB"
+    assert recorded_mem_by_index[search._DEFAULT_SCORE_INDEX] == "2GB"
+    assert recorded_cache_by_index[search._DEFAULT_SCORE_INDEX] == "64GB"
+    assert recorded_mem_by_index[search._NETWORK_INDEX] == "4GB"
     assert recorded_mem_by_index[search.TABLE + "_pkey"] == "1GB"
     assert recorded_mem_by_index[search._CITY_INDEX] == "1GB"

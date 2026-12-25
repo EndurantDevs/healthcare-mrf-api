@@ -672,8 +672,16 @@ async def _populate_staged_rows(connection, copy_target, staged, layout):
 
 async def _drop_geo_projection_tables(connection, schema_name: str, *, staged: str, table: str) -> None:
     """Drop prior geo-search output and scratch tables before building a fresh projection."""
+    from process.network_geo_search_delta import DELTA_STAGE_TABLES
+
     schema_sql = compact_identifier(schema_name)
-    scratch_names = (LOO_SCORES_TABLE, NPI_ENRICHMENT_TABLE, TABLE + "_net_agg", *OFFICE_STAGE_TABLES)
+    scratch_names = (
+        LOO_SCORES_TABLE,
+        NPI_ENRICHMENT_TABLE,
+        TABLE + "_net_agg",
+        *DELTA_STAGE_TABLES,
+        *OFFICE_STAGE_TABLES,
+    )
     scratch_sql = ",".join(schema_sql + "." + compact_identifier(name) for name in scratch_names)
     await connection.execute(f"DROP TABLE IF EXISTS {staged},{table},{scratch_sql}")
 
@@ -785,8 +793,78 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
     await network_publication_step("Building geographic search index", unit="index", done=6, total=6)
 
 
+async def _build_or_carry_projection(
+    connection, copy_target, layout, *, has_source_count, predecessor_context, readiness_extras, projection_options
+):
+    from process import network_phase_transactions as phases
+    from process.network_geo_search_delta import read_geo_ref_generations, try_build_incremental_geo_projection
+
+    delta_result = await try_build_incremental_geo_projection(
+        connection,
+        copy_target,
+        layout,
+        predecessor_context=predecessor_context,
+        has_source_count=has_source_count,
+        **projection_options,
+    )
+    if delta_result is not None:
+        count, enrichment, has_populated_scores, delta_chain_depth = delta_result
+        ref_generations_by_importer = enrichment.get("ref_generations")
+    else:
+        count, enrichment, has_populated_scores = await _build_projection(
+            connection, copy_target, layout, **projection_options
+        )
+        delta_chain_depth = 0
+        ref_generations_by_importer = None
+        if readiness_extras is not None:
+            pinned_base = await phases.phase_address_heap(connection, layout.base)
+            ref_generations_by_importer = await read_geo_ref_generations(connection, pinned_base.schema_name)
+    if readiness_extras is not None:
+        readiness_extras["geo_search_delta_chain_depth"] = delta_chain_depth
+        if enrichment.get("loo_plan_summary") is not None:
+            readiness_extras["geo_search_loo_plan"] = enrichment["loo_plan_summary"]
+        if ref_generations_by_importer:
+            readiness_extras["geo_search_ref_generations"] = ref_generations_by_importer
+    return count, enrichment, has_populated_scores
+
+
+def _build_geo_descriptor(copy_target, layout, indexes, *, count, has_populated_scores, has_source_count, enrichment):
+    descriptor_by_field = {
+        "contract": CONTRACT,
+        "scope": {field: getattr(copy_target, field) for field in _SCOPE_FIELDS},
+        "table_name": TABLE,
+        "row_count": count,
+        "sources": json.loads(json.dumps(asdict(layout))),
+        # Keep the spatial receipt readable by readers that predate city, network and taxonomy indexes.
+        "indexes": [
+            {field: index_record[field] for field in ("name", *_INDEX_FIELDS)}
+            for index_record in indexes
+            if index_record["name"] not in (_CITY_INDEX, _NETWORK_INDEX, _DEFAULT_SCORE_INDEX, _TAXONOMY_SCORE_INDEX)
+        ],
+    }
+    if not has_populated_scores:
+        descriptor_by_field["scores_populated"] = False
+    if has_source_count:
+        descriptor_by_field["source_count_populated"] = True
+    if enrichment["zip5_valid_populated"]:
+        descriptor_by_field["zip5_valid_populated"] = True
+    if enrichment["provider_facts_populated"] and enrichment["npi_input"] is not None:
+        descriptor_by_field["provider_facts_populated"] = True
+        descriptor_by_field["npi_input"] = enrichment["npi_input"]
+    descriptor_by_field["sha256"] = _digest(descriptor_by_field)
+    return descriptor_by_field
+
+
 async def prepare_network_geo_search(
-    connection, copy_target, layout, *, index_pool=None, control_schema=None, concurrent_index_work=None
+    connection,
+    copy_target,
+    layout,
+    *,
+    index_pool=None,
+    control_schema=None,
+    concurrent_index_work=None,
+    predecessor_context=None,
+    readiness_extras=None,
 ):
     """Build only inside the caller's frozen candidate transaction and original limits."""
     _require(type(copy_target) is MembershipCopyTarget and type(layout) is CompactNetworkLayout)
@@ -808,35 +886,26 @@ async def prepare_network_geo_search(
         projection_options_by_name = {"index_pool": index_pool, "control_schema": control_schema}
         if concurrent_index_work is not None:
             projection_options_by_name["concurrent_index_work"] = concurrent_index_work
-        count, enrichment, has_populated_scores = await _build_projection(
-            connection, copy_target, layout, **projection_options_by_name
+        count, enrichment, has_populated_scores = await _build_or_carry_projection(
+            connection,
+            copy_target,
+            layout,
+            has_source_count=has_source_count,
+            predecessor_context=predecessor_context,
+            readiness_extras=readiness_extras,
+            projection_options=projection_options_by_name,
         )
         qualified_table = compact_identifier(copy_target.schema_name) + "." + TABLE
         indexes = await _index_records(connection, qualified_table)
-        descriptor_by_field = {
-            "contract": CONTRACT,
-            "scope": {field: getattr(copy_target, field) for field in _SCOPE_FIELDS},
-            "table_name": TABLE,
-            "row_count": count,
-            "sources": json.loads(json.dumps(asdict(layout))),
-            # Keep the spatial receipt readable by readers that predate city, network and taxonomy indexes.
-            "indexes": [
-                {field: index_record[field] for field in ("name", *_INDEX_FIELDS)}
-                for index_record in indexes
-                if index_record["name"]
-                not in (_CITY_INDEX, _NETWORK_INDEX, _DEFAULT_SCORE_INDEX, _TAXONOMY_SCORE_INDEX)
-            ],
-        }
-        if not has_populated_scores:
-            descriptor_by_field["scores_populated"] = False
-        if has_source_count:
-            descriptor_by_field["source_count_populated"] = True
-        if enrichment["zip5_valid_populated"]:
-            descriptor_by_field["zip5_valid_populated"] = True
-        if enrichment["provider_facts_populated"] and enrichment["npi_input"] is not None:
-            descriptor_by_field["provider_facts_populated"] = True
-            descriptor_by_field["npi_input"] = enrichment["npi_input"]
-        descriptor_by_field["sha256"] = _digest(descriptor_by_field)
+        descriptor_by_field = _build_geo_descriptor(
+            copy_target,
+            layout,
+            indexes,
+            count=count,
+            has_populated_scores=has_populated_scores,
+            has_source_count=has_source_count,
+            enrichment=enrichment,
+        )
         require_geo_search_index_records(indexes, descriptor_by_field)
         _require_built_geo_indexes(indexes, copy_target.schema_name)
         return descriptor_by_field
