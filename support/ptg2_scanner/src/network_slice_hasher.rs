@@ -274,9 +274,23 @@ impl NetworkSliceRefHasher {
         Ok(pos)
     }
 
+    pub(crate) fn is_flat_stream_started(&self) -> bool {
+        self.header_parsed || !self.pending.is_empty() || self.eof
+    }
+
+    pub(crate) fn clear_flat_v2_outputs(&mut self) {
+        self.v2_office_networks = Vec::new();
+        self.v2_dict_cursor = 0;
+        self.v2_slices = Vec::new();
+        self.v2_slice_cursor = 0;
+    }
+
     pub fn feed_bytes_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
-        if self.finished {
+        if self.finished || self.factored.released {
             return Err("slice ref hasher already finished");
+        }
+        if self.factored.is_any_stream_started() {
+            return Err("cannot mix flat and factored slice ingestion");
         }
         if chunk.is_empty() {
             return Ok(());
@@ -491,6 +505,9 @@ impl NetworkSliceRefHasher {
         &mut self,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, &'static str> {
+        if self.factored.released {
+            return Err("slice ref hasher already released");
+        }
         if !self.finished {
             return Err("slice ref hasher is not finished");
         }
@@ -537,6 +554,9 @@ impl NetworkSliceRefHasher {
         &mut self,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, &'static str> {
+        if self.factored.released {
+            return Err("slice ref hasher already released");
+        }
         if !self.finished {
             return Err("slice ref hasher is not finished");
         }
@@ -703,6 +723,27 @@ impl NetworkSliceRefHasher {
         crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
             self.feed_factored_office_checked_bytes_inner(bytes)
         })
+    }
+
+    fn init_factored_office_shards(&mut self, shard_count: usize) -> pyo3::PyResult<()> {
+        self.init_factored_office_shards_inner(shard_count)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn feed_factored_office_checked_shard_copy_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        shard_id: usize,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
+            self.feed_factored_office_checked_shard_bytes_inner(shard_id, bytes)
+        })
+    }
+
+    fn finish_factored_office_shards(&mut self) -> pyo3::PyResult<()> {
+        self.finish_factored_office_shards_inner()
+            .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
     fn factored_binding_check_totals(&self) -> (i64, i64, i64) {

@@ -579,11 +579,17 @@ async def _stream_factored_checked_into_hasher(connection, schema: str, hasher):
     )
 
 
-async def _prepare_factored_checked_single_pass(connection, schema: str, hasher_cls):
+async def _prepare_factored_checked_single_pass(connection, schema: str, hasher_cls, *, can_use_parallel: bool = False):
     """Fuse binding validation and distinct-pair hashing into one pass over factored memberships."""
+    from process.network_factored_accounting_parallel import has_streamed_factored_checked_parallel
+
     hasher = hasher_cls()
-    async with optional_build_settings_scope(connection, extra_settings=_STAGE6B_HASH_SETTINGS):
-        await _stream_factored_checked_into_hasher(connection, schema, hasher)
+    has_streamed_parallel = False
+    if can_use_parallel:
+        has_streamed_parallel = await has_streamed_factored_checked_parallel(connection, schema, hasher)
+    if not has_streamed_parallel:
+        async with optional_build_settings_scope(connection, extra_settings=_STAGE6B_HASH_SETTINGS):
+            await _stream_factored_checked_into_hasher(connection, schema, hasher)
     membership_rows, invalid_memberships, invalid_location_keys = hasher.factored_binding_check_totals()
     if invalid_memberships or invalid_location_keys:
         from process.network_address_projection import NetworkAddressProjectionError
@@ -651,18 +657,23 @@ async def prepare_factored_accounting_work(connection, schema: str, office_sourc
     """Validate factored office bindings and prepare bucket-streaming v2 slice state."""
     from process.network_address_projection import NetworkAddressProjectionError
     from process.network_compact_offices import OfficeRepin, compact_bound_office_sql
+    from process.network_phase_transactions import phase_commit_tracker
     from process.network_typed_membership_accounting import _orphan_bindings_audit
 
     repin = OfficeRepin(connection, office_sources) if for_preparation else None
     orphan_bindings, bindings_verified = await _orphan_bindings_audit(
         connection, schema + ".provider_location_binding", compact_bound_office_sql(office_sources), repin
     )
+    has_committed_release = phase_commit_tracker(connection) if repin is not None else None
     if repin is not None:
         office_sources = await repin.release(needs_addresses=not bindings_verified)
+    can_use_parallel = bool(
+        for_preparation and bindings_verified and has_committed_release is not None and has_committed_release()
+    )
     hasher_cls = _native_slice_hasher_cls()
     if bindings_verified and _supports_checked_factored_stream(hasher_cls):
         hasher, membership_rows, distinct_memberships, matched_locations = await _prepare_factored_checked_single_pass(
-            connection, schema, hasher_cls
+            connection, schema, hasher_cls, can_use_parallel=can_use_parallel
         )
         accounting_by_field = _checked_accounting_receipt(
             membership_rows, distinct_memberships, matched_locations, orphan_bindings
