@@ -193,6 +193,24 @@ impl TypedHyperedgeMapper {
             .map_err(PyValueError::new_err)
     }
 
+    fn prepare_factored_local(&mut self, py: Python<'_>) -> PyResult<usize> {
+        py.detach(|| self.prepare_factored_local_inner())
+            .map_err(PyValueError::new_err)
+    }
+
+    fn is_factored_locally_prepared(&self) -> bool {
+        self.is_factored_locally_prepared_inner()
+    }
+
+    fn intern_prepared_factored(
+        &mut self,
+        py: Python<'_>,
+        interner: &mut FactoredNetworkSetInterner,
+    ) -> PyResult<usize> {
+        py.detach(|| self.intern_prepared_factored_inner(interner))
+            .map_err(PyValueError::new_err)
+    }
+
     fn finish_factored(
         &mut self,
         py: Python<'_>,

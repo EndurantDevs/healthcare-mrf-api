@@ -187,6 +187,7 @@ _BATCH_BINDINGS = """WITH src_inputs AS MATERIALIZED (
       JOIN {catalog}.registry_fhir_catalog_binding b
         ON b.metadata_generation='{metadata_generation}'
        AND b.source_id=src.source_id
+       AND b.document_json->>'source_id'=src.source_id
        AND b.document_json->>'source_system'=src.source_system
        AND b.document_json->>'dataset_schema'=src.dataset_schema
        AND b.document_json->>'dataset_id'=src.dataset_id
@@ -281,6 +282,9 @@ class _FHIRBindingSlot:
     control_schema: str
     recorded_descriptor: dict
     descriptor: dict
+    generation: str | None = None
+    binding_count: int | None = None
+    is_typed_scope_valid: bool | None = None
 
     def binding_sql(self, *, typed):
         """Keep the input parameters and projected columns used by direct, sampled and plan-tier mapping."""
@@ -330,8 +334,86 @@ async def _batch_fhir_descriptors(connection, catalog, coordinate_descriptors, e
     return resolved_editions
 
 
+async def _drop_binding_batch_when_idle(connection, relation: str) -> None:
+    import logging
+
+    import asyncpg
+
+    if not isinstance(connection, asyncpg.Connection) or connection.is_closed():
+        return
+    if connection.is_in_transaction():
+        logging.getLogger(__name__).warning("binding_batch_cleanup_skipped reason=connection_in_transaction")
+        return
+    await connection.execute("DROP TABLE IF EXISTS " + relation)
+
+
+async def drop_published_fhir_binding_slots(connection, slots, *, suppress_errors: bool = False) -> None:
+    """Drop the shared temporary binding batch relation backing prepared FHIR binding slots."""
+    import contextlib
+
+    import asyncpg
+
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
+    relations = {slot.relation for slot in slots if type(slot) is _FHIRBindingSlot}
+    for relation in sorted(relations):
+        if suppress_errors:
+            with contextlib.suppress(asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+                await drain_operation(
+                    connection.execute("DROP TABLE IF EXISTS " + relation), preserve_cancellation=True
+                )
+        else:
+            await drain_operation(connection.execute("DROP TABLE IF EXISTS " + relation), preserve_cancellation=True)
+
+
+async def _populate_binding_batch_table(
+    connection, relation: str, sql: str, approved_revision: int, arguments, *, is_pinned: bool
+):
+    lifetime = "" if is_pinned else " ON COMMIT DROP"
+    async with connection.transaction():
+        await connection.execute(
+            f"CREATE TEMP TABLE {relation}(slot integer,binding_id uuid,document_json jsonb,source_key text,"
+            f"source_scope jsonb,source_generation text,effective_network_id integer){lifetime}"
+        )
+        counts = await connection.fetchrow(
+            sql + f", stored AS (INSERT INTO {relation} "
+            "SELECT slot,binding_id,document_json,source_key,source_scope,source_scope->>'source_generation',network_id "
+            "FROM approved_network_bindings WHERE NOT (SELECT invalid FROM binding_check) RETURNING 1) "
+            "SELECT invalid,(SELECT count(*) FROM stored) AS stored_rows,"
+            "(SELECT count(*) FROM approved_network_bindings) AS approved_rows FROM binding_check",
+            approved_revision,
+            *arguments,
+        )
+        require_valid_catalog_bindings(counts["invalid"])
+        if counts["stored_rows"] != counts["approved_rows"]:
+            raise ValueError("registry_imported_catalog_binding_count")
+        await connection.execute(f"CREATE INDEX ON {relation}(slot,source_key,source_generation)")
+        await connection.execute(f"ANALYZE {relation}")
+        slot_summaries = await connection.fetch(
+            "SELECT s.slot,count(b.slot)::bigint AS binding_count,"
+            "coalesce(bool_and(coalesce("
+            "b.source_scope=jsonb_build_object('organization_id',b.source_key,'source_generation',s.expected_generation),"
+            "false)) FILTER (WHERE b.slot IS NOT NULL),true) AS is_typed_scope_valid "
+            "FROM unnest($1::integer[],$2::text[]) AS s(slot,expected_generation) "
+            f"LEFT JOIN {relation} b ON b.slot=s.slot "
+            "GROUP BY s.slot",
+            arguments[0],
+            arguments[7],
+        )
+    return {
+        int(entry["slot"]): (int(entry["binding_count"]), bool(entry["is_typed_scope_valid"]))
+        for entry in slot_summaries
+    }
+
+
 async def prepare_published_fhir_binding_slots(connection, scope, approved, coordinate_descriptors, *, control_schema):
     """Resolve compatible FHIR editions and their effective bindings once in the mapping transaction."""
+    from process.network_phase_transactions import (
+        is_phase_pinned,
+        register_phase_rollback_cleanup,
+        register_post_phase_cleanup,
+    )
+
     coordinate_descriptors = tuple(coordinate_descriptors)
     control, catalog, entries, statuses = await _batch_snapshot(
         connection, scope, approved, coordinate_descriptors, control_schema
@@ -340,13 +422,12 @@ async def prepare_published_fhir_binding_slots(connection, scope, approved, coor
         raise ValueError("registry_imported_catalog_scope_invalid")
     resolved = await _batch_fhir_descriptors(connection, catalog, coordinate_descriptors, entries, statuses)
     relation = "pg_temp." + storage_identifier("fhir_binding_batch_" + uuid4().hex)
-    slots, arguments = [], tuple([] for _ in range(8))
-    for slot, ((coords, recorded), (generation, descriptor)) in enumerate(
+    arguments = tuple([] for _ in range(8))
+    for slot, ((coords, _recorded), (generation, _descriptor)) in enumerate(
         zip(coordinate_descriptors, resolved, strict=True)
     ):
         for column, field_value in zip(arguments, (slot, *coords.sql_parameters, generation), strict=True):
             column.append(field_value)
-        slots.append(_FHIRBindingSlot(relation, slot, scope, approved, coords, control_schema, recorded, descriptor))
     sql = _BATCH_BINDINGS.format(
         control=control,
         catalog=catalog,
@@ -355,26 +436,35 @@ async def prepare_published_fhir_binding_slots(connection, scope, approved, coor
         effective_document="c.binding_id,c.document_json,",
         approved_document="binding_id,document_json,",
     )
-    async with connection.transaction():
-        await connection.execute(
-            f"CREATE TEMP TABLE {relation}(slot integer,binding_id uuid,document_json jsonb,source_key text,"
-            "source_scope jsonb,effective_network_id integer) ON COMMIT DROP"
+    is_pinned = is_phase_pinned(connection)
+    summary_by_slot = await _populate_binding_batch_table(
+        connection, relation, sql, approved.approved_revision, arguments, is_pinned=is_pinned
+    )
+    if is_pinned:
+
+        async def _cleanup_batch_table() -> None:
+            await _drop_binding_batch_when_idle(connection, relation)
+
+        register_phase_rollback_cleanup(connection, _cleanup_batch_table)
+        register_post_phase_cleanup(connection, _cleanup_batch_table)
+    return [
+        _FHIRBindingSlot(
+            relation,
+            slot,
+            scope,
+            approved,
+            coords,
+            control_schema,
+            recorded,
+            descriptor,
+            generation=generation,
+            binding_count=summary_by_slot[slot][0],
+            is_typed_scope_valid=summary_by_slot[slot][1],
         )
-        counts = await connection.fetchrow(
-            sql
-            + f", stored AS (INSERT INTO {relation} SELECT slot,binding_id,document_json,source_key,source_scope,network_id "
-            "FROM approved_network_bindings WHERE NOT (SELECT invalid FROM binding_check) RETURNING 1) "
-            "SELECT invalid,(SELECT count(*) FROM stored) AS stored_rows,"
-            "(SELECT count(*) FROM approved_network_bindings) AS approved_rows FROM binding_check",
-            approved.approved_revision,
-            *arguments,
+        for slot, ((coords, recorded), (generation, descriptor)) in enumerate(
+            zip(coordinate_descriptors, resolved, strict=True)
         )
-        require_valid_catalog_bindings(counts["invalid"])
-        if counts["stored_rows"] != counts["approved_rows"]:
-            raise ValueError("registry_imported_catalog_binding_count")
-        await connection.execute(f"CREATE INDEX ON {relation}(slot,source_key)")
-        await connection.execute(f"ANALYZE {relation}")
-    return slots
+    ]
 
 
 async def _published_catalog_scope(connection, scope, approved, coordinates, descriptor, *, control_schema):

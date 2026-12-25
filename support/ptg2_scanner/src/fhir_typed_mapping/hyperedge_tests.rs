@@ -519,3 +519,291 @@ fn factored_compact_3col_roles_matches_5col_roles_byte_for_byte() {
     );
     assert_eq!(chunks3, chunks5);
 }
+
+#[test]
+fn factored_hyperedge_split_local_prep_matches_finish_bit_for_bit() {
+    let loc_a = [0x11u8; 16];
+    let loc_b = [0x22u8; 16];
+    let addr_a = [0x33u8; 16];
+    let addr_b = [0x44u8; 16];
+
+    let build_graph = |approved_rows: &[(&str, i32)], only_unapproved_role: bool| {
+        let mut prod = TypedHyperedgeProducer::new_inner("https://example.org/fhir".into(), false);
+        prod.feed_subjects_bytes(&encode_subjects(&[
+            ("Practitioner", "p1", "1234567893"),
+            ("Organization", "o1", "1000000004"),
+        ]))
+        .unwrap();
+        prod.finish_subjects_inner().unwrap();
+        prod.feed_networks_bytes(&encode_networks(&["net-a", "net-b", "net-c"]))
+            .unwrap();
+        prod.finish_networks_inner().unwrap();
+        prod.feed_locations_bytes(&encode_locations(&[
+            ("loc-a", loc_a, addr_a, "123 MAIN ST"),
+            ("loc-b", loc_b, addr_b, "456 OAK AVE"),
+        ]))
+        .unwrap();
+        prod.finish_locations_inner().unwrap();
+        if only_unapproved_role {
+            prod.feed_roles_bytes(&encode_roles(&[(
+                "PractitionerRole",
+                "r-unapproved",
+                None,
+                "Practitioner/p1",
+                &["Organization/net-c"],
+                &["Location/loc-a"],
+            )]))
+            .unwrap();
+            prod.finish_role_chunk_inner().unwrap();
+        } else {
+            prod.feed_roles_bytes(&encode_roles(&[
+                (
+                    "PractitionerRole",
+                    "r1",
+                    None,
+                    "Practitioner/p1",
+                    &["Organization/net-a", "Organization/net-b"],
+                    &["Location/loc-a", "Location/loc-b"],
+                ),
+                (
+                    "PractitionerRole",
+                    "r2",
+                    None,
+                    "Practitioner/p1",
+                    &["Organization/net-a"],
+                    &["Location/loc-a"],
+                ),
+                (
+                    "OrganizationAffiliation",
+                    "a1",
+                    None,
+                    "Organization/o1",
+                    &["Organization/net-b", "Organization/net-c"],
+                    &["Location/loc-a"],
+                ),
+            ]))
+            .unwrap();
+            prod.finish_role_chunk_inner().unwrap();
+        }
+        prod.finalize_inner().unwrap();
+
+        let (nets_bytes, _) = prod.next_table_batch_bytes("networks", 100).unwrap();
+        let (locs_bytes, _) = prod.next_table_batch_bytes("locations", 100).unwrap();
+        let (nsets_bytes, _) = prod.next_table_batch_bytes("network_sets", 100).unwrap();
+        let (lsets_bytes, _) = prod.next_table_batch_bytes("location_sets", 100).unwrap();
+        let (roles_5col, _) = prod.next_table_batch_bytes("roles", 100).unwrap();
+        let locs_3col = strip_locations_to_3cols(&locs_bytes);
+
+        let approved = encode_approved(approved_rows);
+        let offices = encode_office_bindings(&[
+            ("1000000004", loc_a),
+            ("1234567893", loc_a),
+            ("1234567893", loc_b),
+        ]);
+        let mut mapper = TypedHyperedgeMapper::new_inner("gen-1".to_owned());
+        mapper.feed_approved_inner(&approved).unwrap();
+        mapper.finish_approved_inner().unwrap();
+        mapper.feed_offices_inner(&offices).unwrap();
+        mapper.finish_offices_inner().unwrap();
+        mapper
+            .feed_dictionary_inner("networks", &nets_bytes)
+            .unwrap();
+        mapper
+            .feed_dictionary_inner("locations", &locs_3col)
+            .unwrap();
+        mapper
+            .feed_dictionary_inner("network_sets", &nsets_bytes)
+            .unwrap();
+        mapper
+            .feed_dictionary_inner("location_sets", &lsets_bytes)
+            .unwrap();
+        mapper.finish_dictionaries_inner().unwrap();
+        mapper.feed_roles_factored_inner(&roles_5col).unwrap();
+        mapper.finish_roles_factored_chunk_inner().unwrap();
+        mapper
+    };
+
+    let graphs_spec: [(&[(&str, i32)], bool); 3] = [
+        (&[("net-a", 10), ("net-a", 11), ("net-b", 20)], false),
+        (&[("net-b", 20), ("net-c", 30)], false),
+        (&[("net-a", 10)], true),
+    ];
+
+    // Baseline: serial finish_factored in recipe order
+    let mut serial_interner = FactoredNetworkSetInterner::new_inner();
+    let mut serial_chunks = Vec::new();
+    let mut serial_totals = Vec::new();
+    for (spec, only_unapproved_role) in graphs_spec {
+        let mut mapper = build_graph(spec, only_unapproved_role);
+        mapper.finish_factored_inner(&mut serial_interner).unwrap();
+        serial_totals.push((
+            mapper.totals.mapped_pair_rows,
+            mapper.totals.mapped_reference_rows,
+            mapper.totals.unapproved_pair_rows,
+            mapper.totals.unapproved_reference_rows,
+            mapper.totals.unmatched_office_pair_rows,
+            mapper.totals.unmatched_office_reference_rows,
+        ));
+        while let Some(c) = mapper.take_factored_office_copy_chunk_inner(256).unwrap() {
+            serial_chunks.push(c);
+        }
+    }
+    let serial_dict = serial_interner
+        .take_set_dict_copy_chunk_inner(64 * 1024)
+        .unwrap();
+
+    // Split: prepare locally out-of-order (2, 1, 0), then intern in recipe order (0, 1, 2)
+    let mut mappers: Vec<TypedHyperedgeMapper> = graphs_spec
+        .iter()
+        .map(|&(spec, only_unapproved_role)| build_graph(spec, only_unapproved_role))
+        .collect();
+    for idx in [2usize, 1, 0] {
+        assert!(!mappers[idx].is_factored_locally_prepared_inner());
+        mappers[idx].prepare_factored_local_inner().unwrap();
+        assert!(mappers[idx].is_factored_locally_prepared_inner());
+    }
+    let mut split_interner = FactoredNetworkSetInterner::new_inner();
+    let mut split_chunks = Vec::new();
+    let mut split_totals = Vec::new();
+    // Graph 0 uses intern_prepared_factored_inner; graph 1 exercises finish_factored_inner after prepare; graph 2 has 0 rows.
+    mappers[0]
+        .intern_prepared_factored_inner(&mut split_interner)
+        .unwrap();
+    mappers[1]
+        .finish_factored_inner(&mut split_interner)
+        .unwrap();
+    assert_eq!(
+        mappers[2]
+            .intern_prepared_factored_inner(&mut split_interner)
+            .unwrap(),
+        0
+    );
+    for mapper in &mut mappers {
+        assert!(!mapper.is_factored_locally_prepared_inner());
+        split_totals.push((
+            mapper.totals.mapped_pair_rows,
+            mapper.totals.mapped_reference_rows,
+            mapper.totals.unapproved_pair_rows,
+            mapper.totals.unapproved_reference_rows,
+            mapper.totals.unmatched_office_pair_rows,
+            mapper.totals.unmatched_office_reference_rows,
+        ));
+        while let Some(c) = mapper.take_factored_office_copy_chunk_inner(256).unwrap() {
+            split_chunks.push(c);
+        }
+    }
+    let split_dict = split_interner
+        .take_set_dict_copy_chunk_inner(64 * 1024)
+        .unwrap();
+
+    assert_eq!(split_totals, serial_totals);
+    assert_eq!(split_dict, serial_dict);
+    assert_eq!(split_chunks, serial_chunks);
+}
+
+#[test]
+fn factored_hyperedge_state_machine_rejects_invalid_transitions_and_poisons_errors() {
+    let loc_a = [0x11u8; 16];
+    let addr_a = [0x33u8; 16];
+    let mut prod = TypedHyperedgeProducer::new_inner("https://example.org/fhir".into(), false);
+    prod.feed_subjects_bytes(&encode_subjects(&[("Practitioner", "p1", "1234567893")]))
+        .unwrap();
+    prod.finish_subjects_inner().unwrap();
+    prod.feed_networks_bytes(&encode_networks(&["net-a"]))
+        .unwrap();
+    prod.finish_networks_inner().unwrap();
+    prod.feed_locations_bytes(&encode_locations(&[("loc-a", loc_a, addr_a, "123 MAIN")]))
+        .unwrap();
+    prod.finish_locations_inner().unwrap();
+    prod.feed_roles_bytes(&encode_roles(&[(
+        "PractitionerRole",
+        "r1",
+        None,
+        "Practitioner/p1",
+        &["Organization/net-a"],
+        &["Location/loc-a"],
+    )]))
+    .unwrap();
+    prod.finish_role_chunk_inner().unwrap();
+    prod.finalize_inner().unwrap();
+
+    let (nets_bytes, _) = prod.next_table_batch_bytes("networks", 100).unwrap();
+    let (locs_bytes, _) = prod.next_table_batch_bytes("locations", 100).unwrap();
+    let (nsets_bytes, _) = prod.next_table_batch_bytes("network_sets", 100).unwrap();
+    let (lsets_bytes, _) = prod.next_table_batch_bytes("location_sets", 100).unwrap();
+    let (roles_5col, _) = prod.next_table_batch_bytes("roles", 100).unwrap();
+    let locs_3col = strip_locations_to_3cols(&locs_bytes);
+    let offices = encode_office_bindings(&[("1234567893", loc_a)]);
+
+    // Valid transitions and rejections
+    let mut mapper = TypedHyperedgeMapper::new_inner("gen-1".to_owned());
+    mapper
+        .feed_approved_inner(&encode_approved(&[("net-a", 10)]))
+        .unwrap();
+    mapper.finish_approved_inner().unwrap();
+    mapper.feed_offices_inner(&offices).unwrap();
+    mapper.finish_offices_inner().unwrap();
+    mapper
+        .feed_dictionary_inner("networks", &nets_bytes)
+        .unwrap();
+    mapper
+        .feed_dictionary_inner("locations", &locs_3col)
+        .unwrap();
+    mapper
+        .feed_dictionary_inner("network_sets", &nsets_bytes)
+        .unwrap();
+    mapper
+        .feed_dictionary_inner("location_sets", &lsets_bytes)
+        .unwrap();
+    mapper.finish_dictionaries_inner().unwrap();
+    mapper.feed_roles_factored_inner(&roles_5col).unwrap();
+    mapper.finish_roles_factored_chunk_inner().unwrap();
+
+    let mut interner = FactoredNetworkSetInterner::new_inner();
+    assert!(mapper
+        .intern_prepared_factored_inner(&mut interner)
+        .is_err());
+    assert!(mapper.take_factored_office_copy_chunk_inner(256).is_err());
+    assert_eq!(mapper.prepare_factored_local_inner().unwrap(), 1);
+    assert!(mapper.prepare_factored_local_inner().is_err());
+    assert!(mapper.feed_roles_factored_inner(&roles_5col).is_err());
+    assert!(mapper.finish_roles_factored_chunk_inner().is_err());
+    assert!(mapper.feed_roles_inner(&roles_5col).is_err());
+    assert!(mapper.next_membership_batch_bytes(10).is_err());
+    assert!(mapper
+        .feed_approved_inner(&encode_approved(&[("net-a", 10)]))
+        .is_err());
+    assert!(mapper.feed_offices_inner(&offices).is_err());
+    assert!(mapper.take_factored_office_copy_chunk_inner(256).is_err());
+    assert_eq!(
+        mapper
+            .intern_prepared_factored_inner(&mut interner)
+            .unwrap(),
+        1
+    );
+    assert!(mapper
+        .intern_prepared_factored_inner(&mut interner)
+        .is_err());
+    assert!(mapper.finish_factored_inner(&mut interner).is_err());
+
+    // Error during prepare_factored_local poisons state to Failed so retry never returns Ok(0)
+    let mut bad = TypedHyperedgeMapper::new_inner("gen-bad".to_owned());
+    bad.feed_approved_inner(&encode_approved(&[("net-a", 0)]))
+        .unwrap();
+    bad.finish_approved_inner().unwrap();
+    bad.feed_offices_inner(&offices).unwrap();
+    bad.finish_offices_inner().unwrap();
+    bad.feed_dictionary_inner("networks", &nets_bytes).unwrap();
+    bad.feed_dictionary_inner("locations", &locs_3col).unwrap();
+    bad.feed_dictionary_inner("network_sets", &nsets_bytes)
+        .unwrap();
+    bad.feed_dictionary_inner("location_sets", &lsets_bytes)
+        .unwrap();
+    bad.finish_dictionaries_inner().unwrap();
+    bad.feed_roles_factored_inner(&roles_5col).unwrap();
+    bad.finish_roles_factored_chunk_inner().unwrap();
+    assert!(bad.prepare_factored_local_inner().is_err());
+    assert!(bad.prepare_factored_local_inner().is_err());
+    assert!(bad.finish_factored_inner(&mut interner).is_err());
+    assert!(bad.take_factored_office_copy_chunk_inner(256).is_err());
+}

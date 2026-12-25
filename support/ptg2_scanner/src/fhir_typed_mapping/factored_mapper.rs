@@ -82,18 +82,59 @@ impl OfficeNetSets {
 #[derive(Clone, Copy)]
 enum LocalNetSetCache {
     Uncomputed,
-    Uniform { global_set_id: i32, len: i64 },
+    Uniform { local_set_idx: u32, len: i64 },
     Weighted,
 }
 
-fn emit_weighted_office_sets(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FactoredPhase {
+    Accumulating,
+    PreparedLocal,
+    Finalized,
+    Failed,
+}
+
+#[derive(Default)]
+struct LocalNetworkSetInterner {
+    sets: Vec<Box<[i32]>>,
+    by_set: FastHashMap<Box<[i32]>, u32>,
+}
+
+impl LocalNetworkSetInterner {
+    fn intern_sorted_unique(&mut self, ids: &[i32]) -> Result<u32, &'static str> {
+        if ids.is_empty() {
+            return Err("network_ids set must not be empty");
+        }
+        let mut prev = 0i32;
+        for &id in ids {
+            if id <= prev {
+                return Err("network_ids must be strictly increasing positive integers");
+            }
+            prev = id;
+        }
+        if let Some(&existing) = self.by_set.get(ids) {
+            return Ok(existing);
+        }
+        let next_idx =
+            u32::try_from(self.sets.len()).map_err(|_| "local network_set_id capacity exceeded")?;
+        let owned: Box<[i32]> = ids.to_vec().into_boxed_slice();
+        self.sets.push(owned.clone());
+        self.by_set.insert(owned, next_idx);
+        Ok(next_idx)
+    }
+}
+
+fn emit_weighted_office_sets<S: Copy, F>(
     office_idx: u32,
     expected_rows: i64,
     counts: &mut [(i32, i64)],
     group_ids: &mut Vec<i32>,
-    interner: &mut FactoredNetworkSetInterner,
-    output_rows: &mut Vec<(u32, i32, i64)>,
-) -> Result<(), &'static str> {
+    intern: &mut F,
+    output_rows: &mut Vec<(u32, S, i64)>,
+) -> Result<(), &'static str>
+where
+    F: FnMut(&[i32]) -> Result<S, &'static str>,
+{
     if counts.is_empty() {
         return Err("factored office has positive rows but no network sets");
     }
@@ -110,7 +151,7 @@ fn emit_weighted_office_sets(
             group_ids.push(counts[cursor].0);
             cursor += 1;
         }
-        let set_id = interner.intern_sorted_unique(group_ids)?;
+        let set_id = intern(group_ids)?;
         let rows = repeat
             .checked_mul(group_ids.len() as i64)
             .ok_or("factored office membership_rows overflow")?;
@@ -128,11 +169,13 @@ fn emit_weighted_office_sets(
 pub(super) struct FactoredHyperedgeState {
     office_rows: Vec<i64>,
     office_net_sets: Vec<OfficeNetSets>,
-    output_rows: Vec<(u32, i32, i64)>,
+    local_sets: Vec<Box<[i32]>>,
+    local_output_rows: Vec<(u32, u32, i64)>,
+    local_to_global: Vec<i32>,
     output_cursor: usize,
     chunk_in_progress: bool,
     chunk_failed: bool,
-    finished: bool,
+    phase: FactoredPhase,
 }
 
 impl FactoredHyperedgeState {
@@ -140,11 +183,13 @@ impl FactoredHyperedgeState {
         Self {
             office_rows: vec![0i64; office_count],
             office_net_sets: vec![OfficeNetSets::Empty; office_count],
-            output_rows: Vec::new(),
+            local_sets: Vec::new(),
+            local_output_rows: Vec::new(),
+            local_to_global: Vec::new(),
             output_cursor: 0,
             chunk_in_progress: false,
             chunk_failed: false,
-            finished: false,
+            phase: FactoredPhase::Accumulating,
         }
     }
 }
@@ -253,21 +298,26 @@ impl FactoredNetworkSetInterner {
     }
 }
 
-fn emit_factored_office_copy_chunk(
+fn emit_factored_office_copy_chunk<S: Copy, F>(
     offices: &OfficeKeySet,
-    output_rows: &mut Vec<(u32, i32, i64)>,
+    output_rows: &mut Vec<(u32, S, i64)>,
     output_cursor: &mut usize,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
+    resolve_set_id: F,
+) -> Result<Option<Vec<u8>>, &'static str>
+where
+    F: Fn(S) -> Result<i32, &'static str>,
+{
     if *output_cursor >= output_rows.len() {
-        return None;
+        return Ok(None);
     }
     let budget = max_bytes.max(256);
     let mut out = Vec::with_capacity(budget.min(4 * 1024 * 1024));
     out.extend_from_slice(COPY_HEADER);
     let mut emitted = 0usize;
     while *output_cursor < output_rows.len() {
-        let (office_idx, set_id, rows) = output_rows[*output_cursor];
+        let (office_idx, raw_set_id, rows) = output_rows[*output_cursor];
+        let set_id = resolve_set_id(raw_set_id)?;
         let (prov_id, loc_id) = offices.entry_at(office_idx as usize);
         let row_bytes = 2 + 7 + 4 + prov_id.len() + 20 + 8 + 12;
         if emitted > 0 && out.len() + row_bytes + 2 > budget {
@@ -286,7 +336,7 @@ fn emit_factored_office_copy_chunk(
     if *output_cursor >= output_rows.len() {
         *output_rows = Vec::new();
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn compact_weighted_u32_nets(nets: &mut Vec<(i32, u32)>) -> Result<(), &'static str> {
@@ -505,12 +555,13 @@ impl TypedPairMapper {
             compact_weighted_u32_nets(&mut nets)?;
             counts_scratch.clear();
             counts_scratch.extend(nets.into_iter().map(|(id, count)| (id, count as i64)));
+            let mut intern = |ids: &[i32]| interner.intern_sorted_unique(ids);
             emit_weighted_office_sets(
                 office_idx as u32,
                 rows,
                 &mut counts_scratch,
                 &mut group_ids,
-                interner,
+                &mut intern,
                 &mut output_rows,
             )?;
         }
@@ -530,12 +581,13 @@ impl TypedPairMapper {
         if !state.finished {
             return Err("factored pair mapper has not been finalized");
         }
-        Ok(emit_factored_office_copy_chunk(
+        emit_factored_office_copy_chunk(
             &self.offices,
             &mut state.output_rows,
             &mut state.output_cursor,
             max_bytes,
-        ))
+            Ok,
+        )
     }
 }
 
@@ -556,11 +608,14 @@ impl TypedHyperedgeMapper {
         if !self.dictionaries_ready {
             return Err("hyperedge dictionaries must be finished before feeding roles");
         }
+        if self.has_flat_roles_state() {
+            return Err("cannot stream factored roles on a flat hyperedge mapper");
+        }
         let office_count = self.offices.len();
         let state = self
             .factored
             .get_or_insert_with(|| FactoredHyperedgeState::new(office_count));
-        if state.finished {
+        if state.phase != FactoredPhase::Accumulating {
             return Err("factored hyperedge mapper already finished");
         }
         if state.chunk_failed {
@@ -650,6 +705,13 @@ impl TypedHyperedgeMapper {
     }
 
     pub fn finish_roles_factored_chunk_inner(&mut self) -> Result<(), &'static str> {
+        if self
+            .factored
+            .as_ref()
+            .is_some_and(|s| s.phase != FactoredPhase::Accumulating)
+        {
+            return Err("factored hyperedge mapper already finished");
+        }
         if self.factored.as_ref().is_some_and(|s| s.chunk_failed) {
             return Err("factored hyperedge mapper chunk previously failed");
         }
@@ -666,34 +728,50 @@ impl TypedHyperedgeMapper {
         Ok(())
     }
 
-    pub fn finish_factored_inner(
-        &mut self,
-        interner: &mut FactoredNetworkSetInterner,
-    ) -> Result<usize, &'static str> {
+    pub fn is_factored_locally_prepared_inner(&self) -> bool {
+        self.factored
+            .as_ref()
+            .is_some_and(|s| s.phase == FactoredPhase::PreparedLocal)
+    }
+
+    pub fn prepare_factored_local_inner(&mut self) -> Result<usize, &'static str> {
         if !self.dictionaries_ready {
             return Err(
                 "hyperedge dictionaries must be finished before finalizing factored output",
             );
         }
+        if self.has_flat_roles_state() {
+            return Err("cannot prepare factored output on a flat hyperedge mapper");
+        }
         let office_count = self.offices.len();
         let state = self
             .factored
             .get_or_insert_with(|| FactoredHyperedgeState::new(office_count));
-        if state.finished {
-            return Err("factored hyperedge mapper already finished");
+        match state.phase {
+            FactoredPhase::Accumulating => {}
+            FactoredPhase::PreparedLocal => {
+                return Err("factored hyperedge mapper already prepared locally");
+            }
+            FactoredPhase::Finalized => {
+                return Err("factored hyperedge mapper already finished");
+            }
+            FactoredPhase::Failed => {
+                return Err("factored hyperedge mapper previously failed");
+            }
         }
         if state.chunk_failed || state.chunk_in_progress {
             return Err("factored hyperedge mapper has an unfinished or failed COPY chunk");
         }
-        state.finished = true;
+        state.phase = FactoredPhase::Failed;
         let office_rows = std::mem::take(&mut state.office_rows);
         let office_net_sets = std::mem::take(&mut state.office_net_sets);
 
+        let mut local_interner = LocalNetworkSetInterner::default();
         let mut local_cache = vec![LocalNetSetCache::Uncomputed; self.eval_net_sets.len()];
         let mut counts_map: FastHashMap<i32, i64> = FastHashMap::default();
         let mut counts_scratch: Vec<(i32, i64)> = Vec::new();
         let mut group_ids: Vec<i32> = Vec::new();
-        let mut output_rows = Vec::new();
+        let mut local_output_rows = Vec::new();
         let approved_ids_pool = &self.approved_ids_pool;
         let eval_net_sets = &self.eval_net_sets;
 
@@ -735,9 +813,10 @@ impl TypedHyperedgeMapper {
                             }
                             group_ids.sort_unstable();
                             let entry = if group_ids.windows(2).all(|pair| pair[0] != pair[1]) {
-                                let global_set_id = interner.intern_sorted_unique(&group_ids)?;
+                                let local_set_idx =
+                                    local_interner.intern_sorted_unique(&group_ids)?;
                                 LocalNetSetCache::Uniform {
-                                    global_set_id,
+                                    local_set_idx,
                                     len: group_ids.len() as i64,
                                 }
                             } else {
@@ -748,26 +827,28 @@ impl TypedHyperedgeMapper {
                         }
                         existing => existing,
                     };
-                    if let LocalNetSetCache::Uniform { global_set_id, len } = cached {
+                    if let LocalNetSetCache::Uniform { local_set_idx, len } = cached {
                         let expected = (*role_count as i64)
                             .checked_mul(len)
                             .ok_or("factored office membership_rows overflow")?;
                         if expected != rows {
                             return Err("factored office membership_rows accounting mismatch");
                         }
-                        output_rows.push((office_idx as u32, global_set_id, rows));
+                        local_output_rows.push((office_idx as u32, local_set_idx, rows));
                     } else {
                         counts_map.clear();
                         accumulate_weighted_set_ids(ns_idx, *role_count as i64, &mut counts_map)?;
                         counts_scratch.clear();
                         counts_scratch.extend(counts_map.drain());
+                        let mut intern_local =
+                            |ids: &[i32]| local_interner.intern_sorted_unique(ids);
                         emit_weighted_office_sets(
                             office_idx as u32,
                             rows,
                             &mut counts_scratch,
                             &mut group_ids,
-                            interner,
-                            &mut output_rows,
+                            &mut intern_local,
+                            &mut local_output_rows,
                         )?;
                     }
                 }
@@ -782,13 +863,14 @@ impl TypedHyperedgeMapper {
                     }
                     counts_scratch.clear();
                     counts_scratch.extend(counts_map.drain());
+                    let mut intern_local = |ids: &[i32]| local_interner.intern_sorted_unique(ids);
                     emit_weighted_office_sets(
                         office_idx as u32,
                         rows,
                         &mut counts_scratch,
                         &mut group_ids,
-                        interner,
-                        &mut output_rows,
+                        &mut intern_local,
+                        &mut local_output_rows,
                     )?;
                 }
                 OfficeNetSets::Large(map) => {
@@ -802,22 +884,67 @@ impl TypedHyperedgeMapper {
                     }
                     counts_scratch.clear();
                     counts_scratch.extend(counts_map.drain());
+                    let mut intern_local = |ids: &[i32]| local_interner.intern_sorted_unique(ids);
                     emit_weighted_office_sets(
                         office_idx as u32,
                         rows,
                         &mut counts_scratch,
                         &mut group_ids,
-                        interner,
-                        &mut output_rows,
+                        &mut intern_local,
+                        &mut local_output_rows,
                     )?;
                 }
             }
         }
 
-        let total_offices = output_rows.len();
-        state.output_rows = output_rows;
+        let total_rows = local_output_rows.len();
+        state.local_sets = local_interner.sets;
+        state.local_output_rows = local_output_rows;
         state.output_cursor = 0;
-        Ok(total_offices)
+        state.phase = FactoredPhase::PreparedLocal;
+        self.release_factored_inputs();
+        Ok(total_rows)
+    }
+
+    pub fn intern_prepared_factored_inner(
+        &mut self,
+        interner: &mut FactoredNetworkSetInterner,
+    ) -> Result<usize, &'static str> {
+        let Some(state) = self.factored.as_mut() else {
+            return Err("factored hyperedge mapper has not been prepared locally");
+        };
+        match state.phase {
+            FactoredPhase::PreparedLocal => {}
+            FactoredPhase::Accumulating => {
+                return Err("factored hyperedge mapper has not been prepared locally");
+            }
+            FactoredPhase::Finalized => {
+                return Err("factored hyperedge mapper already finished");
+            }
+            FactoredPhase::Failed => {
+                return Err("factored hyperedge mapper previously failed");
+            }
+        }
+        state.phase = FactoredPhase::Failed;
+        let local_sets = std::mem::take(&mut state.local_sets);
+        let mut local_to_global = Vec::with_capacity(local_sets.len());
+        for ids in &local_sets {
+            local_to_global.push(interner.intern_sorted_unique(ids)?);
+        }
+        state.local_to_global = local_to_global;
+        state.output_cursor = 0;
+        state.phase = FactoredPhase::Finalized;
+        Ok(state.local_output_rows.len())
+    }
+
+    pub fn finish_factored_inner(
+        &mut self,
+        interner: &mut FactoredNetworkSetInterner,
+    ) -> Result<usize, &'static str> {
+        if !self.is_factored_locally_prepared_inner() {
+            self.prepare_factored_local_inner()?;
+        }
+        self.intern_prepared_factored_inner(interner)
     }
 
     pub fn take_factored_office_copy_chunk_inner(
@@ -827,15 +954,26 @@ impl TypedHyperedgeMapper {
         let Some(state) = self.factored.as_mut() else {
             return Err("factored hyperedge mapper has not been finalized");
         };
-        if !state.finished {
+        if state.phase != FactoredPhase::Finalized {
             return Err("factored hyperedge mapper has not been finalized");
         }
-        Ok(emit_factored_office_copy_chunk(
+        let local_to_global = &state.local_to_global;
+        let chunk = emit_factored_office_copy_chunk(
             &self.offices,
-            &mut state.output_rows,
+            &mut state.local_output_rows,
             &mut state.output_cursor,
             max_bytes,
-        ))
+            |local_idx| {
+                local_to_global
+                    .get(local_idx as usize)
+                    .copied()
+                    .ok_or("factored local_set_idx out of bounds")
+            },
+        )?;
+        if state.output_cursor >= state.local_output_rows.len() {
+            state.local_to_global = Vec::new();
+        }
+        Ok(chunk)
     }
 }
 

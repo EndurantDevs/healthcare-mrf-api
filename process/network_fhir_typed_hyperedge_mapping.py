@@ -131,7 +131,10 @@ async def hyperedge_office_inputs_sql(connection, stage, mapping, approved, prep
     if isinstance(approved, prepared_cls):
         if approved.count == 0:
             return
-        approved_subquery = f'(SELECT DISTINCT source_key COLLATE "C" AS source_key FROM {approved.relation})'
+        where_clause = f" WHERE {approved.slot_filter()}" if getattr(approved, "slot", None) is not None else ""
+        approved_subquery = (
+            f'(SELECT DISTINCT source_key COLLATE "C" AS source_key FROM {approved.relation}{where_clause})'
+        )
         arguments = ()
     else:
         approved_keys = list(dict.fromkeys(approved))
@@ -360,7 +363,7 @@ async def stream_hyperedge_factored_inputs(connection, stage, mapper) -> None:
 
 
 async def has_streamed_frozen_graph_on_pool(pool, stage, mapper) -> bool:
-    """Stream one committed frozen hyperedge graph on an auxiliary read-only worker connection."""
+    """Stream one committed frozen hyperedge graph on a read-only worker, then prepare factored sets off-connection."""
     from process.network_phase_transactions import disable_coordinator_timeouts
 
     roles_relation = stage.relation("roles")
@@ -370,29 +373,60 @@ async def has_streamed_frozen_graph_on_pool(pool, stage, mapper) -> bool:
             return False
         async with optional_build_settings_scope(worker_conn):
             await stream_hyperedge_factored_inputs(worker_conn, stage, mapper)
+    if hasattr(mapper, "prepare_factored_local"):
+        await drain_operation(asyncio.to_thread(mapper.prepare_factored_local), preserve_cancellation=True)
     return True
+
+
+async def _await_chunk_task(chunk_task):
+    return await chunk_task
+
+
+async def _drain_chunk_task(next_chunk_task) -> None:
+    """Wait for an in-flight off-loop COPY chunk thread to finish and release mapper borrows."""
+    if next_chunk_task is None:
+        return
+    try:
+        await drain_operation(_await_chunk_task(next_chunk_task), preserve_cancellation=True)
+    except Exception:
+        return
 
 
 async def finish_factored_hyperedge_mapper(connection, mapping, mapper, interner) -> dict:
     """Finalize one populated TypedHyperedgeMapper in deterministic order and COPY into staged memberships."""
-    office_count = await drain_operation(
-        asyncio.to_thread(mapper.finish_factored, interner), preserve_cancellation=True
-    )
+    is_prepared = getattr(mapper, "is_factored_locally_prepared", None)
+    finalize_fn = mapper.intern_prepared_factored if callable(is_prepared) and is_prepared() else mapper.finish_factored
+    office_count = await drain_operation(asyncio.to_thread(finalize_fn, interner), preserve_cancellation=True)
     copied_total = 0
     target_schema = getattr(mapping, "membership_schema", "pg_temp")
-    while (chunk := mapper.take_factored_office_copy_chunk(_FACTORED_COPY_CHUNK_BYTES)) is not None:
-        status = await drain_operation(
-            connection.copy_to_table(
-                mapping.table_names["memberships"],
-                schema_name=target_schema,
-                columns=_FACTORED_OFFICE_COLUMNS,
-                source=copy_bytes_chunks(chunk),
-                format="binary",
-            ),
-            preserve_cancellation=True,
+    if office_count > 0:
+        next_chunk_task = asyncio.create_task(
+            asyncio.to_thread(mapper.take_factored_office_copy_chunk, _FACTORED_COPY_CHUNK_BYTES)
         )
-        chunk = None
-        copied_total += int(status.removeprefix("COPY "))
+        try:
+            while True:
+                chunk = await drain_operation(_await_chunk_task(next_chunk_task), preserve_cancellation=True)
+                next_chunk_task = None
+                if chunk is None:
+                    break
+                next_chunk_task = asyncio.create_task(
+                    asyncio.to_thread(mapper.take_factored_office_copy_chunk, _FACTORED_COPY_CHUNK_BYTES)
+                )
+                status = await drain_operation(
+                    connection.copy_to_table(
+                        mapping.table_names["memberships"],
+                        schema_name=target_schema,
+                        columns=_FACTORED_OFFICE_COLUMNS,
+                        source=copy_bytes_chunks(chunk),
+                        format="binary",
+                    ),
+                    preserve_cancellation=True,
+                )
+                chunk = None
+                copied_total += int(status.removeprefix("COPY "))
+        except BaseException:
+            await _drain_chunk_task(next_chunk_task)
+            raise
     require(copied_total == office_count, "mapping_counts")
     return dict(mapper.totals())
 

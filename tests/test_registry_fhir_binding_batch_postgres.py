@@ -204,3 +204,172 @@ async def test_batched_plan_tier_keeps_full_metadata_validation(imported_catalog
             mapped, _ = await _prepare_mapping_bindings(case.connection, query, args, typed=False)
             selected = await case.connection.fetch("SELECT * FROM " + mapped.relation)
             assert [tuple(binding_row) for binding_row in selected] == [(source_key(tier), generation, 10)]
+
+
+async def test_shared_binding_slots_skip_per_graph_temp_tables_and_enforce_scope(imported_catalog):
+    """Typed slot reuse reads directly from fhir_binding_batch without per-graph temp tables or cross-slot leaks."""
+    from process.network_fhir_typed_contract import TypedFHIRGraphError
+    from process.network_fhir_typed_mapping import (
+        _PAIR_PAGE_SIZE,
+        _approved_office_keys,
+        _mapping_binding_rows,
+        _pair_binding_join,
+    )
+
+    case = imported_catalog
+    async with case.connection.transaction():
+        second = await _additional_edition(case, "second", "current")
+        empty = await _additional_edition(case, "empty", "current", network=False)
+        slot_inputs = [(case.coordinates, case.descriptor), second, empty]
+        slots = await bindings.prepare_published_fhir_binding_slots(
+            case.connection, case.scope, case.approved, slot_inputs, control_schema=case.control
+        )
+        assert [slot.binding_count for slot in slots] == [2, 1, 0]
+        assert [slot.is_typed_scope_valid for slot in slots] == [True, True, True]
+
+        expected_keys = [["network-10", "network-20"], ["second"], []]
+        for (coords, current), slot, expected in zip(slot_inputs, slots, expected_keys, strict=True):
+            approval = TypedGraphApproval(
+                case.approved, coords, current, catalog_bindings=case.scope, catalog_slot=slot
+            )
+            typed_sql = await typed_graph_bindings(case.connection, approval, control_schema=case.control, typed=True)
+            generation = fhir_catalog_source_generation(current)
+            args = (case.approved.approved_revision, *coords.sql_parameters, generation)
+            mapped, bound_args = await _prepare_mapping_bindings(
+                case.connection, typed_sql, args, typed=True, catalog_slot=slot
+            )
+            assert bound_args == (generation,)
+            assert mapped.owned_table is None
+            assert mapped.slot == slot.slot
+            assert mapped.relation == slot.relation
+            assert sorted(await _approved_office_keys(case.connection, mapped)) == expected
+            projected = await case.connection.fetch(
+                "SELECT source_key,source_generation,network_id FROM "
+                + _mapping_binding_rows(mapped)
+                + " AS scoped ORDER BY source_key"
+            )
+            assert [entry["source_key"] for entry in projected] == expected
+            large_stub = type(mapped)(mapped.relation, _PAIR_PAGE_SIZE + 1, owned_table=None, slot=slot.slot)
+            lateral_sql = _pair_binding_join(large_stub, "$1::text")
+            assert "effective_network_id AS network_id" in lateral_sql
+            assert f"slot={slot.slot} AND " in lateral_sql
+            with pytest.raises(TypedFHIRGraphError, match="approved_catalog_scope"):
+                await _prepare_mapping_bindings(
+                    case.connection, typed_sql, (*args[:-1], "f" * 64), typed=True, catalog_slot=slot
+                )
+        temp_per_graph = await case.connection.fetchval(
+            "SELECT count(*) FROM pg_class "
+            "WHERE relnamespace=pg_my_temp_schema() AND relname LIKE 'typed_network_bindings_%'"
+        )
+        assert temp_per_graph == 0
+
+
+async def _insert_catalog_binding(case, source_id: str, binding_by_field: dict) -> None:
+    await case.connection.execute(
+        f'INSERT INTO "{case.catalog}".registry_fhir_catalog_binding VALUES($1,10,$2,$3,$4::jsonb)',
+        case.scope.metadata_generation,
+        uuid4(),
+        source_id,
+        json.dumps(binding_by_field),
+    )
+
+
+async def test_shared_binding_slot_rejects_bad_source_scope_and_mismatched_source_id(imported_catalog):
+    """Bad source_scope fails only the invalid slot, and mismatched document_json source_id rows are excluded."""
+    from process.network_fhir_typed_contract import TypedFHIRGraphError
+
+    case = imported_catalog
+    async with case.connection.transaction():
+        bad_coords, bad_desc = await _additional_edition(case, "badscope", "current", network=False)
+        bad_gen = fhir_catalog_source_generation(bad_desc)
+        await _insert_catalog_binding(
+            case,
+            bad_coords.source_id,
+            {
+                **bad_desc["coordinates"],
+                "revision": 3,
+                "binding_id": str(uuid4()),
+                "source_key": "bad-net",
+                "source_scope": {"organization_id": "bad-net", "source_generation": case.generation},
+            },
+        )
+        await _insert_catalog_binding(
+            case,
+            case.coordinates.source_id,
+            {
+                **case.descriptor["coordinates"],
+                "source_id": "other-source",
+                "revision": 3,
+                "binding_id": str(uuid4()),
+                "source_key": "spoofed-net",
+                "source_scope": {"organization_id": "spoofed-net", "source_generation": case.generation},
+            },
+        )
+        empty = await _additional_edition(case, "empty-sibling", "current", network=False)
+        slots = await bindings.prepare_published_fhir_binding_slots(
+            case.connection,
+            case.scope,
+            case.approved,
+            [(case.coordinates, case.descriptor), (bad_coords, bad_desc), empty],
+            control_schema=case.control,
+        )
+        assert [(slot.binding_count, slot.is_typed_scope_valid) for slot in slots] == [
+            (2, True),
+            (1, False),
+            (0, True),
+        ]
+        approval = TypedGraphApproval(
+            case.approved, bad_coords, bad_desc, catalog_bindings=case.scope, catalog_slot=slots[1]
+        )
+        typed_sql = await typed_graph_bindings(case.connection, approval, control_schema=case.control, typed=True)
+        args = (case.approved.approved_revision, *bad_coords.sql_parameters, bad_gen)
+        with pytest.raises(TypedFHIRGraphError, match="approved_catalog_scope"):
+            await _prepare_mapping_bindings(case.connection, typed_sql, args, typed=True, catalog_slot=slots[1])
+
+
+async def test_pinned_phase_shared_binding_batch_survives_commit_and_cleans_up(imported_catalog):
+    """Pinned shared batch tables survive phase commits and are dropped by post-phase or rollback cleanup."""
+    from unittest.mock import patch
+
+    from process.network_address_artifact import CONTRACT as ADDRESS_CONTRACT
+    from process.network_phase_transactions import commit_phase, phased_transaction, pin_phase_address
+
+    case = imported_catalog
+    second = await _additional_edition(case, "pinned-second", "current")
+    batch_relation = None
+    pinned_address_by_field = {
+        "contract": ADDRESS_CONTRACT,
+        "generation_id": "a" * 64,
+        "namespace": {"name": "public"},
+        "table": {"schema_name": "public", "table_name": "entity_address_unified"},
+        "descriptor_sha256": "b" * 64,
+    }
+    with pytest.raises(RuntimeError, match="abort_after_commit"):
+        async with phased_transaction(case.connection):
+            with patch("process.network_address_artifact._descriptor", side_effect=lambda descriptor: descriptor):
+                pin_phase_address(case.connection, pinned_address_by_field)
+            slots = await bindings.prepare_published_fhir_binding_slots(
+                case.connection,
+                case.scope,
+                case.approved,
+                [(case.coordinates, case.descriptor), second],
+                control_schema=case.control,
+            )
+            batch_relation = slots[0].relation
+            await commit_phase(case.connection)
+            assert await case.connection.fetchval("SELECT to_regclass($1::text)", batch_relation) is not None
+            await bindings.drop_published_fhir_binding_slots(case.connection, slots, suppress_errors=False)
+            assert await case.connection.fetchval("SELECT to_regclass($1::text)", batch_relation) is None
+
+            slots_rollback = await bindings.prepare_published_fhir_binding_slots(
+                case.connection,
+                case.scope,
+                case.approved,
+                [(case.coordinates, case.descriptor), second],
+                control_schema=case.control,
+            )
+            batch_relation = slots_rollback[0].relation
+            await commit_phase(case.connection)
+            raise RuntimeError("abort_after_commit")
+    assert batch_relation is not None
+    assert await case.connection.fetchval("SELECT to_regclass($1::text)", batch_relation) is None

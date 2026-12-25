@@ -356,24 +356,31 @@ async def _collect_mapping_inputs(
             control_schema=control_schema,
         )
     inputs = []
-    for recipe, slot in zip(recipes, slots, strict=True):
-        read = await _read_mapping_recipe(
-            connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema, slot
-        )
-        descriptor = (
-            slot.descriptor
-            if slot is not None
-            else await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema)
-        )
-        approval = TypedGraphApproval(
-            approved_source=approved,
-            binding_coordinates=recipe.binding_coordinates,
-            catalog_descriptor=descriptor,
-            catalog_generation=recipe.source_pin.catalog_generation,
-            catalog_bindings=catalog_bindings,
-            catalog_slot=slot,
-        )
-        inputs.append((read, approval, None))
+    try:
+        for recipe, slot in zip(recipes, slots, strict=True):
+            read = await _read_mapping_recipe(
+                connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema, slot
+            )
+            descriptor = (
+                slot.descriptor
+                if slot is not None
+                else await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema)
+            )
+            approval = TypedGraphApproval(
+                approved_source=approved,
+                binding_coordinates=recipe.binding_coordinates,
+                catalog_descriptor=descriptor,
+                catalog_generation=recipe.source_pin.catalog_generation,
+                catalog_bindings=catalog_bindings,
+                catalog_slot=slot,
+            )
+            inputs.append((read, approval, None))
+    except BaseException:
+        if any(slot is not None for slot in slots):
+            from process.registry_imported_catalog_bindings import drop_published_fhir_binding_slots
+
+            await drop_published_fhir_binding_slots(connection, slots, suppress_errors=True)
+        raise
     return inputs
 
 
@@ -383,32 +390,41 @@ async def _map_typed_recipes(
     """Map typed FHIR recipes in one batch into either factored or flat temporary stage tables."""
     from process.network_factored_membership import copy_factored_sets_to_temp
     from process.network_fhir_typed_predecessor_offices import resolve_predecessor_office_reuse
+    from process.registry_imported_catalog_bindings import drop_published_fhir_binding_slots
 
     address_source, roles = read_context.verified_office_inputs
     inputs = await _collect_mapping_inputs(
         connection, recipes, approved, read_context, mode.source_reader, mode.retained_proofs, control_schema
     )
-    predecessor_reuse = (
-        await resolve_predecessor_office_reuse(connection, recipes, inputs, approved, read_context, control_schema)
-        if mode.allow_predecessor_reuse
-        else None
-    )
-    stage_target = await _create_mapping_stage_target(connection, inputs, stage_id, read_context)
-    membership_target = (
-        (stage_target.membership_schema, stage_target.membership_target)
-        if stage_target.membership_schema != "pg_temp"
-        else stage_target.membership_target
-    )
-    mappings = await map_typed_graph_batch(
-        connection,
-        inputs,
-        address_source=address_source,
-        runtime_roles=roles,
-        control_schema=control_schema,
-        membership_table=membership_target,
-        factored_interner=stage_target.interner,
-        **({"predecessor_reuse": predecessor_reuse} if predecessor_reuse is not None else {}),
-    )
+    batch_slots = [approval.catalog_slot for _stage, approval, _names in inputs if approval.catalog_slot is not None]
+    try:
+        predecessor_reuse = (
+            await resolve_predecessor_office_reuse(connection, recipes, inputs, approved, read_context, control_schema)
+            if mode.allow_predecessor_reuse
+            else None
+        )
+        stage_target = await _create_mapping_stage_target(connection, inputs, stage_id, read_context)
+        membership_target = (
+            (stage_target.membership_schema, stage_target.membership_target)
+            if stage_target.membership_schema != "pg_temp"
+            else stage_target.membership_target
+        )
+        mappings = await map_typed_graph_batch(
+            connection,
+            inputs,
+            address_source=address_source,
+            runtime_roles=roles,
+            control_schema=control_schema,
+            membership_table=membership_target,
+            factored_interner=stage_target.interner,
+            **({"predecessor_reuse": predecessor_reuse} if predecessor_reuse is not None else {}),
+        )
+    except BaseException:
+        if batch_slots:
+            await drop_published_fhir_binding_slots(connection, batch_slots, suppress_errors=True)
+        raise
+    if batch_slots:
+        await drop_published_fhir_binding_slots(connection, batch_slots)
     if stage_target.interner is not None:
         await copy_factored_sets_to_temp(
             connection, stage_target.sets_target, stage_target.interner, schema_name=stage_target.membership_schema

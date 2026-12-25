@@ -60,7 +60,7 @@ impl OfficeKeySet {
 
     #[inline]
     pub(super) fn index_of(&self, provider_id: &[u8], location_id: &[u8; 16]) -> Option<usize> {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() || self.heads.is_empty() {
             return None;
         }
         let hash = hash_provider_uuid(provider_id, location_id);
@@ -89,6 +89,11 @@ impl OfficeKeySet {
             &self.arena[start..start + entry.provider_len as usize],
             &entry.location_id,
         )
+    }
+
+    pub(super) fn drop_lookup_index(&mut self) {
+        self.heads = Vec::new();
+        self.next = Vec::new();
     }
 
     #[inline]
