@@ -175,7 +175,6 @@ async def _validated_slices(
 
 async def _prepare_geo_search_and_stats(connection, copy_target, layout, *, control_schema, has_independent_stats):
     """Build geo-search projection and independent stats, overlapping stats population during geo indexing."""
-    from process.network_compact_layout import replace_compact_layout_base
     from process.network_geo_search import prepare_network_geo_search
 
     overlapped_stats_layouts = []
@@ -185,11 +184,10 @@ async def _prepare_geo_search_and_stats(connection, copy_target, layout, *, cont
         async def _populate_overlapped_stats(check_abort) -> None:
             from process.network_stats import populate_network_stats_tables
 
-            stats_layout = replace_compact_layout_base(layout, await phase_address_heap(connection, layout.base))
             await populate_network_stats_tables(
-                connection, copy_target, stats_layout, is_overlapped=True, check_abort=check_abort
+                connection, copy_target, layout, is_overlapped=True, check_abort=check_abort
             )
-            overlapped_stats_layouts.append(stats_layout)
+            overlapped_stats_layouts.append(layout)
 
         geo_options_by_name["concurrent_index_work"] = _populate_overlapped_stats
     geo_search = await prepare_network_geo_search(connection, copy_target, layout, **geo_options_by_name)
@@ -202,8 +200,6 @@ async def _prepare_geo_search_and_stats(connection, copy_target, layout, *, cont
                 connection, copy_target, overlapped_stats_layouts[0], is_overlapped=True
             )
         else:
-            # The search projection committed; read the pinned heap under its current name.
-            layout = replace_compact_layout_base(layout, await phase_address_heap(connection, layout.base))
             network_stats = await prepare_network_stats(connection, copy_target, layout)
     return geo_search, network_stats
 

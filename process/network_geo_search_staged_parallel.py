@@ -34,6 +34,7 @@ from process.network_phase_transactions import (
     commit_phase_delta,
     current_worker_pool_factory,
     disable_coordinator_timeouts,
+    fetch_parallel_row,
     fetch_parallel_val,
     optional_build_settings_scope,
     phase_address_heap,
@@ -48,6 +49,35 @@ _STAGED_WAVE_CONFIG = CtidWaveConfig(
     work_mem="256MB",
     extra_worker_settings=(("enable_hashjoin", "off"), ("enable_mergejoin", "off")),
 )
+
+
+class StagedGeoSearchCount(int):
+    """Row count returned by parallel staging carrying read-only fused score and legacy-logit flags."""
+
+    def __new__(
+        cls,
+        value: int,
+        *,
+        has_populated_scores: bool | None = None,
+        has_legacy_null_logits: bool | None = None,
+    ) -> StagedGeoSearchCount:
+        instance = super().__new__(cls, value)
+        object.__setattr__(instance, "_has_populated_scores", has_populated_scores)
+        object.__setattr__(instance, "_has_legacy_null_logits", has_legacy_null_logits)
+        return instance
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"StagedGeoSearchCount is immutable; cannot set {name!r}")
+
+    @property
+    def has_populated_scores(self) -> bool | None:
+        """Whether staged rows carry populated v5 confidence scores (or staged is empty)."""
+        return self._has_populated_scores
+
+    @property
+    def has_legacy_null_logits(self) -> bool | None:
+        """Whether any staged row requires legacy credit-table LOO fallback."""
+        return self._has_legacy_null_logits
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,12 +246,50 @@ async def _check_wave_prerequisites(
     return current_base, custom_rel
 
 
+async def _verify_staged_count_and_probes(
+    connection,
+    spec: _StagedProjectionSpec,
+    total_inserted: int,
+) -> StagedGeoSearchCount:
+    """Verify total staged row count while fusing score and legacy-logit presence checks."""
+    count_started = time.monotonic()
+    has_probe_columns = set(LOO_CARRY_COLUMNS) <= set(spec.staged_columns) and "confidence_score" in spec.staged_columns
+    has_populated_scores: bool | None = None
+    has_legacy_null_logits: bool | None = None
+    async with optional_build_settings_scope(connection):
+        if has_probe_columns:
+            probe_row = await fetch_parallel_row(
+                connection,
+                f"SELECT count(*)::bigint AS actual_rows,"
+                " COALESCE(bool_or(_loo_global_logit IS NOT NULL AND confidence_score IS NOT NULL), false)"
+                " AS has_populated_scores,"
+                " COALESCE(bool_or(_loo_global_logit IS NOT NULL AND _loo_building_key IS NOT NULL"
+                " AND _loo_payer_positive_logits IS NULL), false) AS has_legacy_null_logits"
+                f" FROM ONLY {spec.staged_table}",
+            )
+            actual_rows = int(probe_row["actual_rows"] or 0) if probe_row is not None else 0
+            has_populated_scores = actual_rows == 0 or bool(probe_row is not None and probe_row["has_populated_scores"])
+            has_legacy_null_logits = bool(probe_row is not None and probe_row["has_legacy_null_logits"])
+        else:
+            actual_rows = int(
+                await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {spec.staged_table}") or 0
+            )
+    log_substep_elapsed("geo_staged_count", time.monotonic() - count_started, metrics={"rows": actual_rows})
+    if actual_rows != total_inserted:
+        raise RuntimeError(f"Parallel geo staging row count mismatch: expected {total_inserted}, found {actual_rows}")
+    return StagedGeoSearchCount(
+        total_inserted,
+        has_populated_scores=has_populated_scores,
+        has_legacy_null_logits=has_legacy_null_logits,
+    )
+
+
 async def _execute_staged_waves_and_custom(
     connection,
     current_base: CompactAddressRelation,
     spec: _StagedProjectionSpec,
     pool_factory,
-) -> int | None:
+) -> StagedGeoSearchCount | None:
     """Run synchronized base waves, optional custom pass, and verify total staged row count."""
     waves_started = time.monotonic()
     wave_outcome = await run_address_ctid_waves(
@@ -251,16 +319,7 @@ async def _execute_staged_waves_and_custom(
         custom_inserted = int(status.rsplit(" ", 1)[-1])
         await commit_phase(connection)
         log_substep_elapsed("geo_staged_custom", time.monotonic() - custom_started, metrics={"rows": custom_inserted})
-    total_inserted = wave_outcome.total_rows + custom_inserted
-    count_started = time.monotonic()
-    async with optional_build_settings_scope(connection):
-        actual_rows = int(
-            await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {spec.staged_table}") or 0
-        )
-    log_substep_elapsed("geo_staged_count", time.monotonic() - count_started, metrics={"rows": actual_rows})
-    if actual_rows != total_inserted:
-        raise RuntimeError(f"Parallel geo staging row count mismatch: expected {total_inserted}, found {actual_rows}")
-    return total_inserted
+    return await _verify_staged_count_and_probes(connection, spec, wave_outcome.total_rows + custom_inserted)
 
 
 async def populate_staged_geo_search_parallel(
@@ -273,7 +332,7 @@ async def populate_staged_geo_search_parallel(
     display_cols: Sequence[str],
     staged_columns: Sequence[str],
     geo_expr: str,
-) -> int | None:
+) -> StagedGeoSearchCount | None:
     """Populate network_geo_search_staged in cutover-safe ctid waves, or return None to fall back."""
     pool_factory = current_worker_pool_factory()
     if (

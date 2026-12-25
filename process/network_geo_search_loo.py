@@ -723,13 +723,12 @@ def _split_direct_and_fallback_networks(
     return direct_by_parent, fallback_by_parent
 
 
-async def _resolve_loo_score_plan(
+async def _probe_loo_address_heap_shape(
     connection,
-    base_relation: CompactAddressRelation,
-    *,
-    custom_relation: CompactAddressRelation | None = None,
-    control_schema: str | None = None,
-) -> _LooScorePlan | None:
+    base_relation: CompactAddressRelation | None,
+    custom_relation: CompactAddressRelation | None,
+) -> tuple[bool, bool]:
+    """Inspect pinned address heap catalog columns for LOO scoring and inline-logit support."""
     relations = [_qualified(heap) for heap in (base_relation, custom_relation) if heap is not None]
     shape = await connection.fetchrow(
         """SELECT bool_or(has_scores) AS scored, bool_or(has_logits) AS inline
@@ -741,9 +740,22 @@ async def _resolve_loo_score_plan(
            ) heaps""",
         relations,
     )
-    if not shape["scored"]:
+    return bool(shape["scored"]), bool(shape["inline"])
+
+
+async def _resolve_loo_score_plan(
+    connection,
+    base_relation: CompactAddressRelation,
+    *,
+    custom_relation: CompactAddressRelation | None = None,
+    control_schema: str | None = None,
+    pre_plan_hook=None,
+) -> _LooScorePlan | None:
+    is_scored, has_inline_logits = await _probe_loo_address_heap_shape(connection, base_relation, custom_relation)
+    if pre_plan_hook is not None:
+        await pre_plan_hook()
+    if not is_scored:
         return None
-    has_inline_logits = bool(shape["inline"])
     base_candidates = _unique_schemas(base_relation.schema_name, "mrf")
     binding_candidates = _unique_schemas(control_schema, "registry", base_relation.schema_name)
     credit_table = await _resolve_selectable_relation(connection, base_candidates, "npi_building_payer_credit")
@@ -922,7 +934,7 @@ async def _materialize_npi_enrichment_table(
         locked_sql = ", ".join(table for table in lock_tables if table)
         await connection.execute(f"LOCK TABLE {locked_sql} IN ACCESS SHARE MODE")
         await disable_coordinator_timeouts(connection)
-    async with build_settings_scope(connection, extra_settings=(("work_mem", "1GB"),)):
+    async with build_settings_scope(connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))):
         await connection.execute(render_npi_enrichment_table_sql(enrichment_table, enrichment))
         await connection.execute(f"ANALYZE {enrichment_table}")
     # Capture the generation key in the same REPEATABLE READ snapshot that materialized the facts.
@@ -1001,9 +1013,12 @@ async def _execute_parallel_geo_ctas(connection, spec: _GeoTargetCopySpec) -> st
     from process.registry_network_import_progress import log_substep_elapsed
 
     expected_signature = await table_column_signature(connection, spec.target_table)
-    npi_enrichment_table, npi_input_during = await _materialize_npi_enrichment_table(
-        connection, spec.layout.ref_map.schema_name, spec.enrichment
-    )
+    if spec.prebuilt_npi_enrichment is not None:
+        npi_enrichment_table, npi_input_during = spec.prebuilt_npi_enrichment
+    else:
+        npi_enrichment_table, npi_input_during = await _materialize_npi_enrichment_table(
+            connection, spec.layout.ref_map.schema_name, spec.enrichment
+        )
     ctas_enrichment = await _confirm_ctas_zcta_enrichment(connection, spec.enrichment)
     if spec.enrichment_receipt is not None:
         spec.enrichment_receipt["has_materialized_npi"] = npi_enrichment_table is not None
@@ -1048,6 +1063,7 @@ async def _resolve_staged_loo_context(
     *,
     control_schema: str | None,
     expected_staged_rows: int | None = None,
+    has_legacy_null_logits: bool | None = None,
 ) -> tuple[tuple[str, ...], bool, bool, _LooScorePlan | None, str | None]:
     from process.network_geo_search_office import OFFICE_STAGED_PREMISE_COLUMN
     from process.network_geo_search_parallel import (
@@ -1084,11 +1100,15 @@ async def _resolve_staged_loo_context(
             control_schema=control_schema,
             pool_factory=pool_factory,
             expected_staged_rows=expected_staged_rows,
+            has_legacy_null_logits=has_legacy_null_logits,
         )
         if loo_scores_table is not None:
             return staged_columns, has_carried_loo, has_staged_premise_key, loo_plan, loo_scores_table
+    from process import network_phase_transactions as phases
+
+    resolved_base = await phases.phase_address_heap(connection, layout.base) if layout.base is not None else None
     loo_plan = await _resolve_loo_score_plan(
-        connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
+        connection, resolved_base, custom_relation=layout.custom, control_schema=control_schema
     )
     return staged_columns, has_carried_loo, has_staged_premise_key, loo_plan, None
 
@@ -1143,6 +1163,7 @@ class _GeoTargetCopySpec:
     drop_staged_after_copy: bool = False
     expected_staged_rows: int | None = None
     enrichment_receipt: dict[str, object] | None = None
+    prebuilt_npi_enrichment: tuple[str, dict[str, object] | None] | None = None
 
 
 async def _materialize_geo_search_target(connection, spec: _GeoTargetCopySpec) -> str:
@@ -1164,6 +1185,7 @@ async def _materialize_geo_search_target(connection, spec: _GeoTargetCopySpec) -
     )
     status = await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "1GB"),))
     for scratch_table in (
+        spec.prebuilt_npi_enrichment[0] if spec.prebuilt_npi_enrichment is not None else None,
         spec.office_map_table,
         spec.loo_scores_table,
         spec.staged_table if spec.drop_staged_after_copy else None,
@@ -1225,13 +1247,14 @@ async def _prepare_optional_office_map(
     *,
     has_office_target: bool,
     loo_context: tuple[tuple[str, ...], bool, bool, _LooScorePlan | None, str | None],
-) -> tuple[CompactNetworkLayout, str | None, str | None]:
-    """Materialize inline LOO once when needed, build sparse office_map, and repin base heap."""
-    from process.network_geo_search_office import build_network_geo_office_map
+    enrichment: _GeoSearchEnrichmentInputs | None = None,
+) -> tuple[CompactNetworkLayout, str | None, str | None, tuple[str, dict[str, object] | None] | None]:
+    """Materialize inline LOO once when needed, build sparse office_map, and optionally overlap NPI enrichment."""
+    from process.network_geo_search_enrichment_overlap import run_office_map_with_overlapped_enrichment
 
-    _staged_cols, has_carried_loo, has_staged_premise_key, loo_plan, loo_scores_table = loo_context
+    _staged_cols, has_carried_loo, _has_premise, loo_plan, loo_scores_table = loo_context
     if not has_office_target:
-        return layout, None, loo_scores_table
+        return layout, None, loo_scores_table, None
     if loo_plan is not None and loo_scores_table is None:
         loo_scores_table = await _materialize_inline_loo_scores_table(
             connection,
@@ -1241,17 +1264,15 @@ async def _prepare_optional_office_map(
             loo_plan,
             has_carried_loo=has_carried_loo,
         )
-    office_map_table = await build_network_geo_office_map(
+    office_map_table, prebuilt_enrichment = await run_office_map_with_overlapped_enrichment(
         connection,
-        layout.ref_map.schema_name,
-        staged_table,
         layout,
+        staged_table,
+        loo_context,
         loo_scores_table=loo_scores_table,
-        loo_plan=loo_plan,
-        has_carried_loo=has_carried_loo,
-        has_staged_premise_key=has_staged_premise_key,
+        enrichment=enrichment,
     )
-    return layout, office_map_table, loo_scores_table
+    return layout, office_map_table, loo_scores_table, prebuilt_enrichment
 
 
 async def _cleanup_geo_search_scratch_tables(
@@ -1281,6 +1302,25 @@ async def _cleanup_geo_search_scratch_tables(
             await connection.execute(f"DROP TABLE IF EXISTS {qualified_sql}")
 
 
+async def _copy_and_verify_geo_search(
+    connection,
+    copy_spec: _GeoTargetCopySpec,
+    npi_input_before: dict[str, object] | None,
+) -> tuple[str, dict[str, object]]:
+    """Materialize the sorted geo-search target and verify consistent NPI input metadata."""
+    status = await _materialize_geo_search_target(connection, copy_spec)
+    npi_input = await _confirm_consistent_npi_input(
+        connection, copy_spec.enrichment, npi_input_before, enrichment_receipt=copy_spec.enrichment_receipt
+    )
+    receipt = copy_spec.enrichment_receipt or {}
+    return status, {
+        "zip5_valid_populated": bool(receipt.get("zip5_valid_populated")),
+        "provider_facts_populated": bool(copy_spec.enrichment.has_provider_facts and npi_input is not None),
+        "npi_input": npi_input,
+        "office_key_populated": bool(copy_spec.office_map_table),
+    }
+
+
 async def copy_geo_search_with_loo_scores(
     connection,
     target_table: str,
@@ -1290,29 +1330,39 @@ async def copy_geo_search_with_loo_scores(
     control_schema: str | None = None,
     expected_staged_rows: int | None = None,
     drop_staged_after_copy: bool = False,
+    has_legacy_null_logits: bool | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Copy staged geo-search rows in score+GeoHash order, computing LOO scores, office keys, and v3 facts inline."""
     from process import network_phase_transactions as phases
     from process.network_compact_layout import replace_compact_layout_base
 
     extra_columns, has_office_target = await _resolve_target_extra_columns(connection, target_table)
-
-    async def _drop_scratch_after_rollback() -> None:
-        await _cleanup_geo_search_scratch_tables(
+    phases.register_phase_rollback_cleanup(
+        connection,
+        lambda: _cleanup_geo_search_scratch_tables(
             connection, layout.ref_map.schema_name, has_office_target=has_office_target
-        )
-
-    phases.register_phase_rollback_cleanup(connection, _drop_scratch_after_rollback)
-    loo_context = await _resolve_staged_loo_context(
-        connection, staged_table, layout, control_schema=control_schema, expected_staged_rows=expected_staged_rows
+        ),
     )
-    staged_columns, has_carried_loo, _has_premise, loo_plan, loo_scores_table = loo_context
+    loo_context = await _resolve_staged_loo_context(
+        connection,
+        staged_table,
+        layout,
+        control_schema=control_schema,
+        expected_staged_rows=expected_staged_rows,
+        has_legacy_null_logits=has_legacy_null_logits,
+    )
+    staged_columns, has_carried_loo, _has_premise, loo_plan, _initial_loo = loo_context
     layout = replace_compact_layout_base(layout, await phases.phase_address_heap(connection, layout.base))
     enrichment = await _resolve_enrichment_inputs(connection, layout.base)
     gen_table = enrichment.npi_generation_table if enrichment.has_provider_facts else None
     npi_input_before = await _read_npi_generation_key(connection, gen_table)
-    layout, office_map_table, loo_scores_table = await _prepare_optional_office_map(
-        connection, layout, staged_table, has_office_target=has_office_target, loo_context=loo_context
+    layout, office_map_table, loo_scores_table, prebuilt_npi = await _prepare_optional_office_map(
+        connection,
+        layout,
+        staged_table,
+        has_office_target=has_office_target,
+        loo_context=loo_context,
+        enrichment=enrichment,
     )
     receipt_by_field: dict[str, object] = {"zip5_valid_populated": bool(enrichment.zcta_table)}
     copy_spec = _GeoTargetCopySpec(
@@ -1328,14 +1378,6 @@ async def copy_geo_search_with_loo_scores(
         drop_staged_after_copy=drop_staged_after_copy,
         expected_staged_rows=expected_staged_rows,
         enrichment_receipt=receipt_by_field,
+        prebuilt_npi_enrichment=prebuilt_npi,
     )
-    status = await _materialize_geo_search_target(connection, copy_spec)
-    npi_input = await _confirm_consistent_npi_input(
-        connection, enrichment, npi_input_before, enrichment_receipt=receipt_by_field
-    )
-    return status, {
-        "zip5_valid_populated": bool(receipt_by_field["zip5_valid_populated"]),
-        "provider_facts_populated": bool(enrichment.has_provider_facts and npi_input is not None),
-        "npi_input": npi_input,
-        "office_key_populated": bool(office_map_table),
-    }
+    return await _copy_and_verify_geo_search(connection, copy_spec, npi_input_before)

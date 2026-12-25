@@ -27,6 +27,7 @@ from process.network_phase_transactions import (
     disable_coordinator_timeouts,
     fetch_parallel_val,
     optional_build_settings_scope,
+    phase_address_heap,
     register_phase_rollback_cleanup,
 )
 from process.registry_network_import_progress import log_substep_elapsed
@@ -69,7 +70,7 @@ _LOO_SOURCE_CASTS: tuple[tuple[str, str, str], ...] = (
 _MIN_PARALLEL_LOO_PAGES = 64
 _LOO_WORKER_COUNT = 6
 _NATIVE_LOO_TARGET_PAGES_PER_SHARD = 4096
-_INDEX_WORKER_COUNT = 3
+_INDEX_WORKER_COUNT = 4
 # intbig_gkey has an 8-byte header (4B varlena + 4B flag); 120B -> 128B and 56B -> 64B align on MAXALIGN(8).
 GIST_GN_COMPACT_SIGLEN = 120
 GIST_TAXONOMY_SIGLEN = 56
@@ -805,22 +806,50 @@ async def _create_parallel_loo_table(connection, schema_name: str) -> str | None
     return loo_table
 
 
+@dataclass(frozen=True, slots=True)
+class _ParallelLooPrepareOptions:
+    """Bounded preparation options for resolving a parallel LOO run."""
+
+    schema_name: str = ""
+    control_schema: str | None = None
+    total_pages: int = 0
+    expected_staged_rows: int | None = None
+    has_legacy_null_logits: bool | None = None
+
+
+async def _should_run_legacy_loo_pass(
+    connection, staged_table: str, loo_plan, *, precomputed_legacy_null_logits: bool | None
+) -> bool:
+    """Return True when legacy credit-table LOO scoring must run for staged rows."""
+    if loo_plan.has_inline_logits and loo_plan.credit_table:
+        if precomputed_legacy_null_logits is not None:
+            return precomputed_legacy_null_logits
+        return await _has_legacy_null_logit_rows(connection, staged_table)
+    return bool(loo_plan.credit_table and not loo_plan.has_inline_logits)
+
+
 async def _prepare_parallel_loo_run(
     connection,
     staged_table: str,
     layout: CompactNetworkLayout,
     loo_table: str,
-    *,
-    schema_name: str = "",
-    control_schema: str | None,
-    total_pages: int,
-    expected_staged_rows: int | None,
+    options: _ParallelLooPrepareOptions,
 ) -> tuple[_ParallelLooRun, int] | None:
-    """Resolve the LOO plan, parent lookup DDL, and legacy snapshot in one transaction."""
+    """Inspect address shape, release the address lock, then resolve plan and legacy snapshot together."""
     from process.network_geo_search_loo import _resolve_loo_score_plan
 
+    resolved_base = await phase_address_heap(connection, layout.base) if layout.base is not None else None
+
+    async def _release_address_lock() -> None:
+        if resolved_base is not None and await commit_phase_delta(connection):
+            await disable_coordinator_timeouts(connection)
+
     loo_plan = await _resolve_loo_score_plan(
-        connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
+        connection,
+        resolved_base,
+        custom_relation=layout.custom,
+        control_schema=options.control_schema,
+        pre_plan_hook=_release_address_lock if resolved_base is not None else None,
     )
     if loo_plan is None or (not loo_plan.has_inline_logits and not loo_plan.credit_table):
         return None
@@ -828,33 +857,29 @@ async def _prepare_parallel_loo_run(
     if not setup_sql:
         return None
     staged_rows = (
-        expected_staged_rows
-        if expected_staged_rows is not None
+        options.expected_staged_rows
+        if options.expected_staged_rows is not None
         else await _parallel_only_count(connection, staged_table)
     )
-    worker_count = min(_LOO_WORKER_COUNT, max(1, total_pages // 16))
-    has_legacy_rows = (
-        await _has_legacy_null_logit_rows(connection, staged_table)
-        if loo_plan.has_inline_logits and loo_plan.credit_table
-        else bool(loo_plan.credit_table and not loo_plan.has_inline_logits)
+    has_legacy_rows = await _should_run_legacy_loo_pass(
+        connection, staged_table, loo_plan, precomputed_legacy_null_logits=options.has_legacy_null_logits
     )
     legacy_snapshot = (
         await _export_repeatable_snapshot_id(connection, loo_plan.credit_table) if has_legacy_rows else None
     )
-    native_lookup = build_native_loo_lookup(loo_plan) if loo_plan.has_inline_logits else None
     return (
         _ParallelLooRun(
             loo_table=loo_table,
             staged_table=staged_table,
             loo_plan=loo_plan,
-            total_pages=total_pages,
-            worker_count=worker_count,
+            total_pages=options.total_pages,
+            worker_count=min(_LOO_WORKER_COUNT, max(1, options.total_pages // 16)),
             setup_sql=setup_sql,
             inline_parent_keys=tuple(inline_parent_keys),
             has_legacy_rows=has_legacy_rows,
             legacy_snapshot=legacy_snapshot,
-            schema_name=schema_name,
-            native_lookup=native_lookup,
+            schema_name=options.schema_name,
+            native_lookup=build_native_loo_lookup(loo_plan) if loo_plan.has_inline_logits else None,
         ),
         staged_rows,
     )
@@ -869,6 +894,7 @@ async def compute_parallel_loo_scores(
     control_schema: str | None,
     pool_factory,
     expected_staged_rows: int | None = None,
+    has_legacy_null_logits: bool | None = None,
 ) -> tuple[Any, str | None]:
     """Compute sparse per-location LOO scores in parallel under coordinator-owned REPEATABLE READ snapshots."""
     total_pages = await _heap_page_count(connection, staged_table)
@@ -888,10 +914,13 @@ async def compute_parallel_loo_scores(
         staged_table,
         layout,
         loo_table,
-        schema_name=schema_name,
-        control_schema=control_schema,
-        total_pages=total_pages,
-        expected_staged_rows=expected_staged_rows,
+        _ParallelLooPrepareOptions(
+            schema_name=schema_name,
+            control_schema=control_schema,
+            total_pages=total_pages,
+            expected_staged_rows=expected_staged_rows,
+            has_legacy_null_logits=has_legacy_null_logits,
+        ),
     )
     if prepared is None:
         await connection.execute(f"DROP TABLE IF EXISTS {loo_table}")
@@ -933,6 +962,34 @@ def render_npi_enrichment_table_sql(enrichment_table: str, enrichment) -> str:
         "  ) AS _pt ON _pt.npi = _npi.npi\n"
         " WHERE COALESCE(_npi.npi, _pt.npi) IS NOT NULL"
     )
+
+
+async def materialize_npi_enrichment_on_worker(
+    pool_factory, schema_name: str, enrichment
+) -> tuple[str, dict[str, object] | None]:
+    """Materialize NPI and primary-taxonomy facts on one pooled worker in a locked REPEATABLE READ snapshot."""
+    from process.network_geo_search_loo import _read_npi_generation_key
+
+    enrichment_table = compact_identifier(schema_name) + "." + compact_identifier(NPI_ENRICHMENT_TABLE)
+    lock_tables = [enrichment.npi_table, enrichment.npi_taxonomy_table, enrichment.nucc_table]
+    if enrichment.npi_generation_table:
+        lock_tables.append(enrichment.npi_generation_table)
+    locked_sql = ", ".join(table for table in lock_tables if table)
+    started = time.monotonic()
+    async with pool_factory(max_workers=1) as pool:
+        async with pool.acquire() as worker_conn:
+            async with worker_conn.transaction(isolation="repeatable_read"):
+                await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
+                await worker_conn.execute(f"LOCK TABLE {locked_sql} IN ACCESS SHARE MODE")
+                await disable_coordinator_timeouts(worker_conn)
+                async with build_settings_scope(
+                    worker_conn, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+                ):
+                    await worker_conn.execute(render_npi_enrichment_table_sql(enrichment_table, enrichment))
+                    await worker_conn.execute(f"ANALYZE {enrichment_table}")
+                npi_input_during = await _read_npi_generation_key(worker_conn, enrichment.npi_generation_table)
+    log_substep_elapsed("geo_npi_enrichment", time.monotonic() - started, metrics={"overlapped": 1})
+    return enrichment_table, npi_input_during
 
 
 def _parallel_enrichment_joins_and_exprs(
@@ -1130,6 +1187,7 @@ async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: i
     for job in jobs:
         queue.put_nowait(job)
     completed_jobs: list[str] = []
+    effective_workers = min(clamped_pool_workers(worker_count, pool), len(jobs))
 
     async def _worker() -> None:
         async with pool.acquire() as worker_conn:
@@ -1141,17 +1199,21 @@ async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: i
                 started = time.monotonic()
                 async with worker_conn.transaction():
                     await disable_coordinator_timeouts(worker_conn)
+                    await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
                     async with build_settings_scope(worker_conn, extra_settings=job.extra_settings):
                         await worker_conn.execute(job.statement)
                 log_substep_elapsed(f"index:{job.name}", time.monotonic() - started)
                 completed_jobs.append(job.name)
 
     tasks: list[asyncio.Task[None]] = []
+    failure: Exception | None = None
     try:
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(_worker()) for _ in range(worker_count)]
+            tasks = [group.create_task(_worker()) for _ in range(effective_workers)]
     except* Exception as exc_group:
-        raise exc_group.exceptions[0] from None
+        failure = exc_group.exceptions[0]
+    if failure is not None:
+        raise failure
     for task in tasks:
         task.result()
     if len(completed_jobs) != len(jobs):
