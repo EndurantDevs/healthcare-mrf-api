@@ -26,6 +26,8 @@ from process.network_stats_contract import (
     STATE_TABLE,
     SUMMARY_TABLE,
 )
+from process.network_stats_sql import US_JURISDICTION_STATE_CODES
+from process.provider_quality_parts.sql_helpers import _US_STATE_NAME_TO_CODE
 
 
 def _test_dsn() -> str:
@@ -246,9 +248,11 @@ def _configure_mode_patches(ctx, mode: str, aggregator_cls) -> None:
     ctx.setattr(stats_mod, "_native_stats_aggregator_cls", lambda: aggregator_cls)
     if mode in ("staged_native", "staged_native_multi"):
         ctx.setattr(stats_native, "has_direct_native_methods", lambda _cls: False)
+    if mode == "direct_v1_compat":
+        ctx.setattr(stats_native, "has_single_pass_native_methods", lambda _cls: False)
     if mode in ("staged_native_multi", "direct_multi"):
         ctx.setattr(stats_mod, "_NATIVE_BATCH_EDGE_BUDGET", 2)
-    if mode == "direct_single":
+    if mode in ("direct_single", "direct_v1_compat"):
         ctx.setattr(stats_mod, "_NATIVE_BATCH_EDGE_BUDGET", 1_000_000)
     if mode == "size_cap_fallback":
         ctx.setattr(stats_native, "_DIRECT_PO_MAX_BYTES", 0)
@@ -287,7 +291,14 @@ async def test_direct_native_five_table_parity(monkeypatch, slice_version):
     try:
         sql_snap = await _run_variant(conn, monkeypatch, "sql", slice_version=slice_version)
         assert [entry[0] for entry in sql_snap[SUMMARY_TABLE]] == [10, 20, 25, 30]
-        for mode in ("staged_native", "staged_native_multi", "direct_single", "direct_multi", "size_cap_fallback"):
+        for mode in (
+            "staged_native",
+            "staged_native_multi",
+            "direct_single",
+            "direct_multi",
+            "direct_v1_compat",
+            "size_cap_fallback",
+        ):
             observed = await _run_variant(conn, monkeypatch, mode, slice_version=slice_version)
             assert observed == sql_snap, f"mismatch for slice_v{slice_version} mode={mode}"
     finally:
@@ -403,4 +414,170 @@ async def test_direct_releases_ref_locks_and_retries(monkeypatch):
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
         await probe.close()
+        await conn.close()
+
+
+def _build_state_and_fallback_rows(
+    state_samples: list[str | None],
+) -> tuple[list[tuple], list[tuple], list[int]]:
+    """Build synthetic geo_search, office_dict, and office_id rows covering all states and fallbacks."""
+    geo_records: list[tuple] = []
+    dict_records: list[tuple] = []
+    office_ids: list[int] = []
+    for idx, raw_state in enumerate(state_samples, 1):
+        loc_key = f"loc_state_{idx}"
+        tax_codes = [101, 777, 777, 0] if idx == 1 else ([888] if idx == 2 else [101])
+        geo_records.append(
+            (
+                loc_key,
+                1000000001 + (idx % 4),
+                None,
+                UUID(int=idx),
+                "practice",
+                raw_state,
+                "90001",
+                "90001",
+                "06037",
+                tax_codes,
+            )
+        )
+        dict_records.append((idx, loc_key))
+        office_ids.append(idx)
+    # Non-office rows (including NULL type) with unique fallback taxonomy codes must populate DIM_TABLE.
+    geo_records.extend(
+        [
+            ("loc_null_type", 1000000001, None, UUID(int=9001), None, "CA", "90001", "90001", "06037", [999]),
+            ("loc_mailing", 1000000002, None, UUID(int=9002), "mailing", "NY", "10001", "10001", "36061", [555, 888]),
+        ]
+    )
+    return geo_records, dict_records, office_ids
+
+
+async def _seed_state_and_fallback_candidate(
+    conn: asyncpg.Connection, schema_name: str, cand_id: UUID, state_samples: list[str | None]
+) -> None:
+    """Seed one synthetic candidate with all US jurisdictions, invalid states, NULL types, and fallback codes."""
+    ns = f'"{schema_name}"'
+    await _seed_edge_case_refs(conn, schema_name)
+    await conn.execute(
+        f"""INSERT INTO {ns}.npi_taxonomy VALUES
+            (1000000001, '777', '  y  '),
+            (1000000002, '777', '\ty'),
+            (1000000003, '888', 'Y'),
+            (1000000004, '999', 'N')"""
+    )
+    await conn.execute(
+        f"""CREATE TABLE {ns}.network_geo_search (
+            location_key text COLLATE "C" PRIMARY KEY,
+            npi bigint, inferred_npi bigint, address_key uuid,
+            type text, state_name text, zip5 text, postal_code text,
+            county_fips text COLLATE "C", taxonomy_array integer[]
+        )"""
+    )
+    geo_records, dict_records, office_ids = _build_state_and_fallback_rows(state_samples)
+    geo_cols = (
+        "location_key",
+        "npi",
+        "inferred_npi",
+        "address_key",
+        "type",
+        "state_name",
+        "zip5",
+        "postal_code",
+        "county_fips",
+        "taxonomy_array",
+    )
+    await conn.copy_records_to_table(
+        "network_geo_search", schema_name=schema_name, columns=geo_cols, records=geo_records
+    )
+    await conn.execute(f'CREATE TABLE {ns}.base_addr (location_key text COLLATE "C")')
+    await conn.execute(
+        f'CREATE TABLE {ns}.network_office_dict (office_id integer PRIMARY KEY, location_key text COLLATE "C" NOT NULL)'
+    )
+    await conn.copy_records_to_table(
+        "network_office_dict", schema_name=schema_name, columns=("office_id", "location_key"), records=dict_records
+    )
+    await conn.execute(
+        f"""CREATE TABLE {ns}.network_slice_ref (
+            network_id integer NOT NULL, office_bucket integer NOT NULL,
+            artifact_candidate_id uuid NOT NULL, slice_id uuid NOT NULL,
+            row_count integer NOT NULL, content_sha256 text NOT NULL,
+            office_ids integer[] NOT NULL
+        )"""
+    )
+    await conn.execute(
+        f"INSERT INTO {ns}.network_slice_ref VALUES (10, 0, $1, $2, $3, 'a', $4)",
+        cand_id,
+        uuid4(),
+        len(office_ids),
+        office_ids,
+    )
+
+
+async def _run_state_and_fallback_case(
+    conn: asyncpg.Connection, monkeypatch, mode: str, agg_cls, state_samples: list[str | None]
+) -> dict[str, list[tuple]]:
+    """Run stats preparation in one mode on a fresh state/fallback candidate and return all 5 tables."""
+    cand_id = uuid4()
+    schema_name = f"network_candidate_{cand_id.hex}"
+    ns = f'"{schema_name}"'
+    await conn.execute(f"CREATE SCHEMA {ns}")
+    try:
+        await _seed_state_and_fallback_candidate(conn, schema_name, cand_id, state_samples)
+        layout = bind_compact_slice_contract(
+            CompactNetworkLayout(
+                CompactAddressRelation(schema_name, "network_slice_ref"),
+                CompactAddressRelation(schema_name, "base_addr"),
+                (CompactEdgeArtifact(str(cand_id), schema_name),),
+                None,
+            ),
+            2,
+        )
+        copy_target = MembershipCopyTarget(str(uuid4()), str(uuid4()), str(uuid4()), str(cand_id), schema_name)
+        with monkeypatch.context() as ctx:
+            _configure_mode_patches(ctx, mode, agg_cls)
+            if mode == "direct_single":
+
+                def _forbid_extra_geo_scan(_geo_table: str) -> str:
+                    raise AssertionError("single-pass v2 must not run separate geo taxonomy pre-scan")
+
+                ctx.setattr(stats_native, "geo_distinct_taxonomy_codes_sql", _forbid_extra_geo_scan)
+            async with conn.transaction():
+                await stats_mod.prepare_network_stats(conn, copy_target, layout)
+        return await _snapshot_all_five_stats_tables(conn, schema_name)
+    finally:
+        await conn.execute(f"DROP SCHEMA IF EXISTS {ns} CASCADE")
+
+
+@pytest.mark.asyncio
+async def test_direct_single_pass_state_and_fallback_parity(monkeypatch):
+    """Verify single-pass v2 matches SQL across all US states/territories, NULL types, and fallback codes."""
+    ptg2_address_canon = pytest.importorskip("ptg2_address_canon")
+    agg_cls = getattr(ptg2_address_canon, "NetworkStatsAggregator", None)
+    if not stats_native.has_single_pass_native_methods(agg_cls):
+        pytest.skip("single-pass NetworkStatsAggregator methods not compiled in installed wheel")
+    state_samples = [
+        *(f" {code.lower()} " for code in US_JURISDICTION_STATE_CODES),
+        *(f"  {name.title()} " for name in sorted(_US_STATE_NAME_TO_CODE)),
+        "",
+        "   ",
+        "\tCA",
+        "CA\n",
+        "ZZ",
+        "ON",
+        "AA",
+        "FM",
+        "New  York",
+        "Californiá",
+        None,
+    ]
+    conn = await asyncpg.connect(_test_dsn())
+    try:
+        sql_snap = await _run_state_and_fallback_case(conn, monkeypatch, "sql", agg_cls, state_samples)
+        direct_snap = await _run_state_and_fallback_case(conn, monkeypatch, "direct_single", agg_cls, state_samples)
+        assert direct_snap == sql_snap
+        assert len(direct_snap[STATE_TABLE]) == len(US_JURISDICTION_STATE_CODES)
+        dim_int_codes = {entry[4] for entry in direct_snap[DIM_TABLE] if entry[4] is not None}
+        assert {555, 777, 888, 999}.issubset(dim_int_codes)
+    finally:
         await conn.close()

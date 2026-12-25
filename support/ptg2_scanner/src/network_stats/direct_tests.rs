@@ -3,8 +3,64 @@
 use super::dict::{
     parse_five_digit_opt, parse_office_zip5, parse_po_npi_ascii, pg_btrim_spaces, NO_FIVE_DIGIT,
 };
+use super::state_code::{canonical_us_state_code, parse_primary_taxonomy_switch};
 use super::tests::{build_copy_stream, encode_int4_array, parse_copy_tuples};
 use super::*;
+use crate::fhir_typed_mapping::read_be_i32;
+
+#[test]
+fn canonicalizes_us_state_codes_and_primary_switches_matching_postgres() {
+    assert_eq!(canonical_us_state_code(b"ca"), Some(&b"CA"[..]));
+    assert_eq!(canonical_us_state_code(b"  Ny  "), Some(&b"NY"[..]));
+    assert_eq!(canonical_us_state_code(b"California"), Some(&b"CA"[..]));
+    assert_eq!(
+        canonical_us_state_code(b"  district of columbia "),
+        Some(&b"DC"[..])
+    );
+    assert_eq!(
+        canonical_us_state_code(b"Commonwealth of the Northern Mariana Islands"),
+        Some(&b"MP"[..])
+    );
+    assert_eq!(
+        canonical_us_state_code(b"U.S. Virgin Islands"),
+        Some(&b"VI"[..])
+    );
+    assert_eq!(
+        canonical_us_state_code(b"US Virgin Islands"),
+        Some(&b"VI"[..])
+    );
+    assert_eq!(canonical_us_state_code(b"Virgin Islands"), Some(&b"VI"[..]));
+    for invalid in [
+        &b""[..],
+        b"   ",
+        b"\tCA",
+        b"CA\n",
+        b"ZZ",
+        b"ON",
+        b"AA",
+        b"FM",
+        b"New  York",
+        "Californiá".as_bytes(),
+    ] {
+        assert_eq!(canonical_us_state_code(invalid), None);
+    }
+
+    assert!(parse_primary_taxonomy_switch(b"Y"));
+    assert!(parse_primary_taxonomy_switch(b"  y  "));
+    for falsy in [
+        &b""[..],
+        b" ",
+        b"N",
+        b"n",
+        b"YES",
+        b"\ty",
+        b"y\n",
+        b"yy",
+        "ÿ".as_bytes(),
+    ] {
+        assert!(!parse_primary_taxonomy_switch(falsy));
+    }
+}
 
 #[test]
 fn parses_po_npi_zip5_and_btrim_matching_postgres() {
@@ -317,4 +373,199 @@ fn direct_mode_enforces_idempotency_atomicity_and_ordering_guards() {
     // Consuming network 10 now succeeds cleanly.
     agg.load_po_batch_inner(10, 10).unwrap();
     assert_eq!(agg.remaining_po_entries_inner(), 0);
+}
+
+#[test]
+fn direct_v2_single_pass_collects_fallbacks_and_matches_v1_byte_for_byte() {
+    let art_id = "11111111-1111-4111-8111-111111111111";
+    let addr_a = [0xAAu8; 16];
+    let addr_b = [0xBBu8; 16];
+    let tax_known_only = build_copy_stream(vec![vec![
+        Some(100i32.to_be_bytes().to_vec()),
+        Some(b"207Q00000X".to_vec()),
+        Some(encode_int4_array(&[Some(1), Some(20001)])),
+    ]]);
+    let tax_with_fallbacks = build_copy_stream(vec![
+        vec![
+            Some(100i32.to_be_bytes().to_vec()),
+            Some(b"207Q00000X".to_vec()),
+            Some(encode_int4_array(&[Some(1), Some(20001)])),
+        ],
+        vec![
+            Some(777i32.to_be_bytes().to_vec()),
+            Some(b"777".to_vec()),
+            Some(encode_int4_array(&[Some(2)])),
+        ],
+        vec![
+            Some(888i32.to_be_bytes().to_vec()),
+            Some(b"888".to_vec()),
+            Some(encode_int4_array(&[Some(3)])),
+        ],
+    ]);
+    let office_v1 = build_copy_stream(vec![
+        vec![
+            Some(b"loc_ca".to_vec()),
+            Some(1001i64.to_be_bytes().to_vec()),
+            Some(addr_a.to_vec()),
+            Some(b"CA".to_vec()),
+            Some(b" 90001 ".to_vec()),
+            None,
+            Some(b"06037".to_vec()),
+            Some(encode_int4_array(&[
+                Some(100),
+                Some(777),
+                Some(777),
+                Some(0),
+            ])),
+        ],
+        vec![
+            Some(b"loc_vi".to_vec()),
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(addr_b.to_vec()),
+            Some(b"VI".to_vec()),
+            None,
+            Some(b"00802-1234".to_vec()),
+            None,
+            Some(encode_int4_array(&[Some(888)])),
+        ],
+    ]);
+    let office_v2 = build_copy_stream(vec![
+        vec![
+            Some(vec![1u8]),
+            Some(b"loc_ca".to_vec()),
+            Some(1001i64.to_be_bytes().to_vec()),
+            Some(addr_a.to_vec()),
+            Some(b"  california ".to_vec()),
+            Some(b" 90001 ".to_vec()),
+            None,
+            Some(b"06037".to_vec()),
+            Some(encode_int4_array(&[
+                Some(100),
+                Some(777),
+                Some(777),
+                Some(0),
+            ])),
+        ],
+        vec![
+            Some(vec![0u8]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(encode_int4_array(&[Some(888), Some(999)])),
+        ],
+        vec![
+            Some(vec![1u8]),
+            Some(b"loc_vi".to_vec()),
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(addr_b.to_vec()),
+            Some(b"U.S. Virgin Islands".to_vec()),
+            None,
+            Some(b"00802-1234".to_vec()),
+            None,
+            Some(encode_int4_array(&[Some(888)])),
+        ],
+    ]);
+    let dict_stream = build_copy_stream(vec![
+        vec![Some(1i32.to_be_bytes().to_vec()), Some(b"loc_ca".to_vec())],
+        vec![Some(2i32.to_be_bytes().to_vec()), Some(b"loc_vi".to_vec())],
+    ]);
+    let npi_entity = build_copy_stream(vec![
+        vec![
+            Some(1001i64.to_be_bytes().to_vec()),
+            Some(1i16.to_be_bytes().to_vec()),
+        ],
+        vec![
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(2i16.to_be_bytes().to_vec()),
+        ],
+    ]);
+    let npi_tax_bool = build_copy_stream(vec![
+        vec![
+            Some(1001i64.to_be_bytes().to_vec()),
+            Some(b"207Q00000X".to_vec()),
+            Some(vec![1u8]),
+        ],
+        vec![
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(b"888".to_vec()),
+            Some(vec![1u8]),
+        ],
+        vec![
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(b"777".to_vec()),
+            Some(vec![0u8]),
+        ],
+    ]);
+    let npi_tax_raw = build_copy_stream(vec![
+        vec![
+            Some(1001i64.to_be_bytes().to_vec()),
+            Some(b"207Q00000X".to_vec()),
+            Some(b" y ".to_vec()),
+        ],
+        vec![
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(b"888".to_vec()),
+            Some(b"Y".to_vec()),
+        ],
+        vec![
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(b"777".to_vec()),
+            Some(b"N".to_vec()),
+        ],
+        vec![
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(b"999".to_vec()),
+            None,
+        ],
+    ]);
+    let slice_v2 = build_copy_stream(vec![vec![
+        Some(10i32.to_be_bytes().to_vec()),
+        Some(encode_int4_array(&[Some(1), Some(2)])),
+    ]]);
+
+    let mut v1 = NetworkStatsAggregator::new_inner(&[art_id.to_owned()]).unwrap();
+    v1.feed_tax_full_inner(&tax_with_fallbacks).unwrap();
+    v1.feed_office_raw_inner(&office_v1).unwrap();
+    v1.feed_office_dict_inner(&dict_stream).unwrap();
+    v1.feed_npi_entity_inner(&npi_entity).unwrap();
+    v1.feed_npi_tax_inner(&npi_tax_bool).unwrap();
+    v1.finalize_npi_refs_inner().unwrap();
+    v1.feed_slice_v2_inner(&slice_v2).unwrap();
+    let expected = v1.finish_inner().unwrap();
+
+    let mut v2 = NetworkStatsAggregator::new_inner(&[art_id.to_owned()]).unwrap();
+    v2.feed_tax_full_inner(&tax_known_only).unwrap();
+    for chunk in office_v2.chunks(5) {
+        v2.feed_office_raw_v2_inner(chunk).unwrap();
+    }
+    assert_eq!(
+        v2.missing_geo_tax_codes_inner().unwrap(),
+        vec![777, 888, 999]
+    );
+    // Must reject npi_tax / finalize before missing fallbacks are applied.
+    assert!(v2.feed_npi_tax_raw_inner(&npi_tax_raw).is_err());
+    assert!(v2.finalize_npi_refs_inner().is_err());
+    // Incomplete fallback list must fail atomically without mutating state.
+    assert!(v2.apply_fallback_tax_specs_inner(&[(777, 2)]).is_err());
+    v2.apply_fallback_tax_specs_inner(&[(777, 2), (888, 3), (999, 4)])
+        .unwrap();
+    assert!(v2.missing_geo_tax_codes_inner().is_err());
+    assert!(v2.apply_fallback_tax_specs_inner(&[]).is_err());
+    v2.feed_office_dict_inner(&dict_stream).unwrap();
+    v2.feed_npi_entity_inner(&npi_entity).unwrap();
+    for chunk in npi_tax_raw.chunks(4) {
+        v2.feed_npi_tax_raw_inner(chunk).unwrap();
+    }
+    v2.finalize_npi_refs_inner().unwrap();
+    v2.feed_slice_v2_inner(&slice_v2).unwrap();
+    let actual = v2.finish_inner().unwrap();
+
+    assert_eq!(actual.summary_copy, expected.summary_copy);
+    assert_eq!(actual.state_copy, expected.state_copy);
+    assert_eq!(actual.specialty_copy, expected.specialty_copy);
+    assert_eq!(actual.state_specialty_copy, expected.state_specialty_copy);
 }

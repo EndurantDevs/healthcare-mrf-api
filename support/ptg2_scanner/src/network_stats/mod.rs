@@ -6,14 +6,16 @@ mod dict;
 mod direct;
 #[cfg(test)]
 mod direct_tests;
+mod direct_v2;
 mod encode;
 #[cfg(feature = "python")]
 mod py;
+mod state_code;
 #[cfg(test)]
 mod tests;
 
 use crate::fhir_typed_mapping::{
-    next_field_slice, parse_uuid_str, read_be_i16, read_be_i32, read_be_i64, require_i16_field,
+    next_field_slice, parse_uuid_str, read_be_i16, read_be_i64, require_i16_field,
     require_i32_field, require_i64_field, require_non_null_field, require_uuid_field,
     CopyStreamState, FastHashMap,
 };
@@ -23,6 +25,7 @@ use dict::{
     SliceNetMap, SpecIdMap, SpecSetInterner, StateDict, TaxMap, EMPTY_SPEC_SET, NO_ADDR,
     NO_FIVE_DIGIT, NO_NPI, NO_STATE,
 };
+pub(crate) use direct::decode_pg_int4_array;
 use direct::decode_v2_office_ids_into_net;
 pub use encode::StatsCopyOutputs;
 
@@ -36,60 +39,6 @@ pub(crate) fn ensure_net_slot(buckets: &mut Vec<Vec<u32>>, net_idx: u32) -> &mut
         buckets.resize_with(slot + 1, Vec::new);
     }
     &mut buckets[slot]
-}
-
-pub(crate) fn decode_pg_int4_array(slice: &[u8], out: &mut Vec<i32>) -> Result<(), &'static str> {
-    out.clear();
-    if slice.len() < 12 {
-        return Err("truncated PostgreSQL int4[] header in binary COPY stream");
-    }
-    let ndim = read_be_i32(slice, 0);
-    let _has_null = read_be_i32(slice, 4);
-    let elem_oid = read_be_i32(slice, 8);
-    if elem_oid != PG_INT4_OID {
-        return Err("unexpected PostgreSQL array element OID (expected int4)");
-    }
-    if ndim == 0 {
-        if slice.len() != 12 {
-            return Err("trailing bytes in empty PostgreSQL int4[] value");
-        }
-        return Ok(());
-    }
-    if ndim != 1 {
-        return Err("unsupported multidimensional PostgreSQL int4[] value");
-    }
-    if slice.len() < 20 {
-        return Err("truncated PostgreSQL 1D int4[] dimension header");
-    }
-    let dim_len = read_be_i32(slice, 12);
-    if dim_len < 0 {
-        return Err("invalid negative PostgreSQL int4[] length");
-    }
-    let count = dim_len as usize;
-    if count > (slice.len() - 20) / 4 {
-        return Err("truncated PostgreSQL int4[] element payload");
-    }
-    let mut pos = 20usize;
-    out.reserve(count);
-    for _ in 0..count {
-        if slice.len() - pos < 4 {
-            return Err("truncated PostgreSQL int4[] element length");
-        }
-        let elem_len = read_be_i32(slice, pos);
-        pos += 4;
-        if elem_len == -1 {
-            continue;
-        }
-        if elem_len != 4 || slice.len() - pos < 4 {
-            return Err("invalid PostgreSQL int4[] element payload");
-        }
-        out.push(read_be_i32(slice, pos));
-        pos += 4;
-    }
-    if pos != slice.len() {
-        return Err("trailing bytes in PostgreSQL int4[] payload");
-    }
-    Ok(())
 }
 
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "ptg2_address_canon"))]
@@ -114,8 +63,10 @@ pub struct NetworkStatsAggregator {
     pub(crate) npi_stream: CopyStreamState,
     pub(crate) npi_entity_stream: CopyStreamState,
     pub(crate) npi_tax_stream: CopyStreamState,
+    pub(crate) npi_tax_raw_stream: CopyStreamState,
     pub(crate) office_stream: CopyStreamState,
     pub(crate) office_raw_stream: CopyStreamState,
+    pub(crate) office_raw_v2_stream: CopyStreamState,
     dict_stream: CopyStreamState,
     slice_ref_stream: CopyStreamState,
     slice_v2_stream: CopyStreamState,
@@ -128,6 +79,9 @@ pub struct NetworkStatsAggregator {
     pub(crate) uses_direct_mode: bool,
     pub(crate) npi_refs_finalized: bool,
     pub(crate) npi_tax_entries: Vec<u64>,
+    pub(crate) unknown_geo_tax_codes: FastHashMap<i32, ()>,
+    pub(crate) pending_fallback_office_codes: Vec<(u32, i32)>,
+    pub(crate) fallback_tax_applied: bool,
     pub(crate) po_by_net: FastHashMap<i32, Vec<u32>>,
     pub(crate) po_nets_sorted: Vec<(i32, Vec<u32>)>,
     pub(crate) po_finalized: bool,
@@ -169,8 +123,10 @@ impl NetworkStatsAggregator {
             npi_stream: CopyStreamState::default(),
             npi_entity_stream: CopyStreamState::default(),
             npi_tax_stream: CopyStreamState::default(),
+            npi_tax_raw_stream: CopyStreamState::default(),
             office_stream: CopyStreamState::default(),
             office_raw_stream: CopyStreamState::default(),
+            office_raw_v2_stream: CopyStreamState::default(),
             dict_stream: CopyStreamState::default(),
             slice_ref_stream: CopyStreamState::default(),
             slice_v2_stream: CopyStreamState::default(),
@@ -183,6 +139,9 @@ impl NetworkStatsAggregator {
             uses_direct_mode: false,
             npi_refs_finalized: false,
             npi_tax_entries: Vec::new(),
+            unknown_geo_tax_codes: FastHashMap::default(),
+            pending_fallback_office_codes: Vec::new(),
+            fallback_tax_applied: false,
             po_by_net: FastHashMap::default(),
             po_nets_sorted: Vec::new(),
             po_finalized: false,
@@ -308,6 +267,9 @@ impl NetworkStatsAggregator {
 
     pub fn feed_office_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
         self.require_not_finished()?;
+        if self.office_raw_stream.is_started() || self.office_raw_v2_stream.is_started() {
+            return Err("cannot mix legacy and direct office COPY streams");
+        }
         let tax_map = &self.tax_map;
         let spec_sets = &mut self.spec_sets;
         let npis = &mut self.npis;
@@ -603,6 +565,7 @@ impl NetworkStatsAggregator {
         }
         if self.office_stream.require_complete().is_err()
             && self.office_raw_stream.require_complete().is_err()
+            && self.office_raw_v2_stream.require_complete().is_err()
         {
             return Err("office COPY stream must complete before feed_office_dict_copy_bytes");
         }
@@ -707,7 +670,12 @@ impl NetworkStatsAggregator {
             if !self.npi_refs_finalized {
                 return Err("finalize_npi_refs must complete before aggregation");
             }
-            self.office_raw_stream.require_complete()?;
+            self.require_direct_office_complete()?;
+            if !self.unknown_geo_tax_codes.is_empty() {
+                return Err(
+                    "missing geo fallback taxonomy codes must be applied before aggregation",
+                );
+            }
             if (self.po_text_stream.is_started() || self.po_text_stream.is_failed())
                 && !self.po_finalized
             {
@@ -779,6 +747,8 @@ impl NetworkStatsAggregator {
         self.slice_map.clear();
         self.artifact_by_uuid = FastHashMap::default();
         self.npi_tax_entries = Vec::new();
+        self.unknown_geo_tax_codes = FastHashMap::default();
+        self.pending_fallback_office_codes = Vec::new();
         self.po_by_net = FastHashMap::default();
         self.int_scratch = Vec::new();
         self.dense_scratch = Vec::new();

@@ -72,7 +72,8 @@ from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _BATCH_EDGE_BUDGET = 2_500_000
-_NATIVE_BATCH_EDGE_BUDGET = 25_000_000
+_LEGACY_NATIVE_BATCH_EDGE_BUDGET = 25_000_000
+_NATIVE_BATCH_EDGE_BUDGET = 125_000_000
 _SCOPE_FIELDS = ("dataset_id", "schema_id", "producer_id", "candidate_id", "schema_name")
 _OVERLAP_STATS_BUILD_SETTINGS: tuple[tuple[str, str], ...] = (
     ("work_mem", "256MB"),
@@ -84,6 +85,14 @@ _OVERLAP_STATS_BUILD_SETTINGS: tuple[tuple[str, str], ...] = (
 
 def _qualified(schema_name: str, table_name: str) -> str:
     return compact_identifier(schema_name) + "." + compact_identifier(table_name)
+
+
+def _effective_native_edge_budget(aggregator_cls) -> int:
+    from process.network_stats_native import has_single_pass_native_methods
+
+    if has_single_pass_native_methods(aggregator_cls):
+        return _NATIVE_BATCH_EDGE_BUDGET
+    return min(_NATIVE_BATCH_EDGE_BUDGET, _LEGACY_NATIVE_BATCH_EDGE_BUDGET)
 
 
 def _network_batches(
@@ -467,7 +476,7 @@ async def _aggregate_native_stats(
 ) -> None:
     """Stream reference and edge tables through the Rust parallel stats aggregator in bounded batches."""
     network_edge_pairs = await _load_network_edge_counts(connection, schema_name, has_provider_only=has_provider_only)
-    batches = _network_batches(network_edge_pairs, edge_budget=_NATIVE_BATCH_EDGE_BUDGET)
+    batches = _network_batches(network_edge_pairs, edge_budget=_effective_native_edge_budget(aggregator_cls))
     if not batches:
         return
     if check_abort is not None:
@@ -894,7 +903,7 @@ async def _populate_stats_tables(
                 schema_name,
                 layout,
                 native_aggregator_cls,
-                edge_budget=_NATIVE_BATCH_EDGE_BUDGET,
+                edge_budget=_effective_native_edge_budget(native_aggregator_cls),
                 hooks=direct_hooks,
             )
         else:
