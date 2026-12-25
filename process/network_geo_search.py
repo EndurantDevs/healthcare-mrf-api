@@ -706,7 +706,7 @@ async def _build_projection(
     staged = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_staged")
     staged_shape, table_shape = _geo_projection_shape_clauses(layout)
     await _drop_geo_projection_tables(connection, copy_target.schema_name, staged=staged, table=table)
-    await connection.execute(f"CREATE UNLOGGED TABLE {staged} {staged_shape}")
+    await connection.execute(f"CREATE UNLOGGED TABLE {staged} WITH (autovacuum_enabled = false) {staged_shape}")
     await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {table_shape}")
     await connection.execute(
         f"ALTER TABLE {table} "
