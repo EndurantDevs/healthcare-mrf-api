@@ -135,12 +135,16 @@ async def _drop_unfinished_outputs(connection, copy_target):
     await connection.execute("DROP INDEX IF EXISTS " + ",".join(custom_indexes))
 
 
-async def _validated_slices(connection, copy_target, address_source, candidate, control_schema, offices):
+async def _validated_slices(
+    connection, copy_target, address_source, candidate, control_schema, offices, *, rollback_guards=None
+):
     """Validate, commit the validated state, then build slices from the session's prepared work.
 
     Slices read no addresses, so a phased owner releases the address locks before them.
     A resumed build replays the validated report and rebuilds the work inside the slice step.
     """
+    from process.network_factored_slice_parallel import precreate_parallel_v2_slice_tables
+
     offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
     report, prepared_work = await validate_network_candidate_work(
         connection, copy_target, address_source, control_schema=control_schema, office_sources=offices
@@ -151,6 +155,9 @@ async def _validated_slices(connection, copy_target, address_source, candidate, 
         offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
     await _drop_unfinished_outputs(connection, copy_target)
     await network_publication_step("Building serving slices")
+    rollback_guard = await precreate_parallel_v2_slice_tables(connection, copy_target, candidate, prepared_work)
+    if rollback_guard is not None and rollback_guards is not None:
+        rollback_guards.append(rollback_guard)
     slices = await _prepare_slices(
         connection,
         copy_target,
@@ -310,8 +317,9 @@ async def prepare_compact_network_readiness(
     # The origin and custom offices are durable; a resumed build verifies them instead of redoing them.
     await commit_phase(connection)
     candidate = await _locked_candidate(connection, copy_target, _identifier(control_schema))
+    rollback_guards = []
     report, slices = await _validated_slices(
-        connection, copy_target, address_source, candidate, control_schema, offices
+        connection, copy_target, address_source, candidate, control_schema, offices, rollback_guards=rollback_guards
     )
     offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
     search_outputs = await _prepare_address_search(
@@ -341,6 +349,8 @@ async def prepare_compact_network_readiness(
             sort_keys=True,
         ),
     )
+    for guard in rollback_guards:
+        guard.disarm()
     return serving_readiness_by_field
 
 

@@ -51,6 +51,7 @@ pub mod network_membership_codec;
 pub mod network_slice_hasher;
 pub mod network_slice_hasher_factored;
 pub mod network_slice_hasher_factored_shards;
+pub mod network_slice_hasher_python;
 pub mod network_source_binding_values;
 pub mod network_stats;
 pub mod network_validation_sample;

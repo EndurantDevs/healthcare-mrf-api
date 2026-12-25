@@ -1336,3 +1336,90 @@ async def test_actual_native_aca_batch_runs_once_during_loading(monkeypatch):
     canonicalize.assert_not_called()
     connection.execute.assert_not_awaited()
     assert connection.fetchrow.await_count == 1
+
+
+def _encode_pg_binary_stream(encoded_rows: list[bytes]) -> bytes:
+    header = b"PGCOPY\n\xff\r\n\x00" + struct.pack(">II", 0, 0)
+    return header + b"".join(encoded_rows) + struct.pack(">h", -1)
+
+
+def _encode_set_dict_row(set_id: int, network_ids: list[int]) -> bytes:
+    array_payload = struct.pack(">iiiii", 1, 0, 23, len(network_ids), 1) + b"".join(
+        struct.pack(">ii", 4, net_id) for net_id in network_ids
+    )
+    return struct.pack(">hii", 2, 4, set_id) + struct.pack(">i", len(array_payload)) + array_payload
+
+
+def _encode_checked_office_row(location_key: str, set_id: int, membership_rows: int) -> bytes:
+    key_bytes = location_key.encode("utf-8")
+    return (
+        struct.pack(">hi", 3, len(key_bytes))
+        + key_bytes
+        + struct.pack(">ii", 4, set_id)
+        + struct.pack(">iq", 8, membership_rows)
+    )
+
+
+def _assert_raw_v2_bucket_parity(serial, raw_results, domain: bytes, artifact_bytes: bytes, expected_offices: int):
+    header = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    trailer = b"\xff\xff"
+    total_dict_rows = 0
+    for bucket_idx in range(64):
+        ser_dict, ser_ref, ser_slices, ser_edges = serial.compile_v2_bucket(bucket_idx, domain, artifact_bytes, 1024)
+        par_dict, par_ref, dict_rows, par_slices, par_edges = raw_results[bucket_idx]
+        total_dict_rows += dict_rows
+        assert (par_slices, par_edges) == (ser_slices, ser_edges)
+        if par_dict:
+            assert _copy_fields(header + b"".join(par_dict) + trailer, 3) == [
+                entry for chunk in ser_dict for entry in _copy_fields(chunk, 3)
+            ]
+        else:
+            assert not ser_dict and dict_rows == 0
+        if par_ref:
+            assert _copy_fields(header + b"".join(par_ref) + trailer, 7) == [
+                entry for chunk in ser_ref for entry in _copy_fields(chunk, 7)
+            ]
+        else:
+            assert not ser_ref and par_slices == 0
+    assert total_dict_rows == expected_offices
+
+
+def test_pyo3_slice_hasher_sharded_and_raw_v2():
+    """PyO3 NetworkSliceRefHasher sharded checked ingestion and concurrent raw v2 compilation match serial."""
+    hasher_cls = getattr(ptg2_address_canon, "NetworkSliceRefHasher", None)
+    if hasher_cls is None or not hasattr(hasher_cls, "compile_v2_bucket_raw"):
+        pytest.skip("installed ptg2_address_canon lacks concurrent raw v2 bucket methods")
+    set_wire = _encode_pg_binary_stream([_encode_set_dict_row(1, [10, 20]), _encode_set_dict_row(2, [20, 30])])
+    office_pairs = [(f"office-{idx:03d}", 1 + (idx % 2), 2) for idx in range(40)]
+    encoded_rows = [_encode_checked_office_row(loc_key, sid, cnt) for loc_key, sid, cnt in office_pairs]
+    shard_wires = [_encode_pg_binary_stream(encoded_rows[:20]), _encode_pg_binary_stream(encoded_rows[20:])]
+
+    serial = hasher_cls()
+    serial.feed_network_set_dict_copy_bytes(set_wire)
+    serial.feed_factored_office_checked_copy_bytes(_encode_pg_binary_stream(encoded_rows))
+    serial_totals = serial.factored_binding_check_totals()
+    serial_prep = serial.prepare_v2_factored()
+
+    parallel = hasher_cls()
+    parallel.feed_network_set_dict_copy_bytes(set_wire)
+    parallel.init_factored_office_shards(2)
+    for shard_idx, wire in enumerate(shard_wires):
+        parallel.feed_factored_office_checked_shard_copy_bytes(shard_idx, wire)
+    parallel.finish_factored_office_shards()
+    assert parallel.factored_binding_check_totals() == serial_totals
+    assert parallel.prepare_v2_factored() == serial_prep
+    edge_counts = parallel.v2_bucket_edge_counts()
+    assert len(edge_counts) == 64 and sum(edge_counts) == serial_prep[0]
+
+    domain, artifact_bytes = b"network-office-slice-v1\0", UUID(int=42).bytes
+
+    def _compile_raw(bucket_idx: int):
+        return bucket_idx, parallel.compile_v2_bucket_raw(bucket_idx, domain, artifact_bytes, 1024)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        raw_by_bucket = dict(executor.map(_compile_raw, range(64)))
+    with pytest.raises(ValueError, match="already compiled"):
+        parallel.compile_v2_bucket_raw(0, domain, artifact_bytes, 1024)
+    _assert_raw_v2_bucket_parity(serial, raw_by_bucket, domain, artifact_bytes, serial_prep[1])
+    serial.release_v2_factored()
+    parallel.release_v2_factored()

@@ -48,6 +48,7 @@ class PreparedFactoredSlices:
     accumulator: object
     accounting: dict
     membership_rows: int | None = None
+    is_precreated_parallel_v2: bool = False
 
 
 def is_factored_source_stage(stage) -> bool:
@@ -829,7 +830,7 @@ async def _prepare_v2_slices_factored_sql(connection, copy_target) -> tuple[int,
     return total_slices, int(total_edges)
 
 
-async def _copy_v2_bucket_chunks(connection, schema_name: str, dict_chunks, ref_chunks) -> int:
+async def _copy_v2_bucket_chunks(connection, schema_name: str, dict_chunks, ref_chunks) -> tuple[int, int]:
     """Copy one compiled v2 bucket's dictionary and slice-ref binary chunks into candidate tables."""
     dict_columns = ("office_id", "location_key", "network_ids")
     ref_columns = (
@@ -841,12 +842,13 @@ async def _copy_v2_bucket_chunks(connection, schema_name: str, dict_chunks, ref_
         "content_sha256",
         "office_ids",
     )
+    copied_offices = 0
     for chunk in dict_chunks:
-        await _copy_binary_blob(connection, schema_name, "network_office_dict", dict_columns, chunk)
+        copied_offices += await _copy_binary_blob(connection, schema_name, "network_office_dict", dict_columns, chunk)
     copied_slices = 0
     for chunk in ref_chunks:
         copied_slices += await _copy_binary_blob(connection, schema_name, "network_slice_ref", ref_columns, chunk)
-    return copied_slices
+    return copied_offices, copied_slices
 
 
 async def _prepare_v2_hasher(connection, schema: str, prepared_slices: PreparedFactoredSlices | None):
@@ -866,12 +868,15 @@ async def _prepare_v2_hasher(connection, schema: str, prepared_slices: PreparedF
     return hasher
 
 
-async def _compile_and_copy_v2_buckets(connection, schema_name: str, hasher, candidate_bytes: bytes):
+async def _compile_and_copy_v2_buckets(
+    connection, schema_name: str, hasher, candidate_bytes: bytes, *, expected_offices: int | None = None
+):
     """Overlap bucket compilation with binary COPY and return (slices, edges, compile_wait_s, copy_s)."""
     from contextlib import suppress
 
     total_slices = 0
     total_edges = 0
+    copied_offices = 0
     copied_slices = 0
     compile_wait_s = 0.0
     copy_s = 0.0
@@ -899,7 +904,11 @@ async def _compile_and_copy_v2_buckets(connection, schema_name: str, hasher, can
             if bucket_idx + 1 < _V2_BUCKET_COUNT:
                 pending_compile = _start_compile(bucket_idx + 1)
             copy_started = time.monotonic()
-            copied_slices += await _copy_v2_bucket_chunks(connection, schema_name, dict_chunks, ref_chunks)
+            bucket_copied_offices, bucket_copied_slices = await _copy_v2_bucket_chunks(
+                connection, schema_name, dict_chunks, ref_chunks
+            )
+            copied_offices += bucket_copied_offices
+            copied_slices += bucket_copied_slices
             copy_s += time.monotonic() - copy_started
             total_slices += int(bucket_slices)
             total_edges += int(bucket_edges)
@@ -908,7 +917,7 @@ async def _compile_and_copy_v2_buckets(connection, schema_name: str, hasher, can
             with suppress(BaseException):
                 await drain_operation(_await_compile(pending_compile), preserve_cancellation=True)
         hasher.release_v2_factored()
-    if copied_slices != total_slices:
+    if copied_slices != total_slices or (expected_offices is not None and copied_offices != expected_offices):
         from process.network_membership_slices import NetworkMembershipSliceError
 
         raise NetworkMembershipSliceError("Slice v2 COPY accounting differs")
@@ -932,8 +941,15 @@ async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: P
         return sql_slices, sql_edges
 
     candidate_bytes = UUID(copy_target.candidate_id).bytes
+    expected_offices = (
+        int(prepared_slices.accounting["matched_locations"])
+        if prepared_slices is not None
+        and isinstance(prepared_slices.accounting, dict)
+        and "matched_locations" in prepared_slices.accounting
+        else None
+    )
     total_slices, total_edges, compile_wait_s, copy_s = await _compile_and_copy_v2_buckets(
-        connection, copy_target.schema_name, hasher, candidate_bytes
+        connection, copy_target.schema_name, hasher, candidate_bytes, expected_offices=expected_offices
     )
     timing_by_field = {"buckets": _V2_BUCKET_COUNT, "edges": total_edges, "slices": total_slices}
     log_substep_elapsed("slice_v2_compile_wait", compile_wait_s, metrics=timing_by_field)

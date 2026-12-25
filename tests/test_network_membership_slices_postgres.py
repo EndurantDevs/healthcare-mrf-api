@@ -592,3 +592,500 @@ async def test_copy_failure_can_resume_same_candidate(slice_db, monkeypatch):
             assert await db.connection.fetchval("SELECT to_regclass($1)", target.schema_name + "." + name) is None
         receipt = await _prepare(db, target)
     assert receipt.copied_edge_rows == 2
+
+
+def _parallel_v2_pool_factory(dsn: str, *, max_cap: int = 6):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _factory(*, max_workers: int):
+        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=min(max_workers, max_cap))
+        try:
+            yield pool
+        finally:
+            await pool.close()
+
+    return _factory
+
+
+def _require_parallel_v2_wheel() -> None:
+    from process import network_factored_membership as factored_membership
+    from process import network_factored_slice_parallel as slice_parallel
+
+    hasher_cls = factored_membership._native_slice_hasher_cls()
+    if hasher_cls is None or not slice_parallel.can_compile_v2_slices_parallel(hasher_cls()):
+        pytest.skip("Installed ptg2_address_canon wheel lacks concurrent raw v2 bucket compiler")
+
+
+async def _seed_multi_bucket_v2_candidate(conn: asyncpg.Connection, control: str, *, office_count: int = 160):
+    from tests.test_network_factored_stage6_postgres import (
+        _create_factored_test_env,
+        _loc_key,
+        _seed_factored_candidate,
+    )
+
+    network_ids = tuple(range(10, 10 + 18))
+    address_source = await _create_factored_test_env(conn, control, network_ids)
+    office_entries = []
+    address_records = []
+    seen_locations = set()
+    for idx in range(office_count):
+        base_idx = idx % (office_count - 15)
+        lkey = _loc_key(f"v2-par-office-{base_idx}")
+        prov_id = f"{1000000000 + base_idx}"
+        loc_id = uuid4()
+        assigned_networks = list(network_ids[idx % 5 : idx % 5 + 3 + (idx % 6)])
+        if idx % 7 == 0:
+            assigned_networks = [network_ids[0], network_ids[-1]]
+        mult = 2 if idx % 11 == 0 else 1
+        office_entries.append(("npi", prov_id, loc_id, assigned_networks, len(assigned_networks) * mult, lkey))
+        if idx % 13 == 0:
+            extra_networks = [network_ids[1], network_ids[4], network_ids[9]]
+            office_entries.append(("npi", prov_id, loc_id, extra_networks, len(extra_networks), lkey))
+        if lkey not in seen_locations:
+            seen_locations.add(lkey)
+            address_records.append((lkey, "npi", prov_id, "synthetic address"))
+    await conn.copy_records_to_table(
+        "retained_addresses",
+        schema_name=control,
+        columns=("location_key", "entity_type", "entity_id", "postal_address"),
+        records=address_records,
+    )
+    copy_target, sealed, _ret = await _seed_factored_candidate(conn, control, address_source, office_entries)
+    return address_source, copy_target, dict(sealed)
+
+
+async def _fetch_v2_slice_snapshot(conn: asyncpg.Connection, schema_name: str):
+    dict_rows = await conn.fetch(
+        f'SELECT office_id, location_key, network_ids FROM "{schema_name}".network_office_dict ORDER BY office_id'
+    )
+    ref_rows = await conn.fetch(
+        f"SELECT network_id, office_bucket, artifact_candidate_id, slice_id, row_count, content_sha256, office_ids "
+        f'FROM "{schema_name}".network_slice_ref ORDER BY network_id, office_bucket'
+    )
+    return (
+        [(int(entry["office_id"]), str(entry["location_key"]), list(entry["network_ids"])) for entry in dict_rows],
+        [
+            (
+                int(entry["network_id"]),
+                int(entry["office_bucket"]),
+                str(entry["artifact_candidate_id"]),
+                str(entry["slice_id"]),
+                int(entry["row_count"]),
+                str(entry["content_sha256"]),
+                list(entry["office_ids"]),
+            )
+            for entry in ref_rows
+        ],
+    )
+
+
+def _receipt_parity_tuple(receipt):
+    return (
+        receipt.slice_contract_version,
+        receipt.membership_rows,
+        receipt.distinct_memberships,
+        receipt.matched_locations,
+        receipt.total_slices,
+        receipt.reused_slices,
+        receipt.changed_slices,
+        receipt.removed_slices,
+        receipt.copied_edge_rows,
+    )
+
+
+async def _assert_parallel_v2_matches_serial(conn: asyncpg.Connection, parallel_bundle, serial_bundle) -> None:
+    from process.network_compact_layout import (
+        CompactAddressRelation,
+        CompactEdgeArtifact,
+        CompactNetworkLayout,
+        bind_compact_slice_contract,
+    )
+    from process.network_compact_readiness import compact_index_digest
+    from process.network_compact_slice_validation import verify_compact_slice_contents
+
+    control_par, target_par, candidate_par, receipt_par = parallel_bundle
+    _control_ser, target_ser, candidate_ser, receipt_ser = serial_bundle
+    par_dict, par_refs = await _fetch_v2_slice_snapshot(conn, target_par.schema_name)
+    ser_dict, ser_refs = await _fetch_v2_slice_snapshot(conn, target_ser.schema_name)
+    assert par_dict == ser_dict
+    assert [(ref[0], ref[1], ref[4], ref[5], ref[6]) for ref in par_refs] == [
+        (ref[0], ref[1], ref[4], ref[5], ref[6]) for ref in ser_refs
+    ]
+    assert _receipt_parity_tuple(receipt_par) == _receipt_parity_tuple(receipt_ser)
+    async with conn.transaction():
+        layout_par = bind_compact_slice_contract(
+            CompactNetworkLayout(
+                CompactAddressRelation(target_par.schema_name, "network_slice_ref"),
+                CompactAddressRelation(control_par, "retained_addresses"),
+                (CompactEdgeArtifact(target_par.candidate_id, target_par.schema_name),),
+            ),
+            2,
+            has_dict_network_ids=True,
+        )
+        await verify_compact_slice_contents(conn, target_par, layout_par)
+        par_digest = await compact_index_digest(conn, target_par.schema_name, candidate=candidate_par, slice_version=2)
+        ser_digest = await compact_index_digest(conn, target_ser.schema_name, candidate=candidate_ser, slice_version=2)
+        assert len(par_digest) == 64 and len(ser_digest) == 64
+        idx_sql = (
+            "SELECT tablename, indexname, replace(indexdef, $1, '<schema>') AS normalized "
+            "FROM pg_indexes WHERE schemaname=$1 ORDER BY tablename, indexname"
+        )
+        assert [tuple(entry) for entry in await conn.fetch(idx_sql, target_par.schema_name)] == [
+            tuple(entry) for entry in await conn.fetch(idx_sql, target_ser.schema_name)
+        ]
+
+
+async def _probe_held_coordinator_locks(probe_conn: asyncpg.Connection, control_schema: str, copy_target) -> None:
+    async with probe_conn.transaction():
+        with pytest.raises(asyncpg.LockNotAvailableError):
+            await probe_conn.execute(
+                f'SELECT 1 FROM "{control_schema}".network_membership_candidate WHERE candidate_id=$1 FOR UPDATE NOWAIT',
+                copy_target.candidate_id,
+            )
+    for table_name in ("network_office_membership", "network_set_dict", "provider_location_binding"):
+        async with probe_conn.transaction():
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                await probe_conn.execute(
+                    f'LOCK TABLE "{copy_target.schema_name}".{table_name} IN EXCLUSIVE MODE NOWAIT'
+                )
+
+
+async def _run_parallel_v2_lock_probe(conn, probe_conn, dsn, parallel_inputs, *, caplog, monkeypatch):
+    import logging
+
+    from process import network_compact_preparation as compact_preparation
+    from process import network_factored_slice_parallel as slice_parallel
+    from process import network_phase_transactions as phases
+    from process.network_compact_offices import CompactOfficeSources
+
+    control_par, addr_par, target_par, candidate_par = parallel_inputs
+    lock_probe_marks: list[bool] = []
+    orig_copy = slice_parallel._copy_one_raw_table
+
+    async def _check_locks_during_copy(worker_conn, schema_name, table_name, columns, chunks):
+        if not lock_probe_marks and table_name == "network_office_dict":
+            lock_probe_marks.append(True)
+            await _probe_held_coordinator_locks(probe_conn, control_par, target_par)
+        return await orig_copy(worker_conn, schema_name, table_name, columns, chunks)
+
+    caplog.clear()
+    rollback_guards: list[slice_parallel.SliceTableRollbackGuard] = []
+    with (
+        caplog.at_level(logging.INFO),
+        monkeypatch.context() as patch,
+        phases.network_worker_pool_factory(_parallel_v2_pool_factory(dsn, max_cap=6)),
+    ):
+        patch.setattr(slice_parallel, "_copy_one_raw_table", _check_locks_during_copy)
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            _rep_par, receipt_par = await compact_preparation._validated_slices(
+                conn,
+                target_par,
+                addr_par,
+                candidate_par,
+                control_par,
+                CompactOfficeSources(addr_par),
+                rollback_guards=rollback_guards,
+            )
+    assert lock_probe_marks == [True]
+    assert len(rollback_guards) == 1
+    assert any("label='slice_v2_parallel_copy'" in msg for msg in caplog.messages)
+    assert not any("label='slice_v2_compile_wait'" in msg for msg in caplog.messages)
+    return receipt_par, rollback_guards[0]
+
+
+@pytest.mark.asyncio
+async def test_parallel_v2_slices_match_serial_and_hold_locks_continuously(caplog, monkeypatch):
+    """Parallel Stage 7A matches serial dict/ref bit-for-bit while holding candidate and input locks."""
+    from process import network_compact_preparation as compact_preparation
+    from process import network_phase_transactions as phases
+    from process.network_compact_offices import CompactOfficeSources
+    from tests.test_network_factored_stage6_postgres import _test_dsn
+
+    _require_parallel_v2_wheel()
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    probe_conn = await asyncpg.connect(dsn)
+    control_par = f"v2par_ctl_{uuid4().hex[:10]}"
+    control_ser = f"v2ser_ctl_{uuid4().hex[:10]}"
+    created_schemas = [control_par, control_ser]
+    try:
+        async with conn.transaction():
+            addr_par, target_par, candidate_par = await _seed_multi_bucket_v2_candidate(conn, control_par)
+            created_schemas.append(target_par.schema_name)
+        async with conn.transaction():
+            addr_ser, target_ser, candidate_ser = await _seed_multi_bucket_v2_candidate(conn, control_ser)
+            created_schemas.append(target_ser.schema_name)
+
+        receipt_par, rollback_guard = await _run_parallel_v2_lock_probe(
+            conn,
+            probe_conn,
+            dsn,
+            (control_par, addr_par, target_par, candidate_par),
+            caplog=caplog,
+            monkeypatch=monkeypatch,
+        )
+        rollback_guard.disarm()
+        await rollback_guard.cleanup()
+        assert await conn.fetchval(
+            "SELECT to_regclass($1) IS NOT NULL", f'"{target_par.schema_name}".network_slice_ref'
+        )
+
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            _rep_ser, receipt_ser = await compact_preparation._validated_slices(
+                conn, target_ser, addr_ser, candidate_ser, control_ser, CompactOfficeSources(addr_ser)
+            )
+        await _assert_parallel_v2_matches_serial(
+            conn,
+            (control_par, target_par, candidate_par, receipt_par),
+            (control_ser, target_ser, candidate_ser, receipt_ser),
+        )
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await probe_conn.close()
+        await conn.close()
+
+
+async def _run_validated_v2_slices(conn, dsn, copy_target, addr_src, candidate_record, control):
+    from process import network_compact_preparation as compact_preparation
+    from process import network_phase_transactions as phases
+    from process.network_compact_offices import CompactOfficeSources
+
+    with phases.network_worker_pool_factory(_parallel_v2_pool_factory(dsn, max_cap=6)):
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            return await compact_preparation._validated_slices(
+                conn, copy_target, addr_src, candidate_record, control, CompactOfficeSources(addr_src)
+            )
+
+
+@pytest.mark.asyncio
+async def test_parallel_v2_slices_failure_cleans_up_partial_commits_and_resumes(monkeypatch):
+    """A worker failure after partial commits rolls back and drops pre-committed tables, then resume succeeds."""
+    from process import network_factored_slice_parallel as slice_parallel
+    from tests.test_network_factored_stage6_postgres import _test_dsn
+
+    _require_parallel_v2_wheel()
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    control = f"v2fail_ctl_{uuid4().hex[:10]}"
+    created_schemas = [control]
+    try:
+        async with conn.transaction():
+            addr_src, copy_target, candidate_record = await _seed_multi_bucket_v2_candidate(conn, control)
+            created_schemas.append(copy_target.schema_name)
+
+        orig_copy = slice_parallel._copy_one_raw_table
+        copy_call_counts = [0]
+
+        async def _fail_midway(worker_conn, schema_name, table_name, columns, chunks):
+            copy_call_counts[0] += 1
+            if copy_call_counts[0] == 8:
+                raise RuntimeError("synthetic mid-copy worker failure")
+            return await orig_copy(worker_conn, schema_name, table_name, columns, chunks)
+
+        with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="synthetic mid-copy worker failure"):
+            patch.setattr(slice_parallel, "_copy_one_raw_table", _fail_midway)
+            await _run_validated_v2_slices(conn, dsn, copy_target, addr_src, candidate_record, control)
+
+        assert not conn.is_in_transaction()
+        for table_name in ("network_office_dict", "network_slice_ref"):
+            assert await conn.fetchval("SELECT to_regclass($1)", f'"{copy_target.schema_name}".{table_name}') is None
+        state = await conn.fetchval(
+            f'SELECT state FROM "{control}".network_membership_candidate WHERE candidate_id=$1',
+            copy_target.candidate_id,
+        )
+        assert state == "validated"
+        _rep, receipt = await _run_validated_v2_slices(conn, dsn, copy_target, addr_src, candidate_record, control)
+        assert receipt.copied_edge_rows > 0
+        assert (
+            await conn.fetchval(f'SELECT count(*) FROM "{copy_target.schema_name}".network_office_dict')
+            == receipt.matched_locations
+        )
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_v2_slices_mid_copy_cancellation_drains_and_cleans_up(monkeypatch):
+    """Outer cancellation mid-COPY terminates worker COPY cleanly, drains Rust threads, and drops tables."""
+    from process import network_compact_preparation as compact_preparation
+    from process import network_factored_slice_parallel as slice_parallel
+    from process import network_phase_transactions as phases
+    from process.network_compact_offices import CompactOfficeSources
+    from tests.test_network_factored_stage6_postgres import _test_dsn
+
+    _require_parallel_v2_wheel()
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    control = f"v2canc_ctl_{uuid4().hex[:10]}"
+    created_schemas = [control]
+    try:
+        async with conn.transaction():
+            addr_src, copy_target, candidate_record = await _seed_multi_bucket_v2_candidate(conn, control)
+            created_schemas.append(copy_target.schema_name)
+
+        entered_copy = asyncio.Event()
+        orig_wrap = slice_parallel._wrap_raw_copy_chunks
+
+        async def _slow_chunks(chunks):
+            entered_copy.set()
+            async for part in orig_wrap(chunks):
+                await asyncio.sleep(5.0)
+                yield part
+
+        async def _run_cancelable():
+            with (
+                monkeypatch.context() as patch,
+                phases.network_worker_pool_factory(_parallel_v2_pool_factory(dsn, max_cap=4)),
+            ):
+                patch.setattr(slice_parallel, "_wrap_raw_copy_chunks", _slow_chunks)
+                async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                    await compact_preparation._validated_slices(
+                        conn, copy_target, addr_src, candidate_record, control, CompactOfficeSources(addr_src)
+                    )
+
+        runner = asyncio.create_task(_run_cancelable())
+        await asyncio.wait_for(entered_copy.wait(), timeout=5.0)
+        runner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(runner, timeout=5.0)
+        for table_name in ("network_office_dict", "network_slice_ref"):
+            assert await conn.fetchval("SELECT to_regclass($1)", f'"{copy_target.schema_name}".{table_name}') is None
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_v2_slices_backpressure_disconnect_fails_promptly():
+    """Connection termination during a stalled binary COPY unblocks promptly and terminates cleanly."""
+    from process import network_factored_slice_parallel as slice_parallel
+
+    listeners: list[object] = []
+    terminate_marks: list[bool] = []
+    stalled_future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    class _BackpressureStalledConn:
+        def add_termination_listener(self, callback):
+            listeners.append(callback)
+
+        def remove_termination_listener(self, callback):
+            if callback in listeners:
+                listeners.remove(callback)
+
+        async def copy_to_table(self, *_args, **_kwargs):
+            return await stalled_future
+
+        def terminate(self):
+            terminate_marks.append(True)
+
+    fake_conn = _BackpressureStalledConn()
+    copy_runner = asyncio.create_task(
+        slice_parallel._copy_one_raw_table(fake_conn, "schema_a", "network_office_dict", ("office_id",), (b"x",))
+    )
+    await asyncio.sleep(0.05)
+    assert len(listeners) == 1
+    listeners[0](fake_conn)
+    with pytest.raises(asyncpg.ConnectionDoesNotExistError, match="terminated during binary COPY"):
+        await asyncio.wait_for(copy_runner, timeout=3.0)
+    assert terminate_marks and not listeners
+
+
+@pytest.mark.asyncio
+async def test_parallel_v2_slices_serial_index_fallback_refreshes_snapshot(monkeypatch):
+    """If parallel_index_job_count returns 0 after worker commits, serial indexing still refreshes snapshot."""
+    from process import network_compact_preparation as compact_preparation
+    from process import network_geo_search_parallel as geo_parallel
+    from process import network_phase_transactions as phases
+    from process.network_compact_offices import CompactOfficeSources
+    from tests.test_network_factored_stage6_postgres import _test_dsn
+
+    _require_parallel_v2_wheel()
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    control = f"v2idx_ctl_{uuid4().hex[:10]}"
+    created_schemas = [control]
+    try:
+        async with conn.transaction():
+            addr_src, copy_target, candidate_record = await _seed_multi_bucket_v2_candidate(conn, control)
+            created_schemas.append(copy_target.schema_name)
+
+        async def _decline_parallel_indexes(*_args, **_kwargs):
+            return 0
+
+        with (
+            monkeypatch.context() as patch,
+            phases.network_worker_pool_factory(_parallel_v2_pool_factory(dsn, max_cap=6)),
+        ):
+            patch.setattr(geo_parallel, "parallel_index_job_count", _decline_parallel_indexes)
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                _rep, receipt = await compact_preparation._validated_slices(
+                    conn, copy_target, addr_src, candidate_record, control, CompactOfficeSources(addr_src)
+                )
+        assert receipt.copied_edge_rows > 0
+        dict_count = await conn.fetchval(f'SELECT count(*) FROM "{copy_target.schema_name}".network_office_dict')
+        assert dict_count == receipt.matched_locations
+        assert await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname=$1 AND indexname='network_office_dict_pkey')",
+            copy_target.schema_name,
+        )
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_v2_slices_verification_mismatch_and_guard_fallbacks(monkeypatch):
+    """Committed count mismatch fails cleanly and older native wheels fall back to serial."""
+    from process import network_factored_slice_parallel as slice_parallel
+    from tests.test_network_factored_stage6_postgres import _test_dsn
+
+    _require_parallel_v2_wheel()
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    control_fallback = f"v2grd_ctl_{uuid4().hex[:10]}"
+    control_mismatch = f"v2mis_ctl_{uuid4().hex[:10]}"
+    created_schemas = [control_fallback, control_mismatch]
+    try:
+        async with conn.transaction():
+            addr_fb, target_fb, candidate_fb = await _seed_multi_bucket_v2_candidate(conn, control_fallback)
+            created_schemas.append(target_fb.schema_name)
+        async with conn.transaction():
+            addr_mis, target_mis, candidate_mis = await _seed_multi_bucket_v2_candidate(conn, control_mismatch)
+            created_schemas.append(target_mis.schema_name)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(slice_parallel, "can_compile_v2_slices_parallel", lambda _hasher: False)
+            _rep, receipt = await _run_validated_v2_slices(
+                conn, dsn, target_fb, addr_fb, candidate_fb, control_fallback
+            )
+        assert receipt.copied_edge_rows > 0
+
+        orig_verify = slice_parallel._verify_committed_parallel_v2_outputs
+
+        async def _mismatch_verify(
+            pool, quoted_schema, candidate_id, *, expected_offices, expected_slices, expected_edges
+        ):
+            return await orig_verify(
+                pool,
+                quoted_schema,
+                candidate_id,
+                expected_offices=expected_offices + 1,
+                expected_slices=expected_slices,
+                expected_edges=expected_edges,
+            )
+
+        with monkeypatch.context() as patch, pytest.raises(NetworkMembershipSliceError, match="verification mismatch"):
+            patch.setattr(slice_parallel, "_verify_committed_parallel_v2_outputs", _mismatch_verify)
+            await _run_validated_v2_slices(conn, dsn, target_mis, addr_mis, candidate_mis, control_mismatch)
+        for table_name in ("network_office_dict", "network_slice_ref"):
+            assert await conn.fetchval("SELECT to_regclass($1)", f'"{target_mis.schema_name}".{table_name}') is None
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
