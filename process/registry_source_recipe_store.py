@@ -72,6 +72,7 @@ def _validate_recipe_scope(recipe):
         or recipe.selection_policy != SELECTION_POLICY
     ):
         raise RegistrySourceRecipeError("registry_source_recipes_invalid")
+    coordinates.__post_init__()
     if type(source_pin) is PinnedTypedFHIRMembershipSource:
         source_pin.__post_init__()
         if asdict(coordinates) != source_pin.catalog_descriptor["coordinates"]:
@@ -494,6 +495,26 @@ def _decode_wire_recipes(documents):
     return tuple(recipes)
 
 
+def _require_unique_identities(recipes):
+    identities = [(type(recipe.source_pin).__name__, recipe.source_pin.generation_id) for recipe in recipes]
+    if len(set(identities)) != len(identities):
+        raise RegistrySourceRecipeError("registry_source_recipes_invalid")
+
+
+def _canonicalize_recipe_wire(recipes) -> str:
+    """Validate and encode a complete recipe batch into bounded canonical UTF-8 JSON."""
+    if type(recipes) not in {tuple, list} or len(recipes) > MAX_SOURCE_RECIPES:
+        raise RegistrySourceRecipeError("registry_source_recipes_invalid")
+    documents = _pack_recipe_documents([_recipe_document(recipe) for recipe in recipes])
+    canonical = _canonical_json(documents)
+    if recipes and all(type(recipe.source_pin) is PinnedTypedFHIRMembershipSource for recipe in recipes):
+        _require_unique_identities(recipes)
+        return canonical
+    decoded_recipes = _decode_wire_recipes(json.loads(canonical))
+    _require_unique_identities(decoded_recipes)
+    return canonical
+
+
 def _canonicalize_recipe_batch(recipes):
     """Validate the canonical wire form and return the recipes in that same order."""
     if type(recipes) not in {tuple, list} or len(recipes) > MAX_SOURCE_RECIPES:
@@ -501,16 +522,29 @@ def _canonicalize_recipe_batch(recipes):
     documents = _pack_recipe_documents([_recipe_document(recipe) for recipe in recipes])
     canonical = _canonical_json(documents)
     decoded_recipes = _decode_wire_recipes(json.loads(canonical))
-    identities = [(type(recipe.source_pin).__name__, recipe.source_pin.generation_id) for recipe in decoded_recipes]
-    if len(set(identities)) != len(identities):
-        raise RegistrySourceRecipeError("registry_source_recipes_invalid")
+    _require_unique_identities(decoded_recipes)
     return canonical, decoded_recipes
+
+
+def _decode_raw_recipe_batch(documents, *, is_fresh_json=False):
+    """Decode and canonicalize an already-parsed JSON list once on the canonical string fast path."""
+    if type(documents) is not list or len(documents) > MAX_SOURCE_RECIPES:
+        raise RegistrySourceRecipeError("registry_source_recipes_invalid")
+    encoded = _canonical_json(documents)
+    recipes = _decode_wire_recipes(documents)
+    packed = _pack_recipe_documents([_recipe_document(recipe) for recipe in recipes])
+    normalized = _canonical_json(packed)
+    decoded_recipes = (
+        recipes if is_fresh_json and normalized == encoded else _decode_wire_recipes(json.loads(normalized))
+    )
+    _require_unique_identities(decoded_recipes)
+    return encoded, normalized, decoded_recipes
 
 
 def canonical_registry_source_recipes(recipes) -> str:
     """Validate and sort a complete recipe batch into bounded canonical UTF-8 JSON."""
     try:
-        return _canonicalize_recipe_batch(recipes)[0]
+        return _canonicalize_recipe_wire(recipes)
     except ValueError, TypeError, KeyError, UnicodeError, RecursionError, ReferenceFamilyArchiveError:
         raise RegistrySourceRecipeError("registry_source_recipes_invalid") from None
 
@@ -518,12 +552,9 @@ def canonical_registry_source_recipes(recipes) -> str:
 def decode_registry_source_recipes(value) -> tuple[RegistrySourceMembershipRecipe, ...]:
     """Reject a malformed whole batch; no partial recipe output is returned."""
     try:
+        is_fresh_json = type(value) is str
         documents = _decode_document(value)
-        if type(documents) is not list or len(documents) > MAX_SOURCE_RECIPES:
-            raise RegistrySourceRecipeError("registry_source_recipes_invalid")
-        _canonical_json(documents)
-        recipes = _decode_wire_recipes(documents)
-        return _canonicalize_recipe_batch(recipes)[1]
+        return _decode_raw_recipe_batch(documents, is_fresh_json=is_fresh_json)[2]
     except ValueError, TypeError, KeyError, UnicodeError, RecursionError, ReferenceFamilyArchiveError:
         raise RegistrySourceRecipeError("registry_source_recipes_invalid") from None
 
@@ -550,10 +581,12 @@ def canonical_decoded_registry_source_recipes(document):
 
 def decode_registry_source_recipe_transport(document):
     """Validate once and retain both the original transport and normalized recipes."""
+    is_fresh_json = type(document) is str
     raw = _decode_document(document)
-    decoded = decode_registry_source_recipes(raw)
-    encoded = _canonical_json(raw)
-    normalized = canonical_registry_source_recipes(decoded)
+    try:
+        encoded, normalized, decoded = _decode_raw_recipe_batch(raw, is_fresh_json=is_fresh_json)
+    except ValueError, TypeError, KeyError, UnicodeError, RecursionError, ReferenceFamilyArchiveError:
+        raise RegistrySourceRecipeError("registry_source_recipes_invalid") from None
     if normalized != encoded:
 
         def is_projected_legacy(recipe_document):
@@ -577,10 +610,13 @@ def decode_registry_source_recipe_transport(document):
 
 def registry_source_recipes_sha256(canonical: str) -> str:
     """Hash only the exact canonical representation, never a permissive JSON input."""
-    if (
-        type(canonical) is not str
-        or canonical_registry_source_recipes(decode_registry_source_recipes(canonical)) != canonical
-    ):
+    if type(canonical) is not str:
+        raise RegistrySourceRecipeError("registry_source_recipes_invalid")
+    try:
+        _, normalized, _ = _decode_raw_recipe_batch(_decode_document(canonical), is_fresh_json=True)
+    except ValueError, TypeError, KeyError, UnicodeError, RecursionError, ReferenceFamilyArchiveError:
+        raise RegistrySourceRecipeError("registry_source_recipes_invalid") from None
+    if normalized != canonical:
         raise RegistrySourceRecipeError("registry_source_recipes_invalid")
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -614,10 +650,10 @@ def _source_inventory_recipe_digest(recipes):
 
     preparation = SourceInventoryPreparation(recipes)
     digest = hashlib.sha256(b"[")
-    for index, recipe in enumerate(preparation.recipes):
+    for index, identity in enumerate(preparation._identities):
         if index:
             digest.update(b",")
-        digest.update(canonical_registry_source_recipes((recipe,))[1:-1].encode())
+        digest.update(preparation._entries_by_sha[identity].recipe_json.encode())
     digest.update(b"]")
     if digest.hexdigest() != preparation.recipe_root.recipes_sha256:
         raise RegistrySourceRecipeError("registry_source_recipes_invalid")

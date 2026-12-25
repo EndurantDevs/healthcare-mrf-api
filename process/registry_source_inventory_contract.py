@@ -117,6 +117,59 @@ class SourceInventoryEntry:
     def _validated_identity(self):
         return _validate_entry_identity(self)
 
+    @cached_property
+    def _encoded_bytes(self):
+        return _canonical(asdict(self)).encode()
+
+
+def _entry_record_fields(recipe, recipe_sha256):
+    from process.network_fhir_membership_source import PinnedFHIRMembershipSource, fhir_normalized_capture
+    from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
+
+    scope_key = scope_value = None
+    if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource:
+        scope_key, scope_value = "source_generation", recipe.source_pin.catalog_generation
+    elif type(recipe.source_pin) is PinnedFHIRMembershipSource:
+        capture = fhir_normalized_capture(recipe.source_pin)
+        scope_key, scope_value = (
+            ("alias_scope", recipe.source_pin.alias_scope)
+            if capture is None
+            else ("capture_sha256", capture.capture_sha256)
+        )
+    return (recipe_sha256, *recipe.binding_coordinates.sql_parameters, scope_key, scope_value)
+
+
+def _validated_entry_copy(entry, *, ordinal=None, contribution_json=..., office_derivation_json=...):
+    """Clone an already-validated entry with unchanged recipe_json and pre-validated metadata."""
+    if type(entry) is not SourceInventoryEntry:
+        raise RegistrySourceInventoryError("registry_source_inventory_invalid")
+    new_ordinal = entry.ordinal if ordinal is None else ordinal
+    if type(new_ordinal) is not int or new_ordinal < 1:
+        raise RegistrySourceInventoryError("registry_source_inventory_invalid")
+    if new_ordinal > MAX_INVENTORY_ENTRIES:
+        raise RegistrySourceInventoryError("registry_source_inventory_unsupported_bound")
+    new_contribution = entry.contribution_json if contribution_json is ... else contribution_json
+    new_derivation = entry.office_derivation_json if office_derivation_json is ... else office_derivation_json
+    if (
+        new_contribution is not None
+        and (type(new_contribution) is not str or len(new_contribution.encode()) > MAX_RECEIPT_BYTES)
+    ) or (
+        new_derivation is not None
+        and (type(new_derivation) is not str or len(new_derivation.encode()) > MAX_V3_RECEIPT_BYTES)
+    ):
+        raise RegistrySourceInventoryError("registry_source_inventory_invalid")
+    copied = object.__new__(SourceInventoryEntry)
+    object.__setattr__(copied, "ordinal", new_ordinal)
+    object.__setattr__(copied, "recipe_json", entry.recipe_json)
+    object.__setattr__(copied, "contribution_json", new_contribution)
+    object.__setattr__(copied, "office_derivation_json", new_derivation)
+    object.__setattr__(copied, "_validated_identity", entry._validated_identity)
+    record_fields = entry.__dict__.get("_validated_record_fields")
+    if record_fields is not None:
+        object.__setattr__(copied, "_validated_record_fields", record_fields)
+    encode_source_inventory_entry(copied)
+    return copied
+
 
 def make_source_inventory_entry(ordinal, recipe, *, contribution=None, office_derivation=None):
     """Retain exact existing singleton recipe bytes and independently validated optional metadata."""
@@ -152,6 +205,7 @@ def _validate_entry_identity(entry):
         or _derivation(entry.office_derivation_json, recipe_sha256, retained=True) != entry.office_derivation_json
     ):
         raise ValueError
+    object.__setattr__(entry, "_validated_record_fields", _entry_record_fields(recipe, recipe_sha256))
     return type(recipe.source_pin).__name__, recipe.source_pin.generation_id
 
 
@@ -159,7 +213,7 @@ def _entry_details(entry):
     if type(entry) is not SourceInventoryEntry:
         raise ValueError
     identity = entry._validated_identity
-    encoded = _canonical(asdict(entry)).encode()
+    encoded = entry._encoded_bytes
     if len(encoded) + 2 > MAX_INVENTORY_PAGE_BYTES:
         raise RegistrySourceInventoryError("registry_source_inventory_unsupported_bound")
     return encoded, identity
