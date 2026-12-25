@@ -766,8 +766,9 @@ async def _index_and_verify(connection, schema_name: str, *, has_prebuilt_indexe
     else:
         for index_sql in create_stats_indexes_sql(schema_name):
             await connection.execute(index_sql)
-    for table_name in STATS_TABLE_ORDER:
-        await connection.execute(f"ANALYZE {_qualified(schema_name, table_name)}")
+    await connection.execute(
+        "ANALYZE " + ", ".join(_qualified(schema_name, table_name) for table_name in STATS_TABLE_ORDER)
+    )
     log_substep_elapsed("stats_indexes", time.monotonic() - idx_started)
     verify_started = time.monotonic()
     try:
@@ -853,17 +854,58 @@ def _overlap_stats_build_settings(connection) -> tuple[tuple[str, str], ...]:
     return tuple(settings)
 
 
-async def _populate_stats_tables(
+async def _record_full_build_readiness_extras(
+    connection,
+    layout: CompactNetworkLayout,
+    readiness_extras: dict[str, object] | None,
+    ref_state_before,
+    npi_snapshots: list[tuple[list[bool], dict[str, object] | None]],
+) -> None:
+    """Record depth=0 and verified reference generation markers after a full network_stats build."""
+    if readiness_extras is None or ref_state_before is None:
+        return
+    from process.network_stats_delta import read_stats_ref_state, record_stats_readiness_extras
+
+    ref_state_after = await read_stats_ref_state(connection, layout, _resolve_reference_relation)
+    has_consistent_presence = ref_state_after.ref_presence == ref_state_before.ref_presence
+    if npi_snapshots and npi_snapshots[0][0] != ref_state_before.ref_presence[:2]:
+        has_consistent_presence = False
+    if not has_consistent_presence:
+        readiness_extras["network_stats_delta_chain_depth"] = 0
+        return
+    has_consistent_nucc = ref_state_after.nucc_refs_by_importer == ref_state_before.nucc_refs_by_importer
+    verified_npi: dict[str, object] | None = None
+    if ref_state_before.ref_presence[0] or ref_state_before.ref_presence[1]:
+        observed_npi = npi_snapshots[0][1] if npi_snapshots else ref_state_before.npi_input
+        if observed_npi is not None and observed_npi == ref_state_after.npi_input:
+            verified_npi = observed_npi
+    has_po_table = bool(
+        await connection.fetchval(
+            "SELECT to_regclass($1::text) IS NOT NULL", _qualified(layout.ref_map.schema_name, PROVIDER_ONLY_TABLE)
+        )
+    )
+    record_stats_readiness_extras(
+        readiness_extras,
+        chain_depth=0,
+        ref_state=ref_state_before,
+        verified_npi_input=verified_npi,
+        has_consistent_nucc_refs=has_consistent_nucc,
+        has_provider_only_table=has_po_table,
+    )
+
+
+async def _run_full_stats_build(
     connection,
     schema_name: str,
     layout: CompactNetworkLayout,
     native_aggregator_cls,
     *,
-    is_overlapped: bool = False,
+    readiness_extras: dict[str, object] | None,
     check_abort=None,
 ) -> None:
-    """Create and populate candidate stats tables, dropping temporary stage tables before returning."""
-    from process.network_phase_transactions import build_settings_scope
+    """Run a full direct-native or staged/SQL network_stats build and record readiness metadata."""
+    from process.network_geo_search_loo import _read_npi_generation_key
+    from process.network_stats_delta import read_stats_ref_state
     from process.network_stats_native import (
         DirectStatsHooks,
         has_direct_native_methods,
@@ -871,6 +913,104 @@ async def _populate_stats_tables(
         run_direct_native_stats,
     )
 
+    ref_state_before = (
+        await read_stats_ref_state(connection, layout, _resolve_reference_relation)
+        if readiness_extras is not None
+        else None
+    )
+    npi_snapshots: list[tuple[list[bool], dict[str, object] | None]] = []
+
+    async def _capture_npi_snapshot(npi_rel: str | None, tax_rel: str | None) -> None:
+        if ref_state_before is None:
+            return
+        observed_presence_flags = [npi_rel is not None, tax_rel is not None]
+        observed_npi = (
+            await _read_npi_generation_key(connection, ref_state_before.npi_generation_table)
+            if (npi_rel is not None or tax_rel is not None)
+            else None
+        )
+        npi_snapshots.append((observed_presence_flags, observed_npi))
+
+    if has_direct_native_methods(native_aggregator_cls) and await is_direct_po_within_budget(connection, schema_name):
+        direct_hooks = DirectStatsHooks(
+            resolve_reference_relation=_resolve_reference_relation,
+            has_column=_has_column,
+            network_batches=_network_batches,
+            copy_outputs=_copy_native_stats_outputs,
+            check_abort=check_abort,
+            on_npi_snapshot_check=_capture_npi_snapshot if readiness_extras is not None else None,
+        )
+        await run_direct_native_stats(
+            connection,
+            schema_name,
+            layout,
+            native_aggregator_cls,
+            edge_budget=_effective_native_edge_budget(native_aggregator_cls),
+            hooks=direct_hooks,
+        )
+    else:
+        await _populate_staged_or_sql_stats(
+            connection, schema_name, layout, native_aggregator_cls, check_abort=check_abort
+        )
+    await _record_full_build_readiness_extras(connection, layout, readiness_extras, ref_state_before, npi_snapshots)
+
+
+async def _attempt_incremental_stats_populate(
+    connection,
+    copy_target: MembershipCopyTarget,
+    layout: CompactNetworkLayout,
+    native_aggregator_cls,
+    *,
+    predecessor_context,
+    readiness_extras: dict[str, object] | None,
+    check_abort,
+) -> int | None:
+    """Attempt incremental carry-forward when predecessor metadata and direct native support are present."""
+    from process.network_stats_delta import StatsDeltaOptions, try_populate_incremental_network_stats
+    from process.network_stats_native import DirectStatsHooks, has_direct_native_methods, is_direct_po_within_budget
+
+    if (
+        predecessor_context is None
+        or not has_direct_native_methods(native_aggregator_cls)
+        or not await is_direct_po_within_budget(connection, copy_target.schema_name)
+    ):
+        return None
+    delta_hooks = DirectStatsHooks(
+        resolve_reference_relation=_resolve_reference_relation,
+        has_column=_has_column,
+        network_batches=_network_batches,
+        copy_outputs=_copy_native_stats_outputs,
+        check_abort=check_abort,
+    )
+    return await try_populate_incremental_network_stats(
+        connection,
+        copy_target,
+        layout,
+        native_aggregator_cls,
+        options=StatsDeltaOptions(
+            predecessor_context=predecessor_context,
+            readiness_extras=readiness_extras,
+            edge_budget=_effective_native_edge_budget(native_aggregator_cls),
+            hooks=delta_hooks,
+        ),
+    )
+
+
+async def _populate_stats_tables(
+    connection,
+    copy_target: MembershipCopyTarget,
+    layout: CompactNetworkLayout,
+    native_aggregator_cls,
+    *,
+    is_overlapped: bool = False,
+    check_abort=None,
+    predecessor_context=None,
+    readiness_extras: dict[str, object] | None = None,
+) -> None:
+    """Create and populate candidate stats tables, dropping temporary stage tables before returning."""
+    from process.network_phase_transactions import build_settings_scope
+
+    schema_name = copy_target.schema_name
     has_committed_since_start = phase_commit_tracker(connection)
     if has_committed_since_start is not None:
 
@@ -888,27 +1028,23 @@ async def _populate_stats_tables(
         )
         for table_sql in create_stats_tables_sql(schema_name):
             await connection.execute(table_sql)
-        if has_direct_native_methods(native_aggregator_cls) and await is_direct_po_within_budget(
-            connection, schema_name
-        ):
-            direct_hooks = DirectStatsHooks(
-                resolve_reference_relation=_resolve_reference_relation,
-                has_column=_has_column,
-                network_batches=_network_batches,
-                copy_outputs=_copy_native_stats_outputs,
-                check_abort=check_abort,
-            )
-            await run_direct_native_stats(
+        delta_depth = await _attempt_incremental_stats_populate(
+            connection,
+            copy_target,
+            layout,
+            native_aggregator_cls,
+            predecessor_context=predecessor_context,
+            readiness_extras=readiness_extras,
+            check_abort=check_abort,
+        )
+        if delta_depth is None:
+            await _run_full_stats_build(
                 connection,
                 schema_name,
                 layout,
                 native_aggregator_cls,
-                edge_budget=_effective_native_edge_budget(native_aggregator_cls),
-                hooks=direct_hooks,
-            )
-        else:
-            await _populate_staged_or_sql_stats(
-                connection, schema_name, layout, native_aggregator_cls, check_abort=check_abort
+                readiness_extras=readiness_extras,
+                check_abort=check_abort,
             )
         await _drop_stage_tables(connection, schema_name)
 
@@ -931,6 +1067,8 @@ async def populate_network_stats_tables(
     *,
     is_overlapped: bool = False,
     check_abort=None,
+    predecessor_context=None,
+    readiness_extras: dict[str, object] | None = None,
 ) -> None:
     """Populate candidate network statistics tables without building serving indexes yet."""
     from process.registry_network_import_progress import network_publication_step
@@ -952,11 +1090,13 @@ async def populate_network_stats_tables(
     native_aggregator_cls = _selected_native_aggregator_cls(connection, layout)
     await _populate_stats_tables(
         connection,
-        schema_name,
+        copy_target,
         layout,
         native_aggregator_cls,
         is_overlapped=is_overlapped,
         check_abort=check_abort,
+        predecessor_context=predecessor_context,
+        readiness_extras=readiness_extras,
     )
     if is_overlapped:
         log_substep_elapsed("network_stats_populate_overlapped", time.monotonic() - started)
@@ -1006,7 +1146,14 @@ async def finalize_network_stats(
         return descriptor_by_field
 
 
-async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, layout: CompactNetworkLayout) -> dict:
+async def prepare_network_stats(
+    connection,
+    copy_target: MembershipCopyTarget,
+    layout: CompactNetworkLayout,
+    *,
+    predecessor_context=None,
+    readiness_extras: dict[str, object] | None = None,
+) -> dict:
     """Build precomputed per-network statistics inside the caller's open candidate transaction."""
     from process.network_phase_transactions import phase_savepoint
 
@@ -1017,5 +1164,11 @@ async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, l
         and layout.ref_map.schema_name == copy_target.schema_name
     )
     async with phase_savepoint(connection):
-        await populate_network_stats_tables(connection, copy_target, layout)
+        await populate_network_stats_tables(
+            connection,
+            copy_target,
+            layout,
+            predecessor_context=predecessor_context,
+            readiness_extras=readiness_extras,
+        )
         return await finalize_network_stats(connection, copy_target, layout)

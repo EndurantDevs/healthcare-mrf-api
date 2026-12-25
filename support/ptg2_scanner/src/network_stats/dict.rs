@@ -231,6 +231,7 @@ impl TaxMap {
 #[derive(Default)]
 pub(crate) struct NpiDict {
     by_npi: FastHashMap<i64, u32>,
+    raw_npis: Vec<i64>,
     entity_types: Vec<u8>,
     npi_spec_sets: Vec<u32>,
     primary_spec_sets: Vec<u32>,
@@ -238,6 +239,16 @@ pub(crate) struct NpiDict {
 }
 
 impl NpiDict {
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        if !self.lookup_dropped {
+            self.by_npi.reserve(additional);
+            self.raw_npis.reserve(additional);
+        }
+        self.entity_types.reserve(additional);
+        self.npi_spec_sets.reserve(additional);
+        self.primary_spec_sets.reserve(additional);
+    }
+
     pub(crate) fn upsert_npi(
         &mut self,
         npi: i64,
@@ -264,6 +275,7 @@ impl NpiDict {
             return Err("NPI dictionary capacity exceeded");
         }
         let idx = next as u32;
+        self.raw_npis.push(npi);
         self.entity_types.push(entity_type);
         self.npi_spec_sets.push(npi_spec_set);
         self.primary_spec_sets.push(primary_spec_set);
@@ -332,8 +344,24 @@ impl NpiDict {
         self.primary_spec_sets[idx as usize]
     }
 
+    #[inline]
+    pub(crate) fn raw_npis(&self) -> &[i64] {
+        &self.raw_npis
+    }
+
+    #[inline]
+    pub(crate) fn raw_npi(&self, idx: u32) -> i64 {
+        self.raw_npis[idx as usize]
+    }
+
+    #[inline]
+    pub(crate) fn is_lookup_dropped(&self) -> bool {
+        self.lookup_dropped
+    }
+
     pub(crate) fn drop_lookup_index(&mut self) {
         self.by_npi = FastHashMap::default();
+        self.raw_npis = Vec::new();
         self.lookup_dropped = true;
     }
 }
@@ -381,6 +409,10 @@ pub(crate) struct AddrInterner {
 }
 
 impl AddrInterner {
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.by_uuid.reserve(additional);
+    }
+
     pub(crate) fn intern(&mut self, uuid: [u8; 16]) -> Result<u32, &'static str> {
         if let Some(&idx) = self.by_uuid.get(&uuid) {
             return Ok(idx);
@@ -495,6 +527,44 @@ impl OfficeDict {
             cursor = self.next_in_chain[idx];
         }
         None
+    }
+
+    pub(crate) fn reserve_attrs(&mut self, additional: usize) {
+        self.offices.reserve(additional);
+    }
+
+    pub(crate) fn reserve_keyed(&mut self, estimated_offices: usize) {
+        self.offices.reserve(estimated_offices);
+        if self.key_index_dropped || !self.offices.is_empty() || estimated_offices == 0 {
+            return;
+        }
+        let target_buckets = estimated_offices
+            .saturating_mul(10)
+            .div_ceil(7)
+            .next_power_of_two()
+            .clamp(4096, 1usize << 26);
+        if target_buckets > self.hash_heads.len() {
+            self.hash_heads.resize(target_buckets, EMPTY_SLOT);
+        }
+        self.key_arena
+            .reserve(estimated_offices.saturating_mul(48).min(1usize << 30));
+        self.key_offsets.reserve(estimated_offices);
+        self.next_in_chain.reserve(estimated_offices);
+    }
+
+    pub(crate) fn push_unkeyed(&mut self, attrs: OfficeAttrs) -> Result<u32, &'static str> {
+        if !self.key_index_dropped {
+            if !self.offices.is_empty() {
+                return Err("cannot mix keyed and unkeyed office inserts");
+            }
+            self.drop_key_index();
+        }
+        let next_idx = self.offices.len();
+        if next_idx >= EMPTY_SLOT as usize {
+            return Err("office dictionary capacity exceeded");
+        }
+        self.offices.push(attrs);
+        Ok(next_idx as u32)
     }
 
     #[inline]

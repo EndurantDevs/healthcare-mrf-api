@@ -57,7 +57,7 @@ struct OfficeRawV2Refs<'a> {
     dense_scratch: &'a mut Vec<u16>,
 }
 
-fn record_non_office_unknown_codes(
+pub(super) fn record_non_office_unknown_codes(
     tax_opt: Option<&[u8]>,
     tax_map: &TaxMap,
     int_scratch: &mut Vec<i32>,
@@ -75,7 +75,7 @@ fn record_non_office_unknown_codes(
     Ok(())
 }
 
-fn intern_known_office_tax_set(
+pub(super) fn intern_known_office_tax_set(
     tax_opt: Option<&[u8]>,
     tax_map: &TaxMap,
     spec_sets: &mut SpecSetInterner,
@@ -191,7 +191,7 @@ impl NetworkStatsAggregator {
         if self.office_stream.is_started() {
             return Err("cannot mix legacy and direct office COPY streams");
         }
-        if self.office_raw_stream.is_started() {
+        if self.office_raw_stream.is_started() || self.office_indexed_v2_stream.is_started() {
             return Err("cannot mix v1 and v2 raw office COPY streams");
         }
         if self.npi_refs_finalized {
@@ -230,7 +230,7 @@ impl NetworkStatsAggregator {
 
     pub fn missing_geo_tax_codes_inner(&self) -> Result<Vec<i32>, &'static str> {
         self.require_not_finished()?;
-        self.office_raw_v2_stream.require_complete()?;
+        self.require_v2_office_stream_complete()?;
         if self.fallback_tax_applied {
             return Err("fallback taxonomy specs already applied");
         }
@@ -244,14 +244,18 @@ impl NetworkStatsAggregator {
         pairs: &[(i32, i32)],
     ) -> Result<(), &'static str> {
         self.require_not_finished()?;
-        self.office_raw_v2_stream.require_complete()?;
+        self.require_v2_office_stream_complete()?;
         if self.npi_refs_finalized {
             return Err("apply_fallback_tax_specs called after finalize_npi_refs");
         }
         if self.fallback_tax_applied {
             return Err("apply_fallback_tax_specs already called");
         }
-        if self.npi_tax_stream.is_started() || self.npi_tax_raw_stream.is_started() {
+        if self.npi_tax_stream.is_started()
+            || self.npi_tax_raw_stream.is_started()
+            || self.npi_tax_primary_stream.is_started()
+            || self.npi_tax_nonprimary_po_stream.is_started()
+        {
             return Err("apply_fallback_tax_specs must run before npi_tax COPY stream");
         }
         // Validate the full fallback table before mutating tax_map or office sets.
@@ -325,6 +329,11 @@ impl NetworkStatsAggregator {
         }
         if self.npi_tax_stream.is_started() {
             return Err("cannot mix boolean and raw npi_tax COPY streams");
+        }
+        if self.npi_tax_primary_stream.is_started()
+            || self.npi_tax_nonprimary_po_stream.is_started()
+        {
+            return Err("cannot mix full and split npi_tax COPY streams");
         }
         self.tax_full_stream.require_complete()?;
         self.require_direct_office_complete()?;

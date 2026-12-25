@@ -66,6 +66,56 @@ impl NetworkStatsAggregator {
         feed_py_chunk(py, chunk, |bytes| self.feed_npi_tax_raw_inner(bytes))
     }
 
+    fn feed_npi_tax_primary_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| self.feed_npi_tax_primary_inner(bytes))
+    }
+
+    fn feed_npi_tax_nonprimary_po_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| {
+            self.feed_npi_tax_nonprimary_po_inner(bytes)
+        })
+    }
+
+    fn distinct_npis_sorted(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<Vec<i64>> {
+        py.detach(|| self.distinct_npis_sorted_inner())
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn distinct_po_npis_sorted(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<Vec<i64>> {
+        py.detach(|| self.distinct_po_npis_sorted_inner())
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (estimated_offices, estimated_npis, keyed=false))]
+    fn reserve_capacities(
+        &mut self,
+        estimated_offices: i128,
+        estimated_npis: i128,
+        keyed: bool,
+    ) -> pyo3::PyResult<()> {
+        let clamped_offices = usize::try_from(estimated_offices.max(0)).unwrap_or(usize::MAX);
+        let clamped_npis = usize::try_from(estimated_npis.max(0)).unwrap_or(usize::MAX);
+        self.reserve_capacities_inner(clamped_offices, clamped_npis, keyed)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn reserve_network_edges(&mut self, pairs: Vec<(i32, i128)>) -> pyo3::PyResult<()> {
+        let clamped: Vec<(i32, i64)> = pairs
+            .into_iter()
+            .map(|(net_id, cnt)| (net_id, i64::try_from(cnt.max(0)).unwrap_or(i64::MAX)))
+            .collect();
+        self.reserve_network_edges_inner(&clamped)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
     fn finalize_npi_refs(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
         py.detach(|| self.finalize_npi_refs_inner())
             .map_err(pyo3::exceptions::PyValueError::new_err)
@@ -97,6 +147,14 @@ impl NetworkStatsAggregator {
         chunk: &pyo3::Bound<'_, pyo3::PyAny>,
     ) -> pyo3::PyResult<()> {
         feed_py_chunk(py, chunk, |bytes| self.feed_office_raw_v2_inner(bytes))
+    }
+
+    fn feed_office_indexed_v2_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| self.feed_office_indexed_v2_inner(bytes))
     }
 
     fn missing_geo_tax_codes(&self) -> pyo3::PyResult<Vec<i32>> {
