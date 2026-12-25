@@ -110,6 +110,10 @@ _UNFINISHED_OUTPUTS = (
     "network_geo_search_office_member_keys",
     "network_geo_search_office_expanded_ak",
     "network_geo_search_office_expanded",
+    "_geo_delta_seed_lks",
+    "_geo_delta_dirty_npis",
+    "_geo_delta_recompute",
+    "_geo_delta_exclude_pred",
     "_binding_audit_targets",
     "_binding_audit_hits",
 )
@@ -174,13 +178,26 @@ async def _validated_slices(
     return report, slices
 
 
-async def _prepare_geo_search_and_stats(connection, copy_target, layout, *, control_schema, has_independent_stats):
+async def _prepare_geo_search_and_stats(
+    connection,
+    copy_target,
+    layout,
+    *,
+    control_schema,
+    has_independent_stats,
+    predecessor_context=None,
+    readiness_extras=None,
+):
     """Build geo-search projection and independent stats, overlapping stats population and indexes with geo indexing."""
     from process.network_geo_search import prepare_network_geo_search
 
     overlapped_stats_layouts = []
     overlapped_stats_batches = []
     geo_options_by_name = {"control_schema": control_schema}
+    if predecessor_context is not None:
+        geo_options_by_name["predecessor_context"] = predecessor_context
+    if readiness_extras is not None:
+        geo_options_by_name["readiness_extras"] = readiness_extras
     if has_independent_stats and current_worker_pool_factory() is not None and can_commit_phase(connection):
 
         async def _populate_overlapped_stats(check_abort) -> None:
@@ -217,7 +234,17 @@ async def _prepare_geo_search_and_stats(connection, copy_target, layout, *, cont
     return geo_search, network_stats
 
 
-async def _prepare_address_search(connection, copy_target, offices, slices, control_schema, *, candidate=None):
+async def _prepare_address_search(
+    connection,
+    copy_target,
+    offices,
+    slices,
+    control_schema,
+    *,
+    candidate=None,
+    address_artifact=None,
+    geo_readiness_extras=None,
+):
     """Prepare custom hydration indexes, exact search projection and independent network statistics."""
     if offices.custom is not None:
         from process.network_membership_serving_indexes import (
@@ -234,6 +261,7 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
         CompactNetworkLayout,
         bind_compact_slice_contract,
     )
+    from process.network_geo_search_delta import build_geo_delta_predecessor_context
 
     edge_artifacts = await capture_compact_edge_artifacts(connection, copy_target, control_schema=control_schema)
     slice_ver = getattr(slices, "slice_contract_version", 1)
@@ -248,8 +276,15 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
         has_dict_network_ids=(slice_ver == 2),
     )
     has_independent_stats = candidate is not None and is_independent_network_candidate(candidate)
+    predecessor_context = build_geo_delta_predecessor_context(candidate, address_artifact, control_schema)
     geo_search, network_stats = await _prepare_geo_search_and_stats(
-        connection, copy_target, layout, control_schema=control_schema, has_independent_stats=has_independent_stats
+        connection,
+        copy_target,
+        layout,
+        control_schema=control_schema,
+        has_independent_stats=has_independent_stats,
+        predecessor_context=predecessor_context,
+        readiness_extras=geo_readiness_extras,
     )
     return edge_artifacts, geo_search, network_stats
 
@@ -262,6 +297,7 @@ async def _serving_readiness_document(
     control_schema,
     *,
     slice_version=1,
+    geo_readiness_extras=None,
 ):
     scope, artifact, search_outputs, physical = readiness_inputs
     edge_artifacts, geo_search, network_stats = search_outputs
@@ -294,6 +330,7 @@ async def _serving_readiness_document(
                 "city_search": True,
                 "network_search": True,
                 **({"geo_search_office_key": True} if has_office_key else {}),
+                **(geo_readiness_extras or {}),
             }
             if geo_search is not None
             else {}
@@ -301,6 +338,24 @@ async def _serving_readiness_document(
         **({"network_stats": network_stats} if network_stats is not None else {}),
         **await independent_network_storage_metadata(connection, candidate, physical, control_schema=control_schema),
     }
+
+
+async def _persist_ready_candidate(
+    connection, copy_target, control_schema, report, canonical_readiness, serving_readiness
+):
+    await connection.execute(
+        f"UPDATE {_identifier(control_schema)}.network_membership_candidate "
+        "SET state='ready',index_ready=true,validation_json=$2::jsonb WHERE candidate_id=$1",
+        UUID(copy_target.candidate_id),
+        json.dumps(
+            {
+                **report,
+                "candidate_readiness": canonical_readiness,
+                "serving_readiness": serving_readiness,
+            },
+            sort_keys=True,
+        ),
+    )
 
 
 async def prepare_compact_network_readiness(
@@ -333,32 +388,30 @@ async def prepare_compact_network_readiness(
         connection, copy_target, address_source, candidate, control_schema, offices, rollback_guards=rollback_guards
     )
     offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
+    geo_readiness_extras_by_key: dict[str, object] = {}
     search_outputs = await _prepare_address_search(
-        connection, copy_target, offices, slices, control_schema, candidate=candidate
+        connection,
+        copy_target,
+        offices,
+        slices,
+        control_schema,
+        candidate=candidate,
+        address_artifact=artifact,
+        geo_readiness_extras=geo_readiness_extras_by_key,
     )
-    physical = offices.physical_base
     scope = _scope_report(candidate, address_source)
     canonical_readiness_by_field = _slice_readiness(scope, report, slices)
     serving_readiness_by_field = await _serving_readiness_document(
         connection,
         copy_target,
         candidate,
-        (scope, artifact, search_outputs, physical),
+        (scope, artifact, search_outputs, offices.physical_base),
         control_schema,
         slice_version=slices.slice_contract_version,
+        geo_readiness_extras=geo_readiness_extras_by_key,
     )
-    await connection.execute(
-        f"UPDATE {_identifier(control_schema)}.network_membership_candidate "
-        "SET state='ready',index_ready=true,validation_json=$2::jsonb WHERE candidate_id=$1",
-        UUID(copy_target.candidate_id),
-        json.dumps(
-            {
-                **report,
-                "candidate_readiness": canonical_readiness_by_field,
-                "serving_readiness": serving_readiness_by_field,
-            },
-            sort_keys=True,
-        ),
+    await _persist_ready_candidate(
+        connection, copy_target, control_schema, report, canonical_readiness_by_field, serving_readiness_by_field
     )
     for guard in rollback_guards:
         guard.disarm()

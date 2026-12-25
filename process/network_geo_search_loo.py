@@ -910,7 +910,11 @@ def _plain_geo_insert_sql(
 
 
 async def _materialize_npi_enrichment_table(
-    connection, schema_name: str | None, enrichment: _GeoSearchEnrichmentInputs
+    connection,
+    schema_name: str | None,
+    enrichment: _GeoSearchEnrichmentInputs,
+    *,
+    npi_filter_table: str | None = None,
 ) -> tuple[str | None, dict[str, object] | None]:
     """Materialize NPI and primary-taxonomy facts once into an unlogged scratch table before CTAS."""
     if not (enrichment.has_provider_facts and schema_name):
@@ -935,7 +939,9 @@ async def _materialize_npi_enrichment_table(
         await connection.execute(f"LOCK TABLE {locked_sql} IN ACCESS SHARE MODE")
         await disable_coordinator_timeouts(connection)
     async with build_settings_scope(connection, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))):
-        await connection.execute(render_npi_enrichment_table_sql(enrichment_table, enrichment))
+        await connection.execute(
+            render_npi_enrichment_table_sql(enrichment_table, enrichment, npi_filter_table=npi_filter_table)
+        )
         await connection.execute(f"ANALYZE {enrichment_table}")
     # Capture the generation key in the same REPEATABLE READ snapshot that materialized the facts.
     npi_input_during = await _read_npi_generation_key(connection, enrichment.npi_generation_table)
@@ -1284,6 +1290,7 @@ async def _cleanup_geo_search_scratch_tables(
     """Drop LOO and office staging tables on the rolled-back coordinator while it holds the candidate lock."""
     from contextlib import suppress
 
+    from process.network_geo_search_delta import DELTA_STAGE_TABLES
     from process.network_geo_search_office import OFFICE_STAGE_TABLES
     from process.network_geo_search_parallel import LOO_SCORES_TABLE, NPI_ENRICHMENT_TABLE
 
@@ -1292,7 +1299,12 @@ async def _cleanup_geo_search_scratch_tables(
     if is_closed or in_tx:
         # Coordinator loss releases the session advisory lock; defer cleanup to the next locked startup.
         return
-    scratch_names = (LOO_SCORES_TABLE, NPI_ENRICHMENT_TABLE, *(OFFICE_STAGE_TABLES if has_office_target else ()))
+    scratch_names = (
+        LOO_SCORES_TABLE,
+        NPI_ENRICHMENT_TABLE,
+        *DELTA_STAGE_TABLES,
+        *(OFFICE_STAGE_TABLES if has_office_target else ()),
+    )
     qualified_sql = ", ".join(
         compact_identifier(schema_name) + "." + compact_identifier(name) for name in scratch_names
     )
@@ -1308,6 +1320,8 @@ async def _copy_and_verify_geo_search(
     npi_input_before: dict[str, object] | None,
 ) -> tuple[str, dict[str, object]]:
     """Materialize the sorted geo-search target and verify consistent NPI input metadata."""
+    from process.network_geo_search_delta import serialize_loo_plan_summary
+
     status = await _materialize_geo_search_target(connection, copy_spec)
     npi_input = await _confirm_consistent_npi_input(
         connection, copy_spec.enrichment, npi_input_before, enrichment_receipt=copy_spec.enrichment_receipt
@@ -1318,6 +1332,18 @@ async def _copy_and_verify_geo_search(
         "provider_facts_populated": bool(copy_spec.enrichment.has_provider_facts and npi_input is not None),
         "npi_input": npi_input,
         "office_key_populated": bool(copy_spec.office_map_table),
+        "loo_plan_summary": serialize_loo_plan_summary(
+            copy_spec.loo_plan, has_legacy_null_logits=bool(receipt.get("has_legacy_null_logits"))
+        ),
+    }
+
+
+def _initial_enrichment_receipt(
+    enrichment: _GeoSearchEnrichmentInputs, has_legacy_null_logits: bool | None
+) -> dict[str, object]:
+    return {
+        "zip5_valid_populated": bool(enrichment.zcta_table),
+        "has_legacy_null_logits": bool(has_legacy_null_logits),
     }
 
 
@@ -1364,7 +1390,7 @@ async def copy_geo_search_with_loo_scores(
         loo_context=loo_context,
         enrichment=enrichment,
     )
-    receipt_by_field: dict[str, object] = {"zip5_valid_populated": bool(enrichment.zcta_table)}
+    receipt_by_field = _initial_enrichment_receipt(enrichment, has_legacy_null_logits)
     copy_spec = _GeoTargetCopySpec(
         target_table,
         staged_table,

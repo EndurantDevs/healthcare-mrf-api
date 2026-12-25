@@ -71,7 +71,7 @@ _LOO_SOURCE_CASTS: tuple[tuple[str, str, str], ...] = (
 _MIN_PARALLEL_LOO_PAGES = 64
 _LOO_WORKER_COUNT = 6
 _NATIVE_LOO_TARGET_PAGES_PER_SHARD = 4096
-_INDEX_WORKER_COUNT = 4
+_INDEX_WORKER_COUNT = 6
 # intbig_gkey has an 8-byte header (4B varlena + 4B flag); 120B -> 128B and 56B -> 64B align on MAXALIGN(8).
 GIST_GN_COMPACT_SIGLEN = 120
 GIST_TAXONOMY_SIGLEN = 56
@@ -940,8 +940,34 @@ async def compute_parallel_loo_scores(
     return loo_run.loo_plan, loo_table
 
 
-def render_npi_enrichment_table_sql(enrichment_table: str, enrichment) -> str:
+def render_npi_enrichment_table_sql(enrichment_table: str, enrichment, *, npi_filter_table: str | None = None) -> str:
     """Render an unlogged full-join NPI and primary-taxonomy enrichment staging table."""
+    if npi_filter_table:
+        return (
+            f"CREATE UNLOGGED TABLE {enrichment_table} WITH (autovacuum_enabled = false) AS\n"
+            "WITH active_npis AS MATERIALIZED (\n"
+            f"    SELECT DISTINCT npi FROM ONLY {npi_filter_table} WHERE npi IS NOT NULL\n"
+            ")\n"
+            "SELECT\n"
+            "    a.npi::bigint AS npi,\n"
+            "    _npi.entity_type_code::integer AS entity_type_code,\n"
+            "    _pt.int_codes::integer[] AS primary_taxonomy_array,\n"
+            "    (_npi.npi IS NOT NULL)::boolean AS npi_exists\n"
+            "  FROM active_npis AS a\n"
+            f"  LEFT JOIN {enrichment.npi_table} AS _npi ON _npi.npi = a.npi\n"
+            "  LEFT JOIN (\n"
+            "      SELECT t.npi,\n"
+            "             array_agg(DISTINCT n.int_code ORDER BY n.int_code)\n"
+            "               FILTER (WHERE n.int_code IS NOT NULL) AS int_codes\n"
+            "        FROM active_npis AS an\n"
+            f"        JOIN {enrichment.npi_taxonomy_table} AS t ON t.npi = an.npi\n"
+            f"        JOIN {enrichment.nucc_table} AS n ON n.code = t.healthcare_provider_taxonomy_code\n"
+            "       WHERE UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'\n"
+            "         AND t.healthcare_provider_taxonomy_code IS NOT NULL\n"
+            "       GROUP BY t.npi\n"
+            "  ) AS _pt ON _pt.npi = a.npi\n"
+            " WHERE _npi.npi IS NOT NULL OR _pt.npi IS NOT NULL"
+        )
     return (
         f"CREATE UNLOGGED TABLE {enrichment_table} WITH (autovacuum_enabled = false) AS\n"
         "SELECT\n"
@@ -1140,7 +1166,7 @@ def lpt_geo_index_jobs(
 ) -> tuple[GeoIndexJob, ...]:
     """Return the six geo-search indexes ordered largest-processing-time first with per-index memory budgets."""
     gist_base = f"USING gist (geo,canonical_network_ids public.gist__intbig_ops(siglen={GIST_GN_COMPACT_SIGLEN})"
-    gist_settings = (("maintenance_work_mem", "1GB"),)
+    gist_settings = (("maintenance_work_mem", "2GB"), ("effective_cache_size", "64GB"))
     btree_settings = (("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "4"))
     specs = (
         (
@@ -1157,7 +1183,7 @@ def lpt_geo_index_jobs(
         (
             network_index,
             "USING gin (canonical_network_ids public.gin__int_ops)",
-            (("maintenance_work_mem", "2GB"), ("max_parallel_maintenance_workers", "3")),
+            (("maintenance_work_mem", "4GB"), ("max_parallel_maintenance_workers", "3")),
         ),
         (
             default_score_index,

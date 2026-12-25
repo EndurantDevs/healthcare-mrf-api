@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -50,6 +51,8 @@ _SERIAL_EXTRACT_SETTINGS: tuple[tuple[str, str], ...] = (
     ("enable_nestloop", "off"),
     ("hash_mem_multiplier", "4.0"),
 )
+_INDEX_PROBE_MAX_RAW_NPIS = 10_000
+_INDEX_PROBE_PAGE_RATIO = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,15 +283,109 @@ async def _has_extracted_parallel_waves(
     return True
 
 
+async def _has_effective_npi_btree_index(connection: Any, qualified_base: str, base_cols: frozenset[str]) -> bool:
+    """Return True when base has a valid non-partial B-tree index leading on the effective-NPI expression."""
+    uses_coalesce = "inferred_npi" in base_cols
+    index_rows = await connection.fetch(
+        """
+        SELECT pg_get_indexdef(i.indexrelid) AS definition, i.indpred IS NOT NULL AS is_partial
+          FROM pg_catalog.pg_index i
+          JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+          JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+         WHERE i.indrelid = to_regclass($1::text)
+           AND i.indisvalid
+           AND i.indisready
+           AND i.indislive
+           AND am.amname = 'btree'
+        """,
+        qualified_base,
+    )
+    for index_row in index_rows:
+        if bool(index_row["is_partial"]):
+            continue
+        index_def = re.sub(r"\s+", " ", str(index_row["definition"]).lower().replace('"', ""))
+        index_def = index_def.replace("( ", "(").replace(" )", ")")
+        if uses_coalesce:
+            if (
+                "using btree (coalesce(npi, inferred_npi))" in index_def
+                or "using btree (coalesce(npi, inferred_npi)," in index_def
+                or "using btree ((coalesce(npi, inferred_npi)))" in index_def
+            ):
+                return True
+        elif "using btree (npi)" in index_def or "using btree (npi," in index_def:
+            return True
+    return False
+
+
+async def _has_extracted_by_index_probe(
+    connection: Any,
+    inputs: OfficeExtractInputs,
+    relations: OfficeExtractRelations,
+    *,
+    started: float,
+) -> bool:
+    """Short-circuit empty or selective small raw_npis extracts via B-tree index probe instead of full-heap waves."""
+    raw_npi_count = int(await connection.fetchval(f"SELECT count(*)::bigint FROM ONLY {relations.raw_npis}") or 0)
+    if raw_npi_count == 0:
+        log_substep_elapsed(
+            "office_source_extract",
+            time.monotonic() - started,
+            metrics={"parallel": 0, "index_probe": 1, "raw_npis": 0, "site_rows": 0, "conflict_witnesses": 0},
+        )
+        return True
+    if raw_npi_count > _INDEX_PROBE_MAX_RAW_NPIS:
+        return False
+    pinned_base = await phase_address_heap(connection, inputs.layout.base)
+    base_sql = qualified_relation(pinned_base)
+    base_pages = await heap_page_count(connection, base_sql)
+    if base_pages >= OFFICE_EXTRACT_WAVE_CONFIG.min_pages and raw_npi_count * _INDEX_PROBE_PAGE_RATIO > base_pages:
+        return False
+    if not await _has_effective_npi_btree_index(connection, base_sql, inputs.base_cols):
+        return False
+    if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
+        await disable_coordinator_timeouts(connection)
+    total_site = 0
+    total_conflict = 0
+    async with build_settings_scope(
+        connection, extra_settings=(("enable_nestloop", "on"), ("hash_mem_multiplier", "4.0"))
+    ):
+        base_cte = _base_split_cte_sql(inputs, relations, base_rel_override=base_sql)
+        base_site, base_conflict = _parse_split_counts(await connection.fetchrow(base_cte), label="index-probe-base")
+        total_site += base_site
+        total_conflict += base_conflict
+        if inputs.has_nonempty_custom:
+            custom_site, custom_conflict = await _run_custom_extract_pass(
+                connection, inputs, relations, pinned_base=pinned_base
+            )
+            total_site += custom_site
+            total_conflict += custom_conflict
+    if can_commit_phase(connection):
+        await commit_phase(connection)
+    log_substep_elapsed(
+        "office_source_extract",
+        time.monotonic() - started,
+        metrics={
+            "parallel": 0,
+            "index_probe": 1,
+            "raw_npis": raw_npi_count,
+            "site_rows": total_site,
+            "conflict_witnesses": total_conflict,
+        },
+    )
+    return True
+
+
 async def extract_office_sources(
     connection: Any,
     inputs: OfficeExtractInputs,
     relations: OfficeExtractRelations,
 ) -> None:
-    """Populate site_rows and narrow conflict_witnesses via parallel CTID waves or serial fallback."""
+    """Populate site_rows and narrow conflict_witnesses via index probe, parallel CTID waves, or serial fallback."""
     started = time.monotonic()
     async with build_settings_scope(connection, extra_settings=_SERIAL_EXTRACT_SETTINGS):
         await _prepare_extract_targets(connection, relations)
+    if await _has_extracted_by_index_probe(connection, inputs, relations, started=started):
+        return
     if await _has_extracted_parallel_waves(connection, inputs, relations, started=started):
         return
     if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
