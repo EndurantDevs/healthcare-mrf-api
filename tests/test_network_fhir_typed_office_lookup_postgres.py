@@ -1025,3 +1025,100 @@ async def test_address_scan_chunk_logs_expected_metrics(serving_schema, monkeypa
             )
     err_events = [entry for entry in recorded_events if entry[0] == "address_scan_chunk"]
     assert len(err_events) == 1 and err_events[0][1] == "error" and err_events[0][2]["blocks"] == -1
+
+
+async def test_scan_partition_rows_tiers(monkeypatch):
+    """Gate 40M partitions on bounded scan-arena flush capability while preserving 12M and 4M fallbacks."""
+    bounded_cls = type(
+        "BoundedChunkedVerifier",
+        (),
+        {
+            "finish_scan": lambda self: 0,
+            "take_scan_copy_chunk": lambda self, n: (b"", 0),
+            "supports_bounded_scan_flush": staticmethod(lambda: True),
+        },
+    )
+    disabled_cls = type(
+        "DisabledBoundedVerifier",
+        (),
+        {
+            "finish_scan": lambda self: 0,
+            "take_scan_copy_chunk": lambda self, n: (b"", 0),
+            "supports_bounded_scan_flush": staticmethod(lambda: False),
+        },
+    )
+    chunked_cls = type(
+        "ChunkedVerifier",
+        (),
+        {"finish_scan": lambda self: 0, "take_scan_copy_chunk": lambda self, n: (b"", 0)},
+    )
+    legacy_cls = type("LegacyVerifier", (), {"finish_scan_copy_bytes": lambda self: (b"", 0)})
+    assert lookup._scan_partition_rows(bounded_cls) == 40_000_000
+    assert lookup._scan_partition_rows(disabled_cls) == 12_000_000
+    assert lookup._scan_partition_rows(chunked_cls) == 12_000_000
+    assert lookup._scan_partition_rows(legacy_cls) == 4_000_000
+
+    monkeypatch.setattr(lookup, "_ADDRESS_SCAN_PARTITION_ROWS", 100)
+    assert lookup._scan_partition_rows(bounded_cls) == 100
+    assert lookup._scan_partition_rows(chunked_cls) == 100
+    assert lookup._scan_partition_rows(legacy_cls) == 100
+
+
+async def _has_primary_key(connection, relation: str) -> bool:
+    return bool(
+        await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=$1::regclass AND contype='p')",
+            relation,
+        )
+    )
+
+
+async def test_requested_keys_sets_hash_mem_and_restores_on_error(serving_schema, monkeypatch):
+    """Apply hash_mem_multiplier=4.0 inside _requested_keys and restore both GUC and PK after error rollback."""
+    connection, _, _ = serving_schema
+    observed_extra_settings: list[tuple] = []
+    observed_multipliers: list[str] = []
+    orig_scope = lookup.optional_build_settings_scope
+
+    @asynccontextmanager
+    async def _recording_scope(conn, *, extra_settings=()):
+        observed_extra_settings.append(tuple(extra_settings))
+        async with orig_scope(conn, extra_settings=extra_settings):
+            observed_multipliers.append(await conn.fetchval("SHOW hash_mem_multiplier"))
+            yield
+
+    @asynccontextmanager
+    async def _failing_scope(conn, *, extra_settings=()):
+        async with orig_scope(conn, extra_settings=extra_settings):
+            assert float(await conn.fetchval("SHOW hash_mem_multiplier")) == 4.0
+            yield
+            raise RuntimeError("rollback_inside_scope")
+
+    monkeypatch.setattr(lookup, "optional_build_settings_scope", _recording_scope)
+    async with connection.transaction():
+        _address, mappings = await _fixture(connection)
+        office_names = [selected.table_names["offices"] for selected in mappings]
+        office_rels = ["pg_temp." + name for name in office_names]
+        requested = "pg_temp." + lookup.office_lookup_names(office_names[0])["office_keys"]
+        before_mult = await connection.fetchval("SHOW hash_mem_multiplier")
+        assert (
+            await lookup._requested_keys(
+                connection, office_rels, requested, defer_primary_key=True, build_primary_key=False
+            )
+            > 0
+        )
+        assert ("hash_mem_multiplier", "4.0") in observed_extra_settings[0]
+        assert float(observed_multipliers[0]) == 4.0
+        assert await connection.fetchval("SHOW hash_mem_multiplier") == before_mult
+        await connection.execute(f"TRUNCATE {requested}")
+        await lookup._ensure_requested_primary_key(connection, requested)
+        assert await _has_primary_key(connection, requested) is True
+
+        monkeypatch.setattr(lookup, "optional_build_settings_scope", _failing_scope)
+        with pytest.raises(RuntimeError, match="rollback_inside_scope"):
+            async with connection.transaction():
+                await lookup._requested_keys(
+                    connection, office_rels, requested, defer_primary_key=True, build_primary_key=False
+                )
+        assert await _has_primary_key(connection, requested) is True
+        assert await connection.fetchval("SHOW hash_mem_multiplier") == before_mult

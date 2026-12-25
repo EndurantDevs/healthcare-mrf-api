@@ -10,6 +10,8 @@ use crate::address_canon::canonicalize_address;
 use crate::network_membership_codec::COPY_HEADER;
 use rayon::prelude::*;
 
+const DEFAULT_SCAN_FLUSH_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy)]
 struct AddressFieldSpan {
     off: u32,
@@ -250,6 +252,7 @@ pub struct TypedOfficeMatchVerifier {
     requested_index: RequestedOfficeIndex,
     scan_arena: Vec<u8>,
     scan_rows: Vec<(usize, CandidateAddressRow)>,
+    scan_flush_bytes: usize,
     verified_arena: Vec<u8>,
     export_indices: Vec<u32>,
     export_cursor: usize,
@@ -259,6 +262,72 @@ impl Default for TypedOfficeMatchVerifier {
     fn default() -> Self {
         Self::new_inner()
     }
+}
+
+fn flush_pending_scan_rows_parts(
+    scan_rows: &mut Vec<(usize, CandidateAddressRow)>,
+    scan_arena: &mut Vec<u8>,
+    requested_slots: &mut [RequestedOfficeSlot],
+    verified_arena: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    if scan_rows.is_empty() {
+        scan_arena.clear();
+        return Ok(());
+    }
+    let arena: &[u8] = scan_arena;
+    let slots: &[RequestedOfficeSlot] = requested_slots;
+    let resolved: Vec<_> = scan_rows
+        .par_iter()
+        .filter_map(|&(slot_idx, candidate)| {
+            if !matches!(slots[slot_idx].state, RequestedSlotState::PendingChunk) {
+                return None;
+            }
+            let canonical = canonicalize_address(
+                candidate.fields[0].as_str(arena),
+                candidate.fields[1].as_str(arena),
+                candidate.fields[2].as_str(arena),
+                candidate.fields[3].as_str(arena),
+                candidate.fields[4].as_str(arena),
+                candidate.fields[5].as_str(arena),
+            );
+            let payload = canonical
+                .address_key
+                .as_deref()
+                .and_then(parse_uuid_str)
+                .filter(|&parsed| parsed == candidate.address_key)
+                .and(canonical.identity_key)
+                .map(|identity| (candidate.location_off, candidate.location_len, identity));
+            Some((slot_idx, payload))
+        })
+        .collect();
+
+    for (slot_idx, maybe_payload) in resolved {
+        requested_slots[slot_idx].state = match maybe_payload {
+            Some((loc_start, loc_len, identity)) => {
+                let loc_bytes =
+                    &scan_arena[loc_start as usize..loc_start as usize + loc_len as usize];
+                let loc_off = u64::try_from(verified_arena.len())
+                    .map_err(|_| "verified arena capacity exceeded")?;
+                verified_arena.extend_from_slice(loc_bytes);
+                let ident_bytes = identity.as_bytes();
+                let ident_off = u64::try_from(verified_arena.len())
+                    .map_err(|_| "verified arena capacity exceeded")?;
+                let ident_len = u32::try_from(ident_bytes.len())
+                    .map_err(|_| "canonical_identity length overflow")?;
+                verified_arena.extend_from_slice(ident_bytes);
+                RequestedSlotState::Verified(VerifiedSpan {
+                    loc_off,
+                    loc_len,
+                    ident_off,
+                    ident_len,
+                })
+            }
+            None => RequestedSlotState::RejectedSingle,
+        };
+    }
+    scan_rows.clear();
+    scan_arena.clear();
+    Ok(())
 }
 
 impl TypedOfficeMatchVerifier {
@@ -277,17 +346,28 @@ impl TypedOfficeMatchVerifier {
             requested_index: RequestedOfficeIndex::new(),
             scan_arena: Vec::new(),
             scan_rows: Vec::new(),
+            scan_flush_bytes: DEFAULT_SCAN_FLUSH_BYTES,
             verified_arena: Vec::new(),
             export_indices: Vec::new(),
             export_cursor: 0,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_scan_flush_bytes_for_test(&mut self, max_bytes: usize) {
+        self.scan_flush_bytes = max_bytes.max(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scan_arena_len_for_test(&self) -> usize {
+        self.scan_arena.len()
+    }
+
     pub fn reserve_requested_inner(&mut self, count: usize) -> Result<(), &'static str> {
         if self.scan_finalized {
             return Err("address scan already finalized");
         }
-        let capped = count.min(32_000_000);
+        let capped = count.min(40_000_000);
         self.requested_slots.reserve(capped);
         self.requested_arena.reserve(capped.saturating_mul(10));
         self.requested_index.reserve(capped);
@@ -504,6 +584,8 @@ impl TypedOfficeMatchVerifier {
         let req_index = &self.requested_index;
         let scan_arena = &mut self.scan_arena;
         let scan_rows = &mut self.scan_rows;
+        let verified_arena = &mut self.verified_arena;
+        let scan_flush_bytes = self.scan_flush_bytes;
         let result = self.scan_stream.feed(chunk, |buf, pos, eof| {
             while !*eof {
                 if buf.len() - *pos < 2 {
@@ -589,6 +671,14 @@ impl TypedOfficeMatchVerifier {
                             },
                         ));
                         slot.state = RequestedSlotState::PendingChunk;
+                        if scan_arena.len() >= scan_flush_bytes {
+                            flush_pending_scan_rows_parts(
+                                scan_rows,
+                                scan_arena,
+                                req_slots,
+                                verified_arena,
+                            )?;
+                        }
                     }
                     RequestedSlotState::PendingChunk
                     | RequestedSlotState::Verified(_)
@@ -617,60 +707,15 @@ impl TypedOfficeMatchVerifier {
             self.scan_failed = true;
             return Err(err);
         }
-        let scan_arena = &self.scan_arena;
-        let slots = &self.requested_slots;
-        let resolved: Vec<_> = self
-            .scan_rows
-            .par_iter()
-            .filter_map(|&(slot_idx, candidate)| {
-                if !matches!(slots[slot_idx].state, RequestedSlotState::PendingChunk) {
-                    return None;
-                }
-                let canonical = canonicalize_address(
-                    candidate.fields[0].as_str(scan_arena),
-                    candidate.fields[1].as_str(scan_arena),
-                    candidate.fields[2].as_str(scan_arena),
-                    candidate.fields[3].as_str(scan_arena),
-                    candidate.fields[4].as_str(scan_arena),
-                    candidate.fields[5].as_str(scan_arena),
-                );
-                let payload = canonical
-                    .address_key
-                    .as_deref()
-                    .and_then(parse_uuid_str)
-                    .filter(|&parsed| parsed == candidate.address_key)
-                    .and(canonical.identity_key)
-                    .map(|identity| (candidate.location_off, candidate.location_len, identity));
-                Some((slot_idx, payload))
-            })
-            .collect();
-
-        for (slot_idx, maybe_payload) in resolved {
-            self.requested_slots[slot_idx].state = match maybe_payload {
-                Some((loc_start, loc_len, identity)) => {
-                    let loc_bytes =
-                        &self.scan_arena[loc_start as usize..loc_start as usize + loc_len as usize];
-                    let loc_off = u64::try_from(self.verified_arena.len())
-                        .map_err(|_| "verified arena capacity exceeded")?;
-                    self.verified_arena.extend_from_slice(loc_bytes);
-                    let ident_bytes = identity.as_bytes();
-                    let ident_off = u64::try_from(self.verified_arena.len())
-                        .map_err(|_| "verified arena capacity exceeded")?;
-                    let ident_len = u32::try_from(ident_bytes.len())
-                        .map_err(|_| "canonical_identity length overflow")?;
-                    self.verified_arena.extend_from_slice(ident_bytes);
-                    RequestedSlotState::Verified(VerifiedSpan {
-                        loc_off,
-                        loc_len,
-                        ident_off,
-                        ident_len,
-                    })
-                }
-                None => RequestedSlotState::RejectedSingle,
-            };
+        if let Err(err) = flush_pending_scan_rows_parts(
+            &mut self.scan_rows,
+            &mut self.scan_arena,
+            &mut self.requested_slots,
+            &mut self.verified_arena,
+        ) {
+            self.scan_failed = true;
+            return Err(err);
         }
-        self.scan_rows.clear();
-        self.scan_arena.clear();
         self.scan_chunk_open = false;
         Ok(())
     }
@@ -807,6 +852,11 @@ impl TypedOfficeMatchVerifier {
     #[new]
     fn py_new() -> Self {
         Self::new_inner()
+    }
+
+    #[staticmethod]
+    fn supports_bounded_scan_flush() -> bool {
+        true
     }
 
     fn reserve_requested(&mut self, count: usize) -> pyo3::PyResult<()> {
