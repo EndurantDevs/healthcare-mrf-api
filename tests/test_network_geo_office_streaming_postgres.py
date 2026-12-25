@@ -50,6 +50,10 @@ class _CountingConnection(asyncpg.Connection):
         self.executed_queries.append(query)
         return await super().execute(query, *args, timeout=timeout)
 
+    async def fetchrow(self, query: str, *args, timeout: float | None = None, record_class=None):
+        self.executed_queries.append(query)
+        return await super().fetchrow(query, *args, timeout=timeout, record_class=record_class)
+
 
 class _InstrumentedPlannerFactory:
     """Wrap native OfficeKeyCopyPlanner to verify binary COPY feed, fallback drain, and finish calls."""
@@ -655,12 +659,309 @@ async def test_streaming_office_base_scan_and_lock_release(monkeypatch):
                 has_staged_premise_key=True,
             )
             assert await conn.fetchval(f"SELECT count(*) FROM {office_map}") > 0
-        base_ctas = [
-            query for query in conn.executed_queries if "base_addresses" in query and "CREATE UNLOGGED" in query
+        base_extracts = [
+            query
+            for query in conn.executed_queries
+            if "base_addresses" in query and "network_geo_search_office_site_rows" in query
         ]
-        assert len(base_ctas) == 1
+        assert len(base_extracts) == 1
         assert acquired_locks == [base_rel]
     finally:
         await probe.close()
+        await conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await conn.close()
+
+
+def _office_worker_pool_factory(dsn: str):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _factory(*, max_workers: int = 2):
+        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=max(1, max_workers))
+        try:
+            yield pool
+        finally:
+            await pool.close()
+
+    return _factory
+
+
+async def _pad_base_addresses_for_multipage_waves(conn: asyncpg.Connection, schema: str, pad_rows: int = 400) -> None:
+    """Pad base_addresses across multiple heap pages so parallel CTID waves span several shards."""
+    base_rel = f"{schema}.base_addresses"
+    pad_text = "P" * 240
+    await conn.execute(
+        f"""INSERT INTO {base_rel} (
+            location_key, npi, premise_key, address_key, entity_type, type, address_precision,
+            first_line, second_line, formatted_address, confidence_score, row_origin
+        )
+        SELECT 'lk-pad-' || idx, 9000000 + idx, '{_uuid(90)}'::uuid, '{_uuid(91)}'::uuid,
+               'npi', 'practice', 'street', $1, '', $1, 80, 'base'
+          FROM generate_series(1, $2) AS series(idx)""",
+        pad_text,
+        pad_rows,
+    )
+    await conn.execute(f"ANALYZE {base_rel}")
+
+
+async def _seed_dual_classification_and_padding(conn: asyncpg.Connection, schema: str, key_map: dict[str, str]) -> None:
+    """Seed a true dual-classification row, duplicate cross-shard witnesses, and multi-page padding."""
+    pk_other = _uuid(77)
+    ak_other_a = _uuid(78)
+    ak_other_b = _uuid(79)
+    await conn.executemany(
+        f"INSERT INTO {schema}.base_addresses VALUES "
+        "($1,$2,$3,$4::uuid,$5::uuid,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+        [
+            _make_base_row("lk-1-oa", 1001, pk_other, ak_other_a, ("700 Lake Rd", ""), 85, {"srids": ["o1"]}),
+            _make_base_row("lk-1-ob", 1001, pk_other, ak_other_b, ("700 Lake Rd", "Ste 7"), 85, {"srids": ["o2"]}),
+            _make_base_row(
+                "lk-1-dual",
+                1001,
+                pk_other,
+                key_map["ak1_ste"],
+                ("700 Lake Rd", "Suite 100"),
+                80,
+                {"row_type": "practice"},
+            ),
+        ],
+    )
+    await conn.executemany(
+        f"INSERT INTO {schema}.network_geo_search_staged VALUES ($1,$2,$3::uuid,$4::uuid,$5,$6,$7,$8,$9,$10,$11,$12)",
+        [
+            ("lk-1-oa", 1001, ak_other_a, pk_other, 41.8, -87.6, "primary", "street", 85, 85, 2, 1),
+            ("lk-1-ob", 1001, ak_other_b, pk_other, 41.8, -87.6, "primary", "street", 85, 85, 2, 1),
+        ],
+    )
+    await _pad_base_addresses_for_multipage_waves(conn, schema, pad_rows=1800)
+    await conn.execute(
+        f"INSERT INTO {schema}.base_addresses VALUES "
+        "($1,$2,$3,$4::uuid,$5::uuid,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+        *(
+            _make_base_row(
+                "lk-2-dup-witness",
+                1002,
+                None,
+                key_map["ak2_ste"],
+                ("200 Oak Ave", "Ste 10"),
+                50,
+                {"row_type": "practice"},
+            )
+        ),
+    )
+    await conn.execute(f"ANALYZE {schema}.base_addresses")
+
+
+async def _run_phased_office_build(
+    conn: asyncpg.Connection,
+    dsn: str,
+    schema: str,
+    staged_rel: str,
+    layout: CompactNetworkLayout,
+    loo_rel: str,
+    *,
+    is_held: bool = False,
+) -> list[tuple]:
+    from contextlib import nullcontext
+
+    from process.network_phase_transactions import held_phase, network_worker_pool_factory
+
+    async with phased_transaction(conn):
+        hold_ctx = held_phase(conn) if is_held else nullcontext()
+        with hold_ctx, network_worker_pool_factory(_office_worker_pool_factory(dsn)):
+            office_map = await ngs_office.build_network_geo_office_map(
+                conn,
+                schema,
+                staged_rel,
+                layout,
+                loo_scores_table=loo_rel,
+                loo_plan=None,
+                has_carried_loo=True,
+                has_staged_premise_key=True,
+            )
+        return await _fetch_office_map_rows(conn, office_map)
+
+
+def _make_wave_config(pages: int, *, wave_shards: int, divisor: int):
+    from process import network_ctid_waves as ctid_waves
+
+    return ctid_waves.CtidWaveConfig(
+        worker_count=2,
+        wave_shards=wave_shards,
+        min_pages=2,
+        work_mem="64MB",
+        extra_worker_settings=(("enable_nestloop", "off"),),
+        target_blocks_per_shard=max(1, pages // divisor),
+    )
+
+
+def _make_two_stage_rotation_repins(dsn: str, schema: str, rotations: list[str], custom_repin_inputs: list[str]):
+    active_table_names = ["base_addresses"]
+
+    async def _rotating_repin(_connection, _relation):
+        ext = await asyncpg.connect(dsn)
+        try:
+            site_tbl = f"{schema}.{ngs_office._OFFICE_SITE_ROWS_TABLE}"
+            site_exists = await ext.fetchval("SELECT to_regclass($1) IS NOT NULL", site_tbl)
+            committed = int(await ext.fetchval(f"SELECT count(*) FROM {site_tbl}") or 0) if site_exists else 0
+            if active_table_names[0] == "base_addresses" and committed > 0:
+                await ext.execute(f"ALTER TABLE {schema}.base_addresses RENAME TO base_addresses_rot1")
+                await ext.execute(f"CREATE UNLOGGED TABLE {schema}.base_addresses (LIKE {schema}.base_addresses_rot1)")
+                active_table_names[0] = "base_addresses_rot1"
+                rotations.append("mid_wave")
+        finally:
+            await ext.close()
+        return CompactAddressRelation(schema, active_table_names[0])
+
+    async def _custom_repin(_connection, relation):
+        if active_table_names[0] == "base_addresses_rot1":
+            custom_repin_inputs.append(relation.table_name)
+            ext = await asyncpg.connect(dsn)
+            try:
+                await ext.execute(f"ALTER TABLE {schema}.base_addresses_rot1 RENAME TO base_addresses_rot2")
+                await ext.execute(
+                    f"CREATE UNLOGGED TABLE {schema}.base_addresses_rot1 (LIKE {schema}.base_addresses_rot2)"
+                )
+                active_table_names[0] = "base_addresses_rot2"
+                rotations.append("pre_custom")
+            finally:
+                await ext.close()
+        return CompactAddressRelation(schema, active_table_names[0])
+
+    return _rotating_repin, _custom_repin
+
+
+@pytest.mark.asyncio
+async def test_parallel_office_extract_matches_serial_and_oracle_with_dual_classification(monkeypatch):
+    """Parallel CTID-wave extraction matches serial and legacy oracle bit-for-bit across dual-class and custom rows."""
+    from process import network_ctid_waves as ctid_waves
+    from process import network_geo_search_office_parallel as office_par
+
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    cand_id = uuid4()
+    schema = f"network_candidate_{cand_id.hex}"
+    try:
+        await conn.execute(f"CREATE SCHEMA {schema}")
+        layout, staged_rel, loo_rel, key_map = await _seed_rich_parity_fixture(conn, cand_id, schema)
+        await _seed_dual_classification_and_padding(conn, schema, key_map)
+        pages = await ctid_waves.heap_page_count(conn, f"{schema}.base_addresses")
+        assert pages >= 32
+        monkeypatch.setattr(
+            office_par, "OFFICE_EXTRACT_WAVE_CONFIG", _make_wave_config(pages, wave_shards=4, divisor=8)
+        )
+
+        observed_events: list[dict] = []
+        orig_log = office_par.log_substep_elapsed
+
+        def _capture_log(label, elapsed_s, *, outcome="ok", metrics=None):
+            if label == "office_source_extract":
+                observed_events.append({"outcome": outcome, **(metrics or {})})
+            orig_log(label, elapsed_s, outcome=outcome, metrics=metrics)
+
+        monkeypatch.setattr(office_par, "log_substep_elapsed", _capture_log)
+        par_rows = await _run_phased_office_build(conn, dsn, schema, staged_rel, layout, loo_rel)
+        assert observed_events and observed_events[-1]["parallel"] == 1 and observed_events[-1]["shards"] >= 8
+
+        ser_rows = await _run_phased_office_build(conn, dsn, schema, staged_rel, layout, loo_rel, is_held=True)
+        assert observed_events[-1]["parallel"] == 0
+        assert par_rows == ser_rows == await _run_reference_oracle(conn, schema, staged_rel, loo_rel, layout)
+
+        no_custom_layout = CompactNetworkLayout(layout.ref_map, layout.base, layout.artifacts, custom=None)
+        nc_rows = await _run_phased_office_build(conn, dsn, schema, staged_rel, no_custom_layout, loo_rel)
+        assert nc_rows and nc_rows != par_rows
+    finally:
+        await conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_office_extract_follows_mid_wave_and_post_wave_rotation(monkeypatch):
+    """Parallel office extraction follows address-heap cutover both mid-wave and immediately before custom pass."""
+    from process import network_ctid_waves as ctid_waves
+    from process import network_geo_search_office_parallel as office_par
+
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    cand_id = uuid4()
+    schema = f"network_candidate_{cand_id.hex}"
+    try:
+        await conn.execute(f"CREATE SCHEMA {schema}")
+        layout, staged_rel, loo_rel, key_map = await _seed_rich_parity_fixture(conn, cand_id, schema)
+        await _seed_dual_classification_and_padding(conn, schema, key_map)
+        oracle_rows = await _run_reference_oracle(conn, schema, staged_rel, loo_rel, layout)
+        pages = await ctid_waves.heap_page_count(conn, f"{schema}.base_addresses")
+        assert pages >= 32
+        monkeypatch.setattr(
+            office_par, "OFFICE_EXTRACT_WAVE_CONFIG", _make_wave_config(pages, wave_shards=2, divisor=8)
+        )
+
+        rotations: list[str] = []
+        custom_repin_inputs: list[str] = []
+        mid_repin, custom_repin = _make_two_stage_rotation_repins(dsn, schema, rotations, custom_repin_inputs)
+        monkeypatch.setattr(ctid_waves, "phase_address_heap", mid_repin)
+        monkeypatch.setattr(office_par, "phase_address_heap", custom_repin)
+
+        actual_rows = await _run_phased_office_build(conn, dsn, schema, staged_rel, layout, loo_rel)
+        assert rotations == ["mid_wave", "pre_custom"]
+        assert custom_repin_inputs == ["base_addresses_rot1"]
+        assert actual_rows == oracle_rows
+    finally:
+        await conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_office_extract_mismatch_cleans_up_and_resumes_cleanly(monkeypatch):
+    """Count mismatch fails without falling back to serial, cleans up all office stages, and resumes cleanly."""
+    from process import network_ctid_waves as ctid_waves
+    from process import network_geo_search_office_parallel as office_par
+
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    cand_id = uuid4()
+    schema = f"network_candidate_{cand_id.hex}"
+    try:
+        await conn.execute(f"CREATE SCHEMA {schema}")
+        layout, staged_rel, loo_rel, key_map = await _seed_rich_parity_fixture(conn, cand_id, schema)
+        await _pad_base_addresses_for_multipage_waves(conn, schema, pad_rows=1800)
+        oracle_rows = await _run_reference_oracle(conn, schema, staged_rel, loo_rel, layout)
+        pages = await ctid_waves.heap_page_count(conn, f"{schema}.base_addresses")
+        assert pages >= 32
+        monkeypatch.setattr(
+            office_par, "OFFICE_EXTRACT_WAVE_CONFIG", _make_wave_config(pages, wave_shards=4, divisor=8)
+        )
+
+        real_wave_rows = office_par.run_address_ctid_wave_rows
+
+        async def _corrupted_shard_rows(*args, **kwargs):
+            outcome, rows = await real_wave_rows(*args, **kwargs)
+            corrupted_rows = [{**rows[0], "site_rows": int(rows[0]["site_rows"]) + 999}, *rows[1:]]
+            return outcome, corrupted_rows
+
+        with monkeypatch.context() as patch:
+            patch.setattr(office_par, "run_address_ctid_wave_rows", _corrupted_shard_rows)
+            with pytest.raises(RuntimeError, match="count mismatch"):
+                await _run_phased_office_build(conn, dsn, schema, staged_rel, layout, loo_rel)
+
+        expected_stages = {
+            "network_geo_search_office_sv_dedup",
+            "network_geo_search_office_conflict_witnesses",
+            *ngs_office.OFFICE_STAGE_TABLES,
+        }
+        assert {"network_geo_search_office_sv_dedup", "network_geo_search_office_conflict_witnesses"} <= set(
+            ngs_office.OFFICE_STAGE_TABLES
+        )
+        leftover = await conn.fetch(
+            "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename = ANY($2::text[])",
+            schema,
+            sorted(expected_stages),
+        )
+        assert leftover == []
+
+        resumed_rows = await _run_phased_office_build(conn, dsn, schema, staged_rel, layout, loo_rel)
+        assert resumed_rows == oracle_rows
+        _assert_expected_office_map(resumed_rows, key_map)
+    finally:
         await conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         await conn.close()
