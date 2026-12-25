@@ -6,7 +6,7 @@ import types
 import pytest
 import sanic.exceptions
 
-from api.endpoint.issuer import get_issuer_data, get_issuers, _row_to_dict
+from api.endpoint.issuer import _row_to_dict, get_issuer_data, get_issuers
 
 
 class FakeRow(dict):
@@ -47,9 +47,7 @@ class FakeSession:
 async def test_get_issuer_data_not_found(monkeypatch):
     with pytest.raises(sanic.exceptions.NotFound):
         await get_issuer_data(
-            types.SimpleNamespace(
-                ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult([])]))
-            ),
+            types.SimpleNamespace(ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult([])]))),
             "999",
         )
 
@@ -100,9 +98,7 @@ async def test_get_issuer_data(monkeypatch):
         ]
     )
 
-    response = await get_issuer_data(
-        types.SimpleNamespace(ctx=types.SimpleNamespace(sa_session=session)), "1001"
-    )
+    response = await get_issuer_data(types.SimpleNamespace(ctx=types.SimpleNamespace(sa_session=session)), "1001")
     issuer_data_payload = json.loads(response.body)
     assert issuer_data_payload["import_errors"] == 2
     assert issuer_data_payload["plans_count"] == 1
@@ -114,9 +110,7 @@ async def test_get_issuer_data(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_get_issuer_data_deduplicates_plan_rows_without_network_data():
-    issuer_row = FakeRow(
-        {"issuer_id": 1001, "issuer_name": "Issuer", "state": "WI"}
-    )
+    issuer_row = FakeRow({"issuer_id": 1001, "issuer_name": "Issuer", "state": "WI"})
     plan_row = FakeRow(
         {
             "plan_id": "P123",
@@ -151,16 +145,17 @@ async def test_get_issuer_data_deduplicates_plan_rows_without_network_data():
 async def test_get_issuers_not_found(monkeypatch):
     with pytest.raises(sanic.exceptions.NotFound):
         await get_issuers(
-            types.SimpleNamespace(
-                args={}, ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult([])]))
-            ),
+            types.SimpleNamespace(args={}, ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult([])]))),
             None,
         )
 
 
 @pytest.mark.asyncio
 async def test_get_issuers(monkeypatch):
-    issuer_rows = [FakeRow({"issuer_id": 1, "issuer_name": "A", "state": "WI"}), FakeRow({"issuer_id": 2, "issuer_name": "B", "state": "WI"})]
+    issuer_rows = [
+        FakeRow({"issuer_id": 1, "issuer_name": "A", "state": "WI"}),
+        FakeRow({"issuer_id": 2, "issuer_name": "B", "state": "WI"}),
+    ]
     error_rows = [(1, 2), (2, 3)]
     plan_rows = [(1, 5), (2, 6)]
 
@@ -172,9 +167,7 @@ async def test_get_issuers(monkeypatch):
         ]
     )
 
-    response = await get_issuers(
-        types.SimpleNamespace(args={}, ctx=types.SimpleNamespace(sa_session=session)), None
-    )
+    response = await get_issuers(types.SimpleNamespace(args={}, ctx=types.SimpleNamespace(sa_session=session)), None)
     payload = json.loads(response.body)
     assert len(payload) == 2
     assert payload[0]["import_errors"] == 2
@@ -186,16 +179,11 @@ async def test_get_issuers_with_state():
     issuer_rows = [FakeRow({"issuer_id": 1, "issuer_name": "A", "state": "WI"})]
     error_rows = [(1, 2)]
     plan_rows = [(1, 5)]
-    session = FakeSession(
-        [FakeResult(issuer_rows), FakeResult(error_rows), FakeResult(plan_rows)]
-    )
-    response = await get_issuers(
-        types.SimpleNamespace(args={}, ctx=types.SimpleNamespace(sa_session=session)), "wi"
-    )
+    session = FakeSession([FakeResult(issuer_rows), FakeResult(error_rows), FakeResult(plan_rows)])
+    response = await get_issuers(types.SimpleNamespace(args={}, ctx=types.SimpleNamespace(sa_session=session)), "wi")
     payload = json.loads(response.body)
     assert payload[0]["plan_count"] == 5
     assert payload[0]["import_errors"] == 2
-
 
 
 @pytest.mark.asyncio
@@ -206,9 +194,7 @@ async def test_get_issuers_supports_state_query_text_and_pagination():
     ]
     error_rows = [(1, 2), (2, 0)]
     plan_rows = [(1, 5), (2, 3)]
-    session = FakeSession(
-        [FakeResult(issuer_rows), FakeResult(error_rows), FakeResult(plan_rows)]
-    )
+    session = FakeSession([FakeResult(issuer_rows), FakeResult(error_rows), FakeResult(plan_rows)])
     request = types.SimpleNamespace(
         args={"state": "ny", "q": "alpha", "page": "1", "limit": "1"},
         ctx=types.SimpleNamespace(sa_session=session),
@@ -235,9 +221,7 @@ async def test_get_issuers_not_found_after_q_filter():
     issuer_rows = [FakeRow({"issuer_id": 1, "issuer_name": "Alpha Health", "state": "NY"})]
     error_rows = [(1, 0)]
     plan_rows = [(1, 1)]
-    session = FakeSession(
-        [FakeResult(issuer_rows), FakeResult(error_rows), FakeResult(plan_rows)]
-    )
+    session = FakeSession([FakeResult(issuer_rows), FakeResult(error_rows), FakeResult(plan_rows)])
     request = types.SimpleNamespace(
         args={"q": "does-not-exist"},
         ctx=types.SimpleNamespace(sa_session=session),
@@ -330,3 +314,87 @@ async def test_get_issuers_missing_session():
     request = types.SimpleNamespace(ctx=types.SimpleNamespace(sa_session=None), args={})
     with pytest.raises(RuntimeError):
         await get_issuers(request, None)
+
+
+@pytest.mark.asyncio
+async def test_get_issuer_data_falls_back_to_plans_and_marketing_attribute():
+    plan_row = FakeRow(
+        {
+            "plan_id": "20001OH0010001",
+            "year": 2027,
+            "issuer_id": 20001,
+            "state": "OH",
+            "plan_id_type": "HMO",
+            "marketing_name": "Synthetic Care Gold",
+            "summary_url": None,
+            "marketing_url": None,
+            "formulary_url": None,
+            "plan_contact": None,
+            "network": None,
+            "benefits": None,
+            "last_updated_on": None,
+            "checksum": 1,
+            "network_checksum": None,
+            "network_tier_value": None,
+        }
+    )
+    session = FakeSession(
+        [
+            FakeResult([]),
+            FakeResult([plan_row]),
+            FakeResult(scalar_value="Synthetic Care Health"),
+            FakeResult(scalar_value=0),
+            FakeResult([]),
+            FakeResult([]),
+        ]
+    )
+    response = await get_issuer_data(
+        types.SimpleNamespace(ctx=types.SimpleNamespace(sa_session=session)),
+        "20001",
+    )
+    issuer_payload = json.loads(response.body)
+    assert response.status == 200
+    assert issuer_payload["issuer_id"] == 20001
+    assert issuer_payload["state"] == "OH"
+    assert issuer_payload["issuer_name"] == "Synthetic Care Health"
+    assert issuer_payload["issuer_marketing_name"] == "Synthetic Care Health"
+    assert issuer_payload["plans_count"] == 1
+    assert issuer_payload["plans"][0]["plan_id"] == "20001OH0010001"
+
+
+@pytest.mark.asyncio
+async def test_get_issuer_data_falls_back_to_generated_name_without_attribute():
+    plan_row = FakeRow(
+        {
+            "plan_id": "20002VA0010001",
+            "year": 2026,
+            "issuer_id": 20002,
+            "state": "VA",
+            "marketing_name": "Synthetic Dental",
+            "network": None,
+            "network_checksum": None,
+            "network_tier_value": None,
+        }
+    )
+    session = FakeSession(
+        [
+            FakeResult([]),
+            FakeResult([plan_row]),
+            FakeResult(scalar_value=None),
+            FakeResult(scalar_value=1),
+            FakeResult([]),
+            FakeResult([]),
+        ]
+    )
+    response = await get_issuer_data(
+        types.SimpleNamespace(ctx=types.SimpleNamespace(sa_session=session)),
+        "20002",
+    )
+    issuer_payload = json.loads(response.body)
+    assert response.status == 200
+    assert issuer_payload["issuer_id"] == 20002
+    assert issuer_payload["state"] == "VA"
+    assert issuer_payload["issuer_name"] == "Issuer 20002"
+    assert issuer_payload["issuer_marketing_name"] == ""
+    assert issuer_payload["import_errors"] == 1
+    assert issuer_payload["plans_count"] == 1

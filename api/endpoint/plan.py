@@ -1448,6 +1448,16 @@ async def get_price_plans_bulk(request):
     )
 
 
+def _fallback_issuer_name_from_attributes(attributes: Any) -> Optional[str]:
+    if not isinstance(attributes, dict):
+        return None
+    marketing_attr = attributes.get("IssuerMarketPlaceMarketingName")
+    raw_name = marketing_attr.get("attr_value") if isinstance(marketing_attr, dict) else marketing_attr
+    if isinstance(raw_name, str) and raw_name.strip():
+        return raw_name.strip()
+    return None
+
+
 def _path_plan_year(year):
     """Return the plan year named by a URL path value; any other value names no plan."""
     if not (year.isascii() and year.isdecimal() and len(year) == 4):
@@ -1685,5 +1695,11 @@ async def get_plan(request, plan_id, year=None, variant=None):
 
     plan_data["attributes"] = _normalize_attribute_map(plan_data.get("attributes"))
     plan_data["variant_attributes"] = _normalize_attribute_map(plan_data.get("variant_attributes"))
+    if not plan_data.get("issuer_name"):
+        fallback_issuer_name = _fallback_issuer_name_from_attributes(
+            plan_data.get("variant_attributes")
+        ) or _fallback_issuer_name_from_attributes(plan_data.get("attributes"))
+        if fallback_issuer_name:
+            plan_data["issuer_name"] = fallback_issuer_name
 
     return response.json(plan_data, default=str)
