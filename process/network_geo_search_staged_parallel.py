@@ -42,8 +42,8 @@ from process.registry_network_import_progress import log_substep_elapsed
 
 NET_AGG_TABLE = "network_geo_search_net_agg"
 _STAGED_WAVE_CONFIG = CtidWaveConfig(
-    worker_count=4,
-    wave_shards=16,
+    worker_count=6,
+    wave_shards=24,
     min_pages=64,
     work_mem="256MB",
     extra_worker_settings=(("enable_hashjoin", "off"), ("enable_mergejoin", "off")),
@@ -96,7 +96,7 @@ def _multi_artifact_net_agg_sql(net_agg: str, layout: CompactNetworkLayout) -> s
             )
     union_sql = " UNION ALL ".join(arms)
     return (
-        f"CREATE UNLOGGED TABLE {net_agg} AS "
+        f"CREATE UNLOGGED TABLE {net_agg} WITH (autovacuum_enabled = false) AS "
         f"SELECT location_key, array_agg(DISTINCT network_id ORDER BY network_id) AS canonical_network_ids "
         f"FROM ({union_sql}) combined GROUP BY location_key"
     )

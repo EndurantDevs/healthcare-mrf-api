@@ -556,6 +556,8 @@ async def _assert_geo_search_layout_parity(conn, dsn: str, fx: _WaveFixture, cop
 @pytest.mark.asyncio
 async def test_parallel_geo_search_staged_matches_serial_single_and_multi_artifact(monkeypatch):
     """Verify parallel geo_search staging matches serial across single-artifact v2 and multi-artifact v1."""
+    assert staged_parallel._STAGED_WAVE_CONFIG.worker_count == 6
+    assert staged_parallel._STAGED_WAVE_CONFIG.wave_shards == 24
     dsn = _test_dsn()
     async with _wave_fixture(dsn) as (conn, fx):
         copy_target = MembershipCopyTarget(
@@ -996,22 +998,23 @@ async def test_ctid_wave_follows_rotated_address_heap_mid_wave(monkeypatch):
             f"INSERT INTO \"{schema_name}\".heap_v1 SELECT i, repeat('X', 300) FROM generate_series(1, 2000) i;"
             f'CREATE UNLOGGED TABLE "{schema_name}".collected (id integer NOT NULL);'
         )
-        rotation_by_flag = {"done": False}
+        pre_rotation_counts: list[int] = []
 
         async def _rotating_phase_heap(connection, relation):
-            if not rotation_by_flag["done"] and relation.table_name == "heap_v1":
-                rotation_by_flag["done"] = True
+            if relation.table_name != "heap_v1":
                 return relation
-            if relation.table_name == "heap_v1":
-                # Execute atomic cutover rename on an external connection between waves (proves 0 lock hold!).
-                ext_conn = await asyncpg.connect(dsn)
-                try:
-                    if await ext_conn.fetchval(f"SELECT to_regclass('\"{schema_name}\".heap_v1_retained') IS NULL"):
-                        await ext_conn.execute(f'ALTER TABLE "{schema_name}".heap_v1 RENAME TO heap_v1_retained')
-                finally:
-                    await ext_conn.close()
-                return CompactAddressRelation(schema_name, "heap_v1_retained")
-            return relation
+            ext_conn = await asyncpg.connect(dsn)
+            try:
+                committed_rows = int(await ext_conn.fetchval(f'SELECT count(*) FROM "{schema_name}".collected') or 0)
+                if committed_rows == 0:
+                    return relation
+                # Execute atomic cutover rename on an external connection between completed waves (proves 0 lock hold!).
+                if await ext_conn.fetchval(f"SELECT to_regclass('\"{schema_name}\".heap_v1_retained') IS NULL"):
+                    pre_rotation_counts.append(committed_rows)
+                    await ext_conn.execute(f'ALTER TABLE "{schema_name}".heap_v1 RENAME TO heap_v1_retained')
+            finally:
+                await ext_conn.close()
+            return CompactAddressRelation(schema_name, "heap_v1_retained")
 
         monkeypatch.setattr(ctid_waves, "phase_address_heap", _rotating_phase_heap)
         cfg = ctid_waves.CtidWaveConfig(worker_count=2, wave_shards=4, min_pages=4, work_mem="64MB")
@@ -1026,6 +1029,9 @@ async def test_ctid_wave_follows_rotated_address_heap_mid_wave(monkeypatch):
                 config=cfg,
             )
         assert outcome.used_parallel is True
+        assert len(outcome.wave_durations_s) >= 2
+        assert len(pre_rotation_counts) == 1
+        assert 0 < pre_rotation_counts[0] < 2000
         assert outcome.final_base == CompactAddressRelation(schema_name, "heap_v1_retained")
         assert outcome.total_rows == 2000
         distinct_ids = await conn.fetchval(f'SELECT count(DISTINCT id) FROM "{schema_name}".collected')
