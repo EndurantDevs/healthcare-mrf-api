@@ -7,6 +7,9 @@ mod direct;
 #[cfg(test)]
 mod direct_tests;
 mod direct_v2;
+mod direct_v3;
+#[cfg(test)]
+mod direct_v3_tests;
 mod encode;
 #[cfg(feature = "python")]
 mod py;
@@ -26,7 +29,6 @@ use dict::{
     NO_FIVE_DIGIT, NO_NPI, NO_STATE,
 };
 pub(crate) use direct::decode_pg_int4_array;
-use direct::decode_v2_office_ids_into_net;
 pub use encode::StatsCopyOutputs;
 
 pub(crate) const PG_INT4_OID: i32 = 23;
@@ -52,10 +54,12 @@ pub struct NetworkStatsAggregator {
     pub(crate) states: StateDict,
     pub(crate) addrs: AddrInterner,
     pub(crate) offices: OfficeDict,
-    office_idx_by_dict_id: Vec<u32>,
+    pub(crate) office_idx_by_dict_id: Vec<u32>,
     pub(crate) nets: NetDict,
     slice_map: SliceNetMap,
-    edges_by_net: Vec<Vec<u32>>,
+    pub(crate) edges_by_net: Vec<Vec<u32>>,
+    pub(crate) edge_reserve_hints: FastHashMap<i32, u32>,
+    pub(crate) edge_reserve_budget_remaining: usize,
     pub(crate) po_by_net_idx: Vec<Vec<u32>>,
     pub(crate) po_needs_sort: bool,
     pub(crate) tax_stream: CopyStreamState,
@@ -64,18 +68,22 @@ pub struct NetworkStatsAggregator {
     pub(crate) npi_entity_stream: CopyStreamState,
     pub(crate) npi_tax_stream: CopyStreamState,
     pub(crate) npi_tax_raw_stream: CopyStreamState,
+    pub(crate) npi_tax_primary_stream: CopyStreamState,
+    pub(crate) npi_tax_nonprimary_po_stream: CopyStreamState,
     pub(crate) office_stream: CopyStreamState,
     pub(crate) office_raw_stream: CopyStreamState,
     pub(crate) office_raw_v2_stream: CopyStreamState,
-    dict_stream: CopyStreamState,
+    pub(crate) office_indexed_v2_stream: CopyStreamState,
+    pub(crate) dict_stream: CopyStreamState,
     slice_ref_stream: CopyStreamState,
-    slice_v2_stream: CopyStreamState,
+    pub(crate) slice_v2_stream: CopyStreamState,
     po_stream: CopyStreamState,
     pub(crate) po_text_stream: CopyStreamState,
     edge_stream: CopyStreamState,
     active_artifact_idx: Option<u16>,
-    uses_v1_slices: bool,
-    uses_v2_slices: bool,
+    pub(crate) uses_v1_slices: bool,
+    pub(crate) uses_v2_slices: bool,
+    pub(crate) uses_indexed_v2_offices: bool,
     pub(crate) uses_direct_mode: bool,
     pub(crate) npi_refs_finalized: bool,
     pub(crate) npi_tax_entries: Vec<u64>,
@@ -116,6 +124,8 @@ impl NetworkStatsAggregator {
             nets: NetDict::default(),
             slice_map: SliceNetMap::default(),
             edges_by_net: Vec::new(),
+            edge_reserve_hints: FastHashMap::default(),
+            edge_reserve_budget_remaining: direct_v3::MAX_RESERVE_TOTAL_EDGES,
             po_by_net_idx: Vec::new(),
             po_needs_sort: false,
             tax_stream: CopyStreamState::default(),
@@ -124,9 +134,12 @@ impl NetworkStatsAggregator {
             npi_entity_stream: CopyStreamState::default(),
             npi_tax_stream: CopyStreamState::default(),
             npi_tax_raw_stream: CopyStreamState::default(),
+            npi_tax_primary_stream: CopyStreamState::default(),
+            npi_tax_nonprimary_po_stream: CopyStreamState::default(),
             office_stream: CopyStreamState::default(),
             office_raw_stream: CopyStreamState::default(),
             office_raw_v2_stream: CopyStreamState::default(),
+            office_indexed_v2_stream: CopyStreamState::default(),
             dict_stream: CopyStreamState::default(),
             slice_ref_stream: CopyStreamState::default(),
             slice_v2_stream: CopyStreamState::default(),
@@ -136,6 +149,7 @@ impl NetworkStatsAggregator {
             active_artifact_idx: None,
             uses_v1_slices: false,
             uses_v2_slices: false,
+            uses_indexed_v2_offices: false,
             uses_direct_mode: false,
             npi_refs_finalized: false,
             npi_tax_entries: Vec::new(),
@@ -267,7 +281,10 @@ impl NetworkStatsAggregator {
 
     pub fn feed_office_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
         self.require_not_finished()?;
-        if self.office_raw_stream.is_started() || self.office_raw_v2_stream.is_started() {
+        if self.office_raw_stream.is_started()
+            || self.office_raw_v2_stream.is_started()
+            || self.office_indexed_v2_stream.is_started()
+        {
             return Err("cannot mix legacy and direct office COPY streams");
         }
         let tax_map = &self.tax_map;
@@ -442,6 +459,12 @@ impl NetworkStatsAggregator {
 
     pub fn feed_po_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
         self.require_not_finished()?;
+        if self.po_text_stream.is_started()
+            || self.npi_tax_primary_stream.is_started()
+            || self.npi_tax_nonprimary_po_stream.is_started()
+        {
+            return Err("cannot mix legacy and direct provider_only COPY streams");
+        }
         let nets = &mut self.nets;
         let npis = &mut self.npis;
         let po_by_net_idx = &mut self.po_by_net_idx;
@@ -560,6 +583,9 @@ impl NetworkStatsAggregator {
         if self.uses_v1_slices {
             return Err("cannot mix v2 office_dict stream with v1 slice streams");
         }
+        if self.uses_indexed_v2_offices {
+            return Err("cannot mix indexed office v2 stream with office_dict stream");
+        }
         if self.offices.is_key_index_dropped() {
             return Err("office key index already dropped");
         }
@@ -613,53 +639,6 @@ impl NetworkStatsAggregator {
         Ok(())
     }
 
-    pub fn feed_slice_v2_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
-        self.require_not_finished()?;
-        if self.uses_v1_slices {
-            return Err("cannot mix v2 slice stream with v1 slice streams");
-        }
-        self.uses_v2_slices = true;
-        let nets = &mut self.nets;
-        let office_idx_by_dict_id = &self.office_idx_by_dict_id;
-        let edges_by_net = &mut self.edges_by_net;
-        let int_scratch = &mut self.int_scratch;
-        self.slice_v2_stream.feed(chunk, |buf, pos, eof| {
-            while !*eof {
-                if buf.len() - *pos < 2 {
-                    break;
-                }
-                let start = *pos;
-                let field_count = read_be_i16(buf, start);
-                if field_count == -1 {
-                    *pos += 2;
-                    *eof = true;
-                    break;
-                }
-                if field_count != 2 {
-                    return Err("expected 2 columns in network_slice_ref v2 COPY stream");
-                }
-                *pos += 2;
-                let Some(network_id) = require_i32_field(buf, pos)? else {
-                    *pos = start;
-                    break;
-                };
-                let Some(ids_raw) = require_non_null_field(buf, pos)? else {
-                    *pos = start;
-                    break;
-                };
-                let net_idx = nets.intern(network_id)?;
-                let net_edges = ensure_net_slot(edges_by_net, net_idx);
-                decode_v2_office_ids_into_net(
-                    ids_raw,
-                    office_idx_by_dict_id,
-                    net_edges,
-                    int_scratch,
-                )?;
-            }
-            Ok(())
-        })
-    }
-
     fn require_batch_ready(&self) -> Result<(), &'static str> {
         self.require_not_finished()?;
         if self.active_artifact_idx.is_some() {
@@ -687,7 +666,11 @@ impl NetworkStatsAggregator {
             self.office_stream.require_complete()?;
         }
         if self.uses_v2_slices {
-            self.dict_stream.require_complete()?;
+            if self.uses_indexed_v2_offices {
+                self.office_indexed_v2_stream.require_complete()?;
+            } else {
+                self.dict_stream.require_complete()?;
+            }
             self.slice_v2_stream.require_complete()?;
         } else {
             self.slice_ref_stream.require_complete()?;
@@ -711,6 +694,8 @@ impl NetworkStatsAggregator {
 
         // Take and release all per-batch network/edge state so peak memory stays bounded per batch.
         self.slice_map.clear();
+        self.edge_reserve_hints.clear();
+        self.edge_reserve_budget_remaining = direct_v3::MAX_RESERVE_TOTAL_EDGES;
         self.slice_ref_stream.reset();
         self.slice_v2_stream.reset();
         self.po_stream.reset();
@@ -745,6 +730,8 @@ impl NetworkStatsAggregator {
         self.npis.drop_lookup_index();
         self.spec_sets.drop_lookup_index();
         self.slice_map.clear();
+        self.edge_reserve_hints = FastHashMap::default();
+        self.edge_reserve_budget_remaining = 0;
         self.artifact_by_uuid = FastHashMap::default();
         self.npi_tax_entries = Vec::new();
         self.unknown_geo_tax_codes = FastHashMap::default();

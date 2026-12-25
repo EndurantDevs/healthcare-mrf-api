@@ -74,8 +74,9 @@ _COPY_CONSUMER_BUFFER_BYTES = 512 * 1024
 class _BufferedCopyConsumer:
     """Keep at most one off-loop consumer batch in flight with bounded buffering."""
 
-    def __init__(self, consume):
+    def __init__(self, consume, *, buffer_bytes: int | None = None):
         self._consume = consume
+        self._buffer_bytes = _COPY_CONSUMER_BUFFER_BYTES if buffer_bytes is None else max(1, int(buffer_bytes))
         self._buffer = bytearray()
         self._task = None
         self.errors = []
@@ -110,7 +111,7 @@ class _BufferedCopyConsumer:
         if self.errors:
             return
         self._buffer.extend(packet)
-        if len(self._buffer) >= _COPY_CONSUMER_BUFFER_BYTES:
+        if len(self._buffer) >= self._buffer_bytes:
             await self.flush()
 
     async def finish(self):
@@ -130,9 +131,9 @@ class _BufferedCopyConsumer:
             return
 
 
-async def copy_from_query_to_consumer(connection, query, *arguments, consume):
+async def copy_from_query_to_consumer(connection, query, *arguments, consume, buffer_bytes: int | None = None):
     """Stream one binary COPY query into a consumer off the event loop with bounded buffering."""
-    consumer = _BufferedCopyConsumer(consume)
+    consumer = _BufferedCopyConsumer(consume, buffer_bytes=buffer_bytes)
     try:
         await drain_operation(
             connection.copy_from_query(query, *arguments, output=consumer.write_packet, format="binary"),

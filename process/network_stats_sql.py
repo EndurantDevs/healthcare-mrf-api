@@ -51,6 +51,8 @@ OFFICE_STAGE = "_stats_office_stage"
 BATCH_NETWORKS_STAGE = "_stats_batch_networks"
 BATCH_OFFICES_STAGE = "_stats_batch_offices"
 BATCH_STATES_STAGE = "_stats_batch_states"
+DIRTY_NETWORKS_STAGE = "_stats_dirty_networks"
+DIRTY_OFFICES_STAGE = "_stats_dirty_offices"
 
 STAGE_TABLES = (
     TAX_MAP_STAGE,
@@ -61,6 +63,8 @@ STAGE_TABLES = (
     BATCH_NETWORKS_STAGE,
     BATCH_OFFICES_STAGE,
     BATCH_STATES_STAGE,
+    DIRTY_NETWORKS_STAGE,
+    DIRTY_OFFICES_STAGE,
 )
 
 SUMMARY_COLUMNS = (

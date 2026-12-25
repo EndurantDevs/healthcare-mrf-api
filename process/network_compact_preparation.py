@@ -178,6 +178,15 @@ async def _validated_slices(
     return report, slices
 
 
+def _delta_options_by_name(predecessor_context, readiness_extras) -> dict[str, object]:
+    options_by_name: dict[str, object] = {}
+    if predecessor_context is not None:
+        options_by_name["predecessor_context"] = predecessor_context
+    if readiness_extras is not None:
+        options_by_name["readiness_extras"] = readiness_extras
+    return options_by_name
+
+
 async def _prepare_geo_search_and_stats(
     connection,
     copy_target,
@@ -193,11 +202,8 @@ async def _prepare_geo_search_and_stats(
 
     overlapped_stats_layouts = []
     overlapped_stats_batches = []
-    geo_options_by_name = {"control_schema": control_schema}
-    if predecessor_context is not None:
-        geo_options_by_name["predecessor_context"] = predecessor_context
-    if readiness_extras is not None:
-        geo_options_by_name["readiness_extras"] = readiness_extras
+    delta_options_by_name = _delta_options_by_name(predecessor_context, readiness_extras)
+    geo_options_by_name = {"control_schema": control_schema, **delta_options_by_name}
     if has_independent_stats and current_worker_pool_factory() is not None and can_commit_phase(connection):
 
         async def _populate_overlapped_stats(check_abort) -> None:
@@ -205,7 +211,7 @@ async def _prepare_geo_search_and_stats(
             from process.network_stats import populate_network_stats_tables, stats_index_jobs
 
             await populate_network_stats_tables(
-                connection, copy_target, layout, is_overlapped=True, check_abort=check_abort
+                connection, copy_target, layout, is_overlapped=True, check_abort=check_abort, **delta_options_by_name
             )
             overlapped_stats_layouts.append(layout)
             submit_jobs = current_index_job_submitter()
@@ -230,7 +236,7 @@ async def _prepare_geo_search_and_stats(
                 **({"has_prebuilt_indexes": True} if has_prebuilt_indexes else {}),
             )
         else:
-            network_stats = await prepare_network_stats(connection, copy_target, layout)
+            network_stats = await prepare_network_stats(connection, copy_target, layout, **delta_options_by_name)
     return geo_search, network_stats
 
 

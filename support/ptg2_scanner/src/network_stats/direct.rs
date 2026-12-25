@@ -419,6 +419,7 @@ impl NetworkStatsAggregator {
     pub(crate) fn require_direct_office_complete(&self) -> Result<(), &'static str> {
         if self.office_raw_stream.require_complete().is_ok()
             || self.office_raw_v2_stream.require_complete().is_ok()
+            || self.office_indexed_v2_stream.require_complete().is_ok()
         {
             return Ok(());
         }
@@ -430,7 +431,7 @@ impl NetworkStatsAggregator {
         if self.office_stream.is_started() {
             return Err("cannot mix legacy and direct office COPY streams");
         }
-        if self.office_raw_v2_stream.is_started() {
+        if self.office_raw_v2_stream.is_started() || self.office_indexed_v2_stream.is_started() {
             return Err("cannot mix v1 and v2 raw office COPY streams");
         }
         if self.npi_refs_finalized {
@@ -552,6 +553,11 @@ impl NetworkStatsAggregator {
         if self.npi_tax_raw_stream.is_started() {
             return Err("cannot mix boolean and raw npi_tax COPY streams");
         }
+        if self.npi_tax_primary_stream.is_started()
+            || self.npi_tax_nonprimary_po_stream.is_started()
+        {
+            return Err("cannot mix full and split npi_tax COPY streams");
+        }
         self.tax_full_stream.require_complete()?;
         self.require_direct_office_complete()?;
         if !self.unknown_geo_tax_codes.is_empty() {
@@ -594,8 +600,9 @@ impl NetworkStatsAggregator {
         if self.npi_tax_raw_stream.is_started() || self.npi_tax_raw_stream.is_failed() {
             self.npi_tax_raw_stream.require_complete()?;
         }
+        self.require_split_npi_tax_streams_ready()?;
         let mut entries = std::mem::take(&mut self.npi_tax_entries);
-        entries.sort_unstable();
+        entries.par_sort_unstable();
         entries.dedup();
         let mut any_buf = Vec::new();
         let mut prim_buf = Vec::new();
@@ -634,6 +641,9 @@ impl NetworkStatsAggregator {
         self.require_not_finished()?;
         if !self.po_finalized {
             return Err("finalize_po_inputs must complete before load_po_batch");
+        }
+        if self.uses_direct_mode && !self.npi_refs_finalized {
+            return Err("finalize_npi_refs must complete before load_po_batch");
         }
         if min_net_id > max_net_id {
             return Err("invalid inverted PO batch network_id range");
