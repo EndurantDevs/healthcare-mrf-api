@@ -40,7 +40,11 @@ _PARALLEL_LOOKUP_SWEEP_MAX_DROPS = 8
 _REQUEST_PAGE_ROWS = 100_000
 _ADDRESS_SCAN_THRESHOLD = 1_000_000
 _ADDRESS_SCAN_CHUNK_BLOCKS = 1_048_576
-_ADDRESS_SCAN_PARTITION_ROWS = 12_000_000
+# Chunked native verifiers with bounded scan-arena flushing stream verified rows in 8 MiB export chunks
+# and pre-size to at most 2^26 hash buckets (~47M load limit), allowing full national batches to scan in one pass
+# (estimated ~8 GiB verifier memory) without building a temporary requested-key primary key.
+_ADDRESS_SCAN_PARTITION_ROWS = 40_000_000
+_CHUNKED_SCAN_PARTITION_ROWS = 12_000_000
 _LEGACY_SCAN_PARTITION_ROWS = 4_000_000
 _COPY_IN_CHUNK_BYTES = 4 * 1024 * 1024
 _VERIFIED_COPY_CHUNK_BYTES = 8 * 1024 * 1024
@@ -176,12 +180,17 @@ def _supports_chunked_scan(verifier_cls) -> bool:
     return hasattr(verifier_cls, "finish_scan") and hasattr(verifier_cls, "take_scan_copy_chunk")
 
 
+def _supports_bounded_scan_flush(verifier_cls) -> bool:
+    probe = getattr(verifier_cls, "supports_bounded_scan_flush", None)
+    return bool(callable(probe) and probe())
+
+
 def _scan_partition_rows(verifier_cls) -> int:
-    return (
-        _ADDRESS_SCAN_PARTITION_ROWS
-        if _supports_chunked_scan(verifier_cls)
-        else min(_ADDRESS_SCAN_PARTITION_ROWS, _LEGACY_SCAN_PARTITION_ROWS)
-    )
+    if _supports_chunked_scan(verifier_cls) and _supports_bounded_scan_flush(verifier_cls):
+        return _ADDRESS_SCAN_PARTITION_ROWS
+    if _supports_chunked_scan(verifier_cls):
+        return min(_ADDRESS_SCAN_PARTITION_ROWS, _CHUNKED_SCAN_PARTITION_ROWS)
+    return min(_ADDRESS_SCAN_PARTITION_ROWS, _LEGACY_SCAN_PARTITION_ROWS)
 
 
 async def _ensure_requested_primary_key(connection, requested: str) -> None:
@@ -198,7 +207,7 @@ async def _requested_keys(
         return 0
     arms = " UNION ALL ".join(f"SELECT provider_id,address_key FROM {relation}" for relation in offices)
     started = time.monotonic()
-    async with optional_build_settings_scope(connection):
+    async with optional_build_settings_scope(connection, extra_settings=(("hash_mem_multiplier", "4.0"),)):
         if defer_primary_key:
             constraint_name = await connection.fetchval(
                 "SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = 'p'",

@@ -787,3 +787,113 @@ fn office_verifier_chunked_scan_matches_single_buffer_and_handles_edge_cases() {
         (Vec::new(), 0)
     );
 }
+
+#[test]
+fn office_verifier_bounded_scan_flush_preserves_cross_batch_ambiguity() {
+    let real_canon = canonicalize_address(
+        Some("123 Main St"),
+        None,
+        Some("Boston"),
+        Some("MA"),
+        Some("02101"),
+        Some("US"),
+    );
+    let real_uuid = parse_uuid_str(real_canon.address_key.as_deref().unwrap()).unwrap();
+
+    let mut req_bytes = Vec::from(COPY_HEADER);
+    for (prov, akey) in [
+        ("1234567890", real_uuid),
+        ("1245319599", real_uuid),
+        ("1679576722", real_uuid),
+        ("1558345678", real_uuid),
+    ] {
+        req_bytes.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut req_bytes, prov.as_bytes());
+        write_field(&mut req_bytes, &akey);
+    }
+    req_bytes.extend_from_slice(&(-1i16).to_be_bytes());
+
+    let mut scan_bytes = Vec::from(COPY_HEADER);
+    for &(prov, npi, akey, lkey, street) in &[
+        (
+            "1234567890",
+            1234567890i64,
+            real_uuid,
+            "loc-uniq-1",
+            "123 Main St",
+        ),
+        (
+            "1245319599",
+            1245319599i64,
+            real_uuid,
+            "loc-amb-1",
+            "123 Main St",
+        ),
+        (
+            "1679576722",
+            1679576722i64,
+            real_uuid,
+            "loc-rej-1",
+            "999 Different Rd",
+        ),
+        (
+            "1558345678",
+            1558345678i64,
+            real_uuid,
+            "loc-uniq-2",
+            "123 Main St",
+        ),
+        // Duplicates arriving after intermediate flushes must still mark slots Ambiguous,
+        // including when a previously rejected key later sees a matching address.
+        (
+            "1245319599",
+            1245319599i64,
+            real_uuid,
+            "loc-amb-2",
+            "123 Main St",
+        ),
+        (
+            "1679576722",
+            1679576722i64,
+            real_uuid,
+            "loc-rej-2",
+            "123 Main St",
+        ),
+    ] {
+        scan_bytes.extend_from_slice(&10i16.to_be_bytes());
+        write_field(&mut scan_bytes, prov.as_bytes());
+        write_field(&mut scan_bytes, &npi.to_be_bytes());
+        write_field(&mut scan_bytes, &akey);
+        write_field(&mut scan_bytes, lkey.as_bytes());
+        write_opt_field(&mut scan_bytes, Some(street.as_bytes()));
+        write_opt_field(&mut scan_bytes, None);
+        write_opt_field(&mut scan_bytes, Some(b"Boston"));
+        write_opt_field(&mut scan_bytes, Some(b"MA"));
+        write_opt_field(&mut scan_bytes, Some(b"02101"));
+        write_opt_field(&mut scan_bytes, Some(b"US"));
+    }
+    scan_bytes.extend_from_slice(&(-1i16).to_be_bytes());
+
+    let run = |flush_bytes: Option<usize>| {
+        let mut verifier = TypedOfficeMatchVerifier::new_inner();
+        if let Some(limit) = flush_bytes {
+            verifier.set_scan_flush_bytes_for_test(limit);
+        }
+        verifier.reserve_requested_inner(4).unwrap();
+        verifier.feed_requested_inner(&req_bytes).unwrap();
+        verifier.finish_requested_inner().unwrap();
+        verifier.reset_scan_chunk_inner().unwrap();
+        verifier.feed_address_scan_inner(&scan_bytes).unwrap();
+        if flush_bytes.is_some() {
+            assert_eq!(verifier.scan_arena_len_for_test(), 0);
+        }
+        verifier.finish_scan_chunk_inner().unwrap();
+        verifier.finish_scan_copy_bytes_inner().unwrap()
+    };
+
+    let (unflushed_bytes, unflushed_count) = run(None);
+    let (flushed_bytes, flushed_count) = run(Some(1));
+    assert_eq!(unflushed_count, 2);
+    assert_eq!(flushed_count, unflushed_count);
+    assert_eq!(flushed_bytes, unflushed_bytes);
+}
