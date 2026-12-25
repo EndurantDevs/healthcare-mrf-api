@@ -312,10 +312,13 @@ async def rollback_phase_and_run_cleanups(
     from process.uhc_flex_practitioner_async_safety import drain_operation
 
     async def _finish() -> None:
-        await rollback_action()
-        for cleanup in reversed(rollback_cleanups):
+        try:
             with suppress(Exception):
-                await cleanup()
+                await rollback_action()
+        finally:
+            for cleanup in reversed(rollback_cleanups):
+                with suppress(Exception):
+                    await cleanup()
 
     await drain_operation(_finish(), preserve_cancellation=True)
 
@@ -379,8 +382,13 @@ async def phased_transaction(connection, *, isolation="repeatable_read"):
 
     async def _rollback_current() -> None:
         is_closed = hasattr(connection, "is_closed") and connection.is_closed()
-        if not is_closed and connection.is_in_transaction():
+        if is_closed or not connection.is_in_transaction():
+            return
+        try:
             await transactions[-1].rollback()
+        except asyncpg.InterfaceError:
+            if not (hasattr(connection, "is_closed") and connection.is_closed()) and connection.is_in_transaction():
+                await connection.execute("ROLLBACK")
 
     async def _commit_current() -> None:
         await transactions[-1].commit()

@@ -121,6 +121,16 @@ async def _drop_unfinished_outputs(connection, copy_target):
     schema = _identifier(copy_target.schema_name)
     names = (*_UNFINISHED_OUTPUTS, *STATS_TABLE_ORDER, *STAGE_TABLES)
     await connection.execute("DROP TABLE IF EXISTS " + ",".join(schema + "." + _identifier(name) for name in names))
+    orphan_audit_rows = await connection.fetch(
+        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') "
+        "AND c.relname ~ '^_binding_audit_(targets|hits)_[0-9a-f]{12}$'",
+        copy_target.schema_name,
+    )
+    if orphan_audit_rows:
+        await connection.execute(
+            "DROP TABLE IF EXISTS " + ",".join(schema + "." + _identifier(row["relname"]) for row in orphan_audit_rows)
+        )
     custom_indexes = [schema + "." + _identifier(name) for name, _ in _serving_plan(copy_target.schema_name)]
     await connection.execute("DROP INDEX IF EXISTS " + ",".join(custom_indexes))
 
