@@ -373,3 +373,102 @@ async def test_validate_sets_runs_split_queries_and_short_circuits(failing_index
     assert connection.fetchval.await_count == failing_index + 1
     assert "ORDER BY source_generation,resource_type,resource_id" in validation._OBSERVATION_TOTALS_SQL
     assert "relationship_bindings" not in validation._OBSERVATION_TOTALS_SQL
+
+
+def _parallel_validation_pool_factory(seen_limits, executed_queries):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    class _FakeWorker:
+        @asynccontextmanager
+        async def transaction(self, *, isolation, readonly):
+            assert isolation == "read_committed" and readonly is True
+            yield
+
+        async def execute(self, sql):
+            executed_queries.append(sql)
+
+        async def fetchval(self, sql, *params):
+            if sql == "check-cancel":
+                raise asyncio.CancelledError()
+            return 1 if sql == "check-fail" else 0
+
+    class _FakePool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _FakeWorker()
+
+    @asynccontextmanager
+    async def open_pool(*, max_workers):
+        seen_limits.append(max_workers)
+        yield _FakePool()
+
+    return open_pool
+
+
+@pytest.mark.asyncio
+async def test_parallel_catalog_validation_caps_workers_and_runs_all_specs():
+    from process.registry_fhir_catalog_validation_parallel import (
+        catalog_validation_pool_factory,
+        current_catalog_validation_pool_factory,
+        run_parallel_catalog_validation,
+        url_worker_pool_factory,
+    )
+
+    seen_limits, executed_queries = [], []
+    pool_factory = _parallel_validation_pool_factory(seen_limits, executed_queries)
+
+    async def account_fn(worker, namespace):
+        return {"registry_fhir_catalog_source": {"rows": 1}}
+
+    assert url_worker_pool_factory(None) is None
+    with catalog_validation_pool_factory(pool_factory):
+        assert current_catalog_validation_pool_factory() is pool_factory
+        specs = tuple((f"name-{index}", f"check-{index}", ()) for index in range(7))
+        tables = await run_parallel_catalog_validation(
+            pool_factory, '"candidate"', specs, account_fn=account_fn, invalid_fn=validation._invalid
+        )
+        assert tables == {"registry_fhir_catalog_source": {"rows": 1}}
+        with pytest.raises(ValueError, match="registry_fhir_catalog_set_validation_failed"):
+            await run_parallel_catalog_validation(
+                pool_factory,
+                '"candidate"',
+                (*specs[:5], ("relationships", "check-fail", ())),
+                account_fn=account_fn,
+                invalid_fn=validation._invalid,
+            )
+    assert current_catalog_validation_pool_factory() is None
+    assert seen_limits == [3, 3]
+    assert "SET LOCAL work_mem = '256MB'" in executed_queries
+    assert "SET LOCAL lock_timeout = '10s'" in executed_queries
+
+
+@pytest.mark.asyncio
+async def test_parallel_catalog_validation_rejects_self_cancellation_and_flattens_groups():
+    import asyncio
+
+    from process.registry_fhir_catalog_validation_parallel import (
+        _unwrap_validation_error,
+        run_parallel_catalog_validation,
+    )
+
+    pool_factory = _parallel_validation_pool_factory([], [])
+
+    async def account_fn(worker, namespace):
+        return {"registry_fhir_catalog_source": {"rows": 1}}
+
+    specs = tuple((f"name-{index}", f"check-{index}", ()) for index in range(5))
+    with pytest.raises(asyncio.CancelledError):
+        await run_parallel_catalog_validation(
+            pool_factory,
+            '"candidate"',
+            (*specs, ("relationships", "check-cancel", ())),
+            account_fn=account_fn,
+            invalid_fn=validation._invalid,
+        )
+    nested_refusal = BaseExceptionGroup("outer", [RuntimeError("io"), ExceptionGroup("inner", [ValueError("refused")])])
+    assert type(_unwrap_validation_error(nested_refusal)) is ValueError
+    nested_cancel = BaseExceptionGroup(
+        "outer", [ValueError("refused"), BaseExceptionGroup("inner", [asyncio.CancelledError()])]
+    )
+    assert isinstance(_unwrap_validation_error(nested_cancel), asyncio.CancelledError)

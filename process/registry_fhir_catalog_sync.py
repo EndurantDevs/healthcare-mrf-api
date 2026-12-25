@@ -123,6 +123,11 @@ from process.registry_fhir_catalog_store import (
     write_fhir_catalog_rows,
 )
 from process.registry_fhir_catalog_validation import canonical_json, metadata_generation, snapshot_inputs
+from process.registry_fhir_catalog_validation_parallel import (
+    catalog_validation_pool_factory,
+    current_catalog_validation_pool_factory,
+    url_worker_pool_factory,
+)
 from process.registry_fhir_plan_tier import extraction_transform, needs_plan_tier_refresh, supports_plan_tiers
 from process.registry_imported_effective_date import has_same_dated_catalog_inputs, published_date_accounting
 from process.registry_publication_consumer import consume_registry_publication_once
@@ -137,29 +142,11 @@ _DEFER_CATALOG_INDEXES: ContextVar[bool] = ContextVar("catalog_defer_indexes", d
 
 
 def _loader_index_pool_factory(config):
-    loader_url = getattr(config, "loader_url", None)
-    if loader_url is None:
-        return None
-    dsn = (
-        loader_url.replace("postgresql+asyncpg://", "postgresql://", 1)
-        if isinstance(loader_url, str)
-        else loader_url.set(drivername="postgresql").render_as_string(hide_password=False)
-    )
+    return url_worker_pool_factory(getattr(config, "loader_url", None))
 
-    @asynccontextmanager
-    async def open_pool(*, max_workers):
-        """Open and close a bounded worker pool for parallel catalog indexing."""
-        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=max_workers)
-        try:
-            yield pool
-        finally:
-            try:
-                await pool.close()
-            except BaseException:
-                pool.terminate()
-                raise
 
-    return open_pool
+def _sealer_validation_pool_factory(config):
+    return url_worker_pool_factory(getattr(config, "sealer_url", None))
 
 
 def _snapshot(record):
@@ -1539,15 +1526,17 @@ async def _seal_catalog_snapshot(config, copy_target, snapshot, sealer_pool):
         if preparation_record["state"] not in {"frozen", "validated"}:
             raise ValueError("registry_fhir_catalog_preparation_state_invalid")
     preparation = catalog_snapshot_preparation(snapshot)
+    validation_pool_factory = current_catalog_validation_pool_factory() or _sealer_validation_pool_factory(config)
     try:
         async with sealer_pool.acquire() as sealer, fhir_catalog_registry_reads(sealer), sealer.transaction():
-            receipt = await validate_fhir_catalog_snapshot_data(
-                sealer,
-                copy_target,
-                expected_snapshot=snapshot,
-                control_schema=config.grant.control_schema,
-                standing_grant=config.grant,
-            )
+            with catalog_validation_pool_factory(validation_pool_factory):
+                receipt = await validate_fhir_catalog_snapshot_data(
+                    sealer,
+                    copy_target,
+                    expected_snapshot=snapshot,
+                    control_schema=config.grant.control_schema,
+                    standing_grant=config.grant,
+                )
             snapshot.update(
                 custody_json={**receipt, "preparation": preparation},
                 accounting_json={**snapshot.get("accounting_json", {}), **receipt["tables"]},
