@@ -17,17 +17,26 @@ use crate::fhir_typed_mapping::{
     require_i32_field, require_i64_field, require_non_null_field, require_uuid_field,
     CopyStreamState, FastHashMap,
 };
-use aggregate::{aggregate_all_shards, AggregationContext};
+use aggregate::{aggregate_all_networks, AggregationContext};
 use dict::{
     parse_five_digit_code, AddrInterner, NetDict, NpiDict, OfficeAttrs, OfficeDict, SliceKey,
     SliceNetMap, SpecIdMap, SpecSetInterner, StateDict, TaxMap, EMPTY_SPEC_SET, NO_ADDR,
-    NO_FIVE_DIGIT, NO_NPI, NO_STATE, SHARD_COUNT,
+    NO_FIVE_DIGIT, NO_NPI, NO_STATE,
 };
-use direct::decode_v2_office_ids_into_shard;
+use direct::decode_v2_office_ids_into_net;
 pub use encode::StatsCopyOutputs;
 
 pub(crate) const PG_INT4_OID: i32 = 23;
 pub(crate) const NO_OFFICE_IDX: u32 = u32::MAX;
+
+#[inline]
+pub(crate) fn ensure_net_slot(buckets: &mut Vec<Vec<u32>>, net_idx: u32) -> &mut Vec<u32> {
+    let slot = net_idx as usize;
+    if slot >= buckets.len() {
+        buckets.resize_with(slot + 1, Vec::new);
+    }
+    &mut buckets[slot]
+}
 
 pub(crate) fn decode_pg_int4_array(slice: &[u8], out: &mut Vec<i32>) -> Result<(), &'static str> {
     out.clear();
@@ -97,8 +106,9 @@ pub struct NetworkStatsAggregator {
     office_idx_by_dict_id: Vec<u32>,
     pub(crate) nets: NetDict,
     slice_map: SliceNetMap,
-    edge_shards: Vec<Vec<u64>>,
-    pub(crate) po_shards: Vec<Vec<u64>>,
+    edges_by_net: Vec<Vec<u32>>,
+    pub(crate) po_by_net_idx: Vec<Vec<u32>>,
+    pub(crate) po_needs_sort: bool,
     pub(crate) tax_stream: CopyStreamState,
     pub(crate) tax_full_stream: CopyStreamState,
     pub(crate) npi_stream: CopyStreamState,
@@ -151,8 +161,9 @@ impl NetworkStatsAggregator {
             office_idx_by_dict_id: Vec::new(),
             nets: NetDict::default(),
             slice_map: SliceNetMap::default(),
-            edge_shards: (0..SHARD_COUNT).map(|_| Vec::new()).collect(),
-            po_shards: (0..SHARD_COUNT).map(|_| Vec::new()).collect(),
+            edges_by_net: Vec::new(),
+            po_by_net_idx: Vec::new(),
+            po_needs_sort: false,
             tax_stream: CopyStreamState::default(),
             tax_full_stream: CopyStreamState::default(),
             npi_stream: CopyStreamState::default(),
@@ -471,7 +482,8 @@ impl NetworkStatsAggregator {
         self.require_not_finished()?;
         let nets = &mut self.nets;
         let npis = &mut self.npis;
-        let po_shards = &mut self.po_shards;
+        let po_by_net_idx = &mut self.po_by_net_idx;
+        let po_needs_sort = &mut self.po_needs_sort;
         self.po_stream.feed(chunk, |buf, pos, eof| {
             while !*eof {
                 if buf.len() - *pos < 2 {
@@ -498,8 +510,8 @@ impl NetworkStatsAggregator {
                 };
                 let net_idx = nets.intern(network_id)?;
                 let npi_idx = npis.get_or_insert_unknown(npi)?;
-                let packed = ((net_idx as u64) << 32) | u64::from(npi_idx);
-                po_shards[(net_idx as usize) % SHARD_COUNT].push(packed);
+                ensure_net_slot(po_by_net_idx, net_idx).push(npi_idx);
+                *po_needs_sort = true;
             }
             Ok(())
         })
@@ -529,7 +541,7 @@ impl NetworkStatsAggregator {
         };
         let slice_map = &self.slice_map;
         let offices = &self.offices;
-        let edge_shards = &mut self.edge_shards;
+        let edges_by_net = &mut self.edges_by_net;
         self.edge_stream.feed(chunk, |buf, pos, eof| {
             while !*eof {
                 if buf.len() - *pos < 2 {
@@ -561,11 +573,9 @@ impl NetworkStatsAggregator {
                 let Some(office_idx) = offices.lookup(loc_key) else {
                     continue;
                 };
-                let packed = ((primary_net as u64) << 32) | u64::from(office_idx);
-                edge_shards[(primary_net as usize) % SHARD_COUNT].push(packed);
+                ensure_net_slot(edges_by_net, primary_net).push(office_idx);
                 for &extra_net in slice_map.extra_nets(artifact_idx, slice_id) {
-                    let extra_packed = ((extra_net as u64) << 32) | u64::from(office_idx);
-                    edge_shards[(extra_net as usize) % SHARD_COUNT].push(extra_packed);
+                    ensure_net_slot(edges_by_net, extra_net).push(office_idx);
                 }
             }
             Ok(())
@@ -648,7 +658,7 @@ impl NetworkStatsAggregator {
         self.uses_v2_slices = true;
         let nets = &mut self.nets;
         let office_idx_by_dict_id = &self.office_idx_by_dict_id;
-        let edge_shards = &mut self.edge_shards;
+        let edges_by_net = &mut self.edges_by_net;
         let int_scratch = &mut self.int_scratch;
         self.slice_v2_stream.feed(chunk, |buf, pos, eof| {
             while !*eof {
@@ -675,12 +685,11 @@ impl NetworkStatsAggregator {
                     break;
                 };
                 let net_idx = nets.intern(network_id)?;
-                let shard = &mut edge_shards[(net_idx as usize) % SHARD_COUNT];
-                decode_v2_office_ids_into_shard(
+                let net_edges = ensure_net_slot(edges_by_net, net_idx);
+                decode_v2_office_ids_into_net(
                     ids_raw,
-                    net_idx,
                     office_idx_by_dict_id,
-                    shard,
+                    net_edges,
                     int_scratch,
                 )?;
             }
@@ -738,14 +747,9 @@ impl NetworkStatsAggregator {
         self.slice_v2_stream.reset();
         self.po_stream.reset();
         self.edge_stream.reset();
-        let edge_shards = std::mem::replace(
-            &mut self.edge_shards,
-            (0..SHARD_COUNT).map(|_| Vec::new()).collect(),
-        );
-        let po_shards = std::mem::replace(
-            &mut self.po_shards,
-            (0..SHARD_COUNT).map(|_| Vec::new()).collect(),
-        );
+        let edges_by_net = std::mem::take(&mut self.edges_by_net);
+        let po_by_net_idx = std::mem::take(&mut self.po_by_net_idx);
+        let po_needs_sort = std::mem::replace(&mut self.po_needs_sort, false);
         let batch_nets = std::mem::take(&mut self.nets);
         let ctx = AggregationContext {
             spec_ids: &self.spec_ids,
@@ -755,7 +759,7 @@ impl NetworkStatsAggregator {
             offices: &self.offices,
             nets: &batch_nets,
         };
-        aggregate_all_shards(&ctx, edge_shards, po_shards)
+        aggregate_all_networks(&ctx, edges_by_net, po_by_net_idx, po_needs_sort)
     }
 
     pub fn finish_inner(&mut self) -> Result<StatsCopyOutputs, &'static str> {
@@ -779,8 +783,9 @@ impl NetworkStatsAggregator {
         self.int_scratch = Vec::new();
         self.dense_scratch = Vec::new();
 
-        let edge_shards = std::mem::take(&mut self.edge_shards);
-        let po_shards = std::mem::take(&mut self.po_shards);
+        let edges_by_net = std::mem::take(&mut self.edges_by_net);
+        let po_by_net_idx = std::mem::take(&mut self.po_by_net_idx);
+        let po_needs_sort = std::mem::replace(&mut self.po_needs_sort, false);
         let ctx = AggregationContext {
             spec_ids: &self.spec_ids,
             spec_sets: &self.spec_sets,
@@ -789,6 +794,6 @@ impl NetworkStatsAggregator {
             offices: &self.offices,
             nets: &self.nets,
         };
-        aggregate_all_shards(&ctx, edge_shards, po_shards)
+        aggregate_all_networks(&ctx, edges_by_net, po_by_net_idx, po_needs_sort)
     }
 }

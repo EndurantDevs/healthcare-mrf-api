@@ -2,8 +2,8 @@
 //! Parallel per-network statistics aggregation and PostgreSQL binary COPY serialization.
 
 use super::dict::{
-    NetDict, NpiDict, OfficeDict, SpecIdMap, SpecSetInterner, StateDict, EMPTY_SPEC_SET, NO_ADDR,
-    NO_FIVE_DIGIT, NO_NPI, NO_STATE, SHARD_COUNT,
+    NetDict, NpiDict, OfficeDict, SpecIdMap, SpecSetInterner, StateDict, EMPTY_SPEC_SET,
+    FIVE_DIGIT_SPACE, NO_ADDR, NO_FIVE_DIGIT, NO_NPI, NO_STATE,
 };
 use super::encode::{
     encode_summary_row, finish_copy_stream, write_specialty_row, write_state_row,
@@ -126,17 +126,47 @@ impl SpecCounters {
     }
 }
 
+pub(super) struct SmallStampTracker {
+    stamps: Vec<u16>,
+    current: u16,
+}
+
+impl SmallStampTracker {
+    pub(super) fn new(len: usize) -> Self {
+        Self {
+            stamps: vec![0u16; len],
+            current: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn next_stamp(&mut self) -> u16 {
+        if self.current == u16::MAX {
+            self.stamps.fill(0);
+            self.current = 1;
+        } else {
+            self.current += 1;
+        }
+        self.current
+    }
+
+    #[inline]
+    pub(super) fn mark_if_unseen(&mut self, index: usize, stamp: u16) -> bool {
+        if self.stamps[index] == stamp {
+            return false;
+        }
+        self.stamps[index] = stamp;
+        true
+    }
+}
+
 struct NetworkScratch {
     net_npis: Vec<u32>,
     net_addrs: Vec<u32>,
-    net_counties: Vec<u32>,
-    net_zips: Vec<u32>,
-    by_state: Vec<(u16, u32)>,
+    state_buckets: Vec<Vec<u32>>,
     state_summaries: Vec<StateSummary>,
     state_npis: Vec<u32>,
     state_addrs: Vec<u32>,
-    state_counties: Vec<u32>,
-    state_zips: Vec<u32>,
     addr_spec_pairs: Vec<u64>,
     npi_spec_pairs: Vec<u64>,
     state_addr_spec_pairs: Vec<u64>,
@@ -145,21 +175,19 @@ struct NetworkScratch {
     state_specs: SpecCounters,
     office_stamp: StampTracker,
     total_stamp: StampTracker,
+    zip_stamp: SmallStampTracker,
+    county_stamp: SmallStampTracker,
 }
 
 impl NetworkScratch {
-    fn new(spec_len: usize) -> Self {
+    fn new(spec_len: usize, state_len: usize) -> Self {
         Self {
             net_npis: Vec::new(),
             net_addrs: Vec::new(),
-            net_counties: Vec::new(),
-            net_zips: Vec::new(),
-            by_state: Vec::new(),
+            state_buckets: (0..state_len).map(|_| Vec::new()).collect(),
             state_summaries: Vec::new(),
             state_npis: Vec::new(),
             state_addrs: Vec::new(),
-            state_counties: Vec::new(),
-            state_zips: Vec::new(),
             addr_spec_pairs: Vec::new(),
             npi_spec_pairs: Vec::new(),
             state_addr_spec_pairs: Vec::new(),
@@ -168,6 +196,8 @@ impl NetworkScratch {
             state_specs: SpecCounters::new(spec_len),
             office_stamp: StampTracker::new(spec_len),
             total_stamp: StampTracker::new(spec_len),
+            zip_stamp: SmallStampTracker::new(FIVE_DIGIT_SPACE),
+            county_stamp: SmallStampTracker::new(FIVE_DIGIT_SPACE),
         }
     }
 }
@@ -306,7 +336,7 @@ fn count_entity_types(sorted_npis: &[u32], npis: &NpiDict) -> (i32, i32) {
 
 fn merge_office_and_po_npis(
     office_npis: &[u32],
-    po_entries: &[u64],
+    po_entries: &[u32],
     npis: &NpiDict,
 ) -> (i32, i32, i32, i32, i32) {
     let office_count = office_npis.len() as i32;
@@ -317,7 +347,7 @@ fn merge_office_and_po_npis(
     let mut po_pos = 0usize;
     while office_pos < office_npis.len() && po_pos < po_entries.len() {
         let off_npi = office_npis[office_pos];
-        let po_npi = (po_entries[po_pos] & 0xFFFF_FFFF) as u32;
+        let po_npi = po_entries[po_pos];
         let chosen = match off_npi.cmp(&po_npi) {
             std::cmp::Ordering::Less => {
                 office_pos += 1;
@@ -350,7 +380,7 @@ fn merge_office_and_po_npis(
     }
     while po_pos < po_entries.len() {
         po_only_count += 1;
-        let po_npi = (po_entries[po_pos] & 0xFFFF_FFFF) as u32;
+        let po_npi = po_entries[po_pos];
         match npis.entity_type(po_npi) {
             1 => individual += 1,
             2 => organization += 1,
@@ -371,34 +401,29 @@ fn process_network_states(
     network_id: i32,
     net_office_npi_count: i32,
     ctx: &AggregationContext<'_>,
+    sorted_states: &[u16],
     scratch: &mut NetworkScratch,
     state_spec_bytes: &mut Vec<u8>,
 ) {
-    scratch.by_state.sort_unstable_by(|left, right| {
-        ctx.states
-            .code(left.0)
-            .cmp(ctx.states.code(right.0))
-            .then_with(|| left.1.cmp(&right.1))
-    });
     scratch.state_summaries.clear();
-    let mut cursor = 0usize;
-    while cursor < scratch.by_state.len() {
-        let state_idx = scratch.by_state[cursor].0;
-        let state_code = ctx.states.code(state_idx);
-        let group_start = cursor;
-        while cursor < scratch.by_state.len() && scratch.by_state[cursor].0 == state_idx {
-            cursor += 1;
+    for &state_idx in sorted_states {
+        let bucket_idx = state_idx as usize;
+        if scratch.state_buckets[bucket_idx].is_empty() {
+            continue;
         }
-        let group_len = cursor - group_start;
+        let state_code = ctx.states.code(state_idx);
+        let group_len = scratch.state_buckets[bucket_idx].len();
         scratch.state_npis.clear();
         scratch.state_addrs.clear();
-        scratch.state_counties.clear();
-        scratch.state_zips.clear();
         scratch.state_addr_spec_pairs.clear();
         scratch.state_npi_spec_pairs.clear();
         scratch.state_specs.reset_touched();
+        let st_county_mark = scratch.county_stamp.next_stamp();
+        let st_zip_mark = scratch.zip_stamp.next_stamp();
+        let mut st_counties = 0i32;
+        let mut st_zips = 0i32;
 
-        for &(_, office_idx) in &scratch.by_state[group_start..cursor] {
+        for &office_idx in &scratch.state_buckets[bucket_idx] {
             let attrs = ctx.offices.attrs(office_idx);
             if attrs.npi_idx != NO_NPI {
                 scratch.state_npis.push(attrs.npi_idx);
@@ -406,11 +431,19 @@ fn process_network_states(
             if attrs.addr_idx != NO_ADDR {
                 scratch.state_addrs.push(attrs.addr_idx);
             }
-            if attrs.county_fips != NO_FIVE_DIGIT {
-                scratch.state_counties.push(attrs.county_fips);
+            if attrs.county_fips != NO_FIVE_DIGIT
+                && scratch
+                    .county_stamp
+                    .mark_if_unseen(attrs.county_fips as usize, st_county_mark)
+            {
+                st_counties += 1;
             }
-            if attrs.zip5 != NO_FIVE_DIGIT {
-                scratch.state_zips.push(attrs.zip5);
+            if attrs.zip5 != NO_FIVE_DIGIT
+                && scratch
+                    .zip_stamp
+                    .mark_if_unseen(attrs.zip5 as usize, st_zip_mark)
+            {
+                st_zips += 1;
             }
             if attrs.any_spec_set != EMPTY_SPEC_SET {
                 for &dense_spec in ctx.spec_sets.slice(attrs.any_spec_set) {
@@ -433,12 +466,11 @@ fn process_network_states(
                 }
             }
         }
+        scratch.state_buckets[bucket_idx].clear();
 
         let st_office_npis = count_distinct_u32(&mut scratch.state_npis);
         let (st_ind, st_org) = count_entity_types(&scratch.state_npis, ctx.npis);
         let st_addrs = count_distinct_u32(&mut scratch.state_addrs);
-        let st_counties = count_distinct_u32(&mut scratch.state_counties);
-        let st_zips = count_distinct_u32(&mut scratch.state_zips);
         scratch.state_summaries.push(StateSummary {
             state_idx,
             is_core: is_core_state(st_office_npis, net_office_npi_count),
@@ -489,22 +521,23 @@ fn process_network_states(
 
 fn aggregate_one_network(
     network_id: i32,
-    net_edges: &[u64],
-    net_pos: &[u64],
+    net_edges: &[u32],
+    net_pos: &[u32],
     ctx: &AggregationContext<'_>,
+    sorted_states: &[u16],
     scratch: &mut NetworkScratch,
 ) -> Result<PerNetEncoded, &'static str> {
     scratch.net_npis.clear();
     scratch.net_addrs.clear();
-    scratch.net_counties.clear();
-    scratch.net_zips.clear();
-    scratch.by_state.clear();
     scratch.addr_spec_pairs.clear();
     scratch.npi_spec_pairs.clear();
     scratch.net_specs.reset_touched();
+    let net_county_mark = scratch.county_stamp.next_stamp();
+    let net_zip_mark = scratch.zip_stamp.next_stamp();
+    let mut net_counties = 0i32;
+    let mut net_zips = 0i32;
 
-    for &packed_edge in net_edges {
-        let office_idx = (packed_edge & 0xFFFF_FFFF) as u32;
+    for &office_idx in net_edges {
         let attrs = ctx.offices.attrs(office_idx);
         if attrs.npi_idx != NO_NPI {
             scratch.net_npis.push(attrs.npi_idx);
@@ -512,14 +545,22 @@ fn aggregate_one_network(
         if attrs.addr_idx != NO_ADDR {
             scratch.net_addrs.push(attrs.addr_idx);
         }
-        if attrs.county_fips != NO_FIVE_DIGIT {
-            scratch.net_counties.push(attrs.county_fips);
+        if attrs.county_fips != NO_FIVE_DIGIT
+            && scratch
+                .county_stamp
+                .mark_if_unseen(attrs.county_fips as usize, net_county_mark)
+        {
+            net_counties += 1;
         }
-        if attrs.zip5 != NO_FIVE_DIGIT {
-            scratch.net_zips.push(attrs.zip5);
+        if attrs.zip5 != NO_FIVE_DIGIT
+            && scratch
+                .zip_stamp
+                .mark_if_unseen(attrs.zip5 as usize, net_zip_mark)
+        {
+            net_zips += 1;
         }
         if attrs.state_idx != NO_STATE {
-            scratch.by_state.push((attrs.state_idx, office_idx));
+            scratch.state_buckets[attrs.state_idx as usize].push(office_idx);
         }
         if attrs.any_spec_set != EMPTY_SPEC_SET {
             for &dense_spec in ctx.spec_sets.slice(attrs.any_spec_set) {
@@ -539,8 +580,7 @@ fn aggregate_one_network(
         }
     }
 
-    for &packed_po in net_pos {
-        let npi_idx = (packed_po & 0xFFFF_FFFF) as u32;
+    for &npi_idx in net_pos {
         let po_spec_set = ctx.npis.npi_spec_set(npi_idx);
         if po_spec_set != EMPTY_SPEC_SET {
             scratch
@@ -553,8 +593,6 @@ fn aggregate_one_network(
     let (total_npis, office_npis, po_only_npis, individual_npis, organization_npis) =
         merge_office_and_po_npis(&scratch.net_npis, net_pos, ctx.npis);
     let net_unique_addrs = count_distinct_u32(&mut scratch.net_addrs);
-    let net_counties = count_distinct_u32(&mut scratch.net_counties);
-    let net_zips = count_distinct_u32(&mut scratch.net_zips);
     let net_unique_locs = net_edges.len() as i32;
 
     let mut state_spec_bytes = Vec::new();
@@ -562,6 +600,7 @@ fn aggregate_one_network(
         network_id,
         net_office_npis,
         ctx,
+        sorted_states,
         scratch,
         &mut state_spec_bytes,
     );
@@ -673,55 +712,41 @@ fn aggregate_one_network(
     })
 }
 
-pub(crate) fn aggregate_all_shards(
+pub(crate) fn aggregate_all_networks(
     ctx: &AggregationContext<'_>,
-    mut edge_shards: Vec<Vec<u64>>,
-    mut po_shards: Vec<Vec<u64>>,
+    mut edges_by_net: Vec<Vec<u32>>,
+    mut po_by_net: Vec<Vec<u32>>,
+    po_needs_sort: bool,
 ) -> Result<StatsCopyOutputs, &'static str> {
-    let mut shard_nets: Vec<Vec<u32>> = (0..SHARD_COUNT).map(|_| Vec::new()).collect();
-    for net_idx in 0..ctx.nets.len() as u32 {
-        shard_nets[(net_idx as usize) % SHARD_COUNT].push(net_idx);
-    }
+    let net_count = ctx.nets.len();
+    edges_by_net.resize_with(net_count, Vec::new);
+    po_by_net.resize_with(net_count, Vec::new);
+    let mut sorted_states: Vec<u16> = (0..ctx.states.len() as u16).collect();
+    sorted_states
+        .sort_unstable_by(|&left, &right| ctx.states.code(left).cmp(ctx.states.code(right)));
 
-    let shard_results: Result<Vec<Vec<PerNetEncoded>>, &'static str> = edge_shards
-        .par_iter_mut()
-        .zip(po_shards.par_iter_mut())
-        .zip(shard_nets.par_iter())
-        .map(|((edges, pos), net_indices)| {
-            edges.sort_unstable();
-            pos.sort_unstable();
-            pos.dedup();
-            let mut scratch = NetworkScratch::new(ctx.spec_ids.len());
-            let mut edge_cursor = 0usize;
-            let mut po_cursor = 0usize;
-            let mut encoded = Vec::with_capacity(net_indices.len());
-            for &net_idx in net_indices {
-                while edge_cursor < edges.len() && ((edges[edge_cursor] >> 32) as u32) < net_idx {
-                    edge_cursor += 1;
+    let mut per_net_blocks: Vec<PerNetEncoded> = edges_by_net
+        .into_par_iter()
+        .zip(po_by_net.into_par_iter())
+        .enumerate()
+        .map_init(
+            || NetworkScratch::new(ctx.spec_ids.len(), ctx.states.len()),
+            |scratch, (net_idx, (edges, mut pos))| {
+                if po_needs_sort && pos.len() > 1 {
+                    pos.sort_unstable();
+                    pos.dedup();
                 }
-                let edge_start = edge_cursor;
-                while edge_cursor < edges.len() && ((edges[edge_cursor] >> 32) as u32) == net_idx {
-                    edge_cursor += 1;
-                }
-                while po_cursor < pos.len() && ((pos[po_cursor] >> 32) as u32) < net_idx {
-                    po_cursor += 1;
-                }
-                let po_start = po_cursor;
-                while po_cursor < pos.len() && ((pos[po_cursor] >> 32) as u32) == net_idx {
-                    po_cursor += 1;
-                }
-                encoded.push(aggregate_one_network(
-                    ctx.nets.network_id(net_idx),
-                    &edges[edge_start..edge_cursor],
-                    &pos[po_start..po_cursor],
+                aggregate_one_network(
+                    ctx.nets.network_id(net_idx as u32),
+                    &edges,
+                    &pos,
                     ctx,
-                    &mut scratch,
-                )?);
-            }
-            Ok(encoded)
-        })
-        .collect();
-    let mut per_net_blocks: Vec<PerNetEncoded> = shard_results?.into_iter().flatten().collect();
+                    &sorted_states,
+                    scratch,
+                )
+            },
+        )
+        .collect::<Result<Vec<_>, _>>()?;
 
     per_net_blocks.sort_unstable_by_key(|block| block.network_id);
 
