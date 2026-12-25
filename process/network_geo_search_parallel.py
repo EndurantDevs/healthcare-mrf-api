@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
+from process.network_ctid_waves import clamped_pool_workers
+from process.network_geo_search_loo_native import (
+    NativeLooShardContext,
+    build_native_loo_lookup,
+    execute_native_loo_shard_tx,
+)
 from process.network_phase_transactions import (
     build_settings_scope,
     can_commit_phase,
@@ -62,6 +68,7 @@ _LOO_SOURCE_CASTS: tuple[tuple[str, str, str], ...] = (
 )
 _MIN_PARALLEL_LOO_PAGES = 64
 _LOO_WORKER_COUNT = 6
+_NATIVE_LOO_TARGET_PAGES_PER_SHARD = 4096
 _INDEX_WORKER_COUNT = 3
 # intbig_gkey has an 8-byte header (4B varlena + 4B flag); 120B -> 128B and 56B -> 64B align on MAXALIGN(8).
 GIST_GN_COMPACT_SIGLEN = 120
@@ -91,6 +98,8 @@ class _ParallelLooRun:
     inline_parent_keys: tuple[str, ...]
     has_legacy_rows: bool
     legacy_snapshot: str | None
+    schema_name: str = ""
+    native_lookup: Any = None
 
 
 def _qualified(relation: CompactAddressRelation) -> str:
@@ -502,24 +511,62 @@ async def _execute_loo_shard_tx(
     return scanned, int(tail) if tail.isdigit() else 0
 
 
+@dataclass(frozen=True, slots=True)
+class _LooSqlShardOptions:
+    """Shared SQL execution options for non-native parallel LOO shards."""
+
+    staged_table: str | None = None
+    setup_sql: str | None = None
+    query_params: tuple[Any, ...] = ()
+    forbid_legacy_null_logits: bool = False
+
+
+async def _execute_one_loo_shard(
+    worker_conn,
+    ctid_clause: str,
+    statement: str,
+    *,
+    snapshot_id: str | None,
+    sql_options: _LooSqlShardOptions,
+    native_context: NativeLooShardContext | None,
+) -> tuple[int, int]:
+    if native_context is not None and hasattr(worker_conn, "copy_from_query") and hasattr(worker_conn, "copy_to_table"):
+        scanned, inserted, used_fallback = await execute_native_loo_shard_tx(
+            worker_conn, ctid_clause, statement, snapshot_id=snapshot_id, context=native_context
+        )
+        if used_fallback:
+            native_context.fallback_counts[0] += 1
+        return scanned, inserted
+    return await _execute_loo_shard_tx(
+        worker_conn,
+        ctid_clause,
+        statement,
+        snapshot_id=snapshot_id,
+        staged_table=sql_options.staged_table,
+        setup_sql=sql_options.setup_sql,
+        query_params=sql_options.query_params,
+        forbid_legacy_null_logits=sql_options.forbid_legacy_null_logits,
+    )
+
+
 async def _run_loo_worker_queue(
     pool,
     shard_statements: Sequence[str | tuple[str, str]],
     *,
     worker_count: int,
     snapshot_id: str | None,
-    staged_table: str | None = None,
-    setup_sql: str | None = None,
-    query_params: tuple[Any, ...] = (),
-    forbid_legacy_null_logits: bool = False,
+    sql_options: _LooSqlShardOptions | None = None,
+    native_context: NativeLooShardContext | None = None,
 ) -> tuple[int, int]:
     """Execute disjoint ctid LOO shard inserts across a fixed worker queue with coverage accounting."""
+    options = sql_options or _LooSqlShardOptions()
     queue: asyncio.Queue[tuple[int, str, str]] = asyncio.Queue()
     for idx, entry in enumerate(shard_statements):
         ctid_clause, statement = entry if isinstance(entry, tuple) else ("", entry)
         queue.put_nowait((idx, ctid_clause, statement))
     scanned_counts: list[int | None] = [None] * len(shard_statements)
     inserted_counts: list[int | None] = [None] * len(shard_statements)
+    effective_workers = min(clamped_pool_workers(worker_count, pool), max(1, len(shard_statements)))
 
     async def _worker() -> None:
         async with pool.acquire() as worker_conn:
@@ -528,15 +575,13 @@ async def _run_loo_worker_queue(
                     shard_idx, ctid_clause, statement = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
-                scanned, inserted = await _execute_loo_shard_tx(
+                scanned, inserted = await _execute_one_loo_shard(
                     worker_conn,
                     ctid_clause,
                     statement,
                     snapshot_id=snapshot_id,
-                    staged_table=staged_table,
-                    setup_sql=setup_sql,
-                    query_params=query_params,
-                    forbid_legacy_null_logits=forbid_legacy_null_logits,
+                    sql_options=options,
+                    native_context=native_context,
                 )
                 scanned_counts[shard_idx] = scanned
                 inserted_counts[shard_idx] = inserted
@@ -544,7 +589,7 @@ async def _run_loo_worker_queue(
     tasks: list[asyncio.Task[None]] = []
     try:
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(_worker()) for _ in range(worker_count)]
+            tasks = [group.create_task(_worker()) for _ in range(effective_workers)]
     except* Exception as exc_group:
         raise exc_group.exceptions[0] from None
     for task in tasks:
@@ -562,10 +607,21 @@ async def _parallel_only_count(connection, relation: str) -> int:
 
 
 def _build_inline_loo_shard_statements(
-    loo_table: str, staged_table: str, *, total_pages: int, worker_count: int
+    loo_table: str,
+    staged_table: str,
+    *,
+    total_pages: int,
+    worker_count: int,
+    use_native_sharding: bool = False,
 ) -> list[tuple[str, str]]:
+    shard_count = worker_count * 4
+    if use_native_sharding:
+        shard_count = max(
+            shard_count,
+            (total_pages + _NATIVE_LOO_TARGET_PAGES_PER_SHARD - 1) // _NATIVE_LOO_TARGET_PAGES_PER_SHARD,
+        )
     specs: list[tuple[str, str]] = []
-    for start_page, end_page in _ctid_page_ranges(total_pages, worker_count * 4):
+    for start_page, end_page in _ctid_page_ranges(total_pages, shard_count):
         ctid_clause = _ctid_predicate("g", start_page, end_page)
         specs.append((ctid_clause, _loo_inline_shard_insert_sql(loo_table, staged_table, ctid_clause)))
     return specs
@@ -634,14 +690,31 @@ async def _run_legacy_loo_pass(
         specs,
         worker_count=run.worker_count,
         snapshot_id=run.legacy_snapshot,
-        staged_table=run.staged_table if count_scanned else None,
-        setup_sql=run.setup_sql,
+        sql_options=_LooSqlShardOptions(
+            staged_table=run.staged_table if count_scanned else None,
+            setup_sql=run.setup_sql,
+        ),
     )
     metric_by_name = {"shards": len(specs), "inserted": inserted}
     if count_scanned:
         metric_by_name["scanned"] = scanned
     log_substep_elapsed(substep_label, time.monotonic() - started, metrics=metric_by_name)
     return scanned, inserted
+
+
+def _native_context_for_run(run: _ParallelLooRun, *, forbid_legacy: bool) -> NativeLooShardContext | None:
+    if run.native_lookup is None or not run.schema_name:
+        return None
+    return NativeLooShardContext(
+        lookup=run.native_lookup,
+        schema_name=run.schema_name,
+        loo_table_name=LOO_SCORES_TABLE,
+        loo_table=run.loo_table,
+        staged_table=run.staged_table,
+        setup_sql=run.setup_sql,
+        query_params=(list(run.inline_parent_keys),),
+        forbid_legacy_null_logits=forbid_legacy,
+    )
 
 
 async def _execute_parallel_loo_passes(connection, pool, run: _ParallelLooRun) -> tuple[int, int]:
@@ -659,23 +732,38 @@ async def _execute_parallel_loo_passes(connection, pool, run: _ParallelLooRun) -
         await disable_coordinator_timeouts(connection)
     inline_snapshot = await _export_repeatable_snapshot_id(connection, None)
     inline_started = time.monotonic()
+    forbid_legacy = bool(run.loo_plan.credit_table and not run.has_legacy_rows)
+    native_context = _native_context_for_run(run, forbid_legacy=forbid_legacy)
     inline_specs = _build_inline_loo_shard_statements(
-        run.loo_table, run.staged_table, total_pages=run.total_pages, worker_count=run.worker_count
+        run.loo_table,
+        run.staged_table,
+        total_pages=run.total_pages,
+        worker_count=run.worker_count,
+        use_native_sharding=native_context is not None,
     )
     total_scanned, inline_inserted = await _run_loo_worker_queue(
         pool,
         inline_specs,
         worker_count=run.worker_count,
         snapshot_id=inline_snapshot,
-        staged_table=run.staged_table,
-        setup_sql=run.setup_sql,
-        query_params=(list(run.inline_parent_keys),),
-        forbid_legacy_null_logits=bool(run.loo_plan.credit_table and not run.has_legacy_rows),
+        sql_options=_LooSqlShardOptions(
+            staged_table=run.staged_table,
+            setup_sql=run.setup_sql,
+            query_params=(list(run.inline_parent_keys),),
+            forbid_legacy_null_logits=forbid_legacy,
+        ),
+        native_context=native_context,
     )
     log_substep_elapsed(
         "loo_inline_workers",
         time.monotonic() - inline_started,
-        metrics={"shards": len(inline_specs), "scanned": total_scanned, "inserted": inline_inserted},
+        metrics={
+            "shards": len(inline_specs),
+            "scanned": total_scanned,
+            "inserted": inline_inserted,
+            "native": 1 if native_context is not None else 0,
+            "sql_fallbacks": native_context.fallback_counts[0] if native_context is not None else 0,
+        },
     )
     return total_scanned, legacy_inserted + inline_inserted
 
@@ -723,11 +811,12 @@ async def _prepare_parallel_loo_run(
     layout: CompactNetworkLayout,
     loo_table: str,
     *,
+    schema_name: str = "",
     control_schema: str | None,
     total_pages: int,
     expected_staged_rows: int | None,
 ) -> tuple[_ParallelLooRun, int] | None:
-    """Resolve the LOO plan, parent lookup DDL, and legacy snapshot needed to launch parallel workers."""
+    """Resolve the LOO plan, parent lookup DDL, and legacy snapshot in one transaction."""
     from process.network_geo_search_loo import _resolve_loo_score_plan
 
     loo_plan = await _resolve_loo_score_plan(
@@ -752,6 +841,7 @@ async def _prepare_parallel_loo_run(
     legacy_snapshot = (
         await _export_repeatable_snapshot_id(connection, loo_plan.credit_table) if has_legacy_rows else None
     )
+    native_lookup = build_native_loo_lookup(loo_plan) if loo_plan.has_inline_logits else None
     return (
         _ParallelLooRun(
             loo_table=loo_table,
@@ -763,6 +853,8 @@ async def _prepare_parallel_loo_run(
             inline_parent_keys=tuple(inline_parent_keys),
             has_legacy_rows=has_legacy_rows,
             legacy_snapshot=legacy_snapshot,
+            schema_name=schema_name,
+            native_lookup=native_lookup,
         ),
         staged_rows,
     )
@@ -796,6 +888,7 @@ async def compute_parallel_loo_scores(
         staged_table,
         layout,
         loo_table,
+        schema_name=schema_name,
         control_schema=control_schema,
         total_pages=total_pages,
         expected_staged_rows=expected_staged_rows,
