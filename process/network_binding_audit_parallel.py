@@ -3,14 +3,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
+import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from uuid import uuid4
 
 from process.network_compact_layout import CompactAddressRelation, compact_identifier
 from process.network_compact_offices import OfficeRepin, compact_bound_office_sql
 from process.network_ctid_waves import (
     CtidWaveConfig,
-    drop_tables_via_pool,
+    clamped_pool_workers,
+    has_dropped_tables_via_pool,
     has_unique_location_key_index,
     heap_page_count,
     is_transaction_read_only,
@@ -21,7 +28,6 @@ from process.network_ctid_waves import (
 )
 from process.network_phase_transactions import (
     can_commit_phase,
-    commit_phase,
     commit_phase_delta,
     current_worker_pool_factory,
     disable_coordinator_timeouts,
@@ -29,28 +35,54 @@ from process.network_phase_transactions import (
     fetch_parallel_val,
     optional_build_settings_scope,
     phase_address_heap,
+    register_phase_rollback_cleanup,
+    register_post_phase_cleanup,
 )
 from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
+logger = logging.getLogger(__name__)
 AUDIT_TARGETS_TABLE = "_binding_audit_targets"
 AUDIT_HITS_TABLE = "_binding_audit_hits"
 _HIT_PARTITIONS = 16
 _MIN_AUDIT_PAGES = 64
+_TARGET_BUILD_WORKERS = 6
+_TARGET_WORKER_BASE_WORK_MEM_MB = 256
+_TARGET_WORKER_HASH_MEM_MULTIPLIER = "4.0"
+_SERIAL_TARGET_HASH_MEM_MULTIPLIER = "4.0"
+_SNAPSHOT_ID_RE = re.compile(r"^[0-9A-Fa-f-]+$")
 _AUDIT_WAVE_CONFIG = CtidWaveConfig(
-    worker_count=4,
-    wave_shards=16,
+    worker_count=6,
+    wave_shards=24,
     min_pages=_MIN_AUDIT_PAGES,
     work_mem="256MB",
     extra_worker_settings=(("enable_hashjoin", "off"), ("enable_mergejoin", "off")),
 )
 
 
+@dataclass
+class _AuditScratchCleanup:
+    """Mutable completion flag shared between audit finalization and phase cleanup hooks."""
+
+    is_completed: bool = False
+
+
 async def _binding_table_audit_eligibility(connection, bindings: str, base_table: str) -> str | None:
-    """Return non-temp binding schema when key columns are NOT NULL and collations match base_table."""
-    row = await connection.fetchrow(
+    """Return non-temp binding schema when writable, validated NOT NULL, and collations match base_table."""
+    eligibility = await connection.fetchrow(
         """SELECT n.nspname AS schema_name,
-                  bool_and(ba.attnotnull) AS all_not_null,
+                  pg_catalog.has_schema_privilege(current_user, n.oid, 'CREATE') AS can_create_scratch,
+                  bool_and(
+                      ba.attnotnull
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM pg_constraint con
+                          WHERE con.conrelid = ba.attrelid
+                            AND con.contype = 'n'
+                            AND con.conkey = ARRAY[ba.attnum]
+                            AND NOT con.convalidated
+                      )
+                  ) AS all_not_null,
                   bool_and(ba.attcollation = ea.attcollation) AS collations_match,
                   count(*) AS matched_cols
            FROM pg_class bc
@@ -62,14 +94,19 @@ async def _binding_table_audit_eligibility(connection, bindings: str, base_table
              AND ea.attnum > 0 AND NOT ea.attisdropped
              AND ea.attname = ba.attname
            WHERE bc.oid = to_regclass($1::text)
-           GROUP BY n.nspname""",
+           GROUP BY n.nspname, n.oid""",
         bindings,
         base_table,
     )
-    if row is None or int(row["matched_cols"]) != 3:
+    if eligibility is None or int(eligibility["matched_cols"]) != 3:
         return None
-    schema_name = str(row["schema_name"])
-    if schema_name.startswith("pg_temp") or not row["all_not_null"] or not row["collations_match"]:
+    schema_name = str(eligibility["schema_name"])
+    if (
+        schema_name.startswith("pg_temp")
+        or not eligibility["can_create_scratch"]
+        or not eligibility["all_not_null"]
+        or not eligibility["collations_match"]
+    ):
         return None
     return schema_name
 
@@ -141,37 +178,280 @@ def _custom_overlap_aggregate_sql(targets_table: str, custom_sql: str, base_sql:
     )
 
 
-async def _create_audit_scratch_tables(
-    connection, schema_ident: str, bindings: str, *, should_create_hits: bool = True
-) -> tuple[str, str, int]:
-    """Create unlogged targets and optional 16-way hash-partitioned hits; return target group count."""
-    audit_targets_table = f"{schema_ident}.{compact_identifier(AUDIT_TARGETS_TABLE)}"
-    audit_hits_table = f"{schema_ident}.{compact_identifier(AUDIT_HITS_TABLE)}"
-    await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
-    async with optional_build_settings_scope(connection):
-        create_status = await connection.execute(
+async def _can_hash_partition_location_key(connection, bindings: str) -> bool:
+    """Return True when location_key is a validated non-null text/varchar column with deterministic collation."""
+    return (
+        await connection.fetchval(
+            """SELECT EXISTS(
+                SELECT 1
+                FROM pg_attribute a
+                JOIN pg_collation c ON c.oid = a.attcollation
+                WHERE a.attrelid = to_regclass($1::text)
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+                  AND a.attname = 'location_key'
+                  AND a.attnotnull
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM pg_constraint con
+                      WHERE con.conrelid = a.attrelid
+                        AND con.contype = 'n'
+                        AND con.conkey = ARRAY[a.attnum]
+                        AND NOT con.convalidated
+                  )
+                  AND a.atttypid IN ('text'::regtype, 'varchar'::regtype)
+                  AND c.collisdeterministic
+            )""",
+            bindings,
+        )
+        is True
+    )
+
+
+async def _export_bindings_snapshot(connection, bindings: str) -> str:
+    """Lock candidate bindings in ACCESS SHARE mode and export the coordinator's snapshot ID."""
+    await connection.execute(f"LOCK TABLE {bindings} IN ACCESS SHARE MODE")
+    snapshot_id = str(await connection.fetchval("SELECT pg_export_snapshot()") or "")
+    if not _SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+        raise RuntimeError(f"Invalid PostgreSQL exported snapshot identifier: {snapshot_id!r}")
+    return snapshot_id
+
+
+def _target_shard_insert_sql(audit_targets_table: str, bindings: str, shard_count: int, shard_idx: int) -> str:
+    return (
+        f"INSERT INTO {audit_targets_table} (location_key, entity_type, entity_id, binding_rows) "
+        "SELECT location_key, entity_type, entity_id, count(*)::bigint AS binding_rows "
+        f"FROM {bindings} "
+        f'WHERE (pg_catalog.hashtext(location_key::text COLLATE "C") & 2147483647) % {int(shard_count)} = {int(shard_idx)} '
+        "GROUP BY location_key, entity_type, entity_id"
+    )
+
+
+async def _cancel_and_drain_tasks(tasks: Sequence[asyncio.Task[object]]) -> None:
+    async def _finish() -> None:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    await drain_operation(_finish(), preserve_cancellation=True)
+
+
+async def _run_target_shard_workers(
+    pool,
+    bindings: str,
+    audit_targets_table: str,
+    *,
+    shard_count: int,
+    snapshot_id: str,
+) -> int:
+    """Populate disjoint hash-modulo target shards across parallel workers under one snapshot."""
+    shard_counts: list[int | None] = [None] * shard_count
+    worker_work_mem = f"{(_TARGET_WORKER_BASE_WORK_MEM_MB * _TARGET_BUILD_WORKERS) // shard_count}MB"
+
+    async def _worker(shard_idx: int) -> None:
+        async with pool.acquire() as worker_conn:
+            async with worker_conn.transaction(isolation="repeatable_read"):
+                await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
+                await disable_coordinator_timeouts(worker_conn)
+                await worker_conn.execute("SELECT set_config('work_mem', $1, true)", worker_work_mem)
+                await worker_conn.execute(
+                    "SELECT set_config('hash_mem_multiplier', $1, true)",
+                    _TARGET_WORKER_HASH_MEM_MULTIPLIER,
+                )
+                await worker_conn.execute("SET LOCAL enable_sort = off")
+                await worker_conn.execute("SET LOCAL jit = off")
+                await worker_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
+                status = await worker_conn.execute(
+                    _target_shard_insert_sql(audit_targets_table, bindings, shard_count, shard_idx)
+                )
+                shard_counts[shard_idx] = int(status.rsplit(" ", 1)[-1])
+
+    tasks = [asyncio.create_task(_worker(shard_idx)) for shard_idx in range(shard_count)]
+    try:
+        pending_tasks: set[asyncio.Task[None]] = set(tasks)
+        while pending_tasks:
+            done_tasks, pending_tasks = await asyncio.wait(pending_tasks, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done_tasks:
+                finished.result()
+    except BaseException:
+        await _cancel_and_drain_tasks(tasks)
+        raise
+    if any(count is None for count in shard_counts):
+        raise RuntimeError("Parallel binding audit target build ended with incomplete shard accounting")
+    return sum(int(count) for count in shard_counts if count is not None)
+
+
+async def _try_populate_targets_parallel(
+    connection,
+    pool_factory,
+    bindings: str,
+    audit_targets_table: str,
+    audit_hits_table: str,
+) -> tuple[int, int] | None:
+    """Populate _binding_audit_targets across parallel hash-modulo workers when eligible."""
+    if (
+        pool_factory is None
+        or not can_commit_phase(connection)
+        or await is_transaction_read_only(connection)
+        or await heap_page_count(connection, bindings) < _MIN_AUDIT_PAGES
+        or not await _can_hash_partition_location_key(connection, bindings)
+    ):
+        return None
+    async with pool_factory(max_workers=_TARGET_BUILD_WORKERS) as pool:
+        effective_workers = clamped_pool_workers(_TARGET_BUILD_WORKERS, pool)
+        if effective_workers < 2:
+            return None
+        await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
+        await connection.execute(
             f"CREATE UNLOGGED TABLE {audit_targets_table} WITH (autovacuum_enabled = false) AS "
             "SELECT location_key, entity_type, entity_id, count(*)::bigint AS binding_rows "
-            f"FROM {bindings} GROUP BY location_key, entity_type, entity_id"
+            f"FROM {bindings} GROUP BY location_key, entity_type, entity_id WITH NO DATA"
         )
-        target_groups = int(create_status.removeprefix("SELECT "))
-        if target_groups == 0:
-            return audit_targets_table, audit_hits_table, 0
+        if not await commit_phase_delta(connection):
+            await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
+            return None
+        await disable_coordinator_timeouts(connection)
+        snapshot_id = await _export_bindings_snapshot(connection, bindings)
+        target_groups = await _run_target_shard_workers(
+            pool,
+            bindings,
+            audit_targets_table,
+            shard_count=effective_workers,
+            snapshot_id=snapshot_id,
+        )
+    if not await commit_phase_delta(connection):
+        raise RuntimeError("Binding audit parallel target build could not refresh coordinator snapshot")
+    await disable_coordinator_timeouts(connection)
+    return target_groups, effective_workers
+
+
+async def _create_audit_hits_partitions(
+    connection, schema_ident: str, audit_targets_table: str, audit_hits_table: str, hits_name: str
+) -> None:
+    await connection.execute(
+        f"CREATE TABLE {audit_hits_table} (LIKE {audit_targets_table}) "
+        "PARTITION BY HASH (location_key, entity_type, entity_id)"
+    )
+    for part in range(_HIT_PARTITIONS):
+        part_name = f"{schema_ident}.{compact_identifier(f'{hits_name}_p{part:02d}')}"
+        await connection.execute(
+            f"CREATE UNLOGGED TABLE {part_name} PARTITION OF {audit_hits_table} "
+            f"FOR VALUES WITH (MODULUS {_HIT_PARTITIONS}, REMAINDER {part}) "
+            "WITH (autovacuum_enabled = false)"
+        )
+
+
+def _is_usable_coordinator(connection) -> bool:
+    return (
+        callable(getattr(connection, "is_closed", None))
+        and callable(getattr(connection, "is_in_transaction", None))
+        and callable(getattr(connection, "execute", None))
+    )
+
+
+async def _has_dropped_audit_tables_on_coordinator(
+    connection, qualified_tables: Sequence[str], *, pool_factory=None
+) -> bool:
+    """Drop committed scratch tables on the idle coordinator, falling back to pool if closed."""
+    if not qualified_tables or not _is_usable_coordinator(connection):
+        return False
+    table_list_sql = ", ".join(qualified_tables)
+    if connection.is_closed():
+        if pool_factory is None:
+            logger.warning("Skipping coordinator cleanup for closed connection on %s", table_list_sql)
+            return False
+        if not await has_dropped_tables_via_pool(pool_factory, qualified_tables):
+            logger.warning("Failed dropping audit scratch tables %s via pool fallback", table_list_sql)
+            return False
+        return True
+    if connection.is_in_transaction():
+        logger.warning("Skipping coordinator cleanup for audit scratch tables %s", table_list_sql)
+        return False
+
+    async def _has_dropped_tx() -> bool:
+        try:
+            await connection.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(f"DROP TABLE IF EXISTS {table_list_sql}")
+            await connection.execute("COMMIT")
+            return True
+        except BaseException:
+            if not connection.is_closed() and connection.is_in_transaction():
+                with contextlib.suppress(Exception):
+                    await connection.execute("ROLLBACK")
+            raise
+
+    try:
+        return await drain_operation(_has_dropped_tx(), preserve_cancellation=True)
+    except Exception:
+        logger.warning("Failed dropping audit scratch tables %s on coordinator", table_list_sql, exc_info=True)
+        return False
+
+
+def _register_audit_scratch_cleanups(
+    connection, qualified_tables: Sequence[str], *, pool_factory=None
+) -> _AuditScratchCleanup:
+    """Register rollback and post-phase cleanup hooks before creating committed scratch tables."""
+    cleanup_state = _AuditScratchCleanup()
+
+    async def _cleanup_if_remaining() -> None:
+        if cleanup_state.is_completed:
+            return
+        if await _has_dropped_audit_tables_on_coordinator(connection, qualified_tables, pool_factory=pool_factory):
+            cleanup_state.is_completed = True
+
+    register_phase_rollback_cleanup(connection, _cleanup_if_remaining)
+    register_post_phase_cleanup(connection, _cleanup_if_remaining)
+    return cleanup_state
+
+
+async def _create_audit_scratch_tables(
+    connection,
+    schema_ident: str,
+    bindings: str,
+    *,
+    should_create_hits: bool = True,
+    pool_factory=None,
+    metrics_by_name: dict[str, int] | None = None,
+    targets_name: str = AUDIT_TARGETS_TABLE,
+    hits_name: str = AUDIT_HITS_TABLE,
+) -> tuple[str, str, int]:
+    """Create unlogged targets and optional 16-way hash-partitioned hits; return target group count."""
+    audit_targets_table = f"{schema_ident}.{compact_identifier(targets_name)}"
+    audit_hits_table = f"{schema_ident}.{compact_identifier(hits_name)}"
+    parallel_result = await _try_populate_targets_parallel(
+        connection, pool_factory, bindings, audit_targets_table, audit_hits_table
+    )
+    if parallel_result is not None:
+        target_groups, target_workers = parallel_result
+        if metrics_by_name is not None:
+            metrics_by_name["parallel_targets"] = 1
+            metrics_by_name["target_workers"] = target_workers
+    else:
+        await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
+        async with optional_build_settings_scope(
+            connection,
+            extra_settings=(("hash_mem_multiplier", _SERIAL_TARGET_HASH_MEM_MULTIPLIER),),
+        ):
+            create_status = await connection.execute(
+                f"CREATE UNLOGGED TABLE {audit_targets_table} WITH (autovacuum_enabled = false) AS "
+                "SELECT location_key, entity_type, entity_id, count(*)::bigint AS binding_rows "
+                f"FROM {bindings} GROUP BY location_key, entity_type, entity_id"
+            )
+            target_groups = int(create_status.removeprefix("SELECT "))
+        if metrics_by_name is not None:
+            metrics_by_name["parallel_targets"] = 0
+            metrics_by_name["target_workers"] = 1
+    if target_groups == 0:
+        return audit_targets_table, audit_hits_table, 0
+    async with optional_build_settings_scope(connection):
         await connection.execute(
             f"CREATE UNIQUE INDEX ON {audit_targets_table} (location_key, entity_type, entity_id) INCLUDE (binding_rows)"
         )
     if should_create_hits:
-        await connection.execute(
-            f"CREATE TABLE {audit_hits_table} (LIKE {audit_targets_table}) "
-            "PARTITION BY HASH (location_key, entity_type, entity_id)"
-        )
-        for part in range(_HIT_PARTITIONS):
-            part_name = f"{schema_ident}.{compact_identifier(f'{AUDIT_HITS_TABLE}_p{part:02d}')}"
-            await connection.execute(
-                f"CREATE UNLOGGED TABLE {part_name} PARTITION OF {audit_hits_table} "
-                f"FOR VALUES WITH (MODULUS {_HIT_PARTITIONS}, REMAINDER {part}) "
-                "WITH (autovacuum_enabled = false)"
-            )
+        await _create_audit_hits_partitions(connection, schema_ident, audit_targets_table, audit_hits_table, hits_name)
     return audit_targets_table, audit_hits_table, target_groups
 
 
@@ -315,6 +595,8 @@ async def _resolve_audit_eligibility(connection, bindings: str, addresses: str, 
     )
     await disable_coordinator_timeouts(connection)
     current_base = await phase_address_heap(connection, base_rel)
+    repin.office_sources = replace(office_sources, physical_base=current_base)
+    office_sources = repin.office_sources
     base_sql = qualified_relation(current_base)
     if await heap_page_count(connection, base_sql) < _MIN_AUDIT_PAGES:
         return None
@@ -360,6 +642,7 @@ async def _run_audit_waves_and_finalize(
     wave_started = time.monotonic()
     wave_outcome, shard_rows = await _execute_audit_waves(connection, run, audit_targets_table, audit_hits_table)
     if not wave_outcome.used_parallel:
+        run.repin.office_sources = replace(run.office_sources, physical_base=wave_outcome.final_base)
         await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
         return None
     wave_metrics = wave_timing_metrics(wave_outcome)
@@ -389,6 +672,18 @@ async def _run_audit_waves_and_finalize(
     return orphan_count, has_duplicates
 
 
+async def _drop_and_commit_audit_scratch(
+    connection,
+    audit_hits_table: str,
+    audit_targets_table: str,
+    cleanup_state: _AuditScratchCleanup,
+) -> None:
+    await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
+    if await commit_phase_delta(connection):
+        cleanup_state.is_completed = True
+        await disable_coordinator_timeouts(connection)
+
+
 async def audit_bindings_parallel_ctid(connection, bindings: str, addresses: str, repin) -> tuple[int, bool] | None:
     """Audit binding orphans and 1:1 multiplicity via synchronized ctid waves, or return None."""
     audit_run = await _resolve_audit_eligibility(connection, bindings, addresses, repin)
@@ -399,37 +694,49 @@ async def audit_bindings_parallel_ctid(connection, bindings: str, addresses: str
         return None
     await disable_coordinator_timeouts(connection)
 
+    schema_ident = compact_identifier(audit_run.schema_name)
+    run_suffix = uuid4().hex[:12]
+    targets_name = f"{AUDIT_TARGETS_TABLE}_{run_suffix}"
+    hits_name = f"{AUDIT_HITS_TABLE}_{run_suffix}"
+    cleanup_state = _register_audit_scratch_cleanups(
+        connection,
+        (f"{schema_ident}.{compact_identifier(hits_name)}", f"{schema_ident}.{compact_identifier(targets_name)}"),
+        pool_factory=audit_run.pool_factory,
+    )
+
     targets_started = time.monotonic()
+    target_metrics_by_name: dict[str, int] = {}
     audit_targets_table, audit_hits_table, target_groups = await _create_audit_scratch_tables(
         connection,
-        compact_identifier(audit_run.schema_name),
+        schema_ident,
         bindings,
         should_create_hits=not audit_run.use_aggregate,
+        pool_factory=audit_run.pool_factory,
+        metrics_by_name=target_metrics_by_name,
+        targets_name=targets_name,
+        hits_name=hits_name,
     )
     log_substep_elapsed(
         "binding_audit_targets",
         time.monotonic() - targets_started,
-        metrics={"agg_only": 1 if audit_run.use_aggregate else 0, "target_groups": target_groups},
+        metrics={
+            "agg_only": 1 if audit_run.use_aggregate else 0,
+            "target_groups": target_groups,
+            **target_metrics_by_name,
+        },
     )
     if target_groups == 0:
-        await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
+        await _drop_and_commit_audit_scratch(connection, audit_hits_table, audit_targets_table, cleanup_state)
         return 0, False
     if not await commit_phase_delta(connection):
         await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
         return None
 
-    try:
-        vacuum_started = time.monotonic()
-        await _vacuum_analyze_targets(audit_run.pool_factory, audit_targets_table)
-        log_substep_elapsed("binding_audit_vacuum", time.monotonic() - vacuum_started)
-        audit_outcome = await _run_audit_waves_and_finalize(
-            connection, audit_run, audit_targets_table, audit_hits_table, target_groups
-        )
-        if audit_outcome is None:
-            return None
-        await connection.execute(f"DROP TABLE IF EXISTS {audit_hits_table}, {audit_targets_table}")
-        await commit_phase(connection)
-        return audit_outcome
-    except BaseException:
-        await drop_tables_via_pool(audit_run.pool_factory, (audit_hits_table, audit_targets_table))
-        raise
+    vacuum_started = time.monotonic()
+    await _vacuum_analyze_targets(audit_run.pool_factory, audit_targets_table)
+    log_substep_elapsed("binding_audit_vacuum", time.monotonic() - vacuum_started)
+    audit_outcome = await _run_audit_waves_and_finalize(
+        connection, audit_run, audit_targets_table, audit_hits_table, target_groups
+    )
+    await _drop_and_commit_audit_scratch(connection, audit_hits_table, audit_targets_table, cleanup_state)
+    return audit_outcome

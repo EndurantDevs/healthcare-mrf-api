@@ -81,11 +81,20 @@ async def _audit_statements(connection, bindings, addresses):
 
 async def _audit_bindings_by_location_key(connection, bindings, addresses, repin=None):
     """Group aliases in location_key order so address probes are sequential and check 1:1 multiplicity."""
-    from process.network_binding_audit_parallel import audit_bindings_parallel_ctid
+    from dataclasses import replace
 
+    from process.network_binding_audit_parallel import audit_bindings_parallel_ctid
+    from process.network_compact_offices import OfficeRepin
+    from process.network_phase_transactions import phase_address_heap
+
+    has_repin_sql = isinstance(repin, OfficeRepin) and addresses == repin.sql
     parallel_result = await audit_bindings_parallel_ctid(connection, bindings, addresses, repin)
     if parallel_result is not None:
         return parallel_result
+    if has_repin_sql:
+        physical = await phase_address_heap(connection, repin.office_sources.physical_base)
+        repin.office_sources = replace(repin.office_sources, physical_base=physical)
+        addresses = repin.sql
     await connection.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
     statements = await _audit_statements(connection, bindings, addresses)
     after, total_orphans, has_duplicates = None, 0, False

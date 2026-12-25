@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import math
 import re
 import time
@@ -178,18 +177,39 @@ async def export_repeatable_snapshot(connection, lock_relation_sql: str) -> str:
     return snapshot_id
 
 
-async def drop_tables_via_pool(pool_factory, qualified_tables: Sequence[str]) -> None:
+async def has_dropped_tables_via_pool(pool_factory, qualified_tables: Sequence[str]) -> bool:
     """Best-effort autocommit drop of committed scratch tables via a short-lived worker connection."""
     if not qualified_tables or pool_factory is None:
-        return
-    targets = ", ".join(qualified_tables)
-    with contextlib.suppress(Exception):
+        return False
+    table_list_sql = ", ".join(qualified_tables)
+    try:
 
         async def _drop() -> None:
             async with pool_factory(max_workers=1) as pool, pool.acquire() as cleanup_conn:
-                await cleanup_conn.execute(f"DROP TABLE IF EXISTS {targets}")
+                async with cleanup_conn.transaction():
+                    await cleanup_conn.execute("SET LOCAL lock_timeout = '5s'")
+                    await cleanup_conn.execute(f"DROP TABLE IF EXISTS {table_list_sql}")
 
         await drain_operation(_drop(), preserve_cancellation=True)
+        return True
+    except Exception:
+        return False
+
+
+async def drop_tables_via_pool(pool_factory, qualified_tables: Sequence[str]) -> None:
+    """Best-effort autocommit drop of committed scratch tables via a short-lived worker connection."""
+    await has_dropped_tables_via_pool(pool_factory, qualified_tables)
+
+
+def clamped_pool_workers(requested_workers: int, pool) -> int:
+    """Bound worker task count to a live pool's actual max_size so checkouts never starve."""
+    workers = max(1, int(requested_workers))
+    getter = getattr(pool, "get_max_size", None)
+    if callable(getter):
+        pool_max = getter()
+        if type(pool_max) is int and pool_max > 0:
+            workers = min(workers, pool_max)
+    return workers
 
 
 async def _execute_wave_workers(
@@ -202,6 +222,9 @@ async def _execute_wave_workers(
     should_fetch_row: bool = False,
 ) -> tuple[list[int], list[Any]]:
     """Run one synchronized wave of ctid-range statements under a shared exported snapshot."""
+    if not statements:
+        return [], []
+    effective_workers = min(clamped_pool_workers(worker_count, pool), len(statements))
     queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
     for idx, statement in enumerate(statements):
         queue.put_nowait((idx, statement))
@@ -236,7 +259,7 @@ async def _execute_wave_workers(
     tasks: list[asyncio.Task[None]] = []
     try:
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(_worker()) for _ in range(worker_count)]
+            tasks = [group.create_task(_worker()) for _ in range(effective_workers)]
     except* Exception as exc_group:
         raise exc_group.exceptions[0] from None
     for task in tasks:
