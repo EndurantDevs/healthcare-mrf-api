@@ -8,8 +8,6 @@ from uuid import UUID
 import asyncpg
 
 from process.network_address_projection import _identifier
-from process.network_fhir_membership_source import PinnedFHIRMembershipSource, fhir_normalized_capture
-from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
 from process.network_membership_candidate_lifecycle import (
     _control_namespace,
     _locked_candidate,
@@ -24,6 +22,7 @@ from process.registry_source_inventory_contract import (
     SourceInventoryAccumulator,
     SourceInventoryEntry,
     SourceInventoryRoot,
+    _entry_record_fields,
     encode_source_inventory_entry,
     source_inventory_page,
 )
@@ -57,25 +56,13 @@ def _relation(copy_target):
 def source_inventory_record(entry):
     """Derive every indexed value from the existing recipe codec, never optional JSON metadata."""
     encode_source_inventory_entry(entry)
-    singleton = "[" + entry.recipe_json + "]"
-    (recipe,) = decode_registry_source_recipes(singleton)
-    scope_key = scope_value = None
-    if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource:
-        scope_key, scope_value = "source_generation", recipe.source_pin.catalog_generation
-    elif type(recipe.source_pin) is PinnedFHIRMembershipSource:
-        capture = fhir_normalized_capture(recipe.source_pin)
-        scope_key, scope_value = (
-            ("alias_scope", recipe.source_pin.alias_scope)
-            if capture is None
-            else ("capture_sha256", capture.capture_sha256)
-        )
-    return (
-        *(getattr(entry, field) for field in _ENTRY_FIELDS),
-        hashlib.sha256(singleton.encode()).hexdigest(),
-        *recipe.binding_coordinates.sql_parameters,
-        scope_key,
-        scope_value,
-    )
+    record_fields = entry.__dict__.get("_validated_record_fields")
+    if record_fields is None:
+        singleton = "[" + entry.recipe_json + "]"
+        (recipe,) = decode_registry_source_recipes(singleton)
+        record_fields = _entry_record_fields(recipe, hashlib.sha256(singleton.encode()).hexdigest())
+        object.__setattr__(entry, "_validated_record_fields", record_fields)
+    return (*(getattr(entry, field) for field in _ENTRY_FIELDS), *record_fields)
 
 
 def source_inventory_entry(record):
@@ -88,19 +75,18 @@ def source_inventory_entry(record):
         raise RegistrySourceInventoryError("registry_source_inventory_stored_row_invalid") from None
 
 
+def _record_transfer_bytes(encoded, record):
+    derived = record[len(_ENTRY_FIELDS) :]
+    return len(encoded) + 4 * len(derived) + sum(len(value.encode()) for value in derived if value is not None)
+
+
 def source_inventory_record_bytes(entry):
     """Count the canonical entry plus indexed-text payload and native length fields.
 
     Canonical entry framing conservatively covers the four base columns' native
     row framing. A separate reserve bounds scalar preflight and protocol messages.
     """
-    record = source_inventory_record(entry)
-    derived = record[len(_ENTRY_FIELDS) :]
-    return (
-        len(encode_source_inventory_entry(entry))
-        + 4 * len(derived)
-        + sum(len(value.encode()) for value in derived if value is not None)
-    )
+    return _record_transfer_bytes(encode_source_inventory_entry(entry), source_inventory_record(entry))
 
 
 async def _create_inventory(connection, relation):
@@ -133,30 +119,31 @@ def _page_arguments(after_ordinal, row_limit, byte_limit):
 
 async def _copy_inventory(connection, copy_target, entries, expected_root, row_limit, byte_limit):
     accumulator = SourceInventoryAccumulator()
-    records, encoded_bytes, transfer_bytes = [], 2, _NATIVE_PROTOCOL_RESERVE
+    copy_rows, encoded_bytes, transfer_bytes = [], 2, _NATIVE_PROTOCOL_RESERVE
     async for entry in _inventory_entries(entries):
         encoded = encode_source_inventory_entry(entry)
-        row_transfer_bytes = source_inventory_record_bytes(entry)
+        copy_row = source_inventory_record(entry)
+        row_transfer_bytes = _record_transfer_bytes(encoded, copy_row)
         if len(encoded) + 2 > byte_limit:
             raise RegistrySourceInventoryError("registry_source_inventory_page_too_small")
         if row_transfer_bytes + _NATIVE_PROTOCOL_RESERVE > MAX_NATIVE_WIRE_BYTES:
             raise RegistrySourceInventoryError("registry_source_inventory_unsupported_bound")
-        if records and (
-            len(records) == row_limit
+        if copy_rows and (
+            len(copy_rows) == row_limit
             or encoded_bytes + 1 + len(encoded) > byte_limit
             or transfer_bytes + row_transfer_bytes > MAX_NATIVE_WIRE_BYTES
         ):
             await connection.copy_records_to_table(
-                INVENTORY_TABLE, schema_name=copy_target.schema_name, columns=_COLUMNS, records=records
+                INVENTORY_TABLE, schema_name=copy_target.schema_name, columns=_COLUMNS, records=copy_rows
             )
-            records, encoded_bytes, transfer_bytes = [], 2, _NATIVE_PROTOCOL_RESERVE
+            copy_rows, encoded_bytes, transfer_bytes = [], 2, _NATIVE_PROTOCOL_RESERVE
         accumulator.accept(entry)
-        encoded_bytes += len(encoded) + bool(records)
+        encoded_bytes += len(encoded) + bool(copy_rows)
         transfer_bytes += row_transfer_bytes
-        records.append(source_inventory_record(entry))
-    if records:
+        copy_rows.append(copy_row)
+    if copy_rows:
         await connection.copy_records_to_table(
-            INVENTORY_TABLE, schema_name=copy_target.schema_name, columns=_COLUMNS, records=records
+            INVENTORY_TABLE, schema_name=copy_target.schema_name, columns=_COLUMNS, records=copy_rows
         )
     if accumulator.finish() != expected_root:
         raise RegistrySourceInventoryError("registry_source_inventory_root_changed")

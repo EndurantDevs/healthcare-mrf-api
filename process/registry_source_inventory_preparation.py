@@ -4,7 +4,6 @@
 import hashlib
 import json
 from copy import deepcopy
-from dataclasses import replace
 
 from process.network_fhir_membership_source import (
     FHIR_PLAN_TIER_WITNESS_TRANSFORM,
@@ -27,9 +26,11 @@ from process.registry_source_inventory_contract import (
     MAX_INVENTORY_BYTES,
     RegistrySourceInventoryError,
     SourceInventoryAccumulator,
+    _validated_entry_copy,
     encode_source_inventory_entry,
     make_source_inventory_entry,
 )
+from process.registry_source_inventory_contract import _canonical as _entry_canonical
 from process.registry_source_inventory_reference import SourceInventoryReference
 from process.registry_source_office_summary_v3 import validate_derivation
 from process.registry_source_recipe_store import decode_registry_source_recipes
@@ -51,14 +52,23 @@ def _recipe_base(recipes):
         entry = make_source_inventory_entry(ordinal, recipe)
         encoded_bytes += len(encode_source_inventory_entry(entry)) + bool(staged)
         _bound(encoded_bytes)
-        staged.append(entry)
+        normalized_recipe = (
+            deepcopy(recipe)
+            if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource
+            else decode_registry_source_recipes("[" + entry.recipe_json + "]")[0]
+        )
+        staged.append((entry, normalized_recipe))
     accumulator = SourceInventoryAccumulator()
     recipes_by_sha, entries_by_sha, identities = {}, {}, []
-    for ordinal, entry in enumerate(sorted(staged, key=lambda row: row.recipe_json), 1):
-        entry = replace(entry, ordinal=ordinal)
-        singleton = "[" + entry.recipe_json + "]"
-        (recipe,) = decode_registry_source_recipes(singleton)
-        identity = hashlib.sha256(singleton.encode()).hexdigest()
+    for ordinal, (entry, recipe) in enumerate(sorted(staged, key=lambda item: item[0].recipe_json), 1):
+        if entry.ordinal != ordinal:
+            entry = _validated_entry_copy(entry, ordinal=ordinal)
+        record_fields = entry.__dict__.get("_validated_record_fields")
+        identity = (
+            record_fields[0]
+            if record_fields is not None
+            else hashlib.sha256(("[" + entry.recipe_json + "]").encode()).hexdigest()
+        )
         if identity in entries_by_sha:
             raise RegistrySourceInventoryError("registry_source_inventory_preparation_invalid")
         accumulator.accept(entry)
@@ -244,7 +254,7 @@ class SourceInventoryPreparation:
             recipe = self._recipes_by_sha[identity]
             _check_fhir_descriptor(recipe, descriptor)
             current = self._entries_by_sha[identity]
-            entry = make_source_inventory_entry(current.ordinal, recipe, contribution=descriptor)
+            entry = _validated_entry_copy(current, contribution_json=_entry_canonical(descriptor))
             self._commit(identity, entry)
             self._contributions.add(identity)
         except RegistrySourceInventoryError:
@@ -273,9 +283,7 @@ class SourceInventoryPreparation:
                 else validate_derivation(document)
             )
             _check_derivation(recipe, descriptor, derivation)
-            entry = make_source_inventory_entry(
-                current.ordinal, recipe, contribution=descriptor, office_derivation=derivation
-            )
+            entry = _validated_entry_copy(current, office_derivation_json=_entry_canonical(derivation))
             self._commit(identity, entry)
             self._derivations.add(identity)
         except RegistrySourceInventoryError:
