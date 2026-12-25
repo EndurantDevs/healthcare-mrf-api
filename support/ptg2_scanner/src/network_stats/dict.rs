@@ -9,7 +9,7 @@ pub(crate) const NO_NPI: u32 = u32::MAX;
 pub(crate) const NO_ADDR: u32 = u32::MAX;
 pub(crate) const NO_FIVE_DIGIT: u32 = u32::MAX;
 pub(crate) const NO_STATE: u16 = u16::MAX;
-pub(crate) const SHARD_COUNT: usize = 64;
+pub(crate) const FIVE_DIGIT_SPACE: usize = 100_000;
 
 #[derive(Clone, Copy)]
 pub(crate) struct OfficeAttrs {
@@ -361,6 +361,11 @@ impl StateDict {
         self.codes.push(boxed.clone());
         self.by_code.insert(boxed, idx);
         Ok(idx)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.codes.len()
     }
 
     #[inline]

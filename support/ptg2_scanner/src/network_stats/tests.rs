@@ -544,3 +544,234 @@ fn v2_office_dict_and_slice_arrays_match_v1_outputs() {
     }
     assert_eq!(summary_rows, parse_copy_tuples(&expected.summary_copy));
 }
+
+#[test]
+fn small_stamp_tracker_resets_cleanly_at_u16_max() {
+    use super::aggregate::SmallStampTracker;
+
+    let mut tracker = SmallStampTracker::new(8);
+    let first_stamp = tracker.next_stamp();
+    assert_eq!(first_stamp, 1);
+    assert!(tracker.mark_if_unseen(5, first_stamp));
+    assert!(!tracker.mark_if_unseen(5, first_stamp));
+    let mut last_stamp = first_stamp;
+    for _ in 1..u16::MAX {
+        last_stamp = tracker.next_stamp();
+    }
+    assert_eq!(last_stamp, u16::MAX);
+    assert!(tracker.mark_if_unseen(3, last_stamp));
+    assert!(!tracker.mark_if_unseen(3, last_stamp));
+
+    // Wrapping past u16::MAX clears prior stamp-1 entries and restarts at stamp 1.
+    let wrapped = tracker.next_stamp();
+    assert_eq!(wrapped, 1);
+    assert!(tracker.mark_if_unseen(5, wrapped));
+    assert!(!tracker.mark_if_unseen(5, wrapped));
+    assert!(tracker.mark_if_unseen(3, wrapped));
+    assert!(tracker.mark_if_unseen(7, wrapped));
+}
+
+#[test]
+fn unsorted_multi_state_v2_and_po_only_networks_match_v1_and_reset_batches() {
+    let art_id = "00000000-0000-4000-8000-000000000002";
+    let art_bytes = parse_uuid_str(art_id).unwrap();
+    let slice_a = parse_uuid_str("33333333-3333-4333-8333-333333333333").unwrap();
+    let slice_b = parse_uuid_str("44444444-4444-4444-8444-444444444444").unwrap();
+
+    let tax_stream = build_copy_stream(vec![
+        vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(7), Some(2)])),
+        ],
+        vec![
+            Some(20i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(9)])),
+        ],
+        vec![
+            Some(30i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(2), Some(9)])),
+        ],
+    ]);
+    let npi_stream = build_copy_stream(vec![
+        vec![
+            Some(1001i64.to_be_bytes().to_vec()),
+            Some(1i16.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(2), Some(7)])),
+            Some(encode_int4_array(&[Some(2)])),
+        ],
+        vec![
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some(2i16.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(7), Some(9)])),
+            Some(encode_int4_array(&[Some(7)])),
+        ],
+    ]);
+    // Offices spanning TX, CA, NY with distinct specialty sets to verify order-independent output.
+    let office_stream = build_copy_stream(vec![
+        vec![
+            Some(b"loc_tx".to_vec()),
+            Some(1001i64.to_be_bytes().to_vec()),
+            Some([1u8; 16].to_vec()),
+            Some(b"TX".to_vec()),
+            Some(b"75001".to_vec()),
+            Some(b"48113".to_vec()),
+            Some(encode_int4_array(&[Some(10)])),
+        ],
+        vec![
+            Some(b"loc_ca".to_vec()),
+            Some(1001i64.to_be_bytes().to_vec()),
+            Some([2u8; 16].to_vec()),
+            Some(b"CA".to_vec()),
+            Some(b"90001".to_vec()),
+            Some(b"06037".to_vec()),
+            Some(encode_int4_array(&[Some(20)])),
+        ],
+        vec![
+            Some(b"loc_ny".to_vec()),
+            Some(1002i64.to_be_bytes().to_vec()),
+            Some([3u8; 16].to_vec()),
+            Some(b"NY".to_vec()),
+            Some(b"10001".to_vec()),
+            Some(b"36061".to_vec()),
+            Some(encode_int4_array(&[Some(30)])),
+        ],
+    ]);
+    let po_stream = build_copy_stream(vec![
+        // Duplicate PO rows for net 30 (PO-only) and net 10 (mixed) in unsorted order.
+        vec![
+            Some(30i32.to_be_bytes().to_vec()),
+            Some(1002i64.to_be_bytes().to_vec()),
+        ],
+        vec![
+            Some(30i32.to_be_bytes().to_vec()),
+            Some(1001i64.to_be_bytes().to_vec()),
+        ],
+        vec![
+            Some(30i32.to_be_bytes().to_vec()),
+            Some(1002i64.to_be_bytes().to_vec()),
+        ],
+        vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(1002i64.to_be_bytes().to_vec()),
+        ],
+    ]);
+
+    // Build v1 reference (network 20 fed before network 10, state order TX/CA/NY unsorted).
+    let mut v1 = NetworkStatsAggregator::new_inner(&[art_id.to_string()]).unwrap();
+    v1.feed_tax_map_inner(&tax_stream).unwrap();
+    v1.feed_npi_inner(&npi_stream).unwrap();
+    v1.feed_office_inner(&office_stream).unwrap();
+    v1.feed_slice_ref_inner(&build_copy_stream(vec![
+        vec![
+            Some(20i32.to_be_bytes().to_vec()),
+            Some(art_bytes.to_vec()),
+            Some(slice_b.to_vec()),
+        ],
+        vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(art_bytes.to_vec()),
+            Some(slice_a.to_vec()),
+        ],
+        vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(art_bytes.to_vec()),
+            Some(slice_b.to_vec()),
+        ],
+    ]))
+    .unwrap();
+    v1.feed_po_inner(&po_stream).unwrap();
+    v1.begin_edge_artifact_inner(0).unwrap();
+    v1.feed_edge_inner(&build_copy_stream(vec![
+        vec![Some(slice_a.to_vec()), Some(b"loc_tx".to_vec())],
+        vec![Some(slice_b.to_vec()), Some(b"loc_ca".to_vec())],
+        vec![Some(slice_b.to_vec()), Some(b"loc_ny".to_vec())],
+    ]))
+    .unwrap();
+    v1.finish_edge_artifact_inner().unwrap();
+    let expected = v1.finish_inner().unwrap();
+
+    // Build v2 in reverse slice/network order and verify exact binary parity.
+    let dict_stream = build_copy_stream(vec![
+        vec![Some(1i32.to_be_bytes().to_vec()), Some(b"loc_tx".to_vec())],
+        vec![Some(2i32.to_be_bytes().to_vec()), Some(b"loc_ca".to_vec())],
+        vec![Some(3i32.to_be_bytes().to_vec()), Some(b"loc_ny".to_vec())],
+    ]);
+    let mut v2 = NetworkStatsAggregator::new_inner(&[art_id.to_string()]).unwrap();
+    v2.feed_tax_map_inner(&tax_stream).unwrap();
+    v2.feed_npi_inner(&npi_stream).unwrap();
+    v2.feed_office_inner(&office_stream).unwrap();
+    v2.feed_office_dict_inner(&dict_stream).unwrap();
+    v2.feed_slice_v2_inner(&build_copy_stream(vec![
+        vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(3), Some(2)])),
+        ],
+        vec![
+            Some(20i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(3), Some(2)])),
+        ],
+        vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(1)])),
+        ],
+    ]))
+    .unwrap();
+    v2.feed_po_inner(&po_stream).unwrap();
+    let actual = v2.finish_inner().unwrap();
+
+    assert_eq!(actual.summary_copy, expected.summary_copy);
+    assert_eq!(actual.state_copy, expected.state_copy);
+    assert_eq!(actual.specialty_copy, expected.specialty_copy);
+    assert_eq!(actual.state_specialty_copy, expected.state_specialty_copy);
+
+    // Also verify batch-1 (with unsorted PO) -> batch-2 (without PO) resets cleanly.
+    let mut batched = NetworkStatsAggregator::new_inner(&[art_id.to_string()]).unwrap();
+    batched.feed_tax_map_inner(&tax_stream).unwrap();
+    batched.feed_npi_inner(&npi_stream).unwrap();
+    batched.feed_office_inner(&office_stream).unwrap();
+    batched.feed_office_dict_inner(&dict_stream).unwrap();
+    batched
+        .feed_slice_v2_inner(&build_copy_stream(vec![vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(1), Some(2), Some(3)])),
+        ]]))
+        .unwrap();
+    batched
+        .feed_po_inner(&build_copy_stream(vec![vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(1002i64.to_be_bytes().to_vec()),
+        ]]))
+        .unwrap();
+    let batch1 = batched.finish_batch_inner().unwrap();
+    batched
+        .feed_slice_v2_inner(&build_copy_stream(vec![vec![
+            Some(20i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(2), Some(3)])),
+        ]]))
+        .unwrap();
+    let batch2 = batched.finish_batch_inner().unwrap();
+    batched
+        .feed_slice_v2_inner(&build_copy_stream(vec![]))
+        .unwrap();
+    batched
+        .feed_po_inner(&build_copy_stream(vec![
+            vec![
+                Some(30i32.to_be_bytes().to_vec()),
+                Some(1002i64.to_be_bytes().to_vec()),
+            ],
+            vec![
+                Some(30i32.to_be_bytes().to_vec()),
+                Some(1001i64.to_be_bytes().to_vec()),
+            ],
+        ]))
+        .unwrap();
+    let batch3 = batched.finish_batch_inner().unwrap();
+
+    let mut combined_summaries = parse_copy_tuples(&batch1.summary_copy);
+    combined_summaries.extend(parse_copy_tuples(&batch2.summary_copy));
+    combined_summaries.extend(parse_copy_tuples(&batch3.summary_copy));
+    assert_eq!(
+        combined_summaries,
+        parse_copy_tuples(&expected.summary_copy)
+    );
+}

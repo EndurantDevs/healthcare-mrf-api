@@ -4,9 +4,11 @@
 use super::dict::{
     parse_five_digit_opt, parse_office_zip5, parse_po_npi_ascii, pg_btrim_spaces, AddrInterner,
     NpiDict, OfficeAttrs, OfficeDict, SpecIdMap, SpecSetInterner, StateDict, TaxMap,
-    EMPTY_SPEC_SET, NO_ADDR, NO_FIVE_DIGIT, NO_NPI, NO_STATE, SHARD_COUNT,
+    EMPTY_SPEC_SET, NO_ADDR, NO_FIVE_DIGIT, NO_NPI, NO_STATE,
 };
-use super::{decode_pg_int4_array, NetworkStatsAggregator, NO_OFFICE_IDX, PG_INT4_OID};
+use super::{
+    decode_pg_int4_array, ensure_net_slot, NetworkStatsAggregator, NO_OFFICE_IDX, PG_INT4_OID,
+};
 use crate::fhir_typed_mapping::{
     next_field_slice, read_be_i16, read_be_i32, read_be_i64, require_i16_field, require_i32_field,
     require_i64_field, require_non_null_field, FastHashMap,
@@ -54,14 +56,12 @@ fn require_bool_field(buf: &[u8], pos: &mut usize) -> Result<Option<bool>, &'sta
 }
 
 /// Fast single-pass decoder for non-null 1D PostgreSQL int4[] office_ids arrays.
-pub(crate) fn decode_v2_office_ids_into_shard(
+pub(crate) fn decode_v2_office_ids_into_net(
     ids_raw: &[u8],
-    net_idx: u32,
     office_idx_by_dict_id: &[u32],
-    shard: &mut Vec<u64>,
+    out: &mut Vec<u32>,
     int_scratch: &mut Vec<i32>,
 ) -> Result<(), &'static str> {
-    let net_prefix = (net_idx as u64) << 32;
     if ids_raw.len() >= 20
         && read_be_i32(ids_raw, 0) == 1
         && read_be_i32(ids_raw, 4) == 0
@@ -69,19 +69,13 @@ pub(crate) fn decode_v2_office_ids_into_shard(
     {
         let dim_len = read_be_i32(ids_raw, 12);
         if dim_len >= 0 && ids_raw.len() == 20 + (dim_len as usize) * 8 {
-            return push_dense_v2_ids(
-                &ids_raw[20..],
-                dim_len as usize,
-                net_prefix,
-                office_idx_by_dict_id,
-                shard,
-            );
+            return push_dense_v2_ids(&ids_raw[20..], dim_len as usize, office_idx_by_dict_id, out);
         }
     }
     decode_pg_int4_array(ids_raw, int_scratch)?;
-    shard.reserve(int_scratch.len());
+    out.reserve(int_scratch.len());
     for &office_id in int_scratch.iter() {
-        push_one_v2_id(office_id, net_prefix, office_idx_by_dict_id, shard)?;
+        push_one_v2_id(office_id, office_idx_by_dict_id, out)?;
     }
     Ok(())
 }
@@ -89,9 +83,8 @@ pub(crate) fn decode_v2_office_ids_into_shard(
 #[inline]
 fn push_one_v2_id(
     office_id: i32,
-    net_prefix: u64,
     office_idx_by_dict_id: &[u32],
-    shard: &mut Vec<u64>,
+    out: &mut Vec<u32>,
 ) -> Result<(), &'static str> {
     if office_id <= 0 {
         return Err("invalid office_id in network_slice_ref office_ids array");
@@ -101,7 +94,7 @@ fn push_one_v2_id(
         .copied()
         .unwrap_or(NO_OFFICE_IDX);
     if office_idx != NO_OFFICE_IDX {
-        shard.push(net_prefix | u64::from(office_idx));
+        out.push(office_idx);
     }
     Ok(())
 }
@@ -109,18 +102,17 @@ fn push_one_v2_id(
 fn push_dense_v2_ids(
     elem_bytes: &[u8],
     count: usize,
-    net_prefix: u64,
     office_idx_by_dict_id: &[u32],
-    shard: &mut Vec<u64>,
+    out: &mut Vec<u32>,
 ) -> Result<(), &'static str> {
-    shard.reserve(count);
+    out.reserve(count);
     let (chunks, _) = elem_bytes.as_chunks::<8>();
     for elem in chunks {
         if read_be_i32(elem, 0) != 4 {
             return Err("invalid PostgreSQL int4[] element payload");
         }
         let office_id = read_be_i32(elem, 4);
-        push_one_v2_id(office_id, net_prefix, office_idx_by_dict_id, shard)?;
+        push_one_v2_id(office_id, office_idx_by_dict_id, out)?;
     }
     Ok(())
 }
@@ -576,12 +568,14 @@ impl NetworkStatsAggregator {
         }
         for (net_id, npis_vec) in &mut self.po_nets_sorted[lo..hi] {
             let owned = std::mem::take(npis_vec);
+            debug_assert!(owned.windows(2).all(|w| w[0] < w[1]));
             let net_idx = self.nets.intern(*net_id)?;
-            let net_prefix = (net_idx as u64) << 32;
-            let shard = &mut self.po_shards[(net_idx as usize) % SHARD_COUNT];
-            shard.reserve(owned.len());
-            for npi_idx in owned {
-                shard.push(net_prefix | u64::from(npi_idx));
+            let slot = ensure_net_slot(&mut self.po_by_net_idx, net_idx);
+            if slot.is_empty() {
+                *slot = owned;
+            } else {
+                slot.extend_from_slice(&owned);
+                self.po_needs_sort = true;
             }
         }
         Ok(())
