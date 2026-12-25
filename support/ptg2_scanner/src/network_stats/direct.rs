@@ -6,14 +6,66 @@ use super::dict::{
     NpiDict, OfficeAttrs, OfficeDict, SpecIdMap, SpecSetInterner, StateDict, TaxMap,
     EMPTY_SPEC_SET, NO_ADDR, NO_FIVE_DIGIT, NO_NPI, NO_STATE,
 };
-use super::{
-    decode_pg_int4_array, ensure_net_slot, NetworkStatsAggregator, NO_OFFICE_IDX, PG_INT4_OID,
-};
+use super::{ensure_net_slot, NetworkStatsAggregator, NO_OFFICE_IDX, PG_INT4_OID};
 use crate::fhir_typed_mapping::{
     next_field_slice, read_be_i16, read_be_i32, read_be_i64, require_i16_field, require_i32_field,
     require_i64_field, require_non_null_field, FastHashMap,
 };
 use rayon::prelude::*;
+
+pub(crate) fn decode_pg_int4_array(slice: &[u8], out: &mut Vec<i32>) -> Result<(), &'static str> {
+    out.clear();
+    if slice.len() < 12 {
+        return Err("truncated PostgreSQL int4[] header in binary COPY stream");
+    }
+    let ndim = read_be_i32(slice, 0);
+    let _has_null = read_be_i32(slice, 4);
+    let elem_oid = read_be_i32(slice, 8);
+    if elem_oid != PG_INT4_OID {
+        return Err("unexpected PostgreSQL array element OID (expected int4)");
+    }
+    if ndim == 0 {
+        if slice.len() != 12 {
+            return Err("trailing bytes in empty PostgreSQL int4[] value");
+        }
+        return Ok(());
+    }
+    if ndim != 1 {
+        return Err("unsupported multidimensional PostgreSQL int4[] value");
+    }
+    if slice.len() < 20 {
+        return Err("truncated PostgreSQL 1D int4[] dimension header");
+    }
+    let dim_len = read_be_i32(slice, 12);
+    if dim_len < 0 {
+        return Err("invalid negative PostgreSQL int4[] length");
+    }
+    let count = dim_len as usize;
+    if count > (slice.len() - 20) / 4 {
+        return Err("truncated PostgreSQL int4[] element payload");
+    }
+    let mut pos = 20usize;
+    out.reserve(count);
+    for _ in 0..count {
+        if slice.len() - pos < 4 {
+            return Err("truncated PostgreSQL int4[] element length");
+        }
+        let elem_len = read_be_i32(slice, pos);
+        pos += 4;
+        if elem_len == -1 {
+            continue;
+        }
+        if elem_len != 4 || slice.len() - pos < 4 {
+            return Err("invalid PostgreSQL int4[] element payload");
+        }
+        out.push(read_be_i32(slice, pos));
+        pos += 4;
+    }
+    if pos != slice.len() {
+        return Err("trailing bytes in PostgreSQL int4[] payload");
+    }
+    Ok(())
+}
 
 fn intern_office_tax_set(
     tax_opt: Option<&[u8]>,
@@ -42,7 +94,10 @@ fn intern_office_tax_set(
     spec_sets.intern_sorted_unique(dense_scratch)
 }
 
-fn require_bool_field(buf: &[u8], pos: &mut usize) -> Result<Option<bool>, &'static str> {
+pub(super) fn require_bool_field(
+    buf: &[u8],
+    pos: &mut usize,
+) -> Result<Option<bool>, &'static str> {
     let Some(field) = next_field_slice(buf, pos)? else {
         return Ok(None);
     };
@@ -179,7 +234,10 @@ fn decode_npi_tax_tuple(
     Ok(true)
 }
 
-fn decode_office_npi(npi_opt: Option<&[u8]>, npis: &mut NpiDict) -> Result<u32, &'static str> {
+pub(super) fn decode_office_npi(
+    npi_opt: Option<&[u8]>,
+    npis: &mut NpiDict,
+) -> Result<u32, &'static str> {
     let Some(slice) = npi_opt else {
         return Ok(NO_NPI);
     };
@@ -189,7 +247,7 @@ fn decode_office_npi(npi_opt: Option<&[u8]>, npis: &mut NpiDict) -> Result<u32, 
     npis.get_or_insert_unknown(read_be_i64(slice, 0))
 }
 
-fn decode_office_addr(
+pub(super) fn decode_office_addr(
     addr_opt: Option<&[u8]>,
     addrs: &mut AddrInterner,
 ) -> Result<u32, &'static str> {
@@ -298,7 +356,7 @@ fn decode_po_text_tuple(
     Ok(true)
 }
 
-fn feed_fixed_width_tuples<F>(
+pub(super) fn feed_fixed_width_tuples<F>(
     stream: &mut crate::fhir_typed_mapping::CopyStreamState,
     chunk: &[u8],
     expected_cols: i16,
@@ -358,10 +416,22 @@ impl NetworkStatsAggregator {
         )
     }
 
+    pub(crate) fn require_direct_office_complete(&self) -> Result<(), &'static str> {
+        if self.office_raw_stream.require_complete().is_ok()
+            || self.office_raw_v2_stream.require_complete().is_ok()
+        {
+            return Ok(());
+        }
+        Err("direct office COPY stream must complete before dependent streams")
+    }
+
     pub fn feed_office_raw_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
         self.require_not_finished()?;
         if self.office_stream.is_started() {
             return Err("cannot mix legacy and direct office COPY streams");
+        }
+        if self.office_raw_v2_stream.is_started() {
+            return Err("cannot mix v1 and v2 raw office COPY streams");
         }
         if self.npi_refs_finalized {
             return Err("raw office COPY stream fed after finalize_npi_refs");
@@ -450,7 +520,7 @@ impl NetworkStatsAggregator {
         if self.npi_refs_finalized {
             return Err("npi_entity COPY stream fed after finalize_npi_refs");
         }
-        self.office_raw_stream.require_complete()?;
+        self.require_direct_office_complete()?;
         self.uses_direct_mode = true;
         let npis = &mut self.npis;
         feed_fixed_width_tuples(
@@ -479,8 +549,14 @@ impl NetworkStatsAggregator {
         if self.npi_stream.is_started() {
             return Err("cannot mix legacy and direct NPI COPY streams");
         }
+        if self.npi_tax_raw_stream.is_started() {
+            return Err("cannot mix boolean and raw npi_tax COPY streams");
+        }
         self.tax_full_stream.require_complete()?;
-        self.office_raw_stream.require_complete()?;
+        self.require_direct_office_complete()?;
+        if !self.unknown_geo_tax_codes.is_empty() {
+            return Err("missing geo fallback taxonomy codes must be applied before npi_tax");
+        }
         if self.npi_refs_finalized {
             return Err("npi_tax COPY stream fed after finalize_npi_refs");
         }
@@ -503,12 +579,20 @@ impl NetworkStatsAggregator {
             return Err("finalize_npi_refs already called");
         }
         self.tax_full_stream.require_complete()?;
-        self.office_raw_stream.require_complete()?;
+        self.require_direct_office_complete()?;
+        if !self.unknown_geo_tax_codes.is_empty() {
+            return Err(
+                "missing geo fallback taxonomy codes must be applied before finalize_npi_refs",
+            );
+        }
         if self.npi_entity_stream.is_started() || self.npi_entity_stream.is_failed() {
             self.npi_entity_stream.require_complete()?;
         }
         if self.npi_tax_stream.is_started() || self.npi_tax_stream.is_failed() {
             self.npi_tax_stream.require_complete()?;
+        }
+        if self.npi_tax_raw_stream.is_started() || self.npi_tax_raw_stream.is_failed() {
+            self.npi_tax_raw_stream.require_complete()?;
         }
         let mut entries = std::mem::take(&mut self.npi_tax_entries);
         entries.sort_unstable();

@@ -58,6 +58,14 @@ impl NetworkStatsAggregator {
         feed_py_chunk(py, chunk, |bytes| self.feed_npi_tax_inner(bytes))
     }
 
+    fn feed_npi_tax_raw_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| self.feed_npi_tax_raw_inner(bytes))
+    }
+
     fn finalize_npi_refs(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
         py.detach(|| self.finalize_npi_refs_inner())
             .map_err(pyo3::exceptions::PyValueError::new_err)
@@ -81,6 +89,28 @@ impl NetworkStatsAggregator {
         chunk: &pyo3::Bound<'_, pyo3::PyAny>,
     ) -> pyo3::PyResult<()> {
         feed_py_chunk(py, chunk, |bytes| self.feed_office_raw_inner(bytes))
+    }
+
+    fn feed_office_raw_v2_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| self.feed_office_raw_v2_inner(bytes))
+    }
+
+    fn missing_geo_tax_codes(&self) -> pyo3::PyResult<Vec<i32>> {
+        self.missing_geo_tax_codes_inner()
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn apply_fallback_tax_specs(
+        &mut self,
+        py: pyo3::Python<'_>,
+        pairs: Vec<(i32, i32)>,
+    ) -> pyo3::PyResult<()> {
+        py.detach(|| self.apply_fallback_tax_specs_inner(&pairs))
+            .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
     fn feed_office_dict_copy_bytes(

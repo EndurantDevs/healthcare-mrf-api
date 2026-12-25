@@ -503,6 +503,11 @@ impl OfficeDict {
     }
 
     #[inline]
+    pub(crate) fn set_any_spec_set(&mut self, idx: u32, any_spec_set: u32) {
+        self.offices[idx as usize].any_spec_set = any_spec_set;
+    }
+
+    #[inline]
     pub(crate) fn is_key_index_dropped(&self) -> bool {
         self.key_index_dropped
     }

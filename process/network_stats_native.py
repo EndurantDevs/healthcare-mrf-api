@@ -40,6 +40,14 @@ _DIRECT_NATIVE_METHODS = (
     "load_po_batch",
     "remaining_po_entries",
 )
+_SINGLE_PASS_NATIVE_METHODS = (
+    *_DIRECT_NATIVE_METHODS,
+    "feed_office_raw_v2_bytes",
+    "missing_geo_tax_codes",
+    "apply_fallback_tax_specs",
+    "feed_npi_tax_raw_bytes",
+)
+_OFFICE_TYPE_PREDICATE = "g.type IN ('primary', 'secondary', 'practice', 'site')"
 _DIRECT_PO_MAX_BYTES = 24 * 1024 * 1024 * 1024
 _SINGLE_BATCH_MAX_NET_ID = 2_147_483_647
 
@@ -67,6 +75,11 @@ def _qualified(schema_name: str, table_name: str) -> str:
 def has_direct_native_methods(aggregator_cls) -> bool:
     """Return True when the installed Rust NetworkStatsAggregator exposes direct streaming methods."""
     return aggregator_cls is not None and all(hasattr(aggregator_cls, name) for name in _DIRECT_NATIVE_METHODS)
+
+
+def has_single_pass_native_methods(aggregator_cls) -> bool:
+    """Return True when NetworkStatsAggregator supports single-pass geo streaming and raw switch parsing."""
+    return aggregator_cls is not None and all(hasattr(aggregator_cls, name) for name in _SINGLE_PASS_NATIVE_METHODS)
 
 
 async def is_direct_po_within_budget(connection, schema_name: str) -> bool:
@@ -104,6 +117,24 @@ def office_raw_stream_query_sql(geo_table: str, county_expr: str, county_join: s
         WHERE g.type IN ('primary', 'secondary', 'practice', 'site')"""
 
 
+def office_raw_v2_stream_sql(geo_table: str, county_expr: str, county_join: str) -> str:
+    """Single-pass SQL streaming practice offices and non-office taxonomy arrays for Rust parsing."""
+    return f"""SELECT
+            COALESCE({_OFFICE_TYPE_PREDICATE}, false) AS is_office_type,
+            g.location_key COLLATE "C" AS location_key,
+            COALESCE(g.npi, g.inferred_npi) AS effective_npi,
+            g.address_key,
+            g.state_name::text AS state_raw,
+            g.zip5::text AS zip5_raw,
+            g.postal_code::text AS postal_raw,
+            {county_expr} AS county_raw,
+            g.taxonomy_array
+        FROM ONLY {geo_table} g
+        {county_join}
+        WHERE {_OFFICE_TYPE_PREDICATE}
+           OR (g.taxonomy_array IS NOT NULL AND cardinality(g.taxonomy_array) > 0)"""
+
+
 def npi_entity_stream_sql(npi_relation: str) -> str:
     """SQL streaming valid NPPES entity types for lookup-only candidate NPI enrichment."""
     return (
@@ -123,34 +154,47 @@ def npi_tax_stream_sql(npi_tax_relation: str) -> str:
     )
 
 
-async def _insert_missing_fallback_dim(connection, schema_name: str, geo_tax_codes: list[int]) -> None:
+def npi_tax_raw_stream_sql(npi_tax_relation: str) -> str:
+    """SQL streaming raw NPPES taxonomy switch text for zero-SQL-expression Rust parsing."""
+    return (
+        f"SELECT npi::bigint, healthcare_provider_taxonomy_code::text, "
+        f"healthcare_provider_primary_taxonomy_switch::text "
+        f"FROM ONLY {npi_tax_relation} "
+        f"WHERE npi IS NOT NULL AND healthcare_provider_taxonomy_code IS NOT NULL"
+    )
+
+
+async def _insert_missing_fallback_dim(connection, schema_name: str, geo_tax_codes: list[int]) -> list[tuple[int, int]]:
     """Insert fallback taxonomy dimension rows for geo integer codes absent from NUCC."""
     if not geo_tax_codes:
-        return
+        return []
     dim_table = _qualified(schema_name, DIM_TABLE)
     known_entries = await connection.fetch(
-        f"SELECT taxonomy_int_code FROM {dim_table} WHERE specialty_kind = 'taxonomy' AND taxonomy_int_code IS NOT NULL"
+        f"SELECT taxonomy_int_code, specialty_id FROM {dim_table} "
+        f"WHERE specialty_kind = 'taxonomy' AND taxonomy_int_code IS NOT NULL"
     )
-    known_codes = {int(entry["taxonomy_int_code"]) for entry in known_entries}
-    missing_codes = [code_int for code_int in geo_tax_codes if code_int not in known_codes]
-    if not missing_codes:
-        return
-    max_tax_id = int(
-        await connection.fetchval(
-            f"SELECT COALESCE(max(specialty_id), 0) FROM {dim_table} WHERE specialty_kind = 'taxonomy'"
+    known_by_code = {int(entry["taxonomy_int_code"]): int(entry["specialty_id"]) for entry in known_entries}
+    missing_codes = [code_int for code_int in geo_tax_codes if code_int not in known_by_code]
+    if missing_codes:
+        max_tax_id = int(
+            await connection.fetchval(
+                f"SELECT COALESCE(max(specialty_id), 0) FROM {dim_table} WHERE specialty_kind = 'taxonomy'"
+            )
+            or 0
         )
-        or 0
-    )
-    fallback_entries = [
-        (max_tax_id + offset, "taxonomy", str(code_int), f"Taxonomy {code_int}", code_int)
-        for offset, code_int in enumerate(missing_codes, 1)
-    ]
-    await connection.copy_records_to_table(
-        DIM_TABLE,
-        schema_name=schema_name,
-        columns=("specialty_id", "specialty_kind", "specialty_key", "display_name", "taxonomy_int_code"),
-        records=fallback_entries,
-    )
+        fallback_entries = [
+            (max_tax_id + offset, "taxonomy", str(code_int), f"Taxonomy {code_int}", code_int)
+            for offset, code_int in enumerate(missing_codes, 1)
+        ]
+        await connection.copy_records_to_table(
+            DIM_TABLE,
+            schema_name=schema_name,
+            columns=("specialty_id", "specialty_kind", "specialty_key", "display_name", "taxonomy_int_code"),
+            records=fallback_entries,
+        )
+        for spec_id, _kind, _key, _label, code_int in fallback_entries:
+            known_by_code[code_int] = spec_id
+    return [(code_int, known_by_code[code_int]) for code_int in geo_tax_codes]
 
 
 async def _commit_stats_phase(connection) -> None:
@@ -160,13 +204,20 @@ async def _commit_stats_phase(connection) -> None:
 
 
 async def _populate_specialty_dim_direct(
-    connection, schema_name: str, layout: CompactNetworkLayout, resolve_reference_relation
+    connection,
+    schema_name: str,
+    layout: CompactNetworkLayout,
+    resolve_reference_relation,
+    *,
+    defer_geo_fallbacks: bool = False,
 ) -> None:
-    """Collect geo taxonomy ints before reading NUCC, then release the NUCC lock immediately."""
+    """Populate NUCC dimension rows and release the NUCC lock before scanning large candidate tables."""
     tax_map = _qualified(schema_name, TAX_MAP_STAGE)
     geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
-    geo_code_entries = await connection.fetch(geo_distinct_taxonomy_codes_sql(geo_table))
-    geo_tax_codes = [int(entry["code_int"]) for entry in geo_code_entries]
+    geo_tax_codes: list[int] = []
+    if not defer_geo_fallbacks:
+        geo_code_entries = await connection.fetch(geo_distinct_taxonomy_codes_sql(geo_table))
+        geo_tax_codes = [int(entry["code_int"]) for entry in geo_code_entries]
     await connection.execute(
         f"""CREATE UNLOGGED TABLE {tax_map} (
             int_code integer,
@@ -186,9 +237,10 @@ async def _populate_specialty_dim_direct(
         await connection.execute(insert_tax)
         await connection.execute(insert_cls)
         await connection.execute(populate_map, list(PRIMARY_CARE_CODES))
-    await _insert_missing_fallback_dim(connection, schema_name, geo_tax_codes)
-    _insert_fallback, insert_fallback_map = fallback_dim_and_map_sql(schema_name, geo_table)
-    await connection.execute(insert_fallback_map)
+    if not defer_geo_fallbacks:
+        await _insert_missing_fallback_dim(connection, schema_name, geo_tax_codes)
+        _insert_fallback, insert_fallback_map = fallback_dim_and_map_sql(schema_name, geo_table)
+        await connection.execute(insert_fallback_map)
     await _commit_stats_phase(connection)
 
 
@@ -244,11 +296,25 @@ async def _stream_offices_and_dict(
     )
     geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
     county_expr, county_join, did_pin_base = await _raw_county_projection(connection, schema_name, layout, has_column)
-    await copy_from_query_to_consumer(
-        connection,
-        office_raw_stream_query_sql(geo_table, county_expr, county_join),
-        consume=aggregator.feed_office_raw_bytes,
-    )
+    if has_single_pass_native_methods(type(aggregator)):
+        await copy_from_query_to_consumer(
+            connection,
+            office_raw_v2_stream_sql(geo_table, county_expr, county_join),
+            consume=aggregator.feed_office_raw_v2_bytes,
+        )
+        missing_codes = aggregator.missing_geo_tax_codes()
+        if missing_codes:
+            fallback_pairs = await _insert_missing_fallback_dim(connection, schema_name, missing_codes)
+            await drain_operation(
+                asyncio.to_thread(aggregator.apply_fallback_tax_specs, fallback_pairs),
+                preserve_cancellation=True,
+            )
+    else:
+        await copy_from_query_to_consumer(
+            connection,
+            office_raw_stream_query_sql(geo_table, county_expr, county_join),
+            consume=aggregator.feed_office_raw_bytes,
+        )
     if county_join or did_pin_base:
         await _commit_stats_phase(connection)
     if layout.slice_contract_version == 2:
@@ -305,9 +371,14 @@ async def _enrich_candidate_npis(
                 connection, npi_entity_stream_sql(npi_relation), consume=aggregator.feed_npi_entity_bytes
             )
         if npi_tax_relation is not None:
-            await copy_from_query_to_consumer(
-                connection, npi_tax_stream_sql(npi_tax_relation), consume=aggregator.feed_npi_tax_bytes
-            )
+            if has_single_pass_native_methods(type(aggregator)):
+                await copy_from_query_to_consumer(
+                    connection, npi_tax_raw_stream_sql(npi_tax_relation), consume=aggregator.feed_npi_tax_raw_bytes
+                )
+            else:
+                await copy_from_query_to_consumer(
+                    connection, npi_tax_stream_sql(npi_tax_relation), consume=aggregator.feed_npi_tax_bytes
+                )
         if npi_relation is not None or npi_tax_relation is not None:
             await _commit_stats_phase(connection)
     await drain_operation(asyncio.to_thread(aggregator.finalize_npi_refs), preserve_cancellation=True)
@@ -352,37 +423,17 @@ async def _stream_slice_batch(
         aggregator.finish_edge_artifact()
 
 
-async def run_direct_native_stats(
+async def _run_direct_native_batches(
     connection,
     schema_name: str,
     layout: CompactNetworkLayout,
-    aggregator_cls,
+    aggregator,
+    batches: list[tuple[int, int]],
     *,
-    edge_budget: int,
+    has_provider_only: bool,
     hooks: DirectStatsHooks,
 ) -> None:
-    """Build all candidate network statistics directly via Rust COPY without NPI/PO staging tables."""
-    await _populate_specialty_dim_direct(connection, schema_name, layout, hooks.resolve_reference_relation)
-    _check_abort(hooks)
-    po_source = _qualified(schema_name, PROVIDER_ONLY_TABLE)
-    has_provider_only = bool(await connection.fetchval("SELECT to_regclass($1::text) IS NOT NULL", po_source))
-    if not await _has_any_network_inputs(connection, schema_name, has_provider_only=has_provider_only):
-        return
-    aggregator = aggregator_cls([artifact.candidate_id for artifact in layout.artifacts])
-    await _stream_offices_and_dict(connection, schema_name, layout, aggregator, hooks.has_column)
-    _check_abort(hooks)
-    batches = await _stream_po_and_compute_batches(
-        connection,
-        schema_name,
-        aggregator,
-        has_provider_only=has_provider_only,
-        edge_budget=edge_budget,
-        network_batches_fn=hooks.network_batches,
-    )
-    if not batches:
-        return
-    _check_abort(hooks)
-    await _enrich_candidate_npis(connection, layout, aggregator, hooks.resolve_reference_relation)
+    """Execute slice streaming, Rust aggregation, and output COPY across network batches."""
     is_single_batch = len(batches) == 1
     stream_s, agg_s, copy_s = 0.0, 0.0, 0.0
     for net_range in batches:
@@ -407,3 +458,58 @@ async def run_direct_native_stats(
     log_substep_elapsed("stats_slice_stream", stream_s, metrics=metrics_by_name)
     log_substep_elapsed("stats_rust_agg", agg_s, metrics=metrics_by_name)
     log_substep_elapsed("stats_output_copy", copy_s, metrics=metrics_by_name)
+
+
+async def run_direct_native_stats(
+    connection,
+    schema_name: str,
+    layout: CompactNetworkLayout,
+    aggregator_cls,
+    *,
+    edge_budget: int,
+    hooks: DirectStatsHooks,
+) -> None:
+    """Build all candidate network statistics directly via Rust COPY without NPI/PO staging tables."""
+    uses_single_pass = has_single_pass_native_methods(aggregator_cls)
+    await _populate_specialty_dim_direct(
+        connection,
+        schema_name,
+        layout,
+        hooks.resolve_reference_relation,
+        defer_geo_fallbacks=uses_single_pass,
+    )
+    _check_abort(hooks)
+    po_source = _qualified(schema_name, PROVIDER_ONLY_TABLE)
+    has_provider_only = bool(await connection.fetchval("SELECT to_regclass($1::text) IS NOT NULL", po_source))
+    if not await _has_any_network_inputs(connection, schema_name, has_provider_only=has_provider_only):
+        if uses_single_pass:
+            geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
+            geo_code_entries = await connection.fetch(geo_distinct_taxonomy_codes_sql(geo_table))
+            await _insert_missing_fallback_dim(
+                connection, schema_name, [int(entry["code_int"]) for entry in geo_code_entries]
+            )
+        return
+    aggregator = aggregator_cls([artifact.candidate_id for artifact in layout.artifacts])
+    await _stream_offices_and_dict(connection, schema_name, layout, aggregator, hooks.has_column)
+    _check_abort(hooks)
+    batches = await _stream_po_and_compute_batches(
+        connection,
+        schema_name,
+        aggregator,
+        has_provider_only=has_provider_only,
+        edge_budget=edge_budget,
+        network_batches_fn=hooks.network_batches,
+    )
+    if not batches:
+        return
+    _check_abort(hooks)
+    await _enrich_candidate_npis(connection, layout, aggregator, hooks.resolve_reference_relation)
+    await _run_direct_native_batches(
+        connection,
+        schema_name,
+        layout,
+        aggregator,
+        batches,
+        has_provider_only=has_provider_only,
+        hooks=hooks,
+    )
