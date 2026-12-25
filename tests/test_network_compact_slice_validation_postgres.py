@@ -750,6 +750,48 @@ async def test_factored_parallel_checked_stream_pool_clamping_and_legacy_wheel(m
 
 
 @pytest.mark.asyncio
+async def test_factored_parallel_lockfree_and_synchronized_fallback_parity(monkeypatch, caplog):
+    """Lock-free wheels bypass Python locking while older sharded wheels keep synchronized fallback."""
+    real_cls = factored_membership._native_slice_hasher_cls()
+    if not factored_parallel.can_stream_factored_checked_parallel(real_cls):
+        pytest.skip("Installed ptg2_address_canon wheel lacks sharded factored office methods")
+    dsn = _registry_test_dsn()
+    async with _factored_stream_fixture(dsn) as (conn, fx):
+        serial_out = await _compile_factored_snapshot(conn, fx, pool_factory=None)
+
+        observed_locks: list[object] = []
+        orig_sync = factored_parallel._make_synchronized_shard_consumer
+
+        def _spied_sync(hasher, hasher_lock, shard_idx: int):
+            observed_locks.append(hasher_lock)
+            return orig_sync(hasher, hasher_lock, shard_idx)
+
+        with monkeypatch.context() as patch_ctx, caplog.at_level(logging.INFO):
+            patch_ctx.setattr(factored_parallel, "_make_synchronized_shard_consumer", _spied_sync)
+            patch_ctx.setattr(factored_parallel, "_supports_lockfree_factored_shards", lambda _cls: False)
+            sync_out = await _compile_factored_snapshot(conn, fx, pool_factory=_factored_pool_factory(dsn, max_cap=6))
+        assert sync_out == serial_out
+        assert (
+            len(observed_locks) > 0
+            and all(lock is not None for lock in observed_locks)
+            and len({id(lock) for lock in observed_locks}) == 1
+        )
+        assert any("label='factored_checked_stream_parallel'" in msg and "lockfree=0" in msg for msg in caplog.messages)
+
+        if factored_parallel._supports_lockfree_factored_shards(real_cls):
+            observed_locks.clear()
+            caplog.clear()
+            with monkeypatch.context() as patch_ctx, caplog.at_level(logging.INFO):
+                patch_ctx.setattr(factored_parallel, "_make_synchronized_shard_consumer", _spied_sync)
+                lf_out = await _compile_factored_snapshot(conn, fx, pool_factory=_factored_pool_factory(dsn, max_cap=6))
+            assert lf_out == serial_out
+            assert len(observed_locks) > 0 and all(lock is None for lock in observed_locks)
+            assert any(
+                "label='factored_checked_stream_parallel'" in msg and "lockfree=1" in msg for msg in caplog.messages
+            )
+
+
+@pytest.mark.asyncio
 async def test_factored_parallel_checked_stream_uncommitted_caller_stays_serial():
     """Uncommitted rows inside a non-preparation single transaction stay serial and remain visible."""
     if not factored_parallel.can_stream_factored_checked_parallel(factored_membership._native_slice_hasher_cls()):

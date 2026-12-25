@@ -17,6 +17,10 @@ from process.network_compact_offices import OfficeRepin, compact_bound_office_sq
 from process.network_ctid_waves import (
     CtidWaveConfig,
     clamped_pool_workers,
+    ctid_page_ranges,
+    ctid_predicate,
+    execute_wave_workers,
+    export_repeatable_snapshot,
     has_dropped_tables_via_pool,
     has_unique_location_key_index,
     heap_page_count,
@@ -28,6 +32,7 @@ from process.network_ctid_waves import (
 )
 from process.network_phase_transactions import (
     can_commit_phase,
+    commit_phase,
     commit_phase_delta,
     current_worker_pool_factory,
     disable_coordinator_timeouts,
@@ -50,11 +55,28 @@ _TARGET_BUILD_WORKERS = 6
 _TARGET_WORKER_BASE_WORK_MEM_MB = 256
 _TARGET_WORKER_HASH_MEM_MULTIPLIER = "4.0"
 _SERIAL_TARGET_HASH_MEM_MULTIPLIER = "4.0"
+_TARGET_INDEX_SETTINGS = (
+    ("maintenance_work_mem", "4GB"),
+    ("max_parallel_maintenance_workers", "8"),
+)
+_DIRECT_PROBE_MIN_BASE_PAGES = 65_536
+_DIRECT_PROBE_MAX_TARGET_GROUPS = 250_000
+_DIRECT_PROBE_PAGE_RATIO = 16
+_DIRECT_PROBE_WORKERS = 6
 _SNAPSHOT_ID_RE = re.compile(r"^[0-9A-Fa-f-]+$")
 _AUDIT_WAVE_CONFIG = CtidWaveConfig(
     worker_count=6,
     wave_shards=24,
     min_pages=_MIN_AUDIT_PAGES,
+    work_mem="256MB",
+    extra_worker_settings=(("enable_hashjoin", "off"), ("enable_mergejoin", "off")),
+    target_blocks_per_shard=131_072,
+    commit_interval_seconds=15.0,
+)
+_DIRECT_PROBE_CONFIG = CtidWaveConfig(
+    worker_count=_DIRECT_PROBE_WORKERS,
+    wave_shards=_DIRECT_PROBE_WORKERS * 4,
+    min_pages=1,
     work_mem="256MB",
     extra_worker_settings=(("enable_hashjoin", "off"), ("enable_mergejoin", "off")),
 )
@@ -116,7 +138,9 @@ async def _vacuum_analyze_targets(pool_factory, targets_table: str) -> None:
 
     async def _run() -> None:
         async with pool_factory(max_workers=1) as pool, pool.acquire() as conn:
-            await conn.execute(f"VACUUM (ANALYZE) {targets_table}")
+            await conn.execute(
+                f"VACUUM (ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF, BUFFER_USAGE_LIMIT '256MB') {targets_table}"
+            )
 
     await drain_operation(_run(), preserve_cancellation=True)
 
@@ -150,6 +174,23 @@ def _aggregate_shard_sql(targets_table: str, source_sql: str, where_sql: str) ->
         "AND t.entity_id = a.entity_id "
         "OFFSET 0"
         ") t "
+        f"WHERE {where_sql}"
+    )
+
+
+def _direct_probe_shard_sql(targets_table: str, source_sql: str, where_sql: str) -> str:
+    return (
+        "SELECT count(*)::bigint AS matched_groups, "
+        "COALESCE(sum(t.binding_rows), 0)::bigint AS matched_rows "
+        f"FROM {targets_table} t "
+        "CROSS JOIN LATERAL ("
+        f"SELECT 1 FROM ONLY {source_sql} a "
+        "WHERE a.location_key = t.location_key "
+        "AND a.entity_type = t.entity_type "
+        "AND a.entity_id = t.entity_id "
+        "AND a.row_origin <> 'network_custom' "
+        "OFFSET 0"
+        ") m "
         f"WHERE {where_sql}"
     )
 
@@ -446,10 +487,16 @@ async def _create_audit_scratch_tables(
             metrics_by_name["target_workers"] = 1
     if target_groups == 0:
         return audit_targets_table, audit_hits_table, 0
-    async with optional_build_settings_scope(connection):
-        await connection.execute(
-            f"CREATE UNIQUE INDEX ON {audit_targets_table} (location_key, entity_type, entity_id) INCLUDE (binding_rows)"
-        )
+    async with optional_build_settings_scope(connection, extra_settings=_TARGET_INDEX_SETTINGS):
+        if should_create_hits:
+            await connection.execute(
+                f"CREATE UNIQUE INDEX ON {audit_targets_table} "
+                "(location_key, entity_type, entity_id) INCLUDE (binding_rows)"
+            )
+        else:
+            await connection.execute(
+                f"CREATE INDEX ON {audit_targets_table} (location_key) INCLUDE (entity_type, entity_id, binding_rows)"
+            )
     if should_create_hits:
         await _create_audit_hits_partitions(connection, schema_ident, audit_targets_table, audit_hits_table, hits_name)
     return audit_targets_table, audit_hits_table, target_groups
@@ -576,6 +623,7 @@ class _AuditRun:
     schema_name: str
     use_aggregate: bool
     repin: OfficeRepin
+    base_pages: int
 
 
 async def _resolve_audit_eligibility(connection, bindings: str, addresses: str, repin) -> _AuditRun | None:
@@ -598,13 +646,51 @@ async def _resolve_audit_eligibility(connection, bindings: str, addresses: str, 
     repin.office_sources = replace(office_sources, physical_base=current_base)
     office_sources = repin.office_sources
     base_sql = qualified_relation(current_base)
-    if await heap_page_count(connection, base_sql) < _MIN_AUDIT_PAGES:
+    base_pages = await heap_page_count(connection, base_sql)
+    if base_pages < _MIN_AUDIT_PAGES:
         return None
     schema_name = await _binding_table_audit_eligibility(connection, bindings, base_sql)
     if schema_name is None:
         return None
     can_use_aggregate = await _has_aggregate_audit_uniqueness(connection, bindings, base_sql, office_sources.custom)
-    return _AuditRun(pool_factory, office_sources, current_base, schema_name, can_use_aggregate, repin)
+    return _AuditRun(pool_factory, office_sources, current_base, schema_name, can_use_aggregate, repin, base_pages)
+
+
+def _should_use_direct_probe(run: _AuditRun, target_groups: int) -> bool:
+    """Use direct PK probes when target groups are highly selective against a large base heap."""
+    return (
+        run.use_aggregate
+        and run.base_pages >= _DIRECT_PROBE_MIN_BASE_PAGES
+        and 0 < target_groups <= min(_DIRECT_PROBE_MAX_TARGET_GROUPS, run.base_pages // _DIRECT_PROBE_PAGE_RATIO)
+    )
+
+
+async def _run_direct_probe_audit(
+    connection, run: _AuditRun, audit_targets_table: str
+) -> tuple[CompactAddressRelation, list[dict], int]:
+    """Probe the base heap's unique location_key index across parallel target ctid shards."""
+    await disable_coordinator_timeouts(connection)
+    resolved_base = await phase_address_heap(connection, run.current_base)
+    target_pages = max(1, await heap_page_count(connection, audit_targets_table))
+    resolved_base_sql = qualified_relation(resolved_base)
+    snapshot_id = await export_repeatable_snapshot(connection, resolved_base_sql)
+    async with run.pool_factory(max_workers=_DIRECT_PROBE_WORKERS) as pool:
+        effective_workers = clamped_pool_workers(_DIRECT_PROBE_WORKERS, pool)
+        shard_count = min(target_pages, max(1, effective_workers * 4))
+        statements = [
+            _direct_probe_shard_sql(audit_targets_table, resolved_base_sql, ctid_predicate("t", start_page, end_page))
+            for start_page, end_page in ctid_page_ranges(target_pages, shard_count)
+        ]
+        _, shard_rows = await execute_wave_workers(
+            pool,
+            statements,
+            worker_count=min(effective_workers, len(statements)),
+            snapshot_id=snapshot_id,
+            config=_DIRECT_PROBE_CONFIG,
+            should_fetch_row=True,
+        )
+    await commit_phase(connection)
+    return resolved_base, [dict(record) for record in shard_rows if record is not None], len(statements)
 
 
 async def _execute_audit_waves(
@@ -638,8 +724,31 @@ async def _execute_audit_waves(
 async def _run_audit_waves_and_finalize(
     connection, run: _AuditRun, audit_targets_table: str, audit_hits_table: str, target_groups: int
 ) -> tuple[int, bool] | None:
-    """Execute binding audit waves via aggregate-only fast path or grouped hits fallback."""
+    """Execute binding audit via selective PK probe, aggregate-only waves, or grouped hits fallback."""
     wave_started = time.monotonic()
+    if _should_use_direct_probe(run, target_groups):
+        resolved_base, shard_rows, probe_shards = await _run_direct_probe_audit(connection, run, audit_targets_table)
+        log_substep_elapsed(
+            "binding_audit_waves",
+            time.monotonic() - wave_started,
+            metrics={"agg_only": 1, "direct_probe": 1, "shards": probe_shards, "waves": 1},
+        )
+        agg_started = time.monotonic()
+        final_base, orphan_count, has_duplicates = await _finalize_aggregate_audit(
+            connection,
+            audit_targets_table,
+            shard_rows,
+            resolved_base,
+            run.office_sources.custom,
+            target_groups,
+        )
+        run.repin.office_sources = replace(run.office_sources, physical_base=final_base)
+        log_substep_elapsed(
+            "binding_audit_aggregate",
+            time.monotonic() - agg_started,
+            metrics={"agg_only": 1, "direct_probe": 1, "target_groups": target_groups},
+        )
+        return orphan_count, has_duplicates
     wave_outcome, shard_rows = await _execute_audit_waves(connection, run, audit_targets_table, audit_hits_table)
     if not wave_outcome.used_parallel:
         run.repin.office_sources = replace(run.office_sources, physical_base=wave_outcome.final_base)
