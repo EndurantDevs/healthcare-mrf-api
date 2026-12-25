@@ -392,3 +392,33 @@ def test_normalize_attribute_map_converts_scalars():
     normalized = plan_module._normalize_attribute_map(raw_by_key)
     assert normalized["PlanMarketingName"]["attr_value"] == "Bronze ABC"
     assert "human_attr_name" in normalized["PlanMarketingName"]
+
+
+@pytest.mark.asyncio
+async def test_get_plan_falls_back_to_marketing_attribute_when_issuer_missing():
+    request = make_request(
+        [
+            FakeResult(rows=[{"plan_id": "20001OH0010001", "year": 2027, "issuer_id": 20001}]),
+            FakeResult(rows=[]),
+            FakeResult(rows=[], scalar=None),
+            FakeResult(rows=[]),
+            FakeResult(rows=[], scalar=0),
+            FakeResult(rows=[("20001OH0010001-01",)]),
+            FakeResult(
+                rows=[
+                    {
+                        "full_plan_id": "20001OH0010001-01",
+                        "attr_name": "IssuerMarketPlaceMarketingName",
+                        "attr_value": "Synthetic Care Health",
+                    }
+                ]
+            ),
+            FakeResult(rows=[]),
+            FakeResult(rows=[]),
+            FakeResult(rows=[]),
+        ]
+    )
+    response = await get_plan(request, "20001OH0010001", year="2027")
+    response_payload = json.loads(response.body)
+    assert response.status == 200
+    assert response_payload["issuer_name"] == "Synthetic Care Health"

@@ -8,7 +8,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from api.endpoint.pagination import parse_pagination
 from api.tier_utils import normalize_drug_tier_slug
 from db.connection import db as sa_db
-from db.models import ImportLog, Issuer, Plan, PlanDrugStats, PlanDrugTierStats, PlanNetworkTierRaw
+from db.models import (
+    ImportLog,
+    Issuer,
+    Plan,
+    PlanAttributes,
+    PlanDrugStats,
+    PlanDrugTierStats,
+    PlanNetworkTierRaw,
+)
 from process.registry_issuer_resolution import (
     RegistryIssuerResolutionError,
     RegistryIssuerResolutionUnavailable,
@@ -19,6 +27,7 @@ from process.registry_issuer_resolution import (
 import_log_table = ImportLog.__table__
 issuer_table = Issuer.__table__
 plan_table = Plan.__table__
+plan_attributes_table = PlanAttributes.__table__
 plan_network_tier_table = PlanNetworkTierRaw.__table__
 plan_drug_stats_table = PlanDrugStats.__table__
 plan_drug_tier_table = PlanDrugTierStats.__table__
@@ -253,6 +262,41 @@ async def _load_issuer_count_maps(session, state_filter):
     return error_count_by_issuer, plan_count_by_issuer
 
 
+async def _load_fallback_issuer_data(session, issuer_id, plans):
+    if not plans:
+        return None
+    plan_ids = list(dict.fromkeys(plan["plan_id"] for plan in plans if plan.get("plan_id")))
+    years = list(dict.fromkeys(plan["year"] for plan in plans if plan.get("year") is not None))
+    marketing_name = None
+    if plan_ids and years:
+        attr_stmt = (
+            select(plan_attributes_table.c.attr_value)
+            .where(
+                and_(
+                    plan_attributes_table.c.plan_id.in_(plan_ids),
+                    plan_attributes_table.c.year.in_(years),
+                    plan_attributes_table.c.attr_name == "IssuerMarketPlaceMarketingName",
+                    plan_attributes_table.c.attr_value.is_not(None),
+                    func.btrim(plan_attributes_table.c.attr_value) != "",
+                )
+            )
+            .order_by(plan_attributes_table.c.year.desc())
+            .limit(1)
+        )
+        raw_marketing_name = (await session.execute(attr_stmt)).scalar()
+        if isinstance(raw_marketing_name, str) and raw_marketing_name.strip():
+            marketing_name = raw_marketing_name.strip()
+    state = next((plan.get("state") for plan in plans if plan.get("state")), None)
+    return {
+        "issuer_id": issuer_id,
+        "state": state,
+        "issuer_name": marketing_name or f"Issuer {issuer_id}",
+        "issuer_marketing_name": marketing_name or "",
+        "mrf_url": "",
+        "data_contact_email": "",
+    }
+
+
 @blueprint.get("/id/<issuer_id>")
 async def get_issuer_data(request, issuer_id):
     """Return the requested issuer and its related plan metadata."""
@@ -267,17 +311,22 @@ async def get_issuer_data(request, issuer_id):
 
     issuer_result = await session.execute(select(issuer_table).where(issuer_table.c.issuer_id == issuer_id))
     issuer_row = issuer_result.first()
+    plans = None
     if issuer_row is None:
-        raise sanic.exceptions.NotFound
-
-    issuer_data = _row_to_dict(issuer_row)
+        plans = await _load_issuer_plans(session, issuer_id)
+        issuer_data = await _load_fallback_issuer_data(session, issuer_id, plans)
+        if issuer_data is None:
+            raise sanic.exceptions.NotFound
+    else:
+        issuer_data = _row_to_dict(issuer_row)
 
     error_result = await session.execute(
         select(sa_db.func.count(import_log_table.c.checksum)).where(import_log_table.c.issuer_id == issuer_id)
     )
     issuer_data["import_errors"] = error_result.scalar() or 0
 
-    plans = await _load_issuer_plans(session, issuer_id)
+    if plans is None:
+        plans = await _load_issuer_plans(session, issuer_id)
     issuer_data["plans"] = plans
     issuer_data["plans_count"] = len(plans)
     issuer_data["drug_summary"] = await _load_issuer_drug_summary(session, issuer_id)

@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import os
+import re
 import time
 from collections import OrderedDict
 from datetime import datetime
@@ -569,16 +570,7 @@ async def get_geo(request, zip_code):
     return response.json(geo_payload)
 
 
-@blueprint.get("/city", name="get_geo_by_city")
-async def get_geo_by_city(request):
-    """Return ZIP records matching a required city and optional state."""
-
-    city = request.args.get("city")
-    if not city:
-        raise InvalidUsage("city query parameter is required")
-    state = (request.args.get("state") or "").strip().upper()
-    session = _get_session(request)
-
+def _build_geo_city_stmt(city_predicate, state: str):
     stmt = (
         select(
             geo_zip_table.c.zip_code.label("zip_code"),
@@ -591,7 +583,7 @@ async def get_geo_by_city(request):
             geo_zip_table.c.timezone.label("timezone"),
             geo_zip_table.c.population.label("population"),
         )
-        .where(geo_zip_table.c.city_lower == city.strip().lower())
+        .where(city_predicate)
         .order_by(
             geo_zip_table.c.state.asc(),
             geo_zip_table.c.population.desc().nullslast(),
@@ -601,9 +593,32 @@ async def get_geo_by_city(request):
     )
     if state:
         stmt = stmt.where(geo_zip_table.c.state == state)
+    return stmt
 
-    city_result = await session.execute(stmt)
+
+@blueprint.get("/city", name="get_geo_by_city")
+async def get_geo_by_city(request):
+    """Return ZIP records matching a required city and optional state."""
+
+    city = request.args.get("city")
+    if not city:
+        raise InvalidUsage("city query parameter is required")
+    normalized_city = city.strip().lower()
+    state = (request.args.get("state") or "").strip().upper()
+    session = _get_session(request)
+
+    exact_stmt = _build_geo_city_stmt(geo_zip_table.c.city_lower == normalized_city, state)
+    city_result = await session.execute(exact_stmt)
     city_rows = [_row_mapping(city_row) for city_row in city_result.all() if _row_mapping(city_row)]
+    if not city_rows:
+        compact_city = re.sub(r"[^a-z0-9]+", "", normalized_city)
+        if compact_city:
+            fallback_stmt = _build_geo_city_stmt(
+                func.regexp_replace(geo_zip_table.c.city_lower, "[^a-z0-9]+", "", "g") == compact_city,
+                state,
+            )
+            fallback_result = await session.execute(fallback_stmt)
+            city_rows = [_row_mapping(city_row) for city_row in fallback_result.all() if _row_mapping(city_row)]
     if not city_rows:
         return response.json({"items": []}, status=404)
 

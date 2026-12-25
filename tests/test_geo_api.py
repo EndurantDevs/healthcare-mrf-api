@@ -263,3 +263,58 @@ async def test_geo_state_top_cities_not_found():
     )
     response = await get_top_cities_by_state(request, state="ZZ")
     assert response.status == 404
+
+
+class RecordingSession(FakeSession):
+    def __init__(self, responses=None):
+        super().__init__(responses)
+        self.statements = []
+
+    async def execute(self, stmt, *args, **kwargs):
+        self.statements.append(stmt)
+        return await super().execute(stmt, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_geo_city_lookup_normalizes_punctuation_on_miss():
+    city_rows = [
+        MappingRow(
+            zip_code="63366",
+            city="O'Fallon",
+            state="MO",
+            state_name="Missouri",
+            county_name="St. Charles",
+            latitude=38.8106,
+            longitude=-90.6998,
+            timezone="America/Chicago",
+            population=45000,
+        )
+    ]
+    session = RecordingSession([FakeResult(rows=[]), FakeResult(rows=city_rows)])
+    request = types.SimpleNamespace(
+        args={"city": "O Fallon", "state": "mo"},
+        ctx=types.SimpleNamespace(sa_session=session),
+    )
+    response = await get_geo_by_city(request)
+    assert response.status == 200
+    response_payload = json.loads(response.body)
+    assert response_payload["normalized_city"] == "O'Fallon"
+    assert response_payload["state"] == "MO"
+    assert response_payload["items"][0]["zip_code"] == "63366"
+    assert len(session.statements) == 2
+    compiled_fallback = session.statements[1].compile()
+    assert "regexp_replace" in str(compiled_fallback)
+    assert "ofallon" in compiled_fallback.params.values()
+    assert "MO" in compiled_fallback.params.values()
+
+
+@pytest.mark.asyncio
+async def test_geo_city_lookup_skips_fallback_for_punctuation_only_input():
+    session = RecordingSession([FakeResult(rows=[])])
+    request = types.SimpleNamespace(
+        args={"city": "---", "state": "MO"},
+        ctx=types.SimpleNamespace(sa_session=session),
+    )
+    response = await get_geo_by_city(request)
+    assert response.status == 404
+    assert len(session.statements) == 1
