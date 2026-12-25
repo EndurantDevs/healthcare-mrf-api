@@ -116,8 +116,7 @@ NETWORK_COMPANY_TABLE = "registry_fhir_catalog_network_company"
 NETWORK_COMPANY_ROLLUP_TABLE = "registry_fhir_catalog_network_company_rollup"
 
 
-def network_company_sql(namespace, *, trigram_schema="public"):
-    """Summarize the closed relationship heap so company and plan reads skip per-edge scans and grouping."""
+def _network_company_summary_table_sql(namespace):
     table = f"{namespace}.{NETWORK_COMPANY_TABLE}"
     return (
         f"""CREATE TABLE {table} (
@@ -160,19 +159,11 @@ def network_company_sql(namespace, *, trigram_schema="public"):
     GROUP BY metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,
       company_id,group_id,company_search,plan_search
     ORDER BY metadata_generation,network_id""",
-        f"CREATE INDEX registry_fhir_catalog_network_company_idx ON {table} (metadata_generation,network_id)",
-        f"CREATE INDEX registry_fhir_catalog_network_company_id_idx ON {table} (metadata_generation,company_id)",
-        f"CREATE INDEX registry_fhir_catalog_network_company_group_idx ON {table} (metadata_generation,group_id)",
-        f"CREATE INDEX registry_fhir_catalog_network_company_trgm ON {table} "
-        f"USING gin (company_search {trigram_schema}.gin_trgm_ops)",
-        f"CREATE INDEX registry_fhir_catalog_network_company_plan_trgm ON {table} "
-        f"USING gin (plan_search {trigram_schema}.gin_trgm_ops)",
-        f"ANALYZE {table}",
-    ) + _company_rollup_sql(namespace, table, trigram_schema=trigram_schema)
+    )
 
 
-def _company_rollup_sql(namespace, table, *, trigram_schema):
-    """Roll the plan-split summary up to company keys; a document carries one plan, so counts and flags just add up."""
+def _network_company_rollup_table_sql(namespace):
+    table = f"{namespace}.{NETWORK_COMPANY_TABLE}"
     rollup = f"{namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}"
     key = "metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,company_id,group_id,company_search"
     return (
@@ -199,11 +190,51 @@ def _company_rollup_sql(namespace, table, *, trigram_schema):
     FROM {table} CROSS JOIN LATERAL unnest(first_relationship_ids) WITH ORDINALITY first(relationship_id,position)
     GROUP BY {key}
     ORDER BY metadata_generation,network_id""",
+    )
+
+
+def network_company_table_sql(namespace):
+    """Return DDL and INSERT statements for the derived network-company summary and rollup tables."""
+    return (*_network_company_summary_table_sql(namespace), *_network_company_rollup_table_sql(namespace))
+
+
+def network_company_index_sql(namespace, *, trigram_schema="public"):
+    """Return index DDL tuples for the derived network-company summary and rollup tables."""
+    table = f"{namespace}.{NETWORK_COMPANY_TABLE}"
+    rollup = f"{namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}"
+    summary_indexes = (
+        f"CREATE INDEX registry_fhir_catalog_network_company_idx ON {table} (metadata_generation,network_id)",
+        f"CREATE INDEX registry_fhir_catalog_network_company_id_idx ON {table} (metadata_generation,company_id)",
+        f"CREATE INDEX registry_fhir_catalog_network_company_group_idx ON {table} (metadata_generation,group_id)",
+        f"CREATE INDEX registry_fhir_catalog_network_company_trgm ON {table} "
+        f"USING gin (company_search {trigram_schema}.gin_trgm_ops)",
+        f"CREATE INDEX registry_fhir_catalog_network_company_plan_trgm ON {table} "
+        f"USING gin (plan_search {trigram_schema}.gin_trgm_ops)",
+    )
+    rollup_indexes = (
         f"CREATE INDEX registry_fhir_catalog_network_company_rollup_idx ON {rollup} (metadata_generation,network_id)",
         f"CREATE INDEX registry_fhir_catalog_network_company_rollup_id_idx ON {rollup} (metadata_generation,company_id)",
         f"CREATE INDEX registry_fhir_catalog_network_company_rollup_group_idx ON {rollup} (metadata_generation,group_id)",
         f"CREATE INDEX registry_fhir_catalog_network_company_rollup_trgm ON {rollup} "
         f"USING gin (company_search {trigram_schema}.gin_trgm_ops)",
+    )
+    return summary_indexes, rollup_indexes
+
+
+def network_company_sql(namespace, *, trigram_schema="public"):
+    """Summarize the closed relationship heap so company and plan reads skip per-edge scans and grouping."""
+    table = f"{namespace}.{NETWORK_COMPANY_TABLE}"
+    rollup = f"{namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}"
+    create_table, insert_table, create_rollup, insert_rollup = network_company_table_sql(namespace)
+    summary_indexes, rollup_indexes = network_company_index_sql(namespace, trigram_schema=trigram_schema)
+    return (
+        create_table,
+        insert_table,
+        *summary_indexes,
+        f"ANALYZE {table}",
+        create_rollup,
+        insert_rollup,
+        *rollup_indexes,
         f"ANALYZE {rollup}",
     )
 

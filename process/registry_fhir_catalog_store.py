@@ -1,19 +1,27 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Bounded native loading and carry-forward for isolated FHIR metadata candidates."""
 
+import asyncio
 import json
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from uuid import UUID, uuid4
 
 from asyncpg import InsufficientPrivilegeError, InvalidSchemaNameError, UndefinedTableError
 
 from db.plan_release_storage import storage_identifier
-from db.registry_fhir_catalog import NETWORK_COMPANY_ROLLUP_TABLE, NETWORK_COMPANY_TABLE, network_company_sql, table_sql
+from db.registry_fhir_catalog import (
+    NETWORK_COMPANY_ROLLUP_TABLE,
+    NETWORK_COMPANY_TABLE,
+    network_company_index_sql,
+    network_company_sql,
+    network_company_table_sql,
+    table_sql,
+)
 from process.registry_fhir_catalog_custody import (
     PHYSICAL_TABLES,
     FHIRCatalogTarget,
@@ -63,6 +71,23 @@ DEFAULT_ROWS = 1000
 DEFAULT_BYTES = 8 * 1024 * 1024
 MAX_BYTES = 34 * 1024 * 1024
 _COPY_LANDINGS = ContextVar("fhir_catalog_copy_landings", default=None)
+_CATALOG_INDEX_POOL_FACTORY = ContextVar("fhir_catalog_index_pool_factory", default=None)
+_CATALOG_INDEX_WORKER_COUNT = 4
+
+
+@contextmanager
+def catalog_index_pool_factory(factory):
+    """Bind a task-local worker pool factory for parallel candidate catalog indexing."""
+    token = _CATALOG_INDEX_POOL_FACTORY.set(factory)
+    try:
+        yield
+    finally:
+        _CATALOG_INDEX_POOL_FACTORY.reset(token)
+
+
+def current_catalog_index_pool_factory():
+    """Return the active task-local worker pool factory for catalog indexing, if any."""
+    return _CATALOG_INDEX_POOL_FACTORY.get()
 
 
 def named_catalog_preparation_roles(configured=None):
@@ -364,13 +389,211 @@ async def _prepare_index_build_session(connection, namespace: str) -> None:
     await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
 
 
-async def create_fhir_catalog_indexes(connection, target, *, loader_role, control_schema, trigram_schema="public"):
-    """Prepare secondary indexes and statistics on the completed candidate."""
-    namespace = _target(target)
+@dataclass(slots=True)
+class _CatalogIndexProgress:
+    """Track remaining per-table index jobs and total pending statements for one parallel run."""
+
+    namespace: str
+    remaining_by_table: dict[str, int]
+    remaining_jobs: int
+    worker_count: int
+
+
+def _prioritize_gin_jobs(jobs):
+    """Order GIN index jobs ahead of B-trees for better multi-worker overlap."""
+    return tuple(sorted(jobs, key=lambda job: 0 if "USING gin " in job[1] else 1))
+
+
+def _pool_worker_limit(pool, max_workers: int) -> int:
+    get_max_size = getattr(pool, "get_max_size", None)
+    pool_limit = int(get_max_size()) if callable(get_max_size) else max_workers
+    return max(1, min(int(max_workers), pool_limit))
+
+
+def _enqueue_table_jobs(queue: asyncio.Queue[tuple[str | None, str] | None], jobs, namespace: str, table_names) -> None:
+    """Push prioritized table index jobs and queue ANALYZE immediately for any index-free tables."""
+    for job in jobs:
+        queue.put_nowait(job)
+    indexed_tables = {table_name for table_name, _stmt in jobs}
+    for table_name in table_names:
+        if table_name not in indexed_tables:
+            queue.put_nowait((None, f"ANALYZE {namespace}.{table_name}"))
+
+
+async def _run_catalog_index_worker(
+    pool, queue: asyncio.Queue[tuple[str | None, str] | None], progress: _CatalogIndexProgress
+) -> None:
+    while True:
+        job = await queue.get()
+        if job is None:
+            return
+        table_name, statement = job
+        async with pool.acquire() as worker_conn, worker_conn.transaction():
+            await worker_conn.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
+            await worker_conn.execute("SET LOCAL statement_timeout = '0'")
+            await worker_conn.execute("SET LOCAL maintenance_work_mem = '1GB'")
+            await worker_conn.execute("SET LOCAL max_parallel_maintenance_workers = 2")
+            await worker_conn.execute(statement)
+        if table_name is not None:
+            progress.remaining_by_table[table_name] -= 1
+            if progress.remaining_by_table[table_name] == 0:
+                queue.put_nowait((None, f"ANALYZE {progress.namespace}.{table_name}"))
+        progress.remaining_jobs -= 1
+        if progress.remaining_jobs == 0:
+            for _ in range(progress.worker_count):
+                queue.put_nowait(None)
+
+
+async def _run_catalog_index_queue(
+    pool, queue: asyncio.Queue[tuple[str | None, str] | None], progress: _CatalogIndexProgress
+) -> None:
+    first_failure = None
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [
+                group.create_task(_run_catalog_index_worker(pool, queue, progress))
+                for _ in range(progress.worker_count)
+            ]
+    except* Exception as exc_group:
+        first_failure = exc_group.exceptions[0]
+    if first_failure is not None:
+        raise first_failure
+    for task in tasks:
+        task.result()
+
+
+async def _populate_derived_catalog_table(
+    connection, copy_target, table_name: str, create_sql: str, insert_sql: str, *, loader_role, control_schema
+) -> None:
+    """Create, assign ownership, and populate one derived catalog summary table."""
+    namespace = _target(copy_target)
+    owner = storage_identifier(loader_role)
+    async with connection.transaction():
+        await _unregistered(connection, copy_target, control_schema)
+        await connection.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
+        await connection.execute("SET LOCAL work_mem = '512MB'")
+        await connection.execute(create_sql)
+        await connection.execute(f"ALTER TABLE {namespace}.{table_name} OWNER TO {owner}")
+        await connection.execute(insert_sql)
+
+
+async def _cancel_and_drain_index_task(
+    index_task: asyncio.Task, queue: asyncio.Queue[tuple[str | None, str] | None], worker_count: int
+) -> None:
+    for _ in range(worker_count):
+        queue.put_nowait(None)
+    if not index_task.done():
+        index_task.cancel()
+    with suppress(BaseException):
+        await index_task
+
+
+def _catalog_index_job_plan(namespace: str, trigram: str):
+    """Build prioritized physical, summary, and rollup index job tuples plus per-table counts."""
+    physical_jobs = _prioritize_gin_jobs(
+        [
+            (table, stmt)
+            for table in sorted(PHYSICAL_TABLES)
+            for stmt in table_sql(namespace, table, trigram_schema=trigram)[1:]
+        ]
+    )
+    summary_statements, rollup_statements = network_company_index_sql(namespace, trigram_schema=trigram)
+    summary_jobs = _prioritize_gin_jobs([(NETWORK_COMPANY_TABLE, stmt) for stmt in summary_statements])
+    rollup_jobs = _prioritize_gin_jobs([(NETWORK_COMPANY_ROLLUP_TABLE, stmt) for stmt in rollup_statements])
+    all_tables = (*sorted(PHYSICAL_TABLES), NETWORK_COMPANY_TABLE, NETWORK_COMPANY_ROLLUP_TABLE)
+    remaining_by_table = dict.fromkeys(all_tables, 0)
+    for table_name, _stmt in (*physical_jobs, *summary_jobs, *rollup_jobs):
+        remaining_by_table[table_name] += 1
+    return physical_jobs, summary_jobs, rollup_jobs, remaining_by_table
+
+
+async def _run_parallel_catalog_index_pipeline(
+    connection,
+    copy_target,
+    pool,
+    job_plan,
+    *,
+    loader_role,
+    control_schema,
+) -> None:
+    """Overlap physical indexes, derived summary tables, rollup indexes, and ANALYZE across workers."""
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
+    namespace = _target(copy_target)
+    physical_jobs, summary_jobs, rollup_jobs, remaining_by_table = job_plan
+    create_summary, insert_summary, create_rollup, insert_rollup = network_company_table_sql(namespace)
+    worker_count = _pool_worker_limit(pool, _CATALOG_INDEX_WORKER_COUNT)
+    progress = _CatalogIndexProgress(
+        namespace=namespace,
+        remaining_by_table=dict(remaining_by_table),
+        remaining_jobs=len(physical_jobs) + len(summary_jobs) + len(rollup_jobs) + len(remaining_by_table),
+        worker_count=worker_count,
+    )
+    queue: asyncio.Queue[tuple[str | None, str] | None] = asyncio.Queue()
+    _enqueue_table_jobs(queue, physical_jobs, namespace, sorted(PHYSICAL_TABLES))
+    index_task = asyncio.create_task(_run_catalog_index_queue(pool, queue, progress))
+    derived_stages = (
+        (NETWORK_COMPANY_TABLE, create_summary, insert_summary, summary_jobs),
+        (NETWORK_COMPANY_ROLLUP_TABLE, create_rollup, insert_rollup, rollup_jobs),
+    )
+    try:
+        for table_name, create_sql, insert_sql, stage_jobs in derived_stages:
+            await _populate_derived_catalog_table(
+                connection,
+                copy_target,
+                table_name,
+                create_sql,
+                insert_sql,
+                loader_role=loader_role,
+                control_schema=control_schema,
+            )
+            if index_task.done():
+                index_task.result()
+            _enqueue_table_jobs(queue, stage_jobs, namespace, (table_name,))
+        await index_task
+    except BaseException:
+        await drain_operation(_cancel_and_drain_index_task(index_task, queue, worker_count), preserve_cancellation=True)
+        raise
+
+
+async def _create_fhir_catalog_indexes_parallel(
+    connection, copy_target, *, loader_role, control_schema, trigram_schema, pool_factory
+) -> int:
+    """Build physical and derived catalog indexes across a bounded worker pool while overlapping summaries."""
+    namespace = _target(copy_target)
+    trigram = storage_identifier(trigram_schema)
+    job_plan = _catalog_index_job_plan(namespace, trigram)
+
+    async with connection.transaction():
+        await _mutable(connection, copy_target, loader_role, control_schema)
+        await connection.execute(
+            f"DROP INDEX IF EXISTS {namespace}._staging_rel_source_gen_idx,{namespace}._staging_rel_binding_idx"
+        )
+        await connection.execute(f"ANALYZE {namespace}.registry_fhir_catalog_relationship")
+        await connection.execute(f"ANALYZE {namespace}.registry_fhir_catalog_binding")
+
+    async with pool_factory(max_workers=_CATALOG_INDEX_WORKER_COUNT) as pool:
+        await _run_parallel_catalog_index_pipeline(
+            connection,
+            copy_target,
+            pool,
+            job_plan,
+            loader_role=loader_role,
+            control_schema=control_schema,
+        )
+
+    return len(job_plan[0])
+
+
+async def _create_fhir_catalog_indexes_sequential(
+    connection, copy_target, *, loader_role, control_schema, trigram_schema
+) -> int:
+    """Build catalog indexes and derived summaries sequentially inside the caller's transaction."""
+    namespace = _target(copy_target)
     _transaction(connection)
     trigram = storage_identifier(trigram_schema)
     async with connection.transaction():
-        await _mutable(connection, target, loader_role, control_schema)
+        await _mutable(connection, copy_target, loader_role, control_schema)
         await _prepare_index_build_session(connection, namespace)
         built_index_count = 0
         for table in sorted(PHYSICAL_TABLES):
@@ -391,6 +614,27 @@ async def create_fhir_catalog_indexes(connection, target, *, loader_role, contro
             f"ALTER TABLE {namespace}.{NETWORK_COMPANY_ROLLUP_TABLE} OWNER TO {storage_identifier(loader_role)}"
         )
     return built_index_count
+
+
+async def create_fhir_catalog_indexes(connection, target, *, loader_role, control_schema, trigram_schema="public"):
+    """Prepare secondary indexes and statistics on the completed candidate."""
+    pool_factory = current_catalog_index_pool_factory()
+    if pool_factory is not None and not connection.is_in_transaction():
+        return await _create_fhir_catalog_indexes_parallel(
+            connection,
+            target,
+            loader_role=loader_role,
+            control_schema=control_schema,
+            trigram_schema=trigram_schema,
+            pool_factory=pool_factory,
+        )
+    return await _create_fhir_catalog_indexes_sequential(
+        connection,
+        target,
+        loader_role=loader_role,
+        control_schema=control_schema,
+        trigram_schema=trigram_schema,
+    )
 
 
 def _payload_size(value):

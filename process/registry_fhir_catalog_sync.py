@@ -100,12 +100,14 @@ from process.registry_fhir_catalog_store import (
     TABLE_COLUMNS,
     _payload_size,
     admit_catalog_preparation,
+    catalog_index_pool_factory,
     catalog_snapshot_preparation,
     checkpoint_fhir_catalog_snapshot,
     copy_fhir_catalog_snapshot,
     copy_pending_fhir_observations,
     create_fhir_catalog_candidate,
     create_fhir_catalog_indexes,
+    current_catalog_index_pool_factory,
     discard_fhir_catalog_candidate,
     fhir_catalog_copy_landings,
     has_catalog_snapshot_validation,
@@ -124,6 +126,33 @@ EDGE_PAGE_BYTES = 8 * 1024 * 1024
 _EDGE_PROJECTION_ROWS = 100
 _AUTOMATIC_NETWORKS_REMAINING = ContextVar("catalog_automatic_networks_remaining", default=None)
 _CANDIDATE_PROJECTION = ContextVar("catalog_candidate_projection", default=None)
+_DEFER_CATALOG_INDEXES: ContextVar[bool] = ContextVar("catalog_defer_indexes", default=False)
+
+
+def _loader_index_pool_factory(config):
+    loader_url = getattr(config, "loader_url", None)
+    if loader_url is None:
+        return None
+    dsn = (
+        loader_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+        if isinstance(loader_url, str)
+        else loader_url.set(drivername="postgresql").render_as_string(hide_password=False)
+    )
+
+    @asynccontextmanager
+    async def open_pool(*, max_workers):
+        """Open and close a bounded worker pool for parallel catalog indexing."""
+        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=max_workers)
+        try:
+            yield pool
+        finally:
+            try:
+                await pool.close()
+            except BaseException:
+                pool.terminate()
+                raise
+
+    return open_pool
 
 
 def _snapshot(record):
@@ -311,18 +340,38 @@ async def _prepare_fhir_catalog_snapshot(
     started = perf_counter()
     if source_companies_only and source_export is None:
         raise ValueError("registry_fhir_catalog_source_companies_unavailable")
+    index_pool_factory = current_catalog_index_pool_factory() or _loader_index_pool_factory(config)
+    should_defer_indexes = (
+        index_pool_factory is not None
+        and callable(getattr(loader, "is_in_transaction", None))
+        and not loader.is_in_transaction()
+    )
     async with _catalog_source_reads(source_pool, sealer_pool, config.grant, source_export) as source_reads:
         dispositions = await _preparation_source_inventory(config, source_reads, source_companies_only)
         async with fhir_catalog_registry_reads(loader), loader.transaction(isolation="repeatable_read"):
             await loader.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
-            snapshot, previous, accounting_by_phase, copy_target = await _stage_catalog_candidate(
-                config, loader, source_reads, staged, dispositions, source_companies_only=source_companies_only
-            )
+            defer_token = _DEFER_CATALOG_INDEXES.set(should_defer_indexes)
+            try:
+                snapshot, previous, accounting_by_phase, copy_target = await _stage_catalog_candidate(
+                    config, loader, source_reads, staged, dispositions, source_companies_only=source_companies_only
+                )
+            finally:
+                _DEFER_CATALOG_INDEXES.reset(defer_token)
     if copy_target is None:
         if accounting_by_phase.get("resumed_snapshot"):
             # The Source export may have a single-slot pool, so release discovery before rechecking labels.
             await _verify_reused_source_companies(loader, config.grant, snapshot, sealer_pool, source_export)
         return snapshot, previous, accounting_by_phase
+    if staged.get("deferred_index_target") is copy_target:
+        with catalog_index_pool_factory(index_pool_factory):
+            accounting_by_phase["indexes"] = await create_fhir_catalog_indexes(
+                loader,
+                copy_target,
+                loader_role=config.loader_role,
+                control_schema=config.grant.control_schema,
+            )
+    elif should_defer_indexes and not staged.get("checkpointed"):
+        raise ValueError("registry_fhir_catalog_deferred_indexes_missing")
     if report := current_fhir_catalog_report():
         report.progress("sealing")
     async with sealer_pool.acquire() as sealer, sealer.transaction():
@@ -509,6 +558,8 @@ async def _stage_new_catalog_candidate(
         current_by_generation,
         **({"source_companies_only": True} if source_companies_only else {}),
     )
+    if _DEFER_CATALOG_INDEXES.get():
+        staged["deferred_index_target"] = copy_target
     return build_accounting_by_phase, copy_target
 
 
@@ -965,7 +1016,8 @@ async def _finalize_source_catalog_candidate(
     await _update_binding_statuses(loader, copy_target, current_by_generation)
     if not source_companies_only:
         await _require_automatic_binding_limits(loader, copy_target.schema_name)
-    accounting_by_phase["indexes"] = await create_fhir_catalog_indexes(loader, copy_target, **options_by_name)
+    if not _DEFER_CATALOG_INDEXES.get():
+        accounting_by_phase["indexes"] = await create_fhir_catalog_indexes(loader, copy_target, **options_by_name)
 
 
 async def _prepare_catalog_candidate_base(
