@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
 
@@ -21,6 +22,92 @@ OPTIONAL_TEXT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("source_count", "0::integer"),
     ("row_origin", "'base'::text"),
 )
+
+_SITE_OPTIONAL_TEXT_COLUMNS: tuple[tuple[str, str], ...] = tuple(
+    pair for pair in OPTIONAL_TEXT_COLUMNS if pair[0] != "row_origin"
+)
+
+SITE_ROW_COLUMNS: tuple[str, ...] = (
+    "npi",
+    "premise_key",
+    "address_key",
+    "location_key",
+    "type",
+    "address_precision",
+    "confidence_score",
+    "is_inferred_npi",
+    "entity_type",
+    "first_line",
+    "second_line",
+    "formatted_address_len",
+    "distinct_payer_count",
+    "distinct_fhir_payer_count",
+    "srid_count",
+    "source_record_ids",
+    "is_pmb",
+    "source_count",
+)
+
+
+def create_site_rows_table_sql(site_rows_rel: str) -> str:
+    """Return explicit DDL creating the unlogged site_rows staging table."""
+    return (
+        f"CREATE UNLOGGED TABLE {site_rows_rel} ("
+        "npi bigint, "
+        "premise_key uuid, "
+        "address_key uuid, "
+        "location_key text, "
+        "type text, "
+        "address_precision text, "
+        "confidence_score smallint, "
+        "is_inferred_npi boolean, "
+        "entity_type text, "
+        "first_line text, "
+        "second_line text, "
+        "formatted_address_len integer, "
+        "distinct_payer_count integer, "
+        "distinct_fhir_payer_count integer, "
+        "srid_count integer, "
+        "source_record_ids text[], "
+        "is_pmb boolean, "
+        "source_count integer"
+        ") WITH (autovacuum_enabled = false)"
+    )
+
+
+def create_conflict_witnesses_table_sql(conflict_witnesses_rel: str) -> str:
+    """Return explicit DDL creating the narrow unlogged conflict_witnesses table."""
+    return (
+        f"CREATE UNLOGGED TABLE {conflict_witnesses_rel} ("
+        "npi bigint NOT NULL, "
+        "address_key uuid NOT NULL"
+        ") WITH (autovacuum_enabled = false)"
+    )
+
+
+def split_extract_writable_cte_sql(
+    extract_select_sql: str,
+    *,
+    site_rows_rel: str,
+    conflict_witnesses_rel: str,
+) -> str:
+    """Route extracted rows into site_rows and narrow conflict_witnesses independently in one scan."""
+    site_cols_sql = ", ".join(SITE_ROW_COLUMNS)
+    return (
+        f"WITH extracted AS (\n{extract_select_sql}\n), "
+        "ins_conflicts AS (\n"
+        f"    INSERT INTO {conflict_witnesses_rel} (npi, address_key)\n"
+        "    SELECT DISTINCT npi, address_key FROM extracted WHERE is_conflict_witness\n"
+        "    RETURNING 1\n"
+        "), "
+        "ins_site AS (\n"
+        f"    INSERT INTO {site_rows_rel} ({site_cols_sql})\n"
+        f"    SELECT {site_cols_sql} FROM extracted WHERE is_site_row\n"
+        "    RETURNING 1\n"
+        ")\n"
+        "SELECT (SELECT count(*)::bigint FROM ins_site) AS site_rows, "
+        "(SELECT count(*)::bigint FROM ins_conflicts) AS conflict_rows"
+    )
 
 
 def qualified_relation(relation: CompactAddressRelation) -> str:
@@ -140,7 +227,7 @@ def _gated_optional_columns_sql(
             fallback_alias=fallback_alias,
             fallback_available=fallback_available,
         )
-        for col, default_sql in OPTIONAL_TEXT_COLUMNS
+        for col, default_sql in _SITE_OPTIONAL_TEXT_COLUMNS
     )
 
 
@@ -148,6 +235,71 @@ def _visible_loc_dedupe_subquery(visible_on_raw_rel: str) -> str:
     return (
         f"(SELECT location_key, bool_or(is_multi_vis_ak) AS is_multi_vis_ak "
         f"FROM {visible_on_raw_rel} GROUP BY location_key)"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class OfficeExtractStageRelations:
+    """Qualified staging relations joined during base/custom office source extraction."""
+
+    raw_npis: str
+    raw_sites: str
+    vis_aks: str
+    visible_on_raw: str = ""
+    sv_dedup: str | None = None
+    base_rel_override: str | None = None
+
+
+def _sv_join_target(stage_rels: OfficeExtractStageRelations) -> str:
+    if stage_rels.sv_dedup is not None:
+        return stage_rels.sv_dedup
+    return _visible_loc_dedupe_subquery(stage_rels.visible_on_raw)
+
+
+def render_base_extract_sql(
+    layout: CompactNetworkLayout,
+    base_cols: frozenset[str],
+    stage_rels: OfficeExtractStageRelations,
+    *,
+    has_nonempty_custom: bool,
+    ctid_clause: str = "",
+) -> str:
+    """Build single-scan SQL over layout.base (or a repinned override) for site rows and conflict witnesses."""
+    base_rel = stage_rels.base_rel_override or qualified_relation(layout.base)
+    eff_npi, is_inferred_expr, npi_where = effective_npi_expr(base_cols)
+    base_score = "a.confidence_score" if "confidence_score" in base_cols else "NULL::smallint"
+    base_origin_filter = " AND COALESCE(a.row_origin, 'base') <> 'network_custom'" if "row_origin" in base_cols else ""
+    custom_shadow_sql = (
+        f" AND NOT EXISTS (SELECT 1 FROM ONLY {qualified_relation(layout.custom)} AS c "
+        "WHERE c.location_key = a.location_key)"
+        if has_nonempty_custom and layout.custom is not None
+        else ""
+    )
+    opt_sql = _gated_optional_columns_sql("a", base_cols, is_inferred_expr=is_inferred_expr)
+    sv_target = _sv_join_target(stage_rels)
+    ctid_prefix = f"{ctid_clause} AND " if ctid_clause else ""
+    return (
+        f"SELECT ({eff_npi})::bigint AS npi, "
+        f"CASE WHEN cs.npi IS NOT NULL THEN a.premise_key::uuid END AS premise_key, "
+        f"a.address_key::uuid AS address_key, "
+        f"CASE WHEN cs.npi IS NOT NULL THEN a.location_key::text END AS location_key, "
+        f"CASE WHEN cs.npi IS NOT NULL THEN a.type::text END AS type, "
+        f"CASE WHEN cs.npi IS NOT NULL THEN a.address_precision::text END AS address_precision, "
+        f"CASE WHEN cs.npi IS NOT NULL THEN ({base_score})::smallint END AS confidence_score, "
+        f"({is_inferred_expr})::boolean AS is_inferred_npi, "
+        f"(cs.npi IS NOT NULL)::boolean AS is_site_row, "
+        f"(vca.npi IS NOT NULL)::boolean AS is_conflict_witness, "
+        f"{opt_sql} "
+        f"FROM ONLY {base_rel} AS a "
+        f"JOIN {stage_rels.raw_npis} AS rn ON rn.npi = {eff_npi} "
+        f"LEFT JOIN {stage_rels.raw_sites} AS cs ON cs.npi = {eff_npi} AND cs.premise_key = a.premise_key "
+        f"LEFT JOIN {stage_rels.vis_aks} AS vca "
+        f"  ON vca.npi = {eff_npi} AND vca.address_key = a.address_key "
+        f" AND a.premise_key IS DISTINCT FROM vca.premise_key "
+        f"LEFT JOIN {sv_target} AS sv ON sv.location_key = a.location_key "
+        f"WHERE {ctid_prefix}{npi_where} AND a.address_key IS NOT NULL AND a.type IN {SERVICE_TYPES_SQL}"
+        f"{base_origin_filter}{custom_shadow_sql} "
+        f"AND (cs.npi IS NOT NULL OR vca.npi IS NOT NULL)"
     )
 
 
@@ -162,39 +314,53 @@ def single_pass_base_extract_sql(
     has_nonempty_custom: bool,
 ) -> str:
     """Build single-scan SQL over layout.base emitting site rows and conflict witnesses."""
-    base_rel = qualified_relation(layout.base)
-    eff_npi, is_inferred_expr, npi_where = effective_npi_expr(base_cols)
-    base_score = "a.confidence_score" if "confidence_score" in base_cols else "NULL::smallint"
-    base_origin_filter = " AND COALESCE(a.row_origin, 'base') <> 'network_custom'" if "row_origin" in base_cols else ""
-    custom_shadow_sql = (
-        f" AND NOT EXISTS (SELECT 1 FROM ONLY {qualified_relation(layout.custom)} AS c "
-        "WHERE c.location_key = a.location_key)"
-        if has_nonempty_custom and layout.custom is not None
-        else ""
+    stage_rels = OfficeExtractStageRelations(raw_npis_rel, raw_sites_rel, vis_aks_rel, visible_on_raw_rel)
+    return render_base_extract_sql(layout, base_cols, stage_rels, has_nonempty_custom=has_nonempty_custom)
+
+
+def render_custom_extract_sql(
+    layout: CompactNetworkLayout,
+    base_cols: frozenset[str],
+    custom_cols: frozenset[str],
+    stage_rels: OfficeExtractStageRelations,
+) -> str:
+    """Build PK-probe-friendly SQL over layout.custom with base fallback for site rows and conflict witnesses."""
+    assert layout.custom is not None
+    base_rel = stage_rels.base_rel_override or qualified_relation(layout.base)
+    custom_rel = qualified_relation(layout.custom)
+    eff_npi, is_inferred_expr, npi_where = effective_npi_expr(custom_cols)
+    eff_premise = _effective_premise_expr(custom_cols, base_cols)
+    eff_score = _effective_score_expr(custom_cols, base_cols)
+    sb_origin_guard = " AND COALESCE(sb.row_origin, 'base') <> 'network_custom'" if "row_origin" in base_cols else ""
+    opt_sql = _gated_optional_columns_sql(
+        "a",
+        custom_cols,
+        is_inferred_expr=is_inferred_expr,
+        fallback_alias="sb",
+        fallback_available=base_cols,
     )
-    opt_sql = _gated_optional_columns_sql("a", base_cols, is_inferred_expr=is_inferred_expr)
-    sv_subquery = _visible_loc_dedupe_subquery(visible_on_raw_rel)
+    sv_target = _sv_join_target(stage_rels)
     return (
         f"SELECT ({eff_npi})::bigint AS npi, "
-        f"CASE WHEN cs.npi IS NOT NULL THEN a.premise_key::uuid END AS premise_key, "
+        f"CASE WHEN cs.npi IS NOT NULL THEN ({eff_premise})::uuid END AS premise_key, "
         f"a.address_key::uuid AS address_key, "
         f"CASE WHEN cs.npi IS NOT NULL THEN a.location_key::text END AS location_key, "
         f"CASE WHEN cs.npi IS NOT NULL THEN a.type::text END AS type, "
         f"CASE WHEN cs.npi IS NOT NULL THEN a.address_precision::text END AS address_precision, "
-        f"CASE WHEN cs.npi IS NOT NULL THEN ({base_score})::smallint END AS confidence_score, "
+        f"CASE WHEN cs.npi IS NOT NULL THEN ({eff_score})::smallint END AS confidence_score, "
         f"({is_inferred_expr})::boolean AS is_inferred_npi, "
         f"(cs.npi IS NOT NULL)::boolean AS is_site_row, "
         f"(vca.npi IS NOT NULL)::boolean AS is_conflict_witness, "
         f"{opt_sql} "
-        f"FROM ONLY {base_rel} AS a "
-        f"JOIN {raw_npis_rel} AS rn ON rn.npi = {eff_npi} "
-        f"LEFT JOIN {raw_sites_rel} AS cs ON cs.npi = {eff_npi} AND cs.premise_key = a.premise_key "
-        f"LEFT JOIN {vis_aks_rel} AS vca "
+        f"FROM ONLY {custom_rel} AS a "
+        f"LEFT JOIN ONLY {base_rel} AS sb ON sb.location_key = a.location_key{sb_origin_guard} "
+        f"JOIN {stage_rels.raw_npis} AS rn ON rn.npi = {eff_npi} "
+        f"LEFT JOIN {stage_rels.raw_sites} AS cs ON cs.npi = {eff_npi} AND cs.premise_key = {eff_premise} "
+        f"LEFT JOIN {stage_rels.vis_aks} AS vca "
         f"  ON vca.npi = {eff_npi} AND vca.address_key = a.address_key "
-        f" AND a.premise_key IS DISTINCT FROM vca.premise_key "
-        f"LEFT JOIN {sv_subquery} AS sv ON sv.location_key = a.location_key "
-        f"WHERE {npi_where} AND a.address_key IS NOT NULL AND a.type IN {SERVICE_TYPES_SQL}"
-        f"{base_origin_filter}{custom_shadow_sql} "
+        f" AND {eff_premise} IS DISTINCT FROM vca.premise_key "
+        f"LEFT JOIN {sv_target} AS sv ON sv.location_key = a.location_key "
+        f"WHERE {npi_where} AND a.address_key IS NOT NULL AND a.type IN {SERVICE_TYPES_SQL} "
         f"AND (cs.npi IS NOT NULL OR vca.npi IS NOT NULL)"
     )
 
@@ -210,44 +376,8 @@ def custom_resolved_extract_sql(
     visible_on_raw_rel: str,
 ) -> str:
     """Build PK-probe-friendly SQL over layout.custom with base fallback for site rows and conflict witnesses."""
-    assert layout.custom is not None
-    base_rel = qualified_relation(layout.base)
-    custom_rel = qualified_relation(layout.custom)
-    eff_npi, is_inferred_expr, npi_where = effective_npi_expr(custom_cols)
-    eff_premise = _effective_premise_expr(custom_cols, base_cols)
-    eff_score = _effective_score_expr(custom_cols, base_cols)
-    sb_origin_guard = " AND COALESCE(sb.row_origin, 'base') <> 'network_custom'" if "row_origin" in base_cols else ""
-    opt_sql = _gated_optional_columns_sql(
-        "a",
-        custom_cols,
-        is_inferred_expr=is_inferred_expr,
-        fallback_alias="sb",
-        fallback_available=base_cols,
-    )
-    sv_subquery = _visible_loc_dedupe_subquery(visible_on_raw_rel)
-    return (
-        f"SELECT ({eff_npi})::bigint AS npi, "
-        f"CASE WHEN cs.npi IS NOT NULL THEN ({eff_premise})::uuid END AS premise_key, "
-        f"a.address_key::uuid AS address_key, "
-        f"CASE WHEN cs.npi IS NOT NULL THEN a.location_key::text END AS location_key, "
-        f"CASE WHEN cs.npi IS NOT NULL THEN a.type::text END AS type, "
-        f"CASE WHEN cs.npi IS NOT NULL THEN a.address_precision::text END AS address_precision, "
-        f"CASE WHEN cs.npi IS NOT NULL THEN ({eff_score})::smallint END AS confidence_score, "
-        f"({is_inferred_expr})::boolean AS is_inferred_npi, "
-        f"(cs.npi IS NOT NULL)::boolean AS is_site_row, "
-        f"(vca.npi IS NOT NULL)::boolean AS is_conflict_witness, "
-        f"{opt_sql} "
-        f"FROM ONLY {custom_rel} AS a "
-        f"LEFT JOIN ONLY {base_rel} AS sb ON sb.location_key = a.location_key{sb_origin_guard} "
-        f"JOIN {raw_npis_rel} AS rn ON rn.npi = {eff_npi} "
-        f"LEFT JOIN {raw_sites_rel} AS cs ON cs.npi = {eff_npi} AND cs.premise_key = {eff_premise} "
-        f"LEFT JOIN {vis_aks_rel} AS vca "
-        f"  ON vca.npi = {eff_npi} AND vca.address_key = a.address_key "
-        f" AND {eff_premise} IS DISTINCT FROM vca.premise_key "
-        f"LEFT JOIN {sv_subquery} AS sv ON sv.location_key = a.location_key "
-        f"WHERE {npi_where} AND a.address_key IS NOT NULL AND a.type IN {SERVICE_TYPES_SQL} "
-        f"AND (cs.npi IS NOT NULL OR vca.npi IS NOT NULL)"
-    )
+    stage_rels = OfficeExtractStageRelations(raw_npis_rel, raw_sites_rel, vis_aks_rel, visible_on_raw_rel)
+    return render_custom_extract_sql(layout, base_cols, custom_cols, stage_rels)
 
 
 def fused_staged_flags_sql(
@@ -312,7 +442,6 @@ def streaming_binary_candidates_sql(
   JOIN {cand_sites_rel} AS cs ON cs.npi = s.npi AND cs.premise_key = s.premise_key
   LEFT JOIN {conflicts_rel} AS ck ON ck.npi = s.npi AND ck.address_key = s.address_key
   LEFT JOIN {eligible_rel} AS v ON v.location_key = s.location_key
- WHERE s.is_site_row
  ORDER BY s.npi, s.premise_key, s.address_key, s.location_key"""
 
 
@@ -332,8 +461,7 @@ def streaming_fallback_candidates_sql(
             JOIN {cand_sites_rel} AS cs ON cs.npi = s.npi AND cs.premise_key = s.premise_key
             JOIN {eligible_rel} AS ev ON ev.location_key = s.location_key
            CROSS JOIN LATERAL unnest(COALESCE(s.source_record_ids, ARRAY[]::text[])) AS u(srid)
-           WHERE s.is_site_row
-             AND NOT COALESCE(s.is_inferred_npi, false)
+           WHERE NOT COALESCE(s.is_inferred_npi, false)
              AND u.srid <> ''
       ) AS d
      GROUP BY d.npi, d.premise_key, d.address_key
@@ -365,7 +493,6 @@ SELECT s.npi,
     ON asc_cnt.npi = s.npi AND asc_cnt.premise_key = s.premise_key AND asc_cnt.address_key = s.address_key
   LEFT JOIN {conflicts_rel} AS ck ON ck.npi = s.npi AND ck.address_key = s.address_key
   LEFT JOIN {eligible_rel} AS v ON v.location_key = s.location_key
- WHERE s.is_site_row
  ORDER BY s.npi, s.premise_key, s.address_key, s.location_key"""
 
 

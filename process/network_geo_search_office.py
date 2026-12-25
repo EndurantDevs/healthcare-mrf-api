@@ -43,8 +43,10 @@ _OFFICE_RAW_SITES_TABLE = "network_geo_search_office_raw_sites"
 _OFFICE_RAW_NPIS_TABLE = "network_geo_search_office_raw_npis"
 _OFFICE_VIS_AKS_TABLE = "network_geo_search_office_vis_aks"
 _OFFICE_VISIBLE_ON_RAW_TABLE = "network_geo_search_office_visible_on_raw"
+_OFFICE_SV_DEDUP_TABLE = "network_geo_search_office_sv_dedup"
 _OFFICE_CUSTOM_RESOLVED_TABLE = "network_geo_search_office_custom_resolved"
 _OFFICE_SITE_ROWS_TABLE = "network_geo_search_office_site_rows"
+_OFFICE_CONFLICT_WITNESSES_TABLE = "network_geo_search_office_conflict_witnesses"
 _OFFICE_CAND_AKS_TABLE = "network_geo_search_office_cand_aks"
 _OFFICE_CONFLICTS_TABLE = "network_geo_search_office_conflicts"
 _OFFICE_ELIGIBLE_TABLE = "network_geo_search_office_eligible"
@@ -57,11 +59,13 @@ _OFFICE_PRECOMMIT_ONLY_TABLES: tuple[str, ...] = (
     _OFFICE_RAW_SITES_TABLE,
     _OFFICE_RAW_NPIS_TABLE,
     _OFFICE_VIS_AKS_TABLE,
+    _OFFICE_SV_DEDUP_TABLE,
     _OFFICE_CUSTOM_RESOLVED_TABLE,
 )
 _OFFICE_POSTCOMMIT_STAGE_TABLES: tuple[str, ...] = (
     _OFFICE_VISIBLE_ON_RAW_TABLE,
     _OFFICE_SITE_ROWS_TABLE,
+    _OFFICE_CONFLICT_WITNESSES_TABLE,
     _OFFICE_CAND_AKS_TABLE,
     _OFFICE_CONFLICTS_TABLE,
     _OFFICE_ELIGIBLE_TABLE,
@@ -86,7 +90,10 @@ OFFICE_KEY_COLUMNS: tuple[str, ...] = (
 )
 OFFICE_STAGED_PREMISE_COLUMN = "_office_premise_key"
 
-_OFFICE_BUILD_SETTINGS: tuple[tuple[str, str], ...] = (("enable_nestloop", "off"),)
+_OFFICE_BUILD_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("enable_nestloop", "off"),
+    ("hash_mem_multiplier", "4.0"),
+)
 
 _CANDIDATE_SELECT_COLUMNS: tuple[str, ...] = (
     "c.npi",
@@ -572,51 +579,33 @@ async def _materialize_office_source_stages(
     ctx: _CandidatePlanContext,
     relation_by_stage: Mapping[str, str],
 ) -> None:
-    """Scan layout.base once (plus PK-indexed custom fallback if non-empty) into site_rows."""
-    started = time.monotonic()
-    raw_npis_rel = relation_by_stage[_OFFICE_RAW_NPIS_TABLE]
-    raw_sites_rel = relation_by_stage[_OFFICE_RAW_SITES_TABLE]
-    vis_aks_rel = relation_by_stage[_OFFICE_VIS_AKS_TABLE]
-    visible_on_raw_rel = relation_by_stage[_OFFICE_VISIBLE_ON_RAW_TABLE]
-    site_rows_rel = relation_by_stage[_OFFICE_SITE_ROWS_TABLE]
-    custom_resolved_rel = relation_by_stage[_OFFICE_CUSTOM_RESOLVED_TABLE]
+    """Scan layout.base via parallel CTID waves (or serial fallback) into site_rows and conflict_witnesses."""
+    from process.network_geo_search_office_parallel import (
+        OfficeExtractInputs,
+        OfficeExtractRelations,
+        extract_office_sources,
+    )
 
     has_nonempty_custom = (
         ctx.layout.custom is not None
         and await connection.fetchval(f"SELECT 1 FROM ONLY {_qualified(ctx.layout.custom)} LIMIT 1") is not None
     )
-    if has_nonempty_custom:
-        custom_sql = custom_resolved_extract_sql(
-            ctx.layout,
-            ctx.base_cols,
-            ctx.custom_cols,
-            raw_npis_rel=raw_npis_rel,
-            raw_sites_rel=raw_sites_rel,
-            vis_aks_rel=vis_aks_rel,
-            visible_on_raw_rel=visible_on_raw_rel,
-        )
-        # Allow PK index probes on layout.base for the small custom relation.
-        # Restore enable_nestloop only on success; on failure transaction rollback discards the local setting.
-        await connection.execute("SET LOCAL enable_nestloop = on")
-        await connection.execute(
-            f"CREATE UNLOGGED TABLE {custom_resolved_rel} WITH (autovacuum_enabled = false) AS {custom_sql}"
-        )
-        await connection.execute("SET LOCAL enable_nestloop = off")
-
-    base_sql = single_pass_base_extract_sql(
-        ctx.layout,
-        ctx.base_cols,
-        raw_npis_rel=raw_npis_rel,
-        raw_sites_rel=raw_sites_rel,
-        vis_aks_rel=vis_aks_rel,
-        visible_on_raw_rel=visible_on_raw_rel,
+    inputs = OfficeExtractInputs(
+        layout=ctx.layout,
+        base_cols=ctx.base_cols,
+        custom_cols=ctx.custom_cols,
         has_nonempty_custom=has_nonempty_custom,
     )
-    await connection.execute(f"CREATE UNLOGGED TABLE {site_rows_rel} WITH (autovacuum_enabled = false) AS {base_sql}")
-    if has_nonempty_custom:
-        await connection.execute(f"INSERT INTO {site_rows_rel} SELECT * FROM {custom_resolved_rel}")
-        await connection.execute(f"DROP TABLE IF EXISTS {custom_resolved_rel}")
-    log_substep_elapsed("office_source_extract", time.monotonic() - started)
+    relations = OfficeExtractRelations(
+        raw_npis=relation_by_stage[_OFFICE_RAW_NPIS_TABLE],
+        raw_sites=relation_by_stage[_OFFICE_RAW_SITES_TABLE],
+        vis_aks=relation_by_stage[_OFFICE_VIS_AKS_TABLE],
+        visible_on_raw=relation_by_stage[_OFFICE_VISIBLE_ON_RAW_TABLE],
+        sv_dedup=relation_by_stage[_OFFICE_SV_DEDUP_TABLE],
+        site_rows=relation_by_stage[_OFFICE_SITE_ROWS_TABLE],
+        conflict_witnesses=relation_by_stage[_OFFICE_CONFLICT_WITNESSES_TABLE],
+    )
+    await extract_office_sources(connection, inputs, relations)
 
 
 async def _materialize_postcommit_candidates(
@@ -626,6 +615,7 @@ async def _materialize_postcommit_candidates(
     """Derive conflicts, eligible_visible, and multi-address candidate_sites from committed private stages."""
     started = time.monotonic()
     site_rows_rel = relation_by_stage[_OFFICE_SITE_ROWS_TABLE]
+    conflict_witnesses_rel = relation_by_stage[_OFFICE_CONFLICT_WITNESSES_TABLE]
     visible_on_raw_rel = relation_by_stage[_OFFICE_VISIBLE_ON_RAW_TABLE]
     unmapped_rel = relation_by_stage[_OFFICE_UNMAPPED_TABLE]
     conflicts_rel = relation_by_stage[_OFFICE_CONFLICTS_TABLE]
@@ -633,9 +623,10 @@ async def _materialize_postcommit_candidates(
     cand_sites_rel = relation_by_stage[_OFFICE_CAND_SITES_TABLE]
 
     await connection.execute(f"ANALYZE {site_rows_rel}")
+    await connection.execute(f"ANALYZE {conflict_witnesses_rel}")
     await connection.execute(
         f"""CREATE UNLOGGED TABLE {conflicts_rel} WITH (autovacuum_enabled = false) AS
-SELECT npi, address_key FROM {site_rows_rel} WHERE is_conflict_witness
+SELECT npi, address_key FROM {conflict_witnesses_rel}
 UNION
 SELECT npi, address_key FROM {unmapped_rel} WHERE has_staged_conflict"""
     )
@@ -666,30 +657,15 @@ HAVING min(address_key::text COLLATE "C") <> max(address_key::text COLLATE "C")"
     return conflicts_rel, eligible_rel, cand_sites_rel
 
 
-async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlanContext) -> str | None:
-    """Extract candidate sites in one source pass, release base lock, then stream-plan office_map."""
+async def _run_postcommit_office_planning(
+    connection: Any,
+    ctx: _CandidatePlanContext,
+    relation_by_stage: Mapping[str, str],
+) -> None:
+    """Derive conflicts, eligible sites, and stream-plan office_map after base lock release."""
     from process.network_geo_search_parallel import build_settings_scope
-    from process.network_phase_transactions import commit_phase, disable_coordinator_timeouts
 
-    all_stage_names = (*_OFFICE_INTERMEDIATE_TABLES, _OFFICE_UNMAPPED_TABLE)
-    relation_by_stage = {name: _stage_rel(ctx.schema_name, name) for name in all_stage_names}
-    precommit_drop_sql = drop_tables_sql([relation_by_stage[name] for name in _OFFICE_PRECOMMIT_ONLY_TABLES])
     postcommit_drop_sql = drop_tables_sql([relation_by_stage[name] for name in _OFFICE_POSTCOMMIT_STAGE_TABLES])
-    await connection.execute(drop_tables_sql(list(relation_by_stage.values())))
-
-    has_source_extract = False
-    async with build_settings_scope(connection, extra_settings=_OFFICE_BUILD_SETTINGS):
-        if await _materialize_office_visible_and_sites(connection, ctx, relation_by_stage) is not None:
-            await _materialize_office_source_stages(connection, ctx, relation_by_stage)
-            has_source_extract = True
-        await connection.execute(precommit_drop_sql)
-    # Release AccessShareLock on the pinned address heap immediately after source extraction.
-    await commit_phase(connection)
-    if not has_source_extract:
-        return None
-    if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
-        await disable_coordinator_timeouts(connection)
-
     plan_started = time.monotonic()
     async with build_settings_scope(connection, extra_settings=_OFFICE_BUILD_SETTINGS):
         resolved = await _materialize_postcommit_candidates(connection, relation_by_stage)
@@ -720,6 +696,40 @@ async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlan
             )
         await connection.execute(postcommit_drop_sql)
     log_substep_elapsed("office_stream_plan", time.monotonic() - plan_started)
+
+
+async def _stage_and_plan_office_candidates(connection: Any, ctx: _CandidatePlanContext) -> str | None:
+    """Extract candidate sites in one source pass, release base lock, then stream-plan office_map."""
+    from process.network_geo_search_parallel import build_settings_scope
+    from process.network_phase_transactions import can_commit_phase, commit_phase, disable_coordinator_timeouts
+
+    all_stage_names = (*_OFFICE_INTERMEDIATE_TABLES, _OFFICE_UNMAPPED_TABLE)
+    relation_by_stage = {name: _stage_rel(ctx.schema_name, name) for name in all_stage_names}
+    precommit_drop_sql = drop_tables_sql([relation_by_stage[name] for name in _OFFICE_PRECOMMIT_ONLY_TABLES])
+    await connection.execute(drop_tables_sql(list(relation_by_stage.values())))
+
+    # Release any pinned address lock before staged-only visibility/site aggregation when phased
+    # (skip when inline LOO will read layout.base directly).
+    if can_commit_phase(connection) and (ctx.loo_scores_table is not None or ctx.loo_plan is None):
+        await commit_phase(connection)
+        if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
+            await disable_coordinator_timeouts(connection)
+
+    async with build_settings_scope(connection, extra_settings=_OFFICE_BUILD_SETTINGS):
+        raw_sites_rel = await _materialize_office_visible_and_sites(connection, ctx, relation_by_stage)
+
+    has_source_extract = False
+    if raw_sites_rel is not None:
+        await _materialize_office_source_stages(connection, ctx, relation_by_stage)
+        has_source_extract = True
+    await connection.execute(precommit_drop_sql)
+    # Release AccessShareLock on the pinned address heap immediately after source extraction.
+    await commit_phase(connection)
+    if not has_source_extract:
+        return None
+    if hasattr(connection, "is_in_transaction") and connection.is_in_transaction():
+        await disable_coordinator_timeouts(connection)
+    await _run_postcommit_office_planning(connection, ctx, relation_by_stage)
     return relation_by_stage[_OFFICE_UNMAPPED_TABLE]
 
 
@@ -800,20 +810,41 @@ ON CONFLICT (npi, address_key) DO NOTHING"""
     await connection.execute(f"DROP TABLE IF EXISTS {expanded_ak_rel}, {expanded_rel}")
     await connection.execute(
         f"""CREATE UNLOGGED TABLE {expanded_ak_rel} WITH (autovacuum_enabled = false) AS
-SELECT om.npi,
-       om.address_key,
-       om.office_key,
-       array_agg(DISTINCT g.location_key::text ORDER BY g.location_key::text)
-           FILTER (WHERE g.location_key IS NOT NULL) AS ak_location_keys
-  FROM ONLY {staged_table} AS g
-  JOIN {office_map} AS om ON om.npi = g.npi AND om.address_key = g.address_key
- GROUP BY om.npi, om.address_key, om.office_key, (om.office_location_keys IS NOT NULL)
-HAVING (om.office_location_keys IS NOT NULL)
-    OR count(DISTINCT g.location_key) >= 2"""
+SELECT d.npi,
+       d.address_key,
+       d.office_key,
+       array_agg(d.location_key ORDER BY d.location_key) AS ak_location_keys
+  FROM (
+      SELECT DISTINCT om.npi,
+                      om.address_key,
+                      om.office_key,
+                      (om.office_location_keys IS NOT NULL) AS has_cluster_keys,
+                      g.location_key::text AS location_key
+        FROM ONLY {staged_table} AS g
+        JOIN {office_map} AS om ON om.npi = g.npi AND om.address_key = g.address_key
+       WHERE g.location_key IS NOT NULL
+  ) AS d
+ GROUP BY d.npi, d.address_key, d.office_key, d.has_cluster_keys
+HAVING d.has_cluster_keys OR count(*) >= 2"""
     )
     await connection.execute(f"ANALYZE {expanded_ak_rel}")
     await _swap_and_validate_expanded_map(connection, office_map, staged_table, expanded_ak_rel, expanded_rel)
     log_substep_elapsed("office_expand_and_validate", time.monotonic() - started)
+
+
+async def _drop_office_stage_tables_on_rollback(connection: Any, schema_name: str) -> None:
+    """Drop committed office staging tables on the rolled-back coordinator while locked."""
+    from contextlib import suppress
+
+    is_closed = hasattr(connection, "is_closed") and connection.is_closed()
+    in_tx = hasattr(connection, "is_in_transaction") and connection.is_in_transaction()
+    if is_closed or in_tx:
+        return
+    drop_sql = drop_tables_sql([_stage_rel(schema_name, name) for name in OFFICE_STAGE_TABLES])
+    with suppress(Exception):
+        async with connection.transaction():
+            await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(drop_sql)
 
 
 async def build_network_geo_office_map(
@@ -829,6 +860,12 @@ async def build_network_geo_office_map(
 ) -> str:
     """Build unlogged sparse office_map table for network_geo_search using Rust planning + binary COPY."""
     from process.network_geo_search_parallel import build_settings_scope
+    from process.network_phase_transactions import register_phase_rollback_cleanup
+
+    async def _cleanup_after_rollback() -> None:
+        await _drop_office_stage_tables_on_rollback(connection, schema_name)
+
+    register_phase_rollback_cleanup(connection, _cleanup_after_rollback)
 
     office_map = _stage_rel(schema_name, OFFICE_MAP_TABLE)
     candidates = _stage_rel(schema_name, OFFICE_CANDIDATES_TABLE)
