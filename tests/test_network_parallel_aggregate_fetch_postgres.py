@@ -9,7 +9,7 @@ import os
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
@@ -1700,6 +1700,189 @@ async def test_factored_parallel_populate_commit_cancel_drops_scratch():
         )
         assert await _is_advisory_lock_free(factored_parallel._CANDIDATE_LOCK_PREFIX + copy_target.candidate_id) is True
         assert await _is_advisory_lock_free(factored_parallel._SCRATCH_LOCK_PREFIX + seen_schemas[0]) is True
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+async def _prebuild_adopted_fixture(connection: asyncpg.Connection, control_schema: str, approved):
+    copy_target = await _seed_control_candidate_for_prebuild(
+        connection, control_schema, approved_generation=approved.generation_id
+    )
+    stage = await _seed_parallel_composition_stage(
+        connection, [(1, [10, 20])], [("npi", "1234567893", uuid4(), 1, 2)], [[(10, "npi", "1234567893", "b" * 64)]]
+    )
+    command_stage = SimpleNamespace(add_rows=0, remove_rows=0, source=approved)
+    with (
+        patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory),
+        patch.object(
+            factored_parallel, "_preflight_scratch_context", AsyncMock(return_value=_preflight_fixture(stage, approved))
+        ),
+    ):
+        prebuilt = await factored_parallel.prebuild_factored_composition_scratch(
+            connection, copy_target, control_schema, stage, command_stage
+        )
+    assert prebuilt is not None
+    return copy_target, stage, command_stage, prebuilt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta_field", ["suppressed_source_rows", "add_rows"])
+async def test_adopted_factored_rejects_nonzero_delta_receipt(delta_field: str):
+    """Verify adoption rejects non-zero delta receipt counts before accepting prebuilt tables."""
+    from process.registry_source_retention import RegistrySourceRetentionError
+
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema, approved = f"fadp_d_{uuid4().hex[:10]}", ApprovedMembershipSource(1, "a" * 64, 0)
+    created_schemas = [control_schema]
+    try:
+        copy_target, stage, command_stage, prebuilt = await _prebuild_adopted_fixture(
+            connection, control_schema, approved
+        )
+        created_schemas.append(copy_target.schema_name)
+        bad_receipt_by_field = {
+            "effective_rows": 2,
+            "suppressed_source_rows": 0,
+            "add_rows": 0,
+            "source_generation_sha256": stage.generation_sha256,
+            delta_field: 1,
+        }
+        try:
+            with pytest.raises(RegistrySourceRetentionError, match="registry_source_retention_accounting_invalid"):
+                async with connection.transaction(isolation="repeatable_read"):
+                    await factored_parallel.has_adopted_prebuilt_factored_composition(
+                        connection, copy_target, prebuilt, stage, command_stage, bad_receipt_by_field
+                    )
+        finally:
+            await factored_parallel.cleanup_factored_build_scratch(
+                connection, prebuilt.schema_name, prebuilt.lock_key, candidate_lock_key=prebuilt.candidate_lock_key
+            )
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+async def _assert_adopted_mutation_rejected(
+    connection: asyncpg.Connection,
+    statements: tuple[str, ...],
+    adopted_ctx: tuple,
+    receipt_by_field: dict[str, object],
+) -> None:
+    from process.registry_source_retention import RegistrySourceRetentionError
+
+    copy_target, prebuilt, stage, command_stage = adopted_ctx
+    with pytest.raises(RegistrySourceRetentionError, match="registry_composition_command_accounting_invalid"):
+        async with connection.transaction(isolation="repeatable_read"):
+            for statement in statements:
+                await connection.execute(statement)
+            await factored_parallel.has_adopted_prebuilt_factored_composition(
+                connection, copy_target, prebuilt, stage, command_stage, receipt_by_field
+            )
+
+
+@pytest.mark.asyncio
+async def test_adopted_factored_rejects_missing_sets_pk_and_inheritance_child():
+    """Verify adoption rejects dropped dictionary PKs and both child-only and duplicate inherited rows."""
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema, approved = f"fadp_pk_{uuid4().hex[:10]}", ApprovedMembershipSource(1, "a" * 64, 0)
+    created_schemas = [control_schema]
+    try:
+        copy_target, stage, command_stage, prebuilt = await _prebuild_adopted_fixture(
+            connection, control_schema, approved
+        )
+        created_schemas.append(copy_target.schema_name)
+        zero_delta_by_field = {
+            "effective_rows": 2,
+            "suppressed_source_rows": 0,
+            "add_rows": 0,
+            "source_generation_sha256": stage.generation_sha256,
+        }
+        scratch_sets = f'"{prebuilt.schema_name}".{factored.FACTORED_SET_DICT_TABLE}'
+        child_rel = f'"{prebuilt.schema_name}".dict_child'
+        mutations = (
+            (f"ALTER TABLE {scratch_sets} DROP CONSTRAINT {factored.FACTORED_SET_DICT_TABLE}_pkey",),
+            (
+                f"CREATE TABLE {child_rel} () INHERITS ({scratch_sets})",
+                f"INSERT INTO {child_rel} SELECT * FROM ONLY {scratch_sets}",
+                f"DELETE FROM ONLY {scratch_sets}",
+            ),
+            (
+                f"CREATE TABLE {child_rel} () INHERITS ({scratch_sets})",
+                f"INSERT INTO {child_rel} VALUES (1, ARRAY[30, 40]::integer[])",
+            ),
+        )
+        adopted_ctx = (copy_target, prebuilt, stage, command_stage)
+        try:
+            for statements in mutations:
+                await _assert_adopted_mutation_rejected(connection, statements, adopted_ctx, zero_delta_by_field)
+        finally:
+            await factored_parallel.cleanup_factored_build_scratch(
+                connection, prebuilt.schema_name, prebuilt.lock_key, candidate_lock_key=prebuilt.candidate_lock_key
+            )
+    finally:
+        for schema_name in created_schemas:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_copy_composition_adopts_factored_and_seals_with_reused_accounting():
+    """Verify _copy_composition adopts factored tables and seals without redundant retention rescans."""
+    from process import network_membership_candidate_lifecycle as lifecycle
+    from process import registry_candidate_composition as candidate_comp
+    from process.registry_source_retention import verify_registry_source_retention
+
+    connection = await asyncpg.connect(_test_dsn())
+    control_schema, approved = f"fadp_e2e_{uuid4().hex[:10]}", ApprovedMembershipSource(1, "c" * 64, 0)
+    created_schemas = [control_schema]
+    try:
+        copy_target, stage, command_stage = await _seed_e2e_factored_candidate(connection, control_schema, approved)
+        created_schemas.append(copy_target.schema_name)
+        with (
+            patch.object(factored_parallel, "current_worker_pool_factory", return_value=_asyncpg_pool_factory),
+            patch.object(
+                factored_parallel,
+                "_preflight_scratch_context",
+                AsyncMock(return_value=_preflight_fixture(stage, approved)),
+            ),
+        ):
+            prebuilt = await factored_parallel.prebuild_factored_composition_scratch(
+                connection, copy_target, control_schema, stage, command_stage
+            )
+        assert prebuilt is not None
+        scratch_oids = [
+            await connection.fetchval("SELECT to_regclass($1)::oid", f'"{prebuilt.schema_name}".{tbl}')
+            for tbl in (factored.FACTORED_SET_DICT_TABLE, factored.FACTORED_MEMBERSHIP_TABLE)
+        ]
+        try:
+            with patch.object(
+                lifecycle,
+                "verify_registry_source_retention_rows",
+                AsyncMock(side_effect=AssertionError("unexpected retention rescan during seal")),
+            ):
+                await candidate_comp._copy_composition(
+                    connection, copy_target, control_schema, stage, command_stage, (), prebuilt=prebuilt
+                )
+        finally:
+            await factored_parallel.cleanup_factored_build_scratch(
+                connection, prebuilt.schema_name, prebuilt.lock_key, candidate_lock_key=prebuilt.candidate_lock_key
+            )
+        adopted_oids = [
+            await connection.fetchval("SELECT to_regclass($1)::oid", f'"{copy_target.schema_name}".{tbl}')
+            for tbl in (factored.FACTORED_SET_DICT_TABLE, factored.FACTORED_MEMBERSHIP_TABLE)
+        ]
+        assert adopted_oids == scratch_oids
+        candidate_row = await connection.fetchrow(
+            f'SELECT * FROM "{control_schema}".network_membership_candidate WHERE candidate_id=$1',
+            UUID(copy_target.candidate_id),
+        )
+        assert candidate_row["state"] == "sealed"
+        assert (candidate_row["accepted_rows"], candidate_row["expected_rows"]) == (3, 3)
+        receipt = verify_registry_source_retention(candidate_row)
+        async with connection.transaction():
+            await factored.verify_factored_retention_rows(connection, copy_target, candidate_row, receipt)
     finally:
         for schema_name in created_schemas:
             await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')

@@ -98,6 +98,9 @@ async def _analyzed_clean_tables(connection, table_pairs):
     return {(str(row["schema_name"]), str(row["table_name"])) for row in rows}
 
 
+_VACUUM_BUFFER_USAGE_LIMIT = "512MB"
+
+
 async def _vacuum_freeze_target(connection, target, *, analyze=True):
     """Run optional pre-freeze VACUUM with a bounded lock wait, deferring on contention so mandatory freeze runs."""
     from db.plan_release_storage import storage_relation
@@ -105,7 +108,9 @@ async def _vacuum_freeze_target(connection, target, *, analyze=True):
     qualified_table = storage_relation(*target)
     previous_setting, bounded_ms = await _read_lock_timeout_state(connection)
     options = (
-        "FREEZE, ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF" if analyze else "FREEZE, INDEX_CLEANUP OFF, TRUNCATE OFF"
+        f"FREEZE, ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF, BUFFER_USAGE_LIMIT '{_VACUUM_BUFFER_USAGE_LIMIT}'"
+        if analyze
+        else f"FREEZE, INDEX_CLEANUP OFF, TRUNCATE OFF, BUFFER_USAGE_LIMIT '{_VACUUM_BUFFER_USAGE_LIMIT}'"
     )
     try:
         if bounded_ms is not None:
@@ -120,7 +125,7 @@ async def _vacuum_freeze_target(connection, target, *, analyze=True):
         await _restore_vacuum_lock_timeout(connection, previous_setting)
 
 
-_VACUUM_PARALLEL_WORKERS = 3
+_VACUUM_PARALLEL_WORKERS = 6
 
 
 async def _ordered_vacuum_tables(connection, table_pairs):

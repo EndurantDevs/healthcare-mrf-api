@@ -18,6 +18,7 @@ from process.network_factored_membership import (
     FACTORED_MEMBERSHIP_TABLE,
     FACTORED_SET_DICT_TABLE,
     _can_try_direct_factored_insert,
+    _has_unique_network_set_id_pk,
     _insert_merged_factored_offices,
     _inserted_row_count,
     _is_factored_mem_pk_duplicate,
@@ -882,6 +883,8 @@ async def has_adopted_prebuilt_factored_composition(
 
     if command_stage.add_rows != 0 or command_stage.remove_rows != 0:
         raise RegistrySourceRetentionError("registry_composition_factored_commands_unsupported")
+    if receipt.get("suppressed_source_rows", 0) != 0 or receipt.get("add_rows", 0) != 0:
+        raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
     command_source = getattr(command_stage, "source", None)
     if (
         source_stage is None
@@ -912,6 +915,8 @@ async def has_adopted_prebuilt_factored_composition(
     await connection.execute(f"DROP TABLE {target_mem}, {target_sets} RESTRICT")
     await connection.execute(f"ALTER TABLE {scratch_ns}.{FACTORED_SET_DICT_TABLE} SET SCHEMA {candidate_ns}")
     await connection.execute(f"ALTER TABLE {scratch_ns}.{FACTORED_MEMBERSHIP_TABLE} SET SCHEMA {candidate_ns}")
+    if isinstance(connection, asyncpg.Connection) and not await _has_unique_network_set_id_pk(connection, target_sets):
+        raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
     async with build_settings_scope(connection):
         await _verify_factored_composition(connection, target_mem, target_sets, receipt)
     return True

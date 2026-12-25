@@ -334,15 +334,13 @@ async def _copy_composition(
         retained_source = await retain_registry_source_memberships(
             connection, copy_target, source_stage, control_schema=control_schema
         )
-        has_adopted_factored = bool(
-            await materialize_registry_composition(
-                connection,
-                copy_target,
-                command_stage,
-                control_schema=control_schema,
-                source_stage=source_stage,
-                **({"prebuilt": prebuilt} if prebuilt is not None else {}),
-            )
+        await materialize_registry_composition(
+            connection,
+            copy_target,
+            command_stage,
+            control_schema=control_schema,
+            source_stage=source_stage,
+            **({"prebuilt": prebuilt} if prebuilt is not None else {}),
         )
         if entries is not None:
             await _prepare_provider_only_rows(
@@ -360,7 +358,7 @@ async def _copy_composition(
             control_schema,
             source_stage,
             entries,
-            retained_source=None if has_adopted_factored else retained_source,
+            retained_source=retained_source,
         )
 
 

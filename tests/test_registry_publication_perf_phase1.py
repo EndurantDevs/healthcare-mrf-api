@@ -168,9 +168,15 @@ async def test_vacuum_freeze_skips_analyze_for_clean_already_analyzed_tables():
     await import_runtime.vacuum_freeze_handoff_tables(_Conn(), handoff_by_field)
     vac_cmds = [cmd for cmd in executed_cmds if cmd.startswith("VACUUM")]
     assert vac_cmds == [
-        'VACUUM (FREEZE, INDEX_CLEANUP OFF, TRUNCATE OFF) "cand"."already_clean"',
-        'VACUUM (FREEZE, ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF) "cand"."needs_analyze"',
+        'VACUUM (FREEZE, INDEX_CLEANUP OFF, TRUNCATE OFF, BUFFER_USAGE_LIMIT \'512MB\') "cand"."already_clean"',
+        'VACUUM (FREEZE, ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF, BUFFER_USAGE_LIMIT \'512MB\') "cand"."needs_analyze"',
     ]
+
+
+def test_vacuum_freeze_tuning_budgets():
+    """Verify handoff vacuum freeze parallelism and buffer usage limit budgets."""
+    assert import_runtime._VACUUM_PARALLEL_WORKERS == 6
+    assert import_runtime._VACUUM_BUFFER_USAGE_LIMIT == "512MB"
 
 
 @pytest.mark.asyncio
